@@ -11413,9 +11413,14 @@ dedicated-sender price (FAB, §2.41 item 4), not in FIT-3b's terms.
   - Block 0's multicast starts at lat.
   - RISCV_0 keeps two blocks in flight: cl >= lat / 2.
   - A block's read waits for the multicast of block g - IN0_NSLOT: (lat + poll + multicast) / IN0_NSLOT.
-  - There is no wait for an L1 weight, which sends no strip request to a DRAM door. The il (in-place interleaved)
-    closed form is not changed (open: FAB's 288962 measured il_q27_inproj_m128 in place with the sender 7 % over its
-    price).
+  - There is no wait for an L1 weight, which sends no strip request to a DRAM door.
+  - The in-place interleaved (il) weight's readers keep their NoC0 door requests the same way. There the queue ahead is
+    one il block at the doors, Rb / nb: ILCF2's read bound, which already counts the sender's pages at the NoC0 doors,
+    per K block.
+    - FAB's 288962 il_q27_inproj_m128 in place with the sender measured 74.73 us against a solved price of 69.67
+      (-7 %); it now prices 71.73 (-4 %).
+    - At the run's recorded clock (0.969 GHz) the il model is light even without the bit (the off arm prices 67.3
+      against 72.6 measured): an il-path residual outside the sender (open, §4).
   - No new constant and no fitted term.
   - At 1.182 GHz the multicast 0 end prices 16.57 k against the measured 16.8 k, and the chain from compute block 0 to
     compute block 4 prices 25.2 k against 25.4 k.
@@ -11431,7 +11436,20 @@ dedicated-sender price (FAB, §2.41 item 4), not in FIT-3b's terms.
 - Device, 295798 ABBA (us, a / b; BANDS = the pick of this change and of the head; 1D = forced ded with 1D_DEDPUB=0):
   die 0 BANDS 40.09 / 40.20 vs 1D 42.53 / 42.58, die 10 BANDS 39.62 / 39.72 vs 1D 42.12 / 42.18. BANDS is 5.7-6.0 %
   faster, as 293527 measured on its three dies (5.6-5.8 %). PCC 0.993304 every arm.
-Offline gates (model mode, head 4407d8f6235 + fit3 merged = 00ee84f0021 vs this change; harness scratchpad/fit6/h):
+Offline gates, final (model mode, head 47dc62b97b8 vs this branch merged with it, i.e. FIT-3b + FIT6; harness
+scratchpad/fit6/h, gates6.sh):
+- Fabric off: 0 / 332 and 0 / 498 picks move. 34 + 51 1D prices change, -0.1 .. -7.3 %: FIT-3b's parts in place of OVH,
+  as recorded above.
+- fabric=1: 1 pick moves, Galaxy il_q27_inproj_m128 prep, the dedicated sender pcn 2 ibw 16, in1 slots 2 -> 3 (head
+  72.41, now 74.76 against 75.01 for slots 2: a near tie, device ABBA 295965). Galaxy q27_qkvg_p128 prep stays on the
+  head's BANDS P2.
+- Determinism: 3 fresh-thread reps of all 830 runs, fabric off and fabric=1, bit-identical to the main-thread run.
+  Planning max 71 ms.
+- 551: raw stamped -0.015 / 0.067, solved -0.001 / 0.056 (head -0.011 / 0.066, +0.002 / 0.056). Scorer +0.001 /
+  0.066, +0.015 / 0.058 (head -0.003 / 0.068, +0.011 / 0.060).
+- krn audit: 857 programs OK, 0 exposed, fabric off and fabric=1.
+Earlier offline gates (head 4407d8f6235 + fit3 merged = 00ee84f0021 vs FIT6 before the il term; harness
+scratchpad/fit6/h):
 - Fabric off: 332 / 498 prices and picks identical (the dedicated sender is offered only under the bit). 551 identical
   (raw stamped -0.015 / 0.067, solved -0.001 / 0.056; scorer +0.001 / 0.066, +0.015 / 0.058).
 - fabric=1: 3 + 3 prices change (all dedicated-sender programs on DRAM strips); 2 picks move:

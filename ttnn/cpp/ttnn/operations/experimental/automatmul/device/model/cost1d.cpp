@@ -2961,6 +2961,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const bool ilq = il_applies(cfg);
     std::optional<IlOut> ilo;
     double il_T1 = -1.0;  // DBK (a): one reader block (us) when in1 block k + 1 follows in0 block k's delivery; < 0: no
+    double il_blk = 0.0;  // FIT6: one il block's read at the doors (Rb / nb, us), the dedicated sender's queue ahead
     if (ilq && t_ilr) {  // IBW round 11: T from the last block's compute end (the last landing at 0: a lower bound)
         IlReqCtx* q = t_ilr;
         q->T_of = [&, q](double C_last) {
@@ -3057,6 +3058,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             const double t1 = IL_ISS0 + IL_ISS * double(rq_blk) + IL_RT;
             il_T1 = (il_late_enabled() ? std::max(t1, IL_ISS0 + IL_RT + Rb / double(nb)) : t1) / fk;
         }
+        il_blk = Rb / double(nb) / fk;  // FIT6
         // DBK round 19: the barrier tail per block boundary (the laggards' share of the block's read, less the chain
         // the next block pays anyway). In the lower bound (lb_at: a bound for every clock <= f) the chain is taken at
         // the firmware floor: its time in us is at most its cycles at f over F_MIN, while the share's time does not
@@ -3250,7 +3252,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double Wwin = ilq ? 0.0 : std::max(L1 + rd1c, rd1ch);        // the block's strip window on the doors
         const double ns0 = double(nslot0), ns1 = double(nslot1);
         // FIT6: the strip block queued ahead of the dedicated sender's pages at the doors (DRAM weight strips only)
-        const double dedw = (ded && !ilq && cfg.l1b == 0 && dedq_enabled()) ? rd1ch : 0.0;
+        // (FIT6 il: the il readers' block at the doors, Rb / nb, in place of the strip block)
+        const double dedw = (ded && cfg.l1b == 0 && dedq_enabled()) ? (ilq ? il_blk : rd1ch) : 0.0;
         // the in0 read and multicast at a trial period
         auto rd0_at = [&](double lam) {
             double r = rd0;
