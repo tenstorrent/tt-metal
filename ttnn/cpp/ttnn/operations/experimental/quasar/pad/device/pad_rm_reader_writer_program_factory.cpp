@@ -24,8 +24,7 @@ using namespace tt::constants;
 using namespace tt::tt_metal;
 
 namespace ttnn::prim::qsr {
-using ttnn::operations::data_movement::float_to_uint16;
-using ttnn::operations::data_movement::pack_two_uint16_into_uint32;
+using ttnn::operations::data_movement::pack_scalar_into_uint32;
 
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
@@ -35,15 +34,15 @@ namespace CMAKE_UNIQUE_NAMESPACE {
 // an L1 interleaved device allocation.  enqueue_write_tensor() returns a sole-owner MeshTensor,
 // which is what ProgramArtifacts::op_owned_tensors requires (the framework keeps it alive at a
 // stable address for the cached Program; see #44565 for why sole ownership matters).
-MeshTensor build_pad_value_const_mesh_tensor(const PadInputs& tensor_args, float pad_value) {
+// The words hold the pad value packed for the input's dtype, so the buffer serves every element size.
+MeshTensor build_pad_value_const_mesh_tensor(const PadInputs& tensor_args, uint32_t packed_pad_value) {
     MeshDevice* device = tensor_args.input.device();
-    uint32_t pad_value_const_buffer_size = 32;  // noc transfers in chunks of 32
-    auto host_buffer =
-        tt::tt_metal::HostBuffer(std::vector<bfloat16>(pad_value_const_buffer_size, bfloat16(pad_value)));
+    uint32_t pad_value_const_buffer_size = 16;  // noc transfers in chunks of 64 bytes
+    auto host_buffer = tt::tt_metal::HostBuffer(std::vector<uint32_t>(pad_value_const_buffer_size, packed_pad_value));
     Tensor host_pad(
         std::move(host_buffer),
         ttnn::Shape({1, 1, 1, pad_value_const_buffer_size}),
-        DataType::BFLOAT16,
+        DataType::UINT32,
         Layout::ROW_MAJOR);
     auto& cq = ttnn::core::current_mesh_command_queue(*device);
     // NOTE: The const buffer is always in L1 (mirrors the legacy factory).
@@ -97,7 +96,10 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterProgramFactory::create
     // ------------------------------------------------------------------------
     std::vector<MeshTensor> op_owned_tensors;
     op_owned_tensors.reserve(1);
-    op_owned_tensors.push_back(build_pad_value_const_mesh_tensor(tensor_args, pad_value));
+    // The pad value packed for the input's dtype (a FLOAT32 value as its own bits), both for the const tensor and for
+    // the reader's partial-word fill.
+    const uint32_t packed_pad_value = pack_scalar_into_uint32(a.dtype(), pad_value);
+    op_owned_tensors.push_back(build_pad_value_const_mesh_tensor(tensor_args, packed_pad_value));
     const MeshTensor& pad_const = op_owned_tensors[0];
 
     // ------------------------------------------------------------------------
@@ -120,18 +122,6 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterProgramFactory::create
     TensorParameter input_param{.unique_id = INPUT_TENSOR, .spec = a.tensor_spec()};
     TensorParameter output_param{.unique_id = OUTPUT_TENSOR, .spec = output.tensor_spec()};
     TensorParameter pad_param{.unique_id = PAD_TENSOR, .spec = pad_const.tensor_spec()};
-
-    // ------------------------------------------------------------------------
-    // Pad value packed exactly as the legacy factory did (preserve dtype handling).
-    // ------------------------------------------------------------------------
-    uint32_t packed_pad_value;
-    if (a.dtype() == DataType::INT32 || a.dtype() == DataType::UINT32) {
-        packed_pad_value = pad_value;
-    } else if (a.dtype() == DataType::UINT16) {
-        packed_pad_value = pack_two_uint16_into_uint32({0, float_to_uint16(pad_value)});
-    } else {
-        packed_pad_value = pack_two_bfloat16_into_uint32({bfloat16(0.0f), bfloat16(pad_value)});
-    }
 
     // Shape/size scalars (named RTAs), values lifted verbatim from the legacy RTA layout.
     const uint32_t num_unpadded_W = a.padded_shape()[0];
@@ -157,6 +147,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterProgramFactory::create
         .tensor_bindings =
             {TensorBinding{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = "src"},
              TensorBinding{.tensor_parameter_name = PAD_TENSOR, .accessor_name = "pad"}},
+        .compile_time_args = {{"element_size", a.element_size()}},
         .runtime_arg_schema =
             {.runtime_arg_names =
                  {"num_unpadded_W",
