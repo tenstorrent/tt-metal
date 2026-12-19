@@ -25,7 +25,7 @@ def observe(directory):
     return prompt, {k: median(v) for k, v in times.items()}
 
 
-def simulate(requests, prefill, decode, runtime, *, finish_burst=False):
+def simulate(requests, prefill, decode, runtime, *, finish_burst=False, cold_finish=False):
     """Model requests given as (arrival_s, chunks, cold_s, output_tokens) in arrival order."""
     if not requests or prefill < 1 or decode < 1:
         raise ValueError("Empty burst or invalid phase length")
@@ -54,10 +54,10 @@ def simulate(requests, prefill, decode, runtime, *, finish_burst=False):
                 completed = 0
             continue
         allowance = decode
-        if finish_burst and pending and completed and len(active) == 1:
+        if finish_burst and pending and (completed or cold_finish) and len(active) == 1:
             if prefill != 1:
                 raise ValueError("A finish burst requires a single prefill per interval")
-            budget = min(96, (requests[index][1] - completed) * decode)
+            budget = min(96 if completed else 128, (requests[index][1] - completed) * decode)
             left = next(iter(active.values()))[2]
             if left + decodes <= budget:
                 allowance = max(decode, left + decodes)
@@ -111,6 +111,8 @@ def main():
                 for finish in (False, True):
                     times = simulate(requests, 1, 16, runtime, finish_burst=finish).values()
                     print(length, output or "mixed", "finish" if finish else "base", *(round(v, 2) for v in times))
+                times = simulate(requests, 1, 16, runtime, finish_burst=True, cold_finish=True).values()
+                print(length, output or "mixed", "cold", *(round(v, 2) for v in times))
                 continue
             for p, d in [(2, 1), (1, 4), (1, 8), (1, 12), (1, 16), (1, 24), (1, 32)]:
                 times = simulate(requests, p, d, runtime).values()

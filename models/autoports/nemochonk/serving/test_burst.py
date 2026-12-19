@@ -150,6 +150,62 @@ class BurstTests(unittest.TestCase):
         dec.num_output_tokens = 126
         self.assertEqual(finish_limit([dec, pref], 16, 96), 16)
 
+    def test_cold_limit(self):
+        from .burst import cold_limit
+
+        dec = SimpleNamespace(
+            is_prefill_chunk=False, num_preemptions=0, max_tokens=128, num_output_tokens=0, num_output_placeholders=1
+        )
+        prompts = [request(32768)]
+        for i in range(127):
+            dec.num_output_tokens = i
+            self.assertEqual(cold_limit([dec], prompts, 16, i), 127)
+        dec.num_output_tokens = 0
+        for wait in (
+            [],
+            [request()],
+            [request(28672)],
+            [request(32768, computed=1)],
+            [request(32768, preemptions=1)],
+            [request(32768, state="PREEMPTED")],
+        ):
+            self.assertEqual(cold_limit([dec], wait, 16, 0), 16)
+        for running in ([], [dec, dec]):
+            self.assertEqual(cold_limit(running, prompts, 16, 0), 16)
+        for k, v in dict(is_prefill_chunk=True, num_preemptions=1, num_output_tokens=127, max_tokens=130).items():
+            with patch.object(dec, k, v):
+                self.assertEqual(cold_limit([dec], prompts, 16, 0), 16)
+        self.assertEqual(cold_limit([dec], prompts, 16, 1), 128)
+        self.assertEqual(cold_limit([dec], prompts, 16, 2), 16)
+        self.assertEqual(cold_limit([dec], prompts, 8, 0), 8)
+
+    def test_cold_sweep(self):
+        from . import spec_sweep
+
+        flags = [
+            "spec_sweep",
+            str(self.root),
+            "--dry-run",
+            "--chunk",
+            "4096",
+            "--interleave",
+            "1",
+            "16",
+            "--finish-burst",
+            "--cold-finish",
+        ]
+        with patch.object(sys, "argv", flags), redirect_stdout(io.StringIO()) as output:
+            spec_sweep.main()
+        args = json.loads(output.getvalue())["flags"]
+        self.assertTrue(launch.options(args).cold_finish)
+        for argv in (
+            args + ["--interleave", "1", "8"],
+            args + ["--prefix-slots", "8"],
+            [a for a in args if a != "--finish-burst"],
+        ):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                launch.options(argv)
+
     def test_finish_extension(self):
         fake = SimpleNamespace(TTScheduler=Base, TTSchedulingMode=Mode)
         spec = spec_from_file_location(__package__ + "._probe", Path(__file__).with_name("burst_scheduler.py"))

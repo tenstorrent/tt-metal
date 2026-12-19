@@ -6,7 +6,7 @@ import time
 
 from vllm_tt_plugin.scheduler import TTScheduler, TTSchedulingMode
 
-from .burst import BurstWindow, counter, finish_limit
+from .burst import BurstWindow, cold_limit, counter, finish_limit
 from .cohort import Admission
 
 
@@ -40,7 +40,13 @@ class BurstScheduler(TTScheduler):
 class FinishScheduler(BurstScheduler):
     """Keep the plugin's phase selection, async handoff and progress tracking."""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cold_finish = os.getenv("NEMO_COLD_FINISH") == "1"
+
     def insertion(self, default, issued):
+        if self.cold_finish and len(self.running) == 1 and not self.kv_holding_waiting:
+            return cold_limit(self.running, self.waiting, default, issued)
         return finish_limit(self.running, default, issued)
 
     def _schedule_default_mode(self, has_pending_prefill, has_running_decode):

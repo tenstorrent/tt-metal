@@ -278,6 +278,11 @@ def interleave_options(parser):
     )
 
     parser.add_argument(
+        "--cold-finish",
+        action=argparse.BooleanOptionalAction,
+        help="Spend up to 128 decode steps before a long waiting prompt when a lone reply fits its allowance",
+    )
+    parser.add_argument(
         "--cohort-decode",
         action=argparse.BooleanOptionalAction,
         help="Plan short decode intervals across queued single-chunk prompts",
@@ -495,6 +500,10 @@ def options(argv=None):
         args.coalesce_ms and args.chunk == 4096 and args.interleave and args.interleave[0] == 1
     ):
         parser.error("--finish-burst requires coalescing, --chunk 4096 and one prefill step per burst")
+    if args.cold_finish and not (
+        args.finish_burst and args.users == 16 and list(args.interleave) == [1, 16] and not args.prefix_slots
+    ):
+        parser.error("--cold-finish requires --finish-burst, 16 users, --interleave 1 16 and no prefix slots")
     if args.cohort_decode and not (
         args.finish_burst and args.users == 16 and list(args.interleave) == [1, 16] and not args.prefix_slots
     ):
@@ -733,7 +742,11 @@ def command(args, directory):
     if args.coalesce_ms:
         hint = view / ".pending"
         hint.write_bytes(bytes(1))
-        env.update(NEMO_BURST_HINT=str(hint), NEMO_COALESCE_MS=str(args.coalesce_ms))
+        env.update(
+            NEMO_BURST_HINT=str(hint),
+            NEMO_COALESCE_MS=str(args.coalesce_ms),
+            NEMO_COLD_FINISH=str(int(bool(args.cold_finish))),
+        )
         argv += [
             "--scheduler-cls",
             "models.autoports.nemochonk.serving.burst_scheduler."

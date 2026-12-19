@@ -1,4 +1,4 @@
-Current item: Combine B16 expert startup and attention return without profiling | Started 2026-12-19T08:29:07Z | Next: Assess T4096 helper reads and T128 gate splitting | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Spend bounded decode credits before admitting a long cold prompt | Started 2026-12-19T08:30:27Z | Next: Measure B16 release staging and T128 gate splitting | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2053,3 +2053,9 @@ b915ce44ede CPU 361+8 tests passed. B1 expert staging study spent .217 h against
 1797668693, .0423 h, exact 8 sparse heads and ID sets. Folded score mask vs 1797652907 at P811008 adds .066 µs to scan, removes .043 µs from selection after scan, adds .120 µs total to device panel. CPU timings unstable (+6.28 µs/query, including L57 +29.33 versus −.024 on the device). Require the queued paired time before a decision.
 
 The isolated 8 × 15 µs from attention and .418 ms from the combined B16 router startup suggest .54 ms net at C32768. Measure each and the combination against bracketing controls without profile events, including with and without pre-staging. Compare exact routes, logits and tokens through the same adapter. Expose opt-ins on HTTP and the sweeps for verification. Target .04 h host and .09 h board.
+
+#### 08:31 UTC • Admission of long prompts
+
+0f668190b06, 363+8 tests passed, .038 h. 1797668847 .032 h, 20 exact snapshots. Assist-early L5/L27 7509/7263 vs 7584/7221 front-all-mix and 7524/7235 columns-full-early. Starting the gate earlier had little effect after the remaining shared work. Other assist schedules 7543–7581 and 7235–7317. Existing column, peer and helper comparisons will decide. 1797668962 B1 32K measured .0297 h with markers, feedback 6.4434/6.4388 control vs 6.4574 heads and 6.4287 split. The 28 expert→GDP notifications save only ~11 µs.
+
+Current --finish-burst leaves two prefill chunks inside the first-to-last response interval of a long 16-request queue. With no prefix reuse, each waiting 4096-token chunk already allows 16 steps before that prompt's first token. Borrow these credits from a cold prompt only when a single running reply can complete within them, at most 128 steps, skipping partial, preempted and KV-held queues. Same 16-step default, 96 maximum when prefill has started. Using 1797655035 solo durations, T32768 × 16 at 128 outputs predicts 76.06→157.37 tok/s/user, 39.014→38.151 s mean completion, TTFT 37.344 and wall 71.814 unchanged. T4096 and 160/512/2048-output projections unchanged. Potential cost of deferring the start of a prompt that gets canceled or preempted while waiting, bounded here at about .81 s. This changes neither outputs nor the decode graph. Check exact IDs, TTFT, aggregate and per-user response times on HTTP before adoption. Estimate .045 h host, .12 h server.

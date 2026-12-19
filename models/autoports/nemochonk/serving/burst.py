@@ -82,6 +82,28 @@ class BurstWindow:
         return False
 
 
+def cold_limit(running, waiting, default, issued):
+    """Spend the next cold prompt's decode allowance before its first chunk.
+
+    Only use work already queued. With a single sequence, finishing its
+    requested output cannot cost more steps than the ordinary insertions
+    before the next prompt's first token. Prefix reuse must be disabled.
+    """
+    if default != 16 or len(running) != 1 or not waiting:
+        return default
+    decode = running[0]
+    if decode.is_prefill_chunk or decode.num_preemptions:
+        return default
+    prompt = next(iter(waiting))
+    if prompt.status.name != "WAITING" or prompt.num_preemptions or prompt.num_computed_tokens:
+        return default
+    chunks = (prompt.num_prompt_tokens + 4095) // 4096
+    available = min(chunks * default, 128)
+    left = decode.max_tokens - decode.num_output_tokens - decode.num_output_placeholders
+    total = issued + left
+    return total if left > 0 and default < total <= available else default
+
+
 def finish_limit(running, default, issued):
     """Bound one insertion by all credits due before the next prompt completes.
 
