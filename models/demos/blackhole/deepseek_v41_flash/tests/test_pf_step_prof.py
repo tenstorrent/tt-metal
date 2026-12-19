@@ -54,6 +54,7 @@ LONG_AT = [int(x) for x in os.environ.get("PF_LONG_AT", "0,30720,128000,522240")
 PROF = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
 REC = os.environ.get("PF_REC", "1" if PROF else "0") == "1"
 PIPE = os.environ.get("PF_PIPE", "1") == "1"
+CPROF = os.environ.get("PF_CPROF", "0") == "1"  # (a cProfile of every piece's host call: OUT/cprof/<tag>.pstats)
 
 
 def _params():
@@ -200,6 +201,12 @@ class Driver:
         BOOK.tag = tag
         i0 = ORM.dev_id()
         nrep0, nkey0 = len(BOOK.replays), len(BOOK.keys)
+        cp = None
+        if CPROF:
+            import cProfile
+
+            cp = cProfile.Profile()
+            cp.enable()
         t0 = time.perf_counter()
         first = m.prefill_forward(
             toks,
@@ -213,6 +220,10 @@ class Driver:
             request_ids=[rid],
         )
         t1 = time.perf_counter()
+        if cp is not None:
+            cp.disable()
+            os.makedirs(os.path.join(OUT, "cprof"), exist_ok=True)
+            cp.dump_stats(os.path.join(OUT, "cprof", f"{tag.replace('@', '_')}.pstats"))
         if sync:
             self._sync()
         t2 = time.perf_counter()
