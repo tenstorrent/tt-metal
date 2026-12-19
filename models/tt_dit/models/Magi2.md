@@ -65,9 +65,14 @@ quality: the model is chaotic, and low precision itself lands at PCC 0.80 (video
 from lossless on the same prompt. Judge by viewing: `test_lossy_magi2.py` writes base-vs-candidate side-by-side
 mp4s.
 
+Step caching also runs with a traced preview (each layer range is its own trace). `test_lossy_magi2.py::
+test_speed_preset_guard` (about 7 min) checks the fastest preset against the reference sampler on one prompt: frames
+PCC, audio PCC and lag, CLIP and no new programs on a repeat call.
+
 Other options measured and not in the presets: fewer preview steps (70 / 50: a different trajectory, PCC 0.73 /
 0.67), a guidance interval (the unconditional pass every 2nd step: the audio degrades, PCC 0.80), refiner 1-2 steps
-(33-36 dB from the reference refiner, slightly softer detail).
+(33-36 dB from the reference refiner, slightly softer detail), and other placements of the same number of computed
+steps (lower thresholds with longer runs, shorter warmup with the last 4 steps computed): no consistent gain.
 
 ## Prerequisites
 
