@@ -317,7 +317,9 @@ def build(md, L, li, t, B, p0, par=0, res=(0, 0, 0)):
     named += [("ba_core", 92 if BA_BF16 else 255)]
     named += [("x_first", int(os.environ.get("GDN_X_FIRST", "0")))]
     named += [("res", int(RES))]
-    named += [("wo_late", int(os.environ.get("GDN_WO_LATE", "0")))]  # HC cores: wo after wp (wp pushed first)
+    # HC cores: wo after wp (wp pushed first). Default on for B <= 8: whole model bit-identical (job30/job33),
+    # B=1 4K -0.27 ms/step; B=32 +0.16 ms (job30, ROUTES=text), so off there.
+    named += [("wo_late", int(os.environ.get("GDN_WO_LATE", "1" if B <= 8 else "0")))]
     named += [("xf_split", int(os.environ.get("GDN_XF_SPLIT", "0")))]  # hub xf multicast in 2 halves, both NOCs
     # xf_direct / h_direct: HC cores multicast mixed x, reducers multicast h, without the hub hop (moe_layer pattern)
     named += [
