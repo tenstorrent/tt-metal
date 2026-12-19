@@ -201,6 +201,9 @@ constexpr uint32_t KG = 8 / KH;  // key groups per sub-push
 constexpr bool KRING = NAMED("KRING") != 0;
 constexpr uint32_t KL1 = NAMED("KL1");
 constexpr bool KDUMP = NAMED("KDUMP") != 0;
+// scan4: the key scans (rounds 2 / 3, compaction) load 4 words before using them (the histogram stores may alias the
+// key array for the compiler, so it issued each L1 load after the previous key's store: one load latency per word)
+constexpr bool EXP_SCAN4 = NAMED("EXP_SCAN4") != 0;
 constexpr uint32_t KR = (KRING && KEYCAP > KL1) ? KL1 : KEYCAP;  // keys held in L1
 // kring with a KV pool of <= 65536 blocks: the core's page-table entries as 16-bit block ids (8 KB less at 1M, G=2)
 constexpr bool PT16 = KRING && NAMED("PT16") != 0;
@@ -1299,9 +1302,22 @@ void kernel_main() {
         const uint32_t* keys32 = reinterpret_cast<const uint32_t*>(keys);
         // every key word (2 keys) in order: fn(word index, word); spilled: from DRAM in halves of the ring, the next
         // half read while this one is scanned
+        auto run = [&](const uint32_t* w, uint32_t n0, uint32_t nw, auto&& fn) {
+            uint32_t n = 0;
+            if constexpr (EXP_SCAN4) {
+                for (; n + 4 <= nw; n += 4) {
+                    const uint32_t a = w[n], b = w[n + 1], c = w[n + 2], d = w[n + 3];
+                    fn(n0 + n, a);
+                    fn(n0 + n + 1, b);
+                    fn(n0 + n + 2, c);
+                    fn(n0 + n + 3, d);
+                }
+            }
+            for (; n < nw; ++n) fn(n0 + n, w[n]);
+        };
         auto scan = [&](auto&& fn) {  // words of KPW keys (16-bit: 2, sel24: 1)
             if (!spill) {
-                for (uint32_t n = 0; n < nkeys / KPW; ++n) fn(n, keys32[n]);
+                run(keys32, 0, nkeys / KPW, fn);
                 return;
             }
             constexpr uint32_t HK = KR / 2;
@@ -1318,7 +1334,7 @@ void kernel_main() {
                 invalidate_l1_cache();
                 const uint32_t* w = reinterpret_cast<const uint32_t*>(ring + (c & 1) * HK * KBY);
                 const uint32_t nk = (nkeys - c * HK) < HK ? (nkeys - c * HK) : HK;
-                for (uint32_t n = 0; n < nk / KPW; ++n) fn(c * (HK / KPW) + n, w[n]);
+                run(w, c * (HK / KPW), nk / KPW, fn);
             }
         };
         // ---- one radix round: slices of the local histograms merged over the NoC (core s sums bins
