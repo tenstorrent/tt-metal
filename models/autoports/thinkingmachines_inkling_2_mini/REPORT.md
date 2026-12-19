@@ -1,4 +1,4 @@
-Current item: extend the ordered W13 comparison to 64-token prompt traces | started 2026-12-19 08:39:30 UTC | next: verify full graph and packed rows before changing serving | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: measure 778fb43be3b on real history with adapter tensor equality | started 2026-12-19 08:40:18 UTC | next: verify the 64-row cutoff and packed inputs on 78d00c654d0 | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -21,7 +21,7 @@ The deployed revision is **3d05333c791**. The default settings are in [configura
 | Prefill | At 128, 4,096 and 32,768 tokens, .1692/2.4133/20.9320 s and 1.16/2.78/2.94% useful FPU. | Experts consumed 9.518 s at 32K with a .336 s FPU floor and .604 s DRAM floor. The adapter measured 21.026 s cold at 32K. |
 | HTTP | **73.19 tokens/s** at 128/128, TTFT 211.82 ms, FUNCTIONAL. At B16 the total was 274.68 tokens/s. One-user 4K and 32K TTFT 2.446 and 21.306 s. [All 1,797 decode steps](#cold-http-sweep-at-3d05333c791) used the device sampler. | [22/22 API cases passed](#api-parameter-checks). The one-user 100 ms TTFT target remains open. |
 | FP32 | Short, 32K and 131K reasoning top-1 was 100/97.25/98.39% over 436 matched targets. Mean KL .000353/.002988/.002244 and p95 .000350/.010572/.009349. | [Adapter and bucket results](#adapter-accuracy-at-3d05333c791). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All six resumed sessions were exact. |
-| Evaluations | [Short SWE](#short-swe-evaluation-at-3d05333c791) 2/2 raw and 1/2 audited (50%, Wilson 95% 9.45–90.55%) vs 79.2%. Terminal subset underway. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
+| Evaluations | [Short SWE](#short-swe-evaluation-at-3d05333c791) 2/2 raw and 1/2 audited (50%, Wilson 95% 9.45–90.55%) vs 79.2%. [Terminal 2.1 subset](#terminal-bench-21-subset-at-3d05333c791) 4/9 (44.44%, Wilson 95% 18.88–73.33%) vs 71.6%. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
 
 <details>
 <summary>Earlier speed and accuracy configurations</summary>
@@ -106,37 +106,37 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 487 completed jobs through 2026-12-19 06:36:21 UTC. Total 14.0065 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 491 completed jobs through 2026-12-19 08:39:53 UTC. Total 16.0645 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 07:53:17 UTC
+## Run cost at 2026-12-19 08:42:23 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,303.8650 API-equivalent · 2,462,720,165 tokens
+$1,322.9057 API-equivalent · 2,498,139,550 tokens
 
-16.5128 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+17.3313 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2451328910 | 2432731957 | 0 | 4518127 | 2455847037 | 1302.5935 | 77.6594 |
+| gpt-6.3-astra | 2485902618 | 2466994750 | 0 | 4589067 | 2490491685 | 1321.6235 | 81.5762 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| gpt-6-luna | 548717 | 531279 | 0 | 4238 | 552955 | 0.0092 | 0.2659 |
-| Total (elapsed) | 2458161493 | 2439404529 | 0 | 4558672 | 2462720165 | 1303.8650 | 16.5128 |
+| gpt-6-luna | 1319648 | 1290463 | 0 | 8044 | 1327692 | 0.0198 | 1.2255 |
+| Total (elapsed) | 2493506132 | 2474426506 | 0 | 4633418 | 2498139550 | 1322.9057 | 17.3313 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1034377264 | 1026744869 | 0 | 1755872 | 1036133136 | 541.9920 | 16.5128 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 506740000 | 502725086 | 0 | 969810 | 507709810 | 272.0017 | 15.8100 |
+| main | 1048536358 | 1040808728 | 0 | 1777863 | 1050314221 | 549.2591 | 17.3313 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 522434842 | 518270191 | 0 | 1004976 | 523439818 | 280.8243 | 16.9796 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 540007875 | 535875538 | 0 | 1057214 | 541065089 | 289.6975 | 15.6483 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 544727647 | 540529367 | 0 | 1070997 | 545798644 | 292.6379 | 16.6172 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
-| 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 548717 | 531279 | 0 | 4238 | 552955 | 0.0092 | 0.2659 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 16.2449 |
-| Total (elapsed) | 2458161493 | 2439404529 | 0 | 4558672 | 2462720165 | 1303.8650 | 16.5128 |
+| 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 1319648 | 1290463 | 0 | 8044 | 1327692 | 0.0198 | 1.2255 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 17.2047 |
+| Total (elapsed) | 2493506132 | 2474426506 | 0 | 4633418 | 2498139550 | 1322.9057 | 17.3313 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -560,8 +560,22 @@ $1,303.8650 API-equivalent · 2,462,720,165 tokens
 | run the Terminal-Bench 2.1 subset and finish the second SWE audit | 2582109 | 2558864 | 0 | 4198 | 2586307 | 1.2754 | 0.0436 |
 | measure serial Terminal-Bench 2.1 subset after the short SWE audit | 583040 | 547389 | 0 | 2185 | 585225 | 0.5916 | 0.0161 |
 | extend long decode calibration during serial Terminal-Bench | 481087 | 475006 | 0 | 1725 | 482812 | 0.3077 | 0.0166 |
-| monitor Terminal-Bench 2.1 subset limits and reply quality | 316006 | 314625 | 0 | 595 | 316601 | 0.1607 | 0.1808 |
-| Total (elapsed) | 2458161493 | 2439404529 | 0 | 4558672 | 2462720165 | 1303.8650 | 16.5128 |
+| monitor Terminal-Bench 2.1 subset limits and reply quality | 848666 | 840689 | 0 | 2020 | 850686 | 0.4809 | 0.2705 |
+| account for interrupted eval streams during Terminal-Bench | 1237578 | 1222166 | 0 | 2940 | 1240518 | 0.7298 | 0.0290 |
+| measure serial Terminal-Bench 2.1 task and service outcomes | 1440886 | 1424829 | 0 | 3048 | 1443934 | 0.6634 | 0.0837 |
+| stage optional kernel integrations while Terminal-Bench runs | 1943186 | 1900883 | 0 | 3481 | 1946667 | 1.1962 | 0.0101 |
+| add full vocabulary equality to the prospective kernel comparison | 2933666 | 2902595 | 0 | 5650 | 2939316 | 1.6356 | 0.0172 |
+| monitor Terminal-Bench with the two candidate integrations staged separately | 7002676 | 6940712 | 0 | 23619 | 7026295 | 4.1087 | 0.0665 |
+| triage capped replies and verify staged W13 scheduling | 7154273 | 7116101 | 0 | 9591 | 7163864 | 3.5355 | 0.0638 |
+| monitor the final two Terminal-Bench trials | 6914705 | 6834397 | 0 | 15552 | 6930257 | 3.8705 | 0.1912 |
+| review integrated K expansion and wait for the final task | 248700 | 247966 | 0 | 459 | 249159 | 0.1234 | 0.1501 |
+| measure K helper costs and audit the completed Terminal subset | 1053596 | 1048649 | 0 | 1703 | 1055299 | 0.4226 | 0.0187 |
+| verify the million-token key expansion trial and prepare integration | 647146 | 644360 | 0 | 1317 | 648463 | 0.3327 | 0.0209 |
+| measure paired W13 at 2048 and integrate key helpers for comparison | 525745 | 523697 | 0 | 918 | 526663 | 0.2626 | 0.0085 |
+| profile the opt-in decoder and paired prompt schedules | 1217192 | 1209344 | 0 | 1286 | 1218478 | 0.5980 | 0.0209 |
+| extend the ordered W13 comparison to 64-token prompt traces | 711505 | 707386 | 0 | 1335 | 712840 | 0.3693 | 0.0131 |
+| measure 778fb43be3b on real history with adapter tensor equality | 1781125 | 1772828 | 0 | 2422 | 1783547 | 0.8724 | 0.0348 |
+| Total (elapsed) | 2493506132 | 2474426506 | 0 | 4633418 | 2498139550 | 1322.9057 | 17.3313 |
 
 <!-- /measured-costs -->
 
@@ -2315,3 +2329,20 @@ Full-page expanded control uses the same numerical representation in more memory
 **First paired results.** The first two 2,048-row controls showed zero delta and 3.99–4.00 ms gains per qualifying visit. Check all four, then 1, 17, 64, 128, 512, 1024 and 2047 live rows, including incomplete teams, before selecting any threshold. Estimate .045 h extra device time. At 16 chunks times 12 visits this would save ~.77 s per 32K prefill. The upcoming 32K integrated trial exercises 2,048 rows only above 128, independent of the 1024 choice. New switches opt in only for this trial. No change in deployed settings.
 
 **Short traces.** The first set of W13 tails overturned the 1024-row working threshold. The plain 64/128-row savings were .332/.588 ms per applicable visit, vs a loss at 17 rows. Across the 12 ordered visits, ~4.0/7.1 ms of .169 s at 128 is material, especially on cache hits. Add a diagnostic threshold at 64 and leave the 32-row trace intact. Wait for complete controls across both signs and visits. The same ordered expert schedule applies only to wide traces. Compare serial 128 to packed 2048 prompts, all selected widths and feedback with the full pool. Estimate .035 h implementation plus .08 device h.
+
+### Paired W13 microbenchmark at 4961402e874
+
+All 32 cases preserved all rank-local output words, routing IDs and scales against the controls, including padded tails, two visits and both TP signs. 56.3 s (.0156 h) for the 2048 tests and 84.8 s (.0236 h) for other widths. All changes in µs saved per ordered visit, positive faster. Stage gains are from instrumented traces. Plain gain is from normal traces.
+
+| Live rows | Min | Mean | Max | W13 mean | W2 mean |
+|---:|---:|---:|---:|---:|---:|
+| 1 | −7.29 | −3.54 | −1.16 | −2.12 | .01 |
+| 17 | −65.36 | −45.02 | −35.53 | −35.22 | −2.92 |
+| 64 | 271.05 | 304.29 | 332.06 | 317.04 | −17.86 |
+| 128 | 588.25 | 621.50 | 651.09 | 612.58 | −8.21 |
+| 512 | 1073.64 | 1114.43 | 1158.68 | 1044.02 | 5.11 |
+| 1024 | 2068.31 | 2131.66 | 2224.86 | 1988.40 | −49.94 |
+| 2047 | 4074.92 | 4127.78 | 4175.09 | 3795.26 | .90 |
+| 2048 | 3939.19 | 3980.03 | 3999.51 | 3694.29 | −18.28 |
+
+Project .7642 s saved over 32K and 7.46 ms at 128. The worst average W2 loss was 2.34% of the plain net gain at that width. The threshold test and additional checks in 78d00c654d0 passed 127 host tests. Actual .026 h through hooks. Use the full-pool comparison to test the lower threshold, including the 12 selected prompt widths. No selection until the full decoder runs.

@@ -1,6 +1,6 @@
 # Device job ledger
 
-487 completed jobs through 2026-12-19 06:36:21 UTC. Total 14.0065 device hours.
+491 completed jobs through 2026-12-19 08:39:53 UTC. Total 16.0645 device hours.
 
 Each line measures command start through exit, including JIT, setup, checks, and any triage. Queue time, snapshot setup and post-exit board resets are outside the interval. A zero exit code records completion only. See [REPORT.md](REPORT.md) for estimates, kernel timings, failures, accuracy and decisions.
 
@@ -495,6 +495,10 @@ The shape column lists selected numeric or boolean CLI options. Build references
 | 485 | 12-19 06:18:13 | 1114551c859 | tests.path_precision | qkv-planes 1 route-planes 8 | 166 | 0 | 142.9 | 0.03969 |
 | 486 | 12-19 06:20:36 | 669b80a1832 | tt.wide.sweep | scheduled qkv-planes 1 route-planes 8 | 167 | 0 | 195.7 | 0.05435 |
 | 487 | 12-19 06:25:30 | 3d05333c791 | tests.accuracy | context 1048576 pool 1181696 hybrid resume controls | – | 0 | 651.4 | 0.18096 |
+| 488 | 12-19 06:36:24 | 3d05333c791 | serving.verify | context 1048576 pool 1048576 speed-long speed-buckets controls evaluation evaluation | – | 0 | 7136.0 | 1.98222 |
+| 489 | 12-19 08:35:20 | 85bfc3050dc | tt.attention.key_probe |  | – | 0 | 131.6 | 0.03655 |
+| 490 | 12-19 08:37:32 | 4961402e874 | tt.moe.prefill.scaled_probe | group route-planes 8 visits 0 5 rows 2048 | – | 0 | 56.3 | 0.01564 |
+| 491 | 12-19 08:38:28 | 4961402e874 | tt.moe.prefill.scaled_probe | group route-planes 8 visits 0 5 rows 1 17 64 128 512 1024 2047 | – | 0 | 84.8 | 0.02356 |
 
 ## Explicit kernel options
 
