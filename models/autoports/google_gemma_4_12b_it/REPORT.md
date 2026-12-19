@@ -97,6 +97,10 @@ Synced part-by-part pass at 4096 (eager, a device sync after every op): matmuls 
 Fresh random token prompts (no prefix-cache hits), ignore_eos, greedy on the device sampler (host-sampled share 0%);
 each case waits for an idle server first. Per-user tok/s = 1000 / mean ms per token after the first; "steady" = the
 window in which every request decodes. work/final/dcf77205c21/bench/served_bench.json (01:15Z on 12-19).
+Repeated on the final commit 71997481125 (02:52Z; decode attention change only, prefill code identical): 128/128 34.7
+tok/s per user (28.85 ms/token), TTFT mean 0.109 s over 3 warm repeats of which the last was 0.079 s (one repeat
+was slow; per-repeat values are kept from f366418844a on), 4096/256 32.0, 32768/256 31.1 (TTFT 10.36 s), 16 × 4096/512
+330 tok/s steady (20.6 per user): the same as dcf77205c21 within noise.
 
 | case | TTFT (s) | tok/s per user | tok/s total (steady) |
 |---|---|---|---|
