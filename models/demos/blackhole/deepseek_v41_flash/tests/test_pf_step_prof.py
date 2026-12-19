@@ -176,6 +176,8 @@ def _first_of(out):
     if out is None:
         return None
     t = torch.as_tensor(out)
+    if t.numel() == 0:
+        return None
     if t.dim() >= 2 and t.shape[-1] > 1:
         v = t.reshape(-1).float().contiguous()
         return [int(v.argmax()), hashlib.sha1(v.numpy().tobytes()).hexdigest()]
@@ -281,16 +283,24 @@ class Driver:
             return self._request(name, slot, ids, start, prof, pipe)
         out = None
         names = [x for x in AB.split(",") if x]  # (several switches flip together)
+
+        def arm(v, lg):
+            for x in names:
+                os.environ[x] = v
+            LOGITS[0] = lg
+
+        out = None
+        # timing: every run gets new tokens after ``start`` (the same tokens again find the host's Engram table rows in the CPU caches)
         for rep in range(AB_REPS):
-            for v in ("0", "1"):
-                for x in names:
-                    os.environ[x] = v
-                for lg in (False, True):
-                    LOGITS[0] = lg
-                    out = self._request(f"{name}[ab={v}{',logits' if lg else ''}]#{rep}", slot, ids, start, prof, pipe)
-        for x in names:
-            os.environ[x] = "0"
-        LOGITS[0] = False
+            for v in ("0", "1") if rep % 2 == 0 else ("1", "0"):
+                arm(v, False)
+                fresh = list(ids[:start]) + _ids(len(ids) - start, 7919 * (rep + 1) + 104729 * int(v) + len(ids))
+                out = self._request(f"{name}[ab={v}]#{rep}", slot, fresh, start, prof, pipe)
+        # exactness: the same tokens with the switch off and on, host logits
+        for v in ("0", "1"):
+            arm(v, True)
+            self._request(f"{name}[ab={v},logits]", slot, ids, start, prof, pipe)
+        arm("0", False)
         return out
 
     def _request(self, name, slot, ids, start=0, prof=None, pipe=False):
