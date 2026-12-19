@@ -116,6 +116,7 @@ class DSA:
     sparse_table = False
     team_refine = False
     rank_window = False
+    pair_digits = False
     retained_pairs = False
     window_stream = False
     pilot_bins = False
@@ -320,6 +321,7 @@ class DSA:
                     sparse_table=self.sparse_table,
                     team_refine=self.team_refine,
                     rank_window=self.rank_window,
+                    pair_digits=self.pair_digits,
                     retained_pairs=self.retained_pairs,
                     window_stream=self.window_stream,
                     pilot_bins=self.pilot_bins,

@@ -218,6 +218,7 @@ def run(
     sparse_table,
     team_refine,
     rank_window,
+    pair_digits,
     retained_pairs,
     window_stream,
     pilot_bins,
@@ -476,6 +477,7 @@ def run(
         sparse_table=sparse_table,
         team_refine=team_refine,
         rank_window=rank_window,
+        pair_digits=pair_digits,
         retained_pairs=retained_pairs,
         window_stream=window_stream,
         pilot_bins=pilot_bins,
@@ -728,6 +730,7 @@ def run(
                     "team_refine": False,
                     "lane_cutoff": False,
                     "rank_window": False,
+                    "pair_digits": False,
                 },
             )
         reference()
@@ -1032,6 +1035,7 @@ def check_case(mesh, args, ckpt, path):
                 a.sparse_table,
                 a.team_refine,
                 a.rank_window,
+                a.pair_digits,
                 a.retained_pairs,
                 a.window_stream,
                 a.pilot_bins,
@@ -1154,6 +1158,7 @@ def main():
     parser.add_argument("--sparse-table", action="store_true")
     parser.add_argument("--team-refine", action="store_true")
     parser.add_argument("--rank-window", action="store_true")
+    parser.add_argument("--pair-digits", action="store_true")
     parser.add_argument("--retained-pairs", action="store_true")
     parser.add_argument("--window-stream", action="store_true")
     parser.add_argument("--pilot-bins", action="store_true")

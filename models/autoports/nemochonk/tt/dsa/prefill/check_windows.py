@@ -130,6 +130,7 @@ def check(mesh, ckpt, args):
             pair.stage.sparse_table = False
             pair.stage.team_refine = False
             pair.stage.rank_window = False
+            pair.stage.pair_digits = False
             pair.stage.retained_pairs = False
             pair.stage.window_stream = False
             pair.stage.pilot_bins = False

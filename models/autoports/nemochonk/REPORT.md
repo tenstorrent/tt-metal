@@ -1,4 +1,4 @@
-Current item: Reduce serial W2 release among GDP projection workers | Started 2026-12-19T03:45:50Z | Next: Simulate both projection barriers and compare with inline writes | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Fuse final index remapping with both chronological histograms | Started 2026-12-19T03:49:59Z | Next: Check ties, duplicate IDs and 1M windows before timing | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2794,3 +2794,31 @@ The C++ host simulation exercised both kernels on 200 shuffled
 placements per mode, 64,000 worker-phase deliveries with
 exactly one sender each. ASan, UBSan and 303 + 7 CPU tests
 clean. Preparation 0.04 h plus device comparison pending.
+
+#### Chronological sparse attention merge, Dec 19 03:49 UTC
+
+1797646773 P811008 takes 13.424 µs per query including
+7.448 through the scan and 9.422 to index arrival. The
+remaining 1.974 µs between these events includes transport,
+ranking, refinement and two stable 10-bit passes over
+2,048 selected positions per owner row. Focus on the last
+operation. Remapping offsets to absolute positions and two
+histogram sweeps load 8192 words of IDs or counters plus
+two TOP loads of the positions being counted. Fuse both
+histograms with remapping to remove 4096 reads and two loop
+branches per winner. Bounding 20 cycles per winner at
+1.35 GHz and 512 queries per program gives 0.059 µs/query
+or 0.43 s over 917,504 rows × 8 layers (ceiling for this
+assumption). Expect .02–.05 µs per query. Reuse CUTOFF
+above the still-live IDs. Apply only at 131072–1048575,
+retaining the bitset path below 131072. Estimate .10 h
+engineering plus .02 h on-device. Study of selection,
+transport and earlier results took .022 h.
+
+03:50 UTC. Host ASan/UBSan comparison matched 8,388,608
+positions across 4096 rows, 4 and 6 shards. Includes exact
+collisions in both histograms, repeated positions, endpoints,
+partial last bins, preservation of original candidate IDs
+and scratch canaries. All 303 + 7 CPU tests pass. 0.016 h
+implementation after the study. Compare to the paired
+mask, skew, team-refine and rank-window trace unchanged.

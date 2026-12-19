@@ -9,6 +9,9 @@
 #endif
 
 namespace pf {
+#ifdef NEMO_PAIR_DIGITS
+#include "pair_digits.hpp"
+#endif
 // Scores are immutable until refinement. A crossing edge bucket can
 // contain many exponents, so fall back to the full-key selector for
 // that case. The interior has exactly 16 bits left after its digit.
@@ -185,6 +188,14 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
         if (!ready) {
             rank_merge<Offset>(scores, result, scratch, count, hist);
         }
+#ifdef NEMO_PAIR_DIGITS
+        if (first + r >= 131072 && first + r < 1048576) {
+            // The candidate scores have expired. The original IDs stay
+            // live, and the 8 KiB histogram above them is private.
+            pair_digits::order(result, ids, scores, hist, first + r);
+            continue;
+        }
+#endif
         for (uint32_t k = 0; k < TOP; ++k) {
             words(result)[k] = words(ids)[words(result)[k]];
         }
