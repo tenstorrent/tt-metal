@@ -19,7 +19,7 @@ from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.ideogram4.pipeline_ideogram4 import Ideogram4Pipeline
-from ....utils.test import line_params, ring_params
+from ....utils.test import preset_row
 
 # The pipeline needs the gated fp8 checkpoint (create_pipeline raises ValueError without it);
 # skip (don't error) when it isn't configured, matching the component tests.
@@ -28,9 +28,6 @@ _NEEDS_WEIGHTS = pytest.mark.skipif(
 )
 
 PROMPT = "a watercolor painting of a red panda reading a book under a cherry tree, soft morning light"
-
-_LINE_PIPE = {**line_params, "l1_small_size": 32768, "trace_region_size": 60000000}
-_RING_PIPE = {**ring_params, "l1_small_size": 32768, "trace_region_size": 60000000}
 
 # Conservative upper-bound targets (seconds), program-cache warm, 512px V4_TURBO_12. Generous
 # placeholders that catch a gross (>~2x) regression without flaking; tighten once stable CI
@@ -41,20 +38,22 @@ _PERF_TARGETS = {
 }
 
 
-# Parallel config (tp/sp/num_links/topology) is DISCOVERED from the mesh shape via
-# Ideogram4Pipeline._PRESETS, so the perf test only picks a mesh shape + its device_params.
 @_NEEDS_WEIGHTS
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"),
+    ("mesh_device", "device_params", "pipeline_config"),
     [
-        pytest.param((2, 4), _LINE_PIPE, id="sp4tp2"),  # BH loudbox 2x4: SP4 x TP2
-        pytest.param((4, 8), _RING_PIPE, id="bh_galaxy_sp8tp4"),  # BH Galaxy: TP4 x SP8 (Ring)
+        # BH loudbox 2x4: SP4 x TP2
+        preset_row(Ideogram4Pipeline, (2, 4), device={"trace_region_size": 60000000}, id="sp4tp2"),
+        # BH Galaxy: TP4 x SP8 (Ring)
+        preset_row(Ideogram4Pipeline, (4, 8), device={"trace_region_size": 60000000}, id="bh_galaxy_sp8tp4"),
     ],
-    indirect=True,
+    indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(("height", "width", "preset"), [(512, 512, "V4_TURBO_12")], ids=["512px_turbo12"])
-def test_latency(*, mesh_device, is_ci_env, height, width, preset) -> None:
-    pipe = Ideogram4Pipeline.create_pipeline(mesh_device=mesh_device, height=height, width=width, run_warmup=False)
+def test_latency(*, mesh_device, pipeline_config, is_ci_env, height, width, preset) -> None:
+    pipe = Ideogram4Pipeline.create_pipeline(
+        mesh_device=mesh_device, height=height, width=width, pipeline_config=pipeline_config, run_warmup=False
+    )
 
     pipe.warmup(sizes=[(width, height)])  # compiles everything and captures the step trace
     profiler = BenchmarkProfiler()

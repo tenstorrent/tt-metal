@@ -16,7 +16,7 @@ import pytest
 from loguru import logger
 
 from ....pipelines.ideogram4.pipeline_ideogram4 import Ideogram4Pipeline
-from ....utils.test import line_params, ring_params
+from ....utils.test import preset_row
 
 # The pipeline needs the gated fp8 checkpoint (create_pipeline raises ValueError without it);
 # skip (don't error) when it isn't configured, matching the component tests.
@@ -90,32 +90,29 @@ PROMPT = _typography_prompt_json()
 
 # Trace region for the per-branch transformer-forward traces (cond + uncond).
 # 60MB headroom; bump if "trace region" OOM at higher resolution.
-# l1_small_size=32KB: only the VAE conv draws from L1_SMALL (proven sufficient in the VAE tests);
-# the denoiser matmuls use none, so 64KB over-reserved the shared L1 region and made the SP4xTP2
-# path's resident ring/all-gather buffers clash with the matmul circular buffers.
 # These tests run untraced (traced=False, run_warmup=False), so the trace region is unused. Serving
 # warms and keeps traces: open the mesh with required_trace_region_size(mesh_shape) for that.
-_LINE_PIPE = {**line_params, "l1_small_size": 32768, "trace_region_size": 60000000}
-_RING_PIPE = {**ring_params, "l1_small_size": 32768, "trace_region_size": 60000000}
-
-
-# Pipeline mesh configs: the parallel config (tp/sp/num_links/topology) is DISCOVERED from the
-# mesh shape via Ideogram4Pipeline._PRESETS, so tests only pick a mesh shape + its device_params.
+# Pipeline rows: [mesh, its device params, its pipeline config (the shape's preset)].
 _PIPE_CONFIGS = [
-    pytest.param((2, 4), _LINE_PIPE, id="sp4tp2"),  # BH loudbox 2x4: SP4 x TP2
-    pytest.param((4, 8), _RING_PIPE, id="bh_galaxy_sp8tp4"),  # BH Galaxy: TP4 x SP8 (Ring)
+    # BH loudbox 2x4: SP4 x TP2
+    preset_row(Ideogram4Pipeline, (2, 4), device={"trace_region_size": 60000000}, id="sp4tp2"),
+    # BH Galaxy: TP4 x SP8 (Ring)
+    preset_row(Ideogram4Pipeline, (4, 8), device={"trace_region_size": 60000000}, id="bh_galaxy_sp8tp4"),
 ]
 
 
 @_NEEDS_WEIGHTS
-@pytest.mark.parametrize(("mesh_device", "device_params"), _PIPE_CONFIGS, indirect=True)
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), _PIPE_CONFIGS, indirect=["mesh_device", "device_params"]
+)
 @pytest.mark.parametrize(
     ("height", "width"), [(512, 512), (1024, 1024), (2048, 2048)], ids=["512px", "1024px", "2048px"]
 )
 @pytest.mark.parametrize("preset", ["V4_TURBO_12", "V4_QUALITY_48"])
-def test_pipeline_class(*, mesh_device, height, width, preset) -> None:
-    # Parallel config is discovered from the mesh shape (_PRESETS); no per-test tp/sp/links wiring.
-    pipe = Ideogram4Pipeline.create_pipeline(mesh_device=mesh_device, height=height, width=width, run_warmup=False)
+def test_pipeline_class(*, mesh_device, pipeline_config, height, width, preset) -> None:
+    pipe = Ideogram4Pipeline.create_pipeline(
+        mesh_device=mesh_device, height=height, width=width, pipeline_config=pipeline_config, run_warmup=False
+    )
     img = pipe(prompts=[PROMPT], preset=preset, seed=1234, traced=False)[0]
 
     out_dir = os.environ.get("IDEOGRAM4_OUT_DIR", "generated")
@@ -129,14 +126,18 @@ def test_pipeline_class(*, mesh_device, height, width, preset) -> None:
 
 
 @_NEEDS_WEIGHTS
-@pytest.mark.parametrize(("mesh_device", "device_params"), _PIPE_CONFIGS, indirect=True)
-def test_2048_presets(*, mesh_device) -> None:
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), _PIPE_CONFIGS, indirect=["mesh_device", "device_params"]
+)
+def test_2048_presets(*, mesh_device, pipeline_config) -> None:
     """UNTRACED 2048px generation across all 3 sampler presets, saved for manual review.
 
     Builds the pipeline ONCE and loops the presets (avoids a per-preset model reload).
     Untraced (traced=False) per the serving plan; 2048px doesn't benefit from tracing.
     """
-    pipe = Ideogram4Pipeline.create_pipeline(mesh_device=mesh_device, height=2048, width=2048, run_warmup=False)
+    pipe = Ideogram4Pipeline.create_pipeline(
+        mesh_device=mesh_device, height=2048, width=2048, pipeline_config=pipeline_config, run_warmup=False
+    )
     for preset in ("V4_TURBO_12", "V4_DEFAULT_20", "V4_QUALITY_48"):
         img = pipe(prompts=[PROMPT], preset=preset, seed=1234, traced=False)[0]
         out_dir = os.environ.get("IDEOGRAM4_OUT_DIR", "generated")

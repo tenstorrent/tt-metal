@@ -32,16 +32,12 @@ from ....pipelines.ideogram4.pipeline_ideogram4 import (
     Ideogram4PipelineConfig,
     required_trace_region_size,
 )
-from ....utils.test import ring_params
+from ....utils.test import preset_row
 from ....utils.tracing import Tracer
 
 _NEEDS_WEIGHTS = pytest.mark.skipif(
     not os.environ.get("IDEOGRAM4_WEIGHTS"), reason="IDEOGRAM4_WEIGHTS not set (gated fp8 checkpoint)"
 )
-# The trace region a server must open the mesh with for the default warmup, as published.
-_SERVE_PIPE = {**ring_params, "l1_small_size": 32768, "trace_region_size": required_trace_region_size((4, 8))}
-# What test_pipeline_class opens the mesh with: too small for the default warmup's kept traces.
-_SMALL_TRACE_PIPE = {**ring_params, "l1_small_size": 32768, "trace_region_size": 60000000}
 
 PROMPT = "A red apple on a wooden table."
 SEED = 123
@@ -49,9 +45,12 @@ SEED = 123
 
 @_NEEDS_WEIGHTS
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"), [((4, 8), _SERVE_PIPE)], indirect=True, ids=["bh_galaxy_sp8tp4"]
+    ("mesh_device", "device_params", "pipeline_config"),
+    # The trace region a server must open the mesh with for the default warmup, as published.
+    [preset_row(Ideogram4Pipeline, (4, 8), id="bh_galaxy_sp8tp4")],
+    indirect=["mesh_device", "device_params"],
 )
-def test_default_warmup(*, mesh_device, expect_error, monkeypatch) -> None:
+def test_default_warmup(*, mesh_device, pipeline_config, expect_error, monkeypatch) -> None:
     out = Path(os.environ.get("IDEOGRAM_SERVE_OUT", "ideogram4_default_warmup"))
     (out / "images").mkdir(parents=True, exist_ok=True)
 
@@ -66,13 +65,13 @@ def test_default_warmup(*, mesh_device, expect_error, monkeypatch) -> None:
 
     monkeypatch.setattr(Ideogram4Pipeline, "warmup", timed_warmup)
 
-    assert Ideogram4PipelineConfig.default(mesh_shape=mesh_device.shape).resolutions == SERVING_SIZES
+    assert Ideogram4PipelineConfig.default(mesh_shape=mesh_device.shape, **pipeline_config).resolutions == SERVING_SIZES
     trace_view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.TRACE)
     trace_reserved = trace_view.total_bytes_per_bank * trace_view.num_banks
     assert trace_reserved >= required_trace_region_size(mesh_device.shape) == 128_000_000
 
     start = time.perf_counter()
-    pipe = Ideogram4Pipeline.create_pipeline(mesh_device=mesh_device)
+    pipe = Ideogram4Pipeline.create_pipeline(mesh_device=mesh_device, pipeline_config=pipeline_config)
     load_s = time.perf_counter() - start
     dev = pipe.mesh_device  # sync the pipeline's submesh, never the parent mesh
 
@@ -145,9 +144,12 @@ class _WeightsLoad(Exception):
 
 @_NEEDS_WEIGHTS
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"), [((4, 8), _SMALL_TRACE_PIPE)], indirect=True, ids=["bh_galaxy_sp8tp4"]
+    ("mesh_device", "device_params", "pipeline_config"),
+    # What test_pipeline_class opens the mesh with: too small for the default warmup's kept traces.
+    [preset_row(Ideogram4Pipeline, (4, 8), device={"trace_region_size": 60000000}, id="bh_galaxy_sp8tp4")],
+    indirect=["mesh_device", "device_params"],
 )
-def test_trace_region_too_small(*, mesh_device, expect_error, monkeypatch) -> None:
+def test_trace_region_too_small(*, mesh_device, pipeline_config, expect_error, monkeypatch) -> None:
     def no_load(*args, **kwargs):
         raise _WeightsLoad
 
@@ -155,7 +157,7 @@ def test_trace_region_too_small(*, mesh_device, expect_error, monkeypatch) -> No
     # instead of loading them.
     monkeypatch.setattr(pipeline_ideogram4, "create_submeshes", no_load)
     with expect_error(ValueError, "needs 128 MB; open the mesh with trace_region_size >= 128000000"):
-        Ideogram4Pipeline.create_pipeline(mesh_device=mesh_device)
+        Ideogram4Pipeline.create_pipeline(mesh_device=mesh_device, pipeline_config=pipeline_config)
     # Without the default warmup, the same mesh gets past the check to the load.
     with expect_error(_WeightsLoad, ""):
-        Ideogram4Pipeline.create_pipeline(mesh_device=mesh_device, run_warmup=False)
+        Ideogram4Pipeline.create_pipeline(mesh_device=mesh_device, pipeline_config=pipeline_config, run_warmup=False)

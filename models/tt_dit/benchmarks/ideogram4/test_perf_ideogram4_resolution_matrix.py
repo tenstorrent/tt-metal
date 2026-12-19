@@ -51,7 +51,7 @@ import ttnn
 
 from ...pipelines.events import SectionTimer
 from ...pipelines.ideogram4.pipeline_ideogram4 import Ideogram4Pipeline
-from .test_perf_ideogram4_gpu_bench import _RING_PIPE, _git_rev
+from .test_perf_ideogram4_gpu_bench import _RING_ROW, _git_rev
 
 _REQUIRED = ("IDEOGRAM4_WEIGHTS", "IDEOGRAM_MATRIX_CAPTION")
 _NEEDS_INPUTS = pytest.mark.skipif(
@@ -83,9 +83,9 @@ RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"]
 
 @_NEEDS_INPUTS
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"), [((4, 8), _RING_PIPE)], indirect=True, ids=["bh_galaxy_sp8tp4"]
+    ("mesh_device", "device_params", "pipeline_config"), [_RING_ROW], indirect=["mesh_device", "device_params"]
 )
-def test_resolution_matrix(*, mesh_device) -> None:
+def test_resolution_matrix(*, mesh_device, pipeline_config) -> None:
     caption_path = Path(os.environ["IDEOGRAM_MATRIX_CAPTION"])
     tiers = os.environ.get("IDEOGRAM_MATRIX_TIERS", "1K,2K").split(",")
     ratios = os.environ.get("IDEOGRAM_MATRIX_RATIOS", ",".join(RATIOS)).split(",")
@@ -101,7 +101,11 @@ def test_resolution_matrix(*, mesh_device) -> None:
 
     t0 = time.perf_counter()
     pipe = Ideogram4Pipeline.create_pipeline(
-        mesh_device=mesh_device, height=sizes[0][3], width=sizes[0][2], run_warmup=False
+        mesh_device=mesh_device,
+        height=sizes[0][3],
+        width=sizes[0][2],
+        pipeline_config=pipeline_config,
+        run_warmup=False,
     )
     load_s = time.perf_counter() - t0
     if traced:
