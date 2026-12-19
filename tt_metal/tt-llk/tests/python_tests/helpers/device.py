@@ -353,9 +353,6 @@ def exalens_device_setup(chip_arch, location="0,0", device_id=0):
     ops = debug_tensix.device.instructions
 
     if chip_arch == ChipArchitecture.BLACKHOLE:
-        get_register_store(location, device_id).write_register(
-            "RISCV_DEBUG_REG_DEST_CG_CTRL", 0
-        )
         debug_tensix.inject_instruction(ops.TT_OP_ZEROACC(3, 0, 0, 1, 0), 0)
     else:
         debug_tensix.inject_instruction(ops.TT_OP_ZEROACC(3, 0, 0), 0)

@@ -155,9 +155,6 @@ TT_ALWAYS_INLINE void device_setup()
     }
     cfg_regs[TRISC_RESET_PC_OVERRIDE_Reset_PC_Override_en_ADDR32] = 0b111;
 #endif
-#if defined(ARCH_BLACKHOLE) && !defined(ARCH_QUASAR) // Ugly hack for now
-    ckernel::reg_write(RISCV_DEBUG_REG_DEST_CG_CTRL, 0);
-#endif
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
     TTI_ZEROACC(ckernel::p_zeroacc::CLR_ALL, 0, 0, 1, 0);
 #else
