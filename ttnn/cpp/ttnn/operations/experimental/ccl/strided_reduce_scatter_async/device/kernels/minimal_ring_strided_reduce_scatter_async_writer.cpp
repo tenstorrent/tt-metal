@@ -120,6 +120,11 @@ void kernel_main() {
     const uint32_t slice_Ht_per_core = ttnn::runtime_length::div_up(slice_Ht, mm_cores_y);
     const uint32_t mm_M_unit_blocks_per_core = ttnn::runtime_length::div_up(slice_Ht_per_core, mm_block_ht);
     const uint32_t output_batch_num_pages = slice_C * slice_Ht * slice_Wt;
+#ifdef RS_SCATTER_ROWS
+    // Row scatter: each slice is slice_Ht / ring_size rows of the full width, from every N block.
+    const uint32_t rows_per_slice = slice_Ht / ring_size;
+    constexpr uint32_t mm_N_full_blocks_per_slice = (input_tensor_Wt + N_full_block_wt - 1) / N_full_block_wt;
+#endif
     const bool mux_connection_valid = get_arg_val<uint32_t>(arg_idx++) == 1;
     const bool is_termination_master = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t fabric_mux_x = get_arg_val<uint32_t>(arg_idx++);
@@ -300,14 +305,24 @@ void kernel_main() {
                         const uint32_t actual_slice_idx = wrap_slice_idx(slice_idx, direction, ring_size);
                         CircularBuffer& cb_output = i > 0 ? cb_compute_output : cb_reader_output;
 
+#ifdef RS_SCATTER_ROWS
+                        const auto row_cores =
+                            get_row_slice_cores(actual_slice_idx, rows_per_slice, tiles_ht_per_core, mm_cores_y);
+                        const uint32_t slice_row_begin = actual_slice_idx * rows_per_slice;
+#else
                         const auto [mm_N_full_blocks_per_slice, cols_before_actual_slice] =
                             get_slice_N_block_info(actual_slice_idx, slice_Wt, N_full_block_wt);
+#endif
 
                         for (uint32_t chunk_piece_idx = 0; chunk_piece_idx < mm_N_full_blocks_per_slice;
                              chunk_piece_idx++) {
                             uint32_t tile_row_in_mm_M_unit_block = 0;
                             uint32_t chunk_col_in_tiles = 0;
+#ifdef RS_SCATTER_ROWS
+                            uint32_t mm_core_idx = row_cores.first;
+#else
                             uint32_t mm_core_idx = 0;
+#endif
                             get_next_tile_coordinates(
                                 tile_row_in_mm_M_unit_block,
                                 chunk_col_in_tiles,
@@ -320,7 +335,11 @@ void kernel_main() {
                                 chunk_col_in_tiles,
                                 mm_core_idx,
                                 effective_advance_by_tiles,
+#ifdef RS_SCATTER_ROWS
+                                row_cores.last,
+#else
                                 last_mm_core_idx,
+#endif
                                 effective_subchunk_size,
                                 effective_chunk_width_in_tiles);
 
@@ -361,6 +380,23 @@ void kernel_main() {
                                             tiles_ht_per_core,
                                             mm_block_ht,
                                             chunk_width_in_tiles);
+#ifdef RS_SCATTER_ROWS
+                                        // slice_row / slice_col: the tile's row and column in the whole matrix;
+                                        // the output holds the slice's rows only.
+                                        if (slice_row >= slice_row_begin &&
+                                            slice_row < slice_row_begin + rows_per_slice &&
+                                            slice_col < input_tensor_Wt) {
+                                            global_tile_idxs[num_in_bounds_tiles] =
+                                                slice_row * input_tensor_Wt + slice_col;
+                                            valid_l1_addrs[num_in_bounds_tiles] =
+                                                l1_read_addr + packet_slot * page_size;
+                                            if (num_in_bounds_tiles == 0) {
+                                                slice_tile_idx_first =
+                                                    (slice_row - slice_row_begin) * input_tensor_Wt + slice_col;
+                                            }
+                                            ++num_in_bounds_tiles;
+                                        }
+#else
                                         if (slice_row < slice_Ht && slice_col >= cols_before_actual_slice &&
                                             slice_col < cols_before_actual_slice + slice_Wt) {
                                             global_tile_idxs[num_in_bounds_tiles] =
@@ -378,6 +414,7 @@ void kernel_main() {
                                             }
                                             ++num_in_bounds_tiles;
                                         }
+#endif
                                         get_next_tile_coordinates(
                                             tile_row_in_mm_M_unit_block,
                                             chunk_col_in_tiles,
