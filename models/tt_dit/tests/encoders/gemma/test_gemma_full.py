@@ -162,17 +162,38 @@ def _encode_prompts_reference(
 
 # 2x4 drives the encoder's TP all-gathers over CCL, which needs the 1D fabric up;
 # 1x1 is single-chip with no CCL, so it must run without fabric.
+# dynamic_load=False keeps the encoder resident so the whole-encode trace (default when resident) is exercised.
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"),
+    ("mesh_device", "device_params", "pipeline_config"),
     [
-        pytest.param((1, 1), {"l1_small_size": 8192}, id="1x1"),
-        pytest.param((1, 8), {"l1_small_size": 8192, "fabric_config": ttnn.FabricConfig.FABRIC_1D}, id="1x8"),
-        pytest.param((2, 4), {"l1_small_size": 8192, "fabric_config": ttnn.FabricConfig.FABRIC_1D}, id="2x4"),
-        pytest.param((4, 8), {"l1_small_size": 8192, "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}, id="4x8"),
+        pytest.param(
+            (1, 1),
+            {"l1_small_size": 8192},
+            LTXPipeline.get_pipeline_config((1, 1), dynamic_load=False),
+            id="1x1",
+        ),
+        pytest.param(
+            (1, 8),
+            {"l1_small_size": 8192, "fabric_config": ttnn.FabricConfig.FABRIC_1D},
+            LTXPipeline.get_pipeline_config((1, 8), dynamic_load=False),
+            id="1x8",
+        ),
+        pytest.param(
+            (2, 4),
+            {"l1_small_size": 8192, "fabric_config": ttnn.FabricConfig.FABRIC_1D},
+            LTXPipeline.get_pipeline_config((2, 4), dynamic_load=False),
+            id="2x4",
+        ),
+        pytest.param(
+            (4, 8),
+            {"l1_small_size": 8192, "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING},
+            LTXPipeline.get_pipeline_config((4, 8), dynamic_load=False),
+            id="4x8",
+        ),
     ],
     indirect=["mesh_device", "device_params"],
 )
-def test_gemma_encoder(*, mesh_device):
+def test_gemma_encoder(*, mesh_device, pipeline_config):
     # _gemma_path falls back to the bare repo id, which from_pretrained resolves cache-then-hub.
     # Gating an os.path.isdir on it made that fallback dead and skipped before any HF call.
     gemma = _gemma_path()
@@ -180,10 +201,9 @@ def test_gemma_encoder(*, mesh_device):
     if not ckpt:
         pytest.skip("LTX checkpoint not found")
 
-    # Bare pipeline: checkpoint_name=None skips the heavy transformer/VAE load. dynamic_load=False
-    # keeps the encoder resident so the whole-encode trace (default when resident) is exercised.
+    # Bare pipeline: checkpoint_name=None skips the heavy transformer/VAE load.
     pipe = LTXPipeline.create_pipeline(
-        mesh_device, checkpoint_name=None, gemma_path=gemma, mode="av", dynamic_load=False
+        mesh_device=mesh_device, checkpoint_name=None, gemma_path=gemma, pipeline_config=pipeline_config, mode="av"
     )
 
     # On-device Gemma encoder (full 48 layers) and connectors; the connector weights are read from
@@ -261,7 +281,7 @@ def test_prof_gemma_ltx_devicetime(mesh_device, device_params):
     if not ckpt:
         pytest.skip("LTX checkpoint not found")
 
-    pipe = LTXPipeline.create_pipeline(mesh_device, checkpoint_name=None, gemma_path=gemma, mode="av")
+    pipe = LTXPipeline.create_pipeline(mesh_device=mesh_device, checkpoint_name=None, gemma_path=gemma, mode="av")
     _load_encoder_pair(pipe, ckpt)
 
     # Flush after each decoder layer plus the feature extractor and each connector — keeps every

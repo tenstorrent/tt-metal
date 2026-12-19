@@ -44,22 +44,17 @@ def _default_distilled_lora() -> str:
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), True)],
 )
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, num_links, device_params, topology, is_fsdp, dynamic_load",
+    "mesh_device, device_params, pipeline_config",
     LTX_TWO_STAGES_MESH_PARAMS_DL,
     indirect=["mesh_device", "device_params"],
 )
 def test_pipeline_two_stages(
     mesh_device,
-    sp_axis,
-    tp_axis,
-    num_links,
-    dynamic_load,
-    topology,
-    is_fsdp,
+    pipeline_config,
     no_prompt,
 ):
     """LTX-2.3 22B 2-stage AV pipeline: full-guidance s1 + distilled-LoRA s2 refine."""
-    skip_if_unsupported_num_links(mesh_device, num_links)
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
     ckpt = default_ltx_checkpoint("ltx-2.3-22b-dev.safetensors")
     distilled_lora = _default_distilled_lora()
     gemma = default_ltx_gemma()
@@ -78,12 +73,7 @@ def test_pipeline_two_stages(
         mesh_device=mesh_device,
         checkpoint_name=ckpt,
         gemma_path=gemma,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        num_links=num_links,
-        dynamic_load=dynamic_load,
-        topology=topology,
-        is_fsdp=is_fsdp,
+        pipeline_config=pipeline_config,
         distilled_lora_path=distilled_lora,
         run_warmup=run_warmup,
         num_frames=num_frames,
@@ -119,9 +109,9 @@ def test_pipeline_two_stages(
             height=height,
             width=width,
             mesh_shape=mesh_shape,
-            sp_axis=sp_axis,
-            tp_axis=tp_axis,
-            topology=topology,
+            sp_axis=pipeline_config["sp"][1],
+            tp_axis=pipeline_config["tp"][1],
+            topology=pipeline_config["topology"],
             output_path=output_filename,
             prompt=prompt,
             # This is the text-only two-stages test; the I2V rate is reported by
@@ -145,18 +135,13 @@ def test_pipeline_two_stages(
 # I2V smoke test (image + text -> video)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, num_links, device_params, topology, is_fsdp, dynamic_load",
+    "mesh_device, device_params, pipeline_config",
     LTX_TWO_STAGES_I2V_MESH_PARAMS_DL,
     indirect=["mesh_device", "device_params"],
 )
 def test_pipeline_two_stages_i2v_smoke(
     mesh_device,
-    sp_axis,
-    tp_axis,
-    num_links,
-    dynamic_load,
-    topology,
-    is_fsdp,
+    pipeline_config,
 ):
     """End-to-end I2V smoke: generate(images=[(img, 0, 1.0)]) produces a non-empty MP4 whose
     first frame correlates with the conditioning image.
@@ -168,7 +153,7 @@ def test_pipeline_two_stages_i2v_smoke(
     if not image_path or not os.path.exists(image_path):
         pytest.skip(f"conditioning image not found: {image_path!r} (set LTX_I2V_IMAGE)")
 
-    skip_if_unsupported_num_links(mesh_device, num_links)
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
 
     ckpt = default_ltx_checkpoint("ltx-2.3-22b-dev.safetensors")
     distilled_lora = _default_distilled_lora()
@@ -188,12 +173,7 @@ def test_pipeline_two_stages_i2v_smoke(
         mesh_device=mesh_device,
         checkpoint_name=ckpt,
         gemma_path=gemma,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        num_links=num_links,
-        dynamic_load=dynamic_load,
-        topology=topology,
-        is_fsdp=is_fsdp,
+        pipeline_config=pipeline_config,
         distilled_lora_path=distilled_lora,
         run_warmup=False,
         num_frames=num_frames,
