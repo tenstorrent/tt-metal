@@ -1264,7 +1264,9 @@ void sdpa_ring_resident(
     [[maybe_unused]] uint32_t plan_copy[kPlanInL1 ? 1 : resident_slots * kRec];
     [[maybe_unused]] const volatile uint32_t* plan_l1 = nullptr;
     if constexpr (kPlanInL1) {
+        SRP_BEGIN(12);
         CircularBuffer(cb_sparse_plan).wait_front(1);
+        SRP_END(12);
         // UNPACK waited for the page and hands its address to MATH and PACK; every thread then reads it directly. The
         // fence drops L1 cache lines a thread kept from the page's previous use (Blackhole's RISC L1 cache is not
         // coherent with NoC writes).
@@ -1452,10 +1454,12 @@ void sdpa_ring_resident(
     // CBs' read position in entries, carried across ring iterations and passes: a pair must not wrap the CB end,
     // since the step addresses its second entry right after the first.
     const auto pop_kv = [&]() {
+        SRP_BEGIN(14);
         CircularBuffer(cb_kt_in).wait_front(kt_entry_tiles);
         sdpa_cb_pop_front_out_of_line(cb_kt_in, kt_entry_tiles);
         CircularBuffer(cb_v_in).wait_front(v_entry_tiles);
         sdpa_cb_pop_front_out_of_line(cb_v_in, v_entry_tiles);
+        SRP_END(14);
         kv_pos = kv_pos + 1 == kv_cb_pages ? 0 : kv_pos + 1;
     };
 
@@ -1577,6 +1581,7 @@ void sdpa_ring_resident(
     for (uint32_t i = 1; i < n_res; ++i) {
         one_head = one_head && res_head(i) == res_head(0);
     }
+    SRP_BEGIN(13);
     if (pair_steps && one_head && n_res > 0) {
         // One head, so the reader's entries are this head's streamed pieces in k order. Step them two at a time when
         // neither is a masked tail piece, the pair does not wrap the K/V CB end and at most one of the two has
@@ -1629,6 +1634,7 @@ void sdpa_ring_resident(
         }
     }
 
+    SRP_END(13);
     // Pooled chunks (pooled route only, on the pass's first active ring iteration): full-width steps over the head's
     // resident chunks in groups of the scratch capacity, each member with its own bias row (the reader pushes them in
     // Q-chunk order after the pooled K/V entry; the step consumes them one at a time).

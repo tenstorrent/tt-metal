@@ -19,7 +19,7 @@
 #include "api/debug/kernel_profiler.hpp"
 
 namespace sr_prof {
-constexpr uint32_t kSlots = 12;
+constexpr uint32_t kSlots = 16;
 inline uint32_t acc[kSlots];
 inline uint32_t t0[kSlots];
 inline __attribute__((always_inline)) uint32_t now() {
@@ -50,6 +50,10 @@ inline __attribute__((always_inline)) uint32_t now() {
         DeviceTimestampedData("SRP9", sr_prof::acc[9]);   \
         DeviceTimestampedData("SRP10", sr_prof::acc[10]); \
         DeviceTimestampedData("SRP11", sr_prof::acc[11]); \
+        DeviceTimestampedData("SRP12", sr_prof::acc[12]); \
+        DeviceTimestampedData("SRP13", sr_prof::acc[13]); \
+        DeviceTimestampedData("SRP14", sr_prof::acc[14]); \
+        DeviceTimestampedData("SRP15", sr_prof::acc[15]); \
     } while (0)
 #else
 #define SRP_INIT() ((void)0)

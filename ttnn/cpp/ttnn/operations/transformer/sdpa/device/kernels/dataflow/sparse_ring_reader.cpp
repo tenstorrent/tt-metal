@@ -656,7 +656,9 @@ void kernel_main() {
             // 2. Kept bits and plans. The plan page's scratch (past its header) holds one mask read at a time: a
             //    chunk's shard slice here, its whole row (n_blocks_pad words) for the pooled bias.
             CircularBuffer cb_plan(cb_sparse_plan);
+            SRP_BEGIN(9);
             cb_plan.reserve_back(1);
+            SRP_END(9);
             uint32_t scratch = cb_plan.get_write_ptr() + plan_header_bytes;
             const auto read_chunk_row = [&](uint32_t i) {
                 noc.async_read(
@@ -684,7 +686,9 @@ void kernel_main() {
             constexpr uint32_t kBlockWords = plan_block_words;
             constexpr uint32_t kBlocksPerPiece = Sk_chunk_t / pooled_bias_gen::kBlockTiles;
             uint32_t live_bits[kBlockWords];  // the shard's blocks holding a real token, once per ring iteration
+            SRP_BEGIN(10);
             sparse_ring_bits::live_bits<kBlockWords, has_block_counts>(live_bits, geo, counts_table, ring_id);
+            SRP_END(10);
             const auto row_block_bits = [&](uint32_t(&words)[kBlockWords]) {
                 sparse_ring_bits::row_bits<kBlockWords>(words, scratch, mask_nb, live_bits);
             };
@@ -733,7 +737,9 @@ void kernel_main() {
                 // keeps no block of.
                 const bool member = head_cfg.participates && res_nq[i0] == head_cfg.head;
                 while (i1 < n_res && res_nq[i1] / gqa_group == res_nq[i0] / gqa_group) {
+                    SRP_BEGIN(11);
                     read_shard_slice(i1);
+                    SRP_END(11);
                     uint32_t words[kBlockWords];
                     row_block_bits(words);
                     if constexpr (plan_rec_base != 0) {
