@@ -94,6 +94,10 @@ void check_programs_cover_their_rings(
 void validate_config(
     const MinimalMatmulConfig& cfg, const ttnn::CoreCoord& device_grid, const ttnn::DeviceComputeKernelConfig& ckc) {
     TT_FATAL(
+        !cfg.transpose_core_grid.has_value(),
+        "{}: chooses its own grid orientation, so the config must not set transpose_core_grid.",
+        kOp);
+    TT_FATAL(
         cfg.M_block_size > 0 && cfg.K_block_size > 0 && cfg.N_block_size > 0,
         "Block sizes must be > 0, got M_block_size={}, K_block_size={}, N_block_size={}.",
         cfg.M_block_size,

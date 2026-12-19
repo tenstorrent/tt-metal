@@ -631,6 +631,40 @@ TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsRejectsBadOpera
         ThrowsMessage<std::runtime_error>(HasSubstr("persistent_gather_buffer shape")));
 }
 
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, RejectsAPinnedGridOrientation) {
+    auto* device = &ttml::autograd::ctx().get_device();
+    const Shape s{256, 256, 512};
+    const Problem p = make_problem(s, false);
+    const Operands operands = make_operands(p, true);
+    const auto buffer = ttml::core::zeros(gathered_shape(s, true, false), device);
+    const auto semaphores = make_semaphores(device);
+    // The op picks the orientation that leaves less padded work per core, so it
+    // rejects a pinned one instead of ignoring it.
+    for (const bool transpose : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "transpose_core_grid=" << transpose);
+        const MinimalMatmulConfig config{
+            .M_block_size = 1,
+            .K_block_size = 1,
+            .N_block_size = 1,
+            .subblock_h = 1,
+            .subblock_w = 1,
+            .compute_with_storage_grid_size = device->compute_with_storage_grid_size(),
+            .transpose_core_grid = transpose};
+        EXPECT_THAT(
+            [&] {
+                ttml::metal::all_gather_minimal_matmul_outer_dim_async(
+                    operands.input,
+                    operands.gathered,
+                    buffer,
+                    semaphores,
+                    kClusterAxis,
+                    ttnn::ccl::Topology::Linear,
+                    config);
+            },
+            ThrowsMessage<std::runtime_error>(HasSubstr("must not set transpose_core_grid")));
+    }
+}
+
 // Disabled until all_gather_minimal_matmul_outer_dim_async is wired into FSDP.
 // To run this manually, call with --gtest_also_run_disabled_tests.
 TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, DISABLED_SequenceParallelGathersTheActivation) {
