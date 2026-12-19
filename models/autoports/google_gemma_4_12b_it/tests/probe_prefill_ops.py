@@ -263,7 +263,7 @@ def main():
 
 
 if __name__ == "__main__" and (
-    len(sys.argv) < 2 or sys.argv[1] not in ("window", "sdpa2", "sdpa3", "sdpa4", "split", "mmsweep")
+    len(sys.argv) < 2 or sys.argv[1] not in ("window", "sdpa2", "sdpa3", "sdpa4", "split", "mmsweep", "gbound")
 ):
     main()
 
@@ -509,5 +509,19 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "mmsweep":
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), l1_small_size=24576)
     try:
         probe_mm_sweep(mesh)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "gbound":
+    # Is the global-layer chunked SDPA bound by its K/V reads? Halving the q chunk doubles the reads at equal math;
+    # the non-causal split probe (K/V chains, read once per kv group) shows the no-re-read time.
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), l1_small_size=24576)
+    try:
+        for qc, kc in [(128, 128), (64, 128), (32, 128), (128, 64), (64, 256)]:
+            probe_sdpa(mesh, "global", 28672, 4096, qc, kc, nblocks=140, acc=True)
+        probe_global_split(mesh, 28672, 4096, 128, 128)
+        probe_global_split(mesh, 28672, 4096, 64, 128)
     finally:
         ttnn.close_mesh_device(mesh)
