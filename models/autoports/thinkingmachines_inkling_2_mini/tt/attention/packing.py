@@ -143,7 +143,34 @@ def unpack_codes(storage):
     return _matrices(_faces(storage).view(torch.int8)).view(-1, 4, 128, 128)
 
 
-def decompress(storage, *, ninth_bit=False):
+def offset_code(x, *, ninth_bit=False):
+    """E5M9 high one or two ULPs beyond x and the opposite residual mantissa."""
+    bits = x.contiguous().view(torch.int32)
+    mag = bits & 0x7FFFFFFF
+    raw = (mag - (103 << 23)).masked_fill(mag < (104 << 23), 0)
+    m = ((raw + 16383) >> 14) + 1
+    m += (m & 511) == 0
+    tiny = mag < (113 << 23)
+    small = (raw + 8191 + ((raw >> 14) & 1)) >> 14
+    m = torch.where(tiny, small.clamp_max((10 << 9) - 1), m)
+    high = ((m << 1) | ((bits >> 16) & 0x8000)).short().view(torch.float16)
+    precision = 9 if ninth_bit else 8
+    # The correction is a normal half with the same sign as x subtracted
+    # from the high term. Round only the normalized residual mantissa.
+    unit = byte_unit(high) * 256
+    mantissa = (high.float().abs() / 512 - x.abs()) / unit - 1
+    code = torch.round(mantissa * (1 << precision)).clamp_(0, (1 << precision) - 1).masked_fill_(tiny, 0).short()
+    return high, code
+
+
+def offset_low(high, code, *, ninth_bit=False):
+    word = high.contiguous().view(torch.int16).int()
+    base = (word & 0xFC00) + (23 << 10)
+    decoded = base + (code.int() << (1 if ninth_bit else 2))
+    return decoded.masked_fill_((word & 0x7C00) < (10 << 10), 0).short().view(torch.float16)
+
+
+def decompress(storage, *, ninth_bit=False, offset_kv=False):
     """Expose a six-matrix page as high and low halves for the ordinary checks."""
     pages = storage.view(-1, 6, 128, 128)
     high = pages[:, :4].contiguous()
@@ -151,11 +178,14 @@ def decompress(storage, *, ninth_bit=False):
     unused = high.isnan()
     if (codes[unused] != 85).any():
         raise AssertionError("Correction payload changed on a poisoned cache row")
+    if offset_kv:
+        codes = codes.view(torch.uint8)
     if ninth_bit:
         words = high.view(torch.int16)
         codes = codes.short() * 2 + (words & 1)
         high = torch.where(unused, words, words & -2).view(torch.bfloat16)
-    low = byte_low(high.view(torch.float16), codes, ninth_bit=ninth_bit).view(torch.bfloat16)
+    decode = offset_low if offset_kv else byte_low
+    low = decode(high.view(torch.float16), codes, ninth_bit=ninth_bit).view(torch.bfloat16)
     low[unused] = torch.nan
     return torch.cat((high, low), dim=1)
 
@@ -173,10 +203,11 @@ def paged_kv(
     byte_kv=False,
     byte_reference=False,
     ninth_bit=False,
+    offset_kv=False,
 ):
     # Poison unallocated rows to detect leakage past the causal boundary.
-    if ninth_bit and not (byte_kv or byte_reference):
-        raise ValueError("A ninth bit requires byte corrections")
+    if (ninth_bit or offset_kv) and not (byte_kv or byte_reference):
+        raise ValueError("The selected correction format requires byte corrections")
     if byte_kv or byte_reference:
         assert float_attn and paired and fp16_kv and not (byte_kv and byte_reference)
     kv = torch.full((n_pages, 8 if paired and not byte_kv else 4, 128, 128), torch.nan, dtype=torch.bfloat16)
@@ -190,16 +221,23 @@ def paged_kv(
                 x = golden[name][start:end, rank * 2 : rank * 2 + 2].transpose(0, 1)
                 if float_attn:
                     assert paired and fp16_kv
-                    high = half_rhs(x)
-                    if ninth_bit:
-                        code = byte_code(x, high, ninth_bit=True)
+                    if offset_kv:
+                        high, code = offset_code(x, ninth_bit=ninth_bit)
+                    else:
+                        high = half_rhs(x)
+                    if ninth_bit or offset_kv:
+                        if not offset_kv:
+                            code = byte_code(x, high, ninth_bit=True)
                         if byte_kv:
-                            packed = high.view(torch.int16) | (code & 1)
+                            packed = high.view(torch.int16) | (code & int(ninth_bit))
                             kv[physical, group : group + 2, : end - start] = packed.view(torch.bfloat16)
-                            corrections[physical, group : group + 2, : end - start] = (code >> 1).to(torch.int8)
+                            corrections[physical, group : group + 2, : end - start] = (code >> int(ninth_bit)).to(
+                                torch.int8
+                            )
                         else:
                             assert byte_reference
-                            low = byte_low(high, code, ninth_bit=True)
+                            decode = offset_low if offset_kv else byte_low
+                            low = decode(high, code, ninth_bit=ninth_bit)
                             kv[physical, group : group + 2, : end - start] = high.view(torch.bfloat16)
                             kv[physical, group + 4 : group + 6, : end - start] = low.view(torch.bfloat16)
                         continue

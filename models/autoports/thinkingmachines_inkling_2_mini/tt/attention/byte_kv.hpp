@@ -11,6 +11,74 @@ constexpr unsigned extra_bit = 1;
 #else
 constexpr unsigned extra_bit = 0;
 #endif
+#ifdef INK_OFFSET_KV
+#ifdef INK_WIDE_BYTES
+constexpr unsigned group_size = 64;
+#else
+constexpr unsigned group_size = 32;
+#endif
+inline void expand_byte_group(const uint16_t* high, const int8_t* packed, uint16_t* low) {
+    auto code = __riscv_vle8_v_u8m4(reinterpret_cast<const uint8_t*>(packed), group_size);
+    auto h = __riscv_vle16_v_u16m8(high, group_size);
+    auto doubled = __riscv_vsll_vx_u16m8(h, 1, group_size);
+    auto tiny = __riscv_vmsltu_vx_u16m8_b2(doubled, 10 << 11, group_size);
+    // Adding 23 modulo 64 flips the sign and lowers the exponent by 9.
+    auto base = __riscv_vadd_vx_u16m8(__riscv_vand_vx_u16m8(h, 0xfc00, group_size), 23 << 10, group_size);
+#ifdef INK_NINTH_BIT
+    base = __riscv_vor_vv_u16m8(base, __riscv_vand_vx_u16m8(doubled, 2, group_size), group_size);
+#endif
+    auto value = __riscv_vwmaccu_vx_u16m8(base, 4, code, group_size);
+    value = __riscv_vmerge_vxm_u16m8(value, 0, tiny, group_size);
+    __riscv_vse16_v_u16m8(low, value, group_size);
+}
+// Use the next E5M9 word in magnitude, plus one more unit. The gap
+// from the input is [u,2u), where u is the unit of the stored high.
+// At a binade boundary skip the first word of the new binade so that
+// the relation holds with its doubled spacing. The low sign is opposite
+// to the high and its exponent is lower by nine. Only its mantissa
+// needs storing. For low exponents that would flush, use the ordinary
+// rounded high and no correction.
+inline void store_offset_pair(uint16_t* high, uint16_t* low, Vec x) {
+    constexpr unsigned precision = 8 + extra_bit;
+    constexpr unsigned shift = 23 - precision;
+    constexpr unsigned bias = (127 - 15 - qkv_shift) << 23;
+    auto bits = __riscv_vreinterpret_v_f32m4_u32m4(x);
+    auto mag = __riscv_vand_vx_u32m4(bits, 0x7fffffff, lanes);
+    auto tiny = __riscv_vmsltu_vx_u32m4_b8(mag, bias + (10u << 23), lanes);
+    auto below = __riscv_vmsltu_vx_u32m4_b8(mag, bias + (1u << 23), lanes);
+    auto raw = __riscv_vsub_vx_u32m4(__riscv_vmerge_vxm_u32m4(mag, bias, below, lanes), bias, lanes);
+    auto lsb = __riscv_vand_vx_u32m4(__riscv_vsrl_vx_u32m4(raw, 14, lanes), 1, lanes);
+    auto near = __riscv_vadd_vv_u32m4(__riscv_vadd_vx_u32m4(raw, 8191, lanes), lsb, lanes);
+    auto limited = __riscv_vminu_vx_u32m4(__riscv_vsrl_vx_u32m4(near, 14, lanes), (10u << 9) - 1, lanes);
+    auto upper = __riscv_vsrl_vx_u32m4(__riscv_vadd_vx_u32m4(raw, 32767, lanes), 14, lanes);
+    auto cross = __riscv_vmseq_vx_u32m4_b8(__riscv_vand_vx_u32m4(upper, 511, lanes), 0, lanes);
+    upper = __riscv_vadd_vx_u32m4_mu(cross, upper, upper, 1, lanes);
+    upper = __riscv_vmerge_vvm_u32m4(upper, limited, tiny, lanes);
+    auto scaled = __riscv_vadd_vx_u32m4(__riscv_vsll_vx_u32m4(upper, 14, lanes), bias, lanes);
+    auto delta = sub(__riscv_vreinterpret_v_u32m4_f32m4(scaled), __riscv_vreinterpret_v_u32m4_f32m4(mag));
+    auto fraction = __riscv_vand_vx_u32m4(__riscv_vreinterpret_v_f32m4_u32m4(delta), 0x7fffff, lanes);
+    auto tie = __riscv_vand_vx_u32m4(__riscv_vsrl_vx_u32m4(fraction, shift, lanes), 1, lanes);
+    auto rounded = __riscv_vadd_vv_u32m4(__riscv_vadd_vx_u32m4(fraction, (1u << (shift - 1)) - 1, lanes), tie, lanes);
+    auto code = __riscv_vminu_vx_u32m4(__riscv_vsrl_vx_u32m4(rounded, shift, lanes), (1u << precision) - 1, lanes);
+    code = __riscv_vmerge_vxm_u32m4(code, 0, tiny, lanes);
+    auto sign = __riscv_vand_vx_u32m4(__riscv_vsrl_vx_u32m4(bits, 16, lanes), 0x8000, lanes);
+    auto word = __riscv_vor_vv_u32m4(__riscv_vsll_vx_u32m4(upper, 1, lanes), sign, lanes);
+#ifdef INK_BYTE_REFERENCE
+    auto exp = __riscv_vsub_vx_u32m4(__riscv_vand_vx_u32m4(word, 0x7c00, lanes), 9 << 10, lanes);
+    auto flags = __riscv_vor_vv_u32m4(__riscv_vxor_vx_u32m4(sign, 0x8000, lanes), exp, lanes);
+    auto decoded = __riscv_vor_vv_u32m4(flags, __riscv_vsll_vx_u32m4(code, 10 - precision, lanes), lanes);
+    decoded = __riscv_vmerge_vxm_u32m4(decoded, 0, tiny, lanes);
+    __riscv_vse16_v_u16m2(low, __riscv_vnsrl_wx_u16m2(decoded, 0, lanes), lanes);
+#else
+#ifdef INK_NINTH_BIT
+    word = __riscv_vor_vv_u32m4(word, __riscv_vand_vx_u32m4(code, 1, lanes), lanes);
+#endif
+    auto bytes = __riscv_vnsrl_wx_u16m2(code, extra_bit, lanes);
+    __riscv_vse8_v_u8m1(reinterpret_cast<uint8_t*>(low), __riscv_vnsrl_wx_u8m1(bytes, 0, lanes), lanes);
+#endif
+    __riscv_vse16_v_u16m2(high, __riscv_vnsrl_wx_u16m2(word, 0, lanes), lanes);
+}
+#else
 // Convert signed error bytes to the ordinary scaled E5M9 low term. The
 // byte's magnitude has at most eight significant bits, so this conversion
 // is exact unless the destination falls below the FP16 normal range.
@@ -78,6 +146,7 @@ inline void expand_byte_group(const uint16_t* high, const int8_t* packed, uint16
     __riscv_vse16_v_u16m2(low, value, lanes);
 #endif
 }
+#endif
 #ifdef INK_BYTE_KV
 // One 1 KiB payload is staged at the start of each low tile. Expansion
 // from the last group towards the first keeps the unread bytes intact.

@@ -83,6 +83,42 @@ def test_ninth_bit():
     assert torch.equal(decompress(packed, ninth_bit=True).flatten(0, 1).view(torch.int16), reference.view(torch.int16))
 
 
+def test_offset():
+    from .packing import offset_code, offset_low
+
+    # All exponents over the protected magnitude range, each high word,
+    # and values on both sides of every exact endpoint and midpoint.
+    mm = torch.arange(1 << 9, 30 << 9, dtype=torch.int32)[:, None]
+    tails = torch.tensor([0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 8191, 8192, 8193, 16383])
+    words = (((mm << 14) + (103 << 23)) + tails).flatten()
+    positive = words.view(torch.float)
+    values = torch.cat((positive, -positive, torch.tensor([0.0, -0.0, 1e-12, -1e-12])))
+    gen = torch.Generator().manual_seed(177)
+    golden = {name: torch.randn(257, 8, 128, generator=gen) for name in ("k", "v")}
+    pages = torch.tensor([[2, 0, 1]], dtype=torch.int32)
+    args = golden, 3, [257], pages, 3
+    for ninth in (False, True):
+        high, code = offset_code(values, ninth_bit=ninth)
+        low = offset_low(high, code, ninth_bit=ninth)
+        reconstructed = (high.float() + low.float()) / 512
+        assert torch.isfinite(reconstructed).all()
+        assert ((values - reconstructed).abs() <= values.abs() * (8e-6 if ninth else 16e-6) + 1.2e-7).all()
+        tiny = values.abs() < 2**-14
+        assert torch.count_nonzero(low[tiny]) == 0
+        unit = ((high.view(torch.int16).int() & 0x7C00) << 13) + (94 << 23)
+        frac = (high.float().abs() / 512 - values.abs()).view(torch.int32)
+        assert ((frac[~tiny] & 0x7F800000) == unit[~tiny]).all()
+        shift = 14 if ninth else 15
+        frac &= 0x7FFFFF
+        rounded = (frac + (1 << (shift - 1)) - 1 + ((frac >> shift) & 1)) >> shift
+        assert torch.equal(rounded.masked_fill(tiny, 0).clamp_max(511 if ninth else 255), code.int())
+        opts = dict(paired=True, fp16_kv=True, float_attn=True, ninth_bit=ninth, offset_kv=True)
+        packed = paged_kv(*args, **opts, byte_kv=True)
+        reference = paged_kv(*args, **opts, byte_reference=True)
+        result = decompress(packed, ninth_bit=ninth, offset_kv=True)
+        assert torch.equal(result.flatten(0, 1).view(torch.int16), reference.view(torch.int16))
+
+
 if __name__ == "__main__":
     torch.set_num_threads(1)
     test_all_codes()
@@ -90,4 +126,5 @@ if __name__ == "__main__":
     test_layout()
     test_pages()
     test_ninth_bit()
+    test_offset()
     print("All cache byte checks passed")

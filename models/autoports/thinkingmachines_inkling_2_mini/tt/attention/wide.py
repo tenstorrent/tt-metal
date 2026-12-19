@@ -59,6 +59,7 @@ def launch(
     byte_kv=False,
     byte_reference=False,
     ninth_bit=False,
+    offset_kv=False,
     byte_options=(),
 ):
     if packed and not (dynamic and fixed and start == 0 and valid <= 2048):
@@ -186,6 +187,8 @@ def launch(
             flags.append(("INK_WIDE_BYTES", "1"))
         if "pipe" in byte_options:
             flags.append(("INK_PIPE_BYTES", "1"))
+        if offset_kv:
+            flags.append(("INK_OFFSET_KV", "1"))
         if ninth_bit:
             flags.append(("INK_NINTH_BIT", "1"))
         if byte_reference:

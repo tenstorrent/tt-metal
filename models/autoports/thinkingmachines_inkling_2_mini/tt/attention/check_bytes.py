@@ -34,7 +34,7 @@ def compare(fn, *args, **kwargs):
     return result
 
 
-def validate(mesh, checkpoint, directory, visit, options, extra, failures, timing, ninth_bit):
+def validate(mesh, checkpoint, directory, visit, options, extra, failures, timing, ninth_bit, offset_kv):
     short = torch.load(directory / "short" / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
     decode = dict(
         **{k: v for k, v in CONTROL.items() if k not in ("wide", "dynamic", "dense")},
@@ -45,8 +45,9 @@ def validate(mesh, checkpoint, directory, visit, options, extra, failures, timin
         grouped_prologue=True,
         extra=BASE + extra,
         ninth_bit=ninth_bit,
+        offset_kv=offset_kv,
     )
-    prefill = dict(**CONTROL, float_options=options, precise_tau=True, ninth_bit=ninth_bit)
+    prefill = dict(**CONTROL, float_options=options, precise_tau=True, ninth_bit=ninth_bit, offset_kv=offset_kv)
     args = mesh, checkpoint, directory / "short", visit
     inputs = mesh, checkpoint, short, visit
 
@@ -100,6 +101,7 @@ def main():
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--ninth-bit", action="store_true")
     parser.add_argument("--compare-bits", action="store_true")
+    parser.add_argument("--offset-kv", action="store_true")
     args = parser.parse_args()
     if args.compare_bits and args.ninth_bit:
         parser.error("--compare-bits includes --ninth-bit")
@@ -119,7 +121,9 @@ def main():
         for ninth in widths:
             print("correction bits", 9 if ninth else 8, flush=True)
             for visit in (5, 0):
-                validate(mesh, checkpoint, directory, visit, options, extra, failures, args.timing, ninth)
+                validate(
+                    mesh, checkpoint, directory, visit, options, extra, failures, args.timing, ninth, args.offset_kv
+                )
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

@@ -62,6 +62,7 @@ def run(
     byte_kv=False,
     byte_reference=False,
     ninth_bit=False,
+    offset_kv=False,
     byte_options=(),
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
@@ -145,8 +146,8 @@ def run(
         raise ValueError("Capture requires an aligned wide control and a matching FP32 output")
     if byte_options and not (byte_kv and wide and set(byte_options).issubset({"pipe", "wide"})):
         raise ValueError("Select compact wide attention for byte options")
-    if ninth_bit and not (byte_kv or byte_reference):
-        raise ValueError("The ninth bit requires a byte cache or its expanded reference")
+    if (ninth_bit or offset_kv) and not (byte_kv or byte_reference):
+        raise ValueError("The selected correction format requires a byte cache or its expanded reference")
     if byte_kv or byte_reference:
         if not float_attn or (byte_kv and byte_reference) or direct:
             raise ValueError("Compact cache and its expanded reference require paired precision GEMMs")
@@ -268,6 +269,7 @@ def run(
             byte_kv=byte_kv,
             byte_reference=byte_reference,
             ninth_bit=ninth_bit,
+            offset_kv=offset_kv,
             byte_options=byte_options,
         )
     coords, cores = workers(72)
@@ -303,6 +305,7 @@ def run(
             + ([("INK_BYTE_KV", "1")] if byte_kv else [])
             + ([("INK_BYTE_REFERENCE", "1")] if byte_reference else [])
             + ([("INK_NINTH_BIT", "1")] if ninth_bit else [])
+            + ([("INK_OFFSET_KV", "1")] if offset_kv else [])
             + ([("INK_PRECISE_TAU", "1")] if precise_tau else [])
             + ([("INK_PAIRED_ATTN", "1")] if paired else [])
             + ([("INKLING_FP16_KV", "1")] if fp16_kv else [])

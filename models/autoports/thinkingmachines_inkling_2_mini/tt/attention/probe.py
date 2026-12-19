@@ -172,14 +172,17 @@ def check(
     byte_kv=False,
     byte_reference=False,
     ninth_bit=False,
+    offset_kv=False,
     cache_capture=None,
 ):
-    if ninth_bit and not (byte_kv or byte_reference):
-        raise ValueError("The ninth bit requires a byte cache or its expanded reference")
+    if (ninth_bit or offset_kv) and not (byte_kv or byte_reference):
+        raise ValueError("The selected correction format requires a byte cache or its expanded reference")
     if byte_kv or byte_reference:
         if not float_attn or (byte_kv and byte_reference) or paired_physical:
             raise ValueError("The compact cache and its expanded control require the paired precision kernel")
         extra = (*extra, "INK_BYTE_KV" if byte_kv else "INK_BYTE_REFERENCE")
+    if offset_kv:
+        extra = (*extra, "INK_OFFSET_KV")
     if ninth_bit:
         extra = (*extra, "INK_NINTH_BIT")
     if float_attn:
@@ -280,6 +283,7 @@ def check(
                 byte_kv=byte_kv,
                 byte_reference=byte_reference,
                 ninth_bit=ninth_bit,
+                offset_kv=offset_kv,
             )
             for r in range(4)
         ],
@@ -343,7 +347,7 @@ def check(
         # Preserve every code bit, including BF16 NaN payloads.
         cached = torch.stack(
             [
-                packing.decompress(ttnn.to_torch(a).contiguous(), ninth_bit=ninth_bit)
+                packing.decompress(ttnn.to_torch(a).contiguous(), ninth_bit=ninth_bit, offset_kv=offset_kv)
                 for a in ttnn.get_device_tensors(compact)
             ]
         ).float()

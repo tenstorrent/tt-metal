@@ -12,6 +12,9 @@
 #endif
 #endif
 
+#if defined(INK_OFFSET_KV) && !defined(INK_BYTE_KV) && !defined(INK_BYTE_REFERENCE)
+#error "Predictable correction exponents require the compact cache or its control"
+#endif
 #if defined(INK_NINTH_BIT) && !defined(INK_BYTE_KV) && !defined(INK_BYTE_REFERENCE)
 #error "The ninth correction bit needs the signed byte cache or the expanded control"
 #endif

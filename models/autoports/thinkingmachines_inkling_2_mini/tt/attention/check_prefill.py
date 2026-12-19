@@ -86,6 +86,7 @@ def check(
     byte_kv=False,
     byte_reference=False,
     ninth_bit=False,
+    offset_kv=False,
     byte_options=(),
     cache_capture=None,
 ):
@@ -157,6 +158,7 @@ def check(
                 byte_kv=byte_kv,
                 byte_reference=byte_reference,
                 ninth_bit=ninth_bit,
+                offset_kv=offset_kv,
             )
             for r in range(4)
         ],
@@ -207,6 +209,7 @@ def check(
             byte_kv=byte_kv,
             byte_reference=byte_reference,
             ninth_bit=ninth_bit,
+            offset_kv=offset_kv,
             byte_options=byte_options,
             precise_history=precise_history,
             dense=dense,
@@ -308,7 +311,7 @@ def check(
     if byte_kv:
         cached = torch.stack(
             [
-                packing.decompress(ttnn.to_torch(a).contiguous(), ninth_bit=ninth_bit)
+                packing.decompress(ttnn.to_torch(a).contiguous(), ninth_bit=ninth_bit, offset_kv=offset_kv)
                 for a in ttnn.get_device_tensors(compact)
             ]
         ).float()

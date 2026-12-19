@@ -86,6 +86,12 @@ inline void store_half_pair(uint16_t* high, uint16_t* low, Vec x) {
     if constexpr (Probability) {
         x = mul(x, splat(1u << (prob_shift - qkv_shift)));
     }
+#ifdef INK_OFFSET_KV
+    if constexpr (Right) {
+        store_offset_pair(high, low, x);
+        return;
+    }
+#endif
     half_store<Right>(high, x);
     auto words = __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(high, lanes), lanes);
     auto mag = __riscv_vand_vx_u32m4(words, 0x7fff, lanes);
