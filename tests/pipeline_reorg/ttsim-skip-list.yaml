@@ -132,4 +132,5 @@ quasar:
   # ttsim refuses the PRNG seed config words 80, 82 and 83 (82 is PRNG_SEED_OVERRIDE_CTRL, dropout's seeding) as unsupported: the PRNG is out of scope.
   - tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_dropout_reseed_quasar
   - "tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_eltwise_unary_sfpu_qsr_extra_quasar[mathop:Dropout-"
+  - "tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_eltwise_unary_sfpu_qsr_extra_op_types_quasar[mathop:Dropout-"
   - tt_metal/tt-llk/tests/python_tests/quasar/test_fused_quasar.py::test_fuser[quasar/sfpu_dropout_

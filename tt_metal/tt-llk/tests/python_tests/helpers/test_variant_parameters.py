@@ -772,6 +772,22 @@ class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
 
 
 @dataclass
+class SFPU_OP_TYPES(TemplateParameter):
+    """Quasar: run every op that has an op type through it, with an explicit layout, not through its named kernel
+    (``calculate_*``). Never together with SFPU_COMPUTE_API_KERNELS.
+
+    A macro because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_COMPUTE_API_KERNELS.
+    """
+
+    op_types: bool = False
+
+    def convert_to_cpp(self) -> str:
+        if not self.op_types:
+            return ""
+        return "#define SFPU_OP_TYPES 1"
+
+
+@dataclass
 class SFPU_TEST_ITERATIONS(TemplateParameter):
     """Quasar unary harness: SFPU iterations per face (llk_defs ``SFPU_ITERATIONS`` when omitted).
 

@@ -61,6 +61,7 @@ from helpers.sfpu_domains import (
     op_edge_points,
     sfpu_unary_ops,
 )
+from helpers.sfpu_op_types import op_types_templates, op_types_twin
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import (
     StimuliSpec,
@@ -1534,7 +1535,9 @@ def assert_sigmoid_edge_result(
     if variant.uses_fpu and variant.dest_acc == DestAccumulation.Yes:
         nan_negative = torch.zeros_like(nan_negative)
     # The SFPMAD negate keeps a NaN of either sign: with SFPLOADMACRO every NaN lane returns NaN.
-    nan_expects_nan = nan if SFPLOADMACRO_ENABLED else nan_negative
+    # The op types (op_types_twin) negate with the sign flip in every build.
+    macro_negate = SFPLOADMACRO_ENABLED and not op_types_templates()
+    nan_expects_nan = nan if macro_negate else nan_negative
 
     ref_nan = torch.isnan(ref)
     close = torch.isclose(res, ref, rtol=SIGMOID_EDGE_RTOL, atol=SIGMOID_EDGE_ATOL)
@@ -2466,6 +2469,7 @@ def run_eltwise_unary_sfpu_quasar(
         "unpack_to_dest": unpack_to_dest,
         "dest_acc": dest_acc,
     }
+    test_config_kwargs["templates"] += op_types_templates()
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
@@ -3630,6 +3634,7 @@ def test_eltwise_unary_sfpu_overwrite_quasar(mathop, format_variant, input_dimen
                 ),
                 DEST_SYNC(DestSync.Half),
                 TYPECAST_FORMATS(),
+                *op_types_templates(),
             ],
             "runtimes": [
                 TILE_COUNT(tile_count),
@@ -4722,3 +4727,51 @@ def test_dropout_reseed_quasar(dropout_variant):
         f"seeds {DROPOUT_SEED:#x} and {DROPOUT_SEED_ALT:#x} gave identical masks; "
         "dropout_init does not reach the PRNG"
     )
+
+
+# The tests above run the named kernels (calculate_*), exp and square excepted. These are the same tests, with the
+# same cases, built with SFPU_OP_TYPES: every op that has an op type runs through it. The tests with no twin run ops
+# that have no op type, or are the SFPU_COMPUTE_API_KERNELS test.
+test_eltwise_unary_sfpu_dest_depth_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_dest_depth_quasar
+)
+test_eltwise_unary_sfpu_op_types_quasar = op_types_twin(test_eltwise_unary_sfpu_quasar)
+test_eltwise_unary_sfpu_tail_iterations_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_tail_iterations_quasar
+)
+test_eltwise_unary_sfpu_comp_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_comp_quasar
+)
+test_eltwise_unary_sfpu_int32_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_int32_quasar
+)
+test_eltwise_unary_sfpu_qsr_extra_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_qsr_extra_quasar
+)
+test_unary_max_min_scalar_op_types_quasar = op_types_twin(
+    test_unary_max_min_scalar_quasar
+)
+test_eltwise_unary_sfpu_int32_twos_complement_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_int32_twos_complement_quasar
+)
+test_eltwise_unary_sfpu_heaviside_edges_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_heaviside_edges_quasar
+)
+test_eltwise_unary_sfpu_float_class_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_float_class_quasar
+)
+test_eltwise_unary_sfpu_zero_comp_edges_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_zero_comp_edges_quasar
+)
+test_eltwise_unary_sfpu_inverse_trig_edges_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_inverse_trig_edges_quasar
+)
+test_eltwise_unary_sfpu_sigmoid_edges_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_sigmoid_edges_quasar
+)
+test_eltwise_unary_sfpu_signbit_fpu_route_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_signbit_fpu_route_quasar
+)
+test_eltwise_unary_sfpu_overwrite_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_overwrite_quasar
+)

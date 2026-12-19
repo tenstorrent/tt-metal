@@ -36,6 +36,8 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_log.h"
 #include "cmath_common.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -127,6 +129,29 @@ sfpi_inline sfpi::vFloat calculate_log1p_fp32(sfpi::vFloat a) {
 
     return r;
 }
+
+// Log1p math policy, shared by Dest and SrcS. IS_FP32: 32-bit register; false rounds the result to bfloat16.
+template <bool IS_FP32>
+struct Log1pMath {
+    using value_type = sfpi::vFloat;
+
+    // The constants of log, which log1p reads too.
+    static void init_op() { LogMath<false /*FAST_APPROX*/, false /*HAS_BASE_SCALING*/, IS_FP32>::init_op(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        sfpi::vFloat result = calculate_log1p_fp32<IS_FP32>(x);
+        if constexpr (!IS_FP32) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        return result;
+    }
+};
+
+// Math of op::Log1p on Dest and SrcS: the fp32 polynomial on the F32 layout, else the bfloat16 one.
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Log1p, LAYOUT> {
+    using type = Log1pMath<LAYOUT == sfpi::DataLayout::F32>;
+};
 
 /**
  * @tparam APPROXIMATION_MODE Ignored

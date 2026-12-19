@@ -6,6 +6,8 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -127,6 +129,71 @@ sfpi_inline void erf_horner(sfpi::vFloat& numer, sfpi::vFloat& denom, sfpi::vFlo
 
 // Whether BF16 DEST runs the generated erf kernel as one call over the whole tile.
 inline constexpr bool erf_bf16_whole_tile = false;
+
+/** @brief Erf math. APPROXIMATION_MODE: LUT-only reciprocal; false adds two Newton steps. */
+template <bool APPROXIMATION_MODE>
+struct ErfMath {
+    static_assert(ERF_NUM_TERMS >= 2 && ERF_DEN_TERMS >= 2, "Horner chains start from two coefficients");
+    using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
+
+    // The coefficients that stay in LRegs across the rows.
+    using Setup = ErfLRegs;
+
+    // The reciprocal constant and the coefficients read from vConstFloatPrgm0..2.
+    static void init_op() {
+        _init_reciprocal_<APPROXIMATION_MODE>();
+        if constexpr (APPROXIMATION_MODE) {
+            sfpi::vConstFloatPrgm0 = erf_slot_value<0>();
+            sfpi::vConstFloatPrgm1 = erf_slot_value<1>();
+            sfpi::vConstFloatPrgm2 = erf_slot_value<2>();
+        } else {
+            sfpi::vConstFloatPrgm1 = erf_slot_value<0>();
+            sfpi::vConstFloatPrgm2 = erf_slot_value<1>();
+        }
+    }
+
+    sfpi_inline static Setup setup() {
+        return {
+            erf_lreg_value<APPROXIMATION_MODE, 0>(),
+            erf_lreg_value<APPROXIMATION_MODE, 1>(),
+            erf_lreg_value<APPROXIMATION_MODE, 2>(),
+            erf_lreg_value<APPROXIMATION_MODE, 3>(),
+            erf_lreg_value<APPROXIMATION_MODE, 4>()};
+    }
+
+    template <typename Input, typename Output>
+    sfpi_inline static void apply(const Setup& r, const Input& input, const Output& output, const int index) {
+        sfpi::vFloat x = input.load(index);
+        // Clamping x^2 at 100 clamps |x| at 10, where erf is already +-1, and keeps the chains finite for inf.
+        sfpi::vFloat x2 = sfpi::min(x * x, 100.0f);
+
+        sfpi::vFloat denom = erf_coeff<APPROXIMATION_MODE, 1>(r) * x2 + erf_coeff<APPROXIMATION_MODE, 3>(r);
+        sfpi::vFloat numerator = erf_coeff<APPROXIMATION_MODE, 0>(r) * x2 + erf_coeff<APPROXIMATION_MODE, 2>(r);
+        erf_horner<APPROXIMATION_MODE, 2>(numerator, denom, x2, r);
+
+        // x is read again from its register instead of kept in an LReg, which frees one for a coefficient.
+        numerator = numerator * input.load(index);
+
+        // Q >= 1, so 1/Q needs no 0 / inf / NaN guard. Accurate mode adds two Newton steps.
+        sfpi::vFloat y = sfpi::approx_recip(denom);
+        if constexpr (!APPROXIMATION_MODE) {
+            y = y * (sfpi::vConstFloatPrgm0 - denom * y);
+            y = y * (sfpi::vConstFloatPrgm0 - denom * y);
+        }
+        sfpi::vFloat result = numerator * y;
+        // The fit overshoots 1 slightly in the tail and x * P keeps growing past |x| = 10. Clamp it, since a
+        // value above 1 biases later ops (e.g. decomposed GELU in CLIP).
+        result = sfpi::clamp(result, -1.0f, +1.0f);
+        output.store(index, result);
+    }
+};
+
+/** @brief Math of op::Erf<APPROXIMATION_MODE> on Dest and SrcS. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Erf<APPROXIMATION_MODE>, LAYOUT> {
+    using type = ErfMath<APPROXIMATION_MODE>;
+};
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_erf() {

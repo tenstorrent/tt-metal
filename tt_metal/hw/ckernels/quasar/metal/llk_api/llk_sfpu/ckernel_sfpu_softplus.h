@@ -5,10 +5,13 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
@@ -93,6 +96,87 @@ sfpi_inline sfpi::vFloat softplus_bf16_eval(sfpi::vFloat t, const float beta_rec
     return sfpi::convert<sfpi::vFloat16b>(beta_reciprocal * sp, sfpi::RoundMode::Nearest);
 }
 
+/**
+ * @brief Softplus math policy, out = 1/beta * ln(1 + exp(beta * x)), and x where beta * x > threshold.
+ *
+ * @tparam IS_FP32: true takes the degree-8 polynomial plus exp tail, false the bf16 evaluation.
+ * @tparam IN_PLACE: the lanes above the threshold already hold x and are not stored.
+ */
+template <bool IS_FP32, bool IN_PLACE>
+struct SoftplusMath {
+    using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
+
+    // beta, 1 / beta and the threshold; the rows take them as immediates.
+    struct Setup {
+        float beta;
+        float beta_reciprocal;
+        float threshold;
+    };
+
+    // Loads vConstFloatPrgm0/1/2 for the bf16 path. The fp32 path does not read these registers.
+    static void init_op() {
+        if constexpr (!IS_FP32) {
+            sfpi::vConstFloatPrgm0 = SOFTPLUS_BF16_NEG_ONE_LN2;
+            sfpi::vConstFloatPrgm1 = SOFTPLUS_BF16_P1;
+            sfpi::vConstFloatPrgm2 = SOFTPLUS_BF16_H1;
+        }
+    }
+
+    // beta / beta_reciprocal / threshold: fp32 bit patterns.
+    sfpi_inline static Setup setup(
+        const std::uint32_t beta, const std::uint32_t beta_reciprocal, const std::uint32_t threshold) {
+        return {Converter::as_float(beta), Converter::as_float(beta_reciprocal), Converter::as_float(threshold)};
+    }
+
+    template <typename Input, typename Output>
+    sfpi_inline static void apply(const Setup& setup, const Input& input, const Output& output, const int index) {
+        sfpi::vFloat val = input.load(index);
+        if constexpr (!IN_PLACE) {
+            output.store_noinc(index, val);
+        }
+        sfpi::vFloat t = setup.beta * val;
+
+        // `t <= threshold` relies on vConstNeg1/LREG11 == -1.0 (re-established per launch by _init_sfpu_config_reg_).
+        v_if(t <= setup.threshold) {
+            if constexpr (IS_FP32) {
+                sfpi::vFloat a = sfpi::setsgn(t, 0);
+                sfpi::vFloat residual = PolynomialEvaluator::eval(
+                    a,
+                    SOFTPLUS_POLY_C0,
+                    SOFTPLUS_POLY_C1,
+                    SOFTPLUS_POLY_C2,
+                    SOFTPLUS_POLY_C3,
+                    SOFTPLUS_POLY_C4,
+                    SOFTPLUS_POLY_C5,
+                    SOFTPLUS_POLY_C6,
+                    SOFTPLUS_POLY_C7,
+                    SOFTPLUS_POLY_C8);
+
+                // Tail for a > 5: f(a) ~ exp(-a) via 3-term Taylor ln(1+e) = e*(1 + e*(-1/2 + e/3)).
+                v_if(a > SOFTPLUS_POLY_BOUNDARY) {
+                    sfpi::vFloat e = _sfpu_exp_fp32_accurate_(sfpi::setsgn(a, 1));
+                    residual = e * (1.0f + e * (-0.5f + e * 0.333333343f));
+                }
+                v_endif;
+
+                t = sfpi::max(t, 0.0f);
+                output.store(index, setup.beta_reciprocal * (t + residual));
+            } else {
+                // Tail-preserving bf16 path. Rounding to bf16 is inside the helper.
+                output.store(index, softplus_bf16_eval(t, setup.beta_reciprocal));
+            }
+        }
+        v_endif;
+    }
+};
+
+/** @brief Math of op::Softplus (output apart from the input); values: beta, 1 / beta, threshold as fp32 bits. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Softplus, LAYOUT> {
+    using type = SoftplusMath<LAYOUT == sfpi::DataLayout::F32, false /*IN_PLACE*/>;
+};
+
 template <bool is_fp32_dest_acc_en>
 sfpi_inline void _calculate_softplus_body_(const float beta, const float beta_reciprocal, const float threshold) {
     sfpi::vFloat val = sfpi::dst_reg[0];
@@ -176,5 +260,24 @@ inline void calculate_softplus(std::uint32_t beta, std::uint32_t beta_reciprocal
         _calculate_softplus_body_<is_fp32_dest_acc_en>(beta_f, beta_reciprocal_f, threshold_f);
     }
 }
+
+/** @brief Dest softplus op type of op::Softplus: a Dest tile is computed in place, so it runs the IN_PLACE math. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<SoftplusMath<IS_FP32, false /*IN_PLACE*/>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<
+          SfpuDestOp<SoftplusMath<IS_FP32, false /*IN_PLACE*/>, LAYOUT, ITERATIONS, TILE_SHAPE>,
+          1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { SoftplusMath<IS_FP32, true /*IN_PLACE*/>::init_op(); }
+    static void calculate(
+        const std::uint32_t beta, const std::uint32_t beta_reciprocal, const std::uint32_t threshold) {
+        SfpuDestOp<SoftplusMath<IS_FP32, true /*IN_PLACE*/>, LAYOUT, ITERATIONS>::calculate(
+            beta, beta_reciprocal, threshold);
+    }
+};
 
 }  // namespace ckernel::sfpu
