@@ -53,7 +53,7 @@ def _tables(mesh, hasher):
         table = DeviceTable(mesh, count, layer)
         table.load(fill)
         tables[layer] = table
-        values = (data & 127).bfloat16() / 64
+        values = (data & 127).float() / 64
         values[:, 1::2] *= -1
         reference[layer] = values
     return tables, reference
@@ -89,6 +89,7 @@ def _verify(lookup, result, tokens, valid, hasher, tables, preceding):
         actual[layer] = torch.stack(_shards(rows[layer])).reshape(CHUNK, 24, 256)
         torch.testing.assert_close(actual[layer][:valid], tables[layer][indices], rtol=0, atol=0)
         assert not torch.count_nonzero(actual[layer][valid:])
+    return actual
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -108,6 +109,8 @@ def test_engram_galaxy(mesh_device, expect_error):
     history = new_history(mesh, CHUNK)
     with expect_error(ValueError, "span"):
         lookup(ids, history, 0, CHUNK + 1)
+    with expect_error(ValueError, "span"):
+        lookup(ids, history, 1, CHUNK - 1)
     with expect_error(ValueError, "history"):
         lookup(ids, history, 32, CHUNK)
     args = (ids, history, 0, CHUNK)
@@ -155,3 +158,8 @@ def test_engram_galaxy(mesh_device, expect_error):
                 _check_repeats(mesh, snapshots, expected)
     finally:
         ttnn.release_trace(mesh, trace)
+
+    # A one-link mesh plan retains the original range protocol and the same API.
+    fallback = EngramLookup(mesh, hasher, tables, CHUNK, links=1)
+    _verify(fallback, fallback(*args), tokens, CHUNK, hasher, reference, hasher.new_tail())
+    assert fallback.cores != lookup.cores
