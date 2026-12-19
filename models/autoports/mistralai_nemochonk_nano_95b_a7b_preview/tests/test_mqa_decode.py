@@ -435,7 +435,7 @@ def main_time():
                                      memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                      mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
                 idx = ttnn.from_torch(torch.randn(nb, 1, 32, 128, generator=g).to(torch.bfloat16),
-                                      dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                      dtype=getattr(C, "IDX_DTYPE", ttnn.bfloat8_b), layout=ttnn.TILE_LAYOUT, device=mesh,
                                       memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                       mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
             cache = C.MQACache(kv=kv, idx=idx, block_size=BS, num_blocks=nb, nd=nd)
