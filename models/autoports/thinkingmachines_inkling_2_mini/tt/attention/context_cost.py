@@ -25,6 +25,28 @@ WORD8 = (
 RESIDENT = (3.456548, 11.141450, 105.4171615)
 
 
+def isolated(local, at_32k, tail):
+    """Express an isolated 32768+2048 observation at the WORD8 calibration midpoint."""
+    first_mid = 32768 + ROWS / 2
+    slope = (4 * tail - at_32k) / (LONG - 512 / 2 - first_mid)
+    return local, at_32k + (32768 / 2 - first_mid) * slope, tail
+
+
+# Local visits with sliding expansion from 48fd816b242. Global visits
+# from 1622569a969. See README.md for the switches in each measurement.
+EDGE4 = (
+    isolated(2.8411682, 38.3632112, 284.8781141),
+    isolated(3.0019049, 39.6673847, 294.0866872),
+)
+
+
+# Shared-reader row timings all come from one 48fd816b242 trial.
+SHARED_EDGE4 = (
+    isolated(2.8097055, 37.4923105, 276.9680858),
+    isolated(2.9621592, 38.8633522, 281.2027283),
+)
+
+
 def global_ms(start, timing):
     _, mean_32k, tail = timing
     first_mid = 32768 / 2
@@ -33,7 +55,7 @@ def global_ms(start, timing):
 
 
 @lru_cache(maxsize=None)
-def chunk_work(start, kind, full, share):
+def chunk_work(start, kind, full, share, once):
     return costs(
         start,
         ROWS,
@@ -45,13 +67,13 @@ def chunk_work(start, kind, full, share):
         low_wo=True,
         float_ring=True,
         dynamic=True,
-        window=kind == 1 and (full or share),
+        window=kind == 1 and (full or once),
         share=share and kind != 2,
-        once=share,
+        once=once,
     )
 
 
-def estimate(length, schedule, base_ms, timing, *, share=False):
+def estimate(length, schedule, base_ms, timing, *, share=False, once=False):
     """Compute decimal TB read per chip, floors and extrapolations, all in seconds."""
     if not ROWS <= length <= LONG or length % ROWS:
         raise ValueError(length)
@@ -60,7 +82,7 @@ def estimate(length, schedule, base_ms, timing, *, share=False):
         chunk_ms = base_ms
         for kind, count in enumerate(BANKS[schedule]):
             for full, visits in ((True, count), (False, count * 5)):
-                work = chunk_work(start, kind, full, share)
+                work = chunk_work(start, kind, full, share, once or share)
                 read += visits * work["kv_read_bytes"] / 1e12
                 traffic = visits * work["dram_us"] / 1e6
                 compute = visits * work["tiled_fpu_cycles_96"] / 1.35e9
@@ -78,18 +100,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-ms", type=float, default=1299.037986, help="Time per chunk outside attention")
     parser.add_argument(
-        "--share", action="store_true", help="Only traffic and bounds with shared paired readers and sliding expansion"
+        "--share",
+        action="store_true",
+        help="Shared paired readers and sliding expansion. Add --edge4 for timing estimates.",
     )
+    parser.add_argument("--edge4", action="store_true", help="Use isolated edge-masked timings and sliding expansion")
     args = parser.parse_args()
-    timing = (*WORD8, RESIDENT)
+    paired = EDGE4 if args.edge4 else WORD8
+    if args.edge4 and args.share:
+        paired = SHARED_EDGE4
+    timing = (*paired, RESIDENT)
     titles = ["Schedule", "Tokens", "KV TB", "DRAM s", "FPU s", "Floor s"]
-    if not args.share:
+    if args.edge4 or not args.share:
         titles.extend(("Attention s", "Prompt s", "Last 2K s"))
     print("| " + " | ".join(titles) + " |")
     print("|---|" + "---:|" * (len(titles) - 1))
     for schedule in BANKS:
         for length in (4096, 32768, 131072, 262144, 524288, LONG):
-            numbers = estimate(length, schedule, args.base_ms, timing, share=args.share)[: len(titles) - 2]
+            numbers = estimate(length, schedule, args.base_ms, timing, share=args.share, once=args.edge4)[
+                : len(titles) - 2
+            ]
             print(f"| {schedule} | {length} | " + " | ".join(f"{x:.3f}" for x in numbers) + " |")
 
 

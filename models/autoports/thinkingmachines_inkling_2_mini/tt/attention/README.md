@@ -741,3 +741,75 @@ A host check exercised 851,968 scheduling cases and verified the same page range
 After `INK_WIDE_FLOAT_WORD8`, enable individual stages with the `INK_WIDE_FLOAT_` prefix. The probability paths form a chain of `THREE`, then `EDGE`, then `EDGE4`. Select `MASS`, `EARLY_GATE`, `EARLY_QUERY` and `CACHE_ROWS` independently. `ONCE` needs `INK_BYTE_WINDOW` and stays on compact visits only. `VECTOR_UPDATE` and `SHARE` are separate experiments. Use dynamic prefill for shared reads. None of these selectors changes the cache geometry or applies to unpaired visits. The mixed12 host cases cover both boundaries with the switches alone and in combination. Estimate .04 h, actual .03 h for the selectors and tests.
 
 At 1622569a969 all 18 isolated trials matched the original. The 32768+512 wave with `three edge edge4` cost 9.514 ms global and .941 ms local. Adding `mass early_gate early_query cache_rows` reduced this to 9.313 and .773 ms. Adding `cache_triples` increased it to 9.489 and .805 ms. Adding `coeff keep` on top took 10.875 and .823 ms. Stage isolation took .028 device h against .05 h estimated.
+
+### Independent and shared reader measurements
+
+At 48fd816b242 use `window_speed --packed --physical --verify-stages --resumed --sliding --update --stages row defer ahead_pv word8 three edge edge4 mass early_gate early_query cache_rows once vector_update`. The independent readers passed all 12 timing cases, 5 B1 and B16 position comparisons, 18 resumed global and local cases and both poisoned packed fixtures. All four sliding and seven global calls matched TILED and compact storage bitwise, including both 32765+2039 resumptions. Estimate .13 device h, actual .088 h.
+
+| Added to the seven stages and once | Global ms | Local ms |
+|---|---:|---:|
+| None | 9.375 | .812 |
+| keep | 9.450 | .790 |
+| vector_update | 9.220 | .779 |
+| coeff | 9.228 | .775 |
+| coeff keep | 10.346 | .774 |
+| coeff vector_update | 10.690 | .799 |
+
+Each timing covers 32768+512 with clock capture. In the vector case, the MATH update fell from 1.839 million to 66 thousand ticks. Waiting on other processors limited the improvement. The full 1M suffix took 308.997 ms expanded and 297.664 ms compact, compared with 284.878 and 294.087 ms at 1622569a969. The local case never reaches 32 pages and therefore never uses a delayed vector update. The expanded local case took 2.841 ms and the compact local case 3.002 ms for 32768+2048. Compact storage benefited from expanding the low term just once.
+
+| Visit and interval | TILED ms | Expanded ms | Compact ms |
+|---|---:|---:|---:|
+| Local 0+512 | .751 | .557 | .620 |
+| Local 0+2048 | 3.860 | 2.846 | 2.933 |
+| Local 32768+2048 | 3.902 | 2.841 | 3.002 |
+| Global 0+512 | .780 | .585 | .650 |
+| Global 0+2048 | 4.834 | 3.480 | 3.570 |
+| Global 30720+2048 | 52.673 | 36.122 | 38.188 |
+| Global 32768+512 | 13.702 | 9.167 | 9.492 |
+| Global 32768+2048 | 55.816 | 39.154 | 39.438 |
+| Global 1048064+512 | 403.509 | 308.997 | 297.664 |
+
+With `python -m tt.attention.context_cost --edge4`, use the isolated 32768+2048 local measurements above and the 32768+2048 and 1048064+512 global measurements from 1622569a969. Keep the same late resident timing and 1299.038 ms outside attention. This composite projection estimates 2737.56 s for mixed12 and 2536.33 s for mixed18 at 1M. These are planning scenarios combining two diagnostics. Neither is a measured full-prompt latency. Model update estimate .03 h, actual .02 h.
+
+### Shared paired results
+
+On 48fd816b242 run `window_speed --packed --physical --verify-stages --resumed --sliding --stages row defer ahead_pv word8 three edge edge4 mass early_gate early_query cache_rows once share`. All five single-row checks, 18 resumed comparisons, both poisoned packed prompts with 16 independent lengths and all 11 compact cases passed bitwise. The suffix used 8192 physical pages with repeated immutable prefix contents. Estimate .10 device h, actual .065 h.
+
+| Visit and interval | TILED ms | Shared expanded ms | Shared compact ms |
+|---|---:|---:|---:|
+| Local 0+512 | .745 | .562 | .593 |
+| Local 0+2048 | 3.854 | 2.789 | 2.866 |
+| Local 32768+2048 | 3.886 | 2.810 | 2.962 |
+| Global 0+512 | .782 | .583 | .604 |
+| Global 0+2048 | 4.818 | 3.447 | 3.494 |
+| Global 30720+2048 | 52.658 | 35.388 | 35.649 |
+| Global 32768+512 | 13.711 | 9.137 | 9.440 |
+| Global 32768+2048 | 55.831 | 37.492 | 38.863 |
+| Global 1048064+512 | 403.488 | 276.968 | 281.203 |
+
+At the 1M endpoint the expected reads were 34.353 and 35.964 GB per chip, giving traffic bounds of 67.132 and 72.374 ms including other reads and writes. The tiled matrix floor of 136.690 ms represents 49.4% and 48.6% of the observed times. Sharing reduces redundant reads but still incurs NoC transfers, receiver synchronization, softmax, activation encoding and stripe updates. The measured global endpoint times are 2.8% and 4.4% below the corresponding values from 1622569a969. The two runs also differ in cache task granularity. The shared run uses the standard eight-row tasks.
+
+The graph-level equivalent after `INK_WIDE_FLOAT_WORD8` is below. Use dynamic prefill with `INK_BYTE_WINDOW` for the compact visits.
+
+```text
+INK_WIDE_FLOAT_THREE INK_WIDE_FLOAT_EDGE INK_WIDE_FLOAT_EDGE4
+INK_WIDE_FLOAT_MASS INK_WIDE_FLOAT_EARLY_GATE INK_WIDE_FLOAT_EARLY_QUERY
+INK_WIDE_FLOAT_CACHE_ROWS INK_WIDE_FLOAT_ONCE INK_WIDE_FLOAT_SHARE
+```
+
+For projections run `python -m tt.attention.context_cost --edge4 --share`. This applies the same linear model as above with the shared 32768+2048 and 1048064+512 measurements. It keeps the resident late costs and 1299.038 ms outside attention. Validation covered 36 modeled rows across schedules and stage choices. These timings estimate model prefill only. Estimate .03 h for the modeling check and notes, actual .02 h.
+
+| Schedule | Tokens | KV TB | DRAM s | FPU s | Floor s | Attention s | Prompt s | Last 2K s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| mixed12 | 4096 | 0.013 | 0.037 | 0.050 | 0.055 | 0.321 | 2.919 | 1.467 |
+| mixed12 | 32768 | 0.328 | 0.731 | 1.170 | 1.247 | 4.214 | 24.998 | 1.673 |
+| mixed12 | 131072 | 4.295 | 8.872 | 14.835 | 15.651 | 39.464 | 122.603 | 2.379 |
+| mixed12 | 262144 | 16.498 | 33.469 | 56.716 | 59.702 | 139.221 | 305.498 | 3.321 |
+| mixed12 | 524288 | 64.614 | 129.780 | 221.607 | 232.989 | 519.608 | 852.162 | 5.206 |
+| mixed12 | 1048576 | 255.678 | 510.873 | 875.897 | 920.305 | 2003.885 | 2668.992 | 8.974 |
+| mixed18 | 4096 | 0.012 | 0.035 | 0.042 | 0.050 | 0.323 | 2.921 | 1.467 |
+| mixed18 | 32768 | 0.303 | 0.680 | 0.998 | 1.114 | 4.078 | 24.863 | 1.654 |
+| mixed18 | 131072 | 3.943 | 8.116 | 12.654 | 13.878 | 36.758 | 119.896 | 2.293 |
+| mixed18 | 262144 | 15.139 | 30.538 | 48.377 | 52.856 | 128.036 | 294.313 | 3.145 |
+| mixed18 | 524288 | 59.281 | 118.274 | 189.021 | 206.094 | 474.157 | 806.710 | 4.848 |
+| mixed18 | 1048576 | 234.564 | 465.303 | 747.095 | 813.707 | 1820.650 | 2485.758 | 8.256 |
