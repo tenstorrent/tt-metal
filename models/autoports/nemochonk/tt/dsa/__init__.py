@@ -65,6 +65,7 @@ def bind(
     scan_trial=0,
     projection_peers=(),
     direct=None,
+    wave_relay=None,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -399,6 +400,22 @@ def bind(
             return int(x >= 5)
         return int(dual and (x + y) % 3 != 0)
 
+    if wave_relay is not None:
+        assert direct is None and batch == groups == 1 and norm is None and not scan_trial
+        assert requested_index_mode in ("all_digits", "tp_bitmap_pad") and query_group == 8
+        assert not (tagged or stream or cache.TILED_INDEX)
+        # Same row-major spare order as batch_streams. Keep available[0]
+        # for the optional exchange. Mover IDs are verified at relay bind.
+        wave_cores = available[1:21]
+        assert 10 <= len(wave_cores) <= 20
+        wave_relay.wave_peers = tuple((c.x, c.y) for c in wave_cores)
+        wave_xy = list(map(packed, wave_cores))
+        region = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in wave_cores])
+        # The index grid uses these semaphore IDs for its own histograms.
+        # Only the disjoint relay grid receives the new increments.
+        semaphores.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, region, 0) for i in (8, 9))
+        cache_options.append(("NEMO_DSA_WAVES", "1"))
+
     if direct is not None:
         assert batch == groups == 1 and norm is None and not scan_trial
         assert requested_index_mode in ("all_digits", "tp_bitmap_pad") and query_group == 8
@@ -429,6 +446,7 @@ def bind(
             *norm_args[i],
             *([projection_peers[i]] if scan_trial & 2 and i < 24 else []),
             *(stripes.get((core.x, core.y), [0] * 5) if direct is not None else []),
+            *([wave_xy[i % len(wave_xy)]] if wave_relay is not None else []),
         ]
         write_rt[group(core)][core.x][core.y] = [
             i,

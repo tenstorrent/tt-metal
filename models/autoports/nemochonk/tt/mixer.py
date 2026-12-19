@@ -446,8 +446,10 @@ class Mixer(stream._BankStreamOp):
                 *gate,
             ]
         peers = layout.cores.merge(b.cores)
-        direct = ahead if indexer and getattr(ahead, "direct", None) is not None else None
-        extra_args = (x, self.peers, direct) if indexer else ()
+        # Either an index reader loads its own expert stripe or it
+        # notifies a relay when index and KV bandwidth becomes available.
+        participate = getattr(ahead, "direct", None) is not None or getattr(ahead, "waves", None) is not None
+        extra_args = (x, self.peers, ahead if participate else None) if indexer else ()
         fragment, mem, signals, state = self.stage.fragment(peers, projected, mixed, *extra_args)
         depth = self.stage.weight_queue[0] if indexer else (self.stage.single_depth or self.stage.depth)
         assert 3 <= depth <= 15

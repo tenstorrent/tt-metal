@@ -13,6 +13,43 @@ void kernel_main() {
     const auto dst = get_arg_val<uint32_t>(1);
     const auto n = get_arg_val<uint32_t>(2);
     const auto scratch = get_write_ptr(cb);
+#ifdef NEMO_DSA_WAVES
+    static_assert(size == 80 * 2048);
+    const auto readers = get_arg_val<uint32_t>(3 + 4 * n);
+    const auto first = get_arg_val<uint32_t>(4 + 4 * n) * 2048;
+    const auto scan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8));
+    noc_semaphore_wait_min(scan, readers);
+    invalidate_l1_cache();
+    // Each reader adds one after the scan, or 64 at startup on
+    // the dense path. Neither mover clears these counters.
+    const bool sparse = *scan < 64;
+    if (!sparse) {
+        while (now() - start < delay) {
+        }
+    }
+    for (uint32_t part = 0; part < (sparse ? 2u : 1u); ++part) {
+        if (part) {
+            // No scratch reuse. Prefix writes may overlap suffix reads.
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(9)), readers);
+        }
+        const auto begin = part ? first : 0;
+        const auto end = sparse && !part ? first : size;
+        for (uint32_t j = 0; j < n; ++j) {
+            const auto bank = get_arg_val<uint32_t>(3 + 4 * j);
+            const auto slot = get_arg_val<uint32_t>(4 + 4 * j);
+            const auto base = get_arg_val<uint32_t>(5 + 4 * j);
+            const auto src = get_noc_addr_from_bank_id<true>(bank, base) + slot * 96 * 2048;
+            for (uint32_t off = begin; off < end; off += 8192) {
+                noc_async_read_one_packet(src + off, scratch + j * size + off, 8192, noc_index, slot);
+            }
+        }
+        noc_async_read_barrier();
+        for (uint32_t j = 0; j < n; ++j) {
+            const auto xy = get_arg_val<uint32_t>(6 + 4 * j);
+            noc_async_write(scratch + j * size + begin, get_noc_addr(xy >> 16, xy & 65535, dst + begin), end - begin);
+        }
+    }
+#else
     while (now() - start < delay) {
     }
     for (uint32_t j = 0; j < n; ++j) {
@@ -38,5 +75,6 @@ void kernel_main() {
         const auto xy = get_arg_val<uint32_t>(6 + 4 * j);
         noc_async_write(scratch + j * size, get_noc_addr(xy >> 16, xy & 65535, dst), size);
     }
+#endif
     noc_async_write_barrier();
 }

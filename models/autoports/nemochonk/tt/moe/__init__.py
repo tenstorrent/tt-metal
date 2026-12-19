@@ -373,6 +373,7 @@ class MoE:
     route_stage = 0
     sparse_ahead = None
     sparse_direct = None
+    sparse_waves = None
     next_input = None
     single_readers = 31
     weight_vc = None

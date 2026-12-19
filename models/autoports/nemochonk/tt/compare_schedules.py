@@ -39,6 +39,8 @@ MODES = (
     "tail_delays",
     "tail_early",
     "sparse_ahead",
+    "sparse_waves",
+    "sparse_waves_unmarked",
     "projection_ahead",
     "paired_leads",
     "direct_notify",
@@ -409,6 +411,22 @@ def plan(mode, batch, contexts):
             ),
             ("repeat", {}),
         ]
+    if mode in ("sparse_waves", "sparse_waves_unmarked"):
+        if batch != 1 or max(contexts) > 1048576:
+            raise ValueError("Expert waves require B1 and the standard or TP sparse index")
+        base = {
+            "E.sparse_ahead": (48000, 80, 2),
+            "E.sparse_direct": None,
+            "E.sparse_waves": None,
+            "*.projection_ahead": None,
+            "*.scan_trial": 0,
+        }
+        return [
+            ("control", base),
+            ("original32", {**base, "E.sparse_waves": (32, False)}),
+            *((f"column{n}", {**base, "E.sparse_waves": (n, True)}) for n in (24, 32, 40, 48)),
+            ("repeat", base),
+        ]
     if mode == "sparse_ahead":
         if batch != 1:
             raise ValueError("Sparse expert staging requires B1")
@@ -736,6 +754,7 @@ def run(model, args, replay, *, sampler=None):
                 "tail_delays",
                 "tail_early",
                 "sparse_unmarked",
+                "sparse_waves_unmarked",
                 "paired_late_unmarked",
                 "dsa_output_unmarked",
                 "dsa_unmarked",

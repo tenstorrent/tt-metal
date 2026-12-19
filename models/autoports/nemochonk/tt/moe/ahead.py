@@ -34,6 +34,12 @@ class Ahead:
         self.delay, self.pages, last = moe.sparse_ahead if sparse else moe.ahead
         assert self.pages in (48, 64, 80) and last in (GATE, LATENT)
         self.direct = moe.sparse_direct if sparse else None
+        self.waves = moe.sparse_waves if sparse else None
+        self.wave_peers = ()
+        if self.waves is not None:
+            first, columns = self.waves
+            assert self.direct is None and self.pages == 80 and last == LATENT
+            assert first in (24, 32, 40, 48) and isinstance(columns, bool)
         self.joined = None
         if self.direct is not None:
             prefix, cap = self.direct
@@ -86,6 +92,11 @@ class Ahead:
         if self.direct is not None:
             assert self.joined is not None
             return individual(self.mesh, size, reserved, targets, records, self, projection)
+        if self.waves is not None:
+            assert projection is None and self.wave_peers
+            return relays(
+                size, reserved, targets, records, self.buf, self.delay, self.pages, waves=(*self.waves, self.wave_peers)
+            )
         return relays(size, reserved, targets, records, self.buf, self.delay, self.pages, projection)
 
     def consumer(self, worker, cbs):

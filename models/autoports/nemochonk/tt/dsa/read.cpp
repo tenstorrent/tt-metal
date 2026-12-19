@@ -202,6 +202,16 @@ void kernel_main() {
         const auto absolute = words(scratch)[b];
         const bool active = static_cast<int32_t>(absolute) >= 0;
         const uint32_t count = active ? absolute + 1 : 0;
+#ifdef NEMO_DSA_WAVES
+        static_assert(batch == 1 && N == 64 && GROUPS == 1);
+        const auto relay = get_arg_val<uint32_t>(79);
+        if (count <= TOPK) {
+            // No sparse scan. All readers use the same count. Mark the
+            // timed path before the relay would start its 48k transfer.
+            noc_semaphore_inc(at(relay, get_semaphore(8)), N);
+            noc_async_atomic_barrier();
+        }
+#endif
 #ifdef NEMO_EARLY_INDEX
         static_assert(batch == 1 && QUERY_GROUP == 8);
         const bool overlap = count > TOPK;
@@ -581,6 +591,11 @@ void kernel_main() {
             // The query barrier below retires these reads before KV.
             expert(0, prefix);
 #endif
+#ifdef NEMO_DSA_WAVES
+            // All index page reads have retired on this worker.
+            signal(relay, 8);
+            noc_async_atomic_barrier();
+#endif
             cb_wait_front(SELECTED, 1);
             invalidate_l1_cache();
             selected = get_read_ptr(SELECTED);
@@ -664,6 +679,11 @@ void kernel_main() {
         }
         if (local && count > TOPK) {
             cb_pop_front(SELECTED, 1);
+#ifdef NEMO_DSA_WAVES
+            // Release the suffix after the gathered KV rows are in L1.
+            signal(relay, 9);
+            noc_async_atomic_barrier();
+#endif
         }
 #ifdef NEMO_BATCH_DUPLEX
         wait_for(4, 3);

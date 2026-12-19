@@ -194,7 +194,8 @@ class Attention:
             key_wave=self.key_wave,
             scan_trial=self.scan_trial,
             projection_peers=peers,
-            direct=direct,
+            direct=direct if getattr(direct, "waves", None) is None else None,
+            wave_relay=direct if getattr(direct, "waves", None) is not None else None,
             batch_return=self.batch_return if batch == 16 else 0,
             kv_pipeline=7 if overlap else self.kv_pipeline,
             # Retain the B16 lookup table beyond 128K. Use ordinary

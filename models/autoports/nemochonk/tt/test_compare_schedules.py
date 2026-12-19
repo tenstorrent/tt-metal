@@ -189,6 +189,8 @@ class Compare(unittest.TestCase):
             ("tail_delays", 1, 32768),
             ("tail_early", 1, 32768),
             ("sparse_ahead", 1, 32768),
+            ("sparse_waves", 1, 32768),
+            ("sparse_waves_unmarked", 1, 4096),
             ("projection_ahead", 1, 32768),
             ("paired_leads", 1, 32768),
             ("dsa_output", 1, 32768),
@@ -238,6 +240,7 @@ class Compare(unittest.TestCase):
                     next_input=None,
                     sparse_ahead=None,
                     sparse_direct=None,
+                    sparse_waves=None,
                 )
                 for _ in range(28)
             ]
@@ -271,6 +274,7 @@ class Compare(unittest.TestCase):
                     "tail_early",
                     "dsa_output_unmarked",
                     "sparse_unmarked",
+                    "sparse_waves_unmarked",
                     "dsa_unmarked",
                     "shared_unmarked",
                     "batch_idle_unmarked",

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import ttnn
 
-from ..ahead_layout import batch_streams, remaining_streams
+from ..ahead_layout import batch_streams, column_streams, remaining_streams
 from ..dense import BF16, coords
 from . import GATE, LATENT, ranges
 from .ahead import PAGES
@@ -96,9 +96,15 @@ def individual(mesh, size, reserved, targets, records, ahead, projection):
     return kernels, storage
 
 
-def relays(size, reserved, targets, records, buf, delay, pages, projection=None):
+def relays(size, reserved, targets, records, buf, delay, pages, projection=None, waves=None):
     assert len(records) == len(targets) == 40
     assignments = batch_streams(size, reserved, targets)
+    if waves is not None:
+        first, columns, peers = waves
+        assert projection is None and pages == 80
+        if columns:
+            assignments = column_streams(size, assignments, targets)
+        assert tuple(pt for pt, *_ in assignments) == peers
     readers = [ttnn.CoreCoord(x, y) for (x, y), *_ in assignments]
     region = ranges(readers)
     if projection is not None:
@@ -109,20 +115,30 @@ def relays(size, reserved, targets, records, buf, delay, pages, projection=None)
     for port, config in enumerate((ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())):
         args = ttnn.RuntimeArgs()
         slots = 0
-        for (x, y), *streams in assignments:
+        for index, ((x, y), *streams) in enumerate(assignments):
             seq = streams[port]
             assert 1 <= len(seq) <= 2
             slots = max(slots, len(seq))
             data = [delay, buf.buffer_address(), len(seq), *(v for j in seq for v in records[j])]
             if projection is not None:
                 data.append(waits[x, y][port])
+            if waves is not None:
+                # Reader i signals relay i % len(peers). Both movers
+                # observe the same cumulative local counters.
+                data.extend((len(range(index, 64, len(peers))), first))
             args[x][y] = data
         kernels.append(
             ttnn.KernelDescriptor(
                 kernel_source=str(Path(__file__).with_name("batch_ahead.cpp")),
                 core_ranges=region,
                 compile_time_args=[pages, 54 + port],
-                defines=[("NEMO_DSA_HANDOFF", "6")] if projection is not None else [],
+                defines=(
+                    [("NEMO_DSA_WAVES", "1")]
+                    if waves is not None
+                    else [("NEMO_DSA_HANDOFF", "6")]
+                    if projection is not None
+                    else []
+                ),
                 runtime_args=args,
                 config=config,
             )

@@ -31,6 +31,34 @@ def batch_streams(size, reserved, targets):
     return [(free[k], permutation[k :: 2 * count], permutation[count + k :: 2 * count]) for k in range(count)]
 
 
+def column_streams(size, streams, targets):
+    """Shorten horizontal relay paths while preserving the per-port bank mix."""
+    placed = [(point, [], []) for point, *_ in streams]
+    for port in (1, 2):
+        remaining = {i for stream in streams for i in stream[port]}
+        extra = len(remaining) - len(placed)
+        assert 0 <= extra <= len(placed)
+
+        def distance(pair):
+            (point, *_), idx = pair
+            x, y = point
+            dx, dy = abs(targets[idx][0] - x), abs(targets[idx][1] - y)
+            return min(dx, size[0] - dx), min(dy, size[1] - dy), point, idx
+
+        # Only 'extra' movers may carry a second stripe. Thus all
+        # movers keep one or two stripes and use the same scratch CBs.
+        choices = [(worker, idx) for worker in placed for idx in remaining]
+        for worker, idx in sorted(choices, key=distance):
+            slots = worker[port]
+            if idx not in remaining or len(slots) == 2 or (slots and not extra):
+                continue
+            extra -= int(bool(slots))
+            slots.append(idx)
+            remaining.remove(idx)
+        assert not remaining and not extra
+    return placed
+
+
 def index_targets(workers, targets, cap):
     """Assign local prefixes where the DSA and expert worker sets overlap."""
     assert len(workers) == len(set(workers)) == 64

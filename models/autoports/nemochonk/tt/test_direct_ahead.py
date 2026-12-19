@@ -5,7 +5,7 @@ import unittest
 from random import Random
 from types import SimpleNamespace
 
-from .ahead_layout import index_targets, remaining_streams
+from .ahead_layout import batch_streams, column_streams, index_targets, remaining_streams
 from .compare_schedules import plan
 from .next_projection import NextProjection
 
@@ -22,6 +22,25 @@ class DirectAheadTest(unittest.TestCase):
                 self.assertEqual(cases[key], {**cases["relays"], "E.sparse_direct": policy})
             with self.assertRaises(ValueError):
                 plan(mode, 16, [32768])
+
+    def test_wave_relays(self):
+        rng = Random(339)
+        grid = [(x, y) for x in range(11) for y in range(10)]
+        for spare in range(10, 22):
+            for _ in range(8):
+                rng.shuffle(grid)
+                targets = rng.sample(grid, 40)
+                ordinary = batch_streams((11, 10), set(grid[spare:]), targets)
+                aligned = column_streams((11, 10), ordinary, targets)
+                self.assertEqual([s[0] for s in ordinary], [s[0] for s in aligned])
+                for port in (1, 2):
+                    self.assertEqual(
+                        sorted(j for s in ordinary for j in s[port]), sorted(j for s in aligned for j in s[port])
+                    )
+                    self.assertTrue(all(1 <= len(s[port]) <= 2 for s in aligned))
+                for i in range(len(aligned)):
+                    readers = len(range(i, 64, len(aligned)))
+                    self.assertTrue(0 < readers < 64)
 
     def test_shards(self):
         rng = Random(404)

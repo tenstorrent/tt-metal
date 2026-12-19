@@ -582,6 +582,7 @@ def main():
             "tail_delays",
             "tail_early",
             "sparse_unmarked",
+            "sparse_waves_unmarked",
             "dsa_unmarked",
             "gdp_spare_unmarked",
             "early_qk_unmarked",
