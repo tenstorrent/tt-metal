@@ -1,4 +1,4 @@
-Current item: Locate first routing changes in agent suffix against exact FP32 | Started 2026-12-19T09:59:47Z | Next: Bound remaining GDP cost and review attention fragments | B1 32768 decode DRAM utilization: 74.754% sampled unmarked at 6.2474 ms (1797674242), 74.760% marked. Release control 73.353% (1797647431)
+Current item: Validate four-way score consumption at ties and across whole prompt chunks | Started 2026-12-19T10:00:55Z | Next: Measure full-stack B16 startup and rank timing | B1 32768 decode DRAM utilization: 74.754% sampled unmarked at 6.2474 ms (1797674242), 74.760% marked. Release control 73.353% (1797647431)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2308,3 +2308,7 @@ Widen only GDP gate to W2 with ten fraction bits. No extra DRAM or persistent hi
 0a92267effc, 389 + 8 CPU checks. Gate work total .422 h. 1797674242 (.0348 h), 840ac09328b. All 31360 feedback route IDs exact at 32768. GDP stagger50, sparse48, 7 trials of 16 sampled steps. Versus 1797647431, 6.2186→6.0954 ms at 4096 and 6.3668→6.2474 at 32768. 74.737/74.754%, both marker effects −.0005 ms. At 32768 measured/floor in ms per stage, GDP 1.860793/1.347176, DSA 1.082227/.574104, dense .363267/.294960, MoE 2.385448/2.036153, vocabulary .520329/.417804, isolated sampler .040275. Adjusted for 10418688 B of next GDP weights read in MoE. Check served gains on combined schedule.
 
 FP32 agent_33811 replay, .974 h vs 1.15 h estimate. Every one of 512 × 262144 logits bit-identical. Peak RSS 7.13 GiB. Saved 40 residual and routing checkpoints at positions 33811–34322. Use the four largest divergences for layer diagnosis on normal and FP32 prompt settings, estimate .17 h device. Keep all 512 tokens in the aggregate.
+
+#### 10:00 UTC • Short sparse attention
+
+4c915e59bfc release notes. 1797674368 (.0053 h) with four score consumers exact heads and rank-local IDs against direct full selection on six prefixes from 2027 to 32768. T384 throughput includes index readback, 1.7499 ms at P32384. 1797637019 uses different profiling, suffix and compact modes. No speed claim from comparison. Tie stress followed by matched windows at 0, 4096, 12288, 20480, 28672 and 32768 to check the proposed 16–42 ms savings, estimated .05 h device. In parallel estimate 2–4 h agent investigation of another .05–.12 ms step saving from GDP beyond stagger50.
