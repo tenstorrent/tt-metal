@@ -179,7 +179,12 @@ std::vector<ProgramDescriptor> die_programs(
     const auto [arr, rdy] = env.sems(s.cores);
     const std::vector<uint32_t> cnt = s.mc ? env.sems_n(s.cores, env.ring.n) : std::vector<uint32_t>{};
     const auto crs = one_each(s.cores);
-    const uint32_t slot = (s.tpp <= 2 ? 64 : 128) + s.tpp * s.tb;  // xag_common.h SLOT (GCL3: POFF 128 for TPP 4)
+    // xag_common.h SLOT (GCL3: POFF 128 for TPP 4; GCL9: a 2D fabric's header)
+    const bool f2d = env.ring.f2d;
+    TT_FATAL(!f2d || (!(s.mode & 4096) && !(s.mode & 4) && env.node2d && env.ring.hdr_b > 0),
+             "automatmul CCL: under a 2D fabric only the all-gather runs automatmul's fabric kernels (GCL9)");
+    const uint32_t poff = gather_poff(s.tpp, f2d ? env.ring.hdr_b : 0);
+    const uint32_t slot = poff + s.tpp * s.tb;
     CBs wcbs{cb_bf16(s.nslot * slot, crs, uint8_t(s.ring_cb), slot)};
     Sems wsems;
     for (uint32_t i = 0; i < 3; ++i) {
@@ -201,12 +206,30 @@ std::vector<ProgramDescriptor> die_programs(
         const Other o = other(r);
         std::vector<KernelDescriptor> rd;
         std::vector<std::vector<uint32_t>> wr_args;
+        std::vector<uint32_t> f2d_dir;  // GCL9: per worker (d, link)
         for (uint32_t d = 0; d < 2; ++d) {
             for (uint32_t link = 0; link < s.L; ++link) {
                 const uint32_t i = d * s.L + link;
                 const auto opp = vxy[(1 - d) * s.L + link];
-                rd.push_back(kd(kdir + "/xag_rd.cpp", s.cores[i], s.ct_args(link, d),
-                                {xa, ga, arr, s.rd_delay, r < s.rd_skew.size() ? s.rd_skew[r] : 0u}, false, s.swap));
+                // GCL9 (DESIGN.md 2.89): under a 2D fabric the neighbour's fabric node (runtime args, the same binary on
+                // every group) and its direction (a define: the same for every group of the axis)
+                std::array<uint32_t, 3> nd{0, 0, 0};
+                if (f2d) {
+                    if (const auto od = nbr(g, r, d)) {
+                        nd = env.node2d(r, *od);
+                    }
+                }
+                std::vector<uint32_t> ra{xa, ga, arr, s.rd_delay, r < s.rd_skew.size() ? s.rd_skew[r] : 0u};
+                if (f2d) {
+                    ra.push_back(nd[0]);
+                    ra.push_back(nd[1]);
+                }
+                rd.push_back(kd(kdir + "/xag_rd.cpp", s.cores[i], s.ct_args(link, d), ra, false, s.swap));
+                if (f2d) {
+                    rd.back().defines.emplace_back("XAG_F2D", "1");
+                    rd.back().defines.emplace_back("XAG_F2D_DIR", std::to_string(nd[2]));
+                    rd.back().defines.emplace_back("XAG_POFF", std::to_string(poff));
+                }
                 if (s.gen) {
                     const auto gd = gen_defines(g, r, d, s.mc, cnt);
                     rd.back().defines.insert(rd.back().defines.end(), gd.begin(), gd.end());
@@ -225,7 +248,12 @@ std::vector<ProgramDescriptor> die_programs(
                 }
                 std::vector<uint32_t> a{xa, ga, arr, s.delay, rdy, opp.first, opp.second};
                 a.insert(a.end(), gate_flat.begin(), gate_flat.end());
+                if (f2d) {  // GCL9: xag_wr.cpp reads them ahead of the fabric connection
+                    a.push_back(nd[0]);
+                    a.push_back(nd[1]);
+                }
                 wr_args.push_back(a);
+                f2d_dir.push_back(nd[2]);
             }
         }
         auto wr = [&](const std::vector<std::vector<uint32_t>>& extra) {
@@ -248,6 +276,11 @@ std::vector<ProgramDescriptor> die_programs(
                     }
                     if (s.tpp != 2) {
                         v.back().defines.emplace_back("XAG_TPP", std::to_string(s.tpp));
+                    }
+                    if (f2d) {  // GCL9 (DESIGN.md 2.89)
+                        v.back().defines.emplace_back("XAG_F2D", "1");
+                        v.back().defines.emplace_back("XAG_F2D_DIR", std::to_string(f2d_dir[i]));
+                        v.back().defines.emplace_back("XAG_POFF", std::to_string(poff));
                     }
                 }
             }
@@ -497,6 +530,13 @@ std::vector<uint32_t> Spec::ct_args(uint32_t link, uint32_t d) const {
     a.push_back(segk);
     a.insert(a.end(), {nph_rs, php, nwr, rs_off});
     return a;
+}
+
+uint32_t gather_poff(uint32_t tpp, uint32_t hdr2d) {
+    if (hdr2d == 0) {
+        return tpp <= 2 ? 64 : 128;
+    }
+    return (hdr2d + 4 * (2 * tpp + 1) + 63) / 64 * 64;
 }
 
 std::vector<Core> default_cores(uint32_t L, uint32_t y, uint32_t x0) {

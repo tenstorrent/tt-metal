@@ -500,7 +500,8 @@ z = amm.matmul_reduce_scatter(x, w_rs, cluster_axis=0)
 * **x**: [..., S, K'] per die (leading dims fold into M), S a multiple of 32, bf16 / bf8_b / bf4_b / fp32, gathered as
   they are by automatmul's gather (bf16 2 tiles per fabric packet, bf8_b / bf4_b 4, fp32 1: a bf8 x halves the
   gathered bytes and the packets; DESIGN 2.55); any placement (DRAM interleaved is read in place, others are copied
-  there first). Under a 2D fabric config x is gathered by ttnn.all_gather.
+  there first). Under a 2D fabric config (FABRIC_2D) the same gather runs on the 2D packet header (GCL9); a group whose
+  dies are not fabric neighbours falls back to ttnn.all_gather.
 * **Options**: `dtype` (default x's, as tt-metal), `memory_config` (DRAM / L1 interleaved native, sharded converted),
   `bias` / `bias_tensor` (per die [..., 1, N']; the reduce-scatter adds each die's to its partial, as tt-metal), a
   persistent output (written in place), the gather buffer (`persistent_output_buffer` in tt-metal's signatures,
@@ -521,7 +522,8 @@ z = amm.matmul_reduce_scatter(x, w_rs, cluster_axis=0)
   grid) per call shape. The reduce-scatter's fused programs serve bf16 x and output, DRAM interleaved, a prepared
   weight, no bias; any other call runs automatmul's matmul then tt-metal's reduce_scatter_minimal_async (the tt-metal
   signatures always do: they return the matmul's output too). Open the mesh with FABRIC_1D or FABRIC_1D_RING; under a
-  2D fabric config both collectives run tt-metal's collectives around automatmul's matmul.
+  2D fabric config the all-gather is automatmul's own (fused or split) and the reduce-scatter is tt-metal's after
+  automatmul's matmul.
 * After a fused collective ran on a device, `amm.release(device)` is refused.
 
 ## Environment switches

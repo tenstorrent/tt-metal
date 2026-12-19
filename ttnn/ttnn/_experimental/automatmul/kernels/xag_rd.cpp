@@ -64,6 +64,23 @@ void kernel_main() {
             PKT);
     }
 #endif
+#ifdef XAG_F2D
+    // GCL9 (DESIGN.md 2.89): every slot's header gets this worker's 2D route once (runtime args 5 / 6: the neighbour's
+    // fabric chip and mesh ids); the loop below writes only the NoC command fields
+    if constexpr (NSS > 0) {
+#ifdef XAG_MC
+        constexpr uint32_t F2D_RANGE = MC_RA;
+#else
+        constexpr uint32_t F2D_RANGE = 0;
+#endif
+        const uint32_t f2d_chip = get_arg_val<uint32_t>(5), f2d_mesh = get_arg_val<uint32_t>(6);
+        volatile PACKET_HEADER_TYPE* h0 = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(ring + POFF - HSZ);
+        f2d_route(h0, f2d_chip, f2d_mesh, F2D_RANGE);
+        for (uint32_t k = 1; k < NSLOT; ++k) {  // (TPP 4: the slots' NoC commands, built above, are identical too)
+            f2d_copy(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(ring + k * SLOT + POFF - HSZ), h0);
+        }
+    }
+#endif
     auto retire_one = [&]() {
         noc_async_read_barrier_with_trid(rtrid);
         rtrid = rtrid == 15 ? 1 : rtrid + 1;

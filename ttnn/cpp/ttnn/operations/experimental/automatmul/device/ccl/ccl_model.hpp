@@ -54,8 +54,14 @@ inline constexpr double T_WIRE_US = 4160.0 / 52.0e3;
 // seven multicast streams merged on one link (all_to_all on the line) move 230.8 cycles per 4 KiB packet: no further
 // arbitration cost
 inline constexpr double FAB_FWD_CYC = 150.0, FAB_LINK_C0 = 12.8, FAB_LINK_CPB = 13.743 / 256.0;
+// GCL9 (DESIGN.md 2.89): the same tests under FABRIC_2D (topology Mesh, 80 B header; Galaxy a09u20, job 296582): a
+// multicast hop forwards one packet per FAB_FWD_CYC_2D (7 hops at 256 / 1024 / 2048 B: 180.9 / 182.8 / 187.2 cycles;
+// unicast 7 hops 164.0 / 167.0 / 171.1, 1 hop 126.7 / 128.6 / 131.5), and the link moves the 1D law's bytes (4096 /
+// 4352 B: 229.8 / 242.6 cycles, unicast and multicast, scatter and fused increment alike: within 1.5 % of 1D, the
+// larger header costing nothing measurable) [H]
+inline constexpr double FAB_FWD_CYC_2D = 187.2;
 // the busiest link's time per packet of a multicast stream crossing it at AICLK f GHz (payload bytes)
-double mc_link_us(uint32_t payload_bytes, double f_ghz);
+double mc_link_us(uint32_t payload_bytes, double f_ghz, uint32_t hdr_b = 0);  // GCL9: hdr_b = RingGeo::hdr_b
 // X9: FusedAG's workers (gather mode) priced with the gather's own loops
 inline constexpr double XAG_SND_US = 0.161, XAG_RD_US = 0.21;
 inline constexpr std::array<double, 2> XAG_RET_US{0.0, 0.0};
@@ -124,6 +130,10 @@ struct RingGeo {
     bool ring = true;
     uint32_t groups = 1;  // the axis' groups (eth keyed by group * n + rank): placement prices take the worst die
     bool galaxy = false;  // GCL: a Galaxy's groups (the split RS takes tt-metal's RS as measured there)
+    // GCL9 (DESIGN.md 2.89): a 2D fabric config (FABRIC_2D, the 2D tori) whose groups are fabric neighbour chains: the
+    // gather kernels route their packets with the 2D header (XAG_F2D); the reduce-scatter stays tt-metal's (as before)
+    bool f2d = false;
+    uint32_t hdr_b = 0;  // GCL9: the 2D fabric's packet header bytes (0: the 1D header, FAB_HDR_B)
 };
 
 std::vector<uint32_t> ring_order(uint32_t r);
@@ -187,7 +197,7 @@ struct LoopCosts {  // choose_workers' snd_us / rd_us / ret_us (defaults: the de
     static LoopCosts ag() { return {XAG_SND_US, XAG_RD_US, XAG_RET_US}; }
     // GCL3: the gather's loops at tpp tiles per packet of tb bytes (ret_us[k]: the reader on NoC k's added commands:
     // the NoC1 split under the fabric bit, KRN; unpriced before GCL3)
-    static LoopCosts ag(uint32_t tpp, uint32_t tb);
+    static LoopCosts ag(uint32_t tpp, uint32_t tb, uint32_t hdr_b = 0);  // GCL9: hdr_b = RingGeo::hdr_b
     int pkt_flits = noc::ETH_PKT_FLITS;  // GCL3: a packet's flits on the sender's NoC route (eth_stream_times)
     // GCL6 (DESIGN.md 2.80): the NoC1 write flits of one incoming packet's payload (the fabric router writes it to
     // the receiving die's DRAM through each bank's NoC1 door, acked, as fast as the neighbour sends); 0: not counted
