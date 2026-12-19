@@ -61,6 +61,7 @@ def main():
         "dual_sender",
         "fast_scatter",
         "four_scatter",
+        "zero_scatter",
         "four_consume",
         "share_short",
         "local_kv",

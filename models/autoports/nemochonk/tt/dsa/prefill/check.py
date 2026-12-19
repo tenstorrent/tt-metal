@@ -178,6 +178,7 @@ def run(
     dual_sender,
     fast_scatter,
     four_scatter,
+    zero_scatter,
     four_consume,
     share_short,
     local_kv,
@@ -260,7 +261,19 @@ def run(
 
             assert not compressed and not replay["expand_kv"]
             normalized = normalized_projection(replay["projected"], replay["normalized_keys"])
-            verify_native(replay["kv"], replay["keys"], normalized, prefix)
+            # Verify all 512 captured rows before extracting a shorter
+            # interval. Keep the prefix, keys and K/V in absolute order.
+            trim = 128 if tokens == 384 else 0
+            assert prefix == replay["prefix"] + trim
+            verify_native(replay["kv"], replay["keys"], normalized, prefix - trim)
+            if trim:
+                replay = {
+                    **replay,
+                    "iq": replay["iq"][trim:],
+                    "mix": replay["mix"][trim:],
+                    "projected": replay["projected"][:, trim:],
+                    "mixed": replay["mixed"][:, trim:],
+                }
         else:
             assert compressed != replay["expand_kv"]
             assert replay["kv"].shape == (end // 2, 272) and replay["kv"].dtype == torch.int32
@@ -305,7 +318,8 @@ def run(
     pos = torch.zeros(1, 32, dtype=torch.int32)
     pos[0, 0] = prefix
     pos[0, 2] = tokens
-    table = F.pad(permutation, (0, 32768 - n if replay is not None else -n % 16)).int()[None]
+    replay_width = 4224 if replay is not None and native and tokens == 384 else 32768
+    table = F.pad(permutation, (0, replay_width - n if replay is not None else -n % 16)).int()[None]
     if replay is None or not compressed:
         cache = torch.full((n * block, 512), torch.nan, dtype=torch.bfloat16)
         cache[slots[:prefix]] = kv[:prefix].bfloat16()
@@ -422,6 +436,7 @@ def run(
         dual_sender=dual_sender,
         fast_scatter=fast_scatter,
         four_scatter=four_scatter,
+        zero_scatter=zero_scatter,
         four_consume=four_consume,
         share_short=share_short,
         local_kv=local_kv,
@@ -785,6 +800,10 @@ def check_case(mesh, args, ckpt, path):
         tokens = len(replay["iq"])
         assert a.tokens is None or a.tokens == tokens
         a.layer, a.tokens, a.prefix = replay["layer"], tokens, [replay["prefix"]]
+        if a.replay_tail_384:
+            assert replay.get("native_bf16") and tokens == 512 and replay["prefix"] + 512 <= 32768
+            assert a.queries == a.shards == 4 and a.short_direct and a.four_scatter
+            a.tokens, a.prefix = 384, [replay["prefix"] + 128]
         a.check_transport = True
         print("capture", path, "layer", a.layer, flush=True)
     gold = torch.load(a.goldens / f"layer_{a.layer:02d}.pt", map_location="cpu", weights_only=True)
@@ -831,6 +850,11 @@ def check_case(mesh, args, ckpt, path):
         assert a.parallel_select or a.split_suffix or a.screen_rows
         a.check_transport = True
     repeats = (False, True) if a.compare_repeat_exit else (a.repeat_exit,)
+    selections = [(repeat, a.zero_scatter) for repeat in repeats]
+    if a.compare_zero_scatter:
+        assert a.four_scatter and not (a.compare_repeat_exit or a.repeat_exit or a.zero_scatter)
+        a.check_transport = True
+        selections = [(False, False), (True, False), (False, True)]
     if a.compare_ready:
         assert a.overlap_loader
         a.check_transport = True
@@ -840,10 +864,10 @@ def check_case(mesh, args, ckpt, path):
         a.check_transport = True
     policies = (False, True) if a.compare_loaders else (a.split_loaders,)
     cases = [
-        (*test, active, repeat, split, pipeline, slots)
+        (*test, active, repeat, zero, split, pipeline, slots)
         for test in tests
         for active in configurations
-        for repeat in repeats
+        for repeat, zero in selections
         for split in policies
         for pipeline in signals
         for slots in a.kv_slots
@@ -857,6 +881,7 @@ def check_case(mesh, args, ckpt, path):
             fast_tiles,
             fast_cutoff,
             repeat_exit,
+            zero_scatter,
             split_loaders,
             pipeline_ready,
             kv_slots,
@@ -877,6 +902,8 @@ def check_case(mesh, args, ckpt, path):
                 adaptive_compact,
                 "repeat exit",
                 repeat_exit,
+                "zero scatter",
+                zero_scatter,
                 "pipeline ready",
                 pipeline_ready,
                 "split loaders",
@@ -965,6 +992,7 @@ def check_case(mesh, args, ckpt, path):
                 a.dual_sender,
                 a.fast_scatter,
                 a.four_scatter,
+                zero_scatter,
                 a.four_consume,
                 a.share_short,
                 a.local_kv,
@@ -1077,6 +1105,15 @@ def main():
     parser.add_argument("--dual-sender", action="store_true")
     parser.add_argument("--fast-scatter", action="store_true")
     parser.add_argument("--four-scatter", action="store_true")
+    parser.add_argument("--zero-scatter", action="store_true")
+    parser.add_argument(
+        "--compare-zero-scatter",
+        action="store_true",
+        help="Compare full, repeat-exit and zero-scatter passes on identical inputs",
+    )
+    parser.add_argument(
+        "--replay-tail-384", action="store_true", help="Check the final 384 rows of native short BF16 captures"
+    )
     parser.add_argument("--four-consume", action="store_true")
     parser.add_argument("--share-short", action="store_true")
     parser.add_argument("--local-kv", action="store_true")
@@ -1185,6 +1222,8 @@ def main():
     parser.add_argument("--expand-replay", action="store_true", help="Store recorded K/V values as BF16")
     parser.add_argument("--pad-to", type=int)
     a = parser.parse_args()
+    if a.replay_tail_384 and (not a.replay or a.compressed or a.expand_replay or a.pad_to or a.tokens is not None):
+        parser.error("--replay-tail-384 needs a native BF16 --replay with its original length")
     if a.expand_replay and (a.compressed or not a.replay):
         parser.error("--expand-replay requires --replay and a BF16 cache")
     if a.scan_epochs:

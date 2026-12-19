@@ -1,4 +1,4 @@
-Current item: Check W1 write ordering and head consumer counts on all 32 workers | Started 2026-12-19T03:44:05Z | Next: Time full projection vs partial head release, then prepare zero-cutoff selection | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Check zero-cutoff shortcut against native and all-tied sparse attention | Started 2026-12-19T03:44:55Z | Next: Test parallel W2 activation delivery after GDP | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2749,3 +2749,19 @@ variants across 32 stripes. Every increment observed all
 its head's inputs behind a completed write barrier, exactly
 5, 6, 6, 6, 6, 6 increments. All 303 + 7 CPU tests pass.
 Device gain pending.
+
+#### Four-way zero cutoff, Dec 19 03:44 UTC
+
+Layer 39 had a tie of size 1913 in 1797631551. Measure
+short-circuiting the terminal radix passes when the crossing
+bin is proved entirely zero, preserving input order. See
+tt/dsa/prefill/MULTICAST.md for the counts, fallback proof
+and physical byte floor. Optimistic 74 ms per 32K prompt
+against ordinary selection, ~10 ms vs repeat-exit. New
+384-row check compares the tail to native outputs including
+the earlier rows in history. The mock reproduced 8,388,608
+IDs including 1,617 low-bit fallbacks. 303 + 7 CPU tests
+pass. Estimate 0.7–1.2 h across four short-path trials,
+actual 0.65 h including 0.15 h on the zero case plus
+0.01 h integration. Time on real, tied and synthetic
+data before any decision. Defaults unchanged.

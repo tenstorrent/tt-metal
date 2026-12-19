@@ -1868,3 +1868,70 @@ with the same two flags before the module and `--paired-gather`
 after it. Require exact IDs, caches and updates before measuring
 each flag separately. This trial took 0.08 agent h within the
 0.7–1.2 agent h estimate. Both options default off.
+
+### Detect a zero cutoff during the four-way scatter
+
+With every score zero on layer 39, 1797614601 measured 4550 µs
+at prefix 32384 for ID selection and exchange. The existing
+`--repeat-exit` brought this to 577 µs. That run predates the current
+four-way scatter. The same two paths at prefix 3712 were 589 and
+109 µs. The transfer floor is unchanged. At 32768 keys, the two
+local movers receive up to 160 KiB of scores and counts, requiring
+at least 1.90 µs at two times 43.2 GB/s with balanced reads. The
+opportunity here is serial radix work after those transfers.
+
+In the native BF16 capture 1797631551, host scoring found five
+rows with zero at the cutoff on layer 39. The largest tie had
+1913 members at relative query 221. The other seven layers had
+none. In a proxy using 384 index queries per layer and the first
+and last slices of 1797589892 and 1797603235, a zero cutoff
+affected 4 of 32 layer windows at 4096 keys, 2 at 16384 and 1
+at 32768. The largest such row in each affected window can hold
+up every worker through the fabric return. Across all 32 windows,
+the mean of these maxima was 440, 978 and 982 keys respectively.
+Using the nearest of seven sampled lengths for each T384 window
+and the previous all-zero slope gives roughly 74 ms of possible
+savings vs full radix over an eight-layer cold 32K prompt. The
+corresponding estimate from removing even the entire remaining
+repeat-exit slope is 10 ms. Treat both as optimistic estimates
+because live short-prefix scores can differ from these proxies and
+some work overlaps. Compare the three options on the same inputs.
+
+Opt in with `--zero-scatter` on the four-way selector. A crossing
+digit of 1024 with more candidates than needed means the ordered
+keys can include zeros and small positive values. Each quarter
+writes its ordinary winners, then uses the exclusive tie prefixes
+to write tentative indices in the suffix. All writes are disjoint.
+Every member contributes to a bitwise OR, even after the quota
+has been reached. Only zero low bits on all four processors prove
+that the ordered keys in the entire crossing bin are identical.
+If any low bit is set, BRISC reconstructs the complete candidate
+list in position order and resumes the unchanged full radix passes
+with the winner prefix intact. Exact-fill bins keep their original
+interleaving. The branch uses the existing synchronization and no
+new CBs or counters.
+
+The CPU mock exercised 71618707 scores across 4096 rows in randomized
+quarter order. All 8388608 output indices matched the original serial
+selector, including 1625 zero exits and 1617 fallbacks. It also passed
+with repeat-exit enabled. Cases included both zero signs, arbitrary
+words, differing final bits at the last index, subnormals, negative
+ties and exact fills. All 1024 rank descriptors retained their layouts.
+Local synthetic-argument Blackhole objects compiled for both movers
+and all three TRISCs including the four-consumer combination. MATH
+remained byte-identical in the isolated option.
+
+Run the four-scatter check at layer 39 with `--compare-zero-scatter
+--profile --check-transport` and prefixes 3712, 7808, 16000 and
+32384, both normally and with `--ties`. For the 1797631551 native
+capture use the same flags, omit tokens and prefixes and pass
+`--replay-tail-384 --replay` with the capture path. The first 128
+projected rows become additional history after all 512 source rows
+have passed native verification. The 384-row interval still has
+the original absolute endpoints and must match the recorded mixed
+output exactly. The host tested all eight captured layers with full
+and sliced input preparation and rejected corruption in trimmed rows.
+Use `--paired-zero` in check_windows for the integrated timing
+comparison against repeat-exit. This option took 0.15 agent h
+including the new replay control within the original 0.7–1.2 agent h
+combined short-path estimate. All defaults remain unchanged.

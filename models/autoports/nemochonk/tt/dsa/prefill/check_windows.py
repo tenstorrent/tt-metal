@@ -77,6 +77,7 @@ def check(mesh, ckpt, args):
             pair.stage.dual_sender = False
             pair.stage.fast_scatter = False
             pair.stage.four_scatter = False
+            pair.stage.zero_scatter = False
             pair.stage.four_consume = False
             pair.stage.pull_rows = 1
             pair.stage.paired_up = False
@@ -212,6 +213,9 @@ def check(mesh, ckpt, args):
     if args.paired_down:
         with patch.object(DSA, "retain_down", False):
             sibling.append(setup(rows, False))
+    if args.paired_zero:
+        with patch.object(DSA, "zero_scatter", False), patch.object(DSA, "repeat_exit", True):
+            sibling.append(setup(rows, False))
     if args.paired_gather:
         with patch.object(DSA, "pipe_kv", False), patch.object(DSA, "row_exp", False):
             sibling.append(setup(rows, False))
@@ -344,6 +348,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_zero:
+                tests.append(("repeat exit", rows))
             elif args.paired_gather:
                 tests.append(("original gather and softmax", rows))
             elif args.paired_spares:
@@ -422,7 +428,30 @@ def main():
     p.add_argument(
         "--paired-gather", action="store_true", help="Also time the baseline without --pipe-kv and --row-exp"
     )
+    p.add_argument("--paired-zero", action="store_true", help="Time --repeat-exit beside --zero-scatter")
     args = p.parse_args()
+    if args.paired_zero and (
+        args.paired_gather
+        or args.paired_spares
+        or args.paired_consume
+        or args.paired_down
+        or args.paired_scatter
+        or args.roll_six
+        or args.six_core
+        or args.time_pair
+        or args.parts
+        or args.compressed
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.zero_scatter
+        or not DSA.four_scatter
+        or DSA.repeat_exit
+        or not DSA.windows384
+        or DSA.long_shards
+    ):
+        p.error("--paired-zero needs --zero-scatter on the standard BF16 T4096 layout without other probes")
+    if args.paired_scatter and DSA.zero_scatter:
+        p.error("--paired-scatter does not use --zero-scatter")
     if args.paired_gather and (
         args.paired_spares
         or args.paired_consume

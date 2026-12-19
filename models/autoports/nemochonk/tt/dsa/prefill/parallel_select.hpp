@@ -137,6 +137,9 @@ inline void parallel_select(uint32_t id, uint32_t first, uint32_t local) {
             task[6] = tie[j];
             task[7] = p.digit;
             task[8] = p.exact;
+#ifdef NEMO_ZERO_SCATTER
+            task[9] = p.wins;
+#endif
         }
         asm volatile("fence" ::: "memory");
         ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, quarters::descriptor(counts, 1));
@@ -148,6 +151,28 @@ inline void parallel_select(uint32_t id, uint32_t first, uint32_t local) {
         (void)ckernel::mailbox_read(ckernel::ThreadId::PackThreadId);
         invalidate_l1_cache();
         if (!p.exact) {
+#ifdef NEMO_ZERO_SCATTER
+            if (p.digit == quarters::zero_digit) {
+                uint32_t low = 0;
+                for (uint32_t j = 0; j < 4; ++j) {
+                    low |= words(quarters::descriptor(counts, j))[10];
+                }
+                if (low) {
+                    // A nonzero low part invalidates only the provisional
+                    // tie suffix. Rebuild all candidates in input order and
+                    // resume the unmodified radix passes after the winners.
+                    auto candidates = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch);
+                    uint32_t keep = 0;
+                    for (uint32_t k = 0; k < n; ++k) {
+                        if (coarse(words(scores)[k]) == p.digit) {
+                            candidates[keep++] = k;
+                        }
+                    }
+                    select<true, false, uint16_t, true>(scores, local, scratch, keep, p.wins, counts, true);
+                }
+                return;
+            }
+#endif
             for (uint32_t d = 0; d < 256; ++d) {
                 shared[d] = shared[d] + shared[2048 + d] + shared[4096 + d] + shared[6144 + d];
             }

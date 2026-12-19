@@ -133,6 +133,7 @@ def bind(
     dual_sender=False,
     fast_scatter=False,
     four_scatter=False,
+    zero_scatter=False,
     four_consume=False,
     share_short=False,
     local_kv=False,
@@ -777,6 +778,9 @@ def bind(
     if four_scatter:
         assert fast_scatter and tokens == 384 and n == 96 and not cold_segments
         cache_options.append(("NEMO_FOUR_SCATTER", "1"))
+    if zero_scatter:
+        assert four_scatter
+        cache_options.append(("NEMO_ZERO_SCATTER", "1"))
     if four_consume:
         cache_options.append(("NEMO_FOUR_CONSUME", "1"))
     if align_cutoff:
