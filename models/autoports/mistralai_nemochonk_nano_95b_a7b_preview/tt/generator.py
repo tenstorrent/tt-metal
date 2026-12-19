@@ -55,6 +55,12 @@ SAMPLER_CANDIDATES = int(os.environ.get("NEMOCHONK_SAMPLER_CANDIDATES", "32"))
 # model trace per bucket; a step runs the smallest bucket that holds every active row (rows are compact: the plugin
 # condenses them, slot = row). The largest bucket is always max_batch. NEMOCHONK_DECODE_BUCKETS="" = max_batch only.
 DECODE_BUCKETS = os.environ.get("NEMOCHONK_DECODE_BUCKETS", "1,16")
+# Batched-row prefill (opt-in, NEMOCHONK_PREFILL_BATCH=1): the rows of one prefill call share one pass of the
+# token-wise parts (model.prefill_rows; prefill_bound at 4017a54: 128 tokens take ~79 ms of device time on 2701 small
+# ops, a 2048-token pass 264 ms, so 16 x 128 rows go from ~1.33 s one by one to ~0.55 s bound); mixers stay per row.
+# Groups hold at most NEMOCHONK_PREFILL_BATCH_TOKENS padded tokens (the served chunk limit).
+PREFILL_BATCH = os.environ.get("NEMOCHONK_PREFILL_BATCH", "0") != "0"
+PREFILL_BATCH_TOKENS = int(os.environ.get("NEMOCHONK_PREFILL_BATCH_TOKENS", "8192"))
 
 
 def decode_buckets(max_batch):
@@ -313,12 +319,36 @@ class NemoGenerator:
         self._eager_since_capture = True
         self.release_traces_if_needed()
         rows = {}
-        for i, slot in enumerate(slots):
-            ids = torch.as_tensor(tokens[i, : ends[i]])
-            h = self.model.prefill_row(ids, int(starts[i]), int(slot), torch.as_tensor(page_table[i]),
-                                       want_hidden=bool(want_logits[i]))
-            if want_logits[i]:
-                rows[int(slot)] = h
+        if PREFILL_BATCH and len(slots) > 1 and len(set(int(s) for s in slots)) == len(slots):
+            # batched rows (opt-in): groups of at most PREFILL_BATCH_TOKENS padded tokens, one pass each
+            from .model import prefill_pad
+
+            group, size = [], 0
+            groups = []
+            for i, slot in enumerate(slots):
+                n = prefill_pad(int(ends[i]) - int(starts[i]))
+                if group and size + n > PREFILL_BATCH_TOKENS:
+                    groups.append(group)
+                    group, size = [], 0
+                group.append(i)
+                size += n
+            groups.append(group)
+            for grp in groups:
+                spec = [(torch.as_tensor(tokens[i, : ends[i]]), int(starts[i]), int(slots[i]),
+                         torch.as_tensor(page_table[i]), bool(want_logits[i])) for i in grp]
+                hs = self.model.prefill_rows(spec) if len(grp) > 1 else [
+                    self.model.prefill_row(*spec[0][:4], want_hidden=spec[0][4])]
+                for i, h in zip(grp, hs):
+                    if want_logits[i]:
+                        rows[int(slots[i])] = h
+            self.stats["prefill_batched_calls"] += 1
+        else:
+            for i, slot in enumerate(slots):
+                ids = torch.as_tensor(tokens[i, : ends[i]])
+                h = self.model.prefill_row(ids, int(starts[i]), int(slot), torch.as_tensor(page_table[i]),
+                                           want_hidden=bool(want_logits[i]))
+                if want_logits[i]:
+                    rows[int(slot)] = h
         if rows:
             self.model.logits_rows(rows, SAMPLE_ROWS, out=self.logits)
         self.stats["prefill_calls"] += 1

@@ -1,0 +1,114 @@
+"""Batched-row prefill (NEMOCHONK_PREFILL_BATCH=1, model.prefill_rows) vs the rows one by one, same generator:
+- outputs: last-position logits per row (bit-identical expected where every token-wise program matches; else KL and
+  top-1), GDP state per slot (conv window, recurrent S) and the MQA caches (KV and indexer keys, every layer), with
+  every block no row owns still zero (pad rows never reach a cache);
+- a continuation row (start > 0: a prefix prefilled first, the GDP state restored between the two runs);
+- speed: the same call per-row vs batched (steady state), and a 16 x 128-token burst.
+python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.test_prefill_batch"""
+import time
+
+import torch
+
+import ttnn
+
+from ..tt import generator as G
+from ..tt.common import close_mesh, heartbeat, open_mesh
+from ..tt.generator import NemoGenerator
+
+
+def host(t):
+    return torch.cat([ttnn.to_torch(x).float().flatten() for x in ttnn.get_device_tensors(t)])
+
+
+def main():
+    mesh = open_mesh()
+    ok = True
+    try:
+        with heartbeat("prefill_batch"):
+            g = NemoGenerator(mesh, max_batch=16, max_seq_len=65536)
+            nb = 96
+            g.allocate_caches(nb)
+        bs = g.block_size
+        gen = torch.Generator().manual_seed(0)
+        lens = [21, 127, 300, 1000, 64, 700]  # row 5: continuation, start 300
+        starts = [0, 0, 0, 0, 0, 300]
+        B = len(lens)
+        tok = torch.zeros(B, max(lens), dtype=torch.int64)
+        for r, n in enumerate(lens):
+            tok[r, :n] = torch.randint(1000, 100000, (n,), generator=gen)
+        per = [(n + bs - 1) // bs for n in lens]
+        base = [sum(per[:r]) for r in range(B)]
+        pt = torch.zeros(B, g.W, dtype=torch.int32)
+        for r in range(B):
+            pt[r, : per[r]] = torch.arange(base[r], base[r] + per[r], dtype=torch.int32)
+        used = set(int(b) for r in range(B) for b in pt[r, : per[r]])
+        slots = list(range(B))
+        want = [True] * B
+        # the continuation row's prefix (both runs start from it)
+        G.PREFILL_BATCH = False
+        g.prefill(tok[5:6], [0], [starts[5]], [5], pt[5:6], [False])
+        ttnn.synchronize_device(mesh)
+        gst = g.model.caches["gdp"]
+        snaps = {k: st.snapshot(5) for k, st in gst.items()}
+
+        def run(batched):
+            G.PREFILL_BATCH = batched
+            for k, st in gst.items():
+                st.restore(snaps[k], 5)
+            t0 = time.perf_counter()
+            g.prefill(tok, starts, lens, slots, pt, want)
+            ttnn.synchronize_device(mesh)
+            return time.perf_counter() - t0
+
+        res = {}
+        for batched in (False, True):
+            run(batched)  # compile
+            dt = run(batched)
+            lg = g.read_logits_rows(slots)
+            gd = {k: (host(st.conv).reshape(-1), host(st.rec).reshape(-1)) for k, st in gst.items()}
+            mq = [(host(c.kv), host(c.idx)) for c in g.model.caches["mqa"]]
+            res[batched] = (dt, lg, gd, mq)
+            print(f"RES {'batched' if batched else 'per-row'}: {dt * 1e3:.1f} ms for rows {lens} (starts {starts})",
+                  flush=True)
+        (_, la, ga, ma), (_, lb, gb, mb) = res[False], res[True]
+        for r in range(B):
+            pa, pb = torch.log_softmax(la[r], -1), torch.log_softmax(lb[r], -1)
+            kl = float((pa.exp() * (pa - pb)).sum())
+            same = torch.equal(la[r], lb[r])
+            print(f"RES row {r} len {lens[r]} start {starts[r]}: logits {'bit-identical' if same else 'differ'} "
+                  f"max|d| {float((la[r] - lb[r]).abs().max()):.3g} KL {kl:.3g} top1 {int(la[r].argmax())}/"
+                  f"{int(lb[r].argmax())}", flush=True)
+            ok &= kl < 1e-3 and int(la[r].argmax()) == int(lb[r].argmax())
+        gdiff = max(float((ga[k][j] - gb[k][j]).abs().max()) for k in ga for j in (0, 1))
+        print(f"RES GDP state (all slots, {len(ga)} blocks): max|d| {gdiff:.3g}", flush=True)
+        mdiff = max(float((x - y).abs().max()) for (xa, xb), (ya, yb) in zip(ma, mb) for x, y in ((xa, ya), (xb, yb)))
+        print(f"RES MQA caches ({len(ma)} layers): max|d| {mdiff:.3g}", flush=True)
+        # blocks no row owns stay zero (KV is [blocks, ...] per chip: check by block on chip 0)
+        c0 = g.model.caches["mqa"][0]
+        kv0 = ttnn.to_torch(ttnn.get_device_tensors(c0.kv)[0]).float()
+        free = [b for b in range(nb) if b not in used]
+        nz = int((kv0.reshape(nb, -1)[free].abs() > 0).sum()) if kv0.shape[0] == nb else -1
+        print(f"RES unowned KV blocks nonzero elements (layer 0, chip 0): {nz} (shape {tuple(kv0.shape)})", flush=True)
+        ok &= nz in (0, -1)
+        # burst: 16 rows x 128 tokens
+        tok16 = torch.randint(1000, 100000, (16, 128), generator=gen)
+        pt16 = torch.zeros(16, g.W, dtype=torch.int32)
+        for r in range(16):
+            pt16[r, 0] = r
+        for batched in (False, True):
+            G.PREFILL_BATCH = batched
+            ts = []
+            for _ in range(3):
+                t0 = time.perf_counter()
+                g.prefill(tok16, [0] * 16, [128] * 16, list(range(16)), pt16, [True] * 16)
+                ttnn.synchronize_device(mesh)
+                ts.append(time.perf_counter() - t0)
+            print(f"RES burst 16 x 128 {'batched' if batched else 'per-row'}: {[round(t * 1e3, 1) for t in ts]} ms",
+                  flush=True)
+        print(f"RES prefill batch {'PASS' if ok else 'FAIL'}", flush=True)
+    finally:
+        close_mesh(mesh)
+
+
+if __name__ == "__main__":
+    main()

@@ -96,6 +96,7 @@ class NemoChonk:
         self.dummy_slot = max_slots  # GDP state slot that inactive decode rows (pos -1) write into
         self.prof = {}  # NEMO_TRACE=2: seconds per prefill part (synchronized; for breakdowns only)
         self.caches = caches  # set by allocate_caches()
+        self._tail_pad = {}  # prefill_rows: zero tail pads of the mixer output, per (rows, width, dtype)
 
     # ---------------------------------------------------------------- caches / state
     def allocate_caches(self, num_kv_blocks: int, block_size: int):
@@ -186,6 +187,91 @@ class NemoChonk:
         for x in last.xs:
             ttnn.deallocate(x)
         return h
+
+    def prefill_rows(self, rows):
+        """Batched rows (NEMOCHONK_PREFILL_BATCH=1, opt-in): rows = [(ids, start, slot, page_table_row, want_hidden)],
+        one pass over all rows' new tokens for the token-wise parts (embedding, wide residual, MoE / dense FFN,
+        all-reduces), the mixers (GDP state per slot, MQA caches per page table) per row on its tile-aligned segment.
+        Each row is padded to prefill_pad(T) (the per-row mixer programs stay the single-row shapes), the whole pass to
+        prefill_pad(sum) (the token-wise programs' shape). Pad rows: masked out of the GDP state and the MQA caches by
+        the mixers (n_valid = T per row), computed and discarded by the token-wise parts (row-wise math: MoE routing,
+        norms and matmuls are per token). Returns [normed last hidden [1,1,1,D] or None] per row (prefill_row's)."""
+        segs, off = [], 0
+        for ids, start, _slot, _pt, _wh in rows:
+            T = ids.shape[-1] - start
+            Tp = prefill_pad(T)
+            segs.append((off, T, Tp))
+            off += Tp
+        Tt = prefill_pad(off)
+        chunk = torch.zeros(1, Tt, dtype=torch.int32)
+        for (ids, start, *_), (o, T, _) in zip(rows, segs):
+            chunk[0, o: o + T] = ids[start:].int()
+        idt = ttnn.from_torch(chunk, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
+                              mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+        X = Streams.from_embedding(self.embed(idt))
+        ttnn.deallocate(idt)
+        gstate, mcache = self.caches["gdp"], self.caches["mqa"]
+
+        def block_reads(gl, b):
+            return [(gl.mix_read, gl.mix_norm)] + ([(gl.sc_read, gl.sc_norm)] if b.ffn == "moe" else [])
+
+        def mixer(b, mw, h):
+            ys = []
+            for (ids, start, slot, pt, _wh), (o, T, Tp) in zip(rows, segs):
+                hi = ttnn.slice(h, (0, 0, o, 0), (1, 1, o + Tp, h.shape[-1]))
+                if b.mixer == "gdp":
+                    yi = self.gdp.gdp_prefill(mw, hi, gstate[b.idx], slot, start, T)
+                else:
+                    yi = self.mqa.mqa_prefill(mw, hi, mcache[b.idx], pt, start, T)
+                ttnn.deallocate(hi)
+                ys.append(yi)
+            if Tt > off:  # the pass's tail pad: zeros (a per-shape tensor kept for later calls)
+                key = (Tt - off, ys[0].shape[-1], ys[0].dtype)
+                if key not in self._tail_pad:
+                    self._tail_pad[key] = ttnn.from_torch(
+                        torch.zeros(1, 1, key[0], key[1]), dtype=key[2], layout=ttnn.TILE_LAYOUT, device=self.mesh,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+                ys.append(self._tail_pad[key])
+            y = ttnn.concat(ys, dim=2) if len(ys) > 1 else ys[0]
+            for t in ys[: len(rows)]:
+                if t is not y:
+                    ttnn.deallocate(t)
+            return y
+
+        pend = X.reads(block_reads(self.glue[0], self.blocks[0]))
+        nb = len(self.blocks)
+        for i, (b, gl, mw, fw) in enumerate(zip(self.blocks, self.glue, self.mixer_w, self.ffn_w)):
+            h = pend[0]
+            u = pend[1] if b.ffn == "moe" else None
+            nxt = block_reads(self.glue[i + 1], self.blocks[i + 1]) if i + 1 < nb else []
+            y = mixer(b, mw, h)
+            ttnn.deallocate(h)
+            y = all_reduce(y)
+            if b.ffn == "none":
+                pend = X.write_read(gl.mix_write, y, nxt)
+                ttnn.deallocate(y)
+                continue
+            (g,) = X.write_read(gl.mix_write, y, [(gl.ffn_read, gl.ffn_norm)])
+            ttnn.deallocate(y)
+            z = fw(g) if b.ffn == "dense" else self.moe.moe_prefill(fw, g, u, n_valid=off)
+            z = all_reduce(z)
+            pend = X.write_read(gl.ffn_write, z, nxt)
+            ttnn.deallocate(z)
+            ttnn.deallocate(g)
+            if u is not None:
+                ttnn.deallocate(u)
+        out = []
+        for (*_, wh), (o, T, _) in zip(rows, segs):
+            if not wh:
+                out.append(None)
+                continue
+            last = Streams([ttnn.slice(x, (0, 0, o + T - 1, 0), (1, 1, o + T, ckpt.D)) for x in X.xs])
+            out.append(last.read(self.head.f, self.head.norm, out_dtype=ttnn.bfloat16))
+            for x in last.xs:
+                ttnn.deallocate(x)
+        for x in X.xs:
+            ttnn.deallocate(x)
+        return out
 
     def logits_rows(self, rows: dict, nrows: int, out=None):
         """rows: {row: normed hidden [1,1,1,D] bf16}. LM head over an [nrows, D] block (absent rows zero) ->
