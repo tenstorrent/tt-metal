@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Sliding-window rings (DFLASH_SWR): the sliding layers' KV block layout (_SlidingRings: per-request rings, scratch,
-window snapshots) and the release snapshot (DFLASH_SWR_RELSNAP)."""
+window snapshots)."""
 
 import torch
 
@@ -216,58 +216,3 @@ class _SlidingRings:
                 if isinstance(t, ttnn.Tensor) and k != "pt" or (k == "pt" and d.get("user0")):
                     t.deallocate(True)
         ctx["dev"] = {}
-
-
-class _SwrMixin:
-    """GptOssBatchedDFlashForCausalLM (vllm_batched.py) methods: the sliding-window rings' release snapshot."""
-
-    def _swr_copy(self, src, dst):
-        """(lv RELSNAP) copy the sliding layers' K / V blocks src (2 block ids) to dst (2 block ids), on device."""
-        m = self.model[0]
-        mesh = self._dflash.mesh
-        pt = ttnn.from_torch(torch.tensor([list(dst)], dtype=torch.int32), dtype=ttnn.int32, device=mesh,
-                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
-        for i, layer in enumerate(m.layers):
-            if not layer.self_attn.config.sliding_window:
-                continue
-            for cache in self._lv_kv[i][:2]:
-                sh = list(cache.shape)
-                parts = [ttnn.slice(cache, [b, 0, 0, 0], [b + 1, sh[1], sh[2], sh[3]]) for b in src]
-                x = ttnn.concat(parts, dim=2)
-                for t in parts:
-                    t.deallocate(True)
-                ttnn.experimental.paged_fill_cache(cache, x, pt, batch_idx=0)
-                x.deallocate(True)
-        pt.deallocate(True)
-
-    def _relsnap(self, slot):
-        """(lv RELSNAP) the window before the last SNAP-aligned position x of the request's tokens (hist: prompt +
-        output; positions below len - 2 hold KV of exactly those tokens) from its ring into the snapshot pool, keyed by
-        the hash of hist[:x], so the next turn (whose prompt starts with them) resumes at x, not at this prompt's end.
-        """
-        h = self._hist[slot]
-        sw = self._swr
-        if h is None:
-            return
-        x = (len(h) - 2) // SWR_SNAP * SWR_SNAP
-        if x <= self._plen[slot] or x < 2 * sw.bs:
-            return
-        k = _SlidingRings.chain(h, x)[x]
-        if k in sw.snaps:
-            sw.snaps.move_to_end(k)
-            return
-        if not sw.free:
-            if sw.coarse:
-                old, _ = sw.coarse.popitem(last=False)
-                j_ = sw.snaps.pop(old)
-            else:
-                old, j_ = sw.snaps.popitem(last=False)
-            sw.free.append(j_)
-            sw.stats["evict"] += 1
-        j = sw.free.pop()
-        sw.snaps[k] = j
-        p = self._phys[slot]
-        src = tuple(1 + p * SWR_R + b % SWR_R for b in (x // sw.bs - 2, x // sw.bs - 1))
-        self._swr_copy(src, (sw.pool0 + 2 * j, sw.pool0 + 2 * j + 1))
-        sw.stats["rel"] = sw.stats.get("rel", 0) + 1
-        self._bstats["relsnap"] = self._bstats.get("relsnap", 0) + 1

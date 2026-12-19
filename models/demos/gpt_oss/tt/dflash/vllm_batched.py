@@ -54,7 +54,6 @@ from .vllm_batched_config import (
     LOOKUP,
     MAX_USERS,
     PSEED,
-    RELSNAP,
     SAMPLE,
     SEL,
     SEL_WARM,
@@ -69,7 +68,7 @@ from .vllm_batched_lookup import _LookupMixin
 from .vllm_batched_prefill import _PrefillMixin
 from .vllm_batched_rounds import _RoundsMixin
 from .vllm_batched_steps import _StepMixin
-from .vllm_batched_swr import _SlidingRings, _SwrMixin
+from .vllm_batched_swr import _SlidingRings
 
 
 class GptOssBatchedDFlashForCausalLM(
@@ -79,7 +78,6 @@ class GptOssBatchedDFlashForCausalLM(
     _StepMixin,
     _LookupMixin,
     _PrefillMixin,
-    _SwrMixin,
     GptOssDFlashForCausalLM,
 ):
     model_capabilities = {
@@ -221,10 +219,6 @@ class GptOssBatchedDFlashForCausalLM(
             held = self._kvx_hold_dense() if KVX else []
             out = GptOssForCausalLM.warmup_model_decode(self, *args, enable_trace=enable_trace, **kwargs)
         if enable_trace and self._dflash is not None:
-            if SWR and RELSNAP:  # (compile the release snapshot's copy before any trace is recorded: block 0 to 0)
-                self._swr_copy((0, 0), (0, 0))
-                ttnn.synchronize_device(self._dflash.mesh)
-                logger.info("gpt-oss batched DFlash: release snapshot copy compiled")
             self._seed_round_inputs()
             self._capture()
             logger.info(f"gpt-oss batched DFlash: round traces captured (lanes {sorted(self._lanes)})")
@@ -828,11 +822,6 @@ class GptOssBatchedDFlashForCausalLM(
             )
         if 0 <= slot < USERS:
             self._pe[slot] = None
-        if 0 <= slot < USERS and SWR and RELSNAP and self._dflash is not None:
-            try:
-                self._relsnap(slot)
-            except Exception as e:  # (never fail a release over the optimisation)
-                logger.warning(f"gpt-oss batched DFlash: release snapshot skipped: {e!r}")
         if 0 <= slot < USERS:
             q = self._rq[slot]
             if LOOKUP and q[0] + q[2] > 0:

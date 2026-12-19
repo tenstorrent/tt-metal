@@ -98,9 +98,6 @@ TABSTAT = B1TAB
 # is read from that round in the next decode step).
 SHIFT = os.environ.get("DFLASH_SHIFT", "0") == "1"
 FOLD = os.environ.get("DFLASH_FOLD", "0") == "1"
-# (lv) DFLASH_SWR_RELSNAP: at release, snapshot the sliding layers' window before the last 256-aligned position of the
-# request's tokens (prompt + output) from its ring into the pool, so the next turn resumes near the output's end
-RELSNAP = os.environ.get("DFLASH_SWR_RELSNAP", "0") == "1"
 # (lv EARLY) batch-1 rows: collect the queued round row by row and queue each row's next round as soon as its own
 # result is read (inputs from the host, as _queue_next would write them), while the other rows' rounds still run
 EARLY = os.environ.get("DFLASH_EARLY", "1") == "1"

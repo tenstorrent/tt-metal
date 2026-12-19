@@ -50,7 +50,6 @@ class _BuildMixin:
         args = self.model_args[0]
         kv = kv_cache[0] if isinstance(kv_cache[0][0], list) else kv_cache
         block_size = int(kv[0][0].shape[2])
-        self._lv_kv = kv  # (lv RELSNAP) per layer [k cache, v cache]
         # (the + KQ: a round anchored at max_seq_len - 1 writes K / V KQ positions past it; those entries are the null
         # block, so the write reads no entry past the row)
         # (DFLASH_PT_PAD: spare page-table columns (null block 0): a verify block at the length limit writes up to 7
