@@ -357,31 +357,42 @@ class DSV41Gate(TTMoEGate):
         rb = router_rbank()
         wk, bt = self._mm_consts(S, rb, router_wbfp8())
         outs = self.__dict__.pop("_fzt_outs", None)
-        if outs is not None:
+        dspo = self.__dict__.pop("_fzt_dspo", None)
+        if (outs is not None or dspo is not None) and T <= 16:
             # DSV41_FZTAIL_RPFS: the attention-side call_post prefetched this router's weights into L1 on the 'wide' cores
-            # (tt/kft_fpf.py); same program on those cores, weights read locally: bit-identical
+            # (tt/kft_fpf.py); same program on those cores, weights read locally: bit-identical.
+            # DSV41_FZTAIL_DSPO at T 9..16: the MoE dispatch joins this program (tt/router_shared.py _dspo)
             from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
             from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
             from models.demos.blackhole.deepseek_v41_flash.tt import router_shared as RS
-            from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_program
+            from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_outputs, router_program
 
             md = tt_x.device()
-            rpf = kft_fpf.take(md, "router", wk) if T <= 16 and S == ROUTER_S else None
-            prog, io, outs = router_program(
-                tt_x,
-                wk,
-                bt,
-                S,
-                self.k,
-                1e-20,
-                self.scaling_factor / ROUTED_GAIN,
-                out_l1=True,
-                cores=RS.router_cores(S, "wide"),
-                outs=outs,
-                rbank=rb,
-                rpf=rpf,
-            )
-            ttnn.generic_op(*CD.host_prog(md, io, prog))
+            rpf = kft_fpf.take(md, "router", wk) if outs is not None and S == ROUTER_S else None
+            if outs is None:
+                outs = router_outputs(md, T, self.k)
+            rc = RS.router_cores(S, "wide")
+
+            def build(cores, done=None):
+                return router_program(
+                    tt_x,
+                    wk,
+                    bt,
+                    S,
+                    self.k,
+                    1e-20,
+                    self.scaling_factor / ROUTED_GAIN,
+                    out_l1=True,
+                    cores=rc,
+                    outs=outs,
+                    rbank=rb,
+                    rpf=rpf,
+                    done=done,
+                )
+
+            prog, io, outs = build(None)
+            if dspo is None or not RS._dspo(md, self, rc, outs, lambda c, done=None: build(c, done)[0], io, dspo, T):
+                ttnn.generic_op(*CD.host_prog(md, io, prog))
             if rpf is not None:
                 ttnn.deallocate(rpf)  # (enqueued: the router reads it before any later program can reuse the space)
             return outs

@@ -475,6 +475,17 @@ class DSV41Layer:
                     _MC.LAST_COMPACT = None
             else:
                 part = tp.forward(h)
+                if (
+                    8 < int(h.shape[2]) <= 16
+                    and forced_routing is None
+                    and hasattr(self.moe, "decode")
+                    and getattr(self.moe, "gate", None) is not None
+                ):
+                    from models.demos.blackhole.deepseek_v41_flash.tt import router_shared as _RS
+
+                    if _RS.dspo_enabled():
+                        # DSV41_FZTAIL_DSPO at T 9..16: the router (run next, alone) takes the MoE dispatch into its program
+                        self.moe.gate._fzt_dspo = (self.moe.decode, h_tok)
             # this column's slice of the shared expert; summed with the routed partial by the MoE reduce_scatter
             mark("shared_expert_tp")
             _ft_moe = (
