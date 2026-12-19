@@ -563,7 +563,7 @@ def _build_decoder_layer(
             # mcast does not post receiver DFB credits; repro: test_quasar_sharded_rmsnorm_mcast_fault.py).
             # decode_in_sharded=False + decode_out_sharded=False -> RMSNorm1D._decode_local_interleaved
             # (program_config=None, no mcast). Safe here because the decode residual is already
-            # DRAM-interleaved (decode_residual_memcfg=DRAM) and _all_gather_rmsnorm_tensor is a no-op on
+            # L1-interleaved (decode_residual_memcfg=L1) and _all_gather_rmsnorm_tensor is a no-op on
             # 1 device. The (unused) sharded program/memory configs are dropped.
             extra = {k: v for k, v in extra.items() if k not in ("decode_program_config", "decode_memory_config")}
             extra["decode_in_sharded"] = False
@@ -849,6 +849,8 @@ class Llama32_1BTransformer1D(LightweightModule):
         )
 
         wh = _resolve_llama32_1b_wh_tuning(num_dev=num_dev, max_batch_size=max_batch_size, mesh_device=mesh_device)
+        # Quasar: keep the decode residual stream in L1, so the residual adds do not read and write DRAM.
+        decode_residual_memcfg = ttnn.L1_MEMORY_CONFIG if wh.is_quasar else ttnn.DRAM_MEMORY_CONFIG
 
         layers: list[TransformerBlock1D] = [
             _build_decoder_layer(
@@ -866,7 +868,7 @@ class Llama32_1BTransformer1D(LightweightModule):
                 paged_max_blocks=max_num_blocks,
                 cache_path=cache_path,
                 wh=wh,
-                decode_residual_memcfg=ttnn.DRAM_MEMORY_CONFIG,
+                decode_residual_memcfg=decode_residual_memcfg,
             )
             for idx in range(n_layers)
         ]
@@ -900,6 +902,7 @@ class Llama32_1BTransformer1D(LightweightModule):
         del hf
 
         model = cls(mcfg, embedding, rope_setup, layers, final_norm, lm, mesh_device)
+        model.decode_residual_memcfg = decode_residual_memcfg
         if executor_mode:
             model.model_args = Llama32_1BExecutorRuntimeConfig(
                 n_layers=n_layers,
@@ -943,6 +946,8 @@ class Llama32_1BTransformer1D(LightweightModule):
             x = layer.decode_forward(x, current_pos, rot_mats, page_table)
             x = pcc_log.log_op(f"layer{i}.decode", x, self.mesh_device)
 
+        # Quasar: the LM head matmul rounds differently for an L1 input; keep the final norm input in DRAM.
+        x = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
         x = _all_gather_rmsnorm_tensor(self.norm, x, memory_config=self.norm.config.decode_memory_config)
         x = self.norm.decode_forward(x)
         x = pcc_log.log_op("norm.decode", x, self.mesh_device)
