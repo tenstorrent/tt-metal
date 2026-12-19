@@ -44,6 +44,31 @@ def gen(a, ids, n):
     return c["token_ids"], r["usage"]
 
 
+def top2_at(a, ids, pos, cold):
+    """Greedy again with logprobs (host sampler: the same ids as the device sampler, which breaks exact ties at the
+    lowest id as the host does): the two best logprobs at output position pos, warm (prefix cached) or cold."""
+    if cold:
+        try:
+            post(a.url + "/reset_prefix_cache", {})
+        except Exception:
+            pass
+    body = {
+        "model": a.model,
+        "prompt": ids,
+        "max_tokens": pos + 1,
+        "temperature": 0,
+        "ignore_eos": True,
+        "return_token_ids": True,
+        "logprobs": 2,
+    }
+    c = post(a.url + "/v1/completions", body)["choices"][0]
+    top = (c.get("logprobs") or {}).get("top_logprobs") or []
+    return {
+        "token": c["token_ids"][pos] if len(c["token_ids"]) > pos else None,
+        "top2": sorted(top[pos].items(), key=lambda kv: -kv[1])[:2] if len(top) > pos else None,
+    }
+
+
 def first_diff(x, y):
     for i, (p, q) in enumerate(zip(x, y)):
         if p != q:
@@ -156,6 +181,11 @@ def main():
         "first_diff": d,
         "prompt_tokens": len(P) + len(ans2) + len(ext),
     }
+    if d is not None:  # diagnosis only (the check stays failed): top-2 logprob gap at the first difference, both ways
+        rep["checks"]["long_session_continuation_equals_cold"]["top2_at_diff"] = {
+            "warm": top2_at(a, P + ans2 + ext, d, cold=False),
+            "cold": top2_at(a, P + ans2 + ext, d, cold=True),
+        }
     for k, v in rep["checks"].items():
         print(f"{'PASS' if v['pass'] else 'FAIL'} {k} {json.dumps({x: y for x, y in v.items() if x != 'pass'})}")
         ok &= v["pass"]
