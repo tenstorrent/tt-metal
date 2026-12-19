@@ -76,7 +76,7 @@ def reduce_log(path: Path):
                 )
             )
             samples = []
-    assert runs and not samples and len(timers) == 6 * sum(r["mode"] == "waits" for r in runs)
+    assert runs and not samples and len(timers) == 6 * sum(r["mode"].split("+")[-1] == "waits" for r in runs)
     return dict(revision=rev, runs=runs, waits=timers)
 
 

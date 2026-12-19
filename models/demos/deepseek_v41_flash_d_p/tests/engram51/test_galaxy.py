@@ -98,6 +98,19 @@ def test_galaxy(mesh_device, monkeypatch):
         from .probe import instrument
 
         instrument(mesh, monkeypatch)
+    if trials := os.getenv("ENGRAM51_LINK_TRIALS"):
+        from .link_trials import install
+        from .stalls import configure
+
+        assert os.getenv("ENGRAM51_PROBE") and os.getenv("ENGRAM51_TRACE")
+        for name in trials.split(","):
+            mode = "waits" if name.endswith("+waits") else "real"
+            with monkeypatch.context() as patch:
+                install(patch, name.removesuffix("+waits"), emit)
+                configure(mode, patch)
+                emit("mode", mode=mode, trial=name)
+                exercise(mesh, h, tables, load, "direct_fast", mode)
+        return
     if os.getenv("ENGRAM51_STALLS"):
         from .stalls import FOLLOW, MODES, configure
 

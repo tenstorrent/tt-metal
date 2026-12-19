@@ -1681,9 +1681,35 @@ class EngramLookup:
     def _io(self, ids_in, hist, tail):
         return [ids_in, hist, tail] + [self.out[i] for i in self.layers] + [self.emb_ids, self.status]
 
-    def _build(self, io):
+    def _sender_groups(self, ch):
+        """Map each destination to a first hop, a worker and its ordered request list."""
         from ttnn.bringup.combine_rf.sparse_combine_l1 import route
 
+        R, C, n = self.R, self.C, self.n
+        r, c = ch
+        # senders: one per first hop direction of the routes leaving this chip, then the local one
+        dirs = []
+        dest_sender = []
+        per_dir = {}
+        for d in range(n):
+            dc = divmod(d, C)
+            if dc == ch:
+                key = "local"
+            else:
+                hops = route(ch, dc, R, C, self.wraps[0], self.wraps[1], 0)
+                k0 = per_dir.get(hops[0][1], 0)
+                per_dir[hops[0][1]] = k0 + 1
+                key = (hops[0][1], k0 % self.links)  # (the direction's links take its destinations in turn)
+            if key not in dirs:
+                dirs.append(key)
+            dest_sender.append(dirs.index(key))
+        assigned = [[d for d in range(n) if dest_sender[d] == k] for k in range(len(dirs))]
+        if self.split_sender:
+            for destinations in assigned:
+                destinations.sort(key=lambda d: ((d // C - r) % R, (d % C - c) % C))
+        return dirs, dest_sender, assigned
+
+    def _build(self, io):
         ids_in, hist, tail, emb, status = io[0], io[1], io[2], io[-2], io[-1]
         out0, out1 = io[3], io[-3]
         mesh, R, C, n = self.mesh, self.R, self.C, self.n
@@ -1733,32 +1759,13 @@ class EngramLookup:
             for c in range(C):
                 q = r * C + c
                 ch = (r, c)
-                # senders: one per first hop direction of the routes leaving this chip, then the local one
-                dirs = []
-                dest_sender = []
-                per_dir = {}
-                for d in range(n):
-                    dc = divmod(d, C)
-                    if dc == ch:
-                        key = "local"
-                    else:
-                        hops = route(ch, dc, R, C, self.wraps[0], self.wraps[1], 0)
-                        k0 = per_dir.get(hops[0][1], 0)
-                        per_dir[hops[0][1]] = k0 + 1
-                        key = (hops[0][1], k0 % self.links)  # (the direction's links take its destinations in turn)
-                    if key not in dirs:
-                        dirs.append(key)
-                    dest_sender.append(dirs.index(key))
+                dirs, dest_sender, assigned = self._sender_groups(ch)
                 assert len(dirs) <= len(send_cores), dirs
                 peers = {k: [] for k in dirs}
                 for r2 in range(R):
                     if r2 != r:
                         d = r2 * C + c
                         peers[dirs[dest_sender[d]]].append(d)
-                assigned = [[d for d in range(n) if dest_sender[d] == k] for k in range(len(dirs))]
-                if self.split_sender:
-                    for destinations in assigned:
-                        destinations.sort(key=lambda d: ((d // C - r) % R, (d % C - c) % C))
                 max_peers = max(map(len, assigned))
                 prog = ttnn.ProgramDescriptor()
                 used = [hub] + hash_cores + conv_cores + send_cores[: len(dirs)]
