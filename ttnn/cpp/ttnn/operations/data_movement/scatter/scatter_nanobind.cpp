@@ -75,6 +75,10 @@ void bind_scatter(nb::module_& mod) {
             ``BFLOAT16`` and ``BFLOAT8_B`` input and source values in TILE layout must not be NaN, and ``-0.0`` can come
             out as ``0.0``. With a TILE input, this also holds for a ROW_MAJOR source.
 
+            On Quasar, input and source values can't be ``BFLOAT8_B``; ``UINT32`` and ``UINT16`` input and source
+            values, and ``UINT32`` index values, must be in ROW_MAJOR layout; and when `dim` isn't the last dimension,
+            no input, source or index values can be ``UINT32`` or ``UINT16``.
+
         Memory Support:
             - Interleaved: DRAM and L1
         )doc";
