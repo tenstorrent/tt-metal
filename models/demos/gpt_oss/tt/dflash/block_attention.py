@@ -20,13 +20,12 @@ while QKV runs) with the rows sharing the reads:
 
   - tq2 (DFLASH_BA_TQ2=1 in dflash/batched.py; M = 8, the verify's full-attention layers): both packed Q tiles of a
     (kv head, slice) on one core (ba_compute_ba3.cpp): each K / V tile is read once and unpacked once for both tiles (no
-    partner copy), and the freed cores take more users / slices (cores_needed halves). G_BA3 chunks per group
-    (BA3_G, default 8).
+    partner copy), and the freed cores take more users / slices (cores_needed halves). G_BA3 = 4 chunks
+    per group.
   - BA_FIXM (the narrow lanes and the batch-1 verify): the compute kernel issues group g + 1's scores / exps before group g's P . V,
     so the pack thread's SFPU exps overlap the P . V matmuls (cb_p holds 2 groups); the same results bit for bit.
 """
 
-import os
 import struct
 
 import torch
@@ -41,18 +40,15 @@ OUT_SEM = 12  # BA_OUT_SPLIT: the reader's half of the root's output written
 Q_SEM = 13  # BA_Q_SPLIT: the writer's half of the packed Q tile read
 LAND_SEM, COPY_SEM = 10, 11  # the shared K / V reads: groups landed in the leader / copied by its partner
 MIN_CHUNKS = 4  # 32-position chunks per slice at least
-G = int(os.environ.get("BA_G", "8"))  # chunks per K / V group (one running-softmax step)
-CAP = int(
-    os.environ.get("BA_CAP", "3")
-)  # groups in flight per core (4 clashes with the verify pass's L1 buffers; at least 2: the compute kernel's
-# pipelined loop computes group g + 1's scores while it still holds group g's V)
-assert CAP >= 2
-G_BA3 = int(os.environ.get("BA3_G", "4"))  # tq2 (ba_compute_ba3.cpp): chunks per group
-# tq2 groups in flight: BA_TQ2_CAP, else as many (2 .. 6) as keep the CBs within BA_TQ2_L1 KB per core (default 345:
-# the 4-user FIXM program's CBs, which run; CAP 4 (364 KB) clashed with the verify pass's L1 buffers)
-CAP_TQ2 = int(os.environ["BA_TQ2_CAP"]) if os.environ.get("BA_TQ2_CAP") else None
-TQ2_L1 = float(os.environ.get("BA_TQ2_L1", "345")) * 1024
-assert CAP_TQ2 is None or CAP_TQ2 >= 2
+G = 8  # chunks per K / V group (one running-softmax step)
+# groups in flight per core (4 clashes with the verify pass's L1 buffers; at least 2: the compute kernel's pipelined
+# loop computes group g + 1's scores while it still holds group g's V)
+CAP = 3
+G_BA3 = 4  # tq2 (ba_compute_ba3.cpp): chunks per group
+# tq2 groups in flight: as many (2 .. 6) as keep the CBs within 345 KB per core (the 4-user FIXM program's CBs, which
+# run; CAP 4 (364 KB) clashed with the verify pass's L1 buffers)
+TQ2_L1 = 345 * 1024
+DYN_CAP = 4  # BA_DYN: slices per user at most (8 when the static split gives each user more)
 _L1_LOGGED = set()
 
 
@@ -227,19 +223,18 @@ class BlockAttention:
             cap, G = self.b1att["cap"], self.b1att["G"]
             fixm = pipe = True
         assert not fixm or not (self.tq2 or self.swin or self.uniform), "the fixed-reference loop: full-attention base kernel"
-        # DFLASH_BA_DYN (a multi-user program's full-attention layers): the users of each (kv head, tile group) share
+        # BA_DYN (a multi-user program's full-attention layers): the users of each (kv head, tile group) share
         # their users x S cores as one pool split by history length at run time (ba_reader.cpp BA_DYN), at most
-        # DFLASH_BA_DYN_CAP slices per user (the merge tree's receive slots: rounds = bit length of cap - 1)
+        # DYN_CAP slices per user (the merge tree's receive slots: rounds = bit length of cap - 1)
         dyn = (
-            os.environ.get("DFLASH_BA_DYN", "1") == "1"
-            and user is not None
+            user is not None
             and self.users > 1
             and not self.uniform
             and not self.swin
             and not self.tt_users
         )
-        dyn_cap = int(os.environ.get("DFLASH_BA_DYN_CAP", "4"))
-        if os.environ.get("DFLASH_BA_DYN_CAP_S", "1") == "1" and S > dyn_cap:
+        dyn_cap = DYN_CAP
+        if S > dyn_cap:
             # (img_lane) a program whose static split gives each user more slices than the cap (lane 4: 4 users x 6
             # slices) leaves pool cores idle at cap 4: cap 8 there
             dyn_cap = 8
@@ -317,7 +312,7 @@ class BlockAttention:
             ]
             for t in range(2):
                 cbs += [cb(cb_m + t, f32, 4096, 1), cb(cb_l + t, f32, 4096, 1), cb(cb_o + t, f32, 4096, 2)]
-            cap = CAP_TQ2 or max(2, min(6, int((TQ2_L1 - sum(l1_sizes.values())) // (2 * 2 * G * kv_tile))))
+            cap = max(2, min(6, int((TQ2_L1 - sum(l1_sizes.values())) // (2 * 2 * G * kv_tile))))
             cbs += [cb(cb_k, kv_dtype, kv_tile, 2 * G * cap), cb(cb_v, kv_dtype, kv_tile, 2 * G * cap)]
         l1_key = (self.tq2, ba3, pipe, G, cap, rounds, kv_tile)
         if l1_key not in _L1_LOGGED:
@@ -462,8 +457,8 @@ class BlockAttention:
                 ]
                 + ([("BA_FIXM", "1")] if fixm else []),
                 config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("BA_FID", "HiFi2")),
-                    fp32_dest_acc_en=os.environ.get("BA_FP32", "1") == "1",
+                    math_fidelity=ttnn.MathFidelity.HiFi2,
+                    fp32_dest_acc_en=True,
                     math_approx_mode=False,
                 ),
             ),

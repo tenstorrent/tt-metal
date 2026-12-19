@@ -13,7 +13,6 @@ below) and sliding-window (128) programs, per lane width:
 """
 
 import argparse
-import os
 
 import torch
 
@@ -36,11 +35,10 @@ def build(mesh, users, swin):
         per = min(users, grid.x * grid.y // bam.BlockAttention.cores_needed(NKV, M, 1))
         return _UserBlockAttention(mesh, users, M, NH, NKV, HD, BS, per, 1, swin=swin)
     slices, budget = 3, min(grid.x * grid.y, 96)
-    tq2 = (os.environ.get("DFLASH_BA_TQ2", "0") == "1" and users >= int(os.environ.get("DFLASH_TQ2_MIN_USERS", "0"))
-           and users * bam.BlockAttention.cores_needed(NKV, M, 8, True) >= budget)  # fmt: skip
+    tq2 = users >= 16 and users * bam.BlockAttention.cores_needed(NKV, M, 8, True) >= budget  # (as BatchedVerify)
     per = min(users, budget // bam.BlockAttention.cores_needed(NKV, M, slices, tq2))
     uba = _UserBlockAttention(mesh, users, M, NH, NKV, HD, BS, per, slices, fill=budget, tq2=tq2)
-    if os.environ.get("DFLASH_BA_LANE_PIPE", "0") == "1" and not tq2:
+    if not tq2:
         for inst in uba.inst.values():
             inst.lane_pipe = True
     return uba
@@ -97,11 +95,6 @@ def main():
     ap.add_argument("--lanes", default="4,8,12,16")
     ap.add_argument("--device", type=int, default=0)
     a = ap.parse_args()
-    for k_, v_ in (("DFLASH_BA_DYN", "1"), ("DFLASH_BA_DYN_CAP", "4"), ("DFLASH_BA_DYN_CAP_S", "1"), ("BA_LMM", "1"),
-                   ("DFLASH_BA_TQ2", "1"), ("DFLASH_BA3", "1"), ("BA3_G", "4"), ("DFLASH_TQ2_MIN_USERS", "16"),
-                   ("DFLASH_BA_LANE_PIPE", "1")):  # fmt: skip
-        os.environ.setdefault(k_, v_)
-    bam.G_BA3 = int(os.environ["BA3_G"])
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[a.device], l1_small_size=16384,
                                  trace_region_size=8 << 20)  # fmt: skip
     rep = ttnn.ReplicateTensorToMesh(mesh)

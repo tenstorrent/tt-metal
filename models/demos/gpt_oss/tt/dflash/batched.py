@@ -2381,23 +2381,18 @@ class BatchedVerify:
         # 24.6 ms)
         slices = 3 if users <= 32 else 1  # (more users per pass, e.g. a 512 / 1024-row pass: 1 slice, the grid's width)
         grid = self.mesh.compute_with_storage_grid_size()
-        budget = (
-            min(grid.x * grid.y, int(os.environ.get("DFLASH_BA_BUDGET", "96")))
-            if block == 8 and users <= 32
-            else grid.x * grid.y
-        )  # (DFLASH_BA_BUDGET: the full-attention programs' cores, tuned at <= 16K context)
-        # (img_ba, DFLASH_BA_TQ2=1, ported from img_ba2: both packed Q tiles of a (kv head, slice) on one core: half
-        # the cores per user, e.g. 16 users x 3 slices in one 96-core program; needs BA_LMM=1)
-        # (DFLASH_TQ2_MIN_USERS: lanes narrower than this keep the base kernel; 0 = off, default)
+        # the full-attention programs' cores, tuned at <= 16K context
+        budget = min(grid.x * grid.y, 96) if block == 8 and users <= 32 else grid.x * grid.y
+        # both packed Q tiles of a (kv head, slice) on one core: half the cores per user, e.g. 16 users x 3 slices in
+        # one 96-core program; lanes narrower than 16 users keep the base kernel
         tq2 = (
-            os.environ.get("DFLASH_BA_TQ2", "1") == "1"
-            and block == 8
+            block == 8
             and users <= 32
-            and users >= int(os.environ.get("DFLASH_TQ2_MIN_USERS", "16"))
+            and users >= 16
             and users * BlockAttention.cores_needed(self.local_kv_heads, block, 8, True) >= budget
         )
         per = min(users, budget // BlockAttention.cores_needed(self.local_kv_heads, block, slices, tq2))
-        fill = budget if os.environ.get("DFLASH_BA_FILL", "1") == "1" and users <= 32 else None
+        fill = budget if users <= 32 else None
         self.block_attn = _UserBlockAttention(
             self.mesh,
             users,
@@ -2411,9 +2406,9 @@ class BatchedVerify:
             fill=fill,
             tq2=tq2,
         )
-        if os.environ.get("DFLASH_BA_LANE_PIPE", "1") == "1" and not tq2 and block == 8 and users <= 32:
+        if not tq2 and block == 8 and users <= 32:
             for inst in self.block_attn.inst.values():
-                inst.lane_pipe = True  # (lanes below DFLASH_TQ2_MIN_USERS: base kernel with FIXM + PIPE, 9-13% faster at lanes 4 / 8)
+                inst.lane_pipe = True  # (lanes below 16 users: base kernel with FIXM + PIPE, 9-13% faster at lanes 4 / 8)
         # sliding-window layers: the same block attention, windowed (row r attends [pos_r + 1 - window, pos_r]: at most
         # 6 chunks), as many users per program as the grid holds on 1 slice each (vs 64 cores: 256 users' plain step
         # 16.6 -> 16.3 ms), instead of one decode SDPA per 32-row step (8 SDPA calls + 8 Q slices + the concat per layer)
