@@ -707,3 +707,22 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   projection runs at the HiFi4 floor (~65 ticks per tile matmul, fp32 dest); the remaining levers are lower
   fidelity (an accuracy trade, to be measured with acc_decode before keeping) or spreading the projection over
   more cores (structural, est. 3–4 h). Not done.
+- 03:15 **longest-context accuracy at 100352 on a ~100K served agentic text: in bounds, no growth with context**
+  (root a23cd945fec; env QWEN4_PF_GDNPRO=1 QWEN4_PF_ARSEM=1 QSA_STREAM=0, not the long-eval env QSA_STREAM=1 /
+  QWEN4_PF_ROUTE_TILE=0 of root 9374bd2b5c1, see below). Text: the deepswe_short_fused3_122880 anko trajectory
+  (card settings, copied at 00:53Z), 116 messages, 104,511 tokens (1,228 prompt / 68,946 assistant / 34,337 tool);
+  P = 100352 so that the 300 decode steps are model-written (98304 would be all tool output). fp32 reference:
+  1.77 h on 8 cores (00:54–02:40Z; served speed in that window shares the host). Non-tool tokens scored:
+  | TT vs fp32, non-tool tokens | n | KL mean | KL p95 | top-1 |
+  |---|---|---|---|---|
+  | prefill [0, 32K) | 134 | 0.0174 | 0.046 | 95.5 % |
+  | prefill [32K, 64K) | 208 | 0.0094 | 0.041 | 97.6 % |
+  | prefill [64K, 100352) | 260 | 0.0050 | 0.024 | 98.5 % |
+  | prefill all (assistant only: 0.0074 / 0.035 / 97.5 %) | 602 | 0.0093 | 0.038 | 97.5 % |
+  | decode at 100352, 300 steps (all assistant) | 300 | 0.00014 | 0.00002 | 100 % |
+  | 32K agentic text (21:35): prefill / decode at 32768 | 175 / 300 | 0.0125 / 0.0031 | 0.043 / 0.013 | 97.7 / 97.3 % |
+  The decode window is low-entropy (the model re-typing earlier Go code into a replace call; fp32 top-1 = actual
+  token at all 300 steps), so the prefill buckets are the stronger evidence: error does not grow from 32K to 100K.
+  Tool output (unscored) 0.52 / 80 %, with fp32 predicting <|endoftext|> at 107/245 tool samples (text behaviour).
+  Not yet measured on the long-eval configuration (QSA_STREAM=1, QWEN4_PF_ROUTE_TILE=0, root 9374bd2b5c1): the job
+  had taken the device before the re-point request.
