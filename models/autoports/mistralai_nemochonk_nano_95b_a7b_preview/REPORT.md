@@ -412,6 +412,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   calls over every key bucket to 192K, against +6400 B without pieces. The gathers are bit-identical. Default on at
   ab3f596efeb (NEMOCHONK_MQA_GATHER_PIECES=0 restores). Also on HEAD since the last served run: fused B=16 + qlnx,
   KCHUNK above 128K keys, MoE RED2, weight page-cache eviction. rc_served5 (API, bench, swe100) queued at ab3f596efeb.
+- 16:2xZ CAUSE CONFIRMED for the two RC decode hangs. hang_e5 replayed rc_served2's log off-server with NEMO_MOE_EPB16=4
+  (interim B=16, host-sampled, per-step reload, async readback). It hung after 3,160 decode steps at ordinary positions,
+  with the same triage signature as both RC hangs: only chip 1 core (8,0), "NOC1 CB0 active". That core is the MoE CCL
+  core of the EPB16=4 layout. The same replays at EPB16=2 ran clean: 9,175+1,500 and 1,649+4,500 steps, plus 2.5 h
+  served in rc_served3. EPB16=2 stays the default. Next, at low priority: an EPB16=4 layout with the CCL role moved off
+  (8,0), to tell "this core or route" from "the EPB16=4 configuration" (worth ~1.09 ms/step at B=16).
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
