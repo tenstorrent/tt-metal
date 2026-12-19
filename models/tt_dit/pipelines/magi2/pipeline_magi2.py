@@ -50,6 +50,7 @@ from .conditioning_magi2 import (
     preprocess_image,
     special_tokens,
 )
+from .step_cache_magi2 import PreviewCacheConfig, PreviewStepCache
 
 # inference_engine.DEFAULT_NEGATIVE_PROMPT (use_negative_prompt is on in configs/magi2_preview.json).
 NEGATIVE_PROMPT = (
@@ -116,6 +117,9 @@ class Magi2Config:
     # 112,640 rows per sequence with a 4,096-row prompt) and not 18; 14 leaves room for the 8,192-row prompt bucket.
     # That is 26 original-size 16:9 images (30 x 56).
     ref_max_tokens: int = 14 * (1 + 56 * 56)
+    # Step caching of the preview DiT (DBCache: skip the middle layers on steps whose first layer barely changed its
+    # output); None: every step computes every layer. Lossy.
+    preview_cache: PreviewCacheConfig | None = None
 
 
 @dataclass
@@ -414,6 +418,10 @@ class Magi2Pipeline:
             logger.info(f"preview: latent {tuple(latent.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond), "
                         f"{seqs[0].n_ref} of them for {len(ref_hw)} reference images")  # fmt: skip
 
+            cache = None
+            if c.preview_cache is not None:  # its buffers before the run's transient ones
+                cache = PreviewStepCache(c.preview_cache, len(model.block.layers))
+                cache.begin(model, pair)
             v_sched, a_sched = flow_unipc_scheduler(c.shift), flow_unipc_scheduler(c.shift)
             set_flow_timesteps(v_sched, steps, c.shift)
             set_flow_timesteps(a_sched, steps, c.shift)
@@ -421,7 +429,8 @@ class Magi2Pipeline:
             self.timings["preview_setup_s"] = t0 - t_setup  # host work and queued uploads (no sync)
             for i, t in enumerate(v_sched.timesteps):
                 tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
-                (vc, ac), (vu, au) = model.forward_cfg(pair, text_rows, tv, audio[0], float(t), ref_tokens)
+                (vc, ac), (vu, au) = model.forward_cfg(pair, text_rows, tv, audio[0], float(t), ref_tokens,
+                                                       step_cache=cache)  # fmt: skip
                 v = vu + c.video_guidance * (vc - vu)
                 a = au + c.audio_guidance * (ac - au)
                 v = v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0)
@@ -431,9 +440,15 @@ class Magi2Pipeline:
                     self.step_callback(i, v, latent)
                 if i == 0:
                     self.timings["preview_first_step_s"] = time.time() - t0
-                logger.info(f"step {i + 1}/{steps} t={int(t)}: {(time.time() - t0) / (i + 1):.2f} s/step")
+                tag = (" (cached)" if cache.cached[-1] else "") if cache is not None else ""
+                logger.info(f"step {i + 1}/{steps} t={int(t)}{tag}: {(time.time() - t0) / (i + 1):.2f} s/step")
             model.release_trace()
             ttnn.synchronize_device(self.mesh_device)  # nothing in flight reads the buffers the scope frees
+            if cache is not None:
+                self.run_info["preview_cache"] = cache.summary()
+                cache.release()
+                logger.info(f"preview step cache: {self.run_info['preview_cache']['computed']} of {steps} steps "
+                            f"computed, cached {self.run_info['preview_cache']['cached_steps']}")  # fmt: skip
             if hasattr(text_rows, "release"):
                 text_rows.release()
             else:

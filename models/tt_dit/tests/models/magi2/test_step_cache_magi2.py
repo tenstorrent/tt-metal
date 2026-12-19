@@ -1,0 +1,97 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""MAGI-2 preview step caching (`pipelines.magi2.step_cache_magi2`) on a 2-layer preview DiT with random weights.
+
+Run: MAGI2_CODE=<reference code dir> pytest models/tt_dit/tests/models/magi2/test_step_cache_magi2.py
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
+from models.tt_dit.pipelines.magi2.step_cache_magi2 import CATEGORIES, PreviewCacheConfig, PreviewStepCache
+from models.tt_dit.tests.models.magi2 import reference_shim_magi2 as shim
+from models.tt_dit.tests.models.magi2.common import GALAXY, check, mesh_layout
+from models.tt_dit.tests.models.magi2.test_transformer_magi2 import (
+    PREVIEW_AUDIO,
+    PREVIEW_TEXT,
+    PREVIEW_VIDEO,
+    _adapter_config,
+    _ref_layer,
+)
+from models.tt_dit.utils.dbcache import DBCacheConfig
+
+
+def _model(mesh_device, gen: torch.Generator) -> tm.Magi2PreviewTransformer:
+    """Layers 0 and 1 (multi-modality dense) between the adapters, random weights."""
+    P, _ = shim.load()
+    acfg = _adapter_config(P)
+    ref_pre, ref_post = P.PreAdapter(acfg).eval(), P.PostAdapter(acfg).eval()
+    shim.randomize_(ref_pre, gen)
+    shim.randomize_(ref_post, gen)
+    state = {f"pre_adapter.{k}": v for k, v in ref_pre.state_dict().items()}
+    state.update({f"post_adapter.{k}": v for k, v in ref_post.state_dict().items()})
+    for i in (0, 1):
+        state.update({f"block.layers.{i}.{k}": v for k, v in _ref_layer(P, i, gen).state_dict().items()})
+    model = tm.Magi2PreviewTransformer(mesh_layout(mesh_device), num_layers=2)
+    model.load_torch_state_dict(state)
+    return model
+
+
+def _equal(a, b) -> None:
+    for (av, aa), (bv, ba) in zip(a, b):
+        assert torch.equal(av, bv) and torch.equal(aa, ba), "outputs differ"
+
+
+@GALAXY
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("video_thw", [PREVIEW_VIDEO, (16, 32, 64)], ids=["rows", "row-split"])
+@pytest.mark.parametrize("order", [0, 1], ids=["reuse", "taylorseer1"])
+def test_preview_step_cache(mesh_device, video_thw, order):
+    """The CFG pair forward with a step cache, layer 0 computed and layer 1 cacheable: a computed step matches the
+    plain forward bit for bit; the same input again measures no change in any category and caches, matching the
+    computed output to bf16 rounding (TaylorSeer: two computed steps first, the forecast's derivative then zero); a
+    changed video input measures a change and computes."""
+    gen = torch.Generator().manual_seed(7)
+    model = _model(mesh_device, gen)
+    n_texts, t = (PREVIEW_TEXT, 429), 900.0
+    seqs = model.cfg_sequences(video_thw, PREVIEW_AUDIO, n_texts, equal_layouts=True)
+    pair = tm.PreviewSequencePair(*seqs)
+    texts = [torch.randn(n, 5120, generator=gen) for n in n_texts]
+    text_rows = model.prepare_run_text(pair, texts)
+    assert model.row_split(pair) == (video_thw != PREVIEW_VIDEO)
+    video = torch.randn(seqs[0].n_video, 48, generator=gen)
+    audio = torch.randn(PREVIEW_AUDIO, 64, generator=gen)
+    plain = model.forward_cfg(pair, text_rows, video, audio, t)
+
+    warmup = 1 + order  # computed steps before the first cacheable one: every derivative formed
+    db = DBCacheConfig(Fn_compute_blocks=1, residual_diff_threshold=0.05, max_warmup_steps=warmup,
+                       max_continuous_cached_steps=-1, taylorseer_order=order)  # fmt: skip
+    cache = PreviewStepCache(PreviewCacheConfig(db), num_layers=2)
+    cache.begin(model, pair)
+    try:
+        for _ in range(warmup):
+            _equal(plain, model.forward_cfg(pair, text_rows, video, audio, t, step_cache=cache))
+        cached = model.forward_cfg(pair, text_rows, video, audio, t, step_cache=cache)
+        assert cache.cached == [False] * warmup + [True], cache.cached
+        diffs = cache.step_diffs[warmup]
+        assert set(diffs) == set(CATEGORIES) and all(d is not None and d < 1e-6 for d in diffs.values()), diffs
+        for (pv, pa), (cv, ca) in zip(plain, cached):
+            check("cached video", cv, pv, pcc=0.9999, rmse=0.01)
+            check("cached audio", ca, pa, pcc=0.9999, rmse=0.01)
+
+        moved = video + 0.5 * torch.randn(video.shape, generator=gen)
+        computed = model.forward_cfg(pair, text_rows, moved, audio, t, step_cache=cache)
+        assert not cache.cached[-1], cache.step_diffs
+        diffs = cache.step_diffs[warmup + 1]
+        assert diffs["cond_video"] > 0.05 and diffs["uncond_video"] > 0.05, diffs
+        _equal(model.forward_cfg(pair, text_rows, moved, audio, t), computed)
+        summary = cache.summary()
+        assert summary["cached_steps"] == [warmup] and summary["computed"] == warmup + 1, summary
+    finally:
+        cache.release()
+        model.release_run_buffers()

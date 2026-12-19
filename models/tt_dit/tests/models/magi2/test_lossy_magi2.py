@@ -1,0 +1,222 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""MAGI-2 lossy speedups at the production size (10 s clip): each candidate setting (step caching, fewer steps, ...)
+against the uncached 100-step run of the same precision, prompt and seed, in one process.
+
+Per candidate a line "LOSSY RESULT {json}" (also appended to $MAGI2_OUTPUT/results.jsonl): its stage times, the
+baseline's steady times, PSNR and PCC of the frames and latents against the baseline's, CLIP, the audio's PCC and
+lag against the baseline's and the audio-to-motion offset of both, and the mp4 (with audio). The baseline runs first
+(it also loads and compiles) and, with MAGI2_LOSSY_TIME=1 (default), again at the end for its steady time.
+
+Candidates: MAGI2_CANDIDATES, comma-separated names of CANDIDATES. Opt-in: MAGI2_FULL_SIZE=1; time at 160 W.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+
+import numpy as np
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.tt_dit.pipelines.magi2.pipeline_magi2 import Magi2Config, Magi2Pipeline
+from models.tt_dit.pipelines.magi2.step_cache_magi2 import PreviewCacheConfig
+from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
+from models.tt_dit.tests.models.magi2.test_performance_magi2 import MESH_PRODUCTION, RUN_PARTS
+from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
+    PROMPT,
+    SEED,
+    check_frames,
+    count_stage_programs,
+    log_dram,
+    output_dir,
+    ref2vid_inputs,
+    write_video,
+)
+from models.tt_dit.utils.dbcache import DBCacheConfig
+
+pytestmark = FULL_SIZE
+
+
+def _cache(**kw) -> PreviewCacheConfig:
+    audio = kw.pop("audio", None)
+    return PreviewCacheConfig(DBCacheConfig(**kw), audio_residual_diff_threshold=audio)
+
+
+# name -> Magi2Config overrides
+CANDIDATES = {
+    "base": {},
+    # step caching: F1B0, the threshold on the relative L1 change of layer 0's output, warmup steps, at most
+    # `mc` cached steps in a row, TaylorSeer order
+    **{
+        f"c{thr}_w{w}_mc{mc}_t{o}": {
+            "preview_cache": _cache(residual_diff_threshold=thr, max_warmup_steps=w, max_continuous_cached_steps=mc,
+                                    taylorseer_order=o)  # fmt: skip
+        }
+        for thr in (0.03, 0.05, 0.08, 0.12, 0.2)
+        for w in (4, 10)
+        for mc in (1, 2, 3)
+        for o in (0, 1, 2)
+    },
+    "s70": {"num_inference_steps": 70},
+    "s50": {"num_inference_steps": 50},
+}
+
+
+def _config(base: Magi2Config, name: str) -> Magi2Config:
+    if name not in CANDIDATES:
+        raise KeyError(f"unknown candidate {name}; known: {sorted(CANDIDATES)[:20]} ...")
+    return dataclasses.replace(base, **CANDIDATES[name])
+
+
+def psnr_pcc(a: np.ndarray | torch.Tensor, b: np.ndarray | torch.Tensor, peak: float | None = 255.0) -> dict:
+    """PSNR (dB; against `peak`, or the reference's range) and PCC of a against reference b, frame by frame on
+    the host (a whole refined video is 1.5 GB)."""
+    a, b = torch.as_tensor(np.asarray(a)), torch.as_tensor(np.asarray(b))
+    assert a.shape == b.shape, (a.shape, b.shape)
+    se, n, sums = 0.0, 0, torch.zeros(5, dtype=torch.float64)
+    for x, y in zip(a.reshape(a.shape[0], -1), b.reshape(b.shape[0], -1)):
+        x, y = x.double(), y.double()
+        se += float((x - y).pow(2).sum())
+        n += x.numel()
+        sums += torch.stack([x.sum(), y.sum(), (x * x).sum(), (y * y).sum(), (x * y).sum()])
+    sx, sy, sxx, syy, sxy = sums.tolist()
+    cov = sxy - sx * sy / n
+    pcc = cov / max(((sxx - sx * sx / n) * (syy - sy * sy / n)) ** 0.5, 1e-30)
+    if peak is None:
+        peak = float(b.double().max() - b.double().min())
+    mse = se / n
+    return {"psnr": round(10 * np.log10(peak**2 / mse), 2) if mse > 0 else float("inf"), "pcc": round(pcc, 5)}
+
+
+def _envelope(audio: np.ndarray, sr: int, rate: float) -> np.ndarray:
+    """RMS of the mono signal in windows of 1 / rate s."""
+    mono = audio.mean(axis=1) if audio.ndim == 2 else audio
+    w = int(round(sr / rate))
+    n = len(mono) // w
+    return np.sqrt((mono[: n * w].reshape(n, w) ** 2).mean(axis=1))
+
+
+def _best_lag(a: np.ndarray, b: np.ndarray, max_lag: int) -> tuple[int, float]:
+    """The lag (samples; positive: a is late) with the largest normalised cross-correlation, and that correlation."""
+    a, b = (a - a.mean()) / (a.std() + 1e-12), (b - b.mean()) / (b.std() + 1e-12)
+    best = (0, -2.0)
+    for lag in range(-max_lag, max_lag + 1):
+        x, y = (a[lag:], b[: len(b) - lag]) if lag >= 0 else (a[:lag], b[-lag:])
+        c = float((x * y).mean()) if len(x) else -2.0
+        if c > best[1]:
+            best = (lag, c)
+    return best
+
+
+def audio_lag_ms(audio: np.ndarray, ref: np.ndarray, sr: int) -> dict:
+    """The candidate's audio envelope against the baseline's (100 Hz): lag (ms) and correlation."""
+    a, b = _envelope(audio, sr, 100.0), _envelope(ref, sr, 100.0)
+    n = min(len(a), len(b))
+    lag, c = _best_lag(a[:n], b[:n], 20)
+    return {"lag_ms": lag * 10, "env_corr": round(c, 4)}
+
+
+def av_offset_ms(frames: np.ndarray, audio: np.ndarray, fps: float, sr: int) -> dict:
+    """Audio envelope against the frames' motion energy (mean |frame difference|, at the frame rate): the best lag
+    (ms; positive: the sound comes after the motion) within 0.5 s, and its correlation."""
+    small = frames[:, ::8, ::8].astype(np.float32).mean(axis=-1)
+    motion = np.abs(np.diff(small, axis=0)).mean(axis=(1, 2))
+    env = _envelope(audio, sr, fps)[1 : 1 + len(motion)]
+    n = min(len(env), len(motion))
+    lag, c = _best_lag(env[:n], motion[:n], int(round(0.5 * fps)))
+    return {"offset_ms": round(lag * 1000 / fps), "corr": round(c, 4)}
+
+
+def _inputs(mode: str):
+    if mode == "t2v":
+        return PROMPT, None
+    if mode == "i2v":
+        return ref2vid_inputs(1, 1)
+    raise ValueError(mode)
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("refine", [True, False], ids=["refine", "preview"])
+@pytest.mark.parametrize("mode", ["t2v", "i2v"])
+@pytest.mark.parametrize("precision", ["low_precision", "lossless"])
+def test_lossy_candidates(mesh_device, precision, mode, refine, tmp_path):
+    names = [n for n in os.environ.get("MAGI2_CANDIDATES", "c0.05_w4_mc2_t0").split(",") if n and n != "base"]
+    timed = os.environ.get("MAGI2_LOSSY_TIME", "1") == "1"
+    base_cfg = Magi2Config()
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), config=base_cfg,
+                         text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
+                         refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"),
+                         low_precision=precision == "low_precision")  # fmt: skip
+    count_stage_programs(pipe, mesh_device, dram=True)  # logs the DRAM use after each stage
+    prompt, images = _inputs(mode)
+    tag = f"{mode}-{precision}-{'refine' if refine else 'preview'}"
+    results_path = os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), "results.jsonl")
+
+    def run(name: str) -> tuple[dict, dict]:
+        pipe.config = _config(base_cfg, name)
+        pipe.timings = {}
+        programs = mesh_device.num_program_cache_entries()
+        result = pipe(prompt, images=images, seed=SEED, refine=refine)
+        info = {"timings": dict(pipe.timings), "run_info": dict(pipe.run_info),
+                "new_programs": mesh_device.num_program_cache_entries() - programs}  # fmt: skip
+        log_dram(mesh_device, f"after {name}")
+        view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+        info["dram_gib"] = {"used": round(view.total_bytes_allocated_per_bank * view.num_banks / 2**30, 3),
+                            "largest_free": round(view.largest_contiguous_bytes_free_per_bank * view.num_banks / 2**30, 3)}  # fmt: skip
+        return result, info
+
+    def record(name: str, result: dict, info: dict, ref: dict | None, base_t: dict | None) -> None:
+        out_dir = output_dir(tmp_path, f"lossy_{tag}_{name}")
+        write_video(result["video"], result["fps"], out_dir, result["audio"], result["audio_sample_rate"])
+        t = info["timings"]
+        line = {"config": name, "tag": tag, "mode": mode, "precision": precision, "refine": refine,
+                "settings": {k: str(v) for k, v in CANDIDATES.get(name, {}).items()},
+                "run_s": round(sum(t.get(k, 0.0) for k in RUN_PARTS), 2),
+                "preview_s": round(t["preview_denoise_s"], 2), "refiner_s": round(t.get("refiner_denoise_s", 0.0), 2),
+                "steps": pipe.config.num_inference_steps,
+                "cache": info["run_info"].get("preview_cache"), "new_programs": info["new_programs"],
+                "dram_gib": info["dram_gib"], "timings": t,
+                "clip_score": round(check_frames(result["video"], out_dir, prompt), 2),
+                "av": av_offset_ms(result["video"], result["audio"], result["fps"], result["audio_sample_rate"]),
+                "mp4": os.path.join(out_dir, "magi2_t2v_av.mp4")}  # fmt: skip
+        if ref is not None:
+            line["frames"] = psnr_pcc(result["video"], ref["video"])
+            line["video_latent"] = psnr_pcc(result["video_latent"], ref["video_latent"], peak=None)
+            line["audio_latent"] = psnr_pcc(result["audio_latent"], ref["audio_latent"], peak=None)
+            line["audio"] = {**psnr_pcc(result["audio"], ref["audio"], peak=2.0),
+                             **audio_lag_ms(result["audio"], ref["audio"], result["audio_sample_rate"])}  # fmt: skip
+        if base_t is not None:
+            line["base_run_s"] = round(sum(base_t.get(k, 0.0) for k in RUN_PARTS), 2)
+            line["speedup"] = round(line["base_run_s"] / line["run_s"], 3)
+        logger.info(f"LOSSY RESULT {json.dumps(line)}")
+        with open(results_path, "a") as f:
+            f.write(json.dumps(line) + "\n")
+
+    ref, ref_info = run("base")  # loads and compiles; the reference outputs
+    keep = {k: ref[k] for k in ("video", "video_latent", "audio_latent", "audio")}
+    record("base", ref, ref_info, None, None)
+    outs = []
+    for name in names:
+        result, info = run(name)
+        record(name, result, info, keep, None)
+        outs.append((name, info))
+        del result
+    if timed:
+        _, steady = run("base")
+        logger.info(f"LOSSY BASE STEADY {tag} {json.dumps(steady['timings'])}")
+        for name, info in outs:
+            t = info["timings"]
+            run_s = sum(t.get(k, 0.0) for k in RUN_PARTS)
+            base_s = sum(steady["timings"].get(k, 0.0) for k in RUN_PARTS)
+            logger.info(f"LOSSY SPEEDUP {tag} {name}: {run_s:.1f} s vs base {base_s:.1f} s = {base_s / run_s:.3f}x "
+                        f"(preview {t['preview_denoise_s']:.1f} vs {steady['timings']['preview_denoise_s']:.1f} s)")  # fmt: skip
+    pipe.config = base_cfg
