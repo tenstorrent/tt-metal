@@ -25,7 +25,7 @@ from loguru import logger
 
 import ttnn
 from models.common.sampling import SamplingParams
-from models.common.utility_functions import is_blackhole
+from models.common.utility_functions import is_blackhole, is_quasar
 from models.experimental.ops.quasar.gpt_oss.tests.test_factory import TestFactory, parametrize_mesh_with_fabric
 
 # Import GPT-OSS components using our refactored patterns
@@ -555,9 +555,10 @@ def test_gpt_oss_demo(
     # On single-row meshes (T3K, LoudBox), cap max_seq_len at 64k for seqlen-sweep so steps >64k are skipped
     actual_max_seq_len = min(max_seq_len, 64 * 1024) if (is_seqlen_sweep and mesh_shape[0] == 1) else max_seq_len
     if mesh_shape[0] == 1:
-        if batch_size > 1:
+        if batch_size > 1 and not (is_quasar() and batch_size <= ttnn.TILE_SIZE):
             pytest.skip(
-                f"Batch size = 128 demo skipped for mesh shape f{mesh_shape}. Only single user demo is supported for single row meshes."
+                f"Batch size = {batch_size} demo skipped for mesh shape {mesh_shape}. "
+                "Single-row meshes support batch_size == 1 (or up to 32 on Quasar)."
             )
         elif max_seq_len > 64 * 1024 and not is_seqlen_sweep:
             # Seqlen sweep uses actual_max_seq_len (capped at 64k) for execution; skip only non-sweep tests
