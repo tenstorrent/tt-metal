@@ -1643,6 +1643,10 @@ double tra_pass_cycles(double n) {
 // dispatch with binaries (FLR, DESIGN §2.27).
 // PIN-1 (DESIGN.md 2.48): the launch floor and the per-op overhead are the dispatcher's and the kernels' RISC work
 // (AICLK), measured at 1.35 GHz: scaled to the call's clock f (noc::at_clock_us, no fixed part inside a trace)
+// the traced launch floor alone (FIT-3b's 1D period floors its parts by it), PIN-1 as period()
+double launch_floor(uint32_t cores, double f) {
+    return noc::pin1_enabled() ? noc::at_clock_us(C::FLOOR_A + C::FLOOR_B * cores, 0.0, f) : C::FLOOR_A + C::FLOOR_B * cores;
+}
 double period(double span, uint32_t cores, double f) {
     if (!noc::pin1_enabled()) {  // held (PIN1=1 opts in): the measured times, bit for bit as before
         return std::max(C::FLOOR_A + C::FLOOR_B * cores, span + C::OVH_A + C::OVH_B * cores);
@@ -4395,6 +4399,12 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
     if (kw.tern && (nob * nobw > 1 || kw.tra)) {  // GCL5 (C9): one output block per core (mm2d_program)
         return;
     }
+    if (kw.kspl) {  // GCL4 (two-tensor input): automatmul's in0 sender reads the two tensors (AMM_IN0_KSPL)
+        if (kw.tt_only || kw.tra) {
+            return;
+        }
+        in0s = {true};
+    }
     const auto all = grid_subs(pcm, pcn, Nt, fid, kw);
     const int64_t cap = grid_cap(pcm, pcn, Kt);
     std::vector<bool> ras{false};
@@ -4408,6 +4418,9 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
             for (bool in0 : in0s) {
                 for (int64_t ibw : kdivs) {
                     if (!ibw_ok(ibw, cap, kw.ibw_only)) {
+                        continue;
+                    }
+                    if (kw.kspl && kw.kspl % ibw != 0) {  // GCL4 (two-tensor input): a K block inside one tensor
                         continue;
                     }
                     const int64_t nb = Kt / ibw;

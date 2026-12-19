@@ -87,7 +87,10 @@ Tensor matmul(
     bool rm = false,  // NAT12b: a row-major output (the untilize pass in compute, row-page writers)
     bool* rm_native_out = nullptr,  // NAT13: set: whether the programs wrote it row-major (else the tiled route ran:
                                     // the caller converts; plan_rm_entry prices both)
-    const std::optional<Tern>& tern = std::nullopt);           // GCL5 (C9): applied by a 2D plan only
+    const std::optional<Tern>& tern = std::nullopt,            // GCL5 (C9): applied by a 2D plan only
+    // GCL4 (two-tensor input): a is the K prefix [.., M, Kp] (Kp whole tiles) and a2 the K suffix [.., M, K - Kp]
+    // (tt-metal's two-tensor reduce-scatter x, concatenated over K): read in place by the 2D program's own in0 sender
+    const std::optional<Tensor>& a2 = std::nullopt);
 // GCL5 (C9): whether the weight's last matmul() applied its addcmul in the kernels (always, when it had one: checked)
 bool last_tern_fused(const ttnn::experimental::prim::automatmul::WeightLayout& w);
 // NAT: whether the weight's last matmul() fused its bias (BANDS / GATHER: added in the kernels before the activation).
@@ -151,7 +154,11 @@ Tensor matmul_io(
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt,
     std::optional<uint32_t> in0_column_offset = std::nullopt,  // NAT5: read in place
     bool untilize_out = false,  // NAT12b: program_config.untilize_out (a row-major output)
-    const std::optional<Tern>& tern = std::nullopt);           // GCL5 (C9): applied by a 2D plan only
+    const std::optional<Tern>& tern = std::nullopt,            // GCL5 (C9): applied by a 2D plan only
+    // GCL4 (two-tensor input): the K suffix of a two-tensor activation (a the prefix): both interleaved TILE 32x32 in
+    // one buffer type and dtype, the same rows, a's K whole tiles; 2D only (refused with transpose_a,
+    // in0_column_offset, a batched or sparse weight, the fused addcmul)
+    const std::optional<Tensor>& a2 = std::nullopt);
 
 // records the conversions matmul_io ran on the weight's last call (last_info().io)
 void set_last_io(

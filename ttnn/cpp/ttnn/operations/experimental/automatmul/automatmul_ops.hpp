@@ -64,7 +64,8 @@ Tensor automatmul_matmul(
     bool transpose_a,
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt,  // NAT-4
     std::optional<uint32_t> in0_column_offset = std::nullopt,               // NAT5: read in place
-    bool untilize_out = false);  // NAT12b: a row-major output (program_config.untilize_out)
+    bool untilize_out = false,  // NAT12b: a row-major output (program_config.untilize_out)
+    const std::optional<Tensor>& a2 = std::nullopt);  // GCL4: a two-tensor input's K suffix (a the prefix), in place
 // NWT R1: ttnn.sparse_matmul's semantics (native_matmul.hpp sparse_matmul)
 Tensor automatmul_sparse_matmul(
     const Tensor& a,

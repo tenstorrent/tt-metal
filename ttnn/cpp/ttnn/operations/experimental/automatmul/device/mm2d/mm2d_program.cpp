@@ -797,6 +797,14 @@ Mm2dProgram build_mm2d_program(
         in0_s_ct[3] = pcm * ktf;
         in0_s_ct[19] = Mt * ktf;
     }
+    // GCL4 (two-tensor input): a is the K prefix [.., M, kspl tiles] and io kIoKspl the K suffix [.., M, Kt - kspl tiles]
+    // (tt-metal's two-tensor reduce-scatter x): automatmul's in0 sender reads K block k from the prefix (row stride
+    // kspl) or the suffix (row stride Kt - kspl), each block inside one tensor (AMM_IN0_KSPL; runtime args 8 / 9: the
+    // suffix's address and the core's first row). Both interleaved in one buffer type and page size (host-checked)
+    const uint32_t kspl = epi.kspl;
+    TT_FATAL(!kspl || (c.in0_amm && !io.in_sharded && !tra && !epi.ktf && kspl < Kt && kspl % ibw == 0 && !c.bq),
+             "automatmul 2D: a two-tensor input needs automatmul's in0 sender on interleaved inputs, no transpose_a or "
+             "in0_column_offset, and K blocks inside one tensor (kspl {}, ibw {}, Kt {})", kspl, ibw, Kt);
     std::vector<uint32_t> in0_s_ct_full = in0_s_ct;
     in0_s_ct_full.insert(in0_s_ct_full.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
     in0_s_ct_full.insert(in0_s_ct_full.end(), {0, 0, 0});
@@ -1081,6 +1089,10 @@ Mm2dProgram build_mm2d_program(
                 slots.push_back({"in0_s", pc, 0, 0, 0});
                 rt_in0_s[pc] = {io.a_addr, (mt0 + nob * pcm * y) * (tra ? 1 : ktf) + koff, st[0], st[1], en[0], en[1],
                                 y == ye ? rows_last : nob * pcm, 0};
+                if (kspl) {  // GCL4 (two-tensor input): the K suffix's address (io kIoKspl) and the core's first row
+                    rt_in0_s[pc].insert(rt_in0_s[pc].end(), {io.a2_addr, mt0 + nob * pcm * y});
+                    slots.push_back({"in0_s", pc, 8, kIoKspl, 0});
+                }
                 if (tern) {  // GCL5 (C9): the operands' args at TERN_RT_S
                     add_tern(rt_in0_s[pc], TERN_RT_S, "in0_s", pc, x, y);
                 }
@@ -1235,6 +1247,9 @@ Mm2dProgram build_mm2d_program(
             }
         }
         k.defines.insert(k.defines.end(), nob_def2.begin(), nob_def2.end());
+        if (kspl) {  // GCL4 (two-tensor input): the prefix's K tiles
+            k.defines.emplace_back("AMM_IN0_KSPL", std::to_string(kspl));
+        }
         k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
         k.config = dm(R1, n_in0s);
         if (tern) {

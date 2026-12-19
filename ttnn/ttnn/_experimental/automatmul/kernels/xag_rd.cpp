@@ -52,7 +52,12 @@ void kernel_main() {
     // 4 destination addresses): built once per ring slot here, not per packet
     for (uint32_t k = 0; k < NSLOT; ++k) {
         volatile PACKET_HEADER_TYPE* h0 = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(ring + k * SLOT + POFF - HSZ);
+#ifdef XAG_MC
+        // GCL7 (DESIGN.md 2.83): the multicast gather's range (a ring's two ranges: set per packet below)
+        h0->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(MC_RA)});
+#else
         h0->to_chip_unicast(1);
+#endif
         h0->to_noc_unicast_scatter_write(
             tt::tt_fabric::NocUnicastScatterCommandHeader(
                 {0, 0, 0, 0}, {static_cast<uint16_t>(TB), static_cast<uint16_t>(TB), static_cast<uint16_t>(TB)}),
@@ -164,7 +169,13 @@ void kernel_main() {
                 // block: consecutive pages in X and in G (every Cur page form is linear in c). The first page's bank and
                 // row offset are computed once; tile t is bank b0 + t (mod 8), the next bank row past bank 7
                 {
-#ifdef XAG_NAT
+#ifdef XAG_MC
+                    // GCL7: own slice only (NSS 1: X), the same G pages on every die in range
+                    const uint32_t pg0 = cur.xp();
+                    const uint32_t dg0 = mc_page(cur);
+                    const uint32_t lg0 = dg0;
+                    (void)phoff;
+#elif defined(XAG_NAT)
                     const uint32_t pg0 = fromx ? cur.xp() : cur.gn(nat_slice(sk));
                     const uint32_t dg0 = cur.gn(nat_slice(sk));
                     const uint32_t lg0 = cur.gn(NAT_RANK);
@@ -195,7 +206,14 @@ void kernel_main() {
                     if (t) {
                         ct.adv(1);
                     }
-#ifdef XAG_NAT
+#ifdef XAG_MC
+                    const uint32_t pg = ct.xp();
+                    lc[LC_DST + t] = mc_page(ct);
+                    if constexpr (LOCAL_COPY) {
+                        lc[t] = (t == 0 && !lcopy) ? 0xffffffffu : mc_page(ct);
+                    }
+                    (void)phoff;
+#elif defined(XAG_NAT)
                     const uint32_t pg = fromx ? ct.xp() : ct.gn(nat_slice(sk));
                     lc[LC_DST + t] = ct.gn(nat_slice(sk));
                     if constexpr (LOCAL_COPY) {
@@ -215,8 +233,22 @@ void kernel_main() {
                 noc_async_read_set_trid(0);
                 itrid = itrid == 15 ? 1 : itrid + 1;
                 // (the slot's header was built before the loop)
-                if ((j + 1 - last_inc) >= CH || j + 1 == seg_end) {
-                    lc[LC_INC] = j + 1 - last_inc;
+#ifdef XAG_MC
+                // GCL7 (DESIGN.md 2.83): a ring's two ranges (the first s_nlow packets of each sub-block MC_RA, the rest
+                // MC_RB) and an increment at the range change; the increment word carries its range in bits 16..23
+                const bool mfirst = i < s_nlow(si);
+                const uint32_t mrange = mfirst ? MC_RA : MC_RB;
+                if constexpr (MC_RA != MC_RB) {
+                    reinterpret_cast<volatile PACKET_HEADER_TYPE*>(slot + POFF - HSZ)
+                        ->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(mrange)});
+                }
+                const bool brk = MC_RA != MC_RB && i + 1 == s_nlow(si);
+#else
+                constexpr uint32_t mrange = 0;
+                constexpr bool brk = false;
+#endif
+                if ((j + 1 - last_inc) >= CH || j + 1 == seg_end || brk) {
+                    lc[LC_INC] = (j + 1 - last_inc) | (mrange << 16);
                     last_inc = j + 1;
                 } else {
                     lc[LC_INC] = 0;
@@ -248,8 +280,8 @@ void kernel_main() {
 #ifdef XAG_MC
             // one multicast to the dies in range, the same absolute G pages on each; an increment at the range change
             // too (the dies past the shorter range must not wait for a count carried by a packet that skips them)
-            lc[2] = cur.ga(MC_RANK);
-            lc[3] = c1.ga(MC_RANK);
+            lc[2] = mc_page(cur);  // GCL7: natural (XAG_NAT) or absolute G
+            lc[3] = mc_page(c1);
             const uint32_t nlow = s_nlow(si);
             const bool first = i < nlow;
             h->to_chip_multicast(
@@ -278,8 +310,8 @@ void kernel_main() {
             }
             if constexpr (LOCAL_COPY) {  // standalone gather: the forward worker also copies its own tiles to block 0
 #ifdef XAG_MC
-                lc[0] = lcopy ? cur.ga(MC_RANK) : 0xffffffffu;
-                lc[1] = c1.ga(MC_RANK);
+                lc[0] = lcopy ? mc_page(cur) : 0xffffffffu;
+                lc[1] = mc_page(c1);
 #elif defined(XAG_NAT)
                 lc[0] = lcopy ? cur.gn(NAT_RANK) : 0xffffffffu;  // GCL2: the own slice at its natural columns
                 lc[1] = c1.gn(NAT_RANK);
