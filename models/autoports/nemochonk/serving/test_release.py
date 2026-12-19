@@ -203,6 +203,20 @@ class Release(unittest.TestCase):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 launch.options(args)
 
+    def test_gdp_gains(self):
+        for profile in (release.STANDARD, CONVERSATION, EXTENDED, MILLION):
+            base = profile.server(candidate=True)
+            for ports in (0, 1, 2):
+                opts = launch.options(base + (["--gdp-gains", str(ports)] if ports else []))
+                args = flags(opts) + feature_flags(opts)
+                if profile.snapshots:
+                    args += ["--prefix-slots", str(profile.snapshots)]
+                self.assertEqual(launch.weight_environment(launch.options(args))["NEMO_GDP_GAINS"], str(ports))
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            launch.options(["--gdp-gains", "1"])
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            launch.options(release.STANDARD.server(candidate=True) + ["--gdp-gains", "3"])
+
     def test_sample_region(self):
         import os
         from types import SimpleNamespace

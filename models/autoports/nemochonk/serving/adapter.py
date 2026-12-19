@@ -96,6 +96,7 @@ def configure_weights():
         from . import shadow
 
         shadow.configure(GDP, Prefill, os.getenv("NEMO_PROTECT_GDP"))
+        GDP.parallel_gains = int(os.getenv("NEMO_GDP_GAINS", "0"))
         if os.getenv("NEMO_SHORT_PROJECTION") == "1":
             from ..tt.gdp.mixer import ProjectionPair
 

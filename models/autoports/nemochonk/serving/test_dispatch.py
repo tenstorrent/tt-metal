@@ -638,6 +638,12 @@ class TestDispatch(unittest.TestCase):
                 with patch.dict(os.environ, NEMO_VOCAB_STREAM=selected):
                     adapter.configure_weights()
                     self.assertEqual(head.weight_stream, selected)
+            for ports in (1, 2, 0):
+                with patch.dict(
+                    os.environ, NEMO_GDP_GAINS=str(ports), NEMO_OVERLAP_DECODE="1", NEMO_ROW_DECODE="1"
+                ), patch.object(modules[tt + ".dense"], "Wide", SimpleNamespace(), create=True):
+                    adapter.configure_weights()
+                    self.assertEqual(gdp.parallel_gains, ports)
             self.assertEqual(prefill.gdp_mode, shadow.MODE)
             self.assertEqual((moe.stripe_unpack, attention.projection_vc), (3, 11))
             self.assertTrue(gdp.protect_v and gdp.shadow_v and gdp.pace_output and moe.dual)

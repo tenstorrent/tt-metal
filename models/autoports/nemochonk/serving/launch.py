@@ -50,6 +50,12 @@ def interleave_options(parser):
         help="Reserve a larger BF16 KV pool for 16 concurrent sessions with split experts",
     )
     parser.add_argument(
+        "--gdp-gains",
+        type=int,
+        choices=(1, 2),
+        help="Split the B1 GDP residual over three cores, using one or two helper NoC ports",
+    )
+    parser.add_argument(
         "--row-decode",
         action=argparse.BooleanOptionalAction,
         help="Place B1 GDP projection readers in rows and split recurrent state responses by head and row pair",
@@ -520,6 +526,8 @@ def options(argv=None):
         parser.error("--dual requires the real model")
     if args.overlap_decode and not args.shadow_v:
         parser.error("--overlap-decode requires --shadow-v")
+    if args.gdp_gains and not args.row_decode:
+        parser.error("--gdp-gains requires --row-decode")
     if args.row_decode and not args.overlap_decode:
         parser.error("--row-decode requires --overlap-decode")
     if args.rms_scale and not (args.dual and args.shadow_v):
@@ -803,6 +811,7 @@ def weight_environment(args):
         NEMO_BATCH_RETURN=str(getattr(args, "batch_return", None) or 0),
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),
         NEMO_DEEP_EXPERTS=str(int(bool(getattr(args, "deep_experts", False)))),
+        NEMO_GDP_GAINS=str(getattr(args, "gdp_gains", None) or 0),
         NEMO_ROW_DECODE=str(int(bool(getattr(args, "row_decode", False)))),
         **({"NEMO_STAGE_INPUT": str(args.stage_input)} if getattr(args, "stage_input", None) else {}),
         NEMO_STAGGER_INPUT="1" if getattr(args, "stagger_input", False) else "0",

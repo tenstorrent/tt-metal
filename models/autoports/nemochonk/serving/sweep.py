@@ -96,6 +96,7 @@ def flags(args):
         "batch_idle",
         "batch_startup",
         "sample_region",
+        "gdp_gains",
         "batch_return",
     ):
         if getattr(args, name, None):
@@ -449,6 +450,7 @@ def run(base, args, stats, ids):
                 "batch_startup",
                 "batch_return",
                 "row_decode",
+                "gdp_gains",
                 "deep_experts",
                 "reuse_mixed",
                 "retain_batch",
