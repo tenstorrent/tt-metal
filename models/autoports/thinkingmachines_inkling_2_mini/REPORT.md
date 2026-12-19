@@ -1,4 +1,4 @@
-Current item: audit the 22 named API cases across every completed server test | started 2026-12-19 04:42:26 UTC | next: measure accuracy at late expert cutoffs and 42 corrected visits | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
+Current item: compare early ordinary experts with corrected projections | started 2026-12-19 04:44:49 UTC | next: choose the QKV format on independent 32K histories | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3075,4 +3075,10 @@ The six-visit ordered schedules with 18 and 12 expanded visits had 132331 and 13
 
 **API results cross-check.** Reconstruct the nine groups and all 22 distinct parameter cases from the completed TTI reports and their recorded revisions. Estimate .035 h engineering. Validate both the case names and the pass/failure counts. Preserve the earlier failure classifications and evidence, including failed startups and discovery errors that have no test report.
 
-The seven report files for completed TTI suites contain the expected nine parameter groups with 22 distinct case names per suite, complete start/end timestamps and 154 results. Pass counts 18, 14, 11, 22, 22, 22 and 22 agree with the earlier classification index. The [API section](#api-parameter-tests) now includes a case matrix. Analysis took .012 h.
+The seven report files for completed TTI suites contain the expected nine parameter groups with 22 distinct case names per suite, complete start/end timestamps and 154 results. Pass counts 18, 14, 11, 22, 22, 22 and 22 agree with the earlier classification index. The [API section](#api-parameter-checks) now includes a case matrix. Analysis took .012 h.
+
+**Pre-release host tests.** Estimate .05 h for a CPU-only validation of the model's layout, metrics, reporting and scheduling tests and the independent evaluation and serving harness tests. Use explicit Python test module selection without repository test discovery. Keep all device imports inside the device runner.
+
+**CPU checks at 75b475c1ce6.** Ran 105 tests from 26 modules including the seven compact-cache checks and the six offline evaluation harness checks. All passed in 2.308 s after imports. The guard against ttnn imports did not fire. Repeated as documented using Python unittest (92 plus 6) and the byte-cache entry point (7), elapsed .017 h total including setup. Offline GPQA cases use a synthetic CSV and local stub and contribute no benchmark score. Estimate .04 h for the model entry guide.
+
+**Model entry guide.** The [README](README.md) records the TP4 launch command, original checkpoint, cache capacity, device checks and CPU-only test commands. All local document links resolved. Estimated .04 h, actual .013 h. The guide distinguishes independent served prompts from private-page forks.
