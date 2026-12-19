@@ -110,6 +110,11 @@ Fresh 8K: sparse 132 ms, dense 26.3 ms. 32K as 4 x 8K chunks: sparse 138 / 183 /
 chunk, attention 24-91, combine 9.6), dense 26 / 49 / 81 / 104. 32K in one call: sparse 530, dense 258. Sparse stays
 opt-in; the indexer is the item.
 
+## Incidents
+- 2026-12-19 00:57Z: a host check (`python3 -c`) imported the tt package, whose __init__ imports ttnn, outside a
+  snapjob. It printed only the ttnn CONFIG line and exited (no device opened, no lock taken; l1dump running at the
+  time was unaffected). Host checks import reference.model only, never the tt package.
+
 ## Files
 - `sparse.py`: `Indexer` (5 programs + all-gathers), `Attention`, `combine`, `sparse_attention` (the entry).
 - `kernels/idx_pass.cpp`, `kernels/sp_sfpu.h`, `kernels/attn_unit.cpp`.
