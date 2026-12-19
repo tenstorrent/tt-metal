@@ -238,6 +238,15 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 02:0xZ fp8 indexer on device (mqa_fp8a at 62723867426): selection overlap with the fp8-indexer golden 0.996-1.0 in
+  86/91 cases (bfp8 path: 0.95-0.99); 44/91 meet |gain-1| < 1e-3, misses mostly 1-3e-3 (worst 4.4e-3 at overlap
+  >= 0.99). Attention over the device's own selection is within 7.9e-4 everywhere; CPU emulation shows the 16-bit
+  radix select keys alone reproduce misses of that size (one boundary key carries ~1e-3). Decision: fp8idx default
+  after its timing; exact 32-bit select bounded on CPU before building; 5 low-overlap cases (0.925-0.97) treated
+  as a possible defect and investigated first. Prefill: ttnn cannot hold fp8 TILE tensors, rounding now on the bits
+  (a872f782e52). Sampler defaults: grammar mask fold (fdeb0114e2a), one all-gather (a011858848a): step ~93 us
+  without grammar, ~106 us with. stglocal default (b1ea1f06514). kring opt-in (4e502dbe6e7): fused B=16 MQA at 1M
+  ends 935808 (was 1181568), under the contract with the landings.
 - 01:4xZ RC blocker (smoke_sampling2 at 05676b6dfc5, serve.sh defaults: MAX_MODEL_LEN 1048576, buckets 1,16): the
   real server dies in its decode warm-up, fused MQA decode static CBs on cores 0-0..8-0 end at 1431424 and clash
   with the bucket-1 residents at 1222400 (318.2 KB of the 320 KB contract). decode_buckets6 built at a smaller max
