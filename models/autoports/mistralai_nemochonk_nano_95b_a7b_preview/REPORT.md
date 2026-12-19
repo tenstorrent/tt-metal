@@ -1,4 +1,4 @@
-STATUS: current item: RC served job (API tests, bench, gpqa198, swe100 at B=16) at RC commit 30b22d07042 (decode: fused MQA B=1/B=16, kring, fp8 indexer, qfast, klnx, MoE EPB16=4; prefill: RT_LAST + warm-up buckets); waiting on rc_decode2 first | started 2026-12-19T06:25Z | next: fix what the evals find; B=1 MoE gap; batched prefill; decode-side served re-captures (served_diag2) | decode DRAM util (b1, 32K): 0.703 (5.584 ms/step, decode_buckets6 at 405b19b; re-measured by rc_decode2)
+STATUS: current item: RC hold: B=16 short-user divergence check (mqa_sel24m3, rc_decode3: default vs default, interim, nokring at 2800-7000 tokens); no long eval running | started 2026-12-19T06:45Z | next: RC served job (API, bench, gpqa198, swe100 at B=16) at RC commit 9b84ca68c38 once the check passes | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
