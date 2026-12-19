@@ -182,7 +182,8 @@ def test_fzs_kc_loop():
             seq.append(("n", 1 + NR, 0, None, pos, ids))
 
         def bits(t):
-            return [ttnn.to_torch(x).contiguous().view(torch.uint8).clone() for x in ttnn.get_device_tensors(t)]
+            # the SDPA output [1, 32, T, 512]: only head rows 0..8 are written (out_rows 9), the rest is whatever the allocation held
+            return [ttnn.to_torch(x)[:, :9].contiguous().view(torch.uint8).clone() for x in ttnn.get_device_tensors(t)]
 
         # the sequence writes ring / latent rows that its later calls overwrite (two position sets on the same rings), so a call sees the
         # state the whole previous pass left: one warm pass first, the reference is the second (every pass after the first starts from the
