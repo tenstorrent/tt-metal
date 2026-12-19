@@ -125,11 +125,11 @@ class DecodeStep:
                 self.mqa, why = "fused", f"rows {MQA_ROWS} place at B={batch}"
             elif rows_ok is None:
                 self.mqa, why = "interim", f"fused MQA does not place at B={batch}"
-            elif batch == 16:  # free-core placement passed decode_mqaf_b16g2d (16.35 vs interim 19.40 ms/step) and
-                # l1ctx3, but hung the device in its first served use (rc_served at 02944439a60, 08:38Z: a traced B=16
-                # decode with 5 of 16 rows active never completed): interim again until that hang is found and fixed
-                # (NEMO_DECODE_MQA=fused forces the free-core placement)
-                self.mqa, why = "interim", "free-core placement at B=16 hung in serving (rc_served 08:38Z)"
+            elif batch == 16:  # free-core placement: passed decode_mqaf_b16g2d (16.35 vs interim 19.40 ms/step) and
+                # l1ctx3. The served hangs (rc_served fused 08:38Z, rc_served2 interim 09:54Z) were both a stuck NoC
+                # write on chip 1 core (8,0), the NEMO_MOE_EPB16=4 MoE CCL core, not this placement; EPB16 is 2 again
+                # (9f798fb7e57). NEMO_DECODE_MQA=interim opts out.
+                self.mqa, why = "fused", "free-core placement at B=16 (MoE EPB16=2)"
             else:
                 self.mqa, why = "interim", (f"fused MQA rows {MQA_ROWS} do not place at B={batch}; free-core "
                                             "placement not yet validated (NEMO_DECODE_MQA=fused forces)")
