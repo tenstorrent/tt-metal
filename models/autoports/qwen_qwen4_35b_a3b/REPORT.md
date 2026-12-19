@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: eval-root freeze and re-validation prep (adapter); GDN B=1 compute (MoE/GDN agent); prefill route-tile probe (prefill agent); fp32 reference at ~100K (harness agent) | started 2026-12-19T02:10Z | next: final served validation 04:05Z, gpqa198 (conc 32) from 04:46Z, then deepswe113 (conc 6), root 9374bd2b5c1, 262144, buckets 1,8,32 | decode DRAM util @ b1/32K: 0.361 (11.42 ms)
+**Status:** current: long eval gpqa198 (conc 32, root 9374bd2b5c1, 262144, buckets 1,8,32; adapter) | started 2026-12-19T04:46Z | next: deepswe113 (conc 6) on the same root, then REPORT consolidation | decode DRAM util @ b1/32K: 0.361 (11.42 ms)
 
 (Full report is filled in as the run progresses; outcome sections below are current, running notes at the end.)
 
