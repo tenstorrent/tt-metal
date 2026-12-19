@@ -11,7 +11,15 @@ so importing this module stays cheap.
 
 The video is scored; the soundtrack is generated but not scored, since the harness has no audio metrics yet.
 
-accuracy_mode keys (tt side): none yet; `{}` is the pipeline's defaults.
+accuracy_mode keys (tt side), each passed to `MiniMaxH3Pipeline.create_pipeline`; `{}` is the pipeline's defaults
+(the lossless configuration):
+- `dit_weight_dtype`: the DiT blocks' to_qkv / to_out / ff1 / ff2 weight dtype, a ttnn name ("bfloat16",
+  "bfloat8_b"; lossy below bf16).
+- `ff1_output_dtype`: the DiT feed-forward's ff1 -> ff2 intermediate dtype, a ttnn name (lossy below bf16).
+- `dit_math_fidelity`: those four matmuls' fidelity, a MathFidelity name ("HiFi2", "LoFi"; lossy below HiFi2).
+- `dit_sdpa_fidelity`: the blocks' ring SDPA QK^T / softmax @ V fidelity, a MathFidelity name (lossy below HiFi2).
+- `dit_sdpa_exp_approx`: true / false, the blocks' ring SDPA approximate exp (lossy).
+- `dit_fsdp`: true / false, the DiT weights sharded on the SP axis and gathered per layer (default: the preset's).
 """
 
 from __future__ import annotations
@@ -26,6 +34,25 @@ from ..spec import SpecError, resolve_json, resolve_text
 from .wan2_2 import _section_means
 
 TASKS = ("t2va",)
+DTYPE_KEYS = ("dit_weight_dtype", "ff1_output_dtype")
+DTYPE_NAMES = ("bfloat16", "bfloat8_b", "bfloat4_b")
+FIDELITY_NAMES = ("LoFi", "HiFi2", "HiFi3", "HiFi4")
+FIDELITY_KEYS = ("dit_math_fidelity", "dit_sdpa_fidelity")
+BOOL_KEYS = ("dit_fsdp", "dit_sdpa_exp_approx")
+
+
+def _pipeline_kwargs(accuracy_mode: dict[str, Any]) -> dict[str, Any]:
+    """`accuracy_mode` -> `create_pipeline` kwargs (dtype names to ttnn dtypes)."""
+    import ttnn
+
+    kwargs = {key: getattr(ttnn, accuracy_mode[key]) for key in DTYPE_KEYS if key in accuracy_mode}
+    for key in FIDELITY_KEYS:
+        if key in accuracy_mode:
+            kwargs[key] = getattr(ttnn.MathFidelity, accuracy_mode[key])
+    for key in BOOL_KEYS:
+        if key in accuracy_mode:
+            kwargs[key] = accuracy_mode[key]
+    return kwargs
 
 # Device parameters per machine, as `tests/models/minimax_h3/common.py` opens each mesh. The pipeline takes
 # its axes, links and topology from its own preset for the mesh shape, so only the open differs here.
@@ -63,10 +90,21 @@ class MiniMaxH3PipelineRunner(Runner):
     INPUT_KEYS = frozenset(
         {"task", "prompt", "prompts", "seeds", "width", "height", "num_frames", "num_inference_steps"}
     )
+    TT_ACCURACY_KEYS = frozenset({*DTYPE_KEYS, *FIDELITY_KEYS, *BOOL_KEYS})
 
     def validate(self) -> None:
         super().validate()
         where = self.spec.source or self.spec.id
+        mode = self.spec.accuracy_mode
+        for key in DTYPE_KEYS:
+            if key in mode and mode[key] not in DTYPE_NAMES:
+                raise SpecError(f"{where}: accuracy_mode.{key} must be one of {list(DTYPE_NAMES)}")
+        for key in FIDELITY_KEYS:
+            if key in mode and mode[key] not in FIDELITY_NAMES:
+                raise SpecError(f"{where}: accuracy_mode.{key} must be one of {list(FIDELITY_NAMES)}")
+        for key in BOOL_KEYS:
+            if key in mode and not isinstance(mode[key], bool):
+                raise SpecError(f"{where}: accuracy_mode.{key} must be true or false")
         inputs = self.spec.input_spec
         for key in ("task", "seeds", "width", "height", "num_frames", "num_inference_steps"):
             if key not in inputs:
@@ -91,7 +129,9 @@ class MiniMaxH3PipelineRunner(Runner):
     def build(self, mesh_device) -> None:
         from ...pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 
-        self.pipeline = MiniMaxH3Pipeline.create_pipeline(mesh_device=mesh_device, vae_output_type="float")
+        self.pipeline = MiniMaxH3Pipeline.create_pipeline(
+            mesh_device=mesh_device, vae_output_type="float", **_pipeline_kwargs(self.spec.accuracy_mode)
+        )
         self.mesh_device = mesh_device
 
     def run(self) -> Output:
@@ -159,6 +199,11 @@ class MiniMaxH3PipelineRunner(Runner):
                 "dynamic_length": pipeline.dynamic_length,
                 "coresident": pipeline.coresident,
                 "ff1_output_dtype": getattr(pipeline.ff1_output_dtype, "name", pipeline.ff1_output_dtype),
+                "dit_weight_dtype": getattr(pipeline.dit_weight_dtype, "name", pipeline.dit_weight_dtype),
+                "dit_math_fidelity": getattr(pipeline.dit_math_fidelity, "name", pipeline.dit_math_fidelity),
+                "dit_sdpa_fidelity": getattr(pipeline.dit_sdpa_fidelity, "name", pipeline.dit_sdpa_fidelity),
+                "dit_sdpa_exp_approx": pipeline.dit_sdpa_exp_approx,
+                "low_precision": pipeline.low_precision,
             }
         return out
 

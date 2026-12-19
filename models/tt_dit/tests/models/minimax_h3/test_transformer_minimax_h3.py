@@ -900,6 +900,31 @@ def test_minimax_h3_attention(
 # ---- one transformer block ----
 
 
+def _lowp_block_kwargs() -> dict:
+    """The block's lossy low-precision knobs from the environment, for measuring them on the block tests:
+    H3_BLOCK_WEIGHT_DTYPE (to_qkv / to_out / ff1 / ff2 weights) and H3_BLOCK_FF1_DTYPE (ff1 -> ff2 intermediate),
+    ttnn dtype names such as `bfloat8_b`. Unset: none (the lossless block)."""
+    kwargs = {}
+    for env, key in (("H3_BLOCK_WEIGHT_DTYPE", "linear_weight_dtype"), ("H3_BLOCK_FF1_DTYPE", "ff1_output_dtype")):
+        if os.environ.get(env):
+            kwargs[key] = getattr(ttnn, os.environ[env])
+    if os.environ.get("H3_BLOCK_MATH_FIDELITY"):  # the four linears' fidelity, e.g. LoFi
+        kwargs["linear_math_fidelity"] = getattr(ttnn.MathFidelity, os.environ["H3_BLOCK_MATH_FIDELITY"])
+    if os.environ.get("H3_BLOCK_SDPA_FIDELITY"):  # ring SDPA's QK^T / softmax @ V fidelity, e.g. LoFi
+        kwargs["sdpa_matmul_fidelity"] = getattr(ttnn.MathFidelity, os.environ["H3_BLOCK_SDPA_FIDELITY"])
+    if os.environ.get("H3_BLOCK_SDPA_EXP_APPROX") == "1":  # ring SDPA's approximate exp
+        kwargs["sdpa_exp_approx"] = True
+    if kwargs:
+        logger.info(f"low-precision block knobs: {kwargs}")
+    return kwargs
+
+
+def _block_fsdp(is_fsdp: bool) -> bool:
+    """H3_BLOCK_FSDP=0|1 overrides the row's FSDP flag (e.g. bf8 weights fit unsharded on the QuietBox 2)."""
+    raw = os.environ.get("H3_BLOCK_FSDP")
+    return is_fsdp if raw is None else raw == "1"
+
+
 def _block_setup(
     mesh_device: ttnn.MeshDevice,
     sp_axis: int,
@@ -957,7 +982,8 @@ def _block_setup(
         mesh_device=mesh_device,
         ccl_manager=ccl_manager,
         parallel_config=parallel_config,
-        is_fsdp=is_fsdp,
+        is_fsdp=_block_fsdp(is_fsdp),
+        **_lowp_block_kwargs(),
     )
 
     tt_spatial = bf16_tensor_2dshard(
@@ -1343,10 +1369,11 @@ def test_minimax_h3_transformer_block_perf(
         mesh_device=mesh_device,
         ccl_manager=ccl_manager,
         parallel_config=parallel_config,
-        is_fsdp=is_fsdp,
+        is_fsdp=_block_fsdp(is_fsdp),
         dynamic_length=dynamic_length,
         # H3_BLOCK_PERSISTENT=0: transient CCL buffers, as the 4x8 pipeline preset runs the DiT.
         use_persistent_ccl_buffers=os.environ.get("H3_BLOCK_PERSISTENT", "1") == "1",
+        **_lowp_block_kwargs(),
     )
     tt_block.load_torch_state_dict(torch_block.state_dict())
     del torch_block
@@ -1423,6 +1450,11 @@ def test_minimax_h3_transformer_block_perf(
         times_ms.sort()
         logger.info(
             f"BLOCK_PERF dynamic_length={dynamic_length} legacy_parts={','.join(sorted(legacy_parts)) or '-'} "
+            f"weights={tt_block.ff.ff1.weight.data.dtype}/{tt_block.attn.to_qkv.weight.data.dtype} "
+            f"ff1_out={os.environ.get('H3_BLOCK_FF1_DTYPE') or '-'} "
+            f"fidelity={getattr(tt_block.linear_compute_kernel_config, 'math_fidelity', '?')} "
+            f"fsdp={int(_block_fsdp(is_fsdp))} "
+            f"sdpa_fidelity={tt_block.attn.sdpa_matmul_fidelity} sdpa_exp_approx={tt_block.attn.sdpa_exp_approx} "
             f"duration={duration_s:g}s rows/device={padded_len // sp_factor} "
             f"iters={iters} min={times_ms[0]:.2f} ms median={times_ms[len(times_ms) // 2]:.2f} ms"
         )
