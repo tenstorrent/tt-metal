@@ -1,0 +1,22 @@
+--- a/models/demos/deepseek_v41_flash_d_p/tests/engram51/test_galaxy.py
++++ b/models/demos/deepseek_v41_flash_d_p/tests/engram51/test_galaxy.py
+@@ -133,17 +133,4 @@
+ def exercise(mesh, h, tables, load, method, diagnostic=None):
+-    lookup = ed.EngramLookup(
+-        mesh,
+-        h,
+-        tables,
+-        N,
+-        direct=method.startswith("direct"),
+-        parallel=method in ("range", "direct48", "direct_pipeline", "direct_flow", "direct_fast", "direct_balanced"),
+-        pipeline=method in ("direct_pipeline", "direct_flow", "direct_fast", "direct_balanced"),
+-        split_sender=method in ("direct_flow", "direct_fast", "direct_balanced"),
+-        fast=method in ("direct_fast", "direct_balanced"),
+-    )
+-    if method == "direct_fast":
+-        lookup._balance_routes = False  # prior benchmark control
+-    if method == "direct_balanced":
+-        assert lookup._balance_routes
++    lookup = ed.EngramLookup(mesh, h, tables, N)
++    assert lookup._galaxy
+     hist = ed.new_history(mesh, 160000)
