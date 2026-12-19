@@ -16,6 +16,11 @@ from helpers.llk_params import (
     StochasticRounding,
     Transpose,
 )
+from helpers.matmul_prod_census import (
+    is_production_key,
+    perf_gate_applies,
+    perf_gate_selection,
+)
 from helpers.matmul_sweep import (
     DEST_RT_CT_BLOCKS,
     MATMUL_CONFIG_AXES,
@@ -57,9 +62,10 @@ from helpers.test_variant_parameters import (
     UNPACK_TRANS_WITHIN_FACE,
 )
 
-# Long K only: test_perf_math_matmul times kt 1 and 4 through the same kernel. kt=32 is
-# perf-only, and only the shapes whose matrices fit in L1 are swept.
-KT_DIMS = [32]
+# Long K: test_perf_math_matmul times kt 1 and 4 (and 2 on Blackhole) through the same kernel. kt=32 is
+# perf-only, and only the shapes whose matrices fit in L1 are swept. kt 2 joins the Blackhole sweeps
+# only (the production census keys it); the Wormhole ids stay those of kt 32 alone.
+KT_DIMS = [2, 32] if perf_gate_applies() else [32]
 DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
 
 
@@ -126,25 +132,75 @@ def matmul_combos(
 MATMUL_AXIS_NAMES = ("formats", "dest_acc", "dest_sync", "ct_dim", "rt_dim", "kt_dim")
 
 
+def matmul_block_combos(formats, dest_acc):
+    """matmul_combos as (formats, dest_acc, dest_sync, (in0 dims, in1 dims)), the shape the Blackhole block sweeps name their ids by."""
+    return [
+        (
+            fmt,
+            acc,
+            sync,
+            (
+                [rt_dim * TILE_DIM, kt_dim * TILE_DIM],
+                [kt_dim * TILE_DIM, ct_dim * TILE_DIM],
+            ),
+        )
+        for fmt, acc, sync, ct_dim, rt_dim, kt_dim in matmul_combos(formats, dest_acc)
+    ]
+
+
+PERF_MATMUL_COMBOS = matmul_combos(
+    formats=input_output_formats(
+        [
+            DataFormat.Float16_b,
+            DataFormat.Float32,
+            DataFormat.Bfp8_b,
+        ]
+    ),
+    dest_acc=lambda formats: (
+        [DestAccumulation.Yes]
+        if is_dest_acc_needed(formats)
+        else [DestAccumulation.No, DestAccumulation.Yes]
+    ),
+)
+
+
+def _gate_key(p):
+    # one input format per variant: in0 and in1 are the same format, so the census keys with different operand formats (helpers/matmul_prod_census.py) never match
+    (formats, dest_acc, dest_sync, ct_dim, rt_dim, kt_dim), fid = p
+    return is_production_key(
+        fid,
+        dest_sync == DestSync.Half,
+        dest_acc == DestAccumulation.Yes,
+        formats.input_format,
+        formats.input_format,
+        formats.output_format,
+        rt_dim,
+        ct_dim,
+        kt_dim,
+    )
+
+
+def _gate_family(p):
+    (formats, dest_acc, dest_sync, *_dims), fid = p
+    return (fid, dest_sync, dest_acc, formats.input_format, formats.output_format)
+
+
+_PERF_GATE = perf_gate_selection(
+    [(c, f) for c in PERF_MATMUL_COMBOS for f in ALL_MATH_FIDELITIES],
+    _gate_key,
+    _gate_family,
+    lambda p: (repr(p[0]), p[1]),
+)
+
+
+def _matmul_gate_keep(params) -> bool:
+    combo = tuple(params[axis] for axis in MATMUL_AXIS_NAMES)
+    return (repr(combo), params["math_fidelity"]) in _PERF_GATE
+
+
 @pytest.mark.perf
 @parametrize(
-    **flat_axes(
-        MATMUL_AXIS_NAMES,
-        matmul_combos(
-            formats=input_output_formats(
-                [
-                    DataFormat.Float16_b,
-                    DataFormat.Float32,
-                    DataFormat.Bfp8_b,
-                ]
-            ),
-            dest_acc=lambda formats: (
-                [DestAccumulation.Yes]
-                if is_dest_acc_needed(formats)
-                else [DestAccumulation.No, DestAccumulation.Yes]
-            ),
-        ),
-    ),
+    **flat_axes(MATMUL_AXIS_NAMES, PERF_MATMUL_COMBOS),
     math_fidelity=ALL_MATH_FIDELITIES,
 )
 def test_perf_matmul(
@@ -228,8 +284,8 @@ PERF_MATMUL_CONFIG_AXES = tuple(
 )
 
 # Dest-fill RT x CT from dest capacity, dest occupancy blocks, and half-dest
-# mid-fill when they fit. KT 1 and 4 (long-K lives on perf_matmul).
-PERF_KT_DIMS = (1, 4)
+# mid-fill when they fit. KT 1 and 4, plus 2 on Blackhole (long-K lives on test_perf_matmul).
+PERF_KT_DIMS = (1, 2, 4) if perf_gate_applies() else (1, 4)
 THROTTLE_LEVELS = (0, 5)
 DEST_HANDOFF_NUM_BLOCKS = 4
 
@@ -262,7 +318,7 @@ def _fits_tiny_perf_tile_shape(cfg) -> bool:
 
 
 def generate_perf_matmul_combinations():
-    """Regular matmul: dest-filling RT x CT grids, dest occupancy blocks, and mid-fill when they fit dest, with KT in {1, 4}."""
+    """Regular matmul: dest-filling RT x CT grids, dest occupancy blocks, and mid-fill when they fit dest, with KT in {1, 4} (and 2 on Blackhole)."""
     combinations = []
     bfloat16_formats = {DataFormat.Float16_b, DataFormat.Float32}
 
@@ -372,19 +428,66 @@ ALL_TEST_PARAMS = list(
 )
 
 
-@pytest.mark.perf
-@parametrize(
-    **flat_axes(
-        (
-            "math_fidelity",
-            *PERF_MATMUL_CONFIG_AXES,
-            "throttle",
-            "num_blocks",
-            "row_mop",
-        ),
-        ALL_TEST_PARAMS,
-    )
+PERF_MATH_MATMUL_AXES = (
+    "math_fidelity",
+    *PERF_MATMUL_CONFIG_AXES,
+    "throttle",
+    "num_blocks",
+    "row_mop",
 )
+
+
+def _math_gate_key(row):
+    # one input format per variant: in0 and in1 are the same format, so the census keys with different operand formats (helpers/matmul_prod_census.py) never match;
+    # only blocks with a full 32 row in0 tile are matched, the tiny-in0 production blocks are covered by the one id kept per family
+    (in0_tile_r_dim, _), _ = row["input_tile_dimensions"]
+    return in0_tile_r_dim == TILE_DIM and is_production_key(
+        row["math_fidelity"],
+        row["dest_sync"] == DestSync.Half,
+        row["dest_acc"] == DestAccumulation.Yes,
+        row["formats"].input_format,
+        row["formats"].input_format,
+        row["formats"].output_format,
+        row["rt_dim"],
+        row["ct_dim"],
+        row["kt_dim"],
+    )
+
+
+def _math_gate_family(row):
+    return (
+        row["math_fidelity"],
+        row["dest_sync"],
+        row["dest_acc"],
+        row["formats"].input_format,
+        row["formats"].output_format,
+        row["input_tile_dimensions"],
+    )
+
+
+def _math_gate_ident(row):
+    return repr(tuple(row[axis] for axis in PERF_MATH_MATMUL_AXES))
+
+
+_MATH_PERF_GATE = perf_gate_selection(
+    (dict(zip(PERF_MATH_MATMUL_AXES, p)) for p in ALL_TEST_PARAMS),
+    _math_gate_key,
+    _math_gate_family,
+    _math_gate_ident,
+)
+
+
+def perf_gate_keep(params) -> bool:
+    """The perf CI runner's ids on Blackhole (helpers/matmul_prod_census.py); the module's two perf tests are told apart by the throttle axis."""
+    if not perf_gate_applies():
+        return True
+    if "throttle" in params:
+        return _math_gate_ident(params) in _MATH_PERF_GATE
+    return _matmul_gate_keep(params)
+
+
+@pytest.mark.perf
+@parametrize(**flat_axes(PERF_MATH_MATMUL_AXES, ALL_TEST_PARAMS))
 def test_perf_math_matmul(
     math_fidelity,
     formats,
@@ -406,8 +509,8 @@ def test_perf_math_matmul(
 
     Regular matmul uses dest-filling RT x CT grids sized to dest capacity, dest
     occupancy blocks (1×N through dest Half, 2×N, 4×1 / 4×2), and half-dest
-    mid-fill (2×2, 1×(cap/2), (cap/2)×1) when they fit, with KT in {1, 4} and
-    throttle 0 or 5. Tiny tiles cover ct=1, cap/2, and dest-fill ct. A
+    mid-fill (2×2, 1×(cap/2), (cap/2)×1) when they fit, with KT in {1, 4} (and 2 on
+    Blackhole) and throttle 0 or 5. Tiny tiles cover ct=1, cap/2, and dest-fill ct. A
     dest-handoff slice repeats dest_index=0 grids (NUM_BLOCKS=4, KT=1,
     throttle=0).
     """

@@ -1034,6 +1034,9 @@ def _thin_sweep(config, items):
     """Tests marked llk_sweep (study sweeps) run only with LLK_SWEEP_ALL=1, with LLK_SWEEP_STRIDE=n (one id in n, chosen by a hash of
     the node id), or when named: a test id on the command line or in --node-list, or a plain file argument for a module that sets
     pytestmark = pytest.mark.llk_sweep. The perf CI runner (--perf-splits) leaves them out, named or not.
+
+    On that runner a module's perf_gate_keep(params) -> bool also turns down the ids it returns False for, marked or not (the Blackhole
+    matmul perf sweeps, helpers/matmul_prod_census.py). LLK_SWEEP_ALL=1 keeps every id, the gate's included.
     """
     if os.environ.get("LLK_SWEEP_ALL") == "1":
         return
@@ -1066,7 +1069,14 @@ def _thin_sweep(config, items):
 
     kept, dropped = [], []
     for item in items:
-        if not thinned(item) or (
+        gate = getattr(item.module, "perf_gate_keep", None) if perf_run else None
+        if (
+            gate is not None
+            and hasattr(item, "callspec")
+            and not gate(item.callspec.params)
+        ):
+            dropped.append(item)
+        elif not thinned(item) or (
             stride and zlib.crc32(item.nodeid.encode()) % stride == 0
         ):
             kept.append(item)
