@@ -919,7 +919,7 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     // Exp headroom: lowering the fast exp's constant (LREG13) by 256 per octave scales P by exactly 2^-kExpOctaves
     // (cancelled at normalization) and moves its saturation from 0.72 to kExpOctaves ln 2 + 0.72 above the stored
     // max, past the rescale threshold.
-    PACK({
+    PACK_SYNC({
         constexpr uint32_t kExpOctaves = 28;
         constexpr float exp_c = 32500.818359375f - 256.0f * kExpOctaves;
         constexpr uint32_t exp_c_bits = __builtin_bit_cast(uint32_t, exp_c);

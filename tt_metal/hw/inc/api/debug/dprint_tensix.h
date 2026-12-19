@@ -388,7 +388,7 @@ inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
 template <bool print_by_face = false>
 void dprint_tensix_dest_reg(int tile_id = 0) {
     dbg_halt();
-    MATH({
+    MATH_SYNC({
         // Determine the format of the data in the destination register
         uint32_t data_format_reg_field_value = READ_HW_CFG_0_REG_FIELD(ALU_FORMAT_SPEC_REG2_Dstacc);
 

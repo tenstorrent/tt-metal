@@ -23,9 +23,9 @@ ALWI void mul_reuse_dest_init_fidelity(std::uint32_t icb, std::uint32_t call_lin
         "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call mul_init(icb0, icb1).");
     state_configure(icb, call_line);
 #ifndef ARCH_QUASAR
-    UNPACK(constexpr bool acc_to_dest = true);
+    UNPACK_SYNC(constexpr bool acc_to_dest = true);
 #else
-    UNPACK(constexpr bool acc_to_dest = false);
+    UNPACK_SYNC(constexpr bool acc_to_dest = false);
 #endif
     UNPACK((llk_unpack_A_init<BroadcastType::NONE, acc_to_dest, reuse_dest>(false, false, icb)));
     MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, math_fidelity, reuse_dest>(
@@ -37,9 +37,9 @@ template <EltwiseBinaryReuseDestType reuse_dest, MathFidelity math_fidelity, boo
 ALWI void mul_reuse_dest_tiles_fidelity(
     std::uint32_t in_cb_id, std::uint32_t in_tile_index, std::uint32_t dst_tile_index) {
 #ifndef ARCH_QUASAR
-    UNPACK(constexpr bool acc_to_dest = true);
+    UNPACK_SYNC(constexpr bool acc_to_dest = true);
 #else
-    UNPACK(constexpr bool acc_to_dest = false);
+    UNPACK_SYNC(constexpr bool acc_to_dest = false);
 #endif
     UNPACK((llk_unpack_A<BroadcastType::NONE, acc_to_dest, reuse_dest>(in_cb_id, in_tile_index)));
     MATH((llk_math_eltwise_binary<

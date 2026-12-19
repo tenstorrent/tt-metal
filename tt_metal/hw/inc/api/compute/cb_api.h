@@ -172,15 +172,15 @@ ALWI uint32_t get_tile_l1_byte_address(uint32_t operand_id, uint32_t tile_index)
 ALWI uint32_t get_tile_address(uint32_t cb_id, uint32_t tile_index) {
     uint32_t address = 0;
 
-    UNPACK({
+    UNPACK_SYNC({
         address = get_tile_l1_byte_address(get_operand_id(cb_id), tile_index);
 
         mailbox_write(ckernel::ThreadId::MathThreadId, address);
         mailbox_write(ckernel::ThreadId::PackThreadId, address);
     })
 
-    MATH(address = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
-    PACK(address = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    MATH_SYNC(address = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    PACK_SYNC(address = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
 
     return address;
 }
@@ -202,7 +202,7 @@ ALWI uint32_t get_tile_address(uint32_t cb_id, uint32_t tile_index) {
 ALWI uint32_t read_tile_value(uint32_t cb_id, uint32_t tile_index, uint32_t element_offset) {
     uint32_t value = 0;
 
-    UNPACK({
+    UNPACK_SYNC({
         uint32_t byte_address = get_tile_l1_byte_address(get_operand_id(cb_id), tile_index);
 
         value = reinterpret_cast<volatile uint32_t*>(byte_address)[element_offset];
@@ -211,8 +211,8 @@ ALWI uint32_t read_tile_value(uint32_t cb_id, uint32_t tile_index, uint32_t elem
         mailbox_write(ckernel::ThreadId::PackThreadId, value);
     })
 
-    MATH(value = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
-    PACK(value = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    MATH_SYNC(value = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    PACK_SYNC(value = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
 
     return value;
 }

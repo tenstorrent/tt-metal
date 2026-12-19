@@ -52,7 +52,7 @@ ALWI void triangle_solve_tile(
     static_assert(is_fp32_dest_acc_en, "triangle_solve_tile needs 32-bit destination accumulation (fp32_dest_acc_en)");
     // The MATH RISC reads a full 32x32 tile with L_FORMAT's element size straight from L1, so the CB's data
     // format must be L_FORMAT, its tiles 32x32, and the tile must lie within the CB.
-    UNPACK({
+    UNPACK_SYNC({
         const uint32_t operand_id = get_operand_id(cb_l);
         LLK_ASSERT(
             get_operand_src_format(operand_id) == static_cast<uint32_t>(L_FORMAT),

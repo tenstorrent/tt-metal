@@ -150,7 +150,7 @@ inline void DataflowBuffer::evil_set_read_ptr(uint32_t addr) {
 inline uint32_t DataflowBuffer::get_tile_address(uint32_t tile_index) {
     uint32_t address = 0;
 
-    UNPACK({
+    UNPACK_SYNC({
         uint32_t base_address = local_dfb_interface_.fifo_rd_ptr;
         uint32_t offset_address = local_dfb_interface_.fifo_page_size * tile_index;
         address = (base_address + offset_address) << 4;  // Convert to byte address
@@ -159,8 +159,8 @@ inline uint32_t DataflowBuffer::get_tile_address(uint32_t tile_index) {
         mailbox_write(ckernel::ThreadId::PackThreadId, address);
     })
 
-    MATH(address = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
-    PACK(address = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    MATH_SYNC(address = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    PACK_SYNC(address = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
 
     return address;
 }
@@ -174,7 +174,7 @@ T DataflowBuffer::read_tile_value(uint32_t tile_index, uint32_t element_offset) 
 
     T value = T{};
 
-    UNPACK({
+    UNPACK_SYNC({
         const uint32_t base_address = local_dfb_interface_.fifo_rd_ptr;
         const uint32_t offset_address = local_dfb_interface_.fifo_page_size * tile_index;
         const uint32_t byte_address = (base_address + offset_address) << 4;
@@ -185,8 +185,8 @@ T DataflowBuffer::read_tile_value(uint32_t tile_index, uint32_t element_offset) 
         mailbox_write(ckernel::ThreadId::PackThreadId, static_cast<uint32_t>(value));
     })
 
-    MATH(value = static_cast<T>(mailbox_read(ckernel::ThreadId::UnpackThreadId));)
-    PACK(value = static_cast<T>(mailbox_read(ckernel::ThreadId::UnpackThreadId));)
+    MATH_SYNC(value = static_cast<T>(mailbox_read(ckernel::ThreadId::UnpackThreadId));)
+    PACK_SYNC(value = static_cast<T>(mailbox_read(ckernel::ThreadId::UnpackThreadId));)
 
     return value;
 }

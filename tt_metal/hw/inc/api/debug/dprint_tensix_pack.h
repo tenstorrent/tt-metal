@@ -323,7 +323,7 @@ inline void dprint_tensix_pack_relu_config_disable_risc_bp_disable_bmp_clear_ncr
 }
 
 DEVICE_PRINT_FORCE_NOINLINE inline void dprint_tensix_pack_relu_config() {
-    MATH(ckernel::packer::relu_config_t config = ckernel::packer::read_relu_config();
+    MATH_SYNC(ckernel::packer::relu_config_t config = ckernel::packer::read_relu_config();
 
          DPRINT("ALU_ACC_CTRL_Zero_Flag_disabled_src: ");
          dprint_tensix_pack_relu_config_alu_acc_ctrl_zero_flag_disabled_src(config);
@@ -376,7 +376,7 @@ inline void dprint_tensix_pack_dest_rd_ctrl_pck_dest_rd_ctrl_reserved(const cker
 
 // Printing dest control bits
 DEVICE_PRINT_FORCE_NOINLINE inline void dprint_tensix_dest_rd_ctrl() {
-    PACK(ckernel::packer::dest_rd_ctrl_t dest = ckernel::packer::read_dest_rd_ctrl();
+    PACK_SYNC(ckernel::packer::dest_rd_ctrl_t dest = ckernel::packer::read_dest_rd_ctrl();
 
          DPRINT("PCK_DEST_RD_CTRL_Read_32b_data: ");
          dprint_tensix_pack_dest_rd_ctrl_pck_dest_rd_ctrl_read_32b_data(dest);
@@ -500,7 +500,7 @@ inline void dprint_tensix_pack_edge_offset_helper(const ckernel::packer::pck_edg
 // Choose what register you want printed with reg_id (1-4), 0 for all
 DEVICE_PRINT_FORCE_NOINLINE inline void dprint_tensix_pack_edge_offset(uint reg_id = 0) {
     std::array<ckernel::packer::pck_edge_offset_t, ckernel::packer::NUM_PACKERS> edge_vec;
-    PACK(
+    PACK_SYNC(
         edge_vec = ckernel::packer::read_pack_edge_offset();
         if (reg_id >= 1 && reg_id <= ckernel::packer::NUM_PACKERS) {
             if (ckernel::packer::NUM_PACKERS > 1) {
@@ -565,7 +565,7 @@ inline void dprint_tensix_pack_counters_helper(const ckernel::packer::pack_count
 // Choose what register you want printed with reg_id (1-4), 0 for all
 DEVICE_PRINT_FORCE_NOINLINE inline void dprint_tensix_pack_counters(uint reg_id = 0) {
     std::array<ckernel::packer::pack_counters_t, ckernel::packer::NUM_PACKERS> counters_vec;
-    PACK(
+    PACK_SYNC(
         counters_vec = ckernel::packer::read_pack_counters();
         if (reg_id >= 1 && reg_id <= ckernel::packer::NUM_PACKERS) {
             if (ckernel::packer::NUM_PACKERS > 1) {
@@ -594,7 +594,7 @@ DEVICE_PRINT_FORCE_NOINLINE inline void dprint_tensix_pack_counters(uint reg_id 
 // (bits 17-23, see cfg_defines.h); fields above src_if_sel are mislabeled for those banks.
 DEVICE_PRINT_FORCE_NOINLINE inline void dprint_tensix_pack_config(uint reg_id = 0) {
     std::array<ckernel::packer::pack_config_t, ckernel::packer::NUM_PACKERS> config_vec;
-    MATH(
+    MATH_SYNC(
         config_vec = ckernel::packer::read_pack_config(); if (reg_id >= 1 && reg_id <= ckernel::packer::NUM_PACKERS) {
             if (ckernel::packer::NUM_PACKERS > 1) {
                 DPRINT("REG_ID: {}\n", reg_id);
@@ -615,7 +615,7 @@ DEVICE_PRINT_FORCE_NOINLINE inline void dprint_tensix_pack_config(uint reg_id = 
 
 // Choose what register you want printed (1-2). 0 for all.
 DEVICE_PRINT_FORCE_NOINLINE inline void dprint_tensix_pack_strides(uint reg_id = 0) {
-    PACK(
+    PACK_SYNC(
         // Get pointer to registers for current state ID
         volatile uint tt_reg_ptr* cfg = get_cfg_pointer();
 

@@ -120,7 +120,7 @@ ALWI void rand_keyed_tile(uint32_t idst, uint32_t seed, uint32_t tile_index, uin
     rand_tile_init(detail::keyed_fallback_tile_seed(seed, tile_index));
     rand_tile(idst, from, scale);
 #else
-    MATH(uint32_t face_index = tile_index * 4);
+    MATH_SYNC(uint32_t face_index = tile_index * 4);
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,

@@ -31,7 +31,7 @@ template <
     ReciprocalApproxMode approximation = ReciprocalApproxMode::Default>
 ALWI void recip_tile_init() {
     [[maybe_unused]] constexpr bool is_fp32_dest_acc_en = dest_acc == ReciprocalDestAcc::FP32;
-    MATH(constexpr bool approximate = approximation == ReciprocalApproxMode::Default
+    MATH_SYNC(constexpr bool approximate = approximation == ReciprocalApproxMode::Default
                                           ? APPROX
                                           : approximation == ReciprocalApproxMode::Approximate;)
 #ifdef ARCH_WORMHOLE

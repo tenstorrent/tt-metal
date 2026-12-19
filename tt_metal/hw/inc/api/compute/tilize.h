@@ -389,8 +389,8 @@ ALWI void fast_tilize_block(
     uint32_t num_units = dest_size / unit_dim;
 
     while (packed_tiles < block) {
-        UNPACK(uint32_t read_tile_index = input_tile_index + packed_tiles);
-        PACK(uint32_t write_tile_index = output_tile_index + packed_tiles);
+        UNPACK_SYNC(uint32_t read_tile_index = input_tile_index + packed_tiles);
+        PACK_SYNC(uint32_t write_tile_index = output_tile_index + packed_tiles);
 
         MATH_SYNC((llk_math_wait_for_dest_available()));
         PACK_SYNC((llk_packer_wait_for_math_done()));

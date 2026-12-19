@@ -55,9 +55,9 @@ template <EltwiseBinaryType eltwise_binary_type, EltwiseBinaryReuseDestType reus
 ALWI void binary_reuse_dest_init(std::uint32_t icb0, std::uint32_t call_line) {
     state_configure(icb0, call_line);
 #ifndef ARCH_QUASAR
-    UNPACK(constexpr bool acc_to_dest = true);
+    UNPACK_SYNC(constexpr bool acc_to_dest = true);
 #else
-    UNPACK(constexpr bool acc_to_dest = false);
+    UNPACK_SYNC(constexpr bool acc_to_dest = false);
 #endif
     UNPACK((llk_unpack_A_init<BroadcastType::NONE, acc_to_dest, reuse_dest>(false, false, icb0)));
     MATH((llk_math_eltwise_binary_init<eltwise_binary_type, BroadcastType::NONE, MATH_FIDELITY, reuse_dest>(
@@ -429,13 +429,13 @@ template <
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void binary_reuse_dest_tiles(std::uint32_t in_cb_id, std::uint32_t in_tile_index, std::uint32_t dst_tile_index) {
 #ifndef ARCH_QUASAR
-    UNPACK(constexpr bool acc_to_dest = true);
+    UNPACK_SYNC(constexpr bool acc_to_dest = true);
 #else
-    UNPACK(constexpr bool acc_to_dest = false);
+    UNPACK_SYNC(constexpr bool acc_to_dest = false);
 #endif
     UNPACK((llk_unpack_A<BroadcastType::NONE, acc_to_dest, reuse_dest>(in_cb_id, in_tile_index)));
     // Fidelity applies to ELWMUL only, as in add_tiles/sub_tiles.
-    MATH(
+    MATH_SYNC(
         constexpr MathFidelity math_fidelity =
             (eltwise_binary_type == EltwiseBinaryType::ELWMUL) ? MATH_FIDELITY : MathFidelity::LoFi);
     MATH((llk_math_eltwise_binary<

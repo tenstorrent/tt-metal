@@ -1135,8 +1135,8 @@ void kernel_main() {
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, count_value);
             ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, count_value);
         }));
-        MATH(count_value = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
-        PACK(count_value = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+        MATH_SYNC(count_value = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+        PACK_SYNC(count_value = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
         // count is in TOKEN rows; convert to tile rows (ceil), then let the runtime
         // picker size THIS expert's chunks. The picker derives chunk_M_tiles (hence
         // per_core_M and the chunk count) from this expert's own count, so no
