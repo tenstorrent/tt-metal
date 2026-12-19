@@ -3163,3 +3163,11 @@ prior 32 tokens only. This diagnostic cannot prove how the
 trajectory would have started with a different precision.
 Estimate .06 h host engineering and .18 h CPU. Initial tool
 .009 h. No change to the serving test or to its comparisons.
+
+1797653528 row 4 includes generated imports with increasingly
+long names. It matches FP32 top-1 on 1919/1920 outputs,
+including all 1738 after repeated 32-token histories. The
+one disagreement has FP32 logit gap .142220. Add bounded
+rescore and first disagreement positions to reference/forced.py
+and check the start of the loop separately. Estimate .025 h,
+actual .014 h host changes. First full CPU trajectory .026 h.

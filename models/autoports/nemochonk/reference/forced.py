@@ -42,8 +42,8 @@ def diagnose(checkpoint, prompt, tokens):
             raise FloatingPointError("nonfinite logits")
         best, picked = logits.max(dim=-1)
         gap = best - logits.gather(1, targets[:, None]).flatten()
-        scores.append(torch.stack([(picked == targets).float(), gap]))
-    same, gaps = torch.cat(scores, dim=1)
+        scores.append(torch.stack([(picked == targets).float(), gap, picked.float()]))
+    same, gaps, choices = torch.cat(scores, dim=1)
     repeat = repeated(tokens)
     stop = tokens.index(2) + 1 if 2 in tokens else len(tokens)
     response = torch.arange(len(tokens)) < stop
@@ -60,6 +60,10 @@ def diagnose(checkpoint, prompt, tokens):
                 top1=int(same[mask].sum()),
                 mean_gap=gaps[mask].mean().item(),
                 max_gap=gaps[mask].max().item(),
+                first_differences=[
+                    dict(index=j, served=tokens[j], fp32=int(choices[j]), gap=gaps[j].item())
+                    for j in torch.where(mask & (same == 0))[0][:12].tolist()
+                ],
             )
     return rows
 
@@ -68,7 +72,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("job", type=Path)
     parser.add_argument("--rows", type=int, nargs="+", required=True)
+    parser.add_argument("--limit", type=int, help="Score only this many continuation tokens")
     args = parser.parse_args()
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive")
     torch.set_num_interop_threads(1)
     model = Checkpoint(snapshot_path())
     data = json.loads((args.job / "long.json").read_text())
@@ -80,5 +87,5 @@ if __name__ == "__main__":
         assert hashlib.sha256(json.dumps(prompt, separators=(",", ":")).encode()).hexdigest() == row["prompt_sha256"]
         t = time.monotonic()
         print("scoring", i, len(prompt), len(row["tokens"]), flush=True)
-        result = diagnose(model, prompt, row["tokens"])
+        result = diagnose(model, prompt, row["tokens"][: args.limit])
         print(json.dumps(dict(row=i, seconds=time.monotonic() - t, **result)), flush=True)
