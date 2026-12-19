@@ -374,6 +374,26 @@ last replay's device span was 413.0 us against ~447-470 us for the checked run a
 prints the last replay's experts (BRISC value record), span and floor (like for like); the in-step numbers above take
 experts and span from the same replay and are all above DRAM.
 
+### B=16 head and tail by part (moe_epb16 in-step trace, EPB=4, ring 3; medians, us)
+
+Off the DRAM path the program spends ~65 us before the experts start and ~61 us after the last expert read; the DRAM
+work there is only the 8.77 MB of streamed weights (17 us at 512 GB/s), already issued in the head. Floors are
+estimates (latency or compute of the part alone).
+
+| part | milestone span | us | floor (est.) | owner / what could change |
+|---|---|---|---|---|
+| hub head: previous partial in, read + norm, relay u | 0 -> u relayed | 23.5 | ~6 (B=1 value) | framework (hub_red2) |
+| u to streamers, J_gate, logits to routers | -> logits | 14.2 | ~3 (0.42 MB gate, 16-row GEMV) | framework (J_gate) / layout |
+| router sigmoid + bias | -> sigmoid | 3.6 | ~1 | MoE |
+| local top-10 of 128 keys | -> local top-k | 5.2 | ~4.3 (L1-load-bound scan) | MoE |
+| candidate all-gather (fabric, 4 chips) | -> all cands | 10.1 | ~3-4 (3 hops) | MoE |
+| merge, route to the lead combine core, relay, union | -> experts go | 8.1 | ~3 | MoE |
+| compute drain after the last read | reads done -> partials sent | 9.1 | ~3-6 (ring of 3) | MoE (compute-bound) |
+| combine (12 cores x 32 partials x 4 tiles) | -> combined | 15.6 | ~3 | MoE: 4.8 at EPB=2 (24 cores x 16 x 2) |
+| acc reduce-scatter | -> acc RS | 6.7 | ~3 | MoE |
+| stats, stats all-gather, rs + norm | -> rn | 14.9 | ~5 | MoE |
+| rn relay, W2s / W_up, z, CCL | -> end | 15-20 | ~6 | framework (W2s could run during the experts) |
+
 Whole step (moe_stepab, test_decode_step at b404fa1, both flags vs off): B=1 5.469 -> 5.309 ms/step (-0.16 ms, about
 28 x 5.7 us); B=16 20.92 -> 20.94 ms/step, so the standalone -12.7 us/program gives nothing in the step. KL and top-1
 were identical on every row (B=1 KL max 2.18e-3; B=16 KL mean 1.09e-3, max 9.28e-3, top-1 248/256).
