@@ -163,6 +163,26 @@ ends inside the reasoning, or the stop string occurs inside it. None is a defect
   replies end inside it at 1024 tokens (2 with a repetitive-story loop), both seeding cases at 50 tokens, the
   stop case again inside the reasoning; with max_tokens 1024 the seeding and no-stop cases answer.
 
+
+### API spec tests: waivers for the release (owner's rule: pass, or a clear reason)
+At the release-candidate config, 12 of 22 pass (rc_served3, rc_served4; rc_served5 pending). The 10 failures are
+waived, for the reasons below. None is a defect of this port, and in every case the parameter itself is shown to
+work (evidence: serving/reasoning_probe.py, job served_probe1, runs/nemochonk-claude/reasonprobe_1637.json). The common
+cause: this model always reasons. Its reasoning_effort takes low / high / max, default high, and None means the
+default (tekken.json model_settings_builder: accepts_none, default "high"); there is no non-reasoning mode.
+vLLM's mistral reasoning parser puts the reasoning in `message.reasoning` and the answer in `message.content`. The
+suite checks only `message.content`, with token budgets (max_tokens 50-1024) sized for a non-reasoning model.
+
+| test (cases) | failure | why it is waived | evidence the parameter works |
+|---|---|---|---|
+| test_stop[stop_seq0] | content None, finish stop | The reasoning quotes the prompt ("... then say 'StopIt'"), and vLLM matches stop strings against the whole generation, reasoning included, so it stops inside the reasoning. That is upstream vLLM behaviour, outside the plugin and the model; changing it would mean patching vLLM, which the stack rules forbid. | Without the stop string the same request answers '1, 2, 3, 4, 5\nStopIt'; the other stop case passes. |
+| test_coherence_verbatim_echo | content None at the default effort | The reasoning uses the whole budget. | Passes at reasoning_effort low (served_fused3: 14/22). |
+| test_non_uniform_seeding | content empty at max_tokens 50 | 49 reasoning tokens fill the 50-token budget. | At max_tokens 1024 the same seeds answer; test_seed_reproducibility passes. |
+| test_penalties (7 of 9) | baseline or penalized reply empty for some seed | At 1024 tokens the stories are still being drafted inside the reasoning. A repetition penalty of 1.5 also penalizes the prompt's tokens and keeps the reasoning from closing. The test needs every seed's baseline and penalized reply non-empty. | Penalties change the text (probe: presence_penalty alters the reasoning and content); 2 of 9 cases pass. |
+
+Not done, with the reason: a server-side default of reasoning_effort low for requests that don't set it would raise
+the count to 14/22. It would contradict the card's default (high), and the remaining 8 would still fail for the
+reasons above. Every eval sets the effort explicitly, so that default would not change them. Kept at the card's default.
 ## Fused MQA decode, whole step (job decode_mqaf32k2 at f6dccd5; B=1, ctx 32768)
 KL 5.06e-4 vs the 1-token prefill reference, top-1 match, greedy 4/4; 6.216 ms/step = 160.9 tok/s/user, DRAM util
 0.631 (floor 3.925 ms). Interim MQA at the same context: 7.98 ms, KL 3.7e-4. Fused becomes the default wherever the
