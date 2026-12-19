@@ -7283,6 +7283,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         // The noop compute does not bind the partials DFB, and unpack_modes may only name bound DFBs.
         m2::ComputeHardwareConfig noop_compute_hw_config = compute_hw_config;
         noop_compute_hw_config.unpack_modes.erase(RO_INTERM0_DFB);
+        // It does consume in1 (and bias), so with a 32-bit Dest each needs the explicit mode the real compute
+        // kernel states for it.
+        for (const auto& binding : noop_compute_dfb) {
+            noop_compute_hw_config.unpack_modes.emplace(binding.dfb_spec_name, m2::UnpackMode::UnpackToSrc);
+        }
         kernels.push_back(m2::KernelSpec{
             .unique_id = RO_NOOP_COMPUTE_KERNEL,
             .source = std::filesystem::path(NOOP_COMPUTE_KERNEL_PATH),
