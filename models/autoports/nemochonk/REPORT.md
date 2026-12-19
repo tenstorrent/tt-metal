@@ -1,4 +1,4 @@
-Current item: Select combined 149 KiB profiles and audit long-context stage costs | Started 2026-12-19T01:09:13Z | Next: Pick T128 channel, B16 TP and T4096 projection transfers | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
+Current item: Compare T128 production response channels and bound long decode prefetch | Started 2026-12-19T01:10:43Z | Next: Check B16 split exchange, six-worker interference and direct T4096 transfers | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2251,3 +2251,16 @@ is 16. CPU configuration and checks .015 h planned.
 1684/1043 µs on L5/27 vs full64-one 1692/1069, inherited lag
 1801/1142. Inspect integrated channels and retest the leading
 explicit assignment if it wins on production residuals.
+
+01:10 UTC. At 12 paired layers in 1797642552 full64_one saves
+146 µs per layer and lag_gate64_late2 saves 117. Compare
+full64_late2 and gate64_late2 in place. Expect 8–26 µs more,
+.015 h CPU, .04 h board. B1 long DSA timing 1797627213 pull:
+latest projection 46.91, score scan 153.12 (131.07 floor),
+local select 29.32, TP 18.03, merge 18.40, QK 31.43,
+probabilities 5.64, PV and output 3 µs. At 1M use the TP rank's
+own page range to fetch history before projection ends. 8/16
+pages per worker move 4.19/8.39 MB from the scan (8.19/16.38 µs
+at peak per chip). Expect 5–12 µs/layer if table fanout and
+bandwidth allow. Estimate .12 h CPU + .06 h board. Preserve the
+current page until all ranks have published. No arithmetic change.

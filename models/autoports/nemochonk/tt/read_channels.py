@@ -78,6 +78,8 @@ def short_schedules():
         "lag_gate64_one": dict(gate, channel="one"),
         "lag_gate64_late2": dict(gate, channel="late2"),
         "gate64_one": dict(gate, channel="one", pack=True),
+        "gate64_late2": dict(gate, channel="late2", pack=True),
+        "full64_late2": dict(gate, channel="late2", pack=True, plane_issue=2, parallel_input=True),
         "full64_one": dict(gate, channel="one", pack=True, plane_issue=2, parallel_input=True),
     }
 

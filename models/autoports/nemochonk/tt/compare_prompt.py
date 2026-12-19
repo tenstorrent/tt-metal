@@ -90,7 +90,11 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
         from .read_channels import short_schedules
 
         assert not (pipeline or channels or Prompt.short_reads or Prompt.short_fourth)
-        p.expert_schedules = {k: dict(short_reads=v) for k, v in short_schedules().items()}
+        variants = short_schedules()
+        if short == "channels":
+            keys = ("lag", "lag_gate64_late2", "gate64_one", "gate64_late2", "full64_one", "full64_late2")
+            variants = {k: variants[k] for k in keys}
+        p.expert_schedules = {k: dict(short_reads=v) for k, v in variants.items()}
     if pipeline:
         from .read_channels import pipeline_schedules
 

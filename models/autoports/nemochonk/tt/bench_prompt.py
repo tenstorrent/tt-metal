@@ -346,7 +346,13 @@ def main():
         const="base",
         help="Compare T4096 shared W1-W2 handoff and PACK or expansion transfers",
     )
-    p.add_argument("--compare-short", action="store_true", help="Compare T128 planner, W1 lag and PACK")
+    p.add_argument(
+        "--compare-short",
+        nargs="?",
+        const="all",
+        choices=("all", "channels"),
+        help="Compare T128 planner, W1 lag, PACK and response channels",
+    )
     p.add_argument("--compare-channels", action="store_true", help="Include targeted response channels on T4096")
     p.add_argument("--compare-experts", action="store_true", help="Compare exact T4096 split expert programs in place")
     p.add_argument("--suffix", type=int, nargs="+", default=[])
