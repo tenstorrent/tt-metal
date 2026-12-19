@@ -11,9 +11,20 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 - Codex 0.179.0 gpt-6.3-astra, bringup plugin 0.2.0. See the spec for stack sources and bases. Checkout after preparation 2973d14fe89e41806072a554b0c42d2a721720f7 and vLLM TT plugin 0.1.0 at 4349966094f9327d60762a6810b9216bb406ef3d. vLLM 0.32.0+empty installed by uv. Neither the installed version file nor distribution metadata gives the source commit. The SHA-256 of the installed RECORD manifest is 8adf642c1cd6bb19ec455baf71313cc6e01f91192f985e97d13dadfde3a8e438. TTNN 0.75.0rc10.dev4821+g047ade5eb65, torch 2.11.0+cpu, Transformers 5.16.1.
 - No changes outside this model directory.
 
-## Measured checkpoints
+## Results for the serving configuration
 
-**Development in progress.** The production selection and experiment results are separate below. All measurements are on TP4. The target was first reached on a real 32,768-token history at 20:33 UTC. Long evaluations are eligible on the release candidate.
+The deployed revision is **3d05333c791**. The default settings are in [configuration.py](tt/configuration.py) and [the launcher](serving/launch.py). The clock rate used for the FPU calculations is 1,350 MHz. The useful DRAM floor charges the distinct weight and KV bytes required per chip at 512 GB/s. The [initial 50.30% result](DEVELOPMENT.md#real-32k-target-reached) opened the long-evaluation window at 20:33 UTC on 18 December. The selected build spends additional time correcting numerical error. The 50% goal remains open on the selected build.
+
+| Outcome | Measurement | Evidence and limits |
+|---|---|---|
+| Decode | B1/B16 at 32,768 cached tokens took 16.1072/94.0246 ms. Floors 5.9058/28.0749 ms, **36.67/29.86%**. At 4,096 the times were 14.1314/65.5314 ms. | [Integrated program timing](#combined-schedule-with-twelve-ordered-visits-at-8c6959f23ad) before promotion. The chosen per-visit schedules match the tested ones for every decode bucket. The largest B1 excess is 4.418 ms in attention and its projection. |
+| Prefill | At 128, 4,096 and 32,768 tokens, .1692/2.4133/20.9320 s and 1.16/2.78/2.94% useful FPU. | Experts consumed 9.518 s at 32K with a .336 s FPU floor and .604 s DRAM floor. The adapter measured 21.026 s cold at 32K. |
+| HTTP | The worker started after 200.41 s of engine initialization including 199.04 s of compilation. The scheduler admitted a 16-request decode batch. | The [API suite](#api-parameter-checks) runs first, followed by cold speed and concurrent controls. |
+| FP32 | Short, 32K and 131K reasoning top-1 was 100/97.25/98.39% over 436 matched targets. Mean KL .000353/.002988/.002244 and p95 .000350/.010572/.009349. | [Adapter and bucket results](#adapter-accuracy-at-3d05333c791). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All six resumed sessions were exact. |
+| Evaluations | Short SWE and the Terminal subset are scheduled on this server. The earlier smoke result is separated below. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
+
+<details>
+<summary>Earlier speed and accuracy configurations</summary>
 
 | Outcome | Observation | Scope |
 |---|---|---|
@@ -23,7 +34,7 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 | FP32 | Matched 436 positions at short and 32K prefix lengths gave mean KL 0.00569/0.01855, p95 0.01852/0.06314 and top-1 97.48/96.10%. Long KL remains outside the short-context bound. | Adapter, initial serving selection. [Historical substitution](DEVELOPMENT.md#prefix-history-intervention-results) and [FP32 order control](DEVELOPMENT.md#how-much-the-fp32-order-changes-results) measure possible causes. Neither changes the acceptance criteria. |
 | Evaluations | [SWE smoke](DEVELOPMENT.md#served-swe-bench-verified-checkpoint-at-4b7a2a12817) 2/2 raw and audited, Wilson 95% interval 34.24–100%, card 79.2%. 1465 s total. | GPQA anonymous dataset access denied (401), no retry. Terminal-Bench subset and SWE-100 pending. The two SWE tasks cannot establish parity. |
 
-All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
+</details>
 
 ## Program boundaries
 
@@ -94,35 +105,35 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 483 completed jobs through 2026-12-19 06:13:38 UTC. Total 13.6555 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 487 completed jobs through 2026-12-19 06:36:21 UTC. Total 14.0065 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 06:16:51 UTC
+## Run cost at 2026-12-19 06:41:25 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,261.1049 API-equivalent · 2,385,155,280 tokens
+$1,266.1736 API-equivalent · 2,394,807,598 tokens
 
-14.9056 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+15.3151 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2374490482 | 2356561353 | 0 | 4344625 | 2378835107 | 1259.8426 | 72.3972 |
+| gpt-6.3-astra | 2384123672 | 2366135301 | 0 | 4363753 | 2388487425 | 1264.9112 | 73.2924 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 2380774348 | 2362702646 | 0 | 4380932 | 2385155280 | 1261.1049 | 14.9056 |
+| Total (elapsed) | 2390407538 | 2372276594 | 0 | 4400060 | 2394807598 | 1266.1736 | 15.3151 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 981652072 | 974284360 | 0 | 1676769 | 983328841 | 515.7262 | 14.9056 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 497304122 | 493461297 | 0 | 923962 | 498228084 | 265.0856 | 14.8780 |
+| main | 990405199 | 982979098 | 0 | 1695253 | 992100452 | 520.4106 | 15.3151 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 498184185 | 494340507 | 0 | 924606 | 499108791 | 265.4699 | 15.0520 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
 | 01a289ca-11b7-7012-896e-48a6b72368d1 | 525330517 | 521429232 | 0 | 1008663 | 526339180 | 280.1285 | 14.4401 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 14.7301 |
-| Total (elapsed) | 2380774348 | 2362702646 | 0 | 4380932 | 2385155280 | 1261.1049 | 14.9056 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 15.0418 |
+| Total (elapsed) | 2390407538 | 2372276594 | 0 | 4400060 | 2394807598 | 1266.1736 | 15.3151 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -518,8 +529,15 @@ $1,261.1049 API-equivalent · 2,385,155,280 tokens
 | compare both per-visit audits with and without the wide tuning | 1919219 | 1913734 | 0 | 2639 | 1921858 | 0.9149 | 0.0224 |
 | test the error jump at visit 36 by restoring late expert and projection precision | 1109985 | 1087554 | 0 | 1134 | 1111119 | 0.6598 | 0.0438 |
 | verify candidate configuration and early routed errors against the two FP32 histories | 398383 | 387345 | 0 | 1648 | 400031 | 0.3092 | 0.0190 |
-| time the twelve-ordered combined schedule at every real 32K history bucket | 1206913 | 1192248 | 0 | 3086 | 1209999 | 0.7177 | 0.0490 |
-| Total (elapsed) | 2380774348 | 2362702646 | 0 | 4380932 | 2385155280 | 1261.1049 | 14.9056 |
+| time the twelve-ordered combined schedule at every real 32K history bucket | 1573955 | 1556124 | 0 | 3789 | 1577744 | 0.9167 | 0.0685 |
+| check the 32K continuation, page replay and stage times for the combined schedule | 276457 | 274369 | 0 | 744 | 277201 | 0.1562 | 0.0081 |
+| compare every visit and independent fork against the untuned candidate | 541729 | 535081 | 0 | 1567 | 543296 | 0.3299 | 0.0368 |
+| evaluate restored late expert and projection precision at fixed KV storage | 582518 | 578592 | 0 | 1484 | 584002 | 0.3222 | 0.0573 |
+| run FP32 and cache checks through the deployed adapter | 2701191 | 2685899 | 0 | 3575 | 2704766 | 1.3397 | 0.0349 |
+| audit FP32 logit margins and disagreement changes as the six adapter fixtures run | 2270460 | 2256967 | 0 | 5445 | 2275905 | 1.2285 | 0.1021 |
+| validate the 131072-token reasoning continuation and generator controls | 1547397 | 1539628 | 0 | 3152 | 1550549 | 0.8041 | 0.0678 |
+| check the deployed server with all 22 TTI parameter cases | 1346396 | 1339536 | 0 | 2458 | 1348854 | 0.6890 | 0.0831 |
+| Total (elapsed) | 2390407538 | 2372276594 | 0 | 4400060 | 2394807598 | 1266.1736 | 15.3151 |
 
 <!-- /measured-costs -->
 
