@@ -7,9 +7,15 @@
   letter with probability --gpqa-accuracy (it finds the gold option text in the dataset csv).
 - Chat requests with tools (mini-SWE-agent): with --swe-gold, plays a scripted agent that applies the dataset's gold
   patch, writes patch.txt and submits it (so grading can be proven); otherwise submits an empty patch.
+- Harbor Terminal-Bench tasks (--tb-dir <dataset dir>, Vibe or any agent with a bash tool): a chat whose first user
+  message contains a task's instruction plays a scripted agent: `ls /app`, then with --tb-gold it unpacks the task's
+  solution/ into /solution and runs solve.sh (reward 1 proves grading), then submits (mini-swe-agent's
+  COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT if the prompt names it, else a reply without tool calls). --tb-probe-timeout adds a
+  45 s command first (mini's 30 s per-command timeout must cut it).
+- --host 172.17.0.1 makes it reachable from task containers (docker bridge).
 - Supports stream and non-stream, usage, finish_reason; --truncate-every N makes every Nth reply finish "length".
 """
-import argparse, asyncio, base64, csv, json, random, re, sys, time, uuid
+import argparse, asyncio, base64, csv, io, json, random, re, sys, tarfile, time, uuid
 from pathlib import Path
 from aiohttp import web
 
@@ -63,6 +69,46 @@ def swe_turn(messages):
     return "Applying the fix.", script[min(n - 1, 3)]
 
 
+TB = {}
+
+
+def load_tb(d):
+    for t in sorted(Path(d).iterdir()):
+        if (t / "instruction.md").is_file():
+            body = re.sub(r"<!--.*?-->", "", (t / "instruction.md").read_text(), flags=re.S).strip()
+            TB[t.name] = (body[:200], t)
+
+
+def tb_turn(messages):
+    """(thought, command or None) for a Terminal-Bench task, or None if the chat is not one."""
+    users = [chat_text(m["content"]) for m in messages if m["role"] == "user"]
+    task = users[0] if users else ""
+    hit = next((t for name, (snip, t) in TB.items() if snip and snip in task), None)
+    if hit is None:
+        return None
+    n = sum(m["role"] == "tool" for m in messages)
+    if n == 0:
+        return f"Task {hit.name}: looking around first.", "ls -la /app | head -30"
+    if ARGS.tb_probe_timeout:   # one command longer than mini's 30 s limit: expect a timeout observation
+        if n == 1:
+            return "Probing the command timeout.", "sleep 45; echo SHOULD_NOT_PRINT"
+        n -= 1
+    if n == 1 and ARGS.tb_gold:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            tf.add(hit / "solution", arcname=".")
+        b64 = base64.b64encode(buf.getvalue()).decode()
+        return "Applying the reference solution.", (f"mkdir -p /solution && echo {b64} | base64 -d | tar xz -C /solution && "
+                                                    "bash /solution/solve.sh > /tmp/solve.log 2>&1; echo EXIT=$?; tail -5 /tmp/solve.log")
+    submit = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" in "".join(chat_text(m["content"]) for m in messages[:2])
+    return "Done: the task is complete.", ("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" if submit else None)
+
+
+def bash_tool_name(tools):
+    names = [t.get("function", {}).get("name", "") for t in tools]
+    return next((n for n in names if n == "bash"), next((n for n in names if "bash" in n), "bash"))
+
+
 async def models(request):
     return web.json_response({"object": "list", "data": [{"id": ARGS.model, "object": "model", "max_model_len": 1048576}]})
 
@@ -75,11 +121,12 @@ async def chat(request):
     tools = body.get("tools")
     tool_calls = None
     if tools:
-        thought, cmd = swe_turn(msgs)
+        thought, cmd = tb_turn(msgs) or swe_turn(msgs)
         reasoning = f"(stub reasoning) {thought}"
         content = thought
-        tool_calls = [{"index": 0, "id": "call_" + uuid.uuid4().hex[:8], "type": "function",
-                       "function": {"name": "bash", "arguments": json.dumps({"command": cmd})}}]
+        if cmd is not None:
+            tool_calls = [{"index": 0, "id": "call_" + uuid.uuid4().hex[:8], "type": "function",
+                           "function": {"name": bash_tool_name(tools), "arguments": json.dumps({"command": cmd})}}]
     else:
         prompt = chat_text(msgs[-1]["content"])
         letter = gpqa_answer(prompt, ARGS.gpqa_accuracy)
@@ -124,8 +171,14 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, default=8099); p.add_argument("--model", default="stub-model")
     p.add_argument("--gpqa-accuracy", type=float, default=0.7); p.add_argument("--swe-gold", action="store_true")
+    p.add_argument("--tb-dir", action="append", help="Harbor dataset dir (task dirs with instruction.md, solution/); repeatable")
+    p.add_argument("--tb-gold", action="store_true"); p.add_argument("--tb-probe-timeout", action="store_true")
+    p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--truncate-every", type=int, default=0); p.add_argument("--latency", type=float, default=0.2)
     ARGS = p.parse_args()
+    if ARGS.tb_dir:
+        for d in ARGS.tb_dir:
+            load_tb(d)
     app = web.Application(client_max_size=1 << 30)
     app.add_routes([web.get("/v1/models", models), web.post("/v1/chat/completions", chat)])
-    web.run_app(app, host="127.0.0.1", port=ARGS.port, print=lambda *a: None)
+    web.run_app(app, host=ARGS.host, port=ARGS.port, print=lambda *a: None)

@@ -3,6 +3,7 @@
 every request body and the full response (SSE text for streams, with timings) to a jsonl file. Point agents at the
 proxy when the server has no response log of its own (mini-SWE-agent drops capped replies).
 
+  --host 127.0.0.1,172.17.0.1 also listens on the docker bridge so task containers (Harbor agents) can reach it.
   logproxy.py --upstream http://127.0.0.1:8000 --port 8001 --log /home/ttuser/bringup-nemochonk-claude/evaldata/runs/X/replies_proxy.jsonl
 """
 import argparse, json, time
@@ -42,7 +43,8 @@ async def on_start(app):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(); p.add_argument("--upstream", required=True); p.add_argument("--port", type=int, default=8001)
-    p.add_argument("--log", required=True); ARGS = p.parse_args()
+    p.add_argument("--log", required=True); p.add_argument("--host", default="127.0.0.1", help="comma-separated addresses")
+    ARGS = p.parse_args()
     app = web.Application(client_max_size=1 << 30); app.on_startup.append(on_start)
     app.router.add_route("*", "/{tail:.*}", handle)
-    web.run_app(app, host="127.0.0.1", port=ARGS.port, print=None)
+    web.run_app(app, host=ARGS.host.split(","), port=ARGS.port, print=None)

@@ -1,104 +1,117 @@
-# Agentic evals from the card: Terminal-Bench 4.1 and SWE-Atlas-QnA-AA (scoped, not run)
+# Agentic and other card evals: what runs here, how, and against which card number
 
-Card numbers (AA Coding Agent Index v2.1, reasoning effort max, **Mistral Vibe** harness): Terminal-Bench 4.1 **25.8**,
-SWE-Atlas-QnA-AA **48.4** (Intelligence Index v5.0.2 lists Terminal-Bench 4.1 at 32.8, a different harness, harness not
-named). Compare ours against 25.8 / 48.4 with Vibe. Nothing here was run against a model; Harbor 0.29.0 is installed in
-`/home/ttuser/bringup-nemochonk-claude/evalenv-harbor` (separate venv; `bin/harbor`), the tasks/dataset checkout for QnA is in
-`/home/ttuser/bringup-nemochonk-claude/evaldata/agentic/swe-atlas`.
+Updated 2026-12-19. Card numbers (model card README at revision 734979ee…, AA = Artificial Analysis):
+- AA Coding Agent Index v2.1 (Mistral Vibe harness, effort max): Terminal-Bench 4.1 **25.8**, SWE-Atlas-QnA-AA **48.4**.
+- AA Intelligence Index v5.0.2 (effort max): Terminal-Bench 4.1 **32.8**, Terminal-Bench-Science 0.1 **18.1**, HLE-Diamond
+  **24.6**, AA-Omniscience v1.1 accuracy **19.7** / non-hallucination **82.4**, CritPt v2 Hard **40.0**.
 
-## Shared setup (both evals)
-- Harness: Mistral Vibe, run by Harbor's built-in `vibe` agent (`harbor/agents/installed/vibe.py`; it installs
-  `uv tool install --python 3.12 mistral-vibe` inside each task container, so containers need internet to astral.sh /
-  PyPI at setup). Programmatic mode (`vibe --prompt ... --auto-approve`), generic OpenAI-compatible backend
-  (`api_style = "openai"`), tool calls through chat-completions `tools`, so our server needs `--enable-auto-tool-choice`
-  and the Mistral tool-call parser, usage reported in streamed replies (`stream_options.include_usage`).
-- Endpoint reachability from containers: bind the vLLM server (or the logproxy.py in front of it) on 0.0.0.0 and use the host's
-  docker-bridge address, `http://172.17.0.1:<port>/v1` (check `ip addr show docker0`); `localhost` inside a task container is the
-  container.
-- Vibe flags/knobs the harness exposes: `--ak thinking=max` (= reasoning effort max, as the AA runs), `--ak temperature=1.0`
-  (Harbor's default is 0.2; the card recommends 1.0), `--ak backend=generic`, `--ak max_turns=N`, `--ak max_tokens=N`,
-  `--ae VIBE_API_BASE=...`, `--ae OPENAI_API_KEY=EMPTY`. **Known differences from AA/the card's sampling:** Vibe's config has
-  no top_p/min_p knob that Harbor writes, so min_p 0.005 and top_p 1.0 are not applied unless the server's default
-  sampling params (vLLM `--generation-config` from the model dir, or a patched default) carry them: set the server-side
-  defaults temperature=1.0, top_p=1.0, min_p=0.005 so every client gets the card's sampling. Record this.
-- Reply log: put `logproxy.py` between Vibe and the server (or use the server's own response log) so every reply is kept.
-- Concurrency is bounded by the KV pool (batch up to 16 users on the device) and docker networks (~31 bridge networks by default:
-  keep `-n` <= 16, or enlarge `default-address-pools`, which touches the shared daemon: do not).
-- Scoring is pass@1 averaged over repeats (AA: 3 repeats per task for Terminal-Bench). Report the number of tasks and repeats actually run
-  and a 95% interval (Wilson over task-level pass counts for a single pass).
+## Host constraint: task containers cannot reach the model server
+iptables on this host has deliberate rules tagged `tk-evals-block`: INPUT drops NEW connections arriving on `docker0` and
+`br-+`, and DOCKER-USER drops NEW connections from those bridges to the LAN (10.32.49.0/24) and flannel. DNS and internet
+egress work. Verified 2026-12-19: Vibe, which runs inside the task container, timed out connecting to `172.17.0.1:<proxy>` from
+a compose bridge (172.19.0.0/16). The lead decided: do not loosen the rules and do not relay or tunnel around them.
+Consequences:
+- **Agents installed in the container cannot be used**: Harbor's `vibe`, `mini-swe-agent`, `claude-code` and the rest.
+  So **TB 4.1 with Vibe (card 25.8) is not measured**. To enable it the owner would have to allow one of these:
+  an INPUT accept for the proxy port only from `br-+`/`docker0`, or a narrow docker-exec relay carrying only `/v1` to the
+  log proxy. The Vibe path is otherwise prepared and was tested up to the connection: Harbor `vibe` agent,
+  mistral-vibe 3.2.7, `--ak thinking=max` sends `reasoning_effort: "max"`, the generic backend streams with
+  `include_usage`, and the 6 PoC images are pulled.
+- **Host-side agents work**: the agent loop runs on the host, so model traffic stays on the host, and the commands run in
+  the container through `docker compose exec`. Our SWE-bench eval works the same way.
 
-## Terminal-Bench 4.1
-- Source: Harbor registry dataset `terminal-bench/terminal-bench@4.1.0` (66 tasks, same tasks as 4.0 with fixed verifiers;
-  CPU-only variant `terminal-bench/terminal-bench-cpu@4.1.0`, 63 tasks); HF mirror `harborframework/terminal-bench`
-  (https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0). Verifier: the task's own tests (no LLM judge). A task
-  passes only if all its tests pass.
-- Disk/docker: one image per task from Docker Hub (`alexgshaw/<task>:<date>` for earlier releases, 0.1-3 GB each; this host already has ~20
-  of them from another user, left alone). Estimated 40-70 GB for the 66, plus runtime containers. Use the CPU-only 63-task set if a task
-  needs a GPU (3 tasks do) and say so.
-- Per-task limits come from each task's `task.toml` (agent timeouts typically 15-60 min, a few up to 8 h; use `--agent-timeout-multiplier 1`).
-- Estimates (assumptions, not measured; replace with the PoC's numbers): ~40-100 model calls per task, ~20-40K output tokens at effort max,
-  prompt re-sent each call (about 95% prefix-cache hits), 10-25 min of tool time (builds, tests) in addition to decode.
-- PoC command (3 tasks, 1 attempt, 2 concurrent; ~1-2 h at 30 tok/s):
+## What we run: AA's Intelligence Index setup for TB 4.1 and TB-Science (mini-swe-agent)
+AA's methodology page (artificialanalysis.ai/methodology/intelligence-benchmarking, read 2026-12-19) gives the setup:
+- TB 4.1: mini-swe-agent, "default interactive config and prompts, a native bash tool, and no context compaction";
+  at most 500 agent steps; 3 repeats, pass@1; task timeouts and resources from the task definitions. A task passes only
+  if every test passes, graded in a separate verifier container. Card: **32.8**.
+- TB-Science 0.1: mini-swe-agent with its defaults, including the 30 s timeout per shell command ("longer jobs must run
+  in the background"); at most 1,000 steps; 70 tasks; 3 repeats, pass@1. Card: **18.1**.
 
-```
-cd /home/ttuser/bringup-nemochonk-claude/evaldata/agentic
-/home/ttuser/bringup-nemochonk-claude/evalenv-harbor/bin/harbor run \
-  -d terminal-bench/terminal-bench@4.1.0 -l 3 -n 2 -k 1 \
-  -a vibe -m openai/mistralai/NemoChonk-Nano-95B-A7B-Preview \
-  --ak thinking=max --ak temperature=1.0 --ak backend=generic \
-  --ae VIBE_BACKEND=generic --ae VIBE_API_BASE=http://172.17.0.1:8000/v1 --ae OPENAI_API_KEY=EMPTY \
-  --job-name tb41-poc -o jobs -y
-```
-  (Harbor strips the leading `openai/` provider prefix and sends `mistralai/NemoChonk-Nano-95B-A7B-Preview` as the model id; the id must equal the
-  served model name. Include specific tasks with `-i <name>`; list names with `harbor dataset download terminal-bench/terminal-bench@4.1.0`.)
-  Full run: drop `-l 3`, use `-k 3` (AA's three repeats) or `-k 1` if budget is short, `-n 8..16`.
-- Wall time at 30 tok/s per user (assumed 30 min per trial = ~20 min decode for 36K tokens + ~10 min tools/verify): 66 trials = 33 user-hours:
-  N=8 -> ~4.1 h, N=16 -> ~2.1 h (needs the KV pool for 16 long contexts); with 3 repeats x3.
+Our harness is `evals/agentic/mswea_host_agent.py:HostMiniSweAgent`, a Harbor custom agent. It uses mini-swe-agent
+**2.4.6**, the newest release before the card's date: 2.4.7, 3.0.0 and 3.1.0 all came out on 2026-12-18. It has the same
+agent class as `mini-swe-agent --yolo --exit-immediately -c mini` (InteractiveAgent, yolo, confirm_exit off), the same
+config file (`mini.yaml`, unmodified templates), the same model class (litellm, tool-calling `bash`) and cost limit 0.
+Each command runs as `timeout -k 2 30 sh -c '<cmd>' 2>&1` in the container's workdir with mini's env (PAGER=cat and
+so on). On a timeout the agent sees the same "An error occurred while executing the command: Command '…' timed out
+after 30 seconds" text as mini's LocalEnvironment. The template's system information comes from `uname` in the
+container. The run script is `evals/agentic/run_harbor.sh`, reached through `run_evals.sh` and `serving/eval_job.sh`.
+`evals/agentic/summarize_harbor.py` scores a run: pass@1 per task averaged over samples, a Wilson 95% interval, and
+infrastructure failures listed separately. Those failures count as failures in the headline score, as AA counts them,
+and a second score excludes them. The summary also gives tokens, steps, exit statuses and per-trial times.
 
-## SWE-Atlas-QnA-AA
-- Source: Scale AI `scaleapi/swe-atlas` (cloned; `data/qa`, 124 read-only codebase Q&A tasks, 11 repos in go/python/c/ts, per-task rubrics
-  of ~12 criteria) with Artificial Analysis's regrading, HF dataset `ArtificialAnalysis/SWE-Atlas-QnA-AA` (124 rows: prompt, reference_answer,
-  rubric with 127 of 1,306 criteria reworded, docker_image, repository_base_commit). A task is resolved only if every rubric criterion passes.
-- Task format (Harbor task dirs): `instruction.md` (question; the agent must write its answer to `/logs/agent/answer.txt` inside
-  `<<FINAL_ANSWER>>` tags), `environment/Dockerfile` (`FROM ghcr.io/scaleapi/swe-atlas-v1.1:<task>-<commit>@sha256:...`, repo at `/app`),
-  `tests/` (rubrics.json + `evaluate_answer.py` LLM judge), `task.toml` (agent timeout 10,800 s, verifier 3,600 s, 2-16 cpus, 4-16 GB RAM, 20 GB
-  storage, network allowlist for package mirrors; agent web tools off).
-- **Blocker: the judge.** Grading calls an LLM judge through an OpenAI-compatible endpoint (`JUDGE_BASE_URL`/`JUDGE_API_KEY`/`JUDGE_MODEL`,
-  `JUDGE_VOTES`, `JUDGE_REASONING_EFFORT`). Scale uses gpt-6.1-sol (high, 3 votes); AA uses GPT-6 Luna xhigh with 5 votes and its reworded
-  rubric. We have no external API key in this setup. Options: (a) the owner supplies a judge endpoint/key (best, comparable); (b) judge with
-  our own served model (not comparable; self-judging bias; also occupies the device); (c) skip grading and keep the answers
-  (`/logs/agent/answer.txt`) for later grading. Run (c) until a judge is available; record whichever is used with every score.
-  Also AA's regraded rubric is in the HF dataset; Scale's repo carries Scale's original rubric (use AA's rubric.json to reproduce 48.4).
-- Harness: the repo's configs run Modal and claude-code/codex; to use Vibe locally set `environment.type: docker` and `agents: - name: vibe` in a
-  copy of `configs/claude-opus-5-5.yaml` (kwargs `thinking: max`, `temperature: 1.0`, `backend: generic`; `extra_allowed_hosts` is for Modal only).
-  Sanity first: `./run.sh configs/oracle.yaml qa -i qa-6905333b74f22949d97ba9cc` should score 1.0 (needs the judge too) and `nop.yaml` 0.
-- Disk/docker: 124 images from ghcr.io (11 repos so layers share; estimated 3-8 GB each, ~100-250 GB without dedupe): pull only the PoC tasks first.
-  Image pulls need ghcr.io access (public).
-- Estimates (assumptions): read-only exploration, ~30-80 calls, 15-30K output tokens, answer 1-3K tokens; ~20 min per task at 30 tok/s.
-  124 tasks -> ~41 user-hours: N=8 -> ~5.2 h, N=16 -> ~2.6 h. Judge: 124 x ~12 criteria x votes calls on the judge endpoint.
-- PoC command (3 tasks, 2 concurrent, answers only; add `JUDGE_*` in `.env` to grade):
+### Phases (serving/eval_job.sh `<phase>`, through run_evals.sh)
+| phase | tasks | samples | concurrent | step cap | trial cap | reference |
+|---|---|---|---|---|---|---|
+| `tb41-poc` | html-js-filter, cargo-flight-dispatch, pretrain-shard-corruption | 1 | 3 | 500 | 2 h (0.25 x 8 h) | 32.8 |
+| `tb41` | 63 (66 minus the 3 GPU tasks fp8-rmsnorm-gemm, jax-speedrun-gpu, math-eval-grader) | `TB_K` (1; AA 3) | `TB_N` (8) | 500 | 8 h (task) | 32.8 |
+| `tbsci-poc` | symbolic-regression, traffic-flux-inversion, duan-thesis | 1 | 3 | 1000 | 2 h | 18.1 |
+| `tbsci` | 70 | `TB_K` (1) | `TB_N` (8) | 1000 | 8 h (task) | 18.1 |
+| `tb41-stub`, `tbsci-stub` | PoC tasks against `evals/stub_server.py --tb-dir … --tb-gold --tb-probe-timeout` (no device) | 1 | 3 | | | |
 
-```
-cd /home/ttuser/bringup-nemochonk-claude/evaldata/agentic/swe-atlas
-cat > configs/nemochonk-vibe-docker.yaml <<'EOF'
-n_attempts: 1
-n_concurrent_trials: 2
-retry: {max_retries: 2, min_wait_sec: 1.0, max_wait_sec: 60.0}
-environment: {type: docker}
-agents:
-  - name: vibe
-    model_name: openai/mistralai/NemoChonk-Nano-95B-A7B-Preview
-    kwargs: {thinking: max, temperature: 1.0, backend: generic}
-    env: {VIBE_BACKEND: generic, VIBE_API_BASE: "http://172.17.0.1:8000/v1", OPENAI_API_KEY: EMPTY}
-datasets:
-  - path: data/qa
-EOF
-PATH=/home/ttuser/bringup-nemochonk-claude/evalenv-harbor/bin:$PATH ./run.sh configs/nemochonk-vibe-docker.yaml qa -l 3
-```
-  (run.sh insists on a judge in `.env`: put a dummy `JUDGE_API_KEY=x JUDGE_BASE_URL=http://127.0.0.1:1` for answers-only PoC; verifier will fail and
-  score 0, answers remain in `jobs/<job>/<trial>/agent/`). The exact config keys for agent env/kwargs in Harbor 0.29 job YAML should be
-  checked with `harbor run --print-config` before the first run: not verified here.
+Example: `LANE=all MAX_NUM_SEQS=16 bash tools/snapjob.sh evals 36000 3600 -- bash serving/eval_job.sh tb41-poc tbsci-poc`.
+Set `TB_TASKS="a b"` to run a chosen subset. The full TB 4.1 score is reported on 63 tasks, together with the 66-task
+equivalent that counts the 3 GPU tasks as failures.
 
-## Sequence once the model is served and speed/accuracy/GPQA/SWE are in order
-1. TB 4.1 PoC (3 tasks) -> measure tokens/trial, wall, tool time, failure classes (infra vs model). 2. QnA PoC (3 tasks, answers only; grade when
-a judge exists). 3. Decide full vs partial from the measured hours per trial and the remaining budget; run what fits and report the task count.
+### Dry runs (stub server, no device), 2026-12-19
+- `tb41-stub` (evaldata/runs/dry-tb41-host-1814): each task started from its pulled image, the host agent ran, the
+  commands ran in the container and the verifier ran in its separate container. The proxy log shows the requests carry
+  `temperature 1.0, top_p 1.0, min_p 0.005, reasoning_effort "max"` and the tool `bash`, non-streaming as mini uses.
+  The 45 s probe command was cut at 30 s with mini's exact observation. Gold solutions scored html-js-filter 1.0 and
+  cargo-flight-dispatch 1.0. pretrain-shard-corruption scored 0.0 because its gold solve trains for more than 30 s and
+  the timeout killed it. That is mini's 30 s rule working as designed: a real agent has to background long jobs.
+- `tbsci-stub` (evaldata/runs/dry-tbsci-host-1820): the result table is below in "TB-Science dry run".
+
+## Setup differences from AA (recorded in each run's config.json)
+1. The agent loop runs on the host, not in the container; the firewall forces this. Commands go through
+   `docker compose exec` plus coreutils `timeout`, not a subprocess in the container. The template's host env vars are
+   the host's, but mini.yaml uses only system/release/version/machine, and those come from the container.
+2. mini-swe-agent 2.4.6. AA does not name its version; 2.4.6 is the newest one before the card.
+3. Sandbox: local Docker on a 16-core host shared by `TB_N` trials (tasks request 1-16 CPUs). AA uses e2b. With the 30 s
+   command limit, CPU contention can turn a command that fits into a timeout, so keep `TB_N` at 8 or less.
+4. TB 4.1: the 3 GPU tasks are not run (no NVIDIA GPU). The score is on 63 tasks, plus the 66-task equivalent.
+5. Repeats: 1 by default; AA runs 3. A 63-task single pass has a Wilson interval of about +-11 points at 30%.
+6. Sampling: temperature 1.0, top_p 1.0 and min_p 0.005, sent by the agent; this is the card's recipe. AA uses 0.6 "unless
+   the lab recommends another", so most likely 1.0 too. AA's top_p and min_p are not stated.
+7. Reasoning effort max (`reasoning_effort` in the request, separated by the vLLM mistral reasoning parser). The model's
+   reasoning goes back in later turns the way litellm returns it, the same as in our SWE eval. No max_tokens.
+8. Retries: mini/litellm retries a model call up to 10 times; AA retries failed API calls up to 30 times. Harbor retries
+   a trial up to 2 times on infrastructure errors only: environment start, agent setup, registry, healthcheck, network.
+9. PoC phases cap each trial at 2 h; full runs use the tasks' 8 h.
+10. Serving: no MTP speculative decoding, which does not change the distribution. The context window is the server's
+    `MAX_MODEL_LEN`; mini does no compaction, so a long trial fills its context.
+
+## Wall time, tokens, disk (estimates; replace with the PoC's numbers)
+Measured on this server with mini-swe-agent at effort max on SWE-100 (run 1722Z, 54 tasks): median 11.8K output tokens and
+15 steps per task, about 13 min per task at 4 workers. TB tasks are much longer: experts estimate 0.75-60 h per task.
+Assumed per TB trial: 40-80 steps, 50-100K output tokens, mostly reasoning, at ~30 tok/s per user, so 30-60 min of decode.
+Add prefill for contexts that grow to ~100-200K tokens (mostly prefix-cached) and tool time, which the 30 s command cap keeps
+short. That gives about 45-75 min per trial, 1 h assumed.
+- `tb41-poc` / `tbsci-poc`: 3 trials at once, the longest decides: about 1-1.5 h each, 2 h hard cap.
+  Run both in one job: about 2.5-3 h.
+- `tb41` (63 trials, k=1): 63 user-hours. At `TB_N=8` that is about 8 h (range 5-12 h). k=3 is about 24 h.
+  `TB_N=16` would need about 16 x 100-200K tokens of KV: more than the 1.05M-token pool (8,208 blocks x 128), so it
+  would preempt. Use 8.
+- `tbsci` (70 trials, k=1, N=8): about 9 h, plus image builds (local Dockerfiles, 1-10 min each, cached after the
+  first build).
+- Disk: TB 4.1 pulls 2-8 prebuilt images per task (environment, verifier, sidecars): 157 Harbor images plus 2 others for
+  66 tasks. The 3 PoC tasks took 8.6 GB. All 63 tasks need roughly 150-200 GB; `evals/agentic/pull_images.sh` pulls them
+  ahead of time at one at a time, under Docker Hub's anonymous limit of 100 pulls/h, and stops below 150 GB free. TB-Science
+  builds per trial: 0.5-1.5 GB per PoC image, so 70 tasks need roughly 50-100 GB of images and build cache. Harbor
+  removes trial containers and images after each trial (`--delete`); the build cache stays.
+  Every image pulled by these scripts is listed in `evaldata/agentic/pulled_images.txt`; prune only those.
+
+## Other card benchmarks: can they run here without an external API key?
+| benchmark (card) | data | judge / grader | size | runnable here | est. wall (30 tok/s/user, 8-16 users) |
+|---|---|---|---|---|---|
+| TB 4.1, Vibe (25.8) | Harbor `terminal-bench/terminal-bench@4.1.0` | task tests | 66 (63 CPU) | **no**: in-container agent blocked by firewall | (as `tb41`) |
+| TB 4.1, mini-swe-agent (32.8) | same | task tests | 63 of 66 | **yes**: `tb41` | ~8 h at N=8, k=1 |
+| TB-Science 0.1 (18.1) | Harbor `terminal-bench-science/terminal-bench-science@0.1.0`, 70 tasks, local Dockerfiles, no GPU | task tests (rewardkit/pytest; no LLM judge in any task) | 70 | **yes**: `tbsci` | ~9 h at N=8, k=1 |
+| SWE-Atlas-QnA-AA (48.4) | HF `ArtificialAnalysis/SWE-Atlas-QnA-AA`, 124 | LLM judge (AA: GPT-6 Luna xhigh, 5 votes) | 124 | **no**: judge key; the Vibe harness is also blocked (mini could produce answers only) | ~5 h answers-only |
+| HLE-Diamond (24.6) | HF `cais/hle-diamond`, 1,000 (272 with images), gated (auto-accept) | LLM judge (AA: GPT-5.6 Luna medium, official HLE judge prompt) | 1,000 | **no** for a comparable score (judge). About 24% are multiple choice and could be exact-matched, but that is not the card's measure | ~15 h (about 25K tokens per question) |
+| AA-Omniscience v1.1 (19.7 / 82.4) | AA's 6,000-question set is private; public subset HF `ArtificialAnalysis/AA-Omniscience-Public` (600, ungated; AA says it tracks the full set) | LLM judge labels CORRECT / INCORRECT / PARTIAL / NOT_ATTEMPTED (AA: GPT-5.6 Luna; the dataset card names Gemini 2.5 Flash); the prompts are published | 600 | **answers only**: grading needs a judge. Self-judging with our served model would not be comparable | ~1.5 h answers + ~0.5 h if self-judged |
+| CritPt v2 Hard (40.0) | HF `CritPt-Benchmark/CritPt`: 70 problems with answer templates only (answers hidden); the Hard 40 list is private | the CritPt authors' grading server (access case by case); AA's harness is Stirrup with a sandbox, 50 turns, 5 repeats | 70 / 40 | **no**: hidden answers, no grading access | - |
+
+Best runnable after TB 4.1: **TB-Science 0.1**. It has no judge, no GPU and the same harness and code path, and it is
+prepared as `tbsci-poc` / `tbsci` and dry-run. If a judge endpoint becomes available, the next cheapest is
+AA-Omniscience-Public (about 2 h).

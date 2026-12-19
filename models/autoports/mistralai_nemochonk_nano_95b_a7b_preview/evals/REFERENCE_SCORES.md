@@ -45,3 +45,17 @@ Other AA-run context on the card (not GPQA/SWE): HLE-Diamond 24.6, FrontierCode 
   min_p=0.005 (card's recommendation; AA's own sampling is not stated); sampling `top_k` unset; MTP speculative
   decoding of the reference server is not used on ours (does not change the distribution); repeats (AA reports means
   over several repeats for some evals; we run one pass).
+
+## Agentic and other card benchmarks: AA's setup (methodology page read 2026-12-19)
+Source: https://artificialanalysis.ai/methodology/intelligence-benchmarking. Our runs and their differences are in
+AGENTIC_EVALS_PLAN.md.
+| card number | AA setup |
+|---|---|
+| Terminal-Bench 4.1 32.8 (Intelligence Index) | mini-swe-agent, default interactive config and prompts, native bash tool, no compaction; 500 steps max; 66 tasks; 3 repeats, pass@1; task timeouts and resources from the task definitions; separate verifier container; sandbox e2b |
+| Terminal-Bench 4.1 25.8 (Coding Agent Index) | Mistral Vibe harness (card); no further detail published. **Not measurable here**: in-container agents cannot reach the host (firewall, tk-evals-block) |
+| Terminal-Bench-Science 0.1 18.1 | mini-swe-agent defaults, including the 30 s command timeout; 1,000 steps max; 70 tasks; 3 repeats, pass@1 |
+| HLE-Diamond 24.6 | 1,000 questions (`cais/hle-diamond`); no tools; official HLE system prompt; judge GPT-5.6 Luna (medium); 1 repeat |
+| AA-Omniscience v1.1 19.7 / 82.4 | 6,000-question private set (public subset of 600); judge GPT-5.6 Luna (medium); 1 repeat |
+| CritPt v2 Hard 40.0 | private list of 40 of the 70 CritPt problems; Stirrup harness, sandbox without internet, 50 turns; 5 repeats; authors' grading server |
+Reasoning models: temperature 0.6 "unless the lab recommends another" (the card recommends 1.0); failed API calls are
+retried up to 30 times.
