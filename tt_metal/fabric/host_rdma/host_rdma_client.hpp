@@ -24,12 +24,13 @@ class Cluster;
 
 namespace tt::tt_fabric::host_rdma {
 
-// Added to the 32-bit counter at `addr` on the destination chip once every packet of the write has landed.
-struct Completion {
-    tt_metal::CoreCoord virtual_core;
-    uint64_t addr = 0;
-    uint32_t increment = 1;
-};
+using DomainId = uint32_t;
+
+inline constexpr uint32_t FLOWS_PER_DOMAIN = service_abi::FLOWS_PER_DOMAIN;
+// Source domains a chip counts completions for, its own included.
+inline constexpr uint32_t MAX_DOMAINS = service_abi::MAX_DOMAINS;
+// A domain counts its own writes in this slot.
+inline constexpr uint32_t OWN_DOMAIN_SLOT = 0;
 
 struct DeviceEndpoint {
     tt_metal::CoreCoord virtual_core;
@@ -42,12 +43,30 @@ struct WriteRequest {
     FabricNodeId dst{MeshId{0}, 0};
     DeviceEndpoint dst_at;
     uint32_t size = 0;
-    std::optional<Completion> completion;
+    // Unset: the service's own domain.
+    std::optional<DomainId> dst_domain;
+    // Once every packet has landed, the write adds one to this flow's completion counter for the service's domain on
+    // the destination chip. The flow also keeps the write on one router.
+    uint32_t flow = 0;
+};
+
+// Where a domain counts completions: the same core and L1 address on every chip of the domain.
+struct CompletionRegion {
+    tt_metal::CoreCoord virtual_core;
+    uint32_t addr = 0;
+};
+
+// Where the service's writes into another domain count their completions: that domain's region, and the slot it gave
+// the service's domain there.
+struct DomainCompletions {
+    CompletionRegion region;
+    uint32_t slot = 0;
 };
 
 // Everything a client needs of a running service. Fixed once the service's owner has opened its channels.
 struct ServiceInfo {
     FabricNodeId node{MeshId{0}, 0};
+    DomainId domain = 0;
     tt_metal::CoreCoord virtual_core;
     bool on_dram = false;
     // Added to an L1 address to reach the service core's L1 over the NoC (non-zero on a DRAM core).
@@ -59,6 +78,14 @@ struct ServiceInfo {
     uint32_t dram_read_alignment = 0;
     // The chip's DRAM cores, in the virtual coordinates requests use.
     std::vector<tt_metal::CoreCoord> dram_cores;
+
+    // Destination domain -> its entry in the service's domain table.
+    std::unordered_map<DomainId, uint32_t> domains;
+    // Source domain -> its slot in this chip's completion counters.
+    std::unordered_map<DomainId, uint32_t> sources;
+
+    // This chip's completion counters.
+    CompletionRegion completions() const;
 };
 
 // The service core's L1, by L1 address (an implementation adds any NoC offset).
@@ -96,31 +123,38 @@ public:
     HostRdmaClient(std::unique_ptr<ServiceL1> l1, ServiceInfo info);
 
     // Posts requests in order until one finds its channel's queue full, without waiting; returns how many were
-    // posted. `flow` picks among the channels toward a request's destination, so a caller can keep one transfer on
+    // posted. A request's flow picks among the channels toward its destination, so a caller can keep one transfer on
     // one router.
-    size_t try_write_batch(std::span<const WriteRequest> requests, uint32_t flow = 0);
-    // Waits for room. Returns once posted, not once the data has landed (see Completion).
-    void write_batch(std::span<const WriteRequest> requests, uint32_t flow = 0);
+    size_t try_write_batch(std::span<const WriteRequest> requests);
+    // Waits for room. Returns once posted, not once the data has landed (see WriteRequest::flow).
+    void write_batch(std::span<const WriteRequest> requests);
     // Whether the service has taken every posted request.
     bool drained();
     void drain();
 
+    // How many writes from `source` on `flow` have landed on this chip.
+    uint32_t completions(DomainId source, uint32_t flow) const;
+
     const ServiceInfo& info() const { return info_; }
-    // The owner registers a channel it opened after the client was made.
+    // The owner registers what it opened or added after the client was made.
     void add_channel(FabricNodeId dst, uint32_t entry);
+    void add_domain(DomainId domain, uint32_t entry) { info_.domains[domain] = entry; }
+    void remove_domain(DomainId domain) { info_.domains.erase(domain); }
+    void add_source(DomainId source, uint32_t slot) { info_.sources[source] = slot; }
+    void remove_source(DomainId source) { info_.sources.erase(source); }
 
 private:
     struct Channel {
         uint32_t produced = 0;
         uint32_t consumed = 0;
     };
-
     Channel& channel(uint32_t entry);
     bool is_dram_core(const tt_metal::CoreCoord& core) const;
-    service_abi::Request encode(const WriteRequest& request) const;
-    uint32_t channel_entry(const WriteRequest& request, uint32_t flow) const;
+    uint32_t domain_entry(const WriteRequest& request) const;
+    uint32_t channel_entry(const WriteRequest& request) const;
     uint32_t channel_addr(uint32_t entry) const;
     uint32_t read_consumed(uint32_t entry, Channel& ch) const;
+    service_abi::Request encode(const WriteRequest& request) const;
 
     std::unique_ptr<ServiceL1> l1_;
     ServiceInfo info_;

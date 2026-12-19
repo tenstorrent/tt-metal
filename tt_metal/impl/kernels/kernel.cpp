@@ -412,6 +412,13 @@ void Kernel::process_global_semaphore_binding_handles(
     }
 }
 
+void Kernel::process_mesh_socket_binding_handles(
+    std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)> callback) const {
+    for (const auto& handle : this->mesh_socket_binding_handles_) {
+        callback(handle.accessor_name, handle.addr_crta_word);
+    }
+}
+
 void Kernel::process_fabric_connection_binding_handles(
     std::function<void(const std::string& accessor_name, uint32_t rta_word, uint32_t num_targets)> callback) const {
     for (const auto& handle : this->fabric_connection_binding_handles_) {
@@ -824,6 +831,13 @@ uint64_t Kernel::compute_hash() const {
     // token. The parameter name is omitted, as it does not appear in the generated headers.
     hasher.update(static_cast<uint64_t>(this->global_semaphore_binding_handles_.size()));
     for (const auto& handle : this->global_semaphore_binding_handles_) {
+        hasher.update(handle.accessor_name);
+        hasher.update(static_cast<uint64_t>(handle.addr_crta_word));
+    }
+    // MeshSocket binding handles: the address word index is baked into the generated `mesh_socket::` token. The
+    // parameter name is omitted, as it does not appear in the generated headers.
+    hasher.update(static_cast<uint64_t>(this->mesh_socket_binding_handles_.size()));
+    for (const auto& handle : this->mesh_socket_binding_handles_) {
         hasher.update(handle.accessor_name);
         hasher.update(static_cast<uint64_t>(handle.addr_crta_word));
     }
@@ -1851,6 +1865,11 @@ void QuasarComputeKernel::process_defines(
     // Since Quasar will only have one NOC, should we keep this define or update the kernel to not need this define?
     // If we keep this define here, is it hardcoded to DM_DEDICATED_NOC?
     callback("NOC_MODE", std::to_string(NOC_MODE::DM_DEDICATED_NOC));
+    // Opts TRISC3 into the DFB producer and consumer code (dataflow_buffer_config.h); every other
+    // kernel's TRISC3 image then carries no DFB ops, like math. Issue #69923.
+    if (this->config_.uses_sfpu_pipeline_dfbs) {
+        callback("DFB_SFPU_PIPELINE", "1");
+    }
 }
 
 bool QuasarComputeKernel::configure(
@@ -1906,6 +1925,10 @@ std::string QuasarComputeKernel::config_hash() const {
     // the RVV knob are unchanged.
     if (config_.enable_trisc0_rvv) {
         hash += "_rvv";
+    }
+    // Changes what the TRISC3 image compiles, so the two shapes must not share a cached binary.
+    if (config_.uses_sfpu_pipeline_dfbs) {
+        hash += "_sfpupipe";
     }
     return hash;
 }
