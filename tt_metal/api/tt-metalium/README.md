@@ -22,12 +22,18 @@ Include them as `<tt-metalium/<folder>/<header>.hpp>`. Headers are grouped by th
 
 ## Stability
 
-- **Folders above:** stable API.
-- **`legacy/` sub-folders** (`mesh/legacy/`, `workload/legacy/`): still supported, but a stable replacement exists, and new code should use it. `mesh/legacy/device.hpp` (`IDevice`) is replaced by `MeshDevice`. `workload/legacy/` holds the Metal 1.0 way of building programs (`CreateProgram`, `CreateKernel`, circular buffers, runtime args, `ProgramDescriptor`), replaced by `workload/specification/` and `workload/run_args/`.
-- **`experimental/`:** for users who accept change. Things graduate out of it into the folders above.
-- Headers under `tt_metal/api/internal/` are for Tenstorrent components only, not part of the public API.
+Each folder has a stability tier. The tier tells you what can change, and how.
 
-The full stability and dependency rules are in [`scripts/validate_api/README.md`](../../../scripts/validate_api/README.md).
+| Tier | Where | What can change |
+|---|---|---|
+| Stable | The folders above | An API is deprecated before it is removed or changed in a way that breaks callers. A deprecated API stays for at least four weeks, and longer if TTNN exposes it in Python. |
+| Legacy | `legacy/` sub-folders | The same as stable. A stable replacement exists, and new code should use it. |
+| Experimental | `experimental/` | Anything, without deprecation. For users who accept change. Things graduate out of it into the stable folders. |
+| Internal | `tt_metal/api/internal/` | Anything. For Tenstorrent components only, not part of the public API. |
+
+`mesh/legacy/device.hpp` (`IDevice`) is replaced by `MeshDevice`. `workload/legacy/` holds the Metal 1.0 way of building programs (`CreateProgram`, `CreateKernel`, circular buffers, runtime args, `ProgramDescriptor`), replaced by `workload/specification/` and `workload/run_args/`.
+
+To add, change, deprecate or remove an API, follow [`scripts/validate_api/README.md`](../../../scripts/validate_api/README.md). It also has the dependency rules between tiers.
 
 ## Headers at the top level
 
