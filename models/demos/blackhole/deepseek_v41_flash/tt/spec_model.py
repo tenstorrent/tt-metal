@@ -782,6 +782,8 @@ class SpecRunner:
                 if rest.shape[1] == BLOCK * U
                 else None
             )
+        if HTL.ON:
+            HTL.mark("pt")
         if SPEC2_DUMP:
             self._spec2_draft(d, "s2_d_b")
         return d

@@ -290,6 +290,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         "supports_chunked_prefill": _interleave_on(),
         "supports_async_decode": False,
         "supports_sample_on_device": True,
+        # the vLLM page table of a prefill / decode call is never read (module docstring: the model owns its pool and page table); the
+        # plugin's DSV41_SRV292_PREP passes a shared zero table to decode steps instead of building one per step
+        "page_table_unread": True,
         # temperature / top-k / top-p sampling runs inside the decode / verify traces (module docstring): no ``max_device_top_k`` restriction. A speculative launch declares
         # ``supports_sampled_verify`` (the plugin then offers drafts to sampled requests too and passes their sampling params on verify calls: every verify row draws its own token in the trace;
         # an accepted draft = the row's own sample equals it, the first mismatch's sample is the residual / bonus token: exactly the non-speculative law for point-mass drafts). DSV41_VLLM_SPEC_SAMPLED=0
