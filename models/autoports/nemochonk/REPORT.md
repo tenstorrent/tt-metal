@@ -1,4 +1,4 @@
-Current item: Integrate and replay the three-core B1 residual sum | Started 2026-12-19T14:13:16Z | Next: Compare long context attention and prompt expert schedules | B1 32768 decode DRAM utilization: 74.789% repeat (1797689449), best unmarked 75.522% at 6.1839 ms (1797688972, 30 steps), best marked 75.585% (1797683699)
+Current item: Compare B1 sparse overlap with staged and two-wave transfers | Started 2026-12-19T14:24:30Z | Next: Check long expert pipeline and SWE release settings | B1 32768 decode DRAM utilization: 74.789% repeat (1797689449), best unmarked 75.522% at 6.1839 ms (1797688972, 30 steps), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2537,3 +2537,40 @@ Across the clipped 514-token diagnostic with optimistic ten-bit dense layers, BF
 - The 896 captured router sites on 16 high-KL positions matched the expected top-ten sets at the TT residual using FP32 for the gate on the corrected device shortcut. Device scoring itself disagreed with that high precision replay twice, both at clipped position 237. The FP32 reference trajectory changes 256 sets before the last gate arithmetic. No change to gate policy.
 
 1797689651 (.0120 h) T128 planes-all 1386.328/847.568 µs at L5/27, matching 26 snapshots. 1475.926/860.140 µs for early issue controls. Carry to the paired all-layer check. Keep split-rows32 in the first HTTP run while waiting. Gains launcher estimate .08 h, implementation and test .04 h. 440 + 8 CPU checks passed. For the combined HTTP comparison, use split-rows32, gains 2, score region 64 and sparse waves 32. An additive forecast of the changes to decode is .11 ms at B1 C32768, less with shared resources. Compare returned IDs including both B16 prompts at 4096 and 32768.
+
+9b9f43e267e, integrated the B1 gains configuration. Combined C6 HTTP test queued. The release audit had reconstructed the original serve settings even when the action explicitly named the candidate. Retain the schedule choice through the audit, check both workers and the full vLLM command, and reject an original run posing as the candidate. Estimate .05 h, actual .016 h to passing the full suite (441+8). A new fixture needed its own temporary launch view per invocation to avoid trying to recreate the same tokenizer symlink.
+
+1797689674 (.0825 board h) B16 32768, 179200 route IDs and 4194304 logits exact per comparison, 13.6832 ms DRAM. Control 19.6823/19.6698 ms, direct 19.6694, staged 19.6596, gather 19.6772, push 19.9609, replicate 20.0524. Best improvement .0165 ms, .084%, close to control spread. Retain current choice pending a stronger separation.
+
+Activation and route study .80 agent h total vs 2.4 estimated. 43 comparisons, 256 tensor checks, five exact prior controls. Independent short control, 354 scores. Optimistic mixed baseline .000755/.002112 KL, top-1 98.59%. Three planes .000574/.001701 at 98.87%, ten-bit widening .000383/.001152 at 100%. Tool control degraded with three planes alone from .001336/.005688 at 100% to .002089/.009559 at 99.22%, consistent with rejecting isolated widening on clipped KL. Keep probing upstream GDP changes. New standard-prompt study estimate 1.5–2.5 agent h. Target at least 5 ms of the 59.45 ms T4096 attention gap in 1797684694 via the adjacent 384-row projections. Measured ablation prior to retaining W2 and tiling W1, job 1797646683, exposed 203 µs per boundary or 14.6 ms through nine equal pairs in eight layers.
+
+### 173 KiB ring on the B16 full pool
+
+1797689972 (.0722 board h), 589312 KV tokens and the 1797647486 row12 schedule, changing 149 KiB to 173 KiB, leaving 62912 bytes of L1 margin. Both 7×16-step feedback tests reproduced 501760 routes of 1797647486 per context. The profiled replays also matched all routes, end tokens and 4194304 logits each. Reductions in total times were .0341 ms at 32768 and .0331 ms at 4096 across commits. The 32768 GDP reduction of .0620 ms was offset by .0688 ms more in MoE. Keep 149 KiB with more L1 for the new schedule. The MoE share of the gap at 32768 is 48.0%, GDP 23.8%, DSA 18.6%. Residual includes gaps between programs and variation in separately measured stages.
+
+### feedback B16 C32768, 124.67 experts per layer, marker effect +0.0260 ms
+
+| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000192 | 0.014349 | +0.014157 | 1.34% |
+| GDP | 1.564045 | 3.209096 | +1.645051 | 48.74% |
+| DSA | 0.963176 | 2.251784 | +1.288608 | 42.77% |
+| Dense | 0.294960 | 0.471633 | +0.176673 | 62.54% |
+| MoE | 10.760644 | 14.083714 | +3.323070 | 76.40% |
+| Head | 0.417804 | 0.603132 | +0.185328 | 69.27% |
+| Isolated sampling | 0.000000 | 0.186926 | +0.186926 | — |
+| Unassigned difference | 0.000000 | 0.098066 | +0.098066 | — |
+| Uninterrupted | 14.000821 | 20.918700 | +6.917879 | 66.93% |
+### feedback B16 C4096, 123.53 experts per layer, marker effect +0.0143 ms
+
+| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000192 | 0.014349 | +0.014157 | 1.34% |
+| GDP | 1.564045 | 3.209135 | +1.645090 | 48.74% |
+| DSA | 0.504424 | 1.544483 | +1.040059 | 32.66% |
+| Dense | 0.294960 | 0.471609 | +0.176649 | 62.54% |
+| MoE | 10.674484 | 13.936157 | +3.261673 | 76.60% |
+| Head | 0.417804 | 0.603132 | +0.185328 | 69.27% |
+| Isolated sampling | 0.000000 | 0.186926 | +0.186926 | — |
+| Unassigned difference | 0.000000 | 0.163308 | +0.163308 | — |
+| Uninterrupted | 13.455909 | 20.129100 | +6.673191 | 66.85% |

@@ -80,6 +80,25 @@ class RecordedRun(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "VLLM_SERVER_DEV_MODE"):
                     self.run_check()
 
+    def test_candidate_http(self):
+        for profile in ("standard", "million"):
+            with self.subTest(profile=profile):
+                cmd = ["python", "-m", release.__name__, "http", "--profile", profile, "--candidate"]
+                self.log.write_text(f"now {'a'*40} {self.job.name} {cmd}\nend {self.job.name} 0\n")
+                for flag in (["--candidate"], []):
+                    options = release.options(["serve", "--profile", profile, *flag])
+                    config = launch.options(release.command(options)[1])
+                    config.stats = self.job / "steps.jsonl"
+                    with TemporaryDirectory() as view:
+                        env, argv = launch.command(config, view)
+                    tokens = ["env", *(f"{k}={v}" for k, v in env.items()), *map(str, argv)]
+                    (self.job / "output.log").write_text(shlex.join(tokens) + "\n")
+                    if flag:
+                        self.assertEqual(self.run_check()[2:4], (profile, "http"))
+                    else:
+                        with self.assertRaisesRegex(ValueError, r"(model settings|vLLM arguments) differs"):
+                            self.run_check()
+
     def test_view(self):
         def plan(model, tokenizer, port, pages=32):
             return audit.command_line(

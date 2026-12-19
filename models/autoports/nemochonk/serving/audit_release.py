@@ -106,6 +106,7 @@ def check(job, plugin):
     elif module in ("spec_sweep", "evaluate", "check_api", "check_turns", "check_long"):
         serve = release.options(["serve", "--profile", action.profile, "--root", str(action.root)])
         serve.cache = action.cache
+        serve.candidate = action.candidate
         options = launch.options(release.command(serve)[1])
         options.stats = job / "steps.jsonl"
         options.log_replies = module in ("evaluate", "check_api")
