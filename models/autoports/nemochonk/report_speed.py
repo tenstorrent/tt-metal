@@ -55,12 +55,61 @@ def verify_routes(path, batch, routed_us, tile_bytes=1088):
     return distinct / MOE
 
 
-def decode_floor(parts):
+def tail_bytes(depth):
+    """Return useful and physical bytes moved per mixed GDP input."""
+    from .reference.value_columns import VALUE_SLOTS
+    from .tt.next_input import first_column
+
+    if depth not in (0, 4, 6):
+        raise ValueError("Unknown input stage depth")
+    useful = physical = 0
+    for stripe in range(32):
+        high = VALUE_SLOTS[stripe // 4] == stripe % 4
+        width = 2048 if high else 1088
+        # Eight 12-tile K blocks per 32 output columns. As in the
+        # primary floor, charge zero padding only to physical traffic.
+        for k in range(40 - depth * (1 if high else 2), 40):
+            col = (first_column(stripe) + k // 8) % 5
+            start = 160 * stripe + 32 * col
+            live = sum(i < 6 * 784 and i % 784 < 772 for i in range(start, start + 32))
+            useful += 12 * width * live // 32
+            physical += 12 * width
+    return useful, physical
+
+
+def transfers(job):
+    """Program ownership of useful B1 bytes on the release launcher."""
+    from .serving.shadow import retained
+
+    path = job / "offline.json"
+    if not path.is_file():
+        return 0, 0, 0
+    data = json.loads(path.read_text())
+    args, env = data["command"], data["worker"]
+    if "--batch" not in args or args[args.index("--batch") + 1] != "1" or env.get("NEMO_EARLY_EXPERTS") != "1":
+        return 0, 0, 0
+    pattern = json.loads((Path(env["NEMO_MODEL_PATH"]) / "params.json").read_text())["hybrid_layer_pattern"]
+    if (pattern.count("ME"), pattern.count("EM")) != (20, 28):
+        raise ValueError("Unexpected GDP and expert adjacency")
+    pages = 80 if env.get("NEMO_ROW_DECODE") == "1" else 64
+    gate_and_latent = pattern.count("ME") * 40 * pages * 2048
+    depth = int(env.get("NEMO_STAGE_INPUT", 0))
+    useful, physical = tail_bytes(depth)
+    keep = retained(env.get("NEMO_PROTECT_GDP"))
+    mixed = sum(pattern[i - 1 : i + 1] == "EM" and i not in keep for i in range(1, len(pattern)))
+    return gate_and_latent, mixed * useful, mixed * physical
+
+
+def decode_floor(parts, moved=(0, 0, 0)):
     remaining = dict(parts)
     wide = remaining.pop("wide norm") / sum(READERS.values())
     times = {k: (sum(remaining.pop(name) for name in names) + READERS[k] * wide) / 1000 for k, names in DRAM.items()}
     if remaining:
         raise ValueError(f"Unassigned floor {remaining}")
+    gate, gdp, _ = moved
+    net_ms = (gate - gdp) * 1000 / BANDWIDTH
+    times["M"] += net_ms
+    times["E"] -= net_ms
     return times
 
 
@@ -109,7 +158,8 @@ def decode_pass(job, *, profile):
         elif line.startswith("floor_us ") and pending:
             label, b, c, mode, total, elapsed, pct = pending
             raw = ast.literal_eval(line.removeprefix("floor_us "))
-            parts = decode_floor(raw)
+            root = job.parent if job.name in ("unmarked", "profiled") else job
+            parts = decode_floor(raw, transfers(root))
             close(sum(parts.values()), total, 0.000061)
             close(sum(parts.values()) / elapsed * 100, pct, 0.0016)
             union = verify_routes(job / f"{label}_routes.pt", b, raw["routed FFN"], tile_bytes)
@@ -242,6 +292,13 @@ def main():
             rows, unit = decode_rows(job), "ms"
         print(f"\n## {job.name}\n")
         if unit == "ms":
+            gate, gdp, physical = transfers(job)
+            if gate:
+                print(
+                    f"Per chip, GDP reads {gate:,} B of the next expert weights. "
+                    f"Expert programs read {gdp:,} useful B of the next GDP input ({physical:,} B including padding). "
+                    "The stage floors charge useful bytes to the program that reads them. The total is unchanged."
+                )
             if (job / "unmarked").is_dir():
                 print(
                     "Uninterrupted timing excludes layer markers. The marker effect compares the medians of the profiled and unmarked replays with identical routes."
@@ -255,6 +312,9 @@ def main():
             )
         for title, *values in rows:
             table(title, unit, *values)
+            if unit == "s":
+                length = int(title.split()[-1])
+                print(f"\nPrompt throughput {length / values[0]:,.2f} tokens/s.")
         if unit == "s":
             suffix_table(job)
 

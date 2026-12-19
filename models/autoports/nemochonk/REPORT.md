@@ -1,17 +1,17 @@
-Current item: Validate the TP shortlist packet layout and semaphore counts | Started 2026-12-19T02:30:44Z | Next: Analyze release B1 and B16 and profile host gaps | B1 32768 decode DRAM utilization: 73.580% forward, 73.303% sampled (1797646496 tail6 100/54)
+Current item: Assign staged bytes to the programs that fetch them | Started 2026-12-19T02:32:46Z | Next: Update the standard timing and accuracy checkpoint | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled (1797647431 six blocks at 100/54)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 02:23 UTC, 19 December
+## Checkpoint at 02:33 UTC, 19 December
 
 Validation is in progress on four Blackhole chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention overlaps adjacent projections where specified. The standard and million-token profiles have different KV budgets. Final checks must use the selected defaults for each profile.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 6.2974/6.4627 ms at 72.34/72.26% (1797643792). B16 20.3532/21.1445 ms at 66.11/66.21% (1797643848). | B1 1048576 at 149 KiB now 8.2730 ms, 68.69% (1797646932). Standard retest queued. |
-| Cold prompt through adapter | 1797643955 B16 capacity T128/4096/32768 0.04685/0.42377/3.70675 s, 5.22/18.79/17.44% FPU. Earlier 1797633366 T1048576 260.153 s. | Check 1M after paired windows and relay changes. |
+| Sampled decode on seeded KV | B1 4096/32768 6.2186/6.3668 ms at 73.26/73.35% (1797647431). B16 20.1622/20.9528 ms at 66.74/66.82% (1797647486). | B1 1048576 at 149 KiB now 8.2730 ms, 68.69% (1797646932). Measure the effect on HTTP decode. |
+| Cold prompt through adapter | 1797646190 B16 capacity T128/4096/32768 0.04685/0.41961/3.66540 s, 5.22/18.97/17.64% FPU. Earlier 1797633366 T1048576 260.153 s. | Check 1M after paired windows and relay changes. |
 | Served | HTTP 1797644100, 128 outputs, 149 KiB, 16 slots. B1 T128/4096/32768 161.46/158.17/153.77 t/s and TTFT .05132/.42613/3.70290 s. All three targets met. B16 51.30/30.39/32.91 t/s/user and TTFT .26747/5.22329/37.89718 s. Host sampled 0/4431 timed decode steps. | Improve long concurrent prompts. Run million-token profile over HTTP. |
-| FP32 comparison | 1797643626 passed 504/504 layers. Standard 1797643714, conversation 1797639862 and million 1797642099 pass at 33811, agent p95 .006983/.008177/.007298. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | Recheck concurrently and with session snapshots after schedule selection. |
+| FP32 comparison | 1797647231 passed 504/504 layers. Standard 1797643714, conversation 1797639862 and million 1797642099 pass at 33811, agent p95 .006983/.008177/.007298. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797635264 mean .001912, p95 .006748, top1 99.17%. | Recheck concurrently and with session snapshots after schedule selection. |
 | Served evaluations | GPQA 10/10 in 482.24 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 347.80 s plus 120.01 s verification, both submitted. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
 The [board ledger](#time-and-api-equivalent-cost) links job IDs below to model commits, command lines, exit status and measured device hours. See the experiments [through 11:29 UTC](EXPERIMENTS_01.md), [11:30–20:27 UTC](EXPERIMENTS_02.md) and [20:28–01:15 UTC](EXPERIMENTS_03.md) for plans, comparisons, failures and remaining risks. The item ledger below includes overlapping work.
@@ -160,7 +160,7 @@ See [evaluation setup](eval/notes.md) and [server metrics and audits](serving/va
 
 ## Teacher-forced accuracy
 
-### Layer residuals at 1797643626-0772d752bc
+### Layer residuals at 1797647231-47a3c855e2
 
 Each program receives its FP32 reference input rounded to the device format. Decode uses position zero on independent pages. Prefill uses contiguous rows. All four chips agreed exactly on every output. Layer indices start at zero.
 
@@ -308,125 +308,126 @@ configuration ring. Expert floors count distinct routed weights.
 Measured batched traffic can include repeated reads after eviction.
 For prior checkpoints including compact 1M decode and the preceding
 standard schedule see [early timings](CHECKPOINTS_01.md) and
-[the 117 KiB sweep](CHECKPOINTS_02.md).
+[the 117 KiB sweep](CHECKPOINTS_02.md). See also [the first 149 KiB run](CHECKPOINTS_03.md).
 
-## 1797643792-c7c9d85ebe
+## 1797647431-47a3c855e2
+
+Per chip, GDP reads 131,072,000 B of the next expert weights. Expert programs read 125,153,280 useful B of the next GDP input (138,313,728 B including padding). The stage floors charge useful bytes to the program that reads them. The total is unchanged.
+Uninterrupted timing excludes layer markers. The marker effect compares the medians of the profiled and unmarked replays with identical routes.
+DRAM floors count actual expert unions. Layer durations are start-to-start on a separate replay, followed by isolated embedding and head probes. The signed difference includes measurement variation and sampling on feedback steps if no isolated sampler timing was recorded.
+
+### forward B1 C32768, 10.00 experts per layer, marker effect +0.0039 ms
+
+| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000012 | 0.006825 | +0.006813 | 0.18% |
+| GDP | 1.367525 | 1.952974 | +0.585449 | 70.02% |
+| DSA | 0.471704 | 0.915852 | +0.444148 | 51.50% |
+| Dense | 0.294960 | 0.363564 | +0.068604 | 81.13% |
+| MoE | 2.118204 | 2.584234 | +0.466030 | 81.97% |
+| Head | 0.417804 | 0.519715 | +0.101911 | 80.39% |
+| Unassigned difference | 0.000000 | 0.003136 | +0.003136 | — |
+| Uninterrupted | 4.670209 | 6.346300 | +1.676091 | 73.59% |
+
+### feedback B1 C32768, 10.00 experts per layer, marker effect +0.0013 ms
+
+| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000012 | 0.006825 | +0.006813 | 0.18% |
+| GDP | 1.367525 | 1.952174 | +0.584649 | 70.05% |
+| DSA | 0.471704 | 0.920441 | +0.448737 | 51.25% |
+| Dense | 0.294960 | 0.363699 | +0.068739 | 81.10% |
+| MoE | 2.118204 | 2.584255 | +0.466051 | 81.97% |
+| Head | 0.417804 | 0.519715 | +0.101911 | 80.39% |
+| Isolated sampling | 0.000000 | 0.040000 | +0.040000 | — |
+| Unassigned difference | 0.000000 | -0.020309 | -0.020309 | — |
+| Uninterrupted | 4.670209 | 6.366800 | +1.696591 | 73.35% |
+
+### forward B1 C4096, 10.00 experts per layer, marker effect +0.0020 ms
+
+| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000012 | 0.006825 | +0.006813 | 0.18% |
+| GDP | 1.367525 | 1.953472 | +0.585947 | 70.00% |
+| DSA | 0.357016 | 0.769772 | +0.412756 | 46.38% |
+| Dense | 0.294960 | 0.363425 | +0.068465 | 81.16% |
+| MoE | 2.118204 | 2.585619 | +0.467415 | 81.92% |
+| Head | 0.417804 | 0.519715 | +0.101911 | 80.39% |
+| Unassigned difference | 0.000000 | 0.002971 | +0.002971 | — |
+| Uninterrupted | 4.555521 | 6.201800 | +1.646279 | 73.45% |
+
+### feedback B1 C4096, 10.00 experts per layer, marker effect -0.0007 ms
+
+| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000012 | 0.006825 | +0.006813 | 0.18% |
+| GDP | 1.367525 | 1.952863 | +0.585338 | 70.03% |
+| DSA | 0.357016 | 0.769429 | +0.412413 | 46.40% |
+| Dense | 0.294960 | 0.363476 | +0.068516 | 81.15% |
+| MoE | 2.118204 | 2.585160 | +0.466956 | 81.94% |
+| Head | 0.417804 | 0.519715 | +0.101911 | 80.39% |
+| Isolated sampling | 0.000000 | 0.040000 | +0.040000 | — |
+| Unassigned difference | 0.000000 | -0.018869 | -0.018869 | — |
+| Uninterrupted | 4.555521 | 6.218600 | +1.663079 | 73.26% |
+
+## 1797647486-d1b8a33272
 
 Uninterrupted timing excludes layer markers. The marker effect compares the medians of the profiled and unmarked replays with identical routes.
 DRAM floors count actual expert unions. Layer durations are start-to-start on a separate replay, followed by isolated embedding and head probes. The signed difference includes measurement variation and sampling on feedback steps if no isolated sampler timing was recorded.
 
-### forward B1 C32768, 10.00 experts per layer, marker effect +0.0091 ms
+### forward B16 C32768, 58.07 experts per layer, marker effect +0.0176 ms
 
 | Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000012 | 0.006852 | +0.006840 | 0.18% |
-| GDP | 1.355965 | 2.129089 | +0.773124 | 63.69% |
-| DSA | 0.471704 | 0.913941 | +0.442237 | 51.61% |
-| Dense | 0.294960 | 0.363143 | +0.068183 | 81.22% |
-| MoE | 2.129764 | 2.506184 | +0.376420 | 84.98% |
-| Head | 0.417804 | 0.519750 | +0.101946 | 80.39% |
-| Unassigned difference | 0.000000 | -0.003559 | -0.003559 | — |
-| Uninterrupted | 4.670209 | 6.435400 | +1.765191 | 72.57% |
+| Embedding | 0.000192 | 0.014314 | +0.014122 | 1.34% |
+| GDP | 1.564045 | 3.275273 | +1.711228 | 47.75% |
+| DSA | 0.963176 | 2.244381 | +1.281205 | 42.91% |
+| Dense | 0.294960 | 0.472018 | +0.177058 | 62.49% |
+| MoE | 5.747356 | 10.422600 | +4.675244 | 55.14% |
+| Head | 0.417804 | 0.602514 | +0.184710 | 69.34% |
+| Unassigned difference | 0.000000 | 0.032000 | +0.032000 | — |
+| Uninterrupted | 8.987533 | 17.063100 | +8.075567 | 52.67% |
 
-### feedback B1 C32768, 10.00 experts per layer, marker effect +0.0014 ms
-
-| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
-|---|---:|---:|---:|---:|
-| Embedding | 0.000012 | 0.006852 | +0.006840 | 0.18% |
-| GDP | 1.355965 | 2.128280 | +0.772315 | 63.71% |
-| DSA | 0.471704 | 0.919106 | +0.447402 | 51.32% |
-| Dense | 0.294960 | 0.363322 | +0.068362 | 81.18% |
-| MoE | 2.129764 | 2.505737 | +0.375973 | 85.00% |
-| Head | 0.417804 | 0.519750 | +0.101946 | 80.39% |
-| Isolated sampling | 0.000000 | 0.039980 | +0.039980 | — |
-| Unassigned difference | 0.000000 | -0.020326 | -0.020326 | — |
-| Uninterrupted | 4.670209 | 6.462700 | +1.792491 | 72.26% |
-
-### forward B1 C4096, 10.00 experts per layer, marker effect +0.0041 ms
+### feedback B16 C32768, 124.67 experts per layer, marker effect +0.0089 ms
 
 | Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000012 | 0.006852 | +0.006840 | 0.18% |
-| GDP | 1.355965 | 2.129184 | +0.773219 | 63.68% |
-| DSA | 0.357016 | 0.750620 | +0.393604 | 47.56% |
-| Dense | 0.294960 | 0.363266 | +0.068306 | 81.20% |
-| MoE | 2.129764 | 2.509566 | +0.379802 | 84.87% |
-| Head | 0.417804 | 0.519750 | +0.101946 | 80.39% |
-| Unassigned difference | 0.000000 | -0.000739 | -0.000739 | — |
-| Uninterrupted | 4.555521 | 6.278500 | +1.722979 | 72.56% |
+| Embedding | 0.000192 | 0.014314 | +0.014122 | 1.34% |
+| GDP | 1.564045 | 3.271104 | +1.707059 | 47.81% |
+| DSA | 0.963176 | 2.254702 | +1.291526 | 42.72% |
+| Dense | 0.294960 | 0.471987 | +0.177027 | 62.49% |
+| MoE | 10.760644 | 14.014876 | +3.254232 | 76.78% |
+| Head | 0.417804 | 0.602514 | +0.184710 | 69.34% |
+| Isolated sampling | 0.000000 | 0.186928 | +0.186928 | — |
+| Unassigned difference | 0.000000 | 0.136374 | +0.136374 | — |
+| Uninterrupted | 14.000821 | 20.952800 | +6.951979 | 66.82% |
 
-### feedback B1 C4096, 10.00 experts per layer, marker effect +0.0015 ms
-
-| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
-|---|---:|---:|---:|---:|
-| Embedding | 0.000012 | 0.006852 | +0.006840 | 0.18% |
-| GDP | 1.355965 | 2.128272 | +0.772307 | 63.71% |
-| DSA | 0.357016 | 0.751044 | +0.394028 | 47.54% |
-| Dense | 0.294960 | 0.363168 | +0.068208 | 81.22% |
-| MoE | 2.129764 | 2.508721 | +0.378957 | 84.89% |
-| Head | 0.417804 | 0.519750 | +0.101946 | 80.39% |
-| Isolated sampling | 0.000000 | 0.039980 | +0.039980 | — |
-| Unassigned difference | 0.000000 | -0.020386 | -0.020386 | — |
-| Uninterrupted | 4.555521 | 6.297400 | +1.741879 | 72.34% |
-
-## 1797643848-1413d4534e
-
-Uninterrupted timing excludes layer markers. The marker effect compares the medians of the profiled and unmarked replays with identical routes.
-DRAM floors count actual expert unions. Layer durations are start-to-start on a separate replay, followed by isolated embedding and head probes. The signed difference includes measurement variation and sampling on feedback steps if no isolated sampler timing was recorded.
-
-### forward B16 C32768, 58.07 experts per layer, marker effect -0.0019 ms
+### forward B16 C4096, 56.86 experts per layer, marker effect +0.0080 ms
 
 | Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000192 | 0.014316 | +0.014124 | 1.34% |
-| GDP | 1.564045 | 3.276672 | +1.712627 | 47.73% |
-| DSA | 0.963176 | 2.244450 | +1.281274 | 42.91% |
-| Dense | 0.294960 | 0.471611 | +0.176651 | 62.54% |
-| MoE | 5.747356 | 10.598244 | +4.850888 | 54.23% |
-| Head | 0.417804 | 0.602027 | +0.184223 | 69.40% |
-| Unassigned difference | 0.000000 | 0.049580 | +0.049580 | — |
-| Uninterrupted | 8.987533 | 17.256900 | +8.269367 | 52.08% |
+| Embedding | 0.000192 | 0.014314 | +0.014122 | 1.34% |
+| GDP | 1.564045 | 3.274406 | +1.710361 | 47.77% |
+| DSA | 0.504424 | 1.549867 | +1.045443 | 32.55% |
+| Dense | 0.294960 | 0.471878 | +0.176918 | 62.51% |
+| MoE | 5.656780 | 10.388819 | +4.732039 | 54.45% |
+| Head | 0.417804 | 0.602514 | +0.184710 | 69.34% |
+| Unassigned difference | 0.000000 | 0.013402 | +0.013402 | — |
+| Uninterrupted | 8.438205 | 16.315200 | +7.876995 | 51.72% |
 
-### feedback B16 C32768, 124.67 experts per layer, marker effect -0.0102 ms
-
-| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
-|---|---:|---:|---:|---:|
-| Embedding | 0.000192 | 0.014316 | +0.014124 | 1.34% |
-| GDP | 1.564045 | 3.271645 | +1.707600 | 47.81% |
-| DSA | 0.963176 | 2.255408 | +1.292232 | 42.71% |
-| Dense | 0.294960 | 0.471659 | +0.176699 | 62.54% |
-| MoE | 10.760644 | 14.188722 | +3.428078 | 75.84% |
-| Head | 0.417804 | 0.602027 | +0.184223 | 69.40% |
-| Isolated sampling | 0.000000 | 0.186904 | +0.186904 | — |
-| Unassigned difference | 0.000000 | 0.153820 | +0.153820 | — |
-| Uninterrupted | 14.000821 | 21.144500 | +7.143679 | 66.21% |
-
-### forward B16 C4096, 56.86 experts per layer, marker effect +0.0031 ms
+### feedback B16 C4096, 123.53 experts per layer, marker effect +0.0014 ms
 
 | Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000192 | 0.014316 | +0.014124 | 1.34% |
-| GDP | 1.564045 | 3.275954 | +1.711909 | 47.74% |
-| DSA | 0.504424 | 1.549670 | +1.045246 | 32.55% |
-| Dense | 0.294960 | 0.471550 | +0.176590 | 62.55% |
-| MoE | 5.656780 | 10.568129 | +4.911349 | 53.53% |
-| Head | 0.417804 | 0.602027 | +0.184223 | 69.40% |
-| Unassigned difference | 0.000000 | 0.019255 | +0.019255 | — |
-| Uninterrupted | 8.438205 | 16.500900 | +8.062695 | 51.14% |
-
-### feedback B16 C4096, 123.53 experts per layer, marker effect -0.0130 ms
-
-| Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
-|---|---:|---:|---:|---:|
-| Embedding | 0.000192 | 0.014316 | +0.014124 | 1.34% |
-| GDP | 1.564045 | 3.271898 | +1.707853 | 47.80% |
-| DSA | 0.504424 | 1.549735 | +1.045311 | 32.55% |
-| Dense | 0.294960 | 0.471715 | +0.176755 | 62.53% |
-| MoE | 10.674484 | 14.071000 | +3.396516 | 75.86% |
-| Head | 0.417804 | 0.602027 | +0.184223 | 69.40% |
-| Isolated sampling | 0.000000 | 0.186904 | +0.186904 | — |
-| Unassigned difference | 0.000000 | 0.185605 | +0.185605 | — |
-| Uninterrupted | 13.455909 | 20.353200 | +6.897291 | 66.11% |
+| Embedding | 0.000192 | 0.014314 | +0.014122 | 1.34% |
+| GDP | 1.564045 | 3.271388 | +1.707343 | 47.81% |
+| DSA | 0.504424 | 1.549941 | +1.045517 | 32.54% |
+| Dense | 0.294960 | 0.472010 | +0.177050 | 62.49% |
+| MoE | 10.674484 | 13.900369 | +3.225885 | 76.79% |
+| Head | 0.417804 | 0.602514 | +0.184710 | 69.34% |
+| Isolated sampling | 0.000000 | 0.186928 | +0.186928 | — |
+| Unassigned difference | 0.000000 | 0.164736 | +0.164736 | — |
+| Uninterrupted | 13.455909 | 20.162200 | +6.706291 | 66.74% |
 
 ### Million-token decoder at 149 KiB
 
@@ -440,6 +441,7 @@ used 117 KiB. Job 1797646932 passed the audit of all 60 settings.
 
 ## 1797646932-fe22798253
 
+Per chip, GDP reads 131,072,000 B of the next expert weights. Expert programs read 102,804,480 useful B of the next GDP input (113,614,848 B including padding). The stage floors charge useful bytes to the program that reads them. The total is unchanged.
 Uninterrupted timing excludes layer markers. The marker effect compares the medians of the profiled and unmarked replays with identical routes.
 DRAM floors count actual expert unions. Layer durations are start-to-start on a separate replay, followed by isolated embedding and head probes. The signed difference includes measurement variation and sampling on feedback steps if no isolated sampler timing was recorded.
 
@@ -448,10 +450,10 @@ DRAM floors count actual expert unions. Layer durations are start-to-start on a 
 | Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
 |---|---:|---:|---:|---:|
 | Embedding | 0.000012 | 0.006865 | +0.006853 | 0.17% |
-| GDP | 1.450577 | 2.132655 | +0.682078 | 68.02% |
+| GDP | 1.505787 | 2.132655 | +0.626868 | 70.61% |
 | DSA | 1.389208 | 2.647370 | +1.258162 | 52.48% |
 | Dense | 0.294960 | 0.363784 | +0.068824 | 81.08% |
-| MoE | 2.129764 | 2.551401 | +0.421637 | 83.47% |
+| MoE | 2.074554 | 2.551401 | +0.476847 | 81.31% |
 | Head | 0.417804 | 0.519715 | +0.101911 | 80.39% |
 | Unassigned difference | 0.000000 | 0.010009 | +0.010009 | — |
 | Uninterrupted | 5.682325 | 8.231800 | +2.549475 | 69.03% |
@@ -461,16 +463,16 @@ DRAM floors count actual expert unions. Layer durations are start-to-start on a 
 | Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
 |---|---:|---:|---:|---:|
 | Embedding | 0.000012 | 0.006865 | +0.006853 | 0.17% |
-| GDP | 1.450577 | 2.131773 | +0.681196 | 68.05% |
+| GDP | 1.505787 | 2.131773 | +0.625986 | 70.64% |
 | DSA | 1.389208 | 2.657368 | +1.268160 | 52.28% |
 | Dense | 0.294960 | 0.363460 | +0.068500 | 81.15% |
-| MoE | 2.129764 | 2.552737 | +0.422973 | 83.43% |
+| MoE | 2.074554 | 2.552737 | +0.478183 | 81.27% |
 | Head | 0.417804 | 0.519715 | +0.101911 | 80.39% |
 | Isolated sampling | 0.000000 | 0.039996 | +0.039996 | — |
 | Unassigned difference | 0.000000 | 0.001085 | +0.001085 | — |
 | Uninterrupted | 5.682325 | 8.273000 | +2.590675 | 68.69% |
 
-## 1797643955-1413d4534e
+## 1797646190-150c04e8f2
 
 FPU floors use useful matmul work. Synchronized stage timings include host waits absent from uninterrupted prompt measurements.
 
@@ -479,39 +481,45 @@ FPU floors use useful matmul work. Synchronized stage timings include host waits
 | Stage | Floor (s) | Measured (s) | Gap (s) | Utilization |
 |---|---:|---:|---:|---:|
 | Embedding | 0.000000 | 0.000138 | +0.000138 | — |
-| GDP | 0.000849 | 0.013442 | +0.012593 | 6.31% |
-| DSA | 0.000134 | 0.003189 | +0.003054 | 4.21% |
-| Dense | 0.000127 | 0.001715 | +0.001588 | 7.41% |
-| MoE | 0.001335 | 0.035799 | +0.034464 | 3.73% |
-| Head | 0.000003 | 0.000539 | +0.000536 | 0.49% |
-| Unassigned difference | 0.000000 | -0.007974 | -0.007974 | — |
-| Uninterrupted | 0.002447 | 0.046847 | +0.044400 | 5.22% |
+| GDP | 0.000849 | 0.013453 | +0.012604 | 6.31% |
+| DSA | 0.000134 | 0.003202 | +0.003068 | 4.20% |
+| Dense | 0.000127 | 0.001733 | +0.001606 | 7.33% |
+| MoE | 0.001335 | 0.035743 | +0.034409 | 3.73% |
+| Head | 0.000003 | 0.000541 | +0.000538 | 0.49% |
+| Unassigned difference | 0.000000 | -0.007960 | -0.007960 | — |
+| Uninterrupted | 0.002447 | 0.046849 | +0.044402 | 5.22% |
+
+Prompt throughput 2,732.18 tokens/s.
 
 ### Cold prompt 4096
 
 | Stage | Floor (s) | Measured (s) | Gap (s) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000000 | 0.001948 | +0.001948 | — |
-| GDP | 0.027157 | 0.121864 | +0.094707 | 22.28% |
-| DSA | 0.005683 | 0.076586 | +0.070903 | 7.42% |
-| Dense | 0.004067 | 0.015979 | +0.011912 | 25.45% |
-| MoE | 0.042706 | 0.215262 | +0.172557 | 19.84% |
-| Head | 0.000003 | 0.000546 | +0.000544 | 0.48% |
-| Unassigned difference | 0.000000 | -0.008418 | -0.008418 | — |
-| Uninterrupted | 0.079615 | 0.423767 | +0.344152 | 18.79% |
+| Embedding | 0.000000 | 0.001953 | +0.001953 | — |
+| GDP | 0.027157 | 0.117679 | +0.090522 | 23.08% |
+| DSA | 0.005683 | 0.076192 | +0.070510 | 7.46% |
+| Dense | 0.004067 | 0.015935 | +0.011868 | 25.52% |
+| MoE | 0.042706 | 0.212156 | +0.169451 | 20.13% |
+| Head | 0.000003 | 0.000543 | +0.000540 | 0.49% |
+| Unassigned difference | 0.000000 | -0.004852 | -0.004852 | — |
+| Uninterrupted | 0.079615 | 0.419607 | +0.339991 | 18.97% |
+
+Prompt throughput 9,761.52 tokens/s.
 
 ### Cold prompt 32768
 
 | Stage | Floor (s) | Measured (s) | Gap (s) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000000 | 0.016163 | +0.016163 | — |
-| GDP | 0.217256 | 0.977020 | +0.759764 | 22.24% |
-| DSA | 0.055148 | 0.921608 | +0.866461 | 5.98% |
-| Dense | 0.032538 | 0.128851 | +0.096313 | 25.25% |
-| MoE | 0.341645 | 1.722468 | +1.380823 | 19.83% |
-| Head | 0.000003 | 0.000551 | +0.000548 | 0.48% |
-| Unassigned difference | 0.000000 | -0.059907 | -0.059907 | — |
-| Uninterrupted | 0.646590 | 3.706754 | +3.060165 | 17.44% |
+| Embedding | 0.000000 | 0.016223 | +0.016223 | — |
+| GDP | 0.217256 | 0.948605 | +0.731349 | 22.90% |
+| DSA | 0.055148 | 0.922214 | +0.867066 | 5.98% |
+| Dense | 0.032538 | 0.130057 | +0.097519 | 25.02% |
+| MoE | 0.341645 | 1.710117 | +1.368472 | 19.98% |
+| Head | 0.000003 | 0.000551 | +0.000549 | 0.48% |
+| Unassigned difference | 0.000000 | -0.062364 | -0.062364 | — |
+| Uninterrupted | 0.646590 | 3.665403 | +3.018814 | 17.64% |
+
+Prompt throughput 8,939.81 tokens/s.
 
 ### Extension from a cached prefix
 
@@ -519,14 +527,14 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 
 | Prefix | New | Expert reads | FPU | DRAM min | DRAM disjoint | Measured | Utilization |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 4096 | 128 | 6632 | 2.509 | 21.757 | 21.790 | 52.540 | 41.41% |
-| 4096 | 512 | 9486 | 10.030 | 29.434 | 29.466 | 109.967 | 26.77% |
-| 4096 | 2048 | 11988 | 40.134 | 36.177 | 36.210 | 277.675 | 14.45% |
-| 4096 | 4096 | 12579 | 80.321 | 37.791 | 37.823 | 445.715 | 18.02% |
-| 28672 | 128 | 6305 | 2.552 | 20.977 | 21.403 | 57.238 | 36.65% |
-| 28672 | 512 | 9884 | 10.200 | 30.602 | 31.028 | 120.784 | 25.34% |
-| 28672 | 2048 | 11850 | 40.812 | 35.905 | 36.331 | 301.180 | 13.55% |
-| 28672 | 4096 | 12455 | 81.677 | 37.556 | 37.982 | 487.943 | 16.74% |
+| 4096 | 128 | 6632 | 2.509 | 21.757 | 21.790 | 52.385 | 41.53% |
+| 4096 | 512 | 9486 | 10.030 | 29.434 | 29.466 | 110.082 | 26.74% |
+| 4096 | 2048 | 11988 | 40.134 | 36.177 | 36.210 | 277.601 | 14.46% |
+| 4096 | 4096 | 12579 | 80.321 | 37.791 | 37.823 | 441.295 | 18.20% |
+| 28672 | 128 | 6305 | 2.552 | 20.977 | 21.403 | 57.322 | 36.59% |
+| 28672 | 512 | 9884 | 10.200 | 30.602 | 31.028 | 120.771 | 25.34% |
+| 28672 | 2048 | 11850 | 40.812 | 35.905 | 36.331 | 301.285 | 13.55% |
+| 28672 | 4096 | 12455 | 81.677 | 37.556 | 37.982 | 483.705 | 16.89% |
 
 ### Previous million-token prompt
 
@@ -2090,3 +2098,23 @@ before signaling TP_READY. The final gather still waits for
 epoch since it has no initial gather. Check via paired full
 replay before retaining. SWE-100 queue follows conversation
 checks and the intermediate profile reruns.
+
+02:34 UTC. 1797647431 47a3c855e2 (55 s) and 1797647486
+d1b8a33272 (105 s), 4096/32768 sampled on the release.
+B1 6.2186/6.3668, B16 20.1622/20.9528 ms. B1 vs 1797643792
+at 32768 improves 95.9 µs. GDP time 2128→1952 µs although
+expert time rises 2506→2584. B16 improves 192 µs vs the
+earlier 117 and 149 KiB transition's 1797643848. Attribute
+useful staged weights to the fetching programs, including
+shadow precision, column rotation and the 5 extra protected
+layers at 1M. Total unchanged, standard B1 net shift 11.56 µs
+from expert to GDP, 1M 55.21 µs. CPU estimate .05 h, elapsed
+.035 h including report refresh, 288+7 checks. Separate studies
+of B16 timing .50 agent h, T4096 W2/TP .60 agent h in progress.
+
+1797647591 d1b8a33272 31 s. B16 DSA T16 at depths 4/6/8
+saves 6.72/4.94/7.31 µs on L5 at 32768, 4.75/3.52/7.93
+at 4096, 7.86/6.15/5.82 at 511. All 12 cache checks passed.
+At depth 8 W2 math 9.25→4.80 µs and median normalized W1
+math 20.62→10.60 µs, but W1 completion 59.12→58.81.
+Check all 8 layers, estimated .058 ms saved at depth 8.

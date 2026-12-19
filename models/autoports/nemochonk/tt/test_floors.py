@@ -4,7 +4,7 @@
 import unittest
 
 from ..floors import prefill
-from ..report_speed import includes_recurrence
+from ..report_speed import DRAM, decode_floor, includes_recurrence, tail_bytes
 
 
 class Floors(unittest.TestCase):
@@ -22,6 +22,20 @@ class Floors(unittest.TestCase):
                 self.assertFalse(includes_recurrence({}, length))
                 with self.assertRaises((ValueError, AssertionError)):
                     includes_recurrence({"recurrence_s": added * 0.99}, length)
+
+    def test_program_reads(self):
+        self.assertEqual(tail_bytes(0), (0, 0))
+        self.assertEqual(tail_bytes(4), (2979840, 3293184))
+        self.assertEqual(tail_bytes(6), (4469760, 4939776))
+        raw = {name: 500 for names in DRAM.values() for name in names}
+        raw["wide norm"] = 101
+        base = decode_floor(raw)
+        moved = decode_floor(raw, (20 * 40 * 80 * 2048, 28 * 4469760, 28 * 4939776))
+        self.assertAlmostEqual(sum(base.values()), sum(moved.values()))
+        self.assertAlmostEqual(moved["M"] - base["M"], 0.01156)
+        self.assertAlmostEqual(base["E"] - moved["E"], 0.01156)
+        with self.assertRaises(ValueError):
+            tail_bytes(7)
 
     def test_extension(self):
         for start in (32768, 1044480):
