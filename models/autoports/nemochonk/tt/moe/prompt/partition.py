@@ -448,6 +448,12 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 # output cannot keep the next K piece from retiring.
                 op = kernels[-2 if k == 24 else -1]
                 op.defines = [*op.defines, ("NEMO_EARLY_PIECES", "1")]
+            if full and (full.tagged_input & (1 if k == 24 else 2)):
+                assert rows == 4096 and full.gate_readers == 2 and full.projection_ahead == 4
+                # Gate projections run on the weight reader. Latent
+                # projections run on the writer. Leave all tilers alone.
+                op = kernels[-2 if k == 24 else -1]
+                op.defines = [*op.defines, ("NEMO_TAGGED_INPUT", "1")]
             if full and full.gate_readers and k == 24:
                 assert full.gate_readers in (1, 2) and full.gate_panels and full.stream_plan
                 assert full.projection_ahead == 4 and not Pipeline.assemble_up

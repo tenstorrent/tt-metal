@@ -60,6 +60,8 @@ class Prompt:
     hidden_reader = False
     expanded_l1 = False
     combine_gains = False
+    tagged_input = 0
+    input_mix = 0
     local_pack = False
     feed = 0
     packed_shared = None
@@ -141,6 +143,8 @@ class Prompt:
             "hidden_reader",
             "expanded_l1",
             "combine_gains",
+            "tagged_input",
+            "input_mix",
             "local_pack",
         ):
             value = (self.local_reads or {}).get(name, getattr(self, name))
@@ -312,6 +316,11 @@ class Prompt:
         if self.expanded_l1 or self.combine_gains:
             assert self.hidden_l1 and self.lane_reuse and self.parallel and self.precise_read
             assert self.overlap_sum and self.stream_tail and self.expand_rows == 64
+        if self.tagged_input or self.input_mix:
+            assert self.tagged_input in (0, 1, 2, 3) and self.input_mix in (0, 2, 3, 4)
+            assert self.hidden_l1 and self.lane_reuse and self.gate_readers == 2
+            assert self.partitioned and self.l1 and self.precise_read and self.precise_stat
+            assert not (self.projection_lead or self.prefetch or self.plane_issue or self.fused_mix)
         if self.prefer_lane:
             assert self.prefer_lane in (2, 4, 8) and self.lane_reuse and not self.lane_bias
         if self.shared_prefix or self.norm_l1:
@@ -484,6 +493,10 @@ class Prompt:
                     k.defines = [*k.defines, ("NEMO_HIDDEN_READER", "1")]
         if side:
             ks[2].defines = [*ks[2].defines, ("EXACT_MIX", "1")]
+            if self.input_mix in (2, 3):
+                # The shortcut workers keep the router scales at 1..3.
+                assert down
+                ks[2].defines = [*ks[2].defines, ("NEMO_FUSED_MIX", "2")]
             if getattr(self.layer.wide, "scalar_mode", None) in ("prompt", "both"):
                 ks[2].defines = [*ks[2].defines, ("NEMO_RMS_SCALE", "1")]
             # CBs 25–28 hold the shared expert projection. CBs 3–11
@@ -610,6 +623,10 @@ class Prompt:
         if self.fused_mix:
             assert read_fp32 and not self.side
             ks[1].defines = [*ks[1].defines, ("NEMO_FUSED_MIX", str(self.fused_mix))]
+        if self.input_mix in (2, 4):
+            # With a separate shortcut this helper only mixes the shared input.
+            assert self.spares and not shortcut
+            ks[1].defines = [*ks[1].defines, ("NEMO_FUSED_MIX", "2")]
         if self.precise_stat:
             assert read_fp32
             ks[1].defines = [*ks[1].defines, ("NEMO_DISTINCT_RMS", "1")]

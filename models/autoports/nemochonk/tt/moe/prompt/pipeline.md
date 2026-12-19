@@ -286,3 +286,47 @@ and `full64` accept the suffix `-one` or `-late2`. The two
 Use `--profile --stalls` to check the programmed channels and
 restoration on each rank. Compare full-model traces to determine
 the effect of inherited state.
+
+## T4096 gate and latent projection reads
+
+At layer 5 in job 1797642414, `reader4-both` completed both
+normalizations at 1.41–1.44 ms. The last sampled projection workers
+finished at 1.71–1.72 ms, the planner at 1.755 ms and the first
+expert W2 group started by 1.856 ms. The program finished at
+7.821/7.609 ms on layers 5/27. All 14 snapshots matched. For
+`expanded_l1`, the checked launch writes out the actual CB14 input
+to preserve the routed-output comparison. A separate launch omits
+the copy, checks the final output again and supplies all timings.
+
+Each of 16 gate and 24 latent workers reads 25,165,824 B from 16
+tilers. At 32 B/cycle and 1.35 GHz, the latent traffic alone needs
+at least 874 µs per tiler. The four K pieces currently serialize
+four barriers on each of 128 blocks per worker. Saving 2–3 µs per
+block would recover 256–384 µs. Earlier input normalization is also
+needed to reach the upper part of this range. Job 1797607945 saved
+about 280 µs on the exact rounded mixes but delayed the planner
+by 160 µs. Job 1797623013 overlapped projection blocks while
+retaining the four barriers inside each. The present trial targets
+the barriers inside one block. Joint target 120–250 µs per layer.
+Engineering estimate 0.14 h, host implementation and checks 0.06 h,
+device comparison estimate 0.03 h.
+
+Set `tagged_input` in `Prompt.local_reads` to 1 for gate, 2 for
+latent or 3 for both. One 96-tile turn of CB27 holds four 24-tile
+pieces, each with its own transaction ID. The same worker publishes
+them in K order, restores read ID zero and drains all reads before
+acknowledging the tiler. Consuming all four pieces is a dependency
+of that block's output. CB16 remains untouched until the expert
+phase. No new bytes are reserved. Profiled peak stays 747,648 B.
+Optional `input_mix` values 2, 3 and 4 select the rounded SFPU
+sequence on both inputs, the shortcut alone or shared input alone.
+All use independent product roundings and the existing reduction.
+
+Run `python3 -I -B -S tt/moe/prompt/verify_tagged.py` for all 24
+completion orders over 128 blocks on 40 workers. The scratch host
+build also exercised eight real projection loops with mocked NoC
+and CB calls under ASan and UBSan. All 190 prior descriptor cases
+were unchanged. Use the T4096 payload above with
+`--expert-pipeline all_late2 reader4-both tag1 tag2 tag3 tag0-mix tag3-mix tag3-shortcut tag3-shared`.
+For 28-layer comparisons add the same flags to
+`hidden4_reader_both_pack` with `local_pack=True`.

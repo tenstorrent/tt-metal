@@ -47,6 +47,7 @@ def schedules():
     all_three = dict(both, lane_reuse=96)
     compact = dict(all_three, compact_split=True)
     local = dict(compact, norm_l1=24)
+    handoff = dict(local, prefer_lane=4, hidden_l1=True, hidden_reader=True, expanded_l1=True, combine_gains=True)
     # The last two columns select the W1 activation and first normalized panel.
     return {
         "all_late2": ({}, 0, 128),
@@ -67,6 +68,12 @@ def schedules():
         "packet": (dict(local, plane_issue=1), 0, 128),
         "queue": (dict(local, plane_issue=2), 0, 128),
         "queue-large": (dict(local, plane_issue=3), 0, 128),
+        **{
+            f"tag{tag}{suffix}": (dict(handoff, tagged_input=tag, input_mix=mix), 2, 128)
+            for tag in (0, 1, 2, 3)
+            for suffix, mix in (("", 0), ("-mix", 2), ("-shortcut", 3), ("-shared", 4))
+            if tag or mix
+        },
         **{
             f"hidden{skew or ''}{suffix}": (dict(local, prefer_lane=skew, hidden_l1=True), pack, 128)
             for skew in (0, 4, 8)

@@ -1,4 +1,4 @@
-Current item: Compare T128 production response channels and bound long decode prefetch | Started 2026-12-19T01:10:43Z | Next: Check B16 split exchange, six-worker interference and direct T4096 transfers | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
+Current item: Qualify tagged T4096 projections and million-token index prefetch | Started 2026-12-19T01:12:08Z | Next: Select B16 TP, measure six-core interference and hidden transfers | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2264,3 +2264,11 @@ pages per worker move 4.19/8.39 MB from the scan (8.19/16.38 µs
 at peak per chip). Expect 5–12 µs/layer if table fanout and
 bandwidth allow. Estimate .12 h CPU + .06 h board. Preserve the
 current page until all ranks have published. No arithmetic change.
+
+01:12 UTC. 1797642552 50b7941d71 124 s. Production T128 first/
+last controls 42.706/42.812 ms, lag 39.674, full64_one 35.901,
+gate64_one 36.347, lag_gate64_late2 36.494, full 45.628. The
+new best won all 28 comparisons, saving 135 µs/layer vs lag.
+Paired channel hook .008 h. Tagged T4096 setup .06 h incl 122880
+ordered input turns, ASan/UBSan on eight projection loops and
+190 unchanged controls. See tt/moe/prompt/pipeline.md for bounds.

@@ -4,6 +4,9 @@
 #include "route_slice.hpp"
 #include "shared_width.hpp"
 #include "events.hpp"
+#ifdef NEMO_TAGGED_INPUT
+#include "tagged_input.hpp"
+#endif
 #if defined(NEMO_STREAM_SHARED) && NEMO_SPLIT_SHARED == 2
 #include "hidden_io.hpp"
 #endif
@@ -169,6 +172,17 @@ void collect(uint32_t start, uint32_t index) {
     constexpr uint32_t lanes = 16 / NEMO_PROJECTION_PIECES;
     const uint32_t row = fetch_row(start, index);
     const uint32_t src = get_write_ptr(16) + (row / 32 % 16) * 6 * 2048;
+#ifdef NEMO_TAGGED_INPUT
+    static_assert(batch == 4096 && blocks == 1 && lanes == 4 && (role == 24 || role == 32));
+    if (!start) {
+        // A gate worker has already drained all BF16 projection weights.
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+    }
+    tagged_input::collect(index, [&](uint32_t lane) {
+        const auto xy = arg(tilers + stripe(lane, row));
+        return get_noc_addr(xy >> 16, xy & 65535, src);
+    });
+#else
     for (uint32_t begin = 0; begin < 16; begin += lanes) {
         cb_reserve_back(27, lanes * 6);
         const uint32_t buf = get_write_ptr(27);
@@ -180,6 +194,7 @@ void collect(uint32_t start, uint32_t index) {
         noc_async_read_barrier();
         cb_push_back(27, lanes * 6);
     }
+#endif
 #else
     cb_reserve_back(27, 96);
     const uint32_t buf = get_write_ptr(27);
