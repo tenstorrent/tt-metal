@@ -13,7 +13,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
-from .profiles import DECODE_AUX, EXTENDED, MILLION, PROFILES, STANDARD
+from .profiles import DECODE_AUX, EXTENDED, MILLION, POOL_REPLAYS, PROFILES, STANDARD
 
 DEFAULT_ROOT = Path(os.environ.get("TT_METAL_HOME", Path(__file__).resolve().parents[4])) / "models/autoports/nemochonk"
 GPQA = ("gpqa10", "gpqa198")
@@ -27,6 +27,7 @@ ACTIONS = {
     "decode": ("standard", "million"),
     "decode-one": ("standard",),
     **dict.fromkeys(DECODE_AUX, ("standard",)),
+    **dict.fromkeys(POOL_REPLAYS, ("standard",)),
     "prompt": ("standard", "million"),
     "accuracy": tuple(PROFILES),
     "carry": ("million",),
@@ -122,8 +123,8 @@ def command(a):
         # Keep the B16 worker settings for every physical sub-batch.
         # Caller can compare these unmarked replays to eval intervals.
         measurement = [str(gold / "short"), "--contexts", "4096", "32768", "65536", "--steps", "16", "--trials", "7"]
-    elif action in ("decode", "decode-one"):
-        kind = "decode"
+    elif action in ("decode", "decode-one") or action in POOL_REPLAYS:
+        kind = action if action in POOL_REPLAYS else "decode"
         if action == "decode-one":
             # Select the physical one-row trace, excluding prompt packing.
             profile = replace(STANDARD, users=1, kv=STANDARD.context)

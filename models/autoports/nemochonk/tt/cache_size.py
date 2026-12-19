@@ -10,6 +10,18 @@ PREFIX_LIMIT = 5 * 1024**3
 SNAPSHOT_BYTES = 32 * 6 * (3 * 704 * 2 + 128 * 64 * 4)
 
 
+def seeded_pool(batch, capacity, context, tokens, active):
+    """Standard B1/B16 traces share the server's context and guard pages."""
+    if capacity != 16 or batch not in (1, 16) or not context or not tokens:
+        raise ValueError("A full worker replay requires B1 or B16, capacity 16 and both pool settings")
+    arena = CacheSize(tokens, capacity)
+    if active <= 0 or active > context or ((active + BLOCK - 1) // BLOCK) * batch * BLOCK > tokens:
+        raise ValueError("Seeded rows and feedback must fit both the page table and physical KV")
+    if arena.compact:
+        raise ValueError("Standard worker pool replay requires BF16 KV")
+    return arena
+
+
 def default_tokens(users, context):
     """Use the 5 GiB BF16 pool for concurrent requests, allowing a longer single sequence."""
     return max(context, min(users * context, PREFIX_LIMIT // 10240))

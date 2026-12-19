@@ -308,6 +308,40 @@ class Release(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         launch.options(args)
 
+    def test_full_worker_replays(self):
+        from ..tt.cache_size import seeded_pool
+
+        standard = launch.options(release.STANDARD.server())
+        for b in (1, 16):
+            mod, cmd = release.command(release.options([f"pool-b{b}"]))
+            self.assertEqual(mod, "offline")
+            opt, args = offline.resolve(cmd)
+            self.assertEqual(launch.weight_environment(opt), launch.weight_environment(standard))
+            self.assertEqual(args[0], "tt.bench")
+            for flag, value in (
+                ("batch", b),
+                ("capacity", 16),
+                ("pool-tokens", 589312),
+                ("pool-context", 73728),
+                ("profile", 80),
+            ):
+                self.assertEqual(args[args.index("--" + flag) + 1], str(value))
+            self.assertIn("instrumentation", args)
+            self.assertIn("--server-weights", args)
+            self.assertEqual(seeded_pool(b, 16, 73728, 589312, 32896), release.STANDARD.arena)
+            for override in ("--pool-context=16384", "--pool-tokens=589312"):
+                with self.assertRaises(ValueError):
+                    offline.resolve([*cmd, override])
+        for bad in (
+            (16, 16, 73728, 589312, 36833),
+            (1, 16, 73728, 589312, 73729),
+            (1, 16, None, 589312, 32768),
+            (1, 16, 73728, 589824, 32768),
+            (1, 1, 73728, 589312, 32768),
+        ):
+            with self.assertRaises(ValueError):
+                seeded_pool(*bad)
+
     def test_intermediate_replays(self):
         standard = launch.options(release.STANDARD.server())
         for b in (2, 4, 8):

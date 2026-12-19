@@ -111,6 +111,7 @@ class Profile:
         return self.geometry() + self.scheduler() + self.model()
 
 
+POOL_REPLAYS = {"pool-b1": 1, "pool-b16": 16}
 DECODE_AUX = {f"decode-b{n}": n for n in (2, 4, 8)}
 STANDARD = Profile("standard", 16, 73728, 589312)
 CONVERSATION = Profile("conversation", 16, 131072, 983040, 32)

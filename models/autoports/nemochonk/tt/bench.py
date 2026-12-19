@@ -40,6 +40,13 @@ def run(mesh, args):
     size = max(args.contexts) + args.trials * args.steps + 16
     ckpt = Checkpoint(snapshot_path())
     batch = args.batch
+    pool = None
+    if args.pool_context is not None or args.pool_tokens is not None:
+        from .cache_size import seeded_pool
+
+        if not args.server_weights or args.page_order:
+            raise ValueError("Pool replay requires standard server weights and sequential pages")
+        pool = seeded_pool(batch, args.capacity, args.pool_context, args.pool_tokens, size)
     if args.server_weights:
         from ..serving import adapter
 
@@ -50,7 +57,7 @@ def run(mesh, args):
         mesh,
         ckpt,
         args.capacity or batch,
-        size,
+        args.pool_context if pool else size,
         cache_dir=args.cache,
         stage_spares=args.compare_schedules in compare_schedules.GDP_SPARE,
     )
@@ -151,12 +158,15 @@ def run(mesh, args):
         mem.largest_contiguous_bytes_free_per_bank,
     )
     pages = (size + 31) // 32
-    cache = model.allocate_kv_cache(pages * batch + (batch if args.server_weights else 1), 32)
+    # Logical rows stay compact and contiguous. Keep all unaddressed pages
+    # resident as in the actual worker, including one guard per slot.
+    blocks = pool.slots // 32 if pool else pages * batch + (batch if args.server_weights else 1)
+    cache = model.allocate_kv_cache(blocks, 32)
     if args.server_weights and expert_bytes == 896:
         from .cache_size import CacheSize
 
-        arena = CacheSize(pages * batch * 32, batch, bf16_million=model.bf16_million)
-        adapter.verify_split(model, cache, arena, (pages + 1) * batch * 32)
+        arena = pool or CacheSize(pages * batch * 32, batch, bf16_million=model.bf16_million)
+        adapter.verify_split(model, cache, arena, blocks * 32)
     rt = Runtime(mesh)
 
     def replay(model, args, verify):
@@ -188,7 +198,10 @@ def measure_model(
     tokens = rt.zeros(1, 32, unsigned=True)
     pos = rt.zeros(1, 32)
     ids = rt.zeros(1, 32)
-    table = rt.zeros(batch, (pages + 31) // 32 * 32)
+    width = ((args.pool_context + 1023) // 1024) * 32 if args.pool_context else (pages + 31) // 32 * 32
+    if args.pool_context:
+        print("Server pool replay", batch, args.capacity, args.pool_tokens, args.pool_context, width, flush=True)
+    table = rt.zeros(batch, width)
     host = torch.zeros(batch, table.shape[-1], dtype=torch.int32)
     host[:, :pages] = torch.arange(1, batch * pages + 1, dtype=torch.int32).reshape(batch, pages)
     if mapping is not None:
@@ -548,6 +561,8 @@ def main():
     p.add_argument("--trials", type=int, default=5)
     p.add_argument("--steps", type=int, default=8)
     p.add_argument("--batch", type=int, choices=[1, 2, 4, 8, 16], default=1)
+    p.add_argument("--pool-tokens", type=int, help="Physical KV allocation before per-user guards")
+    p.add_argument("--pool-context", type=int, help="Worker maximum length for decode page tables")
     p.add_argument("--capacity", type=int, choices=(16,), help="Allocate the sixteen-user worker for sub-batch timing")
     p.add_argument("--profile", type=int, default=0, help="Number of untimed boundary timing samples")
     p.add_argument("--compact", action=argparse.BooleanOptionalAction, default=True)

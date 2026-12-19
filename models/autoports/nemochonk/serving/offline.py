@@ -13,10 +13,12 @@ import tempfile
 from pathlib import Path
 
 from . import launch
-from .profiles import DECODE_AUX
+from .profiles import DECODE_AUX, POOL_REPLAYS
+
+BUCKETS = {**DECODE_AUX, **POOL_REPLAYS}
 
 MODULES = {
-    **dict.fromkeys(DECODE_AUX, "tt.bench"),
+    **dict.fromkeys(BUCKETS, "tt.bench"),
     "decode": "tt.bench",
     "prompt": "tt.bench_prompt",
     "gdp": "tt.bench_prompt",
@@ -28,6 +30,8 @@ RESERVED = {
     "--batch",
     "--server-weights",
     "--capacity",
+    "--pool-tokens",
+    "--pool-context",
     "--context",
     "--kv-tokens",
     "--cache",
@@ -85,16 +89,18 @@ def resolve(argv):
         if not (opt.shadow_v and opt.dual and opt.prefill_4096 and opt.chunk == 4096 and "--parts" in rest):
             raise ValueError("Rolling projection comparison requires mixed GDP, split experts and T4096 profiling")
         rest.extend(["--paired-mode", str(MODE | (1 << 36) | (1 << 62))])
-    if kind == "decode" or kind in DECODE_AUX:
-        if kind in DECODE_AUX and opt.users != 16:
+    if kind == "decode" or kind in BUCKETS:
+        if kind in BUCKETS and opt.users != 16:
             raise ValueError("Intermediate traces require the 16-slot release worker")
         if striped or opt.users not in (1, 2, 4, 8, 16):
             raise ValueError("Seeded decode uses one physical batch and no long prompt options")
-        # The generator reserves enough seeded KV for the measured
-        # contexts, replay steps and guard. No prompt or prefix slots.
-        flags = dict(batch=DECODE_AUX.get(kind, opt.users), trace_bytes=opt.trace_bytes, ring_kib=opt.ring_kib)
-        if kind in DECODE_AUX:
+        # The standard pool replays preserve both the worker capacity
+        # and full physical KV arena, even during single-row sampling.
+        flags = dict(batch=BUCKETS.get(kind, opt.users), trace_bytes=opt.trace_bytes, ring_kib=opt.ring_kib)
+        if kind in BUCKETS:
             flags["capacity"] = opt.users
+        if kind in POOL_REPLAYS:
+            flags.update(pool_tokens=opt.kv_tokens, pool_context=opt.context)
         rest.append("--server-weights")
         if opt.page_order:
             flags["page_order"] = opt.page_order
