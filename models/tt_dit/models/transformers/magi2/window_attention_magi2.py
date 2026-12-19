@@ -405,9 +405,10 @@ def refiner_window_attention(
     program_config: ttnn.SDPAProgramConfig,
     compute_kernel_config: ttnn.DeviceComputeKernelConfig,
     ccl_core_grid_offset: tuple[int, int],
+    union_walk: bool = False,
 ) -> ttnn.Tensor:
     """q [1, Hq, rows, D], k / v [1, Hkv, rows, D] (GQA, Hq a multiple of Hkv) in `RefinerWindowLayout` rows ->
-    [1, Hq, rows, D] bf16, the text rows included."""
+    [1, Hq, rows, D] bf16, the text rows included. union_walk: the op's union_walk (same output)."""
     buf_k, buf_v = gather_buffers(ccl_manager, k, sp_axis)
     side_q = _side_q(q, routing, ccl_manager, sp_axis)
     side_out = _side_out(ccl_manager, q.shape[1], side_q.shape[2], q.shape[3])
@@ -435,6 +436,7 @@ def refiner_window_attention(
         kv_chains=False,
         side_q=side_q,
         side_out=side_out,
+        union_walk=union_walk,
     )
     ttnn.deallocate(side_q)
     g = all_gather(ccl_manager, side_out, dim=1, mesh_axis=sp_axis)  # [1, sp * H, Ts, D + 64]

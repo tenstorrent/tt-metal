@@ -251,7 +251,8 @@ class RefinerAttention(Module):
             dev, q_chunk=BLOCK, k_chunk=K_CHUNK, reserve="column", worker=WORKER_GRID
         )
         self._program_configs = {K_CHUNK: self.program_config}  # K chunk -> program config
-        self.kv8 = False  # K / V in bfloat8_b (low precision)
+        # K / V in bfloat8_b (low precision); the op's union_walk with it (faster there, slower with bf16 K / V)
+        self.kv8 = False
 
     def qkv_gate_weight(self) -> ttnn.Tensor:
         """This device's qkv and gate columns side by side, [4096, local qkv + 32] (the video blocks in multi-modality
@@ -291,7 +292,8 @@ class RefinerAttention(Module):
                                                             reserve="column", worker=WORKER_GRID)[0]  # fmt: skip
         out = refiner_window_attention(q, k, v, seq.routing, ccl_manager=self.layout.ccl_manager,
                                        sp_axis=self.layout.sp_axis, program_config=self._program_configs[seq.k_chunk],
-                                       compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=self.ccl_offset)  # fmt: skip
+                                       compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=self.ccl_offset,
+                                       union_walk=self.kv8)  # fmt: skip
         for t in (q, k, v):
             ttnn.deallocate(t)
         return out
