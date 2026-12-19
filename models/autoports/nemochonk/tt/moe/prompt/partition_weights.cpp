@@ -6,6 +6,12 @@
 
 #include "partition_probe.hpp"
 #include "events.hpp"
+#ifdef NEMO_PEER_READS
+#if !defined(NEMO_DUAL_EXPERT) || defined(NEMO_PLANE_ISSUE) || defined(NEMO_READER_STORE) || NEMO_ROW_GATHER == 4
+#error "Peer reads need a dedicated dual-plane reader"
+#endif
+#include "peer_reads.hpp"
+#endif
 #ifdef NEMO_PLANE_ISSUE
 #if !defined(NEMO_DUAL_EXPERT) || defined(NEMO_READER_STORE) || NEMO_ROW_GATHER == 4
 #error "Independent plane issue needs the dedicated split expert reader"
@@ -109,6 +115,13 @@ void kernel_main() {
 #endif
     events::Stalls waits;
     waits.start();
+#ifdef NEMO_PEER_READS
+    const auto peers = peer_reads::assigned();
+    if constexpr (peer_reads::tagged) {
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+        noc_async_read_set_trid(0);
+    }
+#endif
 #ifdef NEMO_PLANE_ISSUE
     plane_dma::start();
 #endif
@@ -154,6 +167,11 @@ void kernel_main() {
             }
         }
         waits.charge(1);
+#ifdef NEMO_PEER_READS
+        if (peers > 1) {
+            peer_reads::assist(peers, g, waits);
+        }
+#endif
 #if NEMO_ROW_GATHER == 4
         local_column::fill(records, lane, i, groups);
 #endif
@@ -165,6 +183,11 @@ void kernel_main() {
         }
 #endif
         noc_async_read_barrier();
+#if NEMO_PEER_READS == 1
+        if (peers > 1) {
+            noc_semaphore_set(peer_reads::complete(), g + 1);
+        }
+#endif
         cb_push_back(1, 128);
         cb_push_back(2, 96);
 #if NEMO_READER_STORE == 3

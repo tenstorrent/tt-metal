@@ -115,6 +115,42 @@ def schedules():
         "join-late": (dict(handoff, split_expand=2), 2, 128),
         "join64-late": (dict(handoff, split_expand=2, norm_prefix=64), 2, 128),
         **{
+            f"{base}-peer{suffix}": (dict(handoff, **settings, peer_reads=split, **options), 2, 128)
+            for base, settings in (
+                ("prefix32", dict(norm_prefix=32)),
+                ("join64-late", dict(split_expand=2, norm_prefix=64)),
+            )
+            for suffix, split, options in (
+                ("2", (2, 2, 2), {}),
+                ("3", (3, 3, 2), {}),
+                ("4", (4, 4, 2), {}),
+                ("-guard", (4, 4, 2), dict(peer_guard=True)),
+                ("-up", (3, 0, 2), {}),
+                ("-down", (0, 3, 2), {}),
+                ("-joint", (3, 3, 1), {}),
+                ("3-fence8", (3, 3, 2), dict(overlap_scatter=2, early_odd=8)),
+                ("3-fence16", (3, 3, 2), dict(overlap_scatter=2, early_odd=16)),
+            )
+        },
+        **{
+            f"{base}-{suffix}": (dict(handoff, **settings, group_batch=depths, **options), 2, 128)
+            for base, settings in (
+                ("prefix32", dict(norm_prefix=32)),
+                ("join64-late", dict(split_expand=2, norm_prefix=64)),
+            )
+            for suffix, depths, options in (
+                ("batch12", (1, 2), {}),
+                ("batch14", (1, 4), {}),
+                ("batch41", (4, 1), {}),
+                ("batch22", (2, 2), {}),
+                ("batch44", (4, 4), {}),
+                ("peer3-batch14", (1, 4), dict(peer_reads=(3, 3, 2))),
+                ("peer3-batch22", (2, 2), dict(peer_reads=(3, 3, 2))),
+                ("peer3-batch44", (4, 4), dict(peer_reads=(3, 3, 2))),
+                ("peer3-batch44-fence8", (4, 4), dict(peer_reads=(3, 3, 2), overlap_scatter=2, early_odd=8)),
+            )
+        },
+        **{
             f"{base}-{mode}": (dict(handoff, **settings, overlap_scatter=scatter, early_odd=lead), 2, 128)
             for base, settings in (
                 ("prefix32", dict(norm_prefix=32)),
@@ -187,6 +223,47 @@ def schedules():
             )
         },
     }
+
+
+def peer_orders(producers, consumers, limit, guard=False):
+    """Divide the eight peer responses between NoC0 and NoC1 on each worker."""
+    assert len(producers) == len(consumers) == 24 and limit in (2, 3, 4)
+    # Logical worker coordinates estimate directed hops on the 17 x 12
+    # torus. Harvesting can change the estimate. The packets still use
+    # the original translated endpoints and the original CB0 offsets.
+    edges = []
+    for i, dst in enumerate(consumers):
+        for j in range(i % 3, 24, 3):
+            src = producers[j]
+            dx, dy = dst.x - src.x, dst.y - src.y
+            extra = dx % 17 + dy % 12 - (-dx) % 17 - (-dy) % 12
+            if guard:
+                # Leave room for DRAM responses. Penalize an x wrap,
+                # a turn in either of the first two worker columns and
+                # half-torus crossings. The final half-height penalty
+                # covers the busy DRAM injection rows (worker y + 2).
+                extra += 17 * (dx < 0) + 12 * (dy != 0 and dst.x < 2)
+                extra += 6 * (src.x < 5 <= dst.x) + 6 * (dx != 0 and src.y in (0, 1, 4, 6, 9))
+            if extra < 0:
+                edges.append((extra, j, i))
+    # Keep both the producers' return paths and the weight readers'
+    # receive paths bounded. NoC0 still has to move the DRAM operands.
+    offload = [set() for _ in consumers]
+    degree = [0] * 24
+    for _, j, i in sorted(edges):
+        if len(offload[i]) < limit and degree[j] < limit + 1:
+            offload[i].add(j // 3)
+            degree[j] += 1
+
+    def encode(order):
+        # Bank IDs in low-to-high three-bit fields with a stop bit.
+        return (1 << (3 * len(order))) | sum(bank << (3 * p) for p, bank in enumerate(order))
+
+    result = []
+    for i, selected in enumerate(offload):
+        order = [(i // 3 + t) % 8 for t in range(8)]
+        result.append([encode([c for c in order if c in selected]), encode([c for c in order if c not in selected])])
+    return result
 
 
 def lane_order(experts, lookahead, drain=0):

@@ -1,4 +1,4 @@
-Current item: Group sparse attention pilot keys and score adjacent pages together | Started 2026-12-19T04:23:52Z | Next: Review complete auxiliary decode curves and integrate expert trials | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Reduce NoC waits in T4096 expert projection and scatter | Started 2026-12-19T04:25:54Z | Next: Reconcile measured auxiliary decode curves and per-eval gaps | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3268,3 +3268,24 @@ path. Test exact full capture first and then across windows.
 Host address, credit and schedule tests in MULTICAST.md,
 306 + 7 CPU tests pass. Estimated .25–.38 agent h, actual
 .16 plus integration .008. Estimate .06 h device.
+
+#### 04:25 UTC. T4096 expert input and scatter
+
+1797648320 measured 211.855 ms for all 28 join64_late
+experts vs controls 263.894 and 264.216. At ~360–710 µs
+additional savings/layer the opportunity is 10–20 ms. Try
+sharing three stripes of reads between the two data movers
+and batching four groups' setup and notification. The latter
+can remove at most ~1.34 µs reorder or ~1.36 µs publication
+per group, with overlapping intervals. Traffic model suggests
+~65% lower overlap on TP links but a 3–10% higher peak on
+NoC0. Model with 1 µs/group and 13/8 µs TP service relief
+early and late predicts ~9–12 ms. Include an alternate route
+which guards high utilization links. Measure sender service
+and group costs together.
+Actual C++ simulations across 17 configurations and 0–592
+groups ran >56.9M worker groups. All 1,146,880 scatter rows
+in fp4096 match. Integrated verify_peers.py passed 256 stripe
+sets, 592 reservations and 593 lengths. 306+7 tests pass.
+Estimated 1.5–2.5 h, .5 h through design, .01 h integration
+and .04 h planned for the first device sweep. Defaults unchanged.

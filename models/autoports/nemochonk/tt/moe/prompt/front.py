@@ -94,6 +94,9 @@ class Prompt:
     lane_plan = 0
     lane_reuse = 0
     lane_drain = 0
+    peer_reads = ()
+    peer_guard = False
+    group_batch = ()
     prefer_lane = 0
     tilize_latent = False
     packed_split = False
@@ -186,6 +189,9 @@ class Prompt:
         for name in (
             "lane_reuse",
             "lane_drain",
+            "peer_reads",
+            "peer_guard",
+            "group_batch",
             "prefer_lane",
             "tilize_latent",
             "packed_split",
@@ -459,6 +465,20 @@ class Prompt:
             assert not (self.steady_projection & 2 or self.diagonals or self.pair_tail or self.share_tiles)
         if self.lane_drain:
             assert self.lane_drain in (4, 5, 6) and self.prefer_lane == 4 and self.lane_reuse == 96
+        if self.peer_guard:
+            assert self.peer_reads
+        if self.peer_reads:
+            up, down, fence = self.peer_reads
+            assert up in (0, 2, 3, 4) and down in (0, 2, 3, 4) and up + down and fence in (1, 2)
+        if self.group_batch:
+            up, down = self.group_batch
+            assert up in (1, 2, 4) and down in (1, 2, 4) and max(up, down) > 1
+        if self.peer_reads or self.group_batch:
+            assert rows == 4096 and self.tilize_latent and self.lane_reuse and self.gate_readers == 2
+            assert self.partitioned and self.l1 and self.prefer_lane == 4 and self.expanded_l1
+            assert not (self.plane_issue or self.row_gather or self.feed or self.prefetch or self.early_column)
+            assert not (Pipeline.networks or Pipeline.lane_networks or Pipeline.bank_networks or Pipeline.asymmetric)
+            assert not (Pipeline.defer_scatter or Pipeline.w1_lag or Pipeline.stages)
         if self.lane_reuse or self.tilize_latent or self.packed_split:
             assert rows == 4096 and self.local_plans and self.lane_plan == 3 and self.planner == 4
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and Pipeline.balance == 0

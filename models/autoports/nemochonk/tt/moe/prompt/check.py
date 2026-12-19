@@ -277,6 +277,27 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                             cost = w[:, :, :3] / w[:, :, 6:] / 1350
                             print("weights", label, lane, "us/group credit, issue, barrier", cost.mean((0, 1)).tolist())
                             print("weights", label, lane, "ns/group by rank bank", (cost * 1000).round().int().tolist())
+                            if prompt.peer_reads and prompt.peer_reads[int(label == "W2")]:
+                                # Separate the activation side of the weight reader.
+                                # Only the tagged version has an independent fence.
+                                routed = [c for j, c in enumerate(up) if j % 4 < 3]
+                                src, dst = (down, routed) if label == "W1" else (routed, down)
+                                limit = prompt.peer_reads[int(label == "W2")]
+                                orders = pipeline_cases.peer_orders(src, dst, limit, prompt.peer_guard)
+                                active = torch.tensor([v[0] > 1 for v in orders[lane::3]])
+                                peer = w[:, :, 3:6] / w[:, :, 6:] / 1350
+                                assert ((peer[:, :, 1] > 0) == active).all()
+                                assert ((peer[:, :, 2] > 0) == (active & (prompt.peer_reads[2] == 2))).all()
+                                print(
+                                    "peer reads",
+                                    label,
+                                    lane,
+                                    "mean us/group request, issue, fence",
+                                    peer.mean((0, 1)).tolist(),
+                                )
+                                print(
+                                    "peers", label, lane, "ns/group by rank bank", (peer * 1000).round().int().tolist()
+                                )
                             print(
                                 "transfer", label, lane, "ns/group by rank bank", (rates * 1000).round().int().tolist()
                             )

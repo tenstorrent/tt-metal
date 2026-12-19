@@ -21,6 +21,10 @@
 #include "activation.hpp"
 #include "partition_probe.hpp"
 #include "assignment.hpp"
+#ifdef NEMO_GROUP_BATCH
+#include "group_batch.hpp"
+static_assert(get_compile_time_arg_val(0) == 32 && NEMO_TILIZE_LATENT);
+#endif
 #ifndef NEMO_INPUT_GROUPS
 #define NEMO_INPUT_GROUPS 0
 #endif
@@ -113,12 +117,22 @@ void kernel_main() {
 #ifdef NEMO_TILIZE_LATENT
         // The first eight groups must reach W1 before we can wait on
         // its first result. Then each W1 gather releases one more group.
+#ifdef NEMO_GROUP_BATCH
+        const uint32_t seed = g ? 0 : (count < MOE_AHEAD ? count : MOE_AHEAD);
+        const uint32_t pending = seed + group_batch::take(g + MOE_AHEAD, count);
+        if (pending) {
+#else
         if (!g || g + MOE_AHEAD < count) {
+#endif
             if (g) {
                 pack_untilize_uninit(y);
             }
             fast_tilize_init_with_dt<true>(25, 3, 16);
+#ifdef NEMO_GROUP_BATCH
+            for (uint32_t i = 0; i < pending; ++i) {
+#else
             for (uint32_t i = g ? g + MOE_AHEAD : 0; i <= g + MOE_AHEAD && i < count; ++i) {
+#endif
                 cb_wait_front(25, 4);
                 cb_reserve_back(16, 3);
                 fast_tilize_block<true>(25, 3, 16);

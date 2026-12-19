@@ -8,6 +8,7 @@ from ...dense import BF16, args, coords, stream
 from ...terminal.head import compute
 from .. import ranges
 from .grouped import Pipeline, kernel, placement, raw
+from .pipeline_cases import peer_orders
 
 
 def preceding_channels(mesh, mode, after_dsa):
@@ -317,6 +318,14 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             assert not (full and full.feed)
         movers = {}
         endpoints = coords(mesh, [c for i, c in enumerate(peers) if not full or k == 24 or i % 4 < 3])
+        split = None
+        if full and full.peer_reads:
+            assert lanes == 3 and lane_plan == 3 and layer.dual and configure_vc
+            limit = full.peer_reads[0 if k == 24 else 1]
+            if limit:
+                routed = [c for i, c in enumerate(up) if i % 4 < 3]
+                src, dst = (down, routed) if k == 24 else (routed, down)
+                split = peer_orders(src, dst, limit, full.peer_guard)
         assembly = [c for i, c in enumerate(up) if not full or i % 4 < 3] if Pipeline.assemble_up else down
         sources = coords(mesh, assembly)
         cm = ttnn.RuntimeArgs()
@@ -415,6 +424,12 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     writer_args = writer_args.copy()
                     writer_args[17:34] = full.gate_routes[bank * 2 + lane]
                 rd[c.x][c.y] = reader_args + writer_args
+            if split and lane < 3:
+                # Last two padding words, beyond the gate/replica lists.
+                values = list(wr[c.x][c.y])
+                assert not own and values[34:36] == [0, 0]
+                values[34:36] = split[3 * bank + lane]
+                wr[c.x][c.y] = values
             cm[c.x][c.y] = [int(k == 32 or lane < 2), int(lane == 3), (rows + 7 - bank) // 8]
         ct = [k, capacity, rows, full.h if full else 0, full.links if full else 0]
         # Keep each barrier and its requests on the same data mover.
@@ -460,6 +475,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     op.defines = [*op.defines, *plan_flags]
                     if full.lane_reuse:
                         op.defines = [*op.defines, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
+                    if split:
+                        op.defines = [*op.defines, ("NEMO_PEER_READS", str(full.peer_reads[2]))]
                 if full.lane_drain:
                     kernels[-1].defines = [*kernels[-1].defines, ("NEMO_LANE_DRAIN", str(full.lane_drain))]
                 if full.tilize_latent or full.short_tilize:
@@ -533,6 +550,13 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             )
         )
         pack_activation = 2 if full and (full.short_pack or full.local_pack) else Pipeline.pack_activation
+        if full and full.group_batch:
+            batch = full.group_batch[0 if k == 24 else 1]
+            if batch > 1:
+                # W1 changes only the release of a finished set of columns.
+                # W2 also groups the CB25 tilizer work on all three TRISCs.
+                for op in kernels[-2 : -1 if k == 24 else None]:
+                    op.defines = [*op.defines, ("NEMO_GROUP_BATCH", str(batch))]
         if k == 24 and pack_activation:
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and m == 32
             assert Pipeline.prompt_activation == 1 and not Pipeline.pairs

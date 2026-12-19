@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+// Split the activation reads between the two dedicated NoCs. The writer
+// remains the sole producer of CB0. It lends the weight reader a subset
+// of the bank stripes only between reserve and push. Both use the same
+// CB24 per-source counters, CB16 producer ring and bank-indexed offsets.
+namespace peer_reads {
+static_assert(NEMO_PEER_READS == 1 || NEMO_PEER_READS == 2);
+constexpr bool tagged = NEMO_PEER_READS == 2;
+constexpr uint32_t width = get_compile_time_arg_val(0);
+constexpr uint32_t stripe = width / 8 * 2048;
+constexpr uint32_t slots = 196608 / stripe;
+static_assert(noc_mode == DM_DEDICATED_NOC && MOE_LANES == 3 && MOE_GROUP == 32 && MOE_AHEAD == 8);
+static_assert(MOE_PAYLOAD && NEMO_LANE_REUSE && NEMO_LANE_PLAN == 3 && NEMO_PREFER_LANE == 4);
+static_assert(get_compile_time_arg_val(1) == 1776 && get_compile_time_arg_val(2) == 4096);
+static_assert((width == 24 && slots == 32) || (width == 32 && slots == 24));
+static_assert(!MOE_ASSEMBLE_UP && !MOE_PAIRS && !MOE_LATENT_PUSH && !MOE_DEFER_SCATTER && !NEMO_TIMING_MASK);
+
+// CB31 contains at most 592 record offsets, 592 links and 512 heads.
+// Its last 128 bytes hold two local semaphores and the immutable peer
+// list. Only the writer touches the list before semaphore 2.
+constexpr uint32_t offset = 8192 - 128;
+static_assert((2 * 592 + 512) * sizeof(uint32_t) <= offset);
+inline auto mailbox() { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(31) + offset); }
+inline auto request() { return mailbox(); }
+inline auto complete() { return mailbox() + 4; }
+inline uint32_t assigned() { return mailbox()[8]; }
+
+inline void init(uint32_t tiles) {
+    noc_semaphore_set(request(), 0);
+    noc_semaphore_set(complete(), 0);
+    mailbox()[8] = get_arg_val<uint32_t>(34);
+    mailbox()[9] = tiles;
+    for (uint32_t c = 0; c < 8; ++c) {
+        mailbox()[12 + c] = get_arg_val<uint32_t>(4 + c);
+    }
+}
+
+// Publish both the reservation and its address with one monotone word.
+// The next request cannot overwrite it before the reader acknowledges
+// this group and the writer hands the completed CB0 slot to UNPACK.
+constexpr uint32_t unit = 1u << 21;
+static_assert(MEM_L1_BASE + MEM_L1_SIZE <= unit && 592u < (1u << 11));
+inline void reserve(uint32_t g) {
+    cb_reserve_back(0, width);
+    noc_semaphore_set(request(), (g + 1) * unit + get_write_ptr(0));
+}
+
+template <bool reader>
+inline void issue(uint32_t order, uint32_t g, uint32_t base, uint32_t dst) {
+    const uint32_t src = base + (g % slots) * stripe;
+    // The stop bit preserves every zero bank, including a final one.
+    for (; order > 1; order >>= 3) {
+        const uint32_t c = order & 7;
+        const uint32_t xy = reader ? mailbox()[12 + c] : get_arg_val<uint32_t>(4 + c);
+        auto count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + c * 16);
+        noc_semaphore_wait_min(count, g + 1);
+        noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), dst + c * stripe, stripe);
+    }
+}
+
+template <typename Stalls>
+inline void assist(uint32_t order, uint32_t g, Stalls& waits) {
+    noc_semaphore_wait_min(request(), (g + 1) * unit);
+    const uint32_t dst = *request() & (unit - 1);
+    waits.charge(3);
+    if constexpr (tagged) {
+        noc_async_read_set_trid(1);
+    }
+    issue<true>(order, g, mailbox()[9], dst);
+    waits.charge(4);
+    if constexpr (tagged) {
+        // Allow the writer to release CB0 and the next latent without
+        // waiting on an unrelated slow DRAM response. CB1 and CB2 still
+        // have their full read barrier before publication.
+        noc_async_read_barrier_with_trid(1);
+        noc_async_read_set_trid(0);
+        noc_semaphore_set(complete(), g + 1);
+        waits.charge(5);
+    }
+}
+}  // namespace peer_reads

@@ -82,6 +82,14 @@ uint64_t remote(uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy
 #ifdef NEMO_LANE_REUSE
 #include "lane_reuse.hpp"
 #endif
+#ifdef NEMO_GROUP_BATCH
+#include "group_batch.hpp"
+static_assert(NEMO_TILIZE_LATENT && NEMO_LANE_REUSE && ring == 24 && latent_ring == 32);
+#endif
+#ifdef NEMO_PEER_READS
+#include "peer_reads.hpp"
+static_assert(NEMO_TILIZE_LATENT && lane_reuse::slots == 592 && tile_bytes == 196608);
+#endif
 #ifdef NEMO_READER_STORE
 #include "reader_store.hpp"
 #endif
@@ -260,6 +268,9 @@ void kernel_main() {
 #define NEMO_LANE_DRAIN 0
 #endif
     lane_reuse::plan<NEMO_LANE_REUSE, NEMO_LANE_DRAIN>(stream, groups, records, order);
+#ifdef NEMO_PEER_READS
+    peer_reads::init(tiles);
+#endif
     // The weight RISC invalidates its cache after semaphore 2.
     asm volatile("fence" ::: "memory");
 #endif
@@ -327,6 +338,33 @@ void kernel_main() {
             noc_async_atomic_barrier();
         }
     };
+#ifdef NEMO_GROUP_BATCH
+    // CB16 on W1 and W2 keeps 24 or 32 groups. At most four releases
+    // can be held here. Seed latents are handed out individually. A W2
+    // gather through g only needs W1 through g+3 and thus latents through
+    // g+4, already released by a previous batch or the eight-group seed.
+    auto collect_batch = [&](uint32_t i) {
+        constexpr uint32_t pages = k == 24 ? 4 : 3;
+        const uint32_t n = k == 32 && i < lead ? 1 : group_batch::take(i, groups);
+        for (uint32_t j = 0; j < n; ++j) {
+            cb_wait_front(16, pages);
+            cb_pop_front(16, pages);
+        }
+        return n;
+    };
+    auto publish_batch = [&](uint32_t n) {
+        if (n == 1) {
+            publish(4, 0, bank);
+        } else if (n) {
+            for (uint32_t c = 0; c < 8; ++c) {
+                noc_semaphore_inc(remote(get_arg_val<uint32_t>(4 + c), get_write_ptr(24) + 16 * bank), n);
+            }
+            if constexpr (!deferred_ack) {
+                noc_async_atomic_barrier();
+            }
+        }
+    };
+#endif
 #if MOE_LATENT_PUSH
     // Both projections allocate CB0 immediately after their common
     // buffers. Capture the initial address before the W2 write pointer
@@ -365,11 +403,16 @@ void kernel_main() {
             noc_async_read_one_packet(latent.get_noc_addr(row) + 192 * bank, dst + 192 * i, 192);
         }
     };
+#ifdef NEMO_GROUP_BATCH
+    uint32_t submitted = 0;
+    auto release_latent = [&]() { publish_batch(collect_batch(submitted++)); };
+#else
     auto release_latent = [&]() {
         cb_wait_front(16, 3);
         cb_pop_front(16, 3);
         publish(4, 0, bank);
     };
+#endif
     auto reorder = [&](uint32_t) {
         // A prior read barrier covers both input streams. W2 has
         // gathered every W1 result through g-lead before publishing g.
@@ -765,6 +808,14 @@ void kernel_main() {
     };
     events::Stalls stalls;
     stalls.start();
+#ifdef NEMO_PEER_READS
+    static_assert(lag == 1 && !pending_store);
+    const uint32_t own = get_arg_val<uint32_t>(35);
+    const bool split = get_arg_val<uint32_t>(34) > 1;
+    if (groups) {
+        peer_reads::reserve(0);
+    }
+#endif
     for (uint32_t t = 0; t < groups + lag; ++t) {
         if (t < groups) {
             const auto g = t;
@@ -774,7 +825,9 @@ void kernel_main() {
             if (g == groups / 2) {
                 events::stamp(6);
             }
+#ifndef NEMO_PEER_READS
             cb_reserve_back(0, k);
+#endif
             stalls.charge(0);
 #if defined(NEMO_TILIZE_LATENT) || NEMO_SHORT_FACES == 2
             if constexpr (k == producer) {
@@ -789,6 +842,9 @@ void kernel_main() {
                 }
             }
 #endif
+#ifdef NEMO_PEER_READS
+            peer_reads::issue<false>(own, g, tiles, get_write_ptr(0));
+#else
 #ifdef NEMO_FEED
             if constexpr (k == 24) {
                 for (uint32_t j = 0; j < 4; ++j) {
@@ -824,8 +880,14 @@ void kernel_main() {
                     }
                 }
             }
+#endif
             stalls.charge(1);
             noc_async_read_barrier();
+#ifdef NEMO_PEER_READS
+            if (split) {
+                noc_semaphore_wait_min(peer_reads::complete(), g + 1);
+            }
+#endif
 #if MOE_ASSEMBLE_UP
             // Each gather frees one slot in the W1 output ring. Keep
             // this channel separate from the W1-to-W1 row readiness.
@@ -856,6 +918,16 @@ void kernel_main() {
             }
 #endif
             stalls.charge(2);
+#ifdef NEMO_PEER_READS
+            // Reserve early, before draining g-1, to start the next
+            // reader as soon as its weight operands have space. CB0
+            // has two slots. Releasing g-1 precedes its pack and needs
+            // at most latent g+7, already submitted last iteration.
+            if (g + 1 < groups) {
+                peer_reads::reserve(g + 1);
+                stalls.charge(0);
+            }
+#endif
             if constexpr (k == producer) {
                 if (g + lead < groups) {
 #if NEMO_SHORT_FACES == 2
@@ -882,6 +954,11 @@ void kernel_main() {
             continue;
         }
         if constexpr (k == 24) {
+#ifdef NEMO_GROUP_BATCH
+            const uint32_t n = collect_batch(t - lag);
+            stalls.charge(4);
+            publish_batch(n);
+#else
             cb_wait_front(16, 4);
             stalls.charge(4);
 #ifdef NEMO_FEED
@@ -891,6 +968,7 @@ void kernel_main() {
 #endif
             publish(4, 0, bank);
             cb_pop_front(16, 4);
+#endif
         } else {
             const auto g = t - lag;
 #ifdef NEMO_READER_STORE
