@@ -7,7 +7,7 @@ Work in progress. Sections below are filled as items finish.
 ## Outcomes (working numbers; final tables at the end of the run)
 
 ### 1. Decode (traced, ms per step (DRAM util); util = (weights + KV bytes per step / 512 GB/s) / step)
-**Final, commit 71997481125** (work/final/71997481125/decode*.log, 02:48Z on 12-19): bf16 KV cache, bfp8 weights,
+**Final, commit 71997481125**, re-measured on the release commit ab8a44d1adb (decode code identical; all points within 0.02 ms: b1 27.82 / 29.03 / 37.23, b16 45.04 / 61.58, b4 262K 68.32; work/final/ab8a44d1adb/decode*.log) (work/final/71997481125/decode*.log, 02:48Z on 12-19): bf16 KV cache, bfp8 weights,
 batch-invariant attention (ATTN_M_EXACT, ATTN_DYN, ATTN_EAGER, ATTN_PS2_FULL=6,270 on), cross-layer carry 1024 tiles,
 config-ring fix. (dcf77205c21, before PS2: same within 0.03 ms everywhere except b1 262144 38.14 ms.)
 
@@ -45,16 +45,22 @@ Where the gap is (M-core and attention-core stamps; attention agent's analysis 0
   floor (M-only chain 27.16 ms at b16 4K).
 
 ### 2. Prefill (seconds; FPU util = tile-matmul FPU floor at HiFi2, 110 cores, 1350 MHz / wall)
-**Final, commit dcf77205c21** (tests/test_prefill perf, eager default path, best of 2 runs after a warm-up;
-work/final/dcf77205c21/prefill.log). FPU floor = tile matmuls (projections, LM head, attention QK and PV) × 32
-cycles per tile ÷ (110 cores × AICLK read during the run):
+**Final, release commit ab8a44d1adb** (tests/test_prefill perf, eager default path, best of 2 runs after a warm-up;
+work/final/ab8a44d1adb/prefill.log, 08:29Z on 12-19): prefill package on (sliding K-loop narrowing in the SDPA op
+79b1364e21d, fused q/k/v epilogue pf_qkv, HiFi3 SDPA). FPU floor = tile matmuls (projections, LM head, attention QK
+and PV) × 32 cycles per tile ÷ (110 cores × AICLK read during the run):
 
 | prompt | seconds | tokens/s | FPU floor (s) | FPU util | AICLK during run |
 |---|---|---|---|---|---|
-| 128 | **0.061** | 2,083 | 0.009 | 0.15 | 1350 MHz |
-| 4096 | **0.911** | 4,495 | 0.375 | 0.41 | 1112 MHz |
-| 32768 | **9.20** | 3,561 | 2.88 | 0.31 | 1131–1350 MHz |
-| 262144 | **195.8** (1 run) | 1,339 | 49.0 | 0.25 | 1143–1206 MHz |
+| 128 | **0.059** | 2,159 | 0.009 | 0.16 | 1350 MHz |
+| 4096 | **0.866** | 4,731 | 0.369 | 0.43 | 1131 MHz |
+| 32768 | **9.01** | 3,637 | 2.88 | 0.32 | 1100–1350 MHz |
+| 262144 | **204.6** (1 run) | 1,282 | 49.0 | 0.24 | 1087–1168 MHz |
+
+Before the package (dcf77205c21): 0.061 / 0.911 / 9.20 / 195.8 s. At 262144 the package is ~4% slower: HiFi3 in the
+full layers' SDPA, which dominates there (kept for accuracy, section 4; `GEMMA4_PREFILL_SDPA_FID=hifi2` restores it).
+Served-shape chunks (2048 rows, as vLLM schedules them; work/final/ab8a44d1adb/ttft_attr): package vs before at start
+0 / 2048 / 4096 / 16384 / 30720: 447 / 494 / 518 / 630 / 771 ms vs 473 / 513 / 531 / 625 / 745 ms.
 
 The chip's clock drops below its 1350 MHz nominal during long prefills (AICLK samples above), which is the board's
 power/thermal management, not something the model sets; the floor uses the measured clock. TTFT at 128 tokens
@@ -136,7 +142,7 @@ Short texts at 16e3c7af8af / 46b3a96db42 (bf16 KV, ATTN_M_EXACT on; 4 texts deco
 | CPU bit-exact sim, bfp8 weights, bf16 KV/act/residual | 0.0155 / 0.067 / 95.4% | 0.0069 / 0.0081 / 98.4% | 0.0254 / 0.042 / 97.5% | 0.0515 / 0.127 / 94.0% | |
 | CPU sim, bf16 weights, bf16 KV/act/residual | 0.0044 / 0.018 / 98.3% | 0.0008 / 0.0014 / 99.7% | 0.0018 / 0.0066 / 98.4% | 0.0181 / 0.027 / 96.6% | |
 
-**Long, final (dcf77205c21 and again 71997481125 with identical numbers; bf16 KV, accuracy_long 32768)**: long32k, positions 32768–33279 decoded after a 32768-token prefill: KL mean **0.0089**, p95 **0.0229**, max 1.00, top-1 **98.2%** — within the bounds and within a point of short-context top-1 (work/final/dcf77205c21/long.log). Earlier (bfp8 KV, 180c6944584): 0.0124 / 0.029 / 97.5%
+**Long, release commit ab8a44d1adb (prefill package on)**: long32k KL mean **0.0116**, p95 **0.0252**, max 2.79, top-1 **97.7%**, within the bounds. Attribution on the same commit (work/final/ab8a44d1adb/long_attr): prefill as before 0.0089 / 0.0229 / max 1.00 / 98.2%; HiFi3 SDPA alone 0.0053 / 0.0232 / 0.12 / 98.4%; fused q/k/v epilogue alone (HiFi2) 0.0171 / 0.0221 / 5.64 / 97.9%. So at long context HiFi3 helps and the fused epilogue adds one spike; on the four short texts the fused epilogue + HiFi3 is the best of the three (table above). Kept as the package: the agentic text, the served workload closest to its bound, improves the most (0.0265 → 0.0195), and long stays within bounds. **Long, before the package (dcf77205c21 and 71997481125, identical numbers; bf16 KV, accuracy_long 32768)**: long32k, positions 32768–33279 decoded after a 32768-token prefill: KL mean **0.0089**, p95 **0.0229**, max 1.00, top-1 **98.2%** — within the bounds and within a point of short-context top-1 (work/final/dcf77205c21/long.log). Earlier (bfp8 KV, 180c6944584): 0.0124 / 0.029 / 97.5%
 (rerun on the final setup pending).
 
 What the numbers say (agent-hours ~6 across lead, sim and debugging subagents):
