@@ -989,11 +989,6 @@ const std::vector<Device*>& MeshDeviceImpl::get_local_devices(const MeshCoordina
     return local_devices_by_range_.emplace(range, std::move(devices)).first->second;
 }
 
-// TODO: Remove this function once we have a proper view interface
-Device* MeshDeviceImpl::get_device(size_t row_idx, size_t col_idx) const {
-    return get_device(MeshCoordinate{static_cast<uint32_t>(row_idx), static_cast<uint32_t>(col_idx)});
-}
-
 Device* MeshDeviceImpl::get_device(const MeshCoordinate& coord) const { return view_->impl().get_device(coord); }
 
 tt_fabric::FabricNodeId MeshDeviceImpl::get_fabric_node_id(const MeshCoordinate& coord) const {
@@ -2391,14 +2386,6 @@ void MeshDevice::replay_mesh_trace(MeshCommandQueue& cq, const MeshTraceId& trac
     TT_FATAL(cq.device() == this, "MeshCommandQueue belongs to a different MeshDevice");
     pimpl_->replay_mesh_trace(static_cast<uint8_t>(cq.id()), trace_id, blocking);
 }
-MeshTraceId MeshDevice::begin_mesh_trace(uint8_t cq_id) { return pimpl_->begin_mesh_trace(cq_id); }
-void MeshDevice::begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) {
-    pimpl_->begin_mesh_trace(cq_id, trace_id);
-}
-void MeshDevice::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) { pimpl_->end_mesh_trace(cq_id, trace_id); }
-void MeshDevice::replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id, bool blocking) {
-    pimpl_->replay_mesh_trace(cq_id, trace_id, blocking);
-}
 void MeshDevice::release_mesh_trace(const MeshTraceId& trace_id) { pimpl_->release_mesh_trace(trace_id); }
 std::shared_ptr<MeshTraceBuffer> MeshDevice::get_mesh_trace(const MeshTraceId& trace_id) {
     return pimpl_->get_mesh_trace(trace_id);
@@ -2462,10 +2449,6 @@ void MeshDevice::reset_sub_device_stall_group() { pimpl_->reset_sub_device_stall
 uint32_t MeshDevice::num_sub_devices() const { return pimpl_->num_sub_devices(); }
 bool MeshDevice::is_mmio_capable() const { return pimpl_->is_mmio_capable(); }
 std::shared_ptr<distributed::MeshDevice> MeshDevice::get_mesh_device() { return shared_from_this(); }
-std::vector<IDevice*> MeshDevice::get_devices() const {
-    auto devices = pimpl_->get_devices();
-    return {devices.begin(), devices.end()};
-}
 tt_fabric::FabricNodeId MeshDevice::get_fabric_node_id(const MeshCoordinate& coord) const {
     return pimpl_->get_fabric_node_id(coord);
 }
@@ -2473,7 +2456,6 @@ DeviceIds MeshDevice::get_device_ids() const { return pimpl_->get_device_ids(); 
 size_t MeshDevice::num_devices() const { return pimpl_->num_devices(); }
 size_t MeshDevice::num_rows() const { return pimpl_->num_rows(); }
 size_t MeshDevice::num_cols() const { return pimpl_->num_cols(); }
-IDevice* MeshDevice::get_device(size_t row_idx, size_t col_idx) const { return pimpl_->get_device(row_idx, col_idx); }
 bool MeshDevice::is_local(const MeshCoordinate& coord) const { return pimpl_->is_local(coord); }
 const MeshShape& MeshDevice::shape() const { return pimpl_->shape(); }
 void MeshDevice::reshape(const MeshShape& new_shape) { pimpl_->reshape(new_shape); }

@@ -39,6 +39,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <internal/cluster_noc_helpers.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -297,16 +298,17 @@ std::optional<CoreCoord> choose_balance_core(
 
 // Cross-device swaps write other devices' DRAM with this device's bank map (as the gather does).
 bool same_dram_banks_on_every_device(tt::tt_metal::distributed::MeshDevice* mesh) {
-    const auto banks_of = [](const tt::tt_metal::IDevice* device) {
+    const auto banks_of = [](auto device_id) {
         std::vector<std::array<uint64_t, 3>> banks;
-        for (const auto& bank : tt::tt_metal::internal::get_dram_bank_table(device->id())) {
+        for (const auto& bank : tt::tt_metal::internal::get_dram_bank_table(device_id)) {
             banks.push_back({bank.noc_x, bank.noc_y, bank.base_addr});
         }
         return banks;
     };
-    const auto devices = mesh->get_devices();
-    const auto first = banks_of(devices.front());
-    return std::all_of(devices.begin(), devices.end(), [&](const auto* device) { return banks_of(device) == first; });
+    const auto device_ids = mesh->get_device_ids();
+    const auto first = banks_of(device_ids.front());
+    return std::all_of(
+        device_ids.begin(), device_ids.end(), [&](auto device_id) { return banks_of(device_id) == first; });
 }
 
 // dynamic_local_n: per-device tiles of the largest call a program serves: the gathered capacity's, at most kMaxPieces K
@@ -381,18 +383,14 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
     };
     c.core = *core;
     c.on = scratch(1) <= kMaxScratchBytes;
-    // Fabric increments address the balance core with this device's NoC coordinates: every device must map it alike.
+    // Fabric increments address the balance core with this device's NoC coordinates: every device must map it alike,
+    // which the mesh query checks, throwing if any local chip maps it differently.
     auto* mesh = tensor_args.input_q.device();
-    const CoreCoord noc = mesh->worker_core_from_logical_core(c.core);
-    bool same_noc = true;
-    for (auto* device : mesh->get_devices()) {
-        same_noc = same_noc && device->worker_core_from_logical_core(c.core) == noc;
-    }
+    (void)mesh->worker_core_from_logical_core(c.core);
     // Wormhole: the cross-device exchange compiled into the gather writer (RING_ATTENTION_BALANCE) puts that NCRISC
     // kernel past WH's 16 KB instruction RAM, so Wormhole balances within each device only.
     const bool writer_fits = mesh->arch() != tt::ARCH::WORMHOLE_B0;
-    c.remote = c.on && writer_fits && same_noc && args.ring_size > 1 &&
-               !args.all_gather_operation_attributes.full_mesh &&
+    c.remote = c.on && writer_fits && args.ring_size > 1 && !args.all_gather_operation_attributes.full_mesh &&
                tt::tt_fabric::is_1d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh)) &&
                scratch(args.ring_size) <= kMaxScratchBytes && same_dram_banks_on_every_device(mesh);
     c.devices = c.remote ? static_cast<uint32_t>(args.ring_size) : 1u;

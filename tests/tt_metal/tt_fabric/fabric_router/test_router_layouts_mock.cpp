@@ -28,6 +28,7 @@
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_fabric {
 namespace {
@@ -73,7 +74,7 @@ TEST_F(RouterLayoutMockTest, Vc2BookkeepingAtRouterIndex) {
     }
 
     // Pick one active router: the first fabric ethernet channel of the first device.
-    auto* device = mesh->get_devices().front();
+    auto* device = mesh->impl().get_devices().front();
     const auto node = control_plane.get_fabric_node_id_from_physical_chip_id(device->id());
     const auto [chan, direction] = *control_plane.get_active_fabric_eth_channels(node).begin();
     const auto eth_core = MetalContext::instance().get_cluster().get_soc_desc(device->id()).get_eth_core_for_channel(
@@ -137,7 +138,7 @@ TEST_F(RouterLayoutMockTest, HostRdmaChannelIsAWorkerChannel) {
     const auto& fabric_context = control_plane.get_fabric_context();
     const auto& config = fabric_context.get_builder_context().get_fabric_router_config();
 
-    auto* device = mesh->get_devices().front();
+    auto* device = mesh->impl().get_devices().front();
     const auto node = control_plane.get_fabric_node_id_from_physical_chip_id(device->id());
     const auto [chan, direction] = *control_plane.get_active_fabric_eth_channels(node).begin();
     // stock shape: the host_rdma channel follows the other VC0 senders
