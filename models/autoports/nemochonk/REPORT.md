@@ -1,4 +1,4 @@
-Current item: Carry the B16 shared W2 queue through the generator and verify scheduler IDs | Started 2026-12-19T04:45:24Z | Next: Isolate accuracy drift on partial tool replies | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Separate expert route changes from recurrent error on interrupted and framed inputs | Started 2026-12-19T04:48:33Z | Next: Measure per-layer growth and sharp query-key scores | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3459,3 +3459,39 @@ and all 107520 route entries. Three stripes save .3445
 ms vs .387–.427 expected. Expose for B16 only and repeat
 without markers bracketing both depths with controls.
 Estimate .08 h host, .04 device.
+
+#### 04:48 UTC. Precision controls
+
+Reader-depth and token-ID test plumbing took .025 h, 309
+unit tests and 7 image checks passed. For a direct tool
+control, keep the user request and system text and finish
+the two headers. Use the pinned Mistral chat template with
+a named read_files call, complete tool result and maximum
+reasoning effort. Measure free CPU greedy (128 outputs or
+EOS) and FP32 teacher on that continuation, then both adapter
+paths. The template adds tool definitions, model settings
+and delimiters. Its 197 IDs start generation with [THINK].
+Estimate .07 h host work, .3 h CPU, .04 h device. For
+the broken-input teacher, replace just the ranking bias
+during perturbed FP32 diagnostic replay to hold each expert
+list in original top-10 order. Mixture weights still come
+from the actual perturbed input. Expect relative residual
+error to stay near .0016 if routing dominates, climb to
+.08 if attention amplification dominates. Check a fully
+unperturbed replay first. Estimate .08 h host and .09 h CPU.
+
+All-GDP BF16 control (--protect-gdp full) restores 31
+layers. Replacing 3840 BFP8_B columns and eliminating 768
+duplicate BF16 columns per layer costs net
+31 × 3072 × (3840 × .9375 − 768 × 2) = 196558848
+bytes/chip. Physical cold read penalty for the B1 step
+without duplicates is at least 342835200 bytes or .670 ms
+at peak. After warmup 1797655417 had 731633664 bytes/chip
+free and largest 90407296/bank. Estimate .04 h hardware
+for a matched conversation-profile replay.
+
+Three-thread control stopped at layer 2 at the exact
+equality check, before the first intervention. With four
+OMP and MKL threads, as used for these goldens, every
+residual was identical and all 514 next-token distributions
+gave KL 0. Control cost .015 h. The check stays exact.

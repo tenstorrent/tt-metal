@@ -22,8 +22,25 @@ def rounded(x, mode):
     raise ValueError(mode)
 
 
+class FixedRoutes:
+    """Diagnostic intervention on top-k membership only. Never used to generate a golden."""
+
+    def __init__(self, checkpoint, index, routes):
+        self.original = checkpoint
+        self.config = checkpoint.config
+        self.key = f"layers.{index}.router_biases"
+        # The score is a sigmoid. Gaps of two force both the same membership
+        # and the same reduction order without touching the unbiased weights.
+        self.bias = torch.zeros((len(routes), 512))
+        priority = 2 * torch.arange(10, 0, -1, dtype=self.bias.dtype)
+        self.bias.scatter_(1, routes, priority.expand_as(routes))
+
+    def __call__(self, name):
+        return self.bias if name == self.key else self.original(name)
+
+
 @torch.inference_mode()
-def replay(ckpt, root, layer, mode, out):
+def replay(ckpt, root, layer, mode, out, *, fix_routes=False):
     def load(key):
         return torch.load(root / (key + ".pt"), mmap=True, weights_only=True, map_location="cpu")
 
@@ -44,7 +61,11 @@ def replay(ckpt, root, layer, mode, out):
             x = rounded(expected, mode)
             routes = None
         else:
-            state = block(ckpt, i, x)
+            frozen = fix_routes and "expert_ids" in gold
+            source = FixedRoutes(ckpt, i, gold["expert_ids"]) if frozen else ckpt
+            state = block(source, i, x)
+            if frozen and not torch.equal(gold["expert_ids"], state["expert_ids"]):
+                raise AssertionError(f"Expert intervention failed at {i}")
             x = state["output"]
             routes = state.get("expert_ids")
         if not x.isfinite().all():
@@ -57,6 +78,8 @@ def replay(ckpt, root, layer, mode, out):
             position=int(rel.argmax()),
             continuation=float(rel[first:].mean()),
         )
+        if fix_routes and mode == "control" and not torch.equal(x, expected):
+            raise AssertionError(f"Control replay diverged at {i}")
         if routes is not None:
             changed = (routes.sort(-1).values != gold["expert_ids"].sort(-1).values).any(dim=1)
             row["changed_sets"] = int(changed.sum())
@@ -66,7 +89,9 @@ def replay(ckpt, root, layer, mode, out):
     test = torch.load(out / "logits.pt", mmap=True, weights_only=True, map_location="cpu")
     result = score(ref, test, load("tokens")["score_mask"])
     print(json.dumps(result), flush=True)
-    (out / "metrics.json").write_text(json.dumps(dict(mode=mode, layer=layer, blocks=rows, scores=result), indent=2))
+    (out / "metrics.json").write_text(
+        json.dumps(dict(mode=mode, layer=layer, fix_routes=fix_routes, blocks=rows, scores=result), indent=2)
+    )
 
 
 if __name__ == "__main__":
@@ -75,6 +100,7 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("--layer", type=int, default=0)
     parser.add_argument("--mode", choices=("control", "fp19", "bf16"), required=True)
+    parser.add_argument("--fix-routes", action="store_true", help="Fix top-k membership and order from the FP32 trace")
     args = parser.parse_args()
     torch.set_num_interop_threads(1)
-    replay(Checkpoint(snapshot_path()), args.goldens, args.layer, args.mode, args.out)
+    replay(Checkpoint(snapshot_path()), args.goldens, args.layer, args.mode, args.out, fix_routes=args.fix_routes)
