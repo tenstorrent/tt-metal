@@ -86,6 +86,18 @@ void StridedAllGatherMinimalMatmulAsync::validate_on_program_cache_miss(
     TT_FATAL(
         tensor_args.fused_ternary_input_a.has_value() == tensor_args.fused_ternary_input_b.has_value(),
         "StridedAllGatherMinimalMatmulAsync fused addcmul requires both ternary inputs (a and b) or neither.");
+    if (attributes.matmul_struct.config.has_value()) {
+        const auto& config = attributes.matmul_struct.config.value();
+        TT_FATAL(
+            config.M_block_size > 0 && config.K_block_size > 0 && config.N_block_size > 0,
+            "StridedAllGatherMinimalMatmulAsync requires block sizes > 0");
+        TT_FATAL(
+            config.subblock_h > 0 && config.subblock_w > 0,
+            "StridedAllGatherMinimalMatmulAsync requires subblock sizes > 0");
+        TT_FATAL(
+            config.compute_with_storage_grid_size.x > 0 && config.compute_with_storage_grid_size.y > 0,
+            "StridedAllGatherMinimalMatmulAsync requires a non-empty compute grid");
+    }
 
     // SwiGLU packs gate/up tile-pairs along the weight's N, so the weight width must be an even
     // number of tiles; each pair collapses to one output tile. Restated here because this op does
@@ -177,7 +189,11 @@ StridedAllGatherMinimalMatmulAsync::spec_return_value_t StridedAllGatherMinimalM
                     attributes.matmul_struct.output_mem_config.value_or(in0.memory_config())))};
     }
 
-    // Matmul specs: one per output chunk (chunks == 1 by default)
+    // Matmul specs: one per output chunk (chunks == 1 by default). They split N by chunks, and run before validate.
+    TT_FATAL(
+        attributes.matmul_struct.chunks >= 1,
+        "StridedAllGatherMinimalMatmulAsync requires chunks >= 1, got chunks={}",
+        attributes.matmul_struct.chunks);
     auto minimal_matmul_output_specs_vec = matmul_device_operation_t::compute_output_specs(
         attributes.matmul_struct, {tensor_args.input_tensor, tensor_args.weight_tensor});
 
@@ -206,7 +222,12 @@ StridedAllGatherMinimalMatmulAsync::tensor_return_value_t StridedAllGatherMinima
         attributes.strided_all_gather_async_struct,
         StridedAllGatherAsyncInputs{tensor_args.input_tensor, tensor_args.persistent_output_buffer});
 
-    // Matmul outputs: one per chunk (chunks == 1 by default), appended after the all-gather output.
+    // Matmul outputs: one per chunk (chunks == 1 by default), appended after the all-gather output. The matmul
+    // allocator splits N by chunks before validate runs.
+    TT_FATAL(
+        attributes.matmul_struct.chunks >= 1,
+        "StridedAllGatherMinimalMatmulAsync requires chunks >= 1, got chunks={}",
+        attributes.matmul_struct.chunks);
     auto minimal_matmul_output_tensors_vec = matmul_device_operation_t::create_output_tensors(
         attributes.matmul_struct, {strided_all_gather_output_tensor, tensor_args.weight_tensor});
 
