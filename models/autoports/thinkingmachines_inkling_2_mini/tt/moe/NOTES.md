@@ -164,6 +164,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 04:18 | Share paired prefill input expansion | 0.10 | 0.06 | Probe only. Both serial and concurrent column schedules compile. The host checked 11,959,488 input pages and unchanged physical layout. |
 | 04:20 | Ordered and folded stage probe | 0.07 | 0.04 | bd25aaca5c passed 550 cases. B16 ordered separate 1654→1130 µs direct. Folded 649→605 µs with repeated expert reuse. |
 | 04:23 | Signed ordered and folded controls | 0.03 | 0.03 | Added a sign-inverted W2 comparison and paired ordered decoder diagnostics. The signed inverse preserved 147,456 CPU values including signed zeros. |
+| 04:25 | Compact B1 ordered cache controls | 0.07 | 0.05 | Checked 5,184 packets, 20,736 face rows, interleaved weight order and native five-processor builds. |
 
 ### Device results on 8f3296e606b
 
@@ -1088,3 +1089,9 @@ Job bd25aaca5c checked visits 0, 5, 18, 23 and 47 on each width and schedule bel
 Across 12 ordered and 24 folded visits, the two independent median improvements at B16 would save 7.33 ms before end-to-end overhead and interactions. Only the isolated stages have been measured. B1 keeps its cached ordered route. The folded B2–8 path benefited most from both local readers. At B16, reuse across repeated experts was more valuable.
 
 The decoder probe now accepts `--signed-down` to measure the odd-rank sign convention before comparing to the independent baselines. `--also-pairs` extends `--also-ordered` with row transfers and first or direct low terms on interleaved W13. The multiply count and read floor remain unchanged. The direct decoder measured 26.8–38.2 µs of activation exchange per wave on two B16 visits in bd25aaca5c. Prior row sends took about 10 µs for the same full payload. Target an additional 15–25 µs per wave before any W13 gain.
+
+### Ordered cache pairs at batch one
+
+The optional `--also-cache` extension to `--also-ordered` compares two activation-mask changes on the original B1 precision path. CACHE_PAIR shares each input between the gate and up columns with 72 expansions instead of 144. CACHE_LINE packs four 32-byte activation rows in order before each transfer into its usual 2048-byte slot. The eight-way mask consumes those compact rows in place and copies the low row once. It supports the early prefix push and independent pull protocols. These controls require exactly one row, the cached high planes and ordinary low terms.
+
+The W13 and W2 matrix floors are 54.61 and 27.31 µs. In bd25aaca5c visit 0 the cached W13 including SiTU took 65.59 µs and activation exchange took 8.42 µs. Compact transfer uses the same 9 KiB payload per receiver and reduces request count from 288 to 72. Target 4 µs from sharing and 4 µs from compact transfer or overlap. The host packet sweep checked each live face row across the pull, push and split prefix orders, with no changes to the ordinary native instruction streams.

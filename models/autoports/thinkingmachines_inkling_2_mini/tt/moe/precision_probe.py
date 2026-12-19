@@ -289,6 +289,7 @@ def main():
     )
     ap.add_argument("--signed-w13", action="store_true")
     ap.add_argument("--fold", action="store_true")
+    ap.add_argument("--also-cache", action="store_true", help="Check cached B1 pairs and 128-byte lines")
     ap.add_argument(
         "--signed-down", action="store_true", help="Negate W2 and invert partials on odd tensor-parallel ranks"
     )
@@ -301,6 +302,8 @@ def main():
     args = ap.parse_args()
     if args.fold and (args.planes != 8 or args.mask_low or args.parts or args.fine_a or args.expert_sum):
         ap.error("--fold requires ordinary high-only expert masks")
+    if args.also_cache and (not args.also_ordered or set(args.batches) != {1}):
+        ap.error("--also-cache requires --also-ordered --batches 1")
     if args.also_pairs and not args.also_ordered:
         ap.error("--also-pairs requires --also-ordered")
     if args.also_ordered and not (
@@ -505,6 +508,13 @@ def main():
             for method in ("DIRECT_LOW", "SEPARATE_LOW+FIRST_LOW"):
                 send = wide + method + "+ROWSEND"
                 controls.extend((send, send + "+ORDER_PAIR", send + "+ORDER_PAIR+W2"))
+        if args.also_cache:
+            for term in ("", "+CACHE_PAIR"):
+                controls.extend(
+                    prefix + term + choice
+                    for choice in ("+PUSH", "+CACHE_LINE", "+CACHE_LINE+PUSH", "+CACHE_LINE+PUSH+SPLIT")
+                )
+            controls.append(prefix + "+CACHE_PAIR")
         print("signed down", args.signed_down, flush=True)
         for visit in args.visits:
             if args.also_ordered:

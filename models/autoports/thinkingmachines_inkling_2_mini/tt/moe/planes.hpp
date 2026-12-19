@@ -76,6 +76,13 @@ ALWI void masked_block(unsigned input, unsigned dst, uint32_t call_line = __buil
 
 namespace ink::moe {
 static_assert(INK_MOE_PLANES == 8);
+#if defined(INK_MOE_CACHE_LINE) || defined(INK_MOE_CACHE_PAIR)
+#if !defined(INK_MOE_SINGLE) || !defined(INK_MOE_CACHE) || !defined(INK_MOE_AHEAD) || defined(INK_MOE_MASK_LOW) || \
+    defined(INK_MOE_WEIGHT_MASK) || defined(INK_MOE_FOLD) || defined(INK_MOE_SUM) || defined(INK_MOE_RESIDENT) ||  \
+    defined(INK_MOE_FINE_A)
+#error "Single-token ordered activation masks require cached high lanes only"
+#endif
+#endif
 
 #ifdef INK_MOE_ORDER_PAIR
 // Leave the local QKV and controller ring on CB60 at 24 pages.
@@ -153,6 +160,8 @@ __attribute__((noinline)) void residual_terms(const uint32_t* __restrict__ src, 
 // an even and the following odd K column.
 #ifdef INK_MOE_MASK_LOW
 template <bool Fine = false>
+#elif defined(INK_MOE_CACHE_LINE)
+template <bool Compact = false>
 #endif
 __attribute__((noinline)) void masked_input(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst) {
     const bool single = single_mask();
@@ -166,7 +175,11 @@ __attribute__((noinline)) void masked_input(const uint32_t* __restrict__ src, ui
     const auto m0 = mask(0), m1 = mask(1), m2 = mask(2), m3 = mask(3);
     const auto m4 = mask(4), m5 = mask(5), m6 = mask(6), m7 = mask(7);
     for (unsigned i = 0; i < 256; i += single ? 128 : vl) {
+#ifdef INK_MOE_CACHE_LINE
+        const auto x = __riscv_vle32_v_u32m2(src + (Compact ? i / 16 : i), vl);
+#else
         const auto x = __riscv_vle32_v_u32m2(src + i, vl);
+#endif
         auto write = [&](unsigned p, vuint32m2_t m) {
             __riscv_vse32_v_u32m2(dst + i + p * 512, __riscv_vand_vv_u32m2(x, m, vl), vl);
         };
@@ -206,6 +219,16 @@ __attribute__((noinline)) void masked_input(const uint32_t* __restrict__ src, ui
         write(7, m7, m3);
     }
 #else
+#ifdef INK_MOE_CACHE_LINE
+    if constexpr (Compact) {
+        // The low rows follow the two high rows within the same
+        // 128-byte compact line. Restore only the two live rows.
+        for (unsigned f = 0; f < 2; ++f) {
+            __riscv_vse32_v_u32m2(dst + 256 + 128 * f, __riscv_vle32_v_u32m2(src + 16 + 8 * f, vl), vl);
+        }
+        return;
+    }
+#endif
     constexpr unsigned wide = 16;
     [[maybe_unused]] const auto clear = __riscv_vmv_v_x_u32m4(0, wide);
     for (unsigned i = 256; i < 512; i += single ? 128 : wide) {
@@ -567,6 +590,9 @@ inline void precise_product(uint32_t x, uint32_t w, uint32_t dst) {
         residual_terms(src, staging);
     }
     masked_input<fine>(src, staging);
+#elif defined(INK_MOE_CACHE_LINE)
+    masked_input<X == 47>(
+        reinterpret_cast<const uint32_t*>(addr), reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4));
 #else
     masked_input(reinterpret_cast<const uint32_t*>(addr), reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4));
 #ifdef INK_MOE_FINE_A

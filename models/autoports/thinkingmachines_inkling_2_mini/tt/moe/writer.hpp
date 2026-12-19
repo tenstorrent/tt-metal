@@ -25,10 +25,18 @@ using Words = volatile tt_l1_ptr uint32_t*;
 #endif
 #endif
 
-#ifdef INK_MOE_FOLD_LINE
+#if defined(INK_MOE_FOLD_LINE) || defined(INK_MOE_CACHE_LINE)
+#ifdef INK_MOE_CACHE_LINE
+#if INK_MOE_LINE_ROWS != 1 || !defined(INK_MOE_EARLY) || !defined(INK_MOE_SINGLE) || defined(INK_MOE_FOLD) ||     \
+    defined(INK_MOE_ROWSEND) || defined(INK_MOE_RELAY) || defined(INK_MOE_ROWCAST) || defined(INK_MOE_FORWARD) || \
+    defined(INK_MOE_PACKET)
+#error "Ordered compact transfer requires a direct single-token exchange"
+#endif
+#else
 #if !defined(INK_MOE_LINE_ROWS) || INK_MOE_LINE_ROWS < 1 || INK_MOE_LINE_ROWS > 3 || !defined(INK_MOE_FOLD) || \
     defined(INK_MOE_FOLD_ACT) || defined(INK_MOE_PACKET) || defined(INK_MOE_FORWARD)
 #error "Compact face reads require one to three unexpanded folded rows"
+#endif
 #endif
 constexpr unsigned line_bytes = 128 * INK_MOE_LINE_ROWS;
 inline void compact_faces(uint32_t destination, uint32_t source) {
@@ -553,7 +561,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #ifdef INK_MOE_TRIM
         }
 #endif
-#ifdef INK_MOE_FOLD_LINE
+#if defined(INK_MOE_FOLD_LINE) || defined(INK_MOE_CACHE_LINE)
         // Two compact stripes at the end of the six-page routing
         // scratch remain outside even the longest 128-slot schedule.
         const uint32_t line = base + 6 * 4096 - (2 - wave % 2) * line_bytes;
@@ -575,7 +583,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 const uint32_t dst = gathered.get_write_ptr() + stripe * 2048;
                 for (uint32_t j = 0; j < 72; ++j) {
                     const uint32_t peer = (j + worker) % 72;
-#ifdef INK_MOE_FOLD_LINE
+#if defined(INK_MOE_FOLD_LINE) || defined(INK_MOE_CACHE_LINE)
                     noc.async_write(
                         UnicastEndpoint{},
                         UnicastEndpoint{},
@@ -624,7 +632,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 for (uint32_t j = 0; j < n; ++j) {
                     const uint32_t tail_index = (j + worker) % n;
                     const uint32_t peer = exchange_rows(first + tail_index);
-#ifdef INK_MOE_FOLD_LINE
+#if defined(INK_MOE_FOLD_LINE) || defined(INK_MOE_CACHE_LINE)
                     noc.async_read(
                         UnicastEndpoint{},
                         gathered,
@@ -868,7 +876,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #else
         barrier(scheduled + 72 * (wave + 1), 3 + wave);
         mark(7 + wave * 3);
-#ifdef INK_MOE_FOLD_LINE
+#if defined(INK_MOE_FOLD_LINE) || defined(INK_MOE_CACHE_LINE)
         for (unsigned j = 0; j < live * 9; ++j) {
             const unsigned peer = (j + worker) % (live * 9);
             noc.async_read(

@@ -173,6 +173,24 @@ def program(
     if early and writer_rows:
         flags.append(("INK_MOE_EARLY", "1"))
     flags.extend(("INK_MOE_" + name, "1") for name in diagnostic)
+    if {"CACHE_PAIR", "CACHE_LINE"}.intersection(diagnostic):
+        blocked = {"FOLD", "FOLD_PAIR", "WEIGHT_MASK", "ROWCAST", "ROWSEND", "RELAY", "FORWARD", "W13", "PACKET"}
+        if (
+            rows != 1
+            or not early
+            or not writer_rows
+            or planes != 8
+            or fine_a
+            or mask_low
+            or expert_sum
+            or blocked.intersection(diagnostic)
+            or not {"SINGLE", "CACHE", "AHEAD"}.issubset(diagnostic)
+        ):
+            raise ValueError("The compact ordered probe requires one token with cached high masks")
+        if "CACHE_PAIR" in diagnostic:
+            flags.append(("INK_MOE_FOLD_PAIR", "1"))
+        if "CACHE_LINE" in diagnostic:
+            flags.append(("INK_MOE_LINE_ROWS", "1"))
     pair = "ORDER_PAIR" in diagnostic
     if pair:
         need = {"CACHE", "AHEAD", "WEIGHT_MASK", "WIDE_LOAD"}

@@ -138,7 +138,7 @@ inline void store_tiles() {
 
 template <uint32_t Id, uint32_t Block = 8>
 inline void gate_and_up() {
-#ifdef INK_MOE_ORDER_PAIR
+#if defined(INK_MOE_ORDER_PAIR) || defined(INK_MOE_CACHE_PAIR)
     // Gate and up at the same K share a copy of the input faces.
     // Each read burst contains four adjacent K pairs.
     static_assert(Block == 8 && (Id == 1 || Id == 51));
