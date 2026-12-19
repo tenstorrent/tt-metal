@@ -343,21 +343,6 @@ def routed_prefill_supported(mesh_device, mesh_config, hf_config, use_throughput
     return prefill.tp == mesh_device.shape[1] and prefill.sp == 1 and prefill.ep == 1 and mesh_config.tp_axis == 1
 
 
-def _om(dev, name, _s=[None]):
-    """(diagnosis, DFLASH_PF_OPTIME) synced device time of the routed MoE parts, into attention.prefill.OPT_ACC"""
-    from ..attention import prefill as _apf_
-
-    if not (_apf_.OPTIME and (_apf_.CHUNK is not None or _apf_.FRESH_ON)):
-        return
-    import time as _tm_
-
-    ttnn.synchronize_device(dev)
-    t = _tm_.perf_counter()
-    if name is not None and _s[0] is not None:
-        _apf_.OPT_ACC["moe_" + name] = _apf_.OPT_ACC.get("moe_" + name, 0.0) + (t - _s[0]) * 1e3
-    _s[0] = t
-
-
 class _SharedPrefixTri:
     """Strictly lower-triangular ones [Cmax, Cmax] bfloat4_b (row t has ones at columns < t), the exclusive
     prefix-sum operator of _pair_positions. One per (mesh device, Cmax), shared by every layer; a chunk of C < Cmax
@@ -1487,7 +1472,6 @@ class RoutedPrefillExperts:
         # A token picks k distinct experts, so one expert holds at most C pairs.
         max_tokens_per_expert = C
 
-        _om(self.mesh_device, None)
         consts = self._chunk_constants(C)
         if self._tp_route is not None:
             # TP mode: counts, regions, pair rows and the row -> token table in one program (tp_route.py)
@@ -1533,10 +1517,8 @@ class RoutedPrefillExperts:
         # The expert op reads each buffer row's x row through tok_of_row (x_row_index), straight from the token-ordered
         # row-major x: no dispatch gather writes the [k*C + pad, H] buffer (k copies of every token, 3/4 of its rows
         # never read). Measured at 8K: 230.7 -> 216.5 ms TTFT; x stays in DRAM (the op's contract) for the op.
-        _om(self.mesh_device, "route")
         x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         x_rm = ttnn.reshape(x_rm, (C, H))
-        _om(self.mesh_device, "x_rm")
         # Fresh ROW_MAJOR bf16 buffer out (output_row_major): the op untilizes its down-matmul output itself, so the
         # combine reads rows with no untilize of the whole buffer. Rows outside the expert regions stay uninitialized
         # except the spare row (zero_output_row), the row every non-local pair points at.
@@ -1564,7 +1546,6 @@ class RoutedPrefillExperts:
             zero_output_row=consts["spare"],
             **self._table_kwargs,
         )  # [rows, H] bf16 ROW_MAJOR
-        _om(self.mesh_device, "experts")
         ttnn.deallocate(x_rm)
         ttnn.deallocate(tok_of_row)
         ttnn.deallocate(counts)
@@ -1652,7 +1633,6 @@ class RoutedPrefillExperts:
         ttnn.deallocate(pos_tm)
         ttnn.deallocate(w_rm)
         ttnn.deallocate(idx_rm)
-        _om(self.mesh_device, "combine")
         return pieces
 
     def _reduce_by_chunk(self, x, topk_indices, topk_weights, C, user_len, axis, links, scatter):
@@ -1807,7 +1787,6 @@ class RoutedPrefillExperts:
             reduced = ring_reduce_scatter(out, self.mesh_config.tp_axis, links, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(out)
             return reduced
-        _om(self.mesh_device, None)
         reduced = ttnn.all_reduce(
             out,
             num_links=links,
@@ -1816,5 +1795,4 @@ class RoutedPrefillExperts:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(out)
-        _om(self.mesh_device, "allreduce")
         return ttnn.reshape(reduced, (1, 1, seq_len, self.hidden_size))

@@ -24,12 +24,6 @@ from .weights import AttentionWeights, has_unpadded_o_proj
 
 # (seq_len, sliding window, prefill_l1_end, tuned q / k chunks) -> index of the prefill SDPA candidate that builds
 _SDPA_FIT = {}
-OPTIME = os.environ.get("DFLASH_PF_OPTIME", "0") == "1"  # (diagnosis) device time of the resumed SDPA, synced
-OPT_ACC = {}
-FRESH_OT = int(
-    os.environ.get("DFLASH_PF_OPTIME_FRESH", "0")
-)  # (diagnosis) per-part timing of fresh prompts of at least this many rows (untraced)
-FRESH_ON = False
 # (DFLASH_PF_NOPAD) a fresh batch-1 prompt padded to a bucket: rows at or past NOPAD_REAL (an upper bound on the real
 # length, set per call by model.ttnn_prefill_forward) never feed a real row under causal attention. The fresh SDPA then
 # runs on the first NOPAD_GRID-aligned rows only (same chunk config, so every real row is computed the same way) and the
@@ -287,9 +281,6 @@ def prefill_forward(
                 ] + candidates
                 break
     _fs = os.environ.get("DFLASH_FRESH_SDPA_MAP")  # "S1:q,k[,a];S2:q,k[,a]": a fresh prompt's full-attention chunks
-    _ff = os.environ.get("DFLASH_FRESH_SDPA_FILE")  # (diagnosis) the same, read from this file on every call
-    if _ff and os.path.exists(_ff):
-        _fs = open(_ff).read().strip() or _fs
     _ffid = None  # (a fresh prompt's full-attention SDPA math fidelity: the map entry's 4th field, e.g. LoFi)
     if chunk is None and _fs and not config.sliding_window:
         for ent_ in _fs.replace("/", ";").split(";"):
@@ -339,11 +330,6 @@ def prefill_forward(
         # resumed prompt: causal attention over the cached prefix + these rows, read from the paged cache
         _n0 = mesh_device.num_program_cache_entries()
         try:
-            if OPTIME:
-                import time as _t
-
-                ttnn.synchronize_device(mesh_device)
-                _t0 = _t.perf_counter()
             heads = ttnn.transformer.chunked_scaled_dot_product_attention(
                 tt_q,
                 k_cache,
@@ -359,10 +345,6 @@ def prefill_forward(
                 sliding_window_size=config.sliding_window,
                 attention_sink=weights.sinks,
             )
-            if OPTIME:
-                ttnn.synchronize_device(mesh_device)
-                _k = f"sdpa{config.sliding_window}"
-                OPT_ACC[_k] = OPT_ACC.get(_k, 0.0) + (_t.perf_counter() - _t0) * 1e3
             _n1 = mesh_device.num_program_cache_entries()
             PCD[f"sdpa{config.sliding_window}"] = PCD.get(f"sdpa{config.sliding_window}", 0) + _n1 - _n0
             tt_sdpa_out = ttnn.experimental.nlp_concat_heads(heads)
@@ -428,10 +410,6 @@ def prefill_forward(
         _np_pad.deallocate(True)
         tt_sdpa_out = _np_full
         PCD["nopad_sdpa"] = PCD.get("nopad_sdpa", 0) + 1
-    if FRESH_ON and _ff:
-        logger.info(
-            f"DFLASH_FSDPA {seq_len} used q {candidates[i].q_chunk_size} k {candidates[i].k_chunk_size} approx {candidates[i].exp_approx_mode} (candidate {i})"
-        )
     if swr_fill2 is not None:  # (sliding-window rings: the chunk's last blocks into the request's ring, snapshots)
         ttnn.experimental.paged_fill_cache(k_cache, tt_k, swr_fill2, batch_idx=0)
         ttnn.experimental.paged_fill_cache(v_cache, tt_v, swr_fill2, batch_idx=0)

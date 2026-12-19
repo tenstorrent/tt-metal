@@ -1047,7 +1047,6 @@ class Model:
                     mesh_mapper=rep_,
                 )
             _apf.CHUNK = (chunk_page_table, S0, start_t, pt_pad)
-        _apf.FRESH_ON = bool(_apf.FRESH_OT) and S0 == 0 and seq_len >= _apf.FRESH_OT
         _apf.NOPAD_REAL = (
             get_last_token + 32
             if _apf.NOPAD
@@ -1058,11 +1057,6 @@ class Model:
             and 0 <= get_last_token < seq_len
             else None
         )
-        if (S0 > 0 or _apf.FRESH_ON) and _apf.OPTIME:
-            import time as _tm
-
-            ttnn.synchronize_device(self.mesh_device)
-            _opt0 = _tm.perf_counter()
         try:
             # Forward through layers and head (shared with decode)
             logits = self._forward_layers_and_head(
@@ -1082,15 +1076,6 @@ class Model:
             _apf_pt = _apf.CHUNK[3] if _apf.CHUNK is not None else None
             _apf.CHUNK = None
             _apf.NOPAD_REAL = None
-            if (S0 > 0 or _apf.FRESH_ON) and _apf.OPTIME:
-                from loguru import logger as _lg
-
-                ttnn.synchronize_device(self.mesh_device)
-                _lg.info(
-                    f"DFLASH_OPTIME S0 {S0} seq {seq_len}: total {(_tm.perf_counter() - _opt0) * 1e3:.1f} ms "
-                    + " ".join(f"{k} {v:.1f}" for k, v in _apf.OPT_ACC.items())
-                )
-                _apf.OPT_ACC.clear()
             if S0 > 0 and any(_apf.PCD.values()):
                 from loguru import logger as _lg
 
