@@ -147,6 +147,20 @@ class TestDispatch(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             options(MILLION.server() + ["--retain-down"])
 
+    def test_medium_launch(self):
+        base = "--dual --local-plans --prefill-4096".split()
+        selection = "--expert-read-2048 medium_peer --expert-read-1024 medium_full".split()
+        opt = options(base + ["--prefill-1024", "--expert-read", "front_peer"] + selection)
+        again = options(flags(opt))
+        with TemporaryDirectory() as tmp:
+            env, _ = command(again, tmp)
+        self.assertEqual(env["NEMO_EXPERT_READ"], "front_peer")
+        self.assertEqual(env["NEMO_EXPERT_READ_2048"], "medium_peer")
+        self.assertEqual(env["NEMO_EXPERT_READ_1024"], "medium_full")
+        for extra in (selection, selection[:2] + ["--no-local-plans"], ["--expert-read-2048", "front_peer"]):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(base + extra)
+
     def test_projection_tiles(self):
         from .profiles import MILLION, STANDARD
 

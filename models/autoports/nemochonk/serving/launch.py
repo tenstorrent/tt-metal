@@ -178,6 +178,12 @@ def interleave_options(parser):
         choices=tuple(read_channels.available()),
         help="Reorder local 4096-row expert activations before DRAM reads",
     )
+    for rows in (1024, 2048):
+        parser.add_argument(
+            f"--expert-read-{rows}",
+            choices=tuple(read_channels.medium_schedules()),
+            help=f"Select lane-local expert schedules for the {rows}-row prompt trace",
+        )
     parser.add_argument(
         "--short-read",
         choices=tuple(read_channels.short_schedules()),
@@ -466,6 +472,10 @@ def options(argv=None):
         parser.error("--local-plans requires split weights and 4096-row prefill")
     if args.expert_read and not args.local_plans:
         parser.error("--expert-read requires --local-plans")
+    if (args.expert_read_1024 or args.expert_read_2048) and not args.local_plans:
+        parser.error("Medium expert schedules require --local-plans")
+    if args.expert_read_1024 and not args.prefill_1024:
+        parser.error("--expert-read-1024 requires --prefill-1024")
     if args.short_read and (not args.dual or args.short_fourth):
         parser.error("--short-read requires split weights with three streams at T128")
     if args.batch_route and not (
@@ -637,6 +647,8 @@ def weight_environment(args):
         NEMO_GDP_TRANSPORT=getattr(args, "gdp_transport", None) or "control",
         NEMO_GDP_PACK_ROUND=getattr(args, "gdp_pack_round", None) or "off",
         NEMO_EXPERT_READ=getattr(args, "expert_read", None) or "",
+        NEMO_EXPERT_READ_1024=getattr(args, "expert_read_1024", None) or "",
+        NEMO_EXPERT_READ_2048=getattr(args, "expert_read_2048", None) or "",
         NEMO_LOCAL_PLANS=str(int(bool(args.local_plans))),
         NEMO_SHORT_READ=getattr(args, "short_read", None) or "",
         NEMO_ROUTE_INPUT=str(getattr(args, "route_input", None) or 0),

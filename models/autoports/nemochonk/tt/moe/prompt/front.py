@@ -90,6 +90,7 @@ class Prompt:
     local_reads = None
     short_reads = None
     medium_reads = None
+    medium_by_rows = None
     plane_issue = 0
     expert_channel = None
     lane_bias = 0
@@ -180,6 +181,9 @@ class Prompt:
             self.dram_reorder = self.dram_reorder or 2
         else:
             assert 1 <= rows <= 4096
+        if self.medium_by_rows and rows in self.medium_by_rows:
+            assert self.medium_reads is None and rows in (1024, 2048)
+            self.medium_reads = self.medium_by_rows[rows]
         self.medium = rows in (1024, 2048) and self.medium_reads is not None
         reads = self.local_reads if rows == 4096 else None
         if self.medium:

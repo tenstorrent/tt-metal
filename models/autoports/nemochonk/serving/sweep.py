@@ -77,6 +77,9 @@ def flags(args):
         result.extend(["--protect-gdp", args.protect_gdp])
     if getattr(args, "expert_read", None):
         result.extend(["--expert-read", args.expert_read])
+    for rows in (1024, 2048):
+        if mode := getattr(args, f"expert_read_{rows}", None):
+            result.extend([f"--expert-read-{rows}", mode])
     for name in (
         "route_input",
         "routed_precision",
@@ -377,6 +380,8 @@ def run(base, args, stats, ids):
                 "local_plans",
                 "protect_gdp",
                 "expert_read",
+                "expert_read_1024",
+                "expert_read_2048",
                 "batch_unpack",
                 "route_input",
                 "early_tp",

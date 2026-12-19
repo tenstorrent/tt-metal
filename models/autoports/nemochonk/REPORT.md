@@ -1,4 +1,4 @@
-Current item: Benchmark neighboring index-page transfers over six disjoint paths | Started 2026-12-19T09:41:15Z | Next: Qualify fused attention ranking and high precision prompt storage | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Select expert reads independently for 1024- and 2048-row traces | Started 2026-12-19T09:44:08Z | Next: Check full-width prompt residuals and short expert streams | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2253,3 +2253,9 @@ Use the same 7680 table entries and block size 32, with explicit refinement for 
 051588d0275, 384 + 8 CPU checks. 1797673028 (.0642 h) sparse hit handling, all 35 partial and full output sets and seven caches identical. Relative to scalar hit processing, gains per layer at P32768/81920/196608/200704/262144/811008/1044480 were −5.72/−22.30/−21.45/−50.84/+15.43/+5.24/−37.17 µs. Leave it off.
 
 Six disjoint chains, 16 readers per loader. Send six pages per group along adjacent workers. Eight groups in flight, advancing credit after retirement. Compared with the previous three-block relay this adds 245760 bytes of temporary storage and releases 131072 bytes under the single-block sum allocation. One-port lower bound 1.54 µs/query at P811008. A congestion model projects 4.20–4.65 µs for the shared interval with PACK scoring, assuming 430–600 cycles per page to feed it, vs 5.52 for the earlier MATH control. Prior loader cost may limit it to 5.1. Projection vs uncongested PACK is a .16 µs loss, congested .65–.82 µs gain. CPU implementation and verification .293 agent h vs 1.5–3.5 estimated. 4280 randomized transport cases, 1824 six-shard simulations. Both networks built with controls byte-identical. Estimate .05 h integration plus .19 h device replays and paired windows.
+
+#### 09:44 UTC • Length-specific scheduling
+
+7b4bb41fb4f, 384 + 8 CPU checks. 1797673260 (.0410 h) all eight P811008 replay outputs and IDs exact. Fused final ranking vs 1797663368 reduced scan 7.454→7.348 µs on 8/8 layers and index 8.949→8.746 on 5/8. Complete instrumented interval −.202 µs, host +.759 µs. Source order 1797666717 reduces the instrumented interval another .240. Wait for paired timings.
+
+1797655417 spans 395 calls of 513–1024 tokens, 688 of 1025–2048. B16 × 128 also calls the fused T2048 path. Separate schedules can exploit the 816 and 1136 group limits independently of T4096. Estimate .04 h to wire this to the launcher and propagate it to the sweep and the worker, opt-in until measured.

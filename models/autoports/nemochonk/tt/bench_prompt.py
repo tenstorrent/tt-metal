@@ -487,6 +487,7 @@ def main():
         and a.trials >= 2
         and os.getenv("NEMO_DUAL") == os.getenv("NEMO_LOCAL_PLANS") == "1"
         and not os.getenv("NEMO_EXPERT_READ")
+        and not os.getenv(f"NEMO_EXPERT_READ_{a.lengths[0]}")
     ):
         p.error("--compare-medium needs --parts at T1024 or T2048, --dual, --local-plans and two or more trials")
     if a.compare_short and not (

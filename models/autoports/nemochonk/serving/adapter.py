@@ -130,6 +130,9 @@ def configure_weights():
         MoE.early_tp = int(os.getenv("NEMO_EARLY_TP", "0"))
         MoE.split_expansion = int(os.getenv("NEMO_SPLIT_EXPANSION", "0"))
         Prompt.short_fourth = 3 if os.getenv("NEMO_SHORT_FOURTH") == "1" else 0
+        Prompt.medium_by_rows = {
+            rows: mode for rows in (1024, 2048) if (mode := os.getenv(f"NEMO_EXPERT_READ_{rows}"))
+        } or None
         Prompt.local_reads = {}
         if read := os.getenv("NEMO_EXPERT_READ"):
             from ..tt.read_channels import available
