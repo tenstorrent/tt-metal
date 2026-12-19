@@ -3,9 +3,12 @@ free-core placement, never completed, ~1 min into the API tests). Replays a serv
 adapter, without vLLM, in one process: generator as served (B=16, decode buckets 1,16, max_seq NEMO_MAX_SEQ default
 1M, NEMO_KV_BLOCKS default 8208 KV blocks), the adapter's warm-up (prefill, decode traces, traced prefill pass), then
 every record after the log's warm-up in order:
-  gen.prefill        the same (starts, ends, slots), random prompt tokens, first token from the logits (host)
-  release_request    one live request leaves (NEMO_REPRO_RELEASE=young (default: the most recent) | old), the plugin's
-                     condense (the last row moves into the hole) and its slot_remap gather at the next decode
+  gen.prefill        the same (starts, ends, slots), random prompt tokens, first token from the logits (host); the new
+                     request takes row 0 and the decoders follow (the plugin re-adds them behind it on a prefill step,
+                     TT_DECODE_SLOT_ORDER off), so the next decode remaps every live request's state as served
+  release_request    one live request leaves: the plugin's condense (the last row moves into the hole) and its slot_remap
+                     gather at the next decode; which request is not logged: the first (NEMO_REPRO_RELEASE=old
+                     (default: oldest first) | young) whose condense agrees with the next decode's slot_remap flag
   decode_forward     the live rows at their positions (rows = plugin rows, compact), reload_inputs every step as served,
                      host-sampled (logits read back, argmax) or deferred device sampling as the record says
 Rows' positions are not in the step log: they follow from the prefills and the decode steps; which request a release
@@ -86,12 +89,12 @@ class Replay:
     def prefill(self, starts, ends, slots):
         n = max(ends)
         tok = torch.zeros(len(slots), n, dtype=torch.int64)
-        new = []
+        new, fresh = [], []
         for i, s in enumerate(slots):
             if starts[i] == 0:
                 r = {"id": self.next_id, "pos": 0, "tok": 0, "steps": 0}
                 self.next_id += 1
-                self.rows.append(r)
+                fresh.append(r)
                 self.slot_of[r["id"]] = int(s)
             else:  # continuation of the request in that state slot
                 r = next(x for x in self.rows if self.slot_of[x["id"]] == int(s))
@@ -103,17 +106,14 @@ class Replay:
         pt = torch.zeros(len(slots), self.W, dtype=torch.int32)
         for i, r in enumerate(new):
             pt[i, : self.win] = self._window(r["id"])
+        self.rows = fresh + self.rows
         self.gen.prefill(tok, starts, ends, slots, pt, [True] * len(slots))
         logits = self.gen.read_logits_rows([int(s) for s in slots])
         for i, r in enumerate(new):
             r["pos"] = int(ends[i])
             r["tok"] = int(logits[i].reshape(-1).float().argmax())
 
-    def release(self, policy):
-        if not self.rows:
-            return
-        k = max(range(len(self.rows)), key=lambda i: self.rows[i]["id"]) if policy == "young" else \
-            min(range(len(self.rows)), key=lambda i: self.rows[i]["id"])
+    def release(self, k):
         gone = self.rows[k]
         self.slot_of.pop(gone["id"])
         last = len(self.rows) - 1
@@ -121,6 +121,37 @@ class Replay:
             self.rows[k] = self.rows[last]
         self.rows.pop()
         self.pending_remap = True
+
+    def _nonid(self, rows, slot_of):
+        return [slot_of[r["id"]] for r in rows] != list(range(len(rows)))
+
+    def resolve(self, n, flag, policy):
+        """n pending releases (the log does not say which request): oldest / youngest first, but for a single release
+        the first candidate whose condense agrees with the next decode's slot_remap flag (flag None: no check)."""
+        for _ in range(n):
+            if not self.rows:
+                return
+            order = sorted(range(len(self.rows)), key=lambda i: self.rows[i]["id"], reverse=(policy == "young"))
+            pick = order[0]
+            if n == 1 and flag is not None:
+                for k in order:
+                    rows, so = list(self.rows), dict(self.slot_of)
+                    so.pop(rows[k]["id"])
+                    if k != len(rows) - 1:
+                        rows[k] = rows[-1]
+                    rows.pop()
+                    if self._nonid(rows, so) == flag:
+                        pick = k
+                        break
+            self.release(pick)
+
+    def reset_to(self, positions):
+        """Fresh requests at these positions, row i = slot i (prefill of positions[i] tokens each)."""
+        while self.rows:
+            self.release(len(self.rows) - 1)
+        for i, t in enumerate(positions):
+            self.prefill([0], [t], [i])
+        self.rows = sorted(self.rows, key=lambda r: self.slot_of[r["id"]])
 
     def _remap(self, n_slots=16):
         want = [self.slot_of[r["id"]] for r in self.rows]
@@ -140,8 +171,10 @@ class Replay:
         pos = torch.full((bucket,), -1, dtype=torch.int64)
         for i, r in enumerate(self.rows):
             tok[i], pos[i] = r["tok"], r["pos"]
-        remap = self._remap() if (self.pending_remap or rec.get("slot_remap")) else None
+        remap = self._remap()
         self.pending_remap = False
+        if "slot_remap" in rec and (remap is not None) != bool(rec["slot_remap"]):
+            print(f"NOTE step {self.nstep}: slot_remap {remap is not None} vs log {rec['slot_remap']}", flush=True)
         defer = bool(rec.get("defer_device_sampling"))
         what = (f"step {self.nstep} bucket {bucket} active {n} remap {None if remap is None else remap.tolist()} "
                 f"pos {[r['pos'] for r in self.rows]} defer {defer}")
@@ -181,7 +214,7 @@ def main():
     path = sys.argv[1]
     max_seq = int(os.environ.get("NEMO_MAX_SEQ", "1048576"))
     nblocks = int(os.environ.get("NEMO_KV_BLOCKS", "8208"))
-    policy = os.environ.get("NEMO_REPRO_RELEASE", "young")
+    policy = os.environ.get("NEMO_REPRO_RELEASE", "old")
     extra = int(os.environ.get("NEMO_REPRO_EXTRA", "400"))
     sweep = os.environ.get("NEMO_REPRO_SWEEP", "1") != "0"
     recs = records(path)
@@ -201,30 +234,61 @@ def main():
         rp.ad.warmup_model_decode()
         rp.ad.warmup_model_prefill(enable_trace=True)
         print(f"RES warm-up {time.perf_counter() - t:.1f} s", flush=True)
+        pend, credit = 0, 0  # releases logged but not applied yet / applied (slot evidence) but not logged yet
         for k, r in enumerate(recs):
             if r["f"] == "gen.prefill":
+                # a fresh prefill into a state slot a live request owns: that request has finished (the plugin may
+                # log its release_request after the prefill)
+                for st, sl in zip(r["starts"], r["ends"] and r["slots"]):
+                    hold = [i for i, x in enumerate(rp.rows) if rp.slot_of[x["id"]] == int(sl)]
+                    if st == 0 and hold:
+                        rp.release(hold[0])
+                        if pend:
+                            pend -= 1
+                        else:
+                            credit += 1
+                if pend:
+                    rp.resolve(pend, None, policy)
+                    pend = 0
                 dog.beat(f"prefill {r['starts']} {r['ends']} slots {r['slots']}")
                 print(f"PREFILL {r['starts']} {r['ends']} slots {r['slots']}", flush=True)
                 rp.prefill(r["starts"], r["ends"], r["slots"])
             elif r["f"] == "release_request":
-                rp.release(policy)
+                if credit:
+                    credit -= 1
+                else:
+                    pend += 1
             else:
+                n_extra = len(rp.rows) - pend - int(r.get("active", len(rp.rows) - pend))
+                if n_extra > 0:  # releases the log records only after this decode
+                    pend += n_extra
+                    credit += n_extra
+                if pend:
+                    rp.resolve(pend, bool(r.get("slot_remap")), policy)
+                    pend = 0
                 if len(rp.rows) != r.get("active", len(rp.rows)):
                     print(f"NOTE record {k}: log active {r.get('active')} vs replay {len(rp.rows)}", flush=True)
                 rp.step(r, dog)
         print(f"RES log replayed: {rp.nstep} decode steps, no hang", flush=True)
         last = {"f": "decode_forward"}
         if sweep:
-            # the served end state from fresh requests, with the short row at each of the 5 rows (the plugin's row
-            # order after its remaps is not in the log): 4 rows 896.. and 1 row 100.., 48 steps (past 128 and 940)
-            for p in range(5):
-                while rp.rows:
-                    rp.release("young")
-                for i in range(5):
-                    rp.prefill([0], [100 if i == p else 896 - (i > 0)], [i])
-                for _ in range(48):
+            # the served end state from fresh requests, 5 steps before the last flushed step's positions, 40 steps
+            # (the hang was <= ~14 steps after it); row order: the newest request at row 0 (the plugin's rotation).
+            # Which requests the releases removed is not in the log: the candidates consistent with every remap flag
+            # (young / old tie-break) and with the completion order of the server log (cohort, new, cohort, new)
+            # (oldest-first agrees with every active count and remap flag of rc_served's log; youngest-first misses 2)
+            ends = {"flags-old": [115, 125, 243, 306, 911], "flags-young": [115, 125, 243, 911, 911],
+                    "completions": [115, 125, 911, 911, 911], "one-short": [115, 912, 911, 911, 911]}
+            for name, e in ends.items():
+                rp.reset_to([t - 5 for t in e])
+                for _ in range(40):
                     rp.step(last, dog)
-                print(f"RES sweep: short row at row {p}, 48 steps, no hang", flush=True)
+                print(f"RES sweep {name}: rows from {[t - 5 for t in e]}, 40 steps, no hang", flush=True)
+            for p in range(5):  # one short row at each row index
+                rp.reset_to([100 if i == p else 896 - (i > 0) for i in range(5)])
+                for _ in range(40):
+                    rp.step(last, dog)
+                print(f"RES sweep: short row at row {p}, 40 steps, no hang", flush=True)
         for _ in range(extra):
             rp.step(last, dog)
         print(f"RES +{extra} steps of the last live set ({len(rp.rows)} rows), no hang", flush=True)
