@@ -38,7 +38,11 @@ def full_match(result, n):
 
 
 def verify(name, case, candidate, report):
-    start, stop, count = SPANS[name]
+    return verify_span(name, case, candidate, report, SPANS[name])
+
+
+def verify_span(name, case, candidate, report, span):
+    start, stop, count = span
     if case.start != start or len(case.inputs) != stop or not torch.equal(case.inputs, candidate["input_ids"]):
         raise ValueError(f"Incorrect span or teacher IDs on {name}")
     if report["positions"] != stop - start or not (0 < report["restored"] <= report["available"] <= start + 1):

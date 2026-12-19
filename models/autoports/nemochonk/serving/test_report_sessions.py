@@ -46,3 +46,33 @@ class CompleteSessions(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 check(record=dict(entry, **change))
+
+
+class ExtendedHorizon(unittest.TestCase):
+    def test_bucket_coverage(self):
+        from ..report_horizon import coverage
+
+        start = 245248
+        items = [dict(active=n, start=start, final=245759, rows=list(range(n)), exact=512) for n in (2, 4, 8, 9, 16)]
+        self.assertEqual(coverage(items, start), 2560)
+        for bad in (items[1:], items[::-1], items + items[:1], items[:3] + items[4:]):
+            with self.assertRaises(ValueError):
+                coverage(bad, start)
+        for bad in (dict(rows=[0, 0]), dict(start=start + 1), dict(final=245758), dict(exact=511), dict(active=3)):
+            with self.assertRaises(ValueError):
+                coverage([dict(items[0], **bad), *items[1:]], start)
+
+    def test_tail(self):
+        from ..report_horizon import tail
+
+        positions = torch.arange(245248, 245760)
+        x = torch.zeros(1, dtype=torch.float32).expand(512, 262144)
+        data = dict(positions=positions, logits=x)
+        self.assertTrue(torch.equal(tail(data, 245630)["positions"], positions[-130:]))
+        for bad in (
+            dict(positions=positions.flip(0)),
+            dict(logits=x[:, :-1]),
+            dict(logits=torch.zeros(1, dtype=torch.bfloat16).expand_as(x)),
+        ):
+            with self.assertRaises(ValueError):
+                tail(dict(data, **bad), 245630)
