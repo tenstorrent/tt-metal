@@ -1,4 +1,4 @@
-STATUS: current item: served B=16 (served_b16 at 9edcbb3) and a verified serving snapshot with the new defaults (decode_v336, then a whole step after 7545a6f) | started 2026-12-18T20:30Z | next: long evals gpqa198 + swe100 at B=16 on that snapshot; API tests on it | short evals done: gpqa10 10/10, swe-short 1/2 | decode DRAM util (b1, 32K): 0.674 (5.826 ms/step, decode_combo at 9edcbb3)
+STATUS: current item: release candidate (RC) decode base 405b19b + bucket default ab84ad63efe; open RC blockers: TTFT jump with buckets on (framework), served L1 clash under the prefill compile flags (l1dump), GDP padding leak (gdp_padgold2) | started 2026-12-18T23:10Z | next: RC served job (API tests, bench, gpqa198, swe100 at B=16) | short evals done: gpqa10 10/10, swe-short 1/2 | decode DRAM util (b1, 32K): 0.703 (5.584 ms/step, decode_buckets6 at 405b19b)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -238,6 +238,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 00:15Z decode_buckets6 at 405b19b PASS: B=1 32K 5.584 ms/step (util 0.703), B=16 ctx 21 20.851 ms/step;
+  bucket switching 1 -> 16 -> 1 KL mean 9.3e-5, top-1 54/54; residents 318.2 KB (B=1) / 190.2 KB (B=16) of 320.
+  Bucket default ab84ad63efe. Defect found: TTFT with buckets 1.82 s vs 0.23 s (test_generator_trace), being dug.
+  MoE WRING=3 under buckets: B=1 5.218 -> 5.104, B=16 16.22 -> 16.10 ms (moe_wringbk3), flips after the RC.
+  GDP prefill conv chunk 64 default (c9937d3): 8192 0.563 -> 0.483 ms/layer, bit-identical.
 - 23:52Z compile_all2 (c42dadcf14f, PREFILL_BUCKETS + P0_BUCKETS + SNAP_RTCOPY on): NOT a pass. Warm-up 1212 s cold
   (kernel cache filling); after it, start-0 and continuation prompts compile 0-2 programs (continuations 0.25-1.03 s
   TTFT, were 2.7-6.4 s). Two defects: (1) the served server died in its decode warm-up: the fused MQA decode's static
