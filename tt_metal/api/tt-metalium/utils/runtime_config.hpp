@@ -16,7 +16,7 @@ namespace tt::tt_metal {
  *
  * | Argument  | Description                                 | Type                | Valid range | Required |
  * |-----------|---------------------------------------------|---------------------|-------------|----------|
- * | root_dir  | Path to the root directory                  | const std::string & |             | No       |
+ * | root_dir  | Path to the root directory                  | const std::string & |             | Yes      |
  */
 // clang-format on
 void SetRootDir(const std::string& root_dir);
