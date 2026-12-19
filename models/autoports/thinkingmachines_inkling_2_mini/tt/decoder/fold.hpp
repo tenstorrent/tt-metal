@@ -26,6 +26,64 @@ inline void split_row(uint16_t* first, uint16_t* second, vuint16m2_t src, vuint1
     masked_row<7>(second, src, col);
 }
 
+#if defined(INK_EXPAND_LOOP)
+static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing) {
+    auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
+    // The 24 [96 high, 96 low] stripes occupy only the first
+    // 9216 bytes of CB2. Expand backwards so that the new second
+    // bank never overwrites unread inputs. Load all four faces
+    // before writing any of them, including on the last iteration.
+    for (unsigned k = 72; k != 0;) {
+        --k;
+        auto src = landing + (k / 3) * 192 + (k % 3) * 32;
+        auto x = first + k * 1024;
+        auto y = landing + k * 1024;
+        // At k == 0 the outputs overlap the source of all four faces.
+        // Write that first stripe in reverse face order too.
+#pragma GCC unroll 1
+        for (int j = 3; j >= 0; --j) {
+            auto v = __riscv_vle16_v_u16m2(src + (j / 2) * 96 + (j % 2) * 16, 16);
+            split_row(x + j * 256, y + j * 256, v, col);
+        }
+    }
+}
+
+#elif defined(INK_EXPAND_GATHER)
+// For each pair of contraction classes, generate a 32-element
+// gather index. Read positions outside VLMAX to produce exact zeros.
+template <unsigned Start>
+inline vuint16m4_t slots() {
+    auto position = __riscv_vid_v_u16m4(32);
+    auto row = __riscv_vadd_vx_u16m4(__riscv_vsrl_vx_u16m4(position, 4, 32), Start, 32);
+    auto indices = __riscv_vand_vx_u16m4(position, 15, 32);
+    auto keep = __riscv_vmseq_vv_u16m4_b4(__riscv_vand_vx_u16m4(indices, 7, 32), row, 32);
+    return __riscv_vmerge_vvm_u16m4(__riscv_vmv_v_x_u16m4(65535, 32), indices, keep, 32);
+}
+
+static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing) {
+    const auto s0 = slots<0>();
+    const auto s1 = slots<2>();
+    const auto s2 = slots<4>();
+    const auto s3 = slots<6>();
+    // Descending face order preserves every source on the last step,
+    // where the second result bank and the four inputs overlap.
+    for (unsigned k = 72; k != 0;) {
+        --k;
+        auto src = landing + (k / 3) * 192 + (k % 3) * 32;
+        auto x = first + k * 1024;
+        auto y = landing + k * 1024;
+#pragma GCC unroll 1
+        for (int j = 3; j >= 0; --j) {
+            auto v = __riscv_vle16_v_u16m2(src + (j / 2) * 96 + (j % 2) * 16, 16);
+            auto full = __riscv_vlmul_ext_v_u16m2_u16m4(v);
+            __riscv_vse16_v_u16m4(x + j * 256, __riscv_vrgather_vv_u16m4(full, s0, 32), 32);
+            __riscv_vse16_v_u16m4(x + j * 256 + 32, __riscv_vrgather_vv_u16m4(full, s1, 32), 32);
+            __riscv_vse16_v_u16m4(y + j * 256, __riscv_vrgather_vv_u16m4(full, s2, 32), 32);
+            __riscv_vse16_v_u16m4(y + j * 256 + 32, __riscv_vrgather_vv_u16m4(full, s3, 32), 32);
+        }
+    }
+}
+#else
 static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing) {
     auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
     // The 24 [96 high, 96 low] stripes occupy only the first
@@ -48,6 +106,7 @@ static __attribute__((noinline)) void expand(uint16_t* first, uint16_t* landing)
     }
 }
 
+#endif
 inline rv::Vec reduce_rows(const float* bank) {
     using namespace rv;
     return add(add(read(bank), read(bank + 16)), add(read(bank + 32), read(bank + 48)));

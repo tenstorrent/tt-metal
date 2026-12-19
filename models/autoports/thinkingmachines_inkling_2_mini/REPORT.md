@@ -1,4 +1,4 @@
-Current item: cancel QKV bias across contraction lanes | started 2026-12-19 00:26:51 UTC | next: compare the signed 32K history against FP32 | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: cut vector spills when forming the four QKV rows | started 2026-12-19 00:30:58 UTC | next: test 32K lane grouping and signed error attribution | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -29,31 +29,31 @@ All kernel experiments in the work log are diagnostic until selected in the gene
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 00:15:33 UTC
+## Run cost at 2026-12-19 00:33:44 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$793.7855 API-equivalent · 1,481,481,202 tokens
+$820.7479 API-equivalent · 1,529,290,216 tokens
 
-8.8839 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+9.1872 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1472289451 | 1460612570 | 0 | 2871578 | 1475161029 | 792.5232 | 42.9947 |
+| gpt-6.3-astra | 1520008737 | 1507767976 | 0 | 2961306 | 1522970043 | 819.4855 | 44.4340 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1478573317 | 1466753863 | 0 | 2907885 | 1481481202 | 793.7855 | 8.8839 |
+| Total (elapsed) | 1526292603 | 1513909269 | 0 | 2997613 | 1529290216 | 820.7479 | 9.1872 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 593884696 | 589116363 | 0 | 1062587 | 594947283 | 316.2967 | 8.8839 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 330137009 | 327531304 | 0 | 656695 | 330793704 | 178.1260 | 8.8729 |
+| main | 610073901 | 605147412 | 0 | 1096183 | 611170084 | 325.3182 | 9.1872 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 340975778 | 338050753 | 0 | 682086 | 341657864 | 185.9039 | 9.1778 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 304315980 | 301965605 | 0 | 642619 | 304958599 | 165.2940 | 8.6892 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 316888522 | 314504423 | 0 | 653428 | 317541950 | 171.0117 | 8.9730 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 130107901 | 129002089 | 0 | 318221 | 130426122 | 73.1762 | 4.7157 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 8.8640 |
-| Total (elapsed) | 1478573317 | 1466753863 | 0 | 2907885 | 1481481202 | 793.7855 | 8.8839 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 138226671 | 137068179 | 0 | 338153 | 138564824 | 77.6213 | 4.9688 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 9.1584 |
+| Total (elapsed) | 1526292603 | 1513909269 | 0 | 2997613 | 1529290216 | 820.7479 | 9.1872 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -283,8 +283,14 @@ $793.7855 API-equivalent · 1,481,481,202 tokens
 | profile the local masks and prepare the 32K sign comparison | 4200663 | 4170845 | 0 | 8808 | 4209471 | 2.2592 | 0.0216 |
 | assess precision by visit and routing over the full prefix | 5702873 | 5666163 | 0 | 10406 | 5713279 | 2.9764 | 0.0268 |
 | test matching expert arithmetic with sparse weight masks above one row | 10081024 | 10014606 | 0 | 28618 | 10109642 | 5.6819 | 0.0592 |
-| compare two-pass single-row QKV with lane-grouped wide sums | 15024879 | 14948421 | 0 | 25397 | 15050276 | 7.6069 | 0.0509 |
-| Total (elapsed) | 1478573317 | 1466753863 | 0 | 2907885 | 1481481202 | 793.7855 | 8.8839 |
+| compare two-pass single-row QKV with lane-grouped wide sums | 15024879 | 14948421 | 0 | 25397 | 15050276 | 7.6069 | 0.0515 |
+| trace the signed SWE margin at visit 10 position 149 | 18054824 | 17995455 | 0 | 24250 | 18079074 | 8.6431 | 0.0684 |
+| combine the validated row exchange and grouped K masks | 8767256 | 8731958 | 0 | 13979 | 8781235 | 4.3343 | 0.0509 |
+| account for the 1M byte-correction pool in all graphs | 2442113 | 2394203 | 0 | 4680 | 2446793 | 1.5282 | 0.0323 |
+| scale W13 and router products and isolate TRISC address loads | 7643412 | 7349139 | 0 | 17778 | 7661190 | 6.0050 | 0.0450 |
+| cancel QKV bias across contraction lanes | 9034852 | 8965478 | 0 | 22412 | 9057264 | 5.0377 | 0.0781 |
+| cut vector spills when forming the four QKV rows | 1776829 | 1719173 | 0 | 6629 | 1783458 | 1.4141 | 0.0281 |
+| Total (elapsed) | 1526292603 | 1513909269 | 0 | 2997613 | 1529290216 | 820.7479 | 9.1872 |
 
 <!-- /measured-costs -->
 
@@ -2905,3 +2911,17 @@ The integrated weight-mask trial aa1f9fe30e5 reached a loader assertion before p
 273546c8633 passed six offline builds for the scaled expert inputs. The job before that needed the 180 s idle watchdog after the address relocation failure and took .0731 device h before recovery. The next probe 8e592ac8f53 (.0011 h) exited on CLI ordering before opening the mesh.
 
 In ten visits on restored FP32 inputs, Q/K/V projection biases averaged 1.016, .977 and .893 ppm relative to output RMS (overall errors 2.375, 2.148, 1.997). The sink bias is 1.265 ppm out of 1.644. Even with no other improvement, cancelling this component would lower these errors by 10–37%. Estimate .06 h implementation and .04 device h. Negate the odd contraction indices in the stored weights, then subtract the two corresponding partials in the existing tree. Four lane groups, same bandwidth, no extra additions. Estimate under .05 ms additional SFPU initialization time B1 over the model, zero change in the folded reduction cost. Check odd and even signs by reconstructing the original product exactly with FP64 inputs.
+
+#### TP sign and folded row results
+
+b5544ebef7e on the 32768 prefix, .0421 device h. Time .33918, 4.82013, 41.93750 s at 128, 4096, 32768. 288766 expert sets out of 1572864 changed at 31723 distinct positions. First at visit 0, row 11220 again. At visits 5, 11, 17, 23, 29, 35, 41, 47 the counts were 6, 397, 1489, 6279, 5914, 10643, 9802, 10369. The 436 teacher scores had KL mean .008117 p95 .039302 and top-1 96.79%, vs .016539 / .060063 / 96.10% without the sign change. By 128-position bucket after 32K the mean / p95 / top-1 % values were .020237/.092801/92.19, .001666/.008258/97.66, .004160/.016560/100, .001991/.009318/98.08 plus the single preceding position .103463 and exact top choice. First bucket still below the goal.
+
+5f403f527e6 passed all three CPU encoding tests and all six native TRISC builds. 326955009f8 folded the eight contraction classes onto four rows per term at batch one. At 512, 20.0405 vs 21.9228 ms, 1.8823 ms gained vs 1.5 predicted. Batch 16 132.04 ms. Short 553 .00019045/.00015002/100%, 215 route differences starting at (20,485), .86364 s for 579. SWE 1066 .039758/.051914/97.37% with 1405 changed sets starting at (15,839). Stronger overall, still at 91.41 and 86.72% in buckets 768 and 896. Compare this same arithmetic at 32K, .05 h device.
+
+The offline PACK disassembly shows five whole-vector spills plus five reloads from the expansion loop per input tile. At 72 tiles and two vector registers per spill instruction that is 1440 registers per worker. For 16-byte registers and one register per cycle as a working estimate, this is 1.07 µs per visit, .051 ms total before issue and stack address generation. Measure register bytes and loop cycles directly. Estimate .05 h to compare two implementations offline then test the most promising.
+
+At 326955009f8 (.0325 device h) all chunk, batch and solo branches matched with no tolerance. SWE 1066 took 1.39720 s, B1/B16 at 1024 took 20.0788/140.9086 ms. The four-row code has ten spill instructions in the current PACK binary, zero for a reverse face loop, a separate call, and an indexed gather with two rows per vector. All three substitutions compiled offline. Compare the two inline alternatives with the original through 36 expansions per alternative, including the overlapping final stripe. Estimate .006 h on board.
+
+24d593d3188 (.0183 device h) on the signed TP build located the change at (10,149). The FP32 router margin was +1.01328 millionths and the same FP32 router on TT inputs gave −.58115. With fresh FP32 layer inputs, sensitivity summed over eleven visits was −.42704 from attention, −.34335 from mixing and −.32711 from expert/activation error, predicting −.08525. The linear estimate at the actual target input was −.49822. Separately on FP32 inputs for each individual branch, the QKV, context, WO and expert product contributions were +.04942, −.53215, +.02023 and −.04492. These exclude intermediate MLP mix errors and nonlinear interaction, so their sum is not the entire error. Repeating the unmodified execution restored the exact choices and final state.
+
+The first compact page probe e57f541557a stopped at the Python descriptor check after .0021 h. The tensor shape type only exposes integer subscripts. 40ccc1a3e16 converts to a tuple before checking each dimension.
