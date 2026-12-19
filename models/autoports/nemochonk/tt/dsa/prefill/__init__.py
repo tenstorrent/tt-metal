@@ -167,6 +167,7 @@ def bind(
     dual_ring=False,
     relay_ring=False,
     relay_depth=1,
+    relay_workspace=None,
     peer_signals=False,
     twin_score=False,
     twin_pack=False,
@@ -303,6 +304,10 @@ def bind(
     if feed_ahead:
         assert relay_ring and ring_pairs == 3 and shared_tiles
         assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
+    if relay_workspace is not None:
+        assert relay_depth == 3 and relay_ring and ring_pairs == 3 and multicast_index
+        assert kv.shape[-1] == 512 and kv.dtype == ttnn.bfloat16
+        assert not (quick_pull or relay_pilot or pilot_burst or relay_prefetch or score_ahead)
     if quick_pull or short_packet or score_ahead or relay_depth != 1:
         assert relay_depth in (1, 3)
         assert mask_pairs and peer_signals and lookahead and prefetch_index
@@ -739,7 +744,7 @@ def bind(
         # The multicast sources and destinations use identical L1 offsets.
         # A credit may cover three adjacent blocks. Keep SUMS a
         # multiple of 16 FP32 tiles for the 32-tile BF16 W2 alias.
-        *([cb(20, 16 * relay_depth, True)] if multicast_index else []),
+        *([cb(20, 16 if relay_workspace is not None else 16 * relay_depth, True)] if multicast_index else []),
         cb(0, 1),
         cb(1, temp_tiles),
         cb(2, 4),
@@ -759,6 +764,14 @@ def bind(
     for index, tiles in ((3, 4), (5, 8), (6, 4), (7, 2), (11, 8), (23, 8)):
         if index not in reuse:
             cbs.append(cb(index, tiles, index == 7))
+    if relay_workspace is not None:
+        # Use one common address, including on the loaders that post
+        # remote writes using their local CB base. No new static CB.
+        from ...moe.ahead import PAGES
+
+        assert PAGES >= 60 and relay_workspace.dtype == ttnn.bfloat16
+        assert tuple(relay_workspace.shape) == (1, 1, 32, 32 * PAGES * grid.x * grid.y)
+        cbs.append(ttnn.cb_descriptor_from_sharded_tensor(58, relay_workspace, 0, 60 * 2048, staging))
     cache_options = cache.configure(kv, cores, cbs, 8 if fabric and not split_kv else 16, peer=36 if split_kv else None)
     if cache.TILED_INDEX:
         assert block_size % 32 == 0
@@ -1204,6 +1217,8 @@ def bind(
             defines.append(("NEMO_CHAIN_RELAY", str(chain_slots)))
         if relay_depth != 1 and name in ("read.cpp", "multicast.cpp"):
             defines.append(("NEMO_RELAY_DEPTH", str(relay_depth)))
+            if relay_workspace is not None:
+                defines.append(("NEMO_RELAY_WORKSPACE", "1"))
         if score_ahead and name == "read.cpp":
             defines.append(("NEMO_SCORE_AHEAD", str(score_ahead)))
         if quick_pull and name == "read.cpp":
@@ -1434,6 +1449,8 @@ def bind(
 
     if overlay is not None:
         tensors[-1:-1] = extra_tensors
+    if relay_workspace is not None:
+        tensors.insert(-1, relay_workspace)
 
     def run(keepalive=exchange):
         # Hold the global entry semaphore across repeated calls.

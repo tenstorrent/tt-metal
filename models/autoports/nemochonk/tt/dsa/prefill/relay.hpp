@@ -32,7 +32,15 @@ constexpr uint32_t slot(uint32_t block) { return block % CAPACITY; }
 constexpr uint32_t credit(uint32_t block) { return ARRIVED - SLOTS + slot(block) / BLOCKS_PER_CREDIT; }
 constexpr uint32_t blocks(uint32_t pages) { return (pages + READERS - 1) / READERS; }
 static_assert(credit(0) > METADATA_READY && ARRIVED < REGISTER);
+#ifdef NEMO_RELAY_WORKSPACE
+// Decode staging is idle for this entire prefill program. Both
+// readers and loaders map the same BF16 pages on every worker.
+// Do not touch SUMS above the ordinary suffix in this layout.
+static_assert(CAPACITY == 15 && CAPACITY * PAGE == 60 * 2048);
+inline uint32_t staging(uint32_t block) { return get_read_ptr(58) + PAGE * slot(block); }
+#else
 inline uint32_t staging(uint32_t block) { return get_read_ptr(SUMS) + OFFSET + PAGE * slot(block); }
+#endif
 
 template <class Send>
 inline void publish(uint32_t total, uint32_t peer_arg, Send send) {

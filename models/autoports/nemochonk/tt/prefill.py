@@ -243,7 +243,15 @@ class Prefill:
                         if self.extended_scan:
                             million_scan.configure(pair.stage, "paired_adjacent")
                         elif model.bf16_million:
-                            million_scan.configure(pair.stage, os.environ.get("NEMO_MILLION_SCAN", "striped"))
+                            scan = os.environ.get("NEMO_MILLION_SCAN", "striped")
+                            million_scan.configure(pair.stage, scan)
+                            if scan == "buffered_rolling_adjacent":
+                                from .moe.ahead import workspace
+
+                                assert model.bucket == 1
+                                if model.early_weights is None:
+                                    model.early_weights = workspace(model.mesh)
+                                pair.stage.relay_workspace = model.early_weights
                 if kind == "*" and rows == 4096 and getattr(pair.stage, "rolling_tail", 0):
                     from .dsa.prefill.overlay.rolling import bind as bind_rolling
 

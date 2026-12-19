@@ -113,6 +113,7 @@ class DSA:
     dual_ring = False
     relay_ring = False
     relay_depth = 1
+    relay_workspace = None
     chain_relay = False
     short_chain = False
     peer_signals = False
@@ -344,6 +345,7 @@ class DSA:
                     dual_ring=self.dual_ring,
                     relay_ring=self.relay_ring,
                     relay_depth=self.relay_depth,
+                    relay_workspace=self.relay_workspace,
                     chain_relay=self.chain_relay,
                     short_chain=self.short_chain,
                     peer_signals=self.peer_signals,

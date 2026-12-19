@@ -50,6 +50,11 @@ def check(mesh, ckpt, args):
     _, kv, _, ik, _ = projections(gold["attention_input"], lambda key: ckpt(f"layers.{args.layer}.attention." + key))
     arena = (blocks + 1) * 32
 
+    workspace = None
+    if args.decode_workspace:
+        from ...moe.ahead import workspace as allocate_workspace
+
+        workspace = allocate_workspace(mesh)
     sibling = []
 
     probe = None
@@ -201,6 +206,8 @@ def check(mesh, ckpt, args):
             pair.stage.windows384 = False
             pair.stage.long_shards = None
             pair.stage.split_merge = False
+        if workspace is not None and pair.stage.relay_depth == 3:
+            pair.stage.relay_workspace = workspace
         if six:
             from .overlay import Probe
 
@@ -625,7 +632,14 @@ def main():
     p.add_argument("--paired-pilot", action="store_true", help="Compare pilot and cutoff changes to the original scan")
     p.add_argument("--paired-chain", action="store_true", help="Compare the peer relay with either chain")
     p.add_argument("--paired-feed", action="store_true", help="Compare tagged feeder reads to the ordinary loader")
+    p.add_argument(
+        "--decode-workspace", action="store_true", help="Put all 15 relay blocks in the decode staging buffer"
+    )
     args = p.parse_args()
+    if args.decode_workspace and not (
+        DSA.relay_depth == 3 and (args.paired_depth or args.roll_six) and not args.compressed
+    ):
+        p.error("--decode-workspace requires --relay-depth 3 with paired depth or rolling BF16")
     if args.paired_feed and (
         args.compressed
         or args.parts

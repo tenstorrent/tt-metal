@@ -29,6 +29,7 @@ EXTRA = {
     "ordered_rolling_adjacent": (False, True),
     "skew_rolling_adjacent": (False, True),
     "twin_rolling_adjacent": (False, True),
+    "buffered_rolling_adjacent": (False, True),
     "pilot_adjacent": (True, True),
     "team_adjacent": (False, True),
     "sparse_team_adjacent": (False, True),
@@ -55,6 +56,10 @@ def configure(stage, mode):
         raise ValueError(f"Unknown long-context scan {mode}")
     assert stage.long_shards == 6 and stage.early_stream and stage.multicast_after == 32768
     assert stage.pilot_carry and stage.pilot_tail == 81920 and stage.sample_threshold == 4
+    if mode == "buffered_rolling_adjacent":
+        stage.relay_depth = 3
+        stage.idle_bins = True
+        mode = "twin_rolling_adjacent"
     if mode == "twin_rolling_adjacent":
         # MATH processes two key pages in a single DST traversal.
         # Keep the same rolling schedule and skewed relay.

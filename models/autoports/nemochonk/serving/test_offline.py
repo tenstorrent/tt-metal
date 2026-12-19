@@ -61,7 +61,10 @@ class Offline(unittest.TestCase):
                 )
                 million_scan.configure(stage, mode)
                 self.assertTrue(stage.striped_tail)
-                twin = mode == "twin_rolling_adjacent"
+                buffered = mode == "buffered_rolling_adjacent"
+                self.assertEqual(getattr(stage, "relay_depth", 1), 3 if buffered else 1)
+                self.assertEqual(getattr(stage, "idle_bins", False), buffered)
+                twin = buffered or mode == "twin_rolling_adjacent"
                 self.assertEqual(getattr(stage, "twin_score", False), twin)
                 self.assertEqual(getattr(stage, "short_packet", False), twin)
                 if twin:
