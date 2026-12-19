@@ -12,6 +12,7 @@ from .batch.mixed import TRIALS
 
 MODES = (
     "keys",
+    "scan",
     "batch",
     "single",
     "ahead",
@@ -31,6 +32,10 @@ MODES = (
 def plan(mode, batch, contexts):
     if mode == "instrumentation":
         return [("unmarked", {}), ("profiled", {})]
+    if mode == "scan":
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Single-user attention trials require the standard context")
+        return [("control", {}), *((f"scan{bits}", {"*.scan_trial": bits}) for bits in (1, 3, 7))]
     if mode == "keys":
         if batch != 1 or contexts != [1048576]:
             raise ValueError("Key network comparisons require only B1 C1048576")

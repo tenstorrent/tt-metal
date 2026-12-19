@@ -48,6 +48,7 @@ class Prompt:
     lane_bias = 0
     lane_plan = 0
     lane_reuse = 0
+    prefer_lane = 0
     tilize_latent = False
     packed_split = False
     compact_split = False
@@ -120,7 +121,15 @@ class Prompt:
         self.old, self.res, self.out = old, res, out
         # These schedules use the 4096-row activation and plan aliases.
         # Leave every smaller bucket and the wide plan on its own path.
-        for name in ("lane_reuse", "tilize_latent", "packed_split", "compact_split", "shared_prefix", "norm_l1"):
+        for name in (
+            "lane_reuse",
+            "prefer_lane",
+            "tilize_latent",
+            "packed_split",
+            "compact_split",
+            "shared_prefix",
+            "norm_l1",
+        ):
             value = (self.local_reads or {}).get(name, getattr(self, name))
             setattr(self, name, value if rows == 4096 else 0)
         self.up, self.down, self.shared, other = placement(self.mesh)
@@ -239,6 +248,8 @@ class Prompt:
             assert self.shared_ahead in (1, 2, 3) and self.packed_shared and self.stage_shared and not self.split_shared
         if self.compact_split:
             assert self.packed_split
+        if self.prefer_lane:
+            assert self.prefer_lane in (2, 4, 8) and self.lane_reuse and not self.lane_bias
         if self.shared_prefix or self.norm_l1:
             assert self.compact_split and self.window == 128 and self.stage_mix == 4
             assert self.shared_prefix in (0, 512, 1024, 1536, 2048) and self.norm_l1 in (0, 24, 32)

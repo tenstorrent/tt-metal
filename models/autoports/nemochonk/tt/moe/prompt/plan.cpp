@@ -58,7 +58,10 @@ void kernel_main() {
     auto slots = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tmp);
     auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst);
     uint32_t groups = 0;
-#ifdef NEMO_LANE_PLAN
+#ifdef NEMO_PREFER_LANE
+    static_assert(NEMO_PLANNER == 4 && MOE_GROUP == 32 && rows == 4096);
+    lane_plan::Affinity local;
+#elif defined(NEMO_LANE_PLAN)
     lane_plan::Cursor local;
 #endif
 #ifdef NEMO_STREAM_PLAN
@@ -133,7 +136,10 @@ void kernel_main() {
                     uint32_t offset = item >> 6;
 #endif
                     if (count == 0) {
-#ifdef NEMO_LANE_PLAN
+#ifdef NEMO_PREFER_LANE
+                        offset = local.take(offset);
+                        ++groups;
+#elif defined(NEMO_LANE_PLAN)
                         static_assert(
                             stride == lane_plan::stride && rows == lane_plan::rows && sum_panels::rows == 128);
                         offset = local.take();
@@ -155,7 +161,13 @@ void kernel_main() {
 #else
                     records[offset + 1] = count + 1;
                     records[offset + 2 + count] = 10 * i + j;
+#ifdef NEMO_PREFER_LANE
+                    // Reset the fill count at 32 and retain the six-bit
+                    // shifted offset for the next group of this expert.
+                    table[e] = (item + 1) & ~32u;
+#else
                     table[e] = count + 1 == MOE_GROUP ? 0 : item + 1;
+#endif
 #endif
 #else
                     uint32_t g = item >> 6, count = item & 63;
@@ -181,7 +193,12 @@ void kernel_main() {
             static_assert(stride >= 1 + (rows + width - 1) / width);
 #endif
             if ((i + 1) % width == 0 || i + 1 == rows) {
+#ifdef NEMO_PREFER_LANE
+                static_assert(sum_panels::rows == 128 && lane_plan::marks == 33);
+                local.mark(records, 1 + i / width);
+#else
                 records[sum_panels::mark(rows) + i / width] = groups;
+#endif
             }
 #endif
         }
@@ -205,9 +222,13 @@ void kernel_main() {
     stalls.charge(5);
     stalls.finish(groups);
     events::stamp(3);
+#ifdef NEMO_PREFER_LANE
+    local.mark(records, 0);
+#else
     records[0] = groups;
 #ifdef NEMO_LANE_PLAN
     lane_plan::replicate_header(records);
+#endif
 #endif
     asm volatile("fence" ::: "memory");
     for (uint32_t i = 0; i < NEMO_PLAN_WORKERS; ++i) {

@@ -179,7 +179,9 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
             )
         if Prompt.profile_stalls:
             if prompt.lane_reuse:
-                hits = pipeline_cases.reuse_hits(ids.flatten().tolist(), prompt.lane_reuse, prompt.lane_bias)
+                hits = pipeline_cases.reuse_hits(
+                    ids.flatten().tolist(), prompt.lane_reuse, prompt.lane_bias, prompt.prefer_lane
+                )
                 actual = ticks[:, 64:112, 31].reshape(len(ticks), 2, 8, 3)
                 assert (actual == torch.tensor(hits)).all(), (actual, hits)
                 print("weight reuse by lane", hits, "groups", sum(hits), flush=True)

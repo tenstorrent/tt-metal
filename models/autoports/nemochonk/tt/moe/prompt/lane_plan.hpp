@@ -63,6 +63,37 @@ struct Cursor {
 #endif
 };
 
+#ifdef NEMO_PREFER_LANE
+// After a full group, the expert's table entry keeps its record offset.
+// Reusing the previous lane improves the odds that the weight still
+// occupies one of its two DMA slots. Bound the length difference at
+// every step so no prefix puts all the work on a single lane.
+struct Affinity {
+    static constexpr uint32_t slots = words / stride - header;
+    static_assert(rows == 4096 && slots * lanes == capacity && NEMO_PREFER_LANE > 0);
+    uint32_t used[lanes] = {};
+
+    inline uint32_t take(uint32_t previous) {
+        uint32_t lane = used[0] <= used[1] ? 0 : 1;
+        lane = used[2] < used[lane] ? 2 : lane;
+        if (previous) {
+            const uint32_t prior = uint32_t(previous >= words) + uint32_t(previous >= 2 * words);
+            if (used[prior] < slots && used[prior] < used[lane] + NEMO_PREFER_LANE) {
+                lane = prior;
+            }
+        }
+        return lane * words + (header + used[lane]++) * stride;
+    }
+
+    template <typename Records>
+    inline void mark(Records records, uint32_t p) const {
+        for (uint32_t lane = 0; lane < lanes; ++lane) {
+            records[lane * words + p] = used[lane];
+        }
+    }
+};
+#endif
+
 // The same global group count and per-panel watermarks precede each
 // local list. Release begins only once all copies are visible.
 template <typename Records>

@@ -50,10 +50,9 @@ inline void plan(uint32_t lane, uint32_t groups, List records, Scratch order) {
             while (first < groups && !next[first]) {
                 ++first;
             }
-            // A global mark M requires the original lane prefix of
-            // length size(lane, M). Keep the existing global comparison
-            // in ready(): the last required ID + 1 releases at exactly
-            // this new local iteration, even on a biased lane.
+            // size(lane, M) is the required prefix, either converted
+            // from the global mark or already in local units. Use the
+            // matching index space when sending completions to ready().
             while (p <= panels && assignment::size(lane, records[p]) <= first) {
                 records[p++] = assignment::index(lane, i) + 1;
             }

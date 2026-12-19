@@ -6,6 +6,7 @@ def schedules():
     both = dict(packed_split=True, tilize_latent=True)
     all_three = dict(both, lane_reuse=96)
     compact = dict(all_three, compact_split=True)
+    local = dict(compact, norm_l1=24)
     # The last two columns select the W1 activation and first normalized panel.
     return {
         "all_late2": ({}, 0, 128),
@@ -21,7 +22,13 @@ def schedules():
         "compact": (compact, 0, 128),
         "compact-pack": (compact, 2, 128),
         "norm32": (dict(compact, norm_l1=32), 0, 128),
-        "norm24": (dict(compact, norm_l1=24), 0, 128),
+        "norm24": (local, 0, 128),
+        "norm24-pack": (local, 2, 128),
+        **{
+            f"prefer{skew}{suffix}": (dict(local, prefer_lane=skew), pack, 128)
+            for skew in (2, 4, 8)
+            for suffix, pack in (("", 0), ("-pack", 2))
+        },
         **{
             f"p{rows}{suffix}": (dict(compact, shared_prefix=rows, norm_l1=width), pack, first)
             for rows in (512, 1024, 1536, 2048)
@@ -61,15 +68,33 @@ def lane_order(experts, lookahead):
     return order, hits
 
 
-def reuse_hits(ids, lookahead, bias):
+def preferred_lanes(groups, skew):
+    """Keep an expert on its previous lane within the prefix imbalance budget."""
+    lanes = [[], [], []]
+    previous = {}
+    for i, e in enumerate(groups):
+        lane = min(range(3), key=lambda j: len(lanes[j]))
+        prior = previous.get(e, lane)
+        if len(lanes[prior]) < min(592, len(lanes[lane]) + skew):
+            lane = prior
+        previous[e] = lane
+        lanes[lane].append(i)
+    return lanes
+
+
+def reuse_hits(ids, lookahead, bias, skew=0):
     """Rebuild the three lists from the actual router choices in creation order."""
     lanes = [[], [], []]
     counts = [0] * 512
-    groups = 0
+    groups = []
     for e in ids:
         if counts[e] % 32 == 0:
-            phase = groups % (3 * bias + 1) if bias else groups
-            lanes[phase % 3].append(e)
-            groups += 1
+            groups.append(e)
         counts[e] += 1
+    if skew:
+        lanes = [[groups[j] for j in lane] for lane in preferred_lanes(groups, skew)]
+    else:
+        for i, e in enumerate(groups):
+            phase = i % (3 * bias + 1) if bias else i
+            lanes[phase % 3].append(e)
     return [lane_order(lane, lookahead)[1] for lane in lanes]

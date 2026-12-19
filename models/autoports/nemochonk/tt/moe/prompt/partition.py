@@ -150,6 +150,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         lane_size = (((capacity + lanes - 1) // lanes + header) * 68 + 63) // 64 * 64
         assert lane_size == (69440 if rows == 8192 else 40384)
         plan_flags = [("NEMO_LANE_PLAN", str(lane_plan))]
+        if full.prefer_lane:
+            assert rows == 4096 and lane_plan == 3 and not full.lane_bias
+            plan_flags.append(("NEMO_PREFER_LANE", str(full.prefer_lane)))
         if full.lane_bias:
             assert rows == 4096 and full.local_plans and lane_plan == 3
             assert 7 <= full.lane_bias <= 16 and full.planner == 4

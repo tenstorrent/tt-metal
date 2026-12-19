@@ -31,6 +31,12 @@ static_assert(!MOE_PAIRS || !rounds);
 static_assert(!rounds && lanes == 3 && !MOE_PAIRS);
 using fourth::index;
 using fourth::size;
+#elif defined(NEMO_PREFER_LANE)
+// The planner already wrote local counts and panel marks in every
+// worker's list. Completion is measured in the same local units.
+static_assert(!rounds && lanes == 3 && !MOE_PAIRS && NEMO_LANE_PLAN == 3);
+inline uint32_t size(uint32_t, uint32_t n) { return n; }
+inline uint32_t index(uint32_t, uint32_t group) { return group; }
 #else
 inline uint32_t size(uint32_t stream, uint32_t n) {
     if constexpr (!rounds) {

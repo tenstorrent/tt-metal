@@ -75,3 +75,42 @@ tt.audit --layouts tt.moe.prompt.check "$M/reference/_local/fp4096" \
 releases the first 64 normalized rows early. Class attributes
 `Prompt.packed_split`, `Prompt.tilize_latent`, and `Prompt.lane_reuse`
 or the same keys in `Prompt.local_reads` select these options.
+
+## T4096 local reads and assignment
+
+In job 1797637516 the fourteen paired snapshots were identical.
+Across all 28 layers in job 1797638583, the compact layout with
+all three changes took 245.481 ms and adding PACK took 247.820 ms.
+Compact reuses the three FP32 pages of CB11 for the six BF16 pages
+of CB30 after the shortcut drains. This reduces the high water by 12,288 B
+to 747,648 B. The larger layout had exceeded the available space
+by 5,248 B at program 480 in job 1797638121.
+
+* `norm24` retains normalized rows on the 16 helpers and fetches
+  stripes from their CB15 as each 128-row panel becomes ready. The
+  last read in a panel acknowledges that its pages can be reused.
+  This removes 17 DRAM transfers of 4096 × 1024 BF16 values per chip,
+  142.6 MB or 279 µs at 512 GB/s. Only the first 768 values per
+  row are read and tiled. `norm32` includes the unused padding.
+  In job 1797638964 layers 5 and 27 fell from
+  8.83 and 8.76 ms with `compact` to 8.47 and 8.36 ms. Both paired
+  snapshots were identical.
+* `p1536` lets each of 16 W1 workers tile its own stripe of the first
+  1,536 input rows while the shortcut runs. An earlier W1 finish of
+  up to 700 µs could advance TP release. In the same job W1 did finish
+  about 600 µs earlier on layer 5, but the planner finished about
+  680 µs later. This trial stays off.
+* `prefer4` extends `norm24`. Each full expert group retains its last
+  record offset in the planner's table. The next group prefers that
+  lane, provided it has space and adding the group leaves the difference
+  between the shortest and longest lists at most four. Counts and
+  deadlines now use local group units throughout. Predicted mean reuse
+  on the 28 FP32 lists rises from 359 to 520 groups. At 1,376,256 B
+  per group this would remove about 222 MB of DRAM reads per chip,
+  434 µs at 512 GB/s. The planner cost and the TP gate can hide some
+  of the gain.
+
+Use the same paired check with
+`--expert-pipeline all_late2 compact norm24 norm24-pack prefer2 prefer4 prefer8 prefer4-pack`.
+The host verifier covers all three imbalance limits and still checks
+the full range of fixed lane schedules.

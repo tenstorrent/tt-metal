@@ -1,4 +1,4 @@
-Current item: Test compact index masks on the 811K replay | Started 2026-12-19T00:11:28Z | Next: Compare four full-model normalization profiles | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
+Current item: Compare expert assignment by lane and paired DSA scans | Started 2026-12-19T00:12:18Z | Next: Full-model teacher and batched projection selection | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1686,3 +1686,13 @@ In parallel, the mask packing simulation found 27,064/155,470 pairs
 eligible for compaction. Even a 17% reduction in that traffic can only
 help the part of the 14.151 s replay limited by those loads. Budget
 0.15 h to measure it and check selection.
+
+00:12 UTC. Scan tests 1797638926 and 1797639051, 56 single-user
+and 12 batched points passed. At 32K, B1 VC11 control 122.528 µs,
+share 121.839, share with delayed W2 120.171, with stripes too
+120.062. B16 best saves 0.30 µs at 32K and loses at 4K, drop.
+Paired B1 eight-layer expected saving about 19 µs at 32K, estimate
+0.05 h. MoE job 1797638964 ran 107 s. L5 norm24 saves 0.36 ms
+over compact, which gives a 10 ms projection across 28 layers.
+Prefix reads lose at least their 0.60 ms saving in planner time.
+Use norm24 with affinity as in tt/moe/prompt/pipeline.md.
