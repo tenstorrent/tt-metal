@@ -419,6 +419,15 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
 - **tt-metal 2D:** the subblock needs h == 1 or w == per_core_N. [CAT TLM-9]
 - **Incoming NoC writes** cost compute +90 cycles per K block (+100-110 with 2 streams). [CP s4; CB C_BLK_NOC line 272]
 - **Unpacker config contexts:** write start addresses only into the idle one of the two contexts. [K/mm_fast.h line 110-112]
+- **pack_untilize_dest reads Dst in the A2D datacopy layout, not the matmul's** (NAT19, §2.82). The BH packer's untilize
+  mode (pack_untilize_dest / llk_pack_untilize) expects the Dst tiles as `_llk_math_eltwise_unary_datacopy_` (A2D), or an
+  eltwise op, writes them: tt-llk `tt_llk_blackhole/llk_lib/llk_pack_untilize.h` (the `_llk_pack_untilize_init_` doc:
+  "On the math thread, `_llk_math_eltwise_unary_datacopy_` (A2D) populates the dest register this packer reads"). Packed
+  straight from a matmul's Dst it returns wrong data; with a pack-thread SFPU epilogue on that Dst it hung (Galaxy 295753:
+  every row-major test untilizing a matmul's Dst failed, 1D / 2D / BANDS SPILL 0 / ROWS; those through copy_tile or the bias
+  add passed). Untilize a matmul's output from tiles: pack them, then copy_tile + pack_untilize_dest or the fast untilize
+  (both also need the BH Dst remap, llk_math_reconfig_remap(true), set with no Dst tile live). tt-metal's own
+  untilize_out (SUPPORT_MATRIX T-10) is wrong on BH too.
 
 ### 1.7 SFPU
 
@@ -14612,35 +14621,36 @@ on that one case under the harness's 8-way parallel load is host-load-induced (t
 Mock JIT (P150): every BANDS / ROWS row-major case (forced BANDS, P2, K split, spill, ragged, raw strips, ROWS, bias +
 activation, output_tensor) builds. Device: NAT17_DEVICE.
 
-**The untilize fused into the pack; banked row writers (NAT19, 2026-12-19).** QB2 293494 measured the NAT12b / NAT17
+**The untilize per subblock row; banked row writers (NAT19, 2026-12-19).** QB2 293494 measured the NAT12b / NAT17
 kernels at 0.85-1.29 x the tiled plan + ttnn.to_layout (rm_q27_qkvg_p128 1.294, rm_dt_up_m1024 1.113, rm_notra_m32 1.104,
 rm_m2048 1.078; coordinator: to_layout after our op breaks the native-I/O bar, so the kernels must win, not the route
-choice). Two mechanisms the tiled output has not got: (1) the serial untilize pass after the last pack (copy_tile back
-and pack_untilize_dest, a full Dst acquire / commit / wait / release per <= 4 tiles) with the writer idle until it
-starts, where the tiled writer drains subblocks as they are packed; (2) every core writing its rows in the same order:
-row r is page r, in bank r % 8, so at any moment every output core writes the same bank (a convoy on one door of eight).
+choice). Mechanisms the tiled output has not got: (1) the untilize as a serial pass after the last pack (copy_tile back and
+pack_untilize_dest, a full Dst acquire / commit / wait / release per <= 4 tiles), the writer idle until it starts, where
+the tiled writer drains subblocks as they are packed; (2) the untilize pack itself: Galaxy 295753's zones (BANDS spill, one
+tile row per core) put pack_untilize_dest at 339 / 418 / 620 cycles per tile at W 4 / 12 / 30 against about 85 for the
+tiled copy-out's copy + pack; (3) every core writing its rows in the same order: row r is page r, in bank r % 8, so at any
+moment every output core writes the same bank (a convoy on one door of eight).
 Change:
-- Compute: the final Dst tiles are packed untilized straight into the row-major CB (amm_rm.h pack_init / pack_sub:
-  pack_untilize_dest<SW, W>), in place of their tile pack. mm2d_compute (1D / 2D): each final subblock of the last K
-  block at its columns of its subblock row's SH tile rows (reserved at the row's first subblock, pushed after its last),
-  so the writer takes a subblock row while the next one computes; with a fused bias the packer goes back to tile packs
-  for the next subblock's sum (pack_untilize_uninit) and to untilize mode per final subblock. compute.cpp (BANDS / ROWS):
-  the copy-out pass the tiled output runs anyway (fp32 partials, + bias, epilogue: rm_copy_out) packs each tile row in
-  W / UB pieces (UB the largest divisor of W within the pass's 8 Dst tiles); SPILL 0 without a bias packs the Dst block
-  tile row by tile row. pack_untilize_dest reads Dst with a 16-row stride, which needs the BH Dst remap (remap_addrs +
-  swizzle_32b): set once (amm_rm::remap_on, math thread, no Dst tile live: the LLK waits for the pending packs) before
-  the last K block (1D / 2D), the Dst accumulation (SPILL 0) or the copy-out, and left on, as in the BH LLK's canonical
-  state and tt-metal's deepseek kernels, which run matmuls, SFPU ops and tile packs under it (it is transparent to every
-  Dst client). The pack-thread activations (amm_act::epi_apply: epi_pack without its packs), the math-thread UNARY op and
-  the packer's ReLU apply as before. The row-major CB holds the core's whole block and is never refilled (no L1 source
-  is reused before the fence); the tiled out CB keeps one tile (its format): L1 as the tiled plan (+ one tile; shape5 /
-  rows::shape count it).
+- Compute: the final tiles are packed as for a tiled output (every epilogue unchanged) into cb_out, then
+  amm_rm::untilize_rows turns tile rows into the row-major CB: tt-metal's fast untilize (fast_untilize.h, the path ttnn's
+  untilize ops take: bf16, W >= 2, contiguous tile rows; host define AMM_RM_FAST), else copy_tile + pack_untilize_dest UB
+  tiles at a time (fp32, W = 1, tile rows split over subblocks). mm2d_compute (1D / 2D): per subblock row of the last K
+  block, right after its last subblock's pack, then the matmul's configuration back (the writer drains the row while the
+  next one computes); cb_out holds one subblock row, the row-major CB the whole block (never refilled). compute.cpp
+  (BANDS / ROWS): after the copy-out pass, tile row by tile row into a two-row row-major CB. The BH Dst remap the untilize
+  needs is set once (amm_rm::remap_on, math thread, no Dst tile live) before the last K block / the untilize, and left on
+  (matmuls and tile packs under it are unchanged: 295753's bias-pass tests).
+- Rejected (Galaxy 295753, NAT19's first form): pack_untilize_dest straight from the final Dst tiles. The packer's
+  untilize mode expects Dst as an A2D datacopy or an eltwise op writes it (tt-llk llk_pack_untilize.h), not a matmul's:
+  every row-major test that untilized a matmul's Dst failed (1D, 2D without bias, BANDS SPILL 0, ROWS) and one hung (2D
+  with the pack-thread silu); those through a copy or the bias add passed. It is tt-metal's untilize_out defect (T-10) too.
 - Writers (amm_rm::block): per tile row, bank by bank (its rows d = b, b + 8, b + 16, b + 24; row0 is a multiple of 32),
   the bank's door and static VC set once (noc_async_write_set_state on the writer's NoC, the bank-id address as before:
   the same doors) and each row segment issued with its addresses and size only (noc_async_write_with_state, posted under
   AMM_OUT_POSTED; the fence's last-block per bank, AmmOwFence::note_rm); the bank order rotated per block (rot = the
   block's column index + its first tile row), so the cores writing the same rows spread over the eight banks (debug hook
-  RM_ROT=0: no rotation, the probe's A / B). A segment is the largest request the layout allows: consecutive row pages
+  RM_ROT=0: no rotation, the probe's A / B). BANDS / ROWS (a two-row CB the compute refills, AMM_RM_RING): a row's writes
+  have left L1 (flushed) before it is popped. A segment is the largest request the layout allows: consecutive row pages
   are in different banks and the rows of one bank (d, d + 8, ...) are not contiguous in the CB, so a core owning whole
   rows (ROWS) writes one request per row; an L1 output and a block with more than 16 column runs keep one write per run
   and row.
