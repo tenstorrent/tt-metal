@@ -45,7 +45,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim);
 
     {
+#line 48
         START_PERF_MEASURE("INIT")
+#line 51
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             formats.unpack_A_src,
             formats.unpack_B_src,
@@ -61,7 +63,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
     {
+#line 64
         START_PERF_MEASURE("TILE_LOOP")
+#line 69
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
@@ -132,7 +136,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim);
 
     {
+#line 131
         START_PERF_MEASURE("INIT")
+#line 143
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
 #ifdef MATMUL_MAIN_RM_COPY
@@ -143,7 +149,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
     {
+#line 138
         START_PERF_MEASURE("TILE_LOOP")
+#line 152
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
@@ -222,7 +230,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
     {
+#line 205
         START_PERF_MEASURE("INIT")
+#line 221
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
             formats.pack_src,
             formats.pack_dst,
@@ -237,7 +247,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
     {
+#line 220
         START_PERF_MEASURE("TILE_LOOP")
+#line 238
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
         }
