@@ -5,6 +5,7 @@
 - a continuation row (start > 0: a prefix prefilled first, the GDP state restored between the two runs);
 - speed: the same call per-row vs batched (steady state), and a 16 x 128-token burst.
 python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.test_prefill_batch"""
+import sys
 import time
 
 import torch
@@ -50,6 +51,15 @@ def main():
         ttnn.synchronize_device(mesh)
         gst = g.model.caches["gdp"]
         snaps = {k: st.snapshot(5) for k, st in gst.items()}
+        # the caches are allocated uninitialised: blocks no row owns must keep their contents (pad rows never land)
+        free = [b for b in range(nb) if b not in used]
+
+        def free_kv():
+            # raw bits (uninitialised memory may hold NaN patterns)
+            return [ttnn.to_torch(ttnn.get_device_tensors(c.kv)[0]).to(torch.bfloat16).reshape(nb, -1)[free]
+                    .view(torch.int16).clone() for c in g.model.caches["mqa"].values()]
+
+        kv_before = free_kv()
 
         def run(batched):
             G.PREFILL_BATCH = batched
@@ -66,7 +76,7 @@ def main():
             dt = run(batched)
             lg = g.read_logits_rows(slots)
             gd = {k: (host(st.conv).reshape(-1), host(st.rec).reshape(-1)) for k, st in gst.items()}
-            mq = [(host(c.kv), host(c.idx)) for c in g.model.caches["mqa"]]
+            mq = [(host(c.kv), host(c.idx)) for c in g.model.caches["mqa"].values()]
             res[batched] = (dt, lg, gd, mq)
             print(f"RES {'batched' if batched else 'per-row'}: {dt * 1e3:.1f} ms for rows {lens} (starts {starts})",
                   flush=True)
@@ -83,13 +93,12 @@ def main():
         print(f"RES GDP state (all slots, {len(ga)} blocks): max|d| {gdiff:.3g}", flush=True)
         mdiff = max(float((x - y).abs().max()) for (xa, xb), (ya, yb) in zip(ma, mb) for x, y in ((xa, ya), (xb, yb)))
         print(f"RES MQA caches ({len(ma)} layers): max|d| {mdiff:.3g}", flush=True)
-        # blocks no row owns stay zero (KV is [blocks, ...] per chip: check by block on chip 0)
-        c0 = g.model.caches["mqa"][0]
-        kv0 = ttnn.to_torch(ttnn.get_device_tensors(c0.kv)[0]).float()
-        free = [b for b in range(nb) if b not in used]
-        nz = int((kv0.reshape(nb, -1)[free].abs() > 0).sum()) if kv0.shape[0] == nb else -1
-        print(f"RES unowned KV blocks nonzero elements (layer 0, chip 0): {nz} (shape {tuple(kv0.shape)})", flush=True)
-        ok &= nz in (0, -1)
+        # blocks no row owns keep their contents (chip 0, every MQA layer, after both runs)
+        kv_after = free_kv()
+        nz = sum(int((a != b).sum()) for a, b in zip(kv_before, kv_after))
+        print(f"RES unowned KV blocks ({len(free)} of {nb}, chip 0, {len(kv_after)} layers): changed elements {nz}",
+              flush=True)
+        ok &= nz == 0
         # burst: 16 rows x 128 tokens
         tok16 = torch.randint(1000, 100000, (16, 128), generator=gen)
         pt16 = torch.zeros(16, g.W, dtype=torch.int32)
@@ -108,7 +117,8 @@ def main():
         print(f"RES prefill batch {'PASS' if ok else 'FAIL'}", flush=True)
     finally:
         close_mesh(mesh)
+    return ok
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(0 if main() else 1)
