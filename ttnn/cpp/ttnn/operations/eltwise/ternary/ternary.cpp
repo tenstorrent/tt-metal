@@ -107,9 +107,10 @@ inline bool is_integer_dtype(DataType dtype) {
 // Dtypes each op computes correctly on, through either its LLK kernel or its composite fallback.
 // Kernels without an integer path read integer data as float bit patterns instead of failing,
 // so anything not listed here must be rejected before dispatch.
-std::span<const DataType> supported_dtypes(TernaryOpType op_type) {
+std::span<const DataType> supported_dtypes(TernaryOpType op_type, TernaryVariant variant) {
     using enum DataType;
-    static constexpr std::array where_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT32, UINT16, UINT8};
+    static constexpr std::array where_dtypes{
+        BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT32, UINT16, UINT8, INT8};
     // The LERP kernel has no UINT32 path: a UINT32 dispatch compiles but returns zeros.
     static constexpr std::array lerp_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT16, UINT8};
     static constexpr std::array addcmul_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, INT32, UINT32};
@@ -117,7 +118,11 @@ std::span<const DataType> supported_dtypes(TernaryOpType op_type) {
     static constexpr std::array snake_beta_dtypes{BFLOAT16, FLOAT32};
     static constexpr std::array mac_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT32, UINT16, UINT8};
     switch (op_type) {
-        case TernaryOpType::WHERE: return where_dtypes;
+        case TernaryOpType::WHERE: {
+            // INT8, the last entry, is supported only with three tensor operands.
+            const std::span<const DataType> dtypes = where_dtypes;
+            return variant == TernaryVariant::TTT ? dtypes : dtypes.first(dtypes.size() - 1);
+        }
         case TernaryOpType::LERP: return lerp_dtypes;
         case TernaryOpType::ADDCMUL: return addcmul_dtypes;
         case TernaryOpType::ADDCDIV: return addcdiv_dtypes;
@@ -129,19 +134,22 @@ std::span<const DataType> supported_dtypes(TernaryOpType op_type) {
 
 // Block-float conversion happens when packing the result, so a float op can write BFLOAT8_B and
 // BFLOAT4_B into a preallocated output even when it does not accept them as inputs.
-std::span<const DataType> supported_output_dtypes(TernaryOpType op_type) {
+std::span<const DataType> supported_output_dtypes(TernaryOpType op_type, TernaryVariant variant) {
     using enum DataType;
     static constexpr std::array addcmul_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT32};
     static constexpr std::array snake_beta_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B};
     switch (op_type) {
         case TernaryOpType::ADDCMUL: return addcmul_dtypes;
         case TernaryOpType::SNAKE_BETA: return snake_beta_dtypes;
-        default: return supported_dtypes(op_type);
+        default: return supported_dtypes(op_type, variant);
     }
 }
 
 void validate_dtypes(
-    TernaryOpType op_type, std::initializer_list<DataType> input_dtypes, const std::optional<Tensor>& output) {
+    TernaryOpType op_type,
+    std::initializer_list<DataType> input_dtypes,
+    const std::optional<Tensor>& output,
+    TernaryVariant variant = TernaryVariant::TTT) {
     auto check = [&](DataType dtype, std::span<const DataType> supported, const char* role) {
         TT_FATAL(
             std::ranges::find(supported, dtype) != supported.end(),
@@ -153,10 +161,10 @@ void validate_dtypes(
             fmt::format("{}", fmt::join(supported, ", ")));
     };
     for (DataType dtype : input_dtypes) {
-        check(dtype, supported_dtypes(op_type), "input");
+        check(dtype, supported_dtypes(op_type, variant), "input");
     }
     if (output.has_value()) {
-        check(output->dtype(), supported_output_dtypes(op_type), "output");
+        check(output->dtype(), supported_output_dtypes(op_type, variant), "output");
     }
 }
 
@@ -244,7 +252,7 @@ Tensor invoke_impl(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
     const std::optional<CoreRangeSet>& sub_core_grids) {
-    validate_dtypes(TernaryOpType::WHERE, {predicate.dtype(), t_true.dtype()}, output);
+    validate_dtypes(TernaryOpType::WHERE, {predicate.dtype(), t_true.dtype()}, output, TernaryVariant::TTS);
     validate_where_scalar_for_integer_tensor(scalar_false, t_true.dtype());
     if (output.has_value() && is_floating_point(t_true.dtype()) && !is_floating_point(output->dtype())) {
         return select_in_float32_then_cast<operations::binary::BinaryOpType::WHERE_TTS>(
@@ -273,7 +281,7 @@ Tensor invoke_impl(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
     const std::optional<CoreRangeSet>& sub_core_grids) {
-    validate_dtypes(TernaryOpType::WHERE, {predicate.dtype(), t_false.dtype()}, output);
+    validate_dtypes(TernaryOpType::WHERE, {predicate.dtype(), t_false.dtype()}, output, TernaryVariant::TST);
     validate_where_scalar_for_integer_tensor(scalar_true, t_false.dtype());
     if (output.has_value() && is_floating_point(t_false.dtype()) && !is_floating_point(output->dtype())) {
         return select_in_float32_then_cast<operations::binary::BinaryOpType::WHERE_TST>(
