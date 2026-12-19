@@ -5,7 +5,14 @@
 import unittest
 from types import SimpleNamespace
 
-from ..tt.decoder.variants import cache_planes, expanded_prefix, paired_cache, paired_visits, visit_schedule
+from ..tt.decoder.variants import (
+    cache_planes,
+    expanded_prefix,
+    paired_cache,
+    paired_visits,
+    small_l1_bytes,
+    visit_schedule,
+)
 from ..tt.roofline import decode
 
 
@@ -48,6 +55,12 @@ class MixedCache(unittest.TestCase):
                         paired_cache(use, i, raw, page)
             floor = decode(1, 32768, paired_visits=6 * n, byte_kv=True, expanded_prefix=expanded_prefix(flags))
             self.assertEqual(floor, decode(1, 32768, paired_visits=24))
+
+    def test_worker_reserve(self):
+        flags = ("INK_PRECISE_HISTORY", "INK_FLOAT_RING", "INK_MOE_SEPARATE_LOW")
+        self.assertEqual(small_l1_bytes(flags), 8192)
+        self.assertEqual(small_l1_bytes(flags[:2]), 24576)
+        self.assertEqual(small_l1_bytes((*flags, "INK_MOE_FIRST_LOW")), 24576)
 
     def test_configuration(self):
         for option in ("INK_PAIR_ALL", "INK_PAIR_FOUR"):

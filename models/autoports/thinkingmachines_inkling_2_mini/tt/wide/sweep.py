@@ -17,7 +17,7 @@ from ...reference.weights import Checkpoint
 from ...serving.launch import CHECKPOINT
 from ..decoder.graph import Backbone, Plan, cache_pages
 from ..decoder.planes import split_qkv
-from ..decoder.variants import schedule, worker_l1_bytes
+from ..decoder.variants import schedule, small_l1_bytes, worker_l1_bytes
 from ..hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, WINDOW, check_pages
 from ..moe.planes import configure
 from ..roofline import VISITS, fpu_s, prefill_macs
@@ -232,7 +232,7 @@ def main(record=None):
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
-        l1_small_size=24576,
+        l1_small_size=small_l1_bytes(args.variant),
         worker_l1_size=worker_l1_bytes(args.variant),
         trace_region_size=512 << 20,
     )

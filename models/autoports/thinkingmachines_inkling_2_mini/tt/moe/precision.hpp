@@ -56,7 +56,7 @@ inline void merge_input() {
 
 namespace ckernel {
 template <bool Split>
-#ifdef INK_MOE_WEIGHT_MASK
+#if defined(INK_MOE_WEIGHT_MASK) || defined(INK_MOE_PLANES)
 // Keep the callback address in one basic block for TRISC relocation.
 __attribute__((noinline))
 #endif

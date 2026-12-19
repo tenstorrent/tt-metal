@@ -15,7 +15,7 @@ from ..serving.launch import CHECKPOINT
 from ..tt import generator
 from ..tt.decoder.graph import Backbone, cache_pages
 from ..tt.decoder.planes import split_qkv
-from ..tt.decoder.variants import VARIANTS, cache_planes, float_history, worker_l1_bytes
+from ..tt.decoder.variants import VARIANTS, cache_planes, float_history, small_l1_bytes, worker_l1_bytes
 from ..tt.hybrid import Inkling2ForCausalLM
 from ..tt.hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, VISIT_COUNT
 from ..tt.moe.planes import configure
@@ -126,7 +126,7 @@ if __name__ == "__main__":
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
-        l1_small_size=24576,
+        l1_small_size=small_l1_bytes(flags),
         worker_l1_size=worker_l1_bytes(flags),
         trace_region_size=TRACE_BYTES,
     )
