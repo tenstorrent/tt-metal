@@ -11,7 +11,7 @@
 //      broadcasts it over the columns into CB_RB.
 //   3. rs = rsqrt(ss * INV + EPS) -> CB_RS; per column tile out = round((x * rs) * w), the weight row broadcast over
 //      the rows, or with the writer's flag (CB_FLAG: a row tile of mixed modalities) the full weight tile
-//      (compute_norm_apply.cpp), packed to CB_OUT.
+//      (compute_norm_apply.cpp's fp32 multiplies, as one SFPI pass over AB column tiles), packed to CB_OUT.
 // Dest: fp32, full sync (8 tiles).
 
 #include <cstdint>
@@ -81,6 +81,23 @@ inline void mhc_mn_sumsq_sfpu() {
     }
 }
 
+// the norm apply of NB column tiles: dest 0 = rs (per row), 1 .. NB = x, NB + 1 .. 2 NB = the weights (per column);
+// x_j = (x_j * rs) * w_j (compute_norm_apply.cpp's two fp32 multiplies)
+template <int NB>
+inline void mhc_mn_apply_sfpu() {
+    constexpr int PT = 32;
+#pragma GCC unroll 1
+    for (int e = 0; e < PT; e++) {
+        sfpi::vFloat r = sfpi::dst_reg[0];
+#pragma GCC unroll 3
+        for (int j = 1; j <= NB; j++) {
+            sfpi::vFloat v = sfpi::dst_reg[j * PT] * r;
+            sfpi::dst_reg[j * PT] = v * sfpi::dst_reg[(NB + j) * PT];
+        }
+        sfpi::dst_reg++;
+    }
+}
+
 }  // namespace ckernel::sfpu
 #endif  // TRISC_MATH
 
@@ -98,6 +115,8 @@ constexpr uint32_t CT = get_compile_time_arg_val(9);
 constexpr uint32_t INV_BITS = get_compile_time_arg_val(10);
 constexpr uint32_t EPS_BITS = get_compile_time_arg_val(11);
 constexpr uint32_t CB_FLAG = get_compile_time_arg_val(12);
+constexpr uint32_t AB = get_compile_time_arg_val(13);  // column tiles per apply pass
+static_assert(CT % AB == 0 && 1 + 2 * AB <= 8, "apply batches");
 constexpr uint32_t BATCH = 7;  // tiles per sum-of-squares pass (dest 1..7)
 constexpr uint32_t D_ACC = 0, D_OP = 1;
 static_assert(N == 4, "the 4-stream pre mix");
@@ -214,34 +233,45 @@ void kernel_main() {
         cbrs.wait_front(1);
         cbf.wait_front(1);
         const uint32_t mixed = read_flag();
-        for (uint32_t c = 0; c < CT; ++c) {
-            cbw.wait_front(1);
+        for (uint32_t c = 0; c < CT; c += AB) {
+            // AB column tiles per acquire: dest 0 = rs, 1 .. AB = x, AB + 1 .. 2 AB = the weights
+            cbw.wait_front(AB);
             tile_regs_acquire();
-            reconfig_data_format_srca(CB_XN);
-            copy_init(CB_XN);
-            copy_tile(CB_XN, c, D_ACC);
             reconfig_data_format_srca(CB_RS);
             copy_init(CB_RS);
-            copy_tile(CB_RS, 0, D_OP);
-            mul_binary_tile_init();
-            mul_binary_tile(D_ACC, D_OP, D_ACC);
+            copy_tile(CB_RS, 0, 0);
             if (mixed) {
                 copy_init(CB_W);
-                copy_tile(CB_W, 0, D_OP);
+                for (uint32_t j = 0; j < AB; ++j) {
+                    copy_tile(CB_W, j, 1 + AB + j);
+                }
             } else {
                 unary_bcast_init<BroadcastType::ROW>(CB_W);
-                unary_bcast<BroadcastType::ROW>(CB_W, 0, D_OP);
+                for (uint32_t j = 0; j < AB; ++j) {
+                    unary_bcast<BroadcastType::ROW>(CB_W, j, 1 + AB + j);
+                }
                 unary_bcast_uninit<BroadcastType::ROW>(CB_W);
             }
-            mul_binary_tile_init();
-            mul_binary_tile(D_ACC, D_OP, D_ACC);
-            round_to_bf16(D_ACC);
+            reconfig_data_format_srca(CB_XN);
+            copy_init(CB_XN);
+            for (uint32_t j = 0; j < AB; ++j) {
+                copy_tile(CB_XN, c + j, 1 + j);
+            }
+            MATH((SFPU_UNARY_INIT(unused)));
+            MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_mn_apply_sfpu<AB>, 0,
+                                                   VectorMode::RC_custom)));
+            typecast_tile_init<TC_F32, TC_BF16>();
+            for (uint32_t j = 0; j < AB; ++j) {
+                typecast_tile<TC_F32, TC_BF16>(1 + j);
+            }
             tile_regs_commit();
-            cbw.pop_front(1);
+            cbw.pop_front(AB);
             tile_regs_wait();
-            cbo.reserve_back(1);
-            pack_tile(D_ACC, CB_OUT);
-            cbo.push_back(1);
+            cbo.reserve_back(AB);
+            for (uint32_t j = 0; j < AB; ++j) {
+                pack_tile(1 + j, CB_OUT);
+            }
+            cbo.push_back(AB);
             tile_regs_release();
         }
         cbrs.pop_front(1);

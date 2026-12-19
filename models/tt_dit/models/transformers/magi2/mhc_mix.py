@@ -319,7 +319,8 @@ def _mn_build(device, T, C, n, io, mlist, nm, split, inv_dim: float, eps: float)
     tile. nm: the norm's modalities (masks mlist, padded to 3) or 0."""
     x, comb, wb, out = io
     ct = C // TILE
-    block = next(b for b in (4, 3, 2, 1) if ct % b == 0)
+    block = next(b for b in (4, 3, 2, 1) if ct % b == 0)  # column tiles per reader barrier
+    ab = 3 if ct % 3 == 0 else 1  # column tiles per apply pass (and writer block)
     rtm = mlist[0].padded_shape[-2] // TILE if nm else 1
     key = ("mix_norm", id(device), T, C, n, nm, rtm, f32_bits(inv_dim), f32_bits(eps)) + tuple(
         t.memory_config().buffer_type for t in io + mlist[:1]) + tuple(split)  # fmt: skip
@@ -335,16 +336,16 @@ def _mn_build(device, T, C, n, io, mlist, nm, split, inv_dim: float, eps: float)
 
         bf = lambda index, tiles: cb(index, tiles, ttnn.bfloat16, BF16_TILE_BYTES)  # noqa: E731
         cbs = [bf(MN_X, 2 * block * n), bf(MN_RAW, 1), bf(MN_COL, 2), bf(MN_XN, ct), cb(MN_SS, 1), cb(MN_RB, 1),
-               cb(MN_RS, 1), cb(MN_W, 2 * block), cb(MN_FLAG, 2, ttnn.uint32, 32), cb(MN_WRAW, 7),
-               bf(MN_OUT, 2 * block)]  # fmt: skip
+               cb(MN_RS, 1), cb(MN_W, 2 * ab), cb(MN_FLAG, 2, ttnn.uint32, 32), cb(MN_WRAW, 7),
+               bf(MN_OUT, 2 * ab)]  # fmt: skip
         reader_ct = [MN_X, MN_RAW, MN_COL, n, ct, block]
         for t in (x, comb):
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
-        writer_ct = [MN_OUT, MN_SS, MN_RB, MN_W, ct, block, MN_FLAG, MN_WRAW, max(nm, 1), rtm, int(nm > 0)]
+        writer_ct = [MN_OUT, MN_SS, MN_RB, MN_W, ct, ab, MN_FLAG, MN_WRAW, max(nm, 1), rtm, int(nm > 0)]
         for t in [out, wb] + (mlist if nm else [wb] * 3):
             writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         compute_ct = [MN_X, MN_COL, MN_XN, MN_SS, MN_RB, MN_RS, MN_W, MN_OUT, n, ct, f32_bits(inv_dim), f32_bits(eps),
-                      MN_FLAG]  # fmt: skip
+                      MN_FLAG, ab]  # fmt: skip
         cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         cfg.dst_full_sync_en = True  # 8 fp32 dest slots: the sum-of-squares passes
         modes = [ttnn.UnpackToDestMode.Default] * 64
