@@ -86,6 +86,8 @@ def main():
                     "masked; valid rows must equal the all-rows run's bit for bit, masked routed rows 0")
     ap.add_argument("--mask-frac", type=float, default=0.0, help="with --mask: the first inner pad block is "
                     "[T/3, T/3 + frac*T) instead of 37 rows (time a large pad share)")
+    ap.add_argument("--mask-ablate", action="store_true", help="with --mask --time: also n_valid only, mask only and "
+                    "an all-ones mask (PF_VALID variant with nothing masked)")
     ap.add_argument("--time-rounds", type=int, default=1, help="with --mask --time: interleaved A/B rounds")
     a = ap.parse_args()
     torch.manual_seed(0)
@@ -237,9 +239,18 @@ def main():
                       f"ids/wts equal {ids_eq}; masked rows max|routed| {pad_r:.3e}; z finite {fin} "
                       f"{'PASS' if ok else 'FAIL'}", flush=True)
                 if a.time:
-                    for name, kw, flag in [(nm, k, f) for _ in range(a.time_rounds) for nm, k, f in
-                                           (("all rows", {}, False), ("valid mask", {"n_valid": nvm, "valid": vt}, True))]:
-                        P.VALID_MASK = P.PAD_SKIP = flag
+                    cfgs = [("all rows", {}, (False, False)), ("valid mask", {"n_valid": nvm, "valid": vt}, (True, True))]
+                    ones = None
+                    if a.mask_ablate:  # all-ones mask built directly (valid_mask() returns None for it)
+                        ones = ttnn.from_torch(torch.ones(T // 32, 32, dtype=torch.int32), dtype=ttnn.uint32,
+                                               layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+                                               memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                        cfgs += [("n_valid only", {"n_valid": nvm}, (True, False)),
+                                 ("mask only", {"valid": vt}, (False, True)),
+                                 ("all-ones mask", {"valid": ones}, (False, True))]
+                    for name, kw, (pf, vf) in [c for _ in range(a.time_rounds) for c in cfgs]:
+                        P.PAD_SKIP, P.VALID_MASK = pf, vf
                         ttnn.deallocate(P.moe_prefill(w, g_t, u_t, **kw))
                         ttnn.synchronize_device(mesh)
                         t0 = time.perf_counter()
@@ -248,6 +259,8 @@ def main():
                         ttnn.synchronize_device(mesh)
                         print(f"RES T={T} {name} ({int(v.sum())} valid): moe_prefill "
                               f"{(time.perf_counter() - t0) / 5 * 1e3:.2f} ms", flush=True)
+                    if ones is not None:
+                        ttnn.deallocate(ones)
                 P.VALID_MASK, P.PAD_SKIP = saved
                 for t in (dbg3["routed"], dbg3["rn"], z3, vt):
                     ttnn.deallocate(t)
