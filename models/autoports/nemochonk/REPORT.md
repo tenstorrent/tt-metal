@@ -1,4 +1,4 @@
-Current item: Measure 24-tile and single-window vocabulary reads in traced decode | Started 2026-12-19T11:30:17Z | Next: Quantify partial-batch scheduling and scan overlap | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
+Current item: Assess partial batches and speculative verification on the SWE call history | Started 2026-12-19T11:35:20Z | Next: Measure real prefix KV mapping and both expert transfers | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2034,3 +2034,9 @@ The first host suite reported one error. The adapter imported the terminal head 
 409+8 tests passed with the head fixture. First commit hook stopped when an ignored Python file under .work/proj-long10/base/prefill/__pycache__/bins disappeared during the repository-wide scan. No broken Python links remained on inspection. Keep scratch paths stable and rerun the same hook.
 
 1797679935 (.0042 h), B1 routed precision 3 at 5/27/66 and positions 0/17/235/511, exact local and FP32 decisions in all 12. Max relative error .006149 routed output and .002507 layer output. Isolated profiled median 161.99 µs, L1 margin ≥366464. Measure the accuracy change at full sequence lengths.
+
+2a0a886216d passed all checks after the file scan completed. Vocabulary trial queued. 1797679950 (.0317 h) T4096 half-panel expert transfers, all snapshots exact against all_late2. L5/L27 half-peer-base 7313.314/6773.143 µs. Pull and receive together saved 96.707/51.025 µs. Pulse saved 90.796/83.808. Expect 2.44 ms across the model if representative. Compare within all 28 layers (.06 h).
+
+### SWE concurrency bounds
+
+Estimate .07 h CPU. For 1797655417, 168347 of 214901 accounted decode steps at 9–12 active slots. B16 bypass at 12 suggests ~32 s saved over those steps. The current release candidate uses 13 workers on the larger context pool. Check remaining benefit of further specializing 12 slots. Separately price a two-token verification step. A history-only n-gram predictor can only improve latency if its fraction of successful verifications pays for the extra work. Compare against measured 2/1 and 16/8 batch ratios and count only matches usable on nonoverlapping steps. Do this before designing a kernel.
