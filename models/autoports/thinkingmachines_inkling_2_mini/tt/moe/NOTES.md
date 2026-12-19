@@ -138,6 +138,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 02:32 | a20171660a, compare four grouped multirow transfers | 0.03 | 0.0143 | All 100 executions passed. B16 median dropped from 855.55 to 648.27 µs. |
 | 02:33 | Reuse retired attention tiles in the optional folded ROWSEND schedule | 0.04 | 0.024 | 96 buffer layouts and 3,360 visits checked on host including compact KV and both expert precisions. |
 | 02:36 | Acknowledge two-tile captures without sending their address through MATH | 0.060 | 0.046 | Checked 121,064 ring rotations including 16-bit counter rollover. Native triple and shared input builds passed. Disabled instructions match across all five RISCs. |
+| 02:53 | 72e789bd45, six approaches to sharing folded inputs | 0.05 | 0.0304 | All 144 wide comparisons and 264 grouped decoder calls passed. Shared W2 at 2048 rows took 5.02 ms against 11.48 ms with private inputs. |
+| 02:55 | Broadcast expanded W13 stripes over worker-only rectangles | 0.12 | 0.119 | Host emulation passed 432,432 mappings across two NoCs and two transfer modes. Four alias layouts and native builds passed. All five disabled instruction streams matched. |
 
 ### Device results on 8f3296e606b
 
@@ -865,3 +867,20 @@ The optional `INK_MOE_ROWSEND` path uses two slots of nine contiguous BF16 tiles
 The prefill product buffer CB61 spans exactly two FP32 tiles and every triple consumes a pair. In the optional stream diagnostic, UNPACK acknowledges both tiles after observing each complete pack. PACK waits for the next reservation, reads the same two addresses and performs the reduction before writing them again. This removes the tile-address mailbox read on MATH and keeps the output format configured through each gate group and the entire down phase. The final reservation is released with one push and acknowledgement after the last reduction. Only the resident triple layout qualifies.
 
 At 563 gate/up and 2118 down products, a 250-cycle saving on each mailbox round trip would recover 0.50 ms per visit at 2048 rows. Additional gains depend on how much matrix work can run during the previous reduction. The floor of 5.65 ms for the matrix work is unchanged. The suffix `-stream` selects this diagnostic on the folded schedules.
+
+### Timing shared W2 and W13 operands
+
+At 1328 KiB per worker and 24 KiB small buffer reserve, 72e789bd45 tested visits 0 and 5 at 1, 17, 128, 512, 1024 and 2048 rows. Both the recorded and direct launch for each width, visit and schedule reproduced the raw decoder outputs on each TP rank with zero padding. The recorded rows matched all selected indices and route scales. Relative FP32 differences for the complete 2048 rows were 2.469 and 2.313 ppm. The following times are ms per visit on layer 0. W13 and W2 used separate timing traces.
+
+| Schedule | 128 | 512 | 2048 | W13 at 2048 | W2 at 2048 |
+|---|---:|---:|---:|---:|---:|
+| Private PACK expansion | 3.135 | 8.559 | 28.386 | 14.820 | 11.482 |
+| BRISC W2 private | 3.698 | 10.243 | 34.500 | 14.821 | 17.583 |
+| BRISC W13 shared | 3.200 | 8.860 | 32.055 | 18.457 | 11.460 |
+| Both BRISC paths | 3.765 | 10.508 | 38.181 | 18.395 | 17.588 |
+| Both with overlapping loads | 3.014 | 8.283 | 29.723 | 17.559 | 10.106 |
+| Both overlapping and W2 shared | 2.546 | 6.858 | 24.712 | 17.347 | 5.021 |
+
+In visit 5 the first and final schedules took 27.995 and 24.722 ms. The disjoint W2 teams cut W2 time to 5.014 ms from 11.511 ms. Retaining private W13 and sharing W2 suggests 21.9 ms at visit 0.
+
+In shared W13 each receiver gets 563 × 144 KiB of expanded tiles or 83.0 MB, with an endpoint floor of 1.92 ms and an independent matrix floor of 3.84 ms. The measured 17.35 ms is consistent with nine nearly collinear peers traversing a shared link. The optional write and cast modes push nine separate copies or one multicast per contiguous rectangle. They send only to the nine coordinates already present in each team's route map. Two independent cumulative counts fence slot availability and write completion. The receiver rotates a new CB57 alias over the retired 144-page CB7 to preserve alignment for partial router rows. The multicast target is 9 ms or lower for W13.

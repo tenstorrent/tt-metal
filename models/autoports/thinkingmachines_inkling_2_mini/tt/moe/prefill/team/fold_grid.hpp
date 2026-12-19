@@ -71,6 +71,100 @@ __attribute__((noinline)) void expand_rows(uint32_t source, uint32_t target, uin
 #if defined(INK_MOE_ROTATE) || defined(INK_MOE_ROUTER_PAIR)
 #error "The nine-column exchange needs synchronized team stripes"
 #endif
+#ifdef INK_MOE_FOLD_PUBLISH
+// Convert only consecutive peers of this 9-worker team into contiguous
+// rectangles. Every coordinate of every expanded row must occur in
+// the validated route list at exactly its expected position.
+struct StripeDelivery {
+    struct Region {
+        uint32_t corners;
+        uint16_t count;
+        bool inside;
+    };
+    uint32_t count = 0;
+    Region spans[9];
+    void init(uint32_t worker) {
+        const unsigned begin = worker / 9 * 9;
+        const auto partner = [&](unsigned member) { return xy(begin + member); };
+        for (unsigned i = 0; i < 9;) {
+            const unsigned first = partner(i);
+            const unsigned x = first & 255, y = first >> 8;
+            unsigned w = 1, h = 1;
+#ifdef INK_MOE_FOLD_CAST
+            while (i + w < 9 && x + w < 256 && partner(i + w) == first + w) {
+                ++w;
+            }
+            while (i + (h + 1) * w <= 9 && y + h < 256) {
+                unsigned j = 0;
+                for (; j < w; ++j) {
+                    if (partner(i + h * w + j) != first + h * 256 + j) {
+                        break;
+                    }
+                }
+                if (j < w) {
+                    break;
+                }
+                ++h;
+            }
+#endif
+            const unsigned end = i + w * h;
+            const unsigned last = partner(end - 1);
+            spans[count++] = {first | (last << 16), static_cast<uint16_t>(w * h), i <= worker % 9 && worker % 9 < end};
+            i = end;
+        }
+    }
+
+    void send(const Noc& noc, unsigned source, unsigned target) const {
+        constexpr bool reverse = noc_index != 0;
+        for (unsigned i = 0; i < count; ++i) {
+            const Region r = spans[i];
+            const unsigned p = r.corners & 65535, q = r.corners >> 16;
+            if (r.count == 1) {
+                noc.async_write(
+                    UnicastEndpoint{},
+                    UnicastEndpoint{},
+                    16384,
+                    {.addr = source},
+                    {.noc_x = p & 255, .noc_y = p >> 8, .addr = target});
+            }
+#ifdef INK_MOE_FOLD_CAST
+            else {
+                const unsigned a = reverse ? q : p, b = reverse ? p : q;
+                if (r.inside) {
+                    noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
+                        UnicastEndpoint{},
+                        MulticastEndpoint{},
+                        16384,
+                        r.count,
+                        {.addr = source},
+                        {.noc_x_start = a & 255,
+                         .noc_y_start = a >> 8,
+                         .noc_x_end = b & 255,
+                         .noc_y_end = b >> 8,
+                         .addr = target});
+                } else {
+                    noc.async_write_multicast(
+                        UnicastEndpoint{},
+                        MulticastEndpoint{},
+                        16384,
+                        r.count,
+                        {.addr = source},
+                        {.noc_x_start = a & 255,
+                         .noc_y_start = a >> 8,
+                         .noc_x_end = b & 255,
+                         .noc_y_end = b >> 8,
+                         .addr = target});
+                }
+            }
+#else
+            (void)q;
+            (void)reverse;
+#endif
+        }
+        noc.async_write_barrier();
+    }
+};
+#endif
 // Each team forms one copy of X for its nine different W13 columns.
 // CB0 has completed its 72-page router rotations on every worker.
 // Use its first eight pages as a raw stripe followed by two expanded
@@ -81,7 +175,13 @@ struct FoldGrid {
     const uint32_t chunk = worker % 9;
     const uint32_t raw = DataflowBuffer(0).get_write_ptr();
     uint32_t step = 0;
+#ifdef INK_MOE_FOLD_PUBLISH
+    StripeDelivery delivery{};
+    void init() {
+        delivery.init(worker);
+#else
     void init() const {
+#endif
         noc.async_write_zeros(DataflowBuffer(0), 24 * 2048);
         noc.write_zeros_l1_barrier();
     }
@@ -109,6 +209,23 @@ struct FoldGrid {
             const auto stripe = raw + (1 + parity) * 16384;
             expand_rows<false>(raw, stripe, first, n);
             dst.reserve_back(72);
+#ifdef INK_MOE_FOLD_PUBLISH
+            // All nine destinations own a fresh CB57 pointer, even
+            // when a partial router row left CB7 half a ring ahead.
+            auto arrive = [&](unsigned sem) {
+                Semaphore<> ready(sem);
+                for (unsigned j = 1; j < 9; ++j) {
+                    const auto peer = xy(worker - chunk + (chunk + j) % 9);
+                    ready.up(noc, peer & 255, peer >> 8, 1);
+                }
+                ready.wait_min(8 * (step + 1));
+            };
+            // The first fence reserves every destination, the second
+            // retires all writes before exposing the matrix operand.
+            arrive(3);
+            delivery.send(noc, stripe, dst.get_write_ptr() + chunk * 16384);
+            arrive(4);
+#else
             // Every notification for step k+1 follows its sender's
             // completed reads for k. The two parity counters prevent
             // a faster peer's next arrival from satisfying this wait.
@@ -129,6 +246,7 @@ struct FoldGrid {
                     {.offset_bytes = index * 16384});
             }
             noc.async_read_barrier();
+#endif
             dst.push_back(72);
             ++step;
             first += 3;

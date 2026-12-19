@@ -364,6 +364,9 @@ def check(
                 print("fold schedule", fold_schedule, flush=True)
             fold_stream = fold_schedule.endswith("-stream")
             method = fold_schedule.removesuffix("-stream")
+            fold_publish = method if method in ("write", "cast") else ""
+            if fold_publish:
+                method = "teams"
             fold_width = 4 if method in ("quads", "sparse4") else 3
             sparse_rows = method in ("sparse", "sparse4")
             fold_grid = method in ("grid", "both", "early", "issue", "teams")
@@ -437,6 +440,7 @@ def check(
                             fold_issue=fold_issue,
                             fold_teams=fold_teams,
                             fold_stream=fold_stream,
+                            fold_publish=fold_publish,
                             router_copies=copies,
                             router_short=router_short,
                             router_block=router_block,
@@ -493,6 +497,7 @@ def check(
                     fold_issue=fold_issue,
                     fold_teams=fold_teams,
                     fold_stream=fold_stream,
+                    fold_publish=fold_publish,
                     router_copies=copies,
                     router_short=router_short,
                     router_block=router_block,
@@ -611,6 +616,10 @@ def main():
             "issue-stream",
             "teams-stream",
             "down-stream",
+            "write",
+            "write-stream",
+            "cast",
+            "cast-stream",
         ),
     )
     ap.add_argument("--group", action="store_true", help="Use the 16-worker router in the optimized decode comparison")

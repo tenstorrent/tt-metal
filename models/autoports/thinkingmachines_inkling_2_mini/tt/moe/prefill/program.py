@@ -9,7 +9,7 @@ from ...layer import buffer, kernel, workers
 from ..program import FP32_COPIES
 
 
-def resident_buffers(cores, times, team=False, transfer=False, router_pair=False, dual_route=False):
+def resident_buffers(cores, times, team=False, transfer=False, router_pair=False, dual_route=False, fold_publish=False):
     """Reuse dead CB storage across router, resident W13 and ordered W2 phases."""
 
     def shared(kib, *, bf=(), fp=()):
@@ -24,7 +24,9 @@ def resident_buffers(cores, times, team=False, transfer=False, router_pair=False
         shared(144, bf=(0, 56)),  # tilized input, W2 activation
         shared(288, bf=(1,), fp=(50, 17)),  # router projection, dispatch plan, W13, low accumulator
         shared(176 if team else 264, bf=(6,), fp=(16,)),  # interleaved input cache, high accumulator
-        shared(288 if team else 144, bf=(7, 48, 57) if router_pair else (7, 48)),  # raw input, W2 weights
+        shared(
+            288 if team else 144, bf=(7, 48, 57) if router_pair or fold_publish else (7, 48)
+        ),  # raw input, W2 weights
         shared(4, fp=(42, 58, 59)) if dual_route else buffer(cores, 42, ttnn.float32, 1),
         # In the 108-worker path the partial overwrites the prior in exactly
         # the same slot after it has been loaded into the destination.
@@ -81,6 +83,7 @@ def program(
     fold_issue=False,
     fold_teams=False,
     fold_stream=False,
+    fold_publish="",
     router_copies=0,
     router_short=False,
     router_block=False,
@@ -109,6 +112,8 @@ def program(
         raise ValueError("Eight expert planes require resident TMXACD with corrected SiTU and normalization")
     if (fold_issue and not (fold_grid or fold_local)) or (fold_teams and not fold_local):
         raise ValueError("Grouped issue requires DM expansion, shared W2 requires local down tiles")
+    if fold_publish and (not fold_grid or fold_publish not in ("write", "cast")):
+        raise ValueError("Expanded stripe transfer requires the folded grid and a supported write mode")
     if fold_stream and (not fold or fold_width != 3):
         raise ValueError("Pipelined products require folded triples")
     if (fold_grid or fold_local) and (not fold or fold_width != 3 or sparse_rows):
@@ -193,6 +198,10 @@ def program(
             flags.append(("INK_MOE_FOLD_GRID", "1"))
         if fold_issue:
             flags.append(("INK_MOE_FOLD_ISSUE", "1"))
+        if fold_publish:
+            flags.append(("INK_MOE_FOLD_PUBLISH", "1"))
+            if fold_publish == "cast":
+                flags.append(("INK_MOE_FOLD_CAST", "1"))
         if fold_stream:
             flags.append(("INK_MOE_FOLD_STREAM", "1"))
         if fold_teams:
@@ -388,7 +397,7 @@ def program(
             ),
         ],
         cbs=(
-            resident_buffers(cores, times, team, transfer, router_pair, dual_route)
+            resident_buffers(cores, times, team, transfer, router_pair, dual_route, bool(fold_publish))
             + (
                 [
                     buffer(
@@ -467,6 +476,7 @@ def launch(
     fold_issue=False,
     fold_teams=False,
     fold_stream=False,
+    fold_publish="",
     router_copies=0,
     router_short=False,
     router_block=False,
@@ -543,6 +553,7 @@ def launch(
         fold_issue=fold_issue,
         fold_teams=fold_teams,
         fold_stream=fold_stream,
+        fold_publish=fold_publish,
         router_copies=router_copies,
         router_short=router_short,
         router_block=router_block,

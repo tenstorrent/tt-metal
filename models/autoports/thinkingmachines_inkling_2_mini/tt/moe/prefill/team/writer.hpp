@@ -131,7 +131,12 @@ inline uint32_t write(
         const uint32_t n = plan->length[b];
 #ifdef INK_MOE_FOLD_GRID
         mark(18 + 6 * i);
+#ifdef INK_MOE_FOLD_PUBLISH
+        DataflowBuffer expanded(57);
+        input.gather(expanded, plan, b, blocks, cache);
+#else
         input.gather(dense, plan, b, blocks, cache);
+#endif
 #else
         dense.reserve_back(72);
         mark(18 + 6 * i);

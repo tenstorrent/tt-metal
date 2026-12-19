@@ -36,9 +36,14 @@ inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
     DataflowBuffer(62).reserve_back(2);
 #endif
 #ifdef INK_MOE_FOLD_GRID
-    DataflowBuffer expanded(7);
-    reconfig_data_format<SrcOrder::Reverse>(7, 1);
-    matmul_block_init<true>(7, 1, 0, 2, 1, 72);
+#ifdef INK_MOE_FOLD_PUBLISH
+    constexpr unsigned input = 57;
+#else
+    constexpr unsigned input = 7;
+#endif
+    DataflowBuffer expanded(input);
+    reconfig_data_format<SrcOrder::Reverse>(input, 1);
+    matmul_block_init<true>(input, 1, 0, 2, 1, 72);
 #else
     const auto input = DataflowBuffer(0).get_tile_address(0);
     reconfig_data_format<SrcOrder::Reverse>(60, 1);
@@ -81,7 +86,7 @@ inline bool folded_gate(DataflowBuffer& factors, unsigned i, bool load) {
         if (load && !first) {
             weights.wait_front(144);
         }
-        matmul_block_k<true>(7, 1, 0, 0, 0, 0, 2, 1, 72, 72, 2);
+        matmul_block_k<true>(input, 1, 0, 0, 0, 0, 2, 1, 72, 72, 2);
         expanded.pop_front(72);
 #else
         tile_regs_acquire();
