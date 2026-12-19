@@ -720,9 +720,18 @@ def test_load_peft_multirank_loopback_catches_spec_disagreement_before_reshard(t
     monkeypatch.setattr(canonical_mod, "_place", lambda lt, shards, dev, loc: None)
     monkeypatch.setattr(canonical_mod, "check_label_unchanged", lambda *a, **k: None)
 
+    from ttml.distributed_checkpointing._coordinator import Group, LoopbackTransport
+
     tls = threading.local()
     reshards = [0, 0]
-    monkeypatch.setattr(canonical_mod, "current_group", lambda: tls.group)
+    monkeypatch.setattr(
+        canonical_mod,
+        "current_group",
+        lambda ranks=None: Group(LoopbackTransport(tls.rank), (tls.rank,), tls.group.size)
+        if ranks == [tls.rank]
+        else tls.group,
+    )
+    monkeypatch.setattr(canonical_mod, "mesh_holding", lambda: (0, 1, 1))
     monkeypatch.setattr(
         canonical_mod,
         "reshard_fsdp_modules",
