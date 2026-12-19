@@ -3,6 +3,9 @@
 #pragma once
 
 #include "../kernels/stream.hpp"
+#ifdef INK_MOE_FOLD_PAIR
+#include "fold_pair.hpp"
+#endif
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
@@ -414,7 +417,11 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             if (worker < 9 * INK_MOE_WRITER_ROWS) {
                 const uint32_t expert = schedule[1 + wave * 8 + stripe / 9];
                 mark(64 + 3 * wave);
+#ifdef INK_MOE_FOLD_PAIR
+                stream_pair<51>(pair, (expert * 9 + worker % 9) * 144);
+#else
                 ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
+#endif
                 mark(65 + 3 * wave);
             }
 #if defined(INK_MOE_TANDEM) || defined(INK_MOE_TWIN)
@@ -449,7 +456,11 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             if (worker < 9 * INK_MOE_WRITER_ROWS) {
                 const uint32_t expert = schedule[1 + wave * 8 + stripe / 9];
                 mark(64 + 3 * wave);
+#ifdef INK_MOE_FOLD_PAIR
+                stream_pair<51>(pair, (expert * 9 + worker % 9) * 144);
+#else
                 ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
+#endif
                 mark(65 + 3 * wave);
             }
 #endif
@@ -690,7 +701,9 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #else
         barrier(scheduled + 72 * (wave + 1), 3 + wave);
         mark(7 + wave * 3);
-#ifdef INK_MOE_LOW_A
+#ifdef INK_MOE_FOLD_ACT
+        constexpr uint32_t bytes = 2048;
+#elif defined(INK_MOE_LOW_A)
         const uint32_t bytes = rows == 1 ? 32 : 2048;
 #else
         const uint32_t bytes = rows == 1 ? 32 : rows <= 16 ? 1024 : 2048;
@@ -711,6 +724,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                     {.offset_bytes = peer * 2048 + offset});
             };
             read(0);
+#ifndef INK_MOE_FOLD_ACT
             if (rows == 1) {
                 read(512);
 #ifdef INK_MOE_LOW_A
@@ -718,6 +732,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 read(1536);
 #endif
             }
+#endif
         }
         noc.async_read_barrier();
 #endif

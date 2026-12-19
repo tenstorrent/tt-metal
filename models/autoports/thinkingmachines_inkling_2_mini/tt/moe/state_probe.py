@@ -20,7 +20,16 @@ def inspect(data, saved, factors, packed, grouped):
     # The non-pushed workers follow ascending expert order in all modes.
     ids, order = saved["router_ids"][0].sort()
     words = data[:, 72].reshape(4, 2, 16, 2, 16).transpose(2, 3).reshape(4, 64, 16)
+    # Reference.moe uses topk(sorted=False). Validate the raw device
+    # order against descending biased scores, then apply that same
+    # independent permutation to the IDs and scales as a pair.
+    expected = (saved["scores"][0] + packed[0][1][:, 0].flatten()).topk(8).indices
+    observed = words[:, 16, :8].view(torch.int32).long()
+    assert torch.equal(observed, expected.expand_as(observed)), (observed, expected)
+    indices = expected.argsort()[order.argsort()]
+    words[:, 16] = words[:, 16].reshape(4, 2, 8)[:, :, indices].reshape(4, 16)
     assert torch.equal(words[:, 16, :8].view(torch.int32).long(), saved["router_ids"][0].expand(4, -1))
+    torch.testing.assert_close(words[:, 16, 8:], saved["router_weights"][0].expand(4, -1), atol=0.005, rtol=0)
     scale = words[0, 16, 8:][order]
 
     def rank(t):

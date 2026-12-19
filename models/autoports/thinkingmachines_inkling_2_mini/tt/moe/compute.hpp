@@ -284,7 +284,11 @@ inline void compute(uint32_t worker) {
 #ifdef INK_MOE_LOW_A
             ink_residual_tile<true>(0);
 #endif
+#ifdef INK_MOE_FOLD_ACT
+            fold::emit_activation(code);
+#else
             store_tiles<46>();
+#endif
 #ifdef INK_MOE_TRIM
         }
 #endif
@@ -296,7 +300,7 @@ inline void compute(uint32_t worker) {
 #elif defined(INK_MOE_PUSH)
             activation.wait_front(pushed);
 #else
-        activation.wait_front(72);
+            activation.wait_front(72);
 #endif
 #if defined(INK_MOE_FOLD) && !defined(INK_MOE_RESIDENT)
         fold::narrow_down(wave, waves, live);

@@ -3,6 +3,9 @@
 #pragma once
 
 #include "../kernels/stream.hpp"
+#ifdef INK_MOE_FOLD_PAIR
+#include "fold_pair.hpp"
+#endif
 #include "api/semaphore.h"
 #if defined(INK_MOE_PUSH) || defined(INK_MOE_TANDEM) || defined(INK_MOE_TWIN)
 #include "overlap.hpp"
@@ -141,7 +144,11 @@ inline void reader(
                 // of the pair and each complete down wave wrap CB48 exactly.
                 ink::stream<48, 144, 24>(pair, (expert * 9 + worker % 9) * 144);
 #else
+#ifdef INK_MOE_FOLD_PAIR
+                stream_pair<1>(pair, (expert * 9 + worker % 9) * 144);
+#else
                 ink::stream<1, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
+#endif
 #endif
             }
             mark(3 * wave + 1);

@@ -110,6 +110,9 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 00:07 | b5f804934f sparse RHS narrow timings | 0.04 | 0.018 | All 20 schedule comparisons passed on five visits. B16 median fell from 4573 to 1435 µs, B1 rose from 140 to 243 µs. |
 | 00:08 | Folded lanes for narrow W13 and W2 | 0.23 | 0.084 | 724 schedule tables and 192 exact sparse host contractions passed. Five RISC builds passed and all five instruction streams match when disabled. |
 | 00:13 | Same folded reduction in grouped prefill | 0.14 | 0.063 | First native build exposed a narrow-only helper under a shared include. Corrected the guard. Five RISC builds pass. |
+| 00:17 | Share folded inputs between W13 and W2 consumers | 0.08 | 0.042 | Five native builds passed. Disabled instructions matched all five folded baselines. |
+| 00:20 | 1dbd81003b, capture projection states | 0.02 | 0.0063 | Stopped on the original raw router order check. Reference stores the unsorted top eight. |
+| 00:21 | Verify raw router order and align captured states with saved expert order | 0.025 | 0.012 | All micro-reference IDs and scales recovered exactly after synthetic cyclic permutations. |
 
 ### Device results on 8f3296e606b
 
@@ -664,3 +667,11 @@ Across 444 B16 slabs from the first 12 short visits, mean requested expert slots
 The --fold --experiments TMXACDO path keeps grouped prefill's 108 workers and 16-token planning blocks. For each block the worker reuses the same resident weight matrix across triples of rows. Within W13, the unfolded results are returned to their original rows before SiTU. W2 adds each recovered down dot into the token's final stride. The same vector operations reduce the K-lane tree and restore both activation terms in narrow and wide.
 
 On exact 2048-prefix routes at visits 0 and 5, the busiest W13 worker issues 81,072 and 78,768 HiFi4 tiles. W2 issues 38,124 and 38,160. The respective math floors are 5.65 and 5.54 ms per visit. At 128 rows these floors are 538 and 582 µs. Expansion of fully filled 2 KiB tiles at the same critical workers would require 2.83 and 2.77 ms at peak write rate. Only 27 of 32 rows need writing even in the full triples. The initial end-to-end target is 14–18 ms at 2048, allowing for vector instruction issue, routing and scheduling.
+
+### Reuse the folded inputs
+
+FOLD_PAIR interleaves the two matrices in each eight-tile weight burst and uses a two-column product. This halves the W13 expansions from 144 to 72 per slot. FOLD_ACT expands the activation just once before the gather. The nine W2 inputs for each slot are then ready for a direct matmul. Across a full wave this cuts local expansions from 216 to 73 per worker when both are active, with at most 126,144 bytes of sparse row writes per worker versus 373,248. A single-token gather with FOLD_ACT must exchange all 2048 bytes instead of just four rows. Measure each change independently with an otherwise identical schedule.
+
+### Snapshot order control
+
+The CPU reference selects topk with sorted=False while the device emits descending biased-score order. For the projection-state diagnostic, check each raw device ID against a fresh descending CPU topk. Apply the CPU permutation to each pair of captured IDs and scales, then check all IDs against the original unsorted saved IDs and check scales against the saved weights before reading any activation snapshots.

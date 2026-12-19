@@ -160,6 +160,15 @@ inline void narrow_gate(unsigned code) {
     const auto addr = DataflowBuffer(0).get_tile_address(0);
     DataflowBuffer weights(W);
     reconfig_data_format<SrcOrder::Reverse>(60, W);
+#ifdef INK_MOE_FOLD_PAIR
+    matmul_block_init<true>(60, W, 0, 2, 1, 4);
+    tile_regs_acquire();
+    for (unsigned k = 0; k < 72; k += 4) {
+        weights.wait_front(8);
+        product<false, 4, 2, W>(addr + 2048 * k, code, 0, 0);
+        weights.pop_front(8);
+    }
+#else
     matmul_block_init<true>(60, W, 0, 1, 1, 8);
     tile_regs_acquire();
     for (unsigned half = 0; half < 2; ++half) {
@@ -169,27 +178,64 @@ inline void narrow_gate(unsigned code) {
             weights.pop_front(8);
         }
     }
+#endif
     gate_ready(code, 0);
     restore();
 }
+#ifdef INK_MOE_FOLD_ACT
+// Expand the common activation once at its source. Peer workers
+// consume the same tile directly through their W2 matmuls.
+inline void emit_activation([[maybe_unused]] unsigned code) {
+    DataflowBuffer scratch(60), out(46);
+    // Use the first tile of one complete eight-page slot. Keeping the
+    // reservation size fixed preserves the W13 alignment on later waves.
+    tile_regs_commit();
+    scratch.reserve_back(8);
+    tile_regs_wait();
+    pack_reconfig_data_format(60);
+    pack_tile(0, 60);
+    tile_regs_release();
+    scratch.push_back(8);
+    scratch.wait_front(8);
+    [[maybe_unused]] unsigned addr = scratch.get_tile_address(0);
+    out.reserve_back(1);
+#ifdef TRISC_PACK
+    expand<true>(
+        reinterpret_cast<const uint32_t*>(addr), reinterpret_cast<uint32_t*>(out.get_write_ptr() << 4), code, 1);
+#endif
+    out.push_back(1);
+    scratch.pop_front(8);
+}
+#endif
 inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
     DataflowBuffer meta(50), wt(48), out(16);
+#ifndef INK_MOE_FOLD_ACT
     const auto addr = DataflowBuffer(47).get_tile_address(0);
+#endif
     if (!wave) {
         out.reserve_back(1);
 #ifdef TRISC_PACK
         clear(reinterpret_cast<float*>(out.get_write_ptr() << 4), 1024);
 #endif
     }
+#ifdef INK_MOE_FOLD_ACT
+    reconfig_data_format<SrcOrder::Reverse>(47, 48);
+    matmul_block_init<true>(47, 48, 0, 1, 1, 9);
+#else
     reconfig_data_format<SrcOrder::Reverse>(60, 48);
     matmul_block_init<true>(60, 48, 0, 1, 1, 3);
+#endif
     for (unsigned slot = 0; slot < live; ++slot) {
-        const unsigned code = meta.read_tile_value<uint32_t>(0, 64 + 8 * wave + slot);
+        [[maybe_unused]] const unsigned code = meta.read_tile_value<uint32_t>(0, 64 + 8 * wave + slot);
         wt.wait_front(9);
         tile_regs_acquire();
+#ifdef INK_MOE_FOLD_ACT
+        matmul_block_k<true>(47, 48, slot * 9, 0, 0, 0, 1, 1, 9, 9, 1);
+#else
         for (unsigned k = 0; k < 9; k += 3) {
             product<true, 3, 1, 48>(addr + 2048 * (9 * slot + k), code, k, 0);
         }
+#endif
         wt.pop_front(9);
         [[maybe_unused]] uint32_t src = capture<1>();
 #ifdef TRISC_PACK

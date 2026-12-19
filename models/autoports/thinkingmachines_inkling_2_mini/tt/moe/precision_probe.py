@@ -283,6 +283,10 @@ def main():
         ap.error("Use --parts with --planes 8 --modes XA and omit --fine-a and --expert-sum")
     for version in args.compare:
         flags = set(version.split("+"))
+        if {"FOLD_PAIR", "FOLD_ACT"}.intersection(flags) and not args.fold:
+            ap.error("FOLD_PAIR and FOLD_ACT require --fold")
+        if args.fold and flags - {"ROUTE", "SINGLE", "BLOCK", "GROUP", "FOLD_PAIR", "FOLD_ACT"}:
+            ap.error("Folded projections require the standard ordered exchange")
         if "GROUP" in flags and not (args.route_sum and args.route_planes == 8 and "BLOCK" in flags):
             ap.error("GROUP needs BLOCK, --route-sum and --route-planes 8")
         modifiers = flags & {"SIX", "SPLIT", "SEVEN"}
@@ -319,7 +323,7 @@ def main():
             flags
             - exchanges
             - readers
-            - {"WEIGHT_MASK", "MASK_BATCH"}
+            - {"WEIGHT_MASK", "MASK_BATCH", "FOLD_PAIR", "FOLD_ACT"}
             - {
                 "AHEAD",
                 "CACHE",
