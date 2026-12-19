@@ -220,6 +220,29 @@ def test_miss_retry(c):
     return ok, res
 
 
+def test_miss_real(c):
+    """Real program-cache misses in the middle of resumed prefills: each resume starts at 256 + 32 k + 5 (k = 2..7),
+    so its first tiles need k + 1 head-patch tiles, a head-patch program not compiled before; the miss is raised by
+    ttnn at layer 0 while the decode traces live, and Gemma4Generator._guarded reruns the prefill. Each resumed
+    prefill must equal a one-pass prefill of the same tokens bit-exactly."""
+    text = c.text
+    full = c.prefill_logits([(c.req(), text, 0, 700)])
+    res, ok = {}, True
+    for k in range(2, 8):
+        s = 256 + 32 * k + 5
+        b = c.req()
+        c.prefill_logits([(b, text, 0, s)])
+        c.gen.capture()  # decode traces live, as between served decode steps
+        misses0 = c.gen.stats["prefill_cache_misses"]
+        part2 = c.prefill_logits([(b, text, s, 700)])
+        r = dict(
+            start=s, retried=c.gen.stats["prefill_cache_misses"] - misses0, resume_vs_full=compare(part2[0], full[0])
+        )
+        ok &= r["resume_vs_full"]["max_abs"] == 0.0
+        res[f"k{k}"] = r
+    return ok, res
+
+
 def test_decode_vs_prefill(c):
     text = c.text
     res = {}
@@ -609,6 +632,7 @@ TESTS = dict(
     speed=test_speed,
     resume=test_resume,
     miss_retry=test_miss_retry,
+    miss_real=test_miss_real,
     decode_vs_prefill=test_decode_vs_prefill,
     positions=test_positions,
     reference=test_reference,
