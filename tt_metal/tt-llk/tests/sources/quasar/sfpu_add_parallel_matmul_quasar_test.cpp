@@ -262,15 +262,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     const std::uint32_t num_tiles = TILE_CNT;
 
-    const DataFormat unpack_S_dst = static_cast<DataFormat>(formats.unpack_S_dst);
-    const DataFormat pack_S_src   = static_cast<DataFormat>(formats.pack_S_src);
+    const DataFormat unpack_S_dst  = static_cast<DataFormat>(formats.unpack_S_dst);
+    const DataFormat pack_S_src    = static_cast<DataFormat>(formats.pack_S_src);
+    [[maybe_unused]] const DataFormat l1_in_format  = static_cast<DataFormat>(formats.unpack_S_src);
+    [[maybe_unused]] const DataFormat l1_out_format = static_cast<DataFormat>(formats.pack_S_dst);
 
     {
         START_PERF_MEASURE("INIT")
         _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
-        // FormatConfig has no unpack_T_* fields, so T is unpacked with S's format. Callers must keep
-        // stimuli_T_format == stimuli_S_format or T will be read with the wrong format.
+        // Callers must keep stimuli_T_format == stimuli_S_format (FormatConfig has no unpack_T_* fields), so T is
+        // unpacked with S's format.
         // The SrcS layout is known only at runtime, so init and the tile loop each dispatch once.
+#ifdef SRCS_FORCED_AHEAD_NOPS
+        // The forced-ahead op runs the production run(num_tiles), which unpacks and packs through the buffers init() sets.
         dispatch_sfpu_srcs_op<op::Add<>>(
             unpack_S_dst,
             pack_S_src,
@@ -283,6 +287,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     L1_ADDRESS(buffer_Res[0]),
                     static_cast<DataFormat>(formats.pack_S_dst));
             });
+#else
+        // init() takes no format: the L1 formats come per tile from Op::unpack and Op::pack in TILE_LOOP.
+        dispatch_sfpu_srcs_op<op::Add<>>(unpack_S_dst, pack_S_src, [&](auto op) { decltype(op)::init(); });
+#endif
         PROFILER_SYNC();
     }
     {
@@ -294,12 +302,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 pack_S_src,
                 [&](auto op)
                 {
+#ifndef SRCS_FORCED_AHEAD_NOPS
+                    using Op = decltype(op);
+#endif
                     for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
                     {
 #ifdef SRCS_FORCED_AHEAD_NOPS
                         ForcedAheadRunOp<decltype(op)>::run(num_tiles);
 #else
-                        decltype(op)::run(num_tiles);
+                        // As SfpuOp<op::Add<>, SfpuReg::SrcS, Unpack<S, T>, Pack<Res>>: unpack, pack and tile per tile.
+                        for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+                        {
+                            Op::unpack(L1_ADDRESS(buffer_S[tile]), L1_ADDRESS(buffer_T[tile]), l1_in_format); // T is unpacked with S's format
+                            Op::pack(L1_ADDRESS(buffer_Res[tile]), l1_out_format);
+                            Op::run();
+                        }
 #endif
                     }
                 });
