@@ -28,6 +28,7 @@ from parse_inspector_logs import get_log_directory
 from utils import resolve_mpi_rank
 import asyncio
 import atexit
+import sys
 import capnp
 import os
 import threading
@@ -88,7 +89,12 @@ class InspectorRpcController(InspectorData):
             async with capnp.kj_loop():  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
                 try:
                     connection = await capnp.AsyncIoStream.create_connection(host=self.host, port=self.port)
-                    client = capnp.TwoPartyClient(connection)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+                    # a long-running process (thousands of programs, tensor specs captured) may answer getPrograms with
+                    # more than capnp's default 8M-word read limit (suspected cause of getPrograms() == None after a
+                    # served warm-up); TT_TRIAGE_RPC_TRAVERSAL_WORDS overrides the raised limit
+                    client = capnp.TwoPartyClient(  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+                        connection, traversal_limit_in_words=int(os.environ.get("TT_TRIAGE_RPC_TRAVERSAL_WORDS", 1 << 31))
+                    )
                     self.inspector_rpc = client.bootstrap().cast_as(inspector_capnp.capnp_scheme.Inspector)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
                     self.running = True
                 except:
@@ -122,6 +128,8 @@ class InspectorRpcController(InspectorData):
                 if e.description.startswith(InspectorRpcController.REMOTE_EXCEPTION_TEXT_START):
                     message = e.description[len(InspectorRpcController.REMOTE_EXCEPTION_TEXT_START) :]
                     raise InspectorRpcRemoteException(message)
+                # any other failure used to vanish (the method returned None): say why
+                print(f"inspector_data: RPC {name} failed: {e.description}", file=sys.stderr, flush=True)
 
         return method
 
@@ -187,11 +195,24 @@ def run(args, context) -> InspectorData:
     try:
         if rank is not None:
             rpc_port = int(rpc_port) + rank
-        return InspectorRpcController(rpc_host, rpc_port)
+        rpc = InspectorRpcController(rpc_host, rpc_port)
+        # a connection is not an answer: a failed getPrograms used to come back as None and fail dispatcher_data
+        # ('NoneType' object has no attribute 'programs'); probe it and fall back to the logs instead
+        if rpc.getPrograms() is not None:
+            return rpc
+        print("inspector_data: RPC getPrograms() failed; falling back to the inspector logs", file=sys.stderr, flush=True)
+        rpc.stop()
     except Exception:
         pass
 
-    # Check for Inspector log directory
+    # Check for Inspector log directory: explicit, TT_METAL_LOGS_PATH, else the runtime's default
+    # (<root>/generated/inspector of the job's checkout: $SNAP for snapshot jobs, else TT_METAL_HOME), else /tmp
+    if not log_directory and "TT_METAL_LOGS_PATH" not in os.environ:
+        for root in (os.environ.get("SNAP"), os.environ.get("TT_METAL_HOME")):
+            cand = os.path.join(root, "generated", "inspector") if root else None
+            if cand and os.path.exists(cand):
+                log_directory = cand
+                break
     log_directory = get_log_directory(log_directory)
     if rank is not None:
         log_directory = os.path.join(log_directory, f"_rank_{rank}")
@@ -203,16 +224,24 @@ def run(args, context) -> InspectorData:
             f"\n\tor defining TT_METAL_LOGS_PATH environment variable."
         )
 
-    # Try to load serialized RPC data
+    # Try to load serialized RPC data, else parse the logs (programs_log.yaml, kernels.yaml, ...)
     try:
         return InspectorRpcSerialized(log_directory)
     except:
-        raise InspectorException(
-            f"Inspector unavailable (no live RPC at {rpc_host}:{rpc_port}, no serialized logs at {log_directory}). "
-            "This usually means no Metal workload is currently running - there's nothing to triage.\n"
-            "  If you're debugging a live hang, keep the process alive while running triage in another terminal.\n"
-            "  If you're analyzing a past run, point --inspector-log-path at the saved logs."
-        )
+        pass
+    try:
+        from parse_inspector_logs import InspectorLogsData
+
+        if os.path.exists(os.path.join(log_directory, "programs_log.yaml")):
+            return InspectorLogsData(log_directory)  # type: ignore[return-value]
+    except Exception:
+        pass
+    raise InspectorException(
+        f"Inspector unavailable (no live RPC at {rpc_host}:{rpc_port}, no serialized logs at {log_directory}). "
+        "This usually means no Metal workload is currently running - there's nothing to triage.\n"
+        "  If you're debugging a live hang, keep the process alive while running triage in another terminal.\n"
+        "  If you're analyzing a past run, point --inspector-log-path at the saved logs."
+    )
 
 
 if __name__ == "__main__":
