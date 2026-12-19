@@ -4,11 +4,12 @@
 
 #pragma once
 
+#include "ttnn/command_list_params.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/matmul/device/matmul_device_operation_types.hpp"
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 #include "ttnn/operations/matmul/device/matmul_1d_type.hpp"
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::prim {
 
@@ -38,6 +39,13 @@ struct MatmulMultiCoreReuseMcast1DProgramFactory {
         const ttnn::prim::MatmulParams& operation_attributes,
         const ttnn::prim::MatmulInputs& tensor_args,
         std::vector<ttnn::Tensor>& tensor_return_value);
+
+    // Binds keyword prefetcher_pipes, so a command list can move the matmul to other pipes.
+    static ttnn::command_list::CmdListBindings map_cmd_list_parameters(
+        const ttnn::prim::MatmulParams& operation_attributes,
+        const ttnn::prim::MatmulInputs& tensor_args,
+        const tt::tt_metal::ProgramSpec& spec,
+        const tt::tt_metal::ProgramRunArgs& run_params);
 };
 
 struct MatmulMeshWorkloadMultiCoreReuseMcast1DProgramFactory {
@@ -88,10 +96,12 @@ matmul_multi_core_reuse_mcast_1d_optimized_helper(
     const std::optional<const tt::tt_metal::experimental::GlobalCircularBuffer>& global_cb,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id);
 
-// Mask-mode sparsity for the mcast_in0 body, as the sparse matmul drives it: batch bB of the weight's
+// Sparsity for the mcast_in0 body, as the sparse matmul drives it. In mask mode, batch bB of the weight's
 // batchB groups is computed only where the one-page `mask` holds a non-zero entry, which is the in0
-// sender's and the in1 sender/writer's SPARSITY path. Absent, the body builds the dense program
-// unchanged.
+// sender's and the in1 sender/writer's SPARSITY path. In indexed mode (num_active > 0), `mask` is instead
+// the one-page list of the num_active group ids to compute, in output slot order; the pipes deliver
+// those groups in the same order, so the kernels read the ids only to check them. Absent, the body builds
+// the dense program unchanged.
 struct McastIn0Sparsity {
     const tt::tt_metal::MeshTensor& mask;
     // Groups (experts) the mask covers per outer batch.
@@ -105,6 +115,9 @@ struct McastIn0Sparsity {
     bool bcast_A = true;
     // Output holds only the active groups' results, packed in mask order.
     bool compact_output = false;
+    // Indexed mode: how many group ids `mask` lists (0 = mask mode). The output's group axis is then
+    // num_active long, slot i holding group ids[i].
+    uint32_t num_active = 0;
 };
 
 namespace reuse_mcast_1d_optimized_helpers {

@@ -5,9 +5,11 @@
 import torch
 import pytest
 import ttnn
+from tt_py_test_utils_common.utility_functions import is_blackhole
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_ulp, assert_with_pcc
 from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
     assert_ftz_band,
+    assert_ftz_then_ulp,
     generate_bfloat16_bits,
     generate_bfloat16_bits_in_range,
     to_tt_tensor,
@@ -35,10 +37,10 @@ Accuracy criteria
 ─────────────────
   relu, relu6    : exact  (comparison + select, no rounding introduced)
   hardsigmoid    : ULP ≤ 1  (clip(x/6 + 0.5, 0, 1); /6 division rounds ≤ 1 ULP)
-  hardmish       : ULP ≤ 1  (golden emulates hardware's SFPSTORE truncation)
+  hardmish       : exact  (fp32 result rounded to nearest-even, as torch does)
   hardswish      : ULP ≤ 2  (two known artifacts verified explicitly, see
                               test_hardswish)
-  silu, swish    : ULP ≤ 2  (near-zero and negative-sigmoid FTZ bands
+  silu, swish    : ULP ≤ 2  (near-zero and [not on BH] negative-sigmoid FTZ bands
                               verified explicitly; see test_silu_swish_ops)
   softsign       : ULP ≤ 2  (near-bf16_max FTZ band verified explicitly;
                               see test_softsign)
@@ -82,36 +84,51 @@ def test_exact_piecewise_ops(device, ttnn_op):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Piecewise-linear-with-division ops (hardsigmoid, hardmish) — ULP ≤ 1
+# hardsigmoid — clip(x/6 + 0.5, 0, 1), ULP ≤ 1
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize(
-    "ttnn_op",
-    [
-        ttnn.hardsigmoid,
-        ttnn.hardmish,
-    ],
-)
-def test_piecewise_division_ops(device, ttnn_op):
-    """Exhaustive normal bfloat16 coverage for hardsigmoid and hardmish.
+def test_hardsigmoid(device):
+    """Exhaustive normal bfloat16 coverage for hardsigmoid.
 
     hardsigmoid = clip(x/6 + 0.5, 0, 1): division/clip/add round at most
-    1 ULP total. hardmish's golden already emulates hardware's SFPSTORE
-    truncation (see torch_hardmish in ttnn/ttnn/operations/unary.py), so
-    both agree to within 1 ULP of residual SFPU rounding.
+    1 ULP total.
     """
     input_tensor = generate_bfloat16_bits(dtype=torch.bfloat16)
 
     tt_in = to_tt_tensor(input_tensor, device)
 
-    golden_function = ttnn.get_golden_function(ttnn_op)
+    golden_function = ttnn.get_golden_function(ttnn.hardsigmoid)
     golden = golden_function(input_tensor, device=device)
 
-    tt_result = ttnn_op(tt_in)
+    tt_result = ttnn.hardsigmoid(tt_in)
     result = ttnn.to_torch(tt_result)
 
     assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# hardmish — x * clamp(0.5x + 1, 0, 1), exact
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_hardmish(device):
+    """Exhaustive normal bfloat16 coverage for hardmish.
+
+    The kernel computes in fp32 and rounds to nearest-even into bf16 DEST,
+    so it matches torch bit-for-bit; a truncating store would differ by 1 ULP.
+    """
+    input_tensor = generate_bfloat16_bits(dtype=torch.bfloat16)
+
+    tt_in = to_tt_tensor(input_tensor, device)
+
+    golden_function = ttnn.get_golden_function(ttnn.hardmish)
+    golden = golden_function(input_tensor, device=device)
+
+    tt_result = ttnn.hardmish(tt_in)
+    result = ttnn.to_torch(tt_result)
+
+    assert_equal(golden, result)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -170,13 +187,13 @@ def test_hardswish(device):
 def test_silu_swish_ops(device, ttnn_op):
     """Exhaustive normal bfloat16 coverage for silu/swish = x * sigmoid(x).
 
-    Two known FTZ artifacts, both verified explicitly (device returns exactly
-    0), then ULP ≤ 2 for everything else:
+    Two known FTZ artifacts (only one on BH), verified explicitly (device returns
+    exactly 0), then ULP ≤ 2 for everything else:
     1. near-zero output FTZ: silu(x) = x*sigmoid(x) ≈ x/2 for tiny x, whose
        subnormal result the device flushes to 0 for |x| <= 2*SNB. This is one
        bf16 step wider than hardswish's identical x/2 underflow (<, exclusive)
        because silu flushes the boundary value 2*SNB too.
-    2. negative sigmoid-underflow sliver x in [-88.5, -87.5]: the device's
+    2. [WH, Quasar] negative sigmoid-underflow sliver x in [-88.5, -87.5]: the device's
        internal sigmoid(x) flushes to 0 at x <= -87.5, whereas torch's float32
        golden sigmoid = 1/(1+exp(-x)) only reaches exact 0 at x <= -89, where
        exp(-x) overflows float32 (near x=-88.7). The 3 bf16 values in between
@@ -184,6 +201,13 @@ def test_silu_swish_ops(device, ttnn_op):
        x <= -89 both are 0 and match. Boundaries are from a full-negative-
        domain hardware sweep, not the analytic exp-underflow limit (~-104)
        that torch's overflow-based sigmoid never actually reaches.
+
+    In BH, the reference is x * sigmoid(x) in fp64 and then rounded to bf16 instead
+    of torch's float32 golden sigmoid = 1/(1+exp(-x)) which is 0 from -88.72 where
+    exp(-x) overflows. x * sigmoid(x) is a normal float until x = -91.9. Below
+    this, the exact result is smaller than the smallest normal float and the device
+    returns 0. Wormhole and Quasar still return 0 for x <= -87.5, so the expected value
+    is 0 there, as it was before.
     """
     input_tensor = generate_bfloat16_bits(dtype=torch.bfloat16)
 
@@ -199,12 +223,20 @@ def test_silu_swish_ops(device, ttnn_op):
     near_zero_ftz = input_tensor.abs().float() <= 2 * SMALLEST_NORMAL_BF16
     assert_ftz_band(result, near_zero_ftz, "near-zero FTZ band")
 
-    # (2) negative sigmoid-underflow sliver: device must FTZ to exactly 0.
-    neg_ftz_band = (input_tensor.float() >= -88.5) & (input_tensor.float() <= -87.5) & ~near_zero_ftz
-    assert_ftz_band(result, neg_ftz_band, "negative sigmoid-underflow sliver")
+    if is_blackhole():
+        x64 = input_tensor.to(torch.float64)
+        reference = x64 / (1.0 + torch.exp(-x64))  # x * sigmoid(x) in float64
+        remaining = ~near_zero_ftz
+        assert_ftz_then_ulp(
+            reference.to(torch.bfloat16)[remaining], result[remaining], ulp_threshold=2, reference=reference[remaining]
+        )
+    else:
+        # (2) negative sigmoid-underflow sliver: device must FTZ to exactly 0.
+        neg_ftz_band = (input_tensor.float() >= -88.5) & (input_tensor.float() <= -87.5) & ~near_zero_ftz
+        assert_ftz_band(result, neg_ftz_band, "negative sigmoid-underflow sliver")
 
-    remaining = ~near_zero_ftz & ~neg_ftz_band
-    assert_with_ulp(expected_result=golden[remaining], actual_result=result[remaining], ulp_threshold=2)
+        remaining = ~near_zero_ftz & ~neg_ftz_band
+        assert_with_ulp(expected_result=golden[remaining], actual_result=result[remaining], ulp_threshold=2)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

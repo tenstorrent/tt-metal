@@ -22,7 +22,7 @@ Reader / writer ``*_unary_interleaved_start_id`` accessors: DRAM interleaved, 20
 in and 4096-B uint32 tiles out (and the reverse)                                            [H]
 
 The in-tree code defaults to ``None`` (``ttnn.experimental.intimg``), but no intimg kernel is in
-this cache: the run used ``"to_uint32"``. Routed through ``U.op("typecast")`` (Quasar port exists).
+this cache: the run used ``"to_uint32"``. Calls ``ttnn.typecast`` directly: its factories are Metal 2.0.
 """
 
 import pytest
@@ -52,11 +52,13 @@ def _host_int(tt_tensor, shape):
 )
 def test_typecast_bf16_to_uint32(ttnn_mesh_device, reset_seeds, shape):
     """Prescaled features (x * 2^20, non-negative) -> uint32. Integer-valued bf16 inputs: exact."""
+    U.xfail_uint32_on_quasar()
+    u32 = U.uint32_dtype()
     mesh = ttnn_mesh_device
     x = torch.randint(0, 2**20, shape).to(torch.bfloat16)  # bf16 rounding keeps them integers
     tt_x = U.to_tt(x, mesh)  # bf16 TILE DRAM
-    out = U.op("typecast")(tt_x, ttnn.uint32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    U.assert_shape_dtype(out, shape=shape, dtype=ttnn.uint32, finite=False)
+    out = ttnn.typecast(tt_x, u32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    U.assert_shape_dtype(out, shape=shape, dtype=u32, finite=False)
     got = _host_int(out, shape)
     ref = x.to(torch.int64)
     assert torch.equal(got, ref), f"{(got != ref).sum().item()}/{ref.numel()} elements differ"
@@ -73,10 +75,12 @@ def test_typecast_bf16_to_uint32(ttnn_mesh_device, reset_seeds, shape):
 )
 def test_typecast_uint32_to_bf16(ttnn_mesh_device, reset_seeds, shape):
     """uint32 integral image -> bf16 (values kept below 2^31 so the int32 host view is exact)."""
+    U.xfail_uint32_on_quasar()
+    u32 = U.uint32_dtype()
     mesh = ttnn_mesh_device
     x = torch.randint(0, 2**30, shape, dtype=torch.int32)
-    tt_x = U.to_tt(x, mesh, dtype=ttnn.uint32)  # uint32 TILE DRAM
-    out = U.op("typecast")(tt_x, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    tt_x = U.to_tt(x, mesh, dtype=u32)  # uint32 (or its int32 stand-in) TILE DRAM
+    out = ttnn.typecast(tt_x, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     U.assert_shape_dtype(out, shape=shape, dtype=ttnn.bfloat16, finite=False)
     ref = x.double()
     got = U.from_tt(out, mesh).reshape(shape).double()

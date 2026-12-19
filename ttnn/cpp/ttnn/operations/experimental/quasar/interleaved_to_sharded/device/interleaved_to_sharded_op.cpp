@@ -4,8 +4,9 @@
 
 #include "interleaved_to_sharded_op.hpp"
 #include "ttnn/device_operation.hpp"
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <ttnn/operation.hpp>
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::prim::qsr {
@@ -25,9 +26,11 @@ std::pair<bool, std::string> InterleavedToShardedDeviceOperation::validate_input
 
     // Reject dtype/layout combinations that would hard-fail during tt::tt_metal::TensorSpec construction in
     // compute_output_specs(). These low-precision packed formats require tiled layout.
-    const bool output_dtype_requires_tile = output_dtype == DataType::BFLOAT8_B || output_dtype == DataType::BFLOAT4_B;
+    const bool output_dtype_requires_tile =
+        output_dtype == DataType::BFLOAT8_B || output_dtype == DataType::BFLOAT4_B || tt::tt_metal::is_mx(output_dtype);
     if (output_dtype_requires_tile && input_tensor.layout() == Layout::ROW_MAJOR) {
-        return {false, "Output dtype BFLOAT8_B/BFLOAT4_B requires TILE layout, but input tensor layout is ROW_MAJOR"};
+        return {
+            false, "Output dtype BFLOAT8_B/BFLOAT4_B/MX requires TILE layout, but input tensor layout is ROW_MAJOR"};
     }
 
     // tt::tt_metal::TensorSpec construction normalizes ND shard specs to equivalent 2D layouts when possible.
@@ -87,15 +90,24 @@ std::pair<bool, std::string> InterleavedToShardedDeviceOperation::validate_input
         }
     }
     if (input_tensor.layout() == Layout::ROW_MAJOR) {
-        if ((*resolved_output_mem_config.shard_spec()).shape[1] * input_tensor.element_size() %
-                tt::tt_metal::hal::get_l1_alignment() !=
-            0) {
+        const uint32_t l1_alignment =
+            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
+        if ((*resolved_output_mem_config.shard_spec()).shape[1] * input_tensor.element_size() % l1_alignment != 0) {
             return {false, "Shard page size must currently have L1 aligned page size"};
         }
     }
     if (input_tensor.dtype() != output_dtype) {
         if (input_tensor.layout() != Layout::TILE) {
             return {false, "Input tensor layout must be TILE when dtype conversion is needed"};
+        }
+        if (!ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(input_tensor.dtype(), output_dtype)) {
+            return {
+                false,
+                fmt::format(
+                    "interleaved_to_sharded (quasar): datacopy cannot convert {} -> {} (reinterprets bits); use "
+                    "ttnn.typecast.",
+                    input_tensor.dtype(),
+                    output_dtype)};
         }
     }
     if (input_tensor.layout() == Layout::TILE) {

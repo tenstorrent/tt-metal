@@ -28,6 +28,15 @@ namespace ttnn::operations::normalization::detail {
 
 struct LayerNormProgramConfigPlaceholder {};
 
+namespace {
+
+constexpr const char* kLegacyRsqrtRemovedDoc = R"doc(
+        .. versionchanged:: 0.85
+           The ``legacy_rsqrt`` argument and attribute, which had no effect, are removed.
+        )doc";
+
+}  // namespace
+
 void bind_normalization_layernorm_types(nb::module_& mod) {
     export_enum<ttnn::prim::LayerNormType>(mod, "LayerNormType");
     export_enum<ttnn::prim::DistributedLayerNormStage>(mod, "DistributedLayerNormStage");
@@ -39,24 +48,15 @@ void bind_normalization_layernorm_program_config(nb::module_& mod) {
     nb::class_<ttnn::prim::LayerNormDefaultProgramConfig>(mod, "LayerNormDefaultProgramConfig")
         .def(
             "__init__",
-            [](prim::LayerNormDefaultProgramConfig* config,
-               bool legacy_reduction,
-               bool /*legacy_rsqrt*/,
-               bool use_welford) {
+            [](prim::LayerNormDefaultProgramConfig* config, bool legacy_reduction, bool use_welford) {
                 new (config) prim::LayerNormDefaultProgramConfig{
                     .legacy_reduction = legacy_reduction, .use_welford = use_welford};
             },
             nb::kw_only(),
             nb::arg("legacy_reduction").noconvert() = false,
-            nb::arg("legacy_rsqrt").noconvert() = false,
             nb::arg("use_welford").noconvert() = false,
-            "legacy_rsqrt is deprecated, has no effect, and will be removed in a future release (issue #56336).")
+            kLegacyRsqrtRemovedDoc)
         .def_rw("legacy_reduction", &prim::LayerNormDefaultProgramConfig::legacy_reduction)
-        .def_prop_rw(
-            "legacy_rsqrt",
-            [](const prim::LayerNormDefaultProgramConfig&) { return false; },
-            [](prim::LayerNormDefaultProgramConfig&, bool) {},
-            "Deprecated no-op; always returns False and will be removed in a future release (issue #56336).")
         .def_rw("use_welford", &prim::LayerNormDefaultProgramConfig::use_welford)
         .def("__repr__", [](const ttnn::prim::LayerNormDefaultProgramConfig& config) {
             return fmt::format("{}", config);
@@ -72,7 +72,6 @@ void bind_normalization_layernorm_program_config(nb::module_& mod) {
                std::size_t block_w,
                bool inplace,
                bool legacy_reduction,
-               bool /*legacy_rsqrt*/,
                bool use_welford) {
                 new (config) prim::LayerNormShardedMultiCoreProgramConfig{
                     .compute_with_storage_grid_size = compute_with_storage_grid_size,
@@ -90,9 +89,8 @@ void bind_normalization_layernorm_program_config(nb::module_& mod) {
             nb::arg("block_w").noconvert(),
             nb::arg("inplace").noconvert(),
             nb::arg("legacy_reduction").noconvert() = false,
-            nb::arg("legacy_rsqrt").noconvert() = false,
             nb::arg("use_welford").noconvert() = false,
-            "legacy_rsqrt is deprecated, has no effect, and will be removed in a future release (issue #56336).")
+            kLegacyRsqrtRemovedDoc)
         .def_rw(
             "compute_with_storage_grid_size",
             &prim::LayerNormShardedMultiCoreProgramConfig::compute_with_storage_grid_size)
@@ -101,11 +99,6 @@ void bind_normalization_layernorm_program_config(nb::module_& mod) {
         .def_rw("block_w", &prim::LayerNormShardedMultiCoreProgramConfig::block_w)
         .def_rw("inplace", &prim::LayerNormShardedMultiCoreProgramConfig::inplace)
         .def_rw("legacy_reduction", &prim::LayerNormShardedMultiCoreProgramConfig::legacy_reduction)
-        .def_prop_rw(
-            "legacy_rsqrt",
-            [](const prim::LayerNormShardedMultiCoreProgramConfig&) { return false; },
-            [](prim::LayerNormShardedMultiCoreProgramConfig&, bool) {},
-            "Deprecated no-op; always returns False and will be removed in a future release (issue #56336).")
         .def_rw("use_welford", &prim::LayerNormShardedMultiCoreProgramConfig::use_welford)
         .def("__repr__", [](const ttnn::prim::LayerNormShardedMultiCoreProgramConfig& config) {
             return fmt::format("{}", config);
@@ -125,7 +118,7 @@ void bind_normalization_layernorm_operation(nb::module_& mod) {
             arch (tt.ARCH): The device architecture.
 
         Returns:
-            ttnn.DeviceComputeKernelConfig: The default compute config for layer norm (HiFi4, approx_mode=False, fp32_dest_acc_en=True).
+            ttnn.DeviceComputeKernelConfig: The default compute config for layer norm (HiFi4, or HiFi3 on Wormhole, approx_mode=False, fp32_dest_acc_en=True).
         )doc");
 
     // Bind create_layernorm_program_config function
@@ -177,6 +170,7 @@ void bind_normalization_layernorm_operation(nb::module_& mod) {
             residual_input_tensor (ttnn.Tensor, optional): Defaults to `None`.
             program_config (ttnn.ProgramConfig, optional): Defaults to `None`.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig)
+            dtype (ttnn.DataType, optional): output data type. Defaults to `None` (the input's).
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -216,7 +210,7 @@ void bind_normalization_layernorm_operation(nb::module_& mod) {
                * - BFLOAT16, FLOAT32, BFLOAT8_B
                  - TILE
 
-            Output tensor will be in TILE layout and have the same dtype as the :attr:`input_tensor`
+            Output has the input's layout. Its dtype is :attr:`dtype` if set, else the input's; changing the dtype needs a TILE input.
 
         Memory Support:
             - Interleaved: DRAM and L1
@@ -244,7 +238,8 @@ void bind_normalization_layernorm_operation(nb::module_& mod) {
             const std::optional<ttnn::MemoryConfig>&,
             const std::optional<const ttnn::prim::LayerNormProgramConfig>&,
             std::optional<const ttnn::DeviceComputeKernelConfig>,
-            const std::optional<const ttnn::Tensor>&>(&ttnn::layer_norm),
+            const std::optional<const ttnn::Tensor>&,
+            const std::optional<const ttnn::DataType>&>(&ttnn::layer_norm),
         nb::arg("input_tensor"),
         nb::kw_only(),
         nb::arg("epsilon") = 1e-12,
@@ -254,7 +249,8 @@ void bind_normalization_layernorm_operation(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("program_config") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("recip_tensor") = nb::none());
+        nb::arg("recip_tensor") = nb::none(),
+        nb::arg("dtype") = nb::none());
 }
 
 void bind_normalization_layernorm_params_and_inputs(nb::module_& mod) {

@@ -4,14 +4,17 @@
 
 #pragma once
 
+#include <optional>
 #include <vector>
 
 #include <internal/l1_ecc_halt.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 
+#include "device/device_event_listener.hpp"
+
 // Blackhole silicon: BRISC halts on an L1 DBE and writes l1_ecc_halt_slot_t::record. Waits detect halts through
-// L1EccHaltWatch.
+// DeviceErrorWatch.
 namespace tt::tt_metal::internal {
 
 // A Tensix BRISC still inside an interrupt handler from an earlier process, and the IRQ it is in (BRISC_INT_NO).
@@ -38,5 +41,10 @@ void clear_l1_ecc_halt_records(MetalContext& ctx, ChipId device_id);
 
 // Logs the halt record of every Tensix core that halted.
 void report_l1_ecc_at_close(MetalContext& ctx, ChipId device_id);
+
+// Reports each Tensix halt that ARC forwards as a device error, read from the core's halt record (or from the event if
+// that read fails), so every wait throws at its next check instead of after its 10 s window. Returns std::nullopt where
+// the halt records are not read.
+std::optional<DeviceEventHandler> l1_ecc_halt_event_handler(MetalContext& ctx);
 
 }  // namespace tt::tt_metal::internal
