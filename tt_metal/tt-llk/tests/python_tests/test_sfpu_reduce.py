@@ -117,15 +117,17 @@ REDUCE_BASE_FORMATS = [
     DataFormat.Float16_b,
 ]
 
-# Float32 and Int32 are the formats ttnn routes to the SFPU reduce. UInt16 and UInt32 take separate
-# kernel paths (the unsigned MAX/MIN order maps, and the UInt16 column kernel), so they are timed too
-# rather than assumed to track their signed twins. Float16_b shares the Float32 paths, so it is left
-# to the functional suite.
+# Float32, Int32 and Float16_b are the formats ttnn routes to the SFPU reduce: a Float16_b MIN always
+# takes it on Wormhole and Blackhole. Float16_b shares the Float32 fold, but with a 16-bit Dest it
+# loads and stores at a different width; the Quasar perf_sfpu_reduce times it too. UInt16 and
+# UInt32 take separate kernel paths (the unsigned MAX/MIN order maps, and the UInt16 column kernel),
+# so they are timed too rather than assumed to track their signed twins.
 REDUCE_PERF_FORMATS = [
     DataFormat.Float32,
     DataFormat.Int32,
     DataFormat.UInt32,
     DataFormat.UInt16,
+    DataFormat.Float16_b,
 ]
 
 
@@ -198,9 +200,19 @@ SFPU_REDUCE_PERF_DIMENSIONS = [[32, 32], [128, 32], [32, 128], [64, 64]]
 SFPU_REDUCE_PERF_LOOP_FACTOR = 50
 
 
+def sfpu_reduce_perf_dest_acc(formats: InputOutputFormat) -> list[DestAccumulation]:
+    """The Dest widths the perf sweep times per format. Float16_b gets both: ttnn's reduce defaults
+    to a 32-bit Dest, a caller's compute config can turn it off, and the Quasar perf sweep times the
+    16-bit one. Every other format keeps a 32-bit Dest: the 32-bit formats need it, and the UInt16
+    Sum/Average widen the output to UInt32, which only a 32-bit Dest can hold."""
+    if formats.input_format == DataFormat.Float16_b:
+        return [dest_acc_for(formats.input_format), DestAccumulation.Yes]
+    return [DestAccumulation.Yes]
+
+
 SFPU_REDUCE_PERF_SWEEP = dict(
     formats=get_reduce_perf_formats,
-    dest_acc=[DestAccumulation.Yes],
+    dest_acc=sfpu_reduce_perf_dest_acc,
     pool_type=[ReducePool.Max, ReducePool.Sum, ReducePool.Average],
     mathop=get_supported_reduce_axioms,
 )
@@ -496,13 +508,13 @@ def is_valid_reduce_dimension(mathop, dest_acc, formats, dim):
         return False
 
 
-def sfpu_reduce_perf_input_dimensions(mathop, formats):
-    """The single tile plus the Dest-full perf blocks the reduce accepts with dest_acc=Yes."""
+def sfpu_reduce_perf_input_dimensions(mathop, dest_acc, formats):
+    """The single tile plus the Dest-full perf blocks the reduce accepts with this dest_acc."""
     single_tile, *multi_tile = SFPU_REDUCE_PERF_DIMENSIONS
     return [single_tile] + [
         dim
         for dim in multi_tile
-        if is_valid_reduce_dimension(mathop, DestAccumulation.Yes, formats, dim)
+        if is_valid_reduce_dimension(mathop, dest_acc, formats, dim)
     ]
 
 
