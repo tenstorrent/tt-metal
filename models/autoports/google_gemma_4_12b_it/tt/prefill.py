@@ -272,6 +272,11 @@ class Gemma4Prefill:
         # switch the row sum stays fp32 (SFPU update). Read when a program is built (one setting per process).
         self.sdpa_row_sum = os.environ.get("GEMMA4_PREFILL_SDPA_ROW_SUM", "0") == "1"
         os.environ["TTNN_SDPA_LEGACY_FP32_ROW_SUM"] = "1" if self.sdpa_row_sum else "0"
+        # score exp of the legacy SDPA kernel (ttnn TTNN_SDPA_LEGACY_FAST_EXP; P35): 1 = init once per K step and no
+        # multiply by the unit scale (bit-exact), 2 = also the exp_21f body (about 3 fp32 ulp) with an fp32 result.
+        self.sdpa_fast_exp = os.environ.get("GEMMA4_PREFILL_SDPA_FAST_EXP", "0")
+        assert self.sdpa_fast_exp in ("0", "1", "2"), self.sdpa_fast_exp
+        os.environ["TTNN_SDPA_LEGACY_FAST_EXP"] = self.sdpa_fast_exp
         self.sliding_qsplit = int(os.environ.get("GEMMA4_PREFILL_SL_QSPLIT", "0" if self.sliding_narrow else "1024"))
         # segment start alignment: SDPA needs chunk_start % q_chunk == chunk_start % k_chunk == 0
         self.align = max([ALIGN] + [c for qk in self.sdpa_chunks.values() for c in qk])
