@@ -274,6 +274,24 @@ check against the two adapter `accuracy` jobs from the same inputs, one per
 `--task-id`. The report contains per-position KL and both argmax IDs and exits
 unsuccessfully if any distribution differs.
 
+To verify FP32 accuracy through the HTTP server, replay the fixed histories
+and compare the saved sampler inputs to a matching adapter run. Set
+`HTTP_JOB` and `ADAPTER_JOB` to the respective job directories.
+
+```bash
+run_nemochonk http-accuracy --profile standard
+python -m models.autoports.nemochonk.serving.report_distributions \
+    "$MODEL_DIR/reference/_local" "$HTTP_JOB" --profile standard --adapter "$ADAPTER_JOB"
+```
+
+Select the same profile in both commands. For extended, also pass
+`--horizon "$HORIZON_JOB"` to the report when comparing adapter outputs.
+Host forcing only sets the next input after saving its full raw distribution.
+To read the last distribution on shorter histories the client requests a
+terminal ID that is never processed as an input. At the context ceiling,
+HTTP can only return the token at the final position. The adapter also
+supplies the next distribution beyond that returned token.
+
 The API suite needs the pinned test checkout and its isolated interpreter.
 SWE uses the dedicated solver environment and the qualified
 [SWE-100 image manifest](eval/SWE100.md). GPQA uses the conversation

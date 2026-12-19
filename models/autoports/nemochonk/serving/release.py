@@ -31,6 +31,7 @@ ACTIONS = {
     **dict.fromkeys(POOL_REPLAYS, ("standard",)),
     "prompt": ("standard", "million"),
     "accuracy": tuple(PROFILES),
+    "http-accuracy": tuple(PROFILES),
     "carry": ("million",),
     "tool-replay": SESSIONS,
     "horizon": ("extended",),
@@ -119,6 +120,8 @@ def command(a):
         ]
     if action == "api":
         return "check_api", [str(harness), *profile.server(**schedule), *cache, "--diagnostics"]
+    if action == "http-accuracy":
+        return "check_distributions", [str(gold), "--profile", a.profile, *profile.server(**schedule), *cache]
     if action == "teacher":
         return "check_teacher", [*profile.server(**schedule), *cache, "--load-log", str(a.load_log.resolve())]
     if action in ("turns", "stagger"):

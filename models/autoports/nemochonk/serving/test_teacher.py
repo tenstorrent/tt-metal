@@ -86,3 +86,35 @@ class TeacherTest(unittest.TestCase):
         for name in release.PROFILES:
             _, cmd = release.command(release.options(["serve", "--profile", name]))
             self.assertNotIn("--logits-processors", cmd)
+
+
+class Endpoint(unittest.TestCase):
+    def test_teacher_inputs(self):
+        from .teacher_inputs import manifest, schedule
+
+        for profile in release.PROFILES.values():
+            for key, start, n in schedule(profile):
+                stop = 512 if key == "short" else start + 512
+                ids = torch.arange(stop) % VOCAB
+                turn, row = manifest(dict(input_ids=ids), key, start, n, profile.context)
+                end = stop - int(stop == profile.context)
+                self.assertEqual(row["stop"], end)
+                self.assertEqual(n + len(row["output"]), end + 1)
+                self.assertTrue(torch.equal(torch.tensor(turn["prompt"] + row["output"][:-1]), ids[:end]))
+        for ids in (torch.arange(511), torch.arange(512).float(), torch.arange(512) - 1):
+            with self.assertRaises(ValueError):
+                manifest(dict(input_ids=ids), "short", 0, 1, 1024)
+
+    def test_matching_positions(self):
+        from .report_distributions import compare_adapter, span
+
+        full = dict(positions=torch.arange(16, 30), logits=torch.zeros(14, 7))
+        result = span(full, 17, 29)
+        self.assertEqual(compare_adapter(full, result, 17, 29), 12)
+        with self.assertRaises(ValueError):
+            span(full, 17, 31)
+        with self.assertRaises(ValueError):
+            compare_adapter(full, result, 18, 30)
+        x = result["logits"].clone()
+        x[0, 0] = -0.0
+        self.assertEqual(compare_adapter(full, dict(result, logits=x), 17, 29), 11)

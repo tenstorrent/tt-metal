@@ -1,4 +1,4 @@
-Current item: Check batched GDP history alignment and nearest conversion | Started 2026-12-19T17:37:46Z | Next: Measure combined control precision on fixed histories | B1 32768 decode DRAM utilization: 75.466% unmarked 1797700653 (6.1885 ms, 30 steps), marked 76.205% 1797699270, prior 112-step unmarked 75.57% 1797690233
+Current item: Measure FP32 distributions directly through HTTP across all four profiles | Started 2026-12-19T17:40:37Z | Next: Verify host-sampled HTTP captures against adapter and full-span reference checks | B1 32768 decode DRAM utilization: 75.466% unmarked 1797700653 (6.1885 ms, 30 steps), marked 76.205% 1797699270, prior 112-step unmarked 75.57% 1797690233
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2356,3 +2356,11 @@ The two complete conversations share 259 tokens (197 prompt and 62 generated). A
 1797701601 (ef9c5cfbf6, .0697 h) 28 expert layers T4096, exact paired outputs. Context-specific paths experiment. Half controls 190.339/190.732 ms. Hops 190.060 saves .476±.743 ms (16/28 wins), rank_peer 189.135 saves 1.401±1.097 (22/28). Other routing schedules 215.055–227.953 ms, no wins over the control pair. Neither replaces the stronger simultaneous loads candidate. Reported .473484 s for the all-layer diagnostic uses the slow first schedule. Exclude from release TTFT.
 
 GDP B1 characterization (gdpgap17) budget 2.15 agent h. Early QK first replay remains chained behind DSA job 1895424 and retains both matched controls. The current 32-layer gap is approximately .53 ms after two-port gains, with 11.66 µs recurrence between W1 and W2 on the expert-adjacent layers.
+
+### Direct endpoint FP32 coverage and T128 packets, 17:40 UTC
+
+Check raw HTTP logit distributions before forcing each next ID. Forecast .15–.25 h client, tests and scorer, .04–.13 h per device job, actual .067 h host through initial checks. Independent host reconstruction from the frozen reference files passed 16 request shapes and all expected input IDs. 487+8 CPU tests passed. Invoke serving.release http-accuracy and score via serving.report_distributions, with the corresponding adapter job for independent bitwise comparison. This is the same diagnostic host sampler as the SWE replay. These runs do not supply throughput or ordinary sampled output.
+
+HTTP scoring handles prompt ingress exactly like each adapter run. Standard and million use cold prompts of 1/128/32768/33811 tokens and score the full 512/384/512/512 raw distributions, mask counts 482/354/482/512. Conversation and extended replay 129/32769/33812 including the first prediction from the last prompt row. When capacity permits, a final forced ID 2 is only returned after the last distribution and is never fed to the worker. At 245760 and 1048576, HTTP cannot return another token after processing the final input. Preserve those full 512-row checks on the adapter. HTTP reports 511 rows, 481 scored, ending at 245758 and 1048574 respectively. No skipped rows are imputed.
+
+1797701853 (d60241b360, .0589 h). Packet sizes on 28 T128 expert layers, paired exact outputs. Controls carry-low/low_repeat 28.605/28.616 ms. Packet-low-16 28.517, saving .093±.026 ms (26 wins). Packet-low-8 28.577. High 31.078–31.318 and joint 29.316–29.434. This bounds the potential T128 TTFT gain at ~.21% of C8. First schedule for the diagnostic 54.819 ms end-to-end, 4.46% FPU.

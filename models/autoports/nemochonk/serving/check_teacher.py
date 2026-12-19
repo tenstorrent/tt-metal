@@ -43,9 +43,17 @@ def main():
     p.add_argument("--load-log", type=Path, required=True)
     args = p.parse_args()
     service_pool(args).check_prefix(args.prefix_slots, args.chunk)
-    launch = [*flags(args), *feature_flags(args), "--prefix-slots", str(args.prefix_slots)]
+    counts, replies = capture_http(args, records(args.load_log))
+    if not counts["restored_prompt_tokens"] or counts["restored_prompt_tokens"] != sum(r["cached"] for r in replies):
+        raise AssertionError("Missing or inconsistent recurrent prefix reuse")
+
+
+def capture_http(args, cases):
+    launch = [*flags(args), *feature_flags(args)]
+    if args.prefix_slots:
+        launch += ["--prefix-slots", str(args.prefix_slots)]
     root, stats = Path.cwd(), Path("steps.jsonl")
-    turns, plan = zip(*records(args.load_log))
+    turns, plan = zip(*cases)
     dump(root / PLAN, plan)
     replies = []
     with server(launch, launcher="teacher_launch", ready_timeout=args.ready_timeout, stats=stats) as base:
@@ -67,8 +75,7 @@ def main():
         0,
     ):
         raise AssertionError("Host sampler did not see exactly one distribution per recorded token")
-    if not counts["restored_prompt_tokens"] or counts["restored_prompt_tokens"] != sum(r["cached"] for r in replies):
-        raise AssertionError("Missing or inconsistent recurrent prefix reuse")
+    return counts, replies
 
 
 if __name__ == "__main__":
