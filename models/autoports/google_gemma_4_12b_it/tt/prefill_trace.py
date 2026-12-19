@@ -172,7 +172,8 @@ class _Slot:
         self.rope = {}
         for full in (False, True):
             hd = cfg.fa_head_dim if full else cfg.sl_head_dim
-            self.rope[full] = tuple(_zeros(dev, (1, 1, P, hd), pre.qkv_dtype, TL) for _ in range(2))
+            cs_dtype = ttnn.float32 if pre.pf_qkv is not None else pre.qkv_dtype  # as Gemma4Prefill._rope
+            self.rope[full] = tuple(_zeros(dev, (1, 1, P, hd), cs_dtype, TL) for _ in range(2))
         self.parts = {full: tr.query_parts(full, P) for full in (False, True)}
         self.fill = [_zeros(dev, (1, P // TILE), ttnn.int32, RM) for _ in tr.groups]
         self.sdpa = [

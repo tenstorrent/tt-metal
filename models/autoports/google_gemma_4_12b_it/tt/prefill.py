@@ -654,7 +654,8 @@ class Gemma4Prefill:
         ttnn.deallocate(vh)
         self._t("qkv_norm")
         cos, sin = rope[full]
-        if cos.dtype != qn.dtype:  # fp32 tables of the fused epilogue (bfloat8_b cache falls back here)
+        cast_cs = cos.dtype != qn.dtype  # fp32 tables of the fused epilogue (bfloat8_b cache falls back here)
+        if cast_cs:
             cos, sin = ttnn.typecast(cos, qn.dtype), ttnn.typecast(sin, qn.dtype)
         qr = ttnn.experimental.rotary_embedding_hf(qn, cos, sin, memory_config=DRAM)
         ttnn.deallocate(qn)
@@ -664,6 +665,9 @@ class Gemma4Prefill:
             qr = q16
         kr = ttnn.experimental.rotary_embedding_hf(kn, cos, sin, memory_config=DRAM)
         ttnn.deallocate(kn)
+        if cast_cs:
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
         self._t("rope")
         k8 = self._to_cache_dtype(kr, kv_dtype)
         if k8 is not kr:
