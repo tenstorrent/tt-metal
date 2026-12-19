@@ -471,9 +471,10 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
 - Prefill long chunks: all-reduces ~20% of a 4096 chunk; the fused matmul + reduce-scatter gave nothing in the model
   and the all-gather matmul gathers only K, so a sequence-parallel layout needs a row-gathering all-gather matmul:
   ~6-10 h, expected up to -15%. GeGLU at 0.68 of its FPU floor (2.35 vs 1.59 ms per layer at 4096): ~3 h, uncertain.
-- Decode b16 (0.77-0.81 of floor): P2 at B=16 runs at 0.66 / 0.70 of its DRAM floor (sliding / global, 1.4 + 0.5
-  ms per step at 4K) and is not FPU-bound (LoFi -4%); a profile of its reader/writer timeline and a rewrite of the
-  read pattern: ~3-5 h, expected up to -1 ms. P4's reader stalls on a full ring during the exchange waits (a deeper
+- Decode b16 (0.77-0.81 of floor): P2 at B=16/4K runs at 0.66 / 0.70 of its DRAM floor (sliding / global, 1.4 + 0.5
+  ms per step) but at 0.90 for global layers at 32K: not FPU-bound (LoFi -4%), not helped by fewer readers (32
+  workers +45% at 4K); the ~35-60 µs per call over the floor at 4K is fixed per-call cost (split merges, launch). A
+  timeline profile and a shallower merge: ~3-5 h, expected up to -1 ms at 4K, little at 32K. P4's reader stalls on a full ring during the exchange waits (a deeper
   ring does not fit next to the server's L1; two links measured, no gain): an outside buffer ~3-4 h, up to -0.4 ms
   (b16 P4 is 9 µs per layer slower than b1 standalone). The stock KV update at B=16 (0.63 ms per step; the P2-fused
   write is slower there): ~2 h.
@@ -597,3 +598,4 @@ tt-inference-server test suite 560d03fc50f8.
 | long-session warm vs cold mismatch: diagnosis (`tests/test_session_kv.py`, `tests/test_decode_positions.py`) | 1.0 | 1.5 | not a defect: decode- vs prefill-written KV path noise of the size prefill-vs-prefill chunk shifts also give; recorded in Known limits |
 | P2 -> P4 weight preload at B=8/16 (`GEMMA4_PRE2_MAXB=16`; K 12 at 14 or 40 µs, K 6; `logs/pre2_*.log`) | 0.3 | 0.4 | dropped: b16/4K 21.12 -> 21.57-22.03 ms, b8/4K 18.28 -> 18.69-19.08, b16/32K 29.68 -> 30.01-30.47 (P2's workers must avoid P4's 24 cores, and at B >= 4 that costs P2 more than the preload saves) |
 | P2 at B=16/4K: bound and sweeps (`tests/test_attn.py`, `logs/at16.log`, `logs/p2sweep.log`, `logs/p2lofi.log`) | 0.4 | 0.5 | bound only: sliding 104.8 µs (DRAM floor 69.6), global 197.9 (139); reads per barrier 2-16, splits 2/8, chunk 8, K and V on one RISC: 103.6-184 µs, none better than 1%; LoFi (accuracy off) 100.9 / 189.0: the FPU is not the bound, the remaining ~35 / 59 µs is in data movement and synchronization; a profile-driven rewrite is left (Not done) |
+| P2 with fewer readers at B=16 (32 instead of 64 workers; the platform probe's best DRAM rate came from ~24-33 readers; `logs/p2nw*.log`) | 0.3 | 0.3 | dropped: global B=16 4K 199.6 -> 288.5 µs, 32K 1237.8 -> 1276.4 µs. At 32K global P2 already reads at 0.90 of its DRAM floor (1114 µs for 570 MB); at 4K the ~60 µs over the floor is a fixed cost per call (merge rounds, launch), not the read rate |
