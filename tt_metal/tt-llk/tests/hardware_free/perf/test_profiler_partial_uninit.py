@@ -30,13 +30,22 @@ def _zone(thread, marker, marker_id, start, end):
 
 
 @pytest.mark.parametrize("uninit_thread", ["unpack", "pack"])
-def test_l1_to_l1_uninit_on_one_thread_with_loader_schema(uninit_thread):
+@pytest.mark.parametrize("sfpu", [False, True], ids=["three_trisc", "four_trisc"])
+def test_l1_to_l1_uninit_on_one_thread_with_loader_schema(
+    uninit_thread, sfpu, monkeypatch
+):
     # The threads with no UNINIT zone are empty categories, not threads with zero zones.
     rows = (
         _zone("unpack", "TILE_LOOP", 1, 100, 105)
         + _zone("pack", "TILE_LOOP", 1, 155, 160)
         + _zone(uninit_thread, "UNINIT", 2, 170, 200)
     )
+    if sfpu:
+        monkeypatch.setattr(
+            "helpers.profiler.TestConfig.KERNEL_COMPONENTS",
+            ["unpack", "math", "pack", "sfpu"],
+        )
+        rows += _zone("sfpu", "TILE_LOOP", 1, 110, 150)
     frame = Profiler._dataframe(rows)
     assert isinstance(frame["thread"].dtype, pd.CategoricalDtype)
 
