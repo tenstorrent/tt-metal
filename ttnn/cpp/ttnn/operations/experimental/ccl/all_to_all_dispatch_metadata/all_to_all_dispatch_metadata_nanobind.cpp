@@ -11,6 +11,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/vector.h>
 
 #include "ttnn-nanobind/bind_function.hpp"
 #include "all_to_all_dispatch_metadata.hpp"
@@ -157,6 +158,61 @@ void bind_all_to_all_dispatch_metadata(nb::module_& mod) {
             nb::arg("worker_core_range_set") = nb::none(),
             nb::arg("mux_core_range_set") = nb::none(),
             nb::arg("cross_device_semaphore") = nb::none()});
+
+    mod.def(
+        "all_to_all_dispatch_metadata_descriptor",
+        [](const ttnn::Tensor& input_tensor,
+           const ttnn::Tensor& expert_indices_tensor,
+           const ttnn::Tensor& expert_scores_tensor,
+           const ttnn::Tensor& expert_mapping_tensor,
+           const std::optional<std::vector<uint32_t>>& shared_expert_ids,
+           const std::optional<uint32_t> cluster_axis,
+           const std::array<ttnn::Tensor, 3>& output_tensors,
+           const std::optional<uint32_t> num_links,
+           const std::optional<std::array<uint32_t, 2>>& drain_sync_tilizer_core,
+           WorkerMode worker_mode,
+           DispatchAlgorithm dispatch_algorithm,
+           const std::optional<CoreRangeSet>& worker_core_range_set,
+           const std::optional<CoreRangeSet>& mux_core_range_set,
+           const GlobalSemaphore& cross_device_semaphore) {
+            std::optional<CoreCoord> drain_core = std::nullopt;
+            if (drain_sync_tilizer_core.has_value()) {
+                drain_core = CoreCoord(drain_sync_tilizer_core->at(0), drain_sync_tilizer_core->at(1));
+            }
+            return ttnn::experimental::all_to_all_dispatch_metadata_descriptor(
+                input_tensor,
+                expert_indices_tensor,
+                expert_scores_tensor,
+                expert_mapping_tensor,
+                shared_expert_ids,
+                cluster_axis,
+                output_tensors,
+                num_links,
+                drain_core,
+                worker_mode,
+                dispatch_algorithm,
+                worker_core_range_set,
+                mux_core_range_set,
+                cross_device_semaphore);
+        },
+        nb::arg("input_tensor").noconvert(),
+        nb::arg("expert_indices_tensor").noconvert(),
+        nb::arg("expert_scores_tensor").noconvert(),
+        nb::arg("expert_mapping_tensor").noconvert(),
+        nb::kw_only(),
+        nb::arg("shared_expert_ids") = nb::none(),
+        nb::arg("cluster_axis") = nb::none(),
+        nb::arg("output_tensors"),
+        nb::arg("num_links") = nb::none(),
+        nb::arg("drain_sync_tilizer_core") = nb::none(),
+        nb::arg("worker_mode") = WorkerMode::DIRECT,
+        nb::arg("dispatch_algorithm") = DispatchAlgorithm::SPARSE_MCAST_SHORTEST_PATH,
+        nb::arg("worker_core_range_set") = nb::none(),
+        nb::arg("mux_core_range_set") = nb::none(),
+        nb::arg("cross_device_semaphore"),
+        "The persistent-mode program of all_to_all_dispatch_metadata as a ttnn.MeshProgramDescriptor (one "
+        "ProgramDescriptor "
+        "per mesh coordinate), not run: for merging the dispatch into another program (ttnn.generic_op runs it).");
 }
 
 }  // namespace ttnn::operations::experimental::ccl

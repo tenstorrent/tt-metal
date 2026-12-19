@@ -401,7 +401,7 @@ class DSV41Gate(TTMoEGate):
     def fused2_s(self):
         return ROUTER_S
 
-    def fused2_program(self, tt_x: ttnn.Tensor, cores, signal=None, outs=None, rpf=None):
+    def fused2_program(self, tt_x: ttnn.Tensor, cores, signal=None, outs=None, rpf=None, done=None):
         """The program ``_forward_fused2`` runs at T <= 16, on ``cores`` (12 * ROUTER_S logical cores), not run: (ProgramDescriptor,
         io tensors, (weights, ids)); None where the forward would not use it (tt/router_shared.py)."""
         from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_program, router_rbank, router_wbfp8
@@ -425,6 +425,7 @@ class DSV41Gate(TTMoEGate):
             outs=outs,
             rbank=rb,
             rpf=rpf,
+            done=done,
         )
 
     def _forward_exact(self, tt_x: ttnn.Tensor):

@@ -154,12 +154,15 @@ def router_program(
     chain=None,
     rbank=False,
     rpf=None,
+    done=None,
 ):
     """router_fused's program without running it -> (ProgramDescriptor, io tensors, outputs).  ``cores``: 12 * S logical cores, core
     (n, s) = cores[n * S + s], instead of the gx-wide rectangle at ``base`` (to share a program with kernels on other cores).
     ``signal`` = (NOC coords of cores, semaphore id): every reader increments that semaphore on each of those cores once its weight
     reads have landed.  ``outs`` = (weights, ids) of an earlier build of the same call (no new outputs).  ``chain``: chained split-K
     (None: DSV41_ROUTER_CHAIN).  ``rbank``: ``wk`` is relayout_weight_bank(w, S) (bank-local B-tile packets, every block in flight).
+    ``done`` = (NOC coords of cores, semaphore id): every row owner increments that semaphore on each of those cores once its row of
+    the outputs is written (DSV41_FZTAIL_DSPO: the MoE dispatch merged into the same program waits for the T increments).
     """
     _, _, T, K = (int(v) for v in x.shape)
     gx = gx or GX
@@ -294,9 +297,22 @@ def router_program(
             rank.buffer_address(),
             score.buffer_address(),
         ]
-        + (table if table is not None else px + py),
+        + (table if table is not None else px + py)
+        + ([v for p in done[0] for v in (p.x, p.y)] if done else []),
     )
-    writer.defines = ([("CORE_TABLE", "1")] if table is not None else []) + ([("CHAIN", "1")] if chain else [])
+    writer.defines = (
+        ([("CORE_TABLE", "1")] if table is not None else [])
+        + ([("CHAIN", "1")] if chain else [])
+        + (
+            [
+                ("DSPO_SIG_N", str(len(done[0]))),
+                ("DSPO_SEM", str(done[1])),
+                ("DSPO_BASE", str(5 + len(table if table is not None else px + py))),
+            ]
+            if done
+            else []
+        )
+    )
     cc = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
     )
@@ -343,6 +359,8 @@ def router_program(
         swap,
         tuple((p.x, p.y) for p in signal[0]) if signal else (),
         signal[1] if signal else -1,
+        tuple((p.x, p.y) for p in done[0]) if done else (),
+        done[1] if done else -1,
         tuple(px),
         tuple(py),
         tuple(table or ()),

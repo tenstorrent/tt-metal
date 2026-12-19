@@ -458,7 +458,14 @@ class DSV41Layer:
                 if hcm is None and forced_routing is None and os.environ.get("DSV41_ROUTER_SHARED", "0") == "1":
                     from models.demos.blackhole.deepseek_v41_flash.tt import router_shared as _RS
 
-                    rs = _RS.run(getattr(self.moe, "gate", None), self.skin_sh, h, int(h.shape[2]))
+                    rs = _RS.run(
+                        getattr(self.moe, "gate", None),
+                        self.skin_sh,
+                        h,
+                        int(h.shape[2]),
+                        # DSV41_FZTAIL_DSPO: the MoE dispatch joins the router + shared-expert program
+                        dspo=(self.moe.decode, h_tok) if _RS.dspo_enabled() and hasattr(self.moe, "decode") else None,
+                    )
                 if rs is not None:
                     part, forced_routing = rs
                 else:

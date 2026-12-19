@@ -16,6 +16,7 @@
 #include <tt-metalium/program.hpp>
 #include <tt-metalium/sub_device.hpp>
 #include <tt-metalium/workload_descriptor.hpp>
+#include <tt-metalium/experimental/mesh_program_descriptor.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <vector>
 #include "ttnn/operations/experimental/ccl/all_to_all_dispatch_metadata/all_to_all_dispatch_metadata.hpp"
@@ -117,6 +118,12 @@ struct AllToAllDispatchMetadataDeviceOperation {
     // Create the output tensors based on the operation attributes and tensor args
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
 };
+// Persistent-mode mesh program of the op as descriptors, one per mesh coordinate
+// (all_to_all_dispatch_metadata_descriptor).
+tt::tt_metal::experimental::MeshProgramDescriptor all_to_all_dispatch_metadata_mesh_descriptor(
+    const AllToAllDispatchMetadataDeviceOperation::operation_attributes_t& operation_attributes,
+    const AllToAllDispatchMetadataDeviceOperation::tensor_args_t& tensor_args);
+
 }  // namespace ttnn::operations::experimental::ccl
 
 namespace ttnn::prim {

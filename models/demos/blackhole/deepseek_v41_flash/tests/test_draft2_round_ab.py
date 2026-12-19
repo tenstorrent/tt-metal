@@ -259,13 +259,19 @@ class _Routes:
         self.n_rows = ids0.shape[1]
         self.mapper = ttnn.ShardTensor2dMesh(md, dims=(0, None), mesh_shape=(rows, cols))
         self.t_i, self.held = {}, []
+        # FZT_ROUTES_L1=1 (harness start, all arms): the forced ids / scores sit in the layouts the MoE dispatch reads (ids L1
+        # interleaved, scores height-sharded L1) and every MoE block is told about them, so DSV41_FZTAIL_DSPO's dispatch (merged into the
+        # router + shared-expert program) reads the forced routes like the stock dispatch op does
+        l1 = os.environ.get("FZT_ROUTES_L1", "0") == "1"
+        if l1:
+            from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import scores_shard_config
         for lid, layer, _ in dec.layers:
             t_i = ttnn.from_torch(
                 self._rows(ids0[lid]),
                 device=md,
                 dtype=ttnn.uint16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=ttnn.L1_MEMORY_CONFIG if l1 else ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=self.mapper,
             )
             # the scores of test_fusedec_round_prof._inject_routes / test_moebal_round_ab (seeded per layer)
@@ -276,12 +282,14 @@ class _Routes:
                 device=md,
                 dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=scores_shard_config(self.n_rows, 6) if l1 else ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=self.mapper,
             )
             self.t_i[lid] = t_i
             self.held.append((t_i, t_s))
             moe = layer.moe
+            if l1 and hasattr(moe, "decode"):
+                moe.decode.dspo_route = (t_s, t_i)
             orig = moe.forward
 
             def fwd(h, h_tok, forced_routing=None, fold=None, ft_defer=False, _o=orig, _m=moe, _s=t_s, _i=t_i):
