@@ -148,12 +148,32 @@ kchunk vs whole: rel 1.7e-2, PCC 0.999883. Peak per chip over the start / ms per
 | 131072 | 0.401 GiB / 242.7 | 0.167 GiB / 318.5 |
 | 1048576 | 2.250 GiB / 5225 | 0.168 GiB / 2511 |
 
-- OPEN DEFECT (>128K path): y gain 0.994 vs the fp8 golden where the whole path gives 1.0006 (bound 1e-3); a
-  systematic 0.6 % shrink, not rounding. Diagnostic in progress (Kc = Lb single chunk vs chunks: selection vs combine).
+- Gain 0.994 vs the fp8 golden where the whole path gives 1.0006 (bound 1e-3): diagnosed (below), not a combine
+  defect. The one-call SDPA over a long sparse mask overshoots, and chunking removes most of the overshoot.
 - SEL32 has no key-chunked path: past 128K keys the chunked path keeps the bf16 selection (known limit, 601c076fbdf).
 - stkc_diag1 (511615fe9e5, 24576+8192, Lb 32K): selections of every chunking identical to the whole path (0 elements);
   one chunk (Kc 32768) vs whole gain 0.99981 (rel 9.9e-3), 2 chunks 0.99540, 4 chunks 0.99327: the online combine's
   LSE weights, not the selection. test_sdpa_stats (sdpa_stats1) checks the stats convention.
+- sdpa_stats2 (06c80e135a1, one chip, synthetic q / K / V, fp32 torch attention on the same mask as the reference):
+  the stats are right (M max |err| <= 3.5e-2 unscaled, L rel <= 9.5e-3; a row with no kept key in a chunk returns
+  M = -1.6e31, L = 8192, so its weight is exactly 0). The bias is in the one-call SDPA output, and it grows with the
+  number of masked keys per call:
+
+  | mask (kept / keys) | one call gain / rel | host fp32 combine of the chunk outputs: gain / rel | combine / one call |
+  |---|---|---|---|
+  | half, 516 / 1024, 2 chunks | 1.00082 / 3.9e-3 | 1.00040 / 3.2e-3 | 0.9996 |
+  | top-k-like, 2048 / 16384, 2 chunks | 1.00765 / 1.27e-2 | 1.00401 / 8.6e-3 | 0.9964 |
+  | top-k-like, 2048 / 32768, 4 chunks | 1.00952 / 1.69e-2 | 1.00286 / 8.1e-3 | 0.9934 |
+  | clustered, 1992 / 32768, 4 chunks | 1.00170 / 5.3e-3 | 1.00099 / 4.2e-3 | 0.9993 |
+
+  The model's ratios (stkc_diag1: 2 chunks 0.99540, 4 chunks 0.99327 vs whole) match the top-k-like rows (0.9964,
+  0.9934). The combine is closer to fp32 attention than the one call, by about 2x in rel. In stkc_t2 the chunked
+  rel err vs the fp8 golden is also lower (1.136e-1 vs 1.150e-1; 1.140e-1 vs 1.154e-1). The whole path's 1.0006 is
+  consistent with two errors cancelling (an SDPA overshoot of about +0.8 % and a selection-noise shortfall in the
+  projection; not measured directly in the model). The open item is now the whole-key path (default at or below 128K keys): one-call SDPA on top-2048
+  masks over 16K-32K keys has gain +0.8-1.0 % vs fp32 attention. It is not fixed. Its model-level cost is already in
+  every KL measured on the default path. Not yet checked: whether the overshoot comes from SDPA's flash k-chunk count
+  or from its bf16 exp / sum.
 
 ## L1_SMALL and variable-shape CCLs (rc_served4 defect)
 ttnn's all_gather factories create 2 global semaphores per program build (16 B per bank each, L1_SMALL) and park them
@@ -161,6 +181,14 @@ on the cached WorkloadDescriptor: each distinct all_gather shape holds L1_SMALL 
 bank). stable._gather all-gathered [1, Lb / B, SUB, *]: one program per key bucket and cache kind; rc_served4
 (fad8742fa3f) ran out at a 83766-token SWE prompt. Fix: NEMOCHONK_MQA_GATHER_PIECES (582544b3250): pieces of 8192
 keys plus binary remainders (<= 5 sizes per kind for every key bucket to 1M), concatenated. test_l1small (l1small1).
+- l1s_bound1 (13ad466bbb1, tests/l1s_bound.py: served generator B16, 8208 blocks, L1_SMALL per bank per phase, growth
+  attributed per (op, shape, dtype) in slow-dispatch mode): FAIL, 20224 of 24576 B after the served prefill warm-up
+  (limit 16384), largest free 4352. Build, caches and decode traces add 0. MQA key buckets to 1M add 0 (pieces), and
+  a repeat sweep adds 0, so the total is fixed after warm-up. Breakdown: all_gather 9600 B (75 shapes), reduce_scatter
+  7424 B (29), all_reduce 3200 B (5). The per-T-bucket CCLs outside MQA dominate: reduce_scatter [T,3072] bf16 and
+  [T,768] fp32 (256 B each), all_gather [T,768] bf16, [T,192] bf16 / fp32 and [T,128] fp32 (128 B each), for 14-17 T
+  buckets from 128 to 8192. MQA's own gathers (pieces) are 12 shapes, 1536 B. To bucket next: run those CCLs on
+  fixed-row pieces, as the MQA gather does.
 
 ## Accuracy found on the way (vs the fp32 golden)
 - Dense prefill y gain 0.978-0.989 on every case (p0b_card3), both paths. mqa_fid (card, fresh 1100): PROJ / SDPA
