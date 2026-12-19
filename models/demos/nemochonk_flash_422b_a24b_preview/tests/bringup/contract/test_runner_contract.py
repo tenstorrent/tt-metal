@@ -414,7 +414,7 @@ def check_table(table, adapter, tables, fails: list) -> dict:
             if got != want:
                 fails.append(
                     f"table config {c} ({k}): (chunk_n_tokens, chunk_size_bytes, max_sequence_length) "
-                    f"{got}, want {want} ({G.kv_dtype} [32, {G.width[name]}] records)"
+                    f"{got}, want {want} ({G.dtypes[name]} [32, {G.width[name]}] records)"
                 )
         step, extent = int(cfg.chunk_n_tokens), int(cfg.max_sequence_length)
         positions = range(0, G.max_seq if not snap else extent, C.RECORD if not snap else max(step, 1))
@@ -499,7 +499,7 @@ def check_kv(reader, kdc, kinds, g, slot: int, n: int, work: Path, case: str, fa
             continue
         dumps[c] = dump
         for layer in G.dsa:
-            dev = kdc.reassemble(dump, layer, 0, n, dtype=G.dump_dtype, width=G.width[name], storage="tile")
+            dev = kdc.reassemble(dump, layer, 0, n, dtype=G.dump_dtypes[name], width=G.width[name], storage="tile")
             gold = seq_major(g.state(layer)[name])[:n].numpy()
             p = kdc.pcc(dev, gold)
             p = 0.0 if p != p else p
@@ -515,7 +515,7 @@ def check_kv(reader, kdc, kinds, g, slot: int, n: int, work: Path, case: str, fa
                 fails.append(f"{case}: layer {layer} {name} (config {c}) pcc {p:.5f} < {G.kv_thr}")
             if n % C.RECORD:
                 pos = R.align_down(n, C.RECORD)
-                pad = kdc.decode_chunk(dump[(layer, pos)], dtype=G.dump_dtype, width=G.width[name], storage="tile")[
+                pad = kdc.decode_chunk(dump[(layer, pos)], dtype=G.dump_dtypes[name], width=G.width[name], storage="tile")[
                     n % C.RECORD :
                 ]
                 if np.any(pad != 0):
@@ -684,7 +684,7 @@ def test_runner_contract(mesh_device):
                         layers=G.dsa,
                         start=0,
                         end=same_upto,
-                        dtype=G.dump_dtype,
+                        dtype=G.dump_dtypes[name],
                         width=G.width[name],
                         storage="tile",
                     )

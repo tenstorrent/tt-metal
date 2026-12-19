@@ -65,7 +65,7 @@ def test_kv_cache_layout(mesh_device):
     fails = []
 
     fmts = state.formats()
-    want = {n: C.ttnn_dtype(C.answer(s, "kv_dtype")) for n in C.KV_NAMES}
+    want = {n: C.ttnn_dtype(C.answer_or(s, f"{n}_dtype", C.answer(s, "kv_dtype"))) for n in C.KV_NAMES}
     want["gdp_state"] = C.ttnn_dtype(C.answer(s, "gdp_state_dtype"))
     want["conv_state"] = C.ttnn_dtype(C.answer(s, "conv_state_dtype"))
     for name, dt in want.items():

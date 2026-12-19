@@ -47,6 +47,15 @@ def answer(s, key: str):
     return serving.default_answers(s)[key]["value"] if v is None else v
 
 
+def answer_or(s, key: str, fallback):
+    """answer(s, key), or the fallback when the contract has no such question."""
+    try:
+        v = answer(s, key)
+    except KeyError:
+        return fallback
+    return fallback if v in (None, "") else v
+
+
 def flag(s, key: str) -> bool:
     return str(answer(s, key)).strip().lower() in ("1", "true", "yes", "on")
 
@@ -82,8 +91,11 @@ class Geometry:
         self.gdp_heads = int(cfg["linear_num_value_heads"])
         self.kv_dtype = dtype_name(answer(s, "kv_dtype"))
         self.dump_dtype = DUMP_DTYPES.get(self.kv_dtype)
+        # per-tensor dtype: a <name>_dtype answer (index_key_dtype: bf16 next to bfp8 key / value) wins over kv_dtype
+        self.dtypes = {n: dtype_name(answer_or(s, f"{n}_dtype", answer(s, "kv_dtype"))) for n in self.width}
+        self.dump_dtypes = {n: DUMP_DTYPES.get(d) for n, d in self.dtypes.items()}
         self.record_bytes = {
-            n: w // 32 * TILE_BYTES.get(self.dump_dtype or "bfp8", 1088) for n, w in self.width.items()
+            n: w // 32 * TILE_BYTES.get(self.dump_dtypes[n] or "bfp8", 1088) for n, w in self.width.items()
         }
         self.rows = self.max_seq // self.sp  # KV rows per chip per slot and layer
         self.kv_thr = max(float(s.get("serving.min_kv_pcc")), s.threshold("state", 0.97))
