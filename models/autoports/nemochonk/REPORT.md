@@ -1,4 +1,4 @@
-Current item: Verify HTTP token identity and measure stalls between streamed events | Started 2026-12-19T09:09:25Z | Next: Locate remaining throughput loss under concurrent prompt admission | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Combine verified HTTP admission with faster full-prompt expert transfers | Started 2026-12-19T09:12:04Z | Next: Check mid-size expert routing and TP accuracy | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2162,3 +2162,9 @@ At T4096 the front_peer schedule moved completion toward the last expert group. 
 #### 09:09 UTC • Exact HTTP comparison
 
 985bc4800b0 passed 375+8 CPU checks. Add a release HTTP validation switch and serving.compare_sweeps to verify every token, seed, text and usage record against the matching control, and report timing including the median worst client gap and maximum gap. Estimated .06 h analysis tooling, .034 h to implementation. Exercises 93 clients and 11904 output tokens per server. For B1 T128 the first-event latency on 1797670917 was 63.05 ms, 49.31 ms inside adapter prefill and 13.75 ms elsewhere. The ID option echoes prompt IDs on event one. Exclude these diagnostic sweeps from release TTFT.
+
+#### 09:12 UTC • Combined fixed-precision candidate
+
+44d0ffa1535 passed 377+8 host checks. Paired controls 1797671216 and 1797670917, .083 h each. On both --verify-ids runs, eight sweep points, 93 clients, all 11904 IDs, text and usage identical. The fixed control timed 16-user T128/4096/32768 at 51.609/29.933/32.829 tokens/s/user. Cohorts and finish bursts measured 51.580/35.482/77.496. TTFT .2925/5.3175/38.1957 vs .2852/4.8768/37.7461 and wall times 2.758/12.152/73.312 vs 2.752/11.385/72.503 s. Median of worst per-client gaps 32.6/457.7/496.4 vs 26.3/453.7/453.4 ms, max 50.7/460.0/500.0 vs 56.9/456.0/462.3 ms. Host 0/381, 0/367, 0/2032 vs 0/381, 0/282, 0/2032. The 4K gain comes from larger decode groups. At 32K the number of steps stays constant and scheduling moves most prompt work outside active generation. Runtime variation accounts for part of the total difference.
+
+Stack the fixed-precision candidate from 08:39 with front_peer (+10.7 ms per 4096 rows projected vs front_mix16), --cohort-decode and --cold-finish. Expect T128 prompt −2.7 ms vs control, T4096 −26 ms, T32768 −.20 s. B1 decode aim ~6.25 ms (32K), B16 ~19.4 ms, cohort-assisted T4096 ~37 tokens/s/user. At 32K the waiting-cold limit should shift the remaining two prompt chunks outside of streaming, for ~156/user, leaving total throughput near 30/s. Run layer checks followed by independent HTTP IDs and full throughput accounting. Planning and dry run .024 h, board estimate .15 h.
