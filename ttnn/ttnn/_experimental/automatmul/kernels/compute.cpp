@@ -220,6 +220,10 @@ inline void body() {
         }
         tile_regs_acquire();
         for (uint32_t b = 0; b < NB; ++b) {
+#ifdef AMM_NO_BLKZONE  // (GCB6 profiling hook PIPE_NOBLKZ: no per-block zones, the kernels' spans comparable)
+            cb_wait_front(cb_in1, W_RES ? (b + 1) * wblk : wslot);
+            cb_wait_front(cb_in0, A_RES ? (b + 1) * ablk : ablk);
+#else
             {
                 DeviceZoneScopedN("C_W1");
                 cb_wait_front(cb_in1, W_RES ? (b + 1) * wblk : wslot);
@@ -228,6 +232,7 @@ inline void body() {
                 DeviceZoneScopedN("C_W0");
                 cb_wait_front(cb_in0, A_RES ? (b + 1) * ablk : ablk);
             }
+#endif
             const uint32_t i0 = A_RES ? b * ablk : 0;
             const uint32_t i1 = W_RES ? b * wblk : 0;
             const uint32_t nk = nk_of(b);

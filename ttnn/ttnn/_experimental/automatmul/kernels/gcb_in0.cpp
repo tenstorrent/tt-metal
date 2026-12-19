@@ -21,6 +21,9 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
+#ifdef AMM_IN0_GMC
+#include "api/semaphore.h"
+#endif
 
 #ifndef IN0_WIN
 #define IN0_WIN 8  // blocks in flight (transaction ids 1 .. IN0_WIN)
@@ -42,8 +45,73 @@ void kernel_main() {
     for (uint32_t k = 0; k < R; ++k) {
         landed[k] = false;
     }
+#ifdef AMM_IN0_GMC
+    // GCB6 GMC (DESIGN.md 2.88; K order, the ring one rectangle, AMM_IN0_COMMON): one ring core (the sender, common arg
+    // 2R + 4: the rectangle's corner this kernel's NoC leaves from) reads shard k from owner k in K order (WIN in
+    // flight) and multicasts each landed shard to the ring's rectangle (common args 2R .. 2R + 3, the sender's corner
+    // first; R - 1 destinations, itself excluded; non-linked, path-reserving), lets it leave L1, then multicasts the
+    // landed count k + 1 into semaphore 0 of the others (a 4 B multicast write behind the data on the same NoC / VC /
+    // tree). The others read nothing and push the K-order prefix as their count rises: every owner's L1 serves one copy
+    // of its shard instead of R - 1, and shard 0 lands everywhere one read and one multicast after the start. The count
+    // is a program semaphore (0 at every launch, before the go; the next go waits for every core of this one).
+    static_assert(R >= 2, "gcb_in0: GMC needs a destination other than the sender (K7)");
+    {
+        const uint32_t snd = get_common_vararg(2 * R + 4);
+        const uint32_t cnt_addr = get_semaphore(0);
+        volatile tt_l1_ptr uint32_t* cnt_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_addr);
+        if (ring != snd) {
+            uint32_t pushed = 0;
+            while (pushed < R) {
+                invalidate_l1_cache();
+                uint32_t v = *cnt_p;
+                v = v > R ? R : v;
+                if (v > pushed) {
+                    cb_push_back(cb_in0, (v - pushed) * shard_tiles);
+                    pushed = v;
+                }
+            }
+            return;
+        }
+        const uint32_t mx0 = get_common_vararg(2 * R), my0 = get_common_vararg(2 * R + 1);
+        const uint32_t mx1 = get_common_vararg(2 * R + 2), my1 = get_common_vararg(2 * R + 3);
+        const uint64_t mc_cnt = get_noc_multicast_addr(mx0, my0, mx1, my1, cnt_addr);
+        auto rd = [&](uint32_t k) {
+            noc_async_read_set_trid((k % WIN) + 1);
+            noc_async_read(get_noc_addr(get_common_vararg(2 * k), get_common_vararg(2 * k + 1), a_addr),
+                           base + k * shard_bytes, shard_bytes);
+        };
+#ifdef AMM_IN0_MCPLANT  // race plant (PIPE_MCPLANT=1): every count up before any shard is read (the check must fail)
+        *cnt_p = R;
+        noc_semaphore_set_multicast(cnt_addr, mc_cnt, R - 1);
+        noc_async_writes_flushed();
+        riscv_wait(AMM_IN0_MCPLANT);
+#endif
+        for (uint32_t k = 0; k < WIN; ++k) {
+            rd(k);
+        }
+        for (uint32_t k = 0; k < R; ++k) {
+            noc_async_read_barrier_with_trid((k % WIN) + 1);
+            if (k + WIN < R) {
+                rd(k + WIN);
+            }
+            const uint32_t src = base + k * shard_bytes;
+            noc_async_write_multicast(src, get_noc_multicast_addr(mx0, my0, mx1, my1, src), shard_bytes, R - 1, false);
+            noc_async_writes_flushed();  // the shard (and the previous count) leave L1 before the count word changes
+            *cnt_p = k + 1;
+            noc_semaphore_set_multicast(cnt_addr, mc_cnt, R - 1);
+            cb_push_back(cb_in0, shard_tiles);
+        }
+        noc_async_read_set_trid(0);
+        noc_async_write_barrier();
+        return;
+    }
+#endif
     auto issue = [&](uint32_t j) {
+#if defined(AMM_IN0_KORD) && !defined(AMM_IN0_ROT)
+        const uint32_t k = j;  // (GCB6 A/B hook PIPE_GKORD: every core reads shard 0 first, K order)
+#else
         const uint32_t k = (ring + j) % R;
+#endif
 #ifdef AMM_IN0_COMMON  // GCB5 (pipe programs, Metal 2.0): the ring's NoC x / y are common runtime args
         const uint32_t x = get_common_vararg(2 * k), y = get_common_vararg(2 * k + 1);
 #else
@@ -69,7 +137,11 @@ void kernel_main() {
         cb_push_back(cb_in0, shard_tiles);
         continue;
 #endif
+#if defined(AMM_IN0_KORD)
+        landed[j] = true;
+#else
         landed[(ring + j) % R] = true;
+#endif
         if (j + WIN < R) {
             issue(j + WIN);
         }

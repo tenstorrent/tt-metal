@@ -36,6 +36,7 @@
 // (AMM_2D_SCHED) remain as offline tools: debug hook 2D_SIM=1 and a compile-time flag of the check harness.
 
 #include "cost2d.hpp"
+#include "dram_door.hpp"  // NAT20: GDDR1's door locality (rm_door_seg_cycles)
 #include "../amm_debug.hpp"
 #include "../automatmul_program_config.hpp"  // NWT-3: BL1_*
 
@@ -1629,12 +1630,12 @@ double rm_untilize_cycles(int64_t W, int64_t rows, bool fast, bool mm) {
 }
 double rm_row_issue_cycles(int64_t runs) { return 8.0 * C::C_WPG + 32.0 * double(runs) * C::C_ISS1_REQ; }
 double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f) {
-    (void)req_bytes, (void)regions, (void)write, (void)f;
-    return 0.0;  // GDDR1's term (DESIGN 2.82 "Price"): not landed; RM_DOORLOC=0 keeps this when it is
+    // GDDR1 (DESIGN.md 2.85): a tile row's writes at one bank are its 4 datum rows (d, d + 8, d + 16, d + 24: each its
+    // own 8 KB DRAM row at ROWB >= 8 KB) per writing region in flight
+    return noc::gddr::rows_locality_cycles(uint32_t(req_bytes), int(4 * std::max<int64_t>(1, regions)), write, f);
 }
 double rm_door_seg_cycles(double seg_bytes, int64_t regions, double f) {
-    const bool loc = debug::get_or("RM_DOORLOC", "1") != "0";
-    return noc::wr_door_cyc(seg_bytes) + (loc ? door_loc_cyc(seg_bytes, regions, true, f) : 0.0);
+    return noc::wr_door_cyc(seg_bytes) + door_loc_cyc(seg_bytes, regions, true, f);
 }
 double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f, bool perm) {
     if (perm) {

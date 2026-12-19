@@ -213,9 +213,9 @@ double rm_untilize_cycles(int64_t W, int64_t rows, bool fast, bool mm);
 double rm_row_issue_cycles(int64_t runs);
 // One DRAM door's time per row-segment write of seg_bytes (posted, one packet): the door's write ingest as every
 // output's (noc::wr_door_cyc: the held N14 form, or the WRDOOR probe's per packet + per flit with debug hook WRDOOR=1)
-// plus GDDR1's row-locality wait (door_loc_cyc: the reopened-bank wait by the DRAM rows the in-flight writes span,
-// DESIGN 2.85; regions: 2D one per block row, BANDS / 1D 1, ROWS one per core). door_loc_cyc returns 0 until GDDR1's
-// term is on the head (it prices 0.2-1 cycles per 768 B write at the 2D cells' 10-32 rows; debug hook RM_DOORLOC=0).
+// plus GDDR1's row-locality wait (door_loc_cyc: noc::gddr::rows_locality_cycles, the reopened-bank wait by the DRAM
+// rows the in-flight writes span, DESIGN 2.85; regions: 2D one per block row, BANDS / 1D 1, ROWS one per core; 0.2-1
+// cycles per 768 B write at the 2D cells' 10-32 rows)
 double rm_door_seg_cycles(double seg_bytes, int64_t regions, double f);
 double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f);
 // The busiest door's time for rows datum rows of an output Nt tiles wide written as row segments by column blocks of
