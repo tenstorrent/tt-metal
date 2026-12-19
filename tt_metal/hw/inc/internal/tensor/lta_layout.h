@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "api/access_validity.h"
 #include "internal/tensor/const.h"
 #include "internal/tensor/page_coord.h"
 
@@ -122,19 +123,14 @@ constexpr bool is_local_page_valid(const LtaLayout& layout, uint32_t local_page)
         global_coord);
 }
 
-// Returns whether every page of a node's L1 region with layout `layout` and pages of `page_size` bytes that the
-// `num_bytes` bytes at `byte_offset` touch holds tensor data. An empty range touches no page.
-constexpr bool are_local_bytes_valid(
-    const LtaLayout& layout, uint32_t page_size, uint32_t byte_offset, uint32_t num_bytes) {
-    if (num_bytes == 0) {
-        return true;
-    }
-    // The range's last byte must be addressable.
-    if (num_bytes - 1 > 0xFFFFFFFFu - byte_offset) {
-        return false;
-    }
-    const uint32_t first_page = byte_offset / page_size;
-    const uint32_t last_page = (byte_offset + (num_bytes - 1)) / page_size;
+namespace detail {
+
+// Returns whether every page of a node's L1 region with layout `layout` and pages of `page_size` bytes, from the page
+// that holds byte `first_byte` to the page that holds byte `last_byte`, holds tensor data.
+constexpr bool are_local_byte_pages_valid(
+    const LtaLayout& layout, uint32_t page_size, uint32_t first_byte, uint32_t last_byte) {
+    const uint32_t first_page = first_byte / page_size;
+    const uint32_t last_page = last_byte / page_size;
     if (last_page >= layout.num_valid_pages) {
         return false;
     }
@@ -147,6 +143,42 @@ constexpr bool are_local_bytes_valid(
         }
     }
     return true;
+}
+
+}  // namespace detail
+
+// Returns whether every page of a node's L1 region with layout `layout` and pages of `page_size` bytes that the
+// `num_bytes` bytes at `byte_offset` touch holds tensor data. An empty range touches no page.
+constexpr bool are_local_bytes_valid(
+    const LtaLayout& layout, uint32_t page_size, uint32_t byte_offset, uint32_t num_bytes) {
+    if (num_bytes == 0) {
+        return true;
+    }
+    // The range's last byte must be addressable.
+    if (num_bytes - 1 > 0xFFFFFFFFu - byte_offset) {
+        return false;
+    }
+    return detail::are_local_byte_pages_valid(layout, page_size, byte_offset, byte_offset + (num_bytes - 1));
+}
+
+// Returns whether every page of a node's L1 region with layout `layout` and pages of `page_size` bytes that the
+// `num_bytes` bytes at `byte_offset` touch holds tensor data. An empty range is Valid. A range whose last byte is past
+// the end of the address space is Invalid: no page there holds tensor data.
+constexpr AccessValidity check_local_bytes(
+    const LtaLayout& layout, uint32_t page_size, uint64_t byte_offset, uint64_t num_bytes) {
+    if (num_bytes == 0) {
+        return AccessValidity::Valid;
+    }
+    if (byte_offset > 0xFFFFFFFFu || num_bytes - 1 > 0xFFFFFFFFu - byte_offset) {
+        return AccessValidity::Invalid;
+    }
+    return detail::are_local_byte_pages_valid(
+               layout,
+               page_size,
+               static_cast<uint32_t>(byte_offset),
+               static_cast<uint32_t>(byte_offset + (num_bytes - 1)))
+               ? AccessValidity::Valid
+               : AccessValidity::Invalid;
 }
 
 }  // namespace tensor_accessor

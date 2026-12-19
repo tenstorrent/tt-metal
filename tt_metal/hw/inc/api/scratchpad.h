@@ -10,13 +10,11 @@
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
 #include "api/bounds_check.h"
+#include "api/access_validity.h"
 #include "api/offset.h"
 #include "api/scratchpad_binding_token.h"
 #include "experimental/kernel_args.h"
-
-// Forward declared from api/dataflow/noc.h, which defines it for DM kernels only.
-template <typename T>
-struct noc_traits_t;
+#include "internal/local_mem/region_check.h"
 
 /**
  * @brief Kernel-side typed span over a Program-scope scratchpad.
@@ -40,10 +38,10 @@ struct noc_traits_t;
  * 3. Data races across pipeline stages (Unpack/Math/Pack) in compute kernels.
  * 4. Data races across kernels when ScratchpadSpec::advanced_options.allow_instance_multi_binding is enabled.
  *
- * Indexed access via operator[], scoped_lock(), operand(), the start offset of a NoC transfer and the range that
- * Noc::async_write_zeros zeroes are bounds-checked against the scratchpad's size with ASSERT (see api/debug/assert.h
- * for when it's activated). In LLK debug mode, LLK ops check that each tile of an operand that operand() makes is
- * inside the scratchpad. Construct with BoundsCheck::Off (see api/bounds_check.h) to turn off all of these checks.
+ * Indexed access via operator[], scoped_lock(), operand() and the bytes a NoC transfer moves are bounds-checked against
+ * the scratchpad's size with ASSERT (see api/debug/assert.h for when it's activated). In LLK debug mode, LLK ops check
+ * that the tiles of an operand that operand() makes are inside the scratchpad. check_memory_access() reports the same
+ * check for any range. Construct with BoundsCheck::Off (see api/bounds_check.h) to turn off all of these checks.
  *
  * @tparam T Element type the region is viewed as.
  * @see scratchpad_spec.hpp (host-side ScratchpadSpec)
@@ -79,9 +77,32 @@ public:
      * @return Reference to the element at the given index
      */
     [[nodiscard]] reference operator[](uint32_t index) const {
-        auto location = start_addr_ + index;
-        ASSERT(!checks_bounds() || location < sentinel_addr_);
-        return *location;
+        ASSERT(check_memory_access(*this, ElementOffset{index}) != AccessValidity::Invalid);
+        return *(start_addr_ + index);
+    }
+
+    /** @brief Whether the `extent` elements at element `offset` are inside `scratchpad`, as operator[] and
+     * scoped_lock() check.
+     *
+     * Found by argument-dependent lookup: call it unqualified, as check_memory_access(scratchpad, ElementOffset{i}).
+     * Returns Unknown when the scratchpad was made with BoundsCheck::Off. Unlike operator[], it does not assert.
+     *
+     * @param scratchpad The scratchpad.
+     * @param offset     Index of the first element of the range.
+     * @param extent     Number of elements in the range. An empty range is Valid when the scratchpad is checked.
+     */
+    [[nodiscard]] friend AccessValidity check_memory_access(
+        const Scratchpad& scratchpad, ElementOffset offset, uint32_t extent = 1) noexcept {
+        return scratchpad.check_range(offset.num_elements, extent, scratchpad.size());
+    }
+
+    /** @brief Whether the `extent` bytes at byte `offset` are inside `scratchpad`, as NoC transfers check.
+     *
+     * Same as the ElementOffset overload, in bytes.
+     */
+    [[nodiscard]] friend AccessValidity check_memory_access(
+        const Scratchpad& scratchpad, ByteOffset offset, uint32_t extent = 1) noexcept {
+        return scratchpad.check_range(offset.num_bytes, extent, scratchpad.size_in_bytes());
     }
 
     /** @brief Get the size of this scratchpad in number of T elements
@@ -155,24 +176,21 @@ public:
      * @param num_elements Number of T elements to lock.
      */
     [[nodiscard]] auto scoped_lock(uint32_t offset, uint32_t num_elements) const {
-        ASSERT(!checks_bounds() || start_addr_ + offset + num_elements <= sentinel_addr_);
+        ASSERT(check_memory_access(*this, ElementOffset{offset}, num_elements) != AccessValidity::Invalid);
         return (start_addr_ + offset).scoped_lock(num_elements);
     }
 
 private:
-    friend struct ::noc_traits_t<Scratchpad>;
-
     // Returns true unless the scratchpad was made with BoundsCheck::Off. A value outside BoundsCheck checks bounds.
     [[nodiscard]] bool checks_bounds() const noexcept { return bounds_check_ != BoundsCheck::Off; }
 
-    // Returns true if the scratchpad is not checked, or the byte at `offset_bytes` lies inside it.
-    [[nodiscard]] bool holds_byte(uint32_t offset_bytes) const noexcept {
-        return !checks_bounds() || offset_bytes < size_in_bytes();
-    }
-
-    // Returns true if the scratchpad is not checked, or the `num_bytes` bytes at `offset_bytes` lie inside it.
-    [[nodiscard]] bool holds_bytes(uint32_t offset_bytes, uint32_t num_bytes) const noexcept {
-        return !checks_bounds() || static_cast<uint64_t>(offset_bytes) + num_bytes <= size_in_bytes();
+    // Returns whether the `count` units at unit `offset` lie inside a scratchpad of `size` units, or Unknown when the
+    // scratchpad was made with BoundsCheck::Off. An empty range is Valid.
+    [[nodiscard]] AccessValidity check_range(uint32_t offset, uint32_t count, uint32_t size) const noexcept {
+        if (!checks_bounds()) {
+            return AccessValidity::Unknown;
+        }
+        return local_mem::detail::check_region_range(offset, count, size);
     }
 
 #if defined(COMPILE_FOR_TRISC)

@@ -326,12 +326,16 @@ set(HW_JIT_API_HEADERS
     inc/internal/ethernet/tunneling.h
     inc/internal/local_mem/address_access.h
     inc/internal/local_mem/noc_traits.h
+    inc/internal/local_mem/region_check.h
     inc/internal/tensor/array_wrapper.h
     inc/internal/tensor/binding_id.h
     inc/internal/tensor/const.h
     inc/internal/tensor/dspec.h
     inc/internal/tensor/generated_noc_addr.h
     inc/internal/tensor/helpers.h
+    inc/internal/tensor/lta_layout.h
+    inc/internal/tensor/lta_layout_args.h
+    inc/internal/tensor/page_coord.h
     inc/internal/tensor/transfer_noc_addr.h
     inc/internal/tt-1xx/cache.h
     inc/internal/tt-1xx/blackhole/arc_pmm.h

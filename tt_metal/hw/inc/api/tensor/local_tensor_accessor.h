@@ -6,13 +6,13 @@
 
 #include <array>
 #include <cstdint>
-#include <optional>
 #include <tuple>
 
 #include "api/core_local_mem.h"
 #include "api/dataflow/buf_rw_note.h"
 #include "api/debug/assert.h"
 #include "api/bounds_check.h"
+#include "api/access_validity.h"
 #include "api/offset.h"
 #include "api/tensor/tensor_accessor_args.h"
 #include "api/tensor/tensor_binding_token.h"
@@ -21,10 +21,6 @@
 // Forward declared from dataflow_api.h / compute/common.h
 template <typename T>
 T get_arg_val(int arg_idx);
-
-// Forward declared from api/dataflow/noc.h, which defines it for DM kernels only.
-template <typename T>
-struct noc_traits_t;
 
 /**
  * @brief A minimal accessor for a tensor's node-local L1 region.
@@ -53,7 +49,8 @@ struct noc_traits_t;
  *  - In LLK debug mode, an accessor on an L1 tensor bound through a Metal 2.0 token knows which of its pages hold
  *    tensor data (not padding, not unused bank space). operator[], scoped_lock() and NoC transfers then check with
  *    ASSERT (see api/debug/assert.h for when it's activated) that they touch only those pages, and LLK ops check the
- *    same for each tile of an operand that operand() makes. local_mem() is never checked.
+ *    same for the tiles of an operand that operand() makes. check_memory_access() reports the same check for any range.
+ *    local_mem() is never checked.
  *  - Construct with BoundsCheck::Off (see api/bounds_check.h) to turn off every check of the accessor and of the LLK
  *    operands it makes.
  *
@@ -149,25 +146,37 @@ public:
      * @return Reference to the element at the given index.
      */
     [[nodiscard]] T& operator[](uint32_t index) const {
-        // The element is in a page that holds tensor data.
-        ASSERT(is_access_valid(*this, index).value_or(true));
+        ASSERT(check_memory_access(*this, ElementOffset{index}) != AccessValidity::Invalid);
         return mem_[index];
     }
 
-    /** @brief Whether element `index` of `accessor` is in a page that holds tensor data, as operator[] checks in LLK
-     * debug mode.
+    /** @brief Whether the `extent` elements at element `offset` of `accessor` are in pages that hold tensor data, as
+     * operator[] and scoped_lock() check in LLK debug mode.
      *
-     * Found by argument-dependent lookup: call it unqualified, as is_access_valid(accessor, index).
-     * Returns no value when the page check is off: outside LLK debug mode, when the accessor was made with
-     * BoundsCheck::Off, or when the accessor does not know which of its pages hold tensor data. Unlike operator[], it
-     * does not assert.
+     * Found by argument-dependent lookup: call it unqualified, as check_memory_access(accessor, ElementOffset{i}).
+     * Returns Unknown outside LLK debug mode, when the accessor was made with BoundsCheck::Off, and when the accessor
+     * does not know which of its pages hold tensor data (for example, it was made from a raw L1 address). Unlike
+     * operator[], it does not assert.
      *
      * @param accessor The accessor.
-     * @param index    Element index into the local region.
+     * @param offset   Index of the first element of the range.
+     * @param extent   Number of elements in the range. An empty range is Valid when the accessor is checked.
      */
-    [[nodiscard]] friend std::optional<bool> is_access_valid(
-        const LocalTensorAccessor& accessor, uint32_t index) noexcept {
-        return accessor.holds_tensor_data_in(index, 1);
+    [[nodiscard]] friend AccessValidity check_memory_access(
+        const LocalTensorAccessor& accessor, ElementOffset offset, uint32_t extent = 1) noexcept {
+        // sizeof(T) is size_t (64-bit on Gen2); narrow explicitly to uint32_t (always safe).
+        constexpr uint64_t kElementBytes = static_cast<uint32_t>(sizeof(T));
+        return accessor.check_bytes(offset.num_elements * kElementBytes, extent * kElementBytes);
+    }
+
+    /** @brief Whether the `extent` bytes at byte `offset` of `accessor`'s region are in pages that hold tensor data, as
+     * NoC transfers check in LLK debug mode.
+     *
+     * Same as the ElementOffset overload, in bytes.
+     */
+    [[nodiscard]] friend AccessValidity check_memory_access(
+        const LocalTensorAccessor& accessor, ByteOffset offset, uint32_t extent = 1) noexcept {
+        return accessor.check_bytes(offset.num_bytes, extent);
     }
 
 #if defined(COMPILE_FOR_TRISC)
@@ -178,7 +187,7 @@ public:
     // - Operand: The LLKOperand type to return. (hint: use LLKOperandFrom<tensor::token>)
     // - offset: Where the operand starts in the region; LLK ops index tiles from there. (default: the region's base)
     //
-    // In LLK debug mode, LLK ops check that each tile they touch is in a page that holds tensor data, unless the
+    // In LLK debug mode, LLK ops check that each tile they touch is in pages that hold tensor data, unless the
     // accessor was made with BoundsCheck::Off.
     template <typename Operand>
     [[nodiscard]] Operand operand(TileOffset offset = TileOffset{0}) const noexcept {
@@ -197,8 +206,7 @@ public:
      * @param num_elements Number of T elements to lock.
      */
     [[nodiscard]] auto scoped_lock(uint32_t offset, uint32_t num_elements) const {
-        // The locked elements are in pages that hold tensor data.
-        ASSERT(holds_tensor_data_in(offset, num_elements).value_or(true));
+        ASSERT(check_memory_access(*this, ElementOffset{offset}, num_elements) != AccessValidity::Invalid);
         return (mem_ + offset).scoped_lock(num_elements);
     }
 
@@ -212,8 +220,6 @@ public:
     [[nodiscard]] CoreLocalMem<T> local_mem() const noexcept { return mem_; }
 
 private:
-    friend struct ::noc_traits_t<LocalTensorAccessor>;
-
 #if defined(COMPILE_FOR_TRISC)
     // Returns the LLKOperand of type Operand that starts `offset_bytes` bytes after the region's base. In LLK debug
     // mode, it carries the accessor's page check.
@@ -232,19 +238,6 @@ private:
 #endif
     }
 #endif
-
-    // Returns true unless the page check is on and some page that the `num_bytes` bytes at `byte_offset` in the region
-    // touch holds no tensor data. Checks NoC transfers.
-    [[nodiscard]] bool passes_bounds_check(uint32_t byte_offset, uint32_t num_bytes) const noexcept {
-#if defined(ENABLE_LLK_ASSERT)
-        return !checks_pages_ ||
-               tensor_accessor::are_local_bytes_valid(page_layout_, aligned_page_size_, byte_offset, num_bytes);
-#else
-        (void)byte_offset;
-        (void)num_bytes;
-        return true;
-#endif
-    }
 
 #if defined(ENABLE_LLK_ASSERT)
     // Turns on the page check of the tensor described by `Args`, given the binding token's page check word offset and
@@ -269,28 +262,18 @@ private:
     }
 #endif
 
-    // Returns whether every element of [offset, offset + num_elements) is in a page that holds tensor data, or no
-    // value when the page check is off (always outside LLK debug mode). An empty range passes.
-    [[nodiscard]] std::optional<bool> holds_tensor_data_in(uint32_t offset, uint32_t num_elements) const noexcept {
+    // Returns whether every page that the `num_bytes` bytes at `byte_offset` in the region touch holds tensor data, or
+    // Unknown when the page check is off (always outside LLK debug mode). An empty range is Valid.
+    [[nodiscard]] AccessValidity check_bytes(uint64_t byte_offset, uint64_t num_bytes) const noexcept {
 #if defined(ENABLE_LLK_ASSERT)
         if (!checks_pages_) {
-            return std::nullopt;
+            return AccessValidity::Unknown;
         }
-        // sizeof(T) is size_t (64-bit on Gen2); narrow explicitly to uint32_t (always safe).
-        constexpr uint32_t kMaxElements = static_cast<uint32_t>(UINT32_MAX / sizeof(T));
-        if (offset > kMaxElements || num_elements > kMaxElements - offset) {
-            // Past the end of the address space: no page there holds tensor data.
-            return num_elements == 0;
-        }
-        return tensor_accessor::are_local_bytes_valid(
-            page_layout_,
-            aligned_page_size_,
-            offset * static_cast<uint32_t>(sizeof(T)),
-            num_elements * static_cast<uint32_t>(sizeof(T)));
+        return tensor_accessor::check_local_bytes(page_layout_, aligned_page_size_, byte_offset, num_bytes);
 #else
-        (void)offset;
-        (void)num_elements;
-        return std::nullopt;
+        (void)byte_offset;
+        (void)num_bytes;
+        return AccessValidity::Unknown;
 #endif
     }
 

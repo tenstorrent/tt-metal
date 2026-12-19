@@ -118,9 +118,12 @@ ALWI void pack_untilize_block(
         block_rt_dim == 1,
         "pack_untilize_block: block_rt_dim > 1 is not supported (no in/out row stride; would re-read "
         "and overwrite the first row).");
-    // Per-tile input stride (16B words) == one tile's L1 size, folded to a compile-time constant via
-    // tile_stride_words: geometry-exact for linear formats, exp section included for block floats.
-    constexpr std::uint32_t in_tile_stride = tile_stride_words(InFormat, InShape);
+    // The untilized output of one tile row spans full_ct_dim tiles of out.
+    PACK(({
+        LLK_ASSERT(
+            check_memory_access(out, TileOffset{0}, block_rt_dim * full_ct_dim) != AccessValidity::Invalid,
+            "pack_untilize_block: out tiles fail the operand's bounds check");
+    }));
 
     for (std::uint32_t r = 0; r < block_rt_dim; ++r) {
         MATH((llk_math_wait_for_dest_available()));
@@ -131,7 +134,7 @@ ALWI void pack_untilize_block(
                     BroadcastType::NONE,
                     false /*acc_to_dest*/,
                     EltwiseBinaryReuseDestType::NONE,
-                    UnpackToDestEn>(in.l1_address + c * in_tile_stride)));
+                    UnpackToDestEn>(detail::tile_address(in, c))));
             MATH((llk_math_eltwise_unary_datacopy<
                   LLKOperand<InFormat, InShape>::descriptor,
                   DataCopyType::A2D,
@@ -245,6 +248,15 @@ ALWI void pack_untilize_dest_block(
     static_assert(
         block_ct_dim > 0 && full_ct_dim % block_ct_dim == 0,
         "pack_untilize_dest_block: full_ct_dim must be a positive multiple of block_ct_dim.");
+    // In the default layout, the untilized output of each tile row spans full_ct_dim tiles of out. The narrow-row and
+    // dense layouts are not checked.
+    if constexpr (!narrow_row && row_num_datums == TILE_C_DIM && !dense) {
+        PACK(({
+            LLK_ASSERT(
+                check_memory_access(out, TileOffset{0}, block_rt_dim * full_ct_dim) != AccessValidity::Invalid,
+                "pack_untilize_dest_block: out tiles fail the operand's bounds check");
+        }));
+    }
     PACK((llk_pack_untilize<
           LLKOperand<OutFormat, OutShape>::descriptor,
           is_fp32_dest_acc_en,

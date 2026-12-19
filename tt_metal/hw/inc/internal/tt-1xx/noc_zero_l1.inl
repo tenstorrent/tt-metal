@@ -16,9 +16,6 @@ inline void Noc::async_write_zeros(const Dst& dst, uint32_t size_bytes, const ds
         "noc.async_write_zeros: unsupported local-L1 destination. Supported: CircularBuffer, "
         "DataflowBuffer, CoreLocalMem, Scratchpad, LocalTensorAccessor. Use the TensorAccessor overload for DRAM.");
 
-    if constexpr (is_scratchpad_v<Dst>) {
-        ASSERT(noc_traits_t<Dst>::holds_bytes(dst, args.offset_bytes, size_bytes));
-    }
     ASSERT(get_dst_ptr<AddressType::LOCAL_L1>(dst, args, size_bytes) % NOC_L1_READ_ALIGNMENT_BYTES == 0);
 
     UnicastEndpoint zeros_ep;

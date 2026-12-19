@@ -69,6 +69,14 @@ ALWI void matmul_tiles(
     std::uint32_t idst) {
     static_assert(is_legal_tile_shape(S0), "matmul_tiles: illegal tile shape for in0.");
     static_assert(is_legal_tile_shape(S1), "matmul_tiles: illegal tile shape for in1.");
+    UNPACK(({
+        LLK_ASSERT(
+            check_memory_access(in0, TileOffset{in0_tile_index}) != AccessValidity::Invalid,
+            "matmul_tiles: in0 tile fails the operand's bounds check");
+        LLK_ASSERT(
+            check_memory_access(in1, TileOffset{in1_tile_index}) != AccessValidity::Invalid,
+            "matmul_tiles: in1 tile fails the operand's bounds check");
+    }));
     UNPACK((llk_unpack_AB_matmul<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(
         in0.l1_address, in1.l1_address, in0_tile_index, in1_tile_index)));
     // Math execute takes no operand id; format-free.
@@ -137,6 +145,17 @@ ALWI void matmul_block(
     std::uint32_t kt_dim) {
     static_assert(is_legal_tile_shape(S0), "matmul_block: illegal tile shape for in0.");
     static_assert(is_legal_tile_shape(S1), "matmul_block: illegal tile shape for in1.");
+    // The block reads rt_dim tiles of in0, kt_dim apart, and ct_dim consecutive tiles of in1.
+    UNPACK(({
+        for (std::uint32_t r = 0; r < rt_dim; ++r) {
+            LLK_ASSERT(
+                check_memory_access(in0, TileOffset{in0_tile_index + r * kt_dim}) != AccessValidity::Invalid,
+                "matmul_block: in0 tile fails the operand's bounds check");
+        }
+        LLK_ASSERT(
+            check_memory_access(in1, TileOffset{in1_tile_index}, ct_dim) != AccessValidity::Invalid,
+            "matmul_block: in1 tiles fail the operand's bounds check");
+    }));
     UNPACK((llk_unpack_AB_matmul<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(
         in0.l1_address, in1.l1_address, in0_tile_index, in1_tile_index, ct_dim, rt_dim, kt_dim)));
     // Block execute takes no operand id; format-free, fixed MM_THROTTLE (no dynamic throttle).

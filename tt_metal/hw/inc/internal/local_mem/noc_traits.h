@@ -70,8 +70,8 @@ struct noc_traits_t<CoreLocalMem<T, AddressType>> {
     }
 };
 
-// Scratchpad: `offset_bytes` is bounds-checked with an assertion, unless the scratchpad was made with
-// BoundsCheck::Off.
+// Scratchpad: `offset_bytes` is bounds-checked with an assertion, and a Noc transfer asserts that the bytes it moves at
+// the scratchpad are inside it (see noc_checks_transfer_bytes_v), unless the scratchpad was made with BoundsCheck::Off.
 template <typename T>
 struct noc_traits_t<Scratchpad<T>> {
     struct src_args_type {
@@ -84,13 +84,13 @@ struct noc_traits_t<Scratchpad<T>> {
 
     template <Noc::AddressType address_type>
     static auto src_addr(const Scratchpad<T>& src, const Noc& noc, const src_args_type& args) {
-        ASSERT(src.holds_byte(args.offset_bytes));
+        ASSERT(check_memory_access(src, ByteOffset{args.offset_bytes}) != AccessValidity::Invalid);
         return local_mem::detail::endpoint_addr<address_type>(
             noc, local_mem::detail::AddressAccess::address(src.local_mem()) + args.offset_bytes);
     }
     template <Noc::AddressType address_type>
     static auto dst_addr(const Scratchpad<T>& dst, const Noc& noc, const dst_args_type& args) {
-        ASSERT(dst.holds_byte(args.offset_bytes));
+        ASSERT(check_memory_access(dst, ByteOffset{args.offset_bytes}) != AccessValidity::Invalid);
         return local_mem::detail::endpoint_addr<address_type>(
             noc, local_mem::detail::AddressAccess::address(dst.local_mem()) + args.offset_bytes);
     }
@@ -99,12 +99,6 @@ struct noc_traits_t<Scratchpad<T>> {
         // A scratchpad is private to one kernel instance per node, so multicasting into it would be
         // writing into other kernels' private memory. Revisit only if a real use case appears.
         static_assert(false, "Scratchpad cannot be used as a NoC multicast destination");
-    }
-
-    // Whether the `num_bytes` bytes at `offset_bytes` lie inside the scratchpad, or the scratchpad was made with
-    // BoundsCheck::Off.
-    static bool holds_bytes(const Scratchpad<T>& scratchpad, uint32_t offset_bytes, uint32_t num_bytes) {
-        return scratchpad.holds_bytes(offset_bytes, num_bytes);
     }
 };
 
@@ -134,12 +128,6 @@ struct noc_traits_t<LocalTensorAccessor<T>> {
     static auto dst_addr_mcast(const LocalTensorAccessor<T>&, const Noc&, const dst_args_mcast_type&) {
         static_assert(false, "LocalTensorAccessor cannot be used as a NoC multicast destination");
     }
-
-    // Whether the `size_bytes` bytes at `args.offset_bytes` pass the accessor's bounds check.
-    template <typename Args>
-    static bool passes_bounds_check(const LocalTensorAccessor<T>& accessor, const Args& args, uint32_t size_bytes) {
-        return accessor.passes_bounds_check(args.offset_bytes, size_bytes);
-    }
 };
 
 template <typename T, typename AddressType>
@@ -147,9 +135,9 @@ inline constexpr bool noc_zero_l1_endpoint_v<CoreLocalMem<T, AddressType>> = tru
 template <typename T>
 inline constexpr bool noc_zero_l1_endpoint_v<Scratchpad<T>> = true;
 template <typename T>
-inline constexpr bool is_scratchpad_v<Scratchpad<T>> = true;
-template <typename T>
 inline constexpr bool noc_zero_l1_endpoint_v<LocalTensorAccessor<T>> = true;
+template <typename T>
+inline constexpr bool noc_checks_transfer_bytes_v<Scratchpad<T>> = true;
 template <typename T>
 inline constexpr bool noc_checks_transfer_bytes_v<LocalTensorAccessor<T>> = true;
 

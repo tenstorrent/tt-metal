@@ -7,6 +7,8 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/buf_rw_note.h"
 #include "api/dataflow/dfb_access.h"
+#include "api/access_validity.h"
+#include "api/offset.h"
 #include "internal/debug/noc_zero_guard.h"
 #include "noc_address_backend.h"
 template <typename DSpecT>
@@ -42,12 +44,8 @@ using noc_dst_args_mcast_t = typename noc_traits_t<T>::dst_args_mcast_type;
 template <typename T>
 inline constexpr bool noc_zero_l1_endpoint_v = false;
 
-// Is T a Scratchpad?
-template <typename T>
-inline constexpr bool is_scratchpad_v = false;
-
-// Does a NoC transfer check the bytes it moves at an endpoint of type T? When true, noc_traits_t<T> provides
-// passes_bounds_check(endpoint, args, size_bytes).
+// Does a NoC transfer check the bytes it moves at an endpoint of type T? When true, check_memory_access(endpoint,
+// ByteOffset, extent) is found by argument-dependent lookup.
 template <typename T>
 inline constexpr bool noc_checks_transfer_bytes_v = false;
 
@@ -158,17 +156,17 @@ private:
     friend struct noc_traits_t<UnicastEndpoint>;
     friend struct noc_traits_t<MulticastEndpoint>;
 
-    // Asserts that `endpoint` passes the `size_bytes` bytes a transfer moves at it, for an endpoint type whose traits
-    // check them (noc_checks_transfer_bytes_v).
+    // Asserts that the `size_bytes` bytes at `args.offset_bytes` that a transfer moves at `endpoint` pass its bounds
+    // check, for an endpoint type that checks them (noc_checks_transfer_bytes_v).
     template <typename T, typename Args>
     static void check_transfer_bytes(
         [[maybe_unused]] const T& endpoint, [[maybe_unused]] const Args& args, [[maybe_unused]] uint32_t size_bytes) {
         if constexpr (noc_checks_transfer_bytes_v<T>) {
-            ASSERT(noc_traits_t<T>::passes_bounds_check(endpoint, args, size_bytes));
+            ASSERT(check_memory_access(endpoint, ByteOffset{args.offset_bytes}, size_bytes) != AccessValidity::Invalid);
         }
     }
 
-    // Every Noc transfer path takes its endpoint addresses from the helpers below, so this is where R/W inference notes
+    // Every NoC transfer path takes its endpoint addresses from the helpers below, so this is where R/W inference notes
     // and transfer byte checks are made. A source is read, a destination written (api/dataflow/buf_rw_note.h).
     // `size_bytes` is the number of bytes the transfer moves at the endpoint (0 for a call that moves none, such as a
     // set-state call).
