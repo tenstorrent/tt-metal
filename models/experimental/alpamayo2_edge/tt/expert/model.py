@@ -72,10 +72,9 @@ class TtActionExpert(LightweightModule):
             normed,
             self.action_out_proj,
             bias=self.action_out_bias,
+            dtype=ACTION_DTYPE,
             memory_config=EXPERT_MEMORY_CONFIG,
             compute_kernel_config=self.compute_config,
         )
         ttnn.deallocate(normed)
-        out = ttnn.typecast(v, ACTION_DTYPE, memory_config=EXPERT_MEMORY_CONFIG)
-        ttnn.deallocate(v)
-        return out
+        return v

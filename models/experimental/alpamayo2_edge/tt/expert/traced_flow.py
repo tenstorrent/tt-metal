@@ -58,8 +58,7 @@ class TtTracedFlow:
         x = ttnn.to_memory_config(self.noise, EXPERT_MEMORY_CONFIG)
         for step, dt in enumerate(self.step_sizes):
             v = self.expert.velocity(x, step, cos, sin, mask, self.caches)
-            ttnn.multiply_(v, dt)
-            ttnn.add_(x, v)
+            ttnn.add_(x, v, input_tensor_b_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.MUL_UNARY_SFPU, dt)])
             ttnn.deallocate(v)
         for t in (cos, sin, mask):
             ttnn.deallocate(t)

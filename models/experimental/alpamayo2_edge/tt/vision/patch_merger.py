@@ -25,7 +25,7 @@ class TtPatchMerger(LightweightModule):
         super().__init__()
         self.merged_hidden_size = config.hidden * config.merge**2
         residual = residual_grid(device, config.hidden)
-        self.norm = TtVisionLayerNorm(device, config, state_dict, "norm.", eps=projector_config.norm_eps)
+        self.norm = TtVisionLayerNorm(device, config, precision, state_dict, "norm.", eps=projector_config.norm_eps)
         fc1, fc2 = "linear_fc1", "linear_fc2"
         self.linear_fc1 = TtVisionLinear(
             device,

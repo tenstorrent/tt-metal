@@ -17,7 +17,7 @@ from models.experimental.alpamayo2_edge.tt.model_config import (
     sharded_norm_program_config,
 )
 
-# Activations stay in L1 from the patch embedding to the projector; weights, inputs, masks,
+# Activations stay in L1 from the patch embedding to the projector; weights, inputs,
 # attention tails and each group's output tokens live in DRAM.
 ACTIVATION_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 # GELU fused into the matmul; the parameter selects the fast approximation, which costs some PCC.
@@ -40,7 +40,7 @@ class SdpaConfig:
 # largest first: two 736-row frames, then four 384-row ones. The keys are the camera frames of
 # a 1080 x 1920 capture: 364 patches (cross and rear cameras) pad to 384 rows, 720 (front wide
 # and tele) to 736. Any other frame size runs one frame per call on the default.
-SDPA_CONFIGS = {384: SdpaConfig(4, 128, 128), 736: SdpaConfig(2, 256, 128)}
+SDPA_CONFIGS = {384: SdpaConfig(4, 128, 384), 736: SdpaConfig(2, 256, 256)}
 DEFAULT_SDPA_CONFIG = SdpaConfig(1, 128, 128)
 
 

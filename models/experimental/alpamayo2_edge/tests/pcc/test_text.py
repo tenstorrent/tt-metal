@@ -65,7 +65,7 @@ def test_language_model(device, cfg, sample_inputs, official):
 
     model = TtLanguageModel.from_checkpoint(device, cfg, PRECISION, MAX_CACHE_LEN)
     sampler = TtTokenSampler(device, cfg.tokens, model.vocab)
-    cos, sin = host_prefill_tables(cfg.text, inputs.position_ids[:, 0], rows, model.chunk_rows)
+    cos, sin = host_prefill_tables(cfg.text, inputs.position_ids[:, 0], rows, model.chunk_rows, device)
     chunks = prefill_chunks(
         rows, model.chunk_rows, [ttnn.to_device(c, device) for c in cos], [ttnn.to_device(s, device) for s in sin]
     )

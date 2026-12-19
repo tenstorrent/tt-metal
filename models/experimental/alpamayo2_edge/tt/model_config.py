@@ -52,6 +52,11 @@ class Precision:
     vision tower's weights, the vocabulary head's matmul, the last-token selector and the expert's action
     projections.
 
+    The text prefill's and the expert's fidelity also sets their attention's. A block's accumulation also sets its
+    rotary's and the vision tower's LayerNorms'; the text prefill's and decode step's sets whether their attention
+    takes the approximate exponential (at bf16 accumulation), and the prefill's picks the dtype of fc1's and the
+    output projection's outputs (``prefill_output_dtype``).
+
     bf16 accumulation doubles the output tiles the destination register holds and, with bf8 activations, halves
     the matmuls' buffers, so each block's model_config picks larger blocks for it.
     """
@@ -172,13 +177,13 @@ def largest_divisor(n: int, limit: int) -> int:
     return max(d for d in range(1, limit + 1) if n % d == 0)
 
 
-def sdpa_program_config(device, q_chunk: int, k_chunk: int) -> ttnn.SDPAProgramConfig:
+def sdpa_program_config(device, q_chunk: int, k_chunk: int, exp_approx: bool = False) -> ttnn.SDPAProgramConfig:
     """On the whole grid; zero chunk sizes let the decode op pick them for the cache length."""
     return ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
         q_chunk_size=q_chunk,
         k_chunk_size=k_chunk,
-        exp_approx_mode=False,
+        exp_approx_mode=exp_approx,
     )
 
 
@@ -203,10 +208,10 @@ def norm_compute_config(device, fp32_accumulation: bool = True):
     )
 
 
-def sdpa_compute_config(device):
+def sdpa_compute_config(device, math_fidelity=ttnn.MathFidelity.HiFi2):
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_fidelity=math_fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=False,
         packer_l1_acc=False,

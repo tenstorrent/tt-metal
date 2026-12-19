@@ -16,9 +16,9 @@ class TtVisionEncoderLayer(LightweightModule):
 
     def __init__(self, device, config: VisionConfig, precision: Precision, state_dict, prefix):
         super().__init__()
-        self.layer_norm1 = TtVisionLayerNorm(device, config, state_dict, f"{prefix}layer_norm1.")
+        self.layer_norm1 = TtVisionLayerNorm(device, config, precision, state_dict, f"{prefix}layer_norm1.")
         self.self_attn = TtVisionAttention(device, config, precision, state_dict, f"{prefix}self_attn.")
-        self.layer_norm2 = TtVisionLayerNorm(device, config, state_dict, f"{prefix}layer_norm2.")
+        self.layer_norm2 = TtVisionLayerNorm(device, config, precision, state_dict, f"{prefix}layer_norm2.")
         self.mlp = TtVisionMLP(device, config, precision, state_dict, f"{prefix}mlp.")
 
     def forward(self, x, layout):

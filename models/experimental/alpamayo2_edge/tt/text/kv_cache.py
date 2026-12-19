@@ -49,15 +49,22 @@ class TtLayerKVCache:
             device=device,
         )
 
+    def as_cache_dtype(self, keys, values) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """``keys`` and ``values`` in the cache's dtype: each input itself when it already is, else a converted
+        copy (``deallocate_copies``)."""
+        return tuple(
+            rows if rows.dtype == cache.dtype else ttnn.typecast(rows, cache.dtype)
+            for rows, cache in ((keys, self.keys), (values, self.values))
+        )
+
     def fill(self, keys, values, start: int):
         """Writes ``[1, kv_heads, rows, head_dim]`` keys and values at cache index ``start``. ``fill_cache``
         requires the rows in the cache's dtype, so others are converted first. Does not consume ``keys`` or
         ``values``."""
-        for rows, cache in ((keys, self.keys), (values, self.values)):
-            converted = rows if rows.dtype == cache.dtype else ttnn.typecast(rows, cache.dtype)
-            ttnn.fill_cache(cache, converted, 0, update_idx=start)
-            if converted is not rows:
-                ttnn.deallocate(converted)
+        converted = self.as_cache_dtype(keys, values)
+        for rows, cache in zip(converted, (self.keys, self.values)):
+            ttnn.fill_cache(cache, rows, 0, update_idx=start)
+        deallocate_copies(converted, (keys, values))
 
     @staticmethod
     def host_index(index: int) -> ttnn.Tensor:
@@ -74,3 +81,10 @@ class TtLayerKVCache:
             grouped, self._paged_keys, self._paged_values, self._page_table, start, **sdpa_kwargs
         )
         return ttnn.reshape(out, (1, heads, rows, self.head_dim))
+
+
+def deallocate_copies(tensors, originals):
+    """Deallocates each of ``tensors`` that is not its counterpart in ``originals``."""
+    for tensor, original in zip(tensors, originals):
+        if tensor is not original:
+            ttnn.deallocate(tensor)
