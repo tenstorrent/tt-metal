@@ -27,15 +27,15 @@ struct SparseDispatch2dParams {
     // Structural, hashed. plan_key: MoEBlockResources::plan_key() (config, dims, mesh shape, wrap, fabric config, max
     // payload): it determines `ports`.
     ttsl::hash::hash_t plan_key = 0;
-    uint32_t group = 8;            // rows a reader -> sender hand-off (and fabric headers a sender)
-    uint32_t manifest_batch = 16;  // manifest entries a stream sends at once
-    uint32_t pack = 1;             // rows a fabric packet (1 or 2)
+    uint32_t group = 8;  // L1 ceiling for a reader -> sender hand-off
+    uint32_t pack = 1;   // rows a fabric packet (1 or 2)
+    bool expert_bfp8 = false;
     // Derived from the hashed fields above; not hashed itself.
     std::shared_ptr<const SparseDispatch2dPorts> ports;
 
     // (reflection / logging: the structural fields; `ports` follows from them)
-    static constexpr auto attribute_names = std::forward_as_tuple("plan_key", "group", "manifest_batch", "pack");
-    auto attribute_values() const { return std::forward_as_tuple(plan_key, group, manifest_batch, pack); }
+    static constexpr auto attribute_names = std::forward_as_tuple("plan_key", "group", "pack", "expert_bfp8");
+    auto attribute_values() const { return std::forward_as_tuple(plan_key, group, pack, expert_bfp8); }
 };
 
 struct SparseDispatch2dInputs {
@@ -46,7 +46,7 @@ struct SparseDispatch2dInputs {
     Tensor sems;
     // The block's L1 arena of the call (height-sharded over the worker grid, one address on every core and chip): the
     // dispatch's CBs are its first CbSizes::arena_bytes() a port core - manifest first, then rows, meta, plan, stage,
-    // 64 B aligned. Absent: static CBs (a standalone call).
+    // 64 B aligned. Codec workers use separate cores in this arena. Absent: static port CBs only.
     std::optional<Tensor> arena;
 };
 

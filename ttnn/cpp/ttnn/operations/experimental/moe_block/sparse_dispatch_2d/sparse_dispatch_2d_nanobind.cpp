@@ -34,13 +34,17 @@ void bind_sparse_dispatch_2d(nb::module_& mod) {
                 route: [1, 1, 1, RW * S] uint32 ROW_MAJOR, DRAM interleaved: the own rows' route words.
                 resources: the block's MoEBlockResources (port cores, semaphore words, plan key).
 
-            Rows a reader-to-sender hand-off: the block's L1 plan's (moe_block_plan), else 8; rows a fabric packet: 2
-            when two rows fit the fabric payload, else 1; manifest entries a stream sends at once: 16.
+            The block's L1 plan caps the group size. Wide rows on an 8x4 torus can use smaller groups.
+            Packet count follows row width and fabric payload. With a suitable Blackhole L1 arena,
+            workers can pack rows with the routed expert's native BFP8 rounding.
+            Manifest batches range from 8 to 96 entries depending on row width, row count and available arena.
 
             Keyword Args:
-                arena: the block's L1 arena of the call (height-sharded over the worker grid): the dispatch's CBs go
-                    in its first bytes on every port core (manifest first, then rows, meta, plan, stage) instead of
-                    being static CBs. Default: static CBs.
+                arena: the block's L1 arena, height-sharded over the worker grid. Dispatch uses its first
+                    bytes on each port core and, when encoding, scratch space on 64 additional workers.
+                    Without an arena the ports use static CBs and send raw rows.
+                expert_bfp8: enable only for a downstream BFP8 expert injector. Received
+                    rows may be quantized and cannot be consumed as exact BF16 activations.
 
             Returns:
                 xbuf.
@@ -50,7 +54,8 @@ void bind_sparse_dispatch_2d(nb::module_& mod) {
         nb::arg("route").noconvert(),
         nb::arg("resources"),
         nb::kw_only(),
-        nb::arg("arena") = nb::none());
+        nb::arg("arena") = nb::none(),
+        nb::arg("expert_bfp8") = false);
 
     mod.def(
         "sparse_dispatch_2d_wiring",
