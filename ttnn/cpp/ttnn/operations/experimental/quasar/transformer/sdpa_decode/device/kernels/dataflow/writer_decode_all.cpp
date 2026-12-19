@@ -272,7 +272,16 @@ void kernel_main() {
     // generate and send mask to compute if causal (only if we have local data to process)
 #ifdef IS_CAUSAL
     // These helper functions respect tile size of CBs (ie. no need for special handling of tiny tiles)
-    generate_mask<dfb_mask_in, PNHt>(mask_dfb, k_num_chunks, Sk_chunk_t_dynamic, cur_pos);
+    {
+        // The op rejects an attention mask with is_causal.
+        constexpr bool shorten_tail = shorten_k_tail(PNHt, num_heads_per_core, sliding_window_size, true, false);
+        generate_mask<dfb_mask_in, PNHt>(
+            mask_dfb,
+            k_num_chunks,
+            Sk_chunk_t_dynamic,
+            cur_pos,
+            shorten_tail ? get_tail_Sk_chunk_t<Sk_chunk_t, has_block_padding>(cur_pos, Sk_chunk_t_dynamic) : 0);
+    }
 #endif
 
     // *** Tree Reduction Logic ***
