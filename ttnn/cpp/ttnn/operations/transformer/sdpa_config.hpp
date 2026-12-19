@@ -52,6 +52,10 @@ struct SDPAProgramConfig {
     // behind, so the pack thread's exp overlaps those matmuls. Byte-identical outputs; faster where the pack thread
     // limits the QK^T phase (low math fidelity).
     bool interleave_pv = false;
+    // Ring joint SDPA with score_bound only: the softmax row sums come from a matmul of P with a ones column on the
+    // math thread instead of packs of every exp tile on the pack thread. Faster where the pack thread is the limit
+    // (low math fidelity); the sums then take the matmul's fidelity, like P in softmax @ V.
+    bool matmul_row_sums = false;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

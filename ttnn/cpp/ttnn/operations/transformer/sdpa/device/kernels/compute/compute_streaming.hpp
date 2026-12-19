@@ -485,6 +485,14 @@ constexpr bool kSdpaFixedMaxInterleave = kSdpaFixedMax;
 constexpr bool kSdpaFixedMaxInterleave = false;
 #endif
 
+// SDPAProgramConfig::matmul_row_sums: the row sums come from a matmul of each P row group with the column-identity
+// tile on the math thread (with its P@V) instead of L1-accumulating packs of every exp tile on the pack thread.
+#ifdef SDPA_FIXED_MAX_MM_SUMS
+constexpr bool kSdpaFixedMaxMatmulSums = kSdpaFixedMax;
+#else
+constexpr bool kSdpaFixedMaxMatmulSums = false;
+#endif
+
 // Offset the approximate exp by -c. exp_packthread_tile_init<true, scale, InputClamping::None> (Blackhole) computes
 // i = A * scale * x + (B - C) with A = 256 / ln 2 in LREG12 and B - C = 32500.818359375 in LREG13; LREG13 =
 // (B - C) - A * c makes the pack-thread exp compute exp(scale * x - c).
@@ -519,6 +527,10 @@ ALWI void sdpa_fixed_max_exp_pack(
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
     configure_row_pack_width(out_cb, sbw);
     pack_contiguous_rows_nocfg(out_cb, row_base, sbh, out_num_cols, col_base, sbw);
+    if constexpr (kSdpaFixedMaxMatmulSums) {
+        PACK((llk_pack_relu_config(ReluConfig::none())));
+        return;
+    }
     configure_single_tile_pack(sum_cb);
     dst_index = 0;
 #pragma GCC unroll 1
@@ -1238,6 +1250,25 @@ static void sdpa_inner_loop_step(
         }
         if constexpr (fx_kv8) {
             reconfig_data_format(cb_qkt_im, cb_qkt_im);  // bf16 copies / normalize from here
+        }
+        if constexpr (kSdpaFixedMaxMatmulSums) {
+            // Row sums of this row group: P x column identity, accumulated over the K chunk in DEST (column 0).
+            CircularBuffer(cb_col_identity).wait_front(1);
+            sdpa_pv_mm_setup(cb_qkt_im, cb_col_identity, false, 1, fx_qktv_h, KT_stride);
+            configure_row_pack_width(cur.sum, 1);
+            blocked_matmul_and_pack<false, 0, 1>(
+                cb_qkt_im,
+                cb_col_identity,
+                cur.sum,
+                g * fx_qktv_h * KT_stride,
+                0,
+                0,  // the previous row groups are pushed: this group is at the write pointer
+                0,
+                1,
+                fx_qktv_h,
+                active_Sk,
+                KT_stride,
+                /*skip_pack_configure=*/true);
         }
         if (!is_first_iter) {
             PACK((llk_pack_reconfig_l1_acc(1)));

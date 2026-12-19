@@ -8645,7 +8645,8 @@ def test_ring_joint_attention_score_bound_edge_cases(case, local_seq, pad_rows, 
 def test_ring_joint_attention_score_bound_interleave_pv(
     kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size, expect_error
 ):
-    """interleave_pv only reorders the work: outputs byte-identical to score_bound without it."""
+    """interleave_pv only reorders the work: outputs byte-identical to score_bound without it. matmul_row_sums: the
+    same up to the rounding of the row sums."""
     nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
     torch.manual_seed(1234)
     inputs = tuple(torch.randn(1, nh, sq, 128) for _ in range(3))
@@ -8669,6 +8670,13 @@ def test_ring_joint_attention_score_bound_interleave_pv(
         assert torch.equal(on, off)
         with expect_error(RuntimeError, "interleave_pv needs score_bound"):
             run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"interleave_pv": True}, **case)
+        # matmul_row_sums: other rounding of the sums, checked against torch inside run_ring_joint_non_causal
+        for interleave in (False, True):
+            kwargs = {"score_bound": bound, "interleave_pv": interleave, "matmul_row_sums": True}
+            sums, _ = run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs=kwargs, **case)
+            assert_pcc_rmse(off, sums, 0.9999, None, f"matmul_row_sums interleave {interleave} vs pack sums")
+        with expect_error(RuntimeError, "matmul_row_sums needs score_bound"):
+            run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"matmul_row_sums": True}, **case)
     finally:
         close_ring_joint_sdpa_runtime(runtime)
 

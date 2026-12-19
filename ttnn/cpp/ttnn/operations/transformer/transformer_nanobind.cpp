@@ -42,6 +42,7 @@ void py_module(nb::module_& mod) {
                 bool,
                 std::optional<uint32_t>,
                 std::optional<float>,
+                bool,
                 bool>(),
             nb::kw_only(),
             nb::arg("compute_with_storage_grid_size"),
@@ -57,7 +58,8 @@ void py_module(nb::module_& mod) {
             nb::arg("streaming_fp32_dest") = false,
             nb::arg("ccl_row_sdpa_start_x") = nb::none(),
             nb::arg("score_bound") = nb::none(),
-            nb::arg("interleave_pv") = false)
+            nb::arg("interleave_pv") = false,
+            nb::arg("matmul_row_sums") = false)
         .def_rw("compute_with_storage_grid_size", &SDPAProgramConfig::compute_with_storage_grid_size)
         .def_rw("sub_core_grids", &SDPAProgramConfig::sub_core_grids)
         .def_rw("q_chunk_size", &SDPAProgramConfig::q_chunk_size)
@@ -87,12 +89,21 @@ void py_module(nb::module_& mod) {
             group behind, so the exp overlaps those matmuls. Outputs are byte-identical; faster where the exp limits
             the QK^T phase (e.g. LoFi).
             )doc")
+        .def_rw(
+            "matmul_row_sums",
+            &SDPAProgramConfig::matmul_row_sums,
+            R"doc(
+            Ring joint SDPA with score_bound only: the softmax row sums come from a matmul of P with a ones column
+            (math thread) instead of packs of every exp tile (pack thread). Faster where the pack thread limits the
+            op (e.g. LoFi); the sums then carry the matmul's fidelity, as P does in softmax @ V.
+            )doc")
         .def("__repr__", [](const SDPAProgramConfig& config) {
             return fmt::format(
                 "SDPAProgramConfig(compute_with_storage_grid_size={}, sub_core_grids={}, q_chunk_size={}, "
                 "k_chunk_size={}, exp_approx_mode={}, max_cores_per_head_batch={}, k_splits={}, "
                 "matmul_math_fidelity={}, segmented_accumulation={}, min_blocked_pack_tiles={}, "
-                "streaming_fp32_dest={}, ccl_row_sdpa_start_x={}, score_bound={}, interleave_pv={})",
+                "streaming_fp32_dest={}, ccl_row_sdpa_start_x={}, score_bound={}, interleave_pv={}, "
+                "matmul_row_sums={})",
                 config.compute_with_storage_grid_size,
                 config.sub_core_grids,
                 config.q_chunk_size,
@@ -106,7 +117,8 @@ void py_module(nb::module_& mod) {
                 config.streaming_fp32_dest,
                 config.ccl_row_sdpa_start_x,
                 config.score_bound,
-                config.interleave_pv);
+                config.interleave_pv,
+                config.matmul_row_sums);
         });
 
     nb::class_<PagedCacheGeometryOverride>(mod, "PagedCacheGeometryOverride")
