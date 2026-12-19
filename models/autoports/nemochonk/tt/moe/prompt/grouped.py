@@ -166,7 +166,7 @@ def raw(cores, index, size):
     )
 
 
-def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
+def kernel(name, grid, config, ct, rt, moe=False, group_rows=None, stages=None):
     balance = Pipeline.balance
     if balance is None:
         # Only the integrated 3-lane assignment has measured skew.
@@ -204,7 +204,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
                 ("MOE_BALANCE", str(balance)),
                 ("MOE_ASSEMBLE_UP", str(int(Pipeline.assemble_up))),
                 ("MOE_BLOCK", str(Pipeline.block)),
-                ("MOE_STAGES", str(Pipeline.stages)),
+                ("MOE_STAGES", str(Pipeline.stages if stages is None else stages)),
                 ("MOE_W1_LAG", str(Pipeline.w1_lag)),
                 ("MOE_MCAST", str(int(Pipeline.multicast))),
             ]

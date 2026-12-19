@@ -275,6 +275,9 @@ def run(model, args, data):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("folder", type=Path)
+    p.add_argument(
+        "--layer-check", action="store_true", help="Check each bound layer against isolated reference inputs"
+    )
     p.add_argument("--exact", type=Path, help="Check last logits against a prior job")
     p.add_argument("--cache", type=Path)
     p.add_argument("--capacity", type=int, default=16)
@@ -423,7 +426,12 @@ def main():
             before_capture=prepare if a.suffix or a.compare_experts or a.short_depth else None,
         )
         try:
-            run(model, a, tokens)
+            if a.layer_check:
+                from .check_layers import check
+
+                check(model, a.folder, tokens, a.lengths)
+            else:
+                run(model, a, tokens)
         finally:
             model.release_persistent_capture()
     finally:

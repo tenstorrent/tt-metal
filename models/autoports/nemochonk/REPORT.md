@@ -1,4 +1,4 @@
-Current item: Measure pilot sharing across attention workers | Started 2026-12-19T00:15:31Z | Next: Gate all precision variants against cold and session references | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
+Current item: Compare every release layer from isolated FP32 inputs at prompt and decode widths | Started 2026-12-19T00:18:43Z | Next: Choose accuracy defaults and verify serving under load | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1725,3 +1725,46 @@ tests). Sharing 240 common pages across 16 receivers would eliminate
 176.95 MB/chip per 512 queries, 0.675 µs/query of peak DRAM time.
 Measured direct phase 1.439 µs/query. Estimate 0.3–0.55 µs/query
 saved from 256K on. Compare the 811K prefix, independent of mask pairs.
+
+00:18 UTC. 1797639284 and 1797639340 at 37a857c9b1 pass after
+independent recomputation. With both scalar paths and BF16 on five more
+GDP layers, cold .0015371/.0048560/98.76%, after 128 .0009605/.0043442/
+98.02%, 32K .0018646/.0054014/98.13%, agent .0021940/.0078231/99.02%.
+Decode alone .0017361/.0050411/98.55%, .0022836/.0045851/99.15%,
+.0021038/.0059595/98.76%, .0025402/.0089859/98.63%. 1797639403 at
+7ce0884eb3 default matched earlier 1797637636 metrics. Total 262 s
+device (0.073 h) for all four. Use both scale changes with the unchanged
+GDP selection pending latency, cross-profile and isolated checks.
+
+GPQA planning at 16 users (0.02 h estimated, 0.019 h). Resampling
+1797592235 ten-task pairs 512 times with serving.project_eval,
+GPQA198 median 1.08 h, p90 1.18 h, peak page occupancy p90 333178
+tokens. Zero simulations over 589312. SWE100 from the two tasks
+of 1797597639 with T1024 suffix times 1797603646 and other sizes
+1797617933. Replaying 32 consumed-first snapshots, 983040 tokens,
+chunk 4096, estimated 1.383 h (3718 s decode +1245 s prefill), peak
+748192 tokens. At 1.25× and 1.5× prompt scale, 1.48 and 1.84 h
+with 0 and 74 overcommitted turns. At 14 users those three times are
+1.48, 1.55 and 1.61 h. Keep 16 pending actual workloads. This planning
+model uses older service timings, omits verification and does not
+simulate preemption stalls. Allow at least 4 h each and verification.
+
+Isolated accuracy sweep (0.12 h estimate). Verify the service's actual
+bindings by restoring FP32 input before each separate residual boundary,
+including both source streams for routed experts. Compare all ranks to
+each other and outputs to each layer's FP32 golden at position zero and
+across a real prompt. No kernels, clocks or precision variants added.
+
+00:19 UTC. CPU implementation 0.022 h + 0.013 h binding review.
+The new layer check uses each live physical decode binding and prompt
+programs at 128 and 4096, original dense thresholds and rank agreement.
+Device time budget 0.07 h. T128 expert queue bounds from L5 and L27
+1797635011, ~80 groups/lane at 12.4–13.0 µs vs 8.06 peak, expect
+160–220 µs/layer from earlier high-plane transfer and plan overlap.
+Agent estimated 0.17 h CPU, actual 0.11 h, 0.04 h device estimate.
+1797639473 7ce0884eb3 mask pairs 94 s. Across expanded replay
+13.777 vs 14.151 µs/query, index 9.788 vs 10.126, consumption
+2.744→1.897 traded for score wait 0.895→1.743. Check complete
+windows. Combine with adjacent projections on long shards if validated,
+expected 0.3–0.65 µs/query based on seven fewer launches at T4096
+and hiding the two projection times. Estimate 0.05 h.

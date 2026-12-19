@@ -22,6 +22,7 @@ ACTIONS = {
     "serve": tuple(PROFILES),
     "http": ("standard", "million"),
     "routes": ("standard",),
+    "layers": ("standard", "million"),
     "decode": ("standard", "million"),
     "decode-one": ("standard",),
     "prompt": ("standard", "million"),
@@ -117,6 +118,9 @@ def command(a):
             "--compare-schedules",
             "instrumentation",
         ]
+    elif action == "layers":
+        kind = "prompt"
+        measurement = [str(gold / "fp4096"), "--layer-check", "--lengths", "128", "4096"]
     elif action == "routes":
         # Reproduce only the B1 points whose TTFT floor depends on the
         # number of distinct expert weights. Verify logits on every replay.

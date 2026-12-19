@@ -114,3 +114,46 @@ Use the same paired check with
 `--expert-pipeline all_late2 compact norm24 norm24-pack prefer2 prefer4 prefer8 prefer4-pack`.
 The host verifier covers all three imbalance limits and still checks
 the full range of fixed lane schedules.
+
+## Short prompts and split transfers
+
+At 128 rows, jobs 1797608368 and 1797635011 showed a 244 µs planning
+path and about 12.4–13.0 µs per group on each lane. For each iteration
+of the three lanes the DRAM floor is 3 × 1,376,256 B / 512 GB/s, or
+8.06 µs. The first 128 rows of the 28 FP32 lists average 76.5 iterations
+on the longest lane. Reducing the cadence to 10.8 µs would save about
+122–168 µs. Starting 30–60 µs earlier would bring the modeled saving
+to 152–228 µs per layer. This bound assumes no change to the TP tail.
+
+The `--short-pipeline` cases compare against three lanes, inherited VC
+and the original four-phase snapshot. `planner` uses the five-ID batch
+planner. `front` also runs the old residual on the 16 spare workers and
+prefetches the next input. `lag` overlaps each W1 and W2 gather with
+the preceding GEMM. `full` combines front, lag and queue. `full-pack`
+also moves W1 activation to PACK. Set `Prompt.short_reads` to a schedule
+dictionary from `pipeline_cases.short_schedules()` to test integrated
+timing. The setting applies only to 128 rows.
+
+Three split-weight variants use identical weight and activation layouts.
+Their `plane_issue` codes are also accepted in T4096 `Prompt.local_reads`.
+
+* `packet` (1) issues four 13,824-byte reads and two 15,360-byte reads
+  in place of the 24 smaller transfers. All offsets preserve alignment.
+* `queue` (2) assigns transaction IDs 1 and 2 to CB1 and CB2. After
+  issuing high g it publishes low g−1. After issuing low g it publishes
+  high g. The final low plane drains at the ordinary read barrier and
+  the read transaction ID returns to zero. A reuse hit still reserves
+  and publishes both slots in order.
+* `queue-large` (3) combines the preceding changes.
+
+Run `python3 -B -S tt/moe/prompt/verify_planes.py` to check traffic,
+both CB credits and transaction fences under ASan and UBSan for lengths
+0 through 592 and four reuse patterns. A paired device job can use
+the following payload.
+
+```sh
+tt.audit --layouts tt.moe.prompt.check "$M/reference/_local/fp4096" \
+  --cache "$M/.work/cache" --rows 128 --layers 5 27 --profile --stalls \
+  --dual --fast-dual 1 --phases 2 --balance 0 \
+  --short-pipeline planner front lag front-lag packet queue queue-large full full-pack full-large
+```

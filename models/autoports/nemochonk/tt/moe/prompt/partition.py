@@ -407,6 +407,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                         wr,
                         moe=full is not None,
                         group_rows=m,
+                        stages=3 if full and full.short_lag else None,
                     ),
                 ]
             )
@@ -423,6 +424,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_EXPERT_VC", "1")]
             if layer.dual:
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_DUAL_EXPERT", "1")]
+                if full and full.plane_issue:
+                    kernels[-2].defines = [*kernels[-2].defines, ("NEMO_PLANE_ISSUE", str(full.plane_issue))]
             if full and full.reader_store and k == 32:
                 for op in kernels[-2:]:
                     op.defines = [
@@ -466,10 +469,11 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 group_rows=m,
             )
         )
-        if k == 24 and Pipeline.pack_activation:
+        pack_activation = 2 if full and full.short_pack else Pipeline.pack_activation
+        if k == 24 and pack_activation:
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and m == 32
             assert Pipeline.prompt_activation == 1 and not Pipeline.pairs
-            kernels[-1].defines = [*kernels[-1].defines, ("NEMO_PACK_ACT", str(Pipeline.pack_activation))]
+            kernels[-1].defines = [*kernels[-1].defines, ("NEMO_PACK_ACT", str(pack_activation))]
         if k == 32 and lane_plan and full.tilize_latent:
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_TILIZE_LATENT", "1")]
         if Pipeline.dual_rows & (1 if k == 24 else 2):

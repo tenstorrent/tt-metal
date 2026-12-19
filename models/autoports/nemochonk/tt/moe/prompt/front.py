@@ -44,6 +44,8 @@ class Prompt:
     planner = None
     local_plans = False
     local_reads = None
+    short_reads = None
+    plane_issue = 0
     expert_channel = None
     lane_bias = 0
     lane_plan = 0
@@ -127,6 +129,7 @@ class Prompt:
             "tilize_latent",
             "packed_split",
             "compact_split",
+            "plane_issue",
             "shared_prefix",
             "norm_l1",
         ):
@@ -177,6 +180,28 @@ class Prompt:
             # At 128 rows another 16 workers cost more than the first wide pass saves.
             if self.paired_shared and rows >= 512:
                 self.paired_shared = 2
+        self.short_lag = self.short_pack = False
+        if rows == 128 and self.short_reads:
+            assert not self.short_fourth and self.paired_shared == 1 and self.stage_mix == 4
+            assert layer.dual and Pipeline.small_groups == 32 and Pipeline.fast_dual and Pipeline.phases == 2
+            assert self.half_sum and self.window == 64 and self.h == 16 and self.links == 2
+            assert self.parallel and self.stream_plan and self.gate_panels and self.projection_ahead == 4
+            assert not (Pipeline.balance or Pipeline.pairs or self.feed or self.side or self.split_shared)
+            assert not (Pipeline.assemble_up or Pipeline.stages or Pipeline.latent_push or Pipeline.w1_lag)
+            assert not (Pipeline.pack_activation or Pipeline.defer_scatter or Pipeline.dual_rows)
+            assert Pipeline.prompt_activation == 1 and Pipeline.packed(32) and Pipeline.ahead == 8
+            assert set(self.short_reads) <= {"plane_issue", "lag", "pack", "planner", "parallel_input"}
+            self.plane_issue = self.short_reads.get("plane_issue", 0)
+            self.short_lag = self.short_reads.get("lag", False)
+            self.short_pack = self.short_reads.get("pack", False)
+            if self.short_reads.get("planner"):
+                self.planner = 4
+            if self.short_reads.get("parallel_input"):
+                self.paired_shared, self.stage_mix = 2, 6
+        if self.plane_issue:
+            assert self.plane_issue in (1, 2, 3) and rows in (128, 4096)
+            assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and Pipeline.packet_tiles == 4
+            assert not (self.reader_store or self.row_gather or self.fourth_start)
         if self.expand_rows is None:
             early = self.paired_shared and self.overlap_sum and self.stream_tail and self.parallel
             self.expand_rows = (

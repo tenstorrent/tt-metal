@@ -429,6 +429,12 @@ def main():
     p.add_argument(
         "--short-fourth", action="store_true", help="Compare T128 fourth-lane cuts against the normal three streams"
     )
+    p.add_argument(
+        "--short-pipeline",
+        nargs="+",
+        choices=pipeline_cases.short_schedules(),
+        help="Compare T128 input, gather and split DMA schedules against the three-lane control",
+    )
     p.add_argument("--late-vc", nargs="+", choices=read_channels.CHANNELS)
     p.add_argument(
         "--expert-pipeline",
@@ -437,6 +443,18 @@ def main():
         help="Compare packed split, latent tilization and local slot reuse on the all_late2 schedule",
     )
     a = p.parse_args()
+    if a.short_pipeline and not (
+        a.dual
+        and a.rows == [128]
+        and a.phases == [2]
+        and a.balance == [0]
+        and a.fast_dual == [1]
+        and a.expert_vc == ["inherit"]
+        and a.prompt_activation == [1]
+        and not (a.short_fourth or a.compare_prompt or any(a.dual_rows + a.pack_activation))
+        and (a.profile or not a.stalls)
+    ):
+        p.error("Use --short-pipeline with --dual --rows 128 --phases 2 --balance 0 --fast-dual 1")
     if a.expert_pipeline and (
         a.expert_pipeline[0] != "all_late2"
         or a.tail_plan != [0]
@@ -886,6 +904,29 @@ def main():
                                 for key in control:
                                     assert torch.equal(control[key], candidate[key]), (i, vc, key)
                                 print("late snapshots exact", i, vc, flush=True)
+                    if a.short_pipeline and phases == 2:
+                        for name in a.short_pipeline:
+                            opts = pipeline_cases.short_schedules()[name]
+                            with patch.object(Prompt, "short_reads", opts):
+                                print("short pipeline", name, opts, flush=True)
+                                candidate = run(
+                                    mesh,
+                                    layer,
+                                    b,
+                                    gold,
+                                    ckpt(f"layers.{i}.router_biases"),
+                                    n,
+                                    lambda key: ckpt(f"layers.{i}." + key),
+                                    a.profile,
+                                )
+                                assert control.keys() == candidate.keys()
+                                for key in control:
+                                    assert torch.equal(control[key], candidate[key]), (i, name, key)
+                                    assert torch.equal(
+                                        control[key].contiguous().view(torch.uint8),
+                                        candidate[key].contiguous().view(torch.uint8),
+                                    ), (i, name, key)
+                                print("short pipeline snapshots exact", i, name, flush=True)
                     if a.short_fourth and phases == 2:
                         for cut in (3, 24, 48, 96):
                             with patch.object(Prompt, "short_fourth", cut):

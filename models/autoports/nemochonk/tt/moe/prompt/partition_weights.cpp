@@ -6,6 +6,12 @@
 
 #include "partition_probe.hpp"
 #include "events.hpp"
+#ifdef NEMO_PLANE_ISSUE
+#if !defined(NEMO_DUAL_EXPERT) || defined(NEMO_READER_STORE) || NEMO_ROW_GATHER == 4
+#error "Independent plane issue needs the dedicated split expert reader"
+#endif
+#include "plane_dma.hpp"
+#endif
 #ifdef NEMO_SLOT_REUSE
 #include "slot_order.hpp"
 #include "sum_panels.hpp"
@@ -103,6 +109,9 @@ void kernel_main() {
 #endif
     events::Stalls waits;
     waits.start();
+#ifdef NEMO_PLANE_ISSUE
+    plane_dma::start();
+#endif
     for (uint32_t i = 0; i < groups; ++i) {
 #ifdef NEMO_LANE_PLAN
         static_assert(!MOE_BALANCE && !MOE_PAIRS && MOE_LANES == 3);
@@ -129,6 +138,9 @@ void kernel_main() {
             get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(2 + id / 64)) + (id % 64) * 96 * 896;
         // CB1 has 128 tiles per slot to alias the first 72 BF16 pages
         // during projection. The padding is never fetched or unpacked.
+#ifdef NEMO_PLANE_ISSUE
+        plane_dma::submit(i, src, fetch, waits);
+#else
         cb_reserve_back(1, 128);
         cb_reserve_back(2, 96);
         waits.charge(0);
@@ -160,7 +172,11 @@ void kernel_main() {
         }
 #endif
         waits.charge(2);
+#endif
     }
+#ifdef NEMO_PLANE_ISSUE
+    plane_dma::finish(groups, waits);
+#endif
 #ifdef NEMO_READER_STORE
     for (uint32_t i = groups > reader_store::lag ? groups - reader_store::lag : 0; i < groups; ++i) {
         store_group(i);

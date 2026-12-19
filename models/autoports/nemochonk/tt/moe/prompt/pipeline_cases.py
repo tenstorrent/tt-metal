@@ -1,5 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
-"""T4096 prompt trials and independent host checks of local slot reuse."""
+"""Prompt trials and independent host checks of local slot reuse."""
+
+
+def short_schedules():
+    front = dict(planner=True, parallel_input=True)
+    both = dict(front, lag=True)
+    return {
+        "planner": dict(planner=True),
+        "front": front,
+        "lag": dict(lag=True),
+        "front-lag": both,
+        "packet": dict(plane_issue=1),
+        "queue": dict(plane_issue=2),
+        "queue-large": dict(plane_issue=3),
+        "lag-queue": dict(lag=True, plane_issue=2),
+        "front-queue": dict(front, plane_issue=2),
+        "full": dict(both, plane_issue=2),
+        "full-pack": dict(both, plane_issue=2, pack=True),
+        "full-large": dict(both, plane_issue=3),
+    }
 
 
 def schedules():
@@ -24,6 +43,9 @@ def schedules():
         "norm32": (dict(compact, norm_l1=32), 0, 128),
         "norm24": (local, 0, 128),
         "norm24-pack": (local, 2, 128),
+        "packet": (dict(local, plane_issue=1), 0, 128),
+        "queue": (dict(local, plane_issue=2), 0, 128),
+        "queue-large": (dict(local, plane_issue=3), 0, 128),
         **{
             f"prefer{skew}{suffix}": (dict(local, prefer_lane=skew), pack, 128)
             for skew in (2, 4, 8)
