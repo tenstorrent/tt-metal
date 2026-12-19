@@ -286,7 +286,12 @@ def infer_unpack_out(
     # BFP2/BFP4/BFP8 inputs keep matching InDataFormat/OutDataFormat values;
     # the unpacker internally normalizes the datum into the BF16 source-register
     # representation before math consumes it.
-    if input_format in [DataFormat.Bfp4_b, DataFormat.Bfp2_b]:
+    if input_format in [
+        DataFormat.Bfp4_b,
+        DataFormat.Bfp2_b,
+        DataFormat.Bfp4,
+        DataFormat.Bfp2,
+    ]:
         return input_format
 
     if (
