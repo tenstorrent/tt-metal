@@ -131,6 +131,13 @@ bool can_use_sharded_optimized_factories(
         }
     }
 
+    // Both zero-copy factories bind each output shard to the corresponding input core.
+    // The general factory can write the requested shard mapping through its tensor accessor.
+    if (operation_attributes.output_mem_config.is_sharded() &&
+        operation_attributes.output_mem_config.shard_spec() != input_tensor.shard_spec()) {
+        return false;
+    }
+
     if (memory_layout == TensorMemoryLayout::BLOCK_SHARDED) {
         const auto& out_shard = operation_attributes.output_mem_config.shard_spec().value();
         const uint32_t tile_width = operation_attributes.tile.get_width();
@@ -167,10 +174,19 @@ bool can_use_sharded_optimized_factories(
     return true;
 }
 
+bool use_single_core(const TilizeDeviceOperation::operation_attributes_t& operation_attributes) {
+    return (operation_attributes.use_low_perf) || (!operation_attributes.use_multicore) ||
+           (operation_attributes.sub_core_grids.has_value() &&
+            (operation_attributes.sub_core_grids.value().num_cores() < 2));
+}
+
 // The legacy sharded optimized factory writes a sharded output with the input's shard spec and padded shape.
 bool output_keeps_input_padded_shape(
     const TilizeDeviceOperation::operation_attributes_t& operation_attributes,
     const TilizeDeviceOperation::tensor_args_t& tensor_args) {
+    if (!is_retile(operation_attributes, tensor_args) && use_single_core(operation_attributes)) {
+        return false;
+    }
     const auto output_layout = operation_attributes.output_mem_config.memory_layout();
     return output_layout != TensorMemoryLayout::INTERLEAVED && output_layout != TensorMemoryLayout::ND_SHARDED &&
            can_use_sharded_optimized_factories(operation_attributes, tensor_args);
@@ -400,10 +416,7 @@ TilizeDeviceOperation::program_factory_t TilizeDeviceOperation::select_program_f
         return ttnn::prim::TilizeMultiCoreBlockProgramFactory{};
     }
 
-    bool use_single_core = (operation_attributes.use_low_perf) || (!operation_attributes.use_multicore) ||
-                           (operation_attributes.sub_core_grids.has_value() &&
-                            (operation_attributes.sub_core_grids.value().num_cores() < 2));
-    if (use_single_core) {
+    if (use_single_core(operation_attributes)) {
         return ttnn::prim::TilizeSingleCoreProgramFactory{};
     }
 
