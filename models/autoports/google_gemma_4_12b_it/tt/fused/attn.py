@@ -228,7 +228,7 @@ def build_program(
                 n = min(nb, left)
                 segs += [addr, n * blk]
                 left -= n
-            delay = int(float(os.environ.get("GEMMA4_PRE2_DELAY_US", "0")) * 1350)
+            delay = int(float(os.environ.get("GEMMA4_PRE2_DELAY_US", "14")) * 1350)
             rd_rt[c[0]][c[1]] = [0xFFFFFFFE, p4banks[i], pre_tag_off, tag, kpre, p4page, delay, len(segs) // 2] + segs
     for w, c in enumerate(workers):
         rd_rt[c[0]][c[1]] = [

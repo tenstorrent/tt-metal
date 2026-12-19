@@ -120,9 +120,12 @@ PRELOAD_K = int(os.environ.get("GEMMA4_PRELOAD_K", "8"))
 # P4's O -> gate/up exchange and P1's wait for x
 P4_RING = int(os.environ.get("GEMMA4_P4_RING", "28"))
 # P2 of a sliding layer at B <= PRE2_MAXB reads the first PRE2_K blocks of the same layer's P4 weights into P4's ring
-# on its 24 cores (P2 workers avoid them then): P2 leaves DRAM mostly idle there (window-bounded KV reads)
-PRE2_K = int(os.environ.get("GEMMA4_PRE2_K", "20"))
-PRE2_MAXB = int(os.environ.get("GEMMA4_PRE2_MAXB", "4"))
+# on its 24 cores (P2 workers avoid them then), starting GEMMA4_PRE2_DELAY_US (default 14, fused/attn.py) into P2 so
+# P2's own KV reads go first: P2 leaves DRAM mostly idle there (window-bounded KV reads). Sweep (b1/4K, ms): off
+# 16.30, K=12 at 14 us 15.95, K=10 at 16 us 15.94, K=20 at 0 us 16.99 (P2's KV reads wait behind the preload);
+# B=4 slower with every setting tried (16.86 off vs 17.03-17.92)
+PRE2_K = int(os.environ.get("GEMMA4_PRE2_K", "12"))
+PRE2_MAXB = int(os.environ.get("GEMMA4_PRE2_MAXB", "2"))
 PRE2_TAG_BLOCK = 24  # P4 ring block whose start holds P2's tag (>= PRE2_K, < P4_RING)
 PRE_TAG2 = 0x60000
 P1_RING = int(os.environ.get("GEMMA4_P1_RING", "28"))
