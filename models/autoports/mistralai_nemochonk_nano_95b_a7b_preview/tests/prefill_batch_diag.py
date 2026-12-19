@@ -24,6 +24,31 @@ def h0(t):
     return ttnn.to_torch(ttnn.get_device_tensors(t)[0]).to(torch.bfloat16).reshape(-1, t.shape[-1]).clone()
 
 
+def hall(t):
+    """Every chip's tensor -> [chips, rows, W] bf16 host."""
+    return torch.stack([ttnn.to_torch(x).to(torch.bfloat16).reshape(-1, t.shape[-1]) for x in
+                        ttnn.get_device_tensors(t)]).clone()
+
+
+AR = []  # (row or None, input on every chip, output chip 0) per all_reduce call
+
+
+def hook_ar():
+    """model.all_reduce recorded: is the per-chip input already different, or does the all-reduce of identical
+    partials differ between the per-row and the batched call (a T-dependent reduction)?"""
+    from ..tt import model as M
+
+    ar_f = M.all_reduce
+
+    def ar(t, *a, **k):
+        out = ar_f(t, *a, **k)
+        if sum(1 for e in AR if e[0] == CUR["row"]) < 12:  # the first blocks only (host RAM)
+            AR.append((CUR["row"], hall(t), h0(out)))
+        return out
+
+    M.all_reduce = ar
+
+
 def hook(m):
     gdp_f, mqa_f, moe_f, dense_f, row_f = m.gdp.gdp_prefill, m.mqa.mqa_prefill, m.moe.moe_prefill, \
         glue.DenseFFN.__call__, m.prefill_row
@@ -98,17 +123,21 @@ def main():
         gst = g.model.caches["gdp"]
         snaps = {k: st.snapshot(5) for k, st in gst.items()}
         hook(g.model)
+        hook_ar()
         runs = {}
+        ars = {}
         for batched in (False, True):
             G.PREFILL_BATCH = batched
             for k, st in gst.items():
                 st.restore(snaps[k], 5)
             REC.clear()
+            AR.clear()
             g.prefill(tok, starts, lens, slots, pt, [True] * B)
             ttnn.synchronize_device(mesh)
             states = {k: (ttnn.to_torch(ttnn.get_device_tensors(st.conv)[0]).float(),
                           ttnn.to_torch(ttnn.get_device_tensors(st.rec)[0]).float()) for k, st in gst.items()}
             runs[batched] = (list(REC), states)
+            ars[batched] = list(AR)
             print(f"RES {'batched' if batched else 'per-row'}: {len(REC)} calls recorded", flush=True)
         (ra, sa), (rb, sb) = runs[False], runs[True]
         T = [lens[r] - starts[r] for r in range(B)]
@@ -152,6 +181,24 @@ def main():
             print(f"RES ffn {k:2d} {kind:5s} | g {max(s[0] for s in gs):.3g} ({max(s[1] for s in gs):.2g}, norm "
                   f"{max(s[2] for s in gs):.2g}) | z {max(s[0] for s in zs):.3g} ({max(s[1] for s in zs):.2g}, norm "
                   f"{max(s[2] for s in zs):.2g}) | per row z norm-rel {[round(s[2], 4) for s in zs]}", flush=True)
+        # all-reduces: per-row calls grouped by row (k-th call of a row = k-th call of the batched pass)
+        ar_rows = {r: [] for r in range(B)}
+        for row, xin, xout in ars[False]:
+            ar_rows[row].append((xin, xout))
+        nar = min(len(ar_rows[0]), len(ars[True]))
+        first_ar = None
+        for k in range(nar):
+            _, bin_, bout = ars[True][k]
+            ins = [stat(ar_rows[r][k][0][:, : T[r]], bin_[:, off[r]: off[r] + T[r]]) for r in range(B)]
+            outs = [stat(ar_rows[r][k][1][: T[r]], bout[off[r]: off[r] + T[r]]) for r in range(B)]
+            din, dout = max(x[0] for x in ins), max(x[0] for x in outs)
+            if k < 12 or (first_ar is None and dout > 0):
+                print(f"RES all_reduce {k:2d}: input (all chips) max|d| {din:.3g} | output max|d| {dout:.3g} "
+                      f"(rel {max(x[1] for x in outs):.2g})", flush=True)
+            if first_ar is None and dout > 0:
+                first_ar = (k, din, dout)
+        print(f"RES first all_reduce whose output differs: {first_ar} (call, input max|d|, output max|d|); an input "
+              f"max|d| of 0 there = the all-reduce itself is not row-invariant", flush=True)
         for k in sa:
             for j, name in ((0, "conv"), (1, "rec")):
                 per_slot = [stat(sa[k][j][s], sb[k][j][s]) for s in range(B)]
