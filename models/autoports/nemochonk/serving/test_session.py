@@ -38,6 +38,26 @@ class TestTeacherSession(unittest.TestCase):
             self.assertEqual(info[case.name]["fp32"]["all"]["kl_mean"], 0)
             self.assertEqual(info[case.name]["accepted"]["all"]["top1"], 1)
 
+    def test_last_page_across_buckets(self):
+        import json
+
+        from ..tt.prefix.cache import PrefixCache
+        from ..tt.prefix.test_cache import Bank
+        from ..tt.test_generator import engine
+        from .check_buckets import verify
+
+        model, gen, _, backend = engine(16, 4608)
+        gen.prefix = PrefixCache(Bank(backend, 32))
+        case = trajectory([dict(prompt=list(range(4097)), output=list(range(512)))], 512)[0]
+        with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            root = Path(folder)
+            session(model, [case], 4096, output=root, prime=True)
+            verify(model, case, gen.prefix.clip, 4096, root)
+            results = json.loads((root / "buckets_agent_0000.json").read_text())
+            self.assertEqual([row["active"] for row in results], [2, 4, 8, 9, 16])
+            self.assertEqual(results[-1]["rows"], list(range(16)))
+            self.assertTrue(all(row["final"] == 4607 and row["exact"] == 512 for row in results))
+
     def test_clipped_without_state(self):
         model, cache, backend = setup()
         cases = trajectory([dict(prompt=list(range(67)), output=[3])], 1)

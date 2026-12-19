@@ -128,6 +128,11 @@ def main():
     p.add_argument(
         "--bf16-head", action="store_true", help="Diagnostic control with the entire vocabulary projection in BF16"
     )
+    p.add_argument(
+        "--check-buckets",
+        action="store_true",
+        help="Replay a long session through every physical batch with short companions",
+    )
     p.add_argument("--compare", type=Path, help="Directory with accepted session_*.pt teacher logits")
     p.add_argument("--kv-tokens", type=int, help="Total requested pool, excluding per-user output guards")
     options(p)
@@ -152,6 +157,13 @@ def main():
     prefix_features(p)
     page_option(p)
     a = p.parse_args()
+    if a.check_buckets and not (
+        a.session
+        and len(a.directories) == 1
+        and a.capacity == 16
+        and not (a.load_log or a.check_inline or a.prefix_generated or a.prefix_tail)
+    ):
+        p.error("--check-buckets requires one B16 teacher session with full-page prompt snapshots")
     if a.check_inline and not (
         a.session
         and len(a.directories) == 1
@@ -245,6 +257,10 @@ def main():
                     return
                 for group, prime in cases:
                     session(model, group, a.chunk, accepted=a.compare, clip=vllm_tt_plugin.prefix_hit_clip, prime=prime)
+                    if a.check_buckets:
+                        from .check_buckets import verify
+
+                        verify(model, group[0], vllm_tt_plugin.prefix_hit_clip, a.chunk, Path("."))
                 return
             for directory in a.directories:
                 run(model, directory, a.chunk, a.limit, carry_dir=a.carry_dir)

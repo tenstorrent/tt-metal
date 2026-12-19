@@ -1,4 +1,4 @@
-Current item: Fit dispatch costs for SWE concurrency and inline checkpoints | Started 2026-12-19T05:12:20Z | Next: Test 240K end positions and audit completed SWE100 | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Check batch invariance at the final 245760-token page | Started 2026-12-19T05:15:52Z | Next: Review B16 expert-to-GDP staging and integrate paired timing | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3638,3 +3638,7 @@ A separate FP32 stream requested at 05:11 for 245248 + 512 tokens (5 idle-priori
 Estimate 0.10 h CPU, spent 0.06 h including exploratory fit. serving.fit_pool estimates base step by active count, context slope by physical trace, and a base plus per-32K slope per prompt trace. Intervals covering queued nonterminal prefills include the next asynchronous submission minus its modeled decode. GPQA198 1797648519 supplies narrow counts. T128 rarely occurs alone. A free fit incorrectly estimated −27.55 ms/32K for this trace due to correlation with larger trace costs. Anchor T128 at 52.449 and 57.307 ms from 1797655240 instead. Validate against the last third before refitting on all dispatches. This is a projection of service work. Tool delays, changes to prompts, actual shorter tails and asynchronous queueing still affect realized speed.
 
 - Partial 1797655417 sample, held out 413.15 s decode (+0.846%) and 151.64 s prefill (+0.129%). With 910 final rows and 1978 passes across 1101 prompt fragments, 852 final rows would remove one T128 pass through inline checkpoints. Estimated maximum savings 49.64 s of 439.41 s in prompt passes before extra writes and shorter-tail expert savings. Refit on complete jobs for concurrency estimates. Replay keeps prompt checkpoint locations unchanged and rejects partial calibration files. Tests 317 + 7.
+
+#### 05:17 UTC • End-of-context adapter check
+
+Use a restored long teacher with the same shuffled pages and short real-token companions through 2, 4, 8, 9 and 16 active rows. Rotate slots just before, at and just after page boundaries, including padded rows in B9. Compare all logits bitwise to the solo teacher on every step and verify that exact GDP prefix length was restored each time. Estimate 0.05 h CPU, actual 0.035 h including the CPU model double reaching the last row of its 4608-token test cache, 318 + 7 tests pass. Hardware estimate 0.025 h at 32K and 0.07 h at 240K. Use existing 32K during the separate 240K FP32 stream's host RAM wait.
