@@ -494,6 +494,19 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   - swe100: 96 of 100 trajectories were saved before the hang. rc_served6 resumes the run in the same directory
     (finished instances are skipped), then grades all 100.
   - Queued rc_served6 at 245c657479b: api, swe100 (resume), tb41-poc, tbsci-poc. tb_poc was withdrawn into it.
+- 20:2xZ MQA prefill results (MQA agent):
+  - SEL32 is default (0737a216ea8) after sel32_t5 PASS. The keep mask equals torch's (0 differences at L 2080/4128/8192)
+    and tau32 is bit-equal.
+    - Why: off vs on was KL mean 1.17e-3, top-1 98.75%, past the opt-in line, so it counts as an accuracy fix and stays on.
+    - Cost: +65-78% per MQA layer past 64K keys (210 vs 127 ms at 57344+8192; 431 vs 243 ms at 122880+8192); none at
+      32K (model prefill 7.0 vs 7.6 s). The selection's floor and a faster version are being bounded.
+    - Past 128K the chunked path keeps bf16 selection (known limit).
+  - l1s_bound1 FAIL: after the served warm-up, L1_SMALL is 20224 of 24576 B per bank against our 16384 limit. It does not
+    grow afterwards (+0 over traces, MQA buckets to 1M, repeat sweeps). Per-T-bucket CCLs dominate: all_gather 9600 B,
+    reduce_scatter 7424 B. Fix in progress: fixed-row pieces in common.all_reduce. The limit is unchanged.
+  - The ">128K LSE combine defect" is not in the combine. sdpa_stats2 vs fp32 torch: chunk stats are right, and an
+    empty chunk gets weight 0. The bias is one-call SDPA on long sparse masks (gain +0.8-1% at 2048 of 16-32K keys) on
+    the whole-key path at or below 128K. It is in every measured KL. Known limit.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
