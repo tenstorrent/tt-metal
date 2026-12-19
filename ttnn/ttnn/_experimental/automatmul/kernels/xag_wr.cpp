@@ -49,6 +49,12 @@ void kernel_main() {
     const uint32_t rdy_x = get_arg_val<uint32_t>(5);
     const uint32_t rdy_y = get_arg_val<uint32_t>(6);
     size_t conn_arg = 7 + 2 * NGATE;
+#ifdef XAG_F2D
+    // GCL9 (DESIGN.md 2.89): the neighbour's 2D fabric node (chip, mesh) ahead of the fabric connection's args
+    [[maybe_unused]] const uint32_t f2d_chip = get_arg_val<uint32_t>(conn_arg);
+    [[maybe_unused]] const uint32_t f2d_mesh = get_arg_val<uint32_t>(conn_arg + 1);
+    conn_arg += 2;
+#endif
     volatile tt_l1_ptr uint32_t* arr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arr_addr);
     volatile tt_l1_ptr uint32_t* rdy = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rdy_addr);
     volatile tt_l1_ptr uint32_t* filled = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_FILLED));
@@ -69,6 +75,17 @@ void kernel_main() {
     PacketHeaderPool::reset();
     volatile PACKET_HEADER_TYPE* hdr = PacketHeaderPool::allocate_header();
     volatile PACKET_HEADER_TYPE* hdr2 = PacketHeaderPool::allocate_header();
+#ifdef XAG_F2D
+    // GCL9 (DESIGN.md 2.89): both headers' 2D routes once (the ready increment, then the separate arrival increments
+    // of 4-tile packets alternate between them): the multicast gather's line range (its ready range is the same), else
+    // one hop to the neighbour. The API calls below set only their NoC command (their hop arguments are 1D-only)
+#ifdef XAG_MC
+    f2d_route(hdr, f2d_chip, f2d_mesh, MC_RA);
+#else
+    f2d_route(hdr, f2d_chip, f2d_mesh, 0);
+#endif
+    f2d_copy(hdr2, hdr);
+#endif
 
     // 1. ready handshake
 #ifdef XAG_MC
@@ -286,6 +303,24 @@ void kernel_main() {
             if (j == SEQ_PHB) {
                 DeviceTimestampedData("XG_PHB", j);
             }
+#if defined(XAG_MC) && defined(XAG_PACE)
+            // GCL11 (DESIGN.md 2.90): the paced line multicast. This worker's own packet j leaves only once the
+            // farthest upstream source of its direction (MC_SRC[NSR - 1], counted on this core) has landed j - PACE
+            // packets here, so every slice crosses the busiest link at about its fair share. Unpaced, a router serves
+            // its worker channel first in each pass (router_sender.hpp), which starves the far slices until the near
+            // workers finish; every die's first K block needs every slice, so the matmul waited for the far slices'
+            // first half until the gather's end
+            if constexpr (NSR > 0) {
+                const uint32_t need = j > PACE ? j - PACE : 0u;
+                const uint32_t cap = mc_total(NSR - 1);
+                const uint32_t lim = need < cap ? need : cap;
+                while (*src_cnt(NSR - 1) < lim) {
+                    if constexpr (GATES) {
+                        poll_gates();
+                    }
+                }
+            }
+#endif
             while (*filled <= j) {
                 if constexpr (GATES) {
                     poll_gates();

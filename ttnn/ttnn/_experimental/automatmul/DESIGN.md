@@ -15728,7 +15728,6 @@ and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6`
   46 / 46 forms with fabric off and with FABRIC_BIT=1 (check_program_all_tables on every pipe program). The 12 new ones: MCAST DRAM / L1 interleaved,
   fabric bit, PIPE_SWAP, the plant, bias + untilize, transpose_a, M 512 (G 1), by price / forced DIRECT, the gather
   GKORD, NOBLKZ.
-
 ### 2.85 GDDR6 page locality at a DRAM door (GDDR1, 2026-12-19)
 A closed-form, fitted-constant-free door term for the time the GDDR controller loses when a request reopens a bank on
 another row (`model/dram_door.{hpp,cpp}`, namespace `noc::gddr`). One function for reads and posted writes. It is NOT
@@ -15789,10 +15788,303 @@ wired into any price yet: the TINY successor (il reads) and NAT20 (row-major wri
   here) run at 0.6-0.76: two AXI ports interleave at the controller, not priced here. Refresh (tRFCpb 65 ns per tREFIpb
   119 ns) is hidden by the scheduler for these patterns and stays in CH_GBPS. Read <-> write mixing: door_mix_ns (W->R
   WL + tBURST + tWTR) is separate; R->W needs the controller's CL (undocumented).
-- **Discriminating probe (designed, not run):** scratchpad/gddr1/probe/mk_gddr1.py, il_probe mode 10 (GDDR2 tooling):
+- **Discriminating probe (run as 296529, below):** scratchpad/gddr1/probe/mk_gddr1.py, il_probe mode 10 (GDDR2 tooling):
   8 sources at one door, 2 KiB at stride 16 KB, fixed kt offsets: lock (0) / near (r) / far8 (8 r) / half / u32 (spread 23,
   no multiple of 8), plus 1088 B lock / far8. Fixed-offset predictions: 32 / 32 / 66 / 37.1 / 32 ns per request. far8 at
   ~0.49 of lock and u32 at lock's rate = the GDDR term; no movement = the loss is NoC-side.
+
+- **Probe 296529 (Galaxy bh-glx-110-a09u02, dies 0 / 1, 2026-12-19; scratchpad/gddr1/probe, res296529): the in-order
+  adjacency charge is REFUTED.** il_probe mode 10, 8 sources on bank 2's door, 2 KiB at a 16 KB stride, fixed kt offsets,
+  equal shares (each source 345.6-358 cycles a request). AICLK measured in the run 1347 / 1346 MHz (CLK_long: span and
+  host-time differences), so 2 KiB at 64 GB/s = 43.1 cycles.
+  | case (x lock, die 0 / 1) | measured | predicted |
+  | lock (door 47.40 B/clk = 63.8 GB/s, 99.7 % of the pins) | 1.000 | 1.000 |
+  | near (heads on 8 different pairs) | 1.000 / 1.000 | 1.000 |
+  | far8 (every head on one pair, 8 rows) | 1.017 / 1.035 | 2.062 |
+  | half | 1.003 / 1.003 | 1.159 |
+  | u32 (spread 23, no reopen) | 1.000 / 0.999 | 1.000 |
+  | 1088 B far8 | 1.010 / 1.005 | 1.406 |
+  | S lock / near / far8 (4 sources NoC0 + 4 NoC1, two AXI ports) | 1.000 / 1.000 / 1.004-1.009 | (no term) |
+  The controller hides cross-stream row reopens almost completely (the MPFE's per-port buffers + the reorder see past
+  the next request), and two AXI ports on one bank cost nothing. So GDDR row locality does NOT explain DOOR2's depth
+  effect (1.07-1.21) or TINY7's pcn table; the mechanism is NoC-side (TINY9's start-up starvation / unequal shares).
+  N1 lock (all 8 on NoC1): the same total door time (span 86.2k vs 84.2k cycles) but very unequal shares (sources end at
+  51.8k / 76.4k / 86.2k: the NoC1 door's arbitration favours some sources), the drift input DOOR2 / TINY lack.
+  Decision: dram_door.cpp no longer charges (a); only (b), the periodic own-stream bank-rate bound (E's single-bank
+  strides), remains, so the il term and NAT20's rows term are 0. Do not wire (a) back without a window model that
+  reproduces far8. Open: GDDR 291878 F (8 experts ~527 KB apart, 16 sources, 1088 B: -25 %) is not explained by either.
+
+### 2.89 The gather on the 2D fabric header: FABRIC_2D runs automatmul's fused / split all-gather (GCL9, 2026-12-19)
+
+Branch `tcheda/automatmul-gcl9` (from f178cfd74da). Open item GCL-6 (§4): under FABRIC_2D automatmul's all-gather was
+ttnn.all_gather + its matmul (an extra op), while tt-metal's all_gather_minimal_matmul_async runs fp32 and bf16 x there
+untransposed at 2 links x 5 or 1 link x 9 workers (GCL7 296276, §2.83): a native-bar miss for every x dtype under a 2D
+fabric. [D] = from source, [K] = counted, [M] = measured, [H] = a hardware constant measured in isolation.
+
+**How tt-metal sends under FABRIC_2D [D]** (all_gather_minimal_matmul_async: `dm_in0_sender.cpp`,
+`matmul_dataflow_common.hpp` allocate_and_init_packet_headers / forward_half_block_to_fabric_neighbor): store-and-forward,
+each packet a 1-hop unicast to the neighbour's fabric node (chip, mesh) through a fabric mux core; the route is set
+once per header by the mesh API's *_set_state (fabric_set_unicast_route: the destination-major routing table's action
+map widened into the header), the per-packet calls update only the NoC addresses (with_state). No multicast; an entry
+announce to the neighbour replaces the 1D ring barrier.
+
+**The 2D header [D]** (`fabric_edm_packet_header.hpp`): under ROUTING_MODE 2D the kernels' PACKET_HEADER_TYPE is
+HybridMeshPacketHeader (60 B of fixed fields plus a [Y | X] action map, 80 / 96 / 112 / 128 B by the mesh's map size: an
+8 x 4 Galaxy 80 B), and its to_chip_unicast / to_chip_multicast are empty: a 1D kernel compiled under 2D sends packets
+with no route. The command fields (offset 0) are the 1D header's; the map follows them, so the 1D per-packet code (which
+writes only command fields) is correct once each header carries its map. The ERISC router is the same program (its
+local writes on NoC1, edm_to_local_chip_noc: the door rule, X7, is unchanged), the payload is the same 4352 B, and a
+worker connects to a router directly as under 1D (append_fabric_connection_rt_args takes the 2D forwarding direction).
+
+**The port (XAG_F2D).**
+- **Groups.** ring_of: under a 2D config a group whose consecutive ranks are intra-mesh fabric neighbours
+  (are_intra_mesh_neighbors; every axis of the Galaxy 8 x 4) is a chain: its links, eth channels and segments are the
+  1D gather's (forwarding links per neighbour pair), a ring where the fabric joins its ends (a torus axis), else a line
+  (FABRIC_2D). RingGeo::f2d, hdr_b (get_tt_fabric_packet_header_size_bytes). A group that is not a chain keeps GCL2's
+  route (L 0).
+- **Routes.** Every worker sends in one direction (its fabric connection's): the host passes the neighbour's (chip,
+  mesh) as runtime args (the same binary on every group of an axis) and the eth direction as XAG_F2D_DIR. The reader
+  routes slot 0's header once (f2d_route: fabric_set_unicast_route to the neighbour; the multicast gather on a line:
+  fabric_set_mcast_route with its range in that direction, anchored at this chip; a group on one axis has a
+  one-dimensional route, so the dimension order is trivial) and copies the header to the other slots (f2d_copy: the
+  map encode, a table walk, once per worker); the sender routes its ready / increment header and copies it to the
+  second. Per packet nothing changes: the 1D calls' hop arguments are ignored by the 2D header.
+- **Slot.** XAG_POFF = the header plus the slot words, 64 B aligned (80 B header: 128 for 1-, 2- and 4-tile packets; 96
+  B: 192 for 4-tile), host gather_poff; 1D programs keep 64 / 128 and are token-identical.
+- **Scope.** The multicast gather runs on 2D lines only (one range per worker: asserted); a 2D torus ring keeps
+  store-and-forward even under CCL_MC=1 (two ranges would need two maps per packet). The reduce-scatter stays
+  tt-metal's under 2D (one link, Linear: unchanged; tt's own fused MMRS hangs there, T-7). fp32 x: the 1-tile
+  store-and-forward gather, as under 1D. A prepared (K-permuted) weight is now served under 2D (was refused).
+- **Kernel rules.** Unchanged by construction: the same RISCs / NoCs per worker, no read inside an open multicast,
+  static VCs, the routers' NoC1 doors (the same router program), posted local copies with the fence, NoC1 DRAM reads
+  split under the fabric bit (the bit is set for any fabric config).
+- **Price.** The same mechanisms (§2.55, §2.83): a packet's NoC flits from the worker to its router ceil((hdr_b +
+  payload) / 64) (one flit more at 80 B); the multicast link's time per packet max(FAB_FWD_CYC_2D, the link law).
+- **The router under FABRIC_2D [H]** (test_tt_fabric, topology Mesh, one sender, one link, 20011 packets per point,
+  Galaxy a09u20, job 296582, GCL7's tests of 295539; AICLK cycles per packet):
+
+  | test | 256 B | 1024 B | 2048 B | 4096 B | 4352 B |
+  |---|---|---|---|---|---|
+  | unicast 1 hop | 126.7 (1D 117.2) | 128.6 (117.0) | 131.5 (117.6) | 229.8 (232.5) | 243.0 (246.5) |
+  | unicast 7 hops | 164.0 (118.1) | 167.0 (118.5) | 171.1 (119.2) | 229.2 | - |
+  | multicast 7 hops | 180.9 (149.2) | 182.8 (149.5) | 187.2 (150.0) | 228.9 (232.7) | 242.1 (246.4) |
+  | multicast 3 hops E (axis 1), scatter, fused increment (4096) | - | - | - | 231.6, 228.7, 228.9 | - |
+
+  The 2D router forwards a packet per hop in more cycles (multicast 187.2 vs 150: FAB_FWD_CYC_2D, the 2 KiB point as
+  GCL7 took 150.0), and its link law is the 1D one within 1.5 % (the 80 B header costs nothing measurable), so the
+  4096 / 4352 B packets of the gathers stay link-bound (229.8 / 242.6 > 187.2); only packets under ~3.2 KiB (bf4 x
+  4-tile, 2304 B) price at the forwarding floor. (The line all-to-all of 295539 is a full-mesh all-to-all under topology
+  Mesh, not comparable.) Collective audit after the constant: 55 of 143 2D prices move (the bf4 calls), 0 picks.
+- Debug hook CCL_F2D=0 (A / B): GCL2's route on every 2D group.
+
+**Offline checks (1eea500654a).**
+- Collective audit (krn_audit_tern with the VC-map check, fabric bit on): the 174 1D cases' programs identical to the
+  head's (0 diffs). 2D (f2d=80, f2d=96 harness options, both axes, lines and rings): 143 cases / 2000 programs, doors
+  clean under both tables, 0 lock exposures, fence clean, no AMM_IN1_VCMAP; picks identical to the same calls under 1D,
+  prices up to +1.9 % (the header bytes).
+- Every XAG_F2D kernel config class of that audit (44: reader / sender, multicast / store-and-forward, 1- / 2- / 4-tile,
+  natural / absolute G, the 4-die ring kernels, line ends, POFF 128 / 192) compiles with the JIT's flags
+  (riscv-tt-elf-g++, ROUTING_MODE 162, route buffer 20 / 36): 0 warnings.
+
+**Device results: ABBA under FABRIC_2D (Galaxy 296582, a09u20, tree 9115aa3525d).** Every AG shape of the release bench,
+S 512-4096, x bf8 and bf16, both axes (axis 0 lines of 8, l70_ff2 axis 1 lines of 4), arms a / old a (CCL_F2D=0: the
+pre-GCL9 route, ttnn.all_gather + automatmul's matmul) / tt a / tt b / old b / b; tt's candidates: its untransposed 2D
+configs (tt_2x5, tt_1x9), its default transposed config (tt_fused: refused under 2D, 80 / 80 "the transposed grid is not
+ported"), the tuned table (8 refused), all_gather + linear / minimal_matmul (tt_split / tt_split_mm); us, ours (mean of
+a / b) / old route / tt's best (which):
+
+| op x | S 512 | 1024 | 2048 | 4096 |
+|---|---|---|---|---|
+| g3l8 bf8 | 97.9 / 110.9 / 121.9 2x5 (0.803) | 188.2 / 200.2 / 211.9 2x5 (0.888) | 350.2 / 386.2 / 410.3 2x5 (0.854) | 719.5 / 726.0 / 763.0 2x5 (0.943) |
+| q_gdn_in bf8 | 142.2 / 158.6 / 200.2 2x5 (0.710) | 270.5 / 295.0 / 352.9 split_mm (0.766) | 520.7 / 532.2 / 731.9 split_mm (0.711) | 1035.9 / 1004.2 / 1335.6 2x5 (0.776) |
+| q_attn_qkv bf8 | 138.3 / 156.4 / 173.4 2x5 (0.798) | 267.1 / 318.5 / 326.7 2x5 (0.817) | 517.1 / 549.6 / 616.2 2x5 (0.839) | 1036.3 / 1002.5 / 1118.5 2x5 (0.927) |
+| q_gdn_out bf8 | 106.5 / 115.5 / 114.9 split (0.927) | 192.0 / 200.2 / 208.4 split (0.921) | 389.1 / 376.0 / 400.4 split (0.972) | **782.0** / 706.3 / 751.0 split (**1.041**) |
+| l70_ff2 bf8 | 79.0 / 79.1 / 90.6 2x5 (0.872) | 137.1 / 143.0 / 156.1 2x5 (0.878) | 260.1 / 273.9 / 292.9 2x5 (0.888) | 446.8 / 501.0 / 536.3 2x5 (0.833) |
+| g3l8 bf16 | 140.5 / 160.3 / 176.2 2x5 (0.797) | 267.8 / 296.1 / 327.2 2x5 (0.818) | 535.7 / 557.1 / 641.5 2x5 (0.835) | 1068.5 / 1077.8 / 1204.7 split_mm (0.887) |
+| q_gdn_in bf16 | 179.6 / 202.6 / 250.2 split_mm (0.718) | 334.4 / 392.1 / 464.2 split_mm (0.720) | 668.3 / 766.4 / 930.1 2x5 (0.718) | 1320.5 / 1500.8 / 1800.1 2x5 (0.734) |
+| q_attn_qkv bf16 | 174.2 / 200.4 / 214.0 2x5 (0.814) | 333.8 / 400.4 / 398.3 2x5 (0.838) | 667.7 / 759.9 / 768.0 2x5 (0.869) | 1324.8 / 1502.6 / 1492.1 2x5 (0.888) |
+| q_gdn_out bf16 | 154.9 / 182.4 / 191.4 2x5 (0.809) | 312.8 / 324.3 / 339.8 split_mm (0.920) | 632.9 / 616.4 / 667.7 split_mm (0.948) | **1268.9** / 1203.7 / 1253.5 split_mm (**1.012**) |
+| l70_ff2 bf16 | 101.6 / 111.2 / 124.5 2x5 (0.816) | 192.2 / 201.3 / 228.4 2x5 (0.841) | 312.2 / 385.1 / 438.4 2x5 (0.712) | 618.1 / 750.9 / 828.2 2x5 (0.746) |
+
+- Every pick ran the fused multicast gather on the 2D header. 38 of 40 at or below tt's best (geomean 0.836; the old
+  route 0.903). tt's fused 2D op is slower than ours everywhere (its best config 2x5; 1x9 1.5-1.7x slower).
+- **Over tt: q_gdn_out S 4096 (bf16 1.012, bf8 1.041), behind tt's own split (all_gather + minimal_matmul / linear).**
+  The ABBA spread there is under 0.5 % (ours a / b 1268.9 / 1268.8, 779.9 / 784.1; tt_split_mm a / b 1260.0 / 1253.5,
+  tt_split 751.4 / 751.0). The same cells were the tightest under FABRIC_1D (GCL7 295845: 0.965 / 0.988), and our fused
+  2D gather there is ~5 % slower than our 1D one on the same node (1208.5 / 743.1 under 1D). The old route (tt's 2D
+  all_gather + automatmul's matmul, 1203.7 / 706.3) beats both: the gather-bound shape's fused program loses to a
+  sequential gather + matmul where tt's standalone 2D gather runs near the link rate. Mechanism and fix: §2.90 (GCL11).
+
+**Device results: correctness under FABRIC_2D (Galaxy 296583, a09u20, tree 9115aa3525d).**
+- test_automatmul_ccl_io.py test_fabric_2d (both axes x fused / split / priced x bf16 / bf8 / fp32 x in place and bf8 /
+  bf16 prepared, two calls each; every call's programs FusedAG / AllGather, never tt_all_gather; the RS still tt's): 30
+  pass / 0 fail. The AG suites under FABRIC_2D (AMM_IO_F2D=1: test_ag_x_dtype, test_ag_options, both axes): 64 pass / 0
+  fail.
+- 100 k consumer race (p_race_gcl2c.py topo f2d, both axes, consumers on NoC0 and NoC1, comparator check first): the
+  priced gather on 9 paths (bf8 x 4-tile multicast, bf16 2-tile multicast, the one-chunk bf16 S 4096, bf4 x with a
+  prepared weight's absolute G, a fused bias, fp32 x 1-tile fused and split, the bf16 and bf8 standalone gathers), the
+  store-and-forward gather forced (CCL_MC=0: bf8, bf16, go16_1c, fp32) and the workers' RISCs swapped (CCL_SWAP=1): 32
+  records, 3.2 M producer calls, 0 bad words on either consumer NoC, PCC >= 0.99997, comparator checks 1.
+
+### 2.90 The paced line multicast: a worker's own packet waits for its farthest upstream source (GCL11, 2026-12-19)
+
+Branch `tcheda/automatmul-gcl11` (from GCL9's aa205ad03e0). Open item GCL9-1 (§2.89): under FABRIC_2D q_gdn_out S 4096
+ran over tt (bf16 1.012, bf8 1.041) and S 2048 / 4096 over the head's route (ttnn.all_gather + automatmul's matmul,
+CCL_F2D=0). [D] = from source, [K] = counted, [M] = measured.
+
+**Diagnosis offline [K, M].** The 1D and 2D programs of these cells are the same but for XAG_F2D, the slot's payload
+offset (128 vs 64 B) and the route: the same packets (bf16 2-tile 4096 B, bf8 4-tile 4352 B), 2 links, 2 workers per
+direction per die, 12 slots, line ranges n - 1 - r / r; the 80 B header adds ~1.7 link cycles per packet. Against the
+planner's prices, every q_gdn_out cell of 296582 measured fused = the priced gather + the fused grid's matmul within
+1-6 % (bf16 S 4096: 931.8 + 329.4 = 1261 vs 1268.9 us; bf8: 532.5 + 199.7 = 732 vs 782), i.e. no overlap, while the
+fused price (fair-share gates: every source's packets land at 1 / (n - 1) of the busiest link) is 15-20 % lower; the
+1D runs (295845) show the same within ~4 %.
+**Mechanism [D].** The router's sender visits its worker channel first in each pass, then its forwarding channels
+(router_sender.hpp), and all of a VC's sender channels share the remote receiver's free slots: under load the local
+worker takes each freed slot, so on a line each link serves its own die's worker before the traffic from upstream, the
+far slices are starved until the near workers finish, and a die's first K block (the in0 gates are K-block-major and
+need every slice: K 6144 / kbw 12 = 2 K blocks per slice) waits for the far slices' first half until about the end of
+the gather. The matmul then runs after the gather.
+
+**Fix (XAG_PACE, xag_wr.cpp).** A multicast worker on a line sends its own packet j only once its farthest upstream
+source (MC_SRC[NSR - 1]; its counter is on this worker's own core) has landed j - PACE packets here, polling its gates
+while it waits. Every slice then crosses the busiest link at about its fair share, which is what the fused price
+already assumes. PACE = GAG_PACE = 32 packets (at least 2 CH, so the counter's increment stride never stalls it; small
+against a K block's 96-384 packets per link). No deadlock: the farthest source is unpaced and its packets travel on
+forwarding channels, which a waiting worker does not hold. Default on under a 2D fabric's lines; 1D lines and every
+ring are unchanged (token-identical); debug hook CCL_PACE=0 / <lag> (A / B: off, or on under either fabric).
+Prices unchanged.
+
+**Offline checks (b3e7c94d498).** 1D collective audit (174 / 2159 programs) and krn 830 off / on: identical to
+aa205ad03e0. 2D audit (143 / 2000 programs): the 55 line-multicast cases differ only by -DXAG_PACE=32 on xag_wr, doors
+clean under both tables, 0 lock exposures, fence clean, prices and picks unchanged. The paced sender compiles with the
+JIT's flags (riscv-tt-elf-g++, 2D and 1D routing, 7 classes, 0 warnings). lint_rm ok.
+
+**Device results (Galaxy 296948, a09u02, tree b3e7c94d498).**
+- 100 k consumer race, FABRIC_2D, both axes, consumers on NoC0 and NoC1, comparator check first, the paced path:
+  bf8x_fused, nat_fused, go16_1c (bf16 S 4096 gdn_out), bf8x_go: 8 records, 800 k producer calls, 0 bad words, PCC
+  >= 0.999994, comparator checks 1. test_fabric_2d: 30 pass / 0 fail.
+- ABBA (a / old a / tt a / tt b / old b / b), us; pick (paced) / the head's route (CCL_F2D=0) / tt's best; GCL9's
+  unpaced pick on a09u20 (296582) for reference (the CCL_PACE=0 arms of this job were refused by the Python layer's
+  known-hook check, fixed in 91925de1c27; the head's route agrees across the two nodes within 0.1-2 %):
+
+  | cell | paced pick | head's route | tt best | pick / tt | pick / route | unpaced (296582) |
+  |---|---|---|---|---|---|---|
+  | q_gdn_out bf16 S 2048, axis 0 | 572.3 | 616.8 | 667.7 split | 0.857 | 0.928 | 632.9 |
+  | q_gdn_out bf16 S 4096, axis 0 | 1146.4 | 1204.3 | 1253.4 split_mm | 0.915 | 0.952 | 1268.9 |
+  | q_gdn_out bf8 S 2048, axis 0 | 362.2 | 368.7 | 400.3 split_mm | 0.905 | 0.982 | 389.1 |
+  | q_gdn_out bf8 S 4096, axis 0 | 733.8 | **700.6** | 751.0 split | 0.977 | **1.047** | 782.0 |
+  | q_gdn_out bf16 S 2048, axis 1 | 460.2 | 537.9 | 575.6 split_mm | 0.800 | 0.855 | - |
+  | q_gdn_out bf16 S 4096, axis 1 | 916.1 | 1049.0 | 1103.6 split_mm | 0.830 | 0.873 | - |
+  | q_gdn_out bf8 S 2048, axis 1 | 281.6 | 386.0 | 396.4 2x5 | 0.710 | 0.730 | - |
+  | q_gdn_out bf8 S 4096, axis 1 | 564.2 | 750.9 | 745.5 2x5 | 0.757 | 0.751 | - |
+  | q_gdn_in bf8 S 4096, axis 0 | 1001.4 | 1002.2 | (1335.6, 296582) | - | 0.999 | 1035.9 |
+  | q_attn_qkv bf8 S 4096, axis 0 | 1001.4 | 1003.0 | (1118.5, 296582) | - | 0.998 | 1036.3 |
+
+  a / b spread <= 0.6 %. Pacing takes 6-10 % off the gather-bound cells (bf16 S 4096 1268.9 -> 1146.4, now under the
+  unpaced FABRIC_1D pick of the same node, 1208.6) and 3 % off the gdn_in / qkv bf8 S 4096 cells. Every cell is under
+  tt. One cell stays over the head's route: q_gdn_out bf8 S 4096 on axis 0 (733.8 vs 700.6; priced 619.9, so the 2D
+  4-tile path still misses ~18 %: GCL11-1, §4).
+- FABRIC_1D lines, the 1D default (unpaced), same node: q_gdn_out bf16 2048 / 4096 598.5 / 1208.6, bf8 360.5 / 737.5
+  (the 1D CCL_PACE=32 arms were refused by the same check; pacing 1D lines is not measured: stays off).
+
+**On the transposed fused AG (int-v e3a143587c9 + the fix = 979e5e344e9; Galaxy 296966 / 296991, a09u02).** GCL6's
+transposed plans move 48 of the 143 2D picks (21 transposed multicast on lines, all paced: the 2D audit differs from
+int-v only by XAG_PACE on the 55 line-multicast cases).
+- 100 k consumer race under FABRIC_2D with the transposed plan forced (CCL_TR=2; offline every case is a transposed
+  multicast fused plan): bf8x_fused, nat_fused, go16_1c, bf8x_go, qkv16_1024, both axes, consumers on NoC0 and NoC1:
+  10 records, 1 M producer calls, 0 bad words, PCC >= 0.999994, comparator checks 1. test_fabric_2d 30 / 30.
+- ABBA (a / CCL_TR=0 a / CCL_F2D=0 a / tt a / tt b / CCL_F2D=0 b / CCL_TR=0 b / b), us, pick / untransposed / the
+  head's route / tt's best (16 of the 18 lines' picks transposed; bf8 q_gdn_out / q_gdn_in S 1024 untransposed):
+
+  | cell | pick | CCL_TR=0 | CCL_F2D=0 | tt | pick / tt |
+  |---|---|---|---|---|---|
+  | g3l8 bf16 1024 / 2048 / 4096 | 239.2 / 477.8 / 1002.8 | 248.7 / 501.3 / 1004.5 | 300.1 / 562.3 / 1081.5 | 325.4 / 636.7 / 1215.7 | 0.74 / 0.75 / 0.82 |
+  | l70_ff2 bf16 1024 / 2048 / 4096 (axis 1 lines) | 183.1 / 288.5 / 569.0 | 187.2 / 295.2 / 583.4 | 220.8 / 377.9 / 751.1 | 228.8 / 437.3 / 825.8 | 0.80 / 0.66 / 0.69 |
+  | q_attn_qkv bf16 1024 / 2048 / 4096 | 311.6 / 640.6 / 1233.6 | 310.9 / 641.7 / 1255.8 | 400.4 / 754.7 / 1501.3 | 405.6 / 787.3 / 1503.5 | 0.77 / 0.81 / 0.82 |
+  | q_gdn_out bf16 1024 / 2048 / 4096 | 267.4 / 534.7 / 1083.4 | 280.8 / 572.1 / 1147.4 | 324.6 / 617.3 / 1205.8 | 347.0 / 667.5 / 1261.7 | 0.77 / 0.80 / 0.86 |
+  | q_attn_qkv bf8 1024 / 4096 | 275.6 / 1002.3 | 275.0 / 1001.9 | 307.4 / 1003.7 | 320.9 / 1123.3 | 0.86 / 0.89 |
+  | q_gdn_in bf8 1024 / 4096 | 280.9 / 1001.8 | 282.0 / 1001.8 | 294.2 / 1003.2 | 334.2 / 1336.3 | 0.84 / 0.75 |
+  | q_gdn_out bf8 1024 / 4096 | 180.0 / **744.6** | 180.3 / 747.8 | 200.2 / **701.9** | 207.2 / 751.3 | 0.87 / 0.99 |
+  | l70_ff2 bf16 1024, axis 1 rings of 4 (FABRIC_2D_TORUS_X) | **153.7** (fused, transposed) | **151.7** (split) | 166.8 | 177.0 | 0.87 |
+
+  Every pick is under tt. Paced + transposed q_gdn_out bf16 S 4096 1083.4 (0.86 of tt, 0.90 of the route). Over an
+  arm: q_gdn_out bf8 S 4096 over the head's route (1.061: GCL11-1, the transposed plan does not change it); the
+  ring-of-4 flip l70_ff2 bf16 S 1024 on the torus (fused 153.7 vs CCL_TR=0's split 151.7, 1.013; one CCL_TR=0 round;
+  priced 145.9 vs 158.4: GCL11-2, §4); q_attn_qkv S 1024 bf16 / bf8 1.002 vs CCL_TR=0, a tie (the paired rounds differ
+  in sign: a 308.45 / 308.58, b 314.73 / 313.20; bf8 a 275.43 / 278.68, b 275.82 / 271.31).
+
+**GCL11-1, the bf8 S >= 2048 line regime (gcl11v2; Galaxy 297041, a09u02, tree 5377181d5a9 on head 641c2ba304a).**
+- **Where the time goes [M].** Zone stamps of the fused call (q_gdn_out axis 0 S 4096, eager, the device profiler; the
+  first gather send to the last arrival on any die): bf8 paced 681 us, unpaced 758, paced at CH 32 649; bf16 paced
+  1059, unpaced 1144. tt's ttnn.all_gather alone (tt_ag, the head's route's gather, 2 links): bf8 551.4, bf16 1022.1.
+  Per packet on the busiest link (7 slices x 384 / 768 packets per link): ours bf8 0.241 us (CH 8) / 0.227 (CH 32), bf16
+  0.197; tt's 0.205 / 0.190; the link law 0.185 / 0.175 (1.33 GHz). The matmul after the last gate (bench total - span)
+  is ~60 us (paced), so the fused call is now gather-bound, and the bf8 gather is the loss: 4-tile multicast packets
+  cost 18-24 % over tt's 1-hop store-and-forward gather (bf16: 4 %).
+- **Mechanism, part known [D, H].** A 4-tile packet's arrival increment is its own flushed multicast atomic, forwarded
+  by every router of the range at the 2D forwarding floor (FAB_FWD_CYC_2D 187.2 cycles, §2.89): every CH = 8 packets
+  that adds 187.2 / 8 = 23 cycles per data packet on the busiest link; CH 32 cuts it to 6. Measured CH 8 -> 32: -17
+  cycles per packet (0.241 -> 0.227 us), the prediction. The rest (~65 cycles per 4352 B packet over the link law, ~30
+  per 4096 B) is the 2D routers' merged-stream forwarding (a router's sender alternating its worker and forwarding
+  channels under FABRIC_2D; tt's 1-hop gather never forwards): not isolated (GCL11-1).
+- **Fix: CH = GAG_CH_2D = 32 on 2D lines** (the pace lag max(32, 2 CH) = 64). Default under FABRIC_2D lines; 1D and
+  rings keep 8; hook CCL_CH=n. 100 k race on it (CCL_CH=32: bf8x_fused, nat_fused, go16_1c, bf8x_go, both axes, both
+  consumer NoCs): 8 records, 0 bad words, PCC >= 0.999994, comparator 1.
+- **ABBA (a / route a / CH 32 a / unpaced a / tt a / tt b / unpaced b / CH 32 b / route b / b), us**; the shipped
+  pick is the CH 32 arm (the a / b arms ran CH 8):
+
+  | cell (x bf8) | pick (CH 32) | CH 8 | unpaced | head's route | tt_ag | tt best | pick / route | pick / tt |
+  |---|---|---|---|---|---|---|---|---|
+  | g3l8 2048 / 4096 | 327.8 / 667.7 | 333.9 / 668.3 | 355.6 / 717.6 | 389.7 / 725.7 | 235.2 / 460.4 | 416.3 / 772.9 | 0.84 / 0.92 | 0.79 / 0.86 |
+  | q_attn_qkv 2048 / 4096 | 500.9 / 1000.7 | 501.2 / 1001.5 | 509.9 / 1013.6 | 537.9 / 1004.3 | 235.4 / 460.8 | 600.5 / 1117.9 | 0.93 / 0.996 | 0.83 / 0.90 |
+  | q_gdn_in 2048 / 4096 | 500.3 / 1000.2 | 501.9 / 1001.1 | 518.0 / 1024.7 | 549.8 / 1003.2 | 235.8 / 464.0 | 711.4 / 1335.5 | 0.91 / 0.997 | 0.70 / 0.75 |
+  | q_gdn_out 2048 / 4096 | 354.9 / 715.1 | 363.0 / 739.3 | 389.4 / 782.4 | 372.5 / 748.8 | 281.0 / 551.3 | 400.4 / 751.1 | 0.95 / 0.955 | 0.89 / 0.95 |
+  | l70_ff2 (axis 1) 2048 / 4096 | 250.3 / 420.2 | 250.3 / 442.7 | 253.2 / 450.5 | 289.9 / 521.4 | 182.1 / 355.2 | 296.2 / 542.0 | 0.86 / 0.81 | 0.85 / 0.78 |
+  | q_gdn_out (axis 1) 2048 / 4096 | 272.0 / 537.0 | 282.8 / 568.1 | 303.9 / 603.2 | 387.3 / 750.9 | 307.5 / 606.6 | 400.3 / 749.9 | 0.70 / 0.72 | 0.68 / 0.72 |
+  | q_gdn_out x bf16 4096 | 1062.7 | 1081.8 | 1201.7 | 1204.5 | 1022.1 | 1254.2 | 0.88 | 0.85 |
+
+  Every measured pick is at or under the head's route and tt. **Caveat:** the route at q_gdn_out bf8 S 4096 is
+  bimodal: 296948 / 296991 measured 700.6 / 701.9 (every window), 297041 707.9 and 713.3 in its first windows, then
+  747-751 (median 748.8); its matmul program is the same on int-v and the head (offline), so the spread is the device's
+  (the route's matmul = route - tt_ag: 150 or 197 us; priced 195.4). Against the route's fast mode the pick is 1.02.
+  Pricing does not separate them: with the measured per-packet gather constants, fused (649 + the fair-gate tail 87) =
+  736 vs route (551 + 195) = 746 us, a tie within the model's error, so no route pick is priced (a cell list is not a
+  mechanism). Pacing 1D lines and CH 32 under 1D are not measured.
+
+### 2.92 The no-prefetch in0 senders in step (I0STEP), held; FIT4-1's tt-sender ibw moves closed as close calls (FIT7, 2026-12-19)
+
+- **Mechanism (Galaxy zones: FIT4 probe F 294970, FIT5 probe G 295425; read-window concurrency = senders reading at
+  once, per block).** Without the in0 prefetch (nslot0 = 2: the tt sender) each sender reads block k + 1 after its slot
+  frees and its multicast of block k ends; block 0 starts them together (IN0_FIRST_ALL). With every sender reading the
+  same pages nothing breaks the lockstep: trb_m1024 4/4 tt (8 senders, Mt 32 = 8 x 4) 7.5-7.9 of 8 in every block, the
+  chain at the all-rows rate (9.26 k a block measured, 9.75 k priced at tpg_first). A lighter sender (the remainder row)
+  breaks it: ttt8_qkv 7/4 (Mt 64 = 9 x 7 + 1: row 11 reads 1 of 7 tile rows, block-0 window 2.1 k vs 12.2 k) and
+  dt_dn_fp32 3/7 tr (column 14 reads 2 of 3: 6.2 k vs 9.2 k) read block 1 alone and the rest fall out of step: 6.1-7.4 of
+  10 (ttt ibw 16), 8.3 -> 5.5 over 16 blocks (ibw 8), 6.2-8.8 of 11 (dtf); the duty average 1 + (n - 1) rho gives 5.6-6.7.
+  The caps are right (probe G branch (A)): the miss is the lockstep, not the door caps.
+- **Closed form (cost2d simple_span, debug hook 2D_I0STEP=1):** tp = max(tpg_, tpg_first) when !prefetch, the input in
+  DRAM, nby > 1 and nby pcm nobm = Mt (no lighter sender); else the duty-averaged tpg_. No constant. Galaxy trb in place
+  tt 4/4 ibw 16 / 8: 189.7 / 207.5 us (1.094; measured 178.1 / 193.9, 1.089, 293691; head 168.3 / 171.0, 1.016). ttt8 /
+  dt_dn_fp32 keep the head's price (the I0SYNC trial's +0.15 on 551 is gone).
+- **Offline (column model, head 21c9bedb5d1; INT gates, scratchpad/fit7/gates_f7g.log):** one pick moves, Galaxy
+  trb_m1024 in place tt 4/4/16 -> amm 4/4/16 (priced 169.05: the amm sender's prefetch keeps the duty average; krn audit
+  also trb prep with the fabric bit); no other price (31 cells' rho only); 0 QB2 / per-die moves; 551 stamped -0.013 /
+  0.065 both (the three trb rows -0.053 -> +0.067); determinism, krn audit off / on, kspl / natw, lint clean; planning
+  max warm 0.073 s.
+- **Device (Galaxy 297220, bh-glx-110-a09u02 chip 6, tree 170c7118f38, ABBA, sustained us):** trb in place new (amm
+  4/4/16) 178.55 / 178.52 vs old (tt 4/4/16) 177.90 / 177.90: **1.0036**; tt-metal 202.57 (both picks 0.88 of tt). prep
+  (no fabric bit at runtime: same plan) 156.60 / 156.61 both. BLKMAX + I0STEP's pick (amm 4/4/8) 176.55 / 176.52 (0.992
+  of old). The truth is a tie between the two senders; I0STEP prices tt +6.6 % and amm -5.3 % (the amm sender's prefetched
+  reads are not at the duty average either), so it cannot order them.
+- **Decision: held (default off; hook 2D_I0STEP=1 opts in, identical to the head with it off).** Its only move is a close
+  call (+0.36 %) with no gain. FIT4-1's tt-sender ibw moves under BLKMAX: trb's is ordered by I0STEP but its BLKMAX pick
+  (amm ibw 8) gains only 0.8 %; ttt8_qkv's ibw 16 -> 8 (remainder row, out of step, compute-bound) stays priced 0.991 vs
+  measured 1.011 / 1.008, a 1-2 % ordering of the escape transient, and the right order gains nothing (ibw 16 stays). Per
+  the pricing policy both are closed as "held: close call, no gain worth the risk"; BLKMAX stays off for its other
+  owners' misses (section 4 FIT4-1). Kernel lever looked for: none with a measured gain (the amm sender is the lockstep-free
+  sender and ties on trb; ttt8's tt / amm prices are within 1-2 %, compute-bound).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -17512,10 +17804,28 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   Galaxy RS table (now +27 us at q_down 1024, not re-measured). The stamped AICLK of a whole CCL call averages the
   matmul's floor with the collective's low-power tail (1.0-1.35 GHz), so it is not the matmul's clock.
 - **GCL-6: 2D fabric configs (GCL2, 2026-12-17: served by composition, §2.52: tt-metal's collectives around
-  automatmul's matmul; the fused kernels stay 1D).** The kernels use the 1D fabric API (LowLatency packet headers, 1-hop unicasts and 1D
+  automatmul's matmul; the fused kernels stay 1D). GCL9 (§2.89): the all-gather ported to the 2D header (fused / split,
+  every x dtype) on fabric-neighbour groups; the reduce-scatter stays tt-metal's under 2D.** The kernels use the 1D fabric API (LowLatency packet headers, 1-hop unicasts and 1D
   multicasts), so a mesh opened under FABRIC_2D / 2D_TORUS_* (main's Qwen3-32B Galaxy tests, ttt_compat) cannot run
   them; such a model uses tt-metal's collectives around automatmul.matmul. Porting needs the 2D header
   (HybridMeshPacketHeader, routes by (mesh, chip)).
+- **GCL9-1 (closed by GCL11, §2.90): q_gdn_out S 4096 under FABRIC_2D over tt.** The fused 2D gather ran as a serial
+  gather + matmul (the routers serve their worker channel first, starving the far slices that every die's first K block
+  needs). The paced line multicast (XAG_PACE, default under FABRIC_2D lines) brings every q_gdn_out cell under tt (296948:
+  0.71-0.98) and all but one under the head's route.
+- **GCL11-1 (gcl11v2, §2.90): q_gdn_out x bf8 S 4096 on axis 0 under FABRIC_2D vs the head's route.** CH 32 on 2D
+  lines: 715.1 vs 748.8 (297041; every bf8 S >= 2048 line cell <= the route and tt). Open: the route's fast mode
+  (700.6-701.9 in 296948 / 296991) is 2 % under the pick; the remaining 2D merged-stream forwarding cost (~65 cycles
+  per 4352 B multicast packet over the link law) is not isolated.
+- (history) GCL11-1 as first logged: q_gdn_out x bf8 S 4096 on axis 0 under FABRIC_2D is over the head's route (paced 733.8 vs ttnn.all_gather +
+  automatmul's matmul 700.6 us, 1.047; under tt 751.0; 296948).** Priced 619.9: the paced 2D 4-tile path still misses
+  ~18 % (bf16 S 4096: 6.5 %). Open: the 2D router under merged streams (a 2D line all-to-all with explicit senders under
+  topology Mesh, not measured), zone stamps of the paced gates; pacing 1D lines (CCL_PACE=32 under FABRIC_1D) is not
+  measured. On int-v's transposed plan (296991): 744.6 vs 701.9, 1.061; under tt (751.3).
+- **GCL11-2: the ring-of-4 split -> fused flip of int-v (l70_ff2 / ff2 x bf16 S 1024 under a 2D torus) measured
+  slower than CCL_TR=0's split (296991, FABRIC_2D_TORUS_X, a09u02: 153.7 vs 151.7 us, 1.013, one CCL_TR=0 round;
+  priced 145.9 vs 158.4).** The transposed ring fused price is ~5 % low there; not GCL11's code (ring: store-and-
+  forward, unpaced).
 - **GCL-7: the tt-metal side of the Galaxy comparison is the models' configs, not a tuner sweep.** Per point: the Qwen
   port's AGMM (default and its tuned table), all_gather + linear / minimal_matmul (default configs), linear /
   minimal_matmul + reduce_scatter_minimal_async, the fused MMRS with the H3 FF2 Galaxy config. A §0.1-item-3 sweep of
@@ -18208,6 +18518,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   551 stamped -0.0112 / 0.0658 -> -0.0095 / 0.0679: ttt8_qkv_p2k and dt_dn_fp32_bf16 (tt, pcm 7 / tr 3 / 7) go from +0.03
   to +0.15. So the tt senders are partly, not fully, in step; the concurrency of slot-released readers is the next
   mechanism (with it, BLKMAX's ibw-8 moves).
+  **FIT7 (2026-12-19, §2.92): the tt-sender ibw moves closed as close calls.** Probe G 295425: lockstep holds unless a
+  lighter remainder sender breaks it (trb: no remainder, in step; ttt8 / dt_dn_fp32: remainder, duty average). The
+  closed form (I0STEP, hook 2D_I0STEP=1, held) orders trb's ibw 16 / 8 (1.094 vs 1.089 measured) but its one move (trb
+  tt -> amm 4/4/16) measured 1.0036 (Galaxy 297220); ttt8's BLKMAX move stays a 1-2 % close call with nothing to gain.
+  Held: close call, no gain worth the risk. BLKMAX's other misses (OWL1, R2D-1, tra, notra BANDS, q27_down tt -> amm,
+  l70_wo) keep it off.
 - **FIT2-5 (2026-12-17, §2.48 FIT2 pieces 11-12): a rows layout on a sub-device hangs (290810). CLOSED (HANG1, §2.58):
   two banks' slices on the same cores after the row clamp; fixed, K18 at launch, FIT2's guard removed.** What is known:
   - Shape and plan: sub86o_m32 prep (M 32, K 2048, N 2048, bf16 activation in DRAM, prepared bf8 strips, HiFi2, fp32

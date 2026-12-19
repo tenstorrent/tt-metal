@@ -92,7 +92,14 @@ constexpr uint32_t PKT = TPP * TB;
 // | fabric packet header | payload (TPP tiles)]: the reader builds each packet's header in its slot, so the sender ships
 // header and payload as one NoC write to the router's buffer slot (header first: the router's layout). POFF: payload
 // offset (64 B aligned for the DRAM reads into it).
+#ifdef XAG_F2D
+// GCL9 (DESIGN.md 2.89): a 2D fabric's header (HybridMeshPacketHeader, 80-128 B by the mesh's route-map size) does not
+// fit the 1D slot's 64 / 128 B; the host sizes the payload offset from the fabric's header size (64 B aligned)
+constexpr uint32_t POFF = XAG_POFF;
+static_assert(POFF % 64 == 0 && POFF >= sizeof(PACKET_HEADER_TYPE) + 4 * (2 * TPP + 1), "GCL9: 2D slot offset");
+#else
 constexpr uint32_t POFF = TPP <= 2 ? 64 : 128;
+#endif
 constexpr uint32_t SLOT = POFF + PKT;
 constexpr uint32_t LC_DST = TPP;      // slot word of the first destination page
 constexpr uint32_t LC_INC = 2 * TPP;  // TPP 4: slot word of the separate increment (0: none)
@@ -220,6 +227,18 @@ constexpr uint32_t MC_SRC[] = {XAG_SRCR};
 constexpr uint32_t MC_CNT[] = {XAG_CNT};
 constexpr bool MC_FARHALF = XAG_FARHALF != 0;
 static_assert(NSS <= 1, "a multicast worker sends its own slice only");
+#ifdef XAG_F2D
+// GCL9 (DESIGN.md 2.89): under a 2D fabric the multicast gather runs on lines only (one range per worker, its ready
+// range the same): every header's map is built once, never per packet
+static_assert(MC_RA == MC_RB && MC_RR == MC_RA, "GCL9: the 2D multicast gather is a line's");
+#endif
+#ifdef XAG_PACE
+// GCL11 (DESIGN.md 2.90): the paced line multicast (xag_wr.cpp): a worker's own packet j waits until its farthest
+// upstream source has landed j - PACE packets on this core's counter (one range per worker: a line)
+constexpr uint32_t PACE = XAG_PACE;
+static_assert(PACE >= 2 * CH, "GCL11: the lag covers two increment strides (an increment every CH packets)");
+static_assert(MC_RA == MC_RB && MC_RR == MC_RA && !MC_FARHALF, "GCL11: pacing is a line's");
+#endif
 // GCL7 (DESIGN.md 2.83): 2- or 4-tile packets. A 2-tile packet's increment rides its fused header; a 4-tile packet's,
 // when due, is its own multicast atomic-increment packet behind it on the same channel, with the data packet's range
 // (xag_wr.cpp): every router on the path processes the channel in order and flushes its writes before the increment
@@ -258,6 +277,39 @@ FORCE_INLINE uint64_t page_noc(uint32_t base, uint32_t page, uint8_t noc) {
 // (translated worker coordinates) give the same address on either NoC. Local traffic keeps noc_index.
 constexpr uint8_t FAB_NOC = tt::tt_fabric::edm_to_local_chip_noc;
 FORCE_INLINE uint64_t fab_page_noc(uint32_t base, uint32_t page) { return page_noc(base, page, FAB_NOC); }
+
+#ifdef XAG_F2D
+// GCL9 (DESIGN.md 2.89): the 2D fabric (FABRIC_2D, the 2D tori). Its packet header carries a [Y | X] action map, not
+// a hop count: to_chip_unicast / to_chip_multicast are no-ops there, so every header this worker sends gets its route
+// here once (the per-packet code rewrites only the NoC command fields, which the map does not overlap). XAG_F2D_DIR:
+// the eth direction (0 E, 1 W, 2 N, 3 S) of this worker's neighbour (the fabric connection's direction); f2d_chip /
+// f2d_mesh: that neighbour's fabric node (runtime args: the same binary on every group of the axis). range 0: one hop
+// to the neighbour (the routing table's widen); range > 0: a multicast of `range` hops in that direction from this
+// chip (the line multicast gather: every chip of a group lies on one axis, so the route has one dimension and the
+// dimension order is trivial)
+constexpr uint32_t F2D_DIR = XAG_F2D_DIR;
+static_assert(F2D_DIR < 4, "GCL9: a cardinal direction");
+FORCE_INLINE void f2d_route(volatile PACKET_HEADER_TYPE* h, uint32_t chip, uint32_t mesh, uint32_t range) {
+    auto* hh = reinterpret_cast<volatile tt_l1_ptr tt::tt_fabric::HybridMeshPacketHeader*>(h);
+    if (range == 0) {
+        tt::tt_fabric::fabric_set_unicast_route(hh, static_cast<uint16_t>(chip), static_cast<uint16_t>(mesh));
+    } else {
+        const uint16_t r = static_cast<uint16_t>(range);
+        tt::tt_fabric::fabric_set_mcast_route(hh, static_cast<uint16_t>(chip), static_cast<uint16_t>(mesh),
+                                              F2D_DIR == 0 ? r : 0, F2D_DIR == 1 ? r : 0, F2D_DIR == 2 ? r : 0,
+                                              F2D_DIR == 3 ? r : 0);
+    }
+}
+// a routed header copied whole (the map encode, a table walk, runs once per worker, not once per header)
+FORCE_INLINE void f2d_copy(volatile PACKET_HEADER_TYPE* dst, const volatile PACKET_HEADER_TYPE* src) {
+    static_assert(sizeof(PACKET_HEADER_TYPE) % 4 == 0, "GCL9: whole words");
+    auto* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+    auto* s = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(src);
+    for (uint32_t i = 0; i < sizeof(PACKET_HEADER_TYPE) / 4; ++i) {
+        d[i] = s[i];
+    }
+}
+#endif
 
 // position in the tile order, kept as (row, K block, column) with row offsets in X and G; advanced without division
 struct Cur {

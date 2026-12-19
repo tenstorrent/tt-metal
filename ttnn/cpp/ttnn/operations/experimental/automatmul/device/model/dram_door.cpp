@@ -121,19 +121,10 @@ Locality door_locality(const std::vector<DoorStream>& streams, uint32_t bytes, b
         return n > 0 ? c / n : 0.0;
     };
     L.p_self1 = p_self(1);
-    // (a) another stream's head k back (k % s != 0): random, so each conflict costs its own bubble; the nearest
-    //     conflicting service back sets the wait (bubbles shrink with distance)
-    double pen = 0, clean = 1;
-    if (ns >= 2) {
-        const double pe = std::pow(L.p_other, L.window);
-        for (int k = 1; L.t_conf_ns - k * L.t_bus_ns > 0; ++k) {
-            if (k % ns == 0) {
-                continue;
-            }
-            pen += (L.t_conf_ns - k * L.t_bus_ns) * pe * clean;
-            clean *= 1.0 - pe;
-        }
-    }
+    // (a) another stream's head k back: NOT charged. Probe 296529 (DESIGN §2.85): 8 sources whose heads all reopen
+    //     one bank pair on another row (far8) run within 1.7-3.5 % of lock, so the controller (MPFE buffers + reorder)
+    //     sees past the next request and hides cross-stream reopens; p_other is still reported for diagnosis.
+    double pen = 0;
     // (b) a stream with itself m requests back (door distance m s): periodic, so it is a rate bound, not a per-request
     //     bubble: a fraction p_self(m) of the stream's requests reopen a bank every m s services -> T_conf / (m s) each
     double tau = L.t_bus_ns + pen;

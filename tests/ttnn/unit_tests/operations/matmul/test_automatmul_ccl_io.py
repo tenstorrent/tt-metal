@@ -14,6 +14,7 @@ and a Galaxy's 8 x 4 mesh (either axis; FABRIC_1D_RING rings, FABRIC_1D lines):
 
 Correctness is PCC per die against torch fp32 on the device-rounded inputs. Run each case in its own process."""
 import math
+import os
 
 import pytest
 import torch
@@ -42,7 +43,11 @@ def _params(fabric):
     return {"fabric_config": fabric, "l1_small_size": 24576, "trace_region_size": 64 << 20}
 
 
-if GLX:
+if GLX and os.environ.get("AMM_IO_F2D") == "1":  # GCL9 (DESIGN.md 2.89): the Galaxy suite under FABRIC_2D instead
+    FABRICS = pytest.mark.parametrize(
+        "device_params", [pytest.param(_params(ttnn.FabricConfig.FABRIC_2D), id="f2d")], indirect=True)
+    AXES = pytest.mark.parametrize("axis", [0, 1], ids=["axis0_n8", "axis1_n4"])
+elif GLX:
     FABRICS = pytest.mark.parametrize(
         "device_params",
         [pytest.param(_params(ttnn.FabricConfig.FABRIC_1D_RING), id="ring"),
@@ -502,28 +507,40 @@ def test_rs_signatures(mesh_device, device_params, axis, sig):
                          indirect=True)
 @pytest.mark.timeout(TIMEOUT)
 @pytest.mark.parametrize("axis", [0, 1], ids=["axis0_n8", "axis1_n4"])
-def test_fabric_2d(mesh_device, device_params, axis):
-    """GCL-6: under a 2D fabric config the collectives run tt-metal's all_gather / reduce-scatter and automatmul's
-    matmul (the fused kernels use the 1D fabric API); a prepared (K-permuted) all-gather weight is refused"""
+@pytest.mark.parametrize("path", ["fused", "split", None], ids=["fused", "split", "priced"])
+@pytest.mark.parametrize("xdt, w", [("bf16", "inplace"), ("bf8", "inplace"), ("fp32", "inplace"), ("bf8", "prep"),
+                                    ("bf16", "prep")])
+def test_fabric_2d(mesh_device, device_params, axis, path, xdt, w):
+    """GCL-6 / GCL9 (DESIGN.md 2.89): under FABRIC_2D every Galaxy axis is a chain of fabric neighbours, so the
+    all-gather runs automatmul's own gather on the 2D packet header (fused or split, any x dtype, a ttnn weight read in
+    place or a prepared one), never ttnn.all_gather; the reduce-scatter stays tt-metal's"""
     n = ngroups(axis)[1]
     S, K, Nn = 256, 5120, 1024
     torch.manual_seed(0)
     Ws = [torch.randn(K, Nn) / math.sqrt(K) for _ in range(n)]
-    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
-    Wr = {rank_of(axis, e): t.reshape(K, Nn) for e, t in enumerate(device_rounded(wt))}
-    x, xs = group_x(mesh_device, axis, S, K // n)
-    y = amm().all_gather_matmul(x, wt, cluster_axis=axis)
-    check(y, lambda d: ag_ref(axis, xs, Wr, d), 0.998, "2D all_gather_matmul")
-    with pytest.raises(ValueError):
-        pw = amm().prepare_ag_weight(mesh_device, Ws, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2", cluster_axis=axis)
-        amm().all_gather_matmul(x, pw, cluster_axis=axis)
-    Kr, N = 1024, 4096
-    Wrs = [torch.randn(Kr, N) / math.sqrt(Kr * n) for _ in range(n)]
-    wr = ttnn_weight(mesh_device, axis, Wrs, "bf8")
-    Wrr = {rank_of(axis, e): t.reshape(Kr, N) for e, t in enumerate(device_rounded(wr))}
-    x2, xs2 = group_x(mesh_device, axis, S, Kr, seed=3)
-    z = amm().matmul_reduce_scatter(x2, wr, cluster_axis=axis)
-    check(z, lambda d: rs_ref(axis, xs2, Wrr, d), 0.998, "2D matmul_reduce_scatter")
+    x, xs = group_x(mesh_device, axis, S, K // n, dtype=xdt)
+    if w == "inplace":
+        wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+        Wr = {rank_of(axis, e): t.reshape(K, Nn) for e, t in enumerate(device_rounded(wt))}
+    else:
+        wt = amm().prepare_ag_weight(mesh_device, Ws, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2", cluster_axis=axis)
+        Wr = {r: Ws[r] for r in range(n)}
+    for i in range(2):  # the second call reuses the programs and the gather buffer
+        with forced(AG_PATH=path):
+            y = amm().all_gather_matmul(x, wt, cluster_axis=axis, dtype=ttnn.bfloat16)
+        check(y, lambda d: ag_ref(axis, xs, Wr, d), 0.997, f"2D x {xdt} w {w} path={path} call {i}")
+        ttnn.deallocate(y)
+    cw = wt if w == "prep" else list(amm()._CCL_RAW.values())[-1]
+    progs = {c.program for _, c in cw._calls.values()}
+    assert progs and progs <= {"FusedAG", "AllGather"}, f"2D all-gather programs {progs}: not automatmul's gather"
+    if path is None and xdt == "bf16" and w == "inplace":
+        Kr, N = 1024, 4096
+        Wrs = [torch.randn(Kr, N) / math.sqrt(Kr * n) for _ in range(n)]
+        wr = ttnn_weight(mesh_device, axis, Wrs, "bf8")
+        Wrr = {rank_of(axis, e): t.reshape(Kr, N) for e, t in enumerate(device_rounded(wr))}
+        x2, xs2 = group_x(mesh_device, axis, S, Kr, seed=3)
+        z = amm().matmul_reduce_scatter(x2, wr, cluster_axis=axis)
+        check(z, lambda d: rs_ref(axis, xs2, Wrr, d), 0.998, "2D matmul_reduce_scatter")
 
 
 # ------------------------------------------------------------------------------------------------ C1 AG (GCL4)
