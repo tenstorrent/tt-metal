@@ -28,6 +28,8 @@ SWE including real Docker container + the swebench harness; the swebench harness
 | SWE | mini-SWE-agent 2.4.6, text-based bash blocks (`swebench_backticks.yaml`, no server tool parser needed), step limit 250, 60 s/command, 16384 max tokens per call, open network, `swebench/sweb.eval.x86_64.*:latest` images, Verified rev c104f84; scored by swebench 4.1.0 harness; fetched-fix audit (git fetch/pull/clone, curl/wget github, pip install of the task package) reported as `resolved_audited` next to `resolved_raw` | no SWE score on the card: report without comparison |
 | tau2 | tau2-bench `base` split, domains airline/retail/telecom, 1 trial, max_steps 200, agent thinking on; **user simulator = the served model itself, thinking off**; communicate-info scored by substring match (`--communicate-scorer substring`, tau2's original scorer; the current default is a gpt-5.5 semantic judge); retail NL assertions and the env-interface LLM = the served model, t=0, thinking off (`tau2_site/sitecustomize.py`: tau2's defaults gpt-5.4-mini / gpt-4.1 need an external key); infrastructure errors count as 0 and are reported | simulator, trials, thinking not stated |
 
+Since fef5265782d the tau2 runner sends the agent's thinking of the current step's tool-call turns back (`--preserve-thinking on`, default), as the card asks; earlier tau2 runs dropped it.
+
 Known differences: tau2 user simulator is Gemma-12B (no external API key in the environment: no OPENAI/ANTHROPIC key set), which
 likely changes scores vs a stronger simulator (tau2's default is gpt-4.1); the thinking of previous turns is not echoed back to
 the model in tau2/mini-SWE-agent history (the card says the same for non-tool turns, but asks to preserve thinking across tool-call

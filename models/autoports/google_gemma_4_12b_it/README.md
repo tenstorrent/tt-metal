@@ -46,7 +46,7 @@ on the host (slower per step). Multimodal inputs are rejected.
 | `python serving/determinism_probe.py` | concurrent long generations, batched == solo, session reuse == cold prefill |
 | `python serving/bench_served.py` | served TTFT and tokens/s (128/128 at 1, 4, 16 users; 2K / 8K / 32K prompts) |
 | `python serving/long_ctx.py --tokens 240000` | one ~253K-token request, planted-fact retrieval |
-| `evals/run_eval.sh <gpqa10\|gpqa198\|swe-short\|tau2> http://127.0.0.1:8011/v1 google/gemma-4-12B-it` | evals; `python evals/scan.py` scans the replies |
+| `evals/run_eval.sh <gpqa10\|gpqa198\|swe-short\|tau2> http://127.0.0.1:8011/v1 google/gemma-4-12B-it` | evals (tau2: thinking of the current step's tool-call turns kept, `--preserve-thinking on`); `python evals/scan.py` scans the replies, `python evals/accounting.py` gives served speed per eval window |
 
 Device jobs go through `scripts/devjob.sh <timeout> <hang> <log> -- <cmd>` (one at a time; importing ttnn opens the
 chips). The fp32 reference (CPU, `reference/make_goldens.py`, `reference/long_ref.py`) writes its goldens outside the tree (`reference/accuracy.py` GOLD); `tests/` probes (`probe_*.py`) are the measurements
@@ -73,6 +73,8 @@ REPORT.md cites.
 | `GEMMA4_PREFILL_RS`, `GEMMA4_PREFILL_RS_O_MIN`, `GEMMA4_PREFILL_RS_D_MIN` | 0, 512, 1024 | fused matmul + reduce-scatter (tried, off: no gain, less accurate) |
 | `GEMMA4_PREFILL_MMCFG` | 0 | per-shape matmul blocking (tried, off: no gain in the model) |
 | `GEMMA4_PREFILL_AR_BF8` | 0 | bfp8 all-reduce partials (tried, off: no gain, less accurate) |
+| `GEMMA4_PREFILL_AR_AG_MAX` | 0 | chunks of up to this many rows all-reduce as all_gather + local reduce (tried, off: faster at 256 rows but not bit-equal to all_reduce) |
+| `GEMMA4_P4_2LINK` | 0 | P4 all-reduce packets over two fabric links (tried, off: no gain) |
 | `GEMMA4_P4_PROF_LAYER` | unset | layer whose P4 writes stage stamps (profiling) |
 
 ## Changes outside this folder
