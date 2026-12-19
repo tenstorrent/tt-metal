@@ -265,13 +265,21 @@ class MQADecode:
         # with more owned keys writes each score tile's keys (2 KB) to a DRAM scratch page per (user, core) (the debug
         # key page layout) and the round-2 histogram and the compaction stream them back. The page table keeps only
         # this core's groups j = g + i G (every access is to an own group): ceil(npt / G) entries
-        self.kring = "kring" in set(filter(None, os.environ.get("NEMO_MQA_EXP", "").split(",")))
-        self.kl1 = int(os.environ.get("NEMO_MQA_KL1", KRING_KEYS))  # ring size override (tests: spill at short ctx)
-        assert self.kl1 >= 1024 and self.kl1 & (self.kl1 - 1) == 0, f"NEMO_MQA_KL1={self.kl1}: a power of two >= 1024"
+        exp0 = set(filter(None, os.environ.get("NEMO_MQA_EXP", "").split(",")))
+        self.kring = "kring" in exp0
+        # sel24 (opt-in): 32-bit keys, a 3rd radix round (24-bit select), hi/lo head weights and ReLU operand
+        # (kernel EXP_SEL24; mqa_fp8a + CPU emulations emu_sel24 / emu_split: the 16-bit select was out of bounds)
+        self.sel24 = "sel24" in exp0
+        if self.sel24 and ("spec" in exp0 or "nsplit" in exp0):
+            raise ValueError("NEMO_MQA_EXP=sel24 is not built with spec / nsplit")
+        self.kby = 4 if self.sel24 else 2  # bytes per key
+        # ring: NEMO_MQA_KL1 16-bit keys' bytes (32 KB) -> KL1 keys of kby bytes (tests: spill at short ctx)
+        self.kl1 = int(os.environ.get("NEMO_MQA_KL1", KRING_KEYS)) * 2 // self.kby
+        assert self.kl1 >= 1024 and self.kl1 & (self.kl1 - 1) == 0, f"ring {self.kl1} keys: a power of two >= 1024"
         self.kspill = self.kring and self.keycap > self.kl1
         if debug or self.kspill:
-            self.dbgk = _rm(mesh, (batch * G, self.keycap // 2), ttnn.uint32,
-                            data=torch.zeros(batch * G, self.keycap // 2, dtype=torch.int32))
+            self.dbgk = _rm(mesh, (batch * G, self.keycap * self.kby // 4), ttnn.uint32,
+                            data=torch.zeros(batch * G, self.keycap * self.kby // 4, dtype=torch.int32))
             self.dbg = _rm(mesh, (batch * G, 16 + SELCAP), ttnn.uint32,
                            data=torch.zeros(batch * G, 16 + SELCAP, dtype=torch.int32))
 
@@ -307,7 +315,7 @@ class MQADecode:
         o_pt = 0
         o_xchg = o_pt + al(-(-npt // G) * 4 if self.kring else ptb)
         o_keys = o_xchg + al(X_WORDS * 4)
-        o_sel = o_keys + al(min(self.keycap, self.kl1 if self.kring else self.keycap) * 2)
+        o_sel = o_keys + al(min(self.keycap, self.kl1 if self.kring else self.keycap) * self.kby)
         o_stage = o_sel + al((16 + SELCAP) * 4)
         o_lq = o_stage + 8192
         o_lh = o_lq + nd * 2048
@@ -327,8 +335,8 @@ class MQADecode:
         kdt, kpages = (bf, 32) if fp8 else (b8, 64)
         cb = {}
         for name, dt, pages in (
-            ("const", bf, N_CONST), ("in", bf, N_IN), ("meta", bf, 1), ("qa", bf, N_QA), ("qsel", bf, 32),
-            ("wsel", bf, 4), ("tmp", f32, 2), ("kidx", kdt, kpages), ("kold", kdt, 4), ("patched", kdt, 4),
+            ("const", bf, N_CONST), ("in", bf, N_IN + self.sel24), ("meta", bf, 1), ("qa", bf, N_QA),
+            ("qsel", bf, 32), ("wsel", bf, 8 if self.sel24 else 4), ("tmp", f32, 2), ("kidx", kdt, kpages), ("kold", kdt, 4), ("patched", kdt, 4),
             ("relu", f32, 8), ("scores", f32, 2), ("kvrm", bf, 32), ("kv", bf, 32), ("amask", bf, 2),
             ("s", f32, 4), ("p", f32, 2), ("m", f32, 2), ("l", f32, 2), ("cm", f32, 1), ("corr", f32, 2),
             ("x", f32, 2), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 5), ("ofin", bf, 16), ("qrm", bf, N_QA),
@@ -377,7 +385,7 @@ class MQADecode:
         self.out_incs = min(G, 8) if "mcomb" in exp else 1
         # lscale: default since mqa_decode_test at b4ce6093d78 (NEMO_MQA_EXP=nolscale for the old path); mask (NoC-copy
         # mask build): default since mqa_flags / mqa_times at 7a1a576e6d0 (nomask: the store loop)
-        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("nomask" not in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), EXP_NSPLIT=int("nsplit" in exp), EXP_DBGO=int("dbgo" in exp and debug), EXP_R7EVEN=int("nor7even" not in exp), FP8IDX=int(fp8), KRING=int(self.kring), KL1=self.kl1, KDUMP=int(debug), IDXB=int(getattr(C, "IDX_TILE_BYTES", 1088)), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
+        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("nomask" not in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), EXP_NSPLIT=int("nsplit" in exp), EXP_DBGO=int("dbgo" in exp and debug), EXP_R7EVEN=int("nor7even" not in exp), FP8IDX=int(fp8), KRING=int(self.kring), EXP_SEL24=int(self.sel24), KL1=self.kl1, KDUMP=int(debug), IDXB=int(getattr(C, "IDX_TILE_BYTES", 1088)), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
                      G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
                      o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
 
@@ -464,6 +472,8 @@ class MQADecode:
                 order = (((sems["s_ch0"], batch, 0), (sems["s_ch1"], batch, 1), (sems["s_cq"], batch, None))
                          if self.land_mode else
                          ((sems["s_cq"], batch, None), (sems["s_ch0"], batch, 0), (sems["s_ch1"], batch, 1)))
+                if self.sel24:  # round 3 in round 1's slots (s_ch0's 2nd count, GH0)
+                    order += ((sems["s_ch0"], 2 * batch, 0),)
                 for sem, cnt, rnd in order:
                     pk = []
                     if rng:
@@ -547,6 +557,9 @@ class MQADecode:
         B = self.batch
         wpad = torch.zeros(B, 32)
         wpad[:, : wi.shape[1]] = wi
+        if self.sel24:  # lo half of the head weights in cols 4..7 (kernel I_WLO)
+            wf = torch.as_tensor(wi, dtype=torch.float32)[:, :4]
+            wpad[:, 4:8] = wf - wf.bfloat16().float()
         p = torch.zeros(1, 32, dtype=torch.int32)
         p[0, :B] = torch.as_tensor(pos, dtype=torch.int32)
         ptp = torch.zeros(B, self.npt, dtype=torch.int32)
@@ -630,7 +643,10 @@ class MQADecode:
     def read_keys(self, chip=0):
         """Per user: (positions, 16-bit keys) of the positions `chip` scored (sparse steps only; 0 = not scored)."""
         a = ttnn.to_torch(ttnn.get_device_tensors(self.dbgk)[chip]).to(torch.int64) & 0xFFFFFFFF
-        k = torch.stack([a & 0xFFFF, a >> 16], -1).reshape(a.shape[0], -1)  # [B*G, keycap]
+        if self.sel24:  # 32-bit keys: their 16-bit part (0 stays "not a key")
+            k = torch.where(a > 0, torch.clamp(a >> 16, min=1), a)
+        else:
+            k = torch.stack([a & 0xFFFF, a >> 16], -1).reshape(a.shape[0], -1)  # [B*G, keycap]
         res = []
         for u in range(self.batch):
             pos, val = [], []

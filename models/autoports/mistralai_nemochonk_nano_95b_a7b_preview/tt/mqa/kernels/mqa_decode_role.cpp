@@ -195,6 +195,44 @@ constexpr bool KRING = NAMED("KRING") != 0;
 constexpr uint32_t KL1 = NAMED("KL1");
 constexpr bool KDUMP = NAMED("KDUMP") != 0;
 constexpr uint32_t KR = (KRING && KEYCAP > KL1) ? KL1 : KEYCAP;  // keys held in L1
+// sel24 (opt-in): selection at 24 key bits instead of 16 (the 16-bit select was out of the |gain - 1| < 1e-3 bound vs
+// the fp8-indexer golden: mqa_fp8a, CPU emulations emu_sel24 / emu_split): 32-bit keys (okey, 0 = not a key), a 3rd
+// radix round on bits 15..8 inside the 16-bit threshold bucket (inbox / merged / chip-histogram slots and global
+// semaphores alternate with round 1's), tie quotas and the compaction at 24 bits. The scores: head weights as a hi + lo
+// bf16 pair (I_WT + I_WLO) and the ReLU operand split hi (13 low bits cleared: exact in the tf32 source register) +
+// lo, w_hi r_hi + w_hi r_lo + w_lo r_hi. Not built with spec or nsplit (decode.py raises)
+constexpr bool EXP_SEL24 = NAMED("EXP_SEL24") != 0;
+static_assert(!(EXP_SEL24 && (EXP_SPEC || EXP_NSPLIT)), "sel24 is not built with spec / nsplit");
+template <bool B> struct KeyT { using t = uint16_t; };
+template <> struct KeyT<true> { using t = uint32_t; };
+using key_t = typename KeyT<EXP_SEL24>::t;
+constexpr uint32_t KBY = sizeof(key_t);  // bytes per key
+constexpr uint32_t KPW = 4 / KBY;        // keys per 32-bit word
+constexpr uint32_t NRND = EXP_SEL24 ? 3 : 2;  // radix rounds
+constexpr uint32_t N_INX = N_IN + (EXP_SEL24 ? 1 : 0);  // cb_in tiles (sel24: + I_WLO)
+constexpr uint32_t WSELP = EXP_SEL24 ? 8 : 4;           // cb_wsel pages (sel24: hi 0..3, lo 4..7)
+// bf16 of v (nearest, ties to even) and bf16(v - bf16(v)) (finite normal v; 0 below the fp32 normal range)
+FORCE_INLINE uint16_t bf16_rne(uint32_t v) { return (uint16_t)((v + 0x7FFFu + ((v >> 16) & 1u)) >> 16); }
+FORCE_INLINE uint16_t bf16_lo(uint32_t v) {
+    const uint32_t ev = (v >> 23) & 0xFF;
+    if (ev == 0 || ev == 0xFF) return 0;
+    const uint32_t h = (uint32_t)bf16_rne(v) << 16;
+    const uint32_t eh = (h >> 23) & 0xFF;
+    int32_t mh = (int32_t)((h & 0x7FFFFF) | 0x800000);
+    if (eh == ev + 1) {
+        mh <<= 1;  // the rounding carried into the exponent: hi in v's units
+    } else if (eh != ev) {
+        return 0;
+    }
+    const int32_t d = (int32_t)((v & 0x7FFFFF) | 0x800000) - mh;  // |d| <= 2^15, units 2^(ev - 150)
+    if (d == 0) return 0;
+    const uint32_t sg = (v & 0x80000000u) ^ (d < 0 ? 0x80000000u : 0u);
+    const uint32_t a = (uint32_t)(d < 0 ? -d : d);
+    const uint32_t p = 31 - __builtin_clz(a);
+    const int32_t e = (int32_t)ev - 23 + (int32_t)p;  // biased exponent of a 2^(ev - 150)
+    if (e <= 0) return 0;
+    return bf16_rne(sg | ((uint32_t)e << 23) | ((a << (23 - p)) & 0x7FFFFF));
+}
 // (per user at run time: only from NSP_MIN owned key groups on; below it the split cost more than it saved: b16 G=2
 // 4K (16 groups per core) +7.8 us, 32K (128 groups) -32 us, mqa_times2)
 constexpr uint32_t NSP_MIN = 64;
@@ -548,9 +586,9 @@ void kernel_main() {
         }
         tr.mark(2);
         // ---- input tiles: tiles I_QT .. I_KLN come from the leader; zero the others, then place w and the new key
-        cb_reserve_back(cb_in, N_IN);
+        cb_reserve_back(cb_in, N_INX);
         const uint32_t ib = get_write_ptr(cb_in);
-        for (uint32_t i = N_LN; i < N_IN; ++i) {
+        for (uint32_t i = N_LN; i < N_INX; ++i) {
             l1copy(ib + i * 2048, zero_tile, 2048);
         }
         noc_async_read_barrier();
@@ -558,7 +596,10 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* wsrc = L1W(lidx + 20 * RR * 128);
             for (uint32_t h = 0; h < 4; ++h) {
                 const uint32_t v = wsrc[h];
-                L1H(ib + I_WT * 2048 + tofs(0, h, 2))[0] = (uint16_t)((v + 0x7FFFu + ((v >> 16) & 1u)) >> 16);
+                L1H(ib + I_WT * 2048 + tofs(0, h, 2))[0] = bf16_rne(v);
+                if constexpr (EXP_SEL24) {
+                    L1H(ib + I_WLO * 2048 + tofs(0, h, 2))[0] = bf16_lo(v);
+                }
             }
         }
         if (EXP_KSPLIT && kc) {  // the new key (rows 0..3 of faces 0, 1) -> the owner's I_KLN tile
@@ -610,9 +651,9 @@ void kernel_main() {
         tr.mark(2);
 
         // ---- input tiles (bf16): zero them, then place the rows
-        cb_reserve_back(cb_in, N_IN);
+        cb_reserve_back(cb_in, N_INX);
         const uint32_t ib = get_write_ptr(cb_in);
-        for (uint32_t i = 0; i < N_IN; ++i) {
+        for (uint32_t i = 0; i < N_INX; ++i) {
             l1copy(ib + i * 2048, zero_tile, 2048);
         }
         {  // stage: qI [4 x 128] (1 KB) | w (64 B) | kI_t (256 B); the barrier also covers the zero copies
@@ -642,6 +683,9 @@ void kernel_main() {
                 put16(ib + (I_QT + k) * 2048 + tofs(h, 16, 2), src + 32, 0);
             }
             L1H(ib + I_WT * 2048 + tofs(0, h, 2))[0] = L1H(stage + 1024)[h];
+            if constexpr (EXP_SEL24) {  // the producer's lo half in wi cols 4..7 (0: none)
+                L1H(ib + I_WLO * 2048 + tofs(0, h, 2))[0] = L1H(stage + 1024)[4 + h];
+            }
         }
         const uint32_t r_new = t & 31;
         if (owner) {
@@ -660,7 +704,7 @@ void kernel_main() {
             }
         }
     }
-    cb_push_back(cb_in, N_IN);
+    cb_push_back(cb_in, N_INX);
     tr.mark(3);
 
     // local key group j = block j of the page table: one tile row (4 tiles) of the chip's indexer cache
@@ -1045,11 +1089,12 @@ void kernel_main() {
                 H2[b] = 0;
             }
         }
-        uint16_t* keys = (KEYCAP <= KEYS_LOCAL) ? keys_local : reinterpret_cast<uint16_t*>(dm(o_keys));
+        key_t* keys = (KEYCAP <= KEYS_LOCAL && !EXP_SEL24) ? reinterpret_cast<key_t*>(keys_local)
+                                                            : reinterpret_cast<key_t*>(dm(o_keys));
         const uint32_t ntiles = (ngroups + 31) / 32;
         const bool nsp = EXP_NSPLIT && ngroups >= NSP_MIN;  // NCRISC takes key columns 16..31 (same test as NCRISC's)
         const bool spill = KRING && ngroups * 32 > KR;    // kring: this user's keys go through the ring to DRAM
-        const InterleavedAddrGen<true> dk{.bank_base_address = carg(A_DBGK), .page_size = KEYCAP * 2};
+        const InterleavedAddrGen<true> dk{.bank_base_address = carg(A_DBGK), .page_size = KEYCAP * KBY};
         const uint32_t kpage = u * G + g;
         for (uint32_t b = 0; b < ntiles; ++b) {
             if (spill && b >= KR / 1024) {
@@ -1062,19 +1107,26 @@ void kernel_main() {
                 for (uint32_t r = 0; r < 16; ++r) {
                     const uint32_t i = b * 32 + (f >> 1) * 16 + r;
                     if (i >= ngroups) break;  // rows past the owned groups: no keys
-                    uint16_t* kr = keys + (spill ? ((i * 32) & (KR - 1)) : i * 32) + (f & 1) * 16;
+                    key_t* kr = keys + (spill ? ((i * 32) & (KR - 1)) : i * 32) + (f & 1) * 16;
                     const uint32_t* src = sp + f * 256 + r * 16;
                     const uint32_t lim = (g + i * G == jlast) ? lim_last : 32;
                     const uint32_t c0 = (f & 1) * 16;
                     const uint32_t nv = lim <= c0 ? 0 : (lim - c0 < 16 ? lim - c0 : 16);
                     auto put = [&](uint32_t v, uint32_t c) {
-                        uint32_t k16 = okey(v) >> 16;
-                        k16 += (k16 == 0);
-                        H[k16 >> 8]++;
-                        if constexpr (EXP_SPEC) {
-                            if ((k16 >> 8) == b1p) H2[k16 & 0xFF]++;
+                        if constexpr (EXP_SEL24) {
+                            uint32_t k = okey(v);
+                            k += (k == 0);
+                            H[k >> 24]++;
+                            kr[c] = k;
+                        } else {
+                            uint32_t k16 = okey(v) >> 16;
+                            k16 += (k16 == 0);
+                            H[k16 >> 8]++;
+                            if constexpr (EXP_SPEC) {
+                                if ((k16 >> 8) == b1p) H2[k16 & 0xFF]++;
+                            }
+                            kr[c] = (key_t)k16;
                         }
-                        kr[c] = (uint16_t)k16;
                     };
                     uint32_t c = 0;
                     if constexpr (EXP_FASTH) {
@@ -1095,11 +1147,11 @@ void kernel_main() {
                 }
             }
             cbarrier();
-            if (spill) {  // this tile's 1024 keys (2 KB) -> the DRAM page (the stores have landed: read the last back)
-                const uint32_t src = reinterpret_cast<uint32_t>(keys) + ((b * 1024) & (KR - 1)) * 2;
+            if (spill) {  // this tile's 1024 keys -> the DRAM page (the stores have landed: read the last back)
+                const uint32_t src = reinterpret_cast<uint32_t>(keys) + ((b * 1024) & (KR - 1)) * KBY;
                 const uint32_t il = (b * 32 + 31 < ngroups ? b * 32 + 31 : ngroups - 1) * 32 + 31;  // last key stored
-                (void)reinterpret_cast<volatile uint16_t*>(keys)[il & (KR - 1)];
-                noc_async_write(src, dk.get_noc_addr(kpage, b * 2048), 2048);
+                (void)reinterpret_cast<volatile key_t*>(keys)[il & (KR - 1)];
+                noc_async_write(src, dk.get_noc_addr(kpage, b * 1024 * KBY), 1024 * KBY);
             }
             if (nsp) {
                 noc_semaphore_wait_min(L1W(get_semaphore(s_nsp)), b + 1);  // NCRISC read its half of this tile
@@ -1124,7 +1176,7 @@ void kernel_main() {
                 if constexpr (EXP_SPEC) {
                     for (uint32_t b = 0; b < NBINS; ++b) H2[b] += hx[NBINS + b];
                 }
-                if (keys != reinterpret_cast<uint16_t*>(dm(o_keys))) {
+                if (keys != reinterpret_cast<key_t*>(dm(o_keys))) {
                     const uint32_t* kl = reinterpret_cast<const uint32_t*>(dm(o_keys));
                     uint32_t* kd = reinterpret_cast<uint32_t*>(keys);
                     for (uint32_t i = 0; i < ngroups; ++i) {
@@ -1142,21 +1194,21 @@ void kernel_main() {
         }
         if (KDUMP && carg(A_DBGK) && !spill) {
             for (uint32_t n = ngroups * 32; n < KR; ++n) keys[n] = 0;  // not keys (debug dump only)
-            if (keys != reinterpret_cast<uint16_t*>(dm(o_keys))) {
-                uint16_t* kl1 = reinterpret_cast<uint16_t*>(dm(o_keys));
+            if (keys != reinterpret_cast<key_t*>(dm(o_keys))) {
+                key_t* kl1 = reinterpret_cast<key_t*>(dm(o_keys));
                 for (uint32_t n = 0; n < KR; ++n) kl1[n] = keys[n];
                 cbarrier();
             }
-            noc_async_write(dm(o_keys), dk.get_noc_addr(kpage), KR * 2);
+            noc_async_write(dm(o_keys), dk.get_noc_addr(kpage), KR * KBY);
             noc_async_write_barrier();
         }
         const uint32_t nkeys = ngroups * 32;
         const uint32_t* keys32 = reinterpret_cast<const uint32_t*>(keys);
         // every key word (2 keys) in order: fn(word index, word); spilled: from DRAM in halves of the ring, the next
         // half read while this one is scanned
-        auto scan = [&](auto&& fn) {
+        auto scan = [&](auto&& fn) {  // words of KPW keys (16-bit: 2, sel24: 1)
             if (!spill) {
-                for (uint32_t n = 0; n < nkeys / 2; ++n) fn(n, keys32[n]);
+                for (uint32_t n = 0; n < nkeys / KPW; ++n) fn(n, keys32[n]);
                 return;
             }
             constexpr uint32_t HK = KR / 2;
@@ -1164,16 +1216,16 @@ void kernel_main() {
             const uint32_t nch = (nkeys + HK - 1) / HK;
             auto issue = [&](uint32_t c) {
                 const uint32_t nk = (nkeys - c * HK) < HK ? (nkeys - c * HK) : HK;
-                noc_async_read(dk.get_noc_addr(kpage, c * HK * 2), ring + (c & 1) * HK * 2, nk * 2);
+                noc_async_read(dk.get_noc_addr(kpage, c * HK * KBY), ring + (c & 1) * HK * KBY, nk * KBY);
             };
             issue(0);
             for (uint32_t c = 0; c < nch; ++c) {
                 noc_async_read_barrier();
                 if (c + 1 < nch) issue(c + 1);
                 invalidate_l1_cache();
-                const uint32_t* w = reinterpret_cast<const uint32_t*>(ring + (c & 1) * HK * 2);
+                const uint32_t* w = reinterpret_cast<const uint32_t*>(ring + (c & 1) * HK * KBY);
                 const uint32_t nk = (nkeys - c * HK) < HK ? (nkeys - c * HK) : HK;
-                for (uint32_t n = 0; n < nk / 2; ++n) fn(c * (HK / 2) + n, w[n]);
+                for (uint32_t n = 0; n < nk / KPW; ++n) fn(c * (HK / KPW) + n, w[n]);
             }
         };
         // ---- one radix round: slices of the local histograms merged over the NoC (core s sums bins
@@ -1183,15 +1235,19 @@ void kernel_main() {
         // chip histogram slots (bytes): this chip's in the CCL staging, the peers' in o_lh. EXP_SPEC: round 1 sends
         // [bins | totals] of both the high byte and the predicted bucket's low byte (2 HB), round 2 has its own slots
         constexpr uint32_t HB = HWORDS * 4;
+        // sel24's round 3 (rnd 2) reuses round 1's slots (inbox, merged, chip histograms, s_ch0, GH0): every core and chip
+        // is past round 1 once round 2's exchange completed
         auto stg_slot = [&](uint32_t rnd) {
-            return EXP_SPEC ? (rnd ? 2 * NB * HB + u * HB : u * 2 * HB) : (rnd * NB + u) * HB;
+            return EXP_SPEC ? (rnd ? 2 * NB * HB + u * HB : u * 2 * HB) : ((rnd & 1) * NB + u) * HB;
         };
         auto lh_slot = [&](uint32_t rnd, uint32_t c) {
-            return EXP_SPEC ? (rnd ? 2 * ND * HB + c * HB : c * 2 * HB) : (rnd * ND + c) * HB;
+            return EXP_SPEC ? (rnd ? 2 * ND * HB + c * HB : c * 2 * HB) : ((rnd & 1) * ND + c) * HB;
         };
+        auto xres = [&](uint32_t rnd) { return rnd == 0 ? X_RES1 : rnd == 1 ? X_RES2 : X_RES3; };
+        auto rmark = [&](uint32_t a, uint32_t rnd) { return rnd < 2 ? a + rnd : 0x70 + (a - 0x20) / 2; };
         auto xround = [&](uint32_t rnd) {
             const bool two = EXP_SPEC && rnd == 0;  // + the speculative low-byte histogram
-            const uint32_t inbox = xb + 4 * (X_INBOX + rnd * NBINS);
+            const uint32_t inbox = xb + 4 * (X_INBOX + (rnd & 1) * NBINS);
             if (two) {  // per slice owner: [high-byte bins of its slice | low-byte bins of its slice]
                 uint32_t* hl1 = reinterpret_cast<uint32_t*>(xb + 4 * X_SEND);
                 for (uint32_t s = 0; s < G; ++s) {
@@ -1220,7 +1276,7 @@ void kernel_main() {
             }
             noc_async_atomic_barrier();
             noc_semaphore_wait_min(L1W(get_semaphore(s_in)), G * (rnd + 1));
-            tr.mark(0x20 + rnd);
+            tr.mark(rmark(0x20, rnd));
             cbarrier();
             const uint32_t* in = reinterpret_cast<const uint32_t*>(inbox);
             uint32_t* ms = reinterpret_cast<uint32_t*>(xb + 4 * X_MS);
@@ -1242,7 +1298,7 @@ void kernel_main() {
                 }
                 return tot;
             };
-            const uint32_t merged = xb + 4 * (X_MERGED + rnd * HWORDS);
+            const uint32_t merged = xb + 4 * (X_MERGED + (rnd & 1) * HWORDS);
             if (two) {  // high byte -> the leader's round-1 chip histogram, low byte -> its round-2 one (X_STG staging)
                 uint32_t* ms2 = reinterpret_cast<uint32_t*>(xb + 4 * X_STG);
                 ms[SS] = merge(ms, 2 * SS, 0);
@@ -1256,7 +1312,7 @@ void kernel_main() {
             noc_async_write_barrier();
             noc_semaphore_inc(peer_addr(0, get_semaphore(s_merged)), 1);
             noc_async_atomic_barrier();
-            tr.mark(0x2A + rnd);
+            tr.mark(rmark(0x2A, rnd));
             if (g == 0) {
                 noc_semaphore_wait_min(L1W(get_semaphore(s_merged)), G * (rnd + 1));
                 cbarrier();
@@ -1269,12 +1325,12 @@ void kernel_main() {
                 if (ND > 1) {
                     noc_async_write(merged, ccl_addr(carg(A_CH) + stg_slot(rnd)), two ? 2 * HB : HB);
                     noc_async_write_barrier();
-                    noc_semaphore_inc(ccl_addr(get_semaphore(rnd ? s_ch1 : s_ch0)), 1);
+                    noc_semaphore_inc(ccl_addr(get_semaphore((rnd & 1) ? s_ch1 : s_ch0)), 1);
                     noc_async_atomic_barrier();
-                    tr.mark(0x22 + rnd);
-                    volatile tt_l1_ptr uint32_t* gs = L1W(carg(rnd ? A_GH1 : A_GH0));
+                    tr.mark(rmark(0x22, rnd));
+                    volatile tt_l1_ptr uint32_t* gs = L1W(carg((rnd & 1) ? A_GH1 : A_GH0));
                     noc_semaphore_wait_min(gs, ND - 1);
-                    tr.mark(0x24 + rnd);
+                    tr.mark(rmark(0x24, rnd));
                     noc_semaphore_set(gs, 0);
                     cbarrier();
                 }
@@ -1297,9 +1353,9 @@ void kernel_main() {
                     return bt;
                 };
                 // round 2's result: threshold low byte, count above it, ties, this chip's tie quota
-                auto low = [&](const uint32_t* const* h, const uint32_t* me, uint32_t above) {
+                auto low = [&](const uint32_t* const* h, const uint32_t* me, uint32_t above, uint32_t xr = X_RES2) {
                     const uint32_t bt = thresh(h, above);
-                    volatile tt_l1_ptr uint32_t* res = X + X_RES2;
+                    volatile tt_l1_ptr uint32_t* res = X + xr;
                     const uint32_t ties = TOPK - above;
                     uint32_t lower = 0;  // ties of the chips before this one
                     for (uint32_t c = 0; c < rank; ++c) lower += h[c][bt];
@@ -1332,7 +1388,9 @@ void kernel_main() {
                     }
                 };
                 uint32_t nput = 16;
-                if (rnd) {
+                if (rnd == 2) {  // sel24: bits 15..8 inside the 16-bit threshold bucket
+                    low(hc, mine, X[X_RES2 + 1], X_RES3);
+                } else if (rnd) {
                     low(hc, mine, X[X_RES1 + 1]);
                     if constexpr (EXP_SPEC) {
                         lead_quota(false);
@@ -1363,9 +1421,9 @@ void kernel_main() {
                         noc_async_write(dm(o_stage) + 192, sg.get_noc_addr(u), 64);
                     }
                 }
-                tr.mark(0x26 + rnd);
-                group_put(xb + 4 * (rnd ? X_RES2 : X_RES1), xb + 4 * (rnd ? X_RES2 : X_RES1), nput, s_glob);
-                tr.mark(0x28 + rnd);
+                tr.mark(rmark(0x26, rnd));
+                group_put(xb + 4 * xres(rnd), xb + 4 * xres(rnd), nput, s_glob);
+                tr.mark(rmark(0x28, rnd));
             }
             noc_semaphore_wait_min(L1W(get_semaphore(s_glob)), rnd + 1);
         };
@@ -1383,22 +1441,37 @@ void kernel_main() {
         } else {
             // ---- round 2: low byte inside bucket b1
             for (uint32_t b = 0; b < NBINS; ++b) H[b] = 0;
-            scan([&](uint32_t, uint32_t w) {
-                const uint32_t k0 = w & 0xFFFF, k1 = w >> 16;
-                if (k0 && (k0 >> 8) == b1) H[k0 & 0xFF]++;
-                if (k1 && (k1 >> 8) == b1) H[k1 & 0xFF]++;
-            });
+            if constexpr (EXP_SEL24) {
+                scan([&](uint32_t, uint32_t k) {
+                    if (k && (k >> 24) == b1) H[(k >> 16) & 0xFF]++;
+                });
+            } else {
+                scan([&](uint32_t, uint32_t w) {
+                    const uint32_t k0 = w & 0xFFFF, k1 = w >> 16;
+                    if (k0 && (k0 >> 8) == b1) H[k0 & 0xFF]++;
+                    if (k1 && (k1 >> 8) == b1) H[k1 & 0xFF]++;
+                });
+            }
             xround(1);
+            if constexpr (EXP_SEL24) {  // ---- round 3: bits 15..8 inside the 16-bit bucket (b1, b2)
+                const uint32_t t16 = (b1 << 8) | X[X_RES2];
+                for (uint32_t b = 0; b < NBINS; ++b) H[b] = 0;
+                scan([&](uint32_t, uint32_t k) {
+                    if (k && (k >> 16) == t16) H[(k >> 8) & 0xFF]++;
+                });
+                xround(2);
+            }
         }
-        const uint32_t nglob = EXP_SPEC ? (hit ? 1 : 2) : 3;  // EXP_SPEC: the quotas come with the result
-        const uint32_t b2 = X[X_RES2];
-        const uint32_t tau = (b1 << 8) | b2;
+        const uint32_t nglob = EXP_SPEC ? (hit ? 1 : 2) : NRND + 1;  // EXP_SPEC: the quotas come with the result
+        constexpr uint32_t XF = EXP_SEL24 ? X_RES3 : X_RES2;           // the last round's result
+        const uint32_t b2 = X[XF];  // the last round's bin (sel24: bits 15..8)
+        const uint32_t tau = EXP_SEL24 ? (((b1 << 8) | X[X_RES2]) << 8) | b2 : (b1 << 8) | b2;
         // ---- tie quotas in core order: the owner of bin b2's slice holds every core's count of it
         //      (hit: in round 1's inbox, [core][high-byte slice | low-byte slice])
-        if (!EXP_SPEC && g == b2 / SS) {
-            volatile tt_l1_ptr uint32_t* in = L1W(xb + 4 * (X_INBOX + (hit ? SS : NBINS)));
+        if (!EXP_SPEC && g == b2 / SS) {  // the last round's inbox (rounds alternate inboxes)
+            volatile tt_l1_ptr uint32_t* in = L1W(xb + 4 * (X_INBOX + (hit ? SS : ((NRND - 1) & 1) * NBINS)));
             const uint32_t stride = hit ? 2 * SS : SS;
-            uint32_t left = X[X_RES2 + 3];
+            uint32_t left = X[XF + 3];
             for (uint32_t s = 0; s < G; ++s) {
                 const uint32_t c = in[s * stride + b2 % SS];
                 const uint32_t q = left < c ? left : c;
@@ -1410,11 +1483,20 @@ void kernel_main() {
         noc_semaphore_wait_min(L1W(get_semaphore(s_glob)), nglob);
         uint32_t quota = X[X_QUOTA + g];
         dinfo[0] = tau;
-        dinfo[1] = X[X_RES2 + 1];
-        dinfo[2] = X[X_RES2 + 2];
+        dinfo[1] = X[XF + 1];
+        dinfo[2] = X[XF + 2];
         dinfo[3] = quota;
         // ---- compaction (local position codes j*32 + r)
         uint32_t* selw = reinterpret_cast<uint32_t*>(dm(o_sel)) + 16;
+        if constexpr (EXP_SEL24) {
+            scan([&](uint32_t n, uint32_t k) {
+                const uint32_t k24 = k >> 8;
+                if (k && (k24 > tau || (k24 == tau && quota > 0)) && nsel < SELCAP) {
+                    if (k24 == tau) --quota;
+                    selw[nsel++] = key_code(n, g);
+                }
+            });
+        } else
         scan([&](uint32_t n2, uint32_t w) {
             if ((w & 0xFFFF) < tau && (w >> 16) < tau) return;  // fast path: neither selected
             for (uint32_t e = 0; e < 2; ++e) {
@@ -2073,7 +2155,7 @@ void kernel_main() {
             NL_cb_push_back(cb_cout, COUT_PAGES);
         }
     }
-    NL_cb_wait_front(cb_in, N_IN);
+    NL_cb_wait_front(cb_in, N_INX);
     tr.mark(1);
 
     // ---- owner: patch the last key group's tiles: old * keep + new
@@ -2123,28 +2205,34 @@ void kernel_main() {
         NL_cb_reserve_back(cb_tmp, 2);  // whole CB (2 tiles), so later 2-tile uses do not straddle the wrap
         NL_tile_regs_acquire();
         NL_matmul_tiles(cb_in, cb_const, I_WT, K_PALL, 0);
+        if constexpr (EXP_SEL24) {
+            NL_matmul_tiles(cb_in, cb_const, I_WLO, K_PALL, 1);
+        }
         NL_tile_regs_commit();
         NL_tile_regs_wait();
         NL_pack_tile(0, cb_tmp, 0);
+        if constexpr (EXP_SEL24) {
+            NL_pack_tile(1, cb_tmp, 1);
+        }
         NL_tile_regs_release();
         NL_cb_push_back(cb_tmp, 2);
         NL_cb_wait_front(cb_tmp, 2);
         NL_reconfig_data_format(cb_const, cb_tmp);
         NL_pack_reconfig_data_format(cb_wsel);
         mul_bcast_rows_init(cb_const, cb_tmp);
-        NL_cb_reserve_back(cb_wsel, 4);
-        for (uint32_t r = 0; r < 4; ++r) {
+        NL_cb_reserve_back(cb_wsel, WSELP);
+        for (uint32_t r = 0; r < WSELP; ++r) {  // sel24: pages 4..7 from Wrow's lo half (cb_tmp tile 1)
             NL_tile_regs_acquire();
-            mul_tiles_bcast_rows(cb_const, cb_tmp, K_C0 + r, 0, 0);
+            mul_tiles_bcast_rows(cb_const, cb_tmp, K_C0 + (r & 3), r >> 2, 0);
             NL_tile_regs_commit();
             NL_tile_regs_wait();
             NL_pack_tile(0, cb_wsel, r);
             NL_tile_regs_release();
         }
-        NL_cb_push_back(cb_wsel, 4);
+        NL_cb_push_back(cb_wsel, WSELP);
         NL_cb_pop_front(cb_tmp, 2);
         NL_cb_wait_front(cb_qsel, 32);
-        NL_cb_wait_front(cb_wsel, 4);
+        NL_cb_wait_front(cb_wsel, WSELP);
         tr.mark(2);
 
         // ---- scores: per 32 key groups one fp32 tile [group x key]
@@ -2152,7 +2240,9 @@ void kernel_main() {
         uint32_t pi = 0;
         for (uint32_t b = 0; b < ntiles; ++b) {
             const uint32_t nr = (b + 1 == ntiles) ? (npush - b * 4) : 4;  // S_r tiles in this block
-            NL_cb_reserve_back(cb_relu, 4);
+            // cb_relu pages: sel24 packs hi, lo per S_r tile (the packer writes in order: hi_r at 2 r, lo_r at 2 r + 1)
+            constexpr uint32_t RP = EXP_SEL24 ? 8 : 4;
+            NL_cb_reserve_back(cb_relu, RP);
             for (uint32_t r = 0; r < nr; ++r, ++pi) {
                 NL_reconfig_data_format(cb_kidx, cb_qsel);
                 NL_pack_reconfig_data_format(cb_relu);
@@ -2170,30 +2260,43 @@ void kernel_main() {
                 }
                 relu_tile_init();
                 relu_tile(0);
+                if constexpr (EXP_SEL24) {
+                    MATH((mqa_sfpu::round_bf16_init()));
+                    MATH((mqa_sfpu::split_tf32_tile(0)));
+                }
                 NL_tile_regs_commit();
                 NL_tile_regs_wait();
-                NL_pack_tile(0, cb_relu, r);
+                NL_pack_tile(0, cb_relu, EXP_SEL24 ? 2 * r : r);
+                if constexpr (EXP_SEL24) {
+                    NL_pack_tile(1, cb_relu, 2 * r + 1);
+                }
                 NL_tile_regs_release();
             }
-            NL_cb_push_back(cb_relu, 4);
-            NL_cb_wait_front(cb_relu, 4);
+            NL_cb_push_back(cb_relu, RP);
+            NL_cb_wait_front(cb_relu, RP);
             NL_reconfig_data_format(cb_relu, cb_wsel);
             NL_pack_reconfig_data_format(cb_scores);
             NL_matmul_init(cb_wsel, cb_relu, 0);
             NL_cb_reserve_back(cb_scores, 1);
             NL_tile_regs_acquire();
             for (uint32_t r = 0; r < nr; ++r) {
-                NL_matmul_tiles(cb_wsel, cb_relu, r, r, 0);
+                if constexpr (EXP_SEL24) {  // w_hi r_hi + w_hi r_lo + w_lo r_hi
+                    NL_matmul_tiles(cb_wsel, cb_relu, r, 2 * r, 0);
+                    NL_matmul_tiles(cb_wsel, cb_relu, r, 2 * r + 1, 0);
+                    NL_matmul_tiles(cb_wsel, cb_relu, 4 + r, 2 * r, 0);
+                } else {
+                    NL_matmul_tiles(cb_wsel, cb_relu, r, r, 0);
+                }
             }
             NL_tile_regs_commit();
             NL_tile_regs_wait();
             NL_pack_tile(0, cb_scores, 0);
             NL_tile_regs_release();
             NL_cb_push_back(cb_scores, 1);
-            NL_cb_pop_front(cb_relu, 4);
+            NL_cb_pop_front(cb_relu, RP);
         }
         NL_cb_pop_front(cb_qsel, 32);
-        NL_cb_pop_front(cb_wsel, 4);
+        NL_cb_pop_front(cb_wsel, WSELP);
     }
     tr.mark(3);
 
@@ -2750,7 +2853,7 @@ void kernel_main() {
         NL_cb_pop_front(cb_stack, LPAGES);
         NL_cb_pop_front(cb_m, 1);
     }
-    NL_cb_pop_front(cb_in, N_IN);
+    NL_cb_pop_front(cb_in, N_INX);
     NL_cb_pop_front(cb_const, N_CONST);
     tr.mark(7);
 #endif

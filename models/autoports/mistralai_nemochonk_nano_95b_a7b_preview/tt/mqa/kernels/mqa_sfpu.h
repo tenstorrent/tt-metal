@@ -63,6 +63,24 @@ inline void calculate_round_r7_even() {
     }
 }
 
+// sel24: x -> hi (13 low mantissa bits cleared: exact in a tf32 source register) in place, lo = x - hi (exact in fp32)
+// into the next DEST tile
+inline void calculate_split_tf32() {
+#pragma GCC unroll 0
+    for (int d = 0; d < 8; d++) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vFloat h = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(x) & sfpi::vInt(0xFFFFE000u));
+        sfpi::dst_reg[32] = x - h;
+        sfpi::dst_reg[0] = h;
+        sfpi::dst_reg++;
+    }
+}
+
+// tile dst_index -> hi, tile dst_index + 1 -> lo
+inline void split_tf32_tile(uint32_t dst_index) {
+    _llk_math_eltwise_unary_sfpu_params_(calculate_split_tf32, dst_index, VectorMode::RC);
+}
+
 // rows 0..15 of a tile (faces 0, 1)
 inline void round_r7_even_rows16(uint32_t dst_index) {
     _llk_math_eltwise_unary_sfpu_params_(calculate_round_r7_even, dst_index, VectorMode::R);

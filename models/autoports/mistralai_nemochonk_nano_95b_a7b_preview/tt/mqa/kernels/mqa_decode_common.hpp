@@ -28,6 +28,7 @@ constexpr uint32_t I_KLN = 4;    // landing mode: 1 tile, row h col c = new inde
 constexpr uint32_t I_WT = 5;     // 1 tile: row 0 cols 0..3 = indexer weights (scaled)
 constexpr uint32_t I_KNEW = 6;   // 4 tiles: new indexer key at row t % 32 (owner of the last key group)
 constexpr uint32_t I_KEEP = 10;  // 1 tile: 1.0 on rows < t % 32 (owner)
+constexpr uint32_t I_WLO = 11;   // sel24 only (cb_in tile N_IN): row 0 cols 0..3 = bf16(w - bf16(w))
 constexpr uint32_t N_IN = 11;
 constexpr uint32_t N_LN = 5;     // landing mode: tiles the leader multicasts (I_QT .. I_KLN)
 constexpr uint32_t N_QA = 8;     // cb_qa: attention q of all 16 heads (rows 0..15), scaled by 1/16
@@ -57,7 +58,8 @@ constexpr uint32_t X_META = X_MYMX + NH;                // copy of meta for BRIS
 constexpr uint32_t X_ML = X_META + 16;                  // leader: M, l staging [16 heads][4 words]
 constexpr uint32_t X_STG = X_ML + 64;                   // staging [256]
 constexpr uint32_t X_SEND = X_STG + 256;                // partial staging: [8 d tiles][16 rows x 32 words]
-constexpr uint32_t X_WORDS = X_SEND + 8 * 512;
+constexpr uint32_t X_RES3 = X_SEND + 8 * 512;          // sel24: leader result round 3 [16]: b3, above, ties, chip quota
+constexpr uint32_t X_WORDS = X_RES3 + 16;
 
 // leader landing of the chips' partials (cb_land): rows r = 4c + h (chip c, head h of this chip), LROW bytes each:
 // 256 bf16 of o_c (normalized partial), then fp32 M_c (chip max), fp32 l_c (chip sum), zero padding to 288 cols
