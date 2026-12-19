@@ -14909,6 +14909,195 @@ carries at most n / 2 - 0.5 slices against the line's n - 1).
   2159 programs clean (0 VC-map), only the 45 line cases differ from the head (all multicast FusedAG); sandbox build
   -Werror, 0 warnings.
 
+### 2.88 prefetcher_pipes: the activation multicast, the stream gated by block 0, the over-tt cells (GCB6, 2026-12-18)
+
+Requirement (GCB5-R, §4): every prefetcher_pipes pick <= tt-metal's best on the same I/O. Open at the start: wk_mcast_r2
+Galaxy 1.013 (activation block 0's start latency), Galaxy tg_ff2 1.013 (unattributed), QB2 ring32_stream 1.004-1.009
+and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6` (on GCB5 (b) 659ebfe9619); scratch
+`scratchpad/gcb6/`.
+
+**Decisions.**
+- **MCAST: the mcast_in0 interleaved activation read once and multicast (pipe_in0.cpp ct 13 = 2; GCB5-4, simplified).**
+  When the workers are one rectangle (n_rects 1, R >= 2), one worker, the sender, reads every activation block from the
+  banks (K order, 8 blocks in flight, AMM_RD1-split under the fabric bit as every NoC1 DRAM read) into its own in0 DFB,
+  and multicasts it to the rectangle at the same in0 offset (non-linked, path-reserving: tt-metal's default; R - 1
+  destinations, itself excluded; K7). After the data has left its L1 (writes flushed) it multicasts the landed count
+  b + 1 (a 4 B multicast write from its own semaphore word, same NoC, VC and tree as the data, so it lands after the
+  block: in0d_mc.cpp's order) into the others' semaphore 0. The others read nothing and push the K-order prefix as
+  their count rises. Block 0 is multicast alone (the first ack waits for it); then G landed blocks per write, G = the
+  blocks one packet holds (PKT_MAX / block bytes, 1..8): the path reservation (PR_FIX + PR_HOP H) and the count are paid
+  once per group.
+  - **One sender, not an owner per block** (DESIGN §4 GCB5-4's first sketch). R owners multicasting into one rectangle
+    are R broadcast chains whose trees share links on one NoC: K6 (§1.2) refuses that pairing. Their landed increments
+    would be atomic multicasts whose initiator sits inside the rectangle, which the NoC API does not allow. A per-owner
+    count also cannot say which block landed. One sender keeps one chain. Its count is a monotone set, with no atomics.
+    Its NIU takes the activation in at a flit per cycle while it sends (two directions); for the model cells that is
+    far ahead of the weight stream.
+  - **The sender's corner**: a NoC0 tree leaves the rectangle's min corner towards +x / +y, a NoC1 tree its max corner
+    towards -x / -y. So the sender is the worker at the corner the kernel's NoC leaves from: the tree reaches every worker
+    without wrapping the torus. The rectangle goes to the kernel with the sender's corner first, as tt-metal's in0
+    senders pass NoC1 rectangles swapped. Hops H = the corners' distance in NoC coordinates (PipeShape mc_hops).
+  - **No slot-ready handshake.** The count is a program semaphore: the dispatcher writes its initial value (0) with the
+    launch, before the go. The next launch's go waits for every worker of this one, so no block or count of another call
+    can reach a worker mid-call. The peer path's bits (MODE 1 phase 2) already rely on the same invariant.
+  - Kernel rules: RISCV_1 on NoC1 (the pipe consumer RISCV_0 on NoC0: K1); DRAM reads only by the sender, through the
+    NoC1 door (bank-id addresses for its NoC), static VCs, <= 1 KiB per command under the fabric bit (amm_read); no DRAM
+    writes; no linked run, so no read inside one (K2); the multicast VC is tt-metal's static NOC_MULTICAST_WRITE_VC. The
+    DRAM audit's table is unchanged: pipe_in0.cpp MODE 1 + IN0_DRAM reads the activation tiles by bank id. In MCAST only
+    the sender issues them.
+  - Race hook PIPE_MCPLANT=1: the sender multicasts the count NB first, waits 8000 cycles, then sends the blocks. With
+    activations alternating per call (pipe_race.py RACE_ALT_A=1) the planted early count must fail the check.
+- **The stream is gated by activation block 0** (plan_pipe stream_from). The pipe's first ack waits for compute's first
+  block, which needs both its weight entry (one turn after the layer starts) and activation block 0 (a0). So the stream
+  starts at max(turn, a0), then NB - 1 periods, the last block's compute and the pack. a0 per path:
+  - DIRECT: the block's MR KB pages issued, the bank's R copies of its pages of block 0 back to back (R x ceil(MR KB /
+    8) pages at the channel's rate: every worker reads the same pages), the loaded page latency;
+  - MCAST: the page latency, block 0's reads and bytes into the sender, one multicast and count (mc_unlinked +
+    mc_packet), the trip to the far corner;
+  - peers: phase 1's barrier (it includes block 0, read directly).
+  The path (peers / DIRECT / MCAST) is the cheapest by max(resident, stream from a0); GCB5's peers-vs-DIRECT rule is
+  kept, and MCAST is taken when its total and its a0 are both no later. Info: in0_direct (2 = MCAST), in0_mcg, mc_hops,
+  t_a0_us. Hook PIPE_IN0MODE=peer|direct|mcast forces the path (the A/B).
+- **GMC: gather_in0 in K order, the shards read once and multicast (gcb_in0.cpp AMM_IN0_GMC; round 2).** The direct
+  gather is link-bound: every reader takes R - 1 shards over the ring's NoC1 links. Now priced: the busiest link's bytes
+  on the column model's routes (noc::route, harvest-free; PipeShape g_link_b). For the Galaxy TG ring (3 x 8, 10 KB
+  shards) that is 860 KB, 13.4 k cycles, where the old price had R steps = 3.9 k (Galaxy 293450 measured 15-20 k). On
+  the worst core shard 0 is the last read, so compute and the pipe's first acks wait. When the ring is one rectangle,
+  one sender (the rectangle's corner for the kernel's NoC) reads shard k from owner k in K order and multicasts each
+  one with the landed count, as MCAST does. Each owner then serves one copy, and shard 0 lands everywhere after one read
+  and one multicast. Priced (rt + max(R step + mcb, R mcb) + trip; mcb = the shard's mc_unlinked + the count's
+  mc_packet): tg_ff2 ~11.6 k vs 13.4 k, shard 0 at ~0.5 k; tg_ff1 (6 KB shards) direct 8.1 k vs GMC ~9.9 k. **Measured
+  slower** (Galaxy 295893, tg_ff2: GMC 1.017, direct 1.0131 of tt-metal). The layer is bound by the dram_prefetcher,
+  and how the gather's timing moves that producer is not priced. So GMC is the A/B hook's only (PIPE_GMC=1), not a pick
+  (section 4 GCB6-1). The direct gather's link term stays in the price (a measured mechanism). Ring order (stream_in1)
+  never takes GMC (core i needs its own shard first). One semaphore (the count). Plant: PIPE_MCPLANT with GMC.
+- **The senders' shared links in the window's price (GCB5-1, round 2).** Worker-sender pipes: per K block every sender
+  writes one entry to each receiver. The busiest NoC0 link's bytes per block, on the column model's routes from the
+  senders to the receivers (snd_link_b), bound the period from below next to the sender's own writes and its channel.
+  wk_mcast_r2: the senders sit in one row, and the middle banks' writes cross that row's eastward links. Round 1's
+  zones: worker pairs end between 13 k and 29 k cycles, and tt-metal's lockstep ends all at ~29 k. Where the link binds
+  both windows, the tie keeps tt-metal's WIN 2. On wk_mcast_r2 the busiest link carries 56 KB per block, 896 cycles,
+  under WIN 2's credit period (992) and equal to WIN 1's: the plan keeps WIN 1. Measured (295893): WIN 1 1.0054, WIN 2
+  1.0123. Hook PIPE_WIN=1|2|all (all: a whole-layer ring held and acked at the end, as tt-metal's K-order gather
+  consumer).
+- Hooks for attribution, debug only: PIPE_GKORD=1 makes gather_in0's K-order gather read shard 0 first (every ring core
+  in K order) instead of its neighbour first. PIPE_NOBLKZ=1 builds compute without its per-block profiler zones (C_W0 /
+  C_W1), so a profiled run's kernel spans compare with tt-metal's.
+
+- **Fused activations over pipes: what tt-metal accepts** (coordinator 12-19, for NAT17 P2's LGAMMA route, §2.81).
+  Offline, from the tree of record: over pipes the weight is DRAM-sharded, so ttnn.linear / matmul with an activation=
+  string fails (matmul.cpp: "Sharded matmul run with {} activation"). The program config's fused_activation reaches
+  matmul_utilities.hpp get_activation_params, which takes only the ten KernelActivation types (GELU, GELU_TANH, TANH,
+  SILU, RELU6, SIGMOID, HARDSIGMOID, HARDTANH, SELU, SOFTPLUS) and TT_THROWs for any other UnaryOpType, LGAMMA
+  included. So an activation automatmul routes after the pipe program (LGAMMA: one in-place unary_chain) has no
+  tt-metal counterpart over pipes: beyond tt, and the route is allowed. untilize_out with that route runs tiled, then
+  ttnn.to_layout; tt-metal's untilize_out over pipes is wrong (PCC 0.033 interleaved, 0.503 gather_in0, QB2 292978),
+  so that route is beyond tt as well (SUPPORT_MATRIX). Device check, ttacc6 (Galaxy 295567, a09u14, tree 8f36838eb42;
+  ttacc.py, one subprocess per consumer):
+  - tt-metal refuses LGAMMA as fused_activation, on mcast_in0 sharded / interleaved and on gather_in0 (TT_THROW at
+    matmul_utilities.hpp:392). It refuses activation="lgamma" too (unary_op_utils.cpp:1208).
+  - All ten KernelActivation types as fused_activation (GELU, GELU_TANH, TANH, SILU, RELU6, SIGMOID, HARDSIGMOID,
+    HARDTANH, SELU, SOFTPLUS) run on both consumers. The forms vary between mcast_in0 and gather_in0, sharded and
+    interleaved. PCC vs torch is equal to the 7th digit: 0.99992-0.999994 by op. In automatmul every one is fused in the
+    pipe program's epilogue (pack-thread AMM_SFPU_ACT, as dense), with none routed after: _split_act keeps RELU / SWIGLU
+    / the ten as the fused activation. NAT17's _UNARY_AFTER is LGAMMA only.
+  - Tree 8f36838eb42 predated NAT17 P2 and fused LGAMMA's one-tile SFPU form in the program: PCC 0.9858 (wrong,
+    NAT13-1's finding). P2 (item 49, merged here from head 47dc62b97b8) routes it after.
+  - ttnn.matmul untilize_out over pipes (interleaved): tt-metal PCC 0.0326, automatmul 0.999996 (as QB2 292978).
+
+**Attribution (zone stamps; GCB5's profiles re-read; scratchpad/gcb6/tools zk.py / zwb.py / zcore2.py).**
+- Calls are aligned per core by their BRISC-FW zones. A traced call's FW zone opens on the preloaded launch, before the
+  go, so "FW start -> KERNEL start" includes the wait for the previous call's last core. The launch turn (the last core's
+  FW end -> the next call's first KERNEL start) is no longer for automatmul than for tt-metal: ring32_stream QB2 104 vs
+  307, Galaxy 518 vs 512 cycles; wk_mcast_r2 QB2 472 vs 849. The profiled period difference is in the kernels' span,
+  and automatmul's per-block zones (64 per call per TRISC) are in that span. Hence PIPE_NOBLKZ for the next profiles.
+- **The launch is not the stream cells' gap** (zlast.py: per call, the core whose FW zone ended last). Its firmware loop
+  back to the next preloaded launch takes 1179-1210 cycles for both consumers. Its setup to the kernel takes BRISC 559-568
+  for automatmul vs 581-594 for tt, NCRISC 452-465 vs 472-503, TRISC 388-510 vs 403-546. Every core has started the
+  next kernel 1751-1775 cycles after the previous call's last FW end for automatmul, 1774-1802 for tt-metal (QB2 294141
+  ring32_stream / wk_mcast_r2, Galaxy 293450 ring32_stream). So automatmul's launch is 20-30 cycles shorter.
+- **Kernel binaries per launch** (the trace re-sends them with every call; mock P150 JIT of ring32_stream,
+  .text + .data): automatmul 1808 + 1060 + 1548 (TRISC 0-2) + 772 (NCRISC) + 2124 (BRISC) = 7.3 KB; tt-metal 1468 +
+  2668 + 2276 + 936 + 2144 = 9.5 KB. The dispatch payload is smaller too.
+- **tg_ff2 (Galaxy 293450, profiled):** the calls alternate between two kinds. In a fast call the whole layer is already
+  in the ring (weight block 0 at ~1.5 k cycles on every core), and activation block 0 lands at 21.5 k on the last core
+  (median 9 k): the K-order gather's ring core i reads shard 0 last but i. Compute and every ack wait for it. In a slow
+  call the weight entries arrive at up to ~4 k cycles per block on the slowest core. Two consecutive calls take ~151 k
+  cycles for automatmul and ~154 k for tt-metal: the layer pair is bound by the dram_prefetcher, whose next layer refills
+  slot j only after slot j's ack. Automatmul's first acks wait for the gather's shard 0, and a sender serves its three
+  receivers in order. PIPE_GKORD (shard 0 first everywhere) is the A/B of that mechanism.
+
+**Validation.**
+- Galaxy round 1, 295567 (a09u14, tree 8f36838eb42; scripts /data/tcheda/ibwx/gcb6_scripts, gcb6_job.sh):
+  - test_pipe 69 / 69 as built and 69 / 69 forced MCAST (PIPE_IN0MODE=mcast).
+  - Races of 100k calls, activations alternating per call (pipe_race.py RACE_ALT_A), 0 bad: wk_mcast as built (MCAST),
+    PIPE_SWAP, L1 activation, forced MCAST, forced DIRECT, and wk_gather GKORD. The MCAST plant was caught: 4953 / 5000
+    bad, PCC 0.47.
+  - ABBA (traced, 200 calls, tt / amm / amm / tt x 3):
+
+    | cell | amm / tt |
+    |---|---|
+    | wk_mcast_r2, MCAST | 1.0048 |
+    | wk_mcast_r2, DIRECT | 1.0145 |
+    | tg_ff2 | 1.0134 |
+    | tg_ff2, GKORD | 1.0112 |
+    | tg_ff1 | 1.0007 |
+    | ring32_stream | 0.9948 |
+
+  - Profiles without the per-block zones (PIPE_NOBLKZ) disagree with the traced ABBA by up to 2 % (ring32: profiled
+    +1.9 %, traced -0.5 %): the profiler cannot attribute gaps of ~1 %.
+- Galaxy round 2, 295893 (a09u14, tree 8fdd74c88c8 = head 47dc62b97b8 + GCB6, GMC still by price):
+  - test_pipe 69 / 69 as built and 69 / 69 forced GMC (PIPE_GMC=1).
+  - Races of 100k calls with alternating activations, 0 bad: wk_gather as built, PIPE_SWAP and GMC; wk_mcast as built
+    and PIPE_SWAP. Plants caught: GMC 4444 / 5000 bad (PCC 0.03), MCAST 4969 / 5000.
+  - ABBA x 3 (amm / tt):
+
+    | cell | amm / tt |
+    |---|---|
+    | wk_mcast_r2, by price (MCAST, WIN 1) | 1.0048 |
+    | wk_mcast_r2, WIN 1 | 1.0054 |
+    | wk_mcast_r2, WIN 2 | 1.0123 |
+    | tg_ff2, GMC by price | 1.017 |
+    | tg_ff2, direct (GMC=0) | 1.0131 |
+    | tg_ff1 | 0.9994 |
+    | tg_ff1, GMC=0 | 1.0004 |
+    | tg_qkv | 0.981 |
+    | ring32_stream | 0.9927 |
+    | ff1_r64_stream | 1.0009 |
+
+    ff1_r64_stream's arms spread ±0.4 % within a round.
+- Galaxy round 3, 296112 (a09u14, tree c7dddad9335 = the landing tree: GMC hook-only):
+  - test_pipe 69 / 69, test_gcb 27 / 27, test_automatmul_io 631 passed / 1 skipped.
+  - Races of 100k calls, 0 bad: wk_mcast as built (MCAST) and PIPE_SWAP, wk_gather as built and PIPE_SWAP, tp_stream.
+    The MCAST plant was caught: 4965 / 5000.
+  - ABBA x 3 (amm / tt):
+
+    | cell | amm / tt |
+    |---|---|
+    | wk_mcast_r2 | 0.9928 |
+    | tg_ff2 | 1.0134 |
+    | tg_ff2, WIN=all | 1.0129 |
+    | tg_ff2, WIN 1 | 1.0196 |
+    | ff1_r64_stream (WIN 2 by price) | 1.0008 |
+    | ff1_r64_stream, WIN 1 | **0.9455** |
+    | ring32_stream | 1.0079 |
+
+  - Between jobs on the same node and tree, the ~1 % cells move by about 1 %: wk_mcast_r2 1.0048 (295893) vs 0.9928
+    (296112), ring32_stream 0.9927 vs 1.0079. One job's ABBA cannot settle them.
+  - ff1_r64_stream's WIN 1 result is the price's miss (section 4 GCB6-2). The price ties the windows at the channel floor
+    (rpb 8 x 15 KB at CH_GBPS: 2.6 k cycles) and keeps WIN 2. Measured, the stream runs ~3.5 k cycles per block, and
+    holding one entry instead of two (two free slots of a 3-entry ring for the DRAM sender) makes it 5.5 % faster than
+    tt-metal. ring32_stream (rpb 4) was slower with WIN 1 (GCB5: 1.016 / 1.023).
+- Round 2, tree 87cd6d18b6f: offline gates vs 659ebfe9619: 0 / 332, 0 / 498, deterministic, planning max 75 ms, 551
+  accuracy unchanged, krn audit 0 / 830 exposed with fabric off and with FABRIC_BIT=1, krn diff 0. Mock 50 / 50 with
+  fabric off and with FABRIC_BIT=1 (+ GMC, GMC fabric + swap, GMC plant, the ring-64 gather by price). Device: Galaxy
+  round 2 and QB2 295568 (pending).
+- Round 1 offline (8f36838eb42):
+- Offline (base 659ebfe9619 vs 8f36838eb42): 0 / 332, 0 / 498 pick moves, deterministic, planning max 74 ms warm, 551
+  accuracy unchanged. krn audit 0 / 830 exposed with fabric off and with FABRIC_BIT=1, krn diff 0. Mock JIT (mock P150)
+  46 / 46 forms with fabric off and with FABRIC_BIT=1 (check_program_all_tables on every pipe program). The 12 new ones: MCAST DRAM / L1 interleaved,
+  fabric bit, PIPE_SWAP, the plant, bias + untilize, transpose_a, M 512 (G 1), by price / forced DIRECT, the gather
+  GKORD, NOBLKZ.
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -15030,6 +15219,22 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
+- **GCB6-R (2026-12-19, §2.88): where the GCB5-R cells stand after GCB6** (Galaxy 295567 / 295893; QB2 295568 pending).
+  - wk_mcast_r2: 1.0048 with MCAST (was 1.0145 DIRECT). The layer is bound by the senders' shared row links (worker
+    pairs end 13-29 k cycles) for both consumers; the residual 0.1 us per call is unattributed. Candidate: the last
+    pair to finish one call is the last to start the next (its firmware setup after the go: launch skew 1.3 k vs
+    tt-metal's 0.83 k in the round-1 profile).
+  - tg_ff2: 1.0131 (GKORD 1.0112, GMC 1.017), producer-bound: two calls take one dram_prefetcher layer pair (154 k
+    cycles for tt-metal, 157 k for automatmul in the profiles). Next A/B: PIPE_WIN=all (hold the layer and ack it at the
+    end, as tt-metal), PIPE_WIN=1.
+  - ring32_stream: Galaxy 0.9927 / 0.9948. ff1_r64_stream: Galaxy 1.0009, within its arms' ±0.4 % spread. QB2 is
+    pending. The launch and kernel binaries are ruled out (§2.88 "Attribution").
+- **GCB6-2: the DRAM-sender stream's per-block cost is unpriced** (ff1_r64_stream: priced floor 2.6 k cycles per block,
+  measured ~3.5 k). WIN 1 makes it 0.9455 of tt-metal (Galaxy 296112), and ring32_stream (rpb 4) was slower with it.
+  Next: zone the tensor prefetcher's pusher (its per-receiver credit poll and run writes; tensor_prefetcher_pusher.cpp)
+  under both windows, and price the turn with that loop.
+- **GCB6-1: GMC is priced ahead of the direct gather but measured behind it** (tg_ff2 1.017 vs 1.0131). The
+  producer-bound layer's coupling to the gather's timing is unpriced; GMC stays hook-only until it is.
 - **GCB5-R (2026-12-18, §2.74): three prefetcher_pipes cells still above tt-metal (open release items).** QB2 294141
   (tree 5729bcee1df, traced ABBA of 200 calls, tt / amm / amm / tt x 2): wk_mcast_r2 1.0057 (was 1.061), ring32_stream
   1.0088, ff1_r64_stream 1.0020; Galaxy 293450 (fa3dcbe104c, a09u14): tg_ff2 1.0139 (292979: 1.015), wk_mcast_r2
