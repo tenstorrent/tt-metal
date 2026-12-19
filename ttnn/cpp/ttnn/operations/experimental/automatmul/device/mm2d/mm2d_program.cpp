@@ -650,7 +650,9 @@ Mm2dProgram build_mm2d_program(
     const uint32_t nsw = cdiv(pcn, sw);
     // NAT: a sharded input is read only through the tt in0 sender's TensorAccessor (automatmul's sender walks the
     // interleaved banks); a sharded output only through the writers' TensorAccessor (all 2D writers)
-    TT_FATAL(!io.in_sharded || !c.in0_amm, "automatmul 2D: a sharded input needs the tt in0 sender");
+    // (GCL4: a two-tensor input reads a sharded part through automatmul's sender's accessors, AMM_IN0_ACC)
+    TT_FATAL(!io.in_sharded || !c.in0_amm || (epi.kspl && io.kspl_acc),
+             "automatmul 2D: a sharded input needs the tt in0 sender");
     // NAT: a fused bias (tt-metal's FUSE_BIAS data movement in the in1 kernels: the sender reads the block's pcn bias
     // tiles after the K loop and multicasts them like an in1 block; mm2d_compute adds them per subblock of the last K
     // block). One output block per core, no SwiGLU. An in-place interleaved weight's permuted columns (AMM_OUT_PERM_WB)
@@ -798,9 +800,12 @@ Mm2dProgram build_mm2d_program(
     // GCL4 (two-tensor input): a is the K prefix [.., M, kspl tiles] and io kIoKspl the K suffix [.., M, Kt - kspl tiles]
     // (tt-metal's two-tensor reduce-scatter x): automatmul's in0 sender reads K block k from the prefix (row stride
     // kspl) or the suffix (row stride Kt - kspl), each block inside one tensor (AMM_IN0_KSPL; runtime args 8 / 9: the
-    // suffix's address and the core's first row). Both interleaved in one buffer type and page size (host-checked)
+    // suffix's address and the core's first row). Both interleaved in one buffer type: by bank; otherwise (a sharded
+    // part, L1 or DRAM, or two buffer types: io.kspl_acc) each through its own TensorAccessor (AMM_IN0_ACC: the
+    // prefix's args at ct 29, the suffix's after them)
     const uint32_t kspl = epi.kspl;
-    TT_FATAL(!kspl || (c.in0_amm && !io.in_sharded && !tra && !epi.ktf && kspl < Kt && kspl % ibw == 0 && !c.bq),
+    TT_FATAL(!kspl || (c.in0_amm && (!io.in_sharded || io.kspl_acc) && !tra && !epi.ktf && kspl < Kt &&
+                       kspl % ibw == 0 && !c.bq),
              "automatmul 2D: a two-tensor input needs automatmul's in0 sender on interleaved inputs, no transpose_a or "
              "in0_column_offset, and K blocks inside one tensor (kspl {}, ibw {}, Kt {})", kspl, ibw, Kt);
     std::vector<uint32_t> in0_s_ct_full = in0_s_ct;
@@ -1210,6 +1215,15 @@ Mm2dProgram build_mm2d_program(
         k.defines.insert(k.defines.end(), nob_def2.begin(), nob_def2.end());
         if (kspl) {  // GCL4 (two-tensor input): the prefix's K tiles
             k.defines.emplace_back("AMM_IN0_KSPL", std::to_string(kspl));
+            if (io.kspl_acc) {  // both tensors through their accessors (ct 29: the prefix's, then the suffix's)
+                TT_FATAL(k.compile_time_args.size() == 29 && !io.a_accessor_ct.empty() && !io.a2_accessor_ct.empty(),
+                         "automatmul 2D: a two-tensor input's accessors");
+                std::vector<uint32_t> ct(k.compile_time_args.begin(), k.compile_time_args.end());
+                ct.insert(ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
+                ct.insert(ct.end(), io.a2_accessor_ct.begin(), io.a2_accessor_ct.end());
+                k.compile_time_args = ct;
+                k.defines.emplace_back("AMM_IN0_ACC", "1");
+            }
         }
         k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
         k.config = dm(R1, n_in0s);

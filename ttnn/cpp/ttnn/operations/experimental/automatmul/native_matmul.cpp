@@ -663,9 +663,10 @@ Tensor matmul(
         a_K = Kp;
     }
     // GCL4 (two-tensor input): a is the K prefix, a2 the K suffix (tt-metal's two-tensor reduce-scatter x); the K they
-    // span together is compared below. Both interleaved TILE 32x32 in one buffer type and dtype, the same leading dims
-    // and rows, the prefix whole tiles; one weight matrix; no transpose_a / in0_column_offset / addcmul (matmul_io
-    // refuses these first)
+    // span together is compared below. TILE 32x32 in one dtype, any placement each (interleaved or sharded, L1 or DRAM:
+    // the in0 sender's bank walk for two interleaved tensors in one buffer type, else their TensorAccessors), the same
+    // leading dims and rows, each on its own padded tiles; one weight matrix; no transpose_a / in0_column_offset /
+    // addcmul (matmul_io refuses these first)
     uint32_t kspl = 0;
     if (a2.has_value()) {
         const auto& s2 = a2->logical_shape();
@@ -677,12 +678,10 @@ Tensor matmul(
         if (!same || tra || in0_column_offset.has_value() || tern.has_value() || layout->batch > 1 ||
             a.layout() != tt::tt_metal::Layout::TILE || a2->layout() != tt::tt_metal::Layout::TILE ||
             t1.get_height() != 32 || t1.get_width() != 32 || t2.get_height() != 32 || t2.get_width() != 32 ||
-            sharded(a.memory_config()) || sharded(a2->memory_config()) ||
-            a.memory_config().buffer_type() != a2->memory_config().buffer_type() || a.dtype() != a2->dtype() ||
-            shape[-1] == 0 || s2[-1] == 0) {
-            refuse("a two-tensor input (concatenated over K) is read in place as two interleaved 32x32-tile tensors in "
-                   "one buffer type and dtype, with the same leading dims and rows (each on its own "
-                   "padded tiles); with one weight matrix, no transpose_a, in0_column_offset or fused addcmul");
+            a.dtype() != a2->dtype() || shape[-1] == 0 || s2[-1] == 0) {
+            refuse("a two-tensor input (concatenated over K) is read in place as two 32x32-tile tensors in one dtype, "
+                   "with the same leading dims and rows (each on its own padded tiles); with one weight matrix, no "
+                   "transpose_a, in0_column_offset or fused addcmul");
         }
         kspl = (shape[-1] + 31) / 32;  // (each tensor on its own padded tiles, as tt-metal's fused concat)
         a_K = kspl * 32 + (s2[-1] + 31) / 32 * 32;
@@ -721,7 +720,9 @@ Tensor matmul(
                                         : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
     const bool in_l1 = a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
     const bool out_l1 = omc.buffer_type() == tt::tt_metal::BufferType::L1;
-    const bool in_sh = sharded(a.memory_config()), out_sh = sharded(omc);
+    // (GCL4: a two-tensor input's sharded parts are read in place by the 2D program's own in0 sender through their
+    // accessors: planned as interleaved, never the L1S routes)
+    const bool in_sh = sharded(a.memory_config()) && kspl == 0, out_sh = sharded(omc);
     if (in_sh && !in_l1) {
         refuse("sharded inputs must be in L1");
     }
@@ -776,7 +777,11 @@ Tensor matmul(
     epi.rm = rm;          // NAT12b
     if (kspl) {  // GCL4 (two-tensor input): 2D with automatmul's in0 sender, K blocks inside one tensor; keyed
         epi.kspl = kspl;
-        out_sig += "|kspl" + std::to_string(kspl);
+        // (both placements in the key: buffer type and memory layout of each tensor)
+        auto pl = [](const tt::tt_metal::MemoryConfig& m) {
+            return std::to_string(int(m.buffer_type())) + "." + std::to_string(int(m.memory_layout()));
+        };
+        out_sig += "|kspl" + std::to_string(kspl) + "." + pl(a.memory_config()) + "." + pl(a2->memory_config());
     }
     if (tern.has_value()) {  // GCL5 (C9): priced (2D plans only, which apply it in their kernels) and keyed
         epi.tern = tern->brow() ? 2 : 1;

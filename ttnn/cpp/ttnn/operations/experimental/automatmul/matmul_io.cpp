@@ -296,9 +296,12 @@ Tensor io_impl(
     }
     // GCL4 (two-tensor input; tt-metal's minimal_matmul_strided_reduce_scatter_async with x = [prefix, suffix]
     // concatenated over K): read in place by the 2D program's own in0 sender, K block by K block from one tensor or the
-    // other (no concat). Both interleaved (DRAM or L1) TILE 32x32 in one buffer type and dtype, the same leading dims
-    // and rows, the prefix whole tiles; refused with anything this would have to convert first (row-major, tiny tiles,
-    // sharded), transpose_a, in0_column_offset, the fused addcmul, a batched / sparse weight, SwiGLU's paired read
+    // other (no concat). TILE 32x32 in one float dtype (tt-metal refuses a mismatch too), any placement each
+    // (interleaved or sharded, L1 or DRAM: two interleaved tensors in one buffer type are walked by bank, else both are
+    // read through their TensorAccessors), the same leading dims and rows; refused with anything this would have to
+    // convert first (row-major; 16x32 / 8x32 tiles: tt-metal accepts those and returns wrong data, defect T-10; a
+    // sharded part with leading dims to fold), transpose_a, in0_column_offset, the fused addcmul, a batched / sparse
+    // weight, SwiGLU's paired read
     if (a2_in.has_value()) {
         const Tensor& b = *a2_in;
         if (!b.is_allocated() || b.storage_type() != StorageType::DEVICE || b.device() != a_in.device()) {
@@ -314,11 +317,17 @@ Tensor io_impl(
             return t.layout() == Layout::TILE && t.tensor_spec().tile().get_height() == 32 &&
                    t.tensor_spec().tile().get_width() == 32;
         };
-        if (!same || !t32(a_in) || !t32(b) || sharded(a_in.memory_config()) || sharded(b.memory_config()) ||
-            a_in.memory_config().buffer_type() != b.memory_config().buffer_type() || a_in.dtype() != b.dtype() ||
-            !is_float(a_in.dtype())) {
-            refuse("a two-tensor input (concatenated over K) is read in place as two interleaved (DRAM or L1) TILE "
-                   "tensors in 32x32 tiles, in one buffer type and one float dtype, with the same leading dims and M");
+        if (!same || !t32(a_in) || !t32(b) || a_in.dtype() != b.dtype() || !is_float(a_in.dtype())) {
+            refuse("a two-tensor input (concatenated over K) is read in place as two TILE tensors in 32x32 tiles (16x32 "
+                   "/ 8x32 tiles are refused: tt-metal returns wrong data for them, defect T-10) in one float dtype, "
+                   "with the same leading dims and M");
+        }
+        uint64_t lead = 1;
+        for (size_t i = 0; i + 2 < s1.rank(); ++i) {
+            lead *= s1[i];
+        }
+        if (lead > 1 && (sharded(a_in.memory_config()) || sharded(b.memory_config()))) {
+            refuse("a two-tensor input with a sharded part takes leading dims of 1 (its rows are not folded)");
         }
         if (s1[-1] == 0 || s2[-1] == 0) {
             refuse("a two-tensor input's tensors must both hold K columns");
@@ -491,7 +500,8 @@ Tensor io_impl(
                          "with an interleaved output)");
         }
     }
-    if (sharded(a.memory_config()) && a.memory_config().buffer_type() != BufferType::L1) {
+    // (GCL4: a two-tensor input's sharded parts are read in place, DRAM ones included)
+    if (sharded(a.memory_config()) && a.memory_config().buffer_type() != BufferType::L1 && !a2_in.has_value()) {
         a = keep(ttnn::to_memory_config(a, ttnn::DRAM_MEMORY_CONFIG));
         io.push_back("in0: " + mc_name(a_in.memory_config()) + " -> DRAM interleaved (to_memory_config)");
     }
@@ -551,7 +561,7 @@ Tensor io_impl(
     }
     const uint32_t Mc = fold ? B * Mp : M;  // the M matmul() sees
     const uint32_t Mt = (Mc + th - 1) / th;
-    if (sharded(a.memory_config()) &&
+    if (sharded(a.memory_config()) && !a2_in.has_value() &&
         (layout->batch > 1 ? a.memory_config().buffer_type() != BufferType::L1
                            : !shards_ok(a.memory_config(), Mt, layout->Kt, th))) {
         // (NAT-13: the batched mode reads an L1-sharded activation in place through its TensorAccessor)

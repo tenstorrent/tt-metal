@@ -222,9 +222,12 @@ struct CallIo {
     // GCL5 (C9): the fused addcmul's a / b (Epilogue::tern): addresses, accessors, io indices (a at ta_io, b at ta_io + 1)
     uint32_t ta_addr = 0, tb_addr = 0, ta_io = kIoTern;
     std::vector<uint32_t> ta_accessor_ct, tb_accessor_ct;
-    // GCL4 (two-tensor input, Epilogue::kspl): the K suffix's address (io kIoKspl); interleaved in the prefix's buffer
-    // type and page size, so automatmul's in0 sender walks its banks as the prefix's (no accessor)
+    // GCL4 (two-tensor input, Epilogue::kspl): the K suffix's address (io kIoKspl) and accessor args; kspl_acc: the in0
+    // sender reads both tensors through their TensorAccessors (AMM_IN0_ACC: either sharded, or the two in different
+    // buffer types); else both interleaved in one buffer type, walked by bank
     uint32_t a2_addr = 0;
+    std::vector<uint32_t> a2_accessor_ct;
+    bool kspl_acc = false;
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
     tt::tt_metal::Buffer* w_buffer = nullptr;              // NWT-3: the weight's buffer (an in-place in1 CB)
     std::string kernel_dir;                                // where automatmul's kernels live
