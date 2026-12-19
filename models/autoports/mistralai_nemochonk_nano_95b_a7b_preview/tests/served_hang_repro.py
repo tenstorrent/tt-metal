@@ -181,6 +181,8 @@ class Replay:
         pos = torch.full((bucket,), -1, dtype=torch.int64)
         for i, r in enumerate(self.rows):
             tok[i], pos[i] = r["tok"], r["pos"]
+            if r["pos"] >= self.win * BLOCK:
+                raise RuntimeError(f"row {i} at {r['pos']} past its {self.win}-block window (NEMO_REPRO_WIN)")
         remap = self._remap()
         self.pending_remap = False
         if "slot_remap" in rec and (remap is not None) != bool(rec["slot_remap"]):
@@ -229,7 +231,7 @@ def main():
     sweep = os.environ.get("NEMO_REPRO_SWEEP", "1") != "0"
     recs = records(path)
     top = max_position(recs) + extra + 1100
-    win = math.ceil(top / BLOCK) + 1
+    win = int(os.environ.get("NEMO_REPRO_WIN", "0")) or math.ceil(top / BLOCK) + 1  # override: the real max position + extra
     nd = sum(r["f"] == "decode_forward" for r in recs)
     print(f"RES replay {path}: {len(recs)} records ({nd} decodes), release policy {policy}, extra {extra}, "
           f"window {win} blocks, NEMO_DECODE_MQA={os.environ.get('NEMO_DECODE_MQA', 'default')}", flush=True)
