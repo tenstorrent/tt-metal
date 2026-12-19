@@ -499,7 +499,6 @@ class _RoundsMixin:
             or ahead.get("b2")
             or ahead.get("kcap") is None
             or ahead is not self._last_launch
-            or ahead.get("fold")
             or ahead.get("pf") != self._pf_n
         ):
             return None

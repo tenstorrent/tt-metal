@@ -87,8 +87,6 @@ class _StepMixin:
                         ah["col"] = {inv[u]: v for u, v in ah["col"].items()}
                     if ah.get("looks"):
                         ah["looks"] = {inv[u]: v for u, v in ah["looks"].items() if u in inv}
-                    if ah.get("fold"):
-                        ah["fold"] = {inv[u] for u in ah["fold"] if u in inv}
                     if ah.get("got"):
                         ah["got"] = {inv[u]: v for u, v in ah["got"].items() if u in inv}
                     if lane_ok_:
@@ -164,7 +162,7 @@ class _StepMixin:
         if self._t_last is not None:
             self._bstats["t_gap"] += t - self._t_last
 
-    def _queue_next(self, props, max_len, extra=None):
+    def _queue_next(self, props, max_len):
         """Queue the round after this one now, from each row's next (token, position) if the host accepts what the
         device's greedy walk accepts, so the device runs it while the host finishes this step. Skipped when a row's
         next anchor has no KV block yet."""
@@ -179,10 +177,6 @@ class _StepMixin:
             if n <= 0:
                 return
             nxt[u], alloc[u] = (tok, pos), n
-        for u, (rp, n) in (extra or {}).items():  # (lv FOLD) rows that join from their current (anchor, position)
-            nxt[u], alloc[u] = rp, n
         pending = self._launch(nxt)
         pending["alloc"] = alloc
-        if extra:
-            pending["fold"] = set(extra)
         self._ahead = pending

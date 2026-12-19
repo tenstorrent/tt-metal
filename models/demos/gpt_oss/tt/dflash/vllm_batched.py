@@ -44,7 +44,6 @@ from .vllm_batched_config import (
     DEFIDX,
     EARLY,
     EARLY_B2,
-    FOLD,
     KQ,
     KV_TOKENS,
     KVX,
@@ -576,21 +575,6 @@ class GptOssBatchedDFlashForCausalLM(
             return self._plain_answer(
                 args, kwargs, page_tables_per_layer, spec_mode, valid, live, answers, plain_, unalloc_, t0
             )
-        ah_ = self._ahead
-        if need and FOLD and ah_ is not None and ah_.get("fold") and not self._stale:
-            # (lv FOLD) rows that offered no drafts last step and joined the queued round: their answer is in it
-            fr_ = [
-                u for u, rp in need.items() if u in ah_["fold"] and u not in self._fresh and ah_["rows"].get(u) == rp
-            ]
-            if fr_:
-                if ah_.get("got") is None:
-                    ah_["got"] = self._collect(ah_)
-                for u in fr_:
-                    p_ = ah_["got"][u]
-                    answers[u] = p_
-                    self._props[u] = p_
-                    del need[u]
-                self._bstats["fold_used"] = self._bstats.get("fold_used", 0) + len(fr_)
         if need:  # rows without a proposal (first step after prefill): a round with only them live
             self._bstats["bootstrap_rounds"] += 1
             answers.update(self._round(need))
@@ -681,18 +665,16 @@ class GptOssBatchedDFlashForCausalLM(
         keep = set()
         if ahead is not None and not self._stale:
             keep = {u for u, rp in round_rows.items() if ahead["rows"].get(u) == rp and u not in self._fresh}
-        fold = {}
         early = None
         learly = None
         if keep:
             got = ahead.get("got")
-            if LANE_EARLY and got is None and keep == set(round_rows) and not FOLD:
+            if LANE_EARLY and got is None and keep == set(round_rows):
                 learly = self._lane_early(ahead, keep)
             if (
                 EARLY
                 and got is None
                 and ahead.get("b1")
-                and not ahead.get("fold")
                 and keep == set(round_rows)
                 and self._b1 is not None
                 and self._b1.round_trace is not None
@@ -735,11 +717,6 @@ class GptOssBatchedDFlashForCausalLM(
             for u in keep:
                 offer[u] = min(offer[u], ahead["alloc"][u])
             rest = {u: rp for u, rp in round_rows.items() if u not in keep}
-            if rest and FOLD:
-                # (lv FOLD) no synchronous round: these rows offer no drafts this step and join the queued round
-                fold = dict(rest)
-                self._bstats["fold_rows"] = self._bstats.get("fold_rows", 0) + len(fold)
-                rest = {}
             if rest:
                 props.update(self._round(rest))
                 self._bstats["ahead_partial"] = self._bstats.get("ahead_partial", 0) + 1
@@ -752,8 +729,6 @@ class GptOssBatchedDFlashForCausalLM(
             props = self._round(dict(round_rows))
         self._stale = False
         self._fresh.clear()
-        for u in fold:
-            self._props[u] = None
         for u, p in props.items():
             self._props[u] = p
             offer[u] = min(offer[u], len(p.drafts))
@@ -783,7 +758,7 @@ class GptOssBatchedDFlashForCausalLM(
                 self._ahead = learly
                 self._drop_ahead("early")
                 self._bstats["early_dropped"] = self._bstats.get("early_dropped", 0) + 1
-            self._queue_next(props, max_len, extra={u: (fold[u], offer[u]) for u in fold} if fold else None)
+            self._queue_next(props, max_len)
         self._t_last = time.perf_counter()
         self._bstats["t_propose"] += self._t_last - t0
         return DraftOutput(draft_token_ids=out, num_valid=valid)
