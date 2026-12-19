@@ -1,4 +1,4 @@
-STATUS: current item: RC served job rc_served2 (API, bench, gpqa198, swe100 at B=16, WORKERS=16) at 2458279b3ff (B=16 MQA back to interim after the fused placement hung in serving) | started 2026-12-19T09:45Z | next: the fused B=16 served hang; fix what the evals find; key-chunked long prefill default; reserve from measured peaks | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
+STATUS: current item: B=16 served decode hang (rc_served at 08:38Z fused, rc_served2 at 09:54Z interim); rc_served3 (EPB16=2, inspector on) chained | started 2026-12-19T10:10Z | next: RC evals once the API tests pass without a hang | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -313,6 +313,13 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   predate them); offline tests with inactive rows had passed. B=16 MQA back to interim by default (2458279b3ff; 15% slower
   B=16 decode at 2800-7000 tokens: 19.60 vs 16.66 ms/step), rc_served2 queued there with a 20 min stall limit. The hang
   goes to the framework agent (placement owner) with the step log.
+- 09:54Z rc_served2 (interim B=16, 2458279b3ff) hung the same way, ~6 min into the API tests (5 running requests, the
+  next decode_forward never returned). So the hang is not in the fused MQA placement but in something B=16 decode
+  gained after served_warm (9a7f8b040a6, whose B=16 API tests ran clean): MoE EPB16=4, kring, qfast, klnx, the fp8
+  indexer, the MoE valid mask, the prefill warm-up buckets, the KV-pool sizing, the 32M cap. The rc_served triage had no
+  kernel data (inspector RPC off). Next: rc_served3 with NEMO_MOE_EPB16=2 (the prime suspect: B>8-only, sync-heavy,
+  data-dependent through routes) and TT_METAL_INSPECTOR_RPC=1, stall limit 10 min; the framework agent's replay
+  (served_hang_r1) bisects offline.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
