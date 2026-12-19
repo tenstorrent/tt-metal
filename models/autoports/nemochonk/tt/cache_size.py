@@ -75,6 +75,11 @@ def same_trace(start, end, boundary, buckets):
 def prefix_features(parser, *, served=False):
     if served:
         parser.add_argument(
+            "--prefix-reserve",
+            action="store_true",
+            help="Reserve up to 49152 KV tokens for active decodes when admitting more conversations",
+        )
+        parser.add_argument(
             "--prefix-inline",
             action="store_true",
             help="Save a whole-page recurrent checkpoint before the final prompt rows",
@@ -112,6 +117,7 @@ def feature_flags(args):
             "--prefix-retire",
             "--prefix-consumed",
             "--prefix-inline",
+            "--prefix-reserve",
         )
         if getattr(args, flag[2:].replace("-", "_"), False)
     ]

@@ -668,6 +668,8 @@ def options(argv=None):
     # A generated diagnostic explicitly opts into the original publication
     # policy. Otherwise every enabled snapshot must come from prefill KV.
     args.prefix_prompt_only = bool(args.prefix_slots and not args.prefix_generated and not args.no_prefix_prompt_only)
+    if args.prefix_reserve and not (args.conversation_pool and args.prefix_slots):
+        parser.error("--prefix-reserve requires an active conversation pool and prefix slots")
     if args.prefix_inline and not (args.conversation_pool and args.prefix_prompt_only and not args.prefix_tail):
         parser.error("--prefix-inline requires the conversation pool with ordinary prompt-only snapshots")
     if args.prefix_consumed and (args.prefix_retire or not args.prefix_prompt_only):
@@ -897,6 +899,8 @@ def command(args, directory):
         "--additional-config",
         json.dumps({"tt": tt}),
     ]
+    if args.prefix_reserve:
+        argv += ["--scheduler-cls", "models.autoports.nemochonk.serving.burst_scheduler.ReserveScheduler"]
     if args.coalesce_ms:
         hint = view / ".pending"
         hint.write_bytes(bytes(1))

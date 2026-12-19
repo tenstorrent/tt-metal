@@ -8,6 +8,7 @@ from vllm_tt_plugin.scheduler import TTScheduler, TTSchedulingMode
 
 from .burst import BurstWindow, cold_limit, counter, finish_limit
 from .cohort import Admission
+from .reserve import ReserveAdmissions
 
 
 class BurstScheduler(TTScheduler):
@@ -74,3 +75,7 @@ class CohortScheduler(FinishScheduler):
             self.admission = Admission()
             return fallback
         return self.admission.allowance(self.running, self.waiting, default, issued)
+
+
+class ReserveScheduler(ReserveAdmissions, TTScheduler):
+    """Include active decode rows in the prompt admission watermark."""
