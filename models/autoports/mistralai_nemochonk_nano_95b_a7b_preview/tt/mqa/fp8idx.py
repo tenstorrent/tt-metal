@@ -52,12 +52,37 @@ def scales_tt(amax):
     return s, inv
 
 
+SUB_MIN = 2.0**-6  # smallest normal e4m3
+
+
+def _rne3(w):
+    """Round a non-negative fp32 tensor to 3 mantissa bits, nearest-even, on its bits (int32):
+    (u + 0x7FFFF + bit20(u)) & 0xFFF00000."""
+    u = ttnn.bitcast(ttnn.bitcast(w, ttnn.uint32), ttnn.int32)
+    odd = ttnn.bitwise_and(ttnn.bitwise_right_shift(u, 20), 1)
+    r = ttnn.bitwise_and(ttnn.add(ttnn.add(u, 0x7FFFF), odd), -0x100000)  # 0xFFF00000
+    return ttnn.bitcast(ttnn.bitcast(r, ttnn.uint32), ttnn.float32)
+
+
+def e4m3_round_tt(y):
+    """e4m3fn rounding of fp32 y with |y| <= 448 (TILE; ttnn's FP8_E4M3 dtype is ROW_MAJOR only): RNE to 3 mantissa
+    bits on the bits; below 2^-6 (subnormal step 2^-9) as RNE of |y| + 2^-6 to 3 bits, minus 2^-6 (2^-6 is an even
+    multiple of 2^-9, so ties still go to even). Exact for y with <= 22 significant bits below its leading bit in
+    the subnormal range (bf16-derived inputs; fp32 qI may double-round a tie there)."""
+    a = ttnn.abs(y)
+    sub = ttnn.lt(a, SUB_MIN)
+    w = ttnn.where(sub, ttnn.add(a, SUB_MIN), a)
+    r = _rne3(w)
+    r = ttnn.where(sub, ttnn.subtract(r, SUB_MIN), r)
+    return ttnn.where(ttnn.lt(y, 0.0), ttnn.neg(r), r)
+
+
 def qdq_rows_tt(x, out_dtype=ttnn.bfloat16, cast=None):
     """x TILE [..., N, 128] (bf16 or fp32) -> fp8 e4m3 quant-dequant per row of 128 (= qdq_rows).
-    cast: the e4m3 rounding of y (|y| <= 448) fp32 -> fp32; default ttnn.typecast through fp8_e4m3."""
+    cast: the e4m3 rounding of y (|y| <= 448) fp32 -> fp32; default e4m3_round_tt."""
     xf = x if x.dtype == ttnn.float32 else ttnn.typecast(x, ttnn.float32)
     amax = ttnn.max(ttnn.abs(xf), dim=-1, keepdim=True)
     s, inv = scales_tt(amax)
     y = ttnn.clamp(ttnn.multiply(xf, inv), -E4M3_MAX, E4M3_MAX)
-    q = cast(y) if cast is not None else ttnn.typecast(ttnn.typecast(y, ttnn.fp8_e4m3), ttnn.float32)
+    q = (cast or e4m3_round_tt)(y)
     return ttnn.multiply(q, s, dtype=out_dtype)

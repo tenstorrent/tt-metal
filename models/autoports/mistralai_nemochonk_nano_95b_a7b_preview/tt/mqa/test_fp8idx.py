@@ -1,5 +1,5 @@
 """fp8idx.qdq_rows_tt (device) bit-exact vs fp8idx.qdq_rows (torch, reference fp8_qdq_groups), plus the e4m3 rounding
-of ttnn.typecast fp32 -> fp8_e4m3 -> fp32 vs torch float8_e4m3fn (RNE, subnormal step 2^-9), plus time per call.
+of fp8idx.e4m3_round_tt (ttnn's FP8_E4M3 dtype is ROW_MAJOR only) vs torch float8_e4m3fn (RNE, subnormal step 2^-9), plus time per call.
 Run (LANE=card snapjob): python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa.test_fp8idx
 """
 import time
@@ -92,18 +92,18 @@ def main():
                        (torch.rand(8000, generator=gen) * 2 - 1) * 2.0**-6])
         y = torch.cat([y, torch.zeros((-y.numel()) % 1024)]).reshape(1, 1, -1, 32)
         ref = y.to(torch.float8_e4m3fn).float()
-        dev = down(ttnn.typecast(ttnn.typecast(up(mesh, y, ttnn.float32), ttnn.fp8_e4m3), ttnn.float32))
+        dev = down(F.e4m3_round_tt(up(mesh, y, ttnn.float32)))
         bad = dev != ref
         nb = int(bad.sum())
         ties = torch.isin(y, mids)
         sub = y.abs() < 2.0**-6
-        print(f"RES typecast fp32->fp8_e4m3->fp32: {nb} / {y.numel()} differ (ties {int((bad & ties).sum())}, "
+        print(f"RES e4m3_round_tt: {nb} / {y.numel()} differ (ties {int((bad & ties).sum())}, "
               f"subnormal range {int((bad & sub).sum())}, other {int((bad & ~ties & ~sub).sum())})", flush=True)
         for i in torch.nonzero(bad.flatten())[:12].flatten().tolist():
             print(f"  y {y.flatten()[i].item()!r} torch {ref.flatten()[i].item()!r} ttnn {dev.flatten()[i].item()!r}",
                   flush=True)
         if nb:
-            fails.append(f"typecast e4m3 {nb} differ")
+            fails.append(f"e4m3_round_tt {nb} differ")
         # (2) qdq_rows_tt vs the torch reference, bit-exact, kI shape [1,1,N,128] and qI shape [1,4,N,128]
         x = crafted_rows(gen)
         for shape in ([1, 1, x.shape[0], 128], [1, 4, x.shape[0] // 4 // 32 * 32, 128]):
