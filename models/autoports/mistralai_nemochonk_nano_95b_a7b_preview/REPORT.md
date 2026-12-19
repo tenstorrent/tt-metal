@@ -1,4 +1,4 @@
-STATUS: current item: release candidate (RC) decode base 405b19b + bucket default ab84ad63efe; open RC blockers: TTFT jump with buckets on (framework), served L1 clash under the prefill compile flags (l1dump), (GDP padding: cleared, rounding) | started 2026-12-18T23:10Z | next: RC served job (API tests, bench, gpqa198, swe100 at B=16) | short evals done: gpqa10 10/10, swe-short 1/2 | decode DRAM util (b1, 32K): 0.703 (5.584 ms/step, decode_buckets6 at 405b19b)
+STATUS: current item: release candidate (RC) decode base 405b19b + bucket default ab84ad63efe; open RC items: kring default (1M L1), compile-flag default flip (warm all served shapes), fp8idx default | started 2026-12-18T23:10Z | next: RC served job (API tests, bench, gpqa198, swe100 at B=16) | short evals done: gpqa10 10/10, swe-short 1/2 | decode DRAM util (b1, 32K): 0.703 (5.584 ms/step, decode_buckets6 at 405b19b)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -238,6 +238,13 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 03:1xZ TTFT-with-buckets is not a bucket defect (l1ctx matrix, B=16, 9 prefills per process): a first-time prefill
+  shape costs its compile (87 / 36 new programs at len 21 / 127; 0.26-0.35 s warm JIT cache, 28 s cold) and one
+  decode-trace re-capture (48 ms with one bucket, 78-92 ms with two); seen shapes: TTFT 0.080-0.092 s, 0 new
+  programs, 0 re-captures, host never blocked (sync 0.000 s). Steady prefill is host-dispatch bound: 0.104 s of
+  which 0.100 s pure Python at 128 tokens (TTFT ceiling 84.8 ms). served_b16's 26 re-captures = 26 unwarmed
+  shapes (MQA start-dependent shapes warm only with P0_BUCKETS). Fix: warm every served shape before the decode
+  capture (PREFILL_BUCKETS + P0_BUCKETS + SNAP_RTCOPY), flipped once the L1 fixes are in.
 - 03:0xZ l1ctx (device builds, build-time static-CB check vs top - 320 KB = 1220608): B=1 alone at 1M margin
   158.5 KB; interim B=16 at 1M over by 25.9 KB without kring, margin 214 KB with kring (build + traced step PASS);
   fused B=16 over by 27.9 KB at 256K and 3.9 KB at 1M with kring. RC decode: interim B=16 + kring (default after
