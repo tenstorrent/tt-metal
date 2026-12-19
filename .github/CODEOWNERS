@@ -797,6 +797,7 @@ tests/ttnn/unit_tests/base_functionality/test_graph_report_device_tensors_unit.p
 ttnn/cpp/ttnn-nanobind/pipeline_module_nanobind.* @nsextonTT @aliuTT @nkodkaniTT
 ttnn/cpp/ttnn-nanobind/mcast_host.* @nsextonTT @tenstorrent/metalium-developers-kernel-lib @tenstorrent/metalium-developers-mmfusedreduce
 tests/ttnn/unit_tests/base_functionality/test_mcast_host_bindings.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-kernel-lib @tenstorrent/metalium-developers-mmfusedreduce
+ttnn/cpp/ttnn-nanobind/noc_test.* @nsextonTT @avelickovTT @pavlepopovic @mbezuljTT
 ttnn/cpp/ttnn-nanobind/profiler.* @nsextonTT @mo-tenstorrent @akerteszTT @yusufbashiTT
 # The TTNN profiler code itself, and its multi-host smoke test with that test's configs: owned by the profiler's owners.
 ttnn/cpp/tools/profiler/ @mo-tenstorrent @akerteszTT @yusufbashiTT

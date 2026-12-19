@@ -402,7 +402,7 @@ class Source:
         self.to_all = to_all
         self.slot = None  # this source's slot in every destination, within its wave
         self.wave = 0
-        self.extra = [[], []]  # per NOC: destinations from ExperimentalGetNocTestEndpoints, after dests
+        self.extra = [[], []]  # per NOC: destinations from noc_test.get_endpoints, after dests
 
     def noc_dests(self, noc):
         return self.dests + self.extra[noc]
@@ -572,7 +572,7 @@ class NocIntegrityTest(OpTestBase):
         grid = md.compute_with_storage_grid_size()
         rows = min(self.p["tensix_rows"], grid.y) if self.p["tensix_rows"] else grid.y
         self.grid = grid
-        eth_start, eth_end = ttnn.experimental.ethernet.get_l1_range(md)
+        eth_start, eth_end = ttnn._ttnn.noc_test.get_ethernet_l1_range(md)
 
         tensix_dests = []
         for y in range(rows):
@@ -598,7 +598,7 @@ class NocIntegrityTest(OpTestBase):
         self.chips = {}
         for coord in self._coords():
             device_id = md.get_device_id(coord)
-            eth = ttnn.experimental.ethernet.get_cores(md, coord)
+            eth = ttnn._ttnn.noc_test.get_ethernet_cores(md, coord)
             sources = []
             if self.sources_kind == "pcie_mcast":  # the host, writing through the chip's PCIe tile
                 sources.append(Source("pcie", ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0)))
@@ -886,13 +886,13 @@ class NocIntegrityTest(OpTestBase):
 
     def _run_pcie_mcast(self):
         """One pass of from_host_multicast. Per NOC, chip and group, each pattern goes out from the host through the
-        PCIe tile (ExperimentalNocTestHostMulticastWrite: a multicast TLB window, then an L1 barrier) as a slice and as
+        PCIe tile (noc_test.host_multicast_write: a multicast TLB window, then an L1 barrier) as a slice and as
         a 4-byte flag, after the leak cores are poisoned; every core is then read back over the host's unicast path
         (ttnn.cluster.read_from_core) and compared, one record per core, latched as a kernel's would be."""
         slice_size = self.p["slice_size"]
         words = slice_size // 4
         poison = np.full(words + 4, MCAST_POISON, dtype=np.uint32)
-        write = ttnn._ttnn.device.ExperimentalNocTestHostMulticastWrite
+        write = ttnn._ttnn.noc_test.host_multicast_write
         for noc in self.pcie_nocs:
             for device_id, chip in self.chips.items():
                 dests = chip["sources"][0].noc_dests(noc)
@@ -993,7 +993,7 @@ class NocIntegrityTest(OpTestBase):
         each host memory or X280 destination needs."""
         p = self.p
         extra, golden = [], []
-        for e in ttnn._ttnn.device.ExperimentalGetNocTestEndpoints(
+        for e in ttnn._ttnn.noc_test.get_endpoints(
             self.mesh_device,
             coord,
             dram=bool(p["dram_all_nius"]),
