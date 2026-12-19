@@ -130,6 +130,7 @@ def main():
     parser.add_argument("--packed", action="store_true")
     parser.add_argument("--physical", action="store_true")
     parser.add_argument("--stages", nargs="+", choices=("row", "defer", "staged", "native"))
+    parser.add_argument("--controls", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -146,6 +147,14 @@ def main():
         workspace = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1024, 128, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
         )
+        if args.controls:
+            from .check_bytes import validate
+            from .decode_speed import ALIGNED
+
+            for ninth, offset in ((True, True), (True, False), (False, False)):
+                for visit in (5, 0):
+                    print("window control", visit, ninth, offset, flush=True)
+                    validate(mesh, ckpt, directory.parent, visit, TILED, ALIGNED, failures, False, ninth, offset, True)
         if args.packed:
             try:
                 packed(mesh, ckpt, gold, workspace, options)

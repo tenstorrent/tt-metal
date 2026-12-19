@@ -353,7 +353,10 @@ def check(
                     packed = physical_cache[page, :4, p % 128].view(torch.int16)
                     raw_words = values[rank, 12:16, u].bfloat16().view(torch.int16)
                     torch.testing.assert_close(raw_words, packed, atol=0, rtol=0)
-                    values[rank, 12:16, u] = (raw_words & -2).view(torch.bfloat16).float()
+            # Even the diagnostic rows for inactive users can contain
+            # metadata. Keep all those rows in the control comparison.
+            words = values[:, 12:16].bfloat16().view(torch.int16)
+            values[:, 12:16] = (words & -2).view(torch.bfloat16).float()
         # Preserve every code bit, including BF16 NaN payloads.
         cached = torch.stack(
             [
@@ -494,11 +497,13 @@ def check(
     if sdpa:
         # Include the optional remainder in the bitwise cross-batch check.
         channels = 32 if low_rel else 16
-        stages = torch.cat((values[:, :6, :active].flatten(3), values[:, 12:, :active].flatten(3)), dim=1)
+        stages = torch.cat((values[:, :6], values[:, 12:]), dim=1)
         vectors = torch.cat(
-            (stages.transpose(1, 2).flatten(2), values[:, 6:12, :active, :channels].transpose(1, 2).flatten(2)), dim=-1
+            (stages.transpose(1, 2).flatten(2), values[:, 6:12, :, :channels].transpose(1, 2).flatten(2)), dim=-1
         )
-        return vectors.clone(), result.clone()
+        if cache_capture is not None:
+            cache_capture["projections"] = vectors.bfloat16().view(torch.int16)
+        return vectors[:, rows].clone(), result.clone()
 
 
 def report_timing(data):

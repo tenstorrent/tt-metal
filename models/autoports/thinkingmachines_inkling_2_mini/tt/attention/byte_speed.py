@@ -31,6 +31,8 @@ def compare(fn, args, modes, common, failures):
                 if base is None:
                     raise AssertionError("Missing expanded reference")
                 torch.testing.assert_close(cache["cache"], base[1]["cache"], rtol=0, atol=0)
+                if fn is narrow:
+                    torch.testing.assert_close(cache["projections"], base[1]["projections"], rtol=0, atol=0)
                 torch.testing.assert_close(result, base[0], rtol=0, atol=0)
             print("exact expansion", i, flush=True)
         except AssertionError as exc:

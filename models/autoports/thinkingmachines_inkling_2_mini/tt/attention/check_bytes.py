@@ -36,6 +36,8 @@ def compare(fn, *args, **kwargs):
     print("compact correction", flush=True)
     result = fn(*args, **compact, byte_kv=True, cache_capture=observed)
     torch.testing.assert_close(observed["cache"], expected["cache"], atol=0, rtol=0)
+    if fn is narrow:
+        torch.testing.assert_close(observed["projections"], expected["projections"], atol=0, rtol=0)
     torch.testing.assert_close(result, baseline, atol=0, rtol=0)
     print("exact cache and output", flush=True)
     return result
