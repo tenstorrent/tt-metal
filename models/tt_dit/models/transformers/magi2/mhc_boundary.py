@@ -30,7 +30,7 @@ from .mhc_mix import KERNEL_DIR, TILE, _plan, _sk_build, _work_defines, f32_bits
 from .mhc_stats import COEF_CONSTS, NQ_CHOICES, _cb
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
-(CB_X, CB_Y, CB_RAW, CB_COL, CB_PHI, CB_SN, _CB_UNUSED, CB_SKEEP, CB_GP, CB_CC, CB_FIN, CB_CRS, CB_HP, CB_HR, CB_HPRE,
+(CB_X, CB_Y, CB_RAW, CB_COL, CB_PHI, CB_SN, CB_SEL, CB_SKEEP, CB_GP, CB_CC, CB_FIN, CB_CRS, CB_HP, CB_HR, CB_HPRE,
  CB_PCOL, CB_OUT2, _CB_UNUSED2, CB_XKEEP, CB_XSEND, CB_GX, CB_SS, CB_RB, CB_RSOUT, CB_RS, CB_W, CB_FLAG, CB_MRAW,
  CB_PART, CB_OUTN) = range(30)  # fmt: skip
 SEM_GP, SEM_GX, SEM_HP, SEM_RS = 0, 1, 2, 5  # SEM_HP / SEM_RS: 3 each
@@ -129,12 +129,14 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
                  post_off: int = 4, sk=None) -> tuple[ttnn.Tensor, ...]:  # fmt: skip
     """s [1, 1, R, n*C] bf16, hc [1, 1, R, (n + 1) * 32] bf16 (the finished sublayer's h_res / h_post as compact
     tiles: mhc_compact, or the previous mhc_boundary + mhc_sinkhorn), y [1, 1, R, C] bf16, phi [n*C, W <= 32] fp32
-    (the next sublayer's folded projection), consts (coef_consts of the next sublayer), wb [1, 1, 32 * M, C] fp32
+    (the next sublayer's folded projection; with an M-modality mHC norm [n*C, M * 32], one 32-column block per
+    modality, the rows' blocks selected as mhc_coef(masks=...) by `codes`, which must then be given: one-hot masks),
+    consts (coef_consts of the next sublayer), wb [1, 1, 32 * M, C] fp32
     (its pre-norm's weight, MultiModalityRMSNorm._weight_bcast), codes: the rows' modality codes (mhc_row_codes of its
     M > 1 masks) or None;
     inv_dim / eps: the pre-norm's; post_off: h_post's columns in hp.
-    Returns (s' bf16 like s, hp [1, 1, R, W] bf16 (h_pre | h_post), hr [1, 1, R, 32] fp32 (the Sinkhorn logits),
-    x [1, 1, R, C] bf16 (the next sublayer's normed input), hc' (the next boundary's compact coefficients: h_post
+    Returns (s' bf16 like s, hp [1, 1, R, W] bf16 (h_pre | h_post; W = 2 n + n n with M blocks), hr [1, 1, R, 32]
+    fp32 (the Sinkhorn logits), x [1, 1, R, C] bf16 (the next sublayer's normed input), hc' (the next boundary's compact coefficients: h_post
     written here, the h_res tiles by mhc_sinkhorn(hr, sk, hc')).
     sk (the next sublayer's ops_magi2.MHCSinkhorn): the Sinkhorn inside this op instead, on each row's leader core,
     its steps spread over the leader's next iterations (compute_mhc_boundary.cpp MHC_B_SK, mhc_sinkhorn's arithmetic):
@@ -149,7 +151,7 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
     assert k == s.shape[-1] and pp[-2] == k and k % (n * TILE) == 0 and rp % TILE == 0, (sp, pp)
     assert list(hc.padded_shape)[-2:] == [rp, (n + 1) * TILE], hc.padded_shape
     assert list(y.padded_shape)[-2:] == [rp, k // n], y.padded_shape
-    assert pp[-1] == TILE and n == 4 and post_off % 4 == 0 and post_off + n <= 16, (pp, n, post_off)
+    assert pp[-1] % TILE == 0 and n == 4 and post_off % 4 == 0 and post_off + n <= 16, (pp, n, post_off)
     assert consts.padded_shape[-1] == COEF_CONSTS * TILE, consts.padded_shape
     rt, ct = rp // TILE, k // (n * TILE)
     nm = wb.padded_shape[-2] // TILE if codes is not None else 0
@@ -158,11 +160,13 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
     mlist = [codes] if nm else []
     rtm = codes.shape[0] if nm else 1
     assert not nm or rt % rtm == 0, (rt, rtm)
+    wt = pp[-1] // TILE  # projection tiles: 1, or one per modality of the mHC norm (selected per row by the codes)
+    assert wt == 1 or wt == nm, (pp, nm)
     device = s.device()
     grid = device.compute_with_storage_grid_size()
     nq, jg = _group(ct, grid.x * grid.y)
     assert nq >= MIN_GROUP, nq
-    cc, wt, u = ct // nq, 1, 2
+    cc, u = ct // nq, 2
     kc = n * cc
     mem = s.memory_config()
     def alloc(shape, dtype):
@@ -170,7 +174,7 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
 
     r = s.shape[-2]
     s_new = alloc(list(s.shape), ttnn.bfloat16)
-    hp = alloc([1, 1, r, phi.shape[-1]], ttnn.bfloat16)
+    hp = alloc([1, 1, r, phi.shape[-1] if wt == 1 else 2 * n + n * n], ttnn.bfloat16)
     if sk is not None:
         assert sk.n == n and sk.col_sum.dtype == ttnn.float32 and sk.row_sum.dtype == ttnn.float32
         hr = alloc([1, 1, r, n * n], ttnn.bfloat16)  # h_res
@@ -181,7 +185,7 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
     ks = [sk.col_sum, sk.row_sum] if sk is not None else []
     ins = [s, y, hc, phi, consts, wb] + mlist + ks
     outs = [s_new, hp, hr, xn, hc_next]
-    key = ("boundary", id(device), rt, ct, post_off, nm, rtm, f32_bits(inv_dim), f32_bits(eps)) + tuple(
+    key = ("boundary", id(device), rt, ct, wt, post_off, nm, rtm, f32_bits(inv_dim), f32_bits(eps)) + tuple(
         t.memory_config().buffer_type for t in ins + outs)  # fmt: skip
     if sk is not None:
         key += ("sk", sk.num_iters, f32_bits(sk.eps))
@@ -197,10 +201,12 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
                bf(CB_XKEEP, 3 * cc), bf(CB_XSEND, 2 * cc), bf(CB_GX, ct), f32(CB_SS, 1), f32(CB_RB, 1),
                f32(CB_RSOUT, 1), f32(CB_RS, 3), f32(CB_W, 2 * cc), _cb(CB_FLAG, 2, ttnn.uint32, 32, cores),
                f32(CB_MRAW, 7), f32(CB_PART, 2 * u), bf(CB_OUTN, 2 * cc)]  # fmt: skip
+        if wt > 1:  # the rows' modality masks (column 0) for the projection's selection
+            cbs.append(f32(CB_SEL, 2 * wt))
         if sk is not None:  # the leader's Sinkhorn (two half token-tiles in flight; mhc_mix._sk_build's CBs)
             cbs += [f32(CB_SK_IN_MM, 2), f32(CB_SK_IN_CP, 2), f32(CB_SK_K, 2), f32(CB_SK_A_MM, 2),
                     f32(CB_SK_A_CP, 2), bf(CB_SK_OUT, 2)]  # fmt: skip
-        reader_ct = [CB_X, CB_Y, 0, CB_COL, CB_PHI, n, ct, cc, wt, rt, jg, 0, nq, CB_CC, COEF_CONSTS,
+        reader_ct = [CB_X, CB_Y, CB_SEL, CB_COL, CB_PHI, n, ct, cc, wt, rt, jg, 0, nq, CB_CC, COEF_CONSTS,
                      CB_GP, CB_HPRE, CB_PCOL, CB_GX, CB_RS, CB_FLAG, CB_W, CB_MRAW, max(nm, 1), rtm, int(nm > 0),
                      SEM_GP, SEM_GX, SEM_HP, SEM_RS]  # fmt: skip
         for t in [s, y, hc, phi, consts, wb] + (mlist if nm else [wb]):
@@ -210,13 +216,13 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
             for t in ks:
                 reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct = [CB_OUT2, CB_PART, CB_GP, CB_HP, CB_HR, CB_HPRE, CB_XSEND, CB_GX, CB_SS, CB_RB, CB_RSOUT, CB_RS,
-                     CB_OUTN, n, ct, cc, wt, rt, jg, nq, SEM_GP, SEM_GX, SEM_HP, SEM_RS]  # fmt: skip
+                     CB_OUTN, n, ct, cc, u, rt, jg, nq, SEM_GP, SEM_GX, SEM_HP, SEM_RS]  # fmt: skip
         for t in outs[:4] + [hc_next]:
             writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct += [CB_RAW, post_off]
         if sk is not None:
             writer_ct += [CB_SK_IN_MM, CB_SK_IN_CP, CB_SK_OUT]
-        compute_ct = [CB_X, CB_Y, CB_COL, CB_PHI, CB_SN, CB_OUT2, CB_PART, n, cc, wt, jg, 0, CB_SKEEP, nq,
+        compute_ct = [CB_X, CB_Y, CB_COL, CB_PHI, CB_SN, CB_OUT2, CB_PART, n, cc, wt, jg, CB_SEL, CB_SKEEP, nq,
                       CB_GP, CB_CC, CB_FIN, CB_CRS, CB_HP, CB_HR, COEF_CONSTS, CB_PCOL, 0, CB_XKEEP, CB_XSEND,
                       CB_GX, ct, CB_SS, CB_RB, CB_RSOUT, f32_bits(inv_dim), f32_bits(eps), CB_RS, CB_W, CB_FLAG,
                       CB_OUTN, rt]  # fmt: skip
@@ -226,7 +232,7 @@ def mhc_boundary(s: ttnn.Tensor, hc: ttnn.Tensor, y: ttnn.Tensor, phi: ttnn.Tens
         cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         cfg.dst_full_sync_en = True  # 8 fp32 dest tiles: the SFPI post / pre mixes
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for index in (CB_GP, CB_CC, CB_FIN, CB_CRS, CB_RB, CB_RS, CB_W) + (
+        for index in (CB_GP, CB_CC, CB_FIN, CB_CRS, CB_RB, CB_RS, CB_W, CB_SEL) + (
                 (CB_SK_IN_MM, CB_SK_IN_CP, CB_SK_A_CP) if sk is not None else ()):  # fmt: skip
             modes[index] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = modes

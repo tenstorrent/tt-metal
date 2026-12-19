@@ -4,7 +4,9 @@
 
 // MAGI-2 mHC sublayer boundary in one op (mhc_boundary.mhc_boundary), reader. Feeds compute_mhc_boundary.cpp's
 // stages in its order, per iteration i of the group's rows (r(i) = j + i J):
-//   P(i)      the row's N + 1 compact coefficient tiles (hc pages r (N + 1) ..., mhc_compact's layout) into CB_COL,
+//   P(i)      WT > 1 (an M-modality mHC norm): the rows' modality masks as WT fp32 tiles (column 0, from the row
+//             codes; zero elsewhere) into CB_SEL for the projection's selection (mhc_coef(masks=...)).
+//             The row's N + 1 compact coefficient tiles (hc pages r (N + 1) ..., mhc_compact's layout) into CB_COL,
 //             the N stream tiles and y of the chunk's columns (CB_X / CB_Y). Once: phi's chunk (CB_PHI) and the
 //             coefficient constants (CB_CC).
 //   C(i - 1)  leader: waits until the NQ chunks' partials have landed in CB_GP (sem GP), pushes them.
@@ -41,7 +43,8 @@ void kernel_main() {
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_y = get_compile_time_arg_val(1);
-    // compile-time args 2 and 11 unused
+    constexpr uint32_t cb_sel = get_compile_time_arg_val(2);
+    // compile-time arg 11 unused
     constexpr uint32_t cb_col = get_compile_time_arg_val(3);
     constexpr uint32_t cb_phi = get_compile_time_arg_val(4);
     constexpr uint32_t N = get_compile_time_arg_val(5);
@@ -76,7 +79,7 @@ void kernel_main() {
     constexpr auto wb_args = TensorAccessorArgs<cc_args.next_compile_time_args_offset()>();
     constexpr auto codes_args = TensorAccessorArgs<wb_args.next_compile_time_args_offset()>();
     constexpr uint32_t N_COL = N + 1;
-    constexpr uint32_t U = 1 + WT;
+    constexpr uint32_t U = 2;  // partial tiles per chunk: squares, the (selected) projection
 
     const uint32_t core_i = core_index();
     const uint32_t q = core_i / J, j = core_i - (core_i / J) * J;
@@ -151,6 +154,16 @@ void kernel_main() {
     uint32_t led_c = 0, led_s = 0;  // rows led so far (C, S)
 
     uint8_t code[32] = {0};
+    static_assert(WT == 1 || (has_masks && WT == M), "the projection's selection takes the norm's row codes");
+    if constexpr (WT > 1) {
+        // the mask pages are zero but for column 0 (written per row below)
+        CircularBuffer cbs(cb_sel);
+        cbs.reserve_back(2 * WT);
+        volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sel));
+        for (uint32_t k = 0; k < 2 * WT * 1024; ++k) {
+            z[k] = 0;
+        }
+    }
     RowRuns rr;
     rr.n = 0;
     for (uint32_t i = 0; i < rows + 4; ++i) {
@@ -158,6 +171,22 @@ void kernel_main() {
         // ---- P(i)
         if (i < rows) {
             const uint32_t r = j + i * J;
+            if constexpr (WT > 1) {
+                // mask m of row t = 1.0 if the row's code is m (one-hot masks: mhc_row_codes' rule)
+                noc_async_read(s_codes.get_noc_addr(r % RTM), mraw + S_MASK * FP, 128);
+                noc_async_read_barrier();
+                volatile tt_l1_ptr uint32_t* cw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mraw + S_MASK * FP);
+                CircularBuffer cbs(cb_sel);
+                cbs.reserve_back(WT);
+                volatile tt_l1_ptr uint32_t* mk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sel));
+                for (uint32_t t = 0; t < 32; ++t) {
+                    const uint32_t c = cw[t], e = (t >> 4) * 512 + (t & 15) * 16;  // face 2 (t >> 4), row t & 15
+                    for (uint32_t m = 0; m < WT; ++m) {
+                        mk[m * 1024 + e] = c == m ? 0x3F800000u : 0u;
+                    }
+                }
+                cbs.push_back(WT);
+            }
             cbcol.reserve_back(N_COL);
             for (uint32_t k = 0; k < N_COL; ++k) {
                 noc.async_read(s_hc, cbcol, col_page, {.page_id = r * N_COL + k}, {.offset_bytes = k * col_page});

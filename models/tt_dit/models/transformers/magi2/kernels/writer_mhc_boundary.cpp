@@ -76,7 +76,7 @@ void kernel_main() {
     constexpr uint32_t N = get_compile_time_arg_val(13);
     constexpr uint32_t CT = get_compile_time_arg_val(14);
     constexpr uint32_t CC = get_compile_time_arg_val(15);
-    constexpr uint32_t WT = get_compile_time_arg_val(16);
+    constexpr uint32_t U = get_compile_time_arg_val(16);  // partial tiles per chunk (squares, projection)
     constexpr uint32_t RT = get_compile_time_arg_val(17);
     constexpr uint32_t J = get_compile_time_arg_val(18);
     constexpr uint32_t NQ = get_compile_time_arg_val(19);
@@ -91,7 +91,6 @@ void kernel_main() {
     constexpr auto hc_args = TensorAccessorArgs<xn_args.next_compile_time_args_offset()>();
     constexpr uint32_t cb_cmp = get_compile_time_arg_val(hc_args.next_compile_time_args_offset());
     constexpr uint32_t POST_OFF = get_compile_time_arg_val(hc_args.next_compile_time_args_offset() + 1);
-    constexpr uint32_t U = 1 + WT;
 #ifdef MHC_B_SK
     constexpr uint32_t cb_sk_in_mm = get_compile_time_arg_val(hc_args.next_compile_time_args_offset() + 2);
     constexpr uint32_t cb_sk_in_cp = get_compile_time_arg_val(hc_args.next_compile_time_args_offset() + 3);
