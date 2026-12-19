@@ -116,6 +116,15 @@ DSPO_CANDIDATES = [
 ]  # dispatch worker cores: rows below the router
 
 
+_DSPO_SKIPS = set()
+
+
+def _dspo_skip(why):
+    if why not in _DSPO_SKIPS:  # once per reason: the stock dispatch op runs
+        _DSPO_SKIPS.add(why)
+        print(f"DSV41_FZTAIL_DSPO not applied: {why}", flush=True)
+
+
 def _dspo(md, gate, rc, routs, build, io, dspo, T):
     """DSV41_FZTAIL_DSPO: one program per chip = router + shared expert (+ deferred comb Sinkhorn) + the chip's MoE dispatch. The dispatch's
     reader waits on semaphore DSPO_SEM of its core until the T router row owners have each written their row of the routing outputs (L1)
@@ -131,11 +140,13 @@ def _dspo(md, gate, rc, routs, build, io, dspo, T):
         used |= CD._used(build([ttnn.CoreCoord(x, y) for x, y in cores]))
     wc = [c for c in DSPO_CANDIDATES if c not in used][:4]
     if len(wc) < 4:
+        _dspo_skip(f"{len(wc)} free dispatch cores")
         return False
     got = dec.dspo_descriptor(
         x_tok, w_out, i_out, ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in wc])
     )
     if got is None:
+        _dspo_skip("the dispatch inputs or the MoE block do not take it")
         return False
     dmesh, dio = got
     progs = list(dmesh)

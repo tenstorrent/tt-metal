@@ -268,7 +268,7 @@ class _Routes:
                 device=md,
                 dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
-                memory_config=scores_shard_config(self.n_rows, 6) if l1 else ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=scores_shard_config(self.n_rows // rows, 6) if l1 else ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=self.mapper,
             )
             self.t_i[lid] = t_i

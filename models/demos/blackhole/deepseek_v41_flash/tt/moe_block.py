@@ -74,6 +74,7 @@ class _TailDecode(TTMoEDecode):
             None,
         )
         if fn is None or not self.tail_ok():
+            print(f"DSV41_FZTAIL_DSPO: descriptor binding {fn is not None}, tail path {self.tail_ok()}", flush=True)
             return None
         if (
             getattr(self, "dspo_route", None) is not None
@@ -86,6 +87,12 @@ class _TailDecode(TTMoEDecode):
             or tt_indices.dtype != ttnn.uint16
             or tt_scores.dtype != ttnn.bfloat16
         ):
+            print(
+                "DSV41_FZTAIL_DSPO: dispatch inputs not in the dispatch layouts "
+                f"x {tt_x.memory_config()} ids {tt_indices.memory_config()} {tt_indices.dtype} "
+                f"scores {tt_scores.memory_config()} {tt_scores.dtype}",
+                flush=True,
+            )
             return None
         disp, disp_map = self._disp_args()
         outs = self.buffers.tt_dispatch_output_tensors
