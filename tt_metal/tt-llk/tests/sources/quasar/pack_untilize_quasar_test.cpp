@@ -26,6 +26,8 @@ static_assert(
     BLOCK_CT_DIM <= ckernel::trisc::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, ckernel::trisc::DstTileShape::Tile32x32>(),
     "Block must fit in one Dest section");
 constexpr std::uint32_t NUM_COL_BLOCKS = FULL_CT_DIM / BLOCK_CT_DIM;
+// NARROW_ROW packs FACE_C_DIM datums per tile in each output row, the first face column.
+constexpr std::uint32_t ROW_NUM_DATUMS = NARROW_ROW ? ckernel::FACE_C_DIM : ckernel::TILE_C_DIM;
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -306,9 +308,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
 
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
-        if (_llk_pack_untilize_is_strided_(tensor_shape))
+        if (_llk_pack_untilize_is_strided_<NARROW_ROW>(tensor_shape))
         {
-            // PACR_STRIDE quirk: non-32x32 tiles index L1 rows as tiles, so the BD is built with y_dim = 1.
+            // PACR_STRIDE quirk: it indexes L1 rows as tiles, so the BD is built with y_dim = 1.
             ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0, ckernel::trisc::L1AccessMode::Strided>(
                 tensor_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         }
@@ -319,7 +321,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
 
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_untilize_init_<FULL_CT_DIM, BLOCK_CT_DIM>(bfd_pack, tensor_shape);
+        _llk_pack_untilize_init_<FULL_CT_DIM, BLOCK_CT_DIM, NARROW_ROW, ROW_NUM_DATUMS>(bfd_pack, tensor_shape);
         PROFILER_SYNC();
     }
     {
@@ -342,7 +344,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         // Each block is produced in alternating banks (SyncHalf).
                         // Read from dest_idx 0; section_done zeroes the current bank
                         // and switches the packer to the other bank.
-                        _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external + block_c * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape);
+                        _llk_pack_untilize_<NARROW_ROW>(0 /*dest_idx*/, y * y_stride_external + block_c * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape);
                     }
                 }
             }
@@ -356,7 +358,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t block_c = 0; block_c < NUM_COL_BLOCKS; block_c++)
                     {
                         _llk_packer_wait_for_math_done_();
-                        _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external + block_c * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape);
+                        _llk_pack_untilize_<NARROW_ROW>(0 /*dest_idx*/, y * y_stride_external + block_c * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape);
                         _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
                     }
                 }

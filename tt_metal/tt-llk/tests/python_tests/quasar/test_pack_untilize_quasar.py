@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import dataclass
 from typing import List
 
 import pytest
@@ -35,9 +36,11 @@ from helpers.test_variant_parameters import (
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
+    TemplateParameter,
     generate_input_dim,
 )
 from helpers.tile_constants import (
+    FACE_C_DIM,
     MX_SUPPORTED_TILE_SIZES,
     is_mx_unsupported_tile_dims,
 )
@@ -49,6 +52,23 @@ PACK_UNTILIZE_TILE_SIZES = [
     (1, 32),
     (2, 32),
 ]
+# Narrow rows pack only the first face column of each tile. 32x32 is the production shape (ttnn transpose packs
+# one face per output row); 2x32 covers the tiny-tile strided path.
+NARROW_ROW_TILE_SIZES = [
+    (32, 32),
+    (2, 32),
+]
+
+
+@dataclass
+class NARROW_ROW(TemplateParameter):
+    """Pack only the first face column of each tile: FACE_C_DIM datums per tile in each output row."""
+
+    narrow_row: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool NARROW_ROW = {str(self.narrow_row).lower()};"
+
 
 # Quasar has no UInt16 encoding: UInt16 rides the Int16 datapath (see infer_data_formats).
 INT16_FORMATS = (DataFormat.Int16, DataFormat.UInt16)
@@ -137,6 +157,7 @@ def generate_pack_untilize_combinations(
     formats_list: List[FormatConfig],
     *,
     is_perf=False,
+    narrow_row=False,
 ):
     """
     Generate pack_untilize combinations.
@@ -145,6 +166,8 @@ def generate_pack_untilize_combinations(
         formats_list: List of input-output format pairs
         is_perf: Restrict combinations to performance-test dimensions, tile
             sizes, and destination synchronization modes.
+        narrow_row: Narrow-row tile sizes; the functional sweep is one tile plus the
+            perf dimensions of each Dest sync mode instead of every unary dimension.
 
     Returns: List of (format, dest_acc, dest_sync, input_dimensions, tile_dimensions) tuples
     """
@@ -175,7 +198,7 @@ def generate_pack_untilize_combinations(
         if not is_supported_format_conversion(in_fmt, out_fmt):
             continue
 
-        # MX as output format produces flaky results on Quasar.
+        # MX as output format produces flaky results on Quasar; narrow rows use PACR_STRIDE, which cannot pack MX.
         if out_fmt.is_mx_format():
             continue
 
@@ -185,10 +208,13 @@ def generate_pack_untilize_combinations(
             if not is_valid_quasar_dest_mode_conversion(in_fmt, out_fmt, dest_acc):
                 continue
             for dest_sync in dest_sync_modes:
+                functional_tile_sizes = (
+                    NARROW_ROW_TILE_SIZES if narrow_row else PACK_UNTILIZE_TILE_SIZES
+                )
                 tile_sizes = (
-                    select_perf_tile_sizes(PACK_UNTILIZE_TILE_SIZES)
+                    select_perf_tile_sizes(functional_tile_sizes)
                     if is_perf
-                    else PACK_UNTILIZE_TILE_SIZES
+                    else functional_tile_sizes
                 )
                 for tile_dims in tile_sizes:
                     if is_mx_unsupported_tile_dims(in_fmt, out_fmt, tile_dims):
@@ -199,18 +225,23 @@ def generate_pack_untilize_combinations(
                     ):
                         continue
                     tile_shape = construct_tile_shape(tile_dims)
-                    dimensions_list = (
-                        pack_untilize_perf_input_dimensions(
-                            dest_acc, dest_sync, tile_shape
-                        )
-                        if is_perf
-                        else generate_unary_input_dimensions(
+                    perf_dimensions = pack_untilize_perf_input_dimensions(
+                        dest_acc, dest_sync, tile_shape
+                    )
+                    if is_perf:
+                        dimensions_list = perf_dimensions
+                    elif narrow_row:
+                        one_tile = [
+                            tile_shape.total_row_dim(),
+                            tile_shape.total_col_dim(),
+                        ]
+                        dimensions_list = [one_tile] + perf_dimensions
+                    else:
+                        dimensions_list = generate_unary_input_dimensions(
                             dest_acc, dest_sync=dest_sync, tile_shape=tile_shape
-                        )
-                        + wide_row_input_dimensions(
+                        ) + wide_row_input_dimensions(
                             dest_acc, dest_sync, tile_shape, WIDE_ROW_TILE_COUNTS
                         )
-                    )
                     for dimensions in dimensions_list:
                         combinations.append(
                             (
@@ -274,6 +305,27 @@ PACK_UNTILIZE_FLOAT32_COMBINATIONS += [
     for combination in PERF_PACK_UNTILIZE_FLOAT32_COMBINATIONS
     if combination not in PACK_UNTILIZE_FLOAT32_COMBINATIONS
 ]
+NARROW_ROW_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Int8, DataFormat.Int8),
+]
+NARROW_ROW_COMBINATIONS = generate_pack_untilize_combinations(
+    NARROW_ROW_FORMATS, narrow_row=True
+)
+# Int8 is left out of the perf sweep: the narrow-row packer loop is the same for every 16-datum row format.
+PERF_NARROW_ROW_COMBINATIONS = generate_pack_untilize_combinations(
+    NARROW_ROW_FORMATS[:2], is_perf=True, narrow_row=True
+)
+
+
+def narrow_row_golden(untilized, input_dimensions, tile_dimensions):
+    """Keep the first face column of every tile in each untilized row."""
+    rows, columns = input_dimensions
+    tile_columns = tile_dimensions[1]
+    return untilized.reshape(rows, columns // tile_columns, tile_columns)[
+        :, :, :FACE_C_DIM
+    ].flatten()
 
 
 @pytest.mark.quasar
@@ -293,6 +345,7 @@ def test_pack_untilize_quasar(
     *,
     is_perf=False,
     perf_report=None,
+    narrow_row=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
 
@@ -316,6 +369,10 @@ def test_pack_untilize_quasar(
             input_format=formats.input_format,
             tile_dimensions=tile_dimensions,
         )
+        if narrow_row:
+            golden_tensor = narrow_row_golden(
+                golden_tensor, input_dimensions, tile_dimensions
+            )
 
     num_faces = tile_shape.total_num_faces()
     full_ct_dim = input_dimensions[1] // tile_dimensions[1]
@@ -338,6 +395,7 @@ def test_pack_untilize_quasar(
             ),
             DEST_SYNC(dest_sync),
             UNPACKER_ENGINE_SEL(),
+            NARROW_ROW(narrow_row),
         ],
         "runtimes": [
             TEST_FACE_DIMS(tile_shape.face_r_dim),
@@ -374,6 +432,9 @@ def test_pack_untilize_quasar(
         return
 
     res_from_L1 = configuration.run().result
+    if narrow_row:
+        # The result buffer is sized for full tiles; a narrow row writes only its first len(golden) datums.
+        res_from_L1 = res_from_L1[: len(golden_tensor)]
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
@@ -405,4 +466,23 @@ def test_pack_untilize_float32_quasar(
         tile_dimensions,
         [PerfRunType.L1_TO_L1],
         1,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(PACK_UNTILIZE_FLAT_NAMES, NARROW_ROW_COMBINATIONS),
+)
+def test_pack_untilize_narrow_row_quasar(
+    formats, dest_acc, dest_sync, input_dimensions, tile_dimensions
+):
+    test_pack_untilize_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        input_dimensions,
+        tile_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        narrow_row=True,
     )
