@@ -186,6 +186,15 @@ constexpr uint32_t IDXB = NAMED("IDXB");
 constexpr uint32_t KH = FP8IDX ? 2 : 1;
 constexpr uint32_t KT = 32 / KH;
 constexpr uint32_t KG = 8 / KH;  // key groups per sub-push
+// kring (opt-in): L1 independent of max_ctx. Keys: an L1 ring of KL1 16-bit keys (dm o_keys); a user with more owned
+// keys (nkeys > KL1) writes each score tile's 1024 keys (2 KB) to its DRAM page (A_DBGK: [user, core] pages of KEYCAP
+// keys, the debug layout) and the round-2 histogram and the compaction stream them back in halves of the ring. Page
+// table: only this core's groups j = g + i G (every access is to an own group): entry i at dm(o_pt) + 4 i. KDUMP: the
+// debug key dump (debug runs)
+constexpr bool KRING = NAMED("KRING") != 0;
+constexpr uint32_t KL1 = NAMED("KL1");
+constexpr bool KDUMP = NAMED("KDUMP") != 0;
+constexpr uint32_t KR = (KRING && KEYCAP > KL1) ? KL1 : KEYCAP;  // keys held in L1
 // (per user at run time: only from NSP_MIN owned key groups on; below it the split cost more than it saved: b16 G=2
 // 4K (16 groups per core) +7.8 us, 32K (128 groups) -32 us, mqa_times2)
 constexpr uint32_t NSP_MIN = 64;
@@ -276,6 +285,8 @@ FORCE_INLINE void group_put(uint32_t src, uint32_t dst, uint32_t bytes, uint32_t
     group_inc(sem);
 }
 FORCE_INLINE void cbarrier() { asm volatile("" ::: "memory"); }
+// page-table slot of local key group j (always an own group: j = g + i G)
+FORCE_INLINE uint32_t pti(uint32_t j) { return KRING ? j / G : j; }
 // fp8 qdq in place of one group of 128 bf16 values held in 8 runs of 16 (run i at run(i))
 template <typename F>
 FORCE_INLINE void qdq_bf16_group(F run) {
@@ -391,7 +402,9 @@ void kernel_main() {
         }
         const uint32_t ptb = carg(A_PTB);
         const InterleavedAddrGen<true> ptg{.bank_base_address = carg(A_PT), .page_size = ptb};
-        noc_async_read(ptg.get_noc_addr(u), dm(o_pt), ptb);
+        if constexpr (!KRING) {
+            noc_async_read(ptg.get_noc_addr(u), dm(o_pt), ptb);
+        }
         const InterleavedAddrGen<true> cg{.bank_base_address = carg(A_CONST), .page_size = 2048};
         noc_async_read(cg.get_noc_addr(K_ZERO), cbase + K_ZERO * 2048, 2048);
         noc_async_read(cg.get_noc_addr(K_ONES), cbase + K_ONES * 2048, 2048);
@@ -418,6 +431,21 @@ void kernel_main() {
             l1copy(cbase + K_SELR * 2048, cbase + K_ONES * 2048, 2048);
         }
         noc_async_read_barrier();
+        if constexpr (KRING) {  // this core's page-table entries (j = g + i G), the row read 4 KB at a time
+            const uint32_t tmp = stage + 4096;
+            volatile tt_l1_ptr uint32_t* ptl = L1W(dm(o_pt));
+            const uint32_t nent = ptb / 4;
+            for (uint32_t e0 = 0; e0 < nent; e0 += 1024) {
+                const uint32_t ne = (nent - e0) < 1024 ? (nent - e0) : 1024;
+                noc_async_read(ptg.get_noc_addr(u, e0 * 4), tmp, ne * 4);
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+                volatile tt_l1_ptr uint32_t* src = L1W(tmp);
+                for (uint32_t e = g; e < ne; e += G) {  // e0 is a multiple of 1024, so of G
+                    ptl[(e0 + e) / G] = src[e];
+                }
+            }
+        }
         constexpr uint16_t ONE = 0x3F80;  // bf16 1.0
         auto set1 = [&](uint32_t tile, uint32_t r, uint32_t c) { L1H(cbase + tile * 2048 + tofs(r, c, 2))[0] = ONE; };
         for (uint32_t m = 0; m < 8; ++m) {
@@ -641,7 +669,7 @@ void kernel_main() {
         cb_reserve_back(cb_kold, 4);
         const uint32_t kb = get_write_ptr(cb_kold);
         for (uint32_t k = 0; k < 4; ++k) {
-            noc_async_read(idxg.get_noc_addr(pt[jb] * 4 + k), kb + k * IDXB, IDXB);
+            noc_async_read(idxg.get_noc_addr(pt[pti(jb)] * 4 + k), kb + k * IDXB, IDXB);
         }
         noc_async_read_barrier();
         cb_push_back(cb_kold, 4);
@@ -727,7 +755,7 @@ void kernel_main() {
                         noc_semaphore_wait(L1W(get_semaphore(s_patch)), 1);  // BRISC wrote the patched tiles
                     }
                     for (uint32_t k = 0; k < 4; ++k) {
-                        noc_async_read(idxg.get_noc_addr(pt[j] * 4 + k), kb + (mm * 4 + k) * IDXB, IDXB);
+                        noc_async_read(idxg.get_noc_addr(pt[pti(j)] * 4 + k), kb + (mm * 4 + k) * IDXB, IDXB);
                     }
                 } else {
                     for (uint32_t k = 0; k < 4; ++k) {  // (bfp8 zeros: all-zero bytes too)
@@ -816,7 +844,7 @@ void kernel_main() {
             const uint32_t n = c * 32 + r;
             if (n < nsel) {
                 const uint32_t p = sel[n];
-                noc_async_read(kvg.get_noc_addr(pt[p >> 5] * 32 + (p & 31)), kb + r * 1024, 1024);
+                noc_async_read(kvg.get_noc_addr(pt[pti(p >> 5)] * 32 + (p & 31)), kb + r * 1024, 1024);
             } else {
                 l1copy(kb + r * 1024, zero_tile, 1024);
             }
@@ -970,7 +998,7 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         const InterleavedAddrGen<true> kvg{.bank_base_address = carg(A_KV), .page_size = 1024};
-        noc_async_write(stage, kvg.get_noc_addr(pt[t / BLK] * 32 + (t & 31)), 1024);
+        noc_async_write(stage, kvg.get_noc_addr(pt[pti(t / BLK)] * 32 + (t & 31)), 1024);
         noc_async_write_barrier();
     };
     if (owner) {
@@ -982,7 +1010,7 @@ void kernel_main() {
         const InterleavedAddrGen<true> idxg{.bank_base_address = carg(A_IDX), .page_size = IDXB};
         const uint32_t pb = get_read_ptr(cb_patched);
         for (uint32_t k = 0; k < 4; ++k) {
-            noc_async_write(pb + k * IDXB, idxg.get_noc_addr(pt[jb] * 4 + k), IDXB);
+            noc_async_write(pb + k * IDXB, idxg.get_noc_addr(pt[pti(jb)] * 4 + k), IDXB);
         }
         noc_async_write_barrier();
         cb_pop_front(cb_patched, 4);
@@ -1020,7 +1048,13 @@ void kernel_main() {
         uint16_t* keys = (KEYCAP <= KEYS_LOCAL) ? keys_local : reinterpret_cast<uint16_t*>(dm(o_keys));
         const uint32_t ntiles = (ngroups + 31) / 32;
         const bool nsp = EXP_NSPLIT && ngroups >= NSP_MIN;  // NCRISC takes key columns 16..31 (same test as NCRISC's)
+        const bool spill = KRING && ngroups * 32 > KR;    // kring: this user's keys go through the ring to DRAM
+        const InterleavedAddrGen<true> dk{.bank_base_address = carg(A_DBGK), .page_size = KEYCAP * 2};
+        const uint32_t kpage = u * G + g;
         for (uint32_t b = 0; b < ntiles; ++b) {
+            if (spill && b >= KR / 1024) {
+                noc_async_writes_flushed();  // the ring slot's previous tile left for DRAM
+            }
             cb_wait_front(cb_scores, 1);
             cbarrier();
             const uint32_t* sp = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_scores));
@@ -1028,7 +1062,7 @@ void kernel_main() {
                 for (uint32_t r = 0; r < 16; ++r) {
                     const uint32_t i = b * 32 + (f >> 1) * 16 + r;
                     if (i >= ngroups) break;  // rows past the owned groups: no keys
-                    uint16_t* kr = keys + i * 32 + (f & 1) * 16;
+                    uint16_t* kr = keys + (spill ? ((i * 32) & (KR - 1)) : i * 32) + (f & 1) * 16;
                     const uint32_t* src = sp + f * 256 + r * 16;
                     const uint32_t lim = (g + i * G == jlast) ? lim_last : 32;
                     const uint32_t c0 = (f & 1) * 16;
@@ -1061,10 +1095,19 @@ void kernel_main() {
                 }
             }
             cbarrier();
+            if (spill) {  // this tile's 1024 keys (2 KB) -> the DRAM page (the stores have landed: read the last back)
+                const uint32_t src = reinterpret_cast<uint32_t>(keys) + ((b * 1024) & (KR - 1)) * 2;
+                const uint32_t il = (b * 32 + 31 < ngroups ? b * 32 + 31 : ngroups - 1) * 32 + 31;  // last key stored
+                (void)reinterpret_cast<volatile uint16_t*>(keys)[il & (KR - 1)];
+                noc_async_write(src, dk.get_noc_addr(kpage, b * 2048), 2048);
+            }
             if (nsp) {
                 noc_semaphore_wait_min(L1W(get_semaphore(s_nsp)), b + 1);  // NCRISC read its half of this tile
             }
             cb_pop_front(cb_scores, 1);
+        }
+        if (spill) {
+            noc_async_write_barrier();  // in DRAM before the round-2 / compaction reads
         }
         if constexpr (EXP_NSPLIT) {  // NCRISC's histogram (X_SEND) and keys (L1 array, columns 16..31)
             if (nsp && ntiles) {
@@ -1097,19 +1140,42 @@ void kernel_main() {
                 }
             }
         }
-        if (carg(A_DBGK)) {
-            for (uint32_t n = ngroups * 32; n < KEYCAP; ++n) keys[n] = 0;  // not keys (debug dump only)
+        if (KDUMP && carg(A_DBGK) && !spill) {
+            for (uint32_t n = ngroups * 32; n < KR; ++n) keys[n] = 0;  // not keys (debug dump only)
             if (keys != reinterpret_cast<uint16_t*>(dm(o_keys))) {
                 uint16_t* kl1 = reinterpret_cast<uint16_t*>(dm(o_keys));
-                for (uint32_t n = 0; n < KEYCAP; ++n) kl1[n] = keys[n];
+                for (uint32_t n = 0; n < KR; ++n) kl1[n] = keys[n];
                 cbarrier();
             }
-            const InterleavedAddrGen<true> dk{.bank_base_address = carg(A_DBGK), .page_size = KEYCAP * 2};
-            noc_async_write(dm(o_keys), dk.get_noc_addr(u * G + g), KEYCAP * 2);
+            noc_async_write(dm(o_keys), dk.get_noc_addr(kpage), KR * 2);
             noc_async_write_barrier();
         }
         const uint32_t nkeys = ngroups * 32;
         const uint32_t* keys32 = reinterpret_cast<const uint32_t*>(keys);
+        // every key word (2 keys) in order: fn(word index, word); spilled: from DRAM in halves of the ring, the next
+        // half read while this one is scanned
+        auto scan = [&](auto&& fn) {
+            if (!spill) {
+                for (uint32_t n = 0; n < nkeys / 2; ++n) fn(n, keys32[n]);
+                return;
+            }
+            constexpr uint32_t HK = KR / 2;
+            const uint32_t ring = reinterpret_cast<uint32_t>(keys);
+            const uint32_t nch = (nkeys + HK - 1) / HK;
+            auto issue = [&](uint32_t c) {
+                const uint32_t nk = (nkeys - c * HK) < HK ? (nkeys - c * HK) : HK;
+                noc_async_read(dk.get_noc_addr(kpage, c * HK * 2), ring + (c & 1) * HK * 2, nk * 2);
+            };
+            issue(0);
+            for (uint32_t c = 0; c < nch; ++c) {
+                noc_async_read_barrier();
+                if (c + 1 < nch) issue(c + 1);
+                invalidate_l1_cache();
+                const uint32_t* w = reinterpret_cast<const uint32_t*>(ring + (c & 1) * HK * 2);
+                const uint32_t nk = (nkeys - c * HK) < HK ? (nkeys - c * HK) : HK;
+                for (uint32_t n = 0; n < nk / 2; ++n) fn(c * (HK / 2) + n, w[n]);
+            }
+        };
         // ---- one radix round: slices of the local histograms merged over the NoC (core s sums bins
         //      [s*SS, s*SS+SS) of every core), merged slices to the leader, chip histograms over the fabric,
         //      the leader sums the mesh histogram and multicasts the round's result
@@ -1317,12 +1383,11 @@ void kernel_main() {
         } else {
             // ---- round 2: low byte inside bucket b1
             for (uint32_t b = 0; b < NBINS; ++b) H[b] = 0;
-            for (uint32_t n = 0; n < nkeys / 2; ++n) {
-                const uint32_t w = keys32[n];
+            scan([&](uint32_t, uint32_t w) {
                 const uint32_t k0 = w & 0xFFFF, k1 = w >> 16;
                 if (k0 && (k0 >> 8) == b1) H[k0 & 0xFF]++;
                 if (k1 && (k1 >> 8) == b1) H[k1 & 0xFF]++;
-            }
+            });
             xround(1);
         }
         const uint32_t nglob = EXP_SPEC ? (hit ? 1 : 2) : 3;  // EXP_SPEC: the quotas come with the result
@@ -1350,9 +1415,8 @@ void kernel_main() {
         dinfo[3] = quota;
         // ---- compaction (local position codes j*32 + r)
         uint32_t* selw = reinterpret_cast<uint32_t*>(dm(o_sel)) + 16;
-        for (uint32_t n2 = 0; n2 < nkeys / 2; ++n2) {
-            const uint32_t w = keys32[n2];
-            if ((w & 0xFFFF) < tau && (w >> 16) < tau) continue;  // fast path: neither selected
+        scan([&](uint32_t n2, uint32_t w) {
+            if ((w & 0xFFFF) < tau && (w >> 16) < tau) return;  // fast path: neither selected
             for (uint32_t e = 0; e < 2; ++e) {
                 const uint32_t k16 = e ? (w >> 16) : (w & 0xFFFF);
                 if (k16 && (k16 > tau || (k16 == tau && quota > 0)) && nsel < SELCAP) {
@@ -1360,7 +1424,7 @@ void kernel_main() {
                     selw[nsel++] = key_code(2 * n2 + e, g);
                 }
             }
-        }
+        });
     }
     selbuf[0] = nsel;
     if constexpr (IN_LAND) {

@@ -147,11 +147,16 @@ def main():
                [(8, 3, 9, 3)], [(4, 4, 5, 4)], [(6, 5, 7, 5)], [(8, 5, 9, 5)]]
         for land in (None, "self"):
             shapes.append((16, nd, 131072, dict(rects=r16, ccl_core=(5, 5)), land))
+        # the served 1M max-model-len (kring: dm independent of max_ctx; without it B = 16 exceeds the budget)
+        shapes.append((16, nd, 1048576, dict(rects=r16, ccl_core=(5, 5)), "self", "kring"))
+        shapes.append((1, nd, 1048576, dict(rects=D.line_rects(1, rows, 32), ccl_core=rows[32]), "self", "kring"))
     meshes = {nd: _Mesh(nd) for nd in (2, 4)}  # alive for the run (fused.mesh caches lines by id(mesh))
     fails = 0
     for exp in exps:
         os.environ["NEMO_MQA_EXP"] = exp
-        for B, nd, ctx, kw, land in shapes:
+        for B, nd, ctx, kw, land, *need in shapes:
+            if need and need[0] not in exp.split(","):
+                continue
             place = f"ncores={kw['ncores']}" if "ncores" in kw else "rects"
             tag = f"exp={exp or '-'} b{B} nd{nd} ctx={ctx} {place} {land or 'dram'}"
             try:

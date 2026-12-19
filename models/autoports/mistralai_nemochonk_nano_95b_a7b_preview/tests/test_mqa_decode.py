@@ -406,11 +406,16 @@ def main_time():
         nd = int(mesh.shape[1])
         BS = C.block_size_for(nd)
         cases = ((1, 4096), (1, 32768), (16, 4096), (16, 32768), (1, 131072), (16, 131072), (1, 1048576))
-        if len(sys.argv) > 2:
+        if os.environ.get("MQA_TIME_CASES"):  # explicit (batch, ctx) list literal
+            import ast
+
+            cases = ast.literal_eval(os.environ["MQA_TIME_CASES"])
+        elif len(sys.argv) > 2:
             cases = [cases[int(i)] for i in sys.argv[2].split(",")]
+        share = bool(os.environ.get("MQA_SHARE_PT"))  # every user reads the same blocks (long B=16 contexts in DRAM)
         for batch, ctx in cases:
             per = (ctx + 1 + BS - 1) // BS
-            nb = per * batch + 4
+            nb = per * (1 if share else batch) + 4
             g = torch.Generator().manual_seed(0)
             with CM.heartbeat("random caches"):  # per chip [nb*32, 512] / [nb, 1, 32, 128] (same data on every chip)
                 kv = ttnn.from_torch((torch.randn(nb * 32, 512, generator=g) * 0.7).to(torch.bfloat16),
@@ -430,7 +435,8 @@ def main_time():
             else:
                 ncores = ncores if ncores == "rows" else int(ncores)
             land = bool(os.environ.get("MQA_LAND"))  # the role form (landings, LayerNorms in the stage)
-            ptm = torch.arange(nb - 4, dtype=torch.int32).reshape(batch, per)
+            ptm = (torch.arange(per, dtype=torch.int32).repeat(batch, 1) if share
+                   else torch.arange(nb - 4, dtype=torch.int32).reshape(batch, per))
             if land:
                 ln = dict(c1=torch.randn(512), c2=torch.randn(512) * 0.1, kg=torch.ones(128), kb=torch.zeros(128))
                 dec = D.MQADecode(mesh, cache, batch, ctx + 1, trace=True, land="self", ln=ln,

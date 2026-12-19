@@ -39,6 +39,7 @@ CCL_KERNEL = os.path.join(C.KERNEL_DIR, "mqa_ccl_role.cpp")
 COMMON_HPP = os.path.join(os.path.dirname(__file__), "kernels", "mqa_decode_common.hpp")
 TOPK = 2048
 SELCAP = 2048
+KRING_KEYS = 16384  # kring: keys held in L1 (32 KB ring; 1024 = one score tile of keys per 2 KB)
 MAXR = 3  # rectangles per user group (mqa_decode_role.cpp P_R0)
 N_CONST = 26
 N_IN = 11
@@ -260,7 +261,15 @@ class MQADecode:
         self.dbg = self.dbgk = None
         ngroups_max = -(-npt // G)  # local key groups (one per block) per core
         self.keycap = -(-ngroups_max // 32) * 1024  # keys: 32 per owned group (key_code in mqa_decode_role.cpp)
-        if debug:
+        # kring (opt-in): dm independent of max_ctx. The 16-bit keys live in an L1 ring of KRING_KEYS (32 KB); a user
+        # with more owned keys writes each score tile's keys (2 KB) to a DRAM scratch page per (user, core) (the debug
+        # key page layout) and the round-2 histogram and the compaction stream them back. The page table keeps only
+        # this core's groups j = g + i G (every access is to an own group): ceil(npt / G) entries
+        self.kring = "kring" in set(filter(None, os.environ.get("NEMO_MQA_EXP", "").split(",")))
+        self.kl1 = int(os.environ.get("NEMO_MQA_KL1", KRING_KEYS))  # ring size override (tests: spill at short ctx)
+        assert self.kl1 >= 1024 and self.kl1 & (self.kl1 - 1) == 0, f"NEMO_MQA_KL1={self.kl1}: a power of two >= 1024"
+        self.kspill = self.kring and self.keycap > self.kl1
+        if debug or self.kspill:
             self.dbgk = _rm(mesh, (batch * G, self.keycap // 2), ttnn.uint32,
                             data=torch.zeros(batch * G, self.keycap // 2, dtype=torch.int32))
             self.dbg = _rm(mesh, (batch * G, 16 + SELCAP), ttnn.uint32,
@@ -296,9 +305,9 @@ class MQADecode:
         ndt_max = -(-8 // G)
         al = lambda n: -(-n // 64) * 64  # noqa: E731
         o_pt = 0
-        o_xchg = o_pt + al(ptb)
+        o_xchg = o_pt + al(-(-npt // G) * 4 if self.kring else ptb)
         o_keys = o_xchg + al(X_WORDS * 4)
-        o_sel = o_keys + al(self.keycap * 2)
+        o_sel = o_keys + al(min(self.keycap, self.kl1 if self.kring else self.keycap) * 2)
         o_stage = o_sel + al((16 + SELCAP) * 4)
         o_lq = o_stage + 8192
         o_lh = o_lq + nd * 2048
@@ -311,6 +320,8 @@ class MQADecode:
         # tiles holding fp8-qdq'd keys, qI / the new key quantized in the stage (kernel FP8IDX); kidx 32 bf16 pages
         # (2 sub-pushes of 16 per S_r tile) instead of 64 bfp8_b
         fp8 = bool(getattr(C, "IDX_FP8", False))
+        if self.kring and "nsplit" in exp:
+            raise ValueError("NEMO_MQA_EXP=kring is not built with nsplit (NCRISC's key half bypasses the ring)")
         if fp8 and "ksplit" in exp:
             raise ValueError("NEMO_MQA_EXP=ksplit is not built for the fp8 indexer (NEMOCHONK_MQA_FP8IDX=1)")
         kdt, kpages = (bf, 32) if fp8 else (b8, 64)
@@ -366,7 +377,7 @@ class MQADecode:
         self.out_incs = min(G, 8) if "mcomb" in exp else 1
         # lscale: default since mqa_decode_test at b4ce6093d78 (NEMO_MQA_EXP=nolscale for the old path); mask (NoC-copy
         # mask build): default since mqa_flags / mqa_times at 7a1a576e6d0 (nomask: the store loop)
-        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("nomask" not in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), EXP_NSPLIT=int("nsplit" in exp), EXP_DBGO=int("dbgo" in exp and debug), EXP_R7EVEN=int("nor7even" not in exp), FP8IDX=int(fp8), IDXB=int(getattr(C, "IDX_TILE_BYTES", 1088)), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
+        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("nomask" not in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), EXP_NSPLIT=int("nsplit" in exp), EXP_DBGO=int("dbgo" in exp and debug), EXP_R7EVEN=int("nor7even" not in exp), FP8IDX=int(fp8), KRING=int(self.kring), KL1=self.kl1, KDUMP=int(debug), IDXB=int(getattr(C, "IDX_TILE_BYTES", 1088)), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
                      G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
                      o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
 
@@ -507,7 +518,7 @@ class MQADecode:
         # tensors the program reads / writes (a host program passes them to its run)
         self._shared_gsems = True
         self.extra = ([cache.idx, cache.kv, self.const_t, self.spec] + [v for v in io.values() if v is not self.const_t]
-                      + ([self.dbg, self.dbgk] if self.dbg is not None else [])
+                      + [t for t in (self.dbg, self.dbgk) if t is not None]
                       + (list(self.lands.values()) if self.lands else []))
 
     def release(self):
