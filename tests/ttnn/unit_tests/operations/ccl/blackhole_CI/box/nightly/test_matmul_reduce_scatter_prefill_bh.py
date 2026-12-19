@@ -113,6 +113,9 @@ def run_case(
     a_memory_config=ttnn.DRAM_MEMORY_CONFIG,
     w_memory_config=ttnn.DRAM_MEMORY_CONFIG,
     l1_headroom=None,
+    memory_config=None,
+    split_width=None,
+    split_memory_config=None,
 ):
     mesh_shape = tuple(mesh_device.shape)
     a = random_stacked(mesh_shape, a_shape, seed=0)
@@ -127,12 +130,33 @@ def run_case(
         num_links=num_links,
         compute_kernel_config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi2),
         l1_headroom=l1_headroom,
+        memory_config=memory_config,
     )
     preallocated = None
     if output_tensor:
         probe = ttnn.experimental.matmul_reduce_scatter_prefill(ta, tw, **kwargs)
         preallocated = ttnn.zeros_like(probe)
         ttnn.deallocate(probe)
+    if split_width is not None:
+        assert calls >= 2, "the split path checks the second call hits the first one's program"
+        outputs = []
+        entries = [mesh_device.num_program_cache_entries()]
+        for _ in range(calls):  # the earlier outputs stay alive, so a cache hit gets new output addresses
+            outputs.append(
+                ttnn.experimental.matmul_reduce_scatter_prefill_split(
+                    ta, tw, split_width, split_memory_config=split_memory_config, **kwargs
+                )
+            )
+            entries.append(mesh_device.num_program_cache_entries())
+        # one program, then hits: the live outputs are a few KiB a bank, so the canonical plan budget is unchanged
+        assert entries[1] == entries[0] + 1 and entries[-1] == entries[1], f"program cache entries {entries}"
+        ttnn.synchronize_device(mesh_device)
+        lo, hi = outputs[-1]
+        check(lo, [[t[..., :split_width] for t in row] for row in expected], mesh_device, weight_dtype)
+        check(hi, [[t[..., split_width:] for t in row] for row in expected], mesh_device, weight_dtype)
+        assert lo.memory_config() == (memory_config or DRAM)
+        assert hi.memory_config() == (split_memory_config or memory_config or DRAM)
+        return
     out = None
     for _ in range(calls):
         if out is not None and preallocated is None:
@@ -155,6 +179,8 @@ MODEL_CASES = {
     # output chunks (the block misses L1): 1 x 6 and 3 x 2 chunks on a 1x4 ring
     "chunked_n": ((1, 1, 2048, 1024), (1024, 16384), -1, ttnn.bfloat16, ttnn.bfloat16),
     "chunked_mn": ((1, 1, 4096, 1024), (1024, 8192), -1, ttnn.bfloat16, ttnn.bfloat16),
+    # fits L1 unchunked only with a 2-tile K-block: the cost model picks 3 x 1 chunks instead
+    "llama_70b_wo_prefill": ((1, 1, 8192, 1024), (1024, 2048), -1, ttnn.bfloat16, ttnn.bfloat8_b),
 }
 
 
@@ -177,11 +203,56 @@ def test_ring_model_shapes(mesh_device, case):
     )
 
 
+# Decode rows on the default 2D grid: resident plans 1-4 rows tall and 10 columns wide with N along x, the plan class
+# whose W the reader fetches on NoC0 (w_noc0_thin_wide in the program factory). No prefill shape above reaches it.
+THIN_WIDE_CASES = {
+    "kimi_k27_o_proj_decode": ((1, 1, 32, 2048), (2048, 7168), -1, ttnn.bfloat16, ttnn.bfloat8_b),
+    "kimi_k3_dense_ffn_decode_m96": ((1, 1, 96, 8448), (8448, 7168), -1, ttnn.bfloat16, ttnn.bfloat8_b),
+}
+
+
+def last_plan():
+    return dict(ttnn._ttnn.operations.experimental.ccl_experimental._matmul_reduce_scatter_prefill_last_plan())
+
+
+def assert_thin_wide_plan(scatter_dim):
+    """The last call took the thin-wide plan (resident, scattering on N, M on y, <= 4 rows of >= 10 columns), so a
+    planner or threshold change cannot silently move a THIN_WIDE_CASES shape off the NoC0 W reads it is there for."""
+    plan = last_plan()
+    grid_m, grid_n = plan["grid"]
+    thin_wide = (
+        scatter_dim == -1
+        and plan["xblock"] == "resident"
+        and plan["orient"] == "m_on_y"
+        and grid_m <= 4
+        and grid_n >= 10
+    )
+    assert thin_wide, f"expected a thin-wide plan (resident, m_on_y, grid_m <= 4, grid_n >= 10), got {plan}"
+
+
+@skip_for_wormhole_b0()
+@pytest.mark.parametrize("device_params", [ring_device_params()], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("case", THIN_WIDE_CASES.values(), ids=THIN_WIDE_CASES.keys())
+def test_ring_thin_wide(mesh_device, case):
+    a_shape, w_shape, scatter_dim, dtype, weight_dtype = case
+    run_case(
+        mesh_device,
+        a_shape,
+        w_shape,
+        cluster_axis=1,
+        scatter_dim=scatter_dim,
+        topology=ttnn.Topology.Ring,
+        dtype=dtype,
+        weight_dtype=weight_dtype,
+        num_links=2,
+    )
+    assert_thin_wide_plan(scatter_dim)
+
+
 # Operands in L1 interleaved (GLM-5.3 prefill feeds q_a_proj and the indexer projections from an L1 attention norm):
-# the q_a_proj shape and the narrow-N indexer wk with A, W or both in L1, and a chunked plan with A in L1. The planner
-# budgets the L1 bank minus l1_headroom (64 KiB by default) and does not see the operands, so an L1 operand larger than
-# that needs a larger l1_headroom: chunked_n's W (32 MiB a chip, ~256 KiB a bank) passes 384 KiB; without it tt-metal
-# refuses the program at dispatch (its circular buffers would overlap the weight).
+# the q_a_proj shape and the narrow-N indexer wk with A, W or both in L1, and chunked plans with A or W in L1 (chunked_n's
+# W is ~256 KiB a bank). The planner keeps its circular buffers below the live L1 operands.
 L1 = ttnn.L1_MEMORY_CONFIG
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 GLM5_Q_A_PROJ = ((1, 1, 640, 1536), (1536, 2048), -1, ttnn.bfloat16, ttnn.bfloat8_b)
@@ -195,7 +266,7 @@ L1_OPERAND_CASES = [
         for placement, a_mem, w_mem in [("l1_a", L1, DRAM), ("l1_w", DRAM, L1), ("l1_a_w", L1, L1)]
     ),
     pytest.param(MODEL_CASES["chunked_n"], L1, DRAM, None, id="chunked_n-l1_a"),
-    pytest.param(MODEL_CASES["chunked_n"], DRAM, L1, 384 * 1024, id="chunked_n-l1_w-headroom_384k"),
+    pytest.param(MODEL_CASES["chunked_n"], DRAM, L1, None, id="chunked_n-l1_w"),
 ]
 
 
@@ -218,6 +289,63 @@ def test_l1_operands(mesh_device, case, a_mem, w_mem, l1_headroom):
         a_memory_config=a_mem,
         w_memory_config=w_mem,
         l1_headroom=l1_headroom,
+    )
+
+
+# An L1 output, the op's own or preallocated, next to a live L1 operand: the plan leaves room for the output, and repeated
+# calls (program-cache hits) keep it and the operand intact.
+@skip_for_wormhole_b0()
+@pytest.mark.parametrize("device_params", [ring_device_params()], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("output_tensor", [False, True], ids=["op_output", "preallocated"])
+def test_l1_output(mesh_device, output_tensor):
+    a_shape, w_shape, scatter_dim, dtype, weight_dtype = GLM5_Q_A_PROJ
+    run_case(
+        mesh_device,
+        a_shape,
+        w_shape,
+        cluster_axis=1,
+        scatter_dim=scatter_dim,
+        topology=ttnn.Topology.Ring,
+        dtype=dtype,
+        weight_dtype=weight_dtype,
+        num_links=2,
+        output_tensor=output_tensor,
+        calls=3,
+        a_memory_config=L1,
+        memory_config=L1,
+    )
+
+
+# (a_shape, w_shape, scatter_dim, split_width): GLM-5.3's q_a and kv_a projections as one call (scatter -2), and a
+# split inside the per-device columns (scatter -1)
+SPLIT_CASES = {
+    "glm5_qkv_a_rows": ((1, 1, 640, 1536), (1536, 2048 + 576), -2, 2048),
+    "cols": ((1, 1, 640, 1536), (1536, 4 * 640), -1, 512),
+}
+
+
+@skip_for_wormhole_b0()
+@pytest.mark.parametrize("device_params", [ring_device_params()], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("case", SPLIT_CASES.values(), ids=SPLIT_CASES.keys())
+@pytest.mark.parametrize(
+    "memory_config, split_memory_config", [(DRAM, None), (L1, None), (L1, DRAM)], ids=["dram", "l1", "l1_dram"]
+)
+def test_split_output(mesh_device, case, memory_config, split_memory_config):
+    a_shape, w_shape, scatter_dim, split_width = case
+    run_case(
+        mesh_device,
+        a_shape,
+        w_shape,
+        cluster_axis=1,
+        scatter_dim=scatter_dim,
+        topology=ttnn.Topology.Ring,
+        num_links=2,
+        calls=2,
+        memory_config=memory_config,
+        split_width=split_width,
+        split_memory_config=split_memory_config,
     )
 
 
@@ -284,33 +412,6 @@ def test_program_cache(mesh_device):
 @skip_for_wormhole_b0()
 @pytest.mark.parametrize("device_params", [ring_device_params()], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
-def test_staging_tensor(mesh_device, expect_error):
-    """A caller-held staging (matmul_reduce_scatter_prefill_staging) serves repeated calls; one too small is refused."""
-    kwargs = dict(cluster_axis=1, scatter_dim=-1, topology=ttnn.Topology.Ring, num_links=2)
-    mesh_shape = tuple(mesh_device.shape)
-    a_shape, w_shape = (1, 1, 640, 2048), (2048, 7168)
-    a = random_stacked(mesh_shape, a_shape, seed=0)
-    w = quantize_like_device(random_stacked(mesh_shape, w_shape, seed=1, scale=w_shape[0] ** -0.5), ttnn.bfloat8_b)
-    ta = to_mesh(a, mesh_device, ttnn.bfloat16)
-    tw = to_mesh(w, mesh_device, ttnn.bfloat8_b)
-    expected = reference(a, w, 1, -1)
-    staging = ttnn.experimental.matmul_reduce_scatter_prefill_staging(ta, tw, **kwargs)
-    for _ in range(2):
-        out = ttnn.experimental.matmul_reduce_scatter_prefill(ta, tw, staging_tensor=staging, **kwargs)
-        ttnn.synchronize_device(mesh_device)
-        check(out, expected, mesh_device, ttnn.bfloat8_b)
-        ttnn.deallocate(out)
-    # chunked_n's plan needs a larger staging than this one
-    big_a = to_mesh(random_stacked(mesh_shape, (1, 1, 2048, 1024), seed=2), mesh_device, ttnn.bfloat16)
-    big_w = to_mesh(random_stacked(mesh_shape, (1024, 16384), seed=3), mesh_device, ttnn.bfloat16)
-    with expect_error(RuntimeError, "staging_tensor"):
-        ttnn.experimental.matmul_reduce_scatter_prefill(big_a, big_w, staging_tensor=staging, **kwargs)
-    ttnn.deallocate(staging)
-
-
-@skip_for_wormhole_b0()
-@pytest.mark.parametrize("device_params", [ring_device_params()], indirect=True)
-@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
 @pytest.mark.parametrize(
     "overrides, message",
     [
@@ -319,7 +420,7 @@ def test_staging_tensor(mesh_device, expect_error):
         (dict(num_links=3), "num_links"),
         (dict(weight_dtype=ttnn.float32), "weight_dtype"),
         (dict(w_shape=(1024, 7168)), "K mismatch"),
-        (dict(memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG), "sharded"),
+        (dict(memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG), "DRAM or L1 interleaved"),
         (dict(l1_headroom=1 << 24), "l1_headroom"),
     ],
     ids=[
@@ -344,6 +445,28 @@ def test_refusals(mesh_device, expect_error, overrides, message):
     kwargs.update(overrides)
     with expect_error(RuntimeError, message):
         ttnn.experimental.matmul_reduce_scatter_prefill(ta, tw, **kwargs)
+
+
+@skip_for_wormhole_b0()
+@pytest.mark.parametrize("device_params", [ring_device_params()], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "split, overrides, message",
+    [
+        (512, dict(split_memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG), "DRAM or L1 interleaved"),
+        (500, {}, "split_width"),
+        (1792, {}, "split_width"),
+    ],
+    ids=["sharded_split_output", "unaligned", "full_width"],
+)
+def test_split_refusals(mesh_device, expect_error, split, overrides, message):
+    """The split API refuses a second output it cannot address and a split that leaves an output empty or ragged."""
+    mesh_shape = tuple(mesh_device.shape)
+    ta = to_mesh(random_stacked(mesh_shape, (1, 1, 640, 2048), seed=0), mesh_device, ttnn.bfloat16)
+    tw = to_mesh(random_stacked(mesh_shape, (2048, 7168), seed=1), mesh_device, ttnn.bfloat8_b)
+    kwargs = dict(cluster_axis=1, scatter_dim=-1, topology=ttnn.Topology.Ring, num_links=2, **overrides)
+    with expect_error(RuntimeError, message):
+        ttnn.experimental.matmul_reduce_scatter_prefill_split(ta, tw, split, **kwargs)
 
 
 @skip_for_wormhole_b0()
@@ -535,6 +658,43 @@ def test_trace_new_inputs(mesh_device):
             check(traced, expected, mesh_device, weight_dtype)
     finally:
         ttnn.release_trace(mesh_device, trace_id)
+
+
+@skip_for_wormhole_b0()
+@pytest.mark.parametrize("device_params", [traced_device_params()], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+def test_trace_split_new_inputs(mesh_device):
+    """The split output in a trace (first output in DRAM, second in L1), fed new A and W before each replay."""
+    mesh_shape = tuple(mesh_device.shape)
+    weight_dtype = TRACE_SHAPES["kimi_k27_o_proj"][2]
+    split = 512
+    kwargs = dict(TRACE_KWARGS, memory_config=DRAM, split_memory_config=L1)
+    a, w, _ = host_operands(mesh_shape, "kimi_k27_o_proj", seed=0)
+    ta = to_mesh(a, mesh_device, ttnn.bfloat16)
+    tw = to_mesh(w, mesh_device, weight_dtype)
+    # The warm-up's DRAM output stays live, so the captured one lands at a new address the replay must write. Its L1
+    # output is freed, so the L1 budget (and with it the cached program) is the capture's; the captured L1 output may
+    # then take its address, so only the first output's address change is checked.
+    warm_lo, warm_hi = ttnn.experimental.matmul_reduce_scatter_prefill_split(ta, tw, split, **kwargs)
+    ttnn.deallocate(warm_hi)
+    entries = mesh_device.num_program_cache_entries()
+    trace_id, ((lo, hi),) = capture(
+        mesh_device, [lambda: ttnn.experimental.matmul_reduce_scatter_prefill_split(ta, tw, split, **kwargs)]
+    )
+    try:
+        assert mesh_device.num_program_cache_entries() == entries, "the capture must hit the warm-up's program"
+        assert lo.memory_config() == DRAM and hi.memory_config() == L1
+        assert lo.buffer_address() != warm_lo.buffer_address()
+        for seed in (20, 30):
+            a, w, expected = host_operands(mesh_shape, "kimi_k27_o_proj", seed=seed)
+            ttnn.copy_host_to_device_tensor(to_mesh(a, mesh_device, ttnn.bfloat16, on_device=False), ta)
+            ttnn.copy_host_to_device_tensor(to_mesh(w, mesh_device, weight_dtype, on_device=False), tw)
+            replay(mesh_device, trace_id, times=1)
+            check(lo, [[t[..., :split] for t in row] for row in expected], mesh_device, weight_dtype)
+            check(hi, [[t[..., split:] for t in row] for row in expected], mesh_device, weight_dtype)
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+        ttnn.deallocate(warm_lo)
 
 
 @skip_for_wormhole_b0()

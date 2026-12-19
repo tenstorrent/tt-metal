@@ -125,6 +125,7 @@ class SD35JointAttention(Module):
             q_chunk_size=ring_sdpa_chunk_size[0],
             k_chunk_size=ring_sdpa_chunk_size[1],
             exp_approx_mode=False,  # NOTE: False is more correct
+            min_blocked_pack_tiles=2,
         )
         self.sdpa_compute_kernel_config = ttnn.WormholeComputeKernelConfig(
             math_fidelity=ttnn.MathFidelity.HiFi2,
@@ -240,7 +241,7 @@ class SD35JointAttention(Module):
                 num_links=self.ccl_manager.num_links,
                 cluster_axis=self.parallel_config.sequence_parallel.mesh_axis,
                 mesh_device=self.mesh_device,
-                topology=self.ccl_manager.topology,
+                topology=self.ccl_manager.get_topology(self.parallel_config.sequence_parallel.mesh_axis),
                 subdevice_id=self.ccl_manager.ccl_sub_device_id,
                 ccl_core_grid_offset=(0, self.sdpa_worker_grid[1]),
             )

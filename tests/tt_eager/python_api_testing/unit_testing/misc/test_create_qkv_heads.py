@@ -6,7 +6,6 @@ import pytest
 from loguru import logger
 
 from models.common.utility_functions import tt2torch_tensor, comp_pcc
-from models.common.utility_functions import skip_for_blackhole
 import torch
 import ttnn
 
@@ -24,6 +23,9 @@ def run_create_qkv_heads_test(
     transpose_k,
     in_mem_config=None,
     out_mem_config=None,
+    core_x=0,
+    core_y=0,
+    orientation=ttnn.ShardOrientation.ROW_MAJOR,
 ):
     torch.manual_seed(1234)
 
@@ -47,8 +49,8 @@ def run_create_qkv_heads_test(
         ttnn.CoreRangeSet(
             {
                 ttnn.CoreRange(
-                    ttnn.CoreCoord(0, 0),
-                    ttnn.CoreCoord(cores_w - 1, cores_h - 1),
+                    ttnn.CoreCoord(core_x, core_y),
+                    ttnn.CoreCoord(core_x + cores_w - 1, core_y + cores_h - 1),
                 ),
             }
         ),
@@ -56,7 +58,7 @@ def run_create_qkv_heads_test(
             seq_len,
             QKV.shape[-1] // cores_w,
         ],
-        ttnn.ShardOrientation.ROW_MAJOR,
+        orientation,
     )
 
     in0_mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, in0_shard_spec)
@@ -121,7 +123,6 @@ def run_create_qkv_heads_test(
     assert passing_pcc_v
 
 
-@skip_for_blackhole("L1 and Circular buffers are crashing on BH, see #12349")
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 8192}], indirect=True)
 @pytest.mark.parametrize(
     "dtype",
@@ -175,6 +176,9 @@ def run_create_q_and_kv_heads_test(
     transpose_k,
     in_mem_config=None,
     out_mem_config=None,
+    core_x=0,
+    core_y=0,
+    orientation=ttnn.ShardOrientation.ROW_MAJOR,
 ):
     torch.manual_seed(1234)
 
@@ -196,36 +200,30 @@ def run_create_q_and_kv_heads_test(
     KV_interleaved = torch.concat([K, V], -1).flatten(-2, -1)
     Q_flattened = Q.flatten(-2, -1)
 
+    shard_grid = ttnn.CoreRangeSet(
+        {
+            ttnn.CoreRange(
+                ttnn.CoreCoord(core_x, core_y),
+                ttnn.CoreCoord(core_x + cores_w - 1, core_y + cores_h - 1),
+            ),
+        }
+    )
     kv_shard_spec = ttnn.ShardSpec(
-        ttnn.CoreRangeSet(
-            {
-                ttnn.CoreRange(
-                    ttnn.CoreCoord(0, 0),
-                    ttnn.CoreCoord(cores_w - 1, cores_h - 1),
-                ),
-            }
-        ),
+        shard_grid,
         [
             kv_seq_len,
             KV_interleaved.shape[-1] // cores_w,
         ],
-        ttnn.ShardOrientation.ROW_MAJOR,
+        orientation,
     )
 
     q_shard_spec = ttnn.ShardSpec(
-        ttnn.CoreRangeSet(
-            {
-                ttnn.CoreRange(
-                    ttnn.CoreCoord(0, 0),
-                    ttnn.CoreCoord(cores_w - 1, cores_h - 1),
-                ),
-            }
-        ),
+        shard_grid,
         [
             q_seq_len,
             Q_flattened.shape[-1] // cores_w,
         ],
-        ttnn.ShardOrientation.ROW_MAJOR,
+        orientation,
     )
 
     kv_mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, kv_shard_spec)
@@ -309,6 +307,7 @@ def run_create_q_and_kv_heads_test(
         (2, 1024, 96, 8, 8, 96, 2, 8),
         (2, 256, 96, 8, 8, 160, 2, 8),
         (2, 64, 96, 8, 8, 160, 2, 4),
+        (2, 64, 96, 8, 8, 160, 2, 8),
     ),
 )
 def test_nlp_create_q_and_kv_heads_separate_test(
@@ -326,4 +325,59 @@ def test_nlp_create_q_and_kv_heads_separate_test(
 ):
     run_create_q_and_kv_heads_test(
         batch, q_seq_len, kv_seq_len, num_q_heads, num_kv_heads, head_dim, dtype, cores_h, cores_w, device, transpose_k
+    )
+
+
+def _skip_unless_grid_fits(device, core_x, core_y, cores_w, cores_h):
+    grid = device.compute_with_storage_grid_size()
+    if core_x + cores_w > grid.x or core_y + cores_h > grid.y:
+        pytest.skip(f"Grid {grid.x}x{grid.y} cannot hold a {cores_w}x{cores_h} rectangle at ({core_x}, {core_y})")
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 8192}], indirect=True)
+@pytest.mark.parametrize("orientation", (ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR))
+@pytest.mark.parametrize("core_x, core_y", ((1, 0), (0, 1), (1, 1)))
+def test_create_qkv_heads_offset_grid(device, orientation, core_x, core_y):
+    """Block-sharded create_qkv_heads on a rectangle that does not start at (0, 0)."""
+    cores_h, cores_w = 2, 2
+    _skip_unless_grid_fits(device, core_x, core_y, cores_w, cores_h)
+    run_create_qkv_heads_test(
+        2,
+        64,
+        4,
+        4,
+        64,
+        ttnn.bfloat16,
+        cores_h,
+        cores_w,
+        device,
+        False,
+        core_x=core_x,
+        core_y=core_y,
+        orientation=orientation,
+    )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 8192}], indirect=True)
+@pytest.mark.parametrize("orientation", (ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR))
+@pytest.mark.parametrize("core_x, core_y", ((1, 0), (0, 1), (1, 1)))
+def test_create_qkv_heads_from_separate_tensors_offset_grid(device, orientation, core_x, core_y):
+    """Block-sharded create_qkv_heads_from_separate_tensors on an offset rectangle."""
+    cores_h, cores_w = 2, 2
+    _skip_unless_grid_fits(device, core_x, core_y, cores_w, cores_h)
+    run_create_q_and_kv_heads_test(
+        2,
+        64,
+        64,
+        4,
+        4,
+        64,
+        ttnn.bfloat16,
+        cores_h,
+        cores_w,
+        device,
+        False,
+        core_x=core_x,
+        core_y=core_y,
+        orientation=orientation,
     )

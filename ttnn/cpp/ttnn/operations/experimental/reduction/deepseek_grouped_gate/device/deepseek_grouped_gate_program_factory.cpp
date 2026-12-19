@@ -4,20 +4,22 @@
 #include "deepseek_grouped_gate_device_operation.hpp"
 
 #include <bit>
-#include <map>
 #include <string>
 #include <vector>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/utils/math.hpp>
+
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::operations::experimental::reduction {
 
-tt::tt_metal::ProgramDescriptor DeepseekGroupedGateDeviceOperation::ProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts DeepseekGroupedGateDeviceOperation::ProgramFactory::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value) {
@@ -38,7 +40,7 @@ tt::tt_metal::ProgramDescriptor DeepseekGroupedGateDeviceOperation::ProgramFacto
     TT_FATAL(device != nullptr, "Device must be non-null");
 
     auto grid = device->compute_with_storage_grid_size();
-    auto num_tiles = scores.buffer()->num_pages();
+    auto num_tiles = scores.mesh_buffer().num_pages();
     uint32_t tile_width = scores.tensor_spec().page_config().get_tile().get_width();
     uint32_t tile_height = scores.tensor_spec().page_config().get_tile().get_height();
     auto width_tiles = scores.padded_shape()[-1] / scores.tensor_spec().page_config().get_tile().get_width();
@@ -59,258 +61,267 @@ tt::tt_metal::ProgramDescriptor DeepseekGroupedGateDeviceOperation::ProgramFacto
 
     uint32_t remainder_tokens_per_tile = seq_len % tile_height == 0 ? tile_height : seq_len % tile_height;
 
-    // Input/output circular buffers
-    auto cb_in_scores = tt::CBIndex::c_0;
-    auto cb_in_bias = tt::CBIndex::c_1;
-    auto cb_out_weights = tt::CBIndex::c_2;
-    auto cb_out_indices = tt::CBIndex::c_3;
+    // Resource names; the comments give the legacy CB index.
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName IN_SCORES{"in_scores"};                                    // c_0
+    const DFBSpecName IN_BIAS{"in_bias"};                                        // c_1
+    const DFBSpecName OUT_WEIGHTS{"out_weights"};                                // c_2
+    const DFBSpecName OUT_INDICES{"out_indices"};                                // c_3
+    const DFBSpecName SIGMOID_SCORES{"sigmoid_scores"};                          // c_4
+    const DFBSpecName BIASED_SCORES{"biased_scores"};                            // c_5
+    const DFBSpecName SORTED_GROUP_SCORES{"sorted_group_scores"};                // c_6
+    const DFBSpecName SORTED_EXPERT_INDICES_TEMP{"sorted_expert_indices_temp"};  // c_7
+    const DFBSpecName EXPERT_INDEX_TEMPLATE{"expert_index_template"};            // c_8
+    const DFBSpecName GROUP_INDEX_TEMPLATE{"group_index_template"};              // c_9
+    const DFBSpecName GROUP_SUMMED_SCORES{"group_summed_scores"};                // c_10
+    const DFBSpecName TOP_EXPERTS_PER_GROUP{"top_experts_per_group"};            // c_11
+    const DFBSpecName SORTED_GROUP_ORDER{"sorted_group_order"};                  // c_12
+    const DFBSpecName WINNING_GROUP_SCORES{"winning_group_scores"};              // c_13
+    const DFBSpecName WINNING_GROUP_INDICES{"winning_group_indices"};            // c_14
+    const DFBSpecName REDUCE_INTERMEDIATE{"reduce_intermediate"};                // c_15
+    const DFBSpecName FINAL_INDICES_TRANSPOSED{"final_indices_transposed"};      // c_16
+    const DFBSpecName REDUCE_ONES_SCALAR{"reduce_ones_scalar"};                  // c_17
+    const DFBSpecName EPSILON_SCALAR{"epsilon_scalar"};                          // c_18
+    const DFBSpecName ROUTE_SCALE_SCALAR{"route_scale_scalar"};                  // c_19
+    const DFBSpecName NORMALIZED_SCORES{"normalized_scores"};                    // c_20
+    const DFBSpecName RECIPROCAL_SUMS{"reciprocal_sums"};                        // c_21
+    const DFBSpecName GATHERED_SIGMOID{"gathered_sigmoid"};                      // c_22
+    const TensorParamName SCORES{"scores"};
+    const TensorParamName BIAS{"bias"};
+    const TensorParamName WEIGHTS{"weights"};
+    const TensorParamName INDICES{"indices"};
 
     auto scores_data_format = tt::tt_metal::datatype_to_dataformat_converter(scores.dtype());
     auto bias_data_format = tt::tt_metal::datatype_to_dataformat_converter(bias.dtype());
     auto weights_data_format = tt::tt_metal::datatype_to_dataformat_converter(output_weights.dtype());
     auto indices_data_format = tt::tt_metal::datatype_to_dataformat_converter(output_indices.dtype());
 
-    const uint32_t scores_page_size = static_cast<uint32_t>(scores.buffer()->page_size());
-    const uint32_t bias_page_size = static_cast<uint32_t>(bias.buffer()->page_size());
-    const uint32_t weights_page_size = static_cast<uint32_t>(output_weights.buffer()->page_size());
-    const uint32_t indices_page_size = static_cast<uint32_t>(output_indices.buffer()->page_size());
+    const uint32_t scores_page_size = static_cast<uint32_t>(scores.mesh_buffer().page_size());
+    const uint32_t bias_page_size = static_cast<uint32_t>(bias.mesh_buffer().page_size());
+    const uint32_t weights_page_size = static_cast<uint32_t>(output_weights.mesh_buffer().page_size());
+    const uint32_t indices_page_size = static_cast<uint32_t>(output_indices.mesh_buffer().page_size());
 
     uint32_t n_activated_expert_tiles = tt::div_up(operation_attributes.n_activated_experts, 32);
 
-    ProgramDescriptor desc;
+    Group<DataflowBufferSpec> dataflow_buffers;
 
-    // Helper lambda to build a CBDescriptor with a single format descriptor.
-    auto add_cb = [&desc, &all_cores](
-                      uint32_t cb_id, uint32_t page_size, uint32_t cb_num_tiles, tt::DataFormat format) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = cb_num_tiles * page_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_id), .data_format = format, .page_size = page_size}}}});
+    // Helper lambda to build a DataflowBufferSpec of dfb_num_tiles entries of one page each.
+    auto add_dfb = [&dataflow_buffers](
+                       const DFBSpecName& name, uint32_t page_size, uint32_t dfb_num_tiles, tt::DataFormat format) {
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = name, .entry_size = page_size, .num_entries = dfb_num_tiles, .data_format_metadata = format});
     };
 
-    // Deadlock prevention for bias CB:
+    // Deadlock prevention for bias DFB:
     //   - Bias needs width_tiles capacity because:
     //       * The add_bias stage does not consume bias until ALL sigmoid tiles are ready.
     //       * The reader pushes scores and bias together.
-    //   - If the bias CB is too small, the reader can block, causing a deadlock.
-    add_cb(cb_in_scores, scores_page_size, 2 * width_tiles, scores_data_format);
-    add_cb(cb_in_bias, bias_page_size, 2 * width_tiles, bias_data_format);
-    add_cb(cb_out_weights, weights_page_size, 2 * n_activated_expert_tiles, weights_data_format);
-    add_cb(cb_out_indices, indices_page_size, 2 * n_activated_expert_tiles, indices_data_format);
+    //   - If the bias DFB is too small, the reader can block, causing a deadlock.
+    add_dfb(IN_SCORES, scores_page_size, 2 * width_tiles, scores_data_format);
+    add_dfb(IN_BIAS, bias_page_size, 2 * width_tiles, bias_data_format);
+    add_dfb(OUT_WEIGHTS, weights_page_size, 2 * n_activated_expert_tiles, weights_data_format);
+    add_dfb(OUT_INDICES, indices_page_size, 2 * n_activated_expert_tiles, indices_data_format);
 
-    // Sigmoid output and biased scores CBs
-    // Note: cb_sigmoid_scores needs width_tiles capacity since add_bias waits for all tiles at once
+    // Sigmoid output and biased scores DFBs
+    // Note: sigmoid_scores needs width_tiles capacity since add_bias waits for all tiles at once
     // and writer also needs all tiles. Don't double-buffer - it causes L1 memory pressure.
-    auto cb_sigmoid_scores = tt::CBIndex::c_4;
-    auto cb_biased_scores = tt::CBIndex::c_5;
-    add_cb(cb_sigmoid_scores, scores_page_size, width_tiles, scores_data_format);
-    add_cb(cb_biased_scores, scores_page_size, width_tiles, scores_data_format);
+    add_dfb(SIGMOID_SCORES, scores_page_size, width_tiles, scores_data_format);
+    add_dfb(BIASED_SCORES, scores_page_size, width_tiles, scores_data_format);
 
-    // Per-group sorting CBs
-    // cb_sorted_group_scores is consumed one tile at a time by writer's generate_summed_experts_tiles
-    // cb_sorted_expert_indices_temp is used transiently and popped immediately in process_and_sort_tiles
-    // cb_expert_index_template needs all width_tiles for generate_winning_group_tiles
-    auto cb_sorted_group_scores = tt::CBIndex::c_6;
-    auto cb_sorted_expert_indices_temp = tt::CBIndex::c_7;
-    auto cb_expert_index_template = tt::CBIndex::c_8;
-    add_cb(cb_sorted_group_scores, scores_page_size, 2, scores_data_format);
-    add_cb(cb_sorted_expert_indices_temp, scores_page_size, 2, tt::DataFormat::UInt16);
-    add_cb(cb_expert_index_template, scores_page_size, width_tiles, tt::DataFormat::UInt16);
+    // Per-group sorting DFBs
+    // sorted_group_scores is consumed one tile at a time by writer's generate_summed_experts_tiles
+    // sorted_expert_indices_temp is used transiently and popped immediately in process_and_sort_tiles
+    // expert_index_template needs all width_tiles for generate_winning_group_tiles
+    add_dfb(SORTED_GROUP_SCORES, scores_page_size, 2, scores_data_format);
+    add_dfb(SORTED_EXPERT_INDICES_TEMP, scores_page_size, 2, tt::DataFormat::UInt16);
+    add_dfb(EXPERT_INDEX_TEMPLATE, scores_page_size, width_tiles, tt::DataFormat::UInt16);
 
-    // Group selection CBs
+    // Group selection DFBs
     uint32_t num_group_tiles = tt::div_up(operation_attributes.n_groups, 32);
-    auto cb_group_index_template = tt::CBIndex::c_9;
-    auto cb_group_summed_scores = tt::CBIndex::c_10;
-    auto cb_top_experts_per_group = tt::CBIndex::c_11;
-    auto cb_sorted_group_order = tt::CBIndex::c_12;
-    add_cb(cb_group_index_template, scores_page_size, num_group_tiles, tt::DataFormat::UInt16);
-    add_cb(
-        cb_top_experts_per_group, scores_page_size, operation_attributes.summed_experts_per_group, scores_data_format);
-    add_cb(cb_group_summed_scores, scores_page_size, num_group_tiles, scores_data_format);
-    add_cb(cb_sorted_group_order, indices_page_size, num_group_tiles, tt::DataFormat::UInt16);
+    add_dfb(GROUP_INDEX_TEMPLATE, scores_page_size, num_group_tiles, tt::DataFormat::UInt16);
+    add_dfb(TOP_EXPERTS_PER_GROUP, scores_page_size, operation_attributes.summed_experts_per_group, scores_data_format);
+    add_dfb(GROUP_SUMMED_SCORES, scores_page_size, num_group_tiles, scores_data_format);
+    add_dfb(SORTED_GROUP_ORDER, indices_page_size, num_group_tiles, tt::DataFormat::UInt16);
 
-    // Winning group processing CBs
-    auto cb_winning_group_scores = tt::CBIndex::c_13;
-    auto cb_winning_group_indices = tt::CBIndex::c_14;
-    add_cb(cb_winning_group_scores, weights_page_size, operation_attributes.topk_groups, scores_data_format);
-    add_cb(cb_winning_group_indices, indices_page_size, operation_attributes.topk_groups, tt::DataFormat::UInt16);
+    // Winning group processing DFBs
+    add_dfb(WINNING_GROUP_SCORES, weights_page_size, operation_attributes.topk_groups, scores_data_format);
+    add_dfb(WINNING_GROUP_INDICES, indices_page_size, operation_attributes.topk_groups, tt::DataFormat::UInt16);
 
-    // Final topk intermediate CBs
-    auto cb_reduce_intermediate = tt::CBIndex::c_15;
-    auto cb_final_indices_transposed = tt::CBIndex::c_16;
-    add_cb(cb_reduce_intermediate, scores_page_size, 2 * n_activated_expert_tiles, scores_data_format);
-    add_cb(cb_final_indices_transposed, indices_page_size, 2 * n_activated_expert_tiles, tt::DataFormat::UInt16);
+    // Final topk intermediate DFBs
+    add_dfb(REDUCE_INTERMEDIATE, scores_page_size, 2 * n_activated_expert_tiles, scores_data_format);
+    add_dfb(FINAL_INDICES_TRANSPOSED, indices_page_size, 2 * n_activated_expert_tiles, tt::DataFormat::UInt16);
 
-    // Normalization scalar CBs
-    auto cb_reduce_ones_scalar = tt::CBIndex::c_17;
-    add_cb(cb_reduce_ones_scalar, scores_page_size, 1, scores_data_format);
+    // Normalization scalar DFBs
+    add_dfb(REDUCE_ONES_SCALAR, scores_page_size, 1, scores_data_format);
+    add_dfb(EPSILON_SCALAR, scores_page_size, 1, scores_data_format);
+    add_dfb(ROUTE_SCALE_SCALAR, scores_page_size, 1, scores_data_format);
 
-    auto cb_epsilon_scalar = tt::CBIndex::c_18;
-    add_cb(cb_epsilon_scalar, scores_page_size, 1, scores_data_format);
+    // Normalization intermediate DFBs
+    add_dfb(NORMALIZED_SCORES, scores_page_size, 2 * n_activated_expert_tiles, scores_data_format);
+    add_dfb(RECIPROCAL_SUMS, scores_page_size, 2 * n_activated_expert_tiles, scores_data_format);
 
-    auto cb_route_scale_scalar = tt::CBIndex::c_19;
-    add_cb(cb_route_scale_scalar, scores_page_size, 1, scores_data_format);
-
-    // Normalization intermediate CBs
-    auto cb_normalized_scores = tt::CBIndex::c_20;
-    add_cb(cb_normalized_scores, scores_page_size, 2 * n_activated_expert_tiles, scores_data_format);
-
-    auto cb_reciprocal_sums = tt::CBIndex::c_21;
-    add_cb(cb_reciprocal_sums, scores_page_size, 2 * n_activated_expert_tiles, scores_data_format);
-
-    // Gather CB for selected expert sigmoid scores
-    auto cb_gathered_sigmoid = tt::CBIndex::c_22;
-    add_cb(cb_gathered_sigmoid, scores_page_size, 2 * n_activated_expert_tiles, scores_data_format);
-
-    // Reader kernel compile time arguments
-    std::map<std::string, uint32_t> reader_named_compile_time_args = {
-        {"cb_in_scores", cb_in_scores},
-        {"cb_in_bias", cb_in_bias},
-        {"cb_route_scale_scalar", cb_route_scale_scalar},
-        {"width_tiles", width_tiles},
-        {"scores_page_size", scores_page_size},
-        {"bias_page_size", bias_page_size},
-    };
-
-    std::vector<uint32_t> reader_compile_time_args = {};
-    tt::tt_metal::TensorAccessorArgs(scores.buffer()).append_to(reader_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(bias.buffer()).append_to(reader_compile_time_args);
-
-    // Compute kernel compile time arguments
-    std::map<std::string, uint32_t> compute_named_compile_time_args = {
-        {"cb_in_scores", cb_in_scores},
-        {"cb_in_bias", cb_in_bias},
-        {"cb_sigmoid_scores", cb_sigmoid_scores},
-        {"cb_biased_scores", cb_biased_scores},
-        {"cb_out_weights", cb_out_weights},
-        {"cb_out_indices", cb_out_indices},
-        {"cb_group_index_template", cb_group_index_template},
-        {"cb_group_summed_scores", cb_group_summed_scores},
-        {"cb_top_experts_per_group", cb_top_experts_per_group},
-        {"cb_sorted_group_order", cb_sorted_group_order},
-        {"width_tiles", width_tiles},
-        {"scores_page_size", scores_page_size},
-        {"bias_page_size", bias_page_size},
-        {"weights_page_size", weights_page_size},
-        {"indices_page_size", indices_page_size},
-        {"cb_sorted_group_scores", cb_sorted_group_scores},
-        {"cb_sorted_expert_indices_temp", cb_sorted_expert_indices_temp},
-        {"cb_expert_index_template", cb_expert_index_template},
-        {"group_size", experts / operation_attributes.n_groups},
-        {"log_group_size", static_cast<uint32_t>(std::countr_zero(experts / operation_attributes.n_groups))},
-        {"summed_experts_per_group", operation_attributes.summed_experts_per_group},
-        {"topk_groups", operation_attributes.topk_groups},
-        {"n_groups", operation_attributes.n_groups},
-        {"log_topk_groups", static_cast<uint32_t>(std::countr_zero(operation_attributes.topk_groups))},
-        {"log_n_groups", static_cast<uint32_t>(std::countr_zero(operation_attributes.n_groups))},
-        {"cb_winning_group_scores", cb_winning_group_scores},
-        {"cb_winning_group_indices", cb_winning_group_indices},
-        {"num_group_tiles", num_group_tiles},
-        {"n_activated_experts", operation_attributes.n_activated_experts},
-        {"n_activated_expert_tiles", n_activated_expert_tiles},
-        {"log_n_activated_experts", static_cast<uint32_t>(std::countr_zero(operation_attributes.n_activated_experts))},
-        {"cb_reduce_intermediate", cb_reduce_intermediate},
-        {"cb_final_indices_transposed", cb_final_indices_transposed},
-        {"cb_reduce_ones_scalar", cb_reduce_ones_scalar},
-        {"cb_epsilon_scalar", cb_epsilon_scalar},
-        {"cb_route_scale_scalar", cb_route_scale_scalar},
-        {"cb_normalized_scores", cb_normalized_scores},
-        {"cb_reciprocal_sums", cb_reciprocal_sums},
-        {"cb_gathered_sigmoid", cb_gathered_sigmoid},
-    };
-
-    std::vector<uint32_t> compute_compile_time_args = {};
-
-    // Writer kernel compile time arguments
-    std::map<std::string, uint32_t> writer_named_compile_time_args = {
-        {"cb_out_weights", cb_out_weights},
-        {"cb_out_indices", cb_out_indices},
-        {"cb_expert_index_template", cb_expert_index_template},
-        {"cb_group_index_template", cb_group_index_template},
-        {"cb_top_experts_per_group", cb_top_experts_per_group},
-        {"cb_gathered_sigmoid", cb_gathered_sigmoid},
-        {"cb_sorted_group_scores", cb_sorted_group_scores},
-        {"weights_page_size", weights_page_size},
-        {"indices_page_size", indices_page_size},
-        {"experts", experts},
-        {"width_tiles", width_tiles},
-        {"tile_width", tile_width},
-        {"tile_height", tile_height},
-        {"tokens", tokens},
-        {"topk_groups", operation_attributes.topk_groups},
-        {"n_groups", operation_attributes.n_groups},
-        {"summed_experts_per_group", operation_attributes.summed_experts_per_group},
-        {"cb_winning_group_scores", cb_winning_group_scores},
-        {"cb_winning_group_indices", cb_winning_group_indices},
-        {"num_group_tiles", num_group_tiles},
-        {"cb_sorted_group_order", cb_sorted_group_order},
-        {"cb_in_scores", cb_in_scores},
-        {"cb_sigmoid_scores", cb_sigmoid_scores},
-        {"cb_biased_scores", cb_biased_scores},
-        {"cb_reduce_ones_scalar", cb_reduce_ones_scalar},
-        {"n_activated_experts", operation_attributes.n_activated_experts},
-        {"packed_epsilon",
-         static_cast<uint32_t>(std::bit_cast<uint16_t>(bfloat16(operation_attributes.epsilon))) << 16},
-        {"packed_route_scale",
-         static_cast<uint32_t>(std::bit_cast<uint16_t>(bfloat16(operation_attributes.route_scale))) << 16},
-        {"cb_epsilon_scalar", cb_epsilon_scalar},
-        {"cb_route_scale_scalar", cb_route_scale_scalar},
-        {"seq_len_tiles", tt::div_up(seq_len, tile_height)},
-        {"remainder_tokens_per_tile", remainder_tokens_per_tile},
-        {"n_activated_expert_tiles", n_activated_expert_tiles},
-    };
-
-    std::vector<uint32_t> writer_compile_time_args = {};
-    tt::tt_metal::TensorAccessorArgs(output_weights.buffer()).append_to(writer_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(output_indices.buffer()).append_to(writer_compile_time_args);
+    // Gather DFB for selected expert sigmoid scores
+    add_dfb(GATHERED_SIGMOID, scores_page_size, 2 * n_activated_expert_tiles, scores_data_format);
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Build kernels
     ////////////////////////////////////////////////////////////////////////////
 
-    // Reader kernel
-    KernelDescriptor reader_kernel_desc;
-    reader_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/reduction/deepseek_grouped_gate/device/kernels/dataflow/"
-        "reader_deepseek_grouped_gate.cpp";
-    reader_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel_desc.core_ranges = all_cores;
-    reader_kernel_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_kernel_desc.named_compile_time_args = KernelDescriptor::NamedCompileTimeArgs(
-        reader_named_compile_time_args.begin(), reader_named_compile_time_args.end());
-    reader_kernel_desc.config = ReaderConfigDescriptor{};
+    KernelSpec reader_kernel_spec{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/reduction/deepseek_grouped_gate/device/kernels/dataflow/"
+            "reader_deepseek_grouped_gate.cpp",
+        .dfb_bindings = {ProducerOf(IN_SCORES, "in_scores"), ProducerOf(IN_BIAS, "in_bias")},
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = SCORES, .accessor_name = "scores"},
+                TensorBinding{.tensor_parameter_name = BIAS, .accessor_name = "bias"},
+            },
+        .compile_time_args =
+            {
+                {"width_tiles", width_tiles},
+                {"scores_page_size", scores_page_size},
+                {"bias_page_size", bias_page_size},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"start_height_tile", "end_height_tile"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
 
-    // Writer kernel
-    KernelDescriptor writer_kernel_desc;
-    writer_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/reduction/deepseek_grouped_gate/device/kernels/dataflow/"
-        "writer_deepseek_grouped_gate.cpp";
-    writer_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel_desc.core_ranges = all_cores;
-    writer_kernel_desc.compile_time_args = std::move(writer_compile_time_args);
-    writer_kernel_desc.named_compile_time_args = KernelDescriptor::NamedCompileTimeArgs(
-        writer_named_compile_time_args.begin(), writer_named_compile_time_args.end());
-    writer_kernel_desc.config = WriterConfigDescriptor{};
+    // Writer-generated templates and scalars are bound writer to compute; compute-internal buffers are
+    // self-loops. sigmoid_scores and biased_scores are bound compute to writer: compute reads them in place
+    // (add_bias, process_and_sort_tiles) before the writer pops them (gather, generate_winning_group_tiles).
+    // The writer also reads expert_index_template in place.
+    KernelSpec writer_kernel_spec{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/reduction/deepseek_grouped_gate/device/kernels/dataflow/"
+            "writer_deepseek_grouped_gate.cpp",
+        .dfb_bindings =
+            {
+                ConsumerOf(OUT_WEIGHTS, "out_weights"),
+                ConsumerOf(OUT_INDICES, "out_indices"),
+                ProducerOf(EXPERT_INDEX_TEMPLATE, "expert_index_template"),
+                ProducerOf(GROUP_INDEX_TEMPLATE, "group_index_template"),
+                ProducerOf(TOP_EXPERTS_PER_GROUP, "top_experts_per_group"),
+                ConsumerOf(SORTED_GROUP_SCORES, "sorted_group_scores"),
+                ConsumerOf(SORTED_GROUP_ORDER, "sorted_group_order"),
+                ProducerOf(WINNING_GROUP_SCORES, "winning_group_scores"),
+                ProducerOf(WINNING_GROUP_INDICES, "winning_group_indices"),
+                ConsumerOf(SIGMOID_SCORES, "sigmoid_scores"),
+                ConsumerOf(BIASED_SCORES, "biased_scores"),
+                ProducerOf(REDUCE_ONES_SCALAR, "reduce_ones_scalar"),
+                ProducerOf(EPSILON_SCALAR, "epsilon_scalar"),
+                ProducerOf(ROUTE_SCALE_SCALAR, "route_scale_scalar"),
+                ProducerOf(GATHERED_SIGMOID, "gathered_sigmoid"),
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = WEIGHTS, .accessor_name = "weights"},
+                TensorBinding{.tensor_parameter_name = INDICES, .accessor_name = "indices"},
+            },
+        .compile_time_args =
+            {
+                {"weights_page_size", weights_page_size},
+                {"indices_page_size", indices_page_size},
+                {"experts", experts},
+                {"width_tiles", width_tiles},
+                {"tile_width", tile_width},
+                {"tile_height", tile_height},
+                {"tokens", tokens},
+                {"topk_groups", operation_attributes.topk_groups},
+                {"n_groups", operation_attributes.n_groups},
+                {"summed_experts_per_group", operation_attributes.summed_experts_per_group},
+                {"num_group_tiles", num_group_tiles},
+                {"n_activated_experts", operation_attributes.n_activated_experts},
+                {"packed_epsilon",
+                 static_cast<uint32_t>(std::bit_cast<uint16_t>(bfloat16(operation_attributes.epsilon))) << 16},
+                {"packed_route_scale",
+                 static_cast<uint32_t>(std::bit_cast<uint16_t>(bfloat16(operation_attributes.route_scale))) << 16},
+                {"seq_len_tiles", tt::div_up(seq_len, tile_height)},
+                {"remainder_tokens_per_tile", remainder_tokens_per_tile},
+                {"n_activated_expert_tiles", n_activated_expert_tiles},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"start_height_tile", "end_height_tile"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
 
     // Compute kernel
     bool fp32_dest_acc_en = false;  // Needed for topK to work with uint16_t indices
-    KernelDescriptor compute_kernel_desc;
-    compute_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/reduction/deepseek_grouped_gate/device/kernels/compute/"
-        "deepseek_grouped_gate.cpp";
-    compute_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_kernel_desc.core_ranges = all_cores;
-    compute_kernel_desc.compile_time_args = std::move(compute_compile_time_args);
-    compute_kernel_desc.named_compile_time_args = KernelDescriptor::NamedCompileTimeArgs(
-        compute_named_compile_time_args.begin(), compute_named_compile_time_args.end());
-    compute_kernel_desc.config = ComputeConfigDescriptor{.fp32_dest_acc_en = fp32_dest_acc_en};
+    KernelSpec compute_kernel_spec{
+        .unique_id = COMPUTE,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/reduction/deepseek_grouped_gate/device/kernels/compute/"
+            "deepseek_grouped_gate.cpp",
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                ConsumerOf(IN_SCORES, "in_scores"),
+                ConsumerOf(IN_BIAS, "in_bias"),
+                ProducerOf(SIGMOID_SCORES, "sigmoid_scores"),
+                ProducerOf(BIASED_SCORES, "biased_scores"),
+                ProducerOf(OUT_WEIGHTS, "out_weights"),
+                ProducerOf(OUT_INDICES, "out_indices"),
+                ProducerOf(SORTED_GROUP_SCORES, "sorted_group_scores"),
+                ProducerOf(SORTED_EXPERT_INDICES_TEMP, "sorted_expert_indices_temp"),
+                ConsumerOf(SORTED_EXPERT_INDICES_TEMP, "sorted_expert_indices_temp"),
+                ConsumerOf(EXPERT_INDEX_TEMPLATE, "expert_index_template"),
+                ConsumerOf(GROUP_INDEX_TEMPLATE, "group_index_template"),
+                ProducerOf(GROUP_SUMMED_SCORES, "group_summed_scores"),
+                ConsumerOf(GROUP_SUMMED_SCORES, "group_summed_scores"),
+                ConsumerOf(TOP_EXPERTS_PER_GROUP, "top_experts_per_group"),
+                ProducerOf(SORTED_GROUP_ORDER, "sorted_group_order"),
+                ConsumerOf(WINNING_GROUP_SCORES, "winning_group_scores"),
+                ConsumerOf(WINNING_GROUP_INDICES, "winning_group_indices"),
+                ProducerOf(REDUCE_INTERMEDIATE, "reduce_intermediate"),
+                ConsumerOf(REDUCE_INTERMEDIATE, "reduce_intermediate"),
+                ProducerOf(FINAL_INDICES_TRANSPOSED, "final_indices_transposed"),
+                ConsumerOf(FINAL_INDICES_TRANSPOSED, "final_indices_transposed"),
+                ConsumerOf(REDUCE_ONES_SCALAR, "reduce_ones_scalar"),
+                ConsumerOf(EPSILON_SCALAR, "epsilon_scalar"),
+                ConsumerOf(ROUTE_SCALE_SCALAR, "route_scale_scalar"),
+                ProducerOf(NORMALIZED_SCORES, "normalized_scores"),
+                ConsumerOf(NORMALIZED_SCORES, "normalized_scores"),
+                ProducerOf(RECIPROCAL_SUMS, "reciprocal_sums"),
+                ConsumerOf(RECIPROCAL_SUMS, "reciprocal_sums"),
+                ConsumerOf(GATHERED_SIGMOID, "gathered_sigmoid"),
+            },
+        .compile_time_args =
+            {
+                {"width_tiles", width_tiles},
+                {"scores_page_size", scores_page_size},
+                {"bias_page_size", bias_page_size},
+                {"weights_page_size", weights_page_size},
+                {"indices_page_size", indices_page_size},
+                {"group_size", experts / operation_attributes.n_groups},
+                {"log_group_size", static_cast<uint32_t>(std::countr_zero(experts / operation_attributes.n_groups))},
+                {"summed_experts_per_group", operation_attributes.summed_experts_per_group},
+                {"topk_groups", operation_attributes.topk_groups},
+                {"n_groups", operation_attributes.n_groups},
+                {"log_topk_groups", static_cast<uint32_t>(std::countr_zero(operation_attributes.topk_groups))},
+                {"log_n_groups", static_cast<uint32_t>(std::countr_zero(operation_attributes.n_groups))},
+                {"num_group_tiles", num_group_tiles},
+                {"n_activated_experts", operation_attributes.n_activated_experts},
+                {"n_activated_expert_tiles", n_activated_expert_tiles},
+                {"log_n_activated_experts",
+                 static_cast<uint32_t>(std::countr_zero(operation_attributes.n_activated_experts))},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"start_height_tile", "end_height_tile"}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = MathFidelity::HiFi4,
+                .sfpu_precision_mode = Precision::Precise,
+                .enable_32_bit_dest = fp32_dest_acc_en,
+            },
+    };
 
     // Build runtime args per core
     auto cores = corerange_to_cores(all_cores, std::nullopt);
-    reader_kernel_desc.runtime_args.reserve(cores.size());
-    writer_kernel_desc.runtime_args.reserve(cores.size());
-    compute_kernel_desc.runtime_args.reserve(cores.size());
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
 
     uint32_t start_height_tile = 0;
     uint32_t end_height_tile = 0;
@@ -327,18 +338,39 @@ tt::tt_metal::ProgramDescriptor DeepseekGroupedGateDeviceOperation::ProgramFacto
         start_height_tile = end_height_tile;
         end_height_tile = start_height_tile + workload_per_core;
 
-        reader_kernel_desc.emplace_runtime_args(
-            core, {scores.buffer(), bias.buffer(), start_height_tile, end_height_tile});
-        compute_kernel_desc.emplace_runtime_args(core, {start_height_tile, end_height_tile});
-        writer_kernel_desc.emplace_runtime_args(
-            core, {output_weights.buffer(), output_indices.buffer(), start_height_tile, end_height_tile});
+        for (auto* run_args : {&reader_run_args, &compute_run_args, &writer_run_args}) {
+            AddRuntimeArgsForNode(
+                run_args->runtime_arg_values,
+                core,
+                {{"start_height_tile", start_height_tile}, {"end_height_tile", end_height_tile}});
+        }
     }
 
-    desc.kernels.push_back(std::move(reader_kernel_desc));
-    desc.kernels.push_back(std::move(writer_kernel_desc));
-    desc.kernels.push_back(std::move(compute_kernel_desc));
+    ProgramSpec spec{
+        .name = "deepseek_grouped_gate",
+        .kernels = {std::move(reader_kernel_spec), std::move(writer_kernel_spec), std::move(compute_kernel_spec)},
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = SCORES, .spec = scores.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = BIAS, .spec = bias.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = WEIGHTS, .spec = output_weights.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = INDICES, .spec = output_indices.mesh_tensor().tensor_spec()},
+            },
+        .work_units = {WorkUnitSpec{
+            .name = "deepseek_grouped_gate", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}},
+    };
 
-    return desc;
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
+    run_args.tensor_args = {
+        {SCORES, scores.mesh_tensor()},
+        {BIAS, bias.mesh_tensor()},
+        {WEIGHTS, output_weights.mesh_tensor()},
+        {INDICES, output_indices.mesh_tensor()},
+    };
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::operations::experimental::reduction

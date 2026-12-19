@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "ckernel_addrmod.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
@@ -18,6 +21,12 @@ namespace sfpu {
 struct SquareMath {
     using value_type = sfpi::vFloat;
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) { return x * x; }
+};
+
+/** @brief Math of op::Square on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Square, LAYOUT> {
+    using type = SquareMath;
 };
 
 /**
@@ -39,24 +48,32 @@ inline void init_square() {
 /**
  * @brief Square a Dest span in place.
  *
+ * @tparam ITERATIONS: number of SFPI rows to process.
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
  * @note Call @ref init_square before this.
  */
-template <int ITERATIONS = SFPU_ITERATIONS>
+template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_square() {
-    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
-    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat, ADDR_MOD_6>>;
+    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<SquareMath, 1 /*ITERATIONS*/>(Input{}, Output{});
+        calculate_operands<SquareMath, 1 /*ITERATIONS*/>(Output{}, Input{});
     }
 }
 
-/** @brief SrcS square op type; Sfpi only. */
-template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using SquareSrcs = SrcsUnary<SquareMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+/** @brief Dest square op type: ADDR_MOD_6 store, see @ref calculate_square. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<SquareMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<SquareMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
 
-// dispatch_sfpu_srcs_op relies on naming a float op for I32 without instantiating it; keep that true.
-static_assert(!srcs_op_supports<SquareSrcs, sfpi::DataLayout::I32>, "float SrcS ops must stay nameable for I32");
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { init_square(); }
+    static void calculate() { calculate_square<ITERATIONS, LAYOUT>(); }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

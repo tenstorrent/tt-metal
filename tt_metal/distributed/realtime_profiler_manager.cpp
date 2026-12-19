@@ -29,17 +29,17 @@
 #include <fmt/core.h>
 #include <tt-logger/tt-logger.hpp>
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_device_view.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device_view.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <internal/mesh_device.hpp>
-#include <tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/xy_pair.hpp>
 
@@ -181,6 +181,19 @@ RealtimeProfilerEligibility evaluate_realtime_profiler_eligibility(IDevice* devi
             "addressing for the D2H socket, which requires IOMMU to be enabled on the host. "
             "IOMMU is currently disabled and no hugepage fallback is available. Enable IOMMU "
             "(or run on a system that has it) to re-enable RT profiler.",
+            device_id);
+        return {};
+    }
+
+    // Where the D2H socket falls back to the hugepage path, that path relies on x86
+    // cache-line flush instructions (see d2h_socket.cpp). Decide here rather than letting
+    // D2HSocket TT_FATAL (and log "critical") on every device open on non-x86 hosts.
+    if (cluster.needs_d2h_hugepage_fallback() && !D2HSocket::hugepage_fallback_supported_on_host()) {
+        log_debug(
+            tt::LogMetal,
+            "Real-time profiler disabled on device {}: the D2H socket hugepage fallback is only "
+            "implemented for x86 hosts and IOMMU is disabled. Enable IOMMU to re-enable RT "
+            "profiler on this host.",
             device_id);
         return {};
     }

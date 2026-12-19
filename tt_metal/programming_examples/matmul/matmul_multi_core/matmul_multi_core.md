@@ -24,10 +24,10 @@ We first must get information on the layout of the entire chip. This means the g
 ``` cpp
 constexpr int device_id = 0;
 auto mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
-distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
 distributed::MeshWorkload workload;
 distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-Program program = CreateProgram();
+Program program = CreateProgram(*mesh_device);
 
 auto compute_with_storage_grid_size = mesh_device->compute_with_storage_grid_size();
 uint32_t num_cores_x = compute_with_storage_grid_size.x;
@@ -48,7 +48,8 @@ We use a helper function that the Metal team developed to do this. Given the num
 -   B as `uint32_t`, if applicable
 
 ``` cpp
-auto [num_cores, all_cores, core_group_1, core_group_2, num_output_tiles_per_core_group_1, num_output_tiles_per_core_group_2] = split_work_to_cores(compute_with_storage_grid_size, num_output_tiles_total);
+auto [num_cores, all_cores, core_group_1, core_group_2, work_per_core1, work_per_core2] =
+    split_work_to_cores(compute_with_storage_grid_size, num_output_tiles_total);
 ```
 
 The reason why we may have two separate sets of cores and tile counts is because depending on the grid size, it may not be possible to evenly distribute tiles over the full set of cores. We may need another separate set of cores to perform the `spill-over` number of computations.
@@ -75,86 +76,55 @@ auto writer_id = tt_metal::CreateKernel(
     tt_metal::DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = writer_compile_time_args});
 ```
 
-## Compute kernel args
+## Compute kernel
 
-We need to account for the fact that we may two separate groups of cores that require different arguments for tile count.
+A single compute kernel, `mm.cpp`, is created on all cores with no compile-time arguments. The number of output tiles each core produces differs between the two core groups, so it is passed as a runtime argument instead (see below).
 
 ``` cpp
-vector<uint32_t> compute_args_group_1 = {
-    1, // B
-    1, // Mt
-    Kt, // Kt
-    num_output_tiles_per_core_group_1 // Nt
-}; // bmm compute kernel the B, Mt, Nt are just 3 for loops that technically act as 1 large loop, so only set Nt for simplicity
-
-auto matmul_multi_core_kernel_group_1_id = tt_metal::CreateKernel(
+auto compute_kernel_id = tt_metal::CreateKernel(
     program,
-    "tt_metal/programming_examples/matmul_common/kernels/compute/bmm.cpp",
-    core_group_1,
-    tt_metal::ComputeConfig{.math_fidelity = math_fidelity, .compile_args = compute_args_group_1}
-);
-
-if (!core_group_2.ranges().empty()) {
-    vector<uint32_t> compute_args_group_2 = {
-        1, // B
-        1, // Mt
-        Kt, // Kt
-        num_output_tiles_per_core_group_2 // Nt
-    }; // bmm compute kernel the B, Mt, Nt are just 3 for loops that technically act as 1 large loop, so only set Nt for simplicity
-
-    auto matmul_multi_core_kernel_group_2_id = tt_metal::CreateKernel(
-        program,
-        "tt_metal/programming_examples/matmul_common/kernels/compute/bmm.cpp",
-        core_group_2,
-        tt_metal::ComputeConfig{.math_fidelity = math_fidelity, .compile_args = compute_args_group_2}
-    );
-}
+    "tt_metal/programming_examples/matmul/matmul_multi_core/kernels/compute/mm.cpp",
+    all_cores,
+    tt_metal::ComputeConfig{.math_fidelity = math_fidelity, .compile_args = {}});
 ```
 
-## Reader/writer kernel runtime args
+## Kernel runtime args
 
 Here, we introduce the concept of looping over all cores to apply an API.
 
-In this case, we must set runtime args for reader/writer kernels. Note that we also must take care to account for the split groups of cores and to use the appropriate tile count when assigning args.
+In this case, we must set runtime args for the reader, writer and compute kernels. We iterate over both core groups, give every core in a group that group's tile count, and advance a running offset so each core works on its own range of output tiles.
 
 ``` cpp
-for (uint32_t i = 0, num_tiles_written = 0; i < num_cores; i++){
+uint32_t work_offset = 0;
+auto work_groups = {std::make_pair(core_group_1, work_per_core1), std::make_pair(core_group_2, work_per_core2)};
 
-    CoreCoord core = {i / num_cores_y, i % num_cores_y};
+for (const auto& [ranges, work_per_core] : work_groups) {
+    for (const auto& range : ranges.ranges()) {
+        for (const auto& core : range) {
+            tt_metal::SetRuntimeArgs(
+                program,
+                reader_id,
+                core,
+                {src0_dram_buffer->address(),
+                 src1_dram_buffer->address(),
+                 Mt,
+                 Kt,
+                 Nt,
+                 work_offset,
+                 work_per_core});
 
-    uint32_t num_output_tiles_per_core;
-    if (core_group_1.contains(core)) {
-        num_output_tiles_per_core = num_output_tiles_per_core_group_1;
-    } else if (core_group_2.contains(core)) {
-        num_output_tiles_per_core = num_output_tiles_per_core_group_2;
-    } else {
-        TT_ASSERT(false, "Core not in specified core ranges");
+            tt_metal::SetRuntimeArgs(
+                program, writer_id, core, {dst_dram_buffer->address(), work_per_core, work_offset});
+
+            tt_metal::SetRuntimeArgs(
+                program,
+                compute_kernel_id,
+                core,
+                {work_per_core,
+                 Kt});
+            work_offset += work_per_core;
+        }
     }
-
-    tt_metal::SetRuntimeArgs(
-        program, reader_id, core,
-        {src0_addr,
-        src1_addr,
-        Mt,
-        Kt,
-        Nt,
-        MtKt,
-        KtNt,
-        B,
-        uint32_t(bcast_batch),
-        num_tiles_written,
-        num_output_tiles_per_core,
-        MtNt }
-    );
-    tt_metal::SetRuntimeArgs(
-        program,
-        writer_id,
-        core,
-        {dst_addr,
-        num_output_tiles_per_core,
-        num_tiles_written }
-    );
-    num_tiles_written += num_output_tiles_per_core;
 }
 ```
 

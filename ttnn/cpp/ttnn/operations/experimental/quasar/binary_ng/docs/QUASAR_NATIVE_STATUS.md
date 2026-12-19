@@ -12,10 +12,687 @@
 *Slide-style status deck. Each `---` is a slide. Keep slides to one screen.*
 ***Chronological: newest week first.***
 
-Two platforms, and the distinction runs through everything below.** *craq-sim* is a fast functional
-simulator (~15 s/run, deterministic) with no transfer latency and no contention — it is where all development
-happens. The *hardware emulator* is the closest thing to real behaviour we can get; it is available but far
-less accessible, so it is spent deliberately and rarely. **Never mix numbers from the two.**
+**Two platforms, and the distinction runs through everything below.** *ttsim*, the release that
+`tt_metal/ttsim-version` pins, is a fast functional simulator (deterministic) with no transfer latency and no
+contention. All development has run on it since 2026-11-10. Its cycles count simulator steps, not time. Results
+before 2026-11-10 ran on *craq-sim*, a fork of ttsim with the same limits, unless they name ttsim. The owner
+retired craq-sim on 2026-11-13. The *hardware emulator* is the closest thing to real behaviour we can get; it is
+available but far less accessible, so it is spent deliberately and rarely. **Never mix numbers from the simulator
+and the emulator.**
+
+# ► Week of 2026-12-14 — one bfloat16 and one MX operand take an activation
+
+## 1. TL;DR
+
+- **A bfloat16 + MX pair takes an activation** (tt-metal#69692). The native gate admitted one bfloat16 and one MX
+  operand only without an activation, so the VAD and OFT ResNet residual adds (a fused RELU) could not run with an MX
+  operand. It now admits an activation on a, on b or on the result. MX with a subtile broadcast and an activation
+  stays refused, and the output rule does not change: a's format, bfloat16 from an MX input, or MX from a bfloat16 a.
+- **One condition changes, and no kernel.** The old refusal and the new one differ only for the pair with an
+  activation, no subtile broadcast and an admitted output, so no other op changes its route. The unpacker expands
+  each operand to Float16_b; an activation on an operand runs into a ring of its own (Float16_b for the MX operand);
+  a RELU on the result alone is the packer's, which clamps before it picks each MX block's scale.
+- **89 new exact cases** in `test_binary_ng_mx.py`: add (FPU kernel) and multiply (SFPU kernel), the MX operand as a
+  or as b, a RELU or a SQUARE on the result, on a or on b, and a RELU on both operands with a SQUARE on the result,
+  into bfloat16 or MX (56); the three MX tile sizes at five placements with a RELU on the result or on the MX operand
+  (30); an outer-dim broadcast (2); and the issue's repro, a bfloat16 a and an mxfp8_e5m2 b with a RELU (1).
+- **Green on ttsim v1.18.0:** the 89 new cases passed (all 89 were refused before the change). The MX module gave
+  236 passed, 2 skipped and 1 known expected failure; the codec's host test gave 40 passed and its 13 known expected
+  failures. Three planted defects were each caught on every case they were predicted to fail: the packer's RELU off
+  (25 cases), an operand's activation skipped (56), the SFPU activation on the result skipped (16).
+- **The packer's RELU is the one that Quasar conv uses.** Its July defect, one 16x16 face per tile left unclamped in
+  conv, was a software bug: `pack_init` reset the RELU config (tt-metal#50711), fixed by #50849. A binary_ng program
+  with a RELU on the result sets the RELU once, after start-up, and never initializes the packer again, and every
+  RELU case compares all four faces of each tile exactly.
+- **Generality to-dos** (`QUASAR_PARITY_GAPS.md` §5): the gate admits any activation beside the pair, but only RELU
+  and SQUARE ran; a bfloat16 x MX multiply without an activation has no test; no test asserts the refusals that stay.
+- **The public MX docstrings are corrected.** The six `ttnn.experimental.quasar` binary ops with MX text said that
+  activations are not supported with MX. They now say that a subtile broadcast or an activation is supported, but not
+  both in one call, and that a scalar is not supported beside an MX tensor.
+
+---
+
+# ► Week of 2026-12-07 — row-major runs through the front end, and a float32/bfloat16 pair runs native
+
+## 1. TL;DR
+
+- **Row-major operands run through the front end** (tt-metal#68456). A `ttnn.experimental.quasar` binary op
+  tilizes each row-major operand with the Quasar `to_layout`, runs the TILE op, and untilizes the result when both
+  operands are row-major (a Python scalar counts as row-major). The result has the logical shape, with no tile
+  padding. This costs 4 programs for tensor-tensor and 3 for tensor-scalar. The device op still takes TILE operands
+  only. A preallocated output beside row-major inputs stays refused, as in production. Native row-major kernels are
+  a follow-up, behind a go/no-go threshold on ttsim-perf cycles.
+- **One float32 and one bfloat16 operand, either way round, run native** for add, subtract, multiply, divide,
+  maximum and minimum, also in fast and approximate mode. They take the SFPU kernel in a 32-bit DST, so the result
+  is the float32 op on the device operands, rounded to nearest even into a bfloat16 output. The output dtype follows
+  a, as in production (dchen, 2026-12-08). The output is float32 or bfloat16.
+- **The pair runs on the generic SFPU kernel, with no pair code.** Each operand takes the route its width allows
+  (tt-metal#63990): the float32 operand unpacks to Dest, and the bfloat16 operand goes through SrcA and the
+  datacopy. Two generic fixes let one kernel mix the two routes. In the Quasar LLK API, an unpack-A init without
+  broadcast on the SrcA route in a 32-bit Dest (`copy_init`, `pack_untilize_init` and the 16-bit `transpose_init`),
+  in a kernel that unpacks to Dest, now sets unpacker 1 to that operand's format: each SrcA-route MOP retags SrcB
+  through unpacker 1, and after a float32 start-up unpacker 1 held Float32. A kernel that does not unpack to Dest
+  keeps its code. In the binary_ng kernel helper, `expand_dfb` now puts SrcA back in the
+  physical-LHS format after it expands a held operand. Every other binary_ng program keeps its define set and its
+  sync mode.
+- **One known defect:** x / (bfloat16 -0.0) on the pair gives the result of x / +0.0: the inf of the wrong sign,
+  and inf for NaN. The 32-bit-Dest datacopy is an ELWADD with a cleared SrcB, and it turns the -0.0 into +0.0 before
+  the SFPU sees it. A strict expected failure asserts the 119 differing elements of its tile (the 5 pairs with a
+  -0.0 divisor). The LLK fix is tracked in tt-metal#69237 (open).
+- **The gate refuses what is not validated on the pair:** a subtile broadcast of the bfloat16 operand (it would need
+  `unary_bcast` in a kernel that unpacks to Dest), an op beyond the six, a user activation, and an output other than
+  float32 or bfloat16. A float32 broadcast operand is admitted: the reader fills it.
+- **maximum and minimum keep the requested output dtype.** The Quasar tensor-tensor `maximum` and `minimum` now
+  pass `dtype` to the op, as production does. Before, they dropped it and returned a's dtype. So a `dtype` that
+  the gate does not admit is now refused, for example `maximum(bf16, bf16, dtype=float32)`. The tensor-scalar
+  forms still drop it (`QUASAR_PARITY_GAPS.md` §7).
+
+## 2. Verification
+
+Every run used ttsim v1.17.1, the release that `tt_metal/ttsim-version` pins. The labels are runs of the stage's
+untracked evidence packet.
+
+- **Red, then green**, on the 41 new or changed test ids. Before the change, all 41 failed with "is not supported
+  for a" (`red2`). After the change, 40 pass and the -0.0 divide case is the strict expected failure (`green4`).
+- **The prediction of the -0.0 divide case was corrected once.** The first green run found 119 differing elements
+  where the frozen prediction said 23 (NaN / -0.0 alone). An earlier probe had compared with
+  `abs(g - e) <= abs(e) * 2**-21`, which is true for inf against -inf, so it had hidden the sign of the inf. The
+  amendment rests on three control runs (the old prediction fails on the correct output, the new one passes, and
+  the new one fails on a changed set) and on a second source: the tt-llk SFPU test models the 32-bit-Dest datacopy
+  as an add of zero (`datacopy_adds_zero`).
+- **Planted defects**: 14 plants, one or more per check, and each was caught. Each revert passed its tests again.
+  The table below names them.
+- **The whole module**: 503 passed, 1 skipped and 4 expected failures (the 3 of the base and the -0.0 divide
+  case). Against the base (474 passed, 1 skipped, 3 expected failures), only the 30 new ids differ.
+- **The six suite files, one process each**: no_bcast 114 passed and 2 expected failures, bcast 134, scalar 27,
+  resnet_add 10, descriptor_cache_hit 4, activation_formats 112 passed and 10 skipped. The MX suite: 147 passed, 2
+  skipped, 1 expected failure. binary_composite: 19.
+- **Other callers of the changed shared code** (a 16-bit `copy_init` on a 32-bit Dest): Quasar softmax 70, max_pool2d
+  with indices 8 and the OFT case 2, the qwen3 typecast 2. The VAD files: test_add 13 passed (7 bfloat8_b cases
+  deselected: Quasar has no bfloat8_b), test_multiply 7, test_linear 16, test_to_layout 24.
+- **LLK gtests**: the new gtest `TensixCopy16BitOn32BitDestAfterFloat32Startup` aborts on the base (ttsim
+  `check_unpack_formats: in_fmt=5 out_fmt=0`: a bfloat16 input against the Float32 output format left in unpacker 1)
+  and passes with fix 1. `*ReconfigSrcA` with LLK asserts on: 2 passed. The union of the Quasar LLK gtest entries of
+  `quasar_regression_tests.yaml`: 862 tests, 735 passed and 127 skipped, as on the base. In one process,
+  `QuasarComputePackUntilizeDstInt32` aborts after `QuasarComputeUnpackTilizeA_B` (ttsim
+  `UNPACK_STRIDE_NO_WRITE=1`), on the base code too, and passes alone; the runner runs it alone.
+- **Compare with the base**: no existing test changes its outcome, except the cases that the change fixes
+  (FAILED or XFAIL before, PASSED now: `test_add` B8, B9 and `test_add_fp32_row_major`,
+  `test_multiply_scalar_fp32_row_major`, `test_linear` L16 and L17).
+- **clang-tidy, clang-format, black**: clean on the changed files.
+- **Second commit: tests for the final parity review**, with no product code change. 10 new cases. `maximum` and
+  `minimum` of a bfloat16 pair with `dtype=float32` raise the gate's "not supported" error (2 ids of
+  `test_native_mixed_dtype_refused`, now 9). A one-element float32 operand (VALUE mode) beside a full bfloat16 one,
+  on a and on b, into a float32 and a bfloat16 output, and on b in L1, matches the oracle exactly (6 cases of
+  `_MIXED_DTYPE_BCAST`, now 13 in each of its 4 config ids). `maximum` and `minimum` of a float32 pair into bfloat16
+  give the float32 result rounded to nearest even (2 ids of `test_native_output_formats_match_the_model`, now 76).
+  6 planted defects, each caught; each revert passed. Runs: refused 9 passed, VALUE broadcast 4 passed, output
+  formats 76 passed, no_bcast 114 passed and 2 expected failures; black clean.
+- **Third commit: the fixes for the Copilot review of PR #69236.** Three fixes. (1) On the tail ring of the generic
+  SFPU kernel, each copy has its own Dest loan, as on the main path: on the pair, one copy unpacks to Dest and the
+  other is MATH's datacopy from SrcA. ttsim does not model two writers under one loan, so no test can fail on the old
+  code; this stays an open risk until the tail-ring cases run on the emulator or on silicon. (2) The front end refuses
+  an MX or block-float output dtype when both operands are row-major (a scalar b counts as row-major): "a row-major
+  output cannot have the dtype ...". Before, an MX dtype ran and the untilize returned bfloat16, and the gate refused
+  a block-float dtype ("is not supported"). (3) The front end forwards `sub_core_grids` to its tilize and untilize, as
+  production does (not for a sharded tensor). So a tall, tile-aligned row-major result on a grid is refused by the
+  untilize ("sub_core_grids untilize only supports tensors with a single tile-row height"), as in production; a shape
+  that is not tile-aligned takes the grid at any height. 12 new ids, all red before the fixes and green after them:
+  `test_row_major_with_a_tile_only_dtype_is_refused` (10 ids: mxint8, mxfp8_e4m3, mxfp4, bfloat8_b, bfloat4_b, with b
+  a tensor or a scalar; for MX, one TILE operand still gives a TILE result in that dtype),
+  `test_row_major_tall_result_on_a_sub_core_grid_is_refused` (1) and `test_native_row_major_runs_on_the_sub_core_grid`
+  (1: the device profiler shows kernel zones on exactly 16 clusters, the size of the grid, and the result is exact). 5
+  planted defects, each caught, each revert passed: no guard (10 of 10 fail), a guard that skips a scalar b (5 of 5),
+  a guard on either row-major operand (6 of 6), the input conversions off the grid (1 of 1, "the profiler shows 32"),
+  the result conversion off the grid (2 of 2). Runs: the module 508 passed, 1 skipped and 4 expected failures;
+  no_bcast 125 passed and 2 expected failures; bcast 134, scalar 27, resnet_add 10, descriptor_cache_hit 4,
+  activation_formats 112 passed and 10 skipped, MX 147 passed, 2 skipped and 1 expected failure, binary_composite 19;
+  VAD test_add 13 (7 deselected), test_multiply 7, test_linear 16; black, clang-format and clang-tidy clean.
+- **Fourth commit: the LLK review of PR #69236.** Fix 1 is now gated on `DST_ACCUM_MODE && UnpackToDestEn`, the
+  kernel-wide flag, not on the call site's `unpack_to_dest`. So the 16-bit `transpose_init` also sets unpacker 1: it
+  passes `unpack_to_dest=false` (UNP_DEST cannot transpose), and its MOP still retags SrcB through unpacker 1.
+  `copy_init` and `pack_untilize_init` keep the gate they had. A caller audit found one changed call site and no kernel
+  that relies on unpacker 1's old state. The new LLK gtest `TensixTranspose16BitOn32BitDestAfterFloat32ToDest` (a
+  float32 copy to Dest, then `transpose_init` and `transpose_tile` of a bfloat16 operand, with a bit-exact golden)
+  aborts on the third commit (ttsim `check_unpack_formats: in_fmt=5 out_fmt=0`) and passes with the fix. 3 planted
+  defects, each caught, each revert passed: the narrow gate back (1 of 1 fails), no reconfig (2 of 2: the new gtest
+  and the copy gtest), the non-transpose init for a transpose request (1 of 1: 3968 of 8192 elements wrong). Runs: the
+  module 508 passed, 1 skipped and 4 expected failures; the other binary_ng suites and the VAD files as for the third
+  commit; the union of the Quasar LLK gtests 863 tests, 736 passed and 127 skipped (the base and the new gtest); the
+  copy and transpose gtests with LLK asserts on, 2 passed; `*ReconfigSrcA` 2 passed; `test_quasar_transpose_shrink.py`
+  4 passed; clang-format and clang-tidy clean. No Quasar test runs a kernel that the wider gate newly reaches (welford,
+  the matmul in0 transpose, moe_grouped_topk), so the gtest stands in for them.
+- **Fifth commit: the LLK review of PR #69236, SrcB reconfig tracking.** SrcB reconfig tracking compares table formats
+  only, so it does not see fix 1's write of unpacker 1, and the Quasar inits that unpack an operand into SrcB did not
+  set its format. So "SrcB op on Y, SrcA-route copy of X, SrcB op on Y" unpacked Y with X's format. The gdn decode and
+  spec step kernels have this order (their tests run on Blackhole only), so the fourth commit's "no kernel relies on
+  unpacker 1's old state" was wrong. Now one helper, `llk_unpack_set_unp1_format`, sets unpacker 1 to the format of the
+  operand that it reads, in a kernel that unpacks to a 32-bit Dest. Each init that unpacks an operand into SrcB calls it
+  (eltwise binary and broadcast, matmul before the MxFp4 override, reduce with the data operand for a row SUM or AVG,
+  tilize-AB, the unpack-A broadcast and dest-reuse routes, two experimental inits), and fix 1 goes through it. It skips
+  a Float32 or Int32 table format, which SrcB does not take. Three new LLK gtests run an Int8 op, a Float16_b copy on
+  the SrcA route and the same Int8 op: `TensixTestMatmulInt8AroundBf16CopyOn32BitDest`,
+  `TensixTestEltwiseAddInt8AroundBf16CopyOn32BitDest` and `TensixComputeReduceRowInt8AroundBf16CopyOn32BitDest`. Each
+  aborts on the fourth commit (ttsim `check_unpack_formats: in_fmt=14 out_fmt=5`) and gives the exact Int32 result with
+  the fix. The new case `test_quasar_matmul_reuse_config_fp32_partials_to_dest` runs `transpose_a` with float32 partials
+  unpacked to Dest, so the in0 transpose takes the gated SrcA route. 5 planted defects, each caught, each revert passed:
+  no call in the matmul init (1 of 1 fails), the helper writes unpacker 0 (2 of 2), the non-transpose init for a
+  transpose request (1 of 1: PCC 0.04), no call in the binary init (1 of 1), no call in the reduce init (1 of 1). Runs:
+  the union of the Quasar LLK gtests 866 tests, 739 passed and 127 skipped (the fourth commit's plus the three new
+  gtests); the new matmul and add gtests, the 16-bit-on-32-bit-Dest gtests and `QuasarMatmulInt8/*` with LLK asserts on,
+  6 passed (the reduce gtest also passes with them); the matmul reuse module 10 passed; the fp32-partials matmul cases
+  of the unified (9), legacy MX (16) and batched DRAM-sharded (3) tests passed; the module and the other binary_ng
+  suites and the VAD files with the same outcome for every test id as for the fourth commit; clang-format, clang-tidy
+  and black clean. ttsim does not model the precision of an unpacker's output format, so the review's float example
+  cannot fail there; the tests use Int8, a pair that ttsim refuses.
+- **Not run**: a Wormhole or Blackhole device, the emulator, silicon, and any performance measurement. Two LLK gtests
+  of the union fail on the base under this ttsim and are left out: one hangs, and one aborts after the test before
+  it (it passes alone).
+
+| Plant | What it broke | Result |
+|---|---|---|
+| P1 | the row-major front end does not untilize the result of two row-major operands | 6 of 6 row-major cases fail |
+| P2 | the row-major front end passes a in the place of b | 6 of 6 row-major cases fail |
+| P3 | the refusal of a preallocated output beside row-major inputs | 1 of 1 fails |
+| P4 | fix 1 (the unpacker-1 reconfig of the SrcA route) | 18 of 18 pair cases fail |
+| P5 | fix 2 (SrcA back in the physical-LHS format after `expand_dfb`) | 4 of 4 held-operand cases fail |
+| P6 | the SFPU op reads a's Dest slot for both operands | 23 cases fail |
+| P7 | maximum and minimum drop `dtype` | 3 of 3 fail |
+| P8 | the pair leaves the SFPU route in fast and approximate mode | 2 of 2 fail |
+| P9 | the program hash leaves out b's dtype | 1 of 1 fails |
+| P10-P13 | the gate admits a bf16 broadcast, atan2, a user activation or an MX output | each refusal fails |
+| P14 | the gate admits float32 beside int32 or mxint8 | its refusal cases fail |
+
+---
+
+# ► Week of 2026-11-30 — where with two tensors and one scalar runs native
+
+## 1. TL;DR
+
+- **`ttnn.experimental.quasar.where` is new.** It takes the arguments of `ttnn.where`. `where(c, s, t)` (WHERE_TST)
+  and `where(c, t, s)` (WHERE_TTS), two tensors and one scalar, run the native factory. The form of three tensors
+  and the form of one tensor and two scalars call the mainline `ttnn.where`, which runs them on Quasar. The OFT
+  `test_where` calls the entry for all three forms, so its tensor-scalar-tensor case (tt-metal#66119) runs on Quasar.
+- **The native gate admits where for a bf16 condition, tensor value and output of one shape**, in 32x32 tiles, each
+  interleaved in L1 or DRAM, with no activation. It refuses every other where with a scalar with "not supported":
+  fp32, block floats, mixed dtypes, a subtile or outer-dim broadcast, a shard and row-major. The entry does no
+  typecast of the condition. As the mainline where does, the output takes `memory_config`, else the tensor value's
+  memory config.
+- **The SFPU kernel has a where branch** under its own defines (`WHERE_TST`, `WHERE_TTS`). It copies c into DST
+  slot 3i and t into 3i + 2 (TST) or 3i + 1 (TTS), fills the scalar into the other slot (`fill_tile_bitcast`), and
+  runs `where_tile(3i, 3i + 1, 3i + 2, 3i)`. The code of every other op is the same. The branch does not compile
+  beside a tail ring, a broadcast mode or an activation, which the gate refuses for where.
+- **The batch rule counts DST slots per tile**: 1 on the FPU kernel, 2 on the SFPU kernel, 3 on its where branch. So
+  where runs a DM batch and a compute batch of 2 in a 16-bit DST, and a set `TTNN_QSR_TILES_PER_CYCLE` above 2 is
+  refused. Every other op keeps its batch.
+- **The host rounds the scalar to bf16, to nearest even** (`bfloat16(float)`, torch's result for a Python scalar
+  beside a bf16 tensor), and passes it to the compute kernel as fp32 bits in a runtime arg. The scalar stays in the
+  program hash, because a cache hit sets only the tensor bindings again.
+- **The oracle is exact**: `torch.where` on the device operands, with the scalar rounded to bf16. where selects a
+  value and computes none.
+- **One known defect, D1, predicted.** Quasar's where LLK (`calculate_where_operands`, which the mainline where runs
+  too) reads a -0 or negative-subnormal condition as true and a positive-subnormal one as false, and the copy into DST
+  flushes a subnormal value to the zero of its sign. torch reads -0 as false and every subnormal as true. The
+  special-value cases differ from torch on exactly the predicted elements (945 of 4,096 for TST and 1,575 for TTS,
+  measured on ttsim v1.17.0 with the mainline where), and are strict expected failures that assert that set.
+  tt-metal#56522 reports the -0 part, and PR #65600 fixes it in the Quasar LLK; when it merges, the prediction
+  follows.
+
+---
+
+# ► Week of 2026-11-16 — native binary_ng at parity with the Metal 2.0 factory, which is fenced on Quasar
+
+## 1. TL;DR
+
+- **Every class that the Metal 2.0 factory ran correctly on Quasar runs native.** A census of 500 cases at
+  `5a3f5aece3a` found 140 such cases. Three stages moved them, each in the native gate:
+  - the OpConfig chain ops: rsub, bias_gelu and hypot in bf16; the logical ops, ldexp, logaddexp, logaddexp2,
+    squared_difference and pow in bf16 and fp32; divide in fast and approximate mode; and remainder with a scalar b;
+  - the other output format: fp32 in with a bf16 out (a TYPECAST post activation rounds to nearest even), and bf16 in
+    with an fp32 out (a 32-bit DST) for the ops whose chain is validated with it;
+  - the MX classes: an activation on a, b or the result, fp32 at either end, another MX format out, and a bf16 or fp32
+    scalar with an MX output.
+- **The Metal 2.0 factory is fenced on Quasar.** `matches_metal_v2_slice` returns false there unless
+  `TTNN_QSR_NATIVE=0`. So a program that the native gate refuses raises "not supported". `TTNN_QSR_NATIVE=0` still
+  selects it, as the reference arm. WH and BH do not change.
+- **What raises now.** The classes that it computed wrong or could not build on Quasar: fmod, isclose, xlogy and
+  remainder beside a tensor b (no build); fp32 hypot and bias_gelu, and logaddexp, logaddexp2 and bias_gelu with an
+  fp32 output from bf16 (wrong). On Quasar the composite nextafter raises in every format, and floor_div with an
+  fp32 operand raises (wrong results; floor_div's depend on the kernels that ran before it). `QUASAR_PARITY_GAPS.md`
+  lists them.
+- **After the rebase onto main `b8af3ccc3fc` (2026-11-30).** Main added the compares, atan2 and fp32 rsub to the
+  Quasar SFPU, so the Metal 2.0 factory now passes 72 more census cases: the compares in bf16 and fp32, atan2, fp32
+  rsub, and nextafter and floor_div in bf16, which call the compares. The native gate admits them (nextafter raises in
+  its composite, below). Each
+  compare and fp32 rsub is exact; atan2 is within 2 ULP of `torch.atan2` in bf16 and 3 ULP in fp32 (measured on ttsim
+  v1.17.0). In fp32 the native factory also runs them beside a ROW, COL or SCALAR b, which the Metal 2.0 factory
+  refuses.
+- **Two kernel changes.** The native SFPU kernel includes `binary_remainder.h` and `atan2.h`.
+- **The oracles are exact.** Each new case but divide, pow and atan2 compares at 0 ULP with a model of the kernel's
+  rounding, built from the device's operands. An approximate SFPU step (exp, log, sqrt, reciprocal, GELU) takes its
+  value from the device's unary op. Divide keeps production's bound (bf16 1 ULP; fp32 2 ULP, measured), and pow and
+  atan2 their measured bounds (pow: bf16 1 ULP, fp32 3 ULP; atan2: bf16 2 ULP, fp32 3 ULP).
+- **Two defects found, on the Metal 2.0 factory too.** A narrowing output flushes the fp32 subnormal 0x80400000 to
+  zero, and the MX packer rounds 16 fp32 values beside a tie in the mxfp8_e4m3 subnormal range down. Each is a strict
+  expected failure on its measured set.
+- **Census after (at `5a3f5aece3a`, ttsim v1.16.0):** the 140 scope cases run native with the census verdict that they
+  had on the Metal 2.0 factory, and no case binds it. Of the 123 other cases that bound it before, 110 raise "not
+  supported" now, and 13 run native with the same max ULP, error count and PCC (the census measures them against exact
+  math). `compare_census.py`: `PARITY_PROBLEMS=0`.
+- **Census after the rebase (at `b8af3ccc3fc`, ttsim v1.17.0):** 283 cases pass on the Metal 2.0 factory, and each
+  runs native with a verdict no worse than it had there (`PARITY_PROBLEMS=0`). The 72 new ones have the same max ULP
+  and error count on both factories. 24 fp32 cases beside a ROW, COL or SCALAR b, which the Metal 2.0 factory refuses,
+  run native exact (atan2 within its bound). nextafter (8 cases) and fp32 floor_div (4 cases) gave wrong results, so
+  their composites now raise on Quasar. The census scored bf16 nextafter as passing: its result is a, which is within
+  the 1-ULP band that any nextafter result is in.
+- **Census of a broadcast of a (at `b8af3ccc3fc`, ttsim v1.17.0).** The first two censuses broadcast only b. 208 more
+  cases (every census op in bf16 and fp32 beside a ROW, COL or SCALAR a, and add and multiply in two MX formats): 76
+  pass on both factories with the same verdict, 27 pass only native (the Metal 2.0 factory refuses them), and none
+  passes only on the Metal 2.0 factory.
+- **Verified on ttsim v1.16.0.** Each of the four stages passes its evidence gate (10 of 10 checks): red, then green,
+  a planted defect per check, and the native module, the six suites, the composite and MX suites, 22 model callers,
+  the formatters and clang-tidy on the final code of the stage.
+
+---
+
+# ► Week of 2026-11-09 — MX formats run native
+
+## 1. TL;DR
+
+- **The native gate admits MX.** a and b in one MX format with that format or bf16 out, and bf16 a and b with an MX
+  out, for add, subtract, multiply, divide, maximum and minimum, on the FPU and the SFPU kernel. The gate uses one
+  predicate, `is_mx()`, for the eight MX formats.
+- **What stays out.** For MX, the gate refuses a scalar, a subtile broadcast and an activation on a, on b or on the
+  result. It also refuses fp32 at either end, two MX formats, MX beside bf16, and an MX output in another format than
+  the input's. A refused op raises an error or runs on the deprecated Metal 2.0 factory, as before. An outer-dim
+  broadcast stays admitted.
+- **No kernel change.** The unpacker converts MX to Float16_b and the packer converts Float16_b to MX, so an MX
+  program has the 16-bit DST of bf16. The factory adds two guards from the Metal 2.0 factory: no fused TYPECAST when
+  MX is in or out, and Float16_b activation rings for an MX operand.
+- **98 new exact MX cases**, each of which also checks which factory ran the op: the 48 conversion
+  cases (8 MX formats, 3 directions, 2 shapes), the SFPU kernel (multiply), the three MX tile sizes (1,056, 544 and
+  288 B) at five placements, an outer-dim broadcast, two program-cache sequences, the special codes of all 8 MX
+  formats in both directions, and 14 gate refusals: 11 classes, and 3 cases that only the MX rule refuses.
+- **The oracle shares no code with ttnn's codec.** A reference codec, written from the format's spec, decodes each
+  MX operand and encodes each MX result. The kernel's bf16 model (§6.1 of the design doc) computes in between. The
+  compare is exact: 0 differing elements.
+- **Green on ttsim v1.16.0:** 98 of 98 passed.
+- **The planted defects were caught.** At least one defect per check was planted in the gate, the factory or the
+  kernels (11 plants on 7 checks), and each failed the cases that it was predicted to fail.
+
+---
+
+# ► Week of 2026-11-02 — maximum and minimum run native, and the Metal 2.0 factory is deprecated on Quasar
+
+## 1. TL;DR
+
+- **`maximum` and `minimum` run native**, in bf16 and fp32, on the SFPU kernel, beside every broadcast type that the
+  other SFPU ops take. The change is in the gate alone. The op defines (`binary_max_tile`, `binary_min_tile`) and the
+  kernel's hooks (`BINARY_SFPU_INIT`, `BINARY_SFPU_OP`) are the ones that the Metal 2.0 SFPU kernels use.
+- **Both ops are exact.** They select an operand, so the tests compare with `torch.maximum` and `torch.minimum` on the
+  device's operands at 0 ULP, in bf16 and in fp32. Every case passes on craq-sim. A plant that gives `maximum` the
+  `minimum` define fails all 7 maximum cases, in every tile, and no minimum case.
+- **Tensor-scalar `maximum` and `minimum` do not reach binary_ng.** The op sends a Python scalar to the unary clamp
+  (`UnaryOpType::MAXIMUM`, `MINIMUM`). The gate admits no such program, and no test covers one. A probe run bound no
+  binary_ng kernel (`tM_scalar_probe`).
+- **Why now.** A census ran the six Quasar suites with the native factory on and the Metal 2.0 factory raising on
+  Quasar. 50 of the 404 cases still reached it: the 16 bf16 `maximum` and `minimum` cases of the bcast suite (they pass
+  on it), 24 activation-format cases with fp32 inputs and a bf16 output (they pass on it), and the 10 BFP8 and BFP4
+  cases (they fail on it too). The first group runs native now.
+- **Verified** on craq-sim `67b8926b`: the native module 210 passed, 1 skipped, with the same test ids as before,
+  because the new cases run inside existing tests. The bcast suite binds 402 native kernels and no Metal 2.0 kernel, and
+  its 134 cases pass. The five other suite files keep their counts. Slide 3 gives each run, and slide 4 the planted
+  defect.
+- **The Metal 2.0 factory is deprecated on Quasar.** It runs only what the native gate refuses, and the
+  `TTNN_QSR_NATIVE=0` reference arm. It gets no new work, and its removal waits for the emulator campaign, which
+  compares the two arms. No behavior changes: the fallback still runs, and `TTNN_QSR_NATIVE=0` still selects it. The
+  reason is the census above. With `maximum` and `minimum` native, 34 of the 404 cases still reach it (8%), and 10 of
+  them fail on it. The design doc (§7.5), the comment of its gate, the comment of `select_program_factory` and the
+  factory's header say so.
+
+---
+
+## 2. Changes
+
+- **Gate** (`matches_quasar_native_slice`): MAXIMUM and MINIMUM join ADD, SUB, MUL and DIV. In bf16 they run the SFPU
+  kernel, as multiply and divide do. In fp32 all six ops run it. The check that keeps an SFPU add or subtract out of
+  bf16 exempts them, and the comment above it names the kernel of each op.
+- **Tests** (`test_binary_ng_quasar_native.py`): the shard arm knows both ops. Its bf16 results are `torch.maximum` and
+  `torch.minimum`, and its fp32 results are the same torch calls, at the 0 ULP bound that `_ULP` holds. The dense tables
+  run each op in each format on two mixes: the NoC path with partial tiles, and borrowed inputs beside an output that
+  moves. The broadcast tables run bf16 ROW b (`row_b/maximum`), a held COL b (`col_b/minimum`) and a ROW a beside a COL
+  b (`row_a_col_b/maximum`), and, through the reader fill in fp32, ROW b, COL a and SCALAR b (`row_b/fp32/minimum`,
+  `col_a/fp32/maximum`, `scalar_b/fp32/minimum`). Each broadcast case declares its modes and its walk. All cases sit
+  inside existing tests, so the module has the same test ids. `_runs_sfpu` names the two ops. The inputs are normal
+  draws: `maximum` and `minimum` differ at 99.9% of the elements in bf16 and at all of them in fp32.
+- **Kernel comment**: the header of the SFPU kernel lists the ops that the gate runs on it. No kernel code changed.
+- **Docs**: the design doc states the two ops in the table of what native accepts, in the row of F2, and in the oracle
+  section (§6.1).
+- **Deprecation** (docs and comments only): the design doc, §7.5 item 1, no longer says that the Metal 2.0 factory stays
+  byte-identical and reachable for ever. It says that the factory is deprecated, names what still reaches it in the
+  suites, and names what it admits with no Quasar test behind it. The comment of `matches_metal_v2_slice` says that its
+  list is what the gate admits, not what Quasar validates. The comment of `select_program_factory` and the header of the
+  factory say that the factory is deprecated.
+- **Removing it later involves**: the factory (`binary_ng_metal_v2_factory.cpp`) and its gate
+  (`matches_metal_v2_slice`); the kernels in `kernels_dfb/`; the `TTNN_QSR_NATIVE` knob; the native-off controls in the
+  tests and the `_off` runs of the suites; and the 34 activation-format cases that still reach it. Those are the 24 with
+  fp32 inputs and a bf16 output, which need a native path or a decision to drop them, and the 10 BFP8 and BFP4 cases,
+  which fail on it today.
+
+---
+
+## 3. Verification
+
+The numbers below are lines of the untracked run log. Every run used craq-sim `67b8926b`, the default.
+
+- **Red, then green**, on the 29 ids that the change touches: the 5 dense, 3 fp32, 4 ROW, 5 held, 5 mixed and 5 filled
+  tests, and the 2 no-device table tests. Before the gate change, 27 failed and the 2 table tests passed (`tM_red`). In
+  the dense, ROW, held and mixed tests the new cases bound the Metal 2.0 kernels (`expected every op on kernels_qsr`,
+  `dfb=12` for the four cases of a dense test, `dfb=3` for the one case of a broadcast test), and a broadcast case ran
+  with no mode (`row_b/maximum`: [0, 0, 0, 0] where the case expects [0, 1, 0, 0]). In the 5 filled tests the op raised
+  "is not supported": the Metal 2.0 gate refuses an fp32 subtile broadcast. No case gave a wrong value. With the gate,
+  all 29 pass (`tM_green`), with the declared modes and walks and with exact bits.
+- **The plant** (slide 4): all 7 maximum cases fail, and the revert passes (`tM_plant_swap`: 22 failed, 7 passed;
+  `tM_plant_swap_revert`: 29 passed). The 7 that pass are the 5 held tests, which hold a minimum case only, and the 2
+  table tests.
+- **The whole module** (`tM_module`): 210 passed, 1 skipped, as `t7_module` before.
+- **The six suite files**, one process each (`tM_<suite>`): no_bcast 105 passed and 2 expected failures, resnet_add 10,
+  descriptor_cache_hit 4, bcast 134, scalar 27. The activation-format file: 112 passed and 10 failed, the same 10 BFP8
+  and BFP4 cases. Each count equals the one before this change. The inspector's kernel list shows where the cases ran.
+  The bcast run bound 402 native kernels (3 for each of its 134 cases) and no Metal 2.0 kernel, so its 16 `maximum` and
+  `minimum` cases run native. The activation-format run bound 72 Metal 2.0 kernels, which are the 24 cases with fp32
+  inputs and a bf16 output; the 10 BFP cases bind none, because the DFB validator refuses them first. (The other three
+  suite files open a device for each test, so their lists hold the last test only.)
+- **Also run, though this change does not need them**: the six suite files with `TTNN_QSR_NATIVE=0` keep their counts
+  (`tM_<suite>_off`), and the 30 listings of the pinned dense A/B are identical (`tM_ab_diff`; its planted-mnemonic
+  control fails, `tM_ab_control`). This change touches neither the native-off arm nor a dense program.
+- **Tensor-scalar.** `maximum(tensor, 0.5)` and `minimum(tensor, -0.5)`, in bf16 and fp32, bound no binary_ng kernel
+  (`tM_scalar_probe`). The unary kernels (`reader_unary.cpp`, `eltwise_sfpu_metal2.cpp`, `writer_unary.cpp`) ran them,
+  and all 4096 elements of each output matched torch.
+- **clang-tidy**: 0 findings in the gate (`tidy tM`). On scratch copies, a brace-less `if` in the edited check gives 1
+  finding, and the clean copy gives 0 (`tidy tM scratch`), so the instrument works.
+- **Format**: `git clang-format` is clean on the C++ edits. black and pyflakes are clean on the test module, and
+  pyflakes on the two child scripts that it embeds (`lint tM`).
+- **Not run**: `maximum` or `minimum` with an activation, with a VALUE operand (a tensor whose every dim is 1) or with
+  an outer-dim broadcast alone, which the gate admits as it admits the other SFPU ops, and which no case covers; a
+  Wormhole or Blackhole device; any performance measurement.
+
+---
+
+## 4. Planted defects
+
+The plant broke what the table names, and the named tests caught it. The revert built, and the tests passed again. It
+changed a host source, so each step rebuilt the library.
+
+| Commit | Plant | What it broke | Caught by | Result |
+|---|---|---|---|---|
+| maximum and minimum run native | `MAXIMUM`'s float SFPU define names `binary_min_tile` | all 7 maximum cases, in every tile: the dense `I.I.I_partial/maximum` 256 of 256 tiles and `B32.B32.I/maximum` 512 of 512, the same two in fp32, `row_b/maximum`, `row_a_col_b/maximum` and `col_a/fp32/maximum` 60 of 60; no minimum case | the dense, fp32, ROW, mixed and filled oracle tests at every configuration | 22 failed, 7 passed; 29 passed after the revert |
+
+---
+
+# ► Week of 2026-10-26 — broadcast runs native
+
+## 1. TL;DR
+
+- **Outer-dim broadcast runs native** in every dim through −6, in bf16 and fp32. The reader reads each operand through
+  its Map (its page strides over the output's dims, 0 in a broadcast dim), with one cursor per tile counter.
+- **ROW, COL, SCALAR and mixed subtile broadcast run native**, in bf16 and fp32. In bf16 they expand with
+  `unary_bcast`. It takes no 32-bit operand on Quasar, so in fp32 the reader expands the operand in software, and the
+  SFPU kernel copies it.
+- **A tensor whose every dim is 1 (VALUE) runs native**, in bf16 and fp32. Each Neo gets one full tile, which the
+  reader fills inside `scoped_write_lock`. The Neo reads that tile for all its tiles.
+- **Tensor-scalar runs native**, in bf16 and fp32. The scalar is VALUE: the reader fills the tile from the packed
+  scalar. The writer stays output-only.
+- **Milestone 3 is reached: every broadcast type runs native, in bf16 and fp32.** The Metal 2.0 gate admits subtile
+  broadcast in bf16 only, so with `TTNN_QSR_NATIVE=0` an fp32 subtile broadcast raises an error.
+- **One batch rule on every placement.** The DM batch is the max batch size, in L1 and in DRAM. The compute batch is
+  the same wherever each Neo owns one tile counter of each ring. Since the rebase onto main, the FPU kernel batches
+  above ring stride 1 too, because #62954's `llk_unpack_AB` fix makes every batch exact. dchen kept this rule in place
+  of #62954's share rule beside DRAM. With the batches pinned to the same values, a dense program compiles to the
+  same instructions as on main (30 disassemblies).
+- **The final review found no wrong output.** Its follow-ups are in: six cache-hit repeats of broadcast cases, R2C4W2
+  for the held, mixed and filled tests, ROW, COL and outer-dim cases on a shape that is not a multiple of 32, and a COL
+  b in a DRAM shard. The comments and the design doc now follow the code.
+- **Verified** on craq-sim `67b8926b`, after the rebase onto main: the native module 210 passed, 1 skipped. Five of
+  the six other suite files pass, native on and off. The activation-format file has the same 10 BFP8 and BFP4 failures
+  as at the base. A craq-sim older than `b05091aa` now fails the FPU add and subtract cases, because the oracle keeps
+  only the two-rounding add. Slide 3 gives each run, and slide 4 the planted defects.
+
+---
+
+## 2. Changes
+
+- **Batch size** (`resolve_native_config`; the commit "the batch size is the max batch size, beside every placement"):
+  the DM batch was 8 in L1 and 1 beside a DRAM operand. It is now the tiles that one DST section holds, as the
+  compute batch is: 8 on the FPU kernel, 4 on the SFPU kernel in a 16-bit DST, 2 in a 32-bit DST. Each ring holds two
+  batches per thread. The compute batches wherever each Neo owns one tile counter of each ring; every batch is exact.
+  Main's #62954 made the batches follow each Neo's share beside DRAM, and dchen kept this one rule in its place.
+  `TTNN_QSR_DRAM_BATCH` is gone, and setting it now does nothing. `TTNN_QSR_DM_BATCH=1` with
+  `TTNN_QSR_TILES_PER_CYCLE=1` turns batching off.
+- **Walk header** (`kernels_qsr/common/operand_walk.hpp`; the commit "outer-dim broadcast runs native"): each operand
+  has a mode (FULL, ROW, COL, SCALAR or VALUE) and a Map. A cursor per tile counter keeps the output position as
+  mixed-radix digits, and each operand's page there. A step is adds and one compare per digit, so no kernel divides per
+  tile. Dim −6 is a digit of its own. A dense program defines no mode.
+- **Reader** (`reader_binary_dfb.cpp`): it reads each operand through its Map. A held operand (COL, SCALAR) moves only
+  where its page changed, and every other entry of its ring is a credit only: a push that carries no new data. A VALUE
+  operand fills one full tile per Neo inside `scoped_write_lock`: from page 0 of a tensor whose every dim is 1, or,
+  for tensor-scalar, from the packed scalar (the define `B_VALUE_FROM_SCALAR` and the argument `packed_scalar`). A
+  filled operand (an fp32 ROW, COL or SCALAR; the defines `A_FILLED` and `B_FILLED`) is expanded after the batch's
+  barrier, inside `scoped_write_lock`. For each entry that the batch read, the reader copies the first row, column or
+  element of the tile across the tile, with the fill helpers of the op's own copy of production's
+  `fill_tile_utils.hpp`. Entry i of a batch sits i ring strides on. A filled ROW operand costs a full-tile fill in the
+  DM on every tile; it is not measured, and craq-sim cannot price it.
+- **Compute kernels** (`eltwise_binary_dfb.cpp`, `eltwise_binary_sfpu_dfb.cpp`): the FPU kernel expands each batch of
+  ROW tiles with `unary_bcast` into a staging ring. The SFPU kernel expands a ROW tile straight into the operand's DST
+  slot. For a held operand, the compute expands each new page once into a held ring of two entries per Neo, with the
+  operand's activation. A batch ends at the next multiple of the batch size, or earlier where a held page changes. Each
+  Neo waits once for its VALUE entry, so tensor-scalar needs no compute code of its own. In fp32 the SFPU kernel copies
+  a filled ROW tile into its DST slot, and a filled held page into the held ring (`expand_dfb` with
+  `BroadcastType::NONE`). The FPU kernel runs no fp32, and an `#error` stops a filled operand there.
+- **Factory** (`create_native_artifacts`): only an operand whose Map is the identity is borrowed. No anchor with pad
+  slots goes beside a held operand. R must not exceed C beside a held or VALUE operand. The legacy cluster count
+  follows production's broadcast rule, and its rule for a scalar, where b is `nullptr`. The FPU kernel gets a staging
+  ring per ROW operand, and the packer's RELU stays off beside a subtile broadcast. The writer has no `in1` binding and
+  no scalar argument. A ROW, COL or SCALAR operand in fp32 is filled (`A_FILLED` and `B_FILLED`, set on the reader and
+  the compute), and the held rings take the unpack mode of their format.
+- **Gate** (`matches_quasar_native_slice`): no full-rank shape equality. Subtile broadcast needs bf16 or fp32.
+  Tensor-scalar needs subtile type NONE, bf16 or fp32, and a scalar that packs in a's format. R must not exceed C
+  beside a COL, SCALAR, VALUE or scalar operand. The error that `select_program_factory` raises names the subtile
+  broadcasts that stay unsupported: a dtype other than bf16 or fp32, and fp32 with `TTNN_QSR_NATIVE=0` or with more
+  reader than compute threads beside a COL or SCALAR operand.
+- **Tests and docs**: each broadcast case declares its walk: the operands that it borrows, and whether its reader skips
+  pad slots. The arm reads them from the generated headers, and the table test makes every case declare one (the
+  commit "binary_ng tests: check each broadcast case's borrowing; uneven shards and fast multiply beside ROW").
+  Tensor-scalar has its own table, in bf16 and fp32, on both kernels and beside a borrowed a. The fp32 table
+  (`_FILLED`, tested by `test_native_filled_broadcast_matches_the_oracle`) runs ROW b on all four ops, and ROW a, COL,
+  SCALAR and mixed on at least one op each. It has an activation, batches that end early, and the cases with many
+  tiles per cluster (`col_b_split`, `row_b_full_batches`, `scalar_b_slabs`, `row_a_full_batches` and `scalar_a_slabs`),
+  whose fill sits at entry 1 of a batch. Each case declares its walk. The design doc and this page state each kind's
+  support.
+- **After the rebase**: the oracle keeps only the two-rounding bf16 add (`_FPU_ADD_ROUNDINGS` holds `_fpu_add_bf16`),
+  and a failed add or subtract comparison says that a craq-sim older than `b05091aa` rounds once. The tail-ring tests
+  run the rule too, and the tests that read the device profiler pin batch 1; a profiling run asserts the pin, and a
+  no-device check keeps the 16 tiles per compute thread of `height_67`. The broadcast table test drops its
+  defect-model loop and takes the name `test_native_broadcast_tables_name_their_modes_and_walks`: the model predicts no
+  wrong tile, and the oracle tests catch any wrong tile. The design doc's lines about the removed descriptor factory,
+  and the comments on how the native gate compares with the Metal 2.0 gate, now match the code.
+- **After the final review**: six broadcast cases repeat their spec while the first tensors are alive (the cases named
+  `_again`), so each is a program-cache hit that must rebind its borrowed shards, held operand or fill. The shard arm
+  keeps the first run's tensors only until the last repeat has run, so large repeats fit in L1. The table test checks
+  that a repeat follows the case it names and has its spec. The held, mixed and filled tests also run R2C4W2, where each
+  reader thread owns two tile counters of the input rings, and a new test runs a COL operand with more reader than
+  compute threads, which falls back to the Metal 2.0 factory, beside a dense add at the same knobs, which stays native.
+  ROW, COL and outer-dim broadcast run on a shape that is not a multiple of 32, and a COL b runs from a DRAM height
+  shard. The two table tests run off Quasar too. The mapped reader has no `dm_batch == 1` arm of its own: the general
+  arm visits the same tiles in the same order. The error for an unsupported op names the R > C case. The factory lost
+  its inherited header, and the longest comments moved their facts into the design doc.
+
+---
+
+## 3. Verification
+
+The numbers below are lines of the untracked run log. `TTNN_QSR_NATIVE=0` runs the Metal 2.0 factory as the reference
+arm.
+
+**On the final tree**, after the final review's follow-ups. Every run used craq-sim `67b8926b`, the default.
+
+- **The new and changed tests** (`t7_green2`): 34 passed. They are the seven broadcast oracle tests (4 or 5
+  configurations each), the two table tests and the R > C test. The last edits touched the two table tests and the R > C
+  test, and they pass again (`t7f1_tables`: 2 passed; `t7f1_rgtc`: 1 passed). The R > C test also runs a dense add of
+  the same shape at the same knobs, which stays native, so only the COL operand's program leaves the native factory.
+- **The whole module**, native on (`t7_module`): 210 passed, 1 skipped. That is `t6r1_module`'s 206 plus 4 ids: R2C4W2
+  for the held, mixed and filled tests, and the R > C test. With `TTNN_QSR_NATIVE=0` (`t7_module_off`): 3 passed, 208
+  skipped. The 3 are the native-off control and the two table tests, which no longer skip off Quasar.
+- **The six suite files**, one process each, native on (`t7_<suite>`) and with `TTNN_QSR_NATIVE=0` (`t7_<suite>_off`):
+  no_bcast 105 passed and 2 expected failures, resnet_add 10, descriptor_cache_hit 4, bcast 134, scalar 27, all the same
+  on and off. The activation-format file: 112 passed and 10 failed on and off, the same 10 BFP8 and BFP4 cases. Each
+  count equals the one before the follow-ups (`t6_<suite>`; `t6r1_bcast` for bcast).
+- **Dense programs.** With the batches pinned to 8, 2 and 16 (DM batch, compute batch and ring depth), the 30 listings
+  of the dense programs on the final tree (`ab/t7`) and on the rebased tip (`ab/tip1031`) are identical (`t7_ab_diff`):
+  5 programs and 15 kernels, with every kernel recompiled in this capture (`t7_dense_ab`). The comparison failed on a
+  planted change of one mnemonic (`t7_ab_control`).
+- **The mapped reader at DM batch 1.** The reader lost its `dm_batch == 1` arm, which no test had compiled. All seven
+  broadcast tables ran at DM batch 1 on R1C1W1 and on R1C4W1, where one reader thread feeds four tile counters, and
+  every case was exact (`t7_dm1_per_tile`, `t7_dm1_R1C4W1`).
+- **The repeat check and the R > C arm.** A planted repeat with equal values and another key order fails the table test,
+  which compares the arm's own key, `json.dumps` of the spec (`t7f1_guard_plant`: 1 failed), and the revert passes
+  (`t7f1_tables`). The two table tests pass with an arch name other than Quasar and no simulator, where the device tests
+  skip (`t7f1_offquasar`, `t7f1_offquasar_skip`). The same COL entry as the R > C test runs native at R=2, so the test's
+  fallback expectation fails there (`t7_rgtc_control`).
+- **clang-tidy**: 0 findings in the factory, the gate and `binary_ng_utils.cpp` (`tidy t7`). On scratch copies with a
+  planted brace-less `if`, it finds 1 in each, and it finds 0 in the clean copies (`tidy t7 scratch`, the six lines with
+  exit 0), so the instrument works.
+
+**With the fp32 reader fill**, on the rebased tip. Every run used craq-sim `67b8926b`, the default.
+
+- **Red, then green.** Before the code, the native gate refuses every fp32 ROW, COL, SCALAR and mixed case, and the op
+  raises "is not supported". The four configurations of `test_native_filled_broadcast_matches_the_oracle` fail, and the
+  table test passes (`t6_red`: 4 failed, 1 passed). With the code, all five pass (`t6r1_green`: 5 passed). The test
+  checks each case's compute modes and the reader's walk against its declaration, and the output against the oracle's
+  bits.
+- **Planted defects**, at `[rule]`: six plants in the reader's fill (slide 4). One skips the b fill and failed the 11
+  cases that have a filled b (`t6_plant7`). One skips the a fill and failed the 6 cases that have a filled a
+  (`t6r1_plant7_a`). Two change only the b entries after entry 0. Each failed `col_b_split/fp32`,
+  `row_b_full_batches/fp32` and `scalar_b_slabs/fp32`, so those cases read b into entry 1 of a batch (`t6_plant_first`,
+  `t6_plant_entry`). The same two plants on the a fill failed `row_a_full_batches/fp32` and `scalar_a_slabs/fp32`, and
+  no other case (`t6r1_plant_first_a`, `t6r1_plant_entry_a`). Each revert passed (`t6_plant7_revert`,
+  `t6_plant_first_revert`, `t6_plant_entry_revert`, `t6r1_plant7_a_revert`, `t6r1_plant_first_a_revert`,
+  `t6r1_plant_entry_a_revert`: 1 passed each).
+- **Not run**: a Quasar device. craq-sim has no store reordering, so these tests cannot show a missing fence between
+  the fill and `push_back`; `scoped_write_lock` supplies it, as it does for the VALUE fill.
+
+**After the rebase onto main (`f5694bd1d22`).** Every run used craq-sim `67b8926b`, the default, unless a bullet names
+`b9d8e2f4`.
+
+- **The oracle keeps only the two-rounding add.** craq-sim rounds a bf16 FPU add twice from `b05091aa`, as the
+  hardware and ttsim do, so the default `67b8926b` does. `_FPU_ADD_ROUNDINGS` now holds only `_fpu_add_bf16`, and the
+  TODO of the week of 2026-10-19, part 3, is done. A craq-sim older than `b05091aa` rounds once. The FPU add and
+  subtract cases fail on it, with a message that says so (the control, below).
+- **The rebase.** Every commit built. Before the oracle changed, the whole native module passed on both builds:
+  `rb_module` on `67b8926b`, 197 passed, 1 skipped; `rb_module_b9` on `b9d8e2f4`, 197 passed, 1 skipped. The skip is
+  the native-off control. `rb_bcast`, the six broadcast oracle tests at `rule`, `rule-n1`, `R1C1W1` and `R1C4W1` and
+  the table test: 25 passed. These ran the FPU kernel at a compute batch of 8 above ring stride 1 beside ROW, COL,
+  SCALAR, VALUE, mixed and tensor-scalar operands for the first time.
+- **The compute batch, probed.** One FPU case of each of those kinds read `num_tiles_per_cycle` from its compute
+  kernel's generated arguments: 8 at `rule` beside every broadcast mode, and 1 at `rule-n1`. Both arms exited 0
+  (`probe_batch.log`).
+- **The tail rings at the rule.** The tail-ring tests now run `rule` too, so a borrowed shard runs full batches before
+  its tail block: 8 on the FPU kernel, 4 and 2 on the SFPU kernel. The tests that read the device profiler pin batch 1
+  in every role. `s2_tail_rule`: 6 passed. `s3_height67`: 13 passed (the other-op, fp32 and indivisible-shard tests,
+  every configuration). `s2_profiler`, the eight profiler tests: 77 passed, 126 deselected. dchen dropped #63305's
+  uneven-slice borrowing.
+- **The whole module**, native on (`fix1_module`): 202 passed, 1 skipped. That is `rb_module`'s 197 plus the five
+  `[rule]` ids that the borrowed configurations gained, with the same skip. The skip is the native-off control, which
+  `fix1_module_off` runs: 1 passed, 202 skipped.
+- **The six suite files**, one process each, native on (`t_<suite>`) and with `TTNN_QSR_NATIVE=0` (`t_<suite>_off`):
+  no_bcast 105 passed and 2 expected failures (the divide special values), resnet_add 10, descriptor_cache_hit 4, bcast
+  134, scalar 27, all the same on and off. The activation-format file: 112 passed and 10 failed on and off, the same 10
+  BFP8 and BFP4 cases as at the base, which the DFB validator refuses on Quasar. Each count equals the one that #62591
+  recorded for main on `b9d8e2f4`.
+- **The control: a craq-sim that rounds once.** Three FPU bf16 cases of the module fail on `b9d8e2f4`
+  (`t2_b9_control`: 3 failed in 33.02s) and pass on `67b8926b` (`t2_control_default`: 3 passed in 34.42s). They are
+  `test_native_output_matches_the_prediction` (an add: 15 of 1280 tiles differ),
+  `test_native_uneven_tile_counts_multithread[R1C1W1-batching=per-tile]` (an add arm: 1 to 27 tiles differ in 9 of its
+  11 shapes) and `test_native_other_ops_match_the_prediction[rule]` (8 subtract cases differ, and no multiply or
+  divide case). Each failure carries, once, the message that an older build rounds once and fails here.
+- **Dense programs against main.** With the batches pinned to the same values on both trees (DM batch 8, compute batch
+  2, ring depth 16), the 30 dense listings of main (`f5694bd1d22`) and of this branch's tip are identical
+  (`ab/main1031` against `ab/tip1031`): 5 programs (a DRAM add, an L1 multiply, a block-shard walk, a bank walk and an
+  fp32 L1 add) and 15 kernels, compared after the script masks objdump's trailing label notes and the `.LM` label
+  numbers. A second capture of the branch with every kernel recompiled (`ab/tip1031f`) is identical too. The
+  comparison failed on a planted change of a mnemonic, of an operand and of an encoding, and it passed on a change in
+  the masked notes alone. The pins exclude the batch rule itself, which differs from main on purpose. So this shows
+  that the rest of a dense program is main's.
+- **Not run**: any performance measurement (the native path is the best-performance option by rule, with no
+  measurement); a Wormhole or Blackhole device; tensor-scalar with an RHS or post activation, which neither the
+  module's table nor the scalar suite covers (both cover an activation on a only).
+- **A risk on ttsim, not run.** A batched sharded operand that moves over the NoC aborted on ttsim (issue #63492), so
+  #62954 kept it at batch 1 for H.I.I and W.I.I. These are the test module's names for a height- or width-sharded a in
+  L1, beside a b and an output that are interleaved in DRAM. ijankowskiTT reports in #63305 that the abort is the host
+  profiler's marker check, that only functional ttsim hits it (ttsim-perf and craq-sim profile these programs), and that
+  the output is exact. The rule now batches those programs by default, and this branch has not run them on ttsim. The
+  tests that read the device profiler pin batch 1. A program off the profiler should not be affected.
+
+**Before the rebase**, on craq-sim `b9d8e2f4` unless a bullet names `67b8926b`:
+
+- **The default craq-sim moved.** The new default `67b8926b` rounds a bf16 FPU add twice, as the hardware does. The
+  branch's oracle rounded once then; main's two-rounding model came with the rebase, and the oracle now keeps only it.
+  On `67b8926b`, two mixed-broadcast cases differed by one ULP in the FPU add (`row_a_col_b_act` 2 of 60 tiles,
+  `row_a_col_b_split` 3 of 480), and the four mixed configurations failed: 4 failed, 1 passed. The same command passed
+  on `b9d8e2f4`: 5 passed. A probe found the device output equal to the two-rounding model at every element on
+  `67b8926b`, in both factories, and equal to the branch's oracle at every element on `b9d8e2f4`.
+- **Tensor-scalar, red then green.** Before the code, the four configurations fail, because every op binds the Metal
+  2.0 kernels: 4 failed, 1 passed. With the code, all pass: 5 passed. The cases include 0.1, which bf16 cannot hold:
+  the golden takes the host's rounding to nearest even.
+- **A plant in the borrow decision beside a scalar.** A `legacy_borrows_output_shard` that returns false for a scalar
+  fails all four configurations on `scalar_borrowed_a_2_shards` alone: the reader walks the NoC where the anchored walk
+  is expected. `scalar_borrowed_a` passes, because both decisions give it the same cluster count. That run: 4 failed.
+  With the plant removed, 5 passed.
+- **The scalar suite runs native.** One process per case: 27 of 27 pass with the native path on, and the compile
+  commands of all 27 cases carry `-DB_VALUE_FROM_SCALAR=1`. With `TTNN_QSR_NATIVE=0`, 8 of 8 chosen cases pass and bind
+  only Metal 2.0 kernels. The program-cache test is one of the 27: the same scalar adds no cache entry, and a new
+  scalar adds one.
+- **Module and suites**, native on, before the last edits to comments, docs, one gate check and one assert, and
+  before one new test case: the native module 193 passed, 1 skipped, 2 strict expected failures (both pass since
+  #62954); no_bcast 104 passed, 2 expected failures; resnet_add 10; descriptor_cache_hit 4; bcast 134; scalar 27;
+  activation formats 112 passed and 10 failed, the same 10 BFP8 and BFP4 cases as at the base. With
+  `TTNN_QSR_NATIVE=0`: the module 1 passed, 195 skipped; no_bcast 104 passed, 2 expected failures; bcast 134; scalar
+  27.
+- **After those edits**, the tensor-scalar tests pass again (5 passed, with the new case), and the scalar suite
+  passes (27 passed).
+- **Dense programs**: the 30 disassemblies equal the baseline's, taken after the batch-size change, once the
+  comparison script masks objdump's trailing label notes and the `.LM` label numbers: IDENTICAL.
+- **clang-tidy**: 0 findings in the factory and the gate, before and after those edits. On scratch copies with a
+  planted `else` after an early return, it finds 2 and 3, so the instrument works.
+
+---
+
+## 4. Planted defects
+
+Each plant broke what the table names, and the named test caught it. Each revert built, and the test passed again. The
+first rows ran before the rebase, on the commits that the table names. The last six ran after it, on the fp32 change.
+Each changed a kernel source only, so an edit reverted it, with no host build.
+
+| Commit | Plant | What it broke | Caught by | Result |
+|---|---|---|---|---|
+| the batch size is the max batch size, beside every placement | the SFPU kernel's DM batch fixed at 8 | the settings line shows `dm_batch=8` for the SFPU kernel | `test_native_tuning_log_names_each_source[name=rule]` | 1 failed; 6 passed after the revert |
+| outer-dim broadcast runs native | b's N stride without the `bN > 1` factor | 11 cases; `outer_b` 30 of 60 tiles | `test_native_outer_broadcast_matches_the_oracle[rule]` | 1 failed; 1 passed after the revert |
+| ROW broadcast runs native | the packer's RELU kept on beside a subtile broadcast | `row_b/relu` 60 of 60 tiles | `test_native_row_broadcast_matches_the_oracle[rule]` | 1 failed; 1 passed after the revert |
+| binary_ng tests: check each broadcast case's borrowing; uneven shards and fast multiply beside ROW | `eligible` returns false at once, so no anchor | the reader walks the NoC: 4 outer-dim cases and 3 ROW cases fail the walk check, and every value stays exact | the walk check in the outer-dim and ROW tests at `[rule]` | 1 failed in each; after the revert the outer-dim test passed, and the module run passed the ROW test |
+| same commit | the FPU kernel's per-batch re-init skipped beside a ROW b | 7 ROW cases wrong at `[R1C1W1]`, `row_b` 60 of 60 tiles | `test_native_row_broadcast_matches_the_oracle[R1C1W1]` | 1 failed; 1 passed after the revert |
+| COL and SCALAR broadcast, and a one-element tensor, run native | pad slots allowed beside a held operand | `col_b_uneven_shard` walks with pad slots; at `[R1C1W1]` also 3 L1 cases, and `col_b_uneven_shard` 20 of 420 tiles | the walk check in `test_native_held_broadcast_matches_the_oracle` | 2 failed; 2 passed after the revert. With the factory's `TT_FATAL` for it: 2 failed, then 2 passed |
+| same commit | the reader reads a held page only for the first tile of each tile counter | 8 held cases, `col_b_shard_walk` 384 of 512 tiles | `test_native_held_broadcast_matches_the_oracle[rule]` | 1 failed; 1 passed after the revert |
+| same commit | the compute expands only a held operand's first page | the same 8 cases, the same counts | `test_native_held_broadcast_matches_the_oracle[rule]` | 1 failed; 1 passed after the revert |
+| same commit | the VALUE fill stores through the cached address, outside `scoped_write_lock` | all 11 b-side VALUE cases, every tile (`value_b` 60 of 60) | `test_native_value_broadcast_matches_the_oracle[rule]` | 1 failed; 1 passed after the revert |
+| same commit | a held compute batch takes the full batch size, so it can cross a multiple of it | `col_b_split/multiply` 324 of 448 tiles at `[rule]` | `test_native_held_broadcast_matches_the_oracle[rule]` and `[R1C1W1]` | 2 failed; 2 passed after the revert |
+| fp32 ROW, COL and SCALAR broadcast by a reader fill | the reader skips the b fill | the 11 cases with a filled b, every tile (`row_b/fp32/add` 60 of 60) | `test_native_filled_broadcast_matches_the_oracle[rule]` | 1 failed; 1 passed after the revert |
+| same commit | the b fill writes entry 0 of a batch only | `col_b_split/fp32` 224 of 448 tiles, `row_b_full_batches/fp32` 192 of 448, `scalar_b_slabs/fp32` 128 of 256 | the same test | 1 failed; 1 passed after the revert |
+| same commit | the b fill steps one entry, not one ring stride | the same three cases: 192, 160 and 96 tiles | the same test | 1 failed; 1 passed after the revert |
+| same commit | the reader skips the a fill | the 6 cases with a filled a, every tile (`row_a/fp32` 60 of 60, `row_a_full_batches/fp32` 448 of 448) | the same test | 1 failed; 1 passed after the revert |
+| same commit | the a fill writes entry 0 of a batch only | `row_a_full_batches/fp32` 192 of 448 tiles, `scalar_a_slabs/fp32` 128 of 256 | the same test | 1 failed; 1 passed after the revert |
+| same commit | the a fill steps one entry, not one ring stride | the same two cases: 160 of 448 and 96 of 256 tiles | the same test | 1 failed; 1 passed after the revert |
+
+---
 
 # ► Week of 2026-10-26 — batching beside DRAM
 
@@ -2191,15 +2868,15 @@ columns stay. (`F#` in the review-findings doc is an unrelated namespace.)
 | 1.5 | F5 | fp32 + SFPU (divide) | **bit-exact oracle expires here** |
 | 1.6 | F7 | activations (lhs/rhs/post) | re-measure cyc/tile; `binary_tiles_init` added cost since our branch point |
 | **2.0** | — | **milestone 2 — once F7 lands** | dtype/layout/memory/activation-complete for whole-tile operands |
-| 2.1 | F13 | **outer-dim broadcast** | **a regression, not a feature** — `kernels_dfb/` has it, `kernels_qsr/` lost it; until it lands every broadcast `add` falls back |
-| 2.2 | F8 | subtile broadcast ROW/COL/SCALAR | gated on `#51291` |
-| 2.3 | F9 | mixed broadcast | keep the ROW-via-LLK / COL-via-reader-fill hybrid |
-| 2.4 | F10 | tensor-scalar | writer fills `in1` once |
+| 2.1 | F13 | **outer-dim broadcast — done** | each operand is read through its Map, a cursor per tile counter, in bf16 and fp32; a dense program compiles to the same instructions |
+| 2.2 | F8 | subtile broadcast ROW/COL/SCALAR — done | bf16 by `unary_bcast`, fp32 by a reader fill; COL and SCALAR held, read and expanded once per page change; a tensor whose every dim is 1 is one value, in bf16 and fp32 |
+| 2.3 | F9 | mixed broadcast — done | bf16 and fp32; the ROW operand as ROW, the COL operand held; in fp32 the reader fills both |
+| 2.4 | F10 | tensor-scalar — done | bf16 and fp32; the reader fills one full tile per Neo from the packed scalar; the writer stays output-only |
 | 2.5 | F14 | **per-operand reader allocation** | **emulator-only** — no roofline gain (per-core reads are `T/2` either way); the case is DRAM/NoC locality, which craq-sim cannot price. Hypothesis: tile-split pairs `in0[k]`/`in1[k]` on the **same bank**. Proportional allocation matters from F4 (mixed layouts) onward, not just broadcast. STRIDED rule limits splits to `p in {1,2,4}` at `C=4` |
 | 2.6 | F15 | **in-flight concurrency** (`implicit_sync`, ring depth, batching) | **batching PULLED FORWARD and measured on craq-sim: 1.81x at `1,1,1`, n=1 -> n=8** (research §5.0.8-§5.0.13) — the "no latency to hide" reasoning held for `implicit_sync` and ring depth, not for batching. **The two knobs ship together.** Dataflow batching works at every clean `(R,C,W)` with a counter-major walk (a batch from one counter strides by `num_tcs * num_threads`; 260 runs bit-exact). Compute batching is correct only at ring stride 1 until tt-metal#56194 lands. **The deliverable is `4,4,2` n=8: 26.56 cyc/tile measured vs n=1's 44.00 on the same basis — 1.66x — blocked only by #56194**, which therefore gates the op's largest available speedup. `2,2,2` n=8 (48.70 projected) is an engine-constrained option. **Above stride 1 compute batching is not "blocked" — it DATA-CORRUPTS, silently.** At `2,2,2` n=8 the dataflow half is bit-exact; the compute half writes 50% of each batch to the wrong L1 offset and returns wrong data with no error, hang or warning. Our factory `TT_FATAL`s so the corruption cannot escape, which is the only reason it looks like a refusal. ONE bug: the metal LLK pack path adds +1 entry per tile where the cursor converter divides by `stride_size_tiles`, so a batch of n at stride S covers only `ceil(n/S)` slots (**tt-metal#56194**, `hw/ckernels/quasar/metal/llk_api/llk_pack_tile_api.h:58-74`). `implicit_sync` and ring depth remain emulator-only, same campaign as F14. One axis, not three (`capacity >= 2n`). Writer batching is a known negative |
-| **3.0** | — | **milestone 3 — once F10 lands** | broadcast-complete; the rest is the long tail |
+| **3.0** | — | **milestone 3 — reached 2026-10-31** | broadcast-complete; the rest is the long tail |
 | 3.1 | F11 | row-major | 16-byte RM shard-width alignment |
-| 3.2 | F12 | where / quantization / int32 | own kernel families; int32 blocked on the DFB-compute bug |
+| 3.2 | F12 | where / quantization / int32 | own kernel families; int32 needs unpack-to-Dest for Int32 (it would unpack through SrcA, which Quasar does not support; ttsim v1.18.0, 2026-12-15) |
 | 3.3 | F6 | MX formats | **last**; cost is dominated by work outside this op |
 
 **The boundaries are where the op changes kind.** Milestone 1 is "the same op, wider" — more dtypes,
@@ -2212,10 +2889,10 @@ layout, op families with their own kernels, and a format TTNN cannot represent y
 **F13 opens Milestone 2 because it is a regression, not a feature.** `SubtileBroadcastType::NONE` compares H
 and W only, so outer dims are a separate axis that a `no_bcast` kernel still has to carry — the shared
 `kernels_dfb/` path does, and `kernels_qsr/` lost it when Task 4 collapsed the stride cascade (an
-unmandated narrowing of the copy; design §3.4.1). Correctness is safe today — the gate rejects those
-shapes, the fallback runs, verified bit-exact — but **every broadcast `add` gets zero benefit from the
+unmandated narrowing of the copy; design §3.4.1). Correctness was safe — the gate rejected those
+shapes, the fallback ran, verified bit-exact — but **every broadcast `add` got zero benefit from the
 native path**, and leading-dim broadcast is common (bias add, residual with a unit batch dim). That
-caps the reachable model-level win. It sits with the other broadcast work rather than being ranked
+capped the reachable model-level win. It sits with the other broadcast work rather than being ranked
 against it — which is also what makes Milestone 3's "broadcast-complete" literally true.
 
 **Cross-cutting, before any of this is production-ready:** validate fast dispatch for DFB-bearing specs,
@@ -2456,7 +3133,7 @@ Milestone-0 or phase-1 work** — it is the first follow-on *after* the criterio
 | F9 | **Mixed broadcast** | Preserve the ROW-via-LLK / COL-via-reader-fill hybrid |
 | F10 | **Tensor-scalar** | Writer fills `in1` once; same fence dependency as F8 |
 | F11 | **Row-major** | Quasar needs explicit 16-byte RM shard-width alignment |
-| F12 | **where / quantization / int32** | Furthest out; int32 blocked on a DFB-compute bug |
+| F12 | **where / quantization / int32** | Furthest out; int32 needs unpack-to-Dest for Int32 (SrcA cannot take it on Quasar) |
 
 **Cross-cutting, before any of this is production-ready:** validate **fast dispatch** for DFB-bearing specs,
 then the hardening pass — strict gate, CI wiring, env-var default flip, knobs into the program hash.

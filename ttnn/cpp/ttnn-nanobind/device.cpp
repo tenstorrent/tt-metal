@@ -4,7 +4,7 @@
 
 #include "ttnn-nanobind/device.hpp"
 
-#include <tt-metalium/device_types.hpp>
+#include <tt-metalium/vocabulary/device_types.hpp>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -37,21 +37,25 @@
 #include "ttnn/device.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 // #include "ttnn/operations/experimental/auto_format/auto_format.hpp" // TODO_NANOBIND
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/memory_reporter.hpp>
-#include <tt-metalium/mesh_command_queue.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
+#include <tt-metalium/utils/runtime_config.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
+#include <tt-metalium/observability/memory_reporter.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/experimental/kernel_cache.hpp>
 #include <tt-metalium/experimental/operation_timeout.hpp>
 #include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/realtime_profiler.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
 using namespace tt::tt_metal;
 namespace nb = nanobind;
@@ -115,7 +119,8 @@ void ttnn_device(nb::module_& mod) {
         [](ttnn::MeshDevice* device) { ttnn::deallocate_buffers(device); },
         nb::arg("device"),
         R"doc(
-        Deallocate all buffers associated with Device handle
+        Deallocate all buffers associated with Device handle. Also clears the program cache, since cached
+        programs keep their kernel binaries in device buffers.
     )doc");
 }
 
@@ -787,20 +792,41 @@ void device_module(nb::module_& m_device) {
     m_device.attr("DEFAULT_TRACE_REGION_SIZE") = nb::int_(DEFAULT_TRACE_REGION_SIZE);
     m_device.attr("DEFAULT_WORKER_L1_SIZE") = nb::int_(DEFAULT_WORKER_L1_SIZE);
 
+    // These take an optional device. Without one they read the process-default context, which is wrong for a device
+    // opened from another MetalEnv, so pass the device whenever one is in scope.
     m_device.def(
         "get_max_worker_l1_unreserved_size",
-        &tt::tt_metal::hal::get_max_worker_l1_unreserved_size,
-        "Return the maximum size of the worker L1 unreserved memory.");
+        [](std::optional<MeshDevice*> device) -> uint32_t {
+            return device.has_value() ? tt::tt_metal::experimental::get_device_properties(**device)
+                                            .max_worker_node_local_mem_unreserved_size()
+                                      : tt::tt_metal::hal::get_max_worker_l1_unreserved_size();  // hal-allow: no-device
+                                                                                                 // fallback for Python
+        },
+        nb::arg("device") = nb::none(),
+        "Return the maximum size of the worker L1 unreserved memory. Pass `device` to query that device; otherwise "
+        "the process-default context is used.");
 
     m_device.def(
         "get_dram_alignment",
-        &tt::tt_metal::hal::get_dram_alignment,
-        "Return the DRAM alignment requirement in bytes for the current architecture.");
+        [](std::optional<MeshDevice*> device) -> uint32_t {
+            return device.has_value()
+                       ? tt::tt_metal::experimental::get_device_properties(**device).dram_alignment()
+                       : tt::tt_metal::hal::get_dram_alignment();  // hal-allow: no-device fallback for Python
+        },
+        nb::arg("device") = nb::none(),
+        "Return the DRAM alignment requirement in bytes. Pass `device` to query that device; otherwise the "
+        "process-default context is used.");
 
     m_device.def(
         "get_l1_alignment",
-        &tt::tt_metal::hal::get_l1_alignment,
-        "Return the L1 alignment requirement in bytes for the current architecture.");
+        [](std::optional<MeshDevice*> device) -> uint32_t {
+            return device.has_value()
+                       ? tt::tt_metal::experimental::get_device_properties(**device).node_local_mem_alignment()
+                       : tt::tt_metal::hal::get_l1_alignment();  // hal-allow: no-device fallback for Python
+        },
+        nb::arg("device") = nb::none(),
+        "Return the L1 alignment requirement in bytes. Pass `device` to query that device; otherwise the "
+        "process-default context is used.");
 
     m_device.def(
         "get_optimal_dram_bank_to_logical_worker_assignment",

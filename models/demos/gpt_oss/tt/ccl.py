@@ -27,7 +27,11 @@ class CCLManager:
         self.barrier_idx = 0
 
     def _init_subdevice(self):
-        compute_grid_size = ttnn.CoreCoord(8, 8)
+        # The semaphores below must exist on every core a CCL op may pick as a worker: reduce_scatter_minimal_async and
+        # all_gather_async choose their workers from the whole worker grid (11x10 on Blackhole), and a global semaphore
+        # is created and zeroed only on its own cores. A fixed 8x8 grid left the workers outside it polling whatever an
+        # earlier op or process left at the semaphore address (wrong / NaN all-reduce rows; tests/unit/test_ccl_manager.py).
+        compute_grid_size = self.mesh_device.compute_with_storage_grid_size()
         self.ccl_cores = ttnn.CoreRangeSet(
             {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(compute_grid_size.x - 1, compute_grid_size.y - 1))}
         )
@@ -118,20 +122,34 @@ class CCLManager:
             return (self.get_decode_boundary(hidden_size), site)
         return None
 
-    def get_decode_expert_stream(self, hidden, inter_pad, top_k, swiglu_limit, alpha):
+    def get_decode_expert_stream(
+        self, hidden, inter_pad, top_k, swiglu_limit, alpha, weight_dtype=ttnn.bfloat4_b, down_dtype=None
+    ):
         """Routed-expert stream ops (fused_decode/stream.py) and their persistent buffers, shared by every decoder
-        layer's decode path: the [k, I_pad] BF16 row-major activation and the flat partial sum (get_decode_partial)."""
-        key = (hidden, inter_pad, top_k)
+        layer's decode path with these expert weights (weight_dtype; down_dtype for the down stream, default the
+        same): the [k, I_pad] BF16 row-major activation and the flat partial sum (get_decode_partial), shared by every
+        weight dtype too."""
+        down_dtype = down_dtype or weight_dtype
+        key = (hidden, inter_pad, top_k, weight_dtype, down_dtype)
         if key not in self._decode_expert_stream:
             from .fused_decode.config import DOWN_STREAM_READERS, GATE_UP_STREAM_READERS
             from .fused_decode.stream import ExpertDownStream, ExpertGateUpStream
 
             self._decode_expert_stream[key] = {
                 "gate_up": ExpertGateUpStream(
-                    self.mesh_device, hidden, inter_pad, top_k, swiglu_limit, alpha, readers=GATE_UP_STREAM_READERS
+                    self.mesh_device,
+                    hidden,
+                    inter_pad,
+                    top_k,
+                    swiglu_limit,
+                    alpha,
+                    readers=GATE_UP_STREAM_READERS,
+                    weight_dtype=weight_dtype,
                 ),
-                "down": ExpertDownStream(self.mesh_device, hidden, inter_pad, top_k, readers=DOWN_STREAM_READERS),
-                "act": self._persistent_zeros((top_k, inter_pad), ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG),
+                "down": ExpertDownStream(
+                    self.mesh_device, hidden, inter_pad, top_k, readers=DOWN_STREAM_READERS, weight_dtype=down_dtype
+                ),
+                "act": self._decode_expert_act(top_k, inter_pad),
                 "partial": self.get_decode_partial(hidden),
             }
         return self._decode_expert_stream[key]
@@ -147,6 +165,15 @@ class CCLManager:
             memory_config=memory_config,
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
         )
+
+    def _decode_expert_act(self, top_k, inter_pad):
+        """[k, I_pad] BF16 row-major L1 activation between the routed gate|up and down streams (every layer)."""
+        key = ("expert_act", top_k, inter_pad)
+        if key not in self._decode_stream_buffers:
+            self._decode_stream_buffers[key] = self._persistent_zeros(
+                (top_k, inter_pad), ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG
+            )
+        return self._decode_stream_buffers[key]
 
     def get_decode_partial(self, hidden):
         """Flat BF16 partial sum (fused_decode/boundary.py: value h at byte 2 h of a [1, 1, 32, 32 * pages] tile tensor

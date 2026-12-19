@@ -59,7 +59,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR         = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT            = params.TILE_CNT;
     const std::uint32_t num_faces           = params.num_faces;
     const bool UNPACK_TRANSPOSE_FACES       = params.UNPACK_TRANSPOSE_FACES;
@@ -90,9 +89,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             // Math-isolate assumes unpack-to-Dest data is ready and issues no handshake.
             // Otherwise set unavoidable valid bits for SrcA and, with fp32 Dest, SrcB.
-            if constexpr (!unpack_to_dest)
+            // The unpack LLK sends only a 32-bit input to Dest; any other (e.g. UInt8) still goes through SrcA.
+            constexpr std::uint32_t in_format = ckernel::to_underlying(TYPECAST_IN_FORMAT);
+            if constexpr (!(unpack_to_dest && ckernel::unpacker::is_32bit_input(in_format, in_format)))
             {
-                _perf_unpack_loop_set_valid<true /*set_a*/, is_fp32_dest_acc_en /*set_b*/>(num_faces * TILE_CNT * LOOP_FACTOR /*iterations*/);
+                _perf_unpack_stream_set_valid<true /*set_a*/, is_fp32_dest_acc_en /*set_b*/, PERF_RUN_TYPE>(num_faces * TILE_CNT * LOOP_FACTOR /*iterations*/);
             }
         }
         else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
@@ -128,7 +129,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const std::uint32_t num_faces   = params.num_faces;
 #endif
@@ -156,7 +156,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
-        if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && perf_mock_mop<PERF_RUN_TYPE>()) // Wormhole: one MOP stream (perf.h)
+        {
+            if (unpack_to_dest && is_32bit_input(formats.math, formats.math))
+            {
+                _perf_math_unpack_to_dest_handshakes(LOOP_FACTOR /*loops*/, TILE_CNT /*tiles*/, MAX_TILES_DEST /*dst_count*/);
+            }
+            else
+            {
+                _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(num_faces * TILE_CNT * LOOP_FACTOR);
+            }
+        }
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
@@ -176,32 +187,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
             }
         }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::L1_CONGESTION)
-        {
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
-            {
-                for (std::uint32_t block_start = 0; block_start < TILE_CNT; block_start += MAX_TILES_DEST)
-                {
-                    const std::uint32_t block_tiles = std::min(TILE_CNT - block_start, MAX_TILES_DEST);
-                    for (std::uint32_t block_tile = 0; block_tile < block_tiles; ++block_tile)
-                    {
-                        if constexpr (unpack_to_dest)
-                        {
-                            // Unpack-to-Dest datacopy only acknowledges Dest; it copies no data.
-                            _llk_math_eltwise_unary_datacopy_<data_copy_type, DST_SYNC, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
-                                block_tile, formats.math, formats.math);
-                        }
-                        else
-                        {
-                            // Release the SrcA/SrcB valid bits consumed by unpack.
-                            _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(num_faces /*iterations*/);
-                        }
-                    }
-                }
-            }
-        }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
+            // Mirrors the unpack side: only a 32-bit input skips the SrcA -> Dest datacopy.
+            constexpr std::uint32_t in_format = ckernel::to_underlying(TYPECAST_IN_FORMAT);
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
                 for (std::uint32_t block_start = 0; block_start < TILE_CNT; block_start += MAX_TILES_DEST)
@@ -209,7 +198,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     const std::uint32_t block_tiles = std::min(TILE_CNT - block_start, MAX_TILES_DEST);
                     for (std::uint32_t block_tile = 0; block_tile < block_tiles; ++block_tile)
                     {
-                        if constexpr (!unpack_to_dest)
+                        if constexpr (!(unpack_to_dest && is_32bit_input(in_format, in_format)))
                         {
                             LLK_ASSERT(block_tile < MAX_TILES_DEST, "block_tile exceeds max dest tiles");
                             _llk_math_eltwise_unary_datacopy_<data_copy_type, DST_SYNC, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
@@ -278,7 +267,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const std::uint32_t num_faces   = params.num_faces;
     const auto& buffer_Res          = params.buffer_Res;
@@ -292,7 +280,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
-        if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::L1_CONGESTION)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
@@ -303,6 +291,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         LLK_ASSERT(block_tile < MAX_TILES_DEST, "block_tile exceeds max dest tiles");
                         _llk_pack_<DST_SYNC, is_fp32_dest_acc_en, ckernel::PackMode::Default>(block_tile, L1_ADDRESS(buffer_Res[block_start + block_tile]));
+                    }
+                    // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
+                    if constexpr (PERF_PACK_SECTION_RELEASE)
+                    {
+                        _llk_pack_dest_section_done_<DST_SYNC, is_fp32_dest_acc_en>();
                     }
                 }
             }
