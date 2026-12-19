@@ -54,13 +54,28 @@ def tokens_for_plugin(n_blocks: int, block: int, max_num_seqs: int) -> int:
     return (n_blocks - max_num_seqs) * block
 
 
-def check_reserve(free_bytes: int, n_blocks: int, block_bytes: int, reserve: int | None = None) -> str:
-    """After the KV pool, decode build and snapshot pool: raise if less than the reserve is left free."""
+def check_mode() -> str:
+    """NEMOCHONK_RESERVE_CHECK: "early" (default) raises at allocate_kv_cache (KV pool + decode build + snapshot pool,
+    BEFORE the decode traces) and only logs after the warm-up decode traces; "late" logs early and raises after the
+    traces, i.e. against the free DRAM the server really runs with (served_mem 60abb7a: 2.880 GiB early, 1.061 after
+    the traces' 1.492 GiB)."""
+    m = os.environ.get("NEMOCHONK_RESERVE_CHECK", "early")
+    if m not in ("early", "late"):
+        raise ValueError(f"NEMOCHONK_RESERVE_CHECK={m!r}: early or late")
+    return m
+
+
+def check_reserve(free_bytes: int, n_blocks: int, block_bytes: int, reserve: int | None = None,
+                  stage: str = "decode build and snapshot pool", strict: bool = True) -> str:
+    """After the KV pool, decode build and snapshot pool (stage) [and the decode traces]: raise (strict) if less than
+    the reserve is left free; else return the accounting line (marked BELOW RESERVE when not strict)."""
     reserve = reserve_bytes() if reserve is None else reserve
     msg = (f"DRAM free per chip after KV pool ({n_blocks} blocks x {block_bytes / 2**10:.0f} KB = "
-           f"{n_blocks * block_bytes / GIB:.3f} GiB), decode build and snapshot pool: {free_bytes / GIB:.3f} GiB "
+           f"{n_blocks * block_bytes / GIB:.3f} GiB), {stage}: {free_bytes / GIB:.3f} GiB "
            f"(min(free, largest block) x banks); reserve for prefill activations {reserve / GIB:.3f} GiB")
     if free_bytes < reserve:
+        if not strict:
+            return msg + f" -- BELOW RESERVE (log only; NEMOCHONK_RESERVE_CHECK={check_mode()})"
         raise RuntimeError(
             "NemoChonk KV pool does not fit: " + msg + ". Lower --max-model-len (the pool floor is one request at "
             "max_model_len), NEMOCHONK_SNAPSHOTS (GDP prefix snapshots), or NEMOCHONK_DRAM_RESERVE_GIB (only with a "

@@ -40,6 +40,7 @@ class Peak:
 
     def reset(self):
         self.max_al, self.min_lg, self.op, self.n, self.t = 0, None, None, 0, time.perf_counter()
+        self.start_al = None  # allocated per bank at entry: max_al - start_al is what the phase needs free
 
     def hook(self, operation, args, kwargs, output):
         _, _, al, _, lg = view(self.mesh)
@@ -50,8 +51,10 @@ class Peak:
 
     def line(self, label=None):
         nb, tot, al, fr, lg = view(self.mesh)
+        st = al if self.start_al is None else self.start_al
         return (f"[nemochonk] mem peak {label or self.label}: {self.n} ops, max alloc per bank {self.max_al / MB:.1f} MB "
-                f"(+{(self.max_al - al) / MB:.1f} over the end state; at {self.op}), min largest free "
+                f"(+{max(0, self.max_al - st) / MB:.1f} over the start = {max(0, self.max_al - st) * nb / 2**30:.3f} "
+                f"GiB per chip; +{(self.max_al - al) / MB:.1f} over the end state; at {self.op}), min largest free "
                 f"{(self.min_lg or 0) / MB:.1f} MB; end {fmt((nb, tot, al, fr, lg))} "
                 f"({time.perf_counter() - self.t:.1f} s)")
 
@@ -59,6 +62,7 @@ class Peak:
         # post-op hooks run only on the slow Operation path: with enable_fast_runtime_mode (the default) FastOperation
         # skips them and every peak read "0 ops, max alloc 0.0" (served_mem 08:24Z). Slow mode inside the phase only.
         self.reset()
+        self.start_al = view(self.mesh)[2]
         self._fast = ttnn.CONFIG.enable_fast_runtime_mode
         ttnn.CONFIG.enable_fast_runtime_mode = False
         self._cm = ttnn.register_post_operation_hook(self.hook)

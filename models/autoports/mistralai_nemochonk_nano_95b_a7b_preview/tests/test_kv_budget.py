@@ -40,6 +40,23 @@ def main():
         ok = False
     except RuntimeError as e:
         print(f"RES below reserve raises: {str(e)[:120]}...")
+    # check modes (NEMOCHONK_RESERVE_CHECK): not strict -> logs BELOW RESERVE instead of raising; served_mem 60abb7a
+    # after the decode traces: 1.061 GiB free vs the 1.2 reserve
+    ok &= kb.check_mode() == "early"
+    m = kb.check_reserve(int(1.061 * G), 8208, BLOCK_BYTES, stage="decode build, snapshot pool and decode traces",
+                         strict=False)
+    print("RES " + m)
+    ok &= "BELOW RESERVE" in m and "decode traces" in m
+    ok &= "BELOW" not in kb.check_reserve(int(1.26 * G), 8208, BLOCK_BYTES, strict=False)
+    os.environ["NEMOCHONK_RESERVE_CHECK"] = "late"
+    ok &= kb.check_mode() == "late"
+    os.environ["NEMOCHONK_RESERVE_CHECK"] = "bogus"
+    try:
+        kb.check_mode()
+        ok = False
+    except ValueError:
+        pass
+    del os.environ["NEMOCHONK_RESERVE_CHECK"]
     print(f"RES kv_budget {'PASS' if ok else 'FAIL'}")
     return ok
 

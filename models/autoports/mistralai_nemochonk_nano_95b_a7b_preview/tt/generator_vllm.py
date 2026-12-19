@@ -213,8 +213,10 @@ class NemoChonkForCausalLM:
             _log(f"prefix caching: GDP snapshot pool {self.prefix.snaps.capacity}")
         from .mqa import cache as mc
 
-        # fail startup here (before warm-up) if the prefill reserve does not fit (tt/kv_budget.py)
-        _log(kv_budget.check_reserve(dram_free_bytes(self.mesh_device), num_blocks, mc.bytes_per_block()))
+        # fail startup here (before warm-up) if the prefill reserve does not fit (tt/kv_budget.py); with
+        # NEMOCHONK_RESERVE_CHECK=late this one only logs and the check after the decode traces raises
+        _log(kv_budget.check_reserve(dram_free_bytes(self.mesh_device), num_blocks, mc.bytes_per_block(),
+                                     strict=kv_budget.check_mode() == "early"))
         return self.kv_cache
 
     # ------------------------------------------------------------------ device grammar (plugin contract)
@@ -452,6 +454,12 @@ class NemoChonkForCausalLM:
     def warmup_model_decode(self, kv_cache=None, max_batch_size=None, num_blocks=None, can_sample_on_device=None,
                             enable_trace=True, **kwargs):
         self.gen.prepare_traces()
+        # the free DRAM the server runs prefills with: the decode traces take ~1.5 GiB per chip (served_mem 60abb7a)
+        from .mqa import cache as mc
+
+        _log(kv_budget.check_reserve(dram_free_bytes(self.mesh_device), self._num_kv_blocks, mc.bytes_per_block(),
+                                     stage="decode build, snapshot pool and decode traces",
+                                     strict=kv_budget.check_mode() == "late"))
 
     def release_request(self, slot):
         # GDP state is reinitialised by the next prefill into that slot (start_pos 0 ignores old contents)
