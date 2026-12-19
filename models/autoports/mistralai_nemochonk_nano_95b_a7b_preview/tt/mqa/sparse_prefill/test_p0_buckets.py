@@ -259,17 +259,19 @@ def main():
                     for i in range(m.shape[0]):
                         sel[first + i] = m[i]
                 P.DEBUG_KEEP = None
-                ov = []
+                ov, ovb = [], []
                 for c0 in range(0, n, 256):
                     c1 = min(n, c0 + 256)
                     pos = torch.arange(p0 + c0, p0 + c1)
                     L_ = p0 + c1
-                    g8 = G.select(G.index_scores(Pr8["qI"][p0 + c0:p0 + c1], Pr8["wI"][p0 + c0:p0 + c1],
-                                                 Pr8["kI"][:L_]), pos)
+                    sc8 = G.index_scores(Pr8["qI"][p0 + c0:p0 + c1], Pr8["wI"][p0 + c0:p0 + c1], Pr8["kI"][:L_])
+                    g8 = G.select(sc8, pos)
+                    g8b = select_bf16(sc8, pos)  # the CPU bound: fp8 inputs, bf16-rounded scores, ties kept
                     for j, ps in enumerate(pos.tolist()):
                         if ps + 1 > G.I_TOPK and ps in sel:
                             d = sel[ps][:L_]
                             ov.append(float((d & g8[j]).sum()) / float(g8[j].sum()))
+                            ovb.append(float((g8b[j] & g8[j]).sum()) / float(g8[j].sum()))
                             if ov[-1] < 0.9 and len([o for o in ov if o < 0.9]) <= 6:
                                 dk = torch.nonzero(sel[ps]).flatten()
                                 print(f"LOWOV {tag} pos {ps}: overlap {ov[-1]:.4f}; device keeps {int(sel[ps].sum())} "
@@ -280,7 +282,8 @@ def main():
                     ovt = torch.tensor(ov)
                     print(f"OVERLAP {tag}: device (stable) selection vs the fp8-indexer golden's, rows {len(ov)}: "
                           f"mean {ovt.mean():.5f} min {ovt.min():.5f} p01 {ovt.quantile(0.01):.5f}; rows < 0.9: "
-                          f"{int((ovt < 0.9).sum())}", flush=True)
+                          f"{int((ovt < 0.9).sum())}; CPU bound (fp8 inputs, bf16 scores, ties kept): mean "
+                          f"{torch.tensor(ovb).mean():.5f} min {torch.tensor(ovb).min():.5f}", flush=True)
             c1 = cache_rows(p0 + n)
             y0, t0c = run(p0, n, "0")
             y0b, t0 = run(p0, n, "0")
@@ -300,6 +303,10 @@ def main():
             print(f"REF8 {tag}: vs golden with the fp8 indexer: stable pcc {ac8['stable'][0]:.6f} gain "
                   f"{ac8['stable'][1]:.5f} | default pcc {ac8['default'][0]:.6f} gain {ac8['default'][1]:.5f}; fp8 vs "
                   f"fp32-selection golden: pcc {pcc(y8, yr):.6f} gain {gain(y8, yr):.5f}", flush=True)
+            yb8 = ref_y(W, Pr8, p0, n, bf16_sel=True)
+            print(f"REF8B {tag}: golden with the fp8 indexer and bf16-rounded scores (ties kept) vs the fp8 golden: "
+                  f"pcc {pcc(yb8, y8):.6f} gain {gain(yb8, y8):.5f}; device stable vs it: pcc {pcc(y1, yb8):.6f} "
+                  f"gain {gain(y1, yb8):.5f}", flush=True)
             if p0 + n > G.I_TOPK:  # the bound past I_TOPK keys: |gain - 1| < 1e-3 vs the fp8-indexer golden
                 for k, (pc, g) in ac8.items():
                     if abs(g - 1) >= 1e-3:
