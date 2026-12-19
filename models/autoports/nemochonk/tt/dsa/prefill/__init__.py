@@ -133,6 +133,7 @@ def bind(
     dual_sender=False,
     fast_scatter=False,
     four_scatter=False,
+    four_consume=False,
     share_short=False,
     local_kv=False,
     local_index=0,
@@ -521,6 +522,16 @@ def bind(
     for earlier, later in reuse.items():
         aliases.setdefault(later, []).extend([earlier, *aliases.pop(earlier, ())])
 
+    if four_consume:
+        assert parallel_select and interleave_rows and local_index and short_direct
+        assert pos.shape[-1] <= 256 and not scan_epochs
+        assert tokens == 384 and n == 96 and queries == shards == 4 and kv.shape[-1] == 512
+        assert not (half_index or half_attention or sfpu_keys or sample_threshold or cold_segments)
+        # UNPACK retains one previous LOGITS page via a third credit queue
+        # in the same 16 KiB allocation. No additional tile storage.
+        assert 7 in aliases[21] and 34 in aliases[21]
+        aliases[21].append(54)
+
     tail_six = overlay.tail if overlay is not None else 0
     has_down = tail_six and overlay.down
     if tail_six:
@@ -539,7 +550,7 @@ def bind(
         )
         formats = [fmt]
         for alias in aliases.get(index, ()):
-            wide = alias in (7, 28, 29, 30, 31, 33, 34)
+            wide = alias in (7, 28, 29, 30, 31, 33, 34, 54)
             formats.append(
                 ttnn.CBFormatDescriptor(
                     buffer_index=alias,
@@ -738,6 +749,8 @@ def bind(
     if four_scatter:
         assert fast_scatter and tokens == 384 and n == 96 and not cold_segments
         cache_options.append(("NEMO_FOUR_SCATTER", "1"))
+    if four_consume:
+        cache_options.append(("NEMO_FOUR_CONSUME", "1"))
     if align_cutoff:
         assert multicast_index and screen_rows and share_cutoff
         cache_options.append(("ALIGN_CUTOFF", "1"))

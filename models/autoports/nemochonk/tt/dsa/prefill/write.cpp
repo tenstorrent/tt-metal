@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "selection.hpp"
+#ifdef NEMO_FOUR_CONSUME
+#include "four_consume.hpp"
+#endif
 #ifdef PARALLEL_SELECT
 #include "parallel_select.hpp"
 #endif
@@ -447,7 +450,37 @@ inline void index(
 #endif
                 invalidate_l1_cache();
                 const auto scores = words(get_read_ptr(LOGITS));
-#ifdef INTERLEAVE_ROWS
+#ifdef NEMO_FOUR_CONSUME
+                if (four_consume::active(direct && step == 2, end)) {
+                    if (!k) {
+                        const auto addr = get_read_ptr(INFO) + 1536;
+                        const auto task = words(addr);
+                        task[0] = get_read_ptr(LOGITS);
+                        task[1] = row_addr(0);
+                        task[2] = hist;
+                        asm volatile("fence" ::: "memory");
+                        ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, addr);
+                        ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, addr);
+                    }
+                    if (k + 32 <= first + 1) {
+                        four_consume::page<0>(scores, words(row_addr(0)) + k, words(hist));
+                    } else {
+                        auto offset = k;
+                        add_scores(0, first, k, end, scores, row_addr(0), hist, offset);
+                    }
+                    if (k + 32 >= end) {
+                        // No lagged tile remains. Finish both trailing rows
+                        // before publishing scores or using the scatter mailboxes.
+                        (void)ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);
+                        (void)ckernel::mailbox_read(ckernel::ThreadId::PackThreadId);
+                        invalidate_l1_cache();
+                        for (uint32_t r = 2; r < 4; ++r) {
+                            auto offset = k;
+                            add_scores(r, first, k, end, scores, row_addr(r), hist, offset);
+                        }
+                    }
+                } else
+#elif defined(INTERLEAVE_ROWS)
                 if (direct && step == 2 && nr == 4 && k + 32 <= first + 1) {
                     add_row_pair<0>(scores, row_addr(0), row_addr(2), hist, sizes[0]);
                     sizes[0] += 32;

@@ -11,6 +11,9 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
 #include "common.hpp"
+#ifdef NEMO_FOUR_CONSUME
+#include "four_consume.hpp"
+#endif
 #ifdef NEMO_TEAM_REFINE
 #include "refine_team.hpp"
 #endif
@@ -369,6 +372,9 @@ struct LeftOperand {
 ALWI void rank_scores(
     uint32_t count,
     bool both,
+#ifdef NEMO_FOUR_CONSUME
+    [[maybe_unused]] bool four,
+#endif
     [[maybe_unused]] uint32_t shared_lo = 0,
     [[maybe_unused]] uint32_t shared_hi = 0,
     [[maybe_unused]] uint32_t mask_total = 0,
@@ -379,6 +385,9 @@ ALWI void rank_scores(
     [[maybe_unused]] bool from_ring = false) {
     tilize_rows<IQ_RM, IQ, 4>();
     cb_wait_front(WEIGHTS, 1);
+#if defined(NEMO_FOUR_CONSUME) && (defined(TRISC_PACK) || defined(TRISC_UNPACK))
+    four_consume::Previous previous{};
+#endif
     uint32_t k = 0;
 #ifdef PAIRED_SCORES
 #ifdef MULTICAST_INDEX
@@ -536,6 +545,14 @@ ALWI void rank_scores(
         constexpr uint32_t source = IK;
         tilize_rows<IK_RM, IK, 4>();
 #endif
+#if defined(NEMO_FOUR_CONSUME) && defined(TRISC_PACK)
+        if (four && k) {
+            previous.run(k, count);
+        }
+        if (four) {
+            cb_reserve_back(four_consume::ring_id, 1);
+        }
+#endif
         configure(source, IQ, LOGITS);
         cb_reserve_back(LOGITS, 1);
         if (both) {
@@ -589,7 +606,29 @@ ALWI void rank_scores(
         if (both) {
             cb_push_back(SECOND_LOGITS, 1);
         }
+#if defined(NEMO_FOUR_CONSUME) && defined(TRISC_PACK)
+        if (four) {
+            cb_push_back(four_consume::ring_id, 1);
+        }
+#endif
         cb_pop_front(source, 4);
+#if defined(NEMO_FOUR_CONSUME) && (defined(TRISC_PACK) || defined(TRISC_UNPACK))
+        if (four && !k) {
+            previous.start();
+        }
+#ifdef TRISC_UNPACK
+        if (four && k) {
+            cb_wait_front(four_consume::ring_id, 1);
+            previous.run(k, count);
+            cb_pop_front(four_consume::ring_id, 1);
+            if (k + 32 >= count) {
+                // BRISC consumes the final page of all helper rows.
+                cb_wait_front(four_consume::ring_id, 1);
+                cb_pop_front(four_consume::ring_id, 1);
+            }
+        }
+#endif
+#endif
     }
 #ifdef KEY_MASKS
     if (mask_total) {
@@ -901,7 +940,12 @@ void kernel_main() {
             rank_scores(s.hi - s.lo + sample_keys(end, s.count), true);
 #endif
 #else
+#ifdef NEMO_FOUR_CONSUME
+            rank_scores(
+                s.hi - s.lo, split_scores(end, s.count), four_consume::active(split_direct(end, s.count), s.hi - s.lo));
+#else
             rank_scores(s.hi - s.lo, split_scores(end, s.count));
+#endif
 #endif
 #endif
         }

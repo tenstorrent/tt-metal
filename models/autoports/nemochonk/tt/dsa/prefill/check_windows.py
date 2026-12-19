@@ -77,6 +77,7 @@ def check(mesh, ckpt, args):
             pair.stage.dual_sender = False
             pair.stage.fast_scatter = False
             pair.stage.four_scatter = False
+            pair.stage.four_consume = False
             pair.stage.pull_rows = 1
             pair.stage.paired_up = False
             pair.stage.overlap_projections = False
@@ -208,6 +209,9 @@ def check(mesh, ckpt, args):
     if args.paired_down:
         with patch.object(DSA, "retain_down", False):
             sibling.append(setup(rows, False))
+    if args.paired_consume:
+        with patch.object(DSA, "four_consume", False):
+            sibling.append(setup(rows, False))
     if args.paired_scatter:
         assert DSA.four_scatter and DSA.fast_scatter and not args.parts
         with patch.object(DSA, "four_scatter", False):
@@ -331,6 +335,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_consume:
+                tests.append(("two consumers", rows))
             elif args.roll_six:
                 tests.append(("rolling", rows))
             elif sibling:
@@ -360,6 +366,9 @@ def check(mesh, ckpt, args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("goldens", type=Path)
+    p.add_argument(
+        "--paired-consume", action="store_true", help="Time original score consumption beside the four-processor trial"
+    )
     p.add_argument(
         "--paired-scatter", action="store_true", help="Check and time the two-mover baseline on the same full window"
     )
@@ -397,6 +406,21 @@ def main():
         help="Compare retained and streamed output weights at all standard prompt sizes",
     )
     args = p.parse_args()
+    if args.paired_consume and (
+        args.paired_down
+        or args.paired_scatter
+        or args.roll_six
+        or args.six_core
+        or args.time_pair
+        or args.parts
+        or args.compressed
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.four_consume
+        or not DSA.windows384
+        or DSA.long_shards
+    ):
+        p.error("--paired-consume needs --four-consume on the standard BF16 T4096 layout without other probes")
     if args.roll_six and (
         args.paired_down
         or args.paired_scatter

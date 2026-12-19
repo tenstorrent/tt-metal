@@ -1,4 +1,4 @@
-Current item: Stage B16 gate and latent inputs in the preceding GDP program | Started 2026-12-19T03:19:18Z | Next: Queue exact paired feedback, then inspect four-consumer DSA patch | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Validate T384 DSA four-way score consumption and FIFO credits | Started 2026-12-19T03:21:21Z | Next: Scan GPQA at halfway and audit long questions | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2543,3 +2543,17 @@ checked all 9,216 unique 32-byte writes, then 196,608 bytes on each of
 exact legacy face order. CPU suites 297 + 7 pass. The experiment
 preserves the original bias and inactive-row handling, router join,
 top-ten, and split streams. Awaiting paired device replay.
+
+### T384 DSA index distribution
+
+1797637019 and 1797642290 put the paired score consumers near
+316–321 µs per 16,384 keys versus a 48.55 µs HiFi4 product floor.
+Try four consumers. Move two rows to PACK and UNPACK one page behind
+and hold their source ring via an aliased credit queue. No extra tile
+storage. Bound 158 µs/window at fixed per-key mover cost. Expect
+50–130 µs on late windows or 16–42 ms per cold 32K prompt.
+Combined DSA work estimated 0.7–1.2 agent h. The index path took 0.24
+agent h and 0.005 h integration. The CPU FIFO mock matched all
+35,515,768 scores under UBSan, with equal histogram and ring state.
+MATH binaries matched. Require exact device transport before window
+timing. Details in tt/dsa/prefill/MULTICAST.md.

@@ -178,6 +178,7 @@ def run(
     dual_sender,
     fast_scatter,
     four_scatter,
+    four_consume,
     share_short,
     local_kv,
     local_index,
@@ -418,6 +419,7 @@ def run(
         dual_sender=dual_sender,
         fast_scatter=fast_scatter,
         four_scatter=four_scatter,
+        four_consume=four_consume,
         share_short=share_short,
         local_kv=local_kv,
         local_index=local_index,
@@ -956,6 +958,7 @@ def check_case(mesh, args, ckpt, path):
                 a.dual_sender,
                 a.fast_scatter,
                 a.four_scatter,
+                a.four_consume,
                 a.share_short,
                 a.local_kv,
                 a.local_index,
@@ -1064,6 +1067,7 @@ def main():
     parser.add_argument("--dual-sender", action="store_true")
     parser.add_argument("--fast-scatter", action="store_true")
     parser.add_argument("--four-scatter", action="store_true")
+    parser.add_argument("--four-consume", action="store_true")
     parser.add_argument("--share-short", action="store_true")
     parser.add_argument("--local-kv", action="store_true")
     parser.add_argument("--kv-slots", type=int, nargs="+", choices=(0, 2, 4), default=[0])

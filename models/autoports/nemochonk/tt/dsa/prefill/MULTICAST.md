@@ -1728,3 +1728,52 @@ and both complete caches. Separately try `--sparse-table --team-refine
 It regressed 1797648237 against 1797640911 at 811008 and 1044480.
 No production schedule changes. Estimated CPU effort 0.65–1.0 agent h,
 actual 0.27 agent h including validation and packaging.
+
+### Four processors consume short direct scores
+
+At T384 and prefix 32384, job 1797637019 measured 397 µs for the
+direct scan, 172 for selection, 362 for gathering the 2048 K/V rows
+and 73 for the return on a median worker. In 1797612290 each data
+mover consumed 16384 scores in 316–321 µs, or about 26 cycles/key.
+The HiFi4 lower bound for 256 pages of four products is 48.55 µs.
+Splitting the two row pairs across four processors can at most halve
+the mover cost if nothing else changes. Allowing for tilization,
+pack stalls, histogram latency and coordination, target 50–130 µs
+per late 384-row window. A linear ramp across a cold 32768-row
+prompt would save about 16–42 ms across eight DSA layers.
+
+The opt-in `--four-consume` uses complete direct groups only.
+BRISC and NCRISC take rows zero and one. UNPACK and PACK process
+rows two and three one page behind. The existing data movers clear
+both pairs of histograms. NCRISC clears before publishing IK and
+BRISC clears before distributing a descriptor at the first visible
+score. PACK processes the previous page after the next IK tilization.
+An independent alias of the same four-slot LOGITS ring retains the
+previous page for UNPACK. Each processor writes just one row of keys
+and histogram, with an explicit correction for two updates to the
+same bin. Every page preceding the last is fully valid for the two
+later rows. After both acknowledgements BRISC runs those rows through
+the existing tail path. Only then may the inter-shard exchange and
+four-way scatter reuse the mailboxes. Dense groups, partial query
+groups, suffix compaction and other window sizes keep their original
+schedules.
+
+The five-actor CPU mock exercised 2048 shard schedules, 4,412,125
+randomized switches, 35,515,768 scores and 67,108,864 output slots.
+Every ordered key, unfilled slot, histogram and FIFO counter matched
+under UBSan. Inputs included both zero signs, repeated bins, maximum
+finite words and arbitrary bit patterns. Branches agreed for every
+length through 1049856. Across 512 rank descriptors the only changes
+were the guarded compile flag and the extra credit alias. Peak CB
+storage remained 757760 bytes at table width 4224. The five Blackhole
+objects compiled locally using synthetic descriptor headers, with a
+byte-identical MATH object. Device visibility, JIT integration and
+throughput require separate checks.
+
+Run the 1797637019 scan with `--four-consume --check-transport
+--scan-profile` on the four-scatter configuration without a KV slot
+override. Require matching heads, ordered IDs and caches. Compare
+1797648161 with `--four-consume` before the check module and
+`--paired-consume` after it to time both in one process. Estimated
+combined short-path effort 0.7–1.2 agent h. This index trial took
+0.24 agent h including CPU validation. No defaults changed.

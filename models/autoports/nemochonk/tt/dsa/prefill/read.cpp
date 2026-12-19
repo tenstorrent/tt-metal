@@ -15,6 +15,9 @@
 #include "../index_cache.hpp"
 #if defined(SPLIT_INDEX) || defined(SPLIT_DIRECT)
 #include "selection.hpp"
+#ifdef NEMO_FOUR_CONSUME
+#include "four_consume.hpp"
+#endif
 #ifdef PARALLEL_SELECT
 #include "parallel_select.hpp"
 #endif
@@ -566,7 +569,16 @@ void kernel_main() {
                     return hist + 131072 + j * direct_mid(end) * 4;
 #endif
                 };
-#ifdef INTERLEAVE_ROWS
+#ifdef NEMO_FOUR_CONSUME
+                if (four_consume::active(!compact_suffix && both, hi - lo)) {
+                    if (k + 32 <= start + i + 2) {
+                        four_consume::page<1>(scores, words(odd_row(0)) + (k - lo), words(hist + 8192));
+                    } else {
+                        auto offset = k - lo;
+                        add_scores(1, start + i - lo, k - lo, hi - lo, scores, odd_row(0), hist, offset);
+                    }
+                } else
+#elif defined(INTERLEAVE_ROWS)
                 if (nr == 4 && k + 32 <= start + i + 2) {
                     add_row_pair<1>(scores, odd_row(0), odd_row(1), hist, odd_sizes[0]);
                     odd_sizes[0] += 32;
