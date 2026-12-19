@@ -159,6 +159,7 @@ set(HW_JIT_API_HEADERS
     inc/api/compute/experimental/eltwise_add_scalar.h
     inc/api/compute/experimental/eltwise_mul_fidelity.h
     inc/api/compute/experimental/eltwise_mul_scalar.h
+    inc/api/compute/experimental/exp_mul_pack.h
     inc/api/compute/experimental/face_compressed_mm.h
     inc/api/compute/experimental/fast_untilize.h
     inc/api/compute/experimental/generalized_moe_gate.h
