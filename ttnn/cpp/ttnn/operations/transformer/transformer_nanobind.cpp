@@ -42,7 +42,8 @@ void py_module(nb::module_& mod) {
                bool segmented_accumulation,
                std::optional<uint32_t> min_blocked_pack_tiles,
                bool streaming_fp32_dest,
-               std::optional<uint32_t> ccl_row_sdpa_start_x) {
+               std::optional<uint32_t> ccl_row_sdpa_start_x,
+               uint32_t prefix_reuse) {
                 new (self) SDPAProgramConfig{
                     compute_with_storage_grid_size,
                     std::move(sub_core_grids),
@@ -55,7 +56,8 @@ void py_module(nb::module_& mod) {
                     segmented_accumulation,
                     min_blocked_pack_tiles,
                     streaming_fp32_dest,
-                    ccl_row_sdpa_start_x};
+                    ccl_row_sdpa_start_x,
+                    prefix_reuse};
             },
             nb::kw_only(),
             nb::arg("compute_with_storage_grid_size"),
@@ -70,6 +72,7 @@ void py_module(nb::module_& mod) {
             nb::arg("min_blocked_pack_tiles") = nb::none(),
             nb::arg("streaming_fp32_dest") = false,
             nb::arg("ccl_row_sdpa_start_x") = nb::none(),
+            nb::arg("prefix_reuse") = 0,
             "k_chunk_size: optional, default None, stored as 0 (unset). sparse_ring_sdpa then derives the K chunk; "
             "the other SDPA ops treat 0 as before.")
         .def_rw("compute_with_storage_grid_size", &SDPAProgramConfig::compute_with_storage_grid_size)
@@ -84,12 +87,13 @@ void py_module(nb::module_& mod) {
         .def_rw("min_blocked_pack_tiles", &SDPAProgramConfig::min_blocked_pack_tiles)
         .def_rw("streaming_fp32_dest", &SDPAProgramConfig::streaming_fp32_dest)
         .def_rw("ccl_row_sdpa_start_x", &SDPAProgramConfig::ccl_row_sdpa_start_x)
+        .def_rw("prefix_reuse", &SDPAProgramConfig::prefix_reuse)
         .def("__repr__", [](const SDPAProgramConfig& config) {
             return fmt::format(
                 "SDPAProgramConfig(compute_with_storage_grid_size={}, sub_core_grids={}, q_chunk_size={}, "
                 "k_chunk_size={}, exp_approx_mode={}, max_cores_per_head_batch={}, k_splits={}, "
                 "matmul_math_fidelity={}, segmented_accumulation={}, min_blocked_pack_tiles={}, "
-                "streaming_fp32_dest={}, ccl_row_sdpa_start_x={})",
+                "streaming_fp32_dest={}, ccl_row_sdpa_start_x={}, prefix_reuse={})",
                 config.compute_with_storage_grid_size,
                 config.sub_core_grids,
                 config.q_chunk_size,
@@ -101,7 +105,8 @@ void py_module(nb::module_& mod) {
                 config.segmented_accumulation,
                 config.min_blocked_pack_tiles,
                 config.streaming_fp32_dest,
-                config.ccl_row_sdpa_start_x);
+                config.ccl_row_sdpa_start_x,
+                config.prefix_reuse);
         });
 
     nb::class_<PagedCacheGeometryOverride>(mod, "PagedCacheGeometryOverride")
