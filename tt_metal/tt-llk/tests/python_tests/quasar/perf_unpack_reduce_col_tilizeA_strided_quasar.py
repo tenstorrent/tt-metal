@@ -116,6 +116,8 @@ def test_perf_unpack_reduce_col_tilizeA_strided_quasar_math_isolate_alone(
         input_dimensions,
         pool_type,
         tile_dimensions,
+        unpack_reduce_col_tilizeA_strided_math_fidelity(pool_type, formats),
+        False,  # reinit_per_block
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,
