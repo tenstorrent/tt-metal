@@ -10,6 +10,9 @@
 //     done = same when its records are in rec).
 // RT: route_addr, counts_addr, lists_addr, tr0, n_tr, rc, r0, r1 (tokens of this range), dbg_addr, n_valid (tokens
 //     >= n_valid are bucket padding: route records written, but no bucket entries, so no expert work).
+// PF_VALID (opt-in, NEMO_MOE_VALID_MASK=1): also CT TensorAccessorArgs(valid) after sem_done, RT valid_addr (arg 10),
+//     CT cb_v (one 128 B page): valid is uint32 [T/32, 32] row-major (page = tile row); rows with valid 0 (inner
+//     padding of batched prefill rows) get no bucket entries either, like rows >= n_valid.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "prefill_router_rows.hpp"
@@ -26,6 +29,13 @@ void kernel_main() {
     constexpr uint32_t sem_go = get_compile_time_arg_val(la.next_compile_time_args_offset());
     constexpr uint32_t sem_done = get_compile_time_arg_val(la.next_compile_time_args_offset() + 1);
     constexpr uint32_t NT = 16, K = nemo_moe::TOPK, E = 512;
+#ifdef PF_VALID
+    constexpr auto va = TensorAccessorArgs<la.next_compile_time_args_offset() + 2>();
+    constexpr uint32_t cb_v = get_compile_time_arg_val(va.next_compile_time_args_offset());
+    const auto vmask = TensorAccessor(va, get_arg_val<uint32_t>(10));
+    const uint32_t v_l1 = get_write_ptr(cb_v);
+    auto* vrow = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(v_l1);
+#endif
     auto* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_go));
     auto* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_done));
     const auto route = TensorAccessor(ra, get_arg_val<uint32_t>(0));
@@ -73,6 +83,9 @@ void kernel_main() {
         const uint32_t a = r0 > tr * 32 ? r0 - tr * 32 : 0;
         const uint32_t b = r1 < tr * 32 + 32 ? r1 - tr * 32 : 32;
         const uint32_t mid = nemo_moe::pf_row_mid(a, b);
+#ifdef PF_VALID
+        noc_async_read(vmask.get_noc_addr(tr), v_l1, 128);  // waits below, before the bucket append
+#endif
         noc_semaphore_set(go, i + 1);
         for (uint32_t r = a; r < mid; ++r) {
             nemo_moe::pf_row_topk(kk, pp, r, rec + r * 32);
@@ -83,7 +96,16 @@ void kernel_main() {
         tk[2] += wall() - ta;
         ta = wall();
         const uint32_t bv = tr * 32 + b <= n_valid ? b : (n_valid > tr * 32 ? n_valid - tr * 32 : 0);
+#ifdef PF_VALID
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+#endif
         for (uint32_t r = a; r < bv; ++r) {
+#ifdef PF_VALID
+            if (vrow[r] == 0) {
+                continue;
+            }
+#endif
             const uint32_t t = tr * 32 + r;
             volatile tt_l1_ptr uint32_t* rr = rec + r * 32;
             for (uint32_t k = 0; k < K; ++k) {

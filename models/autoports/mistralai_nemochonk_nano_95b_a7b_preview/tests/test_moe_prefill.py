@@ -81,6 +81,9 @@ def main():
     ap.add_argument("--pad", type=int, default=0, help="also run with the last PAD rows as bucket padding "
                     "(NEMO_MOE_PAD_SKIP path, n_valid = T - PAD): valid rows must equal the unpadded run's, padded "
                     "routed rows 0")
+    ap.add_argument("--mask", action="store_true", help="also run with a per-token valid mask (NEMO_MOE_VALID_MASK "
+                    "path): inner pad rows [T/3, T/3+37), [2T/3+5, 2T/3+70) and the last 3 rows (n_valid = T-3 too) "
+                    "masked; valid rows must equal the all-rows run's bit for bit, masked routed rows 0")
     a = ap.parse_args()
     torch.manual_seed(0)
     blk = ckpt.blocks()[a.block]
@@ -207,6 +210,42 @@ def main():
                 ttnn.deallocate(dbg2["routed"])
                 ttnn.deallocate(dbg2["rn"])
                 ttnn.deallocate(z2)
+            if a.mask and a.impl == "v2":
+                v = torch.ones(T, dtype=torch.bool)
+                for s0, s1 in ((T // 3, T // 3 + 37), (2 * T // 3 + 5, 2 * T // 3 + 70)):
+                    v[s0: min(s1, T)] = False
+                nvm = T - 3
+                v[nvm:] = False
+                vt = P.valid_mask(mesh, v)
+                saved = (P.VALID_MASK, P.PAD_SKIP)
+                P.VALID_MASK, P.PAD_SKIP = True, True
+                z3, dbg3 = P.moe_prefill(w, g_t, u_t, return_debug=True, n_valid=nvm, valid=vt)
+                zs3 = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(z3))
+                r3 = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(dbg3["routed"]))
+                dv = (r3[v] - routed_dev[v]).abs().max().item()
+                dz = (zs3[v] - zs[v]).abs().max().item()
+                ids_eq = bool((dbg3["ids"][v] == dbg["ids"][v]).all() and (dbg3["wts"][v] == dbg["wts"][v]).all())
+                pad_r = r3[~v].abs().max().item()
+                fin = bool(torch.isfinite(zs3).all())
+                ok = dv == 0.0 and dz == 0.0 and pad_r == 0.0 and fin and ids_eq
+                print(f"RES T={T} valid mask ({int(v.sum())}/{T} valid; inner pads {T // 3}+37, {2 * T // 3 + 5}+65, "
+                      f"n_valid {nvm}): valid rows max|routed - all rows| {dv:.3e}, max|z - all rows| {dz:.3e}, "
+                      f"ids/wts equal {ids_eq}; masked rows max|routed| {pad_r:.3e}; z finite {fin} "
+                      f"{'PASS' if ok else 'FAIL'}", flush=True)
+                if a.time:
+                    for name, kw, flag in (("all rows", {}, False), ("valid mask", {"n_valid": nvm, "valid": vt}, True)):
+                        P.VALID_MASK = P.PAD_SKIP = flag
+                        ttnn.deallocate(P.moe_prefill(w, g_t, u_t, **kw))
+                        ttnn.synchronize_device(mesh)
+                        t0 = time.perf_counter()
+                        for _ in range(5):
+                            ttnn.deallocate(P.moe_prefill(w, g_t, u_t, **kw))
+                        ttnn.synchronize_device(mesh)
+                        print(f"RES T={T} {name} ({int(v.sum())} valid): moe_prefill "
+                              f"{(time.perf_counter() - t0) / 5 * 1e3:.2f} ms", flush=True)
+                P.VALID_MASK, P.PAD_SKIP = saved
+                for t in (dbg3["routed"], dbg3["rn"], z3, vt):
+                    ttnn.deallocate(t)
             ttnn.deallocate(dbg["routed"])
             ttnn.deallocate(dbg["rn"])
             ttnn.deallocate(z)
