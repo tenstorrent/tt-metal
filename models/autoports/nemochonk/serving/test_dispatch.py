@@ -243,6 +243,17 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options([*base, "--stage-input", "4", *extra.split()])
 
+    def test_joined_pack(self):
+        for width in (8, 16):
+            config = options(["--users", "16", "--dual", "--pack-prefill", str(width), "--pack-dsa", "--pack-join"])
+            self.assertTrue(options(flags(config)).pack_join)
+            with TemporaryDirectory() as tmp:
+                env, _ = command(config, tmp)
+            self.assertEqual(env["NEMO_PACK_JOIN"], "1")
+        for extra in ("--pack-prefill 4 --pack-dsa", "--pack-prefill 16 --no-pack-dsa"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(["--users", "16", "--dual", "--pack-join", *extra.split()])
+
     def test_batched_launch(self):
         from . import sweep
 

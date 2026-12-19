@@ -944,7 +944,12 @@ class ProjectionPair:
                 down()
 
             run.parts = (up, body, down)
-            if fast_dsa and stage.overlap_projections and rows in (384, 512) and attention_offset is None:
+            if (
+                fast_dsa
+                and stage.overlap_projections
+                and rows in (384, 512)
+                and (attention_offset is None or cold_segments)
+            ):
                 from ..dsa.prefill.adjacent import bind
 
                 run.overlap = lambda: bind(self, args, wide, row_offset)

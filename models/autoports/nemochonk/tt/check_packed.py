@@ -39,13 +39,18 @@ def layers(g, chunks, lanes, table, *, packed):
     p = model.prompt
     group = model.packed
     selected = [pattern.index("E"), pattern.rindex("E")]
+    if group.pack_join:
+        selected = sorted(selected + [i for i, kind in enumerate(pattern) if kind == "*"])
     # The stream workspaces are shared across layers and all prefill buckets.
     rows = group.width * group.segment
     view = {k: p.exchange.scratch("moe/" + k, rows, w) for k, w in [("selected", 64), ("x", 3072), ("update", 3072)]}
     trace = {}
 
     def observe(i, indices):
-        for key, value in {**view, "output": p.residuals[(i + 1) % 3]}.items():
+        tensors = (
+            {**view, "output": p.residuals[(i + 1) % 3]} if pattern[i] == "E" else {"output": p.residuals[(i + 1) % 3]}
+        )
+        for key, value in tensors.items():
             multiplier = 3 if key == "output" else 1
             host = ttnn.to_torch(ttnn.get_device_tensors(value)[0])
             if key == "selected":
@@ -207,6 +212,9 @@ def main():
     p.add_argument("--pack-prefill", type=int, choices=(4, 8, 16), default=4)
     p.add_argument("--pack-head", action="store_true", help="Project every final prompt row in one program")
     p.add_argument("--pack-dsa", action="store_true", help="Use groups of four independent cold segments")
+    p.add_argument(
+        "--pack-join", action="store_true", help="Pair adjacent groups of four and check each attention residual"
+    )
     p.add_argument("--pack-gdp", action="store_true", help="Run a segmented GDP program at the selected width")
     p.add_argument("--pack-mixed", action="store_true", help="Test padded groups and mixed long/short requests")
     p.add_argument("--mode", type=int, help="GDP mode for both serial and packed checks")
@@ -220,6 +228,9 @@ def main():
     width = args.pack_prefill
     if args.pack_mixed and (not args.pack_gdp or width != 16):
         p.error("The mixed direct probe requires --pack-gdp --pack-prefill 16")
+    if args.pack_join and not (args.pack_dsa and width >= 8):
+        p.error("--pack-join requires --pack-dsa and eight or sixteen slots")
+    Packed.pack_join = args.pack_join
     Packed.pack_head = args.pack_head
     Packed.pack_dsa = args.pack_dsa
     Packed.pack_gdp = args.pack_gdp

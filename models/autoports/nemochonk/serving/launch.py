@@ -339,6 +339,11 @@ def interleave_options(parser):
         help="Unpack both expert projections one full stripe at a time in batched split decode",
     )
     parser.add_argument(
+        "--pack-join",
+        action=argparse.BooleanOptionalAction,
+        help="Overlap adjacent output and input projections of grouped cold attention",
+    )
+    parser.add_argument(
         "--pack-dsa",
         action=argparse.BooleanOptionalAction,
         help="Run packed attention on groups of four independent 128-row prompts",
@@ -626,6 +631,8 @@ def options(argv=None):
         parser.error("--short-projection needs --dual --shadow-v")
     if args.batch_unpack and not args.dual:
         parser.error("--batch-unpack requires --dual")
+    if args.pack_join and not (args.pack_dsa and args.pack_prefill in (8, 16)):
+        parser.error("--pack-join requires --pack-dsa and --pack-prefill 8 or 16")
     if (args.pack_head or args.pack_dsa) and not args.pack_prefill:
         parser.error("--pack-head and --pack-dsa require short prompt packing")
     if args.kv_phase and not (args.tp_history == 8 and args.page_order == "xor"):
@@ -839,6 +846,7 @@ def command(args, directory):
         **weight_environment(args),
         "NEMO_PACK_PREFILL": str(args.pack_prefill),
         "NEMO_PACK_GDP": str(int(bool(args.pack_gdp))),
+        "NEMO_PACK_JOIN": str(int(bool(args.pack_join))),
         "NEMO_PACK_DSA": str(int(bool(args.pack_dsa))),
         "NEMO_PACK_HEAD": str(int(bool(args.pack_head))),
         "NEMO_PACK_MIXED": str(int(bool(args.pack_mixed))),

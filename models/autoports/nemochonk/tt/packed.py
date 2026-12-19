@@ -6,11 +6,39 @@ import os
 import torch
 
 
+def join_projections(windows):
+    """Bind one callable per four-user group with one fewer program at each boundary.
+
+    The first group computes its own input. Every later group receives its
+    projected rows from the preceding output program. Only the attention
+    bodies know the per-request lengths and page tables.
+    """
+    if len(windows) not in (2, 4):
+        raise ValueError("Joined attention requires 8 or 16 packed requests")
+
+    def group(before, attention, after):
+        def run():
+            if before is not None:
+                before()
+            attention()
+            after()
+
+        return run
+
+    groups = []
+    for i, window in enumerate(windows):
+        up, body, down = window.parts
+        finish = window.overlap() if i + 1 < len(windows) else down
+        groups.append(group(up if i == 0 else None, body, finish))
+    return groups
+
+
 class Packed:
     segment = 128
     pack_gdp = os.getenv("NEMO_PACK_GDP") == "1"
     pack_head = os.getenv("NEMO_PACK_HEAD") == "1"
     pack_dsa = os.getenv("NEMO_PACK_DSA") == "1"
+    pack_join = os.getenv("NEMO_PACK_JOIN") == "1"
     cold = ()
     pack_mixed = os.getenv("NEMO_PACK_MIXED") == "1"
 
@@ -61,6 +89,11 @@ class Packed:
                 update = exchange.scratch("mixer_update", rows, 3072)
                 segmented = self.gdp is not None and kind == "M"
                 if self.cold and kind == "*":
+                    windows = []
+                    join = self.pack_join and len(self.cold) > 1
+                    if join:
+                        pair.stage.overlap_projections = True
+                        pair.stage.pull_rows = 8
                     for group, (meta, pages) in enumerate(self.cold):
                         op, _, _, _ = pair.bind(
                             activation,
@@ -73,7 +106,8 @@ class Packed:
                             attention_offset=0,
                             cold_segments=True,
                         )
-                        ops.append(op)
+                        windows.append(op)
+                    ops.extend(join_projections(windows) if join else windows)
                     self.boundaries.append(len(ops))
                     continue
                 for lane in range(1 if segmented else width):
