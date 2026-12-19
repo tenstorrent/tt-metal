@@ -318,3 +318,15 @@ def test_lossy_setup(mesh_device):
                          refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"))  # fmt: skip
     pipe.load(refine=True, images=True)
     logger.info(f"LOSSY SETUP loads {json.dumps(pipe.timings)}")
+
+
+def test_compare_latents():
+    """Host only: PSNR / PCC of saved latents (latents.pt of test_lossy_candidates runs), pairs from
+    MAGI2_COMPARE "a.pt,b.pt;c.pt,d.pt" (a against reference b), logged as "LOSSY COMPARE"."""
+    pairs = [p.split(",") for p in os.environ.get("MAGI2_COMPARE", "").split(";") if p]
+    if not pairs:
+        pytest.skip("set MAGI2_COMPARE")
+    for a, b in pairs:
+        la, lb = torch.load(a), torch.load(b)
+        line = {k: psnr_pcc(la[k], lb[k], peak=None) for k in la if k in lb}
+        logger.info(f"LOSSY COMPARE {a} vs {b}: {json.dumps(line)}")
