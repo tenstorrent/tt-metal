@@ -69,6 +69,12 @@ void stream() {
     const auto peer = get_noc_addr(xy >> 16, xy & 65535, get_arg_val<uint32_t>(coord + 1));
     const uint32_t start = get_arg_val<uint32_t>(coord + 2);
 #endif
+#ifdef NEMO_DSA_STAGED
+    static_assert(panels == 1 && chunk == 32 && up_tiles == 288 && down_tiles == 128 && stride == 416);
+    const uint32_t first_local = get_arg_val<uint32_t>(12);
+    const uint32_t end_local = get_arg_val<uint32_t>(13);
+    uint64_t local = 0;
+#endif
     noc_async_read_one_packet_set_state<true>(up, packet, vc);
 #ifdef NEMO_GDP_INFLIGHT
     // A tag is also the destination slot plus one. Acknowledge in
@@ -132,6 +138,18 @@ void stream() {
                 noc_async_read_one_packet_set_state<true>(up, packet, vc);
             }
 #endif
+#ifdef NEMO_DSA_STAGED
+            // Every 64-tile segment lives on one GDP worker. Program
+            // completion makes all segments visible before the first tag.
+            const bool staged = tile >= first_local && tile < end_local;
+            if (staged && (tile - first_local) % 64 == 0) {
+                const auto xy = get_arg_val<uint32_t>(14 + (tile - first_local) / 64);
+                local = get_noc_addr(xy >> 16, xy & 65535, get_arg_val<uint32_t>(11));
+                noc_async_read_one_packet_set_state<true>(local, packet, vc);
+            } else if (tile == end_local && end_local) {
+                noc_async_read_one_packet_set_state<true>(up, packet, vc);
+            }
+#endif
             noc_async_read_set_trid(next);
             uint32_t position = tile;
 #ifdef NEMO_EARLY_GATE
@@ -166,6 +184,12 @@ void stream() {
 #endif
             uint32_t src = (owner * stride + position) * tile_bytes;
             uint32_t addr = static_cast<uint32_t>(up);
+#ifdef NEMO_DSA_STAGED
+            if (staged) {
+                src = ((tile - first_local) % 64) * tile_bytes;
+                addr = static_cast<uint32_t>(local);
+            }
+#endif
 #ifdef NEMO_STAGED
             if (tile - start < staged_count) {
                 src = (tile - start) * tile_bytes;

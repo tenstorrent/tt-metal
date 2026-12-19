@@ -31,6 +31,7 @@ class Attention:
     index_timing = None
     single_projection = None
     projection_vc = 0
+    projection_ahead = None
     single_depth = 4
     single_credits = 0
     histogram = 0

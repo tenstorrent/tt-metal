@@ -1,4 +1,4 @@
-Current item: Replay rolling projections against matched million-token attention | Started 2026-12-19T03:06:09Z | Next: Integrate measured expert input replication trials | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Start DSA projections in spare GDP readers at B1 32768 | Started 2026-12-19T03:06:48Z | Next: Check expert shortcut replication and GPQA throughput | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2384,3 +2384,23 @@ tests passed. Allow .04 h board for checks with partial
 lengths, NaN scratch and both caches. Also compare each
 with the ordinary adjacent-window control in the same trace
 session. Use absolute paths to the external oracle.
+
+### Preload attention W1 on the previous GDP, 03:06 UTC
+
+B1 32768. In 1797647431 median GDP W1 is 36.98 µs in a
+59.52 µs interval. Use spare workers for 44 × 64-tile shards
+(5.77 MB per rank) starting 48/52/56k cycles in. At
+475 GB/s plus 1 µs setup expect completion at 52.76 µs for
+52k and the heaviest W1 bank floor to fall 31.81→19.52 µs.
+Alternative 56 shards, 7.34 MB, finish 56.42 with a 15.36 µs
+bank floor. After 6.07 µs of residual NoC budget expect 6–12
+µs per attention layer before GDP contention. Program order
+ensures completion. On the overlapping expert→GDP edges the
+32 live input shards are excluded. For this test reject
+overlap with attention→expert staging because 21–30 output
+shards can alias the attention input. Of the .55 h total
+estimated study, .33 h elapsed through this patch. Integration
+.004 h vs .025 h, .04 h board estimated. Synthetic descriptors
+covered 24 edges, including 21 with previous shared workers.
+ASan and UBSan covered 18432 producer bursts, 7272 consumer
+chunks and 9216 peer reads. 296+7 CPU tests passed.

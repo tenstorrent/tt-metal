@@ -302,7 +302,7 @@ class Mixer(stream._BankStreamOp):
             cbs,
         )
 
-    def bind(self, b, site, res, out, *, ahead=None, staged=None):
+    def bind(self, b, site, res, out, *, ahead=None, staged=None, projection=None):
         x, update, partial, projected, mixed = b.scratch(
             3, 3, 3, math.ceil(self.padded / 1024), math.ceil(self.stage.out_k / 32)
         )
@@ -461,7 +461,18 @@ class Mixer(stream._BankStreamOp):
             if indexer and (self.stage.projection_schedule or self.stage.index_timing is not None):
                 from .dsa.projection import configure
 
-                configure(self, reader, writer, compute, cbs, sems, fragment)
+                configure(self, reader, writer, compute, cbs, sems, fragment, projection)
+            if projection is not None:
+                assert ahead is None
+                if indexer:
+                    assert self.stage.projection_schedule == 2 and staged is None
+                else:
+                    # Protect every shared-worker shard still being read by GDP.
+                    excluded = self.stage.excluded
+                    if staged is not None:
+                        assert staged.buf is projection.buf
+                        excluded = (*excluded, *staged.reserved)
+                    kernels.append(projection.producer(layout, excluded))
             if indexer and ahead is not None:
                 assert staged is None and not getattr(ahead, "precomputed", False)
                 relays, buffers = ahead.from_attention(spare)
@@ -487,6 +498,8 @@ class Mixer(stream._BankStreamOp):
         tensors = [
             res,
             *self.projection_weights,
+            *([projection.buf] if projection is not None and staged is None else []),
+            *([projection.layer.weights] if projection is not None and not indexer else []),
             *([staged.buf] if staged is not None and ahead is None else []),
             *(
                 ahead.tensors

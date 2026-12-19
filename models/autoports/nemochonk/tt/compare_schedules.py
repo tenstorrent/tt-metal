@@ -27,6 +27,7 @@ MODES = (
     "tail_delays",
     "tail_early",
     "sparse_ahead",
+    "projection_ahead",
     "sparse_unmarked",
     "late",
     "networks",
@@ -190,6 +191,17 @@ def plan(mode, batch, contexts):
         return [
             ("control", {}),
             *((f"early{t}", {"E.sparse_ahead": (t * 1000, 80, 2)}) for t in (48, 44, 40, 36, 32, 28, 24, 20, 16, 52)),
+            ("repeat", {}),
+        ]
+    if mode == "projection_ahead":
+        if batch != 1 or max(contexts) > 1048576:
+            raise ValueError("Staging DSA weights requires one sequence through 1048576 tokens")
+        return [
+            ("control", {}),
+            *(
+                (f"{mode}_{t}", {"*.projection_ahead": (t * 1000, mode)})
+                for mode, t in (("tail", 48), ("tail", 52), ("tail", 56), ("middle", 52), ("raw", 48))
+            ),
             ("repeat", {}),
         ]
     if mode == "sparse_ahead":

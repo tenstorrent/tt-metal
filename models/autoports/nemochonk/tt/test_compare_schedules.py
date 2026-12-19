@@ -47,6 +47,7 @@ class Compare(unittest.TestCase):
             ("tail_delays", 1, 32768),
             ("tail_early", 1, 32768),
             ("sparse_ahead", 1, 32768),
+            ("projection_ahead", 1, 32768),
             ("sparse_unmarked", 1, 32768),
         ]:
             stages = [
@@ -57,6 +58,7 @@ class Compare(unittest.TestCase):
                     tp_balance=0,
                     pull_exchange=None,
                     projection_vc=0,
+                    projection_ahead=None,
                     histogram=0,
                     batch_digits=0,
                     scan_trial=0,

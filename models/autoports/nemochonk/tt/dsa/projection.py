@@ -29,7 +29,7 @@ def channel(mode, bank, slot, current):
     return (slot + 2 * (bank // 4)) % 4
 
 
-def configure(layer, reader, writer, compute, cbs, sems, fragment):
+def configure(layer, reader, writer, compute, cbs, sems, fragment, projection=None):
     stage = layer.stage
     profile = stage.index_timing
     if profile is not None and profile.shape[-2] == 88:
@@ -72,11 +72,16 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment):
             peers = [peer for peer, b, s, _ in layer.assignments if b == bank and s != slot]
             assert len(peers) == 2
             data.extend(coords(layer.mesh_device, peers))
+        if projection is not None:
+            assert schedule == 2 and len(data) == 11 and stage.active_index_mode in ("all_digits", "tp_bitmap_pad")
+            data.extend(projection.read(layer, idx, cols))
         stream[core.x][core.y] = data
     defines = [("NEMO_SHARED_WEIGHT_CB", "1"), ("NEMO_EARLY_GATE", "1"), ("NEMO_REBALANCE", "1")]
     if defer:
         defines.extend([("NEMO_DEFER_W2", "1"), ("NEMO_BANK_PEERS", "2")])
         sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, layer.cores, 0))
+    if projection is not None:
+        defines.append(("NEMO_DSA_STAGED", "1"))
     if stage.scan_trial & 2:
         assert set(layer.peers) == set(coords(layer.mesh_device, [c for c, *_ in layer.assignments]))
         defines.append(("NEMO_DSA_W2_GATE", "1"))

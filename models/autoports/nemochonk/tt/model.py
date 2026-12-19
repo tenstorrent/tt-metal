@@ -208,6 +208,7 @@ class Model:
         ops = [self.embedding.bind(tokens, res[0], batch)]
         ahead = None
         staged = None
+        projection = None
         for i, (kind, layer) in enumerate(zip(self.pattern, self.layers)):
             src, dst = res[i], res[i + 1]
             if kind == "E":
@@ -243,7 +244,23 @@ class Model:
                         if self.early_weights is None:
                             self.early_weights = workspace(self.mesh)
                         ahead = Ahead(self.early_weights, self.layers[i + 1])
-                if staged is not None:
+                    elif self.pattern[i : i + 2] == "M*" and self.layers[i + 1].stage.projection_ahead:
+                        from .moe.ahead import workspace
+                        from .next_projection import NextProjection
+
+                        if self.early_weights is None:
+                            self.early_weights = workspace(self.mesh)
+                        attention = self.layers[i + 1]
+                        projection = NextProjection(self.early_weights, attention, attention.stage.projection_ahead)
+                if projection is not None:
+                    if ahead is not None:
+                        raise ValueError("DSA input staging and expert lookahead share the same L1 shards")
+                    assert kind in "M*" and (kind == "M" or staged is None)
+                    run, _, _ = layer.bind(self.exchange, i % 2, src, dst, projection=projection, staged=staged)
+                    staged = None
+                    if kind == "*":
+                        projection = None
+                elif staged is not None:
                     assert kind == "M" and not getattr(ahead, "precomputed", False)
                     run, _, _ = layer.bind(self.exchange, i % 2, src, dst, ahead=ahead, staged=staged)
                     staged = None
