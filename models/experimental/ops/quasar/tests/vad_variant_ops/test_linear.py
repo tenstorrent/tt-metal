@@ -93,24 +93,30 @@ def _run_linear(
     act=None,
     w_mem="dram",
 ):
-    # Tolerance follows the model's dtypes, before the Quasar remap below.
+    # Tolerance follows the model's dtypes, whatever stand-in bfloat8_b runs as.
     low_precision = "bfp8" in (a_dt, out_dt) or fidelity == LOFI
-    # Quasar has no block-float DFB formats (its set is MX), so run the model's bfloat8_b tensors as bf16 there.
-    bias_dt = ttnn.bfloat8_b
-    if U.is_quasar():
-        a_dt, w_dt, out_dt = ("bf16" if d == "bfp8" else d for d in (a_dt, w_dt, out_dt))
-        bias_dt = ttnn.bfloat16
+    # The bias is bfloat8_b in the model. Every bfloat8_b tensor runs as the ``TTNN_GRAPH_OPS_BF8_AS_*``
+    # stand-in when one is set (see ``op_utils.bf8_dtype``).
+    bias_dt = "bfp8"
+    U.xfail_bf8_on_quasar(a_dt, w_dt, out_dt, *((bias_dt,) if bias else ()))
+    if bias and U.is_mx_stand_in(bias_dt):
+        U.xfail_on_quasar("Quasar linear takes no MX bias (#70230); run it with TTNN_GRAPH_OPS_BF8_AS_BF16")
+    if U.is_mx_stand_in(w_dt) and a_shape[-1] % U.TILE:
+        U.xfail_on_quasar(
+            "Quasar MX matmul needs K to be a multiple of 32 (the MX tile can't be zero-padded); "
+            "run it with TTNN_GRAPH_OPS_BF8_AS_BF16"
+        )
 
     k = a_shape[-1]
     a_torch = U.torch_rand(a_shape, dtype=torch.float32 if a_dt == "fp32" else torch.bfloat16)
     w_torch = U.torch_rand((k, n), std=k**-0.5)
     b_torch = U.torch_rand((1, n)) if bias else None
 
-    a = U.to_tt_mem(a_torch, mesh, a_mem, dtype=U.DTYPES[a_dt])
-    w = U.to_tt_mem(w_torch, mesh, w_mem, dtype=U.DTYPES[w_dt])
-    b = U.to_tt(b_torch, mesh, dtype=bias_dt) if bias else None
+    a = U.to_tt_mem(a_torch, mesh, a_mem, dtype=U.bf8_dtype(a_dt))
+    w = U.to_tt_mem(w_torch, mesh, w_mem, dtype=U.bf8_dtype(w_dt))
+    b = U.to_tt(b_torch, mesh, dtype=U.bf8_dtype(bias_dt)) if bias else None
 
-    kwargs = dict(bias=b, memory_config=U.resolve_memcfg(out_mem, mesh), dtype=U.DTYPES[out_dt])
+    kwargs = dict(bias=b, memory_config=U.resolve_memcfg(out_mem, mesh), dtype=U.bf8_dtype(out_dt))
     if pc is not None:
         kwargs["program_config"] = _program_config(pc, mesh)
         act = pc[-1]

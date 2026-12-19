@@ -9,7 +9,6 @@ set -euo pipefail
 # CI uses mirror.gcr.io for reliable Docker Hub access:
 #   LLK_UBUNTU_BASE_IMAGE=mirror.gcr.io/ubuntu:22.04
 LLK_UBUNTU_BASE_IMAGE="${LLK_UBUNTU_BASE_IMAGE:-ubuntu:22.04}"
-# FORCE_REBUILD=true rebuilds and pushes both images even if the tag exists.
 
 LLK_PATH="tt_metal/tt-llk"
 if [[ ! -d "$LLK_PATH" || ! -f "$LLK_PATH/.github/Dockerfile.base" ]]; then
@@ -60,7 +59,7 @@ build_and_push() {
 
     local prefixed_image="${HARBOR_PREFIX:-}${image_name}"
 
-    if [ "${FORCE_REBUILD:-false}" != "true" ] && docker manifest inspect "${prefixed_image}:${DOCKER_TAG}" > /dev/null 2>&1; then
+    if docker manifest inspect "${prefixed_image}:${DOCKER_TAG}" > /dev/null 2>&1; then
         echo "Image $image_name:$DOCKER_TAG already exists"
 
         # If we're on main, update the latest tag even if the image exists

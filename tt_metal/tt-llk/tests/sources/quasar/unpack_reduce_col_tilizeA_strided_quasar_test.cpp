@@ -54,6 +54,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
 
         _llk_unpack_reduce_col_tilizeA_strided_init_<POOL_TYPE>(bfd_a, bfd_b, FULL_CT_DIM, tensor_shape);
+
+        if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+        {
+            // The MATH_ISOLATE tile loop below only sets dvalid (_perf_unpack_loop_set_valid issues UNPACR_NOP with
+            // UNP_SET_DVALID and moves no data), so SrcB would keep whatever an earlier launch left in it. The reduce
+            // multiplies by that SrcB scaler tile, which is one in production and in the functional test. Unpack the
+            // scaler face into both SrcB banks here, once and outside the timed TILE_LOOP, so SrcB holds the one in
+            // every launch, whatever ran before it. The math thread clears these two dvalids in its INIT.
+            TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
+            TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
+            for (std::uint32_t bank = 0; bank < 2; bank++)
+            {
+                TT_UNPACR1_FACE_INC(0, 0, 0, 0, bfd_b, 1 /*Set Dvalid*/);
+            }
+        }
         PROFILER_SYNC();
     }
     {
@@ -129,6 +144,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>(
             static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape);
+
+        if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+        {
+            // Consume the two SrcB scaler dvalids the unpack thread sets in its INIT; the data stays in SrcB.
+            _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(2);
+        }
         PROFILER_SYNC();
     }
     {

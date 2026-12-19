@@ -184,6 +184,16 @@ class STOCHASTIC_ROUNDING(TemplateParameter):
 
 
 @dataclass
+class COPY_BLOCK(TemplateParameter):
+    """Math calls the block-shaped datacopy once per block (the production copy_block call shape) instead of once per tile."""
+
+    copy_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool COPY_BLOCK = {str(self.copy_block).lower()};"
+
+
+@dataclass
 class DATA_COPY_TYPE(TemplateParameter):
     data_copy_type: DataCopyType
 
@@ -747,6 +757,8 @@ class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
     """Quasar: run exp / square / float ADD through ``calculate_exponential`` / ``calculate_square`` /
     ``calculate_sfpu_binary``, the kernels ``exp_tile`` / ``square_tile`` / ``add_binary_tile`` call
     (HW-implied Dest format), not the op types. Every perf id sets it.
+    Sigmoid and silu go through the init-function overload of ``llk_math_eltwise_unary_sfpu_init``
+    (``sigmoid_init`` as ``init_func``) and ``calculate_sigmoid`` / ``calculate_silu``.
 
     A macro because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE.
     """
@@ -807,6 +819,37 @@ class SFPU_SHIFT_AMOUNT(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"#define SFPU_SHIFT_AMOUNT {self.shift_amount}u"
+
+
+@dataclass
+class SFPU_SCAN_CHAIN(TemplateParameter):
+    """cumsum / cumprod chain mode for the unary harness.
+
+    False: every tile starts its own column chain (first = true). True: the tiles of a Dest
+    block form one chain, each continuing the previous Dest tile's last row, so every tile
+    but block tile 0 runs first = false. A macro because sfpu_operations.h, which every
+    unary test includes, defaults it with ``#ifndef``.
+    """
+
+    scan_chain: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_SCAN_CHAIN {int(self.scan_chain)}"
+
+
+@dataclass
+class SFPU_CUMSUM_COMPENSATED(TemplateParameter):
+    """cumsum's CumsumMode for the unary harness.
+
+    False: Default (calculate_cumsum). True: Compensated (calculate_cumsum_compensated), the
+    Kahan sum ttnn.cumsum runs for Float32 input and output. A macro for the same reason as
+    :class:`SFPU_SCAN_CHAIN`.
+    """
+
+    cumsum_compensated: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_CUMSUM_COMPENSATED {int(self.cumsum_compensated)}"
 
 
 @dataclass
@@ -880,6 +923,23 @@ class SFPU_DROPOUT_PARAMS(TemplateParameter):
                 f"#define SFPU_DROPOUT_SEED {self.dropout_seed:#010x}u",
                 f"#define SFPU_DROPOUT_SCALE_BITS {scale_bits:#010x}u",
             )
+        )
+
+
+@dataclass
+class UNPACK_TILIZE_REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack tilize: run unpack init, one block row and unpack uninit in TILE_LOOP per block row.
+
+    Unpack side of kernels that call tilize_init / tilize_block / tilize_uninit per block (layernorm
+    on row-major input); the math datacopy and pack re-init of those calls are not included. The perf
+    ``reinit_per_block`` column is True when the TILE_LOOP times that per-block unpack init/uninit.
+    """
+
+    reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr bool REINIT_PER_BLOCK = {str(self.reinit_per_block).lower()};"
         )
 
 
@@ -1254,14 +1314,17 @@ class BCAST_DEST_REUSE(TemplateParameter):
 
 
 @dataclass
-class REDUCE_BLOCK_CT_DIM(TemplateParameter):
-    """Compile-time block width (in tiles) for the block-based reduce_block_max_row LLKs.
+class REDUCE_BLOCK_CT_DIM(TemplateParameter, RuntimeParameter):
+    """Block width (in tiles) for the block-based reduce_block_max_row LLKs.
+
+    Passed in ``templates`` it is a constexpr (Wormhole/Blackhole); in ``runtimes`` a
+    RuntimeParams field (Quasar, whose LLK takes the width at runtime).
 
     A standalone one-line constant, deliberately *not* routed through the matmul-centric
     ``INPUT_DIMENSIONS`` bundle: this pure block-reduce test has no use for that bundle's
     other fields (``FULL_RT_DIM`` / ``FULL_CT_DIM`` / ``BLOCK_RT_DIM``) or its
-    ``generate_input_dim`` tile-shape validation, and it needs only a plain compile-time
-    block width. The distinct name (``REDUCE_BLOCK_CT_DIM``, not ``BLOCK_CT_DIM``) also
+    ``generate_input_dim`` tile-shape validation, and it needs only a plain block width.
+    The distinct name (``REDUCE_BLOCK_CT_DIM``, not ``BLOCK_CT_DIM``) also
     preempts a redefinition clash if ``INPUT_DIMENSIONS`` — the sole emitter of
     ``BLOCK_CT_DIM`` — is ever added to this test: the header generator concatenates every
     param's ``convert_to_cpp()`` with no de-dup, so two same-named ``constexpr`` lines would
@@ -1274,6 +1337,9 @@ class REDUCE_BLOCK_CT_DIM(TemplateParameter):
         return (
             f"constexpr std::uint32_t REDUCE_BLOCK_CT_DIM = {self.reduce_block_ct_dim};"
         )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t REDUCE_BLOCK_CT_DIM;", "I"
 
 
 @dataclass

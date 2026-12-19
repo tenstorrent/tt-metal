@@ -572,8 +572,7 @@ public:
 
     // This method will get removed once in favour of the ones in IDevice* and TT-Mesh bringup
     // These are prefixed with "mesh_" to avoid conflicts with the IDevice* methods
-    // The command queue id is always explicit; the deprecated thread-local selection is only consulted by the
-    // deprecated MeshDevice::mesh_command_queue(std::optional<uint8_t>) when no id is given.
+    // The command queue id is always explicit.
     MeshCommandQueue& mesh_command_queue(uint8_t cq_id) const;
 
     // Same queue as mesh_command_queue(cq_id) but returned as the internal
