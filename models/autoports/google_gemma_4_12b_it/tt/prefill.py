@@ -873,9 +873,37 @@ class Gemma4Prefill:
         else:
             x = x_in
         self._t("embed")
+        # Per-pass state (rope tables, segment tables, whole-pass fill tables) is released in `finally`: a pass that
+        # raises (a program-cache miss while decode traces live, retried by Gemma4Generator._guarded) must not leave
+        # entries behind. _whole_tabs is keyed by id() of this pass's table dicts; a stale entry whose id is reused by
+        # a table dict of the retried pass hands that layer the fill table of another KV group (or segment), which
+        # writes its K/V into the wrong blocks (served resume after a mid-pass miss: logits pcc 0.81).
+        self._release_pass_state()
         rope = self._rope(pos)
-        layer_ids = range(self.n_layers) if layers is None else layers
         tab_cache = {}
+        try:
+            return self._run_layers(x, segs, page_tables, kv, layout, layers, taps, rope, tab_cache)
+        finally:
+            for c, s_ in rope.values():
+                ttnn.deallocate(c)
+                ttnn.deallocate(s_)
+            for tb in tab_cache.values():
+                for k in ("fill", "head", "keep_dev"):
+                    if tb.get(k) is not None:
+                        ttnn.deallocate(tb[k])
+                for part in tb["sdpa_parts"]:
+                    ttnn.deallocate(part[2])
+                    if isinstance(part[3], ttnn.Tensor):
+                        ttnn.deallocate(part[3])
+            self._release_pass_state()
+
+    def _release_pass_state(self):
+        for t in self._whole_tabs.values():
+            ttnn.deallocate(t)
+        self._whole_tabs = {}
+
+    def _run_layers(self, x, segs, page_tables, kv, layout, layers, taps, rope, tab_cache):
+        layer_ids = range(self.n_layers) if layers is None else layers
         for i in layer_ids:
             per_seg = []
             for s in segs:
@@ -897,20 +925,6 @@ class Gemma4Prefill:
             x = self.layer(i, x, segs, kv[i], per_seg, rope)
             if taps is not None:
                 taps(i, x)
-        for c, s_ in rope.values():
-            ttnn.deallocate(c)
-            ttnn.deallocate(s_)
-        for tb in tab_cache.values():
-            for k in ("fill", "head", "keep_dev"):
-                if tb.get(k) is not None:
-                    ttnn.deallocate(tb[k])
-            for part in tb["sdpa_parts"]:
-                ttnn.deallocate(part[2])
-                if isinstance(part[3], ttnn.Tensor):
-                    ttnn.deallocate(part[3])
-        for t in self._whole_tabs.values():
-            ttnn.deallocate(t)
-        self._whole_tabs = {}
         return x
 
     def select_rows(self, x, picks, rows_out, sel_tt=None):
