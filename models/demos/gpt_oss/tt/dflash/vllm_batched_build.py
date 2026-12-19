@@ -39,57 +39,6 @@ from .vllm_batched_config import (
 )
 
 
-def _b2_l1_walk(v2, v1, share):
-    """(r1x) the two-user verify's L1 tensors (attribute paths 3 deep) and the batch-1 verify's tensor at the same path;
-    share: point v2 at v1's tensor (same shape, dtype, memory config) and free v2's, for scratch tensors only (both
-    passes run on one queue, never at once). Per-round inputs / outputs / predictor state stay v2's own."""
-    keep = ("tokens", "pos", "page_table", "swa_page_table", "result", "accept", "pred", "ctx")
-    seen, rows, tot, shared = set(), [], 0, 0
-
-    def walk(a, b, path, depth):
-        nonlocal tot, shared
-        if id(a) in seen or depth > 3:
-            return
-        seen.add(id(a))
-        items = list(vars(a).items()) if hasattr(a, "__dict__") else []
-        for k, x in items:
-            pth = path + "." + k
-            if isinstance(x, ttnn.Tensor):
-                try:
-                    if not x.is_allocated() or x.memory_config().buffer_type != ttnn.BufferType.L1:
-                        continue
-                    nb = int(x.volume()) * int(x.element_size())
-                except Exception:
-                    continue
-                y = getattr(b, k, None) if b is not None else None
-                ok = (
-                    isinstance(y, ttnn.Tensor)
-                    and y is not x
-                    and tuple(y.shape) == tuple(x.shape)
-                    and y.dtype == x.dtype
-                    and y.memory_config() == x.memory_config()
-                )
-                tot += nb
-                act = ""
-                if False and share and ok and not any(w in k for w in keep):  # (sharing: not yet safe, see notes)
-                    setattr(a, k, y)
-                    ttnn.deallocate(x)
-                    shared += nb
-                    act = " shared"
-                rows.append(f"{pth} {tuple(x.shape)} {nb}B{' twin' if ok else ''}{act}")
-            elif isinstance(x, (list, tuple)) and any(isinstance(z, ttnn.Tensor) for z in x):
-                rows.append(f"{pth} list of {len(x)} incl. tensors")
-            elif hasattr(x, "__dict__") and type(x).__module__.startswith("models"):
-                walk(x, getattr(b, k, None) if b is not None else None, pth, depth + 1)
-
-    walk(v2, v1, "v2", 0)
-    logger.info(
-        f"gpt-oss batched DFlash: B2 L1 tensors {len(rows)}, {tot} B (device 0 buffer bytes), shared {shared} B"
-    )
-    for r_ in rows:
-        logger.info(f"  B2 L1 {r_}")
-
-
 class _BuildMixin:
     """GptOssBatchedDFlashForCausalLM (vllm_batched.py) methods: construction, warmup and trace capture."""
 
@@ -361,8 +310,6 @@ class _BuildMixin:
 
             self._b2 = TwoUserRunner(self._b1)
             low("the two-user verify (constructed)")
-            _b2_l1_walk(self._b2.v2, self._b1.verify, os.environ.get("DFLASH_B2_SHARE", "0") == "1")
-            low("the two-user verify (after sharing)")
             self._seed_b2()
             self._b2.round_pass()  # (compiles it, allocates its lazily built buffers before any capture)
             ttnn.synchronize_device(model.mesh_device)
