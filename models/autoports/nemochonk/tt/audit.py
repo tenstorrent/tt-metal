@@ -41,10 +41,12 @@ def verify(layout):
     if EXPORT:
         with open(f"layout_{verify.cache_info().misses}.json", "x") as f:
             json.dump(layout, f)
+    high = max(regions.values(), default=0)
     print(
-        f"Verified layout {verify.cache_info().misses}, {len(layout)} CBs, high water {max(regions.values(), default=0)}",
+        f"Verified layout {verify.cache_info().misses}, {len(layout)} CBs, high water {high}",
         flush=True,
     )
+    return high
 
 
 def rectangle(r):
@@ -52,7 +54,7 @@ def rectangle(r):
 
 
 def inspect_program(program):
-    verify(
+    return verify(
         tuple(
             (
                 tuple(f.buffer_index for f in cb.format_descriptors),
@@ -65,22 +67,42 @@ def inspect_program(program):
     )
 
 
+def low_free(blocks):
+    # FreeListOpt reports offsets relative to the bank. Small L1,
+    # alignment and the config ring have already been reserved here.
+    low = min(blocks, key=lambda row: int(row["address"]))
+    return int(low["size"]) if low["allocated"] == "no" else 0
+
+
 def main():
     import ttnn
 
     generic = ttnn.generic_op
 
+    minimum = None
+
     def audited(tensors, program, *args, **kwargs):
+        nonlocal minimum
         if isinstance(program, ttnn.MeshProgramDescriptor):
-            for _, single in program:
-                inspect_program(single)
+            high = max(inspect_program(single) for _, single in program)
         else:
-            inspect_program(program)
+            high = inspect_program(program)
+        if margin:
+            view = ttnn.get_memory_view(tensors[0].device(), ttnn.BufferType.L1)
+            span = low_free(view.block_table)
+            if minimum is None or span - high < minimum:
+                minimum = span - high
+                print(
+                    "L1 margin", minimum, "free span", span, "CB", high, "bank", view.total_bytes_per_bank, flush=True
+                )
         return generic(tensors, program, *args, **kwargs)
 
     ttnn.generic_op = audited
     global EXPORT
     sys.argv.pop(0)
+    margin = sys.argv[0] == "--margin"
+    if margin:
+        sys.argv.pop(0)
     if sys.argv[0] == "--layouts":
         EXPORT = True
         sys.argv.pop(0)

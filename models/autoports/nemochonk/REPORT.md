@@ -1,4 +1,4 @@
-Current item: Pair T128 expert lag and planner across 28 layers | Started 2026-12-19T00:34:05Z | Next: Verify concurrent accuracy and HTTP timing | B1 32768 decode DRAM utilization: 70.599% forward, 70.359% sampled (1797639638 control, 117 KiB, best 72.246% at 149 KiB)
+Current item: Measure the L1 margin with prompt packing and prefetch | Started 2026-12-19T00:35:39Z | Next: Choose the kernel configuration ring and check concurrent service | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1895,3 +1895,25 @@ requests and increased input parallelism across 28 real layers
 (.04 h). 1797640349 53 s T4096 all 10 exact. Reject earlier requests
 on long prompts. Queue 8478/8371 µs vs control 8470/8370, larger
 queue 8771/8523 and shorter packets 8712/8519.
+
+00:35 UTC. 1797640403 b1fd937064, 85 s. Mask pairs alone were
+bit-exact on 35 windows and all seven caches, but gain across
+32768/81920/196608/200704/262144/811008/1044480 prefixes only
+−.004/−.014/−.020/−.023/.090/−.001/.145 µs/query. Compare the
+combination with overlapping projections before selecting. T128
+comparison harness preparation .021 h, 259+7 CPU tests passed.
+
+149 KiB ring may save .15 ms vs the 117 KiB control if it fits.
+Inspect the bottom contiguous free region per L1 bank at model
+warmup and subtract each static high-water mark before trying larger
+rings in packed service. Estimate .04 h + .03 h device.
+
+00:36 UTC. 1797640488 9c4721004c, 46 s 117 KiB, B1 at 32768
+6.6106/6.6325 ms forward/feedback, .0021 ms sampled profiling
+penalty. 1797640534 9c4721004c 20 s paired B16. Publishing each
+8-row segment separately (mode 2) brought L5 592.745→584.807
+and L66 481.855→474.628 µs. Under both14 L5 571.873→564.688
+and L66 462.026→454.998. Gate IDs available 7.60 and 6.82 µs
+earlier. Direct reads (1/3) and gate-only (5/6/7) slower. Estimate
+.199 ms sampled step saving at 28 layers. Test across the full model.
+L1 inspector preparation .012 h. 261+7 CPU tests passed.
