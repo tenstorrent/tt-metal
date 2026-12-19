@@ -248,6 +248,7 @@ def check(
     signs=False,
     group=False,
     fold_schedules=("triples",),
+    w2_modes=(0,),
     router_copies=(0,),
     router_short=False,
     router_block=False,
@@ -354,14 +355,16 @@ def check(
             run_id,
             (mask_batch, wide_load),
             fold_schedule,
+            fold_w2,
             copies,
         ) in itertools.product(
-            variants, exchanges, range(len(experiments)), mask_schedules, fold_schedules, router_copies
+            variants, exchanges, range(len(experiments)), mask_schedules, fold_schedules, w2_modes, router_copies
         ):
             if copies or len(router_copies) > 1:
                 print("router replicas", copies, flush=True)
             if fold:
-                print("fold schedule", fold_schedule, flush=True)
+                key = fold_schedule + ("-w" + str(fold_w2) if fold_w2 else "")
+                print("fold schedule", key, flush=True)
             fold_stream = fold_schedule.endswith("-stream")
             method = fold_schedule.removesuffix("-stream")
             fold_publish = method if method in ("write", "cast") else ""
@@ -443,6 +446,7 @@ def check(
                             fold_stream=fold_stream,
                             fold_publish=fold_publish,
                             fold_coop=fold_coop,
+                            fold_w2=fold_w2,
                             router_copies=copies,
                             router_short=router_short,
                             router_block=router_block,
@@ -501,6 +505,7 @@ def check(
                     fold_stream=fold_stream,
                     fold_publish=fold_publish,
                     fold_coop=fold_coop,
+                    fold_w2=fold_w2,
                     router_copies=copies,
                     router_short=router_short,
                     router_block=router_block,
@@ -597,6 +602,7 @@ def main():
     ap.add_argument("--router-block", action="store_true")
     ap.add_argument("--router-copies", type=int, choices=(0, 1, 2, 4), nargs="+", default=(0,))
     ap.add_argument("--fold", action="store_true")
+    ap.add_argument("--fold-w2", type=int, choices=(0, 1, 2), nargs="+", default=(0,))
     ap.add_argument(
         "--fold-schedules",
         nargs="+",
@@ -726,6 +732,7 @@ def main():
                 signs,
                 args.group,
                 args.fold_schedules or ("triples",),
+                args.fold_w2,
                 args.router_copies,
                 args.router_short,
                 args.router_block,

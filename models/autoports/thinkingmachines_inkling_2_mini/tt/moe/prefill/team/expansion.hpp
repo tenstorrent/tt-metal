@@ -36,7 +36,12 @@ __attribute__((noinline)) void expand_rows(uint32_t source, uint32_t target, uin
                     }
 #pragma GCC unroll 8
                     for (unsigned j = 0; j < 8; ++j) {
+#ifdef INK_MOE_FOLD_W2
+                        const auto lane = Tile ? 2 * (j % 4) + j / 4 : j;
+                        q[slot + i + 16 * lane + j] = v[j];
+#else
                         q[slot + i + j * 17] = v[j];
+#endif
                     }
                 }
 #else

@@ -141,6 +141,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 02:53 | 72e789bd45, six approaches to sharing folded inputs | 0.05 | 0.0304 | All 144 wide comparisons and 264 grouped decoder calls passed. Shared W2 at 2048 rows took 5.02 ms against 11.48 ms with private inputs. |
 | 02:55 | Broadcast expanded W13 stripes over worker-only rectangles | 0.12 | 0.119 | Host emulation passed 432,432 mappings across two NoCs and two transfer modes. Four alias layouts and native builds passed. All five disabled instruction streams matched. |
 | 03:01 | Split private W13 row expansion among PACK and both data movers | 0.10 | 0.073 | Four CB layouts passed. Host emulation checked 20,307,456 coefficient pairs, 1–3 producer builds passed and the control matched all five native instruction streams. |
+| 03:06 | Adjacent W2 partials and two triples per activation read | 0.085 | 0.060 | Host emulation verified 1,114,112 coefficient pairs and balanced FP32 reductions in 7,680 slots. Native builds passed with both modes and the control matched all five instruction streams. |
 
 ### Device results on 8f3296e606b
 
@@ -891,3 +892,9 @@ In shared W13 each receiver gets 563 × 144 KiB of expanded tiles or 83.0 MB, wi
 The solo, duo and trio diagnostics read a private row-major block of high and low activations into a 72-page alias of the retired tilized input. PACK directly expands the first 72, 36 or 24 horizontal tiles. In duo, BRISC expands the remaining 36 tiles into a 4-slot ring over the retired router buffer. In trio, BRISC and NCRISC each write 24 tiles into disjoint halves of the same 3-slot ring. The existing arrival counters let BRISC publish complete intervals to UNPACK and are cleared before the shared down pass.
 
 The scalar path does 288 loads and stores per complete triple and input tile. For 563 products, one data mover handling 36 tiles needs at least 4.32 ms of issue time. Two data movers each handling 24 tiles need at least 2.88 ms concurrently. These estimates omit pointer arithmetic, reads of the weights and row data, group tails and synchronization. The 3.84 ms matrix floor remains, with the same eight K classes and reduction order. Target W13 times are 10 ms for duo and 8 ms for trio, compared with 14.82 ms using only PACK on tilized data.
+
+### Adjacent W2 partials
+
+The down projection's `--fold-w2 1` mode stores the eight high K classes in matrix rows 0, 2, 4, 6, 1, 3, 5, 7. RVV loads two adjacent rows at a time. It forms the same four pairwise sums, two quartet sums and final FP32 sum as before. At 2118 products the 12 face reductions per triple can each avoid four explicit address calculations and four vector loads. The total byte count remains the same.
+
+In `--fold-w2 2`, one remote read of two adjacent activation tiles supplies six tokens. UNPACK issues both rows of the two-by-two block for each of the nine weight tiles in order. The two output pairs are captured in separate two-page rings using the pipelined protocol. The second pair is ignored for blocks whose final group has three or fewer real tokens. Processing 16 rows requires three such groups at the same 1.81 ms W2 matrix floor for 2118 products, plus any padding incurred on shorter groups. The target is 4.3 ms, compared with 5.02 ms using separate 2 KiB activation reads. Both diagnostics are restricted to the shared W2 groups.

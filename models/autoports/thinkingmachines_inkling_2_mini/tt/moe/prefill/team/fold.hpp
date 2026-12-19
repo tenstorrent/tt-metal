@@ -3,6 +3,9 @@
 #pragma once
 
 #include "layout.hpp"
+#ifdef INK_MOE_FOLD_W2
+#include "fold_pair.hpp"
+#endif
 
 namespace ink::moe::prefill::resident {
 // A compact W13 or W2 block already carries rows in token order.
@@ -144,7 +147,13 @@ inline void folded_down(
 #endif
 #ifdef INK_MOE_FOLD_LOCAL
     reconfig_data_format<SrcOrder::Reverse>(56, 48);
+#if defined(INK_MOE_FOLD_W2) && INK_MOE_FOLD_W2 == 2
+    DataflowBuffer ready(62);
+    ready.reserve_back(2);
+    matmul_block_init<true>(56, 48, 0, 2, 2, 1);
+#else
     matmul_block_init<true>(56, 48, 0, 2, 1, 9);
+#endif
 #else
     reconfig_data_format<SrcOrder::Reverse>(60, 48);
     matmul_block_init<true>(60, 48, 0, 2, 1, 3);
@@ -164,6 +173,29 @@ inline void folded_down(
             if (load) {
                 weights.wait_front(18);
             }
+#if defined(INK_MOE_FOLD_W2) && INK_MOE_FOLD_W2 == 2
+            for (unsigned first = 0; first < n; first += 6) {
+                activation.wait_front(18);
+                tile_regs_acquire();
+                ckernel::paired_down();
+                activation.pop_front(18);
+                paired_capture();
+#ifdef TRISC_PACK
+                auto* dest = reinterpret_cast<float*>(out.get_write_ptr() << 4);
+                for (unsigned j = 0; j < 2 && first + 3 * j < n; ++j) {
+                    const auto addr = DataflowBuffer(61 + j).get_write_ptr() << 4;
+                    const auto* values = reinterpret_cast<const float*>(addr);
+                    for (unsigned t = 0; t < 3 && first + 3 * j + t < n; ++t) {
+                        const unsigned token = plan->token[b][first + 3 * j + t];
+                        const unsigned offset =
+                            local_block(token, part, blocks) * 2048 + token % 32 / 16 * 512 + token % 16 * 16;
+                        adjacent(values, dest, offset, t);
+                        adjacent(values + 1024, dest + 1024, offset, t);
+                    }
+                }
+#endif
+            }
+#else
 #ifdef INK_MOE_QUADS
             const bool full = n == 16;
             const unsigned step = full ? 4 : 3;
@@ -214,8 +246,13 @@ inline void folded_down(
                         continue;
                     }
 #endif
+#ifdef INK_MOE_FOLD_W2
+                    adjacent(values, dest, offset, t);
+                    adjacent(values + 1024, dest + 1024, offset, t);
+#else
                     fold::accumulate(values, dest, offset, t);
                     fold::accumulate(values + 1024, dest + 1024, offset, t);
+#endif
                 }
 #endif
 #ifndef INK_MOE_FOLD_STREAM
@@ -227,6 +264,7 @@ inline void folded_down(
                 ready.pop_front(2);
             }
 #endif
+#endif
             load = (retire & (1u << j)) != 0;
             if (load) {
                 weights.pop_front(18);
@@ -236,6 +274,11 @@ inline void folded_down(
         activation.pop_front(36);
 #endif
     }
+#if defined(INK_MOE_FOLD_W2) && INK_MOE_FOLD_W2 == 2
+    ready.push_back(2);
+    ready.wait_front(2);
+    ready.pop_front(2);
+#endif
     factors.pop_front(1);
     meta.pop_front(compact_pages);
     out.push_back(output_pages);

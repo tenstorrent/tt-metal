@@ -304,8 +304,13 @@ struct DownGrid {
             ready.up(noc, peer & 255, peer >> 8, 1);
         }
         ready.wait_min(8 * (i / 2 + 1));
-        for (unsigned first = 0; first < n; first += 3) {
-            dst.reserve_back(9);
+#if defined(INK_MOE_FOLD_W2) && INK_MOE_FOLD_W2 == 2
+        constexpr unsigned copies = 2;
+#else
+        constexpr unsigned copies = 1;
+#endif
+        for (unsigned first = 0; first < n; first += 3 * copies) {
+            dst.reserve_back(9 * copies);
 #ifdef INK_MOE_TIMES
             const auto start = get_timestamp_32b();
 #endif
@@ -315,15 +320,15 @@ struct DownGrid {
                 noc.async_read(
                     UnicastEndpoint{},
                     dst,
-                    2048,
+                    copies * 2048,
                     {.noc_x = peer & 255, .noc_y = peer >> 8, .addr = block + 2048 * (first / 3)},
-                    {.offset_bytes = index * 2048});
+                    {.offset_bytes = index * copies * 2048});
             }
             noc.async_read_barrier();
 #ifdef INK_MOE_TIMES
             elapsed += get_timestamp_32b() - start;
 #endif
-            dst.push_back(9);
+            dst.push_back(9 * copies);
         }
         return elapsed;
     }
