@@ -85,6 +85,8 @@ class MLPRotation:
     exact in it when sqrt(block) is a power of 2, otherwise bfloat8_b is used). H is symmetric, so one copy serves both.
     """
 
+    ROWS_PER_CHUNK = 1024
+
     def __init__(self, mesh_device, dim, block):
         H = hadamard_rotation(dim, block).float()
         assert torch.equal(H, H.T)
@@ -105,16 +107,24 @@ class MLPRotation:
             packer_l1_acc=True,
         )
 
-    def _apply(self, x):
+    def _apply(self, x, dtype):
         mem = x.memory_config()
         x_in = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG) if mem.is_sharded() else x
+        # Long prefills: the default matmul config for one [rows, dim] x [dim, dim] product overflows L1 (32K rows
+        # on N150), so fold the rows into a batch of ROWS_PER_CHUNK-row matmuls against the same H.
+        shape = x_in.shape
+        rows = shape[-2] * shape[-3] * shape[-4] if len(shape) == 4 else shape[-2]
+        chunked = rows > self.ROWS_PER_CHUNK and rows % self.ROWS_PER_CHUNK == 0
+        mm_in = ttnn.reshape(x_in, [1, rows // self.ROWS_PER_CHUNK, self.ROWS_PER_CHUNK, shape[-1]]) if chunked else x_in
         y = ttnn.matmul(
-            x_in,
+            mm_in,
             self.H,
-            dtype=ttnn.bfloat16,
+            dtype=dtype,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             compute_kernel_config=self.compute_kernel_config,
         )
+        if chunked:
+            y = ttnn.reshape(y, shape)
         if x_in is not x:
             ttnn.deallocate(x_in)
         if mem.is_sharded():
@@ -122,7 +132,8 @@ class MLPRotation:
         return y
 
     def rotate_input(self, x):
-        return self._apply(x)
+        return self._apply(x, ttnn.bfloat16)  # feeds w1/w3: keep the rotated activations in bf16
 
     def unrotate_output(self, y):
-        return self._apply(y)
+        # The MLP's output dtype is the caller's contract (e.g. bfloat8_b from the prefill minimal matmul), so keep it.
+        return self._apply(y, y.dtype)
