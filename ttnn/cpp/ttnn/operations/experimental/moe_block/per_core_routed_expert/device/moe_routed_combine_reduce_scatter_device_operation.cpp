@@ -4,6 +4,7 @@
 
 #include "moe_routed_combine_reduce_scatter_device_operation.hpp"
 
+#include <cstdlib>
 #include <optional>
 #include <utility>
 
@@ -29,6 +30,26 @@ constexpr uint32_t RS_DIM = 2;
 
 uint32_t combine_rows(const Tensor& combine_row_index) {
     return combine_row_index.logical_shape().volume() / combine_row_index.logical_shape()[-1];
+}
+
+// The combine hands its rows to the reduce-scatter through an L1 staging buffer (ReduceScatterFusedOpSignaler::
+// input_staging), not through the combined tensor in DRAM: STAGING_BUFFERS (ring step, batch) groups of two slices,
+// then the readers' progress page.
+constexpr uint32_t STAGING_BUFFERS = 2;
+// MOE_RS_STAGING=0: the combined tensor through DRAM as before (A/B switch, in the program hash)
+bool staging_enabled() {
+    const char* v = std::getenv("MOE_RS_STAGING");
+    return v == nullptr || v[0] != '0';
+}
+struct Staging {
+    uint32_t group_pages;
+    uint32_t progress_page;
+};
+Staging staging_layout(const MoeRoutedCombineReduceScatterParams& op, const MoeRoutedCombineReduceScatterInputs& t) {
+    const uint32_t slice_rows = combine_rows(t.combine_row_index) / op.num_batches / op.reduce_scatter.ring_size;
+    const uint32_t d = t.expert_output.logical_shape()[-1];
+    const uint32_t group_pages = 2 * (slice_rows / tt::constants::TILE_HEIGHT) * (d / tt::constants::TILE_WIDTH);
+    return {group_pages, STAGING_BUFFERS * group_pages};
 }
 
 // Worker + mux cores of the reduce-scatter (num_workers_per_link workers per direction, 2 directions per link).
@@ -59,6 +80,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     const auto backward =
         ttnn::ccl::get_physical_neighbor_from_physical_coord(combined, coord, -1, rs.topology, rs.cluster_axis);
     const uint32_t ring_index = ttnn::ccl::get_linearized_index_from_physical_coord(combined, coord, rs.cluster_axis);
+    const Staging staging = staging_layout(op, t);
 
     tt::tt_metal::ProgramDescriptor rs_desc;
     std::optional<ttnn::experimental::ccl::ReduceScatterFusedOpSignaler> signaler =
@@ -67,6 +89,13 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     // The combine writes its rows in the order the ring reduce-scatter reads them (per ring step, per batch) and
     // signals each (step, batch) group, so the reduce-scatter starts on the first group instead of a whole batch.
     signaler->step_signals = true;
+    const bool staged = staging_enabled();
+    if (staged) {
+        signaler->input_staging = out[3];
+        signaler->staging_buffers = STAGING_BUFFERS;
+        signaler->staging_group_pages = staging.group_pages;
+        signaler->staging_progress_page = staging.progress_page;
+    }
     // The intermediate is input-shaped and tiled (as ttnn.reduce_scatter's), so the ring kernels take their tiled
     // staging path (no penult intermediate).
     const auto kernels = ttnn::experimental::prim::build_ring_reduce_scatter_minimal_async_program_descriptor(
@@ -110,7 +139,13 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
             .cores = signaler->fused_op_receiver_cores_noc,
             .semaphore = signaler->fused_op_receiver_signal_semaphores.at(0),
             .ring_size = rs.ring_size,
-            .ring_index = ring_index});
+            .ring_index = ring_index,
+            .staging = staged ? std::optional<Tensor>(out[3]) : std::nullopt,
+            .staging_buffers = STAGING_BUFFERS,
+            .staging_group_pages = staging.group_pages,
+            .staging_progress_page = staging.progress_page,
+            // the ring readers: workers per direction, both directions, every link
+            .num_readers = 2 * rs.num_links * *rs.num_workers_per_link});
     return tt::tt_metal::merge_program_descriptors({rs_desc, combine_desc});
 }
 
@@ -192,7 +227,15 @@ MoeRoutedCombineReduceScatterDeviceOperation::compute_output_specs(
     const auto spec = [&](uint32_t r) {
         return tt::tt_metal::TensorSpec(ttnn::Shape({op.num_batches, 1, r, d}), flat.tensor_layout());
     };
-    return {spec(per_batch), spec(per_batch), spec(per_batch / op.reduce_scatter.ring_size)};
+    // the staging buffer: tile pages, L1 interleaved
+    const uint32_t staging_pages = staging_layout(op, t).progress_page + 1;
+    const tt::tt_metal::TensorSpec staging(
+        ttnn::Shape({1, 1, staging_pages * tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH}),
+        tt::tt_metal::TensorLayout(
+            flat.data_type(),
+            tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
+            tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::L1}));
+    return {spec(per_batch), spec(per_batch), spec(per_batch / op.reduce_scatter.ring_size), staging};
 }
 
 MoeRoutedCombineReduceScatterDeviceOperation::tensor_return_value_t
@@ -213,7 +256,7 @@ std::vector<tt::tt_metal::TensorTopology> MoeRoutedCombineReduceScatterDeviceOpe
             topology, op.reduce_scatter.cluster_axis, t.combine_row_index.device()->shape(), 4, RS_DIM),
         t.combine_row_index,
         op.reduce_scatter.cluster_axis);
-    return {topology, topology, std::move(scattered).value_or(topology)};
+    return {topology, topology, std::move(scattered).value_or(topology), topology};
 }
 
 ttsl::hash::hash_t MoeRoutedCombineReduceScatterDeviceOperation::compute_program_hash(
@@ -228,6 +271,7 @@ ttsl::hash::hash_t MoeRoutedCombineReduceScatterDeviceOperation::compute_program
         rs.cluster_axis,
         rs.barrier_semaphore.has_value(),
         rs.num_workers_per_link,
+        staging_enabled(),
         t);
 }
 
