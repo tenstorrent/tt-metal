@@ -16,6 +16,7 @@ from ...attention import Attention
 from ...dispatch import DEFAULT_RING_KIB, worker_l1_size
 from ...gdp.connection import Exchange
 from ...gdp.mixer import WINDOW, ProjectionPair
+from ...kv_order import permute
 from ...mixer import Mixer
 from ...runtime import Runtime
 from .. import cache as kv_format
@@ -226,6 +227,10 @@ def check(mesh, ckpt, args):
             variants = [setup(piece, True), setup(rows, False)]
     else:
         variants = [setup(piece, True), setup(rows, False)]
+    if args.paired_kv_phase:
+        assert not kv_format.KV_PHASE
+        with patch.object(kv_format, "KV_PHASE", True):
+            sibling.append(setup(rows, False))
     if args.roll_six:
         sibling.append(setup(rows, False, rolling=True))
     if args.paired_pack or args.paired_fold or args.paired_digits:
@@ -273,7 +278,10 @@ def check(mesh, ckpt, args):
         if args.compressed and index == 0:
             data = pack_cache(data)
         for which, (_, _, cache, _, _) in enumerate(variants + sibling):
-            rt.put(cache[index], kv_format.pack_index(data) if which and index == 1 else data)
+            if args.paired_kv_phase and index == 0 and which == 2:
+                rt.put(cache[index], permute(data))
+            else:
+                rt.put(cache[index], kv_format.pack_index(data) if which and index == 1 else data)
     for _, _, _, op, _ in variants + sibling:
         op()
     rt.sync()
@@ -305,6 +313,7 @@ def check(mesh, ckpt, args):
                 or args.paired_pack
                 or args.paired_digits
                 or args.paired_ahead
+                or args.paired_kv_phase
                 or args.paired_fold
             ):
                 assert len(values) == 4 and all(
@@ -354,6 +363,7 @@ def check(mesh, ckpt, args):
                             or args.paired_pack
                             or args.paired_digits
                             or args.paired_ahead
+                            or args.paired_kv_phase
                             or args.paired_fold
                         ):
                             assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), ("bytes", prefix, valid)
@@ -382,8 +392,13 @@ def check(mesh, ckpt, args):
                     assert torch.equal(got.view(torch.uint8), ttnn.to_torch(b).view(torch.uint8))
                 if sibling:
                     alt = ttnn.get_device_tensors(sibling[0][2][index])
+                    if args.paired_kv_phase:
+                        assert len(full) == len(alt) == len(control) == 4
                     for a, b in zip(full, alt, strict=True):
-                        assert torch.equal(ttnn.to_torch(a).view(torch.uint8), ttnn.to_torch(b).view(torch.uint8))
+                        candidate = ttnn.to_torch(b)
+                        if args.paired_kv_phase and index == 0:
+                            candidate = permute(candidate)
+                        assert torch.equal(ttnn.to_torch(a).view(torch.uint8), candidate.view(torch.uint8))
             print("identical caches", rows, prefix, flush=True)
 
             tests = [("control", piece), ("candidate", rows)]
@@ -400,6 +415,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_kv_phase:
+                tests.append(("KV phase", rows))
             elif args.paired_ahead:
                 tests.append(("two-page lookahead", rows))
             elif args.paired_digits:
@@ -502,7 +519,17 @@ def main():
     p.add_argument("--paired-fold", action="store_true", help="Time independent and interleaved SFPU masks")
     p.add_argument("--paired-digits", action="store_true", help="Compare two-digit histograms to separate passes")
     p.add_argument("--paired-ahead", action="store_true", help="Time the reader with and without --score-ahead")
+    p.add_argument("--paired-kv-phase", action="store_true", help="Compare ordinary and page-dependent BF16 KV banks")
     args = p.parse_args()
+    if args.paired_kv_phase and (
+        args.compressed
+        or args.parts
+        or args.time_pair
+        or args.six_core
+        or args.roll_six
+        or any(value for key, value in vars(args).items() if key.startswith("paired_") and key != "paired_kv_phase")
+    ):
+        p.error("--paired-kv-phase requires BF16 KV and one unmodified timing control")
     if (args.paired_pack or args.paired_fold or args.paired_digits or args.paired_ahead) and (
         args.paired_order
         or args.paired_window

@@ -1,4 +1,4 @@
-Current item: Validate 24-page score lookahead for million-token attention | Started 2026-12-19T07:12:25Z | Next: Characterize expert bottleneck and KV layout | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
+Current item: Check KV bank permutation on full prompt cache updates | Started 2026-12-19T07:14:09Z | Next: Inspect B16 unmarked attention and peer timing | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1805,3 +1805,9 @@ T4096 test 7 schedules × 28 layers × 5 timings. Check if the ~8 ms peer read b
 #### 07:12 UTC • Deeper score queue
 
 856cbe866db host 340 + 8 passed. DSA long replay 1797652907 with 24 extra scores before reader drain. At 695 cycles/page estimate .28–.37 µs per query on late chunks from independent timing simulation. About 1.7–2.3 s over 8 layers after 262144. Earlier cutoffs retain their original boundaries. Required allocation verified for both packet sizes including original short 16 KiB. See tt/dsa/prefill/MULTICAST.md for host and synthetic Blackhole tests. .34 agent h plus .01 integration vs .6–1.0 estimated. Estimate .02 + .04 h board for expanded replay and 7 cache windows.
+
+#### 07:14 UTC • Paired bank order
+
+e92d988cb95 CPU 340+8 passed. Preserve the segmented and full-width controls for KV permutation, and test the candidate on the same physical allocation sizes, random page table, garbage page 0 and staggered valid rows. Reverse the new physical layout on readback. Require byte agreement across all 4 ranks for residuals, updates and normalized input and both full caches, including unused tails. The .214 ms seeded decode opportunity would save at most 27.4 ms on 128 outputs at 1M. Extra address operations may cost more in prefill. Test 10 prefixes including an unaligned start. Estimated .03 h, .019 h spent on code and inspection. Board estimate .04 h.
+
+New agent work at 07:13 UTC. T4096 experts take ~212 ms against 43 ms FPU, including ~116 ms compressed expert traffic. Study planning and cross-group reuse, aiming at 15–35 ms. DSA ~76 vs 5.68 ms at 4096, study short-context arrival and exit for ≥10 ms saving. Estimates 1.5–2.5 h each. Both independent of the long score pipeline.
