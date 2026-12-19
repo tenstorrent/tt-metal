@@ -469,7 +469,9 @@ def build_program(
             compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_POS, ring_blocks, ring_blocks - 1]
             + [pre[3] if pre is not None else 0],
             runtime_args=rd_rt,
-            defines=[("PRE_IN", "1")] + ([("PRE_OUT", "1"), ("PRE_EARLY", "1")] if pre is not None else []),
+            defines=[("PRE_IN", "1")] + ([("PRE_OUT", "1"), ("PRE_EARLY", "1")] if pre is not None else [])
+            # timing ablation only (wrong results): P1 computes on whatever its ring holds, no weight reads
+            + ([("P4_ABL_NOREAD", "1")] if "p1noread" in os.environ.get("DM_ABLATE", "") else []),
             config=DM(processor=P1, noc=N0),
         ),
         ttnn.KernelDescriptor(
