@@ -28,9 +28,9 @@ RING = int(
 # leaves the prefill ops ~913 KB of L1: the prefill norms then stream their rows (RMSNorm.set_small) and prefill SDPA
 # takes smaller chunks.
 B1 = os.environ.get("DFLASH_B1", "1") == "1"
-LANES = tuple(int(x) for x in os.environ.get("DFLASH_LANES", "4,8,16,32").split(","))
+LANES = tuple(int(x) for x in os.environ.get("DFLASH_LANES", "4,8,12,16,32").split(","))
 MAX_USERS = max(LANES)
-B1_ROWS = int(os.environ.get("DFLASH_B1_ROWS", "2"))  # most live rows whose rounds run on the batch-1 runner
+B1_ROWS = int(os.environ.get("DFLASH_B1_ROWS", "3"))  # most live rows whose rounds run on the batch-1 runner
 # A prompt longer than the window: its drafter window (DRAFT_WINDOW + a block of positions from the window's first
 # block) is gathered from each tapped layer's output by row index (ttnn.embedding: exact, one program per tensor
 # shape, the rows picked are data) and the drafter's RoPE rows likewise, so the prompt adds no programme that depends
@@ -42,31 +42,31 @@ SEL_WARM = int(os.environ.get("DFLASH_SEL_WARM", "16384"))
 B1_DEVIN = os.environ.get("DFLASH_B1_DEVIN", "1") == "1"
 # exactly 2 live requests: one round advances both (dflash/two_user.py: both users' drafts, then one 8-row verify pass of
 # their [last, 3 drafts] blocks) instead of alternating them on the batch-1 runner. Off by default
-B2 = os.environ.get("DFLASH_B2", "0") == "1"
+B2 = os.environ.get("DFLASH_B2", "1") == "1"
 # (r1x, with DFLASH_B2) a 2-row step runs the two-user round only when neither row has a lookup draft this round (the
 # two-user round has no lookup path); otherwise the batch-1 rounds (each row's lookup result is reused, not recomputed)
 B2_GATE = os.environ.get("DFLASH_B2_GATE", "1") == "1"
 # (r1x, with DFLASH_B2) a 3-row step: one two-user round of 2 rows without a lookup draft, then the third row's
 # batch-1 round, instead of three batch-1 rounds
-B2_3 = os.environ.get("DFLASH_B2_3", "0") == "1"
+B2_3 = os.environ.get("DFLASH_B2_3", "1") == "1"
 # (with DFLASH_B2 and DFLASH_LOOKUP) a 2-row step where a row has a lookup draft still runs the two-user round: that
 # row verifies [anchor, its first 3 lookup tokens] and skips its draft pass (dflash/two_user.py round_pass_look),
 # instead of two batch-1 rounds. Greedy-verified like every lookup round. Off by default
-B2_LOOK = os.environ.get("DFLASH_B2_LOOK", "0") == "1"
+B2_LOOK = os.environ.get("DFLASH_B2_LOOK", "1") == "1"
 # (r1x, with DFLASH_B2) a two-user round whose users and (token, position) are the previous two-user round's
 # device-written next inputs (its verify pass's accept wrote them into the users' drafter inputs and its positions)
 # skips the 9 host writes of set_round. Invalidated by any other launch, a prefill, a reseed, a dropped round
-B2_DEVIN = os.environ.get("DFLASH_B2_DEVIN", "0") == "1"
+B2_DEVIN = os.environ.get("DFLASH_B2_DEVIN", "1") == "1"
 # lane rounds: when the round queued ahead ends, queue the round after it at once from the inputs its acceptance
 # wrote on the device (each user's accepted drafts capped at its last allocated KV position, batched.py LANE_KCAP,
 # as the host's commit is), then read and decode the result; the host checks the guess afterwards. The early round
 # has no lookup drafts (they need the accepted tokens): not after a round with lookup drafts, and not after the
 # host finds a lookup candidate for the early round's anchors (the next round then goes the host's way)
-LANE_EARLY = os.environ.get("DFLASH_LANE_EARLY", "0") == "1"
+LANE_EARLY = os.environ.get("DFLASH_LANE_EARLY", "1") == "1"
 # (DFLASH_INSKIP, with LANE_EARLY) a host-path lane round (lookup drafts) skips the input upload when the lane's previous
 # round, the last one enqueued on any lane since no prefill, had every row live and wrote on the device exactly the
 # (token, position) each row starts from now (as the early round would use them; rows keep that round's lane order)
-INSKIP = os.environ.get("DFLASH_INSKIP", "0") == "1"
+INSKIP = os.environ.get("DFLASH_INSKIP", "1") == "1"
 # (DFLASH_DEV_LOOK, with DFLASH_LOOKUP) lane rounds take their prompt-lookup drafts from a lookup on the device
 # (dflash/devlook.py: a token history per request on the device, appended by each round's acceptance; the lookup and its
 # acceptance gate run at the start of each round) instead of the host's _lookup: a round queued early (LANE_EARLY) has
@@ -84,16 +84,16 @@ KV_TOKENS = int(os.environ.get("DFLASH_KV_TOKENS", "0"))
 KVX = os.environ.get("DFLASH_KVX", "0") == "1"
 # prompt lookup for batch-1 rounds: when the request's tokens (prompt + output) end in a suffix seen earlier, at least
 # LOOKUP_MIN tokens long, the round verifies the 7 tokens after that earlier occurrence instead of the drafter's
-LOOKUP = os.environ.get("DFLASH_LOOKUP", "0") == "1"
+LOOKUP = os.environ.get("DFLASH_LOOKUP", "1") == "1"
 # (lv) DFLASH_B1TAB: device-resident batch-1 tables per request (verify page table per row, drafter and sliding
 # tables per drafter cache): switching the batch-1 runner to another row is a device copy instead of host writes,
 # which queue behind a running round and hold the host (the batch-1 table writes are counted / timed).
-B1TAB = os.environ.get("DFLASH_B1TAB", "0") == "1"
+B1TAB = os.environ.get("DFLASH_B1TAB", "1") == "1"
 # DFLASH_SAMPLE: temperature / top-k / top-p DFlash. Each request's (seed, temperature, top_k, top_p) (the step's
 # sampling_params; seed: the request's, else a random one drawn at its prefill) is loaded into the batch-1 / two-user
 # verify's merge parameters before its round (dflash/argmax.py sample; kernels/argmax_merge.cpp SAMPLE)
-SAMPLE = os.environ.get("DFLASH_SAMPLE", "0") == "1"
-PSEED = os.environ.get("DFLASH_SAMPLE_PSEED", "0") == "1"  # (measurement) per-request seed = hash of the prompt
+SAMPLE = os.environ.get("DFLASH_SAMPLE", "1") == "1"
+PSEED = os.environ.get("DFLASH_SAMPLE_PSEED", "1") == "1"  # (measurement) per-request seed = hash of the prompt
 # (r1x) DFLASH_B1STAGE: a step with 2+ batch-1 rounds writes every round's host inputs (drafter inputs, verify positions,
 # lookup tokens, changed page tables) before the first round is queued (staging tensors for rounds 2..), then queues
 # per round device copies staging -> inputs and the trace: no host write waits behind a running round
@@ -196,8 +196,8 @@ FOLD = os.environ.get("DFLASH_FOLD", "0") == "1"
 RELSNAP = os.environ.get("DFLASH_SWR_RELSNAP", "0") == "1"
 # (lv EARLY) batch-1 rows: collect the queued round row by row and queue each row's next round as soon as its own
 # result is read (inputs from the host, as _queue_next would write them), while the other rows' rounds still run
-EARLY = os.environ.get("DFLASH_EARLY", "0") == "1"
-EARLY_B2 = os.environ.get("DFLASH_EARLY_B2", "0") == "1"  # (EARLY) relaunch a finished two-user pair as a pair
+EARLY = os.environ.get("DFLASH_EARLY", "1") == "1"
+EARLY_B2 = os.environ.get("DFLASH_EARLY_B2", "1") == "1"  # (EARLY) relaunch a finished two-user pair as a pair
 NPIDX = os.environ.get("DFLASH_NPIDX", "0") == "1"  # prompt-lookup index as a numpy hash array (_KeyIdx)
 if int(os.environ.get("DFLASH_LOOKAHEAD", "0") or 0) > 0:
     try:
@@ -236,7 +236,7 @@ if PREFILL_HOLD > 0:
     except Exception as _e:
         print(f"DFLASH_PREFILL_HOLD patch failed: {_e!r}", flush=True)
 # lookup rounds skip the draft (~4.9 vs ~5.7 ms): take one when its tokens per round beat GATE x the drafter's
-BA_SORT = os.environ.get("DFLASH_BA_SORT", "0") == "1"  # compacted lane rows by position, longest first
+BA_SORT = os.environ.get("DFLASH_BA_SORT", "1") == "1"  # compacted lane rows by position, longest first
 COMPACT = os.environ.get("DFLASH_COMPACT", "1") == "1"  # batched rounds pack the live rows into the smallest lane
 
 
@@ -275,13 +275,13 @@ def _install_fastadd():
 
 
 LANE_LOOK = os.environ.get("DFLASH_LANE_LOOK", "1") == "1"
-LANE4_LOOK = os.environ.get("DFLASH_LANE4_LOOK", "0") == "1"  # lookup drafts in the 4-row-block lanes too
+LANE4_LOOK = os.environ.get("DFLASH_LANE4_LOOK", "1") == "1"  # lookup drafts in the 4-row-block lanes too
 KQ = K  # vLLM's draft length (the verify call's width - 1)
 # (img_b1k) DFLASH_B1_V4=1: batch-1 drafter rounds verify 4 rows ([last, d1 .. d3], the drafter still drafts 8) when
 # the row's drafter acceptance EMA (_dema, tokens per round) < DFLASH_B1_V4_T (default 2.5; 99: every drafter round);
 # lookup rounds keep 8 rows. A 4-row round that accepts all 3 drafts updates _dema with DFLASH_B1_V4_FULL (default 5).
-B1_V4 = os.environ.get("DFLASH_B1_V4", "0") == "1"
-B1_V4_T = float(os.environ.get("DFLASH_B1_V4_T", "2.5"))
+B1_V4 = os.environ.get("DFLASH_B1_V4", "1") == "1"
+B1_V4_T = float(os.environ.get("DFLASH_B1_V4_T", "99"))
 B1_V4_FULL = float(os.environ.get("DFLASH_B1_V4_FULL", "5"))
 # (diagnosis, host counters) lookup distance buckets: how far back the copied text sits (L - best in _lookup)
 DIST_EDGES = (256, 1024, 2048, 4096, 8192, 16384, 65536)
@@ -296,11 +296,11 @@ def _dbin(d):
 
 
 LANE4 = {
-    int(x) for x in os.environ.get("DFLASH_LANE4", "").split(",") if x
+    int(x) for x in os.environ.get("DFLASH_LANE4", "32").split(",") if x
 }  # lanes run with 4-row blocks (3 drafts)  # lookup drafts in batched (lane) rounds too
 LOOKUP_GATE = float(os.environ.get("DFLASH_LOOKUP_GATE", "1.0"))
 LOOKUP_N = int(os.environ.get("DFLASH_LOOKUP_N", "4"))  # the index's key length
-LOOKUP_MIN = int(os.environ.get("DFLASH_LOOKUP_MIN", "8"))  # the shortest suffix match a lookup round takes
+LOOKUP_MIN = int(os.environ.get("DFLASH_LOOKUP_MIN", "5"))  # the shortest suffix match a lookup round takes
 LOOKUP_BACK = 64
 LOOKUP_SURE = int(os.environ.get("DFLASH_LOOKUP_SURE", "16"))  # a match this long takes a lookup round regardless
 LOOKUP_EXPLORE = int(os.environ.get("DFLASH_LOOKUP_EXPLORE", "8"))  # gated candidates before a lookup round anyway
@@ -308,12 +308,12 @@ LOOKUP_EXPLORE = int(os.environ.get("DFLASH_LOOKUP_EXPLORE", "8"))  # gated cand
 
 # (DFLASH_L1_FENCE=bytes per bank, _l1_fence_set; default 0 = off) free L1 kept above the prefill ops' l1_end for the
 # small resident buffers made after boot (each new prefill shape's CCL global semaphores, 64 B per core)
-L1_FENCE = int(os.environ.get("DFLASH_L1_FENCE", "0"))
-SWR = os.environ.get("DFLASH_SWR", "0") == "1"  # sliding-window layers: per-request rings + window snapshots
+L1_FENCE = int(os.environ.get("DFLASH_L1_FENCE", "32768"))
+SWR = os.environ.get("DFLASH_SWR", "1") == "1"  # sliding-window layers: per-request rings + window snapshots
 SWR_R = int(os.environ.get("DFLASH_SWR_RING", "8"))  # ring blocks per drafter cache (64 positions each)
 SWR_SCR = int(os.environ.get("DFLASH_SWR_SCRATCH", "2050"))  # scratch blocks: a resumed prompt's suffix (<= 128K)
-SWR_POOL = int(os.environ.get("DFLASH_SWR_POOL", "2048"))  # snapshot blocks (2 per snapshot: the window before x)
-SWR_SNAP = int(os.environ.get("DFLASH_SWR_SNAP", "4096"))  # snapshot spacing (positions)
+SWR_POOL = int(os.environ.get("DFLASH_SWR_POOL", "8192"))  # snapshot blocks (2 per snapshot: the window before x)
+SWR_SNAP = int(os.environ.get("DFLASH_SWR_SNAP", "256"))  # snapshot spacing (positions)
 
 
 _PF_SPLIT = (
@@ -322,8 +322,8 @@ _PF_SPLIT = (
 DEFIDX = os.environ.get("DFLASH_DEFER_INDEX", "1") == "1"  # build a prompt's lookup index behind its prefill dispatch
 PFT = os.environ.get("DFLASH_PF_TRACE", "0") == "1"  # traced resumed prefills (suffix buckets <= PFT_MAX)
 PFT_MAX = int(os.environ.get("DFLASH_PF_TRACE_MAX", "4096"))
-SWR_RING_SNAP = os.environ.get("DFLASH_SWR_RING_SNAP", "0") == "1"  # snapshots in a prompt's last ring blocks too
-SWR_COARSE = int(os.environ.get("DFLASH_SWR_COARSE", "1024"))  # snapshot spacing away from a prompt's end
+SWR_RING_SNAP = os.environ.get("DFLASH_SWR_RING_SNAP", "1") == "1"  # snapshots in a prompt's last ring blocks too
+SWR_COARSE = int(os.environ.get("DFLASH_SWR_COARSE", "8192"))  # snapshot spacing away from a prompt's end
 SWR_TAIL = int(os.environ.get("DFLASH_SWR_TAIL", "4096"))
 # (a coarse snapshot that a resume used is probably a prefix several conversations share, e.g. the system prompt and
 # tool definitions: it leaves the evicted-first class)

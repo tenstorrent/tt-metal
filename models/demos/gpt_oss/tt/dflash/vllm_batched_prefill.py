@@ -25,7 +25,7 @@ class _PrefillMixin:
         """DFLASH_PF_SPLIT (pf_split.py): (B, S0, modelled s unsplit, split) for a single fresh prompt that a fresh
         prefill of the exact bucket B plus a resumed prefill from S0 runs faster than its padded bucket, else None."""
         pl, sp, sl = kwargs.get("prompt_lens"), kwargs.get("start_pos"), kwargs.get("empty_slots")
-        if pl is None or len(pl) != 1 or kwargs.get("tokens") is None or os.environ.get("DFLASH_APC", "0") != "1":
+        if pl is None or len(pl) != 1 or kwargs.get("tokens") is None or os.environ.get("DFLASH_APC", "1") != "1":
             return None
         if int(kwargs["tokens"].shape[0]) != 1 or not self._traced():  # (serving only: not vLLM's warmup sweep)
             return None

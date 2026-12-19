@@ -95,8 +95,8 @@ class GptOssBatchedDFlashForCausalLM(
         "spec_ids_are_sampled": SAMPLE,
         # DFLASH_APC=1: vLLM prefix caching; a hit resumes the prefill at most at the drafter window's start (the
         # window's target features are recomputed and tapped), floored to APC_ALIGN (the chunked SDPA's chunks)
-        "supports_prefix_caching": os.environ.get("DFLASH_APC", "0") == "1",
-        "resumed_prefill_token_alignment": int(os.environ.get("DFLASH_APC_ALIGN", "1024")),
+        "supports_prefix_caching": os.environ.get("DFLASH_APC", "1") == "1",
+        "resumed_prefill_token_alignment": int(os.environ.get("DFLASH_APC_ALIGN", "256")),
         "supports_chunked_prefill": False,
     }
 
@@ -109,7 +109,7 @@ class GptOssBatchedDFlashForCausalLM(
             from ..attention import prefill as _pf
 
             m = self.model[0]
-            width = -(-(int(self.model_args[0].max_seq_len) + KQ) // 64) + int(os.environ.get("DFLASH_PT_PAD", "0"))
+            width = -(-(int(self.model_args[0].max_seq_len) + KQ) // 64) + int(os.environ.get("DFLASH_PT_PAD", "16"))
             _pf.SWR = self._swr = _SlidingRings(m.mesh_device, USERS + 1, width)
             specs = []
             for i, (shape, dtype, idx) in enumerate(per_layer_specs):
@@ -253,10 +253,10 @@ class GptOssBatchedDFlashForCausalLM(
         slots = kwargs.get("empty_slots")
         start_pos = kwargs.get("start_pos")
         if start_pos is not None and any(int(s) for s in start_pos):
-            if os.environ.get("DFLASH_APC", "0") != "1":
+            if os.environ.get("DFLASH_APC", "1") != "1":
                 raise RuntimeError("gpt-oss batched DFlash: cached prefixes are not supported")
             bs_ = int(self._dflash.draft.block_size)
-            al = int(os.environ.get("DFLASH_APC_ALIGN", "1024"))
+            al = int(os.environ.get("DFLASH_APC_ALIGN", "256"))
             new = []
             for i_, (s_, n_) in enumerate(zip(start_pos, prompt_lens)):
                 cap = max(0, int(n_) - DRAFT_WINDOW - 2 * bs_)
@@ -387,7 +387,7 @@ class GptOssBatchedDFlashForCausalLM(
             logger.warning("gpt-oss batched DFlash: the prefill compiled new programs; re-capturing the round trace")
             self._seed_round_inputs()
             self._capture()
-        if os.environ.get("DFLASH_PRE_BOOT", "0") == "1" and not getattr(self, "_pf_split_in", False):
+        if os.environ.get("DFLASH_PRE_BOOT", "1") == "1" and not getattr(self, "_pf_split_in", False):
             try:
                 self._pre_boot(out, slots, prompt_lens, kwargs.get("page_table"))
             except Exception as e:  # (diagnosis: never fail a prefill over the optimisation)

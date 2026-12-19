@@ -54,7 +54,7 @@ def plan(L, pad_fresh, pad_resumed, draft_window, block, swr, ring_rows=512, sna
         return None
     max_suffix = int(os.environ.get("DFLASH_APC_MAX_SUFFIX", "32768"))
     top = int(os.environ.get("DFLASH_APC_TOP", "131072"))
-    al = int(os.environ.get("DFLASH_APC_ALIGN", "1024"))
+    al = int(os.environ.get("DFLASH_APC_ALIGN", "256"))
     gain = float(os.environ.get("DFLASH_PF_SPLIT_GAIN", "0.05"))
     base = t_fresh(pad_fresh(L))
     best = None

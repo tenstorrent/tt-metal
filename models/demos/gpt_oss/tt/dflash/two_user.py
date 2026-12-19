@@ -28,7 +28,7 @@ RING = int(
 )  # drafter cache blocks per user (window / 64 + 8: 24 at the 1024 window; matches vllm_batched.RING)
 NAMES = ("t_toks", "t_pos", "t_rot", "t_bound", "t_cpos", "t_crot")
 # (DFLASH_B2_JOINT) one drafter pass for both users: rows 4 u .. 4 u + 3 = user u's 4-row block (dflash/fused_draft.py)
-JOINT = os.environ.get("DFLASH_B2_JOINT", "0") == "1"
+JOINT = os.environ.get("DFLASH_B2_JOINT", "1") == "1"
 R = 4  # verify rows per user
 
 
@@ -217,7 +217,7 @@ class TwoUserRunner:
         self.trace = ttnn.begin_trace_capture(mesh, cq_id=0)
         self.round_pass()
         ttnn.end_trace_capture(mesh, self.trace, cq_id=0)
-        if os.environ.get("DFLASH_B2_LOOK", "0") == "1":
+        if os.environ.get("DFLASH_B2_LOOK", "1") == "1":
             for m in ((True, False), (False, True), (True, True)):
                 self.round_pass_look(m)  # compile
                 t = ttnn.begin_trace_capture(mesh, cq_id=0)

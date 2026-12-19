@@ -108,7 +108,7 @@ class _BuildMixin:
         # (DFLASH_PT_PAD: spare page-table columns (null block 0): a verify block at the length limit writes up to 7
         # positions past max_seq_len; without them its block index runs past its row into the next row / buffer)
         self._kv_block_size = block_size  # vLLM's KV block (page table entries), not the drafter's block
-        pad = int(os.environ.get("DFLASH_PT_PAD", "0"))
+        pad = int(os.environ.get("DFLASH_PT_PAD", "16"))
         self._dflash_pt_width = -(-(int(args.max_seq_len) + KQ) // block_size) + pad
         self._pt = torch.zeros(USERS, self._dflash_pt_width, dtype=torch.int32)
         # (block 0 is vLLM's null block: rows no request owns write their K / V there)
@@ -134,7 +134,7 @@ class _BuildMixin:
                 logger.info(f"gpt-oss batched DFlash: lowest resident L1 after the {L}-user lane: {low()}")
         if DEV_LOOK:
             self._dev_look_setup(model, args)
-        if os.environ.get("DFLASH_FASTADD", "0") == "1":
+        if os.environ.get("DFLASH_FASTADD", "1") == "1":
             _install_fastadd()
         self._spare = USERS  # the spare drafter cache (rows that hold no request)
         # the runner's TargetCapture records every prefill: off; the taps run only around a request's prefill
@@ -318,7 +318,7 @@ class _BuildMixin:
         # floor that the prefill ops' circular buffers must end below (the routed experts' K-blocks, SDPA chunks).
         # Prefill then gets more L1 (wider expert K blocks): its numerics change.
         self._b1_dead = None
-        if os.environ.get("DFLASH_B1_DEAD", "0") == "1":
+        if os.environ.get("DFLASH_B1_DEAD", "1") == "1":
             from .deadspace import DeadSpace
 
             self._b1_dead = DeadSpace(model.mesh_device)
@@ -499,13 +499,13 @@ class _BuildMixin:
         compile-before-record window, so no programme is first built after a trace is recorded."""
         self._warm_nopad(kv_cache)
         super()._warmup_prefill_resumed_sweep(kv_cache)
-        if os.environ.get("DFLASH_APC", "0") != "1" or kv_cache is None or kv_cache[0] is None:
+        if os.environ.get("DFLASH_APC", "1") != "1" or kv_cache is None or kv_cache[0] is None:
             return
-        al = int(os.environ.get("DFLASH_APC_ALIGN", "1024"))
+        al = int(os.environ.get("DFLASH_APC_ALIGN", "256"))
         top = int(os.environ.get("DFLASH_APC_TOP", "131072"))
         bs = self._paged_prefill_block_size(kv_cache[0])
         for b in [
-            int(x) for x in os.environ.get("DFLASH_APC_WARM", "2048,4096,8192,16384,32768,65536").split(",") if x
+            int(x) for x in os.environ.get("DFLASH_APC_WARM", "1280,1792,2048,2560,3072,3584,4096,5120,6144,7168,8192,10240,12288,14336,16384,20480,24576,28672,32768,65536").split(",") if x
         ]:
             cached = al
             total = cached + b - 64

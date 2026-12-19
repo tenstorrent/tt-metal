@@ -47,7 +47,7 @@ CAP = int(
 )  # groups in flight per core (4 clashes with the verify pass's L1 buffers; at least 2: the compute kernel's
 # pipelined loop computes group g + 1's scores while it still holds group g's V)
 assert CAP >= 2
-G_BA3 = int(os.environ.get("BA3_G", "8"))  # tq2 (ba_compute_ba3.cpp): chunks per group
+G_BA3 = int(os.environ.get("BA3_G", "4"))  # tq2 (ba_compute_ba3.cpp): chunks per group
 # tq2 groups in flight: BA_TQ2_CAP, else as many (2 .. 6) as keep the CBs within BA_TQ2_L1 KB per core (default 345:
 # the 4-user FIXM program's CBs, which run; CAP 4 (364 KB) clashed with the verify pass's L1 buffers)
 CAP_TQ2 = int(os.environ["BA_TQ2_CAP"]) if os.environ.get("BA_TQ2_CAP") else None
@@ -224,7 +224,7 @@ class BlockAttention:
         fixm_guard = os.environ.get("BA_FIXM_GUARD", "0") == "1" or (
             lane_pipe and os.environ.get("DFLASH_BA_LANE_PIPE_GUARD", "1") == "1"
         )
-        lmm = os.environ.get("BA_LMM", "0") == "1"  # (row sum of P as P . ones, with the P . V matmuls)
+        lmm = os.environ.get("BA_LMM", "1") == "1"  # (row sum of P as P . ones, with the P . V matmuls)
         # (tq2: always pipelined; img_ba3: the windowed / drafter instances ignore BA_PIPE instead of asserting)
         pipe = (
             (os.environ.get("BA_PIPE", "0") == "1" or lane_pipe) and not self.tq2 and not self.swin and not self.uniform
@@ -239,7 +239,7 @@ class BlockAttention:
         # their users x S cores as one pool split by history length at run time (ba_reader.cpp BA_DYN), at most
         # DFLASH_BA_DYN_CAP slices per user (the merge tree's receive slots: rounds = bit length of cap - 1)
         dyn = (
-            os.environ.get("DFLASH_BA_DYN", "0") == "1"
+            os.environ.get("DFLASH_BA_DYN", "1") == "1"
             and user is not None
             and self.users > 1
             and not self.uniform
@@ -247,7 +247,7 @@ class BlockAttention:
             and not self.tt_users
         )
         dyn_cap = int(os.environ.get("DFLASH_BA_DYN_CAP", "4"))
-        if os.environ.get("DFLASH_BA_DYN_CAP_S", "0") == "1" and S > dyn_cap:
+        if os.environ.get("DFLASH_BA_DYN_CAP_S", "1") == "1" and S > dyn_cap:
             # (img_lane) a program whose static split gives each user more slices than the cap (lane 4: 4 users x 6
             # slices) leaves pool cores idle at cap 4: cap 8 there
             dyn_cap = 8

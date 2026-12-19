@@ -33,34 +33,34 @@ from loguru import logger
 import ttnn
 
 # (vllm_batched.py DFLASH_LANE_EARLY) cap each user's accepted drafts at its last allocated KV position
-LANE_KCAP = os.environ.get("DFLASH_LANE_KCAP", os.environ.get("DFLASH_LANE_EARLY", "0")) == "1"
+LANE_KCAP = os.environ.get("DFLASH_LANE_KCAP", os.environ.get("DFLASH_LANE_EARLY", "1")) == "1"
 # the lane round's tail (input unpack, both argmax combines, draft -> verify glue, acceptance) as one-core programs
 # (fused_decode/kernels/tail_fuse.cpp, _tail_* below); off: the op chains
-TAIL_FUSE = os.environ.get("DFLASH_TAIL_FUSE", "0") == "1"
+TAIL_FUSE = os.environ.get("DFLASH_TAIL_FUSE", "1") == "1"
 # DFLASH_SAMPLE: temperature / top-k / top-p verify draws on the lanes (_LaneSample; the tail fusion stays off)
-SAMPLE = os.environ.get("DFLASH_SAMPLE", "0") == "1"
+SAMPLE = os.environ.get("DFLASH_SAMPLE", "1") == "1"
 # DFLASH_SAMPLE_LEV (with DFLASH_SAMPLE): lane drafts sampled from the drafter's distribution and verified by Leviathan
 # speculative sampling (accept min(1, p / q), else the residual): more accepted drafts than the one-hot rule at T > 0
 # (DFLASH_SAMPLE_LEV_LANE: the lanes' Leviathan drafts on their own; default DFLASH_SAMPLE_LEV. The batch-1 / two-user
 # merges follow DFLASH_SAMPLE_LEV, dflash/verify.py)
-SAMPLE_LEV = SAMPLE and os.environ.get("DFLASH_SAMPLE_LEV_LANE", os.environ.get("DFLASH_SAMPLE_LEV", "0")) == "1"
+SAMPLE_LEV = SAMPLE and os.environ.get("DFLASH_SAMPLE_LEV_LANE", os.environ.get("DFLASH_SAMPLE_LEV", "1")) == "1"
 # DFLASH_SAMPLE_FOLD=F (2 / 4): the lane topk over the vocabulary folded F times by an elementwise maximum
 # (kernels/lane_fold_*: y[j] = max_k x[j + k 65536 / F], topk(y) -> the top-32 positions, their F candidates fetched
 # and the row's exact top 32 kept): F times less topk work, the same per-device lists
-FOLD = int(os.environ.get("DFLASH_SAMPLE_FOLD", "0") or 0)
+FOLD = int(os.environ.get("DFLASH_SAMPLE_FOLD", "4") or 0)
 # DFLASH_SAMPLE_NOX16: the fold writes no BF16 copy of the logits; the fetch reads (BFP8: decodes) the logits as stored
-NOX16 = os.environ.get("DFLASH_SAMPLE_NOX16", "0") == "1"
+NOX16 = os.environ.get("DFLASH_SAMPLE_NOX16", "1") == "1"
 # DFLASH_SAMPLE_2RISC: the row-bound sampler kernels (lane_fold_fetch, lane_sample) on both data-movement RISCs of
 # each core (unit u: core u // 2, RISCV_(u % 2), each with its own CB): twice the row parallelism
-TWO_RISC = os.environ.get("DFLASH_SAMPLE_2RISC", "0") == "1"
+TWO_RISC = os.environ.get("DFLASH_SAMPLE_2RISC", "1") == "1"
 # DFLASH_SAMPLE_SEG=S: the fold's y written segment-major [S R, H / S] (ttnn.topk is cheaper on taller, narrower
 # rows); the fetch merges each row's S x 32 segment winners (lane_fold_fetch.cpp SEG)
-SEG = int(os.environ.get("DFLASH_SAMPLE_SEG", "0") or 0)
+SEG = int(os.environ.get("DFLASH_SAMPLE_SEG", "4") or 0)
 # DFLASH_LANE_TREE (with DFLASH_SAMPLE_LEV, DFLASH_LANE_KCAP): block-8 lanes verify an 8-row draft tree
 # [t0, a, a2, a3, a3', a2', b, b2] (fused_decode/kernels/lane_tree.hpp) in place of the 7-draft chain for users whose
 # drafter's depth-1 top weight is below DFLASH_LANE_TREE_GATE (default 0.95) of its kept mass; exact (recursive
 # rejection over siblings drawn without replacement). _lane_tree_* below.
-LANE_TREE = os.environ.get("DFLASH_LANE_TREE", "0") == "1"
+LANE_TREE = os.environ.get("DFLASH_LANE_TREE", "1") == "1"
 LANE_TREE_GATE = float(os.environ.get("DFLASH_LANE_TREE_GATE", "0.95"))
 
 
@@ -138,7 +138,7 @@ def hold_prefill_l1(model):
     if hasattr(model, "set_prefill_l1_end"):
         # DFLASH_PF_L1END_FORCE=B (default 0 = off): prefill keeps the l1_end B (the agent profile with DFLASH_B1_DEAD
         # keeps the floor of the profile without it: same prefill programs and numerics)
-        forced = int(os.environ.get("DFLASH_PF_L1END_FORCE", "0") or "0")
+        forced = int(os.environ.get("DFLASH_PF_L1END_FORCE", "900928") or "0")
         model.set_prefill_l1_end(forced or (model.mesh_device.lowest_occupied_compute_l1_address() or 0))
 
 
@@ -444,7 +444,7 @@ class _ResNorm:
 
 # DFLASH_AR_RN=1: the lane passes' TP all-reduces fused into the residual add + RMSNorm programs (_TPAllReduceResNorm);
 # default off (then this file runs exactly the _TPAllReduce + _ResNorm programs as before)
-AR_RN = os.environ.get("DFLASH_AR_RN", "0") == "1"
+AR_RN = os.environ.get("DFLASH_AR_RN", "1") == "1"
 
 
 def _arrn_knobs():
@@ -470,8 +470,11 @@ def _arrn_knobs():
                            to the row (loopback) instead of GX unicasts. Bit-exact
       DFLASH_ARRN_RN_F32B  1: the FP32-residual add (drafter) two tiles per DST round, fewer reconfigs / inits. Bit-exact
       DFLASH_ARRN_RN_LSUM  1: the router logits' partial sum (core 0) with batched copy / SFPU inits. Bit-exact"""
-    e = lambda k: os.environ.get(k, "").strip()
-    hops = e("DFLASH_ARRN_HOPS") or "21"
+    # defaults: the tuned values (bal hops, program-built RMS norm, init P1, faces exchange, F32B, LSUM)
+    _d = {"DFLASH_ARRN_RN_PROG": "1", "DFLASH_ARRN_RN_P1": "init", "DFLASH_ARRN_RN_XCH": "faces",
+          "DFLASH_ARRN_RN_F32B": "1", "DFLASH_ARRN_RN_LSUM": "1"}
+    e = lambda k: os.environ.get(k, _d.get(k, "")).strip()
+    hops = e("DFLASH_ARRN_HOPS") or "bal"
     snoc = e("DFLASH_ARRN_SNOC") or "01"
     assert hops in ("21", "bal", "12"), hops
     assert len(snoc) == 2 and set(snoc) <= {"0", "1"}, snoc
@@ -846,7 +849,7 @@ def _all_reduce(x):
 
 # DFLASH_MM1D_RT: passes of at most this many 32-row tiles run _mm_config_256's projections 1D over up to 96 cores
 # (tests/bench_mm_cfg.py MMCFG_ROWS=32: QKV 17.1 -> 14.3 us on 10 x 4, o_proj 13.2 -> 11.2 on 12 x 8; 0: off, default)
-MM1D_MAX_RT = int(os.environ.get("DFLASH_MM1D_RT", "0"))
+MM1D_MAX_RT = int(os.environ.get("DFLASH_MM1D_RT", "2"))
 
 
 def _mm_config_256(k, n, rows=256, allow_1d=True):
@@ -1049,7 +1052,7 @@ class _Argmax:
         grid = mesh.compute_with_storage_grid_size()
         # DFLASH_ARGMAX_FAST: the vocabulary over the whole grid and shorter reductions (b32_argmax_writer_fast.cpp; the
         # same values and indices: 91 -> ~25 us per call, round -0.11..-0.19 ms)
-        fast = os.environ.get("DFLASH_ARGMAX_FAST", "0") == "1"
+        fast = os.environ.get("DFLASH_ARGMAX_FAST", "1") == "1"
         if fast:
             NCH = min(grid.x * grid.y // nrt, NT)
             assert NCH >= 8
@@ -2388,10 +2391,10 @@ class BatchedVerify:
         # the cores per user, e.g. 16 users x 3 slices in one 96-core program; needs BA_LMM=1)
         # (DFLASH_TQ2_MIN_USERS: lanes narrower than this keep the base kernel; 0 = off, default)
         tq2 = (
-            os.environ.get("DFLASH_BA_TQ2", "0") == "1"
+            os.environ.get("DFLASH_BA_TQ2", "1") == "1"
             and block == 8
             and users <= 32
-            and users >= int(os.environ.get("DFLASH_TQ2_MIN_USERS", "0"))
+            and users >= int(os.environ.get("DFLASH_TQ2_MIN_USERS", "16"))
             and users * BlockAttention.cores_needed(self.local_kv_heads, block, 8, True) >= budget
         )
         per = min(users, budget // BlockAttention.cores_needed(self.local_kv_heads, block, slices, tq2))
@@ -2409,7 +2412,7 @@ class BatchedVerify:
             fill=fill,
             tq2=tq2,
         )
-        if os.environ.get("DFLASH_BA_LANE_PIPE", "0") == "1" and not tq2 and block == 8 and users <= 32:
+        if os.environ.get("DFLASH_BA_LANE_PIPE", "1") == "1" and not tq2 and block == 8 and users <= 32:
             for inst in self.block_attn.inst.values():
                 inst.lane_pipe = True  # (lanes below DFLASH_TQ2_MIN_USERS: base kernel with FIXM + PIPE, 9-13% faster at lanes 4 / 8)
         # sliding-window layers: the same block attention, windowed (row r attends [pos_r + 1 - window, pos_r]: at most
@@ -2806,7 +2809,7 @@ class BatchedDFlashRunner:
             self.capture.on_device = True  # (the prompt features stay on the device: no host round trip per user)
         kv = kv_cache[0] if isinstance(kv_cache[0][0], list) else kv_cache
         self.page_table = _replicate(mesh, page_table[:users].contiguous(), ttnn.int32)
-        swr = os.environ.get("DFLASH_SWR", "0") == "1"
+        swr = os.environ.get("DFLASH_SWR", "1") == "1"
         self.swa_page_table = (_replicate(mesh, torch.zeros_like(page_table[:users]).contiguous(), ttnn.int32) if swr
                                else self.page_table)  # fmt: skip
         self.verify = BatchedVerify(model, self.page_table, kv, users, B, self.draft.target_layer_ids,

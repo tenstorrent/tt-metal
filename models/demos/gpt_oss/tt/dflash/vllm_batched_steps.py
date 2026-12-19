@@ -67,7 +67,7 @@ class _StepMixin:
                     ah is not None
                     and not ah.get("b1")
                     and not ah.get("b2")
-                    and os.environ.get("DFLASH_AHEAD_REMAP_LANE", "0") == "1"
+                    and os.environ.get("DFLASH_AHEAD_REMAP_LANE", "1") == "1"
                 )
                 if (
                     ah is not None

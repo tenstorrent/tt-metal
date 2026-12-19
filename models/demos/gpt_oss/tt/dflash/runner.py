@@ -34,7 +34,7 @@ class DFlashRunner:
         self.V = model.vocab_size
         kv = kv_cache[0] if isinstance(kv_cache[0][0], list) else kv_cache
         self.verify = FusedVerify(model, page_table, kv, rows=draft.block, capture_layers=draft.target_layer_ids)
-        _dt = {"bfp4": ttnn.bfloat4_b}.get(__import__("os").environ.get("DFLASH_DRAFT_DTYPE", ""), ttnn.bfloat8_b)
+        _dt = {"bfp4": ttnn.bfloat4_b}.get(__import__("os").environ.get("DFLASH_DRAFT_DTYPE", "bfp4"), ttnn.bfloat8_b)
         self.fused = FusedDraft(draft, self.verify, dtype=_dt)
         self.verify.set_context_buffer(self.fused.ctx_buf, self.fused.ctx_split)
         # the verify pass's argmax merge computes the acceptance and writes the next round's inputs
@@ -44,7 +44,7 @@ class DFlashRunner:
         )
         self.verify4 = None  # (img_b1k DFLASH_B1_V4) the 4-row verify of drafter rounds: [last, d1 .. d3]
         self.look4_trace = self.round4_trace = None
-        if __import__("os").environ.get("DFLASH_B1_V4", "0") == "1":
+        if __import__("os").environ.get("DFLASH_B1_V4", "1") == "1":
             self.verify4 = FusedVerify(
                 model,
                 page_table,
@@ -133,7 +133,7 @@ class DFlashRunner:
         self.fused.context()
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
         self.round_trace = tid
-        if __import__("os").environ.get("DFLASH_LOOKUP", "0") == "1":
+        if __import__("os").environ.get("DFLASH_LOOKUP", "1") == "1":
             # a lookup round: the host writes [anchor, 7 lookup tokens] into the verify pass's token input; no draft pass
             tid2 = ttnn.begin_trace_capture(mesh, cq_id=0)
             self.verify.forward()

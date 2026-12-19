@@ -35,7 +35,7 @@ PW = int(os.environ.get("DFLASH_DEV_LOOK_PW", "512"))  # patch words per lane ro
 SCAN = int(os.environ.get("DFLASH_DEV_LOOK_SCAN", "16384"))
 # the host lookup's parameters (vllm_batched.py reads the same variables with the same defaults)
 LOOKUP_N = int(os.environ.get("DFLASH_LOOKUP_N", "4"))
-LOOKUP_MIN = int(os.environ.get("DFLASH_LOOKUP_MIN", "8"))
+LOOKUP_MIN = int(os.environ.get("DFLASH_LOOKUP_MIN", "5"))
 LOOKUP_BACK = 64
 LOOKUP_SURE = int(os.environ.get("DFLASH_LOOKUP_SURE", "16"))
 LOOKUP_EXPLORE = int(os.environ.get("DFLASH_LOOKUP_EXPLORE", "8"))
