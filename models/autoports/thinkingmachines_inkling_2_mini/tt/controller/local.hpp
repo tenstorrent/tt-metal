@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../kernels/gemm.hpp"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 
 #ifdef TRISC_PACK
@@ -9,7 +10,9 @@
 namespace ink::control {
 // Two groups of eight tiles alternate. Each 16x16 face row keeps
 // its original offset and moves to the tile for its contraction lane.
-static __attribute__((noinline)) void scatter(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, bool init) {
+template <bool Pair = false>
+static __attribute__((noinline)) void scatter(
+    const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, bool init, unsigned first = 0) {
     if (init) {
         const auto zero = __riscv_vmv_v_x_u32m8(0, 32);
         for (unsigned i = 0; i < 4096; i += 32) {
@@ -18,7 +21,8 @@ static __attribute__((noinline)) void scatter(const uint32_t* __restrict__ src, 
     }
     for (unsigned base = 0; base < 512; base += 64) {
 #pragma GCC unroll 8
-        for (unsigned lane = 0; lane < 8; ++lane) {
+        for (unsigned i = 0; i < (Pair ? 4 : 8); ++i) {
+            const unsigned lane = Pair ? first + (i / 2) * 4 + i % 2 : i;
             unsigned word = base + 8 * lane;
             auto row = __riscv_vle32_v_u32m2(src + word, 8);
             __riscv_vse32_v_u32m2(dst + word + 512 * lane, row, 8);
@@ -80,8 +84,10 @@ template <
     bool Local,
     bool Quad,
     unsigned Slots = 2,
-    unsigned Step = 8>
-inline void local_projection([[maybe_unused]] bool initialize = true) {
+    unsigned Step = 8,
+    bool Pair = false>
+inline void local_projection([[maybe_unused]] bool initialize = true, unsigned first = 0) {
+    static_assert(!Pair || (Local && Quad && K == 36));
     static_assert(K % Block == 0 && (Rows == 1 || Rows == 4));
     static_assert(!Quad || Rows == 1);
     static_assert(Step >= 8 && K % Slots == 0);
@@ -97,7 +103,7 @@ inline void local_projection([[maybe_unused]] bool initialize = true) {
     constexpr bool block_wo = false;
 #endif
     constexpr bool blocked = Quad && (block_down || block_wo);
-    matmul_block_init<blocked>(X, S, 0, blocked ? 4 : 1, 1, 1);
+    matmul_block_init<blocked || Pair>(X, S, 0, Pair ? 2 : blocked ? 4 : 1, 1, 1);
     tile_regs_acquire();
     for (unsigned k = 0; k < K; k += Block) {
         x.wait_front((k + Block) * Rows);
@@ -110,15 +116,19 @@ inline void local_projection([[maybe_unused]] bool initialize = true) {
             if constexpr (Local) {
                 split.reserve_back(Step);
 #ifdef TRISC_PACK
-                scatter(
+                scatter<Pair>(
                     reinterpret_cast<const uint32_t*>(src + j * 2048),
                     reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4),
-                    initialize && k + j < Slots);
+                    initialize && k + j < Slots,
+                    first);
 #endif
                 split.push_back(Step);
             }
             split.wait_front(Step);
-            if constexpr (blocked) {
+            if constexpr (Pair) {
+                matmul_block<true>(X, S, k + j, first, 0, 0, 2, 1, 1);
+                matmul_block<true>(X, S, k + j, first + 4, 0, 0, 2, 1, 1);
+            } else if constexpr (blocked) {
                 // Each destination receives lane d and then lane d+4, in
                 // exactly the order used by the eight individual calls.
                 matmul_block<true>(X, S, k + j, 0, 0, 0, 4, 1, 1);
@@ -136,7 +146,10 @@ inline void local_projection([[maybe_unused]] bool initialize = true) {
             w.pop_front(Block);
         }
     }
-    if constexpr (Quad) {
+    if constexpr (Pair) {
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+    } else if constexpr (Quad) {
         ckernel::merge_dense_tile();
     }
     tile_regs_commit();

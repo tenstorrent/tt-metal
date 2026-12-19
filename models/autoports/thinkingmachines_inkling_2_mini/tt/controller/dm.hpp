@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../kernels/stream.hpp"
+#include "down.hpp"
 #include "api/dataflow/endpoints.h"
 #include "api/semaphore.h"
 
@@ -14,8 +15,8 @@ inline void reader(unsigned local, unsigned branch, const Weights& weights) {
     constexpr unsigned planes = 1;
 #endif
     const unsigned base = branch * 576 * planes;
-    if (local < 8) {
-        ink::stream<15, 36 * planes, 6>(weights, base + local * 36 * planes);
+    if (local < down_workers) {
+        ink::stream<15, 36 * planes, 6>(weights, base + (local % 8) * 36 * planes);
     }
     ink::stream<15, 12 * planes, 6>(weights, base + (288 + local * 12) * planes);
 }

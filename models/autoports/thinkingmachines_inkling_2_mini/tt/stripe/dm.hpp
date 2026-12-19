@@ -324,9 +324,10 @@ inline void fetch(
 #if defined(INK_CTRL_FACES) && defined(INK_CORRECT_CTRL) && !defined(INK_TINY_DOWN)
 static __attribute__((noinline)) void share_fragments(
     control::Group group, unsigned local, DataflowBuffer& gather, DataflowBuffer& down, DataflowBuffer& scratch) {
-    // CB10 was reserved on entry. The eight producers send only each
-    // owner's rows of one face instead of all four faces to all workers.
-    if (local < 8) {
+    // With 16 producers, the two partial sums occupy disjoint
+    // 4096-byte regions. Both expire before the resolved tiles.
+    static_assert(control::down_workers * fragment::bytes <= fragment::result);
+    if (local < control::down_workers) {
         const auto target = gather.get_write_ptr() + (local / 2) * 2 * fragment::bytes;
         for (unsigned owner = local & 1; owner < fragment::owners; owner += 2) {
             const auto offset = (owner >> 1 & 1) * 1024 + (owner >> 2) * fragment::bytes;
@@ -342,7 +343,7 @@ static __attribute__((noinline)) void share_fragments(
         down.pop_front(1);
     }
     if (local < fragment::owners) {
-        group.await(7, 4);
+        group.await(7, control::down_workers / 2);
     }
     gather.push_back(8);
     gather.reserve_back(8);
@@ -359,7 +360,7 @@ static __attribute__((noinline)) void share_fragments(
             peer = peer == 23 ? 0 : peer + 1;
         }
     }
-    // Every owner got four partials, so both halves of the normalized
+    // Every owner got all partials, so both halves of the normalized
     // input have completed the earlier norm exchange on semaphore 6.
 #ifdef INK_STRIPE_TREE
     ready(group, local, 6, fragment::owners);
@@ -420,7 +421,7 @@ inline void writer(
     if (!controlled) {
         return;
     }
-    if (local < 8) {
+    if (local < control::down_workers) {
         x.reserve_back(36);
     }
 #ifdef INK_CORRECT_CTRL
@@ -430,8 +431,9 @@ inline void writer(
     scratch.wait_front(1);
 #endif
     stamp(6);
-    for (unsigned k = 0; k < 4; ++k) {
-        auto peer = (k / 2) * 4 + (local / 12) * 2 + k % 2;
+    for (unsigned i = 0; i < control::down_workers / 2; ++i) {
+        const auto k = i % 4;
+        auto peer = (i / 2) * 4 + (local / 12) * 2 + i % 2;
 #ifdef INK_TINY_DOWN
         // Aligned contiguous tiles include the two terms and any padding.
         group.send(pair, (k / 2) * 1536, peer, x.get_write_ptr() + (local % 12) * 1536, 1536);
@@ -485,7 +487,7 @@ inline void writer(
 #endif
     }
     noc.async_write_barrier();
-    for (unsigned k = 0; k < 4; ++k) {
+    for (unsigned k = 0; k < control::down_workers / 2; ++k) {
         auto xy = group.coord((k / 2) * 4 + (local / 12) * 2 + k % 2);
         Semaphore<>(5).up(noc, xy & 255, xy >> 8, 1);
     }
@@ -496,7 +498,7 @@ inline void writer(
     scratch.pop_front(1);
 #endif
     gather.reserve_back(8);
-    if (local < 8) {
+    if (local < control::down_workers) {
         group.await(5, 12);
         x.push_back(36);
         stamp(7);

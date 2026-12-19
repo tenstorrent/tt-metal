@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../controller/compute.hpp"
+#include "../controller/down.hpp"
 #ifdef INK_LOCAL_CTRL
 #include "../controller/local.hpp"
 #elif defined(INK_CTRL_PLANES)
@@ -354,10 +355,17 @@ static __attribute__((noinline)) void reduce_fragment(uint32_t input, uint32_t o
     auto dst = reinterpret_cast<uint16_t*>(output);
     constexpr unsigned size = fragment::rows * lanes;
     for (unsigned i = 0; i < size; i += lanes) {
-        const auto a = add(read(src + i), read(src + i + 2 * size));
-        const auto b = add(read(src + i + 4 * size), read(src + i + 6 * size));
-        const auto c = add(read(src + i + size), read(src + i + 3 * size));
-        const auto d = add(read(src + i + 5 * size), read(src + i + 7 * size));
+        const auto part = [&](unsigned slot) {
+            auto v = read(src + i + slot * size);
+            if constexpr (control::down_workers == 16) {
+                return add(v, read(src + i + (slot + 8) * size));
+            }
+            return v;
+        };
+        const auto a = add(part(0), part(2));
+        const auto b = add(part(4), part(6));
+        const auto c = add(part(1), part(3));
+        const auto d = add(part(5), part(7));
         save_activation(dst + i, add(add(a, b), add(c, d)), true, true, size);
     }
 }
@@ -521,7 +529,7 @@ inline void compute(
     // per tile. Full rotations preserve every zero row in CB60. At the
     // first up projection only the sixteen non-down owners need a fill.
     const bool fill_down = initialize;
-    const bool fill_up = initialize && local >= 8;
+    const bool fill_up = initialize && local >= control::down_workers;
 #elif defined(INK_LOCAL_CTRL)
     constexpr bool fill_down = true, fill_up = true;
 #endif
@@ -687,7 +695,7 @@ inline void compute(
         pack_mark(6);
         pair.push_back(pages);
         norms.pop_front(6);
-        if (local < 8) {
+        if (local < control::down_workers) {
 #ifdef INK_TINY_DOWN
             reconfig_full_operand<SrcOrder::Reverse>(9, 15);
             pack_reconfig_data_format<true>(52);
@@ -701,7 +709,12 @@ inline void compute(
             pack_reconfig_data_format(16);
 #ifdef INK_LOCAL_CTRL
             reconfig_data_format<SrcOrder::Reverse>(9, 60);
-            control::local_projection<9, 15, 60, 16, 36, 6, 1, true, true, mask_slots>(fill_down);
+            if constexpr (control::down_workers == 16) {
+                control::local_projection<9, 15, 60, 16, 36, 6, 1, true, true, mask_slots, 8, true>(
+                    fill_down, local < 8 ? 0 : 2);
+            } else {
+                control::local_projection<9, 15, 60, 16, 36, 6, 1, true, true, mask_slots>(fill_down);
+            }
 #elif defined(INK_CTRL_PLANES)
             control::split_project<9, 15, 16, 36, 6, INK_CTRL_PLANES>();
 #else

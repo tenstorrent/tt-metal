@@ -1002,3 +1002,33 @@ weight format matches the kernel and requires local masks. Split
 pull, planar read, single and six-bit leading formats, plain visits
 and the original BF16 path passed 25 offline RISC builds without
 whole-vector PACK spills. Offline work took 0.04 agent h.
+
+## Parallel down projection with paired lanes
+
+Estimate 0.13 agent h and 0.025 device h. INK_CTRL_SPLIT_DOWN targets
+the 16 idle workers during the controlled down projection. Eight
+helpers duplicate the inputs of the existing eight workers. Each of
+the 16 workers now owns two of the four accumulators. Workers 0–7
+receive lanes 0,1,4,5 and workers 8–15 get 2,3,6,7. Within each
+destination, K and mask order match the original schedule.
+
+Each pair sum travels to the original fragment owner. With
+INK_CTRL_BANDS the 16 partial fragments occupy 8192 bytes in CB10
+just before the result tiles. RVV adds the pair sums in their old
+order before the original controller reduction. This moves one FP32
+addition from SFPU to RVV, so test every row on device. PACK only
+updates its own four mask lanes. Later up and QKV projections update
+all eight lanes, preserving the same gaps. The new assignment requires
+INK_WIDE_PIPE and INK_LOCAL_CTRL with full paired tiles and eight
+fragment owners. Decode keeps its original eight-worker schedule.
+
+The peak down math time drops from 13.65 µs to 6.83 µs. Four groups
+replicate 8 × 36 tiles each, a further 2.36 MB per chip or 4.61 µs at
+512 GB/s before overlap. Each activation sender writes another 24 KiB
+or 0.57 µs at 43.2 GB/s. Allow 6–14 µs savings on the exposed
+projection and mask work, or 0.074–0.172 s over 32 mixes × 24 visits
+× 16 chunks. The host test checked the input assignments, partial
+offsets, lane order, FP32 reduction order and mask zeros after
+alternating projections. All 35 offline builds passed without
+whole-vector PACK spills, including narrow decode and wide output.
+About 0.07 agent h through these checks.
