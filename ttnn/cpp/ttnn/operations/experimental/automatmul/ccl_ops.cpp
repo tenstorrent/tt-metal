@@ -790,8 +790,9 @@ std::vector<std::pair<std::string, double>> ccl_prices(
         if (!p.planned) {
             return {{"fused", p.fused}, {"split", p.split}, {"gather", p.gather}};
         }
+        // GCL7 (DESIGN.md 2.83): "mc" 1 when the fused path's gather is the multicast one
         return {{"fused", p.fused}, {"split", p.split},       {"gather", p.gather}, {"stall", p.stall},
-                {"amm_full", p.amm_full}, {"amm_grid", p.amm_grid}, {"clk", p.clk}};
+                {"amm_full", p.amm_full}, {"amm_grid", p.amm_grid}, {"clk", p.clk}, {"mc", p.mc ? 1.0 : 0.0}};
     }
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);
     const auto geo = cost::geometry(L);
@@ -1124,15 +1125,13 @@ Tensor all_gather_matmul(
                                        o.tern_s};
     }
     // A 2D fabric config (GCL-6): the gather kernels use the 1D fabric API: tt-metal's all_gather (natural K order),
-    // then automatmul's matmul (DESIGN.md 2.52). GCL3 (DESIGN.md 2.55): a float32 x is gathered by automatmul's gather
-    // in 1-tile packets (fused or split, priced); only under the multicast debug hook (CCL_MC, 2-tile packets) does it
-    // keep GCL2's tt-metal all_gather
-    const bool x32 = ring.geo.L == 0 || (idt == prim::Dt::FP32 && ccl::mc_ok(ring.geo));
+    // then automatmul's matmul (DESIGN.md 2.52). GCL3 (DESIGN.md 2.55) / GCL7 (DESIGN.md 2.83): a float32 x is gathered
+    // by automatmul's store-and-forward gather in 1-tile packets (fused or split, priced) whatever the gather kinds
+    const bool x32 = ring.geo.L == 0;
     if (x32 && !w.natural) {
-        throw std::invalid_argument(std::string("automatmul: ") +
-                                    (ring.geo.L == 0 ? "under a 2D fabric config" : "a float32 x under CCL_MC") +
-                                    " is gathered by ttnn.all_gather in natural K order: pass the weight as a ttnn "
-                                    "tensor (read in place), not prepare_ag_weight's K-permuted copy");
+        throw std::invalid_argument(
+            "automatmul: under a 2D fabric config x is gathered by ttnn.all_gather in natural K order: pass the weight "
+            "as a ttnn tensor (read in place), not prepare_ag_weight's K-permuted copy");
     }
     if (x32 && path && *path == "fused") {
         throw std::invalid_argument("automatmul: a 2D fabric config runs the split path only");

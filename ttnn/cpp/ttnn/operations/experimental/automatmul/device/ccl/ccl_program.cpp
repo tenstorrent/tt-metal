@@ -213,7 +213,9 @@ std::vector<ProgramDescriptor> die_programs(
                 }
                 if (s.nat) {  // GCL2: natural G (xag_common.h XAG_NAT): the die's rank picks each segment's slice
                     rd.back().defines.emplace_back("XAG_NAT", "1");
-                    rd.back().defines.emplace_back("XAG_RANK", std::to_string(r));
+                    if (!s.mc) {  // (the multicast defines carry XAG_RANK)
+                        rd.back().defines.emplace_back("XAG_RANK", std::to_string(r));
+                    }
                 }
                 if (s.tpp != 2) {  // GCL3: 4-tile packets (xag_common.h XAG_TPP)
                     rd.back().defines.emplace_back("XAG_TPP", std::to_string(s.tpp));
@@ -240,7 +242,9 @@ std::vector<ProgramDescriptor> die_programs(
                     }
                     if (s.nat) {
                         v.back().defines.emplace_back("XAG_NAT", "1");
-                        v.back().defines.emplace_back("XAG_RANK", std::to_string(r));
+                        if (!s.mc) {
+                            v.back().defines.emplace_back("XAG_RANK", std::to_string(r));
+                        }
                     }
                     if (s.tpp != 2) {
                         v.back().defines.emplace_back("XAG_TPP", std::to_string(s.tpp));
@@ -558,6 +562,7 @@ AgPlan plan_fused_ag(
     }
     out.row_chunks = (ok && !ends.empty() && at == Mt && ends.size() <= 4) ? ends : std::vector<uint32_t>{Mt};
     out.tpp = pr.tpp;  // GCL3: the gather's packet size for these row chunks (price_ag's)
+    out.mc = pr.mc;    // GCL7: the gather kind price_ag picked
     return out;
 }
 
@@ -749,7 +754,8 @@ std::vector<CclLaunch> build_fused_ag(
                       plan.row_chunks);
             spec.set_group(env.ring);
             spec.nat = io.nat;  // GCL2: natural G (store-and-forward only)
-            spec.mc = !io.nat && mc_ok(env.ring);  // GCL: FusedAG gathers by multicast on a general group
+            // GCL7 (DESIGN.md 2.83): the multicast gather where price_ag picked it (natural G: XAG_NAT + XAG_MC)
+            spec.mc = plan.mc;
             spec.set_tb(io.tb, plan.tpp);  // GCL2: the activation's pages; GCL3: the plan's (priced) packet size
             spec.swap = plan.noc == 0;  // X9: sender on NoC0 = xag_wr on NCRISC, xag_rd on BRISC
             const Other o{ks, prog.cbs, sems_};
@@ -776,7 +782,7 @@ std::vector<CclLaunch> build_fused_ag(
                                        {"XAG_NSR0", std::to_string(worker_seg(g, r, 0).nsr)},
                                        {"XAG_NSR1", std::to_string(worker_seg(g, r, 1).nsr)},
                                        {"XAG_SEGK1", std::to_string(segk)}});
-                if (spec.mc) {  // G in absolute slice order: this die's K order as slice ranks
+                if (spec.mc && !io.nat) {  // G in absolute slice order: this die's K order as slice ranks
                     const auto ord = ring_order(g, r);
                     add_defines(od.ks[0], {{"XAG_MC", "1"},
                                            {"XAG_ORD", join(std::vector<uint32_t>(ord.begin() + 1, ord.end()))}});
@@ -798,7 +804,7 @@ std::vector<CclLaunch> build_fused_ag(
                 for (uint32_t r = 0; r < env.ring.n; ++r) {
                     nat_defines(ln.dies[r].kernels[0], ln.dies[r].kernels, r);
                 }
-            } else if (mc_ok(env.ring)) {  // GCL: later chunks read the multicast gather's absolute G too
+            } else if (plan.mc) {  // GCL: later chunks read the multicast gather's absolute G too
                 for (uint32_t r = 0; r < env.ring.n; ++r) {
                     const auto ord = ring_order(env.ring, r);
                     add_defines(ln.dies[r].kernels[0],

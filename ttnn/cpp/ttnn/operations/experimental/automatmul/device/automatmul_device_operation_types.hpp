@@ -35,8 +35,9 @@ namespace ttnn::experimental::prim::automatmul {
 // weight, down weight, hidden, output (_mlp's [x, W_gu, W_down, hidden, y]). The output is always the last.
 // the most io tensors a program has (slot indices are checked against it). GCL4 (C8): io kIoChunk1.. are a 2D
 // program's further output chunks (io_of_chunk, automatmul_weight_layout.hpp); the next io index is kIoAfterChunks.
-// GCL5 (C9): + the fused addcmul's a / b at io kIoTern / + 1 (kIoTern = kIoAfterChunks)
-inline constexpr uint32_t kNumIo = kIoTern + 2;
+// GCL5 (C9): + the fused addcmul's a / b at io kIoTern / + 1 (kIoTern = kIoAfterChunks); GCL4 (two-tensor input): +
+// the activation's K suffix at io kIoKspl (= kIoTern + 2)
+inline constexpr uint32_t kNumIo = kIoKspl + 1;
 
 // A common runtime arg of kernel `kernel` that holds io tensor `io`'s address (+ offset). The arg-table kernels
 // (kernels/amm_args.h) carry [.., row address, io0, io1, io2] as common args: three such slots each.
@@ -127,6 +128,7 @@ struct AutomatmulInputs {
     std::vector<Tensor> outs;        // GCL4 (C8): output chunks 1.. (io_of_chunk(1)..; chunk 0 is `output`)
     std::optional<Tensor> tern_a;    // GCL5 (C9): the fused addcmul's a (io kIoTern)
     std::optional<Tensor> tern_b;    // and b (io kIoTern + 1)
+    std::optional<Tensor> a2;        // GCL4 (two-tensor input): the activation's K suffix (io kIoKspl; Epilogue::kspl)
 };
 
 }  // namespace ttnn::experimental::prim::automatmul
