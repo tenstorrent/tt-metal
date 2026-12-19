@@ -1214,9 +1214,9 @@ the unused B1 code present lost 4.18 and 1.15 µs. The schedule drops
 both options above one row.
 
 The next stage estimate is 0.09 agent h and 0.025 device h.
-INK_FOLD_BITS precomputes eight BF16 masks once per block of six or
+INK_MASK_FOLD_BITS precomputes eight BF16 masks once per block of six or
 eight K tiles. This avoids copying a different vector predicate
-into v0 before every merge. INK_FOLD_ROWS handles up to four active
+into v0 before every merge. INK_MASK_FOLD_ROWS handles up to four active
 rows in one vector, writing the active rows of lane d consecutively
 before the next lane. The reduction stride changes but its FP32
 ordering stays fixed. At B4 this cuts 32 stores per face to eight

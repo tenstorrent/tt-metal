@@ -7,13 +7,13 @@
 #endif
 
 namespace ink::control {
-#ifdef INK_FOLD_FEW
+#ifdef INK_MASK_FOLD_FEW
 constexpr unsigned fold_rows = 4;
 #else
 constexpr unsigned fold_rows = 1;
 #endif
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-#ifdef INK_FOLD_GATHER
+#ifdef INK_MASK_FOLD_GATHER
 // Two destination rows in one vector. Select their K lanes, filling
 // every other position from an out-of-range (zero) gather index.
 template <unsigned First>
@@ -28,12 +28,12 @@ inline vuint16m4_t fold_indices() {
 template <unsigned Tiles>
 static __attribute__((noinline)) void fold_terms(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ masks, unsigned rows) {
-#if defined(INK_FOLD_GATHER)
+#if defined(INK_MASK_FOLD_GATHER)
     const auto a = fold_indices<0>(), b = fold_indices<2>(), c = fold_indices<4>(), d = fold_indices<6>();
-#elif defined(INK_FOLD_ROWS)
+#elif defined(INK_MASK_FOLD_ROWS)
     const unsigned n = 16 * rows;
     const auto col = __riscv_vand_vx_u16m8(__riscv_vid_v_u16m8(n), 7, n);
-#elif defined(INK_FOLD_BITS)
+#elif defined(INK_MASK_FOLD_BITS)
     const auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
     const auto zero = __riscv_vmv_v_x_u16m2(0, 16);
     const auto mask = [&](unsigned i) {
@@ -47,11 +47,11 @@ static __attribute__((noinline)) void fold_terms(
     for (unsigned j = 0; j < Tiles; ++j) {
         // Faces 0 and 1 carry the leading term. Faces 2 and 3 carry
         // the correction. Each token occupies four rows of each face.
-#if defined(INK_FOLD_ROWS) || defined(INK_FOLD_BITS)
+#if defined(INK_MASK_FOLD_ROWS) || defined(INK_MASK_FOLD_BITS)
 #pragma GCC unroll 1
 #endif
         for (unsigned face = 0; face < 4; ++face) {
-#ifdef INK_FOLD_ROWS
+#ifdef INK_MASK_FOLD_ROWS
             // Keep the active tokens together across each mask. A full
             // four-token group fits one 64-element vector per face.
             auto dst = masks + j * 2048 + face * 256;
@@ -66,13 +66,13 @@ static __attribute__((noinline)) void fold_terms(
             for (unsigned r = 0; r < rows; ++r) {
                 auto src = x + j * 1024 + face * 256 + r * 16;
                 auto dst = masks + j * 2048 + face * 256 + r * 64;
-#ifdef INK_FOLD_GATHER
+#ifdef INK_MASK_FOLD_GATHER
                 auto v = __riscv_vle16_v_u16m4(src, 16);
                 __riscv_vse16_v_u16m4(dst, __riscv_vrgather_vv_u16m4(v, a, 32), 32);
                 __riscv_vse16_v_u16m4(dst + 32, __riscv_vrgather_vv_u16m4(v, b, 32), 32);
                 __riscv_vse16_v_u16m4(dst + 1024, __riscv_vrgather_vv_u16m4(v, c, 32), 32);
                 __riscv_vse16_v_u16m4(dst + 1056, __riscv_vrgather_vv_u16m4(v, d, 32), 32);
-#elif defined(INK_FOLD_BITS)
+#elif defined(INK_MASK_FOLD_BITS)
                 auto v = __riscv_vle16_v_u16m2(src, 16);
                 __riscv_vse16_v_u16m2(dst, __riscv_vand_vv_u16m2(v, m0, 16), 16);
                 __riscv_vse16_v_u16m2(dst + 16, __riscv_vand_vv_u16m2(v, m1, 16), 16);
@@ -148,7 +148,7 @@ inline void folded_projection(unsigned active) {
     auto sums = reinterpret_cast<const float*>(partials);
     for (unsigned face = 0; face < 4; ++face) {
         for (unsigned r = 0; r < rows; ++r) {
-#ifdef INK_FOLD_ROWS
+#ifdef INK_MASK_FOLD_ROWS
             auto src = sums + face * 256 + r * 16;
             auto low = rv::add(rv::read(src), rv::read(src + rows * 16));
             auto high = rv::add(rv::read(src + rows * 32), rv::read(src + rows * 48));

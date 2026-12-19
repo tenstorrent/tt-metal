@@ -80,12 +80,12 @@ def program(
         assert 1 <= int(fold) <= 4
         flags.append(("INK_MASK_FOLD", str(int(fold))))
         if int(fold) > 1:
-            flags.append(("INK_FOLD_FEW", "1"))
+            flags.append(("INK_MASK_FOLD_FEW", "1"))
         if gather:
-            flags.append(("INK_FOLD_GATHER", "1"))
+            flags.append(("INK_MASK_FOLD_GATHER", "1"))
     if expansion:
         assert fold and not gather and expansion in ("bits", "rows")
-        flags.append((f"INK_FOLD_{expansion.upper()}", "1"))
+        flags.append((f"INK_MASK_FOLD_{expansion.upper()}", "1"))
     if half:
         assert decoder and depth == 24
         flags.append(("INK_HALF_WO", "1"))
