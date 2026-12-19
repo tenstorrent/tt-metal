@@ -14683,6 +14683,314 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   (tcheda/automatmul-nat15h): l1s_astream under AMM_OUT_DSTRIDE (tiles read from their 64 B slots, DRAM pages written
   as whole slots, as BANDS).
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
+
+### 2.91 sparse_matmul's plan: the head's law, the door law past the door's queue; the door cap and per-call cost measured, not priced (SPM10, 2026-12-19)
+
+Branch `tcheda/automatmul-spm10` (int-j 721c3c33cab merged with int-u c325ed0ed45, which holds the release head
+82ad1acf0c6). Numbered 2.91: 2.89 is GCL9's, 2.90 DOOR5's. Tools: `scratchpad/spm10/` (`tools/mdb.py` the measured
+pairs, `tools/ev.py` model vs measured order, `tools/depth.py` the head plans' door queue, `aud/` the sparse pick
+audit, `gi/` INT's offline gates with the sparse audit, `job/` the Galaxy ABBA).
+- **The question.** int-j carries SPM5-7's door law (§2.86: each door's MVA with H4's all-doors-busy shares, the item
+  boundary) in place of SPM4's law (§2.43 R1 SPM4: the reader's landing per K block, the DRAM-plateau tie rules). It
+  moves 69 / 78 audit picks. The head's own sparse picks are all under tt-metal where measured (Galaxy 295533 / 295762 /
+  296779: head / tt 0.22-0.87; SPM4 292386: 0.36-0.91, g4q_idx_gu 0.913, SPM3's 1.024 fixed by SPM4), so int-j is not
+  needed for the release bar; its moves must each be no slower than the head's plan.
+- **Measured pairs (Galaxy 295533 / 295534 / 295762 / 296779, ABBA, ratios within a job).** 34 cells where int-j's pick
+  differs from the head's and both were run: int-j slower on 19 (g4qb2_idx_dn 1.040, _bias 1.058, g4qb2_idx_gu 1.021,
+  _bias 1.015, gpt_gu_pf 1.031, kol_idx_gu 1.084, l1w 1.339, q36_dn_p512 1.157, q36_gu_d8 1.034, q36_gu_dnone 1.024,
+  sp2_dsh 1.031, sp2_glx_dsh 1.116, sp2_l1ws 1.503, sp2_th4_idx 1.023, sp2_th8_a 1.017, sp2_ttr_a 1.058,
+  sp3_small_b / glx_small 1.093, sp3_small_a 1.066), faster on 15 (gpt_dn_d 0.737, sp2_glx_th16 0.747, sp2_l1bs 0.822,
+  sp2_dsh_a 0.857, sp2_th1 0.907, sp2_ttr 0.923, g4_dn_d 0.927, gpt_gu_d 0.936, sp3_b512 0.943, q36_dn_d8 0.952,
+  sp2_th16_bf8 0.970, sp2_th16 0.972, glm_dn_bat 0.980, sp3_small_t16 0.988, g4_gu_d 0.991).
+- **Mechanism 1, the doors' combined delivery (DOOR5).** With every door backlogged, the doors deliver a fixed aggregate
+  whatever the plan: sp2_dsh 131 k pages of 576 B in 285.6 us (head 4:4:8, 4 rows, deep queues) and 294.5 us (int-j
+  4:8:2, 8 rows): 23.5 / 24.3 cycles a page a door at 1.35 GHz, against the door law's 26.0 (H4's depth loss) and 21.2;
+  sp2_th16 / th16_bf8 / gpt_gu_pf (576 B) 24.1-25.5; at 1088 B the door's own aliased page time binds (31.1 cycles
+  priced; g4_gu_d / glx_th16 / th4_idx / g4qb2_idx_gu 30.2-30.8 measured). Priced offline as a per-door page floor of
+  23.9 cycles (0.335 requests / cycle over 8 doors): with H4's depth share kept, 34 of the 76 measured plan pairs
+  misordered (> 1 %; the door law alone 33, the head's law 31); replacing H4's depth share, 28; with the reader's mean
+  bank demand a block instead of the worst block's (the door serves the reader's average), 29. In every variant the
+  door-bound candidates tie at the cap and the pick falls to secondary terms that order the pairs wrong, and 20-26 of the
+  measured cells' picks move to plans never measured. Not adopted.
+- **Mechanism 2, the per-call part of the 6-9 us cells.** sp3_small_b / glx_small (32 cores either way, 32 tiles and 4
+  blocks a core either way): head 1:4:8:1:1 8.30 us, int-j 2:8:4:1:1 9.07, 2:8:2:1:1 9.36; sp3_small_t16 1:4:8:1:1 7.01,
+  2:8:2:1:0 6.92, 2:8:2:1:1 8.24; sp3_small_a 2:4:4:0:1 6.36, 2:4:2:0:1 6.43, 2:4:2:0:0 6.78. The differences are not
+  one constant (-0.1 to +1.3 us, the multicast costs +1.3 us on t16 2:8:2 and saves 0.35 on small_a 2:4:2); no zones
+  of these cells exist. Not priced (open, §4 SPM10-1).
+- **Decision: a structural rule, no constant fitted.** plan_sparse runs the head's law (kept verbatim as
+  spm4::plan_sparse_spm4; prices and picks bit-identical to the head on all 78 audit cases) and keeps its plan, except
+  where the head's plan has its reader keep more reads in flight at one door than the door holds plus its request buffer
+  (min(15, s1 - 1) blocks x the K block's tiles at the busiest bank > DOOR_RD + REQ_VC_BUF = 24): GDDR 291878 case H
+  measured no loss up to 24 queued a door and head-of-line loss beyond it; the head's law has no such loss, the door law
+  prices it (H4). There the door law's plan. 32x16 experts (SPM7-T16, §2.87) have only the door law. The reason for
+  the head's family elsewhere: neither law orders the measured pairs (above), and the head's plans are the ones measured
+  at or under tt-metal on every cell; below the queue limit the door law's moves are the 19 losses above.
+- **Pick diff vs the head (78 audit cases, scratchpad/spm10/picks_r1.jsonl).** 5 move: Galaxy sp2_th1 1:2:16:1:0 ->
+  2:4:2:1:0 (queue 32), sp2_th16 2:2:16:1:0 -> 2:4:4:1:0 (32), sp2_glx_th16 2:3:16:0:1 -> 2:4:4:1:0 (32); QB2 sp2_th1,
+  sp2_th16 the same. Measured Galaxy (295533 / 295762 / 296779): 0.907 / 0.972 / 0.747 of the head's plan, under tt
+  (0.30 / 0.47 / 0.32). Every other pick and price is the head's. The head plans at queue 16-22 (sp2_dsh, q36_gu_dnone,
+  sp3_small_b, sp2_th16_bf8, g4_dn_d, sp3_small_t16, glm_gu_b) stay: three of them measured faster than int-j's move,
+  three slower (th16_bf8 0.970, g4_dn_d 0.927, small_t16 0.988).
+- **Offline gates (scratchpad/spm10/gi: INT's gates.sh + the 78 sparse audit cases; vs int-u c325ed0ed45).** Dense
+  picks 0 / 332 and 0 / 498 moved, deterministic, planning max 0.072 s; 551 accuracy identical; krn audit 0 / 830
+  exposed fabric off and on, no diff; sparse audit 0 / 72 exposed off and on (5 diffs: the moves); kspl / kspl2 / natw
+  clean off and on; lint_rm ok. Sparse plan + build + audit <= 0.067 s a case (both laws run).
+- **Device (Galaxy 296959, bh-glx-110-a09u08, 7 min; tree spm5_59475291a4e = int-j's kernels, both plans forced with
+  the picks' s1; ABBA tt a / new a / head a / head b / new b / tt b).** new / head / tt sustained us: sp2_glx_th16
+  416.5 / 477.4 / 1121.5 (0.872 of head, 0.371 of tt), sp2_th1 40.56 / 43.43 / 134.07 (0.934, 0.303), sp2_th16
+  258.1 / 281.6 / 549.1 (0.916, 0.470); PCC 0.99992-0.99996. Every move under the head's plan and tt-metal. No kernel
+  changed against int-j, so no race or sparse-test run here (int-j's kernels: SPM7's and DOOR5's 296779 gates). QB2:
+  pending (the TTOP QB2 queue is paused), the two QB2 moves sp2_th1 / sp2_th16 unmeasured there.
+- **Left on the table (§4 SPM10-1).** int-j's measured gains below the queue limit: gpt_dn_d 0.737, sp2_l1bs 0.822,
+  sp2_dsh_a 0.857, sp2_ttr 0.923, g4_dn_d 0.927, gpt_gu_d 0.936, sp3_b512 0.943, q36_dn_d8 0.952, sp2_th16_bf8 0.970,
+  glm_dn_bat 0.980. They need a law that orders the 76 pairs (the parking-lot share of the aggregate, the per-call part)
+  or faster kernels for the head's plans.
+
+### 2.87 sparse_matmul with experts in 32x16 tiles, natively (SPM7-T16, 2026-12-18)
+
+Branch `tcheda/automatmul-spm7t16` (base tcheda/automatmul-spm5 61ec0fb8a99). Closes SUPPORT_MATRIX's "sparse_matmul
+experts in 32x16 tiles | native | refused | gap" row (NAT8 probe 292040: ttnn.sparse_matmul PCC 0.99989). Numbered 2.87:
+2.75-2.78 are taken on the NAT15 / NAT7 / TINY2 / NAT14 branches. Tools: `scratchpad/spm6/t16/` (`g/`: the offline gates,
+`krn/cases_spt16.txt` the 32x16 sparse audit cases, `w=t16|t16l1|t16hs`; `job/`: t16.sbatch, t16_inner.sh, sp_race16.py,
+cmp_sp16.py).
+- **What tt-metal does.** ttnn.sparse_matmul takes experts [1, E, K, N] in ttnn.Tile([32, 16]); Nt and per_core_N count
+  16-wide in1 tiles, the output tile is {in0 tile height, in1 tile width} = [32, 16] (an optional output must have it),
+  and a per-group bias must have the in1 tile's width.
+- **What automatmul does now (mirror, no conversion).** wrap_weight(sparse) sends experts in 32x16 tiles through the
+  batched path with tw 16: Nt = N / 16 pages, tb the page's DRAM-aligned bytes (hw::tile_bytes(d, 16): bf16 1024, bf8
+  576, bf4 320, fp32 2048), the shard tile columns in 16-wide tiles; every expert layout the 32x32 experts take
+  (DRAM interleaved, DRAM HEIGHT_SHARDED by expert (bpb), L1 interleaved, L1-sharded in any layout incl. ND). The
+  sparse program (build_sparse_program) gives the in1 CB TileDescriptor(32, 16) with page = tb, and the output,
+  partials, zero and bias / bias-scratch CBs [32, 16] tiles; the compute runs matmul_block (no AMM_FAST_MM: mm_fast.h's
+  row MOP is 32x32-only; the LLK's in1 32x16 MOP, as NAT8's 2D). Kernel change (amm_sp_in1rw.cpp): AMM_IN1_PS, the in1
+  CB page, set by the host for tw 16 only: each weight read still moves get_tile_size bytes (544 / 288 for bf8 / bf4)
+  but the slots and the block step by the aligned page (as tt-metal's in1 reader's in1_aligned_tile_size_bytes); without
+  the define the kernel preprocesses to the same tokens as before. The output is created in Tile({32, 16}); output_tile
+  [32, 16] is accepted, [32, 32] refused (as the output tensor's tile check); the indexed bias is TILE bf16 interleaved
+  [E, 32, N] in 32x16 tiles (sparse_matmul.cpp; the bias CB, its read and add_tiles_bcast_rows on 2-face tiles, as
+  NAT8's 2D bias); a DRAM-sharded output's busiest-bank share counts [32, 16] pages (sp_out_bank_share tw).
+- **Pricing (plan_sparse), nothing fitted.** Nt counts 32x16 pages and w_tb is the page's bytes, so the door page time
+  (door_read_cycles, sp_alias_share at 576 / 320 / 1024 B), the bank pattern and row-11 shares (page units) and the
+  CB budget follow; the pair is NAT8's tw-aware matmul_block pair (eff_pair_cycles(..., kw.tw): 8 MVMULs per fidelity
+  phase); the partials tile is 32 x 16 x 4 B; the output page kw.ocb is cand_kw's half page (oscale x tw / 32). With
+  tw 32 every term is as before (the dense picks and the 39 sparse audit cases are unchanged, below).
+- **Refused, with the reason (ValueError before any device work; `fallback=True` runs ttnn.sparse_matmul).** (a) an
+  activation in tiles below 32 rows (an output tile [th, 16]: not taken by NAT8's 1D / 2D either; no retile of tiny
+  tiles, T-2 / T-3); (b) transposed 32x16 tiles (no transposed in1 32x16 MOP on Blackhole, §2.73 (a)).
+- **bf8 / bf4 outputs: served (unlike NAT8's 1D / 2D, §4 NAT8-2).** The sparse program's output and zero CBs step by
+  the 64 B-aligned page (576 / 320 B for [32, 16] bf8 / bf4) and its writer moves whole pages (AMM_OUT_TB, SPM2's
+  block-float tiny-tile path), so the posted-write fence reads a 64 B-aligned window of each bank's last page; NAT8-2's
+  fault was the dense writers' 32 B-off read-back of 544 / 288 B pages (found by NAT15, AMM_OW_A64). First refused,
+  probed behind a debug hook (SP_T16_BFPO, removed): Galaxy 294605, 4 / 4 probe cases (b / a, bf8 / bf4) right and 8
+  calls identical, plain and under FABRIC_BIT=1; then served (test_sparse_t16_bfp_out, the race's t16_bf8o /
+  t16_bf4o).
+- **Offline gates (scratchpad/spm6/t16/g, base 61ec0fb8a99 vs this tree):** dense picks 0 / 332 + 0 / 498 changed,
+  both runs identical (determinism), planning max 0.076 s; 551 accuracy identical (stamped -0.009 / 0.064, solved
+  +0.004 / 0.055); krn audit 0 / 830 exposed fabric off and FABRIC_BIT=1, no diff vs base; sparse audit (K18 check on)
+  39 / 39 OK fabric off and on, no diff vs base; 13 32x16 sparse cases (b / a / ab / idx / bias / cap / L1 / height-
+  sharded / fp32 output / DRAM-sharded output, QB2 and Galaxy columns) 0 / 13 exposed fabric off and on, K18 OK, doors
+  OK, posted output with the fence, deterministic, plan + build + audit <= 51 ms a case.
+- **Device, round 1 (tree d8adb4dd6cb = this code with the bf8 / bf4 refusal and the probe hook, on head bd8d8f8159e).**
+  QB2 294606 (qb2-120-p01t01): test_automatmul_sparse.py's other 86 tests passed (1 skipped), unchanged; ABBA (one
+  process per arm, tt a / amm a / amm b / tt b; tt-metal: its model config and a small config sweep, the best one):
+  amm / tt-best sustained us, t16_q36_gu_b8 (b-sparse, E 64, K 2048, N 1024, bf4, M 8) 324.7 / 454.1 (0.715),
+  t16_g4_gu_dec (E 32, K 2816, N 1408, bf8, M 1) 134.35 / 152.0 (0.884), t16_glm_dn (a and b sparse, E 72, K 256,
+  N 4096, bf8 HiFi2 fp32, M 32, DRAM output) 417.8 / 609.2 (0.686), PCC 0.9999-0.99999 both sides. Galaxy 294605
+  (bh-glx-110-a09u02): the 32x16 tests 63 / 64, plain and FABRIC_BIT=1 (the one: a test bug, bf8 activation with the
+  default output dtype = bf8, then refused; fixed); the other 86 passed / 1 skipped, plain and FAB; race (sp_race16.py:
+  100k producer calls a case, both consumer NoCs, planted check 1) 8 cases (b, grouped b, a, ab, indexed, compact,
+  bf16 experts at N 1040, fp32 output) 0 mismatches of 6.0 M checked runs per NoC, plain and FAB; ABBA 331.8 / 452.5
+  (0.733), 133.9 / 156.5 (0.856), 421.1 / 611.3 (0.689). Every 32x16 cell is below tt-metal's best on both platforms.
+- **Device, round 2 (tree 68675b21df1: bf8 / bf4 outputs served).** Galaxy 295026 (bh-glx-110-a09u02): the 32x16
+  tests 64 / 64, plain and FABRIC_BIT=1 (incl. test_sparse_t16_bfp_out b / a x bf8 / bf4: 8 calls identical, vs torch);
+  the other 86 passed / 1 skipped under FAB; race 10 cases (round 1's 8 plus t16_bf8o, t16_bf4o: bf8 / bf4 [32, 16]
+  outputs, the consumer comparing each 576 / 320 B page's 544 / 288 data bytes) 0 mismatches of 6.0 M runs per NoC,
+  planted check counted, plain and FAB. QB2 round 2 (294999: the same tests and race on QB2) was queued behind other
+  agents' QB2 jobs when this was written; its output lands in /data/tcheda/ibwx/out_294999.
+
+### 2.86 Sparse weight reads priced per door: the row-11 coupling by placement, the door-queue period, the activation serve; SPM4's two rules removed (SPM5 / SPM6, 2026-12-18)
+
+Branch `tcheda/automatmul-spm5` (SPM5 WIP + SPM6). Tools and data: `scratchpad/spm5/` (ev.py, ptools/) and
+`scratchpad/spm6/` (ev6.py, perblk.py, spp.py, r11.py, linkproto.py, job/, g/). SPM4 (§2.43 R1) had two decision rules
+in plan_sparse: a DRAM-plateau tie rule and "no activation multicast when the activation is resident and read once per
+core". Both are gone; the reads are priced.
+
+**What plan_sparse prices for a DRAM weight (SPM5, kept).**
+- A lone read's round trip, GDDR 291878 case C (500 / 505 / 526 / 550 / 583 cycles at 64 - 4096 B), the door latency in
+  GDDR time (PIN-1). [M]
+- The reader's loop per K block: 295 + 41.25 a tile (SPM4 zones). [M]
+- GDDR far-stream aliasing, case F: a door keeps 0.75 of its one-stream rate at 1088 B, 0.93 at 576 B. [M]
+- The first block's landing once per core; the busiest bank's pages at the door's page time.
+
+**The door-queue period (SPM6; replaces SPM5's MVA).** A reader keeps a = s1 - 1 blocks in flight. Its door and its S
+readers form a closed cycle of S a blocks: the reader's loop, the round trip less one page, then the door's service of
+the block's tpb pages. The door is the queue: its service varies with far streams' row conflicts (GDDR E / F). The
+reader's loop is a fixed instruction sequence: it sits in the cycle as a delay and bounds the period. Exact MVA over
+n = 1 .. S a; period = max(loop, S / X). SPM5's MVA also queued the loop as an exponential station. Per K block against
+the measured (sw4, QB2 291827 / Galaxy 291826, rms of log(price / measured)):
+
+| cell | door-queue law | SPM5 MVA |
+|---|---|---|
+| glm_gu | 0.106 / 0.104 | 0.303 / 0.321 |
+| g4_gu_dec | 0.072 / 0.092 | 0.254 / 0.260 |
+| g4q_idx_gu | 0.104 / 0.126 | 0.308 / 0.318 |
+| q36_gu_b8 | 0.183 / 0.190 | 0.336 / 0.333 |
+| kol_idx_gu | 0.245 / 0.342 | 0.395 / 0.431 |
+
+Example: glm 4:3:8 (6 readers a door, 2 blocks each), measured 1592 cycles a block, loop 1615, SPM5 2516.
+
+**Per-door delivered shares (replaces SPM5's one-constant SPH trial).** GDDR 291878 H4 (all 8 doors at once, 4
+sources a door, one static request VC as the sparse reader's) is class H per door. Delivered / demand at n reads in
+flight per (source, door):
+
+| door | n 4 | n 8 | n 15 |
+|---|---|---|---|
+| bank 0, (0, 11): the row-11 coupling, ISR-1 | 29.0 / 32.7 | 27.4 / 41.2 | 27.5 / 41.6 |
+| bank 1 | none | 33.2 / 41.2 | 32.3 / 41.6 |
+| bank 2 | none | none | 34.4 / 41.6 |
+| bank 3 | none | none | 40.9 / 41.6 |
+
+- Banks 1-3 are the west column's one-VC head-of-line, past DOOR_RD + REQ_VC_BUF requests queued a door.
+- The loss is a queue of request headers, not of bytes, so `sp_door_share` applies it as a share of the door's rate at
+  every page size. H4's 576 B runs show none because their sources never queued (21.8-22.0 B/clk of demand under the
+  door's 32).
+- Between the measured depths the share is linear in n; beyond n 15 it is the n 15 share.
+- The reader's period is its slowest door's.
+- With the shares at 576 B, gpt_gate / down's door-bound picks moved from 2:2:15 (measured 1.17 / 1.46 of the best,
+  Galaxy 293261) to 2:2:3 (1.00 / 1.07).
+
+**Multicast (item 1): the placement's row-11 coupling, not the multicast.**
+- NoC0 routes a response X first along the door's row. Doors (0, 11) (bank 0) and (9, 11) (bank 4) share row 11, so:
+  - a bank-4 response to a reader west of x = 9 wraps through (0, 11), where door 0 injects its own responses on the
+    same east link;
+  - a bank-0 response to a reader east of x = 9 passes (9, 11) the same way.
+- In H4 every bank-4 response passed (0, 11); H2 (the west column alone) lost nothing.
+- `sp_row11_shares` computes p4 (bank 4's pages read west of x = 9) and p0 (bank 0's pages read east of x = 9) from
+  the program's placement, as build_sparse_program places cores:
+  - mc: part x of group g at ((g % gpr) s + s - 1 - x, g / gpr);
+  - else row-major;
+  - on the model columns (HRV2, no harvest dependence).
+- Bank 0 loses p4 of H4's loss, bank 4 p0 of it. Bank 4's case uses the same router arrangement; it was not measured
+  on its own. [D]
+- The mc segments stack a bank pair's readers in the same columns. glm 2:x mc puts every bank-4 reader west of x = 9
+  (p4 1.00 against row-major's 0.34-0.60).
+- Measured / priced mc1 / mc0, glm_gu:
+  - QB2 2:x 1.11-1.19 / 1.10-1.21; Galaxy 2:x 1.20-1.35 / 1.10-1.21;
+  - Galaxy 4:x 0.94-1.02 / 0.97-1.00 (gx 12: the 4-part segments are row-major's placement, the same shares);
+  - 8:x 0.99-1.05 / 1.00-1.03;
+  - QB2 4:x 1.10-1.25 / 1.00-1.06 (under-priced: §4 SPM6-2).
+- Ruled out:
+  - link bandwidth: the busiest column link carries <= 33 B/clk, and at the measured times row 11's first link carries
+    47-54 B/clk in both placements;
+  - the request VC: vc 0 and vc 1 (bank & 3) give the same mc1 / mc0 on every config;
+  - the sender's serialisation and the linked multicast: with the activation resident it multicasts the first item
+    only (zones 291827 prof_glm_16mc: I0_MCAST 7 k cycles a call; the slow cores wait on SP_RD, their weight reads).
+- The mc rule is gone: mc is a candidate everywhere it builds, and its placement is priced.
+
+**The activation serve (item 3).** An L1 activation's pages are each read by every column part:
+- res 0: for every item of its row; res 1: once per group; mc: by the sender only.
+- The bank holding a page serves one read at a time: T_SVC_L1 + flits (the same as serve_w_us and plan_batched's
+  serve_us).
+- The busiest bank's reads bound the period.
+
+SPM2's b-sparse res-0 penalty (q36 1:2:16 2.2-2.8x) is larger than this total-serve bound. b-sparse picks keep res 1
+(generated first, preferred at ties), so it is not priced further (§4 SPM6-4).
+
+**nnz unknown.** Minimax regret over (A_lo, geomean, T) is kept. g4_gu_dec's SPM5 regression to 1:2:8 came from the MVA
+period at A_lo; with the door-queue law the rule picks 1:2:4 again. Two alternatives were rejected:
+- the expected log regret under a log-uniform count: it lets A_lo's activation bytes pick glm_gu's multicast, 1.27x
+  regret at 72 active;
+- a single expected count: it needs the routing's top-k, which the planner does not have.
+
+
+**The item boundary (SPM7: glm_dn's missing mechanism).** Zones of glm_dn at 16 and 32 cores (Galaxy 293319,
+prof_dn21m 16:2:1 mc1, prof_dn41m 16:4:1 mc1, prof_dn21 16:2:1 mc0; scratchpad/spm6/s7 ztl.py / zitem.py; cycles at
+1.35 GHz):
+- At 16 cores the K blocks inside an item run at the reader's own loop, 914-1004 cycles for 16 tiles (SP_ISS ~700,
+  SP_RD 60-70, SP_RSV 46; the priced loop 955), not at the door: the doors deliver ~36 B/clk.
+- Each item adds the rest: 5.8 k cycles a core on average with the multicast (items 13.4 k), 3.1-3.5 k on the mc0
+  cores that write alone (items 10.5-11 k), up to 9.6 k on row 2 (mc0, its writes on the row of door (0, 2)).
+- Its two parts: the compute's last K block takes ~3.5 k instead of ~0.95 k (the reload of the 16 fp32 partials,
+  reload_cycles(16) = 1730 measured for the dense model, then the output packs at ~730 a subblock); and
+  amm_sp_in1rw.cpp writes the item's output (SP_OUT 2.9-6.3 k) after it pushes the next item's first block and pushes
+  nothing while it writes, so the compute waits ~3.9 k (C_WAIT1) for the next item's second block.
+- plan_sparse priced neither: per item it added one block's compute and the output's link time (~1.35 k).
+- At 32 cores the blocks are door-bound (1.2-2.1 k a block) and the boundary (9.6 k a core, mean) overlaps the other
+  readers' service: the program runs at the door's time for its weight and its posted output.
+- An L1 output (glm_dn_l1o) removes the output's door time (12-24 %) but not the reload or the writer's hold, so the
+  16 / 32-core split stayed.
+
+Priced now, per item:
+- chain = max(t_c + R + w, (t_c + R) / nsub + nsub w): t_c a block's compute, R = reload_cycles(Mt pcn) when nb >= 2,
+  w = C_WPG a page per subblock (posted or L1), nsub subblocks (the writer flushes each one as its pack lands: the
+  dense model's wdone form);
+- the reader's own path = (nb - 1) own + chain = nb own + x, x = chain - own, own = max(the reader's loop, in0, t_c);
+- item = max(nb door-bound blocks, nb own + x); x is also in the door-queue law's delay (per block, as the loop), so a
+  door-bound period hides it smoothly.
+
+**The posted output at the door (SPM7, §4 SPM6 item 2).** The writer's posted pages go to the same NoC0 door as the
+weight reads. A written page costs the door noc::wr_door_cyc (N14: 45.8 cycles a 2 KB page alone) plus the GDDR bus's
+read / write turnaround it forces between reads, SP_WR_TURN = 36.5 cycles a page [M]: Galaxy 293319, glm_dn 8:4:1
+(64 cores, the doors read-saturated) runs 227.4 us with an L1 output (the door's 9088 weight pages at 33.8 cycles, the
+priced door time 228) and 297.6 us with the DRAM output, +94.8 k cycles for 1152 written 2 KB pages a door, 82.3 a page.
+- In the door-queue law: each block's door demand gains the reader's posted pages to that door per block (its items'
+  output and zero pages at the busiest bank's share, over nb).
+- In the bank floor: the NoC0 door's time (weight pages + output pages at sp_wdt) and the channel's (every byte of the
+  bank, the activation's NoC1 reads included, at CH_PG_GBPS) overlap, so the bank takes the larger. SPM5 added the
+  output and the activation at the channel's rate to the door's time; 8:4:1's 16x re-read activation (mc0) did not
+  slow its L1-output run (227.4 us at the weight's door time alone).
+
+glm_dn priced / measured (Galaxy 293261 / 293319 sweeps, us): 8:4:1:0:0 300 / 297.7, 16:4:1 mc1 315 / 294.3,
+16:3:1 mc1 318 / 302.6, 16:2:1 mc1 320 / 350-353, 32:4:1 mc1 361 / 371-374. The pick (nnz unknown and nnz 71)
+moves to 8:4:1:0:0 (1.012 of the measured best; the head's 16:3:1 1.028, SPM6's 16:2:1 1.200); glm_dn_l1o to
+8:4:2:0:0 (8:4:1 measured best, 227.4).
+
+**Results.**
+- Offline (sw4, device active counts), best-priced / measured best, QB2 | Galaxy:
+
+  | cell | QB2 | Galaxy |
+  |---|---|---|
+  | g4_gu_dec | 1.000 | 1.001 |
+  | g4q_idx_gu | 1.003 | 1.000 |
+  | glm_gu | 1.032 | 1.094 |
+  | kol_idx_gu | 1.005 | 1.022 |
+  | q36_gu_b8 | 1.023 | 1.016 |
+  | glm_dn (Galaxy 293261 / 293319 sweeps) | - | 1.012 / 1.011 (SPM6: 1.200 / 1.191) |
+
+  (SPM7, scratchpad/spm6/s7/ev7.py; SPM6 before the item boundary: g4q_idx_gu 1.010 / 1.010, glm_gu 1.005 / 1.094.)
+  SPM5 WIP had glm 1.224 | 1.387.
+- Device, ABBA (one process per arm, tt a / new a / head a / head b / new b / tt b; the picks forced on tree
+  56d84e6f86b, whose kernels are this branch's), new / head, Galaxy 293561 | QB2 293262 (both 2026-12-18):
+
+  | cell | new pick | new / head | new / tt |
+  |---|---|---|---|
+  | glm_dn | 8:4:1:0:0 | 0.984 \| 0.974 | 0.681 \| 0.679 |
+  | glm_gu | 2:4:4:1:0 | 0.934 \| 0.873 | 0.675 \| 0.632 |
+  | g4_gu_pd512 | 4:8:8:0:1 | 0.963 \| 0.939 | 0.538 \| 0.460 |
+  | g4q_idx_gu | 2:4:2:1:0 | 0.999 \| 0.996 | 0.910 \| 0.897 |
+  | kol_idx_gu | 2:6:2 \| 2:6:1 (1:0) | 0.885 \| 0.851 | 0.748 \| 0.751 |
+  | q36_dn_b1 | 8:14:1 \| 8:12:1 (0:0) | 0.760 \| 0.778 | 0.588 \| 0.569 |
+  | q36_gu_b1 | 4:14:1 \| 4:12:1 (1:0) | 0.984 \| 0.939 | 0.411 \| 0.402 |
+  | q36_gu_b8 | 2:4:4:1:0 | 0.815 \| 0.892 | 0.404 \| 0.409 |
+  | q36_gu_b8_t8 | 2:4:4:1:0 | 0.932 \| 0.967 | 0.494 \| 0.495 |
+  | g4_dn_dec | 2:2:2:0:0 | 0.970 \| 0.996 | 0.688 \| 0.667 |
+  | q36_gu_p512_dsh | 4:8:1:1:1 | 0.997 \| 0.989 | 0.379 \| 0.377 |
+  | g4_gu_dec | 2:2:4 \| 1:2:4 (1:0) | **1.024** \| 1.003 (the head's) | 0.844 \| 0.807 |
+  | g4q_idx_dn | 4:4:1:0:0 | **1.025 \| 1.031** | 0.850 \| 0.873 |
+  | q36_gu_p512 | 4:8:1:1:1 | **1.031 \| 1.019** | 0.366 \| 0.365 |
+  | gpt_gate_dec / gpt_down_dec / gpt_gate_ttr / l1sh_gu | the head's | 1.000 | 0.42-0.81 |
+
+  Every pick is under tt-metal. Three picks are 2-3 % over the head's (ABBA spread 0.1 %): g4_gu_dec (Galaxy),
+  g4q_idx_dn and q36_gu_p512, the SPM5 / SPM6 moves this section's pricing does not change (§4 SPM7-3). SPM6's gpt 2:2:3
+  picks (0.85-0.97 of the head) went back to the head's 1:1:3 (§4 SPM7-2). glm_dn's zones and the 40-row sweep of
+  293561 confirm the order 8:4:x <= 16:4:1 < 16:3:1 < 16:2:1.
+- Device tests on the program (unchanged by SPM7): sparse tests 87 / 87 (Galaxy 293319 plain and FABRIC_BIT=1, QB2
+  293262), the race 6 cases x 100 k producer calls, both consumer NoCs, planted check, 0 bad (Galaxy plain and FAB, QB2).
+- Gates (code 9e6e7ef869c = this branch + SPM7-T16 70c0b5af0cd + origin c6975aa95ee, against origin c6975aa95ee):
+  dense picks 0 / 332 and 0 / 498 changed, a second run identical (deterministic), planning max 0.075 s; 551 accuracy
+  identical (stamped -0.009 / 0.064, solved +0.004 / 0.055); krn audit 0 / 830 exposed, fabric off and FABRIC_BIT=1, no
+  diff; sparse audit 39 / 39 doors OK fabric off and on (38 programs differ: the moved picks), with SPM7-T16's 13 32x16
+  cases K18 OK, response-VC lock SAFE, fence OK on all 52 x 2; gated -Werror sandbox build of 710a74461f9 OK.
 ### 2.80 The fused all-gather on a transposed 2D plan; the orientation priced fused (GCL6, 2026-12-18)
 
 Branch `tcheda/automatmul-gcl6` (head 8a033cb02d5 + GCL3 f1bedf9d438). Release blocker (coordinator, 2026-12-18): the
@@ -15857,7 +16165,40 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   NoC and VC); readers wait for their landed count to pass b, in K order. Non-rectangular worker sets keep DIRECT /
   the peer path. Race plan: 100k calls both consumer NoCs (PIPE_SWAP), a planted early-landed increment (the plant
   must be caught), worker sets of 1, 2 and 4 rectangles, the activation in DRAM and in L1; QB2 and Galaxy.
-- **GDDR-1 (2026-12-18, §2.70): the cross-door request law, measured; pricing open.** Probe 291878 measured the law in
+- **SPM6-1 (2026-12-18, §2.86): a 576 B door under all-doors-busy far-stream load is not measured.** 291878 H4's 576 B
+  sources were issue-capped (21.8-22.0 B/clk); door-bound kol_idx_gu / q36_gu_b8 configs measure 20-30 % above the
+  door-queue law at case F's 29.7 B/clk (implied ~22 B/clk a door). Probe: H4 at 576 B with a lean issue (n 8-15).
+- **SPM6-2 (2026-12-18, §2.86): the row-11 coupling between its measured ends.** H4 measured p = 1 (every bank-4
+  response through door 0's router), H2 p = 0; plan_sparse interpolates the cap linearly in p. QB2 glm 4:x mc (p 0.75-0.83
+  against row-major's 0.57-0.67) measures 1.10-1.25 against a priced 1.00-1.06. Probe: H4 with bank 4's readers split
+  west / east of x = 9 at p 0.25 / 0.5 / 0.75, and bank 0's readers east of x = 9 (p0, priced by symmetry).
+- **SPM6-3 (2026-12-18, §2.86): plan_sparse prices at price_clock(), not the Galaxy contour.** On a 75 W Galaxy a
+  12-24-core sparse program runs at 1.15-1.35 GHz; glm 4:3:x (12 cores) is Galaxy's measured best (400.5 us) at price
+  rank 40+.
+- **SPM6-4 (2026-12-18, §2.86): b-sparse res 0's re-read penalty above the activation's total serve** (SPM2: q36 1:2:16
+  res 0 2.2-2.8x res 1; g4 1:1:x 1.42-1.64x). b-sparse picks keep res 1; a-sparse (res 0 only) is checked by sweep.
+- **SPM7-1 (2026-12-18, §2.86): a multicast group's lockstep is not priced.** glm_dn 16:2:1 mc1's items take 13.4 k cycles
+  a core (293319 zones), the own path 10.9 k: the sender multicasts a block only when every receiver has a slot, so the
+  group runs at its slowest member's item boundary (row-2 writers 5.6-6.3 k against 2.9-3.4 k elsewhere). A
+  deterministic price has no member spread; a per-position write term (the writes on the door rows' links) would be
+  the mechanism to price.
+- **SPM7-2 (2026-12-18, §2.86): gpt 1:1:3 against 2:2:3 is unpriced.** Both door-bound at the same price (81.2 us,
+  Galaxy); measured 89.3 / 75.8 us (293319). Same cores, blocks and tiles per block a core; 1:1:3 has 4 items a group
+  (2:2:3 2). SPM6's pick of 2:2:3 came from its per-item tail, which SPM7 replaced by the boundary; zones 293561
+  prof_pd113 / prof_pd223 are captured, not analysed.
+- **SPM7-3 (2026-12-18, §2.86): three SPM5 / SPM6 moves lose 2-3 % to the head's pick in ABBA.** g4_gu_dec 2:2:4 (Galaxy),
+  g4q_idx_dn 4:4:1, q36_gu_p512 4:8:1:1:1 (the table above). Zones (293561 prof_iq441 / iq222 / gd224 / gd124): the
+  slowest cores are on rows 2-3 in every config (SP_RD, the landing wait), the configs differ by 2-6 % in kernel time.
+  q36_gu_p512's head pick 4:5:4 is priced 20 % slow by the H4 share at 576 B (n 8), but limiting the share to 1088 B
+  pages (SPM6-1) misranks kol / q36_gu_b8 / gpt (offline, rejected).
+
+- **SPM10-1 (2026-12-19, §2.91): int-j's door-law moves below the door queue limit are not landed.** Measured gains
+  left: gpt_dn_d 0.737, sp2_l1bs 0.822, sp2_dsh_a 0.857, sp2_ttr 0.923, g4_dn_d 0.927, gpt_gu_d 0.936, sp3_b512 0.943,
+  q36_dn_d8 0.952, sp2_th16_bf8 0.970, glm_dn_bat 0.980 of the head's plan; 19 other moves measured slower. Needed: a law
+  that orders the 76 measured pairs (scratchpad/spm10/tools/ev.py: the doors' aggregate shared by row rank, DOOR5; the
+  6-9 us cells' per-call part, which no zone capture covers yet), or faster kernels for the head's plans.
+
+- **GDDR-1 (2026-12-18, §2.70): the cross-door request law, measured; priced per door in plan_sparse (SPM6, §2.86, from H4's per-door rates; SPM6-1 / SPM6-2 open).** Probe 291878 measured the law in
   isolation:
   - per source min(n B / RT, B / c_iss), with RT = lat_read + 10-33;
   - per door min(sum of the sources, B / door_read_cycles), shared equally;
@@ -18151,7 +18492,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 
 - **NAT6-2: weight tiles 32x16 (closed by NAT8, §2.73).** Native in the 1D / 2D programs (output in [32, 16] tiles).
   Left: the configurations §2.73 refuses (bias, transpose_b / transposed tiles, tiny-tile or L1-sharded I/O,
-  batched / sparse / collective weights), each with tt-metal's behaviour from the NAT8 probe.
+  batched / sparse / collective weights), each with tt-metal's behaviour from the NAT8 probe. sparse_matmul's experts in
+  32x16 tiles: native since SPM7-T16 (§2.87), bf8 / bf4 outputs included.
 - **NAT8-2: block-float outputs with 32x16 weight tiles: CLOSED by NAT15 (§2.75).** The fence read-back's 64 B
   misalignment on 544 / 288 B pages; fixed (AMM_OW_A64), served.
 - **NAT8-3: transpose_a and float32-in / bfloat4_b-out with 32x16 weight tiles: CLOSED by NAT15 (§2.75).**

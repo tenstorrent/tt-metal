@@ -215,8 +215,10 @@ o_partial = amm.matmul(attn, w_o)                              # then all-reduce
   is_input_a_sparse=..., is_input_b_sparse=..., indices=..., ...)` takes `ttnn.sparse_matmul`'s arguments: b-sparse,
   a-sparse, both, indexed; the expanded output (inactive slots zero, written by the same program: no separate fill
   op), the indexed output and the compact `[1, nnz, M, N]` output; the experts `[1, E, K, N]` read in place (DRAM
-  interleaved / height-sharded, L1 interleaved or sharded, natural or transposed 32x32 tiles); activations in any
-  th x 32 tiles (th 1 .. 32, the output in the same tiles); outputs in DRAM or L1, interleaved or sharded. Unlike
+  interleaved / height-sharded, L1 interleaved or sharded, natural or transposed 32x32 tiles, or 32x16 tiles: the
+  output then in [32, 16] tiles as tt-metal's, with a 32x32-tile activation, DESIGN §2.87);
+  activations in any th x 32 tiles (th 1 .. 32, the output in the same tiles); outputs in DRAM or L1, interleaved or
+  sharded. Unlike
   ttnn.sparse_matmul, a wrong `nnz` cannot hang (the item count comes from the mask on device). The required
   `program_config` is a tuning field here: its grid (models pass 3 x 4 .. 11 x 8) is overridden, planned on the whole
   grid or on a `sub_device_id`'s rectangle, and logged once per grid. The indexed mode's per-group `bias` is fused.

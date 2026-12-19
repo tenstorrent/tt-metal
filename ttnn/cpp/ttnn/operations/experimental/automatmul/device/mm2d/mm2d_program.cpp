@@ -353,9 +353,16 @@ static Mm2dProgram build_sparse_program(
     // the readers / writer then move whole aligned pages (AMM_IN0_TB / AMM_OUT_TB)
     const uint32_t th = io.in_tile_h;
     TT_FATAL(th == 1 || th == 2 || th == 4 || th == 8 || th == 16 || th == 32, "automatmul sparse: tile height {}", th);
-    const uint32_t in0_raw = hw::dt_tile_bytes(epi.idt, th), out_raw = hw::out_tile_bytes(th, epi.odt);
+    // SPM7-T16 (DESIGN §2.87): experts in 32x16 tiles (w.tw 16), as NAT8's 2D program (§2.73): the in1 CB's pages are
+    // 32x16 tiles at their DRAM-aligned size (w.tb; the reader steps by it, AMM_IN1_PS), the output / partials / zero /
+    // bias CBs [32, 16] tiles (tt-metal's output tile {in0 h, in1 w}), matmul_block (no mm_fast.h row loop)
+    const uint32_t tw = w.tw;
+    TT_FATAL(tw == 32 || (tw == 16 && th == 32 && !w.tr_tiles()),
+             "automatmul sparse: experts in 32x16 tiles take 32-row activation tiles, untransposed");
+    const std::optional<uint32_t> tile_w = tw == 32 ? std::nullopt : std::optional<uint32_t>(tw);
+    const uint32_t in0_raw = hw::dt_tile_bytes(epi.idt, th), out_raw = hw::out_tile_bytes(th, epi.odt, tw);
     const uint32_t in0_tb = (in0_raw + 63) / 64 * 64, out_tb = (out_raw + 63) / 64 * 64, in1_tb = w.tb;
-    const uint32_t part_tb = th * 32 * 4;
+    const uint32_t part_tb = th * tw * 4;
     const std::optional<uint32_t> tdesc = th == 32 ? std::nullopt : std::optional<uint32_t>(th);
     const uint32_t nsw = pcn / sw;
     // the mask rows at a 64 B stride (DRAM reads land at the source's alignment), then the item lists (amm_sparse.h
@@ -501,6 +508,9 @@ static Mm2dProgram build_sparse_program(
         if (out_tb != out_raw) {  // SPM2: block-float tiny output tiles: whole 64 B-aligned pages
             k.defines.emplace_back("AMM_OUT_TB", std::to_string(out_tb));
         }
+        if (tw != 32) {  // SPM7-T16: the in1 CB's page (a 32x16 tile's DRAM-aligned bytes: bf8 576, bf4 320)
+            k.defines.emplace_back("AMM_IN1_PS", std::to_string(in1_tb));
+        }
         if (sp.frd && w.l1_banks == 0 && w.bpb == 0 && in1_tb % 64 == 0) {
             // SPM4: grouped stateful weight reads (amm_sp_in1rw read_blk): the interleaved pages' bank stride
             k.defines.emplace_back("AMM_SP_FASTRD", std::to_string(in1_tb));
@@ -561,7 +571,8 @@ static Mm2dProgram build_sparse_program(
         k.defines = {{"FP32_DEST_ACC_EN", "1"}, {"AMM_SPARSE", "1"}, {"AMM_FASTBLK", "1"}};
         if (w.tr_tiles()) {  // SPM2: transposed-tile experts: matmul_block transposes each in1 tile (no row loop)
             k.defines.emplace_back("AMM_IN1_TR", "1");
-        } else if (th == 32) {  // the row loop (mm_fast.h) takes 32-row activation tiles only (hw::fast_mm_defines)
+        } else if (th == 32 && tw == 32) {  // the row loop (mm_fast.h) takes 32-row activation tiles only
+            // (hw::fast_mm_defines), and 32x32 weight tiles (SPM7-T16: 32x16 runs matmul_block, the LLK's in1 32x16 MOP)
             k.defines.emplace_back("AMM_FAST_MM", "1");
         }
         if (bias) {  // SPM: the bias pass (scratch CB 9), its bias popped per phase (one bias row per item)
@@ -605,20 +616,21 @@ static Mm2dProgram build_sparse_program(
         }
     }
     pd.cbs.push_back(cb(pcm * ibw * dbuf0 * in0_tb, all, 0, hw::dt_format(epi.idt), in0_tb, tdesc));
-    pd.cbs.push_back(cb(pcn * ibw * dbuf1 * in1_tb, all, 1, weight_format(w.wdtype), in1_tb));
-    pd.cbs.push_back(cb(pcm * pcn * out_tb, all, 4, hw::dt_format(epi.odt), out_tb, tdesc));
-    pd.cbs.push_back(cb(pcm * pcn * part_tb, all, 5, tt::DataFormat::Float32, part_tb, tdesc));
+    pd.cbs.push_back(cb(pcn * ibw * dbuf1 * in1_tb, all, 1, weight_format(w.wdtype), in1_tb, std::nullopt, tile_w));
+    pd.cbs.push_back(cb(pcm * pcn * out_tb, all, 4, hw::dt_format(epi.odt), out_tb, tdesc, tile_w));
+    pd.cbs.push_back(cb(pcm * pcn * part_tb, all, 5, tt::DataFormat::Float32, part_tb, tdesc, tile_w));
     pd.cbs.push_back(cb(sp_cb0, all, 6, tt::DataFormat::UInt32, sp_cb0));
     pd.cbs.push_back(cb(sp_cb1, all, 7, tt::DataFormat::UInt32, sp_cb1));
     if (sp.zero_fill) {
-        pd.cbs.push_back(cb(out_tb, all, 8, hw::dt_format(epi.odt), out_tb, tdesc));
+        pd.cbs.push_back(cb(out_tb, all, 8, hw::dt_format(epi.odt), out_tb, tdesc, tile_w));
     }
     if (bias) {  // SPM: two items' bias rows (the next item's read while this one's is in use), the pass's fp32 scratch
-        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);
-        pd.cbs.push_back(cb(2 * pcn * btb, all, 3, hw::dt_format(epi.bdt), btb));
+        // (SPM7-T16: in [32, tw] tiles, the bias tensor's, as NAT8's 2D bias)
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32) * tw / 32;
+        pd.cbs.push_back(cb(2 * pcn * btb, all, 3, hw::dt_format(epi.bdt), btb, std::nullopt, tile_w));
         // (SPM4, F18: the bias pass's fp32 scratch in the partials' th x 32 tiles; the bias tiles stay 32 x 32 and
         // add_tiles_bcast_rows broadcasts their row 0 over the th rows, as tt-metal's sparse factory does)
-        pd.cbs.push_back(cb(sh * sw * part_tb, all, 9, tt::DataFormat::Float32, part_tb, tdesc));
+        pd.cbs.push_back(cb(sh * sw * part_tb, all, 9, tt::DataFormat::Float32, part_tb, tdesc, tile_w));
     }
     for (const auto& c2 : pd.cbs) {
         out.cb_bytes += c2.total_size;

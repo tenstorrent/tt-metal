@@ -1178,7 +1178,8 @@ def sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity=None, program_conf
                   math_fidelity=None, fallback=None):
     """NWT R1 / SPM (DESIGN.md §2.43 R1): ttnn.sparse_matmul's arguments, planned and run natively (no conversion).
 
-    input_tensor_b: the experts [1, E, K, N] (TILE 32x32, natural or transposed tiles, bf16 / bf8 / bf4 / fp32; DRAM
+    input_tensor_b: the experts [1, E, K, N] (TILE 32x32, natural or transposed tiles, or 32x16 tiles (SPM7-T16: with
+       a 32x32-tile activation, the output in [32, 16] tiles), bf16 / bf8 / bf4 / fp32; DRAM
        interleaved, DRAM HEIGHT_SHARDED by expert, or L1 interleaved or sharded), read in place as a batched weight. Modes as ttnn.sparse_matmul:
        b-sparse (a [A.., M, K], sparsity [A.., 1, E], output [A.., 1, E, M, N]), a-sparse (a [A.., M, K] with
        A.. = A' x E batches, sparsity over them, output [A.., M, N]), both (a [1, E, M, K], sparsity [1, 1, 1, E], output
@@ -1194,9 +1195,9 @@ def sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity=None, program_conf
     compute_kernel_config.math_fidelity / math_fidelity: the experts' fidelity; default as ttnn.sparse_matmul (a
        program config is always given): LoFi, HiFi4 for float32 a and b. fp32_dest_acc_en, packer_l1_acc,
        math_approx_mode: accepted; the program accumulates in an fp32 Dst (as accurate or more).
-    bias: the indexed mode's per-group bias (TILE bf16 interleaved, padded [E, 32, N]; tile row ids[j] added to slot j),
-       fused as ttnn.sparse_matmul's.
-    output_tile: None or [th, 32] (the input's tile height; the output's tiles). core_grid (ttnn.sparse_matmul refuses it
+    bias: the indexed mode's per-group bias (TILE bf16 interleaved, padded [E, 32, N], in the experts' tile width;
+       tile row ids[j] added to slot j), fused as ttnn.sparse_matmul's.
+    output_tile: None or [th, tw] (the input's tile height, the experts' tile width; the output's tiles). core_grid (ttnn.sparse_matmul refuses it
        with the program config it requires) and prefetcher_pipes are refused (ValueError). The per-group bias works with
        any input tile height (SPM4).
     global_cb: accepted and ignored, as by ttnn.sparse_matmul (its program never reads it; logged once).
@@ -1234,10 +1235,12 @@ def _sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity, program_config, 
         _sp_note_once("global_cb", "automatmul sparse_matmul: global_cb is accepted and ignored (as by "
                                    "ttnn.sparse_matmul, whose program never reads it); logged once")
     th = list(input_tensor_a.tile.tile_shape)[0] if isinstance(input_tensor_a, ttnn.Tensor) else 32
-    if output_tile is not None and list(output_tile.tile_shape) != [th, 32]:
-        # (tt-metal's sparse factory writes {a's tile height, 32} tiles whatever output_tile says; SPM2)
+    # (SPM7-T16: experts in 32x16 tiles: the output in [th, 16] tiles, tt-metal's {in0 tile height, in1 tile width})
+    tw = list(input_tensor_b.tile.tile_shape)[1] if isinstance(input_tensor_b, ttnn.Tensor) else 32
+    if output_tile is not None and list(output_tile.tile_shape) != [th, tw]:
+        # (tt-metal's sparse factory writes {a's tile height, b's tile width} tiles whatever output_tile says; SPM2)
         raise ValueError(f"automatmul sparse_matmul: output_tile {list(output_tile.tile_shape)} unsupported (the "
-                         f"input's tile height x 32: [{th}, 32])")
+                         f"input's tile height x the experts' tile width: [{th}, {tw}])")
     if sparsity is None:
         raise TypeError("automatmul sparse_matmul: sparsity is required (as ttnn.sparse_matmul)")
     if not isinstance(input_tensor_b, ttnn.Tensor) or not isinstance(input_tensor_a, ttnn.Tensor):
