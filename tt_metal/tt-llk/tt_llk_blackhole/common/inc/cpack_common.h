@@ -23,6 +23,15 @@ constexpr std::uint32_t replay_buf_offset = 16; // split replay buffer usage bet
                                                 // fist 16 for sfpu, next 16 for fpu
 constexpr std::uint32_t NUM_PACKERS = 1;        // Number of packers
 
+// The packer carries the destination Y offset (ADC.Y * Ystride) relative to the
+// last-programmed L1 base. On BH silicon that carried offset is only reliably
+// preserved inside a ~256 KiB window; beyond it the high address bits are
+// dropped and rows overwrite each other (verified on silicon: BF16 full_ct_dim
+// 133/256 corrupt without a rebase, FP32 corrupts from ~ct 137). The window is
+// not in the public BH ISA docs; 256 KiB is the silicon-characterized bound
+// used here.
+constexpr std::uint32_t PACKER_CARRIED_OUTPUT_Y_OFFSET_WINDOW_16B = 256 * 1024 / 16;
+
 // Pack config
 struct pack_config_t
 {
