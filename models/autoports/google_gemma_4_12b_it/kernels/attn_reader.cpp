@@ -15,6 +15,9 @@ constexpr uint32_t N = get_compile_time_arg_val(CT_N);
 constexpr uint32_t NKVH = get_compile_time_arg_val(CT_NKVH);
 constexpr uint32_t RPH = get_compile_time_arg_val(CT_RPH);
 constexpr uint32_t CT = KB * HDT;  // tiles per chunk (K or V)
+// compute takes CGRP chunks per step: a piece's last group is padded to CGRP chunks of CB space (the K / V depth is a
+// multiple of CGRP, attn_stage.py), so no group wraps the CB end
+constexpr uint32_t CGRP = get_compile_time_arg_val(CT_CGRP);
 constexpr bool KV_BF16 = get_compile_time_arg_val(CT_KVBF) == 1;
 constexpr uint32_t KV_TILE = KV_BF16 ? 2048 : 1088;  // K/V cache tile (bf16 or bfp8_b 32x32)
 constexpr uint32_t VOFF = 16 * KV_TILE;              // V tiles in the kvp buffer
@@ -305,14 +308,14 @@ void kernel_main() {
     // Two chunks in flight: the reads of chunk n are issued (transaction id 1 or 2) before chunk n-1 is completed
     // (its reads waited for, mask built, new row patched in) and pushed. K/V buffers hold 3 chunks.
     struct Pend {
-        uint32_t b, g, T0, wk, wv, trid;
+        uint32_t b, g, T0, wk, wv, trid, pad;  // pad: CB tiles after this chunk (a piece's last group)
         bool masked, last;
         uint32_t tid[KB];
     };
     Pend pend;
     bool have = false;
-    auto next_slot = [](uint32_t cb, uint32_t ptr) -> uint32_t {
-        uint32_t nx = ptr + CT * KV_TILE;
+    auto next_slot = [](uint32_t cb, uint32_t ptr, uint32_t pad) -> uint32_t {
+        uint32_t nx = ptr + (CT + pad) * KV_TILE;
         if (nx >= get_local_cb_interface(cb).fifo_limit) {
             nx -= get_local_cb_interface(cb).fifo_size;
         }
@@ -424,8 +427,12 @@ void kernel_main() {
             }
             stamp(dbg, 26);
         }
-        cb_push_back(CB_K, CT);
-        cb_push_back(CB_V, CT);
+        if (c.pad) {
+            cb_reserve_back(CB_K, CT + c.pad);
+            cb_reserve_back(CB_V, CT + c.pad);
+        }
+        cb_push_back(CB_K, CT + c.pad);
+        cb_push_back(CB_V, CT + c.pad);
         if (c.masked) {
             cb_push_back(CB_MASK, KB);
         }
@@ -444,15 +451,16 @@ void kernel_main() {
             c.last = k == P.nch[b] - 1;
             c.masked = (k == 0 && P.mask_first(b)) || (c.last && P.mask_last(b));
             c.trid = trid;
+            c.pad = k + 1 == p.k1 ? ((CGRP - (p.k1 - p.k0) % CGRP) % CGRP) * CT : 0;
             for (uint32_t j = 0; j < KB; ++j) {
                 const uint32_t T = (c.T0 + j) <= t1 ? c.T0 + j : t1;
                 const uint32_t blk = pt_lookup(b, T / BST);
                 c.tid[j] = blk * (G * HDT * BST) + g * HDT * BST + (T % BST) * HDT;  // block: [G, BST*32, HD]
             }
-            cb_reserve_back(CB_K, have ? 2 * CT : CT);
-            cb_reserve_back(CB_V, have ? 2 * CT : CT);
-            c.wk = have ? next_slot(CB_K, get_write_ptr(CB_K)) : get_write_ptr(CB_K);
-            c.wv = have ? next_slot(CB_V, get_write_ptr(CB_V)) : get_write_ptr(CB_V);
+            cb_reserve_back(CB_K, have ? 2 * CT + pend.pad : CT);
+            cb_reserve_back(CB_V, have ? 2 * CT + pend.pad : CT);
+            c.wk = have ? next_slot(CB_K, get_write_ptr(CB_K), pend.pad) : get_write_ptr(CB_K);
+            c.wv = have ? next_slot(CB_V, get_write_ptr(CB_V), pend.pad) : get_write_ptr(CB_V);
             noc_async_writes_flushed();  // a patched tile being written back may sit in the slot refilled here
             noc_async_read_set_trid(trid);
             for (uint32_t j = 0; j < KB; ++j) {

@@ -614,7 +614,7 @@ class AttnStage:
                 os.environ.get("ATTN_DYN", "1") in ("1", "f" if full else "s")
             ),  # 1 all, s sliding, f full; FAKE: static pieces through the DYN hand-over (test)
             taper,
-            cgrp,  # per role below: at most the role's K/V depth - 1 (the reader keeps a chunk in flight)
+            cgrp,  # per role below (1 unless the role's K/V depth is a multiple of it and >= 2 groups)
         ]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
@@ -633,7 +633,9 @@ class AttnStage:
             if not idx:
                 continue
             rcrs = rect_crs([self.cores[i] for i in idx])
-            ct_r = ct[:-1] + [max(1, min(cgrp, self.kv_depth(r, KB * HDT, kvdt) - 1))]
+            # chunk groups need a K/V depth that is a multiple of the group and holds a group plus a chunk in flight
+            kvd_r = self.kv_depth(r, KB * HDT, kvdt)
+            ct_r = ct[:-1] + [cgrp if kvd_r % cgrp == 0 and kvd_r >= 2 * cgrp else 1]
             args = ttnn.RuntimeArgs()
             cargs = ttnn.RuntimeArgs()  # compute reads only RA_HKIND and RA_DBG
             for i in idx:
