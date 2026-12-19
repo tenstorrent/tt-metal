@@ -44,6 +44,12 @@ CASES = {
     "mixed12": OFFSET + ("INK_MIXED_CACHE", "INK_PAIR_SIX"),
     "mixed6": OFFSET + ("INK_MIXED_CACHE", "INK_PAIR_SEVEN"),
     "split": ("INK_LIGHT_POST", "INK_PAIR_FOUR"),
+    "mixed12_scaled": OFFSET + QKV + ("INK_MIXED_CACHE", "INK_PAIR_SIX"),
+    **{
+        f"split{n}{suffix}": QKV + ("INK_LIGHT_POST", "INK_PAIR_" + bank) + dense
+        for n, bank in ((6, "FIRST"), (12, "TWO"), (18, "THREE"), (24, "FOUR"))
+        for suffix, dense in (("", ()), ("_dense", ("INK_DENSE_POST",)))
+    },
 }
 
 

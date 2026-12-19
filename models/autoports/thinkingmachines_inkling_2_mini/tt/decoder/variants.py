@@ -16,6 +16,7 @@ VARIANTS = (
     "INK_MIXED_CACHE",
     "INK_LIGHT_LATE",
     "INK_LIGHT_POST",
+    "INK_DENSE_POST",
     "INK_PAIR_ALL",
     "INK_BYTE_KV",
     "INK_BYTE_WINDOW",
@@ -432,6 +433,9 @@ def visit_schedule(variant, visit):
     history format and the same FP32 residual blocks. Keep the extent flag
     on both so descriptor generation still validates every cache stride.
     """
+    dense = "INK_DENSE_POST" in variant
+    if dense and (not signed_scaled_front(variant) or "INK_LIGHT_POST" not in variant):
+        raise ValueError("Dense post-boundary QKV needs a signed split with shared binary16 weights")
     if "INK_MIXED_CACHE" in variant:
         if expanded_prefix(variant) <= visit < paired_visits(variant):
             return variant
@@ -485,7 +489,7 @@ def visit_schedule(variant, visit):
         "INK_MOE_MASK_BATCH",
         "INK_WIDE_GATE_PAIR",
     }
-    if not retain:
+    if not retain or dense:
         drop.update(
             {
                 "INK_LOCAL_QKV",
@@ -500,6 +504,10 @@ def visit_schedule(variant, visit):
                 "INK_ROW_LOCAL",
             }
         )
+    if dense:
+        # Odd columns change sign on the activations instead of in
+        # the partial-sum tree. The weight bank stays signed.
+        variant = (*variant, "INK_ALTERNATE_X")
     return tuple(k for k in variant if k not in drop)
 
 

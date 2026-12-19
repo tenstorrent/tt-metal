@@ -49,6 +49,20 @@ def signed_projection(packed):
 def validate_half(w, variant):
     if w.get("qkv_signs", False) != ("INK_QKV_SIGNS" in variant):
         raise ValueError("The QKV weights and accumulator signs disagree")
+    if "INK_ALTERNATE_X" in variant:
+        required = {
+            "INK_HALF_QKV",
+            "INK_SIX_QKV",
+            "INK_LOW_QKV",
+            "INK_QKV_SIGNS",
+            "INK_STRIPE",
+            "INK_RESIDENT",
+            "INK_DENSE_POST",
+            "INK_LIGHT_POST",
+        }
+        if not required.issubset(variant) or {"INK_LOCAL_QKV", "INK_LANE_QKV", "INK_HALF_MLP"}.intersection(variant):
+            raise ValueError("Alternating inputs require the unmasked signed and scaled QKV product")
+        return
     if "INK_QKV_SIGNS" in variant and not {"INK_LOCAL_QKV", "INK_LANE_QKV"}.issubset(variant):
         raise ValueError("Alternating signs require local QKV and four lane groups")
     if w.get("half_qkv", False) != ("INK_HALF_QKV" in variant):

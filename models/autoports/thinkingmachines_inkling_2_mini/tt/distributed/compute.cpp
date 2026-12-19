@@ -62,6 +62,9 @@ void kernel_main() {
 #else
     matmul_block_init(0, 1);
 #endif
+#ifdef INK_ALTERNATE_X
+    ink::attn::half_inputs<false>();
+#endif
 #ifdef INK_ROW_OWNER
     for (unsigned i = p.begin(); i < p.end(); ++i) {
         x.wait_front(144);

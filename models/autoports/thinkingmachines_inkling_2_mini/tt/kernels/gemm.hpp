@@ -8,6 +8,10 @@
 #include "api/compute/pack.h"
 #include "api/dataflow/dataflow_buffer.h"
 
+#ifdef INK_ALTERNATE_X
+#include "../attention/half.hpp"
+#endif
+
 namespace ink {
 // One N tile per worker. The input stays local while streamed weight blocks are consumed.
 template <uint32_t X, uint32_t W, uint32_t Y, uint32_t K, uint32_t Block>
@@ -22,6 +26,11 @@ inline void project() {
     constexpr bool blocked = false;
 #endif
     matmul_block_init<blocked>(X, W, 0, 1, 1, 1);
+#ifdef INK_ALTERNATE_X
+    if constexpr (X == 0 && W == 48 && K == 72) {
+        attn::half_inputs<false>();
+    }
+#endif
     tile_regs_acquire();
     for (uint32_t k = 0; k < K; k += Block) {
         x.wait_front(k + Block);

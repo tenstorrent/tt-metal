@@ -79,6 +79,9 @@ void kernel_main() {
 #else
         matmul_block_init(0, 1);
 #endif
+#ifdef INK_ALTERNATE_X
+        ink::attn::half_inputs<false>();
+#endif
         for (unsigned slot = 0; slot < 3; ++slot) {
             if (!p.owns(task, p.local + slot * 24)) {
                 continue;

@@ -152,6 +152,38 @@ class TestPairedCache(unittest.TestCase):
             with self.assertRaises(ValueError):
                 visit_schedule(split + front + heads + (key,), 18)
 
+    def test_shared_signed_dense_tail(self):
+        from ..tt.decoder.planes import validate_half
+
+        base = self.base + (
+            "INK_PAIR_FOUR",
+            "INK_DENSE_POST",
+            "INK_LIGHT_POST",
+            "INK_STRIPE",
+            "INK_RESIDENT",
+            "INK_HALF_QKV",
+            "INK_SIX_QKV",
+            "INK_QKV_SIGNS",
+            "INK_LOCAL_QKV",
+            "INK_LOW_QKV",
+            "INK_LANE_QKV",
+        )
+        for rows in (1, 2, 4, 8, 16):
+            for visit in range(48):
+                flags = visit_schedule(schedule(base, rows), visit)
+                self.assertEqual("INK_ALTERNATE_X" in flags, visit >= 24)
+                self.assertEqual("INK_LOCAL_QKV" in flags, visit < 24)
+                self.assertEqual("INK_LANE_QKV" in flags, visit < 24)
+                validate_half({"half_qkv": True, "qkv_signs": True}, flags)
+                with self.assertRaises(ValueError):
+                    validate_half({"half_qkv": True}, flags)
+        for key in ("INK_HALF_QKV", "INK_SIX_QKV", "INK_QKV_SIGNS", "INK_LIGHT_POST"):
+            with self.assertRaises(ValueError):
+                visit_schedule(tuple(x for x in base if x != key), 47)
+        for flag in ("INK_LOCAL_QKV", "INK_LANE_QKV", "INK_HALF_MLP"):
+            with self.assertRaises(ValueError):
+                validate_half({"half_qkv": True, "qkv_signs": True}, flags + (flag,))
+
     def test_correction_window(self):
         flags = self.base + (
             "INK_PAIR_ALL",
