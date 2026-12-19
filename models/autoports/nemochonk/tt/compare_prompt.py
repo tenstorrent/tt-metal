@@ -155,6 +155,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
             from .read_channels import tagged_schedules
 
             p.expert_schedules = tagged_schedules()
+        elif hidden == "columns":
+            from .read_channels import column_schedules
+
+            p.expert_schedules = column_schedules()
         elif hidden == "tiler":
             from .read_channels import tiler_schedules
 

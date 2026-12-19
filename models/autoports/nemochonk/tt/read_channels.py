@@ -219,6 +219,22 @@ def replica_schedules():
     }
 
 
+def column_schedules():
+    base = prefix_schedules()["prefix32"]
+    plain = dict(base, front_half=True, front_gate=True, input_mix=2)
+    paired = dict(plain, pair_columns=3)
+    lead = dict(paired, early_odd=16)
+    return {
+        "prefix32": base,
+        "front_mix16": replica_schedules()["front_mix16"],
+        "plain_mix16": dict(plain, early_odd=16),
+        "columns_mix": paired,
+        "columns_mix16": lead,
+        "columns_peer16": dict(lead, peer_reads=(3, 3, 2)),
+        "prefix_repeat": base.copy(),
+    }
+
+
 def peer_schedules():
     base = prefix_schedules()["prefix32"]
     mixed = replica_schedules()["front_mix"]
@@ -322,6 +338,7 @@ def available():
         **odd_schedules(),
         **replica_schedules(),
         **peer_schedules(),
+        **column_schedules(),
         **stream_schedules(),
         **tiler_schedules(),
         **split_expansion_schedules(),

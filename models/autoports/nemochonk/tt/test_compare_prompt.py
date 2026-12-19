@@ -161,6 +161,19 @@ class ComparePrompt(unittest.TestCase):
             )
             self.assertEqual(cases[name], available()[name])
 
+    def test_column_schedules(self):
+        from .read_channels import available, column_schedules
+
+        schedules = column_schedules()
+        self.assertEqual(schedules["prefix32"], schedules["prefix_repeat"])
+        self.assertEqual(dict(schedules["plain_mix16"], front_replica=1), schedules["front_mix16"])
+        self.assertEqual(dict(schedules["plain_mix16"], pair_columns=3), schedules["columns_mix16"])
+        self.assertEqual(dict(schedules["columns_mix"], early_odd=16), schedules["columns_mix16"])
+        self.assertEqual(dict(schedules["columns_mix16"], peer_reads=(3, 3, 2)), schedules["columns_peer16"])
+        for key, case in schedules.items():
+            self.assertEqual(available()[key], case)
+            self.assertFalse(case.get("front_replica") and case.get("pair_columns"))
+
     def test_lane_tilers(self):
         from .read_channels import available, tiler_schedules
 
