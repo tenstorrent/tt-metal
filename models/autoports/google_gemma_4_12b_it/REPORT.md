@@ -1,4 +1,4 @@
-Status: current item: GPQA-198 second run on the final commit 71997481125 (prefill agent on CPU meanwhile) | started: 2026-12-19T03:17Z | next item: prefill speed (FPU util 0.25-0.41), device window after the eval | latest decode DRAM util at b1, 32K: 0.91 (91%; 29.03 ms/step vs 26.41 ms floor)
+Status: current item: GPQA-198 second run on the final commit 71997481125 | started: 2026-12-19T03:17Z | next item: prefill speed (agent window after the eval) | decode DRAM util: 91% (b1, 32K: 29.03 ms/step, floor 26.41 ms)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
