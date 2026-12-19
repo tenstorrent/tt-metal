@@ -1,0 +1,35 @@
+# global_caption
+
+core_caption:A neon-lit city street at night in heavy rain, people with umbrellas walking past.
+format_and_structure:A single continuous wide shot, slow lateral dolly, no cuts.
+narrative_and_emotional_design:Moody and atmospheric.
+visual_design:Photorealistic, cinematic. Wet asphalt reflects pink and blue neon signs; raindrops streak through the light; pedestrians with black umbrellas cross the frame; a taxi passes with its headlights on.
+audio_design:Heavy rain on pavement and umbrellas, a passing car's tyres on the wet road, distant traffic. No music.
+
+continuity_requirements:Keep the subject, lighting and setting constant. | No cuts.
+
+# shot_timeline
+
+## shot_timeline1
+
+shot_identifier:shot_01
+
+time_range_seconds:0.0 | 10.0
+shot_caption:A neon-lit city street at night in heavy rain, people with umbrellas walking past.
+camera_lighting_and_composition:A single continuous wide shot, slow lateral dolly, no cuts.
+motion_and_physical_logic:Rain falls steadily; the taxi drives through a puddle and splashes water.
+
+audio_event_identifiers:audio_01
+
+# audio_event_timeline
+
+## audio_event_timeline1
+
+audio_event_identifier:audio_01
+event_type:ambience
+
+time_range_seconds:0.0 | 10.0
+audio_caption:Heavy rain and a car passing through a puddle.
+synchronization_note:The splash sound matches the taxi hitting the puddle.
+
+generation_requirements:Photorealistic, natural colours, no text, no watermark.

@@ -228,7 +228,8 @@ class PreviewStepCache:
 
         if cache:
             ctx.add_cached_step(0)
-            block.drop_pending_stats(fn)
+            block.drop_pending_stats(fn)  # layer 0's statistics for layer Fn (they hold its input)
+            block.drop_pending_stats(end)  # the last computed step's for the first trailing layer
             out = self._forecaster.apply(hidden, step)
             ttnn.deallocate(hidden)
             if fn_res is not None:

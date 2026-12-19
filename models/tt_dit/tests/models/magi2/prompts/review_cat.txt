@@ -1,0 +1,35 @@
+# global_caption
+
+core_caption:A ginger cat plays with a ball of blue yarn on a wooden floor.
+format_and_structure:A single continuous shot at floor level, handheld but steady, no cuts.
+narrative_and_emotional_design:Playful and light.
+visual_design:Photorealistic. A fluffy ginger cat bats a ball of blue yarn that unrolls across warm oak floorboards in afternoon sunlight; dust motes in the light.
+audio_design:Soft paw taps on the floor, a few short meows, quiet room tone. No music.
+
+continuity_requirements:Keep the subject, lighting and setting constant. | No cuts.
+
+# shot_timeline
+
+## shot_timeline1
+
+shot_identifier:shot_01
+
+time_range_seconds:0.0 | 10.0
+shot_caption:A ginger cat plays with a ball of blue yarn on a wooden floor.
+camera_lighting_and_composition:A single continuous shot at floor level, handheld but steady, no cuts.
+motion_and_physical_logic:The cat pounces, rolls on its back and pushes the yarn with its front paws; the yarn rolls away.
+
+audio_event_identifiers:audio_01
+
+# audio_event_timeline
+
+## audio_event_timeline1
+
+audio_event_identifier:audio_01
+event_type:sound effect
+
+time_range_seconds:0.0 | 10.0
+audio_caption:Soft paw taps and a short meow.
+synchronization_note:The meow matches the cat opening its mouth.
+
+generation_requirements:Photorealistic, natural colours, no text, no watermark.

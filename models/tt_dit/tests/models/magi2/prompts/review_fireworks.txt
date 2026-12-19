@@ -1,0 +1,35 @@
+# global_caption
+
+core_caption:Fireworks burst over a calm lake at night, their colours reflected in the water.
+format_and_structure:A single continuous wide shot, static camera, no cuts.
+narrative_and_emotional_design:Festive and awe-inspiring.
+visual_design:Photorealistic. Gold, red and green fireworks explode in the dark sky above a lake; their reflections shimmer on the water; silhouettes of trees on the far shore.
+audio_design:Deep booms and crackles of fireworks echoing over the water, a few distant cheers. No music.
+
+continuity_requirements:Keep the subject, lighting and setting constant. | No cuts.
+
+# shot_timeline
+
+## shot_timeline1
+
+shot_identifier:shot_01
+
+time_range_seconds:0.0 | 10.0
+shot_caption:Fireworks burst over a calm lake at night, their colours reflected in the water.
+camera_lighting_and_composition:A single continuous wide shot, static camera, no cuts.
+motion_and_physical_logic:Rockets rise, burst into spheres of sparks and fade; new bursts follow every second or two.
+
+audio_event_identifiers:audio_01
+
+# audio_event_timeline
+
+## audio_event_timeline1
+
+audio_event_identifier:audio_01
+event_type:sound effect
+
+time_range_seconds:0.0 | 10.0
+audio_caption:Firework booms and crackles.
+synchronization_note:Each boom matches a burst of light.
+
+generation_requirements:Photorealistic, natural colours, no text, no watermark.
