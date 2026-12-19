@@ -18,6 +18,9 @@ ALWI void record(uint32_t source, uint32_t count) {
 // U = P + W S, query values have the opposite sign of the readout.
 ALWI void read_state(uint32_t prev) {
     cb_wait_front(prev, 8);
+#if NEMO_REMOTE_GATE == 2
+    cb_reserve_back(45, 2);
+#endif
     cb_reserve_back(corrections, 2);
     tile_regs_acquire();
     reconfig_data_format_srca(payload);
@@ -33,6 +36,9 @@ ALWI void read_state(uint32_t prev) {
     }
     emit(corrections, 2);
     cb_push_back(corrections, 2);
+#if NEMO_REMOTE_GATE == 2
+    cb_push_back(45, 2);
+#endif
 #ifdef NEMO_PACK_ROWS
     if (prev != initial)
 #endif
@@ -88,34 +94,24 @@ ALWI void update_state(uint32_t prev, bool last) {
     }
 }
 
-ALWI void gate_output(bool dump, bool flush) {
-    if (dump) {
-        cb_reserve_back(35, 7);
-        record(corrections, 2);
-    }
+template <uint32_t corr, uint32_t gate, uint32_t offset>
+ALWI void multiply_gate() {
     cb_reserve_back(gated, 2);
     tile_regs_acquire();
-    reconfig_data_format(corrections, input);
-    mul_init(corrections, input);
+    reconfig_data_format(corr, gate);
+    mul_init(corr, gate);
     for (uint32_t i = 0; i < 2; ++i) {
-        mul_tiles(corrections, input, i, i + 10, i);
+        mul_tiles(corr, gate, i, i + offset, i);
     }
     binop_with_scalar_tile_init();
     mul_unary_tile(0, 0xbdb504f3);
     mul_unary_tile(1, 0xbdb504f3);
     emit(gated, 2);
     cb_push_back(gated, 2);
-    cb_pop_front(corrections, 2);
-    cb_pop_front(input, 13);
-    cb_pop_front(payload, 13);
-#ifdef NEMO_BATCH_GATE
-    if (!flush) {
-        return;
-    }
-    constexpr uint32_t source = 43, dest = 52;
-#else
-    constexpr uint32_t source = gated, dest = output;
-#endif
+}
+
+template <uint32_t source, uint32_t dest>
+ALWI void normalize_gate(bool dump, uint32_t gamma_offset) {
     cb_wait_front(source, 2);
     inverse_norm<true, square, statistic, scaler>(source, 0);
     if (dump) {
@@ -133,8 +129,8 @@ ALWI void gate_output(bool dump, bool flush) {
     }
     reconfig_data_format_srca(gamma_w);
     copy_init(gamma_w);
-    copy_tile(gamma_w, 0, 2);
-    copy_tile(gamma_w, 1, 3);
+    copy_tile(gamma_w, gamma_offset, 2);
+    copy_tile(gamma_w, gamma_offset + 1, 3);
     mul_binary_tile_init();
     mul_binary_tile(0, 2, 0);
     mul_binary_tile(1, 3, 1);
@@ -143,8 +139,55 @@ ALWI void gate_output(bool dump, bool flush) {
     cb_pop_front(source, 2);
     cb_pop_front(statistic, 1);
 }
+
+ALWI void gate_output(bool dump, bool flush) {
+    if (dump) {
+        cb_reserve_back(35, 7);
+        record(corrections, 2);
+    }
+#if NEMO_REMOTE_GATE != 2
+    multiply_gate<corrections, input, 10>();
+#endif
+    cb_pop_front(corrections, 2);
+    cb_pop_front(input, 13);
+    cb_pop_front(payload, 13);
+#ifndef NEMO_REMOTE_GATE
+#ifdef NEMO_BATCH_GATE
+    if (!flush) {
+        return;
+    }
+    normalize_gate<43, 52>(dump, 0);
+#else
+    normalize_gate<gated, output>(dump, 0);
+#endif
+#endif
+}
 }  // namespace
 
+#ifdef NEMO_GATE_WORKER
+void kernel_main() {
+    // The scanner's four 8-token readouts occupy consecutive rows here.
+    // Multiplication and scaling are elementwise before the rowwise RMS.
+    compute_kernel_hw_startup(43, 43, output);
+    cb_wait_front(scaler, 1);
+    cb_wait_front(gamma_w, 6);
+    const auto pages = get_arg_val<uint32_t>(2);
+    for (uint32_t page = 0; page < pages; ++page) {
+        for (uint32_t h = 0; h < 3; ++h) {
+#if NEMO_REMOTE_GATE == 2
+            cb_wait_front(43, 4);
+            multiply_gate<43, 43, 2>();
+            cb_pop_front(43, 4);
+            normalize_gate<gated, output>(false, h * 2);
+#else
+            normalize_gate<43, output>(false, h * 2);
+#endif
+        }
+    }
+    cb_pop_front(scaler, 1);
+    cb_pop_front(gamma_w, 6);
+}
+#else
 void kernel_main() {
     compute_kernel_hw_startup(input, initial, corrections);
     uint32_t chunks = get_arg_val<uint32_t>(0);
@@ -173,3 +216,4 @@ void kernel_main() {
     cb_pop_front(scaler, 1);
     cb_pop_front(gamma_w, 2);
 }
+#endif

@@ -58,9 +58,20 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(35, 7);
     }
+#ifdef NEMO_REMOTE_GATE
+    const auto partner = get_arg_val<uint32_t>(9);
+    auto returned = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+    // CB43 on the gate worker follows CB52 exactly. Each page holds
+    // three heads of either gated values or two operands per position.
+    constexpr uint32_t stride = NEMO_REMOTE_GATE * 8192;
+    const auto ring = get_write_ptr(52) + 48 * 2048;
+#endif
     Markers stamps;
     for (uint32_t start = 0; start < rows; start += 8) {
-#ifdef NEMO_BATCH_GATE
+#if NEMO_REMOTE_GATE == 2
+        cb_wait_front(44, 13);
+        cb_wait_front(45, 2);
+#elif defined(NEMO_BATCH_GATE)
         // The scan has already computed the elementwise gate in FP32.
         // Move the eight query rows to consecutive rows for one RMSNorm.
         cb_wait_front(33, 2);
@@ -77,7 +88,42 @@ void kernel_main() {
         if (start < 128) {
             stamps.mark(start / 8);
         }
-#ifdef NEMO_BATCH_GATE
+#ifdef NEMO_REMOTE_GATE
+        const uint32_t page = start / 32;
+        if (page >= 8 && start % 32 == 0) {
+            noc_semaphore_wait_min(returned, page - 7);
+        }
+        const auto dest = ring + (page % 8 * 3 + head % 3) * stride;
+        noc_async_write_one_packet_set_state(get_noc_addr(partner >> 16, partner & 65535, dest), 64);
+        auto gather = [&](uint32_t src, uint32_t dst) {
+            for (uint32_t t = 0; t < 8; ++t) {
+                const auto row = t * 4 + 3;
+                const auto target = start % 32 + t;
+                for (uint32_t j = 0; j < 4; ++j) {
+                    const auto face = (j / 2) * 4096 + (j % 2) * 1024;
+                    const auto from = src + face + (row / 16) * 2048 + (row % 16) * 64;
+                    const auto to = dst + face + (target / 16) * 2048 + (target % 16) * 64;
+                    noc_async_write_one_packet_with_state(from, to);
+                }
+            }
+        };
+#if NEMO_REMOTE_GATE == 2
+        gather(get_read_ptr(45), dest);
+        gather(get_read_ptr(44) + 10 * 4096, dest + 8192);
+        noc_async_write_barrier();
+        cb_pop_front(45, 2);
+        cb_pop_front(44, 13);
+#else
+        gather(get_read_ptr(33), dest);
+        noc_async_write_barrier();
+        cb_pop_front(33, 2);
+#endif
+        if (start % 32 == 24) {
+            auto ready = get_noc_addr(partner >> 16, partner & 65535, get_semaphore(3 + head % 3));
+            noc_semaphore_inc(ready, 1);
+            noc_async_atomic_barrier();
+        }
+#elif defined(NEMO_BATCH_GATE)
         if (start % 32 == 0) {
             cb_reserve_back(43, 2);
         }
@@ -134,7 +180,9 @@ void kernel_main() {
                 stamps.mark(Markers::detail + 2 * NEMO_SCAN_DETAIL + start / 128);
             }
 #endif
+#ifndef NEMO_REMOTE_GATE
             publish_panel(9, 1 + start / 64);
+#endif
         }
 #endif
 #ifdef NEMO_PACK_ROWS
@@ -146,6 +194,9 @@ void kernel_main() {
     }
 #if defined(FUSED_PROJ) && !defined(NEMO_GDP_PANELS)
     signal_next(9);
+#endif
+#ifdef NEMO_REMOTE_GATE
+    noc_semaphore_wait_min(returned, rows / 32);
 #endif
     stamps.write(sa, 88 + head);
 #ifdef NEMO_SCAN_DETAIL

@@ -66,6 +66,9 @@ void kernel_main() {
 #ifdef NEMO_PIPELINE_SCAN
     // Prime the first slot. Each iteration adds the next credit before
     // waiting on its own completion, leaving a third slot for compute.
+#if NEMO_REMOTE_GATE == 2
+    cb_reserve_back(44, 13);
+#endif
     cb_reserve_back(20, 13);
     cb_reserve_back(21, 13);
     const uint32_t first = get_arg_val<uint32_t>(6);
@@ -91,6 +94,9 @@ void kernel_main() {
         stamps.mark(80);
 #endif
         if (issue < chunks) {
+#if NEMO_REMOTE_GATE == 2
+            cb_reserve_back(44, reserve);
+#endif
             cb_reserve_back(20, reserve);
             cb_reserve_back(21, reserve);
         }
@@ -122,6 +128,10 @@ void kernel_main() {
                 stamps.data[4 * panels + panel] = longest;
             }
         }
+#endif
+#if NEMO_REMOTE_GATE == 2
+        // The writer independently packs out the live query rows.
+        cb_push_back(44, 13);
 #endif
         cb_push_back(20, 13);
         cb_push_back(21, 13);

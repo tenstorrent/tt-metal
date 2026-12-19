@@ -3217,3 +3217,21 @@ CPU tests clean. Implementation and CPU checks .02 h.
 1797653968-8c7155bb65 62 parameters audited. Sampled B2 at
 4096/32768/65536 takes 9.8962/10.5526/11.2317 ms (54.031,
 52.798,51.917% DRAM) on the standard B16 allocation.
+
+#### 04:22 UTC. GDP normalization offload
+
+Two spare cores on the 11 × 10 grid can take three recurrent
+heads each. 6 × 3.1 µs per 64 rows at measured normalization
+cost fits in the 47 µs cadence target. Removing two flushes
+from each scanner would save up to 6.2 µs × 64 × 32 = 12.70 ms
+at T4096. Test RMS alone and elementwise gate plus RMS, both
+on top of wave64 and after the earlier changes. Credits prevent
+premature overwrite of the eight-deep ring. A forwarding
+timestamp replaces the old flush in these two modes. Use
+W2 ready to assess gate completion. Host checks covered 96
+descriptors, 1,769,472 transfers under sanitizers and 4.57M
+events. Synthetic compute and dataflow builds passed. Static
+CB at most 532480 on the spare vs 737280 at preparation.
+Estimate .5 h offload, total GDP trial work .53 h so far,
+integration .018 h, isolated board allowance .05 h. 306+7
+CPU tests pass. No release change pending device results.

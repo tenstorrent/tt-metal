@@ -85,6 +85,7 @@ def stage(
     local_gate=None,
     down_workers=None,
     batch_gate=False,
+    remote_gate=0,
     round_sources=False,
     direct=False,
     cache_weights=False,
@@ -124,12 +125,24 @@ def stage(
         # Expose the distributed output owners to the downstream GEMM.
         local_gate.extend(scans)
     preparers = slots[6 : 6 + 6 * groups]
+    if remote_gate:
+        assert remote_gate in (1, 2) and rows == 4096 and groups == 5 and len(workers) == 38
+        assert sync and sync.streaming and not sync.counters and len(down_workers) == 32
+        assert batch_gate and direct and cache_weights and pipeline_scan and not packed_gdp
+        assert local_gate is not None and diagnostic is None and not grouped_state
+        gates = slots[6 + 6 * groups : 8 + 6 * groups]
+        assert len(gates) == 2
+        sync.gate_workers = gates
+        sync.cores.setdefault(2, {}).update({(c.x, c.y): c for c in scans + gates})
+        gg = core_set(gates)
+    else:
+        gates = []
     if sync is not None:
         sync.link("up", workers, "prepare", preparers, 0, panels)
-        sync.link("scan", scans, "down", down_workers or workers, 1, panels)
+        sync.link("scan", gates or scans, "down", down_workers or workers, 1, panels)
     pg = core_set(preparers)
     sg = core_set(scans)
-    combined = core_set(scans + preparers)
+    combined = core_set(scans + preparers + gates)
     if pipeline_scan:
         assert groups >= 3 and sync is not None and panels
     signals = (3, 4, 5, 7) if pipeline_scan else (3, 4)
@@ -137,7 +150,12 @@ def stage(
     cbs = [
         # With both caches the prep workers calculate
         # the remote slot from the scan worker's initial 48-tile CB52.
-        cb(sg if direct and cache_weights else combined, [20, 21], 39 if pipeline_scan else 26),
+        # Mode 2 exposes the gate operands to a concurrent writer.
+        cb(
+            sg if direct and cache_weights else combined,
+            [20, 21, 44] if remote_gate == 2 else [20, 21],
+            39 if pipeline_scan else 26,
+        ),
         cb(pg, [22], 13),
         cb(pg, [23], 3, BF16),
         cb(pg, [24], 4, BF16),
@@ -163,7 +181,7 @@ def stage(
         cb(sg, [24, 25], 16),
         cb(sg, [26], 8),
         cb(sg, [27], 2, BF16),
-        cb(sg, [28], 2),
+        cb(sg, [28, 45], 4) if remote_gate == 2 else cb(sg, [28], 2),
         cb(sg, [29], 1),
         cb(sg, [30], 1, BF16),
         cb(sg, [31], 1),
@@ -216,9 +234,24 @@ def stage(
                 range(len(available)), key=lambda i: abs(available[i].x - worker.x) + abs(available[i].y - worker.y)
             )
             sync.weight_cache.append(available.pop(pick))
+    if remote_gate:
+        # Each spare core consumes three heads in page-major order.
+        # Slot 43 starts immediately after the shared 48-tile CB52.
+        cbs.extend(
+            [
+                cb(gg, [43], 8 * 3 * 2 * remote_gate),
+                cb(gg, [27], 6, BF16),
+                cb(gg, [29], 1),
+                cb(gg, [30], 1, BF16),
+                cb(gg, [31], 1),
+                cb(gg, [32], 4, BF16),
+                cb(gg, [33], 2),
+            ]
+        )
     if batch_gate:
         assert diagnostic is None and local_gate is not None and panels
-        cbs.append(cb(sg, [43], 2))
+        if not remote_gate:
+            cbs.append(cb(sg, [43], 2))
     if metadata is not None:
         assert tuple(metadata.shape) == (1, 32) and metadata.dtype == ttnn.int32
         if profile is not None:
@@ -249,13 +282,19 @@ def stage(
             values = [*(t.buffer_address() for t in tensors), *extra(i % 6, i // 6)]
             if sync is not None and name in ("prepare_read", "scan_write"):
                 tag = "prepare" if is_prep else "scan"
-                values.extend(sync(c, tag))
+                if remote_gate and not is_prep:
+                    x, y = xy(gates[i // 3])
+                    values.append((x << 16) | y)
+                else:
+                    values.extend(sync(c, tag))
                 if direct and is_prep:
                     # The preceding chunk ended at a different worker.
                     x, y = xy(preparers[i - 6])
                     values.append((x << 16) | y)
             rt[c.x][c.y] = values
         flags = [("FUSED_PROJ", "1")] if sync is not None else []
+        if remote_gate and not is_prep:
+            flags.append(("NEMO_REMOTE_GATE", str(remote_gate)))
         if metadata is not None and name in ("prepare_read", "scan_read", "scan_write"):
             flags.append(("DYNAMIC_PROMPT", "1"))
         if packed_gdp and name in ("prepare_read", "scan_read", "scan_write", "scan"):
@@ -356,4 +395,44 @@ def stage(
             lambda h, g: [h, rows, diagnostic.buffer_address() if diagnostic is not None else 0, lane, start],
         ),
     ]
+    if remote_gate:
+        flags = [("NEMO_REMOTE_GATE", str(remote_gate)), ("NEMO_GATE_WORKER", "1")]
+        if column_norm:
+            flags.append(("NEMO_COLUMN_NORM", "1"))
+        read, write = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for i, c in enumerate(gates):
+            read[c.x][c.y] = [packed.buffer_address(), 3 * i, rows // 32]
+            owners = []
+            for peer in scans[3 * i : 3 * (i + 1)]:
+                x, y = xy(peer)
+                owners.append((x << 16) | y)
+            write[c.x][c.y] = [*owners, *sync(c, "scan")]
+        kernels.extend(
+            [
+                ttnn.KernelDescriptor(
+                    kernel_source=str(HERE / "prefill/gate_read.cpp"),
+                    core_ranges=gg,
+                    compile_time_args=ttnn.TensorAccessorArgs(packed).get_compile_time_args(),
+                    runtime_args=read,
+                    defines=flags,
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(HERE / "prefill/scan.cpp"),
+                    core_ranges=gg,
+                    compile_time_args=[],
+                    runtime_args=read,
+                    defines=flags,
+                    config=compute_config([]),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(HERE / "prefill/gate_write.cpp"),
+                    core_ranges=gg,
+                    compile_time_args=[],
+                    runtime_args=write,
+                    defines=flags + [("NEMO_GDP_PANELS", "1")],
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+            ]
+        )
     return kernels, cbs, sems

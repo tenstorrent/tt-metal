@@ -939,6 +939,9 @@ class ProjectionPair:
             if direct:
                 assert self.mode & 16777216 and self.mode & 262144 and helper_outputs
                 assert not self.decode.bfp8 or self.decode.shadow_v
+            remote_gate = (
+                (self.mode >> 73) & 3 if rows == 4096 and self.decode.shadow_v and self.mode & (3 << 64) else 0
+            )
             body = prefill_op.stage(
                 self.mesh,
                 *state,
@@ -951,6 +954,7 @@ class ProjectionPair:
                 sync=sync,
                 workers=up_workers,
                 down_workers=helper_outputs,
+                remote_gate=remote_gate,
                 batch_gate=local_gate is not None and panels and bool(self.mode & 16384),
                 round_sources=bool(self.mode & 67108864),
                 direct=direct or bool(short_depth),
@@ -979,6 +983,11 @@ class ProjectionPair:
             if local_gate:
                 edge.blocks = bool(self.mode & 512) and edge.panels
                 edge.local_x = edge.local_x.merge(core_set(local_gate))
+                if remote_gate:
+                    # Put CB52 first on all gate workers so each scanner
+                    # can address their input ring immediately after it.
+                    assert edge.depth == 16
+                    edge.local_x = edge.local_x.merge(core_set(sync.gate_workers))
             parts = [
                 (*body, [*state, self.mask]),
                 self.fragment(
