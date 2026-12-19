@@ -741,6 +741,12 @@ def test_mhc_coef(mesh_device):
         # the finish op and mhc_fincoef both consume the partials: one deferred pass each
         pending = [mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)[1] for _ in range(2)]
         _bitwise(mhc_fincoef(pending[0], consts), mhc_coef(*pending[1].finish(), consts))
+        # with the Sinkhorn in the coefficient op vs mhc_mix_sk's
+        pending = [mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)[1] for _ in range(2)]
+        h_, hp_, hr_ = mhc_fincoef(pending[0], consts)
+        h_res_ref = mhc_mix_sk(xs, hp_, n, hr_, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
+                               tm.SINKHORN_CORES)[1]  # fmt: skip
+        _bitwise(mhc_fincoef(pending[1], consts, sk=sk), (h_, hp_, h_res_ref))
 
 
 @GALAXY
@@ -841,6 +847,10 @@ def test_mhc_mix_norm(mesh_device):
                                        tm.MIX_NORM_SK_CORES, norm._weight_bcast(), mm, inv_dim=1.0 / c,
                                        norm_eps=norm.eps)  # fmt: skip
             _bitwise((got, h_res2), (ref, h_res))
+            got3, none = mhc_mix_norm(xs, hpre, n, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, 0,
+                                      norm._weight_bcast(), mm, inv_dim=1.0 / c, norm_eps=norm.eps)  # fmt: skip
+            assert none is None
+            _bitwise(got3, ref)
 
 
 @GALAXY
@@ -875,14 +885,21 @@ def test_mhc_speed(mesh_device):
         ttnn.deallocate(pend.part)
         return [out]
 
+    def post_sk():
+        out, pend = mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)
+        return [out, *mhc_fincoef(pend, consts, sk=sk)]
+
     cases = {
         "post_stats": post_only,
         "post_stats+fincoef": post,
+        "post_stats+fincoef_sk": post_sk,
+        "mix_norm no sk": lambda: mhc_mix_norm(xs, hps, n, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps,
+                                               n * n, 0, norm._weight_bcast(), inv_dim=1.0 / c, norm_eps=norm.eps),
         "mix_sk": lambda: mhc_mix_sk(xs, hps, n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
                                      tm.SINKHORN_CORES),
         "norm_exact": lambda: [norm.exact(mix, dtype=ttnn.bfloat16)],
     }
-    for skc in (6, 10, 16, 22, 29):
+    for skc in (16, 29):
         cases[f"mix_norm sk={skc}"] = lambda skc=skc: mhc_mix_norm(
             xs, hps, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, skc, norm._weight_bcast(),
             inv_dim=1.0 / c, norm_eps=norm.eps)

@@ -368,7 +368,7 @@ def _mn_build(device, T, C, n, io, mlist, nm, split, inv_dim: float, eps: float)
     return hit
 
 
-def mhc_mix_norm(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, h: ttnn.Tensor, col_sum: ttnn.Tensor,
+def mhc_mix_norm(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, h: ttnn.Tensor | None, col_sum: ttnn.Tensor,
                  row_sum: ttnn.Tensor, iters: int, eps: float, nn: int, sk_cores: int, wb: ttnn.Tensor,
                  masks: list[ttnn.Tensor] | None = None, *, inv_dim: float,
                  norm_eps: float) -> tuple[ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
@@ -376,36 +376,43 @@ def mhc_mix_norm(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, h: ttnn.Tensor, col_
     (norm_apply(m, row_sumsq(m), wb, masks, bf16, inv_dim, norm_eps) for m the pre mix, bit-identical, and h_res bf16
     [.., T, nn]). wb: MultiModalityRMSNorm._weight_bcast() ([1, 1, 32 * M, C] fp32), masks: M fp32 [1, 1, Rm, 1] row
     masks (M > 1) or None. The mix and norm take one row tile per core (all C columns: the row's sum of squares stays
-    on the core), the Sinkhorn the last `sk_cores` cores."""
+    on the core), the Sinkhorn the last `sk_cores` cores. h None: no Sinkhorn (h_res None), the mix and norm on every
+    core."""
     _check("x", x)
     _check("comb", comb)
     nm = len(masks) if masks is not None else 0
-    for name, t in (("h", h), ("col_sum", col_sum), ("row_sum", row_sum), ("wb", wb)) + tuple(
+    has_sk = h is not None
+    for name, t in ((("h", h), ("col_sum", col_sum), ("row_sum", row_sum)) if has_sk else ()) + (("wb", wb),) + tuple(
             (f"mask{i}", m) for i, m in enumerate(masks or ())):  # fmt: skip
         assert t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded(), name
     T, Cn = x.padded_shape[-2], x.padded_shape[-1]
     C = Cn // n
     assert n == 4 and nn == 16 and T % TILE == 0 and C % TILE == 0 and Cn == n * C, (x.padded_shape, n, nn)
     assert comb.padded_shape[-2] == T and comb.padded_shape[-1] == TILE and comb.shape[-1] >= n, comb.shape
-    assert h.padded_shape[-1] == TILE and h.padded_shape[-2] == T, h.padded_shape
+    assert not has_sk or (h.padded_shape[-1] == TILE and h.padded_shape[-2] == T), h.padded_shape
     assert list(wb.padded_shape)[-2:] == [TILE * max(nm, 1), C] and nm in (0, 2, 3), (wb.padded_shape, nm)
     mlist = (list(masks) * 3)[:3] if nm else []
     assert all(m.padded_shape[-2] == mlist[0].padded_shape[-2] for m in mlist)
     assert not nm or (T // TILE) % (mlist[0].padded_shape[-2] // TILE) == 0, (T, mlist[0].padded_shape)
     device = x.device()
     grid = device.compute_with_storage_grid_size()
-    n_mix = grid.x * grid.y - sk_cores
-    assert 0 < n_mix and sk_cores > 0, (sk_cores, grid)
+    n_mix = grid.x * grid.y - (sk_cores if has_sk else 0)
+    assert 0 < n_mix and (sk_cores > 0 or not has_sk), (sk_cores, grid)
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, x.shape[-2], C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
                                          x.memory_config())  # fmt: skip
-    sk_out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(h.shape)[:-1] + [nn]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
-                                            device, h.memory_config())  # fmt: skip
     mk, mcbs, mhash = _mn_build(device, T, C, n, [x, comb, wb, out], mlist, nm, (n_mix, 0), inv_dim, norm_eps)
-    sio = [h, h, col_sum, row_sum, sk_out]
-    sk, scbs, shash = _sk_build(device, T, sio, iters, eps, split=(sk_cores, n_mix), row_max=True)
     mk[0].common_runtime_args = [x.buffer_address(), comb.buffer_address()]
     mk[1].common_runtime_args = [out.buffer_address(), wb.buffer_address()] + [
         t.buffer_address() for t in (mlist if nm else [wb] * 3)]  # fmt: skip
+    if not has_sk:
+        program = ttnn.ProgramDescriptor(kernels=list(mk), semaphores=[], cbs=list(mcbs))
+        program.custom_program_hash = mhash
+        ttnn.generic_op([x, comb, wb, *mlist[:nm], out], program)
+        return out, None
+    sk_out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(h.shape)[:-1] + [nn]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                            device, h.memory_config())  # fmt: skip
+    sio = [h, h, col_sum, row_sum, sk_out]
+    sk, scbs, shash = _sk_build(device, T, sio, iters, eps, split=(sk_cores, n_mix), row_max=True)
     sk[0].common_runtime_args = [h.buffer_address(), col_sum.buffer_address(), row_sum.buffer_address(),
                                  h.buffer_address()]  # fmt: skip
     sk[1].common_runtime_args = [sk_out.buffer_address()]

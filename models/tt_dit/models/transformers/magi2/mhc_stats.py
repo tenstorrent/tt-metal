@@ -24,7 +24,7 @@ import zlib
 
 import ttnn
 
-from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines
+from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines, f32_bits
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
 CB_S, CB_PHI, CB_OUT = 0, 1, 16
@@ -244,6 +244,7 @@ class PendingStats:
 
 CB_CIN, CB_CC, CB_CRS, CB_CH, CB_CHP, CB_CHR = 0, 1, 2, 16, 17, 18
 CB_FP, CB_FIN = 3, 4  # mhc_fincoef: the partials, the finished ss / p
+SKF_IN_MM, SKF_IN_CP, SKF_K, SKF_A_MM, SKF_A_CP, SKF_OUT = 5, 6, 7, 8, 9, 19  # mhc_fincoef(sk=...): the Sinkhorn
 COEF_CONSTS = 7
 
 
@@ -276,32 +277,45 @@ def _coef_outputs(p: ttnn.Tensor, width: int):
     return h, hp, hr
 
 
-def _coef_writer(cores, outs, wd):
-    h, hp, hr = outs
+def _coef_writer(cores, outs, wd, extra_ct=()):
     writer_ct = [CB_CH, CB_CHP, CB_CHR]
     for t in outs:
         writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+    writer_ct += list(extra_ct)
     return ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_coef.cpp"), core_ranges=cores,
                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
                                  common_runtime_args=[0, 0, 0], config=ttnn.WriterConfigDescriptor(), defines=wd)  # fmt: skip
 
 
-def mhc_fincoef(pend: PendingStats, consts: ttnn.Tensor):
+def mhc_fincoef(pend: PendingStats, consts: ttnn.Tensor, sk=None):
     """mhc_coef(*pend.finish(), consts) as ONE op: the finish op's partial sums / lane fold and the coefficient pass
-    per row tile in one kernel, ss / p through L1 (bit-identical). One projection tile only."""
+    per row tile in one kernel, ss / p through L1 (bit-identical). One projection tile only.
+    sk (an ops_magi2.MHCSinkhorn): the third output is the row tile's Sinkhorn normalisation of the logits instead,
+    h_res bf16 [1, 1, R, 16] (mhc_mix.mhc_mix_sk's Sinkhorn with the row maxima made in the kernel, bit-identical),
+    made on the same core (the logits are not written)."""
     part, p = pend.part, pend.p
     assert pend.wt == 1, pend.wt
     nc = COEF_CONSTS
     assert consts.padded_shape[-1] == nc * TILE, consts.padded_shape
     device = p.device()
     outs = _coef_outputs(p, p.shape[-1])
+    if sk is not None:
+        assert sk.n * sk.n == 16, sk.n
+        ttnn.deallocate(outs[2])
+        outs = outs[:2] + (ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, p.shape[-2], 16]), ttnn.bfloat16,
+                                                          ttnn.TILE_LAYOUT, device, p.memory_config()),)  # fmt: skip
+        ks = (sk.col_sum, sk.row_sum)
+    else:
+        ks = ()
     rt, nq = pend.rt, pend.nq
-    key = ("fincoef", id(device), rt, nq) + tuple(t.memory_config().buffer_type for t in (part, consts) + outs)
+    key = ("fincoef", id(device), rt, nq) + tuple(t.memory_config().buffer_type for t in (part, consts) + outs + ks)
+    if sk is not None:
+        key += ("sk", sk.num_iters, f32_bits(sk.eps))
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         _, cores = _plan(rt, grid)
-        wd = _work_defines(rt, grid)
+        wd = _work_defines(rt, grid) + ([("MHC_SK", "1")] if ks else [])
         f32 = lambda index, tiles: _cb(index, tiles, ttnn.float32, F32_TILE, cores)  # noqa: E731
         cbs = [f32(CB_FP, 4), f32(CB_CC, nc), f32(CB_FIN, 2), f32(CB_CRS, 2), f32(CB_CH, 2),
                _cb(CB_CHP, 2, ttnn.bfloat16, BF16_TILE, cores), f32(CB_CHR, 2)]  # fmt: skip
@@ -311,15 +325,24 @@ def mhc_fincoef(pend: PendingStats, consts: ttnn.Tensor):
         cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         cfg.dst_full_sync_en = True
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for idx in (CB_FP, CB_CC, CB_FIN, CB_CRS):
+        for idx in (CB_FP, CB_CC, CB_FIN, CB_CRS) + ((SKF_IN_MM, SKF_IN_CP, SKF_A_CP) if ks else ()):
             modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = modes
         compute_ct = [CB_FP, CB_CC, CB_FIN, CB_CRS, CB_CH, CB_CHP, nq, nc, CB_CHR]
+        if ks:
+            cbs += [f32(SKF_IN_MM, 2), f32(SKF_IN_CP, 2), f32(SKF_K, 2), f32(SKF_A_MM, 2), f32(SKF_A_CP, 2),
+                    _cb(SKF_OUT, 4, ttnn.bfloat16, BF16_TILE, cores)]  # fmt: skip
+            reader_ct += [SKF_K] + ttnn.TensorAccessorArgs(ks[0]).get_compile_time_args()
+            reader_ct += ttnn.TensorAccessorArgs(ks[1]).get_compile_time_args()
+            compute_ct += [SKF_IN_MM, SKF_IN_CP, SKF_K, SKF_A_MM, SKF_A_CP, SKF_OUT, 2 * sk.num_iters,
+                           f32_bits(sk.eps)]  # fmt: skip
+        writer = _coef_writer(cores, outs, wd, (SKF_IN_MM, SKF_IN_CP, SKF_OUT) if ks else ())
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_mhc_fincoef.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
-            _coef_writer(cores, outs, wd),
+                                  common_runtime_args=[0] * (4 if ks else 2), config=ttnn.ReaderConfigDescriptor(),
+                                  defines=wd),
+            writer,
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_mhc_fincoef.cpp"), core_ranges=cores,
                                   compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=cfg,
                                   defines=wd),
@@ -327,11 +350,11 @@ def mhc_fincoef(pend: PendingStats, consts: ttnn.Tensor):
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686345 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    kernels[0].common_runtime_args = [part.buffer_address(), consts.buffer_address()]
+    kernels[0].common_runtime_args = [part.buffer_address(), consts.buffer_address()] + [t.buffer_address() for t in ks]
     kernels[1].common_runtime_args = [t.buffer_address() for t in outs]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
-    ttnn.generic_op([part, consts, *outs], program)
+    ttnn.generic_op([part, consts, *ks, *outs], program)
     ttnn.deallocate(part)
     return outs
 

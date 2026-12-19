@@ -344,32 +344,38 @@ class PreviewLayer(Module):
         return folded
 
     def _coefs(self, s: ttnn.Tensor, phi: Parameter, where: str, masks) -> tuple[ttnn.Tensor, ...]:
-        """(h [R, 24] fp32, h_pre | h_post [R, 24] bf16, Sinkhorn logits [R, 32] fp32) of the streams s."""
+        """(h [R, 24] fp32, h_pre | h_post [R, 24] bf16, Sinkhorn logits [R, 32] fp32, None) of the streams s; with
+        fuse_pre_norm on the deferred path (one-modality mHC norm) (h, h_pre | h_post, None, h_res bf16 [R, 16]): the
+        Sinkhorn inside the coefficient op."""
         consts = self.coef_consts[where]
         hit, self._stats = self._stats, None
         if hit is not None and hit[0] is s and hit[1] is phi:
             stats = hit[2]
             if isinstance(stats, PendingStats):
-                return mhc_fincoef(stats, consts)
+                if self.fuse_pre_norm:
+                    h, hp, h_res = mhc_fincoef(stats, consts, sk=self.sinkhorn[where])
+                    return h, hp, None, h_res
+                return *mhc_fincoef(stats, consts), None
             ss, p = stats
         else:
             ss, p = mhc_stats(s, self._phi_folded(phi))
         nm = self.mhc_norm.num_modality
         if nm == 1:
-            return mhc_coef(ss, p, consts)
-        return mhc_coef(ss, p, consts, masks=list(masks)[:nm], width=phi.data.shape[-1])
+            return *mhc_coef(ss, p, consts), None
+        return *mhc_coef(ss, p, consts, masks=list(masks)[:nm], width=phi.data.shape[-1]), None
 
     def _pre(self, s: ttnn.Tensor, coefs, where: str, nrm: MultiModalityRMSNorm, masks) -> tuple[ttnn.Tensor, ...]:
         """(the sublayer input nrm(sum_n h_pre_n * s_n) bf16, h_res bf16 [R, 16]); with fuse_pre_norm the mix and the
-        norm (its exact arithmetic) in one op."""
-        _, hp, hr = coefs
+        norm (its exact arithmetic) in one op, with the Sinkhorn beside them unless _coefs made h_res."""
+        _, hp, hr, h_res = coefs
         sk = self.sinkhorn[where]
         n = MHC_STREAMS
         nm = nrm.num_modality
         if self.fuse_pre_norm:
-            return mhc_mix_norm(s, hp, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, MIX_NORM_SK_CORES,
-                                nrm._weight_bcast(), list(masks)[:nm] if nm > 1 else None, inv_dim=1.0 / nrm.dim,
-                                norm_eps=nrm.eps)  # fmt: skip
+            x, h_res2 = mhc_mix_norm(s, hp, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n,
+                                     MIX_NORM_SK_CORES, nrm._weight_bcast(), list(masks)[:nm] if nm > 1 else None,
+                                     inv_dim=1.0 / nrm.dim, norm_eps=nrm.eps)  # fmt: skip
+            return x, h_res if h_res is not None else h_res2
         x, h_res = mhc_mix_sk(s, hp, n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, SINKHORN_CORES)
         return nrm.fused(x, masks if nm > 1 else None, dtype=ttnn.bfloat16), h_res
 
