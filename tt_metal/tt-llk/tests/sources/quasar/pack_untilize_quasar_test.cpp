@@ -21,6 +21,10 @@
 // A row wider than one Dest section is untilized in FULL_CT_DIM / BLOCK_CT_DIM column blocks, one Dest section each,
 // as the pack_untilize compute API does.
 static_assert(FULL_CT_DIM % BLOCK_CT_DIM == 0, "FULL_CT_DIM must be divisible by BLOCK_CT_DIM");
+// The LLK only checks the largest section (full 16-bit Dest), so bound the block by this sync mode and Dest width.
+static_assert(
+    BLOCK_CT_DIM <= ckernel::trisc::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, ckernel::trisc::DstTileShape::Tile32x32>(),
+    "Block must fit in one Dest section");
 constexpr std::uint32_t NUM_COL_BLOCKS = FULL_CT_DIM / BLOCK_CT_DIM;
 
 #ifdef LLK_TRISC_UNPACK
