@@ -337,7 +337,7 @@ def test_pf_step_prof(mesh_device):
                 prof=PROF,
                 rec=REC,
                 req_walls={k: v[1] for k, v in reqs.items()},
-                boot_keys=sorted({k_ for t_, k_, c_ in BOOK.keys if t_ == "boot" and c_}),
+                boot_keys=sorted({k_ for t_, k_, c_ in BOOK.keys if t_ == "boot"}),
                 env={
                     k: v
                     for k, v in os.environ.items()
