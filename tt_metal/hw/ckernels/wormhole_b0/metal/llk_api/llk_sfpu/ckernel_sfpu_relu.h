@@ -13,6 +13,7 @@
 #include "sfpi.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 #include "sfpu/ckernel_sfpu_load_config.h"
+#include "ckernel_sfpu_unary_max_min.h"
 
 using namespace sfpi;
 
@@ -62,10 +63,11 @@ sfpi_inline sfpi::vFloat _relu_max_body_(sfpi::vFloat val, sfpi::vFloat threshol
 // in a general LReg costs an SFPMOV copy per row, while a write to a constant register is dropped.
 // One SFPCONFIG (+2 SFPLOADI) per call buys one instruction per row: 5 instead of 6, 11 before.
 //
-// Prgm1 is call-scoped here. relu_max_init programs nothing, and every production caller runs its
-// init next to its call (ttnn unary chains emit `<op>_init(); <op>(idst);` per op per tile), so no
-// kernel relies on Prgm1 surviving across a relu_max call. A fused kernel that programs Prgm1 in
-// its own init and calls relu_max_tile before its own compute would have to re-init.
+// Prgm1 is call-scoped here. relu_max_init and relu_clamp_int_init program no constant register,
+// and every production caller runs its init next to its call (ttnn unary chains emit
+// `<op>_init(); <op>(idst);` per op per tile), so no kernel relies on Prgm1
+// surviving across a relu_max call. A fused kernel that programs Prgm1 in its own init and calls
+// relu_max_tile before its own compute would have to re-init.
 //
 // sfpi 7.83.0 compiles exactly this shape -- max(min(v, Prgm), literal) -- to SFPSWAP against
 // LREG13 and LREG9; the bare min/max/clamp(v, vFloat(vConstFloatPrgmN)) forms hit an internal
@@ -207,6 +209,61 @@ inline void _relu_min_(T threshold) {
     _relu_min_impl_<APPROXIMATION_MODE, ITERATIONS, SFPLOAD_INSTR_MOD>(ITERATIONS);
 }
 
+// One Dest row clamped against the threshold parked in LREG12 (vConstIntPrgm0), shared by the
+// full-range integer clamps below: load, SFPSWAP against the constant register, store. SFPSWAP
+// writes both operands, but a write to a constant register is dropped, so parking the threshold
+// there removes the per-row SFPMOV copy the compiler otherwise emits; the store advances the
+// dest counter through ADDR_MOD_2 (physical slot 6, dest += 2 from hw_configure), so
+// the row needs no separate increment. With INVERT the row is complemented
+// before and after the swap (unsigned order mapped onto SFPSWAP's sign-magnitude order).
+//
+// Raw rather than sfpi: sfpi 7.90.0 lowers every max() to SFPSWAP's "VD gets min" mode with the
+// larger operand returned in VC, which needs the constant as VD -- illegal for LREG12 (an
+// lra-constraints internal error for `max(x, vSMag(vConstIntPrgm0))`, an SFPMOV copy per row for
+// `max(vSMag(vConstIntPrgm0), x)`). The min direction compiles to exactly this stream; one raw
+// helper keeps both directions the same shape.
+//
+// CLAMP_AT_ZERO adds max(., 0) against the constant zero in LREG9 after the threshold swap
+// (relu_max).
+template <InstrModLoadStore LOAD_STORE_MOD, bool WANT_MAX, bool INVERT, bool CLAMP_AT_ZERO>
+sfpi_inline void _clamp_row_against_lreg12_() {
+    TTI_SFPLOAD(p_sfpu::LREG0, LOAD_STORE_MOD, ADDR_MOD_3, 0);
+    if constexpr (INVERT) {
+        TTI_SFPNOT(0, p_sfpu::LREG0, p_sfpu::LREG0, 0);
+    }
+    // mod1 = 9: VD = max, VC = min; mod1 = 1: VD = min, VC = max. VC = LREG12 is never written.
+    TTI_SFPSWAP(0, p_sfpu::LREG12, p_sfpu::LREG0, WANT_MAX ? 9 : sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    if constexpr (CLAMP_AT_ZERO) {
+        TTI_SFPSWAP(0, sfpi::CREG_IDX_0, p_sfpu::LREG0, 9);
+    }
+    if constexpr (INVERT) {
+        TTI_SFPNOT(0, p_sfpu::LREG0, p_sfpu::LREG0, 0);
+    }
+    TTI_SFPSTORE(p_sfpu::LREG0, LOAD_STORE_MOD, ADDR_MOD_2, 0);
+}
+
+// ITERATIONS rows of _clamp_row_against_lreg12_, leaving Dest advanced by ITERATIONS sfpi rows.
+template <InstrModLoadStore LOAD_STORE_MOD, bool WANT_MAX, bool INVERT, bool CLAMP_AT_ZERO, int ITERATIONS>
+sfpi_inline void _clamp_rows_against_lreg12_() {
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        _clamp_row_against_lreg12_<LOAD_STORE_MOD, WANT_MAX, INVERT, CLAMP_AT_ZERO>();
+    }
+}
+
+// calculate_unary_max_min_int32 (SFPLOADMACRO: 2 cycles per row, 4 with the complement) for the
+// clamps that are exactly unary_max/min_[u]int32. relu_clamp_int_init programs its macros
+// through unary_max_min_int32_init<true, false>; only the min/max mode of instruction template 0
+// depends on <IS_MAX, IS_UNSIGNED>, so each call writes that template itself and the shared init
+// serves int32 and uint32, relu_min and relu_max.
+template <bool APPROXIMATION_MODE, bool IS_MAX, bool IS_UNSIGNED, int ITERATIONS>
+sfpi_inline void _relu_clamp_loadmacro_(const uint threshold) {
+#ifndef DISABLE_SFPLOADMACRO
+    TTI_SFPSWAP(0, p_sfpu::LREG12, 12, IS_MAX ^ IS_UNSIGNED ? 9 : sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+#endif
+    calculate_unary_max_min_int32<IS_MAX, IS_UNSIGNED, APPROXIMATION_MODE, ITERATIONS>(threshold);
+}
+
 // Full-range unsigned clamp against a threshold, shared by relu_min and relu_max/relu6.
 // IS_LOWER_BOUND selects the path:
 //   IS_LOWER_BOUND == true -> relu_min: result = max(x, threshold)
@@ -217,6 +274,8 @@ inline void _relu_min_(T threshold) {
 // When threshold MSB = 0, invert operands (~x, ~t) so that unsigned order maps to sign magnitude
 // order, run min/max, then invert the result back.
 // When threshold MSB = 1, raw bits already sort correctly under sign-magnitude with min/max roles swapped.
+// This is unary_max_uint32 / unary_min_uint32, so U32 runs that SFPLOADMACRO kernel; see
+// _relu_clamp_loadmacro_.
 template <bool APPROXIMATION_MODE, bool IS_LOWER_BOUND, DataFormat FORMAT, int ITERATIONS = 8>
 inline void relu_clamp_uint(uint threshold) {
     static_assert(
@@ -224,31 +283,7 @@ inline void relu_clamp_uint(uint threshold) {
         "relu_clamp_uint requires DataFormat::UInt32 or UInt16 (uint8 dispatches through UInt32)");
     constexpr sfpi::DataLayout LAYOUT = (FORMAT == DataFormat::UInt16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::U32;
     if constexpr (LAYOUT == sfpi::DataLayout::U32) {
-        // relu_min needs max(x, t) and relu_max/relu6 needs min(x, t)
-        constexpr bool WANT_MAX = IS_LOWER_BOUND;
-        const vUInt t = static_cast<unsigned>(threshold);
-        if (static_cast<int>(threshold) >= 0) {
-            // threshold MSB = 0: invert operands
-            const vSMag nt = sfpi::as<vSMag>(~t);
-#pragma GCC unroll 8
-            for (int d = 0; d < ITERATIONS; d++) {
-                vUInt raw = dst_reg[0].mode<LAYOUT>();
-                vSMag x = sfpi::as<vSMag>(~raw);
-                vUInt r = sfpi::as<vUInt>(WANT_MAX ? sfpi::max(x, nt) : sfpi::min(x, nt));
-                dst_reg[0].mode<LAYOUT>() = ~r;  // invert the result back
-                dst_reg++;
-            }
-        } else {
-            // threshold MSB = 1: SM min/max applies directly
-            const vSMag ts = sfpi::as<vSMag>(t);
-#pragma GCC unroll 8
-            for (int d = 0; d < ITERATIONS; d++) {
-                vUInt raw = dst_reg[0].mode<LAYOUT>();
-                vSMag x = sfpi::as<vSMag>(raw);
-                dst_reg[0].mode<LAYOUT>() = sfpi::as<vUInt>(WANT_MAX ? sfpi::min(x, ts) : sfpi::max(x, ts));
-                dst_reg++;
-            }
-        }
+        _relu_clamp_loadmacro_<APPROXIMATION_MODE, IS_LOWER_BOUND, true /* IS_UNSIGNED */, ITERATIONS>(threshold);
     } else {
         // U16: operands are < 2^16, so the direct vUInt compare cannot overflow.
         const vUInt t = static_cast<unsigned>(threshold);
@@ -273,54 +308,35 @@ inline void relu_clamp_uint(uint threshold) {
 //   IS_LOWER_BOUND == true  -> relu_min:       result = max(x, threshold)
 //   IS_LOWER_BOUND == false -> relu_max/relu6: result = max(0, min(x, threshold))  (relu built in)
 //
-// Load/store as signed 2's complement (DataLayout::I32). Since the sign-magnitude SFPSWAP path cannot
-// represent -2^31 (0x80000000 is -0), we use the plain int32 compare.
+// relu_min is unary_max_int32 and runs that SFPLOADMACRO kernel for either sign of threshold; see
+// _relu_clamp_loadmacro_. The rest of this comment covers relu_max.
+//
+// The Dest word is a two's-complement int32. For threshold >= 0 (every production relu_max/relu6
+// call) the row goes through SFPSWAP: the INT32_2S_COMP
+// load (mod 12) maps the two's-complement word onto its sign-magnitude image, which SFPSWAP
+// orders numerically, and the mod-12 store maps the result back. The one non-bijective point is
+// INT_MIN, which the load turns into 0 (31-bit magnitude, sign dropped): harmless here, since
+// max(0, t) = t = max(INT_MIN, t) and max(0, min(0, t)) = 0 = max(0, min(INT_MIN, t)) for every
+// t >= 0, and a threshold >= 0 is its own sign-magnitude image. Rows are 4 instructions;
+// test_relu_clamp_int.py checks every path exactly.
 template <bool APPROXIMATION_MODE, bool IS_LOWER_BOUND, int ITERATIONS = 8>
 inline void relu_clamp_int(uint threshold) {
-    const vInt t = static_cast<int>(threshold);
     const bool is_pos_threshold = static_cast<int>(threshold) >= 0;
     if constexpr (IS_LOWER_BOUND) {
-        // relu_min: max(x, threshold)
-        if (is_pos_threshold) {
-#pragma GCC unroll 8
-            for (int d = 0; d < ITERATIONS; d++) {
-                vInt x = dst_reg[0].mode<sfpi::DataLayout::I32>();
-                // v_if(x < 0) is NOT redundant: the SFPU signed compare subtracts and tests the sign,
-                // which overflows when x and t are >= 2^31 apart and wrongly gives x>=t. Lifting negatives
-                // up to t first leaves only non-negative lanes for the x < t compare, which then cannot overflow.
-                v_if(x < 0) { x = t; }
-                v_endif;
-                v_if(x < t) { x = t; }
-                v_endif;
-                dst_reg[0].mode<sfpi::DataLayout::I32>() = x;
-                dst_reg++;
-            }
-        } else {
-#pragma GCC unroll 8
-            for (int d = 0; d < ITERATIONS; d++) {
-                vInt x = dst_reg[0].mode<sfpi::DataLayout::I32>();
-                v_if(x < 0) {
-                    v_if(x < t) { x = t; }
-                    v_endif;
-                }
-                v_endif;  // x >= 0 > t, so max is x (keep)
-                dst_reg[0].mode<sfpi::DataLayout::I32>() = x;
-                dst_reg++;
-            }
-        }
+        _relu_clamp_loadmacro_<APPROXIMATION_MODE, true /* IS_MAX */, false /* IS_UNSIGNED */, ITERATIONS>(threshold);
     } else {
         // relu_max/relu6: max(0, min(x, threshold))
         if (is_pos_threshold) {
-#pragma GCC unroll 8
-            for (int d = 0; d < ITERATIONS; d++) {
-                vInt x = dst_reg[0].mode<sfpi::DataLayout::I32>();
-                v_if(x < 0) { x = 0; }
-                v_endif;
-                v_if(x > t) { x = t; }
-                v_endif;
-                dst_reg[0].mode<sfpi::DataLayout::I32>() = x;
-                dst_reg++;
-            }
+            sfpi::l_reg[sfpi::LRegs::LReg0].in_use();
+            sfpi::vConstIntPrgm0 = static_cast<int>(threshold);
+            // LREG0 = min(x, threshold), then LREG0 = max(LREG0, 0) against the constant zero
+            // in LREG9 (mod1 = 9: VD = max; the constant VC is never written).
+            _clamp_rows_against_lreg12_<
+                InstrModLoadStore::INT32_2S_COMP,
+                false /* WANT_MAX */,
+                false,
+                true /* CLAMP_AT_ZERO */,
+                ITERATIONS>();
         } else {
             // threshold < 0: max(0, min(x, threshold)) == 0 for every lane
             const vInt zero = 0;
@@ -332,6 +348,12 @@ inline void relu_clamp_int(uint threshold) {
         }
     }
 }
+
+// Init for relu_clamp_int / relu_clamp_uint. They store through ADDR_MOD_2, which the unary SFPU
+// addr-mod base maps to physical slot 6 (dest += 2, the hw_configure invariant). The init programs only
+// the SFPLOADMACRO state _relu_clamp_loadmacro_ runs on.
+inline void relu_clamp_int_init() { unary_max_min_int32_init<true /* IS_MAX */, false /* IS_UNSIGNED */>(); }
+
 inline void relu_min_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 template <bool APPROXIMATION_MODE>
