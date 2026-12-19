@@ -43,8 +43,15 @@ def _open_qb2_mock(tmp_path, snapshot):
     cache = tmp_path / "cache"
     cache.mkdir()
     env = dict(os.environ, TT_METAL_MOCK_CLUSTER_DESC_PATH=str(descriptor), TT_METAL_CACHE=str(cache))
-    # The board run's device filter would hide chips of the 4-chip mock.
-    env.pop("TT_VISIBLE_DEVICES", None)
+    # Force a mock even when the parent runs on a simulator or Emule. Device filters would hide its four chips.
+    for key in (
+        "TT_METAL_SIMULATOR",
+        "TT_METAL_EMULE_MODE",
+        "TT_METAL_EMULE_SOC_DESC_PATH",
+        "TT_METAL_VISIBLE_DEVICES",
+        "TT_VISIBLE_DEVICES",
+    ):
+        env.pop(key, None)
     result = subprocess.run(
         [sys.executable, "-c", OPEN_1X4], cwd=REPO, env=env, capture_output=True, text=True, timeout=600
     )
@@ -52,7 +59,12 @@ def _open_qb2_mock(tmp_path, snapshot):
     return next(line.split(" ", 1)[1] for line in result.stdout.splitlines() if line.startswith("DEVICE_ORDER"))
 
 
-def test_without_a_snapshot_a_mock_keeps_mains_chip_order(tmp_path):
+def test_without_a_snapshot_a_mock_keeps_mains_chip_order(tmp_path, monkeypatch):
+    monkeypatch.setenv("TT_METAL_SIMULATOR", "/unused/simulator")
+    monkeypatch.setenv("TT_METAL_EMULE_MODE", "1")
+    monkeypatch.setenv("TT_METAL_EMULE_SOC_DESC_PATH", "/unused/soc.yaml")
+    monkeypatch.setenv("TT_METAL_VISIBLE_DEVICES", "99")
+    monkeypatch.setenv("TT_VISIBLE_DEVICES", "99")
     # Main's mock rule: no motherboard name, so the bus ids give the trays, and the chips of the mesh are reordered.
     assert _open_qb2_mock(tmp_path, snapshot=None) == "[1, 0, 3, 2]"
 
