@@ -174,7 +174,16 @@ void kernel_main() {
 #endif
     auto router = TensorAccessor(a, get_arg_val<uint32_t>(args + 9));
     auto bias = TensorAccessor(g, get_arg_val<uint32_t>(args + 10));
-#ifdef INK_ROUTER_AHEAD
+#if defined(INK_GROUP_AHEAD)
+#if !defined(INK_MOE_GROUP) || !defined(INK_MOE_BLOCK) || INK_ROUTE_PLANES != 8
+#error "Early grouped reads require two classes and three 24-tile blocks per class"
+#endif
+    // The first 72 tiles fill the idle down weight bank. The next
+    // reserve waits for UNPACK to retire 24 tiles. Neither UNPACK nor
+    // the writer needs this reader to consume CB35 to form the inputs.
+    moe::read_router(p.worker, router, bias);
+    constexpr bool preloaded = true;
+#elif defined(INK_ROUTER_AHEAD)
 #if !defined(INK_MOE_BLOCK) || defined(INK_ROUTE_PLANES)
 #error "Early router reads require one complete 72-tile matrix per owner in CB48"
 #endif

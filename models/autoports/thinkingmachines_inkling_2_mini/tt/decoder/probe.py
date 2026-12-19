@@ -15,7 +15,7 @@ from ..fabric import Fabric
 from ..platform_probe import traced_us
 from ..roofline import VISITS
 from .program import descriptor
-from .variants import float_history, paired_visits
+from .variants import cache_planes, float_history, paired_visits, worker_l1_bytes
 from .weights import load, put
 
 
@@ -84,7 +84,7 @@ def check(fabric, weights, golden, visit, variant=(), *, stripe_profile=False):
     pages = put(mesh, torch.zeros(1, 16, dtype=torch.int32))
     cache = [
         allocate(mesh, [12, 128], ttnn.float32 if float_history(variant) else ttnn.bfloat16),
-        allocate(mesh, [8 if visit < paired_visits(variant) else 4, 128, 128], ttnn.bfloat16, True),
+        allocate(mesh, [cache_planes(variant, visit), 128, 128], ttnn.bfloat16, True),
         allocate(mesh, [3, 2304]),
         allocate(mesh, [3, 2304]),
     ]
@@ -173,6 +173,7 @@ if __name__ == "__main__":
     )
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
     ap.add_argument("--batches", nargs="+", type=int, default=[1, 16])
+    ap.add_argument("--route-planes", type=int, choices=(1, 2, 4, 8), default=1)
     ap.add_argument("--dense-planes", type=int, choices=(1, 2, 4, 8), default=1)
     ap.add_argument("--stripe-profile", action="store_true", help="Check an extra replay with per-stripe phase marks")
     ap.add_argument(
@@ -201,7 +202,7 @@ if __name__ == "__main__":
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
         l1_small_size=24576,
-        worker_l1_size=(1352 if args.stripe_profile_space else 1368) * 1024,
+        worker_l1_size=1352 * 1024 if args.stripe_profile_space else worker_l1_bytes(args.variant),
         trace_region_size=33554432,
     )
     try:
@@ -211,6 +212,12 @@ if __name__ == "__main__":
             weights = load(
                 mesh, ckpt, VISITS[visit], scaled="INK_MOE_OUTER" in args.variant, paired="INK_LOW_REL" in args.variant
             )
+            if args.route_planes != 1:
+                from ..moe.planes import expand
+
+                matrix = ckpt.tensor(f"layers.{VISITS[visit]}.mlp.gate.weight")
+                weights["router"] = put(mesh, expand(matrix, args.route_planes), tile=True)
+                weights["route_planes"] = args.route_planes
             if args.dense_planes != 1:
                 from ..controller.planes import configure_layer
 

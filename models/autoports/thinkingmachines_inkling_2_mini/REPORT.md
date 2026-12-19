@@ -1,4 +1,4 @@
-Current item: align half-word conversion and check signed halfway values | started 2026-12-19 00:54:07 UTC | next: measure the paired-row QKV issue and packed loads separately | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: prefetch half of the grouped router while preparing its input | started 2026-12-19 01:00:21 UTC | next: measure compact KV with signed QKV and full-pool replay | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,35 +25,35 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 349 completed jobs through 2026-12-19 00:26:31 UTC. Total 8.1443 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 365 completed jobs through 2026-12-19 00:56:03 UTC. Total 8.6059 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 00:33:44 UTC
+## Run cost at 2026-12-19 00:56:59 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$820.7479 API-equivalent · 1,529,290,216 tokens
+$852.4015 API-equivalent · 1,592,355,518 tokens
 
-9.1872 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+9.5746 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1520008737 | 1507767976 | 0 | 2961306 | 1522970043 | 819.4855 | 44.4340 |
+| gpt-6.3-astra | 1582975134 | 1570403989 | 0 | 3060211 | 1586035345 | 851.1392 | 46.3803 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1526292603 | 1513909269 | 0 | 2997613 | 1529290216 | 820.7479 | 9.1872 |
+| Total (elapsed) | 1589259000 | 1576545282 | 0 | 3096518 | 1592355518 | 852.4015 | 9.5746 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 610073901 | 605147412 | 0 | 1096183 | 611170084 | 325.3182 | 9.1872 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 340975778 | 338050753 | 0 | 682086 | 341657864 | 185.9039 | 9.1778 |
+| main | 637083305 | 632001964 | 0 | 1139027 | 638222332 | 339.0126 | 9.5746 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 353342713 | 350310682 | 0 | 713855 | 354056568 | 192.9347 | 9.5566 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 316888522 | 314504423 | 0 | 653428 | 317541950 | 171.0117 | 8.9730 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 334966053 | 332528491 | 0 | 672211 | 335638264 | 179.4003 | 9.3587 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 138226671 | 137068179 | 0 | 338153 | 138564824 | 77.6213 | 4.9688 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 9.1584 |
-| Total (elapsed) | 1526292603 | 1513909269 | 0 | 2997613 | 1529290216 | 820.7479 | 9.1872 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 143739198 | 142565643 | 0 | 343662 | 144082860 | 80.1612 | 5.3984 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 9.5232 |
+| Total (elapsed) | 1589259000 | 1576545282 | 0 | 3096518 | 1592355518 | 852.4015 | 9.5746 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -288,9 +288,20 @@ $820.7479 API-equivalent · 1,529,290,216 tokens
 | combine the validated row exchange and grouped K masks | 8767256 | 8731958 | 0 | 13979 | 8781235 | 4.3343 | 0.0509 |
 | account for the 1M byte-correction pool in all graphs | 2442113 | 2394203 | 0 | 4680 | 2446793 | 1.5282 | 0.0323 |
 | scale W13 and router products and isolate TRISC address loads | 7643412 | 7349139 | 0 | 17778 | 7661190 | 6.0050 | 0.0450 |
-| cancel QKV bias across contraction lanes | 9034852 | 8965478 | 0 | 22412 | 9057264 | 5.0377 | 0.0781 |
-| cut vector spills when forming the four QKV rows | 1776829 | 1719173 | 0 | 6629 | 1783458 | 1.4141 | 0.0281 |
-| Total (elapsed) | 1526292603 | 1513909269 | 0 | 2997613 | 1529290216 | 820.7479 | 9.1872 |
+| cancel QKV bias across contraction lanes | 9034852 | 8965478 | 0 | 22412 | 9057264 | 5.0377 | 0.0787 |
+| cut vector spills when forming the four QKV rows | 7464535 | 7366903 | 0 | 13911 | 7478446 | 4.2843 | 0.0600 |
+| measure folded QKV and signed TP with weight-side expert masks | 5760994 | 5725956 | 0 | 10785 | 5771779 | 3.0021 | 0.0264 |
+| reuse each masked QKV tile across both input terms | 6411895 | 6376093 | 0 | 14442 | 6426337 | 3.4145 | 0.0406 |
+| size the 1M candidate with complete trace and sampler allocations | 5657793 | 5627825 | 0 | 8182 | 5665975 | 2.8182 | 0.0396 |
+| trace the first remaining SWE divergence at visit 15 | 4057785 | 4039757 | 0 | 7359 | 4065144 | 2.0545 | 0.0240 |
+| restore two-byte QKV weight pages and verify all 96 matrices | 3999454 | 3979596 | 0 | 4162 | 4003616 | 1.9172 | 0.0263 |
+| reduce rounding in the gated attention output product | 5266089 | 5235463 | 0 | 9151 | 5275240 | 2.7052 | 0.0391 |
+| return expansion clocks and comparison counts on distinct pages | 2720281 | 2708314 | 0 | 4712 | 2724993 | 1.3675 | 0.0180 |
+| integrate tiled long prefill and the ninth correction bit | 14993753 | 14931886 | 0 | 21314 | 15015067 | 7.3203 | 0.0718 |
+| measure scheduled folded projections on a 32K causal history | 1751032 | 1745479 | 0 | 3165 | 1754197 | 0.8692 | 0.0084 |
+| fix FP16 tie rounding across the precision transition at visit 24 | 2454102 | 2446833 | 0 | 4758 | 2458860 | 1.2272 | 0.0131 |
+| align half-word conversion and check signed halfway values | 4205513 | 4171081 | 0 | 3593 | 4209106 | 2.0876 | 0.0476 |
+| Total (elapsed) | 1589259000 | 1576545282 | 0 | 3096518 | 1592355518 | 852.4015 | 9.5746 |
 
 <!-- /measured-costs -->
 
@@ -2995,3 +3006,15 @@ Found a concrete schedule error. At visit 24 the split discarded the alignment f
 #### Projection conversion ties
 
 The new projection encoder also uses narrowing shifts 13 and 17. Standardize these on the verified 16-bit rounding instruction. Shift the first left three places and the second right one with a sticky bit so exact halfway cases remain distinct from adjacent values. This adds at most three vector instructions for each leading term and one for the residual, about 576 instructions per 2304 inputs divided among 24 producers. Expect less than .04 ms per step. Estimate .04 h implementation and .006 h device. Compare all 147456 raw words per chip and format with the CPU mantissa/exponent calculation, including both sides of all ties, at scale pairs 6/16, 6/13 and 11/18. No default uses these experimental operands.
+
+**Distributed QKV issue experiment.** 07323614b31 tested four schedules on visits 18/23/5. At 2048 rows the distributed stage took 6799.94/6986.36/4448.71 µs originally, 6623.28/6811.02/4306.50 with wider weight loads, 6789.10/6971.49/4428.47 with paired issue and 6536.62/6695.46/4189.54 together. The paired schedule alone saved 11 µs vs the 51 µs estimate at v18. Together the v18 projection maximum fell from 1592 to 1427 µs per 1024 rows. Both options are candidates for integration. Visit 18 also improved 682.45→656.36 µs at 128. All four schedules passed the numerical checks. Test took .068 h on device.
+
+**Correction to the distributed estimate.** Each group generates six slots locally, then consumes all 24 slots after the exchange. This is 24 outputs for a worker with three columns (eight slots per branch), 1.311 ms for its 27,648 masked products at 64 cycles apiece, 92% of peak at 1.427 ms. Saving ten cycles per paired issue across both waves would be 205 µs before overlap. The extra arithmetic from isolation of each K lane remains in the gap to the useful FLOP floor. Eliminating the remaining issue time can save at most .18 s in the controlled 32K prefill visits, so prioritize the number of products.
+
+The 326955009f8 diagnostic (.0084 device h) rejected signed reductions with unsigned weights before execution. Its transport probe predates the matching sign-aware upload in 24d593d3188. Re-run unchanged flags with the corrected probe at 706ca7fb41b. Estimate .02 device h and .02 h analysis.
+
+**Signed QKV at 8b02e48168f.** Short 553 scores .00000141/.00000835/100% with every selected set intact. SWE first 1066 .00065514/.00086980/99.62%. The first changed set moved from visit 15 to 33, changed count 1405 to 129. Prompt times .86356 s at 579 and 1.39760 s at 1066. Compare at 32K with both distributed weight load and pairing plus the aligned attention flags and grouped router at 706ca7fb41b, estimate .06 h device. Expect 41.95 s less tiled-attention savings and about .2 s additional QKV savings. The new result will test whether the arithmetic improvement generalizes to a different trajectory.
+
+8b02e48168f completed all routing and logit identity checks (.0303 device h). B1/B16 512 20.0079/132.1076 ms, 1024 20.0637/140.8514. Against 326955009f8 the B1 1024 difference was .0151 ms, within timing variation.
+
+**Earlier grouped router transfer.** 16 workers consume two 72-tile K classes each. CB48 is free after QKV and holds exactly the first half. It can hide up to 2,359,296 B / 512 GB/s = 4.61 µs per visit at peak bandwidth, .221 ms over the stack. The two 3.41 µs matrix passes set a 6.83 µs floor against a previous 16.85 µs scheduled stage. Target .2 ms by starting the reader before MLP input release. After 72 pages it will block until the independent UNPACK consumer obtains that input. A separate RVV reduction would need to reproduce the matrix processor's biased rounding in order to match prefill. First assess overlap with the same reductions. Estimate .05 h coding and .025 h device for B1/16 at five visits.
