@@ -14,6 +14,49 @@ from .session import compare, fixed, session, trajectory
 
 
 class TestTeacherSession(unittest.TestCase):
+    def test_ingress_positions(self):
+        from .ingress import largest
+
+        p = torch.arange(3, 9)
+        ref = dict(positions=p, logits=torch.zeros(6, 2))
+        test = dict(
+            positions=p, logits=torch.stack([torch.zeros(6), torch.tensor([50.0, 1.0, 3.0, 4.0, 2.0, 80.0])], dim=-1)
+        )
+        mask = torch.ones(9, dtype=torch.bool)
+        mask[8] = False
+        self.assertEqual(list(largest(ref, test, mask, 2)), [6, 5])
+        with self.assertRaises(ValueError):
+            largest(ref, dict(test, positions=p + 1), mask, 2)
+        with self.assertRaises(ValueError):
+            largest(ref, test, torch.zeros_like(mask), 2)
+
+    def test_ingress_replay(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from . import ingress
+        from .session import Case
+
+        x = torch.arange(7)
+        case = Case("example", x, 2, x.bool(), dict(logits=torch.zeros(5, 2)))
+        model = SimpleNamespace(generator=None, release_request=lambda slot: self.assertEqual(slot, 0))
+        obs = SimpleNamespace(binding=SimpleNamespace(forward=None), rows=[torch.ones(3, 3072)])
+
+        def decode(model, tokens, table, i, trace):
+            self.assertEqual(trace, i != 4)
+            return torch.tensor([i, i])
+
+        for ordinary in (True, False):
+            with patch.object(ingress, "Observer", return_value=obs), patch.object(
+                ingress, "one", side_effect=decode
+            ) as one, patch.object(ingress, "admit", return_value=torch.tensor([2, 2])) as admit:
+                result, layers = ingress.replay(model, case, None, 4096, {4: 0.1}, ordinary)
+                self.assertEqual(one.call_count, 4 if ordinary else 6)
+                self.assertEqual(len(admit.call_args.args[1]), 3 if ordinary else 1)
+                self.assertEqual(layers[4].shape, (1, 3, 3072))
+                self.assertTrue(torch.equal(result["positions"], torch.arange(2, 7)))
+                self.assertTrue(torch.equal(result["logits"][:, 0], torch.arange(2, 7)))
+
     def test_full_prefix_and_fixed(self):
         model, cache, backend = setup()
         first = list(range(46))

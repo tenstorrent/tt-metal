@@ -145,6 +145,12 @@ def main():
     p.add_argument("--context", type=int, default=33792)
     p.add_argument("--limit", type=int, default=512)
     p.add_argument(
+        "--compare-ingress",
+        type=int,
+        choices=range(1, 9),
+        help="Compare a one-token prefix, inspecting this many largest-KL decode positions",
+    )
+    p.add_argument(
         "--check-inline",
         action="store_true",
         help="Compare page-boundary state and terminal logits through the prefix cache",
@@ -157,6 +163,13 @@ def main():
     prefix_features(p)
     page_option(p)
     a = p.parse_args()
+    if a.compare_ingress and not (
+        a.session
+        and a.directories
+        and not (a.check_inline or a.check_buckets or a.load_log or a.prefix_generated)
+        and all((d / "layer_70.pt").is_file() for d in a.directories)
+    ):
+        p.error("--compare-ingress requires fixed prompt-only sessions and per-layer FP32 goldens")
     if a.check_buckets and not (
         a.session
         and len(a.directories) == 1
@@ -255,8 +268,12 @@ def main():
 
                     check(model, load(a.directories[0], "tokens")["input_ids"], a.chunk, vllm_tt_plugin.prefix_hit_clip)
                     return
-                for group, prime in cases:
+                for case_index, (group, prime) in enumerate(cases):
                     session(model, group, a.chunk, accepted=a.compare, clip=vllm_tt_plugin.prefix_hit_clip, prime=prime)
+                    if a.compare_ingress:
+                        from .ingress import check as inspect_inputs
+
+                        inspect_inputs(model, a.directories[case_index], group[0], a.chunk, a.compare_ingress)
                     if a.check_buckets:
                         from .check_buckets import verify
 
