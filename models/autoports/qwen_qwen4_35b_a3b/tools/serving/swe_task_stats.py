@@ -69,7 +69,7 @@ def main():
                     acts.append(f"{fn.get('name')}: {str(fn.get('arguments'))[:220]}")
                 if not m.get("tool_calls") and m.get("content"):
                     acts.append("text: " + str(m.get("content"))[:220])
-        for x in acts[-a.last :]:
+        for x in acts[-a.last :] if a.last > 0 else []:
             print("[swe]   last> " + x.replace("\n", " "))
 
 
