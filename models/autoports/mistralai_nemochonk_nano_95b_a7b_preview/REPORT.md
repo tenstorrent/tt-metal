@@ -262,6 +262,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 03:4xZ moe_epb16 (8a4390d, NEMO_MOE_EPB16=4): B=16 step 20.637 -> 19.551 ms (-1.086; expected -1.8 to -2.1),
+  in-step MoE 404.9 -> 372.9 us/program, bit-identical (routes, gain, KL, greedy unchanged); bucket switching KL
+  mean 3.15e-4, top-1 36/36; L1 margin 157 KB. Kept (default flip by the MoE agent). Shortfall: compute per
+  (expert, row tile) 3.35 -> 2.87 us, not 1.68: ~2.4 us per touch is fixed (24 L1-accumulating packs, activation
+  pass, re-inits) - next MoE item. A standalone rate of 562 GB/s (above nominal) is being checked as a byte-count
+  error before any floor uses it.
 - 03:37Z ar_l1s3 (800c1e7bc20, 512 KB gate): common.all_reduce bit-identical to stock ttnn.all_reduce in all 11
   cases (bf16 D=3072 T=32..8192, fp32 D=768 T=32..4096); leaves 0 L1 bytes per bank in every case, stock leaves
   256 B per new ring shape (T >= 96 bf16, >= 192 fp32). PASS. The served L1 clash from all_reduce semaphores is
