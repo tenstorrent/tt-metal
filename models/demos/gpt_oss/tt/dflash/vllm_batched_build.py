@@ -23,6 +23,7 @@ from .vllm_batched_config import (
     B1_PEN,
     B1TAB,
     B2,
+    CTL,
     KQ,
     PT_PAD,
     KVX,
@@ -30,11 +31,8 @@ from .vllm_batched_config import (
     LANE4,
     LANES,
     LOOKUP,
-    MASK,
     MAX_USERS,
-    PEN,
     RING,
-    SAMPLE,
     SEL,
     SWR,
     USERS,
@@ -115,10 +113,10 @@ class _BuildMixin:
         for L, lane in self._lanes.items():
             lane.alloc_round_out()
             logger.info(f"gpt-oss batched DFlash: lowest resident L1 after the {L}-user lane's first round: {low()}")
-        if PEN:  # (the penalised round: a second trace on each 8-row lane)
+        if CTL:  # (penalties: the penalised round, a second trace on each lane)
             from .penalty import SLOTS, LanePenalties
 
-            assert USERS <= SLOTS, f"DFLASH_PEN: {USERS} state slots, the penalty tables hold {SLOTS}"
+            assert USERS <= SLOTS, f"penalties: {USERS} state slots, the penalty tables hold {SLOTS}"
             r0 = next(iter(self._lanes.values()))
             self._pen = LanePenalties(model.mesh_device, int(r0.verify.lm_head.shape[-1]))
             on = []
@@ -127,16 +125,16 @@ class _BuildMixin:
                     lane.attach_pen(self._pen)
                     on.append(L)
             logger.info(
-                f"gpt-oss batched DFlash: DFLASH_PEN on lanes {on} (vocab {r0.verify.lm_head.shape[-1]} per device)"
+                f"gpt-oss batched DFlash: penalties on lanes {on} (vocab {r0.verify.lm_head.shape[-1]} per device)"
             )
-        if MASK:  # (split rounds: the head / tail traces on each lane; their kept tensors before any capture)
+        if CTL:  # (token masks: split rounds, head / tail traces on each lane; their kept tensors before any capture)
             vocab_ = int(getattr(self.model_args[0], "vocab_size", 201088))
             on = []
             for L, lane in self._lanes.items():
-                if lane.rows % 32 == 0 and SAMPLE:
+                if lane.rows % 32 == 0 and not getattr(lane, "lane_tree", False):
                     lane.attach_mask(vocab_)
                     on.append(L)
-            logger.info(f"gpt-oss batched DFlash: DFLASH_MASK on lanes {on} (vocab {vocab_})")
+            logger.info(f"gpt-oss batched DFlash: token masks on lanes {on} (vocab {vocab_})")
         if B1:
             self._build_b1(model, args, kv)
             logger.info(f"gpt-oss batched DFlash: lowest resident L1 after the batch-1 runner: {low()}")
@@ -398,7 +396,7 @@ class _BuildMixin:
     def _capture(self):
         for lane in self._lanes.values():
             lane.capture_traces()
-            if getattr(lane, "mask_traces", 0) != 0:  # (DFLASH_MASK: the split round's traces)
+            if getattr(lane, "mask_traces", 0) != 0:  # (token masks: the split round's traces)
                 lane.capture_mask_traces()
         if self._b1 is not None:
             self._b1.capture_traces()

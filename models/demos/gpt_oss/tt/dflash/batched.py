@@ -2161,7 +2161,7 @@ class BatchedDraft:
         )
         x8r.deallocate(True)
         pen = getattr(self, "pen_args", None)
-        if pen is not None:  # (DFLASH_PEN: the committed history's penalties on the drafter's rows too: drafts the
+        if pen is not None:  # (penalties: the committed history's penalties on the drafter's rows too: drafts the
             # penalised target accepts; the draws and Leviathan's ratio both use these logits)
             lp = pen[0].apply(logits, None, pen[1], pen[2])
             logits.deallocate(True)
@@ -2511,12 +2511,12 @@ class BatchedVerify:
         )
         normed8.deallocate(True)
         pen = getattr(self, "pen_args", None)
-        if pen is not None:  # (DFLASH_PEN: the requests' repetition / presence / frequency penalties, drafts included)
+        if pen is not None:  # (penalties: the requests' repetition / presence / frequency penalties, drafts included)
             lp = pen[0].apply(logits8, *pen[1:])
             logits8.deallocate(True)
             logits8 = lp
         tm = getattr(self, "mask_args", None)
-        if tm is not None:  # (DFLASH_MASK: the step's token mask (grammar, allowed ids, ...): disallowed ids -inf)
+        if tm is not None:  # (token masks: the step's token mask (grammar, allowed ids, ...): disallowed ids -inf)
             lm = tm.apply(logits8)
             if lm is not logits8:
                 logits8.deallocate(True)
@@ -2878,13 +2878,13 @@ class BatchedDFlashRunner:
             lane.tail_ok = TAIL_FUSE and not SAMPLE and _tail_supported(self)
         self._use(self.lanes[0])
         self.traces = None
-        self.pen = None  # (DFLASH_PEN: dflash.penalty.LanePenalties, shared by the runners; attach_pen)
+        self.pen = None  # (penalties: dflash.penalty.LanePenalties, shared by the runners; attach_pen)
         self.pen_on = False  # (the next enqueued rounds replay the penalised trace)
         self._pen_pass = False
         hold_prefill_l1(model)
 
     def attach_pen(self, pen):
-        """DFLASH_PEN: penalised rounds (a second trace) for lanes whose users carry penalties. Each lane gets its
+        """Penalties: penalised rounds (a second trace) for lanes whose users carry penalties. Each lane gets its
         users' state slots ([1, 32] INT32, -1: none)."""
         self.pen = pen
         for lane in self.lanes:
@@ -2930,7 +2930,7 @@ class BatchedDFlashRunner:
         self.lane = lane
 
     def attach_mask(self, vocab):
-        """DFLASH_MASK: split rounds for token-masked verifies. A head pass (unpack, draft: the drafts the host offers)
+        """Token masks: split rounds for token-masked verifies. A head pass (unpack, draft: the drafts the host offers)
         and a tail pass (verify under the lane's token mask, the draws, the acceptance) in traces of their own, the
         head's drafts / verify inputs / drafter lists kept in resident tensors between them."""
         from .token_mask import TokenMask
@@ -3016,7 +3016,7 @@ class BatchedDFlashRunner:
         return v_tok
 
     def capture_mask_traces(self):
-        """(DFLASH_MASK) The head trace and the tail trace (and with DFLASH_PEN the penalised tail), each lane's
+        """(token masks) The head trace and the tail trace (and with penalties the penalised tail), each lane's
         outputs copied into its round buffers: d_tok by the head, v_tok by the tail."""
         mesh = self.mesh
         if self.mask_traces is not None:
@@ -3144,7 +3144,7 @@ class BatchedDFlashRunner:
             return self._round_pass_fused()
         self._unpack()
         pen = self.pen if self._pen_pass else None
-        if pen is not None:  # (DFLASH_PEN: the history past this round's anchor undone: a dropped round's commit)
+        if pen is not None:  # (penalties: the history past this round's anchor undone: a dropped round's commit)
             pen.ring_op(self.lane.pen_slot, self.pos[0], self.users)
         rot = self._rot_mats()  # (the draft block's positions are the verify block's: one cos / sin for the round)
         if pen is not None:
@@ -3289,7 +3289,7 @@ class BatchedDFlashRunner:
             last = ttnn.sum(
                 ttnn.multiply(ttnn.eq(self.iota8, k), v8), dim=2, keepdim=True
             )  # the target's token at row k
-        if self._pen_pass and self.pen is not None:  # (DFLASH_PEN: the accepted tokens into the penalty state)
+        if self._pen_pass and self.pen is not None:  # (penalties: the accepted tokens into the penalty state)
             kf = k if k.dtype == ttnn.float32 else ttnn.typecast(k, ttnn.float32)
             self.pen.ring_op(self.lane.pen_slot, self.pos[0], U, commit=(d_tok, v_tok, kf))
             if kf is not k:
@@ -3328,7 +3328,7 @@ class BatchedDFlashRunner:
             lane.round_out = outs
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
         traces = (tid,)
-        if self.pen is not None:  # (DFLASH_PEN: the penalised round, same inputs and outputs)
+        if self.pen is not None:  # (penalties: the penalised round, same inputs and outputs)
             self._pen_pass = True
             try:
                 for lane in self.lanes:  # (compile)
@@ -3346,7 +3346,7 @@ class BatchedDFlashRunner:
                             ttnn.copy(o, b)
                             o.deallocate(True)
                     else:
-                        raise RuntimeError("DFLASH_PEN needs alloc_round_out (one output buffer for both traces)")
+                        raise RuntimeError("penalties need alloc_round_out (one output buffer for both traces)")
                 ttnn.end_trace_capture(mesh, tid2, cq_id=0)
             finally:
                 self._pen_pass = False

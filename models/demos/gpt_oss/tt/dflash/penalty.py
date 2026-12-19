@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""DFLASH_PEN: presence / frequency / repetition penalties inside the batched DFlash lane rounds.
+"""Presence / frequency / repetition penalties inside the batched DFlash lane rounds.
 
 vLLM's penalties (vllm.model_executor.layers.utils.apply_penalties): a token in the prompt or the output so far has its
 logit divided by repetition_penalty when positive, multiplied when not; then presence_penalty is subtracted from every

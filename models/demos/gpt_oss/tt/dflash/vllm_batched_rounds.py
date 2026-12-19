@@ -110,7 +110,7 @@ class _RoundsMixin:
         self._lkpre = None
         self._b2_devk, self._b2_dev = getattr(self, "_b2_dev", None), None
         pen_ = self._pen is not None and any(self._pen.active(u) for u in rows if u < USERS)
-        if pen_:  # (DFLASH_PEN: the lanes apply penalties; B1_PEN: batch-1 rounds too)
+        if pen_:  # (penalties: the lanes apply penalties; B1_PEN: batch-1 rounds too)
             if (
                 self._b1_pen
                 and len(rows) <= B1_ROWS
@@ -156,7 +156,7 @@ class _RoundsMixin:
             # (DFLASH_BA_SORT: longest context first, so each block-attention program's users have similar
             # histories: a program takes as long as its longest user)
             order = sorted(rows, key=lambda u: (-rows[u][1], u)) if BA_SORT else sorted(rows)
-            if pen_:  # (DFLASH_PEN: the smallest lane with the penalised round; one slot per row)
+            if pen_:  # (penalties: the smallest lane with the penalised round; one slot per row)
                 U = min(L for L, r_ in self._lanes.items() if r_.pen is not None and L >= len(order))
                 r = self._lanes[U]
             else:
@@ -205,8 +205,8 @@ class _RoundsMixin:
         self._bstats.setdefault("lane_rounds", {}).setdefault(U, 0)
         self._bstats["lane_rounds"][U] += 1
         self._lseq = getattr(self, "_lseq", 0) + 1  # (INSKIP: lane rounds enqueued)
-        r._m_last_head = None  # (DFLASH_MASK: a full round reuses the lane's inputs: no tail on an earlier head)
-        if r.pen is not None:  # (DFLASH_PEN: lane user j -> its row's penalty slot; the penalised trace when any)
+        r._m_last_head = None  # (token masks: a full round reuses the lane's inputs: no tail on an earlier head)
+        if r.pen is not None:  # (penalties: lane user j -> its row's penalty slot; the penalised trace when any)
             sl_ = [-1] * U
             for u_, j_ in col.items():
                 if u_ < USERS and self._pen.active(u_):
@@ -581,7 +581,7 @@ class _RoundsMixin:
         self._b2_dev = None  # (as _launch_impl: any other launch invalidates the two-user round's device inputs)
         r.set_look(None)
         self._lseq = getattr(self, "_lseq", 0) + 1  # (INSKIP: lane rounds enqueued)
-        if r.pen is not None:  # (DFLASH_PEN: the rows' penalty slots, after any slot remap)
+        if r.pen is not None:  # (penalties: the rows' penalty slots, after any slot remap)
             sl_ = [-1] * U
             for u_, j_ in col.items():
                 if u_ < USERS and self._pen.active(u_):
@@ -590,7 +590,7 @@ class _RoundsMixin:
             r.pen_on = any(x >= 0 for x in sl_)
         elif self._pen is not None and any(self._pen.active(u_) for u_ in col if u_ < USERS):
             return None
-        r._m_last_head = None  # (DFLASH_MASK: no tail on an earlier head after a full round)
+        r._m_last_head = None  # (token masks: no tail on an earlier head after a full round)
         host, event = r._enqueue_round()
         s["rounds"] += 1
         s.setdefault("lane_rounds", {}).setdefault(U, 0)

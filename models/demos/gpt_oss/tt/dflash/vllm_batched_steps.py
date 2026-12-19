@@ -52,13 +52,13 @@ class _StepMixin:
             if sorted(remap) != list(range(len(remap))):
                 raise RuntimeError(f"gpt-oss batched DFlash: slot_remap {remap} is not a permutation of its rows")
             if remap != list(range(len(remap))):
-                if self._pen is not None:  # (DFLASH_PEN: the penalty state moves with the request, on device)
+                if self._pen is not None:  # (penalties: the penalty state moves with the request, on device)
                     self._pen.permute(remap)
                 self._phys = [self._phys[s] for s in remap] + self._phys[len(remap) :]
                 self._props = [self._props[s] for s in remap] + self._props[len(remap) :]
                 self._withheld = [self._withheld[s] for s in remap] + self._withheld[len(remap) :]
                 self._mmode = [self._mmode[s] for s in remap] + self._mmode[len(remap) :]
-                self._mhead = None  # (DFLASH_MASK: the queued head used the old rows)
+                self._mhead = None  # (token masks: the queued head used the old rows)
                 self._hist = [self._hist[s] for s in remap] + self._hist[len(remap) :]
                 self._lidx = [self._lidx[s] for s in remap] + self._lidx[len(remap) :]
                 for name in ("_plen", "_dema", "_lema", "_lskip", "_rq", "_post", "_pe"):
@@ -101,7 +101,7 @@ class _StepMixin:
             self._pt[: min(rows, USERS), :n] = pt[: min(rows, USERS), :n].int()
 
     def _pen_update(self, kwargs, live, anchors=None):
-        """(DFLASH_PEN) Each live row's penalties from the step's sampling parameters; a penalised row whose state is
+        """(penalties) Each live row's penalties from the step's sampling parameters; a penalised row whose state is
         not written for its request (new, or moved by a slot remap) gets it from the step's token histories. Returns
         those rows: their proposals predate the state and are recomputed (and no round queued ahead holds them)."""
         P, sp = self._pen, kwargs.get("sampling_params")
@@ -122,7 +122,7 @@ class _StepMixin:
             if pt is None or ot is None or u >= pt.shape[0] or u >= ot.shape[0]:
                 if not self._pen_warned:
                     logger.warning(
-                        "gpt-oss batched DFlash: DFLASH_PEN: a penalised row without token histories; "
+                        "gpt-oss batched DFlash: penalties: a penalised row without token histories; "
                         "its penalties are not applied"
                     )
                     self._pen_warned = True
@@ -378,7 +378,7 @@ class _StepMixin:
     def _m_lane(self, n):
         Ls = [L for L, r_ in self._lanes.items() if getattr(r_, "mask_traces", None) and L >= n]
         if not Ls:
-            raise RuntimeError(f"gpt-oss batched DFlash: DFLASH_MASK: no lane with split rounds holds {n} rows")
+            raise RuntimeError(f"gpt-oss batched DFlash: token masks: no lane with split rounds holds {n} rows")
         return min(Ls)
 
     def _m_opt_row(self, u, gm, n, tokens, start_pos, rows, reseed):
