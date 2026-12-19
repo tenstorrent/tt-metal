@@ -57,6 +57,7 @@ struct IsInCTAs {
     const uint32_t elements_size;
     const uint32_t test_elements_size;
     const uint32_t single_fetch_subchunk_size;
+    const uint32_t test_elements_subchunk_size;
     const bool invert;
     const uint32_t elements_tensor_datum_size;
     const uint32_t output_tensor_datum_size;
@@ -68,6 +69,7 @@ FORCE_INLINE constexpr auto get_ctas() {
         get_arg(args::elements_size),
         get_arg(args::test_elements_size),
         get_arg(args::single_fetch_subchunk_size),
+        get_arg(args::test_elements_subchunk_size),
         get_arg(args::invert) != 0,
         get_arg(args::elements_tensor_datum_size),
         get_arg(args::output_tensor_datum_size)};

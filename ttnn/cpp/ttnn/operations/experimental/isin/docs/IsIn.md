@@ -112,7 +112,7 @@ Both inputs must have the same dtype. The output is always `uint32`.
 | `bfloat16` values `-0.0`, `0.0` or `NaN` | No error; they are compared by bit pattern, so `-0.0` does not match `0.0`, and `NaN` matches a `NaN` with the same bits. | If `-0.0` must match `0.0` and `NaN` must never match, create the tensors as `float32`. Converting `bfloat16` tensors with `ttnn.typecast` is not enough: on a Wormhole N150 it makes `-0.0` match `0.0`, but turns `NaN` into `inf`. |
 
 Why the memory limits exist:
-- **L1**: on every core it uses, isin reserves about 80% of L1 for its buffers, even for tiny inputs. All L1 tensors that exist during the call must fit in the rest: about 194 KB per L1 bank on a Wormhole N150. A 1-D input, a flattened input and the mask are single pages, and a single page takes its whole size in every bank. For example, a 1-D `int32` `elements` of 24,000 values in L1 works, and 25,000 values fail.
+- **L1**: on every core it uses, isin reserves L1 for one chunk of each of its buffers (see [Work Distribution](#work-distribution)). Small inputs need little; the reservation grows with the sizes of the inputs, up to about 80% of L1. All L1 tensors that exist during the call must fit in the rest. A 1-D input, a flattened input and the mask are single pages, and a single page takes its whole size in every bank. For example, a 1-D `int32` `elements` of 171,000 values in L1 works, and 172,000 values fail.
 - **DRAM**: for the same reason, the flattened inputs and the mask together must fit in one DRAM bank (about 1 GB on a Wormhole N150).
 
 ## Tensor Transformations
@@ -123,7 +123,7 @@ The host-side wrapper (`validate_inputs()`, `preprocess_isin_inputs()` and `proc
 
 1. **Input checks**: both inputs must be device tensors with an allocated buffer, have the same dtype, and have a supported dtype (see [Usage Limitations](#usage-limitations)).
 2. **Empty `elements`**: if `elements` has no values, the wrapper returns at once, and nothing runs on the device (see [Supported tensor shapes](#supported-tensor-shapes)).
-3. **Chunk size**: computed from the L1 size of a core (see [Work Distribution](#work-distribution)).
+3. **Chunk limit**: the largest chunk that fits in L1 (see [Work Distribution](#work-distribution)).
 4. **Layout normalization**: each `TILE` input is converted to `ROW_MAJOR`, with one untilize operation per tiled input.
 5. **Flattening**: each input with rank > 1 is reshaped to 1-D. For an input with a single row (for example `[1, 1, N]`) only the metadata changes. With more rows, a reshape operation copies the data.
 
@@ -142,7 +142,7 @@ For `elements` of shape `[2, 95]` and `test_elements` of shape `[2, 3]`, both in
 1. Untilize both inputs: `[2, 95]` and `[2, 3]` in `ROW_MAJOR`
 2. Flatten both inputs: `[2, 95]` → `[190]` and `[2, 3]` → `[6]`
 
-**IsIn device operation**: `[190]` and `[6]` → a `[190]` `uint32` mask, on one core (190 values fit in one chunk)
+**IsIn device operation**: `[190]` and `[6]` → a `[190]` `uint32` mask, on 3 cores (chunks of 64, 64 and 62 values)
 
 **Post-IsIn:**
 1. Reshape the mask: `[190]` → `[2, 95]`
@@ -155,23 +155,31 @@ isin has a single program factory, `IsInProgramFactory`, so there is no strategy
 ### Work Distribution
 
 ```
-chunk  = floor(0.8 × L1_size_per_core / (elements_bytes + test_elements_bytes + 4)), rounded down to a multiple of 64
-chunks = ceil(N / chunk)                                          where N = number of values in elements
+limit      = floor(0.8 × L1_size_per_core / (elements_bytes + test_elements_bytes + 4)), rounded down to a multiple of 64
+rounds     = ceil(N / (cores × limit))       where N = number of values in elements, cores = cores in the compute grid
+chunk      = ceil(N / (cores × rounds)), rounded up to a multiple of 64
+chunks     = ceil(N / chunk)
+test chunk = M rounded up to a multiple of 64 (at least 64), at most what fits in the rest of the L1 budget
+                                             where M = number of values in test_elements
 ```
 
-- A core holds one chunk of `elements`, one chunk of `test_elements` and one chunk of the `uint32` output (4 bytes per value) in L1 at the same time. Together they take about 80% of L1. On a Wormhole N150, a chunk is 99,904 values for 4-byte dtypes, 149,888 for 2-byte dtypes and 199,872 for `uint8`.
-- `split_work_to_cores` assigns whole chunks to cores. With fewer chunks than cores, each chunk gets its own core. Otherwise all cores are used, and the first `chunks % cores` cores take one chunk more than the others.
-- Cores are filled column by column, starting at core (0, 0).
-- The number of cores depends only on the size of `elements`. Every core reads all of `test_elements`, chunk by chunk.
+- `elements` is spread evenly over all cores of the compute grid (64 on a Wormhole N150). Most inputs need one round, so each core gets at most one chunk.
+- A chunk is a multiple of 64 values, which keeps the byte offsets of every dtype aligned for the NoC. So an input of up to 64 values runs on one core, and a larger input uses up to one core per 64 values.
+- A core holds one chunk of `elements`, one test chunk of `test_elements` and one chunk of the `uint32` output (4 bytes per value) in L1 at the same time. Together they take at most about 80% of L1, the budget the limit is computed from. On a Wormhole N150, the limit is 99,904 values for 4-byte dtypes, 149,888 for 2-byte dtypes and 199,872 for `uint8`.
+- The test chunk takes the L1 the chunk leaves free, so `test_elements` usually fits in one test chunk, which a core reads once per chunk of `elements`.
+- `split_work_to_cores` assigns whole chunks to cores, and cores are filled column by column, starting at core (0, 0).
+- The number of cores depends only on the size of `elements`.
 
 ### Core Utilization Pattern
 
 ```
-N = 250,000 int32 values, chunk = 99,904 (Wormhole N150) -> 3 chunks -> 3 cores
+N = 250,000 int32 values, 64 cores (Wormhole N150) -> rounds = 1, chunk = 3,968 -> 64 chunks -> 64 cores
 
-├── Core (0,0): chunk 0 -> elements[0       : 99,904 ]
-├── Core (0,1): chunk 1 -> elements[99,904  : 199,808]
-└── Core (0,2): chunk 2 -> elements[199,808 : 250,000]   (50,192 values)
+├── Core (0,0): chunk 0  -> elements[0       : 3,968  ]
+├── Core (0,1): chunk 1  -> elements[3,968   : 7,936  ]
+├── ...
+├── Core (7,6): chunk 62 -> elements[246,016 : 249,984]
+└── Core (7,7): chunk 63 -> elements[249,984 : 250,000]   (16 values)
 ```
 
 ## Core IsIn Algorithm
@@ -193,7 +201,7 @@ for (uint32_t i = 0; i < elements_chunk_size; ++i) {
 ```
 
 - The search for a value stops at its first match. A value that is never found costs one comparison per test value.
-- When `test_elements` is longer than one chunk, the loop runs once per test chunk, and the early stop applies within each test chunk.
+- When `test_elements` is longer than one test chunk, the loop runs once per test chunk, and the early stop applies within each test chunk.
 
 ### How Values Are Compared
 
@@ -232,20 +240,20 @@ output mask (flat)    <--- chunk ---   output DFB:        output chunk          
 | DFB | Holds | Size (one entry) |
 | --- | --- | --- |
 | `elements` | one chunk of `elements` | `chunk × elements_bytes` |
-| `test_elements` | one chunk of `test_elements` | `chunk × test_elements_bytes` |
+| `test_elements` | one test chunk of `test_elements` | `test chunk × test_elements_bytes` |
 | `output` | one chunk of the `uint32` output | `chunk × 4` |
 
-Each DFB has a single entry that holds one chunk, so there is no double buffering. The reader is both the producer and the consumer of the `elements` and `test_elements` DFBs; the `output` DFB passes each finished chunk from the reader to the writer. The sizes follow the chunk length, not the size of the inputs, so they take about 80% of L1 on every core used, even for tiny inputs.
+Each DFB has a single entry that holds one chunk, so there is no double buffering. The reader is both the producer and the consumer of the `elements` and `test_elements` DFBs; the `output` DFB passes each finished chunk from the reader to the writer. The sizes follow the chunk and test chunk lengths, which grow with the sizes of the inputs: small inputs use little L1, and together the DFBs take at most about 80% of L1.
 
 ### Program Caching
 
-A call adds a new entry to the program cache when the size or dtype of an input changes, when `out` is passed, when the memory configuration of an input or of `out` changes, or when `invert` or `assume_unique` changes. The entry depends on the number of values, not on the shape: `[4, 25]` and `[100]` share it, although the helper operations of the 2-D call add entries of their own. The sizes of both inputs, the chunk length and `invert` are compile-time kernel arguments, so new values of these also compile new kernels. The tensors are bound to the kernels at each launch, so later calls with new data of the same sizes reuse the cached program.
+A call adds a new entry to the program cache when the size or dtype of an input changes, when `out` is passed, when the memory configuration of an input or of `out` changes, or when `invert` or `assume_unique` changes. The entry depends on the number of values, not on the shape: `[4, 25]` and `[100]` share it, although the helper operations of the 2-D call add entries of their own. The sizes of both inputs, the chunk and test chunk lengths and `invert` are compile-time kernel arguments, so new values of these also compile new kernels. The tensors are bound to the kernels at each launch, so later calls with new data of the same sizes reuse the cached program.
 
 ## Performance Characteristics
 
 - **The work on a core grows with its share of `elements` × `M`** (the number of values in `test_elements`), because values are compared one pair at a time.
 - **The data matters.** A value that is found early in `test_elements` is cheap; a value that is not found costs `M` comparisons.
-- **More cores only for more values.** Inputs smaller than one chunk run on a single core. Larger inputs are spread over cores in whole chunks, so the time follows the number of chunks on the busiest core.
+- **Every core gets an equal share.** `elements` is spread over all cores, at least 64 values per core, so the time follows the chunk of the busiest core. Inputs of up to 64 values run on a single core.
 - **`float32` is several times slower** than the other dtypes. Its comparisons call a software routine instead of a single integer compare.
 - **Shape and layout affect transformation costs; memory placement affects transfers.** For the same flattened values, shape and layout do not change the comparison work, but tiled and multi-row inputs can require data-moving helper operations. DRAM versus L1 placement affects the kernel's input reads and output writes.
 - **The first call with new sizes** compiles new kernels; see [Program Caching](#program-caching).

@@ -44,6 +44,33 @@ def test_isin_spans_two_subchunks(dtype, size, device):
     assert torch.equal(ttnn_result != 0, torch_result)
 
 
+def _assert_int32_isin(elements, test_elements, invert, device):
+    elements_ttnn = ttnn.from_torch(elements, device=device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    test_elements_ttnn = ttnn.from_torch(test_elements, device=device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+    torch_result = torch.isin(elements, test_elements, invert=invert)
+    ttnn_result = ttnn.to_torch(ttnn.experimental.isin(elements_ttnn, test_elements_ttnn, invert=invert))
+    assert torch.equal(ttnn_result != 0, torch_result)
+
+
+# More int32 values per core than one L1 chunk holds, ending in a partial chunk.
+@pytest.mark.parametrize("invert", [False, True])
+def test_isin_elements_span_several_chunks_per_core(invert, device):
+    grid = device.compute_with_storage_grid_size()
+    elements = torch.arange(grid.x * grid.y * 2**17 + 37, dtype=torch.int64) % 1009
+    test_elements = torch.arange(0, 1009, 17, dtype=torch.int64)
+    _assert_int32_isin(elements, test_elements, invert, device)
+
+
+# More int32 test values than one L1 chunk holds; some elements match only in the partial final test chunk.
+@pytest.mark.parametrize("invert", [False, True])
+def test_isin_test_elements_span_several_chunks(invert, device):
+    test_elements = torch.arange(3 * 2**17 + 37, dtype=torch.int64) * 2
+    first, last = test_elements[:64], test_elements[-64:]
+    elements = torch.cat([torch.stack([first, last, first + 1], dim=1).flatten(), last[-5:]])
+    _assert_int32_isin(elements, test_elements, invert, device)
+
+
 @pytest.mark.parametrize(
     "case, message",
     [

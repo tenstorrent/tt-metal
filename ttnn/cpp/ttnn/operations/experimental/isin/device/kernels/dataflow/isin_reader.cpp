@@ -124,10 +124,10 @@ void kernel_main() {
         // for every subchunk of the test_elements stick
         for (uint32_t test_elements_subchunk_id = 0, test_elements_offset = 0;
              test_elements_offset < ctas.test_elements_size;
-             ++test_elements_subchunk_id, test_elements_offset += ctas.single_fetch_subchunk_size) {
+             ++test_elements_subchunk_id, test_elements_offset += ctas.test_elements_subchunk_size) {
             // same as for elements_subchunk_size
             const uint32_t test_elements_subchunk_size =
-                std::min(ctas.test_elements_size - test_elements_offset, ctas.single_fetch_subchunk_size);
+                std::min(ctas.test_elements_size - test_elements_offset, ctas.test_elements_subchunk_size);
             load_to_dfb(
                 dfb::test_elements,
                 test_elements_addr_gtor,
