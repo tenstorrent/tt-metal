@@ -188,8 +188,9 @@ _CHUNKED = {}
 # kernels zero g / beta of tokens >= n_valid themselves (replaces the host-built row mask and its multiplies).
 RT_HIST = os.environ.get("NEMO_GDP_RT_HIST", "1") == "1"
 # NEMO_GDP_CONV_CHUNK: channel_chunk_size of the prefill conv (qkv_causal_conv1d_silu; must divide 4224 = 132 tiles).
-# Outputs bit-identical for every chunk (gdp_convchunk); 192 vs 384: 0.545 vs 0.565 ms at 8192, 0.154 vs 0.173 at 2048
-CONV_CHUNK = int(os.environ.get("NEMO_GDP_CONV_CHUNK", "384"))
+# Default 64 after gdp_convchunk2 (2ffc067): outputs bit-identical for every chunk; ms at 8192 / 2048: 384 0.563 / 0.171,
+# 192 0.550 / 0.152, 128 0.527 / 0.147, 96 0.519 / 0.144, 64 0.483 / 0.135 (2112 does not fit L1)
+CONV_CHUNK = int(os.environ.get("NEMO_GDP_CONV_CHUNK", "64"))
 
 
 def _chunked(mesh):
