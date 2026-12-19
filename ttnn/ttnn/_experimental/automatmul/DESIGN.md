@@ -14501,6 +14501,24 @@ and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6`
   The path (peers / DIRECT / MCAST) is the cheapest by max(resident, stream from a0); GCB5's peers-vs-DIRECT rule is
   kept, and MCAST is taken when its total and its a0 are both no later. Info: in0_direct (2 = MCAST), in0_mcg, mc_hops,
   t_a0_us. Hook PIPE_IN0MODE=peer|direct|mcast forces the path (the A/B).
+- **GMC: gather_in0 in K order, the shards read once and multicast (gcb_in0.cpp AMM_IN0_GMC; round 2).** The direct
+  gather is link-bound: every reader takes R - 1 shards over the ring's NoC1 links. Now priced: the busiest link's bytes
+  on the column model's routes (noc::route, harvest-free; PipeShape g_link_b). For the Galaxy TG ring (3 x 8, 10 KB
+  shards) that is 860 KB, 13.4 k cycles, where the old price had R steps = 3.9 k (Galaxy 293450 measured 15-20 k). On
+  the worst core shard 0 is the last read, so compute and the pipe's first acks wait. When the ring is one rectangle,
+  one sender (the rectangle's corner for the kernel's NoC) reads shard k from owner k in K order and multicasts each
+  one with the landed count, as MCAST does. Each owner then serves one copy, and shard 0 lands everywhere after one read
+  and one multicast. Priced (rt + max(R step + mcb, R mcb) + trip; mcb = the shard's mc_unlinked + the count's
+  mc_packet) and taken when its resident price and its last landing are no later: tg_ff2 (~11.6 k vs 13.4 k, shard 0 at
+  ~0.5 k) takes it; tg_ff1 (6 KB shards: direct 8.1 k, GMC ~9.9 k) keeps the direct gather; ring order (stream_in1)
+  keeps it (core i needs its own shard first). One semaphore (the count) is declared for it. Plant: PIPE_MCPLANT with
+  GMC. Hook PIPE_GMC=0|1.
+- **The senders' shared links in the window's price (GCB5-1, round 2).** Worker-sender pipes: per K block every sender
+  writes one entry to each receiver. The busiest NoC0 link's bytes per block, on the column model's routes from the
+  senders to the receivers (snd_link_b), bound the period from below next to the sender's own writes and its channel.
+  wk_mcast_r2: the senders sit in one row, and the middle banks' writes cross that row's eastward links. Round 1's
+  zones: worker pairs end between 13 k and 29 k cycles, and tt-metal's lockstep ends all at ~29 k. Where the link
+  binds, both windows' periods equal the floor, and the tie keeps tt-metal's WIN 2 (round 1 ran WIN 1). Hook PIPE_WIN.
 - Hooks for attribution, debug only: PIPE_GKORD=1 makes gather_in0's K-order gather read shard 0 first (every ring core
   in K order) instead of its neighbour first. PIPE_NOBLKZ=1 builds compute without its per-block profiler zones (C_W0 /
   C_W1), so a profiled run's kernel spans compare with tt-metal's.
@@ -14548,7 +14566,30 @@ and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6`
   slot j only after slot j's ack. Automatmul's first acks wait for the gather's shard 0, and a sender serves its three
   receivers in order. PIPE_GKORD (shard 0 first everywhere) is the A/B of that mechanism.
 
-**Validation** (to fill: Galaxy / QB2 round 1, tree 8f36838eb42).
+**Validation.**
+- Galaxy round 1, 295567 (a09u14, tree 8f36838eb42; scripts /data/tcheda/ibwx/gcb6_scripts, gcb6_job.sh):
+  - test_pipe 69 / 69 as built and 69 / 69 forced MCAST (PIPE_IN0MODE=mcast).
+  - Races of 100k calls, activations alternating per call (pipe_race.py RACE_ALT_A), 0 bad: wk_mcast as built (MCAST),
+    PIPE_SWAP, L1 activation, forced MCAST, forced DIRECT, and wk_gather GKORD. The MCAST plant was caught: 4953 / 5000
+    bad, PCC 0.47.
+  - ABBA (traced, 200 calls, tt / amm / amm / tt x 3):
+
+    | cell | amm / tt |
+    |---|---|
+    | wk_mcast_r2, MCAST | 1.0048 |
+    | wk_mcast_r2, DIRECT | 1.0145 |
+    | tg_ff2 | 1.0134 |
+    | tg_ff2, GKORD | 1.0112 |
+    | tg_ff1 | 1.0007 |
+    | ring32_stream | 0.9948 |
+
+  - Profiles without the per-block zones (PIPE_NOBLKZ) disagree with the traced ABBA by up to 2 % (ring32: profiled
+    +1.9 %, traced -0.5 %): the profiler cannot attribute gaps of ~1 %.
+- Round 2, tree 87cd6d18b6f: offline gates vs 659ebfe9619: 0 / 332, 0 / 498, deterministic, planning max 75 ms, 551
+  accuracy unchanged, krn audit 0 / 830 exposed with fabric off and with FABRIC_BIT=1, krn diff 0. Mock 50 / 50 with
+  fabric off and with FABRIC_BIT=1 (+ GMC, GMC fabric + swap, GMC plant, the ring-64 gather by price). Device: Galaxy
+  round 2 and QB2 295568 (pending).
+- Round 1 offline (8f36838eb42):
 - Offline (base 659ebfe9619 vs 8f36838eb42): 0 / 332, 0 / 498 pick moves, deterministic, planning max 74 ms warm, 551
   accuracy unchanged. krn audit 0 / 830 exposed with fabric off and with FABRIC_BIT=1, krn diff 0. Mock JIT (mock P150)
   46 / 46 forms with fabric off and with FABRIC_BIT=1 (check_program_all_tables on every pipe program). The 12 new ones: MCAST DRAM / L1 interleaved,
