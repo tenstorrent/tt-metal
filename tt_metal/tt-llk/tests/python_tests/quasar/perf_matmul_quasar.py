@@ -12,6 +12,7 @@ from quasar.test_matmul_quasar import (
     QUASAR_DEST_HANDOFF_CASES,
     QUASAR_PERF_LONG_MATMUL_CASES,
     QUASAR_PERF_MATH_MATMUL_CASES,
+    QUASAR_TILE_MODE_MATMUL_CASES,
     _run_matmul_case,
 )
 
@@ -148,4 +149,51 @@ def test_perf_math_matmul_dest_handoff_quasar(
         is_perf=is_perf,
         perf_report=perf_report,
         repeat_blocks=repeat_blocks,
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(MATMUL_CASE_AXES, QUASAR_TILE_MODE_MATMUL_CASES),
+    run_types=PERF_RUN_TYPES_QUASAR,
+    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
+    is_perf=[True],
+    matmul_tile_mode=[True],
+)
+def test_perf_matmul_tile_mode_quasar(
+    perf_report,
+    input_tile_dimensions,
+    formats,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    rt_dim,
+    ct_dim,
+    kt_dim,
+    register_format_hint,
+    enable_direct_indexing,
+    unpack_transpose_faces,
+    run_types,
+    loop_factor,
+    is_perf,
+    matmul_tile_mode,
+):
+    _run_matmul_case(
+        input_tile_dimensions,
+        formats,
+        math_fidelity,
+        dest_sync,
+        dest_acc,
+        rt_dim,
+        ct_dim,
+        kt_dim,
+        register_format_hint,
+        enable_direct_indexing,
+        unpack_transpose_faces,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        matmul_tile_mode=matmul_tile_mode,
     )
