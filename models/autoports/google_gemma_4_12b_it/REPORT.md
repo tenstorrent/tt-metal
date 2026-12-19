@@ -1,4 +1,4 @@
-STATUS: current item: decode weight rings (28-block rings in P1/P4, cross-program ring preload P4->P1 and P2->P4) | started at: 2026-12-18T22:30Z | next item: served validation of the ring build, then P1 x hand-off from P4 | latest decode DRAM util @ b1/32K: 0.780 (78.0% of the DRAM floor; target 40%)
+STATUS: current item: served validation of ba572dbacc8 (28-block weight rings, P4->P1 and P2->P4 ring preloads) | started at: 2026-12-19T00:05Z | next item: P1 x hand-off from P4 (P1 waits ~10 µs for x) | latest decode DRAM util @ b1/32K: 0.795 (79.5% of the DRAM floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -12,26 +12,30 @@ through `tt/generator_vllm.py` (`serving/serve.sh MODEL=gemma4`).
 Floor = bytes each chip reads per step / 512 GB/s (`scripts/roofline.py`: bfp8 weights 5.80 GB + bfp8 LM head 0.535 GB
 per chip + bfp8 KV at the context; sliding layers read the 1024 window).
 
-Commit 9064e748ec4: buckets B <= 4 write the step's new K/V rows inside P2 (P1 packs bfp8 copies of its bf16 k/v
-outputs through the packer, P2 copies each user's row bytes into the cache tile it holds and writes it back; cache
-bit-identical to paged_update_cache), and P4's two all-reduces carry only the rows < B (7.7 KB instead of 123 KB at
-B=1). Columns: 5743e9847c0 (P4's x1/h multicasts split over both NoCs; P1 head norms reduced by the workers
-themselves; LM top-64 split between the writer and the compute's pack thread; rope tiles built once per step),
-0c011a21318 (rope tiles, LM row-max filter), 0de775d7a00 (fused attention P2, batch-invariant; kernel-config ring
-+32 KB), P2 alone (fcb423e4a87) and before P2 (stock SDPA decode + reshard + concat, not batch-invariant). 262144
-rows: page tables as vLLM keeps them (sliding groups hold only the window's blocks), measured with
-`DM_TEXT= DM_TIME=1:262144,4:262144` (`logs/v22_262k.log`, 5743e9847c0).
+Commit ba572dbacc8: the weight rings of P1 and P4 hold 28 blocks of 20 tiles (609 KB per worker; 11 reads stay in
+flight) so DRAM keeps streaming through P4's O -> gate/up exchange and P1's wait for x; each program's ring is its
+first circular buffer, so consecutive programs on the same cores find it at the same L1 address: P4 of layer i
+reads the first 8 blocks of layer i+1's P1 weights into its ring after its own last block (DRAM idles in P4's
+all-reduce / norm tail), and at B <= 2 P2 of a sliding layer reads the first 12 blocks of its P4's weights into P4's
+ring on P4's 24 cores (P2's workers avoid them), starting 14 µs in, after P2's own KV reads. The receiving program
+uses the blocks only if it finds the sender's tag (magic, layer) next to them, else it reads everything (P1 of
+layer 0, ablations, any other placement): outputs bit-identical. Earlier columns: 9064e748ec4 (new K/V rows written
+inside P2 for B <= 4 from P1's packer-made bfp8 rows; P4 all-reduces carry rows < B), 5743e9847c0 (P4 x1/h multicasts
+on both NoCs, P1 head norms on the workers, LM top-64 split, rope tiles once per step), 0c011a21318, 0de775d7a00
+(fused attention P2, kernel-config ring +32 KB), P2 alone (fcb423e4a87), before P2 (stock SDPA decode, not
+batch-invariant). 262144 rows: page tables as vLLM keeps them (sliding groups hold only the window's blocks),
+`DM_TEXT= DM_TIME=1:262144,4:262144`.
 
-| batch | context | ms/step | floor ms | DRAM util | tok/s total | 5743e9847c0 | 0c011a21318 | 0de775d7a00 | P2 alone | before P2 |
-|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 4096 | 16.87 | 12.61 | 0.747 | 59.3 | 17.97 | 18.88 | 18.85 | 19.48 | 19.39 |
-| 1 | 32768 | 17.41 | 13.10 | 0.752 | 57.5 | 18.52 | 19.44 | 19.40 | 20.04 | 20.19 |
-| 1 | 262144 | (22.88 at 5743e9847c0, not rerun yet) | 17.00 | (0.743) | | 22.88 | | | | |
-| 4 | 32768 | 19.82 | 15.30 | 0.772 | 201.8 | 20.73 | 21.55 | 22.06 | 22.69 | 23.71 |
-| 4 | 262144 (largest power-of-two batch that fits; 16 needs 38 GB KV per chip) | (37.71 at 5743e9847c0) | 30.89 | (0.819) | | 37.71 | | | | |
-| 16 | 4096 | 22.47 | 16.27 | 0.724 | 712.1 | 22.46 | 24.28 | 26.87 | 27.63 | 28.15 |
-| 16 | 32768 | 30.91 | 24.07 | 0.779 | 517.6 | 30.86 | 32.74 | 35.33 | 35.95 | 38.68 |
-| 16 | 262144 | does not fit: 38 GB KV per chip (16 x 262144 tokens) > 33.9 GB DRAM | 86.46 | | | | | | | |
+| batch | context | ms/step | floor ms | DRAM util | tok/s total | 9064e748ec4 | 5743e9847c0 | 0c011a21318 | 0de775d7a00 | P2 alone | before P2 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 4096 | 15.95 | 12.61 | 0.791 | 62.7 | 16.87 | 17.97 | 18.88 | 18.85 | 19.48 | 19.39 |
+| 1 | 32768 | 16.47 | 13.10 | 0.795 | 60.7 | 17.41 | 18.52 | 19.44 | 19.40 | 20.04 | 20.19 |
+| 1 | 262144 | (val20, below) | 17.00 | | | | 22.88 | | | | |
+| 4 | 32768 | 19.02 | 15.30 | 0.804 | 210.3 | 19.82 | 20.73 | 21.55 | 22.06 | 22.69 | 23.71 |
+| 4 | 262144 (largest power-of-two batch that fits; 16 needs 38 GB KV per chip) | (val20, below) | 30.89 | | | | 37.71 | | | | |
+| 16 | 4096 | 21.35 | 16.27 | 0.762 | 749.6 | 22.47 | 22.46 | 24.28 | 26.87 | 27.63 | 28.15 |
+| 16 | 32768 | 29.87 | 24.07 | 0.806 | 535.7 | 30.91 | 30.86 | 32.74 | 35.33 | 35.95 | 38.68 |
+| 16 | 262144 | does not fit: 38 GB KV per chip (16 x 262144 tokens) > 33.9 GB DRAM | 86.46 | | | | | | | | |
 
 Kernel-config ring: dispatch writes a program's binaries and runtime args into a ring in each core's L1 (default
 69 KB); when the ring is full the next program waits for the running one to finish before its setup starts. A traced
@@ -42,9 +46,15 @@ and b16, outputs identical; +96 KB gives nothing more.
 Traced step at b1/4K, one sliding layer (µs): P1 67 | KV update 6.5 + 6.5 | P2 28 | P4 255 (+ ~1 µs between programs
 after the ring change). Inside P4 (math RISC): O 18, all-reduce 1 15, rinv 4, x1 all-gather wait 11, gate/up 125,
 h all-to-all wait 14, down 65, all-reduce 2 15-27, rinv 4: the three matmul stages run at their DRAM floors (16 /
-122 / 61 µs) and the ~65 µs of exchange waits add on top. The P4 weight ring (261 KB per worker) covers ~12 µs of
-streaming, but a deeper ring (block 40 tiles) gained nothing: one core unpacks a bfp8 weight tile in ~64-70 cycles
-(~21 GB/s), so 24 workers consume weights only as fast as DRAM delivers them and cannot catch up after a wait. P1:
+122 / 61 µs) and the ~65 µs of exchange waits add on top. (Superseded, see the next paragraph: the deeper
+ring that gained nothing then used 40-tile blocks.)
+
+P4 at ba572dbacc8 (in-model stamps, `GEMMA4_P4_PROF_LAYER=6`, b1/4K, µs from start): attention in 3.8, O done 14.0,
+x1 ready 26.8, gate/up in 35.1, gate/up done 132, down in 156, down done 193.5, end 207.8 (229.6 with the 12-block
+ring and no preload). Gate/up reads 56 MB in ~100 µs, at the DRAM rate; with the reads stubbed out (timing
+ablation) it takes 88 µs at 12-block rings, the weight stream slowing the matmul ~27%. A one-core microbenchmark
+(`tests/probe_mm_unpack.py`, weights resident in L1): 29.7 cycles per bfp8 weight tile with matmul_tiles on 16-row
+activation tiles at HiFi2 (25.0 with matmul_block ct=2, 24.5 ct=4; LoFi changes nothing in P4: not math-bound). P1:
 projection 34 µs (its DRAM floor) after waiting 10 µs for x, then ~15-20 µs of norm round trip and rope.
 
 P4 at B=1 (9064e748ec4, `tests/test_post_attn.py` with P4_TH=16 as the model runs it): 232.3 µs (was 249.6 with
@@ -348,3 +358,8 @@ tt-inference-server test suite 560d03fc50f8.
 | why P4 in the model (249 µs at B=1) was slower than standalone (221): ablations (P4 only in the step 13.38 ms; alternating program objects, layers and x buffers, kernel-config ring, all_gather between iterations: all 221 standalone) and P4 stamps inside the model (GEMMA4_P4_PROF_LAYER) | 0.5 | 1.5 | cause: the standalone B=1 numbers used tile height 1; at the model's 16-row tiles each all-reduce moved 123 KB (send 4.5 µs + landing), so the chips waited ~20 µs per all-reduce; aligning the chips' P4 starts on the peer's ready (GEMMA4_P4_ALIGN) did not change it (kept off) |
 | P4 all-reduces carry rows < B only (workers stage / read 2 x B x 32 bytes per tile; landing rows >= B of cb_rem zeroed once) (expected -0.5 to -1 ms at b1 from the stamps) | 0.5 | 0.4 | kept: P4 B=1 249.6 -> 232.3 µs, B=4 236.1, B=16 unchanged (outputs identical); step b1/4K 17.53 -> 16.87, b1/32K 18.06 -> 17.41, b4/32K 20.41 -> 19.82; decode KL identical |
 | P2 sliding splits per (user, kv head) 2 / 4 / 8 (`tests/test_attn.py` AT_SPLITS) | 0.3 | 0.3 | kept 4: S=8 B=1 31.7 vs 33.5 µs but B=4 43.6 vs 36.1; S=2 B=16 81.8 vs 83.4 but B=1 43.1. The split count cannot depend on B (batch invariance), so no net gain |
+| matmul unpack microbenchmark (`tests/probe_mm_unpack.py`: one core, weights resident in L1, 16-row activation tiles) to bound a P4 gate/up compute rewrite | 0.3 | 0.4 | matmul_tiles 29.7 cycles per bfp8 weight tile at HiFi2, matmul_block ct=2 25.0, ct=4 24.5 (LoFi 17.5 at ct=4); in P4 gate/up costs ~63 cycles per tile with LoFi or HiFi2 alike: not the math. Rewrite not built (next rows) |
+| P4 ablations (standalone, B=1, th=16; `GEMMA4_P4_ABL`): GELU stubbed; DRAM reads stubbed (NOREAD); gate/up packed straight from DEST (GUMM) | 0.3 | 0.5 | GELU: no change (gate/up 112 µs); NOREAD: gate/up 112 -> 88, down 52 -> 36, P4 233 -> 185 µs; GUMM: 112 (with reads), 73 (with NOREAD). Gate/up reads 56 MB in 112 µs (~500 GB/s): DRAM-bound with the stream slowing the matmul ~27%; the reader's "ring-full stall" counter counts waits with 11 reads still in flight, not DRAM idle (my earlier reading of it as compute-bound was wrong). Remaining DRAM-idle windows: O -> gate/up exchange (~10 µs once the 12-block ring is full) and the tail after down (~15 µs) |
+| P1 ring preload by P4 (separate L1 buffer at the next P1 ring's address, tag-checked; expected -0.35 to -0.55 ms from the tail) | 1.0 | 0.9 | -0.06 ms b1, -0.18 b16: P1 waits ~10 µs for x with a full 12-block ring, so its reader idles anyway. Ablation `DM_ABLATE=xmc` (x multicast skipped, timing only): with the preload 16.52 vs 16.91 ms at b1/4K, without it no change. Superseded by the next row |
+| 24- then 28-block weight rings in P1 and P4 (11 reads in flight), the P1 preload written into P4's own ring after its last block (no extra L1; expected -0.9 ms at b1) | 0.7 | 0.8 | kept: b1/4K 16.87 -> 16.26, b1/32K 17.41 -> 16.79, b4/32K 19.82 -> 19.04, b16/4K 22.47 -> 21.37, b16/32K 30.91 -> 29.85; outputs identical. Sweep (b1/4K, b16/4K ms): ring 24 + preload 14 blocks 16.56 / 21.56, preload 8 16.25 / 21.53, preload 20 17.01 / 21.84 (the tail grows), no preload 16.46 / 21.84, ring 28 + preload 8 16.26 / 21.36, ring 32 16.26 / 21.35 |
+| P2 -> P4 ring preload: sliding P2 at B <= 2 reads P4's first blocks into P4's ring on P4's 24 cores (P2 workers placed elsewhere; tag-checked; expected -0.8 to -1 ms at b1 from ~20 µs of idle DRAM per sliding P2) | 1.5 | 1.6 | kept at K=12 blocks, 14 µs start delay, B <= 2: b1/4K 16.30 -> 15.95, b1/32K 16.83 -> 16.47, b2/4K 16.45 -> 16.06; outputs identical. P4 alone drops 22 µs with 20 blocks but P2 grows more when the preload starts with it (its KV reads queue behind ~1.3 MB per bank: K=20 16.99, K=12 16.51 without delay); B=4 slower with every setting (17.03-17.92 vs 16.86). The delay is a fixed time tuned on P2's sliding-layer duration at B <= 2 (known limit) |
