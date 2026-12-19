@@ -1,4 +1,4 @@
-STATUS: current item: release candidate (RC) decode base 405b19b + bucket default ab84ad63efe; open RC items: kring default (1M L1), compile-flag default flip (warm all served shapes), fp8idx default | started 2026-12-18T23:10Z | next: RC served job (API tests, bench, gpqa198, swe100 at B=16) | short evals done: gpqa10 10/10, swe-short 1/2 | decode DRAM util (b1, 32K): 0.703 (5.584 ms/step, decode_buckets6 at 405b19b)
+STATUS: current item: RC served job (API tests, bench, gpqa198, swe100 at B=16) at RC commit 30b22d07042 (decode: fused MQA B=1/B=16, kring, fp8 indexer, qfast, klnx, MoE EPB16=4; prefill: RT_LAST + warm-up buckets); waiting on rc_decode2 first | started 2026-12-19T06:25Z | next: fix what the evals find; B=1 MoE gap; batched prefill; decode-side served re-captures (served_diag2) | decode DRAM util (b1, 32K): 0.703 (5.584 ms/step, decode_buckets6 at 405b19b; re-measured by rc_decode2)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -264,6 +264,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 06:2xZ warmcheck (5f4ba2d): with RT_LAST, 0 new programs and 0 re-captures after warm-up over the bench pattern and
+  all 123 replayed served_warm prefill calls (46 programs / 33 re-captures without it: ttnn.slice keyed on the last
+  position, ttnn.concat keyed on input aliasing); last-token hidden bit-identical. RT_LAST + PREFILL_BUCKETS +
+  P0_BUCKETS + SNAP_RTCOPY DEFAULT (203d0c1875e). One re-capture per server remains (second warm-up pass, ~80 ms).
+  The 37 programs at the first served B=16 decode do not reproduce outside the server (served_diag2 names them).
 - 05:5xZ serving/eval_job.sh and serve.sh took their scripts and tools (serve.sh, compat shims, api_tests.sh,
   served_bench.py, run_evals.sh, make_model_dir.py) from the live tree, not the snapshot (found by the sampling
   agent). The model code itself was always the snapshot's (serve.sh puts $SNAP first on PYTHONPATH). Fixed: both
