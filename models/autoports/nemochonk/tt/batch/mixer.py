@@ -77,7 +77,16 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
         assert tiled and rows == 8 and not scatter
     if defer_state:
         assert overlap and paired_conv and not scatter and not getattr(stage, "local_input", False)
-    readout = [("NEMO_TILED_READOUT", str(rows))] if tiled else []
+    trial = TRIALS[b.mixed_w1] if protected else None
+    tall = trial and trial.tall
+    ring = [("NEMO_BATCH_RING", "3")] if trial and trial.ring else []
+    if tall or ring:
+        assert paired_protected and tiled and not pull_readout and not scatter
+        assert batch_gather == 5 and not trial.unpack and stage.inflight == 2
+    # The paired recurrence still processes two users per worker. W1 and
+    # W2 can use one 16-row activation tile and a 16-row collector stride.
+    projection_rows = 16 if tall else rows
+    readout = [("NEMO_TILED_READOUT", str(projection_rows))] if tiled else []
     if pull_readout:
         readout.append(("NEMO_PULL_READOUT", "1"))
     if tail_state:
@@ -98,7 +107,6 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
     profile = (stage.index_timing if sparse else getattr(stage, "batch_profile", None)) if batch == 16 else None
     timing = [("NEMO_PROFILE", str(profile.buffer_address()))] if profile is not None else []
     depth = 4 if sparse else getattr(stage, "batch_depth", 6 if six_deep else stage.depth)
-    trial = TRIALS[b.mixed_w1] if protected else None
     placed = None
     if trial:
         assert layer.shadow_v and paired_protected and layer.readers == 4
@@ -216,7 +224,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
                 early[owner] = (col, ready[h::6])
             for kernel in fragment:
                 kernel.defines = [*kernel.defines, ("NEMO_EARLY_GATE", "1"), ("NEMO_PIPELINED", "1")]
-    groups = batch // rows
+    groups = batch // projection_rows
     up = layer.cols
     down = 12 // layer.readers
     dk = stage.out_k
@@ -264,11 +272,28 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
 
     def build(partial=None):
         def activation(index, count):
-            return workers._cb(index, BF16, 64 * rows, count * groups, tiny=True, rows=rows)
+            return workers._cb(index, BF16, 64 * projection_rows, count * groups, tiny=True, rows=projection_rows)
 
         reader, wcbs = layer.weight_reader(
             workers, depth, early=early, waves=waves, rebalance=rebalance, defer=defer_w2, pace=pace
         )
+        if ring:
+            assert pace and chunk == 12 and down * dk == 36
+            # Each worker reads W1 in exactly one format. The shared
+            # allocation gives 32 low or 17 high slots. W2 can arrive
+            # before all W1 inputs have been consumed, so keep it separate.
+            wcbs = [
+                ttnn.CBDescriptor(
+                    total_size=384 * 1088,
+                    core_ranges=workers.cores,
+                    format_descriptors=[
+                        ttnn.CBFormatDescriptor(buffer_index=1, data_format=ttnn.bfloat8_b, page_size=1088),
+                        ttnn.CBFormatDescriptor(buffer_index=19, data_format=BF16, page_size=2048),
+                    ],
+                ),
+                workers._cb(3, BF16, 2048, down * dk),
+            ]
+            reader.defines = [*reader.defines, *ring]
         if trial and trial.placement != "default":
             # A different logical BF16 slot changes which physical cores
             # have three peer arguments. Give these layouts distinct program
@@ -305,7 +330,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
         writer = ttnn.KernelDescriptor(
             kernel_source=str(gdp.HERE / "striped.cpp" if striped else HERE / "transport.cpp"),
             core_ranges=workers.cores,
-            compile_time_args=[up, down, dk, rows, batch, stage.in_width]
+            compile_time_args=[up, down, dk, projection_rows, batch, stage.in_width]
             + (ttnn.TensorAccessorArgs(profile).get_compile_time_args() if timing else []),
             runtime_args=writer_args(partial) if release else wt,
             defines=(
@@ -342,6 +367,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
             + flush
             + divide
             + grouped
+            + ring
             + prefix
             + ([("NEMO_STRIPE_UNPACK", "1")] if stripe_unpack else []),
             config=compute(),

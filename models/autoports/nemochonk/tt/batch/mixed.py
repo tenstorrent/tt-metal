@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""B16 protected GDP projection trials. Depth counts twelve-tile BFP8_B reads."""
+"""B16 protected GDP projection trials. Depth counts tagged BFP8_B slots."""
 
 from typing import NamedTuple
 
@@ -10,6 +10,8 @@ class Projection(NamedTuple):
     depth: int
     placement: str = "default"
     unpack: bool = False
+    tall: bool = False
+    ring: bool = False
 
 
 TRIALS = {
@@ -18,6 +20,9 @@ TRIALS = {
     "near": Projection(6, "near"),
     "row": Projection(6, "row"),
     **{f"row{n}": Projection(n, "row") for n in (8, 10, 12)},
+    "row12_ring": Projection(12, "row", ring=True),
+    "row12_tall": Projection(12, "row", tall=True),
+    "row12_tall_ring": Projection(12, "row", tall=True, ring=True),
     "stripe": Projection(6, unpack=True),
     "depth10_stripe": Projection(10, unpack=True),
     **{f"row{n}_stripe": Projection(n, "row", True) for n in (8, 10, 12)},

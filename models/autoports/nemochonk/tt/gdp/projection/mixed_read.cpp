@@ -17,12 +17,18 @@ void stream() {
     constexpr uint32_t depth = protect ? 8 : get_compile_time_arg_val(3);
     const bool aux = get_arg_val<uint32_t>(5) == 4;
 #elif defined(NEMO_VALUE_DEPTH)
-    // The high stream shares CB19 with W2. It must wrap exactly before
+    // By default the high stream shares CB19 with W2. It must wrap exactly before
     // the entire 36-tile W2 stripe is read back into the same buffer.
     constexpr uint32_t depth = protect ? NEMO_VALUE_DEPTH : get_compile_time_arg_val(3);
     static_assert(!protect || (up_tiles % (chunk * depth) == 0 && chunk * depth >= down_tiles));
 #else
     constexpr uint32_t depth = protect ? 4 : get_compile_time_arg_val(3);
+#endif
+#ifdef NEMO_BATCH_RING
+    // Keep tags in [1, 15]. The larger W1 ring wraps independently.
+    static_assert(depth >= 3 && depth <= 15 && chunk == 12 && up_tiles == 480 && down_tiles == 36);
+    constexpr uint32_t slots = protect ? 17 : 32;
+    uint32_t write_slot = 0;
 #endif
     constexpr uint32_t panels = get_compile_time_arg_val(4);
     constexpr uint32_t cb = protect ? 19 : 1;
@@ -166,8 +172,15 @@ void stream() {
                 addr = static_cast<uint32_t>(peer);
             }
 #endif
+#ifdef NEMO_BATCH_RING
+            static_assert(panels == 1 && slots * bytes == 384 * 1088);
+            const uint32_t dst = base + write_slot * bytes;
+            write_slot = write_slot + 1 == slots ? 0 : write_slot + 1;
+#else
+            const uint32_t dst = base + (next - 1) * bytes;
+#endif
             for (uint32_t off = 0; off < bytes; off += packet) {
-                noc_async_read_one_packet_with_state_with_trid(addr, src + off, base + (next - 1) * bytes + off, next);
+                noc_async_read_one_packet_with_state_with_trid(addr, src + off, dst + off, next);
             }
 #ifdef NEMO_GDP_INFLIGHT
             if (++held == NEMO_GDP_INFLIGHT) {
@@ -219,10 +232,15 @@ void stream() {
 #endif
     // The whole down matrix fits in a single 72 KiB CB. Republish it for
     // every output panel without rereading DRAM.
-    cb_reserve_back(19, down_tiles);
-    noc_async_read(down + get_arg_val<uint32_t>(5) * down_tiles * 2048, get_write_ptr(19), down_tiles * 2048);
+#ifdef NEMO_BATCH_RING
+    constexpr uint32_t down_cb = NEMO_BATCH_RING;
+#else
+    constexpr uint32_t down_cb = 19;
+#endif
+    cb_reserve_back(down_cb, down_tiles);
+    noc_async_read(down + get_arg_val<uint32_t>(5) * down_tiles * 2048, get_write_ptr(down_cb), down_tiles * 2048);
     noc_async_read_barrier();
-    cb_push_back(19, down_tiles);
+    cb_push_back(down_cb, down_tiles);
 #ifndef NEMO_PROTECT_V
     for (uint32_t panel = 1; panel < panels; ++panel) {
         cb_reserve_back(19, down_tiles);

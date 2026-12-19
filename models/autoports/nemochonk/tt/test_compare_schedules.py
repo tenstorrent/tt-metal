@@ -132,6 +132,15 @@ class Compare(unittest.TestCase):
 
         model = SimpleNamespace(boundary=SimpleNamespace(mixed_w1="control"))
         plans = schedules.plan("mixed", 16, [32768])
+        tall = schedules.plan("row_tall", 16, [32768])
+        self.assertEqual([k for k, v in tall], ["row12", "row12_ring", "row12_tall", "row12_tall_ring"])
+        for i, pair in enumerate(tall):
+            self.assertIn(pair, plans)
+            trial = TRIALS[pair[0]]
+            self.assertEqual((trial.depth, trial.placement, trial.unpack), (12, "row", False))
+            self.assertEqual((trial.tall, trial.ring), (bool(i & 2), bool(i & 1)))
+        with self.assertRaises(ValueError):
+            schedules.plan("row_tall", 8, [32768])
         rows = schedules.plan("row_depth", 16, [32768])
         self.assertEqual([k for k, v in rows], ["control", "row10", "row12", "row12_stripe"])
         for pair in rows:

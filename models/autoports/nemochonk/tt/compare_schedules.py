@@ -29,6 +29,7 @@ MODES = (
     "mixer",
     "mixed",
     "row_depth",
+    "row_tall",
     "joint",
     "batched_ahead",
     "batch_residual",
@@ -132,6 +133,11 @@ def plan(mode, batch, contexts):
         if batch != 16:
             raise ValueError("Boundary retention requires B16")
         return [("control", {}), *((f"retain{m}", {"B.retain_decode": m}) for m in (1, 2, 3))]
+    if mode == "row_tall":
+        if batch != 16:
+            raise ValueError("Paired row projections require B16")
+        names = ("row12", "row12_ring", "row12_tall", "row12_tall_ring")
+        return [(name, {"B.mixed_w1": name}) for name in names]
     if mode == "row_depth":
         if batch != 16:
             raise ValueError("Row depth requires B16")
@@ -315,7 +321,7 @@ def run(model, args, replay):
         replay(model, args, None)
         return
     cases = plan(args.compare_schedules, args.batch, args.contexts)
-    if args.compare_schedules in ("mixed", "row_depth"):
+    if args.compare_schedules in ("mixed", "row_depth", "row_tall"):
         mixed = [
             layer for kind, layer in zip(model.pattern, model.layers, strict=True) if kind == "M" and layer.shadow_v
         ]

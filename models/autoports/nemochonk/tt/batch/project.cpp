@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Two row groups of eight suffice for sixteen users. The weight stream is
+// Use two groups of eight or one group of sixteen. The weight stream is
 // shared between groups. Accumulate independently in DST until K is complete.
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -34,7 +34,11 @@ void kernel_main() {
         const uint32_t kt = pass ? dk : 96;
 #ifdef NEMO_BFP_UP
 #ifdef NEMO_PROTECT_V
+#ifdef NEMO_BATCH_RING
+        const uint32_t weight = pass ? NEMO_BATCH_RING : (get_arg_val<uint32_t>(0) ? 19 : 1);
+#else
         const uint32_t weight = pass || get_arg_val<uint32_t>(0) ? 19 : 1;
+#endif
 #else
         const uint32_t weight = pass ? 19 : 1;
 #endif

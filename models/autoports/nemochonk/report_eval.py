@@ -9,6 +9,26 @@ from .serving.review import review
 from .serving.scan import scan
 
 
+def breakdown(raw, audited):
+    levels = raw["by_difficulty"]
+    if not levels or levels.keys() != audited["by_difficulty"].keys():
+        raise ValueError("Missing or different difficulty levels")
+    for result in (raw, audited):
+        for field in ("n", "correct"):
+            if sum(r[field] for r in result["by_difficulty"].values()) != result["overall"][field]:
+                raise ValueError(f"Difficulty counts disagree on {field}")
+    for level, original in levels.items():
+        score = audited["by_difficulty"][level]
+        n = score["n"]
+        if not (n == original["n"] and n > 0 and 0 <= score["correct"] <= original["correct"] <= n):
+            raise ValueError(f"Inconsistent audit for {level}")
+        for grade in (score, original):
+            low, high = grade["wilson_95"]
+            if not 0 <= low <= grade["rate"] == grade["correct"] / n <= high <= 1:
+                raise ValueError(f"Invalid confidence interval for {level}")
+        yield level, original, score
+
+
 def measurements(root):
     report = analyze(root, {})
     task = report["task"]
@@ -49,6 +69,7 @@ def measurements(root):
         task=task,
         score=score,
         original=original,
+        levels=list(breakdown(data["raw"], data["audited"]) if swe else breakdown(data, data)),
         ttft=ttft,
         rate=rate,
         host=host,
@@ -74,6 +95,18 @@ def render(items):
         )
     yield ""
     yield "Wall includes prompt processing and agent tool calls. SWE verification runs separately. Per-user decode rates exclude the first token. GPQA uses client stream timestamps and SWE uses server request timings."
+    yield ""
+    yield "| Run | Difficulty | Raw | Raw 95% Wilson | Audited | Audited 95% Wilson | Card |"
+    yield "|---|---|---:|---:|---:|---:|---:|"
+    for row in items:
+        for level, original, audited in row["levels"]:
+            line = f"| {row['task']} {row['name']} | {level} |"
+            for grade in (original, audited):
+                low, high = grade["wilson_95"]
+                line += f" {grade['correct']}/{grade['n']} | {low:.2%}–{high:.2%} |"
+            yield line + " — |"
+    yield ""
+    yield "No matching card scores were found for these tasks. See [evaluation setup](eval/notes.md)."
     yield ""
     yield "| Run | Workers | Prompt | Cached | Recomputed beyond misses | Preemptions | Outside HTTP (s) | Reply flags |"
     yield "|---|---:|---:|---:|---:|---:|---:|---|"
