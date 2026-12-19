@@ -1,4 +1,4 @@
-"""The checkpoint config's fp8 indexer inputs (opt-in NEMOCHONK_MQA_FP8IDX=1 = cache.IDX_FP8: kI cache in bf16 holding
+"""The checkpoint config's fp8 indexer inputs (default, NEMOCHONK_MQA_FP8IDX = cache.IDX_FP8, =0 off: kI cache in bf16 holding
 fp8-qdq'd keys, qI quantized before scoring; one switch for prefill, decode and the cache format).
 
 reference/model.py Reference.mqa with act_quant: qI = fp8_qdq_groups(qI, 128, floor=1e-10) (per token and head),
@@ -25,7 +25,7 @@ GROUP = 128
 
 
 def enabled() -> bool:
-    return os.environ.get("NEMOCHONK_MQA_FP8IDX", "0") != "0"
+    return os.environ.get("NEMOCHONK_MQA_FP8IDX", "1") != "0"
 
 
 def qdq_rows(x):

@@ -423,7 +423,7 @@ def _mqa_prefill_sparse(w, h, caches, page_table_row, start_pos, n_valid=None, *
     n_valid = T0 if n_valid is None else n_valid
     assert T0 % 32 == 0 and 1 <= n_valid <= T0 and start_pos >= 0
     # the sparse indexer kernels (idx_pass.cpp) read bfp8_b key tiles and quantize no queries yet
-    assert not C.IDX_FP8, "NEMOCHONK_SPARSE_PREFILL with NEMOCHONK_MQA_FP8IDX: not built yet"
+    assert not C.IDX_FP8, "NEMOCHONK_SPARSE_PREFILL is not built for the fp8 indexer (default): set NEMOCHONK_MQA_FP8IDX=0"
     st = stable.enabled()
     ck = _hifi(_fid("PROJ"))
     a = start_pos % 32

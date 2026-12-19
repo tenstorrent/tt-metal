@@ -8,9 +8,10 @@ Per layer and chip:
   kv  : ROW_MAJOR bf16 [num_blocks * 32, 512], one 1 KB page per token: [K (256) | V (256)].
         Position p: chip (p % B) // 32, row  page_table[p // B] * 32 + p % 32  (B = 32 * nd).
         Row-major so the decode attention gathers one contiguous 1 KB read per selected token.
-  idx : TILE [num_blocks, 1, 32, 128], the LayerNormed indexer keys: one tile row (4 tiles) per block. bfp8_b by
-        default; NEMOCHONK_MQA_FP8IDX=1 (IDX_FP8, read once at import; one switch for prefill, decode and this
-        format): bf16 holding the checkpoint's fp8 e4m3 keys (fp8idx.qdq_rows of bf16(kI), exact in bf16).
+  idx : TILE [num_blocks, 1, 32, 128], the LayerNormed indexer keys: one tile row (4 tiles) per block. Default
+        (IDX_FP8, NEMOCHONK_MQA_FP8IDX, read once at import; one switch for prefill, decode and this format): bf16
+        holding the checkpoint's fp8 e4m3 keys (fp8idx.qdq_rows of bf16(kI), exact in bf16); NEMOCHONK_MQA_FP8IDX=0:
+        bfp8_b (the old indexer).
 Bytes per token per layer: 1160 (bfp8_b idx) or 1280 (bf16 idx) over the mesh, / nd per chip.
 
 The paged-copy op (page_copy_role.cpp) fills a cache from contiguous rows/tiles (each chip writes its own positions)
@@ -32,7 +33,7 @@ KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 KV_ROW = 512  # [K | V] bf16
 IDX_D = 128
 KV_ROW_BYTES = KV_ROW * 2
-IDX_FP8 = os.environ.get("NEMOCHONK_MQA_FP8IDX", "0") != "0"
+IDX_FP8 = os.environ.get("NEMOCHONK_MQA_FP8IDX", "1") != "0"
 IDX_DTYPE = ttnn.bfloat16 if IDX_FP8 else ttnn.bfloat8_b
 IDX_TILE_BYTES = 2048 if IDX_FP8 else 1088  # bf16 / bfp8_b tile
 N_MQA_LAYERS = 8
