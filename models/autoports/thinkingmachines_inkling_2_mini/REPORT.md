@@ -1,4 +1,4 @@
-Current item: integrate exact carry on offset-nine compact visits | started 2026-12-19 02:53:55 UTC | next: validate 1M prompt traces and locate the first B1 difference | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: fit additional prompt traces by measuring live state storage | started 2026-12-19 02:55:31 UTC | next: verify B1 branch arithmetic then time the selected variants | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3645,3 +3645,5 @@ da913b7bf99 passed nine host tests including all 30 stage-to-decode comparisons.
 | Global 1048448 B1 | 8608.61 | 16905.10 | 25288.15 | 15553.31 | 16067.30 | 24419.36 | 14686.41 |
 
 Four global and twenty local compact visits project a .328 ms B1 gain at the target and 5.665 ms at 1M with small heads. The 32-word group loses at every point. Select 64-word carry only on the six-plane banks. No physical encoding or wide arithmetic change. Estimate .015 agent h for integration and independent transition tests.
+
+2c22ddcfa71 passed ten host checks. **Prompt storage and length selection.** A dry run of the actual visit schedule uses seven of ten allocated residual states at peak, visits 25–29 and 37–41. With 5472 prompt rows, releasing the three unused tensors frees 151289856 bytes per rank before allocator rounding. The remaining two controller inputs, saved blocks, current input, loop entry and output must never alias. Keep the selection of the first free slot. Enumerate independent traces in 32-token units including exact power-of-two requests. Over lengths 32 to 2048 current seven widths take 193 launches and up to six per request. Additional 96, 160, 192, 224, 736 widths with minimum-count decomposition take 136 and at most three while retaining the same amount of padding. This projects 300 launches vs 419 on the 139 recorded requests, saving 37 relative to the 10-width plan and ~.06 h per 100 trials at .12 s per avoided launch. Estimate .045 h agent and .10 h device if memory and trace predictions hold. Use width-specific checks including partial first and last pages and the next decode at the same absolute position.

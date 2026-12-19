@@ -24,6 +24,7 @@ from ..moe.prefill.program import launch as experts
 from ..roofline import VISITS
 from ..tail import LOCAL
 from ..wide_reduce import WideReduce
+from .lengths import LIVE_STATES
 from .output import project
 from .program import front
 
@@ -346,7 +347,11 @@ class Prompt:
             self.late.variant = visit_schedule(self.workspace.variant, self.boundary)
             if self.first_compact:
                 self.workspace.variant = visit_schedule(self.workspace.variant, self.first_compact)
-        self.states = [self.workspace.allocate() for _ in range(10)]
+        # Slots are assigned below by first-fit liveness, independently
+        # of the number of spare tensors. The first seven suffice even
+        # across the two visits that reinstate the saved loop entry.
+        slots = LIVE_STATES if "INK_PROMPT_SLOTS" in variant else 10
+        self.states = [self.workspace.allocate() for _ in range(slots)]
         self.tokens = backbone.tail.replicate(torch.zeros(1, rows, dtype=torch.int32), ttnn.int32)
         self.hybrid = hybrid
         self.tables = [

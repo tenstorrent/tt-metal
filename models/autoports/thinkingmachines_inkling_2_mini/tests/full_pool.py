@@ -61,7 +61,12 @@ def check_extra_widths(model, widths):
     baseline = copy(g.sequence)
     baseline.widths = WIDTHS
     start = 37
-    for width in widths:
+    checks = list(widths)
+    if 736 in widths:
+        # Exercise combinations selected by the table, as well as each
+        # isolated trace. Deliberately cross a partial physical page.
+        checks.extend([480, 960, 1984])
+    for width in checks:
         end = start + width - 9
         tokens = torch.arange(end + 1, dtype=torch.int32)
         count = (end + BLOCK) // BLOCK
@@ -158,7 +163,9 @@ def run(mesh, flags, extra=()):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variant", nargs="+", required=True, choices=VARIANTS)
-    parser.add_argument("--extra-widths", type=int, choices=(96, 192, 384, 768, 1536), nargs="+", default=())
+    parser.add_argument(
+        "--extra-widths", type=int, choices=(96, 160, 192, 224, 384, 736, 768, 1536), nargs="+", default=()
+    )
     args = parser.parse_args()
     flags = tuple(args.variant)
     logging.basicConfig(level=logging.INFO)

@@ -11,6 +11,7 @@ import ttnn
 from ..hybrid_layout import GROUPS
 from ..tail import LOCAL
 from .graph import Prompt, correction_buffer
+from .lengths import EXTRA_WIDTHS, select
 
 log = logging.getLogger(__name__)
 
@@ -32,7 +33,9 @@ class Sequence:
         self.net = backbone
         self.hybrid = hybrid
         self.widths = tuple(n for n in sorted(set(widths)) if n <= context)
-        if not set(self.widths).issubset(WIDTHS):
+        compact = "INK_PROMPT_SLOTS" in variant
+        self.choose = select if compact and 32 in self.widths else choose
+        if not set(self.widths).issubset((*WIDTHS, *EXTRA_WIDTHS) if compact else WIDTHS):
             raise ValueError(widths)
         # Every live replay output must predate the first capture.
         # Allocate one exact shape per possible packed tail projection.
@@ -83,7 +86,7 @@ class Sequence:
             raise ValueError(ids.shape)
         cursor = 0
         while cursor < len(ids):
-            width, n = choose(len(ids) - cursor, self.widths)
+            width, n = self.choose(len(ids) - cursor, self.widths)
             part = ids[cursor : cursor + n]
             at = start + cursor
             if width == 16:
