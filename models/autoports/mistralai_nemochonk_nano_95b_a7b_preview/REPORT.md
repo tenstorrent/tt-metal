@@ -238,6 +238,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 01:4xZ RC blocker (smoke_sampling2 at 05676b6dfc5, serve.sh defaults: MAX_MODEL_LEN 1048576, buckets 1,16): the
+  real server dies in its decode warm-up, fused MQA decode static CBs on cores 0-0..8-0 end at 1431424 and clash
+  with the bucket-1 residents at 1222400 (318.2 KB of the 320 KB contract). decode_buckets6 built at a smaller max
+  context and passed. The contract check missed it (it runs at first enqueue, not at build). Framework + MQA decode
+  agents on it; served_prof / sampling smoke rerun at served_b16's layout (bucket 16, 65536) meanwhile. The
+  sampler part passed (test_sampler_card at the merge v3 default). ar_l1s requeued as ar_l1s2 with one bucket.
 - 01:3xZ served L1 clash found (l1dump at 4c4d3ecb082): the allocator table (bank offsets, base 178112) shows the
   prefill warm-up adding 116 x 64 B L1 blocks per bank right below the decode residents (absolute 1350016-1353472),
   and the decode build 10 more down to 1349376 = the clash address. Owner: ttnn.all_reduce (tt/common.py, every
