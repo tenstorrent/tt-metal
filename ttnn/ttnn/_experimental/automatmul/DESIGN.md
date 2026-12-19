@@ -13801,13 +13801,23 @@ is in the plan key and the program hash, and automatmul's own in0 sender (`AMM_I
 prefix (page row Kp_t + k ibw + w) or the suffix (page row (Kt - Kp_t) + k ibw - Kp_t + w); runtime args 8 / 9: the
 suffix's address and the core's first row. Every K block lies in one tensor: the planner (`CandKw::kspl`) keeps only
 2D candidates with automatmul's sender whose ibw divides Kp_t, priced as any call; the call is forced to 2D (as F22). The
-suffix is read by read_pages' own loop (the same AMM_IN0_RD / L1 read, command size, NoC and banks), so the DRAM door
-and response-VC audit model of the sender covers it: both tensors are required interleaved (DRAM or L1) in one buffer
-type and dtype, TILE 32x32, with the same leading dims and M, the prefix's K whole tiles. Refused (ValueError): a prefix
-K that is not whole tiles, sharded / row-major / tiny-tile parts, transpose_a, in0_column_offset, output chunks, the
-fused addcmul in the matmul, SwiGLU, batched / sparse weights; more than two tensors. Without the define the in0 sender
-is unchanged. Test: `test_automatmul_ccl_bias.py::test_rs_two_tensor` (S 256 / 1024, Kp 512 / 384 of 1024, a bias) and
-`test_rs_two_tensor_refused`.
+suffix is read by read_pages' own loop (the same AMM_IN0_RD / L1 read, command size and NoC), so the DRAM door and
+response-VC audit model of the sender covers it. Each tensor sits on its own padded tiles (a prefix K that is not a
+multiple of 32 against a weight padded per segment, as tt-metal's fused concat: kspl = ceil(Kp / 32)).
+Placements (follow-up; tt-metal's two-tensor MMRS accepts them, Galaxy probes PCC 0.99999): each part DRAM or L1,
+interleaved or sharded, in any pairing. Two interleaved parts in one buffer type are walked by bank (as above);
+any other pair (a sharded part, L1 or DRAM, or two buffer types) is read through the two tensors' own TensorAccessors
+(`CallIo::kspl_acc`: AMM_IN0_ACC with AMM_IN0_KSPL, the prefix's accessor args at ct 29 and the suffix's after them
+(`CallIo::a2_accessor_ct`), AMM_IN0_RD per tile, so under fabric every DRAM read is <= 1 KiB on NoC1 either way). The
+audit model reads both accessors (DRAM if either is). A sharded part is planned as interleaved input (never the L1S
+routes; matmul_io neither converts it), priced at the prefix's buffer type; the plan key carries both placements and
+the program hash both specs. Refused (ValueError): two dtypes (tt-metal refuses it too), 16x32 / 8x32 or row-major
+parts (tt-metal accepts a 16x32 two-tensor x and returns PCC 0.05: SUPPORT_MATRIX defect T-10), a sharded part with
+leading dims to fold, transpose_a, in0_column_offset, output chunks, the fused addcmul in the matmul, SwiGLU, batched /
+sparse weights; more than two tensors. Without the defines the in0 sender is unchanged (preprocessed source identical
+with AMM_IN0_KSPL off, and with AMM_IN0_KSPL on and AMM_IN0_ACC off identical to the first, device-validated version). Tests: `test_automatmul_ccl_bias.py::test_rs_two_tensor` (S 256 / 1024, Kp 512 / 384
+of 1024, a bias), `test_rs_two_tensor_unaligned`, `test_rs_two_tensor_placements` (l1, l1ws, dramws, mixed, bf8, fp32),
+`test_rs_two_tensor_addcmul` (the RS's addcmul, s 0.5) and `test_rs_two_tensor_refused`.
 
 **C8: output chunks written natively (tt-metal's `chunks` / `chunk_sizes`).** tt-metal's fused all-gather returns its
 output as equal column chunks, each its own tensor; automatmul sliced its one output (one ttnn.slice per chunk). Now

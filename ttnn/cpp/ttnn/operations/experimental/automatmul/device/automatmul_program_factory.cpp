@@ -208,11 +208,17 @@ NativeDescriptor native_descriptor(const NativeLaunch& L, const AutomatmulInputs
         io.ta_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.tern_a->buffer()).get_compile_time_args();
         io.tb_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.tern_b->buffer()).get_compile_time_args();
     }
-    if (tensor_args.a2.has_value()) {  // GCL4 (two-tensor input): the K suffix (the prefix's buffer type, checked)
-        TT_FATAL(L.epi.kspl != 0 && tensor_args.a2->memory_config() == a.memory_config() &&
-                     tensor_args.a2->dtype() == a.dtype(),
-                 "automatmul: a two-tensor input needs both tensors interleaved in one buffer type and one dtype");
+    if (tensor_args.a2.has_value()) {  // GCL4 (two-tensor input): the K suffix, any placement, the prefix's dtype
+        const auto& m1 = a.memory_config();
+        const auto& m2 = tensor_args.a2->memory_config();
+        TT_FATAL(L.epi.kspl != 0 && tensor_args.a2->dtype() == a.dtype(),
+                 "automatmul: a two-tensor input needs both tensors in one dtype");
         io.a2_addr = addr[kIoKspl];
+        io.a2_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.a2->buffer()).get_compile_time_args();
+        // both interleaved in one buffer type: the bank walk; else both through their accessors
+        io.kspl_acc = m1.memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED ||
+                      m2.memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED ||
+                      m1.buffer_type() != m2.buffer_type();
     }
     // as ttnn.TensorAccessorArgs(tensor) does (the device buffer, not the mesh buffer): the same compile-time args as
     // the Python builders'

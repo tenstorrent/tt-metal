@@ -357,12 +357,14 @@ inline void x_tern(const KCtx& c) {
 
 inline void k_in0_sender_amm(const KCtx& c) {  // mm2d_in0_sender.cpp (and in0s_wr.cpp)
     // read_pages (lines 95-120): one tile (CB 0 page) per read, bank id or the accessor (AMM_IN0_ACC, ct 29). GCL4
-    // (AMM_IN0_KSPL, a two-tensor input): the K suffix's tiles are read by the same loop (same command size, NoC and
-    // banks; the host requires the suffix in the prefix's buffer type, dtype and layout), so this op covers both
+    // (AMM_IN0_KSPL, a two-tensor input): the K suffix's tiles are read by the same loop (same command size and NoC):
+    // by bank in the prefix's buffer type (both interleaved, one buffer type), or with AMM_IN0_ACC through the suffix's
+    // own accessor (its args after the prefix's): DRAM when either tensor is
     const uint32_t tb = cb_page(c.pd, named_ct(c.k, "cb_in0").value_or(0));
     bool dram = ct_at(c.k, 28) == 1;
     if (has_def(c.k, "AMM_IN0_ACC")) {
-        dram = acc_at(c.k, 29).dram;
+        const Acc a0 = acc_at(c.k, 29);
+        dram = a0.dram || (has_def(c.k, "AMM_IN0_KSPL") && acc_at(c.k, 29 + a0.len).dram);
     }
     if (dram) {  // AMM_RD1: amm_dram_read (<= 1 KiB pieces on NoC1)
         c.read(has_def(c.k, "AMM_RD1") ? rd1(c.noc, tb) : tb, ALL_BANKS, "in0 tiles (lines 109 / 115)");

@@ -333,15 +333,105 @@ def test_rs_two_tensor_unaligned(mesh_device, device_params, axis, S):
     check(rs, lambda d: rs_ref(axis, xs, Wr, d), 0.998, "rs two-tensor unaligned")
 
 
+def _place(mesh, t, kind, S, K):
+    """t (DRAM interleaved, from group_x) in placement kind: dram | l1 (interleaved) | l1ws | dramws (WIDTH_SHARDED,
+    whole tiles per shard)"""
+    if kind == "dram":
+        return t
+    if kind == "l1":
+        return ttnn.to_memory_config(t, ttnn.L1_MEMORY_CONFIG)
+    nc = 8 if (K // 8) % 32 == 0 else 4
+    if kind == "l1ws":
+        crs = ttnn.num_cores_to_corerangeset(nc, mesh.compute_with_storage_grid_size(), True)
+        bt = ttnn.BufferType.L1
+    else:
+        crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nc - 1, 0))})
+        bt = ttnn.BufferType.DRAM
+    mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, bt,
+                           ttnn.ShardSpec(crs, (S, K // nc), ttnn.ShardOrientation.ROW_MAJOR))
+    return ttnn.to_memory_config(t, mc)
+
+
 @MESH
 @FABRICS
 @AXES
 @pytest.mark.timeout(TIMEOUT)
-@pytest.mark.parametrize("case", ["unaligned", "sharded", "three"])
+@pytest.mark.parametrize("p1, p2, dt, Kp", [
+    ("l1", "l1", "bf16", 512), ("l1ws", "l1ws", "bf16", 512), ("dramws", "dramws", "bf16", 512),
+    ("l1", "dram", "bf16", 384), ("dram", "l1ws", "bf16", 512), ("dramws", "l1", "bf16", 512),
+    ("dram", "dram", "bf8", 512), ("dram", "dram", "fp32", 384), ("l1ws", "l1ws", "bf8", 512),
+    ("dramws", "dramws", "fp32", 512)],
+    ids=["l1", "l1ws", "dramws", "l1_dram", "dram_l1ws", "dramws_l1", "bf8", "fp32", "l1ws_bf8", "dramws_fp32"])
+@pytest.mark.parametrize("S", [256, 1024])
+def test_rs_two_tensor_placements(mesh_device, device_params, axis, S, p1, p2, dt, Kp):
+    """the two-tensor x in the placements tt-metal's two-tensor MMRS accepts (Galaxy probes, PCC 0.99999): both L1
+    interleaved, both L1 / DRAM WIDTH_SHARDED, mixed placements; bf8 / fp32 inputs. Read in place by the 2D program's
+    own in0 sender (two interleaved tensors in one buffer type by bank, else through their TensorAccessors), no
+    conversion; mm and rs against torch on the inputs as the device holds them"""
+    n = ngroups(axis)[1]
+    Kr, N = 1024, 4096
+    torch.manual_seed(0)
+    Ws = [torch.randn(Kr, N) / math.sqrt(Kr * n) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+    Wr = {rank_of(axis, e): t.reshape(Kr, N) for e, t in enumerate(device_rounded(wt))}
+    xp0, _ = group_x(mesh_device, axis, S, Kp, dtype=dt, seed=1)
+    xq0, _ = group_x(mesh_device, axis, S, Kr - Kp, dtype=dt, seed=2)
+    xp, xq = _place(mesh_device, xp0, p1, S, Kp), _place(mesh_device, xq0, p2, S, Kr - Kp)
+    xs = [torch.cat([a, b], dim=-1) for a, b in zip(per_die(xp), per_die(xq))]
+    b, bias_r = _bias(mesh_device, axis, n, N)
+    mm, rs = amm().minimal_matmul_strided_reduce_scatter_async(
+        [xp, xq], wt, 3, None, ttnn.CoreCoord(0, 8), cluster_axis=axis, bias=b)
+    li = amm().last_info(wt) or {}
+    mode, io = li.get("mode"), li.get("io")
+    print(f"GCL4 rs two-tensor {p1}+{p2} {dt} S={S} Kp={Kp}: matmul mode {mode} io {io}")
+    assert mode == "2D", f"a two-tensor input runs the 2D program, ran {mode}"
+    assert not io, f"a two-tensor input is read in place (no conversion), got io {io}"
+    check(mm, lambda d: xs[d].reshape(S, Kr) @ Wr[rank_of(axis, d)] + bias_r[rank_of(axis, d)], 0.998,
+          f"mm two-tensor {p1}+{p2} {dt}")
+    check(rs, lambda d: rs_ref(axis, xs, Wr, d, bias_r), 0.998, f"rs two-tensor {p1}+{p2} {dt}")
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("S", [256, 1024])
+def test_rs_two_tensor_addcmul(mesh_device, device_params, axis, S):
+    """the two-tensor x with the RS's addcmul (fused_ternary_scalar 0.5, addcmul_input_tensor1 / 2 [S, N / n] per die):
+    the matmul reads the two tensors in place, the addcmul runs in the RS's last step (_rs_common); out = a + 0.5 rs b"""
+    n = ngroups(axis)[1]
+    Kr, Kp, N = 1024, 384, 4096
+    Nb = N // n
+    torch.manual_seed(0)
+    Ws = [torch.randn(Kr, N) / math.sqrt(Kr * n) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+    Wr = {rank_of(axis, e): t.reshape(Kr, N) for e, t in enumerate(device_rounded(wt))}
+    xp, xps = group_x(mesh_device, axis, S, Kp, seed=1)
+    xq, xqs = group_x(mesh_device, axis, S, Kr - Kp, seed=2)
+    xs = [torch.cat([xps[d], xqs[d]], dim=-1) for d in range(R * C)]
+    b, bias_r = _bias(mesh_device, axis, n, N)
+    torch.manual_seed(5)
+    ta = mesh_per_die(mesh_device, [torch.randn(S, Nb) for _ in range(R * C)], ttnn.bfloat16)
+    tb = mesh_per_die(mesh_device, [torch.randn(S, Nb) * 0.5 + 0.5 for _ in range(R * C)], ttnn.bfloat16)
+    ar, br = [t.reshape(S, Nb) for t in per_die(ta)], [t.reshape(S, Nb) for t in per_die(tb)]
+    mm, rs = amm().minimal_matmul_strided_reduce_scatter_async(
+        [xp, xq], wt, 3, None, ttnn.CoreCoord(0, 8), num_links=2, topology=ttnn.Topology.Ring, cluster_axis=axis,
+        bias=b, fused_ternary_scalar=0.5, addcmul_input_tensor1=ta, addcmul_input_tensor2=tb)
+    check(mm, lambda d: xs[d].reshape(S, Kr) @ Wr[rank_of(axis, d)] + bias_r[rank_of(axis, d)], 0.998,
+          "mm two-tensor addcmul")
+    check(rs, lambda d: ar[d] + 0.5 * rs_ref(axis, xs, Wr, d, bias_r) * br[d], 0.997, "rs two-tensor addcmul")
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("case", ["unaligned", "dtype", "tile16", "three"])
 def test_rs_two_tensor_refused(mesh_device, device_params, axis, case):
     """what the in-place two-tensor read does not take is refused (ValueError) before anything runs: a prefix whose K is
     not whole tiles against a weight not padded per segment (tt-metal refuses it too: prefix_padded_K +
-    suffix_padded_K must equal the weight's K), a height-sharded prefix, more than two tensors"""
+    suffix_padded_K must equal the weight's K), two dtypes (tt-metal refuses it too), a prefix in 16x32 tiles (tt-metal
+    accepts it and returns wrong data, PCC 0.05: defect T-10), more than two tensors"""
     n = ngroups(axis)[1]
     S, Kr, N = 256, 1024, 4096
     torch.manual_seed(0)
@@ -351,11 +441,13 @@ def test_rs_two_tensor_refused(mesh_device, device_params, axis, case):
     xp, _ = group_x(mesh_device, axis, S, Kp, seed=1)
     xq, _ = group_x(mesh_device, axis, S, Kr - Kp, seed=2)
     xs = [xp, xq]
-    if case == "sharded":
-        crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
-        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
-                               ttnn.ShardSpec(crs, (S // 8, Kp), ttnn.ShardOrientation.ROW_MAJOR))
-        xs = [ttnn.to_memory_config(xp, mc), xq]
+    if case == "dtype":
+        xs = [xp, group_x(mesh_device, axis, S, Kr - Kp, dtype="bf8", seed=2)[0]]
+    if case == "tile16":
+        full = torch.randn(R * C, 1, S, Kp)
+        xs = [ttnn.from_torch(full, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile([16, 32]),
+                              device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                              mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0)), xq]
     if case == "three":
         xs = [xp, xq, xq]
     with pytest.raises(ValueError, match="two-tensor|two tensors"):
