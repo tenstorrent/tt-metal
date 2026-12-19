@@ -153,6 +153,84 @@ Tensor atan2(const Tensor& input_b, const Tensor& input_a, const std::optional<M
         std::nullopt);
 }
 
+namespace {
+
+Tensor to_float32(
+    const Tensor& t, const std::optional<MemoryConfig>& mem_config, const std::optional<CoreRangeSet>& sub_core_grids) {
+    return ttnn::typecast(t, DataType::FLOAT32, mem_config, std::nullopt, sub_core_grids);
+}
+
+// floor(a / b) for bfloat16 a and b, passed widened to float32 (a scalar b as a float already rounded to bfloat16).
+// The result is narrowed to result_dtype only once it is exact. The float32 divide is only within 2 ulp, so
+// q = floor(a / b) can be one off next to an integer. With s = sign(b), q is the floor when
+// q * |b| <= a * s < (q + 1) * |b|; one step down or up fixes it otherwise. For bfloat16 operands and |a / b| < 2^16
+// these products are exact in float32. A NaN product (b = 0, b = +-inf, non-finite a) compares false and keeps q.
+template <typename Divisor>
+Tensor exact_bf16_floor_quotient(
+    const Tensor& a,
+    const Divisor& b,
+    DataType result_dtype,
+    const std::optional<MemoryConfig>& mem_config,
+    const std::optional<Tensor>& output_tensor,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    const auto multiply = [&](const Tensor& x, const auto& y) {
+        return q::multiply(
+            x, y, std::nullopt, mem_config, std::nullopt, {}, {}, {}, std::nullopt, sub_core_grids, sub_device_id);
+    };
+    const auto subtract = [&](const Tensor& x, const Tensor& y) {
+        return q::subtract(x, y, std::nullopt, mem_config, std::nullopt, {}, {}, {}, sub_core_grids, sub_device_id);
+    };
+    const Tensor quotient = ttnn::floor(
+        q::divide(a, b, std::nullopt, mem_config, std::nullopt, {}, {}, {}, false, sub_core_grids, sub_device_id),
+        mem_config,
+        std::nullopt,
+        sub_core_grids);
+    const auto [a_signed, b_abs] = [&]() -> std::pair<Tensor, Divisor> {
+        if constexpr (std::is_same_v<Divisor, Tensor>) {
+            return {
+                multiply(a, ttnn::sign(b, mem_config, std::nullopt, sub_core_grids)),
+                ttnn::abs(b, mem_config, std::nullopt, sub_core_grids)};
+        } else {
+            const float sign = b > 0.0f ? 1.0f : (b < 0.0f ? -1.0f : 0.0f);
+            return {multiply(a, sign), std::fabs(b)};
+        }
+    }();
+    const Tensor next =
+        q::add(quotient, 1.0f, std::nullopt, mem_config, std::nullopt, {}, {}, {}, sub_core_grids, sub_device_id);
+    // 1 where q is one too high, -1 where it is one too low, else 0.
+    const Tensor step_down = subtract(
+        q::lt(
+            a_signed,
+            multiply(quotient, b_abs),
+            std::nullopt,
+            mem_config,
+            std::nullopt,
+            {},
+            {},
+            {},
+            sub_core_grids,
+            sub_device_id),
+        q::ge(
+            a_signed,
+            multiply(next, b_abs),
+            std::nullopt,
+            mem_config,
+            std::nullopt,
+            {},
+            {},
+            {},
+            sub_core_grids,
+            sub_device_id));
+    const Tensor floored = subtract(quotient, step_down);
+    if (result_dtype == DataType::FLOAT32 && !output_tensor.has_value()) {
+        return floored;
+    }
+    return ttnn::typecast(floored, result_dtype, mem_config, output_tensor, sub_core_grids);
+}
+
+}  // namespace
+
 Tensor div(
     const Tensor& input,
     unary::ScalarVariant value,
@@ -264,6 +342,20 @@ Tensor div(
         "If both output dtype and output tensor are provided, their dtypes should match");
     const std::optional<const DataType> requested_dtype =
         output_tensor.has_value() ? std::optional<const DataType>{output_tensor->dtype()} : output_dtype;
+
+    if (rounding_mode == "floor" && input.dtype() == DataType::BFLOAT16 && post_activations.empty() &&
+        lhs_activations.empty() && rhs_activations.empty()) {
+        // The scalar is packed in the input's dtype, so divide by its bfloat16 value.
+        const float divisor = bfloat16(std::visit([](auto v) -> float { return static_cast<float>(v); }, value));
+        return exact_bf16_floor_quotient(
+            to_float32(input, output_mem_config, sub_core_grids),
+            divisor,
+            requested_dtype.value_or(DataType::BFLOAT16),
+            output_mem_config,
+            output_tensor,
+            sub_core_grids,
+            sub_device_id);
+    }
 
     // The quotient has to stay in floating point until it is rounded: narrowing it to an integer
     // dtype first truncates toward zero, which would turn floor(-3.5) into -3 instead of -4. An
@@ -407,6 +499,18 @@ Tensor div(
         "If both output dtype and output tensor are provided, their dtypes should match");
     const std::optional<const DataType> requested_dtype =
         output_tensor.has_value() ? std::optional<const DataType>{output_tensor->dtype()} : output_dtype;
+
+    if (rounding_mode == "floor" && input_dtype == DataType::BFLOAT16 && input_b.dtype() == DataType::BFLOAT16 &&
+        post_activations.empty() && lhs_activations.empty() && rhs_activations.empty()) {
+        return exact_bf16_floor_quotient(
+            to_float32(input_a, output_mem_config, sub_core_grids),
+            to_float32(input_b, output_mem_config, sub_core_grids),
+            requested_dtype.value_or(DataType::BFLOAT16),
+            output_mem_config,
+            output_tensor,
+            sub_core_grids,
+            sub_device_id);
+    }
 
     // The quotient has to stay in floating point until it is rounded: narrowing it to an integer
     // dtype first truncates toward zero, which would turn floor(-3.5) into -3 instead of -4. An
@@ -604,8 +708,7 @@ Tensor floor_div(
             t_nan,
             q::multiply(ttnn::sign(input_a, output_mem_config), t_inf, std::nullopt, output_mem_config));
     }
-    Tensor temp = q::multiply(input_a, (1.0f / value_f), std::nullopt, output_mem_config);
-    return ttnn::floor(temp);
+    return div(input_a, value, false, "floor", std::nullopt, output_mem_config);
 }
 
 Tensor floor_div(const Tensor& input_a, const Tensor& input_b, const std::optional<MemoryConfig>& output_mem_config) {
