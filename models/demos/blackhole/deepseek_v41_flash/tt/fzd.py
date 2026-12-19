@@ -17,6 +17,9 @@ every value the drafter writes is bit-identical to the stock B2. Sub-switches (e
   DSV41_FZD_WO (default "0"): the attention output projections wo_a and wo_b of a drafter stage as ONE program: two xmm parts on
       disjoint grid rows, the wo_b part streaming its weights from the start and reading its input once every wo_a core has counted
       its tiles on the wo_b sender cores (written, read back on the writer's NoC, then counted).
+  DSV41_FZD_EMB: the drafter's input streams where stream4 is not taken today (B=4's padded rows, B=16's sharded embedding table):
+      stream4 itself on a replicated table, else stream4's kernel over the looked-up rows (concat x 4 + to_layout(TILE, fp32) as
+      one program: the same widening, +0.0 for zeros and bf16 denormals as the stock tilize).
   DSV41_FZD_GLUE: draft_full reuses the draft state built by write_main_full (it already holds the rows' frontier positions) instead of
       building the frontier rows again for nothing.
 """

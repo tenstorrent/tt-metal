@@ -360,3 +360,28 @@ def test_xmm_pair_chain(env):
         FZD.xmm_pair(x, wa, cfg, ttnn.bfloat16, FakeT(md, [1, 1, 1024, 5120 * 8], ttnn.bfloat8_b), cfg, ttnn.bfloat16)
         is None
     )
+
+
+def test_stream4_rows_jobs(env):
+    md = FakeMesh()
+    env.setattr(DF, "_acc", lambda t: [7])
+    env.setattr(ttnn, "allocate_tensor_on_device", lambda shape, dt, lay, m, mc: FakeT(m, list(shape), dt, lay, 0x9000))
+    ran = []
+    env.setattr(ttnn, "generic_op", lambda io, prog: ran.append((list(io), prog)))
+
+    class R(FakeT):
+        def buffer_page_size(self):
+            return 10240
+
+    for T in (8, 20):
+        ran.clear()
+        rows = R(md, [T, 1, 1, 5120], layout=ttnn.ROW_MAJOR_LAYOUT)
+        out = DF.stream4_rows(rows)
+        assert out.shape == [T, 1, 4, 5120] and len(ran) == 1
+        (k,) = ran[0][1].kernels
+        assert dict(k.defines)["S4_ROWS"] == "1"
+        jobs = sorted(_rt(k, x, y) for x, y in _cores(ran[0][1]))
+        assert sorted({j[0] for j in jobs}) == list(range(T))  # every row t
+        for t in range(T):  # the column tiles of row t covered once
+            cols = sorted(c for j in jobs if j[0] == t for c in range(j[1], j[1] + j[2]))
+            assert cols == list(range(160))

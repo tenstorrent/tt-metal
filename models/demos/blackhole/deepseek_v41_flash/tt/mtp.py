@@ -1232,14 +1232,19 @@ class DSparkDrafter:
         Tp = self.Tp
         if Tp:  # padded stream: embedding rows of the Tp token ids (pad rows = noise ids)
             tok8 = ttnn.concat([tok_rows, self.tok_pad], dim=0)
-            if (
+            if _FZD.on("EMB") and _DF.stream4_ok(self.embed_w, tok8):
+                x = _DF.stream4(self.embed_w, tok8)  # (DSV41_FZD_EMB: lookup + concat + tilize as one program)
+            elif (
                 os.environ.get("DSV41_DRAFT_X_RM", "1") == "1"
             ):  # 4 streams = 4 copies of the row, built in row-major (copy) and tilized once as fp32
                 e = ttnn.reshape(
                     _embed_lookup(self.embed_w, tok8, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16),
                     [Tp, 1, 1, 5120],
                 )
-                x = ttnn.to_layout(ttnn.concat([e, e, e, e], dim=2), ttnn.TILE_LAYOUT, dtype=ttnn.float32)
+                if _FZD.on("EMB"):  # (concat + tilize as one program over the looked-up rows)
+                    x = _DF.stream4_rows(e)
+                else:
+                    x = ttnn.to_layout(ttnn.concat([e, e, e, e], dim=2), ttnn.TILE_LAYOUT, dtype=ttnn.float32)
             else:
                 emb = _embed_lookup(self.embed_w, tok8, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)  # [Tp,1,5120]
                 x = ttnn.repeat(ttnn.typecast(ttnn.reshape(emb, [Tp, 1, 1, 5120]), ttnn.float32), [1, 1, 4, 1])
@@ -1253,7 +1258,10 @@ class DSparkDrafter:
                 _embed_lookup(self.embed_w, tok_rows, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16),
                 [T, 1, 1, 5120],
             )
-            x = ttnn.to_layout(ttnn.concat([e, e, e, e], dim=2), ttnn.TILE_LAYOUT, dtype=ttnn.float32)
+            if _FZD.on("EMB"):  # DSV41_FZD_EMB: concat + tilize of the looked-up rows as one program (stream4's kernel)
+                x = _DF.stream4_rows(e)
+            else:
+                x = ttnn.to_layout(ttnn.concat([e, e, e, e], dim=2), ttnn.TILE_LAYOUT, dtype=ttnn.float32)
             pre = self.pre0
         else:
             emb = _embed_lookup(self.embed_w, tok_rows, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)  # [T,1,5120]

@@ -573,6 +573,50 @@ def stream4(table, tok, flush_denorm=True):
     return out
 
 
+def stream4_rows(rows, flush_denorm=True):
+    """``stream4`` of rows that are already looked up: rows bf16 ROW_MAJOR [T,1,1,5120] (e.g. the sharded lookup + all-gather) -> x fp32
+    TILE [T,1,4,5120], what to_layout(concat([rows] * 4, dim=2), TILE, fp32) gives (the stream4 kernel reading row t of ``rows``).
+    """
+    assert rows.dtype == ttnn.bfloat16 and rows.layout == ttnn.ROW_MAJOR_LAYOUT and int(rows.shape[-1]) == 5120
+    T = int(rows.shape[0])
+    assert 1 <= T <= 32 and int(rows.shape[1]) * int(rows.shape[2]) == 1
+    NCT = 160
+    mesh = rows.device()
+    grid = mesh.compute_with_storage_grid_size()
+    allc = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)]
+    cpr = min(len(allc) // T, NCT)
+    nc = -(-NCT // cpr)
+    cpr = -(-NCT // nc)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([T, 1, 4, 5120]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    cores = allc[: T * cpr]
+    rt = ttnn.RuntimeArgs()
+    for t in range(T):
+        for k in range(cpr):
+            cx, cy = cores[t * cpr + k]
+            c0 = k * nc
+            rt[cx][cy] = [t, c0, min(nc, NCT - c0)]
+    pb, epp = 64, 1
+    CB = 0
+    ct = [CB, NCT, pb, epp, int(rows.buffer_page_size()), nc, int(flush_denorm)] + _acc(rows) + _acc(rows) + _acc(out)
+    core_set = _crs(cores)
+    kern = _kernel(
+        f"{KDIR}/stream4.cpp",
+        core_set,
+        ct,
+        rt,
+        ttnn.WriterConfigDescriptor(),
+        [rows.buffer_address(), rows.buffer_address(), out.buffer_address()],
+        defines=[("S4_ROWS", "1")],
+    )
+    size = nc * 4096 + -(-pb // 64) * 64 + nc * 64
+    prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=[_cb(core_set, CB, 1, size, ttnn.float32)])
+    prog.custom_program_hash = _hash(0xD0B, T, tuple(ct))
+    ttnn.generic_op([rows, out], prog)
+    return out
+
+
 def madd_ok(lrm, bias, U):
     """True where ``madd_argpack`` takes the markov step's operands (untilized fp32 head logits, fp32 TILE bias of U <= 16 rows, interleaved)."""
     return (
