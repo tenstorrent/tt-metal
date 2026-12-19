@@ -263,10 +263,10 @@ def main():
     p.add_argument(
         "--release",
         type=int,
-        choices=range(3),
+        choices=range(6),
         nargs="+",
         default=[0],
-        help="B16 W2 output. 0 baseline, 1 direct to receive, 2 also retain all waves",
+        help="B16 W2 output. 0 baseline, 1 direct to receive, 2 also retain all waves, 3 gather all, 4 push to senders, 5 push and replicate",
     )
     p.add_argument("--reset-vc", action="store_true", help="Restore default VC 1 at the end of each GDP reader")
     p.add_argument("--control", action="store_true")

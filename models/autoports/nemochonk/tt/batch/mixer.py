@@ -63,6 +63,11 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
         schedule = 97 if paired and getattr(stage, "both_gates", True) and not stage.round_compact else 1
     probe_vc = overlap and batch == 16
     release = getattr(stage, "direct_release", 0) if overlap and batch == 16 else 0
+    assert release in range(6)
+    push = release >= 4
+    if push:
+        assert striped and overlap and not getattr(stage, "local_input", False)
+        assert tiled and not scatter and b.links == 2
     # Full BF16 and paired protected projections, B16 only. Pair the six-deep weights with state reads
     # on independent channels. Depth six on inherited channels regresses.
     paired_protected = protected and stage.pair_decode and schedule == 97
@@ -343,6 +348,9 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
         elif tiled:
             # Match the remote write address on recurrent and projection workers.
             cbs.insert(0, cb(workers.cores.merge(recurring), [57], 1, ttnn.float32 if wide else BF16))
+        if push:
+            assert cbs[0].format_descriptors[0].buffer_index == 57
+            assert workers.cores.num_cores() == 32
         if striped:
             cbs.append(workers._cb(18, BF16, 2048, math.ceil(batch * down * (2 if wide_input else 1) / 32)))
         if timing:
@@ -368,6 +376,7 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
                 + readout
                 + wide_flags
                 + input_flags
+                + ([("NEMO_GDP_PUSH", str(release))] if push else [])
                 + prefix
                 + ([("NEMO_ROTATE_STRIPES", "1")] if batch_gather & 1 else [])
                 + ([("NEMO_GATHER_FACES", "1")] if batch_gather & 2 else [])

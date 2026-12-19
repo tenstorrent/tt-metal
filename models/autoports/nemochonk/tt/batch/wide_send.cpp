@@ -23,7 +23,7 @@ void kernel_main() {
     constexpr uint32_t links = get_compile_time_arg_val(5);
     constexpr uint32_t packets = (payload + chunk - 1) / chunk;
     static_assert(packets <= 4);
-    const uint32_t partial = get_arg_val<uint32_t>(0);
+    [[maybe_unused]] const uint32_t partial = get_arg_val<uint32_t>(0);
     const uint32_t output = get_arg_val<uint32_t>(1);
     const uint32_t sem = get_arg_val<uint32_t>(2);
     auto core = [](uint32_t row) { return get_arg_val<uint32_t>(3 + row); };
@@ -88,7 +88,25 @@ void kernel_main() {
     } else {
         noc_semaphore_wait(start, 1);
     }
+#if NEMO_DIRECT_TP >= 3
+    static_assert(producers == 32 && NEMO_DIRECT_TP <= 5);
+#if NEMO_DIRECT_TP == 3
+    // All eight receive slots are ready at this point. Keep their reads in flight together.
+    for (uint32_t i = 0; i < waves; ++i) {
+        noc_async_read(addr(core(i * links + link), partial), buffer(i), payload);
+    }
+    noc_async_read_barrier();
+#elif NEMO_DIRECT_TP == 4
+    // W2 landed in the sender's staging area. Publish every local copy
+    // before the first local semaphore increment. Network packets are independent.
+    for (uint32_t i = 0; i < waves; ++i) {
+        noc_async_write(buffer(i), addr(core(i * links + link), output), payload);
+    }
+    noc_async_write_barrier();
+#endif
+#else
     noc_async_read(addr(core(link), partial), buffer(0), payload);
+#endif
     for (uint32_t wave = 0; wave < batch / links; ++wave) {
         const auto row = wave * links + link;
         const auto xy = core(row);
@@ -108,6 +126,7 @@ void kernel_main() {
 #if NEMO_DIRECT_TP < 2
         setup(wave, xy);
 #endif
+#if NEMO_DIRECT_TP < 3
         noc_async_read_barrier();
         if (row + links < batch
 #ifdef NEMO_EARLY_TP
@@ -116,6 +135,7 @@ void kernel_main() {
         ) {
             noc_async_read(addr(core(row + links), partial), buffer(wave + 1), payload);
         }
+#endif
 #if !NEMO_DIRECT_TP
         noc_async_write(buffer(wave), addr(xy, output), payload);
 #endif

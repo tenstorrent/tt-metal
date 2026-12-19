@@ -207,6 +207,8 @@ class Compare(unittest.TestCase):
             ("batch_startup", 16, 32768),
             ("batch_startup_unmarked", 16, 32768),
             ("batch_front_unmarked", 16, 32768),
+            ("gdp_sender", 16, 32768),
+            ("gdp_sender_unmarked", 16, 32768),
             ("batch_startup_staged", 16, 32768),
             ("shared_depth", 16, 32768),
             ("shared_unmarked", 16, 32768),
@@ -287,6 +289,7 @@ class Compare(unittest.TestCase):
                 SimpleNamespace(
                     single_notify=0,
                     single_release=0,
+                    direct_release=0,
                     single_state_vc=-1,
                     single_w1_vc=0,
                     single_row=False,
@@ -321,6 +324,7 @@ class Compare(unittest.TestCase):
                     "batch_idle_unmarked",
                     "batch_startup_unmarked",
                     "batch_front_unmarked",
+                    "gdp_sender_unmarked",
                 ):
                     self.assertEqual(args.profile, 0)
                 self.assertEqual(Path.cwd().name, variants[verify.index][0])

@@ -530,8 +530,8 @@ def main():
     p.add_argument(
         "--gdp-release",
         type=int,
-        choices=range(3),
-        help="B16 W2 release, 0 baseline, 1 direct, 2 also retain all waves",
+        choices=range(6),
+        help="B16 W2 release, 0 baseline, 1 direct, 2 also retain all waves, 3 gather all, 4 push to senders, 5 push and replicate",
     )
     p.add_argument("--gdp-schedule", type=int, choices=(1, 17, 33, 49, 97), help="B16 GDP readout and state handoff")
     p.add_argument("--gdp-gather", type=int, choices=(*range(8), 13, 21, 29), help="Batched GDP gather mode")
@@ -594,6 +594,7 @@ def main():
             "batch_idle_unmarked",
             "batch_startup_unmarked",
             "batch_front_unmarked",
+            "gdp_sender_unmarked",
         )
         and a.dsa_timing
     ):

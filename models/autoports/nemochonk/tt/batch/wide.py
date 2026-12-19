@@ -252,7 +252,9 @@ class Boundary:
                 core_ranges=ranges(sources),
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=19, data_format=BF16, page_size=PAGE)],
             )
-            program.cbs = [*program.cbs, staging]
+            # Push variants address the first static CB from the disjoint
+            # projection grid. The other layers keep the previous CB order.
+            program.cbs = [staging, *program.cbs] if release >= 4 else [*program.cbs, staging]
             for link, worker in enumerate(sources):
                 params = [
                     partial,

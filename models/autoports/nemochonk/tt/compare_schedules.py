@@ -63,6 +63,8 @@ MODES = (
     "batch_startup",
     "batch_startup_unmarked",
     "batch_front_unmarked",
+    "gdp_sender",
+    "gdp_sender_unmarked",
     "batch_startup_staged",
     "shared_depth",
     "shared_unmarked",
@@ -220,6 +222,17 @@ def plan(mode, batch, contexts):
             ("control", {}),
             ("short", {"E.batch_idle": 1}),
             ("bypass", {"E.batch_idle": 2}),
+            ("repeat", {}),
+        ]
+    if mode in ("gdp_sender", "gdp_sender_unmarked"):
+        if batch != 16:
+            raise ValueError("GDP sender staging needs 16 rows")
+        return [
+            ("control", {}),
+            *(
+                (name, {"M.direct_release": mode})
+                for mode, name in enumerate(("direct", "staged", "gather", "push", "replicate"), 1)
+            ),
             ("repeat", {}),
         ]
     if mode == "batch_front_unmarked":
@@ -817,6 +830,7 @@ def run(model, args, replay, *, sampler=None):
                 "batch_idle_unmarked",
                 "batch_startup_unmarked",
                 "batch_front_unmarked",
+                "gdp_sender_unmarked",
                 "gdp_spare_unmarked",
                 "parallel_gains_unmarked",
                 "early_qk_unmarked",

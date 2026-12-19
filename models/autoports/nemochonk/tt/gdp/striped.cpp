@@ -336,6 +336,21 @@ void kernel_main() {
                     continue;
                 }
 #endif
+#ifdef NEMO_GDP_PUSH
+                if (pass) {
+                    static_assert(users == 16 && down == 3 && peers == 32 && width == 4704);
+                    // The senders' first static CB (19) and the projections'
+                    // first static CB (57) begin at the same local address.
+                    // Each source owns a disjoint 32-channel slice per row.
+                    const uint32_t stage = get_write_ptr(57) + (u / 2) * 6144 + target * 64;
+                    const uint64_t peer = remote(7 + (u & 1), stage);
+                    noc_async_write_one_packet(tile, peer, 32);
+                    noc_async_write_one_packet(tile + 32 * rows, peer + 32, 32);
+                    if constexpr (NEMO_GDP_PUSH == 4) {
+                        continue;
+                    }
+                }
+#endif
                 const uint32_t off = dst + target * 64;
                 const uint64_t base = pass ? remote(7 + u, off) : remote(7, off + 2 * u * width);
                 noc_async_write(tile, base, 32);

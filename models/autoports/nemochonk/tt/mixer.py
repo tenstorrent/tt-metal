@@ -60,6 +60,7 @@ class GDP:
     head_waves = False
     rebalance = False
     single_depth = 12
+    direct_release = 0
     single_state_vc = -1  # Inherit the channel on each of the six recurrent readers.
     single_w1_vc = 0  # Keep the placement's channels on the projection readers.
     single_row = False
