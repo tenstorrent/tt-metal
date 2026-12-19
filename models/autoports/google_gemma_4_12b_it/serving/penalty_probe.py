@@ -29,9 +29,10 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--seeds", type=int, default=16)
     ap.add_argument("--penalty", type=float, default=1.5)
+    ap.add_argument("--suite-seeds", action="store_true", help="also the suite's own seeds (1234, 1, 2, 3, 4) first")
     a = ap.parse_args()
     msgs = PENALTY_PROMPTS["natural_repetition"]
-    seeds = list(range(100, 100 + a.seeds))
+    seeds = ([1234, 1, 2, 3, 4] if a.suite_seeds else []) + list(range(100, 100 + a.seeds))
 
     def run(seed):
         base = {"messages": msgs, "temperature": 0.1, "max_tokens": 1024, "seed": seed}
@@ -48,6 +49,21 @@ def main():
         f"{statistics.mean(t):.4f} (repetition_penalty={a.penalty}); raised on {up}/{len(seeds)} seeds; "
         f"reply changed on {changed}/{len(seeds)}"
     )
+    for sd, bb, tt in zip(seeds, b, t):
+        print(f"  seed {sd}: {bb:.4f} -> {tt:.4f}")
+    # chance that the suite's rule (mean over 5 seeds must rise) fails for a random set of 5 seeds: all 5-subsets of
+    # the measured seeds when few, else 20000 random 5-subsets
+    import itertools
+    import random
+
+    pairs = list(zip(b, t))
+    subsets = (
+        list(itertools.combinations(range(len(pairs)), 5))
+        if len(pairs) <= 22
+        else [random.Random(k).sample(range(len(pairs)), 5) for k in range(20000)]
+    )
+    fails = sum(statistics.mean(pairs[i][1] for i in c) <= statistics.mean(pairs[i][0] for i in c) for c in subsets)
+    print(f"5-seed groups where the mean does not rise: {fails}/{len(subsets)} = {fails / len(subsets):.3f}")
     for i in range(0, len(seeds), 5):
         group = list(zip(b, t))[i : i + 5]
         if len(group) == 5:
