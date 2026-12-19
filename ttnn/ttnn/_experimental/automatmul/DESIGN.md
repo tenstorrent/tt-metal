@@ -17110,7 +17110,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the call's own solved clock (call_path plan_clock: the plan it follows; the DVFS loop runs at 1 ms) instead of F_MAX
   (coordinator, 2026-12-19). Offline (pharn, glx) that alone does not move the pick: fused 1D 68.9 us against BANDS 60.2 +
   the chain (higher at the lower clock), measured 71.3 / 67.2. The parts are measured in Galaxy 295753 (f1d, u1d, ubands,
-  chain, profiled f1d / u1d / ubands / old_chain): NAT19_NAT171.
+  chain, profiled f1d / u1d / ubands / old_chain), Galaxy 296146 (bh-glx-110-a09u08): the clock is 1.25-1.28 GHz (f1d
+  91.2 k cycles in 71.37 us, the chain 13.1 k in 10.45 us). Fused 1D = the 1D matmul (72.8 k cycles, 57.3 us; priced
+  60.4) + mish (18.4 k = 8 tiles x 2327, as the table); priced 68.9, measured 71.4. The route after: BANDS without the
+  op 60.4 k cycles = 47.5 us, priced 60.2 (27 % high), + the chain 10.45 (priced at the solved clock now) = 64.2
+  measured (old_chain). The missing mechanism is the BANDS price at this shape on Galaxy (M 128, K 4096, N 4096 bf8,
+  P1 cs2), not the fused epilogue: a separate item (a general BANDS price issue, not row-major or UNARY work).
 - **NAT17-2 (2026-12-18): row-major planning time.** Both routes planned (tiled walk, then the native walk bounded by it):
   serial max 0.089 s (glx q27_inproj_p128 prep; median 9 ms) is the bar (< 100 ms); 0.101 s on that case under the harness's
   8-way load is host-load-induced. NAT19: the native walk first (unbounded), then the tiled route bounded by its price less
