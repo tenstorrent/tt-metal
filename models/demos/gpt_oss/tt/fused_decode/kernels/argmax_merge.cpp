@@ -22,6 +22,61 @@
 
 #include "api/dataflow/dataflow_api.h"
 
+#ifdef B1_PEN
+// B1_PEN (B1_PEN, dflash/argmax.py pen; the batch-1 verify merge with SAMPLE and ACCEPT, greedy rows):
+// presence / frequency / repetition penalties (non-negative presence / frequency, repetition >= 1: they only lower a
+// score) on the device's candidates. The penalty slot is word 4 of the SAMPLE parameters (slot + 1; 0: off, every
+// step below skipped, the merge exactly as without B1_PEN), so one trace serves penalised and plain rounds.
+//   step 1 (this device, before the payload): REWIND the slot's ring to the block's anchor position a (undo what a
+//     dropped round queued ahead committed past a; commit the anchor block[0] at a), then each candidate t of verify
+//     row r (history: the committed output + the drafts block[1 .. r], m = their copies of t) with count n = int(CNT):
+//     if seen (CNT > 0 or m > 0): x / rep (x > 0) or x rep; minus pres ((n + m) > 0) + freq (n + m); rounded to BF16
+//     and re-keyed (the other candidates keep their keys bit for bit). The payload carries the row's stage-1
+//     threshold key thr (lm_rescore_reader.cpp RS_SELECT RS_THR: every column outside the device's candidates
+//     scores at most about thr)
+//     and the device's unpenalised best key ub, a byte each in bits 24 .. 31 of the first four entries' ids.
+//   step 3: COMMIT the accepted drafts and the target's next token (as kernels/pen_ring.cpp), and flag the result:
+//     the first row r <= k whose penalised winner scores below max_d ub_d (it was lowered) and below
+//     max_d thr_d + PEN_EPS_Q8 (a column outside the candidates, which the merge never saw, may beat it) is written
+//     into the result's word 0 as block[0] | 1 << 31 | r << 20: the host re-runs the step on the penalised lanes.
+//   sampled rows (top_k > 1): the draws (plain, LEV_VERIFY, TREE_VERIFY) use the penalised keys: the penalised
+//     distribution restricted to the candidates (Leviathan's min(1, p / q) is exact for any proposal q). Flagged
+//     (any row, committed or not) when fewer than top_k allowed candidates score above max_d thr_d + PEN_EPS_Q8 (or
+//     at least max_d ub_d): a column outside the candidates may then belong to the row's top-k set. A tree block's
+//     row 3 (t0 b) counts b alone in-block.
+#ifndef SAMPLE
+#error "B1_PEN: the SAMPLE verify merge (the penalty slot is a SAMPLE parameter word)"
+#endif
+#include "pen_state.hpp"
+#endif
+#ifdef B1_MASK
+// B1_MASK (B1_MASK, dflash/argmax.py attach_mask; with B1_PEN, an 8-row batch-1 verify without a tree): a token
+// mask (structured output) on the candidates. Mask word = word 5 of the SAMPLE parameters (0: off, the merge exactly as
+// without B1_MASK). The mask tensor (runtime arg PEN_ARG + 6) holds one row per verify row r (the mask after block[0 ..
+// r]), each device the words of its own columns (bit t % 32 of word t / 32 allows local column t; MASK_PAGE bytes a
+// row). Step 1, after the penalties: a candidate the mask forbids leaves its device's run (id: pad, sorted last), so
+// every draw and argmax is over the allowed candidates (top-k / top-p among them). The thresholds go out as with the
+// penalties; a pad's id travels as 0x00FFFFFF (its high byte carries them) and becomes a pad again on arrival.
+// Step 3 (greedy rows, top_k 1): the first committed row whose winner was lowered (the unmasked best was forbidden or
+// penalised) and lies below max thr + PEN_EPS (an allowed column outside the candidates may beat it), or that has no
+// allowed candidate, is flagged as with B1_PEN (bit 31, row in bits 20 .. 22). Sampled rows draw from the allowed
+// candidates (the masked distribution restricted to them) and are flagged, as with B1_PEN, when a row (any row) has
+// fewer than top_k allowed candidates above the bound of the allowed columns outside them.
+#ifndef B1_PEN
+#error "B1_MASK: with B1_PEN (the RS_SELECT merge's thresholds and the penalty tables' runtime args)"
+#endif
+#ifdef TREE_VERIFY
+#error "B1_MASK: not with the tree verify (its row 3 follows another prefix)"
+#endif
+#endif
+#if defined(B1_PREMASK) && !defined(B1_MASK)
+#error "B1_PREMASK: with B1_MASK"
+#endif
+// B1_PREMASK (with B1_MASK): the select merge chose the candidates under the mask (kernels/lm_rescore_reader.cpp
+// RS_SELECT RS_MASK): with the mask on, entry 1's column word carries the best stage-1 key in its high half when that
+// column is forbidden (else -32768); it joins the row's unpenalised best (a winner below it was lowered by the mask),
+// and the threshold bounds the allowed columns outside the candidates. The flag test is unchanged.
+
 #ifdef SAMPLE
 // SAMPLE (dflash/argmax.py sample=True, DFLASH_SAMPLE): temperature / top-k / top-p sampling instead of the argmax.
 // The drafts are deterministic (one-hot proposals), so exact speculative sampling is: draw y_r from the target's
@@ -213,6 +268,160 @@ void kernel_main() {
     noc_async_read_barrier();
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* l = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr);
+#ifdef B1_PEN
+    static_assert(kind == 1 && rows <= 8 && n_lists >= 4, "B1_PEN: the batch-1 verify merge");
+    constexpr auto pvp_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();  // (ACCEPT: vpos)
+    constexpr auto pc_args = TensorAccessorArgs<PEN_CT>();
+    constexpr auto pa_args = TensorAccessorArgs<pc_args.next_compile_time_args_offset()>();
+    constexpr auto pp_args = TensorAccessorArgs<pa_args.next_compile_time_args_offset()>();
+    constexpr auto pn_args = TensorAccessorArgs<pp_args.next_compile_time_args_offset()>();
+    constexpr auto pr_args = TensorAccessorArgs<pn_args.next_compile_time_args_offset()>();
+    constexpr auto pm_args = TensorAccessorArgs<pr_args.next_compile_time_args_offset()>();
+    const auto p_cnt = TensorAccessor(pc_args, get_arg_val<uint32_t>(PEN_ARG), PEN_W * 4);
+    const auto p_a = TensorAccessor(pa_args, get_arg_val<uint32_t>(PEN_ARG + 1), PEN_W * 2);
+    const auto p_sp = TensorAccessor(pp_args, get_arg_val<uint32_t>(PEN_ARG + 2), PEN_W * 2);
+    const auto p_sn = TensorAccessor(pn_args, get_arg_val<uint32_t>(PEN_ARG + 3), PEN_W * 2);
+    const auto p_ring = TensorAccessor(pr_args, get_arg_val<uint32_t>(PEN_ARG + 4), PEN_RING * 8);
+    const auto p_prm = TensorAccessor(pm_args, get_arg_val<uint32_t>(PEN_ARG + 5), 64);
+    // L1 (64-byte aligned: DRAM reads into 32 mod 64 do not land): [0, 64) vpos, [64, 128) prm row, [128, 384) the
+    // count update's chunks, [384, 384 + RING * 8) the ring row, then a CNT chunk per candidate of two rows
+    const uint32_t pb = (scr + PEN_SCR + 63) & ~63u;
+    const uint32_t pb_vp = pb, pb_prm = pb + 64, pb_t = pb + 128, pb_ring = pb + 384, pb_ch = pb_ring + PEN_RING * 8;
+    volatile tt_l1_ptr int32_t* pring = reinterpret_cast<volatile tt_l1_ptr int32_t*>(pb_ring);
+    volatile tt_l1_ptr uint32_t* pblk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tok);
+    // the RS_SELECT merge's threshold key (RS_THR: the high half of the column words, the same in every entry of a
+    // row) and the unpenalised best key per row
+    int32_t pthr[rows], pub[rows];
+#ifdef B1_PREMASK
+    int32_t pu1[rows];  // (B1_PREMASK: entry 1's high half, the forbidden best stage-1 key when the mask is on)
+#endif
+    for (uint32_t r = 0; r < rows; ++r) {
+        pthr[r] = static_cast<int32_t>(static_cast<int16_t>(l[r * 2 + 1] >> 16));
+#ifdef B1_PREMASK
+        pu1[r] = static_cast<int32_t>(static_cast<int16_t>(l[(rows + r) * 2 + 1] >> 16));
+#endif
+        pub[r] = -32768;
+        for (uint32_t c = 0; c < n_lists; ++c) {
+            l[(c * rows + r) * 2 + 1] &= 0xFFFFu;
+            const int32_t key = static_cast<int32_t>(l[(c * rows + r) * 2]);
+            pub[r] = key > pub[r] ? key : pub[r];
+        }
+    }
+    const uint32_t pw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(SAMPLE_ARG))[4];
+    const bool pon = pw != 0;
+#ifdef B1_MASK
+    const bool mon = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(SAMPLE_ARG))[5] != 0;
+#else
+    constexpr bool mon = false;
+#endif
+    const bool pmon = pon || mon;  // (the thresholds travel and the flag / statistics are computed)
+#ifdef B1_PREMASK
+    // (B1_PREMASK, kernels/lm_rescore_reader.cpp RS_MASK: the candidates are the allowed ones; a winner below the
+    // forbidden best stage-1 key counts as lowered, the threshold bounds the allowed columns outside the candidates)
+    if (mon) {
+        for (uint32_t r = 0; r < rows; ++r) {
+            pub[r] = pu1[r] > pub[r] ? pu1[r] : pub[r];
+        }
+    }
+#endif
+    const uint32_t ps = pw - 1;
+    int32_t pa = 0;
+    float ppres = 0.0f, pfreq = 0.0f, prep = 1.0f, pinv = 1.0f;
+    auto pupd = [&](uint32_t t, int32_t delta) {
+        pen::upd(p_cnt, p_a, p_sp, p_sn, ps, voff, PEN_W, ppres, pfreq, prep, pinv, pb_t, t, delta);
+    };
+    if (pon) {
+        noc_async_read(TensorAccessor(pvp_args, get_arg_val<uint32_t>(7), rows * 4).get_noc_addr(0), pb_vp, rows * 4);
+        noc_async_read(p_prm.get_noc_addr(ps), pb_prm, 64);
+        noc_async_read(p_ring.get_noc_addr(ps), pb_ring, PEN_RING * 8);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        pa = reinterpret_cast<volatile tt_l1_ptr int32_t*>(pb_vp)[0];
+        volatile tt_l1_ptr float* pf = reinterpret_cast<volatile tt_l1_ptr float*>(pb_prm);
+        ppres = pf[0];
+        pfreq = pf[1];
+        prep = pf[2];
+        pinv = pf[3];
+        // REWIND to the anchor (and the anchor itself: a dropped round may have committed another token there)
+        pen::clear_past(pring, PEN_RING, pa, pupd);
+        pen::commit(pring, PEN_RING, pa, pblk[0], pupd);
+        // (DFLASH_TREE) a tree block [t0, a, a2, b]: row 3 follows t0 b, so its in-block history is b alone
+        uint32_t pj3 = 1;
+#ifdef TREE_VERIFY
+        if (rows == 4 && (static_cast<uint32_t>(reinterpret_cast<volatile tt_l1_ptr int32_t*>(pb_vp)[3]) & TREE_BIT)) {
+            pj3 = 3;
+        }
+#endif
+        // the penalties on the candidates, two rows' CNT chunks per batch of reads
+        for (uint32_t r0 = 0; r0 < rows; r0 += 2) {
+            const uint32_t nr = rows - r0 < 2 ? rows - r0 : 2;
+            for (uint32_t rr = 0; rr < nr; ++rr) {
+                for (uint32_t c = 0; c < n_lists; ++c) {
+                    const uint32_t tl = l[(c * rows + r0 + rr) * 2 + 1];
+                    noc_async_read(p_cnt.get_noc_addr(ps, (tl * 4) & ~63u), pb_ch + (rr * n_lists + c) * 64, 64);
+                }
+            }
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+            for (uint32_t rr = 0; rr < nr; ++rr) {
+                const uint32_t r = r0 + rr;
+                for (uint32_t c = 0; c < n_lists; ++c) {
+                    const uint32_t tl = l[(c * rows + r) * 2 + 1];
+                    const uint32_t t = voff + tl;
+                    const float cv = pen::u2f(
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pb_ch + (rr * n_lists + c) * 64)[tl & 15]);
+                    uint32_t m = 0;
+                    for (uint32_t j = r == 3 ? pj3 : 1; j <= r; ++j) {
+                        m += pblk[j] == t ? 1 : 0;
+                    }
+                    if (!(cv > 0.0f || m > 0)) {
+                        continue;
+                    }
+                    const int32_t key = static_cast<int32_t>(l[(c * rows + r) * 2]);
+                    const float x = pen::bf2f(static_cast<uint16_t>(static_cast<uint32_t>(key < 0 ? (key ^ 0x7FFF) : key)));
+                    const float n = static_cast<float>(static_cast<int32_t>(cv)) + static_cast<float>(m);
+                    float y = x > 0.0f ? x / prep : x * prep;
+                    y -= ppres * (n > 0.0f ? 1.0f : 0.0f) + pfreq * n;
+                    const int32_t s16 = static_cast<int32_t>(static_cast<int16_t>(pen::f2bf(y)));
+                    l[(c * rows + r) * 2] = static_cast<uint32_t>(s16 ^ ((s16 >> 31) & 0x7FFF));
+                }
+            }
+        }
+    }
+#ifdef B1_MASK
+    // the mask on the candidates (after the penalties): a forbidden one's id becomes 0xFFFFFFFF (a pad: the payload
+    // sorts it last and the draws never see it)
+    uint32_t mrm[rows];  // (forbidden candidates per row: their local columns are recorded as pads below)
+    for (uint32_t r = 0; r < rows; ++r) {
+        mrm[r] = 0;
+    }
+    if (mon) {
+        static_assert(rows == 8, "B1_MASK: the 8-row batch-1 verify");
+        constexpr auto mk_args = TensorAccessorArgs<pm_args.next_compile_time_args_offset()>();
+        const auto p_mk = TensorAccessor(mk_args, get_arg_val<uint32_t>(PEN_ARG + 6), MASK_PAGE);
+        for (uint32_t r0 = 0; r0 < rows; r0 += 2) {
+            for (uint32_t rr = 0; rr < 2; ++rr) {
+                for (uint32_t c = 0; c < n_lists; ++c) {
+                    const uint32_t tl = l[(c * rows + r0 + rr) * 2 + 1];
+                    noc_async_read(p_mk.get_noc_addr(r0 + rr, ((tl >> 5) * 4) & ~63u), pb_ch + (rr * n_lists + c) * 64, 64);
+                }
+            }
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+            for (uint32_t rr = 0; rr < 2; ++rr) {
+                for (uint32_t c = 0; c < n_lists; ++c) {
+                    const uint32_t tl = l[(c * rows + r0 + rr) * 2 + 1];
+                    const uint32_t w =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pb_ch + (rr * n_lists + c) * 64)[(tl >> 5) & 15];
+                    if (!((w >> (tl & 31)) & 1u)) {
+                        mrm[r0 + rr] |= 1u << c;
+                    }
+                }
+            }
+        }
+    }
+#endif
+#endif
     for (uint32_t c = 0; c < n_lists; ++c) {
         for (uint32_t r = 0; r < rows; ++r) {
             take(r, static_cast<int32_t>(l[(c * rows + r) * 2]), voff + l[(c * rows + r) * 2 + 1]);
@@ -225,12 +434,39 @@ void kernel_main() {
         for (uint32_t c = 0; c < n_lists; ++c) {
             pl[(r * n_lists + c) * 2] = l[(c * rows + r) * 2];
             pl[(r * n_lists + c) * 2 + 1] = voff + l[(c * rows + r) * 2 + 1];
+#ifdef B1_MASK
+            if ((mrm[r] >> c) & 1u) {
+                pl[(r * n_lists + c) * 2] = 0x80000000u;
+                pl[(r * n_lists + c) * 2 + 1] = 0xFFFFFFFFu;
+            }
+#endif
         }
+#ifdef B1_MASK
+        static_assert(n_lists <= 32, "B1_MASK: a 32-bit candidate mask per row");
+#ifndef SAMPLE_RUNS
+#error "B1_MASK: SAMPLE_RUNS (sorted runs: the pads sort last)"
+#endif
+#endif
 #ifdef SAMPLE_RUNS
         static_assert(n_lists <= 32, "SAMPLE_RUNS: at most 32 candidates per device");
         sort_run(pl + r * n_lists * 2, n_lists);
 #endif
     }
+#ifdef B1_PEN
+    if (pmon) {  // (thr and ub, a byte each in the first four entries' id words: global ids are < 2^24)
+        for (uint32_t r = 0; r < rows; ++r) {
+            volatile tt_l1_ptr uint32_t* q = pl + r * n_lists * 2;
+            for (uint32_t c = 0; c < 4; ++c) {
+                q[2 * c + 1] &= 0x00FFFFFFu;  // (B1_MASK: a pad travels as 0x00FFFFFF)
+            }
+            const uint32_t th = static_cast<uint32_t>(pthr[r]) & 0xFFFFu, ub = static_cast<uint32_t>(pub[r]) & 0xFFFFu;
+            q[1] |= (th & 0xFFu) << 24;
+            q[3] |= (th >> 8) << 24;
+            q[5] |= (ub & 0xFFu) << 24;
+            q[7] |= (ub >> 8) << 24;
+        }
+    }
+#endif
 #elif defined(LEV_DRAFT)
     static_assert(kind == 0 && LEV_N * ARGMAX_RING <= 64, "LEV_DRAFT: the drafter merge, <= 64 candidates per row");
     constexpr uint32_t slot_bytes = rows * LEV_N * 8;  // this device's top LEV_N [key, global id] per row
@@ -282,6 +518,32 @@ void kernel_main() {
     noc_semaphore_wait(recv, ARGMAX_RING);
     noc_semaphore_set(recv, 0);
     invalidate_l1_cache();
+#ifdef B1_PEN
+    // every device's thr / ub per row out of the id words (the ids as without B1_PEN after)
+    int32_t gthr[rows], gub[rows];
+    if (pmon) {
+        for (uint32_t r = 0; r < rows; ++r) {
+            gthr[r] = INT32_MIN;
+            gub[r] = INT32_MIN;
+        }
+        for (uint32_t g = 0; g < ARGMAX_RING; ++g) {
+            for (uint32_t r = 0; r < rows; ++r) {
+                volatile tt_l1_ptr uint32_t* q =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + g * slot_bytes) + r * n_lists * 2;
+                const int32_t th = static_cast<int16_t>(((q[1] >> 24) & 0xFFu) | (((q[3] >> 24) & 0xFFu) << 8));
+                const int32_t ub = static_cast<int16_t>(((q[5] >> 24) & 0xFFu) | (((q[7] >> 24) & 0xFFu) << 8));
+                gthr[r] = th > gthr[r] ? th : gthr[r];
+                gub[r] = ub > gub[r] ? ub : gub[r];
+                for (uint32_t c = 0; c < n_lists; ++c) {
+                    q[2 * c + 1] &= 0x00FFFFFFu;
+                    if (q[2 * c + 1] == 0x00FFFFFFu) {
+                        q[2 * c + 1] = 0xFFFFFFFFu;  // (B1_MASK: a pad again)
+                    }
+                }
+            }
+        }
+    }
+#endif
 #if defined(SAMPLE)
     {
         // gather each row's ARGMAX_RING * n_lists candidates, read its position, draw
@@ -607,6 +869,76 @@ void kernel_main() {
             }
         } else if (tr_bit) {
             o[3] = 0xFFFFFFFFu;
+        }
+#endif
+#ifdef B1_PEN
+        if (pmon) {
+            uint32_t k = 0;  // (the acceptance below)
+            while (k + 1 < rows && o[1 + k] == best_id[k]) {
+                ++k;
+            }
+            // greedy rows (top_k 1): the first committed row whose winner may not be the penalised argmax over the
+            // whole vocabulary (flag: the host re-runs the step on the penalised lanes). Sampled rows: the first row
+            // whose top-k set may miss a column outside the candidates (below).
+            const uint32_t ptk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(SAMPLE_ARG))[2];
+            const bool pgr = ptk == 1;
+            uint32_t f = rows;
+#ifdef B1_MASK
+            for (uint32_t r = 0; r <= k && f == rows && mon; ++r) {
+                if (best_id[r] == 0xFFFFFFFFu) {
+                    f = r;  // (no allowed candidate: any row)
+                }
+            }
+#endif
+            for (uint32_t r = 0; r <= k && f == rows && pgr; ++r) {
+                int32_t wk = INT32_MIN;
+                for (uint32_t g = 0; g < ARGMAX_RING; ++g) {
+                    volatile tt_l1_ptr uint32_t* q =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + g * slot_bytes) + r * n_lists * 2;
+                    for (uint32_t c = 0; c < n_lists; ++c) {
+                        if (q[2 * c + 1] == best_id[r]) {
+                            wk = static_cast<int32_t>(q[2 * c]);
+                        }
+                    }
+                }
+                if (wk < gub[r] && key_q8(wk) < key_q8(gthr[r]) + PEN_EPS_Q8) {
+                    f = r;
+                }
+            }
+            // sampled rows: a row draws from its top_k (ptk) candidates, which are its top_k over the whole vocabulary
+            // only when at least ptk allowed candidates outrank every column outside the candidates (each of those
+            // scores at most about max_d thr_d, and below max_d ub_d). Every row is checked, not only the committed
+            // ones, so the flag depends on the drafts and the state but not on the draws: re-running a flagged step
+            // on the penalised lanes keeps every committed token an exact draw.
+            for (uint32_t r = 0; r < rows && f == rows && !pgr; ++r) {
+                uint32_t n = 0;
+                for (uint32_t g = 0; g < ARGMAX_RING; ++g) {
+                    volatile tt_l1_ptr uint32_t* q =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + g * slot_bytes) + r * n_lists * 2;
+                    for (uint32_t c = 0; c < n_lists; ++c) {
+                        const int32_t key = static_cast<int32_t>(q[2 * c]);
+                        if (q[2 * c + 1] != 0xFFFFFFFFu &&
+                            (key >= gub[r] || key_q8(key) >= key_q8(gthr[r]) + PEN_EPS_Q8)) {
+                            ++n;
+                        }
+                    }
+                }
+                if (n < ptk) {
+                    f = r;
+                }
+            }
+            // COMMIT: the accepted drafts at a + 1 .. a + k, the target's token at a + k + 1
+            if (pon) {
+                for (uint32_t j = 1; j <= k; ++j) {
+                    pen::commit(pring, PEN_RING, pa + static_cast<int32_t>(j), o[j], pupd);
+                }
+                pen::commit(pring, PEN_RING, pa + static_cast<int32_t>(k) + 1, best_id[k], pupd);
+                pen::clear_past(pring, PEN_RING, pa + static_cast<int32_t>(k) + 1, pupd);
+                noc_async_write(pb_ring, p_ring.get_noc_addr(ps), PEN_RING * 8);
+            }
+            if (f < rows) {
+                o[0] = o[0] | 0x80000000u | (f << 20);
+            }
         }
 #endif
     }

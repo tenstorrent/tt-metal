@@ -19,14 +19,18 @@ from .vllm_batched_config import (
     APC_WARM,
     APC_WARM_RESET,
     B1,
+    B1_MASK,
+    B1_PEN,
     B1TAB,
     B2,
+    CTL,
     KQ,
     PT_PAD,
     KVX,
     L1_FENCE,
     LANE4,
     LANES,
+    LOOKUP,
     MAX_USERS,
     RING,
     SEL,
@@ -109,6 +113,28 @@ class _BuildMixin:
         for L, lane in self._lanes.items():
             lane.alloc_round_out()
             logger.info(f"gpt-oss batched DFlash: lowest resident L1 after the {L}-user lane's first round: {low()}")
+        if CTL:  # (penalties: the penalised round, a second trace on each lane)
+            from .penalty import SLOTS, LanePenalties
+
+            assert USERS <= SLOTS, f"penalties: {USERS} state slots, the penalty tables hold {SLOTS}"
+            r0 = next(iter(self._lanes.values()))
+            self._pen = LanePenalties(model.mesh_device, int(r0.verify.lm_head.shape[-1]))
+            on = []
+            for L, lane in self._lanes.items():
+                if lane.rows % 32 == 0:  # (any block: 8-row lanes and the 32-user lane's 4-row blocks)
+                    lane.attach_pen(self._pen)
+                    on.append(L)
+            logger.info(
+                f"gpt-oss batched DFlash: penalties on lanes {on} (vocab {r0.verify.lm_head.shape[-1]} per device)"
+            )
+        if CTL:  # (token masks: split rounds, head / tail traces on each lane; their kept tensors before any capture)
+            vocab_ = int(getattr(self.model_args[0], "vocab_size", 201088))
+            on = []
+            for L, lane in self._lanes.items():
+                if lane.rows % 32 == 0 and not getattr(lane, "lane_tree", False):
+                    lane.attach_mask(vocab_)
+                    on.append(L)
+            logger.info(f"gpt-oss batched DFlash: token masks on lanes {on} (vocab {vocab_})")
         if B1:
             self._build_b1(model, args, kv)
             logger.info(f"gpt-oss batched DFlash: lowest resident L1 after the batch-1 runner: {low()}")
@@ -269,6 +295,17 @@ class _BuildMixin:
             self._b1_dead_cm = self._b1_dead.capture("b1 runner")
             self._b1_dead_cm.__enter__()
         self._b1 = DFlashRunner(self, m1, torch.zeros(1, self._dflash_pt_width, dtype=torch.int32), kv, d)
+        if B1_PEN and self._pen is not None:  # (before the compile pass and any capture)
+            for v_ in (self._b1.verify, getattr(self._b1, "verify4", None)):
+                if v_ is not None:
+                    v_.attach_pen(self._pen)
+            if B1_MASK and LOOKUP:  # (the 8-row verify's merge, used by masked lookup rounds; its rescore reads the
+                # merge's mask word and mask)
+                ag_ = self._b1.verify.argmax_gather
+                ag_.attach_mask()
+                self._b1.verify.rescore.attach_mask(ag_.mask, ag_.MASK_WORDS * 4, ag_.params, ag_.noc_xy)
+                ag_.premask = True
+            self._b1_pen = True
         low("the batch-1 runner (fused verify, fused draft)")
         # the fused verify reads its balanced down copy (down_bal); the batch-1 model never prefills: free the rest
         freed = 0
@@ -359,6 +396,8 @@ class _BuildMixin:
     def _capture(self):
         for lane in self._lanes.values():
             lane.capture_traces()
+            if getattr(lane, "mask_traces", 0) != 0:  # (token masks: the split round's traces)
+                lane.capture_mask_traces()
         if self._b1 is not None:
             self._b1.capture_traces()
             self._b1_dev = None  # (the capture's eager passes moved the inputs)

@@ -84,13 +84,18 @@ class _LookupMixin:
             else:
                 self._samp[u] = (rs[u],) + tuple(init)
 
-    def _samp_apply(self, verify, us):
-        """Load users us' parameters into verify's merge (written when they differ from what it holds)."""
+    def _samp_apply(self, verify, us, pen_word=0, mask_word=0):
+        """Load users us' parameters into verify's merge (written when they differ from what it holds). pen_word
+        (B1_PEN): word 4 of a batch-1 merge with penalties (slot + 1, 0: none)."""
         ag = getattr(verify, "argmax_gather", None) if verify is not None else None
         if ag is None or not getattr(ag, "sample", False):
             return
         samp = getattr(self, "_samp", None) or [(0, 0.0, 1, 1.0)] * USERS
         words = ag.param_words([samp[u] for u in us])
+        if getattr(ag, "pen", None) is not None:
+            words[4] = int(pen_word)
+        if getattr(ag, "mask", None) is not None:
+            words[5] = int(mask_word)  # (B1_MASK: 1 = the uploaded mask applies)
         if getattr(verify, "_samp_w", None) == words:
             return
         host = ttnn.from_torch(torch.tensor(words, dtype=torch.int32).reshape(1, 1, 1, 8), dtype=ttnn.uint32,
@@ -101,8 +106,13 @@ class _LookupMixin:
 
     def _samp_b1(self, u):
         if SAMPLE and self._b1 is not None:
-            self._samp_apply(self._b1.verify, [u])
-            self._samp_apply(getattr(self._b1, "verify4", None), [u])
+            pw = self._pen_word(u)
+            if pw:
+                self._lstat["pb1"] = self._lstat.get("pb1", 0) + 1
+                if not self._m_greedy(u):
+                    self._lstat["pb1t"] = self._lstat.get("pb1t", 0) + 1
+            self._samp_apply(self._b1.verify, [u], pw)
+            self._samp_apply(getattr(self._b1, "verify4", None), [u], pw)
 
     def _index_now(self, u):
         import gc

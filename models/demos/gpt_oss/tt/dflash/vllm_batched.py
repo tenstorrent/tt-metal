@@ -47,6 +47,10 @@ from .vllm_batched_config import (
     APC_MAX_SUFFIX,
     APC_TOP,
     B1,
+    B1_MASK,
+    B1_MASK_WIDE,
+    B1_ROWS,
+    CTL,
     DEFIDX,
     EARLY,
     EARLY_B2,
@@ -59,6 +63,7 @@ from .vllm_batched_config import (
     LANE_EARLY,
     LANES,
     LOOKUP,
+    LOOKUP_N,
     MAX_USERS,
     PSEED,
     SAMPLE,
@@ -96,6 +101,13 @@ class GptOssBatchedDFlashForCausalLM(
         "supports_prefix_caching": APC,
         "resumed_prefill_token_alignment": APC_ALIGN,
         "supports_chunked_prefill": False,
+        # the sampled ids already carry the request's penalties, so penalised requests speculate
+        "spec_ids_carry_penalties": CTL,
+        # the verify's draws under the plugin's token mask (sample_deferred_decode), every step
+        "supports_spec_device_mask": CTL,
+        "spec_mask_every_step": CTL,
+        # every decode step answers with ids from the rounds (no logits to host-sample)
+        "decode_returns_ids_only": True,
     }
 
     @classmethod
@@ -166,6 +178,14 @@ class GptOssBatchedDFlashForCausalLM(
         # state slot -> the plugin verifies none of its drafts (a request with penalties): it commits one token a step
         self._withheld = [False] * USERS
         self._plain_step = False  # the latest decode step ran the plain decode: its propose offers no drafts
+        self._pen = None  # (penalties) dflash.penalty.LanePenalties, attached to the lanes at warmup
+        self._mmode = [False] * USERS  # (token masks) slot -> its rounds are split (a mask constrained its last verify)
+        self._msub = {}  # (sampled masked rows) row -> the first committed row its step re-runs from (this step)
+        self._mpay = None  # (token masks) the deferred verify not sampled yet
+        self._mstep = None  # (token masks) the step being sampled: its token mask
+        self._mhead = None  # (token masks) the head queued behind the latest tail (the next drafts)
+        self._pen_warned = False
+        self._b1_pen = False  # (B1_PEN) the batch-1 verify merges apply penalties
         self._pt = None  # [USERS, W] the target page table rows of the latest step (row = slot)
         self._uploaded = {}  # lane -> (target, drafter) page tables last copied to its device tensors
         self._kcap_up = {}  # (LANE_EARLY) lane -> per-row KV caps last uploaded
@@ -234,6 +254,8 @@ class GptOssBatchedDFlashForCausalLM(
 
     # -- prefill -----------------------------------------------------------------------------------------------------
     def prefill_forward(self, *args, page_tables_per_layer=None, **kwargs):
+        if self._mpay is not None:
+            raise RuntimeError("gpt-oss batched DFlash: a prefill before the deferred verify was sampled")
         self._pf_n = getattr(self, "_pf_n", 0) + 1
         if self._dflash is None:
             return GptOssForCausalLM.prefill_forward(self, *args, page_tables_per_layer=page_tables_per_layer, **kwargs)
@@ -358,6 +380,10 @@ class GptOssBatchedDFlashForCausalLM(
         for s in slots:
             self._props[int(s)] = None
             self._withheld[int(s)] = False
+            if self._pen is not None and int(s) < USERS:
+                self._pen.release(int(s))
+            if int(s) < USERS:
+                self._mmode[int(s)] = False
             self._fresh.add(int(s))  # (a round queued ahead holds nothing for the new prompt)
         traced = self._traced()
         if traced and mesh.num_program_cache_entries() != n0:
@@ -503,6 +529,15 @@ class GptOssBatchedDFlashForCausalLM(
         return out
 
     def decode_forward(self, *args, page_tables_per_layer=None, **kwargs):
+        if kwargs.pop("defer_device_sampling", False):  # (token masks: the verify waits for the step's token mask)
+            kwargs.pop("read_from_device", None)
+            if self._dflash is None or not CTL:
+                raise RuntimeError("gpt-oss batched DFlash: a deferred verify without device sampling (DFLASH_SAMPLE)")
+            if self._mpay is not None:
+                raise RuntimeError("gpt-oss batched DFlash: a second deferred verify before the first was sampled")
+            self._mpay = dict(args=args, kwargs=dict(kwargs, page_tables_per_layer=page_tables_per_layer))
+            return self._mpay
+        kwargs.pop("read_from_device", None)
         spec_mode = kwargs.pop("spec_mode", None)
         num_valid = kwargs.pop("num_valid_drafts", None)
         kwargs.pop("accepted_counts", None)
@@ -540,12 +575,26 @@ class GptOssBatchedDFlashForCausalLM(
         if SAMPLE:
             self._samp_update(kwargs.get("sampling_params"), live)
         self._note_step(kwargs, rows)
+        reseed = (
+            self._pen_update(
+                kwargs,
+                live,
+                {u: (int(self._row(start_pos, rows, u)[0]), int(self._row(tokens, rows, u)[0])) for u in live},
+            )
+            if self._pen is not None
+            else ()
+        )
         width = KQ + 1
         valid = num_valid.reshape(-1).tolist() if num_valid is not None else [0] * rows
         answers = {}
         need = {}
+        mrows = self._m_rows(live, valid, spec_mode, tokens, start_pos, rows, reseed, kwargs) if CTL else set()
         for u in live:
             block = self._row(tokens, rows, u)
+            if u in mrows:  # (token masks: answered by a masked tail below)
+                if LOOKUP and self._hist[u] is not None and len(self._hist[u]) >= self._row(start_pos, rows, u)[0]:
+                    self._hist_set(u, self._row(start_pos, rows, u)[0], [block[0]])
+                continue
             pos = self._row(start_pos, rows, u)[0]
             pe_ = self._pe[u]
             if pe_ is not None and pe_[1] is None:
@@ -559,6 +608,8 @@ class GptOssBatchedDFlashForCausalLM(
             n = int(valid[u]) if spec_mode is not None and u < len(valid) else 0
             p = self._props[u]
             ok = p is not None and not p.consumed and p.anchor_token == block[0] and p.anchor_position == pos
+            if u in reseed and n == 0:  # (penalties: a proposal made before the row's penalty state was written)
+                ok = False
             if n > 0 and not (ok and block[1 : 1 + n] == p.drafts[:n]):
                 raise RuntimeError(
                     f"gpt-oss batched DFlash: row {u}'s verify block {block[: 1 + n]} at {pos} does not match its "
@@ -583,6 +634,10 @@ class GptOssBatchedDFlashForCausalLM(
         if need:  # rows without a proposal (first step after prefill): a round with only them live
             self._bstats["bootstrap_rounds"] += 1
             answers.update(self._round(need))
+            fl_ = {u for u in need if getattr(answers.get(u), "pen_flag", None) is not None} if CTL else set()
+            if fl_:  # (B1_PEN: an uncertain penalised round: the lanes answer these rows)
+                self._lstat["pb1_miss"] = self._lstat.get("pb1_miss", 0) + len(fl_)
+                answers.update(self._m_verify(fl_, tokens, start_pos, rows, valid, spec_mode))
             if BOOT_AHEAD and self._ahead is None and len(need) == 1 and len(live) == 1:
                 (u_,) = need
                 wh_ = self._withheld[u_]
@@ -592,6 +647,37 @@ class GptOssBatchedDFlashForCausalLM(
                 self._fresh.discard(u_)
                 self._stale = False  # (queued after the slot remap of this step)
                 self._bstats["boot_ahead"] = self._bstats.get("boot_ahead", 0) + 1
+        ah0_ = self._ahead
+        wide_ = (
+            B1_MASK_WIDE > 0
+            and len(live) > B1_ROWS
+            and 0 < len(mrows) <= B1_MASK_WIDE
+            and not self._stale
+            and (ah0_ is None or not (ah0_.get("b1") or ah0_.get("b2") or ah0_.get("b2sub")))
+        )
+        if mrows and B1_MASK and (len(live) <= B1_ROWS or wide_):  # (B1_MASK: masked re-runs as batch-1 rounds)
+            mb_ = set()
+            if wide_:
+                self._lstat["mb1_wide"] = self._lstat.get("mb1_wide", 0) + 1
+            for u in sorted(mrows):
+                p_ = self._m_b1(u, tokens, start_pos, rows, valid, spec_mode, wide=wide_)
+                if p_ is not None:
+                    answers[u] = p_
+                    mrows = mrows - {u}
+                    mb_.add(u)
+            if len(live) == 1 and mb_ and not mrows and not need:
+                # (the row's next round queued now from the masked round's walk, as a boot round's: no synchronous
+                # round at the next propose; a wrong guess (fewer drafts committed) is dropped there as a miss)
+                (u_,) = mb_
+                if int(valid[u_]) > 0 and getattr(answers[u_], "pen_flag", None) is None:
+                    self._drop_ahead("stale")
+                    self._withheld[u_] = False
+                    self._queue_next({u_: answers[u_]}, int(self.model_args[0].max_seq_len))
+                    self._fresh.discard(u_)
+                    self._stale = False
+                    self._lstat["mb1_ahead"] = self._lstat.get("mb1_ahead", 0) + 1
+        if mrows:
+            answers.update(self._m_verify(mrows, tokens, start_pos, rows, valid, spec_mode))
         for p in answers.values():
             p.consumed = True
         # the device sampler did not run: apply the step's sampling commands (slot remap, parameters, seeds) so a later
@@ -652,6 +738,18 @@ class GptOssBatchedDFlashForCausalLM(
                 self._props[u] = None
                 continue
             round_rows[u], offer[u] = (anchor, pos), n
+        mr_ = dict(round_rows) if CTL and any(self._mmode[u] for u in round_rows) else {}
+        if (
+            mr_
+        ):  # (every row: no other round may run on a lane between a head and its tail)  # (token masks: these rows' drafts from a head; their tail runs under the next step's mask)
+            for u in mr_:
+                del round_rows[u]
+            for u, p in self._m_propose(mr_).items():
+                self._props[u] = p
+                offer[u] = min(offer[u], len(p.drafts))
+                p.offered = offer[u]
+                out[u, : offer[u]] = torch.tensor(p.drafts[: offer[u]], dtype=torch.int32)
+                valid[u] = offer[u]
         ahead, self._ahead = self._ahead, None
         if not round_rows:
             self._ahead = ahead
@@ -682,6 +780,8 @@ class GptOssBatchedDFlashForCausalLM(
                 early = dict(rows={}, alloc={}, subs=[])
 
                 def cb_(u, p, early=early, max_len=max_len):
+                    if getattr(p, "pen_flag", None) is not None:  # (B1_PEN: its next anchor is uncertain)
+                        return
                     tok, pos = (p.posterior[0], p.anchor_position + 1) if self._withheld[u] else p.device_next()
                     if LOOKUP and self._hist[u] is not None:
                         k_ = 0 if self._withheld[u] else p.accepted()
@@ -786,6 +886,12 @@ class GptOssBatchedDFlashForCausalLM(
                     f"lema {[round(x, 2) for x in self._lema[slot]]}, wall ms/round after drafter {q[5] * 1e3 / max(1, q[6]):.2f} "
                     f"(n {q[6]}), after lookup {q[7] * 1e3 / max(1, q[8]):.2f} (n {q[8]}), drafter acc by output pos "
                     f"{[(round(q[10 + 2 * k] / q[11 + 2 * k], 2), q[11 + 2 * k]) if q[11 + 2 * k] else None for k in range(4)]}; ring drafter accept hist {self._lstat.get('h')}; b2 {[(k_, self._lstat.get(k_)) for k_ in ('b2r', 'b2a', 'b2la')]}"
+                    + (  # (B1_PEN: the request's penalties and temperature, the batch-1 penalty counters)
+                        f"; pen {self._pen.params[slot]} temp {float((getattr(self, '_samp', None) or [(0, 0.0)] * USERS)[slot][1])}"
+                        f" pb1 {[(k_, self._lstat.get(k_)) for k_ in ('pb1', 'pb1t', 'pb1f', 'pb1s', 'pb1m', 'pb1_miss')]}"
+                        if self._b1_pen
+                        else ""
+                    )
                 )
             self._rq[slot] = [0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
             self._props[slot] = None

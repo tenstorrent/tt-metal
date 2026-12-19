@@ -124,12 +124,59 @@ class ArgmaxGather:
                 mesh_mapper=rep,
             )
 
+        # pen (B1_PEN, kernels/argmax_merge.cpp B1_PEN): the lane penalty state (dflash/penalty.py
+        # LanePenalties) this batch-1 verify merge applies to the slot in params word 4 (attach_pen)
+        self.pen = None
+        self.mask = None  # (B1_MASK) the per-verify-row token mask tensor (attach_mask)
+        self.premask = False  # (B1_PREMASK) the RS_SELECT merge chose the candidates under the mask
         self.params = on_core(8) if sample else None
         self.payload_buf = on_core(self.slot // 4)
         self.slots = on_core(self.ring * self.slot // 4)
         self.recv_sem = ttnn.create_global_semaphore(mesh_device, self.cores, 0)
         phys = mesh_device.worker_core_from_logical_core(CORE)
         self.noc_xy = (phys.x, phys.y)
+
+    PEN_EPS = 2.0  # (logits; the flag margin)
+    PEN_SCR_BYTES = 64 + 384 + 64 * 8  # (kernels/argmax_merge.cpp B1_PEN L1, RING 64; + 2 rows x n_lists x 64 B)
+
+    def attach_pen(self, pen):
+        """(B1_PEN) apply pen's penalties (the slot in params word 4) in this batch-1 verify merge: kind 1,
+        sample, device acceptance, <= 8 rows, the lists' column words carrying the RS_SELECT merge's threshold
+        (RS_THR)."""
+        from .penalty import RING
+
+        assert self.kind == 1 and self.sample and self.rows <= 8 and 4 <= self.n_lists <= 32 and RING == 64
+        assert pen.W == self.vd, f"B1_PEN: penalty shards of {pen.W} columns, the merge's {self.vd}"
+        self.pen = pen
+
+    MASK_WORDS = 1584  # (B1_MASK) mask words per row and device: vd / 32 = 1571, padded to 64 bytes
+
+    def attach_mask(self):
+        """(B1_MASK) a token mask on this batch-1 verify merge's candidates (kernels/argmax_merge.cpp B1_MASK;
+        params word 5: 0 off, 1 on): with attach_pen (the thresholds), 8 rows, no tree. The mask: one row per verify
+        row (upload_mask)."""
+        assert self.pen is not None and self.rows == 8 and not self.tree and self.n_lists <= 32 and _RUNS
+        assert self.vd % 32 == 0 and self.vd // 32 <= self.MASK_WORDS
+        self.mask = ttnn.from_torch(
+            torch.full((1, 1, self.rows, self.ring * self.MASK_WORDS), -1, dtype=torch.int32), dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh_device, dim=3),
+        )  # fmt: skip
+
+    def mask_host(self, cols):
+        """cols: [n <= rows, ceil(V / 32)] int32 (xgrammar packing: bit t % 32 of word t / 32 allows token t; row i =
+        the mask of verify row i) -> the host tensor for upload_mask (missing rows: unconstrained)."""
+        dw, W = self.vd // 32, self.MASK_WORDS
+        n = min(int(cols.shape[0]), self.rows)
+        full = torch.full((self.rows, self.ring * W), -1, dtype=torch.int32)
+        for d in range(self.ring):
+            seg = cols[:n, d * dw : (d + 1) * dw]
+            full[:n, d * W : d * W + seg.shape[1]] = seg
+        return ttnn.from_torch(full.reshape(1, 1, self.rows, -1), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                               mesh_mapper=ttnn.ShardTensorToMesh(self.mesh_device, dim=3))  # fmt: skip
+
+    def upload_mask(self, cols):
+        ttnn.copy_host_to_device_tensor(cols if isinstance(cols, ttnn.Tensor) else self.mask_host(cols), self.mask)
 
     @staticmethod
     def param_words(users):
@@ -250,6 +297,24 @@ class ArgmaxGather:
                                 ("TREE_MV_ARG", str(7 + len(acc_addrs) + 2))]  # fmt: skip
                     sample_rt.append(self.tree_mv.buffer_address())
                     io.append(self.tree_mv)
+        if self.pen is not None and self.kind == 1:  # (B1_PEN) the penalty tables, after every other tensor
+            assert self.sample and accept is not None and len(accept[1]) == 7, "B1_PEN: one user, device acceptance"
+            P = self.pen
+            pts = [P.cnt, P.a, P.sp, P.sn, P.ring, P.prm] + ([self.mask] if self.mask is not None else [])
+            pen_ct = len(ct)
+            for t in pts:
+                ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+            pen_arg = 7 + len(acc_addrs) + len(sample_rt)
+            defines += [("B1_PEN", "1"), ("PEN_CT", str(pen_ct)), ("PEN_ARG", str(pen_arg)), ("PEN_SCR", str(scratch)),
+                        ("PEN_W", str(P.W)), ("PEN_RING", "64"),
+                        ("PEN_EPS_Q8", str(int(round(self.PEN_EPS * 256))))]  # fmt: skip
+            if self.mask is not None:
+                defines += [("B1_MASK", "1"), ("MASK_PAGE", str(self.MASK_WORDS * 4))]
+                if self.premask:
+                    defines += [("B1_PREMASK", "1")]
+            sample_rt = sample_rt + [t.buffer_address() for t in pts]
+            io += pts
+            scratch += self.PEN_SCR_BYTES + 2 * self.n_lists * 64
         fwd_hops = self.ring // 2
         bwd_hops = self.ring - 1 - fwd_hops
         sem_addr = ttnn.get_global_semaphore_address(self.recv_sem)

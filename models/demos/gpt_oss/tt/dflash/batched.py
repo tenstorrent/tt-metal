@@ -2160,6 +2160,12 @@ class BatchedDraft:
             x8r, self.lm_head, dtype=self.logits_dt, program_config=_matmul_config(x8r, self.lm_head, True)
         )
         x8r.deallocate(True)
+        pen = getattr(self, "pen_args", None)
+        if pen is not None:  # (penalties: the committed history's penalties on the drafter's rows too: drafts the
+            # penalised target accepts; the draws and Leviathan's ratio both use these logits)
+            lp = pen[0].apply(logits, None, pen[1], pen[2])
+            logits.deallocate(True)
+            logits = lp
         if self.sampler is not None:  # (SAMPLE_LEV: each device's top-32 drafter logits per row)
             out = self.sampler.device(logits)
         else:
@@ -2504,6 +2510,17 @@ class BatchedVerify:
             normed8, self.lm_head, dtype=ttnn.bfloat8_b, program_config=_matmul_config(normed8, self.lm_head, True)
         )
         normed8.deallocate(True)
+        pen = getattr(self, "pen_args", None)
+        if pen is not None:  # (penalties: the requests' repetition / presence / frequency penalties, drafts included)
+            lp = pen[0].apply(logits8, *pen[1:])
+            logits8.deallocate(True)
+            logits8 = lp
+        tm = getattr(self, "mask_args", None)
+        if tm is not None:  # (token masks: the step's token mask (grammar, allowed ids, ...): disallowed ids -inf)
+            lm = tm.apply(logits8)
+            if lm is not logits8:
+                logits8.deallocate(True)
+            logits8 = lm
         if self.sampler is not None:  # (SAMPLE: each device's top 32 per row)
             out = self.sampler.device(logits8)
         else:
@@ -2861,7 +2878,29 @@ class BatchedDFlashRunner:
             lane.tail_ok = TAIL_FUSE and not SAMPLE and _tail_supported(self)
         self._use(self.lanes[0])
         self.traces = None
+        self.pen = None  # (penalties: dflash.penalty.LanePenalties, shared by the runners; attach_pen)
+        self.pen_on = False  # (the next enqueued rounds replay the penalised trace)
+        self._pen_pass = False
         hold_prefill_l1(model)
+
+    def attach_pen(self, pen):
+        """Penalties: penalised rounds (a second trace) for lanes whose users carry penalties. Each lane gets its
+        users' state slots ([1, 32] INT32, -1: none)."""
+        self.pen = pen
+        for lane in self.lanes:
+            lane.pen_slot = _replicate(self.mesh, torch.full((1, 32), -1, dtype=torch.int32), ttnn.int32)
+            lane.pen_key = None
+
+    def set_pen_slots(self, slots, lane=None):
+        """slots: the lane's users' penalty slots (-1: none). Written only when they change."""
+        lane = lane or self.lane
+        key = tuple(slots)
+        if lane.pen_key == key:
+            return
+        lane.pen_key = key
+        st = torch.full((1, 32), -1, dtype=torch.int32)
+        st[0, : len(slots)] = torch.tensor(slots, dtype=torch.int32)
+        _copy(self.mesh, lane.pen_slot, st, ttnn.int32)
 
     def _use(self, lane):
         """The passes read lane's inputs and page tables (the attributes they use are set to lane's tensors)."""
@@ -2889,6 +2928,157 @@ class BatchedDFlashRunner:
         self.verify.swa_page_table = lane.swa_page_table
         self.draft.page_table = lane.draft_page_table
         self.lane = lane
+
+    def attach_mask(self, vocab):
+        """Token masks: split rounds for token-masked verifies. A head pass (unpack, draft: the drafts the host offers)
+        and a tail pass (verify under the lane's token mask, the draws, the acceptance) in traces of their own, the
+        head's drafts / verify inputs / drafter lists kept in resident tensors between them."""
+        from .token_mask import TokenMask
+
+        assert not getattr(self, "lane_tree", False) and not getattr(self.lane, "tail_ok", False)
+        for lane in self.lanes:
+            lane.tmask = TokenMask(self.mesh, self.rows, int(self.verify.lm_head.shape[-1]), vocab=vocab, fill="min")
+            lane.keep = None  # (allocated by the first eager head pass)
+            lane.tmask_on = True
+        self.mask_traces = None
+        for lane in self.lanes:  # (before any trace is captured: the kept tensors are resident)
+            self._use(lane)
+            self._head_pass()
+        self._use(self.lanes[0])
+
+    def _head_pass(self):
+        """The round's first half: the drafts and the verify block, kept for _tail_pass. Returns d_tok."""
+        lane = self.lane
+        self._unpack()
+        rot = self._rot_mats()
+        d_out = self.draft.draft(self.d_tokens, self.pos, rot, self.bound)
+        for t in rot:
+            t.deallocate(True)
+        d_tok, v_tokens = self._draft_tail(d_out)
+        dg = getattr(self, "_dg", None) or ()
+        self._dg = None
+        outs = [d_tok, v_tokens] + list(dg)
+        if lane.keep is None:  # (the first, eager, pass: its outputs become the resident copies)
+            lane.keep = outs
+            return d_tok
+        for o, k in zip(outs, lane.keep):
+            ttnn.copy(o, k)
+            o.deallocate(True)
+        return lane.keep[0]
+
+    def _tail_pass(self):
+        """The round's second half on the kept head: verify (penalties, the token mask), context, the draws, the
+        acceptance (the next round's inputs). Returns (d_tok, v_tok)."""
+        lane = self.lane
+        d_tok, v_tokens = lane.keep[0], lane.keep[1]
+        if len(lane.keep) > 2:
+            self._dg, self._dg_row0 = list(lane.keep[2:]), (self.users // TILE) * TILE
+        pen = self.pen if self._pen_pass else None
+        if pen is not None:
+            pen.ring_op(lane.pen_slot, self.pos[0], self.users)
+            self.verify.pen_args = (pen, v_tokens, lane.pen_slot, self.users)
+        self.verify.mask_args = lane.tmask
+        rot = self._rot_mats()
+        try:
+            out, features = self.verify.forward(v_tokens, self.pos, rot)
+        finally:
+            self.verify.pen_args = None
+            self.verify.mask_args = None
+        self.draft.context(features, self.pos, rot)
+        features.deallocate(True)
+        for t in rot:
+            t.deallocate(True)
+        v_tok = self._accept_tail(out, d_tok)
+        self._dg = None  # (resident: not freed)
+        self._next_inputs(d_tok, v_tok)
+        return d_tok, v_tok
+
+    def _accept_tail(self, out, d_tok):
+        """The verify's per-device lists -> the draws (LEV_VERIFY against the kept drafter lists)."""
+        g = self.verify.sampler.gather(out)
+        lev = None
+        encr = None
+        if getattr(self, "_dg", None) is not None:
+            flag = ttnn.ge(self.look, 0.0)
+            enc = ttnn.add(d_tok, ttnn.multiply(flag, 1048576.0))
+            flag.deallocate(True)
+            encr = ttnn.reshape(ttnn.to_layout(ttnn.typecast(ttnn.transpose(enc, -2, -1), ttnn.uint32),
+                                               ttnn.ROW_MAJOR_LAYOUT), [1, self.rows])  # fmt: skip
+            enc.deallocate(True)
+            lev = (self._dg, self._dg_row0, encr)
+        v_tok = self.verify.sampler.sample(g, self.mesh, self.pos_rows, self.samp, self.users, lev=lev)
+        for t in g:
+            t.deallocate(True)
+        if encr is not None:
+            encr.deallocate(True)
+        for t in out:
+            t.deallocate(True)
+        return v_tok
+
+    def capture_mask_traces(self):
+        """(token masks) The head trace and the tail trace (and with penalties the penalised tail), each lane's
+        outputs copied into its round buffers: d_tok by the head, v_tok by the tail."""
+        mesh = self.mesh
+        if self.mask_traces is not None:
+            ttnn.synchronize_device(mesh)
+            for t in self.mask_traces.values():
+                ttnn.release_trace(mesh, t)
+        self.mask_traces = None
+        variants = [("tail", False)] + ([("tail_pen", True)] if self.pen is not None else [])
+        for lane in self.lanes:  # (compile; the first head pass allocates the kept tensors)
+            self._use(lane)
+            self._head_pass()
+            for name, pp in variants:
+                self._pen_pass = pp
+                try:
+                    for t in self._tail_pass()[1:]:
+                        t.deallocate(True)
+                finally:
+                    self._pen_pass = False
+        traces = {}
+        tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+        for lane in self.lanes:
+            self._use(lane)
+            ttnn.copy(self._head_pass(), lane.out_bufs[0])
+        ttnn.end_trace_capture(mesh, tid, cq_id=0)
+        traces["head"] = tid
+        for name, pp in variants:
+            self._pen_pass = pp
+            try:
+                tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+                for lane in self.lanes:
+                    self._use(lane)
+                    v_tok = self._tail_pass()[1]
+                    ttnn.copy(v_tok, lane.out_bufs[1])
+                    v_tok.deallocate(True)
+                ttnn.end_trace_capture(mesh, tid, cq_id=0)
+            finally:
+                self._pen_pass = False
+            traces[name] = tid
+        self._use(self.lanes[0])
+        self.mask_traces = traces
+        hold_prefill_l1(self.model)
+
+    def enqueue_head(self):
+        """Queue the head trace and a non-blocking read of the drafts. Returns (host d_tok, event)."""
+        ttnn.execute_trace(self.mesh, self.mask_traces["head"], cq_id=0, blocking=False)
+        host = self.lane.out_bufs[0].cpu(blocking=False)
+        return host, ttnn.record_event(self.mesh, 0)
+
+    def enqueue_tail(self, mask=None):
+        """Queue the tail trace (mask: the lane rows' [rows, words] INT32 bitmask, None: unconstrained) and a
+        non-blocking read of the draws. Returns (host v_tok, event)."""
+        lane = self.lane
+        if mask is not None:
+            lane.tmask.upload(mask)
+            lane.tmask_on = True
+        elif getattr(lane, "tmask_on", True):
+            lane.tmask.upload(torch.full((self.rows, lane.tmask.words), -1, dtype=torch.int32))
+            lane.tmask_on = False
+        name = "tail_pen" if self.pen_on and "tail_pen" in self.mask_traces else "tail"
+        ttnn.execute_trace(self.mesh, self.mask_traces[name], cq_id=0, blocking=False)
+        host = lane.out_bufs[1].cpu(blocking=False)
+        return host, ttnn.record_event(self.mesh, 0)
 
     def prefill(self, prompts, u0=0):
         """prompts: users u0, u0 + 1, ...; returns their first tokens."""
@@ -2950,19 +3140,30 @@ class BatchedDFlashRunner:
     def _round_pass(self):
         """A whole round on the device: draft, the devices' argmax combined, the verify block [last token, 7 drafts]
         built from it, verify + context. Returns the draft and verify token ids ([1, 1, rows, 1] FLOAT32)."""
-        if getattr(self.lane, "tail_ok", False):
+        if getattr(self.lane, "tail_ok", False) and not self._pen_pass:  # (the fused tail applies no penalties)
             return self._round_pass_fused()
         self._unpack()
+        pen = self.pen if self._pen_pass else None
+        if pen is not None:  # (penalties: the history past this round's anchor undone: a dropped round's commit)
+            pen.ring_op(self.lane.pen_slot, self.pos[0], self.users)
         rot = self._rot_mats()  # (the draft block's positions are the verify block's: one cos / sin for the round)
-        d_out = self.draft.draft(self.d_tokens, self.pos, rot, self.bound)
+        if pen is not None:
+            self.draft.pen_args = (pen, self.lane.pen_slot, self.users)
+        try:
+            d_out = self.draft.draft(self.d_tokens, self.pos, rot, self.bound)
+        finally:
+            self.draft.pen_args = None
         d_tok, v_tokens = self._draft_tail(d_out)
-        tree = getattr(self, "lane_tree", False)
-        if tree:  # (LANE_TREE: the verify rows at their logical positions, the tree's masks)
+        tree = self._tree_round()
+        if tree:  # (DFLASH_LANE_TREE: the verify rows at their logical positions, the tree's masks)
             for t in rot:
                 t.deallocate(True)
             rot = self.draft.rows_cos_sin(self.vpos_rows)
             self.verify.pos_ba = self.pos_ba
+        if pen is not None:
+            self.verify.pen_args = (pen, v_tokens, self.lane.pen_slot, self.users)
         out, features = self.verify.forward(v_tokens, self.pos, rot)
+        self.verify.pen_args = None
         self.verify.pos_ba = None
         v_tokens.deallocate(True)
         self.draft.context(features, self.pos, rot)
@@ -3004,6 +3205,11 @@ class BatchedDFlashRunner:
         self._next_inputs(d_tok, v_tok)
         return d_tok, v_tok
 
+    def _tree_round(self):
+        """(DFLASH_LANE_TREE) whether this round builds the draft tree. A penalised round does not: its in-block
+        penalty correction (kernels/pen_fix.cpp) counts each verify row's history as a chain."""
+        return getattr(self, "lane_tree", False) and not self._pen_pass
+
     def _draft_tail(self, d_out, free=True):
         """The drafter's per-device argmax (d_out; freed after the combine with free) -> d_tok [1, 1, rows, 1] FLOAT32
         (the drafts; host lookup drafts where written) and the verify token input [1, rows] UINT32 [last tokens,
@@ -3011,7 +3217,7 @@ class BatchedDFlashRunner:
         if self.draft.sampler is not None:  # (SAMPLE_LEV) the drafts drawn from the drafter's top-32
             dg = self.draft.sampler.gather(d_out)
             row0 = (self.users // TILE) * TILE  # (the drafter's LM head skips the first row tile)
-            tree = getattr(self, "lane_tree", False)
+            tree = self._tree_round()
             d_dr = self.draft.sampler.sample(dg, self.mesh, self.pos_rows, self.samp, self.users, rows=self.rows,
                                              row0=row0, salt=_LaneSample.DRAFT_SALT,
                                              tree="draft" if tree else None)  # fmt: skip
@@ -3088,6 +3294,11 @@ class BatchedDFlashRunner:
             last = ttnn.sum(
                 ttnn.multiply(ttnn.eq(self.iota8, k), v8), dim=2, keepdim=True
             )  # the target's token at row k
+        if self._pen_pass and self.pen is not None:  # (penalties: the accepted tokens into the penalty state)
+            kf = k if k.dtype == ttnn.float32 else ttnn.typecast(k, ttnn.float32)
+            self.pen.ring_op(self.lane.pen_slot, self.pos[0], U, commit=(d_tok, v_tok, kf))
+            if kf is not k:
+                kf.deallocate(True)
         start = ttnn.minimum(ttnn.add(start, k, output_tensor=start) - float(B - 2), self.limit)  # + k + 1
         steps = ttnn.add(self.iota8, start)  # [i, u]: start_u + i
         rows_i = ttnn.reshape(steps, [1, 1, 1, self.rows])
@@ -3121,9 +3332,33 @@ class BatchedDFlashRunner:
                 outs = lane.out_bufs
             lane.round_out = outs
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
+        traces = (tid,)
+        if self.pen is not None:  # (penalties: the penalised round, same inputs and outputs)
+            self._pen_pass = True
+            try:
+                for lane in self.lanes:  # (compile)
+                    self._use(lane)
+                    for i, t in enumerate(self._round_pass()):
+                        if getattr(lane, "out_bufs", None) is not None:
+                            ttnn.copy(t, lane.out_bufs[i])
+                        t.deallocate(True)
+                tid2 = ttnn.begin_trace_capture(mesh, cq_id=0)
+                for lane in self.lanes:
+                    self._use(lane)
+                    outs = self._round_pass()
+                    if getattr(lane, "out_bufs", None) is not None:
+                        for o, b in zip(outs, lane.out_bufs):
+                            ttnn.copy(o, b)
+                            o.deallocate(True)
+                    else:
+                        raise RuntimeError("penalties need alloc_round_out (one output buffer for both traces)")
+                ttnn.end_trace_capture(mesh, tid2, cq_id=0)
+            finally:
+                self._pen_pass = False
+            traces = (tid, tid2)
         self._use(self.lanes[0])
         self.round_out = self.lanes[0].round_out
-        self.traces = (tid,)
+        self.traces = traces
         hold_prefill_l1(self.model)  # (the passes' first run allocated more resident L1: all-reduce scratch, outputs)
 
     def alloc_round_out(self):
@@ -3184,7 +3419,8 @@ class BatchedDFlashRunner:
 
     def _enqueue_round(self):
         """Queue one traced round and non-blocking reads of its token ids. Returns (host tensors, event)."""
-        ttnn.execute_trace(self.mesh, self.traces[0], cq_id=0, blocking=False)
+        tr = self.traces[1] if self.pen_on and len(self.traces) > 1 else self.traces[0]
+        ttnn.execute_trace(self.mesh, tr, cq_id=0, blocking=False)
         host = [t.cpu(blocking=False) for lane in self.lanes for t in lane.round_out]
         return host, ttnn.record_event(self.mesh, 0)
 
