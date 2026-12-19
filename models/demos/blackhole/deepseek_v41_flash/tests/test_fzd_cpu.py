@@ -57,7 +57,9 @@ def _cores(prog):
 
 @pytest.fixture
 def env(monkeypatch):
-    for k in ("DSV41_FZD", "DSV41_FZD_COMB", "DSV41_FZD_WM", "DSV41_FZD_GLUE"):
+    for k in ("DSV41_FZD",) + tuple(
+        f"DSV41_FZD_{n}" for n in ("COMB", "WM", "GLUE", "LANE", "EMB", "CONF", "PACK", "FFN", "WO")
+    ):
         monkeypatch.delenv(k, raising=False)
     CD._PENDING.clear()
     FZD._ACTIVE[0] = 0
@@ -69,7 +71,8 @@ def env(monkeypatch):
 def test_switches(env):
     assert not FZD.on() and not FZD.on("COMB")
     env.setenv("DSV41_FZD", "1")
-    assert FZD.on() and FZD.on("COMB") and FZD.on("WM") and FZD.on("GLUE")
+    assert FZD.on() and FZD.on("COMB") and FZD.on("WM") and FZD.on("GLUE") and FZD.on("CONF") and FZD.on("PACK")
+    assert not FZD.on("LANE") and not FZD.on("FFN") and not FZD.on("WO")  # measured slower: opt-in only
     env.setenv("DSV41_FZD_WM", "0")
     assert FZD.on("COMB") and not FZD.on("WM")
 
@@ -232,6 +235,8 @@ def test_lane_gate(env, drafter):
     call = lambda: M.DSV41MHC.expand_front(S(), None, res, None, None, None, None, pool=("mtp", "attn"))
     assert call() is None  # DSV41_FZD off
     env.setenv("DSV41_FZD", "1")
+    assert call() is None  # DSV41_FZD_LANE defaults to off
+    env.setenv("DSV41_FZD_LANE", "1")
     if drafter:
         reached = False
         try:

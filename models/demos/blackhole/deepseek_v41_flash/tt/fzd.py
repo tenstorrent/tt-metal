@@ -8,8 +8,9 @@ every value the drafter writes is bit-identical to the stock B2. Sub-switches (e
   DSV41_FZD_COMB: the deferred mHC comb Sinkhorn of the drafter's fronts (tt/comb_defer.py) rides on idle cores of the next drafter
       program that can host it (the attention's cache-row write, the MoE tail) instead of running alone after the sub-layer.
   DSV41_FZD_WM: write_main's three per-stage qk_heads programs as one program, and its three cache-row writes as one.
-  DSV41_FZD_LANE: the attention-side mHC expand of a drafter stage fused into its FFN-side front (DSV41MHC.expand_front, the LANEFUSE
-      program of tt/mhc_lane.py: bit-identical to mhc_expand3 + mhc_mixes_cn) where it applies (T <= 16 rows: B=4 and B=8).
+  DSV41_FZD_LANE (default "0"): the attention-side mHC expand of a drafter stage fused into its FFN-side front (DSV41MHC.expand_front,
+      the LANEFUSE program of tt/mhc_lane.py: bit-identical to mhc_expand3 + mhc_mixes_cn) where it applies (T <= 16 rows: B=4 and B=8).
+      Off by default: the fused program is slower than the two it replaces (+0.05 ms per B2 at B=8).
   DSV41_FZD_FFN (default "0"): the FFN front of a drafter stage, the shared expert's three programs (gate|up linear, SwiGLU glue, down
       linear) and the router's three (gate matmul, router_pre, router_select), as three programs that each run one step of both chains
       side by side. The two linears and the gate matmul run as xmm (draft_fused.xmm: the stock 1D-mcast / spill-path matmul bit for
@@ -34,7 +35,7 @@ import os
 import ttnn
 
 _ACTIVE = [0]
-_DEFAULT = {"FFN": "0", "WO": "0"}  # sub-switches that stay off under DSV41_FZD=1 until set
+_DEFAULT = {"FFN": "0", "WO": "0", "LANE": "0"}  # sub-switches that stay off under DSV41_FZD=1 until set
 _FAILED = set()
 
 
