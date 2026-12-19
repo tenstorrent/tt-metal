@@ -7,9 +7,9 @@ import os
 
 import torch
 from loguru import logger
+from models.tt_transformers.tt.load_checkpoints import convert_rope_style_hf_to_meta
 
 import ttnn
-from models.tt_transformers.tt.load_checkpoints import convert_rope_style_hf_to_meta
 
 
 def get_hf_visual(model):
@@ -32,6 +32,11 @@ def merge_vision_tokens(
     input_embeds are torch embedded text tokens
     image_embeds are torch embedded vision tokens
     """
+    video_token_id = getattr(hf_config, "video_token_id", None)
+    if video_token_id is not None and (input_ids == video_token_id).any():
+        raise ValueError(
+            "Video placeholder tokens found in input_ids, but video inputs are not supported by the TT Qwen2.5-VL demo"
+        )
     n_image_tokens = (input_ids == hf_config.image_token_id).sum().item()
     n_image_features = image_embeds.shape[0]
     if n_image_tokens != n_image_features:

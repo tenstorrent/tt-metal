@@ -17,6 +17,7 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLForCond
 import ttnn
 from models.demos.qwen25_vl.tt.model import DropInVisionTransformer
 from models.demos.qwen25_vl.tt.model_config import VisionModelArgs
+from models.demos.qwen25_vl.vision_inputs import reject_video_inputs
 
 
 @torch.no_grad()
@@ -97,6 +98,7 @@ def test_qwen_vl_end_to_end(
     # Process inputs
     text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     image_inputs, video_inputs = process_vision_info(messages)
+    reject_video_inputs(video_inputs)
     inputs = processor(
         text=text,
         images=image_inputs,
