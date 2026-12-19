@@ -164,6 +164,62 @@ def test_resume(c):
     return ok, r
 
 
+def test_miss_retry(c):
+    """A program-cache miss in the middle of a resumed prefill (decode traces live): Gemma4Generator._guarded
+    releases the traces and reruns the prefill. The rerun must give the same cache and logits as a clean resume.
+    The miss is injected at the n-th K/V head-patch call of the pass (n = 1: layer 0, before any fill; 7: layer 3,
+    after three sliding layers filled; 11: layer 5, the first full layer; 21: layer 10), as a real first use of a
+    head-patch shape raises it there."""
+    from models.autoports.google_gemma_4_12b_it.tt.generator import CACHE_MISS_TEXT
+
+    eng = getattr(c.core, "prefill_engine", None)
+    hp = getattr(eng, "head_patch", None)
+    if hp is None:
+        return True, dict(skipped="no head patch (stand-in core)")
+    text = c.text
+    full = c.prefill_logits([(c.req(), text, 0, 700)])
+    ref3 = c.prefill_logits([(c.req(), text, 0, 701)])
+    cls = type(hp)
+    orig = cls.__call__
+    res, ok = {}, True
+    for n in (1, 7, 11, 21):
+        for rep in range(2):
+            b = c.req()
+            c.prefill_logits([(b, text, 0, 300)])
+            calls = [0]
+
+            def flaky(self, *a, _n=n, **kw):
+                calls[0] += 1
+                if calls[0] == _n:
+                    raise RuntimeError(f"injected: {CACHE_MISS_TEXT}")
+                return orig(self, *a, **kw)
+
+            if not c.gen.traces:  # the retry only runs while decode traces live (a previous retry released them)
+                c.gen.capture()
+            misses0 = c.gen.stats["prefill_cache_misses"]
+            cls.__call__ = flaky
+            try:
+                part2 = c.prefill_logits([(b, text, 300, 700)])
+            finally:
+                cls.__call__ = orig
+            part3 = c.prefill_logits([(b, text, 700, 701)])
+            r = dict(
+                retried=c.gen.stats["prefill_cache_misses"] - misses0,
+                resume_vs_full=compare(part2[0], full[0]),
+                one_token_resume=compare(part3[0], ref3[0]),
+                stale_pass_state=len(getattr(eng, "_whole_tabs", {})),
+            )
+            good = (
+                r["retried"] == 1
+                and r["resume_vs_full"]["max_abs"] == 0.0
+                and r["one_token_resume"]["max_abs"] == 0.0
+                and r["stale_pass_state"] == 0
+            )
+            ok &= good
+            res[f"n{n}_rep{rep}"] = r
+    return ok, res
+
+
 def test_decode_vs_prefill(c):
     text = c.text
     res = {}
@@ -552,6 +608,7 @@ def test_speed(c):
 TESTS = dict(
     speed=test_speed,
     resume=test_resume,
+    miss_retry=test_miss_retry,
     decode_vs_prefill=test_decode_vs_prefill,
     positions=test_positions,
     reference=test_reference,
