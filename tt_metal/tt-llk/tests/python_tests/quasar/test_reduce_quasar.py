@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+from dataclasses import dataclass
 
 import pytest
 import torch
@@ -57,6 +58,7 @@ from helpers.test_variant_parameters import (
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
+    TemplateParameter,
     generate_input_dim,
 )
 from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
@@ -71,6 +73,42 @@ mathop_mapping = {
 }
 
 POOL_TYPES = [ReducePool.Max, ReducePool.Sum, ReducePool.Average]
+
+
+@dataclass
+class REDUCE_TILE_BANK_ON(TemplateParameter):
+    """Compile-time opt-in to the LLK's tile-bank Row SUM/AVG path (32-bit Dest, HiFi3/HiFi4), as the llk_api inits take it.
+    Fieldless, so it adds no perf CSV column."""
+
+    def convert_to_cpp(self) -> str:
+        return "constexpr bool REDUCE_TILE_BANK = true;"
+
+
+@dataclass
+class REDUCE_TILE_BANK_OFF(TemplateParameter):
+    """A build without the opt-in instantiates no tile-bank code, so its kernels are the per-face kernels."""
+
+    def convert_to_cpp(self) -> str:
+        return "constexpr bool REDUCE_TILE_BANK = false;"
+
+
+def reduce_tile_bank(
+    dest_acc, reduce_dim, pool_type, math_fidelity, tile_shape, *, full_tile_only
+):
+    """The opt-in of one build. With the tile dimensions a compile axis (perf ids) only a full 32x32 tile takes it, so a partial-tile
+    build is the per-face build; with the tile dimensions a runtime axis (functional ids) the build serves every tile shape and
+    the LLK falls back to one bank per face at run time."""
+    eligible = (
+        dest_acc == DestAccumulation.Yes
+        and reduce_dim == ReduceDimension.Row
+        and pool_type in (ReducePool.Sum, ReducePool.Average)
+        and math_fidelity in (MathFidelity.HiFi3, MathFidelity.HiFi4)
+    )
+    full_tile = tile_shape.total_num_faces() == 4 and tile_shape.face_r_dim == 16
+    if eligible and (full_tile or not full_tile_only):
+        return REDUCE_TILE_BANK_ON()
+    return REDUCE_TILE_BANK_OFF()
+
 
 # Per-tile SrcA scales: distinct magnitudes make a re-read SrcA tile miss the golden
 DISTINCT_TILE_SCALES = torch.tensor([1.0, 1.25, 1.5, 1.75])
@@ -270,6 +308,14 @@ def test_reduce_quasar(
             MATH_OP(mathop=mathop, pool_type=pool_type),
             UNPACKER_ENGINE_SEL(),
             DEST_SYNC(dest_sync),
+            reduce_tile_bank(
+                dest_acc,
+                reduce_dim,
+                pool_type,
+                math_fidelity,
+                tile_shape,
+                full_tile_only=is_perf,
+            ),
         ],
         "runtimes": [
             generate_input_dim(
@@ -524,6 +570,14 @@ def test_reduce_mxfp4_2x_gapool_quasar(
             MATH_OP(mathop=mathop, pool_type=pool_type),
             UNPACKER_ENGINE_SEL(),
             DEST_SYNC(dest_sync),
+            reduce_tile_bank(
+                dest_acc,
+                reduce_dim,
+                pool_type,
+                math_fidelity,
+                tile_shape,
+                full_tile_only=is_perf,
+            ),
         ],
         "runtimes": [
             generate_input_dim(input_dimensions, input_dimensions),

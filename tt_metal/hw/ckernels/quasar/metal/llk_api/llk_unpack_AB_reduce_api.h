@@ -55,7 +55,11 @@ inline void llk_unpack_AB_reduce_init(const std::uint32_t operandA, const std::u
                         get_operand_src_format(operandA_id) == static_cast<std::uint32_t>(DataFormat::MxFp4) &&
                         get_operand_src_format(operandB_id) == static_cast<std::uint32_t>(DataFormat::MxFp4);
 
-    _llk_unpack_reduce_init_<pool_type, reduce_dim>(
+    // Must equal the tile_bank of llk_math_reduce_init: both threads read the same kernel-wide descriptors
+    constexpr bool tile_bank =
+        reduce_swaps_operands<pool_type, reduce_dim>() && DST_ACCUM_MODE &&
+        (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4);
+    _llk_unpack_reduce_init_<pool_type, reduce_dim, tile_bank>(
         bfd_a, bfd_b, tensor_shape, ckernel::trisc::NUM_TILES, src_2x /*clear_data_src*/);
 
     if (src_2x) {

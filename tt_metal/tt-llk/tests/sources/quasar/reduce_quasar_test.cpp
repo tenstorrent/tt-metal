@@ -35,6 +35,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_B                      = params.buffer_B;
 #endif
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
+    // Row SUM/AVG with HiFi3/HiFi4 and 32-bit Dest takes the data tile in one SrcB bank with one data valid, as the llk_api does;
+    // REDUCE_TILE_BANK is false for a build that serves partial tiles only, which then compiles no tile-bank code
+    constexpr bool tile_bank = REDUCE_TILE_BANK && reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>() && is_fp32_dest_acc_en &&
+                               (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4) && MATH_ROWS == 8;
+    // Isolate mocks: one data valid per data tile on that path (full 4-face tile, no MxFp4_2x data)
+    [[maybe_unused]] const std::uint32_t data_valids = static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_A &&
+                                                               static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_B &&
+                                                               tensor_shape_A.total_num_faces() == 4 && tensor_shape_A.face_r_dim == 16
+                                                           ? 1
+                                                           : tensor_shape_A.total_num_faces();
+    // Keep the line numbers of the base file below: the profiler zone ids hash file and line
+#line 38
 
     {
         START_PERF_MEASURE("INIT")
@@ -48,7 +60,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         const auto scaler_format    = static_cast<DataFormat>(formats.unpack_B_dst);
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(data_in_srcb ? scaler_format : data_format, data_in_srcb ? data_format : scaler_format);
         const bool data_2x = data_format == DataFormat::MxFp4_2x_A || data_format == DataFormat::MxFp4_2x_B;
-        _llk_unpack_reduce_init_<POOL_TYPE, REDUCE_DIM>(bfd_a, bfd_b, tensor_shape_A, INPUT_NUM_TILES_IN_BLOCK, data_2x /*clear_data_src*/);
+        _llk_unpack_reduce_init_<POOL_TYPE, REDUCE_DIM, tile_bank>(bfd_a, bfd_b, tensor_shape_A, INPUT_NUM_TILES_IN_BLOCK, data_2x /*clear_data_src*/);
         PROFILER_SYNC();
     }
     {
@@ -64,7 +76,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     constexpr bool data_in_srcb = reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>();
                     _perf_unpack_loop_set_valid<data_in_srcb /*set_a*/, !data_in_srcb /*set_b*/>(1 /*iterations*/);
-                    _perf_unpack_loop_set_valid<!data_in_srcb /*set_a*/, data_in_srcb /*set_b*/>(tensor_shape_A.total_num_faces());
+                    _perf_unpack_loop_set_valid<!data_in_srcb, data_in_srcb>(tile_bank ? data_valids : tensor_shape_A.total_num_faces());
                 }
             }
         }
@@ -84,6 +96,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #endif
 
+// A skipped thread section leaves its #line unread, so each section restarts at its base line number
+#line 87
 #ifdef LLK_TRISC_MATH
 
 #include "llk_math_common.h"
@@ -105,6 +119,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr std::uint32_t max_tiles_dest    = is_fp32_dest_acc_en ? 4 : 8;
     // Reduce-to-one folds every tile into DEST index 0 inside one section, the production REDUCE_ROW shape.
     const std::uint32_t tiles_per_section = IS_REDUCE_TO_ONE ? TILE_CNT : max_tiles_dest;
+    // Row SUM/AVG with HiFi3/HiFi4 and 32-bit Dest takes the data tile in one SrcB bank with one data valid, as the llk_api does;
+    // REDUCE_TILE_BANK is false for a build that serves partial tiles only, which then compiles no tile-bank code
+    constexpr bool tile_bank = REDUCE_TILE_BANK && reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>() && is_fp32_dest_acc_en &&
+                               (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4) && MATH_ROWS == 8;
+    // Isolate mocks: one data valid per data tile on that path (full 4-face tile, no MxFp4_2x data)
+    [[maybe_unused]] const std::uint32_t data_valids = static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_A &&
+                                                               static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_B &&
+                                                               tensor_shape_A.total_num_faces() == 4 && tensor_shape_A.face_r_dim == 16
+                                                           ? 1
+                                                           : tensor_shape_A.total_num_faces();
+    // Keep the line numbers of the base file below: the profiler zone ids hash file and line
+#line 108
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
@@ -121,7 +147,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
 
-        _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>(
+        _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY, tile_bank>(
             static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape_A);
         PROFILER_SYNC();
     }
@@ -137,7 +163,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
                 {
                     constexpr bool data_in_srcb = reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>();
-                    _perf_math_loop_clear_valid<!data_in_srcb /*clear_a*/, data_in_srcb /*clear_b*/>(tensor_shape_A.total_num_faces());
+                    _perf_math_loop_clear_valid<!data_in_srcb, data_in_srcb>(tile_bank ? data_valids : tensor_shape_A.total_num_faces());
                     _perf_math_loop_clear_valid<data_in_srcb /*clear_a*/, !data_in_srcb /*clear_b*/>(1 /*iterations*/);
                 }
             }
@@ -176,6 +202,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #endif
 
+#line 179
 #ifdef LLK_TRISC_PACK
 
 #include "ckernel_buf_desc.h"

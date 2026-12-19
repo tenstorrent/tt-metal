@@ -26,8 +26,10 @@ using namespace ckernel;
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc.
  * @param num_tiles: Number of tiles to unpack at a time for SrcA; SrcB will only have its first face unpacked.
  * @param clear_data_src: Clear the data source bank before every face, values = <true/false>
+ * @tparam TILE_BANK: REDUCE_ROW SUM/AVG of a full 4-face tile: one UNPACR writes the whole tile into one SrcB bank and sets one data valid
+ *         (the math side must run @ref _llk_math_reduce_init_ with the same TILE_BANK); ignored for any other shape or clear_data_src.
  */
-template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION>
+template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION, bool TILE_BANK = false>
 inline void _llk_unpack_reduce_mop_config_(
     const std::uint32_t buf_desc_id_0,
     const std::uint32_t buf_desc_id_1,
@@ -40,6 +42,20 @@ inline void _llk_unpack_reduce_mop_config_(
     constexpr std::uint32_t clr_mode      = (POOL_TYPE == PoolType::MAX) ? p_unpacr::UNP_CLRSRC_NEGINF : p_unpacr::UNP_CLRSRC_ZERO;
 
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
+
+    if constexpr (swap_operands && TILE_BANK)
+    {
+        // Same shape rule as _reduce_row_sum_tile_bank_ on the math thread (the 4-row FPU stays per face)
+        if (!clear_data_src && num_faces == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM && FACE_R_DIM == 2 * MATH_ROWS)
+        {
+            // One UNPACR writes all four faces into one SrcB bank and sets its data valid once
+            const std::uint32_t unpack_data_tile = TT_OP_UNPACR1_TILE_INC(0, 1 /*Src Tile Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/);
+            ckernel_template temp(num_tiles, 1, unpack_data_tile);
+            temp.set_start_op(TT_OP_UNPACR0_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/));
+            temp.program_bank0_sw_cntl(instrn_buffer);
+            return;
+        }
+    }
 
     std::uint32_t unpack_data_face;
     std::uint32_t unpack_data_face_last; // last face of a non-final tile: also advances the data tile index
@@ -89,6 +105,7 @@ inline void _llk_unpack_reduce_mop_config_(
  *
  * @tparam POOL_TYPE: Type of reduce pool op, values = <MAX/SUM/AVG>
  * @tparam REDUCE_DIMENSION: Reduction dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
+ * @tparam TILE_BANK: See @ref _llk_unpack_reduce_mop_config_; pass the same value to @ref _llk_math_reduce_init_.
  * @param buf_desc_id_0/1: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table, values = 0 - 16
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc.
@@ -98,7 +115,7 @@ inline void _llk_unpack_reduce_mop_config_(
  * @note On the math thread, pair with @ref _llk_math_reduce_init_ (T1); on the pack thread, pair with @ref _llk_pack_reduce_mask_config_ (T2).
  * @note @ref _llk_unpack_reduce_ is the matching execute call on this thread.
  */
-template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION>
+template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION, bool TILE_BANK = false>
 inline void _llk_unpack_reduce_init_(
     const std::uint32_t buf_desc_id_0,
     const std::uint32_t buf_desc_id_1,
@@ -118,7 +135,7 @@ inline void _llk_unpack_reduce_init_(
     LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Invalid tensor shape for tile-dependent op");
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW));
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
-    _llk_unpack_reduce_mop_config_<POOL_TYPE, REDUCE_DIMENSION>(buf_desc_id_0, buf_desc_id_1, tensor_shape, num_tiles, clear_data_src);
+    _llk_unpack_reduce_mop_config_<POOL_TYPE, REDUCE_DIMENSION, TILE_BANK>(buf_desc_id_0, buf_desc_id_1, tensor_shape, num_tiles, clear_data_src);
 }
 
 /**
