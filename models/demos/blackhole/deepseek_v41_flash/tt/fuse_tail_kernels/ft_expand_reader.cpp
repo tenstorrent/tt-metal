@@ -170,6 +170,17 @@ void kernel_main() {
     noc.async_read_barrier();
 #endif
 #if defined(KFT_PF) && !defined(KFT_PF_FIRST)
+#ifdef KFT_PF_GATE
+    {
+        // DSV41_FZTAIL_PFGATE (kft_pf_gate.cpp): report this core's x rows landed, start the prefetch once all have
+        DeviceZoneScopedN("ER_PFGATE");
+        noc_semaphore_inc(get_noc_addr(KFT_PF_GATE_X, KFT_PF_GATE_Y, get_semaphore(KFT_PF_GATE_SEM)), 1);
+        volatile tt_l1_ptr uint32_t* rel =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(KFT_PF_REL_SEM));
+        noc_semaphore_wait_min(rel, 1);
+        noc_semaphore_set(rel, 0);
+    }
+#endif
     kft_pf();
 #endif
 

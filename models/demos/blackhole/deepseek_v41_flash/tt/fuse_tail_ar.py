@@ -37,6 +37,10 @@ CHUNK = Q * TILE_B
 GRID_W = 13
 NP_MAX = 10
 KSEM = 12  # DSV41_KF_TAIL_TAILAR: local semaphore of the comm / reducer cores counting the expand cores whose tail tiles are written
+GATE_SEM, REL_SEM = (
+    15,
+    13,
+)  # DSV41_FZTAIL_PFGATE: x-landed count on the gate core / prefetch release on the prefetching cores
 T2SEM = (
     14  # DSV41_FZTAIL_TAR2: local semaphore of the comm / reducer cores counting the tail tiles written into their L1
 )
@@ -443,7 +447,7 @@ class FuseTailAR:
                         )
                         sig = [v for xy in list(comm_xy.values()) + red_xy for v in xy]
                     kernels += self._mhc_kernels(
-                        dict(px, tail=None) if tar2 else px,
+                        dict(px, tail=None, no_gate=True) if tar2 else px,
                         mcores,
                         mset,
                         gsem_addr,
@@ -454,6 +458,7 @@ class FuseTailAR:
                         V,
                         sig=sig,
                     )
+                    sems += self._xsems
                 if tar2:
                     kernels += self._tar2_kernels(
                         t2, tail, col, red, link_p, link_of, Q, NP, TILE_B, CHUNK, cbs, CB_PKT, CB_OWN, T
@@ -466,6 +471,13 @@ class FuseTailAR:
                     prog.kernels[ki].runtime_args[x][y].extend(fargs)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         return mpd
+
+    def _pf_gate_core(self, mcores, rest, V):
+        """DSV41_FZTAIL_PFGATE: a core no kernel of this call_post uses (the last free one of the grid), or None"""
+        g = self.md.compute_with_storage_grid_size()
+        used = set(mcores) | set(rest) | set(self.red_all[: V["NP"]]) | set(self.comm.values())
+        free = [(x, y) for y in range(int(g.y)) for x in range(int(g.x)) if (x, y) not in used]
+        return free[-1] if free else None
 
     def _tar2_plan(self, red, mcores, pf, T):
         """DSV41_FZTAIL_TAR2: the MoE tail's cores = the grid cores no kernel of this call_post uses (not expand, reducer, comm or prefetch
@@ -577,6 +589,7 @@ class FuseTailAR:
 
     def _mhc_kernels(self, px, mcores, mset, gsem_addr, land_addr, sem_partner, cbs, acc, V, sig=None):
         """The mHC expand (mhc_expand3 fast + token-group layout) reader / writer / compute on the 80 expand cores; the reader takes y from the landing buffers."""
+        self._xsems = []  # semaphores of these kernels beyond the caller's (DSV41_FZTAIL_PFGATE)
         x, comb, post, out, T = px["x"], px["comb"], px["post"], px["out"], px["T"]
         nt = RING * NT
         TG = V["TG"]
@@ -680,6 +693,40 @@ class FuseTailAR:
                 r_def += [("KFT_PF_FIRST", "1")]
             mc_set = set(mcores)
             rest = sorted({c for job in pf for c in job["bases"] if c not in mc_set}, key=lambda c: (c[1], c[0]))
+            gate = (
+                self._pf_gate_core(mcores, rest, V)
+                if pfgate_enabled() and tail is None and not px.get("no_gate")
+                else None
+            )
+            if gate is not None and os.environ.get("DSV41_KF_TAIL_PF_FIRST", "0") != "1":
+                # DSV41_FZTAIL_PFGATE: the prefetch starts once every expand reader has its x rows (kft_pf_gate.cpp)
+                gx, gy = self._phys(*gate)
+                r_def += [
+                    ("KFT_PF_GATE", "1"),
+                    ("KFT_PF_GATE_X", str(gx)),
+                    ("KFT_PF_GATE_Y", str(gy)),
+                    ("KFT_PF_GATE_SEM", str(GATE_SEM)),
+                    ("KFT_PF_REL_SEM", str(REL_SEM)),
+                ]
+                rel = list(mcores) + list(rest)
+                rt_g = ttnn.RuntimeArgs()
+                rt_g[gate[0]][gate[1]] = [v for c in rel for v in self._phys(*c)]
+                extra.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{KDIR}/kft_pf_gate.cpp",
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=_cores([gate]),
+                        compile_time_args=[len(mcores), GATE_SEM, REL_SEM, len(rel)],
+                        runtime_args=rt_g,
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                )
+                self._xsems += [
+                    ttnn.SemaphoreDescriptor(REL_SEM, ttnn.CoreType.WORKER, _cores(rel), 0),
+                    ttnn.SemaphoreDescriptor(GATE_SEM, ttnn.CoreType.WORKER, _cores([gate]), 0),
+                ]
+            else:
+                gate = None
             if rest:  # job cores with no expand kernel (T <= 4: 40 expand cores; router cores outside the expand grid)
                 rt_f = ttnn.RuntimeArgs()
                 for cx, cy in rest:
@@ -692,7 +739,7 @@ class FuseTailAR:
                         compile_time_args=jct,
                         runtime_args=rt_f,
                         common_runtime_args=jcm,
-                        defines=[("KFT_PF", str(len(pf)))],
+                        defines=[("KFT_PF", str(len(pf)))] + ([("KFT_PF_REL_SEM", str(REL_SEM))] if gate else []),
                         config=ttnn.ReaderConfigDescriptor(),
                     )
                 )
@@ -873,6 +920,12 @@ class FusedTail(FusedPartial):
 def xpack_stream(x):
     """DSV41_KF_TAIL_XPACK (call time): ``x`` is the packed mHC stream [1, 1, 32 ceil(T / 8), D] of kf_attn's pool (kf_attn/P1B_LAYOUT.md)"""
     return os.environ.get("DSV41_KF_TAIL_XPACK", "0") == "1" and int(x.shape[0]) == 1 and int(x.shape[2]) % 32 == 0
+
+
+def pfgate_enabled():
+    """DSV41_FZTAIL_PFGATE=1 (call time, default off): the call_post's weight prefetch (DSV41_KF_TAIL_FPF / _RPF) starts only once every
+    expand reader has read its own x rows; timing only, bit-identical"""
+    return os.environ.get("DSV41_FZTAIL_PFGATE", "0") == "1"
 
 
 def tar2_dest(gt, col, Q, link_p, link_of, tileb):
