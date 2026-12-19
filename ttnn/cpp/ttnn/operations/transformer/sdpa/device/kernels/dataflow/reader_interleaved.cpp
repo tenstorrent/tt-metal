@@ -711,6 +711,20 @@ void kernel_main() {
                 k_loop_start = windowed_k_lo;
                 q_high_idx = windowed_k_hi * Sk_chunk_t;
             }
+#ifdef SDPA_LEGACY_SLIDING_NARROW
+            // Legacy (fp32) kernel, causal sliding window: start at the first K chunk the window reaches; the compute
+            // gets [k_lo, k_hi) over the K-range ctrl CB, the writer computes the same k_lo for its masks.
+            k_loop_start = legacy_sliding_first_k_chunk<sliding_window_size>(q_low_idx, Sk_chunk_t);
+            {
+                CircularBuffer cb_k_range(cb_id_windowed_k_range);
+                cb_k_range.reserve_back(1);
+                volatile tt_l1_ptr uint32_t* k_range_ptr =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_k_range.get_write_ptr());
+                k_range_ptr[0] = k_loop_start;
+                k_range_ptr[1] = (q_high_idx + Sk_chunk_t - 1) / Sk_chunk_t;
+                cb_k_range.push_back(1);
+            }
+#endif
 
             const uint32_t first_k_chunk = use_row_map ? block_map_first : k_loop_start;
             const uint32_t k_head = nq / q_heads_per_k;

@@ -1790,6 +1790,17 @@ void fill_attention_sink_tiles(uint32_t cb_id, uint32_t num_tiles, uint32_t sour
     }
 }
 
+// SDPA_LEGACY_SLIDING_NARROW: the first K chunk a causal sliding-window Q chunk can reach. q_low_tile is the Q chunk's
+// first tile row in the K frame. Every K chunk before it is fully masked for every row of the Q chunk (its last key is
+// more than sliding_window_size - 1 positions before the chunk's first query); same rule as the streaming kernel's
+// SlidingWindowLoopGeometry. The reader (K/V reads and the compute's K range) and the writer (masks) both use it.
+template <uint32_t sliding_window_size>
+inline uint32_t legacy_sliding_first_k_chunk(uint32_t q_low_tile, uint32_t Sk_chunk_t) {
+    constexpr uint32_t left_window_tiles =
+        (sliding_window_size - 1 + tt::constants::TILE_HEIGHT - 1) / tt::constants::TILE_HEIGHT;
+    return q_low_tile > left_window_tiles ? (q_low_tile - left_window_tiles) / Sk_chunk_t : 0;
+}
+
 template <bool is_chunked, uint32_t sliding_window_size, bool padded_or_joint_masks, uint32_t cb_mask_in>
 void generate_mask(
     Noc noc,
@@ -1801,7 +1812,8 @@ void generate_mask(
     const bool generate_mask_1,
     const uint32_t unpadded_Sk_mask_0,
     const uint32_t unpadded_Sk_mask_1,
-    const bool is_causal) {
+    const bool is_causal,
+    const uint32_t k_chunk_first = 0) {
     if (is_causal || sliding_window_size > 0) {
         uint32_t offset_q_chunk = q_chunk;
         if constexpr (is_chunked) {
@@ -1816,7 +1828,7 @@ void generate_mask(
         // forever for the first missing mask. Causal compute stops at Q's end.
         const uint32_t mask_k_end =
             is_causal ? q_high_idx : (unpadded_Sk_mask_0 + tt::constants::TILE_HEIGHT - 1) / tt::constants::TILE_HEIGHT;
-        for (uint32_t k_chunk = 0; (k_chunk * Sk_chunk_t) < mask_k_end; ++k_chunk) {
+        for (uint32_t k_chunk = k_chunk_first; (k_chunk * Sk_chunk_t) < mask_k_end; ++k_chunk) {
             const uint32_t k_low_idx = k_chunk * Sk_chunk_t;
             const uint32_t k_high_idx = k_low_idx + Sk_chunk_t;
             // Finding the diagonal is harder now that q_chunk_size and k_chunk_size can differ

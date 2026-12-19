@@ -268,6 +268,15 @@ bool chunked_kv_chains_pool() {
     const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_POOL");
     return v != nullptr && std::string_view(v) == "1";
 }
+// TTNN_SDPA_LEGACY_SLIDING_NARROW=1: causal sliding-window calls on the fp32-accumulating (legacy) kernel start each
+// Q chunk's K loop at the first K chunk its window reaches, instead of at K chunk 0 (the streaming kernel already does
+// this). The skipped K chunks are fully masked for every row of the Q chunk. The reader sends each Q chunk's K range to
+// the compute over the K-range ctrl CB (as windowed mode does) and the writer generates masks for that range only.
+// Unset: programs are built exactly as before.
+bool legacy_sliding_narrow_enabled() {
+    const char* v = sdpa_env("TTNN_SDPA_LEGACY_SLIDING_NARROW");
+    return v != nullptr && std::string_view(v) == "1";
+}
 // TTNN_SDPA_CHUNKED_KV_CHAINS_ALLQ=0: forward only the heavy zigzag Q chunks, as unchunked calls do.
 bool chunked_kv_chains_all_q() {
     const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_ALLQ");
@@ -1451,6 +1460,11 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
                                    !return_stats && !use_provided_mask;
 
     const bool has_sliding_window = sliding_window_size.value_or(0) != 0;
+    // Opt-in K-loop narrowing of causal sliding-window chunked calls on the legacy kernel (see
+    // legacy_sliding_narrow_enabled). No K/V chains here: sliding-window calls never build them.
+    const bool legacy_sliding_narrow = legacy_sliding_narrow_enabled() && has_sliding_window && is_chunked &&
+                                       use_causal_kernel && !use_streaming_compute && !is_windowed &&
+                                       !use_mask_block_map && !use_provided_mask;
     // A user-provided dense mask on the streaming path takes its own per-chunk apply
     // (apply_provided_mask_streaming) and must win over the structured lightweight palette: forcing
     // lightweight_mask false (via !use_provided_mask below) routes cb_mask_in sizing/dtype to the
@@ -1778,8 +1792,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         valid_Skt,                                    // arg 27: unpadded K tile count for streaming padded_k_tiles
         k_partial_col,                                // arg 28: K partial-tile col (0 = no partial)
         static_cast<uint32_t>(use_zigzag_balancing),  // arg 29: unified zigzag remap
-        static_cast<uint32_t>(use_k_range_ctrl),      // arg 28: K-range narrowing (windowed mode or a mask block map)
-        kv_retain,                                    // arg 29: K/V retention, Q heads per retention key (0 = off)
+        static_cast<uint32_t>(use_k_range_ctrl || legacy_sliding_narrow),  // arg 28: K-range narrowing (windowed
+                                                                           // mode, a mask block map, or legacy sliding)
+        kv_retain,  // arg 29: K/V retention, Q heads per retention key (0 = off)
     };
 
     std::map<std::string, std::string> defines_map;
@@ -1790,6 +1805,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     }
     if (chunked_kv_chains && kv_chain_mode >= 2 && chunked_kv_chains_all_q()) {
         defines_map["SDPA_CHAIN_ALL_Q_CHUNKS"] = "1";
+    }
+    if (legacy_sliding_narrow) {
+        defines_map["SDPA_LEGACY_SLIDING_NARROW"] = "1";
     }
     defines_map["STATS_GRANULARITY"] = std::to_string(stats_granularity);
     defines_map["SUB_EXP_GRANULARITY"] = std::to_string(sub_exp_granularity);
@@ -1957,6 +1975,10 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     // Windowed (block-diagonal) CBs and runtime values; see setup_windowed_cbs above.
     const WindowedSetup windowed =
         setup_windowed_cbs(operation_attributes, tensor_args, cb_ids, allocate_tile_cb, allocate_cb);
+    if (legacy_sliding_narrow) {
+        // per Q chunk {k_lo, k_hi}, reader -> compute (the windowed mode's ctrl CB layout)
+        cb_ids.windowed_k_range = allocate_cb(16, 2, tt::DataFormat::Int32);
+    }
     tt::tt_metal::Buffer* const cu_window_buffer = windowed.cu_window_buffer;
     tt::tt_metal::Buffer* const windowed_q_offset_buffer = windowed.q_offset_buffer;
     const uint32_t cu_window_seqlens_eles = windowed.cu_window_seqlens_eles;

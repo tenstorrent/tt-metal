@@ -244,6 +244,12 @@ void kernel_main() {
             if constexpr (
                 !use_provided_mask && !use_lightweight_mask &&
                 (is_causal || sliding_window_size > 0 || use_padded_mask)) {
+                uint32_t mask_k_first = 0;
+#ifdef SDPA_LEGACY_SLIDING_NARROW
+                // the reader starts this Q chunk's K loop at the same chunk (absolute Q tile row in the K frame)
+                mask_k_first = legacy_sliding_first_k_chunk<sliding_window_size>(
+                    (q_chunk + (is_chunked ? chunk_start_t_in_q_chunks : 0)) * Sq_chunk_t, Sk_chunk_t);
+#endif
                 generate_mask<is_chunked, sliding_window_size, use_padded_mask, cb_mask_in>(
                     noc,
                     Sq_chunk_t,
@@ -254,7 +260,8 @@ void kernel_main() {
                     false,
                     unpadded_Sk,
                     0,
-                    is_causal);
+                    is_causal,
+                    mask_k_first);
             }
 
             // Windowed: synthesize this Q chunk's block-diagonal mask (all K chunks) before draining its
