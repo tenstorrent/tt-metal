@@ -178,6 +178,7 @@ def bind(
     multicast_after=0,
     detach_at=0,
     screen_rows=False,
+    overlay=None,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -990,6 +991,12 @@ def bind(
         bfp8_pack_precise=kv.shape[-1] == 272,
     )
 
+    if overlay is not None:
+        assert relay_ring and peer_signals and dual_sender and kv.shape[-1] == 512
+        assert tokens == 512 and queries == 8 and shards == 6 and n == 96
+        extra_kernels, extra_cbs, extra_tensors = overlay.fragment(shared)
+        cbs.extend(extra_cbs)
+
     def build(rank):
         # Runtime args are indexed over each kernel's own bounding box.
         # A partial worker row can leave one NoC group narrower than the other.
@@ -1093,6 +1100,8 @@ def bind(
                 pages = [("STRIPED_PAGES", "1")]
                 kernels.append(kernel("multicast_tilize.cpp", stripe_rt, cfg, stripe_cores, pages))
                 kernels.append(kernel("striped_loader.cpp", stripe_rt, ttnn.WriterConfigDescriptor(), stripe_cores))
+        if overlay is not None:
+            kernels.extend(extra_kernels)
         return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
     program = exchange.program(ct, build, projected if own_queries else None, dense_groups) if exchange else build(0)
@@ -1106,6 +1115,9 @@ def bind(
         tensors.insert(-1, params)
     if record is not None:
         tensors.insert(-1, record)
+
+    if overlay is not None:
+        tensors[-1:-1] = extra_tensors
 
     def run(keepalive=exchange):
         # Hold the global entry semaphore across repeated calls.

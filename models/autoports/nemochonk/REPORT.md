@@ -1,4 +1,4 @@
-Current item: Check B16 router input pipelining at model scale | Started 2026-12-19T00:36:59Z | Next: Compare concurrent teachers with solo, time HTTP | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
+Current item: Verify release HTTP under standard capacity and concurrent load | Started 2026-12-19T00:38:14Z | Next: Probe six-core DSA projections and batch expert tail | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1923,3 +1923,45 @@ gates under ordinary and both14 networks and all 7 input schedules.
 Replay the baseline and two split variants (both inputs, gate alone)
 against identical weights and positions at B16 context 32768, five
 trials. Estimate .02 h code, .04 h board.
+
+00:38 UTC. 1797640612 9e00aa668a 58 s. Concurrent teacher test
+against 1797639210, changing active slots on B16. 1920/1920 rows
+identical, all 262144 logits. Independent scored-token gate rerun.
+
+
+### 1797640612-9e00aa668a
+
+| Corpus | Position bucket | Scored | KL mean | KL p95 | Top 1 | Gate |
+|---|---|---:|---:|---:|---:|---|
+| short | all from 0 | 482 | 0.0017361 | 0.0050411 | 98.55% | pass |
+| short | 0–127 | 128 | 0.0014823 | 0.0058595 | 97.66% |  |
+| short | 128–255 | 105 | 0.0036335 | 0.0166837 | 99.05% |  |
+| short | 256–383 | 121 | 0.0011339 | 0.0049759 | 98.35% |  |
+| short | 384–511 | 128 | 0.0010027 | 0.0016432 | 99.22% |  |
+| short | all from 128 | 354 | 0.0010805 | 0.0041242 | 98.02% | pass |
+| short | 128–255 | 105 | 0.0019666 | 0.0081694 | 100.00% |  |
+| short | 256–383 | 121 | 0.0010320 | 0.0035428 | 96.69% |  |
+| short | 384–511 | 128 | 0.0003996 | 0.0016352 | 97.66% |  |
+| long_32768 | all from 32768 | 482 | 0.0018706 | 0.0060213 | 98.13% | pass |
+| long_32768 | 32768–32895 | 128 | 0.0035265 | 0.0104755 | 97.66% |  |
+| long_32768 | 32896–33023 | 98 | 0.0026354 | 0.0089012 | 97.96% |  |
+| long_32768 | 33024–33151 | 128 | 0.0009388 | 0.0033726 | 97.66% |  |
+| long_32768 | 33152–33279 | 128 | 0.0005610 | 0.0027636 | 99.22% |  |
+| agent_33811 | all from 33811 | 512 | 0.0023181 | 0.0069832 | 99.22% | pass |
+| agent_33811 | 33792–33919 | 109 | 0.0018361 | 0.0086060 | 98.17% |  |
+| agent_33811 | 33920–34047 | 128 | 0.0031967 | 0.0070716 | 99.22% |  |
+| agent_33811 | 34048–34175 | 128 | 0.0015979 | 0.0068359 | 100.00% |  |
+| agent_33811 | 34176–34303 | 128 | 0.0027476 | 0.0060409 | 99.22% |  |
+| agent_33811 | 34304–34431 | 19 | 0.0011245 | 0.0042412 | 100.00% |  |
+
+00:38 UTC. GDP measurements 1797640555 and 1797640577, 22 and
+35 s at 9c4721004c. Shortened TP send stage 40.2→25.8 µs but
+heartbeat wait grew from 12.8→28.9 and total 3885.3→3890.7 µs.
+Other four trials exact 3966.7/3870.7/3922.3/3924.0 µs. Hold
+W1 until TP moves earlier. Try sending the next heartbeat 4 or
+8 rows earlier, keeping registration and a wait per 32 rows,
+target 3.3 µs/wave at 1.66 µs/row. .12–.20 h prototype. HTTP
+1797640670 standard .05 h estimate. Next measure projection-only
+use of six otherwise idle workers (.4–.7 h prototype, .04 h board).
+Ideal additional saving below 1.3 µs/query against a 2.465 µs
+projection floor. Compare with concurrent cost to attention.

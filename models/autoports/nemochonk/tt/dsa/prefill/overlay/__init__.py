@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Probe projection contention on the six idle workers of a long attention window."""
+
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from ....gdp.mixer import Sync, assembled
+from ....gdp.prefill_op import cb, core_set
+from ..stage import allocate
+
+
+class Overlay:
+    """Independent W1 for the next window and W2 for the previous window."""
+
+    def __init__(self, pair, tensors):
+        self.pair = pair
+        self.tensors = tensors
+        assert pair.dsa and not pair.decode.bfp8 and pair.decode.readers == 3
+        assert pair.decode.cols == 3 and pair.stage.out_k == 32
+        assert pair.stage.in_width == 2304 and pair.stage.normalized_cols == (1536, 2112)
+        assert [t.shape[-1] for t in tensors] == [3072, 3072, 2304, 1024, 3072]
+        assert all(t.shape[-2] == 512 and t.dtype == ttnn.bfloat16 for t in tensors)
+        assert len({t.buffer_address() for t in tensors}) == len(tensors)
+
+    def fragment(self, busy):
+        size = self.pair.mesh.compute_with_storage_grid_size()
+        cores = [ttnn.CoreCoord(x, y) for y in range(size.y) for x in range(size.x)]
+        spare = [c for c in cores if not busy.contains(c)]
+        assert len(spare) == 6 and (size.x, size.y) == (11, 10)
+        grid = core_set(spare)
+        vc = {(b, r): v for _, b, r, v in self.pair.layout.assignments}
+        weights = self.pair.decode.weights
+        addresses = [t.buffer_address() for t in self.tensors]
+        args = [ttnn.TensorAccessorArgs(t).get_compile_time_args() for t in self.tensors]
+        assert all(a == args[0] for a in args)
+        read, write = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        stripes = []
+        for i, c in enumerate(spare):
+            schedule = [(j % 8, j // 8) for j in range(i, 24, 6)]
+            assigned = [self.pair.decode.logical_stripe(3 * b + r) for b, r in schedule]
+            stripes.extend(assigned)
+            read[c.x][c.y] = [i, weights.buffer_address(), *(vc[slot] for slot in schedule)]
+            write[c.x][c.y] = [*addresses, *assigned]
+        assert sorted(stripes) == list(range(24))
+
+        def kernel(name, cfg, rt, ct=()):
+            return ttnn.KernelDescriptor(
+                kernel_source=str(Path(__file__).parent / (name + ".cpp")),
+                core_ranges=grid,
+                compile_time_args=list(ct),
+                runtime_args=rt,
+                config=cfg,
+            )
+
+        config = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        kernels = [
+            kernel("read", ttnn.ReaderConfigDescriptor(), read),
+            kernel("io", ttnn.WriterConfigDescriptor(), write, args[0]),
+            kernel("compute", config, ttnn.RuntimeArgs()),
+        ]
+        sizes = ((0, 96), (1, 48), (2, 192), (16, 24))
+        cbs = [cb(grid, [i], n, ttnn.bfloat16) for i, n in sizes]
+        return kernels, cbs, [weights, *self.tensors]
+
+
+class Probe(Overlay):
+    def __init__(self, pair, rt):
+        self.rt = rt
+        mesh = pair.mesh
+        x, nx, up, mixed, down = buffers = [allocate(mesh, 512, n) for n in (3072, 3072, 2304, 1024, 3072)]
+        super().__init__(pair, buffers)
+        for t in (x, nx, mixed):
+            rt.put(t, torch.randn(512, t.shape[-1], dtype=torch.bfloat16))
+        self.reference = [allocate(mesh, 512, n) for n in (2304, 3072)]
+        self.output = [up, down]
+        pair.stage.normalized_x = nx
+        src = [x, self.reference[0], mixed, self.reference[1]]
+        sync = Sync(mesh)
+        for first in range(2):
+            part = pair.fragment(*src, 512, first, first + 1, sync)
+            assembled([part], sync, src)()
+        rt.sync()
+
+    def fragment(self, busy):
+        kernels, cbs, tensors = super().fragment(busy)
+        program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
+        self.alone = lambda: ttnn.generic_op(tensors, program)
+        return kernels, cbs, tensors
+
+    def poison(self):
+        for tensor in self.output:
+            self.rt.put(tensor, torch.full((512, tensor.shape[-1]), torch.nan, dtype=torch.bfloat16))
+
+    def verify(self):
+        for expected, actual in zip(self.reference, self.output, strict=True):
+            a = ttnn.get_device_tensors(expected)
+            b = ttnn.get_device_tensors(actual)
+            assert len(a) == len(b) == 4
+            for src, dst in zip(a, b, strict=True):
+                gold = ttnn.to_torch(src)
+                assert torch.isfinite(gold).all()
+                assert torch.equal(gold.view(torch.uint8), ttnn.to_torch(dst).view(torch.uint8))

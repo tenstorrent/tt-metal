@@ -146,6 +146,7 @@ class DSA:
     short_direct = True
     windows384 = True
     long_shards = None
+    overlay = None
     split_merge = False
     refine = None
 
@@ -391,6 +392,7 @@ class DSA:
             mixed,
             *self.cache,
             tokens=rows,
+            overlay=self.overlay,
             params=self.params,
             metadata=metadata,
             row_offset=row_offset,

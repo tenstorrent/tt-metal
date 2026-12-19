@@ -51,7 +51,10 @@ def check(mesh, ckpt, args):
 
     sibling = []
 
-    def setup(n, control):
+    probe = None
+
+    def setup(n, control, *, six=False):
+        nonlocal probe
         stage = DSA.from_decode(layer.stage)
         if control:
             stage.norm_cores = norm_strip(8)
@@ -164,6 +167,10 @@ def check(mesh, ckpt, args):
             pair.stage.windows384 = False
             pair.stage.long_shards = None
             pair.stage.split_merge = False
+        if six:
+            from .overlay import Probe
+
+            probe = pair.stage.overlay = Probe(pair, rt)
         src, dst = [allocate(mesh, 3 * n, 3072) for _ in range(2)]
         kv_buffer = compressed_cache(mesh, arena // 32, 32) if args.compressed else allocate(mesh, arena, 512)
         cache = kv_buffer, allocate(mesh, arena, 128), 32
@@ -180,6 +187,10 @@ def check(mesh, ckpt, args):
         assert DSA.four_scatter and DSA.fast_scatter and not args.parts
         with patch.object(DSA, "four_scatter", False):
             sibling.append(setup(rows, False))
+    if args.six_core:
+        assert not (args.parts or args.paired_scatter or args.compressed or DSA.overlap_projections)
+        assert rows == piece == WINDOW and DSA.long_shards == 6
+        sibling.append(setup(rows, False, six=True))
     for index, x in enumerate((kv, ik)):
         data = torch.full((arena, x.shape[1]), 0.125, dtype=torch.bfloat16)
         data[slots] = extend(x, len(slots)).bfloat16()
@@ -190,6 +201,13 @@ def check(mesh, ckpt, args):
     for _, _, _, op, _ in variants + sibling:
         op()
     rt.sync()
+
+    if probe is not None:
+        probe.poison()
+        probe.alone()
+        rt.sync()
+        probe.verify()
+        print("identical standalone W1 and W2 projections", flush=True)
 
     def set_input(start, count):
         value = torch.zeros(1, 32, dtype=torch.int32)
@@ -213,6 +231,9 @@ def check(mesh, ckpt, args):
         if args.parts:
             for op in variants[1][3].parts:
                 traces.append(rt.capture(op))
+        if probe is not None:
+            for op in [*variants[1][3].parts, probe.alone, sibling[0][3].parts[1]]:
+                traces.append(rt.capture(op))
         for prefix in args.prefix:
             for valid in sorted({0, 1, min(rows, 513), rows - 7, rows}):
                 set_input(prefix, valid)
@@ -220,10 +241,14 @@ def check(mesh, ckpt, args):
                 rt.sync()
                 whole = outputs(1, valid)
                 if sibling:
+                    if probe is not None:
+                        probe.poison()
                     rt.replay(traces[2])
                     rt.sync()
+                    if probe is not None:
+                        probe.verify()
                     for x, y in zip(whole, outputs(2, valid), strict=True):
-                        assert torch.equal(x, y), ("unmodified scatter", prefix, valid)
+                        assert torch.equal(x, y), ("sibling", prefix, valid)
                 for offset in range(0, valid, piece):
                     count = min(piece, valid - offset)
                     set_input(prefix + offset, count)
@@ -254,13 +279,26 @@ def check(mesh, ckpt, args):
             print("identical caches", rows, prefix, flush=True)
 
             tests = [("control", piece), ("candidate", rows)]
-            if sibling:
+            if probe is not None:
+                print("identical concurrent W1 and W2 projections", rows, prefix, flush=True)
+                tests.extend(
+                    (name, rows)
+                    for name in (
+                        "overlay",
+                        "input projection",
+                        "attention",
+                        "output projection",
+                        "six-core",
+                        "concurrent",
+                    )
+                )
+            elif sibling:
                 tests.append(("two movers", rows))
             if args.parts:
                 tests.extend((name, rows) for name in ("input projection", "attention", "output projection"))
             for i, (name, n) in enumerate(tests):
                 set_input(prefix, n)
-                rt.put((variants + sibling)[i if sibling else min(i, 1)][0], input_rows[: 3 * n])
+                rt.put((variants + sibling)[i if sibling and i < 3 else min(i, 1)][0], input_rows[: 3 * n])
                 rt.sync()
                 times = []
                 for _ in range(4):
@@ -282,6 +320,7 @@ def main():
     p.add_argument(
         "--paired-scatter", action="store_true", help="Check and time the two-mover baseline on the same full window"
     )
+    p.add_argument("--six-core", action="store_true", help="Probe two projections on idle attention workers")
     p.add_argument("--piece", type=int, choices=(128, 256, 512), default=WINDOW)
     p.add_argument("--table-width", type=int, default=0)
     p.add_argument("--compressed", action="store_true")

@@ -1313,3 +1313,46 @@ pilot setting, including partial windows, isolated pairs and odd
 boundaries. Each run covered 10440580 retained pages, 3382 entries
 and 3382 exits. Hardware ordering still needs device validation.
 Estimate 0.17–0.30 h. Actual CPU work 0.14 h (00:25–00:33 UTC).
+
+### Six spare workers during long attention
+
+The 4096-row adjacent projection trial 1797640141 measured 15.473
+and 17.371 µs/query at 811008 and 1044480. It saved 0.320 and
+0.385 over 1797638037. The paired masks alone in 1797640403 saved
+almost zero and 0.145 at those prefixes.
+
+An independent projection pair can run on the six workers left
+after 96 attention workers, six relays and two fabric senders.
+W1 consumes distinct ordinary and index-normalized inputs and W2
+consumes an independent mixed buffer. This simulates W1 for the next
+window and W2 for the previous one. The original 24 stripes run in
+four six-bank waves. Ordered K, decode weight placement and BF16
+formats are preserved. Each worker needs 737280 B for the four CBs.
+The floor at 10.224 M MAC/query on six workers at 691.2 GMAC/s is
+2.465 µs/query. At 40% utilization, 6.16 µs could fit inside most
+long windows. Four reads of each projection's activation per worker
+and eight reads of the weights add about 270 MB per chip per window.
+Contention with real attention is the open question.
+
+Run 1797638037 with `--rows 512 --piece 512 --six-core` and prefixes
+32768, 262144, 811008 and 1044480. All prior residual, update,
+normalization and cache checks remain. The test compares independent
+W1/W2 against the ordinary projections on each rank, poisoning both
+outputs before every correctness replay. Measure the extra cost of
+concurrent W1/W2 as concurrent minus standalone attention. The
+candidate and overlay timings include the original projections in
+both cases. This is a contention test, with no production change.
+
+A full T4096 integration would retain ordinary W1 at entry and W2
+at exit. With one extra set of projected and mixed tensors (3.25 MiB)
+and a separate residual entry and exit, the estimated gain over
+serial is bounded near 1.3 µs/query. Proceed only if measured
+interference leaves at least 0.4 µs beyond adjacent projections.
+
+The CPU descriptor test compared 512 programs and verified placement
+disjoint from existing CBs, kernels and semaphores. Randomized C++
+mocks under UBSan simulated 384 worker schedules. They checked all
+983040 weight packets, 1572864 activation row reads and 1572864
+output stripe writes, including the nonzero W2 weight ring offset
+at the next wave. Arithmetic and device timing remain for the board.
+Estimate 0.4–0.7 h. Actual CPU work 0.09 h (00:33–00:38 UTC).
