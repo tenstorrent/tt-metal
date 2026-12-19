@@ -60,6 +60,7 @@ class KimiK31Adapter(KimiK3Adapter):
     # Require an explicit DFLASH_HF_MODEL with PREFILL_DFLASH=1. The DFlash2 manifest supplies it.
     # Inheriting K3's DSpark checkpoint would silently load a drafter trained against a different model.
     supports_dflash = True
+    supports_packed_forward_dflash = True
     # Packed forwards (K3's supports_packed_forward, inherited). Each DSA layer runs its own indexer per chunk
     # (index-key write and top-k against that chunk's slot and prefix) inside TtKimiK3Block.forward_packed. No
     # top-k crosses a layer or a pipeline boundary (passes_indexer_indices is False), so PP4 needs no

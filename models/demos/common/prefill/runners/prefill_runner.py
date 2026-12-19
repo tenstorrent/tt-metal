@@ -1278,6 +1278,7 @@ def _compute_and_send(
                 metadata_msg=_ack_metadata(runtime, sockets, meta, d2h_service),
                 **mtp_kwargs,
                 **media_kwargs,
+                **({"dflash_partial": dflash_partial} if dflash_partial is not None else {}),
                 **({"indexer_indices": indices} if indices is not None else {}),
             )
         else:

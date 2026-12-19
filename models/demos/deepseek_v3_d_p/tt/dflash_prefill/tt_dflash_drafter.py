@@ -625,14 +625,18 @@ class TtDFlashDrafter:
         return gathered, scratch
 
     def _context_feature(
-        self, kv_actual_global: int, *, actual_end: Optional[int], metadata: Optional[tuple]
+        self, kv_actual_global: int, *, actual_end: Optional[int], metadata: Optional[tuple], partial=None
     ) -> ttnn.Tensor:
         """The drafter's context feature ``hidden_norm(fc(concat taps))`` for this chunk, replicated on TP
         ``[1, 1, seq_local, H]``. Consumes the FC accumulator (and any imported upstream partial) and checks
         the chunk's offset/extent against the cache depth and the rope table. Shared by every attention mode:
         the context feature is what both the GQA k/v_proj and MLA's kv_a_proj_with_mqa read."""
         # Combine this rank's accumulated FC partials across TP and add any upstream partial in place.
-        reduced, reduced_owned = self._finalize_sharded_partial(in_place=True)  # [1,1,seq,H/tp] (or full H when tp==1)
+        if partial is None:
+            reduced, reduced_owned = self._finalize_sharded_partial(in_place=True)
+        else:
+            # A packed forward has already combined the ranks and owns this chunk's slice.
+            reduced, reduced_owned = partial, True
         seq = reduced.shape[2]  # PER-CHIP seq (dim2, unchanged by the hidden scatter) == chunk_local
         chunk_global = seq * self.sp_factor
         # Mirror the MLA chunked-prefill write's guards (cf. mla.py). NOTE the units: kv_actual_global and

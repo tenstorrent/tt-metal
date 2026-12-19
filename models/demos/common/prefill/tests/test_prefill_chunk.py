@@ -315,6 +315,7 @@ def test_packed_forward_capabilities_name_every_flag():
         "forward_d2h_acks": False,
         "forward_indexer_indices": True,
         "forward_mtp": False,
+        "forward_dflash": False,
     }
     (reason,) = packed_forward_refusals(4, use_trace=True, d2h_acks=True, indexer_indices=True, **caps)
     assert "LAYER_ACK_D2H" in reason
@@ -401,3 +402,13 @@ def test_glm_adapter_packs_on_a_pipeline():
     assert GLM53Adapter.passes_indexer_indices
     caps = packed_forward_capabilities(GLM53Adapter)
     assert packed_forward_refusals(4, use_trace=True, d2h_acks=True, indexer_indices=True, **caps) == []
+
+
+def test_packed_dflash_needs_traced_adapter_and_excludes_mtp():
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1 import KimiK31Adapter
+
+    caps = packed_forward_capabilities(KimiK31Adapter)
+    assert not packed_forward_refusals(2, dflash=True, use_trace=True, d2h_acks=True, **caps)
+    assert packed_forward_refusals(2, dflash=True, **caps)
+    assert packed_forward_refusals(2, dflash=True, use_trace=True, mtp_levels=1, **{**caps, "forward_mtp": True})
+    assert packed_forward_refusals(2, dflash=True, use_trace=True, **{**caps, "forward_dflash": False})

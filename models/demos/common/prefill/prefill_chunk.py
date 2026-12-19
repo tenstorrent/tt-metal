@@ -266,6 +266,7 @@ def packed_forward_refusals(
     forward_d2h_acks: bool = False,
     forward_indexer_indices: bool = False,
     forward_mtp: bool = False,
+    forward_dflash: bool = False,
 ) -> list:
     """Why a configuration cannot run ``forward_chunks`` chunks per forward (empty list: it can).
 
@@ -279,13 +280,16 @@ def packed_forward_refusals(
       boundary's indexer indices for every chunk of the forward, packed in one tensor of the runtime's
       indexer_indices_shape().
     - ``forward_mtp`` (supports_packed_forward_mtp): its prefill_forward takes one MTP lookahead block and one
-      provided-levels word per chunk (ADDING_A_PREFILL_MODEL.md), eager or traced (with ``traced_forward``)."""
+      provided-levels word per chunk (ADDING_A_PREFILL_MODEL.md), eager or traced (with ``traced_forward``).
+    - ``forward_dflash`` (supports_packed_forward_dflash): a traced forward passes a packed FC partial
+      between pipeline ranks and writes the drafter cache with per-chunk metadata."""
     if forward_chunks == 1:
         return []
     reasons = []
     if mtp_levels and not (supports_packed_forward and forward_mtp):
         reasons.append("PREFILL_MTP_LEVELS > 0 (MTP lookahead is per chunk)")
-    if dflash:
+    can_pack_dflash = supports_packed_forward and forward_dflash and use_trace and mtp_levels == 0
+    if dflash and not can_pack_dflash:
         reasons.append("PREFILL_DFLASH=1")
     if use_trace and not (supports_packed_forward and traced_forward):
         reasons.append("PREFILL_USE_TRACE=1 (per-chunk arguments are not trace inputs)")
@@ -308,6 +312,7 @@ def packed_forward_capabilities(adapter) -> dict:
         "forward_d2h_acks": adapter.supports_packed_forward_d2h_acks,
         "forward_indexer_indices": adapter.supports_packed_forward_indexer_indices,
         "forward_mtp": adapter.supports_packed_forward_mtp,
+        "forward_dflash": getattr(adapter, "supports_packed_forward_dflash", False),
     }
 
 
