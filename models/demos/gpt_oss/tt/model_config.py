@@ -109,9 +109,7 @@ class ModelArgs:
             self.rope_scaling = None  # Keep simple like original GPT-OSS
 
         # Add missing attributes that Generator expects
-        self.max_prefill_chunk_size = int(
-            os.environ.get("DFLASH_MAX_PF_CHUNK", str(128 * 1024))
-        )  # (DFLASH_MAX_PF_CHUNK) prompts above this prefill in chunks; smaller frees transient DRAM for KV
+        self.max_prefill_chunk_size = 128 * 1024  # prompts above this prefill in chunks
         self.model_name = Path(self.model_path).name
         assert self.model_name in [
             "gpt-oss-20b",

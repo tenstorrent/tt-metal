@@ -21,11 +21,7 @@ import ttnn
 
 from .verify import FusedVerify
 
-RING = int(
-    __import__("os").environ.get(
-        "DFLASH_RING", str(int(__import__("os").environ.get("GPT_OSS_DFLASH_WINDOW", "1024")) // 64 + 8)
-    )
-)  # drafter cache blocks per user (window / 64 + 8: 24 at the 1024 window; matches vllm_batched.RING)
+RING = int(os.environ.get("GPT_OSS_DFLASH_WINDOW", "1024")) // 64 + 8  # drafter cache blocks per user (window / 64 + 8: 24 at the 1024 window; matches vllm_batched.RING)
 NAMES = ("t_toks", "t_pos", "t_rot", "t_bound", "t_cpos", "t_crot")
 # one drafter pass for both users: rows 4 u .. 4 u + 3 = user u's 4-row block (dflash/fused_draft.py)
 JOINT = True

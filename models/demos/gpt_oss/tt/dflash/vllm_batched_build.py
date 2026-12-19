@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The model's construction and warmup: the 32-user runner and its lanes, the batch-1 / two-user runners and their
-seeding, DFLASH_KVX / DFLASH_L1_FENCE setup, round-trace capture and the prefill warmups."""
+seeding, DFLASH_KVX / L1_FENCE setup, round-trace capture and the prefill warmups."""
 
 import os
 
@@ -78,8 +78,7 @@ class _BuildMixin:
                 self._lanes[L] = BatchedDFlashRunner(self, model, self._pt[:L].clone(), kv, users=L,
                                                      window=DRAFT_WINDOW, block=r.block, share=r)  # fmt: skip
                 logger.info(f"gpt-oss batched DFlash: lowest resident L1 after the {L}-user lane: {low()}")
-        if os.environ.get("DFLASH_FASTADD", "1") == "1":
-            _install_fastadd()
+        _install_fastadd()
         self._spare = USERS  # the spare drafter cache (rows that hold no request)
         # the runner's TargetCapture records every prefill: off; the taps run only around a request's prefill
         for L in r.draft.target_layer_ids:
@@ -156,7 +155,7 @@ class _BuildMixin:
                     f"({len(model.layers)} layers)")  # fmt: skip
 
     def _l1_fence_set(self, mesh):
-        """(DFLASH_L1_FENCE=X) X bytes per bank of free L1 right under the resident buffers, kept apart from the free L1
+        """(L1_FENCE = X) X bytes per bank of free L1 right under the resident buffers, kept apart from the free L1
         below by a pinned 64 B fence buffer, which becomes the lowest resident address (the prefill ops' l1_end).
 
         Each prefill shape's CCL ops allocate global semaphores (64 B per core) that stay with their cached programmes.
@@ -190,7 +189,7 @@ class _BuildMixin:
                 arena = t
                 break
             held.append(t)
-        assert arena is not None, f"DFLASH_L1_FENCE: no {L1_FENCE} B range right under the resident floor {top}"
+        assert arena is not None, f"L1_FENCE: no {L1_FENCE} B range right under the resident floor {top}"
         a0 = arena.buffer_address()
         fence = None
         for _ in range(8192):
@@ -199,7 +198,7 @@ class _BuildMixin:
                 fence = t
                 break
             held.append(t)
-        assert fence is not None, f"DFLASH_L1_FENCE: no fence range right under {a0}"
+        assert fence is not None, f"L1_FENCE: no fence range right under {a0}"
         f0 = fence.buffer_address()
         arena.deallocate(True)
         ttnn.synchronize_device(mesh)

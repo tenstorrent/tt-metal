@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Batched DFlash (vllm_batched.py) settings: the DFLASH_* environment variables every vllm_batched_* module reads,
-read once at import, and the vLLM InputBatch patch DFLASH_FASTADD installs."""
+"""Batched DFlash (vllm_batched.py) settings: the constants (and the few deployment environment variables) every
+vllm_batched_* module reads,
+and the vLLM InputBatch patch _install_fastadd installs."""
 
 import os
 
@@ -14,9 +15,8 @@ USERS = 32  # the runner's users per pass (8-row blocks, 256-row passes)
 # lanes: runners of 4 / 8 / 16 / 32 users (8-row blocks: 32- to 256-row passes) sharing the 32-user runner's drafter
 # (weights, per-user caches) and MoE weights, one trace each; a round runs on the smallest lane holding its live rows
 # (vLLM packs the running requests into rows 0 ..), so a few users do not pay for a 256-row pass
-RING = int(
-    os.environ.get("DFLASH_RING", str(DRAFT_WINDOW // 64 + 8))
-)  # (24 at window 1024) each user's drafter cache: a ring of 24 blocks of 64 (the window's 1024 positions + a block)
+RING = DRAFT_WINDOW // 64 + 8  # (24 at window 1024) each user's drafter cache: a ring of 24 blocks of 64 (the window's
+# 1024 positions + a block)
 # up to B1_ROWS live requests: their rounds run one after another on the batch-1 runner (dflash/runner.py DFlashRunner:
 # an 8-row fused verify, about a third of the 4-user lane's round time). Its drafter reads and writes the batched
 # drafter's caches (its page table maps a request's logical blocks onto that request's ring), so a request switches
@@ -77,6 +77,10 @@ APC_WARM = (1280, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192, 10
 APC_WARM_RESET = True  # the persistent resumed-prefill tensors rebuilt on the first cache hit after the warmup
 # spare page-table columns (null block 0): a verify block at the length limit writes up to 7 positions past max_seq_len
 PT_PAD = 16
+# PRE_BOOT: a new request's first round runs at the end of its prefill; BOOT_AHEAD: a lone booting request's next round
+# is queued ahead
+PRE_BOOT = True
+BOOT_AHEAD = True
 # the KV cache's token budget over all users (the plugin's default is one 131K user, ~14 users at 8K + 1K: the rest
 # queue for blocks and wait seconds for their first token)
 KV_TOKENS = int(os.environ.get("DFLASH_KV_TOKENS", "0"))
@@ -107,7 +111,7 @@ COMPACT = True  # batched rounds pack the live rows into the smallest lane
 
 
 def _install_fastadd():
-    """DFLASH_FASTADD=1: vLLM's InputBatch.add_request copies the whole prompt (a Python list, ~60K ids at AgentX
+    """vLLM's InputBatch.add_request copies the whole prompt (a Python list, ~60K ids at AgentX
     contexts, ~1.3 ms) into token_ids_cpu, and the runner re-adds every request that a step did not schedule (every
     prefill step), ~2 adds per step. The prompt never changes: convert it to a numpy array once per request and let
     the same slice assignment copy array to array (~20 us). Output ids are left as they are."""
@@ -137,7 +141,7 @@ def _install_fastadd():
 
     add_request._dflash_fastadd = True
     InputBatch.add_request = add_request
-    logger.info("DFLASH_FASTADD installed")
+    logger.info("gpt-oss batched DFlash: fast InputBatch.add_request installed")
 
 
 LANE_LOOK = True  # lookup drafts in batched (lane) rounds too
@@ -170,9 +174,9 @@ LOOKUP_SURE = 16  # a match this long takes a lookup round regardless
 LOOKUP_EXPLORE = 8  # gated candidates before a lookup round anyway
 
 
-# (DFLASH_L1_FENCE=bytes per bank, _l1_fence_set; default 0 = off) free L1 kept above the prefill ops' l1_end for the
-# small resident buffers made after boot (each new prefill shape's CCL global semaphores, 64 B per core)
-L1_FENCE = int(os.environ.get("DFLASH_L1_FENCE", "32768"))
+# (bytes per bank, _l1_fence_set; 0 = off) free L1 kept above the prefill ops' l1_end for the small resident buffers
+# made after boot (each new prefill shape's CCL global semaphores, 64 B per core)
+L1_FENCE = 32768
 SWR = True  # sliding-window layers: per-request rings + window snapshots
 SWR_R = 8  # ring blocks per drafter cache (64 positions each)
 SWR_SCR = 2050  # scratch blocks: a resumed prompt's suffix (<= 128K)

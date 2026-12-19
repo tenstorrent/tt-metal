@@ -59,7 +59,7 @@ class _LookupMixin:
             self._samp_last = self._samp[u][1:]
 
     def _samp_prefill(self, sampling, slots):
-        """A new request's parameters before its first decode step (DFLASH_PRE_BOOT runs its first round at the end of
+        """A new request's parameters before its first decode step (PRE_BOOT runs its first round at the end of
         the prefill): the prefill's sampling parameters when it has them (device-sampled prefill), else the last ones a
         decode step gave (one workload's requests share them), else SAMPLE_INIT; the next decode step replaces them."""
         if getattr(self, "_samp", None) is None:

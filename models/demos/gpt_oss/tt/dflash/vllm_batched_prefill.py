@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prefill helpers: DFLASH_PRE_BOOT, the drafter's target-layer taps (the slice taps, the SEL window
+"""Prefill helpers: PRE_BOOT, the drafter's target-layer taps (the slice taps, the SEL window
 gather, batched-prefill taps) and the drafter's prompt context."""
 
 import torch

@@ -40,6 +40,7 @@ from .vllm import DRAFT_WINDOW, TAP_DEFER, GptOssDFlashForCausalLM, K
 from .vllm_batched_b1 import _B1Mixin
 from .vllm_batched_build import _BuildMixin
 from .vllm_batched_config import (
+    BOOT_AHEAD,
     APC,
     APC_ALIGN,
     APC_BUCKET_ALIGN,
@@ -50,6 +51,7 @@ from .vllm_batched_config import (
     EARLY,
     EARLY_B2,
     KQ,
+    PRE_BOOT,
     PT_PAD,
     KV_TOKENS,
     KVX,
@@ -363,7 +365,7 @@ class GptOssBatchedDFlashForCausalLM(
             logger.warning("gpt-oss batched DFlash: the prefill compiled new programs; re-capturing the round trace")
             self._seed_round_inputs()
             self._capture()
-        if os.environ.get("DFLASH_PRE_BOOT", "1") == "1":
+        if PRE_BOOT:
             try:
                 self._pre_boot(out, slots, prompt_lens, kwargs.get("page_table"))
             except Exception as e:  # (diagnosis: never fail a prefill over the optimisation)
@@ -581,12 +583,7 @@ class GptOssBatchedDFlashForCausalLM(
         if need:  # rows without a proposal (first step after prefill): a round with only them live
             self._bstats["bootstrap_rounds"] += 1
             answers.update(self._round(need))
-            if (
-                os.environ.get("DFLASH_BOOT_AHEAD", "1") == "1"
-                and self._ahead is None
-                and len(need) == 1
-                and len(live) == 1
-            ):
+            if BOOT_AHEAD and self._ahead is None and len(need) == 1 and len(live) == 1:
                 (u_,) = need
                 wh_ = self._withheld[u_]
                 self._withheld[u_] = True  # (this step commits only the target's first argmax)

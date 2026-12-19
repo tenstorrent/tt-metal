@@ -89,7 +89,7 @@ class RetainedProposal:
 
 # the prefill taps' rows stay on the device until the forward ends (one host read per tap after it, instead of a
 # blocking read inside the forward per tapped layer: each stalled the device while the host caught up)
-TAP_DEFER = os.environ.get("DFLASH_TAP_DEFER", "1") != "0"
+TAP_DEFER = True
 
 
 class _TapSegment:

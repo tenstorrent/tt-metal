@@ -129,14 +129,17 @@ def _copy(mesh, dst, t, dtype):
     ttnn.copy_host_to_device_tensor(_replicate(mesh, t, dtype, device=False), dst)
 
 
+PF_L1END_FORCE = 900928
+
+
 def hold_prefill_l1(model):
     """The batched runners' resident L1 (persistent buffers, captured traces' outputs) stays allocated across prefills:
     the model's prefill ops fit their circular buffers below the lowest of it (Model.set_prefill_l1_end, as
     dflash/runner.py does for batch 1). Called after each allocation of resident L1 (it only moves down)."""
     if hasattr(model, "set_prefill_l1_end"):
-        # DFLASH_PF_L1END_FORCE=B (default 0 = off): prefill keeps the l1_end B (the agent profile with DFLASH_B1_DEAD
-        # keeps the floor of the profile without it: same prefill programs and numerics)
-        forced = int(os.environ.get("DFLASH_PF_L1END_FORCE", "900928") or "0")
+        # PF_L1END_FORCE = B (0 = off): prefill keeps the l1_end B (with the batch-1 buffers in dead space, B1_DEAD,
+        # prefill keeps the floor it had without it: same prefill programs and numerics)
+        forced = PF_L1END_FORCE
         model.set_prefill_l1_end(forced or (model.mesh_device.lowest_occupied_compute_l1_address() or 0))
 
 
