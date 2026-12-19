@@ -33,7 +33,7 @@ def _classify(*paths, cwd=None):
 @pytest.mark.parametrize(
     "path, changed",
     [
-        ("tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_matmul.h", "true"),
+        ("tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_matmul.h", "true"),
         ("tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_square.h", "true"),
         ("tt_metal/tt-llk/common/inc/ckernel.h", "true"),
         ("tt_metal/tt-llk/tests/python_tests/perf_eltwise_unary_sfpu.py", "true"),
@@ -45,7 +45,7 @@ def _classify(*paths, cwd=None):
         (".github/workflows/llk-perf-gate-impl.yaml", "true"),
         ("tt_metal/tt-llk/perf/regression_compare.py", "true"),
         ("tt_metal/hw/inc/internal/tt-1xx/blackhole/tensix_types.h", "true"),
-        ("tt_metal/hw/inc/internal/tt-1xx/wormhole/wormhole_b0_defines/cfg_defines.h", "true"),
+        ("tt_metal/hw/inc/internal/tt-1xx/wormhole/wormhole_b0_defines/cfg_defines.h", "false"),
         ("tt_metal/hw/inc/internal/risc_attribs.h", "true"),
         ("tt_metal/tt-llk/tests/sources/matmul_test.cpp", "true"),
         ("tt_metal/tt-llk/tests/python_tests/helpers/test_variant_parameters.py", "true"),
@@ -57,8 +57,16 @@ def _classify(*paths, cwd=None):
         ("tt_metal/tt-llk/tests/helpers/include/sfpu_operations_quasar.h", "false"),
         ("tt_metal/tt-llk/tests/helpers/include/quasar_test_common.h", "false"),
         ("tt_metal/tt-llk/tests/helpers/ld/memory.quasar.ld", "false"),
-        # The same trees for an architecture that does have a perf number.
+        # The merge gate measures Blackhole only.
+        ("tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_matmul.h", "false"),
+        ("tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_math_matmul_api.h", "false"),
+        ("tt_metal/tt-llk/tests/python_tests/fuser/wormhole/parser.py", "false"),
+        ("tt_metal/tt-llk/tests/run_llk_perf_wormhole.sh", "false"),
+        # Except what the Blackhole fuser imports.
         ("tt_metal/tt-llk/tests/python_tests/fuser/wormhole/fpu/common.py", "true"),
+        ("tt_metal/tt-llk/tests/python_tests/fuser/wormhole/packer/common.py", "true"),
+        ("tt_metal/tt-llk/tests/python_tests/fuser/wormhole/unpacker/common.py", "true"),
+        ("tt_metal/tt-llk/tests/helpers/ld/memory.wormhole.ld", "false"),
         ("tt_metal/tt-llk/tests/helpers/include/tensix_types.h", "true"),
         ("tt_metal/hw/ckernels/quasar/llk_api/llk_math_api.h", "false"),
         ("ttnn/cpp/ttnn/operations/eltwise/unary/unary.cpp", "false"),
@@ -142,7 +150,7 @@ def repo(tmp_path):
         "tt_metal/tt-llk/common/inc/a.h",
         "ttnn/b.cpp",
         "tt_metal/tt-llk/tt_llk_quasar/c.h",
-        "tt_metal/hw/ckernels/wormhole_b0/d.h",
+        "tt_metal/hw/ckernels/blackhole/d.h",
     ):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
