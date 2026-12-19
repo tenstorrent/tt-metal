@@ -6,6 +6,8 @@ PHASES.txt: lines "name perf_counter_seconds" written by the job script at the s
 Prints the warm-up calls (seconds, program cache entries after), then every record after warm-up whose program cache
 entries or trace re-captures grew, with its phase and the prefill rows (start, end) that ran it or, for a decode
 re-capture, the last gen.prefill before it. Target: 0 new programs and 0 re-captures after warm-up.
+With NEMOCHONK_STEP_LOG_OPS=1 records ("compile", "unsafe"): the ops that compiled after warm-up, grouped by op, adapter
+call and model frame, and the allocating ops of the live post-capture buffers behind each re-capture.
 """
 import json
 import sys
@@ -62,6 +64,27 @@ def main():
         print(f"AFTER-WARMUP {ph:>8} {r['f']:<22} new programs {p:3d} re-captures {rc} "
               f"({d.get('trace_recapture_ms', 0)} ms) {'rows' if r['f'] == 'gen.prefill' else 'after prefill'} "
               f"(start, end) {shapes}")
+    comp = {}
+    for r in after:
+        if r["f"] == "compile":
+            k = (phase(r["t0"] / 1e9), r["op"], r.get("call"), " < ".join(reversed(r.get("at") or []))[:220])
+            e = comp.setdefault(k, [0, set()])
+            e[0] += r["n"]
+            e[1].add(str(r.get("in"))[:90])
+    for (ph, op, call, at), (n, ins) in sorted(comp.items(), key=lambda kv: -kv[1][0]):
+        print(f"COMPILE {ph:>8} {n:3d} x {op} in {call} at {at} inputs {sorted(ins)[:3]}{' ...' if len(ins) > 3 else ''}")
+    uns = {}
+    for r in after:
+        if r["f"] == "unsafe":
+            for c, n in r.get("ctx", {}).items():
+                k = (phase(r["t0"] / 1e9), r.get("call"), c)
+                e = uns.setdefault(k, [0, 0, None])
+                e[0] += 1
+                e[1] += n
+                e[2] = e[2] or next(iter(r.get("tb", {}).values()), None)
+    for (ph, call, c), (k, n, tb) in sorted(uns.items(), key=lambda kv: -kv[1][0]):
+        print(f"UNSAFE {ph:>8} in {call}: {k} re-capture checks, {n} live buffers allocated by [{c}]"
+              f"{' stack ' + ' | '.join(x.strip() for x in tb) if tb else ''}")
     pre = [r for r in after if r["f"] == "gen.prefill"]
     print(f"SUMMARY after warm-up: {len(pre)} prefill calls, {sum(len(r['starts']) for r in pre)} rows; new programs "
           f"{n_prog}, re-captures {n_rc}; by phase {by_phase}")

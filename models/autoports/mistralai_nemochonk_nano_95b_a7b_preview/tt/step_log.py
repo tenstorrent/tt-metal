@@ -9,6 +9,12 @@ tools/served_timeline.py reads it with served_bench.py --rows-out.
 
 NEMOCHONK_CPROFILE=path.pstats: cProfile of the thread that calls the adapter, running while the file path + ".on"
 exists (checked at each decode_forward). The job script touches it around one wave, so the timed waves run unprofiled.
+
+NEMOCHONK_STEP_LOG_OPS=1 (diagnosis; adds two program-count reads per ttnn op): a "compile" record for every ttnn op
+call that adds program cache entries (op name, input shapes, the adapter call it ran in, the model's Python frames),
+and an "unsafe" record each time the generator finds a live post-capture buffer (the re-capture cause): the
+allocating op of every such buffer as the trace-allocation tracker reports it, plus the Python allocation stack when
+TT_METAL_TRACE_ALLOC_TRACEBACKS=1. Decode records also carry slot_remap (bool) and every generator counter delta.
 """
 from __future__ import annotations
 
@@ -18,6 +24,7 @@ import functools
 import json
 import os
 import time
+import traceback
 
 KEYS = ("reload_inputs", "reload_page_table", "reload_sampling_params", "reset_sampling_state", "read_from_device",
         "defer_device_sampling", "async_read", "is_tokens", "enable_trace")
@@ -44,12 +51,81 @@ class StepLog:
         self.prof = None
         self.prof_n = 0
         self.last_flush = time.perf_counter_ns()
+        self.ops = os.environ.get("NEMOCHONK_STEP_LOG_OPS", "0") != "0"
+        self.cur = None  # the adapter call running now (compile / unsafe records name it)
         atexit.register(self.close)
+
+    def _frames(self):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        out = [f"{os.path.relpath(f.filename, here)}:{f.lineno} {f.name}" for f in traceback.extract_stack()[:-2]
+               if f.filename.startswith(here) and not f.filename.endswith("step_log.py")]
+        return out[-4:]
+
+    def wrap_ops(self):
+        """Every ttnn op call: program cache entries before and after; a record when the op compiled."""
+        import ttnn.decorators as dec
+
+        gen = self.a.gen
+        count = gen.mesh.num_program_cache_entries
+        inner = dec.FastOperation.__call__
+        log = self
+
+        def call(op, *args, **kwargs):
+            n0 = count()
+            try:
+                return inner(op, *args, **kwargs)
+            finally:
+                n1 = count()
+                if n1 != n0:
+                    shapes = []
+                    for a in list(args)[:4]:
+                        try:
+                            shapes.append(list(a.shape))
+                        except Exception:
+                            shapes.append(type(a).__name__)
+                    log.buf.append({"f": "compile", "t0": time.perf_counter_ns(), "op": op.python_fully_qualified_name,
+                                    "n": n1 - n0, "in": shapes, "call": log.cur, "at": log._frames()})
+
+        dec.FastOperation.__call__ = call
+
+    def wrap_unsafe(self):
+        """gen._traces_unsafe(): on True, name the live post-capture buffers' allocating ops (the re-capture cause)."""
+        from ttnn._ttnn.operations.trace import get_unsafe_tracked_ids
+
+        try:
+            from ttnn.tools.trace_allocation_tracker import TraceAllocationTracker as tat
+        except Exception:
+            tat = None
+        gen = self.a.gen
+        fn = gen._traces_unsafe
+        log = self
+
+        def call():
+            r = fn()
+            if r is True:
+                ctx, tbs = {}, {}
+                for t in gen._traces():
+                    for bid, c in dict(get_unsafe_tracked_ids(gen.mesh, t)).items():
+                        ctx[int(bid)] = str(c)
+                for bid in list(ctx)[:8]:
+                    tb = getattr(tat, "_tracebacks", {}).get(bid) if tat is not None else None
+                    if tb:
+                        tbs[bid] = [ln for ln in str(tb).splitlines() if "nemochonk" in ln or "vllm" in ln][-6:]
+                agg = {}
+                for c in ctx.values():
+                    agg[c] = agg.get(c, 0) + 1
+                log.buf.append({"f": "unsafe", "t0": time.perf_counter_ns(), "call": log.cur, "n": len(ctx),
+                                "ctx": agg, "tb": {str(k): v for k, v in tbs.items()}})
+            return r
+
+        gen._traces_unsafe = call
 
     def _counters(self):
         gen = getattr(self.a, "gen", None)
         st = getattr(gen, "stats", None) or {}
         c = {k: int(st.get(k, 0)) for k in COUNTERS}
+        if self.ops:
+            c.update({k: int(v) for k, v in st.items() if isinstance(v, (int, float)) and k not in c})
         f = getattr(getattr(gen, "mesh", None), "num_program_cache_entries", None)
         c["programs"] = int(f()) if callable(f) else 0  # new program cache entries = compiles
         return c
@@ -99,9 +175,11 @@ class StepLog:
                 self._profile_toggle()
             t0 = time.perf_counter_ns()
             c0 = self._counters()
+            outer, self.cur = self.cur, name
             try:
                 return fn(*args, **kwargs)
             finally:
+                self.cur = outer
                 t1 = time.perf_counter_ns()
                 c1 = self._counters()
                 rec = {"f": name, "t0": t0, "t1": t1}
@@ -110,6 +188,7 @@ class StepLog:
                     pos = kwargs.get("start_pos", args[1] if len(args) > 1 else None)
                     rec["active"], rec["rows"] = _rows(pos)
                     rec["bucket"] = getattr(getattr(self.a, "gen", None), "bucket", None)
+                    rec["slot_remap"] = kwargs.get("slot_remap") is not None
                 elif name == "prefill_forward":
                     lens = kwargs.get("prompt_lens", args[2] if len(args) > 2 else None)
                     st = kwargs.get("start_pos", args[1] if len(args) > 1 else None)
@@ -158,9 +237,16 @@ def install(adapter):
         return None
     log = StepLog(adapter, path, os.environ.get("NEMOCHONK_CPROFILE"))
     for name in ("decode_forward", "sample_deferred_decode", "read_decode_output", "process_decode_output_host",
-                 "prefill_forward", "sample_deferred_prefill", "warmup_model_prefill", "warmup_model_decode"):
+                 "prefill_forward", "sample_deferred_prefill", "warmup_model_prefill", "warmup_model_decode",
+                 "release_request", "note_state_slots_moved"):
         if callable(getattr(adapter, name, None)):
             log.wrap(name)
     log.wrap_gen_prefill()
+    if log.ops:
+        for w in (log.wrap_ops, log.wrap_unsafe):
+            try:
+                w()
+            except Exception as e:  # diagnosis only: never stop the server
+                print(f"[step_log] {w.__name__} not installed: {type(e).__name__}: {e}", flush=True)
     adapter._step_log = log
     return log
