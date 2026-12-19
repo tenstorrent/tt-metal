@@ -37,6 +37,9 @@ void kernel_main() {
         return;
     }
 
+    DataflowBuffer dfb_in(dfb::in);
+    DataflowBuffer dfb_out(dfb::out);
+
     compute_kernel_hw_startup(dfb::in, dfb::out);
     // Process the block in chunks to fit within L1 memory limits.
     // When num_tiles_per_block divides evenly (last_chunk_tiles ==
@@ -51,7 +54,7 @@ void kernel_main() {
             compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
             compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
             compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
-            per_core_block_cnt * num_chunks);
+            dfb_in, dfb_out, per_core_block_cnt * num_chunks);
     } else {
         for (uint32_t b = 0; b < per_core_block_cnt; ++b) {
             if constexpr (num_chunks > 1) {
@@ -61,7 +64,8 @@ void kernel_main() {
                     dfb::out,
                     compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
                     compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-                    compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(num_chunks - 1);
+                    compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+                    dfb_in, dfb_out, num_chunks - 1);
             }
             compute_kernel_lib::tilize<
                 last_chunk_tiles,
@@ -69,7 +73,7 @@ void kernel_main() {
                 dfb::out,
                 compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
                 compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-                compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(1);
+                compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(dfb_in, dfb_out, 1);
         }
     }
 }

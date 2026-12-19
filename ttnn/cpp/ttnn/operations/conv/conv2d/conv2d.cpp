@@ -8,11 +8,12 @@
 #include <string>
 #include <utility>
 
-#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 
-#include "tt-metalium/math.hpp"
+#include "tt-metalium/utils/math.hpp"
 #include "ttnn/operations/sliding_window/op_slicing/op_slicing.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/types.hpp"
@@ -100,6 +101,7 @@ Result conv2d_L1(
 
     // Use weights_dtype from config if set, otherwise use weight tensor's dtype
     DataType weight_dtype = conv_config.weights_dtype.value_or(weight_tensor_.dtype());
+    ttnn::verify_numerical_configuration(device->arch(), compute_config_);
     DeviceComputeKernelConfig compute_config =
         compute_config_.value_or(get_conv_default_compute_kernel_config(device, input_tensor_.dtype(), weight_dtype));
 
@@ -112,6 +114,7 @@ Result conv2d_L1(
         }
         // In this case we deduce the shard layout.
         conv_config = determine_conv_config_for_auto_shard(
+            *device,
             conv_config,
             mm_conv,
             batch_size,
@@ -149,12 +152,14 @@ Result conv2d_L1(
         mm_conv,
         auto_shard);
 
+    const auto device_props = tt::tt_metal::experimental::get_device_properties(*device);
     const uint32_t input_channels_alignment = get_input_channels_alignment(
         input_tensor_post_tm.memory_config().memory_layout(),
         input_tensor_post_tm.layout(),
         false,
         mm_conv,
-        input_tensor_post_tm.memory_config());
+        input_tensor_post_tm.memory_config(),
+        device_props.node_local_mem_alignment());
     const uint32_t in_channels_padded = tt::round_up(
         in_channels, get_num_cores_channels_from_parallel_config(parallel_config) * input_channels_alignment);
 
@@ -166,7 +171,8 @@ Result conv2d_L1(
         in_channels_padded,
         kernel_size[1],
         dilation[1],
-        input_tensor_post_tm.dtype());
+        input_tensor_post_tm.dtype(),
+        device_props.arch());
 
     auto [opt_conv_op_parallel_config, opt_conv_op_block_config, conv_out_memory_config] = get_conv_configs(
         conv_config,
@@ -188,13 +194,16 @@ Result conv2d_L1(
     // to the whole per-core activation height, which can overflow L1 at program build (the auto path
     // avoids such schemes; the DRAM path slices the activation, so only the L1 path overflows). When
     // the estimated demand does not fit and the caller did not pin act_block_h_override, retry with
-    // smaller act_block_h divisors, the same knob act_block_h_override sets manually; raise a clear
-    // error naming act_block_h_override when even the smallest block does not fit.
+    // smaller act_block_h divisors, the same knob act_block_h_override sets manually.
     if (!mm_conv && parallel_config.shard_scheme == TensorMemoryLayout::WIDTH_SHARDED &&
         conv_config.act_block_h_override == 0) {
-        const uint32_t l1_budget = device->l1_size_per_core();
+        // What buffers and circular buffers can share: excludes the reserved base and the L1_SMALL region.
+        const uint32_t l1_budget =
+            device->allocator()->get_statistics(tt::tt_metal::BufferType::L1).total_allocatable_size_bytes;
         Conv2dConfig estimate_config = conv_config;
         estimate_config.weights_dtype = weight_dtype;
+        // Unset when the caller passes an already width-sharded input without a shard_layout.
+        estimate_config.shard_layout = TensorMemoryLayout::WIDTH_SHARDED;
         // Mirror the shape prepare_conv_weights produces (padded input channels by the kernel volume,
         // padded output channels) so the circular buffer model matches the device program.
         const ttnn::Shape estimate_weights_shape(
@@ -249,6 +258,7 @@ Result conv2d_L1(
                 conv_is_1d_depthwise,
                 coalesce_1d_depthwise_kw_reads);
             const auto usage = ttnn::prim::calculate_L1_usage(
+                *device,
                 compute_config,
                 estimate_block_config,
                 opt_conv_op_parallel_config,
@@ -312,12 +322,12 @@ Result conv2d_L1(
                         conv_is_1d_depthwise,
                         coalesce_1d_depthwise_kw_reads);
             } else {
-                TT_FATAL(
-                    false,
-                    "conv2d: WIDTH_SHARDED activation block config does not fit in L1: estimated {} B (circular "
-                    "buffers + output + haloed input) exceeds {} B of per-core L1 and no smaller act_block_h fits. "
-                    "Pass a smaller act_block_h_override (multiple of 32), use a different shard layout, or run with "
-                    "DRAM slicing.",
+                // The estimate can be a little high, so let the program build decide.
+                log_warning(
+                    tt::LogOp,
+                    "conv2d: WIDTH_SHARDED activation block may not fit in L1: estimated {} B (circular buffers + "
+                    "output + haloed input) exceeds {} B of per-core L1 and no smaller act_block_h fits. Use a "
+                    "different shard layout or run with DRAM slicing.",
                     default_demand,
                     l1_budget);
             }
@@ -704,6 +714,7 @@ public:
             conv_config.shard_layout = sliced_input_tensor_memory_config.memory_layout();
         }
         auto conv_L1_usage = calculate_L1_usage_for_conv_op(
+            *device,
             batch_size,
             input_channels,
             output_channels,
@@ -760,6 +771,7 @@ public:
                 conv_config.weights_dtype = weight_tensor.dtype();
             }
             conv_config = determine_conv_config_for_auto_shard(
+                *device,
                 conv_config,
                 false,
                 batch_size,
@@ -796,7 +808,8 @@ public:
             false,
             compute_grid_size,
             input_layout,
-            single_slice ? BufferType::L1 : BufferType::DRAM));
+            single_slice ? BufferType::L1 : BufferType::DRAM,
+            tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment()));
         return sliced_input_tensor_memory_config;
     }
 

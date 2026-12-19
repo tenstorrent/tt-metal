@@ -4,6 +4,7 @@
 
 
 import pytest
+import torch
 import ttnn
 
 from tests.nightly.t3000.ccl.test_all_gather import run_all_gather_impl
@@ -89,7 +90,7 @@ def test_all_gather_subcore_grid(
     num_iters,
     sub_core_grids,
 ):
-    validate_test(num_devices, None, bh_2d_mesh_device.shape, 0)
+    validate_test(num_devices, None, bh_2d_mesh_device.shape, 0, mesh_device=bh_2d_mesh_device)
 
     submesh_device = bh_2d_mesh_device.create_submesh(ttnn.MeshShape((num_devices, 1)))
     cluster_axis = 0
@@ -171,7 +172,7 @@ def test_all_gather_2D_line(
     enable_trace,
     num_iters,
 ):
-    validate_test(num_devices, None, bh_2d_mesh_device.shape, 0)
+    validate_test(num_devices, None, bh_2d_mesh_device.shape, 0, mesh_device=bh_2d_mesh_device)
 
     submesh_device = bh_2d_mesh_device.create_submesh(ttnn.MeshShape((num_devices, 1)))
     cluster_axis = 0
@@ -245,7 +246,7 @@ def test_all_gather_4D_line(
     enable_trace,
     num_iters,
 ):
-    validate_test(num_devices, None, bh_2d_mesh_device.shape, 0)
+    validate_test(num_devices, None, bh_2d_mesh_device.shape, 0, mesh_device=bh_2d_mesh_device)
     submesh_device = bh_2d_mesh_device.create_submesh(ttnn.MeshShape((num_devices, 1)))
     cluster_axis = 0
     run_all_gather_impl(
@@ -317,7 +318,7 @@ def test_all_gather_ring(
     num_iters,
 ):
     num_devices = bh_1d_mesh_device.shape[0]
-    validate_test(num_devices, None, bh_1d_mesh_device.shape, 0)
+    validate_test(num_devices, None, bh_1d_mesh_device.shape, 0, mesh_device=bh_1d_mesh_device)
 
     submesh_device = bh_1d_mesh_device.create_submesh(ttnn.MeshShape((num_devices, 1)))
     cluster_axis = 0
@@ -334,6 +335,79 @@ def test_all_gather_ring(
         cluster_axis=cluster_axis,
     )
     ttnn.ReadDeviceProfiler(submesh_device)
+
+
+@skip_for_wormhole_b0()
+@skip_for_n_or_less_dev(2)
+@pytest.mark.parametrize("enable_trace", [False, True], ids=["non-trace", "trace"])
+@pytest.mark.parametrize(
+    "device_params",
+    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 90112}],
+    indirect=True,
+)
+def test_all_gather_ring_immediate_consumer(bh_1d_mesh_device, enable_trace):
+    """Multicast all_gather on an even ring alternates its packets between two routes, so its completion must cover
+    both routes. Each gathered tensor is read by a device op right away (no host synchronize in between, unlike
+    run_all_gather_impl), with new inputs every round and every trace replay, so a tile that lands late shows up as a
+    mismatch. Coverage only: the primary-route-only completion race this guards (a stale tile in gpt-oss-20b prefill
+    on 4-chip Blackhole Galaxy rings) depended on timing and did not reproduce here on two Galaxy rings."""
+    num_devices = bh_1d_mesh_device.shape[0]
+    validate_test(num_devices, None, bh_1d_mesh_device.shape, 0, mesh_device=bh_1d_mesh_device)
+    mesh_device = bh_1d_mesh_device.create_submesh(ttnn.MeshShape((num_devices, 1)))
+    if num_devices % 2:
+        pytest.skip("route alternation needs an even ring")
+
+    # 128 x 512 bfloat16 per chip: 64 tiles (many packets, so both routes carry data), small enough that the
+    # Blackhole heuristic picks the multicast program.
+    shape, dim, num_launches, num_rounds = [1, 1, 128, 512 * num_devices], 3, 8, 3
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, dims=(dim, None), mesh_shape=tuple(mesh_device.shape))
+    dram = ttnn.DRAM_MEMORY_CONFIG
+
+    def host_inputs(round_idx):
+        torch.manual_seed(round_idx)
+        goldens = [torch.randn(shape, dtype=torch.bfloat16) for _ in range(num_launches)]
+        hosts = [ttnn.from_torch(g, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, mesh_mapper=mapper) for g in goldens]
+        return goldens, hosts
+
+    def launch(inputs):
+        # Each all_gather is consumed right away by a copy on device; no host synchronize between them.
+        outs = []
+        for x in inputs:
+            gathered = ttnn.all_gather(x, dim=dim, cluster_axis=0, memory_config=dram, topology=ttnn.Topology.Ring)
+            outs.append(ttnn.clone(gathered, memory_config=dram))
+        return outs
+
+    def check(outs, goldens, label):
+        for i, (out, golden) in enumerate(zip(outs, goldens)):
+            for chip, got in enumerate(ttnn.get_device_tensors(out)):
+                assert torch.equal(ttnn.to_torch(got), golden), f"{label}: launch {i}, chip {chip} read a stale tile"
+
+    goldens, hosts = host_inputs(0)
+    inputs = [h.to(mesh_device, dram) for h in hosts]
+    if not enable_trace:
+        for r in range(num_rounds):
+            if r:
+                goldens, hosts = host_inputs(r)
+                inputs = [h.to(mesh_device, dram) for h in hosts]
+            check(launch(inputs), goldens, f"round {r}")
+        return
+
+    launch(inputs)  # compile
+    ttnn.synchronize_device(mesh_device)
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    outs = launch(inputs)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        for r in range(num_rounds):
+            # New inputs each replay: a stale tile would then hold the previous replay's data.
+            goldens, hosts = host_inputs(100 + r)
+            for h, x in zip(hosts, inputs):
+                ttnn.copy_host_to_device_tensor(h, x)
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh_device)
+            check(outs, goldens, f"trace replay {r}")
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
 
 
 @skip_for_wormhole_b0()
@@ -389,7 +463,7 @@ def test_all_gather_8D_vertical(
     enable_trace,
     num_iters,
 ):
-    validate_test(num_devices, None, bh_2d_mesh_device.shape, 1)
+    validate_test(num_devices, None, bh_2d_mesh_device.shape, 1, mesh_device=bh_2d_mesh_device)
     submesh_device = bh_2d_mesh_device.create_submesh(ttnn.MeshShape((1, num_devices)))
     cluster_axis = 1
     run_all_gather_impl(
@@ -471,7 +545,7 @@ def test_all_gather_failing_shapes(
     enable_trace,
     num_iters,
 ):
-    validate_test(num_devices, None, bh_1d_mesh_device.shape, 0)
+    validate_test(num_devices, None, bh_1d_mesh_device.shape, 0, mesh_device=bh_1d_mesh_device)
     submesh_device = bh_1d_mesh_device.create_submesh(ttnn.MeshShape((num_devices, 1)))
     cluster_axis = 0
     run_all_gather_impl(
