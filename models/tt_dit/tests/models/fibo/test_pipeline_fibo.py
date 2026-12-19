@@ -9,10 +9,10 @@ from loguru import logger
 from PIL import Image
 
 import ttnn
-from models.common.utility_functions import run_for_blackhole, run_for_wormhole_b0
 from models.perf.benchmarking_utils import BenchmarkProfiler
 from models.tt_dit.pipelines.events import log_section_durations, profiler_event_callback
 from models.tt_dit.pipelines.fibo.pipeline_fibo import FiboPipeline
+from models.tt_dit.utils.test import preset_row
 
 NUM_INFERENCE_STEPS = 20
 
@@ -31,23 +31,17 @@ STRUCTURED_PROMPTS = [
 ]
 
 
-DEVICE_PARAMS = pytest.mark.parametrize(
-    "device_params",
-    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 32_768, "trace_region_size": 256_000_000}],
-    indirect=True,
-)
 MESH_DEVICE = pytest.mark.parametrize(
-    "mesh_device",
+    "mesh_device, device_params, pipeline_config",
     [
-        pytest.param((2, 2), id="2x2", marks=run_for_blackhole()),
-        pytest.param((2, 4), id="2x4", marks=run_for_wormhole_b0()),
-        pytest.param((4, 8), id="4x8", marks=run_for_blackhole()),
+        preset_row(FiboPipeline, (2, 2), id="2x2"),
+        preset_row(FiboPipeline, (2, 4), id="2x4"),
+        preset_row(FiboPipeline, (4, 8), id="4x8"),
     ],
-    indirect=True,
+    indirect=["mesh_device", "device_params"],
 )
 
 
-@DEVICE_PARAMS
 @pytest.mark.parametrize(
     ("width", "height"),
     [
@@ -64,12 +58,14 @@ MESH_DEVICE = pytest.mark.parametrize(
 def test_fibo_pipeline(
     *,
     mesh_device: ttnn.MeshDevice,
+    pipeline_config: dict,
     width: int,
     height: int,
     model_location_generator,
 ) -> None:
     pipeline = FiboPipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         height=height,
         width=width,
         checkpoint_name=model_location_generator("briaai/FIBO"),
@@ -95,12 +91,14 @@ def test_fibo_pipeline(
         log_section_durations(benchmark_profiler, i, per_step={"denoising": NUM_INFERENCE_STEPS})
 
 
-@DEVICE_PARAMS
 @MESH_DEVICE
-def test_fibo_edit_pipeline_vlm(*, mesh_device: ttnn.MeshDevice, model_location_generator) -> None:
+def test_fibo_edit_pipeline_vlm(
+    *, mesh_device: ttnn.MeshDevice, pipeline_config: dict, model_location_generator
+) -> None:
     """Editing instructions, turned into FIBO Edit's prompts by the edit VLM."""
     pipeline = FiboPipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         checkpoint_name=model_location_generator("briaai/Fibo-Edit"),
         vlm_checkpoint_name=model_location_generator("briaai/FIBO-edit-vlm"),
         edit=True,
@@ -126,12 +124,12 @@ def test_fibo_edit_pipeline_vlm(*, mesh_device: ttnn.MeshDevice, model_location_
         log_section_durations(benchmark_profiler, i, per_step={"denoising": NUM_INFERENCE_STEPS})
 
 
-@DEVICE_PARAMS
 @MESH_DEVICE
-def test_fibo_pipeline_vlm(*, mesh_device: ttnn.MeshDevice, model_location_generator) -> None:
+def test_fibo_pipeline_vlm(*, mesh_device: ttnn.MeshDevice, pipeline_config: dict, model_location_generator) -> None:
     """Natural-language prompts, turned into FIBO's structured ones by the VLM."""
     pipeline = FiboPipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         checkpoint_name=model_location_generator("briaai/FIBO"),
         vlm_checkpoint_name=model_location_generator("briaai/FIBO-vlm"),
     )
@@ -154,12 +152,14 @@ def test_fibo_pipeline_vlm(*, mesh_device: ttnn.MeshDevice, model_location_gener
         log_section_durations(benchmark_profiler, i, per_step={"denoising": NUM_INFERENCE_STEPS})
 
 
-@DEVICE_PARAMS
 @MESH_DEVICE
-def test_fibo_pipeline_vlm_image(*, mesh_device: ttnn.MeshDevice, model_location_generator) -> None:
+def test_fibo_pipeline_vlm_image(
+    *, mesh_device: ttnn.MeshDevice, pipeline_config: dict, model_location_generator
+) -> None:
     """An image, turned into FIBO's structured prompt by the VLM, alone or with editing instructions."""
     pipeline = FiboPipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         checkpoint_name=model_location_generator("briaai/FIBO"),
         vlm_checkpoint_name=model_location_generator("briaai/FIBO-vlm"),
     )

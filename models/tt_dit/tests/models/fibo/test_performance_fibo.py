@@ -10,10 +10,10 @@ from loguru import logger
 from PIL import Image
 
 import ttnn
-from models.common.utility_functions import run_for_blackhole, run_for_wormhole_b0
 from models.perf.benchmarking_utils import BenchmarkProfiler
 from models.tt_dit.pipelines.events import profiler_event_callback
 from models.tt_dit.pipelines.fibo.pipeline_fibo import FiboPipeline
+from models.tt_dit.utils.test import preset_row
 
 HEIGHT = 1024
 WIDTH = 1024
@@ -23,29 +23,23 @@ CFG_SCALE = 5.0
 
 PROMPT = "A red bicycle leaning against a stone wall at sunset."
 
-_DEVICE_PARAMS = {
-    "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-    "l1_small_size": 32_768,
-    "trace_region_size": 256_000_000,
-}
-
 
 # Use -s to print the table.
 #
 #     pytest models/tt_dit/tests/models/fibo/test_performance_fibo.py -k 4x8 -v -s --timeout=5400
 @pytest.mark.parametrize(
-    "mesh_device",
+    "mesh_device, device_params, pipeline_config",
     [
-        pytest.param((2, 2), id="2x2", marks=run_for_blackhole()),
-        pytest.param((2, 4), id="2x4", marks=run_for_wormhole_b0()),
-        pytest.param((4, 8), id="4x8", marks=run_for_blackhole()),
+        preset_row(FiboPipeline, (2, 2), id="2x2"),
+        preset_row(FiboPipeline, (2, 4), id="2x4"),
+        preset_row(FiboPipeline, (4, 8), id="4x8"),
     ],
-    indirect=["mesh_device"],
+    indirect=["mesh_device", "device_params"],
 )
-@pytest.mark.parametrize("device_params", [_DEVICE_PARAMS], indirect=["device_params"])
 def test_fibo_pipeline_perf_breakdown(
     *,
     mesh_device: ttnn.MeshDevice,
+    pipeline_config: dict,
     model_location_generator,
 ) -> None:
     """Time each stage of a text-prompt generation, VLM included, then log medians over the runs.
@@ -54,6 +48,7 @@ def test_fibo_pipeline_perf_breakdown(
     """
     pipeline = FiboPipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         height=HEIGHT,
         width=WIDTH,
         checkpoint_name=model_location_generator("briaai/FIBO"),
