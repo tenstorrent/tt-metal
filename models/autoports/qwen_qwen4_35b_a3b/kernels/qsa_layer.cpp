@@ -430,6 +430,68 @@ FORCE_INLINE uint32_t qsa_select_ldm(uint32_t* a, uint32_t n, uint32_t k, uint32
     return T;
 }
 
+// QSA_FRSEL: k-th largest (1-based, 1 <= k <= n) of a[0..n-1] in local data memory, exact, same result and gt / eq
+// as qsa_select_ldm (reorders a). Sample bracket (Floyd-Rivest style): 128 strided samples (h: 128 words), the two
+// sample order statistics bracketing the expected rank of k (+- 3 sigma + 3), one counting pass; if the k-th key is
+// in the bracket, the bracket's keys are compacted in place and quickselected, else qsa_select_ldm on the intact a.
+// miss: set when the bracket missed (profiling).
+FORCE_INLINE uint32_t
+qsa_select_fr(uint32_t* a, uint32_t n, uint32_t k, uint32_t* h, uint32_t& gt, uint32_t& eq, bool& miss) {
+    constexpr uint32_t S = 128;
+    miss = false;
+    if (n <= 2 * S) {
+        return qsa_select_ldm(a, n, k, h, gt, eq);
+    }
+    for (uint32_t i = 0; i < S; i++) {
+        h[i] = a[(i * n) / S + (n / S) / 2];
+    }
+    // expected sample rank of the k-th key: r = k S / n; sigma^2 = S p (1 - p), p = k / n
+    const uint32_t r = (k * S + n / 2) / n;
+    const uint32_t v = (S * k / n) * (n - k) / n;  // ~ sigma^2 (integer)
+    uint32_t sd = 0;
+    while ((sd + 1) * (sd + 1) <= v) {
+        sd++;
+    }
+    const uint32_t d = 3 * sd + 3;
+    const uint32_t rh = r > d ? r - d : 1;      // rank of the larger pivot (1-based)
+    const uint32_t rl = r + d < S ? r + d : S;  // rank of the smaller pivot
+    const uint32_t PH = rh <= 1 ? 0xFFFFFFFFu : qsa_kth_largest(h, S, rh);
+    const uint32_t PL = rl >= S ? 0u : qsa_kth_largest(h, S, rl);
+    uint32_t cg = 0, cm = 0;
+    {
+        uint32_t i = 0;
+        for (; i + 4 <= n; i += 4) {
+            const uint32_t v0 = a[i], v1 = a[i + 1], v2 = a[i + 2], v3 = a[i + 3];
+            cg += (v0 > PH) + (v1 > PH) + (v2 > PH) + (v3 > PH);
+            cm += (v0 >= PL && v0 <= PH) + (v1 >= PL && v1 <= PH) + (v2 >= PL && v2 <= PH) + (v3 >= PL && v3 <= PH);
+        }
+        for (; i < n; i++) {
+            cg += a[i] > PH;
+            cm += a[i] >= PL && a[i] <= PH;
+        }
+    }
+    if (!(cg < k && k <= cg + cm)) {
+        miss = true;
+        return qsa_select_ldm(a, n, k, h, gt, eq);
+    }
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t x = a[i];
+        if (x >= PL && x <= PH) {
+            a[m++] = x;
+        }
+    }
+    const uint32_t kk = k - cg;
+    const uint32_t T = qsa_kth_largest(a, m, kk);
+    gt = cg;
+    eq = 0;
+    for (uint32_t i = 0; i < m; i++) {
+        gt += a[i] > T ? 1 : 0;
+        eq += a[i] == T ? 1 : 0;
+    }
+    return T;
+}
+
 // leader -> all cores of its group (attention indices a0 .. a0 + n - 1, the leader last): `bytes` from local `src`
 // to `dst` on each, then +1 on semaphore `sem`. Whole grid rows of the group (not the leader's row) by one multicast
 // rect, the rest by unicast (QSA_GRP_MCAST=0: all unicast). B=1: 33 cores by multicast + 10 unicast instead of 43.
@@ -662,6 +724,9 @@ struct KvProf {
 #endif
 // QSA_WOLATE: HC cores read the out-proj weights after the projection weights are in (the barrier no longer waits
 // for wo; GDN measured -11 us at B=1)
+#ifndef QSA_FRSEL
+#define QSA_FRSEL 1
+#endif
 #ifndef QSA_WOLATE
 #define QSA_WOLATE 1
 #endif
@@ -1623,12 +1688,27 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                     for (uint32_t s2 = 0; s2 < c.G; s2++) {
                         const uint32_t* const lp = reinterpret_cast<const uint32_t*>(XOA("mb") + s2 * 1088);
                         const uint32_t ns = lp[0];
-                        for (uint32_t e = 0; e < ns; e++) {
+                        uint32_t e = 0;
+                        for (; e + 4 <= ns; e += 4) {  // independent L1 loads in flight
+                            const uint32_t v0 = lp[1 + e], v1 = lp[2 + e], v2 = lp[3 + e], v3 = lp[4 + e];
+                            a[tot] = v0;
+                            a[tot + 1] = v1;
+                            a[tot + 2] = v2;
+                            a[tot + 3] = v3;
+                            tot += 4;
+                        }
+                        for (; e < ns; e++) {
                             a[tot++] = lp[1 + e];
                         }
                     }
                     stamp<cb_ts>(50);  // gathered (profiling split: gather / quickselect)
-                    if (QSA_LDMSEL && QSA_LDM && tot >= TOPK) {
+                    if (QSA_FRSEL && QSA_LDMSEL && QSA_LDM && tot >= TOPK) {
+                        bool miss = false;
+                        Tq = qsa_select_fr(a, tot, TOPK, lbuf + 1024, gt, eq, miss);
+                        if (miss) {
+                            stamp<cb_ts>(53);
+                        }
+                    } else if (QSA_LDMSEL && QSA_LDM && tot >= TOPK) {
                         Tq = qsa_select_ldm(a, tot, TOPK, lbuf + 1024, gt, eq);
                     } else {
                         Tq = tot >= TOPK ? qsa_kth_largest(a, tot, TOPK) : 0;
@@ -1785,7 +1865,16 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                             }
                         }
                         uint32_t g2 = 0, e2 = 0;
-                        const uint32_t Tq = qsa_select_ldm(lbuf, m, k, lbuf + SG_CAP, g2, e2);
+                        uint32_t Tq;
+                        if constexpr (QSA_FRSEL) {
+                            bool miss = false;
+                            Tq = qsa_select_fr(lbuf, m, k, lbuf + SG_CAP, g2, e2, miss);
+                            if (miss) {
+                                stamp<cb_ts>(53);
+                            }
+                        } else {
+                            Tq = qsa_select_ldm(lbuf, m, k, lbuf + SG_CAP, g2, e2);
+                        }
                         gt += g2;
                         eq = e2;
                         return Tq;
