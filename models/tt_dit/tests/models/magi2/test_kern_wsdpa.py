@@ -148,7 +148,8 @@ def test_window_sdpa_kern(mesh_device):
     profiling = os.environ.get("TT_METAL_PROFILER_MID_RUN_DUMP") == "1"
 
     geometry = ref.RefinerWindowGeometry(latent, tr.BLOCK_SIZES, tr.RADIUS, n_text)
-    layout = RefinerWindowLayout(geometry, sp, parts=4, text_blocks=-(-text_slots(n_text) // BLOCK))
+    layout = (RefinerWindowLayout(geometry, sp, parts=4, text_blocks=-(-text_slots(n_text) // BLOCK))
+              if os.environ.get("KW_LAYOUT") == "spatial" else tr.window_layout(geometry, sp, 4, -(-text_slots(n_text) // BLOCK)))
     k_chunk = int(os.environ.get("KW_K", window_k_chunk(layout.rows_per_shard, tr.K_CHUNK)))
     logger.info(f"KW geometry: {geometry.n_video} video + {n_text} text tokens, {geometry.n_windows} windows "
                 f"{geometry.grid}, {layout.bps} blocks / {layout.rows_per_shard} rows per device, K chunk {k_chunk}, "

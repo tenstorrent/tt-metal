@@ -412,6 +412,14 @@ class RefinerLayer(Module):
         return out, ss
 
 
+def window_layout(geometry: RefinerWindowGeometry, sp: int, tp: int,
+                  text_blocks: int | None = None) -> RefinerWindowLayout:  # fmt: skip
+    """The window attention's rows on an sp x tp mesh, its window blocks balanced over the attention's cores
+    (WORKER_GRID, this device's q heads, GQA)."""
+    return RefinerWindowLayout(geometry, sp, parts=tp, text_blocks=text_blocks, cores=WORKER_GRID[0] * WORKER_GRID[1],
+                               q_heads=Q_HEADS // tp, gqa_group=Q_HEADS // KV_HEADS)  # fmt: skip
+
+
 class RefinerSequence:
     """One refiner sequence as `Magi2RefinerDataProxy.process_input` packs it with the shipped config (patch 1, no
     audio or reference tokens): video tokens reordered into 8x4x4 window blocks, then the text tokens, on the rows of
@@ -428,7 +436,7 @@ class RefinerSequence:
         self.geometry = g
         text_rows = text_rows or text_slots(n_text)
         assert n_text <= text_rows, (n_text, text_rows)
-        self.rows = RefinerWindowLayout(g, layout.sp, parts=layout.tp, text_blocks=-(-text_rows // BLOCK))
+        self.rows = window_layout(g, layout.sp, layout.tp, text_blocks=-(-text_rows // BLOCK))
         self.k_chunk = window_k_chunk(self.rows.rows_per_shard, K_CHUNK)  # 256 at full size
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
