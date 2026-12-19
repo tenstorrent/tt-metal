@@ -1,4 +1,4 @@
-Current item: Compare single-token vs wide prefill with intermediate B1 state captures | Started 2026-12-19T07:37:17Z | Next: Review extended context and offset precision | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
+Current item: Ragged 16-user full KV capacity and cold replay | Started 2026-12-19T07:41:17Z | Next: Review expert and DSA trial results as the board queue advances | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1879,3 +1879,15 @@ Precision study clarification. Only the prompt uses BF16 residual buffers betwee
 #### 07:37 UTC • Ingestion comparison
 
 For three exact prompt and response histories, compare the original prompt ingestion with a one-token prompt then traced B1 decode for each subsequent token. These are diagnostics only. Select the four largest divergences from the original scored decode rows, with the original unfiltered aggregate over all outputs. Capture each physical layer on replay, all four ranks, using the same bound programs without trace launch for those individual steps. Require bitwise equality to the ordinary full trace on every logit after capture. Estimate .05 h implementation (actual .035 h), .09 h device, additional ~20 s for the forced token prefix and 6912 rank readbacks. BF16 alone on both residual writes in all stages produced .002098/.012179 and 126/128. With head rounding .002167/.013028. Rounding matrix operands alone plus head .001932/.008048 and 128/128.
+
+#### 07:39 UTC • Conversation capacity
+
+56b49480182 and 70e153ba549. Ingestion host checks 347+8 passed. 1797665654 (.0742 h) 245760-token geometry with 983040 physical slots. All 3425 positions bitwise exact against 1797653163 and cold, 2017 on five recorded turns with restored lengths 0/1312/2208/7744/11776. Short 354 scored, KL .001265/.003938 and 98.87% agreement. Long 482 .002027/.004116 98.13%, agent 512 .002291/.008177 99.02%. After B16 capture 86679552 trace bytes per chip, free 25321472, free DRAM 730716160, largest per bank 90407296, minimum observed L1 margin 13696. 72 distinct static layouts. Final page and rotating companion traces pending. Aim to recover five rejected SWE tasks by letting prompts continue to 245760 instead of 131072. Cap stays 16384 per model call. Separate profile until all checks pass. Estimate .14 h harness changes and sizing. No release flag changes during the pending schedule comparisons.
+
+Parallel efforts. T4096 pair and unequal boundary agents took .317 h combined. At 07:38 UTC start a pilot optimization for long index queries (1.5–2.5 h estimate) aiming to recover >.5 µs of 1.447 direct and 5.990 streamed at P811008, and investigate FP32 prompt residuals given the isolated BF16 write sensitivity (2–4.5 h). Each will need independent liveness, accuracy and speed verification.
+
+#### 07:41 UTC • HTTP KV limit
+
+Use one 245631-token request plus fifteen 49023-token requests, each allowed 129 outputs. With prompt + output exactly 983040 positions, every usable page must fit. Cold serial baseline, then all together using one saved recurrent boundary per prompt. Expect 980480 restored positions and 496 newly computed rows on the warm wave. Check counts, 2064 output IDs individually, preemption counter, all sixteen active, device samples and residency. No synthetic allocation beyond the release arena. At .11–.16 ms per token expect 108–157 s of cold prefill plus 16–21 s decode and 2–4 s warm after startup. Forecast .10 h device. Host dry run checks all sixteen first pages distinct and lengths per request. Host .04 h vs .14 for setup and calibration.
+
+GDP BFP8_B alone with protected V plus BF16 head input and BFP8_B weights .001954/.007913 KL 128/128. Two writes and projection operands plus head approximation .002718/.011689 126/128, with GDP compression .002909/.012707 128/128. These component effects are non-additive. CPU studies leave live full protection controls necessary.
