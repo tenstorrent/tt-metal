@@ -1,4 +1,4 @@
-STATUS: current item: RC served job rc_served3 (swe100 now; gpqa198 done: 89.9% [84.9, 93.4]; B=16, WORKERS=16) at 2458279b3ff + EPB16=2 (= bringup default since 9f798fb7e57) | started 2026-12-19T10:36Z | next: fused B=16 restore check mqaf16_e3; EPB16=4 hang replay; sel32_model1; key-chunked long prefill | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
+STATUS: current item: RC served job rc_served4 (API tests + swe100 at B=16, WORKERS=16) at fad8742fa3f (prefix snapshot pin fix; EPB16=2; gpqa198 at the RC: 89.9% [84.9, 93.4]) | queued 2026-12-19T13:2xZ | next: fused B=16 restore (mqaf16_e3); EPB16=4 hang replay; batched prefill; MoE B=1 tail | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -349,6 +349,16 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   Completion tokens: 3.01M, median 6503. Wall 1.64 h, aggregate 510 tok/s. Decode steps sampled on the host during
   GPQA: 0 of 234,400 (0%). No hang over 234K B=16 steps. Run dir evaldata/runs/gpqa198-20261219T1052Z-2458279b3ff-served.
   swe100 started 12:31Z.
+- 12:51Z RC DEFECT in swe100: the engine died with "prefix hit at 8192 without a GDP snapshot (clip should prevent
+  this)" (tt/prefix.py). vLLM's scheduler clips a prefix hit to a snapshotted length, but the prefill restoring it runs
+  steps later (async scheduling). Meanwhile other sessions' saves evicted the LRU-oldest entry, which was the one just
+  promised, since clip did not touch it. 16 concurrent agentic sessions churn the 64-entry pool. The server kept
+  answering 500s, and the job stalled out at 13:03Z (stall killer, reset). GPQA had finished before this, with no
+  prefix reuse. Fix fad8742fa3f: clip moves the key to the LRU end and pins it for 300 s (NEMOCHONK_SNAP_PIN_S), and
+  saves evict unpinned entries first. If a promised snapshot is still gone (every entry pinned), the slot's GDP state
+  is recomputed from position 0 in 8192-token chunks, counted as miss_recomputed, instead of raising. Host stub test:
+  a pinned key survives 4 saves into a full pool, and an all-pinned pool still evicts (counted). Queued: rc_served4 at
+  fad8742fa3f (API tests, swe100, stall limit 25 min).
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
