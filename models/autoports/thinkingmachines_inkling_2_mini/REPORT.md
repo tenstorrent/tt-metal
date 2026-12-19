@@ -1,4 +1,4 @@
-Current item: prepare additional card-scored text evaluations during SWE | started 2026-12-19 21:58:25 UTC | next: check new task subsets offline and review SWE trials 74 onward | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: audit SWE trial 76 onward and investigate reply flags | started 2026-12-19 22:14:57 UTC | next: verify the next batch of solves and failed tests | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -111,33 +111,34 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 21:57:27 UTC
+## Run cost at 2026-12-19 22:14:57 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,378.2329 API-equivalent · 2,590,318,563 tokens
+$1,387.0053 API-equivalent · 2,606,508,971 tokens
 
-30.5824 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+30.8741 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2576078502 | 2555661792 | 0 | 4783169 | 2580861671 | 1376.9252 | 135.5457 |
-| gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
+| gpt-6.3-astra | 2590703102 | 2570152564 | 0 | 4821150 | 2595524252 | 1385.3113 | 136.1624 |
+| gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2585483737 | 2564852296 | 0 | 4834826 | 2590318563 | 1378.2329 | 30.5824 |
+| Total (elapsed) | 2601625798 | 2580791689 | 0 | 4883173 | 2606508971 | 1387.0053 | 30.8741 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1085526520 | 1077549594 | 0 | 1832443 | 1087358963 | 568.1330 | 30.5824 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 546361744 | 541633593 | 0 | 1065301 | 547427045 | 297.0907 | 30.5748 |
+| main | 1093554011 | 1085519713 | 0 | 1845285 | 1095399296 | 572.2937 | 30.8741 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 573986467 | 569092141 | 0 | 1150194 | 575136661 | 312.7992 | 30.3859 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 578610864 | 573655347 | 0 | 1166217 | 579777081 | 315.7550 | 30.5294 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.5591 |
-| Total (elapsed) | 2585483737 | 2564852296 | 0 | 4834826 | 2590318563 | 1378.2329 | 30.5824 |
+| 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
+| Total (elapsed) | 2601625798 | 2580791689 | 0 | 4883173 | 2606508971 | 1387.0053 | 30.8741 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -598,8 +599,10 @@ $1,378.2329 API-equivalent · 2,590,318,563 tokens
 | review SWE trials 25 onward with FP32 512K now ready | 430284 | 426001 | 0 | 1390 | 431674 | 0.2603 | 1.1812 |
 | audit SWE trial 34 onward and investigate reply flags | 378857 | 374235 | 0 | 764 | 379621 | 0.2172 | 1.4225 |
 | audit SWE trial 46 onward and investigate reply flags | 481782 | 476562 | 0 | 1043 | 482825 | 0.2741 | 1.7907 |
-| audit SWE trial 59 onward and investigate reply flags | 3374698 | 3026412 | 0 | 4820 | 3379518 | 4.1897 | 1.8336 |
-| Total (elapsed) | 2585483737 | 2564852296 | 0 | 4834826 | 2590318563 | 1378.2329 | 30.5824 |
+| audit SWE trial 59 onward and investigate reply flags | 3374698 | 3026412 | 0 | 4820 | 3379518 | 4.1897 | 1.8337 |
+| audit SWE trial 74 onward and investigate reply flags | 3749071 | 3706451 | 0 | 6453 | 3755524 | 1.9496 | 0.0160 |
+| prepare additional card-scored text evaluations during SWE | 12392990 | 12232942 | 0 | 41894 | 12434884 | 6.8228 | 0.2756 |
+| Total (elapsed) | 2601625798 | 2580791689 | 0 | 4883173 | 2606508971 | 1387.0053 | 30.8741 |
 
 <!-- /measured-costs -->
 
@@ -2577,3 +2580,5 @@ The serving build passed all 22 API cases. No waiver. Prioritize scored evaluati
 Offline estimates .3 h for the shared driver, .3–1 h ARC, .3–1 h MRCR and .25–.9 h GraphWalks. For ARC, 48 × 16K outputs at ~175 total tokens/s on short B12 histories projects 1.25 h plus prompt time and drains. Use cap 32,768. For long tasks 12 × 256K and 8 × 384K, the prior 32K prefill alone implies ≥1.05 h at constant throughput. Quadratic attention and decode may take several times that. Run serially at long context and monitor time spent.
 
 **Scored sample preparation.** ARC .07, GraphWalks .07, MRCR .15 agent h. Verified 48 ARC tasks against the pinned public splits, all 12 GraphWalks answer sets by independent BFS and all eight MRCR requests against both original shards. [Protocols and reproducibility](evals/README.md#supplemental-model-card-tasks). MRCR spans 315,883–572,682 framed tokens with the checkpoint tokenizer. Two exceed 512K under that tokenizer while all are in the publisher bin. GraphWalks prompts span 252,276–252,746 before formatting and answers 4–13,277. Allow 32,768 output tokens. ARC prompt text 364–3,225. The local streaming driver passed tests for incomplete, missing and duplicate replies, answer isolation and preflight exclusion. Shared harness .25 h elapsed including dataset reviews, no changes to serving. The device build will include only evaluation and documentation differences from 70c002d4a37.
+
+**Review through trial 75.** 58 raw solves, 42 clean after excluding 16 fetched fixes. 11 agent timeouts, counted by verifier outcome. All 156 CPU tests passed after formatting on 6fa2f94e6cf. Validated 68 task loads and zero credit for blank replies, maximum encoded request size 2,612,487 bytes before proxy fields. Compared with 70c002d4a37, only evaluations and documentation differ.
