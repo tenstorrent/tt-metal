@@ -15,7 +15,8 @@ unconditional video and audio rows, and a step caches only when each is below it
 `audio_residual_diff_threshold`): the 250 audio rows would not register in one mean over 58k video rows.
 
 The buffers (the last Fn residual and the residual forecaster: 1 + (2 * TaylorSeer order + 1) hidden-state copies, each
-88 MB per chip at the production size) are made at the start of a preview run and freed at its end. Untraced only.
+88 MB per chip at the production size) are made at the start of a preview run and freed at its end. With a traced
+preview (`Magi2PreviewTransformer.trace`) each layer range runs untraced once, then as its own captured trace.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from loguru import logger
 import ttnn
 
 from ...utils.dbcache import DBCacheConfig, DBCacheContext
+from ...utils.tracing import Tracer
 
 # The rows a difference is measured over, per CFG sequence (the pair's first sequence is the conditional one).
 CATEGORIES = ("cond_video", "cond_audio", "uncond_video", "uncond_audio")
@@ -128,6 +130,8 @@ class PreviewStepCache:
         self._cats: ttnn.Tensor | None = None
         self._reduce = None
         self._mesh = None
+        self._trace = False
+        self._tracers: dict[tuple[int, int], Tracer] = {}  # a traced preview: per layer range, for the sequence run
         self.step_diffs: dict[int, dict[str, float]] = {}
         self.cached: list[bool] = []
 
@@ -135,9 +139,8 @@ class PreviewStepCache:
     def begin(self, model, seq) -> None:
         """Start a run of `model` on `seq` (a PreviewSequence or PreviewSequencePair): the buffers, made now (before
         the run's transient buffers)."""
-        if model.trace:
-            raise NotImplementedError("preview step caching runs untraced")
         self.release()
+        self._trace = model.trace
         lay = model.layout
         seqs = seq.seqs if hasattr(seq, "seqs") else (seq,)
         rows = sum(q.padded for q in seqs) // lay.sp
@@ -164,6 +167,9 @@ class PreviewStepCache:
                     f"({n * rows * width * 2 / 2**20:.0f} MiB)")  # fmt: skip
 
     def release(self) -> None:
+        for tracer in self._tracers.values():
+            tracer.release_trace()
+        self._tracers = {}
         tensors = [self._prev_fn, self._cats, *(self._forecaster.buffers if self._forecaster else [])]
         for t in tensors:
             if t is not None:
@@ -205,11 +211,26 @@ class PreviewStepCache:
         ctx.mark_step_begin()
         step = ctx.current_step
 
-        def layers(x, a, b):
-            return block(x, seq.rope, seq.masks, logical_n, local=local, keep_local=local, start=a, end=b)
+        def layers(x, a, b) -> tuple[ttnn.Tensor, bool]:
+            """Layers [a, b) on x -> (output, whether a trace owns it). Traced preview: each range runs untraced
+            once (its programs and per-shape constants), then as a captured trace."""
+            def run(t):
+                return block(t, seq.rope, seq.masks, logical_n, local=local, keep_local=local, start=a, end=b)
+
+            if not self._trace:
+                return run(x), False
+            tracer = self._tracers.get((a, b))
+            if tracer is None:
+                self._tracers[(a, b)] = Tracer(run, device=self._mesh, prep_run=False)
+                return run(x), False
+            return tracer(x, tracer_blocking_execution=False), True
+
+        def free(t: ttnn.Tensor, traced: bool) -> None:
+            if not traced:
+                ttnn.deallocate(t)
 
         gate = ctx.gate(0)
-        hidden = layers(h, 0, fn)
+        hidden, hidden_traced = layers(h, 0, fn)
         fn_res = ttnn.subtract(hidden, h) if gate != "cache" else None
         ttnn.deallocate(h)
 
@@ -230,20 +251,27 @@ class PreviewStepCache:
             ctx.add_cached_step(0)
             block.drop_pending_stats(fn)  # layer 0's statistics for layer Fn (they hold its input)
             block.drop_pending_stats(end)  # the last computed step's for the first trailing layer
-            out = self._forecaster.apply(hidden, step)
-            ttnn.deallocate(hidden)
+            out, out_traced = self._forecaster.apply(hidden, step), False
+            free(hidden, hidden_traced)
             if fn_res is not None:
                 ttnn.deallocate(fn_res)
         else:
             ttnn.copy(fn_res, self._prev_fn)
             ttnn.deallocate(fn_res)
             self._forecaster.begin(hidden)
-            out = layers(hidden, fn, end)
-            ttnn.deallocate(hidden)
+            out, out_traced = layers(hidden, fn, end)
+            free(hidden, hidden_traced)
             self._forecaster.end(out, step)
             ctx.add_computed_step(0)
         if end < self.num_layers:
-            out = layers(out, end, self.num_layers)
+            tail, tail_traced = layers(out, end, self.num_layers)
+            free(out, out_traced)
+            out, out_traced = tail, tail_traced
+        if out_traced:  # the caller frees the output; a trace's output buffer is the trace's
+            out = ttnn.clone(out)
+        if self._trace:
+            block.drop_pending_stats(fn)  # statistics a capture left (a replay does not consume them)
+            block.drop_pending_stats(end)
         logger.debug(f"preview step {step}: {'cached' if cache else 'computed'} (gate {gate}, "
                      f"diffs {self.step_diffs.get(step)})")  # fmt: skip
         return out

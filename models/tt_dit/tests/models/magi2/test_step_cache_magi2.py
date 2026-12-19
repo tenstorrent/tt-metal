@@ -17,6 +17,7 @@ from models.tt_dit.pipelines.magi2.step_cache_magi2 import CATEGORIES, PreviewCa
 from models.tt_dit.tests.models.magi2 import reference_shim_magi2 as shim
 from models.tt_dit.tests.models.magi2.common import GALAXY, check, mesh_layout
 from models.tt_dit.tests.models.magi2.test_transformer_magi2 import (
+    GALAXY_TRACE,
     PREVIEW_AUDIO,
     PREVIEW_TEXT,
     PREVIEW_VIDEO,
@@ -93,6 +94,43 @@ def test_preview_step_cache(mesh_device, video_thw, order):
         summary = cache.summary()
         assert summary["cached_steps"] == [warmup] and summary["computed"] == warmup + 1, summary
     finally:
+        cache.release()
+        model.release_run_buffers()
+
+
+@GALAXY_TRACE
+@pytest.mark.timeout(1800)
+def test_preview_step_cache_traced(mesh_device):
+    """A traced preview with a step cache (row-split): each layer range runs untraced once, then captured; the
+    computed, cached and again computed steps match the untraced plain forward to bf16 rounding."""
+    gen = torch.Generator().manual_seed(11)
+    model = _model(mesh_device, gen)
+    n_texts, t = (PREVIEW_TEXT, 429), 900.0
+    seqs = model.cfg_sequences((16, 32, 64), PREVIEW_AUDIO, n_texts, equal_layouts=True)
+    pair = tm.PreviewSequencePair(*seqs)
+    texts = [torch.randn(n, 5120, generator=gen) for n in n_texts]
+    text_rows = model.prepare_run_text(pair, texts)
+    video = torch.randn(seqs[0].n_video, 48, generator=gen)
+    moved = video + 0.5 * torch.randn(video.shape, generator=gen)
+    audio = torch.randn(PREVIEW_AUDIO, 64, generator=gen)
+    plain = {k: model.forward_cfg(pair, text_rows, v, audio, t) for k, v in (("same", video), ("moved", moved))}
+
+    db = DBCacheConfig(Fn_compute_blocks=1, residual_diff_threshold=0.05, max_warmup_steps=2,
+                       max_continuous_cached_steps=-1)  # fmt: skip
+    cache = PreviewStepCache(PreviewCacheConfig(db), num_layers=2)
+    model.trace = True
+    cache.begin(model, pair)
+    try:
+        # untraced, captured, replayed (cached), replayed (computed)
+        inputs = [("same", video), ("same", video), ("same", video), ("moved", moved), ("same", video)]
+        for i, (key, v) in enumerate(inputs):
+            out = model.forward_cfg(pair, text_rows, v, audio, t, step_cache=cache)
+            for (pv, pa), (cv, ca) in zip(plain[key], out):
+                check(f"step {i} video", cv, pv, pcc=0.9999, rmse=0.01)
+                check(f"step {i} audio", ca, pa, pcc=0.9999, rmse=0.01)
+        assert cache.cached == [False, False, True, False, False], cache.cached
+    finally:
+        model.trace = False
         cache.release()
         model.release_run_buffers()
 
