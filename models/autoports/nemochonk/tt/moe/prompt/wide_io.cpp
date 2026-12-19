@@ -69,6 +69,13 @@ void kernel_main() {
         scale[j] = j % 128 < 8 ? 0x3f803f80 : 0;
     }
     cb_push_back(6, 1);
+#if NEMO_RESIDUAL_STREAM == 1
+    // The NCRISC fills both CB3 passes in order. Only the final
+    // combination ever uses CB14, which remains on the writer.
+    static_assert(rows == 4096 && helpers == 16 && NEMO_SIDE_SHORTCUT && NEMO_MIX_PIPELINE);
+    static_assert(NEMO_COMBINE_PIPELINE && NEMO_EXPANDED_L1 && NEMO_EXPAND_ROWS == 64);
+    auto read_res = [](uint32_t, uint32_t) {};
+#else
     auto read_res = [&](uint32_t base, uint32_t row) {
         const auto src = TensorAccessor(a, base, residual_bytes);
         cb_reserve_back(3, 9);
@@ -78,6 +85,7 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(3, 9);
     };
+#endif
 #ifdef NEMO_SIDE_SHORTCUT
     constexpr uint32_t first_pass = 1;
 #else
@@ -402,6 +410,16 @@ void kernel_main() {
 #else
     constexpr uint32_t release = panel;
 #endif
+#if NEMO_RESIDUAL_STREAM == 2
+    // Prime two residuals before the first expansion arrives. After
+    // each output row, issue its successor two positions ahead while
+    // the current update and residual are draining on the write port.
+    static_assert(rows == 4096 && helpers == 16 && NEMO_SIDE_SHORTCUT && NEMO_MIX_PIPELINE);
+    static_assert(NEMO_COMBINE_PIPELINE && NEMO_EXPANDED_L1 && NEMO_EXPAND_ROWS == 64);
+    auto residual = TensorAccessor(a, get_arg_val<uint32_t>(2), residual_bytes);
+    read_res(get_arg_val<uint32_t>(2), first);
+    read_res(get_arg_val<uint32_t>(2), first + helpers);
+#endif
     auto combine = [&](uint32_t base) {
         const uint32_t end = base + release < rows ? base + release : rows;
 #ifdef NEMO_SPLIT_EXPAND
@@ -433,7 +451,9 @@ void kernel_main() {
 #else
             noc_async_read(routed.get_noc_addr(row), get_write_ptr(14), 6144);
 #endif
+#if NEMO_RESIDUAL_STREAM != 2
             read_res(get_arg_val<uint32_t>(2), row);
+#endif
             cb_push_back(14, 3);
         };
         for (uint32_t row = base + first; row < end; row += helpers) {
@@ -453,10 +473,29 @@ void kernel_main() {
             constexpr uint32_t offset = 0;
 #endif
             cb_wait_front(12, 9);
+#if NEMO_RESIDUAL_STREAM == 2
+            // The TRISCs release this row's CB3 after publishing CB12.
+            // The following row already has its operand, even across
+            // a 64-row release boundary or 128-row receive boundary.
+            const uint32_t next = row + 2 * helpers;
+            if (next < rows) {
+                cb_reserve_back(3, 9);
+                for (uint32_t j = 0; j < 3; ++j) {
+                    noc_async_read(
+                        residual.get_noc_addr(next * 3 + j), get_write_ptr(3) + j * residual_bytes, residual_bytes);
+                }
+            }
+#endif
             noc_async_write(get_write_ptr(13) + offset, update.get_noc_addr(row), 6144);
             for (uint32_t j = 0; j < 3; ++j) {
                 noc_async_write(get_read_ptr(12) + residual_bytes * j, out.get_noc_addr(row * 3 + j), residual_bytes);
             }
+#if NEMO_RESIDUAL_STREAM == 2
+            if (next < rows) {
+                noc_async_read_barrier();
+                cb_push_back(3, 9);
+            }
+#endif
             noc_async_write_barrier();
             cb_pop_front(12, 9);
         }

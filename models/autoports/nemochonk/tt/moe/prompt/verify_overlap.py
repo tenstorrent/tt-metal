@@ -162,6 +162,6 @@ if __name__ == "__main__":
         except (AssertionError, ValueError):
             continue
         raise AssertionError(change)
-    stale = sum(fabric(lead, slow) for lead in (8, 16) for slow in range(4))
+    stale = sum(fabric(lead, slow) for lead in (8, 16, 28) for slow in range(4))
     assert stale
     print(f"Checked {nodes} dependency nodes and {stale} early global arrivals")

@@ -249,6 +249,25 @@ def peer_schedules():
     }
 
 
+def residual_schedules():
+    fast = replica_schedules()["front_mix16"]
+    pair = dict(peer_schedules()["front_peer"], lane_tilers=(16, 2), early_odd=16)
+    pulse = dict(early_odd=28, packet_headers=2)
+    return {
+        "front_mix16": fast,
+        "res_read": dict(fast, residual_stream=1),
+        "res_ahead": dict(fast, residual_stream=2),
+        "res_read28": dict(fast, residual_stream=1, **pulse),
+        "res_ahead28": dict(fast, residual_stream=2, **pulse),
+        "res_pair": pair,
+        "res_pair_read": dict(pair, residual_stream=1),
+        "res_pair_ahead": dict(pair, residual_stream=2),
+        "res_pair_read28": dict(pair, residual_stream=1, **pulse),
+        "res_pair_ahead28": dict(pair, residual_stream=2, **pulse),
+        "front_mix16_repeat": fast.copy(),
+    }
+
+
 def tiler_schedules():
     base = peer_schedules()["front_peer"]
     pair = dict(base, lane_tilers=(16, 2))
@@ -341,5 +360,6 @@ def available():
         **column_schedules(),
         **stream_schedules(),
         **tiler_schedules(),
+        **residual_schedules(),
         **split_expansion_schedules(),
     }

@@ -97,6 +97,7 @@ class Prompt:
     peer_reads = ()
     stream_groups = ()
     lane_tilers = ()
+    residual_stream = 0
     peer_guard = False
     group_batch = ()
     push_w1 = ()
@@ -203,6 +204,7 @@ class Prompt:
             "peer_reads",
             "stream_groups",
             "lane_tilers",
+            "residual_stream",
             "peer_guard",
             "group_batch",
             "push_w1",
@@ -469,8 +471,14 @@ class Prompt:
         if self.overlap_scatter:
             assert self.overlap_scatter in (1, 2) and self.tilize_latent and self.lane_reuse
             assert self.lane_plan == 3 and self.expanded_l1 and not (Pipeline.defer_scatter or self.reader_store)
+        if self.residual_stream:
+            assert self.residual_stream in (1, 2) and rows == 4096 and self.h == 16
+            assert self.paired_shared == 2 and self.spares and self.expanded_l1 and self.norm_l1
+            assert self.stage_mix == 4 and self.window == 128 and self.pipeline_input
+            assert self.precise_read and self.precise_stat and self.overlap_sum
+            assert not (self.early_shared or self.assist_input or self.pair_tail or self.feed)
         if self.early_odd:
-            assert self.early_odd in (8, 16) and self.expanded_l1 and self.window == 128 and self.publish_rows == 4
+            assert self.early_odd in (8, 16, 28) and self.expanded_l1 and self.window == 128 and self.publish_rows == 4
             assert self.h == 16 and self.links == 2 and not (self.half_credit or self.pair_tail or self.subpanels)
         if self.split_expand:
             assert self.split_expand in (1, 2) and self.expanded_l1 and self.hidden_reader
@@ -1013,6 +1021,18 @@ class Prompt:
                 for k in ks:
                     k.defines = [*k.defines, ("NEMO_FOURTH_START", str(extra))]
             return ks, space
+        if self.residual_stream:
+            ks[0].defines = [*ks[0].defines, ("NEMO_RESIDUAL_STREAM", str(self.residual_stream))]
+            if self.residual_stream == 1:
+                # A single reader owns CB3 for both passes, including
+                # the two slots crossing from the mix to the combine.
+                rr = ttnn.RuntimeArgs()
+                for i, c in enumerate(workers):
+                    rr[c.x][c.y] = [i, self.res.buffer_address()]
+                reader = kernel("residual_read.cpp", grid, ttnn.ReaderConfigDescriptor(), ct, rr)
+                if self.fp32_residual:
+                    reader.defines = [*reader.defines, ("NEMO_FP32_IN", "1")]
+                ks.append(reader)
         if self.expanded_l1:
             # Only the separate sum workers use products and partials.
             # Their private CB18 and CB19 remain in place.

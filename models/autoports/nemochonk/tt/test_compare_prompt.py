@@ -174,6 +174,20 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(available()[key], case)
             self.assertFalse(case.get("front_replica") and case.get("pair_columns"))
 
+    def test_residual_streams(self):
+        from .read_channels import available, residual_schedules
+
+        cases = residual_schedules()
+        self.assertEqual(cases["front_mix16"], cases["front_mix16_repeat"])
+        for name, value in cases.items():
+            self.assertEqual(available()[name], value)
+            if name.startswith("res_pair"):
+                self.assertEqual(value["lane_tilers"], (16, 2))
+            if "read" in name or "ahead" in name:
+                self.assertEqual(value["residual_stream"], 1 if "read" in name else 2)
+            if "pulse" in name or "28" in name:
+                self.assertEqual((value["early_odd"], value["packet_headers"]), (28, 2))
+
     def test_lane_tilers(self):
         from .read_channels import available, tiler_schedules
 

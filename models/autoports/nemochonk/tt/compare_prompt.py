@@ -159,6 +159,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
             from .read_channels import column_schedules
 
             p.expert_schedules = column_schedules()
+        elif hidden == "residual":
+            from .read_channels import residual_schedules
+
+            p.expert_schedules = residual_schedules()
         elif hidden == "tiler":
             from .read_channels import tiler_schedules
 

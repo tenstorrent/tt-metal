@@ -75,7 +75,25 @@ class FixedRoutes:
 
 
 @torch.inference_mode()
-def replay(ckpt, root, layer, mode, out, *, fix_routes=False):
+def boundary_cast(x, mode, region, first):
+    """The first scored row is the last input of the initial prompt."""
+    if region == "all":
+        return rounded(x, mode)
+    if not 0 <= first < len(x) - 1:
+        raise ValueError("A split experiment requires prompt and continuation rows")
+    if region == "prompt":
+        rows = slice(None, first + 1)
+    elif region == "continuation":
+        rows = slice(first + 1, None)
+    else:
+        raise ValueError(region)
+    y = x.clone()
+    y[rows] = rounded(x[rows], mode)
+    return y
+
+
+@torch.inference_mode()
+def replay(ckpt, root, layer, mode, out, *, fix_routes=False, region="all"):
     def load(key):
         return torch.load(root / (key + ".pt"), mmap=True, weights_only=True, map_location="cpu")
 
@@ -93,7 +111,7 @@ def replay(ckpt, root, layer, mode, out, *, fix_routes=False):
         gold = load(f"layer_{i:02d}")
         expected = gold["output"]
         if i == layer:
-            x = rounded(expected, mode)
+            x = boundary_cast(expected, mode, region, first)
             routes = None
         else:
             frozen = fix_routes and "expert_ids" in gold
@@ -118,6 +136,8 @@ def replay(ckpt, root, layer, mode, out, *, fix_routes=False):
         if routes is not None:
             changed = (routes.sort(-1).values != gold["expert_ids"].sort(-1).values).any(dim=1)
             row["changed_sets"] = int(changed.sum())
+            row["prompt_switches"] = int(changed[: first + 1].sum())
+            row["continuation_switches"] = int(changed[first + 1 :].sum())
             if not fix_routes and mode != "control":
                 row["cutoff"] = switches(ckpt, i, gold, state)
         rows.append(row)
@@ -127,7 +147,18 @@ def replay(ckpt, root, layer, mode, out, *, fix_routes=False):
     result = score(ref, test, load("tokens")["score_mask"])
     print(json.dumps(result), flush=True)
     (out / "metrics.json").write_text(
-        json.dumps(dict(mode=mode, layer=layer, fix_routes=fix_routes, blocks=rows, scores=result), indent=2)
+        json.dumps(
+            dict(
+                mode=mode,
+                layer=layer,
+                fix_routes=fix_routes,
+                region=region,
+                prompt_rows=first + 1,
+                blocks=rows,
+                scores=result,
+            ),
+            indent=2,
+        )
     )
 
 
@@ -138,6 +169,15 @@ if __name__ == "__main__":
     parser.add_argument("--layer", type=int, default=0)
     parser.add_argument("--mode", choices=("control", "fp19", "bf16"), required=True)
     parser.add_argument("--fix-routes", action="store_true", help="Fix top-k membership and order from the FP32 trace")
+    parser.add_argument("--region", choices=("all", "prompt", "continuation"), default="all")
     args = parser.parse_args()
     torch.set_num_interop_threads(1)
-    replay(Checkpoint(snapshot_path()), args.goldens, args.layer, args.mode, args.out, fix_routes=args.fix_routes)
+    replay(
+        Checkpoint(snapshot_path()),
+        args.goldens,
+        args.layer,
+        args.mode,
+        args.out,
+        fix_routes=args.fix_routes,
+        region=args.region,
+    )

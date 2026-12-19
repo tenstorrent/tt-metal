@@ -78,7 +78,9 @@ void kernel_main() {
     // Its peers cannot announce the midpoint until all ranks registered.
     // On this schedule, sender semaphore 7 has no competing user.
     static_assert(workers == 16 && links == 2 && payload_pages == 4 && NEMO_MOE_WINDOW == 128 && batch == 4);
-    static_assert(NEMO_MOE_EARLY_ODD == 8 || NEMO_MOE_EARLY_ODD == 16);
+    // With lead 28 the first complete batch still follows the even
+    // pulse before we announce the midpoint. Both waits are unchanged.
+    static_assert(NEMO_MOE_EARLY_ODD == 8 || NEMO_MOE_EARLY_ODD == 16 || NEMO_MOE_EARLY_ODD == 28);
     const uint32_t alternate = get_semaphore(7);
 #endif
     for (uint32_t i = link; i < rows; i += links) {

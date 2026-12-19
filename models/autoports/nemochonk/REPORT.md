@@ -1,4 +1,4 @@
-Current item: Compare paired gate and latent reads across 28 expert layers | Started 2026-12-19T08:19:42Z | Next: Validate B16 attention return | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Split prompt and continuation rounding on tool histories | Started 2026-12-19T08:23:23Z | Next: Measure B16 early router startup with residual staging | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2017,3 +2017,19 @@ On T4096 the fused expert program has 107 active workers. Use the other three to
 1797667997 .0639 h. A/B 28 expert layers at T4096. Prefix32 and repeat 212.862/212.154 ms. Front mix with 16 rows of lead took 202.223 ms, saving 10.284 ±1.094 ms, 28/28 wins. With replicated columns 202.473 ms. Front mix at the original lead 203.720 ms, 202.574 with replication. No clear evidence for replication here. Check earlier launch, then measure T4096 on the selected projection and helper schedule.
 
 1797668227 .0288 h. L5/L27 T4096 matched 18 sets of intermediate snapshots. Paired column reads with early half plus gate notification and input mix finished at 7483/7218 µs against 7583/7239 for front-all-mix. Replicated input and shared overlap at 7598/7295. Full early overlap 7545/7249. Upper opportunity implied by 162/182 µs earlier completion of the gate inputs is 4.8 ms with no hiding. Endpoint extrapolation 1.69 ms more than front-all-mix. Trial all 28 layers including a no-replica control, lead16 and three peer reads. Estimate .03 h host and .07 h board.
+
+#### 08:21 UTC • B16 attention return
+
+1797668330, .0261 h. All 32 sets passed KV, index writes, output replicas, reference and schedule checks. Single L5 B16 mask 0→15 at C511 179.765→164.787 µs, C2048 188.958→173.524, C4096 213.987→198.603, C32768 311.647→296.346. At C32768 duplex alone saved 6.417 µs, double buffers 1.671, scattered return 3.427, sender state 2.107. Expect .12 ms for the eight attention layers combined when not hidden by adjacent programs. Test inactive rows, integrated full stack and final address on extended profile. Synthetic 16 × 245760 tokens of history need 3.75 GiB/cache tensor plus .9375 GiB for the index. Allow 48 GiB host including replicated uploads. Latest MemAvailable 81 GiB, check again at launch.
+
+T4096 column sweep code passed 357+8 host checks, .021 h through hooks.
+
+#### 08:22 UTC • T4096 expert residual transfers
+
+Use spare NCRISC on all 16 helpers for hidden reads into the same two slots, or prefetch on the primary mover. Signal TP midpoint after the first four-row group at lead 28, preserving all 64 waits and checking that no pulse may race inside the window. Baseline L5/L27 peer3 early/middle receive to combine 96.6/96.4 µs, expansion to combine 34.54/34.58. A four µs reduction alone saves <.2–2.1 ms. Joint TP and helper improvement 3/4 µs with 1.2 µs/group from tilers forecasts 10.1–10.7 ms vs front_peer before accounting for resource contention. No launch or buffer growth. Stage two .12 h vs estimate .25–.5, including descriptor comparison with 715 existing T4096 plans, 192 new helper cases, 60 data movement builds, 576 ASan/UBSan delayed transfers and 48 sender/link/rank/chunk tests. Board estimate .04 h for endpoint layers, .09 h for all 28 if exact.
+
+#### 08:23 UTC • Route sensitivity by input region
+
+A BF16 cast after block zero alone was sufficient for .07767 KL on the truncated history. Identify when precision matters by casting just the prompt or just the subsequent rows. Keep full sequence lengths, use all FP32 products and state thereafter, report changes to the rank-10 sets separately by region. One region's new expert counts can change the other region's BLAS reduction order, so count those effects too. Two regions × cut prompt 127 or normal 197, estimated .15 h CPU and .025 h scripting. All 27 synthetic region splits passed including first/last nonempty, whole-tensor and unchanged out-of-range bits. This experiment does not replace a TT measurement.
+
+Helper work .376 h in total, 358+8 host checks passed. During the first commit the import hook observed concurrent edits to REPORT.md and reference/perturb.py after reporting no test imports. Stage those changes together and run all hooks again against the stationary tree.

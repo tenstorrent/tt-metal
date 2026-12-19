@@ -392,6 +392,7 @@ def main():
             "peers",
             "stream",
             "tiler",
+            "residual",
             "columns",
         ),
         const="base",

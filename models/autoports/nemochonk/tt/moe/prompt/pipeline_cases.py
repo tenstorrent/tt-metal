@@ -75,6 +75,27 @@ def schedules():
         "norm24-pack": (local, 2, 128),
         "prefix32": (dict(handoff, norm_prefix=32), 2, 128),
         **{
+            f"res-{base}-{name}": (dict(settings, residual_stream=reader, **opts), 2, 128)
+            for base, settings in (
+                ("mix", replica),
+                ("pair", dict(replica, lane_tilers=(16, 2))),
+                ("single", dict(replica, lane_tilers=(16, 1))),
+                ("plain", dict(replica, peer_reads=())),
+                ("fast", dict(replica, peer_reads=(), early_odd=16)),
+                ("pair16", dict(replica, lane_tilers=(16, 2), early_odd=16)),
+            )
+            for name, reader, opts in (
+                ("base", 0, {}),
+                ("read", 1, {}),
+                ("ahead", 2, {}),
+                ("lead", 0, dict(early_odd=28)),
+                ("pulse", 0, dict(early_odd=28, packet_headers=2)),
+                ("read16", 1, dict(early_odd=16, packet_headers=2)),
+                ("read28", 1, dict(early_odd=28, packet_headers=2)),
+                ("ahead28", 2, dict(early_odd=28, packet_headers=2)),
+            )
+        },
+        **{
             f"tiler-{base}-{name}": (dict(settings, lane_tilers=tilers, **opts), 2, 128)
             for base, settings in (
                 ("mix", replica),
