@@ -1,4 +1,4 @@
-Current item: check the deployed server with all 22 TTI parameter cases | started 2026-12-19 06:36:23 UTC | next: measure cold HTTP speed and session invariance before the SWE and Terminal subsets | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: measure cold HTTP speed from 128 through 32768 tokens and all five decode buckets | started 2026-12-19 06:48:39 UTC | next: verify staggered generations and resumed sessions before the two short task sets | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -19,7 +19,7 @@ The deployed revision is **3d05333c791**. The default settings are in [configura
 |---|---|---|
 | Decode | B1/B16 at 32,768 cached tokens took 16.1072/94.0246 ms. Floors 5.9058/28.0749 ms, **36.67/29.86%**. At 4,096 the times were 14.1314/65.5314 ms. | [Integrated program timing](#combined-schedule-with-twelve-ordered-visits-at-8c6959f23ad) before promotion. The chosen per-visit schedules match the tested ones for every decode bucket. The largest B1 excess is 4.418 ms in attention and its projection. |
 | Prefill | At 128, 4,096 and 32,768 tokens, .1692/2.4133/20.9320 s and 1.16/2.78/2.94% useful FPU. | Experts consumed 9.518 s at 32K with a .336 s FPU floor and .604 s DRAM floor. The adapter measured 21.026 s cold at 32K. |
-| HTTP | The worker started after 200.41 s of engine initialization including 199.04 s of compilation. The scheduler admitted a 16-request decode batch. | The [API suite](#api-parameter-checks) runs first, followed by cold speed and concurrent controls. |
+| HTTP | **73.19 tokens/s** at 128/128, TTFT 211.82 ms, FUNCTIONAL. At B16 the total was 274.68 tokens/s. All 508 decode steps at these two points used the device sampler. | [22/22 API cases passed](#api-parameter-checks). The one-user 100 ms TTFT target remains open. |
 | FP32 | Short, 32K and 131K reasoning top-1 was 100/97.25/98.39% over 436 matched targets. Mean KL .000353/.002988/.002244 and p95 .000350/.010572/.009349. | [Adapter and bucket results](#adapter-accuracy-at-3d05333c791). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All six resumed sessions were exact. |
 | Evaluations | Short SWE and the Terminal subset are scheduled on this server. The earlier smoke result is separated below. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
 
@@ -59,7 +59,7 @@ The [generator](tt/generator.py) and [server adapter](tt/generator_vllm.py) own 
 
 ## API parameter checks
 
-The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout. These are all server jobs in the ledger through 03:37 UTC on 19 December. Every ready engine was submitted to all 22 cases. A failure before collection has no case score.
+The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout. These are all server jobs in the ledger through 06:48 UTC on 19 December. Every ready engine was submitted to all 22 cases. A failure before collection has no case score.
 
 | Revision | Outcome | Classification and evidence |
 |---|---|---|
@@ -72,36 +72,37 @@ The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout
 | 4b7a2a12817 | 22/22 | [Hybrid cache](DEVELOPMENT.md#http-checkpoint-4b7a2a1281), 440.48 s. |
 | 32a3c87bc37 | No cases, then 22/22 | Harness discovery failure. [Isolated HTTP recorder](DEVELOPMENT.md#http-diagnostic-at-32a3c87bc37) passed all parameters in 590.09 s. The separate trajectory check failed. |
 | 8a98e57bd17 | 22/22 | [HTTP recorder](DEVELOPMENT.md#http-teacher-run-at-8a98e57bd17), 580.34 s. All 139 teacher-forced replies replayed. |
+| 3d05333c791 | **22/22** | Calibrated TP4, 437.94 s. Host 6,048 of 8,676 parameter-test steps (69.71%), full-device 2,620, filtered 8. No failures. |
 
 <details><summary>Results by API parameter and revision</summary>
 
 P = passed, F = failed. Each column covers one completed 22-case suite. Earlier attempts that failed before case discovery are listed above. The stand-in uses random weights.
 
-| Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `n[2]` | P | P | P | P | P | P | P |
-| `n[3]` | P | P | P | P | P | P | P |
-| `max_tokens[5]` | P | P | P | P | P | P | P |
-| `max_tokens[10]` | P | P | P | P | P | P | P |
-| `stop[stop_seq0]` | P | F | P | P | P | P | P |
-| `stop[stop_seq1]` | P | P | P | P | P | P | P |
-| `seed_reproducibility` | P | P | P | P | P | P | P |
-| `coherence_verbatim_echo` | F | F | P | P | P | P | P |
-| `non_uniform_seeding` | P | F | P | P | P | P | P |
-| `logprobs` | P | P | P | P | P | P | P |
-| `determinism_parameters[temperature-0.0]` | P | P | P | P | P | P | P |
-| `determinism_parameters[top_k-1]` | P | P | F | P | P | P | P |
-| `determinism_parameters[top_p-0.01]` | P | P | F | P | P | P | P |
-| `penalties[presence_penalty-1.2-repeat_trap-messages0]` | P | P | F | P | P | P | P |
-| `penalties[presence_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P |
-| `penalties[presence_penalty-1.2-semantic_repetition-messages2]` | P | P | F | P | P | P | P |
-| `penalties[frequency_penalty-1.2-repeat_trap-messages0]` | P | F | F | P | P | P | P |
-| `penalties[frequency_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P |
-| `penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | P | F | F | P | P | P | P |
-| `penalties[repetition_penalty-1.5-repeat_trap-messages0]` | F | F | F | P | P | P | P |
-| `penalties[repetition_penalty-1.5-natural_repetition-messages1]` | F | F | F | P | P | P | P |
-| `penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | F | F | F | P | P | P | P |
-| Passed | 18 | 14 | 11 | 22 | 22 | 22 | 22 |
+| Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 | 3d05333 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `n[2]` | P | P | P | P | P | P | P | P |
+| `n[3]` | P | P | P | P | P | P | P | P |
+| `max_tokens[5]` | P | P | P | P | P | P | P | P |
+| `max_tokens[10]` | P | P | P | P | P | P | P | P |
+| `stop[stop_seq0]` | P | F | P | P | P | P | P | P |
+| `stop[stop_seq1]` | P | P | P | P | P | P | P | P |
+| `seed_reproducibility` | P | P | P | P | P | P | P | P |
+| `coherence_verbatim_echo` | F | F | P | P | P | P | P | P |
+| `non_uniform_seeding` | P | F | P | P | P | P | P | P |
+| `logprobs` | P | P | P | P | P | P | P | P |
+| `determinism_parameters[temperature-0.0]` | P | P | P | P | P | P | P | P |
+| `determinism_parameters[top_k-1]` | P | P | F | P | P | P | P | P |
+| `determinism_parameters[top_p-0.01]` | P | P | F | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-repeat_trap-messages0]` | P | P | F | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-semantic_repetition-messages2]` | P | P | F | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-repeat_trap-messages0]` | P | F | F | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | P | F | F | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-repeat_trap-messages0]` | F | F | F | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-natural_repetition-messages1]` | F | F | F | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | F | F | F | P | P | P | P | P |
+| Passed | 18 | 14 | 11 | 22 | 22 | 22 | 22 | 22 |
 
 </details>
 
@@ -109,23 +110,23 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 06:41:25 UTC
+## Run cost at 2026-12-19 06:48:39 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,266.1736 API-equivalent · 2,394,807,598 tokens
+$1,266.9706 API-equivalent · 2,396,474,083 tokens
 
-15.3151 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+15.4358 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2384123672 | 2366135301 | 0 | 4363753 | 2388487425 | 1264.9112 | 73.2924 |
+| gpt-6.3-astra | 2385788267 | 2367792584 | 0 | 4365643 | 2390153910 | 1265.7082 | 73.4130 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 2390407538 | 2372276594 | 0 | 4400060 | 2394807598 | 1266.1736 | 15.3151 |
+| Total (elapsed) | 2392072133 | 2373933877 | 0 | 4401950 | 2396474083 | 1266.9706 | 15.4358 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 990405199 | 982979098 | 0 | 1695253 | 992100452 | 520.4106 | 15.3151 |
+| main | 992069794 | 984636381 | 0 | 1697143 | 993766937 | 521.2076 | 15.4358 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 498184185 | 494340507 | 0 | 924606 | 499108791 | 265.4699 | 15.0520 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -133,7 +134,7 @@ $1,266.1736 API-equivalent · 2,394,807,598 tokens
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 15.0418 |
-| Total (elapsed) | 2390407538 | 2372276594 | 0 | 4400060 | 2394807598 | 1266.1736 | 15.3151 |
+| Total (elapsed) | 2392072133 | 2373933877 | 0 | 4401950 | 2396474083 | 1266.9706 | 15.4358 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -536,8 +537,8 @@ $1,266.1736 API-equivalent · 2,394,807,598 tokens
 | run FP32 and cache checks through the deployed adapter | 2701191 | 2685899 | 0 | 3575 | 2704766 | 1.3397 | 0.0349 |
 | audit FP32 logit margins and disagreement changes as the six adapter fixtures run | 2270460 | 2256967 | 0 | 5445 | 2275905 | 1.2285 | 0.1021 |
 | validate the 131072-token reasoning continuation and generator controls | 1547397 | 1539628 | 0 | 3152 | 1550549 | 0.8041 | 0.0678 |
-| check the deployed server with all 22 TTI parameter cases | 1346396 | 1339536 | 0 | 2458 | 1348854 | 0.6890 | 0.0831 |
-| Total (elapsed) | 2390407538 | 2372276594 | 0 | 4400060 | 2394807598 | 1266.1736 | 15.3151 |
+| check the deployed server with all 22 TTI parameter cases | 3010991 | 2996819 | 0 | 4348 | 3015339 | 1.4860 | 0.2037 |
+| Total (elapsed) | 2392072133 | 2373933877 | 0 | 4401950 | 2396474083 | 1266.9706 | 15.4358 |
 
 <!-- /measured-costs -->
 
@@ -2081,3 +2082,9 @@ The three margin columns are misses over total positions grouped by the gap betw
 | agent32k | all | 512 | 2 | 2/30 | 0/65 | 0/417 | — | — | — |
 | long131k | all | 436 | 7 | 7/34 | 0/54 | 0/348 | 11 | 3 | 4 |
 | long131k | first 128 | 128 | 6 | 6/18 | 0/16 | 0/94 | 5 | 3 | 3 |
+
+### HTTP validation at 3d05333c791
+
+TTI used the pinned unmodified suite with thinking disabled. Each of the 22 test identifiers occurred once. Server initialization took 200.41 s including 199.04 s of compilation. The scheduler reached 16 active rows and reported overlapped submissions. The API mix includes logprobs and penalties with host fallbacks. Both 128-input speed points stayed on device. The per-case matrix above includes this revision. Analysis estimate .012 h, actual .008 h.
+
+The first three cold 128-input trials had client TTFT 224.46, 206.03 and 204.97 ms, averaged without discarding the first. A 46.60 ms difference between the client and engine means is material at this length. It cannot account for the full 111.82 ms gap to the TTFT goal. The first 16-user batch took 1.3345 s to first token on average.
