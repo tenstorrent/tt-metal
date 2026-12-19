@@ -76,12 +76,14 @@ void py_module_types(nb::module_& mod) {
                 uint32_t,
                 std::optional<tt::tt_metal::SubDeviceId>,
                 std::optional<tt::tt_metal::SubDeviceId>,
+                bool,
                 bool>(),
             nb::arg("socket_storage_type"),
             nb::arg("fifo_size"),
             nb::arg("sender_sub_device") = nb::none(),
             nb::arg("receiver_sub_device") = nb::none(),
             nb::arg("per_core_allocation") = false,
+            nb::arg("per_core_per_device") = true,
             R"doc(
                 Initialize a SocketMemoryConfig with socket storage type, fifo size, sender sub device and receiver sub device.
 
@@ -94,11 +96,18 @@ void py_module_types(nb::module_& mod) {
                         receiver data (FIFO) buffer with the per-core (HYBRID) allocator so it only occupies L1 on
                         the receiver connection core instead of every worker core. Requires the device to be opened
                         with TT_METAL_ALLOCATOR_MODE_HYBRID=1. Defaults to False (no behavior change).
+                    per_core_per_device (bool, optional): Only used with per_core_allocation. When True (default),
+                        a per-core buffer takes L1 on its endpoint device alone. When False, it takes L1 on the
+                        endpoint core of every device of the mesh, so that core has the same free L1 on all devices.
             )doc")
         .def_rw(
             "per_core_allocation",
             &tt::tt_metal::distributed::SocketMemoryConfig::per_core_allocation,
             "Whether the receiver data buffer uses per-core (HYBRID) allocation")
+        .def_rw(
+            "per_core_per_device",
+            &tt::tt_metal::distributed::SocketMemoryConfig::per_core_per_device,
+            "Whether a per-core buffer takes L1 on its endpoint device alone (True) or on every device (False)")
         .def_rw(
             "socket_storage_type",
             &tt::tt_metal::distributed::SocketMemoryConfig::socket_storage_type,

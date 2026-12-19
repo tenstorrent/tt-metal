@@ -40,12 +40,14 @@ void py_module_types(nb::module_& mod) {
                 const tt::tt_metal::distributed::MeshCoreCoord&,
                 tt::tt_metal::BufferType,
                 uint32_t,
-                tt::tt_metal::distributed::H2DMode>(),
+                tt::tt_metal::distributed::H2DMode,
+                bool>(),
             nb::arg("mesh_device"),
             nb::arg("recv_core"),
             nb::arg("buffer_type"),
             nb::arg("fifo_size"),
             nb::arg("h2d_mode"),
+            nb::arg("per_core_per_device") = true,
             R"doc(
                 Construct an H2DSocket for streaming data from host to a device core.
 
@@ -55,6 +57,9 @@ void py_module_types(nb::module_& mod) {
                     buffer_type (BufferType): Memory type for the device-side FIFO buffer (L1 or DRAM).
                     fifo_size (int): Size of the circular FIFO buffer in bytes. Must be PCIe-aligned.
                     h2d_mode (H2DMode): Transfer mode: HOST_PUSH or DEVICE_PULL.
+                    per_core_per_device (bool, optional): Only used when the FIFO is per-core (L1 with
+                        TT_METAL_ALLOCATOR_MODE_HYBRID=1). When True (default), the FIFO takes L1 on the receiver
+                        device alone. When False, it takes L1 on the receiver core of every device of the mesh.
             )doc")
         .def(
             nb::init<

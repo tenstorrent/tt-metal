@@ -258,6 +258,10 @@ void validate_remote_desc(
         local_desc.config.socket_mem_config.per_core_allocation ==
             remote_desc.config.socket_mem_config.per_core_allocation,
         "Mismatch in socket per-core allocation flag during handshake.");
+    TT_FATAL(
+        local_desc.config.socket_mem_config.per_core_per_device ==
+            remote_desc.config.socket_mem_config.per_core_per_device,
+        "Mismatch in socket per_core_per_device flag during handshake.");
     if (validate_buffer_addresses) {
         TT_FATAL(
             local_desc.config_buffer_address == remote_desc.config_buffer_address,
@@ -427,11 +431,12 @@ std::shared_ptr<MeshBuffer> create_socket_config_buffer(
         .size = total_config_buffer_size,
     };
 
-    if (per_core) {
+    if (per_core && socket_mem_config.per_core_per_device) {
         // Per-core requires a single (device, core) for the endpoint, so only that device needs the buffer.
         const MeshCoreCoord endpoint = *socket_endpoint_cores(config, socket_endpoint).begin();
         return create_per_core_socket_buffer(mesh_buffer_specs, buffer_specs, *device, endpoint.device_coord);
     }
+    // Lockstep, or per-core with per_core_per_device off: the endpoint core takes the buffer on every local device.
     return MeshBuffer::create(mesh_buffer_specs, buffer_specs, device.get());
 }
 
@@ -497,12 +502,13 @@ std::shared_ptr<MeshBuffer> create_socket_data_buffer(
         .size = total_data_buffer_size,
     };
 
-    if (per_core) {
+    if (per_core && socket_mem_config.per_core_per_device) {
         // The single receiver (device, core) checked above is the only place the FIFO is needed.
         const auto& receiver_device = config.socket_connection_config.front().receiver_core.device_coord;
         return create_per_core_socket_buffer(
             socket_data_mesh_buffer_specs, socket_data_buffer_specs, *receiver, receiver_device);
     }
+    // Lockstep, or per-core with per_core_per_device off: the receiver core takes the FIFO on every local device.
     return MeshBuffer::create(socket_data_mesh_buffer_specs, socket_data_buffer_specs, receiver.get());
 }
 
