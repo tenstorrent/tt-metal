@@ -220,7 +220,10 @@ constexpr uint32_t MC_SRC[] = {XAG_SRCR};
 constexpr uint32_t MC_CNT[] = {XAG_CNT};
 constexpr bool MC_FARHALF = XAG_FARHALF != 0;
 static_assert(NSS <= 1, "a multicast worker sends its own slice only");
-static_assert(TPP == 2, "GCL3: the multicast gather keeps 2-tile packets (fused increments)");
+// GCL7 (DESIGN.md 2.83): 2- or 4-tile packets. A 2-tile packet's increment rides its fused header; a 4-tile packet's,
+// when due, is its own multicast atomic-increment packet behind it on the same channel, with the data packet's range
+// (xag_wr.cpp): every router on the path processes the channel in order and flushes its writes before the increment
+static_assert(TPP == 2 || TPP == 4, "the multicast gather: 2- or 4-tile packets");
 // packets of source k (0-based, by distance) per sub-block i on this link, and cumulative through sub-block i
 constexpr uint32_t mc_cnt(uint32_t i, uint32_t k) { return (MC_FARHALF && k + 1 == NSR) ? s_nh(i) : s_na(i); }
 constexpr uint32_t mc_cum(uint32_t i, uint32_t k) { return (i == 0 ? 0 : mc_cum(i - 1, k)) + mc_cnt(i, k); }
@@ -302,6 +305,19 @@ struct Cur {
         return (ILV && (b == 1 || b == 2)) ? r4 + Ktl + 2 * kbw + (b - 1) * W + c : r4 + b * Ktl + kbw + c;
     }
 };
+
+#ifdef XAG_MC
+// GCL7 (DESIGN.md 2.83): a multicast packet's G page, the same on every die in range: the natural G (XAG_NAT, a weight
+// read in place in its natural K order) holds slice s at columns [s Ktl, (s + 1) Ktl); the absolute G (a prepared
+// weight) interleaves the slices' K blocks
+FORCE_INLINE uint32_t mc_page(const Cur& c) {
+#ifdef XAG_NAT
+    return c.gn(MC_RANK);
+#else
+    return c.ga(MC_RANK);
+#endif
+}
+#endif
 
 // segment k of sub-block i in this worker's sequence (k = 0: A, own slice; k >= 1: forward)
 struct Seg {

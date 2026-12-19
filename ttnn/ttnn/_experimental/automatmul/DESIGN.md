@@ -10949,6 +10949,33 @@ axes x ring / line) clean. Galaxy 290786 (a09u02, 75 W): 65 points, geomean 0.76
   fused, ring, both axes) was clean; a pure tt-metal arm hung on a08u20 too, which also has /scratch I/O errors. The
   program's offline audit is clean and identical to one that ran clean in 290786 / 289179.
 
+
+**INT's merge check of 803d378f256 (2026-12-18).** The collective audit against 136a073784a showed 15 Galaxy split -> fused
+moves (fused-at-own-clock price + the counted reader; QB2 0 moves). Each mapped to a measured fused / split pair (us,
+a09u14): from 292068, l70_ff2 bf8 512 / 1024 / 2048 70.96 / 121.13 / 230.7 vs split 70.16 / 127.1 / 250.46 (tt 80.8 /
+134.7 / 256.9); q_gdn_out bf8 2048 / 4096 262.07 / 541.98 vs 334.7 / 668.2 (tt 297.8 / 555.3); l70_ff2 bf16 512 84.53
+vs 84.02 (tt 90.3; this one moves only with the fabric off). **l70_ff2 bf8 S 512: fused 1 % over split (70.96 vs
+70.16), inside the noise, 0.878 of tt: accepted.** The three without a pair, ABBA 295155 (f s t t s f, fabric on, tree
+803d378f256):
+
+| case | fused | split | tt best | fused / tt |
+|---|---|---|---|---|
+| q_attn_qkv bf16 S 512 (ring 8) | 144.2, 146.6 | 166.9, 166.9 | tt_fused 176.9, 176.8 | 0.822 |
+| ring 4, S 512, K 3584, N 512, x bf8 | 57.7, 57.7 | 58.3, 58.3 | tt_fused 61.7, 61.8 | 0.934 |
+| line 8 (FABRIC_1D), S 1024, K 5120, N 1024, x bf8 | 213.4, 213.0 | 266.3, 266.7 | tt_fused 193.1, 193.3 | 1.104 |
+
+Landed (items 42 / 43, head c6975aa95ee); 295140 (the post-hoc bf8 confirmation) cancelled: 292068 and 295155 measured
+the programs the price picks.
+- **GCL3-L8 (open, release blocker): the Galaxy line of 8 under FABRIC_1D.** tt-metal accepts Topology.Linear, so a line
+  is on the bar. At the line-8 point above automatmul's fused AG is 1.104 of tt's fused AG (its split 1.38). Model view:
+  on a line the store-and-forward gather's longest worker (die n - 2's forward worker) sends n - 1 = 7 segments against
+  3.5 on a ring; the offline prices of the Qwen / Llama shapes on a line of 8 / 4 are 1.3-1.9x their ring prices
+  (q_gdn_out bf16 4096 1500 vs 783 us). tt's fused AG on a line is not measured beyond this point. Next: per-worker
+  zone stamps (XG_SEND0 / XG_SENT / XG_TAIL) line vs ring, a Linear-topology bench of every AG shape vs tt, and the
+  multicast gather (GCL-1) for natural-weight lines (the routers forward; each worker sends its own slice once).
+  **Addressed by §2.83 (GCL7):** the multicast gather for natural-weight lines, priced with the measured link law;
+  295539: g3l8 / q_gdn_out bf8 S 512-4096 0.83-0.98 of tt (store-and-forward 1.04-1.15).
+
 ### 2.48 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
 
 Branch `tcheda/automatmul-fit`. Scope: every numeric constant the planner's price reads (`device/model/*`,
@@ -11336,6 +11363,142 @@ ibw 10's clock fixed point across the step. PLN2's closed-form door pricing (in 
 merge neither move happens (t5120 d3 keeps ibw 8: 65.32 against ibw 10 65.49).
 io (test_automatmul_io transpose_b + weight_tiles): 19 passed on QB2 and on the Galaxy. No kernel changed (no race or krn
 audit needed).
+
+**FIT-3b (FIT3, 2026-12-18; debug hook 1D_OVH=1 for the A / B): the 1D period from its parts, OVH out of the 1D price;
+the replay boundary moved to the scorer (coordinator's decision, 2026-12-18).**
+Planner: T = max(the traced launch floor FLOOR_A + FLOOR_B x cores, span + T_LAUNCH_1D_CYC / f) (cost1d.cpp period1d,
+cost2d::launch_floor), in the model-like context FLR / TRC price: a model's trace replays a program many times, so the
+replay boundary is the timing protocol's, not the op's.
+- T_LAUNCH_1D_CYC = 1107 (0.82 us at 1.35 GHz), class H (stamped): the in-replay launch gap of a 1D program (last
+  core's end -> the next call's kernels start) in each core's own clock, BSM's N14 stamps on live 1D programs
+  (qb2-120-p11t03 d0, 2026-11-26; fp_model/bsm/design_218.md line 54, own1d.py): L1 output 0.78-0.86 us; 1107 is the
+  range's midpoint. **Stamped on a pre-fence tree** (acked output writes; its DRAM-output 1.17-1.20 us included the
+  closing write barrier, now FIT3's fence inside the span). Open (FIT-3c): re-stamp the 1D launch gap on current
+  kernels in own clocks (BSM's call-slot stamps, a 1D L1-output and a DRAM-output program) in the next device job of
+  whoever touches 1D. Check, not source: sub84 (290056) in-replay period P 16.627 us less FIT3's span 15.834 = 0.79.
+- Per-tile clock offsets are not a part (they distorted only the raw-stamp reading of the gap, FIT-3 above); no
+  per-core term (the gap is flat over 20-110 cores, BSM).
+Scorer (the comparison and accuracy tooling, where the protocol is known): the measured sustained time of the 10-call
+protocol = P + E / 10, E the replay boundary (TRC: DISP_RST_CYC reset wait + the first program's dispatch with
+binaries, dispatch::Terms::replay10 = E / TRACE_CALLS, reported, never priced). The accuracy compares the price with
+sust - replay10 of the same plan at the same clock, for every mode (BANDS now reports replay10 too:
+cost_bands Detail.replay10, planner terms; reporting only). Measured E agrees with TRC's dispatch with binaries: sub84
+5.26-5.30 us (disp_bin 5.70), QB2 t5120_m128 prep 7.6-9.4 (8.43), Galaxy tra_m32 prep 8.2-8.4 (7.18). Tools
+(FIT3's copies): scratchpad/fit3/h pharn.cpp (REPLAY10 line), acc0/reprice.py / an.py (r10 fields), acc0/stats.py
+(SCORER=1).
+Clock: the TDP contour's points (clock.hpp: tt-metal matmuls timed in traced loops) count busy cycles over the measured
+period, which holds the replay boundary's share; the model-like price does not. The 1D clock solve's activity therefore
+adds the plan's replay10 back (estimate: act / fixed_clock over T + replay10), so the solve reads the contour on its own
+time base. Without it the shorter period read a higher activity and a lower clock: QB2 t5120_m128 prep solved ibw 8 at
+~1.22 GHz and ibw 10 at ~1.24 (measured 1.317 / 1.33) and moved ibw 8 -> ibw 10 although ibw 8 is cheaper at every
+pinned clock 1.25-1.35 (by 0.38-0.41 us) and measured 1.9 % faster (290056, d3); with it ibw 8 prices 63.31 against
+63.45 us.
+Offline gates in model mode (the op plans on hw::model_columns on every die; FIT3's harness ran in die mode until
+2026-12-18 (PLN3's finding, §2.58), so the q27_inproj_p128 / tra_m32 / d1-d3 "moves" listed earlier were die-mode:
+on the device both arms planned the same configs), head 5b552453350 + BANDS' replay10 reporting vs this branch:
+- 830 runs: **0 picks move**; 85 prices move (all 1D, -7.3 % .. 0: the replay share and the OVH residual out);
+  1D_OVH=1 reproduces the head; determinism: two runs identical (332 + 498); krn audit fabric off / on (5ca3698ac9f's
+  picks): 857 programs OK, 0 exposed.
+- 551 set, stamped / solved: raw head -0.011 / 0.066, +0.003 / 0.056; branch -0.015 / 0.067, -0.001 / 0.056. Scorer
+  (price vs sust - replay10): head +0.004 / 0.068, +0.018 / 0.060; branch +0.001 / 0.066, +0.015 / 0.058. BANDS' bias
+  vanishes under the scorer as predicted (-0.024 -> -0.005, both platforms); 2D rises (+0.010): its OVH lump still
+  holds a replay share (open: the same split for 2D, with 2D's launch gap stamped); 1D-strip QB2 +0.003 / 0.053.
+Device: 291412 / 291931 (0d811cd6bca / 9b262058407, die 0): q27_inproj_p128 in place 48.83 / 48.83 us (tt-metal
+64.3), tra_m32 prep 13.67 / 13.67 (tt-metal 15.5), t5120_m128 prep d2 63.58 / 63.62 (tt-metal 80.4), new / old.
+292981 (QB2 qb2-120-p03t06, tree 6ee73069099, forced pcn 2 amm, ABBA; us, ibw 8 / ibw 10): t5120_m128 prep d1 63.448 /
+63.466 vs 64.869 / 64.871, d2 63.568 / 63.539 vs 65.123 / 65.102, d3 63.504 / 63.457 vs 64.864 / 64.852: ibw 8 2.2 %
+faster on every die (device clocks 1.276-1.312 vs 1.303-1.333 GHz: ibw 8 runs at the lower clock, as the solve says, and
+is still faster), the pick (ibw 8) is the faster; tt-metal 80.19. io 19 passed. On the final merge 2f205a58e2b (with
+136a073784a): 0 pick moves (332 / 498, model mode), determinism identical, 551 as above (raw -0.015 / 0.067, -0.001 /
+0.056; scorer +0.001 / 0.066, +0.015 / 0.058 against the head's +0.004 / 0.067, +0.018 / 0.060).
+FIT-3c attempt (292981): the device profiler cannot re-stamp the launch gap. Its build compiles our kernels' own zones
+(C_MM / C_PACK / C_WAIT* per block on the TRISCs, I0_* on the in0 sender, O1_* / F_* on the writer), which lengthen
+the own span by more than the gap: t5120 prep ibw 8 d1's profiled own span exceeds the timed in-replay period by 1.8-4.4 k
+cycles; sub84 in place d0 leaves 0.09-0.39 k. The re-stamp needs BSM's call-slot stamps (a store of the wall clock at
+kernel start / end per call into a CB, copied out every 16th call; no profiler) on a current 1D L1-output and DRAM-output
+program: still open (FIT-3c).
+
+**FIT6 (2026-12-19; debug hook 1D_DEDPUB=0 for the A / B): the dedicated in0 sender's pages queue behind the strip
+reads at the NoC0 doors.** Under the fabric bit, Galaxy 293527 (bh-glx-110-a09u02, tree abee598f987) measured FIT-3b's
+pick, the 1D program with the dedicated in0 sender (pcn 2 ibw 32 1x2 near, 56 cores + the sender), at 43.14-45.06 us.
+The head's BANDS P2 measured 40.75-42.63 on the same dies. Priced at each arm's own device clock, BANDS came out 1.4-1.7 %
+light and the 1D program 8.2-8.8 % light (39.39 at 1.165 GHz against 43.14). The miss was in the existing
+dedicated-sender price (FAB, §2.41 item 4), not in FIT-3b's terms.
+- Zones, Galaxy 295798 (bh-glx-110-a09u20 die 0; tree 376a7da1b49; in0d_rd / in0d_mc's own zones + D0_ISS, PLN3's strip
+  and compute zones; each core's own clock, the last of 6 profiled calls; scratchpad/fit6/an/zan.py):
+  - The sender's block 0: issued 0.2-6.4 k cycles (48 cycles a page; later blocks 4.0 k, 31 a page). It landed at
+    11.6 k, 5.2 k after its last request. The strips' block 0 landed at 6.9 k (median) and 9.0 k (max).
+  - Blocks 1-3 landed 10.1-11.1 k cycles after their issue started.
+  - The multicasts started at 11.7, 17.8, 23.9, 30.4 and 36.9 k: after block 0 the multicast chain binds (5.0-5.4 k a
+    multicast plus about 1 k of receiver credits).
+  - The price had put block 0's landing at L0 + rd0 (about 5 k) and its multicast's end at 11.0 k; the measured end is
+    16.8 k.
+- **Mechanism:** the sender reads its pages through the MRISC (NoC0) doors, the doors the 56 slices' strips use, and a
+  door serves requests in arrival order. The strip readers keep a block of requests at their doors (each re-issues as
+  soon as its block lands), so each sender block lands one strip block after its own read. The block's latency from
+  its issue start is lat = max(iss0, rd0) + max(L0, rd1ch), where rd1ch is the busiest door's strip block at the
+  channel, already priced; the queue covers the latency.
+  - Block 0's multicast starts at lat.
+  - RISCV_0 keeps two blocks in flight: cl >= lat / 2.
+  - A block's read waits for the multicast of block g - IN0_NSLOT: (lat + poll + multicast) / IN0_NSLOT.
+  - There is no wait for an L1 weight, which sends no strip request to a DRAM door.
+  - The in-place interleaved (il) weight's readers keep their NoC0 door requests the same way. There the queue ahead is
+    one il block at the doors, Rb / nb: ILCF2's read bound, which already counts the sender's pages at the NoC0 doors,
+    per K block.
+    - FAB's 288962 il_q27_inproj_m128 in place with the sender measured 74.73 us against a solved price of 69.67
+      (-7 %); it now prices 71.73 (-4 %).
+    - At the run's recorded clock (0.969 GHz) the il model is light even without the bit (the off arm prices 67.3
+      against 72.6 measured): an il-path residual outside the sender (open, §4).
+  - No new constant and no fitted term.
+  - At 1.182 GHz the multicast 0 end prices 16.57 k against the measured 16.8 k, and the chain from compute block 0 to
+    compute block 4 prices 25.2 k against 25.4 k.
+  - Priced at the device clocks, the 1D arms of 293527 and 295798 (10 runs, 4 dies) are +2.1 .. +2.4 % against the
+    sustained time (was -8.2 .. -8.9 %). The rest is outside the sender's chain: the period's launch / tail parts,
+    FIT-3c.
+- **Refuted first reading (kept for the record):** in0d_rd publishes block g - 1 only after it has issued block g, so
+  the publication lags by one issue. A first FIT6 price (376a7da1b49) priced that lag (block 0 at two issues, a loop
+  of IN0_NSLOT - 1 blocks). It matched the totals (-0.1 .. -0.7 %), but for the wrong reason. 295798's experiment P1
+  (in0d_rd patched in the job to publish block g - 1 before issuing block g) did not speed up: 42.61 / 42.69 against
+  42.53 / 42.58 on die 0, 45.13 against 42.12 / 42.18 on die 10. The zones show why: block 0 lands at 11.6 k, after the
+  two issues (10.5 k), so the publication never bound. Publishing earlier is no kernel fix.
+- Device, 295798 ABBA (us, a / b; BANDS = the pick of this change and of the head; 1D = forced ded with 1D_DEDPUB=0):
+  die 0 BANDS 40.09 / 40.20 vs 1D 42.53 / 42.58, die 10 BANDS 39.62 / 39.72 vs 1D 42.12 / 42.18. BANDS is 5.7-6.0 %
+  faster, as 293527 measured on its three dies (5.6-5.8 %). PCC 0.993304 every arm.
+Offline gates, final (model mode, head 47dc62b97b8 vs this branch merged with it, i.e. FIT-3b + FIT6; harness
+scratchpad/fit6/h, gates6.sh):
+- Fabric off: 0 / 332 and 0 / 498 picks move. 34 + 51 1D prices change, -0.1 .. -7.3 %: FIT-3b's parts in place of OVH,
+  as recorded above.
+- fabric=1: 1 pick moves, Galaxy il_q27_inproj_m128 prep, the dedicated sender pcn 2 ibw 16, in1 slots 2 -> 3 (head
+  72.41, now 74.76 against 75.01 for slots 2). Galaxy q27_qkvg_p128 prep stays on the head's BANDS P2.
+- Device check of the move, Galaxy 295965 (bh-glx-110-a09u14, tree 376a7da1b49, pinned configs, AMM_DEBUG=FABRIC_BIT=1;
+  template v2, end reset served, host reset on exit rc 0). ABBA, us, a / b:
+  - die 0: slots 3 72.86 / 73.71 vs slots 2 74.38 / 74.77.
+  - die 10: 75.96 / 76.15 vs 76.97 / 77.01.
+  - The new pick is 1.2-2.0 % faster. tt-metal's best (1d_in0 g12x8 ibw8 pcn2) measured 86.41-86.68 (new / tt 0.84).
+    PCC 0.999963 every arm.
+  - Priced at the runs' own clocks (0.93-0.98 GHz): slots 3 -5.4 .. -5.8 % and slots 2 -7.1 .. -7.3 %. The head priced
+    them at -4.9 .. -5.2 % and -13.4 .. -13.5 %: its slots-2 price was 8 % too light, which is why it picked slots 2.
+  - The common -5 .. -7 % of this compute-heavy il cell (bf8 HiFi2) is outside the sender (open, with FAB's il
+    residual).
+- Determinism: 3 fresh-thread reps of all 830 runs, fabric off and fabric=1, bit-identical to the main-thread run.
+  Planning max 71 ms.
+- 551: raw stamped -0.015 / 0.067, solved -0.001 / 0.056 (head -0.011 / 0.066, +0.002 / 0.056). Scorer +0.001 /
+  0.066, +0.015 / 0.058 (head -0.003 / 0.068, +0.011 / 0.060).
+- krn audit: 857 programs OK, 0 exposed, fabric off and fabric=1.
+Earlier offline gates (head 4407d8f6235 + fit3 merged = 00ee84f0021 vs FIT6 before the il term; harness
+scratchpad/fit6/h):
+- Fabric off: 332 / 498 prices and picks identical (the dedicated sender is offered only under the bit). 551 identical
+  (raw stamped -0.015 / 0.067, solved -0.001 / 0.056; scorer +0.001 / 0.066, +0.015 / 0.058).
+- fabric=1: 3 + 3 prices change (all dedicated-sender programs on DRAM strips); 2 picks move:
+  - Galaxy q27_qkvg_p128 prep **1D ded 41.46 -> BANDS 41.98**: FIT-3b's fabric-on move is undone (the head's pick,
+    measured faster above).
+  - Galaxy il_q27_inproj_m128 prep, ded pcn 2 ibw 16: **in1 slots 2 -> 3** (75.01 vs 74.76; device ABBA in FIT6's
+    next job).
+  - QB2 il_q27_inproj_m128 prep (d0-d3) 58.34 -> 60.38, pick unchanged.
+- Determinism: 830 runs x 3 reps on fresh threads with fabric=1, bit-identical to the main-thread run; planning max
+  73 ms. Harness note: the fabric bit is thread-local (lock_detail::t_fabric), and pharn's thr=1 reps ran without it
+  until FIT6 set it on the body's thread. Earlier "fresh threads, fabric on" determinism runs were fabric-off runs.
+- krn audit (INT's krn_audit_hall): 857 programs OK, 0 exposed, fabric off and fabric=1. No kernel changed.
 
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
@@ -14600,6 +14763,162 @@ passed, fabric bit (test_fab_nat12) 217 passed; PAR 324, worst -1.2e-5; race 5 x
 exp_m256 0.894 / 0.843, erf_m512 1.000 / 0.869, leaky_m256 0.899 / 0.847, abs_m2048 0.860 / 0.684, mish_m128 1.060 / 0.865
 (fused 1D 71.3 us priced below BANDS + unary_chain 67.2: §4 NAT17-1).
 
+### 2.83 The multicast gather for natural-weight lines, priced against store-and-forward (GCL7, 2026-12-18)
+
+Branch `tcheda/automatmul-gcl7` (from GCL3's docs head 50e985f4fca = c6975aa95ee's code). Release blocker GCL3-L8
+(§2.55): on a Galaxy line (FABRIC_1D: 8 dies on axis 0, 4 on axis 1) automatmul's fused all-gather + matmul ran over
+tt-metal's (g3l8: x bf8 S 1024, K 5120, N 1024 per die: fused 213 vs tt 193 us, 295155). [D] = from source, [K] =
+counted, [M] = measured, [H] = a hardware constant measured in isolation (§2.48).
+
+**Mechanism [D].** The store-and-forward gather's die r forward worker sends r + 1 segments (its own slice, then each
+upstream slice it received), so on a line of n the longest worker sends n - 1 = 7 segments, each packet read from DRAM
+and shipped by the worker's loops (~0.2-0.3 us per packet at 1.35 GHz, §2.55), against n / 2 = 4 (3.5 packets'
+worth) on a ring. tt-metal's line all-gather multicasts: each worker sends its own slice once with a multicast range
+and the routers write it on every die in range and forward it. Every link carries the same slices either way (the
+link r -> r + 1 carries slices 0..r); only the per-packet cost of the forwarding moves from the worker's loops to the
+router.
+
+**Fix: the multicast gather (XAG_MC) for a weight in its natural K order (XAG_NAT).** GCL's multicast gather wrote an
+absolute-order G (Cur::ga) for prepared weights only, with 2-tile packets, under the CCL_MC hook. Now:
+- **Address map.** Under XAG_MC + XAG_NAT a packet's G pages are the natural G's (Cur::gn of the source rank, the same
+  pages on every die: `xag_common.h` mc_page); the local copy goes to the same pages. The in0 sender reads the natural
+  G through XAG_NAT's map (XAG_ORD = the die's ring order, the in1 K map unchanged); its gates are the general
+  gather's (block_table / NSR per direction: a multicast worker's sources by distance are the store-and-forward
+  worker's received segments, the event order kb x NSR + distance - 1 is the same). The program builder adds XAG_MC
+  to the in0 sender only for a prepared weight (absolute G), and XAG_RANK once.
+- **4-tile packets under multicast.** A bf8_b / bf4_b x keeps GCL3's 4-tile packets (plain 4-chunk scatter, the slot's
+  header built once per slot with the multicast range); the arrival increment, when due (every CH = 8 packets, each
+  segment's last, and on a ring the range change), is its own multicast atomic increment (fabric_multicast_noc_unicast_
+  atomic_inc, flush on) to this rank's counter on every die of the data packet's range, sent right behind it on the
+  same channel (each router on the path processes the channel in order and flushes its writes before the increment,
+  as for the fused header). The reader puts the range in bits 16..23 of the increment word. A ring's two ranges are set
+  per packet. fp32 x (1-tile packets) stays store-and-forward.
+- **The choice (price_ag).** gather_kinds: on a general group's line both gathers are priced and FusedAG runs the
+  cheaper (store-and-forward on a tie); a ring keeps store-and-forward (GCL-1: measured slower there on compute-bound
+  shapes, not re-measured); QB2's ring of 4 is unchanged. CCL_MC=0 / 1 (A / B) restrict / force (1: rings too).
+- **Price.** A multicast source's packet waits for its own worker's loops (the same counted reader / sender loops as
+  store-and-forward, at the call's clock) and for the busiest link of its path, which carries every stream crossing it
+  (line: n - 1, ring: n / 2 - 0.5): per counted packet max(the worker's loop, spl x the link's time per packet). The
+  worker sends one slice (na packets per link) instead of the longest store-and-forward sequence ((n - 1) na on a
+  line), so the worker loop stays a binding term and multicast helps only by cutting each worker's packet count.
+- **The link's time per packet: measured hardware constants [H], AICLK cycles** (`ccl_model.hpp` FAB_FWD_CYC,
+  FAB_LINK_C0, FAB_LINK_CPB). Source: tt-metal's fabric benchmark `test_tt_fabric` (tests/tt_metal/tt_fabric/test_infra,
+  benchmark mode, the ERISC telemetry's cycle count per 20011 packets), Galaxy bh-glx-110-a09u20, job 295539,
+  FABRIC_1D (Topology Linear), num_links 1, one sender at mesh (0, 0), AICLK 1337-1350 MHz (the firmware's settled
+  clock; the NoC and most of the Ethernet tile run on AICLK: tt-isa-documentation "Clock domains", so the constants
+  are AICLK cycles and scale with the call's clock). The test binary was built from this tree with its 1350 +- 20 MHz
+  check skippable (GCL7_ANYFREQ, build tree only, not in the branch).
+
+  | test (ntype unicast_write unless noted) | payload B | cycles / packet |
+  |---|---|---|
+  | unicast 1 hop / 7 hops / multicast 1 hop | 256, 1024, 2048 | 117.2, 117.0, 117.6 / 118.1, 118.5, 119.2 / 117.2, 117.0, 117.5 |
+  | multicast 7 hops | 256, 1024, 2048 | 149.2, 149.5, 150.0 |
+  | unicast 1 hop, multicast 7 hops | 4096 | 232.5, 232.7 (scatter write 232.5; fused atomic inc 232.2) |
+  | unicast 1 hop, multicast 7 hops | 4352 | 246.5, 246.4 |
+  | all_to_all multicast on the line (7 streams on the busiest link) | 4096 | 230.8 per packet on that link |
+
+  So a multicast hop forwards one packet per FAB_FWD_CYC = 150 cycles (a packet-count floor, independent of size up
+  to 2 KiB), and a link moves FAB_LINK_C0 + FAB_LINK_CPB x payload = 12.8 + 0.0537 x B cycles per packet (the 4096 /
+  4352 B points; ~24 GB/s per link per direction at 1.35 GHz, not X1's 52 GB/s, which T_WIRE_US keeps for the other
+  prices); merged streams add nothing (the all_to_all point). The link's time per packet is max(FAB_FWD_CYC,
+  FAB_LINK_C0 + FAB_LINK_CPB x payload) / f. Check against zone stamps (295539, line of 8): g3l8 bf8 S 1024's
+  longest multicast worker sends for 131.7 k cycles (model: 7 x 80 packets x 246 = 138 k), q_gdn_out bf16 S 2048's
+  653 k (model 7 x 384 x 232.7 = 625 k).
+- **fp32 x:** the ttnn.all_gather route under the CCL_MC hook is gone (an fp32 x is gathered store-and-forward in
+  1-tile packets whatever the gather kinds); only a 2D fabric config takes tt-metal's all_gather.
+
+**Device results (Galaxy 295539, a09u20, tree 8cff764d9d2: the same picks as 0a850d6933d).**
+- Zone stamps, line of 8 (the longest gather worker's send span, AICLK cycles): g3l8 bf8 S 1024 246.9 k store-and-
+  forward vs 131.7 k multicast; q_gdn_out bf16 S 2048 867 k vs 653 k (295430 on the head's programs: 248 k line vs
+  139 k ring for g3l8; ~440-500 cycles per packet either way, the worker loop binds store-and-forward).
+- Line ABBA (a / store-and-forward a / tt a / tt b / store-and-forward b / b), x bf8, us (ratio to tt's best):
+
+  | op | S 512 | 1024 | 2048 | 4096 |
+  |---|---|---|---|---|
+  | g3l8 multicast (priced pick) | 90.7 (0.831) | 175.5 (0.909) | 334.4 (0.896) | 677.1 (0.924) |
+  | g3l8 store-and-forward | 113.7 (1.043) | 216.3 (1.120) | 412.4 (1.105) | 839.7 (1.145) |
+  | g3l8 tt best (tt_fused) | 109.1 | 193.1 | 373.3 | 733.1 |
+  | q_gdn_out multicast | 96.7 (0.873) | 174.4 (0.857) | 361.4 (0.915) | 743.1 (0.983) |
+  | q_gdn_out store-and-forward | 123.9 (1.119) | 222.0 (1.091) | 419.0 (1.061) | 848.0 (1.122) |
+  | q_gdn_out tt best | 110.8 | 203.5 | 395.0 | 756.0 (tt_split) |
+
+  Priced (0a850d6933d): g3l8 87.5 / 161.4 / 314.0 / 634.6, q_gdn_out 87.4 / 165.6 / 321.0 / 632.6 (4-15 % under).
+- 100 k consumer race, multicast forced (CCL_MC=1), line of 8 and of 4, consumers on both NoCs: bf8 x (4-tile
+  multicast packets with the multicast increment) and bf16 x (2-tile): 0 bad words, PCC 0.999999 / 0.999994,
+  comparator check 1.
+- The head's programs on the line (295430, a09u20): 19 of 40 cells over tt (bf8 15: g3l8 1.04-1.14, q_gdn_out
+  1.05-1.13, q_gdn_in / q_attn_qkv 1024-4096 1.02-1.07, l70_ff2 4096 1.004; bf16 4: q_gdn_out 1024-4096 1.01-1.07,
+  g3l8 4096 1.008).
+
+**Landing measurement (Galaxy 295845, a09u20, tree 0a850d6933d).**
+- Line ABBA over three (priced pick a / store-and-forward CCL_MC=0 a / tt a / tt b / store-and-forward b / pick b),
+  every AG shape of the release bench, S 512-4096, x bf8 and bf16, FABRIC_1D, us: pick / store-and-forward / tt's best
+  (pick / tt). Every pick is the multicast gather; 40 of 40 at or below tt (geomean 0.884; worst 0.992 q_attn_qkv
+  bf8 4096), and the multicast pick is faster than store-and-forward in all 40 (the head's programs: 19 over tt).
+
+  | op x | S 512 | 1024 | 2048 | 4096 |
+  |---|---|---|---|---|
+  | g3l8 bf8 | 90.8 / 113.6 / 108.8 (0.834) | 175.5 / 215.7 / 192.7 (0.911) | 334.4 / 412.5 / 372.8 (0.897) | 683.2 / 844.2 / 730.2 (0.936) |
+  | q_gdn_in bf8 | 135.0 / 154.6 / 167.0 (0.808) | 260.0 / 290.3 / 278.0 (0.935) | 501.6 / 513.5 / 527.1 (0.952) | 1002.2 / 1076.2 / 1012.2 (0.990) |
+  | q_attn_qkv bf8 | 130.5 / 151.7 / 168.8 (0.773) | 256.4 / 285.9 / 279.5 (0.917) | 501.0 / 514.0 / 524.5 (0.955) | 1005.2 / 1045.6 / 1013.6 (0.992) |
+  | q_gdn_out bf8 | 97.0 / 123.4 / 111.0 (0.874) | 175.5 / 216.7 / 204.4 (0.859) | 362.0 / 416.3 / 395.3 (0.916) | 743.1 / 851.6 / 752.4 (0.988) |
+  | l70_ff2 bf8 | 74.4 / 79.4 / 82.7 (0.899) | 133.0 / 138.4 / 141.9 (0.937) | 255.3 / 271.9 / 270.2 (0.945) | 442.1 / 528.6 / 523.0 (0.845) |
+  | g3l8 bf16 | 129.0 / 154.7 / 157.0 (0.822) | 250.4 / 291.6 / 300.0 (0.835) | 505.3 / 580.0 / 584.1 (0.865) | 1021.0 / 1161.7 / 1139.4 (0.896) |
+  | q_gdn_in bf16 | 168.5 / 190.7 / 200.1 (0.842) | 315.2 / 346.0 / 371.8 (0.848) | 641.8 / 667.8 / 724.5 (0.886) | 1280.7 / 1400.8 / 1408.7 (0.909) |
+  | q_attn_qkv bf16 | 163.9 / 187.2 / 200.2 (0.819) | 311.9 / 338.3 / 373.2 (0.836) | 638.4 / 667.7 / 725.1 (0.880) | 1289.1 / 1391.0 / 1404.7 (0.918) |
+  | q_gdn_out bf16 | 138.8 / 172.0 / 173.5 (0.800) | 289.3 / 337.9 / 333.6 (0.867) | 598.3 / 669.3 / 637.9 (0.938) | 1208.5 / 1340.6 / 1252.1 (0.965) |
+  | l70_ff2 bf16 | 97.2 / 98.1 / 110.4 (0.880) | 187.8 / 190.2 / 207.6 (0.905) | 306.9 / 379.0 / 400.4 (0.767) | 609.0 / 750.8 / 768.2 (0.793) |
+
+- 100 k consumer race, multicast forced (CCL_MC=1), line, both axes, consumers on both NoCs, 8 paths (bf8 / bf4 x
+  4-tile incl. a prepared bf4 weight's absolute G, bf16 x 2-tile, bias, bf8 output, gdn_out shapes bf8 and the
+  one-chunk bf16 S 4096, the il weight): 16 records, 0 bad words, PCC >= 0.99997, comparator checks >= 1.
+  The same 8 paths with the multicast gather forced on the rings (FABRIC_1D_RING, two ranges per worker and the
+  range-change increment): 16 records clean; and on the line with the workers' RISCs swapped (CCL_SWAP=1: the fabric
+  sender on the other NoC; bf8 4-tile, bf16, the one-chunk bf16 S 4096): 6 records clean. 3.8 M producer calls in
+  all, 0 bad words on either consumer NoC.
+- test_automatmul_ccl_io.py's line cases (every fused line call on the multicast gather): 160 pass, 2 skip (the
+  Galaxy's mrs_async, by design), 0 fail of 162.
+- fp32 x under FABRIC_2D (coordinator item): SUPPORT_MATRIX row (tt-metal refused every probed call for bf16 and fp32
+  alike, for non-dtype reasons; automatmul's 2D route ran at PCC 0.99999).
+
+**Ring vs line: the fabric's topology; topology=Linear accepted, not honoured (coordinator, 2026-12-19, measured).**
+The group's topology is the fabric's (ccl_ops ring_of: a ring where the mesh's fabric connects the group's ends,
+FABRIC_1D_RING; else a line); tt-metal's signatures' topology argument is accepted and ignored (§2.52). The planner
+picks the gather kind, not the topology: on a ring fabric the ring dominates for either gather (each ring link
+carries at most n / 2 - 0.5 slices against the line's n - 1).
+- Honouring an explicit topology=Linear on a ring fabric was built and measured (branch tcheda/automatmul-gcl7
+  500706bac2e, kept unmerged for reference: the signatures pass the caller's topology, a ttnn weight wrapped with
+  force_line runs the line schedules). Correct: test_requested_topology 8 / 8 (ag and rs, Linear / Ring / None,
+  both axes) and the 100 k consumer race of the line schedule on the ring fabric (CCL_LINE=1 on FABRIC_1D_RING, 4
+  paths x 2 axes, 0 bad words). Rejected for speed: tt-metal's Linear on a ring fabric runs at its Ring speed, so
+  a real line is slower than tt-metal's same call. Galaxy 296161 (a09u20), FABRIC_1D_RING, topology=Linear on both
+  sides, x bf8, ABBA, us (automatmul's line multicast / tt's best):
+
+  | op | S 512 | 1024 | 2048 | 4096 |
+  |---|---|---|---|---|
+  | g3l8 | 104.6 / 113.1 | 200.2 / 192.6 | 376.6 / 372.4 | 753.1 / 738.1 |
+  | q_gdn_out | 112.5 / 91.3 | 207.4 / 163.5 | 409.5 / 305.2 | 797.8 / 553.7 |
+
+  7 of 8 over tt. tt-metal q_gdn_out bf8 S 2048 / 4096: Linear on the ring fabric 305.2 / 553.7, Ring 297.8 / 555.3
+  (292068), Linear on FABRIC_1D 395.3 / 752.4 (295845): its Linear on a ring fabric is its ring. automatmul's line on
+  the ring fabric is also slower than on the line fabric (g3l8 bf8 90.8 / 175.5 / 334.4 / 683.2 on FABRIC_1D vs the row
+  above): the ring configuration's routers cost more per packet. Running the fabric's ring (head) matches tt-metal's
+  real behaviour and stays under it (q_gdn_out bf8 ring 265.7 / 543.7 vs tt 297.8 / 555.3, 292068).
+
+**Offline checks (8cff764d9d2; 0a850d6933d: the collective audit again, every program identical, picks unchanged).**
+- Planner gates (INT's harness): 332 / 498 picks 0 changes vs 50e985f4fca, determinism 0 / 0, 551 accuracy identical,
+  plan time <= 79 ms; krn audit fabric off / on: 830 runs, 857 programs, doors clean, 0 exposed, programs identical.
+- Collective audit (krn_audit_tern with the VC-map check, fabric bit on): 174 cases (cclall, gcl2, gcl3, c_all3, the
+  40 line cases), 2159 programs: doors clean under both tables, 0 lock exposures, fence clean, no AMM_IN1_VCMAP in a
+  collective program, the 11 known refusals. Programs differ from the base only in the 45 line cases (35 lines of 8,
+  10 of 4), every one now the multicast FusedAG; every ring and QB2 program identical.
+- Every multicast gather kernel config of the line cases (natural bf16 2-tile, natural bf8 4-tile, prepared 2-tile)
+  and of a forced ring (two ranges, 4-tile) compiles with the JIT's flags (riscv-tt-elf-g++, 0 warnings).
+- Merged with head 47dc62b97b8 (f2b4a2b6403): 332 / 498 picks 0 changes vs the head, determinism 0 / 0, 551 accuracy
+  identical, plan time <= 73 ms; krn audit off / on clean and identical to the head's; collective audit 174 cases /
+  2159 programs clean (0 VC-map), only the 45 line cases differ from the head (all multicast FusedAG); sandbox build
+  -Werror, 0 warnings.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -16238,7 +16557,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   deadlock out of routers; BH-76 is the endpoint case. Hangs classified: K17 malformed request, BH-76 endpoint protocol
   deadlock, X9-4 suspected BH-76 class, K2 NIU self-deadlock, K3 / K5 software-owned hold / broadcast deadlock, K6 flit
   loss; M1 slowdowns drain. Animated in the Atlas "Stalls and deadlock" section.
-- **GCL-1: the multicast gather is slower than store-and-forward on compute-bound shapes** (§2.23; CCL_MC=1). Same
+- **GCL-1: the multicast gather is slower than store-and-forward on compute-bound shapes** (§2.23; CCL_MC=1). (GCL7,
+  §2.83: on lines it is now priced and picked, 2- and 4-tile packets, natural weights; the link law measured: a link
+  moves ~24 GB/s, not 52, and a multicast hop costs 150 AICLK cycles per packet, which explains part of the "lands
+  later than its wire-rate price" below. Rings keep store-and-forward until re-measured.) Same
   chips, alternating rounds: gdn_in / attn qkv 1024-4096 +10-15 %, MLP gate|up 512-4096 +6-22 %; faster only at
   gdn_out 4096 (811 vs 925 us); and the gather lands far later than its wire-rate price (gdn_out 1024 fused priced 130,
   measured 200 us). Candidates, none measured: the routers' local writes of every multicast hop arrive on all dies at
@@ -16999,6 +17321,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   call slots) and replace OVH by T_LAUNCH + the replay share + what the 1D launch adds; (b) the last-served reader
   term rides on l1_resp_link, which reads the die's physical columns (HRV2's harvest-free planning must bound it);
   (c) closed: the clock-solve step of QB2 d3 t5120_m128 prep at 1.150 GHz was the base's door term, gone with PLN2.
+  (a) FIT-3b landed for 1D (§2.48 "FIT-3b"): span + the 1D launch gap in place of OVH (the replay boundary is the
+  scorer's: sust - replay10); 2D keeps OVH until its own launch gap is stamped. FIT-3c: re-stamp the 1D launch gap
+  (1107, stamped on a pre-fence tree) on current kernels in the next 1D device job.
 
 - **REL-1 (2026-12-18): open items recorded elsewhere, tracked here for the release (REL audit of 087797f1427).**
   - USE2-1..3 (§2.51): a dirty tree's plans are accepted by another dirty build of the same commit; the plan file's

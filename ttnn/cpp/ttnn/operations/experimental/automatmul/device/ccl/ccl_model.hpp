@@ -46,6 +46,16 @@ inline constexpr double T_PKT_US = 0.227, T0_US = 4.0, T_LOC_US = 0.08;
 // GCL: one 4 KB fabric packet's wire time on a 400 Gb/s Ethernet port (~52 GB/s measured line rate, X1) [A: the
 // router's own loop at the call's AICLK is not priced]
 inline constexpr double T_WIRE_US = 4160.0 / 52.0e3;
+// GCL7 (DESIGN.md 2.83): a fabric link's time per packet, AICLK cycles [H: tt-metal's test_tt_fabric, Linear, one
+// sender, one link, 20011 packets per point, Galaxy a09u20 at 1337-1350 MHz (job 295539); the NoC and most of the
+// Ethernet tile run on AICLK]: a multicast hop forwards one packet per FAB_FWD_CYC (multicast over 7 hops at 256 /
+// 1024 / 2048 B payloads: 149.2 / 149.5 / 150.0 cycles, against 117 unicast), and a link moves FAB_LINK_C0 +
+// FAB_LINK_CPB x payload bytes per packet (4096 / 4352 B payloads: 232.7 / 246.4 cycles, unicast and multicast alike);
+// seven multicast streams merged on one link (all_to_all on the line) move 230.8 cycles per 4 KiB packet: no further
+// arbitration cost
+inline constexpr double FAB_FWD_CYC = 150.0, FAB_LINK_C0 = 12.8, FAB_LINK_CPB = 13.743 / 256.0;
+// the busiest link's time per packet of a multicast stream crossing it at AICLK f GHz (payload bytes)
+double mc_link_us(uint32_t payload_bytes, double f_ghz);
 // X9: FusedAG's workers (gather mode) priced with the gather's own loops
 inline constexpr double XAG_SND_US = 0.161, XAG_RD_US = 0.21;
 inline constexpr std::array<double, 2> XAG_RET_US{0.0, 0.0};
@@ -140,7 +150,7 @@ struct WorkerSeg {
     std::vector<uint32_t> dst, src;
 };
 WorkerSeg worker_seg(const RingGeo& g, uint32_t r, uint32_t d);
-// GCL multicast gather (FusedAG on a general group with the debug hook CCL_MC=1; default store-and-forward): worker (r, d)'s multicast
+// GCL multicast gather (FusedAG on a general group: lines by price, GCL7; rings under CCL_MC=1): worker (r, d)'s multicast
 // range for the first / second half of each sub-block's link packets (ring: n / 2 and n / 2 - 1 forward, the other way
 // backward; line: the hops to the end), its ready range, and its sources (ranks by distance upstream; on a ring the
 // farthest sends half)
@@ -150,7 +160,15 @@ struct McWorker {
     bool farhalf = false;
 };
 McWorker mc_worker(const RingGeo& g, uint32_t r, uint32_t d);
-bool mc_ok(const RingGeo& g);
+// GCL7 (DESIGN.md 2.83): which gathers FusedAG may run on group g, given x's tile bytes tb: {store-and-forward,
+// multicast}. Multicast on a general group's line (a ring keeps store-and-forward: GCL-1, the multicast gather measured
+// slower on the Galaxy ring's compute-bound shapes and not re-measured), 2- or 4-tile packets (an fp32 x's 1-tile
+// packets: store-and-forward). price_ag prices both where both may run and FusedAG runs the cheaper. Debug hook CCL_MC
+// (A / B only): 0 store-and-forward only, 1 multicast wherever the general gather runs (rings too)
+struct GatherKinds {
+    bool sf = true, mc = false;
+};
+GatherKinds gather_kinds(const RingGeo& g, uint32_t tb);
 // the fused programs' matmul grid: the full grid less its last row (QB2 11 x 9, Galaxy 12 x 9)
 std::pair<uint32_t, uint32_t> mm_grid(const RingGeo* g);
 uint32_t default_kbw(uint32_t Ktl, uint32_t cap = 12);
@@ -249,6 +267,7 @@ struct AgPrice {
     // one-chunk plan) and its gather's tiles per packet; plan_fused_ag builds this plan
     std::optional<Plan2D> plan;
     uint32_t tpp = 2;
+    bool mc = false;  // GCL7 (DESIGN.md 2.83): the fused path's gather is the multicast one
 };
 // ring nullptr: offline (T_PKT_US); else the FusedAG placement's packet time (choose_workers with the XAG_* loops)
 AgPrice price_ag(
