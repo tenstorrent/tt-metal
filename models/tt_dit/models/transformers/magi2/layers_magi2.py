@@ -25,6 +25,7 @@ import ttnn
 
 from ....layers.module import Module, Parameter, release_device_cache
 from ....utils import tensor
+from ....utils.matmul import FusedMMRSConfig, register_fused_mmrs_configs
 from .eltwise_kernel import mask_kcat, norm_apply, patch_rows, rope_apply, row_sumsq
 
 TILE = 32
@@ -76,6 +77,13 @@ MM_TAIL_CFG: dict[tuple, tuple] = {
 MM_A2A_CFG: dict[tuple, tuple] = {(96, 96): (*_MM_GRID, 16, 8, 4, 1, 4)}
 # All-to-all + full-K matmul for row-parallel linears up to this many K tiles per device (the attention projection)
 A2A_MAX_K = 24
+
+# The MoE sum's fused matmul + row reduce-scatter (MeshLayout.matmul_reduce_scatter, dim 2) at the full-size t2v
+# preview's rows, swept on the 4x8 Blackhole Galaxy (test_mmrs_rows_sweep.py): M blocks of 8 over the rules' 6,
+# 1.188 / 1.147 ms against 1.241 / 1.155 ms (bf16 / bf8 weight).
+register_fused_mmrs_configs(
+    {ttnn.CoreCoord(12, 10): {(14592, 2048, 3072): FusedMMRSConfig(ttnn.CoreCoord(12, 8), 8, 4, 8, 2, 2, None, 1, 5)}}
+)
 
 
 def _bf16_key(k: int, n: int, x, w, out) -> tuple | None:
@@ -250,6 +258,7 @@ class MeshLayout:
         self.rs_rows = False
         self.cfg_rows: int | None = None
         self.ag_chunk_rows = 0  # rows_full_mm's fused all-gather matmul on fixed row chunks of this many rows (0: all)
+        self.mmrs_rows = True  # matmul_sum on the row-split residual by the fused matmul + row reduce-scatter
         self._gathered: dict = {}
         # the fused matmul + reduce-scatter's permanent L1 counter arrays, made while L1 holds nothing else: made at
         # first use they would sit below whatever L1 buffers are live then and cap later ops' circular buffers
@@ -369,18 +378,25 @@ class MeshLayout:
             dtype=ttnn.bfloat16)  # fmt: skip
         return outs if chunk_sizes else outs[0]
 
-    def matmul_reduce_scatter(self, x: ttnn.Tensor, w: ttnn.Tensor, compute) -> ttnn.Tensor:
+    def matmul_reduce_scatter(self, x: ttnn.Tensor, w: ttnn.Tensor, compute, dim: int = 3) -> ttnn.Tensor:
         """Sum over TP of x @ w (x [1, 1, R, K_local], w this device's [K_local, N] rows of a row-parallel weight),
         scattered along the columns: [1, 1, R, N / tp] bf16, by the fused matmul + reduce-scatter (as
-        `RowParallelLinear.forward_fused_addcmul`, without the addcmul; exact-size output)."""
+        `RowParallelLinear.forward_fused_addcmul`, without the addcmul; exact-size output). `dim` 2: scattered along
+        the rows instead, [1, 1, R / tp, N] (device t: rows t * R / tp ...), the blocking as for `cfg_rows` rows."""
         from ....utils.matmul import get_fused_mmrs_config
 
         ccl, dram = self.ccl_manager, ttnn.DRAM_MEMORY_CONFIG
         grid = self.mesh_device.compute_with_storage_grid_size()
-        params = get_fused_mmrs_config(x.padded_shape[-2], x.padded_shape[-1], w.padded_shape[-1], grid, ccl.num_links)
+        m, k, n = x.padded_shape[-2], x.padded_shape[-1], w.padded_shape[-1]
+        rows = (self.cfg_rows or m) if dim == 2 else m
+        params = get_fused_mmrs_config(rows, k, n, grid, ccl.num_links)
+        if rows != m and params["mm_window_blocks"] is not None:  # the window clamped to this call's M blocks a core
+            cfg = params["config"]
+            blocks = -(-(-(-m // TILE) // cfg.compute_with_storage_grid_size.y) // cfg.M_block_size)
+            params["mm_window_blocks"] = min(params["mm_window_blocks"], blocks) if blocks > 1 else None
         l1_handoff = params["mm_window_blocks"] is not None
         mm, out = ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(
-            input_tensor=x, weight_tensor=w, dim=3, multi_device_global_semaphore=ccl.get_rs_ping_pong_semaphore(
+            input_tensor=x, weight_tensor=w, dim=dim, multi_device_global_semaphore=ccl.get_rs_ping_pong_semaphore(
                 self.tp_axis), **params, memory_config_mm=ttnn.L1_MEMORY_CONFIG if l1_handoff else dram,
             rs_intermediate_mem_config=dram, rs_output_mem_config=dram, topology=ccl.topology,
             cluster_axis=self.tp_axis, compute_kernel_config=compute,
@@ -396,11 +412,28 @@ class MeshLayout:
         return (self.rs_rows and self.tp > 1 and len(x.shape) == 4 and x.padded_shape[-1] // TILE <= A2A_MAX_K
                 and x.shape[-2] == x.padded_shape[-2] and x.padded_shape[-2] % (self.tp * TILE) == 0)  # fmt: skip
 
+    def mmrs_rows_ok(self, x: ttnn.Tensor, w: ttnn.Tensor) -> bool:
+        """matmul_sum by the fused matmul + reduce-scatter along the rows: on the row-split residual, rows a whole
+        number of tiles per TP device, a measured or rule-derived fused blocking for the shape."""
+        from ....utils.matmul import resolves_fused_mmrs_config
+
+        if not (self.mmrs_rows and self.rs_rows and self.tp > 1 and len(x.shape) == 4 and x.layout == ttnn.TILE_LAYOUT
+                and all(d == 1 for d in list(x.padded_shape)[:-2] + list(w.padded_shape)[:-2])
+                and x.shape[-2] == x.padded_shape[-2] and x.padded_shape[-2] % (self.tp * TILE) == 0):  # fmt: skip
+            return False
+        rows = self.cfg_rows or x.padded_shape[-2]
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        return resolves_fused_mmrs_config(rows, x.padded_shape[-1], w.padded_shape[-1], grid)
+
     def matmul_sum(self, x: ttnn.Tensor, w: ttnn.Tensor, compute) -> ttnn.Tensor:
         """all_reduce(x @ w) (bf16 out). On the row-split residual with a narrow K: an all-to-all of x over TP (each
         device's rows, K gathered) and one full-K matmul against the weight's TP shards stacked in TP order (fp32
-        accumulation over the whole K instead of tp bf16-rounded partial sums)."""
+        accumulation over the whole K instead of tp bf16-rounded partial sums). Else on the row-split residual where
+        `mmrs_rows_ok`: the matmul and the reduce-scatter along the rows fused (overlapped; the same bf16 partial sums
+        reduced over the ring)."""
         if not self.a2a_ok(x):
+            if self.mmrs_rows_ok(x, w):
+                return self.matmul_reduce_scatter(x, w, compute, dim=2)
             return self.all_reduce(matmul(x, w, compute=compute, dtype=ttnn.bfloat16, cfg_rows=self.cfg_rows))
         xa = self.tp_all_to_all(x, 2, 3)  # [1, 1, R / tp, tp * K_local]
         wf = self.gathered_weight(w, 2)

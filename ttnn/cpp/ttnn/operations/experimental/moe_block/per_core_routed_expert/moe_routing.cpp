@@ -254,7 +254,8 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     uint32_t num_links,
     ttnn::ccl::Topology topology,
     uint32_t num_batches,
-    const std::optional<tt::tt_metal::DataType>& dtype) {
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    bool l1_handover) {
     return ttnn::prim::moe_routed_combine_reduce_scatter(
         expert_output,
         combine_row_index,
@@ -265,7 +266,8 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
         multi_device_global_semaphore,
         barrier_semaphore,
         num_links,
-        topology);
+        topology,
+        l1_handover);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

@@ -34,6 +34,23 @@ FORCE_INLINE std::pair<uint32_t, uint32_t> get_slice_N_block_info(
     return {mm_N_full_blocks_per_slice, cols_before_actual_slice};
 }
 
+/**
+ * Row scatter (dim 2, RS_SCATTER_ROWS): slice s is rows [s * rows_per_slice, (s + 1) * rows_per_slice) of the full
+ * width. Its tiles come from every N block (one chunk piece per MM core column) and from the MM core rows
+ * first .. last that hold those rows (rows_per_core rows each); their rows outside the slice are ghost tiles.
+ */
+struct RowSliceCores {
+    uint32_t first;
+    uint32_t last;
+};
+
+FORCE_INLINE RowSliceCores get_row_slice_cores(
+    const uint32_t slice_idx, const uint32_t rows_per_slice, const uint32_t rows_per_core, const uint32_t mm_cores_y) {
+    const uint32_t first_row = slice_idx * rows_per_slice;
+    const uint32_t last = (first_row + rows_per_slice - 1) / rows_per_core;
+    return {first_row / rows_per_core, last < mm_cores_y - 1 ? last : mm_cores_y - 1};
+}
+
 FORCE_INLINE uint32_t wrap_slice_idx(const int32_t slice_idx, const bool direction, const uint32_t ring_size) {
     /**
      * Wrap the slice index to the range [0, ring_size)

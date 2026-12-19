@@ -8,6 +8,7 @@
 #include <utility>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operation.hpp"
@@ -26,9 +27,11 @@ void validate_l1(const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpe
     TT_FATAL(
         cbs <= free,
         "per_core_routed_expert_moe: its circular buffers need {} B of L1, {} B are free below the live L1 buffers "
-        "(pass a smaller l1_budget)",
+        "(pass a smaller l1_budget; L1 base {}, L1_SMALL {} B)",
         cbs,
-        free);
+        free,
+        t.x.device()->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1),
+        t.x.device()->allocator()->get_bank_size(tt::tt_metal::BufferType::L1_SMALL));
 }
 
 void validate_vector(const char* name, const ttnn::Tensor& v) {

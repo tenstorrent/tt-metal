@@ -172,11 +172,21 @@ struct MoePackRowsDeviceOperation {
 // program: the rows are written in the order it reads them (per ring step, per batch: kernels/combine_order.hpp), and
 // the semaphore `semaphore` (a program semaphore id) on each of `cores` (NoC coordinates) is incremented once per
 // (step, batch) group, once every combine core's writes of the group have landed.
+//
+// With staging: the rows go to the reduce-scatter's L1 staging buffer instead of `out` (ReduceScatterFusedOpSignaler::
+// input_staging, the same layout): group g to buffer g % staging_buffers, written once the reduce-scatter's
+// num_readers readers are past group g - staging_buffers (their progress slots on page staging_progress_page, which
+// the combine zeroes first).
 struct CombineSignal {
     std::vector<CoreCoord> cores;
     uint32_t semaphore = 0;
     uint32_t ring_size = 0;
     uint32_t ring_index = 0;
+    std::optional<Tensor> staging;
+    uint32_t staging_buffers = 1;
+    uint32_t staging_group_pages = 0;
+    uint32_t staging_progress_page = 0;
+    uint32_t num_readers = 0;
 };
 
 // The combine's program on the cores [0, grid_size.x) x [0, grid_size.y), its rows in num_batches equal batches of

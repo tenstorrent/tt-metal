@@ -34,10 +34,12 @@ constexpr uint32_t FP32_TILE_BYTES = TILE * TILE * 4;
 // once, so the larger the units the fewer weight bytes per call (the DRAM reads pace the op).
 constexpr uint32_t MAX_UNIT_TILES = 32;
 constexpr uint32_t L1_MARGIN = 16 * 1024;
-// L1 left (at the top) for other ops' long-lived L1 buffers (global semaphores, counters): the circular buffers are
-// planned for the L1 above the allocator's base less this (a fixed budget), or for the L1 free at the call where a
-// caller keeps more than this in L1. Small L1 allocations elsewhere then change neither the program nor its hash.
-constexpr uint32_t L1_RESERVE = 32 * 1024;
+// L1 left (at the top, below the device's L1_SMALL region) for other ops' long-lived L1 buffers (global semaphores,
+// counters): the circular buffers are planned for the L1 above the allocator's base less the L1_SMALL region (its size
+// is fixed when the device opens) and this (a fixed budget), or for the L1 free at the call where a caller keeps more
+// than this in L1. Small L1 allocations elsewhere then change neither the program nor its hash. (With a 24 KiB L1_SMALL
+// region this plans the same L1 as the earlier flat 32 KiB reserve.)
+constexpr uint32_t L1_RESERVE = 8 * 1024;
 // Cores per team (kernels/expert_team.hpp): only a team's leader reads the weights from DRAM, the other members read
 // them from its L1, so the weight bytes per call fall by about this factor. Teams pay off where the weight reads pace
 // the op: 2 KB (bf16) weight tiles, not bfloat8_b's (MAGI-2's experts at 14,528 rows a device: bf16 4.56 -> 3.87 ms
@@ -106,7 +108,8 @@ UnitPlan plan_units(const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedE
     };
     const uint32_t base = device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
     const uint32_t size = device->l1_size_per_core();
-    const uint64_t pinned = size > base + L1_RESERVE ? size - base - L1_RESERVE : 0;
+    const uint64_t top = device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1_SMALL) + L1_RESERVE;
+    const uint64_t pinned = size > base + top ? size - base - top : 0;
     const uint64_t usable = op.l1_budget > 0 ? std::min<uint64_t>(pinned, op.l1_budget) : pinned;
     UnitPlan plan;
     plan.budget = usable > L1_MARGIN ? usable - L1_MARGIN : 0;

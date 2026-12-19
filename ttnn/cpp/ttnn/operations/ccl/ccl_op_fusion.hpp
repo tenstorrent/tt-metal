@@ -6,6 +6,7 @@
 
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <optional>
 #include <string>
 #include <variant>
 #include <initializer_list>
@@ -126,6 +127,17 @@ struct ReduceScatterFusedOpSignaler {
     // The producer signals once per (ring step, batch) instead of once per batch: the ring kernels make one traversal
     // with every batch inside each step, and the reader waits for signal i * B + b before step i of batch b.
     bool step_signals = false;
+    // With step_signals: the producer hands the input over in input_staging (an L1 interleaved buffer of tile pages)
+    // instead of the input tensor, which the ring kernels then do not read. Group g = (step i, batch b), g = i * B + b,
+    // sits in buffer g % staging_buffers of staging_group_pages pages: the slice the direction-1 workers read at
+    // step i (direction 1: the slice index decreasing), then from page staging_group_pages / 2 the other direction's
+    // (none at the first and last step, where both directions read one slice). After its last read of group g each
+    // ring reader r writes g + 1 to word 0 of bytes [16 r, 16 r + 16) of page staging_progress_page (a buffer is free
+    // again once every reader is past its group). Needs one channel per batch and whole rows of tiles per slice.
+    std::optional<ttnn::Tensor> input_staging;
+    uint32_t staging_buffers = 0;
+    uint32_t staging_group_pages = 0;
+    uint32_t staging_progress_page = 0;
 
     bool initialized_reduce_scatter = false;
     bool initialized_fused_op = false;

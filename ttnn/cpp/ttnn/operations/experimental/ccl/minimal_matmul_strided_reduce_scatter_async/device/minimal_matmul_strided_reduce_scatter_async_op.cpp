@@ -86,6 +86,18 @@ void validate_operands_on_device(const MinimalMatmulStridedReduceScatterAsyncInp
     check_optional(tensor_args.mm_credit_counters, "mm_credit_counters");
 }
 
+// dim 2 scatters the rows: each device keeps M / ring_size of them, a whole number of tiles. Checked on every call
+// (the row count is not in the program hash).
+void validate_row_scatter_rows(const MinimalMatmulStridedReduceScatterAsyncParams& attributes, uint32_t M) {
+    if (attributes.dim == 2) {
+        TT_FATAL(
+            M % (attributes.ring_size * tt::constants::TILE_HEIGHT) == 0,
+            "MMRS dim=2 needs the activation rows ({}) to be a multiple of ring_size * 32 ({})",
+            M,
+            attributes.ring_size * tt::constants::TILE_HEIGHT);
+    }
+}
+
 }  // namespace
 
 MinimalMatmulStridedReduceScatterAsync::program_factory_t
@@ -134,6 +146,9 @@ void MinimalMatmulStridedReduceScatterAsync::validate_on_program_cache_hit(
     const auto& input = tensor_args.input_tensor;
     const uint32_t M = operations::common::folded_rows(input);
     TT_FATAL(M > 0 && M % tt::constants::TILE_HEIGHT == 0, "MMRS activation rows ({}) must be a multiple of 32", M);
+    validate_row_scatter_rows(attributes, M);
+    // The reduce-scattered rows: all M with dim 3, M / ring_size with dim 2.
+    const uint32_t rs_out_rows = attributes.dim == 2 ? M / attributes.ring_size : M;
     if (tensor_args.mm_optional_input_tensor.has_value()) {
         // Logical rows as on the miss path: two sources that only agree once padded would feed the
         // suffix's padding to live activation rows.
@@ -157,10 +172,10 @@ void MinimalMatmulStridedReduceScatterAsync::validate_on_program_cache_hit(
     }
     if (tensor_args.optional_rs_output_tensor.has_value()) {
         TT_FATAL(
-            tensor_args.optional_rs_output_tensor->padded_shape()[-2] >= M,
-            "MMRS rs_output rows ({}) must hold the activation rows ({})",
+            tensor_args.optional_rs_output_tensor->padded_shape()[-2] >= rs_out_rows,
+            "MMRS rs_output rows ({}) must hold the reduce-scattered rows ({})",
             tensor_args.optional_rs_output_tensor->padded_shape()[-2],
-            M);
+            rs_out_rows);
     }
     if (attributes.fused_ternary_scalar.has_value()) {
         validate_addcmul_rows(M, tensor_args.addcmul_input_tensor1.value(), tensor_args.addcmul_input_tensor2.value());
@@ -169,8 +184,18 @@ void MinimalMatmulStridedReduceScatterAsync::validate_on_program_cache_hit(
 
 void MinimalMatmulStridedReduceScatterAsync::validate_on_program_cache_miss(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
+    // dim 3 scatters the columns (each device keeps N / ring_size of them); dim 2 the rows (M / ring_size each).
     TT_FATAL(
-        attributes.dim == 3, "MinimalMatmulStridedReduceScatterAsync requires dim=3 for the ReduceScatter operation.");
+        attributes.dim == 3 || attributes.dim == 2,
+        "MinimalMatmulStridedReduceScatterAsync requires dim=3 (columns) or dim=2 (rows) for the ReduceScatter "
+        "operation, got {}.",
+        attributes.dim);
+    TT_FATAL(
+        attributes.dim == 3 ||
+            !(tensor_args.addcmul_input_tensor1.has_value() || tensor_args.addcmul_input_tensor2.has_value() ||
+              attributes.fused_ternary_scalar.has_value()),
+        "MinimalMatmulStridedReduceScatterAsync: the fused addcmul supports dim=3 only.");
+    validate_row_scatter_rows(attributes, operations::common::folded_rows(tensor_args.input_tensor));
     TT_FATAL(
         tensor_args.input_tensor.padded_shape()[0] == 1 && tensor_args.input_tensor.padded_shape()[1] == 1,
         "MinimalMatmulStridedReduceScatterAsync requires input tensor to have batch size of 1.");
@@ -248,29 +273,36 @@ void MinimalMatmulStridedReduceScatterAsync::validate_on_program_cache_miss(
     {
         const uint32_t M = operations::common::folded_rows(tensor_args.input_tensor);
         const uint32_t N = tensor_args.weight_tensor.padded_shape()[-1];
-        const auto check_rs_buffer = [&](const std::optional<Tensor>& t, uint32_t width, const char* name) {
-            if (!t.has_value()) {
-                return;
-            }
-            TT_FATAL(t->layout() == Layout::TILE, "{} must be TILE layout", name);
-            // The writer strides batches by the live M, not by the buffer height, so a taller buffer may not
-            // carry its rows in upper dims.
-            TT_FATAL(
-                operations::common::folded_rows(*t) == t->padded_shape()[-2],
-                "{} must have every upper dim equal to 1, got shape {}",
-                name,
-                t->padded_shape());
-            TT_FATAL(
-                t->padded_shape()[-1] == width && t->padded_shape()[-2] >= M,
-                "{} must be [>= {} rows, {} cols], got [{}, {}]",
-                name,
-                M,
-                width,
-                t->padded_shape()[-2],
-                t->padded_shape()[-1]);
-        };
-        check_rs_buffer(tensor_args.optional_rs_intermediate_tensor, N, "optional_rs_intermediate_tensor");
-        check_rs_buffer(tensor_args.optional_rs_output_tensor, N / attributes.ring_size, "optional_rs_output_tensor");
+        const auto check_rs_buffer =
+            [&](const std::optional<Tensor>& t, uint32_t width, uint32_t rows, const char* name) {
+                if (!t.has_value()) {
+                    return;
+                }
+                TT_FATAL(t->layout() == Layout::TILE, "{} must be TILE layout", name);
+                // The writer strides batches by the live M, not by the buffer height, so a taller buffer may not
+                // carry its rows in upper dims.
+                TT_FATAL(
+                    operations::common::folded_rows(*t) == t->padded_shape()[-2],
+                    "{} must have every upper dim equal to 1, got shape {}",
+                    name,
+                    t->padded_shape());
+                TT_FATAL(
+                    t->padded_shape()[-1] == width && t->padded_shape()[-2] >= rows,
+                    "{} must be [>= {} rows, {} cols], got [{}, {}]",
+                    name,
+                    rows,
+                    width,
+                    t->padded_shape()[-2],
+                    t->padded_shape()[-1]);
+            };
+        check_rs_buffer(tensor_args.optional_rs_intermediate_tensor, N, M, "optional_rs_intermediate_tensor");
+        if (attributes.dim == 2) {
+            check_rs_buffer(
+                tensor_args.optional_rs_output_tensor, N, M / attributes.ring_size, "optional_rs_output_tensor");
+        } else {
+            check_rs_buffer(
+                tensor_args.optional_rs_output_tensor, N / attributes.ring_size, M, "optional_rs_output_tensor");
+        }
     }
 
     // An L1 MM output opts into the L1 handoff (see compute_output_specs). Unwindowed, the
@@ -373,10 +405,10 @@ void MinimalMatmulStridedReduceScatterAsync::validate_on_program_cache_miss(
         expected_semaphores,
         attributes.semaphore.size());
 
-    // MM output N = weight last dim; its tile count must divide evenly across ring devices.
+    // MM output N = weight last dim; with dim 3 its tile count must divide evenly across ring devices.
     const uint32_t N_tiles = tensor_args.weight_tensor.padded_shape()[-1] / tt::constants::TILE_WIDTH;
     TT_FATAL(
-        N_tiles % attributes.ring_size == 0,
+        attributes.dim == 2 || N_tiles % attributes.ring_size == 0,
         "MM output N_tiles ({}) must be divisible by ring_size ({}).",
         N_tiles,
         attributes.ring_size);
