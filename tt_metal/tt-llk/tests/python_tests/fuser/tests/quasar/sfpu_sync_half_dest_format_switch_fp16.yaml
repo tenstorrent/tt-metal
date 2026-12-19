@@ -1,0 +1,28 @@
+# The reverse of sfpu_sync_half_dest_format_switch, with an SFPU op on both sections: the first leaves
+# Float16_b in Dest bank 0, the second writes Float16 to bank 1. The SFPU op on bank 1 must use Float16.
+# The first SFPU op makes the pin switch from Float16_b to Float16 between two SFPU sections.
+# Add1 changes the value: Float16 data read and written back as Float16_b by Neg would come back unchanged.
+
+dest_acc: false
+
+operands:
+  - {name: a, dims: [32, 32], format: Float16_b}
+  - {name: b, dims: [32, 32], format: Float16_b}
+  - {name: c, dims: [32, 32], format: Float16_b}
+  - {name: d, dims: [32, 32], format: Float16}
+  - {name: e, dims: [32, 32], format: Float16}
+  - {name: f, dims: [32, 32], format: Float16}
+
+operations:
+  - dest_sync: SyncHalf
+    math:
+      - {type: Fpu, operation: Elwadd, unpacker: UnpackerAB, math_fidelity: LoFi, in0: a, in1: b, block_tiles: [1, 1]}
+      - {type: UnarySfpu, operation: Add1, iterations: tile, block_tiles: [1, 1]}
+    pack:
+      - {output: c, packer: Packer, block_tiles: [1, 1]}
+  - dest_sync: SyncHalf
+    math:
+      - {type: Fpu, operation: Elwadd, unpacker: UnpackerAB, math_fidelity: LoFi, in0: d, in1: e, block_tiles: [1, 1]}
+      - {type: UnarySfpu, operation: Add1, iterations: tile, block_tiles: [1, 1]}
+    pack:
+      - {output: f, packer: Packer, block_tiles: [1, 1]}
