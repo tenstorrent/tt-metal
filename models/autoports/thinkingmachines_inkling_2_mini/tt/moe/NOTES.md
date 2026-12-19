@@ -163,6 +163,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 04:15 | Isolate decoder pair scratch | 0.03 | 0.02 | Kept the 24-page QKV and controller ring unchanged. CB56 masks passed native compilation for first and direct low terms without changing the base instruction streams. |
 | 04:18 | Share paired prefill input expansion | 0.10 | 0.06 | Probe only. Both serial and concurrent column schedules compile. The host checked 11,959,488 input pages and unchanged physical layout. |
 | 04:20 | Ordered and folded stage probe | 0.07 | 0.04 | bd25aaca5c passed 550 cases. B16 ordered separate 1654→1130 µs direct. Folded 649→605 µs with repeated expert reuse. |
+| 04:23 | Signed ordered and folded controls | 0.03 | 0.03 | Added a sign-inverted W2 comparison and paired ordered decoder diagnostics. The signed inverse preserved 147,456 CPU values including signed zeros. |
 
 ### Device results on 8f3296e606b
 
@@ -1085,3 +1086,5 @@ Job bd25aaca5c checked visits 0, 5, 18, 23 and 47 on each width and schedule bel
 | Folded | ACT keep mates | 94.1 | 163.9 | 235.8 | 368.6 | 604.9 |
 
 Across 12 ordered and 24 folded visits, the two independent median improvements at B16 would save 7.33 ms before end-to-end overhead and interactions. Only the isolated stages have been measured. B1 keeps its cached ordered route. The folded B2–8 path benefited most from both local readers. At B16, reuse across repeated experts was more valuable.
+
+The decoder probe now accepts `--signed-down` to measure the odd-rank sign convention before comparing to the independent baselines. `--also-pairs` extends `--also-ordered` with row transfers and first or direct low terms on interleaved W13. The multiply count and read floor remain unchanged. The direct decoder measured 26.8–38.2 µs of activation exchange per wave on two B16 visits in bd25aaca5c. Prior row sends took about 10 µs for the same full payload. Target an additional 15–25 µs per wave before any W13 gain.

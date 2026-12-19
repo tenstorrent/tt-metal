@@ -123,6 +123,7 @@ def check(
     parts=(),
     signed_w13=False,
     fold=False,
+    signed_down=False,
 ):
     g = torch.load(root / f"layer_{visit:02d}.pt", weights_only=True)
     packed, factors = scaled_pack(ckpt, VISITS[visit])
@@ -138,6 +139,8 @@ def check(
         values = torch.cat([p[column] for p in packed])
         if signed_w13 and column == 2:
             sign_w13(values)
+        if signed_down and column == 3:
+            values.view(4, -1)[1::2].neg_()
         weights.append(upload(mesh, values, shard=True))
     weights.append(upload(mesh, coeff))
     out = ttnn.allocate_tensor_on_device(
@@ -191,6 +194,11 @@ def check(
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=16)
                 data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
                 partials = data[:, :72].transpose(1, 2).reshape(4, 32, 2304)[:, :rows]
+                if signed_down:
+                    # Undo each odd rank's sign before applying the same
+                    # comparisons. Negation preserves payload equality
+                    # even for the sign bit of zero.
+                    partials[1::2].neg_()
                 records = data[:, 72:].reshape(4, 72, 2, 16, 2, 16).transpose(3, 4).reshape(4, 72, 64, 16)
                 record = records[:, 0, 16 : 16 + rows]
                 timing = records.flatten(2).view(torch.int32)[:, :, 768:].long()
@@ -282,6 +290,10 @@ def main():
     ap.add_argument("--signed-w13", action="store_true")
     ap.add_argument("--fold", action="store_true")
     ap.add_argument(
+        "--signed-down", action="store_true", help="Negate W2 and invert partials on odd tensor-parallel ranks"
+    )
+    ap.add_argument("--also-pairs", action="store_true", help="Compare the ordered gate pairs and row transfers too")
+    ap.add_argument(
         "--also-ordered",
         action="store_true",
         help="Measure independent ordered expert controls before each folded visit",
@@ -289,6 +301,8 @@ def main():
     args = ap.parse_args()
     if args.fold and (args.planes != 8 or args.mask_low or args.parts or args.fine_a or args.expert_sum):
         ap.error("--fold requires ordinary high-only expert masks")
+    if args.also_pairs and not args.also_ordered:
+        ap.error("--also-pairs requires --also-ordered")
     if args.also_ordered and not (
         args.fold
         and args.precise_situ
@@ -483,6 +497,15 @@ def main():
     )
     try:
         validate_grid(mesh, root)
+        prefix = "ROUTE+SINGLE+BLOCK+GROUP+CACHE+AHEAD"
+        wide = prefix + "+WEIGHT_MASK+WIDE_LOAD+"
+        controls = ["base", prefix, wide + "SEPARATE_LOW", wide + "DIRECT_LOW", wide + "SEPARATE_LOW+FIRST_LOW"]
+        if args.also_pairs:
+            controls.append(wide + "SEPARATE_LOW+ROWSEND")
+            for method in ("DIRECT_LOW", "SEPARATE_LOW+FIRST_LOW"):
+                send = wide + method + "+ROWSEND"
+                controls.extend((send, send + "+ORDER_PAIR", send + "+ORDER_PAIR+W2"))
+        print("signed down", args.signed_down, flush=True)
         for visit in args.visits:
             if args.also_ordered:
                 # Each arithmetic order has its own bit-exact baseline.
@@ -494,13 +517,8 @@ def main():
                     ckpt,
                     visit,
                     args.modes,
-                    [
-                        "base",
-                        "ROUTE+SINGLE+BLOCK+GROUP+CACHE+AHEAD",
-                        "ROUTE+SINGLE+BLOCK+GROUP+CACHE+AHEAD+WEIGHT_MASK+WIDE_LOAD+SEPARATE_LOW",
-                        "ROUTE+SINGLE+BLOCK+GROUP+CACHE+AHEAD+WEIGHT_MASK+WIDE_LOAD+DIRECT_LOW",
-                        "ROUTE+SINGLE+BLOCK+GROUP+CACHE+AHEAD+WEIGHT_MASK+WIDE_LOAD+SEPARATE_LOW+FIRST_LOW",
-                    ],
+                    controls,
+                    signed_down=args.signed_down,
                     precise_situ=True,
                     precise_norm=True,
                     batches=args.batches,
@@ -528,6 +546,7 @@ def main():
                 args.parts,
                 args.signed_w13,
                 args.fold,
+                args.signed_down,
             )
     finally:
         ttnn.close_mesh_device(mesh)
