@@ -264,6 +264,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
+  (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
+  100%). The halves ran at different commits (off c466286be3f: interim B=16 MQA; on e880520714b: fused B=16 MQA +
+  kring default), so this is not a sel24 result. RC served job held; mqa_sel24m2 A/Bs default vs default, interim,
+  nokring and sel24 at one snapshot.
 - 06:2xZ warmcheck (5f4ba2d): with RT_LAST, 0 new programs and 0 re-captures after warm-up over the bench pattern and
   all 123 replayed served_warm prefill calls (46 programs / 33 re-captures without it: ttnn.slice keyed on the last
   position, ttnn.concat keyed on input aliasing); last-token hidden bit-identical. RT_LAST + PREFILL_BUCKETS +
