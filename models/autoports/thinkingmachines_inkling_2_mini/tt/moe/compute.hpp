@@ -221,7 +221,14 @@ inline void compute(uint32_t worker) {
 #ifndef INK_MOE_SITU
 #error "INK_MOE_SINGLE requires INK_MOE_SITU"
 #endif
+#ifdef INK_MOE_FOLD_SHORT
+#if !defined(INK_MOE_FOLD) || defined(INK_MOE_RESIDENT)
+#error "Short gate needs at most three rows per expert"
+#endif
+    [[maybe_unused]] constexpr bool single = true;
+#else
     const bool single = count.read_tile_value<uint32_t>(0, 34) == 1;
+#endif
 #elif defined(INK_MOE_SITU)
     constexpr bool single = false;
 #endif
@@ -273,42 +280,49 @@ inline void compute(uint32_t worker) {
 #endif
         }
 #endif
+#ifdef INK_MOE_FOLD_GLU
+            const auto gate_factor = count.read_tile_value<uint32_t>(0, 2 + 2 * wave);
+            const auto down_factor = count.read_tile_value<uint32_t>(0, 3 + 2 * wave);
+            load_scalar_tile<45>(2);
+            ink_folded_gate(gate_factor, down_factor);
+#else
 #ifdef INK_MOE_LOW_X
 #ifdef INK_MOE_DIRECT_LOW
-            ink_select_low_tile(0);
-            ink_select_low_tile(1);
+        ink_select_low_tile(0);
+        ink_select_low_tile(1);
 #endif
-            merge_input_tile<false>(0);
-            merge_input_tile<false>(1);
+        merge_input_tile<false>(0);
+        merge_input_tile<false>(1);
 #endif
 #ifdef INK_MOE_OUTER
-            const auto gate_factor = count.read_tile_value<uint32_t>(0, 2 + 2 * wave);
-            binop_with_scalar_tile_init();
-            mul_unary_tile(0, gate_factor);
-            mul_unary_tile(1, gate_factor);
+        const auto gate_factor = count.read_tile_value<uint32_t>(0, 2 + 2 * wave);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, gate_factor);
+        mul_unary_tile(1, gate_factor);
 #endif
-            // Uses 4*tanh(g/4) * sigmoid(g) * 25*tanh(u/25).
+        // Uses 4*tanh(g/4) * sigmoid(g) * 25*tanh(u/25).
 #ifdef INK_MOE_SITU
-            ink_situ_tile(single);
+        ink_situ_tile(single);
 #else
-            situ_glu_tile_init();
-            situ_glu_tile(0, 1, 0);
+        situ_glu_tile_init();
+        situ_glu_tile(0, 1, 0);
 #endif
-            load_scalar_tile<45>(2);
-            mul_binary_tile_init();
-            mul_binary_tile(0, 2, 0);
+        load_scalar_tile<45>(2);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 2, 0);
 #ifdef INK_MOE_OUTER
-            const auto down_factor = count.read_tile_value<uint32_t>(0, 3 + 2 * wave);
-            binop_with_scalar_tile_init();
-            mul_unary_tile(0, down_factor);
+        const auto down_factor = count.read_tile_value<uint32_t>(0, 3 + 2 * wave);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, down_factor);
 #endif
 #ifdef INK_MOE_LOW_A
-            ink_residual_tile<true>(0);
+        ink_residual_tile<true>(0);
+#endif
 #endif
 #ifdef INK_MOE_FOLD_ACT
             fold::emit_activation(code);
 #else
-            store_tiles<46>();
+        store_tiles<46>();
 #endif
 #ifdef INK_MOE_TRIM
         }
@@ -319,7 +333,7 @@ inline void compute(uint32_t worker) {
         // project_into. The generic receive path always pushes 72 tiles.
         activation.wait_front(live * 9 <= prefix ? 72 : pushed);
 #elif defined(INK_MOE_PUSH)
-            activation.wait_front(pushed);
+        activation.wait_front(pushed);
 #else
         activation.wait_front(72);
 #endif
@@ -327,37 +341,37 @@ inline void compute(uint32_t worker) {
         fold::narrow_down(wave, waves, live);
         activation.pop_front(72);
 #else
-            tile_regs_acquire();
+        tile_regs_acquire();
 #if defined(INK_MOE_SUM) && INK_MOE_SUM != 3
-            if (wave == 0) {
-                // Matmul can start from cleared DST. The first SFPU
-                // addition needs the previous sum explicitly written.
-                DataflowBuffer initial(49);
-                initial.reserve_back(1);
+        if (wave == 0) {
+            // Matmul can start from cleared DST. The first SFPU
+            // addition needs the previous sum explicitly written.
+            DataflowBuffer initial(49);
+            initial.reserve_back(1);
 #ifdef TRISC_PACK
-                auto* p = reinterpret_cast<uint32_t*>(initial.get_write_ptr() << 4);
-                const auto zero = __riscv_vmv_v_x_u32m8(0, 32);
-                for (unsigned j = 0; j < 1024; j += 32) {
-                    __riscv_vse32_v_u32m8(p + j, zero, 32);
-                }
-#endif
-                initial.push_back(1);
+            auto* p = reinterpret_cast<uint32_t*>(initial.get_write_ptr() << 4);
+            const auto zero = __riscv_vmv_v_x_u32m8(0, 32);
+            for (unsigned j = 0; j < 1024; j += 32) {
+                __riscv_vse32_v_u32m8(p + j, zero, 32);
             }
-            load_scalar_tile<49>(0);
+#endif
+            initial.push_back(1);
+        }
+        load_scalar_tile<49>(0);
 #else
-            if (wave != 0) {
+        if (wave != 0) {
 #ifdef INK_MOE_DIRECT_LOW
-                DataflowBuffer prior(49);
-                prior.wait_front(1);
-                reconfig_data_format_srca(49);
-                copy_init(49);
-                copy_tile(49, 0, 0);
-                copy_tile(49, 0, 2);
-                prior.pop_front(1);
+            DataflowBuffer prior(49);
+            prior.wait_front(1);
+            reconfig_data_format_srca(49);
+            copy_init(49);
+            copy_tile(49, 0, 0);
+            copy_tile(49, 0, 2);
+            prior.pop_front(1);
 #else
-                load_scalar_tile<49>(0);
+            load_scalar_tile<49>(0);
 #endif
-            }
+        }
 #endif
 #ifdef INK_MOE_PLANES
         init_precise<47, 48>();

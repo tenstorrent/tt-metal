@@ -62,6 +62,44 @@ __attribute__((noinline)) void ink_situ(unsigned, unsigned, unsigned) {
         }
     }
 }
+#ifdef INK_MOE_FOLD_GLU
+#if !defined(INK_MOE_FOLD_SHORT) || !defined(INK_MOE_FOLD) || defined(INK_MOE_RESIDENT) || !defined(INK_MOE_OUTER) || \
+    defined(INK_MOE_FINE_A)
+#error "Combined gate requires scaled, folded decoder products"
+#endif
+// A decoder destination has at most three valid rows. Keep the two
+// BF16 input terms separate up to this point. Scalar arguments carry
+// the unrounded FP32 factors. Tile two supplies the route weights.
+template <int N>
+__attribute__((noinline)) void folded_situ(unsigned, unsigned, unsigned, unsigned gate, unsigned down) {
+#pragma GCC unroll 2
+    for (int i = 0; i < N; ++i) {
+        const sfpi::vFloat factor = sfpi::as<sfpi::vFloat>(sfpi::vUInt(gate));
+        sfpi::vFloat g = sfpi::vFloat(sfpi::dst_reg[i]) + sfpi::vFloat(sfpi::dst_reg[16 + i]);
+        sfpi::vFloat u = sfpi::vFloat(sfpi::dst_reg[32 + i]) + sfpi::vFloat(sfpi::dst_reg[48 + i]);
+        sfpi::dst_reg[i] = g * factor;
+        sfpi::dst_reg[32 + i] = u * factor;
+    }
+    for (int i = 0; i < N; ++i) {
+        sfpi::vFloat g = sfpi::dst_reg[0];
+        sfpi::vFloat sig = _situ_glu_sigmoid_<true>(g);
+        sfpi::vFloat a = 4.f * ink_tanh(g * 0.25f) * sig;
+        sfpi::vFloat u = sfpi::dst_reg[32];
+        sfpi::vFloat value = a * (25.f * ink_tanh(u * 0.04f));
+        sfpi::vFloat route = sfpi::dst_reg[64];
+        const sfpi::vFloat factor = sfpi::as<sfpi::vFloat>(sfpi::vUInt(down));
+        sfpi::vFloat result = (value * route) * factor;
+        sfpi::vFloat rounded = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        sfpi::dst_reg[0] = rounded;
+        sfpi::dst_reg[16] = result - rounded;
+        sfpi::dst_reg++;
+    }
+#pragma GCC unroll 6
+    for (int i = N; i < 8; ++i) {
+        sfpi::dst_reg++;
+    }
+}
+#endif
 }  // namespace ckernel::sfpu
 #endif
 
@@ -81,4 +119,10 @@ inline void ink_situ_tile([[maybe_unused]] bool single = false) {
 #endif
     MATH((SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_situ, (8), 0, 1, 0, mode)));
 }
+#ifdef INK_MOE_FOLD_GLU
+__attribute__((noinline)) inline void ink_folded_gate([[maybe_unused]] unsigned gate, [[maybe_unused]] unsigned down) {
+    MATH((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::ink_situ_init)));
+    MATH((SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, folded_situ, (2), 0, 1, 0, VectorMode::R, gate, down)));
+}
+#endif
 }  // namespace ckernel

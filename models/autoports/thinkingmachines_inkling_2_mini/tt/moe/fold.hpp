@@ -52,7 +52,18 @@ __attribute__((noinline)) void expand(
         const unsigned base = (t >> 1) * 256 + (t & 1) * 64;
         for (unsigned off = 0; off < tiles * 512; off += 512) {
             for (unsigned f = 0; f < 256; f += 128) {
-#ifdef INK_MOE_FOLD_COOP
+#ifdef INK_MOE_FOLD_LINE
+                // Compact rows use contiguous face lines. Row exchange
+                // also places its nine compact stripes consecutively.
+#ifdef INK_MOE_ROWSEND
+                const unsigned stripe = Compact ? off / 16 * INK_MOE_LINE_ROWS : off;
+#else
+                const unsigned stripe = off;
+#endif
+                const unsigned face = Compact ? f / 16 * INK_MOE_LINE_ROWS : f;
+                const uint32_t* p = src + stripe + face + 8 * input;
+                constexpr unsigned low_offset = Compact ? 16 * INK_MOE_LINE_ROWS : 256;
+#elif defined(INK_MOE_FOLD_COOP)
 #if !defined(INK_MOE_FOLD_GRID) || !defined(INK_MOE_FOLD_LOCAL) || INK_MOE_FOLD_COOP < 1 || INK_MOE_FOLD_COOP > 3
 #error "Local row-major expansion needs a private input and a separate down projection"
 #endif
@@ -361,7 +372,12 @@ inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
         matmul_block_k<true>(47, 48, slot * 9, 0, 0, 0, 1, 1, 9, 9, 1);
 #else
         for (unsigned k = 0; k < 9; k += 3) {
-            product<true, 3, 1, 48>(addr + 2048 * (9 * slot + k), code, k, 0);
+#if defined(INK_MOE_FOLD_LINE) && defined(INK_MOE_ROWSEND)
+            constexpr unsigned stride = 128 * INK_MOE_LINE_ROWS;
+#else
+            constexpr unsigned stride = 2048;
+#endif
+            product<true, 3, 1, 48>(addr + stride * (9 * slot + k), code, k, 0);
         }
 #endif
         wt.pop_front(9);

@@ -17,6 +17,31 @@
 namespace ink::moe {
 using Words = volatile tt_l1_ptr uint32_t*;
 
+#ifdef INK_MOE_FOLD_LINE
+#if !defined(INK_MOE_LINE_ROWS) || INK_MOE_LINE_ROWS < 1 || INK_MOE_LINE_ROWS > 3 || !defined(INK_MOE_FOLD) || \
+    defined(INK_MOE_FOLD_ACT) || defined(INK_MOE_PACKET) || defined(INK_MOE_FORWARD)
+#error "Compact face reads require one to three unexpanded folded rows"
+#endif
+constexpr unsigned line_bytes = 128 * INK_MOE_LINE_ROWS;
+inline void compact_faces(uint32_t destination, uint32_t source) {
+    auto* out = reinterpret_cast<Words>(destination);
+    auto* input = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(source);
+    for (unsigned f = 0; f < 4; ++f) {
+        for (unsigned row = 0; row < INK_MOE_LINE_ROWS; ++row) {
+            uint32_t v[8];
+#pragma GCC unroll 8
+            for (unsigned i = 0; i < 8; ++i) {
+                v[i] = input[128 * f + 8 * row + i];
+            }
+#pragma GCC unroll 8
+            for (unsigned i = 0; i < 8; ++i) {
+                out[8 * (f * INK_MOE_LINE_ROWS + row) + i] = v[i];
+            }
+        }
+    }
+}
+#endif
+
 // Each row owner gets 128 unbiased scores followed by 128 biased scores.
 // Use a monotone integer key on the latter. Strict comparisons break ties
 // by smaller expert index. The selected raw scores are still full FP32.
@@ -180,6 +205,11 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
     if (rows <= 16) {
         gathered.reserve_back(72);
         noc.async_write_zeros(gathered, 72 * 2048);
+#ifdef INK_MOE_FOLD_SHORT
+        // The same scale tile rotates once per wave. Initialize the
+        // inactive rows once, while routing is still in flight.
+        noc.async_write_zeros(scales, 4096);
+#endif
         noc.write_zeros_l1_barrier();
     }
 #endif
@@ -437,7 +467,14 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             scales.reserve_back(1);
             const auto tile = reinterpret_cast<Words>(scales.get_write_ptr());
             const auto scale = matrix + 32 * (wave * 8 + stripe / 9);
+#ifdef INK_MOE_FOLD_SHORT
+#if !defined(INK_MOE_FOLD) || !defined(INK_MOE_EARLY)
+#error "The reduced scale copy requires early folded decode"
+#endif
+            for (uint32_t row = 0; row < 3; ++row) {
+#else
             for (uint32_t row = 0; row < 32; ++row) {
+#endif
 #ifdef INK_MOE_FOLD
                 const uint32_t value = row < 3 ? scale[row] : 0;
 #else
@@ -472,13 +509,21 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #ifdef INK_MOE_TRIM
         }
 #endif
+#ifdef INK_MOE_FOLD_LINE
+        // Two compact stripes at the end of the six-page routing
+        // scratch remain outside even the longest 128-slot schedule.
+        const uint32_t line = base + 6 * 4096 - (2 - wave % 2) * line_bytes;
+        if (active) {
+            compact_faces(line, source.get_read_ptr());
+        }
+#endif
         mark(6 + wave * 3);
 #ifdef INK_MOE_PUSH
         if (rows == 1) {
             // Early producers publish only the first row of each active
             // face into disjoint tiles of the reserved receive buffers.
 #ifdef INK_MOE_LOW_A
-            constexpr uint32_t faces = 4;
+            [[maybe_unused]] constexpr uint32_t faces = 4;
 #else
             constexpr uint32_t faces = 2;
 #endif
@@ -486,7 +531,14 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 const uint32_t dst = gathered.get_write_ptr() + stripe * 2048;
                 for (uint32_t j = 0; j < 72; ++j) {
                     const uint32_t peer = (j + worker) % 72;
-#ifdef INK_MOE_PACKET
+#ifdef INK_MOE_FOLD_LINE
+                    noc.async_write(
+                        UnicastEndpoint{},
+                        UnicastEndpoint{},
+                        line_bytes,
+                        {.addr = line},
+                        {.noc_x = x0 + column(peer), .noc_y = y0 + peer / 9, .addr = dst});
+#elif defined(INK_MOE_PACKET)
                     const uint32_t src = source.get_read_ptr();
                     noc_async_write_one_packet_set_state(get_noc_addr(x0 + column(peer), y0 + peer / 9, dst), 32);
 #pragma GCC unroll 4
@@ -528,7 +580,14 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 for (uint32_t j = 0; j < n; ++j) {
                     const uint32_t tail_index = (j + worker) % n;
                     const uint32_t peer = exchange_rows(first + tail_index);
-#ifdef INK_MOE_PACKET
+#ifdef INK_MOE_FOLD_LINE
+                    noc.async_read(
+                        UnicastEndpoint{},
+                        gathered,
+                        line_bytes,
+                        {.noc_x = x0 + column(peer), .noc_y = y0 + peer / 9, .addr = line},
+                        {.offset_bytes = tail_index * 2048});
+#elif defined(INK_MOE_PACKET)
                     const uint32_t src = source.get_read_ptr();
                     const uint32_t dst = gathered.get_write_ptr() + tail_index * 2048;
                     noc_async_read_one_packet_set_state(get_noc_addr(x0 + column(peer), y0 + peer / 9, src), 32);
@@ -604,7 +663,11 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         }
         barrier(scheduled + 72 * (2 * wave + 2), 4 + 2 * wave);
 #elif defined(INK_MOE_ROWCAST) || defined(INK_MOE_ROWSEND)
+#ifdef INK_MOE_FOLD_LINE
+        constexpr uint32_t row_bytes = 9 * line_bytes;
+#else
         constexpr uint32_t row_bytes = 9 * 2048;
+#endif
 #ifdef INK_MOE_FORWARD
         const uint32_t slot = gathered.get_write_ptr() + (worker / 9) * row_bytes;
 #else
@@ -622,6 +685,17 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         const uint32_t xc = x0 + column(worker);
         const uint32_t yc = y0 + worker / 9;
         if (active) {
+#ifdef INK_MOE_FOLD_LINE
+            const uint32_t dst = slot + (worker % 9) * line_bytes;
+            for (uint32_t j = 0; j < 9; ++j) {
+                noc.async_write(
+                    UnicastEndpoint{},
+                    UnicastEndpoint{},
+                    line_bytes,
+                    {.addr = line},
+                    {.noc_x = x0 + column(worker + j), .noc_y = yc, .addr = dst});
+            }
+#else
             const uint32_t dst = slot + (worker % 9) * 2048;
 #ifdef INK_MOE_ROWSEND
             for (uint32_t j = 0; j < 9; ++j) {
@@ -653,6 +727,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             };
             send(x0, x0 + 6);
             send(x0 + 9, x0 + 10);
+#endif
 #endif
             noc.async_write_barrier();
 #ifdef INK_MOE_FORWARD
@@ -707,6 +782,17 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
 #else
         barrier(scheduled + 72 * (wave + 1), 3 + wave);
         mark(7 + wave * 3);
+#ifdef INK_MOE_FOLD_LINE
+        for (unsigned j = 0; j < live * 9; ++j) {
+            const unsigned peer = (j + worker) % (live * 9);
+            noc.async_read(
+                UnicastEndpoint{},
+                gathered,
+                line_bytes,
+                {.noc_x = x0 + column(peer), .noc_y = y0 + peer / 9, .addr = line},
+                {.offset_bytes = peer * 2048});
+        }
+#else
 #ifdef INK_MOE_FOLD_ACT
         constexpr uint32_t bytes = 2048;
 #elif defined(INK_MOE_LOW_A)
@@ -740,6 +826,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             }
 #endif
         }
+#endif
         noc.async_read_barrier();
 #endif
         gathered.push_back(72);

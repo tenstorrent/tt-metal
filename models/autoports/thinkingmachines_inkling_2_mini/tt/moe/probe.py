@@ -81,6 +81,19 @@ def program(
     coords, cores = workers(72)
     assert 1 <= rows <= 32
     copies = (*FP32_COPIES, 42) if "GROUP" in diagnostic else FP32_COPIES
+    if "FOLD_LINE" in diagnostic:
+        unsafe = {"FOLD_ACT", "RELAY", "ROWCAST", "PACKET", "FORWARD", "COLUMNSEND"}
+        if (
+            not {"FOLD", "FOLD_PAIR"}.issubset(diagnostic)
+            or unsafe.intersection(diagnostic)
+            or {"FOLD_PUSH", "ROWSEND"}.issubset(diagnostic)
+            or not 1 <= rows <= 16
+        ):
+            raise ValueError("Compact faces need one to three ordinary folded rows with direct or row unicast")
+    if "FOLD_SHORT" in diagnostic and not ({"FOLD", "SINGLE", "SITU"}.issubset(diagnostic) and early):
+        raise ValueError("The short gate needs early folded SiTU")
+    if "FOLD_GLU" in diagnostic and "FOLD_SHORT" not in diagnostic:
+        raise ValueError("The combined gate needs short SiTU")
     if "FOLD_PUSH" in diagnostic and (
         not {"FOLD", "PUSH", "FOLD_PAIR"}.issubset(diagnostic) or "FOLD_ACT" in diagnostic or not early or rows != 1
     ):
@@ -119,6 +132,8 @@ def program(
     if early and writer_rows:
         flags.append(("INK_MOE_EARLY", "1"))
     flags.extend(("INK_MOE_" + name, "1") for name in diagnostic)
+    if "FOLD_LINE" in diagnostic:
+        flags.append(("INK_MOE_LINE_ROWS", str(min(rows, 3))))
     extra = [addresses[2]] if writer_rows else []
     scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
     if "FOLD_BURST" in diagnostic:

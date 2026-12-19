@@ -144,6 +144,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 03:06 | Adjacent W2 partials and two triples per activation read | 0.085 | 0.060 | Host emulation verified 1,114,112 coefficient pairs and balanced FP32 reductions in 7,680 slots. Native builds passed with both modes and the control matched all five instruction streams. |
 | 03:07 | 2c22ddcfa7, full folded prefill schedule sweep with signed TP | 0.065 | 0.0524 | All 320 prefill comparisons and 528 grouped decoder calls passed. Sharing W2 reduced median 2048-row time to 21.608 ms from 27.959 ms with private pipelined operands. |
 | 03:10 | Integrate optional INK_WIDE_FOLD_DOWN | 0.035 | 0.019 | Graph and launcher signatures passed host validation. All 3,360 visit schedules passed including late and compact expert drops. |
+| 03:15 | Compact decoder face reads and four-row folded gate diagnostics | 0.095 | 0.073 | Seven native variants built, all five control instruction streams and 92 common sigmoid and tanh operations matched. Host emulation verified 1,797,120 pairs of 32-bit activation words. |
 
 ### Device results on 8f3296e606b
 
@@ -914,3 +915,9 @@ Probe 2c22ddcfa7 included the 16-worker decoder router, one prefill router bank,
 | Shared W2 | 0.190 | 0.813 | 1.394 | 2.226 | 3.885 | 6.409 | 11.472 | 21.608 |
 
 The pipelined handoff alone was near the measurement spread at 2048 rows. Shared W2 spent 1.484 ms on routing, 0.289 on dispatch, 14.605 on W13 and 5.025 on W2. The independent matrix floor for the two projections remains 5.65 ms on visit 0. Adding `INK_WIDE_FOLD_DOWN` to `INK_MOE_FOLD` enables only W2 sharing and grouped scalar issue. Compact or late visits that discard folded projection masks also drop this option. No default or decoder arithmetic changes.
+
+### Compact activation lines and four-row gates
+
+The high and low activations of a folded slot occupy at most three rows of each face. The optional FOLD_LINE diagnostic in the precision probe combines them into a contiguous 128, 256 or 384 byte message for B1, B2 and larger batches. The last two such messages fit in the unused tail of the routing scratch. At B1 this reduces the command count per full gather from 288 to 72 and keeps the 9 KiB payload. The compact row-unicast variant uses a contiguous nine-stripe destination at each stage and transfers at most 27 KiB per receiver. Its endpoint floor at B4 is 0.64 µs compared with 3.41 µs for nine full tiles per row. The consumer still needs to form the sparse rows before multiplication. Target a B1 saving of 3 µs and a B2–4 saving of 4 µs per full wave.
+
+FOLD_SHORT enables the four-row SiTU for every folded decoder slot and initializes unused scale rows only once. FOLD_GLU additionally applies both input corrections, the gate and up scales, nonlinearity, route weight, down scale and residual split in one callback. It keeps the same rounding points. The native callback contains no stack loads or stores. All 92 checked SFPU sigmoid and tanh operations and operands match the existing four-row gate. Processing two vectors per face instead of eight saves twelve such iterations, or about 0.82 µs of SFPU issue per wave before the combined callback removes additional handoffs. Target 1–3 µs per wave at B2–16. The experiments use no additional CBs and are confined to the precision probe.

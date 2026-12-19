@@ -286,6 +286,21 @@ def main():
         if {"FOLD_PAIR", "FOLD_ACT"}.intersection(flags) and not args.fold:
             ap.error("FOLD_PAIR and FOLD_ACT require --fold")
         allowed = {"ROUTE", "SINGLE", "BLOCK", "GROUP", "FOLD_PAIR", "FOLD_ACT"}
+        if "FOLD_SHORT" in flags:
+            if not (args.fold and args.precise_situ and "SINGLE" in flags):
+                ap.error("FOLD_SHORT requires --fold, SINGLE and --precise-situ")
+            allowed.update({"FOLD_SHORT", "FOLD_GLU"})
+        if "FOLD_GLU" in flags and "FOLD_SHORT" not in flags:
+            ap.error("FOLD_GLU requires FOLD_SHORT")
+        if "FOLD_LINE" in flags:
+            if (
+                not args.fold
+                or "FOLD_PAIR" not in flags
+                or flags.intersection({"FOLD_ACT", "FORWARD", "ROWCAST", "RELAY", "PACKET"})
+                or {"FOLD_PUSH", "ROWSEND"}.issubset(flags)
+            ):
+                ap.error("FOLD_LINE requires unexpanded folded pairs with direct or row unicast")
+            allowed.update({"FOLD_LINE", "ROWSEND"})
         if "FOLD_BURST" in flags and not (args.fold and "FOLD_PAIR" in flags):
             ap.error("FOLD_BURST needs --fold and FOLD_PAIR")
         if "FOLD_ROLL" in flags and "FOLD_BURST" not in flags:
@@ -358,6 +373,9 @@ def main():
                 "FOLD_PUSH",
                 "FOLD_BURST",
                 "FOLD_ROLL",
+                "FOLD_LINE",
+                "FOLD_SHORT",
+                "FOLD_GLU",
                 "SEPARATE_LOW",
                 "FIRST_LOW",
                 "DIRECT_LOW",
