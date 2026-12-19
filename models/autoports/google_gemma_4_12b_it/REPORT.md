@@ -187,7 +187,7 @@ Latest: commit 7ae833eb828 (prefill PN + PQ + GeGLU; `logs/served_acc_7ae833eb82
 | math 15-883 | 0.0030 | 0.0088 | 0.989 | 0.0008 / 0.0035 / 0.9950 |
 | long32k 32767-33022 | 0.0073 | 0.0399 | 0.969 | (all model-written) |
 
-Same table, to every printed digit, at 0c011a21318 and at 42edf7aa051 (decode kernels since then bit-identical; prefill
+Same table, to every printed digit, on the release build with the prefill-order fix (5ddf6fcc40a, `logs/sa_g25.log`, `logs/served_acc_5ddf6fcc40a.json`; prefill 32768 tokens in 6.0 s), at 0c011a21318 and at 42edf7aa051 (decode kernels since then bit-identical; prefill
 L1 outputs bit-identical; `logs/v16_sa_bw8.log`). Equal to or better than 0de775d7a00 everywhere except code's KL mean (0.0158 -> 0.0178, while its top-1 rose 0.966 ->
 0.975 and model-written top-1 0.975 -> 0.985). Long positions stay within a point of short ones.
 
