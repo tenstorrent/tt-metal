@@ -1,4 +1,4 @@
-STATUS: current item: long evals on the release build 6990f49266a (tau2 airline/retail/telecom, GPQA-198, swe-short) | started at: 2026-12-19T07:20Z | next item: eval accounting and reply scans, then bit-identical speed work (P4 all-reduce over both links) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
+STATUS: current item: long evals on 6990f49266a (GPQA-198 running, swe-short next) + serving-defect fix 5ddf6fcc40a queued for validation and a tau2 rerun with thinking kept | started at: 2026-12-19T07:20Z | next item: val25 (adapter test 4c, API, probe, GPQA-10, tau2 with --preserve-thinking) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
