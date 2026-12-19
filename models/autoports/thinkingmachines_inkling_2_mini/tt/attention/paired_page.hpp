@@ -9,10 +9,13 @@
 #endif
 namespace ink::attn::wide {
 #if defined(INK_DEFER_STATS) && defined(TRISC_PACK) && defined(__riscv_vector)
-__attribute__((noinline)) inline void delayed_statistics(unsigned step, unsigned address, unsigned crossing) {
+__attribute__((noinline)) inline void delayed_statistics(
+    unsigned step, unsigned address, unsigned crossing, unsigned page_base) {
     auto& state = *reinterpret_cast<Ordered*>(address);
     unsigned stripe = step % 32;
-    auto stats = reinterpret_cast<const uint32_t*>(DataflowBuffer(acc_b).get_tile_address(4));
+    // The address came from the previous three-TRISC handshake. These
+    // five contiguous FP32 tiles stay live through the value product.
+    auto stats = reinterpret_cast<const uint32_t*>(page_base) + 4 * 1024;
     for (unsigned i = 0; i < 32; ++i) {
         auto peak = stats[tile_offset(i, 1)];
         state.next[i] = peak;
@@ -36,7 +39,7 @@ __attribute__((noinline)) inline void delayed_statistics(unsigned step, unsigned
 #endif
 // A whole 32-row query block is aligned within a page. All rows
 // agree on the destination stripe and whether it needs rescaling.
-inline void paired_probabilities(
+inline unsigned paired_probabilities(
     unsigned step, [[maybe_unused]] unsigned address, [[maybe_unused]] unsigned crossing, Meter& meter) {
     const unsigned stripe = step % 32;
     const bool fresh = step < 32;
@@ -188,10 +191,15 @@ inline void paired_probabilities(
     totals.pop_front(5);
 #endif
     meter.stage(6);
+    return base;
 }
 
 inline void paired_values(
-    unsigned step, [[maybe_unused]] unsigned address, [[maybe_unused]] unsigned crossing, Meter& meter) {
+    unsigned step,
+    [[maybe_unused]] unsigned address,
+    [[maybe_unused]] unsigned crossing,
+    Meter& meter,
+    [[maybe_unused]] unsigned page_base) {
     DataflowBuffer pr(masks), scales(max_a);
     const unsigned start = step % 32 * 4;
 #ifdef INK_KEEP_STRIPE
@@ -206,7 +214,7 @@ inline void paired_values(
     matmul_four<masks, values, 24, 4, false, true>();
     meter.stage(7);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-    delayed_statistics(step, address, crossing);
+    delayed_statistics(step, address, crossing, page_base);
 #endif
     meter.stage(8);
     if (step >= 32) {

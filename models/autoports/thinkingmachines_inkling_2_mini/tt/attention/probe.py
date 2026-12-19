@@ -111,6 +111,7 @@ def build(
                 float_ring=float_ring,
                 tiny_heads="INK_TINY_HEADS" in extra,
                 cache_heads="INK_HEAD_CACHE" in extra,
+                prefetch_heads="INK_PREFETCH_HEAD_PLANES" in extra,
             ),
             *([buffer(cores, 29, ttnn.uint32, 1)] if clocks else []),
         ],

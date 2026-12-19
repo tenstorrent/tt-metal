@@ -227,9 +227,9 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
         if (same_page && (initial_pages || step >= 9)) {
             q.wait_front(vector_tiles);
             meter.begin();
-            paired_probabilities(step, storage.get_write_ptr() << 4, crossing, meter);
+            auto base = paired_probabilities(step, storage.get_write_ptr() << 4, crossing, meter);
             meter.lap(6);
-            paired_values(step, storage.get_write_ptr() << 4, crossing, meter);
+            paired_values(step, storage.get_write_ptr() << 4, crossing, meter, base);
             meter.lap(7);
             continue;
         }

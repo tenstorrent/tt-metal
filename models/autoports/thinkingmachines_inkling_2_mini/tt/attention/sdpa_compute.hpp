@@ -104,12 +104,16 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
     } else
 #endif
     {
+#if defined(INK_FLOAT_ATTN) && !defined(INK_UNSPLIT_QK)
+        const auto plane_base = PlaneInput<A, B, Transpose>::base();
+#endif
         for (unsigned k = 0; k < K; ++k) {
 #if defined(INK_FLOAT_ATTN) && !defined(INK_UNSPLIT_QK)
 #ifdef INK_BURST_PAIR
-            high_product<A, B, Transpose>(direct_store ? k : start + k, burst_values ? burst::value_row(k) : k * 4);
+            high_product<A, B, Transpose>(
+                direct_store ? k : start + k, burst_values ? burst::value_row(k) : k * 4, plane_base);
 #else
-            high_product<A, B, Transpose>(direct_store ? k : start + k, k * 4);
+            high_product<A, B, Transpose>(direct_store ? k : start + k, k * 4, plane_base);
 #if defined(INK_BYTE_KV) && !defined(INK_KV_WINDOW) && defined(TRISC_PACK) && defined(__riscv_vector)
             if constexpr (stage_codes) {
                 // Unpack can stream this group of high planes while PACK

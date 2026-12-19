@@ -119,7 +119,7 @@ def main():
     parser.add_argument("--corners", action="store_true")
     parser.add_argument("--rhs-lsb", action="store_true")
     parser.add_argument("--stages", action="store_true")
-    parser.add_argument("--exp8", nargs="+", choices=("staged", "defer", "native", "clocks"))
+    parser.add_argument("--exp8", nargs="+", choices=("staged", "defer", "native", "clocks", "ahead_pv"))
     args = parser.parse_args()
     if args.corners and not args.resumed:
         parser.error("--corners requires --resumed")

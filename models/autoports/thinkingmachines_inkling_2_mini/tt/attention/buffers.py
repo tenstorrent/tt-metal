@@ -8,10 +8,20 @@ from ..layer import buffer
 
 
 def attention_buffers(
-    cores, *, fixed=False, low_gate=False, paired=False, float_ring=False, tiny_heads=False, cache_heads=False
+    cores,
+    *,
+    fixed=False,
+    low_gate=False,
+    paired=False,
+    float_ring=False,
+    tiny_heads=False,
+    cache_heads=False,
+    prefetch_heads=False,
 ):
     if tiny_heads and not (paired and float_ring and low_gate and fixed):
         raise ValueError("Tiny-head buffers require paired precision control")
+    if prefetch_heads and not tiny_heads:
+        raise ValueError("Prefetched planes require 8x32 operands")
     if cache_heads and not tiny_heads:
         raise ValueError("Cached query heads require 8x32 operands")
     tile = ttnn.TileDescriptor(ttnn.Tile((8, 32))) if tiny_heads else None
@@ -32,7 +42,7 @@ def attention_buffers(
         # PACK finishes reading the previous PV before splitting the
         # next operands. All plane reads retire before PV packing.
         return ttnn.CBDescriptor(
-            total_size=4 * (1024 if tiny_heads else 4096),
+            total_size=(8 if prefetch_heads else 4) * (1024 if tiny_heads else 4096),
             core_ranges=cores,
             format_descriptors=(
                 [

@@ -119,6 +119,7 @@ def run(
         and (not {"scaled", "coeff"}.intersection(float_options) or {"row", "cross"}.issubset(float_options))
         and ("keep" not in float_options or "defer" in float_options)
         and ("clocks" not in float_options or (profile and "defer" in float_options))
+        and ("ahead_pv" not in float_options or {"cross", "cast", "double"}.issubset(float_options))
         and ("row" not in float_options or {"tile", "cast"}.issubset(float_options))
         and not {"merge32", "merge64"}.issubset(float_options)
         and set(float_options).issubset(
@@ -146,6 +147,7 @@ def run(
                 "coeff",
                 "keep",
                 "clocks",
+                "ahead_pv",
             }
         )
     ):

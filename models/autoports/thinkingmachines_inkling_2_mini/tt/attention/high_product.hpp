@@ -215,8 +215,46 @@ constexpr bool plane_mop = true;
 #else
 constexpr bool plane_mop = false;
 #endif
+// The probability and query buffers have four contiguous high tiles.
+// Get their base once per product, outside the loop that consumes planes.
+// This lets PACK create the next group while UNPACK uses the current one.
+template <unsigned A, unsigned B, bool Transpose>
+struct PlaneInput {
+#ifdef INK_SPLIT_PV
+    static constexpr unsigned input = A == 8 && !Transpose ? 19 : A;
+#else
+    static constexpr unsigned input = A;
+#endif
+#ifdef INK_PREFETCH_PLANES
+    static constexpr bool prefetch = A == 8 && !Transpose;
+#elif defined(INK_PREFETCH_HEAD_PLANES)
+#ifndef INK_TINY_HEADS
+#error "Head-plane prefetch requires the tiny operand layout"
+#endif
+#ifdef INK_HEAD_CACHE
+    static constexpr bool prefetch = A == 25;
+#else
+    static constexpr bool prefetch = A == 25 || (A == 18 && B == 21);
+#endif
+#else
+    static constexpr bool prefetch = false;
+#endif
+    static unsigned base() {
+        if constexpr (prefetch) {
+            return DataflowBuffer(input).get_tile_address(0);
+        }
+        return 0;
+    }
+    static unsigned address(unsigned base_address, unsigned tile) {
+        if constexpr (prefetch) {
+            constexpr unsigned bytes = input == 19 ? 4096 : head_elements * 2;
+            return base_address + tile * bytes;
+        }
+        return DataflowBuffer(input).get_tile_address(tile);
+    }
+};
 template <unsigned A, unsigned B, bool Transpose, unsigned Columns = 4>
-inline void high_product(unsigned activation, unsigned weights) {
+inline void high_product(unsigned activation, unsigned weights, unsigned base) {
 #ifdef INK_HEAD_CACHE
     if constexpr (A == 18 && Transpose) {
         const unsigned index = B == 23 ? 4 : activation;
@@ -235,12 +273,7 @@ inline void high_product(unsigned activation, unsigned weights) {
     }
 #endif
     DataflowBuffer planes(59);
-#ifdef INK_SPLIT_PV
-    constexpr unsigned input = A == 8 && !Transpose ? 19 : A;
-#else
-    constexpr unsigned input = A;
-#endif
-    [[maybe_unused]] auto source = DataflowBuffer(input).get_tile_address(activation);
+    [[maybe_unused]] auto source = PlaneInput<A, B, Transpose>::address(base, activation);
     planes.reserve_back(8);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_SPLIT_PV

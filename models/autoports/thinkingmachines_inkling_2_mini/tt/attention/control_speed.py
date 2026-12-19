@@ -99,6 +99,9 @@ def compare(mesh, checkpoint, data, visit, start, failures, pipeline, tiles, inn
             (*row, "defer"),
             (*row, "staged", "defer"),
             (*row, "staged", "defer", "native"),
+            (*row, "ahead_pv"),
+            (*row, "staged", "defer", "ahead_pv"),
+            (*row, "staged", "defer", "native", "ahead_pv"),
         )
     elif inner:
         prefix = (*merged, "exp8", "cast", "mop", "double", "rel", "ahead", "tile", "bias", "fold")
