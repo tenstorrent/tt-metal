@@ -28,6 +28,7 @@ class Compare(unittest.TestCase):
             ("mixer", 1, 32768),
             ("joint", 1, 32768),
             ("prior", 1, 32768),
+            ("next_input", 1, 32768),
         ]:
             stages = [
                 SimpleNamespace(
@@ -46,6 +47,7 @@ class Compare(unittest.TestCase):
                     cache_level=None,
                     ahead=None,
                     prior=None,
+                    next_input=None,
                 )
                 for _ in range(28)
             ]

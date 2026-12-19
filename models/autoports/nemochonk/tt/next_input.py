@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Stage a protected GDP input stripe after each shared expert's last weight read."""
+
+
+def first_column(stripe):
+    for head in range(6):
+        owner, column = divmod((head * 784 + 704) // 32, 5)
+        if owner == stripe:
+            return column
+    return 0
+
+
+class NextInput:
+    """One shard per shared worker. The next command reads it over the NoC.
+
+    Gate and latent workers own other shards of this arena. Their relays
+    during GDP must exclude *all* current input shards. Program completion
+    separates shared writes from GDP reads, regardless of the start delay.
+    """
+
+    def __init__(self, buf, shared, layer, policy):
+        self.delay, self.depth = policy
+        self.buf, self.shared = buf, shared
+        assert self.depth in (4, 6) and 0 <= self.delay <= 110000
+        assert layer.shadow_v and not layer.rebalance and not layer.head_waves
+        assert layer.cols == 5 and layer.readers == 4 and layer.stage.early_gate
+        assert layer.stage.pace_output and not layer.stage.split_values
+        assert len(shared.peers) == len(set(shared.peers)) == 32
+        self.reserved = {(c.x, c.y) for c in shared.workers}
+        assert len(self.reserved) == 32 and (0, 1) not in self.reserved
+        self.tensors = [layer.projection_weights[0], layer.projection_weights[2]]
+        self.sources = [layer.up_weight(*divmod(k, 4)) for k in range(32)]
+
+    def written(self, stripe):
+        pointer, slot, high = self.sources[stripe]
+        step = 12 * (2048 if high else 1088)
+        chunks = self.depth if high else 2 * self.depth
+        assert chunks * step <= 80 * 2048
+        return [self.buf.buffer_address(), pointer + slot * 40 * step, first_column(stripe) * 8, high, self.delay]
+
+    def read(self, stripe, source, tile):
+        assert self.sources[stripe] == source
+        assert tile == first_column(stripe) * 96
+        return [self.shared.peers[stripe], self.buf.buffer_address()]

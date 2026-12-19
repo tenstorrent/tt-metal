@@ -202,7 +202,17 @@ class Mixer(stream._BankStreamOp):
         return args
 
     def weight_reader(
-        self, workers, depth, panels=1, early=None, split=False, pace=False, rebalance=False, waves=False, defer=False
+        self,
+        workers,
+        depth,
+        panels=1,
+        early=None,
+        split=False,
+        pace=False,
+        rebalance=False,
+        waves=False,
+        defer=False,
+        staged=None,
     ):
         """Share decode weights and bank-local reads across both decode and prefill."""
         up_tiles = 96 * self.cols
@@ -260,6 +270,11 @@ class Mixer(stream._BankStreamOp):
                     tail.extend(coords(self.mesh_device, others))
                 if pace and high:
                     tail.extend(low_cores[bank])
+            if staged is not None:
+                assert self.shadow_v and not (split or rebalance or waves or defer)
+                assert pace and early is not None and panels == 1 and chunk == 12
+                assert len(tail) == (8 if high else 5)
+                tail.extend(staged.read(bank * 4 + slot, (base, index, high), tail[4]))
             rt[c.x][c.y] = [base, bank, vc, *tail]
         return (
             ttnn.KernelDescriptor(
@@ -274,6 +289,7 @@ class Mixer(stream._BankStreamOp):
                 + ([("NEMO_SPLIT_VALUE", "1")] if split else [])
                 + ([("NEMO_PACE_OUTPUT", "2" if split else "1")] if pace else [])
                 + ([("NEMO_VALUE_DEPTH", str(value_depth))] if value_depth != 4 else [])
+                + ([("NEMO_STAGED", str(staged.depth))] if staged is not None else [])
                 + (
                     [("NEMO_GDP_INFLIGHT", str(self.stage.inflight))]
                     if early is not None and self.stage.inflight > 2
@@ -286,7 +302,7 @@ class Mixer(stream._BankStreamOp):
             cbs,
         )
 
-    def bind(self, b, site, res, out, *, ahead=None):
+    def bind(self, b, site, res, out, *, ahead=None, staged=None):
         x, update, partial, projected, mixed = b.scratch(
             3, 3, 3, math.ceil(self.padded / 1024), math.ceil(self.stage.out_k / 32)
         )
@@ -397,7 +413,7 @@ class Mixer(stream._BankStreamOp):
         def build():
             cb = layout._cb
             reader, wcbs = self.weight_reader(
-                layout, depth, early=early, split=split, pace=pace, rebalance=rebalance, defer=defer
+                layout, depth, early=early, split=split, pace=pace, rebalance=rebalance, defer=defer, staged=staged
             )
             cbs = [
                 cb(0, BF16, 64, 96, tiny=True),
@@ -447,7 +463,11 @@ class Mixer(stream._BankStreamOp):
                 configure(self, reader, writer, compute, cbs, sems, fragment)
             if ahead is not None and not getattr(ahead, "precomputed", False):
                 assert not indexer
-                kernels.append(ahead.producer(layout, self.stage.excluded))
+                excluded = self.stage.excluded
+                if staged is not None:
+                    assert ahead.buf is staged.buf and staged.reserved.isdisjoint(c for c, *_ in ahead.lanes)
+                    excluded = (*excluded, *staged.reserved)
+                kernels.append(ahead.producer(layout, excluded))
             if pace or defer:
                 sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, layout.cores, 0))
             return ttnn.ProgramDescriptor(
@@ -461,6 +481,7 @@ class Mixer(stream._BankStreamOp):
         tensors = [
             res,
             *self.projection_weights,
+            *([staged.buf] if staged is not None and ahead is None else []),
             *(
                 ahead.tensors
                 if getattr(ahead, "precomputed", False)

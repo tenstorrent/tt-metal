@@ -1,4 +1,4 @@
-Current item: Stage next GDP weights in shared expert workers and verify reader trials | Started 2026-12-19T01:05:12Z | Next: Verify T128 gates, direct expansion and packed 149 KiB layout | B1 32768 decode DRAM utilization: 72.125% forward, 71.848% sampled (1797641700 unmarked, 133 KiB, best 72.246% at 149 KiB)
+Current item: Validate B1 GDP staging and expert panel trials | Started 2026-12-19T01:06:37Z | Next: Test 149 KiB packed arena and early B16 TP with split input | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2177,3 +2177,22 @@ mirror of the consumed CB14 rows on the isolated validation run
 only, then poison the output and check traced equality with no
 mirror for timing. 12 descriptor checks and 4 × 256 ASan/UBSan
 rows. Estimated .04 h extra, actual .02 h.
+
+01:06 UTC. 1797642348 21d8ca31b0. 149 KiB ring 6.4376 ms
+forward 6.4590 sampled vs 6.4751/6.5001 at 133. Combined saving
+.1735 sampled vs 117 at 32768. Choose 149 if B16 holds. All
+timing claims for these probes use the unmarked replay.
+
+01:08 UTC. 1797642395 55abe130c9, 19 s. All 22 T128 snapshots
+exact. L5/27 full64 1696/1074 µs vs full-pack 1736/1115. Moving
+planner 245→151 µs saved only 22–27 µs on lag. 1797642414
+55abe130c9, 62 s. All 14 T4096 cases exact. Reader4-both
+7821/7609 vs reader4-pack 7997/7781 µs, within .12–.30 ms
+prediction. Hidden4-both 7973/7799 vs hidden4-pack 8137/7967.
+Try four tagged in-block input reads before each release. Tiler
+874 µs floor vs measured 1720. Estimate 120–250 µs/layer for
+.14 h CPU + .03 h board.
+B1 shared staging setup .05 h including 271+7 CPU tests.
+Validated all 64 stripe and depth combinations, both packet sizes
+and column rotation. Keep only if results and timings hold. Board
+comparison budget .05 h. The delay governs contention only.

@@ -55,7 +55,16 @@ void stream() {
     // Match stream_linear_reader: keep a second tagged request outstanding
     // while retiring the first. The stream spans every prompt panel.
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+#ifdef NEMO_STAGED
+    static_assert(panels == 1 && chunk == 12 && up_tiles == 480);
+    constexpr uint32_t prefix = chunk * NEMO_STAGED * (protect ? 1 : 2);
+    constexpr uint32_t coord = protect ? 11 : 8;
+    const uint32_t xy = get_arg_val<uint32_t>(coord);
+    const auto peer = get_noc_addr(xy >> 16, xy & 65535, get_arg_val<uint32_t>(coord + 1));
+    noc_async_read_one_packet_set_state<true>(peer, packet, vc);
+#else
     noc_async_read_one_packet_set_state<true>(up, packet, vc);
+#endif
 #ifdef NEMO_GDP_INFLIGHT
     // A tag is also the destination slot plus one. Acknowledge in
     // issue order and include all unacknowledged slots in reserve_back.
@@ -144,8 +153,17 @@ void stream() {
             const uint32_t owner = slot;
 #endif
             uint32_t src = (owner * stride + position) * tile_bytes;
+            uint32_t addr = static_cast<uint32_t>(up);
+#ifdef NEMO_STAGED
+            if (tile < prefix) {
+                src = tile * tile_bytes;
+                addr = static_cast<uint32_t>(peer);
+            } else if (tile == prefix) {
+                noc_async_read_one_packet_set_state<true>(up, packet, vc);
+            }
+#endif
             for (uint32_t off = 0; off < bytes; off += packet) {
-                noc_async_read_one_packet_with_state_with_trid(up, src + off, base + (next - 1) * bytes + off, next);
+                noc_async_read_one_packet_with_state_with_trid(addr, src + off, base + (next - 1) * bytes + off, next);
             }
 #ifdef NEMO_GDP_INFLIGHT
             if (++held == NEMO_GDP_INFLIGHT) {

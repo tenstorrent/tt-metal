@@ -207,10 +207,19 @@ class Model:
         res = self.residual_path(1)
         ops = [self.embedding.bind(tokens, res[0], batch)]
         ahead = None
+        staged = None
         for i, (kind, layer) in enumerate(zip(self.pattern, self.layers)):
             src, dst = res[i], res[i + 1]
             if kind == "E":
-                run, _ = layer.bind(self.moe_exchange, i % 2, res[i - 1], src, dst, ahead=ahead)
+                assert staged is None
+                if layer.next_input and self.pattern[i : i + 2] == "EM" and self.layers[i + 1].shadow_v:
+                    from .moe.ahead import workspace
+                    from .next_input import NextInput
+
+                    if self.early_weights is None:
+                        self.early_weights = workspace(self.mesh)
+                    staged = NextInput(self.early_weights, layer.workers[0], self.layers[i + 1], layer.next_input)
+                run, _ = layer.bind(self.moe_exchange, i % 2, res[i - 1], src, dst, ahead=ahead, staged=staged)
                 ahead = None
             else:
                 if kind == "*":
@@ -228,7 +237,11 @@ class Model:
                         if self.early_weights is None:
                             self.early_weights = workspace(self.mesh)
                         ahead = Ahead(self.early_weights, self.layers[i + 1])
-                if ahead is not None:
+                if staged is not None:
+                    assert kind == "M" and not getattr(ahead, "precomputed", False)
+                    run, _, _ = layer.bind(self.exchange, i % 2, src, dst, ahead=ahead, staged=staged)
+                    staged = None
+                elif ahead is not None:
                     run, _, _ = layer.bind(self.exchange, i % 2, src, dst, ahead=ahead)
                 else:
                     run, _, _ = layer.bind(self.exchange, i % 2, src, dst)

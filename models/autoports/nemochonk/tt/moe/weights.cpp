@@ -23,6 +23,11 @@ void pull(uint64_t src) {
 }
 
 void kernel_main() {
+#ifdef NEMO_NEXT_INPUT
+    static_assert(role == shared);
+    const auto now = []() { return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
+    const auto begin = now();
+#endif
     Timeline<28, role> tape;
     tape.mark(0);
     const uint32_t bank = get_arg_val<uint32_t>(0);
@@ -207,6 +212,29 @@ void kernel_main() {
         }
 #endif
     }
+#ifdef NEMO_NEXT_INPUT
+    // First 6 BF16 or 12 BFP8_B chunks stay here until the next
+    // program reads them. The delay only shapes DRAM traffic.
+    const uint32_t dst = get_arg_val<uint32_t>(7);
+    const auto stripe = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(8));
+    uint32_t j = get_arg_val<uint32_t>(9);
+    const bool high = get_arg_val<uint32_t>(10);
+    const uint32_t delay = get_arg_val<uint32_t>(11);
+    const uint32_t bytes = 12 * (high ? 2048 : 1088);
+    const uint32_t packet = high ? bytes / 2 : bytes;
+    constexpr uint32_t packets = 2 * NEMO_NEXT_INPUT;
+    static_assert(packets * 12 * 1088 <= 80 * 2048);
+    while (now() - begin < delay) {
+    }
+    for (uint32_t k = 0; k < packets; ++k) {
+        uint32_t p = high ? k % 2 : 0;
+        noc_async_read_one_packet(stripe + j * bytes + p * packet, dst + k * packet, packet, noc_index, offset);
+        if (!high || p) {
+            j = j == 39 ? 0 : j + 1;
+        }
+    }
+    noc_async_read_barrier();
+#endif
     tape.mark(15);
     tape.finish(
         get_arg_val<uint32_t>(4),

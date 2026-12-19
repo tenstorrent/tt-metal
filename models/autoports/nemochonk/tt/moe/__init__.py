@@ -86,6 +86,7 @@ class Workers:
         delegates=None,
         dual=False,
         short_w1=None,
+        staged=None,
     ):
         role = self.role
         rt = ttnn.RuntimeArgs()
@@ -102,7 +103,11 @@ class Workers:
                 *[w.buffer_address() for w in expert_weights],
                 *releases[2 * slot : 2 * slot + 2],
                 *(delegates[bank] if delegates and r == 0 else []),
+                *(staged.written(slot) if staged is not None else []),
             ]
+            if staged is not None:
+                assert role == SHARED and not (expert_weights or releases or delegates)
+                assert short_w1 is None and len(b.noc_xy) == 2
             wt[c.x][c.y] = [
                 *b.noc_xy,
                 slot,
@@ -364,6 +369,7 @@ class MoE:
     prior = None
     ahead = None
     batch_ahead = None
+    next_input = None
     single_readers = 31
     weight_vc = None
     # Two RISCs each rank 256 expert scores for the standard W1.
@@ -402,7 +408,7 @@ class MoE:
             return 64 if self.dual else 0
         return self.reuse if self.reuse is not None else (96 if batch == 16 else 64)
 
-    def bind(self, b, site, old, res, out, profile=False, *, ahead=None):
+    def bind(self, b, site, old, res, out, profile=False, *, ahead=None, staged=None):
         assert b.payload == 8192
         shared, gate, latent, expert = self.workers
         x, shortcut, routed, update, scores, selected, projected, normed, acts, partial = b.scratch(
@@ -483,6 +489,7 @@ class MoE:
                     relays.get(worker),
                     self.dual,
                     self.short_w1 if worker is shared else None,
+                    staged if worker is shared else None,
                 )
                 if ahead is not None and worker.role in ahead.roles:
                     ahead.consumer(worker, fragment[0])
@@ -511,6 +518,12 @@ class MoE:
                     and kernel.compile_time_args[0] in ahead.roles
                 ):
                     kernel.defines = [*kernel.defines, ("NEMO_AHEAD", str(ahead.pages))]
+                if (
+                    staged is not None
+                    and Path(kernel.kernel_source).name == "weights.cpp"
+                    and kernel.compile_time_args[0] == SHARED
+                ):
+                    kernel.defines = [*kernel.defines, ("NEMO_NEXT_INPUT", str(staged.depth))]
                 if vc and Path(kernel.kernel_source).name == "weights.cpp":
                     assert vc in range(1, 10)
                     kernel.defines = [*kernel.defines, ("NEMO_WEIGHT_VC", str(vc))]
@@ -572,6 +585,8 @@ class MoE:
             self.gamma,
             *self.dense,
             *([ahead.buf] if ahead is not None and not precomputed else []),
+            *([staged.buf] if staged and ahead is None else []),
+            *(staged.tensors if staged else []),
             *([self.short_w1] if self.short_w1 is not None else []),
             *self.up,
             *self.down,

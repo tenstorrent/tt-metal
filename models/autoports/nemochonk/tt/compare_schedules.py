@@ -17,6 +17,7 @@ MODES = (
     "single",
     "ahead",
     "prior",
+    "next_input",
     "late",
     "networks",
     "route_input",
@@ -122,6 +123,16 @@ def plan(mode, batch, contexts):
         return [
             ("control", {}),
             *((f"delay{t}_{p}", {"E.batch_ahead": (t * 1000, p)}) for t in times for p in (48, 80)),
+        ]
+    if mode == "next_input":
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("GDP staging requires B1 standard")
+        return [
+            ("control", {}),
+            *(
+                (f"t{t}_d{d}", {"E.next_input": (t * 1000, d)})
+                for t, d in ((80, 6), (86, 6), (92, 6), (98, 6), (92, 4), (98, 4))
+            ),
         ]
     if mode == "prior":
         if batch != 1 or max(contexts) > 73728:
