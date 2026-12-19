@@ -823,6 +823,19 @@ void kernel_main() {
     const auto joint_out_generator = PaddedAddrGenerator(joint_out_writer, joint_tile_logical);
 
     generate_bcast_unary_scalar(CircularBuffer(cb_scale_in), scale_val);
+#ifdef SDPA_FIXED_MAX_MM_SUMS
+    // generate_bcast_col_scalar writes column 0 only. The normalize reads column 0 of sum x identity alone, but the
+    // matmul row sums (P x identity) keep the whole product in the sum tiles, which the normalize then adds up: the
+    // other columns must be zero.
+    {
+        CircularBuffer identity(cb_col_identity);
+        identity.reserve_back(1);
+        volatile tt_l1_ptr uint32_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(identity.get_write_ptr());
+        for (uint32_t i = 0; i < get_tile_size(cb_col_identity) / sizeof(uint32_t); ++i) {
+            ptr[i] = 0;
+        }
+    }
+#endif
     generate_bcast_col_scalar(CircularBuffer(cb_col_identity), identity_scalar_packed);
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         cb_identity_scale_in,
