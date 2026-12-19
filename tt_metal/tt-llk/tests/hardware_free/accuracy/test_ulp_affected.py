@@ -8,6 +8,7 @@ import struct
 
 import pytest
 from helpers import ulp_affected
+from helpers.chip_architecture import get_chip_architecture
 from helpers.format_config import DataFormat
 from helpers.llk_params import ApproximationMode, DestAccumulation, MathOperation
 from helpers.ulp_affected import (
@@ -75,7 +76,7 @@ def _build(root, shared=None, **elf):
     """*root* as one build of CELL, and the shared ELF every cell loads."""
     for path, fields in (
         (root / CELL.build / "elf" / "math.elf", elf),
-        (root / "shared/elf/brisc.elf", shared or {}),
+        (root / f"shared-{get_chip_architecture()}/elf/brisc.elf", shared or {}),
     ):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(_elf(**fields))
@@ -95,6 +96,25 @@ def test_debug_info_does_not_count_and_loaded_bytes_do(tmp_path):
         path.write_bytes(elf)
     a, debug, text, bss = map(loaded_digest, paths)
     assert a == debug and len({a, text, bss}) == 3
+
+
+def test_missing_shared_elf_is_an_error(tmp_path):
+    """No shared ELF means the shared directory name drifted; it must not drop out of the digest."""
+    _build(tmp_path, debug=b"/head")
+    (tmp_path / f"shared-{get_chip_architecture()}/elf/brisc.elf").unlink()
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="shared ELF"
+    ):
+        ulp_affected.build_digest(tmp_path, CELL.build)
+
+
+def test_legacy_shared_dir_is_read(tmp_path):
+    """A base build from before the per-arch name keeps its shared ELF in "shared"."""
+    _build(tmp_path, debug=b"/head")
+    arch_dir = tmp_path / f"shared-{get_chip_architecture()}"
+    new = ulp_affected.build_digest(tmp_path, CELL.build)
+    arch_dir.rename(tmp_path / "shared")
+    assert ulp_affected.build_digest(tmp_path, CELL.build) == new
 
 
 ARCH_ROW = Row(input=F16B, output=F16B, arch=measured_arch(), measured=0)

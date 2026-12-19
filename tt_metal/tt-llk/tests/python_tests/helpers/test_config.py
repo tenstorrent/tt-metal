@@ -9,6 +9,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -105,6 +106,9 @@ from .utils import create_directories, run_shell_command
 
 TEMP_DIR = Path(tempfile.gettempdir())
 
+# Mode of the per-user build root: readable by its owner only.
+PRIVATE_DIR_MODE = 0o700
+
 
 class ProfilerBuild(Enum):
     Yes = "true"
@@ -185,8 +189,9 @@ class TestConfig:
 
     # Artefact directories. Prefer GHA RUNNER_TEMP (disk) over the system temp
     # directory (often tmpfs) so compile artefacts do not accumulate in RAM and
-    # OOM the runner (exit 137).
-    DEFAULT_ARTEFACTS_PATH: ClassVar[Path] = TEMP_DIR / "tt-llk-build"
+    # OOM the runner (exit 137). Outside CI the temp directory is shared by every
+    # user, so the default root is per user.
+    DEFAULT_ARTEFACTS_PATH: ClassVar[Path] = TEMP_DIR / f"tt-llk-build-{os.getuid()}"
     ARTEFACTS_DIR: ClassVar[Path]
     SHARED_DIR: ClassVar[str]
     SHARED_OBJ_DIR: ClassVar[str]
@@ -533,11 +538,32 @@ class TestConfig:
         elif runner_temp:
             root = Path(runner_temp) / "tt-llk-build"
         else:
-            root = TestConfig.DEFAULT_ARTEFACTS_PATH
+            root = TestConfig.private_build_root(TestConfig.DEFAULT_ARTEFACTS_PATH)
         # A gathering build compiles every kernel and the shared firmware differently, and the
         # artefact cache is keyed by variant, not by compile options: keep it in its own tree.
         if TestConfig.gathering_build():
             root = root / "gathering"
+        return root
+
+    @staticmethod
+    def private_build_root(root: Path) -> Path:
+        """Create *root* readable by this user only, and refuse one someone else owns.
+
+        Its name is fixed, so in a shared temp directory another user, or a symlink, could hold it first,
+        and a done marker in it would then make this session load objects it did not build.
+        """
+        refused = RuntimeError(
+            f"{root} is not a directory owned by this user; set TMPDIR or RUNNER_TEMP to a private directory."
+        )
+        try:
+            root.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
+        except FileExistsError as error:  # a file, or a dangling symlink
+            raise refused from error
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise refused
+        if stat.S_IMODE(info.st_mode) != PRIVATE_DIR_MODE:
+            root.chmod(PRIVATE_DIR_MODE)
         return root
 
     @staticmethod
@@ -588,8 +614,9 @@ class TestConfig:
             (TestConfig.TOOL_PATH / "riscv-tt-elf-gcov-tool").absolute()
         )
 
-        # A Quasar IP variant compiles the shared objects differently, so it gets its own directory.
-        variant_suffix = TestConfig._quasar_variant_suffix()
+        # Each architecture, and a Quasar IP variant, compiles the shared objects differently, so each
+        # gets its own directory: two sessions on different architectures share one build root.
+        variant_suffix = f"-{TestConfig.CHIP_ARCH}{TestConfig._quasar_variant_suffix()}"
         TestConfig.SHARED_DIR = (
             TestConfig.ARTEFACTS_DIR
             / f"shared{variant_suffix}{TestConfig._perf_counters_suffix()}"
@@ -650,6 +677,10 @@ class TestConfig:
         if TestConfig._BUILD_DIRS_CREATED:
             return
 
+        # setup_mode may have deleted the default root: recreate it 0700 and owner-checked here,
+        # since the plain makedirs in create_directories would use umask permissions.
+        if TestConfig.ARTEFACTS_DIR.is_relative_to(TestConfig.DEFAULT_ARTEFACTS_PATH):
+            TestConfig.private_build_root(TestConfig.DEFAULT_ARTEFACTS_PATH)
         create_directories(
             [
                 TestConfig.ARTEFACTS_DIR,  # Parent first
@@ -1773,7 +1804,7 @@ class TestConfig:
 
         shared_obj_dir = TestConfig.SHARED_OBJ_DIR
         shared_elf_dir = TestConfig.SHARED_ELF_DIR
-        lock_file = TEMP_DIR / "tt-llk-build-shared.lock"
+        lock_file = shared_obj_dir.parent / "build.lock"
 
         done_marker = shared_obj_dir / ".shared_complete"
 

@@ -252,7 +252,7 @@ two others are gated at 3. `log` answers nothing below 0 and is 1 step from 0 up
 
 ## Gotchas
 
-- **Any host pytest run in `tests/` wipes `/tmp/tt-llk-build`**: chain
+- **Any host pytest run in `tests/` wipes `/tmp/tt-llk-build-<uid>`**: chain
   `--compile-producer` and `--compile-consumer`, and run host suites afterwards.
 - **The sweep is marked `accuracy`**, which the general LLK legs deselect; only the
   `llk_sfpu_ulp_*` legs run it, by file. Locally, run it by name or `-m accuracy`.

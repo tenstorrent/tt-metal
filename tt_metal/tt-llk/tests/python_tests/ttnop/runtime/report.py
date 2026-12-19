@@ -54,11 +54,15 @@ def compile_path_to_repo_path(location: str) -> str:
 def source_chain(elf: str, vaddr: int) -> tuple:
     """Inline C++ call chain for a site (innermost first): "function  file:line"."""
     elf_path = Path(elf).resolve()
-    build_root = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+    build_root = (
+        Path(os.environ["RUNNER_TEMP"]) / "tt-llk-build"
+        if os.environ.get("RUNNER_TEMP")
+        else Path(tempfile.gettempdir()) / f"tt-llk-build-{os.getuid()}"
+    )
     if (
         elf_path.name not in TTNOP_ELF_NAMES
         or not elf_path.is_file()
-        or not elf_path.is_relative_to((build_root / "tt-llk-build").resolve())
+        or not elf_path.is_relative_to(build_root.resolve())
         or not isinstance(vaddr, int)
         or vaddr < 0
     ):

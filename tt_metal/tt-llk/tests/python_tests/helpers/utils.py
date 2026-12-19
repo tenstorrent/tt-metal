@@ -5,7 +5,6 @@ import os
 import shlex
 import subprocess
 import sys
-import tempfile
 from collections import namedtuple
 from collections.abc import Sequence
 from pathlib import Path
@@ -13,7 +12,6 @@ from typing import Optional
 
 import numpy as np
 import torch
-from filelock import FileLock
 
 from .format_config import DataFormat, FormatConfig
 from .llk_params import format_dict
@@ -35,8 +33,6 @@ from .ulp import (
     ulp_stats,
     ulp_verdict_message,
 )
-
-TEMP_DIR = Path(tempfile.gettempdir())
 
 torch.set_printoptions(linewidth=500, sci_mode=False, precision=2, threshold=10000)
 
@@ -1318,14 +1314,6 @@ def int32_to_smag32(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def create_directories(dirs: list[Path]):
-    """Create directories with file lock to handle race conditions in parallel execution."""
-
-    # If all directories exist, skip locking entirely
-    if all(dir.exists() for dir in dirs):
-        return
-
-    # Acquire lock and create using os.makedirs (more robust than pathlib.mkdir)
-    lock = FileLock(TEMP_DIR / "tt-llk-build.lock")
-    with lock:
-        for dir in dirs:
-            os.makedirs(dir, exist_ok=True)
+    """Create directories; ``exist_ok`` makes concurrent creation from parallel workers safe without a lock."""
+    for dir in dirs:
+        os.makedirs(dir, exist_ok=True)

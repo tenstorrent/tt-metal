@@ -635,7 +635,7 @@ def pytest_configure(config):
         TestConfig.HASH_ONLY = True
         variant_collapse_check.ENABLED = True
 
-    # Create directories from all processes - lock in create_directories handles race
+    # Create directories from all processes; os.makedirs(exist_ok=True) handles the race
     TestConfig.create_build_directories()
 
     # The controller alone: one compiler run and one report per session, before xdist starts its workers.
