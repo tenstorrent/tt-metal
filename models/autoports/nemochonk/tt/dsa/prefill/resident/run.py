@@ -22,13 +22,19 @@ def tiled(t):
     return t.reshape(groups, 2, 16, cols // 32, 2, 16).permute(0, 3, 1, 4, 2, 5).contiguous().flatten()
 
 
-def data():
+def data(*, common_products=False):
     rng = torch.Generator().manual_seed(478)
 
     def rand(n):
         return torch.randn((LANES, 32, n), generator=rng).bfloat16()
 
     q, k, w = rand(128), rand(128), rand(1)
+    if common_products:
+        # SrcB supplies seven leading significand bits including the
+        # hidden bit in both of the first two phases. Generate inputs
+        # whose last two phases would multiply by zero. All precision
+        # levels and the CPU reference receive the identical operands.
+        q.view(torch.int16).bitwise_and_(-2)
     expected = (
         (torch.einsum("gri,kci->gkrc", q.float(), k.float()).relu() * w.float()[:, None]).unflatten(2, (4, 8)).sum(2)
     )
@@ -51,7 +57,9 @@ def data():
     return torch.cat(parts).view(-1, 512), expected
 
 
-def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=False, fold=False, packet=0, row=0):
+def plan(
+    mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=False, fold=False, packet=0, row=0, phases=4
+):
     assert not retained or mode == 0
     assert not pack_blend or (mode == 0 and not retained)
     assert not switch or pack_blend
@@ -110,7 +118,15 @@ def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=F
             dm_args[side][c.x][c.y] = [j, s * LANES + j, x.buffer_address(), y.buffer_address(), *peers]
 
     all_cores = grid(by_noc[0] + by_noc[1])
-    kernels = [kernel("math.cpp", compute_args, all_cores, compute())]
+    config = compute()
+    if phases != 4:
+        assert phases in (2, 3) and mode == 0 and not any((retained, pack_blend, switch, fold, packet, row))
+        config = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi3 if phases == 3 else ttnn.MathFidelity.HiFi2,
+            fp32_dest_acc_en=True,
+            math_approx_mode=False,
+        )
+    kernels = [kernel("math.cpp", compute_args, all_cores, config)]
     nocs = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
     for side, group in enumerate(by_noc):
         dm = ttnn.DataMovementConfigDescriptor
@@ -191,6 +207,7 @@ def run(
     twin_pack=False,
     row_score=False,
     row_pack=False,
+    common_products=False,
 ):
     assert (
         sum(
@@ -204,11 +221,12 @@ def run(
                 twin_pack,
                 row_score,
                 row_pack,
+                common_products,
             )
         )
         <= 1
     )
-    host, expected = data()
+    host, expected = data(common_products=common_products)
     x = ttnn.from_torch(
         host, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, device=mesh
     )
@@ -284,6 +302,9 @@ def run(
             ]
             rows = {2: 1, 3: 2, 4: 2}
             layout = {1: 3, 2: 3, 3: 3, 4: 3}
+    phases = (4, 3, 2, 3, 4)
+    if common_products:
+        cases = [(0, f"common products HiFi{n}", False, False, False) for n in phases]
     for index, (mode, name, retained, packed, switch) in enumerate(cases):
         times = []
         lengths = (24, 264)
@@ -307,6 +328,7 @@ def run(
                 fold=fold_mask and index == 1,
                 packet=layout.get(index, 0),
                 row=rows.get(index, 0),
+                phases=phases[index] if common_products else 4,
             )
             us = traced_us(mesh, lambda: ttnn.generic_op([x, y], pd), group=1)
             times.append(us)
@@ -331,6 +353,7 @@ if __name__ == "__main__":
     probe.add_argument("--twin-pack", action="store_true")
     probe.add_argument("--row-score", action="store_true")
     probe.add_argument("--row-pack", action="store_true")
+    probe.add_argument("--common-products", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -347,6 +370,7 @@ if __name__ == "__main__":
             args.twin_pack,
             args.row_score,
             args.row_pack,
+            args.common_products,
         )
     finally:
         ttnn.close_mesh_device(device)
