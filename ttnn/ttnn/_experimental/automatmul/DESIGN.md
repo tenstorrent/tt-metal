@@ -15753,6 +15753,43 @@ and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6`
     (rpb 8 x 15 KB at CH_GBPS: 2.6 k cycles) and keeps WIN 2. Measured, the stream runs ~3.5 k cycles per block, and
     holding one entry instead of two (two free slots of a 3-entry ring for the DRAM sender) makes it 5.5 % faster than
     tt-metal. ring32_stream (rpb 4) was slower with WIN 1 (GCB5: 1.016 / 1.023).
+- Galaxy round 4, 296516 (a09u02, tree 1cdb1127d02 = item 56 + the PIPE_ZACK probe hook). ABBA, 5 rounds; each
+  round's ratio is (amm + amm) / (tt + tt), and the median over rounds is shown with the same-job tt repeat:
+
+  | cell | median | rounds | tt repeat |
+  |---|---|---|---|
+  | wk_mcast_r2 | 0.9933 | 0.991-0.994 | 1.000-1.001 |
+  | tg_ff2 | 1.0142 | 1.012-1.015 | 0.999-1.001 |
+  | ff1_r64_stream (WIN 2 by price) | 1.0013 | | |
+  | ff1_r64_stream, WIN 1 | **0.9471** | 0.945-0.947 | |
+  | ring32_stream (WIN 2) | 1.0064 | | |
+  | ring32_stream, WIN 1 | 1.0195 | | |
+
+  wk_mcast_r2 is under tt-metal in every round, so MCAST closes it. tg_ff2 stays ~1.4 % over: the producer probe
+  (296114) shows the dram_prefetcher writer bound by its own DRAM reader's staging, with ~26 cycles per block of
+  receiver-space waits under either consumer; open (§4 GCB6-R).
+- **The DRAM-sender turn (PIPE_ZACK stamps, 296516; scratchpad/gcb6/tools/zack.py).** Turn = block b + E's landing
+  minus block b's ack; hold = ack - landing (the consumer holding the entry):
+
+  | cell | window | turn | hold | period |
+  |---|---|---|---|---|
+  | ff1_r64 (rpb 8, E 3) | WIN 2 | 6214 | 3297 | 3173 |
+  | ff1_r64 (rpb 8, E 3) | WIN 1 | 8428 | 621 | 2685 (p10-p90 0.7-6.1 k) |
+  | ring32 (rpb 4, E 3) | WIN 2 | 2940 | 1648 | 1527 |
+  | ring32 (rpb 4, E 3) | WIN 1 | 3914 | 555 | 1231 (p90 2.8 k) |
+
+  - The credit-loop structure of §2.74 holds. WIN 2's period is turn / (E - 1): 3.1 k and 1.47 k. WIN 1's is
+    (turn + hold) / E: 3.0 k and 1.49 k.
+  - Two things are unpriced:
+    - (a) The measured turn is ~2.4x the priced one (2 (C_CRED_RET1 + C_CRED_SEEN) + rpb x entry / LINK_B = 2.6 k for
+      ff1). Per receiver-entry it is ~0.75 k cycles on both cells (6214 / 8, 2940 / 4): the DRAM-core pusher serves a
+      receiver's entry at ~19 B / cycle (DRAM read + write), not at the NIU's 64.
+    - (b) Under WIN 1 the turn grows, because twice the free slots queue twice the refills at the pusher: +2.2 k cycles
+      at rpb 8, +1.0 k at rpb 4.
+  - What separates the cells is the queue's growth against the extra slot. At rpb 8 the turn grows 36 % against
+    WIN 1's 3 / 2 gain, so WIN 1 wins (measured 5.3 % faster). At rpb 4 the two terms tie, and WIN 1's period scatter
+    (p90 2.8 k) makes it lose.
+  - Pricing (a) as a per-entry pusher service and (b) as that queue is GCB6-2. A per-shape window pick is not taken.
 - Round 2, tree 87cd6d18b6f: offline gates vs 659ebfe9619: 0 / 332, 0 / 498, deterministic, planning max 75 ms, 551
   accuracy unchanged, krn audit 0 / 830 exposed with fabric off and with FABRIC_BIT=1, krn diff 0. Mock 50 / 50 with
   fabric off and with FABRIC_BIT=1 (+ GMC, GMC fabric + swap, GMC plant, the ring-64 gather by price). Device: Galaxy
@@ -15763,6 +15800,116 @@ and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6`
   46 / 46 forms with fabric off and with FABRIC_BIT=1 (check_program_all_tables on every pipe program). The 12 new ones: MCAST DRAM / L1 interleaved,
   fabric bit, PIPE_SWAP, the plant, bias + untilize, transpose_a, M 512 (G 1), by price / forced DIRECT, the gather
   GKORD, NOBLKZ.
+### 2.95 prefetcher_pipes: the tensor prefetcher's DRISC round prices the window; tg_ff2's producer (GCB7, 2026-12-19)
+
+Requirement (GCB6-2, GCB6-R, section 4): every prefetcher_pipes pick <= tt-metal and <= the head's pick, on Galaxy and
+QB2, with no hangs. Open at the start (Galaxy 296516, medians of 5 ABBA rounds): tg_ff2 1.0142; ff1_r64_stream WIN 2 by
+price 1.0013 while WIN 1 forced measured 0.9471; ring32_stream WIN 2 1.0064, WIN 1 1.0195. Branch
+`tcheda/automatmul-gcb7` (head 63bcb5f7ef2 + GCB6's 2f5f4eb845a: the PIPE_ZACK hook); scratch `scratchpad/gcb7/`.
+
+**The DRISC round (tt_metal/impl/buffers/kernels/tensor_prefetcher.cpp, receiver-contiguous path).** The Blackhole
+tensor prefetcher runs one kernel per DRISC (the DRAM tile's RISC). With receiver-contiguous shards (stream_in1's
+CONTIGUOUS_1D layout) a bank has two DRISC senders (its free subchannel and its NoC1-endpoint subchannel, both on NoC0;
+dram_sender_topology.hpp DramSenderSplit::TwoPerBank) and the bank's receivers are split between them. A DRISC works in
+rounds:
+- it polls until every one of its receivers has a free entry (pipe_sender_min_free_units: the most backed-up one);
+- it takes B = the fewest free entries, capped by the visit cap (target_per_visit_pages: 6 stage thirds' worth of
+  entries) and by the ring's end (pages_to_wrap);
+- it serves its receivers one after another, B entries each: GDDR DMA into one of three stage slots (~23 KB each),
+  posted NoC writes out of it, depth-2 pipelined;
+- it flushes and credits every receiver at the round's end (prefetcher_finalize_block: one credit atomic per receiver).
+So every receiver's entries of a round land at the round's end, and a round costs T(B) = B x F + T0:
+- F = rpb x entry / the GDDR channel's rate (CH_GBPS / f). The bank's two DRISCs read their receivers' entries from the
+  one channel. The busiest DRISC's own writes (nps x entry at a flit per cycle) are below it on these cells.
+- T0 = DOOR_LAT_CYC (the round's first DMA) + chunk / LINK_B (the last chunk's writes, which the flush waits for) +
+  nps x C_ATOM_ISS (the credits) + C_ISS_FLOOR (the poll). No new constant.
+The window sets B:
+- WIN 2 holds two entries, so a round finds E - 2 free: B2 = min(cap, E - 2); the DRISC-bound period per block is
+  (ceil(E / B2) T0 + E F) / E.
+- WIN 1 holds one, but a round finds only the entries its receivers acked during the round before it. A one-block
+  round lasts T(1). Each ack comes after the credit loop (2 (C_CRED_RET1 + C_CRED_SEEN)) and one compute block plus
+  its hand-off (c_block + h). So B1 = clamp((T(1) - loop) / (c_block + h), 1, min(cap, E - 1)). B1 > 1 spreads T0 over
+  more blocks; B1 = 1 gives WIN 2's period, a tie, and the tie keeps tt-metal's WIN 2.
+- The first entry lands one credit loop and one round after its slot frees: turn = loop + T(1). The loop terms of
+  §2.74 stay as lower bounds.
+Only where the pipes say two DRISCs per bank (PipeShape dram_spb from the pipes' banks, dram_nps = the receivers of the
+busiest pipe). One sender per bank (the K-row path, a different loop) keeps §2.74's price: it was not measured.
+
+| cell (Galaxy 296516, PIPE_ZACK mean landing period, cycles) | T(1) priced | WIN 2 measured | WIN 1 priced (B1) | WIN 1 measured |
+|---|---|---|---|---|
+| ff1_r64_stream (rpb 8, nps 4, 15232 B, E 3) | 3113 | 3139 | 2942 (2) | 2962 |
+| ring32_stream (rpb 4, nps 2, 13056 B, E 3) | 1544 | 1510 | = WIN 2 (1) | 1475 (ABBA: 1.3 % slower) |
+
+GCB6-2's "turn 2.4x the priced one" was the queue in front of a DRISC that is never idle: the measured turn is
+(E - 1) rounds, the period one round. GCB6-2's "refill queue under WIN 1" was B: twice the free entries made two-block
+rounds. ring32's B1 = floor((1544 - 734) / 522) = 1: its receivers cannot ack two entries within one round, so WIN 1
+gains nothing there. Measured WIN 1 periods there are a mix of one- and two-block rounds (1475 vs 1510), while traced
+it measured 1.3 % slower.
+
+**Picks (offline, plan_pipe; scratchpad/gcb7/h/pdrv.cpp).** ff1_r64_stream WIN 2 -> WIN 1 (period 2599 -> 2942, price
+123.8 -> 140.7 us: the price now carries T0; measured 168 us per call, the rest is the ~32 k-cycle gap between calls,
+below). ring32_stream WIN 2 kept (period 1114 -> 1544). tp_mcast_pcn2 (rpb 2, nps 1, 4 KB) WIN 1 kept (loop-bound).
+Worker-sender pipes (wk_*, tg_*) and the K-row DRAM-sender cells (one sender per bank) are unchanged.
+
+**Validation (Galaxy 297599, bh-glx-110-a09u02, tree 4a81433439c; scripts /data/tcheda/ibwx/gcb7_scripts, gcb7_job.sh).**
+- test_automatmul_pipe 69 / 69, test_automatmul_gcb 27 / 27, test_automatmul_io 631 passed / 1 skipped.
+- Races of 100k calls, two weights alternating, 0 bad: tp_ff1 (the ff1_r64 stream shape: 64 receivers, rpb 8, a
+  3-entry ring, WIN 1 with B1 2 by price; new form in pipe_race.py), tp_stream (WIN 1, B1 1), wk_gather (glx, two
+  activations alternating). The plant on tp_ff1 (PIPE_PLANT) was caught: 1016 / 5000 bad, PCC 0.005.
+- ABBA, 5 rounds of tt / amm / amm / tt, median over rounds of (amm + amm) / (tt + tt); the tt repeat within a round
+  stays within 0.990-1.003:
+
+  | cell | median | rounds | pick |
+  |---|---|---|---|
+  | tp_ff1_r64_stream | **0.9467** | 0.9458-0.9489 | WIN 1 (B1 2), by price |
+  | tp_ff1_r64_stream, PIPE_WIN=2 (the head's pick) | 1.0019 | 1.0011-1.0022 | |
+  | tp_ring32_stream | 1.0088 | 1.0062-1.0129 | WIN 2 (B1 1), as the head |
+  | tp_mcast_pcn2 | 0.6781 | | WIN 1, as the head |
+  | tp_o_proj_r64 / tp_qkv_r64 / tp_ff1_r64 | 0.9692 / 0.9985 / 0.9960 | | as the head |
+  | wk_mcast_r2 | 0.9934 | 0.9880-0.9947 | as the head |
+  | wk_glx_tg_ff2 | 1.0141 | 1.0125-1.0167 | as the head |
+  | wk_glx_tg_ff2, PIPE_SWAP=1 (the gather on NoC0) | 1.1909 | | A/B |
+  | wk_glx_tg_ff2, PIPE_IN0W=1 (one gather read in flight) | 1.0201 | | A/B |
+  | wk_glx_tg_ff1 / wk_glx_tg_qkv | 1.0005 / 0.9819 | | as the head |
+
+- Offline (4a81433439c vs head 63bcb5f7ef2): 0 / 332, 0 / 498 pick moves (plan_pipe is not in the dense harness),
+  deterministic, planning max 73 ms, 551 accuracy identical, krn audit 0 / 830 exposed with fabric off and with
+  FABRIC_BIT=1, krn diff 0, kspl / natw audits clean. Mock JIT (mock P150, worker senders: the mock has no DRISC) 51 / 51
+  with fabric off and with FABRIC_BIT=1. QB2: t20261219T180202_GCB7 queued (TTOP mount outage).
+
+**tg_ff2: the producer's writer is slowed by our gather (producer probe, 297599; scratchpad/gcb7/tools/pzsum.py).** The
+dram_prefetcher's reader and writer got per-layer stamps (reader: read issue, read-barrier waits by quarter of the
+layer's blocks, staging-space waits; writer: writes and staging waits by quarter, receiver-space waits, the layer-end
+barrier). Means per layer on the critical sender (1, 2), cycles:
+
+| arm | writer layer | staging waits | writes (first quarter) | layer-end barrier | reader read-barrier waits | reader issue |
+|---|---|---|---|---|---|---|
+| tt | 79.4 k | 47.7 k | 27.9 k (7.1 k) | 2.0 k | 61.7 k | 6.6 k |
+| amm (two runs) | 80.6 k / 80.5 k | 47.5 k / 46.9 k | 28.7 k / 28.8 k (7.4 k) | 2.7 k / 3.1 k | 61.3 k | 6.6 k |
+| amm, PIPE_SWAP=1 | 86.5 k | 42.9 k | 38.5 k (14.2 k) | 3.4 k | 57.4 k | 6.6 k |
+
+- The reader's DRAM side is the same under both consumers (its read-barrier waits and its issue are equal). GCB6's "the
+  reader delivers ~2 % less" is the reader held back. It waits for staging space (the writer) longer under amm: median
+  7.8-9.3 k cycles per layer vs 5.6 k.
+- The writer's writes into the ring cores take ~0.8 k cycles more per layer under amm. Half of that is in the layer's
+  first quarter. That is when every ring core runs our direct gather: 23 shard reads in and 23 out, a burst of
+  15-20 k cycles on NoC1 at each call's start. The tail barrier is +0.7-1 k. Together that is the ABBA's 1.1 k cycles
+  per call.
+- PIPE_SWAP puts the same gather on the producer's NoC0. The first-quarter writes double, and the cell goes to 1.19.
+  So the coupling is our gather's traffic against the producer's writes into the same cores.
+- IN0W=1 stretches the burst over more of the layer and is worse (1.020). Earlier: in-flight 2 1.0157; GMC (the
+  shards multicast into every core at once) 1.017; GKORD 1.0112.
+- tt-metal's ring all-gather moves the same bytes one hop at a time, paced by its compute, across the whole layer.
+- Under the device profiler the call periods of both consumers are equal (81.7-81.8 k cycles), so the probe's own load
+  hides the 1.4 %. The quarter split is the evidence, not the period.
+- So tg_ff2 is not bound by tt-metal's reader alone: our gather's start-of-call burst slows the producer. The fix is a
+  paced K-order gather that does not burst at layer start (tt-metal's neighbour ring all-gather, or reads issued behind
+  compute's progress). It is a kernel project and is not in this round (section 4 GCB7-1).
+
+**Not priced: the gap between calls.** The ZACK stamps show ~32 k cycles (ff1_r64_stream) and 6-8 k (ring32) from a
+call's last ack to the next call's first landing. The DRISC refills the ring for the next request in that gap. Both
+consumers pay it, and the window choice does not move it.
+
 ### 2.85 GDDR6 page locality at a DRAM door (GDDR1, 2026-12-19)
 A closed-form, fitted-constant-free door term for the time the GDDR controller loses when a request reopens a bank on
 another row (`model/dram_door.{hpp,cpp}`, namespace `noc::gddr`). One function for reads and posted writes. It is NOT
@@ -16286,21 +16433,42 @@ simulator + `P gsync`; lock.py, il.py, sweep.sh), `scratchpad/door5/jt` (Galaxy 
 
 ## 4. Open questions and known gaps
 - **GCB6-R (2026-12-19, §2.88): where the GCB5-R cells stand after GCB6** (Galaxy 295567 / 295893; QB2 295568 pending).
-  - wk_mcast_r2: 1.0048 with MCAST (was 1.0145 DIRECT). The layer is bound by the senders' shared row links (worker
+  GCB7 (297599, 5 rounds): wk_mcast_r2 0.9934, ff1_r64_stream 0.9467 (WIN 1 by price), ring32_stream 1.0088 (GCB7-2),
+  tg_ff2 1.0141 (GCB7-1: mechanism found, fix not built).
+  - wk_mcast_r2: closed by MCAST. Galaxy 296516, 5 rounds: median 0.9933, every round under tt (296112: 0.9928). It
+    was 1.0145 with DIRECT. History: The layer is bound by the senders' shared row links (worker
     pairs end 13-29 k cycles) for both consumers; the residual 0.1 us per call is unattributed. Candidate: the last
     pair to finish one call is the last to start the next (its firmware setup after the go: launch skew 1.3 k vs
     tt-metal's 0.83 k in the round-1 profile).
-  - tg_ff2: 1.0131 (GKORD 1.0112, GMC 1.017), producer-bound: two calls take one dram_prefetcher layer pair (154 k
+  - tg_ff2: 1.0131 (GKORD 1.0112, GMC 1.017; GCB7: see GCB7-1), producer-bound: two calls take one dram_prefetcher layer pair (154 k
     cycles for tt-metal, 157 k for automatmul in the profiles). Next A/B: PIPE_WIN=all (hold the layer and ack it at the
     end, as tt-metal), PIPE_WIN=1.
   - ring32_stream: Galaxy 0.9927 / 0.9948. ff1_r64_stream: Galaxy 1.0009, within its arms' ±0.4 % spread. QB2 is
     pending. The launch and kernel binaries are ruled out (§2.88 "Attribution").
-- **GCB6-2: the DRAM-sender stream's per-block cost is unpriced** (ff1_r64_stream: priced floor 2.6 k cycles per block,
-  measured ~3.5 k). WIN 1 makes it 0.9455 of tt-metal (Galaxy 296112), and ring32_stream (rpb 4) was slower with it.
-  Next: zone the tensor prefetcher's pusher (its per-receiver credit poll and run writes; tensor_prefetcher_pusher.cpp)
-  under both windows, and price the turn with that loop.
+- **GCB6-2 (priced by GCB7, §2.95): the DRAM-sender turn was unpriced** (§2.88 "The DRAM-sender turn"). GCB7: the
+  turn is the DRISC round (two DRISCs per bank, every receiver served in turn, credited at the round's end) and the
+  "refill queue" is the round's B; plan_pipe prices T(B) = B F + T0 and picks WIN 1 on ff1_r64_stream (B1 2), WIN 2 on
+  ring32_stream (B1 1, a tie). Device check: Galaxy 297599, QB2 t20261219T180202_GCB7. GCB6's text: Measured: ~0.75 k cycles per
+  receiver-entry of pusher service (the turn ~2.4x the priced one), and under WIN 1 the turn grows by the doubled
+  refill queue (+2.2 k at rpb 8, +1.0 k at rpb 4). WIN 1: ff1_r64_stream 0.9471 of tt-metal (median of 5 rounds) vs
+  WIN 2 1.0013; ring32_stream 1.0195 vs 1.0064. Next: price the pusher's per-entry service and its queue in
+  plan_pipe's turn, so the window pick takes WIN 1 at rpb 8 and WIN 2 at rpb 4 from the closed form.
+- **GCB7-1 (2026-12-19, §2.95): tg_ff2 1.0141 (Galaxy 297599): our gather's start-of-call burst slows tt-metal's
+  producer.** Probe: the dram_prefetcher's DRAM reads are unchanged; its writes into the ring cores are +0.8 k cycles a
+  layer (half in the first quarter, during the gather), and the layer-end barrier is +0.7-1 k. The reader waits for the
+  writer longer. PIPE_SWAP (the gather on the producer's NoC0) 1.19 amplifies the same coupling. Fix: a paced K-order
+  gather (tt-metal's neighbour ring, or reads issued behind compute) instead of the direct burst. tg_ff1 (6 KB shards)
+  1.0005, tg_qkv 0.982.
+- **GCB7-2 (2026-12-19): ring32_stream 1.0088 (297599, rounds 1.006-1.013), WIN 2 as tt-metal.** Earlier jobs 0.9927 /
+  0.9948 / 1.0079 / 1.0064. DRISC-bound (period T(1)); WIN 1 gains nothing at B1 1. Unattributed. The ZACK stamps put
+  6-8 k cycles between calls (the DRISC refills the next request's ring), which is not split between the consumers yet.
+- **GCB7-3: one DRISC per bank (the K-row path, tensor_prefetcher.cpp's other loop) keeps §2.74's channel floor.** Its
+  layer-depth rings make the window moot on the measured cells (o_proj / qkv / ff1_r64 0.969-0.999). Not measured with
+  stamps.
 - **GCB6-1: GMC is priced ahead of the direct gather but measured behind it** (tg_ff2 1.017 vs 1.0131). The
-  producer-bound layer's coupling to the gather's timing is unpriced; GMC stays hook-only until it is.
+  producer-bound layer's coupling to the gather's timing is unpriced; GMC stays hook-only until it is. GCB7 (§2.95,
+  GCB7-1): the coupling is the gather's traffic against the producer's writes into the ring cores; GMC lands every
+  shard in every core at once, a denser burst.
 - **GCB5-R (2026-12-18, §2.74): three prefetcher_pipes cells still above tt-metal (open release items).** QB2 294141
   (tree 5729bcee1df, traced ABBA of 200 calls, tt / amm / amm / tt x 2): wk_mcast_r2 1.0057 (was 1.061), ring32_stream
   1.0088, ff1_r64_stream 1.0020; Galaxy 293450 (fa3dcbe104c, a09u14): tg_ff2 1.0139 (292979: 1.015), wk_mcast_r2
