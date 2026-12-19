@@ -133,10 +133,14 @@ P4_RING = int(os.environ.get("GEMMA4_P4_RING", "28"))
 # B=4 slower with every setting tried (16.86 off vs 17.03-17.92)
 PRE2_K = int(os.environ.get("GEMMA4_PRE2_K", "12"))
 PRE2_MAXB = int(os.environ.get("GEMMA4_PRE2_MAXB", "2"))
-PRE2_TAG_BLOCK = 24  # P4 ring block whose start holds P2's tag (>= PRE2_K, < P4_RING)
 PRE_TAG2 = 0x60000
 P1_RING = int(os.environ.get("GEMMA4_P1_RING", "28"))
 PRE_TAG0 = 0x50000
+# P1 of layer i reads the first PRE14_K blocks of the same layer's P4 weights into the ring once its own weights are
+# in (DRAM idles in P1's head norm / rope tail); at B <= PRE2_MAXB P2 then adds PRE2_K blocks after them. P4 finds
+# P1's tag at ring block P4_RING - 1 and P2's at P4_RING - 2 (p4_reader.cpp PRE_IN, two tags).
+PRE14_K = int(os.environ.get("GEMMA4_PRE14_K", "0"))
+PRE_TAG1 = 0x70000
 
 
 KCHUNK = {True: int(os.environ.get("GEMMA4_SDPA_KC_G", "256")), False: int(os.environ.get("GEMMA4_SDPA_KC_S", "128"))}
@@ -190,9 +194,13 @@ class DecodeLayer:
         self.next_layer = None
         self.has_prev = False
 
+    def pre14(self):
+        assert PRE14_K < P4_RING - 1, "P1 -> P4 preload: ring geometry"
+        return PRE14_K > 0 and PRELOAD and not ({"p1", "p4"} & ABLATE)
+
     def pre2(self, B):
         """Does this layer's P2 preload its P4's first weight blocks at batch B?"""
-        assert PRE2_K <= PRE2_TAG_BLOCK < P4_RING and P4_BLOCK == 20, "P2 -> P4 preload: ring geometry"
+        assert PRE14_K + PRE2_K <= P4_RING - 2 and P4_BLOCK == 20, "P2 -> P4 preload: ring geometry"
         return FUSED_ATTN and PRE2_K > 0 and not self.glob and B <= PRE2_MAXB and not ({"sdpa", "p4"} & ABLATE)
 
     def build(self, bk: Bucket, ready_sem, parity):
@@ -206,6 +214,7 @@ class DecodeLayer:
         assert kv8 is None or bk.th == 16, "the fused KV-cache update uses [16, 32] k / v tiles"
         pre_on = PRELOAD and "p1" not in ABLATE and "p4" not in ABLATE
         want = PRE_TAG0 + self.i if (pre_on and self.has_prev) else 0
+        pre14 = pre_on and self.pre14()
         pr1 = p1.build_program(
             self.mesh,
             self.pre,
@@ -220,8 +229,10 @@ class DecodeLayer:
             kv8=kv8,
             pre_want=want,
             ring_blocks=P1_RING,
+            pre=(self.post, PRE_TAG1 + self.i, PRE14_K, P4_RING) if pre14 else None,
         )
         io1 = [bk.xb[parity], rope, bk.pos, q, k, v, self.pre.w, self.pre.gam(bk.th)] + (list(kv8) if kv8 else [])
+        io1 += [self.post.w["o"]] if pre14 else []
         attn = bk.attn[self.kind]
         xres, xo, xob = bk.xf[parity], bk.xf[1 - parity], bk.xb[1 - parity]
         nx = self.next_layer
@@ -252,7 +263,11 @@ class DecodeLayer:
             prof=prof,
             pre=(nx.pre, PRE_TAG0 + nx.i, preload_k(bk.B), P1_RING) if (pre_on and nx is not None) else None,
             ring_blocks=P4_RING,
-            pre_in=(PRE_TAG2 + self.i, PRE2_TAG_BLOCK) if self.pre2(bk.B) else None,
+            pre_in=(
+                (PRE_TAG1 + self.i if pre14 else 0, P4_RING - 1, PRE_TAG2 + self.i if self.pre2(bk.B) else 0)
+                if (pre14 or self.pre2(bk.B))
+                else None
+            ),
         )
         io4 = [attn, xres, xo, xob, self.post.w["o"], self.post.w["gu"], self.post.w["d"], self.post.gam(bk.th)]
         io4 += [nx.pre.w] if (pre_on and nx is not None) else []
@@ -298,7 +313,11 @@ class DecodeLayer:
                 tensor_cores(q),
                 k_new=k8 if upd else None,
                 v_new=v8 if upd else None,
-                pre=(self.post, PRE_TAG2 + self.i, PRE2_K, PRE2_TAG_BLOCK) if self.pre2(bk.B) else None,
+                pre=(
+                    (self.post, PRE_TAG2 + self.i, PRE2_K, P4_RING - 2, PRE14_K if self.pre14() else 0)
+                    if self.pre2(bk.B)
+                    else None
+                ),
             )
             hit = (prog, [q, k_cache, v_cache, page_table, bk.pos, out] + ([k8, v8] if upd else []))
             if self.pre2(bk.B):

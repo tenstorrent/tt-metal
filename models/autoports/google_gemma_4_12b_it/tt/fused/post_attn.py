@@ -243,8 +243,9 @@ def build_program(
     W1, same block geometry, a ring of p1_ring blocks) into this program's ring once its own weights are consumed
     (the ring is the first CB here and in P1: same L1 address; p4_reader.cpp PRE_OUT); the next P1 takes them
     only if it finds tag there.
-    pre_in: (want, tag_block): the previous program (P2, fused.attn build_program pre) left the first blocks of
-    this program's weight stream in its ring under tag want, the tag at block tag_block (p4_reader.cpp PRE_IN)."""
+    pre_in: (want, tag_block[, want2]): the previous programs left the first blocks of this program's weight stream
+    in its ring under tag want, the tag at block tag_block (P1, pre_attn build_program pre), and, after them, more
+    under tag want2 at block tag_block - 1 (P2, fused.attn build_program pre) (p4_reader.cpp PRE_IN)."""
     ring_blocks = ring_blocks or num_bufs
     assert th in (1, 2, 4, 8, 16, 32) and 1 <= batch <= min(th, 16)
     ws, banks = workers()
@@ -328,7 +329,7 @@ def build_program(
         for addr, nb in segs:
             rd += [addr, nb]
         if pre_in is not None:
-            rd += [pre_in[0]]
+            rd += [pre_in[0], pre_in[2] if len(pre_in) > 2 else 0]
         if pre is not None:
             W1, tag, k, _ = pre
             addr1, nb1 = W1.stream(i, tb)
@@ -398,7 +399,9 @@ def build_program(
     pdef = [("P4_PROF", "1")] if prof is not None else []
     if os.environ.get("GEMMA4_P4_ABL"):  # timing ablations only, e.g. GELU (p4_compute.cpp P4_ABL_GELU)
         pdef += [("P4_ABL_" + a, "1") for a in os.environ["GEMMA4_P4_ABL"].split(",")]
+    early = os.environ.get("GEMMA4_PRE_EARLY", "0") == "1"
     rdef = pdef + ([("PRE_OUT", "1")] if pre is not None else []) + ([("PRE_IN", "1")] if pre_in is not None else [])
+    rdef += [("PRE_EARLY", "1")] if (pre is not None and early) else []
     cp_ct = [
         CB_A,
         CB_W,

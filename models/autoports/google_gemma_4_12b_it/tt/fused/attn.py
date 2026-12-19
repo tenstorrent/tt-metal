@@ -217,19 +217,25 @@ def build_program(
                 wr_rt[x][y] = [IDLE]
                 cp_rt[x][y] = [IDLE]
     if pre is not None:
-        W4, tag, kpre, tag_block = pre
-        assert 0 < kpre <= tag_block
+        W4, tag, kpre, tag_block = pre[:4]
+        start = pre[4] if len(pre) > 4 else 0
+        assert 0 < kpre and start + kpre <= tag_block
         blk = p4bt * p4tb
         for i, c in enumerate(p4ws):
-            segs, left = [], kpre
+            segs, left, skip = [], kpre, start
             for addr, nb in p4.weight_segments(W4, i, p4tb, p4bt):
+                if skip >= nb:
+                    skip -= nb
+                    continue
                 if left == 0:
                     break
-                n = min(nb, left)
-                segs += [addr, n * blk]
+                n = min(nb - skip, left)
+                segs += [addr + skip * blk, n * blk]
                 left -= n
+                skip = 0
             delay = int(float(os.environ.get("GEMMA4_PRE2_DELAY_US", "14")) * 1350)
-            rd_rt[c[0]][c[1]] = [0xFFFFFFFE, p4banks[i], pre_tag_off, tag, kpre, p4page, delay, len(segs) // 2] + segs
+            rd_rt[c[0]][c[1]] = [0xFFFFFFFE, p4banks[i], pre_tag_off, tag, kpre, p4page, delay, start * blk, start]
+            rd_rt[c[0]][c[1]] += [len(segs) // 2] + segs
     for w, c in enumerate(workers):
         rd_rt[c[0]][c[1]] = [
             w,

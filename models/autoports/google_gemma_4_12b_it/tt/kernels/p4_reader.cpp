@@ -18,7 +18,12 @@
 //   PRE_IN (P1, and P4 after P2): if the tag at block in_tag_block of its ring is {PRE_MAGIC, want, k}, the first
 //     k blocks of its stream (possibly across segments) are already in place: it clears the tag, pushes them and
 //     streams the rest. Any other tag (P1 of the first layer, a program that did not preload, a different L1
-//     placement) reads everything from DRAM. RT after the segments: want (0 = off).
+//     placement) reads everything from DRAM. RT after the segments: want (0 = off), want2 (0 = off): a second
+//     tag {PRE_MAGIC, want2, k2, start} at block in_tag_block - 1 adds k2 blocks if they continue the first
+//     (start == blocks found so far; P1 -> P4 preload k1 at block 0, then P2 -> P4 preload k2 at block k1).
+//   PRE_EARLY (with PRE_OUT): the preload reads start as soon as ring blocks 0..pre_k-1 are free (compute has
+//     popped the blocks last written there) instead of after compute popped every block; the tag is still
+//     written after the whole ring is free (its block may hold a live weight block until then).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 
@@ -62,13 +67,35 @@ void kernel_main() {
         const uint32_t want = get_arg_val<uint32_t>(a++);
         constexpr uint32_t in_tag_block = get_compile_time_arg_val(8);
         static_assert(in_tag_block < ring_blocks, "tag inside the ring");
+        const uint32_t want2 = get_arg_val<uint32_t>(a++);
         volatile tt_l1_ptr uint32_t* tag =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base + in_tag_block * block_bytes);
+        uint32_t k = 0;
         if (want != 0 && tag[0] == PRE_MAGIC && tag[1] == want) {
-            const uint32_t k = tag[2];
-            tag[0] = 0;
-            tag[1] = 0;
-            if (k > 0 && k <= in_tag_block && k <= total) {
+            k = tag[2];
+            if (!(k > 0 && k <= in_tag_block)) {
+                k = 0;
+            }
+        }
+        tag[0] = 0;
+        tag[1] = 0;
+        if constexpr (in_tag_block > 0) {
+            volatile tt_l1_ptr uint32_t* tag2 =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base + (in_tag_block - 1) * block_bytes);
+            if (want2 != 0 && tag2[0] == PRE_MAGIC && tag2[1] == want2 && tag2[3] == k && tag2[2] > 0 &&
+                k + tag2[2] <= in_tag_block - 1) {
+                k += tag2[2];
+            }
+            if (want2 != 0) {
+                tag2[0] = 0;
+                tag2[1] = 0;
+            }
+        }
+        if (k > total) {
+            k = 0;
+        }
+        if (k > 0) {
+            {
                 cb_reserve_back(cb_w, block_tiles * k);
                 cb_push_back(cb_w, block_tiles * k);
                 issued = pushed = k;
@@ -157,7 +184,15 @@ void kernel_main() {
         const uint32_t pre_k = get_arg_val<uint32_t>(a++);
         const uint32_t pre_tag = get_arg_val<uint32_t>(a++);
         if (pre_k > 0 && pre_k < pre_bufs) {
+#ifdef PRE_EARLY
+            // the ring write position is total % ring_blocks: reserving up to the end of the ring plus pre_k blocks
+            // waits exactly for the blocks last written at 0..pre_k-1 (if that fits in one ring; else all of it)
+            const uint32_t tm = total % ring_blocks;
+            const uint32_t need = tm == 0 ? pre_k : (pre_k <= tm ? ring_blocks - tm + pre_k : ring_blocks);
+            cb_reserve_back(cb_w, need * block_tiles);
+#else
             cb_reserve_back(cb_w, ring_blocks * block_tiles);  // compute has popped every block: the ring is free
+#endif
             const uint32_t pbase = cb_base;
             const uint64_t src = get_noc_addr_from_bank_id<true>(bank_id, pre_addr);
             noc_async_read_set_trid(0);
@@ -165,6 +200,9 @@ void kernel_main() {
                 noc_async_read(src + off, pbase + off, page_bytes);
             }
             noc_async_read_barrier();
+#ifdef PRE_EARLY
+            cb_reserve_back(cb_w, ring_blocks * block_tiles);  // the tag's block is free only once all are popped
+#endif
             volatile tt_l1_ptr uint32_t* tag =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pbase + (pre_bufs - 1) * block_bytes);
             tag[1] = pre_tag;

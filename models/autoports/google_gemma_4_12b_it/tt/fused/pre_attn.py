@@ -17,7 +17,7 @@ import torch
 
 import ttnn
 
-from .post_attn import F_CORE, NW, RECT, bank_stack, ring_geometry, upload_bank_stacked, workers
+from .post_attn import F_CORE, NW, RECT, bank_stack, ring_geometry, upload_bank_stacked, weight_segments, workers
 from .smm import crs
 
 KDIR = "models/autoports/google_gemma_4_12b_it/tt/kernels"
@@ -337,10 +337,14 @@ def build_program(
     kv8=None,
     pre_want=0,
     ring_blocks=None,
+    pre=None,
 ):
     """kv8: (k8, v8) from kv8_tensors: also write the bfp8 new K/V rows for P2's fused cache update.
     pre_want: nonzero = take the ring blocks the previous program (this layer's predecessor's P4, build_program's
-    pre) left in L1 under this tag (p4_reader.cpp PRE_IN); the ring is the program's first CB for that."""
+    pre) left in L1 under this tag (p4_reader.cpp PRE_IN); the ring is the program's first CB for that.
+    pre: (W4, tag, k, p4_ring): once this program's own weight blocks are in, read the first k blocks of the same
+    layer's P4 weight stream into the ring (P4's ring: same L1 address) and tag them at block p4_ring - 1
+    (p4_reader.cpp PRE_OUT / PRE_EARLY; P4 takes them with PRE_IN)."""
     assert th in (1, 2, 4, 8, 16, 32) and 1 <= batch <= min(th, 16)
     ws, banks = workers()
     hd = W.hd
@@ -402,7 +406,11 @@ def build_program(
         ntiles = 2 * KTX * len(us)
         assert ntiles % bt == 0
         addr, nb = W.stream(i, tb, bt)
-        rd_rt[c[0]][c[1]] = [banks[i], (banks[i] + i) & 3, 1, addr, nb, pre_want]
+        rd_rt[c[0]][c[1]] = [banks[i], (banks[i] + i) & 3, 1, addr, nb, pre_want, 0]
+        if pre is not None:
+            W4, ptag, pk, _ = pre
+            a4, nb4 = weight_segments(W4, i, tb, bt)[0]
+            rd_rt[c[0]][c[1]] += [a4, min(pk, nb4), ptag]
         nsl, heads = W.peers[i]
         wr = [len(us), gam.buffer_address(), rope.buffer_address(), pos.buffer_address()]
         wr += [q.buffer_address(), k.buffer_address(), v.buffer_address()]
@@ -447,9 +455,10 @@ def build_program(
             kernel_source=f"{KDIR}/p4_reader.cpp",
             source_type=FILE,
             core_ranges=wcrs,
-            compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_POS, ring_blocks, ring_blocks - 1],
+            compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_POS, ring_blocks, ring_blocks - 1]
+            + [pre[3] if pre is not None else 0],
             runtime_args=rd_rt,
-            defines=[("PRE_IN", "1")],
+            defines=[("PRE_IN", "1")] + ([("PRE_OUT", "1"), ("PRE_EARLY", "1")] if pre is not None else []),
             config=DM(processor=P1, noc=N0),
         ),
         ttnn.KernelDescriptor(

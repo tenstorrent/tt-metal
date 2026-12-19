@@ -14,7 +14,8 @@
 // the first blocks of that core's P4 weight stream into CB 0 (the first CB here and P4's ring there: same L1
 // address) and leaves the tag {PRE_MAGIC, tag, k} at tag_off (p4_reader.cpp PRE_IN). Runtime args then:
 // 0xFFFFFFFE, bank_id, tag_off, tag, k, page_bytes, delay (cycles before the first read: P2's own KV reads go
-// first), nseg, nseg x (addr, bytes).
+// first), dst_off (bytes into CB 0: after the blocks P1 preloaded), start (those blocks; tag word 3), nseg,
+// nseg x (addr, bytes).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
@@ -57,12 +58,14 @@ void kernel_main() {
         const uint32_t k = get_arg_val<uint32_t>(a++);
         const uint32_t page = get_arg_val<uint32_t>(a++);
         const uint32_t delay = get_arg_val<uint32_t>(a++);
+        const uint32_t dst_off = get_arg_val<uint32_t>(a++);
+        const uint32_t start = get_arg_val<uint32_t>(a++);
         const uint32_t nseg = get_arg_val<uint32_t>(a++);
         for (const uint32_t t0 = get_timestamp_32b(); get_timestamp_32b() - t0 < delay;) {
         }
         auto& pi = get_local_cb_interface(0);
         const uint32_t dst0 = pi.fifo_limit - pi.fifo_size;
-        uint32_t dst = dst0;
+        uint32_t dst = dst0 + dst_off;
         for (uint32_t s = 0; s < nseg; ++s) {
             const uint32_t addr = get_arg_val<uint32_t>(a++);
             const uint32_t bytes = get_arg_val<uint32_t>(a++);
@@ -76,6 +79,7 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* tag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst0 + tag_off);
         tag[1] = tag_val;
         tag[2] = k;
+        tag[3] = start;
         tag[0] = 0x9E3779B9u;
         return;
     }
