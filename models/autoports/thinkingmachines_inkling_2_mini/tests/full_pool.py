@@ -4,6 +4,7 @@
 
 import argparse
 import logging
+from copy import copy
 from unittest.mock import patch
 
 import torch
@@ -52,7 +53,37 @@ def check_pack(model):
     print("pack next exact", BATCH, 128, "serial_s", serial_time, "packed_s", elapsed, flush=True)
 
 
-def run(mesh, flags):
+def check_extra_widths(model, widths):
+    """Replay from a partial page with the same models, pages and traced decoders."""
+    from time import perf_counter
+
+    g = model.generator
+    baseline = copy(g.sequence)
+    baseline.widths = WIDTHS
+    start = 37
+    for width in widths:
+        end = start + width - 9
+        tokens = torch.arange(end + 1, dtype=torch.int32)
+        count = (end + BLOCK) // BLOCK
+        tables = torch.zeros(1, GROUPS, CONTEXT // BLOCK, dtype=torch.int32)
+        tables[0, :, :count] = torch.arange(1, GROUPS * count + 1, dtype=torch.int32).view(GROUPS, count)
+        results = []
+        for seq in (baseline, g.sequence):
+            seq.forward(tokens[:start], 0, tables[0], g.prefill_plan, g.prefill_out)
+            begin = perf_counter()
+            final = seq.forward(tokens[start:end], start, tables[0], g.prefill_plan, g.prefill_out).clone()
+            elapsed = perf_counter() - begin
+            following = g.decode(tokens[None, end:], torch.tensor([end], dtype=torch.int32), tables, trace=True).clone()
+            assert torch.isfinite(final).all() and torch.isfinite(following).all()
+            results.append((final, following, elapsed))
+        for i in (0, 1):
+            torch.testing.assert_close(results[0][i], results[1][i], rtol=0, atol=0)
+        print("width suffix exact", width, "base_s", results[0][2], "combined_s", results[1][2], flush=True)
+
+
+def run(mesh, flags, extra=()):
+    widths = tuple(sorted((*WIDTHS, *extra)))
+    assert len(set(widths)) == len(widths) and set(WIDTHS).issubset(widths)
     ckpt = Checkpoint(CHECKPOINT)
     net = Backbone(mesh, ckpt, scaled=True, direct=True, paired="INK_LOW_REL" in flags, signs="INK_TP_SIGNS" in flags)
     split_qkv(
@@ -90,11 +121,16 @@ def run(mesh, flags):
         specs = [((BLOCKS, 2, BLOCK, 128), torch.bfloat16, i // GROUPS) for i in range(VISIT_COUNT)]
         # Interpose only on construction. Warmup, sampling and replay
         # use the same plan objects and methods as the hybrid adapter.
-        with patch.object(generator, "SERVING_VARIANT", flags), patch.object(generator, "cache_pages", bank):
+        with (
+            patch.object(generator, "SERVING_VARIANT", flags),
+            patch.object(generator, "cache_pages", bank),
+            patch.object(generator, "PROMPT_WIDTHS", widths),
+        ):
             cache = model.allocate_kv_cache_per_layer(specs)
         assert len(physical) == BUFFER_COUNT and len(cache) == VISIT_COUNT
         assert all(page is physical[i // GROUPS] for i, page in enumerate(cache))
-        assert tuple(model.generator.decode_plans) == BUCKETS and model.generator.sequence.widths == WIDTHS
+        assert tuple(model.generator.decode_plans) == BUCKETS and model.generator.sequence.widths == widths
+        assert tuple(w for w in model.generator.sequence.widths if w not in extra) == WIDTHS
         allocated, _ = memory(mesh, "plans")
         print("payload", payload, "plans", allocated - weights - payload, flush=True)
         assert payload >= PAYLOAD and allocated >= weights + payload
@@ -111,6 +147,8 @@ def run(mesh, flags):
             feedback(model, rows)
         if "INK_PACK_PROMPTS" in flags:
             check_pack(model)
+        if extra:
+            check_extra_widths(model, extra)
         assert memory(mesh, "replayed") == baseline
         print("Full 1M pool feedback passed", flush=True)
     finally:
@@ -120,7 +158,9 @@ def run(mesh, flags):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variant", nargs="+", required=True, choices=VARIANTS)
-    flags = tuple(parser.parse_args().variant)
+    parser.add_argument("--extra-widths", type=int, choices=(96, 192, 384, 768, 1536), nargs="+", default=())
+    args = parser.parse_args()
+    flags = tuple(args.variant)
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
@@ -131,7 +171,7 @@ if __name__ == "__main__":
         trace_region_size=TRACE_BYTES,
     )
     try:
-        run(mesh, flags)
+        run(mesh, flags, tuple(args.extra_widths))
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

@@ -1,4 +1,4 @@
-Current item: reduce vector work in offset KV expansion during decode | started 2026-12-19 02:30:02 UTC | next: compare the scaled schedule across all five widths | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: size additional prompt traces at 1M and compare resumed requests | started 2026-12-19 02:33:37 UTC | next: check attention arrival and packed correction timings | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3559,3 +3559,19 @@ The first 67 generated positions all agreed on top-1 even with very different fi
 **Carry the extra correction bit.** 2d10ce94aef full scaled QKV at 32K measured .003761/.010505/97.02% at 436 positions with 170101 changed expert sets vs 213817 at 706ca7fb41b. The first six visits match every set vs seven changes previously. The first departure was visit 6, token 22966, with 0.05960 × 10⁻⁶ margin. Splitting at 24 held 97.48% and improved mean KL to .002938, with 170656 changed sets. The mixed-precision hardware budget at 1M makes expansion speed important. In earlier tests f265ef4537f, the compressed offset format cost 653 µs vs 355 µs on a B1 32768 global layer and 100.4 vs 67 µs on a local layer. Four compact groups therefore cost about 1.86 ms/step.
 
 At 0a1c1d43ddc all 30720 normalized RHS words were invariant to toggling the last bit under QK and PV. Add 1 to bit zero of the high KV word while subtracting nine from the exponent and reversing the sign. The carry produces the missing low mantissa bit in position one. Zero the denormal lanes as before. This removes two of about ten vector instructions on the expansion path. Target .20–.37 ms per B1 step at 32K. Estimate .05 agent h and .02 device h for two vector lengths checked against both physical pages and outputs.
+
+#### Long replays on shared scaled weights, 2d10ce94aef
+
+This .1554 device h sweep uses the same physical projection and router weights for five different prefill and decode schedules. Every case passed cold vs resumed and teacher vs last prefill logit checks. Recording the final prompt chunk and replaying without recording gave identical logits. In 48 × 32768 expert sets, all ordered selections were identical up to the stated switch, then the sets were compared after sorting all eight expert IDs. Times include the router recording kernel. Dense24 changes the signed QKV products after the switch.
+
+| Schedule | 128 s | 4096 s | 32768 s | Mean KL | p95 KL | Top-1 | Changed sets | Changed vs full |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| full | 0.28991 | 3.74714 | 32.69650 | 0.003760956 | 0.01050491 | 97.02% | 170101 | 0 |
+| split24 | 0.20903 | 3.05993 | 27.76950 | 0.002937565 | 0.0110902 | 97.48% | 170656 | 49935 |
+| split18 | 0.18896 | 2.88505 | 26.48420 | 0.004762635 | 0.0185884 | 96.79% | 173021 | 112690 |
+| split12 | 0.17126 | 2.73406 | 25.41103 | 0.009921501 | 0.02545199 | 96.56% | 221705 | 206834 |
+| dense24 | 0.20350 | 2.93936 | 26.80049 | 0.002957494 | 0.01154305 | 97.25% | 170612 | 49906 |
+
+The 24-visit split slightly improves agreement on the long set over the fully paired control and gives the best mean KL here. Switching at 18 or 12 loses short and long accuracy. Dense24 saves a further .969 s on the long input, but has higher short and long error. Keep split24 as a comparison for the mixed and per-stage alternatives. These are decoder diagnostics. No API change.
+
+**Prompt widths.** With the 139 recorded SWE requests, replaying the uncached length distribution using the seven current powers of two calls 419 wide traces including 30 full chunks. The measured 128 and 2048 slope at c97e3aa884e gives .197 s of fixed cost per call. Extra widths of 96,192,384 reduce that count to 337, saving up to 16.16 s in this two-task sample before allowing for width-dependent efficiency. Adding 768 gives 322. A dynamic program over all exact sums of these widths gave the same counts as the largest-first policy. The 672 extra rows need roughly 120 MB at 718.8 MB for all seven existing widths plus decoder plans, within the 310 MB free before reserving the 32 MiB byte workspace. A fourth extra width doubles that allocation for just 15 launches. Start with three, preserving working space for vLLM. Compare full new and baseline logits on non-page-aligned suffixes and following single-token decode. Estimate .06 agent h and .07 device h. Carry experiment at 72e789bd457 passed the exhaustive host comparison over both signs, 31 exponents, 1024 high fractions and 256 bytes.
