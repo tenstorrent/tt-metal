@@ -1,4 +1,4 @@
-Current item: run the two short SWE-bench Verified tasks and check reply logs on the deployed worker | started 2026-12-19 07:02:34 UTC | next: audit solved trajectories and score the nine permitted Terminal tasks | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: audit page reuse and recomputed prompt rows on the first SWE task | started 2026-12-19 07:03:19 UTC | next: classify the short replies and verify any solves for fetched fixes | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2166,3 +2166,9 @@ The changed arithmetic does change greedy generations against 4b7a2a12817. The t
 | continued | 97 | 97 |
 
 Short SWE began at 07:02:09 UTC, one trial at a time. Preflight recorded usage, finish reason, time to first token, server settings and storage state. Estimate .5 h device plus .06 h to audit and summarize. Report both raw and audited with the two planned tasks as denominator.
+
+**Eval timing audit.** The worker reports how many prompt positions it freshly executes. To count repeated work on the same session, measure the longest common prefix against all earlier logged forwards from that session. Separate reusable full pages from the last partial page and exclude the final generated token unless it is known to have executed. Verify the total against engine counters and the original 139-response trajectory. This covers serialized turns and is conservative about overlap across unrelated sessions. Estimate .065 h implementation and validation.
+
+**Reuse audit result.** On the earlier 139 requests the [session trie](tools/reuse_report.py) accounted for all 6,482,810 prompt tokens, 6,312,320 hits and 170,490 executed. Of these 64,791 had already been seen in the same session. Full pages accounted for 56,192 positions across 116 turns and 8,599 were partial or terminal rows. Counting the final generated ID as executed would change the repeated count to 64,925. No hit exceeded the known session history. The first 17 requests of the new short run also reused exactly the previous prompt rounded down to 128 positions on all 16 continuations. Missing generated pages can increase both TTFT and device occupancy.
+
+In the installed vLLM source, CacheConfig.prefix_cache_retention_interval defaults to 0. The sliding manager retains semantic boundaries but need not retain new pages during generation. At 128 every boundary becomes eligible. Check both policies on the recorded inputs with the pinned CPU allocator and a finite pool before deciding. Estimate .12 h. Trie implementation and first checks .034 h.
