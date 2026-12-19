@@ -1,4 +1,4 @@
-Current item: Measure propagation of one BF16 cast in a truncated tool response | Started 2026-12-19T04:31:07Z | Next: Replay 127-token launch with full logits and verify the million-token sender trial | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Generate an independent greedy FP32 continuation of stress request zero | Started 2026-12-19T04:32:05Z | Next: Compare perturbations and localize the first unstable layer | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3333,3 +3333,30 @@ single layer-0 residual cast followed by FP32, then replay
 the same teacher on the frozen conversation profile both
 cold and with a restored 96-token prefix, at 512 outputs.
 Estimate .15 h investigation, .06 h CPU and .05 h board.
+
+#### 04:30–04:33 UTC. Propagation controls
+
+1797654405-f9f701a03c, .068 h vs .05 h estimate. Million
+B1 latest TP exchange reduced 17.77 / 17.85 → 15.13 µs by
+assembling the 16 KiB packet on arrival. Measured step
+8.2631 / 8.2516 → 8.2368 ms, 68.987% DRAM, 20.55 µs saved
+vs 32–72 expected. 8 × 2.68 µs = 21.44 µs predicted from the
+markers. Local release alone 16.05 µs and 8.2556 ms.
+All six comparisons matched 262144 logits, 6720 routes
+and both output IDs. Include assembled in the combined
+million-token trial. Review .01 h.
+
+Reproduce the stress diagnostic from reference/ using
+`forced.py ../.work/1797653528-a6bdc513fd --rows 0 --limit 514 --golden _local/stagger-0`
+then `perturb.py _local/stagger-0 OUT --mode bf16`. The CPU
+goldens include 640 FP32 inputs. Round the first GDP+dense
+residual once, run the rest of the checkpoint in FP32.
+514 logits KL mean/p95 .077671/.357944, top-1 93.39%.
+Mean relative output error .00165 after the cast, .0011
+at layer 20, .01454 at 30 and .08281 at 70. With ten
+fraction bits instead, KL .006438/.002053 and 99.42%,
+mean error .01123 at 70. Long tail despite low p95.
+This case is very sensitive even without quantizing weights.
+Free greedy reconstruction with --greedy 40 uses only the
+original prompt and CPU recurrent state. Allow .25 h CPU.
+Script work .05 h, BF16/19-bit CPU .023/.031 h.

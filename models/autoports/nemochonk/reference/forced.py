@@ -9,7 +9,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from fp32 import LOCAL, Checkpoint, block, read, snapshot_path
+from fp32 import LOCAL, Carry, Checkpoint, block, generate, read, snapshot_path
 
 
 def repeated(tokens, width=32):
@@ -22,6 +22,49 @@ def repeated(tokens, width=32):
         flags.append(i >= width and suffix in seen)
         seen.add(suffix)
     return torch.tensor(flags)
+
+
+@torch.inference_mode()
+def greedy(checkpoint, prompt, count):
+    """Continue from the request itself. Do not use a served ID as the next input."""
+    from corpus import tekken
+
+    enc = tekken(snapshot_path())
+    cache = {
+        i: Carry(len(prompt) + count)
+        for i, kind in enumerate(checkpoint.config["hybrid_layer_pattern"])
+        if kind in "M*"
+    }
+    x = checkpoint.raw("tok_embeddings.weight")
+    head = checkpoint("output.weight")
+    tokens = []
+    ids = prompt
+    for _ in range(count):
+        t = time.monotonic()
+        h = x[ids].float()[:, None].repeat(1, 3, 1)
+        for i, state in cache.items():
+            h = block(checkpoint, i, h, state)["output"]
+        h = read(h[-1:], checkpoint("wide_residual_readout.read_logit"), checkpoint("norm.weight"))
+        scores = F.linear(h, head)[0]
+        if not scores.isfinite().all():
+            raise FloatingPointError(len(tokens))
+        ids = [int(scores.argmax())]
+        tokens.extend(ids)
+        print(
+            json.dumps(
+                dict(
+                    index=len(tokens) - 1,
+                    token=ids[0],
+                    probability=float(scores.softmax(0)[ids[0]]),
+                    text=enc.decode(tokens),
+                    seconds=time.monotonic() - t,
+                )
+            ),
+            flush=True,
+        )
+        if ids[0] == enc._special_tokens["</s>"]:
+            break
+    return tokens
 
 
 @torch.inference_mode()
@@ -73,7 +116,13 @@ if __name__ == "__main__":
     parser.add_argument("job", type=Path)
     parser.add_argument("--rows", type=int, nargs="+", required=True)
     parser.add_argument("--limit", type=int, help="Score only this many continuation tokens")
+    parser.add_argument("--greedy", type=int, help="Generate this many CPU greedy tokens, stopping at EOS")
+    parser.add_argument("--golden", type=Path, help="New FP32 reference folder for one row, including all residuals")
     args = parser.parse_args()
+    if args.golden and (args.greedy or len(args.rows) != 1):
+        parser.error("Generate a golden for one teacher row")
+    if args.greedy is not None and (args.greedy <= 0 or args.limit is not None):
+        parser.error("Use a positive --greedy without --limit")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
     torch.set_num_interop_threads(1)
@@ -86,6 +135,20 @@ if __name__ == "__main__":
         prompt = (source[start:] + source[:start])[: row["prompt_length"]]
         assert hashlib.sha256(json.dumps(prompt, separators=(",", ":")).encode()).hexdigest() == row["prompt_sha256"]
         t = time.monotonic()
+        if args.greedy:
+            print("greedy", i, len(prompt), flush=True)
+            greedy(model, prompt, args.greedy)
+            continue
+        if args.golden:
+            ids = torch.tensor(prompt + row["tokens"][: args.limit][:-1])
+            generate(
+                model,
+                dict(input_ids=ids, score_mask=torch.ones(len(ids), dtype=torch.bool)),
+                args.golden,
+                len(prompt) - 1,
+                layers=True,
+            )
+            continue
         print("scoring", i, len(prompt), len(row["tokens"]), flush=True)
         result = diagnose(model, prompt, row["tokens"][: args.limit])
         print(json.dumps(dict(row=i, seconds=time.monotonic() - t, **result)), flush=True)
