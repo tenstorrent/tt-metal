@@ -116,7 +116,9 @@ ABLATE = set(filter(None, os.environ.get("DM_ABLATE", "").split(",")))  # timing
 # in P4's all-reduce / norm tail); that P1 starts with them in L1 (p4_reader.cpp PRE_OUT / PRE_IN)
 PRELOAD = os.environ.get("GEMMA4_PRELOAD", "1") == "1"
 PRELOAD_K = int(os.environ.get("GEMMA4_PRELOAD_K", "8"))
-PRELOAD_K_BIG = int(os.environ.get("GEMMA4_PRELOAD_K_BIG", str(PRELOAD_K)))  # buckets B > 4 (longer P4 tail)
+# buckets B > 4 (longer P4 tail). Sweep at ring 35 + P1 -> P4 12 (ms, b1/4K, b16/4K): 8: 15.76 / 21.00, 12 (with
+# GEMMA4_PRE_EARLY): 15.78 / 20.92, 16: 16.04 / 20.99
+PRELOAD_K_BIG = int(os.environ.get("GEMMA4_PRELOAD_K_BIG", "12"))
 
 
 def preload_k(B):
@@ -124,8 +126,10 @@ def preload_k(B):
 
 
 # weight ring sizes in 20-tile blocks (11 reads in flight either way): deep rings keep DRAM streaming through
-# P4's O -> gate/up exchange and P1's wait for x
-P4_RING = int(os.environ.get("GEMMA4_P4_RING", "28"))
+# P4's O -> gate/up exchange and P1's wait for x. P4's 35 (the most that fits L1 next to its other buffers) holds
+# the blocks P1 and P2 preload plus the reads during the O exchange: with a 28-block ring the ring was already full
+# at gate/up's start and the P1 -> P4 preload gained nothing (b1/4K 16.03 -> 15.97).
+P4_RING = int(os.environ.get("GEMMA4_P4_RING", "35"))
 # P2 of a sliding layer at B <= PRE2_MAXB reads the first PRE2_K blocks of the same layer's P4 weights into P4's ring
 # on its 24 cores (P2 workers avoid them then), starting GEMMA4_PRE2_DELAY_US (default 14, fused/attn.py) into P2 so
 # P2's own KV reads go first: P2 leaves DRAM mostly idle there (window-bounded KV reads). Sweep (b1/4K, ms): off
@@ -138,8 +142,9 @@ P1_RING = int(os.environ.get("GEMMA4_P1_RING", "28"))
 PRE_TAG0 = 0x50000
 # P1 of layer i reads the first PRE14_K blocks of the same layer's P4 weights into the ring once its own weights are
 # in (DRAM idles in P1's head norm / rope tail); at B <= PRE2_MAXB P2 then adds PRE2_K blocks after them. P4 finds
-# P1's tag at ring block TAGR - 1 and P2's at TAGR - 2 (p4_reader.cpp PRE_IN, two tags).
-PRE14_K = int(os.environ.get("GEMMA4_PRE14_K", "0"))
+# P1's tag at ring block TAGR - 1 and P2's at TAGR - 2 (p4_reader.cpp PRE_IN, two tags). Sweep at ring 35 (b1/4K,
+# b16/4K ms): 0: 15.99 / 21.36, 12: 15.76 / 21.00, 14: 15.84 / 20.92, 16 (P2 10): 15.87 / 20.98, 20 (P2 6): 15.97 / 21.00
+PRE14_K = int(os.environ.get("GEMMA4_PRE14_K", "12"))
 PRE_TAG1 = 0x70000
 TAGR = min(P1_RING, P4_RING)  # P4's preload tags sit at ring blocks TAGR - 1 (P1's) and TAGR - 2 (P2's)
 
