@@ -182,15 +182,16 @@ def _cached(threshold: float, warmup: int, run: int) -> PreviewCacheConfig:
 
 
 # Lossy speed presets (Magi2Pipeline `speed_preset`): per preset and mode ("t2v": no reference images, "i2v": with
-# them) the Magi2Config fields and, under "refiner", the Magi2RefinerConfig fields they set.
+# them) the Magi2Config fields and, under "refiner", the Magi2RefinerConfig fields they set. The refiner's
+# unconditional forward changes its output little (guidance 2.0: PSNR 39 dB against the reference refiner); preview
+# caching computes 45 (fast) or 39 (fastest) of the 100 steps. Measured in models/tt_dit/models/Magi2.md.
 SPEED_PRESETS: dict[str, dict[str, dict]] = {
     "fast": {
-        "t2v": {"preview_cache": _cached(0.05, 10, 2)},
-        "i2v": {"preview_cache": _cached(0.05, 10, 2)},
+        mode: {"preview_cache": _cached(0.05, 10, 2), "refiner": {"uncond_steps": 0}} for mode in ("t2v", "i2v")
     },
     "fastest": {
-        "t2v": {"preview_cache": _cached(0.05, 10, 3)},
-        "i2v": {"preview_cache": _cached(0.05, 10, 3)},
+        mode: {"preview_cache": _cached(0.05, 10, 3), "refiner": {"uncond_steps": 0, "num_inference_steps": 3}}
+        for mode in ("t2v", "i2v")
     },
 }
 
