@@ -152,7 +152,14 @@ ALWI void conv() {
 ALWI void gates(uint32_t base = 0) {
     cb_wait_front(logits, base + 6);
     cb_reserve_back(factors, 2);
+#ifdef NEMO_GDP_HALF
+    // Convolution uses binary16 for both operands. The sigmoid copy uses
+    // SrcA but the scalar decay broadcasts below use SrcB. Restore both,
+    // including the first early gate immediately after hardware startup.
+    reconfig_data_format(logits, logits);
+#else
     reconfig_data_format_srca(logits);
+#endif
     tile_regs_acquire();
     copy_init(logits);
     copy_tile(logits, base, 0);
