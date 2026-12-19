@@ -6,10 +6,14 @@
 // Produce the pre-mixer shortcut from the other residual in that interval.
 static void shortcut() {
     using namespace projection;
-#if NEMO_SPLIT_SHARED == 2 || defined(NEMO_EARLY_SHARED)
+#if NEMO_SPLIT_SHARED == 2 || defined(NEMO_EARLY_SHARED) || defined(NEMO_ASSIST_INPUT)
     constexpr uint32_t base = shared + 2 * shared_workers;
 #ifdef NEMO_HALF_SHORTCUT
+#ifdef NEMO_ASSIST_INPUT
+    static_assert(batch == 4096 && shared_workers == 16 && (NEMO_SPLIT_SHARED == 2 || NEMO_SPLIT_SHARED == 1));
+#else
     static_assert(batch == 4096 && shared_workers == 16 && NEMO_SPLIT_SHARED == 2);
+#endif
     constexpr uint32_t panel_rows = 128;
 #else
     constexpr uint32_t panel_rows = batch > 2048 ? 256 : 128;
@@ -40,7 +44,14 @@ static void shortcut() {
         cb_push_back(3, 9);
     };
     const uint32_t first = get_arg_val<uint32_t>(0);
-#if NEMO_EARLY_SHARED == 2
+#ifdef NEMO_ASSIST_INPUT
+    // W2 handles shortcut residues 0..15, the regular helpers do
+    // the same for the post-mixer input. W1 covers residues 16..23
+    // on each side before starting the first shared projection.
+    static_assert(batch == 4096 && shared_workers == 16);
+    constexpr uint32_t stride = 24;
+    const uint32_t begin = NEMO_SPLIT_SHARED == 2 ? 0 : first < 8 ? 16 : 8;
+#elif NEMO_EARLY_SHARED == 2
     static_assert(shared_workers == 16 && batch == 4096);
     constexpr auto stride = 24;
     const auto begin = first < 8 ? 16 : 8;
@@ -52,7 +63,14 @@ static void shortcut() {
     constexpr auto begin = 0;
 #endif
     for (uint32_t row = first + begin; row < batch; row += stride) {
-#ifdef NEMO_STREAM_SHARED
+#if defined(NEMO_STREAM_SHARED) && defined(NEMO_ASSIST_INPUT)
+        if (row == first + begin) {
+            read_input(row);
+        }
+        if (row + stride < batch) {
+            read_input(row + stride);
+        }
+#elif defined(NEMO_STREAM_SHARED)
         if (row == first) {
             read_input(row);
         }
@@ -66,10 +84,23 @@ static void shortcut() {
         noc_async_write(get_read_ptr(10), out.get_noc_addr(row), 6144);
         noc_async_write_barrier();
         cb_pop_front(10, 3);
+#if defined(NEMO_ASSIST_INPUT) && NEMO_SPLIT_SHARED == 1
+        if (first >= 8) {
+            if (row + stride >= batch) {
+                // W1 and W2 both wait for all 24 post-mixer workers.
+                signal(shared, 2 * shared_workers, 0);
+            }
+            continue;
+        }
+#endif
         if (row % panel_rows + stride >= panel_rows || row + stride >= batch) {
             const auto panel = row / panel_rows;
 #ifdef NEMO_SHORTCUT_CLOCK
+#ifdef NEMO_ASSIST_INPUT
+            if (panel == 0 || (panel + 1) * panel_rows == batch / 2) {
+#else
             if (panel == 0 || row + stride - first == batch / 2) {
+#endif
                 events::stamp(panel == 0 ? 2 : 3);
             }
 #endif
@@ -91,7 +122,7 @@ void kernel_main() {
 #if defined(NEMO_SHARED_PREFIX) || defined(NEMO_SHORTCUT_CLOCK)
     events::stamp(0);
 #endif
-#ifdef NEMO_STREAM_SHARED
+#if defined(NEMO_STREAM_SHARED) && (!defined(NEMO_ASSIST_INPUT) || NEMO_SPLIT_SHARED == 2)
     // Stage W1 on the spare projection workers and retire all remote
     // readers before W2 tilization reuses the same memory.
     using namespace projection;
@@ -101,7 +132,12 @@ void kernel_main() {
     if (!first) {
         signal(shared, 16, 3, get_write_ptr(24));
     }
-    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), 16);
+#ifdef NEMO_ASSIST_INPUT
+    constexpr uint32_t producers = 24;
+#else
+    constexpr uint32_t producers = 16;
+#endif
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), producers);
 #ifdef NEMO_HIDDEN_L1
     // W2 and the tiler use distinct storage. Prime two panels here,
     // then stage each successive panel inside the W2 loop.
@@ -123,7 +159,8 @@ void kernel_main() {
     }
 #endif
 #endif
-#if defined(NEMO_PROMPT_EVENTS) && !defined(NEMO_EARLY_SHARED)
+#if defined(NEMO_PROMPT_EVENTS) && !defined(NEMO_EARLY_SHARED) && \
+    (!defined(NEMO_ASSIST_INPUT) || NEMO_SPLIT_SHARED == 2)
     if (!get_arg_val<uint32_t>(0)) {
         events::stamp(1);
         events::flush(56);

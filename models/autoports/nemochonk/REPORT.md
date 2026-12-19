@@ -1,4 +1,4 @@
-Current item: Test interleaved mask arithmetic on real long DSA packets | Started 2026-12-19T06:42:50Z | Next: Measure paired prompt helper cores and direct relay traffic | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
+Current item: Launch the paired gate and latent helper replay | Started 2026-12-19T06:44:40Z | Next: Compare gate-split across all prompt layers | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1723,6 +1723,14 @@ Paired columns extension, .24 agent h vs 1–1.8 planned, .04 h device estimate.
 
 #### 06:42 UTC • Interleaved DSA masks and paired direct reads
 
-1797662338 resident paired masks measured 660.45 cycles/page between controls 694.74 and 693.64. 24 and 264 rounds exact packets on all ranks with the same 0.0003233 relative score error. This clears the 670 cycle gate. At P811008 the stream saves .203 µs/query, up to 3.9 s for a 1M prefill across 28 sparse layers if proportional to prefix length and fully exposed. Test --fold-mask with real replay and paired fused layers at seven prefixes. Estimated .06 h to connect the real path, actual .015 h. Keep release off pending output and speed.
+1797662338 resident paired masks measured 660.45 cycles/page between controls 694.74 and 693.64. 24 and 264 rounds exact packets on all ranks with the same 0.0003233 relative score error. This clears the 670 cycle gate. At P811008 the stream saves .203 µs/query, up to 1.1 s for a 1M prefill across 8 DSA layers if proportional to prefix length and fully exposed. Test --fold-mask with real replay and paired fused layers at seven prefixes. Estimated .06 h to connect the real path, actual .015 h. Keep release off pending output and speed.
 
-1797662158 T4096 all 28 expert layers. Draining at 6/5/4 groups took 213.220/212.985/213.042 ms vs 212.367/212.406 ms controls on the same hidden states. Drop. 1797662349 direct_ahead 60.04–60.07 µs DSA, 85.66–85.74 in the second stage, 6.323–6.375 ms vs 6.436–6.439 controls. 1797662490 paired_direct was slower on marked stages (60.79–61.93, 85.58–85.81 µs), unsteady 6.292–6.420 ms. Keep direct for unmarked comparison with the relay baseline. Analysis .014 h vs .02 estimated, device time in ledger.
+1797662158 T4096 all 28 expert layers. Draining at 6/5/4 groups took 213.220/212.985/213.042 ms vs 212.367/212.406 ms controls on the same hidden states. Drop. 1797662349 direct_ahead 60.04–60.07 µs GDP, 85.66–85.74 MoE, 134.93–138.52 DSA, 6.323–6.375 ms vs 6.436–6.439 controls. 1797662490 paired_direct shifted cost to GDP (60.79–61.93), 85.58–85.81 MoE and 124.55–135.52 µs DSA, unsteady 6.292–6.420 ms. Keep direct for unmarked comparison with the relay baseline. Analysis .014 h vs .02 estimated, device time in ledger.
+
+#### 06:44 UTC • Prompt MoE worker sharing
+
+The previous log conflated GDP and DSA markers. Recalculated the 1M mask bound using 8 DSA layers. In 1797662490 the late direct path measured 5341 µs over 32 GDP, 28 expert and eight DSA programs vs 5380 µs on relay. Net measured step advantage .011 ms. Check unmarked.
+
+1797662614, L5/L27 T128, full64-late2 1695/1048 µs, tail16-third 1592/957, lane-list 1589/957, active-list 1593/951, gate-split 1558/927, split-faces 1560/919, split-overlap 1563/919. Byte exact all 28 trials. Bound for 28 layers ~.9 ms further gain over tail16-third. Test all layers unmarked with that control on both sides. Estimate .045 h on device, preparation .007 h.
+
+T4096 add 8 W1 workers each to shortcut and mixed input so 24 workers per side. Stage 24-tile expansion rows with the same ring and preserve the time for the two W2 turns. Given measured planner 1482 µs and W1 3048–3097, the route simulator puts the gain at ~.07 ms if only W1 moves to 2700 µs. Paired columns and 24-way W1 can reach 3.44–10.20 ms over front-all-mix if planner reaches 1360–1120 µs and W1 reaches 2950–2600. Compare components at L5/27. 120 delayed schedules, 511 unchanged descriptors, 384 worker assignments, 27 compute and 64 mover test compiles plus 16 control binaries. Design .40 h including columns, integration .02 h vs .04 h estimate.

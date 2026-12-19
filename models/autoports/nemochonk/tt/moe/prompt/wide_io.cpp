@@ -94,7 +94,7 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(5, 3);
         auto x = TensorAccessor(a, get_arg_val<uint32_t>(3 + pass), 6144);
-#if NEMO_EARLY_SHARED == 2
+#if NEMO_EARLY_SHARED == 2 || defined(NEMO_ASSIST_INPUT)
         static_assert(helpers == 16 && rows == 4096);
         constexpr uint32_t input_workers = 24;
 #elif defined(NEMO_TWIN_MAIN) || defined(NEMO_TWIN_SPARE) || (defined(NEMO_EARLY_SHARED) && defined(NEMO_SHORTCUT_ONLY))

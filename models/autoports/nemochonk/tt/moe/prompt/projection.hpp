@@ -13,6 +13,15 @@ constexpr uint32_t kind = get_compile_time_arg_val(0);
 constexpr uint32_t batch = get_compile_time_arg_val(2);
 constexpr uint32_t blocks = kind == 0 ? 2 / shared_pairs : 1;
 constexpr uint32_t input = 25, weights = 26, tilized = 27, result = 28;
+#if defined(NEMO_ASSIST_INPUT) && NEMO_SPLIT_SHARED == 1
+// Only the expansion reaches the fast tilize path on these W1 workers.
+// Its 24 tiles fit twice in the smaller CB27. Keep the dot shape and
+// the logical K order, dropping just the 8 unused pages after each row.
+static_assert(kind == 0 && blocks == 1 && batch == 4096 && NEMO_NORM_L1 == 24 && NEMO_W1_PIECES == 4);
+constexpr uint32_t tilized_pages = 24;
+#else
+constexpr uint32_t tilized_pages = 32;
+#endif
 
 #ifdef NEMO_PAIR_COLUMNS
 // Two adjacent columns use one copy of each K piece. Even and odd
@@ -236,13 +245,13 @@ void run() {
 #endif
                 for (uint32_t i = 0; i < stripes * blocks; ++i) {
                     cb_wait_front(expansion_input, expansion_pages);
-                    cb_reserve_back(tilized, 32);
+                    cb_reserve_back(tilized, tilized_pages);
 #ifdef NEMO_FAST_PROMPT_PROJECTION
                     fast_tilize_block<true>(expansion_input, width, tilized);
 #else
                 tilize_block<true>(input, 32, tilized);
 #endif
-                    cb_push_back(tilized, 32);
+                    cb_push_back(tilized, tilized_pages);
                     cb_pop_front(expansion_input, expansion_pages);
                 }
 #ifdef NEMO_FAST_PROMPT_PROJECTION
@@ -255,7 +264,7 @@ void run() {
 #else
                 constexpr uint32_t projection_input = tilized;
 #endif
-            cb_wait_front(projection_input, 32 * stripes * blocks);
+            cb_wait_front(projection_input, tilized_pages * stripes * blocks);
             matmul_block_init<true>(projection_input, weights, 0, 1, blocks, 32 * stripes);
 #ifdef NEMO_PACK_SHARED
             // W2 and the latent expansion each own two 96-channel
@@ -280,7 +289,7 @@ void run() {
                     cb_push_back(triplets, 3);
                 }
                 pack_untilize_uninit(triplets);
-                cb_pop_front(projection_input, 32);
+                cb_pop_front(projection_input, tilized_pages);
                 continue;
             }
 #endif

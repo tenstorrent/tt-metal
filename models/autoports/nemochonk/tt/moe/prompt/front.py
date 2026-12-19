@@ -120,6 +120,7 @@ class Prompt:
     front_probe = False
     pair_columns = 0
     projection_overlap = 0
+    assist_input = False
     tagged_input = 0
     input_mix = 0
     register_rms = (0, 0)  # shortcut and shared worker schedules
@@ -221,6 +222,7 @@ class Prompt:
             "front_probe",
             "pair_columns",
             "projection_overlap",
+            "assist_input",
             "tagged_input",
             "input_mix",
             "register_rms",
@@ -477,6 +479,12 @@ class Prompt:
             assert self.hidden_l1 and self.lane_reuse and self.gate_readers == 2
             assert self.partitioned and self.l1 and self.precise_read and self.precise_stat
             assert not (self.projection_lead or self.prefetch or self.plane_issue or self.fused_mix)
+        if self.assist_input:
+            assert self.paired_shared == 2 and self.hidden_l1 and self.hidden_reader and self.stage_shared
+            assert self.compact_split and self.norm_l1 == 24 and self.norm_prefix == 32 and self.w1_pieces == 4
+            assert self.precise_read and self.precise_stat and self.input_mix in (0, 2) and self.pipeline_input
+            assert self.h == 16 and self.links == 2 and self.window == 128 and self.stage_mix == 4
+            assert not (self.early_shared or self.side or self.split_expand or any(self.register_rms) or self.fused_mix)
         if self.projection_overlap:
             assert self.projection_overlap in (1, 2, 3) and self.hidden_l1 and self.hidden_reader
             assert self.w1_pieces == 4 and self.lane_reuse and self.compact_split
@@ -487,7 +495,14 @@ class Prompt:
             assert self.projection_ahead == 4 and not self.steady_projection
             assert not (self.push_w1 or self.front_replica or Pipeline.assemble_up or self.reader_store)
             assert not (self.row_gather or self.short_tilize or self.slot_reuse or self.share_tiles)
-        if self.front_replica or self.front_half or self.front_gate or self.front_probe or self.pair_columns:
+        if (
+            self.front_replica
+            or self.front_half
+            or self.front_gate
+            or self.front_probe
+            or self.pair_columns
+            or self.assist_input
+        ):
             assert self.front_replica in (0, 1, 2)
             assert rows == 4096 and self.expanded_l1 and self.hidden_reader and self.tilize_latent
             assert self.packed_split and self.lane_reuse and self.gate_readers == 2
@@ -620,7 +635,8 @@ class Prompt:
 
     def shared_kernels(self, down=False):
         workers = self.spares if down else self.shared
-        side = self.side or down or self.early_shared
+        assist = self.assist_input and not down
+        side = self.side or down or self.early_shared or assist
         grid = ranges(workers)
         rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for i, c in enumerate(workers):
@@ -635,7 +651,7 @@ class Prompt:
                 router = self.layer.router
                 # Eight of these 16 workers consume the post-mixer readout
                 # instead of the shortcut before joining the shared MLP.
-                post = self.early_shared == 2 and i >= 8
+                post = (assist or self.early_shared == 2) and i >= 8
                 wr[c.x][c.y] = [
                     i,
                     *[0] * 35,
@@ -645,13 +661,15 @@ class Prompt:
                     self.mem["x" if post else "shortcut"].buffer_address(),
                     *coords(self.mesh, self.tilers),
                 ]
-                cm[c.x][c.y] = [
-                    1,
-                    *(self.layer.wide.scalars[:3] if post else router.scalars),
-                    self.rows // 24
-                    if self.early_shared == 2
-                    else ceil((self.rows - i) / (len(workers) * (2 if self.early_shared else 1))),
-                ]
+                if self.assist_input:
+                    # 4096 = 170 * 24 + 16. W2 supplies the lower
+                    # 16 residues, W1 the upper eight for each mix.
+                    count = self.rows // 24 + int(down)
+                elif self.early_shared == 2:
+                    count = self.rows // 24
+                else:
+                    count = ceil((self.rows - i) / (len(workers) * (2 if self.early_shared else 1)))
+                cm[c.x][c.y] = [1, *(self.layer.wide.scalars[:3] if post else router.scalars), count]
             else:
                 cm[c.x][c.y] = [1]
         ct = [0, 0, self.rows, self.h, self.links, *ttnn.TensorAccessorArgs(self.res).get_compile_time_args()]
@@ -678,7 +696,7 @@ class Prompt:
             assert Pipeline.prompt_activation and self.paired_shared == 2
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_W1_PIECES", str(self.w1_pieces))]
-        if self.early_shared:
+        if self.early_shared or assist:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_SIDE_SHORTCUT", "1")]
         if self.tiled_hidden:
@@ -710,8 +728,8 @@ class Prompt:
                 assert down
                 ks[2].defines = [*ks[2].defines, ("NEMO_REGISTER_RMS", str(register))]
             if self.input_mix in (2, 3):
-                # The shortcut workers keep the router scales at 1..3.
-                assert down
+                # Both shared teams keep the selected scales at 1..3.
+                assert down or assist
                 ks[2].defines = [*ks[2].defines, ("NEMO_FUSED_MIX", "2")]
             if getattr(self.layer.wide, "scalar_mode", None) in ("prompt", "both"):
                 ks[2].defines = [*ks[2].defines, ("NEMO_RMS_SCALE", "1")]
@@ -719,6 +737,16 @@ class Prompt:
             # implement the same precise shortcut read as on the helpers.
             staged = self.split_shared == 2 or self.packed_split
             sizes = ((3, 18 if staged else 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3))
+            if assist:
+                # Two 24-page K pieces suffice for W1. The normalized
+                # expansion uses the same 24-page stride on this path.
+                # Keep all scratch for the extra input mixes disjoint.
+                projection = [cb(grid, [i], n, BF16) for i, n in ((25, 32), (26, 192), (27, 48), (28, 24))]
+                return ks, [
+                    *projection,
+                    *triplets,
+                    *[cb(grid, [i], n, ttnn.float32 if i in (7, 8, 9, 11) else BF16) for i, n in sizes],
+                ]
             if self.compact_split:
                 # The last shortcut read retires CB11 before the tiler starts.
                 # Shared W2 writes CB30 only after the shortcut has drained.
@@ -1133,6 +1161,13 @@ class Prompt:
             for k in ks:
                 if role(k) in {"wide_io.cpp", "exchange.cpp", "experts.cpp"}:
                     k.defines = [*k.defines, ("NEMO_L1_PROJECTION", "1")]
+        if self.assist_input:
+            for k in ks:
+                op = role(k)
+                if op in {"wide.cpp", "wide_io.cpp", "shared_compute.cpp", "shared_io.cpp"} or (
+                    op == "exchange.cpp" and k.compile_time_args[0] == 24
+                ):
+                    k.defines = [*k.defines, ("NEMO_ASSIST_INPUT", "1")]
         if self.projection_overlap & 2:
             for k in ks:
                 if role(k) == "shared_io.cpp" and dict(k.defines).get("NEMO_SPLIT_SHARED") == "1":
@@ -1146,7 +1181,7 @@ class Prompt:
                 if self.front_half:
                     if op == "exchange.cpp" or gate_reader:
                         k.defines = [*k.defines, ("NEMO_FRONT_HALF", "1")]
-                    if op == "shared_io.cpp" and dict(k.defines).get("NEMO_SPLIT_SHARED") == "2":
+                    if op == "shared_io.cpp" and (self.assist_input or dict(k.defines).get("NEMO_SPLIT_SHARED") == "2"):
                         k.defines = [*k.defines, ("NEMO_HALF_SHORTCUT", "1")]
                 if self.front_gate and op in {"exchange.cpp", "weights.cpp", "plan.cpp"}:
                     k.defines = [*k.defines, ("NEMO_FRONT_GATE", "1")]

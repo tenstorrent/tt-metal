@@ -176,7 +176,13 @@ void distribute(uint32_t index) {
         if (panel >= 512 / input_panel) {
             await_readers(panel - 512 / input_panel);
         }
-#if defined(NEMO_SIDE_SHORTCUT) || defined(NEMO_TWIN_INPUTS)
+#ifdef NEMO_ASSIST_INPUT
+        // Each tiler still publishes to exactly 40 projection readers.
+        // Only its own source count changes from 16 to 24.
+        static_assert(batch == 4096 && role == 24);
+        auto ready_word = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + panel / 4));
+        noc_semaphore_wait_min(ready_word, 0x18181818u & (~0u << (8 * (3 - panel % 4))));
+#elif defined(NEMO_SIDE_SHORTCUT) || defined(NEMO_TWIN_INPUTS)
 #if NEMO_TWIN_INPUTS == 2
         static_assert(batch == 4096);
         await_panel(start, 8, 24);
@@ -416,13 +422,16 @@ void run() {
 #else
         if (pass != 2) {
 #endif
+#if defined(NEMO_ASSIST_INPUT) && NEMO_SPLIT_SHARED == 1
+            constexpr uint32_t producers = 24;
+#elif defined(NEMO_TWIN_INPUTS)
+            constexpr uint32_t producers = 2 * helpers;
+#else
+        constexpr uint32_t producers = helpers;
+#endif
             noc_semaphore_wait(
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)),
-#ifdef NEMO_TWIN_INPUTS
-                pass == 1 ? shared_workers : 2 * helpers);
-#else
-                pass == 1 ? shared_workers : helpers);
-#endif
+                pass == 1 ? shared_workers : producers);
         }
 #endif
 #if defined(NEMO_PROJECTION_AHEAD) || defined(NEMO_EARLY_PIECES)

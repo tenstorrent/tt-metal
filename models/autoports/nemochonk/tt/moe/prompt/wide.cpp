@@ -87,7 +87,7 @@ void kernel_main() {
 #endif
     // Both sets of workers handle the input mixes. Only the original
     // helpers consume TP packets and produce the final residual.
-#if NEMO_EARLY_SHARED == 2
+#if NEMO_EARLY_SHARED == 2 || defined(NEMO_ASSIST_INPUT)
     // The first 16 lanes have one more row than the eight helpers.
     static_assert(get_compile_time_arg_val(0) == 4096);
     constexpr auto mix_rows = 4096 / 24 + 1;

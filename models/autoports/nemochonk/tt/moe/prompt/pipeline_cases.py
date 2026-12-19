@@ -126,6 +126,32 @@ def schedules():
         "norm24-pack": (local, 2, 128),
         "prefix32": (dict(handoff, norm_prefix=32), 2, 128),
         **{
+            f"assist-{name}": (
+                dict(
+                    handoff,
+                    norm_prefix=32,
+                    front_probe=True,
+                    front_half=True,
+                    front_gate=True,
+                    assist_input=True,
+                    pair_columns=mode,
+                    projection_overlap=depth,
+                    input_mix=mix,
+                    front_replica=copy,
+                ),
+                2,
+                128,
+            )
+            for name, mode, depth, mix, copy in (
+                ("replica", 0, 0, 2, 1),
+                ("early", 3, 0, 2, 0),
+                ("shared", 3, 2, 2, 0),
+                ("overlap", 3, 1, 2, 0),
+                ("full", 3, 3, 2, 0),
+                ("plain", 3, 3, 0, 0),
+            )
+        },
+        **{
             f"columns-{name}": (dict(handoff, norm_prefix=32, front_probe=True, pair_columns=mode, **opts), 2, 128)
             for name, mode, opts in (
                 ("gate", 1, {}),

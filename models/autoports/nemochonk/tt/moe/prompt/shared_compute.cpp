@@ -19,7 +19,7 @@ void kernel_main() {
     }
     cb_pop_front(5, 3);
     cb_pop_front(6, 1);
-#ifdef NEMO_STREAM_SHARED
+#if defined(NEMO_STREAM_SHARED) && (!defined(NEMO_ASSIST_INPUT) || NEMO_SPLIT_SHARED == 2)
     compute_kernel_hw_startup(25, 25, 24);
     fast_tilize_init_with_dt<true>(25, 6, 24);
 #ifdef NEMO_HIDDEN_L1
