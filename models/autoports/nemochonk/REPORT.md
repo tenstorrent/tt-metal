@@ -1,4 +1,4 @@
-Current item: Stage historical KV on twelve unused DSA cores | Started 2026-12-19T03:26:56Z | Next: Check spare capacity and audit long eval progress | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Interleave exact paired SFPU mask reductions in long DSA | Started 2026-12-19T03:30:49Z | Next: Inspect BH instructions, then time isolated score packets | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2610,3 +2610,38 @@ before the independent PACK mailbox. .15 agent h within
 .7–1.2 estimated combined work plus .005 h review and
 .025 h expected device. Paired trace gate follows exact
 isolated transport. No release change.
+
+03:30 UTC. Million DSA review estimated .12 h, actual .048 h.
+Earlier cold million run 1797633366 spent 155.37 s on DSA,
+8.95 s useful FPU floor. The later paired 1797640911 trace
+at 811008 takes 15.421 µs/token for a complete DSA layer.
+On real keys 1797646773's replay consumes 13.424 µs/query,
+9.422 in index, 7.448 through scan and 6.000 in its stream.
+The last worker spent 2.130 µs waiting for scores, 1.367
+consuming and 1.061 updating cutoffs. After moving pages off
+shard 5, mean scan across shards lies between 7.182 and 7.394.
+The direct pilot and private part cost 1.427. Sharing pilot
+pages saved .096 and lost .08 overall earlier. Attention and
+output cost 1.102 and .242. Prioritize index arithmetic.
+
+Paired HiFi4 score generation took 695.53 cycles/page including
+256 FPU cycles. The BH disassembly of the mask blend has ten
+bubble instructions per SFPU row from the shift/add dependency
+chain and four redundant loads of weights duplicated across
+the two column faces. Interleaving two independent mask reductions
+and sharing each weight bounds 56 cycles/page at four rows.
+At 4160 pages per 512 queries, peak .337 µs/query; cold million
+mean 2509 masked pages, up to 1.70 s. Expect .5–1.0 s exposed.
+Allow .18 h to code and inspect, .02 h to time. Require
+unchanged arithmetic and exact 4-rank records and masks.
+
+03:32 UTC. .034 h spent. First probe build hid add_shift
+from the unchanged inverted path, so leave that helper visible.
+All six synthetic Blackhole objects now compile. PACK and
+UNPACK are binary identical. Expanding SFPU replays gives
+272→244 instructions per page. Loads 76→60, nops 40→28
+because shuffles remain padded. All 32 ReLUs, 8 multiplies,
+24 MADs, 8 comparisons and 28 shifts retained. Revise the
+ideal gain to .168 µs at P811008, .85 s cold 1M. Compare
+unchanged control on both sides of --fold-mask. PACK blend
+and this probe are independent and off by default.

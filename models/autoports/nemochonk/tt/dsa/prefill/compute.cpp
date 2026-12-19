@@ -254,6 +254,9 @@ ALWI sfpi::vFloat add_shift(sfpi::vFloat a) {
     return a + b;
 }
 
+#ifdef NEMO_FOLD_MASK
+#include "fold_mask.hpp"
+#else
 template <uint32_t W>
 inline void blend_and_mask() {
     static_assert(QUERIES == 8);
@@ -278,6 +281,7 @@ inline void blend_and_mask() {
         sfpi::dst_reg++;
     }
 }
+#endif
 #endif
 template <uint32_t W>
 inline void blend_and_screen() {

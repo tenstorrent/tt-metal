@@ -51,7 +51,7 @@ def data():
     return torch.cat(parts).view(-1, 512), expected
 
 
-def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=False):
+def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=False, fold=False):
     assert not retained or mode == 0
     assert not pack_blend or (mode == 0 and not retained)
     assert not switch or pack_blend
@@ -67,6 +67,9 @@ def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=F
 
     def kernel(name, args, cores, config):
         defines = ("OWN_QUERIES", "SPLIT_INDEX", "MAX_SCORES", "BLEND_AND_SCREEN", "KEY_MASKS")
+        if fold and name == "math.cpp":
+            assert not (mode or retained or pack_blend)
+            defines += ("NEMO_FOLD_MASK",)
         if retained and name == "math.cpp":
             defines += ("RETAINED_PAIRS",)
         if pack_blend and name == "math.cpp":
@@ -159,8 +162,8 @@ def verify(output, expected, mode, rounds, reference):
     return reference, error
 
 
-def run(mesh, retained_pairs=False, pack_blend=False):
-    assert not (retained_pairs and pack_blend)
+def run(mesh, retained_pairs=False, pack_blend=False, fold_mask=False):
+    assert sum((retained_pairs, pack_blend, fold_mask)) <= 1
     host, expected = data()
     x = ttnn.from_torch(
         host, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, device=mesh
@@ -175,7 +178,9 @@ def run(mesh, retained_pairs=False, pack_blend=False):
             (0, "PACK blend", False, True, False),
             (0, "PACK blend with transitions", False, True, True),
         ]
-    for mode, name, retained, packed, switch in cases:
+    if fold_mask:
+        cases = [cases[0], (0, "paired mask rows", False, False, False), cases[0]]
+    for index, (mode, name, retained, packed, switch) in enumerate(cases):
         times = []
         lengths = (24, 264)
         for rounds in lengths:
@@ -186,7 +191,9 @@ def run(mesh, retained_pairs=False, pack_blend=False):
                 mesh,
                 ttnn.DRAM_MEMORY_CONFIG,
             )
-            pd = plan(mesh, x, y, mode, rounds, retained, pack_blend=packed, switch=switch)
+            pd = plan(
+                mesh, x, y, mode, rounds, retained, pack_blend=packed, switch=switch, fold=fold_mask and index == 1
+            )
             us = traced_us(mesh, lambda: ttnn.generic_op([x, y], pd), group=1)
             times.append(us)
             results = ttnn.get_device_tensors(y)
@@ -203,11 +210,12 @@ if __name__ == "__main__":
     probe = parser.add_mutually_exclusive_group()
     probe.add_argument("--retained-pairs", action="store_true")
     probe.add_argument("--pack-blend", action="store_true")
+    probe.add_argument("--fold-mask", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     device = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        run(device, args.retained_pairs, args.pack_blend)
+        run(device, args.retained_pairs, args.pack_blend, args.fold_mask)
     finally:
         ttnn.close_mesh_device(device)
