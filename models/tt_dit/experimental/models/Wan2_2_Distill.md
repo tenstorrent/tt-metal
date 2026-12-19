@@ -43,7 +43,7 @@ tokenizer, text encoder, VAE, scheduler config.
 
 | System | Mesh | SP | TP | Topology | Test ID |
 |---|---|---|---|---|---|
-| BH Galaxy | 4x8 | 8 (axis 1) | 4 (axis 0) | Ring | `bh_4x8sp1tp0_ring` |
+| BH Galaxy | 4x8 | 8 (axis 1) | 4 (axis 0) | Ring | `4x8_ring` |
 
 Additional mesh shapes will be added in follow-up work.
 
@@ -64,7 +64,7 @@ export TT_DIT_ALLOW_HF_DOWNLOAD=1
 
 NO_PROMPT=1 pytest \
   models/tt_dit/experimental/tests/test_pipeline_wan_distill_i2v.py \
-  -v -k "bh_4x8sp1tp0_ring and resolution_480p" --timeout 1500
+  -v -k "4x8_ring and resolution_480p" --timeout 1500
 ```
 
 To use weights from a custom location:

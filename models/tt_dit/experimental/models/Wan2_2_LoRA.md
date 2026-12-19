@@ -130,8 +130,8 @@ for f in ['loras/wan/wan22-camera-earthzoomout.safetensors',
 
 | System | Mesh | SP | TP | Topology | Test ID |
 |---|---|---|---|---|---|
-| BH Loud Box | 2x4 | 4 (axis 1) | 2 (axis 0) | Linear | `bh_2x4sp1tp0` |
-| BH Galaxy | 4x8 | 8 (axis 1) | 4 (axis 0) | Ring | `bh_4x8sp1tp0_ring` |
+| BH Loud Box | 2x4 | 4 (axis 1) | 2 (axis 0) | Linear | `2x4` |
+| BH Galaxy | 4x8 | 8 (axis 1) | 4 (axis 0) | Ring | `4x8_ring` |
 
 ## How to Run
 
@@ -155,7 +155,7 @@ export BOUNDARY_RATIO=0.875
 export NO_PROMPT=1
 
 pytest models/tt_dit/experimental/tests/test_pipeline_lora.py \
-  -v -k "bh_4x8sp1tp0_ring and resolution_480p" \
+  -v -k "4x8_ring and resolution_480p" \
   --timeout 1800 -s
 ```
 
@@ -168,7 +168,7 @@ export LORA_STACK_HIGH="/path/lightx2v_high.safetensors:1.0,/path/style_high.saf
 export LORA_STACK_LOW="/path/lightx2v_low.safetensors:1.0,/path/style_low.safetensors:1.0"
 
 pytest models/tt_dit/experimental/tests/test_pipeline_lora.py \
-  -v -k "bh_4x8sp1tp0_ring and resolution_480p" \
+  -v -k "4x8_ring and resolution_480p" \
   --timeout 1800 -s
 ```
 
@@ -191,7 +191,7 @@ pytest models/tt_dit/experimental/tests/test_pipeline_lora.py \
 
 - LoRA fusion happens on CPU before device push — adds ~5–10 s per expert to
   pipeline initialization (one-time cost, scales with stack depth).
-- Only `bh_4x8sp1tp0_ring` is exercised in CI.
+- Only `4x8_ring` is exercised in CI.
 - Any community LoRA trained for Wan2.2 I2V should work if its keys follow
   lightx2v native, diffusers, or kohya/A1111 naming. Untested LoRAs may need
   key remap additions.

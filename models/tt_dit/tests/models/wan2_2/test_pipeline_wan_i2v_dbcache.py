@@ -37,14 +37,12 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.pipelines.wan.dbcache import WanDBCacheConfig
-from models.tt_dit.pipelines.wan.pipeline_wan import WanPipelineConfig
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt, WanPipelineI2V
 from models.tt_dit.utils import dram_probe
 from models.tt_dit.utils.dbcache import DBCacheConfig
 
-from ....utils.test import line_params_req_exact_devices, ring_params_req_exact_devices, skip_if_unsupported_num_links
+from ....utils.test import REQ_EXACT, preset_row, skip_if_unsupported_num_links
 from .common import check_first_frame_matches_seed, check_output_sanity
 from .test_pipeline_wan_dbcache import _TRACE_REGION_SIZE, _parse_custom_config, _pcc, _psnr, _save_frame_strip, _Timer
 
@@ -149,35 +147,33 @@ def _flow_shifts() -> list[float | None]:
     return [float(x) for x in raw.split(",") if x.strip()]
 
 
+LINEAR = ttnn.Topology.Linear
+
+
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp, traced",
+    "mesh_device, device_params, pipeline_config, traced",
     [
-        # The only 4x8 Blackhole config test_pipeline_wan.py runs I2V on (it skips the 4x8 ring for I2V).
-        [(4, 8), 1, 0, 2, False, line_params_req_exact_devices, ttnn.Topology.Linear, False, False],
-        [
+        # I2V's Blackhole 4x8 config (test_pipeline_wan.py skips the 4x8 ring for I2V).
+        preset_row(WanPipelineI2V, (4, 8), device=REQ_EXACT, config={"topology": LINEAR}, extra=(False,)),
+        preset_row(
+            WanPipelineI2V,
             (4, 8),
-            1,
-            0,
-            2,
-            False,
-            {**line_params_req_exact_devices, "trace_region_size": _TRACE_REGION_SIZE},
-            ttnn.Topology.Linear,
-            False,
-            True,
-        ],
-        [(4, 8), 1, 0, 2, False, ring_params_req_exact_devices, ttnn.Topology.Ring, False, False],
-        [(2, 4), 1, 0, 2, True, line_params_req_exact_devices, ttnn.Topology.Linear, False, False],
-        # FSDP over all 8 chips (3.5 GB/chip per expert instead of 14 GB): 832x1104 on the Loudbox
-        # OOMs in the transformer with the TP-2 layout even with the T5 encoder swapped out.
-        [(2, 4), 0, 1, 1, True, line_params_req_exact_devices, ttnn.Topology.Linear, True, False],
+            device={**REQ_EXACT, "trace_region_size": _TRACE_REGION_SIZE},
+            config={"topology": LINEAR},
+            extra=(True,),
+        ),
+        preset_row(WanPipelineI2V, (4, 8), device=REQ_EXACT, config={"topology": ttnn.Topology.Ring}, extra=(False,)),
+        preset_row(WanPipelineI2V, (2, 4), device=REQ_EXACT, extra=(False,)),
+        # FSDP over all 8 chips: 832x1104 on the Loudbox OOMs in the transformer with the TP-2 layout.
+        preset_row(
+            WanPipelineI2V,
+            (2, 4),
+            device=REQ_EXACT,
+            config={"sp": (2, 0), "tp": (4, 1), "num_links": 1, "is_fsdp": True},
+            extra=(False,),
+        ),
     ],
-    ids=[
-        "bh_4x8sp1tp0nl2_linear",
-        "bh_4x8sp1tp0nl2_traced_linear",
-        "bh_4x8sp1tp0nl2_ring",
-        "bh_2x4sp1tp0nl2_linear",
-        "bh_2x4sp0tp1nl1_linear_fsdp",
-    ],
+    ids=["4x8_line", "4x8_traced_line", "4x8_ring", "2x4", "2x4_fsdp"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("width, height", [(832, 480), (1280, 720)], ids=["480p", "720p"])
@@ -185,17 +181,11 @@ def _flow_shifts() -> list[float | None]:
 def test_wan_i2v_dbcache_ab(
     *,
     mesh_device: ttnn.MeshDevice,
-    sp_axis: int,
-    tp_axis: int,
-    num_links: int,
-    dynamic_load: bool,
-    topology: ttnn.Topology,
-    is_fsdp: bool,
+    pipeline_config: dict,
     traced: bool,
     width: int,
     height: int,
 ) -> None:
-    skip_if_unsupported_num_links(mesh_device, num_links)
     if not ttnn.device.is_blackhole():
         pytest.skip("DBCache A/B test is parametrized for Blackhole meshes")
 
@@ -219,39 +209,21 @@ def test_wan_i2v_dbcache_ab(
     prompt = os.environ.get("WAN_DBCACHE_PROMPT", _DEFAULT_PROMPT)
     seed = int(os.environ.get("WAN_DBCACHE_SEED", "0"))
 
-    h_factor = tuple(mesh_device.shape)[tp_axis]
-    w_factor = tuple(mesh_device.shape)[sp_axis]
-    parallel_config = DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(w_factor, sp_axis), tp=(h_factor, tp_axis))
-    vae_parallel_config = VaeHWParallelConfig.from_tuples(height=(h_factor, tp_axis), width=(w_factor, sp_axis))
-    encoder_parallel_config = EncoderParallelConfig.from_tuple((h_factor, tp_axis))
-
-    mem_probe = os.environ.get("WAN_DBCACHE_MEM_PROBE") == "1"
-    pipeline = WanPipelineI2V(
-        run_warmup=not mem_probe,
-        device=mesh_device,
-        config=WanPipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            dit_parallel_config=parallel_config,
-            vae_parallel_config=vae_parallel_config,
-            encoder_parallel_config=encoder_parallel_config,
-            num_links=num_links,
-            dynamic_load=dynamic_load,
-            topology=topology,
-            is_fsdp=is_fsdp,
-            checkpoint_name="Wan-AI/Wan2.2-I2V-A14B-Diffusers",
-            model_type="i2v",
-            height=height,
-            width=width,
-            num_frames=num_frames,
-            # WAN_DBCACHE_VAE_T_CHUNK=N decodes the video N frames at a time (the Wan VAE's causal
-            # feat_cache path, the BH 2x4 preset); the 4x8 preset's full-T decode OOMs at 832x1104.
-            **(
-                {"vae_t_chunk_size": int(vae_chunk_env)}
-                if (vae_chunk_env := os.environ.get("WAN_DBCACHE_VAE_T_CHUNK"))
-                else {}
-            ),
-        ),
+    # WAN_DBCACHE_VAE_T_CHUNK=N decodes the video N frames at a time (the Wan VAE's causal
+    # feat_cache path, the BH 2x4 preset); the 4x8 preset's full-T decode OOMs at 832x1104.
+    if vae_chunk_env := os.environ.get("WAN_DBCACHE_VAE_T_CHUNK"):
+        pipeline_config = {**pipeline_config, "vae_t_chunk_size": int(vae_chunk_env)}
+    config = WanPipelineI2V.default_config(
+        mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
+        checkpoint_name="Wan-AI/Wan2.2-I2V-A14B-Diffusers",
+        height=height,
+        width=width,
+        num_frames=num_frames,
     )
+    skip_if_unsupported_num_links(mesh_device, config.num_links)
+    mem_probe = os.environ.get("WAN_DBCACHE_MEM_PROBE") == "1"
+    pipeline = WanPipelineI2V(run_warmup=not mem_probe, device=mesh_device, config=config)
     logger.info(
         f"VAE decode T chunk: {pipeline.config.vae_t_chunk_size if hasattr(pipeline, 'config') else vae_chunk_env or 'preset'}"
     )

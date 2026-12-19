@@ -57,36 +57,36 @@ export TT_DIT_CACHE_DIR=/your/cache/path
 # Text-to-Video (T2V)
 
 # Run T2V on Blackhole Quiet Box (2x2 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 2x2sp0tp1"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 2x2"
 
 # Run T2V on Wormhole Loud Box (2x4 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 2x4sp0tp1 and not bf8"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 2x4 and not bf8"
 
 # Run T2V on Blackhole Loud Box (2x4 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 2x4sp1tp0"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 2x4 and not bf8"
 
 # Run T2V on Wormhole Galaxy (4x8 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 4x8sp1tp0nl4_ring"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 4x8_ring"
 
 # Run T2V on Blackhole Galaxy (4x8 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 4x8sp1tp0nl2_ring"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 4x8_ring"
 
 # Image-to-Video (I2V)
 
 # Run I2V on Blackhole Quiet Box (2x2 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 2x2sp0tp1"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 2x2"
 
 # Run I2V on Wormhole Loud Box (2x4 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 2x4sp0tp1"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 2x4"
 
 # Run I2V on Blackhole Loud Box (2x4 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 2x4sp1tp0"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 2x4"
 
 # Run I2V on Wormhole Galaxy (4x8 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 4x8sp1tp0nl4_ring"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 4x8_ring"
 
 # Run I2V on Blackhole Galaxy (4x8 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 4x8sp1tp0nl2_linear"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 4x8_line"
 ```
 
 ## Scalability
@@ -106,7 +106,7 @@ The DiT model can be parallelized on 2 main axes:
 1. `sp` (sequence parallel) - the input sequence is fractured across a mesh axis. Self-attention is implemented with ring attention, overlapping KV all-gather with computation.
 2. `tp` (tensor parallel) - weights are fractured across a mesh axis. CCLs such as AllGather and ReduceScatter are used to gather and scatter activations.
 
-A parallel config is defined by the mesh shape and the axis assignments for `sp` and `tp`. For example, on a 2x4 mesh with `sp_axis=0, tp_axis=1`, we get `sp` parallelism with factor 2 on axis 0 and `tp` factor 4 on axis 1. On a 4x8 mesh with `sp_axis=1, tp_axis=0`, we get `sp` factor 8 on axis 1 and `tp` factor 4 on axis 0.
+A parallel config gives `sp` and `tp` each as `(factor, mesh axis)`. For example, on a 2x4 mesh `sp=(2, 0), tp=(4, 1)` is `sp` parallelism with factor 2 on axis 0 and `tp` factor 4 on axis 1. On a 4x8 mesh `sp=(8, 1), tp=(4, 0)` is `sp` factor 8 on axis 1 and `tp` factor 4 on axis 0.
 
 The text encoder (UMT5) is parallelized with tensor parallelism. The VAE is parallelized with height/width spatial parallelism across the mesh.
 
@@ -129,8 +129,9 @@ Both variants use the same MoE two-stage denoising architecture with separate hi
 ## Step caching (DBCache)
 
 The pipeline runs [cache-dit](https://github.com/vipshop/cache-dit) style **Dual Block Cache** step
-skipping **by default on I2V** (T2V is uncached unless a `cache_config` is passed; pass `cache_config=None` to
-`WanPipelineConfig.default` or to a call to disable it on I2V),
+skipping **by default on I2V** (T2V is uncached unless a `cache_config` is passed; pass
+`pipeline_config=WanPipelineI2V.get_pipeline_config(mesh_shape, cache_config=None)` to `create_pipeline`, or
+`cache_config=None` to a call, to disable it on I2V),
 ported to TT-NN in `models/tt_dit/utils/dbcache.py` (decision logic) and
 `models/tt_dit/pipelines/wan/dbcache.py` (device buffers / tracers). On every denoising step the first
 `Fn` blocks are computed and the change they make to the hidden state is compared with the previous
@@ -163,12 +164,12 @@ pipeline.cache_summary()  # cached steps and residual diffs per expert / branch 
 The pipeline's scheduler defaults to `flow_shift=5.0` (cache-dit's and vLLM's 720p setting) rather than the
 official Wan 2.2 A14B T2V value of 12.0, because the flatter low-noise tail is what makes 15-16 of 40 steps
 cacheable (measurements below). `flow_shift=12.0` is available per call. An uncached pipeline can be built with
-`WanPipelineConfig.default(..., cache_config=None)`.
+`WanPipeline.create_pipeline(..., pipeline_config=WanPipeline.get_pipeline_config(mesh_shape, cache_config=None))`.
 
 A/B test (same seed, baseline vs. split-without-caching vs. DBCache, with PSNR against the baseline):
 
 ```bash
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan_dbcache.py -k "bh_4x8sp1tp0nl2_ring"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan_dbcache.py -k "4x8_ring"
 ```
 
 Measured on Blackhole Galaxy (4x8, sp=8, tp=4, ring), 832x480, 81 frames, 40 steps, one prompt, seed 0:

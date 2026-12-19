@@ -301,6 +301,9 @@ class WanPipelineI2VLora(WanPipelineI2V):
     guidance scales at 1.0, which ``__call__`` enforces.
     """
 
+    # Ring on the Blackhole 4x8, as its tests run it (WanPipelineI2V's is Linear).
+    _VARIANT_PRESETS_BH = {(4, 8): {"topology": ttnn.Topology.Ring}}
+
     def __init__(
         self,
         *,

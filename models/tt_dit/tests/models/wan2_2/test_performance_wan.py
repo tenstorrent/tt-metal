@@ -14,24 +14,23 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
-from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.pipelines.events import profiler_event_callback
-from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline, WanPipelineConfig
+from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import WanPipelineI2V
-from models.tt_dit.pipelines.wan.quant_config import QuantConfig, set_quant_config
 from models.tt_dit.utils import vbench_bundle
 from models.tt_dit.utils.vbench_bundle import GatePrompt
 from models.tt_dit.utils.video import export_to_video
 
-from ....utils.test import (
-    is_global_rank_zero,
-    line_params_req_exact_devices,
-    ring_params_8k_req_exact_devices,
-    ring_params_req_exact_devices,
+from ....utils.test import REQ_EXACT, is_global_rank_zero, preset_row
+from .common import (
+    BH_ONLY,
+    WH_LAYOUT_2X4,
+    WH_LAYOUT_4X8,
+    check_timings,
+    create_fractal_image,
+    timing_limits,
+    vbench_scorer,
 )
-from .common import check_timings, create_fractal_image, timing_limits, vbench_scorer
-
-DEVICE_PARAMS = {"trace_region_size": 150000000}
 
 # VBench quality gate (RUN_VBENCH=1): one prompt per model, rendered at every seed after the timed runs;
 # the prompt's mean over the seeds must clear its floors (models/tt_dit/utils/vbench_bundle.py). Many seeds
@@ -61,46 +60,28 @@ VBENCH_GATE = {
     ),
 }
 
+LINEAR = ttnn.Topology.Linear
+
 
 @pytest.mark.parametrize(
-    "mesh_device, mesh_shape, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp, quant_config_name",
+    "mesh_device, device_params, pipeline_config",
     [
-        # FSDP is needed for 2x2 with encoder now on device
-        [(2, 2), (2, 2), 0, 1, 2, False, line_params_req_exact_devices, ttnn.Topology.Linear, True, None],
-        [(2, 4), (2, 4), 0, 1, 1, True, line_params_req_exact_devices, ttnn.Topology.Linear, True, None],
-        # BH on 2x4 with dynamic_load to avoid init-time DRAM OOM
-        [(2, 4), (2, 4), 1, 0, 2, True, line_params_req_exact_devices, ttnn.Topology.Linear, False, None],
-        # WH on 4x8
-        [(4, 8), (4, 8), 1, 0, 4, False, ring_params_req_exact_devices, ttnn.Topology.Ring, True, None],
-        # BH (ring) on 4x8
-        [(4, 8), (4, 8), 1, 0, 2, False, ring_params_8k_req_exact_devices, ttnn.Topology.Ring, False, None],
-        # BH (linear) on 4x8
-        [(4, 8), (4, 8), 1, 0, 2, False, line_params_req_exact_devices, ttnn.Topology.Linear, False, None],
-        [
-            (4, 32),
-            (4, 32),
-            1,
-            0,
-            2,
-            False,
-            {**DEVICE_PARAMS, **ring_params_8k_req_exact_devices},
-            ttnn.Topology.Ring,
-            False,
-            None,
-        ],
-        # FSDP on 2x4 with bf8 weights+activations, LoFi linear, bf8 HiFi2 SDPA
-        [(2, 4), (2, 4), 0, 1, 1, True, line_params_req_exact_devices, ttnn.Topology.Linear, True, "all_bf8_lofi"],
+        preset_row(WanPipeline, (2, 2), device=REQ_EXACT),
+        preset_row(WanPipeline, (2, 4), device=REQ_EXACT),
+        # bf8 weights+activations, LoFi linear, bf8 HiFi2 SDPA.
+        preset_row(WanPipeline, (2, 4), device=REQ_EXACT, config={"quant": "bf8_lofi"}),
+        preset_row(WanPipeline, (2, 4), device=REQ_EXACT, config=WH_LAYOUT_2X4, marks=[BH_ONLY]),
+        preset_row(
+            WanPipeline, (2, 4), device=REQ_EXACT, config={**WH_LAYOUT_2X4, "quant": "bf8_lofi"}, marks=[BH_ONLY]
+        ),
+        preset_row(WanPipeline, (4, 8), device=REQ_EXACT),
+        preset_row(WanPipeline, (4, 8), device=REQ_EXACT, config=WH_LAYOUT_4X8, marks=[BH_ONLY]),
+        # Line vs ring (experiment).
+        preset_row(WanPipeline, (4, 8), device=REQ_EXACT, config={"topology": LINEAR}),
+        # The traced run captures one denoising trace per expert.
+        preset_row(WanPipeline, (4, 32), device={**REQ_EXACT, "trace_region_size": 150_000_000}),
     ],
-    ids=[
-        "2x2_sp0tp1",
-        "2x4_sp0tp1",
-        "bh_2x4_sp1tp0",
-        "wh_4x8_sp1tp0",
-        "ring_bh_4x8_sp1tp0",
-        "line_bh_4x8_sp1tp0",
-        "bh_4x32sp1tp0",
-        "2x4_sp0tp1_bf8_lofi",
-    ],
+    ids=["2x2", "2x4", "2x4_bf8", "2x4_sp0tp1", "2x4_sp0tp1_bf8_lofi", "4x8_ring", "wh_4x8_sp1tp0", "4x8_line", "4x32"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
@@ -126,24 +107,18 @@ def test_pipeline_performance(
     *,
     vbench_after_device: list,  # first, so it is torn down after mesh_device
     mesh_device: ttnn.MeshDevice,
-    mesh_shape: tuple,
+    pipeline_config: dict,
     model_type: str,
-    sp_axis: int,
-    tp_axis: int,
-    num_links: int,
-    dynamic_load: dict,
-    topology: ttnn.Topology,
     width: int,
     height: int,
     is_ci_env: bool,
     galaxy_type: str,
-    is_fsdp: bool,
-    quant_config_name: str | None,
     tmp_path,
 ) -> None:
     """Performance test for Wan pipeline with detailed timing analysis."""
 
     benchmark_profiler = BenchmarkProfiler()
+    mesh_shape = tuple(mesh_device.shape)
     traced = mesh_shape == (4, 32)  # trace only for quadx32
     # Setting VBENCH_EXPORT_DIR means the test writes the gate clips and manifest there and does not score
     # them; a later `vbench_bundle evaluate` step scores them. Without it, rank 0 scores them at the end of
@@ -171,14 +146,27 @@ def test_pipeline_performance(
             )
         pytest.skip("4U is not supported for this test")
 
+    parent_mesh = mesh_device
+    mesh_device = parent_mesh.create_submesh(parent_mesh.shape)
+    pipeline_cls = WanPipelineI2V if model_type == "i2v" else WanPipeline
+    num_frames = 81
+    config = pipeline_cls.default_config(
+        mesh_device=mesh_device,
+        checkpoint_name=(
+            "Wan-AI/Wan2.2-I2V-A14B-Diffusers" if model_type == "i2v" else "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
+        ),
+        height=height,
+        width=width,
+        num_frames=num_frames,
+        pipeline_config=pipeline_config,
+    )
+    topology, num_links, is_fsdp = config.topology, config.num_links, config.is_fsdp
+
     if (not is_fsdp) and (not ttnn.device.is_blackhole()):
         pytest.skip("FSDP=False unsupported on non-blackhole systems due to memory constraints")
 
-    parent_mesh = mesh_device
-    mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
-
-    sp_factor = tuple(mesh_device.shape)[sp_axis]
-    tp_factor = tuple(mesh_device.shape)[tp_axis]
+    sp_factor = config.dit_parallel_config.sequence_parallel.factor
+    tp_factor = config.dit_parallel_config.tensor_parallel.factor
 
     # Test prompts
     prompts = [
@@ -190,7 +178,6 @@ def test_pipeline_performance(
         """An epic, high-definition cinematic shot of a rustic snowy cabin glowing warmly at dusk, nestled in a serene winter landscape. Surrounded by gentle snow-covered pines and delicate falling snowflakes — captured in a rich, atmospheric, wide-angle scene with deep cinematic depth and warmth.""",
     ]
 
-    num_frames = 81
     num_inference_steps = 40
 
     print(f"Parameters: {height}x{width}, {num_frames} frames, {num_inference_steps} steps")
@@ -199,43 +186,9 @@ def test_pipeline_performance(
     assert limits is not None, f"No timing limits for {model_type} on {mesh_device.shape} at {height}p"
     # Upper limits double as the CI report targets.
     expected_metrics = {k: upper for k, (_, upper) in limits.items()}
-    if model_type == "i2v":
-        pipeline_cls = WanPipelineI2V
-        image_prompt = create_fractal_image(width, height)
-    else:
-        pipeline_cls = WanPipeline
-        image_prompt = None
+    image_prompt = create_fractal_image(width, height) if model_type == "i2v" else None
 
-    h_factor = tuple(mesh_device.shape)[tp_axis]
-    w_factor = tuple(mesh_device.shape)[sp_axis]
-    parallel_config = DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(w_factor, sp_axis), tp=(h_factor, tp_axis))
-    vae_parallel_config = VaeHWParallelConfig.from_tuples(height=(h_factor, tp_axis), width=(w_factor, sp_axis))
-    encoder_parallel_config = EncoderParallelConfig.from_tuple((h_factor, tp_axis))
-
-    pipeline = pipeline_cls(
-        device=mesh_device,
-        config=WanPipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            dit_parallel_config=parallel_config,
-            vae_parallel_config=vae_parallel_config,
-            encoder_parallel_config=encoder_parallel_config,
-            num_links=num_links,
-            dynamic_load=dynamic_load,
-            topology=topology,
-            is_fsdp=is_fsdp,
-            model_type=model_type,
-            checkpoint_name=(
-                "Wan-AI/Wan2.2-I2V-A14B-Diffusers" if model_type == "i2v" else "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
-            ),
-            height=height,
-            width=width,
-            num_frames=num_frames,
-        ),
-    )
-
-    if quant_config_name is not None:
-        qc = getattr(QuantConfig, quant_config_name)()
-        set_quant_config(pipeline, qc)
+    pipeline = pipeline_cls(device=mesh_device, config=config)
 
     # Warmup run (not timed)
     logger.info("Running warmup iteration...")
@@ -433,7 +386,7 @@ def test_pipeline_performance(
         benchmark_data.add_measurement(benchmark_profiler, 0, "inference", "fps", num_frames / total_times[-1])
         benchmark_data.save_partial_run_json(
             benchmark_profiler,
-            run_type=device_name_map[mesh_shape] + ("_quant" if quant_config_name else ""),
+            run_type=device_name_map[mesh_shape] + ("_quant" if config.quant_config is not None else ""),
             ml_model_name="wan-2.2-i2v" if model_type == "i2v" else "wan-2.2-t2v",
             batch_size=1,
             config_params={

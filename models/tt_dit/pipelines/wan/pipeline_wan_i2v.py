@@ -159,10 +159,13 @@ def _parse_image_prompts(image_prompt, num_frames: int) -> list[ImagePrompt]:
 
 
 class WanPipelineI2V(WanPipeline):
+    # I2V runs the Blackhole 4x8 on a line; T2V's preset there is Ring.
+    _VARIANT_PRESETS_BH = {(4, 8): {"topology": ttnn.Topology.Linear}}
+
     @classmethod
-    def _config_overrides(cls) -> dict[str, object]:
+    def _variant_defaults(cls) -> dict[str, object]:
         return {
-            **super()._config_overrides(),
+            **super()._variant_defaults(),
             "model_type": "i2v",
             "checkpoint_name": _resolve_checkpoint(_DEFAULT_I2V_CHECKPOINT),
         }
