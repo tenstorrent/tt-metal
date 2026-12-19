@@ -286,13 +286,13 @@ def rope_prep(mesh, ropes, pos, tiles, batch, th):
     ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=ks, cbs=cbs, semaphores=[]))
 
 
-def user_cores(mesh, batch, start=0):
+def user_cores(mesh, batch, start=0, skip_p4=True):
     """Cores of the height-sharded q/k/v: one user per core, row-major over the grid from core index `start`
     (each decode batch bucket owns its own range so their persistent L1 buffers stay small per core).
     The cores skip P1 / P4's 24 weight-streaming workers: the stock paged_update_cache programs (B > 4) run on these
     cores between P1 and P4, and P1 leaves P4's first weight blocks in L1 there (decode.PRE14_K)."""
     grid = mesh.compute_with_storage_grid_size()
-    avoid = set(map(tuple, workers()[0]))
+    avoid = set(map(tuple, workers()[0])) if skip_p4 else set()  # stock SDPA decode (fallback) reads cores 0..B-1
     free = [(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) not in avoid]
     cores = free[start : start + batch]
     assert len(cores) == batch
@@ -316,8 +316,8 @@ def tensor_cores(t):
     return sorted(out, key=lambda c: (c[1], c[0]))
 
 
-def qkv_out_tensors(mesh, batch, nq, nkv, hd, start=0):
-    shard_grid, _ = user_cores(mesh, batch, start)
+def qkv_out_tensors(mesh, batch, nq, nkv, hd, start=0, skip_p4=True):
+    shard_grid, _ = user_cores(mesh, batch, start, skip_p4)
     mem = ttnn.create_sharded_memory_config(
         (32, hd), shard_grid, ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
     )

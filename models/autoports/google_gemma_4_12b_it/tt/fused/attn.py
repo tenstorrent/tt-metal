@@ -232,8 +232,18 @@ def build_program(
         wxy += [vc.x, vc.y]
     g = mesh.compute_with_storage_grid_size()
     outc = []
+    ocores = sorted(
+        (
+            (x, y)
+            for r in out.memory_config().shard_spec.grid.ranges()
+            for y in range(r.start.y, r.end.y + 1)
+            for x in range(r.start.x, r.end.x + 1)
+        ),
+        key=lambda c: (c[1], c[0]),
+    )
+    assert len(ocores) == NQ, "head n is shard n of the output"
     for n in range(NQ):
-        vc = v((n % g.x, n // g.x))
+        vc = v(ocores[n])
         outc += [vc.x, vc.y]
     wset = set(workers)
     for y in range(gfull.y):

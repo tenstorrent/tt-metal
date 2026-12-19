@@ -66,12 +66,14 @@ def make_bucket(mesh, cfg: Gemma4Config, B, th):
     xf = [tiny_tensor(mesh, th, 3840, ttnn.float32, th) for _ in range(2)]
     xb = [tiny_tensor(mesh, th, 3840, ttnn.bfloat16, th) for _ in range(2)]
     qkv = {
-        "sliding": p1.qkv_out_tensors(mesh, B, 8, cfg.s_kv_heads // cfg.tp, cfg.s_head_dim, BUCKET_START[B]),
-        "global": p1.qkv_out_tensors(mesh, B, 8, 1, cfg.g_head_dim, BUCKET_START[B]),
+        "sliding": p1.qkv_out_tensors(
+            mesh, B, 8, cfg.s_kv_heads // cfg.tp, cfg.s_head_dim, BUCKET_START[B], skip_p4=FUSED_ATTN
+        ),
+        "global": p1.qkv_out_tensors(mesh, B, 8, 1, cfg.g_head_dim, BUCKET_START[B], skip_p4=FUSED_ATTN),
     }
     attn = {}
     for kind, hd in (("sliding", cfg.s_head_dim), ("global", cfg.g_head_dim)):
-        attn[kind] = concat_out_tensor(mesh, B, 8, hd, BUCKET_START[B])
+        attn[kind] = concat_out_tensor(mesh, B, 8, hd, ATTN_CORE0)
     pos = ttnn.from_torch(
         torch.zeros(B, dtype=torch.int32),
         dtype=ttnn.int32,
@@ -162,6 +164,11 @@ def sdpa_cores_per_head(glob):
     return int(os.environ.get("GEMMA4_SDPA_CAP_G" if glob else "GEMMA4_SDPA_CAP_S", "16"))
 
 
+# attention outputs (one q head per core) on cores 3..10 of row 0: not P4 workers, so their per-bucket L1 buffers
+# leave P4's cores room for the 35-block weight ring (served, with every bucket allocated)
+ATTN_CORE0 = 3 if FUSED_ATTN else 0  # the stock path (GEMMA4_FUSED_ATTN=0) keeps the op's own layout from core 0
+
+
 def concat_out_tensor(mesh, B, nh, hd, start=0):
     """Output of nlp_concat_heads_decode (sub-grid path), as the op lays it out: [1, 1, 32, nh*hd] width-sharded,
     one head per core, row-major from the first user core. Allocated once so the P4 program can name its address."""
@@ -202,7 +209,7 @@ class DecodeLayer:
 
     def pre14(self):
         assert PRE14_K < TAGR - 1, "P1 -> P4 preload: ring geometry"
-        return PRE14_K > 0 and PRELOAD and not ({"p1", "p4"} & ABLATE)
+        return FUSED_ATTN and PRE14_K > 0 and PRELOAD and not ({"p1", "p4", "sdpa"} & ABLATE)
 
     def pre2(self, B):
         """Does this layer's P2 preload its P4's first weight blocks at batch B?"""
@@ -301,8 +308,6 @@ class DecodeLayer:
         )
         hit = self.p2.get(key)
         if hit is None:
-            g = self.mesh.compute_with_storage_grid_size()
-            assert tensor_cores(out)[:8] == [(n % g.x, n // g.x) for n in range(8)], "P2 writes head n to core n"
             upd = kv_fused(bk.B)
             k8, v8 = bk.kv8[self.kind]
             prog = p2.build_program(
