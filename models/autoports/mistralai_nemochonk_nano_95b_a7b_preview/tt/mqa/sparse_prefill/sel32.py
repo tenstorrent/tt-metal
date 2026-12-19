@@ -36,8 +36,10 @@ def enabled() -> bool:
 
 
 def _cfg():
+    """HiFi4, fp32 DEST; packer_l1_acc: partial sums over K blocks accumulate in L1 at fp32 instead of being reloaded
+    through srcA (tf32: sel32_dbg, packer_l1_acc off, matmul off the fp32 product sums by ~3e-4 relative)."""
     return ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
-                                            fp32_dest_acc_en=True, packer_l1_acc=False)
+                                            fp32_dest_acc_en=True, packer_l1_acc=True)
 
 
 _CONST = {}
@@ -97,8 +99,8 @@ def _cores(mesh):
 
 
 def tau32(sc32, tau_b):
-    """sc32 fp32 [1,1,R,L] TILE, tau_b bf16 [1,1,R,1] TILE -> out fp32 [1,1,R,32] TILE (sel32.cpp: col 0 tau32;
-    cols 1..5 uint32 bits: keep count, candidates, flags, above, need)."""
+    """sc32 fp32 [1,1,R,L] TILE, tau_b bf16 [1,1,R,1] TILE -> out uint32 [1,1,R,32] TILE (sel32.cpp: col 0 tau32 bits;
+    cols 1..5: keep count, candidates, flags, above, need; 6..8 debug)."""
     mesh = sc32.device()
     R, L = int(sc32.shape[2]), int(sc32.shape[3])
     assert R % 32 == 0 and L % 32 == 0 and sc32.dtype == ttnn.float32 and tau_b.dtype == ttnn.bfloat16
@@ -106,7 +108,7 @@ def tau32(sc32, tau_b):
     per = -(-R // len(cores))
     rows = {(c.x, c.y): [min(R, i * per), max(0, min(R, (i + 1) * per) - min(R, i * per))]
             for i, c in enumerate(cores)}
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, R, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh,
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, R, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh,
                                          ttnn.DRAM_MEMORY_CONFIG)
     P = FusedProgram(mesh, "sel32")
     cb = dict(cb_bs=P.cb("bs", cores, ttnn.uint32, 1, page=2 * HALF))
@@ -120,8 +122,7 @@ def tau32(sc32, tau_b):
 
 
 def _stats(out, R):
-    w = torch.cat([ttnn.to_torch(t).reshape(R, 32) for t in ttnn.get_device_tensors(out)], 0).contiguous()
-    b = w.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    b = torch.cat([ttnn.to_torch(t).reshape(R, 32) for t in ttnn.get_device_tensors(out)], 0).to(torch.int64) & 0xFFFFFFFF
     keepc, nc, fl = b[:, 1], b[:, 2], b[:, 3]
     full = (fl & 1) == 0
     d = dict(rows=int(full.sum()), tie_rows=int((full & (keepc > TOPK)).sum()),
@@ -147,7 +148,7 @@ def select(sc32, finite=None):
     out = tau32(sc32, tau_b)
     if STATS is not None:
         _stats(out, R)
-    t32 = ttnn.slice(out, [0, 0, 0, 0], [1, 1, R, 1])
+    t32 = ttnn.bitcast(ttnn.slice(out, [0, 0, 0, 0], [1, 1, R, 1]), ttnn.float32)
     keep = ttnn.logical_and(finite, ttnn.ge(sc32, t32))
     for t in (sc_b, idx, tau_b, out, t32):
         ttnn.deallocate(t)

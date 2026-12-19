@@ -100,10 +100,13 @@ def check_kernel(mesh, L, gen):
     last = ttnn.typecast(ttnn.to_layout(last, ttnn.TILE_LAYOUT), ttnn.float32)
     last = ttnn.typecast(ttnn.minimum(last, float(L - 1)), ttnn.uint32)
     tau_b = ttnn.gather(sc_b, -1, last)
-    out = down(S.tau32(sc, tau_b), R, 32)
-    t32 = out[:, 0]
-    bits = out.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    bits = down(S.tau32(sc, tau_b), R, 32).to(torch.int64) & 0xFFFFFFFF
+    t32 = bits[:, 0].to(torch.int32).view(torch.float32)
     kc, nc, fl = bits[:, 1], bits[:, 2], bits[:, 3]
+    first_ok = (bits[:, 6] == (x[:, 0].contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF)) | ((fl & 1) != 0)
+    print(f"KERNEL L={L} debug: rows whose first scanned value is the row's first score {int(first_ok.sum())}/"
+          f"{x.shape[0]}; scanned per row {sorted(set(bits[:, 8].tolist()))[:4]}; row 0 words "
+          f"{[hex(int(v)) for v in bits[0, :9]]} (x[0,0] {hex(int(x[0, 0].view(torch.int32)) & 0xFFFFFFFF)})", flush=True)
     tb = down(tau_b, R, 1).float()[:, 0]
     # tau_b = bf16 of the fp32 2048th (any monotone rounding)
     tb_ok = (tb == kth.bfloat16().float()) | (torch.isinf(kth) & torch.isinf(tb))

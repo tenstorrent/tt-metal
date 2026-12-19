@@ -58,10 +58,10 @@ def main():
         sc_b = ttnn.typecast(sc, ttnn.bfloat16)
         tau = rep(mesh, torch.full((1, 1, R, 1), 0.5), ttnn.bfloat16)
         out = S.tau32(sc, tau)
-        raw = d0(out).reshape(R, 32).contiguous().view(torch.int32)
+        raw = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).reshape(R, 32).to(torch.int64)
         print("KERNEL out rows 0..3 cols 0..7 (hex):", flush=True)
         for i in range(4):
-            print("  ", " ".join(f"{int(x) & 0xFFFFFFFF:08x}" for x in raw[i, :8]), flush=True)
+            print("  ", " ".join(f"{int(x) & 0xFFFFFFFF:08x}" for x in raw[i, :9]), flush=True)
         print(f"KERNEL out nonzero words {int((raw != 0).sum())} of {raw.numel()}; tau tile chip0 {d0(tau)[0, 0, :2, 0].tolist()}",
               flush=True)
         del sc_b

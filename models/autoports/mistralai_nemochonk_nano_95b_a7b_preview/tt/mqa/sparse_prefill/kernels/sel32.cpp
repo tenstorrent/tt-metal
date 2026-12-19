@@ -8,9 +8,11 @@
 //   tau32 = the need-th largest candidate, by a radix select on off = key - Kt + 2^16 - 1 (17 bits):
 //   bits 16..9 (256 bins), then bits 8..0 (512 bins); over the candidates kept in L1 (<= CAP), or by two more scans
 //   of the row when they overflow (counted, exact either way).
-// Out: [R, 32] fp32 TILE (only cols 0..15 written): col 0 tau32 (fp32), cols 1..5 as uint32 bits: keep count #(sc >= tau32), candidates,
+// Out: [R, 32] uint32 TILE (only cols 0..15 written; uint32, not fp32: small integers read back as fp32 are denormals,
+// flushed on the host): col 0 tau32 (fp32 bits), cols 1..5: keep count #(sc >= tau32), candidates,
 // flags (1: tau_b = -inf, the row keeps every causal key; 2: candidate overflow, rescanned; 4: need outside
-// [1, candidates] (cannot happen for a rounding within one step): tau32 = tau_b), above, need.
+// [1, candidates] (cannot happen for a rounding within one step): tau32 = tau_b), above, need; debug: col 6 the row's
+// first value (bits), col 7 tau_b (bits), col 8 values scanned.
 // -0 counts as +0 (fp32 compare equal). common RT args: ARG_*; per-core: r0, n (rows r0 .. r0+n-1).
 #include "../../../fused/kernels/fused_common.hpp"
 
@@ -103,7 +105,7 @@ void kernel_main() {
         }
         const uint32_t Kt = okey(ub);
         const uint32_t Klo = Kt - 0x10000u, Khi = Kt + 0x10000u;  // candidates: Klo < key <= Khi
-        uint32_t above = 0, nc = 0;
+        uint32_t above = 0, nc = 0, scanned = 0, first = 0;
         // ---- scan: above, candidates (kept while nc <= CAP)
         issue(0, buf[0]);
         for (uint32_t b = 0; b < nblk; ++b) {
@@ -113,6 +115,10 @@ void kernel_main() {
             }
             const uint32_t m = bsize(b);
             volatile tt_l1_ptr uint32_t* v = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf[b & 1]);
+            if (b == 0) {
+                first = v[0];
+            }
+            scanned += m;
             for (uint32_t i = 0; i < m; ++i) {
                 const uint32_t k = okey(v[i]);
                 if (k > Khi) {
@@ -187,6 +193,9 @@ void kernel_main() {
         out[3] = flags;
         out[4] = above;
         out[5] = need0;
+        out[6] = first;
+        out[7] = ub;
+        out[8] = scanned;
         noc_async_write(bs + 10240, oaddr, 64);
         noc_async_write_barrier();
     }
