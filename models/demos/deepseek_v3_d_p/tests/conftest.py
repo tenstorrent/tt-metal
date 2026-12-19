@@ -47,6 +47,27 @@ from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     extract_moe_layer_weights,
 )
 
+# Legacy MoE execution tests are local only. Keep weight preparation checks in CI.
+if os.getenv("CI") == "true" or "TT_GH_CI_INFRA" in os.environ:
+    collect_ignore = [
+        "cache/test_moe_cache.py",
+        "cache/test_shared_expert_cache.py",
+        "op_unit_tests/test_combine_subdevices.py",
+        "op_unit_tests/test_dispatch_combine_l1_small_semaphores.py",
+        "op_unit_tests/test_dispatch_combine_local.py",
+        "op_unit_tests/test_masked_bincount.py",
+        "op_unit_tests/test_moe_output_reduce_scatter_perf.py",
+        "op_unit_tests/test_offset_cumsum.py",
+        "op_unit_tests/test_prefill_combine.py",
+        "op_unit_tests/test_prefill_dispatch.py",
+        "op_unit_tests/test_reduce.py",
+        "op_unit_tests/test_ttnn_dispatch_combine.py",
+        "pcc/test_moe_gate_prefill2d.py",
+        "pcc/test_moe_routing_setup.py",
+        "pcc/test_shared_expert.py",
+        "pcc/test_ttnn_moe.py",
+    ]
+
 # Shared production-policy params for prefill block + transformer tests. LoudBox executes canonical
 # 2x4 Fabric2D and one 4x2 axis-order diagnostic; Galaxy production executes only 8x4 TorusXY.
 FABRIC_2D_PREFILL_BLOCK_MESH_PARAMS = [

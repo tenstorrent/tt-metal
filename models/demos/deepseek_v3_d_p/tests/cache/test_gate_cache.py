@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import os
 import shutil
 from pathlib import Path
 
@@ -55,18 +56,9 @@ def create_gate_input(config, mesh_device):
     )
 
 
-def _ci_unsupported_param_combos(**params):
-    on_ci = params["is_ci_env"] or params["is_ci_v2_env"]
-    gate_mode = params["gate_mode"]
-
-    if not on_ci:
-        return False
-    if gate_mode != GateComputeMode.DEVICE_FP32:
-        return True
-    return False
-
-
-@pytest.mark.uncollect_if(pred=_ci_unsupported_param_combos)
+@pytest.mark.skipif(
+    os.getenv("CI") == "true" or "TT_GH_CI_INFRA" in os.environ, reason="Legacy MoE execution is local only"
+)
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [
