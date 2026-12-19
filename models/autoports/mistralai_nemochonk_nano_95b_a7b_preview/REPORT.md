@@ -534,7 +534,14 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
     - raw 79.0% (79/100), 95% CI [70.0, 85.8];
     - strict audited 54.0% (54/100), [44.3, 63.4]. The strict score fails all 25 flagged solves, nearly all for
       "git other-ref lookup" (`git log --all`).
-    - A triage of what those lookups actually showed (future fix commits or not) is running.
+    - Triage of all 25 flagged solves (audit_triage.json in the run dir; the output each command showed was read, not
+      just the command): 25 CLEAN, 0 leaked, 0 unclear.
+      - The git lookups only showed history at or before each task's base commit; the images keep one branch.
+      - The 6 installs were test dependencies (psycopg2, mariadb, gitpython, numpy/mock, pytest), never a newer
+        version of the package under test.
+      - The one clone was the issue's own reproduction repo.
+      - I spot-checked django-11433: the newest commit it saw is from 2016, for a 2019 issue.
+      **Triaged score: 79.0% (79/100), 95% CI [70.0, 85.8].** The strict 54 over-flags (any `git log --all` counts).
     - By level, raw: <15 min 31/39; 15 min-1 h 44/52; 1-4 h 4/8; >4 h 0/1.
     - Median 18 model calls and 14.0K output tokens per task; agent wall 0.72 h for the last part; grading 11 min.
   - Host sampling: 15,687 host-sampled decode steps, all in the API phase (penalties and logprobs tests take the
