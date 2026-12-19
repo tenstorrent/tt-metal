@@ -344,6 +344,8 @@ class Prompt:
             # Only the per-kernel descriptors change across this visit.
             self.late = copy(self.workspace)
             self.late.variant = visit_schedule(self.workspace.variant, self.boundary)
+            if self.first_compact:
+                self.workspace.variant = visit_schedule(self.workspace.variant, self.first_compact)
         self.states = [self.workspace.allocate() for _ in range(10)]
         self.tokens = backbone.tail.replicate(torch.zeros(1, rows, dtype=torch.int32), ttnn.int32)
         self.hybrid = hybrid

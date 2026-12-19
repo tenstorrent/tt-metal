@@ -17,6 +17,10 @@ VARIANTS = (
     "INK_LIGHT_LATE",
     "INK_LIGHT_POST",
     "INK_DENSE_POST",
+    "INK_POST_EXPERT",
+    "INK_POST_CTRL",
+    "INK_POST_WO",
+    "INK_COMPACT_PLAIN_MOE",
     "INK_PAIR_ALL",
     "INK_BYTE_KV",
     "INK_BYTE_WINDOW",
@@ -479,6 +483,25 @@ def cache_planes(variant, visit):
     return 6 if "INK_BYTE_KV" in variant and visit >= expanded_prefix(variant) else 8
 
 
+EXPERT_MASKS = frozenset(
+    {
+        "INK_MOE_PLANES",
+        "INK_MOE_FOLD",
+        "INK_MOE_CACHE",
+        "INK_MOE_AHEAD",
+        "INK_MOE_SUM",
+        "INK_MOE_FINE_A",
+        "INK_MOE_MASK_LOW",
+        "INK_MOE_WEIGHT_MASK",
+        "INK_MOE_SEPARATE_LOW",
+        "INK_MOE_FIRST_LOW",
+        "INK_MOE_WIDE_LOAD",
+        "INK_MOE_MASK_BATCH",
+        "INK_WIDE_GATE_PAIR",
+    }
+)
+
+
 def visit_schedule(variant, visit):
     """Use smaller products after a fixed number of complete hybrid banks.
 
@@ -486,11 +509,18 @@ def visit_schedule(variant, visit):
     history format and the same FP32 residual blocks. Keep the extent flag
     on both so descriptor generation still validates every cache stride.
     """
+    if "INK_COMPACT_PLAIN_MOE" in variant and "INK_MIXED_CACHE" not in variant:
+        raise ValueError("A distinct middle expert path requires mixed KV")
+    if {"INK_POST_WO", "INK_POST_CTRL", "INK_POST_EXPERT"}.intersection(variant):
+        if not {"INK_MIXED_CACHE", "INK_LIGHT_POST"}.intersection(variant) or "INK_DENSE_POST" in variant:
+            raise ValueError("Select late stages only for a shared masked QKV bank")
     dense = "INK_DENSE_POST" in variant
     if dense and (not signed_scaled_front(variant) or "INK_LIGHT_POST" not in variant):
         raise ValueError("Dense post-boundary QKV needs a signed split with shared binary16 weights")
     if "INK_MIXED_CACHE" in variant:
         if expanded_prefix(variant) <= visit < paired_visits(variant):
+            if "INK_COMPACT_PLAIN_MOE" in variant:
+                return tuple(k for k in variant if k not in EXPERT_MASKS)
             return variant
         # Both outer segments use standard paired and unpaired kernels.
         compact = {"INK_MIXED_CACHE", "INK_BYTE_KV", "INK_BYTE_WINDOW", *BYTE_OPTIONS}
@@ -530,20 +560,13 @@ def visit_schedule(variant, visit):
         "INK_ALIGNED_HALF_RNE",
         "INK_WIDE_FLOAT_PIPE",
         "INK_WIDE_FLOAT_TILED",
-        "INK_MOE_PLANES",
-        "INK_MOE_FOLD",
-        "INK_MOE_CACHE",
-        "INK_MOE_AHEAD",
-        "INK_MOE_SUM",
-        "INK_MOE_FINE_A",
-        "INK_MOE_MASK_LOW",
-        "INK_MOE_WEIGHT_MASK",
-        "INK_MOE_SEPARATE_LOW",
-        "INK_MOE_FIRST_LOW",
-        "INK_MOE_WIDE_LOAD",
-        "INK_MOE_MASK_BATCH",
-        "INK_WIDE_GATE_PAIR",
     }
+    if "INK_POST_EXPERT" not in variant:
+        drop.update(EXPERT_MASKS)
+    if "INK_POST_WO" in variant:
+        drop.difference_update(("INK_LOCAL_WO", "INK_WO_FOLD"))
+    if "INK_POST_CTRL" in variant:
+        drop.difference_update(("INK_LOCAL_CTRL", "INK_CTRL_FOLD"))
     if not retain or dense:
         drop.update(
             {

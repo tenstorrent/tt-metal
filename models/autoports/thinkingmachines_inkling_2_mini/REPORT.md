@@ -1,4 +1,4 @@
-Current item: issue eight contiguous router products at once on prefill | started 2026-12-19 02:19:12 UTC | next: evaluate scaled split precision at short and long positions | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: isolate the effect of lowering precision in each stage after visit 24 | started 2026-12-19 02:20:45 UTC | next: compare scored text after 32768 tokens | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3522,3 +3522,5 @@ At 891a33f7e3d both native B2/4 TRISC1 builds passed the relocation check. All 1
 | 2048 | 22863.84 | 22638.32 | 22678.47 | 22738.50 | 1698.99 to 1494.69 |
 
 **Contiguous router products.** At 2048 the 64 active workers each make two passes of 4 × 8 × 72 HiFi4 matmuls, 218.45 µs at 64 cycles per tile vs 1494.69 µs measured with one copy. Moving the repeated 604 MB on chip may already dominate. Issue eight K steps per call with the same partial registers and plane order, targeting 80–200 µs per visit at 2048 and 20–60 µs at 128. Estimate .045 agent h plus .02 device h. At e055f7dd3ac all 16 cache tests and all four TRISC1 loader checks passed.
+
+**One stage at a time.** At 596a74b267b the scaled shared bank with 24 paired visits matched 99.46% on the short text and 97.00% on the first SWE exchange. At 12 visits those values fell to 98.73% and 90.90%. Both matched 67/67 generated tokens. Test each of the three remaining dense computations independently on unpaired visits. All use the same weights and KV precision. Affected B1 ceilings from c97e3aa884e are at most 2.3 ms in the front and gates, 3.0 ms in attention and WO and 3.0 ms in the experts. In the compact middle test ordinary expert products, with up to half of the 2.448 s expert stage at 4096 affected, and repeat with the late controller and WO kept precise. Estimate .06 agent h, .09 device h. No production switches.

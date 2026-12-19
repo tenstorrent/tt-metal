@@ -44,6 +44,24 @@ CASES = {
     "mixed12": OFFSET + ("INK_MIXED_CACHE", "INK_PAIR_SIX"),
     "mixed6": OFFSET + ("INK_MIXED_CACHE", "INK_PAIR_SEVEN"),
     "split": ("INK_LIGHT_POST", "INK_PAIR_FOUR"),
+    **{
+        "split24_" + label: QKV + ("INK_LIGHT_POST", "INK_PAIR_FOUR") + stages
+        for label, stages in {
+            "ctrl": ("INK_POST_CTRL",),
+            "wo": ("INK_POST_WO",),
+            "expert": ("INK_POST_EXPERT",),
+            "projections": ("INK_POST_CTRL", "INK_POST_WO"),
+            "all": ("INK_POST_CTRL", "INK_POST_WO", "INK_POST_EXPERT"),
+        }.items()
+    },
+    **{
+        "mixed12_" + label: OFFSET + QKV + ("INK_MIXED_CACHE", "INK_PAIR_SIX") + options
+        for label, options in {
+            "early_expert": ("INK_COMPACT_PLAIN_MOE",),
+            "projections": ("INK_COMPACT_PLAIN_MOE", "INK_POST_CTRL", "INK_POST_WO"),
+            "all": ("INK_POST_CTRL", "INK_POST_WO", "INK_POST_EXPERT"),
+        }.items()
+    },
     "mixed12_scaled": OFFSET + QKV + ("INK_MIXED_CACHE", "INK_PAIR_SIX"),
     **{
         f"split{n}{suffix}": QKV + ("INK_LIGHT_POST", "INK_PAIR_" + bank) + dense

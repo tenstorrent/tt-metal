@@ -56,6 +56,21 @@ class MixedCache(unittest.TestCase):
             floor = decode(1, 32768, paired_visits=6 * n, byte_kv=True, expanded_prefix=expanded_prefix(flags))
             self.assertEqual(floor, decode(1, 32768, paired_visits=24))
 
+    def test_independent_products(self):
+        physical = ("INK_PAIR_SIX", "INK_LOCAL_WO", "INK_LOCAL_CTRL", "INK_MOE_PLANES", "INK_MOE_CACHE")
+        for expert in ((), ("INK_POST_EXPERT",)):
+            flags = self.base + physical + ("INK_COMPACT_PLAIN_MOE", "INK_POST_CTRL") + expert
+            for i in range(48):
+                local = visit_schedule(flags, i)
+                self.assertIn("INK_LOCAL_CTRL", local)
+                self.assertEqual("INK_LOCAL_WO" in local, i < 36)
+                for key in ("INK_MOE_PLANES", "INK_MOE_CACHE"):
+                    self.assertEqual(key in local, i < 12 or (i >= 36 and bool(expert)))
+                self.assertEqual(cache_planes(flags, i), cache_planes(local, i))
+        for mode in ("INK_POST_WO", "INK_POST_CTRL", "INK_POST_EXPERT", "INK_COMPACT_PLAIN_MOE"):
+            with self.assertRaises(ValueError):
+                visit_schedule(("INK_PAIR_ALL", mode), 0)
+
     def test_worker_reserve(self):
         flags = ("INK_PRECISE_HISTORY", "INK_FLOAT_RING", "INK_MOE_SEPARATE_LOW")
         self.assertEqual(small_l1_bytes(flags), 8192)
