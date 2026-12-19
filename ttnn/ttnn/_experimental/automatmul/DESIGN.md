@@ -16789,6 +16789,21 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   and crashes on bf8; the cell must reach <= tt. Next: Galaxy 295308 (the same shapes at S 1024 / 2048 / 4096, with and
   without the addcmul) splits the plain AG's gap from the addcmul's cost; then the in0 RISC's full-b reads during the
   gather priced from first principles (issue rate, NoC1 pieces, DRAM share) and the pick or the kernel fixed.
+  Diagnosis (Galaxy 295321 / 295535 / 295752, bh-glx-110-a09u14, trees 3be9bc1e4f7 / 3aaf5503051 with timing hooks
+  TERN_NORD / TERN_NOPASS and the plan log CCL_PLAN_LOG): the addcmul's own cost is small (reads ~6 us, pass 3-9 us;
+  about +12 us in either plan); the gap is the FusedAG plan. The device picks one of two: A, 2D grid 6 x 8 (pcn 2, sh 1
+  sw 2) leaving a free column, gather senders on NoC0 (t_pkt 0.210); B, 12 x 8 (pcn 1, sh 4 sw 1), senders on NoC1 (t_pkt
+  0.227). B is taken for every bf8 arm and for bf16 with s != 1, A for bf16 plain / s 1 (the planner's t_amm of the two
+  within 2-10 us). Forced (AMM_2D_FORCE, 295752): B costs a constant 48-52 us over A in every arm (bf16 plain 381.1 vs
+  433.0, the cell 392.7 vs 441.5; bf8 plain 380.7 vs 432.4, the cell 393.1 vs 441.0); with A the cell is 0.917 (bf16) /
+  0.940 (bf8) x tt_dit and 0.952 x the head's route, and bf8 plain 0.930 x tt_dit_plain. Not harvest-dependent (the
+  plan is the same offline under four Galaxy column maps; geometry and choose_workers take the model columns); the
+  device ranks A and B differently from the offline harness through the die's calibrated clock contour (§2.10, by
+  design). Cause: B's NoC1 senders share NoC1 with the 2D program's own flows (the in0 senders' x reads, 25 MB per die
+  in <= 1 KiB pieces, the row multicast, the addcmul reads), which choose_workers does not count (its shared-link check
+  covers the RX doors' links only). The term (the 2D program's NoC1 flows in the sender NoC's max-min fill, capped at
+  bytes per call / t_matmul) is owned by GCL8 (GCL6's formulation, the same mechanism as GCL6-1's q_gdn_out); GCL5
+  verifies this cell on the Galaxy when it lands.
 
 ## 5. Contradictions between sources (latest state)
 
