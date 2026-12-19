@@ -279,10 +279,11 @@ class Gemma4Prefill:
         # q/k/v epilogue as one row-local op (tt/pf_qkv.py, kernels/pf_qkv_*): heads, per-head RMSNorm, RoPE in fp32,
         # one rounding to bf16; replaces nlp_create_qkv_heads, 3 rms_norms, 2 rotary_embedding_hf and the casts. Off by
         # default (GEMMA4_PREFILL_PF_QKV=1); needs bf16 q/k/v and a bf16 KV cache (falls back otherwise)
-        # Used for passes of at least GEMMA4_PREFILL_PF_QKV_MIN_ROWS rows (its per-unit latency loses at 128 rows); the
-        # pass's rope tables are fp32 exactly when it is used (self.pf_qkv_rows), which is what layer() keys on.
+        # GEMMA4_PREFILL_PF_QKV_MIN_ROWS (diagnostic only, default 0): passes below it take the ttnn chain. Any value > 0
+        # breaks bit-exact resume (a row's q/k/v would depend on the pass length), so it must stay 0 when served. The
+        # pass's rope tables are fp32 exactly when the fused op is used (self.pf_qkv_rows), which is what layer() keys on.
         self.pf_qkv = None
-        self.pf_qkv_min_rows = int(os.environ.get("GEMMA4_PREFILL_PF_QKV_MIN_ROWS", "1024"))
+        self.pf_qkv_min_rows = int(os.environ.get("GEMMA4_PREFILL_PF_QKV_MIN_ROWS", "0"))
         if os.environ.get("GEMMA4_PREFILL_PF_QKV", "0") == "1" and self.qkv_dtype == ttnn.bfloat16:
             from .pf_qkv import PrefillQKV
 
