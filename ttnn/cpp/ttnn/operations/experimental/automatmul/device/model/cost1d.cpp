@@ -567,6 +567,16 @@ bool trb8_weight(const WeightLayout& w) {
     return w.il && w.trb && w.tr_tiles() && w.l1_banks == 0 && w.batch == 1 && w.tb % 64 == 0 && !w.dsh &&
            debug::get_or("1D_TRB8", "") != "0";
 }
+// DOOR5 (DESIGN.md 2.94): a deep il block issued whole backs the request paths up past the routers' shared-buffer
+// threshold (NOC_LOW, 48 of a link's 64 flit credits), where every VC of the link sends only with all its credits back:
+// the door's input and its responses starve. Offline flit simulation (scratchpad/door5/t dsim, ttsim's RTL rules): p1i32
+// (32 reads per reader per bank) reads 116 k cycles against 99 k with the rule off or with at most 16 reads in flight;
+// 16 in flight still covers the door (8 readers x 16 per door against DOOR_RD 8 + a round trip). Measured constant: 16
+// (the simulated threshold), validated on device (Galaxy, DESIGN 2.94). Debug hook 1D_ILCAP (_debug.py): N (0: off)
+uint32_t il_cap() {
+    const std::string v = debug::get_or("1D_ILCAP", "16");
+    return static_cast<uint32_t>(std::stoul(v));
+}
 uint32_t trb8_q(bool weight_ok, uint32_t ibw, uint32_t sw, uint32_t tb) {
     return weight_ok && ibw % 8 == 0 && sw == 1 && (ibw / 8) * tb <= 16384 ? ibw / 8 : 0;
 }
@@ -3014,7 +3024,10 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         std::function<double(double)> rb_at = rb_plain;
         // each reader's own chain: nb blocks of (block issue IL_ISS0 + IL_ISS per request of the widest reader + one
         // round trip); a second lower bound on the read end (round 13)
-        double chain = double(nb) * (IL_ISS0 + IL_ISS * double(rq_blk) + IL_RT);
+        // DOOR5 (2.94): AMM_IL_CAP's chunks (tile reads): a read barrier every il_cap() reads, one more round trip each
+        const int64_t capr = (!cfg.trb && im.q == 0) ? int64_t(il_cap()) : 0;
+        const double xrt = capr > 0 && rq_blk > capr ? double((rq_blk + capr - 1) / capr - 1) * IL_RT : 0.0;
+        double chain = double(nb) * (IL_ISS0 + IL_ISS * double(rq_blk) + IL_RT + xrt);
         // KRN study hook IL_DOORSLOT=1: DOOR_RD slots per door (each NIU its own), not pooled per bank
         // FAB: under the fabric bit per door (each door's NIU holds its own DOOR_RD read slots: the split cross tiles
         // load the NoC1 door's slots, not the bank's NoC0 door's)
@@ -3067,7 +3080,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // the latest row's block lands no earlier than the busiest door's whole block after the first issue and round
         // trip (the door serves the block's requests in merge order; that row's are last)
         if (ld.xr && il_order(nslot0) < 2 && il_a_enabled()) {
-            const double t1 = IL_ISS0 + IL_ISS * double(rq_blk) + IL_RT;
+            const double t1 = IL_ISS0 + IL_ISS * double(rq_blk) + IL_RT + xrt;
             il_T1 = (il_late_enabled() ? std::max(t1, IL_ISS0 + IL_RT + Rb / double(nb)) : t1) / fk;
         }
         il_blk = Rb / double(nb) / fk;  // FIT6

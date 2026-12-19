@@ -447,6 +447,12 @@ Mode1DProgram build_1d_program(
         }
     }
     in1_def.emplace_back("AMM_OUT_WFLUSH", "1");  // out_wflush() default
+    // DOOR5 (DESIGN.md 2.94): the il tile read in chunks of at most il_cap() reads in flight (cost1d::il_cap; ILCF2
+    // prices the chunks' round trips); the [N, K] reads (COLREAD / TRB8) keep their block-wide issue
+    const uint32_t il_capv = (il && !w.trb && ibw * pcn > cost1d::il_cap()) ? cost1d::il_cap() : 0;
+    if (il_capv) {
+        in1_def.emplace_back("AMM_IL_CAP", std::to_string(il_capv));
+    }
     const uint32_t o_dram = io.out_l1 ? 0 : 1;
     const bool wr_r1 = o_dram != 0;  // out_noc1(): DRAM outputs written on NoC1 by the in0 RISC
     hw::Defines ow_def;
@@ -685,6 +691,9 @@ Mode1DProgram build_1d_program(
             // in0 slot: 1D_ILCRED=1 the credit before the cross reads' barrier (1), 1D_ILPOLL=1 one polling loop (2),
             // 1D_ILEVT=1 one event loop with no blocking wait (3)
             k.defines.emplace_back("AMM_IL_ORDER", std::to_string(il_order(nslot0)));
+            if (il_capv) {  // DOOR5: the cross reads in the same chunks
+                k.defines.emplace_back("AMM_IL_CAP", std::to_string(il_capv));
+            }
             if (wr_r1) {
                 k.defines.emplace_back("AMM_OUT_R1", "1");
             }

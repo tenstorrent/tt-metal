@@ -243,6 +243,9 @@ struct In1Shape {
 // is column-major) and q tiles fit one 16 KB read (K17), else 0 (the tile-by-tile read). Debug hook 1D_TRB8=0: off
 bool trb8_weight(const WeightLayout& w);
 uint32_t trb8_q(bool weight_ok, uint32_t ibw, uint32_t sw, uint32_t tb);
+// DOOR5 (DESIGN.md 2.94): the il tile read's in-flight cap per RISC within a block (AMM_IL_CAP: a read barrier every
+// il_cap() reads; 0: off). mode1d_program sets it where a reader's block holds more reads; ILCF2 prices its chunks.
+uint32_t il_cap();
 In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved,
                    const Cfg* il_cfg = nullptr);
 // strad (PLN3, DESIGN.md 2.61): the busiest straddled bank's door time (us; 0: none), see straddled_banks

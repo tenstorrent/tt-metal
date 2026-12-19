@@ -61,6 +61,8 @@ ones this package applies (the ops' arguments):
                       2.75: the cause of section 4 NAT8-2; A / B only, wrong data)
   TR_TDIM=0           C++: transpose_a with 32x16 weight tiles without the packer's tile-dimension reconfig (AMM_TR_TDIM;
                       NAT15, DESIGN.md 2.75: the cause of section 4 NAT8-3; A / B only, wrong data)
+  1D_ILCAP=N          C++ (DOOR5, DESIGN.md 2.94): the 1D il tile read's in-flight cap per RISC within a block (a read
+                      barrier every N reads; default 16; 0: the whole block in flight, the head's read)
   1D_ILTAIL=0         C++: the 1D il price without round 19's barrier tail (the laggards' share of each block past the
                       chain the next block pays; DESIGN.md 2.33 round 19; A / B only)
   1D_ILCF=0           C++: the 1D il price by the fluid il read and the request-level refine (1D_ILR) instead of ILCF2's
@@ -240,7 +242,7 @@ import os
 KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "CCL_F2D", "CCL_PACE", "CCL_CH", "CCL_MM_PLAN", "CCL_OCHUNK", "CCL_OCHUNK_FUSED", "CCL_XCONV", "SWIGLU_BIAS", "2D_TR", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
-                   "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
+                   "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCAP", "1D_ILCF", "1D_SIM",
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_OVH", "1D_DEDPUB", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "2D_I0STEP", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY", "CAL2",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",

@@ -106,11 +106,20 @@ void kernel_main() {
         }
 #else
         uint32_t row = blk_tile0;
+#ifdef AMM_IL_CAP
+        uint32_t cap_n = 0;  // DOOR5: at most AMM_IL_CAP cross reads in flight (mm2d_in1_sender_writer's chunks)
+#endif
         for (uint32_t h = 0; h < in1_block_h; ++h) {
             // the first column of this row whose tile sits in xbank, then every nbanks-th
             const uint32_t w0 = (xbank + nbanks - row % nbanks) % nbanks;
             for (uint32_t w = w0; w < active_w; w += nbanks) {
                 AMM_IL_RD(s1.get_noc_addr(row + w), l1_base + (h * in1_block_w + w) * in1_aligned, in1_tile_bytes);
+#ifdef AMM_IL_CAP
+                if (++cap_n == AMM_IL_CAP) {
+                    noc_async_read_barrier();
+                    cap_n = 0;
+                }
+#endif
             }
             row += in1_stride_h;
         }

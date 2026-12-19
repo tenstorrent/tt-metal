@@ -971,6 +971,9 @@ void kernel_main() {
                             *amm_il_go = ++amm_il_blk;  // after the address: one hart's stores land in order
                         }
 #endif
+#ifdef AMM_IL_CAP
+                        uint32_t amm_cap_n = 0;  // DOOR5: reads issued since the last chunk barrier
+#endif
                         for (uint32_t h = 0; h < in1_block_h; ++h) {
 #endif
                             uint32_t in1_tensor_tile_id = in1_tensor_row_start_tile_id;
@@ -993,6 +996,15 @@ void kernel_main() {
                                         in1_single_tile_size_bytes,
                                         {.page_id = in1_tensor_tile_id},
                                         {.offset_bytes = in1_write_offset});
+#endif
+#ifdef AMM_IL_CAP
+                                    // DOOR5 (DESIGN 2.94): at most AMM_IL_CAP of this block's reads in flight: a deep
+                                    // block's whole burst backs the request paths past the routers' shared-buffer
+                                    // threshold (NOC_LOW), where every VC sends only with all its credits back
+                                    if (++amm_cap_n == AMM_IL_CAP) {
+                                        noc.async_read_barrier();
+                                        amm_cap_n = 0;
+                                    }
 #endif
                                 }
                                 in1_write_offset += in1_aligned_tile_size_bytes;
