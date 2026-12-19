@@ -458,6 +458,10 @@ __attribute__((noinline)) void rescale(
 #ifndef QSA_FOLD_BATCH
 #define QSA_FOLD_BATCH 1
 #endif
+// QSA_FOLD_BLK: the fold's 4-tile batches as 1x4 block matmuls (needs QSA_FOLD_BATCH)
+#ifndef QSA_FOLD_BLK
+#define QSA_FOLD_BLK 0
+#endif
 __attribute__((noinline)) void fold(
     uint32_t cb_xo,
     uint32_t cb_g,
@@ -492,12 +496,22 @@ __attribute__((noinline)) void fold(
         cb_reserve_back(cb_t, 4);
         tile_regs_acquire();
         cfg_mm(cb_qc, cb_xo, cb_t);
+#if QSA_FOLD_BLK
+        // one 1x4 block matmul per tile-set: F (srcB) unpacked once for the 4 output tiles; per output tile the same
+        // F @ xo products accumulated over t in the same order as the per-tile loop
+        static_assert(QSA_FOLD_FID == 4, "QSA_FOLD_BLK uses the kernel fidelity (HiFi4)");
+        matmul_block_init(cb_qc, cb_xo, 0, 4, 1, 1);
+        for (uint32_t t = 0; t < nt; t++) {
+            matmul_block(cb_qc, cb_xo, QC_F, t * 9 + d0, 0, 0, 4, 1, 1);
+        }
+#else
         mm_init_fid<QSA_FOLD_FID>(cb_qc, cb_xo);
         for (uint32_t dd = 0; dd < 4; dd++) {
             for (uint32_t t = 0; t < nt; t++) {
                 mm_tile_fid<QSA_FOLD_FID>(cb_qc, cb_xo, QC_F, t * 9 + d0 + dd, dd);
             }
         }
+#endif
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t dd = 0; dd < 4; dd++) {
