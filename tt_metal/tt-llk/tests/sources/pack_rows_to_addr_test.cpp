@@ -89,7 +89,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             if constexpr (!unpack_to_dest)
             {
-                _perf_unpack_stream_set_valid<true /*src A*/, is_fp32_dest_acc_en /*src B*/, PERF_RUN_TYPE>(src_handshake_iters);
+                _perf_unpack_stream_set_valid<true /*src A*/, true /*src B*/, PERF_RUN_TYPE>(src_handshake_iters);
             }
         }
         else

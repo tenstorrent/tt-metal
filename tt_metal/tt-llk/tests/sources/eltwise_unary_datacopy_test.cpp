@@ -71,13 +71,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            // MATH_ISOLATE must fake the dvalids unpack would post. Blackhole tilize
-            // always posts SrcB (UNP_ZEROSRC) per tile regardless of dest acc;
-            // non-tilize unpack_A posts SrcB only for FP32 dest acc. Leaving unpack
-            // idle here deadlocks math.
+            // MATH_ISOLATE must fake the dvalids unpack would post. unpack_A and tilize
+            // post a zeroed SrcB with every SrcA handshake regardless of dest acc, and
+            // the A2D datacopy waits for SrcB valid before SETRWC CLR_AB on every path.
+            // Leaving unpack idle here deadlocks math.
             if constexpr (!unpack_to_dest)
             {
-                _perf_unpack_stream_set_valid</* src A */ true, /* src B */ tilize_en || is_fp32_dest_acc_en, PERF_RUN_TYPE>(src_handshake_iters);
+                _perf_unpack_stream_set_valid</* src A */ true, /* src B */ true, PERF_RUN_TYPE>(src_handshake_iters);
             }
         }
         else

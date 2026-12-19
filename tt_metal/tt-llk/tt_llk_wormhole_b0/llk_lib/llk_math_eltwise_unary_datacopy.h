@@ -270,6 +270,9 @@ inline void _llk_math_eltwise_unary_datacopy_(
                 ckernel_template::run();
                 TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, 0);
                 ckernel_template::run();
+                // MOVB2D waits only on SrcB, so wait for the unpacker's dummy SrcA SET_DVALID before CLR_AB
+                // releases that bank too (already valid on the ELWADD path, which waits on both sources).
+                TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCA_VLD);
                 TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, 0);
             }
             else
@@ -409,6 +412,10 @@ inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format)
  * @param total_rows: Total rows to move across the inner loop.
  * @param tensor_shape: Tile geometry; only the total face count is used today.
  * @param dst_format: Destination data format (DataFormat enum underlying value); selects UInt16 special-casing.
+ * @note Producer contract: before each SETRWC CLR_AB the MOVA2D (A2D) MOP waits for SrcB valid and the MOVB2D SCALAR/COL
+ *       broadcast waits for SrcA valid, so the unpacker must post the other source's dvalid (the zeroed dummy that
+ *       @ref _llk_unpack_A_ and the tilize unpack issue) with every handshake, in every dest mode: one SrcB per face for
+ *       A2D, one SrcA per tile for SCALAR/COL. Without it math hangs.
  */
 template <
     DataCopyType type,
@@ -429,6 +436,10 @@ inline void eltwise_unary_configure_mop(
     {
         std::uint32_t innerloop = (rows_per_inst == p_mova2d::MOV_1_ROW) ? total_rows : (total_rows >> 3);
         std::uint32_t outerloop = num_faces;
+        // MOVA2D waits only on SrcA, but SETRWC CLR_AB also hands the SrcB bank back to the unpackers
+        // without waiting for it. Wait for the unpacker's dummy SrcB SET_DVALID first, so math never
+        // flips a SrcB bank it was not given; MATH drains the pipe so the wait sees the current bank.
+        constexpr std::uint32_t wait_srcb_dvalid = TT_OP_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCB_VLD);
 
         if (((is_fp32_dest_acc_en || is_int_fpu_en) && !(dst_format == to_underlying(DataFormat::UInt16))) || (dst_format == to_underlying(DataFormat::UInt8)))
         {
@@ -442,13 +453,13 @@ inline void eltwise_unary_configure_mop(
             // Typecasting uint16 to 32bit data, need data to be written to lower 16 bits without modification
             // to be consumed by SFPU easily.
             ckernel_template tmp(outerloop, innerloop, TT_OP_MOVA2D(p_mov::DEST_32B_LOW, 0, ADDR_MOD_2, p_mova2d::MOV_8_ROWS, 0));
-            tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB));
+            tmp.set_end_ops(wait_srcb_dvalid, TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB));
             tmp.program();
         }
         else
         {
             ckernel_template tmp(outerloop, innerloop, TT_OP_MOVA2D(p_mov::DEST_NORM, 0, ADDR_MOD_2, p_mova2d::MOV_8_ROWS, 0));
-            tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB));
+            tmp.set_end_ops(wait_srcb_dvalid, TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB));
             tmp.program();
         }
     }
@@ -495,8 +506,10 @@ inline void eltwise_unary_configure_mop(
         {
             if (use_movb2d)
             {
+                // MOVB2D waits only on SrcB, but CLR_AB also releases the SrcA bank the unpacker fills with a
+                // dummy SET_DVALID: wait for it first so math never flips a SrcA bank it was not given.
                 ckernel_template tmp(outerloop, innerloop, TT_OP_MOVB2D(0, 0, addr_mod, broadcast_type, 0));
-                tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, 0));
+                tmp.set_end_ops(TT_OP_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCA_VLD), TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, 0));
                 tmp.program();
             }
             else
@@ -562,6 +575,8 @@ inline void eltwise_unary_configure_mop(
  * @note COL broadcast supports only a full 32x32 tile (16-row faces, 2x2 face grid).
  * @note B2D ROW broadcast does not support a 32x16 tile (2x1 face grid).
  * @note On the unpack thread, pair with @ref _llk_unpack_A_init_ which feeds the tile.
+ * @note The MOVA2D (A2D) path waits for a SrcB dvalid each face, and the MOVB2D SCALAR/COL broadcast for a SrcA dvalid
+ *       each tile, before releasing both banks; the unpacker must post them (as @ref _llk_unpack_A_ does) or math hangs.
  * @note @ref _llk_math_eltwise_unary_datacopy_ runs the configured op with matching template args.
  */
 template <

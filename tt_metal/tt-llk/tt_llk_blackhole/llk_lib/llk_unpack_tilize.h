@@ -30,7 +30,8 @@ using namespace ckernel::unpacker;
 inline void _llk_unpack_tilize_mop_config_(const bool unpack_to_dest = false)
 {
     // SrcB SET_DVALID + UNP_ZEROSRC: math's ELWADD branch (FP32 dest-accumulate) reads SrcB,
-    // so it must be both dvalid and zeroed. MOVA2D branch ignores it (harmless handshake).
+    // so it must be both dvalid and zeroed. The MOVA2D branch also waits for this SrcB dvalid
+    // before SETRWC CLR_AB releases both banks, so it is required there too: dropping it hangs math.
     static constexpr std::uint32_t unpack_srca =
         TT_OP_UNPACR(p_srcs::SrcA, 0b1 /*Z inc*/, 0, 0, 0, 1 /* Set OvrdThreadId*/, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     static constexpr std::uint32_t unpack_srca_to_dest =
@@ -291,8 +292,8 @@ inline void _llk_unpack_tilize_(
         }
 
         // SrcB DVALID + UNP_ZEROSRC. Required so math's ELWADD branch (dest_acc=Yes,
-        // is_int_fpu_en, or dst==UInt8) sees a zero SrcB; for the MOVA2D branch it's
-        // a no-op handshake but kept uniform across formats.
+        // is_int_fpu_en, or dst==UInt8) sees a zero SrcB. The MOVA2D branch waits for
+        // this SrcB dvalid before SETRWC CLR_AB, so it is required for every format.
         TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
 
         // T6::SEMGET for context release

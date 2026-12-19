@@ -80,7 +80,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 _perf_unpack_stream_set_valid<
                     /* src A */ true,
-                    /* src B */ is_fp32_dest_acc_en,
+                    /* src B */ true,
                     PERF_RUN_TYPE>(/* iterations*/ num_faces * TILE_CNT * LOOP_FACTOR);
             }
         }
