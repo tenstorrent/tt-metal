@@ -699,3 +699,8 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 - 02:10Z **eval root 9374bd2b5c1** (adds the adapter's L1-margin refusal and default-off experiment code after
   79b08a1cbf3): whole model HOST=300 bit-identical to the verified GDN-flags-on state at B=1 and B=32 (job38).
   **B=1 32K 11.42 ms, DRAM util 0.361**; B=1 4K 11.08 ms (0.370); B=32 4K 44.40 ms (0.553, ROUTES=text).
+- 02:30Z GDN norm-init batching (GDN_NORM_BATCH, 4 tiles per DST handshake): bit-identical, ±0.4 µs (job39) → off;
+  the predicted −6 µs bound was wrong, since out-norm time is SFPU/unpack work, not init overhead. The B=1 GDN
+  projection runs at the HiFi4 floor (~65 ticks per tile matmul, fp32 dest); the remaining levers are lower
+  fidelity (an accuracy trade, to be measured with acc_decode before keeping) or spreading the projection over
+  more cores (structural, est. 3–4 h). Not done.
