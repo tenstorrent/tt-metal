@@ -157,3 +157,16 @@ Across the 512 suffix rows, residual relative L2 rose from 2.25e-7 at layer 5 to
 The 1048576-token stream, started at 01:33 UTC, finished at 22:46 UTC in 76357.09 s (21.21 h). All 40 mixer blocks finished with finite outputs, with 51674.35 s spent on the eight sparse-attention blocks including their FFNs. The last atomic restart point is the residual after layer 64. The final file at `_local/long_1048064/logits.pt` contains 512 × 262144 finite FP32 scores at absolute positions 1048064 through 1048575. Suffix tokens and score mask match the 32K test exactly. Scoring against itself yielded zero KL and identical top-1 predictions over 482 positions in four buckets of 128, 98, 128 and 128. Of the 481 scored positions with a known next token, the reference predicted 330 correctly (68.61%), mean NLL 1.49997.
 
 For the same-prefix control, save a clone of `saved["residual"][:16384]` while `saved["index"] == 48`. In a new process with eight CPU threads, load those first 16384 token IDs, initialize their embedding on three residual streams and evaluate `block` with a fresh `Carry(16384)` at every mixer through layer 48. Running at idle priority took 388.70 s against an estimate of 450 s. All 150994944 FP32 elements matched the million-token run bit for bit. This isolates the prior layer-48 first-chunk discrepancy to thread-dependent CPU arithmetic. For repeatability use eight threads and the original 16384-token streaming size.
+
+### 245760 positions, bounded host memory
+
+The conversation comparison uses the same masked suffix after 245248 tokens. The worker in panels.py is a separate traversal of fp32.block. A 16384-row panel is advanced through a group ending on a sparse mixer, then stored as FP32 in a temporary shared file. The next panel uses each layer's own causal state. The final group may end with GDP. Positional reads from the installed safetensors library avoid large private mappings. The worker limits data allocations to 24 GiB, waits for that budget plus 48 GiB of headroom to start, and checks the latter before each block. Use a fresh output directory with space for the 8.44 GiB file and final teacher logits.
+
+From the reference directory, verify the short run and launch the longer one with the following commands.
+
+```bash
+chrt -i 0 ionice -c3 nice -n 19 python -B panels.py _local/panel_check --threads 8 --prefix-length 0 --verify _local/short
+chrt -i 0 ionice -c3 nice -n 19 python -B panels.py _local/long_245248 --threads 5 --prefix-length 245248
+```
+
+Short verification requires equal inputs and masks, identical output tensors at every block, exact panel round trips and identical positions and logits. The first run took 34.55 s inside the worker.

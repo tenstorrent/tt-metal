@@ -30,12 +30,15 @@ def snapshot_path():
 
 
 class Checkpoint:
-    """Keep the four files mapped, but convert only one projection at a time."""
+    """Convert one projection at a time. Use positional reads for capped memory."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, pread=False):
         self.config = json.loads((path / "params.json").read_text())
         self.index = json.loads((path / "consolidated.safetensors.index.json").read_text())["weight_map"]
-        self.files = {name: safe_open(path / name, framework="pt", device="cpu") for name in set(self.index.values())}
+        options = {"backend": "pread"} if pread else {}
+        self.files = {
+            name: safe_open(path / name, framework="pt", device="cpu", **options) for name in set(self.index.values())
+        }
         cfg = self.config
         assert cfg["dim"] == 3072 and cfg["dsa"]["topk"] == 2048
         assert cfg["gdp"]["num_householder"] == 3 and cfg["moe"]["shortcut_moe_pos1"]
