@@ -7,6 +7,7 @@ limit), else sel24 becomes the default at its cost.
 The decode program's flags are fixed when it is built, so each mode is one process (same inputs, same order):
   MODE=off : writes the decode logits (fp32 [rows, V]) to OUT
   MODE=on  : (NEMO_MQA_EXP has sel24) recomputes them and compares with OUT, prints KL / top-1 and the DECISION
+  MODE=ctl : the off configuration again, compared with OUT the same way (run-to-run floor; DECISION not applied)
 Phase A (bucket 1): slot 0, a LONG-token prompt of natural text (tt-metal tech_reports, as test_sel32_model), then STEPS
 teacher-forced decode steps. Phase B (bucket 16): slot 0 continues (one long user), slots 1..15 short prompts
 (2800..7000 tokens, past the 2048 dense limit) from other offsets of the text, STEPS teacher-forced steps for all 16.
@@ -37,6 +38,7 @@ def main():
     out = os.environ["OUT"]
     exp = set(filter(None, os.environ.get("NEMO_MQA_EXP", "").split(",")))
     assert os.environ.get("NEMOCHONK_MQA_FP8IDX", "0") != "0"
+    # ctl: the off configuration again, compared with OUT (run-to-run determinism: the floor for the on / off KL)
     assert ("sel24" in exp) == (mode == "on"), (mode, exp)
     need = max(LONG + 2 * STEPS + 2, 2000 * B + max(SHORT) + STEPS + 2)
     ids = text_ids(need)
@@ -120,6 +122,19 @@ def main():
     summ([r for r in res if r[0] == "B" and r[1] == 0], "B=16 long user")
     summ([r for r in res if r[0] == "B" and r[1] > 0], "B=16 short users (2800..7000)")
     klm, t1 = summ(res, "all")
+    # per decode step of phase B: the short users' mean KL (does it start at the first step or grow?)
+    byk = {}
+    for i, (ph, s, p, _) in enumerate(rows):
+        if ph == "B" and s > 0:
+            byk.setdefault(p - SHORT[s - 1], []).append(res[i][2])
+    print("KL B=16 short users by step: " + " ".join(f"{k}:{sum(byk[k]) / len(byk[k]):.2e}" for k in
+                                                       (0, 1, 2, 3, 5, 10, 20, 50, 100, 150, 199) if k in byk), flush=True)
+    worst = sorted(range(len(res)), key=lambda i: -res[i][2])[:8]
+    print("KL worst rows (phase slot pos kl): " + "; ".join(f"{rows[i][0]} {rows[i][1]} {rows[i][2]} {res[i][2]:.2e}"
+                                                            for i in worst), flush=True)
+    if mode == "ctl":
+        print(f"CONTROL: off vs off KL mean {klm:.3e} top1 agree {100 * t1:.2f} %", flush=True)
+        sys.exit(0)
     keep = klm < 1e-4 and t1 > 0.995
     print(f"DECISION: KL mean {klm:.3e} top1 agree {100 * t1:.2f} % -> "
           f"{'sel24 stays opt-in (16-bit select a recorded limit)' if keep else 'sel24 default (accuracy fix)'}",
