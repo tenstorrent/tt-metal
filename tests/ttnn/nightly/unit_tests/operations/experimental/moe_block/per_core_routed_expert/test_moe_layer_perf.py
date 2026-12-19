@@ -271,7 +271,7 @@ def test_moe_back_perf(mesh_device, device_params, rows):
     x3 = ttnn.reshape(x, [HEADS_PER_DEVICE, layer.rows, D])
     x_a, x_b = ops.moe_pack_rows_split(x, SPLIT)
     routing, x_a_all = ops.moe_router_all_gather(
-        x3, layer.gate, layer.bias, TOP_K, x_a, route_scale=ROUTE_SCALE, **layer.ag_args(x_a), num_workers_per_link=2
+        x3, layer.gate, layer.bias, TOP_K, x_a, route_scale=ROUTE_SCALE, **{**layer.ag_args(x_a), "num_workers_per_link": 2}
     )
     routing_all = layer.gather(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, layer.rows, 3 * TOP_K]))
     *index, x_b_all = ops.moe_routing_index_all_gather(
