@@ -939,3 +939,23 @@ submissions. Verify exact IDs, cache counts and host sampling with
 `check_turns` itself. The timing tool makes no correctness decision.
 
 Estimated 0.55 agent hours. Actual 0.32 through planning and CPU tests.
+
+### Repeat a seeded HTTP comparison
+
+For a scheduling change run the baseline and candidate with the additional
+argument `--verify-ids` on `serving.release http`. Use two completed job
+directories with the same prompt source and workload. Run the comparison
+at the repository root.
+
+```bash
+python -B -m models.autoports.nemochonk.serving.compare_sweeps "$control" "$candidate"
+```
+
+The comparison checks the seed set, each streamed reply's usage, token IDs,
+text, first and last events and the decode accounting against the adapter.
+It reports the median of the longest event gaps per response, the worst
+gap and, when available, intervals from device readback. A gap is the time
+between successive increases of the completion count as seen by the
+client. It can include the prefill of another request. Use a separate
+HTTP run without the ID flag for latency. The first event in the comparison
+includes the prompt's own token IDs.

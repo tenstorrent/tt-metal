@@ -199,6 +199,19 @@ class Release(unittest.TestCase):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 launch.options(base + ["--kv-phase"])
 
+    def test_verify_ids(self):
+        for profile in ("standard", "million"):
+            base = ["http", "--profile", profile]
+            name, cmd = release.command(release.options(base))
+            self.assertNotIn("--verify-ids", cmd)
+            check, argv = release.command(release.options(base + ["--verify-ids"]))
+            self.assertEqual(name, check)
+            self.assertEqual(argv.count("--verify-ids"), 1)
+            argv.remove("--verify-ids")
+            self.assertEqual(argv, cmd)
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            release.options(["--verify-ids"])
+
     def test_tp_packets(self):
         control = MILLION.server()
         if "--tp-packets" in control:

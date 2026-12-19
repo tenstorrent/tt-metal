@@ -43,6 +43,11 @@ def options(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=ACTIONS, nargs="?", default="serve")
     p.add_argument("--profile", choices=PROFILES, help="Default standard, conversation for sessions, million for carry")
+    p.add_argument(
+        "--verify-ids",
+        action="store_true",
+        help="Return token IDs on HTTP sweeps for an independent correctness comparison",
+    )
     p.add_argument("--port", type=int)
     p.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Model data directory in the checkout")
     p.add_argument("--cache", type=Path, help="Override the packed weight cache location")
@@ -58,6 +63,8 @@ def options(argv=None):
         p.error(f"{a.action} requires one of {', '.join(allowed)}")
     if a.concurrent and (a.action != "accuracy" or a.profile != "standard"):
         p.error("--concurrent needs standard accuracy and a previous solo job")
+    if a.verify_ids and a.action != "http":
+        p.error("--verify-ids is for HTTP correctness sweeps only")
     if a.port is not None and a.action != "serve":
         p.error("--port applies to serve")
     if a.action == "turns" and not a.load_log:
@@ -85,6 +92,7 @@ def command(a):
             a.profile,
             "--release-pool",
             "--record-routes",
+            *(["--verify-ids"] if a.verify_ids else []),
             *profile.model(),
             *cache,
         ]

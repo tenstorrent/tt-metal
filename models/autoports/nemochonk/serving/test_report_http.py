@@ -156,3 +156,46 @@ class TestServedRoutes(unittest.TestCase):
                 verify(job, dict(row, host_steps=0))
             with self.assertRaisesRegex(ValueError, "mean_ttft_s"):
                 verify(job, dict(row, mean_ttft_s=0.125))
+
+
+class TestSweepPairs(unittest.TestCase):
+    def test_ingress_and_reply_identity(self):
+        from .compare_sweeps import compare, responses
+
+        row = dict(
+            seed=1731,
+            start_s=1,
+            first_s=2,
+            last_s=3,
+            end_s=4,
+            usage=dict(completion_tokens=2, prompt_tokens=128),
+            tokens=[3, 4],
+            text="two",
+            events=[[1, 2], [2, 3]],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def read(value):
+                (root / "b1-p128-o2-r0.json").write_text(json.dumps([value]))
+                return responses(root, dict(users=1, length=128, outputs=2, repeats=1))
+
+            original = read(row)
+            compare(original, read(dict(row, end_s=4.1)))
+            for update in (
+                dict(seed=1700),
+                dict(events=[[1, 2], [1, 3]]),
+                dict(events=[[1, 2], [2, 3], [2, 3]]),
+                dict(tokens=[3]),
+                dict(tokens=[3, -1]),
+                dict(tokens=[3, 262144]),
+                dict(events=[[1, 2], [2, 2.5]]),
+                dict(start_s=2.5),
+            ):
+                with self.assertRaises(ValueError):
+                    read(dict(row, **update))
+            for update in (dict(tokens=[3, 6]), dict(text="too"), dict(usage={})):
+                with self.assertRaises(ValueError):
+                    compare(original, read(dict(row, **update)))
+            with self.assertRaises(ValueError):
+                compare(original, {})
