@@ -2556,6 +2556,10 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (const char* ablate = std::getenv("TT_SDPA_FX_ABLATE"); ablate != nullptr && *ablate != '\0') {
         defines["SDPA_FX_ABLATE"] = std::to_string(std::strtoul(ablate, nullptr, 0));
     }
+    // DEV ONLY: TT_SDPA_FX_IL=1 interleaves the fixed-max P@V row groups into the Q@K^T phase.
+    if (const char* il = std::getenv("TT_SDPA_FX_IL"); il != nullptr && std::string(il) == "1") {
+        defines["SDPA_FIXED_MAX_IL"] = "1";
+    }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {
         defines["SDPA_COMPUTE_LOFI"] = "1";
