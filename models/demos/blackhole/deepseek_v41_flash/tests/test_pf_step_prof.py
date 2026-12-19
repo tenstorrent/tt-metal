@@ -189,7 +189,9 @@ class Driver:
 
     def piece(self, tag, slot, ids, rid, lo, hi, total, prof=False, sync=True):
         md, m = self.md, self.m
-        toks = torch.tensor(ids[:hi], dtype=torch.int32).reshape(1, -1)
+        toks = torch.tensor(ids, dtype=torch.int32).reshape(
+            1, -1
+        )  # (the plugin passes the whole prompt; prompt_lens = the piece end)
         if sync:
             self._sync()
         if prof:
