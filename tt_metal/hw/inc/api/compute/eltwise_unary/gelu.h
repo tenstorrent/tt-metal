@@ -90,7 +90,8 @@ ALWI void gelu_tanh_tile(uint32_t idst) {
 }
 
 /**
- * Please refer to documentation for any_init.
+ * Please refer to documentation for any_init. On Blackhole with fast_and_approx = true the init programs
+ * vConstFloatPrgm0..2: no op that rewrites them may run between this init and gelu_derivative_tile.
  */
 template <bool fast_and_approx = false>
 ALWI void gelu_derivative_tile_init() {
