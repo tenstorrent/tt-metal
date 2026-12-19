@@ -1485,20 +1485,11 @@ class BatchedKVWrite:
         n = min(n, self.max_cores)
         self.core_list = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)][:n]
         self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.core_list])
-        # (par_split, DFLASH_LOOK2: the even users' rows, then the odd users' in a second program: a row's two slots
-        # are adjacent users whose blocks may share a cache tile, which two cores must not patch at once)
-        self.par_split, self._par = False, None
-
-    def _n_users(self):
-        return self.users if self._par is None else (self.users - self._par + 1) // 2
-
-    def _par_defines(self):
-        return [] if self._par is None else [("KV_PAR", str(self._par))]
 
     def _units(self, hpc):
         """Per core of core_list: (u0, u1, h_lo, h_hi): users [u0, u1) of kv heads [h_lo, h_hi)."""
         per = self.kv_heads // hpc
-        nu = self._n_users()
+        nu = self.users
         n_units = nu * per
         if n_units <= len(self.core_list):
             return [(i // per, i // per + 1, (i % per) * hpc, (i % per) * hpc + hpc) for i in range(n_units)]
@@ -1509,14 +1500,6 @@ class BatchedKVWrite:
     def __call__(self, ks, vs, caches, pos_ui, page_table, src_head_stride=0):
         """ks / vs: per layer [1, kv_heads, rows, hd]; caches: per layer (k_cache, v_cache). src_head_stride: ks / vs
         are one tensor each for all layers, layer l's heads from head l src_head_stride."""
-        if self.par_split and self._par is None:
-            for par in (0, 1):
-                self._par = par
-                try:
-                    self(ks, vs, caches, pos_ui, page_table, src_head_stride)
-                finally:
-                    self._par = None
-            return
         from ..fused_decode.boundary import KERNEL_DIR
 
         n = len(caches)
@@ -1535,7 +1518,7 @@ class BatchedKVWrite:
             arg0 = u0 | (u1 << 10) | (h0 << 20) | (h1 << 26)
             rt[c.x][c.y] = [arg0, ks[0].buffer_address(), vs[0].buffer_address(), k0.buffer_address(),
                             v0.buffer_address(), pos_ui.buffer_address(), page_table.buffer_address()] + more  # fmt: skip
-        defines = ([("KV_LAYERS", str(n))] if n > 1 else []) + self._par_defines()
+        defines = [("KV_LAYERS", str(n))] if n > 1 else []
         if src_head_stride:
             defines.append(("KV_SRC_HSTRIDE", str(src_head_stride)))
         bf8 = k0.dtype == ttnn.bfloat8_b  # the target's cache: rows packed to BFP8_b in the kernel
@@ -1572,14 +1555,6 @@ class BatchedKVWrite:
         """The pack path from nlp_create_qkv_heads(num_heads = q + kv heads, num_kv_heads = 1)'s split: K = heads
         k_head0 .. of qk (Q and K rotated by one RoPE op), V heads 0 / 1 = the one-head tensors v0 / v1."""
         assert self.kv_heads == 2 and self.hpc == 1
-        if self.par_split and self._par is None:
-            for par in (0, 1):
-                self._par = par
-                try:
-                    self._call_pack(qk, v0, cache[0], cache[1], pos_ui, page_table, joint=(v1, k_head0))
-                finally:
-                    self._par = None
-            return
         self._call_pack(qk, v0, cache[0], cache[1], pos_ui, page_table, joint=(v1, k_head0))
 
     def _call_pack(self, k, v, k_cache, v_cache, pos_ui, page_table, joint=None):
@@ -1593,7 +1568,7 @@ class BatchedKVWrite:
         for t in (k_cache, v_cache, pos_ui, page_table, k):
             ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         rt, rtc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        P = self._n_users() * self.kv_heads  # (user, kv head) pairs p = u kv_heads + h, consecutive ranges per core
+        P = self.users * self.kv_heads  # (user, kv head) pairs p = u kv_heads + h, consecutive ranges per core
         nc = min(P, len(self.core_list))
         cores = self.core_list[:nc]
         for i, c in enumerate(cores):
@@ -1612,8 +1587,7 @@ class BatchedKVWrite:
                     processor=(ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1)[sel],
                     noc=(ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)[sel],
                 ),
-                defines=[("KV_SEL", str(sel))] + ([("KV_QK_JOINT", str(joint[1]))] if joint is not None else [])
-                + self._par_defines(),
+                defines=[("KV_SEL", str(sel))] + ([("KV_QK_JOINT", str(joint[1]))] if joint is not None else []),
             )
             for sel in (0, 1)
         ]  # fmt: skip

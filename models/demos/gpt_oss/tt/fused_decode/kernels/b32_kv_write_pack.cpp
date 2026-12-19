@@ -30,11 +30,7 @@ void kernel_main() {
     constexpr uint32_t cb_scr = get_compile_time_arg_val(0);
     cb_reserve_back(cb_scr, 1);
     for (uint32_t pr = pair0; pr < pair1; ++pr) {
-#ifdef KV_PAR  // (the program's k-th user is lane user 2 k + KV_PAR: the even and odd users in two programs)
-        const uint32_t user = 2 * (pr / get_compile_time_arg_val(2)) + KV_PAR, h = pr % get_compile_time_arg_val(2);
-#else
         const uint32_t user = pr / get_compile_time_arg_val(2), h = pr % get_compile_time_arg_val(2);
-#endif
 #ifdef KV_QK_JOINT
     // the sources as split by nlp_create_qkv_heads(num_heads = q heads + kv heads, num_kv_heads = 1) (one RoPE op
     // for Q and K): K = heads KV_QK_JOINT + h of the "q" tensor (arg 1), V head 0 = the "k" tensor (arg 2), V head 1 =

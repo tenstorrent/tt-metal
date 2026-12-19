@@ -302,21 +302,7 @@ def _install_fastadd():
 
 LANE_LOOK = os.environ.get("DFLASH_LANE_LOOK", "1") == "1"
 LANE4_LOOK = os.environ.get("DFLASH_LANE4_LOOK", "0") == "1"  # lookup drafts in the 4-row-block lanes too
-# (DFLASH_LOOK2) a row with a lookup draft takes two consecutive 4-row slots of a 4-row-block lane: slot 2 starts at
-# position + 4 with the 4th lookup token as its last token, the same tables (its K / V rows land after slot 1's in the
-# same layer's write, so its block attention sees them), so the round verifies all 7 lookup tokens (8 rows) while the
-# drafter rows pay for 4 rows only
-LOOK2 = os.environ.get("DFLASH_LOOK2", "0") == "1"
-# (DFLASH_LOOKUP_K=15) longer lookup drafts: vLLM's draft length becomes 15 (--speculative-config num_speculative_tokens
-# 15); a row with a lookup draft in an 8-row-block lane takes two adjacent slots when the lane has a free one (slot 2
-# starts at position + 8 with the 8th lookup token as its last token, as DFLASH_LOOK2 does for 4-row lanes), so the
-# round verifies 15 lookup tokens (16 rows). Drafter rounds and batch-1 rounds still offer 7 drafts. 0: off
-LOOKUP_KX = int(os.environ.get("DFLASH_LOOKUP_K", "0") or 0)
-# (with DFLASH_LOOKUP_K) take the next larger 8-row lane when at least this many lookup rows would then get two slots
-# (0: never; only free slots of the smallest lane are used)
-LOOKUP_UP = int(os.environ.get("DFLASH_LOOKUP_UP", "0") or 0)
-assert LOOKUP_KX in (0, 2 * K + 1), f"DFLASH_LOOKUP_K: 0 or {2 * K + 1} (two {K + 1}-row slots)"
-KQ = LOOKUP_KX or K  # vLLM's draft length (the verify call's width - 1)
+KQ = K  # vLLM's draft length (the verify call's width - 1)
 # (img_b1k) DFLASH_B1_V4=1: batch-1 drafter rounds verify 4 rows ([last, d1 .. d3], the drafter still drafts 8) when
 # the row's drafter acceptance EMA (_dema, tokens per round) < DFLASH_B1_V4_T (default 2.5; 99: every drafter round);
 # lookup rounds keep 8 rows. A 4-row round that accepts all 3 drafts updates _dema with DFLASH_B1_V4_FULL (default 5).
@@ -845,20 +831,12 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             if L in LANES and (L * 4) % 32 == 0:
                 self._lanes[L] = BatchedDFlashRunner(self, model, self._pt[:L].clone(), kv, users=L,
                                                      window=DRAFT_WINDOW, block=4, share=r)  # fmt: skip
-                if LOOK2:  # (a row's two slots are adjacent lane users: their cache writes in two programs)
-                    ln_ = self._lanes[L]
-                    for kw_ in (ln_.verify.kv_write, ln_.draft.kv_write, ln_.draft.kv_write_ctx):
-                        kw_.par_split = True
                 logger.info(f"gpt-oss batched DFlash: {L}-user lane with 4-row blocks; lowest resident L1 {low()}")
         for L in sorted(set(LANES)):
             if 0 < L < USERS and L not in LANE4:
                 assert (L * r.block) % 32 == 0, f"DFLASH_LANES: {L} users x {r.block} rows is not whole 32-row tiles"
                 self._lanes[L] = BatchedDFlashRunner(self, model, self._pt[:L].clone(), kv, users=L,
                                                      window=DRAFT_WINDOW, block=r.block, share=r)  # fmt: skip
-                if LOOKUP_KX:  # (DFLASH_LOOKUP_K: a row's two 8-row slots are adjacent lane users, as for LOOK2)
-                    ln_ = self._lanes[L]
-                    for kw_ in (ln_.verify.kv_write, ln_.draft.kv_write, ln_.draft.kv_write_ctx):
-                        kw_.par_split = True
                 logger.info(f"gpt-oss batched DFlash: lowest resident L1 after the {L}-user lane: {low()}")
         if DEV_LOOK:
             self._dev_look_setup(model, args)
@@ -1230,8 +1208,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         round runs: the eager rounds and the traces include the lookup programs)."""
         from .batched import SAMPLE as _samp_
 
-        why = [n for n, c in (("DFLASH_LOOKUP", LOOKUP), ("DFLASH_LANE_LOOK", LANE_LOOK), ("no DFLASH_LOOKUP_K", not LOOKUP_KX),
-                              ("no DFLASH_LOOK2", not LOOK2),
+        why = [n for n, c in (("DFLASH_LOOKUP", LOOKUP), ("DFLASH_LANE_LOOK", LANE_LOOK),
                               ("DFLASH_LOOKUP_N 4", LOOKUP_N == 4)) if not c]  # fmt: skip
         lanes = {L: ln for L, ln in self._lanes.items()
                  if (ln.block == K + 1 and getattr(ln.lane, "tail_ok", False))
@@ -1498,89 +1475,23 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             else:
                 subs = [self._launch_b1(u, *rows[u]) for u in sorted(rows)]
             return dict(rows=dict(rows), subs=subs, event=subs[-1][2], users=1, b1=True, t0=time.perf_counter())
-        lk_all, col2, l2 = None, {}, {}
         dl_lo = dl_seq = None
         isk_order = None
         if COMPACT:  # lane row j runs slot order[j]: the smallest lane holding as many rows as are live
             # (DFLASH_BA_SORT: longest context first, so each block-attention program's users have similar
             # histories: a program takes as long as its longest user)
             order = sorted(rows, key=lambda u: (-rows[u][1], u)) if BA_SORT else sorted(rows)
-            if LOOKUP_KX and LOOKUP and LANE_LOOK and not LOOK2:
-                lk_all = {}
-                for u in order:
-                    if self._hist[u] is None:
-                        continue
-                    c = self._lookup(u, int(rows[u][0]), int(rows[u][1]))
-                    self._shadow = None
-                    if c is not None:
-                        lk_all[u] = (c, self._lsrc)
-                n1 = len(order)
-                # (rows whose 16 block positions all have KV blocks; the best lookup record first)
-                dbl = [
-                    u
-                    for u in order
-                    if u in lk_all
-                    and len(lk_all[u][0]) >= LOOKUP_KX
-                    and self._allocated_drafts(u, int(rows[u][1])) >= LOOKUP_KX
-                ]
-                dbl.sort(key=lambda u: -max(self._lema[u]))
-                l8 = sorted(L for L in self._lanes if self._lanes[L].block == K + 1)
-                U = min(L for L in self._lanes if L >= n1)
-                if self._lanes[U].block == K + 1:
-                    if LOOKUP_UP and len(dbl) > U - n1:
-                        up = [L for L in l8 if L > U]
-                        if up and min(len(dbl), up[0] - n1) >= LOOKUP_UP and min(len(dbl), up[0] - n1) > U - n1:
-                            U = up[0]
-                            self._lstat["lk_up"] = self._lstat.get("lk_up", 0) + 1
-                    dbl = set(dbl[: U - n1])
-                else:
-                    dbl = set()
-                r = self._lanes[U]
-                slots = [(u, k) for u in order for k in ((0, 1) if u in dbl else (0,))]
-                if dbl:
-                    self._lstat["lk_dbl"] = self._lstat.get("lk_dbl", 0) + len(dbl)
-            elif LOOK2 and LOOKUP and LANE_LOOK:
-                lk_all = {}
-                for u in order:
-                    if self._hist[u] is None:
-                        continue
-                    c = self._lookup(u, int(rows[u][0]), int(rows[u][1]))
-                    self._shadow = None
-                    if c is not None:
-                        lk_all[u] = (c, self._lsrc)
-                dbl = [u for u in order if u in lk_all and self._allocated_drafts(u, int(rows[u][1])) >= K]
-                n1 = len(order)
-                l4 = [L for L in self._lanes if self._lanes[L].block == 4 and L >= n1]
-                if l4:  # (the most slots a 4-row lane holds: the rows with the best lookup record keep two)
-                    room = max(l4) - n1
-                    if len(dbl) > room:
-                        keep_ = set(sorted(dbl, key=lambda u: -max(self._lema[u]))[:room])
-                        dbl = [u for u in dbl if u in keep_]
-                cand = [(L * 4, 0, L) for L in l4 if L >= n1 + len(dbl)]
-                cand += [(L * self._lanes[L].block, 1, L) for L in self._lanes if self._lanes[L].block != 4 and L >= n1]
-                U = min(cand)[2]
-                r = self._lanes[U]
-                slots = [(u, 0) for u in order]
-                if r.block == 4:
-                    dbl_ = set(dbl)
-                    slots = [(u, k) for u in order for k in ((0, 1) if u in dbl_ else (0,))]
-            else:
-                U = min(L for L in self._lanes if L >= len(order))
-                r = self._lanes[U]
-                isk_order = self._inskip_order(rows, U) if INSKIP and LANE_EARLY else None
-                if isk_order is not None:
-                    order = isk_order
-                slots = [(u, 0) for u in order]
-            live = [j < len(slots) for j in range(U)]
+            U = min(L for L in self._lanes if L >= len(order))
+            r = self._lanes[U]
+            isk_order = self._inskip_order(rows, U) if INSKIP and LANE_EARLY else None
+            if isk_order is not None:
+                order = isk_order
+            live = [j < len(order) for j in range(U)]
             mask = int(r.draft.mask_token_id)
-            B_ = r.block
-            starts = [rows[slots[j][0]][1] + B_ * slots[j][1] if live[j] else 0 for j in range(U)]
-            lasts = [(rows[slots[j][0]][0] if slots[j][1] == 0 else lk_all[slots[j][0]][0][B_ - 1]) if live[j] else mask
-                     for j in range(U)]  # fmt: skip
-            kcap_ = self._upload_tables(live, r, [u for u, _ in slots] + [0] * (U - len(slots)))
-            col = {u: j for j, (u, k) in enumerate(slots) if k == 0}
-            col2 = {u: j for j, (u, k) in enumerate(slots) if k == 1}
-            l2 = {u: lk_all[u][0][B_ - 1] for u in col2}
+            starts = [rows[order[j]][1] if live[j] else 0 for j in range(U)]
+            lasts = [rows[order[j]][0] if live[j] else mask for j in range(U)]
+            kcap_ = self._upload_tables(live, r, list(order) + [0] * (U - len(order)))
+            col = {u: j for j, u in enumerate(order)}
         else:
             top = max(rows) + 1
             U = min(L for L in self._lanes if L >= top)  # the smallest lane holding every live row
@@ -1591,28 +1502,16 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             lasts = [rows[u][0] if live[u] else mask for u in range(U)]
             kcap_ = self._upload_tables(live, r)
             col = {u: u for u in rows}
-        if COMPACT and lk_all is None and isk_order is not None:
+        if COMPACT and isk_order is not None:
             self._bstats["inskip"] = self._bstats.get("inskip", 0) + 1  # (the device wrote these inputs)
         else:
             r._set_inputs(starts, lasts)
         looks = {}
-        if COMPACT and lk_all is not None:  # (DFLASH_LOOK2: the lookups made above)
-            lk = None
-            if r.block == K + 1 or (LANE4_LOOK and r.block > 1) or col2:
-                for u, (c, src) in lk_all.items():
-                    if lk is None:
-                        lk = torch.full((1, 1, r.rows, 1), -1.0)
-                    for i in range(1, r.block):
-                        lk[0, 0, i * U + col[u], 0] = float(c[i - 1])
-                        if u in col2:
-                            lk[0, 0, i * U + col2[u], 0] = float(c[r.block - 1 + i])
-                    looks[u] = 1 + src
-            r.set_look(lk)
-        elif self._dlh is not None and getattr(r.lane, "dl", None) is not None:
+        if self._dlh is not None and getattr(r.lane, "dl", None) is not None:
             # (DFLASH_DEV_LOOK: the round looks up on the device; the host uploads the lane's row -> history map and
             # what the device histories lack)
             sl_ = (
-                ([u for u, _ in slots] + [None] * (U - len(slots)))
+                (list(order) + [None] * (U - len(order)))
                 if COMPACT
                 else [u if live[u] else None for u in range(U)]
             )
@@ -1649,8 +1548,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             col=col,
             t_enq=time.perf_counter(),
             block=r.block,
-            col2=col2,
-            l2=l2,
             kcap=kcap_,
             pf=self._pf_n,
             lseq=self._lseq,
@@ -1725,8 +1622,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             self._b1tab_refresh(u)
             self._shadow = None
             look = self._lookup(u, anchor, pos) if LOOKUP and r.lookup_trace is not None else None
-            if LOOKUP_KX and look is not None:
-                look = look[:K]
             pl = dict(u=u, anchor=anchor, pos=pos, look=look, lsrc=self._lsrc, shadow=self._shadow, k=k)
             self._shadow = None
             if k > 0:
@@ -2027,8 +1922,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._b1_swa(self._phys[u])
         self._samp_b1(u)
         look = self._lookup_pre(u, int(anchor), int(pos)) if LOOKUP and r.lookup_trace is not None else None
-        if LOOKUP_KX and look is not None:  # (the batch-1 runner's 8-row verify: the first 7 lookup tokens)
-            look = look[:K]
         if look is not None:
             if not B1_DEVIN or self._b1_dev != (u, int(anchor), int(pos)):
                 r.verify.set_positions(int(pos))
@@ -2266,14 +2159,10 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 st_[2] += len(rows)
                 st_[3] += sum(int(rows[u][1]) for u in rows) // max(1, len(rows))
         B_ = pending.get("block", K + 1)
-        col2, l2 = pending.get("col2") or {}, pending.get("l2") or {}
         out = {}
         for u in rows:
             d_ = [dr[i * U + col[u]] for i in range(1, B_)]
             p_ = [post[i * U + col[u]] for i in range(B_)]
-            if u in col2:  # (DFLASH_LOOK2: slot 2 continues slot 1's block: its last token is the 4th lookup token)
-                d_ += [l2[u]] + [dr[i * U + col2[u]] for i in range(1, B_)]
-                p_ += [post[i * U + col2[u]] for i in range(B_)]
             out[u] = RetainedProposal(rows[u][0], rows[u][1], d_, p_)
         dl_looks = None
         if (
@@ -2283,7 +2172,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
 
             dl_looks = self._dlh.collect(self, pending, out, dr, col, U, B_, _lk_ and pending.get("kcap") is not None)
         if INSKIP and LANE_EARLY:
-            self._inskip_note(pending, out, U, col, B_, col2)
+            self._inskip_note(pending, out, U, col, B_)
         if LOOKUP and LANE_LOOK:
             looks = dl_looks if dl_looks is not None else (pending.get("looks") or {})
             for u, p in out.items():
@@ -2293,12 +2182,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     self._dtaken(u, a)
                     self._lstat["llr"] = self._lstat.get("llr", 0) + 1
                     self._lstat["lla"] = self._lstat.get("lla", 0) + a
-                    if u in col2:  # (DFLASH_LOOK2: tokens per two-slot round, 1 .. 8; DFLASH_LOOKUP_K: 1 .. 16)
-                        h2_ = self._lstat.setdefault("l2h", [0] * (KQ + 2))
-                        h2_[min(a, KQ + 1)] += 1
                     e = self._lema[u]
-                    if LOOKUP_KX:  # (the gate compares lookup and drafter rounds of one 8-row block)
-                        a = min(a, K + 1)
                     e[look - 1] += 0.25 * (a - e[look - 1])
                 else:
                     self._lstat["ldr"] = self._lstat.get("ldr", 0) + 1
@@ -2306,7 +2190,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     self._dema[u] += 0.1 * (a - self._dema[u])
         return out
 
-    def _inskip_note(self, pending, out, U, col, B_, col2):
+    def _inskip_note(self, pending, out, U, col, B_):
         """(DFLASH_INSKIP) after a lane round's collect: each row's (token, position) its acceptance wrote on the device
         as the lane's next inputs, if every lane row was live and no row's acceptance hit its KV cap (as _early_finish
         checks); else nothing."""
@@ -2315,7 +2199,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         if (
             kc is None
             or B_ != K + 1
-            or col2
             or len(out) != U
             or pending.get("lseq") is None
             or pending.get("lseq") != getattr(self, "_lseq", None)
@@ -3301,7 +3184,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                         b_["b2"] = [inv[u] for u in b_["b2"]]
                     if ah.get("col"):
                         ah["col"] = {inv[u]: v for u, v in ah["col"].items()}
-                    for k_ in ("col2", "l2", "dl_lo", "dl_looks"):
+                    for k_ in ("dl_lo", "dl_looks"):
                         if ah.get(k_):
                             ah[k_] = {inv[u]: v for u, v in ah[k_].items()}
                     if ah.get("looks"):
@@ -3730,7 +3613,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             or ahead.get("b2")
             or ahead.get("kcap") is None
             or ahead is not self._last_launch
-            or ahead.get("col2")
             or ahead.get("fold")
             or ahead.get("pf") != self._pf_n
         ):
@@ -3785,8 +3667,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             col=dict(col),
             t_enq=time.perf_counter(),
             block=r.block,
-            col2={},
-            l2={},
             kcap=kcap,
             pf=self._pf_n,
             early=True,
