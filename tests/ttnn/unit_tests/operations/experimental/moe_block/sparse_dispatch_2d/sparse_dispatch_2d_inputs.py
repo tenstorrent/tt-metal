@@ -4,13 +4,13 @@
 """Inputs and the expected result of the sparse 2D dispatch, in torch only (no ttnn): shared by the device test.
 
 The leading dimension indexes chips in row-major order. For chip idx = r * C + c with S own rows of width W:
-  xbuf_in  [1, 1, N * S, W] bf16: full random owner rows at idx * S + t, random stale data elsewhere
+  xbuf_in  [1, 1, S, W] bf16: local owner rows
   route    [1, 1, 1, RW * S] uint32 bits (as int32): a route word per own row - the chips holding one of the row's top_k
            experts (uniform routing: top_k distinct experts uniformly at random), the own chip excluded; the order by
            dispatch_prep's rule (the dimension-order tree with fewer links, ties by bit 31 of t * 2654435761) and the
            link by bit 29 of that hash, as the MoE block's head writes them
-  xbuf     the dispatch's result: slot home * S + t holds home's row t on every chip its route word names (and on home),
-           relays may also receive the row. All other slots keep their original contents.
+  packed   the dispatch's result: slot home * S + t holds home's row t on every chip its route word names (and on home),
+           relays may also receive the row. Unused slots are unspecified.
 """
 
 from __future__ import annotations
@@ -92,29 +92,30 @@ def route_words(R, C, S, num_experts, top_k, num_links, wrap_x, wrap_y, span_ent
 
 
 def xbuf_inputs(R, C, S, W, gen):
-    """Build the mesh tensor in place so sharding it needs no second full-size copy."""
-    N = R * C
-    result = torch.empty(N, 1, 1, N * S, W, dtype=torch.bfloat16)
-    tags = torch.arange(N * S, dtype=torch.int16)
-    for i, x in enumerate(result):
-        # Tag each stale slot explicitly because random BF16 biases can repeat.
-        row_bias = torch.randn(1, 1, N * S, 1, generator=gen).bfloat16()
-        torch.add(row_bias, torch.randn(W, generator=gen).bfloat16(), out=x)
-        x.view(torch.int16)[..., 1] = tags
-        x[..., i * S : (i + 1) * S, :] = torch.randn(S, W, generator=gen)
-    return result
+    # Integers in this range survive the shared exponent exactly.
+    return torch.empty(R * C, 1, 1, S, W, dtype=torch.bfloat16).random_(-127, 128, generator=gen)
+
+
+def unpack_rows(rows, width):
+    # BFP8_b stores a shared exponent for 16 sign-magnitude mantissas. The
+    # final partial tile retains the full exponent plane. Pad its missing mantissas.
+    tiles = (width + 1023) // 1024
+    raw = rows.view(torch.uint8)
+    assert raw.shape[1] == width + 64 * tiles
+    data = torch.nn.functional.pad(raw, (0, tiles * 1024 - width)).reshape(len(rows), tiles, 1088)
+    exp = data[:, :, :64].reshape(len(rows), -1)[:, : width // 16].int() - (127 + 6)
+    mantissa = data[:, :, 64:].reshape(len(rows), -1)[:, :width]
+    signed = (mantissa & 127).float() * torch.where(mantissa < 128, 1, -1)
+    return torch.ldexp(signed.view(len(rows), -1, 16), exp.unsqueeze(-1)).reshape(len(rows), width).bfloat16()
 
 
 def assert_dispatched(out, xbuf_in, route, S):
-    """Destinations require the exact owner bits. Other slots may be relays or remain untouched."""
-    N = len(xbuf_in)
-    homes = torch.cat([x[..., i * S : (i + 1) * S, :] for i, x in enumerate(xbuf_in)], dim=-2).view(torch.int16)
-    # Word zero holds the destination mask. Only the low N bits matter.
+    """Decode owners once, then compare the packed bytes at every destination."""
+    N, width = len(out), xbuf_in.shape[-1]
+    actual = [x.view(torch.int32).reshape(N * S, -1) for x in out]
+    packed = torch.cat([shard[i * S : (i + 1) * S] for i, shard in enumerate(actual)])
+    assert torch.equal(unpack_rows(packed, width), xbuf_in.reshape(N * S, width)), "owner row mismatch"
     masks = route.reshape(N * S, -1)[:, 0]
-    for i in range(N):
-        actual = out[i].view(torch.int16)
+    for i, shard in enumerate(actual):
         required = ((masks >> i) & 1).bool()
-        matches = (actual == homes).all(-1)
-        unchanged = (actual == xbuf_in[i].view(torch.int16)).all(-1)
-        ok = matches | (~required & unchanged)
-        assert torch.all(ok), f"dispatch: width {xbuf_in.shape[-1]}, chip {i}: {int((~ok).sum())} rows != model"
+        assert torch.equal(shard[required], packed[required]), f"dispatch: width {width}, chip {i}"

@@ -4,7 +4,7 @@
 
 // The sparse 2D dispatch's packed words and argument layouts that the host writes and the kernels read: one definition
 // for the host (plan, factory, device operation), the ports and the codec workers. Plain constexpr only (no
-// includes but <cstdint>): the kernels include it as is.
+// host dependencies): the kernels include it as is.
 //
 // The route word's layout (route_word) is also written by the MoE head's router (moe_head/device/kernels/
 // router_common.hpp, route_words::put), and the ring tie bit (kRingTieBit) is the one its tie_break reads. That header
@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include "../../../common/kernels/packed_expert_rows.hpp"
 
 namespace sparse_dispatch_2d_layout {
 
@@ -60,69 +61,67 @@ constexpr bool valid_worker_map() {
 static_assert(valid_worker_map());
 }  // namespace relay
 
-// The codec uses the same workers and page-to-core mapping. Each worker
-// encodes its own rows in groups of 64 across the chip, then decodes its
-// share of the arriving pages. The two port-facing regions are at the
-// beginning of each worker's arena (incoming first, local encoded second).
+// Workers pack local rows and land incoming packets directly in packed DRAM pages.
+// Ports address the incoming and encoded regions at the start of each worker's arena.
 namespace codec {
 constexpr uint32_t kMaxWaves = 2 * relay::kHeight;  // Two columns of wave counters.
 constexpr uint32_t kMaxPages = 160;                 // Bound the landing kernel's pending list to 640 bytes.
-constexpr uint32_t kCommandBytes = 16;
 // A piece contains whole or half tiles. Each BFP8_b tile starts with
 // 64 shared exponents, even when only the first two faces are sent.
-constexpr uint32_t kTileBytes = 32 * 32 * sizeof(uint16_t);
-constexpr uint32_t kGroupBytes = kTileBytes / 2;
-constexpr uint32_t kMinGroups = 5, kMaxGroups = 7;
-constexpr uint32_t kBfpExponents = 32 * 32 / 16;
-constexpr uint32_t kBfpTile = kBfpExponents + 32 * 32;
-constexpr uint32_t tiles(uint32_t groups) { return (groups + 1) / 2; }
-constexpr uint32_t wire_bytes(uint32_t groups) {
-    return tiles(groups) * kBfpExponents + groups * (kGroupBytes / sizeof(uint16_t));
+constexpr uint32_t kTileBytes = packed_expert_rows::kMantissas * sizeof(uint16_t);
+constexpr uint32_t kHalfTileBytes = kTileBytes / 2;
+// Supported routed widths span 5 to 7 half tiles, or 5 to 7 whole tiles.
+constexpr uint32_t kMinHalfTiles = 5, kMaxHalfTiles = 7;
+using packed_expert_rows::kBfpTile;
+constexpr uint32_t tiles(uint32_t half_tiles) { return (half_tiles + 1) / 2; }
+constexpr uint32_t wire_bytes(uint32_t half_tiles) {
+    return packed_expert_rows::row_bytes(half_tiles * (kHalfTileBytes / sizeof(uint16_t)));
 }
 
-// A packet can scatter into two distinct tile-aligned pieces at the receiver.
+// Keep complete BFP8 tiles contiguous across the row. Only split on a
+// whole-tile boundary, so the expert can address any tile directly.
 struct PacketPlan {
-    uint32_t pieces, groups, packets;
+    uint32_t pieces, half_tiles;  // One fabric packet per piece, half_tiles per piece.
 };
 
 constexpr PacketPlan packet_plan(uint32_t row_bytes, uint32_t payload) {
-    const uint32_t pieces = row_bytes <= kMaxGroups * kGroupBytes ? 1 : 2;
-    const uint32_t groups = row_bytes / (pieces * kGroupBytes);
-    const auto bytes = wire_bytes(groups);
-    if (groups < kMinGroups || groups > kMaxGroups || groups * pieces * kGroupBytes != row_bytes || bytes > payload) {
+    if (row_bytes % kHalfTileBytes != 0) {
         return {};
     }
-    return {pieces, groups, pieces * bytes <= payload ? 1u : pieces};
+    const uint32_t halves = row_bytes / kHalfTileBytes;
+    const uint32_t width = halves <= kMaxHalfTiles ? halves : halves / 2;
+    if (width < kMinHalfTiles || width > kMaxHalfTiles || (halves > kMaxHalfTiles && (halves & 1))) {
+        return {};
+    }
+    if (wire_bytes(halves) <= payload) {
+        return {1, halves};
+    }
+    if (halves % 4 == 0 && wire_bytes(halves / 2) <= payload) {
+        return {2, halves / 2};
+    }
+    return {};
 }
-static_assert(packet_plan(12288, 6528).packets == 1 && packet_plan(12288, 6527).packets == 2);
-static_assert(packet_plan(12288, 3263).packets == 0);
+static_assert(packet_plan(10240, 10304).half_tiles == 10);
+static_assert(packet_plan(14336, 14400).half_tiles == 14);
+static_assert(packet_plan(12288, 6528).pieces == 1 && packet_plan(12288, 6527).pieces == 2);
+static_assert(packet_plan(12288, 3263).pieces == 0);
 
 struct Plan {
-    uint32_t chips, pieces, piece_tiles, waves;
+    uint32_t chips, waves, pieces, piece_tiles;
     constexpr uint32_t pages() const { return chips * waves; }
-    // One command per landing page plus the end marker, aligned to 64 bytes.
-    constexpr uint32_t queue_bytes() const { return ((pages() + 4) / 4) * 4 * kCommandBytes; }
     constexpr uint32_t incoming_bytes() const { return pages() * pieces * piece_tiles * kBfpTile; }
     constexpr uint32_t encoded_bytes() const { return waves * pieces * piece_tiles * kBfpTile; }
-    constexpr uint32_t input_bytes() const { return waves * pieces * piece_tiles * kTileBytes; }
-    constexpr uint32_t output_bytes() const { return 16 * piece_tiles * kTileBytes; }
+    // Only the packed pages must survive for forwarding. Double-buffer the input
+    // so the next DRAM read can overlap conversion of the current piece.
+    constexpr uint32_t input_bytes() const { return (waves * pieces == 1 ? 1 : 2) * piece_tiles * kTileBytes; }
     constexpr uint32_t scratch_bytes() const {
-        return incoming_bytes() + encoded_bytes() + input_bytes() + output_bytes() + queue_bytes();
+        return incoming_bytes() + encoded_bytes() + input_bytes();
     }
 };
 
-// Keep a direct prefix for overlap and bound worker stack and counter usage.
-constexpr Plan plan(uint32_t chips, uint32_t rows, PacketPlan packet, uint32_t space) {
-    Plan p{chips, packet.pieces, tiles(packet.groups), 0};
-    while (p.waves < kMaxWaves && (p.waves + 1) * relay::kWorkers < rows && (p.waves + 1) * chips <= kMaxPages) {
-        Plan next = p;
-        ++next.waves;
-        if (next.scratch_bytes() > space) {
-            break;
-        }
-        p = next;
-    }
-    return p;
+// Every worker participates in every wave, including a partially filled last wave.
+constexpr Plan plan(uint32_t chips, uint32_t rows, PacketPlan packet) {
+    return {chips, (rows + relay::kWorkers - 1) / relay::kWorkers, packet.pieces, tiles(packet.half_tiles)};
 }
 }  // namespace codec
 
@@ -173,24 +172,23 @@ inline constexpr uint32_t kRingTieBit = 30;
 
 // ---- Runtime args in each core's args block ----
 namespace land_arg {
-inline constexpr uint32_t kOut = 0, kWorker = 1, kHome = 2, kPorts = 3;
+inline constexpr uint32_t kInput = 0, kOut = 1, kWorker = 2, kHome = 3, kPorts = 4;
 }  // namespace land_arg
 
 // A port core of another chip only: the reader's kDir or the sender's kReadyX is this, and the kernel returns.
 inline constexpr uint32_t kIdlePort = 0xFFFFFFFFu;
 
 namespace reader_arg {
-// out, plan, words (the port's semaphore words: addresses), then the values the factory appends in this order
-inline constexpr uint32_t kOut = 0, kPlan = 1, kWords = 2, kRingOffsets = 3, kRingMask = 4, kMyRow = 5, kMyCol = 6,
-                          kDir = 7, kLink = 8, kCount = 9;
+// Route plan and port semaphore addresses followed by the routing parameters.
+inline constexpr uint32_t kPlan = 0, kWords = 1, kRingOffsets = 2, kRingMask = 3, kMyRow = 4, kMyCol = 5, kDir = 6,
+                          kLink = 7, kCount = 8;
 }  // namespace reader_arg
 
 namespace sender_arg {
-// out, words (addresses), then the tail the factory builds in this order, then the fabric connection's values
-inline constexpr uint32_t kOut = 0, kWords = 1, kReadyX = 2, kReadyY = 3, kDstMeshId = 4, kDstChipId = 5,
-                          kRingOffsets = 6;
+// Port semaphore address, routing parameters and fabric connection.
+inline constexpr uint32_t kWords = 0, kReadyX = 1, kReadyY = 2, kDstMeshId = 3, kDstChipId = 4, kRingOffsets = 5;
 // per output stream (0: continue, 1 / 2: turn + / -): on, x, y, ring
-inline constexpr uint32_t kStreams = 7, kStreamCount = 3, kStreamWords = 4;
+inline constexpr uint32_t kStreams = 6, kStreamCount = 3, kStreamWords = 4;
 inline constexpr uint32_t kStreamOn = 0, kStreamX = 1, kStreamY = 2, kStreamRing = 3;
 inline constexpr uint32_t kNeighbourRow = kStreams + kStreamCount * kStreamWords, kNeighbourCol = kNeighbourRow + 1,
                           kDir = kNeighbourCol + 1;

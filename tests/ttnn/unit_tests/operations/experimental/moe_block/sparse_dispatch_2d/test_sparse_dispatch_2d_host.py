@@ -1,19 +1,20 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""sparse_dispatch_2d host math, no device: each port's input rings and output streams (C++ `wiring`) and the
-group / pack defaults.
+"""sparse_dispatch_2d host math, no device: each port's input rings and output streams (C++ `wiring`).
 
-    pytest tests/ttnn/unit_tests/operations/experimental/moe_block/sparse_dispatch_2d/test_sparse_dispatch_2d_host.py
+pytest tests/ttnn/unit_tests/operations/experimental/moe_block/sparse_dispatch_2d/test_sparse_dispatch_2d_host.py
 """
 
 import itertools
+
+import pytest
 
 import ttnn
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
-MESHES = [(1, 2), (1, 4), (2, 2), (2, 4), (4, 2), (3, 5), (4, 4), (8, 4), (4, 8), (8, 1), (2, 16), (16, 2)]
+MESHES = [(1, 2), (1, 4), (2, 2), (2, 4), (4, 2), (3, 5), (4, 4), (8, 4), (4, 8), (8, 1)]
 WRAPS = list(itertools.product((False, True), repeat=2))
 OPP = {"X+": "X-", "X-": "X+", "Y+": "Y-", "Y-": "Y+"}
 
@@ -21,6 +22,10 @@ OPP = {"X+": "X-", "X-": "X+", "Y+": "Y-", "Y-": "Y+"}
 def _cases():
     for (R, C), (tx, ty), L in itertools.product(MESHES, WRAPS, (1, 2)):
         yield R, C, tx, ty, L
+    # Long lines stress the straight stream. A 16-chip ring table would exceed device local memory.
+    for links in (1, 2):
+        yield 2, 16, False, False, links
+        yield 16, 2, False, False, links
 
 
 def test_streams_land_in_inputs():
@@ -57,8 +62,8 @@ def test_streams_land_in_inputs():
                     assert bool((ring_mask >> k) & 1) == ((chip, d, k) in fed), (R, C, tx, ty, chip, d, k)
 
 
-def test_defaults():
-    # (on its own: 8 rows a group - in the MoE block its L1 plan picks the group; pack 2 when two rows fit a packet)
-    assert moe_block_utils.sparse_dispatch_2d_defaults(7168, 7232) == (8, 1)
-    assert moe_block_utils.sparse_dispatch_2d_defaults(12288, 12352) == (8, 1)
-    assert moe_block_utils.sparse_dispatch_2d_defaults(4096, 8192) == (8, 2)
+def test_ring_table_limit():
+    # A line uses no table. The same 12-chip axis as a ring would need 8 KiB.
+    for rows, cols in ((2, 12), (12, 2)):
+        with pytest.raises(RuntimeError, match="chips per ring"):
+            moe_block_utils.sparse_dispatch_2d_wiring(rows, cols, True, True, 1)

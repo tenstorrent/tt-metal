@@ -5,11 +5,10 @@
 // sparse_dispatch_2d_port_reader: feeds a dispatch port's sender the rows to forward one hop over its link
 // Runs on: dispatch port cores (one per direction with a neighbour and per link), RISCV_1 (NCRISC), NoC 0
 // Responsibilities:
-//  - reads the route plan and each row from xbuf or a staged worker slot over NoC 0; polls the manifest rings (L1)
+//  - reads the route plan and gathers packed rows from worker L1 on NoC 0
 //  - merges own rows (trees starting in its direction) with the input rings (continue, turn +, turn -) and END markers
 //  - pushes rows to CB_ROWS and 16-byte entries to CB_META `group` at a time for sparse_dispatch_2d_port_writer
 //  - waits on the ring counters (bumped over the fabric by the neighbours' senders), resets them at the end
-// Direct rows land through the router's NoC 1 DRAM endpoint. NoC 0 reads whole rows here.
 //
 // The 16-byte metadata page of each row has word 0 as the manifest entry and word 1 the mask.
 //
@@ -25,8 +24,8 @@
 //
 // Compile-time args: named (sparse_dispatch_2d_names.hpp): manifest_cb (this port core's input rings, at the same
 // address on every port core of every chip: the program's first CB), rows_cb, meta_cb, plan_cb, row_bytes, group,
-// plan_bytes and the mesh constants; then the TensorAccessorArgs of out, plan after the span tables.
-// Runtime args (sparse_dispatch_2d_layout.hpp reader_arg): out, plan, words (the port's semaphore words), ring_offs,
+// plan_bytes and the mesh constants; then the TensorAccessorArgs of plan after the span tables.
+// Runtime args (sparse_dispatch_2d_layout.hpp reader_arg): plan, words (the port's semaphore words), ring_offs,
 // ring_mask, my_r, my_c, dir, link: the core's block in the DRAM args table (common/args_table.hpp).
 
 #include "sparse_dispatch_2d_common.hpp"
@@ -35,7 +34,6 @@
 namespace sparse_dispatch {
 
 struct ReaderArgs {
-    uint32_t out_addr;
     uint32_t plan_addr;
     uint32_t man_addr;  // this port core's manifest rings (the same address on every port core of every chip)
     uint32_t ring_offs;
@@ -51,7 +49,6 @@ struct ReaderArgs {
 FORCE_INLINE ReaderArgs reader_args(uint32_t man_addr) {
     namespace reader_arg = lay::reader_arg;
     ReaderArgs r{};
-    r.out_addr = moe_block_args::arg(reader_arg::kOut);
     r.plan_addr = moe_block_args::arg(reader_arg::kPlan);
     const uint32_t words = moe_block_args::arg(reader_arg::kWords);
     r.man_addr = man_addr;
@@ -111,7 +108,7 @@ struct OwnRows {
 // The rows and metadata pages being filled for the sender: `group` of each, pushed to the sender together. A group's
 // pages are reserved when its first row is put and pushed (after the row reads land) when it is full or flushed.
 // put / put_end / flush are the only places that reserve, push or read from xbuf.
-template <uint32_t cb_rows, uint32_t cb_meta, uint32_t group, uint32_t row_bytes>
+template <uint32_t cb_rows, uint32_t cb_meta, uint32_t group>
 struct RowBatch {
     uint32_t base = 0;
     uint32_t filled = 0;  // pages of the open group already written
@@ -139,16 +136,11 @@ struct RowBatch {
             meta_w = get_write_ptr(cb_meta);
         }
     }
-    // read the row at `slot` of xbuf into the next page, with the entry words (may reserve, may push a full group)
-    template <typename OUT>
-    FORCE_INLINE void put(const OUT& out, uint32_t slot, uint32_t w0, uint32_t w1, bool local) {
+    // Local and forwarded tokens both come from the workers' packed L1 pages.
+    FORCE_INLINE void put(uint32_t slot, uint32_t w0, uint32_t w1, bool local) {
         open_group();
-        if (is_encoded(slot)) {
-            for (uint32_t p = 0; p < pieces; ++p) {
-                noc_async_read(packet_address(base, slot, local, p), rows_w + filled * row_bytes + p * wire, wire);
-            }
-        } else {
-            noc_async_read(out.get_noc_addr(slot), rows_w + filled * row_bytes, row_bytes);
+        for (uint32_t p = 0; p < pieces; ++p) {
+            noc_async_read(packet_address(base, slot, local, p), rows_w + filled * packed_bytes + p * wire, wire);
         }
         volatile tt_l1_ptr uint32_t* mp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w) + filled * META_WORDS;
         mp[0] = w0;
@@ -171,18 +163,15 @@ void read(const ReaderArgs& args) {
     constexpr uint32_t cb_rows = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowsCb);
     constexpr uint32_t cb_meta = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kMetaCb);
     constexpr uint32_t cb_plan = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kPlanCb);
-    constexpr uint32_t row_bytes = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowBytes);
     constexpr uint32_t group = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kGroup);
     constexpr uint32_t PLAN_BYTES = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kPlanBytes);
-    constexpr auto out_args = TensorAccessorArgs<accessor_offset>();
-    constexpr auto plan_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+    constexpr auto plan_args = TensorAccessorArgs<accessor_offset>();
 
     const uint32_t ring_offs = args.ring_offs, ring_mask = args.ring_mask;
     const uint32_t my_r = args.my_r, my_c = args.my_c, dir = args.dir, link = args.link;
     const uint32_t me = my_r * C + my_c;
     const bool axis_x = dir < 2;
     const bool plus = (dir & 1) == 0;
-    const auto out = TensorAccessor(out_args, args.out_addr, row_bytes);
     const auto plan = TensorAccessor(plan_args, args.plan_addr, PLAN_BYTES);
 
     cb_reserve_back(cb_plan, 1);
@@ -203,23 +192,19 @@ void read(const ReaderArgs& args) {
     int32_t end_out = 0;
 
     const OwnRows own{words, my_r, my_c, axis_x, plus, link};
-    RowBatch<cb_rows, cb_meta, group, row_bytes> batch{.base = args.man_addr};
+    RowBatch<cb_rows, cb_meta, group> batch{.base = args.man_addr};
 
     const uint32_t hops = axis_x ? x_hops : y_hops;
     const int32_t turn = lay::turn_phase(hops);
     const int32_t peer_turn = static_cast<int32_t>(axis_x ? y_hops : x_hops) - 1;
     const int32_t last = lay::final_phase(hops);
-    // Issue the whole local prefix before draining relays. The input rings can hold their entire streams.
+    // Issue the local rows before draining relays. The input rings can hold their entire streams.
     for (uint32_t own_t = 0; own_t < S; ++own_t) {
         uint32_t m = 0, order = 0;
-        // Fill the fabric while the first wave is being encoded. Each port
-        // waits once per wave, even when it owns no sends for that wave.
-        if (staged && own_t >= prefix && ((own_t - prefix) % relay::kWorkers) == 0) {
-            if (own_t == prefix) {
-                batch.flush();
-            }
+        // All ports wait once per wave, including ports with no sends in it.
+        if (own_t % relay::kWorkers == 0) {
             do {
-                noc_async_read(wave_counter((own_t - prefix) / relay::kWorkers), get_semaphore(wave_read_sem), 4);
+                noc_async_read(wave_counter(own_t / relay::kWorkers), get_semaphore(wave_read_sem), 4);
                 noc_async_read_barrier();
                 invalidate_l1_cache();
             } while (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(wave_read_sem)) < relay::kWorkers);
@@ -227,7 +212,7 @@ void read(const ReaderArgs& args) {
         const uint32_t h = own.hops(own_t, m, order);
         if (h) {
             const uint32_t slot = me * S + own_t;
-            batch.put(out, slot, lay::entry_word0(slot, h, order), m, true);
+            batch.put(slot, lay::entry_word0(slot, h, order), m, true);
         }
     }
     batch.put_end(0);
@@ -247,7 +232,7 @@ void read(const ReaderArgs& args) {
                 if (word0 & END) {
                     end_in[k] = static_cast<int32_t>(lay::kPhase.get(word0));
                 } else {
-                    batch.put(out, lay::kSlot.get(word0), word0, word1, false);
+                    batch.put(lay::kSlot.get(word0), word0, word1, false);
                 }
                 did = true;
                 if (k == 0 && end_out < turn && end_in[0] < end_out) {

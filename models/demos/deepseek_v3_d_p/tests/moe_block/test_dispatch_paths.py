@@ -10,6 +10,9 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.moe_block import test_moe_block_models as bench
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn
+from tests.ttnn.unit_tests.operations.experimental.moe_block.sparse_dispatch_2d import (
+    sparse_dispatch_2d_inputs as inputs,
+)
 
 
 def _mesh(mesh_device, t, dtype, *, host=False):
@@ -24,19 +27,20 @@ def _mesh(mesh_device, t, dtype, *, host=False):
     return ttnn.reshape(a, list(a.shape)[1:])
 
 
-def _replay_codec(mesh_device, candidate, route, block, arena, x, rows):
+def _replay_codec(mesh_device, candidate, route, block, arena, x):
     trace = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    ttnn.experimental.moe_block.sparse_dispatch_2d(candidate, route, block.resources, arena=arena, expert_bfp8=True)
+    packed = ttnn.experimental.moe_block.sparse_dispatch_2d(candidate, route, block.resources, arena=arena)
     ttnn.end_trace_capture(mesh_device, trace, cq_id=0)
     try:
         # Replace the first owner's rows between replays. A stale landing page
         # would send the previous nonzero values instead of zeros.
         ttnn.execute_trace(mesh_device, trace, cq_id=0, blocking=False)
-        x[0, 0, 0, :rows] = 0
+        x[0].zero_()
         ttnn.copy_host_to_device_tensor(_mesh(mesh_device, x, ttnn.bfloat16, host=True), candidate)
         ttnn.execute_trace(mesh_device, trace, cq_id=0, blocking=False)
     finally:
         ttnn.release_trace(mesh_device, trace)
+    return packed
 
 
 @pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="Blackhole codec")
@@ -46,24 +50,21 @@ def _replay_codec(mesh_device, candidate, route, block, arena, x, rows):
     indirect=["mesh_device", "device_params"],
 )
 def test_completion(case, mesh_device, device_params):
-    # Nine waves exercise both columns of readiness counters.
+    # Multiple waves exercise both columns of readiness counters.
     rows, width = case.chunk // 16, 3584
     ffn = TtMoEBlockFfn(mesh_device, bench.MODELS[case.model].cfg, layer_idx=1)
     block = ffn._block(case.chunk, 4)
     arena = ttnn.allocate_tensor_on_device(block.arena_spec, mesh_device)
-    x = torch.arange(1, 17, dtype=torch.bfloat16)[:, None, None, None, None].expand(16, 1, 1, case.chunk, width).clone()
-    gen = torch.Generator().manual_seed(101)
-    # All integers in this range survive a shared BFP8 exponent exactly.
-    for i in range(16):
-        x[i, 0, 0, i * rows : (i + 1) * rows].random_(-127, 128, generator=gen)
+    x = inputs.xbuf_inputs(4, 4, rows, width, torch.Generator().manual_seed(101))
 
     # The eager calls warm the program cache before the dense trace capture.
     for pattern in ("empty", "skewed", "dense"):
         words = torch.zeros(16, rows, dtype=torch.int32)
         if pattern == "skewed":
-            # One active owner, one link, four hops to (2,2), and padded rows.
+            # One active owner and one link. Mix four-hop, padded and single-hop rows.
             words[0].fill_(1 << 10)
             words[0, 1::3] = 0
+            words[0, 2::3] = 1 << 1
         if pattern == "dense":
             words.fill_(0xFFFF)
             words[:, 2::4] |= 1 << 17
@@ -71,25 +72,22 @@ def test_completion(case, mesh_device, device_params):
         route = _mesh(mesh_device, words[:, None, None, None, :], ttnn.uint32)
         candidate = _mesh(mesh_device, x, ttnn.bfloat16)
         if pattern == "dense":
-            _replay_codec(mesh_device, candidate, route, block, arena, x, rows)
+            packed = _replay_codec(mesh_device, candidate, route, block, arena, x)
         else:
-            ttnn.experimental.moe_block.sparse_dispatch_2d(
-                candidate, route, block.resources, arena=arena, expert_bfp8=True
-            )
+            packed = ttnn.experimental.moe_block.sparse_dispatch_2d(candidate, route, block.resources, arena=arena)
 
-        bits = x.view(torch.int16)[:, 0, 0]
-        owners = torch.cat([bits[i, i * rows : (i + 1) * rows] for i in range(16)])
-        masks = words.flatten() & 0xFFFF
-        # The shards are unpadded row-major BF16. Compare their bits in place.
-        buf = ttnn.from_device(candidate).host_buffer()
-        for chip in range(16):
-            shard = buf.get_shard(ttnn.MeshCoordinate(*divmod(chip, 4)))
-            actual = torch.from_dlpack(shard).view(torch.int16).reshape(case.chunk, width)
-            matches = (actual == owners).all(-1)
-            unchanged = (actual == bits[chip]).all(-1)
-            required = (masks & (1 << chip)) != 0
-            # Only routed rows can appear on intermediate relays.
-            assert ((matches & (masks != 0)) | (unchanged & ~required)).all(), (pattern, chip)
+        buf = ttnn.from_device(packed.storage).host_buffer()
+        shards = [
+            torch.from_dlpack(buf.get_shard(ttnn.MeshCoordinate(*divmod(chip, 4))))
+            .view(torch.int32)
+            .reshape(case.chunk, -1)
+            for chip in range(16)
+        ]
+        inputs.assert_dispatched(shards, x, words, rows)
+        if pattern == "skewed":
+            # No intermediate relays on a single hop.
+            for chip in range(2, 16):
+                assert not shards[chip][2:rows:3].any(), chip
         ttnn.deallocate(candidate)
         ttnn.deallocate(route)
 
@@ -119,12 +117,19 @@ def test_model_codec(case, mesh_device, device_params):
     # Vary the sign across faces to exercise both halves of a wide row.
     width = ffn.dims.routed_width
     row = torch.full((width,), 38.25 / 64, dtype=torch.bfloat16)
-    row[15::16] = 1
-    row.view(-1, 16)[1::2].neg_()
-    x = ttnn.from_torch(row.repeat(1, 1, slots, 1), device=mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT)
-    ttnn.experimental.moe_block.sparse_dispatch_2d(x, route, block.resources, arena=arena, expert_bfp8=True)
-    # The last owner row is encoded. Prefix and locally owned rows retain their BF16 bits.
-    received = ttnn.to_torch(ttnn.get_device_tensors(x)[1]).reshape(slots, width)
+    groups = row.view(-1, 16)
+    groups[:, 0] = 1
+    groups[1::2].neg_()
     expected = torch.where(row.abs() == 1, row, row.sign() * (39 / 64))
-    assert torch.equal(received[slots // chips - 1], expected)
-    assert torch.equal(received[0], row)
+    # The last four bytes of each group include all NoC completion markers.
+    # Negative zero and tiny negatives must pack to zero, never the 0x80 sentinel.
+    groups[:, 12::2] = -0.0
+    groups[:, 13::2] = -(2**-16)
+    expected.view(-1, 16)[:, 12:] = 0
+    x = ttnn.from_torch(row.repeat(1, 1, slots // chips, 1), device=mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT)
+    packed = ttnn.experimental.moe_block.sparse_dispatch_2d(x, route, block.resources, arena=arena)
+    # The source and destination must both hold the same packed representation.
+    for shard in ttnn.get_device_tensors(packed.storage)[:2]:
+        received = ttnn.to_torch(shard).view(torch.int32).reshape(slots, -1)
+        decoded = inputs.unpack_rows(received[[0, slots // chips - 1]], width)
+        assert torch.equal(decoded.view(torch.int16), expected.expand_as(decoded).view(torch.int16))

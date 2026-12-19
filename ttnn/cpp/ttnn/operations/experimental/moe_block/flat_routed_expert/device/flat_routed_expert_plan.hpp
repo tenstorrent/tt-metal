@@ -138,6 +138,10 @@ struct FlatRoutedExpertPlan {
     // of them, as the static CBs had)
     uint32_t x_ring_offset = 0, h_local_offset = 0, pack_cb_offset = 0;
     uint32_t down_h_offset = 0, down_output_offset = 0;
+    // Gather 64 tiles per read barrier, with two batches in flight. Each
+    // 32-row plane has full 1,024-value row strides even for 512-value segments.
+    uint32_t gather_batch() const { return 2 * tt::constants::TILE_WIDTH / super_block_tiles; }
+    uint32_t gather_bytes() const { return 2 * gather_batch() * tt::constants::TILE_HEIGHT * kBfp8TileBytes; }
     uint32_t super_block_offset = 0, relay_landing_offset = 0;
     uint32_t arena_tiles = 0;  // the arena's bytes a core in kArenaUnitBytes units
     uint32_t schedule_page_offset = 0, dynamic_counts_offset = 0;

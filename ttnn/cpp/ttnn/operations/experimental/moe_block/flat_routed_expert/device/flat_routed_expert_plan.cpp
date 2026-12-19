@@ -920,7 +920,7 @@ FlatRoutedExpertPlan make_plan(
     }
     p.row_segment_bytes = p.super_block_tiles * TILE_WIDTH * kBf16Bytes;
     p.super_blocks = p.hidden_tiles / p.super_block_tiles;
-    p.super_block_offset = al(kRmChunks * TILE_HEIGHT * p.row_segment_bytes);
+    p.super_block_offset = al(std::max(kRmChunks * TILE_HEIGHT * p.row_segment_bytes, p.gather_bytes()));
     p.relay_landing_offset =
         p.super_block_offset + al(kSbSlots * p.row_tiles_per_sub_block * p.super_block_tiles * p.x_tile_bytes);
     // x read once by the helpers: two rectangles full of gate/up cores on the snakes, one helper each - each helper

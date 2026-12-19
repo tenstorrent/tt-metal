@@ -5,6 +5,7 @@
 #include <set>
 #include <tracy/Tracy.hpp>
 #include "flat_routed_expert_program_factory.hpp"
+#include "../../common/kernels/packed_expert_rows.hpp"
 
 #include "flat_routed_expert_plan.hpp"
 #include "ttnn/operations/experimental/moe_block/common/chip_program.hpp"
@@ -37,7 +38,7 @@ using tt::tt_metal::CoreCoord;
 using Options = std::map<std::string, uint32_t>;
 using tt::constants::TILE_HEIGHT;
 
-constexpr uint32_t XRD_BATCH = 2, DW_BATCH = 2;
+constexpr uint32_t DW_BATCH = 2;
 // semaphore ids (16 created in order on every role core)
 constexpr uint32_t DATA = 4, HARR = 5, GO = 6, DONE = 7, GATH = 8, XARR = 9, SFREE = 10, HSFREE = 12, GATH1 = 14,
                    GATH2 = 15;
@@ -297,6 +298,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["x_block_k_tiles"] = kKBlk;
     options["x_arrived_sem"] = XARR;
     options["x_slot_free_sem"] = SFREE;
+    // The standalone op reads BF16. Only the combined op consumes PackedExpertRows.
+    options["x_packed"] = cfg.cmb_rt != 0;
     options["x_indexed"] = t.token_index.has_value() ? 1 : 0;
     options["x_chain_pieces"] = x_pieces;
     // x (the primaries' writes into the snake heads, the snake's forwarding) gets unicast VC 3 to itself, so it does
@@ -464,6 +467,8 @@ FlatProgramHandles add_flat_routed_expert_program(
         const uint32_t room = p.schedule_page_offset - p.down_output_offset - kDownOutMarginBytes;
         return std::min({room / (pw * kBf16TileBytes), kYRowsAheadSubBlocks * MT, kYRowsMax});
     };
+    constexpr uint32_t X_ROW_MAJOR_CB = 0, X_SUPER_BLOCK_CB = 1, META_CB = 6;
+    const std::vector<CoreCoord> helper_relays(p.relay_cores.begin() + NR, p.relay_cores.end());
     // x relays: primaries (feed their snake) + helpers (read / tilize half of x each, into both primaries' rings)
     auto rl_off = [&](uint32_t idx) { return idx < NR ? 0 : (idx - NR) / NR + 1; };
     auto rl_sb = [&](uint32_t idx) {
@@ -477,36 +482,37 @@ FlatProgramHandles add_flat_routed_expert_program(
         // indexed mode: the token index address is the relay reader's last runtime arg (after dyn)
         const bool indexed = t.token_index.has_value();
         const uint32_t idx_arg = 3 + static_cast<uint32_t>(dyn.v.size());
-        // the relay reads x in segments of sbt x 32 bf16 (one super-block row): a segment must not straddle two x
-        // pages (they sit in different banks), so the page is a multiple of the segment or divides it
-        const uint32_t x_page_bytes = t.x.logical_shape()[-1] * kBf16Bytes, seg_bytes = p.row_segment_bytes;
-        TT_FATAL(
-            x_page_bytes % seg_bytes == 0 || seg_bytes % x_page_bytes == 0,
-            "flat_routed_expert: x page of {} B (hidden {} / x_pages_per_row {}) must be a multiple or a divisor of "
-            "the {} B read segment",
-            x_page_bytes,
-            p.hidden,
-            p.hidden / t.x.logical_shape()[-1],
-            seg_bytes);
-        TT_FATAL(kRmChunks % XRD_BATCH == 0, "flat_routed_expert: XRD_BATCH must divide the row-major chunks");
+        const uint32_t x_page_bytes = t.x.buffer()->page_size();
+        if (cfg.cmb_rt) {
+            TT_FATAL(
+                !cfg.layout.x_bf16 && indexed && t.x.dtype() == DataType::UINT32 &&
+                    x_page_bytes == packed_expert_rows::row_bytes(p.hidden),
+                "routed_experts_combine requires indexed packed rows with one slot per token");
+            TT_FATAL(
+                2 * p.super_block_tiles == tt::constants::TILE_WIDTH ||
+                    p.super_block_tiles == tt::constants::TILE_WIDTH,
+                "Unsupported packed reader width");
+        } else {
+            // Standalone flat experts also accept BF16 rows striped across DRAM pages.
+            const uint32_t seg_bytes = p.row_segment_bytes;
+            TT_FATAL(
+                x_page_bytes % seg_bytes == 0 || seg_bytes % x_page_bytes == 0,
+                "flat_routed_expert: incompatible BF16 page {} and segment {} sizes",
+                x_page_bytes,
+                seg_bytes);
+        }
         // x reads on NOC1, the relays' sends on NOC0 (one RISC per NoC on a relay: dedicated-NoC mode)
-        const std::vector<CoreCoord> x_helper_cores(p.relay_cores.begin() + NR, p.relay_cores.end());
-        // the CB the reader fills with row-major chunks and the tilizer empties (x_row_major_cb), the CB of the tilized
-        // super-blocks (x_super_block_cb)
-        constexpr uint32_t X_ROW_MAJOR_CB = 0, X_SUPER_BLOCK_CB = 1;
-        const Options x_reader_options = with_added(
+        const Options x_options = with_added(
             options,
             {{"x_row_major_cb", X_ROW_MAJOR_CB},
+             {"x_super_block_cb", X_SUPER_BLOCK_CB},
+             {"x_meta_cb", META_CB},
              {"x_page_bytes", x_page_bytes},
-             {"row_chunks_per_read_barrier", XRD_BATCH},
-             {"token_index_arg", idx_arg},
-             {"x_pages_per_row", p.hidden / t.x.logical_shape()[-1]}});
-        // (the helpers read / tilize all of x; the primaries only multicast it)
+             {"row_chunks_per_read_barrier", cfg.cmb_rt ? p.gather_batch() : kRmChunks / 2},
+             {"token_index_arg", idx_arg}});
         const auto k_x_reader =
-            dm("x_injector_reader.cpp", x_helper_cores, DataMovementProcessor::RISCV_0, NOC::NOC_1, x_reader_options);
-        cp("x_injector_tilize_compute.cpp",
-           x_helper_cores,
-           with_added(options, {{"x_row_major_cb", X_ROW_MAJOR_CB}, {"x_super_block_cb", X_SUPER_BLOCK_CB}}));
+            dm("x_injector_reader.cpp", helper_relays, DataMovementProcessor::RISCV_0, NOC::NOC_1, x_options);
+        cp("x_injector_tilize_compute.cpp", helper_relays, x_options);
         // one kernel per primary, its credits to the helpers on its own semaphore (5 / 6 there)
         std::vector<KernelHandle> k_x_injectors;
         k_x_injectors.reserve(NR);
@@ -796,15 +802,20 @@ FlatProgramHandles add_flat_routed_expert_program(
             kBf16TileBytes);
     };
     // (the read / tilize CBs on the helper relays only: the primaries read nothing - their arena there is free)
-    const std::vector<CoreCoord> helper_relays(p.relay_cores.begin() + NR, p.relay_cores.end());
     arena_cb(
+        X_ROW_MAJOR_CB,
         0,
-        0,
-        kRmChunks * TILE_HEIGHT * p.row_segment_bytes,
+        cfg.cmb_rt ? p.gather_bytes() : kRmChunks * TILE_HEIGHT * p.row_segment_bytes,
         helper_relays,
-        tt::DataFormat::Float16_b,
-        p.row_segment_bytes);
-    arena_cb(1, p.super_block_offset, kSbSlots * MT * p.super_block_tiles * x_tile, helper_relays, xf, x_tile);
+        cfg.cmb_rt ? xf : tt::DataFormat::Float16_b,
+        cfg.cmb_rt ? x_tile : p.row_segment_bytes);
+    arena_cb(
+        X_SUPER_BLOCK_CB,
+        p.super_block_offset,
+        kSbSlots * MT * p.super_block_tiles * x_tile,
+        helper_relays,
+        xf,
+        x_tile);
     arena_cb(1, 0, p.gate_up_weight_ring_blocks * p.weight_block_tiles * w_tile, p.gate_up_cores, wf, w_tile);
     arena_cb(0, p.x_ring_offset, x_ring_bytes, p.gate_up_cores, xf, x_tile);
     arena_cb(3, p.h_local_offset, p.down_h_buffers * MT * p.h_tiles_per_core * h_tile, p.gate_up_cores, hf, h_tile);
@@ -831,7 +842,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         p.dynamic_counts_bytes);
     // (on the cores that run kernels: the idle / spare cores' arena is free - FlatRoutedExpertPlan::free_l1)
     const auto work_cores = p.work_cores();
-    arena_cb(6, p.schedule_page_offset, meta_bytes, work_cores, tt::DataFormat::UInt32, meta_bytes);
+    arena_cb(META_CB, p.schedule_page_offset, meta_bytes, work_cores, tt::DataFormat::UInt32, meta_bytes);
     arena_cb(7, p.dynamic_counts_offset, 4 * dyn_half, work_cores, tt::DataFormat::UInt32, 4 * dyn_half);
     return sv;
 }

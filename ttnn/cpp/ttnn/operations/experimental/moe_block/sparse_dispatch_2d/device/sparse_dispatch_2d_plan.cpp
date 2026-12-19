@@ -25,6 +25,20 @@ bool has_port(const MeshPlan& plan, ChipCoord chip, Dir d) {
 
 }  // namespace sparse_dispatch_2d_detail
 
+void validate_dispatch_axes(const MeshTopology& topo) {
+    // Each ring needs two byte entries per destination mask. A 12-chip ring
+    // alone would consume all 8 KiB of Blackhole BRISC/NCRISC local memory.
+    constexpr uint32_t max_ring = 11;
+    constexpr uint32_t max_line = sparse_dispatch_2d_layout::kMaxAxisHops + 1;
+    TT_FATAL(
+        topo.C <= (topo.wrap_x ? max_ring : max_line) && topo.R <= (topo.wrap_y ? max_ring : max_line),
+        "sparse_dispatch_2d: {}x{} mesh exceeds the limit of {} chips per ring or {} per line",
+        topo.R,
+        topo.C,
+        max_ring,
+        max_line);
+}
+
 uint32_t axis_hops(uint32_t size, bool wrap, const std::vector<uint8_t>& ring) {
     if (!wrap) {
         return size - 1;

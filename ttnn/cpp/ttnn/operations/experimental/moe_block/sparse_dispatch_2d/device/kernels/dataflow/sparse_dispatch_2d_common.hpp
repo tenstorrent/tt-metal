@@ -21,40 +21,17 @@
 #include <array>
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/sparse_dispatch_2d/device/kernels/sparse_dispatch_2d_layout.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/sparse_dispatch_2d/device/kernels/sparse_dispatch_2d_names.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/sparse_dispatch_2d/device/kernels/sparse_dispatch_2d_transport.hpp"
 
 namespace sparse_dispatch {
-
-namespace lay = sparse_dispatch_2d_layout;
-
 constexpr uint32_t x_hops = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kXHops);
 constexpr uint32_t y_hops = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kYHops);
-constexpr uint32_t R = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kMeshRows);
-constexpr uint32_t C = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kMeshColumns);
-constexpr uint32_t S = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowsPerChip);
 constexpr bool WRAP_X = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWrapX) != 0;
 constexpr bool WRAP_Y = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWrapY) != 0;
-namespace relay = lay::relay;
-namespace codec = lay::codec;
-constexpr uint32_t enc_rows = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWaves);
-constexpr bool staged = enc_rows != 0;
-constexpr uint32_t prefix = S - enc_rows * relay::kWorkers;
-constexpr uint32_t pieces = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kPieces);
-constexpr uint32_t groups = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kGroupsPerPiece);
-constexpr uint32_t piece_size = groups * codec::kGroupBytes;
-constexpr uint32_t wire = codec::wire_bytes(groups);
-constexpr uint32_t piece_tiles = codec::tiles(groups);
-constexpr uint32_t landing_stride = piece_tiles * codec::kBfpTile;
-constexpr uint32_t raw_stride = piece_tiles * codec::kTileBytes;
-constexpr uint32_t worker_pages = enc_rows * R * C;
 constexpr uint32_t worker_x = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWorkerX);
 constexpr uint32_t worker_y = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWorkerY);
 static_assert(
-    prefix > 0 && enc_rows <= codec::kMaxWaves && worker_pages <= codec::kMaxPages && wire <= NOC_MAX_BURST_SIZE);
-
-// Every hop uses the same split between direct DRAM rows and staged BFP8 rows.
-constexpr bool is_encoded(uint32_t slot) { return staged && slot % S >= prefix; }
+    waves <= codec::kMaxWaves && worker_pages <= codec::kMaxPages && wire <= NOC_MAX_BURST_SIZE);
 
 constexpr uint32_t relay_sem = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRelaySem);
 constexpr uint32_t relay_read_sem = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRelayReadSem);
@@ -67,14 +44,14 @@ FORCE_INLINE uint64_t wave_counter(uint32_t wave) {
 }
 
 // Encoder and destination use the same worker permutation. Each worker holds only
-// complete waves of the suffix, one landing page per (source chip, wave, piece).
+// complete waves, one landing page per (source chip, wave, piece).
 FORCE_INLINE uint64_t packet_address(uint32_t base, uint32_t slot, bool local, uint32_t piece) {
-    const uint32_t t = slot % S - prefix;
+    const uint32_t t = slot % S;
     const uint32_t worker = t % relay::kWorkers;
     const uint32_t x = relay::x(worker);
     const uint32_t wave = t / relay::kWorkers;
     // Owner pages immediately follow the landing pages in the same arena.
-    const uint32_t page = (local ? worker_pages : (slot / S) * enc_rows) + wave;
+    const uint32_t page = (local ? worker_pages : (slot / S) * waves) + wave;
     return get_noc_addr(
         worker_x + relay::virtual_x_offset(x),
         worker_y + relay::y(worker),

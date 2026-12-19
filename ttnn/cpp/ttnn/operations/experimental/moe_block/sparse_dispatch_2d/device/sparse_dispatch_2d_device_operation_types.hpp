@@ -6,7 +6,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <tuple>
 
 #include <tt_stl/reflection.hpp>
@@ -28,26 +27,25 @@ struct SparseDispatch2dParams {
     // payload): it determines `ports`.
     ttsl::hash::hash_t plan_key = 0;
     uint32_t group = 8;  // L1 ceiling for a reader -> sender hand-off
-    uint32_t pack = 1;   // rows a fabric packet (1 or 2)
-    bool expert_bfp8 = false;
     // Derived from the hashed fields above; not hashed itself.
     std::shared_ptr<const SparseDispatch2dPorts> ports;
 
     // (reflection / logging: the structural fields; `ports` follows from them)
-    static constexpr auto attribute_names = std::forward_as_tuple("plan_key", "group", "pack", "expert_bfp8");
-    auto attribute_values() const { return std::forward_as_tuple(plan_key, group, pack, expert_bfp8); }
+    static constexpr auto attribute_names = std::forward_as_tuple("plan_key", "group");
+    auto attribute_values() const { return std::forward_as_tuple(plan_key, group); }
 };
 
 struct SparseDispatch2dInputs {
-    Tensor xbuf;   // [1, 1, N * S, W] ROW_MAJOR, DRAM interleaved; own rows in place; written in place
+    Tensor xbuf;   // [1, 1, S, W] local BF16 rows from the head
     Tensor route;  // [1, 1, 1, RW * S] uint32 ROW_MAJOR, DRAM interleaved: the own rows' route words
     // The port cores' semaphore words (MoEBlockResources persistent words "sparse_dispatch_2d/ports/sems"): per port
     // core the three ring counters and the fence's ready word, 16 B apart. Persistent and zero between calls.
     Tensor sems;
+    Tensor packed;  // [1, 1, N * S, packed_words] DRAM pages, one per global token
     // The block's L1 arena of the call (height-sharded over the worker grid, one address on every core and chip): the
     // dispatch's CBs are its first CbSizes::arena_bytes() a port core - manifest first, then rows, meta, plan, stage,
-    // 64 B aligned. Codec workers use separate cores in this arena. Absent: static port CBs only.
-    std::optional<Tensor> arena;
+    // 64 B aligned. Codec workers use separate cores in this arena.
+    Tensor arena;
 };
 
 }  // namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d
