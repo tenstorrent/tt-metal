@@ -64,6 +64,15 @@ def _rne3(w):
     return ttnn.bitcast(ttnn.bitcast(r, ttnn.uint32), ttnn.float32)
 
 
+def rne_bf16_tt(x):
+    """fp32 TILE -> bf16, rounded to nearest-even on the bits (int32: (u + 0x7FFF + bit16(u)) & 0xFFFF0000; the sign
+    bit is untouched for finite x), independent of typecast's rounding mode (the result is exact in bf16)."""
+    u = ttnn.bitcast(ttnn.bitcast(x, ttnn.uint32), ttnn.int32)
+    odd = ttnn.bitwise_and(ttnn.bitwise_right_shift(u, 16), 1)
+    r = ttnn.bitwise_and(ttnn.add(ttnn.add(u, 0x7FFF), odd), -0x10000)  # 0xFFFF0000
+    return ttnn.typecast(ttnn.bitcast(ttnn.bitcast(r, ttnn.uint32), ttnn.float32), ttnn.bfloat16)
+
+
 MAGIC = 1.5 * 2.0**23  # (z + MAGIC) - MAGIC: z rounded to an integer, nearest-even, in one fp32 rounding (|z| < 2^22)
 
 

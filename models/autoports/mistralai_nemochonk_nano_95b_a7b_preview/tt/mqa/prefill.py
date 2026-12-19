@@ -77,6 +77,9 @@ def _prepare(mesh, block, deployed):
         wr = torch.zeros(32, 3072)
         wr[:I_H] = W["i_ww"]
         extra["i_ww_raw"] = _rep(mesh, wr.T, ttnn.bfloat16, cache_name=f"{tag}_iwwr")
+    # the key LayerNorm's weights in fp32 for NEMOCHONK_MQA_KI32 (_ln32)
+    extra["i_kn_w32"] = _rep(mesh, W["i_kn_w"].reshape(1, 1, 1, -1), ttnn.float32)
+    extra["i_kn_b32"] = _rep(mesh, W["i_kn_b"].reshape(1, 1, 1, -1), ttnn.float32)
     return dict(
         **extra,
         block=block.idx,
@@ -137,15 +140,47 @@ def _ki32() -> bool:
     return os.environ.get("NEMOCHONK_MQA_KI32", "0") != "0"
 
 
+_ONES = {}
+
+
+def _rowsum32(x):
+    """fp32 TILE [1,1,T,128] -> [1,1,T,128], every column the row sum, to ~fp32 accuracy: x split into 3 bf16 parts
+    (hi + mid + lo = x exactly), each times a 128 x 128 ones matrix (HiFi4: exact products, fp32 accumulation).
+    ttnn reductions / layer_norm truncate fp32 operands to tf32 on the FPU (decode's klnx finding)."""
+    mesh = x.device()
+    if id(mesh) not in _ONES:
+        _ONES[id(mesh)] = ttnn.from_torch(torch.ones(1, 1, I_D, I_D), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                          device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                          mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+    ones = _ONES[id(mesh)]
+    acc, r = None, x
+    for k in range(3):
+        hb = ttnn.typecast(r, ttnn.bfloat16)
+        if k < 2:
+            r = ttnn.subtract(r, ttnn.typecast(hb, ttnn.float32))
+        s = ttnn.matmul(hb, ones, dtype=ttnn.float32, compute_kernel_config=_hifi("hifi4"))
+        acc = s if acc is None else ttnn.add(acc, s)
+    return acc
+
+
+def _ln32(x, w):
+    """The indexer key LayerNorm in fp32 as the reference (golden.layernorm): mu, var by _rowsum32, the rest
+    elementwise fp32 (SFPU); weights fp32 [1,1,1,128]."""
+    mu = ttnn.multiply(_rowsum32(x), 1.0 / I_D)
+    d = ttnn.subtract(x, mu)
+    var = ttnn.multiply(_rowsum32(ttnn.multiply(d, d)), 1.0 / I_D)
+    y = ttnn.multiply(d, ttnn.rsqrt(ttnn.add(var, G.I_EPS)))
+    return ttnn.add(ttnn.multiply(y, w["i_kn_w32"]), w["i_kn_b32"])
+
+
 def _ki_normed(w, h, lin=None):
     """LayerNorm'd indexer keys [1,1,T,128] bf16 (before _idx_keys). Default: bf16 linear (hifi4) -> layer_norm.
-    NEMOCHONK_MQA_KI32=1 (opt-in): the projection stays fp32 into the layer_norm (the reference normalizes the fp32
-    projection, then rounds to bf16 before the fp8 qdq; decode's stage gets it in fp32 too), output typecast to bf16."""
+    NEMOCHONK_MQA_KI32=1 (opt-in): as the reference: fp32 projection, LayerNorm in fp32 (_ln32; ttnn.layer_norm's
+    statistics differ: ki32_t1 3 % of the fp8 keys off the reference with the bf16 or the fp32 projection), bf16 by
+    nearest-even (fp8idx.rne_bf16_tt), then the fp8 qdq."""
     if _ki32():
         kI = ttnn.linear(h, w["i_wk"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.float32)
-        kI = ttnn.layer_norm(kI, epsilon=G.I_EPS, weight=w["i_kn_w"], bias=w["i_kn_b"],
-                             compute_kernel_config=_hifi("hifi4"))
-        return ttnn.typecast(kI, ttnn.bfloat16)
+        return FX.rne_bf16_tt(_ln32(kI, w))
     if lin is None:
         kI = ttnn.linear(h, w["i_wk"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)
     else:
