@@ -573,7 +573,7 @@ void kernel_main() {
 
                 // ===== Phase 2: probs@V -> out_cur band =====
                 {
-                    DeviceZoneScopedN("S2_PV");
+                    DeviceZoneScopedN("S2_PVM");
                     qk_cb.wait_front((qg + 1) * qsb * KT_stride);
                     // out[q,vd]=Σprobs·K, V = the latent feature cols. PV reads V into srcA and
                     // probs (cb_qk_im) into srcB (operands swap); set srcA=cb_k_in, srcB=cb_qk_im.

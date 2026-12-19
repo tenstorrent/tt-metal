@@ -90,7 +90,7 @@ void kernel_main() {
     }
 #endif
     {
-        DeviceZoneScopedN("S2_RIDX");
+        DeviceZoneScopedN("S2_RIDX2");
         noc.async_read(idx, idx_cb, idx_row_bytes, {.page_id = tok}, {.offset_bytes = 0});
         noc.async_read_barrier();
     }
