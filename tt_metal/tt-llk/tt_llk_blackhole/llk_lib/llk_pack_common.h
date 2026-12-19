@@ -204,13 +204,26 @@ inline void _llk_pack_reconfig_l1_acc_(const std::uint32_t enable)
  * @tparam dim: Reduction dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
  * @tparam pack_mode: Packing layout, values = <Default/Untilize>
  * @param tensor_shape: Output face dimensions and face grid.
- * @note Untilize retains its existing row-mask configuration; face selection below is for Default only.
+ * @note Untilize supports REDUCE_ROW only, packed with two read interfaces per tile row
+ *       (num_faces_c_dim == 2, not narrow_row; dense packs two such tiles per PACR). The row table is
+ *       indexed from the start of the packer's current tile, and @ref _llk_pack_untilize_ closes every
+ *       output row with Last, so each row restarts at the first entry: the table cannot keep row 0 apart
+ *       from the other rows, and with one read interface per tile every second tile of a block lands on
+ *       the masked entry.
  * @note Pairs with @ref _llk_math_reduce_ on the math thread, whose reduced output these masks gate.
  * @note Call @ref _llk_pack_reduce_mask_clear_ to restore the default pass-through masks.
  */
 template <ReduceDim dim, PackMode pack_mode = PackMode::Default>
 inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFAULT_TENSOR_SHAPE)
 {
+    static_assert(
+        pack_mode == PackMode::Default || (pack_mode == PackMode::Untilize && dim == ReduceDim::REDUCE_ROW),
+        "Reduce masks support PackMode::Default, and PackMode::Untilize for REDUCE_ROW only");
+    if constexpr (pack_mode == PackMode::Untilize)
+    {
+        LLK_ASSERT(tensor_shape.num_faces_c_dim == 2, "Untilize reduce masks need two faces per row");
+    }
+
     ckernel::packer::pck_edge_offset_u pack_edge_offset = {.val = 0};
 
     // We initialize PCK_EDGE_OFFSET_SEC0 mask to clear out all the datums in the row
@@ -227,7 +240,8 @@ inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFA
         edge_offset_sec1_mask = 0x0001;
         if constexpr (pack_mode == PackMode::Untilize)
         {
-            row_set_mapping_1 = 0x11111111; // each packer packs 1x32 row
+            // Two read interfaces per row: [1, 0] keeps column 0 of the left face and masks the right face
+            row_set_mapping_1 = 0x11111111;
         }
         else
         {
@@ -239,16 +253,8 @@ inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFA
     {
         // PCK_EDGE_OFFSET_SEC1 mask will pass through all the datums in the row as they are
         edge_offset_sec1_mask = 0xffff;
-
-        if constexpr (pack_mode == PackMode::Untilize)
-        {
-            row_set_mapping_1 = 0x00000005; // each packer packs 1x32 row
-        }
-        else
-        {
-            // TILE_ROW_SET_MAPPING_1 configuration sets only first row to use PCK_EDGE_OFFSET_SEC1 mask
-            row_set_mapping_1 = 0x00000001; // each packer packs 1x16 row
-        }
+        // TILE_ROW_SET_MAPPING_1 configuration sets only first row to use PCK_EDGE_OFFSET_SEC1 mask
+        row_set_mapping_1 = 0x00000001; // each packer packs 1x16 row
     }
     else if constexpr (dim == ReduceDim::REDUCE_SCALAR)
     {
