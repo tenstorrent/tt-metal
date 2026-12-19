@@ -959,6 +959,21 @@
   team: models
   budget_type: unit
 
+- name: GLM-5.4 media module unit tests (1-card)
+  cmd: |
+    # The encoder service's GLM-5.4 media module: HF Glm5NextImageProcessor parity and the stored value on host, encode
+    # against the GLM-5.3-Flash vision tower at 6144 on one chip. glm5_next needs Flash's transformers pin.
+    uv pip install -r models/demos/glm53_flash/requirements.txt
+    pytest --timeout 600 models/demos/glm53_flash/tests/test_glm54_media.py
+  model: glm54
+  skus:
+    bh_p150:
+      timeout: 10
+      tier: 1
+  owner_id: U0A5V5Q9SRF # Lukasz Galas
+  team: models
+  budget_type: unit
+
 - name: MiniMax-M3 unit tests (BH Galaxy 8x4)
   cmd: |
     export TT_METAL_WATCHER=30
