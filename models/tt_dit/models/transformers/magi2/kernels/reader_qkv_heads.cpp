@@ -9,13 +9,19 @@
 // the compute kernel (bit-identical). v: this reader also copies the v head tiles (DRAM -> L1 -> DRAM, no compute)
 // into the per-segment v outputs [1, Hk, R_s, 128] (segment s = CFG sequence s: rows [0, R0T) and [R0T, RT) in row
 // tiles), its share of the Hk * RT v units dealt like the q / k units (V_TOTAL over the same MHC_NCORES cores),
-// interleaved with them.
+// interleaved with them. QKV_SPLIT: qkv in two row parts, pages from QKV_SPLIT on in the second (common arg 7;
+// split_pages.hpp).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "work_split.hpp"
+#include "split_pages.hpp"
+
+#ifndef QKV_SPLIT
+#define QKV_SPLIT 0
+#endif
 
 void kernel_main() {
     const uint32_t qkv_addr = get_common_arg_val<uint32_t>(0);
@@ -59,6 +65,7 @@ void kernel_main() {
     const uint32_t vstart = core_i * VBASE + (core_i < VREM ? core_i : VREM);
 
     const auto s_qkv = TensorAccessor(qkv_args, qkv_addr);
+    const auto s_qkv1 = TensorAccessor(qkv_args, QKV_SPLIT ? get_common_arg_val<uint32_t>(7) : qkv_addr);
     const auto s_wq = TensorAccessor(wq_args, wq_addr);
     const auto s_wk = TensorAccessor(wk_args, wk_addr);
     const auto s_cos = TensorAccessor(cos_args, cos_addr);
@@ -94,7 +101,9 @@ void kernel_main() {
             const uint32_t head = j / RTM, r = j - head * RTM;
             const uint32_t src = r * ROW_PAGES + (HH + HK) * DT + head * DT;
             for (uint32_t c = 0; c < DT; ++c) {
-                noc_async_read_page(src + c, s_qkv, v_l1 + c * BP);
+                uint32_t page = src + c;
+                const auto& s = split_part<QKV_SPLIT>(s_qkv, s_qkv1, page);
+                noc_async_read_page(page, s, v_l1 + c * BP);
             }
             noc_async_read_barrier();
             for (uint32_t c = 0; c < DT; ++c) {
@@ -121,7 +130,9 @@ void kernel_main() {
         const uint32_t src = tr * ROW_PAGES + (is_k ? HH * DT : 0) + head * DT;
         cbx.reserve_back(DT);
         for (uint32_t c = 0; c < DT; ++c) {
-            noc.async_read(s_qkv, cbx, BP, {.page_id = src + c}, {.offset_bytes = c * BP});
+            uint32_t page = src + c;
+            const auto& s = split_part<QKV_SPLIT>(s_qkv, s_qkv1, page);
+            noc.async_read(s, cbx, BP, {.page_id = page}, {.offset_bytes = c * BP});
         }
         cbcs.reserve_back(2 * DT);
         if (tr == prev_tr) {

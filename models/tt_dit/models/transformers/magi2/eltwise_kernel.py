@@ -12,6 +12,9 @@ arithmetic as the ttnn ops they replace:
   of modality k, zeros elsewhere (data movement only); `moe_kcat` the MoE layer's output-linear input.
 - `patch_rows` / `patch_row_blocks`: row-tiles of one tensor written over another's in place.
 
+Row parts: a [1, 1, R, C] tensor may be held as two [1, 1, R / 2, C] tensors of one layout (`split_pages`), read or
+written by page index (kernels/split_pages.hpp) instead of slicing or concatenating rows around the kernel.
+
 Mixed row-tiles (rows of several modalities, at the audio / text boundaries) are built from row runs by NoC copies
 (row_runs.hpp). Work unit: one (row-tile, column-tile) position, dealt over the compute grid as mhc_mix (`_plan`).
 """
@@ -53,6 +56,28 @@ def _rows(t: ttnn.Tensor) -> int:
     return rows
 
 
+def split_pages(t: ttnn.Tensor | list[ttnn.Tensor]) -> tuple[list[ttnn.Tensor], int]:
+    """A tensor or its two row parts -> (the parts, the first part's pages: the kernels' split define; 0 for one
+    tensor). The parts are [1, 1, R / 2, C] each, of one dtype, layout and memory config."""
+    parts = list(t) if isinstance(t, (list, tuple)) else [t]
+    if len(parts) == 1:
+        return parts, 0
+    a, b = parts
+    assert len(parts) == 2 and list(a.padded_shape) == list(b.padded_shape) and a.dtype == b.dtype, (
+        a.padded_shape, b.padded_shape)  # fmt: skip
+    assert a.memory_config() == b.memory_config() and not a.memory_config().is_sharded()
+    assert all(d == 1 for d in list(a.padded_shape)[:-2]) and a.shape[-2] == a.padded_shape[-2], a.shape
+    return parts, (a.padded_shape[-2] // TILE) * (a.padded_shape[-1] // TILE)
+
+
+def alloc_parts(shape, dtype, device, mc, parts: int) -> list[ttnn.Tensor]:
+    """`parts` (1 or 2) tensors holding shape's rows ([1, 1, R / parts, C] each)."""
+    shape = list(shape)
+    assert parts in (1, 2) and shape[-2] % (parts * TILE) == 0, (shape, parts)
+    rows = [*shape[:-2], shape[-2] // parts, shape[-1]]
+    return [ttnn.allocate_tensor_on_device(ttnn.Shape(rows), dtype, ttnn.TILE_LAYOUT, device, mc) for _ in range(parts)]
+
+
 def _launch(io, kernels, cbs, phash, reader_addrs, writer_addrs=None):
     """Runs a cached program: the tensors' addresses as the reader's (and the writer's) common runtime args."""
     kernels[0].common_runtime_args = [t.buffer_address() for t in reader_addrs]
@@ -64,11 +89,12 @@ def _launch(io, kernels, cbs, phash, reader_addrs, writer_addrs=None):
 
 
 def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttnn.Tensor] | None,
-               dtype=ttnn.bfloat16, *, inv_dim: float, eps: float) -> ttnn.Tensor:  # fmt: skip
+               dtype=ttnn.bfloat16, *, inv_dim: float, eps: float, parts: int = 1) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
     """x [..., R, C] bf16 or fp32, ss [..., R, 1] fp32 (row sums of squares, column 0), wb [1, 1, 32 * M, C] fp32
     (tile row k: modality k's weight (1 + w) in all 32 rows; one row is read for one-modality row-tiles), masks: M
     fp32 [1, 1, Rm, 1] 0/1 row masks (row t of x uses mask row t mod Rm), None with M = 1 ->
-    round((x * rsqrt(ss * inv_dim + eps)) * w_row) [..., R, C] in `dtype` (bf16 or fp32), x's memory config."""
+    round((x * rsqrt(ss * inv_dim + eps)) * w_row) [..., R, C] in `dtype` (bf16 or fp32), x's memory config; `parts`
+    2: as its two row parts (a list)."""
     xf32 = x.dtype == ttnn.float32
     rs = ss
     _interleaved("x", x, ttnn.float32 if xf32 else ttnn.bfloat16)
@@ -91,8 +117,9 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     assert not has_masks or (rows // TILE) % rtm == 0, (rows, rtm)
     mlist = (mlist * 3)[:3]
     device = x.device()
-    out = ttnn.allocate_tensor_on_device(x.shape, dtype, ttnn.TILE_LAYOUT, device, x.memory_config())
-    io = [x, rs, wb, *mlist[: M if has_masks else 0], out]
+    outs = alloc_parts(x.shape, dtype, device, x.memory_config(), parts)
+    out, out_split = outs[0], split_pages(outs)[1]
+    io = [x, rs, wb, *mlist[: M if has_masks else 0], *outs]
     key = (
         "norm_apply",
         id(device),
@@ -103,6 +130,7 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         has_masks,
         dtype == ttnn.bfloat16,
         xf32,
+        out_split,
         f32_bits(inv_dim),
         f32_bits(eps),
     ) + tuple(t.memory_config().buffer_type for t in [x, rs, wb, mlist[0], out])
@@ -141,7 +169,8 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
                                   common_runtime_args=[0] * 6, config=ttnn.ReaderConfigDescriptor(), defines=nd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * len(outs), config=ttnn.WriterConfigDescriptor(),
+                                  defines=wd + ([("OUT_SPLIT", str(out_split))] if out_split else [])),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_norm_apply.cpp"), core_ranges=cores,
                                   compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=compute_cfg,
                                   defines=nd),
@@ -149,7 +178,8 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686304 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    return _launch(io, kernels, cbs, phash, [x, rs, wb, *mlist], [out])
+    _launch(io, kernels, cbs, phash, [x, rs, wb, *mlist], outs)
+    return outs if parts > 1 else out
 
 
 RP_IN, RP_OUT = 0, 16
