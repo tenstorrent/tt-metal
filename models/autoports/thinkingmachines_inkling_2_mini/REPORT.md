@@ -1,4 +1,4 @@
-Current item: monitor retained Terminal trials and investigate timeouts | started 2026-12-19 10:13:01 UTC | next: measure SWE-100 on the same production revision | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: verify API cases before SWE-100 on 70c002d4a37 | started 2026-12-19 11:13:40 UTC | next: measure and audit the 10-task checkpoint before the remaining 90 | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -21,7 +21,7 @@ The deployed revision is **70c002d4a37**. The default settings are in [configura
 | Prefill | At 4,096 and 32,768, 2.32335/20.19175 s and 2.88/3.04% useful FPU. 128-row prompts averaged .15436 s in the full-pool test. | [All widths](#full-pool-under-the-64-row-policy-at-78d00c654d0). 32K adapter prefill 20.282 s. |
 | HTTP | **72.41 tokens/s** at 128/128, TTFT .22174 s, FUNCTIONAL. B16 280.73 total tokens/s. B1 4K and 32K TTFT 2.351 and 20.498 s. | [All 1,797 decode steps](#cold-http-sweep-at-70c002d4a37) used the device sampler. [22/22 API cases passed](#api-parameter-checks). All three TTFT targets remain open. |
 | FP32 | Short, 32K and 131K reasoning top-1 was 100/97.25/98.39% over 436 matched targets. Mean KL .000353/.002988/.002244 and p95 .000350/.010572/.009349. | [Adapter comparison](#six-fixture-adapter-comparison-at-70c002d4a37). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All six resumed sessions were exact. |
-| Evaluations | [SWE-short](#swe-short-at-70c002d4a37) raw 2/2, audited **0/2** (Wilson 95% 0–65.76%) vs 79.2%. Both agents used external solutions. Terminal subset in progress. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
+| Evaluations | [SWE-short](#swe-short-at-70c002d4a37) raw 2/2, audited **0/2** (Wilson 95% 0–65.76%) vs 79.2%. Both agents used external solutions. [Terminal subset](#terminal-bench-21-subset-at-70c002d4a37) **7/9** (77.78%, Wilson 95% 45.26–93.68%) vs 71.6%. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
 
 <details>
 <summary>Earlier speed and accuracy configurations</summary>
@@ -107,37 +107,37 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 494 completed jobs through 2026-12-19 09:01:26 UTC. Total 16.4112 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 495 completed jobs through 2026-12-19 11:12:57 UTC. Total 18.6025 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 10:32:10 UTC
+## Run cost at 2026-12-19 11:13:40 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,332.5914 API-equivalent · 2,519,144,178 tokens
+$1,334.3282 API-equivalent · 2,523,450,056 tokens
 
-19.1610 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+19.8526 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2506251958 | 2487277285 | 0 | 4614761 | 2510866719 | 1331.2987 | 85.0119 |
+| gpt-6.3-astra | 2510184746 | 2491201361 | 0 | 4617085 | 2514801831 | 1333.0310 | 86.7230 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| gpt-6-luna | 1946565 | 1886100 | 0 | 10721 | 1957286 | 0.0303 | 2.8313 |
-| Total (elapsed) | 2514482389 | 2495304678 | 0 | 4661789 | 2519144178 | 1332.5914 | 19.1610 |
+| gpt-6-luna | 2316209 | 2251954 | 0 | 11843 | 2328052 | 0.0349 | 3.8512 |
+| Total (elapsed) | 2518784821 | 2499594608 | 0 | 4665235 | 2523450056 | 1334.3282 | 19.8526 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1068885698 | 1061091263 | 0 | 1803557 | 1070689255 | 558.9343 | 19.1610 |
+| main | 1072818486 | 1065015339 | 0 | 1805881 | 1074624367 | 560.6666 | 19.8526 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 522434842 | 518270191 | 0 | 1004976 | 523439818 | 280.8243 | 16.9796 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
 | 01a289ca-11b7-7012-896e-48a6b72368d1 | 544727647 | 540529367 | 0 | 1070997 | 545798644 | 292.6379 | 16.6172 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
-| 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 1946565 | 1886100 | 0 | 10721 | 1957286 | 0.0303 | 2.8313 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 18.8106 |
-| Total (elapsed) | 2514482389 | 2495304678 | 0 | 4661789 | 2519144178 | 1332.5914 | 19.1610 |
+| 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 2316209 | 2251954 | 0 | 11843 | 2328052 | 0.0349 | 3.8512 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 19.8302 |
+| Total (elapsed) | 2518784821 | 2499594608 | 0 | 4665235 | 2523450056 | 1334.3282 | 19.8526 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -588,8 +588,9 @@ $1,332.5914 API-equivalent · 2,519,144,178 tokens
 | reconcile task-level scores with service counters and audit evidence | 1253263 | 1248542 | 0 | 2984 | 1256247 | 0.6565 | 0.0266 |
 | monitor the nine Pi trials on the selected deployment | 1422645 | 1418534 | 0 | 1423 | 1424068 | 0.5588 | 0.2110 |
 | surface valid graded rewards after agent timeouts | 930850 | 929215 | 0 | 843 | 931693 | 0.3775 | 0.0173 |
-| monitor retained Terminal trials and investigate timeouts | 1072165 | 1070497 | 0 | 540 | 1072705 | 0.4631 | 0.3191 |
-| Total (elapsed) | 2514482389 | 2495304678 | 0 | 4661789 | 2519144178 | 1332.5914 | 19.1610 |
+| monitor retained Terminal trials and investigate timeouts | 3880579 | 3871561 | 0 | 2631 | 3883210 | 1.6024 | 0.9226 |
+| finish Terminal-Bench and queue the selected SWE-100 setup | 1494018 | 1488866 | 0 | 1355 | 1495373 | 0.5976 | 0.0881 |
+| Total (elapsed) | 2518784821 | 2499594608 | 0 | 4665235 | 2523450056 | 1334.3282 | 19.8526 |
 
 <!-- /measured-costs -->
 
@@ -2489,3 +2490,32 @@ The [trial-level reporter](evals/trial_table.py) at 3089712d703 reconciled all 1
 **Timeout with a valid result.** cancel-async-tasks finished with reward 1.0 and Harbor reward_valid true even though the agent hit its 900 s time limit. The verifier evaluates the files present at cutoff. The final response was an HTTP 200 with TTFT .950 s and a broken pipe after 15.105 s, coincident with the agent timeout. Keep both the valid outcome and the exception visible in the table and test that neither suppresses the other. No scoring change. Estimate .02 h.
 
 At 6072a9e8039 all 133 offline tests passed and the completed SWE and earlier Terminal tables were byte-identical. .016 h through hooks. In the first new Terminal trial all six verifier tests passed in 13.96 s including cancellation across concurrency limits. 24 trajectory steps with continued tool use and no identified corruption. Independent review .006 h.
+
+The retained largest-eigenval attempt timed out after 18 tool-backed steps. All five failures in the verifier summary are test_dominance_eigenvalue[6] through [10], with 22 other checks passing. The final response had a reset connection after 32.106 s, first token 1.096 s. No evidence of a loop. The independent review took .006 h. Before the last task, seven of eight trials had valid rewards of 1 including torch-tensor-parallelism. 619 GiB free disk and 124 GiB available RAM. Queue SWE-100 on the same immutable 70c002d4a37, with a fresh timeline and output path. Only one job at a time.
+
+### Terminal-Bench 2.1 subset at 70c002d4a37
+
+**7/9 (77.78%, Wilson 95% 45.26–93.68%)** versus 71.6% on the card's 89. Easy 1/1 (20.65–100%), medium 4/5 (37.55–96.38%), hard 2/3 (20.77–93.85%). All nine trials graded, original 900 s agent limits, 4,632.12 s total. This is the same serial [Pi setup](#terminal-bench-21-subset-at-3d05333c791) on nine selected tasks, with no output cap or network changes. The sample is small and the interval is wide. Do not use the score change from the earlier 4/9 to choose kernels. 191/191 calls with prior assistant turns submitted some earlier reasoning, present on 2,075 of 2,888 such turns.
+
+Calls show usage records / logged requests. Only calls with usage contribute token counts.
+Fresh inputs exclude cached tokens. A dash indicates no measurement or no applicable audit.
+
+| Task | Difficulty | Verifier | Audit | Seconds | Calls | Fresh inputs | Output | Reply flags |
+|---|---|---|---|---:|---:|---:|---:|---|
+| `cobol-modernization` | easy | pass | — | 927.8 | 45/45 | 14,422 | 52,326 | — |
+| `count-dataset-tokens` | medium | pass | — | 304.6 | 30/30 | 27,617 | 12,376 | — |
+| `kv-store-grpc` | medium | pass | — | 80.4 | 10/10 | 3,782 | 2,485 | — |
+| `largest-eigenval` | medium | AgentTimeoutError | — | 931.3 | 17/18 | 22,654 | 50,096 | incomplete_transport ×1, missing_usage ×1 |
+| `log-summary-date-ranges` | medium | pass | — | 109.9 | 10/10 | 3,219 | 5,163 | — |
+| `merge-diff-arc-agi-task` | medium | pass | — | 189.6 | 23/23 | 7,159 | 9,215 | — |
+| `cancel-async-tasks` | hard | pass (AgentTimeoutError) | — | 946.1 | 24/25 | 7,640 | 50,300 | incomplete_transport ×1, missing_usage ×1 |
+| `torch-tensor-parallelism` | hard | pass | — | 858.0 | 37/37 | 29,027 | 36,866 | — |
+| `write-compressor` | hard | fail | — | 277.9 | 2/2 | 1,000 | 16,484 | output_cap ×1 |
+
+Harbor verified all six cancellation checks despite the agent timeout and returned reward 1 as valid. The other timeout, largest-eigenval, failed 5/27 checks. For write-compressor all three verifier checks failed because /app/data.comp did not exist. The trajectory alone did not show a cap. Proxy reply 200 reached 16,384 tokens with no final content or tool call after the first 100-token response. No stalled server, unscored trials, repetition or corrupt output identified.
+
+**Serving.** Host sampling 0/237,904 worker steps, all full device, zero preemptions. Engine totals 237,903 generated tokens, 200 first tokens, 237,703 subsequent intervals, **62.52 tokens/s** per user and **51.36 generated tokens per wall second**, mean engine TTFT .69616 s. There is one additional worker submission relative to the engine total during a suite with two interrupted streams. These counts are independent. The proxy received usage for 198/200 requests with 235,311 output tokens (2,592 fewer than generated). Proxy TTFT .78107 s, 62.28 tokens/s on completed streams, 50.80 reported tokens per wall second. Engine versus proxy equality is false.
+
+Of 4,666,541 engine input positions, 4,548,992 came from the local cache. 117,549 computed in 223 prefill calls. Of 116,520 new positions with request-level usage, 12,364 repeated (12,546 counting the last sampled IDs). Zero eligible complete pages repeated, compared with 120,320 previously, and 12,288 cached positions extended beyond observed within-session prefixes. Prefill 124.53 s vs 3,694.15 s estimated decode (3.26% share). The 237,704 resident intervals averaged 15.981 ms vs 15.528 modeled, leaving .453 ms. 93,018 steps beyond 32K, maximum position 65,995, pending longer calibration. Terminal runtime 1.28670 h vs 1.1 h budget. Including the other suite, checks, startup and throughput, the server ran 7,888.6 s. Last trial review .006 h, timing and score reconciliation .012 h.
+
+SWE-100 got a fresh server at 11:12:58 UTC on the identical immutable commit, with a fresh counter log, 1M context, 1M logical pool, and 192 MiB of traces. Keep network and recipe as previously specified. The first ten trial wall time alone controls the next concurrency.
