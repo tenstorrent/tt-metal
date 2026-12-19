@@ -223,6 +223,10 @@ DEST_RT_CT_BLOCKS = (
 ODD_REUSE_RT_CT = ((3, 3), (3, 4), (4, 3), (3, 5), (5, 3))
 ODD_REUSE_KT_DIMS = (1, 2)
 
+# Unpack MOP count max(rt, ct) = 16 on both reuse branches: zmask bits 8-15 select the context-1 replay.
+MOP_ZMASK_RT_CT = ((1, 16), (16, 1))
+MOP_ZMASK_KT_DIMS = (1, 2)
+
 
 def matmul_tile_dims(rt_ct: Iterable[tuple], kt_dims: Iterable[int]) -> List[tuple]:
     """(input_A_dimensions, input_B_dimensions) in elements for every (rt, ct) pair and kt, all in tiles."""
