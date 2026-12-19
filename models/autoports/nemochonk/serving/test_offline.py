@@ -61,6 +61,12 @@ class Offline(unittest.TestCase):
                 )
                 million_scan.configure(stage, mode)
                 self.assertTrue(stage.striped_tail)
+                edges = {
+                    "fused_twin_adjacent": "twin_rolling_adjacent",
+                    "fused_buffered_adjacent": "buffered_rolling_adjacent",
+                }
+                self.assertEqual(getattr(stage, "rolling_edges", None), "both" if mode in edges else None)
+                mode = edges.get(mode, mode)
                 buffered = mode == "buffered_rolling_adjacent"
                 self.assertEqual(getattr(stage, "relay_depth", 1), 3 if buffered else 1)
                 self.assertEqual(getattr(stage, "idle_bins", False), buffered)

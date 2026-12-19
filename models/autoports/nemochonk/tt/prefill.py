@@ -248,7 +248,7 @@ class Prefill:
                         elif model.bf16_million:
                             scan = os.environ.get("NEMO_MILLION_SCAN", "striped")
                             million_scan.configure(pair.stage, scan)
-                            if scan == "buffered_rolling_adjacent":
+                            if scan in ("buffered_rolling_adjacent", "fused_buffered_adjacent"):
                                 from .moe.ahead import workspace
 
                                 assert model.bucket == 1
@@ -269,6 +269,7 @@ class Prefill:
                         cache=cache[i],
                         table=self.table,
                         tail=pair.stage.rolling_tail,
+                        edges=getattr(pair.stage, "rolling_edges", None),
                     )
                 else:
                     op, _, _ = pair.bind_wide(
