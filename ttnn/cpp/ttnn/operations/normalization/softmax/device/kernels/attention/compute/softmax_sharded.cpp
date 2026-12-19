@@ -74,6 +74,18 @@ void sfpu_row_pass(InDFB& dfb_in_obj, OutDFB& dfb_out_obj, std::uint32_t len, Op
 }
 #endif
 
+// Makes the next `tiles` tiles of the resident input shard available and waits for them. With IN0_FROM_DM a
+// data-movement kernel pushes each row once it has zeroed the row's padding; otherwise this kernel posts the rows.
+template <typename DFB>
+ALWI void take_in0_rows(DFB& dfb_in0_obj, std::uint32_t tiles) {
+#ifndef IN0_FROM_DM
+    dfb_in0_obj.reserve_back(tiles);
+    dummy_pack(dfb_in0_obj.get_id());
+    dfb_in0_obj.push_back(tiles);
+#endif
+    dfb_in0_obj.wait_front(tiles);
+}
+
 template <
     std::uint32_t block_w,
     std::uint32_t subblock_w,
@@ -151,9 +163,10 @@ void kernel_main() {
 #endif
     DataflowBuffer dfb_max_scaler_obj(dfb::max_scaler);
     DataflowBuffer dfb_sum_scaler_obj(dfb::sum_scaler);
-    // in0 and out0 are the borrowed input / output shards and this kernel is the only producer and consumer of
-    // each (self-loop). The rows below pop in0 (which also advances to the next row) and push out0, so push
-    // each in0 row before it is read and pop each out0 row after it is written to leave both balanced.
+    // in0 and out0 are the borrowed input / output shards. This kernel is the only producer and consumer of out0
+    // (self-loop), and of in0 too unless IN0_FROM_DM, where a data-movement kernel produces in0. The rows below pop
+    // in0 (which also advances to the next row) and push out0, so each in0 row is pushed before it is read and each
+    // out0 row is popped after it is written, which leaves both balanced.
     DataflowBuffer dfb_in0_obj(dfb::in0);
     DataflowBuffer dfb_recip_sum_exps_obj(dfb::recip_sum_exps);
     DataflowBuffer dfb_out0_obj(dfb::out0);
@@ -211,9 +224,7 @@ void kernel_main() {
         pass_subblock_w < compute_kernel_lib::DEST_AUTO_LIMIT ? pass_subblock_w : compute_kernel_lib::DEST_AUTO_LIMIT;
     dfb_max_scaler_obj.wait_front(1);
     for (std::uint32_t i = 0; i < block_h; i += shk) {
-        dfb_in0_obj.reserve_back(block_w * shk);
-        dummy_pack(dfb::in0);
-        dfb_in0_obj.push_back(block_w * shk);
+        take_in0_rows(dfb_in0_obj, block_w * shk);
         dfb_mask_padded_obj.wait_front(1);
         reconfig_data_format(dfb::in0, dfb::mask_padded);
         pack_reconfig_data_format(dfb::x);
@@ -363,10 +374,7 @@ void kernel_main() {
     DataflowBuffer& dfb_src_obj = dfb_in0_obj;
 #endif
     for (std::uint32_t i = 0; i < block_h; i++) {
-        dfb_in0_obj.reserve_back(block_w);
-        dummy_pack(dfb::in0);
-        dfb_in0_obj.push_back(block_w);
-        dfb_in0_obj.wait_front(block_w);
+        take_in0_rows(dfb_in0_obj, block_w);
 #if defined(FUSED_SCALE_MASK) || defined(MASK_PADDED_DATA) || !defined(NUMERIC_STABLE)
 #ifdef FUSED_SCALE_MASK
         dfb_fused_scale_obj.wait_front(1);
@@ -493,11 +501,9 @@ void kernel_main() {
 #else
     for (std::uint32_t i = 0; i < block_h; i++) {
 #ifndef ARCH_QUASAR
-        // The in0 row is already resident in L1; advance the DFB to make it available (Quasar posted the
-        // whole shard once above). dummy_pack is a no-op on WH/BH.
-        dfb_in0_obj.reserve_back(block_w);
-        dummy_pack(dfb::in0);
-        dfb_in0_obj.push_back(block_w);
+        // The in0 row is already resident in L1; make it available (Quasar posted the whole shard once above).
+        // dummy_pack is a no-op on WH/BH.
+        take_in0_rows(dfb_in0_obj, block_w);
 #endif
 #ifdef FUSED_SCALE_MASK
 #ifdef ARCH_QUASAR

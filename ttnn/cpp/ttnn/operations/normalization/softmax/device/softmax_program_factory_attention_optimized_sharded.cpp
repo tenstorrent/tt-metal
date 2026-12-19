@@ -136,6 +136,7 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
     // ---- Resource names (program-scope; local to avoid unity-build symbol clashes) ----
     const KernelSpecName READER{"reader"};
     const KernelSpecName COMPUTE{"compute"};
+    const KernelSpecName ZERO_PADDING{"zero_padding"};
 
     const TensorParamName SRC{"src"};
     const TensorParamName DST{"dst"};
@@ -282,6 +283,15 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
         compute_defines["ROWS_PER_PASS"] = std::to_string(rows_per_pass);
     }
     compute_defines["ENABLE_FP32_DEST_ACC"] = fp32_dest_acc_en ? "1" : "0";
+    // NaN or inf in the padding would turn the -inf padding mask into NaN, so a second data-movement kernel zeroes
+    // the padding columns of each row's last tile and hands the rows to the compute one at a time. Block-float tiles
+    // can't hold inf or NaN; Quasar keeps the compute posting the whole shard up front.
+    const bool zero_padding = mask_padded_data && arch != tt::ARCH::QUASAR &&
+                              (in0_cb_data_format == tt::DataFormat::Float32 ||
+                               in0_cb_data_format == tt::DataFormat::Float16_b);
+    if (zero_padding) {
+        compute_defines["IN0_FROM_DM"] = "1";
+    }
     if (fp32_sfpu_pre_exp) {
         compute_defines["FP32_SFPU_PRE_EXP"] = "1";
     }
@@ -356,7 +366,6 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
 
     // ---- Compute kernel ----
     Group<DFBBinding> compute_bindings = {
-        DFBBinding{.dfb_spec_name = IN0, .accessor_name = "in0", .endpoint_type = DFBEndpointType::PRODUCER},
         DFBBinding{.dfb_spec_name = IN0, .accessor_name = "in0", .endpoint_type = DFBEndpointType::CONSUMER},
         DFBBinding{
             .dfb_spec_name = MAX_SCALER, .accessor_name = "max_scaler", .endpoint_type = DFBEndpointType::CONSUMER},
@@ -375,6 +384,10 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
             .accessor_name = "recip_sum_exps",
             .endpoint_type = DFBEndpointType::CONSUMER},
     };
+    if (!zero_padding) {
+        compute_bindings.push_back(
+            DFBBinding{.dfb_spec_name = IN0, .accessor_name = "in0", .endpoint_type = DFBEndpointType::PRODUCER});
+    }
     auto add_self_loop = [&](const DFBSpecName& name, const char* accessor) {
         compute_bindings.push_back(
             DFBBinding{.dfb_spec_name = name, .accessor_name = accessor, .endpoint_type = DFBEndpointType::PRODUCER});
@@ -454,12 +467,31 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
         tensor_parameters.push_back(TensorParameter{.unique_id = MASK, .spec = tensor_args.mask->tensor_spec()});
     }
 
+    Group<KernelSpec> kernels = {reader, compute};
+    Group<KernelSpecName> work_unit_kernels = {READER, COMPUTE};
+    if (zero_padding) {
+        kernels.push_back(KernelSpec{
+            .unique_id = ZERO_PADDING,
+            .source = std::string(SOFTMAX_KERNEL_PATH_ATTENTION) + "/dataflow/zero_padding_sharded_sm.cpp",
+            .dfb_bindings = {DFBBinding{
+                .dfb_spec_name = IN0, .accessor_name = "in0", .endpoint_type = DFBEndpointType::PRODUCER}},
+            .compile_time_args =
+                {{"block_h", program_config.block_h},
+                 {"block_w", program_config.block_w},
+                 {"num_datum_padded", num_datum_padded},
+                 {"tile_hw", tile_hw}},
+            .hw_config = ttnn::create_writer_datamovement_config(),
+        });
+        work_unit_kernels.push_back(ZERO_PADDING);
+    }
+
     Group<WorkUnitSpec> work_units;
-    work_units.push_back(WorkUnitSpec{.name = "wu", .kernels = {READER, COMPUTE}, .target_nodes = all_device_cores});
+    work_units.push_back(
+        WorkUnitSpec{.name = "wu", .kernels = std::move(work_unit_kernels), .target_nodes = all_device_cores});
 
     ProgramSpec spec{
         .name = "softmax_attention_optimized_sharded",
-        .kernels = {reader, compute},
+        .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dfbs),
         .tensor_parameters = std::move(tensor_parameters),
         .work_units = std::move(work_units),
