@@ -248,6 +248,14 @@ class NemoChonk:
         X = Streams.from_embedding(self.embed(idt))
         ttnn.deallocate(idt)
         gstate, mcache = self.caches["gdp"], self.caches["mqa"]
+        # MoE valid mask (moe.prefill.valid_mask, default on after job moe_vmask): the rows' inner pads [o + T, o + Tp)
+        # get no experts and a zero routed output, as the pass's tail past `off` (n_valid)
+        from .moe.prefill import valid_mask
+
+        v = torch.zeros(Tt, dtype=torch.int32)
+        for o, T, _ in segs:
+            v[o: o + T] = 1
+        vt = valid_mask(self.mesh, v)
 
         def block_reads(gl, b):
             return [(gl.mix_read, gl.mix_norm)] + ([(gl.sc_read, gl.sc_norm)] if b.ffn == "moe" else [])
@@ -290,7 +298,7 @@ class NemoChonk:
                 continue
             (g,) = X.write_read(gl.mix_write, y, [(gl.ffn_read, gl.ffn_norm)])
             ttnn.deallocate(y)
-            z = fw(g) if b.ffn == "dense" else self.moe.moe_prefill(fw, g, u, n_valid=off)
+            z = fw(g) if b.ffn == "dense" else self.moe.moe_prefill(fw, g, u, n_valid=off, valid=vt)
             z = all_reduce(z)
             pend = X.write_read(gl.ffn_write, z, nxt)
             ttnn.deallocate(z)
@@ -302,6 +310,7 @@ class NemoChonk:
         out = [next(hs) if wh else None for (*_, wh) in rows]
         for x in X.xs:
             ttnn.deallocate(x)
+        ttnn.deallocate(vt)
         return out
 
     def logits_rows(self, rows: dict, nrows: int, out=None):
