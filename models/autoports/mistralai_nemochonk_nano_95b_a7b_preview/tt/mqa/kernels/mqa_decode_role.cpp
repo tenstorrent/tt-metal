@@ -180,7 +180,12 @@ constexpr bool EXP_NSPLIT = NAMED("EXP_NSPLIT") != 0;
 // 0..7 (bf16), out tile 0 face 0 rows 0..3 (bf16)
 constexpr bool EXP_DBGO = NAMED("EXP_DBGO") != 0;
 constexpr bool EXP_KLNX3 = NAMED("EXP_KLNX3") != 0;  // klnx with 3 bf16 parts (opt-in)
-constexpr bool EXP_KX = NAMED("EXP_KX") != 0;  // kring: spill only the keys past the ring (opt-in)
+constexpr bool EXP_KX = NAMED("EXP_KX") != 0;
+// qlnx (opt-in, landing mode): the q-LayerNorm path in fp32. The h^2 views as exact bf16 hi / lo pairs (not bf16
+// rounded), the h-statistics partials split hi / lo before each row-sum matmul (srcA / srcB keep tf32 bits only),
+// rstd and mu rstd through cb_corr as hi rows 0..15 / lo rows 16..31, and c1 / c2 as bf16 hi / lo (const rows
+// 16..31). Each source alone flipped 1-9 of the 512 e4m3 qI values per row (host emulation, mqa_diag SC8 rows)
+constexpr bool EXP_QLNX = NAMED("EXP_QLNX") != 0;  // kring: spill only the keys past the ring (opt-in)
 // mesh-output rounding to 1+6 bits via bf16 with ties to even (mqa_sfpu::round_r7_even); off: ties away straight from
 // fp32 (biased at t < 32). Default since mqa_r7e at 6be4517dda7 (NEMO_MQA_EXP=nor7even: the old rounding)
 constexpr bool EXP_R7EVEN = NAMED("EXP_R7EVEN") != 0;
@@ -223,6 +228,8 @@ constexpr bool PT16 = KRING && NAMED("PT16") != 0;
 // lo, w_hi r_hi + w_hi r_lo + w_lo r_hi. Not built with spec or nsplit (decode.py raises)
 constexpr bool EXP_SEL24 = NAMED("EXP_SEL24") != 0;
 static_assert(!(EXP_SEL24 && (EXP_SPEC || EXP_NSPLIT)), "sel24 is not built with spec / nsplit");
+static_assert(!EXP_QLNX || (IN_LAND && RR <= 8 && 2 * NW <= 32 && (T3 + G - 1) / G <= 16),
+              "qlnx: landing mode, users in rows 0..7, hi / lo rows of the leader's stats, 2 squares pages per view");
 template <bool B> struct KeyT { using t = uint16_t; };
 template <> struct KeyT<true> { using t = uint32_t; };
 using key_t = typename KeyT<EXP_SEL24>::t;
@@ -457,6 +464,18 @@ NL_FN NL_round_bf16(uint32_t d) {
 NL_FN NL_round_bf16_rows16(uint32_t d) {
     MATH((mqa_sfpu::round_bf16_init()));
     MATH((mqa_sfpu::round_bf16_rows16(d)));
+}
+NL_FN NL_split_bf16(uint32_t d) {
+    MATH((mqa_sfpu::round_bf16_init()));
+    MATH((mqa_sfpu::split_bf16_tile(d)));
+}
+NL_FN NL_split_half(uint32_t d) {
+    MATH((mqa_sfpu::round_bf16_init()));
+    MATH((mqa_sfpu::split_half_tile(d)));
+}
+NL_FN NL_fold_half(uint32_t d) {
+    MATH((mqa_sfpu::round_bf16_init()));
+    MATH((mqa_sfpu::fold_half_tile(d)));
 }
 ALWI void matmul_init_hf2(uint32_t in0, uint32_t in1, uint32_t transpose = 0) {
     MATH((llk_math_matmul_init<MathFidelity::HiFi2, MM_THROTTLE>(in0, in1, transpose)));
@@ -1005,7 +1024,8 @@ void kernel_main() {
             const uint32_t zt = base_of(cb_const) + K_ZERO * 2048;
             for (uint32_t tl = 0; tl < 2; ++tl) {
                 for (uint32_t half = 0; half < 2; ++half) {
-                    const uint32_t r0 = (NW > 16 * half) ? NW : 16 * half;
+                    constexpr uint32_t NWR = EXP_QLNX ? 2 * NW : NW;  // rows the cores write (qlnx: hi, lo)
+                    const uint32_t r0 = (NWR > 16 * half) ? NWR : 16 * half;
                     if (r0 < 16 * half + 16) {
                         for (uint32_t f = 0; f < 2; ++f) {
                             l1copy(mb + tl * 4096 + (2 * half + f) * 1024 + (r0 - 16 * half) * 64, zt, (16 * half + 16 - r0) * 64);
@@ -1023,6 +1043,12 @@ void kernel_main() {
                 const uint32_t dst = base_of(cb_M) + tl * 4096 + tofs(g, 0, 4);
                 noc_async_write(src, peer_addr(0, dst), 64);
                 noc_async_write(src, peer_addr(0, dst + 1024), 64);
+                if constexpr (EXP_QLNX) {  // the lo sums (row 8 + r) -> row NW + g
+                    const uint32_t slo = zb + tl * 4096 + tofs(8 + r, 0, 4);
+                    const uint32_t dlo = base_of(cb_M) + tl * 4096 + tofs(NW + g, 0, 4);
+                    noc_async_write(slo, peer_addr(0, dlo), 64);
+                    noc_async_write(slo, peer_addr(0, dlo + 1024), 64);
+                }
             }
             noc_async_write_barrier();
             noc_semaphore_inc(peer_addr(0, get_semaphore(s_stat)), 1);
@@ -2077,10 +2103,19 @@ void kernel_main() {
             for (uint32_t i = 0; i < nst; ++i) {
                 NL_tile_regs_acquire();
                 mul_tiles(cb_kvrm, cb_kvrm, i, i, 0);
-                NL_round_bf16(0);
+                if constexpr (EXP_QLNX) {  // the exact square as bf16 hi (page 2i) + lo (page 2i + 1)
+                    NL_split_bf16(0);
+                } else {
+                    NL_round_bf16(0);
+                }
                 NL_tile_regs_commit();
                 NL_tile_regs_wait();
-                NL_pack_tile(0, cb_kv, i);
+                if constexpr (EXP_QLNX) {
+                    NL_pack_tile(0, cb_kv, 2 * i);
+                    NL_pack_tile(1, cb_kv, 2 * i + 1);
+                } else {
+                    NL_pack_tile(0, cb_kv, i);
+                }
                 NL_tile_regs_release();
             }
             NL_cb_push_back(cb_kv, 32);
@@ -2095,8 +2130,13 @@ void kernel_main() {
             }
             NL_reconfig_data_format(cb_kv, cb_const);
             NL_matmul_init(cb_const, cb_kv, 0);
-            for (uint32_t i = 0; i < nst; ++i) {
+            for (uint32_t i = 0; i < (EXP_QLNX ? 2 * nst : nst); ++i) {
                 NL_matmul_tiles(cb_const, cb_kv, K_SELR, i, 1);
+            }
+            if constexpr (EXP_QLNX) {  // the partials (rows 0..7: users, RR <= 8): hi, lo into rows 8..15
+                MATH((mqa_sfpu::round_bf16_init()));
+                MATH((mqa_sfpu::split_rows_tile<4, 4>(0)));
+                MATH((mqa_sfpu::split_rows_tile<4, 4>(1)));
             }
             NL_tile_regs_commit();
             NL_tile_regs_wait();
@@ -2114,6 +2154,11 @@ void kernel_main() {
             NL_tile_regs_acquire();
             NL_matmul_tiles(cb_corr, cb_const, 0, K_ONES, 0);
             NL_matmul_tiles(cb_corr, cb_const, 1, K_ONES, 1);
+            if constexpr (EXP_QLNX) {  // row r (hi sums) + row 8 + r (lo sums) -> hi in row r, lo in row 8 + r
+                MATH((mqa_sfpu::round_bf16_init()));
+                MATH((mqa_sfpu::split_rows_fold_tile<4, 4>(0)));
+                MATH((mqa_sfpu::split_rows_fold_tile<4, 4>(1)));
+            }
             NL_tile_regs_commit();
             NL_tile_regs_wait();
             NL_pack_tile(0, cb_mx, 0);
@@ -2146,6 +2191,10 @@ void kernel_main() {
             rsqrt_tile(1);
             NL_mul_binary_tile_init();
             NL_mul_binary_tile(0, 1, 0);  // mu rstd
+            if constexpr (EXP_QLNX) {  // hi rows 0..15, lo rows 16..31 (every element holds the value)
+                NL_split_half(0);
+                NL_split_half(1);
+            }
             NL_tile_regs_commit();
             NL_tile_regs_wait();
             NL_pack_tile(1, cb_corr, 0);  // rstd
@@ -2177,6 +2226,11 @@ void kernel_main() {
             NL_reconfig_data_format_srca(cb_const);
             NL_copy_init(cb_const);
             NL_copy_tile(cb_const, K_C1, 3);
+            if constexpr (EXP_QLNX) {  // rows 0..15 += rows 16..31: rstd, mu rstd, c1 in fp32
+                NL_fold_half(1);
+                NL_fold_half(2);
+                NL_fold_half(3);
+            }
             NL_mul_binary_tile_init();
             NL_mul_binary_tile(0, 1, 0);
             NL_mul_binary_tile(3, 2, 3);
@@ -2184,6 +2238,9 @@ void kernel_main() {
             NL_sub_binary_tile(0, 3, 0);
             NL_copy_init(cb_const);
             NL_copy_tile(cb_const, K_C2, 1);
+            if constexpr (EXP_QLNX) {
+                NL_fold_half(1);
+            }
             NL_add_binary_tile_init();
             NL_add_binary_tile(0, 1, 0);
             if constexpr (!FP8IDX) {

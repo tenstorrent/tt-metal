@@ -76,7 +76,7 @@ def ln_consts(W, wqi=None):
                 kg=W["i_kn_w"].float(), kb=W["i_kn_b"].float())
 
 
-def const_tiles(R: int = 1, ln=None) -> torch.Tensor:
+def const_tiles(R: int = 1, ln=None, qlnx: bool = False) -> torch.Tensor:
     """[N_CONST*32, 32] bf16 constant tiles (mqa_decode_common.hpp K_*); R = rows per landing tile (rows_for(B)),
     ln = ln_consts(...) of the layer (landing mode; zeros otherwise)."""
     t = torch.zeros(N_CONST, 32, 32)
@@ -90,6 +90,10 @@ def const_tiles(R: int = 1, ln=None) -> torch.Tensor:
             for h in range(4):
                 t[HP["K_C1"], 4 * k + h] = ln["c1"][128 * h + 32 * k: 128 * h + 32 * k + 32]
                 t[HP["K_C2"], 4 * k + h] = ln["c2"][128 * h + 32 * k: 128 * h + 32 * k + 32]
+                if qlnx:  # bf16 lo parts in rows 16..31 (the stage folds them into rows 0..15: c1 / c2 to 16 bits)
+                    for key in ("K_C1", "K_C2"):
+                        v = ln["c1" if key == "K_C1" else "c2"][128 * h + 32 * k: 128 * h + 32 * k + 32].float()
+                        t[HP[key], 16 + 4 * k + h] = v - v.bfloat16().float()
                 t[HP["K_PT0"] + k, h, 4 * k + h] = 1
         t[HP["K_KG"], :4] = ln["kg"].reshape(4, 32)
         t[HP["K_KB"], :4] = ln["kb"].reshape(4, 32)
@@ -251,7 +255,7 @@ class MQADecode:
         self.land_mode = land is not None
         if self.land_mode:
             assert ln is not None, "landing mode needs the layer's LayerNorm constants (ln_consts)"
-            self.const_t = ttnn.from_torch(const_tiles(self.R, ln), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+            self.const_t = ttnn.from_torch(const_tiles(self.R, ln, "qlnx" in os.environ.get("NEMO_MQA_EXP", "").split(",")), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                            device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         else:
@@ -395,7 +399,7 @@ class MQADecode:
         self.out_incs = min(G, 8) if "mcomb" in exp else 1
         # lscale: default since mqa_decode_test at b4ce6093d78 (NEMO_MQA_EXP=nolscale for the old path); mask (NoC-copy
         # mask build): default since mqa_flags / mqa_times at 7a1a576e6d0 (nomask: the store loop)
-        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("nomask" not in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), EXP_NSPLIT=int("nsplit" in exp), EXP_DBGO=int("dbgo" in exp and debug), EXP_R7EVEN=int("nor7even" not in exp), FP8IDX=int(fp8), KRING=int(self.kring), PT16=int(self.pt16), EXP_SEL24=int(self.sel24), EXP_QFAST=int("noqfast" not in exp), EXP_SCAN4=int("scan4" in exp), EXP_KLNX=int("noklnx" not in exp), EXP_KLNX3=int("klnx3" in exp), EXP_KX=int("kx" in exp and self.kring), KL1=self.kl1, KDUMP=int(debug), DBGW=getattr(self, "dbgw", 16 + SELCAP), IDXB=int(getattr(C, "IDX_TILE_BYTES", 1088)), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
+        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("nomask" not in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), EXP_NSPLIT=int("nsplit" in exp), EXP_DBGO=int("dbgo" in exp and debug), EXP_R7EVEN=int("nor7even" not in exp), FP8IDX=int(fp8), KRING=int(self.kring), PT16=int(self.pt16), EXP_SEL24=int(self.sel24), EXP_QFAST=int("noqfast" not in exp), EXP_SCAN4=int("scan4" in exp), EXP_KLNX=int("noklnx" not in exp), EXP_KLNX3=int("klnx3" in exp), EXP_KX=int("kx" in exp and self.kring), EXP_QLNX=int("qlnx" in exp and land is not None), KL1=self.kl1, KDUMP=int(debug), DBGW=getattr(self, "dbgw", 16 + SELCAP), IDXB=int(getattr(C, "IDX_TILE_BYTES", 1088)), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
                      G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
                      o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
 

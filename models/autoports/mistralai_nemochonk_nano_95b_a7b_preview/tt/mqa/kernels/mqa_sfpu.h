@@ -129,6 +129,80 @@ inline void split3_rows_tile(uint32_t dst_index) {
     _llk_math_eltwise_unary_sfpu_params_(calculate_split3_rows<K, FOLD>, dst_index, VectorMode::R);
 }
 
+// qlnx: x -> bf16 hi (low 16 bits cleared) in place, lo = x - hi into the next DEST tile. For a product of two bf16
+// values (<= 16 significant bits) both parts are exact bf16 values: a bf16 pack of each is exact
+inline void calculate_split_bf16() {
+#pragma GCC unroll 0
+    for (int d = 0; d < 8; d++) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vFloat h = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(x) & sfpi::vInt(0xFFFF0000u));
+        sfpi::dst_reg[32] = x - h;
+        sfpi::dst_reg[0] = h;
+        sfpi::dst_reg++;
+    }
+}
+
+inline void split_bf16_tile(uint32_t dst_index) {
+    _llk_math_eltwise_unary_sfpu_params_(calculate_split_bf16, dst_index, VectorMode::RC);
+}
+
+// qlnx: per face (0, 1), rows [0, 2K) = their sum with rows [2O, 2O + 2K) (a row-sum matmul's outputs of hi and lo
+// rows), then split again: hi (exact in tf32) in place, lo into rows [2O, 2O + 2K)
+template <int K, int O>
+inline void calculate_split_rows_fold() {
+    static_assert(K <= O && K + O <= 8, "inside the face");
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; d++) {
+        if (d < K) {
+            sfpi::vFloat x = sfpi::dst_reg[0];
+            sfpi::vFloat y = sfpi::dst_reg[O];
+            x = x + y;
+            sfpi::vFloat h = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(x) & sfpi::vInt(0xFFFFE000u));
+            sfpi::dst_reg[O] = x - h;
+            sfpi::dst_reg[0] = h;
+        }
+        sfpi::dst_reg++;
+    }
+}
+
+template <int K, int O>
+inline void split_rows_fold_tile(uint32_t dst_index) {
+    _llk_math_eltwise_unary_sfpu_params_(calculate_split_rows_fold<K, O>, dst_index, VectorMode::R);
+}
+
+// qlnx: rows 0..15 += rows 16..31 (faces 0, 1 += faces 2, 3: a bf16 hi / lo constant pair), rows 16..31 -> 0
+inline void calculate_fold_half() {
+#pragma GCC unroll 0
+    for (int d = 0; d < 8; d++) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vFloat y = sfpi::dst_reg[16];
+        sfpi::dst_reg[0] = x + y;
+        sfpi::dst_reg[16] = sfpi::vFloat(0.0f);
+        sfpi::dst_reg++;
+    }
+}
+
+inline void fold_half_tile(uint32_t dst_index) {
+    _llk_math_eltwise_unary_sfpu_params_(calculate_fold_half, dst_index, VectorMode::R);
+}
+
+// qlnx: rows 0..15 -> hi (exact in tf32) in place, rows 16..31 = x - hi of rows 0..15 (a value read back through
+// srcA from an fp32 CB keeps tf32 bits only; fold_half_tile after the copy restores the fp32 value)
+inline void calculate_split_half() {
+#pragma GCC unroll 0
+    for (int d = 0; d < 8; d++) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vFloat h = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(x) & sfpi::vInt(0xFFFFE000u));
+        sfpi::dst_reg[16] = x - h;
+        sfpi::dst_reg[0] = h;
+        sfpi::dst_reg++;
+    }
+}
+
+inline void split_half_tile(uint32_t dst_index) {
+    _llk_math_eltwise_unary_sfpu_params_(calculate_split_half, dst_index, VectorMode::R);
+}
+
 // tile dst_index -> hi, tile dst_index + 1 -> lo
 inline void split_tf32_tile(uint32_t dst_index) {
     _llk_math_eltwise_unary_sfpu_params_(calculate_split_tf32, dst_index, VectorMode::RC);
