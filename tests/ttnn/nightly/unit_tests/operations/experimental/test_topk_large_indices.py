@@ -2253,3 +2253,155 @@ def test_oracle_rejects_a_wrong_answer(expect_error, indices, message):
     row = torch.tensor([1.0, 3.0, 3.0, float("-inf"), 2.0, 3.0], dtype=torch.bfloat16)
     with expect_error(AssertionError, message):
         assert_topk_exact(row, indices, 6, k=len(indices))
+
+
+# Per-row valid_length_tensor: one UINT32 length per input row, shape [1, 1, 1, rows], row r uses element r.
+def _make_per_row_length_metadata(device, lengths: list[int]) -> ttnn.Tensor:
+    tensor = torch.tensor(lengths, dtype=torch.int64).reshape(1, 1, 1, len(lengths))
+    return ttnn.from_torch(
+        tensor, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+
+
+@pytest.mark.parametrize("offset", [0, 32], ids=["off0", "off32"])
+@pytest.mark.parametrize("num_rows", [2, 8, 32])
+@pytest.mark.parametrize("k", [512, 1024])
+def test_topk_large_indices_per_row_valid_length_matches_torch(device, k, num_rows, offset):
+    n = 32768
+    generator = torch.Generator().manual_seed(1234 + num_rows + offset)
+    torch_input = torch.randn((num_rows, n), generator=generator).to(torch.bfloat16)
+    # The tensor holds len, the op searches [0, len + offset); len + offset stays within the row.
+    lengths = torch.randint(k, n - 32 + 1, (num_rows,), generator=generator).tolist()
+
+    tt_indices = ttnn.experimental.topk_large_indices(
+        _to_device(torch_input, device),
+        k=k,
+        valid_length_tensor=_make_per_row_length_metadata(device, lengths),
+        valid_length_offset=offset,
+    )
+    _assert_index_metadata(tt_indices, [num_rows, k])
+    indices = ttnn.to_torch(tt_indices, dtype=torch.uint32).to(torch.int64).reshape(num_rows, k)
+    # Random data has ties, so compare the values gathered by the returned indices, not the indices.
+    for row, length in enumerate(lengths):
+        bound = length + offset
+        row_indices = indices[row]
+        assert row_indices.min() >= 0
+        assert row_indices.max() < bound, f"row {row} returned an index outside its valid prefix [0, {bound})"
+        assert row_indices.unique().numel() == k
+        prefix = torch_input[row, :bound].float()
+        ref_values, _ = torch.topk(prefix, k, dim=-1, largest=True, sorted=True)
+        actual_values = torch.gather(prefix, dim=-1, index=row_indices)
+        assert_equal(actual_values, ref_values)
+
+
+def _assert_prefix_topk(torch_input, indices, lengths, k, offset=0, what=""):
+    """Each row's indices lie in [0, length + offset), are distinct, and gather the torch top-k values."""
+    for row, length in enumerate(lengths):
+        bound = length + offset
+        row_indices = indices[row]
+        assert row_indices.min() >= 0, f"{what} row {row}: negative index"
+        assert row_indices.max() < bound, f"{what} row {row} returned an index outside its valid prefix [0, {bound})"
+        assert row_indices.unique().numel() == k, f"{what} row {row}: indices are not distinct"
+        prefix = torch_input[row, :bound].float()
+        ref_values, _ = torch.topk(prefix, k, dim=-1, largest=True, sorted=True)
+        assert_equal(torch.gather(prefix, dim=-1, index=row_indices), ref_values)
+
+
+def _per_row_host(lengths: list[int]) -> ttnn.Tensor:
+    return ttnn.from_torch(
+        torch.tensor(lengths, dtype=torch.int64).reshape(1, 1, 1, len(lengths)),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+    )
+
+
+def test_topk_large_indices_scalar_per_row_scalar_cache_transitions(device):
+    """scalar A -> per-row B (unequal) -> scalar C (a NEW buffer, a different value). Each call matches torch, and
+    call 3 reuses the program call 1 built. The program hash does not distinguish a one-element length tensor from a
+    per-row one (the row count is a runtime property), so call 2 reuses it as well."""
+    num_rows, n, k = 8, 32768, 512
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    generator = torch.Generator().manual_seed(77)
+    torch_input = torch.randn((num_rows, n), generator=generator).to(torch.bfloat16)
+    tt_input = _to_device(torch_input, device)
+
+    def run(length_tensor):
+        out = ttnn.experimental.topk_large_indices(tt_input, k=k, valid_length_tensor=length_tensor)
+        return ttnn.to_torch(out, dtype=torch.uint32).to(torch.int64).reshape(num_rows, k)
+
+    len_a, len_c = 20000, 9000
+    row_lengths = [600, 5000, 32000, 1024, 12345, 700, 32768 - 32, 2222]
+    assert len(set(row_lengths)) == num_rows
+
+    entries = []
+    _assert_prefix_topk(
+        torch_input, run(_make_valid_length_metadata(device, len_a)), [len_a] * num_rows, k, what="call1"
+    )
+    entries.append(device.num_program_cache_entries())
+    _assert_prefix_topk(
+        torch_input, run(_make_per_row_length_metadata(device, row_lengths)), row_lengths, k, what="call2"
+    )
+    entries.append(device.num_program_cache_entries())
+    _assert_prefix_topk(
+        torch_input, run(_make_valid_length_metadata(device, len_c)), [len_c] * num_rows, k, what="call3"
+    )
+    entries.append(device.num_program_cache_entries())
+    logger.info(f"program cache entries after scalar / per-row / scalar calls: {entries}")
+
+    assert entries[2] == entries[0], f"call 3 (new scalar buffer) added program entries: {entries}"
+    assert entries[1] == entries[0], f"scalar and per-row lengths hash apart (call 2 added an entry): {entries}"
+
+
+@pytest.mark.parametrize("k", [512, 1024])
+def test_topk_large_indices_per_row_trace_replay_updates_lengths(device, k):
+    """A traced call reads its per-row lengths from a persistent device tensor, so overwriting that tensor in place
+    must change every row's bound on the next replay."""
+    device.enable_program_cache()  # earlier cache tests disable it, and a trace needs a cached program
+    num_rows, n = 8, 32768
+    generator = torch.Generator().manual_seed(4321 + k)
+    torch_input = torch.randn((num_rows, n), generator=generator).to(torch.bfloat16)
+    tt_input = _to_device(torch_input, device)
+
+    lengths_first = [k, 5000, 32000, k + 7, 12345, 700 + k, n - 32, 2222 + k]
+    lengths_second = [n - 32, k + 1, 9000, 20000, 1500 + k, 31000, k + 100, 4096 + k]
+    assert all(k <= v <= n - 32 for v in lengths_first + lengths_second)
+    assert all(a != b for a, b in zip(lengths_first, lengths_second))
+
+    persistent = _make_per_row_length_metadata(device, lengths_first)
+    ttnn.experimental.topk_large_indices(tt_input, k=k, valid_length_tensor=persistent)  # warm up (compile)
+    ttnn.synchronize_device(device)
+
+    trace_id = None
+    trace_capture_ended = False
+    try:
+        trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+        traced_output = ttnn.experimental.topk_large_indices(tt_input, k=k, valid_length_tensor=persistent)
+        ttnn.end_trace_capture(device, trace_id, cq_id=0)
+        trace_capture_ended = True
+        ttnn.synchronize_device(device)
+
+        for step, lengths in enumerate([lengths_first, lengths_second, lengths_first]):
+            ttnn.copy_host_to_device_tensor(_per_row_host(lengths), persistent)
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+            indices = ttnn.to_torch(traced_output, dtype=torch.uint32).to(torch.int64).reshape(num_rows, k)
+            _assert_prefix_topk(torch_input, indices, lengths, k, what=f"replay {step}")
+    finally:
+        if trace_id is not None:
+            try:
+                if not trace_capture_ended:
+                    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+            finally:
+                ttnn.release_trace(device, trace_id)
+
+
+def test_topk_large_indices_per_row_valid_length_rejects_block_max_tensor(device, expect_error):
+    num_rows, n = 2, 32768
+    torch_input = torch.randn((num_rows, n)).to(torch.bfloat16)
+    with expect_error(RuntimeError, "single-level path only"):
+        ttnn.experimental.topk_large_indices(
+            _dev(torch_input.reshape(1, 1, num_rows, n), device),
+            k=512,
+            valid_length_tensor=_make_per_row_length_metadata(device, [1024, 2048]),
+            block_max_tensor=_maxima(device, torch_input),
+        )
