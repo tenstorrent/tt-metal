@@ -103,7 +103,7 @@ def test_gemma4_host_seed_manager_seeds_every_drawing_step():
         assert push is not None and all(0 < seed < MAX_UINT32 for seed in push)
     assert len(set(pushes)) == len(pushes), "each step must push fresh seeds"
     assert manager.pushed == [list(push) for push in pushes]
-    assert manager.has_active_request_seed()
+    assert manager.host_seeded_draw and not manager.has_active_request_seed()
 
 
 def test_gemma4_host_seed_manager_keeps_the_stock_path_for_force_argmax():
@@ -115,7 +115,7 @@ def test_gemma4_host_seed_manager_keeps_the_stock_path_for_force_argmax():
     assert all(0 < seed < MAX_UINT32 for seed in first)
     assert manager.get_new_values([0, 1, 2, 3]) == (MAX_UINT32,) * 4
     assert manager.get_new_values([0, 1, 2, 3]) is None
-    assert not manager.has_active_request_seed()
+    assert not manager.has_active_request_seed() and not manager.host_seeded_draw
 
 
 def test_gemma4_host_seed_manager_transitions():
@@ -134,7 +134,8 @@ def test_gemma4_host_seed_manager_transitions():
     assert manager.get_new_values([0])[0] == _hash_request_seed_to_device_seed(42, 0)  # explicit seed: stock path
     manager.deactivate_slots_except([])
     after = manager.get_new_values([0, 1, 2, 3])
-    assert all(0 < seed < MAX_UINT32 for seed in after) and manager.has_active_request_seed()
+    assert all(0 < seed < MAX_UINT32 for seed in after)
+    assert manager.host_seeded_draw and not manager.has_active_request_seed()
     prefill = manager.get_new_values([2], replicate_seeds=True)
     assert all(0 < seed < MAX_UINT32 for seed in prefill)
 
