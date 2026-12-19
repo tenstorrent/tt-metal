@@ -10,7 +10,15 @@ from ..program import FP32_COPIES
 
 
 def resident_buffers(
-    cores, times, team=False, transfer=False, router_pair=False, dual_route=False, fold_publish=False, fold_coop=False
+    cores,
+    times,
+    team=False,
+    transfer=False,
+    router_pair=False,
+    dual_route=False,
+    fold_publish=False,
+    fold_coop=False,
+    fold_assist=False,
 ):
     """Reuse dead CB storage across router, resident W13 and ordered W2 phases."""
 
@@ -29,11 +37,21 @@ def resident_buffers(
         shared(
             288 if team else 144, bf=(7, 48, 57) if router_pair or fold_publish or fold_coop else (7, 48)
         ),  # raw input, W2 weights
-        shared(4, fp=(42, 58, 59)) if dual_route else buffer(cores, 42, ttnn.float32, 1),
+        # Paired assist uses the old selection page for one activation
+        # and reserves the full score storage for expanded inputs.
+        (
+            shared(4, bf=(46,), fp=(42,))
+            if fold_assist
+            else shared(4, fp=(42, 58, 59))
+            if dual_route
+            else buffer(cores, 42, ttnn.float32, 1)
+        ),
         # In the 108-worker path the partial overwrites the prior in exactly
         # the same slot after it has been loaded into the destination.
         shared(4, fp=(43, 45, 55) if transfer else (43, 45)) if team else shared(16, fp=(43, 45, 49)),
-        shared(32, bf=(46,), fp=(51, 49) if router_pair else (44, 51, 49) if team else (44, 51)),
+        shared(
+            32, bf=(58,) if fold_assist else (46,), fp=(51, 49) if router_pair else (44, 51, 49) if team else (44, 51)
+        ),
         buffer(cores, 47, ttnn.bfloat16, 116 if team else 144),
         buffer(cores, 52, ttnn.float32, 1),
         *([buffer(cores, 53, ttnn.uint32, 1)] if times else []),
@@ -90,6 +108,7 @@ def program(
     fold_coop=0,
     fold_order=0,
     fold_columns=0,
+    fold_assist=0,
     fold_work=False,
     fold_overlap=False,
     fold_w2=0,
@@ -127,6 +146,8 @@ def program(
         raise ValueError("Delayed W2 reductions need ordinary down teams with private W13 inputs")
     if fold_work and (fold_coop not in (1, 2) or not fold_teams):
         raise ValueError("Balanced folded projections require independent W13 inputs and shared W2")
+    if fold_assist and (not fold_columns or fold_assist not in (7, 73, 85, 341)):
+        raise ValueError("Assisted expansion needs paired columns and a supported chunk mask")
     if fold_columns and (
         fold_columns not in (16, 20, 24)
         or rows <= 32
@@ -235,6 +256,8 @@ def program(
             flags.append(("INK_MOE_FOLD_WORK", "1"))
         if fold_columns:
             flags.append(("INK_MOE_FOLD_COLUMNS", str(int(fold_columns))))
+            if fold_assist:
+                flags.append(("INK_MOE_FOLD_ASSIST", str(int(fold_assist))))
         if fold_coop:
             flags.append(("INK_MOE_FOLD_COOP", str(int(fold_coop))))
             if fold_order:
@@ -442,7 +465,17 @@ def program(
             ),
         ],
         cbs=(
-            resident_buffers(cores, times, team, transfer, router_pair, dual_route, bool(fold_publish), bool(fold_coop))
+            resident_buffers(
+                cores,
+                times,
+                team,
+                transfer,
+                router_pair,
+                dual_route,
+                bool(fold_publish),
+                bool(fold_coop),
+                bool(fold_assist),
+            )
             + (
                 [
                     buffer(
@@ -534,6 +567,7 @@ def launch(
     fold_coop=0,
     fold_order=0,
     fold_columns=0,
+    fold_assist=0,
     fold_work=False,
     fold_overlap=False,
     fold_w2=0,
@@ -618,6 +652,7 @@ def launch(
         fold_coop=fold_coop,
         fold_order=fold_order,
         fold_columns=fold_columns,
+        fold_assist=fold_assist,
         fold_work=fold_work,
         fold_overlap=fold_overlap,
         fold_w2=fold_w2,

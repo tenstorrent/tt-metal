@@ -161,6 +161,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 04:10 | Exchange only expanded B1 rows | 0.06 | 0.03 | Probe only. The host checked 224M active BF16 lanes and all five processor images remain identical with this option off. |
 | 04:13 | Pair ordered decoder gate and up | 0.08 | 0.04 | Probe only. All five processors compiled for first-lane and direct low products. The host checked 87,750 masked tiles and disabled instruction streams. |
 | 04:15 | Isolate decoder pair scratch | 0.03 | 0.02 | Kept the 24-page QKV and controller ring unchanged. CB56 masks passed native compilation for first and direct low terms without changing the base instruction streams. |
+| 04:18 | Share paired prefill input expansion | 0.10 | 0.06 | Probe only. Both serial and concurrent column schedules compile. The host checked 11,959,488 input pages and unchanged physical layout. |
+| 04:20 | Ordered and folded stage probe | 0.07 | 0.04 | bd25aaca5c passed 550 cases. B16 ordered separate 1654→1130 µs direct. Folded 649→605 µs with repeated expert reuse. |
 
 ### Device results on 8f3296e606b
 
@@ -1046,3 +1048,40 @@ In the decoder probe, ORDER_PAIR reuses the folded four-pair gate/up layout whil
 Per active expert wave this halves W13 mask handoffs from 144 to 72 and removes 144 KiB of input reads and 216 KiB of input writes in FIRST_LOW. An ideal 32-byte/cycle L1 port saves 5.12 µs of writes per wave. The matrix floors stay at 81.92 µs for FIRST_LOW or 92.16 µs for DIRECT_LOW. Target a 15 µs gain per wave plus a separately measured reduction from the existing row exchange. A host address sweep checked both starting slot parities, W13, live tails of one to eight W2 slots and 87,750 alternating sparse weight pages without intermediate clearing. Native compilation retained all five ordinary FIRST_LOW instruction streams. No graph changes are enabled.
 
 The pair probe now uses CB56 for the 32-page mask slots so the 24-page CB60 ring shared with earlier QKV and controller kernels can keep its original rotations. A graph would alias CB56 over retired attention CB22 and put the row buffers over retired CB3. The ring clear still occurs once before the first gate projection. The W2 and gate consumers both advance by 16 pages at a time.
+
+### Sharing expansion in the paired-column schedule
+
+The paired-column probe can split its nine ordered K chunks between PACK and BRISC. Three, four or five chunks go to BRISC. Each uses eight BF16 pages in one of two alternating slots in the retired router-score buffer, CB58 over CB44. The two final BF16 output tiles fit in CB46 over CB42 after selection and dispatch. Releasing the previous activation before posting the next scale bounds the source at two pages. Each K chunk still contributes to both output columns in its original order.
+
+For 290 triples on the longest paired worker of the 2048-token visit, moving four chunks per triple saves about 16 MB of PACK writes, at most 0.37 ms of payload at a 43.2 GB/s port, plus their address calculations and masks. The 3.96 ms W13 matrix floor on this worker does not change. Target 0.5–1.0 ms for reductions in work and handoff stalls. A host sweep covered 1–116 blocks, partial and padded triples, every chunk mask and 11,959,488 input pages. The physical CB sizes match the pre-existing paired schedule. All five instruction streams for that schedule also remain unchanged. The cooperative modes apply only with `--fold-schedules` names such as `columns20-four-work`.
+
+### Ordered and folded decoder comparison
+
+Job bd25aaca5c checked visits 0, 5, 18, 23 and 47 on each width and schedule below. Every output bit, router ID and scale agreed with the corresponding independent ordered or folded baseline on every rank. Repeated batch prefixes matched bit for bit. The 100 ordered and 450 folded launches had maximum relative errors against FP32 of 8.08 and 3.46 ppm respectively. The table gives median µs per expert stage. PAIR throughout the lower section means the folded gate pair. ACT means the common expanded activation with row sends.
+
+| Order | Schedule | 1 | 2 | 4 | 8 | 16 |
+|---|---|---:|---:|---:|---:|---:|
+| Ordered | Original | 698.8 | 1326.2 | 1993.4 | 2732.9 | 4057.7 |
+| Ordered | Cached | 122.0 | 945.5 | 1433.4 | 1981.0 | 2948.0 |
+| Ordered | Separate | 266.1 | 546.7 | 817.3 | 1119.8 | 1653.6 |
+| Ordered | Direct | 174.2 | 378.8 | 554.4 | 762.7 | 1130.3 |
+| Folded | Original | 142.0 | 271.9 | 395.9 | 639.3 | 1097.1 |
+| Folded | PAIR | 102.7 | 243.3 | 360.4 | 587.2 | 1057.4 |
+| Folded | ACT | 93.5 | 163.3 | 236.5 | 380.9 | 648.6 |
+| Folded | ACT W2 | 96.7 | 166.3 | 246.2 | 393.4 | 673.4 |
+| Folded | ACT burst and roll | 99.1 | 165.2 | 241.0 | 383.5 | 648.1 |
+| Folded | ACT both | 94.7 | 149.4 | 223.8 | 359.3 | 636.8 |
+| Folded | ACT both blended | 109.7 | 188.4 | 281.6 | 453.5 | 791.1 |
+| Folded | PAIR short GLU | 101.8 | 234.8 | 348.6 | 579.5 | 1025.7 |
+| Folded | ACT short GLU | 92.7 | 158.7 | 233.4 | 371.9 | 633.0 |
+| Folded | ACT both blended short GLU | 107.2 | 185.0 | 275.2 | 441.9 | 770.9 |
+| Folded | Line | 98.7 | 176.7 | 267.8 | 445.1 | 779.9 |
+| Folded | Line slot short GLU | 97.6 | 170.7 | 258.9 | 428.2 | 746.5 |
+| Folded | Line slot short GLU fan | 95.8 | 170.3 | 259.5 | 432.9 | 756.7 |
+| Folded | Line slot short GLU row | 96.2 | 168.7 | 256.2 | 424.0 | 739.8 |
+| Folded | Both line slot short GLU fan | 96.3 | 154.5 | 241.0 | 397.8 | 719.2 |
+| Folded | ACT keep | 93.6 | 163.5 | 238.0 | 381.7 | 648.0 |
+| Folded | ACT mates | 93.7 | 164.2 | 235.7 | 373.4 | 619.1 |
+| Folded | ACT keep mates | 94.1 | 163.9 | 235.8 | 368.6 | 604.9 |
+
+Across 12 ordered and 24 folded visits, the two independent median improvements at B16 would save 7.33 ms before end-to-end overhead and interactions. Only the isolated stages have been measured. B1 keeps its cached ordered route. The folded B2–8 path benefited most from both local readers. At B16, reuse across repeated experts was more valuable.

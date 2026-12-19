@@ -18,7 +18,10 @@ struct LocalInputs {
     const uint32_t worker;
     [[maybe_unused]] uint32_t step = 0;
     void init() const {
-#if INK_MOE_FOLD_COOP > 1
+#ifdef INK_MOE_FOLD_ASSIST
+        noc.async_write_zeros(DataflowBuffer(58), 16 * 2048);
+        noc.write_zeros_l1_barrier();
+#elif INK_MOE_FOLD_COOP > 1
         noc.async_write_zeros(DataflowBuffer(57), 144 * 2048);
         noc.write_zeros_l1_barrier();
 #endif
@@ -48,11 +51,26 @@ struct LocalInputs {
             }
         }
         noc.async_read_barrier();
-#if INK_MOE_FOLD_COOP > 1
+#if INK_MOE_FOLD_COOP > 1 || defined(INK_MOE_FOLD_ASSIST)
         const unsigned origin = raw.get_write_ptr();
 #endif
         raw.push_back(72);
-#if INK_MOE_FOLD_COOP > 1
+#ifdef INK_MOE_FOLD_ASSIST
+        // The two output weights occupy both 144-page rings. Use
+        // retired router-score space for two chunks of eight K tiles.
+        DataflowBuffer slots(58);
+        unsigned first = 0;
+        do {
+            for (unsigned chunk = 0; chunk < 9; ++chunk) {
+                if ((INK_MOE_FOLD_ASSIST >> chunk) & 1) {
+                    slots.reserve_back(8);
+                    expand_rows<false, 8>(origin + chunk * 8 * 64, slots.get_write_ptr(), first, n);
+                    slots.push_back(8);
+                }
+            }
+            first += 3;
+        } while (first < n);
+#elif INK_MOE_FOLD_COOP > 1
 #ifndef INK_MOE_FOLD_ORDER
         constexpr unsigned count = 72 / INK_MOE_FOLD_COOP;
         constexpr unsigned tail = 72 - count;

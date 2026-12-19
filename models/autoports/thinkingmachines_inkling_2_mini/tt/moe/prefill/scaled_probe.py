@@ -415,7 +415,9 @@ def check(
             fold_publish = method if method in ("write", "cast") else ""
             fold_order = {"lead24": 3, "lead": 7, "lead48": 15, "alternate": 21, "tail": 56}.get(method, 0)
             fold_coop = 2 if fold_order else {"solo": 1, "duo": 2, "trio": 3}.get(method, 0)
-            fold_columns = {"columns16": 16, "columns20": 20, "columns24": 24}.get(method, 0)
+            base_method, _, assist_mode = method.partition("-")
+            fold_assist = {"front": 7, "three": 73, "four": 85, "five": 341}.get(assist_mode, 0)
+            fold_columns = {"columns16": 16, "columns20": 20, "columns24": 24}.get(base_method, 0)
             if fold_columns:
                 fold_coop = 1
             if fold_publish or fold_coop:
@@ -497,6 +499,7 @@ def check(
                             fold_coop=fold_coop,
                             fold_order=fold_order,
                             fold_columns=fold_columns,
+                            fold_assist=fold_assist,
                             fold_work=fold_work,
                             fold_overlap=fold_overlap,
                             fold_w2=fold_w2,
@@ -560,6 +563,7 @@ def check(
                     fold_coop=fold_coop,
                     fold_order=fold_order,
                     fold_columns=fold_columns,
+                    fold_assist=fold_assist,
                     fold_work=fold_work,
                     fold_overlap=fold_overlap,
                     fold_w2=fold_w2,
@@ -731,6 +735,17 @@ def main():
             "columns24-lag",
             "columns16-work-lag",
             "columns20-work-lag",
+            "columns16-four-work",
+            "columns20-front-work",
+            "columns20-three-work",
+            "columns20-four-work",
+            "columns20-five-work",
+            "columns24-four-work",
+            "columns16-four-work-lag",
+            "columns20-three-work-lag",
+            "columns20-four-work-lag",
+            "columns20-five-work-lag",
+            "columns24-four-work-lag",
             "columns24-work-lag",
         ),
     )

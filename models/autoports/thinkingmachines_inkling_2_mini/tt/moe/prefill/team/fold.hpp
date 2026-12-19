@@ -49,7 +49,14 @@ inline bool folded_columns(DataflowBuffer& factors, unsigned i, bool load, unsig
         const unsigned code = triple(first, n);
         tile_regs_acquire();
         for (unsigned k = 0; k < 72; k += 8) {
-            expanded.reserve_back(8);
+#ifdef INK_MOE_FOLD_ASSIST
+            const unsigned src = (INK_MOE_FOLD_ASSIST >> (k / 8)) & 1 ? 58 : 60;
+            if (src == 60)
+#else
+            constexpr unsigned src = 60;
+#endif
+            {
+                expanded.reserve_back(8);
 #ifdef TRISC_PACK
             fold::expand<false>(
                 reinterpret_cast<const uint32_t*>(input + k * 64),
@@ -58,18 +65,19 @@ inline bool folded_columns(DataflowBuffer& factors, unsigned i, bool load, unsig
                 8);
 #endif
             expanded.push_back(8);
-            expanded.wait_front(8);
+            }
+            DataflowBuffer(src).wait_front(8);
             if (load && !first) {
                 a.wait_front(2 * k + 16);
                 if (columns == 2) {
                     b.wait_front(2 * k + 16);
                 }
             }
-            matmul_block_k<true>(60, 1, 0, 2 * k, 0, 0, 2, 1, 8, 8, 2);
+            matmul_block_k<true>(src, 1, 0, 2 * k, 0, 0, 2, 1, 8, 8, 2);
             if (columns == 2) {
-                matmul_block_k<true>(60, 57, 0, 2 * k, 2, 0, 2, 1, 8, 8, 2);
+                matmul_block_k<true>(src, 57, 0, 2 * k, 2, 0, 2, 1, 8, 8, 2);
             }
-            expanded.pop_front(8);
+            DataflowBuffer(src).pop_front(8);
         }
         lap<4>();
 #ifdef INK_MOE_FOLD_OVERLAP

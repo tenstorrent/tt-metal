@@ -231,9 +231,18 @@ inline uint32_t write(
         dense.push_back(72);
 #endif
         mark(19 + 6 * i);
+#ifdef INK_MOE_FOLD_ASSIST
+        // CB46 is only one column pair when the router score storage
+        // contributes two K chunks. Retire the entire preceding pair
+        // before allowing compute to publish the current activation.
+        if (i > 0) {
+            send(i - 1);
+        }
+#else
         if (i >= 2) {
             send(i - 2);
         }
+#endif
         scales.reserve_back(1);
         auto* dst = reinterpret_cast<Words>(scales.get_write_ptr());
         for (uint32_t j = 0; j < 16; ++j) {
@@ -246,9 +255,11 @@ inline uint32_t write(
         }
         scales.push_back(1);
     }
+#ifndef INK_MOE_FOLD_ASSIST
     if (waves >= 2) {
         send(waves - 2);
     }
+#endif
     send(waves - 1);
 #ifdef INK_MOE_FOLD_GRID
     noc.async_atomic_barrier();
