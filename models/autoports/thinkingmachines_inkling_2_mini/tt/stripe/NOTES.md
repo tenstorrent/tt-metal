@@ -1032,3 +1032,31 @@ offsets, lane order, FP32 reduction order and mask zeros after
 alternating projections. All 35 offline builds passed without
 whole-vector PACK spills, including narrow decode and wide output.
 About 0.07 agent h through these checks.
+
+The initial grouped comparison at 8e592ac8f5-1797639987 ended in
+argument parsing (0.0010 device h). In the local invocation, options
+for the base kernel followed --profile instead of --variant. Correct
+that ordering and keep the same comparisons.
+
+## Folded local WO and controller down at B1
+
+Estimate 0.15 agent h for the stage and 0.015 device h. The standalone
+four-sum projections took about 41.5 µs on WO and 41.4 µs on down.
+With one active row, distribute mask lanes over four physical rows
+in each of two tiles. Keep both the leading and correction faces.
+Two matrix products per K tile then update lanes d and d+4 of each
+partial in their original order. The FPU floors at 64 clocks per
+product change from 9.10 to 2.28 µs on WO and 13.65 to 3.41 µs on
+down. Folded mask reads and writes move 1152 bytes per K tile or
+1.28 and 1.92 µs respectively at 16 bytes per cycle. Target 15–22 µs
+per projection or 1.44–2.11 ms over 48 WO and 48 down calls at B1.
+
+One candidate uses the QKV split_row helper. The other gathers two
+rows at once, selecting zeros with out-of-range indices. Both turn
+the complete 72-page WO or 24-page down ring and retire six scratch
+pages at once. RVV reads the four rows and merges (0+1)+(2+3) in FP32.
+The test rotates every active input pair into rows zero and sixteen
+and compares with all 16 original pairs from the four-sum kernel.
+Host checks passed every rotation at visits 18, 23, 41, 0 and 47
+and both ring layouts. All 20 stage builds passed without whole-vector
+PACK spills. About 0.09 agent h through stage setup and offline tests.

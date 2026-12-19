@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #ifdef COMPILE_FOR_TRISC
 #include "local.hpp"
+#ifdef INK_MASK_FOLD
+#include "fold.hpp"
+#endif
 #else
 #include "../kernels/stream.hpp"
 #endif
@@ -41,7 +44,9 @@ void kernel_main() {
         tile_regs_release();
         y.push_back(rows);
     } else {
-#ifdef INK_MASK_DECODER
+#ifdef INK_MASK_FOLD
+        ink::control::folded_projection<0, 1, 2, 16, depth>();
+#elif defined(INK_MASK_DECODER)
         ink::control::local_projection<0, 1, 2, 16, depth, block, rows, local, quad, 3, 24>();
 #else
         ink::control::local_projection<0, 1, 2, 16, depth, block, rows, local, quad>();

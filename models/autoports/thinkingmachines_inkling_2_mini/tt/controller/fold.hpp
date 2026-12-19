@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "../decoder/fold.hpp"
+
+namespace ink::control {
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+#ifdef INK_FOLD_GATHER
+// Two destination rows in one vector. Select their K lanes, filling
+// every other position from an out-of-range (zero) gather index.
+template <unsigned First>
+inline vuint16m4_t fold_indices() {
+    auto id = __riscv_vid_v_u16m4(32);
+    auto lane = __riscv_vand_vx_u16m4(id, 7, 32);
+    auto row = __riscv_vadd_vx_u16m4(__riscv_vsrl_vx_u16m4(id, 4, 32), First, 32);
+    return __riscv_vmerge_vxm_u16m4(
+        __riscv_vand_vx_u16m4(id, 15, 32), 65535, __riscv_vmsne_vv_u16m4_b4(lane, row, 32), 32);
+}
+#endif
+template <unsigned Tiles>
+static __attribute__((noinline)) void fold_terms(const uint16_t* __restrict__ x, uint16_t* __restrict__ masks) {
+#ifdef INK_FOLD_GATHER
+    const auto a = fold_indices<0>(), b = fold_indices<2>(), c = fold_indices<4>(), d = fold_indices<6>();
+#else
+    const auto col = __riscv_vand_vx_u16m2(__riscv_vid_v_u16m2(16), 7, 16);
+#endif
+    for (unsigned j = 0; j < Tiles; ++j) {
+        // Faces 0 and 1 carry the leading term. Faces 2 and 3 carry
+        // the correction. Both use the first row of each face.
+        for (unsigned face = 0; face < 4; ++face) {
+            auto src = x + j * 1024 + face * 256;
+            auto dst = masks + j * 2048 + face * 256;
+#ifdef INK_FOLD_GATHER
+            auto v = __riscv_vle16_v_u16m4(src, 16);
+            __riscv_vse16_v_u16m4(dst, __riscv_vrgather_vv_u16m4(v, a, 32), 32);
+            __riscv_vse16_v_u16m4(dst + 32, __riscv_vrgather_vv_u16m4(v, b, 32), 32);
+            __riscv_vse16_v_u16m4(dst + 1024, __riscv_vrgather_vv_u16m4(v, c, 32), 32);
+            __riscv_vse16_v_u16m4(dst + 1056, __riscv_vrgather_vv_u16m4(v, d, 32), 32);
+#else
+            local::split_row(dst, dst + 1024, __riscv_vle16_v_u16m2(src, 16), col);
+#endif
+        }
+    }
+}
+#endif
+
+// One active row occupies four rows of each of two activation tiles.
+// Keep the contraction order of the original four FP32 destinations.
+// The two masks for each K tile visit lanes d and d+4 in that order.
+// CB11 is idle before the up projection and throughout WO. Turn over
+// its full six-page ring even though the final reduction uses one page.
+template <unsigned X, unsigned W, unsigned S, unsigned Y, unsigned K>
+inline void folded_projection() {
+    static_assert(K == 24 || K == 36);
+    constexpr unsigned block = K == 24 ? 8 : 6;
+    constexpr unsigned step = K == 24 ? 24 : 12;
+    DataflowBuffer x(X), w(W), masks(S), tmp(11), y(Y);
+    x.wait_front(K);
+    [[maybe_unused]] const auto src = x.get_tile_address(0);
+    reconfig_data_format<SrcOrder::Reverse>(S, W);
+    pack_reconfig_data_format(11);
+    matmul_block_init(S, W);
+    tile_regs_acquire();
+    for (unsigned k = 0; k < K; k += block) {
+        masks.reserve_back(step);
+#ifdef TRISC_PACK
+        fold_terms<block>(
+            reinterpret_cast<const uint16_t*>(src + 2048 * k), reinterpret_cast<uint16_t*>(masks.get_write_ptr() << 4));
+#endif
+        masks.push_back(step);
+        masks.wait_front(step);
+        w.wait_front(block);
+        for (unsigned j = 0; j < block; ++j) {
+            matmul_block(S, W, 2 * j, j, 0, 0, 1, 1, 1);
+            matmul_block(S, W, 2 * j + 1, j, 0, 0, 1, 1, 1);
+        }
+        w.pop_front(block);
+        masks.pop_front(step);
+    }
+    tile_regs_commit();
+    x.pop_front(K);
+    tmp.reserve_back(6);
+    tile_regs_wait();
+    pack_tile(0, 11);
+    tile_regs_release();
+    tmp.push_back(6);
+    tmp.wait_front(6);
+    [[maybe_unused]] const auto partials = tmp.get_tile_address(0);
+    y.reserve_back(1);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    auto out = reinterpret_cast<float*>(y.get_write_ptr() << 4);
+    auto sums = reinterpret_cast<const float*>(partials);
+    for (unsigned face = 0; face < 4; ++face) {
+        rv::save(out + face * 256, local::reduce_rows(sums + face * 256));
+    }
+#endif
+    y.push_back(1);
+    tmp.pop_front(6);
+}
+}  // namespace ink::control
