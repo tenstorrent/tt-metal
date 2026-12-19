@@ -6,6 +6,7 @@ on the shapes where tt-metal's 1D config won (L1-interleaved input, M = 64-256),
 sender placements, fused activations, odd N / M, the plain-ttnn-weight layouts, program reuse, and the planner switch
 AMM_1D."""
 import math
+import os
 
 import pytest
 import torch
@@ -100,7 +101,12 @@ def test_1d_senders(device, monkeypatch, in0, corner, io):
     monkeypatch.setenv("AMM_1D_CORNER", corner)
     monkeypatch.setenv("AMM_1D_PLACE", "blind")  # tt-metal's NW-corner layout is a row-major placement
     w = run(device, 256, 2560, 4160, "bf8", "HiFi2", io)
-    assert w.last_info["in0"] == in0 and w.last_info["corner"] == (corner == "1")
+    # Under the fabric bit (AMM_DEBUG FABRIC_BIT=1) with a DRAM activation the planner also offers the amm sender's
+    # dedicated-core variant (DESIGN.md: il_q27_inproj_m128, Cfg::ded; cost1d.cpp ded_ok is built only from an in0=amm
+    # candidate), reported as in0 "ded" and picked by price: AMM_1D_IN0=amm is honoured either way (REL3 2026-12-19).
+    fab = "FABRIC_BIT=1" in os.environ.get("AMM_DEBUG", "").replace(" ", "").split(",")
+    ok_in0 = (in0, "ded") if (in0 == "amm" and io == "dram" and fab) else (in0,)
+    assert w.last_info["in0"] in ok_in0 and w.last_info["corner"] == (corner == "1")
 
 
 @pytest.mark.parametrize("place", ["blind", "near", "rows"])
