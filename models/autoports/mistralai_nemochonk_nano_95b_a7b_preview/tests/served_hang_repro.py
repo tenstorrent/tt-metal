@@ -9,9 +9,9 @@ every record after the log's warm-up in order:
   decode_forward     the live rows at their positions (rows = plugin rows, compact), reload_inputs every step as served,
                      host-sampled (logits read back, argmax) or deferred device sampling as the record says
 Rows' positions are not in the step log: they follow from the prefills and the decode steps; which request a release
-removes is the policy above. After the log, NEMO_REPRO_EXTRA (default 400) more steps of the final live set (the hang
-was within ~14 steps after the last flushed record), then NEMO_REPRO_SWEEP: the final live set re-prefilled with the
-short row at 100..160 and the long rows at 896..960 stepped one by one.
+removes is the policy above. After the log, NEMO_REPRO_EXTRA (default 400) more steps of the last live set (the served hang
+was within ~14 steps after the last flushed record) come after NEMO_REPRO_SWEEP: the served end state from fresh requests
+(4 rows from 896, 1 from 100, the short one at each row index), 48 steps each.
 Every decode prints one STEP line (the job's stall watchdog sees the hang as silence); a watchdog thread prints HANG
 with the step's rows, positions and bucket after NEMO_REPRO_HANG_S (default 90) s without progress and then stays
 silent, so the devjob stall triage runs against the live process (set TT_METAL_INSPECTOR_RPC=1 for callstacks).
@@ -214,20 +214,20 @@ def main():
                 rp.step(r, dog)
         print(f"RES log replayed: {rp.nstep} decode steps, no hang", flush=True)
         last = {"f": "decode_forward"}
+        if sweep:
+            # the served end state from fresh requests, with the short row at each of the 5 rows (the plugin's row
+            # order after its remaps is not in the log): 4 rows 896.. and 1 row 100.., 48 steps (past 128 and 940)
+            for p in range(5):
+                while rp.rows:
+                    rp.release("young")
+                for i in range(5):
+                    rp.prefill([0], [100 if i == p else 896 - (i > 0)], [i])
+                for _ in range(48):
+                    rp.step(last, dog)
+                print(f"RES sweep: short row at row {p}, 48 steps, no hang", flush=True)
         for _ in range(extra):
             rp.step(last, dog)
-        print(f"RES +{extra} steps of the final live set ({len(rp.rows)} rows), no hang", flush=True)
-        if sweep and rp.rows:
-            # the served end state, stepped through the block / group boundaries one by one: 4 rows from 896, one
-            # from 100 (fresh requests in the same slots)
-            for r in list(rp.rows):
-                rp.release("young")
-            starts, ends = [0] * 5, [896, 895, 895, 895, 100]
-            for i in range(5):
-                rp.prefill([0], [ends[i]], [i])
-            for _ in range(64):
-                rp.step(last, dog)
-            print("RES sweep (4 rows 896..960, 1 row 100..164) no hang", flush=True)
+        print(f"RES +{extra} steps of the last live set ({len(rp.rows)} rows), no hang", flush=True)
         print("RESULT PASS (no hang)", flush=True)
     finally:
         close_mesh(mesh)
