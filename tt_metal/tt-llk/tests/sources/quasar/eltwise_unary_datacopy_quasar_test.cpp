@@ -158,6 +158,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
+        void datacopy_tiles(RUNTIME_PARAMETERS params, std::uint32_t dst_index, std::uint32_t ntiles); // defined after the pack kernel
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
@@ -183,9 +184,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                    for (std::uint32_t i = 0; i < (COPY_BLOCK ? 1U : tiles_in_block); ++i)
                     {
-                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
+                        datacopy_tiles(params, DST_INDEX + i, tiles_in_block);
                     }
                     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                     // Stands in for the idle pack's release, so MATH_PACK never fills up.
@@ -200,9 +201,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
                     _llk_math_wait_for_dest_available_();
-                    for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                    for (std::uint32_t i = 0; i < (COPY_BLOCK ? 1U : tiles_in_block); ++i)
                     {
-                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
+                        datacopy_tiles(params, DST_INDEX + i, tiles_in_block);
                     }
                     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
@@ -211,7 +212,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 }
-
 #endif
 
 #ifdef LLK_TRISC_PACK
@@ -290,6 +290,28 @@ void run_kernel(RUNTIME_PARAMETERS params)
             }
         }
         PROFILER_SYNC();
+    }
+}
+#endif
+
+#ifdef LLK_TRISC_MATH
+// Per-tile route, or with COPY_BLOCK the block route: one call per block that issues the datacopy for ntiles consecutive
+// Dest tiles starting at dst_index. COPY_BLOCK mirrors llk_math_eltwise_unary_datacopy_block_route (llk_math_unary_datacopy_api.h)
+// for an A2D copy without broadcast and without unpack-to-dest: a Dest range check, then _llk_math_eltwise_unary_datacopy_ per tile.
+__attribute__((always_inline)) inline void datacopy_tiles(
+    [[maybe_unused]] RUNTIME_PARAMETERS params, const std::uint32_t dst_index, [[maybe_unused]] const std::uint32_t ntiles)
+{
+    if constexpr (COPY_BLOCK)
+    {
+        LLK_ASSERT((dst_index + ntiles <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en>()), "datacopy block: dst range exceeds dest capacity");
+        for (std::uint32_t tile = dst_index; tile < dst_index + ntiles; tile++)
+        {
+            _llk_math_eltwise_unary_datacopy_(tile);
+        }
+    }
+    else
+    {
+        _llk_math_eltwise_unary_datacopy_(dst_index);
     }
 }
 #endif
