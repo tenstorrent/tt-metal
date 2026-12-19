@@ -96,6 +96,9 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   end-to-end KL sits just outside the null-perturbation spread, so it is off. A larger null set may admit it (~2 h).
 - GDN B=1 after mixed x: projection at the HiFi4 floor; lower fidelity (accuracy trade) or more projection cores
   (3–4 h). Prefill router on more cores (~−80 ms at 4096), expert-weight gather folded (~−50 ms).
+- Prefill at long context for agentic serving: ~1.3K tok/s on 50–150K cached prefixes took half of deepswe113's
+  device time; candidates are the HC-mix prefill program (fp32 xn, gated on accuracy), the router on more cores and the
+  expert-weight gather folded into the MoE kernels (est. 4–8 h together).
 - Decode at 1M context: KV pool holds 395K tokens.
 
 ## Choices and why
@@ -770,3 +773,10 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   tests). A launcher (evals/tb41_run.py, pinned task order evals/tb41_tasks.json, oracle dry-run 2/2) is ready for a
   later run. Note: Harbor sends anonymous usage telemetry by default; a few `--help`/oracle calls ran before the
   launcher forced HARBOR_TELEMETRY=0 (no user or project data).
+- 19:05Z deepswe113 first job ended at its 12 h limit with 80/113 done (resume job after the API tests). Where the
+  device time went: **prefill 21,852 s = 6.1 h of 12 h** (28.5M new tokens at ~1,306 tok/s over ~8K prefill rows,
+  mostly tool output plus the newest turn on top of 50–150K-token cached prefixes), with 315.6M prompt tokens of which
+  91.0 % came from the prefix cache, 0 recompute (5,236 restores) and 3 preemptions; decode 4.42M tokens. With 5
+  agents sharing one server, each agent waits behind the others' prefill, which is why the time-limited tasks spent
+  84–100 % of their wall waiting on the server. **Prefill at long context, not decode, is the main lever on SWE wall
+  time** (a 2× faster prefill ≈ −3 h of 12); listed under not done.
