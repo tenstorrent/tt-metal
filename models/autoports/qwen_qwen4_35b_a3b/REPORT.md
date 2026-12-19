@@ -84,13 +84,20 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 | gpqa198 (long) | **87.9 % (174 / 198)** | 82.6–91.7 % | 86.9 | +1.0, inside the interval; 8185 s wall, 250 tok/s mean (≈700 at 32 running), 50 preemptions |
 | deepswe113 (long) | running (conc 5, from 07:04Z) | | 61.8 | |
 
-## API parameter tests: 21 / 22 pass; test_non_uniform_seeding fails, class: batch-composition numerics (see limits).
+## API parameter tests: **22 / 22 pass** with the batch-invariant MoE map (MOE_RT_STATIC, default on for B > 1 since the evals)
+- tt-inference-server 024254b suite on root 9374bd2b5c1 + MOE_RT_STATIC=1 (262144, buckets 1,8,32): 22/22, and
+  test_non_uniform_seeding alone 3/3 (logs/apitest1.log). With the map off the same root fails that test: 16 concurrent
+  seed=0 requests gave 2 outputs, because the MoE's per-core summation order depended on the other rows' experts.
+- Accuracy vs fp32 with the map on is not worse (acc_text, free routes): B=1 KL 0.0379 / top-1 95.1 % (off: 0.0423 /
+  94.4 %); B=32 pooled 0.0275 / 95.95 % (off: 0.0285 / 95.94 %). Cost: +1.0 ms on the B=32 4K step (+2.2 %, measured
+  earlier, logs/batchdep_moe1.log); B=1 unchanged (off at B=1).
+- The long evals (gpqa198, deepswe113) ran with the map off; their numerics differ from the release default only in
+  MoE summation order.
 
 ## Not done (with estimates)
 - One fused program per decoder layer (attention + MoE): saves 0.5–0.6 ms/step for an estimated 25–29 h.
 - Token-contiguous K/V layout: −3.3 ms per B=32 32K step before tilize give-back; 16–20 h.
 - Extra QSA cores per user at B=32 (chunk helpers): −3.5 ms per B=32 step; 20–26 h.
-- Batch-invariant MoE (fixed expert→core map, built): +1.9 % B=32 step; off.
 - A B=16 decode bucket: needs per-layer global semaphores shared across decoder instances (L1); ~2 h + proof.
 - Fused HC-mix prefill program: built; with fp32 xn it beats the op chain at op level and cuts T=4096 to 1.04 s, but
   end-to-end KL sits just outside the null-perturbation spread, so it is off. A larger null set may admit it (~2 h).
@@ -112,7 +119,8 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 - Keep/drop by served speed and accuracy, not eval score (e.g. MOE_RT_STATIC off).
 
 ## Known limits
-- Served outputs depend on which requests share a batch (MoE summation order; flips near-tie routes).
+- With MOE_RT_STATIC on (default for B > 1), batched rows equal solo rows; a request served by a different decode
+  bucket (B=1 vs 8 vs 32) can still differ in the last bits.
 - Prefill with a different padded length is not bit-identical (bf16 rounding, near-tie routes).
 - 262144 needs QSA_STREAM (+0.6 ms per B=32 32K step); the KV pool (395K tokens) holds 4–5 answers of ~80K, so long
   concurrent answers preempt and recompute (gpqa198: 9.5 % of wall).

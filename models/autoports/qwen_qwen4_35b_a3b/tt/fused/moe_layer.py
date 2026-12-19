@@ -307,8 +307,10 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0),
             ("hc_split", int(os.environ.get("MOE_HC_SPLIT", "1"))),
             ("gu_chain", int(os.environ.get("MOE_GU_CHAIN", "0"))),
             ("tk_split", int(os.environ.get("MOE_TK_SPLIT", "1"))),
-            # rt_static: expert e on a fixed expert core (rt_map), in id order (batch-invariant rows)
-            ("rt_static", int(os.environ.get("MOE_RT_STATIC", "0") == "1")),
+            # rt_static: expert e on a fixed expert core (rt_map), in id order (batch-invariant rows). Default on for
+            # B > 1 (release: API test_non_uniform_seeding needs same-seed rows to agree across batch neighbours; 22/22
+            # with it, apitest1; accuracy vs fp32 not worse; ~+2 % of the B=32 step). The long evals ran with it off.
+            ("rt_static", int(os.environ.get("MOE_RT_STATIC", "1" if B > 1 else "0") == "1")),
             ("x_first", int(os.environ.get("MOE_X_FIRST", "0"))),
             ("res", int(RES)),
             # resident blob refill point: 0 after this program's HC mix, 1 after the expert partials are in
