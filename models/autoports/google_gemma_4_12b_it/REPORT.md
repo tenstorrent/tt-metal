@@ -219,7 +219,8 @@ not the served path (accuracy skill: compare failures with fp32).
 | dcf77205c21, 20261219T002816Z (final, first try) | ALL PASS (determinism 10 users, 2 of them to 10,000 tokens: no divergence; batched equal; warm session 896/1030 cached, equal to cold; seeds repeat; 0 host-sampled steps for card sampling) | 19 run, then cut | harness defect, not the model: served_check.sh bounded the suite at 420 s while it needs ~600–700 s; the killed suite's requests kept running and spoiled the served bench run right after it (up to 15 foreign requests). Fixed in 6506a769091 (limit 1200 s; served_bench waits for an idle server before each case); bench rerun on a fresh server |
 | dcf77205c21, 20261219T011722Z | ALL PASS (same probes; determinism 653 s) | 22/22 pass (605 s) | none |
 | 71997481125, 20261219T025507Z | ALL PASS (same probes incl. 2 users to 10,000 tokens; 0 host-sampled steps for card sampling) | 22/22 pass (560 s) | none |
-| **ab8a44d1adb, 20261219T083731Z (release)** | **ALL PASS** (same probes incl. 2 users to 10,000 tokens; 0 host-sampled steps for card sampling) | **22/22 pass** (585 s) | none |
+| ab8a44d1adb, 20261219T083731Z | ALL PASS (same probes incl. 2 users to 10,000 tokens; 0 host-sampled steps for card sampling) | 22/22 pass (585 s) | none |
+| **35a9412f66b, 20261219T140445Z (release)** | **ALL PASS** (same probes; worker_l1_size 1,386,560) | **22/22 pass** (583 s) | none |
 
 Host-sampled share over the final check runs: 19.6% / 19.6% / 17.4% of decode steps (dcf77205c21: 6308 of 32194; 71997481125: 6308 of 32119; ab8a44d1adb: 5359 of 30720), again all from
 the API suite's penalty / logprobs requests; the probes ran 100% on device.
