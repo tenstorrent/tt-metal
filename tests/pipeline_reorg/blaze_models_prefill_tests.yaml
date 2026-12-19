@@ -1251,8 +1251,11 @@
   test_group: disagg_prefill
   skus:
     bh_sc1:
-      # Measured 12 min with setup; runner bring-up 4-6 min.
-      timeout: 45
+      # The step took 4.3 min in run 50333204088: the rank ready 3.7 min after launch, the 4 forwards under 2 s. The
+      # bound is the slowest failing run: the launcher's 20 min readiness wait (runner_config.sh TABLE_WAIT_DEFAULT),
+      # <=1 min of request, 10.5 min for the stall watchdog, 10.25 min of stacks and tt-triage, then the exit trap's
+      # Inspector collection (<=2 min): ~44 min. 50 min leaves 6 min over it.
+      timeout: 50
       tier: 2
       release_ready: false
   owner_id: U0A5V5Q9SRF # Lukasz Galas

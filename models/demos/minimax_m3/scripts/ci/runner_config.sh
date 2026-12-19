@@ -15,9 +15,11 @@ PRODUCER_USERS=${SC1_NUM_USERS}
 WARMUP_CHUNKS=0
 PCC_THRESHOLD="${PREFILL_STANDALONE_CHUNKED_PCC:-0.88}"
 PROBE_CHUNKS=0
-# Runner bring-up took 4-6 min warm; below the leg's 45 min timeout so a stalled bring-up still prints its diagnostic.
+# Runner bring-up took 4-6 min warm; below the leg's 50 min timeout so a stalled bring-up still prints its diagnostic.
 TABLE_WAIT_DEFAULT=1200
 MEDIA=$((CHUNK_SIZE - 256)):576,$((CHUNK_SIZE + 1024)):576
+# Per prompt, one ref per image per chunk it overlaps: the first image in both chunks, the second in the second.
+EXPECTED_MEDIA_REFS=$((3 * SC1_NUM_USERS))
 # PREFILL_MEDIA_MAX_REFS is read when the producer is imported, before it applies the manifest.
 PRODUCER_ENV="export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/minimax/MiniMax-M3-cache/prefill/golden/longbook_10240; \
     export PREFILL_MEDIA_MAX_REFS=$(manifest_env PREFILL_MEDIA_MAX_REFS); export PREFILL_PRODUCER_MEDIA=${MEDIA}; \

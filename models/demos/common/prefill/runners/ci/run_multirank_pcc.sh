@@ -148,6 +148,7 @@ PP_CACHE_CHECKPOINT=""
 EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}"
 MTP_PCC_THRESHOLD=""
 DFLASH_PCC_THRESHOLD=""
+EXPECTED_MEDIA_REFS=""
 # A leg's per-layer KV PCC and NRMSE bars (runners/kv_error_bars.py); empty: the KV caches are gated on one PCC floor.
 KV_ERROR_BARS=""
 TABLE_WAIT_DEFAULT=3600
@@ -1046,6 +1047,14 @@ if [ "${PROD_RC}" -eq 0 ]; then
   fi
 fi
 
+MEDIA_GATE_RC=0
+if [ -n "${EXPECTED_MEDIA_REFS}" ] && [ "${PROD_RC}" -eq 0 ]; then
+  SPLICED_REFS=$( (grep -rhoE 'splicing [0-9]+ media ref' "${RANKLOGS}" || true) | awk '{n += $2} END {print n + 0}')
+  MEDIA_GATE=PASS
+  [ "${SPLICED_REFS}" -eq "${EXPECTED_MEDIA_REFS}" ] || { MEDIA_GATE=FAIL; MEDIA_GATE_RC=1; }
+  echo "MEDIA GATE ${MEDIA_GATE}: the runner spliced ${SPLICED_REFS} media refs, expected ${EXPECTED_MEDIA_REFS}" | tee -a "${GATE_LOG}"
+fi
+
 PERF_GATE_RC=0
 if [ "${REQUIRE_TPS}" = 1 ] || [ "${REQUIRE_BASELINE}" = 1 ] || [ -n "${EXPECTED_TPS}" ] || [ -f "${PERF_BASELINES}" ]; then
   # The summary normally runs in the EXIT trap, after this point; force it early so the gate has
@@ -1183,6 +1192,9 @@ if [ "${RUNNER_RC}" -ne 0 ]; then
 fi
 if [ "${PCC_GATE_RC}" -ne 0 ]; then
   exit "${PCC_GATE_RC}"
+fi
+if [ "${MEDIA_GATE_RC}" -ne 0 ]; then
+  exit "${MEDIA_GATE_RC}"
 fi
 if [ "${PERF_GATE_RC}" -ne 0 ]; then
   # A job running several launches sets PREFILL_PERF_MISSES to a file it checks after the last one: a launch whose
