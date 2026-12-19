@@ -92,7 +92,9 @@ def run(
     shared between serialized visits. Dynamic global, complete
     512-row waves with the tiled crossing path expand up to 256 logical
     pages into it at a time. Packed cold prompts always fit a single
-    such window. Other calls keep the existing byte reader.
+    such window. With "once", expand the complete sliding range once
+    and use the same approach on global calls ending by 32768. Other
+    calls keep the existing byte reader.
     """
     float_ring = raw.dtype == ttnn.float32
     if float_ring and (raw.layout != ttnn.ROW_MAJOR_LAYOUT or raw.shape[-1] != 128):
@@ -187,6 +189,7 @@ def run(
                 "edge",
                 "mass",
                 "vector_update",
+                "once",
                 "cache_rows",
                 "cache_triples",
                 "early_query",
@@ -215,7 +218,12 @@ def run(
         raise ValueError("Temporary expansion applies only to byte corrections")
     if byte_workspace is not None:
         enabled = (
-            wide and dynamic and full and (not packed or rows <= 2048) and capture is None and "cross" in float_options
+            wide
+            and dynamic
+            and (full or "once" in float_options)
+            and (not packed or rows <= 2048)
+            and capture is None
+            and "cross" in float_options
         )
         if not enabled or rows % 512 or rows > 16384:
             byte_workspace = None

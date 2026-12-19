@@ -126,7 +126,7 @@ void kernel_main() {
     rendezvous(p.worker, 2);
     for (unsigned task = p.worker; task < p.q_count(); task += cores) {
 #ifdef INK_KV_WINDOW
-        for (unsigned round = 0; round < Window::rounds(p); ++round) {
+        for (unsigned round = 0; round < Window::rounds(p, task); ++round) {
             ++ticket;
             auto arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
             noc_semaphore_wait_min(arrived, ticket);

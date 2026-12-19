@@ -286,7 +286,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
 #endif
     for (unsigned step = 0; step <= t.last - t.first; ++step) {
 #ifdef INK_KV_WINDOW
-        if (Window::begin(p, t.last - step, step)) {
+        if (Window::begin(p, t, t.last - step, step)) {
             expand_window(p, t.last - step);
         }
 #endif

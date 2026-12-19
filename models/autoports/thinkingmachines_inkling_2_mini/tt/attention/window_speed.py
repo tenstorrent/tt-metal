@@ -18,9 +18,9 @@ from .control_speed import CONTROL
 TILED = (*OPTIONS, "tile", "bias", "fold", "cross")
 
 
-def compare(mesh, checkpoint, gold, workspace, options, start, valid, *, physical=False, verify_stages=False):
+def compare(mesh, checkpoint, gold, workspace, options, start, valid, *, physical=False, verify_stages=False, visit=5):
     print("window check", start, valid, "physical", physical, options, flush=True)
-    args = mesh, checkpoint, gold, 5, start, valid
+    args = mesh, checkpoint, gold, visit, start, valid
     common = dict(
         **CONTROL, **options, precise_tau=True, tail=physical, correction_physical=physical, profile=True, repeats=8
     )
@@ -42,7 +42,7 @@ def compare(mesh, checkpoint, gold, workspace, options, start, valid, *, physica
     print("window exact", start, valid, physical, flush=True)
 
 
-def packed(mesh, checkpoint, gold, workspace, options):
+def packed(mesh, checkpoint, gold, workspace, options, *, visit=5):
     from ..wide.segments import controls
     from . import packing
     from .check_prefill import host, upload
@@ -56,7 +56,7 @@ def packed(mesh, checkpoint, gold, workspace, options):
         mesh,
         checkpoint,
         gold,
-        5,
+        visit,
         0,
         128,
         **CONTROL,
@@ -71,7 +71,7 @@ def packed(mesh, checkpoint, gold, workspace, options):
     metadata[0, -8:-3] = controls(lengths, 2048, ids)
     metadata[0, -1] = 2048
     page = upload(mesh, metadata, ttnn.int32)
-    weights = checkpoint.layer(5, experts=None)
+    weights = checkpoint.layer(visit, experts=None)
 
     def block(rank):
         chunks = [
@@ -110,7 +110,7 @@ def packed(mesh, checkpoint, gold, workspace, options):
         out,
         start=0,
         valid_rows=2048,
-        full=True,
+        full=visit % 6 == 5,
         packed=True,
         byte_kv=True,
         byte_workspace=workspace,
@@ -159,6 +159,7 @@ def main():
             "edge4",
             "mass",
             "vector_update",
+            "once",
             "cache_rows",
             "cache_triples",
             "early_query",
@@ -169,6 +170,7 @@ def main():
     parser.add_argument("--sweep", action="store_true")
     parser.add_argument("--sparse", action="store_true")
     parser.add_argument("--finish", action="store_true")
+    parser.add_argument("--sliding", action="store_true")
     parser.add_argument("--verify-stages", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
@@ -177,6 +179,8 @@ def main():
     directory = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/prefill_34816"
     gold = torch.load(directory / "layer_05.pt", weights_only=True, mmap=True, map_location="cpu")
     options = dict(ninth_bit=not args.eight, offset_kv=not args.signed, float_options=TILED + tuple(args.stages or ()))
+    if args.sliding and "once" not in options["float_options"]:
+        parser.error("--sliding requires --stages once and a complete tiled path")
     if args.sparse and (
         not args.stages
         or not {"ahead_pv", "defer"}.issubset(args.stages)
@@ -210,6 +214,25 @@ def main():
                 print("window packed failure", str(failure), flush=True)
             options["packed_trace"] = True
         cases = [(0, 512, False), (32768, 512, False), (32765, 2039, False), (32768, 2048, False)]
+        if args.sliding:
+            # Exercise cache publication, partial ends and page-index wrap.
+            data = torch.load(directory / "layer_00.pt", weights_only=True, mmap=True, map_location="cpu")
+            if args.packed:
+                try:
+                    local = {k: v for k, v in options.items() if k != "packed_trace"}
+                    packed(mesh, ckpt, data, workspace, local, visit=0)
+                except AssertionError as failure:
+                    failures.append(("sliding packed", str(failure)))
+                    print("sliding packed failure", str(failure), flush=True)
+            for start, valid in ((0, 512), (0, 2048), (32765, 2039), (32768, 2048)):
+                try:
+                    compare(
+                        mesh, ckpt, data, workspace, options, start, valid, verify_stages=args.verify_stages, visit=0
+                    )
+                except AssertionError as failure:
+                    failures.append(("sliding", start, valid, str(failure)))
+                    print("sliding failure", start, valid, str(failure), flush=True)
+            cases.extend(((0, 2048, False), (30720, 2048, False)))
         if args.physical:
             cases.append((128, 512, True))
         for start, valid, physical in cases:

@@ -230,6 +230,8 @@ def launch(
             flags.append(("INK_HALF_WO", "1"))
         if scratch:
             flags.append(("INK_KV_WINDOW", "1"))
+            if "once" in float_options:
+                flags.append(("INK_SINGLE_WINDOW", "1"))
         if byte_kv:
             flags.append(("INK_BYTE_KV", "1"))
         if "wide" in byte_options:

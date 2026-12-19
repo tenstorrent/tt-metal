@@ -74,7 +74,7 @@ struct Parameters {
 #ifdef INK_KV_WINDOW
 #if !defined(INK_BYTE_KV) || !defined(INKLING_DYNAMIC) || !defined(INK_CROSS_PAGES) || defined(INK_CAPTURE_CONTEXT) || \
     defined(INKLING_GROUPED)
-#error "Expanded windows require global, dynamic, ungrouped tiled compact attention"
+#error "Expanded windows require dynamic, ungrouped tiled compact attention"
 #endif
 // A 32 MiB temporary holds 256 logical pages of expanded low words.
 // All 96 workers traverse the same windows newest first. The first
@@ -84,11 +84,36 @@ struct Window {
     static constexpr unsigned tiles = 8;
     unsigned first, count;
     static unsigned newest(const Parameters& p) { return (p.start + p.length - 1) / 128; }
-    static unsigned rounds(const Parameters& p) { return 1 + newest(p) / pages; }
-    static bool begin(const Parameters& p, unsigned page, unsigned step) {
+#ifdef INK_SINGLE_WINDOW
+    // Local attention with at most 16384 prompt rows spans at most
+    // 137 distinct pages, including a partial page on each side.
+    static bool reusable(const Parameters& p) { return !p.full || newest(p) < pages; }
+#endif
+    static unsigned rounds(const Parameters& p, [[maybe_unused]] unsigned task) {
+#ifdef INK_SINGLE_WINDOW
+        if (reusable(p)) {
+            return task < cores ? 1 : 0;
+        }
+#endif
+        return 1 + newest(p) / pages;
+    }
+    template <typename Query>
+    static bool begin(const Parameters& p, [[maybe_unused]] const Query& t, unsigned page, unsigned step) {
+#ifdef INK_SINGLE_WINDOW
+        if (reusable(p)) {
+            return t.first_wave && step == 0;
+        }
+#endif
         return step == 0 || (newest(p) - page) % pages == 0;
     }
     Window(const Parameters& p, unsigned page) {
+#ifdef INK_SINGLE_WINDOW
+        if (reusable(p)) {
+            first = p.full || p.start < 1024 ? 0 : (p.start - 1023) / 128;
+            count = (newest(p) + 1 - first) * 8;
+            return;
+        }
+#endif
         unsigned end = newest(p) + 1 - (newest(p) - page) / pages * pages;
         first = end > pages ? end - pages : 0;
         count = (end - first) * 8;
@@ -115,7 +140,13 @@ struct CacheTask {
 };
 struct QueryTask {
     unsigned head, offset, rows, first, last, masked;
+#ifdef INK_SINGLE_WINDOW
+    bool first_wave;
+#endif
     QueryTask(const Parameters& p, unsigned i) : head(i % 6) {
+#ifdef INK_SINGLE_WINDOW
+        first_wave = i < cores;
+#endif
         // Pair early and late rows to balance the causal triangle across processor waves.
         const auto n = p.q_count() / 6;
         const auto idx = i / 6;

@@ -224,7 +224,7 @@ void kernel_main() {
             unsigned page = t.first + step;
 #endif
 #ifdef INK_KV_WINDOW
-            if (Window::begin(p, page, step)) {
+            if (Window::begin(p, t, page, step)) {
                 ++ticket;
                 // All prior reads are complete. The writers rendezvous before
                 // overwriting the scratch, then again after publishing it.

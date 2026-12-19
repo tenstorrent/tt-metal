@@ -17,6 +17,7 @@ def costs(
     dynamic=False,
     profile=False,
     window=False,
+    once=False,
 ):
     """Return HiFi4 chip cycles at ideal balance, plus the 512 GB/s traffic floor in microseconds."""
     if start < 0 or valid_rows < 1 or start + valid_rows > 1048576:
@@ -42,11 +43,15 @@ def costs(
     kv_bytes = kv_pages * (3 if byte_kv else 4 if paired else 2) * 128 * 128 * 2 // (3 if grouped else 1)
     expansion_writes = 0
     if window:
-        if not byte_kv or not full or grouped or q_blocks % 96:
-            raise ValueError("Window accounting requires complete global compact waves")
-        # Each 512-row wave expands all logical pages once. The main
-        # loop reads the compact high and the full-width temporary low.
-        expanded = (start + valid_rows + 127) // 128 * (q_blocks // 96)
+        if not byte_kv or not (full or once) or grouped or q_blocks % 96:
+            raise ValueError("Window accounting requires complete compact waves")
+        # The main loop reads the compact high and the full-width
+        # temporary low. A complete first window can serve every wave.
+        end = (start + valid_rows + 127) // 128
+        first = 0 if full else max(start - 1023, 0) // 128
+        if not full and end - first > 256:
+            raise ValueError("Sliding expansions must fit one 256-page window")
+        expanded = end - first if once and end - first <= 256 else end * (q_blocks // 96)
         kv_bytes += (2 * kv_pages + 12 * expanded) * 128 * 128
         expansion_writes = 8 * expanded * 128 * 128
     # One task reads Q, gate, relative and sink, plus 32 transposed relative profiles.
