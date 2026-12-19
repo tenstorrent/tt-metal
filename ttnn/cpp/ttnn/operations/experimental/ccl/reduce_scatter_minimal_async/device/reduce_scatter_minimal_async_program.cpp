@@ -594,6 +594,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
     bool fuse_op = fused_op_signaler.has_value();
     // Fused with a producer that signals per (ring step, batch): one traversal, the reader waiting per step.
     const bool step_signals = fuse_op && fused_op_signaler->step_signals;
+    // The producer hands the input over in an L1 staging buffer (ReduceScatterFusedOpSignaler::input_staging).
+    const bool input_staging = step_signals && fused_op_signaler->input_staging.has_value();
     // Fused with a batched producer, the ring kernels make one traversal per batch so each batch's
     // reduce-scatter overlaps the matmul producing the next; every worker then has to hold a share of
     // every batch, which the page-major split gives and the unit-major split does not.
@@ -868,11 +870,29 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         reader_named_compile_args["contiguous_interm"] = use_contiguous_interm ? 1 : 0;
         reader_named_compile_args["chunks_per_channel"] = staging.chunks_per_channel;
         reader_named_compile_args["step_signals"] = step_signals ? 1 : 0;
+        reader_named_compile_args["input_staging"] = input_staging ? 1 : 0;
+        reader_named_compile_args["staging_buffers"] = input_staging ? fused_op_signaler->staging_buffers : 1;
+        reader_named_compile_args["staging_group_pages"] = input_staging ? fused_op_signaler->staging_group_pages : 0;
+        reader_named_compile_args["staging_progress_page"] =
+            input_staging ? fused_op_signaler->staging_progress_page : 0;
     }
+    if (input_staging) {
+        TT_FATAL(
+            normalized_dim != 0 && slice_C == 1 && slice_Wt == input_tensor_Wt &&
+                fused_op_signaler->staging_buffers > 0 &&
+                fused_op_signaler->staging_group_pages == 2 * slice_Ht * slice_Wt,
+            "reduce_scatter input staging: needs one channel, whole rows of tiles per slice and groups of two slices "
+            "({} pages; slice {} x {} tiles, C {})",
+            fused_op_signaler->staging_group_pages,
+            slice_Ht,
+            slice_Wt,
+            slice_C);
+    }
+    const Tensor& reader_input = input_staging ? *fused_op_signaler->input_staging : input_tensor;
 
     // Positional args: TensorAccessorArgs
     std::vector<uint32_t> reader_compile_args;
-    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(reader_input.mesh_tensor()).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(intermediate_tensor.mesh_tensor()).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(reader_compile_args);
     if (normalized_dim != 0) {
@@ -1113,6 +1133,9 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
                 if (fuse_op) {
                     fused_op_signaler->push_reduce_scatter_fused_op_rt_args(reader_rt_args);
                 }
+                if (input_staging) {  // this reader's progress slot
+                    reader_rt_args.push_back((dir * num_links + link) * num_workers_per_direction + worker);
+                }
 
                 desc.kernels[reader_kernel_index].runtime_args.emplace_back(core, reader_rt_args);
 
@@ -1208,7 +1231,7 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         /*is_ring=*/true,
         barrier_semaphore,
         semaphore,
-        input_tensor,
+        reader_input,
         intermediate_tensor,
         output_tensor,
         penult_intermediate_tensor);

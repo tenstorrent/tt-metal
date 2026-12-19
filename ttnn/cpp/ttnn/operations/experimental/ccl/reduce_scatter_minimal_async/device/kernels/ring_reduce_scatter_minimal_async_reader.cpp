@@ -49,6 +49,12 @@ constexpr bool contiguous_interm = get_named_compile_time_arg_val("contiguous_in
 // Chunk-paged layout only: chunks per (slice, channel) in the staging buffers.
 constexpr uint32_t chunks_per_channel = get_named_compile_time_arg_val("chunks_per_channel");
 constexpr bool step_signals = get_named_compile_time_arg_val("step_signals") != 0;
+// The input comes from the producer's L1 staging buffer (ReduceScatterFusedOpSignaler::input_staging): group
+// g = i * B + b (ring step i, batch b) in buffer g % staging_buffers, this direction's slice at its half of the group.
+constexpr bool input_staging = get_named_compile_time_arg_val("input_staging") != 0;
+constexpr uint32_t staging_buffers = get_named_compile_time_arg_val("staging_buffers");
+constexpr uint32_t staging_group_pages = get_named_compile_time_arg_val("staging_group_pages");
+constexpr uint32_t staging_progress_page = get_named_compile_time_arg_val("staging_progress_page");
 
 // Tile id of the first tile of `slice_idx` in a tensor laid out like the input tensor.
 FORCE_INLINE uint32_t slice_base_tile_id(uint32_t slice_idx) {
@@ -315,6 +321,22 @@ void kernel_main() {
     if constexpr (fuse_op) {
         matmul_receiver = ReduceScatterOpReceiver(arg_idx);
     }
+    // input staging: after its last read of group g this reader writes g + 1 to its progress slot
+    uint64_t staging_progress = 0;
+    uint32_t staging_reported = 0;
+    if constexpr (input_staging) {
+        const uint32_t slot = get_arg_val<uint32_t>(arg_idx++);
+        staging_progress = input_tensor_accessor.get_noc_addr(staging_progress_page, slot * 16);
+    }
+    const auto staging_report = [&](uint32_t groups_done) {
+        if constexpr (input_staging) {
+            if (groups_done > staging_reported) {
+                noc_async_read_barrier();
+                noc_inline_dw_write(staging_progress, groups_done);
+                staging_reported = groups_done;
+            }
+        }
+    };
 
     Noc noc_obj;
     CircularBuffer cb_input(cb_input_id);
@@ -421,7 +443,14 @@ void kernel_main() {
                     }
                 }
                 // reset addr counters
-                input_tile_id_start = slice_base + b * input_batch_num_pages + c * input_channel_num_pages;
+                if constexpr (input_staging) {
+                    // the first and last step's group holds one slice (both directions read it), the others two
+                    const bool second = i != 0 && i != ring_size_by_2 && !direction;
+                    input_tile_id_start = ((i * input_tensor_B + b) % staging_buffers) * staging_group_pages +
+                                          (second ? staging_group_pages / 2 : 0);
+                } else {
+                    input_tile_id_start = slice_base + b * input_batch_num_pages + c * input_channel_num_pages;
+                }
                 input_pages_read_in_row = start_pages_read_in_row;
                 input_row_offset = start_row_offset;
                 interm_source.begin_iteration(b, slice_idx);
@@ -511,7 +540,11 @@ void kernel_main() {
                         }
                     }  // if skip or process
                 }  // while total_tiles_to_read
+                if (u + 1 == t_unit_end || (u + 1) / slice_C != b) {
+                    staging_report(i * input_tensor_B + b + 1);
+                }
             }  // for units
+            staging_report((i + 1) * input_tensor_B);
 
             // Next slice idx
             slice_idx = direction ? (slice_idx - 1) : (slice_idx + 1);
@@ -521,4 +554,7 @@ void kernel_main() {
     // Reset the out_ready semaphores once, after the whole ring traversal
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), 0);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out2_ready_sem), 0);
+    if constexpr (input_staging) {
+        noc_async_write_barrier();
+    }
 }
