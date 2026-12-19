@@ -132,7 +132,9 @@ class Flux1Pipeline(PipelineAPIMixin):
         config = pipeline_config if pipeline_config is not None else cls.get_pipeline_config(mesh_shape)
         params = base_device_params()
         params.update(
-            fabric_config=fabric_config_for(config["topology"]), l1_small_size=32768, trace_region_size=50_000_000
+            fabric_config=fabric_config_for(config["topology"], mesh_shape),
+            l1_small_size=32768,
+            trace_region_size=50_000_000,
         )
         return finish_device_params(params, overrides)
 
