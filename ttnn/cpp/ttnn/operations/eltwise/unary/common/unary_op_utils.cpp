@@ -1492,6 +1492,21 @@ std::map<std::string, std::string> get_unary_chain_defines(
     const std::vector<EltwiseUnaryWithParam>& op_chain, DataType input_dtype, std::vector<uint32_t>& scalars) {
     RuntimeScalars runtime_scalars{.arg_format = "get_arg(args::sfpu_scalar{})"};
     auto defines = get_block_defines(op_chain, "0", "0", input_dtype, &runtime_scalars);
+    // LLK_COPY_KERNEL_HINT lists the programs that keep main's pack start and unpack poll (llk_copy_kernel.h). identity and bitcast copy
+    // tiles through. lgamma, hardswish and logsigmoid do math in compute kernels of their own and, like a copy, have an empty chain
+    // function when they are the only op of the chain; they are listed so that their pack and unpack code stays main's. A chain of
+    // several ops runs its chain function and is not listed. The key never says that a program copies tiles: a true key selects
+    // main's code and no path that only a copy can take.
+    if (op_chain.size() == 1) {
+        switch (op_chain[0].type()) {
+            case UnaryOpType::IDENTITY:
+            case UnaryOpType::BITCAST:
+            case UnaryOpType::LGAMMA:
+            case UnaryOpType::HARDSWISH:
+            case UnaryOpType::LOGSIGMOID: defines["LLK_COPY_KERNEL_HINT"] = "1"; break;
+            default: break;
+        }
+    }
     scalars = std::move(runtime_scalars.values);
     return defines;
 }
