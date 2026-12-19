@@ -493,6 +493,11 @@ chips). Target: p150 = chip 2 of a p300c card (TT_VISIBLE_DEVICES=2; card 2,3 re
 next to this file.
 
 ## Choices and why (running list)
+- vLLM prefill chunk (max_num_batched_tokens) 4096 instead of vLLM's 2048 (serve.sh MAX_BATCHED; served A/B on
+  d19e9018b43, work/final/d19e9018b43/ab_chunk): TTFT 4096 in 0.973 → 0.875 s, 32768 in 10.45 → 9.23 s, 16 users ×
+  4096 mean TTFT 8.58 → 7.64 s; decode unchanged (27.8 ms/token at 128, 336 tok/s at 16 users); 0 program-cache
+  misses in both. The projections run at 0.63 FPU util at 4096-row passes vs 0.50 at 2048 (P34). Cost: while a long
+  prompt prefills, the other users' next token waits for one chunk, now up to ~1.1 s at a 30K start instead of ~0.8 s.
 - Owner note at ~18:20Z on 12-19: (1) the release needs the 22 API spec tests passing or a clear waiver: all 22 pass
   on every release commit so far (ab8a44d1adb, 35a9412f66b) and are rerun on each new one; no waiver needed. (2) once
   speed with proven accuracy is mostly done, spend the remaining time on evals that have a model-card score rather than
