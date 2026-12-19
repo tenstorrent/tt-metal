@@ -123,6 +123,18 @@ class TestDispatch(unittest.TestCase):
         for key in extra:
             self.assertEqual(env["NEMO_" + key[2:].upper().replace("-", "_")], "1")
 
+    def test_gdp_transport(self):
+        flags0 = "--prefill-4096 --dual --shadow-v --rolling-gdp".split()
+        for name in ("lead8", "direct8", "direct8lead8"):
+            selected = ["--gdp-transport", name]
+            config = options(flags(options(flags0 + selected)))
+            self.assertEqual(config.gdp_transport, name)
+            with TemporaryDirectory() as tmp:
+                env, _ = command(config, tmp)
+            self.assertEqual(env["NEMO_GDP_TRANSPORT"], name)
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(flags0[:-1] + selected)
+
     def test_expert_read(self):
         from ..tt.read_channels import available
 

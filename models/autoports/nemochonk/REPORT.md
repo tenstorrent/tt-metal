@@ -1,4 +1,4 @@
-Current item: Bind joint T4096 tiler, direct expansion and output schedules | Started 2026-12-19T01:13:20Z | Next: Verify B16 TP choice, retest integrated prompts | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
+Current item: Qualify B16 split input and row 14 exchange with release transport switches | Started 2026-12-19T01:14:26Z | Next: Check paired prompt transfers and TP cadence, then revisit the longest scan | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2284,3 +2284,19 @@ and 1/17/32 valid keys on the last page. All 271+7 CPU tests pass.
 actual with 272+7 CPU checks. Device budget .05 h. Cross the
 reader and gate selection with input arithmetic and require exact
 outputs from every layer on all ranks before timing is accepted.
+
+01:14 UTC. 1797642676 135164931a (175 s board) B16 32768 using
+the short 3 × 8 window. 21.7320 ms sampled control, split+mask
+0/1/2/4/6/7 21.5406/21.4246/21.3731/21.3238/21.3342/21.3361.
+All final tokens, logits and routes exact. Mask 4 saves .2168
+ms over split alone vs .208 predicted, .4082 over control. Timer
+for E 500.77→486.71 µs. Choose split + 4 to avoid two unnecessary
+waves. Select full64_one on T128 for now. Profile and GDP
+transport switches estimate .04 h, test on every launch type.
+
+01:14 UTC. Profile selection and launch changes .015 h. All
+273+7 CPU tests passed. Measure the selected release once the
+current board comparisons drain. Reserve .035 h isolated layers,
+.02 h teacher check, .05 h for isolated decode, .025 h prompt,
+.055 h HTTP, .18 h for GPQA-10 and .20 h for SWE-short before
+the first full evaluations.

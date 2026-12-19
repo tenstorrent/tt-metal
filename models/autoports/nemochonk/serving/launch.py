@@ -96,6 +96,11 @@ def interleave_options(parser):
         help="B1 full expert stripes with four projection VCs or split key reads at BF16 million",
     )
     parser.add_argument(
+        "--gdp-transport",
+        choices=("lead8", "direct8", "direct8lead8"),
+        help="4096-row GDP output transfer and next input release schedule",
+    )
+    parser.add_argument(
         "--rolling-gdp",
         action=argparse.BooleanOptionalAction,
         help="Rotate GDP output helpers and release half panels on the 4096-row prompt trace",
@@ -303,6 +308,8 @@ def options(argv=None):
         parser.error("--early-experts requires --stripe-decode and --overlap-decode")
     if args.stripe_decode and not args.dual:
         parser.error("--stripe-decode requires --dual")
+    if args.gdp_transport and not args.rolling_gdp:
+        parser.error("--gdp-transport needs --rolling-gdp")
     if args.rolling_gdp and not (args.dual and args.shadow_v and args.prefill_4096):
         parser.error("--rolling-gdp needs --dual --shadow-v and the 4096-row trace")
     if args.local_plans and not (args.dual and args.prefill_4096):
@@ -420,6 +427,7 @@ def weight_environment(args):
         NEMO_SHADOW_V=str(int(bool(args.shadow_v))),
         NEMO_DUAL=str(int(bool(args.dual))),
         NEMO_ROLLING_GDP=str(int(bool(getattr(args, "rolling_gdp", False)))),
+        NEMO_GDP_TRANSPORT=getattr(args, "gdp_transport", None) or "control",
         NEMO_EXPERT_READ=getattr(args, "expert_read", None) or "",
         NEMO_LOCAL_PLANS=str(int(bool(args.local_plans))),
         NEMO_SHORT_READ=getattr(args, "short_read", None) or "",
