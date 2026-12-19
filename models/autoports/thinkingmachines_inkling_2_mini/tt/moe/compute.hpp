@@ -313,9 +313,27 @@ inline void compute(uint32_t worker) {
         activation.pop_front(72);
 #else
             tile_regs_acquire();
+#if defined(INK_MOE_SUM) && INK_MOE_SUM != 3
+            if (wave == 0) {
+                // Matmul can start from cleared DST. The first SFPU
+                // addition needs the previous sum explicitly written.
+                DataflowBuffer initial(49);
+                initial.reserve_back(1);
+#ifdef TRISC_PACK
+                auto* p = reinterpret_cast<uint32_t*>(initial.get_write_ptr() << 4);
+                const auto zero = __riscv_vmv_v_x_u32m8(0, 32);
+                for (unsigned j = 0; j < 1024; j += 32) {
+                    __riscv_vse32_v_u32m8(p + j, zero, 32);
+                }
+#endif
+                initial.push_back(1);
+            }
+            load_scalar_tile<49>(0);
+#else
             if (wave != 0) {
                 load_scalar_tile<49>(0);
             }
+#endif
 #ifdef INK_MOE_PLANES
         init_precise<47, 48>();
 #else

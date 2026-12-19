@@ -51,6 +51,7 @@ def inspect(data, saved, factors, packed, grouped):
         describe(activation, expected),
         flush=True,
     )
+    checks = [errors(row[:, 3, 0], up)[0], errors(row[:, 4, 0], route)[0]]
     terms = []
     for rank_id, weights in enumerate(packed):
         b = weights[3].view(128, 72, 288, 32)[ids].double()
@@ -60,6 +61,12 @@ def inspect(data, saved, factors, packed, grouped):
         partials = row[:, 6::2, 0] + row[:, 6::2, 16]
         local = row[:, 7::2, 0] + row[:, 7::2, 16]
         for i in range(7):
+            checks.extend(
+                [
+                    errors(local[:, i].flatten(1), dots[:, i])[0],
+                    errors(partials[:, i].flatten(1), dots[:, : i + 1].sum(1))[0],
+                ]
+            )
             print(
                 "W2",
                 i,
@@ -72,7 +79,11 @@ def inspect(data, saved, factors, packed, grouped):
     result = row[:, 0, 0].flatten(1)
     ref = saved["moe"][0].double()
     print("down", describe(result, dots.sum(1)), "output", describe(result.double().sum(0), ref), flush=True)
-    return max(errors(activation, expected)[0], errors(result, dots.sum(1))[0], errors(result.double().sum(0), ref)[0])
+    checks.extend(
+        [errors(activation, expected)[0], errors(result, dots.sum(1))[0], errors(result.double().sum(0), ref)[0]]
+    )
+    assert torch.isfinite(torch.tensor(checks)).all(), checks
+    return max(checks)
 
 
 def main():

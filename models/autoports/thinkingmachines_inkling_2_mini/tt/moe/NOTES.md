@@ -115,6 +115,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 00:21 | Verify raw router order and align captured states with saved expert order | 0.025 | 0.012 | All micro-reference IDs and scales recovered exactly after synthetic cyclic permutations. |
 | 00:34 | 651a644499, issue all eight sparse products as one MATH group in prefill | 0.03 | 0.0093 | 24 bit-exact runs at visits 0 and 5. No changes to routing. |
 | 00:35 | Load four adjacent rows together in each PACK load | 0.07 | 0.037 | 9,000 emulated ring slots passed. Native compiler required constant group extraction indices. Disabled instructions match all ten baselines. |
+| 00:48 | d3f0c39c41 W2 snapshots | 0.02 | 0.0064 | SUM=1,2 failed in the first running sum. Direct per-expert dots 0.47–1.36 ppm. SUM=0,3 controls passed. |
+| 00:49 | Explicit initial down accumulator | 0.07 | 0.043 | Five native builds pass and disabled instructions match. Check all snapshots, including each expert and intermediate sum. |
 
 ### Device results on 8f3296e606b
 
@@ -692,3 +694,9 @@ The CPU reference selects topk with sorted=False while the device emits descendi
 | 2048 | 22453 | 22691 | 22474 | 22707 |
 
 The 22.45 ms duration at 2048 rows is 2.74 times the 8.2 ms matrix floor. INK_MOE_WIDE_LOAD replaces 64 individual loads per weight tile with 16 four-row loads. The compiler emits contiguous stores from subregisters with no moves. At one column this drops native PACK instructions from 326 to 244 per tile, or 13.12 µs saved per full decode wave at one scalar instruction per cycle if PACK is the only bottleneck. The source and destination byte counts and matrix order remain unchanged. Use --mask-bench in the prefill test to compare batching and larger loads independently.
+
+### W2 seed
+
+d3f0c39c41 validated exact route ordering and isolated the grouped-W2 corruption. For B1 visit 0, the up projection and weighted activation were within 2.24 ppm, and the route tiles agreed exactly in every mode. With SUM=1, the first expert dot in destination 2 was within 0.58 ppm. The first cumulative result in destination 0 was already off by 9.93 times the reference norm. With SUM=2 the corresponding errors were 0.57 ppm and 184,740 times the reference norm. In each case subsequent expert dots were accurate and the absolute error persisted across the accumulation. Ordinary W2 delivered 2.075 ppm with ungrouped W13 and 1.950 ppm with W13 quarters.
+
+On the first wave, destination 0 had received neither matrix work nor explicit data when the SFPU addition read it. An initial design routed the first expert directly into destination 0. The simpler tested build initializes CB49 with a real FP32 zero and loads the same accumulator tile as in every subsequent wave. This adds one 4 KiB write and one read per worker in grouped W2 only, about 0.19 µs at a 32-byte/cycle endpoint. Narrow and wide then both load the prior explicitly before each expert.
