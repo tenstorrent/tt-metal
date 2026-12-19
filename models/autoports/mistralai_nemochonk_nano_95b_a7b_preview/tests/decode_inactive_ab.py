@@ -113,12 +113,50 @@ def main():
 
         def host_state(rows):
             out = []
-            for st in gst:
-                c = ttnn.to_torch(ttnn.get_device_tensors(st.conv)[0])[rows].view(torch.int16).clone()
-                r_ = ttnn.to_torch(ttnn.get_device_tensors(st.rec)[0])[rows].view(torch.int32).clone()
-                out.append((c, r_))
+            for st in gst:  # every chip (each holds its heads' state)
+                for dc, dr in zip(ttnn.get_device_tensors(st.conv), ttnn.get_device_tensors(st.rec)):
+                    out.append((ttnn.to_torch(dc)[rows].view(torch.int16).clone(),
+                                ttnn.to_torch(dr)[rows].view(torch.int32).clone()))
             return out
 
+        mqc = list(m.caches["mqa"].values())
+        nblk = per * (B + 1)
+        owner = {}
+        for r in range(B + 1):
+            for blk in tables[r].tolist():
+                owner[int(blk)] = r
+
+        def raw(x):
+            """device tensor -> per chip [blocks, -1] comparable bits (bf16 as int16; other dtypes as float)."""
+            out = []
+            for d in ttnn.get_device_tensors(x):
+                h = ttnn.to_torch(d)
+                h = h.view(torch.int16) if h.dtype == torch.bfloat16 else h.float()
+                out.append(h.reshape(nblk, -1).clone())
+            return out
+
+        def cache_bits():
+            return [(raw(c.kv), raw(c.idx)) for c in mqc]
+
+        def cache_changed(before, after):
+            """changed elements per owner class: odd rows, even rows, other blocks (reference slot, unused)."""
+            cnt = {"odd": 0, "even": 0, "other": 0}
+            for (kb, ib), (ka, ia) in zip(before, after):
+                for xs, ys in ((kb, ka), (ib, ia)):
+                    for x, y in zip(xs, ys):
+                        if x.dtype.is_floating_point:
+                            diff = ~((x == y) | (torch.isnan(x) & torch.isnan(y)))
+                        else:
+                            diff = x != y
+                        per_blk = diff.sum(-1)
+                        for blk in per_blk.nonzero().flatten().tolist():
+                            r = owner.get(blk)
+                            key = "other" if r is None or r >= B else ("odd" if r % 2 else "even")
+                            cnt[key] += int(per_blk[blk])
+            return cnt
+
+        cache_steps = {0, S // 2, S - 1}
+        cache_odd = 0
         allact = [True] * B
         half = [r % 2 == 0 for r in range(B)]
         odd = [r for r in range(B) if r % 2]
@@ -131,8 +169,15 @@ def main():
             la = run(k, allact)
             restore(sn)
             before = host_state(odd)
+            cb = cache_bits() if k in cache_steps else None
             lb = run(k, half)
             after = host_state(odd)
+            if cb is not None:
+                cc = cache_changed(cb, cache_bits())
+                cache_odd += cc["odd"] + cc["other"]
+                print(f"RES step {k} (b): MQA KV + indexer cache changed elements (all {len(mqc)} layers, all chips): "
+                      f"odd rows' blocks {cc['odd']}, other blocks {cc['other']}, even rows' blocks {cc['even']} "
+                      f"(rewritten at their position)", flush=True)
             sd = sum(int((x[0] != y[0]).sum()) + int((x[1] != y[1]).sum()) for x, y in zip(before, after))
             n_state_diff += sd
             nsame = 0
@@ -164,11 +209,13 @@ def main():
               f"{sum(x[3] for x in b_kl)}/{len(b_kl)}", flush=True)
         print(f"RES paused rows: GDP state changed elements over {S} steps: {n_state_diff} "
               f"{'PASS' if n_state_diff == 0 else 'FAIL'}", flush=True)
+        print(f"RES paused rows: MQA cache changed elements in odd-row / unowned blocks at steps {sorted(cache_steps)}: "
+              f"{cache_odd} {'PASS' if cache_odd == 0 else 'FAIL'}", flush=True)
         print(f"RES determinism (a') vs (a): rows differing {n_det_diff}/{S * B} {'PASS' if n_det_diff == 0 else 'FAIL'}",
               flush=True)
         for k, d, t1 in ref:
             print(f"RES row {arow} step {k} vs prefill path: KL {d:.3g} top1 {'=' if t1 else 'DIFF'}", flush=True)
-        ok = n_state_diff == 0 and n_det_diff == 0
+        ok = n_state_diff == 0 and n_det_diff == 0 and cache_odd == 0
         path = os.environ.get("NEMO_AB_SAVE")
         if path:
             torch.save(torch.stack(LA), path)
