@@ -149,7 +149,7 @@ class Profile:
             args += ["--expert-read-2048", "medium_replica", "--gdp-gains", "2", "--sample-region", "64"]
             if self.name == "million":
                 args.append("--kv-phase")
-            else:
+            elif self.name != "extended" or tuned:
                 args += ["--sparse-waves", "32"]
             if self.users == 16:
                 args += ["--batch-transfer", "10"]

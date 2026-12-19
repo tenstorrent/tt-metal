@@ -70,6 +70,19 @@ class Release(unittest.TestCase):
                 ("half", "fused_twin_adjacent") if name == "million" else (None, None),
             )
 
+    def test_sparse_relay_layout(self):
+        for name, profile in PROFILES.items():
+            for tuned in (False, True):
+                opt = launch.options(profile.server(tuned=tuned))
+                env = launch.weight_environment(opt)
+                with self.subTest(profile=name, tuned=tuned):
+                    self.assertEqual(env["NEMO_SPARSE_WAVES"], "32" if name in ("standard", "conversation") else "0")
+                    if profile == EXTENDED:
+                        self.assertEqual(env["NEMO_SPARSE_EXPERTS"], "48")
+                        self.assertEqual(env["NEMO_BATCH_ROUTE"], "both14")
+                        if not tuned:
+                            self.assertIsNone(opt.sparse_waves)
+
     def test_gpqa_budget(self):
         from .evaluate import task_defaults
 

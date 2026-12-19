@@ -216,7 +216,7 @@ def interleave_options(parser):
         "--sparse-waves",
         type=int,
         choices=(24, 32, 40, 48),
-        help="Split sparse expert reads by column with this many pages in the first wave",
+        help="Split sparse expert reads on compatible index layouts. The extended pool uses one delayed read.",
     )
     parser.add_argument(
         "--b1-tail",
@@ -827,6 +827,10 @@ def options(argv=None):
 
 
 def weight_environment(args):
+    # Extended B1 uses dual_group so its winner order agrees with B2–B16.
+    # It has no all_digits relay signals. Keep the delayed sparse producer
+    # and dispatch the two-wave schedule only on layouts with that relay.
+    waves = 0 if getattr(args, "extended_route", None) else getattr(args, "sparse_waves", None)
     return dict(
         **shared_environment(args),
         NEMO_PROTECT_GDP=getattr(args, "protect_gdp", None) or "",
@@ -898,7 +902,7 @@ def weight_environment(args):
         NEMO_B1_INPUT=str(getattr(args, "b1_input", None) or 0),
         NEMO_STAGGER_INPUT="1" if getattr(args, "stagger_input", False) else "0",
         NEMO_INDEX_OVERLAP=getattr(args, "index_overlap", None) or "",
-        NEMO_SPARSE_WAVES=str(getattr(args, "sparse_waves", None) or 0),
+        NEMO_SPARSE_WAVES=str(waves or 0),
         NEMO_SPARSE_EXPERTS=str(getattr(args, "sparse_experts", None) or 0),
         NEMO_EARLY_EXPERTS=str(int(bool(getattr(args, "early_experts", False)))),
         NEMO_STRIPE_DECODE=str(int(bool(getattr(args, "stripe_decode", False)))),
