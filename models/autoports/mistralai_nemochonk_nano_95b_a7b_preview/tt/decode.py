@@ -398,6 +398,9 @@ class DecodeStep:
         fps = []
         for q in progs:
             fps += [getattr(q, n_) for n_ in ("p1", "p2", "p3", "prog") if hasattr(q, n_)] or [q]
+            st_ = getattr(q, "stage", None)  # the interim MQA mixer's stage runs its own program
+            if getattr(st_, "prog", None) is not None and all(st_.prog is not f for f in fps):
+                fps.append(st_.prog)
         land = max((getattr(fp, "_land_end", 0), fp.name) for fp in fps if hasattr(fp, "name"))
         print(f"[decode] program landings (static CBs at the CB base): largest {land[0] / 1024:.1f} KB ({land[1]})",
               flush=True)
@@ -405,6 +408,25 @@ class DecodeStep:
               f"{L1_RESERVE // 1024} KB", flush=True)
         assert low >= top - L1_RESERVE or self.step_trace is not None, (
             f"decode L1 residents take {self.l1_reserved} B below the L1 top, over the {L1_RESERVE} B contract")
+        # every program's static CB region, per core, ends below the reserve (tt-metal checks it only at the first
+        # enqueue, against the L1 buffers alive then: the served 1M-context clash with the other bucket's residents)
+        limit = top - L1_RESERVE
+        worst = []
+        for fp in fps:
+            if not hasattr(fp, "static_cb_end"):
+                continue
+            ends = fp.static_cb_end()
+            if ends:
+                xy, (end, cbn) = max(ends.items(), key=lambda kv: kv[1][0])
+                worst.append((end, fp.name, xy, cbn))
+        worst.sort(reverse=True)
+        if worst:
+            e, n, xy, cbn = worst[0]
+            print(f"[decode] static CB regions: highest end {e} ({n}, core {xy}, last CB {cbn}); limit {limit} "
+                  f"(top - {L1_RESERVE // 1024} KB): margin {(limit - e) / 1024:.1f} KB", flush=True)
+        over = [w for w in worst if w[0] > limit]
+        assert not over, "decode programs' static CBs cross into the L1 reserve (L1 contract): " + "; ".join(
+            f"{n} core {xy} ends at {e} (+{(e - limit) / 1024:.1f} KB, last CB {cbn})" for e, n, xy, cbn in over[:8])
 
     def _mqa_io(self, pos, page_table):
         """The MQA stage's persistent io tensors (shared by the 8 MQA blocks): pos as [1, 32] (the slot role pads

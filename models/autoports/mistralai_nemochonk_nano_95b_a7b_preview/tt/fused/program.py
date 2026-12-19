@@ -429,6 +429,59 @@ class FusedProgram:
                 kernels += self._kernels(chip, role, v, extra.get(role.name))
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
+    def static_cb_layout(self):
+        """Static CBs as chip_descriptor emits them: [(name, cores, bytes)], tensor-backed CBs left out (their address
+        is the tensor's)."""
+        out = []
+        lands = [cb for cb in self.cbs.values() if cb.landing]
+        allc = {(c.x, c.y): c for r in self.roles for c in r.cores}
+        for cb in lands:
+            mine = {(c.x, c.y) for c in cb.cores}
+            if cb.cores:
+                out.append((cb.name, list(cb.cores), cb.page * cb.pages))
+            rest = [c for k, c in allc.items() if k not in mine]
+            if rest:
+                out.append((cb.name + ".pad", rest, cb.page * cb.pages))
+        for n, (core, nb) in self._local.items():
+            out.append((n, [core], nb))
+        for cb in self.cbs.values():
+            if not cb.landing and cb.tensor is None:
+                out.append((cb.name, list(cb.cores), cb.page * cb.pages))
+        return out
+
+    def static_cb_end(self):
+        """{(x, y): (end address of the static CB region, last CB placed there)}: tt-metal's static CB placement
+        (program_allocation_support.cpp allocate_dfb: lock-step regions per CoreRange of each CB's CoreRangeSet, an
+        address = the max region end over the CB's ranges aligned to the DRAM alignment, marked on every region its
+        ranges intersect) from the CB base. tt-metal checks this region against the lowest L1 buffer only at the
+        first enqueue (the served 1M clash); DecodeStep._check_l1 checks it at build against the L1 contract."""
+        base = cb_base(self.mesh)
+        layout = [(n, [(r.start.x, r.start.y, r.end.x, r.end.y) for r in crs(cores).ranges()], nb)
+                  for n, cores, nb in self.static_cb_layout()]
+        regions = {}  # (x0, y0, x1, y1) -> [first start, end, last CB name]
+        for _, rs, _ in layout:
+            for r in rs:
+                regions.setdefault(r, [base, base, None])
+        inter = lambda a, b: a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]  # noqa: E731
+        for n, rs, nb in layout:
+            addr = max(regions[r][1] for r in rs)
+            addr = -(-addr // CB_ALIGN) * CB_ALIGN
+            for r in rs:
+                for k, reg in regions.items():
+                    if not inter(k, r):
+                        continue
+                    if k != r and reg[1] > reg[0] and addr < reg[1]:
+                        continue  # already marked at this address by another range (allocate_dfb)
+                    reg[1] = max(reg[1], addr + nb)
+                    reg[2] = n
+        out = {}
+        for (x0, y0, x1, y1), (_, end, name) in regions.items():
+            for y in range(y0, y1 + 1):
+                for x in range(x0, x1 + 1):
+                    if end > out.get((x, y), (0, None))[0]:
+                        out[(x, y)] = (end, name)
+        return out
+
     def descriptor(self) -> ttnn.MeshProgramDescriptor:
         mpd = ttnn.MeshProgramDescriptor()
         for chip in self.chips:
