@@ -1702,9 +1702,11 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                         }
                     }
                     stamp<cb_ts>(50);  // gathered (profiling split: gather / quickselect)
-                    if (QSA_FRSEL && QSA_LDMSEL && QSA_LDM && tot >= TOPK) {
+                    if (QSA_FRSEL && QSA_LDM && tot >= TOPK) {
+                        // samples / fallback bins in the hist area's first 2 KB (L1, free here: msg is at hist + 2048
+                        // and already sent); lbuf holds the up to 1024 keys (no room for the bins, QSA_LDMSEL off)
                         bool miss = false;
-                        Tq = qsa_select_fr(a, tot, TOPK, lbuf + 1024, gt, eq, miss);
+                        Tq = qsa_select_fr(a, tot, TOPK, reinterpret_cast<uint32_t*>(hist), gt, eq, miss);
                         if (miss) {
                             stamp<cb_ts>(53);
                         }
