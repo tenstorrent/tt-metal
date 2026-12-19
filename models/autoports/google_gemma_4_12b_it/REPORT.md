@@ -30,9 +30,9 @@ batch-invariant). 262144 rows: page tables as vLLM keeps them (sliding groups ho
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | 1 | 4096 | 15.95 | 12.61 | 0.791 | 62.7 | 16.87 | 17.97 | 18.88 | 18.85 | 19.48 | 19.39 |
 | 1 | 32768 | 16.47 | 13.10 | 0.795 | 60.7 | 17.41 | 18.52 | 19.44 | 19.40 | 20.04 | 20.19 |
-| 1 | 262144 | (val20, below) | 17.00 | | | | 22.88 | | | | |
+| 1 | 262144 | 20.73 | 17.00 | 0.820 | 48.2 | | 22.88 | | | | |
 | 4 | 32768 | 19.02 | 15.30 | 0.804 | 210.3 | 19.82 | 20.73 | 21.55 | 22.06 | 22.69 | 23.71 |
-| 4 | 262144 (largest power-of-two batch that fits; 16 needs 38 GB KV per chip) | (val20, below) | 30.89 | | | | 37.71 | | | | |
+| 4 | 262144 (largest power-of-two batch that fits; 16 needs 38 GB KV per chip) | 35.82 | 30.89 | 0.862 | 111.7 | | 37.71 | | | | |
 | 16 | 4096 | 21.35 | 16.27 | 0.762 | 749.6 | 22.47 | 22.46 | 24.28 | 26.87 | 27.63 | 28.15 |
 | 16 | 32768 | 29.87 | 24.07 | 0.806 | 535.7 | 30.91 | 30.86 | 32.74 | 35.33 | 35.95 | 38.68 |
 | 16 | 262144 | does not fit: 38 GB KV per chip (16 x 262144 tokens) > 33.9 GB DRAM | 86.46 | | | | | | | | |
@@ -98,26 +98,28 @@ fused norm/rope programs 6 ms, SDPA 1.8 ms, ~10 ms between ~1000 programs.
 
 
 ### 3. Served speed (vLLM, `serving/bench_served.py`, async decode, device sampling, greedy, ignore_eos)
-Latest: commit f328ed13f5a, served with the scheduler step 4096 tokens (now the default; `logs/bench_g16b.log`; P1
-peer norms, P4 NoC split, LM top-64 split, prefill L1 outputs). Columns: same build at the old step 2048
-(`logs/bench_g16.log`), and 0c011a21318 (`logs/bench_g15.log`).
-| point | TTFT | ms/token after first | tok/s per user | tok/s total | same build, step 2048: TTFT / ms per token / tok/s total | 0c011a21318 |
+Latest: commit ba572dbacc8 (`logs/bench_g20.log`), scheduler step 4096 tokens. Columns: c2c050196d2
+(`logs/bench_g19.log`), f328ed13f5a (`logs/bench_g16b.log`).
+| point | TTFT | ms/token after first | tok/s per user | tok/s total | c2c050196d2: TTFT / ms per token / tok/s total | f328ed13f5a |
 |---|---|---|---|---|---|---|
-| 1 user, 128 in / 128 out, warm | 57.4 ms | 17.53 | 57.0 | 56.0 | 58.6 ms / 17.54 / 56.0 | 61.8 ms / 18.17 / 54.0 |
-| 4 users, 128/128 cold | 174 ms | 18.51 | 54.1 | 202.8 | 177 ms / 17.99 / 207.9 | 183 ms / 18.79 / 199.2 |
-| 16 users, 128/128 cold | 794 ms | 19.07 | 52.4 | 635.7 | 792 ms / 19.00 / 630.2 | 826 ms / 20.74 / 591.5 |
-| 1 user, 2048 in cold | 281 ms | 18.03 | 55.5 | | 284 ms | 281 ms |
-| 1 user, 8192 in cold | 1080 ms | 18.20 | 54.9 | | 1239 ms | 1233 ms |
-| 1 user, 32768 in cold | 5316 ms | 19.24 | 52.1 | | 5920 ms | 5921 ms |
+| 1 user, 128 in / 128 out, warm | 58.5 ms | 15.57 | 64.2 | 62.9 | 57.2 ms / 15.67 / 62.5 | 57.4 ms / 17.53 / 56.0 |
+| 4 users, 128/128 cold | 179 ms | 16.17 | 61.8 | 229.2 | 179 ms / 16.58 / 224.9 | 174 ms / 18.51 / 202.8 |
+| 16 users, 128/128 cold | 783 ms | 18.34 | 54.6 | 659.2 | 796 ms / 17.94 / 664.8 | 794 ms / 19.07 / 635.7 |
+| 1 user, 2048 in cold | 297 ms | 15.70 | 63.7 | | 282 ms / 16.24 | 281 ms / 18.03 |
+| 1 user, 8192 in cold | 1063 ms | 15.88 | 63.0 | | 1069 ms / 16.59 | 1080 ms / 18.20 |
+| 1 user, 32768 in cold | 5268 ms | 16.34 | 61.2 | | 5283 ms / 16.84 | 5316 ms / 19.24 |
+
+The 16-user point's ms/token moves by ~0.4 between runs of the same build (requests join and leave at different
+steps); the generator's b16 step is 21.35 ms at 4K context.
 
 Before (commit 942454e4fe6, eager prefill): 128/128 TTFT 99.4 ms, 18.62 ms/token; 16x128 TTFT 1286 ms, 461.7 tok/s.
 
-128/128 at 1 user against its floors: decode floor at ~256 context 12.42 ms -> 0.708 of floor (17.53 ms); TTFT floor =
-weight read for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.43 of floor (57.4 ms).
-**Tier (tt-inference-server convention): COMPLETE.** Ceiling step = 11.92 B parameters x 2 B / (2 chips x 560 GB/s)
-= 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 57.0 tok/s = 121% of ceiling (COMPLETE bar >= 50%);
-TTFT 57.4 ms = 1.35x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this convention; TTFT is the
-weaker of the two (0.43 of its floor).
+128/128 at 1 user against its floors (ba572dbacc8): decode floor at ~256 context 12.42 ms -> 0.798 of floor (15.57
+ms); TTFT floor = weight read for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.42 of
+floor (58.5 ms). **Tier (tt-inference-server convention): COMPLETE.** Ceiling step = 11.92 B parameters x 2 B / (2
+chips x 560 GB/s) = 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 64.2 tok/s = 137% of ceiling
+(COMPLETE bar >= 50%); TTFT 58.5 ms = 1.37x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this
+convention; TTFT is the weaker of the two (0.42 of its floor).
 
 Served decode ms/token at 1 user (17.5-19.2) equals the generator's traced step: async decode leaves no host gap.
 
@@ -240,6 +242,7 @@ measured -2.73 ms.
 | f328ed13f5a (LM top-64 split, P1 peer norms, P4 NoC split, prefill 256-row matmul outputs in L1 with down in0 block 24) | 22/22 (`serving/api_results/f328ed13f5a_*`): the repetition_penalty=1.5 natural_repetition test passed this time; the prefill down-projection blocking of this build changes short-prompt numerics by ~1 bf16 ulp, which moves that sampled text (the decode kernels are bit-identical) | 4/4 PASS (same probe); again 4/4 with the scheduler step 4096 (`logs/probe_g16b.log`) | served accuracy: down in0 block 24 shifted the four short texts slightly (gpqa KL mean 0.0175 -> 0.0198, code model-written top-1 0.985 -> 0.978); with block 8 (`GEMMA4_PREFILL_DOWN_BW=8`, now the default, commit 42edf7aa051) and L1 outputs kept the five texts are identical to 7ae833eb828 to every printed digit (`logs/v16_sa_bw8.log`); GPQA-10 80% (8/10) in 458 s |
 | 9064e748ec4 (fused KV-cache row write for B <= 4, P4 all-reduces carry rows < B) | 21/22 (`serving/api_results/9064e748ec4_*`): the repetition_penalty=1.5 natural_repetition case with the same numbers as 0c011a21318 (0.7527 -> 0.7487), classified as above | 4/4 PASS (`logs/probe_g18.log`) | served accuracy identical to f328ed13f5a on all five texts to every printed digit (`logs/v18_sa.log`); GPQA-10 70% (7/10) in 393 s, no cap hits; bench 16.50 ms/token at 1x128 (TTFT 110 ms measured while another run's 12-thread CPU reference held the host at load 37 on 16 CPUs: short-prompt prefill is host-bound; the next build's bench on a quieter host is back to 57 ms) |
 | c2c050196d2 (28-block weight rings in P1 and P4, P4 preloads 8 blocks of the next P1's ring) | 21/22 (`serving/api_results/c2c050196d2_*`): the same repetition_penalty case, same numbers | 4/4 PASS (`logs/probe_g19.log`) | served accuracy identical on all five texts (`logs/v19_sa.log`); GPQA-10 70% (7/10) in 467 s, no cap hits or missing answers; bench (`logs/bench_g19.log`) 1x128 TTFT 57.2 ms, 15.67 ms/token; 16x128 664.8 tok/s |
+| ba572dbacc8 (+ P2 -> P4 ring preload at B <= 2) | 21/22 (`serving/api_results/ba572dbacc8_*`): the same repetition_penalty case, same numbers | 4/4 PASS (`logs/probe_g20.log`) | served accuracy identical on all five texts (`logs/v20_sa.log`); GPQA-10 70% (7/10) in 578 s, one reply at the 32768 cap without an answer (coherent unfinished reasoning on isotope sums, no loop); bench (`logs/bench_g20.log`) 1x128 TTFT 58.5 ms, 15.57 ms/token; 16x128 659.2 tok/s |
 
 Share of decode steps sampled on the host: device sampling covers temperature/top-k <= 64/top-p/seed. During the API
 test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens requests); during the speed benchmark
