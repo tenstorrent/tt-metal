@@ -1,4 +1,4 @@
-Current item: Verify T128 quarter panels on the weighted expert output and TP links | Started 2026-12-19T02:15:26Z | Next: Select B1 staged schedule for served trials | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
+Current item: Check all 28 expert outputs with quarter panels | Started 2026-12-19T02:16:30Z | Next: Select the best B1 trace for full regression | B1 32768 decode DRAM utilization: 73.340% forward, 73.065% sampled (1797646496 tail4 100/57 provisional)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1885,3 +1885,12 @@ for bounds 65–82 µs/layer plus ~25 µs from deeper DMA,
 host work .18 h of .20–.30 estimated within .5 h study.
 ASan and UBSan, 64 arrival schedules and three plane modes
 passed locally as well as 287+7 CPU regressions.
+
+02:16 UTC. Final host verification of TP publishers .01 h.
+Share one trial table with full-model replay, .03 h estimate,
+.009 h initial work, 287+7 CPU checks. Include all twelve variants
+in the 28-layer comparison to expose expert-load sensitivity.
+Layer 5 is unusually heavily loaded. Estimate 12 × 11 paired
+timings in 28 layers with 13 ms/schedule setup per layer, ~.04 h
+including trace construction and loading. 1797646496 first
+control 6.4624 ms, four-block variant 100k/57k at 6.3918 ms.

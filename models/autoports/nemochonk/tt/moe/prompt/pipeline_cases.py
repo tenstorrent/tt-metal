@@ -3,10 +3,11 @@
 
 
 def short_schedules():
+    from ...read_channels import short_panels
+
     front = dict(planner=True, parallel_input=True)
     both = dict(front, lag=True)
     packed = dict(planner=True, lag=True, pack=True)
-    late = dict(both, plane_issue=2, pack=True, panel=64, gate=True, channel="late2")
     return {
         "planner": dict(planner=True),
         "front": front,
@@ -29,15 +30,7 @@ def short_schedules():
         "gate32": dict(packed, gate=True, panel=32),
         "gate64": dict(packed, gate=True, panel=64),
         "full64": dict(both, plane_issue=2, pack=True, panel=64, gate=True),
-        "sum32": dict(late, tail=1),
-        "quarter": dict(late, tail=2),
-        "quarter-pack": dict(late, tail=3),
-        "tail16": dict(late, tail=4),
-        **{
-            f"{prefix}{name}": dict(late, tail=tail, dma=dma)
-            for prefix, tail in (("", 0), ("quarter-", 2), ("packed-", 3), ("tail16-", 4))
-            for name, dma in (("third", 1), ("deep", 2))
-        },
+        **short_panels(),
         **{
             f"{name}-{channel}": dict(options, channel=channel)
             for channel in ("one", "late2")

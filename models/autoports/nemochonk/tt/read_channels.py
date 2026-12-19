@@ -63,6 +63,24 @@ def pipeline_schedules():
     }
 
 
+def short_panels():
+    """Share one T128 variant table between isolated and full-model checks."""
+    late = dict(
+        planner=True, parallel_input=True, lag=True, plane_issue=2, pack=True, panel=64, gate=True, channel="late2"
+    )
+    return {
+        "sum32": dict(late, tail=1),
+        "quarter": dict(late, tail=2),
+        "quarter-pack": dict(late, tail=3),
+        "tail16": dict(late, tail=4),
+        **{
+            f"{prefix}{name}": dict(late, tail=tail, dma=dma)
+            for prefix, tail in (("", 0), ("quarter-", 2), ("packed-", 3), ("tail16-", 4))
+            for name, dma in (("third", 1), ("deep", 2))
+        },
+    }
+
+
 def short_schedules():
     pack = dict(lag=True, planner=True, pack=True)
     queue = dict(pack, plane_issue=2)
@@ -80,6 +98,7 @@ def short_schedules():
         "gate64_one": dict(gate, channel="one", pack=True),
         "gate64_late2": dict(gate, channel="late2", pack=True),
         "full64_late2": dict(gate, channel="late2", pack=True, plane_issue=2, parallel_input=True),
+        **short_panels(),
         "full64_one": dict(gate, channel="one", pack=True, plane_issue=2, parallel_input=True),
     }
 
