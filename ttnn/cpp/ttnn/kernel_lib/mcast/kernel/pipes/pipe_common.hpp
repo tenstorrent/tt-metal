@@ -25,15 +25,13 @@ FORCE_INLINE void l1_stores_landed(uint32_t last_store_l1) {
 namespace detail {
 
 // Returns once the NoC has read the L1 source of every untagged (trid 0) write this core issued,
-// so the source can be reused. On Wormhole the NIU has been seen reading a source after
-// NIU_MST_WRITE_REQS_OUTGOING_ID drops (see #63951), so wait for write acks there.
+// so the source can be reused. The trid-0 NIU_MST_WRITE_REQS_OUTGOING_ID wait is not enough: the
+// NIU has been seen reading a source after that counter drops on Wormhole (see #63951) and on
+// Blackhole (the rotating in0 Flag sender then multicasts INVALID and the row deadlocks), so wait
+// for write acks on every architecture.
 template <typename NocT>
 FORCE_INLINE void wait_write_sources_read(NocT& noc) {
-#ifdef ARCH_WORMHOLE
     noc.async_write_barrier();
-#else
-    noc.template async_writes_flushed<NocOptions::TXN_ID>({.trid = 0});
-#endif
 }
 
 }  // namespace detail
