@@ -54,6 +54,17 @@ class MixedCache(unittest.TestCase):
                 self.assertNotIn("INK_MOE_SEPARATE_LOW", single)
                 self.assertEqual("INK_MOE_CACHE" in single, i < 12)
 
+    def test_late_attention(self):
+        flags = (*self.base, "INK_PAIR_SIX", "INK_POST_RESIDENT", "INK_DENSE_PAGES")
+        for i in range(48):
+            use = visit_schedule(flags, i)
+            self.assertNotIn("INK_POST_RESIDENT", use)
+            for name in ("INK_WIDE_SFEXP", "INK_RESIDENT_ATTN", "INK_SHARED_PAGES"):
+                self.assertEqual(name in use, i >= 36)
+        for invalid in (flags[:-1], (*flags, "INK_WIDE_SFEXP"), ("INK_POST_RESIDENT", "INK_PAIR_ALL")):
+            with self.assertRaises(ValueError):
+                visit_schedule(invalid, 0)
+
     def test_transitions(self):
         for n, mode in enumerate(("FIVE", "SIX", "SEVEN"), 5):
             flags = (*self.base, "INK_PAIR_" + mode)

@@ -87,6 +87,7 @@ VARIANTS = (
     "INK_WO_MASK_WAVE",
     "INK_WO_MASK_PIPE",
     "INK_LOW_REL",
+    "INK_POST_RESIDENT",
     "INK_WIDE_SFEXP",
     "INK_WIDE_SFCAST",
     "INK_WIDE_SFSHIFT",
@@ -551,6 +552,25 @@ def visit_schedule(variant, visit):
     history format and the same FP32 residual blocks. Keep the extent flag
     on both so descriptor generation still validates every cache stride.
     """
+    if "INK_POST_RESIDENT" in variant:
+        # The paired kernel implements its own precise softmax. Only
+        # the unpaired suffix may use resident scores and shared reads.
+        if not {"INK_LIGHT_POST", "INK_MIXED_CACHE"}.intersection(variant):
+            raise ValueError("Late resident scores require a split attention schedule")
+        late = (
+            "INK_WIDE_SFEXP",
+            "INK_WIDE_SFCAST",
+            "INK_WIDE_SFSHIFT",
+            "INK_WIDE_SFACCUM",
+            "INK_WIDE_SFMASK",
+            "INK_RESIDENT_ATTN",
+            "INK_SHARED_PAGES",
+        )
+        if set(late).intersection(variant) or "INK_DENSE_PAGES" not in variant:
+            raise ValueError("Use dense pages without global SFPU overrides for late resident scores")
+        variant = tuple(k for k in variant if k != "INK_POST_RESIDENT")
+        if visit >= paired_visits(variant):
+            variant += late
     if "INK_ORDERED_EXPERTS_12" in variant:
         if (
             not {"INK_MOE_FOLD", "INK_PROMPT_SLOTS"}.issubset(variant)

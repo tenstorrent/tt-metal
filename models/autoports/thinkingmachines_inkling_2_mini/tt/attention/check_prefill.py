@@ -508,6 +508,7 @@ def main():
     parser.add_argument("--split-pages", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
+    parser.add_argument("--packed-trace", action="store_true")
     parser.add_argument("--tail", action="store_true")
     parser.add_argument("--tail-rows", type=int, choices=(128, 512, 2048))
     parser.add_argument("--physical-kv", action="store_true")
@@ -557,6 +558,7 @@ def main():
                     last_position=args.edge,
                     tail=args.tail,
                     physical_kv=args.physical_kv,
+                    packed_trace=args.packed_trace,
                     poly_exp=args.poly_exp,
                     low_wo=args.low_wo,
                     low_gate=args.low_gate,
