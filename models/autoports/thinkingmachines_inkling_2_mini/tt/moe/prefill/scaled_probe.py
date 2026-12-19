@@ -408,6 +408,8 @@ def check(
                 print("fold schedule", key, flush=True)
             fold_stream = fold_schedule.endswith("-stream")
             method = fold_schedule.removesuffix("-stream")
+            fold_overlap = method.endswith("-lag")
+            method = method.removesuffix("-lag")
             fold_work = method.endswith("-work")
             method = method.removesuffix("-work")
             fold_publish = method if method in ("write", "cast") else ""
@@ -496,6 +498,7 @@ def check(
                             fold_order=fold_order,
                             fold_columns=fold_columns,
                             fold_work=fold_work,
+                            fold_overlap=fold_overlap,
                             fold_w2=fold_w2,
                             router_copies=copies,
                             router_short=router_short,
@@ -558,6 +561,7 @@ def check(
                     fold_order=fold_order,
                     fold_columns=fold_columns,
                     fold_work=fold_work,
+                    fold_overlap=fold_overlap,
                     fold_w2=fold_w2,
                     fold_clocks=fold_clocks,
                     router_copies=copies,
@@ -716,6 +720,18 @@ def main():
             "columns16-work",
             "columns20-work",
             "columns24-work",
+            "duo-lag",
+            "duo-work-lag",
+            "lead-lag",
+            "lead-work-lag",
+            "alternate-lag",
+            "alternate-work-lag",
+            "columns16-lag",
+            "columns20-lag",
+            "columns24-lag",
+            "columns16-work-lag",
+            "columns20-work-lag",
+            "columns24-work-lag",
         ),
     )
     ap.add_argument("--group", action="store_true", help="Use the 16-worker router in the optimized decode comparison")

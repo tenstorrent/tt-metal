@@ -155,6 +155,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 03:51 | Compare ordered products independently of folded controls | 0.035 | 0.025 | Explicit ordered baseline plus CACHE, SEPARATE_LOW and DIRECT_LOW. CLI and call checks passed. |
 | 03:49 | Token-balanced spans and ordered prefill controls | 0.08 | 0.08 | 635,280 CPU span checks. All five baseline instruction streams match. |
 | 03:53 | W2 lane layout and double capture | 0.07 | 0.054 | 3b11dc806a passed 384 comparisons. Neither W2 option improved overall time. |
+| 03:57 | Defer W2 result reduction by one triple | 0.08 | 0.07 | Host emulation verified 3,919,560 ordered scatters and both ring lifetimes. Baseline machine words unchanged. |
 
 ### Device results on 8f3296e606b
 
@@ -1010,3 +1011,9 @@ The 3b11dc806a profile compared both signed and unsigned TP weights on visits 0 
 | Cooperative | Two triples | 2.112 | 5.791 | 19.338 | 11.654 | 5.642 |
 
 The 2048-row PACK counters on the worker with the most total ticks measured 2.848 ms reducing ordinary W2 products, rising to 3.151 ms for adjacent lanes. Other counters include stalls until W13 finishes on all workers. Plain W2 retains its 1.81 ms matrix floor. The two-triple option also computes padded products. Keep both experimental W2 modes in the probe.
+
+### Overlapping W2 capture with the preceding reduction
+
+The ordinary 2048-row measurements leave about 2.16 ms outside the measured 2.85 ms reduction on the busiest PACK worker, subject to variation in the final worker. The matrix floor is 1.81 ms. The optional lagged probe alternates two complete product rings. PACK queues the current result and releases DEST before reducing the preceding pair. A full-ring reservation still waits for the previous UNPACK acknowledgement before PACK touches its data. The last product drains before output publication. All scatters run on the same processor in their original block, token and column order.
+
+The paired-column path carries four pages through both rings, with only two outputs required by W2. The ordinary path uses two pages. A host emulation of the actual queue methods checked all block counts from zero through 480 for each size and verified 1,959,780 column scatters in each case. No extra memory is required. Target 0.6–1.0 ms saved per 2048-token visit.

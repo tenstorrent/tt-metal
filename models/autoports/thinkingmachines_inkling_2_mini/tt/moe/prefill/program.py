@@ -91,6 +91,7 @@ def program(
     fold_order=0,
     fold_columns=0,
     fold_work=False,
+    fold_overlap=False,
     fold_w2=0,
     router_copies=0,
     router_short=False,
@@ -122,6 +123,8 @@ def program(
         raise ValueError("Grouped issue requires DM expansion, shared W2 requires local down tiles")
     if fold_w2 and (fold_w2 not in (1, 2) or not (fold_teams and fold_issue) or (fold_w2 == 2 and not fold_stream)):
         raise ValueError("Adjacent lanes require down teams and grouped copies, paired W2 requires pipelined capture")
+    if fold_overlap and (not fold_teams or fold_stream or fold_w2 or fold_coop not in (1, 2)):
+        raise ValueError("Delayed W2 reductions need ordinary down teams with private W13 inputs")
     if fold_work and (fold_coop not in (1, 2) or not fold_teams):
         raise ValueError("Balanced folded projections require independent W13 inputs and shared W2")
     if fold_columns and (
@@ -226,6 +229,8 @@ def program(
             flags.append(("INK_MOE_FOLD_ISSUE", "1"))
         if fold_w2:
             flags.append(("INK_MOE_FOLD_W2", str(int(fold_w2))))
+        if fold_overlap:
+            flags.append(("INK_MOE_FOLD_OVERLAP", "1"))
         if fold_work:
             flags.append(("INK_MOE_FOLD_WORK", "1"))
         if fold_columns:
@@ -530,6 +535,7 @@ def launch(
     fold_order=0,
     fold_columns=0,
     fold_work=False,
+    fold_overlap=False,
     fold_w2=0,
     router_copies=0,
     router_short=False,
@@ -613,6 +619,7 @@ def launch(
         fold_order=fold_order,
         fold_columns=fold_columns,
         fold_work=fold_work,
+        fold_overlap=fold_overlap,
         fold_w2=fold_w2,
         router_copies=router_copies,
         router_short=router_short,

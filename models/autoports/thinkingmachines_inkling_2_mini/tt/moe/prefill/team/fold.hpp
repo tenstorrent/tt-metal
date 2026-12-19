@@ -3,6 +3,9 @@
 #pragma once
 
 #include "layout.hpp"
+#ifdef INK_MOE_FOLD_OVERLAP
+#include "fold_pipeline.hpp"
+#endif
 #ifdef INK_MOE_FOLD_W2
 #include "fold_pair.hpp"
 #endif
@@ -69,7 +72,14 @@ inline bool folded_columns(DataflowBuffer& factors, unsigned i, bool load, unsig
             expanded.pop_front(8);
         }
         lap<4>();
+#ifdef INK_MOE_FOLD_OVERLAP
+        // Retain the whole ring boundary for W2 on every worker.
+        constexpr unsigned pages = 4;
+        [[maybe_unused]] const auto addr = fold::capture<pages>();
+#else
+        const unsigned pages = 2 * columns;
         [[maybe_unused]] const auto addr = columns == 2 ? fold::capture<4>() : fold::capture<2>();
+#endif
 #ifdef TRISC_PACK
         // Each pair keeps the single-column reduction and high/low
         // order. Both columns use the same routing weights and factors.
@@ -81,7 +91,7 @@ inline bool folded_columns(DataflowBuffer& factors, unsigned i, bool load, unsig
                 first);
         }
 #endif
-        DataflowBuffer(fold::products).pop_front(2 * columns);
+        DataflowBuffer(fold::products).pop_front(pages);
         lap<5>();
         first += 3;
     } while (first < n);
@@ -228,6 +238,10 @@ inline void folded_down(
     const unsigned count = meta.read_tile_value<uint32_t>(0, 1 + part);
     const auto* plan = reinterpret_cast<const volatile Compact*>(addr);
     out.reserve_back(output_pages);
+#ifdef INK_MOE_FOLD_OVERLAP
+    PendingDown pipeline;
+    pipeline.begin();
+#endif
 #ifdef INK_MOE_FOLD_STREAM
     pack_reconfig_data_format(fold::products);
 #endif
@@ -321,6 +335,9 @@ inline void folded_down(
                 }
 #endif
                 lap<7>();
+#ifdef INK_MOE_FOLD_OVERLAP
+                pipeline.issue(plan, part, blocks, b, first, fold::length(code));
+#else
                 [[maybe_unused]] const unsigned src = fold::capture<2>();
                 lap<8>();
 #ifdef TRISC_PACK
@@ -350,6 +367,7 @@ inline void folded_down(
 #ifndef INK_MOE_FOLD_STREAM
                 DataflowBuffer(fold::products).pop_front(2);
 #endif
+#endif
                 lap<9>();
             }
 #ifdef INK_MOE_QUADS
@@ -371,6 +389,9 @@ inline void folded_down(
     ready.push_back(2);
     ready.wait_front(2);
     ready.pop_front(2);
+#endif
+#ifdef INK_MOE_FOLD_OVERLAP
+    pipeline.finish(plan, part, blocks);
 #endif
     factors.pop_front(1);
     meta.pop_front(compact_pages);
