@@ -55,6 +55,7 @@ from .layers_magi2 import (
     text_slots,
     to_bf16,
 )
+from .mhc_boundary import mhc_boundary, mhc_sinkhorn
 from .mhc_mix import mhc_mix, mhc_mix_norm, mhc_mix_sk
 from .mhc_stats import PendingStats, coef_consts, mhc_coef, mhc_fincoef, mhc_post_stats, mhc_stats
 from .moe_magi2 import CoreMultiHeadMoE, MultiHeadMoELayer, RowChunks
@@ -272,9 +273,12 @@ class PreviewLayer(Module):
     The chain per sublayer: the statistics (row sum of squares and projection; made by the previous post mix where
     there is one), one op for h / h_pre, h_post / the Sinkhorn logits (mhc_coef), one op for the pre mix and the
     Sinkhorn (mhc_mix_sk), the sublayer, and the post mix, which also makes the next sublayer's statistics.
-    fuse_pre_norm: the sublayer's pre-norm inside the pre-mix op (mhc_mix_norm, the norm's exact arithmetic)."""
+    fuse_pre_norm: the sublayer's pre-norm inside the pre-mix op (mhc_mix_norm, the norm's exact arithmetic);
+    fuse_boundary (with it): post mix to the next sublayer's normed input as one op (mhc_boundary) where the
+    statistics take the deferred path (one-modality mHC norm)."""
 
     fuse_pre_norm = True
+    fuse_boundary = True
 
     def __init__(self, layout: MeshLayout, layer_idx: int):
         super().__init__()
@@ -296,6 +300,7 @@ class PreviewLayer(Module):
         self._folded: dict[int, tuple] = {}
         self.next_layer: tuple = ()  # (the next PreviewLayer,) in a PreviewBlock (a tuple: not a child module)
         self._stats = None  # (s, phi, statistics of s) left by the post mix that made s
+        self._fused = None  # (s, phi, normed sublayer input, h_pre | h_post, h_res) left by mhc_boundary
         self.register_eviction_hook(self._release_constants)
 
     def _release_constants(self) -> None:
@@ -380,15 +385,29 @@ class PreviewLayer(Module):
         x, h_res = mhc_mix_sk(s, hp, n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, SINKHORN_CORES)
         return nrm.fused(x, masks if nm > 1 else None, dtype=ttnn.bfloat16), h_res
 
-    def _post(self, s: ttnn.Tensor, hp: ttnn.Tensor, h_res: ttnn.Tensor, out: ttnn.Tensor, where: str) -> ttnn.Tensor:
+    def _post(self, s: ttnn.Tensor, hp: ttnn.Tensor, h_res: ttnn.Tensor, out: ttnn.Tensor, where: str,
+              masks=None) -> ttnn.Tensor:  # fmt: skip
         """s'_i = sum_j h_res_ij s_j + h_post_i * out; returns bf16 [1, 1, R, 12288]. Also leaves the statistics of s'
-        for the next sublayer's _coefs (this layer's MLP after attention, the next layer's attention after the MLP)."""
+        for the next sublayer's _coefs (this layer's MLP after attention, the next layer's attention after the MLP);
+        with fuse_boundary on the deferred path the next sublayer's normed input, h_pre | h_post and h_res instead
+        (mhc_boundary + mhc_sinkhorn; `masks`: the rows' modality masks for its pre-norm)."""
         n, y = MHC_STREAMS, to_bf16(out)
         layer = self if where == "attn" else (self.next_layer[0] if self.next_layer else None)
         if layer is None:
             return mhc_mix(s, h_res, n, y=y, post=hp, n_out=n, post_off=n)
+        nxt = "mlp" if where == "attn" else "attn"
         phi = layer.mhc_phi_fused_mlp if where == "attn" else layer.mhc_phi_fused_attn
         defer = layer.mhc_norm.num_modality == 1  # the finish op inside the next coefficient pass
+        if defer and self.fuse_pre_norm and self.fuse_boundary:
+            nrm = (layer.mlp if nxt == "mlp" else layer.attention).pre_norm
+            nm = nrm.num_modality
+            s_new, hp_n, hr, x = mhc_boundary(s, h_res, y, hp, layer._phi_folded(phi), layer.coef_consts[nxt],
+                                              nrm._weight_bcast(), list(masks)[:nm] if nm > 1 else None, post_off=n,
+                                              inv_dim=1.0 / nrm.dim, eps=nrm.eps)  # fmt: skip
+            h_res_n = mhc_sinkhorn(hr, layer.sinkhorn[nxt])
+            ttnn.deallocate(hr)
+            layer._fused = (s_new, phi, x, hp_n, h_res_n)
+            return s_new
         s_new, *stats = mhc_post_stats(s, h_res, y, hp, layer._phi_folded(phi), post_off=n, n=n, defer=defer)
         layer._stats = (s_new, phi, stats[0] if defer else tuple(stats))
         return s_new
@@ -404,12 +423,17 @@ class PreviewLayer(Module):
         lm = masks if lmasks is None else lmasks
         for where, phi, sub in (("attn", self.mhc_phi_fused_attn, self.attention),
                                 ("mlp", self.mhc_phi_fused_mlp, self.mlp)):  # fmt: skip
-            coefs = self._coefs(s, phi, where, lm)
-            x, h_res = self._pre(s, coefs, where, sub.pre_norm, lm)
+            fused, self._fused = self._fused, None
+            if fused is not None and fused[0] is s and fused[1] is phi:
+                self._stats = None
+                x, coefs, h_res = fused[2], (None, fused[3]), fused[4]
+            else:
+                coefs = self._coefs(s, phi, where, lm)
+                x, h_res = self._pre(s, coefs, where, sub.pre_norm, lm)
             if lmasks is not None and chunks is not None and isinstance(sub, MultiHeadMoELayer):
                 out = sub.forward_chunks(x, chunks)
                 ttnn.deallocate(x)
-                s = self._post(s, coefs[1], h_res, out, where)
+                s = self._post(s, coefs[1], h_res, out, where, lm)
                 continue
             if lmasks is not None:
                 # the attention's qkv / gate linears straight from the local rows (all-to-all + all-gather matmul)
@@ -425,7 +449,7 @@ class PreviewLayer(Module):
                 lay.rs_rows = False
             if lmasks is not None:
                 ttnn.deallocate(x)
-            s = self._post(s, coefs[1], h_res, out, where)
+            s = self._post(s, coefs[1], h_res, out, where, lm)
         return s
 
 

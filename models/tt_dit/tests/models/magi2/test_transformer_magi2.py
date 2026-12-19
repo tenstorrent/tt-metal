@@ -975,6 +975,14 @@ def test_mhc_speed(mesh_device):
                                      tm.SINKHORN_CORES),
         "norm_exact": lambda: [norm.exact(mix, dtype=ttnn.bfloat16)],
     }
+    for nm in (1, 3):
+        bc = _boundary_case(mesh_device, gen, t, nm)
+        cases[f"boundary nm={nm}"] = lambda bc=bc: mhc_boundary(
+            bc.xs, bc.res, bc.ys, bc.hps, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.masks, post_off=n,
+            inv_dim=1.0 / c, eps=bc.norm.eps)
+    hr_sk = mhc_boundary(bc.xs, bc.res, bc.ys, bc.hps, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.masks,
+                         post_off=n, inv_dim=1.0 / c, eps=bc.norm.eps)[2]  # fmt: skip
+    cases["sinkhorn op"] = lambda: [mhc_sinkhorn(hr_sk, bc.sk)]
     for skc in (16, 29):
         cases[f"mix_norm sk={skc}"] = lambda skc=skc: mhc_mix_norm(
             xs, hps, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, skc, norm._weight_bcast(),
