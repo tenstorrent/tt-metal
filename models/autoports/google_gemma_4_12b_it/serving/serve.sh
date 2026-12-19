@@ -50,6 +50,11 @@ case "$MODEL" in
   *) echo "MODEL must be standin or gemma4" >&2; exit 2;;
 esac
 
+# REPLY_LOG=1: the server log keeps every reply (request id, output text, finish reason; prompts cut at 2000 chars;
+# streamed replies logged once at the end, not per delta) for the evals' reply scans
+if [ "${REPLY_LOG:-0}" = 1 ]; then
+  EXTRA+=(--enable-log-requests --enable-log-outputs --no-enable-log-deltas --max-log-len 2000)
+fi
 mkdir -p "$(dirname "$LOG")"
 echo "[serve.sh] model=$MODEL port=$PORT seqs=$MAX_NUM_SEQS len=$MAX_MODEL_LEN log=$LOG" >&2
 exec "$TT/models/autoports/google_gemma_4_12b_it/scripts/devjob.sh" "$TIMEOUT_S" "$HANG_S" "$LOG" -- \
