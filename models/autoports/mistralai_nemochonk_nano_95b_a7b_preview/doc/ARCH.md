@@ -305,5 +305,7 @@ with the trunk. Per draft step (`N/mtp.py:273-297, 167-192`):
 * l2norm with eps 1e-6 inside the sqrt; q scale 128^-0.5 after l2norm.
 * Router: sigmoid + bias in score space, top-10 of 512; renormalize then x3.16.
 * Indexer top-k: selection is discrete; small numeric differences flip marginal selections once context > 2048.
+* Device matmul (measured trap): fp32-dest HiFi4 accumulation keeps about 2^-15 of the row's largest product, with
+  packer_l1_acc on or off; no FPU matmul is exact fp32 (`tt/mqa/sparse_prefill/README.md`, fp8 indexer section).
 * Clamped squared ReLU bounds activations at 256.
 * Residual streams are BF16 on GPU; the readout and every read mix the three streams with sigmoid factors.
