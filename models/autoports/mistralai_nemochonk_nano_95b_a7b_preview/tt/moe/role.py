@@ -69,6 +69,10 @@ ROUTE_DIRECT = os.environ.get("NEMO_MOE_ROUTE_DIRECT", "0") == "1"
 # 12 pack_tile calls (each ends in a draining Last PACR). moe_prof16: the packer is the busiest expert thread at B=16
 # (~1.64 us per touch in W2); bound <= 26 us/program (reads phase 213.7 vs DRAM floor 187.4). LoFi path only.
 YBLOCK = os.environ.get("NEMO_MOE_YBLOCK", "0") == "1"
+# Probe (opt-in): RED BRISC sends its forward x only after this chip has every peer's candidate records (NCRISC GWAIT
+# -> SIGNAL). In-step B=16 traces show the middle chips (1, 2) get all candidates ~9 us after the end chips (0, 3),
+# with the forward x stream sent right behind the candidates; this tests whether that traffic delays them.
+RED_XAFTER = os.environ.get("NEMO_MOE_RED_XAFTER", "0") == "1"
 YBLOCK_DEFINES = [("MOE_YBLOCK", "1")] if YBLOCK else []
 
 
@@ -352,6 +356,7 @@ class MoEDecode:
         s_rlead = prog.sem(f"{n}.rlead", cc[:1])  # + 1 per router route record on the lead combine core
         s_acc_local = prog.sem(f"{n}.acc_local", [red])
         s_accout = prog.sem(f"{n}.accout", [red])
+        s_xgo = prog.sem(f"{n}.xgo", [red]) if RED_XAFTER else None  # RED NCRISC -> BRISC: all candidates in
         s_entry = prog.sem(f"{n}.entry", [red])  # RED NCRISC -> BRISC: peers entered (entry handshake)
 
         # ---- landings: program landings (static CBs at host-known addresses) or the resident tensors
@@ -562,7 +567,11 @@ class MoEDecode:
                 ops += [OP_DEST, self.addr("cand"), 1, TP * cand_b, len(ds)]
                 for d in ds:
                     ops += d.words()
+                if s_xgo is not None:
+                    ops += [OP_SIGNAL, s_xgo]
             ops += [OP_WAIT, s_x_red, x_count(chip, red)]
+            if fwd and rng and s_xgo is not None:
+                ops += [OP_WAIT, s_xgo, 1]
             if rng:
                 ops += send_op(xs, g["x"], mc, rng)
             if not fwd:
