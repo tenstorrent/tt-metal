@@ -16,18 +16,6 @@
 
 #include <cstdint>
 
-// BA_EXP_APPROX (diagnosis/speed): 1 = approximate exp for P, 2 = fast approximate exp
-#if defined(BA_EXP_APPROX) && BA_EXP_APPROX == 2
-#define BA_PX_A true
-#define BA_PX_F true
-#elif defined(BA_EXP_APPROX) && BA_EXP_APPROX == 1
-#define BA_PX_A true
-#define BA_PX_F false
-#else
-#define BA_PX_A false
-#define BA_PX_F false
-#endif
-
 #include "api/compute/bcast.h"
 #include "api/compute/binary_max_min.h"
 #include "api/compute/common.h"
@@ -51,47 +39,12 @@
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
 
-#ifdef BA_PHASES  // (diagnosis: phase timestamps for the device profiler)
-#include "api/debug/kernel_profiler.hpp"
-#define BA_PH(n) DeviceTimestampedData(n, 0u)
-#else
-#define BA_PH(n)
-#endif
 #ifdef TRISC_PACK  // the running-state SFPU ops run on the pack thread
 #include "ckernel_sfpu_binary.h"
 #include "ckernel_sfpu_binary_max_min.h"
 #include "llk_math_eltwise_binary_sfpu_macros.h"
 #endif
 
-#ifdef BA_TIMING  // (diagnosis: wait cycles per thread, reported with the device profiler)
-#include "api/debug/kernel_profiler.hpp"
-#define BA_TW(acc, call)                                             \
-    {                                                                \
-        const uint64_t t_ = ckernel::read_wall_clock();              \
-        call;                                                        \
-        acc += static_cast<uint32_t>(ckernel::read_wall_clock() - t_); \
-    }
-#else
-#define BA_TW(acc, call) call;
-#endif
-namespace {
-uint32_t ba_wk = 0, ba_wv = 0, ba_ws = 0, ba_wp = 0, ba_rs = 0, ba_rp = 0, ba_ma = 0, ba_pw = 0;
-bool ba_in_loop = false;
-}  // namespace
-#if defined(BA_TIMING) && BA_TIMING >= 2  // (also the DST hand-off waits: math acquire, pack wait, in the loop)
-#define tile_regs_acquire()                                                   \
-    {                                                                         \
-        const uint64_t ta_ = ckernel::read_wall_clock();                      \
-        tile_regs_acquire();                                                  \
-        if (ba_in_loop) ba_ma += static_cast<uint32_t>(ckernel::read_wall_clock() - ta_); \
-    }
-#define tile_regs_wait()                                                      \
-    {                                                                         \
-        const uint64_t tw_ = ckernel::read_wall_clock();                      \
-        tile_regs_wait();                                                     \
-        if (ba_in_loop) ba_pw += static_cast<uint32_t>(ckernel::read_wall_clock() - tw_); \
-    }
-#endif
 namespace {
 constexpr uint32_t cb_q = get_compile_time_arg_val(0);
 constexpr uint32_t cb_k = get_compile_time_arg_val(1);
@@ -281,7 +234,6 @@ void merge(uint32_t t, uint32_t cb, uint32_t i) {
 }  // namespace
 
 void kernel_main() {
-    BA_PH("C_START");
     uint32_t info = 0;
     UNPACK(info = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(info = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
@@ -306,10 +258,6 @@ void kernel_main() {
     constexpr int32_t woff = -1000;
 #endif
     const uint32_t n_groups = (nc + G - 1) / G;
-#ifdef BA_TIMING
-    const uint64_t ba_t0 = ckernel::read_wall_clock();
-#endif
-    ba_in_loop = true;
 
     compute_kernel_hw_startup(cb_q, cb_q, cb_qs);
     cb_wait_front(cb_q, 2 * Tt);
@@ -333,7 +281,6 @@ void kernel_main() {
     cb_pop_front(cb_q, 2 * Tt);
     cb_wait_front(cb_qs, 2 * Tt);
     cb_wait_front(cb_aux, n_aux_c);
-    BA_PH("C_AUX");
 
     // Pipelined groups: every SFPU op of the loop runs on the pack thread (P's exp, the running-state updates) and
     // the math thread issues only FPU ops, so it fills the other DST half while the pack thread runs the SFPU (one
@@ -348,8 +295,8 @@ void kernel_main() {
         const uint32_t j0 = gi * G;
         const bool extra = sink && gi == 0;  // the sink tile: group 0 only, computed before the loop (prelude)
         if (jb == 0) {
-            BA_TW(ba_wk, cb_wait_front(cb_k, 2 * G));
-            BA_TW(ba_rs, cb_reserve_back(cb_s, G + 1));
+            cb_wait_front(cb_k, 2 * G);
+            cb_reserve_back(cb_s, G + 1);
 #ifdef BA_SMAX
             cb_reserve_back(cb_smax, (G + 3) / 4);
 #endif
@@ -368,9 +315,6 @@ void kernel_main() {
 #else
         matmul_init(cb_qs, cb_k, 1);
         for (uint32_t b = 0; b < nb; ++b) {
-#endif
-#if defined(BA_ABL) && (BA_ABL & 1)
-            if (b == 0)
 #endif
             {
             matmul_tiles(cb_qs, cb_k, 2 * t, 2 * (jb + b), b);
@@ -403,11 +347,7 @@ void kernel_main() {
         }
         tile_regs_commit();
         tile_regs_wait();
-#if defined(BA_ABL) && (BA_ABL & 64)
-        for (uint32_t b = 0; b < 1; ++b) {
-#else
         for (uint32_t b = 0; b < nb; ++b) {
-#endif
             pack_tile(b, cb_s);
         }
 #ifdef BA_SMAX
@@ -452,7 +392,7 @@ void kernel_main() {
     };
     // m' = max(m, rowmax S) (math: the reduce + m's copy; pack: max, a = exp(m - m'))
     auto mx = [&](uint32_t ns, bool first) {
-        BA_TW(ba_ws, cb_wait_front(cb_s, G + 1));
+        cb_wait_front(cb_s, G + 1);
         cfg(cb_s, cb_aux, cm);
         tile_regs_acquire();
 #ifdef BA_SMAX
@@ -469,11 +409,7 @@ void kernel_main() {
         cb_pop_front(cb_smax, (G + 3) / 4);
 #else
         reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_aux, cm);
-#if defined(BA_ABL) && (BA_ABL & 2)
-        for (uint32_t j = 0; j < 1; ++j) {
-#else
         for (uint32_t j = 0; j < ns; ++j) {
-#endif
             reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_aux, j, 0, 0);
         }
         reduce_uninit(cb_s);
@@ -511,7 +447,7 @@ void kernel_main() {
     auto p_block = [&](uint32_t jb, uint32_t ns) {
         if (jb == 0) {
             cb_wait_front(cm, 1);
-            BA_TW(ba_rp, cb_reserve_back(cb_p, G + 1));
+            cb_reserve_back(cb_p, G + 1);
 #ifndef BA_LMM
             cb_reserve_back(cb_lacc, 1);
 #endif
@@ -522,35 +458,23 @@ void kernel_main() {
         if (jb == 0)
 #endif
         {  // (BA_SMAX: qk_block's max runs SFPU inits between the P blocks: init every block)
-            exp_packthread_tile_init<BA_PX_A, 0x3F800000, InputClamping::ClampToNegative, false>();
+            exp_packthread_tile_init<false, 0x3F800000, InputClamping::ClampToNegative, false>();
         }
         const uint32_t nb = jb + 4 < ns ? 4 : ns - jb;
         tile_regs_acquire();
-#if defined(BA_ABL) && (BA_ABL & 32)
-        for (uint32_t b = 0; b < 1; ++b) {
-#else
         for (uint32_t b = 0; b < nb; ++b) {
-#endif
             sub_tiles_bcast_cols(cb_s, cm, jb + b, 0, b);
         }
         tile_regs_commit();
         tile_regs_wait();
-#if defined(BA_ABL) && (BA_ABL & 8)
-        for (uint32_t b = 0; b < 1; ++b) {
-#else
         for (uint32_t b = 0; b < nb; ++b) {
-#endif
-            exp_packthread_tile<BA_PX_A, BA_PX_F, InputClamping::ClampToNegative, 8, false>(b);
+            exp_packthread_tile<false, false, InputClamping::ClampToNegative, 8, false>(b);
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         // (L1 accumulation is off at each block's start and end and switched at most once in between: every switch
         // waits for the packer to drain)
         pack_reconfig_data_format(cb_p);
-#if defined(BA_ABL) && (BA_ABL & 32)
-        for (uint32_t b = 0; b < 1; ++b) {
-#else
         for (uint32_t b = 0; b < nb; ++b) {
-#endif
             pack_tile(b, cb_p);
         }
 #ifndef BA_LMM
@@ -560,11 +484,7 @@ void kernel_main() {
             pack_tile<true>(0, cb_lacc, 0);  // the group's first tile overwrites, the others accumulate
             b0 = 1;
         }
-#if defined(BA_ABL) && (BA_ABL & 16)
-        if (false) {
-#else
         if (b0 < nb) {
-#endif
             pack_reconfig_l1_acc(1);
             for (uint32_t b = b0; b < nb; ++b) {
                 pack_tile<true>(b, cb_lacc, 0);
@@ -613,8 +533,8 @@ void kernel_main() {
     };
     // O' = a O + sum_j P_j . V_j (FPU only)
     auto pv = [&](uint32_t n, uint32_t ns, bool first) {
-        BA_TW(ba_wp, cb_wait_front(cb_p, G + 1));
-        BA_TW(ba_wv, cb_wait_front(cb_v, 2 * G));
+        cb_wait_front(cb_p, G + 1);
+        cb_wait_front(cb_v, 2 * G);
         tile_regs_acquire();
 #ifdef BA_FIXM
         if (!first) {  // (fixed reference: a = 1) O, l copied into DST, the matmuls accumulate onto them
@@ -653,11 +573,7 @@ void kernel_main() {
 #else
         matmul_init(cb_p, cb_v, 0);
 #endif
-#if defined(BA_ABL) && (BA_ABL & 4)
-        for (uint32_t j = 0; j < 1; ++j) {
-#else
         for (uint32_t j = 0; j < n; ++j) {
-#endif
             matmul_tiles(cb_p, cb_v, j, 2 * j, 0);
             matmul_tiles(cb_p, cb_v, j, 2 * j + 1, 1);
         }
@@ -753,9 +669,9 @@ void kernel_main() {
     auto qkp_block = [&](uint32_t gi, uint32_t jb, uint32_t n) {
         const uint32_t j0 = gi * G;
         if (jb == 0) {
-            BA_TW(ba_wk, cb_wait_front(cb_k, 2 * G));
-            BA_TW(ba_rp, cb_reserve_back(cb_p, G + 1));
-            exp_packthread_tile_init<BA_PX_A, 0x3F800000, InputClamping::ClampToNegative, false>();
+            cb_wait_front(cb_k, 2 * G);
+            cb_reserve_back(cb_p, G + 1);
+            exp_packthread_tile_init<false, 0x3F800000, InputClamping::ClampToNegative, false>();
         }
         cfg(cb_k, cb_qs, cb_p);
         const uint32_t nb = jb + 4 < n ? 4 : n - jb;
@@ -779,7 +695,7 @@ void kernel_main() {
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t b = 0; b < nb; ++b) {
-            exp_packthread_tile<BA_PX_A, BA_PX_F, InputClamping::ClampToNegative, 8, false>(b);
+            exp_packthread_tile<false, false, InputClamping::ClampToNegative, 8, false>(b);
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         for (uint32_t b = 0; b < nb; ++b) {
@@ -864,31 +780,6 @@ void kernel_main() {
         pv(n, ns, gi == 0);
     }
 #endif
-
-    ba_in_loop = false;
-#ifdef BA_TIMING
-    {
-        const uint32_t loop_ = static_cast<uint32_t>(ckernel::read_wall_clock() - ba_t0);
-#ifdef TRISC_UNPACK
-        DeviceTimestampedData("BA_U_LOOP", loop_);
-        DeviceTimestampedData("BA_U_WK", ba_wk);
-        DeviceTimestampedData("BA_U_WV", ba_wv);
-        DeviceTimestampedData("BA_U_WS", ba_ws);
-        DeviceTimestampedData("BA_U_WP", ba_wp);
-        DeviceTimestampedData("BA_U_NC", nc);
-#endif
-#ifdef TRISC_PACK
-        DeviceTimestampedData("BA_P_LOOP", loop_);
-        DeviceTimestampedData("BA_P_RS", ba_rs);
-        DeviceTimestampedData("BA_P_RP", ba_rp);
-        DeviceTimestampedData("BA_P_TW", ba_pw);
-#endif
-#ifdef TRISC_MATH
-        DeviceTimestampedData("BA_M_LOOP", loop_);
-        DeviceTimestampedData("BA_M_ACQ", ba_ma);
-#endif
-    }
-#endif
     // the children's partials: [m, l, O_0, O_1] per Q tile (merge's and the root's SFPU ops run on the math thread:
     // the pack thread issues no SFPU op after the loop, and its last one precedes the release of the DST half that
     // merge's first acquire takes)
@@ -960,7 +851,6 @@ void kernel_main() {
         cb_pop_front(cb_ab, 1);
     }
 #endif
-    BA_PH("C_PREMERGE");
     for (uint32_t r = 0; r < rounds; ++r) {
         cb_wait_front(cb_recv, 4 * Tt);
         for (uint32_t t = 0; t < Tt; ++t) {
@@ -968,8 +858,6 @@ void kernel_main() {
         }
         cb_pop_front(cb_recv, 4 * Tt);
     }
-
-    BA_PH("C_MERGED");
     if (root) {
         // out = O / l
         cb_reserve_back(cb_out, 2 * Tt);
@@ -1035,5 +923,4 @@ void kernel_main() {
         }
         cb_push_back(cb_send, 4 * Tt);
     }
-    BA_PH("C_END");
 }

@@ -39,19 +39,12 @@
 #include "lane_tree.hpp"
 #endif
 
-#if defined(BA_PHASES) && !defined(BA_DYN)  // (diagnosis: phase timestamps for the device profiler; not BA_DYN)
-#include "api/debug/kernel_profiler.hpp"
-#define BA_PH(n) DeviceTimestampedData(n, 0u)
-#else
-#define BA_PH(n)
-#endif
 
 namespace {
 constexpr uint32_t rows8(uint32_t i, uint32_t f) { return ((i >> 1) * 2 + f) * 512 + (i & 1) * 256; }
 }  // namespace
 
 void kernel_main() {
-    BA_PH("R_START");
     const uint32_t q_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t k_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t v_addr = get_common_arg_val<uint32_t>(2);
@@ -494,7 +487,6 @@ void kernel_main() {
     }
 #endif
     cb_push_back(cb_aux, n_aux);
-    BA_PH("R_AUX");
 
     // K / V groups pipelined (up to cap_groups in flight, NOC transaction id 1 + slot), pushed in order as each
     // lands; Q as soon as the QKV writers have signalled (a group holding the block's rows waits for it too)
@@ -512,16 +504,12 @@ void kernel_main() {
             const uint32_t blk = static_cast<uint32_t>(pt[p / block - pt_first]);
             const uint32_t t0 = ((blk * nkv + g) * tpb + (p % block) / 32) * 2;
             for (uint32_t d = 0; d < 2; ++d) {
-#if !defined(BA_SKIP_KV) || BA_SKIP_KV == 1
 #ifdef BA_MMBLOCK  // (K group layout [d][j]: the compute kernel's matmul_block reads a row of chunks per inner tile)
                 noc_async_read(s_k.get_noc_addr(t0 + d), kl1 + (d * G + (j - j0)) * kv_tile_bytes, kv_tile_bytes);
 #else
                 noc_async_read(s_k.get_noc_addr(t0 + d), kl1 + (2 * (j - j0) + d) * kv_tile_bytes, kv_tile_bytes);
 #endif
-#endif
-#if !defined(BA_SKIP_KV)
                 noc_async_read(s_v.get_noc_addr(t0 + d), vl1 + (2 * (j - j0) + d) * kv_tile_bytes, kv_tile_bytes);
-#endif
             }
         }
         noc_async_read_set_trid(0);
@@ -613,7 +601,6 @@ void kernel_main() {
         }
 #endif
         cb_push_back(cb_q, 2 * TQC);
-        BA_PH("R_Q");
         q_done = true;
     };
 #ifdef BA_PATCH
@@ -810,7 +797,6 @@ void kernel_main() {
             }
         }
     }
-    BA_PH("R_KVDONE");
     noc_async_atomic_barrier();
 
     // the global read barrier too: the loops above wait on per-transaction-id counts only, and a read response still
@@ -842,7 +828,6 @@ void kernel_main() {
     if (sl.recv_rounds) {
         noc_semaphore_set(tree_sem, 0);
     }
-    BA_PH("R_RECV");
 #ifdef BA_OUT_SPLIT
     // the root's output, column tile d = 1 of its packed tile (the writer writes d = 0; 64 32-byte writes each: the
     // writer alone left a ~5 us tail after the compute's last tile); the writer pops cb_out after this core's flag
@@ -870,5 +855,4 @@ void kernel_main() {
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(BA_OUT_SEM)) = 1;
     }
 #endif
-    BA_PH("R_END");
 }

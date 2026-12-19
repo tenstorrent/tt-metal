@@ -21,15 +21,8 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 
-#if defined(BA_PHASES) && !defined(BA_DYN)  // (diagnosis: phase timestamps for the device profiler; not BA_DYN)
-#include "api/debug/kernel_profiler.hpp"
-#define BA_PH(n) DeviceTimestampedData(n, 0u)
-#else
-#define BA_PH(n)
-#endif
 
 void kernel_main() {
-    BA_PH("W_START");
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t ci = ba_core_index(1);
 #ifdef BA_DYN
@@ -255,5 +248,4 @@ void kernel_main() {
         cb_pop_front(cb_send, partial_tiles);
 #endif
     }
-    BA_PH("W_END");
 }

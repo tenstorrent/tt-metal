@@ -48,32 +48,13 @@
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 
-#ifdef BA_PHASES  // (diagnosis: phase timestamps for the device profiler)
-#include "api/debug/kernel_profiler.hpp"
-#define BA_PH(n) DeviceTimestampedData(n, 0u)
-#else
-#define BA_PH(n)
-#endif
 #include "api/compute/compute_kernel_api.h"  // (log_tile: BA3_NORM)
 #if defined(TRISC_PACK) && defined(BA3_MARGIN)  // (the reference margin: an SFPU scalar add issued by PACK)
 #include "ckernel_sfpu_binop_with_unary.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
 
-#ifdef BA_TIMING  // (diagnosis: wait cycles per thread, reported with the device profiler)
-#include "api/debug/kernel_profiler.hpp"
-#define BA_TW(acc, call)                                               \
-    {                                                                  \
-        const uint64_t t_ = ckernel::read_wall_clock();                \
-        call;                                                          \
-        acc += static_cast<uint32_t>(ckernel::read_wall_clock() - t_); \
-    }
-#else
-#define BA_TW(acc, call) call;
-#endif
-
 namespace {
-uint32_t ba_wk = 0, ba_wv = 0, ba_wp = 0, ba_rp = 0;
 
 constexpr uint32_t cb_q = get_compile_time_arg_val(0);
 constexpr uint32_t cb_k = get_compile_time_arg_val(1);
@@ -206,7 +187,6 @@ void merge(uint32_t t, uint32_t cb, uint32_t i) {
 }  // namespace
 
 void kernel_main() {
-    BA_PH("C_START");
     uint32_t info = 0;
     UNPACK(info = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(info = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
@@ -221,9 +201,6 @@ void kernel_main() {
     const int32_t off = static_cast<int32_t>(info >> 18) - 1;  // chunk j takes causal mask e = j - off (0 <= e <= 1)
     const uint32_t n_groups = (nc + G - 1) / G;
     auto group_n = [&](uint32_t gi) { return gi * G + G < nc ? G : nc - gi * G; };
-#ifdef BA_TIMING
-    const uint64_t ba_t0 = ckernel::read_wall_clock();
-#endif
 
     compute_kernel_hw_startup(cb_q, cb_q, cb_qs);
     // Qs = Q * scale (both tiles: cb_q pages 2 t + d)
@@ -247,7 +224,6 @@ void kernel_main() {
     cb_pop_front(cb_q, 2 * Tt);
     cb_wait_front(cb_qs, 2 * Tt);
     cb_wait_front(cb_aux, n_aux_c);
-    BA_PH("C_AUX");
     // the sink "chunk" (slice 0): column 0 = the heads' sink logits (aux sink tile * scale), the other columns masked,
     // into cb_ab (FP32, free until the merges) once: its SFPU op (math thread) precedes every pack-thread exp (the
     // SFPU is one unit for both threads); each tile's group 0 copies it into cb_s
@@ -409,8 +385,8 @@ void kernel_main() {
     auto qkp = [&](uint32_t gi, uint32_t jb, uint32_t n) {
         const uint32_t j0 = gi * G;
         if (jb == 0) {
-            BA_TW(ba_wk, cb_wait_front(cb_k, 2 * G));
-            BA_TW(ba_rp, cb_reserve_back(cb_p, PG));
+            cb_wait_front(cb_k, 2 * G);
+            cb_reserve_back(cb_p, PG);
             exp_packthread_tile_init<false, 0x3F800000, InputClamping::ClampToNegative, false>();
         }
         const uint32_t nb = jb + 2 < n ? 2 : n - jb;
@@ -461,8 +437,8 @@ void kernel_main() {
     [[maybe_unused]] auto pv = [&](uint32_t t, uint32_t n, uint32_t ns, bool first, uint32_t pb, uint32_t ps) {
         const uint32_t cl = cb_l + t, co = cb_o + t;
         if (t == 0) {
-            BA_TW(ba_wp, cb_wait_front(cb_p, PG));
-            BA_TW(ba_wv, cb_wait_front(cb_v, 2 * G));
+            cb_wait_front(cb_p, PG);
+            cb_wait_front(cb_v, 2 * G);
         }
         tile_regs_acquire();
         if (!first) {
@@ -513,8 +489,8 @@ void kernel_main() {
         const bool first = gi == 0;
         const uint32_t ns = n + ((first && sink) ? 1 : 0);
         const uint32_t kt = first ? G + 1 : 1;  // in0 row stride (rows = the 2 Q tiles)
-        BA_TW(ba_wp, cb_wait_front(cb_p, PG));
-        BA_TW(ba_wv, cb_wait_front(cb_v, 2 * G));
+        cb_wait_front(cb_p, PG);
+        cb_wait_front(cb_v, 2 * G);
         tile_regs_acquire();
         matmul_block_init(cb_p, cb_v, 0, 2, Tt, kt);
         for (uint32_t j = 0; j < n; ++j) {
@@ -552,7 +528,7 @@ void kernel_main() {
 
     {
         const uint32_t n0 = group_n(0), ns0 = n0 + (sink ? 1 : 0);
-        BA_TW(ba_wk, cb_wait_front(cb_k, 2 * G));
+        cb_wait_front(cb_k, 2 * G);
         cb_reserve_back(cb_p, PG);
         for (uint32_t t = 0; t < Tt; ++t) {
             qk0(t, n0);
@@ -567,7 +543,6 @@ void kernel_main() {
         }
         cb_wait_front(cb_maskm, 3 * Tt);
     }
-    BA_PH("C_G0");
     // BA3 loop: formats once (QK and P . V share them), O / l slots reserved once and pushed after the last group
     cfg(cb_k, cb_qs, cb_p);
     for (uint32_t t = 0; t < Tt; ++t) {
@@ -590,25 +565,8 @@ void kernel_main() {
     cb_pop_front(cb_maskm, 3 * Tt);
     cb_pop_front(cb_mr, Tt);
 
-#ifdef BA_TIMING
-    {
-        const uint32_t loop_ = static_cast<uint32_t>(ckernel::read_wall_clock() - ba_t0);
-#ifdef TRISC_UNPACK
-        DeviceTimestampedData("BA_U_LOOP", loop_);
-        DeviceTimestampedData("BA_U_WK", ba_wk);
-        DeviceTimestampedData("BA_U_WV", ba_wv);
-        DeviceTimestampedData("BA_U_WP", ba_wp);
-        DeviceTimestampedData("BA_U_NC", nc);
-#endif
-#ifdef TRISC_PACK
-        DeviceTimestampedData("BA_P_LOOP", loop_);
-        DeviceTimestampedData("BA_P_RP", ba_rp);
-#endif
-    }
-#endif
     // the children's partials (merge's and the root's SFPU ops on the math thread: the pack thread's last SFPU op, the
     // last group's exps, precedes the release of the DST halves the final P . V passes take)
-    BA_PH("C_LOOPEND");
 #ifdef BA3_NORM
     // BA3_NORM: each slice's partial re-referenced to (about) its log-sum-exp before the merge tree: m_hat = bf16(m +
     // ln l), f = exp(m - m_hat), l *= f, O *= f (l becomes ~1). The fixed reference m (group 0's max + margin) can sit
@@ -794,7 +752,6 @@ void kernel_main() {
         cb_pop_front(co, 2);
         cb_push_back(cb_send, 4);
     };
-    BA_PH("C_PREMERGE");
 #ifdef BA_TREE_TILE
     // cb_recv slot (r, t) = pages 8 r + 4 t (the reader pushes them in that order as each child's tile lands)
     static_assert(Tt == 2, "BA_TREE_TILE: both Q tiles");
@@ -827,8 +784,6 @@ void kernel_main() {
         cb_pop_front(cb_recv, 4 * Tt);
     }
 #endif
-
-    BA_PH("C_MERGED");
     if (root) {
         // out = O / l, per tile: cb_out pages 2 t + d
         cb_reserve_back(cb_out, 2 * Tt);
@@ -894,5 +849,4 @@ void kernel_main() {
         }
         cb_push_back(cb_send, 4 * Tt);
     }
-    BA_PH("C_END");
 }

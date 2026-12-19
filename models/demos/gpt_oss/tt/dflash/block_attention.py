@@ -403,10 +403,6 @@ class BlockAttention:
             defines.append(("BA_TREE_TILE", "1"))
         if ba3 and os.environ.get("BA3_QFIRST", "1") == "1":  # (img_ba3: Q read ahead of further K / V issues)
             defines.append(("BA_Q_FIRST", "1"))
-        if os.environ.get("BA_PHASES", "0") == "1":  # (diagnosis: phase timestamps for the device profiler)
-            defines.append(("BA_PHASES", "1"))
-        if os.environ.get("BA_SKIP_KV"):  # (diagnosis only: 1 = skip the V reads, 2 = skip K and V; wrong outputs)
-            defines += [("BA_SKIP_KV", os.environ["BA_SKIP_KV"])]
         if self.spec_tree:
             defines.append(("BA_SPEC_TREE", "1"))
         if getattr(self, "lane_tree", False):  # (DFLASH_LANE_TREE: flagged users' tree masks, dflash/batched.py)
@@ -487,7 +483,7 @@ class BlockAttention:
                 defines=[
                     (k, v)
                     for k, v in defines
-                    if k in ("BA_UNIFORM", "BA_SWIN", "BA_MMBLOCK", "BA_LMM", "BA_PHASES", "BA_TREE_TILE")
+                    if k in ("BA_UNIFORM", "BA_SWIN", "BA_MMBLOCK", "BA_LMM", "BA_TREE_TILE")
                 ]
                 + ([("BA_SMAX", "1")] if smax else [])
                 + ([("BA_FIXM", "1")] if fixm else [])
@@ -513,10 +509,7 @@ class BlockAttention:
                     and float(os.environ.get("BA3_MARGIN", "32")) != 0
                     else []
                 )
-                + ([("BA_TIMING", os.environ["BA_TIMING"])] if os.environ.get("BA_TIMING", "0") != "0" else [])
-                + ([("BA_EXP_APPROX", os.environ["BA_EXP_APPROX"])] if os.environ.get("BA_EXP_APPROX") else [])
-                + ([("BA_MASK_SKIP", "1")] if os.environ.get("BA_MASK_SKIP", "0") == "1" else [])
-                + ([("BA_ABL", os.environ["BA_ABL"])] if os.environ.get("BA_ABL") else []),
+                + ([("BA_MASK_SKIP", "1")] if os.environ.get("BA_MASK_SKIP", "0") == "1" else []),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("BA_FID", "HiFi2")),
                     fp32_dest_acc_en=os.environ.get("BA_FP32", "1") == "1",
