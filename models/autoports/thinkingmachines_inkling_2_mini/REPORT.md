@@ -1,4 +1,4 @@
-Current item: integrate measured wide attention schedules for paired visits | started 2026-12-19 03:15:58 UTC | next: verify folded scaled inputs at 512 and 1024 then compare the 32K trajectory | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: isolate the visit-10 routing error with folded experts | started 2026-12-19 03:17:47 UTC | next: score the ordinary 32K history and compare router signs | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3688,3 +3688,69 @@ At 015336fc3ac the full 8b02e48168f baseline passed all layer-report validations
 #### Row-level softmax and staged probability products
 
 The initial a1a38dfb1d5 test (.0126 h) passed corner positions but handed the timing code a non-tensor while reading its first profile. With the raw history tensor preserved, 85d66a09af4 (.0585 h) passed all 26 point comparisons, 9 global and 9 local continuations and the B1/B16 controls. At 32768+512 the options row, defer and ahead_pv cut the observed global 13.701 ms to 12.076 ms. Word8 reduced it to 11.633 ms. Local times were 1.075/1.035/1.016 ms. Versus the prior throughput, the projected saving for a 32K cold prompt with 24 expanded paired layers is .265 s across 4 × 64 global waves at half history plus .076 s across 20 × 64 local waves. At 1M the same slope suggests ~4.1 minutes off the global part alone. Use only on the paired portion, leave the timing instrumentation out and validate compact positions and packed cold requests separately. Estimate .022 agent h and .09 device h combined with a path check.
+
+#### First folded-expert scaled result
+
+20483a46a98 (.0372 h device) solved the independent-row failure with scaled signed QKV and the alternate controller handoff. All 579 and 1066 real prefill rows matched narrow chunks on every logit and expert selection. All 16 independent B1 forks matched B16 on each prompt. Widths 608 and 1088 took .52160 and .88641 s. At positions 512 and 1024 the B1/B16 times were 12.048/45.553 and 12.173/48.013 ms. At 512 B1 useful DRAM floor 5.0703 ms gives 42.08%. However SWE 1066 top-1 was only 90.90%, mean/p95 KL .14870/.55047, 6877 changed selections starting at (10,149), before the switch at 24. Reject this arithmetic. The changed set follows a median 2.519 ppm attention residual error. The reference margin there was +1.01328 ppm. Compare the ordinary and scaled signed QKV banks with and without the signed router. Use the identical paired arithmetic otherwise and verify both reasoning and the full SWE prompt. Estimate .026 h agent and .10 h device for seven comparisons.
+
+<details><summary>Full per-visit audit of the rejected arithmetic</summary>
+
+Each row gives changed top-eight expert sets, median relative attention residual error, median relative
+layer output error and largest relative layer output error. Errors are parts per million against FP32.
+The reasoning and SWE prompts have 579 and 1066 input positions respectively. Visits start at zero.
+
+- short mean KL / p95 KL / top-1 percent 0.0010958 / 0.0035583 / 99.46
+- agent_first mean KL / p95 KL / top-1 percent 0.1487 / 0.55047 / 90.90
+
+| Visit | Sets | Residual | Output | Peak | SWE sets | SWE residual | SWE output | SWE peak |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0 | 1.607 | 1.807 | 4.4 | 0 | 1.649 | 1.946 | 4.5 |
+| 1 | 0 | 1.795 | 1.668 | 3.1 | 0 | 1.826 | 1.710 | 4.2 |
+| 2 | 0 | 1.613 | 1.590 | 3.0 | 0 | 1.621 | 1.616 | 3.4 |
+| 3 | 0 | 1.538 | 1.520 | 3.1 | 0 | 1.515 | 1.562 | 3.1 |
+| 4 | 0 | 1.482 | 1.473 | 3.6 | 0 | 1.488 | 1.486 | 3.0 |
+| 5 | 0 | 1.536 | 1.374 | 3.6 | 0 | 1.513 | 1.442 | 4.0 |
+| 6 | 0 | 1.344 | 1.451 | 4.5 | 0 | 1.412 | 1.540 | 4.9 |
+| 7 | 0 | 1.805 | 1.837 | 8.6 | 0 | 1.860 | 1.946 | 8.3 |
+| 8 | 0 | 2.071 | 2.208 | 11.8 | 0 | 2.044 | 2.235 | 7.2 |
+| 9 | 0 | 2.388 | 2.639 | 14.0 | 0 | 2.352 | 2.603 | 11.2 |
+| 10 | 0 | 2.690 | 2.587 | 15.0 | 1 | 2.519 | 2.509 | 49483.0 |
+| 11 | 0 | 3.242 | 3.138 | 18.0 | 1 | 20.818 | 20.843 | 62859.8 |
+| 12 | 0 | 3.770 | 3.951 | 17.5 | 4 | 143.960 | 153.225 | 189867.7 |
+| 13 | 0 | 4.175 | 4.092 | 18.2 | 6 | 392.694 | 354.273 | 168776.6 |
+| 14 | 0 | 4.227 | 4.044 | 20.3 | 9 | 624.209 | 578.251 | 148485.5 |
+| 15 | 0 | 3.967 | 3.767 | 23.1 | 12 | 698.516 | 644.703 | 185636.3 |
+| 16 | 0 | 3.376 | 3.150 | 22.0 | 9 | 859.169 | 751.693 | 133130.1 |
+| 17 | 0 | 2.899 | 1.913 | 29.1 | 8 | 941.754 | 591.426 | 98972.2 |
+| 18 | 0 | 1.837 | 2.103 | 25.2 | 31 | 1292.937 | 1313.837 | 110256.5 |
+| 19 | 0 | 2.102 | 2.198 | 33.1 | 51 | 2029.011 | 2202.736 | 130088.5 |
+| 20 | 0 | 2.425 | 2.591 | 41.0 | 68 | 2559.438 | 2878.296 | 238978.9 |
+| 21 | 0 | 2.701 | 2.979 | 47.2 | 79 | 3533.256 | 3916.217 | 334789.5 |
+| 22 | 0 | 3.149 | 3.329 | 56.8 | 103 | 4559.101 | 5034.153 | 392451.0 |
+| 23 | 0 | 3.939 | 4.458 | 69.3 | 124 | 6596.625 | 7122.941 | 551954.2 |
+| 24 | 2 | 645.081 | 579.228 | 272874.2 | 142 | 12729.544 | 16620.424 | 592411.5 |
+| 25 | 3 | 604.376 | 561.862 | 230375.9 | 171 | 18357.929 | 19074.490 | 633545.3 |
+| 26 | 5 | 713.779 | 654.939 | 174153.5 | 172 | 20953.353 | 21810.703 | 663276.1 |
+| 27 | 5 | 686.714 | 610.309 | 131437.7 | 179 | 20730.222 | 21512.909 | 642137.3 |
+| 28 | 3 | 598.212 | 560.553 | 97147.7 | 166 | 19343.456 | 19632.133 | 524645.5 |
+| 29 | 2 | 584.017 | 463.919 | 53846.3 | 121 | 16372.457 | 13253.042 | 333758.5 |
+| 30 | 8 | 465.799 | 427.059 | 93214.7 | 254 | 10216.686 | 12979.860 | 484365.8 |
+| 31 | 9 | 520.521 | 516.317 | 78969.2 | 258 | 13429.472 | 15310.071 | 452182.1 |
+| 32 | 5 | 588.348 | 607.544 | 74343.7 | 286 | 15559.762 | 18959.904 | 479708.3 |
+| 33 | 11 | 714.875 | 758.847 | 80018.7 | 289 | 18996.637 | 23782.350 | 567335.7 |
+| 34 | 11 | 885.941 | 887.470 | 85996.4 | 294 | 22865.454 | 29315.321 | 593563.7 |
+| 35 | 10 | 1496.109 | 1562.956 | 130937.0 | 309 | 30314.438 | 41113.067 | 826493.5 |
+| 36 | 17 | 2249.155 | 2388.007 | 177888.1 | 308 | 29661.201 | 41098.416 | 671387.7 |
+| 37 | 26 | 3181.480 | 3203.174 | 159334.7 | 366 | 35360.072 | 52133.363 | 720232.7 |
+| 38 | 29 | 4979.703 | 4693.801 | 166953.5 | 308 | 47644.228 | 53912.152 | 864281.3 |
+| 39 | 33 | 4775.617 | 4571.599 | 163568.4 | 317 | 45288.019 | 48879.702 | 910272.5 |
+| 40 | 21 | 5549.699 | 4899.627 | 288142.5 | 295 | 42899.702 | 41137.319 | 1080049.5 |
+| 41 | 30 | 5414.140 | 4757.036 | 199426.3 | 290 | 39502.695 | 34676.258 | 1344040.8 |
+| 42 | 22 | 4106.196 | 5194.845 | 198986.0 | 222 | 30430.118 | 44069.257 | 953403.3 |
+| 43 | 24 | 4632.284 | 5241.621 | 228467.5 | 329 | 37218.966 | 49698.401 | 1019288.8 |
+| 44 | 29 | 4848.212 | 4985.956 | 443453.3 | 279 | 41912.775 | 51699.959 | 1272240.5 |
+| 45 | 26 | 5339.250 | 5925.321 | 631336.8 | 323 | 48251.998 | 57675.727 | 1119445.0 |
+| 46 | 34 | 6758.912 | 6321.195 | 541126.1 | 311 | 50739.396 | 49672.730 | 1626094.2 |
+| 47 | 30 | 7089.899 | 6322.097 | 485708.1 | 382 | 51610.239 | 55310.052 | 1601872.2 |
+
+</details>

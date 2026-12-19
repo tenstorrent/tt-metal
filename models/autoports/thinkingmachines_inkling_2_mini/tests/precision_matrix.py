@@ -63,6 +63,10 @@ CASES = {
         }.items()
     },
     "mixed12_scaled": OFFSET + QKV + ("INK_MIXED_CACHE", "INK_PAIR_SIX"),
+    "mixed12_scaled_router": OFFSET + QKV + ("INK_MIXED_CACHE", "INK_PAIR_SIX", "INK_ROUTE_SIGNS"),
+    "mixed12_router": OFFSET + ("INK_MIXED_CACHE", "INK_PAIR_SIX", "INK_ROUTE_SIGNS"),
+    "split24_scaled_router": QKV + ("INK_LIGHT_POST", "INK_PAIR_FOUR", "INK_ROUTE_SIGNS"),
+    "split24_router": ("INK_LIGHT_POST", "INK_PAIR_FOUR", "INK_ROUTE_SIGNS"),
     **{
         f"split{n}{suffix}": QKV + ("INK_LIGHT_POST", "INK_PAIR_" + bank) + dense
         for n, bank in ((6, "FIRST"), (12, "TWO"), (18, "THREE"), (24, "FOUR"))
