@@ -157,8 +157,10 @@ def cached(mesh, name, make_torch, mapper, dtype, layout=ttnn.TILE_LAYOUT, mem=t
 
     path = os.path.join(ckpt.CACHE, "ttnn", name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    import glob
+
     with heartbeat(f"load {name}"):
-        return ttnn.as_tensor(
+        t = ttnn.as_tensor(
             make_torch() if not _cache_hit(path) else torch.zeros(1),
             dtype=dtype,
             layout=layout,
@@ -167,6 +169,24 @@ def cached(mesh, name, make_torch, mapper, dtype, layout=ttnn.TILE_LAYOUT, mem=t
             mesh_mapper=mapper,
             cache_file_name=path,
         )
+    evict_page_cache(*glob.glob(path + "*.tensorbin"))
+    return t
+
+
+def evict_page_cache(*paths):
+    """Drop these files' pages from the host page cache (posix_fadvise DONTNEED; the files are unchanged). Weights are
+    read once per process and live on the device after: keeping them cached only thrashes. Each whole-model load reads
+    117.6 GB of weight cache, more than the inactive file LRU (~105 GB), so back-to-back loads refaulted their own
+    pages (1.15M refaults / 10 s) and pushed the session's memory pressure to 47-55 % (systemd-oomd kills at 50 %)."""
+    for p in paths:
+        try:
+            fd = os.open(p, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
 
 
 def _cache_hit(path):

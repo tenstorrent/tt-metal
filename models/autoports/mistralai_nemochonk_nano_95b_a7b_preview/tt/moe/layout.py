@@ -117,7 +117,11 @@ def load_chip_rows(block_idx, chip, fmt="bfp8"):
     """The cached bytes of one (block, chip) as a uint32 [E*BANKS, EXPERT_STRIDE/4] tensor (row r = e*8 + b)."""
     import numpy as np
 
-    a = np.fromfile(cache_path(block_idx, chip, fmt), dtype=np.uint32)
+    from ..common import evict_page_cache
+
+    path = cache_path(block_idx, chip, fmt)
+    a = np.fromfile(path, dtype=np.uint32)
+    evict_page_cache(path)  # read once per process (90 GB of experts): caching it only thrashed the host (common.py)
     return torch.from_numpy(a).view(E * BANKS, expert_stride(fmt) // 4)
 
 

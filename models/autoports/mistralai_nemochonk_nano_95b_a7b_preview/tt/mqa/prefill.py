@@ -53,8 +53,15 @@ def _rep(mesh, t, dtype, layout=ttnn.TILE_LAYOUT, cache_name=None):
     kw = {}
     if cache_name is not None:
         kw["cache_file_name"] = os.path.join(ckpt.CACHE, "mqa", cache_name)
-    return ttnn.as_tensor(t.contiguous(), dtype=dtype, layout=layout, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                          mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), **kw)
+    out = ttnn.as_tensor(t.contiguous(), dtype=dtype, layout=layout, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), **kw)
+    if cache_name is not None:
+        import glob
+
+        from ..common import evict_page_cache
+
+        evict_page_cache(*glob.glob(kw["cache_file_name"] + "*.tensorbin"))
+    return out
 
 
 def prepare_mqa_weights(mesh, block: ckpt.Block, deployed: bool = True) -> dict:
