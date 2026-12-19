@@ -322,6 +322,10 @@ class DSV41MHC:
         tg = 4 if Ti >= 8 and os.environ.get("DSV41_MHC_MIXES_T4", "1") == "1" else 8
         plan = proj_plan(Ti, self.dim, self.device, tg, T, shared=Ti > 8)
         if not lane_ok(T, plan, y):
+            if getattr(self, "fzd_lane", False):
+                from models.demos.blackhole.deepseek_v41_flash.tt import fzd
+
+                fzd.note(f"LANE not applied: T={T} plan.TG={plan.TG} y {tuple(y.shape)} {y.dtype} {y.layout}")
             self.lane_skipped = (
                 T,
                 str(y.dtype),
