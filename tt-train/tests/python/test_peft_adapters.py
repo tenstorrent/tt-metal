@@ -1138,9 +1138,10 @@ def test_export_peft_live_extra_trainable_and_checkpoint_edge_cases(tmp_path, mo
     np.testing.assert_array_equal(qual_tensors[v1_a_key], per_layer_arrays[l1_a])
     np.testing.assert_array_equal(qual_tensors[v1_b_key], b1[96:])
 
-    # Multi-level wrapped trainable_only checkpoint resolves via inferred consistent wrapper root.
-    deep_a = "Outer/Inner/LoraModel/model/blocks/0/attention/out_linear/lora_A"
-    deep_b = "Outer/Inner/LoraModel/model/blocks/0/attention/out_linear/lora_B"
+    # Multi-level wrapped trainable_only checkpoint resolves via inferred consistent wrapper root (including against a
+    # multi-segment spec_root like "Wrapper/backbone").
+    deep_a = "Outer/Inner/LoraModel/model/backbone/blocks/0/attention/out_linear/lora_A"
+    deep_b = "Outer/Inner/LoraModel/model/backbone/blocks/0/attention/out_linear/lora_B"
     deep_idx = SimpleNamespace(
         trainable_only=True,
         entries={
@@ -1154,11 +1155,20 @@ def test_export_peft_live_extra_trainable_and_checkpoint_edge_cases(tmp_path, mo
     }
     monkeypatch.setattr(dcp, "read_index", lambda _d: deep_idx)
     monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index: [(n, deep_arrays[n]) for n in names])
-    deep_out = export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "deep_out", "base", ["o_proj"], 8.0)
+    wrapped_spec = _small_llama_spec(root="Wrapper/backbone")
+    deep_out = export_peft_from_checkpoint(
+        tmp_path / "ckpt", wrapped_spec, tmp_path / "deep_out", "base", ["o_proj"], 8.0
+    )
     deep_tensors = _load_st(str(deep_out / ADAPTER_WEIGHTS_NAME))
     np.testing.assert_array_equal(
         deep_tensors[peft_keys("model.layers.0.self_attn.o_proj.weight")[1]], deep_arrays[deep_b]
     )
+
+    # Invalid lora_dropout / revision fail up front before inspecting the model or reading a checkpoint index.
+    with expect_error(ValueError, "lora_dropout"):
+        export_peft(object(), spec, tmp_path / "bad_drop", "base", lora_dropout=1.5)
+    with expect_error(TypeError, "revision"):
+        export_peft_from_checkpoint(tmp_path / "missing_ckpt", spec, tmp_path / "bad_rev", "base", ["o_proj"], 8.0, revision=123)  # type: ignore[arg-type]
 
     # Single-slot lora_A on a fused multi-projection layer is refused under default per_projection=True, and exported
     # cleanly as shared-A when per_projection=False is passed explicitly.
@@ -1351,8 +1361,8 @@ def test_lora_linear_blocks_backward_matches_reference(rows, adapted, rank):
 )
 def test_block_diagonal_forward_and_backward_are_bit_exact(rows, adapted, rank):
     """``_block_diagonal`` forward equals ``tile(B) * mask`` bit-for-bit in BF16 (HiFi4 + fp32_dest_acc), and its
-    backward sums the masked slot gradients exactly."""
-    from ttml.modules.lora import _block_diagonal
+    backward sums the masked slot gradients without LoFi truncation."""
+    from ttml.modules.lora import _block_diagonal, _create_block_constants
 
     dim = sum(rows)
     slots = sum(adapted)
@@ -1361,7 +1371,8 @@ def test_block_diagonal_forward_and_backward_are_bit_exact(rows, adapted, rank):
     b_tensor = ttml.autograd.Tensor.from_numpy(b_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
     b_tensor.set_requires_grad(True)
 
-    out = _block_diagonal(b_tensor, rows, adapted)
+    constants = _create_block_constants(LoraBlocks(rows, adapted), rank)
+    out = _block_diagonal(b_tensor, constants)
     b_bf16 = b_tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
     mask = block_diagonal_mask(rows, adapted, rank)
     expected_fwd = np.tile(b_bf16, (1, slots)) * mask
@@ -1375,7 +1386,7 @@ def test_block_diagonal_forward_and_backward_are_bit_exact(rows, adapted, rank):
     g_bf16 = g_tensor.to_numpy(ttnn.DataType.FLOAT32)[0, 0] / (dim * slots * rank)
     expected_dB = (g_bf16 * mask).reshape(dim, slots, rank).sum(axis=1)
     dB = ttml.autograd.Tensor(b_tensor.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0]
-    np.testing.assert_allclose(dB, expected_dB, rtol=2e-2, atol=1e-4)
+    np.testing.assert_allclose(dB, expected_dB, rtol=1e-3, atol=1e-6)
     assert not dB[~mask.any(axis=1)].any(), "unadapted rows must stay strictly zero"
 
 

@@ -39,6 +39,7 @@ from ._spec import (
     _leaf,
     _lora_layers,
     _match_target_names,
+    _validate_adapter_config_args,
     adapter_config,
     lora_to_peft,
     validate_lora_layer_metadata,
@@ -130,6 +131,7 @@ def export_peft(
     check_rank_zero("export_peft")
     if not isinstance(base_model_name_or_path, str) or not base_model_name_or_path.strip():
         raise ValueError("base_model_name_or_path is required: PEFT loads an adapter onto that model")
+    _validate_adapter_config_args(base_model_name_or_path, use_rslora, lora_dropout, revision)
     if not isinstance(spec, FormatSpec):
         raise TypeError(f"spec must be a FormatSpec (e.g. from Model.hf_spec()), got {type(spec).__name__}")
     _check_spec_exportable(spec)
@@ -183,6 +185,7 @@ def export_peft_from_checkpoint(
     check_rank_zero("export_peft_from_checkpoint")
     if not isinstance(base_model_name_or_path, str) or not base_model_name_or_path.strip():
         raise ValueError("base_model_name_or_path is required: PEFT loads an adapter onto that model")
+    _validate_adapter_config_args(base_model_name_or_path, use_rslora, lora_dropout, revision)
     if not isinstance(spec, FormatSpec):
         raise TypeError(f"spec must be a FormatSpec (e.g. from Model.hf_spec()), got {type(spec).__name__}")
     _check_spec_exportable(spec)
@@ -192,8 +195,6 @@ def export_peft_from_checkpoint(
     if not wanted_tuple:
         raise ValueError("target_modules must be non-empty")
     alpha = _check_finite_number(lora_alpha, name="lora_alpha")
-    if not isinstance(use_rslora, bool):
-        raise TypeError(f"use_rslora must be bool, got {type(use_rslora).__name__}")
     if dtype is None:
         raise ValueError("dtype is required and must be float32, float16, or bfloat16")
     written = export_dtype(dtype, set())

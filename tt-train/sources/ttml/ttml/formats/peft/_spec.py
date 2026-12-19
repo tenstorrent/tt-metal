@@ -237,9 +237,19 @@ def _infer_trainable_root(prefixes: Sequence[str], spec: FormatSpec) -> tuple[st
             return None
         per_prefix_roots.append(roots)
     shared = set.intersection(*per_prefix_roots)
+    if not shared:
+        return None
     if len(shared) == 1:
         return next(iter(shared))
-    return None
+    # A multi-segment spec_root (e.g. "Wrapper/backbone") indexes both kparts[len(spec_root):] and kparts[1:], so
+    # multiple wrapper cuts can legitimately map every prefix to the exact same rule. Accept them when unambiguous.
+    ordered = sorted(shared, key=len)
+    for prefix in prefixes:
+        parts = f"{prefix}/weight".split("/")
+        resolved_keys = {by_rel["/".join(parts[len(root) :])][0][0] for root in ordered}
+        if len(resolved_keys) != 1:
+            return None
+    return ordered[0]
 
 
 def _adapted_weight(
@@ -459,6 +469,25 @@ def _target_modules(layers: Sequence[LoraLayer], *, spec: FormatSpec | None = No
     return leaves if every == set(modules) else modules
 
 
+def _validate_adapter_config_args(
+    base_model_name_or_path: str,
+    use_rslora: bool,
+    lora_dropout: float,
+    revision: str | None,
+    task_type: str = "CAUSAL_LM",
+) -> float:
+    _check_non_empty_str(base_model_name_or_path, name="base_model_name_or_path")
+    _check_non_empty_str(task_type, name="task_type")
+    if not isinstance(use_rslora, bool):
+        raise TypeError(f"use_rslora must be bool, got {type(use_rslora).__name__}")
+    dropout = _check_finite_number(lora_dropout, name="lora_dropout")
+    if not (0.0 <= dropout < 1.0):
+        raise ValueError(f"lora_dropout must be in [0.0, 1.0), got {dropout}")
+    if revision is not None and not isinstance(revision, str):
+        raise TypeError(f"revision must be str or None, got {type(revision).__name__}")
+    return dropout
+
+
 def adapter_config(
     layers: Sequence[LoraLayer],
     base_model_name_or_path: str,
@@ -473,15 +502,7 @@ def adapter_config(
     scaling (PEFT's per-module ``rank_pattern`` / ``alpha_pattern`` are not supported)."""
     if not layers:
         raise ValueError("layers must be non-empty")
-    _check_non_empty_str(base_model_name_or_path, name="base_model_name_or_path")
-    _check_non_empty_str(task_type, name="task_type")
-    if not isinstance(use_rslora, bool):
-        raise TypeError(f"use_rslora must be bool, got {type(use_rslora).__name__}")
-    dropout = _check_finite_number(lora_dropout, name="lora_dropout")
-    if not (0.0 <= dropout < 1.0):
-        raise ValueError(f"lora_dropout must be in [0.0, 1.0), got {dropout}")
-    if revision is not None and not isinstance(revision, str):
-        raise TypeError(f"revision must be str or None, got {type(revision).__name__}")
+    dropout = _validate_adapter_config_args(base_model_name_or_path, use_rslora, lora_dropout, revision, task_type)
     if spec is not None and not isinstance(spec, FormatSpec):
         raise TypeError(f"spec must be a FormatSpec or None, got {type(spec).__name__}")
 

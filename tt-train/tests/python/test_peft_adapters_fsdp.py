@@ -162,8 +162,8 @@ def test_fsdp_tp_peft_round_trip(fresh_device_mesh, tmp_path):
         source.mkdir()
         write_hf_checkpoint(source, hf_tensors())
 
-        def _build():
-            model = Llama(e2e_config(TPStrategy.TENSOR, EmbeddingPlacement.Replicated))
+        def _build(*, strategy: TPStrategy = TPStrategy.TENSOR, use_fsdp: bool = True):
+            model = Llama(e2e_config(strategy, EmbeddingPlacement.Replicated))
             load_from_safetensors(model, source)
             spec = Llama.hf_spec(model.config, model.parameters())
             targets, blocks = lora_targets(spec, TARGETS)
@@ -171,8 +171,9 @@ def test_fsdp_tp_peft_round_trip(fresh_device_mesh, tmp_path):
                 model,
                 LoraConfig(rank=FSDP_RANK, alpha=2.0 * FSDP_RANK, target_modules=targets, target_blocks=blocks),
             )
-            for block in model.blocks:
-                ttml.fsdp.fully_shard(block)
+            if use_fsdp:
+                for block in model.blocks:
+                    ttml.fsdp.fully_shard(block)
             return model, lora, spec
 
         model, lora, spec = _build()
@@ -189,6 +190,12 @@ def test_fsdp_tp_peft_round_trip(fresh_device_mesh, tmp_path):
         dcp.save(str(ckpt), model=lora, trainable_only=True)
         offline_out = export_peft_from_checkpoint(ckpt, spec, tmp_path / "offline", "base", TARGETS, 2.0 * FSDP_RANK)
         _assert_same_adapter_dir(live_out, offline_out)
+
+        # Replicated (unsharded) model with the same canonical weights exports the exact same adapter files.
+        _, rep_lora, rep_spec = _build(strategy=TPStrategy.NONE, use_fsdp=False)
+        dcp.assign_canonical(rep_lora, {name: np.asarray(a, dtype=np.float32) for name, a in saved.items()})
+        rep_out = export_peft(rep_lora, rep_spec, tmp_path / "replicated", base_model_name_or_path="base")
+        _assert_same_adapter_dir(rep_out, live_out)
 
         _, fresh_lora, fresh_spec = _build()
         load_peft(fresh_lora, fresh_spec, live_out, base_model_name_or_path="base")
