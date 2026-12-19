@@ -131,7 +131,11 @@ def moe_layout(mesh, B, hub_cores, per_bank=3, nc=None, epb=None):
         cols = sorted(free, key=lambda p: (p[0], p[1]))
         run = cols[:nr]
     free -= set(run)
-    order = sorted(free, key=lambda p: (p[1], p[0]))
+    # NEMO_MOE_AVOID="x,y[;x,y]" (opt-in, experiment moe_avoid1): cores the red / CCL / relay / combine roles leave
+    # idle. Both served hangs and hang_e5 (EPB16=4) stuck a NoC write on chip 1 core (8,0), the EPB16=4 CCL core;
+    # NEMO_MOE_AVOID=8,0 moves the CCL role to (9,0) and the relay to (10,0)
+    avoid = {tuple(int(v) for v in c.split(",")) for c in os.environ.get("NEMO_MOE_AVOID", "").split(";") if c.strip()}
+    order = sorted(free - avoid, key=lambda p: (p[1], p[0]))
     red, ccl, relay = order[:3]
     rest = order[3:]
     while nc > len(rest) or 24 % nc:
