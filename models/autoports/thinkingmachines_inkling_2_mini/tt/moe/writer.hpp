@@ -611,7 +611,13 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         // Attention retired all 24 CB3 tiles before MoE. Two nine-tile
         // rows allow senders to advance a wave while peers pull the
         // preceding row. The next barrier retires every such pull.
+#ifdef INK_MOE_PLANES
+        // CB3 is the live expert mask ring. The independent CB55
+        // scratch retains the two consecutive rows during handoff.
+        const uint32_t slot = DataflowBuffer(55).get_write_ptr() + (wave % 2) * row_bytes;
+#else
         const uint32_t slot = DataflowBuffer(3).get_write_ptr() + (wave % 2) * row_bytes;
+#endif
 #endif
         const uint32_t xc = x0 + column(worker);
         const uint32_t yc = y0 + worker / 9;

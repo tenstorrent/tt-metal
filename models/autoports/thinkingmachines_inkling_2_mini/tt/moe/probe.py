@@ -81,13 +81,18 @@ def program(
     coords, cores = workers(72)
     assert 1 <= rows <= 32
     copies = (*FP32_COPIES, 42) if "GROUP" in diagnostic else FP32_COPIES
+    if "FOLD_PUSH" in diagnostic and (
+        not {"FOLD", "PUSH", "FOLD_PAIR"}.issubset(diagnostic) or "FOLD_ACT" in diagnostic or not early or rows != 1
+    ):
+        raise ValueError("Folded push requires compact early B1 pairs")
     if "FOLD" in diagnostic:
         if (
             capture
             or mask_low
             or fine_a
             or expert_sum
-            or {"PUSH", "CACHE", "AHEAD", "W13", "WEIGHT_MASK"}.intersection(diagnostic)
+            or ("PUSH" in diagnostic and "FOLD_PUSH" not in diagnostic)
+            or {"CACHE", "AHEAD", "W13", "WEIGHT_MASK"}.intersection(diagnostic)
             or planes != 8
             or not writer_rows
         ):
@@ -155,8 +160,8 @@ def program(
     if {"ROWCAST", "ROWSEND"}.intersection(diagnostic) and "FORWARD" not in diagnostic:
         if not writer_rows:
             raise ValueError("Row exchange requires trimmed waves")
-        # Match the decoder's CB3 capacity after attention.
-        scratch.append(buffer(cores, 3, ttnn.bfloat16, 24))
+        # Masked experts already occupy the CB3 scratch.
+        scratch.append(buffer(cores, 55 if planes == 8 else 3, ttnn.bfloat16, 32 if planes == 8 else 24))
     return ttnn.ProgramDescriptor(
         kernels=[
             kernel(

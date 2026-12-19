@@ -285,8 +285,20 @@ def main():
         flags = set(version.split("+"))
         if {"FOLD_PAIR", "FOLD_ACT"}.intersection(flags) and not args.fold:
             ap.error("FOLD_PAIR and FOLD_ACT require --fold")
-        if args.fold and flags - {"ROUTE", "SINGLE", "BLOCK", "GROUP", "FOLD_PAIR", "FOLD_ACT"}:
-            ap.error("Folded projections require the standard ordered exchange")
+        allowed = {"ROUTE", "SINGLE", "BLOCK", "GROUP", "FOLD_PAIR", "FOLD_ACT"}
+        if "FOLD_PUSH" in flags:
+            if (
+                not args.fold
+                or set(args.batches) != {1}
+                or not {"PUSH", "FOLD_PAIR"}.issubset(flags)
+                or "FOLD_ACT" in flags
+            ):
+                ap.error("FOLD_PUSH requires --fold --batches 1 and PUSH+FOLD_PAIR without FOLD_ACT")
+            allowed.update({"PUSH", "FOLD_PUSH", "SPLIT", "SIX", "SEVEN", "PACKET"})
+        if {"FOLD_ACT", "FOLD_PAIR"}.issubset(flags):
+            allowed.update({"ROWCAST", "ROWSEND", "RELAY"})
+        if args.fold and flags - allowed:
+            ap.error("Folded projections require a supported ordered exchange")
         if "GROUP" in flags and not (args.route_sum and args.route_planes == 8 and "BLOCK" in flags):
             ap.error("GROUP needs BLOCK, --route-sum and --route-planes 8")
         modifiers = flags & {"SIX", "SPLIT", "SEVEN"}
@@ -327,7 +339,16 @@ def main():
             flags
             - exchanges
             - readers
-            - {"WEIGHT_MASK", "MASK_BATCH", "WIDE_LOAD", "FOLD_PAIR", "FOLD_ACT", "SEPARATE_LOW", "FIRST_LOW"}
+            - {
+                "WEIGHT_MASK",
+                "MASK_BATCH",
+                "WIDE_LOAD",
+                "FOLD_PAIR",
+                "FOLD_ACT",
+                "FOLD_PUSH",
+                "SEPARATE_LOW",
+                "FIRST_LOW",
+            }
             - {
                 "AHEAD",
                 "CACHE",

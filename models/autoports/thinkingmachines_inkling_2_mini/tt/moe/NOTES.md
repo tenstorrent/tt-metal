@@ -127,6 +127,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 01:36 | Expose FIRST_LOW for tight full-graph L1 | 0.025 | 0.010 | Parent reported insufficient L1 for 40-page prefill at 1328 KiB. 768 checks on host dispatch and visit 24 transition passed with 32 pages. |
 | 01:30 | Integrated folded decoder native replay | 0.075 | 0.049 | After fixing missing dual-read and precise-attention definitions in the replay, all five RISCs compiled at B1 and B16. The trial uses 132.6/132.1 kB of relocatable text vs 133.2 kB on separate low products. |
 | 01:34 | Four high rows per pass for 16-token tiles, optional sparse stores | 0.14 | 0.106 | 18,326 mixed row products matched the integer host reference. The first host check used an incorrect inverse tile permutation. All three new variants built offline, and all ten disabled instruction streams matched. |
+| 01:42 | Folded decode transfer diagnostics | 0.05 | 0.025 | Seven argument checks passed on CPU. Both early B1 and full-row B16 built for all five RISCs. |
 
 ### Device results on 8f3296e606b
 
@@ -763,3 +764,9 @@ Use --fold-schedules triples quads sparse sparse4 with --fold for the grouped pr
 At 2048 real prefix rows, 913 and 906 slots are full for visits 0 and 5. The slowest W13 team shrinks from 563/547 to 473/461 products and W2 from 2118/2120 to 1814/1821. The corresponding 2048 matrix floor falls from 5.65/5.54 to 4.78/4.70 ms. At 128 the same estimate is 0.502/0.543 ms vs 0.538/0.582 ms.
 
 Sparse stores are an independent experiment. Clear the 24-page mask ring once, then write only the 16 live BF16 words per 8 by 16 face strip. Before reusing rows 24–26 for a fourth high group, clear all three prior low rows. The dense case writes 512 bytes and the strided case 64 per high input row and tile. A full high tile costs another 192 bytes of clearing. These are byte counts only. Strided 16-bit store latency on this core is unmeasured.
+
+### Folded exchanges
+
+On B1, compare FOLD_PAIR with FOLD_PAIR+PUSH+FOLD_PUSH and the existing stripe splits. Each selected expert has just the first active token. Keep expert order in the sorted receive buffer, waiting at each of the two published prefix boundaries before any dependent W2 dot. A compact transfer reads 128 bytes per stripe in each of 72 receivers. It needs at least 0.21 µs per worker at 32 bytes/cycle. The intended improvement is to hide the wait for later producers.
+
+On larger batches, compare FOLD_PAIR+FOLD_ACT with and without ROWSEND, ROWCAST and RELAY. For ROWSEND and ROWCAST the isolated probe allocates CB55 to hold the two alternating 18 KiB stripe rows because the usual CB3 space is occupied by masks. Full-wave NoC payload to receive is 144 KiB per worker, a 3.41 µs endpoint floor. A reduction from 33 to 10 µs per full gather, as observed previously for dense activations, would save roughly 9 ms across 48 B16 visits.

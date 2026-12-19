@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#ifdef INK_MOE_FOLD_PUSH
+#if !defined(INK_MOE_PUSH) || defined(INK_MOE_FOLD_ACT) || !defined(INK_MOE_EARLY)
+#error "Folded push requires the early one-row compact exchange"
+#endif
+#include "overlap.hpp"
+#endif
+
 // Three selected tokens, each with eight high K-lanes and one
 // unmasked low term. A single 32x32 matmul forms all 27 partials.
 namespace ink::moe::fold {
@@ -288,6 +295,18 @@ inline void narrow_down(unsigned wave, unsigned waves, unsigned live) {
 #endif
     for (unsigned slot = 0; slot < live; ++slot) {
         [[maybe_unused]] const unsigned code = meta.read_tile_value<uint32_t>(0, 64 + 8 * wave + slot);
+#ifdef INK_MOE_FOLD_PUSH
+        // The first ordered stripes came from direct writes. W2 can
+        // consume them while the writer fetches the remaining rows.
+        if constexpr (prefix > pushed) {
+            if (slot * 9 == pushed) {
+                DataflowBuffer(47).wait_front(prefix);
+            }
+        }
+        if (slot * 9 == prefix) {
+            DataflowBuffer(47).wait_front(72);
+        }
+#endif
         wt.wait_front(9);
         tile_regs_acquire();
 #ifdef INK_MOE_FOLD_ACT

@@ -240,7 +240,8 @@ inline void compute(uint32_t worker) {
         if (worker < 9 * live) {
 #endif
 #if defined(INK_MOE_FOLD) && !defined(INK_MOE_RESIDENT)
-#if defined(INK_MOE_PUSH) || !defined(INK_MOE_TRIM) || !defined(INK_MOE_LOW_A) || !defined(INK_MOE_LOW_X)
+#if (defined(INK_MOE_PUSH) && !defined(INK_MOE_FOLD_PUSH)) || !defined(INK_MOE_TRIM) || !defined(INK_MOE_LOW_A) || \
+    !defined(INK_MOE_LOW_X)
 #error "Folded decode needs trimmed ordered stripes with both activation terms"
 #endif
             const unsigned code = count.read_tile_value<uint32_t>(0, 64 + wave * 8 + worker / 9);
@@ -316,7 +317,7 @@ inline void compute(uint32_t worker) {
 #elif defined(INK_MOE_PUSH)
             activation.wait_front(pushed);
 #else
-            activation.wait_front(72);
+        activation.wait_front(72);
 #endif
 #if defined(INK_MOE_FOLD) && !defined(INK_MOE_RESIDENT)
         fold::narrow_down(wave, waves, live);
