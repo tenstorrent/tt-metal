@@ -133,10 +133,7 @@ class _RoundsMixin:
                 )
             self._lstat["b23skip"] = self._lstat.get("b23skip", 0) + 1
         if self._b1 is not None and len(rows) <= B1_ROWS:
-            if self._b1stage is not None and len(rows) > 1 and self._b1.round_trace is not None:
-                subs = self._launch_b1_staged(rows)
-            else:
-                subs = [self._launch_b1(u, *rows[u]) for u in sorted(rows)]
+            subs = [self._launch_b1(u, *rows[u]) for u in sorted(rows)]
             return dict(rows=dict(rows), subs=subs, event=subs[-1][2], users=1, b1=True, t0=time.perf_counter())
         dl_lo = dl_seq = None
         isk_order = None

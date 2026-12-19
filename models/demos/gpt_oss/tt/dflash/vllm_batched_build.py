@@ -15,7 +15,6 @@ from . import devlook as _dl
 from .vllm import DRAFT_WINDOW, K
 from .vllm_batched_config import (
     B1,
-    B1STAGE,
     B1TAB,
     B2,
     DEV_LOOK,
@@ -351,10 +350,6 @@ class _BuildMixin:
         self._b1.set_draft_window(DRAFT_WINDOW)
         if B1TAB:  # (before any capture: a later allocation could sit where a trace's intermediates replay)
             self._b1tab_alloc()
-        self._b1stage = None
-        if B1STAGE:
-            assert B1TAB, "DFLASH_B1STAGE needs DFLASH_B1TAB"
-            self._b1stage_alloc()
         for L in d.target_layer_ids:  # (its TargetCapture hooks: the batch-1 model never prefills)
             m1.layers[L + 1].capture_input = None
         self._seed_b1()

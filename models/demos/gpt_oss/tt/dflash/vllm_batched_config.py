@@ -92,10 +92,6 @@ B1TAB = os.environ.get("DFLASH_B1TAB", "1") == "1"
 # verify's merge parameters before its round (dflash/argmax.py sample; kernels/argmax_merge.cpp SAMPLE)
 SAMPLE = os.environ.get("DFLASH_SAMPLE", "1") == "1"
 PSEED = os.environ.get("DFLASH_SAMPLE_PSEED", "1") == "1"  # (measurement) per-request seed = hash of the prompt
-# (r1x) DFLASH_B1STAGE: a step with 2+ batch-1 rounds writes every round's host inputs (drafter inputs, verify positions,
-# lookup tokens, changed page tables) before the first round is queued (staging tensors for rounds 2..), then queues
-# per round device copies staging -> inputs and the trace: no host write waits behind a running round
-B1STAGE = os.environ.get("DFLASH_B1STAGE", "0") == "1"
 TABSTAT = B1TAB
 # (lv) DFLASH_SHIFT: a row whose commit differs from the round queued for it takes the rest of the latest round that
 # wrote its positions (drafts past the commit, already verified there) instead of a synchronous round of its own.
