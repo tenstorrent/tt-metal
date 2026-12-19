@@ -53,6 +53,9 @@ struct PipeShape {
     // gather's NoC: every reader's R - 1 shard replies, injection / ejection included), 0 when not computed; force_gmc:
     // the A/B hook PIPE_GMC (-1 by price, 0 direct gather, 1 the sender's multicast)
     double g_link_b = 0;
+    // GCB6 (GCB5-1): worker-sender pipes: the busiest NoC0 link's bytes per K block of the senders' writes (every
+    // sender writes one entry to each of its receivers per block, routed on the column model), 0 when not computed
+    double snd_link_b = 0;
     int32_t force_gmc = -1;
     int32_t force_in0 = -1;
     bool ring_order = false;   // gather_in0 + stream_in1: block b of worker i is K block (i + b) % NB

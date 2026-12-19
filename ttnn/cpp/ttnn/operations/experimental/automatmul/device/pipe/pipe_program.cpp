@@ -109,7 +109,10 @@ PipePlan plan_pipe(const PipeShape& s) {
     const double snd_b = entry_b * double(std::max(1u, s.rpb));
     const double snd_wr = snd_b / noc::LINK_B + std::ceil(entry_b / noc::PKT_MAX) * std::max(1u, s.rpb);
     const double turn = 2.0 * (cost::C::C_CRED_RET1 + cost::C::C_CRED_SEEN) + snd_wr;
-    const double floor_cyc = std::max(snd_wr, snd_b / (noc::CH_GBPS / f));
+    // (GCB6, GCB5-1: and the busiest link the senders' writes share, a flit per cycle: wk_mcast_r2's senders sit in one
+    // row and their writes cross that row's links to the receivers' columns; where it binds, neither window's credit
+    // loop sets the period and the tie keeps tt-metal's WIN 2)
+    const double floor_cyc = std::max({snd_wr, snd_b / (noc::CH_GBPS / f), s.snd_link_b / noc::LINK_B});
     const double E = double(std::max(2u, s.ring_blocks));
     const double h = noc::C_ATOM_ISS + 2.0 * cost::C::C_CRED_SEEN;
     const double per2 = std::max({turn / (E - 1.0), c_block, floor_cyc});

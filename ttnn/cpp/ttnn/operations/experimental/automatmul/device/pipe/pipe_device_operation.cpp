@@ -951,6 +951,26 @@ Tensor pipe_matmul(
             s.rpb = std::max(s.rpb, n);
         }
     }
+    if (!s.dram_sender) {  // GCB6 (GCB5-1): the senders' writes per block on the column model's NoC0 routes
+        const anoc::Die die;
+        std::map<anoc::Link, double> load;
+        bool inside = true;
+        for (const auto& p : pipes) {
+            const CoreCoord sc = p->sender_core();
+            for (const auto& rc : corerange_to_cores(p->receiver_cores(), std::nullopt, true)) {
+                if (int(sc.x) >= die.gx || int(sc.y) >= die.gy || int(rc.x) >= die.gx || int(rc.y) >= die.gy) {
+                    inside = false;
+                    continue;
+                }
+                for (const auto& l : anoc::route(0, die.phys(int(sc.x), int(sc.y)), die.phys(int(rc.x), int(rc.y)))) {
+                    load[l] += double(entry);
+                }
+            }
+        }
+        for (const auto& [l, b] : load) {
+            s.snd_link_b = inside ? std::max(s.snd_link_b, b) : 0.0;
+        }
+    }
     if (call.gather && !call.stream_in1 && s.ring_blocks < s.R) {
         refuse("gather_in0 with stream_in1=False delivers the whole layer in K order: the pipe ring must hold " +
                std::to_string(s.R) + " K blocks of " + std::to_string(entry) + " B, it holds " +
@@ -1011,6 +1031,9 @@ Tensor pipe_matmul(
         }
     }
     attrs.plan = plan_pipe(s);
+    if (const auto w = debug::get("PIPE_WIN"); w.has_value()) {  // GCB6 A/B hook: pipe_in1's window forced (1 or 2)
+        attrs.plan.win = *w == "1" ? 1u : 2u;
+    }
     attrs.workers = workers;
     attrs.prefetcher_pipes = pipes;
     attrs.kernel_dir = kernel_dir;
@@ -1068,7 +1091,7 @@ Tensor pipe_matmul(
                        uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows), uint64_t(s.in0_stream),
                        uint64_t(s.in0_tr), uint64_t(s.rpb), uint64_t(attrs.plan.in0_direct), uint64_t(s.n_rects), uint64_t(attrs.plan.in0_win),
                        uint64_t(attrs.plan.in0_mcg), uint64_t(s.mc_hops),
-                       uint64_t(attrs.plan.in0_gmc)}) {
+                       uint64_t(attrs.plan.in0_gmc), uint64_t(s.snd_link_b)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {
