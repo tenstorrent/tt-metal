@@ -322,6 +322,15 @@ W2W = int(os.environ.get("NEMO_MOE_W2W", "2"))  # latent tiles per W2 n-block (2
 MM_PIN_MIN_T = 1024
 
 
+def _rowinv():
+    """NEMOCHONK_PREFILL_ROWINV (tt/common.py, opt-in): per-token results independent of T (batched rows == rows one by
+    one): pinned matmul configs at every T (their K blocking depends on K only) and the same gate/down path at every
+    T (the split gate + down linears; the fused gate_down only above GD_FUSED_MIN_T otherwise)."""
+    from .. import common
+
+    return common._ROWINV
+
+
 def _sub(obh, pn):
     sw = max(d for d in range(1, 5) if pn % d == 0)
     sh = max(d for d in range(1, 5) if obh % d == 0 and d * sw <= 4)
@@ -331,7 +340,7 @@ def _sub(obh, pn):
 def mm_cfg(mesh, T, K, N, obh=4):
     """Program config of [T, K] x [K, N] for T >= MM_PIN_MIN_T (else None: auto). Narrow N (<= 320): 1D over all
     cores (in1 multicast); wide N: 2D."""
-    if T < MM_PIN_MIN_T:
+    if T < MM_PIN_MIN_T and not _rowinv():
         return None
     g = mesh.compute_with_storage_grid_size()
     m, k, n = T // 32, K // 32, N // 32
@@ -848,7 +857,7 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False, n_valid=None, valid=Non
         PROF = {"_T": T}
         _CALLS.append(PROF)
     _mark(mesh, "pre")
-    if GD_FUSED and w.gd_t is not None and T >= GD_FUSED_MIN_T:
+    if GD_FUSED and w.gd_t is not None and T >= GD_FUSED_MIN_T and not _rowinv():
         logits, x = gate_down(w, u)
         _mark(mesh, "gate_down")
     else:
