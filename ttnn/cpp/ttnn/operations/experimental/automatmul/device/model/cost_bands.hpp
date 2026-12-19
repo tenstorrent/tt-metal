@@ -208,6 +208,9 @@ struct Detail {
     double t_bank = 0, t_link = 0, act_end = 0, w_end = 0, comp_end = 0, t_w = 0, end = 0, wr_delay = 0, busy_cyc = 0;
     uint32_t cores = 0;
     double dram_bytes = 0, noc_bytes = 0, clk = 0;
+    // TRC's replay boundary share at the solved clock (dispatch_terms_bands: reset wait + the dispatch with binaries over
+    // the protocol's calls a trace), us: reported only (the scorer's term, FIT-3b), not in the price
+    double replay10 = 0;
     // estimate_plan's det.update: the plan's shape (wr_tie reads them)
     uint32_t Da = 0, NB = 0, nchunk = 0, Ga = 0;
     std::vector<uint32_t> S;
