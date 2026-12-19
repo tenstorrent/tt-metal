@@ -495,11 +495,14 @@ speedup: 3.07 / 7.25 ms); shared expert with bf16 DEST accumulation (rel 2.2e-2,
   padded and the unpadded chunk at every stage (logits, ids, weights, rn, routed, z; T 1280 vs 1120 with 1100 valid,
   8192 vs 6176 with 6145 valid). With pad skip on they are bit-identical as well.
 - Speed with pad skip, T=8192 with 2047 padded rows: moe_prefill 10.85 -> 10.27 ms.
-- Inner padding (batched prefill rows, requested by the fused framework): per-token valid mask, opt-in with
-  `NEMO_MOE_VALID_MASK=1` (d3359c4101a). Call `moe_prefill(..., valid=valid_mask(mesh, v))`, where the mask is a
+- Inner padding (batched prefill rows, requested by the fused framework): per-token valid mask (d3359c4101a; default
+  on since 378fe6e3e77, `NEMO_MOE_VALID_MASK=0` turns it off). Call `moe_prefill(..., valid=valid_mask(mesh, v))`, where the mask is a
   uint32 [T/32, 32] device tensor built once per pass. Rows with v=0 get the same treatment as rows >= n_valid: no
   bucket entries and zero routed output. It adds one kernel variant (PF_VALID) and no compile per mask. Device check
-  moe_vmask (`test_moe_prefill --mask`): pending.
+  moe_vmask (`test_moe_prefill --mask`) PASS. At T=1024 (919 valid) and T=8192 (8087 valid), with inner pads
+  [T/3, +37) and [2T/3+5, +65) plus n_valid = T-3: valid rows are bit-identical to the all-rows run (routed, z, ids,
+  wts), masked routed rows are 0 and z is finite. Time, 5 reps: 4.67 -> 4.81 ms and 10.91 -> 11.22 ms (masked slower
+  with 1.3-10% of rows masked; interleaved re-time in moe_vmaskt).
 
 ### Prefill floors per part at T=8192, per chip
 
