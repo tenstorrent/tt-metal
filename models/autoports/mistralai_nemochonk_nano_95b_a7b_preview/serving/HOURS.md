@@ -80,3 +80,4 @@ penalties note 0.3 h.
 | `a011858848a` one all-gather default (lead) | tt-metal | 01:47 | 01:48 | - | job ag1 01:40: PASS, step 99.3 → 93.0 us (expected -6, measured -6.3 us) |
 | `faa0e6f190b` served B=16 gap instrumentation (step log, rows-out, served_timeline) | tt-metal | 00:45 | 01:05 | 1 h | served_prof cancelled (serve.sh at HEAD dies on the buckets L1 clash); served_prof2 queued with NEMOCHONK_DECODE_BUCKETS=16 MAX_MODEL_LEN=65536 |
 | (README) served sampling re-run | tt-metal | - | - | - | job smoke_sampling4 02:25 at a011858848a: all PASS, card host share 0.0 |
+| `9fb3ce75b93` served_prof.sh arg-order fix (served_prof2 failed on it: my defect) | tt-metal | 02:05 | 02:08 | - | served_prof3 03:07: B=16 23.09 ms/token, steady 21.2 ms = device step |

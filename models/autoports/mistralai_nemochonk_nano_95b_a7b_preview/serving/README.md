@@ -439,6 +439,29 @@ and prefill step on the device. Card recipe (temperature 1, top_p 1, min_p 0.005
 of them with the device grammar mask, 7 prefills, **host share 0.0**, 308 watched draws, bound may-bite 0, repeats
 identical. nominp stays on the host as required (54/54). gpqa_minp PASS (2269 watched device draws, may-bite 10).
 
+**Served B=16 gap** (job `served_prof3`, `9fb3ce75b93`, run with NEMOCHONK_DECODE_BUCKETS=16 MAX_MODEL_LEN=65536,
+which is served_b16's layout; adapter timeline `NEMOCHONK_STEP_LOG`, per-request stamps `served_bench --rows-out`, split by
+`tools/served_timeline.py`; data in runs/nemochonk-claude/served_prof_0307). served_b16 measured 25.13 ms/token at B=16
+against 21.2 ms per generator step. Expected served step = device step 21.2 + sampler 0.1 ms ≈ 21.3 ms, if the host is
+overlapped. Measured:
+* Bench B=16/128: **23.09 ms/token** (3 repeats 23.6 / 22.8 / 22.9). Counting tokens instead of chunks: 23.60 / 22.65 /
+  22.78; 2-4 of 16 requests got merged chunks, worth +0.03-0.1 ms.
+* Steady step: decode submit interval while all 16 rows decode, **median 21.2-22.1 ms**. In the wave without a
+  re-capture in that window, mean 21.13 and median 21.17 ms, equal to the device step. The host is not on the
+  critical path: async decode overlaps every step, and the adapter takes 0.17 ms per step (no reloads). cProfile of the
+  engine thread: 2.52 of 3.03 s waiting for the device in the plugin's finalize_decode.
+* Other users' prefill inside the early users' gaps: two prefill calls of 8 rows each, about 0.73 s each; adds
+  **1.06-1.08 ms/token** on average and up to 11 ms/token for the 8 users of the first call. This is what admitting 16
+  simultaneous requests costs, and the bench charges it to the early users.
+* First decode after the prefills: decode_forward takes 104-130 ms, of which a 50-53 ms **trace re-capture after
+  every prefill** (re-captures track prefill calls 1:1; passed to the framework agent), plus input and sampling reloads.
+  When it falls in the steady window it adds 0.6-0.85 ms/token.
+* B=1/128 with the bucket-16 layout: 14.04 ms/token, steady 13.62 ms median, re-capture 48 ms after its prefill
+  (+0.38 ms/token).
+So the served step equals the device step; the remaining 1.9 ms over the generator is prefill admission (about 1.1)
+plus the per-prefill re-capture and reload (about 0.7). The 2 ms that came off since served_b16 is mostly the run's
+newer model and sampler (stock sampler 432 us vs about 100 us now).
+
 **Before committing a sampler kernel change:** `python3 tools/check_kernels.py` (host only, no ttnn). It fails a file
 that uses DeviceZoneScoped* / DPRINT without its header, has unbalanced braces/parens/brackets, or is named in
 sampler_fast.py but missing. It exists because `e8ee3307138` put a profiler zone in topk_compute.cpp without
