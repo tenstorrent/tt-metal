@@ -33,8 +33,16 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
 from ....pipelines.minimax_h3.policy import align_num_frames
 from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError, resolve_snapshot
 from ....utils.video import Audio, export_video_audio_yuv
-from .common import GALAXY_MESHES
-from .common_av import _allgather_host_int, assert_warm, is_host, sol_kwargs_from_env, warm_quietly, weights_dir
+from .common import galaxy_meshes
+from .common_av import (
+    SOL_ATTN_CONFIG,
+    _allgather_host_int,
+    assert_warm,
+    is_host,
+    sol_kwargs_from_env,
+    warm_quietly,
+    weights_dir,
+)
 
 HEIGHT, WIDTH = 768, 1344
 NUM_FORWARDS = int(os.environ.get("MINIMAX_H3_FLASH_NFE", FLASH_DEFAULT_FORWARDS))
@@ -43,6 +51,8 @@ if NUM_FORWARDS not in FLASH_SIGMA_GRIDS:
 NUM_INFERENCE_STEPS = NUM_FORWARDS + 1
 
 TASK = os.environ.get("MINIMAX_H3_FLASH_TASK", "fl2va")
+# Rows for the task the pipeline runs (fl2va is served by the t2va pipeline).
+MESHES = galaxy_meshes(task="ref2va" if TASK == "ref2va" else "t2va")
 RUNS = int(os.environ.get("H3_BENCH_RUNS", "3"))
 DURATIONS = (5, 10, 15)
 
@@ -175,8 +185,10 @@ def render_report(jsonl: Path, task: str) -> str:
 
 
 @pytest.mark.timeout(43200)
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
-def test_flash_bench(mesh_device, reset_seeds):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_flash_bench(mesh_device, pipeline_config, reset_seeds):
     if TASK not in ("fl2va", "ref2va"):
         raise ValueError(f"MINIMAX_H3_FLASH_TASK must be fl2va or ref2va for the bench, got {TASK!r}")
     pipeline_task = "ref2va" if TASK == "ref2va" else "t2va"
@@ -193,10 +205,13 @@ def test_flash_bench(mesh_device, reset_seeds):
     jsonl = out / f"{config}.jsonl"
     pipeline = MiniMaxH3FlashPipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config={
+            **pipeline_config,
+            **({} if TASK == "ref2va" else {"is_fsdp": False}),
+            **(SOL_ATTN_CONFIG if sol_kwargs else {}),
+        },
         weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
         flash_path=flash_dir,
-        task=pipeline_task,
-        dit_fsdp=None if TASK == "ref2va" else False,
         vae_output_type="yuv420",
         **sol_kwargs,
     )

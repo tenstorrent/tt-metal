@@ -38,7 +38,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import (
 from ....pipelines.minimax_h3.policy import align_num_frames
 from ....utils import tensor as tt_tensor
 from ....utils.video import Audio, export_video_audio_yuv
-from .common import GALAXY_MESHES, create_fractal_image
+from .common import create_fractal_image, galaxy_meshes
 from .common_av import (
     CALIBRATED_FOX_PROMPT,
     artifact_dir,
@@ -75,6 +75,8 @@ NUM_INFERENCE_STEPS = NUM_FORWARDS + 1
 # ref2va loads `transformer_ref/`; only an adapter that lists it (HyperFlow) may bind there.
 TASK = os.environ.get("MINIMAX_H3_TURBO_TASK", "fl2va")
 TASKS = ("fl2va", "t2va", "ref2va")
+# Rows for the task the pipeline runs (fl2va is served by the t2va pipeline).
+MESHES = galaxy_meshes(task="ref2va" if TASK == "ref2va" else "t2va")
 
 # 50 transformer blocks and 2 refiner blocks, each with to_q, to_k, to_v, to_out.0, ff.net.0.proj and ff.net.2.
 # The merge runs on the checkpoint's unfused layout, so q/k/v count separately.
@@ -124,8 +126,10 @@ def _assert_two_time_temb_matches_host(pipeline, mesh_device) -> None:
 # pytest.ini caps a test at 300 s; a cold pass pays weight conversion and JIT well past that.
 @pytest.mark.timeout(10800)
 @pytest.mark.parametrize("duration_s", DURATIONS_S, ids=[f"{d}s" for d in DURATIONS_S])
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
-def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_turbo_end_to_end(mesh_device, pipeline_config, reset_seeds, duration_s):
     if TASK not in TASKS:
         raise ValueError(f"MINIMAX_H3_TURBO_TASK must be one of {TASKS}, got {TASK!r}")
     lora_path = os.environ.get("MINIMAX_H3_TURBO_LORA_PATH")
@@ -142,8 +146,9 @@ def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
     num_frames = align_num_frames(round(duration_s * MINIMAX_H3_FPS))
     if is_ref2va and os.environ.get("MINIMAX_H3_DIT_FSDP") != "1":
         # With transformer_ref resident, the ref2va bucket ladder (up to 326k rows) leaves no DRAM for the
-        # token refiner on BH 4x8. Audio traces are per bucket, so they go too. FSDP keeps both.
-        ladder = {"bucket_denoise": False, "trace_audio": False}
+        # token refiner on BH 4x8: the eager unbucketed path. Audio traces are per bucket, so they go too.
+        # FSDP keeps both.
+        ladder = {"dynamic_length": False, "bucket_denoise": False, "trace_audio": False}
     else:
         ladder = {}
     sol_config = MiniMaxH3SolConfig.from_env()
@@ -151,20 +156,23 @@ def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
         # Sol-Attn's pre-pass bakes the request length into host constants: eager bucketed path only.
         ladder.update(dynamic_length=False, trace_denoise=False)
     if os.environ.get("MINIMAX_H3_TURBO_BUCKET_LADDER"):
-        ladder["bucket_ladder"] = tuple(int(r) for r in os.environ["MINIMAX_H3_TURBO_BUCKET_LADDER"].split(","))
+        rungs = tuple(int(r) for r in os.environ["MINIMAX_H3_TURBO_BUCKET_LADDER"].split(","))
+        ladder.update(dynamic_length=False, bucket_ladder={"t2va": rungs, "ref2va": rungs})
 
     pipeline = PIPELINE.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config={
+            **pipeline_config,
+            # ref2va: the config's residency (FSDP on WH 4x8).
+            **({} if is_ref2va else {"is_fsdp": False}),
+            **ladder,
+        },
         weights_dir=weights,
-        task="ref2va" if is_ref2va else "t2va",
-        # ref2va: mesh preset's residency (FSDP on WH 4x8).
-        dit_fsdp=None if is_ref2va else False,
         vae_output_type="yuv420",
         lora_path=lora_path,
         video_shift=VIDEO_SHIFT,
         audio_shift=AUDIO_SHIFT,
         sol_config=sol_config,
-        **ladder,
     )
     conditioning = {"references": references} if is_ref2va else {"image": keyframe}
 

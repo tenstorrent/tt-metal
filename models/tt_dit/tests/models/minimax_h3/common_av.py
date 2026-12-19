@@ -626,15 +626,18 @@ def _allgather_host_int(value: int) -> int:
     return int(gathered[0])
 
 
+# The pipeline config Sol-Attn needs: the eager bucketed denoise path.
+SOL_ATTN_CONFIG = {"dynamic_length": False, "trace_denoise": False}
+
+
 def sol_kwargs_from_env() -> dict:
     """`create_pipeline` kwargs for the Sol-Attn the environment asks for (`MINIMAX_H3_SOL_ATTN=1`), else none.
 
-    Sol-Attn runs on the eager bucketed denoise path only.
+    Sol-Attn runs on the eager bucketed denoise path only: a caller that gets kwargs adds `SOL_ATTN_CONFIG` to its
+    pipeline config.
     """
     sol_config = MiniMaxH3SolConfig.from_env()
-    if sol_config is None:
-        return {}
-    return {"sol_config": sol_config, "dynamic_length": False, "trace_denoise": False}
+    return {} if sol_config is None else {"sol_config": sol_config}
 
 
 def _parse_aspect(text: str, default: tuple[int, int]) -> tuple[int, int]:

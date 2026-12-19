@@ -25,7 +25,7 @@ from ....models.vae.minimax_h3.vae_minimax_h3 import (
 from ....parallel.manager import CCLManager
 from ....utils.check import assert_quality
 from ....utils.yuv_d2h import fast_device_to_host_yuv, replicated_to_host_yuv
-from .common import GALAXY_MESHES, fabric_topology
+from .common import GALAXY_MESHES, device_rows, fabric_topology
 
 SINGLE_DEVICE = [pytest.param((1, 1), {"l1_small_size": 65536}, id="single_device")]
 
@@ -397,7 +397,9 @@ def test_temporal_crossfade_survives_the_yuv_conversion():
 
 
 @pytest.mark.parametrize("width", [1152, 1120], ids=["w1152", "w1120"])
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params"), device_rows(GALAXY_MESHES), indirect=["mesh_device", "device_params"]
+)
 def test_replicated_readback_matches_gather_path(mesh_device, width):
     """`replicated_to_host_yuv` must produce the same bytes as partitioning the canvas and
     reading it back through `fast_device_to_host_yuv`'s gather path. Both end in the same

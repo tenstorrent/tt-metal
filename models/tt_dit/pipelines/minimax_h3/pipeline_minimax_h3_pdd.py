@@ -46,9 +46,13 @@ def _export_digest(transformer_dir: Path) -> str:
 
 
 class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
-    """`task="ref2va"` only; `pdd_export_dir` is the export, `weights_dir` the base model."""
+    """ref2va only (its configs default to `task="ref2va"`); `pdd_export_dir` is the export, `weights_dir` the base
+    model."""
 
-    def __init__(self, *, pdd_export_dir: str | Path, task: str = "ref2va", **kwargs) -> None:
+    _DEFAULT_TASK = "ref2va"
+
+    def __init__(self, *, pdd_export_dir: str | Path, **kwargs) -> None:
+        task = self._config_task(kwargs.get("pipeline_config"))
         if task != "ref2va":
             raise ValueError(f"a PDD export is a ref2va student, got task {task!r}")
         self.pdd_export_dir = Path(pdd_export_dir)
@@ -68,7 +72,7 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
         logger.info(f"PDD export {self.pdd_export_dir} -> weight-cache digest {self._pdd_digest[:12]}")
         self._pdd_head_states = self.pdd.fused_head_states(self._read_widened_heads())
         self._pdd_heads: list[tuple[Linear, Linear]] | None = None
-        super().__init__(task=task, **kwargs)
+        super().__init__(**kwargs)
         if self.vsa_config is not None:
             for name in ("sparsity", "tile_size", "ref_keep_rate"):
                 value, trained = getattr(self.vsa_config, name), getattr(self.pdd, f"vsa_{name}")

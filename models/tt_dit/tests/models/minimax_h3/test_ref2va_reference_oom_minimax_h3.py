@@ -21,7 +21,8 @@ import ttnn
 from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.references import prepare_references
-from .common import MESH_4X8_RING
+from ....utils.test import REQ_EXACT, preset_row
+from .common import galaxy_rows
 from .common_av import weights_dir
 
 PROMPT = "Family theme park not too far from the road, with a nice picnic area and families having a good time."
@@ -36,10 +37,16 @@ CASES = [
     pytest.param(6, 3, 3, id="6img_3vid_3aud_ticket_oom_0.72GB"),
 ]
 
+# Linear CCLs, on the line fabric they imply.
 MESHES = [
-    pytest.param(shape, {**params, "l1_small_size": 16384}, id=param.id, marks=param.marks)
-    for param in [MESH_4X8_RING]
-    for shape, params in [param.values]
+    preset_row(
+        MiniMaxH3Pipeline,
+        (4, 8),
+        device=REQ_EXACT,
+        config={"task": "ref2va", "topology": ttnn.Topology.Linear},
+        id="4x8",
+        marks=galaxy_rows("ref2va")["4x8"].marks,
+    )
 ]
 
 
@@ -72,13 +79,15 @@ def _references(num_images: int, num_videos: int, num_audios: int, sample_rate: 
 
 
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESHES, indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESHES, indirect=["mesh_device", "device_params"]
+)
 @pytest.mark.parametrize(("num_images", "num_videos", "num_audios"), CASES)
-def test_ref2va_reference_encode(mesh_device, num_images, num_videos, num_audios, reset_seeds):
+def test_ref2va_reference_encode(mesh_device, pipeline_config, num_images, num_videos, num_audios, reset_seeds):
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         weights_dir=weights_dir("text_encoder"),
-        topology=ttnn.Topology.Linear,
         warmup=False,
     )
 
