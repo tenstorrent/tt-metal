@@ -33,6 +33,22 @@ void kernel_main() {
         cb_reserve_back(input, k);
         noc_semaphore_wait(ready, pass + 1);
         noc_async_read(src, get_write_ptr(input), k * 64);
+#if NEMO_PROJECTION_RELEASE == 1 || NEMO_PROJECTION_RELEASE == 2 || NEMO_PROJECTION_RELEASE == 4
+        // Each first reader wakes three peers during its own input read.
+        // Its phase word cannot change before all W1 outputs are sent.
+        if ((pass || NEMO_PROJECTION_RELEASE != 1) && get_arg_val<uint32_t>(15)) {
+            for (uint32_t j = 15; j < 18; ++j) {
+                const auto xy = get_arg_val<uint32_t>(j);
+                const auto addr = get_semaphore(1);
+                const auto dest = get_noc_addr(xy >> 16, xy & 65535, addr);
+#if NEMO_PROJECTION_RELEASE == 4
+                noc_async_write_one_packet(addr, dest, 4);
+#else
+                noc_semaphore_inc(dest, 1);
+#endif
+            }
+        }
+#endif
         noc_async_read_barrier();
         cb_push_back(input, k);
 #if defined(NEMO_SPLIT_VALUE) || defined(NEMO_REBALANCE)

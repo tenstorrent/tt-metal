@@ -30,6 +30,7 @@ MODES = (
     "projection_ahead",
     "paired_leads",
     "direct_notify",
+    "gdp_release",
     "direct_ahead",
     "paired_direct",
     "sparse_unmarked",
@@ -216,6 +217,18 @@ def plan(mode, batch, contexts):
             ("cap", {**base, "E.sparse_direct": (80, 4)}),
             ("after", {**base, "E.sparse_direct": (0, 5)}),
             ("relays_again", base),
+            ("repeat", {}),
+        ]
+    if mode == "gdp_release":
+        if batch != 1 or max(contexts) > 1048576:
+            raise ValueError("Grouped GDP projection start requires a single sequence")
+        return [
+            ("control", {}),
+            ("group_down", {"M.single_release": 1}),
+            ("group", {"M.single_release": 2}),
+            ("write", {"M.single_release": 3}),
+            ("relay", {"M.single_release": 4}),
+            ("write_down", {"M.single_release": 5}),
             ("repeat", {}),
         ]
     if mode == "direct_notify":

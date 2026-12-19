@@ -51,6 +51,7 @@ class GDP:
     single_w1_vc = 0  # Keep the placement's channels on the projection readers.
     single_row = False
     single_notify = 0
+    single_release = 0
     defer_w2 = True
     readout_mode = 0
     batch_rebalance = True
@@ -374,7 +375,11 @@ class Mixer(stream._BankStreamOp):
         targets = coords(self.mesh_device, [a[0] for a in layout.assignments]) if split or row_layout else self.peers
         bank_profile = early is not None and self.stage.bank_profile
         divide = ([("NEMO_SPLIT_VALUE", "1")] if split else []) + ([("NEMO_REBALANCE", "1")] if rebalance else [])
-        for core, bank, r, vc in layout.assignments:
+        release = 0 if indexer else self.stage.single_release
+        if release:
+            assert 1 <= release <= 5 and early is not None and not (split or rebalance)
+            assert len(targets) == len(layout.assignments) == len(set(targets)) == 32 and all(targets)
+        for ordinal, (core, bank, r, vc) in enumerate(layout.assignments):
             aux = split and r == self.readers
             slot = VALUE_SLOTS[bank] if aux else r
             idx = self.logical_stripe(bank * self.readers + slot)
@@ -388,6 +393,10 @@ class Mixer(stream._BankStreamOp):
                     signals_at = notifications(idx, column, self.stage.ready, notify == 2)
                     assert not signals_at[0] or peer
                     gate.extend(signals_at)
+                if release in (1, 2, 4):
+                    if not notify:
+                        gate.extend([0] * 4)
+                    gate.extend(targets[ordinal + 1 : ordinal + 4] if ordinal % 4 == 0 else [0] * 3)
                 if rebalance:
                     # Real output coordinates of this worker's five logical columns.
                     gate.extend(c if c < 147 else SPARE_COLUMNS[c - 147] for c in range(idx * 5, idx * 5 + 5))
@@ -464,6 +473,9 @@ class Mixer(stream._BankStreamOp):
             if notify:
                 for desc in (writer, fragment[0], kernels[0]):
                     desc.defines = [*desc.defines, direct_flag]
+            if release:
+                for desc in (writer, kernels[0]):
+                    desc.defines = [*desc.defines, ("NEMO_PROJECTION_RELEASE", str(release))]
             participants = peers
             if getattr(ahead, "precomputed", False):
                 assert not indexer and early is not None

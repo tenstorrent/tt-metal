@@ -1,4 +1,4 @@
-Current item: Check zero-cutoff shortcut against native and all-tied sparse attention | Started 2026-12-19T03:44:55Z | Next: Test parallel W2 activation delivery after GDP | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Reduce serial W2 release among GDP projection workers | Started 2026-12-19T03:45:50Z | Next: Simulate both projection barriers and compare with inline writes | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2765,3 +2765,32 @@ pass. Estimate 0.7–1.2 h across four short-path trials,
 actual 0.65 h including 0.15 h on the zero case plus
 0.01 h integration. Time on real, tied and synthetic
 data before any decision. Defaults unchanged.
+
+#### Projection activation delivery, Dec 19 03:45 UTC
+
+Measured W2 interval 5.36 µs per GDP layer in 1797647431
+includes 32 serialized increments before the last worker
+starts reading the 768-byte activation on the boundary core.
+At 43.2 GB/s one port takes ≥0.569 µs to serve these 32
+copies. The ceiling for eliminating other work here is
+153 µs per step before mandatory W2 math. The measured
+~95 cycles per increment and barrier share in the GDP
+prompt study (tt/gdp/notes.md) suggests saving up to 21
+such sends with eight independent groups of four workers
+(1.48 µs at 1.35 GHz). Allowing for the extra hop, aim
+for 0.4–1.0 µs/layer. Try both W2 alone and W1 too, and
+a direct 32-way write of the phase number in place of
+the atomic increment. Each phase has just one sender
+per receiver and W1 globally drains before W2. Estimate
+0.12–0.2 h.
+
+03:47 UTC. Implemented five phase delivery variants with
+atomic increments or a nonposted four-byte semaphore write
+from the stable source word. The local word on the boundary
+core remains private. Receivers use a single producer per
+phase and the first W2 signal requires all 32 W1 arrivals.
+The relay source therefore cannot change during a copy.
+The C++ host simulation exercised both kernels on 200 shuffled
+placements per mode, 64,000 worker-phase deliveries with
+exactly one sender each. ASan, UBSan and 303 + 7 CPU tests
+clean. Preparation 0.04 h plus device comparison pending.

@@ -33,11 +33,41 @@ void kernel_main() {
     cb_push_back(5, 3);
     cb_wait_front(10, 3);
     clock.mark(1);
+#ifdef NEMO_PROJECTION_RELEASE
+    static_assert(workers == 32);
+    auto release = [&](uint32_t phase) {
+        constexpr auto mode = NEMO_PROJECTION_RELEASE;
+        const bool groups = mode == 2 || mode == 4 || (mode == 1 && phase == 2);
+        const bool write = mode == 3 || mode == 4 || (mode == 5 && phase == 2);
+        const auto address = get_semaphore(1);
+        // This core owns its local copy. The source remains immutable
+        // through the last nonposted phase write.
+        if (write) {
+            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address), phase);
+        }
+        for (uint32_t i = 0; i < workers; i += groups ? 4 : 1) {
+            const auto xy = get_arg_val<uint32_t>(3 + i);
+            const auto dst = get_noc_addr(xy >> 16, xy & 65535, address);
+            if (write) {
+                noc_async_write_one_packet(address, dst, 4);
+            } else {
+                noc_semaphore_inc(dst, 1);
+            }
+        }
+        if (write) {
+            noc_async_write_barrier();
+        } else {
+            noc_async_atomic_barrier();
+        }
+    };
+    release(1);
+#else
     for (uint32_t i = 0; i < workers; ++i) {
         const auto xy = get_arg_val<uint32_t>(3 + i);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(1)), 1);
     }
     noc_async_atomic_barrier();
+#endif
 
 #ifdef MIXER
     // All packed head projections have arrived. Release the mixer workers.
@@ -54,11 +84,15 @@ void kernel_main() {
     noc_semaphore_wait(done, MIXER_DONE);
     clock.mark(3);
     noc_semaphore_set(done, 0);
+#ifdef NEMO_PROJECTION_RELEASE
+    release(2);
+#else
     for (uint32_t i = 0; i < workers; ++i) {
         const auto xy = get_arg_val<uint32_t>(3 + i);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(1)), 1);
     }
     noc_async_atomic_barrier();
+#endif
 #endif
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem);
     noc_semaphore_wait_min(ready, 4);
