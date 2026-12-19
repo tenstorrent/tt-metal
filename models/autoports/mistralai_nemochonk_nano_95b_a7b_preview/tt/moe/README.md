@@ -327,6 +327,9 @@ and (expert, row tile) touches). Ring 3, medians over 28 programs x 4 chips, us 
 streamers 28.2, logits 42.1, local top-k 50.6, all candidates 63.4, route relayed 67.6, experts go 70.5, reads done
 316.1, program 406 (moe_b16tr2; 390.6 in moe_b16tr: ~15 us between jobs). Expert compute never waits for weights
 (0.1 us); the reader waits 108 us for ring room (200 at ring 2): the experts phase is compute-bound in every layer.
+Correction (moe_prof16): the 0.1 us was the math thread's record; only the unpacker (TRISC0) waits in cb_wait_front.
+Its weight wait, re-read from the same traces: 9.8 us at ring 3 (24.6 at ring 2, 6.0 at ring 4) of a 227 us compute
+span, so EPB=2 stays compute-bound. At EPB=4 it is 58-72 us of 204-215 (next section).
 
 Compute per touch (one worker, EPB=2: 96 bfp8 tiles, each unpacked once per row tile it serves): 3.35 us (fit
 3.58 x touches - 18), i.e. ~47 cycles per tile: unpack-bound. The FPU alone (LoFi, R=8: ~4 cycles per tile) would be
@@ -373,6 +376,36 @@ not the DRAM. test_moe_ffn's floor counted the experts of the checked run (123),
 last replay's device span was 413.0 us against ~447-470 us for the checked run at the same layout. The test now also
 prints the last replay's experts (BRISC value record), span and floor (like for like); the in-step numbers above take
 experts and span from the same replay and are all above DRAM.
+
+### B=16 experts phase at EPB=4 vs the DRAM floor (moe_prof16 at 02fba54, `NEMO_MOE_PHASE_PROF=1`)
+
+In-step trace, medians over 28 programs x 4 chips; the floor is the most experts any core of the chip reads x 3.26 us:
+
+| trace | reads phase (first go -> last reads done) | floor | ratio | unpacker weight wait | reader ring-room wait |
+|---|---|---|---|---|---|
+| EPB=2 (moe_epb16) | 238.2 us | 195.6 us | 1.285 | 10.4 us | 110.7 us |
+| EPB=4 (moe_epb16) | 227.1 us | 200.5 us | 1.130 | 71.8 us | 23.3 us |
+| EPB=4 + phase records (moe_prof16) | 213.7 us | 187.4 us | 1.138 | 58.3 us | 24.2 us |
+
+At EPB=4 the experts phase is within 13% of DRAM, and both sides wait some of the time: phases alternate between
+weight-bound and compute-bound, with a 3-expert ring. The remaining MoE gap at B=16 is mostly head + tail (~126 us of
+~350, previous section). test_moe_ffn B=16 last replay: 82 experts, span 412.3 us vs floor 284.8 (1.448).
+
+Per-thread phase records (us per expert core, median; the compute span is 204.1, 77.5 touches):
+
+| thread | weight wait | W1 + act + pack a | W2 (y += a W2) | tile_regs_acquire | tile_regs_wait |
+|---|---|---|---|---|---|
+| unpack (TRISC0) | 58.3 | 76.4 | 27.4 | - | - |
+| math (TRISC1) | - | 136.3 | 16.0 | 1.0 | - |
+| pack (TRISC2) | - | 41.2 | 127.1 | - | 2.0 |
+
+Math's W1 time includes the unpacker's weight wait, because math stalls on its source operands. Neither DEST
+handoff waits (1-2 us). The decode path runs LoFi (hifi=False), so in W2 tile_regs_wait is instrumented and the
+packer's 127 us there is busy time: 24 L1-accumulating packs of [8,32] fp32 y tiles per touch, about 1.64 us per
+touch (~92 cycles per pack_tile). The packer is the busiest thread (168 of 204 us), and its delay reaches the others
+through cb_a. a(k+1) is packed only after y(k), so the unpacker waits at the end of its W1 (inside its 76 us), and
+math waits on the unpacker. The bound for a faster y pack (for example one block pack per DEST half instead of 12
+pack_tile calls) is the reads phase over its floor: <= 26 us/program (213.7 vs 187.4), <= ~0.7 ms/step at B=16.
 
 ### B=16 head and tail by part (moe_epb16 in-step trace, EPB=4, ring 3; medians, us)
 
