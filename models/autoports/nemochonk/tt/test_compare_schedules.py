@@ -14,6 +14,32 @@ from . import compare_schedules as schedules
 
 
 class Compare(unittest.TestCase):
+    def test_em_signals(self):
+        pattern = "M-" * 4 + "*EM" * 28
+        layers = [
+            SimpleNamespace(
+                shadow_v=i >= 8,
+                rebalance=i < 8,
+                head_waves=False,
+                stage=SimpleNamespace(early_gate=True, split_values=False, single_notify=0, single_release=0),
+            )
+            for i in range(len(pattern))
+        ]
+        model = SimpleNamespace(pattern=pattern, layers=layers)
+        for probe, field, count in (("em_notify", "single_notify", 2), ("em_release", "single_release", 5)):
+            with self.assertRaises(ValueError):
+                schedules.plan(probe, 16, [32768])
+            cases = schedules.plan(probe, 1, [32768])
+            self.assertEqual(len(cases), count + 2)
+            for i, (_, settings) in enumerate(cases[1:-1], 1):
+                with schedules.apply(model, settings):
+                    self.assertEqual([getattr(lay.stage, field) for lay in layers], [0] * 8 + [0, 0, i] * 28)
+                self.assertFalse(any(getattr(lay.stage, field) for lay in layers))
+            layers[-1].rebalance = True
+            with self.assertRaises(ValueError), schedules.apply(model, cases[1][1]):
+                pass
+            layers[-1].rebalance = False
+
     def test_spares(self):
         stage = SimpleNamespace(
             single_depth=12, value_depth=10, early_gate=True, single_row=True, single_notify=0, single_release=0
@@ -126,6 +152,7 @@ class Compare(unittest.TestCase):
             ("gdp_release", 1, 32768),
             ("direct_ahead", 1, 32768),
             ("paired_direct", 1, 32768),
+            ("paired_late_unmarked", 1, 32768),
             ("sparse_unmarked", 1, 32768),
             ("dsa_unmarked", 16, 32768),
         ]:

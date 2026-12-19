@@ -14,6 +14,8 @@ GDP_SPARE = ("gdp_spare", "gdp_spare_unmarked")
 
 MODES = (
     *GDP_SPARE,
+    "em_notify",
+    "em_release",
     "dsa_output",
     "dsa_output_direct",
     "dsa_output_unmarked",
@@ -41,6 +43,7 @@ MODES = (
     "gdp_release",
     "direct_ahead",
     "paired_direct",
+    "paired_late_unmarked",
     "sparse_unmarked",
     "late",
     "networks",
@@ -67,6 +70,12 @@ MODES = (
 
 
 def plan(mode, batch, contexts):
+    if mode in ("em_notify", "em_release"):
+        base = "gdp_release" if mode == "em_release" else "direct_notify"
+        return [
+            (name, {key.replace("M.", "EM."): value for key, value in fields.items()})
+            for name, fields in plan(base, batch, contexts)
+        ]
     if mode == "instrumentation":
         return [("unmarked", {}), ("profiled", {})]
     if mode == "dsa_unmarked":
@@ -263,6 +272,21 @@ def plan(mode, batch, contexts):
             ("control", {}),
             *((f"early{t}", {"E.sparse_ahead": (t * 1000, 80, 2)}) for t in (48, 44, 40, 36, 32, 28, 24, 20, 16, 52)),
             ("repeat", {}),
+        ]
+    if mode == "paired_late_unmarked":
+        if batch != 1 or not 4096 <= max(contexts) <= 73728:
+            raise ValueError("Late expert reads require the standard B1 program")
+        base = {"E.sparse_ahead": (48000, 80, 2), "E.sparse_direct": None, "*.projection_ahead": None}
+        paired = {**base, "*.projection_ahead": (52000, "tail")}
+        late = {**paired, "E.sparse_direct": (0, 5)}
+        return [
+            ("control", base),
+            ("tail", paired),
+            ("late", late),
+            ("split", {**base, "E.sparse_direct": (48, 5)}),
+            ("late_repeat", late),
+            ("tail_repeat", paired),
+            ("repeat", base),
         ]
     if mode in ("direct_ahead", "paired_direct"):
         if batch != 1 or max(contexts) > 1048576:
@@ -523,6 +547,27 @@ def apply(model, changes):
     try:
         for key, value in changes.items():
             symbol, field = key.split(".")
+            if symbol == "EM":
+                if field not in ("single_release", "single_notify"):
+                    raise ValueError(key)
+                # The four non-EM projections have BF16 replica columns.
+                # Their output owner mapping differs, so leave them unchanged.
+                edges = [layer for i, layer in enumerate(model.layers) if i and model.pattern[i - 1 : i + 1] == "EM"]
+                if (
+                    len(edges) != 28
+                    or model.pattern.count("M") != 32
+                    or not all(
+                        layer.shadow_v
+                        and layer.stage.early_gate
+                        and not (layer.rebalance or layer.head_waves or layer.stage.split_values)
+                        for layer in edges
+                    )
+                ):
+                    raise ValueError("EM signals require all 28 standard protected layouts")
+                for layer in edges:
+                    old.append((layer.stage, field, getattr(layer.stage, field)))
+                    setattr(layer.stage, field, value)
+                continue
             if symbol == "B":
                 old.append((model.boundary, field, getattr(model.boundary, field)))
                 setattr(model.boundary, field, value)
@@ -640,6 +685,7 @@ def run(model, args, replay):
                 "tail_delays",
                 "tail_early",
                 "sparse_unmarked",
+                "paired_late_unmarked",
                 "dsa_output_unmarked",
                 "dsa_unmarked",
                 "shared_unmarked",
