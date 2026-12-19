@@ -872,8 +872,8 @@ ProgramDescriptor routed_combine_descriptor(
     const tt::DataFormat out_format = datatype_to_dataformat_converter(op.output_dtype);
     const uint32_t out_tile_bytes = tt::tile_size(out_format);
 
-    constexpr uint32_t MAX_BLOCK_TILES = 8;                          // output tiles per acquire (fp32 dest, full sync)
-    constexpr uint32_t ZERO_BYTES = MAX_BLOCK_TILES * TILE_DIM * 2;  // >= one row's column block
+    constexpr uint32_t MAX_BLOCK_TILES = 8;  // output tiles per acquire (fp32 dest, full sync)
+    constexpr uint32_t ZERO_BYTES = TILE_DIM * MAX_BLOCK_TILES * TILE_DIM * 2;  // >= 32 rows of a column block
     uint32_t bytes = 0;
     const auto region = [&](uint32_t size) {
         const uint32_t at = bytes;
@@ -886,9 +886,12 @@ ProgramDescriptor routed_combine_descriptor(
     const uint32_t routing_tiles = routing_t % TILE_DIM == 0 ? 1
                                    : routing_t > TILE_DIM    ? 3
                                                           : std::min(TILE_DIM, tt::div_up(TILE_DIM - 1, routing_t) + 1);
-    const uint32_t o_index = region(TILE_DIM * ROW_STRIDE);
-    const uint32_t o_weight = region(routing_tiles * routing_column_tiles * BF16_TILE);
-    const uint32_t o_pairs = region(3 * TILE_DIM * top_k * 4);
+    // two routing buffers (the reader reads a tile's routing two tiles ahead), each: 32 index rows, routing tiles
+    const uint32_t route_bytes = TILE_DIM * ROW_STRIDE + routing_tiles * routing_column_tiles * BF16_TILE;
+    const uint32_t o_index = region(2 * route_bytes);
+    const uint32_t o_weight = o_index + TILE_DIM * ROW_STRIDE;
+    // per pair of a tile: its row, its W entry per W half (uint32 each) and its token / choice (uint16)
+    const uint32_t o_pairs = region(TILE_DIM * top_k * (3 * 4 + 2));
     const uint32_t o_zero = region(ZERO_BYTES);
     const uint32_t scratch_bytes = bytes;
 
@@ -963,9 +966,11 @@ ProgramDescriptor routed_combine_descriptor(
         {"row_stride", ROW_STRIDE},
         {"o_index", o_index},
         {"o_weight", o_weight},
+        {"route_bytes", route_bytes},
         {"o_pairs", o_pairs},
         {"o_zero", o_zero},
         {"zero_bytes", ZERO_BYTES},
+        {"row_slots", 2 * row_chunks},
     };
 
     auto reader = kernel("reader_moe_routed_combine.cpp", grid, named, ReaderConfigDescriptor{});

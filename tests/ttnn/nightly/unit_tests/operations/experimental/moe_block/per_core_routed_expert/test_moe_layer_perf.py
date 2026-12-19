@@ -255,3 +255,62 @@ def test_moe_layer_perf(mesh_device, device_params, rows, weight_dtype):
     layer = Layer(mesh_device, rows, weight_dtype)
     ms = traced_ms(mesh_device, lambda: layer.fused(layer.x))
     logger.info(f"MOE LAYER rows {rows} {weight_dtype}: {ms:.3f} ms per layer")
+
+
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
+@pytest.mark.parametrize("rows", [14528], ids=["rows14528"])
+@pytest.mark.parametrize("mesh_device, device_params", GALAXY, indirect=["mesh_device", "device_params"])
+@pytest.mark.timeout(900)
+def test_moe_back_perf(mesh_device, device_params, rows):
+    """The layer's back alone (traced): the combine, and the combine fused with the reduce-scatter, on one call's
+    expert outputs; with a checksum of each output to compare code versions."""
+    import hashlib
+
+    layer = Layer(mesh_device, rows)
+    x = layer.x
+    x3 = ttnn.reshape(x, [HEADS_PER_DEVICE, layer.rows, D])
+    x_a, x_b = ops.moe_pack_rows_split(x, SPLIT)
+    routing, x_a_all = ops.moe_router_all_gather(
+        x3, layer.gate, layer.bias, TOP_K, x_a, route_scale=ROUTE_SCALE, **layer.ag_args(x_a), num_workers_per_link=2
+    )
+    routing_all = layer.gather(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, layer.rows, 3 * TOP_K]))
+    *index, x_b_all = ops.moe_routing_index_all_gather(
+        routing_all,
+        layer.table,
+        layer.num_experts,
+        x_b,
+        ring_size=layer.ring,
+        experts_per_device=EXPERTS // layer.ring,
+        **layer.ag_args(x_b),
+    )
+    cri = index[3]
+    y = layer.experts(x_a_all, index, x_tail=x_b_all)
+
+    def combine():
+        return ops.moe_routed_combine(y, cri, routing_all, dtype=ttnn.bfloat16)
+
+    def back():
+        return ops.moe_routed_combine_reduce_scatter(
+            y,
+            cri,
+            routing_all,
+            RING_AXIS,
+            layer.fused_sems,
+            layer.fused_barrier,
+            num_links=layer.ccl.num_links,
+            topology=layer.ccl.reduce_scatter_topology,
+            num_batches=HEADS_PER_DEVICE,
+            dtype=ttnn.bfloat16,
+        )
+
+    def digest(t):
+        host = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+        return hashlib.sha1(host.view(torch.int16).numpy().tobytes()).hexdigest()[:16]
+
+    sums = {"combine": digest(combine()), "back": digest(back())}
+    ms_c = traced_ms(mesh_device, combine)
+    ms_b = traced_ms(mesh_device, back)
+    logger.info(
+        f"MOE STAGE rows {rows}: combine {ms_c:.3f} ms, combine+RS {ms_b:.3f} ms; "
+        f"checksums combine {sums['combine']} back {sums['back']}"
+    )
