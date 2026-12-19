@@ -173,7 +173,8 @@ ones this package applies (the ops' arguments):
   RM_GATHER=0         C++ (NAT19, DESIGN.md 2.82): a 2D row-major output without the row assembly (each core writes its
                       own row segments): A / B only
   RM_GPLANT=1         C++ (NAT19): the row assembly's planted race: owners write their rows without waiting for the
-                      contributions (the race test must catch it; never for use)
+                      contributions (the race test must catch it; never for use); RM_GPLANT=2: senders refill a slot
+                      without waiting for its owners' frees (the free side's plant)
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)

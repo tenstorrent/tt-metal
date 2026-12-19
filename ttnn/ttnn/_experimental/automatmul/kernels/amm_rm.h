@@ -129,7 +129,8 @@ constexpr uint32_t RMAX = 16;  // runs of consecutive output columns per block r
 // rows to DRAM whole (one request per row: the door's per-packet cost once per row, not once per core and row), flushes
 // and frees the slot at every core of the row (semaphore AMM_RMG_SEM_FREE). A slot is reused two tile rows later, after
 // every owner freed it. AMM_RMG_CX / _CY: the NoC0 coordinates of block (column j, row i)'s core at [i N + j]
-// (transposed grids included). AMM_RMG_PLANT (race-test hook): the owner writes without waiting for the contributions.
+// (transposed grids included). Race-test plants: AMM_RMG_PLANT, the owner writes without waiting for the contributions;
+// AMM_RMG_PLANT_FREE, a sender refills a slot without waiting for its owners' frees (the slot of tile row r - 2).
 template <typename OPage, typename Fence, typename Vc>
 FORCE_INLINE void block_gather(uint32_t rm_cb, uint32_t tile0, uint32_t rows_t, uint32_t W, uint32_t NF, bool valid,
                                OPage opage, Fence* fence, uint32_t addr, Vc vc_of) {
@@ -152,9 +153,11 @@ FORCE_INLINE void block_gather(uint32_t rm_cb, uint32_t tile0, uint32_t rows_t, 
         const uint32_t row0 = (m0 + r) * 32;
         const uint32_t nv = row0 >= AMM_RM_M ? 0 : (AMM_RM_M - row0 < 32 ? AMM_RM_M - row0 : 32);
         const uint32_t slot = buf + (r & 1) * SLOT;
+#ifndef AMM_RMG_PLANT_FREE
         if (r >= 2) {
             noc_semaphore_wait_min(free_p, (r - 1) * GN);  // every owner wrote and freed tile row r - 2's slot
         }
+#endif
         {
 #if defined(PROFILE_KERNEL)
             DeviceZoneScopedN("O_RMG_S");

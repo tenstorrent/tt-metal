@@ -1025,6 +1025,9 @@ Mm2dProgram build_mm2d_program(
         if (debug::get_or("RM_GPLANT", "") == "1") {
             perm_def.emplace_back("AMM_RMG_PLANT", "1");
         }
+        if (debug::get_or("RM_GPLANT", "") == "2") {  // the free side's plant
+            perm_def.emplace_back("AMM_RMG_PLANT_FREE", "1");
+        }
     }
     in1_s_def.insert(in1_s_def.end(), perm_def.begin(), perm_def.end());
     if (nslot1 > 2 && !il) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
