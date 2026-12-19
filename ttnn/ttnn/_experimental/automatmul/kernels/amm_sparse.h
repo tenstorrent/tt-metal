@@ -190,4 +190,46 @@ inline List build_list(const Acc& acc, uint32_t scratch, uint32_t g) {
     return l;
 }
 
+
+#ifdef AMM_SP_CRED
+// SPM11 (DESIGN.md 2.98): the multicast receivers' credit handshake (AMM_SP_CRED, a non-resident activation only). The
+// receiver grants the sender one credit per free in0 slot, ahead of the flags (one semaphore increment for all the
+// slots that are free), and the sender multicasts block k once it has ndests (k + 1) credits; its flag carries k + 1, so
+// a receiver waits for the flag >= k + 1. tt-metal's handshake (set INVALID, one increment, wait VALID per block) kept
+// one block in flight a receiver: every block paid the increment's trip, the sender's wait, the multicast and the
+// flag's trip in series (Galaxy 297309: the head's multicast plans' receivers waited 32-55 k of 43-97 k cycles).
+// Counters only grow (no reset races); the semaphores start at 0 each launch (the program's config).
+template <uint32_t cb_in0, uint32_t block_tiles>
+inline void in0_recv_cred(uint32_t ntot, volatile tt_l1_ptr uint32_t* sem_r, uint64_t snd_sem) {
+    uint32_t granted = 0;  // credits sent (blocks)
+    auto grant = [&](uint32_t blk) {
+        uint32_t add = 0;
+        while (granted + add < ntot && cb_pages_reservable_at_back(cb_in0, (granted + add - blk + 1) * block_tiles)) {
+            ++add;
+        }
+        if (add) {
+            noc_semaphore_inc(snd_sem, add);
+            granted += add;
+        }
+    };
+    for (uint32_t blk = 0; blk < ntot; ++blk) {
+        if (granted == blk) {
+            cb_reserve_back(cb_in0, block_tiles);  // this block's slot at least
+        }
+        grant(blk);
+        {
+            DeviceZoneScopedN("I0R_WAIT");
+            while (true) {  // the flag of block blk, granting the slots the compute frees meanwhile
+                invalidate_l1_cache();
+                if (*sem_r >= blk + 1) {
+                    break;
+                }
+                grant(blk);
+            }
+        }
+        cb_push_back(cb_in0, block_tiles);
+    }
+    noc_async_atomic_barrier();
+}
+#endif
 }  // namespace amm_sp

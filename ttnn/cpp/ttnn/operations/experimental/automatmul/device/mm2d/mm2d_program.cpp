@@ -427,6 +427,14 @@ static Mm2dProgram build_sparse_program(
     // row) the split program stays (297590: the role 0.99-1.01 there). Debug hook SP_SPLIT_IN0=1: always split (A / B)
     const bool role = mc && debug::get_or("SP_SPLIT_IN0", "0") != "1" &&
                       (hw::rects_crs(snd_cores).ranges().size() > 1 || hw::rects_crs(rcv_cores).ranges().size() > 1);
+    // SPM11 (DESIGN 2.98): the multicast receivers grant the sender a credit per free in0 slot ahead of the flags
+    // (AMM_SP_CRED, amm_sparse.h in0_recv_cred; the flag carries the block count), so the sender multicasts up to the
+    // slots ahead instead of one handshake round trip per block. A non-resident activation only (the resident one
+    // replays blocks without a handshake: the old protocol). Debug hook SP_CRED=0: tt-metal's handshake (A / B).
+    const bool cred = mc && !sp.res && debug::get_or("SP_CRED", "1") != "0";
+    // SPM11: the in0 sender's prefetch waits for its own slot (IN0_PFWAIT, the 2D program's default since INT4, DESIGN
+    // 2.37) instead of one instant's check. Debug hook SP_PFWAIT=0: the one-instant check (A / B).
+    const bool pfwait = dbuf0 > 2 && debug::get_or("SP_PFWAIT", "1") != "0";
     for (uint32_t i = 0; i < s * G; ++i) {
         const uint32_t x = i % s, g = i / s;
         const Core cc = cores[i];
@@ -490,6 +498,12 @@ static Mm2dProgram build_sparse_program(
         }
         if (!mc) {
             k.defines.emplace(k.defines.begin(), "SKIP_MCAST", "1");
+        }
+        if (cred) {
+            k.defines.emplace_back("AMM_SP_CRED", "1");
+        }
+        if (pfwait) {
+            k.defines.emplace_back("IN0_PFWAIT", "1");
         }
         if (sp.res) {
             k.defines.emplace_back("AMM_SP_RES", "1");
@@ -618,6 +632,9 @@ static Mm2dProgram build_sparse_program(
         k.defines = {{"AMM_SP_RD_MAX", sp_rd}};
         if (sp.res) {
             k.defines.emplace_back("AMM_SP_RES", "1");
+        }
+        if (cred) {
+            k.defines.emplace_back("AMM_SP_CRED", "1");
         }
         if (LOCK_RD_SPLIT) {
             k.defines.emplace_back("AMM_RD1", "1");

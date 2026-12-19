@@ -47,6 +47,13 @@ void kernel_main() {
     const uint32_t sem_r_addr = get_semaphore(sem_r_id);
     volatile tt_l1_ptr uint32_t* sem_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_r_addr);
     const uint64_t snd_sem = get_noc_addr(snd_x, snd_y, get_semaphore(sem_s_id));
+#ifdef AMM_SP_CRED
+#ifdef AMM_SP_RES
+#error "AMM_SP_CRED: a non-resident activation only"
+#endif
+    amm_sp::in0_recv_cred<cb_in0, block_tiles>(ntot, sem_r, snd_sem);  // SPM11: credits ahead of the flags
+    return;
+#endif
 #ifdef AMM_SP_RES
     // the sender's replay rule (mm2d_in0_sender AMM_SP_RES): item j replays when its in0 batch is item j - 1's
     uint32_t j = 0, kb = 0;
