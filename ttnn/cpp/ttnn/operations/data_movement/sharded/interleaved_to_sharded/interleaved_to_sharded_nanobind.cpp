@@ -34,7 +34,7 @@ void bind_interleaved_to_sharded(nb::module_& mod) {
         Args:
             input_tensor (ttnn.Tensor): the interleaved input tensor, on device. A TILE input must have 32x32 tiles.
             sharded_memory_config (ttnn.MemoryConfig): sharded memory configuration of the output, see Memory Support. For a TILE input, the shard height and width must be multiples of 32. For a ROW_MAJOR input, the shard width in bytes must be a multiple of 16.
-            output_dtype (ttnn.DataType, optional): Data type of the output. Defaults to `None`, which keeps the input dtype. In TILE layout, a ``BFLOAT16``, ``FLOAT32`` or ``BFLOAT8_B`` input can give a ``BFLOAT16``, ``FLOAT32`` or ``BFLOAT8_B`` output. Input values must not be NaN or -0.0 when the dtype changes.
+            output_dtype (ttnn.DataType, optional): Data type of the output. Defaults to `None`, which keeps the input dtype. In TILE layout, a ``BFLOAT16``, ``FLOAT32`` or ``BFLOAT8_B`` input can give a ``BFLOAT16``, ``FLOAT32`` or ``BFLOAT8_B`` output. Converting ``FLOAT32`` to ``BFLOAT16`` rounds to nearest (ties away from zero); as a side effect NaN becomes inf and -0.0 becomes +0.0.
 
         Keyword Args:
             keep_l1_aligned (bool, optional): Defaults to `False`. The output's shards are L1-aligned for either value.

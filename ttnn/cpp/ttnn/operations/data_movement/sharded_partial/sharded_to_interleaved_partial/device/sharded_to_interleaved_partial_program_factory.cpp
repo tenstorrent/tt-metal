@@ -9,6 +9,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/data_movement/sharded/sharded_common.hpp"
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include <tt-metalium/utils/math.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
@@ -201,11 +202,17 @@ ttnn::device_operation::ProgramArtifacts ShardedToInterleavedPartialProgramFacto
 
     // Optional compute kernel for data-format conversion.
     if (convert_df) {
+        // All-default config reproduces the legacy ComputeConfigDescriptor{}. fp32 -> bf16 (the predicate
+        // excludes Quasar) switches to a 32-bit DEST so the packer rounds to nearest instead of truncating.
+        ComputeHardwareConfig compute_hw = ComputeHardwareConfig{};
+        if (ttnn::operations::data_movement::datacopy_rounds_fp32_to_bf16(
+                input.device()->arch(), input_data_format, output_data_format)) {
+            compute_hw.enable_32_bit_dest = true;
+            compute_hw.unpack_modes = ComputeHardwareConfig::ComputeUnpackModes{{IN_DFB, UnpackMode::UnpackToSrc}};
+        }
         kernels.push_back(KernelSpec{
             .unique_id = COMPUTE,
             .source = "ttnn/cpp/ttnn/kernel/compute/eltwise_copy_metal2.cpp",
-            // The legacy compute kernel set no opt_level, which resolves to O3 for a compute kernel;
-            // Metal 2.0 defaults to O2, so O3 is stated here.
             .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
             .dfb_bindings =
                 {
@@ -221,9 +228,7 @@ ttnn::device_operation::ProgramArtifacts ShardedToInterleavedPartialProgramFacto
                     },
                 },
             .compile_time_args = {{"per_core_tile_cnt", num_units_per_shard}},
-            // The legacy ComputeConfigDescriptor{} set no field, and the ComputeHardwareConfig defaults
-            // match the legacy ones field for field, so a default config reproduces it.
-            .hw_config = ComputeHardwareConfig{},
+            .hw_config = std::move(compute_hw),
         });
         work_unit_kernels.push_back(COMPUTE);
     }

@@ -19,6 +19,7 @@
 #include <tt-metalium/workload/specification/tensor_parameter.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 namespace ttnn::prim {
 
@@ -212,6 +213,13 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::SameMemoryConfig::
     m2::Group<m2::KernelSpecName> work_unit_kernels{READER, WRITER};
     if (convert_dtype) {
         // ComputeHardwareConfig's defaults match the legacy ComputeConfigDescriptor{}; legacy compute builds at O3.
+        // fp32 -> bf16 (the predicate excludes Quasar) switches to a 32-bit DEST so the packer rounds to nearest.
+        m2::ComputeHardwareConfig compute_hw{};
+        if (ttnn::operations::data_movement::datacopy_rounds_fp32_to_bf16(
+                input.device()->arch(), input_cb_data_format, output_cb_data_format)) {
+            compute_hw.enable_32_bit_dest = true;
+            compute_hw.unpack_modes = m2::ComputeHardwareConfig::ComputeUnpackModes{{IN, m2::UnpackMode::UnpackToSrc}};
+        }
         kernels.push_back(m2::KernelSpec{
             .unique_id = COMPUTE,
             .source = KERNEL_COMPUTE_ELTWISE_COPY,
@@ -224,7 +232,7 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::SameMemoryConfig::
                         .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::PRODUCER},
                 },
             .runtime_arg_schema = {.runtime_arg_names = {"per_core_tile_cnt"}},
-            .hw_config = m2::ComputeHardwareConfig{},
+            .hw_config = std::move(compute_hw),
         });
         work_unit_kernels.push_back(COMPUTE);
     }

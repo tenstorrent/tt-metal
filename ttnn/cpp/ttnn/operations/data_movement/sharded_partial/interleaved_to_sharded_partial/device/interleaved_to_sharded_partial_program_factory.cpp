@@ -13,6 +13,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/data_movement/sharded/sharded_common.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -288,11 +289,17 @@ ttnn::device_operation::ProgramArtifacts InterleavedToShardedPartialProgramFacto
     // Optional compute kernel for data-format conversion. Its tile count is a runtime arg because it
     // differs on the end core.
     if (convert_df) {
+        // All-default config reproduces the legacy ComputeConfigDescriptor{}. fp32 -> bf16 (the predicate
+        // excludes Quasar) switches to a 32-bit DEST so the packer rounds to nearest instead of truncating.
+        ComputeHardwareConfig compute_hw = ComputeHardwareConfig{};
+        if (ttnn::operations::data_movement::datacopy_rounds_fp32_to_bf16(
+                input.device()->arch(), input_data_format, output_data_format)) {
+            compute_hw.enable_32_bit_dest = true;
+            compute_hw.unpack_modes = ComputeHardwareConfig::ComputeUnpackModes{{IN_DFB, UnpackMode::UnpackToSrc}};
+        }
         kernels.push_back(KernelSpec{
             .unique_id = COMPUTE,
             .source = "ttnn/cpp/ttnn/operations/data_movement/sharded/device/kernels/compute/eltwise_copy_metal2.cpp",
-            // The legacy ComputeConfigDescriptor set no opt_level, which resolves to O3 for a compute
-            // kernel; Metal 2.0 defaults to O2, so O3 is stated here.
             .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
             .dfb_bindings =
                 {DFBBinding{
@@ -306,9 +313,7 @@ ttnn::device_operation::ProgramArtifacts InterleavedToShardedPartialProgramFacto
                      .endpoint_type = DFBEndpointType::PRODUCER,
                  }},
             .runtime_arg_schema = {.runtime_arg_names = {"per_core_tile_cnt"}},
-            // The legacy ComputeConfigDescriptor{} left every field at its default, and the Metal 2.0
-            // ComputeHardwareConfig defaults match those field for field.
-            .hw_config = ComputeHardwareConfig{},
+            .hw_config = std::move(compute_hw),
         });
         work_unit_kernels.push_back(COMPUTE);
     }
