@@ -27,8 +27,8 @@ class PrefillRoute:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def _prog(self, Tp, R):
-        key = (Tp, R)
+    def _prog(self, Tp, R, src=0):
+        key = (Tp, R, src)
         if key in self._progs:
             return self._progs[key]
         E, K, NC = self.E, self.K, self.NC
@@ -38,7 +38,7 @@ class PrefillRoute:
         core = ttnn.CoreCoord(0, 0)
         crs = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
         spec = [
-            ("ids", Tp * K * 4),
+            ("ids", Tp * K * 4 if src == 0 else Tp * 32),
             ("gi", R * 4),
             ("inv", Tp * K * 4),
             ("it", NC * IW * 4),
@@ -59,6 +59,7 @@ class PrefillRoute:
             ("iw", IW),
             ("maxi", self.MAXI),
             ("mt", self.MT),
+            ("src", src),
         ]
         ukd = UnifiedKernelDescriptor(
             kernel_source=KSRC,
@@ -75,8 +76,15 @@ class PrefillRoute:
         return self._progs[key]
 
     def run(self, ids, Tp, R):
-        """ids [1, Tp*K] uint32 ROW_MAJOR -> (gi [R/32, 32], inv [1, K*Tp], items [NC, IW]) uint32 ROW_MAJOR."""
-        kernels, cbs, ki = self._prog(Tp, R)
+        """ids [1, Tp*K] uint32 ROW_MAJOR, or the top-k indices [1, 1, Tp, K] uint16 TILE (read in the kernel)
+        -> (gi [R/32, 32], inv [1, K*Tp], items [NC, IW]) uint32 ROW_MAJOR."""
+        src = int(ids.layout == ttnn.TILE_LAYOUT)
+        if src:
+            assert ids.dtype == ttnn.uint16 and list(ids.shape)[-2:] == [Tp, self.K] and self.K <= 16, (
+                ids.dtype,
+                ids.shape,
+            )
+        kernels, cbs, ki = self._prog(Tp, R, src)
         gi = self._empty([R // 32, 32])
         inv = self._empty([1, self.K * Tp])
         items = self._empty([self.NC, IW])

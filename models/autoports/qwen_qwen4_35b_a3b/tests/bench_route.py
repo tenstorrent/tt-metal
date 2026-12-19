@@ -58,6 +58,17 @@ def main():
             t_prep = timeit(md, prep)
             t_run = timeit(md, lambda: pr.run(ids, Tp, R))
             print(f"[route] Tp={Tp} R={R}: ids prep {t_prep:.3f} ms, route program {t_run:.3f} ms", flush=True)
+            i16 = ttnn.from_torch(
+                idx.to(torch.int32), dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=md, mesh_mapper=rep
+            )
+            out_a = [ttnn.to_torch(ttnn.get_device_tensors(x)[0]) for x in pr.run(ids, Tp, R)]
+            out_b = [ttnn.to_torch(ttnn.get_device_tensors(x)[0]) for x in pr.run(i16, Tp, R)]
+            same = all(torch.equal(x, y) for x, y in zip(out_a, out_b))
+            t_tile = timeit(md, lambda: pr.run(i16, Tp, R))
+            print(
+                f"[route] Tp={Tp}: route program from the uint16 tiles {t_tile:.3f} ms, outputs identical {same}",
+                flush=True,
+            )
     finally:
         ttnn.close_mesh_device(md)
 
