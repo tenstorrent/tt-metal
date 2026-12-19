@@ -1,4 +1,4 @@
-Current item: distribute wide WO over 108 workers | started 2026-12-19 03:35:29 UTC | next: validate twelve traces then compare the signed expert and router paths | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
+Current item: fit twelve prompt shapes and all sampled decoder traces | started 2026-12-19 03:36:44 UTC | next: check arithmetic drift on the paired 32K and recorded SWE sets | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,35 +25,35 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 432 completed jobs through 2026-12-19 03:14:57 UTC. Total 10.7688 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 438 completed jobs through 2026-12-19 03:36:07 UTC. Total 11.0924 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 03:16:01 UTC
+## Run cost at 2026-12-19 03:36:44 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,052.3726 API-equivalent · 1,977,440,908 tokens
+$1,085.4501 API-equivalent · 2,039,612,188 tokens
 
-11.8917 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+12.2371 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1967444944 | 1952036966 | 0 | 3675791 | 1971120735 | 1051.1103 | 58.0251 |
+| gpt-6.3-astra | 2029497230 | 2013629140 | 0 | 3794785 | 2033292015 | 1084.1878 | 59.7119 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1973728810 | 1958178259 | 0 | 3712098 | 1977440908 | 1052.3726 | 11.8917 |
+| Total (elapsed) | 2035781096 | 2019770433 | 0 | 3831092 | 2039612188 | 1085.4501 | 12.2371 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 798757698 | 792484872 | 0 | 1400650 | 800158348 | 423.2026 | 11.8917 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 426686774 | 423184536 | 0 | 816945 | 427503719 | 229.9695 | 11.8843 |
+| main | 818783752 | 812339406 | 0 | 1434331 | 820218083 | 433.8638 | 12.2371 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 437448375 | 433905058 | 0 | 833921 | 438282296 | 235.2654 | 12.2029 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 429802239 | 426609935 | 0 | 828753 | 430630992 | 229.3325 | 11.6924 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 447989471 | 444631673 | 0 | 872495 | 448861966 | 239.6149 | 12.0424 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 198354368 | 196760414 | 0 | 437987 | 198792355 | 108.9753 | 7.7195 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 11.8683 |
-| Total (elapsed) | 1973728810 | 1958178259 | 0 | 3712098 | 1977440908 | 1052.3726 | 11.8917 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 211431767 | 209755794 | 0 | 462582 | 211894349 | 115.8134 | 8.0579 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 12.2028 |
+| Total (elapsed) | 2035781096 | 2019770433 | 0 | 3831092 | 2039612188 | 1085.4501 | 12.2371 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -363,9 +363,15 @@ $1,052.3726 API-equivalent · 1,977,440,908 tokens
 | compare cache writes across folded input and controller variants | 8980706 | 8903212 | 0 | 14279 | 8994985 | 4.7524 | 0.0372 |
 | enforce one producer for folded two- and four-row input | 12197799 | 12106245 | 0 | 20809 | 12218608 | 6.4073 | 0.0528 |
 | reuse captured candidate traces for teacher forcing | 3974467 | 3913980 | 0 | 9547 | 3984014 | 2.4314 | 0.0217 |
-| audit all 48 prefill and decode visits on both short inputs | 12824580 | 12728863 | 0 | 25843 | 12850423 | 6.8910 | 0.0641 |
+| audit all 48 prefill and decode visits on both short inputs | 12824580 | 12728863 | 0 | 25843 | 12850423 | 6.8910 | 0.0643 |
 | check the full 1M pool with shared expert down weights and live residual slots | 6088846 | 6033259 | 0 | 9102 | 6097948 | 3.2221 | 0.0280 |
-| Total (elapsed) | 1973728810 | 1958178259 | 0 | 3712098 | 1977440908 | 1052.3726 | 11.8917 |
+| integrate measured wide attention schedules for paired visits | 7172149 | 7129734 | 0 | 14720 | 7186869 | 3.7800 | 0.0294 |
+| isolate the visit-10 routing error with folded experts | 22220159 | 22090976 | 0 | 38843 | 22259002 | 11.4236 | 0.1122 |
+| preserve the original expert reductions in the first two banks | 12970302 | 12841963 | 0 | 24438 | 12994740 | 7.1410 | 0.0804 |
+| audit served teacher buckets and resumed logits | 12478176 | 12401319 | 0 | 25434 | 12503610 | 6.5927 | 0.0623 |
+| reduce wide output projection time with resident mask products | 4734738 | 4672164 | 0 | 10750 | 4745488 | 2.7995 | 0.0400 |
+| distribute wide WO over 108 workers | 2476762 | 2456018 | 0 | 4809 | 2481571 | 1.3407 | 0.0209 |
+| Total (elapsed) | 2035781096 | 2019770433 | 0 | 3831092 | 2039612188 | 1085.4501 | 12.2371 |
 
 <!-- /measured-costs -->
 
@@ -3939,3 +3945,5 @@ Uninstrumented 2.301521 s, 1.921% useful FPU utilization. The second replay took
 **Wide projection.** The 72-column resident version, full local masks and two input terms, has a 2048-row compute minimum of 64 × 24 × 8 × 2 × 64 / 1350 = 1165.1 µs per rank. The 108-worker minimum is 776.7 µs. The gap to the 1807 µs average over 36 masked and 12 plain visits exceeds 0.5 s at 32K even without balancing the workers. Group four masks in a single call, remove the second SFPU pass and the store and reload of eight partials per wave, and overlap the following wave of inputs. Estimate .035 h analysis and .04 device h for the existing isolated probe. Forecast 20–30% at 2048 on masked visits, .22–.39 s at 32K.
 
 **Balanced projection.** 72 workers do 11 four-tile waves each at 2048. The other 36 do five waves twice, each with a second output column. Their extra weight read costs 3.46 µs at the DRAM floor. Every group of twelve sends two input tile pairs per row. 108 workers × 11 × 384 KiB of activation traffic require at least 4.125 MiB per active receiver. At 30 GB/s per worker that is 144 µs. This should fit under 801 µs of matmul, with the second mask expansion limiting the final group. Target .25–.42 ms per visit below the 72-worker overlapped projection, .14–.24 s at 32K if 36 visits use the masks. Estimate .065 agent h, .04 device h. All 56 possible widths above 256 have exactly one producer for each output tile. Nine host preprocessor checks found identical existing paths when the option is absent. No serving change.
+
+**Trace sizing.** The 19837285b33 run (.0532 device h) warmed all 12 prefill shapes, solving the earlier L1 shortage. Weights per rank took 13,951,401,984 B, pages 19,058,393,088 B, plans 802,733,056 B. Free after eager warmup 223,088,640 B. Generator decode capture requested 136,929,280 B of the 134,217,728 B trace region and raised TT_FATAL before sampler capture. No replay, logit or speed result. Let the watchdog reset and wait. Increase the region in the full-pool test to 192 MiB. An extra 64 MiB still leaves ~156 MB per chip before capture. At a predicted .147 h for the five fixtures in one load, run the full 12 widths with scaled signed QKV, folded B2/B4, expanded/compact/ordinary 12/24/12 attention with carry and ordered/paired/ordinary experts. Use the exact two-processor W13 prefill after the initial banks, measured at 18.688 vs 21.599 ms at 2048 in isolation. Expected savings .233 s at 32K per five folded visits, ~1.12 s for 24.

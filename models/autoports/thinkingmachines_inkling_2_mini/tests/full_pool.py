@@ -25,7 +25,7 @@ from .accuracy import DATASETS, measure
 from .hybrid_size import BATCH, BLOCKS, CONTEXT, PAYLOAD
 from .hybrid_wide import BUCKETS, WIDTHS, feedback, memory
 
-TRACE_BYTES = 128 << 20
+TRACE_BYTES = 192 << 20
 
 
 def check_pack(model):
