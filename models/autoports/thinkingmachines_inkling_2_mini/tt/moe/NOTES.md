@@ -133,6 +133,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 02:08 | 38e2df9c00, grouped decoder vs folded prefill at 1328 KiB | 0.035 | 0.0172 | 528 optimized decoder calls and 48 prefill traces matched all raw rank-local output bits. No route changes on the two 2048-token prefixes. |
 | 02:11 | Share W13 folded triples, expand W2 during input transfer | 0.175 | 0.097 | 6,086 host triples and 64,800 randomly reordered barrier arrivals passed. Built with router copies or short-column routing. Disabled native instructions match on all five RISCs. |
 | 01:59 | Double the paired gate and up weight burst | 0.07 | 0.042 | 27,648 ring checks passed for ordinary and rotated reads. Five native builds passed on each of three variants. All five disabled instruction streams matched. |
+| 01:51 | Direct low products in spare matrix destinations | 0.105 | 0.077 | 56 random seeded partial sums verified. All five RISCs built for ordinary and batched masks in narrow and grouped schedules. All ten masked-only instruction streams matched. |
 
 ### Device results on 8f3296e606b
 
@@ -829,3 +830,7 @@ The 28.39 ms visit at 2048 rows is dominated by 14.82 ms gate/up and 11.57 ms do
 ### Paired W13 bursts for folded decode
 
 A full wave reads eight experts at a floor of 62.2 µs per chip, of which 41.5 µs is W13. The paired W13 consumer originally loaded four K tiles each for gate and up into a 16-page ring. At c97e3aa884 the last W13 burst on visit 0 took 55.2 µs at B1 and mean arrivals were about 55 µs at B16. An 8-tile burst per column should cover all eight memory banks and halve the number of read barriers, targeting 3 µs per wave. It keeps 32 BF16 pages, separately addressed as CB56 and CB57. The diagnostic shares both on the same buffer as the rows have disjoint ownership. `FOLD_BURST` halves the barrier count. `FOLD_ROLL` also rotates the issue order by worker while leaving the accumulation order intact. `W2` measures a second independent change, reading two expert down stripes together.
+
+### Direct low-term experiment
+
+The separate low product copies both halves of each input tile into zero-padded slots in the PACK ring, even when every expert uses just one or two token rows. `DIRECT_LOW` keeps the dense product of the original tile in the next destination pair and the eight ordered sparse products in the first destination pair. A short SFPU copy installs the dense lower faces after matmul. Both pairs start from the previous ordered FP32 sum on W2. This keeps the same arithmetic in all valid rows, uses the 32-page prefill and 24-page decoder rings, and avoids both input copies. The trial disables the two-row W2 matmul since the second row's destinations are occupied. It applies only to sparse high weight masks. The nine-pass projection costs at least 92.16 µs per full 72-worker wave and 9.23 ms at 2048 prefill rows on 108 workers. The target at visit 0 is 1.4 ms per decoder B16 visit and 19 ms per 2048-row prefill visit, close to the reduced PACK traffic of the masked-both-term path. No model-level dispatch is enabled.

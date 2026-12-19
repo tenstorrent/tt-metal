@@ -326,18 +326,22 @@ def main():
             ap.error("AHEAD and CACHE require --planes 8")
         if {"MASK_BATCH", "WIDE_LOAD"}.intersection(flags) and "WEIGHT_MASK" not in flags:
             ap.error("MASK_BATCH and WIDE_LOAD require WEIGHT_MASK")
+        if "DIRECT_LOW" in flags and (
+            "WEIGHT_MASK" not in flags or args.mask_low or "SEPARATE_LOW" in flags or args.expert_sum or args.parts
+        ):
+            ap.error("DIRECT_LOW needs ordinary high masks and four free matrix destinations")
         if "FIRST_LOW" in flags and "SEPARATE_LOW" not in flags:
             ap.error("FIRST_LOW requires SEPARATE_LOW")
         if "SEPARATE_LOW" in flags and ("WEIGHT_MASK" not in flags or args.mask_low):
             ap.error("SEPARATE_LOW requires WEIGHT_MASK with high masks only")
         if "WEIGHT_MASK" in flags and (
-            not (args.mask_low or "SEPARATE_LOW" in flags)
+            not (args.mask_low or "SEPARATE_LOW" in flags or "DIRECT_LOW" in flags)
             or args.planes != 8
             or args.fine_a
             or any(v.startswith("F") for v in args.parts)
             or not {"CACHE", "AHEAD"}.issubset(flags)
         ):
-            ap.error("WEIGHT_MASK requires --planes 8, CACHE+AHEAD, and ordinary --mask-low or SEPARATE_LOW")
+            ap.error("WEIGHT_MASK requires --planes 8, CACHE+AHEAD, and --mask-low, SEPARATE_LOW or DIRECT_LOW")
         readers = {"TANDEM", "TWIN"}
         if len(flags & readers) > 1:
             ap.error("Select only one of TANDEM and TWIN")
@@ -356,6 +360,7 @@ def main():
                 "FOLD_ROLL",
                 "SEPARATE_LOW",
                 "FIRST_LOW",
+                "DIRECT_LOW",
             }
             - {
                 "AHEAD",

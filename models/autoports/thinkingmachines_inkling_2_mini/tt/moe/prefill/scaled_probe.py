@@ -238,6 +238,7 @@ def check(
     weight_mask=False,
     separate_low=False,
     first_low=False,
+    direct_low=False,
     mask_batch=False,
     wide_load=False,
     mask_bench=False,
@@ -307,6 +308,8 @@ def check(
                     schedule += ("PUSH", "CACHE", "AHEAD", "WEIGHT_MASK")
                     if separate_low:
                         schedule += ("SEPARATE_LOW",)
+                    if direct_low:
+                        schedule += ("DIRECT_LOW",)
                     if first_low:
                         schedule += ("FIRST_LOW",)
                     if batched:
@@ -418,6 +421,7 @@ def check(
                             weight_mask=weight_mask,
                             separate_low=separate_low,
                             first_low=first_low,
+                            direct_low=direct_low,
                             mask_batch=mask_batch,
                             wide_load=wide_load,
                             signed_w13=signed_w13,
@@ -470,6 +474,7 @@ def check(
                     weight_mask=weight_mask,
                     separate_low=separate_low,
                     first_low=first_low,
+                    direct_low=direct_low,
                     mask_batch=mask_batch,
                     wide_load=wide_load,
                     signed_w13=signed_w13,
@@ -548,6 +553,7 @@ def main():
     ap.add_argument("--mask-low", action="store_true")
     ap.add_argument("--weight-mask", action="store_true")
     ap.add_argument("--separate-low", action="store_true")
+    ap.add_argument("--direct-low", action="store_true")
     ap.add_argument(
         "--first-low",
         action="store_true",
@@ -591,7 +597,11 @@ def main():
     args = ap.parse_args()
     if args.fold_schedules and not args.fold:
         ap.error("--fold-schedules requires --fold")
-    if args.compare_decode and not (args.fold or (args.weight_mask and (args.mask_low != args.separate_low))):
+    if args.direct_low and (not args.weight_mask or args.mask_low or args.separate_low or args.expert_sum):
+        ap.error("--direct-low requires high-only --weight-mask and ungrouped matrix destinations")
+    if args.compare_decode and not (
+        args.fold or (args.weight_mask and (args.mask_low != (args.separate_low or args.direct_low)))
+    ):
         ap.error("--compare-decode needs either folded rows or sparse masked weights")
     if args.group and not (args.compare_decode and args.route_sum and args.route_planes == 8):
         ap.error("--group requires --compare-decode --route-sum --route-planes 8")
@@ -657,6 +667,7 @@ def main():
                 args.weight_mask,
                 args.separate_low and not masked,
                 first,
+                args.direct_low,
                 args.mask_batch,
                 args.wide_load,
                 args.mask_bench,

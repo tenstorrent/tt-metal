@@ -274,6 +274,10 @@ inline void compute(uint32_t worker) {
         }
 #endif
 #ifdef INK_MOE_LOW_X
+#ifdef INK_MOE_DIRECT_LOW
+            ink_select_low_tile(0);
+            ink_select_low_tile(1);
+#endif
             merge_input_tile<false>(0);
             merge_input_tile<false>(1);
 #endif
@@ -342,7 +346,17 @@ inline void compute(uint32_t worker) {
             load_scalar_tile<49>(0);
 #else
             if (wave != 0) {
+#ifdef INK_MOE_DIRECT_LOW
+                DataflowBuffer prior(49);
+                prior.wait_front(1);
+                reconfig_data_format_srca(49);
+                copy_init(49);
+                copy_tile(49, 0, 0);
+                copy_tile(49, 0, 2);
+                prior.pop_front(1);
+#else
                 load_scalar_tile<49>(0);
+#endif
             }
 #endif
 #ifdef INK_MOE_PLANES
@@ -357,6 +371,9 @@ inline void compute(uint32_t worker) {
         project_into<47, 48, 9, true>(0);
 #endif
         activation.pop_front(72);
+#ifdef INK_MOE_DIRECT_LOW
+        ink_select_low_tile(0);
+#endif
         if (wave + 1 == waves) {
 #ifdef INK_MOE_LOW_A
             ink_residual_tile<false>(0);

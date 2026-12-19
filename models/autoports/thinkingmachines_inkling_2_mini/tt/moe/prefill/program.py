@@ -69,6 +69,7 @@ def program(
     weight_mask=False,
     separate_low=False,
     first_low=False,
+    direct_low=False,
     mask_batch=False,
     wide_load=False,
     signed_w13=False,
@@ -115,11 +116,15 @@ def program(
         raise ValueError("Batched masks require weight masks")
     if signed_w13 and expert_sum not in (2, 3):
         raise ValueError("Signed W13 requires quarter sums")
+    if direct_low and (not weight_mask or mask_low or separate_low or expert_sum):
+        raise ValueError("Direct low products need high masks and all four matrix destinations")
     if first_low and not separate_low:
         raise ValueError("The first high lane requires separate low products")
     if separate_low and (not weight_mask or mask_low):
         raise ValueError("A separate low product requires high-only weight masks")
-    if weight_mask and (planes != 8 or fine_a or not (mask_low or separate_low) or experiment != "TMXACDO89"):
+    if weight_mask and (
+        planes != 8 or fine_a or not (mask_low or separate_low or direct_low) or experiment != "TMXACDO89"
+    ):
         raise ValueError("Weight masks require TMXACDO89, eight planes and ordinary masked or separate BF16 low terms")
     team = "T" in experiment
     router_pair = "E" in experiment
@@ -183,6 +188,8 @@ def program(
             flags.append(("INK_MOE_FOLD_LOCAL", "1"))
         if sparse_rows:
             flags.append(("INK_MOE_FOLD_SPARSE", "1"))
+    if direct_low:
+        flags.append(("INK_MOE_DIRECT_LOW", "1"))
     if first_low:
         flags.append(("INK_MOE_FIRST_LOW", "1"))
     if separate_low:
@@ -435,6 +442,7 @@ def launch(
     weight_mask=False,
     separate_low=False,
     first_low=False,
+    direct_low=False,
     mask_batch=False,
     wide_load=False,
     signed_w13=False,
@@ -507,6 +515,7 @@ def launch(
         weight_mask=weight_mask,
         separate_low=separate_low,
         first_low=first_low,
+        direct_low=direct_low,
         mask_batch=mask_batch,
         wide_load=wide_load,
         signed_w13=signed_w13,

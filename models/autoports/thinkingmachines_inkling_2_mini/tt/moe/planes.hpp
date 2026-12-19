@@ -9,6 +9,33 @@
 #include <riscv_vector.h>
 #endif
 
+#ifdef INK_MOE_DIRECT_LOW
+#if !defined(INK_MOE_WEIGHT_MASK) || defined(INK_MOE_MASK_LOW) || defined(INK_MOE_SEPARATE_LOW) || defined(INK_MOE_SUM)
+#error "Direct low products require sparse weights and all four destination tiles"
+#endif
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+// Dense W contributes only the lower faces of the second pair
+// of destinations. Keep the sparse W result in the upper faces.
+template <unsigned Offset>
+inline void ink_select_low() {
+#pragma GCC unroll 8
+    for (unsigned d = 0; d < 8; ++d) {
+        sfpi::vFloat v = sfpi::dst_reg[16 + Offset];
+        sfpi::dst_reg[16] = v;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+namespace ckernel {
+__attribute__((noinline)) inline void ink_select_low_tile([[maybe_unused]] unsigned tile) {
+    binop_with_scalar_tile_init();
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_select_low, (64), tile, VectorMode::R));
+}
+}  // namespace ckernel
+#endif
 #if defined(INK_MOE_FIRST_LOW) && !defined(INK_MOE_SEPARATE_LOW)
 #error "The first high lane needs unmasked low products"
 #endif
@@ -292,6 +319,11 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
 #endif
     split.push_back(pages);
     split.wait_front(pages);
+#ifdef INK_MOE_DIRECT_LOW
+    // The two RHS buffers have the same BF16 format. Preserve one
+    // dense dot per step without copying either activation face.
+    matmul_block<true>(X, W, x, w, dst + 2, 0, Columns, 1, 1);
+#endif
 #ifdef INK_MOE_SEPARATE_LOW
     // Preserve the original high-only order. One unmasked weight
     // contributes to the low faces. FIRST_LOW also includes the first

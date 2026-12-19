@@ -109,7 +109,7 @@ inline void project_pair(
 #ifdef INK_MOE_SCATTER_DM
     uint32_t in_flight = 0;
 #endif
-#ifdef INK_MOE_SUM
+#if defined(INK_MOE_SUM) || defined(INK_MOE_DIRECT_LOW)
     // The second row's destination pair now holds the first row's
     // local partials. Each W2 restore must obey the same grouping.
     constexpr bool pair_rows = false;
@@ -141,6 +141,9 @@ inline void project_pair(
             copy_init(51);
             for (uint32_t i = 0; i < pages; ++i) {
                 copy_tile(51, i, i);
+#ifdef INK_MOE_DIRECT_LOW
+                copy_tile(51, i, i + 2);
+#endif
             }
             prior.pop_front(pages);
 #ifdef INK_MOE_PLANES
@@ -187,6 +190,10 @@ inline void project_pair(
             if (load) {
                 weights.pop_front(18);
             }
+#ifdef INK_MOE_DIRECT_LOW
+            ink_select_low_tile(0);
+            ink_select_low_tile(1);
+#endif
             tile_regs_commit();
 #if defined(INK_MOE_PRIOR) && defined(TRISC_PACK) && !defined(INK_MOE_RESTORE_DM)
 #ifdef INK_MOE_SCATTER_DM
