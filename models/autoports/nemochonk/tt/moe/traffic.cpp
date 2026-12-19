@@ -42,7 +42,11 @@ void kernel_main() {
     const uint32_t partial = get_arg_val<uint32_t>(4);
     const uint32_t shortcut = get_arg_val<uint32_t>(5);
     const uint32_t activations = get_arg_val<uint32_t>(6);
+#ifdef NEMO_PRIOR_INPUT
+    if constexpr (role == shared) {
+#else
     if constexpr (role != expert) {
+#endif
 #ifdef NEMO_GATE_CORRECTION
         constexpr uint32_t tiles = role == gate ? 192 : 96;
 #else
@@ -132,10 +136,12 @@ void kernel_main() {
         signal(shortcut, 2);
     }
     if constexpr (role == latent) {
+#ifndef NEMO_PRIOR_INPUT
         put<16, 1>(get_arg_val<uint32_t>(7) + slot * 64);
         tape.mark(2);
         signal(shortcut, early_gate ? 4 : 2);
         noc_async_atomic_barrier();
+#endif
         for (uint32_t e = 0; e < 10; ++e) {
             if (e == 0 || (pairs && e % 2 == 0)) {
                 wait_for(5, pairs ? 1 + e / 2 : 1);
@@ -149,7 +155,9 @@ void kernel_main() {
         signal((bx << 16) | by, 0);
     }
     if constexpr (role == expert) {
+#ifndef NEMO_PRIOR_INPUT
         wait_for(decision_tree ? 3 : 4, 1);
+#endif
         tape.mark(1);
         get<0, 24>(input);
         tape.mark(2);

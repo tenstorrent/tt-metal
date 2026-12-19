@@ -29,3 +29,14 @@ def batch_streams(size, reserved, targets):
     # Gate0, gate1, latent0, latent1, latent2 within each bank.
     permutation = [2 * b + s if s < 2 else 16 + 3 * b + s - 2 for s in range(5) for b in range(8)]
     return [(free[k], permutation[k :: 2 * count], permutation[count + k :: 2 * count]) for k in range(count)]
+
+
+def prior_roles(size, reserved, gates, latent):
+    """Select disjoint shortcut workers for one single-token GDP program."""
+    assert len(gates) == 16 and len(latent) == 24
+    workers = list(assign(size, reserved, [*gates, *latent]))
+    available = {(x, y) for y in range(size[1]) for x in range(size[0])} - set(reserved) - set(workers)
+    if not available:
+        raise ValueError("Need a free coordinator for the shortcut")
+    leader = min(available, key=lambda p: (p[0] + abs(p[1] - 1), p))
+    return leader, workers[:16], workers[16:]

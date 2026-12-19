@@ -359,6 +359,7 @@ class MoE:
         assert [len(group) for group in groups] == [8 * count for count in READERS]
         self.workers = [Workers(self.mesh, i, cores) for i, cores in enumerate(groups)]
 
+    prior = None
     ahead = None
     batch_ahead = None
     single_readers = 31
@@ -405,6 +406,15 @@ class MoE:
         x, shortcut, routed, update, scores, selected, projected, normed, acts, partial = b.scratch(
             3, 9 if self.gate_fraction else 6 if self.correction else 3, 3, 3, 1, 1, 1, 1, 10, -4
         )
+        precomputed = getattr(ahead, "precomputed", False)
+        if precomputed:
+            assert not self.profile_workers
+            assert (
+                shortcut is ahead.x
+                and selected is ahead.decision
+                and projected is ahead.latent
+                and scores is ahead.scores
+            )
         if profile and self.profile_workers:
             selected = flat(self.mesh, 10)
         producers = shared.cores.merge(latent.cores)
@@ -419,23 +429,21 @@ class MoE:
                 cbs.extend(fragment[0])
                 kernels.extend(fragment[1])
 
-            add(
-                self.router.fragment(
-                    b,
-                    old,
-                    shortcut,
-                    scores,
-                    selected,
-                    latent.peers
-                    + gate.peers
-                    + expert.peers
-                    + ([acts.buffer_address()] if self.schedule & 12288 else []),
-                    self.precise,
-                    self.correction,
-                    bool(self.schedule & (1 << 31)),
-                    self.gate_fraction,
-                )
+            router = self.router.fragment(
+                b,
+                old,
+                shortcut,
+                scores,
+                selected,
+                latent.peers + gate.peers + expert.peers + ([acts.buffer_address()] if self.schedule & 12288 else []),
+                self.precise,
+                self.correction,
+                bool(self.schedule & (1 << 31)),
+                self.gate_fraction,
             )
+            # The leader only coordinates the five W1/W2 pair handoffs
+            # when the prior GDP program has already selected the experts.
+            add(([], router[1][:1]) if precomputed else router)
             tree = (self.schedule >> 25) & 3
             relays = {}
             if tree >= 2:
@@ -453,6 +461,8 @@ class MoE:
                 [x, shortcut, shortcut, projected],
                 [normed, scores, projected, selected],
             ):
+                if precomputed and worker is gate:
+                    continue
                 fragment = worker.fragment(
                     b,
                     wt,
@@ -488,6 +498,8 @@ class MoE:
             for kernel in kernels:
                 if Path(kernel.kernel_source).parent == HERE and Path(kernel.kernel_source).name != "worker.cpp":
                     kernel.defines = defines
+                if precomputed and Path(kernel.kernel_source).parent == HERE:
+                    kernel.defines = [*kernel.defines, ("NEMO_PRIOR_INPUT", "1")]
                 if self.schedule & (1 << 31) and Path(kernel.kernel_source).name in {"route.cpp", "route_upper.cpp"}:
                     assert ((self.schedule >> 12) & 3) < 2
                     kernel.defines = [*kernel.defines, ("NEMO_BISECT", "1")]
@@ -557,7 +569,7 @@ class MoE:
             self.router.bias,
             self.gamma,
             *self.dense,
-            *([ahead.buf] if ahead is not None else []),
+            *([ahead.buf] if ahead is not None and not precomputed else []),
             *([self.short_w1] if self.short_w1 is not None else []),
             *self.up,
             *self.down,

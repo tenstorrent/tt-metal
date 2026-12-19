@@ -15,6 +15,7 @@ MODES = (
     "batch",
     "single",
     "ahead",
+    "prior",
     "late",
     "networks",
     "mixer",
@@ -92,6 +93,16 @@ def plan(mode, batch, contexts):
         return [
             ("control", {}),
             *((f"delay{t}_{p}", {"E.batch_ahead": (t * 1000, p)}) for t in times for p in (48, 80)),
+        ]
+    if mode == "prior":
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Shortcut overlap requires B1 with standard context")
+        return [
+            ("control", {}),
+            *(
+                (f"route{g}_{l}", {"E.prior": (g * 1000, l * 1000)})
+                for g, l in ((0, 0), (0, 56), (18, 56), (30, 56), (36, 60), (42, 61), (48, 61), (54, 61), (48, 48))
+            ),
         ]
     if mode == "joint":
         if batch != 1 or max(contexts) > 73728:

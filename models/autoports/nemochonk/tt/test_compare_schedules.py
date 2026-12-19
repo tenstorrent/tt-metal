@@ -24,6 +24,7 @@ class Compare(unittest.TestCase):
             ("late", 1, 32768),
             ("mixer", 1, 32768),
             ("joint", 1, 32768),
+            ("prior", 1, 32768),
         ]:
             stages = [
                 SimpleNamespace(key_network=0, pull_exchange=None, projection_vc=0, histogram=0, batch_digits=0)
@@ -31,7 +32,13 @@ class Compare(unittest.TestCase):
             ]
             experts = [
                 SimpleNamespace(
-                    dual=True, stripe_unpack=0, batch_unpack=None, batch_networks=0, cache_level=None, ahead=None
+                    dual=True,
+                    stripe_unpack=0,
+                    batch_unpack=None,
+                    batch_networks=0,
+                    cache_level=None,
+                    ahead=None,
+                    prior=None,
                 )
                 for _ in range(28)
             ]
@@ -83,6 +90,19 @@ class Compare(unittest.TestCase):
                     for e in model.layers:
                         self.assertEqual(e.batch_ahead, changes.get("E.batch_ahead"))
                 self.assertTrue(all(e.batch_ahead is None for e in model.layers))
+
+    def test_prior_roles(self):
+        from .ahead_layout import prior_roles
+
+        grid = [(x, y) for y in range(10) for x in range(11)]
+        for i in range(110):
+            order = grid[i:] + grid[:i]
+            reserved = order[:39]
+            leader, gate, latent = prior_roles((11, 10), reserved, grid[:16], grid[16:40])
+            self.assertEqual((len(gate), len(latent)), (16, 24))
+            self.assertEqual(len(set([*reserved, leader, *gate, *latent])), 80)
+        with self.assertRaises(ValueError):
+            prior_roles((11, 10), grid[:70], grid[:16], grid[16:40])
 
     def test_mixed_projections(self):
         from ..reference.value_columns import VALUE_SLOTS

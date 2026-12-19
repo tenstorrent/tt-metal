@@ -37,17 +37,23 @@ void kernel_main() {
     noc_async_read_one_packet_set_state<true>(
         get_noc_addr_from_bank_id<true>(bank, role == expert ? get_arg_val<uint32_t>(7) : w), expert_packet, vc);
 #endif
+#ifdef NEMO_PRIOR_INPUT
+    if constexpr (role == shared) {
+#else
     if constexpr (role != expert) {
+#endif
         constexpr uint32_t count = role == shared ? 264 : 96;
         uint64_t src = get_noc_addr_from_bank_id<true>(bank, w) + offset * count * 2048;
         if constexpr ((role == shared && shared_on_input) || (role == latent && latent_on_input)) {
             noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
         }
+#ifndef NEMO_PRIOR_INPUT
         if constexpr (role == shared && gate_before_shared) {
             if (!(eager_shared & (1u << offset))) {
                 noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 1);
             }
         }
+#endif
 #ifdef NEMO_SHARED_W1_BFP
         if constexpr (role == shared) {
             const uint64_t w1 = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(3));
@@ -89,13 +95,16 @@ void kernel_main() {
     if constexpr (role == expert || role == latent) {
         constexpr uint32_t kt = role == expert ? 24 : 32;
         constexpr uint32_t n = role == expert ? 4 : 3;
+#ifndef NEMO_PRIOR_INPUT
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), 1);
+#endif
         tape.mark(2);
         cb_reserve_back(6, 1);
         noc_async_read(
             get_noc_addr(get_arg_val<uint32_t>(4), get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6)),
             get_write_ptr(6),
             split_decision ? 64 : 128);
+#ifndef NEMO_PRIOR_INPUT
         if constexpr (decision_tree == 2 || (decision_tree == 3 && role == expert)) {
             if (offset == 0) {
                 constexpr uint32_t peers = decision_tree == 3 ? 6 : (role == expert ? 3 : 2);
@@ -106,6 +115,7 @@ void kernel_main() {
                 noc_async_atomic_barrier();
             }
         }
+#endif
         noc_async_read_barrier();
         invalidate_l1_cache();
         auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(6));

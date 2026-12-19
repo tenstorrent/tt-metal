@@ -91,42 +91,51 @@ void kernel_main() {
 #else
         constexpr uint32_t cols = 96;
 #endif
-        cb_wait_front(0, cols);
-        tile_regs_acquire();
-#ifdef NEMO_AHEAD
-        static_assert(role == gate || role == latent);
-        constexpr uint32_t prefix = NEMO_AHEAD;
-        cb_wait_front(8, prefix);
-        for (uint32_t k = 0; k < prefix; ++k) {
-            matmul_tiles(0, 8, k, k, gate_dst(k));
-        }
-        cb_wait_front(1, 96 - prefix);
-        for (uint32_t k = prefix; k < 96; ++k) {
-            matmul_tiles(0, 1, k, k - prefix, gate_dst(k));
-        }
-#ifdef NEMO_GATE_CORRECTION
-        if constexpr (role == gate) {
-            for (uint32_t k = 0; k < prefix; ++k) {
-                matmul_tiles(0, 8, k + 96, k, gate_dst(k + 96));
-            }
-            for (uint32_t k = prefix; k < 96; ++k) {
-                matmul_tiles(0, 1, k + 96, k - prefix, gate_dst(k + 96));
-            }
-        }
+#ifdef NEMO_PRIOR_INPUT
+        if constexpr (role != latent) {
 #endif
-        cb_pop_front(8, prefix);
-        cb_pop_front(1, 96 - prefix);
+            cb_wait_front(0, cols);
+            tile_regs_acquire();
+#ifdef NEMO_AHEAD
+            static_assert(role == gate || role == latent);
+            constexpr uint32_t prefix = NEMO_AHEAD;
+            cb_wait_front(8, prefix);
+            for (uint32_t k = 0; k < prefix; ++k) {
+                matmul_tiles(0, 8, k, k, gate_dst(k));
+            }
+            cb_wait_front(1, 96 - prefix);
+            for (uint32_t k = prefix; k < 96; ++k) {
+                matmul_tiles(0, 1, k, k - prefix, gate_dst(k));
+            }
+#ifdef NEMO_GATE_CORRECTION
+            if constexpr (role == gate) {
+                for (uint32_t k = 0; k < prefix; ++k) {
+                    matmul_tiles(0, 8, k + 96, k, gate_dst(k + 96));
+                }
+                for (uint32_t k = prefix; k < 96; ++k) {
+                    matmul_tiles(0, 1, k + 96, k - prefix, gate_dst(k + 96));
+                }
+            }
+#endif
+            cb_pop_front(8, prefix);
+            cb_pop_front(1, 96 - prefix);
 #else
         dot<0, 1, 96>();
 #endif
-        if constexpr (role == shared) {
-            activate();
+            if constexpr (role == shared) {
+                activate();
+            }
+            if constexpr (role == gate) {
+                gate_sigmoid();
+            }
+            emit<16>();
+            cb_pop_front(0, cols);
+#ifdef NEMO_PRIOR_INPUT
         }
-        if constexpr (role == gate) {
-            gate_sigmoid();
-        }
-        emit<16>();
-        cb_pop_front(0, cols);
+#endif
+#ifdef NEMO_PRIOR_OUTPUT
+        return;
+#endif
         if constexpr (role == shared) {
 #ifdef NEMO_SHARED_W1_BFP
             reconfig_data_format<SrcOrder::Reverse>(2, 3);

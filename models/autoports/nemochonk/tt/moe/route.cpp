@@ -14,6 +14,7 @@ void kernel_main() {
     tape.mark(0);
     const uint32_t bx = get_arg_val<uint32_t>(0);
     const uint32_t by = get_arg_val<uint32_t>(1);
+#ifndef NEMO_PRIOR_INPUT
     auto addr = [&](uint32_t arg) { return get_noc_addr(bx, by, get_arg_val<uint32_t>(arg)); };
     constexpr auto gargs = TensorAccessorArgs<0>();
     constexpr auto bargs = TensorAccessorArgs<gargs.next_compile_time_args_offset()>();
@@ -94,6 +95,12 @@ void kernel_main() {
     constexpr uint32_t sent = split_decision ? 64 : 0;
     noc_async_write(buffer + 4096 + sent, addr(5) + sent, 128 - sent);
     noc_async_write_barrier();
+#ifdef NEMO_PRIOR_OUTPUT
+    // The program boundary waits for all latent writers. Only the gate
+    // workers notify this leader, so it can rank during the latent GEMVs.
+    static_assert(early_gate && !gate_reduce && !gate_input && !split_decision);
+    return;
+#endif
     if constexpr (early_weights && !split_decision) {
         // Selection is ready. Weights may be read while waiting for the
         // last projection column to publish its activation.
@@ -126,6 +133,7 @@ void kernel_main() {
         }
     }
     noc_async_atomic_barrier();
+#endif
     for (uint32_t wave = 0; wave < (pairs ? 5u : 1u); ++wave) {
         auto* counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5 + wave / 4));
         if constexpr (pairs) {

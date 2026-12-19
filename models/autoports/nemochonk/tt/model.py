@@ -100,7 +100,7 @@ class Model:
                     (4, 1): b.mixed,
                 }
             )
-            shortcut_pages = 6 if MoE.correction else 3
+            shortcut_pages = 9 if MoE.gate_fraction else 6 if MoE.correction else 3
             values = [
                 b.x,
                 b.scratch("shortcut", shortcut_pages),
@@ -212,7 +212,11 @@ class Model:
                 elif kind == "M":
                     layer.stage.history, layer.stage.state = cache[i]
                     layer.stage.routing = (state_ids, positions)
-                    if self.pattern[i : i + 2] == "ME" and self.layers[i + 1].ahead:
+                    if self.pattern[i : i + 2] == "ME" and self.layers[i + 1].prior:
+                        from .moe.prior import Prior
+
+                        ahead = Prior(self.moe_exchange, src, self.layers[i + 1])
+                    elif self.pattern[i : i + 2] == "ME" and self.layers[i + 1].ahead:
                         from .moe.ahead import Ahead, workspace
 
                         if self.early_weights is None:

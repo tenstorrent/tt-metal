@@ -431,14 +431,21 @@ class Mixer(stream._BankStreamOp):
                 ),
             )
             extra, kernels = self.wide.program(b, site, targets, res, x, out, update, self.stage.ready, self.stage.done)
-            sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, peers, 0) for i in (1, 2)]
+            participants = peers
+            if getattr(ahead, "precomputed", False):
+                assert not indexer and early is not None
+                storage, prior, cores = ahead.producer(layout, self.stage.excluded)
+                kernels.extend(prior)
+                cbs.extend(storage)
+                participants = participants.merge(cores)
+            sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, participants, 0) for i in (1, 2)]
             if early is not None:
                 sems.append(ttnn.SemaphoreDescriptor(5, ttnn.CoreType.WORKER, gate_cores, 0))
             if indexer and (self.stage.projection_schedule or self.stage.index_timing is not None):
                 from .dsa.projection import configure
 
                 configure(self, reader, writer, compute, cbs, sems, fragment)
-            if ahead is not None:
+            if ahead is not None and not getattr(ahead, "precomputed", False):
                 assert not indexer
                 kernels.append(ahead.producer(layout, self.stage.excluded))
             if pace or defer:
@@ -454,7 +461,13 @@ class Mixer(stream._BankStreamOp):
         tensors = [
             res,
             *self.projection_weights,
-            *([ahead.buf, *ahead.weights] if ahead is not None else []),
+            *(
+                ahead.tensors
+                if getattr(ahead, "precomputed", False)
+                else [ahead.buf, *ahead.weights]
+                if ahead is not None
+                else []
+            ),
             self.wide.gamma,
             x,
             projected,
