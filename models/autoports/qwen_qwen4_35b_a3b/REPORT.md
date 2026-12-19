@@ -631,3 +631,8 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 - 00:15Z QSA stateful K/V reads (QSA_KVSTATE, bit-identical) measured in the whole model: B=32 32K (ROUTES=text,
   aliased) 49.10 → **48.25 ms** (DRAM util 0.532); per QSA program B=24 16K −153 µs, B=16 32K −64, B=8 −15, B=2 −3,
   B=1 +1.5 (so on for B ≥ 2). B=32 4K at default settings 44.52 ms (util 0.551).
+- 00:25Z served-hang fix verified (r84b, frozen d0ce231c94a): unit cases at both window edges and inside (B=1
+  44032–46900, B=2 21504–22900); 3500 host-stepped B=1 decode steps from 43900 through the window (12.6 ms/step) and
+  1600 B=2 steps from 21400, no hang; the pre-fix root 8aff7cec027 hangs on demand at B=1 44100 with the served
+  signature. A CPU audit of every per-core protocol decision in the QSA kernel found no other group-disagreement
+  hazard. QSA_HUBZLATE (hub zeroes its gather buffer after GO) bit-identical, −3 to −6 µs per QSA program.
