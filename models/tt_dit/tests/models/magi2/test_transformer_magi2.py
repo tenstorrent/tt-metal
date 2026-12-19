@@ -41,6 +41,7 @@ from models.tt_dit.models.transformers.magi2.layer_kernels import (
     qkv_heads_norm_rope,
     swiglu7,
 )
+from models.tt_dit.models.transformers.magi2.mhc_boundary import mhc_boundary, mhc_compact, mhc_row_codes, mhc_sinkhorn
 from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix, mhc_mix_norm, mhc_mix_sk
 from models.tt_dit.models.transformers.magi2.mhc_stats import (
     coef_consts,
@@ -853,6 +854,83 @@ def test_mhc_mix_norm(mesh_device):
             _bitwise(got3, ref)
 
 
+def _boundary_case(mesh_device, gen, t, nm):
+    """Random inputs of one mHC boundary (t rows, the next sublayer's norm of nm modalities)."""
+    n, c, w = tm.MHC_STREAMS, tm.HIDDEN, 24
+    put = lambda a, dtype=ttnn.bfloat16: replicated(mesh_device, a, dtype)  # noqa: E731
+    scale, bias, factor = torch.zeros(w), torch.zeros(w), torch.ones(w)
+    scale[:8] = torch.rand(8, generator=gen) * 0.02
+    bias[:8] = torch.randn(8, generator=gen)
+    factor[4:8] = 2.0
+    sk = MHCSinkhorn(mesh_device, 0.9, torch.randn(n * n, generator=gen), 1.0 / math.sqrt(n * c))
+    consts = coef_consts(lambda a: put(a, ttnn.float32), 1.0 / (n * c), 1e-6, scale, bias, factor, sk.scale,
+                         sk.bias_host, off=2 * n)  # fmt: skip
+    xh = torch.randn(t, n * c, generator=gen) * torch.exp(torch.randn(t, 1, generator=gen))
+    xh[-21:] = 0.0  # padding rows
+    xs, ys = put(xh), put(torch.randn(t, c, generator=gen) * 4)
+    res = put(torch.rand(t, n * n, generator=gen) ** 3 - 0.1)
+    hps = put(torch.rand(t, w, generator=gen) * 2)
+    phi = put(torch.randn(n * c, w, generator=gen) / 100, ttnn.float32)
+    norm = lm.MultiModalityRMSNorm(c, num_modality=nm, mesh_device=mesh_device)
+    norm.load_torch_state_dict({"weight": torch.randn(nm * c, generator=gen) * 0.3})
+    masks = None
+    if nm > 1:
+        modality = torch.full((t,), -1)
+        bounds = [0, 300, 333, 700, t - 21]
+        for m, (a, b) in enumerate(zip(bounds[:-1], bounds[1:])):
+            modality[a:b] = m % 3
+        masks = [put((modality == m).float().view(t, 1), ttnn.float32) for m in range(3)]
+    return SimpleNamespace(n=n, c=c, sk=sk, consts=consts, xs=xs, ys=ys, res=res, hps=hps, phi=phi, norm=norm,
+                           masks=masks, codes=mhc_row_codes(masks) if masks else None)  # fmt: skip
+
+
+def _boundary(b):
+    hc = mhc_compact(b.res, b.hps, post_off=b.n)
+    s_new, hp, hr, xn, hc2 = mhc_boundary(b.xs, hc, b.ys, b.phi, b.consts, b.norm._weight_bcast(), b.codes,
+                                          inv_dim=1.0 / b.c, eps=b.norm.eps)  # fmt: skip
+    return s_new, hp, hr, xn, mhc_sinkhorn(hr, b.sk, hc2), hc2
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("nm", [1, 3])
+def test_mhc_boundary(mesh_device, nm):
+    """mhc_boundary + mhc_sinkhorn vs mhc_post_stats(defer) -> mhc_fincoef -> mhc_mix_norm and mhc_mix_sk's
+    Sinkhorn: bit-identical (row counts of one and several rows per group and leader)."""
+    gen = torch.Generator().manual_seed(46)
+    for t in (96, 928, 3648):
+        b = _boundary_case(mesh_device, gen, t, nm)
+        sk = b.sk
+        s2, pend = mhc_post_stats(b.xs, b.res, b.ys, b.hps, b.phi, post_off=b.n, n=b.n, defer=True)
+        _, hp, hr = mhc_fincoef(pend, b.consts)
+        xn, _ = mhc_mix_norm(s2, hp, b.n, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, b.n * b.n, 0,
+                             b.norm._weight_bcast(), b.masks, inv_dim=1.0 / b.c, norm_eps=b.norm.eps)  # fmt: skip
+        h_res = mhc_mix_sk(s2, hp, b.n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, b.n * b.n,
+                           tm.SINKHORN_CORES)[1]  # fmt: skip
+        logger.info(f"MHC BOUNDARY t={t} nm={nm}: comparing")
+        got = _boundary(b)
+        _bitwise(got[:5], (s2, hp, hr, xn, h_res))
+        _bitwise(got[5], mhc_compact(h_res, hp, post_off=b.n))  # the next boundary's compact coefficients
+
+
+@GALAXY
+@pytest.mark.timeout(600, method="thread")
+def test_mhc_boundary_soak(mesh_device):
+    """Hang watchdog: 48 mhc_boundary calls back to back through the program cache, changing row counts and
+    modalities, each call's outputs equal to the first call's of its case (a hang fails on the op timeout / this test's
+    timeout, logged per call)."""
+    gen = torch.Generator().manual_seed(47)
+    cases = [_boundary_case(mesh_device, gen, t, nm) for t, nm in ((928, 1), (3648, 3), (1888, 1), (96, 3))]
+    first = {}
+    for it in range(48):
+        ci = it % len(cases)
+        outs = [device0(o) for o in _boundary(cases[ci])]
+        ref = first.setdefault(ci, outs)
+        for a, b in zip(outs, ref):
+            assert torch.equal(a, b), f"call {it} case {ci} differs from the case's first call"
+        logger.info(f"MHC SOAK call {it} case {ci} ok")
+
+
 @GALAXY
 @pytest.mark.timeout(900)
 def test_mhc_speed(mesh_device):
@@ -900,6 +978,16 @@ def test_mhc_speed(mesh_device):
                                      tm.SINKHORN_CORES),
         "norm_exact": lambda: [norm.exact(mix, dtype=ttnn.bfloat16)],
     }
+    for nm in (1, 3):
+        bc = _boundary_case(mesh_device, gen, t, nm)
+        bc.hc = mhc_compact(bc.res, bc.hps, post_off=n)
+        cases[f"boundary nm={nm}"] = lambda bc=bc: mhc_boundary(
+            bc.xs, bc.hc, bc.ys, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.codes, inv_dim=1.0 / c,
+            eps=bc.norm.eps)
+    hr_sk, hc_sk = mhc_boundary(bc.xs, bc.hc, bc.ys, bc.phi, bc.consts, bc.norm._weight_bcast(), bc.codes,
+                                inv_dim=1.0 / c, eps=bc.norm.eps)[2::2]  # fmt: skip
+    cases["sinkhorn op"] = lambda: [mhc_sinkhorn(hr_sk, bc.sk, hc_sk)]
+    cases["compact op"] = lambda: [mhc_compact(bc.res, bc.hps, post_off=n)]
     for skc in (16, 29):
         cases[f"mix_norm sk={skc}"] = lambda skc=skc: mhc_mix_norm(
             xs, hps, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, skc, norm._weight_bcast(),
