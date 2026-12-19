@@ -6,14 +6,14 @@
 
 #include "all_gather_async_device_operation_types.hpp"
 
-#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
-
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim {
 
 struct AllGatherViaBroadcastFactory {
-    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+    // Workload-scoped GlobalSemaphores; one ProgramSpec per coord.
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const AllGatherAsyncParams& operation_attributes,
         const AllGatherAsyncInputs& tensor_args,
         Tensor& output_tensor,
