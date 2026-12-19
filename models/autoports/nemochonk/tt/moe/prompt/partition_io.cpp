@@ -334,14 +334,17 @@ void kernel_main() {
             noc_async_read_one_packet(latent.get_noc_addr(row) + 192 * bank, dst + 192 * i, 192);
         }
     };
+    auto release_latent = [&]() {
+        cb_wait_front(16, 3);
+        cb_pop_front(16, 3);
+        publish(4, 0, bank);
+    };
     auto reorder = [&](uint32_t) {
         // A prior read barrier covers both input streams. W2 has
         // gathered every W1 result through g-lead before publishing g.
         // This also protects the old remote reads of the same CB16 slot.
         cb_push_back(25, 4);
-        cb_wait_front(16, 3);
-        cb_pop_front(16, 3);
-        publish(4, 0, bank);
+        release_latent();
     };
 #else
 #ifdef MOE_PAYLOAD
@@ -705,6 +708,10 @@ void kernel_main() {
     static_assert(lead >= 2);
     constexpr bool pending_store = MOE_DEFER_SCATTER && k == 32;
     static_assert(!pending_store || !lag);
+#ifdef NEMO_OVERLAP_SCATTER
+    static_assert(k == 32 && lag == 1 && lead == 8 && rows == 4096 && NEMO_LANE_PLAN == 3);
+    static_assert(NEMO_OVERLAP_SCATTER == 1 || NEMO_OVERLAP_SCATTER == 2);
+#endif
     auto retire = [&](uint32_t g) {
         noc_async_write_barrier();
         cb_pop_front(17, 3);
@@ -804,7 +811,16 @@ void kernel_main() {
             stalls.charge(2);
             if constexpr (k == producer) {
                 if (g + lead < groups) {
+#ifdef NEMO_OVERLAP_SCATTER
+                    // The first eight latents used reorder() above. From
+                    // here on the tilizer can run while we scatter g-1.
+                    cb_push_back(25, 4);
+                    if (g == 0) {
+                        release_latent();
+                    }
+#else
                     reorder(g + lead);
+#endif
                 }
             }
         }
@@ -838,6 +854,16 @@ void kernel_main() {
             }
             stalls.charge(4);
 #else
+#if NEMO_OVERLAP_SCATTER == 2
+            // CB17 has two slots. Keep the old scatter alive across the
+            // next gather and drain it before waiting for another result.
+            // CB0[g+1] needs at most input g-1 retired, which precedes
+            // packing the old output. No wait depends on a third slot.
+            if (g && t < groups) {
+                retire(g - 1);
+                stalls.charge(5);
+            }
+#endif
             cb_wait_front(17, 3);
             stalls.charge(4);
             auto entry = record(g);
@@ -864,9 +890,22 @@ void kernel_main() {
                 }
 #endif
             }
+#ifdef NEMO_OVERLAP_SCATTER
+            stalls.charge(5);
+            if (t + lead < groups) {
+                release_latent();
+            }
+            stalls.charge(3);
+            // No gather on t == groups. Fence both of the final
+            // scatters in the iterations that issue them.
+            if (NEMO_OVERLAP_SCATTER == 1 || t + 1 >= groups) {
+                retire(g);
+            }
+#else
             if (!pending_store || g + 1 == groups) {
                 retire(g);
             }
+#endif
 #endif
         }
         stalls.charge(5);

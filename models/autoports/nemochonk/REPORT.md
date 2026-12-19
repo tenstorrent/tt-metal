@@ -1,4 +1,4 @@
-Current item: Reduce T4096 residual normalization traffic during GPQA-198 | Started 2026-12-19T02:49:59Z | Next: Audit GPQA progress and validate projection scheduling trials | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Audit the W2 scatter and TP credit schedule before GPQA finishes | Started 2026-12-19T02:57:18Z | Next: Balance million-token attention stripes | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -593,31 +593,31 @@ Current DSA fit after 32768 with x = midpoint / 1048576 gives 12.276 + 12.976x �
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-19 02:23:57 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1403 completed attempts, including 146 nonzero exits. See entries [1–800](device_jobs.csv), 801–1403 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-19 02:57:18 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1424 completed attempts, including 149 nonzero exits. See entries [1–800](device_jobs.csv), 801–1424 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$2,268.5151 API-equivalent · 4,195,722,663 tokens
+$2,340.8818 API-equivalent · 4,327,531,086 tokens
 
-25.2029 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+25.7587 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 4185299041 | 4147837422 | 0 | 7727283 | 4193026324 | 2267.9192 | 126.3893 |
+| gpt-6.3-astra | 4316863393 | 4278088856 | 0 | 7971354 | 4324834747 | 2340.2860 | 129.4940 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 4187976600 | 4150441154 | 0 | 7746063 | 4195722663 | 2268.5151 | 25.2029 |
+| Total (elapsed) | 4319540952 | 4280692588 | 0 | 7990134 | 4327531086 | 2340.8818 | 25.7587 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1756806704 | 1742296848 | 0 | 2645779 | 1759452483 | 918.8287 | 25.2029 |
+| main | 1807960094 | 1793062088 | 0 | 2708441 | 1810668535 | 944.7465 | 25.7587 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 515381890 | 510757739 | 0 | 1031294 | 516413184 | 282.5481 | 21.6975 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 934080556 | 925459832 | 0 | 1997013 | 936077569 | 519.0302 | 25.0524 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 971182754 | 962220658 | 0 | 2063995 | 973246749 | 539.1448 | 25.6090 |
 | 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 35237341 | 34589322 | 0 | 80329 | 35317670 | 22.2330 | 1.6613 |
 | 01a28b59-2bc3-7bf3-a4c8-ce43187e800a | 15868607 | 15655173 | 0 | 34591 | 15903198 | 9.3532 | 1.0610 |
-| 01a28b70-0c55-7cc3-a7f6-57949817474f | 114247251 | 113033438 | 0 | 261817 | 114509068 | 65.3966 | 3.0212 |
-| 01a28b86-9687-72b0-b997-82e781701f34 | 73245229 | 72206936 | 0 | 202547 | 73447776 | 45.2910 | 2.5303 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 25.1816 |
-| Total (elapsed) | 4187976600 | 4150441154 | 0 | 7746063 | 4195722663 | 2268.5151 | 25.2029 |
+| 01a28b70-0c55-7cc3-a7f6-57949817474f | 136160272 | 134617821 | 0 | 326747 | 136487019 | 79.2566 | 3.7012 |
+| 01a28b86-9687-72b0-b997-82e781701f34 | 94640972 | 93347921 | 0 | 252044 | 94893016 | 57.7653 | 3.2906 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 25.7338 |
+| Total (elapsed) | 4319540952 | 4280692588 | 0 | 7990134 | 4327531086 | 2340.8818 | 25.7587 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1362,8 +1362,23 @@ $2,268.5151 API-equivalent · 4,195,722,663 tokens
 | Separate activation, weight and arithmetic stalls in adjacent DSA projections | 3872504 | 3839681 | 0 | 5053 | 3877557 | 2.0006 | 0.0210 |
 | Measure later release of six DSA workers and monitor long scan replays | 2513029 | 2489874 | 0 | 3892 | 2516921 | 1.3369 | 0.0179 |
 | Use idle attention workers to fetch the next expert layer in B1 | 7200150 | 7165924 | 0 | 12960 | 7213110 | 3.6586 | 0.0429 |
-| Update million-token timing and bound the remaining search gap | 1025956 | 1023467 | 0 | 813 | 1026769 | 0.4618 | 0.0042 |
-| Total (elapsed) | 4187976600 | 4150441154 | 0 | 7746063 | 4195722663 | 2268.5151 | 25.2029 |
+| Update million-token timing and bound the remaining search gap | 1976706 | 1967385 | 0 | 1846 | 1978552 | 0.9354 | 0.0135 |
+| Reduce repeated DSA page table transfers and verify GDP changes | 5295608 | 5230207 | 0 | 7809 | 5303417 | 2.9277 | 0.0371 |
+| Qualify the conversation profile and estimate SWE-100 timing | 4359861 | 4318333 | 0 | 5888 | 4365749 | 2.2951 | 0.0217 |
+| Assemble B1 TP shortlists directly on the attention sender | 7249545 | 7129324 | 0 | 13721 | 7263266 | 4.3623 | 0.0385 |
+| Correct worker capacity in auxiliary B2, B4 and B8 timing | 1429758 | 1417700 | 0 | 2867 | 1432625 | 0.7782 | 0.0065 |
+| Validate the TP shortlist packet layout and semaphore counts | 2761191 | 2740026 | 0 | 4479 | 2765670 | 1.4445 | 0.0110 |
+| Measure effect of six-block staging on decode and per-layer accuracy | 6114237 | 6032804 | 0 | 12209 | 6126446 | 3.5529 | 0.0228 |
+| Assign staged bytes to the programs that fetch them | 13842674 | 13721215 | 0 | 27308 | 13869982 | 7.5525 | 0.0552 |
+| Study T128 GDP latency and verify expert panel trials | 7905942 | 7796202 | 0 | 24045 | 7929987 | 4.9582 | 0.0436 |
+| Verify six-block release accuracy and size the served interleave tradeoff | 8827924 | 8747702 | 0 | 22705 | 8850629 | 5.0491 | 0.0378 |
+| Advance an active response within its remaining decode allowance | 8359493 | 8308193 | 0 | 16397 | 8375890 | 4.3896 | 0.0305 |
+| Audit six-block HTTP and DSA prompt windows | 9543849 | 9493541 | 0 | 15388 | 9559237 | 4.8154 | 0.0360 |
+| Prepare the long evaluation cohort and qualify DSA projection reuse | 20958991 | 20826689 | 0 | 26662 | 20985653 | 10.4556 | 0.0555 |
+| Confirm DSA retained projection times and test unmarked B1 staging | 5355327 | 5330712 | 0 | 4225 | 5359552 | 2.4982 | 0.0108 |
+| Run GPQA Diamond 198 on the audited standard settings | 6544391 | 6508120 | 0 | 7820 | 6552211 | 3.2062 | 0.0173 |
+| Reduce T4096 residual normalization traffic during GPQA-198 | 22064811 | 21706748 | 0 | 51515 | 22116326 | 13.6078 | 0.1220 |
+| Total (elapsed) | 4319540952 | 4280692588 | 0 | 7990134 | 4327531086 | 2340.8818 | 25.7587 |
 <!-- cost-end -->
 
 ## Experiments from 01:16 UTC, 19 December
@@ -2276,3 +2291,22 @@ For 128 queries against the 512 repeated noisy keys, on average
 real keys. At 64 GB/s per bank for 1024 bytes per winner this
 amounts to a 30.72 vs 4.4 µs single-bank lower bound. Keep the
 seeded benchmark unchanged and compare to real served prompts.
+
+### Expert output and TP overlap, 02:57 UTC
+
+Bound and agent hours above. Integration estimate .025 h,
+actual .012 h. Allow .04 board h for a marked comparison
+using prefix32 and the production reciprocal. Keep the
+scatter in flight during the next gather, separate the
+tilizer notification from the latent slot credit, and
+announce the midpoint barrier 8 or 16 rows early. Both
+cross-rank waits and all slot credits remain mandatory.
+Sem7 is initialized by the program. No remote signal can
+reach it until all ranks have sent the initial heartbeat
+on the persistent word. Host integration reran all 199
+prior schedules, 209760 dependency events and eight
+asymmetric rank simulations. 499 arrivals before local
+initialization touched only the persistent word. Both
+links and four ranks passed the three sender chunk sizes
+in the C++ harness. 593 group counts × 24 worker slots
+checked under each scatter policy. 293+7 unit tests pass.

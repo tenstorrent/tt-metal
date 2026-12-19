@@ -80,6 +80,23 @@ def schedules():
         "join64": (dict(handoff, split_expand=1, norm_prefix=64), 2, 128),
         "join-late": (dict(handoff, split_expand=2), 2, 128),
         "join64-late": (dict(handoff, split_expand=2, norm_prefix=64), 2, 128),
+        **{
+            f"{base}-{mode}": (dict(handoff, **settings, overlap_scatter=scatter, early_odd=lead), 2, 128)
+            for base, settings in (
+                ("prefix32", dict(norm_prefix=32)),
+                ("join64-late", dict(split_expand=2, norm_prefix=64)),
+            )
+            for mode, scatter, lead in (
+                ("scatter", 1, 0),
+                ("fence", 2, 0),
+                ("lead8", 0, 8),
+                ("lead16", 0, 16),
+                ("scatter8", 1, 8),
+                ("scatter16", 1, 16),
+                ("fence8", 2, 8),
+                ("fence16", 2, 16),
+            )
+        },
         "packet": (dict(local, plane_issue=1), 0, 128),
         "queue": (dict(local, plane_issue=2), 0, 128),
         "queue-large": (dict(local, plane_issue=3), 0, 128),

@@ -73,12 +73,26 @@ void kernel_main() {
     // global registration. Odd epochs cannot reach it before registration.
     const uint32_t alternate = get_write_ptr(53) + 16 * 64;
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(alternate), 0);
+#elif defined(NEMO_MOE_EARLY_ODD)
+    // The even heartbeat still waits on all sixteen receive credits.
+    // Its peers cannot announce the midpoint until all ranks registered.
+    // On this schedule, sender semaphore 7 has no competing user.
+    static_assert(workers == 16 && links == 2 && payload_pages == 4 && NEMO_MOE_WINDOW == 128 && batch == 4);
+    static_assert(NEMO_MOE_EARLY_ODD == 8 || NEMO_MOE_EARLY_ODD == 16);
+    const uint32_t alternate = get_semaphore(7);
 #endif
     for (uint32_t i = link; i < rows; i += links) {
         // Every burst waits before its first row. Optionally send the next
         // heartbeat while the previous burst still has a few rows to send.
 #ifdef NEMO_HEARTBEAT_LEAD
         const uint32_t signal_row = i < links ? i : i + NEMO_HEARTBEAT_LEAD * links;
+#elif defined(NEMO_MOE_EARLY_ODD)
+        // Announce only the *second* burst early. Both 32-row waits
+        // stay in place. A new window cannot send before all ranks
+        // have retired the previous owner of its receive slots.
+        constexpr uint32_t lead = NEMO_MOE_EARLY_ODD;
+        const auto phase = (i / links) % (2 * burst);
+        const uint32_t signal_row = phase == 0 ? i : (phase == burst - lead ? i + lead * links : rows);
 #else
         const uint32_t signal_row = i;
 #endif
@@ -143,7 +157,7 @@ void kernel_main() {
 #ifdef NEMO_MOE_SENDER_STALLS
             stamps.credit();
 #endif
-#ifdef NEMO_HEARTBEAT_LEAD
+#if defined(NEMO_HEARTBEAT_LEAD) || defined(NEMO_MOE_EARLY_ODD)
             const uint32_t barrier = (signal_row / links / burst) % 2 ? alternate : sync;
 #else
             const uint32_t barrier = sync;
@@ -157,7 +171,10 @@ void kernel_main() {
             fwd.send_payload_flush_blocking_from_address((uint32_t)hdr[0], sizeof(PACKET_HEADER_TYPE));
             bwd.wait_for_empty_write_slot();
             bwd.send_payload_flush_blocking_from_address((uint32_t)hdr[1], sizeof(PACKET_HEADER_TYPE));
-#ifdef NEMO_HEARTBEAT_LEAD
+#ifdef NEMO_MOE_SENDER_STALLS
+            stamps.sent();
+#endif
+#if defined(NEMO_HEARTBEAT_LEAD) || defined(NEMO_MOE_EARLY_ODD)
 #ifdef NEMO_PROFILE
             stamps.data[4] = stamps.data[4] + (stamps.cycles() - begin);
 #endif
@@ -177,6 +194,9 @@ void kernel_main() {
             const uint32_t epoch = (i / links) / burst + 1;
             const uint32_t arrived = 3 * epoch;
             const bool last = epoch * burst * links + link >= rows;
+#endif
+#ifdef NEMO_MOE_SENDER_STALLS
+            stamps.waiting(i);
 #endif
             noc_semaphore_wait_min(ready, arrived);
 #ifdef NEMO_MOE_SENDER_STALLS

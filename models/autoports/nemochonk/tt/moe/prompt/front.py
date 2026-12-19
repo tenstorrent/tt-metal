@@ -63,6 +63,8 @@ class Prompt:
     combine_gains = False
     norm_prefix = 0
     split_expand = 0
+    overlap_scatter = 0
+    early_odd = 0
     tagged_input = 0
     input_mix = 0
     register_rms = (0, 0)  # shortcut and shared worker schedules
@@ -149,6 +151,8 @@ class Prompt:
             "combine_gains",
             "norm_prefix",
             "split_expand",
+            "overlap_scatter",
+            "early_odd",
             "tagged_input",
             "input_mix",
             "register_rms",
@@ -342,6 +346,12 @@ class Prompt:
         if self.norm_prefix:
             assert self.norm_prefix in (32, 64) and self.expanded_l1 and self.norm_l1 == 24
             assert self.shared_ahead == 1 and not (self.normalize_half or self.pair_tail)
+        if self.overlap_scatter:
+            assert self.overlap_scatter in (1, 2) and self.tilize_latent and self.lane_reuse
+            assert self.lane_plan == 3 and self.expanded_l1 and not (Pipeline.defer_scatter or self.reader_store)
+        if self.early_odd:
+            assert self.early_odd in (8, 16) and self.expanded_l1 and self.window == 128 and self.publish_rows == 4
+            assert self.h == 16 and self.links == 2 and not (self.half_credit or self.pair_tail or self.subpanels)
         if self.split_expand:
             assert self.split_expand in (1, 2) and self.expanded_l1 and self.hidden_reader
             assert self.compact_split and self.norm_l1 == 24 and self.norm_prefix in (0, 64)
@@ -835,6 +845,8 @@ class Prompt:
         for k in ks:
             if role(k) in {"shared_io.cpp", "exchange.cpp", "wide_io.cpp", "wide.cpp"}:
                 k.defines = [*k.defines, ("NEMO_MOE_WINDOW", str(window))]
+            if self.overlap_scatter and role(k) == "exchange.cpp" and k.compile_time_args[0] == 32:
+                k.defines = [*k.defines, ("NEMO_OVERLAP_SCATTER", str(self.overlap_scatter))]
         if self.early_shared:
             for k in ks:
                 if role(k) in {"shared_io.cpp", "wide_io.cpp", "wide.cpp"}:
@@ -1222,6 +1234,8 @@ class Prompt:
                     moe=True,
                 )
                 sender.defines = [*sender.defines, ("NEMO_MOE_WINDOW", str(window))]
+                if self.early_odd:
+                    sender.defines = [*sender.defines, ("NEMO_MOE_EARLY_ODD", str(self.early_odd))]
                 if timeline is not None and self.profile_sender:
                     sender.defines = [*sender.defines, ("NEMO_MOE_SENDER_STALLS", str(timeline.buffer_address()))]
                 if self.half_credit:

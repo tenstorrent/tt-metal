@@ -10,7 +10,7 @@
 struct MoeSenderStalls {
     volatile uint32_t tt_l1_ptr* const samples = reinterpret_cast<volatile uint32_t tt_l1_ptr*>(get_write_ptr(29));
     volatile uint32_t tt_l1_ptr* panel = samples;
-    uint32_t odd = 0, before = 0;
+    uint32_t odd = 0, announcement = 0, before = 0;
 
     static inline uint32_t cycles() {
         return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
@@ -22,17 +22,22 @@ struct MoeSenderStalls {
         }
     }
     inline void enter(uint32_t row) {
-        odd = row / 64 % 2;
-        if (!odd) {
+        announcement = row / 64 % 2;
+        if (!announcement) {
             panel = samples + row / 128 * 8;
             panel[0] = cycles();
         }
     }
     inline void credit() {
         before = cycles();
-        if (!odd) {
+        if (!announcement) {
             panel[1] = before - panel[0];
         }
+    }
+    inline void sent() { panel[2 + announcement] = cycles() - before; }
+    inline void waiting(uint32_t row) {
+        odd = row / 64 % 2;
+        before = cycles();
     }
     inline void heartbeat() { panel[2 + odd] = panel[2 + odd] + (cycles() - before); }
     inline void end() { panel[7] = cycles() - panel[0]; }
