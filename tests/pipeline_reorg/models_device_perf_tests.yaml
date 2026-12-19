@@ -65,7 +65,7 @@
 - name: LLK util WH Galaxy tuned
   cmd: |
     export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000 ARM_TIMEOUT=1500 
-    LLAMA_DIR=/mnt/MLPerf/tt_dnn-models/llama/Llama3.3-70B-Instruct/ ./llk_util_run.sh wh-galaxy-llama70b -- "python -m tracy -p -r -v -o \$PROF -m pytest --timeout 1400 models/demos/llama3_70b_galaxy/tests/test_decoder_device_perf.py::test_llama_demo"
+    LLAMA_DIR=/mnt/MLPerf/tt_dnn-models/llama/Llama3.3-70B-Instruct/ HF_MODEL=meta-llama/Llama-3.3-70B-Instruct TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.3-70B-Instruct ./llk_util_run.sh wh-galaxy-llama70b -- "python -m tracy -p -r -v -o \$PROF -m pytest --timeout 1400 models/demos/llama3_70b_galaxy/tests/test_decoder_device_perf.py::test_llama_demo"
     HF_MODEL=Qwen/Qwen3-32B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3-32B ./llk_util_run.sh wh-galaxy-qwen3-32b -- "python -m tracy -p -r -v -o \$PROF -m pytest --timeout 1400 models/demos/llama3_70b_galaxy/tests/test_decoder_device_perf.py::test_qwen_demo"
     ls -R generated/test_reports/llk_util | head -100
   model: llk-util
