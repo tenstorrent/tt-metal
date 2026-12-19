@@ -225,8 +225,8 @@ def check(mesh, ckpt, args):
         variants = [setup(piece, True), setup(rows, False)]
     if args.roll_six:
         sibling.append(setup(rows, False, rolling=True))
-    if args.paired_pack or args.paired_fold:
-        attr = "fold_mask" if args.paired_fold else "pack_blend"
+    if args.paired_pack or args.paired_fold or args.paired_digits:
+        attr = "pair_digits" if args.paired_digits else "fold_mask" if args.paired_fold else "pack_blend"
         with patch.object(DSA, attr, False):
             sibling.append(setup(rows, False))
     if args.paired_order:
@@ -297,6 +297,7 @@ def check(mesh, ckpt, args):
                 or args.paired_window
                 or args.paired_order
                 or args.paired_pack
+                or args.paired_digits
                 or args.paired_fold
             ):
                 assert len(values) == 4 and all(
@@ -344,6 +345,7 @@ def check(mesh, ckpt, args):
                             or args.paired_window
                             or args.paired_order
                             or args.paired_pack
+                            or args.paired_digits
                             or args.paired_fold
                         ):
                             assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), ("bytes", prefix, valid)
@@ -390,6 +392,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_digits:
+                tests.append(("single digits", rows))
             elif args.paired_fold:
                 tests.append(("independent masks", rows))
             elif args.paired_pack:
@@ -486,8 +490,9 @@ def main():
     p.add_argument("--paired-order", action="store_true", help="Also time unconditional chronological sorting")
     p.add_argument("--paired-pack", action="store_true", help="Time MATH and PACK blending on identical inputs")
     p.add_argument("--paired-fold", action="store_true", help="Time independent and interleaved SFPU masks")
+    p.add_argument("--paired-digits", action="store_true", help="Compare two-digit histograms to separate passes")
     args = p.parse_args()
-    if (args.paired_pack or args.paired_fold) and (
+    if (args.paired_pack or args.paired_fold or args.paired_digits) and (
         args.paired_order
         or args.paired_window
         or args.paired_hits
@@ -506,9 +511,12 @@ def main():
         or args.piece != 512
         or (args.paired_pack and (args.paired_fold or not DSA.pack_blend))
         or (args.paired_fold and not DSA.fold_mask)
+        or (args.paired_digits and (args.paired_pack or args.paired_fold or not DSA.pair_digits))
         or not DSA.mask_pairs
         or DSA.long_shards != 6
     ):
+        if args.paired_digits:
+            p.error("--paired-digits needs --pair-digits on six-shard BF16 T4096 without other probes")
         if args.paired_fold:
             p.error("--paired-fold requires --fold-mask on the six-shard BF16 T4096 path without other probes")
         p.error("--paired-pack requires --pack-blend on the six-shard BF16 T4096 path without other probes")
