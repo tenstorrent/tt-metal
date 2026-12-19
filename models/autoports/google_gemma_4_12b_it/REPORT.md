@@ -349,6 +349,14 @@ Prefill now (commit 0de3bda9314): 128 tok 69.6 ms, 4096 0.95 s (FPU util 0.36), 
 | A22 | Earlier reducer frees under DYN (ATTN_RING_SCHED 11, 7 vs 15) (est 0.1 h, act 0.1 h) | full b16 32K 2538/2548 and 2526/2622 vs 2668/2481 µs: within noise, not kept |
 | A23 | EAGER on top of DYN (est 0.1 h, act 0.1 h) | full b16 32K 2668/2481 → 2396/2369 µs (floor 2237; 1.06×), 4K unchanged; needs scripts/attn_gate.sh with ATTN_EAGER=1 before it becomes default (device held by long evals) |
 | A24 | DYN late stop (ATTN_STOP): slow-location cores skip a late claim when they would finish last (est 0.7 h, act 0.6 h) | CPU sim on the 32K b16 grid (per-core rates): last reader end 2497 → 2442 µs at factor 4 (fluid bound 2337); off by default, device test pending |
+| A25 | Config-ring fit: per-kernel args instead of one big common-arg block, + hang fix (722d1ed3a59, 89b895c1c7a) (est 1 h, act 1.5 h incl. one watchdog reset) | b1 4K 29.24 → 27.83 ms, same-kind gaps 38.8 → 3.1 µs, gate PASS: kept |
+| A26 | EAGER/STOP in chain + tail-knob sweep (NPU_SLIDING, KVDEPTH, NOC1_ROWS, PSMIN_FULL, RPH) (est 0.5 h, act 0.7 h) | EAGER: b16 32K 63.25 → 61.57 ms, gate PASS, default (eede7d63ba9); STOP −0.1 ms (noise), off; knobs: defaults already at optimum |
+| A27 | M-side stall accounting for a deeper M prefetch (CPU) (est 0.3 h, act 0.5 h) | b1 sliding: no stall (attention 21 µs fits in the 25 µs ring); full layers and b16 stall on a full ring; a bigger ring would give ≤ 0.5 ms at b16 and L1 has no room: not built |
+| A28 | Taper of last pieces, chunk grouping, 2-row sliding chunks (86f98c21025, 5df9df20af6; flags) (est 1 h, act 1.15 h) | taper and 2-row chunks: no gain; grouping correct and invariant but needs K/V depth 4 (565 KB arena vs 491 KB with bf16 KV): inactive |
+| A29 | Timing ablations + b1 long-context probe (833e13249ec) (est 0.3 h, act 0.35 h) | b1 262K: one piece per core, slowest core reads 1256 µs vs median 838; math is ~1.2 ms/step of the 262K excess, mostly per-chunk fixed cost |
+| A30 | Two-level piece count for long full-layer segments, ATTN_PS2_FULL=6,270 (79aa72be808) (est 0.5 h, act 0.55 h) | b1 262K 38.10 → 37.21, 128K 32.92 → 32.62 ms, ≤ 32K and b16 unchanged, gate PASS: default (71997481125). Plain NPU_FULL=270 had the same 262K gain but +0.5 ms at b16 32K |
+| A31 | b16 sliding tail: 2-row chunks, more pieces, taper, grouping, approximate exp (est 0.2 h, act 0.1 h device) | 283–311 µs vs 283–291 default: no gain; ~26 µs remain after the last read (17 µs last-chunk compute + ~10 µs reducer) |
+| A32 | Reducer combine overlapped with the final pieces (design only, CPU) (est —, act 0.2 h) | floor of the saving ~0.24–0.32 ms/step at b16 4K, ~0 at b1, for 5–8 h and a ring/EAGER protocol change that hung before: not built (What was not done) |
 
 ## Changes outside the model folder (commits after bringup-base 59554af9)
 | repo | commit | files | why |
@@ -418,5 +426,7 @@ next to this file.
 | Binary identity of decode with prefill (bitwise, not just top-1) | different op paths (fused decode vs ttnn prefill); resume and decode_vs_prefill agree to rounding | not planned |
 | SDPA K/V multicast along the prefill chain | chained prefill SDPA is now K/V-hop bound (55 µs vs 34 µs per step); estimate 4096@28672 61 → ~40 ms per call | 3–4 h, high risk |
 | Deeper M-engine weight prefetch during attention (b16) | in-chain attention ends ~35 µs (sliding, b16 4K) after its last KV read, and during that tail DRAM idles because the M weight ring is full (~600 bfp8 tiles per core at TH 16 ≈ 20 µs of stream). A deeper prefetch needs L1 on the M cores, but L1 is allocated in lockstep and the range above the ring is the attention arena on every core (MBuffers.big) | ~1.4 ms at b16 4K; 3–5 h (M-only arena layout or per-core allocation), high risk |
+| Overlapped reducer combine in the attention stage (b16 sliding tail) | the ~13 µs reducer step at b16 could fold early pieces during the tail, leaving ~5–7 µs; the last chunk's ~17 µs compute stays | ~0.3 ms/step at b16 4K (0.7%), ~0 at b1; 5–8 h + 2–3 device windows, high risk (ring and EAGER protocol, fp32 accumulators in reducer L1, numerics change) |
+| Chunk grouping at bf16 KV (ATTN_CGRP) | needs K/V depth 4 (565 KB) in a 491 KB arena | per-chunk fixed cost is most of the ~1.2 ms math at b1 262K; needs an arena re-layout, ~2–3 h |
 | SWE-100 | not required by the owner | — |
 | Tau2 with the card's user simulator | the card does not name it (tau2 default gpt-4.1); no external API may be used, so the user simulator is the local model | — |
