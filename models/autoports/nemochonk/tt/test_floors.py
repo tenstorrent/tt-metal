@@ -32,6 +32,10 @@ class Floors(unittest.TestCase):
         base = decode_floor(raw)
         moved = decode_floor(raw, (20 * 40 * 80 * 2048, 28 * 4469760, 28 * 4939776))
         self.assertAlmostEqual(sum(base.values()), sum(moved.values()))
+        sparse = decode_floor(raw, (20 * 40 * 80 * 2048, 28 * 4469760, 28 * 4939776), 8 * 40 * 80 * 2048)
+        self.assertAlmostEqual(sparse["*"] - moved["*"], 0.1024)
+        self.assertAlmostEqual(moved["E"] - sparse["E"], 0.1024)
+        self.assertAlmostEqual(sum(sparse.values()), sum(base.values()))
         self.assertAlmostEqual(moved["M"] - base["M"], 0.01156)
         self.assertAlmostEqual(base["E"] - moved["E"], 0.01156)
         with self.assertRaises(ValueError):

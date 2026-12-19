@@ -82,6 +82,7 @@ def flags(args):
         "early_tp",
         "split_expansion",
         "stage_input",
+        "sparse_experts",
         "batch_attention_depth",
         "batch_shared_depth",
     ):
@@ -381,6 +382,7 @@ def run(base, args, stats, ids):
                 "reuse_mixed",
                 "retain_batch",
                 "stage_input",
+                "sparse_experts",
                 "early_experts",
                 "stripe_decode",
                 "overlap_decode",

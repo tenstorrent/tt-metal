@@ -83,11 +83,11 @@ def transfers(job):
 
     path = job / "offline.json"
     if not path.is_file():
-        return 0, 0, 0
+        return 0, 0, 0, 0
     data = json.loads(path.read_text())
     args, env = data["command"], data["worker"]
     if "--batch" not in args or args[args.index("--batch") + 1] != "1" or env.get("NEMO_EARLY_EXPERTS") != "1":
-        return 0, 0, 0
+        return 0, 0, 0, 0
     pattern = json.loads((Path(env["NEMO_MODEL_PATH"]) / "params.json").read_text())["hybrid_layer_pattern"]
     if (pattern.count("ME"), pattern.count("EM")) != (20, 28):
         raise ValueError("Unexpected GDP and expert adjacency")
@@ -97,10 +97,15 @@ def transfers(job):
     useful, physical = tail_bytes(depth)
     keep = retained(env.get("NEMO_PROTECT_GDP"))
     mixed = sum(pattern[i - 1 : i + 1] == "EM" and i not in keep for i in range(1, len(pattern)))
-    return gate_and_latent, mixed * useful, mixed * physical
+    sparse = 0
+    if int(env.get("NEMO_SPARSE_EXPERTS", "0")):
+        if pages != 80 or depth != 6 or pattern.count("*E") != 8:
+            raise ValueError("Unexpected sparse read schedule")
+        sparse = pattern.count("*E") * 40 * pages * 2048
+    return gate_and_latent, mixed * useful, mixed * physical, sparse
 
 
-def decode_floor(parts, moved=(0, 0, 0)):
+def decode_floor(parts, moved=(0, 0, 0), sparse=0):
     remaining = dict(parts)
     wide = remaining.pop("wide norm") / sum(READERS.values())
     times = {k: (sum(remaining.pop(name) for name in names) + READERS[k] * wide) / 1000 for k, names in DRAM.items()}
@@ -109,7 +114,8 @@ def decode_floor(parts, moved=(0, 0, 0)):
     gate, gdp, _ = moved
     net_ms = (gate - gdp) * 1000 / BANDWIDTH
     times["M"] += net_ms
-    times["E"] -= net_ms
+    times["*"] += sparse * 1000 / BANDWIDTH
+    times["E"] -= net_ms + sparse * 1000 / BANDWIDTH
     return times
 
 
@@ -159,7 +165,8 @@ def decode_pass(job, *, profile):
             label, b, c, mode, total, elapsed, pct = pending
             raw = ast.literal_eval(line.removeprefix("floor_us "))
             root = job.parent if job.name in ("unmarked", "profiled") else job
-            parts = decode_floor(raw, transfers(root))
+            *moved, sparse = transfers(root)
+            parts = decode_floor(raw, moved, sparse)
             close(sum(parts.values()), total, 0.000061)
             close(sum(parts.values()) / elapsed * 100, pct, 0.0016)
             union = verify_routes(job / f"{label}_routes.pt", b, raw["routed FFN"], tile_bytes)
@@ -292,7 +299,9 @@ def main():
             rows, unit = decode_rows(job), "ms"
         print(f"\n## {job.name}\n")
         if unit == "ms":
-            gate, gdp, physical = transfers(job)
+            gate, gdp, physical, sparse = transfers(job)
+            if sparse:
+                print(f"Sparse attention reads {sparse:,} B/chip of the following expert weights.")
             if gate:
                 print(
                     f"Per chip, GDP reads {gate:,} B of the next expert weights. "

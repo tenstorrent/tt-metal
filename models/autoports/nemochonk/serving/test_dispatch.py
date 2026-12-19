@@ -109,6 +109,19 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options([*base, extra])
 
+    def test_sparse_experts(self):
+        base = "--dual --stripe-decode --overlap-decode --shadow-v --early-experts --row-decode".split()
+        for users in (1, 16):
+            for delay in (28, 48):
+                config = options([*base, "--users", str(users), "--stage-input", "6", "--sparse-experts", str(delay)])
+                self.assertEqual(options(flags(config)).sparse_experts, delay)
+                with TemporaryDirectory() as tmp:
+                    env, _ = command(config, tmp)
+                self.assertEqual(env["NEMO_SPARSE_EXPERTS"], str(delay))
+        for extra in ("", "--stage-input 4", "--stage-input 6 --no-row-decode", "--stage-input 6 --sparse-experts 32"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*base, "--sparse-experts", "48", *extra.split()])
+
     def test_stage_input(self):
         base = "--dual --stripe-decode --overlap-decode --shadow-v --early-experts --row-decode".split()
         for depth in (4, 6):

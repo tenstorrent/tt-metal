@@ -165,6 +165,12 @@ def configure_weights():
                     raise ValueError("Staging requires B1 row decode and 4 or 6 blocks")
                 MoE.next_input = (100000, int(depth), "tail")
                 MoE.ahead = (54000 if depth == "6" else 57000, 80, LATENT)
+        if delay := int(os.getenv("NEMO_SPARSE_EXPERTS", "0")):
+            from ..tt.moe import LATENT
+
+            if delay not in (28, 48) or MoE.next_input != (100000, 6, "tail"):
+                raise ValueError("Unexpected sparse expert staging configuration")
+            MoE.sparse_ahead = (1000 * delay, 80, LATENT)
         if os.getenv("NEMO_STRIPE_DECODE") == "1":
             from ..tt.attention import Attention
 
