@@ -28,6 +28,7 @@ from models.tt_dit.models.transformers.magi2 import (
     eltwise_kernel,
     layer_kernels,
     layers_magi2,
+    mhc_boundary,
     mhc_mix,
     mhc_stats,
     moe_magi2,
@@ -45,8 +46,8 @@ from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import SEED
 
 pytestmark = FULL_SIZE
 
-MODULES = (eltwise_kernel, layer_kernels, layers_magi2, mhc_mix, mhc_stats, moe_magi2, ops_magi2, rf_kernels,
-           transformer_magi2, transformer_magi2_refiner, window_attention_magi2)  # fmt: skip
+MODULES = (eltwise_kernel, layer_kernels, layers_magi2, mhc_boundary, mhc_mix, mhc_stats, moe_magi2, ops_magi2,
+           rf_kernels, transformer_magi2, transformer_magi2_refiner, window_attention_magi2)  # fmt: skip
 
 
 class OpLabels:
