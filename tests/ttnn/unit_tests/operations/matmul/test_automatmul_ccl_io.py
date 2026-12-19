@@ -520,3 +520,44 @@ def test_fabric_2d(mesh_device, device_params, axis):
     x2, xs2 = group_x(mesh_device, axis, S, Kr, seed=3)
     z = amm().matmul_reduce_scatter(x2, wr, cluster_axis=axis)
     check(z, lambda d: rs_ref(axis, xs2, Wrr, d), 0.998, "2D matmul_reduce_scatter")
+
+
+# ------------------------------------------------------------------------------------------------ C1 AG (GCL4)
+def _x_mc(kind, S, Kr):
+    """x placements tt-metal's fused AG takes (GCL4 probes): L1 interleaved, L1 / DRAM width-sharded"""
+    if kind == "l1":
+        return ttnn.L1_MEMORY_CONFIG
+    if kind == "l1ws":
+        crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1,
+                                 ttnn.ShardSpec(crs, (S, Kr // 8), ttnn.ShardOrientation.ROW_MAJOR))
+    crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM,
+                             ttnn.ShardSpec(crs, (S, Kr // 8), ttnn.ShardOrientation.ROW_MAJOR))
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("xk", ["l1", "l1ws", "dramws"])
+@pytest.mark.parametrize("S", [256, 1024])
+def test_ag_x_in_place(mesh_device, device_params, axis, xk, S):
+    """C1 (AG): x in L1 interleaved or L1 / DRAM width-sharded (tt-metal's fused AG takes each) is gathered where it is
+    by tt-metal's all_gather (no copy to DRAM), then automatmul's matmul; tt-metal's AG signature too"""
+    n = ngroups(axis)[1]
+    K, Nn = 2048, 1024
+    torch.manual_seed(0)
+    Ws = [torch.randn(K, Nn) / math.sqrt(K) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+    Wr = {rank_of(axis, e): t.reshape(K, Nn) for e, t in enumerate(device_rounded(wt))}
+    x0, xs = group_x(mesh_device, axis, S, K // n)
+    x = ttnn.to_memory_config(x0, _x_mc(xk, S, K // n))
+    y = amm().all_gather_matmul(x, wt, cluster_axis=axis)
+    check(y, lambda d: ag_ref(axis, xs, Wr, d), 0.998, f"ag x {xk}")
+    cw, _ = amm()._ccl_weight(wt, "ag", cluster_axis=axis)
+    io = (amm()._op().automatmul_last_info(cw.layout) or {}).get("io") or []
+    assert any("gathered in place" in e for e in io), io
+    y2 = amm().all_gather_minimal_matmul_async(x, wt, cluster_axis=axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    y2 = y2[0] if isinstance(y2, list) else y2
+    check(y2, lambda d: ag_ref(axis, xs, Wr, d), 0.998, f"agmm x {xk}")
