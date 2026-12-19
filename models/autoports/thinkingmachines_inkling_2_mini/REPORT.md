@@ -1,4 +1,4 @@
-Current item: profile the opt-in decoder and paired prompt schedules | started 2026-12-19 08:38:15 UTC | next: compare saved adapter words and the 32K step and prefill gaps | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: extend the ordered W13 comparison to 64-token prompt traces | started 2026-12-19 08:39:30 UTC | next: verify full graph and packed rows before changing serving | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2313,3 +2313,5 @@ write-compressor attempted five tool calls then the verifier failed all three ch
 Full-page expanded control uses the same numerical representation in more memory. Compact active recovered 35.9%, 47.1% and 47.2% of that gap at B1 and B16 32K and B1 final page. The 4K and 128 regressions are .15% and .27% of a measured step. Test in the fused program. No gain assumed for prefill. At 32K the projected B1/B16 steps are 15.693/85.941 ms, compared with 16.107/94.025 ms. Actual .037 h device.
 
 **First paired results.** The first two 2,048-row controls showed zero delta and 3.99–4.00 ms gains per qualifying visit. Check all four, then 1, 17, 64, 128, 512, 1024 and 2047 live rows, including incomplete teams, before selecting any threshold. Estimate .045 h extra device time. At 16 chunks times 12 visits this would save ~.77 s per 32K prefill. The upcoming 32K integrated trial exercises 2,048 rows only above 128, independent of the 1024 choice. New switches opt in only for this trial. No change in deployed settings.
+
+**Short traces.** The first set of W13 tails overturned the 1024-row working threshold. The plain 64/128-row savings were .332/.588 ms per applicable visit, vs a loss at 17 rows. Across the 12 ordered visits, ~4.0/7.1 ms of .169 s at 128 is material, especially on cache hits. Add a diagnostic threshold at 64 and leave the 32-row trace intact. Wait for complete controls across both signs and visits. The same ordered expert schedule applies only to wide traces. Compare serial 128 to packed 2048 prompts, all selected widths and feedback with the full pool. Estimate .035 h implementation plus .08 device h.

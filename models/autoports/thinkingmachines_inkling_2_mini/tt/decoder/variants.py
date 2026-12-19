@@ -3,7 +3,7 @@
 """Explicitly selectable diagnostic builds for full and isolated decoder probes."""
 
 # Prefill consumes the padded width before per-visit flags are lowered.
-WIDE_W13_ROWS = {"INK_WIDE_W13_1024": 1024, "INK_WIDE_W13_2048": 2048}
+WIDE_W13_ROWS = {"INK_WIDE_W13_64": 64, "INK_WIDE_W13_1024": 1024, "INK_WIDE_W13_2048": 2048}
 
 # Only paired wide visits consume these stages. Keep their order stable
 # across command lines and drop them together at the unpaired boundary.

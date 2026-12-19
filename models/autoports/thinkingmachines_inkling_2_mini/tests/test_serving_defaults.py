@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from ..serving import launch
 from ..tt.configuration import PROMPT_WIDTHS, ROUTER_PLANES, SERVING_VARIANT, SMALL_L1, TRACE_BYTES, WORKER_L1
-from ..tt.decoder.variants import cache_planes, float_history, schedule, visit_schedule
+from ..tt.decoder.variants import WIDE_W13_ROWS, cache_planes, float_history, schedule, visit_schedule
 from ..tt.hybrid_layout import GROUPS, VISIT_COUNT
 
 # Importing the sampler package would initialize the device runtime.
@@ -57,6 +57,22 @@ class ServingDefaults(unittest.TestCase):
         self.assertEqual(config["trace_region_size"], TRACE_BYTES)
         self.assertEqual(config["worker_l1_size"], WORKER_L1)
         self.assertEqual(config["l1_small_size"], SMALL_L1)
+
+    def test_prompt_cutoffs_leave_decode_unchanged(self):
+        base = tuple(k for k in SERVING_VARIANT if k not in WIDE_W13_ROWS)
+        self.assertEqual(sorted(WIDE_W13_ROWS.values()), [64, 1024, 2048])
+        for rows in BUCKETS:
+            ordinary = schedule(base, rows)
+            for key in WIDE_W13_ROWS:
+                selected = schedule((*base, key), rows)
+                for visit in range(VISIT_COUNT):
+                    self.assertEqual(visit_schedule(ordinary, visit), visit_schedule(selected, visit))
+        with self.assertRaises(ValueError):
+            schedule((*base, *WIDE_W13_ROWS), 16)
+        with self.assertRaises(ValueError):
+            schedule(("INK_WIDE_W13_64",), 16)
+        with self.assertRaises(ValueError):
+            schedule(("INK_KEY_GLOBAL",), 16)
 
     def test_scheduled_layout(self):
         flags = SERVING_VARIANT
