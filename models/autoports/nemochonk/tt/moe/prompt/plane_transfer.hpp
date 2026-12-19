@@ -26,6 +26,8 @@ inline void burst(uint64_t src, uint32_t dst) {
 
 #ifdef NEMO_HANDOFF_CB
 static_assert(NEMO_HANDOFF_CB == 1 || NEMO_HANDOFF_CB == 2);
+#endif
+#if defined(NEMO_HANDOFF_CB) || defined(NEMO_PEER_LOW)
 template <uint32_t cb>
 inline void issue(uint64_t expert) {
     static_assert(cb == 1 || cb == 2);

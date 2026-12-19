@@ -461,6 +461,7 @@ def main():
             "partial",
             "rank",
             "team",
+            "low",
             "ready",
             "paths",
             "columns",

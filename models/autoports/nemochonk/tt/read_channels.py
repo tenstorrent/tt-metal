@@ -474,6 +474,19 @@ def ready_schedules():
     }
 
 
+def low_schedules():
+    """Overlap the low plane with activation exchange on selected T4096 workers."""
+    base = team_schedules()
+    half = base["half_both"]
+    return {
+        "half_both": half,
+        **{f"low_{name}": dict(half, low_plane=name) for name in ("up", "down", "both", "fixed", "balanced")},
+        "team_three": base["team_three"],
+        "low_team": dict(base["team_three"], low_plane="balanced"),
+        "low_repeat": half.copy(),
+    }
+
+
 def team_schedules():
     """Use the sixteen TP helper readers for concurrent T4096 expert selection."""
     cases = rank_schedules()
@@ -666,6 +679,7 @@ def available():
         **partial_schedules(),
         **rank_schedules(),
         **team_schedules(),
+        **low_schedules(),
         **ready_schedules(),
         **path_schedules(),
         **triple_schedules(),

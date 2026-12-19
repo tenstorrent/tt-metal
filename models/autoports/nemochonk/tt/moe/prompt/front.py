@@ -101,6 +101,7 @@ class Prompt:
     partial_rows = 0
     peer_reads = ()
     peer_paths = ""
+    low_plane = ""
     peer_schedule = ()  # Ready-first stages and tagged read VC shift.
     stream_groups = ()
     triple_queue = 0
@@ -232,6 +233,7 @@ class Prompt:
             "selector_schedule",
             "peer_reads",
             "peer_paths",
+            "low_plane",
             "peer_schedule",
             "stream_groups",
             "triple_queue",
@@ -665,6 +667,23 @@ class Prompt:
             assert not (self.steady_projection & 2 or self.diagonals or self.pair_tail or self.share_tiles)
         if self.lane_drain:
             assert self.lane_drain in (4, 5, 6) and self.prefer_lane == 4 and self.lane_reuse == 96
+        if self.low_plane:
+            assert self.low_plane in pipeline_cases.LOW_PLANES
+            assert rows == 4096 and self.peer_reads == (3, 3, 2) and self.expert_channel == "late2"
+            assert self.lane_reuse == 96 and self.prefer_lane == 4 and self.half_transport == 3
+            assert self.front_gate and self.local_plans and self.packed_split
+            assert self.front_replica == 1 or self.pair_columns == 3
+            assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and Pipeline.packet_tiles == 4
+            assert not (self.partial_rows or self.lane_tilers or self.cast_layout or self.fourth_start)
+            assert not (self.peer_guard or self.peer_schedule or self.peer_paths or self.weight_noc1)
+            assert not (self.stream_groups or self.group_batch or self.triple_queue or self.push_w1 or self.short_reads)
+            assert not (self.reader_store or self.overlap_scatter or self.assist_input or self.plane_issue)
+            ports, up_masks, down_masks = pipeline_cases.LOW_PLANES[self.low_plane]
+            assert len(ports) == 8 and all(0 <= mask < 64 for mask in ports)
+            self.low_masks = tuple(
+                sum(((bits >> shift) & 7) << (3 * bank) for bank, bits in enumerate(ports)) for shift in (0, 3)
+            )
+            self.peer_masks = up_masks, down_masks
         if self.peer_paths:
             assert self.peer_paths in pipeline_cases.PEER_PATHS
             assert rows == 4096 and self.peer_reads == (3, 3, 2) and self.expert_channel == "late2"

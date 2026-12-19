@@ -9,6 +9,12 @@
 namespace peer_reads {
 static_assert(NEMO_PEER_READS == 1 || NEMO_PEER_READS == 2);
 constexpr bool tagged = NEMO_PEER_READS == 2;
+#ifdef NEMO_PEER_LOW
+// The low plane has one producer for the entire worker lifetime.
+// Both movers use the same logical bank and lane order.
+static_assert(tagged && NEMO_PEER_LOW > 0 && NEMO_PEER_LOW <= 0xffffff && NEMO_LANE_REUSE == 96);
+inline bool writer_low(uint32_t bank, uint32_t lane) { return (NEMO_PEER_LOW >> (3 * bank + lane)) & 1; }
+#endif
 constexpr uint32_t width = get_compile_time_arg_val(0);
 constexpr uint32_t stripe = width / 8 * 2048;
 constexpr uint32_t slots = 196608 / stripe;

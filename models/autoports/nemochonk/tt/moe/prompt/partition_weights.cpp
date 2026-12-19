@@ -11,6 +11,9 @@
 #error "Peer reads need a dedicated dual-plane reader"
 #endif
 #include "peer_reads.hpp"
+#ifdef NEMO_PEER_LOW
+#include "plane_transfer.hpp"
+#endif
 #ifdef NEMO_TRIPLE_QUEUE
 #include "triple_queue.hpp"
 #endif
@@ -144,6 +147,10 @@ void kernel_main() {
     waits.start();
 #ifdef NEMO_PEER_READS
     const auto peers = peer_reads::assigned();
+#ifdef NEMO_PEER_LOW
+    static_assert(NEMO_DUAL_EXPERT && MOE_PACKET_TILES == 4);
+    const bool writer_low = peer_reads::writer_low(bank, lane);
+#endif
 #ifdef NEMO_WEIGHT_LEAD
     static_assert(peer_reads::tagged && (NEMO_WEIGHT_LEAD == 1 || NEMO_WEIGHT_LEAD == 2));
     static_assert(NEMO_LANE_REUSE == 96 && banks == 1);
@@ -269,7 +276,13 @@ void kernel_main() {
         plane_dma::submit(i, src, fetch, waits);
 #else
         cb_reserve_back(1, 128);
+#ifdef NEMO_PEER_LOW
+        if (!writer_low) {
+            cb_reserve_back(2, 96);
+        }
+#else
         cb_reserve_back(2, 96);
+#endif
         waits.charge(0);
         if (fetch) {
             for (uint32_t t = 0; t < 96; t += chunk) {
@@ -283,9 +296,15 @@ void kernel_main() {
         assist_prior(i);
         if (fetch) {
 #endif
+#ifdef NEMO_PEER_LOW
+            if (!writer_low) {
+                plane_dma::issue<2>(src);
+            }
+#else
             for (uint32_t t = 0; t < 96; t += chunk) {
                 noc_async_read_one_packet(src + 96 * 576 + t * 320, get_write_ptr(2) + t * 320, chunk * 320);
             }
+#endif
         }
         waits.charge(1);
 #if NEMO_WEIGHT_LEAD == 2
@@ -312,7 +331,13 @@ void kernel_main() {
         }
 #endif
         cb_push_back(1, 128);
+#ifdef NEMO_PEER_LOW
+        if (!writer_low) {
+            cb_push_back(2, 96);
+        }
+#else
         cb_push_back(2, 96);
+#endif
 #if NEMO_READER_STORE == 3
         if (i) {
             store_group(i - 1);

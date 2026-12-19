@@ -1,17 +1,17 @@
-Current item: Compare medium prefill expert traffic across two chunk sizes | Started 2026-12-19T14:57:14Z | Next: Time idle histogram reuse and the 245K teacher | B1 32768 decode DRAM utilization: 75.570% unmarked at 6.1800 ms (1797690233, 112 steps), best marked 75.585% (1797683699)
+Current item: Check long-session routing and logits with the extended scan | Started 2026-12-19T15:00:47Z | Next: Compare packets and independent B1 input readers | B1 32768 decode DRAM utilization: 75.570% unmarked at 6.1800 ms (1797690233, 112 steps), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 14:00 UTC, 19 December
+## Checkpoint at 15:00 UTC, 19 December
 
 Validation is in progress on four Blackhole chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention overlaps adjacent projections where specified. The standard and million-token profiles have different KV budgets. Final checks must use the selected defaults for each profile.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 6.0434/6.1989 ms at 75.38/75.34% (1797684828, short vocabulary stream). B16 control 20.1622/20.9528 ms at 66.74/66.82% (1797647486), newer 19.6741 ms at 32768, 69.55% (1797677696). B1 1048576 at 149 KiB 8.0327 ms, 70.74% (1797679812). | B1 longer 112-step unmarked sample at 4096 and 32768 took 6.0842/6.2436 ms at 74.87/74.80% (1797688487). Verify final schedules with full server memory and selected arithmetic. |
-| Cold prompt through adapter | 1797684694 B16 capacity T128/4096/32768 0.04361/0.38743/3.41382 s, 5.61/20.55/18.94% FPU. Earlier 1797633366 T1048576 260.153 s. | 1797675877 processed a near-million prefix in 194.025 s. The pooled pilot saved an estimated 2.07 s alone on a 7-prefix paired trial (1797687826). Check interaction with relay depth and query grouping at full 1M. |
+| Sampled decode on seeded KV | B1 4096/32768 6.0434/6.1989 ms at 75.38/75.34% (1797684828, short vocabulary stream). B16 control 20.1622/20.9528 ms at 66.74/66.82% (1797647486), newer 19.6295 ms at 32768, 69.71% (1797690636, narrow vocabulary stream). B1 1048576 at 149 KiB 8.0327 ms, 70.74% (1797679812). | B1 112-step 32768 replay with two waves 6.1832 and 6.1800 ms, 75.53/75.57% (1797690233). Verify final schedules with full server memory and selected arithmetic. |
+| Cold prompt through adapter | 1797684694 B16 capacity T128/4096/32768 0.04361/0.38743/3.41382 s, 5.61/20.55/18.94% FPU. Earlier 1797633366 T1048576 260.153 s. | 1797690870 processed a near-million prefix in 193.475 s. T4096 paired 1797691506 saved 2.11 ms with exact logits. The pooled pilot saved an estimated 2.07 s alone on a 7-prefix paired trial (1797687826). Check interaction with relay depth and query grouping at full 1M. |
 | Served | HTTP 1797683832, 128 outputs, 149 KiB, 16 slots. B1 T128/4096/32768 169.83/164.00/162.05 t/s and TTFT .04819/.39546/3.45286 s. All three targets met. B16 55.87/37.05/160.12 t/s/user and TTFT .27486/4.56090/35.33002 s. Host sampled 0/4346 timed steps. | At B16 T32768 most clients wait for admission. Aggregate decode 31.57 and wall throughput 30.14 tokens/s. Matched 11904 IDs from 1797678111. Opt-in profiles under validation since 266afbb4b25. Remaining checks include 1M over HTTP. |
-| FP32 comparison | 1797647231 passed 504/504 layers. Standard 1797647910, conversation 1797653163 and million 1797642099 pass at 33811, agent p95 .006983/.008177/.007298. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797675877 KL .002543/.008393, top1 99.17%. | Extended 245760 profile matched all 3425 logit rows on the 33811 and shorter prompts and all 2560 rotating rows at 32K. On a 245631-token prompt plus suffix and full-pool warm reuse, 2064 exact token IDs in 1797672700. 1797683131 at 245248 + 512, mean/p95 KL .002615/.008466 and 97.30% top-1. Warm equals cold and all 2560 remapped logit vectors equal solo. A truncated tool stress case diverges even with one BF16 cast in FP32. A complete 197-token control exceeds KL limits (.00490/.02588 on 128 continuations). Complete 720-token reply p95 .010138. BF16 head alone passes the full reply with p95 .009531 but misses the 128-token control and clipped stress continuation. Inline checkpoints reproduce all 76202 earlier HTTP tokens (1797680888). 1797688090 restored=full on all 1408 extended-profile logits. Worst four agent rows in 1797687446 show 21 route changes split across two ingress paths, all upstream of router arithmetic. |
+| FP32 comparison | 1797647231 passed 504/504 layers. Standard 1797647910, conversation 1797653163 and million 1797642099 pass at 33811, agent p95 .006983/.008177/.007298. All five restored turns exactly equal cold (2017 logits). Near 1M, 1797675877 and 1797690870 bitwise identical KL .002543/.008393, top1 99.17%. Second 128-row block .005375/.023455, 98.98%. | Extended 245760 profile matched all 3425 logit rows on the 33811 and shorter prompts and all 2560 rotating rows at 32K. On a 245631-token prompt plus suffix and full-pool warm reuse, 2064 exact token IDs in 1797672700. 1797683131 at 245248 + 512, mean/p95 KL .002615/.008466 and 97.30% top-1. Warm equals cold and all 2560 remapped logit vectors equal solo. A truncated tool stress case diverges even with one BF16 cast in FP32. A complete 197-token control exceeds KL limits (.00490/.02588 on 128 continuations). Complete 720-token reply p95 .010138. BF16 head alone passes the full reply with p95 .009531 but misses the 128-token control and clipped stress continuation. Inline checkpoints reproduce all 76202 earlier HTTP tokens (1797680888). 1797688090 restored=full on all 1408 extended-profile logits. Worst four agent rows in 1797687446 show 21 route changes split across two ingress paths, all upstream of router arithmetic. |
 | Served evaluations | GPQA Diamond 176/198 (88.89%, 95% Wilson 83.75–92.55%) in 4148.95 s, 10/10 in 482.24 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 347.80 s plus 120.01 s verification, both submitted. [Setup and model card search](eval/notes.md). | SWE100 r1 62/100 audited (95% Wilson 52.21–70.90%) in 4916.34 s plus 1971.38 s verification. 54 stock solves and 8 with setup adjustments. Neither requested score was found on the card. |
 
 The [board ledger](#time-and-api-equivalent-cost) links job IDs below to model commits, command lines, exit status and measured device hours. See the experiments [through 11:29 UTC](EXPERIMENTS_01.md), [11:30–20:27 UTC](EXPERIMENTS_02.md), [20:28–01:15 UTC](EXPERIMENTS_03.md), [01:16–05:36 UTC](EXPERIMENTS_04.md) and [05:36–09:34 UTC](EXPERIMENTS_05.md) for plans, comparisons, failures and remaining risks. The item ledger below includes overlapping work.
@@ -693,21 +693,21 @@ Current DSA fit after 32768 with x = midpoint / 1048576 gives 12.276 + 12.976x �
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-19 14:00:01 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1676 completed attempts, including 156 nonzero exits. See entries [1–800](device_jobs.csv), 801–1600 in `device_jobs_02.csv` (local), 1601–1676 in `device_jobs_03.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-19 15:00:01 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1710 completed attempts, including 157 nonzero exits. See entries [1–800](device_jobs.csv), 801–1600 in `device_jobs_02.csv` (local), 1601–1710 in `device_jobs_03.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$3,447.7104 API-equivalent · 6,251,444,125 tokens
+$3,519.4596 API-equivalent · 6,381,428,390 tokens
 
-36.8039 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+37.8040 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 6233892929 | 6172781197 | 0 | 12210941 | 6246103870 | 3446.4440 | 181.8011 |
+| gpt-6.3-astra | 6363634630 | 6301187379 | 0 | 12453505 | 6376088135 | 3518.1932 | 185.1270 |
 | gpt-6.2-sol | 5305974 | 5099133 | 0 | 34281 | 5340255 | 1.2664 | 0.6642 |
-| Total (elapsed) | 6239198903 | 6177880330 | 0 | 12245222 | 6251444125 | 3447.7104 | 36.8039 |
+| Total (elapsed) | 6368940604 | 6306286512 | 0 | 12487786 | 6381428390 | 3519.4596 | 37.8040 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 2654384351 | 2633681307 | 0 | 3929508 | 2658313859 | 1376.2772 | 36.8039 |
+| main | 2736267225 | 2715144535 | 0 | 4023060 | 2740290285 | 1415.9617 | 37.8040 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 515381890 | 510757739 | 0 | 1031294 | 516413184 | 282.5481 | 21.6975 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
@@ -755,9 +755,12 @@ $3,447.7104 API-equivalent · 6,251,444,125 tokens
 | 01a28e46-5bff-7b51-a434-8b5b6c3f5c70 | 53935987 | 53117725 | 0 | 181506 | 54117493 | 35.0534 | 1.4395 |
 | 01a28e58-28b9-7dd1-860e-b9dcd225983e | 41428066 | 40723169 | 0 | 106438 | 41534504 | 26.1860 | 0.8762 |
 | 01a28e68-1571-7e10-ae89-63513e5fb20e | 18616156 | 18305382 | 0 | 54470 | 18670626 | 11.9871 | 0.4194 |
-| 01a28e80-830d-7732-a192-ddac270de8a3 | 16596379 | 16310600 | 0 | 44489 | 16640868 | 10.5900 | 0.4668 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 36.7826 |
-| Total (elapsed) | 6239198903 | 6177880330 | 0 | 12245222 | 6251444125 | 3447.7104 | 36.8039 |
+| 01a28e80-830d-7732-a192-ddac270de8a3 | 24817535 | 24440755 | 0 | 73884 | 24891419 | 15.7459 | 0.8004 |
+| 01a28eac-73fe-7423-ad86-5a16c014ee03 | 11520992 | 11297600 | 0 | 37587 | 11558579 | 7.8097 | 0.2801 |
+| 01a28eb4-2029-75c2-9c44-87c640f4028c | 19026446 | 18618141 | 0 | 55030 | 19081476 | 12.9149 | 0.5192 |
+| 01a28ec0-db13-7620-ab84-22dbf8937444 | 9090233 | 8897058 | 0 | 27000 | 9117233 | 6.1842 | 0.2137 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 37.7618 |
+| Total (elapsed) | 6368940604 | 6306286512 | 0 | 12487786 | 6381428390 | 3519.4596 | 37.8040 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1816,8 +1819,35 @@ $3,447.7104 API-equivalent · 6,251,444,125 tokens
 | Reduce duplicated work in the long attention pilot | 6366984 | 6286931 | 0 | 19709 | 6386693 | 3.9436 | 0.0709 |
 | Compare tagged NoC paths for prompt expert weights | 12558957 | 12443001 | 0 | 24374 | 12583331 | 6.8798 | 0.1083 |
 | Test alternative NoC assignment for attention readers | 2090118 | 2058127 | 0 | 3945 | 2094063 | 1.2370 | 0.0284 |
-| Refresh stage gaps and precision evidence at the 37-hour checkpoint | 1434106 | 1420123 | 0 | 3782 | 1437888 | 0.8312 | 0.0172 |
-| Total (elapsed) | 6239198903 | 6177880330 | 0 | 12245222 | 6251444125 | 3447.7104 | 36.8039 |
+| Refresh stage gaps and precision evidence at the 37-hour checkpoint | 2250284 | 2230640 | 0 | 4605 | 2254889 | 1.2336 | 0.0258 |
+| Validate B16 early rank delivery and GDP history arithmetic | 4822518 | 4782611 | 0 | 7772 | 4830290 | 2.5432 | 0.0449 |
+| Expose the score-first sampler in offline and HTTP profiles | 1772829 | 1759723 | 0 | 4495 | 1777324 | 0.9885 | 0.0191 |
+| Combine sparse expert waves with the served sampler and score schedule | 6637004 | 6604669 | 0 | 11695 | 6648699 | 3.3683 | 0.0590 |
+| Validate native precision and reversed convolution against exact products | 7110625 | 7071038 | 0 | 11612 | 7122237 | 3.6096 | 0.0527 |
+| Explain the reversed gain on the full B1 attention trace | 5337947 | 5309957 | 0 | 7853 | 5345800 | 2.6620 | 0.0373 |
+| Integrate and replay the three-core B1 residual sum | 10274877 | 10240831 | 0 | 11072 | 10285949 | 4.8116 | 0.0805 |
+| Verify candidate audit configuration and reject cross-profile drift | 5167390 | 5109891 | 0 | 6337 | 5173727 | 2.7574 | 0.0379 |
+| Verify full-pool measurement coverage and B16 stage floors | 4230729 | 4079898 | 0 | 11512 | 4242241 | 3.2991 | 0.0684 |
+| Compare B1 sparse overlap with staged and two-wave transfers | 1571046 | 1548206 | 0 | 7759 | 1578805 | 1.1124 | 0.0297 |
+| Check T4096 projection conversion and audit the served SWE setup | 5186561 | 5063332 | 0 | 15198 | 5201759 | 3.6191 | 0.0509 |
+| Check T128 folded GDP, carry and split vocabulary on the full pool | 10620612 | 10444282 | 0 | 24087 | 10644699 | 6.5518 | 0.0656 |
+| Evaluate grouped sparse index reads at 811008 and 1044480 | 781306 | 773168 | 0 | 1015 | 782321 | 0.4150 | 0.0040 |
+| Evaluate grouped sparse index reads on eight 811008-token histories | 6511804 | 6458636 | 0 | 11034 | 6522838 | 3.4502 | 0.0326 |
+| Integrate fused 384-row projection timings and plan matched long scans | 4094963 | 4070614 | 0 | 7386 | 4102349 | 2.1185 | 0.0237 |
+| Verify full million-token carry with KV bank rotation | 4088690 | 4047987 | 0 | 5917 | 4094607 | 2.1815 | 0.0437 |
+| Check partial expert tiles, packed attention and the revised GDP simulation | 4127046 | 4089423 | 0 | 7538 | 4134584 | 2.2383 | 0.0319 |
+| Test the effect of GDP input precision on the last 512 positions | 10384284 | 10211450 | 0 | 18323 | 10402607 | 6.2002 | 0.0613 |
+| Increase prompt selector parallelism and measure 4096-row GDP cadence | 3620330 | 3588252 | 0 | 7952 | 3628282 | 2.0100 | 0.0284 |
+| Verify projection traffic and ranking controls on 4096-row layers | 7924108 | 7865480 | 0 | 13215 | 7937323 | 4.1438 | 0.0363 |
+| Compare three-block index transfers and prepare exact boundary checks | 4705341 | 4672357 | 0 | 14195 | 4719536 | 2.7006 | 0.0301 |
+| Validate low-plane T128 reads, matched attention boundaries and combined HTTP flags | 3978389 | 3963479 | 0 | 5733 | 3984122 | 1.9340 | 0.0234 |
+| Check fused attention edges over 1048064 tokens and combined prompt serving | 8259779 | 8219707 | 0 | 9010 | 8268789 | 3.9689 | 0.0297 |
+| Defer B16 attention output reads until the index scan has consumed its keys | 3119293 | 3078324 | 0 | 8131 | 3127424 | 1.8843 | 0.0370 |
+| Check twin attention projections through position 1048575 | 1105165 | 1088703 | 0 | 3190 | 1108355 | 0.6948 | 0.0173 |
+| Compare medium prefill expert traffic across two chunk sizes | 2785918 | 2753549 | 0 | 6968 | 2792886 | 1.6391 | 0.0312 |
+| Verify idle histogram reuse with three relay slots | 588722 | 583078 | 0 | 2211 | 590933 | 0.3668 | 0.0109 |
+| Move low-plane reads to selected activation writers for 4096 rows | 118247 | 117020 | 0 | 531 | 118778 | 0.0779 | 0.0043 |
+| Total (elapsed) | 6368940604 | 6306286512 | 0 | 12487786 | 6381428390 | 3519.4596 | 37.8040 |
 <!-- cost-end -->
 
 ## Experiments from 09:34 UTC, 19 December
@@ -2632,3 +2662,11 @@ HTTP C7 estimate .04 h host and .07 h board. Relative to C6, use half_both for 4
 1797691921 (.0714 h) vs 1797675877. Twin-score kernel with both adjacent projections, same TP packet plan, half carry protection and 256 blocks. 189.5893 vs 194.0247 s through 1048064 (4.4354 s or 2.29% saved vs 2.61 projected). At 786432 the gain was 3.241 s, at 917504 it was 3.835. Through 1048576 including forced readbacks, 194.198 vs 199.481 s. All ten carry comparisons and all 536870912 bytes of fp32 logits identical, as were the position arrays. 482 scored, .0025428/.0083926 KL, 99.17% top1. Same sub-block limitations. 474.37 MB free per chip after capture (474372096 bytes), largest free extent per bank 55521664. Promote to HTTP testing at this length. Same numerical result as 1797690870 which separately tested the KV rotation. Host verification .014 h.
 
 1797692179 (.0049 h), expert tail 12/12 exact L5,27,66 × P0,17,235,511 each with 20 shard comparisons. All 15 logged route checks exact including repeat. 75 rank-equality checks passed. Wait for full trace comparisons. B16 index prep actual .217 agent h + .038 review and integration. 446+8 CPU tests.
+
+1797692196, .0384 h vs .07 h estimate, T1024. 28 expert layer comparisons on the same prompt with five-trial timing. Dual before/after 106.280/106.191 ms, medium_lead 83.224, medium_after 83.334, medium_replica 83.358, medium_plan 84.585. All exact. 23.01 ms improvement relative to midpoint vs 22.78 projected. Lead saves .683–.927 ms per layer vs first. Target conversation and extended prefill suffixes with 1024-row buckets. Standard profile does not enable this bucket. Host review .009 h.
+
+### Low-plane transfers on the activation writer
+
+Estimate .45–.75 agent h, .04 host h integration, .03–.06 h isolated, .07–.13 h integrated. Instead of moving whole workers, keep 54 KiB on the reader and put 30 KiB on the activation writer, for 24 selected lane-bank pairs per rank. UNPACK consumes CB2 before CB0 so two CB0 slots bound outstanding issues to the two CB2 slots even across parity reuse. Gate with compile time masks. No changes to activations, dequantization or arithmetic. Peak directed link estimate on 329 placement maps with 66.2% misses and three stripes moves 443.4→338.1 KiB and the eighth busiest link 359.0→291.5. At 43.2 GB/s and 20–40% exposure this gives .32–1.00 µs per group or ~3.6–7.7 ms through 28 layers. Extra writer traffic can delay TP and scatter. Probe W1, W2, both, fixed, balanced and with team-three. Agent .17 h, 1153 unchanged snapshots, 54 bindings, offline 40 signatures plus 16 controls and 24 paired equivalences, ASan/UBSan on 0–592 groups, 84 saved lane plans, 9 negative tests.
+
+Low-plane controls 447+8 CPU tests passed. .018 host h. Keep disabled pending timings. 1797692335, .0245 h, twin-score with idle histogram, three relay slots and decode workspace at 811008. Earlier summary attempt just before completion failed its eight-result assertion. All eight complete, ordered IDs and heads exact. 12.570 µs/query with readback, mesh index 8.741, scan 7.246, shared tail 5.783 and wait 1.737 vs 11.032/7.175/5.698/4.270/.314 for the four-resident plan. Departing from the paired-depth result at younger contexts needs evidence over the full prefix. 245248 scan under test against 1797683131.

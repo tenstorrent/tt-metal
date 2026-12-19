@@ -313,6 +313,17 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(value["peer_reads"], (3, 3, 2))
             self.assertEqual(value["half_transport"], 3)
 
+    def test_low_schedules(self):
+        from .read_channels import available, low_schedules
+
+        cases = low_schedules()
+        self.assertEqual(cases["half_both"], cases["low_repeat"])
+        self.assertEqual(cases["low_team"], dict(cases["team_three"], low_plane="balanced"))
+        for key in ("up", "down", "both", "fixed", "balanced"):
+            self.assertEqual(cases[f"low_{key}"], dict(cases["half_both"], low_plane=key))
+        for name, value in cases.items():
+            self.assertEqual(available()[name], value)
+
     def test_team_schedules(self):
         from .read_channels import available, team_schedules
 

@@ -64,6 +64,23 @@ def short_schedules():
     }
 
 
+# The low-plane mask uses W1 bits 0..2 and W2 bits 3..5 per bank.
+# The final two masks optionally assign the eight activation sources
+# per destination. The balanced case partitions both sets of flows.
+_LOW_BANKS = (11, 26, 38, 7, 42, 42, 26, 42)
+LOW_PLANES = {
+    "up": ((7,) * 8, (), ()),
+    "down": ((56,) * 8, (), ()),
+    "both": ((63,) * 8, (), ()),
+    "fixed": (_LOW_BANKS, (), ()),
+    "balanced": (
+        _LOW_BANKS,
+        (16, 64, 80, 32, 0, 100, 0, 128, 68, 0, 32, 32, 25, 13, 19, 35, 7, 19, 200, 13, 19, 138, 7, 19),
+        (68, 13, 13, 7, 7, 11, 192, 13, 136, 35, 8, 42, 76, 14, 14, 20, 2, 208, 136, 12, 176, 42, 14, 11),
+    ),
+}
+
+
 # Each six-bit bank mask moves complete weight readers to NoC1.
 # The low three bits select W1 lanes 0–2 and the high three select
 # W2. A worker's writer uses the opposite port. The other two rows
@@ -168,6 +185,11 @@ def schedules():
                 ("faces", dict(lane_tilers=(16, 1), partial_rows=7)),
             )
         },
+        **{
+            f"low-{name}": (dict(replica, early_odd=16, half_transport=3, norm_prefix=64, low_plane=name), 2, 128)
+            for name in LOW_PLANES
+        },
+        "low-team": (dict(columns, half_transport=3, norm_prefix=64, route_team=216, low_plane="balanced"), 2, 128),
         **{
             f"team-{name}": (dict(columns, half_transport=3, norm_prefix=64, route_team=rows, **opts), 2, 128)
             for name, rows, opts in (

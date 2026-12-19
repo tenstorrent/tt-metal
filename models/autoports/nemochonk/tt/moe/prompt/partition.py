@@ -548,6 +548,12 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 assert not own and values[34:36] == [0, 0]
                 values[34:36] = split[3 * bank + lane]
                 wr[c.x][c.y] = values
+            if full and full.low_plane and full.low_masks[int(k == 32)]:
+                # Append the weight bases after projection and replica
+                # arguments. The NCRISC keeps its original private copy.
+                values = list(wr[c.x][c.y])
+                assert split and not reverse and len(values) == 131
+                wr[c.x][c.y] = [*values, *list(rd[c.x][c.y])[2:10]]
             cm[c.x][c.y] = [int(k == 32 or lane < 2), int(lane == 3), (rows + 7 - bank) // 8]
         ct = [k, capacity, rows, full.h if full else 0, full.links if full else 0]
         # Keep each barrier and its requests on the same data mover.
@@ -606,6 +612,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                         op.defines = [*op.defines, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
                     if split:
                         op.defines = [*op.defines, ("NEMO_PEER_READS", str(full.peer_reads[2]))]
+                if full.low_plane and (mask := full.low_masks[int(k == 32)]):
+                    assert split and rows == 4096 and len(movers) == 1 and configure_vc
+                    for op in kernels[-2:]:
+                        op.defines = [*op.defines, ("NEMO_PEER_LOW", str(mask))]
                 if full.peer_schedule:
                     assert split and len(movers) == 1 and rows == 4096 and configure_vc
                     stages, shift = full.peer_schedule

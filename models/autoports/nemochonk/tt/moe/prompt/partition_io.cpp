@@ -14,7 +14,7 @@
 #include "ckernel_defs.h"
 
 #include "events.hpp"
-#ifdef NEMO_HANDOFF_CB
+#if defined(NEMO_HANDOFF_CB) || defined(NEMO_PEER_LOW)
 #include "plane_transfer.hpp"
 #endif
 #if NEMO_SHORT_ROUTE >= 2
@@ -976,6 +976,24 @@ void kernel_main() {
     static_assert(lag == 1 && !pending_store);
     const uint32_t own = get_arg_val<uint32_t>(35);
     const bool split = get_arg_val<uint32_t>(34) > 1;
+#ifdef NEMO_PEER_LOW
+    static_assert(rows == 4096 && projection::tilers + 56 == 131 && lag == 1);
+    const bool writer_low = peer_reads::writer_low(bank, lane);
+    auto issue_low = [&](uint32_t g) {
+        // UNPACK pops low before CB0. A two-slot CB0 reservation for g
+        // therefore guarantees the matching CB2 credit. Submit before
+        // draining g-2 so DRAM can overlap publication or scatter.
+        if (writer_low) {
+            cb_reserve_back(2, 96);
+            const uint32_t id = record(g)[0];
+            if (g < 2 || id != record(g - 2)[0]) {
+                const auto chunk = get_arg_val<uint32_t>(131 + id / 64);
+                const auto src = get_noc_addr_from_bank_id<true>(bank, chunk) + (id % 64) * 96 * 896;
+                plane_dma::issue<2>(src);
+            }
+        }
+    };
+#endif
 #ifdef NEMO_SCATTER_AHEAD
     static_assert(k == 32 && lag == 1 && lead == 8 && MOE_PACK_ROWS && NEMO_PEER_READS == 2);
     static_assert(NEMO_SCATTER_AHEAD == 1 || NEMO_SCATTER_AHEAD == 2);
@@ -1000,6 +1018,9 @@ void kernel_main() {
 #endif
     if (groups) {
         peer_reads::reserve(0);
+#ifdef NEMO_PEER_LOW
+        issue_low(0);
+#endif
     }
 #endif
 #ifdef NEMO_HANDOFF_BANKS
@@ -1161,6 +1182,13 @@ void kernel_main() {
             }
 #endif
 #ifdef NEMO_PEER_READS
+#ifdef NEMO_PEER_LOW
+            // The local activation fence above also drained CB2. No
+            // peer reads target the low plane, even on a reuse hit.
+            if (writer_low) {
+                cb_push_back(2, 96);
+            }
+#endif
             if (split) {
                 noc_semaphore_wait_min(peer_reads::complete(), g + 1);
             }
@@ -1212,6 +1240,9 @@ void kernel_main() {
             // at most latent g+7, already submitted last iteration.
             if (g + 1 < groups) {
                 peer_reads::reserve(g + 1);
+#ifdef NEMO_PEER_LOW
+                issue_low(g + 1);
+#endif
                 stalls.charge(0);
             }
 #endif
