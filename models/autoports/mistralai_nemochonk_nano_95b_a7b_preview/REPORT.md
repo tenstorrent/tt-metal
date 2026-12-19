@@ -1,4 +1,4 @@
-STATUS: current item: rc_served5 swe100 (ab3f596efeb), then card-scored evals: tb_poc (Terminal-Bench 4.1 + TB-Science PoC, mini-swe-agent) queued | started 2026-12-19T17:06Z | next: full tb41; gpqa198 at the final config; SEL32 default; batched prefill | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
+STATUS: current item: rc_served6 (245c657479b, interim B=16): api, swe100 resume, Terminal-Bench 4.1 + TB-Science PoC | started 2026-12-19T20:05Z (queued) | next: full tb41; gpqa198 at the final config; SEL32 default; batched prefill | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -476,6 +476,17 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
     CritPt's answers are hidden. Not runnable comparably.
   - Queued tb_poc at 293ff7f208b: tb41-poc + tbsci-poc, 3 tasks each, ~2.5-3 h. The full tb41 (63 tasks, N=8, ~8 h)
     follows if the PoC's timing allows.
+- 19:58Z rc_served5 HUNG in swe100 at 19:31Z after 156,995 served decode steps, at fused B=16 + qlnx (EPB16=2).
+  - The last step-log record is a traced B=16 decode with 3 active rows after a slot remap and a trace re-capture.
+    Throughput was 0 from 19:31:21; the stall killer fired at 19:56.
+  - Triage: check_cb_inactive passes, unlike the EPB16=4 hangs (core (8,0) NOC1 CB0 active). Inspector callstacks were
+    unavailable again.
+  - Decision (245c657479b): B=16 MQA goes back to interim by default for the release; fused is opt-in
+    (NEMO_DECODE_MQA=fused). Interim has 251K clean served B=16 steps (rc_served3). Cost: B=16 decode 19.9 -> 23.0
+    ms/token at 128 tokens (-13%). The framework agent will replay the hang's tail at fused.
+  - swe100: 96 of 100 trajectories were saved before the hang. rc_served6 resumes the run in the same directory
+    (finished instances are skipped), then grades all 100.
+  - Queued rc_served6 at 245c657479b: api, swe100 (resume), tb41-poc, tbsci-poc. tb_poc was withdrawn into it.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
