@@ -126,7 +126,7 @@ def fzmhc_flags(G, ff, xf, wbank, wbf16):
       gs (DSV41_FZMHC_GS, default 1; G >= DSV41_FZMHC_GS_G, default 2): a twin core per column range (columns >= 4, the next S cores) owns every second token group,
           so each projection core gathers and computes half the groups; with FPF every core computes from its FPF buffer in place
           (CB pinned on it; kft_fpf.front_job prefetches the twins' blocks too; a buffer on the first S cores only is copied by
-          the twins), without FPF both read DRAM;
+          the twins); without FPF (drafter fronts) gs stays off;
       ae (DSV41_FZMHC_AE, default 1): the collapse cores build A before the x rows arrive, and the norm exchange takes the mhcpost
           unicast path (DSV41_MHCPOST_XCH=2) when the catalog leaves it off.
     -> dict or None."""
@@ -192,6 +192,9 @@ def mhc_mixes_cn(
     lp0 = os.environ.get("DSV41_MHC_LANEPAR", "0") == "1"
     ff0 = os.environ.get("DSV41_MHC_FRONT_FAST", "0") == "1" or lp0
     fz = fzmhc_flags(G, ff0, ff0 and mhc_front_xfirst(), wbank, wbf16)
+    if fz and resident is None:
+        # without the FPF buffer (drafter fronts) twins would double the DRAM weight stream (2.6 MB) that bounds those fronts
+        fz["gs"] = False
     KS, pcores, pgroups = fz_core_plan(S, G, avail, bool(fz and fz["gs"]))
     NGMAX = max(len(gl) for gl in pgroups)
     assert gy >= 9, gy
