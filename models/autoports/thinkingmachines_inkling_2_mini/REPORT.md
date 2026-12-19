@@ -1,4 +1,4 @@
-Current item: integrate masked row distribution and the 108-worker output projection | started 2026-12-19 04:28:46 UTC | next: choose cache and expert precision from scored continuations | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
+Current item: validate TTFT and decode floors and check long routing profiles | started 2026-12-19 04:32:50 UTC | next: rank cache precision alternatives on the independent 32K prefix | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -41,35 +41,35 @@ The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout
 | 32a3c87bc37 | No cases, then 22/22 | Harness discovery failure. [Isolated HTTP recorder](#http-diagnostic-at-32a3c87bc37) passed all parameters in 590.09 s. The separate trajectory check failed. |
 | 8a98e57bd17 | 22/22 | [HTTP recorder](#http-teacher-run-at-8a98e57bd17), 580.34 s. All 139 teacher-forced replies replayed. |
 
-[Device job ledger](DEVICE_RUNS.md) · 447 completed jobs through 2026-12-19 04:05:25 UTC. Total 11.5513 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 458 completed jobs through 2026-12-19 04:32:17 UTC. Total 11.9978 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 04:06:08 UTC
+## Run cost at 2026-12-19 04:34:58 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,131.3170 API-equivalent · 2,129,375,216 tokens
+$1,182.2822 API-equivalent · 2,224,459,423 tokens
 
-12.7269 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+13.2075 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2119106552 | 2102728609 | 0 | 3948491 | 2123055043 | 1130.0546 | 62.2052 |
+| gpt-6.3-astra | 2214007650 | 2196882277 | 0 | 4131600 | 2218139250 | 1181.0199 | 64.4768 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 2125390418 | 2108869902 | 0 | 3984798 | 2129375216 | 1131.3170 | 12.7269 |
+| Total (elapsed) | 2220291516 | 2203023570 | 0 | 4167907 | 2224459423 | 1182.2822 | 13.2075 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 854068646 | 847401582 | 0 | 1484232 | 855552878 | 451.6664 | 12.7269 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 458226748 | 454611619 | 0 | 860427 | 459087175 | 245.1828 | 12.7201 |
+| main | 886716602 | 879878757 | 0 | 1535329 | 888251931 | 468.0674 | 13.2075 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 473331363 | 469549771 | 0 | 899993 | 474231356 | 254.0724 | 13.1809 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 473683801 | 470143073 | 0 | 937419 | 474621220 | 253.8798 | 12.5324 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 500235487 | 496480156 | 0 | 984445 | 501219932 | 268.0125 | 13.0019 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 219283492 | 217575126 | 0 | 474957 | 219758449 | 119.6953 | 8.5494 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 12.7075 |
-| Total (elapsed) | 2125390418 | 2108869902 | 0 | 3984798 | 2129375216 | 1131.3170 | 12.7269 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 239880333 | 237976384 | 0 | 520377 | 240400710 | 131.2372 | 9.0042 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 13.1134 |
+| Total (elapsed) | 2220291516 | 2203023570 | 0 | 4167907 | 2224459423 | 1182.2822 | 13.2075 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -400,8 +400,19 @@ $1,131.3170 API-equivalent · 2,129,375,216 tokens
 | fit the 108-worker projection to the physical worker grid | 2305012 | 2284221 | 0 | 3795 | 2308807 | 1.2318 | 0.0233 |
 | issue the wide QKV masks in groups of four | 4306200 | 4262964 | 0 | 14531 | 4320731 | 2.6323 | 0.0339 |
 | test an intermediate cache schedule on reasoning and agent text | 12598582 | 12537698 | 0 | 21327 | 12619909 | 6.3552 | 0.0623 |
-| compare long reasoning at two expert and two cache boundaries | 234762 | 232560 | 0 | 62 | 234824 | 0.1131 | 0.0000 |
-| Total (elapsed) | 2125390418 | 2108869902 | 0 | 3984798 | 2129375216 | 1131.3170 | 12.7269 |
+| compare long reasoning at two expert and two cache boundaries | 15613429 | 15439642 | 0 | 27357 | 15640786 | 8.6604 | 0.0697 |
+| inspect compact KV unpacking and verify late attention at 1M | 2860197 | 2840506 | 0 | 7116 | 2867313 | 1.5784 | 0.0178 |
+| make long adapter progress visible and check the first resumed segment | 6689085 | 6625638 | 0 | 11637 | 6700722 | 3.6233 | 0.0253 |
+| account for worker prefill time and decode intervals in concurrent evaluation | 3864932 | 3812805 | 0 | 14715 | 3879647 | 2.5307 | 0.0278 |
+| check staged device model and async accounting against the integrated run | 11724583 | 11594854 | 0 | 24476 | 11749059 | 6.6548 | 0.0577 |
+| separate late expert precision from attention storage | 8902814 | 8826254 | 0 | 20284 | 8923098 | 4.9543 | 0.0458 |
+| compare scaled and unscaled QKV on identical long prefixes | 15807945 | 15717800 | 0 | 27891 | 15835836 | 8.1239 | 0.0634 |
+| test narrow attention K loops and relative-page prefetch | 9040332 | 9000479 | 0 | 17590 | 9057922 | 4.6226 | 0.0406 |
+| test one expanded bank and seven paired KV groups | 8200715 | 8167426 | 0 | 13422 | 8214137 | 4.0702 | 0.0294 |
+| integrate masked row distribution and the 108-worker output projection | 8155516 | 8114104 | 0 | 13286 | 8168802 | 4.1084 | 0.0450 |
+| reconcile client TTFT, worker time and engine metrics near context capacity | 3225570 | 3215472 | 0 | 4327 | 3229897 | 1.5401 | 0.0228 |
+| validate TTFT and decode floors and check long routing profiles | 1050742 | 1031248 | 0 | 1070 | 1051812 | 0.6113 | 0.0353 |
+| Total (elapsed) | 2220291516 | 2203023570 | 0 | 4167907 | 2224459423 | 1182.2822 | 13.2075 |
 
 <!-- /measured-costs -->
 
@@ -2993,3 +3004,21 @@ Device .0332 h. All output comparisons passed on all four chips, maximum QKV rel
 | 2048 | 47 | 12341.36 | 12276.71 | 5052.63 | 5095.88 |
 
 Weighting the 2048-row front by 20 single-input, 4 plain final and 24 refinement visits, the projection goes from 314.50 to 315.62 ms per chunk. The 0.4–0.7 s forecast at 32K was wrong. Reject the grouped switch. Retain the exact measurements and test distributed rows on ordinary masked visits, where masking changes the tradeoff relative to 0531c68f956. Current observed saves per 2048-row visit are 1.18 ms with one input and 6.74–7.29 ms on three. Forecast .82 s across 32K. At 128 apply it only to the three-input plain visits given the 7 µs margin for single input. Also take the balanced WO change worth .64 s. Estimate .03 h setup plus .09 h device. Compare stage clocks with 1ba3bf043c8 but expect six ordered expert visits to add some time and the ordinary router signs to change the selected experts.
+
+**Served accounting.** Estimate .065 h engineering and testing to compute the 128/128 tier and floors and check the full HTTP table against independent per-call, sampling and engine totals. The release layout has 48 planes over eight banks. Short and long runs should give the same analytic decode bytes for a single input as 24 expanded and 24 ordinary visits, since each bank comprises five windowed and one full-context layer. The maximum valid 128-token generation prompt is 1048448 at B1. At B16 use 65408 per user plus 128 generated per user for the same total global capacity.
+
+### Three expanded and two compact banks at 79dcf7c6ce8
+
+Full prefill comparison, .0701 device h. Cells give mean KL / p95 KL / top-1 %. Changed sets give the total and the first visit and position. All five use interleaved WO at paired visits. The mixed12 control reproduces the earlier precision matrix and adapter scores exactly.
+
+| Case | Reasoning 553 | Matched 436 | Changed sets | SWE 1066 | Generated 67 | Changed sets |
+|---|---|---|---|---|---|---|
+| mixed18_scaled_order12 | 0.00035966 / 0.00065632 / 100.00 | 0.00016894 / 0.00040803 / 100.00 | 219 at 31,375 | 0.011493 / 0.01766 / 98.50 | 9.1688e-07 / 4.3465e-06 / 100.00 | 562 at 25,712 |
+| mixed18_scaled_order6 | 0.00032199 / 0.0006179 / 100.00 | 0.00013984 / 0.0002142 / 100.00 | 148 at 32,100 | 0.0087517 / 0.01709 / 98.41 | 1.2249e-06 / 9.4037e-06 / 100.00 | 587 at 25,712 |
+| mixed18_order12 | 0.00034003 / 0.00067915 / 99.82 | 0.00015906 / 0.00041667 / 99.77 | 182 at 32,100 | 0.010698 / 0.011916 / 98.59 | 2.1619e-07 / 1.7121e-06 / 100.00 | 441 at 30,205 |
+| mixed18_scaled_router_order12 | 0.00016866 / 0.00050897 / 100.00 | 0.00017517 / 0.00046409 / 100.00 | 217 at 26,293 | 0.14501 / 0.5741 / 90.81 | 0.00013763 / 0.00055129 / 100.00 | 6864 at 10,149 |
+| mixed12_scaled_order12 | 0.00047102 / 0.00054575 / 100.00 | 0.00035337 / 0.00034979 / 100.00 | 117 at 26,293 | 0.0053202 / 0.0064589 / 99.25 | 1.0113e-06 / 3.1183e-06 / 100.00 | 351 at 25,712 |
+
+Ordinary signed router weights outperformed the extra sign transformation on the first SWE exchange. The latter changed a set at visit 10 on input 149. None of the other three 30-paired-visit configurations reached the top-1 or KL values of the 36-paired-visit configuration on the agent prompt. The six-visit ordered version lowered short reasoning mean KL at the cost of roughly four times as many expert set changes on the complete SWE sample as with the original unscaled six-visit case.
+
+**Reporting.** Six CPU tests check the worker journal, client consistency, rejection of incomplete counters and equivalence of the 18 mixed-cache bandwidth calculations (six input lengths and three physical layouts) to the analytical floor. For B16 at capacity the total prompt plus output limit is 1048576 global tokens, with separate room in the worker for sliding history. Report the actual per-user lengths. The TTI convention uses rounded effective-active 5.4B and physical 26.4B parameters from the pinned card.
