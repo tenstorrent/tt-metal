@@ -27,6 +27,7 @@ def main():
     p.add_argument("--kv-slots", type=int, choices=(0, 2, 4), default=DSA.kv_slots)
     p.add_argument("--local-index", type=int, choices=(0, 1, 2, 4, 8), default=DSA.local_index)
     p.add_argument("--detach-at", type=int, default=DSA.detach_at)
+    p.add_argument("--score-ahead", type=int, choices=(0, 24, 48, 96), default=DSA.score_ahead)
     p.add_argument("--pilot-tail", type=int, default=DSA.pilot_tail)
     p.add_argument("--sample-blocks", type=int, choices=range(5), default=DSA.sample_threshold)
     p.add_argument("--paired-counts", type=int, choices=range(3), default=DSA.paired_counts)
@@ -194,6 +195,7 @@ def main():
     DSA.detach_at = a.detach_at
     DSA.sample_threshold = a.sample_blocks
     DSA.pilot_tail = a.pilot_tail
+    DSA.score_ahead = a.score_ahead
     DSA.paired_counts = a.paired_counts
     DSA.ring_pairs = a.ring_pairs
     DSA.defer_tail = a.defer_tail

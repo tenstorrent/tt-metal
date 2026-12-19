@@ -113,6 +113,7 @@ class DSA:
     twin_score = False
     twin_pack = False
     quick_pull = False
+    score_ahead = 0
     short_packet = False
     pack_blend = False
     fold_mask = False
@@ -329,6 +330,7 @@ class DSA:
                     twin_score=self.twin_score,
                     twin_pack=self.twin_pack,
                     quick_pull=self.quick_pull,
+                    score_ahead=self.score_ahead,
                     short_packet=self.short_packet,
                     pack_blend=self.pack_blend,
                     fold_mask=self.fold_mask,

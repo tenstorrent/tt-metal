@@ -2255,3 +2255,71 @@ host credit model checked 12907 schedules and 21236 owner changes
 with each starting half. Descriptor tests compared 864 rank programs,
 rejected six invalid flag combinations and constructed 108 rolling
 plans. CPU work through these probes totals 0.42 agent hours.
+
+### Read six key pages ahead of draining the older score packets
+
+The initial estimate was 0.45–0.80 agent h for implementation and
+validation plus 0.06 board h. CPU work took 0.34 agent h, from 06:48
+to 07:08 UTC on December 19, including the queue study. There are no
+board results for this option.
+
+Replay 1797652907 measured 5.990 µs/query for the shared span and
+8.974 through the last index worker at P811008. Its 4256 longest
+shared pages cost about 4.28 µs/query at 695 cycles each and 1.35 GHz.
+The baseline reader can have only four score pages in flight. A
+dense patch of survivors can block scoring, then delay every one
+of the sixteen readers sharing that relay. The next global cutoff
+also waits for the slowest of the six shards.
+
+With `--score-ahead 24` NCRISC publishes a six-page group and issues
+the next read before draining an older batch of scores. The original
+five relay slots, eighteen input slots, remote addresses and credit
+order are unchanged. Keep at most 25 published pages pending after a
+drain, so at most 31 can be pending after the next delivery. Increase
+both LOGITS aliases together to 32 FP32 pages. This adds 112 KiB per
+worker, or 48 KiB with short packets. Depths 56 and 104 are available
+with leads 48 and 96. The same allocation is available for eight-tile
+OUT groups after the score queues drain.
+
+Only the full shared interval from P262144 uses the grouped reader.
+Both 2048-key boundaries and physical FIFO wraps split its batches.
+The 8192-key pilot advances both readers by exactly 256 pages. Keep
+the original traversal and fallback compaction inside each 32-key page.
+Catch up through every active checkpoint on the first delivery with
+at least two subsequent pages. This exposes at most seven subsequent
+pages, with up to six more requested, before TRISC's existing 16-page
+threshold change. Differences in origins across the sixteen readers
+are at most fifteen pages. The 64 pages between relay reuse and the
+last published block cover these differences and both groups.
+The last delivery restores the ordinary two-page private lookahead.
+
+A CPU event model used FP32 proxy scores for 1024 eight-layer replay
+rows at P811008. It omits the current window's new keys, approximates
+relay and cutoff timing and shares the same logical origin per shard.
+At 695 cycles/page it gave 5.46 µs/query in the control and 5.18 with
+lead 24. Varying six-page issue and completion latency, and increasing
+candidate service by up to 20%, gave savings of 0.28–0.37 µs/query.
+The nominal saving with `--hit-path` together was 0.45. At 504
+cycles/page the corresponding nominal values were 0.36 and 0.67.
+Compare whole stream and index time. The larger queue moves stalls
+from score wait to input reservation inside issue. Quick pull alone
+measured 6.395 to 6.373 on the unskewed pair 1797639473 and 1797663501.
+
+Six simulated progress sweeps covered 516 window and rank cases each
+with 96 readers, all depths, relay skew or pilot sharing. Each retired
+over 177 million pages. The highest outstanding count was one below
+the new depth. Separate UBSan host runs exercised both packet widths
+and all leads using the two reader schedules, real masked consumption
+and adaptive compaction, simulated DMA and a deterministic local
+checkpoint filter. They matched 25,449,021 live score and ID pairs per
+configuration including 566 compactions. Mocked descriptors checked
+3456 rank programs and 288 rolling cases. Twenty synthetic Blackhole
+reader compilations covered profile builds, short packets, pilot
+sharing, PACK blending and twin scoring. Device progress, numerical
+equivalence and timing still require validation.
+
+Repeat expanded replay 1797652907 with `--score-ahead 24` for exact
+heads and rank-local IDs. In the 1797640911 T4096 check add
+`--relay-skew --rank-window --team-refine --score-ahead 24` before
+the check name and `--paired-ahead` after it. Require bitwise output
+and cache agreement. Test `--roll-six 16` separately.

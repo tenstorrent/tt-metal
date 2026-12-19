@@ -170,6 +170,7 @@ def bind(
     twin_score=False,
     twin_pack=False,
     quick_pull=False,
+    score_ahead=0,
     short_packet=False,
     pack_blend=False,
     fold_mask=False,
@@ -273,7 +274,10 @@ def bind(
         assert not (pack_blend or fold_mask)
         assert short_packet and pilot_bins and sample_threshold == 4 and not pilot_histogram
         assert not (preload_scores or sfpu_keys)
-    if quick_pull or short_packet:
+    if score_ahead:
+        assert score_ahead in (24, 48, 96) and mask_pairs and pilot_tail == 81920
+        assert pilot_bins and sample_threshold == 4 and not (pilot_histogram or fifth_cutoff or spaced_cutoff)
+    if quick_pull or short_packet or score_ahead:
         assert mask_pairs and peer_signals and lookahead and prefetch_index
         assert n == 96 and queries == 8 and shards == 6 and tokens == 512 and split_index
         assert not (relay_pilot or retained_pairs or share_startup or paired)
@@ -607,8 +611,12 @@ def bind(
         formats = [fmt]
         for alias in aliases.get(index, ()):
             if short_packet and alias in (7, 34):
-                # Four 4 KiB slots become eight 2 KiB slots in place.
-                assert index == 21 and tiles * page == 16384
+                # Preserve the physical allocation of both LOGITS aliases.
+                assert index == 21 and tiles == out_tiles
+                if score_ahead:
+                    assert tiles * page == (score_ahead + 8) * 2048
+                else:
+                    assert tiles * page == 16384
                 formats.append(
                     ttnn.CBFormatDescriptor(
                         buffer_index=alias,
@@ -658,6 +666,10 @@ def bind(
     stripe = {1: 30720, 2: 26624, 4: 14336, 8: 6144}[queries]
     local_rows = (queries + shards - 1) // shards
     slots = local_rows if queries == 8 else queries
+    # The grouped reader holds at most score_ahead + 7 scores.
+    # OUT uses this allocation in complete groups of eight BF16 tiles
+    # only after both LOGITS aliases have drained.
+    out_tiles = (score_ahead + 8) * (1 if short_packet else 2) if score_ahead else 8
     cbs = [
         # Keep the ID exchange CB first, with one common base address.
         cb(9, 4 * (slots + local_rows if own_queries else max(ranks, cluster // shards))),
@@ -676,7 +688,7 @@ def bind(
         cb(18, 64),
         cb(19, 1, True),
         *([] if multicast_index else [cb(20, 16, True)]),
-        cb(21, 8),
+        cb(21, out_tiles),
         cb(22, 1),
     ]
     for index, tiles in ((3, 4), (5, 8), (6, 4), (7, 2), (11, 8), (23, 8)):
@@ -1121,6 +1133,8 @@ def bind(
             defines.append(("NEMO_TWIN_SCORE", "1"))
         if twin_pack and name == "compute.cpp":
             defines.append(("NEMO_TWIN_PACK", "1"))
+        if score_ahead and name == "read.cpp":
+            defines.append(("NEMO_SCORE_AHEAD", str(score_ahead)))
         if quick_pull and name == "read.cpp":
             defines.append(("NEMO_QUICK_PULL", "1"))
         if short_packet and name in ("read.cpp", "write.cpp", "compute.cpp"):

@@ -215,6 +215,7 @@ def run(
     twin_score,
     twin_pack,
     quick_pull,
+    score_ahead,
     short_packet,
     pack_blend,
     fold_mask,
@@ -485,6 +486,7 @@ def run(
         twin_score=twin_score,
         twin_pack=twin_pack,
         quick_pull=quick_pull,
+        score_ahead=score_ahead,
         short_packet=short_packet,
         pack_blend=pack_blend,
         fold_mask=fold_mask,
@@ -750,6 +752,7 @@ def run(
                     "four_head_refine": False,
                     "sparse_table": False,
                     "hit_path": False,
+                    "score_ahead": 0,
                     "pack_blend": False,
                     "fold_mask": False,
                     "twin_score": False,
@@ -1061,6 +1064,7 @@ def check_case(mesh, args, ckpt, path):
                 a.twin_score,
                 a.twin_pack,
                 a.quick_pull,
+                a.score_ahead,
                 a.short_packet,
                 a.pack_blend,
                 a.fold_mask,
@@ -1194,6 +1198,7 @@ def main():
     parser.add_argument("--peer-signals", action="store_true")
     parser.add_argument("--twin-score", action="store_true")
     parser.add_argument("--twin-pack", action="store_true")
+    parser.add_argument("--score-ahead", type=int, choices=(0, 24, 48, 96), default=0)
     parser.add_argument("--quick-pull", action="store_true")
     parser.add_argument("--short-packet", action="store_true")
     parser.add_argument("--pack-blend", action="store_true")

@@ -1,4 +1,4 @@
-Current item: Cross-check peer read schedules on all prompt experts | Started 2026-12-19T07:11:28Z | Next: Test long context score lookahead | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
+Current item: Validate 24-page score lookahead for million-token attention | Started 2026-12-19T07:12:25Z | Next: Characterize expert bottleneck and KV layout | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1801,3 +1801,7 @@ SWE100 used 168347 B16 decode steps, 9/10/11/12 active on 9382/24122/56685/78158
 1797664016 restored 96 prompt tokens. All 512 greedy outputs replayed identically to HTTP 1797653528 row zero. Against fp32 on exactly those prefixes KL .24123 mean / 1.49171 p95 and 457/512 top-1, 28 reversals by over one logit and worst 16.6751 at output 198. Mismatches by 64-token span 9,12,5,14,10,1,2,2. This rules out HTTP token corruption as an explanation. The deliberately cut tool reply remains an accuracy failure on these positions. Full tool control and precision isolation pending. Replay .0253 board h + .014 h analysis. Idle checks 339 + 8 passed, formatting hook fixed indentation before committing 49d32a21bba.
 
 T4096 test 7 schedules × 28 layers × 5 timings. Check if the ~8 ms peer read bound adds to replicated front-end gains with mixed inputs. Implementation .012 h vs .02, board estimate .05 h.
+
+#### 07:12 UTC • Deeper score queue
+
+856cbe866db host 340 + 8 passed. DSA long replay 1797652907 with 24 extra scores before reader drain. At 695 cycles/page estimate .28–.37 µs per query on late chunks from independent timing simulation. About 1.7–2.3 s over 8 layers after 262144. Earlier cutoffs retain their original boundaries. Required allocation verified for both packet sizes including original short 16 KiB. See tt/dsa/prefill/MULTICAST.md for host and synthetic Blackhole tests. .34 agent h plus .01 integration vs .6–1.0 estimated. Estimate .02 + .04 h board for expanded replay and 7 cache windows.

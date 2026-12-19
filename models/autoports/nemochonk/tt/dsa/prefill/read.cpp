@@ -33,6 +33,9 @@
 #endif
 #ifdef MASK_PAIRS
 #include "mask_pairs.hpp"
+#ifdef NEMO_SCORE_AHEAD
+#include "score_ahead.hpp"
+#endif
 #endif
 #include "../cache_io.hpp"
 #include "norm_input.hpp"
@@ -915,6 +918,62 @@ void kernel_main() {
                 // The preceding tile needs no more keys. Its compaction
                 // can run while the bank requests are in flight.
 #ifdef MASK_PAIRS
+#ifdef NEMO_SCORE_AHEAD
+                // Shared full windows have an 8192-key pilot. All
+                // scores through end_shared - 64 are complete and
+                // non-terminal. Leave both private edges to ingest().
+                if (from_ring && start >= 262144 && end_shared - 64 <= paired_end) {
+                    const auto remaining = end_shared - k;
+                    const auto sent = k + (remaining < ring::KEYS ? remaining : ring::KEYS);
+                    const auto stop = lo + score_ahead::target(sent - lo, sent == end_shared);
+                    while (next < stop) {
+                        const auto processed = next - lo;
+                        const auto count = score_ahead::batch(processed, stop - lo);
+#ifdef SCAN_PROFILE
+                        const auto before = stamp();
+#endif
+                        cb_wait_front(SECOND_LOGITS, count);
+#ifdef SCAN_PROFILE
+                        const auto ready = stamp();
+                        stall += ready - before;
+#endif
+                        invalidate_l1_cache();
+                        const auto input = get_read_ptr(SECOND_LOGITS);
+                        const auto hist = get_read_ptr(CUTOFF) + 65536;
+#ifdef NEMO_SHORT_PACKET
+                        constexpr uint32_t stride = 2048;
+#else
+                        constexpr uint32_t stride = 4096;
+#endif
+                        for (uint32_t j = 0; j < count; ++j) {
+                            mask_pairs::page<1>(
+                                input + j * stride,
+                                processed + j * 32,
+                                start + i - lo,
+                                hi - lo,
+                                hist + 65536,
+                                hist,
+                                sizes,
+                                threshold,
+                                counters);
+                        }
+                        cb_pop_front(SECOND_LOGITS, count);
+                        next += count * 32;
+#ifdef SCAN_PROFILE
+                        const auto after = stamp();
+                        consume_time += after - ready;
+#endif
+                        if (!((next - lo) & 2047u)) {
+                            share_cutoff<1>(id, next - lo, end, nr, sizes, threshold);
+                        }
+#ifdef SCAN_PROFILE
+                        cutoff += stamp() - after;
+#endif
+                    }
+                    k = sent - 32;
+                    continue;
+                }
+#endif
                 // Both scores are already backed by two published key pages.
                 // Skip the following ring tick only if it has no group DMA,
                 // credit or registration work, including shifted group starts.
