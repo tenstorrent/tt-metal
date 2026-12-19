@@ -56,13 +56,17 @@ inline void encode_face() {
 inline void reduce_face() {
     using namespace sfpi;
     for (uint32_t i = 0; i < 8; ++i) {
-        // Preserve the pairwise reduction order and round once for
-        // both TF32 inputs to the following RMS normalization.
+        // Preserve the pairwise reduction order through the final add.
         const auto left = decode(dst_reg[0]) + decode(dst_reg[32]);
         const auto right = decode(dst_reg[64]) + decode(dst_reg[96]);
+#ifdef NEMO_ROUTED_RMS
+        dst_reg[0] = left + right;
+#else
+        // Round once for both TF32 inputs to the FPU normalization.
         vUInt bits = as<vUInt>(left + right);
         vUInt odd = (bits >> 13) & 1;
         dst_reg[0] = as<vFloat>((bits + 0x0fffU + odd) & 0xffffe000U);
+#endif
         dst_reg++;
     }
 }

@@ -106,6 +106,7 @@ def flags(args):
             result.extend(["--" + name.replace("_", "-"), str(getattr(args, name))])
     for name in (
         "prompt_precision",
+        "routed_rms",
         "rms_scale",
         "batch_projection",
         "short_read",
@@ -448,6 +449,7 @@ def run(base, args, stats, ids):
                 "extended_route",
                 "gate_fraction",
                 "routed_precision",
+                "routed_rms",
                 "prompt_precision",
                 "rms_scale",
                 "batch_projection",

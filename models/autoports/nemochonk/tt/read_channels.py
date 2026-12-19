@@ -519,6 +519,21 @@ def team_schedules():
     }
 
 
+def plane_schedules():
+    """Separate expert plane credits while serving tagged activation reads."""
+    base = rank_schedules()["rank_block_push"]
+    return {
+        "rank_block_push": base,
+        "planes_split": dict(base, peer_planes=(1, 1)),
+        "planes_defer": dict(base, peer_planes=(2, 2)),
+        "planes_lead": dict(base, peer_planes=(3, 3)),
+        "planes_burst": dict(base, peer_planes=(4, 4)),
+        "planes_up": dict(base, peer_planes=(3, 0)),
+        "planes_down": dict(base, peer_planes=(0, 3)),
+        "planes_repeat": base.copy(),
+    }
+
+
 def rank_schedules():
     """T4096 selector and planner handoff with the half-panel TP schedule."""
     half = half_schedules()["half_both"]
@@ -780,6 +795,7 @@ def available():
         **half_schedules(),
         **partial_schedules(),
         **rank_schedules(),
+        **plane_schedules(),
         **team_schedules(),
         **low_schedules(),
         **ready_schedules(),

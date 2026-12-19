@@ -201,6 +201,21 @@ def schedules():
             )
         },
         **{
+            f"planes-{name}": (
+                dict(columns, half_transport=3, norm_prefix=64, selector_schedule=(9, 4, 1), peer_planes=modes),
+                2,
+                128,
+            )
+            for name, modes in (
+                ("split", (1, 1)),
+                ("defer", (2, 2)),
+                ("lead", (3, 3)),
+                ("burst", (4, 4)),
+                ("up", (3, 0)),
+                ("down", (0, 3)),
+            )
+        },
+        **{
             f"rank-{name}": (dict(settings, early_odd=16, half_transport=3, norm_prefix=64, **opts), 2, 128)
             for name, settings, opts in (
                 ("base", replica, {}),

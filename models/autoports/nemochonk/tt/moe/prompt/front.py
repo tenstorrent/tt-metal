@@ -8,7 +8,7 @@ from pathlib import Path
 import ttnn
 
 from ... import read_channels
-from ...dense import BF16, args, coords
+from ...dense import BF16, args, coords, routed_rms
 from ...gdp.connection import Port
 from ...gdp.prefill_op import cb, compute_config
 from ...terminal.head import compute
@@ -104,6 +104,7 @@ class Prompt:
     low_plane = ""
     peer_schedule = ()  # Ready-first stages and tagged read VC shift.
     stream_groups = ()
+    peer_planes = ()  # Independent W1/W2 plane credits on the tagged peer reader.
     triple_queue = 0
     lane_tilers = ()
     gather_ahead = ()
@@ -240,6 +241,7 @@ class Prompt:
             "low_plane",
             "peer_schedule",
             "stream_groups",
+            "peer_planes",
             "triple_queue",
             "lane_tilers",
             "gather_ahead",
@@ -745,6 +747,16 @@ class Prompt:
         if self.peer_reads:
             up, down, fence = self.peer_reads
             assert up in (0, 2, 3, 4) and down in (0, 2, 3, 4) and up + down and fence in (1, 2)
+        if self.peer_planes:
+            assert rows == 4096 and self.local_plans and self.selector_schedule == (9, 4, 1)
+            assert self.peer_reads == (3, 3, 2) and self.expert_channel == "late2" and self.pair_columns == 3
+            assert self.tilize_latent and self.dram_reorder == 3 and self.front_half and self.gate_readers == 2
+            assert not (self.stream_groups or self.triple_queue or self.group_batch or self.push_w1 or self.plane_issue)
+            assert not (self.peer_paths or self.peer_guard or self.peer_schedule or self.low_plane or self.lane_tilers)
+            assert not (self.partial_rows or self.fourth_start or self.reader_store or self.overlap_scatter)
+            assert not (self.gather_ahead or self.row_gather or self.weight_noc1 or self.short_dma or self.cast_layout)
+            assert not (Pipeline.async_notify or Pipeline.read_mode or Pipeline.w1_lag or Pipeline.defer_scatter)
+            assert self.peer_planes in ((1, 1), (2, 2), (3, 3), (4, 4), (3, 0), (0, 3))
         if self.triple_queue:
             assert self.triple_queue in (1, 2, 3) and self.lane_reuse == 96
             assert self.peer_reads and self.peer_reads[2] == 2 and min(self.peer_reads[:2]) > 0
@@ -1208,6 +1220,8 @@ class Prompt:
             # With a separate shortcut this helper only mixes the shared input.
             assert self.spares and not shortcut
             ks[1].defines = [*ks[1].defines, ("NEMO_FUSED_MIX", "2")]
+        if not shortcut and routed_rms("prompt"):
+            ks[1].defines = [*ks[1].defines, ("NEMO_ROUTED_RMS", "1")]
         if self.precise_stat:
             assert read_fp32
             ks[1].defines = [*ks[1].defines, ("NEMO_DISTINCT_RMS", "1")]

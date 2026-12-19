@@ -180,6 +180,11 @@ def interleave_options(parser):
         help="Transfer dense FFN W2 partials as binary16 in decode",
     )
     parser.add_argument(
+        "--routed-rms",
+        choices=("off", "decode", "prompt", "both"),
+        help="Keep the routed TP sum in FP32 registers through RMSNorm",
+    )
+    parser.add_argument(
         "--routed-precision",
         type=int,
         choices=range(8),
@@ -865,6 +870,7 @@ def weight_environment(args):
         NEMO_GDP_PROMPT_TP=str(int(bool(getattr(args, "gdp_prompt_tp", False)))),
         NEMO_SHARED_TP=str(int(bool(getattr(args, "shared_tp", False)))),
         NEMO_DENSE_TP=str(int(bool(getattr(args, "dense_tp", False)))),
+        NEMO_ROUTED_RMS=getattr(args, "routed_rms", None) or "off",
         NEMO_ROUTED_PRECISION=str(getattr(args, "routed_precision", None) or 0),
         NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",
         NEMO_BATCH_STAGE=str(getattr(args, "batch_stage", None) or 0),

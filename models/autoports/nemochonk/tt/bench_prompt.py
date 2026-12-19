@@ -470,6 +470,7 @@ def main():
             "triple",
             "partial",
             "rank",
+            "planes",
             "team",
             "low",
             "ready",

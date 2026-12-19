@@ -12,6 +12,9 @@
 #ifdef NEMO_ROUTED_TP
 #include "routed_tp.hpp"
 #endif
+#ifdef NEMO_ROUTED_RMS
+#include "routed_rms.hpp"
+#endif
 #if defined(NEMO_RETAIN) && NEMO_RETAIN == 7
 #ifdef MOE
 #error "MoE uses a separate expansion in the residual update"
@@ -49,7 +52,7 @@ ALWI void shared_sum() {
 void kernel_main() {
     constexpr uint32_t cb_res = 3, cb_recv = 4, cb_gamma = 5, cb_scaler = 6;
     constexpr uint32_t tiles = 3, slots = 4;
-    constexpr uint32_t eps = 0x3727c5ac;
+    [[maybe_unused]] constexpr uint32_t eps = 0x3727c5ac;
 #ifdef NEMO_FUSED_MIX
     mix_b1_input<true>();
 #else
@@ -105,6 +108,18 @@ void kernel_main() {
     add_binary_tile(2, 3, 2);
     add_binary_tile(0, 2, 0);
 #endif
+#ifdef NEMO_ROUTED_RMS
+    cb_wait_front(16, 1);
+    normalize_routed_sum();
+    tile_regs_commit();
+    cb_reserve_back(15, 1);
+    tile_regs_wait();
+    pack_reconfig_data_format(15);
+    pack_tile(0, 15);
+    tile_regs_release();
+    cb_push_back(15, 1);
+    cb_pop_front(16, 1);
+#else
     tile_regs_commit();
     cb_reserve_back(17, 1);
     tile_regs_wait();
@@ -167,6 +182,7 @@ void kernel_main() {
     cb_pop_front(9, 1);
     cb_pop_front(16, 1);
     cb_pop_front(17, 1);
+#endif
 #ifdef NEMO_EXPERT_GAINS
     cb_pop_front(cb_scaler, 1);
     cb_pop_front(cb_res, 9);

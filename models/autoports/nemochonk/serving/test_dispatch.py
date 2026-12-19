@@ -441,6 +441,22 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(fast + ["--gdp-input", path])
 
+    def test_routed_rms(self):
+        from . import launch
+
+        with patch.dict(os.environ, NEMO_ROUTED_RMS="both"):
+            self.assertEqual(launch.weight_environment(options([]))["NEMO_ROUTED_RMS"], "off")
+        for mode in ("off", "decode", "prompt", "both"):
+            for precision in (0, 3, 7):
+                base = ["--dual", "--gate-fraction", "3", "--routed-precision", str(precision)]
+                cfg = options(flags(options([*base, "--routed-rms", mode])))
+                self.assertEqual(cfg.routed_rms, mode)
+                env = launch.weight_environment(cfg)
+                self.assertEqual(env["NEMO_ROUTED_RMS"], mode)
+                self.assertEqual(env["NEMO_ROUTED_PRECISION"], str(precision))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            options(["--routed-rms", "bfloat"])
+
     def test_routed_precision(self):
         from . import launch
 

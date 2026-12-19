@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """One program per TP4 clamped ReLU² FFN including both wide residual operations."""
 
+import os
+
 import torch
 
 import ttnn
@@ -11,6 +13,13 @@ from .probe import KERNELS
 
 HIDDEN = 3072
 BF16 = ttnn.bfloat16
+
+
+def routed_rms(path):
+    mode = os.getenv("NEMO_ROUTED_RMS", "off")
+    if mode not in ("off", "decode", "prompt", "both"):
+        raise ValueError("Invalid routed RMS mode")
+    return mode in (path, "both")
 
 
 def flat(mesh, pages, value=None, *, dtype=BF16):
@@ -191,6 +200,7 @@ class Wide:
             defines=self.formats(res, out)
             + ([("MOE", "1")] if moe else [])
             + ([("NEMO_ROUTED_TP", "1")] if moe and routed_tp else [])
+            + ([("NEMO_ROUTED_RMS", "1")] if moe and routed_rms("decode") else [])
             + ([("NEMO_FFN_TP", "1")] if ffn_tp or gdp_tp else [])
             + ([("NEMO_GDP_INPUT", "1")] if gdp_input else [])
             + ([("NEMO_RETAIN", str(retain))] if retain else []),

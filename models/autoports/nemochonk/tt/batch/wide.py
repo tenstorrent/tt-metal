@@ -7,7 +7,7 @@ import torch
 
 import ttnn
 
-from ..dense import BF16, KERNELS, args, coords, flat, ring
+from ..dense import BF16, KERNELS, args, coords, flat, ring, routed_rms
 
 HERE = Path(__file__).resolve().parent
 PAGE = 2048
@@ -218,6 +218,7 @@ class Boundary:
             defines=([("MOE", "1")] if moe else [])
             + wide.formats(res, out)
             + ([("NEMO_ROUTED_TP", "1")] if moe and routed_tp else [])
+            + ([("NEMO_ROUTED_RMS", "1")] if moe and routed_rms("decode") else [])
             + ([("NEMO_FFN_TP", "1")] if ffn_tp or gdp_tp else [])
             + ([("NEMO_GDP_INPUT", "1")] if gdp_input else [])
             + ([("NEMO_RETAIN", str(retain))] if retain else []),

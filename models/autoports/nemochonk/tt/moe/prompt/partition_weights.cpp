@@ -11,6 +11,9 @@
 #error "Peer reads need a dedicated dual-plane reader"
 #endif
 #include "peer_reads.hpp"
+#ifdef NEMO_PEER_PLANES
+#include "peer_planes.hpp"
+#endif
 #ifdef NEMO_PEER_LOW
 #include "plane_transfer.hpp"
 #endif
@@ -260,7 +263,9 @@ void kernel_main() {
         // CB1 aliases the first 72 BF16 pages during projection. Three
         // compact slots cover them without padding. Two slots need
         // 128 pages each, of which only 96 are fetched and unpacked.
-#ifdef NEMO_TRIPLE_QUEUE
+#ifdef NEMO_PEER_PLANES
+        peer_planes::submit(i, src, fetch, peers, waits);
+#elif defined(NEMO_TRIPLE_QUEUE)
         triple_queue::submit(i, src, fetch, peers, waits);
 #elif defined(NEMO_PLANE_ISSUE)
 #ifdef NEMO_HANDOFF_BANKS
@@ -358,7 +363,9 @@ void kernel_main() {
         waits.charge(2);
 #endif
     }
-#ifdef NEMO_TRIPLE_QUEUE
+#ifdef NEMO_PEER_PLANES
+    peer_planes::finish(groups, peers, waits);
+#elif defined(NEMO_TRIPLE_QUEUE)
     triple_queue::finish(groups, peers, waits);
 #endif
 #ifdef NEMO_WEIGHT_LEAD

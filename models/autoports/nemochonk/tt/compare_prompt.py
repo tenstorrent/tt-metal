@@ -283,6 +283,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
             from .read_channels import team_schedules
 
             p.expert_schedules = team_schedules()
+        elif hidden == "planes":
+            from .read_channels import plane_schedules
+
+            p.expert_schedules = plane_schedules()
         elif hidden == "rank":
             from .read_channels import rank_schedules
 

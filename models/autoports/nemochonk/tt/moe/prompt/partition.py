@@ -615,6 +615,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                         op.defines = [*op.defines, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
                     if split:
                         op.defines = [*op.defines, ("NEMO_PEER_READS", str(full.peer_reads[2]))]
+                if full.peer_planes and (mode := full.peer_planes[int(k == 32)]):
+                    assert split and rows == 4096 and len(movers) == 1 and configure_vc
+                    reader_op = kernels[-2]
+                    reader_op.defines = [*reader_op.defines, ("NEMO_PEER_PLANES", str(mode))]
                 if full.low_plane and (mask := full.low_masks[int(k == 32)]):
                     assert split and rows == 4096 and len(movers) == 1 and configure_vc
                     for op in kernels[-2:]:

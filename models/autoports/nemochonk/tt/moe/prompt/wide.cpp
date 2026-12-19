@@ -3,6 +3,9 @@
 // TP4 latent normalization and shared+routed three-stream residual update.
 #include "../../gdp/connection/wide.hpp"
 #include "weighted.hpp"
+#ifdef NEMO_ROUTED_RMS
+#include "../../kernels/routed_rms.hpp"
+#endif
 #if defined(NEMO_FEED) || defined(NEMO_STAGE_SHARED)
 #include "api/compute/tilize.h"
 #endif
@@ -11,6 +14,7 @@ namespace {
 constexpr uint32_t latent = 17, gamma_latent = 16, normed = 15, expanded = 14;
 
 void normalize_latent(uint32_t row) {
+#ifndef NEMO_ROUTED_RMS
 #ifdef NEMO_DISTINCT_RMS
     // CB8 is configured for SFPU reduction in the shortcut. The
     // 768-element latent reduction feeds SrcA instead.
@@ -20,6 +24,10 @@ void normalize_latent(uint32_t row) {
 #endif
     compute_kernel_hw_startup(received, received, latent);
     cb_reserve_back(latent, 1);
+#else
+    compute_kernel_hw_startup(received, received, normed);
+    cb_reserve_back(normed, 1);
+#endif
     tile_regs_acquire();
     copy_init(received);
     for (uint32_t r = 0; r < 4; ++r) {
@@ -29,6 +37,11 @@ void normalize_latent(uint32_t row) {
     add_binary_tile(0, 1, 0);
     add_binary_tile(2, 3, 2);
     add_binary_tile(0, 2, 0);
+#ifdef NEMO_ROUTED_RMS
+    normalize_routed_sum();
+    emit(normed, 1);
+    cb_push_back(normed, 1);
+#else
     emit(latent, 1);
     cb_push_back(latent, 1);
     cb_wait_front(latent, 1);
@@ -67,6 +80,7 @@ void normalize_latent(uint32_t row) {
     cb_push_back(normed, 1);
     cb_pop_front(inv, 1);
     cb_pop_front(latent, 1);
+#endif
 }
 }  // namespace
 #ifdef NEMO_FOURTH_START

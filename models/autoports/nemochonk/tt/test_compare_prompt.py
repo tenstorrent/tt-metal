@@ -348,6 +348,25 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(available()[name], value)
             self.assertEqual(value["half_transport"], 3)
 
+    def test_plane_schedules(self):
+        from .read_channels import available, plane_schedules, rank_schedules
+
+        cases = plane_schedules()
+        base = rank_schedules()["rank_block_push"]
+        self.assertEqual(cases["rank_block_push"], base)
+        self.assertEqual(cases["planes_repeat"], base)
+        for name, value in cases.items():
+            self.assertEqual(available()[name], value)
+        for name, modes in (
+            ("split", (1, 1)),
+            ("defer", (2, 2)),
+            ("lead", (3, 3)),
+            ("burst", (4, 4)),
+            ("up", (3, 0)),
+            ("down", (0, 3)),
+        ):
+            self.assertEqual(cases["planes_" + name], dict(base, peer_planes=modes))
+
     def test_rank_schedules(self):
         from .read_channels import available, rank_schedules
 
