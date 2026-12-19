@@ -198,6 +198,8 @@ constexpr bool KRING = NAMED("KRING") != 0;
 constexpr uint32_t KL1 = NAMED("KL1");
 constexpr bool KDUMP = NAMED("KDUMP") != 0;
 constexpr uint32_t KR = (KRING && KEYCAP > KL1) ? KL1 : KEYCAP;  // keys held in L1
+// kring with a KV pool of <= 65536 blocks: the core's page-table entries as 16-bit block ids (8 KB less at 1M, G=2)
+constexpr bool PT16 = KRING && NAMED("PT16") != 0;
 // sel24 (opt-in): selection at 24 key bits instead of 16 (the 16-bit select was out of the |gain - 1| < 1e-3 bound vs
 // the fp8-indexer golden: mqa_fp8a, CPU emulations emu_sel24 / emu_split): 32-bit keys (okey, 0 = not a key), a 3rd
 // radix round on bits 15..8 inside the 16-bit threshold bucket (inbox / merged / chip-histogram slots and global
@@ -209,6 +211,7 @@ static_assert(!(EXP_SEL24 && (EXP_SPEC || EXP_NSPLIT)), "sel24 is not built with
 template <bool B> struct KeyT { using t = uint16_t; };
 template <> struct KeyT<true> { using t = uint32_t; };
 using key_t = typename KeyT<EXP_SEL24>::t;
+using pt_t = typename KeyT<!PT16>::t;  // page-table entry
 constexpr uint32_t KBY = sizeof(key_t);  // bytes per key
 constexpr uint32_t KPW = 4 / KBY;        // keys per 32-bit word
 constexpr uint32_t NRND = EXP_SEL24 ? 3 : 2;  // radix rounds
@@ -505,7 +508,7 @@ void kernel_main() {
         noc_async_read_barrier();
         if constexpr (KRING) {  // this core's page-table entries (j = g + i G), the row read 4 KB at a time
             const uint32_t tmp = stage + 4096;
-            volatile tt_l1_ptr uint32_t* ptl = L1W(dm(o_pt));
+            volatile tt_l1_ptr pt_t* ptl = reinterpret_cast<volatile tt_l1_ptr pt_t*>(dm(o_pt));
             const uint32_t nent = ptb / 4;
             for (uint32_t e0 = 0; e0 < nent; e0 += 1024) {
                 const uint32_t ne = (nent - e0) < 1024 ? (nent - e0) : 1024;
@@ -514,7 +517,7 @@ void kernel_main() {
                 invalidate_l1_cache();
                 volatile tt_l1_ptr uint32_t* src = L1W(tmp);
                 for (uint32_t e = g; e < ne; e += G) {  // e0 is a multiple of 1024, so of G
-                    ptl[(e0 + e) / G] = src[e];
+                    ptl[(e0 + e) / G] = (pt_t)src[e];
                 }
             }
         }
@@ -547,7 +550,7 @@ void kernel_main() {
         }
         cbarrier();
     }
-    volatile tt_l1_ptr uint32_t* pt = L1W(dm(o_pt));
+    volatile tt_l1_ptr pt_t* pt = reinterpret_cast<volatile tt_l1_ptr pt_t*>(dm(o_pt));
     // pos < 0: inactive row: no keys anywhere (every core empty: the output row is 0), no append, no page-table use
     const uint32_t traw = L1W(stage)[u];
     const bool active = static_cast<int32_t>(traw) >= 0;
@@ -1095,7 +1098,7 @@ void kernel_main() {
 
     // ---- owner of position t: appends (K|V row, patched indexer-key tiles). Landing mode: the K|V row lands
     //      with q after the indexer inputs, so it is appended after the selection (before the gather reads it)
-    volatile tt_l1_ptr uint32_t* pt = L1W(dm(o_pt));
+    volatile tt_l1_ptr pt_t* pt = reinterpret_cast<volatile tt_l1_ptr pt_t*>(dm(o_pt));
     auto append_kv = [&]() {
         const uint32_t stage = dm(o_stage) + 4096;
         if constexpr (IN_LAND) {  // K | V: tiles 32..47 of the qkv landing, row u % RR
@@ -1944,7 +1947,7 @@ void kernel_main() {
             for (uint32_t j = 0; j < nout; ++j) {
                 const uint32_t k = EXP_MCOMB ? g + j * G : j;
                 for (uint32_t h = 0; h < 4; ++h) {
-                    const uint32_t st = xb + 4 * (X_SEND + k * 512) + h * 64;
+                    const uint32_t st = xb + 4 * (X_SEND + k * 64) + h * 64;
                     uint32_t* sw = reinterpret_cast<uint32_t*>(st);
                     const uint32_t* s0 = reinterpret_cast<const uint32_t*>(cb0 + j * 2048 + tofs(h, 0, 2));
                     const uint32_t* s1 = reinterpret_cast<const uint32_t*>(cb0 + j * 2048 + tofs(h, 16, 2));

@@ -57,8 +57,10 @@ constexpr uint32_t X_MYMX = X_MAXR + NH;                // staging of my sends [
 constexpr uint32_t X_META = X_MYMX + NH;                // copy of meta for BRISC [16]
 constexpr uint32_t X_ML = X_META + 16;                  // leader: M, l staging [16 heads][4 words]
 constexpr uint32_t X_STG = X_ML + 64;                   // staging [256]
-constexpr uint32_t X_SEND = X_STG + 256;                // partial staging: [8 d tiles][16 rows x 32 words]
-constexpr uint32_t X_RES3 = X_SEND + 8 * 512;          // sel24: leader result round 3 [16]: b3, above, ties, chip quota
+// staging [512] (2 KB): a core without keys' zero partials (O 1 KB | l 1 KB), the DRAM output rows ([8 d tiles][4
+// heads x 16 words]), lead_quota's inbox copy (<= 2 KB), spec's [high | low] slices, NCRISC's nsplit histograms
+constexpr uint32_t X_SEND = X_STG + 256;
+constexpr uint32_t X_RES3 = X_SEND + 512;          // sel24: leader result round 3 [16]: b3, above, ties, chip quota
 constexpr uint32_t X_WORDS = X_RES3 + 16;
 
 // leader landing of the chips' partials (cb_land): rows r = 4c + h (chip c, head h of this chip), LROW bytes each:

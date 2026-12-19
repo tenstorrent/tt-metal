@@ -39,7 +39,7 @@ CCL_KERNEL = os.path.join(C.KERNEL_DIR, "mqa_ccl_role.cpp")
 COMMON_HPP = os.path.join(os.path.dirname(__file__), "kernels", "mqa_decode_common.hpp")
 TOPK = 2048
 SELCAP = 2048
-KRING_KEYS = 16384  # kring: keys held in L1 (32 KB ring; 1024 = one score tile of keys per 2 KB)
+KRING_KEYS = 8192  # kring: ring bytes / 2 (16 KB: 8192 16-bit / 4096 sel24 keys, B=16 G=2 32K without a spill)
 MAXR = 3  # rectangles per user group (mqa_decode_role.cpp P_R0)
 N_CONST = 26
 N_IN = 11
@@ -313,7 +313,9 @@ class MQADecode:
         ndt_max = -(-8 // G)
         al = lambda n: -(-n // 64) * 64  # noqa: E731
         o_pt = 0
-        o_xchg = o_pt + al(-(-npt // G) * 4 if self.kring else ptb)
+        # kring: this core's page-table entries; 16-bit block ids when the pool has <= 65536 blocks (PT16)
+        self.pt16 = self.kring and int(getattr(cache, "num_blocks", 1 << 30)) <= 65536
+        o_xchg = o_pt + al(-(-npt // G) * (2 if self.pt16 else 4) if self.kring else ptb)
         o_keys = o_xchg + al(X_WORDS * 4)
         o_sel = o_keys + al(min(self.keycap, self.kl1 if self.kring else self.keycap) * self.kby)
         o_stage = o_sel + al((16 + SELCAP) * 4)
@@ -385,7 +387,7 @@ class MQADecode:
         self.out_incs = min(G, 8) if "mcomb" in exp else 1
         # lscale: default since mqa_decode_test at b4ce6093d78 (NEMO_MQA_EXP=nolscale for the old path); mask (NoC-copy
         # mask build): default since mqa_flags / mqa_times at 7a1a576e6d0 (nomask: the store loop)
-        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("nomask" not in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), EXP_NSPLIT=int("nsplit" in exp), EXP_DBGO=int("dbgo" in exp and debug), EXP_R7EVEN=int("nor7even" not in exp), FP8IDX=int(fp8), KRING=int(self.kring), EXP_SEL24=int(self.sel24), EXP_QFAST=int("qfast" in exp), KL1=self.kl1, KDUMP=int(debug), IDXB=int(getattr(C, "IDX_TILE_BYTES", 1088)), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
+        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("nomask" not in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), EXP_NSPLIT=int("nsplit" in exp), EXP_DBGO=int("dbgo" in exp and debug), EXP_R7EVEN=int("nor7even" not in exp), FP8IDX=int(fp8), KRING=int(self.kring), PT16=int(self.pt16), EXP_SEL24=int(self.sel24), EXP_QFAST=int("qfast" in exp), KL1=self.kl1, KDUMP=int(debug), IDXB=int(getattr(C, "IDX_TILE_BYTES", 1088)), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
                      G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
                      o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
 
