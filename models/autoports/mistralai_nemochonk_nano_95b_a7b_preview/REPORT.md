@@ -238,6 +238,13 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 01:1xZ indexer defect: the device indexer (bf16 qI, bfloat8_b kI cache) is not the checkpoint's fp8 e4m3 indexer;
+  CPU emulation on real weights: its top-2048 overlaps the fp8 selection only ~0.97 (0.97-0.99 vs the fp32
+  selection), and every past-2048 MQA decode case would miss |gain-1| < 1e-3 vs the fp8-indexer golden. Fix in
+  progress (MQA decode + prefill agents): fp8 q/k quantization on device, kI cache in bf16 (exact for e4m3), opt-in
+  `fp8idx`, default after its checks. With exact fp8 inputs the emulation still reaches |gain-1| up to 1.7e-3 in
+  some cases (the indexer score does not track attention weight); those go per case to Known limits, and the
+  model-level KL / top-1 at 32768 vs the reference decides. Bound not changed.
 - 01:0xZ MQA reference past 2048 keys: the checkpoint runs the indexer q/k in fp8 e4m3 with pow2 scales (reference
   act_quant); a golden selecting with fp32 scores is not the specified computation (bf16-rounded scores alone move
   it to gain 0.992). Bound past 2048 is now vs golden.fp8_indexer (f9fdf1f5fdd); fp32-select printed alongside.
