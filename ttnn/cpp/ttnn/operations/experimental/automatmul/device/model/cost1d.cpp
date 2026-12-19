@@ -571,8 +571,9 @@ bool trb8_weight(const WeightLayout& w) {
 // threshold (NOC_LOW, 48 of a link's 64 flit credits), where every VC of the link sends only with all its credits back:
 // the door's input and its responses starve. Offline flit simulation (scratchpad/door5/t dsim, ttsim's RTL rules): p1i32
 // (32 reads per reader per bank) reads 116 k cycles against 99 k with the rule off or with at most 16 reads in flight;
-// 16 in flight still covers the door (8 readers x 16 per door against DOOR_RD 8 + a round trip). Measured constant: 16
-// (the simulated threshold), validated on device (Galaxy, DESIGN 2.94). Debug hook 1D_ILCAP (_debug.py): N (0: off)
+// 16 in flight still covers the door (8 readers x 16 per door against DOOR_RD 8 + a round trip). Constant 16: the
+// simulated threshold. Galaxy 297357 (DESIGN 2.94): 0.982-0.989 on the deepest blocks, 0.994-1.009 elsewhere; the
+// deep blocks' remaining loss is the start-up starvation (TINY9), not this. Debug hook 1D_ILCAP (_debug.py): N (0: off)
 uint32_t il_cap() {
     const std::string v = debug::get_or("1D_ILCAP", "16");
     return static_cast<uint32_t>(std::stoul(v));

@@ -16205,6 +16205,46 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | **A second (Python) implementation kept bit-exact with the C++ op** (`_pyref`, the parity gate) | Not a measurement: the user's call (2026-12-11). It doubled every planner / cost-model change and needed the TTOP sandbox to check; the C++ op had C++-only features since NAT | §2.34; cpp-op/PORT_STATUS.md | Removed (NPY, 2026-12-11) |
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
+### 2.94 The 1D il tile read in chunks of 16 reads in flight; the deep-block loss is not the in-flight depth (DOOR5, 2026-12-19)
+
+Branch `tcheda/automatmul-door5t` (from the head 21c9bedb5d1). Tools: `scratchpad/door5/t` (dsim.cpp: DOOR3 / DOOR4's flit
+simulator + `P gsync`; lock.py, il.py, sweep.sh), `scratchpad/door5/jt` (Galaxy job 297357), `scratchpad/door5/gi` (gates).
+- **Door shares (GDDR1 296529 N1_2048_lock: 8 sources on one row, NoC1, one door).** The flit simulator (ttsim's router
+  rules: per-packet round robin per output, per-VC 16-flit buffers, the NOC_LOW credit rule) reproduces the measured
+  finish order and grouping: the source nearest the door 43 k cycles (measured 50.5-52.1 k), the next 70 k (74.7-76.4 k),
+  the other six together at 88 k (84.1-86.8 k); NoC0 lock all together at 88 k (83.1-84.3 k). The total is the door's;
+  the shares are the merge order of the row (X-) toward the door column: the last two joiners take most of it.
+- **Deep il blocks in the simulator (TINY9's reader maps, read only).** p1i32 (32 reads per reader to one bank) reads in
+  116 k cycles against ~99 k for its shallow forms; the excess (17-22 k) is the measured one (20.3 k), and it vanishes
+  with the NOC_LOW rule off (99.4 k) or with at most 16 reads in flight per reader (99.4 k): a link whose shared buffer
+  holds 48 of its 64 credits lets each VC send only with all its credits back, and a reader's whole deep burst puts it
+  there. p2i16 / p8i4 (interleaved banks) show no simulated excess (measured 11.2 k / 3.4 k).
+- **The kernel (AMM_IL_CAP, mm2d_in1_sender_writer.cpp row-major il read, in0r_il.cpp cross reads).** A read barrier every
+  il_cap() reads within a block (cost1d::il_cap, hook 1D_ILCAP, default 16, 0 = the head's whole-block issue); set by
+  mode1d_program where ibw x pcn exceeds it. ILCF2 adds the chunks' round trips to the reader's chain and T1
+  ((chunks - 1) x IL_RT per block). No DRAM access changes (same reads, a barrier between them).
+- **Device (Galaxy 297357, bh-glx-110-a09u02).** Forced 1D variants at M64 (th 32; the head refuses a forced 1D with
+  th != 32), cap 16 / cap 0, ABBA (us): K8192 N2048 p1i32 87.64 / 88.65 (0.989), p2i16 83.66 / 82.93 (1.009), p2i8 /
+  p1i8 1.000; K4096 N4096 p2i16 81.83 / 83.33 (0.982), p4i8 0.997, p8i4 1.004, p2i4 / p2i8 1.000; K2048 N8192 p4i8 0.994,
+  p8i4 0.995. Zones (kernel span, 4 calls): p1i32 117 k / 116 k, p2i16 109.8 k / 108.3 k. So the cap is worth 1-2 % on
+  the deepest blocks and nothing elsewhere, while the deep blocks still read ~15 % slower than shallow ones (p1i32 87.6
+  vs p1i8 76.3): the simulator's NOC_LOW collapse is NOT the hardware's main deep-block loss. What remains is TINY9's
+  start-up starvation (295973: the laggard's block 0 lands 1-2 block door times late under the unequal round-robin shares
+  above and the two-block global window, carried to the end), which an in-flight cap does not touch. DBK-1's fitted
+  tail stays (§4 DBK-1): no derived replacement yet. Tests 1D 82 / 82 and tiny 158 / 158 pass; 1D under FABRIC_BIT=1
+  81 / 82 (test_1d_senders[io=dram-corner=1-in0=amm] asserts the in0 sender "amm" and gets the fabric bit's dedicated
+  sender "ded": the forced bit, not the cap); race il_deep_k8 (p1i32) / il_deep_k4 (p2i16) / il 100 k producer calls,
+  both consumer NoCs, 0 bad, comparator check 1, plain and FAB.
+- **Picks.** None move (gates vs the head: 0 / 332, 0 / 498, deterministic, 551 accuracy identical, krn audit clean
+  off and on). The head now picks BANDS for the c_m40 cells (role new, both caps equal): K8192 93.5 (tt 101.4), K4096
+  83.2 (96.3), K2048 87.5 (100.0), but K3072 78.7 against tt 73.3 (1.074) and K1024 104.2 against 103.2 (1.009).
+- **GDDR 291878 F (8 experts 484 pages apart, 16 sources, 1088 B, -25 %), hypothesis, not tested.** 484 x 1088 B =
+  526,592 B = 2,304 B past four 128 KB bank periods: the eight expert streams sit in the same GDDR bank on different rows,
+  and the door's round robin over 16 sources interleaves them, so adjacent services reopen rows (E's same-bank,
+  other-row stride runs at tRC, 68 cycles). GDDR1's far8 probes keep sixteen 16 KB-stride streams, whose consecutive
+  services rotate banks, and found nothing; a probe that settles F: F's pattern against the same streams 64 KB apart
+  (other banks), same sources and depth.
+
 ## 4. Open questions and known gaps
 - **GCB6-R (2026-12-19, §2.88): where the GCB5-R cells stand after GCB6** (Galaxy 295567 / 295893; QB2 295568 pending).
   - wk_mcast_r2: 1.0048 with MCAST (was 1.0145 DIRECT). The layer is bound by the senders' shared row links (worker
