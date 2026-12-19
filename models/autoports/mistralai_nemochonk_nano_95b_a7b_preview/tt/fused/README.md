@@ -349,3 +349,21 @@ one position for fused (0.114) and sel24 (0.112 fused / 0.294 interim); interim 
 fused == interim (KL mean 0.0015). Not comparable past greedy splits: tests/decode_inactive_ab.py (teacher-forced;
 (b) odd rows -1 vs (a) all active bit for bit, paused rows' GDP state and MQA KV / indexer blocks unchanged, determinism,
 cross-variant KL; interim / fused / qlnx): job inactive_ab2 (ca6e9b9), pending.
+
+## Served DRAM accounting (served_mem, 60abb7a, RC config: 1M, 16 seqs, 64 snapshots, pool 8208 blocks)
+GiB free per chip = min(free, largest block) x 8 banks, from tt/memwatch.py:
+| point | free | largest interleaved | step |
+|---|---|---|---|
+| weights loaded | 5.930 | 5.930 | |
+| KV pool (8208 x 320 KB) + GDP state | 3.304 | 3.303 | -2.626 |
+| decode build (both buckets' DecodeSteps) | 3.304 | 3.303 | 0 (L1 only) |
+| prefix snapshot pool (64) | 2.880 | 2.880 | -0.424; **check_reserve runs here** (passes vs 1.2) |
+| warm-up prefill | 2.555 | 2.387 | -0.325 left allocated (persistent prefill tensors), fragmentation -0.17 |
+| warm-up decode traces (buckets 1, 16) | 1.063 | 1.059 | **-1.492: trace buffers** |
+| ready / after the 128/128 request | 1.061 | 1.057 | |
+The trace buffers are the largest item after the weights and the pool, and they set the prefill headroom: the server
+runs with 1.06 GiB free, below the 1.2 GiB reserve and below kv_budget's predicted 1.172 (FREE_AFTER_BUILD 4.10 was
+measured with traces; the check runs before them). Lead (08:3xZ): known limit for the RC (1.06 GiB covers the capped
+stable MQA path to ~128K keys, the key-chunked path beyond); after the RC, check_reserve moves after the warm-up decode
+traces. Per-phase peaks: not measured in this run (post-op hook skipped in fast runtime mode; fixed in bfd4af40096).
+128/128 at B=1: TTFT 145 ms, 5.91 ms/token, 1 re-capture (63 ms).
