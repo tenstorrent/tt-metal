@@ -932,3 +932,19 @@ Setup: root 8aff7cec027, `QWEN4_DECODE_BUCKETS=1,32`, concurrency 2. Run dir: ev
 - Contains the QSA hang fix 9c99f39b9ac (r84b: B=1 44032..46900 and B=2 21504..22900 pass; 3500 steps from 43900 without a hang; 8aff7cec027 reproduces the hang at 44100), KVSTATE for B >= 2 (d0ce231c94a, verified), HUBZLATE (verified in r84b), MOE_TK_MERGE (verified job23), GDN inactive skip + HC memo (verified job18).
 - Env: `QWEN4_PF_GDNPRO=1 QWEN4_PF_ARSEM=1` (both verified before the job started: pf_job82 bit-identical + trace test, pf_job84 0 compiles / unchanged L1 after warm-up at max_ctx 122880), `QSA_STREAM=0` (= auto at 122880), and the new default-off flags pinned `MOE_XM_DIRECT=0 MOE_H_DIRECT=0 GDN_XF_DIRECT=0 GDN_H_DIRECT=0 GDN_WO_LATE=0`. Server: max-model-len 122880, `QWEN4_DECODE_BUCKETS=1,32`, KV pool 395,264 tokens.
 - Session (logs/served_ds3.log): time_decoder HOST=300 at B=1 / 32 CTX 4096 and B=1 CTX 44100; served 128/128, parity, churn; deepswe-short (runs/deepswe_short_fused3_122880).
+
+### 7.13 deepswe-short at 122880 on 867fed8083b (served_ds3, 2026-12-19 00:17-00:57Z, device 40 min)
+- Root and env as in 7.12 (GDNPRO/ARSEM on, QSA_STREAM=0, buckets 1,32, MAX_MODEL_LEN 122880, KV pool 395,264 tokens), concurrency 2.
+- Pre-checks: time_decoder B=1 11.65 / 12.02 ms, B=32 39.64 / 36.40 ms, B=1 CTX 44100 12.12 / 12.46 ms (traced / HOST), no NaN or hang
+  at the old QSA hang position. Warm-up 2116 programs in 426.9 s. 128/128: TTFT 0.16 s, 11.76 ms/token (85.1 tok/s). Parity 0 mismatches,
+  churn coherent. Lowest L1 0x17ba00, 14.9 KB above the QSA B=32 CB end.
+- Result: 2/2 resolved (Wilson 34.2-100). kombu: Submitted, 56 calls, max context 76,366, wall 1382 s. anko: reward 1 but exit
+  ModelRequestRejected. Its context reached 122,006 at call 68; call 69's prompt alone exceeded max_model_len 122880 (HTTP 400, nothing left
+  to clamp). The fix was already in place when it was cut off. **The 122880 cap was hit**: this is the trigger for 262144 with QSA_STREAM.
+- Time: wall 1768 s (3695 s before the prefix fix). 7.88M prompt tokens, 97.4% cached; 130,844 output tokens (74 tok/s aggregate at
+  concurrency 2). Adapter: 147 prefill rows, 213K new tokens in 222 s; restores 121 (xblock 116), recompute 0; 0 preemptions;
+  84,696 device-sampled decode steps (B1 35,758, B32 48,938), host-sampled 0. Per-step call by context: B1 10.9 ms (0-16K) to 12.4 ms (96K),
+  B32 16.8 ms (0-16K) to 23.6 ms (80K); host gap 4.0 ms/step.
+- scan_replies: 124 replies, 1 request_error (the rejection above), 4 audit commands in the passed anko task (`git stash` around a local
+  test run: local, not a fetched fix).
+- Host note: the fp32 CPU reference of the anko trajectory ran on cores 8-15 from 00:54Z (load on the host; timings here are before it).
