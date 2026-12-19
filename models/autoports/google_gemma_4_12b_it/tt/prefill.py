@@ -79,10 +79,12 @@ PREFILL_RS = os.environ.get("GEMMA4_PREFILL_RS", "0") == "1" and not _INV
 # chunk length.
 # prefill all-reduces in bfp8 for chunks of >= 512 rows (opt-in: see REPORT.md attempts)
 PREFILL_AR_BF8 = os.environ.get("GEMMA4_PREFILL_AR_BF8", "0") == "1"
-# chunks of <= AR_AG_MAX rows sum the two chips' partials as all_gather + local reduce: one Ethernet phase instead of
-# reduce-scatter + all-gather; at 256 rows 68 vs 95 µs per call (latency-bound; at 128 and >= 512 all_reduce is
-# faster: tests/probe_ar.py AR_MODE, logs/par_*.log)
-AR_AG_MAX = int(os.environ.get("GEMMA4_PREFILL_AR_AG_MAX", "0" if _INV else "256"))
+# opt-in (off): chunks of <= AR_AG_MAX rows sum the two chips' partials as all_gather + fast_reduce_nc, one Ethernet
+# phase instead of reduce-scatter + all-gather: 68 vs 95 µs per call at 256 rows, 128-token prefill 50.0 -> 46.6 ms.
+# Off because its sums round differently from all_reduce (1299 of 983040 values; tests/probe_ar.py), so a row prefilled
+# in a short chunk no longer equals the same row in a long chunk (session reuse == cold prefill, served-check), and
+# the exact variant (gather + slices + add) is as slow as all_reduce. REPORT attempts.
+AR_AG_MAX = int(os.environ.get("GEMMA4_PREFILL_AR_AG_MAX", "0"))
 ORDER_BY_START = True  # rows of one prefill call run writers first (see prefill_forward); False only in a test
 PREFILL_MMCFG = os.environ.get("GEMMA4_PREFILL_MMCFG", "0") == "1"  # off: no in-model gain (see REPORT)
 MM_BLOCKS = {
