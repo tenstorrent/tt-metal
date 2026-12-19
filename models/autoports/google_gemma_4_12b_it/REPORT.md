@@ -243,22 +243,25 @@ with card sampling (temperature/top_p/top_k 64, seeds) ran 100% on device.
 | **GPQA Diamond, 198 (long, 2nd sample, final commit)** | snapshot 71997481125 (final defaults), same pins as the first run | **143/198 = 72.2% [65.6, 78.0]** | 78.8 | 8688 s (2.41 h) | mean 292 tok/s generated in total (2.54M completion tokens, mean 12.8K); 0 preemptions, 6 prefill cache misses (2.8 s of capture) | 0% (176,128 decode steps, all device-sampled) |
 | **GPQA Diamond, both samples pooled** | 396 answers over 198 questions | **287/396 = 72.5%; 95% interval clustered by question [67.0, 77.9]** (Wilson on 396: [67.9, 76.6]) | 78.8 | — | 125 questions right in both runs, 36 wrong in both, 37 split | — |
 | GPQA Diamond, 98-question subset, **all-bf16 weights** (precision test) | snapshot 71997481125 with GEMMA4_BF16_LAYERS=0-47 (every layer's matrices bf16; LM head bfp8), KV pool 3,900 blocks and max-model-len 73,728 (bf16 weights leave 9.15 GB DRAM), concurrency 8; questions: the 73 not right in both bfp8 runs + 25 of the 125 right in both (seed 7) | 52/98 = 53.1% [43.3, 62.6]: split 14/37, wrong-in-both 14/36, right-in-both 24/25 | — | 10,900 s | 1.41M completion tokens, ~130 tok/s total at 8 running; 0 preemptions; none capped | 0% |
+| GPQA Diamond, the same 98 questions, **bfp8 weights (control)** | snapshot 71997481125 at default precision, every other setting as the bf16 run (KV pool 3,900 blocks, max-model-len 73,728, concurrency 8, same rows) | 51/98 = 52.0% [42.3, 61.7]: split 16/37, wrong-in-both 10/36, right-in-both 25/25 | — | 8,140 s | 1.55M completion tokens (mean 15.8K vs 14.4K for bf16); 2 capped at 65,536, 7 loop flags (bf16: 0 and 4); 0 preemptions | 0% |
 | **Tau2 (airline 50 + retail 114 + telecom 114, long)** | snapshot 3aba253de15 (config-ring fix in); agent: thinking on, card sampling (temperature 1.0 / top_p 0.95 / top_k 64), max_tokens 32768, keeps its thinking within a turn; user simulator and retail NL judge: the same served model, thinking off, temperature 0 (card: unknown; tau2 default gpt-4.1); tau2 1.0.1, 1 trial, max 200 steps; concurrency 16 (5+5+6 split until 19:53Z, then telecom alone at 16) | **48.1%** = mean of airline **60.0% [46.2, 72.4]** (30/50), retail **57.9% [48.7, 66.6]** (66/114), telecom **26.3% [19.1, 35.1]** (30/114) | 69.0 = (75.0 + 77.6 + 54.4) / 3 | 15,860 s (4.41 h, 17:33–21:57Z) | mean 151 tok/s generated in total at a mean 10.3 running requests; 48.3M prompt tokens of which 84% prefix-cache hits; 2.39M generated; 9,374 prefill calls, 2,343 of them hit a program-cache miss (each released and recaptured the decode traces: 1,025 s of capture, fixed after the run in 1085834e711) | 0% (256,000 decode steps, all device-sampled) |
 
-Weight precision vs the gap to the card (all-bf16 subset above): weighting the subset groups by their share of
-the 198 (125 right-in-both at 24/25, 37 split at 14/37, 36 wrong-in-both at 14/36) gives ≈ 148/198 = 74.7% for
-bf16 weights against 72.5% pooled for bfp8: +2 points, inside either run's interval. The estimate favours bf16,
-because the wrong-in-both group was picked for failing bfp8 twice and a fresh bfp8 sample would also score above 0
-there; on the split group bf16 scored 38% where a fresh bfp8 sample expects ~50%. So bfp8 weights explain at most
-~2 of the ~6 points; the rest is setup (prompt and extraction, one sample, caps) or the card's own variance. A fresh
-bfp8 control on the same 98 questions would remove the selection bias (not run yet; ~1.2 h of device).
+Weight precision vs the gap to the card (bf16 subset and its bfp8 control above, same 98 questions, same server
+settings, run back to back): bf16 52/98, bfp8 51/98. Paired by question: 39 right in both, 13 right only with bf16,
+12 right only with bfp8, 34 wrong in both. Weighted to the 198 by group (125 / 37 / 36), bf16 minus bfp8 is
+−1.5 points, 95% bootstrap interval [−8.6, +5.1]. **Weight precision has no measurable effect on GPQA**; the earlier
+"≤ ~2 points" bound (from comparing bf16 with the two original bfp8 runs) was biased by the question selection, as
+noted then: the control shows the same regression to the mean on the groups picked from the bfp8 runs (wrong-in-both
+10/36, split 16/37). So the 6-point gap to the card (72.5 pooled vs 78.8) is not the bfp8 weights; it is setup
+(prompt and extraction, one sample, caps) or the card's own variance. bfp8 runs used slightly more thinking tokens
+(+10%) and looped a little more often (7 vs 4 flags, 2 capped vs 0), within noise at this size.
 
 Card setup (Gemma 4 technical report arXiv 2607.02770v2, Table 5, read 23:50Z): "All models are in thinking mode
 unless explicitly stated" (so thinking on, as here); Tau2 airline 75.0 / retail 77.6 / telecom 54.4 and GPQA
 Diamond 78.8 for 12B; the report states no user simulator, trials, sampling, step limit, GPQA prompt, samples or
 token cap. Differences from our runs therefore: (1) user simulator (ours: the same 12B, thinking off, temperature 0;
 theirs: not stated), (2) GPQA prompt and answer extraction (ours: evals/gpqa.py, CARD_SETUP.md), (3) one sample per
-item (theirs unknown), (4) caps (ours: 65,536 GPQA, 32,768 per tau2 turn), (5) bfp8 weights (section 4 deltas).
+item (theirs unknown), (4) caps (ours: 65,536 GPQA, 32,768 per tau2 turn), (5) bfp8 weights (section 4 deltas; no measurable GPQA effect, control above).
 
 Tau2 detail: no malformed or text-only tool calls and no empty agent messages in 278 trajectories. Telecom: 13
 infrastructure errors (the user simulator returned an empty message: tau2 raises "UserMessage must have either content
