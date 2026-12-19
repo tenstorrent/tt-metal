@@ -26,8 +26,10 @@ template <int N>
 constexpr auto get_ct_arg();
 #define get_compile_time_arg_val(arg_idx) get_ct_arg<arg_idx>()
 
+#include "internal/dataflow/bank_address.h"
+
 namespace tensor_accessor {
-uint64_t get_dram_bank_base_offset(uint32_t bank_id, uint8_t noc);
+uint64_t get_dram_bank_noc_addr(uint32_t bank_id, bank_address_t local_address, uint8_t noc);
 }
 
 [[maybe_unused]] static uint32_t my_x[1] = {0};

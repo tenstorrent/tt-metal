@@ -13,6 +13,7 @@
 #include <cstdint>
 
 constexpr uint32_t CQ_DISPATCH_CMD_SIZE = 16;  // for L1 alignment
+constexpr uint32_t CQ_ADDR_16B_SHIFT = 4;
 
 // Prefetcher CMD ID enums
 enum CQPrefetchCmdId : uint8_t {
@@ -116,7 +117,7 @@ constexpr uint32_t CQ_PREFETCH_RELAY_PAGED_LENGTH_ADJUST_MASK = 0x7fff;
 struct CQPrefetchRelayPagedCmd {
     uint8_t start_page;
     uint16_t is_dram_and_length_adjust;  // is_dram flag and bytes subtracted from size (multiple of 32)
-    uint32_t base_addr;
+    uint32_t base_addr_16B;              // Base address in 16-byte units.
     uint32_t page_size;
     uint32_t pages;
 } __attribute__((packed));
@@ -131,7 +132,7 @@ struct CQPrefetchRelayPagedPackedCmd {
 struct CQPrefetchRelayPagedPackedSubCmd {
     uint16_t start_page;  // 0..nbanks-1
     uint16_t log_page_size;
-    uint32_t base_addr;
+    uint32_t base_addr_16B;  // Base address in 16-byte units.
     uint32_t length;  // multiple of DRAM alignment, <= half scratch_db_size
 } __attribute__((packed));
 
@@ -148,7 +149,7 @@ struct CQPrefetchRelayInlineCmd {
 struct CQPrefetchExecBufCmd {
     uint8_t pad1;
     uint16_t pad2;
-    uint32_t base_addr;
+    uint32_t base_addr_16B;  // Base address in 16-byte units.
     uint32_t log_page_size;
     uint32_t pages;
 } __attribute__((packed));
@@ -162,7 +163,7 @@ struct CQPrefetchPagedToRingbufferCmd {
     uint8_t log2_page_size;
     uint8_t start_page;
     uint32_t wp_offset_update;  // set final increment ringbuffer write pointer
-    uint32_t base_addr;  // Base address of the interleaved buffer to read from.
+    uint32_t base_addr_16B;     // Interleaved buffer base address in 16-byte units.
     uint32_t length;     // multiple of DRAM alignment
 } __attribute__((packed));
 
@@ -256,7 +257,7 @@ constexpr uint16_t CQ_DISPATCH_CMD_PAGED_WRITE_MAX_PAGE_INDEX = 0xFFFF;
 struct CQDispatchWritePagedCmd {
     uint8_t is_dram;  // one flag, false=l1
     uint16_t start_page;
-    uint32_t base_addr;
+    uint32_t base_addr_16B;  // Base address in 16-byte units.
     uint32_t page_size;
     uint32_t pages;
 } __attribute__((packed));
@@ -339,7 +340,7 @@ constexpr uint32_t CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_ADDR_DISCARD = 0xf
 
 struct CQDispatchWritePackedLargeUnicastSubCmd {
     uint32_t noc_xy_addr;
-    uint32_t addr;  // if 0xffffffff, data is discarded (not sent)
+    uint32_t addr_16B;  // Destination in 16-byte units, or raw 0xffffffff to discard data.
     uint32_t length;
 } __attribute__((packed));
 

@@ -16,11 +16,24 @@
 #include "common/env_lib.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"
+#include <tt_stl/assert.hpp>
 #include <tt_stl/span.hpp>
 #include "tt_metal/impl/dispatch/kernels/cq_commands.hpp"
 #include "vector_aligned.hpp"
 
 namespace tt::tt_metal {
+
+inline uint32_t encode_addr_16B(DeviceAddr address) {
+    TT_FATAL(address % 16 == 0, "Command address {:#x} must be 16-byte aligned", address);
+    const DeviceAddr encoded_address = address >> CQ_ADDR_16B_SHIFT;
+    TT_FATAL(
+        encoded_address < CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_ADDR_DISCARD,
+        "Command address {:#x} exceeds the 36-bit address range or uses the reserved discard value",
+        address);
+    return static_cast<uint32_t>(encoded_address);
+}
+
+constexpr DeviceAddr decode_addr_16B(uint32_t field) { return static_cast<DeviceAddr>(field) << CQ_ADDR_16B_SHIFT; }
 
 template <bool hugepage_write = false>
 class DeviceCommand {
@@ -59,7 +72,7 @@ public:
     void add_prefetch_relay_paged(
         uint8_t is_dram,
         uint8_t start_page,
-        uint32_t base_addr,
+        DeviceAddr base_addr,
         uint32_t page_size,
         uint32_t pages,
         uint16_t length_adjust = 0);
@@ -127,7 +140,7 @@ public:
         bool flush_prefetch,
         uint8_t is_dram,
         uint16_t start_page,
-        uint32_t base_addr,
+        DeviceAddr base_addr,
         uint32_t page_size,
         uint32_t pages,
         const void* data = nullptr);
@@ -139,7 +152,7 @@ public:
         bool flush_prefetch,
         uint8_t is_dram,
         uint16_t start_page,
-        uint32_t base_addr,
+        DeviceAddr base_addr,
         uint32_t page_size,
         uint32_t pages,
         uint32_t inline_data_sizeB,
@@ -149,7 +162,7 @@ public:
     void add_dispatch_write_host(
         bool flush_prefetch, uint64_t data_sizeB, bool is_event, uint16_t pad1, const void* data = nullptr);
 
-    void add_prefetch_exec_buf(uint32_t base_addr, uint32_t log_page_size, uint32_t pages);
+    void add_prefetch_exec_buf(DeviceAddr base_addr, uint32_t log_page_size, uint32_t pages);
 
     void add_dispatch_set_num_worker_sems(uint32_t num_worker_sems, DispatcherSelect dispatcher_type);
 

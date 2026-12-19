@@ -59,7 +59,7 @@ struct BufferDispatchConstants {
 // required to write buffer data.
 struct BufferWriteDispatchParams {
     ttsl::Span<const uint32_t> expected_num_workers_completed;
-    uint32_t address = 0;
+    DeviceAddr address = 0;
     uint32_t page_size_to_write = 0;
     uint32_t data_size_to_copy = 0;
     uint32_t total_pages_to_write = 0;
@@ -145,7 +145,7 @@ public:
     // bank address
     virtual void update_params_to_be_within_bounds() {
         const uint32_t num_pages_written_per_bank = this->dst_page_index / this->num_banks;
-        this->address += num_pages_written_per_bank * this->page_size_to_write;
+        this->address += static_cast<DeviceAddr>(num_pages_written_per_bank) * this->page_size_to_write;
         this->dst_page_index %= this->num_banks;
     }
 
@@ -228,10 +228,11 @@ public:
     }
 
     uint32_t num_partial_pages_written_for_current_transaction_full_pages() const override {
-        if (this->address - this->curr_full_pages_start_address == this->buffer.aligned_page_size()) {
+        const uint32_t page_offset = this->current_page_offset();
+        if (page_offset == this->buffer.aligned_page_size()) {
             return this->num_partial_pages_in_single_full_page;
         }
-        return (this->address - this->curr_full_pages_start_address) / this->size_of_partial_page;
+        return page_offset / this->size_of_partial_page;
     }
 
     void update_params_after_write_transaction() override {
@@ -264,9 +265,9 @@ public:
             }
         }
         if (this->will_full_pages_be_written_in_next_write_transaction()) {
-            this->page_size_to_write =
-                this->buffer.aligned_page_size() - (this->address - this->curr_full_pages_start_address);
-            this->data_size_to_copy = this->buffer.page_size() - (this->address - this->curr_full_pages_start_address);
+            const uint32_t page_offset = this->current_page_offset();
+            this->page_size_to_write = static_cast<uint32_t>(this->buffer.aligned_page_size() - page_offset);
+            this->data_size_to_copy = static_cast<uint32_t>(this->buffer.page_size() - page_offset);
         }
     }
 
@@ -278,22 +279,25 @@ public:
 
 private:
     const Buffer& buffer;
-    uint32_t curr_full_pages_start_address = 0;
+    DeviceAddr curr_full_pages_start_address = 0;
     uint32_t size_of_partial_page = 0;
     uint32_t num_partial_pages_in_single_full_page = 0;
     uint32_t full_pages_written = 0;
     uint32_t full_pages_to_write = 0;
     std::stack<uint32_t> end_bank_indices;
-    std::vector<uint32_t> curr_full_pages_curr_addresses;
+    std::vector<DeviceAddr> curr_full_pages_curr_addresses;
+
+    uint32_t current_page_offset() const {
+        return static_cast<uint32_t>(this->address - this->curr_full_pages_start_address);
+    }
 
     bool were_full_pages_written_in_last_write_transaction() const {
-        const uint32_t page_size = this->address - this->curr_full_pages_start_address;
-        return page_size == this->buffer.aligned_page_size();
+        return this->current_page_offset() == this->buffer.aligned_page_size();
     }
 
     bool will_full_pages_be_written_in_next_write_transaction() const {
-        const uint32_t page_size = this->address + this->page_size_to_write - this->curr_full_pages_start_address;
-        return page_size == (this->num_partial_pages_in_single_full_page * this->page_size_to_write);
+        return this->current_page_offset() + this->page_size_to_write ==
+               this->num_partial_pages_in_single_full_page * this->page_size_to_write;
     }
 
     bool will_next_full_page_be_round_robined() const {
@@ -724,7 +728,7 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
     const uint32_t noc_xy_addr = buffer.device()->get_noc_unicast_encoding(k_dispatch_downstream_noc, virtual_core);
 
     // Calculate base destination address for this core
-    uint32_t dst_base_address =
+    DeviceAddr dst_base_address =
         get_shard_base_address(buffer, core) + (core_page_mapping.device_start_page * buffer.aligned_page_size());
     if (buffer.is_dram()) {
         dst_base_address += buffer.device()->allocator()->get_bank_offset(
@@ -840,8 +844,9 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
         const uint8_t* src_region_start = src_ptr + src_offset;
         uint64_t src_pinned_addr = pinned_src_addr_base + src_offset;
 
-        uint32_t dst_addr = dst_base_address + ((host_range.device_page_offset - core_page_mapping.device_start_page) *
-                                                buffer.aligned_page_size());
+        const DeviceAddr dst_addr =
+            dst_base_address +
+            ((host_range.device_page_offset - core_page_mapping.device_start_page) * buffer.aligned_page_size());
         uint32_t data_length = host_range.num_pages * buffer.page_size();
 
         // Assert alignments (should have been checked in write_to_device_buffer)
@@ -874,8 +879,8 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
         if (padding_bytes == 0 && !write_sub_cmds.empty()) {
             auto& last_write = write_sub_cmds.back();
             if (last_write.noc_xy_addr == noc_xy_addr &&
-                last_write.addr != CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_ADDR_DISCARD &&
-                last_write.addr + last_write.length == dst_addr) {
+                last_write.addr_16B != CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_ADDR_DISCARD &&
+                decode_addr_16B(last_write.addr_16B) + last_write.length == dst_addr) {
                 can_coalesce_write = true;
             }
         }
@@ -914,7 +919,7 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
         if (padding_bytes > 0) {
             CQDispatchWritePackedLargeUnicastSubCmd discard_sub_cmd;
             discard_sub_cmd.noc_xy_addr = noc_xy_addr;
-            discard_sub_cmd.addr = CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_ADDR_DISCARD;
+            discard_sub_cmd.addr_16B = CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_ADDR_DISCARD;
             discard_sub_cmd.length = padding_bytes;
             write_sub_cmds.push_back(discard_sub_cmd);
         }
@@ -926,7 +931,7 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
         } else {
             CQDispatchWritePackedLargeUnicastSubCmd write_sub_cmd;
             write_sub_cmd.noc_xy_addr = noc_xy_addr;
-            write_sub_cmd.addr = dst_addr;
+            write_sub_cmd.addr_16B = encode_addr_16B(dst_addr);
             write_sub_cmd.length = data_length;
             write_sub_cmds.push_back(write_sub_cmd);
         }
@@ -1265,8 +1270,8 @@ bool write_to_device_buffer(
                         for (const BufferCorePageMapping& core_page_mapping :
                              buffer_page_mapping->core_page_mappings[core_id]) {
                             // Check destination L1 address alignment
-                            uint32_t dst_address = get_shard_base_address(buffer, cores[core_id]) +
-                                                   (core_page_mapping.device_start_page * buffer.aligned_page_size());
+                            DeviceAddr dst_address = get_shard_base_address(buffer, cores[core_id]) +
+                                                     (core_page_mapping.device_start_page * buffer.aligned_page_size());
                             if (buffer.is_dram()) {
                                 dst_address += buffer.device()->allocator()->get_bank_offset(
                                     BufferType::DRAM, buffer.device()->dram_channel_from_logical_core(cores[core_id]));

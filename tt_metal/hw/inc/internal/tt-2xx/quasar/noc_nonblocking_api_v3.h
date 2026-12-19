@@ -19,11 +19,10 @@
 //
 //   local operand = NOC_ATT_LOCAL_WINDOW_BASE | local_address
 //
-// NOC_ATT_LOCAL_WINDOW_BASE comes from the selected ATT configuration (0x0 on
-// maps whose first mask entry is a pass-through local window; the per-tile
-// config-window base on the QSR1 boot map). The window's per-tile endpoint is
-// boot-patched to the initiating tile, so the same operand value is correct on
-// every core.
+// NOC_ATT_LOCAL_WINDOW_BASE comes from the selected ATT configuration (the
+// local window's selector-0 base, 0x1800000000 on every current map). The
+// window's per-tile endpoint is boot-patched to the initiating tile, so the
+// same operand value is correct on every core.
 //
 // The stateful pairs keep V2's signatures and per-issue register count:
 // set_state latches a software-held 64-bit base whose offset field must be
@@ -82,11 +81,18 @@ inline __attribute__((always_inline)) uint32_t noc_v3_inline_mcast_coord(const n
         target.start_node_xy & 0x3f, target.start_node_xy >> 6, target.end_node_xy & 0x3f, target.end_node_xy >> 6);
 }
 
-// with_state issue operand: the set_state base (offset field zero by contract)
-// combined with the per-issue local address.
+// Inline-write issue operand: the set_state base, whose local bits
+// noc_v3_state_base_of dropped, combined with the per-issue local address.
 inline __attribute__((always_inline)) constexpr uint64_t noc_v3_state_operand(
-    uint64_t state_base, uint32_t local_address) {
+    uint64_t state_base, uint64_t local_address) {
     return state_base | local_address;
+}
+
+// with_state issue operand when the state keeps its window's route bits: the issue address contributes only the
+// bits below them. A zero route_mask keeps the whole issue address.
+inline __attribute__((always_inline)) constexpr uint64_t noc_v3_state_operand(
+    uint64_t state_base, uint64_t route_mask, uint64_t issue_address) {
+    return state_base | (issue_address & ~route_mask);
 }
 
 // Software-held stateful operand bases (set_state / with_state pairs), one per
@@ -94,12 +100,12 @@ inline __attribute__((always_inline)) constexpr uint64_t noc_v3_state_operand(
 // different buffers are independent.
 //
 // Contract differences from V2's latch, enforced below:
-//  - The state base's local-address field must be ZERO (e.g. from
-//    get_noc_addr(x, y, 0)). V2 silently dropped the local bits of the state
-//    address; V3 folds base | local per issue, so stale base bits would merge
-//    into every operand. Passing a nonzero offset in the state address is a
-//    rejected legacy pattern - re-supply the full local address per issue,
-//    exactly as V2 callers already do.
+//  - Each issue keeps only its address bits below the state window's route
+//    bits (compare and selector), where V2 kept the issue's local bits. A full
+//    address in another window can leave its own route bits in that range, so
+//    an issue address must be a local address, an address of the state's
+//    target (whole or cut to 32 bits), or an address in this core's own L1
+//    window; Watcher flags any other.
 //  - The state lives in this program's memory, not in a hardware register:
 //    set_state and its with_state issues must run in the same binary
 //    (firmware state is invisible to kernels and vice versa). No current
@@ -107,6 +113,11 @@ inline __attribute__((always_inline)) constexpr uint64_t noc_v3_state_operand(
 inline constexpr uint32_t NOC_V3_STATE_CMD_BUFS = 3;
 inline uint64_t noc_v3_read_state_base[NOC_V3_STATE_CMD_BUFS] = {};
 inline uint64_t noc_v3_write_state_base[NOC_V3_STATE_CMD_BUFS] = {};
+// The route bits (window compare and selector) of each state base's window. An issue keeps only its bits below
+// them, so a full address in another window, such as this core's own L1 window, reaches the state's target as V2's
+// latch makes it. Zero, for a bare or unmatched state, keeps the whole issue address.
+inline uint64_t noc_v3_read_state_route_mask[NOC_V3_STATE_CMD_BUFS] = {};
+inline uint64_t noc_v3_write_state_route_mask[NOC_V3_STATE_CMD_BUFS] = {};
 // The inline-write pair runs on the simple command buffer only, so one base.
 inline uint64_t noc_v3_inline_write_state_base = 0;
 // The value a set_state<set_val> call latches for with_state<update_val =
@@ -122,21 +133,66 @@ inline uint32_t noc_v3_inline_write_state_val = 0;
 // callers that pass a state address with a nonzero offset (the existing
 // dataflow wrappers do) behave identically to V2 instead of leaking stale
 // base bits into base | local.
-// noc_v3_state_base_of and noc_v3_cq_local_of return a bare 32-bit CQ offset
-// whole: every real operand has bits >= 32 set because every window they can
-// match has a compare >= 2^32, except LoopbackScratch (compare 0x100000), whose
-// aperture a bare offset must never fall into. Pin that for the active map.
+// noc_v3_state_base_of and noc_v3_cq_local_of return a bare CQ offset or bank
+// address (below 2^36) whole: every real operand has bits >= 36 set because
+// every window they can match has a compare >= 2^36, except LoopbackScratch
+// (compare 0x100000), whose aperture a bare offset must never fall into. Pin
+// that for the active map.
+inline constexpr uint64_t NOC_V3_BARE_OFFSET_LIMIT = uint64_t{1} << NOC_ADDR_COORD_SHIFT;
 static_assert(
-    noc_att::map_window(ACTIVE_ATT_MAP, noc_att::WindowClass::Worker).compare >= (uint64_t{1} << 32) &&
-        noc_att::map_window(ACTIVE_ATT_MAP, noc_att::WindowClass::Dram).compare >= (uint64_t{1} << 32) &&
-        noc_att::map_window(ACTIVE_ATT_MAP, noc_att::WindowClass::FullTile).compare >= (uint64_t{1} << 32),
-    "ATT CQ walk assumes only LoopbackScratch has compare < 2^32; a bare CQ offset would otherwise "
+    noc_att::map_window(ACTIVE_ATT_MAP, noc_att::WindowClass::Worker).compare >= NOC_V3_BARE_OFFSET_LIMIT &&
+        noc_att::map_window(ACTIVE_ATT_MAP, noc_att::WindowClass::Dram).compare >= NOC_V3_BARE_OFFSET_LIMIT &&
+        noc_att::map_window(ACTIVE_ATT_MAP, noc_att::WindowClass::FullTile).compare >= NOC_V3_BARE_OFFSET_LIMIT &&
+        noc_att::map_window(ACTIVE_ATT_MAP, noc_att::WindowClass::Local).compare >= NOC_V3_BARE_OFFSET_LIMIT,
+    "ATT CQ walk assumes only LoopbackScratch has compare < 2^36; a bare CQ offset would otherwise "
     "match a real window and lose its high bits");
 
+// The local-address mask of this core's own L1 window, at NOC_ATT_LOCAL_WINDOW_BASE.
+inline constexpr uint64_t NOC_V3_SELF_LOCAL_MASK =
+    noc_att::low_mask(noc_att::map_window(ACTIVE_ATT_MAP, ACTIVE_ATT_MAP.local_window_class).local_address_bits());
+
+// Whether the issue operand names the address the issue address does: the issue address is a local address, a full
+// address of the state's target (whole, or cut to its low 32 bits by a caller written for 32-bit addresses), or an
+// address in this core's own L1 window whose local address keeps all its bits under the state's route mask. Any other
+// full address names another target.
+inline __attribute__((always_inline)) bool noc_v3_state_local_fits(
+    uint64_t state_base, uint64_t route_mask, uint64_t issue_address) {
+    const uint64_t route_bits = issue_address & route_mask;
+    if (route_bits == 0 || route_bits == state_base || route_bits == static_cast<uint32_t>(state_base)) {
+        return true;
+    }
+    return (issue_address & ~NOC_V3_SELF_LOCAL_MASK) == NOC_ATT_LOCAL_WINDOW_BASE &&
+           (issue_address & (~route_mask ^ NOC_V3_SELF_LOCAL_MASK)) == 0;
+}
+
+inline __attribute__((always_inline)) uint64_t
+noc_v3_checked_state_operand(uint64_t state_base, uint64_t route_mask, uint64_t issue_address) {
+    ASSERT(noc_v3_state_local_fits(state_base, route_mask, issue_address));
+    return noc_v3_state_operand(state_base, route_mask, issue_address);
+}
+
+// The route bits (window compare and selector) of the window an address matches. A bare offset (completion-queue
+// pointer, packed-write tail) and an address that matches no window have none: they stay whole, and an unmatched one
+// faults on issue like any other invalid operand.
+inline __attribute__((always_inline)) uint64_t noc_v3_state_route_mask_of(uint64_t noc_addr) {
+    if (noc_addr < NOC_V3_BARE_OFFSET_LIMIT) {
+        return 0;
+    }
+    const noc_att::WindowClass window_class = noc_att::matching_window_class(ACTIVE_ATT_MAP, noc_addr);
+    if (window_class == noc_att::WindowClass::Invalid) {
+        return 0;
+    }
+    return ~noc_att::low_mask(noc_att::map_window(ACTIVE_ATT_MAP, window_class).local_address_bits());
+}
+
+inline __attribute__((always_inline)) uint64_t noc_v3_state_base_of(uint64_t noc_addr, uint64_t route_mask) {
+    return route_mask == 0 ? noc_addr : (noc_addr & route_mask);
+}
+
 inline __attribute__((always_inline)) uint64_t noc_v3_state_base_of(uint64_t noc_addr) {
-    // A bare 32-bit offset (completion-queue pointer, packed-write tail) is not a
+    // A bare offset (completion-queue pointer, packed-write tail) is not a
     // windowed operand: return it whole.
-    if (noc_addr < (uint64_t{1} << 32)) {
+    if (noc_addr < NOC_V3_BARE_OFFSET_LIMIT) {
         return noc_addr;
     }
     const noc_att::WindowClass window_class = noc_att::matching_window_class(ACTIVE_ATT_MAP, noc_addr);
@@ -661,14 +717,14 @@ inline __attribute__((always_inline)) void noc_fast_multicast_atomic_increment(
 
 // Transaction-id read against the latched read state: the remote base comes
 // from the preceding read_set_state, the transaction id from
-// ncrisc_noc_set_transaction_id; both src arguments are offsets within the
-// target's window (V2 keeps the same contract, with its base latched in the
-// coordinate register instead).
+// ncrisc_noc_set_transaction_id; of src_base_addr + src_addr only the bits
+// below the latched window's route bits are used (V2 keeps the same contract,
+// with its base latched in the coordinate register instead).
 template <uint8_t noc_mode = DM_DEDICATED_NOC, bool skip_ptr_update = false, bool skip_cmdbuf_chk = false>
 inline __attribute__((always_inline)) void ncrisc_noc_fast_read_with_transaction_id(
-    uint32_t noc, uint32_t cmd_buf, uint32_t src_base_addr, uint32_t src_addr, uint32_t dest_addr, uint32_t trid) {
+    uint32_t noc, uint32_t cmd_buf, uint64_t src_base_addr, uint64_t src_addr, uint32_t dest_addr, uint32_t trid) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
-    uint32_t src_local_addr = src_base_addr + src_addr;
+    uint64_t src_local_addr = src_base_addr + src_addr;
 
     while (NOC_STATUS_READ_REG(noc, NIU_MST_REQS_OUTSTANDING_ID(trid)) > ((NOC_MAX_TRANSACTION_ID + 1) / 2));
 
@@ -677,7 +733,8 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_read_with_transaction
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(
         cmd_buf,
         TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_ADDR_REG_OFFSET / 8,
-        noc_v3_state_operand(noc_v3_read_state_base[cmd_buf], src_local_addr));
+        noc_v3_checked_state_operand(
+            noc_v3_read_state_base[cmd_buf], noc_v3_read_state_route_mask[cmd_buf], src_local_addr));
     __builtin_riscv_ttrocc_cmdbuf_issue_trans(cmd_buf);
     if constexpr (!skip_ptr_update) {
         noc_reads_num_issued[noc] += 1;
@@ -688,9 +745,10 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_read_with_transaction
 // Stateful pairs (set_state / with_state)
 //
 // set_state latches the target's base address in software; each with_state
-// issue writes base | local as one full-operand register write - the same
-// per-issue register count V2 achieves with its hardware coordinate latch.
-// Contract: the base's offset field must be zero (get_noc_addr(x, y, 0)).
+// issue writes the base with the issue address's bits below the base's route
+// bits as one full-operand register write - the same per-issue register count
+// V2 achieves with its hardware coordinate latch. The contract is at the state
+// arrays above.
 // ============================================================================
 
 template <uint8_t noc_mode = DM_DEDICATED_NOC, bool one_packet = false, bool use_vc = false>
@@ -703,7 +761,9 @@ inline __attribute__((always_inline)) void ncrisc_noc_read_set_state(
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_REQ_VC_REG_OFFSET / 8, vc);
     }
 
-    noc_v3_read_state_base[cmd_buf] = noc_v3_state_base_of(src_noc_addr);
+    const uint64_t route_mask = noc_v3_state_route_mask_of(src_noc_addr);
+    noc_v3_read_state_base[cmd_buf] = noc_v3_state_base_of(src_noc_addr, route_mask);
+    noc_v3_read_state_route_mask[cmd_buf] = route_mask;
 
     if constexpr (one_packet) {
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(
@@ -713,13 +773,14 @@ inline __attribute__((always_inline)) void ncrisc_noc_read_set_state(
 
 template <uint8_t noc_mode = DM_DEDICATED_NOC, bool inc_num_issued = true, bool one_packet = false>
 inline __attribute__((always_inline)) void ncrisc_noc_read_with_state(
-    uint32_t noc, uint32_t cmd_buf, uint32_t src_local_addr, uint32_t dst_local_addr, uint32_t len_bytes = 0) {
+    uint32_t noc, uint32_t cmd_buf, uint64_t src_local_addr, uint32_t dst_local_addr, uint32_t len_bytes = 0) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
 
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(
         cmd_buf,
         TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_ADDR_REG_OFFSET / 8,
-        noc_v3_state_operand(noc_v3_read_state_base[cmd_buf], src_local_addr));
+        noc_v3_checked_state_operand(
+            noc_v3_read_state_base[cmd_buf], noc_v3_read_state_route_mask[cmd_buf], src_local_addr));
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(
         cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8, noc_v3_local_operand(dst_local_addr));
     if constexpr (!one_packet) {
@@ -741,7 +802,7 @@ inline __attribute__((always_inline)) void ncrisc_noc_read_with_state(
 
 template <uint8_t noc_mode = DM_DEDICATED_NOC, bool inc_num_issued = true>
 inline __attribute__((always_inline)) void ncrisc_noc_read_any_len_with_state(
-    uint32_t noc, uint32_t cmd_buf, uint32_t src_local_addr, uint32_t dst_local_addr, uint32_t len_bytes) {
+    uint32_t noc, uint32_t cmd_buf, uint64_t src_local_addr, uint32_t dst_local_addr, uint32_t len_bytes) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
     // Overlay handles packetization via MAX_BYTES_IN_PACKET register; no software chunking needed.
     ncrisc_noc_read_with_state<noc_mode, inc_num_issued>(noc, cmd_buf, src_local_addr, dst_local_addr, len_bytes);
@@ -757,7 +818,9 @@ inline __attribute__((always_inline)) void ncrisc_noc_write_set_state(
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(
         cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_RESP_VC_REG_OFFSET / 8, NOC_OVERLAY_WR_RESP_VC);
 
-    noc_v3_write_state_base[cmd_buf] = noc_v3_state_base_of(dst_noc_addr);
+    const uint64_t route_mask = noc_v3_state_route_mask_of(dst_noc_addr);
+    noc_v3_write_state_base[cmd_buf] = noc_v3_state_base_of(dst_noc_addr, route_mask);
+    noc_v3_write_state_route_mask[cmd_buf] = route_mask;
 
     if constexpr (one_packet) {
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(
@@ -767,7 +830,7 @@ inline __attribute__((always_inline)) void ncrisc_noc_write_set_state(
 
 template <uint8_t noc_mode = DM_DEDICATED_NOC, bool posted = false, bool update_counter = true, bool one_packet = false>
 inline __attribute__((always_inline)) void ncrisc_noc_write_with_state(
-    uint32_t noc, uint32_t cmd_buf, uint32_t src_local_addr, uint32_t dst_local_addr, uint32_t len_bytes = 0) {
+    uint32_t noc, uint32_t cmd_buf, uint32_t src_local_addr, uint64_t dst_local_addr, uint32_t len_bytes = 0) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
 
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(
@@ -775,7 +838,8 @@ inline __attribute__((always_inline)) void ncrisc_noc_write_with_state(
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(
         cmd_buf,
         TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8,
-        noc_v3_state_operand(noc_v3_write_state_base[cmd_buf], dst_local_addr));
+        noc_v3_checked_state_operand(
+            noc_v3_write_state_base[cmd_buf], noc_v3_write_state_route_mask[cmd_buf], dst_local_addr));
     if constexpr (!one_packet) {
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(
             cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_LEN_BYTES_REG_OFFSET / 8, len_bytes);
@@ -805,7 +869,7 @@ inline __attribute__((always_inline)) void ncrisc_noc_write_with_state(
 
 template <uint8_t noc_mode = DM_DEDICATED_NOC, bool posted = false, bool update_counter = true>
 inline __attribute__((always_inline)) void ncrisc_noc_write_any_len_with_state(
-    uint32_t noc, uint32_t cmd_buf, uint32_t src_local_addr, uint32_t dst_local_addr, uint32_t len_bytes) {
+    uint32_t noc, uint32_t cmd_buf, uint32_t src_local_addr, uint64_t dst_local_addr, uint32_t len_bytes) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
     // Overlay handles packetization via MAX_BYTES_IN_PACKET register; no software chunking needed.
     ncrisc_noc_write_with_state<noc_mode, posted, update_counter>(
@@ -1003,9 +1067,9 @@ inline constexpr uint64_t NOC_V3_CQ_MCAST_LOCAL_MASK = noc_att::DESCRIPTOR_LOCAL
 
 // Extract the offset half of an address.
 inline __attribute__((always_inline)) uint64_t noc_v3_cq_local_of(uint64_t noc_addr) {
-    // A bare 32-bit CQ offset is already a local offset: return it whole so the
+    // A bare CQ offset is already a local offset: return it whole so the
     // LoopbackScratch aperture cannot match it.
-    if (noc_addr < (uint64_t{1} << 32)) {
+    if (noc_addr < NOC_V3_BARE_OFFSET_LIMIT) {
         return noc_addr;
     }
     const noc_att::WindowClass window_class = noc_att::matching_window_class(ACTIVE_ATT_MAP, noc_addr);

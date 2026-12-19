@@ -1434,7 +1434,7 @@ protected:
             CQPrefetchRelayPagedPackedSubCmd sub_cmd{};
             sub_cmd.start_page = 0;
             sub_cmd.log_page_size = log_packed_read_page_size;
-            sub_cmd.base_addr = dram_base_ + count * page_size_bytes;
+            sub_cmd.base_addr_16B = encode_addr_16B(dram_base_ + static_cast<DeviceAddr>(count) * page_size_bytes);
             sub_cmd.length = length;
             sub_cmds.push_back(sub_cmd);
             count++;
@@ -1442,7 +1442,8 @@ protected:
             // Model the packed paged read in this function by updating worker data with interleaved/paged DRAM data,
             // for validation later.
             uint32_t length_words = length / sizeof(uint32_t);
-            uint32_t base_addr_words = (sub_cmd.base_addr - dram_base_) / sizeof(uint32_t);
+            const uint32_t base_addr_words =
+                static_cast<uint32_t>((decode_addr_16B(sub_cmd.base_addr_16B) - dram_base_) / sizeof(uint32_t));
             uint32_t page_size_words = page_size_bytes / sizeof(uint32_t);
 
             // Get data from DRAM map, add to all workers, but only set valid for cores included in workers range.
@@ -1863,7 +1864,8 @@ public:
             ringbuffer_cmd.start_page =
                 static_cast<uint8_t>(payload_generator_->get_rand<uint16_t>(0, MAX_PAGE_OFFSET - 1));
             ringbuffer_cmd.wp_offset_update = length;
-            ringbuffer_cmd.base_addr = dram_base_ + count * page_size_bytes;
+            ringbuffer_cmd.base_addr_16B =
+                encode_addr_16B(dram_base_ + static_cast<DeviceAddr>(count) * page_size_bytes);
             ringbuffer_cmd.length = length;
 
             cmd.add_prefetch_paged_to_ringbuffer(ringbuffer_cmd);
@@ -1872,7 +1874,8 @@ public:
             // Model the paged to ringbuffer read in this function by updating worker data with interleaved/paged DRAM
             // data, for validation later.
             uint32_t length_words = length / sizeof(uint32_t);
-            uint32_t base_addr_words = (ringbuffer_cmd.base_addr - dram_base_) / sizeof(uint32_t);
+            const uint32_t base_addr_words =
+                static_cast<uint32_t>((decode_addr_16B(ringbuffer_cmd.base_addr_16B) - dram_base_) / sizeof(uint32_t));
             uint32_t page_size_words = page_size_bytes / sizeof(uint32_t);
 
             // Get data from DRAM map, add to worker.

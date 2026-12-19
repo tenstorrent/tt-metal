@@ -18,6 +18,7 @@
 #include <tt_stl/assert.hpp>
 #include "allocator/allocator.hpp"
 #include "command_queue_common.hpp"
+#include "device_command.hpp"
 #include "device/device_manager.hpp"
 #include "dispatch_settings.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
@@ -176,10 +177,10 @@ uint32_t dump_dispatch_cmd(MetalContext& metal_ctx, CQDispatchCmd* cmd, uint32_t
                 break;
             case CQ_DISPATCH_CMD_WRITE_PAGED:
                 cq_file << fmt::format(
-                    " (is_dram={}, start_page={}, base_addr={:#010x}, page_size={:#010x}, pages={})",
+                    " (is_dram={}, start_page={}, base_addr={:#x}, page_size={:#010x}, pages={})",
                     val(cmd->write_paged.is_dram),
                     val(cmd->write_paged.start_page),
-                    val(cmd->write_paged.base_addr),
+                    decode_addr_16B(cmd->write_paged.base_addr_16B),
                     val(cmd->write_paged.page_size),
                     val(cmd->write_paged.pages));
                 stride += cmd->write_paged.pages * cmd->write_paged.page_size;
@@ -272,11 +273,11 @@ uint32_t dump_prefetch_cmd(MetalContext& metal_ctx, CQPrefetchCmd* cmd, uint32_t
             }
             case CQ_PREFETCH_CMD_RELAY_PAGED:
                 iq_file << fmt::format(
-                    " (start_page={:#02x}, is_dram_and_length_adjust={:#x}, base_addr={:#010x}, page_size={:#010x}, "
+                    " (start_page={:#02x}, is_dram_and_length_adjust={:#x}, base_addr={:#x}, page_size={:#010x}, "
                     "pages={:#010x})",
                     val(cmd->relay_paged.start_page),
                     val(cmd->relay_paged.is_dram_and_length_adjust),
-                    val(cmd->relay_paged.base_addr),
+                    decode_addr_16B(cmd->relay_paged.base_addr_16B),
                     val(cmd->relay_paged.page_size),
                     val(cmd->relay_paged.pages));
                 break;
@@ -310,8 +311,8 @@ uint32_t dump_prefetch_cmd(MetalContext& metal_ctx, CQPrefetchCmd* cmd, uint32_t
                 break;
             case CQ_PREFETCH_CMD_EXEC_BUF:
                 iq_file << fmt::format(
-                    " (base_addr={:#010x}, log_page_size={}, pages={})",
-                    val(cmd->exec_buf.base_addr),
+                    " (base_addr={:#x}, log_page_size={}, pages={})",
+                    decode_addr_16B(cmd->exec_buf.base_addr_16B),
                     val(cmd->exec_buf.log_page_size),
                     val(cmd->exec_buf.pages));
                 break;

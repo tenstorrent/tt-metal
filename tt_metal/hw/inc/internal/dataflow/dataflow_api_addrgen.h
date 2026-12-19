@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "internal/dataflow/bank_address.h"
 #include "internal/dataflow/dataflow_api_common.h"
 #include "internal/dataflow/dataflow_cmd_bufs.h"
 #include "noc_address_backend.h"
@@ -52,7 +53,7 @@ FORCE_INLINE uint32_t get_noc_xy(uint32_t bank_index, uint8_t noc = noc_index) {
 }
 
 template <bool DRAM>
-FORCE_INLINE uint32_t get_bank_offset(uint32_t bank_index) {
+FORCE_INLINE bank_address_t get_bank_offset(uint32_t bank_index) {
     if constexpr (DRAM) {  // DRAM
         return bank_to_dram_offset[bank_index];
     } else {  // L1
@@ -80,7 +81,7 @@ FORCE_INLINE constexpr uint32_t get_log_base2_of_allocator_alignment() {
 }  // namespace interleaved_addr_gen
 
 template <uint32_t tile_hw = 1024>
-FORCE_INLINE constexpr static std::uint32_t MUL_WITH_TILE_SIZE(uint format, uint index) {
+FORCE_INLINE constexpr static bank_address_t MUL_WITH_TILE_SIZE(uint format, bank_address_t index) {
     constexpr uint8_t datum_shift = (tile_hw == 1024)  ? 10
                                     : (tile_hw == 512) ? 9
                                     : (tile_hw == 256) ? 8
@@ -197,16 +198,16 @@ uint64_t get_noc_multicast_addr(
  *
  * Return value: uint64_t
  *
- * | Argument | Description                          | Data type | Valid range        | required |
- * |----------|--------------------------------------|-----------|--------------------|----------|
- * | noc_x    | Physical x coordinate of core        | uint32_t  | WH: 0-9, BH: 0-16  | True     |
- * | noc_y    | Physical y coordinate of core        | uint32_t  | WH: 0-11, BH: 0-11 | True     |
- * | addr     | Address in local L1 memory           | uint32_t  | 0..1MB             | True     |
- * | noc      | Which NOC to use for the transaction | uint8_t   | 0 or 1             | False    |
+ * | Argument | Description                          | Data type      | Valid range        | required |
+ * |----------|--------------------------------------|----------------|--------------------|----------|
+ * | noc_x    | Physical x coordinate of core        | uint32_t       | WH: 0-9, BH: 0-16  | True     |
+ * | noc_y    | Physical y coordinate of core        | uint32_t       | WH: 0-11, BH: 0-11 | True     |
+ * | addr     | Address on the target core           | bank_address_t | 0..memory size     | True     |
+ * | noc      | Which NOC to use for the transaction | uint8_t        | 0 or 1             | False    |
  */
 // clang-format on
 FORCE_INLINE
-uint64_t get_noc_addr(uint32_t noc_x, uint32_t noc_y, uint32_t addr, uint8_t noc = noc_index) {
+uint64_t get_noc_addr(uint32_t noc_x, uint32_t noc_y, bank_address_t addr, uint8_t noc = noc_index) {
     return noc_address_backend::worker_address(noc_x, noc_y, addr, noc);
 }
 
@@ -215,7 +216,7 @@ uint64_t get_noc_addr(uint32_t noc_x, uint32_t noc_y, uint32_t addr, uint8_t noc
     the struct variant
 */
 FORCE_INLINE
-std::uint64_t get_noc_addr_helper(std::uint32_t noc_xy, std::uint32_t addr) {
+std::uint64_t get_noc_addr_helper(std::uint32_t noc_xy, bank_address_t addr) {
     /*
         Get an encoding which contains tensix core and address you want to
         write to via the noc multicast
@@ -226,14 +227,14 @@ std::uint64_t get_noc_addr_helper(std::uint32_t noc_xy, std::uint32_t addr) {
 uint64_t get_dram_noc_addr(
     const uint32_t id,
     const uint32_t page_size,
-    const uint32_t bank_base_address,
+    const bank_address_t bank_base_address,
     const uint32_t offset = 0,
     uint8_t noc = noc_index) {
     uint32_t bank_offset_index = interleaved_addr_gen::get_bank_offset_index<true>(id);
     uint32_t bank_index = interleaved_addr_gen::get_bank_index<true>(id, bank_offset_index);
-    uint32_t addr =
-        (bank_offset_index * align_power_of_2(page_size, interleaved_addr_gen::get_allocator_alignment<true>())) +
-        bank_base_address + offset + bank_to_dram_offset[bank_index];
+    bank_address_t addr = (static_cast<bank_address_t>(bank_offset_index) *
+                           align_power_of_2(page_size, interleaved_addr_gen::get_allocator_alignment<true>())) +
+                          bank_base_address + offset + bank_to_dram_offset[bank_index];
     return noc_address_backend::bank_address<true>(bank_index, addr, noc);
 }
 
@@ -280,26 +281,26 @@ std::uint64_t get_noc_addr(std::uint32_t addr, uint8_t noc = noc_index) {
 template <bool DRAM>
 struct InterleavedAddrGen {
     static constexpr bool is_dram = DRAM;
-    uint32_t bank_base_address;  // Base address for the whole tensor.
-    const uint32_t page_size;    // Num bytes in page.
+    bank_address_t bank_base_address;  // Base address for the whole tensor.
+    const uint32_t page_size;          // Num bytes in page.
     const uint32_t aligned_page_size =
         align_power_of_2(page_size, interleaved_addr_gen::get_allocator_alignment<DRAM>());
 
     FORCE_INLINE
-    uint32_t get_addr(
+    bank_address_t get_addr(
         const uint32_t id,
         const uint32_t bank_offset_index,
         const uint32_t bank_index,
         const uint32_t offset = 0) const {
-        return (bank_offset_index * this->aligned_page_size) + this->bank_base_address + offset +
-               interleaved_addr_gen::get_bank_offset<DRAM>(bank_index);
+        return (static_cast<bank_address_t>(bank_offset_index) * this->aligned_page_size) + this->bank_base_address +
+               offset + interleaved_addr_gen::get_bank_offset<DRAM>(bank_index);
     }
 
     FORCE_INLINE
     std::uint64_t get_noc_addr(const uint32_t id, const uintptr_t offset = 0, uint8_t noc = noc_index) const {
         uint32_t bank_offset_index = interleaved_addr_gen::get_bank_offset_index<DRAM>(id);
         uint32_t bank_index = interleaved_addr_gen::get_bank_index<DRAM>(id, bank_offset_index);
-        uint32_t addr = this->get_addr(id, bank_offset_index, bank_index, offset);
+        bank_address_t addr = this->get_addr(id, bank_offset_index, bank_index, offset);
         return noc_address_backend::bank_address<DRAM>(bank_index, addr, noc);
     }
 };
@@ -307,7 +308,7 @@ struct InterleavedAddrGen {
 template <bool DRAM>
 struct InterleavedPow2AddrGen {
     static constexpr bool is_dram = DRAM;
-    const uint32_t bank_base_address;
+    const bank_address_t bank_base_address;
     const uint32_t log_base_2_of_page_size;  // WARNING: This struct is used for optimized get_noc_addr in which case
                                              // you know that bank_unit_size is a power of 2
     static constexpr uint32_t log_base_2_of_allocator_alignment =
@@ -317,20 +318,20 @@ struct InterleavedPow2AddrGen {
                                                          : log_base_2_of_allocator_alignment;
 
     FORCE_INLINE
-    uint32_t get_addr(
+    bank_address_t get_addr(
         const uint32_t id,
         const uint32_t bank_offset_index,
         const uint32_t bank_index,
         const uint32_t offset = 0) const {
-        return (bank_offset_index << this->aligned_log_base_2_of_page_size) + this->bank_base_address + offset +
-               interleaved_addr_gen::get_bank_offset<DRAM>(bank_index);
+        return (static_cast<bank_address_t>(bank_offset_index) << this->aligned_log_base_2_of_page_size) +
+               this->bank_base_address + offset + interleaved_addr_gen::get_bank_offset<DRAM>(bank_index);
     }
 
     FORCE_INLINE
     std::uint64_t get_noc_addr(const uint32_t id, const uint32_t offset = 0, uint8_t noc = noc_index) const {
         uint32_t bank_offset_index = interleaved_addr_gen::get_bank_offset_index<DRAM>(id);
         uint32_t bank_index = interleaved_addr_gen::get_bank_index<DRAM>(id, bank_offset_index);
-        uint32_t addr = this->get_addr(id, bank_offset_index, bank_index, offset);
+        bank_address_t addr = this->get_addr(id, bank_offset_index, bank_index, offset);
         return noc_address_backend::bank_address<DRAM>(bank_index, addr, noc);
     }
 };
@@ -338,13 +339,13 @@ struct InterleavedPow2AddrGen {
 template <bool DRAM, uint32_t tile_hw = 1024>
 struct InterleavedAddrGenFast {
     static constexpr bool is_dram = DRAM;
-    uint32_t bank_base_address;  // Base address for the whole tensor.
+    bank_address_t bank_base_address;  // Base address for the whole tensor.
     // TODO: Remove page_size from argument list. This can be derived from data_format
     uint32_t page_size;      // Num bytes in bank unit.
     DataFormat data_format;  // Data format
 
     FORCE_INLINE
-    uint32_t get_addr(
+    bank_address_t get_addr(
         const uint32_t id,
         const uint32_t bank_offset_index,
         const uint32_t bank_index,
@@ -357,7 +358,7 @@ struct InterleavedAddrGenFast {
     std::uint64_t get_noc_addr(const uint32_t id, const uint32_t offset = 0, uint8_t noc = noc_index) const {
         uint32_t bank_offset_index = interleaved_addr_gen::get_bank_offset_index<DRAM>(id);
         uint32_t bank_index = interleaved_addr_gen::get_bank_index<DRAM>(id, bank_offset_index);
-        uint32_t addr = this->get_addr(id, bank_offset_index, bank_index, offset);
+        bank_address_t addr = this->get_addr(id, bank_offset_index, bank_index, offset);
         return noc_address_backend::bank_address<DRAM>(bank_index, addr, noc);
     }
 };
@@ -366,7 +367,7 @@ struct InterleavedAddrGenFast {
 template <bool DRAM>
 struct InterleavedPow2AddrGenFast {
     static constexpr bool is_dram = DRAM;
-    uint32_t bank_base_address;              // Base address for the whole tensor.
+    bank_address_t bank_base_address;        // Base address for the whole tensor.
     const uint32_t log_base_2_of_page_size;  // Num bytes in bank unit.
     static constexpr uint32_t log_base_2_of_allocator_alignment =
         interleaved_addr_gen::get_log_base2_of_allocator_alignment<DRAM>();
@@ -375,20 +376,20 @@ struct InterleavedPow2AddrGenFast {
                                                          : log_base_2_of_allocator_alignment;
 
     FORCE_INLINE
-    uint32_t get_addr(
+    bank_address_t get_addr(
         const uint32_t id,
         const uint32_t bank_offset_index,
         const uint32_t bank_index,
         const uint32_t offset = 0) const {
-        return (bank_offset_index << this->aligned_log_base_2_of_page_size) + this->bank_base_address + offset +
-               interleaved_addr_gen::get_bank_offset<DRAM>(bank_index);
+        return (static_cast<bank_address_t>(bank_offset_index) << this->aligned_log_base_2_of_page_size) +
+               this->bank_base_address + offset + interleaved_addr_gen::get_bank_offset<DRAM>(bank_index);
     }
 
     FORCE_INLINE
     std::uint64_t get_noc_addr(const uint32_t id, const uint32_t offset = 0, uint8_t noc = noc_index) const {
         uint32_t bank_offset_index = interleaved_addr_gen::get_bank_offset_index<DRAM>(id);
         uint32_t bank_index = interleaved_addr_gen::get_bank_index<DRAM>(id, bank_offset_index);
-        uint32_t addr = this->get_addr(id, bank_offset_index, bank_index, offset);
+        bank_address_t addr = this->get_addr(id, bank_offset_index, bank_index, offset);
         return noc_address_backend::bank_address<DRAM>(bank_index, addr, noc);
     }
 };
@@ -503,17 +504,17 @@ FORCE_INLINE uint64_t get_noc_addr(
  *
  * Return value: uint64_t
  *
- * | Argument                 | Description                             | Data type | Valid range                                            | required |
- * |--------------------------|-----------------------------------------|-----------|--------------------------------------------------------|----------|
- * | bank_id                  | DRAM/L1 bank id                         | uint32_t  | Refer to relevant yaml in "tt_metal/soc_descriptors"   | True     |
- * | bank_address_offset      | DRAM/L1 bank address offset             | uint32_t  | 0..1MB                                                 | True     |
- * | noc                      | Which NOC to use for the transaction    | uint8_t   | 0 or 1                                                 | False    |
- * | DRAM (template argument) | Signifies if address is from DRAM or L1 | bool      | True or False                                          | True     |
+ * | Argument                 | Description                             | Data type      | Valid range                                            | required |
+ * |--------------------------|-----------------------------------------|----------------|--------------------------------------------------------|----------|
+ * | bank_id                  | DRAM/L1 bank id                         | uint32_t       | Refer to relevant yaml in "tt_metal/soc_descriptors"   | True     |
+ * | bank_address_offset      | DRAM/L1 bank address offset             | bank_address_t | 0..bank size                                           | True     |
+ * | noc                      | Which NOC to use for the transaction    | uint8_t        | 0 or 1                                                 | False    |
+ * | DRAM (template argument) | Signifies if address is from DRAM or L1 | bool           | True or False                                          | True     |
  */
 // clang-format on
 template <bool DRAM>
 FORCE_INLINE uint64_t
-get_noc_addr_from_bank_id(uint32_t bank_id, uint32_t bank_address_offset, uint8_t noc = noc_index) {
+get_noc_addr_from_bank_id(uint32_t bank_id, bank_address_t bank_address_offset, uint8_t noc = noc_index) {
 #if defined(NOC_ATT_ENABLED)
     // Typed bank operands: a DRAM bank resolves directly to its selector, an L1
     // bank's packed word through the frame-corrected worker lookup.
@@ -533,7 +534,7 @@ get_noc_addr_from_bank_id(uint32_t bank_id, uint32_t bank_address_offset, uint8_
 }
 
 template <bool DRAM, uint32_t page_size>
-FORCE_INLINE auto get_interleaved_addr_gen(uint32_t base_addr) {
+FORCE_INLINE auto get_interleaved_addr_gen(bank_address_t base_addr) {
     constexpr bool is_pow_2 = is_power_of_2(page_size);
     if constexpr (is_pow_2) {
         constexpr uint32_t log2_page_size = __builtin_ctz(page_size);
@@ -550,7 +551,7 @@ FORCE_INLINE auto get_interleaved_addr_gen(uint32_t base_addr) {
 }
 
 template <bool DRAM, bool is_size_pow2>
-FORCE_INLINE auto get_interleaved_addr_gen(uint32_t base_addr, uint32_t page_size, uint32_t log2_page_size) {
+FORCE_INLINE auto get_interleaved_addr_gen(bank_address_t base_addr, uint32_t page_size, uint32_t log2_page_size) {
     if constexpr (is_size_pow2) {
         return InterleavedPow2AddrGen<DRAM>{.bank_base_address = base_addr, .log_base_2_of_page_size = log2_page_size};
     } else {
@@ -559,6 +560,6 @@ FORCE_INLINE auto get_interleaved_addr_gen(uint32_t base_addr, uint32_t page_siz
 }
 
 template <bool DRAM, bool is_size_pow2>
-FORCE_INLINE auto get_interleaved_addr_gen(uint32_t base_addr, uint32_t size) {
+FORCE_INLINE auto get_interleaved_addr_gen(bank_address_t base_addr, uint32_t size) {
     return get_interleaved_addr_gen<DRAM, is_size_pow2>(base_addr, size, size);
 }

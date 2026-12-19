@@ -74,9 +74,9 @@ void kernel_main() {
             const uint32_t curr_block_num_pages = get_common_vararg(num_tensors + t);
 
             // Address setup. The read state holds the bank's NoC coordinates, the page size and the VC; each
-            // read supplies the low 32 bits of its address.
+            // read supplies its address, of which only the part inside the bank is used.
             const uint32_t tensor_base_address = addrs[layer * num_tensors + t];
-            const uint32_t src_base_addr = static_cast<uint32_t>(
+            const bank_address_t src_base_addr = static_cast<bank_address_t>(
                 dram_bank.get_noc_addr_from_bank_id(bank_id, tensor_base_address, noc.get_noc_id()));
             noc.set_async_read_state<NocOptions::CUSTOM_VC, NOC_MAX_BURST_SIZE>(
                 dram_bank, curr_page_size, {.bank_id = bank_id, .addr = tensor_base_address}, {.vc = vc});

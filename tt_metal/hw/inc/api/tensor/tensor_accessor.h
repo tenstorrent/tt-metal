@@ -16,6 +16,7 @@
 #include "api/tensor/pages_address_iterator.h"
 #include "api/compile_time_args.h"
 #include "api/kernel_thread_globals.h"
+#include "internal/dataflow/bank_address.h"
 
 #if defined(KERNEL_BUILD) || defined(FW_BUILD)
 #include "internal/dataflow/dataflow_api_addrgen.h"
@@ -44,15 +45,16 @@ using NullDSpec = DistributionSpec<
     /* IsDram */ false,
     /* IsShardContiguous */ false>;
 
-// This helper gets proper additional offset from interleaved_addr_gen::get_bank_offset +
-//      Adds proper xy coordinates for NOC address
+// The NoC address of local_address in DRAM bank bank_id. The bank's offset from interleaved_addr_gen::get_bank_offset
+// is added before the address is encoded: added to an encoded address, a negative offset or a sum past the bank would
+// reach the bits above the bank-relative address.
 #if defined(KERNEL_BUILD) || defined(FW_BUILD)
-uint64_t get_dram_bank_base_offset(uint32_t bank_id, uint8_t noc) {
+inline uint64_t get_dram_bank_noc_addr(uint32_t bank_id, bank_address_t local_address, uint8_t noc) {
     // TODO: Should interleaved_addr_gen:: functions moved into common helper?
     uint32_t bank_offset_index = interleaved_addr_gen::get_bank_offset_index<true>(bank_id);
     uint32_t bank_index = interleaved_addr_gen::get_bank_index<true>(bank_id, bank_offset_index);
-    uint32_t bank_offset = interleaved_addr_gen::get_bank_offset<true>(bank_index);
-    return noc_address_backend::bank_address<true>(bank_index, bank_offset, noc);
+    bank_address_t bank_offset = interleaved_addr_gen::get_bank_offset<true>(bank_index);
+    return noc_address_backend::bank_address<true>(bank_index, bank_offset + local_address, noc);
 }
 #endif
 }  // namespace tensor_accessor
@@ -400,7 +402,7 @@ private:
 #endif
     }
 
-    const uint32_t bank_base_address = 0;
+    const bank_address_t bank_base_address = 0;
     const uint32_t page_size = 0;
     // Computed once, so that page addressing costs the same as with an aligned page size.
     const uint32_t bank_page_stride = 0;
@@ -426,10 +428,14 @@ private:
         const PageMapping page_mapping, const uint32_t offset = 0, uint8_t noc = noc_index) const {
         const auto& packed_xy_coords = dspec().packed_xy_coords();
         auto bank_x = get_bank_x(packed_xy_coords[page_mapping.bank_id]);
-        auto bank_y = get_bank_y(packed_xy_coords[page_mapping.bank_id]);
-        auto bank_start = DSpec::is_dram ? tensor_accessor::get_dram_bank_base_offset(bank_x, noc)
-                                         : noc_address_backend::worker_address(bank_x, bank_y, 0, noc);
-        return bank_start + bank_base_address + (page_mapping.bank_page_offset * bank_page_stride) + offset;
+        if constexpr (DSpec::is_dram) {
+            return tensor_accessor::get_dram_bank_noc_addr(
+                bank_x, bank_base_address + (page_mapping.bank_page_offset * bank_page_stride) + offset, noc);
+        } else {
+            auto bank_y = get_bank_y(packed_xy_coords[page_mapping.bank_id]);
+            return noc_address_backend::worker_address(bank_x, bank_y, 0, noc) + bank_base_address +
+                   (page_mapping.bank_page_offset * bank_page_stride) + offset;
+        }
     }
 
     struct BankShard {
@@ -544,16 +550,15 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     // Read the page size from `args`, not from a default-constructed TensorAccessorArgs: `args` may have been given its
     // common runtime arg offset at runtime, which a default-constructed one doesn't know.
     template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
-    TensorAccessor(const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args, const uint32_t bank_base_address_in) :
+    TensorAccessor(const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args, const bank_address_t bank_base_address_in) :
         TensorAccessor(args, bank_base_address_in, args.get_aligned_page_size()) {}
 
     template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
     TensorAccessor(
         const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& /*args*/,
-        const uint32_t bank_base_address_in,
+        const bank_address_t bank_base_address_in,
         const uint32_t page_size_in) :
-        InterleavedAddrGen<IsDram>(
-            {.bank_base_address = static_cast<uint32_t>(bank_base_address_in), .page_size = page_size_in}),
+        InterleavedAddrGen<IsDram>({.bank_base_address = bank_base_address_in, .page_size = page_size_in}),
         aligned_page_size(page_size_in) {}
 
     // Construct TensorAccessor directly from a Metal 2.0 binding token.
@@ -574,7 +579,7 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     constexpr explicit TensorAccessor(
         DSpec_&& dspec, const size_t bank_base_address_in, const uint32_t page_size_in = 0) :
         InterleavedAddrGen<IsDram>(
-            {.bank_base_address = static_cast<uint32_t>(bank_base_address_in), .page_size = page_size_in}),
+            {.bank_base_address = static_cast<bank_address_t>(bank_base_address_in), .page_size = page_size_in}),
         aligned_page_size(page_size_in) {}
 
     FORCE_INLINE
