@@ -69,12 +69,8 @@ from .format_config import (
     DataFormat,
     InputOutputFormat,
 )
-from .golden_generators import (
-    GeneratorProxy,
-    ProxyMode,
-    dummy_golden_generator,
-    get_golden_proxied,
-)
+from .golden_cache import GeneratorProxy, ProxyMode
+from .golden_generators import dummy_golden_generator, get_golden_proxied
 from .harness_files import (
     BUNDLED_HELPERS_INCLUDE,
     BUNDLED_TOOLS_INCLUDE,
@@ -126,23 +122,6 @@ class StimuliMode(Enum):
     INLINE = 0  # compute during test (default)
     GENERATE_ONLY = 1  # compute + save to disk, skip execution
     LOAD_CACHED = 2  # load from disk, skip computation
-
-
-def skip_if_direct_golden_unsupported(subject: str = "this golden") -> None:
-    """Skip the cached-stimuli modes, which a directly built golden cannot serve.
-
-    ``--stimuli-only`` and ``--use-stimuli`` reach ``GeneratorProxy`` through the
-    ``get_golden_generator`` hook, which a directly built golden never passes
-    through, so there is nothing to record or replay. Wrapping one would lift
-    this, at the cost of a ``helpers.golden_generators`` import in the
-    heavyweight path.
-    """
-    if TestConfig.STIMULI_MODE != StimuliMode.INLINE:
-        pytest.skip(
-            f"{subject} is constructed directly rather than through "
-            f"get_golden_generator, so it bypasses GeneratorProxy, which "
-            f"--stimuli-only and --use-stimuli both depend on"
-        )
 
 
 def should_compute_direct_golden() -> bool:

@@ -13,7 +13,7 @@ import torch
 from ttexalens.tt_exalens_lib import read_from_device, write_to_device
 
 from .format_config import DataFormat
-from .golden_generators import GeneratorProxy, ProxyMode
+from .golden_cache import GeneratorProxy, ProxyMode
 from .llk_params import format_tile_sizes
 from .logger import logger
 from .pack import (
@@ -71,7 +71,9 @@ class StimuliConfig:
     STIMULI_CACHE_ROOT: ClassVar[Path]
 
     @classmethod
-    def initialize_cache(cls, folder_path: Path):
+    def initialize_cache(cls, folder_path: Path | str):
+        # A folder given on the command line arrives as a str.
+        folder_path = Path(folder_path)
         GeneratorProxy.STIMULI_CACHE_ROOT = cls.STIMULI_CACHE_ROOT = folder_path
         if GeneratorProxy.MODE == ProxyMode.CACHE_GOLDEN:
             # Clean entire folder if there already was some stimuli cached
