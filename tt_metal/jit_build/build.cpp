@@ -852,6 +852,7 @@ JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& 
 JitBuildState::JitBuildState(const JitBuildState& other, const JitBuildEnv& env) :
     env_(env),
     is_fw_(other.is_fw_),
+    is_xip_(other.is_xip_),
     process_defines_at_compile_(other.process_defines_at_compile_),
     firmware_is_kernel_object_(other.firmware_is_kernel_object_),
     out_path_(other.out_path_),
@@ -1652,7 +1653,7 @@ void run_queued_build(const KernelBuildJob& job, QueuedBuildsResult& stage, std:
         try {
             log_warning(
                 tt::LogBuildKernels, "A kernel build queued by a dry run failed: {}: {}", job.kernel_name, error);
-        } catch (...) {
+        } catch (...) {  // NOLINT(bugprone-empty-catch) -- logging failure must not prevent count_end below.
         }
     }
     const std::lock_guard<std::mutex> lock(stage_mutex);
@@ -1730,20 +1731,16 @@ QueuedBuildsResult build_queued_kernels(bool drop_listed) {
             for (size_t i = 0; i < runners && next.load() < jobs.size(); i++) {
                 on_executor.push_back(detail::async(run_jobs));
             }
-        } catch (...) {
-            // The executor took no more: the runners it has, and this thread, build the rest.
+        } catch (...) {  // NOLINT(bugprone-empty-catch) -- run_jobs() below drains work the executor could not accept.
         }
         run_jobs();
         for (auto& runner : on_executor) {
-            try {
-                runner.get();
-            } catch (...) {
-            }
+            runner.wait();  // run_jobs is noexcept; only completion needs waiting for.
         }
     } catch (...) {
         try {
             log_warning(tt::LogBuildKernels, "The stage of kernel builds queued by dry runs ended early");
-        } catch (...) {
+        } catch (...) {  // NOLINT(bugprone-empty-catch) -- a failed diagnostic must not escape the best-effort stage.
         }
     }
     return stage;
