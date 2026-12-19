@@ -1,4 +1,4 @@
-Current item: test the longest corrected KV schedule that fits 9232 pages | started 2026-12-19 04:39:48 UTC | next: score the three late expert cutoffs and the two QKV formats | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
+Current item: audit the 22 named API cases across every completed server test | started 2026-12-19 04:42:26 UTC | next: measure accuracy at late expert cutoffs and 42 corrected visits | latest B1 32768 DRAM utilization: 36.75% mixed at 1ba3bf043c8, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -40,6 +40,38 @@ The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout
 | 4b7a2a12817 | 22/22 | [Hybrid cache](#http-checkpoint-4b7a2a1281), 440.48 s. |
 | 32a3c87bc37 | No cases, then 22/22 | Harness discovery failure. [Isolated HTTP recorder](#http-diagnostic-at-32a3c87bc37) passed all parameters in 590.09 s. The separate trajectory check failed. |
 | 8a98e57bd17 | 22/22 | [HTTP recorder](#http-teacher-run-at-8a98e57bd17), 580.34 s. All 139 teacher-forced replies replayed. |
+
+<details><summary>Results by API parameter and revision</summary>
+
+P = passed, F = failed. Each column covers one completed 22-case suite. Earlier attempts that failed before case discovery are listed above. The stand-in uses random weights.
+
+| Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `n[2]` | P | P | P | P | P | P | P |
+| `n[3]` | P | P | P | P | P | P | P |
+| `max_tokens[5]` | P | P | P | P | P | P | P |
+| `max_tokens[10]` | P | P | P | P | P | P | P |
+| `stop[stop_seq0]` | P | F | P | P | P | P | P |
+| `stop[stop_seq1]` | P | P | P | P | P | P | P |
+| `seed_reproducibility` | P | P | P | P | P | P | P |
+| `coherence_verbatim_echo` | F | F | P | P | P | P | P |
+| `non_uniform_seeding` | P | F | P | P | P | P | P |
+| `logprobs` | P | P | P | P | P | P | P |
+| `determinism_parameters[temperature-0.0]` | P | P | P | P | P | P | P |
+| `determinism_parameters[top_k-1]` | P | P | F | P | P | P | P |
+| `determinism_parameters[top_p-0.01]` | P | P | F | P | P | P | P |
+| `penalties[presence_penalty-1.2-repeat_trap-messages0]` | P | P | F | P | P | P | P |
+| `penalties[presence_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P |
+| `penalties[presence_penalty-1.2-semantic_repetition-messages2]` | P | P | F | P | P | P | P |
+| `penalties[frequency_penalty-1.2-repeat_trap-messages0]` | P | F | F | P | P | P | P |
+| `penalties[frequency_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P |
+| `penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | P | F | F | P | P | P | P |
+| `penalties[repetition_penalty-1.5-repeat_trap-messages0]` | F | F | F | P | P | P | P |
+| `penalties[repetition_penalty-1.5-natural_repetition-messages1]` | F | F | F | P | P | P | P |
+| `penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | F | F | F | P | P | P | P |
+| Passed | 18 | 14 | 11 | 22 | 22 | 22 | 22 |
+
+</details>
 
 [Device job ledger](DEVICE_RUNS.md) · 458 completed jobs through 2026-12-19 04:32:17 UTC. Total 11.9978 device hours.
 
@@ -3040,3 +3072,7 @@ Device time .1115 h, route and score analysis .028 h. Signed scaled QKV, measure
 The six-visit ordered schedules with 18 and 12 expanded visits had 132331 and 133546 changed sets versus CPU. Both first diverged from the 24-visit ordered split baseline at visit 7, position 23963. Fewer differences cumulatively than the twelve-visit variant did not translate to better top-1. All three are below the 98% target. Agreement in the first 128-token bucket accounts for most of the deficit.
 
 **Long test with 42 paired visits.** Keeping corrections on six more visits costs about 1.8 s at 32K, potentially recovering the early suffix misses associated with late residual error. Test a 6/36/6 layout on the 32K input, signed BF16 QKV, six ordered visits, the exact 108-worker projection grid and resident ordinary attention. Estimate .02 h setup, .07 device h. Cross-check with the short matrix before accepting any long improvement.
+
+**API results cross-check.** Reconstruct the nine groups and all 22 distinct parameter cases from the completed TTI reports and their recorded revisions. Estimate .035 h engineering. Validate both the case names and the pass/failure counts. Preserve the earlier failure classifications and evidence, including failed startups and discovery errors that have no test report.
+
+The seven report files for completed TTI suites contain the expected nine parameter groups with 22 distinct case names per suite, complete start/end timestamps and 154 results. Pass counts 18, 14, 11, 22, 22, 22 and 22 agree with the earlier classification index. The [API section](#api-parameter-tests) now includes a case matrix. Analysis took .012 h.
