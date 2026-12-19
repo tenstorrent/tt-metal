@@ -139,11 +139,12 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
         return ckernel::math::SFPU_SRCS_BASE_ADDR + static_cast<std::uint32_t>(slot) * ckernel::math::SFP_ROWS;
     }
 
-    // SFPLOAD done on the last load hands the SrcS read bank back (the SrcS write of the in0 unpack of slice g+2,
-    // issued before the loads, waits for it). The write bank goes to the packer with the srcs_wr_done SFPNOP after the
-    // stores, not with a done bit on the last SFPSTORE: that bit toggles the bank when the SFPSTORE issues, before the
-    // earlier stores of the slice have left the SFPU pipe, and the packer would read stale rows. An earlier load done
-    // would free in1 slots still to be read.
+    // SFPLOAD done on the last load hands the SrcS read bank back to the unpack that run() has issued ahead: on a
+    // 16-bit layout the SrcS write of the in0 unpack of slice g+2, issued before the loads, waits for it; on a 32-bit
+    // layout the whole pair of slice g+3 is issued after the loads. The write bank goes to the packer with the
+    // srcs_wr_done SFPNOP after the stores, not with a done bit on the last SFPSTORE: that bit toggles the bank when
+    // the SFPSTORE issues, before the earlier stores of the slice have left the SFPU pipe, and the packer would read
+    // stale rows. An earlier load done would free in1 slots still to be read.
     static constexpr bool split_release = true;
 
     // Phase 1: in0[k] -> LREG k, in1[k] -> LREG 4+k; done=1 on the last SFPLOAD.
