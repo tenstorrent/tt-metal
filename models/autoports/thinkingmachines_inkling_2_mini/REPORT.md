@@ -1,4 +1,4 @@
-Current item: compare both per-visit audits with and without the wide tuning | started 2026-12-19 06:08:47 UTC | next: inspect full first-pass arithmetic and the combined 32K trace | latest B1 32768 DRAM utilization: 33.57% mixed at c5c3def23c5, 50.92% fast real text at a92f48f87c6
+Current item: test the error jump at visit 36 by restoring late expert and projection precision | started 2026-12-19 06:10:06 UTC | next: compare first-pass ordering and the integrated real-history replay | latest B1 32768 DRAM utilization: 33.57% mixed at c5c3def23c5, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -1690,3 +1690,5 @@ The release CLI and 240 schedule tests passed on the staged final files, includi
 The 209694 and 209744 changed sets vs FP32 begin at visit 2 position 14051 as with six ordered visits. Ordinary routing matched the same 424 of 436 positions with mean KL .002988 vs .009329 for signed. Select ordinary routing. .007 h analysis. The remaining 18-ordered choice also uses ordinary routing.
 
 **Integrated layer audit.** Re-run the 49fd36dad82 golden comparison with the exact 8c6959f23ad options. The changes to wide expert dispatch and shared KV reads must not change a single layer's error measurements or any prompt-to-narrow replay. B4 additionally has the direct B16 fork comparisons from real history. Estimate .06 h device and .02 h analysis. The static configuration removes four unused input options only after checking the resulting schedules at every decode width.
+
+**Final precision intervention.** The first reasoning pass on 49fd36dad82 localized a large median hidden error rise at visit 36 (21.692 to 554.747 ppm). Fix the 12/24/12 KV and ordinary signed-scaled projection layout and restore the missing corrections to all remaining experts, control and WO. The earlier late-projection-only case at 6b37d53f71f lost a top-1 match. Here the additional expert work costs up to 12 × 16 × (13.25 − 6.1) ms, ~1.37 s per 32K plus the measured .13 s for the other projections. A short unscaled mixed12 experiment had .0000718 KL with these additional corrections. Check long-position KL and agreement under the actual arithmetic. Estimate .015 h setup, .06 device h.
