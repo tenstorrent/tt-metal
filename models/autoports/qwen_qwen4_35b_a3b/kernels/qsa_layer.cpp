@@ -727,6 +727,10 @@ struct KvProf {
 #ifndef QSA_FRSEL
 #define QSA_FRSEL 1
 #endif
+// QSA_FRSEL_G: the same select on the gather-select leader (default off, r88 slower)
+#ifndef QSA_FRSEL_G
+#define QSA_FRSEL_G 0
+#endif
 #ifndef QSA_WOLATE
 #define QSA_WOLATE 1
 #endif
@@ -1702,7 +1706,9 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                         }
                     }
                     stamp<cb_ts>(50);  // gathered (profiling split: gather / quickselect)
-                    if (QSA_FRSEL && QSA_LDM && tot >= TOPK) {
+                    if (QSA_FRSEL_G && QSA_LDM && tot >= TOPK) {
+                        // r88: bit-identical but slower (B1 4K 216.7 -> 221.0 us, B1 3K 197.7 -> 205.2: the L1 samples
+                        // cost more than the LDM quickselect of <= 1024 keys). Off.
                         // samples / fallback bins in the hist area's first 2 KB (L1, free here: msg is at hist + 2048
                         // and already sent); lbuf holds the up to 1024 keys (no room for the bins, QSA_LDMSEL off)
                         bool miss = false;
