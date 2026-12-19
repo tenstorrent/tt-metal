@@ -195,6 +195,24 @@ separate cold prompt measurement includes all 1,048,576 input tokens.
 Use `carry` with the saved long FP32 state for an additional final-window
 accuracy check.
 
+To reproduce the extra session controls, prepare the short, 32K and
+agent teachers from the reference notes. Run the following from the repo
+root in the CPU environment. For an existing set, add `--verify` to
+check token identity, position coverage and finite FP32 logits.
+
+```bash
+python -m models.autoports.nemochonk.reference.controls
+run_nemochonk tool-replay
+run_nemochonk tool-replay --profile extended
+run_nemochonk horizon
+```
+
+The two tool replies share a complete 197-token prompt. The staggered
+stress case ends its prompt inside a tool result and forces continuation
+past EOS. The horizon check also needs the 245248-token prefix from the
+reference notes. It replays cached and cold starts and checks decode
+buckets on the extended profile.
+
 Each supervised job keeps its log and outputs in `.work/<epoch>-<commit>`.
 After `swe-short`, set `SWE_JOB` to the absolute path of its job directory
 to compare teacher-forced logits, staggered sessions and 16 concurrent

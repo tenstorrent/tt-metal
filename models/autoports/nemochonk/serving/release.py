@@ -31,6 +31,8 @@ ACTIONS = {
     "prompt": ("standard", "million"),
     "accuracy": tuple(PROFILES),
     "carry": ("million",),
+    "tool-replay": SESSIONS,
+    "horizon": ("extended",),
     "api": ("standard",),
     "probe": ("standard",),
     "stagger": SESSIONS,
@@ -155,6 +157,13 @@ def command(a):
         else:
             measurement = [str(gold / "long_32768"), "--lengths", "128", "4096", "32768", "--trials", "3"]
         measurement += ["--parts", "--suffix", "128", "512", "2048", "4096"]
+    elif action == "tool-replay":
+        kind = "session"
+        names = ("tool-reply", "tool-control", "stagger-0", "short", "long_32768", "agent_33811")
+        measurement = [str(gold / name) for name in names] + ["--limit", "720"]
+    elif action == "horizon":
+        kind = "session"
+        measurement = [str(gold / "long_245248"), "--check-buckets"]
     elif action == "carry":
         kind = "accuracy"
         measurement = [str(gold / "long_1048064"), "--carry-dir", str(gold / "long_carry")]

@@ -102,6 +102,22 @@ class Release(unittest.TestCase):
             self.assertEqual(profile.arena.slots, profile.kv + profile.users * 32)
             self.assertFalse(profile.arena.compact)
 
+    def test_supplemental_replays(self):
+        for profile in release.SESSIONS:
+            mod, cmd = release.command(release.options(["tool-replay", "--profile", profile]))
+            self.assertEqual((mod, cmd[0]), ("offline", "session"))
+            self.assertEqual(cmd[-2:], ["--limit", "720"])
+            self.assertEqual(
+                [Path(p).name for p in cmd[cmd.index("--") + 1 : -2]],
+                ["tool-reply", "tool-control", "stagger-0", "short", "long_32768", "agent_33811"],
+            )
+        opt = release.options(["horizon"])
+        self.assertEqual(opt.profile, "extended")
+        mod, cmd = release.command(opt)
+        self.assertEqual(
+            (mod, cmd[0], Path(cmd[-2]).name, cmd[-1]), ("offline", "session", "long_245248", "--check-buckets")
+        )
+
     def test_extended_session(self):
         self.assertEqual(EXTENDED.context, 245760)
         self.assertEqual(EXTENDED.kv, 983040)
