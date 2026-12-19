@@ -319,6 +319,9 @@ void kernel_main() {
     }
 #endif
     // ---- 2. slice of the compressed latent row (the group-completing position only)
+#ifdef KVS_S2
+    [[maybe_unused]] int32_t lat_dst = -1;  // pool page of the latent slice written below (read back before the count)
+#endif
     if constexpr (HAS_LAT) {
         if (active && ((pos_u + 1) % RATIO == 0)) {
             const uint32_t rr = lat_r & 15;
@@ -333,6 +336,9 @@ void kernel_main() {
             const int32_t page = ptb[tok / PAGE_TOK];
             if (page >= 0) {
                 const uint32_t dst = (uint32_t)page * PAGE_ROWS + SRC_OFF + (tok % PAGE_TOK) / RATIO;
+#ifdef KVS_S2
+                lat_dst = (int32_t)dst;
+#endif
                 if constexpr (POOL_FP8) {
                     part_to_fp8(row2b, part * SLICE_W, (part + 1) * SLICE_W);
                 }
@@ -385,6 +391,13 @@ void kernel_main() {
         cb, out_acc, OUT_PER * 4, {.offset_bytes = B_OUT + lo * 4}, {.page_id = row, .offset_bytes = lo * 4});
 #ifdef KVS_S2
     noc.async_write_barrier();
+    // The SDPA cores read this slice over the other NoC right after the count below, and a write barrier alone (acks
+    // received) does not make the DRAM write visible to them: they can still read the previous call's entries, and
+    // cores of one query row that disagree on the key count deadlock in the merge. A read-back on this NoC returns
+    // only once the written bytes are in the bank. Same bytes into the same L1 (outb is not read again).
+    noc.async_read(
+        out_acc, cb, OUT_PER * 4, {.page_id = row, .offset_bytes = lo * 4}, {.offset_bytes = B_OUT + lo * 4});
+    noc.async_read_barrier();
     for (uint32_t g = 0; g < KVS_S2_G; ++g) {
         const uint32_t j = row * KVS_S2_G + g;
         const coord_t c = get_virtual_coord_from_worker_logical_coord(j % KVS_S2_W, j / KVS_S2_W);
@@ -433,6 +446,28 @@ void kernel_main() {
 #endif
     noc.async_write_barrier();
 #ifdef KVS_S2
+    // the pool slices of this core, read back before they are counted at the hub (see the index slice above)
+    if constexpr (WRITE_KV) {
+        if (active) {
+            noc.async_read(
+                pool_acc,
+                cb,
+                SLICE_B,
+                {.page_id = ring_user + (p % RING), .offset_bytes = part * SLICE_B},
+                {.offset_bytes = B_ROW + part * SLICE_B});
+        }
+    }
+    if constexpr (HAS_LAT) {
+        if (lat_dst >= 0) {
+            noc.async_read(
+                pool_acc,
+                cb,
+                SLICE_B,
+                {.page_id = (uint32_t)lat_dst, .offset_bytes = part * SLICE_B},
+                {.offset_bytes = B_ROW2 + part * SLICE_B});
+        }
+    }
+    noc.async_read_barrier();
     if (id == KVS_S2_HUB) {
         noc_semaphore_wait(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(KVS_S2_SEM_HUB)), KVS_S2_NKV - 1);

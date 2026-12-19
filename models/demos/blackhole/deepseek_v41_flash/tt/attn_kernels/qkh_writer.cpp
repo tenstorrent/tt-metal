@@ -36,7 +36,12 @@ void kernel_main() {
 #ifdef QKH_S2SIG
     // DSV41_KF_ATTN_QKS (tt/kf_attn_qks.py, QKH_S2SIG): column n of the rows t0 .. t0+nt-1 is in q_rot: count it on
     // the QKH_S2_G sparse SDPA cores of each of those rows (row-major layout of width QKH_S2_W from core (0, 0)), which
-    // read Q once all 16 columns of their row are counted
+    // read Q once all 16 columns of their row are counted. The tiles are read back on this NoC first: the write
+    // barrier alone does not make DRAM writes visible to the SDPA readers' reads (see paged_kv_step_split.cpp, KVS_S2).
+    for (uint32_t i = 0; i < nt; ++i) {
+        noc_async_read(o_acc.get_noc_addr((t0 + i) * 16 + n), out.get_read_ptr() + i * 2048, 2048);
+    }
+    noc_async_read_barrier();
     for (uint32_t i = 0; i < nt; ++i) {
         for (uint32_t g = 0; g < QKH_S2_G; ++g) {
             const uint32_t j = (t0 + i) * QKH_S2_G + g;
