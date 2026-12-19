@@ -59,11 +59,9 @@ class TtDecoder(LightweightModule):
         (
             self.groupnorm_config,
             self.groupnorm_memory_config,
-            self.input_mask,
-            self.input_negative_mask,
             self.gamma_t,
             self.beta_t,
-        ) = model_config.get_groupnorm_params(None, norm_out_weights, norm_out_bias, self.norm_groups, device)
+        ) = model_config.get_groupnorm_params(None, norm_out_weights, norm_out_bias, device)
         assert (
             self.groupnorm_memory_config == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
             or self.groupnorm_memory_config == ttnn.DRAM_MEMORY_CONFIG
@@ -146,19 +144,15 @@ class TtDecoder(LightweightModule):
             )
 
         hidden_states = ttnn.to_memory_config(hidden_states, mem_cfg)
-        # Request two-pass statistics for the interleaved DRAM path.
-        use_welford_decoder = True
         hidden_states = ttnn.group_norm(
             hidden_states,
             num_groups=self.norm_groups,
-            input_mask=self.input_mask,
-            negative_mask=self.input_negative_mask,
             weight=self.gamma_t,
             bias=self.beta_t,
             epsilon=self.norm_eps,
             memory_config=hidden_states.memory_config(),
-            use_welford=use_welford_decoder,
-            **self.groupnorm_config,
+            inplace=self.groupnorm_config["inplace"],
+            compute_kernel_config=self.groupnorm_config.get("compute_kernel_config"),
         )
 
         hidden_states = ttnn.silu(hidden_states)

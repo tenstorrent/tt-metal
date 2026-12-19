@@ -15,6 +15,7 @@ ttnn.group_norm's compatibility with the previous (native) group_norm API.
 import pytest
 import torch
 import ttnn
+from loguru import logger
 
 from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils import (
     EPS,
@@ -478,6 +479,88 @@ def test_inplace_left_out_sharded_rm_in_place_no_warning(device, capfd):
     assert INPLACE_UNSET_WARNING not in captured.out + captured.err
     assert out.buffer_address() == address
     assert out.memory_config() == mem
+
+
+# --- restored helpers ---------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def helper_warnings(monkeypatch):
+    """Fresh once-per-process state for the Python helpers, and the warnings they log."""
+    import ttnn.operations.normalization as normalization
+
+    monkeypatch.setattr(normalization, "_group_norm_deprecations_warned", set())
+    messages = []
+    sink = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    yield messages
+    logger.remove(sink)
+
+
+def test_cores_across_channel(helper_warnings):
+    grid = ttnn.CoreGrid(y=4, x=8)
+    layouts = ttnn.types.TensorMemoryLayout
+    assert ttnn.get_group_norm_cores_across_channel(layouts.BLOCK_SHARDED, grid) == 4
+    assert ttnn.get_group_norm_cores_across_channel(layouts.BLOCK_SHARDED, grid, ttnn.ShardOrientation.ROW_MAJOR) == 8
+    assert ttnn.get_group_norm_cores_across_channel(layouts.HEIGHT_SHARDED, grid) == 1
+    assert ttnn.get_group_norm_cores_across_channel(layouts.INTERLEAVED, grid) == 32
+    assert len([m for m in helper_warnings if "get_group_norm_cores_across_channel" in m]) == 1
+
+
+def test_virtual_columns_and_dram_grid(helper_warnings):
+    from ttnn.operations.normalization import dram_group_norm_virtual_columns, _find_expected_dram_grid
+
+    # Largest nvc <= min(grid_x, G) with (C / nvc) % 32 == 0 and G % nvc == 0.
+    assert dram_group_norm_virtual_columns(ttnn.CoreGrid(y=8, x=8), 1280, 32) == 8
+    assert dram_group_norm_virtual_columns(ttnn.CoreGrid(y=8, x=8), 320, 32) == 2
+    assert len([m for m in helper_warnings if "dram_group_norm_virtual_columns" in m]) == 1
+
+    def grid(*args):
+        g = _find_expected_dram_grid(*args)
+        return (g.x, g.y)
+
+    # One batch: Ht = 3 tiles, so y = 3. Two batches of 48 rows pad to 2 tiles each, so Ht = 4 and y = 4.
+    assert grid(8, 8, 1280, 32, 96, 1) == (8, 3)
+    assert grid(8, 8, 1280, 32, 96, 2) == (8, 4)
+    assert grid(8, 8, 1280, 32, 1024, 1) == (8, 8)
+
+
+def test_dram_grid_size_matches_finder(device, helper_warnings):
+    from ttnn.operations.normalization import _find_expected_dram_grid
+
+    compute_grid = device.compute_with_storage_grid_size()
+    got = ttnn.determine_expected_group_norm_dram_grid_size(
+        device=device, num_channels=1280, num_groups=32, input_nhw=1024
+    )
+    want = _find_expected_dram_grid(compute_grid.x, compute_grid.y, 1280, 32, 1024, 1)
+    assert (got.x, got.y) == (want.x, want.y)
+    assert len([m for m in helper_warnings if "determine_expected_group_norm_dram_grid_size" in m]) == 1
+
+
+def test_dram_grid_helper_pads_each_batch():
+    """[8, 256, 28, 28], G = 32: each batch's 784 rows pad to 25 tiles, 200 in all; 8x7 does not divide them."""
+    from ttnn.operations.normalization import _find_expected_dram_grid
+
+    g = _find_expected_dram_grid(8, 8, 256, 32, 8 * 28 * 28, 8)
+    assert (g.x, g.y) == (8, 8)
+
+
+def test_dram_grid_from_helper_accepted(device, helper_warnings):
+    torch.manual_seed(0)
+    N, C, HW, G = 8, 256, 28 * 28, 32
+    x = torch.rand((N, 1, HW, C), dtype=torch.bfloat16)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE)
+    grid = ttnn.determine_expected_group_norm_dram_grid_size(
+        device=device, num_channels=C, num_groups=G, input_nhw=N * HW, num_batches=N
+    )
+    out = ttnn.group_norm(tt_x, num_groups=G, epsilon=EPS, core_grid=grid, inplace=False)
+    check_output(
+        out,
+        torch_group_norm(x, G, eps=EPS),
+        shape=[N, 1, HW, C],
+        dtype=BF16,
+        expected_layout=TILE,
+        tolerance=TOLERANCES[BF16],
+    )
 
 
 @pytest.mark.parametrize("grid_x, grid_y", [(1, 1), (8, 8)], ids=["1_core", "8x8_cores"])

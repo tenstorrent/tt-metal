@@ -21,6 +21,12 @@ from ttnn._ttnn.operations.normalization import (
 )
 
 
+@pytest.fixture(autouse=True)
+def native_group_norm(monkeypatch):
+    """Runs ttnn.group_norm on the native op these tests cover; the new op is the default."""
+    monkeypatch.setenv("TTNN_GROUP_NORM_IMPL", "native")
+
+
 # ---------------------------------------------------------------------------
 # groupnorm_input_mask.cpp  create_group_norm_input_mask_impl():
 #   TT_FATAL — num_cores_across_channel must be > 0

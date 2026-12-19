@@ -14,11 +14,9 @@ USE_PERF_TEST_MODE = True
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
 def test_dram_group_norm_two_pass_vae(device):
-    from tt_py_test_utils_common.group_norm_dram import run_group_norm_DRAM_with_input_mask
+    from models.demos.stable_diffusion_xl_base.tests.sdxl_group_norm import run_sdxl_vae_dram_group_norm
 
-    run_group_norm_DRAM_with_input_mask(
-        device, 1, 256, 256, 256, 32, 4, 8, 8, "two_pass", perf_test_mode=USE_PERF_TEST_MODE
-    )
+    run_sdxl_vae_dram_group_norm(device, (1, 256, 256, 256), perf_test_mode=USE_PERF_TEST_MODE)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
@@ -137,22 +135,24 @@ def test_dram_group_norm_vae_two_pass_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    # median of 5 wh_n300_civ2 runs 2026-12-03 on 5 runners (523583-527434 ns)
-    expected_duration_ns = 524766
+    # Centre of 5 wh_n300 CI samples with the planned group_norm (467577..534832 ns). The VAE two-pass case
+    # varies by up to ~14% from one CI VM to the next, so it gets a much wider margin than the other ops.
+    expected_duration_ns = 500000
+    margin = 0.10
 
     # Log the performance result
     print(
         f"DRAM GroupNorm VAE two-pass Device Kernel Duration: {device_kernel_duration:.2f} ns (expected: {expected_duration_ns} ns)"
     )
 
-    # Performance validation with 1.5% margin
-    lower_bound = expected_duration_ns * (1 - MARGIN)
-    upper_bound = expected_duration_ns * (1 + MARGIN)
+    # Performance validation with 10% margin
+    lower_bound = expected_duration_ns * (1 - margin)
+    upper_bound = expected_duration_ns * (1 + margin)
 
     # Performance validation - assert if outside expected range
     assert (
         lower_bound <= device_kernel_duration <= upper_bound
-    ), f"Performance outside expected range. Got {device_kernel_duration:.2f} ns, expected {expected_duration_ns} ± {MARGIN * 100}% ({lower_bound:.2f}-{upper_bound:.2f} ns)"
+    ), f"Performance outside expected range. Got {device_kernel_duration:.2f} ns, expected {expected_duration_ns} ± {margin * 100}% ({lower_bound:.2f}-{upper_bound:.2f} ns)"
 
 
 @skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
@@ -175,8 +175,8 @@ def test_block_sharded_group_norm_sdxl_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    # mean of 3 wh_n300_civ2 runs 2026-11-24 on 3 runners (68605-69215 ns)
-    expected_duration_ns = 68943
+    # Median of 3 wh_n300 CI runs 2026-12-09 with the planned group_norm (34646..34663 ns).
+    expected_duration_ns = 34659
 
     # Log the performance result
     print(
@@ -213,7 +213,7 @@ def test_block_sharded_group_norm_negative_mask_sdxl_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    expected_duration_ns = 460175  # Measured: ~460μs for GroupNorm SDXL negative mask
+    expected_duration_ns = 83955  # Wormhole n150
 
     # Log the performance result
     print(

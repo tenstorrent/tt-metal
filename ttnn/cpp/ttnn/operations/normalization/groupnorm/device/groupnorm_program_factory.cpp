@@ -78,6 +78,12 @@ void add_tensor_args(ProgramRunArgs& run_args, const GroupNormInputs& t, const T
     if (t.beta.has_value()) {
         run_args.tensor_args.emplace(TensorParamName("beta"), t.beta->mesh_tensor());
     }
+    if (t.mean.has_value()) {
+        run_args.tensor_args.emplace(TensorParamName("mean"), t.mean->mesh_tensor());
+    }
+    if (t.rstd.has_value()) {
+        run_args.tensor_args.emplace(TensorParamName("rstd"), t.rstd->mesh_tensor());
+    }
 }
 
 }  // namespace
@@ -107,6 +113,7 @@ planner::PlanInputs plan_inputs(const GroupNormParams& attrs, const GroupNormInp
         .l1_budget = attrs.l1_budget,
         .l1_num_banks = attrs.out_l1 ? static_cast<uint32_t>(device->allocator()->get_num_banks(BufferType::L1)) : 0u,
         .l1_alignment = attrs.out_l1 ? device->allocator()->get_alignment(BufferType::L1) : 0u,
+        .stats = t.mean.has_value() || t.rstd.has_value(),
     };
     const auto& mc = input.memory_config();
     if (input.is_sharded() && mc.shard_spec().has_value()) {
@@ -263,6 +270,10 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
     add_dfb("gathered_partials", 2 * R * NU * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
     add_dfb("stats_out", 2 * NU * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
     add_dfb("group_stats", (2 * NU + 1) * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
+    if (plan.stats) {
+        // [mean, rstd] per image in the stats dtype, the input's (planner Footprint::stats_tile).
+        add_dfb("stats_export", 2 * NU * in_tile, in_tile, in_df);
+    }
     const uint32_t stage = planner::staging_bytes(plan);
     add_dfb("affine_staging", stage, stage, bf16_df);
     const bool has_stage = plan.stage_pages > 0;
@@ -307,6 +318,19 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
     if (t.beta.has_value()) {
         spec.tensor_parameters.push_back(
             TensorParameter{.unique_id = TensorParamName("beta"), .spec = t.beta->tensor_spec()});
+    }
+    TT_FATAL(
+        plan.stats == (t.mean.has_value() || t.rstd.has_value()),
+        "group_norm: the plan's stats export must match the mean / rstd tensors");
+    TT_FATAL(!plan.stats || (!sharded && NU == 1), "group_norm: mean / rstd are exported by interleaved plans only");
+    // The writer's mean / rstd outputs, for the tensors requested.
+    if (t.mean.has_value()) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = TensorParamName("mean"), .spec = t.mean->tensor_spec()});
+    }
+    if (t.rstd.has_value()) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = TensorParamName("rstd"), .spec = t.rstd->tensor_spec()});
     }
     add_tensor_args(run_args, t, output);
 
@@ -373,7 +397,7 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
         {"sfpu_shift", plan.sfpu_shift ? 1u : 0u},
         {"gathered_rows", plan.gather_rows * plan.cpi},
     };
-    const KernelSpec::CompileTimeArgs writer_ct = {
+    KernelSpec::CompileTimeArgs writer_ct = {
         {"w", W},
         {"chunk_ht", h},
         {"shard_chunks", shard_chunks},
@@ -391,6 +415,13 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
         {"vc_last", vc_last},
         {"gather_rows_per_core", plan.gather_rows},
     };
+    if (plan.stats) {
+        // The mean / rstd export (GN_STATS_OUT): the elements are in the stats dtype, the input's.
+        writer_ct["stats_g"] = plan.G;
+        writer_ct["stats_g_core"] = plan.G_core;
+        writer_ct["stats_page_bytes"] = in_tile;
+        writer_ct["stats_elem"] = in_tile / tt::constants::TILE_HW;
+    }
 
     // Compute in double, round to fp32 where the value is packed.
     const uint32_t inv_n_bits =
@@ -594,6 +625,19 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
         bind(writer, "out_seq_a", CONSUMER);
     }
     bind_tensor(writer, "output", "out");
+    if (plan.stats) {
+        // Every core carries the export code; only unit roots run it.
+        bind(writer, "stats_export", CONSUMER);
+        writer.compiler_options.defines.emplace("GN_STATS_OUT", "1");
+        if (t.mean.has_value()) {
+            bind_tensor(writer, "mean", "mean");
+            writer.compiler_options.defines.emplace("GN_STATS_MEAN", "1");
+        }
+        if (t.rstd.has_value()) {
+            bind_tensor(writer, "rstd", "rstd");
+            writer.compiler_options.defines.emplace("GN_STATS_RSTD", "1");
+        }
+    }
     writer.semaphore_bindings.push_back(
         SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName("gather"), .accessor_name = "gather"});
 
@@ -635,6 +679,10 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
     }
     if (plan.map_aliased) {
         compute_defines["GN_MAP_ALIASED"] = "1";
+    }
+    // Without mean / rstd the compute binary stays as it is.
+    if (plan.stats) {
+        compute_defines["GN_STATS_OUT"] = "1";
     }
     KernelSpec compute{
         .unique_id = KernelSpecName(kCompute),
@@ -697,6 +745,9 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
     bind(compute, "local_partials", PRODUCER);
     bind(compute, "gathered_partials", CONSUMER);
     bind(compute, "stats_out", PRODUCER);
+    if (plan.stats) {
+        bind(compute, "stats_export", PRODUCER);
+    }
     bind(compute, "group_stats", CONSUMER);
     bind(compute, "pilot_rows", CONSUMER);
     bind(compute, "group_shift", CONSUMER);
