@@ -94,6 +94,16 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(variants[key], dict(variants["norm24"], prefer_lane=n))
             self.assertEqual(available()[key], variants[key])
 
+    def test_hidden(self):
+        from .read_channels import available, hidden_schedules
+
+        baseline = available()["prefer4"]
+        for key, values in hidden_schedules().items():
+            self.assertEqual(values, available()[key])
+            self.assertTrue((available()["norm24"] if key == "hidden_pack" else baseline).items() <= values.items())
+            self.assertEqual(values.get("hidden_l1", False), key.startswith("hidden"))
+            self.assertEqual(values.get("local_pack", False), key.endswith("_pack"))
+
     def test_channels(self):
         from .read_channels import CHANNELS, available, channel_schedules, local_schedules
 

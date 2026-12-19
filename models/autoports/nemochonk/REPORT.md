@@ -1,4 +1,4 @@
-Current item: Overlap B16 expert output exchange with down projection | Started 2026-12-19T00:39:22Z | Next: Time the release sweep and select the ring | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
+Current item: Replay on-chip shared W1 and W2 panels at T4096 | Started 2026-12-19T00:42:16Z | Next: Check combined DSA window and profile standard decode | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1990,3 +1990,10 @@ B1 128/4096/32768 TTFT .05772/.45036/3.87796 s, 153.37/152.46/
 1797638279 B1 T4096 saved 16.9 ms, T32768 saved 156.7 ms, but
 B1 128/128 lost 7.9 t/s. Measure the ring before attributing this
 to added gate work.
+
+00:42 UTC. 1797640844 e6663eb88d, 67 s. Both hidden4-pack
+trials matched every recorded tensor, 8161/8038 µs vs prefer4
+8477/8353. Expect ~8.8 ms per 4096-row chunk ~70 ms per 32K.
+Static maximum 747648 B with or without panel pipelining. Check
+28 layers including the effect of moving W1 activation to PACK
+without panel pipelining, estimate .04 h code and .04 h board.

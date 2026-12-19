@@ -310,6 +310,7 @@ def main():
     p.add_argument(
         "--compare-pipeline", action="store_true", help="Compare T4096 expert packing, tilization and lane reuse"
     )
+    p.add_argument("--compare-hidden", action="store_true", help="Compare T4096 shared W1-W2 handoff and PACK")
     p.add_argument("--compare-short", action="store_true", help="Compare T128 planner, W1 lag and PACK")
     p.add_argument("--compare-channels", action="store_true", help="Include targeted response channels on T4096")
     p.add_argument("--compare-experts", action="store_true", help="Compare exact T4096 split expert programs in place")
@@ -344,6 +345,10 @@ def main():
         p.error(
             "--record-dsa requires full 4096-row chunk boundaries on a single BF16 million-context profile with --parts"
         )
+    if a.compare_hidden and (
+        a.compare_pipeline or a.compare_channels or not a.compare_experts or os.getenv("NEMO_LOCAL_PLANS") != "1"
+    ):
+        p.error("--compare-hidden needs --compare-experts and --local-plans without other comparisons")
     if a.compare_pipeline and (a.compare_channels or not a.compare_experts or os.getenv("NEMO_LOCAL_PLANS") != "1"):
         p.error("--compare-pipeline needs --compare-experts and --local-plans without --compare-channels")
     if a.compare_channels and not (a.compare_experts and os.getenv("NEMO_LOCAL_PLANS") == "1"):
@@ -426,7 +431,12 @@ def main():
                 from .compare_prompt import prepare_experts
 
                 prepare_experts(
-                    model.prompt, model, channels=a.compare_channels, pipeline=a.compare_pipeline, short=a.compare_short
+                    model.prompt,
+                    model,
+                    channels=a.compare_channels,
+                    pipeline=a.compare_pipeline,
+                    short=a.compare_short,
+                    hidden=a.compare_hidden,
                 )
             adapter.generator.runtime.sync()
 

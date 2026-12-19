@@ -57,6 +57,7 @@ class Prompt:
     shared_prefix = 0
     norm_l1 = 0
     hidden_l1 = False
+    local_pack = False
     feed = 0
     packed_shared = None
     shared_ahead = 0
@@ -134,6 +135,7 @@ class Prompt:
             "shared_prefix",
             "norm_l1",
             "hidden_l1",
+            "local_pack",
         ):
             value = (self.local_reads or {}).get(name, getattr(self, name))
             setattr(self, name, value if rows == 4096 else 0)
@@ -275,6 +277,8 @@ class Prompt:
             assert self.shared_ahead in (1, 2, 3) and self.packed_shared and self.stage_shared and not self.split_shared
         if self.compact_split:
             assert self.packed_split
+        if self.local_pack:
+            assert self.compact_split and self.norm_l1 == 24 and not Pipeline.pack_activation
         if self.hidden_l1:
             assert self.compact_split and self.norm_l1 == 24 and not self.shared_prefix
             assert not (self.normalize_half or self.half_credit or self.steady_projection)

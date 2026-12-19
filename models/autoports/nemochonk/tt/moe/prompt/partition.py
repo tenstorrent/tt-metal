@@ -469,7 +469,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 group_rows=m,
             )
         )
-        pack_activation = 2 if full and full.short_pack else Pipeline.pack_activation
+        pack_activation = 2 if full and (full.short_pack or full.local_pack) else Pipeline.pack_activation
         if k == 24 and pack_activation:
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and m == 32
             assert Pipeline.prompt_activation == 1 and not Pipeline.pairs

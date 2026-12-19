@@ -73,7 +73,7 @@ def bind_schedule(prompt, p, layer, index, settings, rows=4096):
         return op
 
 
-def prepare_experts(p, model, *, channels=False, pipeline=False, short=False):
+def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hidden=False):
     from .moe.prompt.front import Prompt
     from .moe.prompt.grouped import Pipeline
 
@@ -108,6 +108,12 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False):
         p.expert_schedules = pipeline_schedules()
         for name in ("split_tilize", "reuse96"):
             p.expert_schedules[name + "_pack"] = dict(p.expert_schedules[name], pack_activation=2)
+    if hidden:
+        from .read_channels import hidden_schedules
+
+        assert not (pipeline or short or channels)
+        assert Prompt.local_plans and Pipeline.expert_vc == "one"
+        p.expert_schedules = hidden_schedules()
     if channels:
         assert Prompt.local_plans and Pipeline.expert_vc == "one"
         p.expert_schedules = channel_schedules()

@@ -63,5 +63,16 @@ def pipeline_schedules():
     }
 
 
+def hidden_schedules():
+    base = pipeline_schedules()["prefer4"]
+    return {
+        "prefer4": base,
+        "hidden_pack": dict(pipeline_schedules()["norm24"], hidden_l1=True, local_pack=True),
+        "prefer4_pack": dict(base, local_pack=True),
+        "hidden4": dict(base, hidden_l1=True),
+        "hidden4_pack": dict(base, hidden_l1=True, local_pack=True),
+    }
+
+
 def available():
-    return {**local_schedules(), **channel_schedules(), **pipeline_schedules()}
+    return {**local_schedules(), **channel_schedules(), **pipeline_schedules(), **hidden_schedules()}
