@@ -4,7 +4,11 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -25,6 +29,26 @@
 // SHARD_W == 0 — DRAM-interleaved. Consecutive n land in different banks by construction, so no
 // contiguous run exists: run() collapses to 1 and this degenerates to the per-tile read.
 namespace unified_routed_expert_ffn {
+
+template <class Sequence, std::size_t... member>
+constexpr bool addresses_consecutive(std::index_sequence<member...>) {
+    return (
+        (std::tuple_element_t<member, Sequence>::addr_crta_offset ==
+         std::tuple_element_t<0, Sequence>::addr_crta_offset + member * sizeof(uint32_t)) &&
+        ...);
+}
+
+// The base address of every binding in a TensorBindingSequence, in sequence order, read in place: the members'
+// addresses are consecutive common runtime args. Copying them out would cost text and stack per member. Every expert
+// has expert 0's layout (the device operation checks it), so the per-expert accessor is that layout plus the expert's
+// address.
+template <class Sequence>
+FORCE_INLINE const tt_l1_ptr uint32_t* binding_addresses(const Sequence&) {
+    using Members = std::remove_cv_t<Sequence>;
+    static_assert(addresses_consecutive<Members>(std::make_index_sequence<std::tuple_size_v<Members>>{}));
+    return reinterpret_cast<const tt_l1_ptr uint32_t*>(
+        get_common_arg_addr(std::tuple_element_t<0, Members>::addr_crta_offset / sizeof(uint32_t)));
+}
 
 template <uint32_t SHARD_W = 0>
 struct WeightRuns {

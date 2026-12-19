@@ -64,8 +64,6 @@ QUASAR_OP_COPIES = (
             "dispatch_fabric2d_buffers",
             "extract",
             "hybrid_routed_expert_moe",
-            "hybrid_routed_expert_moe_channel_semaphore_count",
-            "hybrid_routed_expert_moe_forwarding_buffer",
             "inbound_socket_service_sync",
             "insert",
             "masked_bincount",

@@ -20,9 +20,11 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/core_local_mem.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
 
 // Extract column 0 of one fp32 tile into out[0..tile_h) (one value per block row); face-aware walk.
 template <uint32_t face_h, uint32_t face_w, uint32_t FACE_ROWS, uint32_t FACE_ROW_STRIDE>
@@ -42,31 +44,24 @@ static inline void extract_first_column(volatile tt_l1_ptr uint32_t* tile, uint3
 
 void kernel_main() {
 #ifdef INPUT_TILE_LAYOUT
-    uint32_t output_e4m3_addr = get_arg_val<uint32_t>(0);
-    uint32_t scale_addr = get_arg_val<uint32_t>(1);
-    uint32_t block_offset = get_arg_val<uint32_t>(2);         // first global block of this core
-    uint32_t num_blocks = get_arg_val<uint32_t>(3);           // blocks owned by this core
-    uint32_t rows_per_batch = get_arg_val<uint32_t>(4);       // R = logical rows per batch (dim -2)
-    uint32_t row_tiles_per_batch = get_arg_val<uint32_t>(5);  // ceil(R / tile_h)
+    uint32_t block_offset = get_arg(args::block_offset);                // first global block of this core
+    uint32_t num_blocks = get_arg(args::num_blocks);                    // blocks owned by this core
+    uint32_t rows_per_batch = get_arg(args::rows_per_batch);            // R = logical rows per batch (dim -2)
+    uint32_t row_tiles_per_batch = get_arg(args::row_tiles_per_batch);  // ceil(R / tile_h)
 #else
-    uint32_t output_e4m3_addr = get_arg_val<uint32_t>(0);
-    uint32_t scale_addr = get_arg_val<uint32_t>(1);
-    uint32_t num_blocks = get_arg_val<uint32_t>(2);
-    uint32_t start_row = get_arg_val<uint32_t>(3);  // absolute first row of this core's stream
-    uint32_t num_rows = get_arg_val<uint32_t>(4);   // rows owned by this core
-    uint32_t width = get_arg_val<uint32_t>(5);      // H (elements per row)
+    uint32_t num_blocks = get_arg(args::num_blocks);
+    uint32_t start_row = get_arg(args::start_row);  // absolute first row of this core's stream
+    uint32_t num_rows = get_arg(args::num_rows);    // rows owned by this core
+    uint32_t width = get_arg(args::width);          // H (elements per row)
 #endif
 
-    constexpr uint32_t cb_output_e4m3 = get_compile_time_arg_val(0);
-    constexpr uint32_t output_e4m3_block_bytes = get_compile_time_arg_val(1);  // 128 (1 byte/elem)
-    constexpr uint32_t cb_scale_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_scale_scratch = get_compile_time_arg_val(3);
-    constexpr uint32_t scale_blocks_per_row = get_compile_time_arg_val(4);      // H / 128 (full row width)
-    constexpr uint32_t scale_aligned_page_bytes = get_compile_time_arg_val(5);  // per-row scratch footprint
-    constexpr uint32_t tile_h = get_compile_time_arg_val(6);
-    constexpr uint32_t tile_w = get_compile_time_arg_val(7);
-    constexpr uint32_t face_h = get_compile_time_arg_val(8);
-    constexpr uint32_t face_w = get_compile_time_arg_val(9);
+    constexpr uint32_t output_e4m3_block_bytes = get_arg(args::output_e4m3_block_bytes);    // 128 (1 byte/elem)
+    constexpr uint32_t scale_blocks_per_row = get_arg(args::scale_blocks_per_row);          // H / 128 (full row width)
+    constexpr uint32_t scale_aligned_page_bytes = get_arg(args::scale_aligned_page_bytes);  // per-row scratch footprint
+    constexpr uint32_t tile_h = get_arg(args::tile_h);
+    constexpr uint32_t tile_w = get_arg(args::tile_w);
+    constexpr uint32_t face_h = get_arg(args::face_h);
+    constexpr uint32_t face_w = get_arg(args::face_w);
     constexpr uint32_t block_w = 128;
     constexpr uint32_t tiles_per_block = block_w / tile_w;
     constexpr uint32_t scale_bytes = sizeof(uint32_t);                // fp32 scale = one 32-bit word = 4 bytes
@@ -75,17 +70,16 @@ void kernel_main() {
     constexpr uint32_t FACE_ROWS = tile_h / face_h;                   // face rows per tile
     constexpr uint32_t FACE_ROW_STRIDE = faces_per_row * face_elems;  // fp32 stride per face row
 
-    constexpr auto output_e4m3_accessor_args = TensorAccessorArgs<10>();
-    constexpr auto scale_args = TensorAccessorArgs<output_e4m3_accessor_args.next_compile_time_args_offset()>();
-    const auto output_e4m3 = TensorAccessor(output_e4m3_accessor_args, output_e4m3_addr);
-    const auto scale = TensorAccessor(scale_args, scale_addr);
+    const auto output_e4m3 = TensorAccessor(tensor::output_e4m3);
+    const auto scale = TensorAccessor(tensor::output_scale);
     Noc noc;
-    CircularBuffer cb_output_e4m3_obj(cb_output_e4m3);
-    CircularBuffer cb_scale_tiles_obj(cb_scale_tiles);
-    CircularBuffer cb_scale_scratch_obj(cb_scale_scratch);
+    DataflowBuffer dfb_output_e4m3(dfb::output_e4m3);
+    DataflowBuffer dfb_scale_tiles(dfb::scale_tiles);
+    Scratchpad<volatile uint32_t> scale_scratch(scratch::scale_scratch);
 
-    // Persistent scale scratch (writer-private), reused across blocks / row-tiles.
-    CoreLocalMem<volatile uint32_t> tok(cb_scale_scratch_obj.get_write_ptr());
+    // Persistent scale scratch (writer-private), reused across blocks / row-tiles. On Quasar DM the stores go
+    // through the data cache; releasing each scoped_lock below writes them back to L1 before the NoC reads them.
+    CoreLocalMem<volatile uint32_t> tok = scale_scratch.local_mem();
 
     uint32_t block_scales[tile_h];  // tile_h is compile-time constant
 
@@ -98,7 +92,7 @@ void kernel_main() {
         const uint32_t run_bytes = (last_col - first_col + 1) * scale_bytes;
         for (uint32_t row_in_tile = 0; row_in_tile < n_rows; ++row_in_tile) {
             noc.async_write(
-                use<CircularBuffer::AddrSelector::WRITE_PTR>(cb_scale_scratch_obj),
+                scale_scratch,
                 scale,
                 run_bytes,
                 {.offset_bytes = row_in_tile * scale_aligned_page_bytes + first_col * scale_bytes},
@@ -130,24 +124,26 @@ void kernel_main() {
         }
         owned_last_col = col_block;
 
-        cb_output_e4m3_obj.wait_front(tiles_per_block);
-        cb_scale_tiles_obj.wait_front(1);
+        dfb_output_e4m3.wait_front(tiles_per_block);
+        dfb_scale_tiles.wait_front(1);
         extract_first_column<face_h, face_w, FACE_ROWS, FACE_ROW_STRIDE>(
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_scale_tiles_obj.get_read_ptr()), block_scales);
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dfb_scale_tiles.get_read_ptr()), block_scales);
 
         const uint32_t col_byte_offset = col_block * block_w;
         for (uint32_t row_in_tile = 0; row_in_tile < real_rows; ++row_in_tile) {
             noc.async_write(
-                cb_output_e4m3_obj,
+                dfb_output_e4m3,
                 output_e4m3,
                 output_e4m3_block_bytes,
                 {.offset_bytes = row_in_tile * output_e4m3_block_bytes},
                 {.page_id = output_row_base + row_in_tile, .offset_bytes = col_byte_offset});
-            tok[row_in_tile * scale_page_words + col_block] = block_scales[row_in_tile];
+            const uint32_t scale_idx = row_in_tile * scale_page_words + col_block;
+            const auto scale_lock = scale_scratch.scoped_lock(scale_idx, 1);
+            tok[scale_idx] = block_scales[row_in_tile];
         }
         noc.async_write_barrier();  // drain e4m3 writes before the CB page is reused
-        cb_output_e4m3_obj.pop_front(tiles_per_block);
-        cb_scale_tiles_obj.pop_front(1);
+        dfb_output_e4m3.pop_front(tiles_per_block);
+        dfb_scale_tiles.pop_front(1);
     }
 
     if (current_row_tile != NO_ROW_TILE_OPEN) {
@@ -167,10 +163,10 @@ void kernel_main() {
         const uint32_t remaining = total_blocks - base;
         const uint32_t real_in_block = remaining < tile_h ? remaining : tile_h;
 
-        cb_output_e4m3_obj.wait_front(tiles_per_block);
-        cb_scale_tiles_obj.wait_front(1);
+        dfb_output_e4m3.wait_front(tiles_per_block);
+        dfb_scale_tiles.wait_front(1);
         extract_first_column<face_h, face_w, FACE_ROWS, FACE_ROW_STRIDE>(
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_scale_tiles_obj.get_read_ptr()), block_scales);
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dfb_scale_tiles.get_read_ptr()), block_scales);
 
         uint32_t br = 0;  // block-local row
         while (br < real_in_block && current_row < end_row) {
@@ -181,32 +177,30 @@ void kernel_main() {
 
             // output_e4m3: write `run` contiguous 128-element blocks back to (current_row, current_col).
             noc.async_write(
-                cb_output_e4m3_obj,
+                dfb_output_e4m3,
                 output_e4m3,
                 run * output_e4m3_block_bytes,
                 {.offset_bytes = br * output_e4m3_block_bytes},
                 {.page_id = current_row, .offset_bytes = current_col});
             // scale: stage this run's per-block scales into the token's scratch row.
-            for (uint32_t g = 0; g < run; ++g) {
-                tok[block_idx_in_row + g] = block_scales[br + g];
+            {
+                const auto scale_lock = scale_scratch.scoped_lock(block_idx_in_row, run);
+                for (uint32_t g = 0; g < run; ++g) {
+                    tok[block_idx_in_row + g] = block_scales[br + g];
+                }
             }
             br += run;
             current_col += run * block_w;
             if (current_col >= width) {  // token complete -> flush its full scale row (aligned)
-                noc.async_write(
-                    use<CircularBuffer::AddrSelector::WRITE_PTR>(cb_scale_scratch_obj),
-                    scale,
-                    scale_row_bytes,
-                    {.offset_bytes = 0},
-                    {.page_id = current_row});
+                noc.async_write(scale_scratch, scale, scale_row_bytes, {.offset_bytes = 0}, {.page_id = current_row});
                 noc.async_write_barrier();  // scratch is reused by the next token
                 current_col = 0;
                 ++current_row;
             }
         }
         noc.async_write_barrier();  // drain this block's output_e4m3 writes before the CB page is reused
-        cb_output_e4m3_obj.pop_front(tiles_per_block);
-        cb_scale_tiles_obj.pop_front(1);
+        dfb_output_e4m3.pop_front(tiles_per_block);
+        dfb_scale_tiles.pop_front(1);
     }
 #endif
 }

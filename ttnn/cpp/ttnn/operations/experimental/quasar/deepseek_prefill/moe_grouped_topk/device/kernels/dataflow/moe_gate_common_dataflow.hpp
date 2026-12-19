@@ -10,8 +10,11 @@
 
 #include <cstdint>
 
-#include "api/dataflow/circular_buffer.h"
+#include "api/core_local_mem.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
+#include "api/scratchpad.h"
+#include "internal/local_mem/address_access.h"
 
 constexpr uint32_t rows_per_face = 16;
 constexpr uint32_t columns_per_face = 16;
@@ -41,10 +44,21 @@ constexpr uint32_t face_size_bytes = elements_per_face * bytes_per_element;  // 
 constexpr uint32_t tile_size_bytes = elements_per_tile * bytes_per_element;  // 4096
 }  // namespace index32_tile
 
+// L1 address the CPU accesses a scratchpad through: on Quasar DM the uncached alias, as DataflowBuffer pointers are,
+// since the CPU caches are not coherent with NoC writes to L1; on WH/BH the plain address.
+template <typename T>
+uint32_t cpu_l1_addr(const Scratchpad<T>& scratch) {
+    uintptr_t addr = local_mem::detail::AddressAccess::address(scratch.local_mem());
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+    addr += MEM_L1_UNCACHED_BASE;
+#endif
+    return static_cast<uint32_t>(addr);
+}
+
+template <typename ReduceDFB>
 FORCE_INLINE void generate_reduce_scalar(
-    const uint32_t cb_reduce_ones_scalar, const uint32_t packed_scalar, const uint32_t n_activated_experts) {
+    ReduceDFB& reduce_cb, const uint32_t packed_scalar, const uint32_t n_activated_experts) {
     Noc noc;
-    CircularBuffer reduce_cb(cb_reduce_ones_scalar);
     reduce_cb.reserve_back(1);
 
     uint32_t write_addr = reduce_cb.get_write_ptr();
@@ -64,19 +78,23 @@ FORCE_INLINE void generate_reduce_scalar(
                 reduce_cb, score_tile::face_line_bytes, {.offset_bytes = score_tile::face_size_bytes});
         }
     }
-    uint32_t face_3_write_addr = write_addr + 2 * score_tile::face_size_bytes;
-    uint32_t face_4_write_addr = write_addr + 3 * score_tile::face_size_bytes;
     noc.write_zeros_l1_barrier();
-    noc_async_read(get_noc_addr(write_addr), face_3_write_addr, score_tile::face_line_bytes);
-    noc_async_read(
-        get_noc_addr(write_addr + score_tile::face_size_bytes), face_4_write_addr, score_tile::face_line_bytes);
-    noc_async_read_barrier();
+    const CoreLocalMem<uint32_t> scalar_tile(write_addr);
+    noc.async_read(
+        scalar_tile, reduce_cb, score_tile::face_line_bytes, {}, {.offset_bytes = 2 * score_tile::face_size_bytes});
+    noc.async_read(
+        scalar_tile,
+        reduce_cb,
+        score_tile::face_line_bytes,
+        {.offset_bytes = score_tile::face_size_bytes},
+        {.offset_bytes = 3 * score_tile::face_size_bytes});
+    noc.async_read_barrier();
 
     reduce_cb.push_back(1);
 }
 
-FORCE_INLINE void write_single_scalar(const uint32_t cb_scalar, const uint32_t packed_scalar) {
-    CircularBuffer cb(cb_scalar);
+template <typename ScalarDFB>
+FORCE_INLINE void write_single_scalar(ScalarDFB& cb, const uint32_t packed_scalar) {
     cb.reserve_back(1);
     uint32_t write_addr = cb.get_write_ptr();
     tt_l1_ptr uint32_t* write_ptr = reinterpret_cast<tt_l1_ptr uint32_t*>(write_addr);
@@ -85,17 +103,14 @@ FORCE_INLINE void write_single_scalar(const uint32_t cb_scalar, const uint32_t p
 }
 
 template <
-    uint32_t cb_out_indices,
-    uint32_t cb_sigmoid_scores,
-    uint32_t cb_gathered_sigmoid,
     uint32_t width_tiles,
     uint32_t n_activated_experts,
-    uint32_t n_activated_expert_tiles>
-FORCE_INLINE void gather(uint32_t tokens_per_tile) {
-    CircularBuffer sigmoid_cb(cb_sigmoid_scores);
-    CircularBuffer out_indices_cb(cb_out_indices);
-    CircularBuffer gathered_cb(cb_gathered_sigmoid);
-
+    uint32_t n_activated_expert_tiles,
+    typename OutIndicesDFB,
+    typename SigmoidDFB,
+    typename GatheredDFB>
+FORCE_INLINE void gather(
+    OutIndicesDFB& out_indices_cb, SigmoidDFB& sigmoid_cb, GatheredDFB& gathered_cb, uint32_t tokens_per_tile) {
     sigmoid_cb.wait_front(width_tiles);
     out_indices_cb.wait_front(1);
 

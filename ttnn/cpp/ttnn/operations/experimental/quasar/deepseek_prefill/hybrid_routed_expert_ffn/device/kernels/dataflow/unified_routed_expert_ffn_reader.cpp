@@ -26,143 +26,98 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
+#include "experimental/kernel_args.h"
 #include "../adaptive_chunk.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/unified_routed_expert_ffn/device/kernels/weight_runs.hpp"
-// Under HYB_NS this body is one half of the union kernel: everything below is namespaced so
-// the two halves cannot collide at file scope, and the shims rebase its argument indices into
-// the concatenated lists. Without HYB_NS it is the standalone kernel, unchanged.
+
+// Under HYB_NS this body is one pass of the hybrid op's merged kernel
+// (hybrid_routed_expert_ffn/device/kernels/hybrid_*.cpp); the namespace keeps the two passes apart.
 #ifdef HYB_NS
 namespace HYB_NS {
-#include "../hybrid_arg_shims.hpp"
-#else
-// Standalone: this body owns the whole arg list, so both bases are zero.
-#define HYB_CT_BASE 0
-#define HYB_RT_BASE 0
 #endif
 
-#ifdef URE_FAR_EXT_OFF
-// Overlapped with combine: the chunk each expert's combine walks open on, appended to the counts table.
-#define URE_FIRST_CHUNK(counts_ptr, gid) ((counts_ptr)[URE_FAR_EXT_OFF / sizeof(uint32_t) + (gid)])
-#else
-#define URE_FIRST_CHUNK(counts_ptr, gid) 0u
-#endif
 void kernel_main() {
     // -------------------------- runtime args ------------------------------
-    // Buffer bases are COMMON runtime args, one block shared by every dataflow
-    // kernel of both halves: [0] x, [1] counts, [2] idx table, [3] start,
-    // [4] output, [5] expert_offsets (overlap only), then the per-expert weight
-    // and bias bases from WEIGHTS_CRT. Common because every core reads the same
-    // addresses (host: routed_expert_common_args). Their per-core slots stay, zeroed.
-    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t counts_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t idx_table_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t my_mt = get_arg(args::my_mt);
+    const uint32_t my_nt_gu = get_arg(args::my_nt_gu);
+    const uint32_t my_nt_d = get_arg(args::my_nt_d);
 
-    const uint32_t my_mt = get_arg_val<uint32_t>(3);
-    const uint32_t my_nt_gu = get_arg_val<uint32_t>(4);
-    const uint32_t my_nt_d = get_arg_val<uint32_t>(5);
-
-    // Weight-multicast runtime args (indices 6..15).
-    const uint32_t is_in1_sender_u32 = get_arg_val<uint32_t>(6);
+    // Weight-multicast runtime args.
+    const uint32_t is_in1_sender_u32 = get_arg(args::is_in1_sender);
     const bool is_in1_sender = is_in1_sender_u32 != 0;
-    const uint32_t in1_ready_sem_id = get_arg_val<uint32_t>(7);
-    const uint32_t in1_valid_sem_id = get_arg_val<uint32_t>(8);
-    const uint32_t in1_num_receivers = get_arg_val<uint32_t>(9);
-    const uint32_t in1_mcast_nx_start = get_arg_val<uint32_t>(10);
-    const uint32_t in1_mcast_ny_start = get_arg_val<uint32_t>(11);
-    const uint32_t in1_mcast_nx_end = get_arg_val<uint32_t>(12);
-    const uint32_t in1_mcast_ny_end = get_arg_val<uint32_t>(13);
-    const uint32_t in1_sender_nx = get_arg_val<uint32_t>(14);
-    const uint32_t in1_sender_ny = get_arg_val<uint32_t>(15);
+    const uint32_t in1_num_receivers = get_arg(args::in1_num_receivers);
+    const uint32_t in1_mcast_nx_start = get_arg(args::in1_mcast_nx_start);
+    const uint32_t in1_mcast_ny_start = get_arg(args::in1_mcast_ny_start);
+    const uint32_t in1_mcast_nx_end = get_arg(args::in1_mcast_nx_end);
+    const uint32_t in1_mcast_ny_end = get_arg(args::in1_mcast_ny_end);
+    const uint32_t in1_sender_nx = get_arg(args::in1_sender_nx);
+    const uint32_t in1_sender_ny = get_arg(args::in1_sender_ny);
 
-    // x (in0) multicast runtime args (indices 16..25).
-    const uint32_t is_in0_sender_u32 = get_arg_val<uint32_t>(16);
+    // x (in0) multicast runtime args.
+    const uint32_t is_in0_sender_u32 = get_arg(args::is_in0_sender);
     const bool is_in0_sender = is_in0_sender_u32 != 0;
-    const uint32_t in0_ready_sem_id = get_arg_val<uint32_t>(17);
-    const uint32_t in0_valid_sem_id = get_arg_val<uint32_t>(18);
-    const uint32_t in0_num_receivers = get_arg_val<uint32_t>(19);
-    const uint32_t in0_mcast_nx_start = get_arg_val<uint32_t>(20);
-    const uint32_t in0_mcast_ny_start = get_arg_val<uint32_t>(21);
-    const uint32_t in0_mcast_nx_end = get_arg_val<uint32_t>(22);
-    const uint32_t in0_mcast_ny_end = get_arg_val<uint32_t>(23);
-    const uint32_t in0_sender_nx = get_arg_val<uint32_t>(24);
-    const uint32_t in0_sender_ny = get_arg_val<uint32_t>(25);
-
-    // Activated L1 mcast sems. Sender (gx == kb at phase-4 K-block kb) waits
-    // on its act_ready_sem for GRID_X - 1 incs from the receivers; then
-    // mcasts cb_activated -> all M-row cores' cb_in0_down_full L1; then
-    // mcasts act_valid_sem to release receivers.
-    const uint32_t act_ready_sem_id = get_arg_val<uint32_t>(26);
-    const uint32_t act_valid_sem_id = get_arg_val<uint32_t>(27);
+    const uint32_t in0_num_receivers = get_arg(args::in0_num_receivers);
+    const uint32_t in0_mcast_nx_start = get_arg(args::in0_mcast_nx_start);
+    const uint32_t in0_mcast_ny_start = get_arg(args::in0_mcast_ny_start);
+    const uint32_t in0_mcast_nx_end = get_arg(args::in0_mcast_nx_end);
+    const uint32_t in0_mcast_ny_end = get_arg(args::in0_mcast_ny_end);
+    const uint32_t in0_sender_nx = get_arg(args::in0_sender_nx);
+    const uint32_t in0_sender_ny = get_arg(args::in0_sender_ny);
 
     // UP_SPLIT local handshake (reader <-> writer): up_go = slot reserved,
     // up_done = up block landed in L1. Monotonic; gy=0 in1-sender cores only.
-    const uint32_t up_go_sem_id = get_arg_val<uint32_t>(28);
-    const uint32_t up_done_sem_id = get_arg_val<uint32_t>(29);
-    Semaphore<> up_go_sem(up_go_sem_id);
-    Semaphore<> up_done_sem(up_done_sem_id);
+    Semaphore<> up_go_sem(sem::up_go);
+    Semaphore<> up_done_sem(sem::up_done);
 
-    // M-row NoC coord table: GRID_X (x, y) pairs starting at runtime arg 30.
-    // Used to resolve the sender's NoC addr per phase-4 K-block kb (= gx).
-    // COUNTS_BCAST occupies 7 args before the M-row NoC table.
-    constexpr uint32_t COUNTS_BCAST_RT = 30;
-    // DOWN_SPLIT go/done sems sit between COUNTS_BCAST and the M-row NoC table.
-    constexpr uint32_t DOWN_SEM_RT = COUNTS_BCAST_RT + 7;
-    // IN1_WRITER_MCAST go/done sems follow the DOWN_SPLIT pair.
-    constexpr uint32_t MCAST_SEM_RT = DOWN_SEM_RT + 2;
-    constexpr uint32_t M_ROW_NOC_RT_OFFSET = MCAST_SEM_RT + 2;
+    // M-row NoC coord table: GRID_X (x, y) pairs. Used to resolve the sender's NoC
+    // addr per phase-4 K-block kb (= gx).
+    const auto m_row_noc = get_arg(args::m_row_noc);
 
     // -------------------------- compile-time args -------------------------
-    constexpr uint32_t cb_in0_x = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_in1_gate = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_in1_up = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_in1_down = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_in0_down_full = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_counts_scratch = get_compile_time_arg_val(5);
-    constexpr uint32_t cb_idx_scratch = get_compile_time_arg_val(6);
-
-    constexpr uint32_t experts_per_chip = get_compile_time_arg_val(7);
+    constexpr uint32_t experts_per_chip = get_arg(args::experts_per_chip);
     // per_core_M_max: the CB-sized maximum per-core M (= chunk_M_max / GRID_Y).
     // The RUNTIME per_core_M is picked from each expert's device token count below
     // and is <= this. CBs are allocated to the max; a smaller runtime pick uses fewer.
-    constexpr uint32_t per_core_M_max = get_compile_time_arg_val(8);
-    constexpr uint32_t per_core_N_gu = get_compile_time_arg_val(9);
-    constexpr uint32_t per_core_N_d = get_compile_time_arg_val(10);
-    constexpr uint32_t K_gate_tiles = get_compile_time_arg_val(11);
-    constexpr uint32_t K_down_tiles = get_compile_time_arg_val(12);
-    constexpr uint32_t in0_block_w_gu = get_compile_time_arg_val(13);
-    constexpr uint32_t in0_block_w_d = get_compile_time_arg_val(14);
-    constexpr uint32_t N_gate_tiles_full = get_compile_time_arg_val(15);
-    constexpr uint32_t N_down_tiles_full = get_compile_time_arg_val(16);
-    constexpr uint32_t M_tiles_full = get_compile_time_arg_val(17);
+    constexpr uint32_t per_core_M_max = get_arg(args::per_core_M_max);
+    constexpr uint32_t per_core_N_gu = get_arg(args::per_core_N_gu);
+    constexpr uint32_t per_core_N_d = get_arg(args::per_core_N_d);
+    constexpr uint32_t K_gate_tiles = get_arg(args::K_gate_tiles);
+    constexpr uint32_t K_down_tiles = get_arg(args::K_down_tiles);
+    constexpr uint32_t in0_block_w_gu = get_arg(args::in0_block_w_gu);
+    constexpr uint32_t in0_block_w_d = get_arg(args::in0_block_w_d);
+    constexpr uint32_t N_gate_tiles_full = get_arg(args::N_gate_tiles_full);
+    constexpr uint32_t N_down_tiles_full = get_arg(args::N_down_tiles_full);
+    constexpr uint32_t M_tiles_full = get_arg(args::M_tiles_full);
     // num_chunks_max: compile-time upper bound on the runtime chunk count (clamp).
     // chunk_M_max: CB-sized maximum chunk (per_core_M_max * GRID_Y); the runtime
     // picker never exceeds it.
-    constexpr uint32_t num_chunks_max = get_compile_time_arg_val(18);
-    constexpr uint32_t chunk_M_max = get_compile_time_arg_val(19);
-    constexpr uint32_t cb_activated = get_compile_time_arg_val(20);
-    constexpr uint32_t GRID_X_NOC = get_compile_time_arg_val(21);  // M-row mcast group size
-    constexpr uint32_t K_down_tiles_padded = get_compile_time_arg_val(22);
+    constexpr uint32_t num_chunks_max = get_arg(args::num_chunks_max);
+    constexpr uint32_t chunk_M_max = get_arg(args::chunk_M_max);
+    constexpr uint32_t GRID_X_NOC = get_arg(args::GRID_X_NOC);  // M-row mcast group size
+    constexpr uint32_t K_down_tiles_padded = get_arg(args::K_down_tiles_padded);
     // `up` read mode: reader_reads_up = reader does the DRAM read (LEGACY);
     // reader_mcasts_up = reader NoC-0 mcasts up (UP_SPLIT: writer reads it on
     // NoC 1 into cb_in1_up); both 0 = UP_WRITER_MCAST, reader skips up.
-    constexpr uint32_t reader_reads_up = get_compile_time_arg_val(23);
-    constexpr uint32_t reader_mcasts_up = get_compile_time_arg_val(24);
-    // cb_start_scratch holds the fetched `start` page.
-    constexpr uint32_t cb_start_scratch = get_compile_time_arg_val(25);
+    constexpr uint32_t reader_reads_up = get_arg(args::reader_reads_up);
+    constexpr uint32_t reader_mcasts_up = get_arg(args::reader_mcasts_up);
     // x_is_row_major: x is ROW_MAJOR bf16 — stream sticks into cb_x_rm for the
     // compute kernel to tilize. 0 => x is TILE bf8_b, read directly.
-    constexpr uint32_t x_is_row_major = get_compile_time_arg_val(26);
-    constexpr uint32_t cb_x_rm = get_compile_time_arg_val(27);
+    constexpr uint32_t x_is_row_major = get_arg(args::x_is_row_major);
+#ifdef X_IS_ROW_MAJOR
+    constexpr uint32_t cb_x_rm = dfb::x_rm;
+#else
+    constexpr uint32_t cb_x_rm = 0;  // not bound when x is TILE; never touched
+#endif
     // Tile height: rows (token-row sticks) per tile-row. Used to size row-major
     // reads and to convert token counts to tile-rows.
-    constexpr uint32_t TILE_HEIGHT = get_compile_time_arg_val(28);
+    constexpr uint32_t TILE_HEIGHT = get_arg(args::TILE_HEIGHT);
     // Byte size of one row-major x element: x is bf16 in the row-major path.
-    constexpr uint32_t X_RM_ELEM_BYTES = get_compile_time_arg_val(29);
+    constexpr uint32_t X_RM_ELEM_BYTES = get_arg(args::X_RM_ELEM_BYTES);
     // UP_SPLIT iff the reader multicasts up but does not read it from DRAM.
     constexpr bool up_split = (reader_mcasts_up != 0) && (reader_reads_up == 0);
 
@@ -185,96 +140,61 @@ void kernel_main() {
 
     // DOWN_SPLIT: K-rows of each down block this RISC reads on NoC 0; the writer reads
     // [down_split_k, in0_block_w_d) on NoC 1. Equals in0_block_w_d when the split is off.
-    constexpr uint32_t down_split_k = get_compile_time_arg_val(30);
+    constexpr uint32_t down_split_k = get_arg(args::down_split_k);
     constexpr bool split_down = down_split_k < in0_block_w_d;
     // IN1_WRITER_MCAST: 1 => the WRITER runs the gate/up multicast on its own NoC 1
     // and this RISC only reads gate from DRAM, so the read overlaps the multicast.
-    constexpr bool writer_mcasts_in1 = get_compile_time_arg_val(31) != 0;
-    constexpr uint32_t min_active_tokens = get_compile_time_arg_val(32);
-    constexpr uint32_t max_active_tokens = get_compile_time_arg_val(33);
+    constexpr bool writer_mcasts_in1 = get_arg(args::writer_mcasts_in1) != 0;
+    constexpr uint32_t min_active_tokens = get_arg(args::min_active_tokens);
+    constexpr uint32_t max_active_tokens = get_arg(args::max_active_tokens);
     // Tile columns per DRAM ND shard of the weight tensors, 0 when they are DRAM-interleaved.
     // A core's per_core_N-wide slice of one K-row is exactly one shard, so it reads as a single
     // NoC transaction instead of per_core_N of them; see weight_runs.hpp. gate and up share one
     // value (the program factory pins them equal), down carries its own.
-    constexpr uint32_t GU_SHARD_W = get_compile_time_arg_val(34);
-    constexpr uint32_t D_SHARD_W = get_compile_time_arg_val(35);
+    constexpr uint32_t GU_SHARD_W = get_arg(args::GU_SHARD_W);
+    constexpr uint32_t D_SHARD_W = get_arg(args::D_SHARD_W);
     using GuRuns = unified_routed_expert_ffn::WeightRuns<GU_SHARD_W>;
     using DRuns = unified_routed_expert_ffn::WeightRuns<D_SHARD_W>;
 
-    constexpr uint32_t x_accessor_offset = HYB_CT_BASE + 36;
-    constexpr auto x_args = TensorAccessorArgs<x_accessor_offset>();
-    const auto x_acc = TensorAccessor(x_args, x_addr, get_tile_size(cb_in0_x));
+    const auto x_acc = TensorAccessor(tensor::x);
     // Row-major x accessor (x_is_row_major): x is a ROW_MAJOR bf16 buffer whose
     // page is one token-row stick = emb elements = K_gate_tiles*TILE_HEIGHT bf16
     // (X_RM_ELEM_BYTES each). Partial-stick reads index page_id=token-row,
     // offset_bytes=column window. Only used in the row-major path; the tile-page
     // x_acc above serves the TILE path.
-    constexpr uint32_t x_rm_stick_bytes = K_gate_tiles * TILE_HEIGHT * X_RM_ELEM_BYTES;
-    const auto x_acc_rm = TensorAccessor(x_args, x_addr, x_rm_stick_bytes);
+    const auto x_acc_rm = TensorAccessor(tensor::x);
 
-    // gate/up/down accessor LAYOUT descriptors (compile-time). All experts share
-    // one layout; the per-expert accessor is built inside the expert loop from
-    // the descriptor + that expert's base address (runtime args).
-    constexpr uint32_t gate_accessor_offset = x_args.next_compile_time_args_offset();
-    constexpr auto gate_args = TensorAccessorArgs<gate_accessor_offset>();
+    // Per-expert gate/up/down weights: one binding per local expert in each sequence. Every expert
+    // has expert 0's layout (the device operation checks it), so the per-expert accessor is built
+    // inside the expert loop from that layout and the expert's binding address.
+    using unified_routed_expert_ffn::binding_addresses;
+    constexpr auto gate_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::gate_projs)>>::args;
+    constexpr auto up_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::up_projs)>>::args;
+    constexpr auto down_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::down_projs)>>::args;
+    const auto gate_addrs = binding_addresses(tensor::gate_projs);
+    const auto up_addrs = binding_addresses(tensor::up_projs);
+    const auto down_addrs = binding_addresses(tensor::down_projs);
 
-    constexpr uint32_t up_accessor_offset = gate_args.next_compile_time_args_offset();
-    constexpr auto up_args = TensorAccessorArgs<up_accessor_offset>();
+    const auto counts_acc = TensorAccessor(tensor::counts);
+    const auto idx_acc = TensorAccessor(tensor::idx_table);
 
-    constexpr uint32_t down_accessor_offset = up_args.next_compile_time_args_offset();
-    constexpr auto down_args = TensorAccessorArgs<down_accessor_offset>();
-
-    constexpr uint32_t counts_accessor_offset = down_args.next_compile_time_args_offset();
-    constexpr auto counts_args = TensorAccessorArgs<counts_accessor_offset>();
-    const auto counts_acc = TensorAccessor(counts_args, counts_addr);
-
-    constexpr uint32_t idx_accessor_offset = counts_args.next_compile_time_args_offset();
-    constexpr auto idx_args = TensorAccessorArgs<idx_accessor_offset>();
-    const auto idx_acc = TensorAccessor(idx_args, idx_table_addr);
-
-    // `start` (= expert_region_offsets) accessor. Appended last in the reader's
-    // accessor stream; its base is common runtime arg 3.
-    const uint32_t start_addr = get_common_arg_val<uint32_t>(3);
-    constexpr uint32_t start_accessor_offset = idx_args.next_compile_time_args_offset();
-    constexpr auto start_args = TensorAccessorArgs<start_accessor_offset>();
-    const auto start_acc = TensorAccessor(start_args, start_addr);
-
-    // Per-expert weight base addresses are COMMON runtime args, shared by every
-    // dataflow kernel of both halves: three blocks of experts_per_chip each,
-    // gate[0..N), up[0..N), down[0..N), after the six buffer bases above.
-    // gate_addr(e) = common[WEIGHTS_CRT + e]. Absent when the union kernel reads
-    // the weight bases from its table; see hybrid_weight_table.hpp.
-    constexpr uint32_t WEIGHTS_CRT = 6;
-#ifdef HYB_WEIGHT_TABLE
-    constexpr uint32_t WEIGHT_CRT_EXPERTS = 0;
-#else
-    constexpr uint32_t WEIGHT_CRT_EXPERTS = experts_per_chip;
-#endif
+    // `start` (= expert_region_offsets) accessor. Its buffer binding is shared
+    // across all worker cores.
+    const auto start_acc = TensorAccessor(tensor::start);
 
 #ifdef FUSE_BIAS
-    // gpt-oss expert biases. CT bias CB ids + accessor descriptors follow the
-    // start accessor; per-expert bias base addresses follow the weight blocks in
-    // three further common runtime-arg blocks (gate_bias[0..N), up_bias,
-    // down_bias) starting at BIAS_CRT. Read per expert in the loop, added by the
-    // compute kernel (gate/up before the activation, down after the down matmul).
-    constexpr uint32_t BIAS_CRT = WEIGHTS_CRT + 3 * WEIGHT_CRT_EXPERTS;
-    constexpr uint32_t bias_cb_offset = start_args.next_compile_time_args_offset();
-    // ::get_ct_arg, not get_compile_time_arg_val: bias_cb_offset is derived from an accessor
-    // offset that is ALREADY absolute, and the macro routes through a shim that would add the
-    // half's compile-time base to it a second time. Correct in both builds -- the base is zero
-    // when this body is the standalone kernel.
-    constexpr uint32_t cb_gate_bias = ::get_ct_arg<bias_cb_offset + 0>();
-    constexpr uint32_t cb_up_bias = ::get_ct_arg<bias_cb_offset + 1>();
-    constexpr uint32_t cb_down_bias = ::get_ct_arg<bias_cb_offset + 2>();
-    constexpr uint32_t gate_bias_accessor_offset = bias_cb_offset + 3;
-    constexpr auto gate_bias_args = TensorAccessorArgs<gate_bias_accessor_offset>();
-    constexpr uint32_t up_bias_accessor_offset = gate_bias_args.next_compile_time_args_offset();
-    constexpr auto up_bias_args = TensorAccessorArgs<up_bias_accessor_offset>();
-    constexpr uint32_t down_bias_accessor_offset = up_bias_args.next_compile_time_args_offset();
-    constexpr auto down_bias_args = TensorAccessorArgs<down_bias_accessor_offset>();
-    CircularBuffer cb_gate_bias_obj(cb_gate_bias);
-    CircularBuffer cb_up_bias_obj(cb_up_bias);
-    CircularBuffer cb_down_bias_obj(cb_down_bias);
+    // gpt-oss expert biases, one binding per local expert in each sequence. Read per
+    // expert in the loop, added by the compute kernel (gate/up before the activation,
+    // down after the down matmul).
+    constexpr auto gate_bias_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::gate_biases)>>::args;
+    constexpr auto up_bias_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::up_biases)>>::args;
+    constexpr auto down_bias_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::down_biases)>>::args;
+    const auto gate_bias_addrs = binding_addresses(tensor::gate_biases);
+    const auto up_bias_addrs = binding_addresses(tensor::up_biases);
+    const auto down_bias_addrs = binding_addresses(tensor::down_biases);
+    DataflowBuffer cb_gate_bias_obj(dfb::gate_bias);
+    DataflowBuffer cb_up_bias_obj(dfb::up_bias);
+    DataflowBuffer cb_down_bias_obj(dfb::down_bias);
 #endif
 
     // D2.0 NoC handles. `noc` uses default noc_index for mcasts/sem ops.
@@ -284,18 +204,18 @@ void kernel_main() {
     Noc noc;
     Noc noc_read(0);
 
-    // D2.0 CircularBuffer wrappers for method-form access. Compile-time CB
-    // indices are unchanged.
-    CircularBuffer cb_in0_x_obj(cb_in0_x);
-    CircularBuffer cb_in1_gate_obj(cb_in1_gate);
-    CircularBuffer cb_in1_up_obj(cb_in1_up);
-    CircularBuffer cb_in1_down_obj(cb_in1_down);
-    CircularBuffer cb_in0_down_full_obj(cb_in0_down_full);
-    CircularBuffer cb_counts_scratch_obj(cb_counts_scratch);
-    CircularBuffer cb_idx_scratch_obj(cb_idx_scratch);
-    CircularBuffer cb_start_scratch_obj(cb_start_scratch);
-    CircularBuffer cb_x_rm_obj(cb_x_rm);
-    CircularBuffer cb_activated_obj(cb_activated);
+    // D2.0 DataflowBuffer wrappers for method-form access.
+    DataflowBuffer cb_in0_x_obj(dfb::in0_x);
+    DataflowBuffer cb_in1_gate_obj(dfb::in1_gate);
+    DataflowBuffer cb_in1_up_obj(dfb::in1_up);
+    DataflowBuffer cb_in1_down_obj(dfb::in1_down);
+    DataflowBuffer cb_in0_down_full_obj(dfb::in0_down_full);
+    DataflowBuffer cb_counts_scratch_obj(dfb::counts_scratch);
+    DataflowBuffer cb_idx_scratch_obj(dfb::idx_scratch);
+    // cb_start_scratch holds the fetched `start` page.
+    DataflowBuffer cb_start_scratch_obj(dfb::start_scratch);
+    DataflowBuffer cb_x_rm_obj(cb_x_rm);
+    DataflowBuffer cb_activated_obj(dfb::activated);
 
     // x CB for the in0 path: the reader is its only producer in both layouts.
     // TILE: a fixed per-row sender reads cb_in0_x tiles from DRAM and multicasts them.
@@ -307,18 +227,25 @@ void kernel_main() {
     // That halves the multicast bytes (bf8_b vs bf16) and leaves the 10 non-owners
     // with no tilize at all. The TILE path keeps the fixed x sender below.
     constexpr bool tilize_once = x_is_row_major != 0;
-    constexpr uint32_t cb_x_tilized = get_named_compile_time_arg_val("cb_x_tilized");
-    CircularBuffer cb_x_tilized_obj(cb_x_tilized);
-    constexpr uint32_t x_stage_cb = cb_in0_x;
-    CircularBuffer x_stage_obj(x_stage_cb);
+#ifdef X_IS_ROW_MAJOR
+    constexpr uint32_t cb_x_tilized = dfb::x_tilized;
+#else
+    constexpr uint32_t cb_x_tilized = 0;  // not bound when x is TILE; never touched
+#endif
+    DataflowBuffer cb_x_tilized_obj(cb_x_tilized);
+    DataflowBuffer x_stage_obj(dfb::in0_x);
 
     // D2.0 Semaphore wrappers.
-    Semaphore<> in1_ready_sem(in1_ready_sem_id);
-    Semaphore<> in1_valid_sem(in1_valid_sem_id);
-    Semaphore<> in0_ready_sem(in0_ready_sem_id);
-    Semaphore<> in0_valid_sem(in0_valid_sem_id);
-    Semaphore<> act_ready_sem(act_ready_sem_id);
-    Semaphore<> act_valid_sem(act_valid_sem_id);
+    Semaphore<> in1_ready_sem(sem::in1_ready);
+    Semaphore<> in1_valid_sem(sem::in1_valid);
+    Semaphore<> in0_ready_sem(sem::in0_ready);
+    Semaphore<> in0_valid_sem(sem::in0_valid);
+    // Activated L1 mcast sems. Sender (gx == kb at phase-4 K-block kb) waits
+    // on its act_ready_sem for GRID_X - 1 incs from the receivers; then
+    // mcasts cb_activated -> all M-row cores' cb_in0_down_full L1; then
+    // mcasts act_valid_sem to release receivers.
+    Semaphore<> act_ready_sem(sem::act_ready);
+    Semaphore<> act_valid_sem(sem::act_valid);
 
     // Look up active token count for this expert from device-side buffers.
     // Reserve+read+push so the compute kernel (TRISC) and writer kernel
@@ -345,55 +272,25 @@ void kernel_main() {
         // Every core needs counts/idx to derive its chunking, but all of them hitting the
         // same two DRAM pages at once serialises on a single bank. One read plus one L1
         // multicast pays the DRAM latency once.
-        const bool is_counts_reader = get_arg_val<uint32_t>(COUNTS_BCAST_RT) != 0;
-        const uint32_t cb_nx_start = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 1);
-        const uint32_t cb_ny_start = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 2);
-        const uint32_t cb_nx_end = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 3);
-        const uint32_t cb_ny_end = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 4);
-        Semaphore<> counts_valid_sem(get_arg_val<uint32_t>(COUNTS_BCAST_RT + 5));
-        const uint32_t counts_num_receivers = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 6);
+        const bool is_counts_reader = get_arg(args::is_counts_reader) != 0;
+        const uint32_t cb_nx_start = get_arg(args::cb_nx_start);
+        const uint32_t cb_ny_start = get_arg(args::cb_ny_start);
+        const uint32_t cb_nx_end = get_arg(args::cb_nx_end);
+        const uint32_t cb_ny_end = get_arg(args::cb_ny_end);
+        Semaphore<> counts_valid_sem(sem::counts_valid);
+        const uint32_t counts_num_receivers = get_arg(args::counts_num_receivers);
         if (is_counts_reader) {
             noc_read.async_read(counts_acc, CoreLocalMem<uint32_t>(counts_l1), counts_page_size, {.page_id = 0}, {});
             noc_read.async_read(idx_acc, CoreLocalMem<uint32_t>(idx_l1), idx_page_size, {.page_id = 0}, {});
             noc_read.async_read(start_acc, CoreLocalMem<uint32_t>(start_l1), start_page_size, {.page_id = 0}, {});
             noc_read.async_read_barrier();
-#ifdef URE_FAR_EXT_OFF
-            // Where combine's walks open on each expert: the furthest ring chip's run start, as a chunk index.
-            // Read once here and multicast with the counts, so all three kernels order their chunks alike.
-            // The arguments sit past every half's block, so they are read unshifted (::get_arg_val), as the
-            // expert-done hook reads its own.
-            {
-                const uint32_t off_page = ::get_arg_val<uint32_t>(URE_FAR_RT_BASE + 1);
-                const uint32_t dg_far = ::get_arg_val<uint32_t>(URE_FAR_RT_BASE + 2);
-                // The expert_offsets base itself is common runtime arg 5; its per-core slot stays, zeroed.
-                const auto off_acc = TensorAccessor(
-                    tensor_accessor::make_interleaved_dspec</*is_dram=*/true>(),
-                    get_common_arg_val<uint32_t>(5),
-                    off_page);
-                const uint32_t far_l1 = counts_l1 + URE_FAR_EXT_OFF;
-                noc_async_read(off_acc.get_noc_addr(dg_far), far_l1, off_page);
-                noc_async_read_barrier();
-                invalidate_l1_cache();
-                volatile tt_l1_ptr uint32_t* far = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(far_l1);
-                // `start` already landed in start_l1 with the counts and idx pages above.
-                const volatile tt_l1_ptr uint32_t* region = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(start_l1);
-                for (uint32_t e = 0; e < off_page / sizeof(uint32_t); e++) {
-                    const uint32_t rel_rows = far[e] > region[e] ? (far[e] - region[e]) / 32 : 0;
-                    far[e] = rel_rows / chunk_M_max;
-                }
-            }
-#endif
             if (counts_num_receivers > 0) {
                 // linked=true so the valid-sem multicast is ordered behind all three data
                 // multicasts on the same reserved path (as for the weight mcast).
                 noc.async_write_multicast(
                     CoreLocalMem<uint32_t>(counts_l1),
                     cb_counts_scratch_obj,
-#ifdef URE_FAR_EXT_OFF
-                    URE_FAR_EXT_OFF + ::get_arg_val<uint32_t>(URE_FAR_RT_BASE + 1),
-#else
                     counts_page_size,
-#endif
                     counts_num_receivers,
                     {.offset_bytes = 0},
                     {.noc_x_start = cb_nx_start,
@@ -452,10 +349,10 @@ void kernel_main() {
     cb_start_scratch_obj.push_back(1);
     const volatile tt_l1_ptr uint32_t* start_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(start_l1);
 
-    const uint32_t x_tile_bytes = get_tile_size(cb_in0_x);
-    const uint32_t gate_tile_bytes = get_tile_size(cb_in1_gate);
-    const uint32_t up_tile_bytes = get_tile_size(cb_in1_up);
-    const uint32_t down_tile_bytes = get_tile_size(cb_in1_down);
+    const uint32_t x_tile_bytes = cb_in0_x_obj.get_tile_size();
+    const uint32_t gate_tile_bytes = cb_in1_gate_obj.get_tile_size();
+    const uint32_t up_tile_bytes = cb_in1_up_obj.get_tile_size();
+    const uint32_t down_tile_bytes = cb_in1_down_obj.get_tile_size();
 
     // Weight-multicast handshake constants (see the K-block loops below).
     constexpr uint32_t IN1_VALID = 1;
@@ -465,36 +362,24 @@ void kernel_main() {
     // experts: both kernels loop experts in the same order with the same
     // per-expert effective_chunks, so the per-K-block increments stay matched.
     uint32_t up_seq = 0;
-    // Separate counter and sems so the gate/up slot indexing stays a pure gate/up count
-    // (DOWN_SEM_RT is defined with the other runtime-arg offsets above).
+    // Separate counter and sems so the gate/up slot indexing stays a pure gate/up count.
     uint32_t down_seq = 0;
-    Semaphore<> down_go_sem(get_arg_val<uint32_t>(DOWN_SEM_RT));
-    Semaphore<> down_done_sem(get_arg_val<uint32_t>(DOWN_SEM_RT + 1));
+    Semaphore<> down_go_sem(sem::down_go);
+    Semaphore<> down_done_sem(sem::down_done);
     // IN1_WRITER_MCAST handshake: gate/up blocks only, so it needs its own counter
     // for the same cross-chunk reason down_seq does.
-    Semaphore<> mcast_go_sem(get_arg_val<uint32_t>(MCAST_SEM_RT));
-    Semaphore<> mcast_done_sem(get_arg_val<uint32_t>(MCAST_SEM_RT + 1));
+    Semaphore<> mcast_go_sem(sem::mcast_go);
+    Semaphore<> mcast_done_sem(sem::mcast_done);
     uint32_t mc_seq = 0;
 
     // ======================= per-local-expert loop =======================
     // Per expert we resolve its global id (idx_table[e]), token count
     // (counts[global_id]), region offset (start[global_id]) and per-expert
-    // weight base addresses, then drive the same chunked matmul pipeline.
+    // weight accessors, then drive the same chunked matmul pipeline.
     for (uint32_t local_expert_id = 0; local_expert_id < experts_per_chip; ++local_expert_id) {
-        // Per-expert weight accessors, built from the shared layout descriptors
-        // and this expert's base addresses (common runtime-arg arrays).
-#ifdef HYB_WEIGHT_TABLE
-        const uint32_t gate_addr_e = hyb_weight_addr(HYB_W_GATE, experts_per_chip, local_expert_id);
-        const uint32_t up_addr_e = hyb_weight_addr(HYB_W_UP, experts_per_chip, local_expert_id);
-        const uint32_t down_addr_e = hyb_weight_addr(HYB_W_DOWN, experts_per_chip, local_expert_id);
-#else
-        const uint32_t gate_addr_e = get_common_arg_val<uint32_t>(WEIGHTS_CRT + 0 * experts_per_chip + local_expert_id);
-        const uint32_t up_addr_e = get_common_arg_val<uint32_t>(WEIGHTS_CRT + 1 * experts_per_chip + local_expert_id);
-        const uint32_t down_addr_e = get_common_arg_val<uint32_t>(WEIGHTS_CRT + 2 * experts_per_chip + local_expert_id);
-#endif
-        const auto gate_acc = TensorAccessor(gate_args, gate_addr_e, gate_tile_bytes);
-        const auto up_acc = TensorAccessor(up_args, up_addr_e, up_tile_bytes);
-        const auto down_acc = TensorAccessor(down_args, down_addr_e, down_tile_bytes);
+        const auto gate_acc = TensorAccessor(gate_args, gate_addrs[local_expert_id], gate_tile_bytes);
+        const auto up_acc = TensorAccessor(up_args, up_addrs[local_expert_id], up_tile_bytes);
+        const auto down_acc = TensorAccessor(down_args, down_addrs[local_expert_id], down_tile_bytes);
 
         const uint32_t global_expert_id = idx_ptr[local_expert_id];
         // Hybrid dispatch: experts outside this op's band belong to the other routed-expert
@@ -541,13 +426,12 @@ void kernel_main() {
         // columns are discarded either way — the gate/up ones by the down
         // phase's K bound, the down ones by the writer.
         {
-            const uint32_t gbias_addr = get_common_arg_val<uint32_t>(BIAS_CRT + 0 * experts_per_chip + local_expert_id);
-            const uint32_t ubias_addr = get_common_arg_val<uint32_t>(BIAS_CRT + 1 * experts_per_chip + local_expert_id);
-            const uint32_t dbias_addr = get_common_arg_val<uint32_t>(BIAS_CRT + 2 * experts_per_chip + local_expert_id);
-            const auto gate_bias_acc = TensorAccessor(gate_bias_args, gbias_addr, get_tile_size(cb_gate_bias));
-            const auto up_bias_acc = TensorAccessor(up_bias_args, ubias_addr, get_tile_size(cb_up_bias));
-            const auto down_bias_acc = TensorAccessor(down_bias_args, dbias_addr, get_tile_size(cb_down_bias));
-            const uint32_t gbias_tb = get_tile_size(cb_gate_bias);
+            const uint32_t gbias_tb = cb_gate_bias_obj.get_tile_size();
+            const auto gate_bias_acc = TensorAccessor(gate_bias_args, gate_bias_addrs[local_expert_id], gbias_tb);
+            const auto up_bias_acc =
+                TensorAccessor(up_bias_args, up_bias_addrs[local_expert_id], cb_up_bias_obj.get_tile_size());
+            const auto down_bias_acc =
+                TensorAccessor(down_bias_args, down_bias_addrs[local_expert_id], cb_down_bias_obj.get_tile_size());
             cb_gate_bias_obj.reserve_back(per_core_N_gu);
             cb_up_bias_obj.reserve_back(per_core_N_gu);
             uint32_t lg = cb_gate_bias_obj.get_write_ptr();
@@ -568,7 +452,7 @@ void kernel_main() {
                 lg += gbias_tb;
                 lu += gbias_tb;
             }
-            const uint32_t dbias_tb = get_tile_size(cb_down_bias);
+            const uint32_t dbias_tb = cb_down_bias_obj.get_tile_size();
             cb_down_bias_obj.reserve_back(per_core_N_d);
             uint32_t ld = cb_down_bias_obj.get_write_ptr();
             for (uint32_t n = 0; n < per_core_N_d; ++n) {
@@ -595,9 +479,7 @@ void kernel_main() {
         // not the max-tokens-padded shape of the input. chunk_M_tiles / per_core_M
         // were picked from the count above; the row mapping is contiguous (core gy
         // owns rows [chunk*chunk_M + gy*per_core_M, + per_core_M)).
-        for (uint32_t chunk_i = 0; chunk_i < effective_chunks; ++chunk_i) {
-            const uint32_t chunk =
-                adaptive_chunk::chunk_at(chunk_i, effective_chunks, URE_FIRST_CHUNK(counts_ptr, global_expert_id));
+        for (uint32_t chunk = 0; chunk < effective_chunks; ++chunk) {
             // Per-chunk per_core_M: per_core_M_max for full chunks, a smaller divisor
             // for the tail. Chunk starts are UNIFORM at chunk*chunk_M_max (full chunks
             // are max_chunk; the tail is last, so its start is num_full*max_chunk too).
@@ -714,8 +596,8 @@ void kernel_main() {
                     // table, as for the phase-4 activated sender.
                     if (!is_x_owner) {
                         in0_valid_sem.set(0);
-                        const uint32_t owner_nx = get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * x_owner_gx + 0);
-                        const uint32_t owner_ny = get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * x_owner_gx + 1);
+                        const uint32_t owner_nx = m_row_noc[2 * x_owner_gx + 0];
+                        const uint32_t owner_ny = m_row_noc[2 * x_owner_gx + 1];
                         in0_ready_sem.up(noc, owner_nx, owner_ny, 1);
                     }
                 } else {
@@ -1014,10 +896,10 @@ void kernel_main() {
             // Sender NoC addr for the per-K-block ready-sem inc is looked up by
             // index kb from the same table.
             // GRID_X_NOC comes from compile-time arg now (= GRID_X in program factory).
-            const uint32_t mrow_first_nx = get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 0);
-            const uint32_t mrow_first_ny = get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 1);
-            const uint32_t mrow_last_nx = get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * (GRID_X_NOC - 1) + 0);
-            const uint32_t mrow_last_ny = get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * (GRID_X_NOC - 1) + 1);
+            const uint32_t mrow_first_nx = m_row_noc[0];
+            const uint32_t mrow_first_ny = m_row_noc[1];
+            const uint32_t mrow_last_nx = m_row_noc[2 * (GRID_X_NOC - 1) + 0];
+            const uint32_t mrow_last_ny = m_row_noc[2 * (GRID_X_NOC - 1) + 1];
             constexpr uint32_t ACT_VALID = 1;
             const uint32_t intermed_tile_bytes = cb_in0_down_full_obj.get_tile_size();
 
@@ -1047,8 +929,8 @@ void kernel_main() {
                 }
                 if (!is_act_sender) {
                     act_valid_sem.set(0);
-                    const uint32_t sender_nx = get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * kb + 0);
-                    const uint32_t sender_ny = get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * kb + 1);
+                    const uint32_t sender_nx = m_row_noc[2 * kb + 0];
+                    const uint32_t sender_ny = m_row_noc[2 * kb + 1];
                     act_ready_sem.up(noc, sender_nx, sender_ny, 1);
                 }
 

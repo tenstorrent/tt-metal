@@ -35,95 +35,69 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
+#include "experimental/kernel_args.h"
 #include "../adaptive_chunk.hpp"
-#include "../hybrid_expert_done.hpp"  // outside HYB_NS: it reads absolute, unshifted runtime-arg indices
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/unified_routed_expert_ffn/device/kernels/weight_runs.hpp"
-// Under HYB_NS this body is one half of the union kernel: everything below is namespaced so
-// the two halves cannot collide at file scope, and the shims rebase its argument indices into
-// the concatenated lists. Without HYB_NS it is the standalone kernel, unchanged.
+
+// Under HYB_NS this body is one pass of the hybrid op's merged kernel
+// (hybrid_routed_expert_ffn/device/kernels/hybrid_*.cpp); the namespace keeps the two passes apart.
 #ifdef HYB_NS
 namespace HYB_NS {
-#include "../hybrid_arg_shims.hpp"
-#else
-// Standalone: this body owns the whole arg list, so both bases are zero.
-#define HYB_CT_BASE 0
-#define HYB_RT_BASE 0
 #endif
 
 constexpr uint32_t TILE_HEIGHT = 32;  // allow-redefined-helper: verbatim Quasar copy of the original op
 
-#ifdef URE_FAR_EXT_OFF
-// Overlapped with combine: the chunk each expert's combine walks open on, appended to the counts table.
-#define URE_FIRST_CHUNK(counts_ptr, gid) ((counts_ptr)[URE_FAR_EXT_OFF / sizeof(uint32_t) + (gid)])
-#else
-#define URE_FIRST_CHUNK(counts_ptr, gid) 0u
-#endif
 void kernel_main() {
     Noc noc;
 
-    // Buffer bases are COMMON runtime args shared with the reader: [3] start,
-    // [4] output, weights from [6]; see the reader. Their per-core slots stay, zeroed.
-    const uint32_t output_addr = get_common_arg_val<uint32_t>(4);
-    const uint32_t my_mt = get_arg_val<uint32_t>(1);
-    const uint32_t my_nt_d = get_arg_val<uint32_t>(2);
-    const uint32_t start_addr = get_common_arg_val<uint32_t>(3);
-    // UP_SPLIT up-weight read args. The per-expert `up` addresses live in the
-    // common runtime-arg array starting at UP_CRT.
-    const uint32_t my_nt_gu = get_arg_val<uint32_t>(4);
-    const bool is_up_sender = get_arg_val<uint32_t>(5) != 0;
-    // UP_SPLIT local handshake sems (see reader): up_go = slot reserved,
-    // up_done = up landed.
-    const uint32_t up_go_sem_id = get_arg_val<uint32_t>(6);
-    const uint32_t up_done_sem_id = get_arg_val<uint32_t>(7);
+    const uint32_t my_mt = get_arg(args::my_mt);
+    const uint32_t my_nt_d = get_arg(args::my_nt_d);
+    // UP_SPLIT up-weight read args. The per-expert `up` weights are the up_projs
+    // tensor binding sequence.
+    const uint32_t my_nt_gu = get_arg(args::my_nt_gu);
+    const bool is_up_sender = get_arg(args::is_up_sender) != 0;
 
-    constexpr uint32_t cb_out = get_compile_time_arg_val(0);
     // per_core_M_max: CB-sized max per-core M. The runtime per_core_M is picked
     // from the device count below; the down matmul packs the full max ring (so
     // cb_out carries per_core_M_max rows) and this writer emits only the first
     // (runtime) per_core_M of them.
-    constexpr uint32_t per_core_M_max = get_compile_time_arg_val(1);
-    constexpr uint32_t per_core_N_gu = get_compile_time_arg_val(2);
-    constexpr uint32_t per_core_N_d = get_compile_time_arg_val(3);
-    constexpr uint32_t d_out_subblock_h = get_compile_time_arg_val(4);
-    constexpr uint32_t d_out_subblock_w = get_compile_time_arg_val(5);
-    constexpr uint32_t N_gate_tiles_full = get_compile_time_arg_val(6);
-    constexpr uint32_t N_down_tiles_full = get_compile_time_arg_val(7);
-    constexpr uint32_t num_chunks_max = get_compile_time_arg_val(8);
-    constexpr uint32_t chunk_M_max = get_compile_time_arg_val(9);
-    // device-side count read.
-    constexpr uint32_t cb_counts_scratch = get_compile_time_arg_val(10);
-    constexpr uint32_t cb_idx_scratch = get_compile_time_arg_val(11);
-    constexpr uint32_t experts_per_chip = get_compile_time_arg_val(12);
+    constexpr uint32_t per_core_M_max = get_arg(args::per_core_M_max);
+    constexpr uint32_t per_core_N_gu = get_arg(args::per_core_N_gu);
+    constexpr uint32_t per_core_N_d = get_arg(args::per_core_N_d);
+    constexpr uint32_t d_out_subblock_h = get_arg(args::d_out_subblock_h);
+    constexpr uint32_t d_out_subblock_w = get_arg(args::d_out_subblock_w);
+    constexpr uint32_t N_gate_tiles_full = get_arg(args::N_gate_tiles_full);
+    constexpr uint32_t N_down_tiles_full = get_arg(args::N_down_tiles_full);
+    constexpr uint32_t num_chunks_max = get_arg(args::num_chunks_max);
+    constexpr uint32_t chunk_M_max = get_arg(args::chunk_M_max);
+    constexpr uint32_t experts_per_chip = get_arg(args::experts_per_chip);
     // M_tiles_full: total tile-row count of the FFN *input* (x). When the
     // kernel runs more chunks than strictly needed (because
     // M_tiles_full % chunk_M_tiles != 0), the last chunk has writer
     // destinations past M_tiles_full — we skip those source rows here.
-    constexpr uint32_t M_tiles_full = get_compile_time_arg_val(13);
+    constexpr uint32_t M_tiles_full = get_arg(args::M_tiles_full);
     // dst_M_tiles: tile-row count of the *destination* (shared) buffer, used to
     // bound destination writes.
-    constexpr uint32_t dst_M_tiles = get_compile_time_arg_val(14);
-    constexpr uint32_t cb_start_scratch = get_compile_time_arg_val(15);
+    constexpr uint32_t dst_M_tiles = get_arg(args::dst_M_tiles);
     // UP_SPLIT up-weight read (see header): the writer reads `up` on NoC 1 into
     // the gy=0 sender's cb_in1_up slot; the reader mcasts it on NoC 0.
     // writer_split_up gates it (1 = UP_SPLIT, 0 = LEGACY: reader owns `up`).
-    constexpr uint32_t cb_in1_up = get_compile_time_arg_val(16);
-    constexpr uint32_t in0_block_w_gu = get_compile_time_arg_val(17);
-    constexpr uint32_t K_gate_tiles = get_compile_time_arg_val(18);
-    constexpr uint32_t writer_split_up = get_compile_time_arg_val(19);
+    constexpr uint32_t in0_block_w_gu = get_arg(args::in0_block_w_gu);
+    constexpr uint32_t K_gate_tiles = get_arg(args::K_gate_tiles);
+    constexpr uint32_t writer_split_up = get_arg(args::writer_split_up);
     // DOWN_SPLIT: this RISC reads [down_split_k, in0_block_w_d) of each down K-block on
     // NoC 1 while the reader reads [0, down_split_k) on NoC 0. Split rather than handed
     // over wholesale because the reads are issue-bound: two RISCs issuing half each beat
     // one issuing all (see the program factory).
-    constexpr uint32_t cb_in1_down = get_compile_time_arg_val(20);
-    constexpr uint32_t in0_block_w_d = get_compile_time_arg_val(21);
-    constexpr uint32_t K_down_tiles = get_compile_time_arg_val(22);
-    constexpr uint32_t num_blocks_d = get_compile_time_arg_val(23);
-    constexpr uint32_t d_in1_block_num_tiles = get_compile_time_arg_val(24);
-    constexpr uint32_t down_split_k = get_compile_time_arg_val(25);
+    constexpr uint32_t in0_block_w_d = get_arg(args::in0_block_w_d);
+    constexpr uint32_t K_down_tiles = get_arg(args::K_down_tiles);
+    constexpr uint32_t num_blocks_d = get_arg(args::num_blocks_d);
+    constexpr uint32_t d_in1_block_num_tiles = get_arg(args::d_in1_block_num_tiles);
+    constexpr uint32_t down_split_k = get_arg(args::down_split_k);
     constexpr bool writer_split_down = down_split_k < in0_block_w_d;
 
     constexpr uint32_t d_out_subblock_num_tiles = d_out_subblock_h * d_out_subblock_w;
@@ -136,34 +110,30 @@ void kernel_main() {
     constexpr uint32_t num_blocks_gu = K_gate_tiles / in0_block_w_gu;
     constexpr uint32_t g_in1_block_num_tiles = per_core_N_gu * in0_block_w_gu;
 
-    CircularBuffer cb_out_buf(cb_out);
-    CircularBuffer cb_counts_scratch_buf(cb_counts_scratch);
-    CircularBuffer cb_idx_scratch_buf(cb_idx_scratch);
-    CircularBuffer cb_start_scratch_buf(cb_start_scratch);
+    DataflowBuffer cb_out_buf(dfb::out);
+    // device-side count read.
+    DataflowBuffer cb_counts_scratch_buf(dfb::counts_scratch);
+    DataflowBuffer cb_idx_scratch_buf(dfb::idx_scratch);
+    DataflowBuffer cb_start_scratch_buf(dfb::start_scratch);
 
-    // Accessor compile-arg stream order (host appends in this exact order):
-    // out, then start, then up (UP_SPLIT). The accessors are constructed
-    // unconditionally; up_acc is used only when writer_split_up.
     // IN1_WRITER_MCAST: this RISC owns NoC 1, so it runs the gate/up weight multicast
     // the reader used to do on NoC 0, overlapping the reader's next DRAM read.
-    constexpr uint32_t cb_in1_gate = get_compile_time_arg_val(26);
-    constexpr bool writer_mcasts_in1 = get_compile_time_arg_val(27) != 0;
+    constexpr bool writer_mcasts_in1 = get_arg(args::writer_mcasts_in1) != 0;
     // The multicast and its mcast_done signal live in the UP_SPLIT branch; without it the
     // reader would wait for mcast_done forever.
     static_assert(!writer_mcasts_in1 || writer_split_up != 0, "IN1_WRITER_MCAST requires UP_SPLIT (writer_split_up)");
-    // Active-token band, appended after the DOWN_SPLIT block above rather than at 20/21:
-    // those slots carry the down-weight args this branch added, so the band moved instead.
-    constexpr uint32_t min_active_tokens = get_compile_time_arg_val(28);
-    constexpr uint32_t max_active_tokens = get_compile_time_arg_val(29);
+    // Active-token band.
+    constexpr uint32_t min_active_tokens = get_arg(args::min_active_tokens);
+    constexpr uint32_t max_active_tokens = get_arg(args::max_active_tokens);
     // Tile columns per DRAM ND shard of the weight tensors, 0 when they are DRAM-interleaved;
     // see the reader and weight_runs.hpp. Must match the reader's values — both RISCs read the
     // same tensors.
-    constexpr uint32_t GU_SHARD_W = get_compile_time_arg_val(30);
-    constexpr uint32_t D_SHARD_W = get_compile_time_arg_val(31);
+    constexpr uint32_t GU_SHARD_W = get_arg(args::GU_SHARD_W);
+    constexpr uint32_t D_SHARD_W = get_arg(args::D_SHARD_W);
     // Width of the LAST down N-subblock. Equals d_out_subblock_w on an exact subblock grid;
     // narrower on a ragged one, where the compute kernel packs fewer tiles for that subblock --
     // waiting on the full width here would hang.
-    constexpr uint32_t d_out_subblock_w_tail = get_compile_time_arg_val(32);
+    constexpr uint32_t d_out_subblock_w_tail = get_arg(args::d_out_subblock_w_tail);
     using GuRuns = unified_routed_expert_ffn::WeightRuns<GU_SHARD_W>;
     using DRuns = unified_routed_expert_ffn::WeightRuns<D_SHARD_W>;
 
@@ -176,32 +146,20 @@ void kernel_main() {
     const uint32_t down_col_end =
         (down_col0 + per_core_N_d < N_down_tiles_full) ? down_col0 + per_core_N_d : N_down_tiles_full;
 
-    constexpr uint32_t out_accessor_offset = HYB_CT_BASE + 33;
-    constexpr auto out_args = TensorAccessorArgs<out_accessor_offset>();
-    const auto out_acc = TensorAccessor(out_args, output_addr, cb_out_buf.get_tile_size());
+    // The accessors are constructed unconditionally; up_acc is used only when
+    // writer_split_up.
+    const auto out_acc = TensorAccessor(tensor::out);
 
-    constexpr uint32_t start_accessor_offset = out_args.next_compile_time_args_offset();
-    constexpr auto start_args = TensorAccessorArgs<start_accessor_offset>();
-    [[maybe_unused]] const auto start_acc = TensorAccessor(start_args, start_addr);
+    [[maybe_unused]] const auto start_acc = TensorAccessor(tensor::start);
 
-    constexpr uint32_t up_accessor_offset = start_args.next_compile_time_args_offset();
-    constexpr auto up_args = TensorAccessorArgs<up_accessor_offset>();
-    // DOWN_SPLIT: down accessor follows up in the compile-arg stream.
-    constexpr uint32_t down_accessor_offset = up_args.next_compile_time_args_offset();
-    constexpr auto down_args = TensorAccessorArgs<down_accessor_offset>();
-    // Per-expert weight base addresses are COMMON runtime args shared with the
-    // reader, role-major (gate, up, down), experts_per_chip each; see the
-    // reader's WEIGHTS_CRT. up_addr(e) = common[UP_CRT + e]. The union kernel
-    // reads them from its weight table instead; see hybrid_weight_table.hpp.
-#ifndef HYB_WEIGHT_TABLE
-    constexpr uint32_t UP_CRT = 6 + 1 * experts_per_chip;
-    // DOWN_SPLIT: per-expert down base addresses follow the up block.
-    constexpr uint32_t DOWN_CRT = 6 + 2 * experts_per_chip;
-#endif
-    // DOWN_SPLIT go/done sem ids follow the fixed writer args.
-    constexpr uint32_t DOWN_SEM_RT = 8;
-    // IN1_WRITER_MCAST runtime args (9) follow the DOWN_SPLIT sem pair.
-    constexpr uint32_t IN1_WM_RT = DOWN_SEM_RT + 2;
+    // Per-expert `up` weights; DOWN_SPLIT: per-expert down weights. One binding per local expert
+    // in each sequence; the per-expert accessor is built from expert 0's layout and the expert's
+    // binding address, as in the reader.
+    using unified_routed_expert_ffn::binding_addresses;
+    constexpr auto up_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::up_projs)>>::args;
+    constexpr auto down_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::down_projs)>>::args;
+    const auto up_addrs = binding_addresses(tensor::up_projs);
+    const auto down_addrs = binding_addresses(tensor::down_projs);
 
     const uint32_t out_tile_bytes = cb_out_buf.get_tile_size();
 
@@ -229,32 +187,37 @@ void kernel_main() {
     // multicasts it on NoC 0. A local same-core (NCRISC reader <-> BRISC writer)
     // handshake (up_go / up_done, monotonic) orders the two.
     Noc noc_up(1);
-    const uint32_t up_tile_bytes = get_tile_size(cb_in1_up);
-    Semaphore<> up_go_sem(up_go_sem_id);
-    Semaphore<> up_done_sem(up_done_sem_id);
+    DataflowBuffer cb_in1_gate_buf(dfb::in1_gate);
+    DataflowBuffer cb_in1_up_buf(dfb::in1_up);
+    const uint32_t up_tile_bytes = cb_in1_up_buf.get_tile_size();
+    // UP_SPLIT local handshake sems (see reader): up_go = slot reserved,
+    // up_done = up landed.
+    Semaphore<> up_go_sem(sem::up_go);
+    Semaphore<> up_done_sem(sem::up_done);
     // up_seq stays in lockstep with the reader ACROSS all experts.
     uint32_t up_seq = 0;
     // DOWN_SPLIT: the down slot index advances once per down K-block and runs across
     // chunks and experts, so kb % 2 is the wrong slot after the first chunk.
-    const uint32_t down_tile_bytes = get_tile_size(cb_in1_down);
+    DataflowBuffer cb_in1_down_buf(dfb::in1_down);
+    const uint32_t down_tile_bytes = cb_in1_down_buf.get_tile_size();
     uint32_t down_blk = 0;
     // Separate counter and sems so up_seq stays a pure gate/up count.
     uint32_t down_seq = 0;
-    Semaphore<> down_go_sem(get_arg_val<uint32_t>(DOWN_SEM_RT));
-    Semaphore<> down_done_sem(get_arg_val<uint32_t>(DOWN_SEM_RT + 1));
+    Semaphore<> down_go_sem(sem::down_go);
+    Semaphore<> down_done_sem(sem::down_done);
     // IN1_WRITER_MCAST state. NoC 1 multicasts bottom-left -> top-right, so the rectangle
     // corners come in the OPPOSITE order from a NoC-0 multicast: pass them unswapped and
     // the NoC reads start > end as a torus wraparound, covers no receiver, and the run
     // deadlocks with no assert.
-    const uint32_t in1_mc_nx_start = get_arg_val<uint32_t>(IN1_WM_RT + 2);  // NoC-0 frame's END x
-    const uint32_t in1_mc_ny_start = get_arg_val<uint32_t>(IN1_WM_RT + 3);  // NoC-0 frame's END y
-    const uint32_t in1_mc_nx_end = get_arg_val<uint32_t>(IN1_WM_RT + 0);    // NoC-0 frame's START x
-    const uint32_t in1_mc_ny_end = get_arg_val<uint32_t>(IN1_WM_RT + 1);    // NoC-0 frame's START y
-    const uint32_t in1_num_receivers = get_arg_val<uint32_t>(IN1_WM_RT + 4);
-    Semaphore<> in1_ready_sem(get_arg_val<uint32_t>(IN1_WM_RT + 5));
-    Semaphore<> in1_valid_sem(get_arg_val<uint32_t>(IN1_WM_RT + 6));
-    Semaphore<> mcast_go_sem(get_arg_val<uint32_t>(IN1_WM_RT + 7));
-    Semaphore<> mcast_done_sem(get_arg_val<uint32_t>(IN1_WM_RT + 8));
+    const uint32_t in1_mc_nx_start = get_arg(args::in1_mcast_nx_end);  // NoC-0 frame's END x
+    const uint32_t in1_mc_ny_start = get_arg(args::in1_mcast_ny_end);  // NoC-0 frame's END y
+    const uint32_t in1_mc_nx_end = get_arg(args::in1_mcast_nx_start);  // NoC-0 frame's START x
+    const uint32_t in1_mc_ny_end = get_arg(args::in1_mcast_ny_start);  // NoC-0 frame's START y
+    const uint32_t in1_num_receivers = get_arg(args::in1_num_receivers);
+    Semaphore<> in1_ready_sem(sem::in1_ready);
+    Semaphore<> in1_valid_sem(sem::in1_valid);
+    Semaphore<> mcast_go_sem(sem::mcast_go);
+    Semaphore<> mcast_done_sem(sem::mcast_done);
     // Gate/up blocks only, for the same cross-chunk reason down_seq exists.
     uint32_t mc_seq = 0;
 
@@ -264,12 +227,7 @@ void kernel_main() {
     // expert's region offset. The chunk-loop body below is unchanged from the
     // single-expert kernel — only the per-expert bindings differ.
     for (uint32_t local_expert_id = 0; local_expert_id < experts_per_chip; ++local_expert_id) {
-#ifdef HYB_WEIGHT_TABLE
-        const uint32_t up_addr_e = hyb_weight_addr(HYB_W_UP, experts_per_chip, local_expert_id);
-#else
-        const uint32_t up_addr_e = get_common_arg_val<uint32_t>(UP_CRT + local_expert_id);
-#endif
-        const auto up_acc = TensorAccessor(up_args, up_addr_e, up_tile_bytes);
+        const auto up_acc = TensorAccessor(up_args, up_addrs[local_expert_id], up_tile_bytes);
         const uint32_t global_expert_id = idx_ptr[local_expert_id];
         // Hybrid dispatch: experts outside this op's band belong to the other routed-expert
         // op and are dropped here exactly like a zero count.
@@ -288,9 +246,7 @@ void kernel_main() {
         const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
         const uint32_t row_offset_tiles = start_ptr[global_expert_id] / TILE_HEIGHT;
 
-        for (uint32_t chunk_i = 0; chunk_i < effective_chunks; ++chunk_i) {
-            const uint32_t chunk =
-                adaptive_chunk::chunk_at(chunk_i, effective_chunks, URE_FIRST_CHUNK(counts_ptr, global_expert_id));
+        for (uint32_t chunk = 0; chunk < effective_chunks; ++chunk) {
             // ---- Phase 1/2 weight feed: writer reads `up` on NoC 1 (UP_SPLIT) ----
             // Streams `up` from DRAM concurrent with the reader's NoC-0 `gate` read.
             // Runs before the cb_out drain.
@@ -306,7 +262,6 @@ void kernel_main() {
                     // reader's cadence: cb_in1_up is double-buffered, one push per
                     // K-block, so the live slot is base + (up_seq-1)%2 * slot.
                     constexpr uint32_t kUpNumSlots = 2;
-                    CircularBuffer cb_in1_up_buf(cb_in1_up);
                     const uint32_t up_slot_bytes = g_in1_block_num_tiles * up_tile_bytes;
                     for (uint32_t kb = 0; kb < num_blocks_gu; ++kb) {
                         ++up_seq;
@@ -342,8 +297,7 @@ void kernel_main() {
                             mcast_go_sem.wait_min(mc_seq);
                             in1_ready_sem.wait(in1_num_receivers);
                             in1_ready_sem.set(0);
-                            CircularBuffer cb_in1_gate_buf(cb_in1_gate);
-                            const uint32_t gate_tile_bytes = get_tile_size(cb_in1_gate);
+                            const uint32_t gate_tile_bytes = cb_in1_gate_buf.get_tile_size();
                             const uint32_t gate_slot_bytes = g_in1_block_num_tiles * gate_tile_bytes;
                             const uint32_t gate_slot_offset = ((up_seq - 1) % kUpNumSlots) * gate_slot_bytes;
                             // linked=true on both data multicasts and the sem, so the posted
@@ -402,17 +356,11 @@ void kernel_main() {
             // corrupts the gate/up path from the second chunk on.
             if constexpr (writer_split_down) {
                 if (is_up_sender) {
-#ifdef HYB_WEIGHT_TABLE
-                    const uint32_t down_addr_e = hyb_weight_addr(HYB_W_DOWN, experts_per_chip, local_expert_id);
-#else
-                    const uint32_t down_addr_e = get_common_arg_val<uint32_t>(DOWN_CRT + local_expert_id);
-#endif
-                    const auto down_acc = TensorAccessor(down_args, down_addr_e, down_tile_bytes);
+                    const auto down_acc = TensorAccessor(down_args, down_addrs[local_expert_id], down_tile_bytes);
                     // cb_in1_down is double-buffered with one push per down K-block, and this
                     // RISC never pushes, so its write pointer is static: index the live slot
                     // off the block counter, exactly as the UP_SPLIT block does.
                     constexpr uint32_t kDownNumSlots = 2;
-                    CircularBuffer cb_in1_down_buf(cb_in1_down);
                     const uint32_t down_cb_base = cb_in1_down_buf.get_write_ptr();
                     const uint32_t down_slot_bytes = d_in1_block_num_tiles * down_tile_bytes;
                     for (uint32_t kb = 0; kb < num_blocks_d; ++kb) {
@@ -523,9 +471,7 @@ void kernel_main() {
                     cb_out_buf.pop_front(this_tiles);
                 }
             }
-            HYB_CHUNK_DONE(chunk, chunk_M_max);
         }  // end chunk loop
-        HYB_EXPERT_DONE();
     }  // end per-local-expert loop
     // Ensure all outstanding writes complete at the destination before the
     // kernel returns (the next dispatched op may read this output).

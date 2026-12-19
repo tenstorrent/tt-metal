@@ -9,28 +9,7 @@
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <algorithm>
-
-#include <tt-metalium/mesh/allocator.hpp>
-
 namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn {
-
-namespace {
-
-uint32_t semaphore_addr(const std::optional<GlobalSemaphore>& sem) {
-    return sem.has_value() ? static_cast<uint32_t>(sem->address()) : 0u;
-}
-
-std::vector<uint32_t> semaphore_addrs(const std::vector<GlobalSemaphore>& sems) {
-    std::vector<uint32_t> addrs;
-    addrs.reserve(sems.size());
-    for (const auto& sem : sems) {
-        addrs.push_back(static_cast<uint32_t>(sem.address()));
-    }
-    return addrs;
-}
-
-}  // namespace
 
 ttnn::Tensor hybrid_routed_expert_moe(
     const ttnn::Tensor& dispatched_buffer,
@@ -46,21 +25,7 @@ ttnn::Tensor hybrid_routed_expert_moe(
     RoutedExpertActivation activation,
     const std::optional<std::vector<ttnn::Tensor>>& gate_biases,
     const std::optional<std::vector<ttnn::Tensor>>& up_biases,
-    const std::optional<std::vector<ttnn::Tensor>>& down_biases,
-    const std::optional<ttnn::Tensor>& dispatched_metadata,
-    const std::optional<ttnn::Tensor>& expert_offsets,
-    const std::optional<ttnn::Tensor>& replicated_global_expert_idx_table,
-    uint32_t combine_axis,
-    uint32_t combine_num_links,
-    uint32_t num_experts_per_tok,
-    uint32_t seq_len_per_chip,
-    const std::optional<GlobalSemaphore>& fwd_arrived_semaphore,
-    const std::optional<GlobalSemaphore>& final_arrived_semaphore,
-    const std::optional<GlobalSemaphore>& expert_go_semaphore,
-    const std::optional<ttnn::Tensor>& forwarding_buffer,
-    const std::vector<GlobalSemaphore>& channel_semaphores,
-    const std::optional<ttnn::Tensor>& weight_address_table,
-    const std::optional<uint32_t>& combine_fwd_vc_pages) {
+    const std::optional<std::vector<ttnn::Tensor>>& down_biases) {
     TT_FATAL(
         gate_projs.size() == up_projs.size() && gate_projs.size() == down_projs.size(),
         "gate/up/down projection lists must have the same length (got {}, {}, {})",
@@ -89,7 +54,7 @@ ttnn::Tensor hybrid_routed_expert_moe(
     }
 
     // A count can never exceed the expert's own region, so a threshold at or above the allocated
-    // rows would leave the unified half an empty band -- the merged op would read the counts and
+    // rows would leave the unified half an empty band -- the op would read the counts and
     // skip every expert. Reject it rather than silently compute nothing.
     TT_FATAL(
         hybrid_token_threshold < max_dispatched_tokens_per_expert,
@@ -100,33 +65,13 @@ ttnn::Tensor hybrid_routed_expert_moe(
 
     const uint32_t m_tiles = (max_dispatched_tokens_per_expert + 31) / 32;
 
-    // Output strategy, and the one place the two halves disagree about aliasing.
-    //
-    // The fused half refuses to write into its own activations -- its readers can overlap the
-    // output writeback -- so whenever it runs, output must be a buffer distinct from x and both
-    // halves read the pristine x. Aliasing output onto x, which is what the unified half's own
-    // entry point does on the TILE path, is that half's convention and not a kernel requirement:
-    // x and out are separate accessors. Keeping them separate is what makes this ONE dispatch on
-    // every path -- seeding a distinct output with a copy of x would take a second program.
+    // x and the output are separate accessors, so the TILE path writes back into x and the ROW_MAJOR path into
+    // a bfloat8_b TILE buffer, without seeding the output with a copy of x -- a second dispatch. The fused pass
+    // refuses to write into its own activations -- its readers can overlap the output writeback -- so whenever it
+    // runs, the TILE path takes a distinct output too and both passes read the pristine x.
     const bool x_is_row_major = dispatched_buffer.layout() == tt::tt_metal::Layout::ROW_MAJOR;
-    const bool fused_half_runs = hybrid_token_threshold > 0;
-    const bool overlap_combine = dispatched_metadata.has_value();
+    const bool fused_pass_runs = hybrid_token_threshold > 0;
     ttnn::Tensor output = dispatched_buffer;
-    // Overlapped, combine's untilizers take the bfloat8_b tiles the row-major path writes, the same handoff the
-    // two ops make back to back; a TILE x would be written back in place, where combine could not tell which
-    // rows are already output.
-    TT_FATAL(
-        !overlap_combine || x_is_row_major,
-        "overlapped with combine, dispatched_buffer must be ROW_MAJOR (got {} {})",
-        dispatched_buffer.dtype(),
-        dispatched_buffer.layout());
-    // Combine's forwarding depth is the model's to choose; there is no depth that is right for every model.
-    TT_FATAL(
-        combine_fwd_vc_pages.has_value() == overlap_combine,
-        "combine_fwd_vc_pages is combine's and must be passed exactly when overlapping with combine "
-        "(dispatched_metadata {}, combine_fwd_vc_pages {})",
-        overlap_combine ? "passed" : "omitted",
-        combine_fwd_vc_pages.has_value() ? "passed" : "omitted");
     if (x_is_row_major) {
         output = ttnn::empty(
             dispatched_buffer.logical_shape(),
@@ -134,7 +79,7 @@ ttnn::Tensor hybrid_routed_expert_moe(
             tt::tt_metal::Layout::TILE,
             dispatched_buffer.device(),
             tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM});
-    } else if (fused_half_runs) {
+    } else if (fused_pass_runs) {
         output = ttnn::empty(
             dispatched_buffer.logical_shape(),
             dispatched_buffer.dtype(),
@@ -143,73 +88,14 @@ ttnn::Tensor hybrid_routed_expert_moe(
             dispatched_buffer.memory_config());
     }
 
-    // The L1 arena both halves' circular buffers are laid over, allocated here rather than
-    // inside the op: the program keeps a raw pointer to this buffer and re-reads its address on
-    // every program-cache hit, so it must be owned by something that outlives the program. One
-    // shard per worker core, which gives every core an arena at one common L1 address.
-    //
-    // Overlapped with combine the arena spans every worker core, because combine lays its rings and control
-    // region over it on rows 0-1, and it takes what L1 is free up to the same budget. Its address is a
-    // compile-time argument of combine's kernels, so it is hashed below rather than re-read on a cache hit.
-    std::optional<ttnn::Tensor> l1_arena;
-    if (fused_half_runs && overlap_combine) {
-        auto* device = dispatched_buffer.device();
-        const auto grid = device->compute_with_storage_grid_size();
-        const tt::tt_metal::CoreRangeSet all_workers(
-            tt::tt_metal::CoreRange(tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{grid.x - 1, grid.y - 1}));
-        const auto free_l1 = device->allocator()->get_statistics(tt::tt_metal::BufferType::L1);
-        const uint32_t arena_bytes =
-            std::min<uint32_t>(hybrid_l1_arena_bytes(device), static_cast<uint32_t>(free_l1.largest_free_block_bytes)) &
-            ~static_cast<uint32_t>(63);
-        const uint32_t cols = arena_bytes / 2;
-        const uint32_t num_workers = static_cast<uint32_t>(grid.x * grid.y);
-        if (device->allocator()->get_num_banks(tt::tt_metal::BufferType::L1) == num_workers) {
-            // One L1 bank per worker core, so an interleaved buffer of one arena-sized row per bank lays the same
-            // [address, address + arena_bytes) on every core -- what the height-sharded one below does, at a tenth
-            // of the host cost: building the sharded buffer's page mapping took ~0.2 ms a call.
-            l1_arena = ttnn::empty(
-                ttnn::Shape({num_workers, cols}),
-                tt::tt_metal::DataType::BFLOAT16,
-                tt::tt_metal::Layout::ROW_MAJOR,
-                device,
-                tt::tt_metal::MemoryConfig{
-                    tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::L1});
-        } else {
-            l1_arena = ttnn::empty(
-                ttnn::Shape({num_workers, cols}),
-                tt::tt_metal::DataType::BFLOAT16,
-                tt::tt_metal::Layout::ROW_MAJOR,
-                device,
-                tt::tt_metal::MemoryConfig{
-                    tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED,
-                    tt::tt_metal::BufferType::L1,
-                    tt::tt_metal::ShardSpec{all_workers, {1, cols}, tt::tt_metal::ShardOrientation::ROW_MAJOR}});
-        }
-        TT_FATAL(
-            l1_arena->buffer()->aligned_size_per_bank() >= arena_bytes,
-            "hybrid routed expert overlapped with combine: the L1 arena holds {} B a core, {} B were asked for",
-            l1_arena->buffer()->aligned_size_per_bank(),
-            arena_bytes);
-    } else if (fused_half_runs) {
-        auto* device = dispatched_buffer.device();
-        const uint32_t arena_bytes = hybrid_l1_arena_bytes(device);
-        // Whole bfloat16 elements. hybrid_l1_arena_bytes rounds down to 64B units, so the halving
-        // is exact; check it here rather than trust a rule that lives in another file, because an
-        // odd byte count would silently drop the tail of every core's shard instead of failing.
-        TT_FATAL(
-            arena_bytes % 2 == 0, "arena is {} bytes, which is not a whole number of bfloat16 elements", arena_bytes);
-        const uint32_t cols = arena_bytes / 2;
-        const tt::tt_metal::CoreRangeSet grid(tt::tt_metal::CoreRange(
-            tt::tt_metal::CoreCoord{0, kOriginY}, tt::tt_metal::CoreCoord{kGridX - 1, kOriginY + kGridY - 1}));
-        l1_arena = ttnn::empty(
-            ttnn::Shape({kGridX * kGridY, cols}),
-            tt::tt_metal::DataType::BFLOAT16,
-            tt::tt_metal::Layout::ROW_MAJOR,
-            device,
-            tt::tt_metal::MemoryConfig{
-                tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED,
-                tt::tt_metal::BufferType::L1,
-                tt::tt_metal::ShardSpec{grid, {1, cols}, tt::tt_metal::ShardOrientation::ROW_MAJOR}});
+    // The L1 both passes' DFBs are laid over when the fused pass runs, reserved on every worker core for this call
+    // and released when it returns, after the program is enqueued.
+    std::optional<tt::tt_metal::experimental::SRAMArena> l1_arena;
+    if (fused_pass_runs) {
+        l1_arena.emplace(tt::tt_metal::experimental::SRAMArena::allocate(
+            *dispatched_buffer.device(),
+            tt::tt_metal::experimental::LockstepSRAMArenaProperties{
+                .per_bank_size = hybrid_l1_arena_bytes(*dispatched_buffer.device())}));
     }
 
     using OperationType = HybridRoutedExpertFfnDeviceOperation;
@@ -224,23 +110,7 @@ ttnn::Tensor hybrid_routed_expert_moe(
                                          ? std::optional<ttnn::DeviceComputeKernelConfig>(*compute_kernel_config)
                                          : std::nullopt,
             .hybrid_token_threshold = hybrid_token_threshold,
-            .overlap_combine = overlap_combine,
-            .combine_axis = combine_axis,
-            .combine_num_links = combine_num_links,
-            .num_experts_per_tok = num_experts_per_tok,
-            .seq_len_per_chip = seq_len_per_chip,
-            .combine_fwd_vc_pages = combine_fwd_vc_pages,
-            .fwd_arrived = fwd_arrived_semaphore,
-            .final_arrived = final_arrived_semaphore,
-            .expert_go = expert_go_semaphore,
-            .channel_semaphores = channel_semaphores,
-            .fwd_arrived_addr = semaphore_addr(fwd_arrived_semaphore),
-            .final_arrived_addr = semaphore_addr(final_arrived_semaphore),
-            .expert_go_addr = semaphore_addr(expert_go_semaphore),
-            .channel_semaphore_addrs = semaphore_addrs(channel_semaphores),
-            .l1_arena_addr = overlap_combine && l1_arena.has_value()
-                                 ? static_cast<uint32_t>(l1_arena->mesh_buffer().address())
-                                 : 0u},
+            .l1_arena = l1_arena.has_value() ? &*l1_arena : nullptr},
         OperationType::tensor_args_t{
             .x = dispatched_buffer,
             .gate_projs = gate_projs,
@@ -252,41 +122,7 @@ ttnn::Tensor hybrid_routed_expert_moe(
             .expert_region_offsets = expert_region_offsets,
             .gate_biases = has_bias ? *gate_biases : std::vector<ttnn::Tensor>{},
             .up_biases = has_bias ? *up_biases : std::vector<ttnn::Tensor>{},
-            .down_biases = has_bias ? *down_biases : std::vector<ttnn::Tensor>{},
-            .l1_arena = l1_arena,
-            .dispatched_metadata = dispatched_metadata,
-            .expert_offsets = expert_offsets,
-            .replicated_global_expert_idx_table = replicated_global_expert_idx_table,
-            .forwarding_buffer = forwarding_buffer,
-            .weight_table = weight_address_table});
-}
-
-uint32_t hybrid_routed_expert_moe_channel_semaphore_count(ttnn::MeshDevice* mesh_device, uint32_t combine_axis) {
-    return combine::channel_semaphore_count(
-        static_cast<uint32_t>(mesh_device->shape()[static_cast<int32_t>(combine_axis)]));
-}
-
-ttnn::Tensor hybrid_routed_expert_moe_forwarding_buffer(
-    ttnn::MeshDevice* mesh_device,
-    uint32_t emb_dim,
-    uint32_t experts_per_chip,
-    uint32_t num_experts_per_tok,
-    uint32_t seq_len_per_chip,
-    uint32_t combine_fwd_vc_pages,
-    uint32_t combine_axis,
-    uint32_t combine_num_links) {
-    // The same fields combine_attributes hands combine, so the spec matches what validate_overlap expects.
-    const combine::CombineFabric2dParams params{
-        .device = mesh_device,
-        .experts_per_chip = experts_per_chip,
-        .num_experts_per_tok = num_experts_per_tok,
-        .seq_len_per_chip = seq_len_per_chip,
-        .axis = combine_axis,
-        .num_links = combine_num_links,
-        .fwd_vc_pages = combine_fwd_vc_pages,
-    };
-    return create_device_tensor(
-        combine::forwarding_buffer_spec(params, emb_dim * static_cast<uint32_t>(sizeof(uint16_t))), mesh_device);
+            .down_biases = has_bias ? *down_biases : std::vector<ttnn::Tensor>{}});
 }
 
 }  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn

@@ -5,73 +5,66 @@
 // Hash-gate writer: gather the unbiased activated scores at the (reader-produced) hash indices,
 // sentinel-patch padded token rows, and write the weights + indices out. Shares gather()/scalar gen/
 // sentinel helpers with moe_grouped_topk via the common header.
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/moe_grouped_topk/device/kernels/dataflow/moe_gate_common_dataflow.hpp"
 
 void kernel_main() {
-    constexpr uint32_t cb_out_weights = get_named_compile_time_arg_val("cb_out_weights");
-    constexpr uint32_t cb_out_indices = get_named_compile_time_arg_val("cb_out_indices");
-    constexpr uint32_t cb_sigmoid_scores = get_named_compile_time_arg_val("cb_sigmoid_scores");
-    constexpr uint32_t cb_gathered_sigmoid = get_named_compile_time_arg_val("cb_gathered_sigmoid");
-    constexpr uint32_t cb_reduce_ones_scalar = get_named_compile_time_arg_val("cb_reduce_ones_scalar");
-    constexpr uint32_t cb_epsilon_scalar = get_named_compile_time_arg_val("cb_epsilon_scalar");
-    constexpr uint32_t cb_route_scale_scalar = get_named_compile_time_arg_val("cb_route_scale_scalar");
-    constexpr uint32_t cb_padding_config = get_named_compile_time_arg_val("cb_padding_config");
+    constexpr uint32_t cb_out_weights = dfb::out_weights;
+    constexpr uint32_t cb_out_indices = dfb::out_indices;
+    DataflowBuffer cb_sigmoid_scores(dfb::sigmoid_scores);
+    DataflowBuffer cb_gathered_sigmoid(dfb::gathered_sigmoid);
+    DataflowBuffer cb_reduce_ones_scalar(dfb::reduce_ones_scalar);
+    DataflowBuffer cb_epsilon_scalar(dfb::epsilon_scalar);
+    DataflowBuffer cb_route_scale_scalar(dfb::route_scale_scalar);
 
-    constexpr uint32_t scores_page_size = get_named_compile_time_arg_val("scores_page_size");
-    constexpr uint32_t weights_page_size = get_named_compile_time_arg_val("weights_page_size");
-    constexpr uint32_t indices_page_size = get_named_compile_time_arg_val("indices_page_size");
-    constexpr uint32_t experts = get_named_compile_time_arg_val("experts");
-    constexpr uint32_t width_tiles = get_named_compile_time_arg_val("width_tiles");
-    constexpr uint32_t tile_height = get_named_compile_time_arg_val("tile_height");
-    constexpr uint32_t tokens = get_named_compile_time_arg_val("tokens");
-    constexpr uint32_t n_activated_experts = get_named_compile_time_arg_val("n_activated_experts");
-    constexpr uint32_t n_activated_expert_tiles = get_named_compile_time_arg_val("n_activated_expert_tiles");
-    constexpr uint32_t packed_one_scalar = get_named_compile_time_arg_val("packed_one_scalar");
-    constexpr uint32_t packed_epsilon = get_named_compile_time_arg_val("packed_epsilon");
-    constexpr uint32_t packed_route_scale = get_named_compile_time_arg_val("packed_route_scale");
-    constexpr uint32_t seq_len_tiles = get_named_compile_time_arg_val("seq_len_tiles");
-    constexpr uint32_t remainder_tokens_per_tile = get_named_compile_time_arg_val("remainder_tokens_per_tile");
+    constexpr uint32_t scores_page_size = get_arg(args::scores_page_size);
+    constexpr uint32_t weights_page_size = get_arg(args::weights_page_size);
+    constexpr uint32_t indices_page_size = get_arg(args::indices_page_size);
+    constexpr uint32_t experts = get_arg(args::experts);
+    constexpr uint32_t width_tiles = get_arg(args::width_tiles);
+    constexpr uint32_t tile_height = get_arg(args::tile_height);
+    constexpr uint32_t tokens = get_arg(args::tokens);
+    constexpr uint32_t n_activated_experts = get_arg(args::n_activated_experts);
+    constexpr uint32_t n_activated_expert_tiles = get_arg(args::n_activated_expert_tiles);
+    constexpr uint32_t packed_one_scalar = get_arg(args::packed_one_scalar);
+    constexpr uint32_t packed_epsilon = get_arg(args::packed_epsilon);
+    constexpr uint32_t packed_route_scale = get_arg(args::packed_route_scale);
+    constexpr uint32_t seq_len_tiles = get_arg(args::seq_len_tiles);
+    constexpr uint32_t remainder_tokens_per_tile = get_arg(args::remainder_tokens_per_tile);
 
-    const uint32_t weights_addr = get_arg_val<uint32_t>(0);
-    const uint32_t indices_addr = get_arg_val<uint32_t>(1);
-    const uint32_t start_height_tile = get_arg_val<uint32_t>(2);
-    const uint32_t end_height_tile = get_arg_val<uint32_t>(3);
-    const uint32_t padding_config_addr = get_arg_val<uint32_t>(4);
+    const uint32_t start_height_tile = get_arg(args::start_height_tile);
+    const uint32_t end_height_tile = get_arg(args::end_height_tile);
 
-    constexpr auto weights_args = TensorAccessorArgs<0>();
-    constexpr auto indices_args = TensorAccessorArgs<weights_args.next_compile_time_args_offset()>();
-    constexpr auto padding_config_args = TensorAccessorArgs<indices_args.next_compile_time_args_offset()>();
+    const auto weights_accessor = TensorAccessor(tensor::weights);
+    const auto indices_accessor = TensorAccessor(tensor::indices);
 
-    const auto weights_accessor = TensorAccessor(weights_args, weights_addr, weights_page_size);
-    const auto indices_accessor = TensorAccessor(indices_args, indices_addr, indices_page_size);
-    const auto padding_config_accessor = TensorAccessor(padding_config_args, padding_config_addr);
-
-    // Optional padding awareness: when a per-device [num_real_tokens, pad_side] row is supplied
-    // (addr != 0), padded token rows have their output expert indices overwritten with the sentinel
+    // Optional padding awareness: when a per-device [num_real_tokens, pad_side] row is supplied,
+    // padded token rows have their output expert indices overwritten with the sentinel
     // (= experts), so downstream masked_bincount / dispatch / combine skip them.
     uint32_t num_real_tokens = 0xFFFFFFFF;  // default: no padding -> every row is real
     uint32_t pad_side = 0;
     Noc noc;
-    if (padding_config_addr != 0) {
-        CircularBuffer padding_config_cb(cb_padding_config);
-        padding_config_cb.reserve_back(1);
-        const uint32_t padding_config_l1_addr = padding_config_cb.get_write_ptr();
+#ifdef HAS_PADDING_CONFIG
+    {
+        const auto padding_config_accessor = TensorAccessor(tensor::padding_config);
+        Scratchpad<uint32_t> padding_config_scratch(scratch::padding_config);
         noc.async_read(
             padding_config_accessor,
-            padding_config_cb,
-            padding_config_cb.get_tile_size(),
+            padding_config_scratch,
+            padding_config_accessor.get_aligned_page_size(),
             {.page_id = 0},
             {.offset_bytes = 0});
         noc.async_read_barrier();
 
         volatile tt_l1_ptr uint32_t* padding_config_ptr =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(padding_config_l1_addr);
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cpu_l1_addr(padding_config_scratch));
         num_real_tokens = padding_config_ptr[0];
         pad_side = padding_config_ptr[1];
     }
+#endif
 
-    CircularBuffer out_indices_cb(cb_out_indices);
-    CircularBuffer out_weights_cb(cb_out_weights);
+    DataflowBuffer out_indices_cb(cb_out_indices);
+    DataflowBuffer out_weights_cb(cb_out_weights);
 
     // Scalars consumed by normalize_scores / scale on the compute kernel.
     generate_reduce_scalar(cb_reduce_ones_scalar, packed_one_scalar, n_activated_experts);
@@ -85,13 +78,8 @@ void kernel_main() {
         out_indices_cb.wait_front(1);
 
         // Gather the unbiased activated scores at the hash indices produced by the reader.
-        gather<
-            cb_out_indices,
-            cb_sigmoid_scores,
-            cb_gathered_sigmoid,
-            width_tiles,
-            n_activated_experts,
-            n_activated_expert_tiles>(tokens_per_tile);
+        gather<width_tiles, n_activated_experts, n_activated_expert_tiles>(
+            out_indices_cb, cb_sigmoid_scores, cb_gathered_sigmoid, tokens_per_tile);
 
         // Overwrite indices for padded token rows with SENTINEL = experts (num_routed_experts).
         if (num_real_tokens < tokens) {

@@ -25,6 +25,9 @@ struct OperationArguments {
     uint32_t m_tiles = 0;
     uint32_t grid_x = 0;
     uint32_t grid_y = 0;
+    // The first worker row of the rectangle. A standalone dispatch starts at row 0; the hybrid op starts below the
+    // rows it leaves to combine.
+    uint32_t origin_y = 0;
     bool read_x_at_offset = false;
     // Active-token band this op owns. An expert whose count falls outside [min, max] is
     // dropped like a zero count -- uniform across the grid, so it costs no CB traffic, no
@@ -48,6 +51,7 @@ struct OperationArguments {
         "m_tiles",
         "grid_x",
         "grid_y",
+        "origin_y",
         "read_x_at_offset",
         "min_active_tokens",
         "max_active_tokens",
@@ -63,6 +67,7 @@ struct OperationArguments {
             m_tiles,
             grid_x,
             grid_y,
+            origin_y,
             read_x_at_offset,
             min_active_tokens,
             max_active_tokens,
