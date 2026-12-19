@@ -150,9 +150,10 @@ class Layer:
             ttnn.deallocate(t)
         return y
 
-    def fused(self, x):
+    def fused(self, x, l1_handover=True):
         """MAGI-2's forward: a third of x gathered with the router scores, the rest with the routing index; the
-        combine and the reduce-scatter in one program."""
+        combine and the reduce-scatter in one program (l1_handover: the combine's rows to the reduce-scatter through
+        L1, else through DRAM)."""
         x3 = ttnn.reshape(x, [HEADS_PER_DEVICE, self.rows, D])
         x_a, x_b = ops.moe_pack_rows_split(x, SPLIT)
         args = {**self.ag_args(x_a), "num_workers_per_link": 2}
@@ -183,6 +184,7 @@ class Layer:
             topology=self.ccl.reduce_scatter_topology,
             num_batches=HEADS_PER_DEVICE,
             dtype=ttnn.bfloat16,
+            l1_handover=l1_handover,
         )
         for t in (y, index[3], routing_all):
             ttnn.deallocate(t)
@@ -245,6 +247,22 @@ def test_moe_layer_fused(mesh_device, device_params, rows):
     assert not failures, failures
 
 
+@pytest.mark.parametrize("rows", [512, 7264], ids=["rows512", "rows7264"])
+@pytest.mark.parametrize("mesh_device, device_params", GALAXY, indirect=["mesh_device", "device_params"])
+@pytest.mark.timeout(900)
+def test_moe_layer_fused_l1_handover(mesh_device, device_params, rows):
+    """The reduce-scatter's L1 input (reduce_scatter_minimal_async's input_staging, fed by the combine) and the
+    DRAM hand-over give the unfused ops' result bit for bit, alternating calls (each program from the cache)."""
+    layer = Layer(mesh_device, rows)
+    want = layer.to_host(layer.unfused(layer.x))
+    failures = []
+    for c, l1 in enumerate([True, False, True, False]):
+        if not torch.equal(layer.to_host(layer.fused(layer.x, l1_handover=l1)), want):
+            failures.append(f"call {c} l1_handover={l1}")
+    logger.info(f"rows {rows}: L1 / DRAM hand-over vs unfused differences: {failures or 'none'}")
+    assert not failures, failures
+
+
 @pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
 @pytest.mark.parametrize("weight_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bf16", "bf8"])
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
@@ -253,8 +271,9 @@ def test_moe_layer_fused(mesh_device, device_params, rows):
 @pytest.mark.timeout(900)
 def test_moe_layer_perf(mesh_device, device_params, rows, weight_dtype):
     layer = Layer(mesh_device, rows, weight_dtype)
-    ms = traced_ms(mesh_device, lambda: layer.fused(layer.x))
-    logger.info(f"MOE LAYER rows {rows} {weight_dtype}: {ms:.3f} ms per layer")
+    for l1 in (False, True):
+        ms = traced_ms(mesh_device, lambda: layer.fused(layer.x, l1_handover=l1))
+        logger.info(f"MOE LAYER rows {rows} {weight_dtype} l1_handover={l1}: {ms:.3f} ms per layer")
 
 
 @pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
@@ -289,7 +308,7 @@ def test_moe_back_perf(mesh_device, device_params, rows):
     def combine():
         return ops.moe_routed_combine(y, cri, routing_all, dtype=ttnn.bfloat16)
 
-    def back():
+    def back(l1_handover=True):
         return ops.moe_routed_combine_reduce_scatter(
             y,
             cri,
@@ -301,6 +320,7 @@ def test_moe_back_perf(mesh_device, device_params, rows):
             topology=layer.ccl.reduce_scatter_topology,
             num_batches=HEADS_PER_DEVICE,
             dtype=ttnn.bfloat16,
+            l1_handover=l1_handover,
         )
 
     def digest(t):
@@ -312,10 +332,13 @@ def test_moe_back_perf(mesh_device, device_params, rows):
             fn()
             ttnn.synchronize_device(mesh_device)
         return
-    sums = {"combine": digest(combine()), "back": digest(back())}
+    sums = {"combine": digest(combine()), "back": digest(back(False)), "back_l1": digest(back(True))}
     ms_c = traced_ms(mesh_device, combine)
-    ms_b = traced_ms(mesh_device, back)
+    ms_b = traced_ms(mesh_device, lambda: back(False))
+    ms_l1 = traced_ms(mesh_device, lambda: back(True))
     logger.info(
-        f"MOE STAGE rows {rows}: combine {ms_c:.3f} ms, combine+RS {ms_b:.3f} ms; "
-        f"checksums combine {sums['combine']} back {sums['back']}"
+        f"MOE STAGE rows {rows}: combine {ms_c:.3f} ms, combine+RS {ms_b:.3f} ms (DRAM hand-over), "
+        f"{ms_l1:.3f} ms (L1 hand-over); checksums combine {sums['combine']} back {sums['back']} "
+        f"back_l1 {sums['back_l1']}"
     )
+    assert sums["back"] == sums["back_l1"]

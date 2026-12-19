@@ -4,7 +4,6 @@
 
 #include "moe_routed_combine_reduce_scatter_device_operation.hpp"
 
-#include <cstdlib>
 #include <optional>
 #include <utility>
 
@@ -36,11 +35,6 @@ uint32_t combine_rows(const Tensor& combine_row_index) {
 // input_staging), not through the combined tensor in DRAM: STAGING_BUFFERS (ring step, batch) groups of two slices,
 // then the readers' progress page.
 constexpr uint32_t STAGING_BUFFERS = 2;
-// MOE_RS_STAGING=0: the combined tensor through DRAM as before (A/B switch, in the program hash)
-bool staging_enabled() {
-    const char* v = std::getenv("MOE_RS_STAGING");
-    return v == nullptr || v[0] != '0';
-}
 struct Staging {
     uint32_t group_pages;
     uint32_t progress_page;
@@ -89,7 +83,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     // The combine writes its rows in the order the ring reduce-scatter reads them (per ring step, per batch) and
     // signals each (step, batch) group, so the reduce-scatter starts on the first group instead of a whole batch.
     signaler->step_signals = true;
-    const bool staged = staging_enabled();
+    const bool staged = op.l1_handover;
     if (staged) {
         signaler->input_staging = out[3];
         signaler->staging_buffers = STAGING_BUFFERS;
@@ -271,7 +265,7 @@ ttsl::hash::hash_t MoeRoutedCombineReduceScatterDeviceOperation::compute_program
         rs.cluster_axis,
         rs.barrier_semaphore.has_value(),
         rs.num_workers_per_link,
-        staging_enabled(),
+        op.l1_handover,
         t);
 }
 
@@ -289,7 +283,8 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
     const GlobalSemaphore& barrier_semaphore,
     uint32_t num_links,
-    ttnn::ccl::Topology topology) {
+    ttnn::ccl::Topology topology,
+    bool l1_handover) {
     namespace pc = ttnn::operations::experimental::moe_block::per_core_routed_expert;
     using Op = pc::MoeRoutedCombineReduceScatterDeviceOperation;
     auto* device = combine_row_index.device();
@@ -331,7 +326,8 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
             ttnn::ccl::resolve_fp32_acc_compute_kernel_config(std::nullopt, output_dtype),
             device->shape(),
             device->get_view().get_fabric_node_ids()},
-        .num_batches = num_batches};
+        .num_batches = num_batches,
+        .l1_handover = l1_handover};
     return ttnn::device_operation::launch<Op>(op, t)[2];
 }
 

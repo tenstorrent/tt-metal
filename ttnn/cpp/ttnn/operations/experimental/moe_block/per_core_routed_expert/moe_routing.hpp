@@ -144,6 +144,7 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     uint32_t num_links = 1,
     ttnn::ccl::Topology topology = ttnn::ccl::Topology::Ring,
     uint32_t num_batches = 1,
-    const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt);
+    const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
+    bool l1_handover = true);
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
