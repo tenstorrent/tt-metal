@@ -459,6 +459,17 @@ and the experts wait for 16 records. Expected -2 to -3 us/program; measured:
 Sixteen concurrent bounding-box multicasts, each followed by a semaphore multicast, take ~60 us to drain. A single
 relayed multicast of the 2 KB table (the default) costs 2.3 us.
 
+Candidate all-gather at B=16 (RED op marks, in-step traces). The middle chips (1, 2) reach all candidates ~13 us after
+their own send, the end chips (0, 3) ~5 us after. Probe `NEMO_MOE_RED_XAFTER=1` (ebca8f6b450; job moe_xafter) sends
+the forward x only after the candidates are in. It changes nothing: the middle chips are at 64.9/65.1 -> 66.0/65.2 us,
+z bits are equal, and MoE in-step is 345.2 -> 343.1 us/program.
+
+The per-program candidate GWAIT varies from 0.1 to 26 us on every chip, and the x all-gather right after takes only
+1.7-2.6 us on the middle chips. So the wait is cross-chip skew: each chip's times count from its own program start,
+the middle chips enter the program earlier, and they wait for the end chips' candidates. The fabric's own share is
+the end chips' ~4-5 us against a ~3-4 us floor, a bound of about 1-2 us/program, so this item is dropped. The skew
+comes from the programs before the MoE.
+
 Whole step (moe_stepab, test_decode_step at b404fa1, both flags vs off): B=1 5.469 -> 5.309 ms/step (-0.16 ms, about
 28 x 5.7 us); B=16 20.92 -> 20.94 ms/step, so the standalone -12.7 us/program gives nothing in the step. KL and top-1
 were identical on every row (B=1 KL max 2.18e-3; B=16 KL mean 1.09e-3, max 9.28e-3, top-1 248/256).
