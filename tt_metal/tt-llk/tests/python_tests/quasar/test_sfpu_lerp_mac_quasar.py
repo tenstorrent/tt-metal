@@ -12,6 +12,7 @@ from helpers.llk_params import (
     DataCopyType,
     DestAccumulation,
     MathOperation,
+    PerfRunType,
     UnpackerEngine,
     format_dict,
 )
@@ -21,14 +22,17 @@ from helpers.param_config import (
     input_output_formats,
     parametrize,
 )
+from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_INDEX,
     DEST_SYNC,
+    LOOP_FACTOR,
     MATH_OP,
     NUM_FACES,
+    SFPU_TERNARY_SCALAR,
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
@@ -41,6 +45,25 @@ OPERAND_TILES = 3
 # One operand triple per Dest section: three sections walk the Dest banks 0 -> 1 -> 0 and rerun
 # the op's init over the state the previous section left.
 NUM_SECTIONS = 3
+# Scalar addcmul and addcdiv multiply src1 by, as an fp32 bit pattern (2.0f); the other ops ignore it.
+_SCALAR_VALUE_BITS = 0x40000000
+
+# Shared with perf_sfpu_lerp_mac_quasar.py, so the perf sweep is the functional one.
+SFPU_LERP_MAC_MATHOPS = [
+    MathOperation.SfpuLerp,
+    MathOperation.SfpuMac,
+    MathOperation.SfpuAddcmul,
+    MathOperation.SfpuAddcdiv,
+    MathOperation.SfpuSnakeBeta,
+]
+# Ops whose 16-bit Dest result is the correctly rounded golden: one multiply-add of bfloat16
+# operands, rounded to nearest even. addcdiv and snake_beta go through a Newton reciprocal and,
+# for snake_beta, a sine polynomial, so they take the format tolerance instead.
+_EXACT_16BIT_MATHOPS = (
+    MathOperation.SfpuLerp,
+    MathOperation.SfpuMac,
+    MathOperation.SfpuAddcmul,
+)
 
 # Quasar opcodes (top byte of the instruction word, ckernel_ops.h) the mac recording is made of.
 _TENSIX_MNEMONICS = {
@@ -84,9 +107,23 @@ def _operands(mathop: MathOperation, torch_format) -> tuple:
     if mathop == MathOperation.SfpuLerp:
         # Weight: inside (0, 1) and extrapolating past 1.
         src_c = uniform(0.25, 1.75)
-    else:
+    elif mathop == MathOperation.SfpuMac:
         # Addend of mac.
         src_c = uniform(16.0, 32.0)
+    elif mathop == MathOperation.SfpuAddcmul:
+        # Second factor of the product.
+        src_c = uniform(-8.0, 8.0)
+    elif mathop == MathOperation.SfpuAddcdiv:
+        # Divisor: both signs, magnitude held in [0.5, 4] away from the pole at 0.
+        sign = torch.where(torch.rand(count, generator=generator) < 0.5, -1.0, 1.0)
+        src_c = (sign * uniform(0.5, 4.0).float()).to(torch_format)
+    elif mathop == MathOperation.SfpuSnakeBeta:
+        # alpha in src_b scales the sine's argument; beta in src_c divides sin^2 and is held
+        # in [0.5, 2] away from the pole at 0.
+        src_b = uniform(-2.0, 2.0)
+        src_c = uniform(0.5, 2.0)
+    else:
+        raise ValueError(f"no operand domain for {mathop}")
     return src_a, src_b, src_c
 
 
@@ -144,13 +181,24 @@ def _mac_record_windows(math_elf) -> list:
 
 @pytest.mark.quasar
 @parametrize(
-    mathop=[MathOperation.SfpuLerp, MathOperation.SfpuMac],
+    mathop=SFPU_LERP_MAC_MATHOPS,
     formats_dest_acc=get_valid_formats_dest_acc(),
 )
-def test_sfpu_lerp_mac_quasar(mathop, formats_dest_acc):
-    """lerp and mac as the Compute API runs them: operands in Dest tiles 0, 1, 2, init after they
-    are staged, result over tile 0. mac's recorded replay body is also read back from the math ELF,
-    since its length is a hand-kept constant."""
+def test_sfpu_lerp_mac_quasar(
+    mathop,
+    formats_dest_acc,
+    *,
+    run_types=(PerfRunType.L1_TO_L1,),
+    loop_factor=1,
+    is_perf=False,
+    perf_report=None,
+):
+    """The ternary SFPU ops addcmul, addcdiv, lerp, mac and snake_beta as the Compute API runs
+    them: operands in Dest tiles 0, 1, 2, init after they are staged, result over tile 0. mac's
+    recorded replay body is also read back from the math ELF, since its length is a hand-kept
+    constant."""
+    if is_perf and perf_report is None:
+        raise ValueError("perf_report must be provided when is_perf=True")
     format_variant = formats_dest_acc
     assert isinstance(format_variant, QuasarSfpuVariant)
     formats = format_variant.formats
@@ -163,27 +211,31 @@ def test_sfpu_lerp_mac_quasar(mathop, formats_dest_acc):
 
     generate_golden = get_golden_generator(TernarySFPUGolden)
     golden_tensor = generate_golden(
-        mathop, src_a, src_b, src_c, 0, formats.output_format
+        mathop, src_a, src_b, src_c, _SCALAR_VALUE_BITS, formats.output_format
     )
 
-    configuration = TestConfig(
-        "sources/quasar/sfpu_lerp_mac_quasar_test.cpp",
-        formats,
-        templates=[
+    test_config_kwargs = {
+        "test_name": "sources/quasar/sfpu_lerp_mac_quasar_test.cpp",
+        "formats": formats,
+        "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop),
+            SFPU_TERNARY_SCALAR(_SCALAR_VALUE_BITS),
             DATA_COPY_TYPE(DataCopyType.A2D),
             UNPACKER_ENGINE_SEL(
                 UnpackerEngine.UnpDest if unpack_to_dest else UnpackerEngine.UnpA
             ),
             DEST_SYNC(),
         ],
-        runtimes=[
-            TILE_COUNT(tile_cnt_A),
+        "runtimes": [
+            # Result tiles (Dest sections): perf normalizes per result tile, as on
+            # Wormhole/Blackhole.
+            TILE_COUNT(NUM_SECTIONS),
             NUM_FACES(NUM_FACES_PER_TILE),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
         ],
-        variant_stimuli=StimuliConfig(
+        "variant_stimuli": StimuliConfig(
             src_A,
             formats.input_format,
             torch.zeros_like(src_a),
@@ -194,10 +246,17 @@ def test_sfpu_lerp_mac_quasar(mathop, formats_dest_acc):
             tile_count_res=NUM_SECTIONS,
             num_faces=NUM_FACES_PER_TILE,
         ),
-        unpack_to_dest=unpack_to_dest,
-        dest_acc=dest_acc,
+        "unpack_to_dest": unpack_to_dest,
+        "dest_acc": dest_acc,
+    }
+    configuration = create_test_or_perf_config(
+        is_perf=is_perf, run_types=run_types, test_config_kwargs=test_config_kwargs
     )
     format_variant.apply_formats(configuration.formats_config)
+
+    if is_perf:
+        configuration.run(perf_report)
+        return
 
     res_from_L1 = configuration.run().result
 
@@ -206,13 +265,16 @@ def test_sfpu_lerp_mac_quasar(mathop, formats_dest_acc):
     ), "Result tensor and golden tensor are not of the same length"
 
     res_tensor = torch.tensor(res_from_L1, dtype=format_dict[formats.output_format])
-    # A 16-bit Dest result is exact: the kernels round to nearest even, and one step off is inside
-    # the default tolerance.
+    # A 16-bit Dest result of a single multiply-add is exact: the kernels round to nearest even,
+    # and one step off is inside the default tolerance.
+    exact = (
+        formats.output_format == DataFormat.Float16_b and mathop in _EXACT_16BIT_MATHOPS
+    )
     assert passed_test(
         golden_tensor,
         res_tensor,
         formats.output_format,
-        max_ulp=0 if formats.output_format == DataFormat.Float16_b else None,
+        max_ulp=0 if exact else None,
     ), "Assert against golden failed"
 
     if mathop == MathOperation.SfpuMac:
