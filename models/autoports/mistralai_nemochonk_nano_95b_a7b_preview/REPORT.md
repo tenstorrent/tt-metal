@@ -1,4 +1,4 @@
-STATUS: current item: release candidate (RC) decode base 405b19b + bucket default ab84ad63efe; open RC blockers: TTFT jump with buckets on (framework), served L1 clash under the prefill compile flags (l1dump), GDP padding leak (gdp_padgold2) | started 2026-12-18T23:10Z | next: RC served job (API tests, bench, gpqa198, swe100 at B=16) | short evals done: gpqa10 10/10, swe-short 1/2 | decode DRAM util (b1, 32K): 0.703 (5.584 ms/step, decode_buckets6 at 405b19b)
+STATUS: current item: release candidate (RC) decode base 405b19b + bucket default ab84ad63efe; open RC blockers: TTFT jump with buckets on (framework), served L1 clash under the prefill compile flags (l1dump), (GDP padding: cleared, rounding) | started 2026-12-18T23:10Z | next: RC served job (API tests, bench, gpqa198, swe100 at B=16) | short evals done: gpqa10 10/10, swe-short 1/2 | decode DRAM util (b1, 32K): 0.703 (5.584 ms/step, decode_buckets6 at 405b19b)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -238,6 +238,15 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 00:5xZ padding is rounding, not a leak: gdp_padgold2 (93604ef) - GDP final state vs fp32, unpadded -> padded to
+  320/640/1280 rows: 7.649e-3 -> 7.629/7.629/7.606e-3 ([0,288)), 8.487e-3 -> 8.446e-3 ([0,64)); padded never worse,
+  legacy and RT identical. MQA side: KL between padded and unpadded comes from the SDPA k_chunk order (0 with equal
+  chunks, p0b_card3). The padded == unpadded check in tests/prefill_lengths stays at its 1e-3 bound and still
+  fails at 300+1500 (KL 4.4e-3, greedy 8/8 identical, warm_fill at 3191f49e657); recorded as a known rounding
+  difference, not loosened. warm_fill: cold warm-up 1221 s, served cases 0-2 new programs each (being named).
+  New defect (sampling agent, served_b16 log): one decode-trace re-capture after nearly every prefill (26 per 41,
+  ~48 ms each): +50 % on a 128-token TTFT and a 48 ms stall of every running user per arriving request; framework
+  agent on it with the TTFT-with-buckets item (ttft_buckets).
 - 00:15Z decode_buckets6 at 405b19b PASS: B=1 32K 5.584 ms/step (util 0.703), B=16 ctx 21 20.851 ms/step;
   bucket switching 1 -> 16 -> 1 KL mean 9.3e-5, top-1 54/54; residents 318.2 KB (B=1) / 190.2 KB (B=16) of 320.
   Bucket default ab84ad63efe. Defect found: TTFT with buckets 1.82 s vs 0.23 s (test_generator_trace), being dug.
