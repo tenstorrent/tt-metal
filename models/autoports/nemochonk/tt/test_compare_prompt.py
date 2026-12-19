@@ -302,6 +302,18 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(value["peer_reads"], (3, 3, 2))
             self.assertEqual(value["half_transport"], 3)
 
+    def test_team_schedules(self):
+        from .read_channels import available, team_schedules
+
+        cases = team_schedules()
+        self.assertEqual(cases["half_both"], cases["team_repeat"])
+        self.assertEqual(cases["team_three"], dict(cases["rank_pair"], route_team=216))
+        self.assertEqual(cases["team_four"], dict(cases["rank_pair"], route_team=288))
+        self.assertEqual(cases["team_sort"], dict(cases["rank_sort"], route_team=216))
+        for name, value in cases.items():
+            self.assertEqual(available()[name], value)
+            self.assertEqual(value["half_transport"], 3)
+
     def test_rank_schedules(self):
         from .read_channels import available, rank_schedules
 

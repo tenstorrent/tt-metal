@@ -169,6 +169,16 @@ def schedules():
             )
         },
         **{
+            f"team-{name}": (dict(columns, half_transport=3, norm_prefix=64, route_team=rows, **opts), 2, 128)
+            for name, rows, opts in (
+                ("three", 216, {}),
+                ("four", 288, {}),
+                ("sort", 216, dict(selector_schedule=(9, 1, 0))),
+                ("overlap", 216, dict(selector_schedule=(9, 1, 0), projection_overlap=3)),
+                ("unroll", 216, dict(selector_schedule=(13, 1, 0))),
+            )
+        },
+        **{
             f"rank-{name}": (dict(settings, early_odd=16, half_transport=3, norm_prefix=64, **opts), 2, 128)
             for name, settings, opts in (
                 ("base", replica, {}),

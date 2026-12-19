@@ -460,6 +460,7 @@ def main():
             "triple",
             "partial",
             "rank",
+            "team",
             "ready",
             "paths",
             "columns",

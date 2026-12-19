@@ -361,6 +361,12 @@ inline void paired_columns(uint32_t index) {
             const auto ready = start + step == batch ? (batch + n - 1) / n : (start + step) / n;
             for (uint32_t p = start / n; p < ready; ++p) {
                 signal(shared + shared_workers, 56, 4 + p / route_slice::slots, 1u << route_slice::shift(p));
+#ifdef NEMO_ROUTE_TEAM
+                // The helper's low counters still belong to TP reception
+                // and expansion. Each helper has four free high words.
+                static_assert(helpers == 16 && helpers + 56 == route_slice::selectors);
+                signal(workers, helpers, 12 + p / route_slice::slots, 1u << route_slice::shift(p));
+#endif
             }
         }
     }

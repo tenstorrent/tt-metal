@@ -66,7 +66,14 @@ void route_rows() {
     auto bias = TensorAccessor(a, get_arg_val<uint32_t>(base_arg + 2), 2048);
     auto scores = TensorAccessor(a, get_arg_val<uint32_t>(base_arg + 3), 2048);
     auto selected = TensorAccessor(a, get_arg_val<uint32_t>(base_arg + 4), 128);
+#ifdef NEMO_ROUTE_HELPER
+    // CB21 holds three 2048-byte pages. The TP writer uses
+    // neither the old serial selector nor the expert-sum scratch.
+    static_assert(rows == 4096 && base_arg == 0 && NEMO_ROUTE_TEAM && NEMO_GATE_PANELS);
+    const uint32_t scratch = get_write_ptr(21);
+#else
     const uint32_t scratch = get_write_ptr(22);
+#endif
     noc_async_read(bias.get_noc_addr(0), scratch, 2048);
     auto record = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + 4096);
     for (uint32_t i = 0; i < 32; ++i) {
@@ -78,6 +85,11 @@ void route_rows() {
 #endif
 #ifdef NEMO_STREAM_PLAN
     constexpr uint32_t chunk = route_slice::release;
+#ifdef NEMO_ROUTE_TEAM
+    constexpr uint32_t stride = route_slice::selectors;
+#else
+    constexpr uint32_t stride = 56;
+#endif
 #ifdef NEMO_SHORT_ROUTE
     static_assert(rows == 128 && chunk == 56);
     constexpr uint32_t primary = NEMO_SHORT_ROUTE == 1 ? 112 : 56;
@@ -87,13 +99,18 @@ void route_rows() {
 #endif
 #ifdef NEMO_GATE_PANELS
         static_assert(rows <= route_slice::rows * 4 * route_slice::slots);
-        static_assert(rows <= chunk * 4 * route_slice::slots && chunk % 56 == 0);
+        static_assert(rows <= chunk * 4 * route_slice::slots && chunk % stride == 0);
         const uint32_t p = base / chunk;
-        auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4 + p / route_slice::slots));
+#ifdef NEMO_ROUTE_HELPER
+        constexpr uint32_t gate = 12;
+#else
+        constexpr uint32_t gate = 4;
+#endif
+        auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(gate + p / route_slice::slots));
         noc_semaphore_wait_min(flag, 16u * route_slice::prefix(p));
 #endif
         const uint32_t end = base + chunk < rows ? base + chunk : rows;
-        for (uint32_t row = base + first; row < end; row += 56) {
+        for (uint32_t row = base + first; row < end; row += stride) {
 #else
     for (uint32_t row = first; row < rows; row += 56) {
 #endif
@@ -129,9 +146,16 @@ void route_rows() {
 #else
         const uint32_t batch = base / chunk;
 #endif
+#ifdef NEMO_ROUTE_TEAM
+        // All selectors acknowledge even an empty residue in the tail.
+        noc_semaphore_inc(
+            get_noc_addr(planner >> 16, planner & 65535, get_semaphore(route_slice::ready_word(batch))),
+            route_slice::ready_bit(batch));
+#else
         noc_semaphore_inc(
             get_noc_addr(planner >> 16, planner & 65535, get_semaphore(8 + batch / route_slice::slots)),
             1u << route_slice::shift(batch));
+#endif
     }
 #else
     noc_semaphore_inc(get_noc_addr(planner >> 16, planner & 65535, get_semaphore(4)), 1);

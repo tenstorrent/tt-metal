@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-// The gate has 16 producers, and the planner has 56. A six-bit field
-// holds every arrival without carrying into the preceding panel. Wait
+// The gate has 16 producers and the ordinary planner has 56. Wait
 // for a full prefix of fields, so later arrivals cannot mask a miss.
 namespace route_slice {
 #ifdef NEMO_ROUTE_ROWS
@@ -19,6 +18,17 @@ static_assert(rows % 56 == 0 && rows * 4 * slots >= 2048);
 // workers can retire its first row as soon as two gate tiles finish.
 static_assert(rows == 224 && slots == 4);
 constexpr uint32_t release = 56;
+#elif defined(NEMO_ROUTE_TEAM)
+// Keep five six-bit gate counts per word. The planner needs a
+// separate byte per release for the larger selector team.
+constexpr uint32_t selectors = 72;
+constexpr uint32_t release = NEMO_ROUTE_TEAM;
+static_assert(rows == 280 && slots == 5 && (release == 216 || release == 288));
+static_assert(release % selectors == 0 && 4096 <= release * slots * 4);
+constexpr uint32_t ready_word(uint32_t p) { return 8 + p / 4; }
+constexpr uint32_t ready_bit(uint32_t p) { return 1u << (8 * (3 - p % 4)); }
+constexpr uint32_t ready_count(uint32_t p) { return selectors * (0x01010101u & ~(ready_bit(p) - 1u)); }
+static_assert(ready_word((4096 - 1) / release) <= 12);
 #elif defined(NEMO_FRONT_GATE)
 // Four complete 56-row waves fit in seven gate tiles. Nineteen
 // releases use the existing twenty six-bit fields at T4096.

@@ -93,6 +93,11 @@ void kernel_main() {
         const uint32_t end = base + chunk < rows ? base + chunk : rows;
 #ifdef NEMO_STREAM_PLAN
         const uint32_t batch = base / chunk;
+#ifdef NEMO_ROUTE_TEAM
+        static_assert(rows == 4096 && NEMO_PLAN_WORKERS == 56);
+        auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(route_slice::ready_word(batch)));
+        noc_semaphore_wait_min(ready, route_slice::ready_count(batch));
+#else
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + batch / route_slice::slots));
 #if NEMO_SCORE_L1 == 2
         static_assert(rows == 128 && chunk == 32 && route_slice::slots == 4);
@@ -104,6 +109,7 @@ void kernel_main() {
         noc_semaphore_wait_min(ready, 56 * route_slice::prefix(batch) - final_adjust);
 #else
         noc_semaphore_wait_min(ready, 56 * route_slice::prefix(batch));
+#endif
 #endif
         if (!base) {
             events::stamp(1);

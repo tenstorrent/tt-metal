@@ -472,6 +472,23 @@ def ready_schedules():
     }
 
 
+def team_schedules():
+    """Use the sixteen TP helper readers for concurrent T4096 expert selection."""
+    cases = rank_schedules()
+    pair, fast = cases["rank_pair"], cases["rank_sort"]
+    return {
+        "half_both": cases["half_both"],
+        "rank_pair": pair,
+        "rank_sort": fast,
+        "team_three": dict(pair, route_team=216),
+        "team_four": dict(pair, route_team=288),
+        "team_sort": dict(fast, route_team=216),
+        "team_overlap": dict(fast, route_team=216, projection_overlap=3),
+        "team_unroll": dict(cases["rank_unroll"], route_team=216),
+        "team_repeat": cases["half_both"].copy(),
+    }
+
+
 def rank_schedules():
     """T4096 selector and planner handoff with the half-panel TP schedule."""
     half = half_schedules()["half_both"]
@@ -646,6 +663,7 @@ def available():
         **half_schedules(),
         **partial_schedules(),
         **rank_schedules(),
+        **team_schedules(),
         **ready_schedules(),
         **path_schedules(),
         **triple_schedules(),

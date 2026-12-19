@@ -150,6 +150,7 @@ class Prompt:
     projection_lead = 0
     steady_projection = 0
     routing = 0
+    route_team = 0  # Rows per release on the 72-selector T4096 path.
     selector_schedule = ()  # Q25 mode, simultaneous loads, direct planner copy
     diagonals = 0
     route_rows = None
@@ -227,6 +228,7 @@ class Prompt:
             "lane_reuse",
             "lane_drain",
             "partial_rows",
+            "route_team",
             "selector_schedule",
             "peer_reads",
             "peer_paths",
@@ -685,6 +687,13 @@ class Prompt:
             assert not (self.stream_groups or self.triple_queue or self.group_batch or self.push_w1)
             stages, shift = self.peer_schedule
             assert stages in (0, 1, 2, 3, 7) and shift in (0, 1, 2, 3) and (stages or shift)
+        if self.route_team:
+            assert self.route_team in (216, 288) and rows == 4096 and self.local_plans
+            assert self.h == 16 and self.packed_split and self.overlap_sum and self.expanded_l1 and self.stream_tail
+            assert self.pair_columns == 3 and self.front_gate and self.half_transport == 3 and self.gate_readers == 2
+            assert self.peer_reads == (3, 3, 2) and self.prefer_lane == 4 and self.lane_reuse == 96
+            assert not (self.cast_layout or self.assist_input or self.residual_stream or self.fourth_start)
+            assert not self.selector_schedule or self.selector_schedule in ((9, 1, 0), (13, 1, 0))
         if self.selector_schedule:
             assert rows == 4096 and not self.routing and len(self.selector_schedule) == 3
             mode, loads, direct = self.selector_schedule
@@ -1415,11 +1424,39 @@ class Prompt:
             for k in ks:
                 if Path(k.kernel_source).name == "partition_io.cpp":
                     k.defines = [*k.defines, ("NEMO_FEED", str(self.feed))]
+        if self.route_team:
+            # Parallel routing leaves each TP helper's NCRISC and CB21
+            # free. Only the original 56 workers receive the lane lists.
+            helpers = ttnn.RuntimeArgs()
+            planner = coords(self.mesh, [self.plan])[0]
+            for i, c in enumerate(self.helpers):
+                helpers[c.x][c.y] = [
+                    56 + i,
+                    planner,
+                    l.router.bias.buffer_address(),
+                    v["scores"].buffer_address(),
+                    v["selected"].buffer_address(),
+                ]
+            shape = [0, 0, self.rows, self.h, self.links, *ttnn.TensorAccessorArgs(v["scores"]).get_compile_time_args()]
+            reader = kernel(
+                "helper_route.cpp", ranges(self.helpers), ttnn.ReaderConfigDescriptor(), shape, helpers, moe=True
+            )
+            reader.defines = [
+                *reader.defines,
+                ("NEMO_GATE_PANELS", "1"),
+                ("NEMO_STREAM_PLAN", "1"),
+                ("NEMO_FRONT_GATE", "1"),
+                ("NEMO_ROUTE_ROWS", str(self.route_rows)),
+            ]
+            ks.append(reader)
+            for k in ks:
+                if role(k) in {"plan.cpp", "exchange.cpp", "weights.cpp", "helper_route.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_ROUTE_TEAM", str(self.route_team))]
         if self.routing:
             # The same Q25 probabilities are used in both the parallel
             # projection workers and the short prompt row helper.
             for k in ks:
-                if role(k) in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:
+                if role(k) in {"weights.cpp", "exchange.cpp", "wide_io.cpp", "helper_route.cpp"}:
                     k.defines = [*k.defines, ("NEMO_MOE_SCHEDULE", str(self.routing << 21))]
         if self.selector_schedule and self.selector_schedule[1] == 4:
             for k in ks:
