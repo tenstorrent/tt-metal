@@ -128,7 +128,7 @@ def mm_config(m, k, n, sh, sw, gx, gy):
 def subblock(m, n):
     """The largest output subblock (h * w <= 4 with fp32 accumulation) dividing the block."""
     best = (1, 1)
-    for h, w in itertools.product((1, 2, 4), (1, 2, 4)):
+    for h, w in itertools.product((2, 1, 4), (2, 1, 4)):
         if h * w <= 4 and m % h == 0 and n % w == 0 and h * w > best[0] * best[1]:
             best = (h, w)
     return best
@@ -251,7 +251,7 @@ def _mmrs_sweep(b, name, kl, n, candidates):
             "config": mm_config(mb, kb, nb, sh, sw, 12, gy),
             "num_buffers_per_channel": None,
             "chunk_width_in_mm_blocks": cw,
-            "num_workers_per_link": workers,
+            "num_workers_per_link": workers or (10 - gy) * 12 // (2 * b.ccl.num_links) - 1,  # get_params' default
             "mm_window_blocks": window,
         }
         tag = f"mmrs {name} grid 12x{gy} workers {workers} blocks ({mb},{kb},{nb}) sub ({sh},{sw}) cw {cw} window {window}"
@@ -293,6 +293,6 @@ def test_rlin_mmrs_sweep(mesh_device, precision, linear):
     kl, n = {"proj": PROJ, "down": DOWN, "down88": (2816, 4096)}[linear]
     kbs = (2, 4, 8) if linear != "down" else (1, 2)
     cands = [(8, None, mb, kb, nb, cw, win) for mb in (4, 6, 8) for kb in kbs for nb in (4, 8, 16)
-             for cw, win in ((1, 2), (2, 2), (1, None))]  # fmt: skip
-    cands += [(8, 3, 6, kbs[-1], 8, 1, 2), (7, None, 8, kbs[-1], 8, 1, 2), (7, 8, 8, kbs[-1], 8, 1, 2)]
+             for cw, win in ((1, 2), (2, 2))]  # fmt: skip
+    cands += [(gy, None, mb, kbs[-1], nb, 1, win) for gy in (7, 8) for mb in (6, 8) for nb in (8, 16) for win in (5, None)]
     _mmrs_sweep(b, linear, kl, n, cands)
