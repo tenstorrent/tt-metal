@@ -116,7 +116,9 @@ void kernel_main() {
     if constexpr (role != expert) {
         compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
 #if NEMO_MOE_STRIPE
+#if !(NEMO_ROUTE_INPUT & 2)
         cb_wait_front(0, activation_offset + groups * reader_tiles);
+#endif
 #ifdef NEMO_BATCH_AHEAD
         constexpr uint32_t prefix = NEMO_BATCH_AHEAD;
         cb_wait_front(31, prefix);
@@ -125,6 +127,9 @@ void kernel_main() {
 #endif
         cb_wait_front(1, 96 - prefix);
         for (uint32_t g = 0; g < groups; ++g) {
+#if NEMO_ROUTE_INPUT & 2
+            cb_wait_front(0, (g + 1) * reader_tiles);
+#endif
             matmul_init(0, 1);
             tile_regs_acquire();
 #ifdef NEMO_BATCH_AHEAD

@@ -27,6 +27,15 @@ struct Markers {
     }
     inline uint32_t cycles() { return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
     inline void mark(uint32_t i) { data[i] = cycles(); }
+#ifdef NEMO_GDP_CADENCE
+    // Helpers and TP senders have one private 2 KiB marker CB per
+    // processor. Keep the summary intact and fill seven 64-wave strips.
+    inline void wave(uint32_t event, uint32_t row) { mark(64 + event * 64 + row / 64); }
+    template <class Args>
+    inline void save_waves(const Args& args, uint32_t id, uint32_t fields = 7) {
+        write(args, NEMO_GDP_CADENCE + 28 * id, 4, 4 * fields);
+    }
+#endif
     inline void clear_totals(uint32_t first) {
         for (uint32_t i = first; i < 16; ++i) {
             data[i] = 0;

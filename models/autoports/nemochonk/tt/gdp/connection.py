@@ -7,7 +7,7 @@ from ..dense import BF16, coords
 from ..dense import ring as fabric
 from .mixer import Sync, allocate, row_offset_bytes
 from .op import FP32, HERE
-from .prefill_op import cb, compute_config, core_set
+from .prefill_op import cadence, cb, compute_config, core_set
 
 
 class Port:
@@ -205,6 +205,9 @@ class Boundary:
             assert self.lagged_output and not self.wave128 and not self.extra_lag and not self.entry_ahead
             assert not self.tp_profile or (self.profile is not None and rows in (2048, 4096))
         panel_flags = [("NEMO_GDP_PANELS", "1")] if self.panels else []
+        if cadence(self.profile):
+            assert self.streaming and self.helper_down and self.panels and self.blocks and self.rowwise
+            assert n == 32 and len(self.senders) == 2 and rows == 4096
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(HERE / "connection" / "io.cpp"),
@@ -225,6 +228,7 @@ class Boundary:
                 + ([("NEMO_ROLLING_ENTRY", "1")] if self.rotate_entry and rows > 2048 else [])
                 + ([("NEMO_SKIP_DIAGNOSTICS", "1")] if self.skip_diagnostics else [])
                 + ([("NEMO_COMBINE_PIPELINE", "1")] if self.combine_pipeline else [])
+                + cadence(self.profile)
                 + ([("NEMO_L1_X", "1")] if self.local_x is not None else [])
                 + ([("NEMO_PROFILE", str(self.profile.buffer_address()))] if self.profile is not None else []),
                 config=ttnn.ReaderConfigDescriptor(),
@@ -278,6 +282,7 @@ class Boundary:
                     + ([("NEMO_LOCAL_W2", "1")] if self.local_w2 else [])
                     + (
                         [("NEMO_PROFILE", str(self.profile.buffer_address())), ("NEMO_TIMED_READER", "1")]
+                        + cadence(self.profile)
                         if self.tp_profile
                         else []
                     ),
@@ -338,6 +343,7 @@ class Boundary:
             profile_args = []
             if self.tp_profile:
                 stream_flags.append(("NEMO_PROFILE", str(self.profile.buffer_address())))
+                stream_flags.extend(cadence(self.profile))
                 profile_args = ttnn.TensorAccessorArgs(self.profile).get_compile_time_args()
             batch_flag = "NEMO_GDP_PUBLISH" if self.streaming else "NEMO_DSA_PUBLISH"
             for rank in range(4):

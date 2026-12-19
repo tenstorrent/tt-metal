@@ -138,6 +138,10 @@ void kernel_main() {
         stamps.mark(Markers::detail);
 #endif
         if (pass || pipeline_both) {
+#if defined(NEMO_GDP_CADENCE) && defined(NEMO_HELPER_DOWN)
+            static_assert(first == 1 && stop == 2);
+            stamps.wave(0, 0);
+#endif
             await_panel(sync, m / 2);
         } else
 #endif
@@ -154,12 +158,18 @@ void kernel_main() {
             }
 #endif
             if ((pass || pipeline_both) && start) {
+#if defined(NEMO_GDP_CADENCE) && defined(NEMO_HELPER_DOWN)
+                stamps.wave(0, start);
+#endif
                 const uint32_t last = start / 64 + m / 2;
                 stamps.accumulate(13, [&]() { await_panel(sync, last * 64 <= rows ? last : (rows + 63) / 64); });
             }
 #endif
 #ifdef NEMO_PANEL_DETAIL
             stamps.mark(Markers::detail + panels + panel);
+#endif
+#if defined(NEMO_GDP_CADENCE) && defined(NEMO_HELPER_DOWN)
+            stamps.wave(1, start);
 #endif
 #ifdef NEMO_TILED_X
             if (pass == 0) {
@@ -222,12 +232,23 @@ void kernel_main() {
 #endif
 #endif
                 for (uint32_t col = 0; col < up; col += columns_per_slice) {
+#ifdef NEMO_GDP_CADENCE
+                    static_assert(up == 4 && columns_per_slice == 2 && NEMO_PANEL_DETAIL == 32);
+                    if (col) {
+                        stamps.mark(384 + panel);
+                    }
+#endif
 #if defined(NEMO_NEIGHBOR_X) && NEMO_NEIGHBOR_X == 1
                     if (col == 2) {
                         noc_semaphore_wait_min(peer_ready, 1 + start / 128);
                     }
 #endif
                     for (uint32_t step = 0; step < 8; ++step) {
+#ifdef NEMO_GDP_CADENCE
+                        if (!col && (step == 1 || step == 2)) {
+                            stamps.mark(320 + (step - 1) * 32 + panel);
+                        }
+#endif
 #if defined(NEMO_NEIGHBOR_X) && NEMO_NEIGHBOR_X >= 2
                         // Mode 3 starts both peers on block 0 directly from
                         // the helpers. Other pairs cache their own half first.
@@ -375,6 +396,9 @@ void kernel_main() {
                     }
                 }
 #ifdef NEMO_AHEAD_X
+#ifdef NEMO_GDP_CADENCE
+                stamps.mark(416 + panel);
+#endif
                 const uint32_t next = start + 128;
                 const uint32_t required = next + 128 <= rows ? next / 64 + 2 : (rows + 63) / 64;
 #ifdef NEMO_OVERLAP_X
@@ -516,6 +540,9 @@ void kernel_main() {
                 stamps.mark(event + 1);
             }
 #ifdef NEMO_PACK_STRIPES
+#if defined(NEMO_GDP_CADENCE) && defined(NEMO_HELPER_DOWN)
+            stamps.wave(2, start);
+#endif
 #ifdef NEMO_PANEL_DETAIL
             stamps.mark(Markers::detail + 2 * panels + panel);
 #endif
@@ -539,6 +566,9 @@ void kernel_main() {
             for (uint32_t i = 0; i < m; ++i) {
 #ifndef NEMO_PAIR_PUBLISH
                 stamps.accumulate(14, [&]() { cb_wait_front(stripe, cols); });
+#if defined(NEMO_GDP_CADENCE) && defined(NEMO_HELPER_DOWN)
+                stamps.wave(3 + i, start);
+#endif
 #endif
 #ifdef NEMO_PANEL_DETAIL
                 if (!i) {
@@ -637,6 +667,9 @@ void kernel_main() {
                 stamps.mark(event + 3);
             }
 #ifdef NEMO_GDP_EDGES
+#if defined(NEMO_GDP_CADENCE) && defined(NEMO_HELPER_DOWN)
+            stamps.wave(5, start);
+#endif
 #if defined(NEMO_GDP_STREAM) && defined(NEMO_PROFILE)
             // Streamed projections have disjoint workers. Sample every
             // quarter in the event slots belonging to the other pass.
@@ -677,6 +710,9 @@ void kernel_main() {
 #ifdef NEMO_PANEL_DETAIL
             stamps.mark(Markers::detail + 5 * panels + panel);
 #endif
+#if defined(NEMO_GDP_CADENCE) && defined(NEMO_HELPER_DOWN)
+            stamps.wave(6, start);
+#endif
 #elif defined(NEMO_GDP_PANELS)
             if (!pass) {
                 publish_panel(sync, 1 + start / 64);
@@ -698,11 +734,17 @@ void kernel_main() {
     }
 #ifdef NEMO_HELPER_DOWN
     stamps.write(args, index + 96);
+#ifdef NEMO_GDP_CADENCE
+    stamps.save_waves(args, 32 + index);
+#endif
 #else
     stamps.write(args, index);
 #ifdef NEMO_PANEL_DETAIL
     constexpr uint32_t pages = 6 * NEMO_PANEL_DETAIL / 16;
     stamps.write(args, Markers::w1_page + index * pages, Markers::detail / 16, pages);
+#ifdef NEMO_GDP_CADENCE
+    stamps.write(args, NEMO_GDP_CADENCE + 68 * 28 + 8 * index, 320 / 16, 8);
+#endif
 #ifdef NEMO_W1_STALLS
     stamps.write(args, Markers::stalls_page + index, 7, 1);
 #endif

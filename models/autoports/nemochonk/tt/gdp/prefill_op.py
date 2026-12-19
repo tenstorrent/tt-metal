@@ -12,6 +12,13 @@ from .prefill_cases import masks, solve_masks
 # 128 summary, 480 W1, 40 preparation, 60 scan reads, 36 scan writes.
 PROFILE_ROWS = 744
 STALL_ROWS = PROFILE_ROWS + 40
+# Two processors on each of 32 helpers and 2 senders, 7 markers × 64 waves.
+# Reserve another 4 × 32 timestamps for each of up to 40 W1 workers.
+CADENCE_ROWS = STALL_ROWS + 68 * 28 + 40 * 8
+
+
+def cadence(profile):
+    return [("NEMO_GDP_CADENCE", str(STALL_ROWS))] if profile is not None and profile.shape[0] == CADENCE_ROWS else []
 
 
 def constants(mesh):

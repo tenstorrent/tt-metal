@@ -263,6 +263,7 @@ class MoE:
     dual = False
     fast_dual = False
     stripe_unpack = 0
+    route_input = 0
     batch_unpack = None
     dual_phases = 4
     input_phases = 4

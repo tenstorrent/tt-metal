@@ -19,7 +19,40 @@ from .check import verify
 from .check_connection import upload
 from .connection import Exchange
 from .mixer import WINDOW, ProjectionPair, allocate
-from .prefill_op import PROFILE_ROWS, STALL_ROWS
+from .prefill_op import CADENCE_ROWS, PROFILE_ROWS, STALL_ROWS
+
+
+def report_cadence(us, rank, stamps, tp_profile):
+    """Compare last completions, retaining the individual 64-row wave times for dependency analysis."""
+    workers = len(stamps)
+    events = us[STALL_ROWS : STALL_ROWS + 68 * 28].reshape(68, 7, 64)
+    extra = us[STALL_ROWS + 68 * 28 : STALL_ROWS + 68 * 28 + workers * 8].reshape(workers, 4, 32)
+
+    def timeline(name, names, samples):
+        assert samples.shape[1] == len(names.split())
+        assert (samples.diff(dim=1) >= 0).all(), (rank, name)
+        assert samples.min() > -100 and samples.max() < 100000, (rank, name)
+        last = samples.amax(0).T
+        steady = last[len(last) // 8 : -len(last) // 8]
+        gaps = steady.diff(dim=1).mean(0)
+        period = steady[:, -1].diff().mean()
+        print(
+            f"rank {rank} {name} mean period {period:.3f} us between events {names}",
+            (gaps * 100).round().div(100).tolist(),
+        )
+        print(f"rank {rank} {name} latest us", (last * 10).round().div(10).tolist())
+
+    timeline("entry64", "start mixed released", events[:32, :3])
+    timeline(
+        "W1_128",
+        "start ready local paired second_pair last_read prefetched computed written released",
+        torch.cat([stamps[:, :2], extra, stamps[:, 2:]], dim=1),
+    )
+    timeline("W2_64", "start scan_ready fetched packed0 packed1 written released", events[32:64])
+    if tp_profile:
+        timeline("pull64", "start ready first last", events[64:66, :4])
+        timeline("send64", "start credit heartbeat first last", events[66:68, :5])
+    timeline("exit64", "start first second written", events[:32, 3:])
 
 
 def report(tape, workers, detail, rows, tp_profile=False):
@@ -73,6 +106,8 @@ def report(tape, workers, detail, rows, tp_profile=False):
             )
         if len(us) >= PROFILE_ROWS:
             stamps = us[128 : 128 + 6 * workers * pages].reshape(workers, 6, panels)
+            if len(us) == CADENCE_ROWS:
+                report_cadence(us, rank, stamps, tp_profile)
             # Report the worker whose last output write landed latest
             # on each panel. The barrier re-synchronizes them afterwards.
             final = stamps[:, 4].argmax(0)
@@ -155,7 +190,9 @@ def verify_shadows(layer, index):
 
 
 @torch.inference_mode()
-def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=False, stalls=False, tp=None):
+def check(
+    mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=False, stalls=False, tp=None, cadence=False
+):
     folder = Path(os.environ["TT_METAL_HOME"]) / "models/autoports/nemochonk/reference/_local/short"
     gold = torch.load(folder / f"layer_{layer_id:02d}.pt", weights_only=True, mmap=True)
     assert rows >= WINDOW
@@ -176,16 +213,23 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=Fals
     cache = layer.stage.history, layer.stage.state
     exchange = Exchange(mesh, links=2).reserve(rows)
     tape = None
+    if cadence:
+        # Four columns per W1 worker, paired K slices and the streamed
+        # helper geometry. Joint reads can skip a measured K step.
+        assert rows == 4096 and not stalls and (not layer.bfp8 or layer.shadow_v)
+        assert mode & 8184 == 8184 and not mode & 4 and mode & 1048576 and mode & 2097152
+        assert (mode >> 27) & 3 == 2 and mode & (1 << 39) and not mode & (3 << 54)
+        profile = True
     if stalls:
         assert (mode >> 27) & 3 == 2 and mode & 1048576 and not mode & (1 << 42) and (not layer.bfp8 or layer.shadow_v)
         profile = True
     if profile:
         assert mode & 65536 and rows in (2048, 4096)
+        records = (
+            STALL_ROWS if stalls else PROFILE_ROWS if mode & 262144 and (not layer.bfp8 or layer.shadow_v) else 128
+        )
         tape = ttnn.empty(
-            [
-                STALL_ROWS if stalls else PROFILE_ROWS if mode & 262144 and (not layer.bfp8 or layer.shadow_v) else 128,
-                16,
-            ],
+            [CADENCE_ROWS if cadence else records, 16],
             device=mesh,
             dtype=ttnn.int32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -269,6 +313,11 @@ def main():
     parser.add_argument("--piece-mode", type=int, help="Control mode used for separate smaller replays")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument(
+        "--cadence",
+        action="store_true",
+        help="Measure streamed T4096 helpers and W1. Add --tp control to include TP senders.",
+    )
+    parser.add_argument(
         "--tp",
         nargs="+",
         choices=ProjectionPair.tp_plans,
@@ -302,7 +351,17 @@ def main():
         for mode in args.mode:
             for tp in args.tp or [None]:
                 check(
-                    mesh, ckpt, args.layer, args.rows, mode, args.piece, args.piece_mode, args.profile, args.stalls, tp
+                    mesh,
+                    ckpt,
+                    args.layer,
+                    args.rows,
+                    mode,
+                    args.piece,
+                    args.piece_mode,
+                    args.profile,
+                    args.stalls,
+                    tp,
+                    args.cadence,
                 )
     finally:
         ttnn.close_mesh_device(mesh)

@@ -125,6 +125,11 @@ class Group:
         capture = getattr(layer, "gate_capture", None) if role == GATE else None
         if capture is not None:
             assert striped
+        route_input = layer.route_input if rows == 16 and role in (GATE, LATENT) else 0
+        if route_input:
+            assert striped and layer.dual and layer.correction and not layer.half_row
+            assert route_input in (1, 2, 3, 5, 6, 7)
+            route_input = 0 if role == LATENT and route_input & 4 else route_input & 3
         correction = layer.correction and role == GATE
         columns = 192 if correction else 96
 
@@ -214,6 +219,7 @@ class Group:
                 + ([("NEMO_FAST_DUAL", "1")] if dual and layer.fast_dual else [])
                 + ([("NEMO_MOE_ALIAS_INPUT", "1")] if alias and not dual else [])
                 + ([("NEMO_MOE_STRIPE", "1")] if striped else [])
+                + ([("NEMO_ROUTE_INPUT", str(route_input))] if route_input and name != "weight" else [])
                 + ([("NEMO_BATCH_AHEAD", str(ahead.pages))] if ahead is not None else [])
                 + (
                     [("NEMO_ROW_ACTIVATION", "1")]

@@ -57,6 +57,10 @@ void kernel_main() {
         // bursts to 32 local rows. Reset only after all epochs arrived.
         constexpr uint32_t burst = 32;
         if ((i / links) % burst == 0) {
+#ifdef NEMO_GDP_CADENCE
+            static_assert(links == 2 && workers == 32);
+            stamps.wave(0, i);
+#endif
 #ifdef NEMO_PROFILE
             // First and last quarters include startup and drain.
             if (i % (rows / 4) < links) {
@@ -104,6 +108,9 @@ void kernel_main() {
             }
 #endif
 #endif
+#ifdef NEMO_GDP_CADENCE
+            stamps.wave(1, i);
+#endif
             for (uint32_t j = 0; j < 2; ++j) {
                 hdr[j]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(2 - j)});
                 hdr[j]->to_noc_unicast_atomic_inc(
@@ -120,6 +127,9 @@ void kernel_main() {
             }
 #ifdef NEMO_PROFILE
             stamps.data[4] = stamps.data[4] + (stamps.cycles() - begin);
+#endif
+#ifdef NEMO_GDP_CADENCE
+            stamps.wave(2, i);
 #endif
         }
         uint32_t xy = get_arg_val<uint32_t>(5 + i % workers), x = xy >> 16, y = xy & 65535;
@@ -145,6 +155,11 @@ void kernel_main() {
 #else
         stamps.accumulate(5, [&]() { cb_wait_front(15, payload_pages); });
         const uint32_t src = get_read_ptr(15);
+#endif
+#ifdef NEMO_GDP_CADENCE
+        if (i % 64 < links) {
+            stamps.wave(3, i);
+        }
 #endif
 #ifndef NEMO_LOCAL_W2
         noc_async_write(src, get_noc_addr(x, y, slot), payload_bytes);
@@ -183,6 +198,11 @@ void kernel_main() {
         noc_semaphore_inc(get_noc_addr(x, y, arrival), 1);
         cb_pop_front(15, payload_pages);
 #endif
+#ifdef NEMO_GDP_CADENCE
+        if (i % 64 + links >= 64) {
+            stamps.wave(4, i);
+        }
+#endif
     }
     noc_async_atomic_barrier();
     stamps.mark(2);
@@ -190,5 +210,8 @@ void kernel_main() {
 #ifdef NEMO_PROFILE
     stamps.mark(3);
     stamps.write(TensorAccessorArgs<4>(), 80 + link);
+#ifdef NEMO_GDP_CADENCE
+    stamps.save_waves(TensorAccessorArgs<4>(), 66 + link, 5);
+#endif
 #endif
 }

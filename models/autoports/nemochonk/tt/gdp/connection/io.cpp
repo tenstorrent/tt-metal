@@ -50,6 +50,11 @@ void kernel_main() {
     const auto tiled = TensorAccessor(a, get_arg_val<uint32_t>(8 + links), 6144);
 #endif
     auto load_reduction = [&](uint32_t i) {
+#ifdef NEMO_GDP_CADENCE
+        if (i % 64 < workers) {
+            stamps.wave(3, i);
+        }
+#endif
 #ifdef NEMO_ROW_READY
 #ifdef NEMO_GDP_STREAM
         const uint32_t index = i / workers % 16, generation = i / 512;
@@ -58,6 +63,9 @@ void kernel_main() {
 #endif
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(53) + index * 64);
         stamps.accumulate(14, [&]() { noc_semaphore_wait(ready, (1 + generation) * (1 + 3 * packets)); });
+#ifdef NEMO_GDP_CADENCE
+        stamps.wave(4 + i % 64 / 32, i);
+#endif
         if (i + workers >= rows) {
             stamps.mark(2);
         }
@@ -84,6 +92,11 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         cb_pop_front(12, 9);
+#ifdef NEMO_GDP_CADENCE
+        if (i % 64 >= workers) {
+            stamps.wave(6, i);
+        }
+#endif
 #ifdef NEMO_GDP_STREAM
 #ifdef NEMO_PROFILE
         const uint32_t interval = rows == 4096 ? 1024 : 512;
@@ -177,6 +190,9 @@ void kernel_main() {
 #ifdef NEMO_GDP_PANELS
         static_assert(workers == 32);
         auto emit_panel = [&](uint32_t start) {
+#ifdef NEMO_GDP_CADENCE
+            stamps.wave(0, start);
+#endif
             for (uint32_t i = start + first; i < start + 64 && i < rows; i += workers) {
                 emit(i);
             }
@@ -187,6 +203,9 @@ void kernel_main() {
                 stamps.mark(4 + start / interval);
             }
 #endif
+#ifdef NEMO_GDP_CADENCE
+            stamps.wave(1, start);
+#endif
             stamps.accumulate(13, [&]() {
 #ifdef NEMO_ROTATE_HELPER
                 // The residual for P is consumed before mixing P+8, so its
@@ -196,6 +215,9 @@ void kernel_main() {
                 publish_panel(8 + links + workers, 1 + start / 64);
 #endif
             });
+#ifdef NEMO_GDP_CADENCE
+            stamps.wave(2, start);
+#endif
 #else
             publish_panel(8 + links, 1 + start / 64);
 #endif
@@ -271,4 +293,7 @@ void kernel_main() {
 #endif
     stamps.mark(3);
     stamps.write(a, 48 + first);
+#ifdef NEMO_GDP_CADENCE
+    stamps.save_waves(a, first);
+#endif
 }

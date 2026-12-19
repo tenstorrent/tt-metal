@@ -37,6 +37,59 @@ void scatter(uint32_t dst) {
 void stripe_inputs(uint32_t src, uint32_t slot) {
     constexpr uint32_t peers = role == gate ? 16 : 24;
     constexpr uint32_t part = reader_tiles * 64 / peers, first = peer_arg + routers;
+#ifdef NEMO_ROUTE_INPUT
+    static_assert(batch == 16 && groups == 2 && activation_offset == 0);
+    constexpr bool separate = NEMO_ROUTE_INPUT & 2;
+    constexpr uint32_t stripe = part * m, span = reader_tiles * m * 64;
+    constexpr uint32_t passes = separate ? groups : 1;
+    const uint32_t dst = get_write_ptr(0);
+    cb_reserve_back(0, groups * reader_tiles);
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+        const uint32_t start = pass * m;
+        const uint32_t stop = start + batch / passes;
+        [[maybe_unused]] const uint32_t base = get_write_ptr(10);
+        for (uint32_t u = start; u < stop; ++u) {
+#if NEMO_ROUTE_INPUT & 1
+            noc_async_read_one_packet_set_state(row(u, src), 32);
+            const auto to = dst + u / m * span + stripe * slot + u % m * 32;
+#pragma GCC unroll 4
+            for (uint32_t off = 0; off < part; off += 32) {
+                noc_async_read_one_packet_with_state(src + part * slot + off, to + off * m);
+            }
+#else
+            noc_async_read(row(u, src + part * slot), base + part * u, part);
+#endif
+        }
+        noc_async_read_barrier();
+#if !(NEMO_ROUTE_INPUT & 1)
+        for (uint32_t u = start; u < stop; ++u) {
+            const auto to = dst + u / m * span + stripe * slot + u % m * 32;
+            for (uint32_t off = 0; off < part; off += 32) {
+                noc_async_write_one_packet(base + part * u + off, get_noc_addr(to + off * m), 32);
+            }
+        }
+        noc_async_write_barrier();
+#endif
+        for (uint32_t g = start / m; g < stop / m; ++g) {
+            const uint32_t p = dst + g * span + stripe * slot;
+            for (uint32_t j = 1; j < peers; ++j) {
+                const uint32_t i = (j + slot) % peers;
+                noc_async_write(p, addr(get_arg_val<uint32_t>(first + i), p), stripe);
+            }
+        }
+        noc_async_write_barrier();
+        // Semaphores 2 and 6 on these projection workers are independent.
+        // A late producer of group zero cannot be bypassed by an early
+        // producer of group one. Router semaphores are on other workers.
+        const uint32_t sem = pass ? 6 : 2;
+        for (uint32_t i = 0; i < peers; ++i) {
+            signal(get_arg_val<uint32_t>(first + i), sem);
+        }
+        noc_async_atomic_barrier();
+        wait(sem, peers);
+        cb_push_back(0, groups * reader_tiles / passes);
+    }
+#else
     const uint32_t base = get_write_ptr(10);
     cb_reserve_back(0, activation_offset + groups * reader_tiles);
     for (uint32_t u = 0; u < batch; ++u) {
@@ -65,6 +118,7 @@ void stripe_inputs(uint32_t src, uint32_t slot) {
     noc_async_atomic_barrier();
     wait(2, peers);
     cb_push_back(0, activation_offset + groups * reader_tiles);
+#endif
 }
 
 void stripe_results(uint32_t dst) {

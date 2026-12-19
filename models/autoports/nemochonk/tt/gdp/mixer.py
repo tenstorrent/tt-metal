@@ -469,6 +469,7 @@ class ProjectionPair:
                 )
                 + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_GDP_STREAM", "1")] if sync.streaming and name == "io" else [])
+                + (prefill_op.cadence(self.profile) if (helper_outputs or cached) and name == "io" else [])
                 + ([("DSA_RETAIN_DOWN", "1")] if retain_down else [])
                 + ([("DSA_SHARED_STRIPS", "1")] if strips else [])
                 + ([("DSA_NORM24", "1")] if name == "dsa_io" and len(norm_xy) == 24 else [])

@@ -48,7 +48,13 @@ void kernel_main() {
 #endif
 #ifdef NEMO_GDP_PANELS
         if (i % 64 < links) {
+#ifdef NEMO_GDP_CADENCE
+            stamps.wave(0, i);
+#endif
             stamps.accumulate(2, [&]() { await_panel(4, 1 + i / 64); });
+#ifdef NEMO_GDP_CADENCE
+            stamps.wave(1, i);
+#endif
         }
 #endif
 #if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
@@ -85,9 +91,20 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(15, payload_pages * count);
+#ifdef NEMO_GDP_CADENCE
+        if (i % 64 < links) {
+            stamps.wave(2, i);
+        }
+        if (i % 64 + links * count >= 64) {
+            stamps.wave(3, i);
+        }
+#endif
     }
 #ifdef NEMO_PROFILE
     stamps.mark(1);
     stamps.write(a, 82 + link);
+#ifdef NEMO_GDP_CADENCE
+    stamps.save_waves(a, 64 + link, 4);
+#endif
 #endif
 }

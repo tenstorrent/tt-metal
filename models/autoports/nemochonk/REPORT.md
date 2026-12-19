@@ -1,4 +1,4 @@
-Current item: Locate 117 KiB configuration buffer slowdown during layer validation | Started 2026-12-19T00:22:20Z | Next: Verify 16-user snapshot accuracy and qualify selected serving defaults | B1 32768 decode DRAM utilization: 70.599% forward, 70.359% sampled (1797639638 control, 117 KiB, best 72.246% at 149 KiB)
+Current item: Pipeline the two eight-row groups entering B16 expert routing | Started 2026-12-19T00:23:34Z | Next: Measure L1 buffer tradeoffs and qualify full precision defaults | B1 32768 decode DRAM utilization: 70.599% forward, 70.359% sampled (1797639638 control, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1783,3 +1783,28 @@ already slower than 6.4643 at 149 KiB. Test 117,133,149 KiB for B1,
 fixed routing split and RMS scaling. Recovering the 4.71 µs GDP delta
 would save 0.151 ms/step. Check the L1 margin separately for batched
 service. Estimate 0.025 h preparation + 0.05 h board.
+
+00:23 UTC. Estimate 0.11 h code and 0.04 h device for B16 router
+projection overlap. L66 1797639707, shortcut readiness 25.21 µs,
+weights ready 35.08, input ready 46.16, last gate output 64.83, IDs
+83.02. The gather transposes 384 32-byte pieces locally then exchanges
+two 8-row groups before MATH consumes any of them. 196608 B per gate
+worker is 4.55 µs at 43.2 GB/s. Offer the first group as soon as all
+of its stripes arrive, target 6–9 µs hidden before the second group
+(0.17–0.25 ms per step). Also try direct 32-byte reads to final local
+slots. SRAM held through the unchanged sem 3 on both schedules. Compare
+all ranks, real FP32 gates and traced outputs, then the whole step.
+
+00:25 UTC. 1797639717 bdb0b28998, 145 s board, T4096 paired trace
+on all ranks, 28 layers and 10 variants. Every residual bit identical.
+First/last control 262.479/262.707 ms. all_late2 256.271, reuse96
+245.661. norm24 234.971 (10.69 saved vs 10 expected), prefer2/4/8
+233.271/233.015/233.266 (1.96 further saved vs 0–12 predicted).
+Choose prefer4 for the next service comparison. CPU route input
+change took 0.028 h. ASan/UBSan mock of the actual stripe_inputs
+function checked all six gate/latent × direct/overlap/combined paths,
+including offsets, every activation byte on 40 replicas per trial,
+notification counts and CB credits. No time or message interleaving
+in the mock. GDP additional diagnostic estimate 0.20–0.35 h, 0.15 h
+agent implementation. 105.1 µs W1 per 128 rows vs 94.8 µs for scan,
+target 95 µs. Measure the entry and exit stages per 64 rows.
