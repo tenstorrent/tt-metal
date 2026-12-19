@@ -22,7 +22,13 @@ from models.tt_dit.parallel.config import DiTParallelConfig, MochiVAEParallelCon
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, null_callback
 from models.tt_dit.pipelines.mochi.text_encoder import TextEncoder
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
+from models.tt_dit.pipelines.pipeline_api import (
+    PipelineAPIMixin,
+    base_device_params,
+    build_pipeline_config,
+    fabric_config_for,
+    finish_device_params,
+)
 from models.tt_dit.solvers import EulerSolver
 from models.tt_dit.utils import cache
 from models.tt_dit.utils.mesh import reshape_device
@@ -34,53 +40,50 @@ if TYPE_CHECKING:
 
 _DEFAULT_CHECKPOINT = "genmo/mochi-1-preview"
 
+# Differences from BASE_PIPELINE_CONFIG_WH / _BH.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
-    (2, 4): {
+    # No Wormhole base for this shape, so the entry is complete.
+    (2, 2): {
         "sp": (2, 0),
-        "tp": (4, 1),
+        "tp": (2, 1),
+        "num_links": 2,
+        "topology": ttnn.Topology.Linear,
+        "vae_mesh_shape": (1, 4),
+        "vae_sp_axis": 0,
+        "vae_tp": (4, 1),
+        "reload_dit_model": True,
+    },
+    (2, 4): {
         "vae_mesh_shape": (1, 8),
         "vae_sp_axis": 0,
-        "vae_tp_axis": 1,
-        "num_links": 1,
+        "vae_tp": (8, 1),
         "reload_dit_model": True,
     },
     (4, 8): {
-        "sp": (8, 1),
-        "tp": (4, 0),
         "vae_mesh_shape": (4, 8),
         "vae_sp_axis": 0,
-        "vae_tp_axis": 1,
-        "num_links": 4,
+        "vae_tp": (8, 1),
         "reload_dit_model": False,
     },
 }
 
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
     (2, 2): {
-        "sp": (2, 0),
-        "tp": (2, 1),
         "vae_mesh_shape": (1, 4),
         "vae_sp_axis": 0,
-        "vae_tp_axis": 1,
-        "num_links": 2,
+        "vae_tp": (4, 1),
         "reload_dit_model": True,
     },
     (2, 4): {
-        "sp": (2, 0),
-        "tp": (4, 1),
         "vae_mesh_shape": (2, 4),
         "vae_sp_axis": 0,
-        "vae_tp_axis": 1,
-        "num_links": 2,
+        "vae_tp": (4, 1),
         "reload_dit_model": False,
     },
     (4, 8): {
-        "sp": (8, 1),
-        "tp": (4, 0),
         "vae_mesh_shape": (4, 8),
         "vae_sp_axis": 0,
-        "vae_tp_axis": 1,
-        "num_links": 2,
+        "vae_tp": (8, 1),
         "reload_dit_model": False,
     },
 }
@@ -110,58 +113,48 @@ class MochiPipelineConfig:
     def default(
         cls,
         *,
-        mesh_shape: ttnn.MeshShape,
-        topology: ttnn.Topology = ttnn.Topology.Linear,
-        num_links: int | None = None,
-        dit_parallel_config: DiTParallelConfig | None = None,
-        vae_parallel_config: MochiVAEParallelConfig | None = None,
-        vae_mesh_shape: tuple[int, ...] | None = None,
+        sp: tuple[int, int],
+        tp: tuple[int, int],
+        vae_mesh_shape: tuple[int, ...],
+        vae_sp_axis: int,
+        vae_tp: tuple[int, int],
+        num_links: int,
+        topology: ttnn.Topology,
+        reload_dit_model: bool,
         use_reference_vae: bool = False,
         force_zeros_for_empty_prompt: bool = False,
-        reload_dit_model: bool | None = None,
         height: int = 480,
         width: int = 848,
         num_frames: int = 168,
         max_sequence_length: int = 256,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
     ) -> MochiPipelineConfig:
-        preset_dict = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
-        preset = preset_dict.get(tuple(mesh_shape), {})
-
-        if dit_parallel_config is None:
-            dit_parallel_config = DiTParallelConfig.from_tuples(cfg=(1, 0), sp=preset["sp"], tp=preset["tp"])
-
-        if vae_mesh_shape is None:
-            vae_mesh_shape = preset["vae_mesh_shape"]
-
-        if vae_parallel_config is None:
-            vae_sp_axis = preset["vae_sp_axis"]
-            vae_tp_axis = preset["vae_tp_axis"]
-            if vae_mesh_shape[0] > 1 and vae_mesh_shape[1] > 1:
-                # 2D mesh (e.g. Galaxy): separate H/W on different axes
-                vae_parallel_config = MochiVAEParallelConfig.from_tuples(
-                    time=(1, vae_tp_axis),
-                    h=(vae_mesh_shape[vae_sp_axis], vae_sp_axis),
-                    w=(vae_mesh_shape[vae_tp_axis], vae_tp_axis),
-                )
-            else:
-                # 1D mesh (e.g. T3K, N300): use time parallelism, no spatial
-                t_axis = 1 if vae_mesh_shape[1] > 1 else 0
-                vae_parallel_config = MochiVAEParallelConfig.from_tuples(
-                    time=(vae_mesh_shape[t_axis], t_axis),
-                    h=(1, 0),
-                    w=(1, 1),
-                )
+        if vae_mesh_shape[0] > 1 and vae_mesh_shape[1] > 1:
+            # 2D mesh (e.g. Galaxy): separate H/W on different axes
+            assert vae_tp[0] == vae_mesh_shape[vae_tp[1]], f"vae_tp {vae_tp} does not split VAE mesh {vae_mesh_shape}"
+            vae_parallel_config = MochiVAEParallelConfig.from_tuples(
+                time=(1, vae_tp[1]),
+                h=(vae_mesh_shape[vae_sp_axis], vae_sp_axis),
+                w=vae_tp,
+            )
+        else:
+            # 1D mesh (e.g. T3K, N300): use time parallelism, no spatial
+            t_axis = 1 if vae_mesh_shape[1] > 1 else 0
+            vae_parallel_config = MochiVAEParallelConfig.from_tuples(
+                time=(vae_mesh_shape[t_axis], t_axis),
+                h=(1, 0),
+                w=(1, 1),
+            )
 
         return cls(
             topology=topology,
-            num_links=num_links if num_links is not None else preset["num_links"],
-            dit_parallel_config=dit_parallel_config,
+            num_links=num_links,
+            dit_parallel_config=DiTParallelConfig.from_tuples(cfg=(1, 0), sp=sp, tp=tp),
             vae_parallel_config=vae_parallel_config,
             vae_mesh_shape=tuple(vae_mesh_shape),
             use_reference_vae=use_reference_vae,
             force_zeros_for_empty_prompt=force_zeros_for_empty_prompt,
-            reload_dit_model=reload_dit_model if reload_dit_model is not None else preset["reload_dit_model"],
+            reload_dit_model=reload_dit_model,
             height=height,
             width=width,
             num_frames=num_frames,
@@ -177,6 +170,25 @@ class MochiPipeline(PipelineAPIMixin):
     """
 
     @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None, **overrides) -> dict:
+        config = pipeline_config if pipeline_config is not None else cls.get_pipeline_config(mesh_shape)
+        params = base_device_params()
+        params["fabric_config"] = fabric_config_for(config["topology"])
+        return finish_device_params(params, overrides)
+
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The shape's settings for `MochiPipelineConfig.default`, with `overrides` on top."""
+        return build_pipeline_config(
+            mesh_shape,
+            overrides,
+            wh=_PRESETS_WH,
+            bh=_PRESETS_BH,
+            pipeline="Mochi",
+            consumer=MochiPipelineConfig.default,
+        )
+
+    @classmethod
     def create_pipeline(
         cls,
         *,
@@ -186,9 +198,12 @@ class MochiPipeline(PipelineAPIMixin):
         num_frames: int = 168,
         max_sequence_length: int = 256,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
+        pipeline_config: dict | None = None,
     ) -> MochiPipeline:
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_device.shape)
         config = MochiPipelineConfig.default(
-            mesh_shape=mesh_device.shape,
+            **pipeline_config,
             height=height,
             width=width,
             num_frames=num_frames,

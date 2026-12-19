@@ -13,7 +13,8 @@ from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.mochi.pipeline_mochi import MochiPipeline as TTMochiPipeline
-from ....utils.test import line_params_req_exact_devices, skip_if_unsupported_num_links
+from ....pipelines.mochi.pipeline_mochi import MochiPipelineConfig
+from ....utils.test import REQ_EXACT, preset_row, skip_if_unsupported_num_links
 
 
 @pytest.mark.parametrize(
@@ -23,13 +24,14 @@ from ....utils.test import line_params_req_exact_devices, skip_if_unsupported_nu
     ],
 )
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, vae_mesh_shape, vae_sp_axis, vae_tp_axis, topology, num_links",
+    "mesh_device, device_params, pipeline_config, num_links",
     [
-        [(2, 2), 0, 1, (1, 4), 0, 1, ttnn.Topology.Linear, 2],
-        [(2, 4), 0, 1, (1, 8), 0, 1, ttnn.Topology.Linear, 2],  # VAE mesh shape = (1, 8) is more memory efficient.
-        [(2, 4), 0, 1, (1, 8), 0, 1, ttnn.Topology.Linear, 1],
-        [(4, 8), 1, 0, (4, 8), 0, 1, ttnn.Topology.Linear, 4],  # note sp <-> tp switch for VAE for memory efficiency.
-        [(4, 8), 1, 0, (4, 8), 0, 1, ttnn.Topology.Linear, 2],  # note sp <-> tp switch for VAE for memory efficiency.
+        # Every row runs its shape's preset; num_links (the id's) only picks the skip and the reported value.
+        preset_row(TTMochiPipeline, (2, 2), device=REQ_EXACT, extra=(2,)),
+        preset_row(TTMochiPipeline, (2, 4), device=REQ_EXACT, extra=(2,)),
+        preset_row(TTMochiPipeline, (2, 4), device=REQ_EXACT, extra=(1,)),
+        preset_row(TTMochiPipeline, (4, 8), device=REQ_EXACT, extra=(4,)),
+        preset_row(TTMochiPipeline, (4, 8), device=REQ_EXACT, extra=(2,)),
     ],
     ids=[
         "dit_2x2sp0tp1_vae_1x4sp0tp1nl2",
@@ -38,13 +40,7 @@ from ....utils.test import line_params_req_exact_devices, skip_if_unsupported_nu
         "dit_4x8sp1tp0_vae_4x8sp0tp1nl4",
         "dit_4x8sp1tp0_vae_4x8sp0tp1nl2",
     ],
-    indirect=["mesh_device"],
-)
-@pytest.mark.parametrize(
-    "device_params",
-    [line_params_req_exact_devices],
-    ids=["line"],
-    indirect=True,
+    indirect=["mesh_device", "device_params"],
 )
 def test_mochi_pipeline_performance(
     *,
@@ -56,12 +52,7 @@ def test_mochi_pipeline_performance(
     guidance_scale: float,
     num_inference_steps: int,
     num_frames: int,
-    sp_axis: int,
-    tp_axis: int,
-    vae_mesh_shape: tuple,
-    vae_sp_axis: int,
-    vae_tp_axis: int,
-    topology: ttnn.Topology,
+    pipeline_config: dict,
     num_links: int,
     is_ci_env: bool,
     galaxy_type: str,
@@ -92,22 +83,16 @@ def test_mochi_pipeline_performance(
     logger.info(f"  Inference steps: {num_inference_steps}")
     logger.info(f"  Number frames: {num_frames}")
 
-    sp_factor = tuple(mesh_device.shape)[sp_axis]
-    tp_factor = tuple(mesh_device.shape)[tp_axis]
+    logger.info(f"Creating TT Mochi pipeline with DiT mesh device shape {mesh_device.shape}")
 
-    logger.info(
-        f"Creating TT Mochi pipeline with DiT mesh device shape {mesh_device.shape}, VAE mesh device shape {vae_mesh_shape}"
-    )
-    logger.info(f"DiT SP axis: {sp_axis}, TP axis: {tp_axis}")
-    logger.info(f"VAE SP axis: {vae_sp_axis}, TP axis: {vae_tp_axis}")
-
-    tt_pipe = TTMochiPipeline.create_pipeline(
-        mesh_device=mesh_device,
+    config = MochiPipelineConfig.default(
+        **pipeline_config,
         checkpoint_name=model_location_generator(model_name),
         height=image_h,
         width=image_w,
         num_frames=num_frames,
     )
+    tt_pipe = TTMochiPipeline(device=mesh_device, config=config)
 
     # Test prompts
     prompts = [
@@ -205,8 +190,8 @@ def test_mochi_pipeline_performance(
     print(f"Inference Steps: {num_inference_steps}")
     print(f"DiT Configuration: cfg={cfg_factor}, sp={sp_factor}, tp={tp_factor}")
     print(f"Mesh Shape: {mesh_device.shape}")
-    print(f"VAE Mesh Shape: {vae_mesh_shape}")
-    print(f"Topology: {topology}")
+    print(f"VAE Mesh Shape: {config.vae_mesh_shape}")
+    print(f"Topology: {config.topology}")
     print("-" * 80)
 
     def print_stats(name, times):
@@ -234,14 +219,14 @@ def test_mochi_pipeline_performance(
         "vae": statistics.mean(vae_times),
         "total": statistics.mean(total_times),
     }
-    if tuple(mesh_device.shape) == (2, 4) and vae_mesh_shape == (1, 8):
+    if tuple(mesh_device.shape) == (2, 4):
         expected_metrics = {
             "encoder": 8.0,
             "denoising": 1320,
             "vae": 55,
             "total": 1385,
         }
-    elif tuple(mesh_device.shape) == (2, 2) and vae_mesh_shape == (1, 4):
+    elif tuple(mesh_device.shape) == (2, 2):
         assert is_blackhole(), "2x2 is only supported for blackhole"
         # Tighten these once we have a stable BH QuietBox baseline in CI.
         expected_metrics = {
@@ -250,7 +235,7 @@ def test_mochi_pipeline_performance(
             "vae": 90,
             "total": 2700,
         }
-    elif tuple(mesh_device.shape) == (4, 8) and vae_mesh_shape == (4, 8):
+    elif tuple(mesh_device.shape) == (4, 8):
         expected_metrics = {
             "encoder": 8.0,
             "denoising": 400,
@@ -293,7 +278,7 @@ def test_mochi_pipeline_performance(
                 "num_steps": num_inference_steps,
                 "sp_factor": sp_factor,
                 "tp_factor": tp_factor,
-                "topology": str(topology),
+                "topology": str(config.topology),
                 "num_links": num_links,
                 "fsdp": True,
             },

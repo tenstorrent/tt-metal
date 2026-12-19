@@ -8,7 +8,9 @@ from loguru import logger
 
 import ttnn
 
-from ....utils.test import line_params_req_exact_devices, skip_if_unsupported_num_links
+from ....pipelines.mochi.pipeline_mochi import MochiPipeline as TTMochiPipeline
+from ....pipelines.mochi.pipeline_mochi import MochiPipelineConfig
+from ....utils.test import REQ_EXACT, preset_row, skip_if_unsupported_num_links
 
 
 def test_mochi_diffusers_pipeline():
@@ -119,15 +121,22 @@ def test_mochi_diffusers_pipeline():
     ],
 )
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, vae_mesh_shape, vae_sp_axis, vae_tp_axis, num_links",
+    "mesh_device, device_params, pipeline_config",
     [
-        [(2, 2), 0, 1, (1, 4), 0, 1, 2],  # VAE mesh shape = (1, 4) is more memory efficient.
+        preset_row(TTMochiPipeline, (2, 2), device=REQ_EXACT),
         # DiT 1x8sp1tp0 currently not supported as the all_gather_async op requires num_devices > 1 on each line
         # This config only puts 1 device on each line. TODO: Investigate if this needs to be supported/fixed.
         # [(1, 8), 1, 0, (1, 8), 0, 1, 1],
-        [(2, 4), 0, 1, (1, 8), 0, 1, 1],  # VAE mesh shape = (1, 8) is more memory efficient.
-        [(4, 8), 1, 0, (4, 8), 0, 1, 4],  # note sp <-> tp switch for VAE for memory efficiency.
-        [(4, 8), 1, 0, (4, 8), 0, 1, 2],
+        # VAE mesh shape = (1, 8) is more memory efficient; one link and the DiT reloaded on both chip types.
+        preset_row(
+            TTMochiPipeline,
+            (2, 4),
+            device=REQ_EXACT,
+            config={"vae_mesh_shape": (1, 8), "num_links": 1, "reload_dit_model": True},
+        ),
+        # Four links and two links on both chip types.
+        preset_row(TTMochiPipeline, (4, 8), device=REQ_EXACT, config={"num_links": 4}),
+        preset_row(TTMochiPipeline, (4, 8), device=REQ_EXACT, config={"num_links": 2}),
     ],
     ids=[
         "dit_2x2sp0tp1_vae_1x4sp0tp1nl2",
@@ -136,23 +145,12 @@ def test_mochi_diffusers_pipeline():
         "dit_4x8sp1tp0_vae_4x8sp0tp1nl4",
         "dit_4x8sp1tp0_vae_4x8sp0tp1nl2",
     ],
-    indirect=["mesh_device"],
-)
-@pytest.mark.parametrize(
-    "device_params",
-    [{**line_params_req_exact_devices, "trace_region_size": 26000000}],
-    ids=["line"],
-    indirect=True,
+    indirect=["mesh_device", "device_params"],
 )
 def test_tt_mochi_pipeline(
     *,
     mesh_device: ttnn.MeshDevice,
-    sp_axis: int,
-    tp_axis: int,
-    vae_mesh_shape: tuple,
-    vae_sp_axis: int,
-    vae_tp_axis: int,
-    num_links: int,
+    pipeline_config: dict,
     is_ci_env: bool,
     monkeypatch: pytest.MonkeyPatch,
     traced: bool,
@@ -161,61 +159,27 @@ def test_tt_mochi_pipeline(
     Test that creates the modified TT MochiPipeline and runs it on a prompt.
     This uses the TT transformer instead of the diffusers one.
     """
-    skip_if_unsupported_num_links(mesh_device, num_links)
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
 
     if is_ci_env:
         monkeypatch.setenv("TT_DIT_CACHE_DIR", "/tmp/TT_DIT_CACHE")
 
-    try:
-        from ....parallel.config import DiTParallelConfig, MochiVAEParallelConfig
-        from ....pipelines.mochi.pipeline_mochi import MochiPipeline as TTMochiPipeline
-        from ....pipelines.mochi.pipeline_mochi import MochiPipelineConfig
-    except ImportError as e:
-        pytest.skip(f"Required TT modules not available: {e}")
-
-    sp_factor = tuple(mesh_device.shape)[sp_axis]
-    tp_factor = tuple(mesh_device.shape)[tp_axis]
-
+    config = MochiPipelineConfig.default(
+        **pipeline_config,
+        use_reference_vae=False,
+        checkpoint_name="genmo/mochi-1-preview",
+        height=480,
+        width=848,
+        num_frames=168,
+    )
     logger.info(
-        f"Creating TT Mochi pipeline with DiT mesh device shape {mesh_device.shape}, VAE mesh device shape {vae_mesh_shape}"
+        f"Creating TT Mochi pipeline with DiT mesh device shape {mesh_device.shape}, "
+        f"VAE mesh device shape {config.vae_mesh_shape}"
     )
-    logger.info(f"DiT SP axis: {sp_axis}, TP axis: {tp_axis}")
-    logger.info(f"VAE SP axis: {vae_sp_axis}, TP axis: {vae_tp_axis}")
+    logger.info(f"DiT parallel config: {config.dit_parallel_config}")
+    logger.info(f"VAE parallel config: {config.vae_parallel_config}")
 
-    parallel_config = DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(sp_factor, sp_axis), tp=(tp_factor, tp_axis))
-
-    if vae_mesh_shape[0] > 1 and vae_mesh_shape[1] > 1:
-        # 2D mesh (e.g. Galaxy): separate H/W on different axes
-        vae_parallel_config = MochiVAEParallelConfig.from_tuples(
-            time=(1, vae_tp_axis),
-            h=(vae_mesh_shape[vae_sp_axis], vae_sp_axis),
-            w=(vae_mesh_shape[vae_tp_axis], vae_tp_axis),
-        )
-    else:
-        # 1D mesh (e.g. T3K, N300): use time parallelism, no spatial
-        t_axis = 1 if vae_mesh_shape[1] > 1 else 0
-        vae_parallel_config = MochiVAEParallelConfig.from_tuples(
-            time=(vae_mesh_shape[t_axis], t_axis),
-            h=(1, 0),
-            w=(1, 1),
-        )
-
-    tt_pipe = TTMochiPipeline(
-        device=mesh_device,
-        config=MochiPipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            dit_parallel_config=parallel_config,
-            vae_parallel_config=vae_parallel_config,
-            vae_mesh_shape=vae_mesh_shape,
-            num_links=num_links,
-            use_reference_vae=False,
-            checkpoint_name="genmo/mochi-1-preview",
-            height=480,
-            width=848,
-            num_frames=168,
-            reload_dit_model=mesh_device.get_num_devices() <= 8,
-        ),
-    )
+    tt_pipe = TTMochiPipeline(device=mesh_device, config=config)
 
     # Define test prompt (same as the diffusers test)
     prompt = "A close-up of a beautiful butterfly landing on a flower, wings gently moving in the breeze."
