@@ -449,6 +449,13 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
       - batched prefill (B=16 TTFT 1.7 s -> ~0.5 s expected);
       - SEL32 (an accuracy defect fix);
       - the >128K combine defect.
+- 17:06Z rc_served5 (ab3f596efeb: fused B=16 + qlnx, gather pieces, prefix pin, KCHUNK, EPB16=2). API 12/22, the same
+  waived class. Bench:
+  - B=1 128/128: TTFT 122 ms, 5.39 ms/token (185.5 tok/s/user).
+  - B=1 4K / 32K: TTFT 0.46 / 4.13 s, 5.65 / 5.77 ms/token.
+  - B=16 128 / 4K / 32K: 19.93 / 47.24 / 271.5 ms/token (was 23.0 / 50.2 / 274.6 with interim MQA), TTFT 1.72 / 4.30 /
+    36.1 s.
+  swe100 started 17:16Z.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
