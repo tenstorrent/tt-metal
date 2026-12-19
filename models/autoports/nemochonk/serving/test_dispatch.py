@@ -122,6 +122,31 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options([*base, "--sparse-experts", "48", *extra.split()])
 
+    def test_retain_down(self):
+        from .profiles import CONVERSATION, EXTENDED, MILLION, STANDARD
+
+        for profile in (STANDARD, CONVERSATION, EXTENDED):
+            args = profile.server() + ["--retain-down"]
+            config = options(args)
+            from ..tt.cache_size import feature_flags
+
+            wire = flags(config)
+            if config.prefix_slots:
+                wire.extend(["--prefix-slots", str(config.prefix_slots), *feature_flags(config)])
+            restored = options(wire)
+            self.assertTrue(restored.retain_down)
+            self.assertEqual(
+                (restored.prefix_slots, restored.prefix_consumed), (config.prefix_slots, config.prefix_consumed)
+            )
+            with TemporaryDirectory() as tmp:
+                env, _ = command(config, tmp)
+            self.assertEqual(env["NEMO_RETAIN_DOWN"], "1")
+            for extra in ("--no-four-scatter", "--no-prefill-4096"):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    options(args + [extra])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            options(MILLION.server() + ["--retain-down"])
+
     def test_stagger_input(self):
         base = "--dual --stripe-decode --overlap-decode --shadow-v --early-experts --row-decode --stage-input 6 --stagger-input".split()
         for users in (1, 16):

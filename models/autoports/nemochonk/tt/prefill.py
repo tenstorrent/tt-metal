@@ -52,6 +52,7 @@ class Prefill:
     long_layout = True
     standard_dsa = True
     four_scatter = False
+    retain_down = False
     later_gdp_mode = None
     ordered_layers = 0
     rolling_gdp = False
@@ -150,6 +151,8 @@ class Prefill:
                         # BF16 keys fit in the local gather layout. Keep projection
                         # and index workers busy across the 512-row windows.
                         pair.stage.four_scatter = self.four_scatter
+                        if self.retain_down and 512 <= rows <= 4096:
+                            pair.stage.retain_down = True
                         pair.stage.overlap_projections = True
                         pair.stage.interleave_rows = True
                         pair.stage.local_index = 4

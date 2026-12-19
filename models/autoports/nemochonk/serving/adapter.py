@@ -89,6 +89,7 @@ def configure_weights():
 
             ProjectionPair.short_w1_depth = 8
         Prefill.four_scatter = os.getenv("NEMO_FOUR_SCATTER") == "1"
+        Prefill.retain_down = os.getenv("NEMO_RETAIN_DOWN") == "1"
         Prefill.rolling_gdp = os.getenv("NEMO_ROLLING_GDP") == "1"
         Prefill.tp_4096 = os.getenv("NEMO_GDP_TRANSPORT", "control")
         if os.getenv("NEMO_OVERLAP_DECODE") == "1":
