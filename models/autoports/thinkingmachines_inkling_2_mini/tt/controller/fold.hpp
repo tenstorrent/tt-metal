@@ -2,8 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../decoder/fold.hpp"
+#ifdef INK_HALF_WO
+#include "../attention/half.hpp"
+#endif
 
 namespace ink::control {
+#ifdef INK_FOLD_FEW
+constexpr unsigned fold_rows = 4;
+#else
+constexpr unsigned fold_rows = 1;
+#endif
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_FOLD_GATHER
 // Two destination rows in one vector. Select their K lanes, filling
@@ -18,7 +26,8 @@ inline vuint16m4_t fold_indices() {
 }
 #endif
 template <unsigned Tiles>
-static __attribute__((noinline)) void fold_terms(const uint16_t* __restrict__ x, uint16_t* __restrict__ masks) {
+static __attribute__((noinline)) void fold_terms(
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ masks, unsigned rows) {
 #ifdef INK_FOLD_GATHER
     const auto a = fold_indices<0>(), b = fold_indices<2>(), c = fold_indices<4>(), d = fold_indices<6>();
 #else
@@ -26,10 +35,11 @@ static __attribute__((noinline)) void fold_terms(const uint16_t* __restrict__ x,
 #endif
     for (unsigned j = 0; j < Tiles; ++j) {
         // Faces 0 and 1 carry the leading term. Faces 2 and 3 carry
-        // the correction. Both use the first row of each face.
+        // the correction. Every token occupies four consecutive rows.
         for (unsigned face = 0; face < 4; ++face) {
-            auto src = x + j * 1024 + face * 256;
-            auto dst = masks + j * 2048 + face * 256;
+            for (unsigned r = 0; r < rows; ++r) {
+                auto src = x + j * 1024 + face * 256 + r * 16;
+                auto dst = masks + j * 2048 + face * 256 + r * 64;
 #ifdef INK_FOLD_GATHER
             auto v = __riscv_vle16_v_u16m4(src, 16);
             __riscv_vse16_v_u16m4(dst, __riscv_vrgather_vv_u16m4(v, a, 32), 32);
@@ -39,6 +49,7 @@ static __attribute__((noinline)) void fold_terms(const uint16_t* __restrict__ x,
 #else
             local::split_row(dst, dst + 1024, __riscv_vle16_v_u16m2(src, 16), col);
 #endif
+            }
         }
     }
 }
@@ -50,7 +61,8 @@ static __attribute__((noinline)) void fold_terms(const uint16_t* __restrict__ x,
 // CB11 is idle before the up projection and throughout WO. Turn over
 // its full six-page ring even though the final reduction uses one page.
 template <unsigned X, unsigned W, unsigned S, unsigned Y, unsigned K>
-inline void folded_projection() {
+inline void folded_projection(unsigned active) {
+    [[maybe_unused]] const unsigned rows = fold_rows == 1 ? 1 : active;
     static_assert(K == 24 || K == 36);
     constexpr unsigned block = K == 24 ? 8 : 6;
     constexpr unsigned step = K == 24 ? 24 : 12;
@@ -60,12 +72,19 @@ inline void folded_projection() {
     reconfig_data_format<SrcOrder::Reverse>(S, W);
     pack_reconfig_data_format(11);
     matmul_block_init(S, W);
+#ifdef INK_HALF_WO
+    if constexpr (K == 24) {
+        attn::half_inputs();
+    }
+#endif
     tile_regs_acquire();
     for (unsigned k = 0; k < K; k += block) {
         masks.reserve_back(step);
 #ifdef TRISC_PACK
         fold_terms<block>(
-            reinterpret_cast<const uint16_t*>(src + 2048 * k), reinterpret_cast<uint16_t*>(masks.get_write_ptr() << 4));
+            reinterpret_cast<const uint16_t*>(src + 2048 * k),
+            reinterpret_cast<uint16_t*>(masks.get_write_ptr() << 4),
+            rows);
 #endif
         masks.push_back(step);
         masks.wait_front(step);
@@ -91,7 +110,9 @@ inline void folded_projection() {
     auto out = reinterpret_cast<float*>(y.get_write_ptr() << 4);
     auto sums = reinterpret_cast<const float*>(partials);
     for (unsigned face = 0; face < 4; ++face) {
-        rv::save(out + face * 256, local::reduce_rows(sums + face * 256));
+        for (unsigned r = 0; r < rows; ++r) {
+            rv::save(out + face * 256 + r * 16, local::reduce_rows(sums + face * 256 + r * 64));
+        }
     }
 #endif
     y.push_back(1);

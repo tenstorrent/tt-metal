@@ -37,7 +37,9 @@ def combine(tensor, rows):
     return tensor[:, :2] + tensor[:, 2:]
 
 
-def program(x, w, out, rows, depth, single, local, quad, *, decoder=False, block=False, fold=False, gather=False):
+def program(
+    x, w, out, rows, depth, single, local, quad, *, decoder=False, block=False, fold=False, gather=False, half=False
+):
     import ttnn
 
     from ..layer import buffer, kernel, workers
@@ -61,9 +63,15 @@ def program(x, w, out, rows, depth, single, local, quad, *, decoder=False, block
             flags.append(("INK_WO_MASK_BLOCK", "1"))
     if fold:
         assert (rows, single, local, quad) == (1, False, True, True) and depth in (24, 36)
-        flags.append(("INK_MASK_FOLD", "1"))
+        assert 1 <= int(fold) <= 4
+        flags.append(("INK_MASK_FOLD", str(int(fold))))
+        if int(fold) > 1:
+            flags.append(("INK_FOLD_FEW", "1"))
         if gather:
             flags.append(("INK_FOLD_GATHER", "1"))
+    if half:
+        assert decoder and depth == 24
+        flags.append(("INK_HALF_WO", "1"))
     pages = (72 if depth == 24 else 24) if fold else (72 if decoder else 16)
     file = "../controller/local.cpp"
     return ttnn.ProgramDescriptor(
@@ -87,7 +95,7 @@ def program(x, w, out, rows, depth, single, local, quad, *, decoder=False, block
             kernel(file, cores, [], compute, defines=flags),
         ],
         cbs=[
-            buffer(cores, 0, ttnn.bfloat16, rows * depth),
+            buffer(cores, 3 if half else 0, ttnn.bfloat16, rows * depth),
             buffer(cores, 1, ttnn.bfloat16, 16 if depth == 24 else 12),
             buffer(cores, 2, ttnn.bfloat16, pages),
             *([buffer(cores, 11, ttnn.float32, 6)] if fold else []),

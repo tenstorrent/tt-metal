@@ -10,6 +10,12 @@
 #endif
 
 constexpr unsigned rows = INK_MASK_ROWS, depth = INK_MASK_DEPTH;
+#ifdef INK_HALF_WO
+// Use the same operand ID as decode for the standard half-input call.
+constexpr unsigned operand = 3;
+#else
+constexpr unsigned operand = 0;
+#endif
 constexpr unsigned columns = depth == 2 ? 6 : 1;
 constexpr unsigned block = depth == 24 ? 8 : 6;
 constexpr unsigned inputs = rows * depth, weights = columns * depth, outputs = rows * columns;
@@ -17,7 +23,7 @@ constexpr bool local = INK_MASK_LOCAL, quad = INK_MASK_QUAD, single = INK_MASK_S
 
 void kernel_main() {
 #ifdef COMPILE_FOR_TRISC
-    compute_kernel_hw_startup<SrcOrder::Reverse>(0, single ? 1 : 2, 16);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(operand, single ? 1 : 2, 16);
     if constexpr (columns == 6) {
         ink::control::local_up<0, 1, 2, 16, local, single>();
     } else if constexpr (single) {
@@ -45,9 +51,9 @@ void kernel_main() {
         y.push_back(rows);
     } else {
 #ifdef INK_MASK_FOLD
-        ink::control::folded_projection<0, 1, 2, 16, depth>();
+        ink::control::folded_projection<operand, 1, 2, 16, depth>(INK_MASK_FOLD);
 #elif defined(INK_MASK_DECODER)
-        ink::control::local_projection<0, 1, 2, 16, depth, block, rows, local, quad, 3, 24>();
+        ink::control::local_projection<operand, 1, 2, 16, depth, block, rows, local, quad, 3, 24>();
 #else
         ink::control::local_projection<0, 1, 2, 16, depth, block, rows, local, quad>();
 #endif
@@ -65,7 +71,7 @@ void kernel_main() {
 #else
     constexpr auto out_args = TensorAccessorArgs<args.next_compile_time_args_offset()>();
     const auto out = TensorAccessor(out_args, get_arg_val<uint32_t>(2));
-    ink::stream<0, inputs, depth == 2 ? 2 : block * rows>(source, depth == 24 ? 0 : worker * inputs);
+    ink::stream<operand, inputs, depth == 2 ? 2 : block * rows>(source, depth == 24 ? 0 : worker * inputs);
     DataflowBuffer y(16);
     const Noc noc;
     y.wait_front(outputs);

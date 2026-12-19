@@ -1105,3 +1105,29 @@ The initial stamp 7–8 report used the original eight participants.
 Include all sixteen with the paired flags from now on. A synthetic
 counter test checked both masks and excluded worker 16. About 0.02
 agent h for the two analyses and instrumentation change.
+
+## Folded masks for multiple active rows and scaled WO
+
+Estimate 0.16 agent h and 0.025 device h for the stage. A four-row
+input can use all sixteen rows of each face, with four consecutive
+partial sums per token. Keep the two products per K tile and the
+same 2.28 and 3.41 µs FPU bounds. The mask traffic floors scale
+linearly, reaching 5.12 and 7.68 µs at four active rows. Aim for
+5–12 µs improvement at four rows and recheck B1 before selecting
+anything. Reusing the 24- and 72-page rings avoids additional L1.
+
+The standalone half WO probe uses CB3 for both the ordinary masks
+and the folded projection, FP16 math inputs, the signed rank weights
+scaled by 2^16 and inputs scaled by 2^11 and 2^18. The high term
+rounds directly to six fraction bits. Compare both raw FP32 terms
+and the scaled sum. Host checks matched raw words against independent
+binary rounding at and on either side of ties, and on the five visits
+from the folded WO stage. The rounded-operand FP64 products differed
+from the original FP64 product by 0.63–1.09 ppm across those visits.
+
+Every active position was checked on host for widths 1–4, including
+all row and lane offsets and every unused row. All 45 offline builds
+of the ordinary stage and decoder and 25 additional half WO stage
+builds passed without whole-vector PACK spills. About 0.10 agent h
+through the offline tests. The decoder activation remains separate
+until the direct stage checks pass.
