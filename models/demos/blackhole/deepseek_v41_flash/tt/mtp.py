@@ -1250,7 +1250,9 @@ class DSparkDrafter:
                 x = ttnn.repeat(ttnn.typecast(ttnn.reshape(emb, [Tp, 1, 1, 5120]), ttnn.float32), [1, 1, 4, 1])
             pre = self.pre0p
         elif _DF.flag("DSV41_DRAFT_STREAM4") and _DF.stream4_ok(self.embed_w, tok_rows):
-            x = _DF.stream4(self.embed_w, tok_rows)
+            g = _FZD.take_guest(self.md, "emb") if getattr(self, "_emb_guest", False) else None
+            self._emb_guest = False
+            x = g if g is not None else _DF.stream4(self.embed_w, tok_rows)
             pre = self.pre0
         elif os.environ.get("DSV41_DRAFT_X_RM2", "0") == "1":
             # bit-identical to the branch below: the 4 stream copies are built in row-major (bf16 table rows are exact in fp32) and tilized once as fp32 (the typecast + 3 repeats of the tile path are ~130 us)
@@ -1533,19 +1535,34 @@ class DSparkDrafter:
     def _f_rows(self, f_next):
         return ttnn.reshape(ttnn.concat([f_next] * BLOCK, dim=0), [BLOCK * self.U])
 
-    def draft_full(self, t_next, f_next):
-        """t_next [U,1] uint32 RM (the bonus token of every user), f_next [U,1] int32 RM (frontier position) -> (dict, drafts [5U,1] uint32 block-index-major)."""
-        U = self.U
+    def pre_stream(self, t_next):
+        """DSV41_FZD_EMBG (split tail, before write_main_full): the draft rows' token ids and their stream4 embedding posted as a guest of
+        draft_state (fzd.emb_guest); draft_full / draft reuse them"""
+        self._pre_tok = None
+        if not _FZD.on("EMBG") or self.Tp or not _DF.flag("DSV41_DRAFT_STREAM4"):
+            return
+        tok_rows = ttnn.concat([t_next, self._noise_rows()], dim=0)
+        if _FZD.emb_guest(self.md, self.embed_w, tok_rows):
+            self._pre_tok = (t_next, tok_rows)
+
+    def _noise_rows(self):
         if getattr(self, "_noise", None) is None:
             self._noise = ttnn.from_torch(
-                torch.full((4 * U, 1), NOISE_ID, dtype=torch.int32),
+                torch.full((4 * self.U, 1), NOISE_ID, dtype=torch.int32),
                 device=self.md,
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
             )
-        tok_rows = ttnn.concat([t_next, self._noise], dim=0)
+        return self._noise
+
+    def draft_full(self, t_next, f_next):
+        """t_next [U,1] uint32 RM (the bonus token of every user), f_next [U,1] int32 RM (frontier position) -> (dict, drafts [5U,1] uint32 block-index-major)."""
+        U = self.U
+        pre, self._pre_tok = getattr(self, "_pre_tok", None), None
+        self._emb_guest = pre is not None and pre[0] is t_next
+        tok_rows = pre[1] if self._emb_guest else ttnn.concat([t_next, self._noise_rows()], dim=0)
         pend, self._pending_d = getattr(self, "_pending_d", None), None
         st = pend[1] if pend is not None and pend[0] is f_next else None
         # (DSV41_FZD_GLUE: f_rows is read only when no draft state is pending)

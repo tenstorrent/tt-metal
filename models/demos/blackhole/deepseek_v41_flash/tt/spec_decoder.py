@@ -764,6 +764,8 @@ class SpecDecoder(SpecVerifier):
         if wm2 in ("1", "2"):
             T = U * self.n
             pos = ttnn.reshape(ttnn.slice(self.ctrl, [0, 1], [T, 2]), [T])
+            if hasattr(self.drafter, "pre_stream"):
+                self.drafter.pre_stream(self.t_keep)  # (DSV41_FZD_EMBG)
             self.drafter.write_main_full(self.hidden_buf, pos, self.f_keep if wm2 == "2" else None)
         d, drafts = self._s2_draft_ctx(lambda: self.drafter.draft_full(self.t_keep, self.f_keep))
         self.draft_out = d

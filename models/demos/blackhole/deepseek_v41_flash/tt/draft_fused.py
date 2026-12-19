@@ -358,6 +358,9 @@ def draft_state(c_tab, s_tab, mask_tab, pos_v, f_rows, U, n, nh, ring):
     prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=[_cb(core_set, CB, 1, scratch, ttnn.bfloat16)])
     prog.custom_program_hash = _hash(0xD06, tuple(ct))
     io = [pos_v, f_rows, c_tab, s_tab, mask_tab] + list(ov + od) + [mask] + ring_j
+    from models.demos.blackhole.deepseek_v41_flash.tt import fzd as _FZD
+
+    io, prog = _FZD.host_guest(mesh, io, prog)
     ttnn.generic_op(io, prog)
     st_v = dict(zip(("Ch", "Sh", "nSh"), ov), ring_j=ring_j)
     st_d = dict(zip(("Ch", "Sh", "nSh"), od), mask=mask)
@@ -533,6 +536,14 @@ def stream4(table, tok, flush_denorm=True):
     gives (rows 0..3 of every tile = the row, rows 4..31 = 0, every zero +0.0). Replaces embedding + concat + tilize. flush_denorm: write
     +0.0 for a bf16 denormal too, as the stock tilize does (one-chip test stream4: a denormal and a -0.0 column both come out +0.0).
     """
+    io, prog, out = stream4_desc(table, tok, flush_denorm)
+    ttnn.generic_op(io, prog)
+    return out
+
+
+def stream4_desc(table, tok, flush_denorm=True, row0=0, rows=None):
+    """stream4 as (io tensors, ProgramDescriptor, x) without running it, on grid rows row0 .. row0 + rows - 1 (default: the whole grid,
+    the stock placement); fewer cores take more column tiles each (the same per-tile writes)."""
     assert table.dtype == ttnn.bfloat16 and table.layout == ttnn.ROW_MAJOR_LAYOUT and int(table.shape[-1]) == 5120
     assert tok.dtype == ttnn.uint32 and tok.layout == ttnn.ROW_MAJOR_LAYOUT
     T = int(tok.shape[0])
@@ -540,7 +551,9 @@ def stream4(table, tok, flush_denorm=True):
     NCT = 160
     mesh = table.device()
     grid = mesh.compute_with_storage_grid_size()
-    allc = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)]
+    rows = int(grid.y) - row0 if rows is None else rows
+    allc = [(cx, cy) for cy in range(row0, row0 + rows) for cx in range(grid.x)]
+    assert len(allc) >= T
     cpr = min(len(allc) // T, NCT)
     nc = -(-NCT // cpr)
     cpr = -(-NCT // nc)
@@ -568,9 +581,8 @@ def stream4(table, tok, flush_denorm=True):
     )
     size = nc * 4096 + -(-pb // 64) * 64 + nc * 64
     prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=[_cb(core_set, CB, 1, size, ttnn.float32)])
-    prog.custom_program_hash = _hash(0xD08, T, tuple(ct))
-    ttnn.generic_op([tok, table, out], prog)
-    return out
+    prog.custom_program_hash = _hash(0xD08, T, tuple(ct), *((("rows", row0, rows),) if row0 else ()))
+    return [tok, table, out], prog, out
 
 
 def stream4_rows(rows, flush_denorm=True):

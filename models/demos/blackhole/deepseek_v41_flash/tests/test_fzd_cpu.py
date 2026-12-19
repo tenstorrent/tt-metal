@@ -58,7 +58,7 @@ def _cores(prog):
 @pytest.fixture
 def env(monkeypatch):
     for k in ("DSV41_FZD",) + tuple(
-        f"DSV41_FZD_{n}" for n in ("COMB", "WM", "GLUE", "LANE", "EMB", "CONF", "PACK", "FFN", "WO")
+        f"DSV41_FZD_{n}" for n in ("COMB", "WM", "GLUE", "LANE", "EMB", "EMBG", "CONF", "PACK", "FFN", "WO")
     ):
         monkeypatch.delenv(k, raising=False)
     CD._PENDING.clear()
@@ -448,3 +448,38 @@ def test_pack2(env):
     assert out.shape == [1, 20] and len(ran) == 1 and ran[0][0][-1] is out
     (k,) = ran[0][1].kernels
     assert list(k.compile_time_args)[:5] == [0, 10, 1, 64, 64]
+
+
+def test_stream4_desc_rows_and_emb_guest(env):
+    md = FakeMesh()
+    env.setattr(DF, "_acc", lambda t: [7])
+    env.setattr(ttnn, "allocate_tensor_on_device", lambda shape, dt, lay, m, mc: FakeT(m, list(shape), dt, lay, 0x9000))
+
+    class Tab(FakeT):
+        def buffer_page_size(self):
+            return 10240
+
+    class Tok(FakeT):
+        def buffer_page_size(self):
+            return 4
+
+    tab = Tab(md, [1000, 5120], layout=ttnn.ROW_MAJOR_LAYOUT)
+    tok = Tok(md, [10, 1], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    _, p0, _ = DF.stream4_desc(tab, tok)
+    _, p1, _ = DF.stream4_desc(tab, tok, row0=2, rows=8)
+    assert len(_cores(p0)) == 130 and {y for _, y in _cores(p1)} <= set(range(2, 10))
+
+    def cover(p):
+        (k,) = p.kernels
+        jobs = [_rt(k, x, y) for x, y in _cores(p)]
+        return {t: sorted(c for j in jobs if j[0] == t for c in range(j[1], j[1] + j[2])) for t in range(10)}
+
+    assert cover(p0) == cover(p1) == {t: list(range(160)) for t in range(10)}  # every row's 160 tiles, once
+    env.setenv("DSV41_FZD", "1")
+    env.setattr(DF, "stream4_ok", lambda *a: True)
+    assert FZD.emb_guest(md, tab, tok)
+    g = FZD._GUEST[id(md)]
+    assert g["tag"] == "emb" and g["rows"] == 8
+    FZD._GUEST.clear()
+    env.setenv("DSV41_FZD_EMBG", "0")
+    assert not FZD.emb_guest(md, tab, tok)

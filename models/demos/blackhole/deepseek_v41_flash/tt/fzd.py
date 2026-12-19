@@ -26,6 +26,9 @@ every value the drafter writes is bit-identical to the stock B2. Sub-switches (e
       program, i.e. beside it instead of after the chain; the chain does not read it.
   DSV41_FZD_PACK: trace B2's read-back row [drafts | confidences] built by one single-core program instead of reshape (120 cores,
       6-11 us) + concat (pure data movement: the same bytes).
+  DSV41_FZD_EMBG: the stream4 embedding of the draft rows (input of stage 0) runs on the free grid rows of draft_state, the first program
+      of trace B2, instead of after write_main: it reads only the bonus tokens, which exist at the start of B2 (the same stream4 kernel
+      and per-tile writes, over fewer cores).
   DSV41_FZD_GLUE: draft_full reuses the draft state built by write_main_full (it already holds the rows' frontier positions) instead of
       building the frontier rows again for nothing.
 """
@@ -395,4 +398,16 @@ def conf_guest(md, xb, cx, ckc):
         rows,
         lambda r0: _DF.xmm_desc(xb, cx, c[0], c[1], True, False, ttnn.float32, row0=r0),
     )
+    return True
+
+
+def emb_guest(md, table, tok):
+    """DSV41_FZD_EMBG: post stream4(table, tok) as a guest on the rows draft_state leaves free; False where it does not apply"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+    if not on("EMBG") or "emb" in _FAILED or not _DF.stream4_ok(table, tok):
+        return False
+    gy = int(md.compute_with_storage_grid_size().y)
+    rows = gy - 2  # draft_state takes T_v + T_d + 1 <= 26 cores: rows 0..1
+    post_guest(md, "emb", rows, lambda r0: _DF.stream4_desc(table, tok, row0=r0, rows=rows))
     return True
