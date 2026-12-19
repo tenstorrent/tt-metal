@@ -72,7 +72,9 @@ struct PipeShape {
 // The plan and its price (closed form; DESIGN.md 2.74 "Price").
 struct PipePlan {
     uint32_t spill = 0, sbh = 1, sbw = 1, win = 2;
-    uint32_t in0_direct = 0;  // GCB5: mcast_in0 interleaved: every worker reads every block from the banks (pipe_in0 DIRECT)
+    // GCB5: mcast_in0 interleaved: every worker reads every block from the banks (pipe_in0 DIRECT); in0_win: DIRECT's
+    // reads in flight (0: the kernel's 8)
+    uint32_t in0_direct = 0, in0_win = 0;
     // GCB5: the producer's credit loop per block (ack to the sender, its writes, the credit back), the stream's period
     // per block with the chosen window, cycles at the price clock
     double turn_cyc = 0, period_cyc = 0;
