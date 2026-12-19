@@ -30,7 +30,7 @@ def chain_hashes(token_ids, block: int, upto: int):
 # Copies through gdp/rtcopy.EntryCopy (one compiled program for every slot / pool index) instead of ttnn.slice +
 # slice_write (one program per (slot, index) pair, compiled at request time). Opt-in until job gdp_rt's EntryCopy
 # check passes on device.
-RTCOPY = os.environ.get("NEMOCHONK_SNAP_RTCOPY", "0") != "0"
+RTCOPY = os.environ.get("NEMOCHONK_SNAP_RTCOPY", "1") != "0"  # default since warmcheck / served_warm
 
 
 class GdpSnapshots:

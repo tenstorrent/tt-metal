@@ -248,7 +248,7 @@ class NemoGenerator:
             ttnn.synchronize_device(self.mesh)
             done[f"{bs}+{b}"] = round(time.perf_counter() - t, 2)
             print(f"[nemochonk] warm prefill continuation {bs}+{b}: {done[f'{bs}+{b}']} s", flush=True)
-        if os.environ.get("NEMOCHONK_PREFILL_P0_BUCKETS", "0") != "0":
+        if os.environ.get("NEMOCHONK_PREFILL_P0_BUCKETS", "1") != "0":
             # the MQA shape-stable path's start-dependent programs (every chunk bucket x key bucket x alignment),
             # shared by all MQA layers; warmed on one layer with a scratch cache
             from .mqa.prefill import warm_p0_shapes

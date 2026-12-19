@@ -27,7 +27,7 @@ SCRATCH = 16384
 
 
 def enabled() -> bool:
-    return os.environ.get("NEMOCHONK_PREFILL_P0_BUCKETS", "0") != "0"
+    return os.environ.get("NEMOCHONK_PREFILL_P0_BUCKETS", "1") != "0"  # default since warmcheck / served_warm
 
 
 def key_bucket(L: int) -> int:

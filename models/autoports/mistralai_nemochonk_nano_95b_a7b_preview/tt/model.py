@@ -28,22 +28,25 @@ PKG = __name__.rsplit(".", 1)[0]
 # while a repeat of the same length took 0.27 s (tests/prefill_lengths.py, job prefill_len). Buckets grow by <= 1.5x
 # below 1024 (weight-read bound there, padding is nearly free) and by <= 1.25x above; past 8192 (the served chunk
 # limit) multiples of 2048. Padding rows are masked out of the GDP state, and MQA writes only the real rows to its
-# caches; every per-token op ignores them. Opt-in (NEMOCHONK_PREFILL_BUCKETS=1) until tests/prefill_lengths.py's
-# padded == unpadded check passes on device; default: the old 32-row padding.
+# caches; every per-token op ignores them. Default on after served_warm and warmcheck (NEMOCHONK_PREFILL_BUCKETS=0
+# restores the old 32-row padding).
 PREFILL_BUCKETS = (32, 64, 128, 256, 384, 512, 768, 1024, 1280, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 8192)
 
 
-# NEMOCHONK_PREFILL_RTLAST=1 (opt-in): no prefill program keyed on the prompt length or on the slots of a call.
+# NEMOCHONK_PREFILL_RTLAST (default 1; =0 restores the slice path): no prefill program keyed on the prompt length or
+# on the slots of a call. Job warmcheck (5f4ba2d; served flags, 1M, the bench pattern + served_warm's 123 prefill calls
+# replayed, tests/prefill_warmcheck.py): 0 new programs and 0 re-captures after warm-up, against 54 programs and 35
+# re-captures with the slice path; the last-token hidden is bit-identical.
 # served_warm found, after warm-up, 1-3 compiles per new (start, length) piece and per new slot set: the last-token
 # ttnn.slice at row T - 1 (slice keys its program on the start), and logits_rows' ttnn.concat, whose program hash
 # carries an input-aliasing signature (one zero tensor repeated for the absent rows, so each set of present rows was
 # another program). With RT_LAST the head read runs over all Tp rows (row-wise) and a runtime-indexed copy
 # (gdp/rtcopy.EntryCopy) picks row T - 1; the absent rows of logits_rows are distinct persistent zero rows.
-RT_LAST = os.environ.get("NEMOCHONK_PREFILL_RTLAST", "0") != "0"
+RT_LAST = os.environ.get("NEMOCHONK_PREFILL_RTLAST", "1") != "0"
 
 
 def buckets_on() -> bool:
-    return os.environ.get("NEMOCHONK_PREFILL_BUCKETS", "0") != "0"
+    return os.environ.get("NEMOCHONK_PREFILL_BUCKETS", "1") != "0"
 
 
 def prefill_pad(T: int) -> int:
