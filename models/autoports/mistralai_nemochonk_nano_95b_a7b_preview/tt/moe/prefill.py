@@ -803,11 +803,12 @@ def latent_x(w: MoEWeights, u):
 # bit-identical to the unpadded run (T 1280 / n_valid 1100, 8192 / 6145), padded rows finite; T=8192 with 2047 padded
 # rows 10.85 -> 10.27 ms. NEMO_MOE_PAD_SKIP=0 turns it off.
 PAD_SKIP = os.environ.get("NEMO_MOE_PAD_SKIP", "1") == "1"
-# Per-token valid mask (opt-in, NEMO_MOE_VALID_MASK=1): moe_prefill(valid=valid_mask(mesh, v)) for inner padding (the
+# Per-token valid mask (default on after job moe_vmask at d3359c4101a: valid rows bit-identical to the all-rows run at
+# T 1024 / 8192 with inner pads and n_valid = T-3, masked routed rows 0; NEMO_MOE_VALID_MASK=0 ignores valid): moe_prefill(valid=valid_mask(mesh, v)) for inner padding (the
 # pad rows between batched prefill rows carry real activations and would route to real experts): rows with v = 0 get
 # no experts (router buckets skip them) and a zero routed output (slot_sum zeroes them), as rows >= n_valid. The mask
 # is a device tensor: one kernel variant (PF_VALID), no compile per mask. Off: valid is ignored.
-VALID_MASK = os.environ.get("NEMO_MOE_VALID_MASK", "0") == "1"
+VALID_MASK = os.environ.get("NEMO_MOE_VALID_MASK", "1") == "1"
 
 
 def valid_mask(mesh, v):
