@@ -1,0 +1,1156 @@
+{
+  "repository": "https://github.com/harbor-framework/terminal-bench",
+  "version": "v4.1.0",
+  "revision": "4070d6cef56a7d20cb5dc98d5e10ada88a6b9440",
+  "hf_mirror_revision": "c113b65be3040328e8d56a1361d90556d39ede4d",
+  "selection": [
+    {
+      "id": "wal-recovery-ordering",
+      "level": "medium",
+      "expert_hours": 6,
+      "category": "Software",
+      "artifacts": [
+        "/app/"
+      ],
+      "timeout": 1800.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-wal-recovery-ordering:tests",
+        "id": "sha256:3af50ca73f3075200dc4b6697f8e5635a82f9af80fae8906aaae6b40d58bb7fc",
+        "size": 173140093,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-wal-recovery-ordering:environment",
+        "id": "sha256:0706cbed851bc5ed57470192744445b0e8dcac7a65e4adc35129894e28a3bcbd",
+        "size": 44273516,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-wal-recovery-ordering:environment",
+        "id": "sha256:0706cbed851bc5ed57470192744445b0e8dcac7a65e4adc35129894e28a3bcbd",
+        "size": 44273516,
+        "workdir": "/app"
+      },
+      "source_sha256": "c95ae53c9e02918fc314ead2fefc06e806fc9eb970776e3dcc164eceaf783da2",
+      "toml_sha256": "f658477d5be1faf11a58335c28986740778df1f04c44227cff5e88fba63c531b",
+      "prompt_sha256": "f8e44418b9cb1329b1ac226d88a03c8c9654c496e1a32950ce31d768139a4ad3",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 410.76,
+        "noop": 25.06
+      }
+    },
+    {
+      "id": "biped-contact-dynamics",
+      "level": "medium",
+      "expert_hours": 5.0,
+      "category": "Science",
+      "artifacts": [
+        "/app/submission",
+        "/app/results/walk.npz",
+        "/app/results/jump.npz",
+        "/app/results/run.npz"
+      ],
+      "timeout": 2640.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 8192,
+          "cpus": 4
+        },
+        "environment": {
+          "memory_mb": 8192,
+          "cpus": 4
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-biped-contact-dynamics:tests",
+        "id": "sha256:ff709b9daa01653ffb611ae1f97dc382420ad360c21c8e7df07e667771da365f",
+        "size": 321179683,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-biped-contact-dynamics:environment",
+        "id": "sha256:b9ce14712f92c7fae563190e65a6e65c07526a0de587917d42e939de9d7628c7",
+        "size": 222650358,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-biped-contact-dynamics:environment",
+        "id": "sha256:b9ce14712f92c7fae563190e65a6e65c07526a0de587917d42e939de9d7628c7",
+        "size": 222650358,
+        "workdir": "/app"
+      },
+      "source_sha256": "738f6274f22453a7d747a531c030feb8757f4360b4a8d761c4f1735db6fc737d",
+      "toml_sha256": "45871fc4e4d24cb18d39f461b2412c05a66a755d8b61edadc5983a6568e6bd45",
+      "prompt_sha256": "f7449495a333fe05f01809b3d3b044f3a93fb8f32fc7fe2408b38061debd83ef",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 9.54,
+        "noop": 11.35
+      }
+    },
+    {
+      "id": "freecad-spring-clip",
+      "level": "short",
+      "expert_hours": 2.0,
+      "category": "Hardware",
+      "artifacts": [
+        "/app/answer.py",
+        "/app/answer_base.FCStd",
+        "/app/answer_edit.FCStd"
+      ],
+      "timeout": 600.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-freecad-spring-clip:tests",
+        "id": "sha256:d23e2af224e4089a880a91345cca3d3d8227b92045fdbe0d9b8f126d1377b02a",
+        "size": 1293627212,
+        "workdir": "/tmp"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-freecad-spring-clip:environment",
+        "id": "sha256:63a11bf9cfb725f590afbec4d75a6c54494b60dc80fee715896bc595163b56e6",
+        "size": 1086334466,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-freecad-spring-clip:environment",
+        "id": "sha256:63a11bf9cfb725f590afbec4d75a6c54494b60dc80fee715896bc595163b56e6",
+        "size": 1086334466,
+        "workdir": "/app"
+      },
+      "source_sha256": "e756850a7294655fbe2f5d783c1375d38052a3747fb0fc1c0f9f63ff49761dd4",
+      "toml_sha256": "05e468ee4cc3bfd230f6a045d1dddc68b136bf2820bb0163616e0010b8659c3f",
+      "prompt_sha256": "28596ebe9683dbd0aa1067bc6b97d136b58c44d2578f7d7f674daefe6a264a07",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 26.49,
+        "noop": 12.14
+      }
+    },
+    {
+      "id": "photonic-waveguide-routing",
+      "level": "short",
+      "expert_hours": 0.75,
+      "category": "Software",
+      "artifacts": [
+        "/app/routing_result_1.json"
+      ],
+      "timeout": 300.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-photonic-waveguide-routing:tests",
+        "id": "sha256:883e387dd07664d3ce8ca37cb25a00ae102550894640ddd08ceca474fc364a7f",
+        "size": 180051099,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-photonic-waveguide-routing:environment",
+        "id": "sha256:ae92e89d66c102fe70d0f040e968a01a48dc7b6fdb52a9ac84c69ef4dc8cbd33",
+        "size": 122019973,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-photonic-waveguide-routing:environment",
+        "id": "sha256:ae92e89d66c102fe70d0f040e968a01a48dc7b6fdb52a9ac84c69ef4dc8cbd33",
+        "size": 122019973,
+        "workdir": "/app"
+      },
+      "source_sha256": "cbbaa2a7ce564d75f3e03bd9f19ed87925bb3d1ced1870380e5afa791e9dafd2",
+      "toml_sha256": "7f56e32425b012ba98f05ca8e24cd8ca5dd242e80d92e6b84b63d4802f44e10e",
+      "prompt_sha256": "4e980c5b49b1ce91f92d59e73d1b1b71b526a471c35e0fa0ecfe95b839388cb9",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 103.63,
+        "noop": 15.43
+      }
+    },
+    {
+      "id": "mvcc-lsm-compaction",
+      "level": "medium",
+      "expert_hours": 4,
+      "category": "Software",
+      "artifacts": [
+        "/app/Makefile",
+        "/app/crash_report.txt",
+        "/app/include/mvcc_lsm/flush_builder.h",
+        "/app/include/mvcc_lsm/lsm_db.h",
+        "/app/include/mvcc_lsm/snapshot_context.h",
+        "/app/include/mvcc_lsm/types.h",
+        "/app/include/mvcc_lsm/version.h",
+        "/app/include/mvcc_lsm/version_store.h",
+        "/app/src/flush_builder.cc",
+        "/app/src/lsm_db.cc",
+        "/app/src/snapshot_context.cc",
+        "/app/src/version_store.cc",
+        "/app/tests/regression_test.cc",
+        "/app/tests/stress_repro.cc"
+      ],
+      "timeout": 900.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-mvcc-lsm-compaction:tests",
+        "id": "sha256:69c30ca473ab4ff471b43484709b71348d9d43d1f9715d6f91969786296e0d99",
+        "size": 264123465,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-mvcc-lsm-compaction:environment",
+        "id": "sha256:4f31b0b24e9968e21ee486871c46e8740dd173841a075efd072e32a911085aad",
+        "size": 158316854,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-mvcc-lsm-compaction:environment",
+        "id": "sha256:4f31b0b24e9968e21ee486871c46e8740dd173841a075efd072e32a911085aad",
+        "size": 158316854,
+        "workdir": "/app"
+      },
+      "source_sha256": "df94831c3b92fa222fb6733938f45290a604dcacd41513f853c9641ef16d5491",
+      "toml_sha256": "c376f08c32ec15c240364425f5fc3d6186b9d58fae581abef6332d970264f5a4",
+      "prompt_sha256": "76c595ed358032ab3c5af64292564e0f58346e629318c7d791b9b91f5ae1ca08",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 294.42,
+        "noop": 202.33
+      }
+    },
+    {
+      "id": "cargo-flight-dispatch",
+      "level": "short",
+      "expert_hours": 2.5,
+      "category": "Operations",
+      "artifacts": [
+        "/app/navigation.py",
+        "/app/aircraft.py",
+        "/app/dispatch.py",
+        "/app/requirements.txt",
+        "/app/apt-packages.txt"
+      ],
+      "timeout": 600.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-cargo-flight-dispatch:tests",
+        "id": "sha256:0e1ec471e098b5cb9a1cc63027b74caff12ad503ec6ae8f00e7c273d154c556a",
+        "size": 162660582,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-cargo-flight-dispatch:environment",
+        "id": "sha256:f31a9e0ccfa6973b3a4cdc37a97de835dc3244b2d4f184dd3d4defa785e52a10",
+        "size": 44379907,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-cargo-flight-dispatch:environment",
+        "id": "sha256:f31a9e0ccfa6973b3a4cdc37a97de835dc3244b2d4f184dd3d4defa785e52a10",
+        "size": 44379907,
+        "workdir": "/app"
+      },
+      "source_sha256": "e6902b8d632953f57486a6f0c2aeab0abbc3408518b3b37d2c47d12b7ff88ced",
+      "toml_sha256": "16e5f13ae8b9fdadb5f18950850afdcf8f0252fab625126780dc926562304570",
+      "prompt_sha256": "a7b0333a36ba08895d4858a6f216de7802b4e584566149acbb2ccb4420be165d",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 14.54,
+        "noop": 10.83
+      }
+    },
+    {
+      "id": "ontology-kg-querying",
+      "level": "long",
+      "expert_hours": 20,
+      "category": "Software",
+      "artifacts": [
+        "/app/pipeline.py",
+        "/app/cross_border_operational_points.rq",
+        "/app/qualified_cross_border_points.rq",
+        "/app/requirements.txt",
+        "/app/2024-q2/unified.ttl",
+        "/app/2024-q2/austria_2024_q2.ttl",
+        "/app/2024-q2/belgium_2024_q2.ttl",
+        "/app/2024-q2/germany_2024_q2.ttl",
+        "/app/2024-q2/greece_2024_q2.ttl",
+        "/app/2024-q2/italy_2024_q2.ttl",
+        "/app/2024-q2/netherlands_2024_q2.ttl",
+        "/app/2024-q2/ontology_core.owl",
+        "/app/2024-q2/ontology_network.owl",
+        "/app/2024-q2/validation_shapes.owl",
+        "/app/2024-q2/ontology_vehicle.owl",
+        "/app/2024-q2/slovenia_2024_q2.ttl",
+        "/app/2024-q2/spain_2024_q2.ttl"
+      ],
+      "timeout": 1500.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-ontology-kg-querying:tests",
+        "id": "sha256:bcc71a4ea0b8527daf888a92f318110db3737b7ee102d9f376be2a099100e3fb",
+        "size": 173948901,
+        "workdir": "/app"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-ontology-kg-querying:environment",
+        "id": "sha256:7bdd0819c1c99c590306c57ae2e7988461f5d7388fd1e4dc2522291e40c3eccf",
+        "size": 65908686,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-ontology-kg-querying:environment",
+        "id": "sha256:7bdd0819c1c99c590306c57ae2e7988461f5d7388fd1e4dc2522291e40c3eccf",
+        "size": 65908686,
+        "workdir": "/app"
+      },
+      "source_sha256": "e43d057b51ba0c5430546f1020252db0c22289f9204b1a3efc4603b1b1f67f78",
+      "toml_sha256": "2fe00c3f8340df11aa16b9a0d6ad5aca1dbc75142f1543fc4cc78a47b62e0c04",
+      "prompt_sha256": "e20d406a83fdfb97a829e71ec1674d2bf2c662257b86c2f3be8755c77a142fab",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 27.73,
+        "noop": 63.53
+      }
+    },
+    {
+      "id": "ks-solver-cpp",
+      "level": "long",
+      "expert_hours": 10,
+      "category": "Science",
+      "artifacts": [
+        "/app/"
+      ],
+      "timeout": 180.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 8192,
+          "cpus": 4
+        },
+        "environment": {
+          "memory_mb": 8192,
+          "cpus": 4
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-ks-solver-cpp:tests",
+        "id": "sha256:0edc3b573af16d84bdc6a981c22b7208adb09d914291be2f72b8b09075c590d2",
+        "size": 375791517,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-ks-solver-cpp:environment",
+        "id": "sha256:b09ed2593fedd974b4f05be6278c0d911f9857637da450282e8a1681dacb3330",
+        "size": 139817507,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-ks-solver-cpp:environment",
+        "id": "sha256:b09ed2593fedd974b4f05be6278c0d911f9857637da450282e8a1681dacb3330",
+        "size": 139817507,
+        "workdir": "/app"
+      },
+      "source_sha256": "a111d228125b3f871ad5bb882221f5d72d4730cd8a26e10b13de31b991fd0923",
+      "toml_sha256": "ea04a9b560e9eda13c03b9ffdfac5fe86d59e703c521ec29d21376ec740666ea",
+      "prompt_sha256": "5725992168af454e73174efb4b5f60eb99124f036ed2bd60eab70555869e0b75",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 26.91,
+        "noop": 24.05
+      }
+    },
+    {
+      "id": "distributed-dedup",
+      "level": "long",
+      "expert_hours": 10,
+      "category": "Software",
+      "artifacts": [
+        "/app/submission/src/main/scala/tb/dedup/submission/SubmissionDedup.scala"
+      ],
+      "timeout": 3900.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 16384,
+          "cpus": 8
+        },
+        "environment": {
+          "memory_mb": 16384,
+          "cpus": 8
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-distributed-dedup:tests",
+        "id": "sha256:851c4f1dbd142ce4a2c094dd24f421b7a894ad9ff8ba795b091b097f3e5c2444",
+        "size": 846475336,
+        "workdir": "/app"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-distributed-dedup:environment",
+        "id": "sha256:6588fd5c9bd428495666b4a8923146bc87eae4988b2313b5d474a5f23438f2e5",
+        "size": 652741902,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-distributed-dedup:environment",
+        "id": "sha256:6588fd5c9bd428495666b4a8923146bc87eae4988b2313b5d474a5f23438f2e5",
+        "size": 652741902,
+        "workdir": "/app"
+      },
+      "source_sha256": "b539c48ed955caf9914f0657917606faa0dce9de743dee587c418bca325d02cb",
+      "toml_sha256": "e7798c3b81d7e2283e986c574ee7e8068ad2b6af5d5f57e935e46487b4748075",
+      "prompt_sha256": "c466abed3f57377f1ee5aec6c7777f847cc9ae073364935470c83a4964a985d8",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 826.49,
+        "noop": 452.71
+      }
+    },
+    {
+      "id": "production-planning",
+      "level": "medium",
+      "expert_hours": 4.0,
+      "category": "Operations",
+      "artifacts": [
+        "/app/output/erp_writeback.sql",
+        "/app/output/mes_writeback.sql",
+        "/app/output/wms_writeback.sql"
+      ],
+      "timeout": 120.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-production-planning:tests",
+        "id": "sha256:ff6887edd5b98197bec942797374fe65817e62151432c2ec34ccdce9ebb7a930",
+        "size": 164793342,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-production-planning:environment",
+        "id": "sha256:2463a40eb8537c34b0d75288251c9e68827376ee48976912b49902828920ea28",
+        "size": 67915049,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-production-planning:environment",
+        "id": "sha256:2463a40eb8537c34b0d75288251c9e68827376ee48976912b49902828920ea28",
+        "size": 67915049,
+        "workdir": "/app"
+      },
+      "source_sha256": "c409c5b2f78026f31e52cbf99f0b27b3609e3fa71cd81ee7dead58d3280c8d5c",
+      "toml_sha256": "89cc5f434b706a3e1321fe9a0aed8625b384fca8dd9a9cd35f63ce52de910ae6",
+      "prompt_sha256": "6e91894f336151c0bfd37dac384e45da6d80915e08c4f9e9ef90d1d172035d8e",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 26.42,
+        "noop": 26.92
+      }
+    },
+    {
+      "id": "batched-eval-parity",
+      "level": "long",
+      "expert_hours": 24.0,
+      "category": "ML",
+      "artifacts": [
+        "/app/evalbench/"
+      ],
+      "timeout": 900.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 1
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-batched-eval-parity:tests",
+        "id": "sha256:f1eb1ca2989993c6c6639dc768318950b42741b55f34c0316c608356de72df59",
+        "size": 191706343,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-batched-eval-parity:environment",
+        "id": "sha256:e2e610d563b49033a00f0be6241e2e8b810e633fa2523546a4ce311296156d07",
+        "size": 85867939,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-batched-eval-parity:environment",
+        "id": "sha256:e2e610d563b49033a00f0be6241e2e8b810e633fa2523546a4ce311296156d07",
+        "size": 85867939,
+        "workdir": "/app"
+      },
+      "source_sha256": "5fdebc93b36cbeeda8f00adf99e9f6ad06e7e0c52844cc3ec91364c5e029ffb8",
+      "toml_sha256": "3e2a323efe4b8e0dad0b0e88d03b73bd0ada37e3214a8ed7874d0b857cd17b24",
+      "prompt_sha256": "5da93cdf030a3d4a10bcb463fe313c8b317d99568dae74c52ebb493ab63308dc",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 128.41,
+        "noop": 42.5
+      }
+    },
+    {
+      "id": "wdm-design",
+      "level": "medium",
+      "expert_hours": 4.0,
+      "category": "Science",
+      "artifacts": [
+        "/app/design.npy",
+        "/app/meta.json"
+      ],
+      "timeout": 1200.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 16384,
+          "cpus": 8
+        },
+        "environment": {
+          "memory_mb": 16384,
+          "cpus": 8
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-wdm-design:tests",
+        "id": "sha256:f8f959d620b6c20082d6600304211706a40d61082ec83b5411cba33c457c1479",
+        "size": 491008892,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-wdm-design:environment",
+        "id": "sha256:31ed60e3ba062b4ecc3ebcf9cf123c085098f84635fd1cb6990574857cfabff1",
+        "size": 591081774,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-wdm-design:environment",
+        "id": "sha256:31ed60e3ba062b4ecc3ebcf9cf123c085098f84635fd1cb6990574857cfabff1",
+        "size": 591081774,
+        "workdir": "/app"
+      },
+      "source_sha256": "6bcb32b85fb9b0ecfd388bf3c211a676a28bf22cf9ea7b010642f8cafac77b7c",
+      "toml_sha256": "4c8b20c37a70b6e8c8a02c7c8fcbda68475722f526d3e5628b5136810ce5c062",
+      "prompt_sha256": "3c5f62913fbd41affb92afcc0d25a673cc8c0d95f0b477cbf6d185800082595b",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 7.06,
+        "noop": 4.57
+      }
+    },
+    {
+      "id": "retro-console-soc",
+      "level": "long",
+      "expert_hours": 10,
+      "category": "Hardware",
+      "artifacts": [
+        "/app/src/"
+      ],
+      "timeout": 1200.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-retro-console-soc:tests",
+        "id": "sha256:3f969bbfd9cd3bcaf27ef64b766462717be06e6be80a151ee389737988b506b2",
+        "size": 633759268,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-retro-console-soc:environment",
+        "id": "sha256:daf663894840cda08574572bbd14b0521688f2cbb85a83e00bc1d7b3b3a3338a",
+        "size": 519109754,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-retro-console-soc:environment",
+        "id": "sha256:daf663894840cda08574572bbd14b0521688f2cbb85a83e00bc1d7b3b3a3338a",
+        "size": 519109754,
+        "workdir": "/app"
+      },
+      "source_sha256": "09959120ce7d9da288e54a8e13b0e9f0ee6fe7827b38aacc9deded43fce4f200",
+      "toml_sha256": "46383a2d0cb8f9a901d5d95290bfaff6711a039ecab18b48cbe64369b3d878b2",
+      "prompt_sha256": "8a5e2393ae8b53b015ab27761016ea6475dcde5231a43570cfce6f7953892e5d",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 182.24,
+        "noop": 10.07
+      }
+    },
+    {
+      "id": "pretrain-shard-corruption",
+      "level": "short",
+      "expert_hours": 2.0,
+      "category": "ML",
+      "artifacts": [
+        "/app/checkpoints/model_final.pt",
+        "/app/checkpoints/train_metrics.json",
+        "/app/train_pretrain.py",
+        "/app/run_pretrain.sh",
+        "/app/data/train/index.json",
+        "/app/data/train/chunk-0-0.bin",
+        "/app/data/train/chunk-0-1.bin",
+        "/app/data/train/chunk-0-2.bin",
+        "/app/data/train/chunk-0-3.bin",
+        "/app/data/train/chunk-0-4.bin",
+        "/app/data/train/chunk-0-5.bin",
+        "/app/data/train/chunk-0-6.bin",
+        "/app/data/train/chunk-0-7.bin",
+        "/app/data/train/chunk-0-8.bin",
+        "/app/data/train/chunk-0-9.bin",
+        "/app/data/train/chunk-0-10.bin",
+        "/app/data/train/chunk-0-11.bin",
+        "/app/data/train/chunk-0-12.bin",
+        "/app/data/train/chunk-0-13.bin",
+        "/app/data/train/chunk-0-14.bin",
+        "/app/data/train/chunk-0-15.bin",
+        "/app/data/train/chunk-0-16.bin",
+        "/app/data/train/chunk-0-17.bin",
+        "/app/data/train/chunk-0-18.bin",
+        "/app/data/train/chunk-0-19.bin",
+        "/app/data/val/val.bin"
+      ],
+      "timeout": 600.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 8192,
+          "cpus": 4
+        },
+        "environment": {
+          "memory_mb": 8192,
+          "cpus": 4
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-pretrain-shard-corruption:tests",
+        "id": "sha256:d5f0de958bdd4a60d3d73283c138417e265d5c368658716de43cda65bdda7d7a",
+        "size": 387664971,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-pretrain-shard-corruption:environment",
+        "id": "sha256:ba2ea5a8c89b96c9a088c31cf7954d048a50c5dab8d37e129f109a162c5e1d59",
+        "size": 340773118,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-pretrain-shard-corruption:environment",
+        "id": "sha256:ba2ea5a8c89b96c9a088c31cf7954d048a50c5dab8d37e129f109a162c5e1d59",
+        "size": 340773118,
+        "workdir": "/app"
+      },
+      "source_sha256": "afe24fc6121ad8026e7d412955fa87ab9ef55979fe13e79d2df1a1b26f79f8c0",
+      "toml_sha256": "ea3da90db5e3386b6f6e33b477e98d7596d0320c927c4b249320261219943c45",
+      "prompt_sha256": "a9c0f8112fcad8afbaf5106062f390c528c61d536618e71e57fbad2651524fd5",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 141.22,
+        "noop": 36.47
+      }
+    },
+    {
+      "id": "freecad-impeller",
+      "level": "short",
+      "expert_hours": 2.0,
+      "category": "Hardware",
+      "artifacts": [
+        "/app/answer.py",
+        "/app/answer_base.FCStd",
+        "/app/answer_edit.FCStd"
+      ],
+      "timeout": 600.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-freecad-impeller:tests",
+        "id": "sha256:f901cffaddb3b34c71d57cfa0608da25f1ee1a46f2b667f1f13f69786a7b0fb6",
+        "size": 1294766549,
+        "workdir": "/tmp"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-freecad-impeller:environment",
+        "id": "sha256:a57a1bbceb49e4c02140c3ca76f43a88042bdf99a7e019380b893bc07112c9a3",
+        "size": 1086334466,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-freecad-impeller:environment",
+        "id": "sha256:a57a1bbceb49e4c02140c3ca76f43a88042bdf99a7e019380b893bc07112c9a3",
+        "size": 1086334466,
+        "workdir": "/app"
+      },
+      "source_sha256": "861523dc514c587ef9a8842bb22ec91b886b0e2c393b5719c21bcd557488b36d",
+      "toml_sha256": "3cf27a3d471430e3ee023a22ce3b0aae6d479510831ecc9eb04644fbb6abe498",
+      "prompt_sha256": "3a887462e0134d9a5de50f72ce178b2aa135d516ce03c3abc1c9af55d06d06b7",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 18.62,
+        "noop": 20.68
+      }
+    },
+    {
+      "id": "roy-polymorph-cn",
+      "level": "short",
+      "expert_hours": 3.0,
+      "category": "Science",
+      "artifacts": [
+        "/results/TB3_Conf_Answers.csv"
+      ],
+      "timeout": 300.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-roy-polymorph-cn:tests",
+        "id": "sha256:6f01053e7bbd9d2355b676202f2c6e546a39d36b9bcf5e75d63301c6fd1cbbf8",
+        "size": 169281245,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-roy-polymorph-cn:environment",
+        "id": "sha256:e608bdc11142fcb9d058ea7920cc3abdbbc59a04280d03d2086598b0296d5de2",
+        "size": 300958389,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-roy-polymorph-cn:oracle",
+        "id": "sha256:cc21d2e62e681671c0cf4346b232b8ac8395f5c30075ea8b622b755bd0cf2d66",
+        "size": 300972256,
+        "workdir": "/app"
+      },
+      "source_sha256": "aa47d05ba7a843cf1d78f6c3c367a10ffa5d938491c027139a77983eb6006915",
+      "toml_sha256": "5904cc346174b211d659887a969ab58f1b99f75b793bca7ad811b07127b84633",
+      "prompt_sha256": "da944cb2cafd1183cc2b9c6356e8872214af45111f1bbc800d9304e6c4d180e1",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 7.74,
+        "noop": 6.35
+      }
+    },
+    {
+      "id": "session-window-debug",
+      "level": "long",
+      "expert_hours": 8,
+      "category": "Software",
+      "artifacts": [
+        "/app/app/"
+      ],
+      "timeout": 300.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-session-window-debug:tests",
+        "id": "sha256:a0576b51804bf3405274960bc48297feb8cb98c7e7011cf22df115dd93c202e6",
+        "size": 174787788,
+        "workdir": "/tests"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-session-window-debug:environment",
+        "id": "sha256:77f436e129abe7a687b779e3ee729deb320cb6c7ed35c1a6e846f2a6d389f527",
+        "size": 88089182,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-session-window-debug:environment",
+        "id": "sha256:77f436e129abe7a687b779e3ee729deb320cb6c7ed35c1a6e846f2a6d389f527",
+        "size": 88089182,
+        "workdir": "/app"
+      },
+      "source_sha256": "01e3bc9bc72df68169f4018196fb9fb0d7e3b10c8dadffc5fbe333f7ce24cd0e",
+      "toml_sha256": "6bbd8fed0afdbd96ad1e0030c1da8b93792b51853fd1891285c6e478eaf34adf",
+      "prompt_sha256": "65b05c866323a7b7195a5ab72ac9c4844d1d4e5f179ff24c15baf86a5a50e193",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 21.27,
+        "noop": 30.7
+      }
+    },
+    {
+      "id": "embedding-drift-monitor",
+      "level": "medium",
+      "expert_hours": 5,
+      "category": "ML",
+      "artifacts": [
+        "/app/drift_monitor",
+        "/app/data"
+      ],
+      "timeout": 300.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-embedding-drift-monitor:tests",
+        "id": "sha256:5baeee99ae9ddd8b4833f72cef63ca8d57d5969221ef2a8271504117018918c8",
+        "size": 230571099,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-embedding-drift-monitor:environment",
+        "id": "sha256:f6d5e33cd1fc6fb3d9ef64d16a1786d47a26a19d8a5687b9cbc26a27f7de2bcd",
+        "size": 99537429,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-embedding-drift-monitor:environment",
+        "id": "sha256:f6d5e33cd1fc6fb3d9ef64d16a1786d47a26a19d8a5687b9cbc26a27f7de2bcd",
+        "size": 99537429,
+        "workdir": "/app"
+      },
+      "source_sha256": "21e916826de7ab83951c699b45639488edc4d9e66270408febfab57ed9dff5da",
+      "toml_sha256": "579468864b0eb94c9cb60cb456f93ef7e9ffff05c60ffc5fa6ebda766c82f245",
+      "prompt_sha256": "948fec73b3457300d42d258c2c17ece57052bde4d343063604dff3cb5bf5c5a9",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 82.69,
+        "noop": 79.48
+      }
+    },
+    {
+      "id": "mp-checkpoint-consolidation",
+      "level": "medium",
+      "expert_hours": 6.0,
+      "category": "ML",
+      "artifacts": [
+        "/app/output/model.safetensors"
+      ],
+      "timeout": 300.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 4
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 4
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-mp-checkpoint-consolidation:tests",
+        "id": "sha256:3424d87612faaf4d11fc492fd1659ff2428633e3479f0134ff280aa4fc561df8",
+        "size": 339162579,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-mp-checkpoint-consolidation:environment",
+        "id": "sha256:a759ef7f517cdb3dff6c71abb968ddcd678481901c2fd936db5bbbd8f2c63cbb",
+        "size": 633491443,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-mp-checkpoint-consolidation:environment",
+        "id": "sha256:a759ef7f517cdb3dff6c71abb968ddcd678481901c2fd936db5bbbd8f2c63cbb",
+        "size": 633491443,
+        "workdir": "/app"
+      },
+      "source_sha256": "2cf77f0b08152f779f2ef76bbf95af8271539120d61eaed2fee8bd8e93d14d8d",
+      "toml_sha256": "d6665f0ced5734759f4ce55ad83ca539b2109e688a4ab28869646d334c621ae6",
+      "prompt_sha256": "df8f13f7faa837f07427d1b60cd32b5417a335099095e4ba55c0de8b2f22befe",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 27.67,
+        "noop": 24.7
+      }
+    },
+    {
+      "id": "fin-saccr-rwa",
+      "level": "long",
+      "expert_hours": 8.0,
+      "category": "Operations",
+      "artifacts": [
+        "/app/output/sa_ccr_results.csv",
+        "/app/output/sa_ccr_workings.xlsx",
+        "/app/inputs/portfolio.csv"
+      ],
+      "timeout": 600.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 4096,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 4096,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-fin-saccr-rwa:tests",
+        "id": "sha256:16d3ea88367c398b688ee1f3119520ac232c46023bbd3f46e85084eb79ed1017",
+        "size": 141695587,
+        "workdir": "/"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-fin-saccr-rwa:environment",
+        "id": "sha256:ea77d097b23b78438471213409f5771b155b73b30fdd70cc47d95c62486b266d",
+        "size": 45451128,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-fin-saccr-rwa:oracle",
+        "id": "sha256:b1ebf1082de88256ceee633c1db9554f01ef5353d8bcffe41fda911f634be688",
+        "size": 46109365,
+        "workdir": "/app"
+      },
+      "source_sha256": "637b3ec516dcfff19f25c0855c71cbafc7b88fc901b4b5c78ad48a8f34bf8d66",
+      "toml_sha256": "3caf42f26b2710df3193126b9d6a610188fa1471ed496e344e592c1e6ff76799",
+      "prompt_sha256": "7b49f7e95dc8f991ef80ef18fb6f1431cb27cea7506f2e0327edacbf30d5b4ef",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 9.8,
+        "noop": 8.06
+      }
+    },
+    {
+      "id": "data-anonymization",
+      "level": "long",
+      "expert_hours": 24,
+      "category": "Software",
+      "artifacts": [
+        "/app/anon.py",
+        "/app/policy.yaml"
+      ],
+      "timeout": 7200.0,
+      "resources": {
+        "verifier": {
+          "memory_mb": 8192,
+          "cpus": 2
+        },
+        "environment": {
+          "memory_mb": 8192,
+          "cpus": 2
+        }
+      },
+      "verifier": {
+        "image": "nemochonk-terminal19-data-anonymization:tests",
+        "id": "sha256:c830375bc71cf2004721c9791728b5736f344789a529f46d202096cfb9067902",
+        "size": 302920606,
+        "workdir": "/app"
+      },
+      "environment": {
+        "image": "nemochonk-terminal19-data-anonymization:environment",
+        "id": "sha256:a746ecdf43d15d308787b99ece410115a08c16fdaba7ec8cdf581cf29e792c40",
+        "size": 212845066,
+        "workdir": "/app"
+      },
+      "oracle": {
+        "image": "nemochonk-terminal19-data-anonymization:environment",
+        "id": "sha256:a746ecdf43d15d308787b99ece410115a08c16fdaba7ec8cdf581cf29e792c40",
+        "size": 212845066,
+        "workdir": "/app"
+      },
+      "source_sha256": "ec7c116cff02333f76a05769742a9925162ea70f48633a8436cbbfaef3f29196",
+      "toml_sha256": "51e02406725bb837f3a90858f6e08ff11873bf7870a4d71c6180db1a65376dda",
+      "prompt_sha256": "2b1c2f0be6beb3ac6aea1a3c59325fc3e5d5c20ffcdb1ea4347afb8f004709c1",
+      "controls": {
+        "oracle": 1,
+        "noop": 0
+      },
+      "control_wall_seconds": {
+        "oracle": 345.44,
+        "noop": 4.91
+      }
+    }
+  ],
+  "excluded": {
+    "ctr-optimization": "multi-container",
+    "cumulative-layout-shift": "multi-container",
+    "freight-dispatch-shift": "multi-container",
+    "heat-pump-warranty": "multi-container",
+    "intrastat-meldung": "multi-container",
+    "kv-live-surgery": "multi-container",
+    "legacy-utility-triage": "multi-container",
+    "live-database-cutover": "multi-container",
+    "nextjs-performance": "multi-container",
+    "payments-pipeline-fix": "multi-container",
+    "fp8-rmsnorm-gemm": "GPU",
+    "jax-speedrun-gpu": "GPU",
+    "math-eval-grader": "GPU",
+    "atrx-vep-crispr": "out of scope (biology)",
+    "bun-sourcemap-leak": "out of scope (security)",
+    "foodstuff-beta-activity": "out of scope (radiological measurements)",
+    "formal-crypto": "out of scope (cryptography)",
+    "glycan-ms2-elucidation": "out of scope (biology)",
+    "gsea-proteomics": "out of scope (biology)",
+    "html-js-filter": "out of scope (security)",
+    "interleaved-vigenere": "out of scope (cryptography)",
+    "medical-claims-processing": "multi-container",
+    "protein-autointerp-disulfide": "out of scope (biology)",
+    "shadow-relay": "out of scope (security)",
+    "uefi-bootkit": "out of scope (security)",
+    "vba-userform-port": "networked verifier",
+    "vllm-deepseek-streaming": "vllm import",
+    "react-lead-form": "reference solution exits 1 on npm test (no Vitest files in supplied environment)",
+    "cad-model": "image, score or audio supplied as primary input",
+    "freecad-platform-drawing": "image, score or audio supplied as primary input",
+    "layout-config-recreation": "image, score or audio supplied as primary input",
+    "layout-config-recreation2": "image, score or audio supplied as primary input",
+    "music-harmony": "image, score or audio supplied as primary input",
+    "satb-audio-transcription": "image, score or audio supplied as primary input",
+    "lake-temp-glm": "network or native simulation stack absent in offline agent image",
+    "hof-topology-interpenetration": "network or native simulation stack absent in offline agent image",
+    "vpp-loss-divergence": "artifact collection outside the task workspace with path exclusions",
+    "risk-scorer-replay": "restricted image user cannot install isolated Vibe in /atlas",
+    "rs-archive-clone": "restricted image user cannot install isolated Vibe in /atlas",
+    "vf2-speedup-networkx": "build invokes unpinned remote bootstrap script",
+    "coq-block-bound": "excluded from build plan due to proof toolchain size and compile cost",
+    "takens-embedding-lean": "excluded from build plan due to proof toolchain size and compile cost",
+    "sglang-qwen-burst": "agent Dockerfile clones full git repository with potentially newer fixes",
+    "sound-change-cascade": "positive control failed during oracle staging (permission denied); no retry",
+    "telecom-entity-resolution": "image makes /app/data directory inaccessible without capability override"
+  }
+}

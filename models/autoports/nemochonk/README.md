@@ -304,6 +304,8 @@ retain requests, tool calls,
 responses and sampling counters inside the job directory. Keep these
 logs private. Development reset endpoints stay off in ordinary service.
 
+For the model-card comparisons, see [AA-Omniscience, SWE-Atlas and Terminal-Bench](eval/CARD.md).
+
 See [the generator interface](tt/README.md) for lower-level usage and
 [the report](REPORT.md) for which checks have passed on each revision.
 
