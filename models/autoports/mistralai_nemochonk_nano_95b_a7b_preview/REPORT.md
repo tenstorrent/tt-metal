@@ -320,6 +320,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   kernel data (inspector RPC off). Next: rc_served3 with NEMO_MOE_EPB16=2 (the prime suspect: B>8-only, sync-heavy,
   data-dependent through routes) and TT_METAL_INSPECTOR_RPC=1, stall limit 10 min; the framework agent's replay
   (served_hang_r1) bisects offline.
+- 10:16Z rc_served2 reset. Both hangs' triages fail check_cb_inactive on one core only: chip 1, worker (8,0), "NOC1 CB0
+  active" (a NoC write that never completes). (8,0) is the MoE red core (second fabric link, fabric writes) of the
+  EPB16=4 B=16 layout; none of the 17 other triages on record show this. NEMO_MOE_EPB16 default back to 2 (9f798fb7e57;
+  costs ~1 ms/step at B=16, the gain moe_epb16 measured); =4 stays opt-in until the red core's stuck write is fixed.
+  Confirmation runs: served_hang_bis (offline replay, EPB16 2 then 4, inspector on), then rc_served3 (served, EPB16=2).
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
