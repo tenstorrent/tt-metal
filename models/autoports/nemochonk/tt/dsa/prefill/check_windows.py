@@ -89,6 +89,8 @@ def check(mesh, ckpt, args):
             pair.stage.share_short = False
             pair.stage.local_kv = False
             pair.stage.spare_kv = False
+            pair.stage.pipe_kv = False
+            pair.stage.row_exp = False
             pair.stage.local_index = 0
             pair.stage.kv_slots = 0
             pair.stage.fast_tiles = False
@@ -209,6 +211,9 @@ def check(mesh, ckpt, args):
         sibling.append(setup(rows, False, rolling=True))
     if args.paired_down:
         with patch.object(DSA, "retain_down", False):
+            sibling.append(setup(rows, False))
+    if args.paired_gather:
+        with patch.object(DSA, "pipe_kv", False), patch.object(DSA, "row_exp", False):
             sibling.append(setup(rows, False))
     if args.paired_spares:
         with patch.object(DSA, "spare_kv", False):
@@ -339,6 +344,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_gather:
+                tests.append(("original gather and softmax", rows))
             elif args.paired_spares:
                 tests.append(("workers only", rows))
             elif args.paired_consume:
@@ -412,7 +419,28 @@ def main():
         help="Compare retained and streamed output weights at all standard prompt sizes",
     )
     p.add_argument("--paired-spares", action="store_true", help="Time the original 96-way KV stripe beside --spare-kv")
+    p.add_argument(
+        "--paired-gather", action="store_true", help="Also time the baseline without --pipe-kv and --row-exp"
+    )
     args = p.parse_args()
+    if args.paired_gather and (
+        args.paired_spares
+        or args.paired_consume
+        or args.paired_down
+        or args.paired_scatter
+        or args.roll_six
+        or args.six_core
+        or args.time_pair
+        or args.parts
+        or args.compressed
+        or args.rows != 4096
+        or args.piece != 512
+        or not (DSA.pipe_kv or DSA.row_exp)
+        or not DSA.local_kv
+        or not DSA.windows384
+        or DSA.long_shards
+    ):
+        p.error("--paired-gather needs --pipe-kv or --row-exp on the standard BF16 T4096 layout without other probes")
     if args.paired_spares and (
         args.paired_consume
         or args.paired_down

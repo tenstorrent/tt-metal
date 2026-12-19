@@ -174,7 +174,13 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
     const auto begin = measure ? gather_stamp() : 0;
     uint32_t credit[2] = {}, issue = 0, barrier = 0, key_end = 0;
 #endif
+#ifdef NEMO_PIPE_KV
+    // Translate the first 16 addresses per mover before issuing K.
+    // The remaining groups can be translated while reads are in flight.
+    auto prepare = [&](uint32_t k) {
+#else
     for (uint32_t k = 0; k < valid; k += 32) {
+#endif
         const auto first = k + Half * 16;
         const auto n = rows(first, 16, valid);
         for (uint32_t j = 0; j < n; ++j) {
@@ -201,10 +207,15 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
             physical[k / 2 + j] = flat < resident::capacity ? (resident::tag | flat * 2 | (row & 1))
                                                             : table[row / block] * block + row % block;
 #else
-            physical[k / 2 + j] = table[row / block] * block + row % block;
+        physical[k / 2 + j] = table[row / block] * block + row % block;
 #endif
         }
+#ifdef NEMO_PIPE_KV
+    };
+    prepare(0);
+#else
     }
+#endif
 #ifdef NEMO_KV_SLOTS
     // Each worker gathers one query. CB12 and CB36 alias, but use
     // independent credits. NCRISC and BRISC each own half of every
@@ -261,6 +272,11 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
 #endif
             }
             zero(dst + n * 512, (16 - n) * 512);
+#ifdef NEMO_PIPE_KV
+            if (!pass && k + 32 < valid) {
+                prepare(k + 32);
+            }
+#endif
 #ifdef SHORT_TIMING
             const auto sent = measure ? gather_stamp() : 0;
 #endif

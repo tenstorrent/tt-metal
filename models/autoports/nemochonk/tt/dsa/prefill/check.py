@@ -182,6 +182,8 @@ def run(
     share_short,
     local_kv,
     spare_kv,
+    pipe_kv,
+    row_exp,
     local_index,
     kv_slots,
     fast_tiles,
@@ -424,6 +426,8 @@ def run(
         share_short=share_short,
         local_kv=local_kv,
         spare_kv=spare_kv,
+        pipe_kv=pipe_kv,
+        row_exp=row_exp,
         local_index=local_index,
         kv_slots=kv_slots,
         fast_tiles=fast_tiles,
@@ -513,7 +517,8 @@ def run(
             print("short p50", detail.median(dim=0).values.tolist(), "max", detail.amax(dim=0).tolist())
             if split_kv and not compressed:
                 breakdown = data[:, 11:16] / data[:, 1:2] / 1350
-                print("microseconds per core per query, K credit / V credit / issue / barrier / K elapsed")
+                issue = "issue including next address group" if pipe_kv else "issue"
+                print(f"microseconds per core per query, K credit / V credit / {issue} / barrier / K elapsed")
                 print("gather p50", breakdown.median(dim=0).values.tolist(), "max", breakdown.amax(dim=0).tolist())
         if scan_profile:
             if detach_at:
@@ -964,6 +969,8 @@ def check_case(mesh, args, ckpt, path):
                 a.share_short,
                 a.local_kv,
                 a.spare_kv,
+                a.pipe_kv,
+                a.row_exp,
                 a.local_index,
                 kv_slots,
                 fast_tiles,
@@ -1074,6 +1081,8 @@ def main():
     parser.add_argument("--share-short", action="store_true")
     parser.add_argument("--local-kv", action="store_true")
     parser.add_argument("--spare-kv", action="store_true")
+    parser.add_argument("--pipe-kv", action="store_true")
+    parser.add_argument("--row-exp", action="store_true")
     parser.add_argument("--kv-slots", type=int, nargs="+", choices=(0, 2, 4), default=[0])
     parser.add_argument("--local-index", type=int, choices=(0, 1, 2, 4, 8), default=0)
     parser.add_argument("--fast-tiles", action="store_true")

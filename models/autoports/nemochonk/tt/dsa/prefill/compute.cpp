@@ -712,7 +712,7 @@ ALWI void qk(uint32_t n, bool expanded = false) {
     cb_pop_front(MASK, 1);
 }
 
-ALWI void softmax(uint32_t n) {
+ALWI void softmax(uint32_t n, [[maybe_unused]] bool dense) {
     cb_wait_front(SCORES, 64);
     configure(SCORES, ONES, MAXIMUM);
     cb_reserve_back(MAXIMUM, 1);
@@ -730,17 +730,23 @@ ALWI void softmax(uint32_t n) {
     cb_reserve_back(PROBS, 64);
     sub_bcast_cols_init(SCORES, MAXIMUM);
     exp_tile_init();
+#ifdef NEMO_ROW_EXP
+    // A sparse worker owns one row of 16 heads across TP4. Only
+    // grouped dense queries use the lower two faces of a 32-row tile.
+    static_assert(ALL_HEADS && HEADS == 16 && LOCAL_ROWS == 1);
+    [[maybe_unused]] const auto mode = dense ? VectorMode::RC : VectorMode::R;
+#elif defined(DENSE_GROUPS)
+    [[maybe_unused]] constexpr auto mode = VectorMode::RC;
+#else
+    [[maybe_unused]] constexpr auto mode = VectorMode::R;
+#endif
     uint32_t first = 0;
 #ifdef BLOCK_QK
     for (; first + 4 <= n; first += 4) {
         tile_regs_acquire();
         for (uint32_t j = 0; j < 4; ++j) {
             sub_tiles_bcast_cols(SCORES, MAXIMUM, first + j, 0, j);
-#ifdef DENSE_GROUPS
-            exp_tile(j, VectorMode::RC);
-#else
-            exp_tile(j, VectorMode::R);
-#endif
+            exp_tile(j, mode);
         }
         pack_result<PROBS, 4>();
     }
@@ -748,11 +754,7 @@ ALWI void softmax(uint32_t n) {
     for (uint32_t i = first; i < n; ++i) {
         tile_regs_acquire();
         sub_tiles_bcast_cols(SCORES, MAXIMUM, i, 0, 0);
-#ifdef DENSE_GROUPS
-        exp_tile(0, VectorMode::RC);
-#else
-        exp_tile(0, VectorMode::R);
-#endif
+        exp_tile(0, mode);
         pack_result<PROBS>();
     }
     cb_push_back(PROBS, 64);
@@ -985,7 +987,7 @@ void kernel_main() {
             } else {
                 qk<true>(n);
             }
-            softmax(n);
+            softmax(n, dense);
             if (dense) {
                 pv(n);
             } else {
@@ -993,7 +995,7 @@ void kernel_main() {
             }
 #else
             qk(n, steps != 0);
-            softmax(n);
+            softmax(n, dense);
             pv(n, steps != 0);
 #endif
         }

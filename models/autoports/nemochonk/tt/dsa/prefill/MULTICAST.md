@@ -1828,3 +1828,43 @@ Then run 1797648161 with `--spare-kv` before the module name and
 `--paired-spares` after it. Require bitwise agreement of IDs, outputs
 and caches. This K/V trial took 0.15 agent h within the combined
 0.7–1.2 agent h short-path estimate.
+
+### Overlap KV address translation and skip unused exponential rows
+
+At P8192 the T384 measurements in 1797637019 gave a 238.2 µs
+median gather, including K and V credit waits of 27.1 and 83.1 µs,
+52.3 µs of issue and 34.1 µs of barriers. The remaining 41.6 µs
+bounds the upfront address calculation and loop overhead. The
+`--pipe-kv` option computes 16 addresses per mover for the first
+K packet group and each further group while the current one is
+in flight. The address arrays are complete before the V pass.
+DMA barriers, credits, slot counts, order and padding are unchanged.
+The issue counter includes translation of the following group.
+
+With `--row-exp`, complete dense groups retain four SFPU faces and
+sparse work uses the two containing the 16 active heads. The padded
+rows are excluded from the output and neither row reductions nor
+PV combine different queries. This keeps the existing precision,
+exp routine, softmax reductions and K traversal. The standalone
+Blackhole object contains eight 24-instruction SFPU iterations
+plus eight coefficient loads per face after replay expansion.
+At 2048 keys, omitting 128 faces removes 25600 SFPU instructions,
+about 19 µs of single-issue work at 1.35 GHz. Joint target 20–45 µs
+per sparse 384-row window, or approximately 13–29 ms per cold 32K
+prompt over eight DSA layers.
+
+The CPU mock ran both movers at all lengths through 2048 and
+4096 random longer lengths, both with and without spare stripes.
+For each layout, all 26290176 queue, DMA, zero-fill and barrier
+events matched under UBSan. A mask test of the Blackhole LLK vector
+iterator covered every used row. Removing just the flags recovered
+1024 original rank descriptors. In local synthetic-argument builds
+the three control TRISC objects remained byte-identical. With
+row exp enabled, only MATH changed among those objects.
+
+Run the short 1797637019 layout with `--pipe-kv --row-exp --profile
+--check-transport` and compare the standard T4096 window prefill
+with the same two flags before the module and `--paired-gather`
+after it. Require exact IDs, caches and updates before measuring
+each flag separately. This trial took 0.08 agent h within the
+0.7–1.2 agent h estimate. Both options default off.

@@ -137,6 +137,8 @@ def bind(
     share_short=False,
     local_kv=False,
     spare_kv=False,
+    pipe_kv=False,
+    row_exp=False,
     local_index=0,
     kv_slots=0,
     fast_tiles=False,
@@ -674,6 +676,13 @@ def bind(
     if spare_kv:
         cbs.append(cb(56, 320))
         cache_options.append(("NEMO_SPARE_KV", "1"))
+    if pipe_kv or row_exp:
+        assert local_kv and not (cold_segments or kv_slots)
+        if pipe_kv:
+            cache_options.append(("NEMO_PIPE_KV", "1"))
+        if row_exp:
+            assert dense_groups
+            cache_options.append(("NEMO_ROW_EXP", "1"))
     if kv_pairs:
         cache_options.append(("KV_PAIRS", "1"))
     if qk_row or pv_row:

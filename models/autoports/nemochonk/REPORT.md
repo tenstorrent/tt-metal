@@ -1,4 +1,4 @@
-Current item: Interleave exact paired SFPU mask reductions in long DSA | Started 2026-12-19T03:30:49Z | Next: Inspect BH instructions, then time isolated score packets | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Overlap T384 gather mapping and skip unused sparse softmax rows | Started 2026-12-19T03:33:19Z | Next: Integrate B1 direct expert columns and evaluate longer GPQA cap | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2645,3 +2645,13 @@ because shuffles remain padded. All 32 ReLUs, 8 multiplies,
 ideal gain to .168 µs at P811008, .85 s cold 1M. Compare
 unchanged control on both sides of --fold-mask. PACK blend
 and this probe are independent and off by default.
+
+03:33 UTC. The T384 P8192 gather in 1797637019 costs 238.2 µs,
+41.6 beyond credits, issue and barriers. Issue 16 translations at
+a time alongside K reads. In sparse groups only 16 heads are
+active. Skip 128 unused exponential faces, 25,600 SFPU instructions
+or 19 µs. Expect 20–45 µs joint per window if exposed. Host DMA
+mock matched 52.58 million events, 1,024 descriptors unaffected
+without the options. The 3 control compute objects matched. Time
+.08 agent h and .004 h integration, .025 h device expected.
+Total short DSA trial engineering .47 h vs .7–1.2 estimated.

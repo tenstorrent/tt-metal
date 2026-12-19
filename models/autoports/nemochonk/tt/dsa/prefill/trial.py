@@ -65,6 +65,8 @@ def main():
         "share_short",
         "local_kv",
         "spare_kv",
+        "pipe_kv",
+        "row_exp",
         "fast_tiles",
         "fast_compact",
         "half_index",
