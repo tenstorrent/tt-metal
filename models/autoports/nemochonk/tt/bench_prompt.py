@@ -454,6 +454,7 @@ def main():
             "replica",
             "peers",
             "stream",
+            "product",
             "gather",
             "tiler",
             "residual",

@@ -88,6 +88,9 @@ constexpr uint32_t row_offset(uint32_t i) { return i / 16 * 1024 + (i % 16) * 32
 auto count(uint32_t bank) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + bank * 16); }
 uint64_t remote(uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy & 65535, offset); }
 
+#ifdef NEMO_PRODUCT_DMA
+#include "product_dma.hpp"
+#endif
 #include "partition_probe.hpp"
 #include "assignment.hpp"
 #ifdef NEMO_LANE_REUSE
@@ -145,6 +148,16 @@ void kernel_main() {
     const auto latent = TensorAccessor(a, get_arg_val<uint32_t>(2), 1536);
 #endif
     const auto out = TensorAccessor(a, get_arg_val<uint32_t>(3), 2048);
+#ifdef NEMO_PRODUCT_DMA
+    static_assert(k == 32 && rows == 4096 && MOE_PACK_ROWS && NEMO_TILIZE_LATENT && NEMO_DRAM_REORDER == 3);
+    static_assert(a.is_dram && !a.is_sharded && NUM_DRAM_BANKS == 8);
+#if NEMO_PRODUCT_DMA & 1
+    const product_dma::Stripe<2048> products(out, bank);
+#endif
+#if NEMO_PRODUCT_DMA & 2
+    const product_dma::Stripe<1536> latents(latent, bank);
+#endif
+#endif
     for (uint32_t i = 0; i < (MOE_ASSEMBLE_UP ? 16 : sum_panels::counters); ++i) {
         noc_semaphore_set(count(i), 0);
     }
@@ -531,10 +544,14 @@ void kernel_main() {
         const uint32_t n = entry[1];
         cb_reserve_back(25, 4);
         const uint32_t dst = get_write_ptr(25);
+#if NEMO_PRODUCT_DMA & 2
+        latents.fetch(entry, n, dst);
+#else
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t row = entry[2 + i] / 10;
             noc_async_read_one_packet(latent.get_noc_addr(row) + 192 * bank, dst + 192 * i, 192);
         }
+#endif
     };
 #ifdef NEMO_GROUP_BATCH
     uint32_t submitted = 0;
@@ -1427,6 +1444,9 @@ void kernel_main() {
 #else
             const uint32_t n = (NEMO_TIMING_MASK & 32) && g >= ring ? 0 : entry[1];
 #endif
+#if NEMO_PRODUCT_DMA & 1
+            products.scatter(entry, n, get_read_ptr(17));
+#else
             for (uint32_t i = 0; i < n; ++i) {
 #ifdef NEMO_WIDE_PLAN
                 const uint32_t target = destinations.get(i, entry[2 + i]);
@@ -1454,6 +1474,7 @@ void kernel_main() {
                 }
 #endif
             }
+#endif
 #ifdef NEMO_EARLY_GATHER
             if constexpr (point != 2) {
                 gather_next(t + 1);

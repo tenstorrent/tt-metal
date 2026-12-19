@@ -610,6 +610,25 @@ def tiler_schedules():
     }
 
 
+def product_schedules():
+    """Reuse DRAM bank addresses across 192-byte W2 inputs and outputs."""
+    base = gather_schedules()
+    half = base["half_both"]
+    return {
+        "half_both": half,
+        "product_write": dict(half, product_dma=1),
+        "product_read": dict(half, product_dma=2),
+        "product_both": dict(half, product_dma=3),
+        "gather_mixed": base["gather_mixed"],
+        "product_ahead": dict(base["gather_mixed"], product_dma=3),
+        "low_balanced": base["low_balanced"],
+        "product_low": dict(base["low_balanced"], product_dma=3),
+        "team_three": base["team_three"],
+        "product_team": dict(base["team_three"], product_dma=3),
+        "product_repeat": half.copy(),
+    }
+
+
 def gather_schedules():
     """Issue ready T4096 activation stripes before the preceding output finishes."""
     base = team_schedules()
@@ -709,6 +728,7 @@ def available():
         **cast_schedules(),
         **stream_schedules(),
         **gather_schedules(),
+        **product_schedules(),
         **tiler_schedules(),
         **residual_schedules(),
         **half_schedules(),

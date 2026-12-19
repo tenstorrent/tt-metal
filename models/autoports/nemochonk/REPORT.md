@@ -1,4 +1,4 @@
-Current item: Count candidate bins during resident attention transfers | Started 2026-12-19T16:14:42Z | Next: Combine short expert plane reads with activation pulls | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Reuse bank addresses for T4096 expert products | Started 2026-12-19T16:16:58Z | Next: Check B16 idle timing and T128 packet combinations | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2105,3 +2105,11 @@ Verified SHA256 and changed only the scheduled DSA sources and report checks. 45
 
 * 16:14 UTC, 1797696587 (0.0439 device h). T128 planes-all took 28.872 ms across 28 expert blocks. Savings against paired hold-early were 1.343 ± 0.379 ms (95% t interval across layers, 28 wins), trim 1.125 ms and dual 1.088 ms. Retest in combination and end to end before selecting.
 * Resident-bin test (CPU forecast 0.5–1.1 h, actual 0.23 agent h and integration ~0.04 h, device estimate 0.14 h). Model of feeder costs from 1797690784 and 1,024 rows at P811008 predicts saving 0.125–0.250 µs/query or 0.52–1.05 s over the last 524288 queries and eight layers. Advance the private histogram only after issuing all four score packets or both reads, retain cursor checks, reset on compaction and fall back to a fresh count on short progress. CPU cooperative simulation checked 78,336 histograms, 27,260,495 ordered key and ID pairs and 15,095,257 reused counts. Two monotonic or wide-range fixtures had no reuse, verified fallback and added separate positive checks. All 14 disabled offline objects match. Synthetic tests require real-board validation. Off by default.
+
+### Combined schedules and product addresses, 16:16 UTC
+
+3cc584b951d, 459+8 host tests passed. Resident-bin exact, tie, tail, paired and rolling cases queued. At T128 a four-row activation fetch with handoff conflicts with the short_eight guard. Keep the guard. Isolated four-row gain 0.235 ms is well below the 1.343 ms from handoff. Varying the handoff distance 2–4 on dual changed the 28-layer sum by just 0.016 ms. Limit the search to permitted packet and handoff choices already queued.
+
+C6 1797696745-fca2076f12, .0556 h. Applied batch-idle 2, GDP gains 2, fold, wave64_lag_compact_x24, sample region 64, split-rows32, sparse waves 32 and split vocabulary to 1797683832. All 11904 HTTP token IDs identical. B1 T128/4096/32768 now 173.405/169.629/165.714 t/s with .045115/.389830/3.413430 s TTFT. T128 meets COMPLETE (92.19% BF16 speed ceiling and .531× TTFT limit). B16 56.008/37.243/164.262 per user, 895.790/198.081/31.948 total decode, .270231/4.511828/34.927340 s TTFT. At T32768 requests largely complete in series. Host sampling 0/4346 timed steps, 0/93 first tokens. All six speed and TTFT pairs improved.
+
+Product addresses. Estimate .4–.9 agent h (.20 h to first patch), .04 h integration, .06 board h. Interleaved eight-bank table plus unicast state reuse saves 19 instructions per W2 output, 9 per latent read. At 26.7 rows and 1.35 GHz this prices at .55 µs/group, 3.3–5.2 ms per full prompt chunk conditional on W1 overlap. Keep the CB17 drain, acknowledgments and watermark. CPU checks covered lane lists for all 28 layers, counts and nine mutations with sanitizer and offline Blackhole compilation.

@@ -350,6 +350,25 @@ def schedules():
             )
         },
         **{
+            f"product-{name}": (
+                dict(replica, early_odd=16, half_transport=3, norm_prefix=64, product_dma=mode, **opts),
+                2,
+                128,
+            )
+            for name, mode, opts in (
+                ("write", 1, {}),
+                ("read", 2, {}),
+                ("both", 3, {}),
+                ("ahead", 3, dict(gather_ahead=(1, 5))),
+                ("low", 3, dict(low_plane="balanced")),
+            )
+        },
+        "product-team": (
+            dict(columns, half_transport=3, norm_prefix=64, route_team=216, product_dma=3),
+            2,
+            128,
+        ),
+        **{
             f"gather-{name}": (
                 dict(replica, early_odd=16, half_transport=3, norm_prefix=64, gather_ahead=mode),
                 2,
