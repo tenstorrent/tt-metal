@@ -56,7 +56,9 @@ inline void mhc_mn_pre_mix_sfpu() {
             }
             sfpi::dst_reg += 2;
         }
-        sfpi::dst_reg += 8;
+        sfpi::dst_reg += 3;  // + 8 in all (one increment moves at most 3)
+        sfpi::dst_reg += 3;
+        sfpi::dst_reg += 2;
     }
 }
 
