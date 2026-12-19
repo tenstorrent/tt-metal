@@ -6,7 +6,7 @@ from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
     PERF_RUN_TYPES_QUASAR,
 )
-from helpers.param_config import parametrize, runtime
+from helpers.param_config import parametrize, quasar_sfpu_variant_axes, runtime
 from quasar.test_sfpu_lerp_mac_quasar import (
     SFPU_LERP_MAC_MATHOPS,
 )
@@ -35,7 +35,7 @@ from quasar.test_sfpu_ternary_quasar import (
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    format_variant=get_valid_formats_dest_acc(),
+    **quasar_sfpu_variant_axes(get_valid_formats_dest_acc()),
     test_case=PERF_SFPU_WHERE_TEST_CASES,
     vector_mode=PERF_SFPU_WHERE_VECTOR_MODES,
     input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
@@ -45,7 +45,9 @@ from quasar.test_sfpu_ternary_quasar import (
 )
 def test_perf_sfpu_ternary_quasar(
     perf_report,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     test_case,
     vector_mode,
     input_dimensions,
@@ -54,7 +56,9 @@ def test_perf_sfpu_ternary_quasar(
     is_perf,
 ):
     run_sfpu_where_quasar(
-        format_variant,
+        formats,
+        dest_acc,
+        unpack_to_dest,
         test_case,
         vector_mode,
         input_dimensions,
@@ -68,7 +72,7 @@ def test_perf_sfpu_ternary_quasar(
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    format_variant=get_valid_formats_dest_acc(),
+    **quasar_sfpu_variant_axes(get_valid_formats_dest_acc()),
     test_case=PERF_SFPU_WHERE_TEST_CASES,
     vector_mode=PERF_SFPU_WHERE_VECTOR_MODES,
     input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
@@ -78,7 +82,9 @@ def test_perf_sfpu_ternary_quasar(
 )
 def test_perf_sfpu_ternary_out_tile_quasar(
     perf_report,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     test_case,
     vector_mode,
     input_dimensions,
@@ -87,7 +93,9 @@ def test_perf_sfpu_ternary_out_tile_quasar(
     is_perf,
 ):
     run_sfpu_where_quasar(
-        format_variant,
+        formats,
+        dest_acc,
+        unpack_to_dest,
         test_case,
         vector_mode,
         input_dimensions,
@@ -102,7 +110,7 @@ def test_perf_sfpu_ternary_out_tile_quasar(
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    format_variant=get_valid_int32_formats(),
+    **quasar_sfpu_variant_axes(get_valid_int32_formats()),
     test_case=PERF_SFPU_WHERE_TEST_CASES,
     vector_mode=PERF_SFPU_WHERE_VECTOR_MODES,
     input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
@@ -112,7 +120,9 @@ def test_perf_sfpu_ternary_out_tile_quasar(
 )
 def test_perf_sfpu_ternary_int32_quasar(
     perf_report,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     test_case,
     vector_mode,
     input_dimensions,
@@ -121,7 +131,9 @@ def test_perf_sfpu_ternary_int32_quasar(
     is_perf,
 ):
     run_sfpu_where_int32_quasar(
-        format_variant,
+        formats,
+        dest_acc,
+        unpack_to_dest,
         test_case,
         vector_mode,
         input_dimensions,
@@ -135,7 +147,7 @@ def test_perf_sfpu_ternary_int32_quasar(
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    format_variant=get_valid_int32_formats(),
+    **quasar_sfpu_variant_axes(get_valid_int32_formats()),
     test_case=PERF_SFPU_WHERE_TEST_CASES,
     vector_mode=PERF_SFPU_WHERE_VECTOR_MODES,
     input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
@@ -145,7 +157,9 @@ def test_perf_sfpu_ternary_int32_quasar(
 )
 def test_perf_sfpu_ternary_int32_out_tile_quasar(
     perf_report,
-    format_variant,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     test_case,
     vector_mode,
     input_dimensions,
@@ -154,7 +168,9 @@ def test_perf_sfpu_ternary_int32_out_tile_quasar(
     is_perf,
 ):
     run_sfpu_where_int32_quasar(
-        format_variant,
+        formats,
+        dest_acc,
+        unpack_to_dest,
         test_case,
         vector_mode,
         input_dimensions,
@@ -172,17 +188,26 @@ def test_perf_sfpu_ternary_int32_out_tile_quasar(
 @pytest.mark.quasar
 @parametrize(
     mathop=SFPU_LERP_MAC_MATHOPS,
-    formats_dest_acc=get_valid_lerp_mac_formats_dest_acc(),
+    **quasar_sfpu_variant_axes(get_valid_lerp_mac_formats_dest_acc()),
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
 def test_perf_sfpu_lerp_mac_quasar(
-    perf_report, mathop, formats_dest_acc, run_types, loop_factor, is_perf
+    perf_report,
+    mathop,
+    formats,
+    dest_acc,
+    unpack_to_dest,
+    run_types,
+    loop_factor,
+    is_perf,
 ):
     run_sfpu_lerp_mac_quasar(
         mathop,
-        formats_dest_acc,
+        formats,
+        dest_acc,
+        unpack_to_dest,
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,
