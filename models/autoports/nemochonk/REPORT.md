@@ -1,4 +1,4 @@
-Current item: Check suffix-only fp32 position maps and long agent replay | Started 2026-12-19T08:55:29Z | Next: Measure the price of deferring DSA score consumption | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
+Current item: Pipeline vocabulary weight fetch and readout across DRAM banks | Started 2026-12-19T08:57:35Z | Next: Inspect full paired KV bank layouts and scheduler traffic | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2133,3 +2133,9 @@ GDP 1797669939 took .045 h. Direct eight with lag, compact local reads and x24 m
 #### 08:55 UTC • Long agent position isolation
 
 At 33811 the original reference retained only logits and tokens. Extend the ingress and router check to accept per-layer FP32 goldens saved only on the final 512 rows. Map the actual high-KL observations by absolute position, require a strict one-to-one match and fail on missing positions. Retain all earlier checks. Recompute the same input under a 9.5 GiB anonymous memory limit. Before using the new goldens check exact equality to the existing FP32 result. Estimate 1.2 h reference + .12 h device for prefix length one vs full ordinary admission. Position checks and wiring .03 h.
+
+#### 08:57 UTC • Vocabulary bandwidth
+
+B1 projection 519.715 µs at C32768, of which 417.792 µs would suffice to read the 213,909,504 B of BFP8 weights at 512 GB/s. The demonstrated machine throughput near 475 GB/s would take 450.34 µs, leaving about 69 µs for launch, startup, normalization, writes, reader imbalance and saturation loss. A 32-tile window takes four 8704-byte requests on Blackhole. In 48 tiles four requests can each move 13056 B. That is 512 versus 768 issues per reader. At 8–16 issue cycles each, expect 1.5–3 µs from loop work alone. Reducing load bubbles by a quarter would be worth an additional ~15 µs. Also check shorter queues given potential for contention with 32 readers. Retain exact accumulation, placement, full logits and live FP32 checks. Estimate .10 h implementation, .025 h board.
+
+1797670386 (.047 h) on eight real P811008 panels. All heads and rank-local IDs exact. Against 1797652907 the shared stream took 6.005 vs 5.990 µs/query, complete index 8.976 vs 8.974. Score wait 2.221→.073 and consumption 1.356→.856, but issue including reservation rose from 1.029 to 4.636. No benefit vs the simulated .28–.37 µs. Paired replay pending. DSA TP partial CPU experiment, 99 SFPI objects and unchanged disabled builds, 386M measured values and scaled FP16 fit. Mixed tool-control KL .003003/.01171 vs .003041/.01398, cut stagger .20498/.96106 vs .22530/1.04867. The local error improvement did not carry through the complete model, leave off. Routed latent operand simulation L5/27/66 .00199/.00194/.00190 relative error → .00029/.00025/.00024. Investigate after the projection tests.

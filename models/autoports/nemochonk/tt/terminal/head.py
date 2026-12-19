@@ -124,6 +124,7 @@ class _Readout:
 class Head(stream._BankStreamOp):
     parallel_readout = True
     native_16 = False
+    weight_stream = "control"
 
     def _helpers(self, batch):
         # Keep the scratch owner first and the projection reader placement
@@ -302,8 +303,10 @@ class Head(stream._BankStreamOp):
                 *(t.buffer_address() for t in targets),
             ]
 
-        # Four 32-tile windows leave room for the persistent batched residuals.
-        chunk, depth = 32, 4
+        from ..output_stream import STREAMS
+
+        chunk, depth, window = STREAMS[self.weight_stream if bfp8 else "control"]
+        assert 96 % chunk == 0 and depth % window == 0
         dtype = ttnn.bfloat8_b if bfp8 else BF16
         tile_bytes = stream.TILE_BYTES[dtype]
         cbs = [
@@ -312,7 +315,9 @@ class Head(stream._BankStreamOp):
             self._cb(16, ttnn.float32, 128 * rows, 4 * groups, tiny=True, rows=rows),
         ]
         reader = ttnn.KernelDescriptor(
-            kernel_source=str(stream.KERNEL_DIR / "stream_linear_reader.cpp"),
+            kernel_source=str(
+                stream.KERNEL_DIR / "stream_linear_reader.cpp" if window == 2 else HERE / "column_reader.cpp"
+            ),
             core_ranges=self.cores,
             compile_time_args=[
                 1,
@@ -321,6 +326,7 @@ class Head(stream._BankStreamOp):
                 tile_bytes,
                 stream._page_bytes(chunk, tile_bytes),
                 depth,
+                *([] if window == 2 else [window]),
             ],
             runtime_args=read_rt,
             config=ttnn.ReaderConfigDescriptor(),

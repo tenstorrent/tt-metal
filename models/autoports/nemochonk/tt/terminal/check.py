@@ -2,6 +2,7 @@
 """Check the standalone endpoints on all four ranks, including replay."""
 
 import argparse
+from copy import copy
 from pathlib import Path
 
 import torch
@@ -11,6 +12,7 @@ import ttnn
 
 from ...reference.fp32 import Checkpoint, read, snapshot_path
 from ..dense import HIDDEN, flat, ring
+from ..output_stream import STREAMS
 from ..probe import traced_us
 from . import Embedding, Head
 from .plan import PRECISIONS, floor_us
@@ -53,7 +55,7 @@ def compare(name, actual, expected):
     return bool(pcc.min() > 0.999 and rel.max() < 0.02 and (gain - 1).abs().max() < 0.01)
 
 
-def check_head(mesh, head, ckpt, pos, last, logits, *, benchmark):
+def check_head(mesh, head, ckpt, pos, last, logits, *, benchmark, streams=()):
     batch = len(pos)
     print("head positions", pos, flush=True)
     res = flat(mesh, 9 * batch, last[pos])
@@ -83,6 +85,24 @@ def check_head(mesh, head, ckpt, pos, last, logits, *, benchmark):
         us = traced_us(mesh, op, group=4)
         assert torch.equal(gather(), actual)
         print(f"head B{batch} {us:.3f} us, weights {floor_us(head.stripes)/us:.2%} DRAM, replay identical", flush=True)
+        for name in streams:
+            other = copy(head)
+            other.weight_stream = name
+            alternate, result, scratch = other.bind_with_readout(res, batch)
+            alternate()
+            for iteration in range(2):
+                if iteration:
+                    trial = traced_us(mesh, alternate, group=4)
+                assert all(
+                    torch.equal(a.view(torch.int16), b.view(torch.int16))
+                    for a, b in zip(packed, flat_ranks(scratch, HIDDEN * batch), strict=True)
+                )
+                joined = torch.cat([ttnn.to_torch(t).reshape(batch, 65536) for t in ttnn.get_device_tensors(result)], 1)
+                assert torch.equal(joined.view(torch.int32), actual.view(torch.int32)), (name, iteration)
+            print(
+                f"stream B{batch} {name} {trial:.3f} us, weights {floor_us(other.stripes)/trial:.2%} DRAM, exact",
+                flush=True,
+            )
     return actual
 
 
@@ -95,7 +115,10 @@ def main():
     p.add_argument("--head-precision", choices=PRECISIONS, default="bf16")
     p.add_argument("--feedback", action="store_true")
     p.add_argument("--part", choices=["embedding", "head", "both"], default="both")
+    p.add_argument("--streams", nargs="+", choices=tuple(STREAMS), default=())
     a = p.parse_args()
+    if a.streams and (a.part == "embedding" or a.head_precision != "bfp8"):
+        p.error("--streams requires the BFP8 head")
     if a.feedback and a.part != "both":
         p.error("--feedback needs both endpoints")
     torch.set_num_threads(4)
@@ -132,7 +155,9 @@ def main():
             for batch in a.batches:
                 tests = [[i] for i in a.positions] if batch == 1 else [list(range(batch))]
                 for i, pos in enumerate(tests):
-                    actual = check_head(mesh, head, ckpt, pos, last, gold["logits"], benchmark=i == 0)
+                    actual = check_head(
+                        mesh, head, ckpt, pos, last, gold["logits"], benchmark=i == 0, streams=a.streams
+                    )
                     if pos[0] == 0:
                         if first is None:
                             first = actual[0].clone()
