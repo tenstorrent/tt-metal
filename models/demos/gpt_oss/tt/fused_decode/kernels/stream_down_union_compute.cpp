@@ -28,6 +28,12 @@ void kernel_main() {
     constexpr uint32_t seg_tiles = get_compile_time_arg_val(3);
     constexpr uint32_t cols = get_compile_time_arg_val(4);
     static_assert(cols <= 4, "the output tiles of a core stay in DST (4 FP32 tiles)");
+#ifdef ROW_HALVES
+    // 16 rows as two [8, 32] halves (DFLASH_B1_LOOK16): in0 rings cb_in0 (rows 0-7) and UNION_IN0B_CB (rows 8-15);
+    // column c accumulates in DST c (half 0) and cols + c (half 1): full-sync DST (8 FP32 tiles)
+    static_assert(ROW_HALVES == 2, "two halves");
+    constexpr uint32_t hb = cols;  // DST offset of half 1
+#endif
 #ifdef D_NCOLS_ARG
     const uint32_t ncols = get_arg_val<uint32_t>(0);  // balanced down layout: this core's columns (<= cols)
 #else
@@ -73,31 +79,52 @@ void kernel_main() {
     auto expert = [&](uint32_t e, uint32_t wcb, uint32_t wcb2) {
         (void)wcb2;
         cb_wait_front(cb_in0, seg_tiles);  // slot e's activation (a ring: the writer pushes slot by slot)
+#ifdef ROW_HALVES
+        cb_wait_front(UNION_IN0B_CB, seg_tiles);
+#endif
 #ifdef UNION_SPLIT
         const bool exact = (xmask >> e) & 1;
         for (uint32_t c = 0; c < ncols; ++c) {
             cb_wait_front(wcb, 1);
             compressed_custom_mm_block<dest_layout>(cb_in0, wcb, meta4_addr, c, kt4);
+#ifdef ROW_HALVES
+            compressed_custom_mm_block<dest_layout>(UNION_IN0B_CB, wcb, meta4_addr, hb + c, kt4);
+#endif
             cb_pop_front(wcb, 1);
             if (exact) {
                 cb_wait_front(wcb2, 1);
                 compressed_custom_mm_block<dest_layout>(cb_in0, wcb2, meta2_addr, c, kt2);
+#ifdef ROW_HALVES
+                compressed_custom_mm_block<dest_layout>(UNION_IN0B_CB, wcb2, meta2_addr, hb + c, kt2);
+#endif
                 cb_pop_front(wcb2, 1);
             }
         }
         cb_pop_front(cb_in0, seg_tiles);
+#ifdef ROW_HALVES
+        cb_pop_front(UNION_IN0B_CB, seg_tiles);
+#endif
         return;
 #endif
         cb_wait_front(wcb, cols * seg_tiles);
         for (uint32_t c = 0; c < ncols; ++c) {
             if (e + 1 == num_sel) {
                 custom_mm_block<dest_layout>(cb_in0, wcb, 0, c * seg_tiles, c, seg_tiles);
+#ifdef ROW_HALVES
+                custom_mm_block<dest_layout>(UNION_IN0B_CB, wcb, 0, c * seg_tiles, hb + c, seg_tiles);
+#endif
             } else {
                 custom_mm_block<dest_layout, false>(cb_in0, wcb, 0, c * seg_tiles, c, seg_tiles);
+#ifdef ROW_HALVES
+                custom_mm_block<dest_layout, false>(UNION_IN0B_CB, wcb, 0, c * seg_tiles, hb + c, seg_tiles);
+#endif
             }
         }
         cb_pop_front(wcb, cols * seg_tiles);
         cb_pop_front(cb_in0, seg_tiles);
+#ifdef ROW_HALVES
+        cb_pop_front(UNION_IN0B_CB, seg_tiles);
+#endif
     };
     uint32_t e = 0;
 #ifdef MOE_PRED
@@ -139,11 +166,20 @@ void kernel_main() {
     }
     tile_regs_commit();
     tile_regs_wait();
+#ifdef ROW_HALVES
+    for (uint32_t c = 0; c < ncols; ++c) {
+        cb_reserve_back(cb_out, 2);
+        pack_tile(c, cb_out);
+        pack_tile(hb + c, cb_out);
+        cb_push_back(cb_out, 2);
+    }
+#else
     for (uint32_t c = 0; c < ncols; ++c) {
         cb_reserve_back(cb_out, 1);
         pack_tile(c, cb_out);
         cb_push_back(cb_out, 1);
     }
+#endif
     tile_regs_release();
 #ifdef UNION_SPLIT
     compressed_custom_mm_block_uninit<dest_layout>(cb_out);

@@ -70,8 +70,20 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     invalidate_l1_cache();
+#ifdef RA_TREE
+    // (DFLASH_TREE) a position word with bit 30 (row 3 of the 4-row batch-1 verify): K / V slot p = the low bits,
+    // logical position p - 2 (the window's start from it); slots p - 2, p - 1 (the other branch's rows) are masked.
+    // The tree is only drafted when they share p's 32-position chunk.
+    const uint32_t pw_ = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr)[r];
+    const bool tree_ = (pw_ & 0x40000000u) != 0;
+    const int32_t p = static_cast<int32_t>(pw_ & 0x3FFFFFFFu);
+    reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[r] = p;
+    const int32_t pl_ = tree_ ? p - 2 : p;
+    const int32_t lo_ = window ? pl_ + 1 - static_cast<int32_t>(window) : 0;
+#else
     const int32_t p = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[r];
     const int32_t lo_ = window ? p + 1 - static_cast<int32_t>(window) : 0;
+#endif
     const uint32_t lo = lo_ > 0 ? static_cast<uint32_t>(lo_) : 0;
     const uint32_t c0 = lo & ~31u;
     uint32_t nk = (static_cast<uint32_t>(p) - c0) / 32 + 1;
@@ -84,7 +96,8 @@ void kernel_main() {
     // 16 x the row at long context), read from the 64-byte boundary at or below the first
     const uint32_t a0 = (c0 / block * 4) & ~63u;
     const uint32_t a1 = ((static_cast<uint32_t>(p) / block + 1) * 4 + 63) & ~63u;
-    noc_async_read(s_pt.get_noc_addr(0) + a0, scr + 256, (a1 < pt_page_bytes ? a1 : pt_page_bytes) - a0);
+    // page-table row r: the row's own user (DFlash verify fills one row per block row; one user: every row the same)
+    noc_async_read(s_pt.get_noc_addr(r) + a0, scr + 256, (a1 < pt_page_bytes ? a1 : pt_page_bytes) - a0);
     const uint32_t pt_first = a0 / 4;
     noc_async_read_barrier();
     invalidate_l1_cache();
@@ -99,7 +112,14 @@ void kernel_main() {
     // fused into the QKV program (dflash/verify.py): the chunks entirely before the block's first position are in the
     // cache already (read now, while QKV runs); Q and the chunks holding the block's rows come after the QKV writers
     // signal (RA_WAIT_N increments of program semaphore RA_WAIT_SEM)
-    const uint32_t start = static_cast<uint32_t>(reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[0]);
+    // (the block of this row's user: rows (r / RA_USER_ROWS) RA_USER_ROWS ..; with two users at other positions,
+    // user 0's first position would let user 1's block chunks be read before its QKV writes land)
+#ifndef RA_USER_ROWS
+#define RA_USER_ROWS 0
+#endif
+    constexpr uint32_t user_rows = RA_USER_ROWS;
+    const uint32_t first_row = user_rows ? (r / user_rows) * user_rows : 0;
+    const uint32_t start = static_cast<uint32_t>(reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[first_row]);
     uint32_t j_new = 0;
     while (j_new < nk && c0 + 32 * j_new + 31 < start) {
         ++j_new;
@@ -125,13 +145,13 @@ void kernel_main() {
     }
     // masks (full tiles, every row the same; word stores of the row pattern): 1 first chunk, 2 last chunk, 3 single
     // chunk, 4 the sink tile's columns 1..31 (added to the sink tile's column-0 logits)
-    auto mask = [&](uint32_t t, uint32_t cut, uint32_t keep) {
+    auto mask = [&](uint32_t t, uint32_t cut, uint32_t keep, uint32_t ex0 = 0, uint32_t ex1 = 0) {
         uint32_t w[2][8];
         for (uint32_t h = 0; h < 2; ++h) {
             for (uint32_t i = 0; i < 8; ++i) {
                 const uint32_t c0 = h * 16 + 2 * i, c1 = c0 + 1;
-                const uint32_t lo = (c0 < cut || c0 >= keep) ? 0xF14Au : 0u;  // BF16 -1e30
-                const uint32_t hi = (c1 < cut || c1 >= keep) ? 0xF14Au : 0u;
+                const uint32_t lo = (c0 < cut || c0 >= keep || (c0 >= ex0 && c0 < ex1)) ? 0xF14Au : 0u;  // BF16 -1e30
+                const uint32_t hi = (c1 < cut || c1 >= keep || (c1 >= ex0 && c1 < ex1)) ? 0xF14Au : 0u;
                 w[h][i] = lo | (hi << 16);
             }
         }
@@ -152,16 +172,22 @@ void kernel_main() {
         }
     };
     // only the masks compute uses (row_attn_writer.cpp: a chunk without a cut takes the zero tile)
+#ifdef RA_TREE
+    const uint32_t ex1_ = tree_ ? last_keep - 1 : 0, ex0_ = tree_ ? last_keep - 3 : 0;  // (columns p - 2, p - 1)
+#else
+    constexpr uint32_t ex0_ = 0, ex1_ = 0;
+    constexpr bool tree_ = false;
+#endif
     if (nk == 1) {
-        if (first_cut || last_keep < 32) {
-            mask(3, first_cut, last_keep);
+        if (first_cut || last_keep < 32 || tree_) {
+            mask(3, first_cut, last_keep, ex0_, ex1_);
         }
     } else {
         if (first_cut) {
             mask(1, first_cut, 32);
         }
-        if (last_keep < 32) {
-            mask(2, 0, last_keep);
+        if (last_keep < 32 || tree_) {
+            mask(2, 0, last_keep, ex0_, ex1_);
         }
     }
     mask(4, 0, 1);  // keep column 0 (the sink logit)

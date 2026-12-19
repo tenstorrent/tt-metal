@@ -167,6 +167,43 @@ def load_expert_weights(
     )
 
 
+# DFLASH_KVX=1 (batched DFlash only): the batch-32 model's dense decode gate / up / down are not kept on the device.
+# They are only (a) the grouped MoE's relayout source (dflash/batched.py BatchedVerify: loaded from the tensor cache
+# there, one at a time), (b) the routed prefill's weights (retargeted to the batch-1 model's GPTQ streams once it is
+# built: prefill_routed.py retarget_b1, the same tile values) and (c) the plain batched decode's down (warmup only:
+# loaded around it). The KV cache is then allocated into their 2.75 GB per device.
+KVX = os.environ.get("DFLASH_KVX", "0") == "1"
+
+
+class DeferredDense:
+    """A dense decode weight left in the tensor cache (DFLASH_KVX): the metadata the page table and the relayout need
+    (shape, dtype, layout, its width-sharded memory config) and load(), which places the cached tensor on the device
+    exactly as load_dense_decode_expert_weights would have (same file, same memory config: the same tiles)."""
+
+    def __init__(self, mesh_device, cache_file_name, dtype, mapper, memory_config, tile, shape):
+        self.mesh_device, self.cache_file_name, self.dtype = mesh_device, cache_file_name, dtype
+        self.mapper, self._mc, self.tile, self.shape = mapper, memory_config, tile, tuple(shape)
+        self.layout = ttnn.TILE_LAYOUT
+
+    def memory_config(self):
+        return self._mc
+
+    def is_allocated(self):
+        return False
+
+    def deallocate(self, force=True):
+        pass
+
+    def load(self):
+        return ttnn.as_tensor(None, device=self.mesh_device, layout=ttnn.TILE_LAYOUT, dtype=self.dtype,
+                              mesh_mapper=self.mapper, cache_file_name=self.cache_file_name, memory_config=self._mc,
+                              tile=self.tile)  # fmt: skip
+
+
+def dense_cached(cache_file_name, dtype):
+    return cache_file_name is not None and os.path.isfile(f"{cache_file_name}_dtype_{dtype.name}_layout_TILE.tensorbin")
+
+
 @dataclass(frozen=True)
 class DenseDecodeExpertWeights:
     """Per device, every expert's TP shard side by side, each padded to intermediate_padded (whole tiles) columns with
@@ -275,6 +312,14 @@ def load_dense_decode_expert_weights(
 
     def weight(t, name, mapper, k, n):
         shard = dl.dram_shard_tiles(n // ttnn.TILE_SIZE, banks, DENSE_MOE_WORKERS_PER_BANK)
+        cf = get_cache_file_name(tensor_cache_path, name)
+        if KVX and dense_cached(cf, weight_dtype):  # (DFLASH_KVX: left in the cache, DeferredDense)
+            return DeferredDense(mesh_device, cf, weight_dtype, mapper, _dram_width_sharded(mesh_device, k, n, shard),
+                                 tile, (k, n))  # fmt: skip
+        if KVX:
+            from loguru import logger
+
+            logger.warning(f"DFLASH_KVX: {cf} is not cached: loaded on the device")
         return ttnn.as_tensor(
             t,
             device=mesh_device,

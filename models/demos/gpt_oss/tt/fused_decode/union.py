@@ -147,6 +147,11 @@ class ExpertGateUpUnion(_BankStreamOp):
         M = self.rows
         cb_x, cb_w, cb_idx, cb_scr, cb_sc, cb_id, cb_act, cb_w2 = 0, 1, 2, 3, 4, 5, 16, 7
         tiny = TINY_BYTES * M
+        # M = 16 (DFLASH_B1_LOOK16): [8, 32] tiles, x in two in0 CBs (0: rows 0-7, 9: rows 8-15), two scale tiles per
+        # expert, two act tiles per pair (kernels/stream_gate_up_union_*.cpp ROW_HALVES); full-sync DST
+        halves = M == 16
+        tm = 8 if halves else M  # rows of the CB tiles
+        tt = TINY_BYTES * tm
         if split:
             part4, part2 = self.kt * ms.BFP4_BYTES, self.kx * ms.BFP2_BYTES
             seg = 2 * part4 + part2  # [BFP4 part][BFP2 part][rounded BFP4 part] per column
@@ -156,7 +161,7 @@ class ExpertGateUpUnion(_BankStreamOp):
         else:
             col_bytes, expert_stride = self.col_bytes, self.expert_stride
         cbs = [
-            self._cb(cb_x, ttnn.bfloat16, tiny, self.kt, tiny=True, rows=M),
+            self._cb(cb_x, ttnn.bfloat16, tt, self.kt, tiny=True, rows=tm),
             # split: the compressed custom_mm sets the weight formats per tile; the CB format is a placeholder
             (
                 self._cb(cb_w, ttnn.bfloat8_b, part4, 3)
@@ -165,10 +170,12 @@ class ExpertGateUpUnion(_BankStreamOp):
             ),
             self._cb(cb_idx, ttnn.uint16, 256, 1),
             self._cb(cb_scr, ttnn.bfloat16, 128 + 64 * M + 32, 1),
-            self._cb(cb_sc, ttnn.bfloat16, tiny, self.max_experts, tiny=True, rows=M),
+            self._cb(cb_sc, ttnn.bfloat16, tt, self.max_experts * (2 if halves else 1), tiny=True, rows=tm),
             self._cb(cb_id, self.weight_dtype, self.tile_bytes, 1),
-            self._cb(cb_act, ttnn.bfloat16, tiny, 4, tiny=True, rows=M),
+            self._cb(cb_act, ttnn.bfloat16, tt, 8 if halves else 4, tiny=True, rows=tm),
         ]
+        if halves:
+            cbs.append(self._cb(9, ttnn.bfloat16, tt, self.kt, tiny=True, rows=tm))
         if pred_p and split:  # MOE_PRED: the predicted experts' exact parts, a page per column (BFP4 -> 6, BFP2 -> 8)
             cbs.insert(0, self._cb(6, ttnn.bfloat8_b, part4, pred_p * 2 * self.pairs))
             cbs.append(self._cb(8, ttnn.bfloat8_b, part2, pred_p * 2 * self.pairs))
@@ -219,11 +226,13 @@ class ExpertGateUpUnion(_BankStreamOp):
             compute_ct,
             "gate_up_union",
             defines=[("ROWS", str(M))]
+            + ([("ROW_HALVES", "2"), ("UNION_X2_CB", "9")] if halves else [])
             + ([("DENSE_SILU", "1")] if self.dense_silu else [])
             + ([("UNION_SPLIT", "1")] if split else [])
             + ([("MOE_PRED_CB2", "8")] if split and pred_p else [])
             + list(extra_defines or []),
             reader="gate_up_union_split" if split else None,
+            full_sync=halves,
         )
         return program, [w_stream, x, union, weights, ident, act]
 
@@ -331,6 +340,11 @@ class ExpertDownUnion(_BankStreamOp):
         assert act.shape[-1] == TILE * M, "act_buffer's one page per tile layout"
         cb_in0, cb_w, cb_idx, cb_scr, cb_out, cb_w2 = 0, 1, 2, 3, 16, 7
         tiny = TINY_BYTES * M
+        # M = 16 (DFLASH_B1_LOOK16): [8, 32] tiles, two in0 rings (0: rows 0-7, 9: rows 8-15), two output tiles per
+        # column (kernels/stream_down_union_*.cpp ROW_HALVES); full-sync DST (2 x cols <= 8 FP32 tiles)
+        halves = M == 16
+        tm = 8 if halves else M
+        tt = TINY_BYTES * tm
         block = self.cols * self.seg_tiles
         if split:
             seg_k = self.seg_tiles - 1  # K tiles before the bias tile
@@ -343,7 +357,7 @@ class ExpertDownUnion(_BankStreamOp):
             seg_bytes, expert_stride = self.seg_bytes, self.expert_stride
         cbs = [
             # a ring of 4 activation slots
-            self._cb(cb_in0, ttnn.bfloat16, tiny, min(4, self.max_experts) * self.seg_tiles, tiny=True, rows=M),
+            self._cb(cb_in0, ttnn.bfloat16, tt, min(4, self.max_experts) * self.seg_tiles, tiny=True, rows=tm),
             (
                 self._cb(cb_w, ttnn.bfloat8_b, part4, 3)
                 if split
@@ -351,8 +365,10 @@ class ExpertDownUnion(_BankStreamOp):
             ),
             self._cb(cb_idx, ttnn.uint16, 256, 1),
             self._cb(cb_scr, ttnn.bfloat16, 128 + 64 * M + 128, 1),
-            self._cb(cb_out, ttnn.bfloat16, tiny, 4, tiny=True, rows=M),
+            self._cb(cb_out, ttnn.bfloat16, tt, 8 if halves else 4, tiny=True, rows=tm),
         ]
+        if halves:
+            cbs.append(self._cb(9, ttnn.bfloat16, tt, min(4, self.max_experts) * self.seg_tiles, tiny=True, rows=tm))
         if pred_p and split:  # MOE_PRED: the predicted experts' exact parts, a page per column (BFP4 -> 6, BFP2 -> 8)
             cbs.insert(0, self._cb(6, ttnn.bfloat8_b, part4, pred_p * self.cols))
             cbs.append(self._cb(8, ttnn.bfloat8_b, part2, pred_p * self.cols))
@@ -410,7 +426,9 @@ class ExpertDownUnion(_BankStreamOp):
             "down_union",
             compute_rt=compute_rt if self.balanced else None,
             reader="down_union_split" if split else None,
+            full_sync=halves,
             defines=list(extra_defines)
+            + ([("ROW_HALVES", "2"), ("UNION_IN0B_CB", "9")] if halves else [])
             + ([("UNION_SPLIT", "1")] if split else [])
             + ([("MOE_PRED_CB2", "8")] if split and pred_p else [])
             + (

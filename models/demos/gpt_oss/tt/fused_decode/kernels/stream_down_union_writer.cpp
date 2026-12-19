@@ -11,6 +11,10 @@
 // 3. Output tile n ([rows, 32] of the expert sum) -> bytes [64 rows n, 64 rows (n + 1)) of the row-tile partial sum
 //    the boundary all-reduces (columns past the hidden size are dropped).
 //
+// ROW_HALVES = 2 (rows 16, DFLASH_B1_LOOK16): two in0 rings of [8, 32] tiles (cb_in0 rows 0-7, UNION_IN0B_CB rows
+// 8-15) from the act pages [rows 0-7 | rows 8-15]; compute packs two [8, 32] tiles per output column, written into
+// the boundary's [16, 32] row tile n as 4 face halves.
+//
 // runtime args: [act_addr, weights_addr, out_addr, col0, union_addr]
 
 #include <stdint.h>
@@ -141,10 +145,30 @@ void kernel_main() {
 
     // fused: cb_in0 is a ring of a few slots (compute pops each slot after use)
     uint32_t in0 = 0;
+#ifdef ROW_HALVES
+    static_assert(ROW_HALVES == 2 && rows == 16, "two [8, 32] halves");
+    constexpr uint32_t htile = 512, hface = 256;
+#endif
     for (uint32_t e = 0; e < num_sel; ++e) {
         // the slot's bias-multiplier tile first (it needs only the weights), then wait for the activation
         cb_reserve_back(cb_in0, seg_tiles);
         const uint32_t slot = get_write_ptr(cb_in0);
+#ifdef ROW_HALVES
+        cb_reserve_back(UNION_IN0B_CB, seg_tiles);
+        const uint32_t slot_b = get_write_ptr(UNION_IN0B_CB);
+        for (uint32_t h = 0; h < 2; ++h) {
+            volatile tt_l1_ptr uint16_t* aug =
+                reinterpret_cast<volatile tt_l1_ptr uint16_t*>((h ? slot_b : slot) + (seg_tiles - 1) * htile);
+            for (uint32_t i = 0; i < 32 * 8; ++i) {
+#if defined(UNION_SPLIT) || defined(W_TRANSPOSED)
+                // the split / transposed bias terms at K = 0 and 16: column 0 of both faces of the half's 8 rows
+                aug[i] = i % 16 == 0 ? w[(8 * h + (i / 16) % 8) * 32 + order[e]] : 0;
+#else
+                aug[i] = (i < 16 * 8 && i % 16 < nbias) ? w[(8 * h + i / 16) * 32 + order[e]] : 0;
+#endif
+            }
+        }
+#else
         {
             volatile tt_l1_ptr uint16_t* aug =
                 reinterpret_cast<volatile tt_l1_ptr uint16_t*>(slot + (seg_tiles - 1) * tiny_bytes);
@@ -158,6 +182,7 @@ void kernel_main() {
 #endif
             }
         }
+#endif
         // Slot e is complete once all gate|up cores counted it; push each slot as it arrives (compute waits per slot).
         volatile tt_l1_ptr uint32_t* poll = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr + 128 + 64 * rows);
         do {
@@ -171,13 +196,41 @@ void kernel_main() {
             invalidate_l1_cache();
         } while (poll[0] < producers);
         static_assert(act_tiles <= slot_tiles, "segment longer than the activation slot");
+#ifdef ROW_HALVES
+        for (uint32_t t = 0; t < act_tiles; ++t) {
+            const uint64_t a = s_act.get_noc_addr(order[e] * slot_tiles + t);
+            noc_async_read(a, slot + t * htile, htile);
+            noc_async_read(a + htile, slot_b + t * htile, htile);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_in0, seg_tiles);
+        cb_push_back(UNION_IN0B_CB, seg_tiles);
+#else
         for (uint32_t t = 0; t < act_tiles; ++t) {
             noc_async_read(s_act.get_noc_addr(order[e] * slot_tiles + t), slot + t * tiny_bytes, tiny_bytes);
         }
         noc_async_read_barrier();
         cb_push_back(cb_in0, seg_tiles);
+#endif
     }
 
+#ifdef ROW_HALVES
+    for (uint32_t c = 0; c < ncols; ++c) {
+        cb_wait_front(cb_out, 2);  // the column's two [8, 32] tiles, back to back
+        const uint32_t n = col0 + c;
+        if (n < n_tiles) {
+            const uint32_t src = get_read_ptr(cb_out);
+            const uint64_t dst = s_out.get_noc_addr(n * tiny_bytes / 2048, (n * tiny_bytes) % 2048);
+            for (uint32_t h = 0; h < 2; ++h) {
+                for (uint32_t f = 0; f < 2; ++f) {
+                    noc_async_write(src + h * htile + f * hface, dst + f * 512 + h * hface, hface);
+                }
+            }
+            noc_async_writes_flushed();
+        }
+        cb_pop_front(cb_out, 2);
+    }
+#else
     for (uint32_t c = 0; c < ncols; ++c) {
         cb_wait_front(cb_out, 1);
         const uint32_t n = col0 + c;
@@ -188,6 +241,7 @@ void kernel_main() {
         }
         cb_pop_front(cb_out, 1);
     }
+#endif
     noc_async_write_barrier();
     if constexpr (notify) {
         noc_semaphore_inc(get_noc_addr(notify_x, notify_y, get_semaphore(notify_sem)), 1);

@@ -54,8 +54,32 @@ void kernel_main() {
     const auto s_pos = TensorAccessor(pos_args, pos_addr, 128);
     const auto s_pt = TensorAccessor(pt_args, pt_addr, pt_row_bytes);
 
-    cb_reserve_back(cb_scr, 1);
     constexpr uint32_t kv_lo = KV_SEL, kv_hi = KV_SEL + 1;
+#ifdef KV_NOTIFY_ONLY
+    // (DFLASH_B2_JOINT) no cache write: the attention cores patch the block's rows in from the source shards, and the
+    // context pass writes the accepted rows' K / V; only the synchronization: wait for the shards, signal
+#ifdef KV_WAIT_SEM
+    {
+        volatile tt_l1_ptr uint32_t* sem0 =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(KV_WAIT_SEM + kv_lo));
+        noc_semaphore_wait(sem0, KV_WAIT_N);
+        noc_semaphore_set(sem0, 0);
+    }
+#endif
+#ifdef KV_NOTIFY_N
+    for (uint32_t i = 0; i < KV_NOTIFY_N; ++i) {
+        noc_semaphore_inc(
+            get_noc_addr(
+                get_arg_val<uint32_t>(KV_NOTIFY_ARG + 2 * i),
+                get_arg_val<uint32_t>(KV_NOTIFY_ARG + 2 * i + 1),
+                get_semaphore(KV_NOTIFY_SEM)),
+            1);
+    }
+    noc_async_atomic_barrier();
+#endif
+    return;
+#endif
+    cb_reserve_back(cb_scr, 1);
     // scratch: [K kernel's header (256 bytes) | V kernel's header (256 bytes) | dst: the landed cache tiles, per layer
     // (kv, group, h, t)]; a header holds the positions (128 bytes) and two 64-byte page-table reads
     const uint32_t scr = get_write_ptr(cb_scr) + KV_SEL * 256;

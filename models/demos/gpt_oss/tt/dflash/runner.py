@@ -19,6 +19,9 @@ import ttnn
 
 from .capture import TargetCapture
 
+# the 4-row verify of batch-1 drafter rounds (vllm_batched_config.B1_V4); the drafter's weights in BFP4
+VERIFY4 = True
+DRAFT_DTYPE = ttnn.bfloat4_b
 PROMPT_CHUNK = 256  # prompt-context rows per drafter call (the verify pass's persistent L1 buffers limit the matmul)
 
 
@@ -34,17 +37,72 @@ class DFlashRunner:
         self.V = model.vocab_size
         kv = kv_cache[0] if isinstance(kv_cache[0][0], list) else kv_cache
         self.verify = FusedVerify(model, page_table, kv, rows=draft.block, capture_layers=draft.target_layer_ids)
-        self.fused = FusedDraft(draft, self.verify)
+        self.fused = FusedDraft(draft, self.verify, dtype=DRAFT_DTYPE)
         self.verify.set_context_buffer(self.fused.ctx_buf, self.fused.ctx_split)
         # the verify pass's argmax merge computes the acceptance and writes the next round's inputs
         self.verify.set_accept(
             draft.mask_token_id,
             [self.verify.pos, draft.t_toks, draft.t_pos, draft.t_rot, draft.t_bound, draft.t_cpos, draft.t_crot],
         )
+        self.verify4 = None  # (VERIFY4) the 4-row verify of drafter rounds: [last, d1 .. d3]
+        self.look4_trace = self.round4_trace = None
+        if VERIFY4:
+            self.verify4 = FusedVerify(
+                model,
+                page_table,
+                kv,
+                rows=4,
+                capture_layers=draft.target_layer_ids,
+                share=self.verify,
+                alias=self.verify,
+            )
+            self.verify4.set_context_buffer(self.fused.ctx_buf, self.fused.ctx_split)
+            self.verify4.set_accept(
+                draft.mask_token_id,
+                [self.verify.pos, draft.t_toks, draft.t_pos, draft.t_rot, draft.t_bound, draft.t_cpos, draft.t_crot],
+                draft.block,
+            )
         # the drafter's and verify pass's resident L1 buffers stay allocated across prefills: the prefill ops fit their
         # circular buffers below them (the routed-expert MoE and 2D projections otherwise claim nearly all of L1)
         model.set_prefill_l1_end(model.mesh_device.lowest_occupied_compute_l1_address() or 0)
         self.round_trace = None
+        self.lookup_trace = None
+
+    def _zero_pad4(self, rows=4):
+        """(B1_V4) before a 4-row pass: zero that layout's pad bytes of the shared partial (an 8-row
+        pass leaves its data there; the boundary sends whole pages, whose pad must be zero for the RMSNorm sums)."""
+        from ..fused_decode.boundary import BOUNDARY_CORE, KERNEL_DIR, rowtile_pages
+
+        v = self.verify
+        H = self.model.hf_config.hidden_size
+        data = -(-H // 32) * rows * 2 * 32  # the rows' row-tile bytes
+        end = rowtile_pages(H, rows) * 2048
+        if end <= data:
+            return
+        c = ttnn.CoreCoord(*BOUNDARY_CORE)
+        mesh_program = ttnn.MeshProgramDescriptor()
+        for coord in v.boundary.coords:
+            rt = ttnn.RuntimeArgs()
+            rt[c.x][c.y] = [v.partial.buffer_address() + data, end - data]
+            kernel = ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "l1_zero.cpp"),
+                core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(c, c)]),
+                compile_time_args=[],
+                runtime_args=rt,
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                ),
+            )
+            mesh_program[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
+                kernels=[kernel], semaphores=[], cbs=[]
+            )
+        ttnn.generic_op([v.partial, v.partial], mesh_program)
+
+    def look4_pass(self):
+        """(B1_V4) the 4-row verify + the drafter context pass."""
+        self._zero_pad4()
+        self.verify4.forward()
+        self.fused.context()
 
     def compile(self):
         """One eager pass of each traced program (compiles them and allocates their cached buffers and CCL semaphores
@@ -52,6 +110,15 @@ class DFlashRunner:
         self.fused.forward()
         self.verify.forward()
         self.fused.context()
+        if self.verify4 is not None:
+            self.look4_pass()
+            if getattr(self.verify4, "tree", False):  # (TREE: the 4-row round's tree drafter merge)
+                self.fused.tree_vpos = self.verify.pos
+                try:
+                    self.fused.forward()
+                    self.look4_pass()
+                finally:
+                    self.fused.tree_vpos = None
 
     def capture_traces(self):
         """Capture the round trace: the draft, verify and context passes in one trace (one trace instead of one per
@@ -68,6 +135,27 @@ class DFlashRunner:
         self.fused.context()
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
         self.round_trace = tid
+        # a lookup round: the host writes [anchor, 7 lookup tokens] into the verify pass's token input; no draft pass
+        tid2 = ttnn.begin_trace_capture(mesh, cq_id=0)
+        self.verify.forward()
+        self.fused.context()
+        ttnn.end_trace_capture(mesh, tid2, cq_id=0)
+        self.lookup_trace = tid2
+        if self.verify4 is not None:
+            tid4 = ttnn.begin_trace_capture(mesh, cq_id=0)
+            self.look4_pass()
+            ttnn.end_trace_capture(mesh, tid4, cq_id=0)
+            self.look4_trace = tid4
+            tid5 = ttnn.begin_trace_capture(mesh, cq_id=0)  # the 4-row drafter round: draft + 4-row verify + context
+            if getattr(self.verify4, "tree", False):  # (TREE: the tree drafter merge in this round only)
+                self.fused.tree_vpos = self.verify.pos
+            try:
+                self.fused.forward()
+            finally:
+                self.fused.tree_vpos = None
+            self.look4_pass()
+            ttnn.end_trace_capture(mesh, tid5, cq_id=0)
+            self.round4_trace = tid5
 
     def release_traces(self):
         """Release the round trace (after the device has finished every queued replay)."""
@@ -75,6 +163,13 @@ class DFlashRunner:
             ttnn.synchronize_device(self.model.mesh_device)
             ttnn.release_trace(self.model.mesh_device, self.round_trace)
         self.round_trace = None
+        if self.lookup_trace is not None:
+            ttnn.release_trace(self.model.mesh_device, self.lookup_trace)
+        self.lookup_trace = None
+        for k in ("look4_trace", "round4_trace"):
+            if getattr(self, k, None) is not None:
+                ttnn.release_trace(self.model.mesh_device, getattr(self, k))
+            setattr(self, k, None)
 
     def set_draft_window(self, w):
         """The drafter's attention window (0: none, the checkpoint's setting); call with no trace captured (a captured
@@ -163,7 +258,33 @@ class DFlashRunner:
         event recorded after the read)."""
         mesh = self.model.mesh_device
         ttnn.execute_trace(mesh, self.round_trace, cq_id=0, blocking=False)
-        host = self.verify.result.cpu(blocking=False)
+        host = self._read_result()
+        return host, ttnn.record_event(mesh, 0)
+
+    def _enqueue_round4(self):
+        """(B1_V4) queue one 4-row drafter round (inputs on the device as for _enqueue_round) and a
+        non-blocking read of [4 block tokens, 4 target argmaxes]."""
+        mesh = self.model.mesh_device
+        ttnn.execute_trace(mesh, self.round4_trace, cq_id=0, blocking=False)
+        return self.verify4.result.cpu(blocking=False), ttnn.record_event(mesh, 0)
+
+    def _read_result(self):
+        return self.verify.result.cpu(blocking=False)
+
+    def _enqueue_lookup(self, block):
+        """Queue one lookup round: block = [anchor, 7 tokens] into the verify input, then verify + context."""
+        import torch
+
+        mesh = self.model.mesh_device
+        t = ttnn.from_torch(
+            torch.tensor(block, dtype=torch.int32).reshape(1, -1),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        ttnn.copy_host_to_device_tensor(t, self.verify.tokens)
+        ttnn.execute_trace(mesh, self.lookup_trace, cq_id=0, blocking=False)
+        host = self._read_result()
         return host, ttnn.record_event(mesh, 0)
 
     def _generate_traced(self, ids, L, max_new_tokens):

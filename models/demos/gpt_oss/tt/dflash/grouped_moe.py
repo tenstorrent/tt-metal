@@ -38,6 +38,11 @@ MAX_SLOTS = 72  # sum over experts of ceil(count / 32) <= 256 x 5 / 32 + 32 (a B
 MAXS = 8  # slots per expert (256 rows); the down's A_g block (an expert with more: in groups of MAXS, gmoe_down_*)
 
 
+# passes of at most this many 32-row tiles run the combine as a 1D matmul (Pw multicast, the hidden columns split over
+# up to 90 cores) instead of the 10 x rows / 32 core 2D one (0: off; 2: lane 4 -1.7%, lane 8 -2.5%, bit-identical)
+COMBINE_1D_MAX_RT = 2
+
+
 def max_slots(rows):
     """The slots of a rows-row pass: rows x 5 / 32 + 31 at most routed (each expert's last slot partly full) + the bias
     slot, rounded up to a multiple of 8 (the combine's 8-tile K blocks; X_g's 8 core rows) and, for more than 256 rows,
@@ -57,8 +62,11 @@ GROUP = 4  # gate|up in0 block (slots; gmoe::GROUP, static_asserted in gmoe_gu_r
 # Timed with the routing tables of all 24 layers of a real run injected: fewer outstanding DRAM reads are faster
 # (congestion): gate|up 1 unit in flight (vs 3: 240 -> 224 us per layer at 3 pages), down 2 (vs 6: 92 -> 86 us);
 # gate|up buffers 2 units (its compute overlaps the next unit's reads, still 1 in flight: 243 -> 237 us at 512 rows; 3
-# units do not fit in L1)
+# units do not fit in L1) on passes of more than 256 rows. Up to 256 rows (the 4..32-user lanes) it buffers 1 unit: with
+# the batch-1 runner's buffers resident in L1 (AgentX serving), the second unit's 104 KB puts the gate|up circular
+# buffers over the resident L1 (a CB clash at the first lane round's trace capture).
 GU_DEPTH, DN_DEPTH = 2, 2
+GU_DEPTH_MAX_ROWS_1 = 256  # passes of at most this many rows buffer 1 gate|up unit
 GU_INFLIGHT, DN_INFLIGHT = 1, 2
 # gate|up unit pages (consecutive pages in consecutive DRAM banks): weights-only reads with odd splits 3 / 5 / 9 / 15
 # took 158-169 us, even 2 / 4 / 6 / 10 / 12 / 20 192-198 us; the full op 217 (3 pages) vs 268 us (10)
@@ -94,6 +102,7 @@ class GroupedMoE:
         self.mesh, self.hidden, self.rows = mesh, hidden, rows
         self.S = max_slots(rows)
         self.xr = xg_rows(self.S)
+        self.gu_depth = 1 if rows <= GU_DEPTH_MAX_ROWS_1 else GU_DEPTH
         self.gu_split = GU_SPLIT
         grid = mesh.compute_with_storage_grid_size()
         self.gx = grid.x
@@ -142,6 +151,16 @@ class GroupedMoE:
         # per layer: 32-row bias tiles and the relaid weights
         self.layers = []
         for W in moe:
+            lazy = hasattr(W["gate"], "load")
+            if lazy:
+
+                def _il(w):
+                    t = w.load()
+                    c = ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
+                    t.deallocate(True)
+                    return c
+
+                W = dict(W, gate=_il(W["gate"]), up=_il(W["up"]), down=_il(W["down"]))
 
             def rows32(b):
                 rm = ttnn.to_layout(ttnn.slice(b, [0, 0, 0, 0], [1, 1, 1, b.shape[-1]]), ttnn.ROW_MAJOR_LAYOUT)
@@ -159,6 +178,9 @@ class GroupedMoE:
                     down_bias8=ttnn.typecast(W["down_bias"], ttnn.bfloat8_b, memory_config=ttnn.DRAM_MEMORY_CONFIG),
                 )
             )
+            if lazy:
+                for k_ in ("gate", "up", "down"):
+                    W[k_].deallocate(True)
         self.ck_hifi2 = ttnn.init_device_compute_kernel_config(
             mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False,
             packer_l1_acc=True,
@@ -204,6 +226,14 @@ class GroupedMoE:
         self.gather_pc = _pc2d(10, self.xr, bw, pm, self.kt // 10, 3)
         gy = min(kt_r, 8)
         self.combine_pc = _pc2d(10, gy, 8, kt_r // gy, self.kt // 10, 3)
+        if kt_r <= COMBINE_1D_MAX_RT:  # (a small pass: the 2D grid is only 10 x rows / 32 cores)
+            g = self.mesh.compute_with_storage_grid_size()
+            n_cores = max(c for c in range(1, g.x * g.y + 1) if self.kt % c == 0 and c <= g.x * (g.y - 1))
+            self.combine_pc = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(g.x, -(-n_cores // g.x)), in0_block_w=8,
+                out_subblock_h=1, out_subblock_w=1, out_block_h=kt_r, out_block_w=self.kt // n_cores, per_core_M=kt_r,
+                per_core_N=self.kt // n_cores, fuse_batch=True, fused_activation=None, mcast_in0=True,
+            )  # fmt: skip
 
     def _relayout(self, src0, src1, units, page, down, split=1):
         """Every unit's weight tiles into one contiguous page (fused_decode/kernels/gmoe_relayout.cpp): a [units, page]
@@ -316,8 +346,9 @@ class GroupedMoE:
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "gmoe_gu_reader.cpp"), core_ranges=cores, compile_time_args=rct,
                 runtime_args=[], common_runtime_args=rca,
-                defines=[("GMOE_DEPTH", str(GU_DEPTH)), ("GMOE_INFLIGHT", str(GU_INFLIGHT)), ("GMOE_GROUP", str(GROUP)),
-                         ("GMOE_SPLIT", str(GU_SPLIT)), ("GMOE_XG_ARG", str(xg_arg)), ("GMOE_XG_SX", "10"),
+                defines=[("GMOE_DEPTH", str(self.gu_depth)), ("GMOE_INFLIGHT", str(GU_INFLIGHT)),
+                         ("GMOE_GROUP", str(GROUP)), ("GMOE_SPLIT", str(GU_SPLIT)), ("GMOE_XG_ARG", str(xg_arg)),
+                         ("GMOE_XG_SX", "10"),
                          ("GMOE_XG_RS", str(self.S // self.xr)), ("GMOE_XG_R", str(self.xr))]
                 + gmajor + mcast,
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0, noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC),
@@ -339,8 +370,8 @@ class GroupedMoE:
             self._cb(cb_scr, ttnn.uint32, 8 * E, 1, cores),
             *self._meta_cbs(cores, cb_mc),
             self._cb(cb_x, ttnn.bfloat8_b, 1088, GROUP * self.kt, cores),
-            self._cb(cb_w, ttnn.bfloat4_b, 576, GU_DEPTH * 2 * self.kt, cores),
-            self._cb(cb_b, ttnn.bfloat16, 2048, GU_DEPTH * 2, cores),
+            self._cb(cb_w, ttnn.bfloat4_b, 576, self.gu_depth * 2 * self.kt, cores),
+            self._cb(cb_b, ttnn.bfloat16, 2048, self.gu_depth * 2, cores),
             self._cb(cb_out, ttnn.bfloat8_b, 1088, 4, cores),
         ]
         sems = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, cores, 0)]  # (the multicast's, gmoe_mcast.hpp)

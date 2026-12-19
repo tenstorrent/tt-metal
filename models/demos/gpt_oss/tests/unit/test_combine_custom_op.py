@@ -165,3 +165,54 @@ def test_combine_matches_reference(mesh_device, device_params, C, block, out_mem
     Cs = min(C, ROUTED_COMBINE_BLOCK) if block == "combine" else C  # PrefillRoutedExperts._combine_block
     mem = ttnn.L1_MEMORY_CONFIG if out_mem == "l1" else ttnn.DRAM_MEMORY_CONFIG
     _run(mesh_device, C, Cs, mem)
+
+
+@parametrize_mesh_with_fabric([(1, 1)])
+def test_rejects_bad_output_tensor(mesh_device, device_params, expect_error):
+    """A preallocated output with 16x32 tiles, on the host, or on another mesh is rejected on every call, also after a
+    valid call built the program (a cache hit: the key does not hold the output's tile or device). Another mesh: a
+    stand-in for the output whose device has another id (a second mesh cannot be opened next to the test's own)."""
+    from models.demos.gpt_oss.tt.experts.combine import post_combine_reduce
+
+    _skip_unless_blackhole(mesh_device)
+    C = 32
+    h = _inputs(C, torch.Generator().manual_seed(7))
+    dram = ttnn.DRAM_MEMORY_CONFIG
+
+    def dev(t, dtype, layout=ttnn.ROW_MAJOR_LAYOUT, **kw):
+        return ttnn.from_torch(t, dtype=dtype, layout=layout, device=mesh_device, memory_config=dram, **kw)
+
+    out_rm = dev(h.out_rm, ttnn.bfloat16)
+    pos = dev(h.pos.to(torch.int32), ttnn.uint32)
+    w = dev(h.w, ttnn.bfloat16)
+    idx = dev(h.ids.to(torch.int32).reshape(1, C, TOP_K), ttnn.uint16)
+    table = dev(h.table, ttnn.int32)
+    kwargs = dict(expert_dim=1, combine_row_index=pos, skip_row=h.spare)
+    zeros = torch.zeros(C, H)
+    good = dev(zeros, ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    post_combine_reduce(out_rm, w, idx, table, output_tensor=good, **kwargs)  # (builds the program)
+    ref = ttnn.to_torch(good).float().reshape(C, H)
+    assert _pcc(h.ref, ref) >= 0.999
+    small = dev(zeros, ttnn.bfloat16, ttnn.TILE_LAYOUT, tile=ttnn.Tile((16, 32)))
+    with expect_error(AssertionError, "output_tensor must have 32x32 tiles"):
+        post_combine_reduce(out_rm, w, idx, table, output_tensor=small, **kwargs)
+    host = ttnn.from_torch(zeros, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    with expect_error(AssertionError, "output_tensor must be on combine_output's device"):
+        post_combine_reduce(out_rm, w, idx, table, output_tensor=host, **kwargs)
+    other = SimpleNamespace(id=lambda: mesh_device.id() + 1)
+    elsewhere = SimpleNamespace(
+        dtype=good.dtype,
+        layout=good.layout,
+        tile=good.tile,
+        shape=good.shape,
+        logical_volume=good.logical_volume,
+        memory_config=good.memory_config,
+        device=lambda: other,
+    )
+    with expect_error(AssertionError, "output_tensor must be on combine_output's device"):
+        post_combine_reduce(out_rm, w, idx, table, output_tensor=elsewhere, **kwargs)
+    # the valid output still works after the rejections (nothing was cached for them)
+    post_combine_reduce(out_rm, w, idx, table, output_tensor=good, **kwargs)
+    assert torch.equal(ttnn.to_torch(good).float().reshape(C, H), ref)
+    for t in (small, good, out_rm, pos, w, idx, table):
+        ttnn.deallocate(t)

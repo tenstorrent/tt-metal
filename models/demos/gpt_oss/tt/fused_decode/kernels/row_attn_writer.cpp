@@ -35,13 +35,22 @@ void kernel_main() {
     noc_async_read(s_pos.get_noc_addr(0), scr, pos_page_bytes);
     noc_async_read_barrier();
     invalidate_l1_cache();
+#ifdef RA_TREE
+    // (DFLASH_TREE: as row_attn_reader.cpp) slot p, logical position p - 2, and the last chunk always masked
+    const uint32_t pw_ = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr)[r];
+    const bool tree_ = (pw_ & 0x40000000u) != 0;
+    const int32_t p = static_cast<int32_t>(pw_ & 0x3FFFFFFFu);
+    const int32_t lo_ = window ? (tree_ ? p - 2 : p) + 1 - static_cast<int32_t>(window) : 0;
+#else
+    constexpr bool tree_ = false;
     const int32_t p = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[r];
     const int32_t lo_ = window ? p + 1 - static_cast<int32_t>(window) : 0;
+#endif
     const uint32_t lo = lo_ > 0 ? static_cast<uint32_t>(lo_) : 0;
     uint32_t nk = (static_cast<uint32_t>(p) - (lo & ~31u)) / 32 + 1;
     nk = nk > max_chunks ? max_chunks : nk;
     // bit 16: chunk 0 is cut at the start; bit 17: the last chunk is cut at the end (else no mask is needed)
-    const uint32_t info = nk | ((lo & 31u) ? 1u << 16 : 0u) | (((p & 31) != 31) ? 1u << 17 : 0u);
+    const uint32_t info = nk | ((lo & 31u) ? 1u << 16 : 0u) | (((p & 31) != 31 || tree_) ? 1u << 17 : 0u);
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, info);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, info);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, info);

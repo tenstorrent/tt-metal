@@ -82,7 +82,11 @@ void kernel_main() {
             constexpr uint32_t rows = ROWS;
             constexpr uint32_t half_row = 32;  // one row of a [rows, 16] face
             constexpr uint32_t row_face = 32 * rows;
+#ifdef ROW_HALVES
+            cb_wait_front(KV_SPLIT_CB_OUT, 2);  // (16 rows: the column's two [8, 32] tiles)
+#else
             cb_wait_front(KV_SPLIT_CB_OUT, 1);
+#endif
             invalidate_l1_cache();
             const uint32_t src = get_read_ptr(KV_SPLIT_CB_OUT);
             volatile tt_l1_ptr uint32_t* st =
@@ -90,10 +94,19 @@ void kernel_main() {
             for (uint32_t i = rows / 2; i < rows; ++i) {
                 for (uint32_t hh = 0; hh < 2; ++hh) {
                     uint32_t shared, man[4];
+#ifdef ROW_HALVES
+                    // row i of a 16-row output tile [rows 0-7 | rows 8-15]: tile i / 8, row i % 8 of its [8, 16] face
+                    bfp8_row::half_row(
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                            src + (i / 8) * 512 + hh * 256 + (i % 8) * half_row),
+                        shared,
+                        man);
+#else
                     bfp8_row::half_row(
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + hh * row_face + i * half_row),
                         shared,
                         man);
+#endif
                     volatile tt_l1_ptr uint32_t* e = st + 8 * (2 * i + hh);
                     e[0] = shared;
                     for (uint32_t q = 0; q < 4; ++q) {
@@ -127,14 +140,23 @@ void kernel_main() {
     {
         constexpr uint32_t rows = ROWS;
         constexpr uint32_t topk = MOE_SPLIT_TOPK;
+#ifdef ROW_HALVES
+        cb_wait_front(MOE_SPLIT_CB_OUT, 2);  // (16 rows: two [8, 32] logits tiles)
+#else
         cb_wait_front(MOE_SPLIT_CB_OUT, 1);
+#endif
         invalidate_l1_cache();
         const uint32_t src = get_read_ptr(MOE_SPLIT_CB_OUT);
         const uint32_t scr = get_write_ptr(MOE_SPLIT_CB_SCR);
         volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr + 128 + 64 * rows + 128);
         volatile tt_l1_ptr uint32_t* wq = ids + rows * topk;
         volatile tt_l1_ptr uint32_t* keys = wq + rows * topk;
+#ifdef ROW_HALVES
+        // rows 8-15: the second [8, 32] logits tile (its row r' = row 8 + r')
+        router_topk::rows_ids<topk, 8>(reinterpret_cast<const uint32_t*>(src + 512), 0, 8, ids + 8 * topk, keys + 8 * topk);
+#else
         router_topk::rows_ids<topk, rows>(reinterpret_cast<const uint32_t*>(src), rows / 2, rows, ids, keys);
+#endif
         asm volatile("fence" ::: "memory");
         noc_semaphore_inc(get_noc_addr(get_semaphore(MOE_SPLIT_SEM)), 1);
         noc_async_atomic_barrier();

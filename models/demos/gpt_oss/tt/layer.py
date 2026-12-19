@@ -349,7 +349,9 @@ class DecoderLayer:
 
         seqlen = hidden_states.shape[-2]
         if seqlen > 32 * 1024:
-            # Reallocate hidden states to prevent memory fragmentation.
+            # Reallocate hidden states to prevent memory fragmentation. No fallback on failure: ttnn.move deallocates
+            # its input before it builds the program. Resident L1 (the DFlash runners' buffers) does not make it fail:
+            # it fits its circular buffers / staging below the lowest live L1 buffer (move_l1_cb_limit).
             hidden_states = ttnn.move(hidden_states)
 
         # hidden_states: [1, 1, tokens/num_rows, hidden_size/num_columns]

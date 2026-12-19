@@ -4,6 +4,7 @@
 import math
 
 import ttnn
+from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 from ..batched_prefill import batched_reduce_links, per_user_reduce, ring_reduce_scatter
 from .weights import AttentionWeights
@@ -349,7 +350,7 @@ def apply_allreduce(tensor, mesh_config, ccl_manager, hidden_size: int, use_all_
             # reduce_scatter_minimal_async + all_gather_async pair below gave a nondeterministic 32-row block on one
             # device whenever the L1 / DRAM layout changed (e.g. the DFlash buffers).
             tensor_allreduced = ttnn.all_reduce(
-                tensor, num_links=ccl_manager.num_links, topology=ttnn.Topology.Ring, cluster_axis=mesh_config.tp_axis
+                tensor, num_links=ccl_manager.num_links, topology=_ring_topology(), cluster_axis=mesh_config.tp_axis
             )
             tensor.deallocate(True)
         else:
