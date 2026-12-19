@@ -161,19 +161,17 @@ LOOKUP_EXPLORE = 8  # gated candidates before a lookup round anyway
 # (DFLASH_L1_FENCE=bytes per bank, _l1_fence_set; default 0 = off) free L1 kept above the prefill ops' l1_end for the
 # small resident buffers made after boot (each new prefill shape's CCL global semaphores, 64 B per core)
 L1_FENCE = int(os.environ.get("DFLASH_L1_FENCE", "32768"))
-SWR = os.environ.get("DFLASH_SWR", "1") == "1"  # sliding-window layers: per-request rings + window snapshots
-SWR_R = int(os.environ.get("DFLASH_SWR_RING", "8"))  # ring blocks per drafter cache (64 positions each)
-SWR_SCR = int(os.environ.get("DFLASH_SWR_SCRATCH", "2050"))  # scratch blocks: a resumed prompt's suffix (<= 128K)
-SWR_POOL = int(os.environ.get("DFLASH_SWR_POOL", "8192"))  # snapshot blocks (2 per snapshot: the window before x)
-SWR_SNAP = int(os.environ.get("DFLASH_SWR_SNAP", "256"))  # snapshot spacing (positions)
+SWR = True  # sliding-window layers: per-request rings + window snapshots
+SWR_R = 8  # ring blocks per drafter cache (64 positions each)
+SWR_SCR = 2050  # scratch blocks: a resumed prompt's suffix (<= 128K)
+SWR_POOL = 8192  # snapshot blocks (2 per snapshot: the window before x)
+SWR_SNAP = 256  # snapshot spacing (positions)
 
 
 DEFIDX = True  # build a prompt's lookup index behind its prefill dispatch
-SWR_RING_SNAP = os.environ.get("DFLASH_SWR_RING_SNAP", "1") == "1"  # snapshots in a prompt's last ring blocks too
-SWR_COARSE = int(os.environ.get("DFLASH_SWR_COARSE", "8192"))  # snapshot spacing away from a prompt's end
-SWR_TAIL = int(os.environ.get("DFLASH_SWR_TAIL", "4096"))
-# (a coarse snapshot that a resume used is probably a prefix several conversations share, e.g. the system prompt and
-# tool definitions: it leaves the evicted-first class)
-SWR_PROMOTE = (
-    os.environ.get("DFLASH_SWR_PROMOTE", "1") == "1"
-)  # the last tokens of a prompt that get every-SWR_SNAP snapshots
+SWR_RING_SNAP = True  # snapshots in a prompt's last ring blocks too
+SWR_COARSE = 8192  # snapshot spacing away from a prompt's end
+SWR_TAIL = 4096  # the last tokens of a prompt that get every-SWR_SNAP snapshots
+# a coarse snapshot that a resume used is probably a prefix several conversations share, e.g. the system prompt and
+# tool definitions: it leaves the evicted-first class
+SWR_PROMOTE = True

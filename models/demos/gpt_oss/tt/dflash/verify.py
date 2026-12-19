@@ -441,11 +441,8 @@ class FusedVerify:
             pt.repeat(M, 1), dtype=ttnn.int32, device=mesh, memory_config=dram, mesh_mapper=rep
         )
         # (DFLASH_SWR: the sliding-window layers' ring page table, rewritten per request by the vLLM class)
-        self.swa_page_table = (
-            ttnn.from_torch(torch.zeros_like(pt).repeat(M, 1), dtype=ttnn.int32, device=mesh, memory_config=dram,
-                            mesh_mapper=rep)
-            if os.environ.get("DFLASH_SWR", "1") == "1" else self.page_table
-        )  # fmt: skip
+        self.swa_page_table = ttnn.from_torch(torch.zeros_like(pt).repeat(M, 1), dtype=ttnn.int32, device=mesh,
+                                              memory_config=dram, mesh_mapper=rep)  # fmt: skip
         if alias is not None:  # (img_b1k DFLASH_B1_V4) the 8-row verify's positions and page tables ([>= M] rows, row r
             # read by row r): the 4-row verify reads their first 4 rows, so no table / position writes of its own
             assert alias.M >= M and alias.U == 1

@@ -2801,9 +2801,8 @@ class BatchedDFlashRunner:
             self.capture.on_device = True  # (the prompt features stay on the device: no host round trip per user)
         kv = kv_cache[0] if isinstance(kv_cache[0][0], list) else kv_cache
         self.page_table = _replicate(mesh, page_table[:users].contiguous(), ttnn.int32)
-        swr = os.environ.get("DFLASH_SWR", "1") == "1"
-        self.swa_page_table = (_replicate(mesh, torch.zeros_like(page_table[:users]).contiguous(), ttnn.int32) if swr
-                               else self.page_table)  # fmt: skip
+        # the sliding-window layers' own page table (per-request rings, vllm_batched_swr.py)
+        self.swa_page_table = _replicate(mesh, torch.zeros_like(page_table[:users]).contiguous(), ttnn.int32)
         self.verify = BatchedVerify(model, self.page_table, kv, users, B, self.draft.target_layer_ids,
                                     moe_copies=share is None,
                                     sinks=share.verify.sinks if share is not None else None)  # fmt: skip
@@ -2837,7 +2836,7 @@ class BatchedDFlashRunner:
             )
             lane.swa_page_table = (
                 self.swa_page_table
-                if l == 0 or not swr
+                if l == 0
                 else _replicate(mesh, torch.zeros_like(page_table[u0 : u0 + U]).contiguous(), ttnn.int32)
             )
             lane.draft_page_table = (self.draft.page_table if l == 0 else
