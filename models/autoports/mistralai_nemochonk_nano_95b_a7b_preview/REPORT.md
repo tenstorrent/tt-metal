@@ -262,6 +262,16 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 05:1xZ served_warm (9a7f8b040a6, three prefill compile flags + kring): not a clean pass. Warm-up 1421 s cold JIT,
+  190 s warm. After warm-up: 91 new programs / 89 re-captures (cold run), 47 / 4 (warm run). Classes: (a) the first
+  B=16 decode with live rows runs eager ops (reload_inputs, sampling reset) the all-inactive warm-up never runs: 37
+  programs every server; (b) final-chunk tails at block-aligned starts with non-bucket lengths ((1536,1631),
+  (512,597), ...); (c) short fresh prompts and multi-row calls keyed on row count/slot; (d) re-captures without new
+  programs when the active row count drops or around request release (80-160 ms each). Fixes assigned: (a)/(d)
+  sampling agent after served_diag names the buffers, (b)/(c) framework (bucket every piece length at any block
+  start). Bench: B=1 5.46 ms/token; B=16 23.0-24.9 ms/token, TTFT ~1.43 s (per-row serial prefill, ~91 ms/row);
+  mixed TTFT mean 566 ms, max 1719 ms. Scheduler knobs (interleave off, max_num_batched_tokens 2048): no change, as
+  expected. API tests 12/22, same empty-content class as before (the model always reasons).
 - 04:3xZ Prefill fp8 indexer (fp8idx_p2/p3): every case past 2048 keys is closer to the fp8 golden than flag-off
   (gain 0.992-0.998 vs 0.990-0.996) but misses the 1e-3 gain bound; selection overlap with the golden 0.977-0.993
   mean, falling with key count; one row at 32768+1000 has overlap 0 (being traced, flag on and off: ovl_off /
