@@ -37,8 +37,10 @@ from helpers.param_config import (
     parametrize,
     quasar_sfpu_dest_acc_modes,
     quasar_sfpu_fpu_route_variants,
+    quasar_sfpu_variant_axes,
     resolve_quasar_sfpu_variant,
     runtime,
+    select_quasar_sfpu_variant,
     unique_quasar_sfpu_formats,
 )
 from helpers.perf.blaze import compile_only
@@ -1052,19 +1054,23 @@ _DEST_DEPTH_FLOAT_VARIANTS = _FLOAT_VARIANTS + quasar_sfpu_fpu_route_variants(
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_DEST_DEPTH_FLOAT_VARIANTS,
+    **quasar_sfpu_variant_axes(_DEST_DEPTH_FLOAT_VARIANTS),
     mathop=[MathOperation.SfpuElwadd, MathOperation.SfpuElwmul],
     num_blocks=runtime(list(DEST_DEPTH_BLOCK_COUNTS)),
 )
-def test_eltwise_binary_sfpu_dest_depth_quasar(format_variant, mathop, num_blocks):
+def test_eltwise_binary_sfpu_dest_depth_quasar(
+    formats, dest_acc, unpack_to_dest, mathop, num_blocks
+):
     """4 and 8 operand sets, each staged, combined and packed in its own Dest section."""
     _run_sfpu_binary_llk_golden(
-        format_variant.formats,
-        format_variant.dest_acc,
+        formats,
+        dest_acc,
         DEFAULT_SFPU_BINARY_TILE_INDICES,
         mathop,
         prepare_stimuli=_prepare_float_stimuli,
-        format_variant=format_variant,
+        format_variant=select_quasar_sfpu_variant(
+            _DEST_DEPTH_FLOAT_VARIANTS, formats, dest_acc, unpack_to_dest
+        ),
         num_blocks=num_blocks,
     )
 

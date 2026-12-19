@@ -30,7 +30,9 @@ from helpers.param_config import (
     parametrize,
     quasar_mx_smoke,
     quasar_sfpu_fpu_route_variants,
+    quasar_sfpu_variant_axes,
     runtime,
+    select_quasar_sfpu_variant,
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
@@ -264,10 +266,17 @@ _INPUT_DIMENSIONS = [[32, 32], [64, 64]]
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_FLOAT_ROUTES, mathop=_FLOAT_OPS, input_dimensions=_INPUT_DIMENSIONS
+    **quasar_sfpu_variant_axes(_FLOAT_ROUTES),
+    mathop=_FLOAT_OPS,
+    input_dimensions=_INPUT_DIMENSIONS,
 )
-def test_sfpu_binop_scalar_quasar(format_variant, mathop, input_dimensions):
+def test_sfpu_binop_scalar_quasar(
+    formats, dest_acc, unpack_to_dest, mathop, input_dimensions
+):
     """Float add/sub/mul/div/rsub with a scalar, on every Quasar SFPU route."""
+    format_variant = select_quasar_sfpu_variant(
+        _FLOAT_ROUTES, formats, dest_acc, unpack_to_dest
+    )
     _run_sfpu_binop_scalar_quasar(
         format_variant, mathop, _SCALAR, input_dimensions=input_dimensions
     )
@@ -275,30 +284,38 @@ def test_sfpu_binop_scalar_quasar(format_variant, mathop, input_dimensions):
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_FLOAT_VARIANTS,
+    **quasar_sfpu_variant_axes(_FLOAT_VARIANTS),
     # ADD and SUB are the same SFPMAD and DIV is a MUL, so these three cover the code paths.
     mathop=[MathOperation.ScalarSub, MathOperation.ScalarMul, MathOperation.ScalarRsub],
     scalar=_MORE_SCALARS,
 )
-def test_sfpu_binop_scalar_values_quasar(format_variant, mathop, scalar):
+def test_sfpu_binop_scalar_values_quasar(
+    formats, dest_acc, unpack_to_dest, mathop, scalar
+):
     """The rest of the scalar axis: zero, unity, a sign flip, a large multiplier, a fraction."""
+    format_variant = select_quasar_sfpu_variant(
+        _FLOAT_VARIANTS, formats, dest_acc, unpack_to_dest
+    )
     _run_sfpu_binop_scalar_quasar(format_variant, mathop, scalar)
 
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_FLOAT_VARIANTS,
+    **quasar_sfpu_variant_axes(_FLOAT_VARIANTS),
     # The ops share one row loop; ADD and RSUB (the one with extra registers live
     # across it) cover the Dest walk.
     mathop=[MathOperation.ScalarAdd, MathOperation.ScalarRsub],
     input_dimensions=runtime(
-        lambda format_variant: generate_reduced_input_dimensions(
-            format_variant.dest_acc
-        )
+        lambda dest_acc: generate_reduced_input_dimensions(dest_acc)
     ),
 )
-def test_sfpu_binop_scalar_dest_layout_quasar(format_variant, mathop, input_dimensions):
+def test_sfpu_binop_scalar_dest_layout_quasar(
+    formats, dest_acc, unpack_to_dest, mathop, input_dimensions
+):
     """Every distinct Dest layout, including a matrix that walks bank 0 -> 1 -> 0."""
+    format_variant = select_quasar_sfpu_variant(
+        _FLOAT_VARIANTS, formats, dest_acc, unpack_to_dest
+    )
     _run_sfpu_binop_scalar_quasar(
         format_variant, mathop, _SCALAR, input_dimensions=input_dimensions
     )
@@ -306,15 +323,18 @@ def test_sfpu_binop_scalar_dest_layout_quasar(format_variant, mathop, input_dime
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=_INT32_VARIANTS,
+    **quasar_sfpu_variant_axes(_INT32_VARIANTS),
     mathop=_INT32_OPS,
     scalar=_INT32_SCALARS,
     input_dimensions=_INPUT_DIMENSIONS,
 )
 def test_sfpu_binop_scalar_int32_quasar(
-    format_variant, mathop, scalar, input_dimensions
+    formats, dest_acc, unpack_to_dest, mathop, scalar, input_dimensions
 ):
     """Int32 add/sub with a scalar, two's complement."""
+    format_variant = select_quasar_sfpu_variant(
+        _INT32_VARIANTS, formats, dest_acc, unpack_to_dest
+    )
     _run_sfpu_binop_scalar_quasar(
         format_variant, mathop, scalar, input_dimensions=input_dimensions
     )

@@ -19,10 +19,11 @@ from helpers.llk_params import (
     format_dict,
 )
 from helpers.param_config import (
-    QuasarSfpuVariant,
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
+    quasar_sfpu_variant_axes,
+    select_quasar_sfpu_variant,
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
@@ -204,11 +205,13 @@ def _mac_record_windows(math_elf) -> list:
 @pytest.mark.quasar
 @parametrize(
     mathop=SFPU_LERP_MAC_MATHOPS,
-    formats_dest_acc=get_valid_formats_dest_acc(),
+    **quasar_sfpu_variant_axes(get_valid_formats_dest_acc()),
 )
 def test_sfpu_lerp_mac_quasar(
     mathop,
-    formats_dest_acc,
+    formats,
+    dest_acc,
+    unpack_to_dest,
     *,
     run_types=(PerfRunType.L1_TO_L1,),
     loop_factor=1,
@@ -221,11 +224,9 @@ def test_sfpu_lerp_mac_quasar(
     constant."""
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
-    format_variant = formats_dest_acc
-    assert isinstance(format_variant, QuasarSfpuVariant)
-    formats = format_variant.formats
-    dest_acc = format_variant.dest_acc
-    unpack_to_dest = format_variant.unpack_to_dest
+    format_variant = select_quasar_sfpu_variant(
+        get_valid_formats_dest_acc(), formats, dest_acc, unpack_to_dest
+    )
 
     src_a, src_b, src_c = _operands(mathop, format_dict[formats.input_format])
     src_A = _section_interleaved(src_a, src_b, src_c)

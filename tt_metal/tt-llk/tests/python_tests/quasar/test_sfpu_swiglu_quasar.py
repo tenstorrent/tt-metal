@@ -37,11 +37,12 @@ from helpers.llk_params import (
     format_dict,
 )
 from helpers.param_config import (
-    QuasarSfpuVariant,
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
+    quasar_sfpu_variant_axes,
     runtime,
+    select_quasar_sfpu_variant,
 )
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
@@ -255,16 +256,17 @@ SFPU_SWIGLU_FORMATS = input_output_formats(
         DataFormat.Float32,
     ]
 )
+SFPU_SWIGLU_VARIANTS = generate_quasar_sfpu_format_variants(
+    MathOperation.SfpuSwiGLU, SFPU_SWIGLU_FORMATS
+)
 
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=generate_quasar_sfpu_format_variants(
-        MathOperation.SfpuSwiGLU, SFPU_SWIGLU_FORMATS
-    ),
+    **quasar_sfpu_variant_axes(SFPU_SWIGLU_VARIANTS),
     distribution=runtime(list(_StimulusDistribution)),
 )
-def test_sfpu_swiglu_quasar(format_variant, distribution):
+def test_sfpu_swiglu_quasar(formats, dest_acc, unpack_to_dest, distribution):
     """
     Swiglu SFPU kernel end-to-end test.
 
@@ -273,9 +275,9 @@ def test_sfpu_swiglu_quasar(format_variant, distribution):
     next 1024 → up. The first ``len(_SWIGLU_CORNER_CASES)`` lanes are
     deterministic boundary cases; the rest is sampled from ``distribution``.
     """
-    assert isinstance(format_variant, QuasarSfpuVariant)
-    formats = format_variant.formats
-    dest_acc = format_variant.dest_acc
+    format_variant = select_quasar_sfpu_variant(
+        SFPU_SWIGLU_VARIANTS, formats, dest_acc, unpack_to_dest
+    )
 
     torch.manual_seed(42)
 
@@ -300,8 +302,6 @@ def test_sfpu_swiglu_quasar(format_variant, distribution):
     golden_tile = _swiglu_golden(gate, up, formats.output_format)
     # Golden is a single tile's worth of elements.
     golden_tensor = golden_tile.flatten().to(format_dict[formats.output_format])
-
-    unpack_to_dest = format_variant.unpack_to_dest
 
     configuration = TestConfig(
         "sources/quasar/sfpu_swiglu_quasar_test.cpp",
