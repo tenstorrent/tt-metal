@@ -1,4 +1,4 @@
-Current item: monitor the retained Terminal subset and prepare SWE-100 auditing | started 2026-12-19 09:57:09 UTC | next: launch the long evaluation at 70c002d4a37 after board teardown | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: reconcile task-level scores with service counters and audit evidence | started 2026-12-19 09:57:44 UTC | next: launch SWE-100 when the Terminal subset closes | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2474,3 +2474,7 @@ Cache hits 7,459,584/7,579,589 (98.42%). 120,005 newly computed positions, 180 p
 ### SWE-100 timing decision
 
 Using actual pauses from all six short trajectories of these two tasks, full eligible-page reuse and 778fb43be3b timing with a 4% prompt and 2.5% decode allowance, plus 40 s setup and grading per task, projects 16.67 h at two workers (p90 1,756 s), 13.89 h at four (p90 3,106 s, 15% over the 3,000 s agent limit). The last two alone project 15.83 vs 13.23 h. The four most recent project 17.70 vs 14.78 h. All are estimates from repeated trajectories, not a claim about the other 98 tasks. Preserve the fixed 6,600 s criterion on the first ten at two workers. 619 GiB free disk and 128 GiB available memory before the long job. Projection update .007 h. No change to the model, harness or trial limits.
+
+### Trial-level accounting
+
+Both retained SWE answers used external fixes, and Terminal timeouts can leave incomplete usage. Make the longer evaluation auditable per task, joining Harbor's completed session to its requests, counts, flags, independent verifier outcome and reviewed evidence. Keep missing and unscored trials in the denominator. Require every raw SWE solve to carry a verdict. Publish no model reply or raw trajectory text. Estimate .06 h to implement and test the offline table.

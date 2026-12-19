@@ -60,3 +60,11 @@ The mock OpenAI endpoint checks concurrent GPQA requests, first-token timing, re
 | --- | --- | --- | --- |
 | Source review, implementation and offline checks | 1.00 | 0.17 | Three offline checks passed after correcting the mock GPQA reply. |
 | Anonymous GPQA dataset availability check | <0.01 | <0.01 | HTTP 401. An authorized local CSV is required. |
+
+After all raw SWE solves have audit decisions, or once a Terminal run finishes, generate a per-task summary from the same attempt.
+
+```bash
+python3.12 trial_table.py /path/to/attempt > /path/to/trials.md
+```
+
+The table joins the Harbor trial ID to each proxy session, checks both score denominators and the five service counters, and lists reviewed evidence for every SWE solve. Missing usage remains visible on interrupted requests. The table excludes reply text.
