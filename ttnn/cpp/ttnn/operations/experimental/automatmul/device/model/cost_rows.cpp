@@ -303,6 +303,9 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
         double busy = 0.0;
         std::vector<std::pair<Core, double>> ends;
         double tot_out = 0;
+        // NAT20 (DESIGN.md 2.82 "Price"): a row-major output: each core's row writer end and the row writes' door time
+        std::map<Core, double> rm_wend;
+        double rm_door = 0.0;
         for (const auto& cc : cores) {
             const int64_t n = rows[cc];
             if (!n) {
@@ -356,8 +359,20 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
                 busy += bc;
                 t = std::max(t, t_wb) + us(bc);
             }
-            if (epi.rm) {  // NAT17 (NAT13-2): the untilize pass and the row writes (their issues: rm_tail_cycles)
-                t += us(cost2d::rm_tail_cycles(uint32_t(n), uint32_t(Nt), epi.odt == Dt::FP32));
+            if (epi.rm) {
+                // NAT20 (DESIGN.md 2.82 "Price"): compute.cpp untilizes the core's n tile rows (whole rows, Nt tiles) one
+                // call each (U) into the two-row ring; astream_out writes each datum row as one request (Rw per tile
+                // row: its issue); the writer ends n Rw after the first row or one Rw after the last. The doors: n x 32
+                // whole rows over the eight banks, every core its own rows (one DRAM-row region per core)
+                const double U = cost2d::rm_untilize_cycles(int64_t(Nt), 1, epi.odt == Dt::BF16 && Nt >= 2, false);
+                const double Rw = cost2d::rm_row_issue_cycles(1);
+                const double tc = std::max(t, us(cyc));
+                busy += double(n) * U;
+                rm_wend[cc] = tc + us(std::max(double(n) * Rw + U, double(n) * U + Rw));
+                rm_door += us(double(n) * 32.0 / 8.0 *
+                              cost2d::rm_door_seg_cycles(double(Nt * 32) * 2.0 * hw::out_scale(epi.act, epi.odt),
+                                                         int64_t(cores.size()), f));
+                t = tc + us(U);  // (its first row)
             }
             ends.emplace_back(cc, std::max(t, us(cyc)));
             tot_out += double(n * Nt * 2048) * hw::out_scale(epi.act, epi.odt);
@@ -372,8 +387,9 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
         double end = 0;
         bool first = true;
         for (const auto& [cc, t] : ends) {
-            // (NAT17: a row-major output's row issues are in rm_tail_cycles, not per tile page)
-            const double v = std::max(t + (epi.rm ? 0.0 : us(double(rows[cc] * Nt) * C::C_WPAGE)), t_first + t_out);
+            // (NAT20: a row-major output's own row writer chain, and its row segments through the doors)
+            const double v = epi.rm ? std::max(rm_wend.at(cc), t_first + std::max(t_out, out_l1 ? 0.0 : rm_door))
+                                    : std::max(t + us(double(rows[cc] * Nt) * C::C_WPAGE), t_first + t_out);
             end = first ? v : std::max(end, v);
             first = false;
         }

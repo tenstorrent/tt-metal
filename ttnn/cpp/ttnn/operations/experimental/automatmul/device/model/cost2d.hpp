@@ -194,11 +194,32 @@ double out_write_cycles(
     const std::vector<int>& phys_x, double page_bytes);  // PWR: pages of page_bytes (noc::wr_door_cyc / wr_flits)
 // NAT-4: transpose_a's in0 transpose pass in mm2d_compute (tt-metal's transpose_tile_block): cycles for n in0 tiles
 double tra_pass_cycles(double n);
-// NAT12b: a row-major output's extra tail, AICLK cycles of one core's pcm x pcn block (mm2d_compute's untilize pass:
-// each tile copied back into Dst and packed untilized, the unpack / math side as the last K block's reload of the same
-// tiles, internal::reload_cycles, with bf16 tiles as the bf16 partials' reload; plus the writer's one request per row
-// segment, pcm 32 rows, C_ISS1_REQ each, on top of the tile writes the span already holds)
-double rm_tail_cycles(uint32_t pcm, uint32_t pcn, bool out_fp32);
+// NAT20 (DESIGN.md 2.82 "Price"): a row-major output's mechanisms, AICLK cycles, one set for every family (1D / 2D
+// mm2d_compute + amm_rm::block, BANDS / ROWS compute.cpp + astream_out) and for ttnn's to_layout on the tiled route.
+// The untilize (amm_rm::untilize_rows) runs on the compute pipeline: per call (reconfig, init, uninit) RM_U_CALL, per
+// tile RM_U_TILE (fast untilize, bf16, W >= 2, contiguous tile rows) or RM_U_TILE_COPY (copy_tile + pack_untilize_dest);
+// in mm2d_compute the matmul's configuration back after it, RM_U_REINIT [M: Galaxy 296146 zones C_RMR (T1): BANDS W 4 /
+// 12 / 30 one tile row per call 1622 / 2845 / 5544 (slope 152 / tile, intercept 1014); 1D W 2 per subblock row 1366 (=
+// 1014 + 48 + 2 x 152); copy path 174 / tile (NAT19)].
+inline constexpr double RM_U_CALL = 1014.0, RM_U_REINIT = 48.0, RM_U_TILE = 152.0, RM_U_TILE_COPY = 174.0;
+// one untilize_rows call over rows tile rows of W tiles (fast: the fast untilize applies; mm: inside mm2d_compute)
+double rm_untilize_cycles(int64_t W, int64_t rows, bool fast, bool mm);
+// the writer's issue for one tile row (amm_rm::block): per bank its door state (noc_async_write_set_state: address and
+// VC, a page write's issue C_WPG) and per datum row and column run one stateful request (C_ISS1_REQ, the strip reader's
+// stateful per-request issue) [K: DM s10B zones]
+double rm_row_issue_cycles(int64_t runs);
+// One DRAM door's time per row-segment write of seg_bytes (posted, one packet): the door's per-packet ingest
+// (noc::WR_DOOR_PKT + WR_DOOR_FLIT x flits, the WRDOOR probe, PWR) or the GDDR row-locality term, whichever binds.
+// regions: the distinct DRAM-row regions the concurrent writers' in-flight segments span in one bank (2D: one per
+// block row; BANDS: 1, every output core writes the same rows). The locality term is GDDR1's (DESIGN 2.82: a door's
+// rate by the DRAM rows its in-flight requests span, one term for reads and writes); until it lands door_loc_cyc
+// returns 0 (debug hook RM_DOORLOC=0 forces that).
+double rm_door_seg_cycles(double seg_bytes, int64_t regions, double f);
+double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f);
+// The busiest door's time for rows datum rows of an output Nt tiles wide written as row segments by column blocks of
+// pcn tiles (nbx = ceil(Nt / pcn) segments per row, the last one narrower), ob bytes per datum, the rows over the eight
+// banks round robin (row d in bank d % 8): ceil(rows / 8) rows' segments
+double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f);
 // NAT19 (DESIGN.md 2.82): the 2D row assembly runs where the block row has more than one core and its CB (two slots of
 // ceil(32 / nbx) rows of the output's row bytes, Nt x 32 datums of ocb / 1024 bytes, 64 B-aligned) fits RMG_MAX_L1
 inline constexpr double RMG_MAX_L1 = 64.0 * 1024.0;
