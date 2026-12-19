@@ -45,9 +45,104 @@ from ...utils.tensor import bf16_tensor
 from ...utils.torch_threads import cap_torch_threads_to_half_the_cpus
 from ...utils.tracing import StateTensor
 from ...utils.video import Audio
-from ..pipeline_api import PipelineAPIMixin
+from ..pipeline_api import (
+    PipelineAPIMixin,
+    base_device_params,
+    build_pipeline_config,
+    fabric_config_for,
+    finish_device_params,
+)
 
 LTX_UPSAMPLER_HF_REF = "Lightricks/LTX-2.3:ltx-2.3-spatial-upscaler-x2-1.1.safetensors"
+
+# Differences from BASE_PIPELINE_CONFIG_BH / _WH.
+_PRESETS_BH: dict[tuple[int, int], dict] = {
+    # The layout main's create_pipeline fell back to; used by the Gemma encoder test, no full-pipeline run here.
+    (1, 1): {
+        "sp": (1, 1),
+        "tp": (1, 0),
+        "num_links": 2,
+        "topology": ttnn.Topology.Linear,
+        "dynamic_load": True,
+        "is_fsdp": False,
+    },
+    # The layout main's create_pipeline fell back to; used by the Gemma encoder test, no full-pipeline run here.
+    (1, 8): {
+        "sp": (8, 1),
+        "tp": (1, 0),
+        "num_links": 2,
+        "topology": ttnn.Topology.Linear,
+        "dynamic_load": True,
+        "is_fsdp": False,
+    },
+    (2, 2): {"dynamic_load": False, "is_fsdp": True},
+    (2, 4): {"sp": (4, 1), "tp": (2, 0), "dynamic_load": True, "is_fsdp": False},
+    (4, 8): {"topology": ttnn.Topology.Ring, "dynamic_load": False, "is_fsdp": False},
+    (4, 32): {"dynamic_load": False, "is_fsdp": False},
+}
+_PRESETS_WH: dict[tuple[int, int], dict] = {
+    # The layout main's create_pipeline fell back to; used by the Gemma encoder test, no full-pipeline run here.
+    (1, 1): {
+        "sp": (1, 0),
+        "tp": (1, 1),
+        "num_links": 2,
+        "topology": ttnn.Topology.Linear,
+        "dynamic_load": False,
+        "is_fsdp": False,
+    },
+    (1, 8): {"sp": (8, 1), "tp": (1, 0), "dynamic_load": False, "is_fsdp": False},
+    (2, 2): {
+        "sp": (2, 0),
+        "tp": (2, 1),
+        "num_links": 2,
+        "topology": ttnn.Topology.Linear,
+        "dynamic_load": False,
+        "is_fsdp": True,
+    },
+    (2, 4): {"num_links": 2, "dynamic_load": False, "is_fsdp": False},
+    (4, 8): {"topology": ttnn.Topology.Ring, "dynamic_load": False, "is_fsdp": False},
+    (4, 32): {
+        "sp": (32, 1),
+        "tp": (4, 0),
+        "num_links": 2,
+        "topology": ttnn.Topology.Ring,
+        "dynamic_load": False,
+        "is_fsdp": False,
+    },
+}
+# L1_SMALL for the audio vocoder's conv taps (UntilizeWithHalo), which OOM at 0 B.
+_L1_SMALL_SIZE = 32768
+# Wormhole's RingAttention hits a kernel code-size error with the default worker L1.
+_WH_RING_WORKER_L1_SIZE = 1344544
+
+
+def _pipeline_layout(
+    mesh_device: ttnn.MeshDevice,
+    /,
+    *,
+    sp: tuple[int, int],
+    tp: tuple[int, int],
+    num_links: int,
+    topology: ttnn.Topology,
+    is_fsdp: bool,
+    dynamic_load: bool,
+) -> dict:
+    """`LTXPipeline.__init__`'s layout arguments from a pipeline config. The VAE splits H on the TP axis, W on SP."""
+    return dict(
+        parallel_config=DiTParallelConfig(
+            cfg_parallel=ParallelFactor(factor=1, mesh_axis=0),
+            sequence_parallel=ParallelFactor(factor=sp[0], mesh_axis=sp[1]),
+            tensor_parallel=ParallelFactor(factor=tp[0], mesh_axis=tp[1]),
+        ),
+        vae_parallel_config=VaeHWParallelConfig(
+            height_parallel=ParallelFactor(factor=tp[0], mesh_axis=tp[1]),
+            width_parallel=ParallelFactor(factor=sp[0], mesh_axis=sp[1]),
+        ),
+        ccl_manager=CCLManager(mesh_device, num_links=num_links, topology=topology),
+        is_fsdp=is_fsdp,
+        dynamic_load=dynamic_load,
+    )
+
 
 # Default DiT-linear quant preset. Empty selects the bf16 baseline (the default); set
 # LTX_QUANT=all_bf8_lofi to opt into the shipped bf8 1080p tier (its perf/VBench floors are calibrated
@@ -195,7 +290,7 @@ class LTXPipeline(PipelineAPIMixin):
 
     Usage:
         pipeline = LTXOneStagePipeline.create_pipeline(
-            mesh_device,
+            mesh_device=mesh_device,
             checkpoint_name="Lightricks/LTX-2.3:ltx-2.3-22b-dev.safetensors",
             gemma_path="google/gemma-3-12b-it-qat-q4_0-unquantized",
             num_frames=33,
@@ -210,6 +305,22 @@ class LTXPipeline(PipelineAPIMixin):
     # be the last one taken, or a later capture reclaims its activation region. See
     # ``GemmaTokenizerEncoderPair.defer_trace_capture``.
     DEFERS_ENCODE_TRACE: bool = False
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None, **overrides) -> dict:
+        config = pipeline_config if pipeline_config is not None else cls.get_pipeline_config(mesh_shape)
+        params = base_device_params()
+        params.update(fabric_config=fabric_config_for(config["topology"], mesh_shape), l1_small_size=_L1_SMALL_SIZE)
+        if config["topology"] == ttnn.Topology.Ring and not ttnn.device.is_blackhole():
+            params["worker_l1_size"] = _WH_RING_WORKER_L1_SIZE
+        return finish_device_params(params, overrides)
+
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The shape's settings for `create_pipeline`, with `overrides` on top."""
+        return build_pipeline_config(
+            mesh_shape, overrides, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="LTX", consumer=_pipeline_layout
+        )
 
     def __init__(
         self,
@@ -393,16 +504,11 @@ class LTXPipeline(PipelineAPIMixin):
     @classmethod
     def create_pipeline(
         cls,
-        mesh_device: ttnn.MeshDevice,
         *,
+        mesh_device: ttnn.MeshDevice,
         checkpoint_name: str | None = None,
         gemma_path: str | None = None,
-        sp_axis: int | None = None,
-        tp_axis: int | None = None,
-        num_links: int | None = None,
-        dynamic_load: bool | None = None,
-        topology: ttnn.Topology | None = None,
-        is_fsdp: bool | None = None,
+        pipeline_config: dict | None = None,
         mode: str = "av",
         pipeline_class: type["LTXPipeline"] | None = None,
         run_warmup: bool = False,
@@ -417,87 +523,21 @@ class LTXPipeline(PipelineAPIMixin):
 
         ``checkpoint_name`` / ``gemma_path`` accept local paths or HuggingFace
         repo strings (auto-downloaded on first use). Subclass-specific kwargs
-        (e.g. ``distilled_lora_path``) flow through ``extra_pipeline_kwargs``.
+        (e.g. ``distilled_lora_path``) flow through ``extra_pipeline_kwargs``. ``pipeline_config`` is
+        ``get_pipeline_config(mesh_shape)`` unless given.
         """
-        mesh_shape = tuple(mesh_device.shape)
-        device_configs: dict[tuple[int, int], dict] = {}
-        if ttnn.device.is_blackhole():
-            device_configs[(2, 4)] = {
-                "sp_axis": 1,
-                "tp_axis": 0,
-                "num_links": 2,
-                "dynamic_load": True,
-                "topology": ttnn.Topology.Linear,
-                "is_fsdp": False,
-            }
-            device_configs[(4, 8)] = {
-                "sp_axis": 1,
-                "tp_axis": 0,
-                "num_links": 2,
-                "dynamic_load": False,
-                "topology": ttnn.Topology.Ring,
-                "is_fsdp": False,
-            }
-            defaults = device_configs.get(mesh_shape, device_configs[(2, 4)])
-        else:
-            device_configs[(1, 8)] = {
-                "sp_axis": 1,
-                "tp_axis": 0,
-                "num_links": 1,
-                "dynamic_load": False,
-                "topology": ttnn.Topology.Linear,
-                "is_fsdp": False,
-            }
-            device_configs[(2, 4)] = {
-                "sp_axis": 0,
-                "tp_axis": 1,
-                "num_links": 2,
-                "dynamic_load": False,
-                "topology": ttnn.Topology.Linear,
-                "is_fsdp": False,
-            }
-            device_configs[(4, 8)] = {
-                "sp_axis": 1,
-                "tp_axis": 0,
-                "num_links": 4,
-                "dynamic_load": False,
-                "topology": ttnn.Topology.Ring,
-                "is_fsdp": False,
-            }
-            defaults = device_configs.get(mesh_shape, device_configs[(2, 4)])
-        sp_axis = sp_axis if sp_axis is not None else defaults["sp_axis"]
-        tp_axis = tp_axis if tp_axis is not None else defaults["tp_axis"]
-        num_links = num_links if num_links is not None else defaults["num_links"]
-        dynamic_load = dynamic_load if dynamic_load is not None else defaults["dynamic_load"]
-        topology = topology if topology is not None else defaults["topology"]
-        is_fsdp = is_fsdp if is_fsdp is not None else defaults["is_fsdp"]
-
-        parallel_config = DiTParallelConfig(
-            cfg_parallel=ParallelFactor(factor=1, mesh_axis=0),
-            sequence_parallel=ParallelFactor(factor=mesh_shape[sp_axis], mesh_axis=sp_axis),
-            tensor_parallel=ParallelFactor(factor=mesh_shape[tp_axis], mesh_axis=tp_axis),
-        )
-        # VAE shards H on tp axis, W on sp axis (mirrors Wan role assignment).
-        vae_parallel_config = VaeHWParallelConfig(
-            height_parallel=ParallelFactor(factor=mesh_shape[tp_axis], mesh_axis=tp_axis),
-            width_parallel=ParallelFactor(factor=mesh_shape[sp_axis], mesh_axis=sp_axis),
-        )
-        ccl_manager = CCLManager(mesh_device, num_links=num_links, topology=topology)
-
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_device.shape)
         pipeline_cls = pipeline_class or cls
         if run_warmup and not (num_frames > 0 and height > 0 and width > 0):
             logger.warning(f"run_warmup=True but invalid shape ({num_frames=}, {height=}, {width=}); skipping warmup")
 
         return pipeline_cls(
             mesh_device=mesh_device,
-            parallel_config=parallel_config,
-            ccl_manager=ccl_manager,
-            vae_parallel_config=vae_parallel_config,
+            **_pipeline_layout(mesh_device, **pipeline_config),
             mode=mode,
             checkpoint_name=checkpoint_name,
             gemma_path=gemma_path,
-            is_fsdp=is_fsdp,
-            dynamic_load=dynamic_load,
             num_frames=num_frames,
             height=height,
             width=width,

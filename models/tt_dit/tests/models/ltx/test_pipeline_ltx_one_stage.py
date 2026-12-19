@@ -59,7 +59,7 @@ def test_euler_step():
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), True)],
 )
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, num_links, device_params, topology, is_fsdp, dynamic_load",
+    "mesh_device, device_params, pipeline_config",
     LTX_ONE_STAGE_MESH_PARAMS_DL,
     indirect=["mesh_device", "device_params"],
 )
@@ -74,17 +74,12 @@ def test_euler_step():
 )
 def test_pipeline_one_stage(
     mesh_device,
-    sp_axis,
-    tp_axis,
-    num_links,
-    dynamic_load,
-    topology,
+    pipeline_config,
     width,
     height,
-    is_fsdp,
     no_prompt,
 ):
-    skip_if_unsupported_num_links(mesh_device, num_links)
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
     ckpt = default_ltx_checkpoint("ltx-2.3-22b-dev.safetensors")
     gemma = default_ltx_gemma()
     # ckpt / gemma always resolve (env var → local → HF repo string fallback). The pipeline's
@@ -105,12 +100,7 @@ def test_pipeline_one_stage(
         mesh_device=mesh_device,
         checkpoint_name=ckpt,
         gemma_path=gemma,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        num_links=num_links,
-        dynamic_load=dynamic_load,
-        topology=topology,
-        is_fsdp=is_fsdp,
+        pipeline_config=pipeline_config,
         run_warmup=run_warmup,
         num_frames=num_frames,
         height=height,
@@ -148,9 +138,9 @@ def test_pipeline_one_stage(
                 height=height,
                 width=width,
                 mesh_shape=mesh_shape,
-                sp_axis=sp_axis,
-                tp_axis=tp_axis,
-                topology=topology,
+                sp_axis=pipeline_config["sp"][1],
+                tp_axis=pipeline_config["tp"][1],
+                topology=pipeline_config["topology"],
                 output_path=output_filename,
                 prompt=prompt,
                 report_model="ltx-2.3-pro-t2v",

@@ -84,10 +84,10 @@ Trace gates (all accept `1`/`0`/`true`/`false`; require `LTX_TRACED`): `LTX_VOC_
 ## Scalability
 
 **Blackhole:**
-- 8-chip Loud Box (`2×4` mesh, `sp_axis=1`, `tp_axis=0`)
+- 8-chip Loud Box (`2×4` mesh, `sp=(4, 1)`, `tp=(2, 0)`)
 - 32-chip Galaxy (`4×8` mesh, Ring topology, `FABRIC_1D_RING`)
 
-The DiT uses sequence parallel (ring attention) and tensor parallel sharding. Text encoding runs fully on-device — Gemma-3-12B tensor-parallel across the mesh's wide axis (TP=4 on 2×4, TP=8 on 4×8), with embeddings disk-cached so repeated prompts skip the encoder. The video VAE decoder is spatially mesh-sharded (height across `tp_axis`, width across `sp_axis`, with halo exchange on the sharded conv boundaries — see `vae_ltx.py`), and the audio VAE + vocoder also run on device with weights loaded straight from the checkpoint safetensors.
+The DiT uses sequence parallel (ring attention) and tensor parallel sharding. Text encoding runs fully on-device — Gemma-3-12B tensor-parallel across the mesh's wide axis (TP=4 on 2×4, TP=8 on 4×8), with embeddings disk-cached so repeated prompts skip the encoder. The video VAE decoder is spatially mesh-sharded (height across the TP axis, width across the SP axis, with halo exchange on the sharded conv boundaries — see `vae_ltx.py`), and the audio VAE + vocoder also run on device with weights loaded straight from the checkpoint safetensors.
 
 ## Model Variants
 

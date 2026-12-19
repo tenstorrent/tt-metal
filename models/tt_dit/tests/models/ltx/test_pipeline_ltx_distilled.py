@@ -90,23 +90,19 @@ FAST_T2V_TIMING_LIMITS = {
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), True)],
 )
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, num_links, device_params, topology, is_fsdp, dynamic_load",
+    "mesh_device, device_params, pipeline_config, traced_by_default",
     LTX_DISTILLED_MESH_PARAMS_DL,
     indirect=["mesh_device", "device_params"],
 )
 def test_pipeline_distilled(
     mesh_device,
     device_params,
-    sp_axis,
-    tp_axis,
-    num_links,
-    dynamic_load,
-    topology,
-    is_fsdp,
+    pipeline_config,
+    traced_by_default,
     no_prompt,
 ):
     """LTX-2.3 distilled 2-stage AV pipeline."""
-    skip_if_unsupported_num_links(mesh_device, num_links)
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
     ckpt = default_ltx_checkpoint("ltx-2.3-22b-distilled-1.1.safetensors")
     gemma = default_ltx_gemma()
 
@@ -131,9 +127,9 @@ def test_pipeline_distilled(
     fps = float(os.environ.get("FPS", "24"))
 
     run_warmup = os.environ.get("RUN_WARMUP", "0") in ("1", "true", "True")
-    # Traced by default wherever the mesh param reserves a trace region; LTX_TRACED=0/1 overrides
+    # Traced by default on the rows that say so; LTX_TRACED=0/1 overrides
     # (rule + rationale: utils.ltx.traced_default, unit-tested in tests/unit/test_ltx_traced_default.py).
-    traced = traced_default(device_params, os.environ.get("LTX_TRACED"))
+    traced = traced_default(traced_by_default, os.environ.get("LTX_TRACED"))
 
     # Conditioning image (I2V). Its mere presence drives image_conditioning: with a path the
     # transformer builds the per-token video-timestep (I2V) modulation; without one pure T2V keeps
@@ -150,12 +146,7 @@ def test_pipeline_distilled(
         mesh_device=mesh_device,
         checkpoint_name=ckpt,
         gemma_path=gemma,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        num_links=num_links,
-        dynamic_load=dynamic_load,
-        topology=topology,
-        is_fsdp=is_fsdp,
+        pipeline_config=pipeline_config,
         run_warmup=run_warmup,
         traced=traced,
         num_frames=num_frames,
@@ -170,8 +161,10 @@ def test_pipeline_distilled(
     # cache has never seen — so it gets its own prompt to keep the encoder in the measured path.
     # Under dynamic_load the encoder is coresident-excluded with the DiT: a second encode would
     # evict the DiT and clobber the captured traces, so that path reuses the cached embedding.
-    steady_state_prompt = prompt if dynamic_load else os.environ.get("PROMPT_STEADY_STATE", STEADY_STATE_LTX_PROMPT)
-    replay_prompt = prompt if dynamic_load else STEADY_STATE_REPLAY_LTX_PROMPT
+    steady_state_prompt = (
+        prompt if pipeline_config["dynamic_load"] else os.environ.get("PROMPT_STEADY_STATE", STEADY_STATE_LTX_PROMPT)
+    )
+    replay_prompt = prompt if pipeline_config["dynamic_load"] else STEADY_STATE_REPLAY_LTX_PROMPT
 
     def run(*, prompt, number, seed, output_path=None):
         output_filename = output_path or os.environ.get("OUTPUT_PATH", f"ltx_av_fast_{width}x{height}_{number}.mp4")
@@ -202,9 +195,9 @@ def test_pipeline_distilled(
             height=height,
             width=width,
             mesh_shape=mesh_shape,
-            sp_axis=sp_axis,
-            tp_axis=tp_axis,
-            topology=topology,
+            sp_axis=pipeline_config["sp"][1],
+            tp_axis=pipeline_config["tp"][1],
+            topology=pipeline_config["topology"],
             output_path=output_filename,
             prompt=prompt,
             report_model="ltx-2.3-fast-i2v" if image_path else "ltx-2.3-fast-t2v",
@@ -462,11 +455,11 @@ def _temporal_seam_score(path):
     reason="needs the LTX checkpoint (set LTX_CHECKPOINT to a local .safetensors)",
 )
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, num_links, device_params, topology, is_fsdp, dynamic_load",
+    "mesh_device, device_params, pipeline_config",
     LTX_DISTILLED_I2V_MESH_PARAMS_DL,
     indirect=["mesh_device", "device_params"],
 )
-def test_pipeline_distilled_i2v(mesh_device, sp_axis, tp_axis, num_links, dynamic_load, topology, is_fsdp, tmp_path):
+def test_pipeline_distilled_i2v(mesh_device, pipeline_config, tmp_path):
     """E2E chained t2v->i2v: generate a t2v clip, then i2v continuing from its LAST frame
     (same DEFAULT_LTX_PROMPT), and splice both into one continuous ~12s clip. Asserts the
     I2V output (a) reproduces the conditioning frame at frame-0 (conditioning works) and
@@ -478,7 +471,7 @@ def test_pipeline_distilled_i2v(mesh_device, sp_axis, tp_axis, num_links, dynami
 
     from PIL import Image
 
-    skip_if_unsupported_num_links(mesh_device, num_links)
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
 
     ckpt = default_ltx_checkpoint("ltx-2.3-22b-distilled-1.1.safetensors")
     parent_mesh = mesh_device
@@ -497,12 +490,7 @@ def test_pipeline_distilled_i2v(mesh_device, sp_axis, tp_axis, num_links, dynami
         mesh_device=mesh_device,
         checkpoint_name=ckpt,
         gemma_path=default_ltx_gemma(),
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        num_links=num_links,
-        dynamic_load=dynamic_load,
-        topology=topology,
-        is_fsdp=is_fsdp,
+        pipeline_config=pipeline_config,
         run_warmup=traced,  # trace capture needs warmup; eager doesn't
         traced=traced,
         num_frames=num_frames,
@@ -649,17 +637,17 @@ def test_pipeline_distilled_i2v(mesh_device, sp_axis, tp_axis, num_links, dynami
     reason="needs the LTX checkpoint (set LTX_CHECKPOINT to a local .safetensors)",
 )
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, num_links, device_params, topology, is_fsdp, dynamic_load",
+    "mesh_device, device_params, pipeline_config",
     LTX_DISTILLED_AUDIO_MESH_PARAMS_DL,
     indirect=["mesh_device", "device_params"],
 )
-def test_audio_decode_girl(mesh_device, sp_axis, tp_axis, num_links, dynamic_load, topology, is_fsdp):
+def test_audio_decode_girl(mesh_device, pipeline_config):
     """Just the audio section of the AV pipeline: real checkpoint weights, real girl-clip
     latent shape (num_frames -> als.frames), no transformer/gemma (decode_audio never
     encodes prompts). Profiles cold (weight load + compile) vs warm (steady-state per-gen)
     decode wall. LTX_TRACED=1 traces the main vocoder (cold/warm timing only — the eager
     torch-oracle quality block is skipped under trace; run LTX_TRACED=0 for the stats)."""
-    skip_if_unsupported_num_links(mesh_device, num_links)
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
 
     parent_mesh = mesh_device
     mesh_shape = tuple(parent_mesh.shape)
@@ -680,12 +668,7 @@ def test_audio_decode_girl(mesh_device, sp_axis, tp_axis, num_links, dynamic_loa
         mesh_device=mesh_device,
         checkpoint_name=None,
         gemma_path=default_ltx_gemma(),  # built as a lazy shell only; never loaded here
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        num_links=num_links,
-        dynamic_load=dynamic_load,
-        topology=topology,
-        is_fsdp=is_fsdp,
+        pipeline_config=pipeline_config,
         run_warmup=False,
         traced=traced,
         num_frames=num_frames,

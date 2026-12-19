@@ -27,7 +27,7 @@ from models.common.utility_functions import comp_pcc
 from models.tt_dit.experimental.lora.ltx_adapter_loader import iter_lora_modules
 from models.tt_dit.pipelines.ltx.pipeline_ltx import LTXPipeline
 from models.tt_dit.utils import tensor
-from models.tt_dit.utils.test import line_params
+from models.tt_dit.utils.test import preset_row
 
 
 def _default_checkpoint() -> str:
@@ -62,23 +62,17 @@ def _first_qkv_lora_module(transformer):
 
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize(
-    "mesh_device, mesh_shape, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp",
+    "mesh_device, device_params, pipeline_config",
     [
-        [(2, 2), (2, 2), 0, 1, 2, False, line_params, ttnn.Topology.Linear, True],
-        [(4, 8), (4, 8), 1, 0, 2, False, line_params, ttnn.Topology.Linear, False],
+        preset_row(LTXPipeline, (2, 2)),
+        preset_row(LTXPipeline, (4, 8), config={"num_links": 2, "topology": ttnn.Topology.Linear}),
     ],
     ids=["2x2sp0tp1", "bh_4x8sp1tp0"],
     indirect=["mesh_device", "device_params"],
 )
 def test_ondevice_lora_bind_matches_host_delta(
     mesh_device,
-    mesh_shape,
-    sp_axis,
-    tp_axis,
-    num_links,
-    dynamic_load,
-    topology,
-    is_fsdp,
+    pipeline_config,
 ):
     """bind_active changes the weight to match base + host(scale*A@B); unbind restores the base
     (within bf16 add/subtract drift); the transformer Module is reused throughout."""
@@ -87,18 +81,13 @@ def test_ondevice_lora_bind_matches_host_delta(
     strength = float(os.environ.get("LORA_STRENGTH", "1.0"))
 
     parent_mesh = mesh_device
-    mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
+    mesh_device = parent_mesh.create_submesh(parent_mesh.shape)
 
     pipeline = LTXPipeline.create_pipeline(
         mesh_device=mesh_device,
         checkpoint_name=ckpt,
         gemma_path=None,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        num_links=num_links,
-        dynamic_load=dynamic_load,
-        topology=topology,
-        is_fsdp=is_fsdp,
+        pipeline_config=pipeline_config,
         mode="av",
         num_frames=int(os.environ.get("NUM_FRAMES", "25")),
         height=int(os.environ.get("HEIGHT", "256")),
