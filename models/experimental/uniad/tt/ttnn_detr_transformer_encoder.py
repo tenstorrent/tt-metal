@@ -135,10 +135,9 @@ class TtMultiScaleDeformableAttention:
         elif reference_points.shape[-1] == 4:
             reference_points = ttnn.unsqueeze(reference_points, dim=2)
             reference_points = ttnn.unsqueeze(reference_points, dim=2)
-            reference_points_reshape = reference_points[:, :, :, :, :, :2]
-            sampling_locations = (
-                reference_points_reshape + ttnn.div(sampling_offsets, self.num_points) * reference_points_reshape * 0.5
-            )
+            reference_xy = reference_points[:, :, :, :, :, :2]
+            reference_wh = reference_points[:, :, :, :, :, 2:]
+            sampling_locations = reference_xy + ttnn.div(sampling_offsets, self.num_points) * reference_wh * 0.5
 
         else:
             raise ValueError(

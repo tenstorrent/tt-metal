@@ -1,0 +1,64 @@
+---
+# package_integration_test builds against the system protobuf to check it coexists with tt-metalium's own.
+jobs:
+  - id: ttnn-examples-n150-asan
+    name: TT-NN SDK examples n150 (ASan)
+    description: "Build and run the PR Gate tt-nn SDK examples on one n150, apt-installed on the basic-dev image"
+    timeout: 1h30m
+    compiler-cache: ccache
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: basic-dev-image
+          image: basic-dev
+        accelerator:
+          type: n150
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+    packages:
+      artifacts:
+        - from-job: asan-build
+          name: packages-ubuntu-24.04-amd64-ASan-x86_64-linux-clang-20-libstdcpp
+          install: [tt-metalium, tt-metalium-dev, tt-nn, tt-nn-dev, tt-nn-examples]
+      distro: [libprotobuf-dev]
+    env:
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      TT_METAL_CACHE: /tmp/tt-metal-cache
+      PRODUCT: tt-nn
+      ASAN_BUILD: 'true'
+      ASAN_OPTIONS: "detect_leaks=0:color=always"
+      LSAN_OPTIONS: "suppressions=/usr/share/tt-metalium/lsan.supp"
+      TT_METAL_HOME: /usr/libexec/tt-metalium
+      TT_METAL_WATCHER: '5'
+      TT_METAL_WATCHER_TEST_MODE: '1'
+      CC: clang-20
+      CXX: clang++-20
+      CMAKE_BUILD_PARALLEL_LEVEL: '8'
+    steps:
+      - id: examples
+        kind: shell
+        timeout: 15m
+        shell:
+          run:
+            - mkdir -p "$TT_METAL_CACHE"
+            # ASan runtime lives in the clang resource dir.
+            - >-
+              export LD_LIBRARY_PATH="$(clang-20 -print-resource-dir)/lib/linux${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}";
+              ./tests/scripts/run_sdk_examples.sh

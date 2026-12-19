@@ -26,20 +26,25 @@ def _tensor(address, shape):
     return SimpleNamespace(buffer_address=lambda: address, shape=shape)
 
 
-def _runtime(first, count, num_users=1, dflash=False, model="kimi_k3"):
+def _runtime(first, count, num_users=1, dflash=False, cache_num_users=None, model="kimi_k3"):
     runtime = TtKimiK3Runtime.__new__(TtKimiK3Runtime)
     runtime.config = SimpleNamespace(
-        first_layer_idx=first, num_layers=count, num_users=num_users, dflash_enabled=dflash
+        first_layer_idx=first,
+        num_layers=count,
+        num_users=num_users,
+        cache_num_users=cache_num_users or num_users,
+        dflash_enabled=dflash,
     )
     runtime.hf_config = get_adapter(model).load_hf_config()
     return runtime
 
 
-def _caches(first, count, num_users=1, *, kvpe=True, kda=True, index=False):
+def _caches(first, count, num_users=1, *, kvpe=True, kda=True, kvpe_slots=None, index=False):
     schedule = KimiK3LayerSchedule.build(KimiK3Config, first, count)
     kvpe_cache = None
     if kvpe and schedule.num_mla_layers:
-        kvpe_cache = SimpleNamespace(storage=_tensor(0x1000, (num_users * schedule.num_mla_layers, 1, 7040, 576)))
+        slots = kvpe_slots or num_users
+        kvpe_cache = SimpleNamespace(storage=_tensor(0x1000, (slots * schedule.num_mla_layers, 1, 7040, 576)))
     kda_states = None
     ids = schedule.rank_kda_layer_ids()
     if kda and ids:
@@ -51,7 +56,7 @@ def _caches(first, count, num_users=1, *, kvpe=True, kda=True, index=False):
         )
     index_cache = None
     if index and kvpe_cache is not None:
-        index_cache = _tensor(0x1800, (num_users * schedule.num_mla_layers, 1, 7040, 128))
+        index_cache = _tensor(0x1800, (slots * schedule.num_mla_layers, 1, 7040, 128))
     return SimpleNamespace(kvpe=kvpe_cache, index=index_cache, kda_states=kda_states)
 
 
@@ -76,6 +81,14 @@ def test_compacted_kda_slots_tile_the_model():
 
 def test_single_galaxy_24_layer_rank():
     stages = _runtime(0, 24).kv_migration_stages(_caches(0, 24))
+    assert [(s.first_layer, s.count) for s in stages] == [(0, 6), (0, 18), (0, 18)]
+
+
+@pytest.mark.parametrize("num_users", [1, 4])
+def test_traced_packed_scratch_slot_is_not_counted_as_layers(num_users):
+    """A traced packed forward allocates the KVPE cache with one extra (scratch) slot, but not the KDA slabs."""
+    runtime = _runtime(0, 24, num_users=num_users, cache_num_users=num_users + 1)
+    stages = runtime.kv_migration_stages(_caches(0, 24, num_users=num_users, kvpe_slots=num_users + 1))
     assert [(s.first_layer, s.count) for s in stages] == [(0, 6), (0, 18), (0, 18)]
 
 
@@ -107,7 +120,7 @@ def test_dspark_drafter_rows_match_its_layer_completions():
 
     tail = _runtime(72, 21, dflash=True)
     tail._dflash_k_cache, tail._dflash_v_cache = _tensor(0x4000, ()), _tensor(0x5000, ())
-    tail.drafter = SimpleNamespace(config=SimpleNamespace(num_hidden_layers=5))
+    tail.drafter = SimpleNamespace(config=SimpleNamespace(num_hidden_layers=5, is_mla=False))
     *_, k, v = tail.kv_migration_stages(_caches(72, 21))
     assert [(s.base_addr, s.first_layer, s.count) for s in (k, v)] == [(0x4000, 93, 5), (0x5000, 93, 5)]
     layout = layer_completion_layout(SPLITS, 3, extra_layers=5)
@@ -116,8 +129,26 @@ def test_dspark_drafter_rows_match_its_layer_completions():
 
     upstream = _runtime(0, 24, dflash=True)
     upstream._dflash_k_cache = None
+    upstream.drafter = SimpleNamespace(config=SimpleNamespace(num_hidden_layers=5, is_mla=False))
     stages = upstream.kv_migration_stages(_caches(0, 24))
     assert [(s.base_addr, s.count) for s in stages[3:]] == [(0, 0), (0, 0)]
+
+
+def test_dflash2_mla_drafter_is_one_latent_stage_on_the_layer_axis():
+    """An MLA drafter (K3 DFlash2) migrates ONE latent cache, on the same rows its 5 layer completions use."""
+    mla = SimpleNamespace(config=SimpleNamespace(num_hidden_layers=5, is_mla=True))
+    tail = _runtime(72, 21, dflash=True)
+    tail._dflash_latent_cache = _tensor(0x6000, ())
+    tail.drafter = mla
+    *verifier, latent = tail.kv_migration_stages(_caches(72, 21))
+    assert len(verifier) == 3
+    assert (latent.base_addr, latent.first_layer, latent.count) == (0x6000, 93, 5)
+
+    upstream = _runtime(0, 24, dflash=True)
+    upstream._dflash_latent_cache = None
+    upstream.drafter = mla
+    stages = upstream.kv_migration_stages(_caches(0, 24))
+    assert [(s.base_addr, s.count) for s in stages[3:]] == [(0, 0)]
 
 
 def test_table_layer_rows_follow_the_gathered_stages():
@@ -369,9 +400,10 @@ def test_producer_scores_the_k31_index_cache_against_the_trace(tmp_path, monkeyp
 
     def read_kv_slice(table, device_map, config_id, layer, slot_id, read_len, head_dim, decode, *, start=0):
         reads.append((config_id, layer))
-        return device[config_id, layer][start:read_len]
+        rows = device[config_id, layer][start:read_len]
+        return rows, torch.ones(rows.shape[0], dtype=torch.bool)
 
-    monkeypatch.setattr(prefill_producer, "_read_kv_slice", read_kv_slice)
+    monkeypatch.setattr(prefill_producer, "_read_kv_slice_masked", read_kv_slice)
     device_map = {(0, chip): chip for chip in range(_MESH[0] * _MESH[1])}
     mins = prefill_producer._read_slot_kv_and_check_pcc(table, device_map, 0, real_len, trace)
 

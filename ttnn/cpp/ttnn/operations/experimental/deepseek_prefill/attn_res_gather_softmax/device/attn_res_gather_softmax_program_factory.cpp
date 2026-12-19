@@ -11,14 +11,14 @@
 #include <unordered_set>
 #include <vector>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
@@ -344,10 +344,10 @@ AttnResGatherSoftmaxMeshWorkloadFactory::cached_program_t AttnResGatherSoftmaxMe
     // the same length either way and the kernel's compile-time offsets do not move. The
     // kernel never reads through it there.
     std::vector<uint32_t> reader_ct_args = {Wt, static_cast<uint32_t>(fuse_add)};
-    TensorAccessorArgs(*running_sum.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(*partial.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(*q.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(*pending.buffer()).append_to(reader_ct_args);
+    TensorAccessorArgs(running_sum.mesh_tensor()).append_to(reader_ct_args);
+    TensorAccessorArgs(partial.mesh_tensor()).append_to(reader_ct_args);
+    TensorAccessorArgs(q.mesh_tensor()).append_to(reader_ct_args);
+    TensorAccessorArgs(pending.mesh_tensor()).append_to(reader_ct_args);
     reader_ct_args.insert(reader_ct_args.end(), split_ct_args.begin(), split_ct_args.end());
 
     const auto reader_kernel_id = tt::tt_metal::CreateKernel(
@@ -358,11 +358,11 @@ AttnResGatherSoftmaxMeshWorkloadFactory::cached_program_t AttnResGatherSoftmaxMe
 
     std::vector<uint32_t> writer_ct_args = {
         Wt, ring_size, Ht, ready_sem_id, done_sem_id, static_cast<uint32_t>(fuse_add), chunk_sem_id};
-    TensorAccessorArgs(*stats.buffer()).append_to(writer_ct_args);
-    TensorAccessorArgs(*shift.buffer()).append_to(writer_ct_args);
-    TensorAccessorArgs(*mass.buffer()).append_to(writer_ct_args);
-    TensorAccessorArgs(*output.buffer()).append_to(writer_ct_args);
-    TensorAccessorArgs(*total.buffer()).append_to(writer_ct_args);
+    TensorAccessorArgs(stats.mesh_tensor()).append_to(writer_ct_args);
+    TensorAccessorArgs(shift.mesh_tensor()).append_to(writer_ct_args);
+    TensorAccessorArgs(mass.mesh_tensor()).append_to(writer_ct_args);
+    TensorAccessorArgs(output.mesh_tensor()).append_to(writer_ct_args);
+    TensorAccessorArgs(total.mesh_tensor()).append_to(writer_ct_args);
     writer_ct_args.insert(writer_ct_args.end(), split_ct_args.begin(), split_ct_args.end());
 
     const auto writer_kernel_id = tt::tt_metal::CreateKernel(
@@ -391,7 +391,7 @@ AttnResGatherSoftmaxMeshWorkloadFactory::cached_program_t AttnResGatherSoftmaxMe
             .compile_args = compute_ct_args});
 
     std::vector<uint32_t> gather_ct_args = {ring_size, Ht, num_parking_cores, ready_sem_id, done_sem_id, stage_tiles};
-    TensorAccessorArgs(*stats.buffer()).append_to(gather_ct_args);
+    TensorAccessorArgs(stats.mesh_tensor()).append_to(gather_ct_args);
 
     auto gather_kernel_id = tt::tt_metal::CreateKernel(
         program,
@@ -471,7 +471,7 @@ AttnResGatherSoftmaxMeshWorkloadFactory::cached_program_t AttnResGatherSoftmaxMe
     // also decides the packet header type the kernel reads these back with, so host and
     // device stay in step without a flag — and only a 2D config pairs with the header
     // this kernel is compiled against.
-    const auto fabric_config = tt::tt_fabric::GetFabricConfig();
+    const auto fabric_config = tt::tt_fabric::GetFabricConfig(*mesh_device);
     TT_FATAL(
         tt::tt_fabric::is_2d_fabric_config(fabric_config),
         "attn_res_gather_softmax needs a 2D fabric, got {}",

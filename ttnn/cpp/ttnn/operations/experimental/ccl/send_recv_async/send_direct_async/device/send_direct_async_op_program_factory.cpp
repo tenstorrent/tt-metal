@@ -11,10 +11,10 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <internal/mesh_device.hpp>
 #include "ttnn/operations/experimental/ccl/send_recv_async/send_recv_utils.hpp"
 
@@ -113,10 +113,12 @@ ProgramDescriptor SendDirectAsyncProgramFactory::create_descriptor(
 
     // Bank-contiguous packing: in an interleaved tensor, pages whose indices differ by num_banks sit
     // in the same bank at consecutive slots, so they are contiguous in memory and can be gathered by
-    // one read and forwarded in one fabric packet. Restricted to DRAM so the super-block CB stays
-    // small (~12 banks); L1-interleaved has one bank per core and would need an impractical CB.
+    // one read and forwarded in one fabric packet. With one page per packet nothing is gathered; the
+    // gain is one read barrier per num_banks pages instead of one per page. Restricted to DRAM so the
+    // super-block CB stays small (~12 banks); L1-interleaved has one bank per core and would need an
+    // impractical CB.
     const bool is_dram = input_buffer->buffer_type() == tt::tt_metal::BufferType::DRAM;
-    uint32_t enable_bank_packing = (is_interleaved && is_dram && num_pages_per_packet > 1 && num_banks > 1) ? 1u : 0u;
+    uint32_t enable_bank_packing = (is_interleaved && is_dram && num_pages_per_packet > 0 && num_banks > 1) ? 1u : 0u;
 
     // Small pages (num_pages_per_packet > 0): pack multiple whole pages into one fabric packet.
     // Large pages (num_pages_per_packet == 0): split a single page across multiple fabric packets.
@@ -183,7 +185,7 @@ ProgramDescriptor SendDirectAsyncProgramFactory::create_descriptor(
         }}},
     });
 
-    const auto input_accessor_args = tt::tt_metal::TensorAccessorArgs(*input_tensor.buffer());
+    const auto input_accessor_args = tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor());
     auto compile_time_args = input_accessor_args.get_compile_time_args();
 
     std::vector<uint32_t> reader_compile_args = {

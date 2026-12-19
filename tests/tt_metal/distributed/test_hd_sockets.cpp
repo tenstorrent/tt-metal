@@ -2,25 +2,26 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/sub_device.hpp>
-#include <tt-metalium/sub_device_types.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <internal/cluster_noc_helpers.hpp>
 #include "tests/tt_metal/tt_metal/common/host_transfer_stats_scope.hpp"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include "gmock/gmock.h"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/hw/inc/hostdev/socket.h"
@@ -31,11 +32,13 @@
 #include "tt_metal/impl/buffers/h2d_socket_internal.hpp"
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
+#include <tt-metalium/experimental/sockets/hd_socket_descriptor.hpp>
 #include <tt-metalium/experimental/operation_timeout.hpp>
-#include <tt-metalium/system_mesh.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 #include <cstring>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <internal/mesh_device.hpp>
+#include <internal/service/service_core_manager.hpp>
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include <tt-umd/io_window/io_window.hpp>
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
@@ -43,15 +46,14 @@
 
 namespace tt::tt_metal::distributed {
 
-void test_h2d_socket(
+// Drains the socket into L1 on its receiver core, recv_core, and checks each iteration's data there.
+void drive_h2d_socket(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
-    std::size_t socket_fifo_size,
+    H2DSocket& input_socket,
     std::size_t page_size,
     std::size_t data_size,
-    H2DMode h2d_mode,
-    uint32_t num_iterations = 10,
-    const MeshCoreCoord& recv_core = {MeshCoordinate(0, 0), CoreCoord(0, 0)}) {
-    auto input_socket = H2DSocket(mesh_device, recv_core, BufferType::L1, socket_fifo_size, h2d_mode);
+    uint32_t num_iterations,
+    const MeshCoreCoord& recv_core) {
     input_socket.set_page_size(page_size);
 
     TT_FATAL(data_size % page_size == 0, "Data size must be a multiple of page size");
@@ -72,8 +74,9 @@ void test_h2d_socket(
     auto recv_program = CreateProgram(*mesh_device);
     CreateKernel(
         recv_program,
-        h2d_mode == H2DMode::DEVICE_PULL ? "tests/tt_metal/tt_metal/test_kernels/misc/socket/pcie_socket_receiver.cpp"
-                                         : "tests/tt_metal/tt_metal/test_kernels/misc/socket/receiver_worker.cpp",
+        input_socket.get_h2d_mode() == H2DMode::DEVICE_PULL
+            ? "tests/tt_metal/tt_metal/test_kernels/misc/socket/pcie_socket_receiver.cpp"
+            : "tests/tt_metal/tt_metal/test_kernels/misc/socket/receiver_worker.cpp",
         recv_core.core_coord,
         DataMovementConfig{
             .processor = DataMovementProcessor::RISCV_0,
@@ -89,7 +92,7 @@ void test_h2d_socket(
     auto mesh_workload = MeshWorkload();
     MeshCoordinateRange devices = MeshCoordinateRange(recv_core.device_coord);
     mesh_workload.add_program(devices, std::move(recv_program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, false);
 
     uint32_t num_writes = data_size / page_size;
     std::vector<uint32_t> src_vec(data_size / sizeof(uint32_t));
@@ -113,6 +116,60 @@ void test_h2d_socket(
             recv_data_buffer->address());
         EXPECT_EQ(src_vec, recv_data_readback);
     }
+}
+
+void test_h2d_socket(
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
+    std::size_t socket_fifo_size,
+    std::size_t page_size,
+    std::size_t data_size,
+    H2DMode h2d_mode,
+    uint32_t num_iterations = 10,
+    const MeshCoreCoord& recv_core = {MeshCoordinate(0, 0), CoreCoord(0, 0)}) {
+    auto input_socket = H2DSocket(mesh_device, recv_core, BufferType::L1, socket_fifo_size, h2d_mode);
+    drive_h2d_socket(mesh_device, input_socket, page_size, data_size, num_iterations, recv_core);
+}
+
+// A one-core L1 buffer of size bytes on core of every device, allocated but never written, for sockets to live in.
+std::shared_ptr<MeshBuffer> reserve_l1(
+    const std::shared_ptr<MeshDevice>& mesh_device, const CoreCoord& core, uint32_t size) {
+    const DeviceLocalBufferConfig local_config{
+        .page_size = size,
+        .buffer_type = BufferType::L1,
+        .sharding_args = BufferShardingArgs(
+            ShardSpecBuffer(CoreRangeSet(core), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1}),
+            TensorMemoryLayout::HEIGHT_SHARDED),
+        .bottom_up = false,
+    };
+    return MeshBuffer::create(ReplicatedBufferConfig{.size = size}, local_config, mesh_device.get());
+}
+
+// An H2D socket at l1_offset of an L1 buffer the test allocated: it must sit there, export it, and carry the data.
+void test_h2d_socket_external_l1(
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
+    uint32_t socket_fifo_size,
+    std::size_t page_size,
+    std::size_t data_size,
+    H2DMode h2d_mode,
+    uint32_t num_iterations,
+    const MeshCoreCoord& recv_core,
+    uint32_t l1_offset = 0) {
+    const uint32_t size = H2DSocket::required_l1_size(*mesh_device, socket_fifo_size, h2d_mode);
+    const auto buffer = reserve_l1(mesh_device, recv_core.core_coord, l1_offset + size);
+    auto input_socket = H2DSocket(*mesh_device, recv_core, socket_fifo_size, *buffer, l1_offset, h2d_mode);
+    const uint32_t region = static_cast<uint32_t>(buffer->address()) + l1_offset;
+    EXPECT_EQ(input_socket.get_config_buffer_address(), region);
+    const HDSocketDescriptor desc = input_socket.populate_descriptor();
+    EXPECT_EQ(desc.config_buffer_address, region);
+    if (h2d_mode == H2DMode::HOST_PUSH) {
+        // The FIFO follows the config buffer, PCIe-aligned, inside the region.
+        EXPECT_EQ(desc.aligned_data_buf_start % MetalContext::instance().hal().get_alignment(HalMemType::HOST), 0u);
+        EXPECT_GT(desc.aligned_data_buf_start, region);
+        EXPECT_LE(desc.aligned_data_buf_start + socket_fifo_size, region + size);
+    } else {
+        EXPECT_EQ(desc.aligned_data_buf_start, 0u);
+    }
+    drive_h2d_socket(mesh_device, input_socket, page_size, data_size, num_iterations, recv_core);
 }
 
 // Read: consume the stream with read() and verify the data. Discard: drop pages with
@@ -163,13 +220,13 @@ void test_d2h_socket(
     std::vector<uint32_t> src_vec(data_size / sizeof(uint32_t));
     std::vector<uint32_t> dst_vec(data_size / sizeof(uint32_t));
     std::iota(src_vec.begin(), src_vec.end(), 0);
-    WriteShard(mesh_device->mesh_command_queue(), sender_data_buffer, src_vec, sender_core.device_coord);
+    WriteShard(mesh_device->mesh_command_queue(0), sender_data_buffer, src_vec, sender_core.device_coord);
 
     auto mesh_workload = MeshWorkload();
     MeshCoordinateRange devices = MeshCoordinateRange(sender_core.device_coord);
     mesh_workload.add_program(devices, std::move(send_program));
 
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, false);
 
     if (consume_mode == D2HConsumeMode::Discard) {
         // Drop every page without reading the data region. discard_pending_pages() must
@@ -237,17 +294,16 @@ std::shared_ptr<MeshBuffer> add_loopback_kernel(
     return scratch_buffer;
 }
 
-void test_hd_socket_loopback(
+// Loops data from input_socket back to output_socket through a kernel on socket_core, their shared core, and checks it.
+void drive_hd_socket_loopback(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
-    std::size_t socket_fifo_size,
+    H2DSocket& input_socket,
+    D2HSocket& output_socket,
     std::size_t page_size,
     std::size_t data_size,
-    H2DMode h2d_mode,
-    uint32_t num_iterations = 10,
-    const MeshCoreCoord& socket_core = {MeshCoordinate(0, 0), CoreCoord(0, 0)}) {
-    auto input_socket = H2DSocket(mesh_device, socket_core, BufferType::L1, socket_fifo_size, h2d_mode);
-    auto output_socket = D2HSocket(mesh_device, socket_core, socket_fifo_size);
-
+    uint32_t num_iterations,
+    const MeshCoreCoord& socket_core) {
+    const H2DMode h2d_mode = input_socket.get_h2d_mode();
     input_socket.set_page_size(page_size);
     output_socket.set_page_size(page_size);
 
@@ -273,7 +329,7 @@ void test_hd_socket_loopback(
     MeshCoordinateRange devices = MeshCoordinateRange(socket_core.device_coord);
     mesh_workload.add_program(devices, std::move(send_program));
 
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, false);
 
     uint32_t page_size_words = page_size / sizeof(uint32_t);
     for (uint32_t i = 0; i < num_iterations; i++) {
@@ -286,6 +342,20 @@ void test_hd_socket_loopback(
     input_socket.barrier();
     output_socket.barrier();
     EXPECT_EQ(src_vec, dst_vec);
+}
+
+void test_hd_socket_loopback(
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
+    std::size_t socket_fifo_size,
+    std::size_t page_size,
+    std::size_t data_size,
+    H2DMode h2d_mode,
+    uint32_t num_iterations = 10,
+    const MeshCoreCoord& socket_core = {MeshCoordinate(0, 0), CoreCoord(0, 0)}) {
+    auto input_socket = H2DSocket(mesh_device, socket_core, BufferType::L1, socket_fifo_size, h2d_mode);
+    auto output_socket = D2HSocket(mesh_device, socket_core, socket_fifo_size);
+    drive_hd_socket_loopback(
+        mesh_device, input_socket, output_socket, page_size, data_size, num_iterations, socket_core);
 }
 
 // HOST_PUSH loopback of num_pages pages, each checked as it comes back. Page p carries pattern p % kNumPatterns,
@@ -326,7 +396,7 @@ void test_h2d_host_push_ordering_stress(
         H2DMode::HOST_PUSH);
     auto mesh_workload = MeshWorkload();
     mesh_workload.add_program(MeshCoordinateRange(socket_core.device_coord), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, false);
 
     const uint32_t page_size_words = page_size / sizeof(uint32_t);
     std::vector<uint32_t> patterns(kNumPatterns * page_size_words);
@@ -450,7 +520,7 @@ void test_hd_socket_multithreaded_loopback(
     mesh_workload.add_program(devices, std::move(send_program));
 
     // Launch Loopback Kernel on device (copies data from H2D to D2H socket).
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, false);
 
     // Set Required Page Size for Socket.
     input_socket.set_page_size(page_size);
@@ -598,7 +668,7 @@ void test_hd_socket_staged_loopback(
     }
     auto mesh_workload = MeshWorkload();
     mesh_workload.add_program(MeshCoordinateRange(device_coord), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, false);
 
     // The receiver would copy a page back as soon as it saw it counted; a staged page it can read is one that went
     // out unpublished.
@@ -678,6 +748,170 @@ TEST_F(HDSocketFixture, H2DSocket) {
                 mesh_device_, 16512, 1088, 156672, h2d_mode, 50, MeshCoreCoord(recv_coord, CoreCoord(0, 1)));
         }
     }
+}
+
+TEST_F(HDSocketFixture, H2DSocketExternalL1) {
+    if (!experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {
+        GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
+    }
+
+    for (auto h2d_mode : {H2DMode::HOST_PUSH, H2DMode::DEVICE_PULL}) {
+        for (const auto& recv_coord : MeshCoordinateRange(mesh_device_->shape())) {
+            if (!is_device_coord_mmio_mapped(mesh_device_, recv_coord)) {
+                continue;
+            }
+            test_h2d_socket_external_l1(
+                mesh_device_, 1024, 64, 1024, h2d_mode, 50, MeshCoreCoord(recv_coord, CoreCoord(0, 0)));
+            test_h2d_socket_external_l1(
+                mesh_device_, 1024, 64, 32768, h2d_mode, 50, MeshCoreCoord(recv_coord, CoreCoord(1, 1)));
+            test_h2d_socket_external_l1(
+                mesh_device_, 4096, 1088, 78336, h2d_mode, 50, MeshCoreCoord(recv_coord, CoreCoord(0, 1)));
+            test_h2d_socket_external_l1(
+                mesh_device_, 16512, 1088, 156672, h2d_mode, 50, MeshCoreCoord(recv_coord, CoreCoord(0, 1)));
+            // Past an L1-aligned offset the FIFO starts after padding to the next PCIe boundary.
+            test_h2d_socket_external_l1(
+                mesh_device_,
+                1024,
+                64,
+                32768,
+                h2d_mode,
+                50,
+                MeshCoreCoord(recv_coord, CoreCoord(1, 0)),
+                MetalContext::instance().hal().get_alignment(HalMemType::L1));
+        }
+    }
+}
+
+// Every chip's H2D and D2H sockets in one L1 buffer, as a data-parallel caller lays them out: the D2H config
+// buffer at offset 0 and the H2D region after it, at the buffer's address on each chip. All sockets live at
+// once.
+TEST_F(HDSocketFixture, HostSocketsShareL1Buffer) {
+    if (!experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {
+        GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
+    }
+    const uint32_t fifo_size = 1024;
+    const CoreCoord core(0, 0);
+    const uint32_t h2d_offset =
+        D2HSocket::required_config_buffer_size(MetalContext::instance().hal().get_alignment(HalMemType::L1));
+    for (auto h2d_mode : {H2DMode::HOST_PUSH, H2DMode::DEVICE_PULL}) {
+        const auto buffer = reserve_l1(
+            mesh_device_, core, h2d_offset + H2DSocket::required_l1_size(*mesh_device_, fifo_size, h2d_mode));
+        std::vector<MeshCoreCoord> socket_cores;
+        std::vector<std::unique_ptr<D2HSocket>> output_sockets;
+        std::vector<std::unique_ptr<H2DSocket>> input_sockets;
+        for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+            if (!is_device_coord_mmio_mapped(mesh_device_, coord)) {
+                continue;
+            }
+            const MeshCoreCoord socket_core(coord, core);
+            socket_cores.push_back(socket_core);
+            output_sockets.push_back(std::make_unique<D2HSocket>(*mesh_device_, socket_core, fifo_size, *buffer));
+            input_sockets.push_back(
+                std::make_unique<H2DSocket>(*mesh_device_, socket_core, fifo_size, *buffer, h2d_offset, h2d_mode));
+            EXPECT_EQ(output_sockets.back()->get_config_buffer_address(), buffer->address());
+            EXPECT_EQ(input_sockets.back()->get_config_buffer_address(), buffer->address() + h2d_offset);
+        }
+        for (size_t i = 0; i < socket_cores.size(); ++i) {
+            drive_hd_socket_loopback(
+                mesh_device_, *input_sockets[i], *output_sockets[i], 64, 1024, 10, socket_cores[i]);
+        }
+    }
+}
+
+namespace {
+
+// At namespace scope: GCC 12 rejects a function-local constant in a lambda's default argument.
+constexpr uint32_t kExternalL1FifoSize = 4096;
+
+// An L1 or DRAM buffer of size bytes on every device, interleaved: the kinds of buffer no host socket may sit in.
+std::shared_ptr<MeshBuffer> reserve_interleaved(
+    const std::shared_ptr<MeshDevice>& mesh_device, BufferType buffer_type, uint32_t size) {
+    const DeviceLocalBufferConfig local_config{.page_size = size, .buffer_type = buffer_type, .bottom_up = false};
+    return MeshBuffer::create(ReplicatedBufferConfig{.size = size}, local_config, mesh_device.get());
+}
+
+}  // namespace
+
+TEST_F(HDSocketFixture, H2DSocketExternalL1RejectsInvalidBuffers) {
+    const MeshCoreCoord recv_core(MeshCoordinate(0, 0), CoreCoord(0, 0));
+    const uint32_t l1_alignment = MetalContext::instance().hal().get_alignment(HalMemType::L1);
+    const uint32_t size = H2DSocket::required_l1_size(*mesh_device_, kExternalL1FifoSize, H2DMode::HOST_PUSH);
+    const auto good = reserve_l1(mesh_device_, recv_core.core_coord, size);
+    auto make = [&](const MeshBuffer& buffer, uint32_t l1_offset = 0, uint32_t fifo_size = kExternalL1FifoSize) {
+        return H2DSocket(*mesh_device_, recv_core, fifo_size, buffer, l1_offset, H2DMode::HOST_PUSH);
+    };
+    // A zero or unaligned FIFO breaks the ring arithmetic.
+    EXPECT_ANY_THROW(make(*good, 0, /*fifo_size=*/0));
+    EXPECT_ANY_THROW(make(*good, 0, kExternalL1FifoSize + 1));
+    // A FIFO whose region would wrap past 32 bits to a size the buffer holds.
+    const uint32_t pcie_alignment = MetalContext::instance().hal().get_alignment(HalMemType::HOST);
+    const uint32_t wrapping_fifo_size = std::numeric_limits<uint32_t>::max() / pcie_alignment * pcie_alignment;
+    EXPECT_ANY_THROW((void)H2DSocket::required_l1_size(*mesh_device_, wrapping_fifo_size, H2DMode::HOST_PUSH));
+    EXPECT_ANY_THROW(make(*good, 0, wrapping_fifo_size));
+    // Too small for the config buffer and the FIFO, by its size or by the offset.
+    EXPECT_ANY_THROW(make(*reserve_l1(mesh_device_, recv_core.core_coord, size - l1_alignment)));
+    EXPECT_ANY_THROW(make(*good, l1_alignment));
+    // An unaligned offset would misalign the config buffer.
+    EXPECT_ANY_THROW(make(*reserve_l1(mesh_device_, recv_core.core_coord, size + l1_alignment), l1_alignment / 2));
+    // No shard on the receiver core.
+    EXPECT_ANY_THROW(make(*reserve_l1(mesh_device_, CoreCoord(1, 1), size)));
+    // Not a sharded L1 buffer.
+    EXPECT_ANY_THROW(make(*reserve_interleaved(mesh_device_, BufferType::DRAM, size)));
+    EXPECT_ANY_THROW(make(*reserve_interleaved(mesh_device_, BufferType::L1, size)));
+}
+
+TEST_F(HDSocketFixture, D2HSocketExternalL1RejectsInvalidBuffers) {
+    const MeshCoreCoord sender_core(MeshCoordinate(0, 0), CoreCoord(0, 0));
+    const uint32_t l1_alignment = MetalContext::instance().hal().get_alignment(HalMemType::L1);
+    const uint32_t size = D2HSocket::required_config_buffer_size(l1_alignment);
+    const auto good = reserve_l1(mesh_device_, sender_core.core_coord, size);
+    auto make = [&](const MeshBuffer& buffer, uint32_t l1_offset = 0) {
+        return D2HSocket(
+            *mesh_device_, sender_core, kExternalL1FifoSize, buffer, l1_offset, D2HSocket::ProcessScope::InProcess);
+    };
+    EXPECT_ANY_THROW(make(*reserve_l1(mesh_device_, sender_core.core_coord, size - l1_alignment)));
+    EXPECT_ANY_THROW(make(*good, l1_alignment));
+    EXPECT_ANY_THROW(make(*reserve_l1(mesh_device_, sender_core.core_coord, size + l1_alignment), l1_alignment / 2));
+    EXPECT_ANY_THROW(make(*reserve_l1(mesh_device_, CoreCoord(1, 1), size)));
+    EXPECT_ANY_THROW(make(*reserve_interleaved(mesh_device_, BufferType::DRAM, size)));
+    EXPECT_ANY_THROW(make(*reserve_interleaved(mesh_device_, BufferType::L1, size)));
+}
+
+TEST_F(HDSocketFixture, H2DSocketExternalL1RejectsServiceCore) {
+    const auto& cluster = MetalContext::instance().get_cluster();
+    if (cluster.get_target_device_type() != tt::TargetDevice::Silicon ||
+        (!cluster.is_ubb_galaxy() && cluster.arch() != tt::ARCH::BLACKHOLE)) {
+        GTEST_SKIP() << "Service cores need Blackhole or UBB Galaxy silicon";
+    }
+    using ::testing::HasSubstr;
+    using ::testing::ThrowsMessage;
+    const MeshCoordinate coord(0, 0);
+    IDevice* device = internal::get_device(*mesh_device_, coord);
+    auto& svc = mesh_device_->impl().metal_context().get_service_core_manager();
+    const CoreCoord service_core = svc.get_claimable_cores(device).front();
+    svc.claim(device, {service_core});
+    {
+        // The worker allocator has no bank on a service core, so a buffer there sits at an address the service-core
+        // allocator hands out, as the allocating constructors place theirs. Only the claim can refuse it.
+        const uint32_t size = H2DSocket::required_l1_size(*mesh_device_, kExternalL1FifoSize, H2DMode::HOST_PUSH);
+        const DeviceLocalBufferConfig local_config{
+            .page_size = size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(
+                ShardSpecBuffer(CoreRangeSet(service_core), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1}),
+                TensorMemoryLayout::HEIGHT_SHARDED),
+            .bottom_up = false,
+        };
+        const auto buffer = MeshBuffer::create(
+            ReplicatedBufferConfig{.size = size},
+            local_config,
+            mesh_device_.get(),
+            svc.allocate_l1(device, service_core, size));
+        EXPECT_THAT(
+            [&] { H2DSocket(*mesh_device_, MeshCoreCoord(coord, service_core), kExternalL1FifoSize, *buffer); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("is a claimed service core")));
+    }
+    svc.release(device, {service_core});
 }
 
 using H2DSocketStatsFixture = MeshDevice1x1Fixture;
@@ -794,6 +1028,23 @@ TEST_F(H2DSocketStatsFixture, H2DSocketHostPushOrderingStress) {
     // A tt-blaze grammar mask page and a token page.
     test_h2d_host_push_ordering_stress(mesh_device_, 4 * 19456, 19456, 100000, socket_core);
     test_h2d_host_push_ordering_stress(mesh_device_, 16 * 384, 384, 100000, socket_core);
+}
+
+// DEVICE_PULL keeps its FIFO in host memory and writes only bytes_sent into the receiver's L1, so a FIFO larger than a
+// 2 MiB TLB window still leaves the socket a window of its own.
+TEST_F(H2DSocketStatsFixture, H2DSocketDevicePullLargeFifoWritesThroughWindow) {
+    if (!experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {
+        GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
+    }
+    if (mesh_device_->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Only Blackhole gives an H2D socket a window of its own";
+    }
+    const MeshCoreCoord recv_core(MeshCoordinate(0, 0), CoreCoord(0, 0));
+    constexpr uint32_t fifo_size = 4 * 1024 * 1024;
+    auto input_socket = H2DSocket(mesh_device_, recv_core, BufferType::L1, fifo_size, H2DMode::DEVICE_PULL);
+    EXPECT_TRUE(experimental::detail::writes_through_window(input_socket));
+    // 30 x 144 pages of 1088 B wrap the FIFO once, which holds no whole number of them.
+    drive_h2d_socket(mesh_device_, input_socket, 1088, 144 * 1088, 30, recv_core);
 }
 
 TEST_F(HDSocketFixture, H2DSocketLoopbackMultiThreadedStress) {

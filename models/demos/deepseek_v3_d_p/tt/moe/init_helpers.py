@@ -57,7 +57,7 @@ def dispatch_fabric2d_min_payload_bytes(routed_emb_dim: int) -> int:
 
 def routed_expert_combine_overlap_enabled(model_cfg) -> bool:
     """Whether the model opts into TtMoe's routed expert / combine_fabric2d overlap. Off unless the config names
-    ROUTED_EXPERT_COMBINE_OVERLAP = True (Kimi K2.7, GLM 5.3 and Mistral Small 4 today)."""
+    ROUTED_EXPERT_COMBINE_OVERLAP = True (GLM 5.3)."""
     return getattr(model_cfg, "ROUTED_EXPERT_COMBINE_OVERLAP", False)
 
 
@@ -150,7 +150,7 @@ def fabric2d_setup_error(
             f"fabric2d dispatch/combine need an even ring of at least 4 chips on cluster_axis {cluster_axis}, "
             f"got {extent}"
         )
-    fabric_config = ttnn.get_fabric_config()
+    fabric_config = ttnn.get_fabric_config(mesh_device)
     # FABRIC_1D_RING wraps axis 0 too, but the ops build 2D fabric routes, so it does not work.
     wraps = (
         fabric_config != ttnn.FabricConfig.FABRIC_1D_RING
@@ -202,7 +202,8 @@ def check_axis_wired_into_ring(tensor, cluster_axis: int) -> None:
     if not axis_wired_into_ring(tensor, cluster_axis):
         raise ValueError(
             f"fabric2d dispatch/combine need cluster_axis {cluster_axis} wired into a ring, but the fabric "
-            f"{ttnn.get_fabric_config()} came up without a wrap link on that axis; check the wrap cabling"
+            f"{ttnn.get_fabric_config(tensor.device())} came up without a wrap link on that axis; "
+            "check the wrap cabling"
         )
 
 
@@ -269,6 +270,14 @@ class ExpertMapping:
     The default layout is column-major: experts 0..N are placed in group 0, then N+1..2N in group 1, etc.
     Within each group, experts are distributed across chips sequentially.
     """
+
+    @staticmethod
+    def local_expert_count(num_routed_experts: int, num_devices: int) -> int:
+        """Number of routed experts per chip when the mesh holds one copy of each expert."""
+        count, remainder = divmod(num_routed_experts, num_devices)
+        if remainder:
+            raise ValueError(f"{num_routed_experts} routed experts do not divide over {num_devices} chips")
+        return count
 
     @staticmethod
     def get_global_expert_idx(
@@ -703,7 +712,7 @@ def compute_constants(
         ), f"experts_per_chip_override must be positive, got {experts_per_chip_override}"
         experts_per_chip = experts_per_chip_override
     else:
-        experts_per_chip = num_routed_experts // num_devices
+        experts_per_chip = ExpertMapping.local_expert_count(num_routed_experts, num_devices)
     metadata_len = 3  # chip, token, topk_idx
     if fp8_scaled_input:
         # Each token appends its emb_dim/128 fp32 scales (bit-cast int32) after the 3 routing fields.
@@ -933,7 +942,7 @@ def load_captured_routing(
     Worked example: captured column k = 2
     -------------------------------------
     Symbols: E = experts_per_col = num_routed_experts // 4; G = dispatch_group_size = 8
-    (chips per column); experts_per_chip = E // G (8 for dsv3, 12 for kimi26);
+    (chips per column); experts_per_chip = E // G (8 for dsv3);
     sentinel = num_routed_experts - 1. Column k owns global IDs [k*E, (k+1)*E); the remap
     shifts an in-col pick v to v - k*E and sends everything else to the sentinel. Its chip
     is then (v - k*E) // experts_per_chip.
@@ -944,10 +953,6 @@ def load_captured_routing(
         in-col:  [ ✓,   ✓,   ✗,   ✗,   ✓,   ✗,   ✗,   ✓ ]    (col 2 range = [128, 192))
         remap :  [ 10,  19, 255, 255,  22, 255, 255,  26]    (out-of-col → sentinel 255)
         route :  [ch1, ch2, skip, skip, ch2, skip, skip, ch3]   (chip_id = remap_value // 8)
-
-    kimi26 (num_routed_experts=384 → E=96, experts_per_chip=12, sentinel=383) is the same
-    mechanic with a wider column: col 2 range = [192, 288); in-col pick 200 → 200-192 = 8
-    → 8 // 12 = chip 0; out-of-col pick 138 → sentinel 383 → skip.
 
     Verification — Galaxy would have routed the dsv3 picks the same way via its own col-2 row::
 
@@ -960,7 +965,7 @@ def load_captured_routing(
     ---------------------------------------------
         layer:                  int, MoE layer index (e.g. 27)
         col:                    int, Galaxy column [0, 4) to simulate
-        model:                  str, model name ("dsv3", "kimi26", "glm53"); selects the per-model
+        model:                  str, model name ("dsv3", "glm53"); selects the per-model
                                 capture file when captured_indices_path is unset
         captured_indices_path:  path to the capture safetensors; if falsy, falls back to
                                 CODE_DEBUG_5K_CHUNKED / "expert_routing_MODELNAME.safetensors"
@@ -995,9 +1000,8 @@ def load_captured_routing(
         # Lazy import: transformer_helpers imports from this module in places.
         from models.demos.deepseek_v3_d_p.utils.transformer_helpers import CODE_DEBUG_5K_CHUNKED
 
-        # "kimi26" not "kimi27": https://github.com/tenstorrent/tt-metal/issues/54972
-        if model not in {"dsv3", "kimi26", "glm53"}:
-            raise ValueError(f"Unknown model {model!r}; expected one of dsv3, kimi26, glm53")
+        if model not in {"dsv3", "glm53"}:
+            raise ValueError(f"Unknown model {model!r}; expected one of dsv3, glm53")
 
         # Keep naming in this convention in order for other models to be consistent.
         path = CODE_DEBUG_5K_CHUNKED / f"expert_routing_{model}.safetensors"

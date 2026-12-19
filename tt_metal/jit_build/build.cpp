@@ -41,8 +41,8 @@
 #include <tt_stl/assert.hpp>
 #include "common/executor.hpp"
 #include "common/stable_hash.hpp"
-#include "env_lib.hpp"
-#include "hal_types.hpp"
+#include "common/env_lib.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "llrt/hal.hpp"
 #include "hostdev/profiler_common.h"
 #include "llrt/rtoptions.hpp"
@@ -52,7 +52,7 @@
 #include "jit_build_utils.hpp"
 #include "pch.hpp"
 #include <tt-logger/tt-logger.hpp>
-#include "profiler_paths.hpp"
+#include "impl/profiler/profiler_paths.hpp"
 #include "tt_metal/llrt/tt_elffile.hpp"
 #include <tt-umd/types/arch.hpp>
 #include "tt_metal/tools/profiler/tracy_debug_zones.hpp"
@@ -415,6 +415,41 @@ void JitBuildEnv::init(
         }
         this->defines_ += "-DPROFILE_PERF_COUNTERS=" + std::to_string(perf_counter_mode) + " ";
     }
+    if (rtoptions.get_profiler_riscv_pmc_enabled()) {
+        // The hooks are in the Tensix kernel entries and the ethernet and Quasar firmware, so every build gets it.
+        TT_ASSERT(rtoptions.get_profiler_enabled());
+        TT_FATAL(
+            this->arch_ == tt::ARCH::BLACKHOLE || this->arch_ == tt::ARCH::QUASAR,
+            "TT_METAL_PROFILE_RISCV_PMC is only supported on Blackhole and Quasar, not {}",
+            tt::arch_to_str(this->arch_));
+        this->defines_ += "-DPROFILE_RISCV_PMC=1 ";
+        this->defines_ += fmt::format("-DPROFILE_RISCV_PMC_EV3={}u ", rtoptions.get_profiler_riscv_pmc_event3());
+        this->defines_ += fmt::format("-DPROFILE_RISCV_PMC_EV4={}u ", rtoptions.get_profiler_riscv_pmc_event4());
+        if (this->arch_ == tt::ARCH::QUASAR) {
+            for (const auto& [name, select] : {
+                     std::pair{"DM_EV3", rtoptions.get_profiler_riscv_pmc_dm_event3()},
+                     std::pair{"DM_EV4", rtoptions.get_profiler_riscv_pmc_dm_event4()},
+                     std::pair{"DM_EV5", rtoptions.get_profiler_riscv_pmc_dm_event5()},
+                     std::pair{"DM_EV6", rtoptions.get_profiler_riscv_pmc_dm_event6()},
+                 }) {
+                this->defines_ += fmt::format("-DPROFILE_RISCV_PMC_{}={}u ", name, select);
+            }
+        }
+    }
+
+    if (rtoptions.get_profiler_noc_counters_enabled()) {
+        // The capture is in the BRISC kernel entry and the Quasar DM0 firmware, so every build gets it.
+        TT_ASSERT(rtoptions.get_profiler_enabled());
+        this->defines_ +=
+            "-DPROFILE_NOC_COUNTERS=" + std::to_string(rtoptions.get_profiler_noc_counters_groups()) + " ";
+    }
+
+    if (rtoptions.get_profiler_router_counters_enabled()) {
+        // The capture is in the BRISC kernel entry and the Quasar DM0 firmware, so every build gets it.
+        TT_ASSERT(rtoptions.get_profiler_enabled());
+        this->defines_ +=
+            "-DPROFILE_ROUTER_COUNTERS=" + std::to_string(rtoptions.get_profiler_router_counters_mask()) + "u ";
+    }
 
     if (rtoptions.get_watcher_enabled()) {
         this->defines_ += "-DWATCHER_ENABLED ";
@@ -570,6 +605,12 @@ void JitBuildEnv::init(
 JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& build_config, const Hal& hal) :
     env_(env),
     is_fw_(build_config.is_fw),
+    is_xip_(
+        !build_config.is_fw && hal.get_jit_build_config(
+                                      hal.get_programmable_core_type_index(build_config.core_type),
+                                      enchantum::to_underlying(build_config.processor_class),
+                                      build_config.processor_id)
+                                       .memory_load == ll_api::memory::Loading::CONTIGUOUS_XIP),
     process_defines_at_compile_(true),
     out_path_(build_config.is_fw ? env_.out_firmware_root_ : env_.out_kernel_root_),
     cflags_(env.cflags_),
@@ -761,7 +802,8 @@ bool JitBuildState::warmed_elf_reusable(std::string_view kernel_name) const {
     // BUILD_STATE_HASH_FILE to out_dir, so keep the trailing separator.
     const std::string full_dephash = elf_path.string() + std::string(jit_build::FULL_DEPHASH_SUFFIX);
     const std::string out_dir = elf_path.parent_path().string() + "/";
-    return fs::exists(elf_path) && fs::exists(full_dephash) && build_state_matches(out_dir) &&
+    return fs::exists(elf_path) && (!is_xip_ || fs::exists(elf_path.string() + ".xip.elf")) &&
+           fs::exists(full_dephash) && build_state_matches(out_dir) &&
            jit_build::dependencies_up_to_date_file(full_dephash);
 }
 
@@ -830,7 +872,9 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
 
     std::string cflags = recipe.cflags;
     if (env_.get_rtoptions().get_build_map_enabled()) {
-        cflags += " -save-temps=obj -fdump-tree-all -fdump-rtl-all";
+        // disable address error as -save-temps macro expansion makes
+        // it trigger
+        cflags += " -save-temps=obj -fdump-tree-all -fdump-rtl-all -Wno-error=address";
     }
 
     // Add the machine-local PCH here so exported recipes remain portable.
@@ -1012,6 +1056,26 @@ void JitBuildState::weaken(const string& out_dir) const {
     elf.WriteImage(out_file.path());
 }
 
+void JitBuildState::write_xip_elf(const std::string& elf_path) {
+    TTZoneScopedD(JIT);
+
+    ll_api::ElfFile elf;
+    elf.ReadImage(elf_path);
+    elf.MakeExecuteInPlace();
+    const std::string xip_path = elf_path + ".xip.elf";
+    const std::string temp_path = jit_build::utils::FileRenamer::generate_temp_path(xip_path);
+    try {
+        elf.WriteImage(temp_path);
+        fs::rename(temp_path, xip_path);
+    } catch (...) {
+        std::error_code ec;
+        fs::remove(temp_path, ec);
+        throw;
+    }
+}
+
+void JitBuildState::xipify(const string& out_dir) const { write_xip_elf(out_dir + target_name_ + ".elf"); }
+
 void JitBuildState::extract_zone_src_locations(const std::string& out_dir) const {
     TTZoneScopedD(JIT);
     static std::atomic<bool> new_log = true;
@@ -1120,6 +1184,8 @@ void JitBuildState::build(const JitBuildSettings* settings, std::span<const JitB
                 [&] { target->link(target_out_dir, settings, link_objs); });
             if (target->is_fw_) {
                 target->weaken(target_out_dir);
+            } else if (target->is_xip_) {
+                target->xipify(target_out_dir);
             }
 
             // Inside the link branch so count is "binaries produced", not "times build() was called":
@@ -1138,6 +1204,8 @@ void JitBuildState::build(const JitBuildSettings* settings, std::span<const JitB
             // Record the build state used for linking so that future runs can detect
             // when link-affecting flags (lflags, linker script, etc.) change.
             target->write_build_state_hash(target_out_dir);
+        } else if (target->is_xip_ && !fs::exists(target_out_dir + target->target_name_ + ".elf.xip.elf")) {
+            target->xipify(target_out_dir);
         }
     }
 

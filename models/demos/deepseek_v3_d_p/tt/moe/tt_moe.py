@@ -39,7 +39,12 @@ from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
 from models.demos.deepseek_v3_d_p.tt.moe.tt_combine import TtCombine2dModule, TtCombineModule
 from models.demos.deepseek_v3_d_p.tt.moe.tt_dispatch import TtDispatch2dModule, TtDispatchModule
 from models.demos.deepseek_v3_d_p.tt.moe.tt_latent_proj import TtLatentMoeProjections
-from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, TtMoEGateConfig, TtMoEGatePrefill
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import (
+    GateComputeMode,
+    PackedPadding,
+    TtMoEGateConfig,
+    TtMoEGatePrefill,
+)
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_intermediates import TtMoEIntermediates
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_routing_setup import TtMoERoutingSetup
 from models.demos.deepseek_v3_d_p.tt.moe.tt_reduce import TtReduceModule
@@ -332,7 +337,7 @@ class TtMoe(LightweightModule):
             rms_norm_eps: eps for that latent norm. Passed explicitly because
                 TtDistributedRmsNorm defaults to 1e-6 while K3's config says 1e-5.
             routed_expert_activation: GLU activation the fused routed-expert kernel runs.
-                Defaults to SiLU (DeepSeek / K2.7 / GLM). Kimi-K3 passes SituGlu. Routed only --
+                Defaults to SiLU (DeepSeek / GLM). Kimi-K3 passes SituGlu. Routed only --
                 the shared expert takes shared_expert_activation, which is a separate knob.
             routed_expert_hybrid_token_threshold: split the routed experts across BOTH
                 routed-expert ops by load. None (default) keeps the single-op path. An int T
@@ -350,7 +355,7 @@ class TtMoe(LightweightModule):
             overlap_routed_expert_with_combine: run the routed expert and combine_fabric2d as ONE program
                 (hybrid_routed_expert_moe in overlap mode), combine taking each expert as soon as it is
                 written. Blackhole only. Off by default (False): only models that opt in with
-                ROUTED_EXPERT_COMBINE_OVERLAP (Kimi K2.7, GLM 5.3, Mistral Small 4) pass
+                ROUTED_EXPERT_COMBINE_OVERLAP (GLM 5.3) pass
                 init_helpers.routed_expert_combine_overlap_arg's None, which means on wherever it is
                 supported AND the mesh's fabric payload fits half a bf16 token plus combine_fabric2d's
                 routing tail -- open the mesh with init_helpers.moe_fabric_payload_size for that; with the
@@ -365,7 +370,7 @@ class TtMoe(LightweightModule):
                     TtCombine2dModule); each chip on the way stores the token in DRAM and passes it on.
                     Raises if the mesh cannot run it.
                   None: "fabric2d" wherever the mesh can run it, "direct" elsewhere. Only models that opt
-                    in with MOE_FABRIC2D_TRANSPORT (Kimi K2.7, GLM 5.3) pass it, through
+                    in with MOE_FABRIC2D_TRANSPORT (GLM 5.3) pass it, through
                     init_helpers.moe_transport_arg.
                 The transport selects dispatch, and combine while overlap_routed_expert_with_combine is
                 off; with it on, combine_fabric2d runs inside the overlapped program under either
@@ -518,7 +523,10 @@ class TtMoe(LightweightModule):
             and fabric2d_error is None
             and not axis_wired_into_ring(self.tt_expert_dispatch_table, cluster_axis=self.sp_axis)
         ):
-            fabric2d_error = f"the fabric {ttnn.get_fabric_config()} came up without a wrap link on axis {self.sp_axis}; check the wrap cabling"
+            fabric2d_error = (
+                f"the fabric {ttnn.get_fabric_config(mesh_device)} came up without a wrap link on axis {self.sp_axis}; "
+                "check the wrap cabling"
+            )
         if fabric2d_error is not None and moe_transport == "fabric2d":
             raise ValueError(f"TtMoe: moe_transport 'fabric2d': {fabric2d_error}")
         if moe_transport is None:
@@ -632,6 +640,17 @@ class TtMoe(LightweightModule):
                 cluster_axis=self.sp_axis,
                 num_links=self.sp_num_links,
                 fwd_vc_pages=self.combine_fwd_vc_pages,
+                # Fetched here, at init, so the buffer is placed before any forward's tensors. The same buffer the
+                # overlap below takes: the two combines size it alike, and only one of them runs in a forward.
+                forwarding_buffer=self.tt_ccl.get_combine_forwarding_buffer(
+                    self.routed_emb_dim,
+                    experts_per_chip,
+                    num_experts_per_tok,
+                    self.seq_len_per_chip,
+                    self.sp_num_links,
+                    fwd_vc_pages=self.combine_fwd_vc_pages,
+                    combine_axis=self.sp_axis,
+                ),
             )
         else:
             self.combine_module = TtCombineModule(
@@ -673,7 +692,7 @@ class TtMoe(LightweightModule):
         overlap_payload = combine_overlap_payload_size(self.routed_emb_dim)
         fabric_payload = ttnn.get_tt_fabric_max_payload_size_bytes() if is_blackhole() else 0
         # TORUS_Y wraps mesh axis 0, TORUS_X wraps axis 1, TORUS_XY both.
-        ring_axis_wraps = ttnn.get_fabric_config() in (
+        ring_axis_wraps = ttnn.get_fabric_config(mesh_device) in (
             ttnn.FabricConfig.FABRIC_2D_TORUS_Y if self.sp_axis == 0 else ttnn.FabricConfig.FABRIC_2D_TORUS_X,
             ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
         )
@@ -698,7 +717,7 @@ class TtMoe(LightweightModule):
         self.overlap_routed_expert_with_combine = overlap_routed_expert_with_combine
         # Fetched here, not in forward: the first call creates them and synchronizes, which a trace cannot capture.
         self.combine_overlap_semaphores = (
-            self.tt_ccl.get_combine_overlap_semaphores() if overlap_routed_expert_with_combine else None
+            self.tt_ccl.get_combine_overlap_semaphores(self.sp_axis) if overlap_routed_expert_with_combine else None
         )
         # Fetched at init, before the first forward, so it is not allocated amid one forward's buffers; see
         # TT_CCL.get_combine_forwarding_buffer.
@@ -826,6 +845,7 @@ class TtMoe(LightweightModule):
             self.sd_manager_id = None
 
     _dump_traced_warned = False  # see the traced-path branch below; warn once per process
+    _dump_packed_warned = False  # see the packed-forward branch below; warn once per process
     _overlap_forward_logged = False  # the first overlapped forward logs once per process
 
     def _dump_routing(
@@ -835,6 +855,7 @@ class TtMoe(LightweightModule):
         actual_start: int,
         cache_user_id: int,
         traced: bool,
+        packed: bool = False,
     ) -> None:
         """Env-gated (PREFILL_DUMP_ROUTING_DIR) host dump of the gate's per-token top-k selection.
 
@@ -867,6 +888,16 @@ class TtMoe(LightweightModule):
                 logger.warning(
                     "[TtMoe] PREFILL_DUMP_ROUTING_DIR is set but this is the traced path; "
                     "routing dump skipped for all layers (run with use_trace=False to collect it)"
+                )
+            return
+        if packed:
+            # A packed forward's rows belong to several slots at several starts, so no single
+            # (slot, start) file name describes them and the analysis script would un-rotate them wrongly.
+            if not TtMoe._dump_packed_warned:
+                TtMoe._dump_packed_warned = True
+                logger.warning(
+                    "[TtMoe] PREFILL_DUMP_ROUTING_DIR is set but this is a packed forward; "
+                    "routing dump skipped (run one chunk per forward to collect it)"
                 )
             return
         try:
@@ -935,6 +966,8 @@ class TtMoe(LightweightModule):
         metadata: Optional[tuple] = None,
         input_ids: Optional[torch.Tensor] = None,
         cache_user_id: int = 0,
+        packed: bool = False,
+        packed_padding_config: Optional[PackedPadding] = None,
         residual: Optional[ttnn.Tensor] = None,
     ) -> tuple[ttnn.Tensor, Optional[TtMoEIntermediates]]:
         """
@@ -965,6 +998,12 @@ class TtMoe(LightweightModule):
                 the HASH_HOST / HASH_DEVICE gate modes, which select experts by tid2eid[input_ids].
                 HASH_DEVICE ships them per forward, so it is illegal inside a trace capture and
                 assumes sequential SP placement (not is_balanced).
+            packed: a packed forward (several chunks' rows back to back), whose padding comes from
+                ``packed_padding_config`` instead of actual_isl / actual_start, which describe one chunk.
+            packed_padding_config: a packed forward's PackedPadding (tt_moe_gate_prefill), caller-owned and built
+                once for every MoE layer of the forward (eager) or refreshed before every replay (traced); None when
+                every row is real. Its ``config`` masks the pad rows after each chip's last real row, its
+                ``real_rows`` the pad rows of a partial chunk ahead of a non-empty one. Used as is.
             residual: optional block residual, added to the output inside the MoE. Not allowed with
                 return_intermediates.
 
@@ -1022,8 +1061,18 @@ class TtMoe(LightweightModule):
         #     on-device. A caller that wanted padding awareness OFF under trace would pass
         #     actual_isl=None and get a capture with no padding-aware path at all.
         padding_config = None
+        real_rows = None
         gate_marks_padding = self.gate.fallback_mode in (GateComputeMode.DEVICE_FP32, GateComputeMode.GPT_DEVICE)
-        if actual_isl is not None and gate_marks_padding:
+        if packed:
+            assert actual_isl is None and metadata is None, "a packed forward's padding is packed_padding_config"
+            assert padding_side == "right", "a packed forward is right-padded per chunk"
+            if gate_marks_padding and packed_padding_config is not None:
+                padding = packed_padding_config
+                padding_config = padding.config
+                if padding.real_rows is None and padding.row_mask is not None:
+                    padding.real_rows = self.gate.real_rows_tensor(padding.row_mask)  # once per forward, then shared
+                real_rows = padding.real_rows
+        elif actual_isl is not None and gate_marks_padding:
             if metadata is not None:
                 # Traced path: the per-chunk scalars live on-device in the metadata tensors, so build
                 # the config with the device op. The host builder's from_torch cannot run inside a
@@ -1043,8 +1092,19 @@ class TtMoe(LightweightModule):
             actual_start=actual_start or 0,
             input_ids=input_ids,
         )
+        if real_rows is not None:
+            # A packed forward's pad rows ahead of a later chunk's real rows: the padding config's one leading count per
+            # chip covers them, so the top-k left them real ids. Sentinel them like the config's trailing pad rows.
+            indices = self.gate.mask_pad_rows(indices, real_rows)
 
-        self._dump_routing(indices, scores, actual_start or 0, cache_user_id, metadata is not None)
+        self._dump_routing(
+            indices,
+            scores,
+            actual_start or 0,
+            cache_user_id,
+            metadata is not None,
+            packed=packed,
+        )
 
         (
             tt_expert_offsets,

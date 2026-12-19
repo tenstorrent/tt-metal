@@ -10,7 +10,7 @@
 #include <vector>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
@@ -35,10 +35,8 @@ using test_helpers::ProgramSpecTestGen1;
 // and actually compiles: the on-hardware compute test (TtKernelNamedArgsLoopbackCompute) skips in
 // CI, and the shim unit tests only check the generated string, not its genfiles wiring.
 //
-// (A Quasar variant would also exercise the 4th TRISC, isolate_sfpu, but mock-Quasar JIT-compile
-// isn't wired up in this checkout — the Quasar TRISC firmware objects aren't built, so the link
-// step fails. The fix is arch-correct by construction regardless: the shim is appended to the same
-// source for every TRISC, and run_kernel() calls kernel_main() on Quasar too.)
+// (The shim is arch-correct by construction: it is appended to the same source for every TRISC,
+// including Quasar's 4th, isolate_sfpu, and run_kernel() calls kernel_main() on Quasar too.)
 
 // Minimal TT_KERNEL compute entry: CTAs as template params, RTA/CRTA as function params, producing
 // into a DFB. The point is solely that the kernel_main() shim is generated on the TRISC path and
@@ -84,7 +82,7 @@ TEST_F(ProgramSpecTestGen1, CPU_TtKernelComputeShimCompiles) {
     spec.dataflow_buffers = {out_dfb};
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("wu", node, {"compute", "consumer"})};
 
-    Program program = MakeProgramFromSpec(*mesh_device_, spec);
+    Program program(*mesh_device_, spec);
     EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
 }
 

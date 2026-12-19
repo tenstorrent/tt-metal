@@ -13,11 +13,12 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "impl/program/program_impl.hpp"
 
 namespace tt::tt_metal::unit_tests::llk::single_node_dfb {
@@ -46,6 +47,9 @@ struct Config {
     KernelSpec::CompileTimeArgs compile_time_args;
     ComputeHardwareConfig hw_config;
 };
+
+// Name of the DFB that input i streams through, for ComputeHardwareConfig::unpack_modes.
+inline DFBSpecName input_dfb_name(std::size_t i) { return DFBSpecName{"in" + std::to_string(i) + "_dfb"}; }
 
 // Runs the program and returns the output DRAM buffer.
 inline std::vector<std::uint32_t> run(distributed::MeshDevice& mesh_device, const Config& p) {
@@ -76,7 +80,7 @@ inline std::vector<std::uint32_t> run(distributed::MeshDevice& mesh_device, cons
     std::vector<std::shared_ptr<distributed::MeshBuffer>> src_buffers;
     for (std::size_t i = 0; i < p.inputs.size(); i++) {
         const Input& in = p.inputs[i];
-        const DFBSpecName dfb{"in" + std::to_string(i) + "_dfb"};
+        const DFBSpecName dfb = input_dfb_name(i);
         const KernelSpecName reader{"reader" + std::to_string(i)};
         spec.dataflow_buffers.push_back({
             .unique_id = dfb,
@@ -119,9 +123,9 @@ inline std::vector<std::uint32_t> run(distributed::MeshDevice& mesh_device, cons
     wu.kernels.push_back(COMPUTE);
     spec.work_units = {wu};
 
-    Program program = experimental::MakeProgramFromSpec(mesh_device, spec);
+    Program program(mesh_device, spec);
 
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     ProgramRunArgs params;
     for (std::size_t i = 0; i < p.inputs.size(); i++) {
         const Input& in = p.inputs[i];
@@ -146,7 +150,7 @@ inline std::vector<std::uint32_t> run(distributed::MeshDevice& mesh_device, cons
              {"dram_page_stride", out_tile_size}}),
     });
     params.kernel_run_args.push_back({.kernel = COMPUTE});
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     LaunchProgram(mesh_device, std::move(program));
 

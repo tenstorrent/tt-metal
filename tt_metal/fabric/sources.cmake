@@ -32,6 +32,7 @@ set(FABRIC_SOURCES
     builder/fabric_builder_config.cpp
     builder/fabric_builder_helpers.cpp
     builder/fabric_edge_capability.cpp
+    builder/fabric_master_router_selection.cpp
     builder/protected_domain_effect.cpp
     builder/injection_policy.cpp
     builder/fabric_stream_assignment.cpp
@@ -44,13 +45,39 @@ set(FABRIC_SOURCES
     builder/connection_registry.cpp
     builder/router_wiring_rules.cpp
     builder/router_channel_layouts.cpp
+    graph/fabric_graph_types.cpp
+    graph/fabric_graph_inputs.cpp
+    graph/fabric_wiring_rules.cpp
+    graph/logical_graph_lowering.cpp
+    graph/logical_graph_validation.cpp
+    graph/channel_graph_lowering.cpp
+    graph/physical_graph_lowering.cpp
+    graph/graph_fabric_build_session.cpp
+    graph/graph_fabric_builder.cpp
+    debug/visualizer/manifest/fabric_manifest.cpp
+    debug/visualizer/manifest/fabric_manifest_describe.cpp
+    debug/visualizer/manifest/fabric_manifest_kernel_inputs.cpp
+    debug/visualizer/manifest/fabric_manifest_runtime_args.cpp
+    debug/visualizer/manifest/fabric_manifest_paths.cpp
+    debug/visualizer/manifest/fabric_manifest_describe_chip.cpp
+    debug/visualizer/manifest/fabric_manifest_describe_router.cpp
+    debug/visualizer/manifest/fabric_manifest_describe_topology.cpp
+    debug/visualizer/manifest/fabric_manifest_padding.cpp
+    debug/visualizer/manifest/fabric_manifest_validate.cpp
     channel_trimming_export.cpp
     channel_trimming_import.cpp
     channel_trimming_io.cpp
     channel_trimming_report.cpp
     fabric.cpp
     fabric_vc2_connection.cpp
+    host_rdma/host_rdma.cpp
+    host_rdma/host_rdma_client.cpp
+    host_rdma/host_rdma_completions.cpp
+    host_rdma/host_rdma_services.cpp
+    inter_domain.cpp
+    inter_domain_mesh.cpp
     fabric_init.cpp
+    fabric_host_sync.cpp
     fabric_host_utils.cpp
     fabric_switch_manager.cpp
     fabric_telemetry_reader.cpp

@@ -14,6 +14,7 @@ import shutil
 import tempfile
 from functools import lru_cache
 from pathlib import Path
+from typing import Optional
 
 import pytest
 import torch
@@ -25,13 +26,12 @@ from models.common.utility_functions import is_blackhole, is_wormhole_b0
 from models.demos.common.prefill.adapter import ADAPTER_PATHS, PrefillModelAdapter, get_adapter
 from models.demos.deepseek_v3.utils.config_helpers import sub_state_dict
 from models.demos.deepseek_v3.utils.test_utils import load_state_dict
+from models.demos.deepseek_v3_d_p.tests.dense_reference import DenseReference
 
-# The per-model registry now lives in models/demos/common/prefill/adapter.py and is shared by the
-# runner and the tests. These aliases keep the existing fixture/test references (TestVariant /
-# TEST_VARIANTS / DSV3) working.
 TestVariant = PrefillModelAdapter
 TEST_VARIANTS = {name: get_adapter(name) for name in ADAPTER_PATHS}
-DSV3 = get_adapter("deepseek_v3_d_p")
+DENSE_REFERENCE = DenseReference()
+TEST_VARIANTS[DENSE_REFERENCE.name] = DENSE_REFERENCE
 
 from models.demos.deepseek_v3_d_p.tests import _reuse
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
@@ -41,14 +41,6 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
     torus_y_device_params,
 )
-
-# glm_5_3 is a TEST-ONLY variant here: its adapter is intentionally kept out of the shared common
-# ADAPTER_PATHS (prefill serving is not wired), so register it locally for the `variant` fixture
-# without modifying the common prefill registry.
-from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
-
-TEST_VARIANTS["glm_5_3"] = GLM53Adapter()
-
 from models.demos.deepseek_v3_d_p.utils.test_utils import convert_state_dict, detect_language_model_prefix
 from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     download_infinitebench_subset,
@@ -115,6 +107,13 @@ def pytest_addoption(parser):
             default=False,
             help="Set by wrapper tests on the child pytest they spawn: every uncollect_if trim "
             "is bypassed, so the wrapper's -k filter fully owns the selection.",
+        )
+        parser.addoption(
+            "--mla-determinism-reps",
+            type=int,
+            default=None,
+            help="Eager forwards per chunk in test_mla_chunked_prefill's with_determinism rows, the first being the "
+            "reference (default tests/measure/determinism.py RUNS). A soak raises it; trace replays stay at RUNS.",
         )
     except ValueError:
         pass
@@ -196,14 +195,14 @@ def pytest_collection_modifyitems(config, items):
     CI_ALLOWED_FABRICS = {
         CT.P150: {(1, 1): [FC.DISABLED, FC.FABRIC_2D]},  # single chip
         CT.P300_X2: {  # 4-chip QuietBox
-            (4, 1): [FC.FABRIC_1D, FC.FABRIC_1D_RING, FC.FABRIC_2D_TORUS_Y],  # KDA's QuietBox SP4xTP1 and TP4 rings
+            (4, 1): [FC.FABRIC_1D, FC.FABRIC_1D_RING, FC.FABRIC_2D_TORUS_Y],  # KDA's QuietBox SP4xTP1 ring
             (2, 2): [FC.FABRIC_2D],
-            (1, 4): [FC.FABRIC_1D_RING, FC.FABRIC_2D_TORUS_X],  # KDA's QKV exchange rings SP4 on a 1D fabric
+            (1, 4): [FC.FABRIC_1D_RING, FC.FABRIC_2D_TORUS_X],  # KDA's QKV exchange rings SP4
         },
         CT.P150_X8: {
             (8, 1): [FC.FABRIC_1D, FC.FABRIC_1D_RING, FC.FABRIC_2D_TORUS_Y],  # KDA's LoudBox SP8xTP1 rings SP8
             (4, 2): [FC.FABRIC_2D],
-            (2, 4): [FC.FABRIC_1D, FC.FABRIC_2D],  # KDA's LoudBox SP4xTP2 and TP4 line run on a 1D fabric
+            (2, 4): [FC.FABRIC_1D, FC.FABRIC_2D],  # KDA's LoudBox SP4xTP2 and TP4 line
             (1, 8): [FC.FABRIC_2D_TORUS_X],
         },
         CT.T3K: {
@@ -303,6 +302,14 @@ def pytest_collection_modifyitems(config, items):
         if mesh_shape is None or topology is None:
             continue
 
+        # get_num_devices counts the chips this process can open. A mesh that several hosts share has the
+        # chips of all of them, and a job that launches both such meshes and single-host ones (every rank of
+        # one launch runs the same tests) says how many hosts the largest mesh spans, so a mesh of any whole
+        # number of hosts up to that is as large as this process can see.
+        host_counts = range(1, int(os.getenv("PREFILL_HOSTS_PER_MESH", "1")) + 1)
+        if mesh_shape[0] * mesh_shape[1] in {num_devices * hosts for hosts in host_counts}:
+            num_devices = mesh_shape[0] * mesh_shape[1]
+
         # Unsupported fabric rings on QB/LB meshes
         allowed_fabric_cfgs = DEFAULT_ALLOWED_FABRICS
         if cluster_type in CI_ALLOWED_FABRICS.keys():
@@ -387,18 +394,18 @@ def _assert_certified_torus_profile(request):
     # Collection skipped every wrapped case the descriptor does not certify.
     if certified_torus_fabric(os.environ["TT_MESH_GRAPH_DESC_PATH"]) != requested:
         return
-    request.getfixturevalue("mesh_device")
-    assert ttnn.get_fabric_config() == requested
+    mesh_device = request.getfixturevalue("mesh_device")
+    assert ttnn.get_fabric_config(mesh_device) == requested
     from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 
-    assert per_axis_topology() == expected_topology[requested]
+    assert per_axis_topology(mesh_device=mesh_device) == expected_topology[requested]
 
 
 @pytest.fixture
 def variant(request) -> TestVariant:
     param = getattr(request, "param", None)
     if param is None:
-        return DSV3
+        return DENSE_REFERENCE
     return TEST_VARIANTS[param] if isinstance(param, str) else param
 
 
@@ -620,18 +627,12 @@ def _resolve_hf_snapshot_dir(path: Path) -> Path:
     return path
 
 
-def get_or_download_model(variant: TestVariant, layer_idx: int = 0, num_layers: int = 6) -> Path:
-    """
-    Get model path, downloading from HuggingFace if necessary.
+def find_local_model(variant: TestVariant) -> Optional[Path]:
+    """The variant's checkpoint directory if one is already on this host, else None. Never downloads.
 
-    Args:
-        variant: The TestVariant to resolve weights for.
-        layer_idx: Which layer weights to ensure are available.
-        num_layers: Number of layers to download (default: 6).
-                    When >1, downloads the additional per-layer shards.
-
-    Returns:
-        Path to model directory with weights.
+    Checks, in order: the variant's env var, its default location, its shared location. A
+    random-weight test calls this to decide whether pretrained weights are an option at all, rather
+    than requesting the model_path fixture, which downloads the checkpoint when none is found.
     """
     # Check environment variable first
     env_path = os.getenv(variant.env_var)
@@ -666,6 +667,26 @@ def get_or_download_model(variant: TestVariant, layer_idx: int = 0, num_layers: 
         if index_file.exists():
             logger.info(f"Using model from shared location: {variant.shared_path}")
             return variant.shared_path.resolve()
+
+    return None
+
+
+def get_or_download_model(variant: TestVariant, layer_idx: int = 0, num_layers: int = 6) -> Path:
+    """
+    Get model path, downloading from HuggingFace if necessary.
+
+    Args:
+        variant: The TestVariant to resolve weights for.
+        layer_idx: Which layer weights to ensure are available.
+        num_layers: Number of layers to download (default: 6).
+                    When >1, downloads the additional per-layer shards.
+
+    Returns:
+        Path to model directory with weights.
+    """
+    local = find_local_model(variant)
+    if local is not None:
+        return local
 
     # Download from HuggingFace
     logger.info(f"Model not found locally. Downloading {variant.hf_repo_id} from HuggingFace...")
@@ -910,7 +931,9 @@ def weight_cache_path(variant, model_path):
     env_name = variant.ttnn_cache_env or "TT_DS_PREFILL_TTNN_CACHE"
     env_cache = os.getenv(env_name)
     if env_cache:
-        cache_dir = Path(env_cache) / f"{variant.name}_{arch}_{num_devices}dev"
+        # Reuse existing component-test tensors after separating the fixture from the serving registry.
+        cache_name = "deepseek_v3_d_p" if variant is DENSE_REFERENCE else variant.name
+        cache_dir = Path(env_cache) / f"{cache_name}_{arch}_{num_devices}dev"
     else:
         cache_dir = model_path / f"tensor_cache_{arch}_{num_devices}dev"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1184,3 +1207,20 @@ def pytest_collection_finish(session):
     if summary_path:
         with open(summary_path, "a") as fh:
             fh.write(f"⚠️ **Unexpected test count** — {msg}\n")
+
+
+@pytest.fixture
+def ml4_prepared_cache(monkeypatch):
+    """The prepared cache's mesh directory, by the adapter's weight_cache_path rule under the test cache root."""
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import (
+        STAGE_MESH_SHAPE,
+        STAGE_SP_AXIS,
+        MistralLarge4Adapter,
+    )
+
+    adapter = MistralLarge4Adapter()
+    root = os.environ.get(adapter.ttnn_cache_env)
+    if not root:
+        pytest.skip(f"set {adapter.ttnn_cache_env} to the root of a prepared Mistral Large 4 cache")
+    monkeypatch.setenv("PREFILL_TTNN_CACHE", root)
+    return adapter.weight_cache_path(STAGE_MESH_SHAPE, STAGE_SP_AXIS)

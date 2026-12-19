@@ -74,15 +74,21 @@ RUN_XML="${REPORT}-run.xml"
 if [[ "$PHASE" != run ]]; then
   pytest $PYTEST_COMPILE_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-producer -n "$COMPILE_WORKERS" -m "$PYTEST_MARK_EXPR" --timeout=60 \
     --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
-    --junitxml="$COMPILE_XML" .
+    --junitxml="$COMPILE_XML" -o "python_files=perf_*.py" .
 fi
 [[ "$PHASE" == compile ]] && exit 0
 
 pytest $PYTEST_RUN_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-consumer --dist loadgroup -n 15 "${EXITFIRST_ARGS[@]}" -m "$PYTEST_MARK_EXPR" --timeout=60 \
   --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
-  --junitxml="$RUN_XML" .
+  --junitxml="$RUN_XML" -o "python_files=perf_*.py" .
 if [[ -f "$COMPILE_XML" ]]; then
   junitparser merge "$COMPILE_XML" "$RUN_XML" "${REPORT}.xml"
 else
   cp "$RUN_XML" "${REPORT}.xml"
+fi
+
+# One short launch per check of the harness counters; the merge gate legs have no time for it.
+if [[ "$GROUP" == 1 && "$PHASE" != compile && "${PIPELINE:-}" != merge_baseline ]]; then
+  pytest $PYTEST_RUN_EXTRA --perf-riscv-pmc=EX_INST_RET --perf-noc-counters=ALL --perf-router-counters=ALL --timeout=300 \
+    --junitxml="${REPORT}-counters-run.xml" test_riscv_pmc_count.py test_tile_counters_count.py
 fi
