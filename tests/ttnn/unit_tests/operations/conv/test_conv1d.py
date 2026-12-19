@@ -1039,6 +1039,94 @@ def test_conv1d_depthwise_subblock_deadlock(device):
     )
 
 
+def run_conv1d_depthwise_explicit_shard(device, shard_layout, memory_config=None, reshard=False):
+    """Run the #66774 repro: depthwise conv1d (groups == C, no bias) with an explicit shard layout."""
+    C, L, K = 64, 64, 3
+    torch.manual_seed(0)
+    torch_input_nlc = torch.randn(1, L, C, dtype=torch.bfloat16)
+    torch_weight = torch.randn(C, 1, K, dtype=torch.bfloat16)
+    result = ttnn.conv1d(
+        input_tensor=ttnn.from_torch(
+            torch_input_nlc,
+            ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG,
+        ),
+        weight_tensor=ttnn.from_torch(torch_weight, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT),
+        in_channels=C,
+        out_channels=C,
+        device=device,
+        kernel_size=K,
+        stride=1,
+        padding=1,
+        batch_size=1,
+        input_length=L,
+        groups=C,
+        conv_config=ttnn.Conv1dConfig(shard_layout=shard_layout, reshard_if_not_optimal=reshard),
+        return_output_dim=True,
+    )[0]
+    expected = torch.nn.functional.conv1d(torch_input_nlc.transpose(1, 2), torch_weight, padding=1, groups=C)
+    assert_with_pcc(expected.transpose(1, 2), ttnn.to_torch(result).reshape(1, L, C), 0.99)
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
+@pytest.mark.parametrize(
+    "shard_layout",
+    [ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.TensorMemoryLayout.WIDTH_SHARDED],
+    ids=["block_sharded", "width_sharded"],
+)
+def test_conv1d_depthwise_explicit_non_height_shard_rejected(device, expect_error, shard_layout):
+    """#66774: the depthwise kernels only handle height sharding. An explicit BLOCK_SHARDED layout
+    used to hang; WIDTH_SHARDED died on an unrelated assert. Both must fail up front and name the
+    supported layout."""
+    with expect_error(RuntimeError, "HEIGHT_SHARDED"):
+        run_conv1d_depthwise_explicit_shard(device, shard_layout)
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
+@pytest.mark.parametrize(
+    "shard_layout",
+    [ttnn.TensorMemoryLayout.HEIGHT_SHARDED, None],
+    ids=["height_sharded", "auto"],
+)
+def test_conv1d_depthwise_height_sharded_and_auto(device, shard_layout):
+    """Guard: the supported configurations (explicit HEIGHT_SHARDED and auto-shard, None) still
+    run the #66774 shape and match torch conv1d."""
+    C = 64
+    run_conv1d_route(
+        device,
+        batch_size=1,
+        in_channels=C,
+        out_channels=C,
+        input_length=64,
+        kernel_size=3,
+        stride=1,
+        padding=1,
+        groups=C,
+        shard_layout=shard_layout,
+    )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
+@pytest.mark.parametrize(
+    "strategy, grid",
+    [
+        (ttnn.ShardStrategy.BLOCK, ttnn.CoreGrid(x=2, y=2)),
+        (ttnn.ShardStrategy.WIDTH, ttnn.CoreGrid(x=2, y=1)),
+        (ttnn.ShardStrategy.HEIGHT, ttnn.CoreGrid(x=2, y=1)),
+    ],
+)
+def test_conv1d_depthwise_pre_sharded_input(device, expect_error, strategy, grid):
+    memory_config = ttnn.create_sharded_memory_config((1, 1, 64, 64), grid, strategy, ttnn.ShardOrientation.ROW_MAJOR)
+    if strategy == ttnn.ShardStrategy.HEIGHT:
+        run_conv1d_depthwise_explicit_shard(device, None, memory_config)
+    else:
+        with expect_error(RuntimeError, "HEIGHT_SHARDED"):
+            run_conv1d_depthwise_explicit_shard(device, None, memory_config)
+        run_conv1d_depthwise_explicit_shard(device, ttnn.TensorMemoryLayout.HEIGHT_SHARDED, memory_config, reshard=True)
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
 def test_conv1d_depthwise_default_route_long_seq(device):
