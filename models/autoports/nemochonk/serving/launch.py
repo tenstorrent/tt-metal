@@ -1018,7 +1018,7 @@ def command(args, directory):
         # Tekken V15 rejects request-level chat_template_kwargs. A native
         # renderer default preserves explicit top-level reasoning_effort.
         "--default-chat-template-kwargs",
-        json.dumps({"reasoning_effort": "low"}),
+        json.dumps({"reasoning_effort": "low", "enable_thinking": False}),
         "--reasoning-parser",
         "mistral",
         "--tool-call-parser",

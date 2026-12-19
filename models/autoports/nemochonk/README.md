@@ -109,9 +109,12 @@ curl --fail --silent --show-error http://127.0.0.1:8187/v1/chat/completions \
 ```
 
 The launcher also supports `/v1/completions`, streaming and automatic tool
-selection. Reasoning uses the native top-level `reasoning_effort` field with
-`low` as the default, plus `high` and `max`. Use `max` for the evaluation
-recipe. Reasoning consumes output tokens and can precede visible content.
+selection. Plain chat starts in the answer channel by default. The server
+prefills an empty `[THINK][/THINK]` block after the low-effort prompt,
+counted as two prompt tokens. For native reasoning set the top-level
+`reasoning_effort` to `low`, `high` or `max`. Use `max` for evaluation.
+Tool requests and assistant continuations retain native prompting.
+Generated reasoning consumes output tokens and can precede visible content.
 The default sampling values are temperature 1, top_p 1 and min_p 0.005.
 Eligible greedy and full-vocabulary requests use device sampling for
 the first token and decode. Structured responses, logprobs, penalties

@@ -104,7 +104,23 @@ def check():
     strict = [dict(type="function", function=dict(**function, strict=True))]
     text = tokenizer.apply_chat_template(messages, reasoning_effort="max")
     tool = tokenizer.apply_chat_template(messages, tools=auto, reasoning_effort="max")
+    native = {
+        effort: tokenizer.apply_chat_template(messages, reasoning_effort=effort) for effort in ("low", "high", "max")
+    }
     check_parser_cache(tokenizer)
+
+    def rendered(effort=None, **opts):
+        request = ChatCompletionRequest(messages=messages, reasoning_effort=effort, **opts)
+        params = request.build_chat_params(None, "auto").with_defaults(
+            {"reasoning_effort": "low", "enable_thinking": False}
+        )
+        return tokenizer.apply_chat_template(messages, **params.get_apply_chat_template_kwargs())
+
+    assert rendered() == [*native["low"], 34, 35]
+    assert rendered(add_generation_prompt=False) == native["low"]
+    for effort, ids in native.items():
+        assert rendered(effort) == ids
+    assert rendered() == [*native["low"], 34, 35]
     check_bytes(tokenizer)
     assert text == tokenizer.apply_chat_template(messages, reasoning_effort="max")
     assert tool == tokenizer.apply_chat_template(messages, tools=auto, reasoning_effort="max")

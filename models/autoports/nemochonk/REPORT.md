@@ -1,6 +1,10 @@
-Current item: Qualify C10 short and 4096 expert schedules together over HTTP | Started 2026-12-19T17:46:32Z | Next: Check early QK, tagged transfers and GDP precision | B1 32768 decode DRAM utilization: 75.466% unmarked 1797700653 (6.1885 ms, 30 steps), marked 76.205% 1797699270, prior 112-step unmarked 75.57% 1797690233
+Current item: Fix reasoning-only replies on the unchanged pinned API suite | Started 2026-12-19T17:51:07Z | Next: Frozen acceptance on one build | B1 32768 decode DRAM utilization: 75.466% unmarked 1797700653 (6.1885 ms, 30 steps)
 
 # NemoChonk Nano 95B A7B on QB2
+
+## Acceptance status
+
+**13/22 API tests passed** in the previous pinned run. Fixing nine failures takes priority over further tuning. Previous checkpoints reached **173.48 tokens/s at 44.87 ms TTFT** for 128 in and 128 out, **176/198 GPQA** and **62/100 SWE**. These come from separate builds. A single frozen acceptance run is pending. The standard FP32 checks passed, with two additional trajectory stress cases outside the bounds.
 
 ## Checkpoint at 17:00 UTC, 19 December
 
@@ -2372,3 +2376,12 @@ HTTP scoring handles prompt ingress exactly like each adapter run. Standard and 
 gdpgap17 .169 agent h through first delivery vs 1 h forecast, integration estimate .05 host h, board .03/.06 h for marked/unmarked. Three to seven readers forward their weights remotely. Reading the 20 packets takes at least 12.8 µs. The 17.72 µs observed tail includes a serial ~3.79 µs remote copy. Issue all reads, forward each consecutive pair or group of four as soon as its transaction completes and retain final write barrier. Estimated remote tail 14.46 µs. With QK replica release (isolated 1797677266 11.60→7.81 µs and 1797683601 11.63→8.27 µs) projected savings .052–.079 ms at B1 C32768. Compare gains mode 2, two delays past 50K cycles to check W2 contention. Only the 28 expert-adjacent GDP layers can move QK this way. CPU 28 offline objects with 12 byte-identical disabled pairs, 27 control and 54 new placements, 81 invalid cases, 1536 ASan/UBSan mock schedules and 251658240 bytes verified. Mock clock symbol conflict fixed. Multi-file formatter hit socket path limit in scratch. Apply repository checks to the patch.
 
 488+8 CPU checks, integration .026 h. Release profiles unchanged. HTTP candidate C10 includes the C9 schedules with the three residual helpers at 96K cycles, plus packet-low-16 at T128 and rank_block_push at T4096. Compared with the identical tail96 C9 control, isolated estimates .093 ms at 128, 3.99 ms at 4096 and 31.9 ms at 32768 if replicated. Require exact matched output IDs and no regressions on the accuracy gates. Estimate .015 h preparation, .055 h service. Offline CLI verification passed after converting optional million KV to bool for the planner. No real launch failed in this check.
+
+80f796cbfb9 queued tagged and early projection comparisons and C10. 1797702263 (.0647 h) pooled pilot with two lanes and fused rolling edges. All eight cache and 56 update/residual/normalization checks exact. First invocation of the timing report correctly rejected the incomplete last sample. Final paired rolling comparison saves −3559/−182/+1237/+1803/+1747/+1850/+2213/+1819 µs per layer at 0/32768/81920/196608/200704/262144/811008/1044480. Projected +3.5913 s saved over all 256 chunks by linear interpolation. Rank floor comparisons must use directly measured totals because of overlap. A special first-eight-chunk trace can save at most .228 s at the observed worst difference over 64 layer invocations. Keep one trace.
+
+
+### 19 December, 17:51 UTC · visible answers by default
+
+Vladan stopped speed tuning at 17:50 UTC. Job 1797702497 received SIGINT and is excluded. The supervisor logged the unclean exit and automatic QB2 reset at 17:50:43, released the snapshot and lock and all four device nodes were idle after the cooldown. No further queued speed experiments will run during acceptance.
+
+Estimate 0.25 h for the first fix and live suite. In the pinned renderer explicit effort sets enable_thinking. The launcher supplies false only as a default. For a new chat response without tools in that mode, append the two native empty reasoning markers to the rendered prompt. Native low, high and max requests keep the original token IDs, including both max-effort evals. The sampler, caps, stop processing, reasoning parser and upstream tests are unchanged. The expected effect is visible output within short caps without exposing reasoning. The server charges two additional prompt tokens.

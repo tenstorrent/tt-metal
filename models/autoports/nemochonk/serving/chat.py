@@ -93,6 +93,34 @@ def preserve_tekken_bytes(tokenizer_type, convert):
     tokenizer_type.convert_ids_to_tokens = pieces
 
 
+def direct_answer_prompt(tokenizer_type):
+    """Start plain chat in the answer channel when the caller omitted effort."""
+    original = tokenizer_type.apply_chat_template
+    if getattr(original, "_nemochonk", False):
+        return
+
+    @wraps(original)
+    def render(self, messages, tools=None, **kwargs):
+        prompt = original(self, messages, tools=tools, **kwargs)
+        # vLLM sets enable_thinking=True for every explicit Mistral effort.
+        # Prefill an empty reasoning block on new turns only. Doing this
+        # before scheduling charges the prompt, keeps stop matching and RNG
+        # on generated tokens and leaves the reasoning parser intact.
+        if (
+            kwargs.get("enable_thinking") is False
+            and kwargs.get("add_generation_prompt")
+            and not kwargs.get("continue_final_message")
+            and kwargs.get("tokenize", True)
+            and not tools
+        ):
+            vocab = self.get_vocab()
+            return [*prompt, vocab["[THINK]"], vocab["[/THINK]"]]
+        return prompt
+
+    render._nemochonk = True
+    tokenizer_type.apply_chat_template = render
+
+
 def install(*, parser_cache=True):
     # Only this launcher process changes. No on-disk package edits.
     from mistral_common.guidance.grammar_factory import GrammarFactory
@@ -100,6 +128,7 @@ def install(*, parser_cache=True):
     from vllm.parser.mistral import MistralParser
     from vllm.tokenizers.mistral import MistralTokenizer, tekken_convert_ids_to_tokens
 
+    direct_answer_prompt(MistralTokenizer)
     preserve_tekken_bytes(MistralTokenizer, tekken_convert_ids_to_tokens)
     patch_parser(MistralParser, ChatCompletionRequest, GrammarFactory)
     if parser_cache:
