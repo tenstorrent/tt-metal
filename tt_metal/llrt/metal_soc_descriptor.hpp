@@ -72,11 +72,16 @@ public:
     // the ports MRISC runs on (see blackhole_140_arch.yaml); nullopt keeps the pre-relocation one. On a
     // DRAM-harvested chip whose firmware places MRISC by translated position, views are numbered by
     // translated position, so view k has the same endpoints whichever channel is harvested.
+    // `dram_metadata_yaml_path` is the device descriptor YAML the DRAM views are read from; nullopt uses the one
+    // `other` was built from.
     metal_SocDescriptor(
         const SocDescriptor& other,
         const tt::BoardType& board_type,
         std::optional<uint32_t> mrisc_noc2axi_ports,
+        std::optional<std::string> dram_metadata_yaml_path = std::nullopt,
         std::optional<uint64_t> dram_view_size_limit = std::nullopt);
+
+    const std::string& get_dram_metadata_yaml_path() const { return dram_metadata_yaml_path_; }
 
     tt::tt_metal::CoreCoord get_preferred_worker_core_for_dram_view(int dram_view, uint8_t noc) const;
     tt::tt_metal::CoreCoord get_preferred_eth_core_for_dram_view(int dram_view, uint8_t noc) const;
@@ -158,6 +163,8 @@ private:
         size_t channel, const YAML::Node& dram_view, const char* eth_endpoint_key, const char* worker_endpoint_key);
     void generate_logical_eth_coords_mapping();
     void generate_physical_routing_to_profiler_flat_id();
+
+    std::string dram_metadata_yaml_path_;
 
     // Set by restrict_metal_dram_cores: the only DRAM cores get_metal_dram_cores returns, as TRANSLATED coords.
     std::optional<std::vector<tt::tt_metal::CoreCoord>> reserved_metal_dram_cores_;

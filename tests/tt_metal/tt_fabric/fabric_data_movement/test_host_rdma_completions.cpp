@@ -6,14 +6,73 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include "tt_metal/fabric/host_rdma/host_rdma_completions.hpp"
+#include "tt_metal/tt_fabric/host_rdma_driver/verification.hpp"
 
 namespace tt::tt_fabric::host_rdma {
 namespace {
+
+TEST(HostRdmaCompletions, DriverRequiresEveryPlannedSource) {
+    const auto local_index = [](uint64_t asic) -> std::optional<size_t> {
+        if (asic == 42) {
+            return 0;
+        }
+        return std::nullopt;
+    };
+    nlohmann::json plan = nlohmann::json::array();
+    EXPECT_THROW(driver::resolve_sources(plan, local_index), std::runtime_error);
+    plan.push_back({{"src_asic", 42}});
+    EXPECT_EQ(driver::resolve_sources(plan, local_index), std::vector<size_t>{0});
+    plan.push_back({{"src_asic", 7}});
+    EXPECT_THROW(driver::resolve_sources(plan, local_index), std::runtime_error);
+}
+
+TEST(HostRdmaCompletions, DriverRequiresExactReferenceData) {
+    std::string dir = (std::filesystem::temp_directory_path() / "host_rdma_XXXXXX").string();
+    ASSERT_NE(mkdtemp(dir.data()), nullptr);
+    const auto path = std::filesystem::path(dir) / "data_0.bin";
+    // A missing or short read must not look like a valid zero-filled transfer.
+    const std::vector<uint32_t> zeros(2, 0);
+    EXPECT_THROW(driver::read_reference(path, 8), std::runtime_error);
+    EXPECT_THROW(driver::write_reference(dir, zeros), std::runtime_error);
+    driver::write_reference(path, zeros);
+    EXPECT_EQ(driver::read_reference(path, 8), zeros);
+    EXPECT_THROW(driver::read_reference(path, 12), std::runtime_error);
+    EXPECT_THROW(driver::read_reference(path, 4), std::runtime_error);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(HostRdmaCompletions, DriverRequiresExactCountAcrossWrap) {
+    const driver::ExpectedWrites expected{.before = UINT32_MAX, .count = 1};
+    EXPECT_FALSE(expected.matches(UINT32_MAX));
+    EXPECT_TRUE(expected.matches(0));
+    EXPECT_FALSE(expected.matches(1));
+}
+
+TEST(HostRdmaCompletions, DriverRejectsInconsistentPlacementWithinDomain) {
+    std::map<DomainId, CompletionRegion> regions;
+    const ServiceInfo local{.domain = 3, .virtual_core = {17, 12}, .layout_addr = 0x1000};
+    ASSERT_TRUE(driver::register_completion_region(regions, local, local.completions()));
+    ServiceInfo remote = local;
+    remote.node.chip_id = 1;
+    EXPECT_TRUE(driver::register_completion_region(regions, remote, remote.completions()));
+    remote.virtual_core = {17, 23};
+    EXPECT_FALSE(driver::register_completion_region(regions, remote, local.completions()));
+    // The remote chip's map is internally consistent, but its seat differs from the source's.
+    EXPECT_FALSE(driver::register_completion_region(regions, remote, remote.completions()));
+    remote.domain = 4;
+    EXPECT_TRUE(driver::register_completion_region(regions, remote, remote.completions()));
+}
 
 TEST(HostRdmaCompletions, SlotsKeepOwnDomainAtZero) {
     CompletionSlots slots(/*own=*/7);
