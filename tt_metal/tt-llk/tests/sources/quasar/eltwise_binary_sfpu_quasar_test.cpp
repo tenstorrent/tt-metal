@@ -16,6 +16,9 @@
 //                            and all integer/float mul/div variants).
 //   * unpack_to_dest=false — UNPACK -> SrcA -> FPU datacopy -> Dest (required for
 //                            non-32-bit / MX block formats used by max/min).
+//
+// Tiles narrower than 32x32 (TEST_FACE_R_DIM, num_faces) run on the datacopy path only: unpack, datacopy
+// and pack take the tile's TensorShape and the SFPU addresses Dest tiles by SFPU_DST_TILE_SHAPE.
 
 #include <cstdint>
 
@@ -74,6 +77,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_passes      = LOOP_FACTOR * num_blocks;
     // Unpack-to-dest only: operands in different L1 formats come from separate buffers (runtime, for RUNTIME_FORMATS).
     const bool split_operands = formats.unpack_B_src != formats.unpack_A_src;
+    // The tile's TensorShape, which the buffer descriptor takes. The unpack and pack calls take the compile-time
+    // default for a 32x32 tile, so its loops build as before.
+    const ckernel::TensorShape runtime_tile_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
+    const ckernel::TensorShape& tile_shape =
+        SFPU_DST_TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32 ? ckernel::DEFAULT_TENSOR_SHAPE : runtime_tile_shape;
 
     {
         START_PERF_MEASURE("INIT")
@@ -83,15 +91,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_zero_dest_dvalid_handshake_for_unpack();
         }
 
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(
-            ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(runtime_tile_shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
         constexpr std::uint8_t bfd_unpack = ckernel::trisc::BFD_ID_UNP0;
         if constexpr (unpack_to_dest)
         {
             if (split_operands)
             {
-                ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(
-                    ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
+                ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(runtime_tile_shape, L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
             }
         }
 
@@ -114,8 +120,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(
-                bfd_unpack, ckernel::DEFAULT_TENSOR_SHAPE, tiles_per_block);
+            _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tile_shape, tiles_per_block);
         }
         PROFILER_SYNC();
     }
@@ -157,7 +162,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
                 else
                 {
-                    _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(l1_tile_idx, ckernel::DEFAULT_TENSOR_SHAPE);
+                    _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(l1_tile_idx, tile_shape);
                 }
                 if constexpr (unpack_to_dest && PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
@@ -190,9 +195,14 @@ using namespace ckernel::sfpu;
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
+    static_assert(VECTOR_MODE == VectorMode::RC || BCAST_DIM == BroadcastType::NONE, "VECTOR_MODE other than RC is swept only without broadcast");
     static_assert(
-        VECTOR_MODE == VectorMode::RC || (test_utils::quasar_binary_op_is_max_min(SFPU_BINARY_OPERATION) && BCAST_DIM == BroadcastType::NONE),
-        "VECTOR_MODE other than RC is swept only for non-broadcast max/min");
+        VECTOR_MODE == VectorMode::RC || test_utils::quasar_binary_op_is_max_min(SFPU_BINARY_OPERATION) ||
+            SFPU_DST_TILE_SHAPE != ckernel::trisc::DstTileShape::Tile32x32,
+        "VECTOR_MODE other than RC is swept only for max/min and for tiles narrower than 32x32");
+    static_assert(
+        SFPU_DST_TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32 || (!unpack_to_dest && BCAST_DIM == BroadcastType::NONE),
+        "tiles narrower than 32x32 run on the FPU datacopy path without broadcast");
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
@@ -291,7 +301,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     SFPU_SIGN_MAGNITUDE,
                     APPROX_MODE,
                     BCAST_DIM,
-                    ckernel::trisc::DstTileShape::Tile32x32, // the test stages and packs full 32x32 tiles
+                    SFPU_DST_TILE_SHAPE,
                     VECTOR_MODE>(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX, math_format);
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
@@ -332,6 +342,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t SRC1_TILE_IDX   = params.SRC1_TILE_IDX;
 #endif
     const std::uint32_t num_blocks = dest_section_count(TILE_CNT, binary_sfpu_tiles_per_block(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX));
+    // The tile's TensorShape, which the buffer descriptor takes. The unpack and pack calls take the compile-time
+    // default for a 32x32 tile, so its loops build as before.
+    const ckernel::TensorShape runtime_tile_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
+    const ckernel::TensorShape& tile_shape =
+        SFPU_DST_TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32 ? ckernel::DEFAULT_TENSOR_SHAPE : runtime_tile_shape;
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
@@ -346,12 +361,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_zero_dest_dvalid_handshake_for_pack();
         }
 
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
-            ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(runtime_tile_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
 
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*only the SFPU result tile*/);
+        _llk_pack_init_(bfd_pack, tile_shape, 1 /*only the SFPU result tile*/);
         PROFILER_SYNC();
     }
     {
@@ -365,7 +379,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     _llk_packer_wait_for_math_done_();
                 }
-                _llk_pack_(DST_TILE_IDX, pass % num_blocks /*tile index*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                _llk_pack_(DST_TILE_IDX, pass % num_blocks /*tile index*/, tile_shape);
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
                     _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();

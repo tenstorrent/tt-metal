@@ -1598,6 +1598,17 @@ class VECTOR_MODE(TemplateParameter):
 
 
 @dataclass
+class SFPU_DST_TILE_SHAPE(TemplateParameter):
+    """Dest tile shape a Quasar SFPU call addresses its operand tiles by (``ckernel::trisc::DstTileShape``)."""
+
+    sfpu_dst_tile_dims: tuple = (32, 32)
+
+    def convert_to_cpp(self) -> str:
+        rows, cols = self.sfpu_dst_tile_dims
+        return f"constexpr auto SFPU_DST_TILE_SHAPE = ckernel::trisc::DstTileShape::Tile32x{rows * cols // 32};"
+
+
+@dataclass
 class PERF_RUN_TYPE(TemplateParameter):
     perf_run_type: PerfRunType
 
