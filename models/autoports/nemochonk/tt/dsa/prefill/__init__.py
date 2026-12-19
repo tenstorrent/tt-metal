@@ -136,6 +136,7 @@ def bind(
     four_consume=False,
     share_short=False,
     local_kv=False,
+    spare_kv=False,
     local_index=0,
     kv_slots=0,
     fast_tiles=False,
@@ -445,6 +446,16 @@ def bind(
         )
     ]
 
+    if spare_kv:
+        assert local_kv and local_index and dual_sender and parallel_select and not kv_slots
+        assert not (cold_segments or multicast_index or share_cutoff or peer_index or overlay or probe is not None)
+        assert len(sems) == 7 and pos.shape[-1] <= 64 and (grid.x, grid.y) == (11, 10)
+        helpers = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n + 2, grid.x * grid.y)]
+        assert len(helpers) == 12 and not any(shared.contains(c) for c in helpers)
+        helpers_xy = [(c.x << 16) | c.y for c in map(mesh.worker_core_from_logical_core, helpers)]
+        helper_grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in helpers])
+        sems.append(ttnn.SemaphoreDescriptor(7, ttnn.CoreType.WORKER, staging.merge(helper_grid), 0))
+
     # Cache insertion completes on all cores before IQ or QK can start.
     # BRISC releases SORT and CUTOFF when it publishes IDS. TRISC reads
     # scores through softmax, then reuses the allocation for value tiles.
@@ -570,6 +581,11 @@ def bind(
                 )
             )
         target = shared if index == 9 else staging if index in (0, 1, 20) else cores
+        if spare_kv and index in (9, 0, 1):
+            # Common base addresses through INFO on workers and helpers.
+            target = target.merge(helper_grid)
+        elif spare_kv and index == 56:
+            target = helper_grid
         if dual_ring and index in (49, 50, 51, 52):
             target = loader_cores
         elif dual_ring and index in (39, 40):
@@ -655,6 +671,9 @@ def bind(
         # KV copies. Neither the CB high water nor DRAM capacity changes.
         cbs.append(cb(52, 48 if kv_slots == 4 else 64))
         cache_options.append(("LOCAL_KV", "1"))
+    if spare_kv:
+        cbs.append(cb(56, 320))
+        cache_options.append(("NEMO_SPARE_KV", "1"))
     if kv_pairs:
         cache_options.append(("KV_PAIRS", "1"))
     if qk_row or pv_row:
@@ -1085,6 +1104,7 @@ def bind(
                 rank,
                 exchange.sender_xy(i) if exchange else 0,
                 row_offset,
+                *([helpers_xy[i] if i < len(helpers_xy) else 0] if spare_kv else []),
                 *([sources[i]] if multicast_index else []),
                 *(stripe_xy if striped_tail and not relay_ring else []),
                 *([trace.buffer_address()] if probe is not None else []),
@@ -1105,6 +1125,19 @@ def bind(
                     kernel("write.cpp", rt[group], dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write), grid),
                 ]
             )
+        if spare_kv:
+            aux = ttnn.RuntimeArgs()
+            for i, c in enumerate(helpers):
+                aux[c.x][c.y] = [
+                    i,
+                    pos.buffer_address(),
+                    table.buffer_address(),
+                    kv.buffer_address(),
+                    row_offset,
+                    helpers_xy[i],
+                    *peers,
+                ]
+            kernels.append(kernel("spare_kv.cpp", aux, ttnn.ReaderConfigDescriptor(), helper_grid))
         if multicast_index:
             # Keep each loader on NCRISC. A second group of eight
             # readers for a shard uses the opposite NoC to the first.

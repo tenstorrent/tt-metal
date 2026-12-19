@@ -63,6 +63,7 @@ class DSA:
     four_consume = False
     share_short = False
     local_kv = False
+    spare_kv = False
     local_index = 0
     kv_slots = 0
     fast_tiles = False
@@ -368,6 +369,7 @@ class DSA:
                 four_consume=self.four_consume and parallel,
                 share_short=self.share_short and parallel,
                 local_kv=self.local_kv and parallel,
+                spare_kv=self.spare_kv and parallel,
                 local_index=self.local_index if parallel else 0,
                 kv_slots=self.kv_slots if parallel else 0,
                 sfpu_keys=self.sfpu_keys and parallel,

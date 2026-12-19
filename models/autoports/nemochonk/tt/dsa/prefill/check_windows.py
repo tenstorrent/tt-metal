@@ -88,6 +88,7 @@ def check(mesh, ckpt, args):
             pair.stage.stash_up = 0
             pair.stage.share_short = False
             pair.stage.local_kv = False
+            pair.stage.spare_kv = False
             pair.stage.local_index = 0
             pair.stage.kv_slots = 0
             pair.stage.fast_tiles = False
@@ -208,6 +209,9 @@ def check(mesh, ckpt, args):
         sibling.append(setup(rows, False, rolling=True))
     if args.paired_down:
         with patch.object(DSA, "retain_down", False):
+            sibling.append(setup(rows, False))
+    if args.paired_spares:
+        with patch.object(DSA, "spare_kv", False):
             sibling.append(setup(rows, False))
     if args.paired_consume:
         with patch.object(DSA, "four_consume", False):
@@ -335,6 +339,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_spares:
+                tests.append(("workers only", rows))
             elif args.paired_consume:
                 tests.append(("two consumers", rows))
             elif args.roll_six:
@@ -405,7 +411,25 @@ def main():
         action="store_true",
         help="Compare retained and streamed output weights at all standard prompt sizes",
     )
+    p.add_argument("--paired-spares", action="store_true", help="Time the original 96-way KV stripe beside --spare-kv")
     args = p.parse_args()
+    if args.paired_spares and (
+        args.paired_consume
+        or args.paired_down
+        or args.paired_scatter
+        or args.roll_six
+        or args.six_core
+        or args.time_pair
+        or args.parts
+        or args.compressed
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.spare_kv
+        or not DSA.local_kv
+        or not DSA.windows384
+        or DSA.long_shards
+    ):
+        p.error("--paired-spares needs --spare-kv on the standard BF16 T4096 layout without other probes")
     if args.paired_consume and (
         args.paired_down
         or args.paired_scatter

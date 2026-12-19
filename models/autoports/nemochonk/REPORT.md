@@ -1,4 +1,4 @@
-Current item: Bound lookahead near W2 panel deadlines and verify all 28 layers | Started 2026-12-19T03:25:40Z | Next: Queue actual route comparisons and classify GPQA halfway flags | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Stage historical KV on twelve unused DSA cores | Started 2026-12-19T03:26:56Z | Next: Check spare capacity and audit long eval progress | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2596,3 +2596,17 @@ and UBSan on lane_reuse.hpp matched all 32 panel marks, slot
 orders and group maps for 2,412 lane schedules including every
 FP32 layer's routes. 298 + 7 CPU tests passed. Queue the
 prefix32 control on both sides of the paired device test.
+
+03:27 UTC. T384 historical KV. 1797637019 at prefix 32384
+spent 362 µs gathering versus 237 µs on local rows. Two
+eight-layer traces project a 37.46%→9.84% miss rate with
+7,680 additional historical rows. This avoids ~109 µs peak
+DRAM traffic at ~15.4 µs of additional staging. Aim 25–65 µs
+per eligible window, 10–26 ms total at T32768. Conditional
+on end ≤32768 and available helpers. UBSan verified
+209,725,440 positions and 51,613,624 gather addresses,
+including short gaps. Existing CB0 address packets end
+before the independent PACK mailbox. .15 agent h within
+.7–1.2 estimated combined work plus .005 h review and
+.025 h expected device. Paired trace gate follows exact
+isolated transport. No release change.

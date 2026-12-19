@@ -241,6 +241,13 @@ void kernel_main() {
     noc_async_read_barrier();
 #endif
     cache_barrier(id);
+#ifdef NEMO_SPARE_KV
+    if (id < spare_kv::peers && live && spare_kv::active(skip_rows(start + live))) {
+        const auto xy = get_arg_val<uint32_t>(SENDER_ARG + 2);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(spare_kv::ready)), 1);
+        noc_async_atomic_barrier();
+    }
+#endif
 #if defined(SCAN_EVENTS) && defined(RELAY_RING)
     const auto setup_done = stamp();
 #endif

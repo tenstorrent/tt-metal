@@ -64,6 +64,7 @@ def main():
         "four_consume",
         "share_short",
         "local_kv",
+        "spare_kv",
         "fast_tiles",
         "fast_compact",
         "half_index",

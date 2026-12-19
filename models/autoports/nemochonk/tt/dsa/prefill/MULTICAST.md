@@ -1777,3 +1777,54 @@ override. Require matching heads, ordered IDs and caches. Compare
 `--paired-consume` after it to time both in one process. Estimated
 combined short-path effort 0.7–1.2 agent h. This index trial took
 0.24 agent h including CPU validation. No defaults changed.
+
+### Borrow twelve spare workers for historical K/V
+
+At prefix 32384 in 1797637019 the median 384-row gather took
+362 µs, versus about 237 µs with local rows. As a locality proxy,
+take 48 index queries per layer in each of 1797589892 and 1797603235
+and rescore against the first or last 16, 20, 24, 28 and 32 Ki keys
+before the captured window. Over eight layers the mean 2048-way
+selection missed 37.46% of the existing stripes and 9.84% with
+5120 extra leading and 2560 extra trailing rows. A 6144/1536 split
+was similar at 9.70%. These are host hit estimates for sliced histories.
+
+The 27.62 point delta removes about 55.6 MB of gather traffic per
+chip, equivalent to 109 µs at 512 GB/s. Staging adds up to 7.86 MB
+or 15.4 µs on that same model. At 43.2 GB/s per link the extra
+12 workers need at least 54 µs to serve the saved volume if both
+networks share it perfectly. Concentration on the last worker row
+and competition with the scan may matter more. Target 25–65 µs
+over each of about 50 eligible windows per layer, or 10–26 ms
+across the eight DSA layers of a cold 32768-token prompt.
+
+Opt in with `--spare-kv` on the BF16 local K/V layout with local
+index pages, 384 rows and two senders. The extra rows are entirely
+historical because the normal stripe covers the last 8192 tokens.
+After cache setup workers 0–11 each release a distinct helper.
+Each helper reads its stripe with at most 32 requests in flight,
+writes one 32-byte address packet per worker into its private
+slot in INFO and publishes after the write barrier. Both movers
+wait for all twelve arrivals before reading packets. Even a helper
+with an empty stripe publishes in this phase. For zero live rows
+or end positions outside 12289–32768, both sides skip the protocol.
+Missing rows use the existing page table and gather order. The
+first two CBs cover all helper and receiver cores, giving the
+packets a common address. The private source bases are explicit.
+
+The CPU mock ran the helper with dynamic and static metadata, empty
+and partial windows, randomized pages and unequal bases. All
+209725440 gap positions mapped as intended. Across both modes
+11352883 helper reads and 51613624 gather addresses matched under
+UBSan. Removing the extra grid, kernel, compile option and readiness
+counter recovered all 512 reference descriptors. Maximum CB storage
+at width 4224 remains 757760 bytes. Synthetic-argument Blackhole
+objects compiled with and without four-way score consumption.
+Network ordering, exactness and timings still require device tests.
+
+Run the 1797637019 layout with `--spare-kv --check-transport --profile`
+at prefixes 11904, 11905, 16384, 19584, 19585, 24576, 32384 and 32385.
+Then run 1797648161 with `--spare-kv` before the module name and
+`--paired-spares` after it. Require bitwise agreement of IDs, outputs
+and caches. This K/V trial took 0.15 agent h within the combined
+0.7–1.2 agent h short-path estimate.

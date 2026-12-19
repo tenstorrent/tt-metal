@@ -88,6 +88,9 @@ constexpr uint32_t staged_token(uint32_t flat, uint32_t skip) { return flat < RE
 constexpr uint32_t staged_index(uint32_t row, uint32_t skip) {
     return row < RESIDENT_PREFIX ? row : row < RESIDENT_PREFIX + skip ? RESIDENT : row - skip;
 }
+#ifdef NEMO_SPARE_KV
+#include "spare_kv.hpp"
+#endif
 inline uint64_t peer_kv(uint32_t flat) {
     const auto xy = get_arg_val<uint32_t>(9 + flat % WORKERS);
     return get_noc_addr(xy >> 16, xy & 65535, get_read_ptr(KV_ROWS) + flat / WORKERS * 1024);
@@ -153,6 +156,14 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
 #ifdef LOCAL_KV
     const auto info = get_read_ptr(INFO);
     const auto skip = skip_rows(words(info)[0] + valid_rows(info));
+#ifdef NEMO_SPARE_KV
+    if (spare_kv::active(skip)) {
+        // One arrival per helper. Both movers can observe the same
+        // count without resetting it, even if their gathers start apart.
+        noc_semaphore_wait(words(get_semaphore(spare_kv::ready)), spare_kv::peers);
+        invalidate_l1_cache();
+    }
+#endif
     // TEMP has 8 KiB for low address words, the page table, then
     // 8 KiB for high words. Each data mover owns half of each array.
     constexpr auto high_offset = 8192 + ((TABLE_BYTES + 2047) & ~2047u);
@@ -170,8 +181,19 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
             const auto row = count > TOP ? words(ids)[first + j] : first + j;
 #ifdef LOCAL_KV
             const auto flat = staged_index(row, skip);
+#ifdef NEMO_SPARE_KV
+            uint64_t src;
+            if (flat < RESIDENT) {
+                src = peer_kv(flat);
+            } else {
+                const auto extra = spare_kv::index(row, skip);
+                src = extra < spare_kv::capacity ? spare_kv::source(info, extra)
+                                                 : kv.get_noc_addr(table[row / block] * block + row % block);
+            }
+#else
             const auto src =
                 flat < RESIDENT ? peer_kv(flat) : kv.get_noc_addr(table[row / block] * block + row % block);
+#endif
             physical[k / 2 + j] = static_cast<uint32_t>(src);
             high[k / 2 + j] = src >> 32;
 #elif defined(RESIDENT_COMPACT)

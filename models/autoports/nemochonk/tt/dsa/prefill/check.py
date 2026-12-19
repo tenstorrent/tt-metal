@@ -181,6 +181,7 @@ def run(
     four_consume,
     share_short,
     local_kv,
+    spare_kv,
     local_index,
     kv_slots,
     fast_tiles,
@@ -422,6 +423,7 @@ def run(
         four_consume=four_consume,
         share_short=share_short,
         local_kv=local_kv,
+        spare_kv=spare_kv,
         local_index=local_index,
         kv_slots=kv_slots,
         fast_tiles=fast_tiles,
@@ -961,6 +963,7 @@ def check_case(mesh, args, ckpt, path):
                 a.four_consume,
                 a.share_short,
                 a.local_kv,
+                a.spare_kv,
                 a.local_index,
                 kv_slots,
                 fast_tiles,
@@ -1070,6 +1073,7 @@ def main():
     parser.add_argument("--four-consume", action="store_true")
     parser.add_argument("--share-short", action="store_true")
     parser.add_argument("--local-kv", action="store_true")
+    parser.add_argument("--spare-kv", action="store_true")
     parser.add_argument("--kv-slots", type=int, nargs="+", choices=(0, 2, 4), default=[0])
     parser.add_argument("--local-index", type=int, choices=(0, 1, 2, 4, 8), default=0)
     parser.add_argument("--fast-tiles", action="store_true")
