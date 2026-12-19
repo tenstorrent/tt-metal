@@ -14764,6 +14764,51 @@ one-bank-per-core probe (tcheda-glx-spm9) measures the uncoupled per-merge law a
 solved in one pass (stage 2 does not feed back into stage 1); an exact finite solve of the coupled tree equilibrium is
 open (its Jacobi map is antitone with gain > 1).
 
+**DOOR2 (2026-12-19): what the sources say about the router, and what rowp measured.**
+- The router's arbitration (WH/BH NOC_Specification, SharePoint PlatformArchitecture "CCE / WH-BH Documents"; BH NoC
+  deep-dive slides, SOC "Blackhole Documents/NOC"):
+  - Two steps. VC allocation is per packet: input ports contending for the same VC of one output are granted round
+    robin. Crossbar arbitration is per flit: round robin over the inputs and VCs that hold a VC.
+  - Priority applies only at VC allocation and only with NOC_CMD_ARB_PRIORITY > 0. We use 0, so plain round robin.
+  - The allocator is iSLIP-like: two round-robin stages (inputs, then outputs), and a pointer moves only on a winning
+    grant.
+  - Each input port has 64 buffer entries shared by its VCs: 1 dedicated per VC + 48 shared. "If 3 VCs blocked, the
+    remaining VCs operate at 1/16 BW".
+  - No source gives priority to through traffic over local injection. Round robin per merge stays the documented law.
+    The documented way doors are coupled is head-of-line blocking through the shared buffer pool.
+- Request VCs. tt-metal's noc_async_read / Noc::async_read default is the static request VC NOC_UNICAST_WRITE_VC = 1
+  for every bank. Only AMM_IN1_VCMAP (strips) and AMM_SP_VCMAP (sparse vc >= 1) put a bank on its own VC (bank & 3, or
+  noc::assign_vcs). So every door shares one request VC per NoC for: the 1D il tile read (TINY9), the in0 senders, and
+  every other plain read. The "banks 2 / 6 share VC 2" reading of TINY9 does not apply to that path. If the probe below
+  shows head-of-line blocking, a static per-bank request VC on the il path (as R2D6's 2D_I1VC did for the transposed 2D
+  strips) can remove the loss in the kernel instead of pricing it. The krn door audit must pass with fabric off and on.
+- rowp (295940) does not measure the per-merge law. Per-core zone breakdown (scratchpad/door2/py/zbrk.py,
+  door2/zbrk_rowp.txt):
+  - rpb: the weight-read stall (SP_RD + SP_ISS) is flat at 10-12 k on every core. The whole t20 spread is SP_RSV,
+    i.e. compute waiting on in0, and it follows the NCRISC I0_READ time. The in0 reads are NoC1, every bank, one
+    activation per row.
+  - rpa: the weight stall is large only for x >= 3 in rows 2-5 (median 95-196 k against 22-36 k elsewhere). But in0
+    gates every core's weight demand.
+  - So "x = 1, 2, 3 fastest at every door" is the in0 reads' column order:
+    x1 26 k, x10 37, x12 42, x2 43, x13-15 44-46, x3 48, x4-7 52-54 k.
+  - That order is qualitatively the order of round-robin depth in the NoC1 door rows 1 / 4 / 7 / 10 (requests go Y-,
+    then X-): x1 is the shallowest for the column-0 doors, x10 for the column-9 doors, and x4-7 are deep for both.
+- Offline cycle sim (scratchpad/door2/sim/nsim.cpp; NoC0 + NoC1, 8 static request VCs, private or shared buffers,
+  round robin / through priority / NIU priority, one channel per bank for both NoCs' doors):
+  - For rowp's in0 readers, round robin with saturated windows gives the geometric parking-lot spread (1, 0.52, 0.28,
+    ...). Measured is 1 to 0.49.
+  - Windows of about 4 pages reproduce x1 > x2 > x3..7 (0.94, 0.75, 0.65) but put x10-15 at about 1.0 (measured
+    0.58-0.72). The likely missing mechanism is on the response side: NoC1 response row links west of column 9, not
+    modelled.
+  - Through priority (ARB 1) and plain round robin differ little in every regime that fits. rowp cannot separate them.
+  - tree_node's port rule stays as DOOR1 left it: no law is validated.
+- Probe 296207 (tcheda-glx-door2; scripts /data/tcheda/ibwx/door2_scripts): TINY9's 1D il cells plus probe-only
+  kernels that put the il reads on static VC bank & 3 (kernB) or (b ^ b >> 2) & 3 (kernC). Arms:
+  - one reader per door (N 256, p1): one sequential stream per bank;
+  - 8 readers per door: p1i32, p1i8, p2i16.
+  The arms separate GDDR row locality from request-VC head-of-line blocking: TINY9's bank 6 at 0.876 of the channel
+  rate.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
