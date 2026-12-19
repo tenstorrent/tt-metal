@@ -70,6 +70,43 @@ def cases():
     return out
 
 
+def packed_step(mesh, h):
+    """One all-gather (LocalTopK packed output): the TTSampling step (eager) draws the same tokens as with two, over
+    10 parameter/logit sets (grammar on); then the traced step time with one and with two."""
+    s = h.s
+    lt = s.local_topk
+    assert isinstance(lt, LocalTopK) and s.candidate_stage is not None
+    g = torch.Generator().manual_seed(41)
+    allowed = torch.ones(ROWS, V, dtype=torch.bool)
+    allowed[:16, torch.randperm(V, generator=g)[:2000]] = False
+    s.update_grammar_bitmask(pack(allowed))
+    same = True
+    for it in range(10):
+        x = torch.randn(ROWS, V, generator=g) * 2.0
+        x[:, torch.randint(0, V, (64,), generator=g)] += 6.0
+        k = torch.randint(1, 33, (ROWS,), generator=g).tolist()
+        p = [0.5 + 0.5 * float(v) for v in torch.rand(ROWS, generator=g)]
+        temp = [0.0 if r % 5 == 0 else 0.6 + float(v) for r, v in enumerate(torch.rand(ROWS, generator=g))]
+        toks = []
+        for packed in (False, True):
+            lt.packed = packed
+            h.set_logits(x)
+            h.set_params(k, p, temp, [0.0] * ROWS, list(range(1000 + it * ROWS, 1000 + (it + 1) * ROWS)))
+            s(h.logits, tt_out_tok=h.tok, apply_grammar=True)
+            toks.append(ttnn.to_torch(h.tok, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).reshape(-1))
+        same &= torch.equal(toks[0], toks[1])
+    check(same, "TTSampling step with one all-gather draws the same tokens as with two (10 sets, all chips)")
+    h.set_logits(torch.randn(ROWS, V, generator=g) * 2.0)
+    h.set_params([32] * ROWS, [1.0] * ROWS, [1.0] * ROWS, [0.005] * ROWS, list(range(ROWS)), watch=[1.0] * ROWS)
+    res = {}
+    for packed in (False, True):
+        lt.packed = packed
+        res["one all-gather" if packed else "two all-gathers"] = timed(
+            mesh, lambda: s(h.logits, tt_out_tok=h.tok, apply_grammar=False))
+    lt.packed = False
+    print("TIME step without grammar: " + "  ".join(f"{k} {us:.1f} us" for k, us in res.items()), flush=True)
+
+
 def fold_cases(mesh, h):
     """Grammar fold (FoldedMask -> LocalTopK with TK_MASK): LocalTopK on the raw logits with the pending packed mask ==
     torch.topk of the masked shards; the logits in DRAM stay unmasked."""
@@ -159,6 +196,14 @@ def main():
             distinct = all(len(set(ii[r, c].tolist())) == K for r in range(ROWS) for c in range(4))
             check(vals and ptr and distinct, f"{name}: values == torch.topk (sorted) {vals}, indices point at them "
                   f"{ptr}, distinct {distinct}")
+            if topk.version == 3:  # packed output (NEMOCHONK_SAMPLER_AG=one): tile 0 values, tile 1 index bits
+                pk, none = topk(x, packed=True)
+                pp = ttnn.to_torch(pk, mesh_composer=comp).reshape(ROWS, 4, 2 * K)
+                ttnn.deallocate(pk)
+                pv = pp[..., :K].float()
+                pi = pp[..., K:].contiguous().view(torch.int16).to(torch.int64) & 0xFFFF
+                check(none is None and torch.equal(pv, vv) and torch.equal(pi, ii),
+                      f"{name}: packed output == values and indices (bit-exact)")
             if not vals:
                 bad = (vv != want).nonzero().tolist()[:4]
                 print("   first mismatches (row, chip, rank):", bad,
@@ -178,6 +223,7 @@ def main():
         h = Harness(mesh, cand=32)
         s = h.s
         if os.environ.get("NEMOCHONK_SAMPLER_TOPK_WRITER", "3") == "3":
+            packed_step(mesh, h)
             fold_cases(mesh, h)
         g = torch.Generator().manual_seed(3)
         h.set_logits(torch.randn(ROWS, V, generator=g) * 2.0)

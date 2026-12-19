@@ -1524,17 +1524,30 @@ class TTSampling(LightweightModule):
             use_routed_topk = self.sub_core_grid_topk is None and topk_would_route_to_large_indices(
                 x_bf16, self.max_top_k
             )
-            topk_values, topk_indices = self.local_topk(x_bf16, self.max_top_k) if self.local_topk else ttnn.topk(
-                x_bf16,
-                k=self.max_top_k,
-                dim=-1,
-                sub_core_grids=self.sub_core_grid_topk,
-                # _topk_stable is False: the fast unstable network is used and
-                # _adjust_values_for_tiebreak guarantees the greedy pick. The routed-topk
-                # relax (unstable where the call would take the BH topk_large_indices
-                # composite) is kept so re-enabling stable stays a one-line change.
-                stable=False if use_routed_topk else self._topk_stable,
+            # A local_topk with a true `packed` attribute, when the candidate stage consumes its output, is called with
+            # packed=True and returns (values and indices in one bf16 tensor [1,1,B,2k]: tile 2t values, 2t + 1 the
+            # uint16 index bits, None): one all-gather instead of two; candidate_stage(gathered, None) reads it.
+            packed_topk = (
+                self.local_topk is not None
+                and getattr(self.local_topk, "packed", False)
+                and self.candidate_stage is not None
+                and not self.log_probs_calculator.enable_log_probs
+                and self.sampling_memory_config == ttnn.DRAM_MEMORY_CONFIG
             )
+            if packed_topk:
+                topk_values, topk_indices = self.local_topk(x_bf16, self.max_top_k, packed=True)
+            else:
+                topk_values, topk_indices = self.local_topk(x_bf16, self.max_top_k) if self.local_topk else ttnn.topk(
+                    x_bf16,
+                    k=self.max_top_k,
+                    dim=-1,
+                    sub_core_grids=self.sub_core_grid_topk,
+                    # _topk_stable is False: the fast unstable network is used and
+                    # _adjust_values_for_tiebreak guarantees the greedy pick. The routed-topk
+                    # relax (unstable where the call would take the BH topk_large_indices
+                    # composite) is kept so re-enabling stable stays a one-line change.
+                    stable=False if use_routed_topk else self._topk_stable,
+                )
 
             # For 1D meshes use `cluster_axis=None`. For 2D meshes, use the configured gather axis.
             sampling_cluster_axis = self._get_sampling_cluster_axis()
@@ -1565,16 +1578,19 @@ class TTSampling(LightweightModule):
             else:
                 topk_values_gathered_bf16_interleaved = topk_values_gathered
 
-            # Gather top-k indices across all devices
-            topk_indices_gathered = self._perform_all_gather(
-                topk_indices,
-                dim=3,
-                cluster_axis=sampling_cluster_axis,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                num_links=self.num_gather_links,
-                buffer_key="SAMPLING_INDICES",
-            )
-            ttnn.deallocate(topk_indices)
+            # Gather top-k indices across all devices (packed_topk: they travelled with the values)
+            if packed_topk:
+                topk_indices_gathered = None
+            else:
+                topk_indices_gathered = self._perform_all_gather(
+                    topk_indices,
+                    dim=3,
+                    cluster_axis=sampling_cluster_axis,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    num_links=self.num_gather_links,
+                    buffer_key="SAMPLING_INDICES",
+                )
+                ttnn.deallocate(topk_indices)
 
         # Convert indices to appropriate data types
 
@@ -1583,14 +1599,16 @@ class TTSampling(LightweightModule):
                 # the stage also draws the token (k_tensor, p_tensor, temp_tensor, seeds_tt_tensor) into tt_out_tok
                 tt_out_tok = self.candidate_stage.draw(topk_values_gathered_bf16_interleaved, topk_indices_gathered,
                                                        tt_out_tok)
-                ttnn.deallocate(topk_indices_gathered)
+                if topk_indices_gathered is not None:
+                    ttnn.deallocate(topk_indices_gathered)
                 ttnn.deallocate(topk_values_gathered_bf16_interleaved)
                 self.tt_log_probs = None
                 return tt_out_tok, None
             sampling_values, topk_global_indices_interleaved_untilised = self.candidate_stage(
                 topk_values_gathered_bf16_interleaved, topk_indices_gathered
             )
-            ttnn.deallocate(topk_indices_gathered)
+            if topk_indices_gathered is not None:
+                ttnn.deallocate(topk_indices_gathered)
             ttnn.manual_seed(
                 seeds=self.seeds_tt_tensor, user_ids=self.user_ids_tt_tensor, sub_core_grids=self._sampling_sub_core_grids
             )

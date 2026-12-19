@@ -25,6 +25,8 @@
 //   draw     U = 24-bit hash of the row's seed (seeds[r]; no row id, so a seeded request draws the same wherever it
 //            sits in the batch); the first kept rank with cum_i * 2^24 > U * cum_kept. Every chip computes the same
 //            token from its replicated copies.
+// CAND_PACKED (sampler_fast NEMOCHONK_SAMPLER_AG=one): vals is LocalTopK's packed output gathered once, bf16 TILE
+// [32, 2C]: tile 2t holds shard t's values, tile 2t + 1 its uint16 indices (bits); idx is unused, ib = 2.
 // Params (DRAM interleaved, row major, one page each): k uint32 [32], p bf16 [32], 1/T bf16 [32], seeds uint32 [32];
 // tokens uint32 [32] (one page).
 #include "api/dataflow/dataflow_api.h"
@@ -172,9 +174,15 @@ void kernel_main() {
     for (uint32_t t = 0; t < CT; ++t) {
         for (uint32_t h = 0; h < 2; ++h) {
             const uint32_t ov = elem_off(r, 16 * h, 2) & ~(A - 1);
+#ifdef CAND_PACKED  // one gathered bf16 tensor: tile 2t = values of shard t, tile 2t + 1 = its uint16 indices
+            noc_async_read(gv.get_noc_addr(2 * t, ov), s_vals + (t * 2 + h) * A, A);
+            const uint32_t oi = elem_off(r, 16 * h, ib) & ~(A - 1);
+            noc_async_read(gv.get_noc_addr(2 * t + 1, oi), s_idx + (t * 2 + h) * A, A);
+#else
             noc_async_read(gv.get_noc_addr(t, ov), s_vals + (t * 2 + h) * A, A);
             const uint32_t oi = elem_off(r, 16 * h, ib) & ~(A - 1);
             noc_async_read(gi.get_noc_addr(t, oi), s_idx + (t * 2 + h) * A, A);
+#endif
         }
     }
     const uint32_t of32 = elem_off(r, 0, 4);  // 64 B aligned: (r & 15) * 64

@@ -138,7 +138,11 @@ void kernel_main() {
     const InterleavedAddrGen<true> gi = {.bank_base_address = out_i_addr, .page_size = TILE};
     for (uint32_t h = 0; h < 2; ++h) {
         noc_async_write(ov + h * 32, gv.get_noc_addr(0, elem_off(r, 16 * h)), 32);
+#ifdef TK_PACKED  // one output bf16 [32, 64]: tile 0 values, tile 1 the indices' uint16 bits (out_i address = out_v)
+        noc_async_write(ov + 64 + h * 32, gi.get_noc_addr(1, elem_off(r, 16 * h)), 32);
+#else
         noc_async_write(ov + 64 + h * 32, gi.get_noc_addr(0, elem_off(r, 16 * h)), 32);
+#endif
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();

@@ -97,7 +97,7 @@ class CandidateStage:
         # draws=True: TTSampling calls self.draw (the token is drawn in this program; no manual_seed + ttnn.sampling)
         self.draws = draws
 
-    def _program(self, CT, ib, draw=False):
+    def _program(self, CT, ib, draw=False, packed=False):
         cores = [ttnn.CoreCoord(x, y) for y in range(self.cy) for x in range(self.cx)]
         rs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.cx - 1, self.cy - 1))])
         # [vals][idx][5 column chunks][out vals][out idx, 64 B rounded][4 param chunks + token chunk (draw)]
@@ -111,28 +111,33 @@ class CandidateStage:
             kernels.append(ttnn.KernelDescriptor(
                 kernel_source=str(KDIR / "cand.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=rs, compile_time_args=[], named_compile_time_args=[],
-                defines=[("CAND_DRAW", "1")] if draw else [], runtime_args=rt,
+                defines=([("CAND_DRAW", "1")] if draw else []) + ([("CAND_PACKED", "1")] if packed else []),
+                runtime_args=rt,
                 common_runtime_args=[0] * (18 if draw else 13),
                 config=ttnn.DataMovementConfigDescriptor(processor=proc, noc=noc)))
         return kernels, [cb]
 
     def _run(self, values, indices, out_v, out_i, draw_args):
         s = self.s
-        C = values.padded_shape[-1]
-        assert values.padded_shape[-2] == ROWS and C % 32 == 0 and tuple(indices.padded_shape) == tuple(values.padded_shape)
-        assert values.dtype == ttnn.bfloat16 and values.layout == ttnn.TILE_LAYOUT and indices.layout == ttnn.TILE_LAYOUT
-        assert indices.dtype in (ttnn.uint16, ttnn.uint32, ttnn.int32), indices.dtype
+        packed = indices is None  # LocalTopK packed output gathered once: tile 2t values, 2t + 1 uint16 index bits
+        C = values.padded_shape[-1] // (2 if packed else 1)
+        assert values.padded_shape[-2] == ROWS and C % 32 == 0
+        assert values.dtype == ttnn.bfloat16 and values.layout == ttnn.TILE_LAYOUT
+        if not packed:
+            assert tuple(indices.padded_shape) == tuple(values.padded_shape) and indices.layout == ttnn.TILE_LAYOUT
+            assert indices.dtype in (ttnn.uint16, ttnn.uint32, ttnn.int32), indices.dtype
         assert s.min_p_offset_tensor is not None, "CandidateStage needs enable_min_p()"
-        ib = 2 if indices.dtype == ttnn.uint16 else 4
+        ib = 2 if packed or indices.dtype == ttnn.uint16 else 4
         CT = C // 32
         nshards = C // s.max_top_k
-        key = (CT, ib, draw_args is not None)
+        key = (CT, ib, draw_args is not None, packed)
         if key not in self._pd:
-            self._pd[key] = self._program(CT, ib, draw=draw_args is not None)
+            self._pd[key] = self._program(CT, ib, draw=draw_args is not None, packed=packed)
         kernels, cbs = self._pd[key]
         cols = (s.min_p_offset_tensor, s.min_p_watch, s.min_p_watch_steps, s.min_p_bound_hits, s._greedy_col)
         outs = [t for t in (out_v, out_i) if t is not None]
-        common = [values.buffer_address(), indices.buffer_address(), ib, CT] + [t.buffer_address() for t in cols] + [
+        common = [values.buffer_address(), (values if packed else indices).buffer_address(), ib, CT] + [
+            t.buffer_address() for t in cols] + [
             out_v.buffer_address() if out_v is not None else 0, out_i.buffer_address() if out_i is not None else 0,
             s.padded_vocab_size // nshards, s.max_top_k]
         if draw_args is not None:  # CAND_DRAW build: k, p, 1/T, seeds, tokens
@@ -141,12 +146,15 @@ class CandidateStage:
         assert len(common) == (18 if draw_args is not None else 13)
         for k in kernels:
             k.common_runtime_args = common
-        ttnn.generic_op([values, indices, *cols, *outs], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+        ins = [values] if packed else [values, indices]
+        ttnn.generic_op([*ins, *cols, *outs], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
 
     def __call__(self, values, indices):
-        out_v = ttnn.allocate_tensor_on_device(values.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
+        """indices None: values is LocalTopK's packed output gathered (bf16 [1,1,32,2C])."""
+        shape = values.shape if indices is not None else ttnn.Shape([1, 1, ROWS, values.padded_shape[-1] // 2])
+        out_v = ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
                                                ttnn.DRAM_MEMORY_CONFIG)
-        out_i = ttnn.allocate_tensor_on_device(values.shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh,
+        out_i = ttnn.allocate_tensor_on_device(shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh,
                                                ttnn.DRAM_MEMORY_CONFIG)
         self._run(values, indices, out_v, out_i, None)
         return out_v, out_i
@@ -189,8 +197,11 @@ class LocalTopK:
         assert self.version in (1, 2, 3), self.version
         # grammar fold (FoldedMask, version 3 only): the packed mask the next call applies (consumed by that call)
         self.pending_mask = None
+        # TTSampling may call (x, k, packed=True) -> (values and indices in one bf16 [1,1,32,64], None), gathered once
+        # (NEMOCHONK_SAMPLER_AG=one, version 3 only; opt-in until its device check passes)
+        self.packed = ag_one_enabled() and self.version == 3
 
-    def _program(self, tiles, masked=False):
+    def _program(self, tiles, masked=False, packed=False):
         G = self.G
         n = tiles // G
         assert tiles % G == 0 and n % 8 == 0, (tiles, G)
@@ -204,7 +215,7 @@ class LocalTopK:
 
         stage = -(-ROWS * n * 2 // TILE)
         land = -(-G * n * 2 // TILE)
-        assert not masked or self.version == 3
+        assert not (masked or packed) or self.version == 3
         # TK_MASK: merge scratch + 2 KB of mask chunks (4 pages), CB 6 = the reader's mask block (32 rows x n words)
         cbs = [cb(0, 16), cb(1, 1), cb(2, n), cb(3, stage), cb(4, land), cb(5, 4 if masked else 3)]
         if masked:
@@ -231,13 +242,14 @@ class LocalTopK:
         # NEMOCHONK_SAMPLER_TOPK_WRITER=2 / 1 select the earlier merges
         writer = {1: "topk_writer.cpp", 2: "topk_writer2.cpp", 3: "topk_writer3.cpp"}[self.version]
         wr = kd(writer, [(c, [i] + merge) for i, c in enumerate(cores)], 5 + masked,
-                dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1), mdef)
+                dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
+                mdef + ([("TK_PACKED", "1")] if packed else []))
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False,
                                           math_approx_mode=False)
         cp = kd("topk_compute.cpp", [(c, []) for c in cores], 1, cc)
         return [rd, wr, cp], cbs, sems, n
 
-    def __call__(self, x, k=32):
+    def __call__(self, x, k=32, packed=False):
         assert k == 32, k
         W = x.padded_shape[-1]
         assert x.padded_shape[-2] == ROWS and x.dtype == ttnn.bfloat16 and x.layout == ttnn.TILE_LAYOUT
@@ -251,20 +263,33 @@ class LocalTopK:
             assert mask.dtype == ttnn.int32 and mask.layout == ttnn.ROW_MAJOR_LAYOUT
             mmc = mask.memory_config()
             assert mmc.buffer_type == ttnn.BufferType.DRAM and mmc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
-        key = (tiles, mask is not None)
+        key = (tiles, mask is not None, packed)
         if key not in self._pd:
-            self._pd[key] = self._program(tiles, masked=mask is not None)
+            self._pd[key] = self._program(tiles, masked=mask is not None, packed=packed)
         (rd, wr, cp), cbs, sems, n = self._pd[key]
-        shape = ttnn.Shape([1, 1, ROWS, 32])
-        out_v = ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
-        out_i = ttnn.allocate_tensor_on_device(shape, ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        if packed:
+            out_v = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, ROWS, 64]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                                   self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+            out_i = None
+        else:
+            shape = ttnn.Shape([1, 1, ROWS, 32])
+            out_v = ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
+                                                   ttnn.DRAM_MEMORY_CONFIG)
+            out_i = ttnn.allocate_tensor_on_device(shape, ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh,
+                                                   ttnn.DRAM_MEMORY_CONFIG)
+        oi = out_v if packed else out_i
         madd = [mask.buffer_address()] if mask is not None else []
         rd.common_runtime_args = [x.buffer_address(), n] + ([self.G] if self.version == 3 else []) + madd
-        wr.common_runtime_args = [n, self.G, x.buffer_address(), out_v.buffer_address(), out_i.buffer_address()] + madd
+        wr.common_runtime_args = [n, self.G, x.buffer_address(), out_v.buffer_address(), oi.buffer_address()] + madd
         cp.common_runtime_args = [n]
-        ttnn.generic_op([x, out_v, out_i] + ([mask] if mask is not None else []),
+        ttnn.generic_op([x, out_v] + ([] if packed else [out_i]) + ([mask] if mask is not None else []),
                         ttnn.ProgramDescriptor(kernels=[rd, wr, cp], semaphores=sems, cbs=cbs))
         return out_v, out_i
+
+
+def ag_one_enabled() -> bool:
+    # NEMOCHONK_SAMPLER_AG=one: LocalTopK values + indices in one tensor, one all-gather (opt-in)
+    return os.environ.get("NEMOCHONK_SAMPLER_AG", "two") == "one"
 
 
 def topk_enabled() -> bool:
