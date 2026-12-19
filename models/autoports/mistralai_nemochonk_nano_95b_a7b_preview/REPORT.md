@@ -262,6 +262,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 04:1xZ prefill_bound (4017a54, B=16 generator, prefill + first sample): host enqueue + sync vs traced device-only:
+  128 tok 83.2 / 79.0 ms (2701 ttnn ops, ~29 us per op on device), 512 126 / 128 ms, 2048 262 / 264 ms,
+  8192 830 / 829 ms. Prefill is op-count bound at short lengths, not host-bound: per-shape traced prefill would
+  save ~4 ms (not built). A 16 x 128 served burst costs ~1.33 s (16 per-row calls); hybrid batched rows (token-wise
+  parts over all rows, mixers per row) bound ~0.55 s (framework, opt-in, after the RC check); varlen mixers would
+  take it to ~0.3 s. Then the op-count cut (residual 175, MoE glue ~830, all_reduce ~270 calls per row).
 - 04:0xZ mqa_kringt (b7402ade271): kring cost per MQA layer: b1 32K +1.4 us, b1 1M +19.9 (cause: page-table load
   of the whole row in serial 4 KB reads; fixed in 8b918ab2e9d, opt-in), B=16 32K +22.8 us (~0.18 ms/step,
   unexplained, being split by mqa_kringd). Without kring the 1M build does not fit (B=16 1M: L1 clash), so the
