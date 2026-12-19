@@ -2598,9 +2598,11 @@ uint32_t ProgramImpl::add_dataflow_buffer(
     return dfb->id;
 }
 
-void ProgramImpl::validate_dataflow_buffer_noc_api_version() const {
-    const auto& context = MetalContext::instance(context_id_);
-    if (!context.hal().has_tile_counter_registers() || context.rtoptions().get_quasar_noc_api_version() != 1) {
+void ProgramImpl::validate_dataflow_buffer_noc_api_version(ContextId device_context_id) const {
+    const auto& context = MetalContext::instance(device_context_id);
+    // An ATT map selects NOC API v3 whatever the version option says.
+    if (!context.hal().has_tile_counter_registers() || context.rtoptions().get_quasar_noc_api_version() != 1 ||
+        context.rtoptions().get_noc_att_map().has_value()) {
         return;
     }
     // NOC API v1 sends implicit-sync reads and writes as NIU commands, whose txn id is 4 bits, so a response counts

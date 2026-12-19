@@ -546,8 +546,9 @@ TEST_F(UnitMeshFixture, DfbImplicitSyncRejectedOnNocApiV1) {
     if (this->device().arch() != ARCH::QUASAR) {
         GTEST_SKIP() << "Quasar-only NOC API version";
     }
-    if (MetalContext::instance().rtoptions().get_quasar_noc_api_version() != 1) {
-        GTEST_SKIP() << "Needs TT_METAL_QUASAR_NOC_API_VERSION=1";
+    const auto& rtoptions = MetalContext::instance().rtoptions();
+    if (rtoptions.get_quasar_noc_api_version() != 1 || rtoptions.get_noc_att_map().has_value()) {
+        GTEST_SKIP() << "Needs TT_METAL_QUASAR_NOC_API_VERSION=1 with no ATT map";
     }
     struct Case {
         const char* name;
