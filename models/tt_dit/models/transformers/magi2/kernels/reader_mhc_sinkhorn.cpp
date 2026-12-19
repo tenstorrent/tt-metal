@@ -6,7 +6,8 @@
 // h (common arg 0) into cb_cp and the row maxima mx (common arg 3, [.., T, 1] fp32) into cb_mm; the compute kernel
 // makes exp(h - mx) itself. A unit is half a token-tile: unit u = token-tile u / 2, its rows 16 * (u % 2) ... + 15
 // (face 2 * (u % 2)) read into face 0 of the CB page; the CB pages' other faces are zeroed once here and never
-// written again.
+// written again. SK_ROW_MAX: the row maxima are not read but made here from the logits (the max over columns
+// 0 ... 15 of each row, column 0 of the cb_mm page; exact, as MHCSinkhorn.row_max).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -58,9 +59,31 @@ void kernel_main() {
         const uint32_t r = u >> 1, off = (u & 1) * 2 * FACE;
         cbmm.reserve_back(1);
         cbcp.reserve_back(1);
+#ifdef SK_ROW_MAX
+        noc_async_read(s_m.get_noc_addr(r, off), get_write_ptr(cb_cp), FACE);
+        noc_async_read_barrier();
+        {
+            // fp32 order on the bit patterns: negative values reversed (no FPU on this core)
+            volatile tt_l1_ptr uint32_t* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_cp));
+            volatile tt_l1_ptr uint32_t* mx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_mm));
+            for (uint32_t t = 0; t < 16; ++t) {
+                uint32_t best = h[t * 16], best_key = (best & 0x80000000u) ? ~best : (best | 0x80000000u);
+                for (uint32_t c = 1; c < 16; ++c) {
+                    const uint32_t b = h[t * 16 + c];
+                    const uint32_t key = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+                    if (key > best_key) {
+                        best_key = key;
+                        best = b;
+                    }
+                }
+                mx[t * 16] = best;
+            }
+        }
+#else
         noc_async_read(s_mm.get_noc_addr(r, off), get_write_ptr(cb_mm), FACE);
         noc_async_read(s_m.get_noc_addr(r, off), get_write_ptr(cb_cp), FACE);
         noc_async_read_barrier();
+#endif
         cbmm.push_back(1);
         cbcp.push_back(1);
     }

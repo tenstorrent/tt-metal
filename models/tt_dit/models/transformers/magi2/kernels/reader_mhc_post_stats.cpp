@@ -4,9 +4,9 @@
 
 // MAGI-2 mHC post mix + the new streams' statistics (mhc_stats.mhc_post_stats). Core (q, j) owns column chunk q (CC
 // column tiles of each stream) and the row tiles r = j, j + J, ... Once: the phi rows of its chunk, in the compute
-// kernel's order (o, cl, w): page ((o * CT + q * CC + cl) * WT + w). Per row tile: the coefficient column tiles (as
-// reader_mhc_mix.cpp: h_res row-major from `comb`, then h_post from `post` at column POST_OFF); per column c of the
-// chunk: the N stream tiles x[r, i, c] and y[r, c].
+// kernel's order (o, cl, w): page ((o * CT + q * CC + cl) * WT + w). Per row tile: the N + 1 compact coefficient
+// tiles (h_res row-major from `comb`, h_post from `post` at column POST_OFF); per column c of the chunk: the N stream
+// tiles x[r, i, c] and y[r, c].
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -44,8 +44,8 @@ void kernel_main() {
     constexpr auto comb_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
     constexpr auto post_args = TensorAccessorArgs<comb_args.next_compile_time_args_offset()>();
     constexpr auto phi_args = TensorAccessorArgs<post_args.next_compile_time_args_offset()>();
-    constexpr uint32_t N_COMB = N * N;
-    constexpr uint32_t N_COEF = N_COMB + N;
+    constexpr uint32_t N_COL = N + 1;
+    static_assert(N == 4, "compact coefficient tiles: 4 coefficients per row");
 
     const uint32_t core_i = core_index();
     const uint32_t q = core_i / J, j = core_i - (core_i / J) * J;
@@ -85,27 +85,32 @@ void kernel_main() {
     volatile tt_l1_ptr uint16_t* comb_w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base);
     volatile tt_l1_ptr uint16_t* post_w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw_base + raw_page);
 
-    bool col_zeroed = false;
     for (uint32_t r = j; r < RT; r += J) {
         noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = 0});
         noc.async_read(s_post, cbraw, raw_page, {.page_id = r}, {.offset_bytes = raw_page});
         noc.async_read_barrier();
-        cbcol.reserve_back(N_COEF);
+        // N + 1 compact coefficient tiles (compute_mhc_post_stats.cpp): tile k < N holds h_res[k, 0..3] (comb columns
+        // k * N ...), tile N h_post[0..3] (post columns POST_OFF ...); element (t, c) = coefficient 2 (c / 16) + c % 2
+        // of row t, written as 32-bit pairs (c even, c odd)
+        cbcol.reserve_back(N_COL);
         const uint32_t col_base = get_write_ptr(cb_col);
-        if (!col_zeroed) {
-            noc.async_write_zeros(cbcol, N_COEF * col_page);
-            noc.write_zeros_l1_barrier();
-            col_zeroed = true;
-        }
-        for (uint32_t k = 0; k < N_COEF; ++k) {
-            volatile tt_l1_ptr uint16_t* src = (k < N_COMB) ? comb_w : post_w;
-            const uint32_t kc = (k < N_COMB) ? k : k - N_COMB + POST_OFF;
-            volatile tt_l1_ptr uint16_t* dst = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(col_base + k * col_page);
+        for (uint32_t k = 0; k < N_COL; ++k) {
+            volatile tt_l1_ptr uint16_t* src = (k < N) ? comb_w : post_w;
+            const uint32_t off = (k < N) ? k * N : POST_OFF;
+            volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(col_base + k * col_page);
             for (uint32_t t = 0; t < 32; ++t) {
-                dst[tile_word(t, 0)] = src[tile_word(t, kc)];
+                for (uint32_t fc = 0; fc < 2; ++fc) {
+                    const uint32_t lo = src[tile_word(t, off + 2 * fc)];
+                    const uint32_t hi = src[tile_word(t, off + 2 * fc + 1)];
+                    const uint32_t word = lo | (hi << 16);
+                    const uint32_t base = ((t >> 4) * 2 + fc) * 128 + (t & 15) * 8;
+                    for (uint32_t w = 0; w < 8; ++w) {
+                        dst[base + w] = word;
+                    }
+                }
             }
         }
-        cbcol.push_back(N_COEF);
+        cbcol.push_back(N_COL);
 
         // the unit's CC column positions under one read barrier (CB_X / CB_Y hold two units)
         cbx.reserve_back(CC * N);

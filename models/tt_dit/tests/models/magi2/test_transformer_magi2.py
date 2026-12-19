@@ -791,6 +791,14 @@ def test_mhc_mix_sk(mesh_device):
                                 tm.SINKHORN_CORES)  # fmt: skip
         _bitwise(mix, mhc_mix(xs, hpre, n, n_out=1))
         _bitwise(h_res, ttnn.typecast(sk_id(hr), ttnn.bfloat16))
+        # the row maxima made in the kernel (the model's path) vs MHCSinkhorn.row_max's ttnn ops
+        mix2, h_res2 = mhc_mix_sk(xs, hpre, n, hr, None, sk_id.col_sum, sk_id.row_sum, sk_id.num_iters, sk_id.eps,
+                                  n * n, tm.SINKHORN_CORES)  # fmt: skip
+        _bitwise(mix2, mix)
+        a, b = device0(h_res2).float(), device0(h_res).float()
+        logger.info(f"SK ROWMAX t={t}: bit-identical {(a == b).float().mean().item():.6f}, max |diff| "
+                    f"{(a - b).abs().max():.3g}, PCC {torch.corrcoef(torch.stack([a.flatten(), b.flatten()]))[0, 1]:.8f}")  # fmt: skip
+        assert_quality(b, a, **BF16)
         expected = ref_ops.sinkhorn_knopp_affine(hr_h[:, :16].view(t, n, n), 1.0, torch.zeros(n, n), 1.0)
         got = device0(h_res).float().reshape(t, -1)[:, :16].view(t, n, n)
         assert_quality(expected, got, **BF16)
@@ -813,15 +821,16 @@ def test_mhc_determinism(mesh_device, rows):
     hr_h[:, :16] = torch.randn(t, 16, generator=gen) * 3
     hr = dev(hr_h, ttnn.float32)
     sk = MHCSinkhorn(mesh_device, 0.5, torch.randn(n * n, generator=gen), 1.0)
+    phi = dev(torch.randn(n * c, 24, generator=gen) / 100, ttnn.float32)
 
     def mix_sk():
-        mx = sk.row_max(hr)
-        return mhc_mix_sk(x, pre, n, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, tm.SINKHORN_CORES)
+        return mhc_mix_sk(x, pre, n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, tm.SINKHORN_CORES)
 
     cases = {
         "mix_post": lambda: (mhc_mix(x, res, n, y=y, post=post),),
         "mix_pre": lambda: (mhc_mix(x, pre, n, n_out=1),),
         "mix_sk": mix_sk,
+        "post_stats": lambda: mhc_post_stats(x, res, y, post, phi, post_off=0, n=n),
         "sinkhorn": lambda: (sk(ttnn.slice(hr, [0, 0, 0, 0], [1, 1, t, 16])),),
     }
     first = {}

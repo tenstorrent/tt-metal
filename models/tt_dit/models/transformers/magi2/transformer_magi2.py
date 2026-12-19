@@ -359,9 +359,8 @@ class PreviewLayer(Module):
         """(sublayer input sum_n h_pre_n * s_n bf16, h_res bf16 [R, 16])."""
         _, hp, hr = coefs
         sk = self.sinkhorn[where]
-        mx = sk.row_max(hr)
         n = MHC_STREAMS
-        return mhc_mix_sk(s, hp, n, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, SINKHORN_CORES)
+        return mhc_mix_sk(s, hp, n, hr, None, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, SINKHORN_CORES)
 
     def _post(self, s: ttnn.Tensor, hp: ttnn.Tensor, h_res: ttnn.Tensor, out: ttnn.Tensor, where: str) -> ttnn.Tensor:
         """s'_i = sum_j h_res_ij s_j + h_post_i * out; returns bf16 [1, 1, R, 12288]. Also leaves the statistics of s'
