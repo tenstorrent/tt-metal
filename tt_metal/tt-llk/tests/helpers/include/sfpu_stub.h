@@ -19,16 +19,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
 {
     (void)params;
     // Stub: SFPU TRISC not used in this test; trisc.cpp will signal completion. It still opens INIT and TILE_LOOP,
-    // because every zone boundary is a four-thread rendezvous, and UNINIT, because L1_TO_L1 pairs SFPU zones per marker.
+    // because every START_PERF_MEASURE zone is a four-thread rendezvous.
     {
         START_PERF_MEASURE("INIT")
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
     }
+#ifdef SFPU_STUB_UNINIT_ZONE
+    // Opt-in for kernels with an UNINIT zone. UNINIT is a plain ZONE_SCOPED, not a rendezvous, but the
+    // four-TRISC L1_TO_L1 stats need every marker paired on every thread.
     {
         ZONE_SCOPED("UNINIT")
     }
+#endif
 }
 
 #endif

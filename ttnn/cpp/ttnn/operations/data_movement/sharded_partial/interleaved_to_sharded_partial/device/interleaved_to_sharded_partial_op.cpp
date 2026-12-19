@@ -4,6 +4,7 @@
 
 #include "interleaved_to_sharded_partial_op.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -63,6 +64,12 @@ void InterleavedToShardedPartialDeviceOperation::validate_on_program_cache_miss(
             input_tensor.layout() == Layout::TILE,
             "Input tensor layout must be TILE but got {}",
             input_tensor.layout());
+        TT_FATAL(
+            ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(input_tensor.dtype(), output_dtype),
+            "interleaved_to_sharded_partial: datacopy cannot convert {} -> {} (reinterprets bits); use "
+            "ttnn.typecast.",
+            input_tensor.dtype(),
+            output_dtype);
     }
     auto device_grid = input_tensor.device()->compute_with_storage_grid_size();
     TT_FATAL(
@@ -111,9 +118,9 @@ ttsl::hash::hash_t InterleavedToShardedPartialDeviceOperation::compute_program_h
     // stays keyed.
     // padded_shape and the input's memory config both reach the compiled program and neither is
     // refreshed on a hit: the factory bakes shape-derived reader/writer args at first miss while
-    // override_runtime_arguments patches only the address and starting offset, and the input buffer
-    // type selects the TensorAccessorArgs compile-time words, the scratch CB's existence and the input
-    // CB page size. The non-partial sibling already keys both. The input is keyed as Metal 2.0 matches it
+    // override_runtime_arguments refreshes only the tensor bindings and the starting offset, and the
+    // input buffer type selects the input tensor binding, whether the scratchpad exists and the input
+    // DFB page size. The non-partial sibling already keys both. The input is keyed as Metal 2.0 matches it
     // under match_padded_shape_only + relax_tensor_layout_alignment, which covers both: its padded shape
     // and the rest of its TensorLayout (dtype, page config, memory config) (#59915). Its logical shape and
     // Alignment are left out: the factory works only from the padded shape.

@@ -6,7 +6,8 @@ decode, teacher-forced: the plain decode path is fed DFlash's tokens and its arg
 DFlash's next token. Greedy DFlash keeps only tokens the 8-row verify pass chose, so the two agree up to BF16 rounding
 differences between the verify pass's multi-row ops and the one-row decode (near-ties flip; a free-running comparison
 diverges at the first flip, here after ~100-180 tokens). Also checks the mean accepted tokens per round, which falls
-if the drafter's context or K / V cache is wrong.
+if the drafter's context or K / V cache is wrong. Runs with the release settings (models/demos/gpt_oss/settings.py)
+as they are: on (QuietBox 2) or off (GPT_OSS_RELEASE_DEFAULTS=0).
 
     pytest models/demos/gpt_oss/tests/test_dflash.py
 """
@@ -25,8 +26,10 @@ from models.demos.gpt_oss.demo.dflash_demo import (
 )
 
 ISLS = {"1k": 1024, "16k": 16384}  # 16K: the long-context attention paths (block attention over many slices)
-MIN_AGREEMENT = 0.95  # teacher-forced top-1 agreement (measured 0.973 at 1K, 0.984 at 16K)
-MIN_ACCEPT = 3.0  # mean accepted tokens per round (measured 4.11 at 1K, 3.31 at 16K)
+# measured with the release settings on (2026-12-05, a QuietBox 2 emulated on 4 Galaxy chips): agreement 0.988 at 1K,
+# 0.973 at 16K, 3.18 / 3.75 tokens per round; settings off (2026-12-03): 3.89 / 4.05 tokens per round
+MIN_AGREEMENT = 0.95  # teacher-forced top-1 agreement
+MIN_ACCEPT = 3.0  # mean accepted tokens per round
 
 
 def plain_greedy_next(runner, token, pos):

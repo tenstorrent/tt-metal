@@ -18,9 +18,11 @@ from ttnn.operations.transformer_golden import (
     scaled_dot_product_attention_reference_prefill,
 )
 
-from models.tt_transformers.tt.common import (
-    PagedAttentionConfig,
-)
+
+class PagedAttentionConfig:
+    def __init__(self, block_size=32, max_num_blocks=1024):
+        self.block_size = block_size
+        self.max_num_blocks = max_num_blocks
 
 
 def comp_pcc_lowmem(golden, calculated, pcc=0.99, chunk=1 << 23):

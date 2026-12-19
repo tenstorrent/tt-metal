@@ -17,25 +17,6 @@
 
 namespace ttnn::experimental {
 
-// What a call keeps between calls, owned by the caller: the global semaphores whose counts carry from one call to the
-// next. Made once by all_to_all_matmul_resources for one set of call arguments and
-// passed to every such call (traced or not). Resources made for the largest chunk (tokens per device) of a call site
-// also serve its smaller ones: a call takes as many semaphores as it needs and refuses resources that hold too few.
-// Everything else a call uses in L1 (the forward direction's landing ring included) is a circular buffer of its
-// program, held only while it runs. Freeing this object frees all of it. Calls sharing one object must not run
-// concurrently.
-struct AllToAllMatmulResources {
-    // Forward: arrival[num_arrival] on the compute cores, ready[num_ready] and rope[num_rope] on the port cores.
-    // Converse: ready, done, then counters[num_counters], on the program cores.
-    std::vector<tt::tt_metal::GlobalSemaphore> semaphores;
-    uint32_t in_dim = 1;
-    uint32_t out_dim = 2;
-    uint32_t num_arrival = 0;
-    uint32_t num_ready = 0;
-    uint32_t num_rope = 0;
-    uint32_t num_counters = 0;
-};
-
 // Fused all-to-all (head-sharded -> sequence-sharded) + per-head matmul over a ring of G devices along
 // cluster_axis: device q ends with rows [q*S/G, (q+1)*S/G) of every source's chunk for all H = G*Hl heads, each
 // head multiplied by its own (K, N) matrix of a replicated weight.
@@ -44,7 +25,8 @@ struct AllToAllMatmulResources {
 //   weight                 (1, H, K, N), bfloat16 or bfloat8_b, TILE, interleaved, replicated
 //   memory_config          output placement (interleaved, DRAM or L1; default DRAM)
 //   compute_kernel_config  default HiFi4, fp32 DEST, no approximation
-//   resources              from all_to_all_matmul_resources with the same arguments, or a larger chunk (required)
+//   ready_semaphore        the op's one counter kept across calls (below; required)
+//   core_grid              the cores the call may use, e.g. one sub-device's (default: every worker core)
 //
 // Returns (B, H, S/G, N) per device, bfloat16, TILE.
 //
@@ -59,22 +41,36 @@ struct AllToAllMatmulResources {
 //                          Ring if the fabric wraps that axis, Linear if it does not; num_links: 2
 //   memory_config          L1 interleaved (the default for this direction) or DRAM interleaved
 //   compute_kernel_config  default HiFi2, no fp32 DEST (fp32_dest_acc_en=True is refused), exact math
-//   resources              from all_to_all_matmul_resources with in_dim=2, out_dim=1 (required)
+//   ready_semaphore        as below (required); core_grid is refused
+//   concat_heads           return (1, 1, T*G, H/G*V) instead: this chip's heads concatenated along the width, as
+//                          nlp_concat_heads of the per-head output would (default false)
 // Returns (1, H/G, T*G, V) per device, bfloat8_b, TILE, in memory_config. Shapes: H divisible by G, T/L/V multiples of
 // 32, V <= 256 (e.g. Kimi K3.1 (1, 96, 160, 512) x (1, 96, 512, 128), GLM-5.3 (1, 64, 160, 512) x (1, 64, 512, 256)),
 // on a 4-chip ring.
+//
+// ready_semaphore: the op's only state across calls, the ready handshake of the cores that send over the fabric (a
+// neighbour's ready can land before this chip's program has started, so its word stays reserved between calls): a
+// GlobalSemaphore of the input's mesh, initial value 0, in L1 or L1_SMALL, on cores covering the op's port cores
+// (forward) and fabric_tx cores (converse), e.g. every worker core of the sub-device the calls run on; dedicated to
+// this op. Every call returns it to zero. Its word has one field per ring position, keyed by the chip that sends the
+// ready, so one semaphore serves every call on one cluster_axis of the mesh, both directions and any shape; calls on
+// the other axis need their own (or a device sync between them). Calls sharing it must not run concurrently. Making a
+// GlobalSemaphore writes to the device, so make it before begin_trace_capture. Everything else a call uses in L1 (the
+// landing ring, the arrival and done counters) is its own program's, set up at the start of every call.
 Tensor all_to_all_matmul(
     const Tensor& input_tensor,
     const Tensor& weight,
     int32_t cluster_axis,
-    const AllToAllMatmulResources& resources,
+    const tt::tt_metal::GlobalSemaphore& ready_semaphore,
     tt::tt_fabric::Topology topology = tt::tt_fabric::Topology::Ring,
     int32_t num_links = 2,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
     int32_t in_dim = 1,
     int32_t out_dim = 2,
-    int32_t row_blocks = 1);
+    int32_t row_blocks = 1,
+    bool concat_heads = false,
+    const std::optional<tt::tt_metal::CoreRangeSet>& core_grid = std::nullopt);
 
 // q-stem mode (MLA early-Q stem in one call): the input is the unsplit q_b_proj output, per device
 //   input_tensor           (1, 1, S, Hl * (K + qk_rope_head_dim)), bfloat16, TILE, DRAM or L1 interleaved; head j's
@@ -95,32 +91,13 @@ std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
     const Tensor& weight,
     int32_t cluster_axis,
     int32_t qk_rope_head_dim,
-    const AllToAllMatmulResources& resources,
+    const tt::tt_metal::GlobalSemaphore& ready_semaphore,
     tt::tt_fabric::Topology topology = tt::tt_fabric::Topology::Ring,
     int32_t num_links = 2,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
     const std::optional<MemoryConfig>& rope_memory_config = std::nullopt,
-    int32_t row_blocks = 1);
-
-// The global semaphores a call with these arguments keeps between calls, allocated now. Creating semaphores writes to
-// the device and synchronizes the mesh, so it is refused while a trace is being captured: make the resources before
-// begin_trace_capture. qk_rope_head_dim: the q-stem call's (nullopt: the plain call's); in_dim, out_dim: the call's
-// direction; row_blocks: the call's (a plan with more row blocks can need more counters, so make the resources with
-// the row_blocks of the calls they serve); semaphore_buffer_type: L1 (default) or L1_SMALL, for a caller that sized its
-// L1_SMALL region to hold them (the op only takes their addresses).
-AllToAllMatmulResources all_to_all_matmul_resources(
-    const Tensor& input_tensor,
-    const Tensor& weight,
-    int32_t cluster_axis,
-    tt::tt_fabric::Topology topology = tt::tt_fabric::Topology::Ring,
-    int32_t num_links = 2,
-    const std::optional<MemoryConfig>& memory_config = std::nullopt,
-    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
-    const std::optional<int32_t>& qk_rope_head_dim = std::nullopt,
-    int32_t in_dim = 1,
-    int32_t out_dim = 2,
     int32_t row_blocks = 1,
-    tt::tt_metal::BufferType semaphore_buffer_type = tt::tt_metal::BufferType::L1);
+    const std::optional<tt::tt_metal::CoreRangeSet>& core_grid = std::nullopt);
 
 }  // namespace ttnn::experimental

@@ -17,7 +17,6 @@ the optional-None and dynamic-param cases static reading can't. Needs the LLK en
 """
 
 import os
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,12 +40,9 @@ from helpers.perf.core import (
     _reject_duplicate_keys,
     assert_zones_dont_overlap,
     combine_perf_reports,
-    mark_kernel_with_uninit,
     postprocess_tile_loop,
 )
 from helpers.perf.schema import (
-    KERNEL_MARKER,
-    KERNEL_WITH_UNINIT_MARKER,
     MARKER,
     MEAN,
     STD,
@@ -114,8 +110,10 @@ def _build(formats_config):
         _timing_result(PerfRunType.MATH_ISOLATE),
     ]
     code_sizes = {PerfRunType.L1_TO_L1: 4096, PerfRunType.MATH_ISOLATE: 2048}
-    templates = [APPROX_MODE(ApproximationMode.No)]
-    runtimes = [TILE_COUNT(tile_cnt=4), LOOP_FACTOR(loop_factor=1)]
+    templates = [LOOP_FACTOR(loop_factor=1), APPROX_MODE(ApproximationMode.No)]
+    runtimes = [
+        TILE_COUNT(tile_cnt=4),
+    ]
     return PerfConfig.build_report_frame(
         results,
         code_sizes,
@@ -276,6 +274,118 @@ def test_l1_to_l1_four_trisc_rejects_mismatched_zone_counts():
         _stats_l1_to_l1(data)
 
 
+def _uninit_events(zones) -> pd.DataFrame:
+    return _parallel_events(zones).assign(**{MARKER: "UNINIT", "marker_id": 2})
+
+
+def test_l1_to_l1_uninit_on_unpack_alone_four_trisc():
+    # UNINIT exists only on the threads that have an uninit to measure; here just unpack.
+    data = ProfilerData(
+        pd.concat(
+            [
+                _parallel_events(
+                    [("unpack", 100, 105), ("pack", 155, 160), ("sfpu", 110, 150)]
+                ),
+                _uninit_events([("unpack", 170, 200)]),
+            ],
+            ignore_index=True,
+        )
+    )
+
+    result = _stats_l1_to_l1(data)
+    prefix = PerfRunType.L1_TO_L1.name
+    uninit = result[result[MARKER] == "UNINIT"].iloc[0]
+    assert uninit[stat_column(prefix, MEAN)] == 30
+    assert uninit[stat_column(f"{prefix}[FPU]", MEAN)] == 30
+    assert pd.isna(uninit[stat_column(f"{prefix}[SFPU]", MEAN)])
+    tile_loop = result[result[MARKER] == "TILE_LOOP"].iloc[0]
+    assert tile_loop[stat_column(prefix, MEAN)] == 60
+
+
+def test_l1_to_l1_uninit_on_pack_alone_four_trisc():
+    data = ProfilerData(
+        pd.concat(
+            [
+                _parallel_events(
+                    [("unpack", 100, 105), ("pack", 155, 160), ("sfpu", 110, 150)]
+                ),
+                _uninit_events([("pack", 170, 200)]),
+            ],
+            ignore_index=True,
+        )
+    )
+
+    result = _stats_l1_to_l1(data)
+    prefix = PerfRunType.L1_TO_L1.name
+    uninit = result[result[MARKER] == "UNINIT"].iloc[0]
+    assert uninit[stat_column(prefix, MEAN)] == 30
+    assert uninit[stat_column(f"{prefix}[FPU]", MEAN)] == 30
+    assert pd.isna(uninit[stat_column(f"{prefix}[SFPU]", MEAN)])
+
+
+def test_l1_to_l1_uninit_on_unpack_alone_three_trisc():
+    data = ProfilerData(
+        pd.concat(
+            [
+                _parallel_events([("unpack", 100, 105), ("pack", 155, 160)]),
+                _uninit_events([("unpack", 170, 200)]),
+            ],
+            ignore_index=True,
+        )
+    )
+
+    result = _stats_l1_to_l1(data)
+    prefix = PerfRunType.L1_TO_L1.name
+    assert result[result[MARKER] == "UNINIT"].iloc[0][stat_column(prefix, MEAN)] == 30
+    assert (
+        result[result[MARKER] == "TILE_LOOP"].iloc[0][stat_column(prefix, MEAN)] == 60
+    )
+
+
+def test_l1_to_l1_uninit_on_every_thread_keeps_unpack_to_pack_duration():
+    data = ProfilerData(
+        pd.concat(
+            [
+                _parallel_events([("unpack", 100, 105), ("pack", 155, 160)]),
+                _uninit_events([("unpack", 170, 180), ("pack", 185, 200)]),
+            ],
+            ignore_index=True,
+        )
+    )
+
+    result = _stats_l1_to_l1(data)
+    uninit = result[result[MARKER] == "UNINIT"].iloc[0]
+    assert uninit[stat_column(PerfRunType.L1_TO_L1.name, MEAN)] == 30
+
+
+def test_l1_to_l1_rendezvous_zone_missing_on_pack_is_still_rejected():
+    data = ProfilerData(_parallel_events([("unpack", 100, 105)]))
+
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        ValueError, match="must be captured on both unpack and pack"
+    ):
+        _stats_l1_to_l1(data)
+
+
+def test_l1_to_l1_uninit_rejects_unmatched_zone_counts():
+    data = ProfilerData(
+        pd.concat(
+            [
+                _parallel_events([("unpack", 100, 105), ("pack", 155, 160)]),
+                _uninit_events(
+                    [("unpack", 170, 200), ("unpack", 210, 220), ("math", 175, 190)]
+                ),
+            ],
+            ignore_index=True,
+        )
+    )
+
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        ValueError, match="counts must match"
+    ):
+        _stats_l1_to_l1(data)
+
+
 def _one_run_events(seed: int) -> pd.DataFrame:
     """One run's raw profiler events: a ZONE_START/ZONE_END pair per (thread,
     marker), in the raw-event shape Profiler.get_data returns on hardware.
@@ -339,8 +449,8 @@ def _run_hw_free(monkeypatch, run_types, run_count):
         test_name="perf_hwfree",
         formats=None,  # no format inference; formats path covered by _build tests
         run_types=run_types,
-        templates=[APPROX_MODE(ApproximationMode.No)],
-        runtimes=[TILE_COUNT(tile_cnt=4), LOOP_FACTOR(loop_factor=1)],
+        templates=[APPROX_MODE(ApproximationMode.No), LOOP_FACTOR(loop_factor=1)],
+        runtimes=[TILE_COUNT(tile_cnt=4)],
     )
     # Device seams on the instance: no-ops.
     for seam in (
@@ -1305,47 +1415,3 @@ def test_each_code_position_dumps_only_its_own_rows(tmp_path, monkeypatch):
     for position, tile_cnt in (("p0", 4), ("p4", 8)):
         rows = pd.read_csv(tmp_path / position / "perf_x.gw0.csv")
         assert rows["tile_cnt"].tolist() == [tile_cnt] * len(rows)
-
-
-def _kernel_l1_to_l1(with_uninit):
-    events = [(t, KERNEL_MARKER, 9, 90, 1100) for t in _THREADS]
-    events += [(t, "TILE_LOOP", 1, 250, 900) for t in _THREADS]
-    if with_uninit:
-        events += [(t, "UNINIT", 2, 950, 1000) for t in _THREADS]
-    data = ProfilerData(_zones(*events))
-    data.df["run_index"] = 0
-    mark_kernel_with_uninit(data)
-    return _stats_l1_to_l1(data)
-
-
-def test_kernel_zone_holding_an_uninit_zone_gets_its_own_marker():
-    markers = set(_kernel_l1_to_l1(with_uninit=True)[MARKER])
-
-    assert markers == {KERNEL_WITH_UNINIT_MARKER, "TILE_LOOP", "UNINIT"}
-
-
-def test_kernel_zone_without_an_uninit_zone_keeps_its_marker():
-    markers = set(_kernel_l1_to_l1(with_uninit=False)[MARKER])
-
-    assert markers == {KERNEL_MARKER, "TILE_LOOP"}
-
-
-def test_a_kernel_baseline_without_uninit_cannot_match_the_uninit_rows(tmp_path):
-    sys.path.insert(0, str(Path(__file__).parents[3] / "perf"))
-    from regression_compare import compare_runs
-
-    def csv(name, frame):
-        path = tmp_path / name / "perf_x.csv"
-        path.parent.mkdir()
-        frame.to_csv(path, index=False)
-        return str(path)
-
-    column = stat_column(PerfRunType.L1_TO_L1.name, MEAN)
-    baseline = csv("base", _kernel_l1_to_l1(with_uninit=False)[[MARKER, column]])
-    current = csv("head", _kernel_l1_to_l1(with_uninit=True)[[MARKER, column]])
-
-    result = compare_runs([current], [baseline])
-
-    assert {r["marker"] for r in result["records"]} == {"TILE_LOOP"}
-    assert KERNEL_WITH_UNINIT_MARKER in {p["marker"] for p in result["new_points"]}
-    assert KERNEL_MARKER in {p["marker"] for p in result["missing_points"]}

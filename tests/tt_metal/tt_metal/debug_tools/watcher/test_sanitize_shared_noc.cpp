@@ -61,7 +61,7 @@ void RunSharedNocCmdBufTest(
     }
 
     auto* device = mesh_device->get_devices()[0];
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const auto zero_coord = distributed::MeshCoordinate(0, 0);
     const auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
 
@@ -69,7 +69,7 @@ void RunSharedNocCmdBufTest(
     auto brisc_dst = make_l1_buffer(mesh_device, kTransferBytes);
     auto ncrisc_src = make_l1_buffer(mesh_device, kTransferBytes);
     auto ncrisc_dst = make_l1_buffer(mesh_device, kTransferBytes);
-    // flags[0]: BRISC's transfer is done; flags[1]: NCRISC's.
+    // flags[0]: BRISC's handshake flag; flags[1]: NCRISC's (shared_noc_cmd_buf.cpp).
     constexpr uint32_t kFlagsBytes = 32;
     auto flags = make_l1_buffer(mesh_device, kFlagsBytes);
 

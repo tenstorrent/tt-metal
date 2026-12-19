@@ -29,9 +29,6 @@
 #include "llk_unpack_unary_operand_to_dest.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -39,7 +36,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_A             = params.buffer_A;
@@ -64,13 +60,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
-    // No uninit: the production op has none on Quasar.
 }
 
 #endif // LLK_TRISC_UNPACK
@@ -83,6 +72,7 @@ void uninit_zone()
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "llk_sfpu/ckernel_sfpu_max_pool_indices.h"
 #include "llk_sfpu/llk_math_eltwise_binary_sfpu_macros.h"
+#include "llk_sfpu_common.h"
 #include "params.h"
 
 using namespace ckernel;
@@ -92,9 +82,6 @@ using namespace ckernel::sfpu;
 static_assert(PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "max_pool_with_indices test only implements L1_TO_L1");
 static_assert(unpack_to_dest, "max_pool_with_indices test stages its operands through Unpack-to-Dest");
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -102,7 +89,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT       = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR    = params.LOOP_FACTOR;
     const std::uint32_t SRC0_TILE_IDX  = params.SRC0_TILE_IDX;
     const std::uint32_t SRC1_TILE_IDX  = params.SRC1_TILE_IDX;
     const std::uint32_t MAX_POOL_CHUNK = params.MAX_POOL_CHUNK;
@@ -115,6 +101,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ZONE_SCOPED("INIT")
         set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::SFPU>();
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
         _llk_math_eltwise_sfpu_init_();
         // After _llk_math_eltwise_sfpu_init_(), which resets the SFPU Control Register init sets.
         init_max_pool_with_indices<APPROX_MODE, MAX_POOL_LAYOUT>();
@@ -141,12 +128,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         wait_mop_idle();
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 
 #endif // LLK_TRISC_MATH
@@ -159,16 +140,12 @@ void uninit_zone()
 #include "llk_pack_common.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t DST_TILE_IDX    = params.DST_TILE_IDX;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
@@ -193,12 +170,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 
 #endif // LLK_TRISC_PACK

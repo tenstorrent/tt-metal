@@ -147,13 +147,13 @@ namespace reuse_mcast_optimized_helpers {
     // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
     // tensor-backed sharded operands keep their natural stride.
     const uint32_t in0_aligned_tile_size =
-        in0_is_sharded
-            ? in0_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in0_single_tile_size);
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
     const uint32_t in1_aligned_tile_size =
-        in1_is_sharded
-            ? in1_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in1_single_tile_size);
+        in1_is_sharded ? in1_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in1_single_tile_size);
 
     // A sharded output can share its region with the partials only when the core computes a single output
     // block: spill and reload advance the region's pointers by one block, which only wraps back to the start
@@ -1675,13 +1675,13 @@ create_program_mcast_in0_in1(
     // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
     // tensor-backed sharded operands keep their natural stride.
     const uint32_t in0_aligned_tile_size =
-        in0_is_sharded
-            ? in0_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in0_single_tile_size);
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
     const uint32_t in1_aligned_tile_size =
-        in1_is_sharded
-            ? in1_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in1_single_tile_size);
+        in1_is_sharded ? in1_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in1_single_tile_size);
     uint32_t in0_CB_size = in0_CB_tiles * in0_aligned_tile_size;
     uint32_t in1_block_tiles = out_block_w * in0_block_w;
     uint32_t in1_CB_tiles = in1_block_tiles;
@@ -3392,13 +3392,13 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_artifacts(
     // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
     // tensor-backed sharded operands keep their natural stride.
     const uint32_t in0_aligned_tile_size =
-        in0_is_sharded
-            ? in0_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in0_single_tile_size);
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
     const uint32_t in1_aligned_tile_size =
-        in1_is_sharded
-            ? in1_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in1_single_tile_size);
+        in1_is_sharded ? in1_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in1_single_tile_size);
 
     // A sharded output can share its region with the partials only when the core computes a single output
     // block: spill and reload advance the region's pointers by one block, which only wraps back to the start
@@ -3733,10 +3733,10 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_artifacts(
     }
     // Sparsity scratch DFBs are a single-kernel DMA-landing self-loop (PRODUCER+CONSUMER on one DM
     // kernel), which the Metal 2.0 DM-kernel self-loop validator rejects. These non-sparse mcast
-    // factories never enable sparsity (batchB is hardcoded 0; the sparse path is a separate factory),
+    // factories never enable sparsity (batchB is hardcoded 0; sparse matmul runs through ttnn.sparse_matmul),
     // so the sparsity DFBs/bindings, the sparsity TensorParameter — and the kernels' SPARSITY-gated
-    // cb_sparsity / tensor::sparsity usage — are simply absent here. When the sparse matmul is ported
-    // to Metal 2.0, flip sparsity_enabled, define SPARSITY on the sender kernels, declare a sparsity
+    // cb_sparsity / tensor::sparsity usage — are simply absent here. To enable sparsity here, flip
+    // sparsity_enabled, define SPARSITY on the sender kernels, declare a sparsity
     // TensorParameter bound to the real sparsity tensor (never an alias of an io tensor: the mesh
     // adapter resolves each binding to its own tensor slot), and replace the self-loop with a
     // scratchpad/LocalTensorAccessor.

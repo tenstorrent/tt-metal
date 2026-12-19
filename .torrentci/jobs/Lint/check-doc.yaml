@@ -29,4 +29,3 @@ jobs:
         shell:
           run:
             - TT_METAL_HOME="$(pwd)" docs/spellcheck.sh
-          shell: bash

@@ -22,16 +22,12 @@
 #include "llk_unpack_unary_operand.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
@@ -70,7 +66,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_unpack_configure_unary_<UNPACKER_ENGINE_SEL>(static_cast<DataFormat>(formats.unpack_A_dst));
         }
 
-        _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape_A, tiles_in_block);
+        _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape_A, 1 /*num_tiles*/);
         PROFILER_SYNC();
     }
     {
@@ -104,19 +100,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(block * tiles_in_block /*l1_tile_idx*/, tensor_shape_A);
+                    // copy_block unpacks one tile per call.
+                    for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
+                    {
+                        _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(block * tiles_in_block + tile /*l1_tile_idx*/, tensor_shape_A);
+                    }
                 }
             }
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
-    // No uninit: the production op has none on Quasar.
 }
 
 #endif
@@ -129,16 +122,12 @@ void uninit_zone()
 
 using namespace ckernel;
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
@@ -164,6 +153,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
+        void datacopy_tiles(RUNTIME_PARAMETERS params, std::uint32_t dst_index, std::uint32_t ntiles); // defined after the pack kernel
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
@@ -189,9 +179,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                    for (std::uint32_t i = 0; i < (COPY_BLOCK ? 1U : tiles_in_block); ++i)
                     {
-                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
+                        datacopy_tiles(params, DST_INDEX + i, tiles_in_block);
                     }
                 }
             }
@@ -202,9 +192,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                    for (std::uint32_t i = 0; i < (COPY_BLOCK ? 1U : tiles_in_block); ++i)
                     {
-                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
+                        datacopy_tiles(params, DST_INDEX + i, tiles_in_block);
                     }
                     _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
                 }
@@ -212,14 +202,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
 }
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
-}
-
 #endif
 
 #ifdef LLK_TRISC_PACK
@@ -229,16 +212,12 @@ void uninit_zone()
 #include "llk_pack_common.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t DST_INDEX          = params.DST_INDEX;
@@ -299,11 +278,27 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
 }
+#endif
 
-void uninit_zone()
+#ifdef LLK_TRISC_MATH
+// Per-tile route, or with COPY_BLOCK the block route: one call per block that issues the datacopy for ntiles consecutive
+// Dest tiles starting at dst_index. COPY_BLOCK mirrors llk_math_eltwise_unary_datacopy_block_route (llk_math_unary_datacopy_api.h)
+// for an A2D copy without broadcast and without unpack-to-dest: a Dest range check, then _llk_math_eltwise_unary_datacopy_ per tile.
+__attribute__((always_inline)) inline void datacopy_tiles(
+    [[maybe_unused]] RUNTIME_PARAMETERS params, const std::uint32_t dst_index, [[maybe_unused]] const std::uint32_t ntiles)
 {
-    ZONE_SCOPED("UNINIT")
+    if constexpr (COPY_BLOCK)
+    {
+        LLK_ASSERT((dst_index + ntiles <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en>()), "datacopy block: dst range exceeds dest capacity");
+        for (std::uint32_t tile = dst_index; tile < dst_index + ntiles; tile++)
+        {
+            _llk_math_eltwise_unary_datacopy_(tile);
+        }
+    }
+    else
+    {
+        _llk_math_eltwise_unary_datacopy_(dst_index);
+    }
 }
 #endif

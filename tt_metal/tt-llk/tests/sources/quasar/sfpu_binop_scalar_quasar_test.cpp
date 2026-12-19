@@ -23,9 +23,6 @@
 #include "llk_unpack_unary_operand_to_dest.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -33,7 +30,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_A             = params.buffer_A;
@@ -128,13 +124,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
-    // No uninit: the production op has none on Quasar.
 }
 
 #endif
@@ -148,6 +137,7 @@ void uninit_zone()
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "llk_sfpu/ckernel_sfpu_binop_with_unary.h"
 #include "llk_sfpu/llk_math_eltwise_unary_sfpu_macros.h"
+#include "llk_sfpu_common.h"
 #include "params.h"
 
 using namespace ckernel;
@@ -186,16 +176,12 @@ inline void call_binop_with_scalar(const std::uint32_t dst_index)
     }
 }
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
@@ -210,6 +196,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
 
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
 
         if constexpr (!unpack_to_dest)
         {
@@ -284,12 +271,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 
 #endif
@@ -302,9 +283,6 @@ void uninit_zone()
 #include "llk_pack_common.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -312,7 +290,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
@@ -370,11 +347,5 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 #endif

@@ -23,16 +23,12 @@
 #include "llk_unpack_reduce.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR              = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT                 = params.TILE_CNT;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK = params.INPUT_NUM_TILES_IN_BLOCK;
     const Operand& buffer_A                      = params.buffer_A;
@@ -84,25 +80,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
-#if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
-    // From L1, so run_kernel keeps nothing live for this call.
-    extern const volatile struct RuntimeParams __runtime_args_start[];
-    const std::uint32_t unpack_A_src = __runtime_args_start[0].formats.unpack_A_src;
-#else
-    const std::uint32_t unpack_A_src = formats.unpack_A_src;
-#endif
-    // As llk_unpack_AB_reduce_uninit: an MxFp4 reduce puts both unpackers back to the Float16_b table format.
-    if (static_cast<DataFormat>(unpack_A_src) == DataFormat::MxFp4)
-    {
-        _llk_unpack_reconfig_data_format_src_<ckernel::p_unpacr::UNP_A, false>(unpack_A_src, static_cast<std::uint32_t>(DataFormat::Float16_b));
-        _llk_unpack_reconfig_data_format_src_<ckernel::p_unpacr::UNP_B, false>(unpack_A_src, static_cast<std::uint32_t>(DataFormat::Float16_b));
-    }
 }
 
 #endif
@@ -115,16 +92,12 @@ void uninit_zone()
 
 using namespace ckernel;
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const bool IS_REDUCE_TO_ONE     = params.IS_REDUCE_TO_ONE;
 #endif
@@ -185,12 +158,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 
 #endif
@@ -211,7 +178,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const bool IS_REDUCE_TO_ONE     = params.IS_REDUCE_TO_ONE;
     const Operand& buffer_Res       = params.buffer_Res;

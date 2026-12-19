@@ -8,6 +8,8 @@
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include "ttnn/global_semaphore.hpp"
 
 #include "point_to_point_device_op.hpp"
@@ -97,6 +99,27 @@ Fabric1DRoute fabric_1d_routing(
     const auto next_fabric_id = get_neighbor_id(line_is_forward, MeshCoordinate::BoundaryMode::NONE);
     return {line_hops, !line_is_forward, next_fabric_id};
 }
+
+// Same resolution as legacy append_fabric_connection_rt_args (tt_metal/fabric/fabric.cpp): on a 1D fabric, the first
+// direction, in the order N, S, E, W, Z, in which the peer is an immediate neighbour.
+tt::tt_metal::experimental::FabricTargets fabric_target(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_fabric::FabricNodeId self,
+    tt::tt_fabric::FabricNodeId peer) {
+    using tt::tt_fabric::RoutingDirection;
+    if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(mesh_device))) {
+        return tt::tt_metal::experimental::Fabric2DTargets{peer};
+    }
+    for (const auto direction :
+         {RoutingDirection::N, RoutingDirection::S, RoutingDirection::E, RoutingDirection::W, RoutingDirection::Z}) {
+        const auto neighbours = tt::tt_fabric::pipeline_get_chip_neighbors(mesh_device, self, direction);
+        const auto it = neighbours.find(*peer.mesh_id);
+        if (it != neighbours.end() && std::ranges::find(it->second, peer.chip_id) != it->second.end()) {
+            return tt::tt_metal::experimental::Fabric1DTargets{direction};
+        }
+    }
+    TT_THROW("Could not find any forwarding direction from {} to {}", self, peer);
+}
 }  // namespace detail
 
 void PointToPointOp::validate(const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
@@ -145,7 +168,8 @@ void PointToPointOp::validate(const operation_attributes_t& operation_attributes
             intermediate_spec);
     }
 
-    const uint32_t l1_alignment = tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(*mesh_device).node_local_mem_alignment();
     const uint32_t input_page_size_bytes = input_tensor.tensor_spec().compute_page_size_bytes();
 
     TT_FATAL(
@@ -178,7 +202,7 @@ PointToPointOp::spec_return_value_t PointToPointOp::compute_output_specs(
             input_tensor.dtype(),
             final_output_spec.compute_page_size_bytes(),
             input_num_pages,
-            ::hal::get_l1_alignment());
+            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment());
 
     // The intermediate holds raw packet bytes: one ROW_MAJOR page per packet, whatever the input layout or dtype
     // (including block-float formats, which have no per-element size).
@@ -207,7 +231,7 @@ PointToPointOp::tensor_return_value_t PointToPointOp::create_output_tensors(
     return {intermediate_output_tensor, final_output_tensor};
 }
 
-tt::tt_metal::WorkloadDescriptor PointToPointOp::SendReceive::create_workload_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts PointToPointOp::SendReceive::create_mesh_workload_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value,
@@ -224,11 +248,14 @@ tt::tt_metal::WorkloadDescriptor PointToPointOp::SendReceive::create_workload_de
             "Tensor not present on coordinate: {}",
             coord);
 
-        tt::tt_metal::WorkloadDescriptor workload_descriptor;
-        workload_descriptor.programs.push_back(
-            {tt::tt_metal::distributed::MeshCoordinateRange(coord),
-             local_copy_program_factory(tensor_args, tensor_return_value)});
-        return workload_descriptor;
+        ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+        auto local_copy = local_copy_program_factory(tensor_args, tensor_return_value);
+        artifacts.programs.push_back({
+            .range = tt::tt_metal::distributed::MeshCoordinateRange(coord),
+            .spec = std::move(local_copy.spec),
+            .run_params = std::move(local_copy.run_params),
+        });
+        return artifacts;
     }
 
     auto* mesh_device = tensor_args.input_tensor.device();
@@ -236,14 +263,18 @@ tt::tt_metal::WorkloadDescriptor PointToPointOp::SendReceive::create_workload_de
     // Allocate the shared GlobalSemaphore used by both endpoint programs and
     // run the cross-device Synchronize barrier ONCE per workload (cache miss).
     // The semaphore's device-side allocation must outlive every program that
-    // references its absolute address — park it in WorkloadDescriptor.semaphores
+    // references its absolute address — park it in MeshWorkloadArtifacts::global_semaphores
     // so the framework keeps it alive for the cached workload's lifetime.
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
     auto sd_id = mesh_device->get_sub_device_ids().at(0);
     auto available_cores = mesh_device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sd_id);
-    auto semaphore = ttnn::global_semaphore::create_global_semaphore(mesh_device, available_cores, 0);
+    artifacts.global_semaphores.push_back(
+        ttnn::global_semaphore::create_global_semaphore(mesh_device, available_cores, 0));
     log_debug(tt::LogOp, "Semaphores allocated and waiting for all devices to be ready in p2p op");
     tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt, {});
     log_debug(tt::LogOp, "Synchronize devices in p2p op done");
+    // global_semaphores is complete: growing it would move its elements, so take the reference only now.
+    const tt::tt_metal::GlobalSemaphore& semaphore = artifacts.global_semaphores.back();
 
     const auto& send_coord = operation_attributes.send_coord;
     const auto& receive_coord = operation_attributes.receive_coord;
@@ -254,23 +285,25 @@ tt::tt_metal::WorkloadDescriptor PointToPointOp::SendReceive::create_workload_de
         TT_FATAL(it != coords.end(), "Tensor not present on coordinate: {}", c);
     }
 
-    tt::tt_metal::WorkloadDescriptor workload_descriptor;
-    workload_descriptor.semaphores.push_back(semaphore);
-
     // Only the sender and receiver coords participate.  The original
     // create_mesh_workload likewise added programs only for these two coords;
     // we keep that behaviour by emitting per-coord PerCoordProgram entries.
-    tt::tt_metal::ProgramDescriptor send_desc = send_program_factory(
+    auto send = send_program_factory(
         tensor_args, operation_attributes, send_coord, receive_coord, tensor_return_value, semaphore);
-    workload_descriptor.programs.push_back(
-        {tt::tt_metal::distributed::MeshCoordinateRange(send_coord), std::move(send_desc)});
+    artifacts.programs.push_back({
+        .range = tt::tt_metal::distributed::MeshCoordinateRange(send_coord),
+        .spec = std::move(send.spec),
+        .run_params = std::move(send.run_params),
+    });
 
-    tt::tt_metal::ProgramDescriptor receive_desc =
-        receive_program_factory(operation_attributes, tensor_return_value, semaphore);
-    workload_descriptor.programs.push_back(
-        {tt::tt_metal::distributed::MeshCoordinateRange(receive_coord), std::move(receive_desc)});
+    auto receive = receive_program_factory(operation_attributes, tensor_return_value, semaphore);
+    artifacts.programs.push_back({
+        .range = tt::tt_metal::distributed::MeshCoordinateRange(receive_coord),
+        .spec = std::move(receive.spec),
+        .run_params = std::move(receive.run_params),
+    });
 
-    return workload_descriptor;
+    return artifacts;
 }
 
 }  // namespace ttnn::operations::point_to_point

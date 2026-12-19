@@ -27,9 +27,6 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #include "llk_unpack_common.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
     const auto tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
@@ -37,15 +34,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT                  = params.TILE_CNT;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK  = params.INPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const Operand& buffer_A                       = params.buffer_A;
     const Operand& buffer_B                       = params.buffer_B;
 #endif
-    // acc_to_dest folds num_tiles_per_accum input tiles into one dest tile; unpack them in one call.
-    const std::uint32_t num_tiles_per_accum = INPUT_NUM_TILES_IN_BLOCK / OUTPUT_NUM_TILES_IN_BLOCK;
+    // add_tiles / mul_tiles unpack one tile per call; INPUT / OUTPUT is 1 except for acc_to_dest.
+    const std::uint32_t num_tiles_per_call = ACC_TO_DEST ? 1 : INPUT_NUM_TILES_IN_BLOCK / OUTPUT_NUM_TILES_IN_BLOCK;
 
     {
         START_PERF_MEASURE("INIT")
@@ -57,7 +53,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
-        _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape, num_tiles_per_accum);
+        _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape, num_tiles_per_call);
         PROFILER_SYNC();
     }
     {
@@ -73,22 +69,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                // Accumulation cases unpack two tiles per MOP, exercising per-tile counter resets.
-                for (std::uint32_t i = 0; i < TILE_CNT; i += num_tiles_per_accum)
+                // One call per input tile, acc_to_dest included.
+                for (std::uint32_t i = 0; i < TILE_CNT; i += num_tiles_per_call)
                 {
                     _llk_unpack_binary_operands_(i, i, tensor_shape);
+#if defined(RUN_TWICE) || defined(REINIT_LOFI_BETWEEN_RUNS)
+                    // The multiply runs a second time onto the same Dest tile, so its first phase must overwrite what the first run left in Dest.
+                    _llk_unpack_binary_operands_(i, i, tensor_shape);
+#endif
+#ifdef REINIT_LOFI_BETWEEN_RUNS
+                    // The third run of the tile: the LoFi multiply between the two HiFi ones.
+                    _llk_unpack_binary_operands_(i, i, tensor_shape);
+#endif
                 }
             }
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
-    // No uninit: the production op has none on Quasar.
 }
 
 #endif
@@ -108,9 +105,6 @@ const bool is_int_fpu_en = false;
 
 using namespace ckernel;
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
     const auto tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
@@ -118,7 +112,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT                  = params.TILE_CNT;
     const std::uint32_t NUM_BLOCKS                = params.NUM_BLOCKS;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK  = params.INPUT_NUM_TILES_IN_BLOCK;
@@ -132,10 +125,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
         }
 
+#ifdef REINIT_DECOY_FORMAT
+        // An earlier init for another format, with the ALU declared the same way and no data through it. The init below must rewrite what this one stored.
+        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(REINIT_DECOY_FORMAT, REINIT_DECOY_FORMAT);
+        _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(
+            REINIT_DECOY_FORMAT, REINIT_DECOY_FORMAT, tensor_shape, ACC_TO_DEST);
+#endif
         DataFormat math_format = static_cast<DataFormat>(formats.math);
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
-        _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(
-            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape, ACC_TO_DEST);
+        _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(math_format, math_format, tensor_shape, ACC_TO_DEST);
 
         PROFILER_SYNC();
     }
@@ -160,7 +158,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         for (std::uint32_t tile = 0; tile < num_tiles_per_accum; ++tile)
                         {
-                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP>(dest_idx, tensor_shape);
+                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(dest_idx, tensor_shape);
+#ifdef REINIT_LOFI_BETWEEN_RUNS
+                            // A LoFi init and a LoFi run of the same multiply between two HiFi runs. The LoFi init must clear the HiFi state this Neo stored,
+                            // and the HiFi init after it must store it again: with asserts on, an execute whose fidelity differs from the last init's fails
+                            // here.
+                            const DataFormat math_format = static_cast<DataFormat>(formats.math);
+                            _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MathFidelity::LoFi, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(
+                                math_format, math_format, tensor_shape, ACC_TO_DEST);
+                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MathFidelity::LoFi, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(dest_idx, tensor_shape);
+                            _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(
+                                math_format, math_format, tensor_shape, ACC_TO_DEST);
+                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(dest_idx, tensor_shape);
+#endif
+#ifdef RUN_TWICE
+                            // Dest holds the product now. Without acc_to_dest the second run overwrites it, which a phase 0 that init did not choose to issue would not.
+                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(dest_idx, tensor_shape);
+#endif
                         }
                     }
                     if constexpr (PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE)
@@ -172,12 +186,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 
 #endif
@@ -189,9 +197,6 @@ void uninit_zone()
 #include "llk_pack_common.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
     const auto tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
@@ -199,7 +204,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS                = params.NUM_BLOCKS;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const Operand& buffer_Res                     = params.buffer_Res;
@@ -247,12 +251,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 
 #endif

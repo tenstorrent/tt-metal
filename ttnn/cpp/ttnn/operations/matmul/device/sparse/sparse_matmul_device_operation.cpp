@@ -263,6 +263,36 @@ void SparseMatmulDeviceOperation::validate_on_program_cache_miss(
         is_floating_point(input_tensor_b.dtype()),
         "Input tensor B must be a floating point type, got {}",
         input_tensor_b.dtype());
+    if (operation_attributes.output_dtype.has_value()) {
+        ttnn::operations::matmul::validate_matmul_output_dtype(operation_attributes.output_dtype.value());
+    }
+    if (tt::tt_metal::is_mx(input_tensor_a.dtype()) || tt::tt_metal::is_mx(input_tensor_b.dtype())) {
+        const auto& a_tile = input_tensor_a.tensor_spec().tile();
+        const auto& b_tile = input_tensor_b.tensor_spec().tile();
+        TT_FATAL(
+            (input_tensor_a.dtype() == tt::tt_metal::DataType::MXFP4) ==
+                (input_tensor_b.dtype() == tt::tt_metal::DataType::MXFP4),
+            "sparse_matmul: MXFP4 requires both operands in MXFP4 (the 2x-packed src format pairs FP4 with FP4), "
+            "got in0 {} and in1 {}",
+            input_tensor_a.dtype(),
+            input_tensor_b.dtype());
+        TT_FATAL(
+            !a_tile.get_transpose_of_faces() && !a_tile.get_transpose_within_face() &&
+                !b_tile.get_transpose_of_faces() && !b_tile.get_transpose_within_face(),
+            "sparse_matmul: transposed tiles are not supported with MX operands (in0 {}, in1 {})",
+            input_tensor_a.dtype(),
+            input_tensor_b.dtype());
+        TT_FATAL(
+            input_tensor_a.logical_shape()[-1] % a_tile.get_width() == 0,
+            "sparse_matmul: MX operands require K to be a tile multiple, got K = {}",
+            input_tensor_a.logical_shape()[-1]);
+        const bool has_bias = operation_attributes.use_bias && tensor_args.optional_input_tensors.size() > 1 &&
+                              tensor_args.optional_input_tensors.at(1).has_value();
+        TT_FATAL(
+            !has_bias || !tt::tt_metal::is_mx(tensor_args.optional_input_tensors.at(1)->dtype()),
+            "sparse_matmul: MX bias tensors are not supported, got {}",
+            tensor_args.optional_input_tensors.at(1)->dtype());
+    }
     TT_FATAL(
         sparsity.layout() == ttnn::Layout::ROW_MAJOR,
         "Sparsity tensor must be ROW_MAJOR layout, got {}",

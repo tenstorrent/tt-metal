@@ -26,9 +26,6 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #include "llk_unpack_matmul.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -38,7 +35,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
     const std::uint32_t KT_DIM      = params.KT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_faces_A = params.num_faces_A;
     const std::uint32_t num_faces_B = params.num_faces_B;
     const Operand& buffer_A         = params.buffer_A;
@@ -92,30 +88,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
-#if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
-    // From L1, so run_kernel keeps nothing live for this call.
-    extern const volatile struct RuntimeParams __runtime_args_start[];
-    const std::uint32_t unpack_A_src = __runtime_args_start[0].formats.unpack_A_src;
-    const std::uint32_t unpack_B_src = __runtime_args_start[0].formats.unpack_B_src;
-#else
-    const std::uint32_t unpack_A_src = formats.unpack_A_src;
-    const std::uint32_t unpack_B_src = formats.unpack_B_src;
-#endif
-    // As llk_unpack_AB_matmul_uninit: an MxFp4 operand's unpacker goes back to the Float16_b table format.
-    if (static_cast<DataFormat>(unpack_B_src) == DataFormat::MxFp4)
-    {
-        _llk_unpack_reconfig_data_format_src_<ckernel::p_unpacr::UNP_A, false>(unpack_B_src, static_cast<std::uint32_t>(DataFormat::Float16_b));
-    }
-    if (static_cast<DataFormat>(unpack_A_src) == DataFormat::MxFp4)
-    {
-        _llk_unpack_reconfig_data_format_src_<ckernel::p_unpacr::UNP_B, false>(unpack_A_src, static_cast<std::uint32_t>(DataFormat::Float16_b));
-    }
 }
 
 #endif
@@ -126,9 +98,6 @@ void uninit_zone()
 #include "llk_math_matmul.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -138,7 +107,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
     const std::uint32_t KT_DIM      = params.KT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
     // An output taller than one Dest section runs as blocks of rt_block rows, one section each.
     const std::uint32_t rt_block     = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
@@ -190,12 +158,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 
 #endif
@@ -204,6 +166,7 @@ void uninit_zone()
 
 #include "llk_sfpu/ckernel_sfpu_add.h"
 #include "llk_sfpu/ckernel_sfpu_srcs.h"
+#include "llk_sfpu_common.h"
 #include "llk_sfpu_srcs_api.h"
 #include "params.h"
 #include "sfpu_srcs_test_helpers.h"
@@ -211,8 +174,43 @@ void uninit_zone()
 using namespace ckernel;
 using namespace ckernel::sfpu;
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
+#ifdef SRCS_FORCED_AHEAD_NOPS
+// The add op with SRCS_FORCED_AHEAD_NOPS SFPNOPs before each load phase, so the production SfpuSrcsOpBase<Op, 2>::run is
+// the code under test: it issues the in0 unpack of slice g+2 first, and that SrcS write meets the bank slice g still
+// holds while the SFPU thread waits in the NOPs. A wrong result means the write did not hold. Layouts without a split
+// release (calculate()) run unchanged.
+template <typename AddOp>
+struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp>, 2>
+{
+    using Layout                           = typename AddOp::Layout;
+    static constexpr bool hw_clears_valids = AddOp::hw_clears_valids;
+    static constexpr bool split_release    = AddOp::split_release;
+
+    static void init_op()
+    {
+        AddOp::init_op();
+    }
+
+    static void load()
+    {
+        for (int n = 0; n < SRCS_FORCED_AHEAD_NOPS; n++)
+        {
+            TTI_SFPNOP(0, 0, 0);
+        }
+        AddOp::load();
+    }
+
+    static void op_store()
+    {
+        AddOp::op_store();
+    }
+
+    static void calculate()
+    {
+        AddOp::calculate();
+    }
+};
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -221,7 +219,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_S         = params.buffer_S;
     const Operand& buffer_T         = params.buffer_T;
     const Operand& buffer_Res       = params.buffer_Res;
@@ -231,15 +228,33 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     const DataFormat unpack_S_dst  = static_cast<DataFormat>(formats.unpack_S_dst);
     const DataFormat pack_S_src    = static_cast<DataFormat>(formats.pack_S_src);
-    const DataFormat l1_in_format  = static_cast<DataFormat>(formats.unpack_S_src);
-    const DataFormat l1_out_format = static_cast<DataFormat>(formats.pack_S_dst);
+    [[maybe_unused]] const DataFormat l1_in_format  = static_cast<DataFormat>(formats.unpack_S_src);
+    [[maybe_unused]] const DataFormat l1_out_format = static_cast<DataFormat>(formats.pack_S_dst);
 
     {
         START_PERF_MEASURE("INIT")
-        // init() takes no format: the L1 formats come per tile from Op::unpack and Op::pack in TILE_LOOP.
-        // Callers must keep stimuli_T_format == stimuli_S_format (FormatConfig has no unpack_T_* fields).
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
+        // Callers must keep stimuli_T_format == stimuli_S_format (FormatConfig has no unpack_T_* fields), so T is
+        // unpacked with S's format.
         // The SrcS layout is known only at runtime, so init and the tile loop each dispatch once.
+#ifdef SRCS_FORCED_AHEAD_NOPS
+        // The forced-ahead op runs the production run(num_tiles), which unpacks and packs through the buffers init() sets.
+        dispatch_sfpu_srcs_op<op::Add<>>(
+            unpack_S_dst,
+            pack_S_src,
+            [&](auto op)
+            {
+                decltype(op)::init(
+                    L1_ADDRESS(buffer_S[0]),
+                    L1_ADDRESS(buffer_T[0]),
+                    static_cast<DataFormat>(formats.unpack_S_src),
+                    L1_ADDRESS(buffer_Res[0]),
+                    static_cast<DataFormat>(formats.pack_S_dst));
+            });
+#else
+        // init() takes no format: the L1 formats come per tile from Op::unpack and Op::pack in TILE_LOOP.
         dispatch_sfpu_srcs_op<op::Add<>>(unpack_S_dst, pack_S_src, [&](auto op) { decltype(op)::init(); });
+#endif
         PROFILER_SYNC();
     }
     {
@@ -251,9 +266,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 pack_S_src,
                 [&](auto op)
                 {
+#ifndef SRCS_FORCED_AHEAD_NOPS
                     using Op = decltype(op);
+#endif
                     for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
                     {
+#ifdef SRCS_FORCED_AHEAD_NOPS
+                        ForcedAheadAddOp<decltype(op)>::run(num_tiles);
+#else
                         // As SfpuOp<op::Add<>, SfpuReg::SrcS, Unpack<S, T>, Pack<Res>>: unpack, pack and tile per tile.
                         for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
                         {
@@ -261,6 +281,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             Op::pack(L1_ADDRESS(buffer_Res[tile]), l1_out_format);
                             Op::run();
                         }
+#endif
                     }
                 });
         }
@@ -269,12 +290,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         wait_pack_idle();
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 
 #endif
@@ -286,9 +301,6 @@ void uninit_zone()
 #include "llk_pack_matmul.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -297,7 +309,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_faces   = params.num_faces;
     const Operand& buffer_C         = params.buffer_C;
 #endif
@@ -353,12 +364,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 
 #endif

@@ -31,9 +31,6 @@ constexpr std::uint8_t EPILOGUE_DONE_SEM = 0;
 #include "llk_unpack_matmul.h"
 #include "params.h"
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -43,7 +40,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
     const std::uint32_t KT_DIM      = params.KT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
     const Operand& buffer_B         = params.buffer_B;
     const ckernel::TensorShape tensor_shape_A =
@@ -57,7 +53,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        set_ttsync_enables<TRACK_ALL>(ckernel::TRISC_ID);
         // Matmul flips the unpacker roles: operand A drives UNPACR1/SrcB, operand B drives UNPACR0/SrcA.
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(tensor_shape_A, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
         constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP1;
@@ -89,30 +84,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
-#if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
-    // From L1, so run_kernel keeps nothing live for this call.
-    extern const volatile struct RuntimeParams __runtime_args_start[];
-    const std::uint32_t unpack_A_src = __runtime_args_start[0].formats.unpack_A_src;
-    const std::uint32_t unpack_B_src = __runtime_args_start[0].formats.unpack_B_src;
-#else
-    const std::uint32_t unpack_A_src = formats.unpack_A_src;
-    const std::uint32_t unpack_B_src = formats.unpack_B_src;
-#endif
-    // As llk_unpack_AB_matmul_uninit: an MxFp4 operand's unpacker goes back to the Float16_b table format.
-    if (static_cast<DataFormat>(unpack_B_src) == DataFormat::MxFp4)
-    {
-        _llk_unpack_reconfig_data_format_src_<ckernel::p_unpacr::UNP_A, false>(unpack_B_src, static_cast<std::uint32_t>(DataFormat::Float16_b));
-    }
-    if (static_cast<DataFormat>(unpack_A_src) == DataFormat::MxFp4)
-    {
-        _llk_unpack_reconfig_data_format_src_<ckernel::p_unpacr::UNP_B, false>(unpack_A_src, static_cast<std::uint32_t>(DataFormat::Float16_b));
-    }
 }
 
 #endif
@@ -122,9 +93,6 @@ void uninit_zone()
 #include "llk_math_common.h"
 #include "llk_math_matmul.h"
 #include "params.h"
-
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -136,7 +104,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t RT_DIM       = params.RT_DIM;
     const std::uint32_t KT_DIM       = params.KT_DIM;
     const std::uint32_t GROUP_KT_DIM = params.GROUP_KT_DIM;
-    const std::uint32_t LOOP_FACTOR  = params.LOOP_FACTOR;
     const ckernel::TensorShape tensor_shape_A =
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in0_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_A);
     const ckernel::TensorShape tensor_shape_B =
@@ -150,6 +117,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         // A partial last group would stay in a Dest section that is never handed to the SFPU.
         LLK_ASSERT(GROUP_KT_DIM > 0 && KT_DIM % GROUP_KT_DIM == 0, "KT_DIM must be a whole number of quantization groups");
+        // The SFPU scale stage walks 16-row faces of a 2x2 output tile.
+        LLK_ASSERT(
+            tensor_shape_A.face_r_dim == MAX_FACE_R_DIM && tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_B.face_r_dim == MAX_FACE_R_DIM &&
+                tensor_shape_B.total_num_faces() == NUM_FACES,
+            "int4 dequant: the SFPU scale stage supports 32x32 tiles only");
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
             set_up_fpu_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
@@ -157,6 +129,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         const DataFormat math_format = static_cast<DataFormat>(formats.math);
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+        // matmul_block_init's ALU config, before the matmul init.
+        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
         _llk_math_matmul_init_<(ckernel::MathFidelity)MATH_FIDELITY, ENABLE_DIRECT_INDEXING, ENABLE_2X_FORMAT>(
             math_format, math_format, CT_DIM, RT_DIM, tensor_shape_A, tensor_shape_B);
         PROFILER_SYNC();
@@ -198,12 +172,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 
 #endif
@@ -272,15 +240,11 @@ inline void record_face_seq()
         });
 }
 
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_C         = params.buffer_C;
     const Operand& buffer_S         = params.buffer_S;
     const Operand& buffer_T         = params.buffer_T;
@@ -446,9 +410,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                     // Let PACK0 overwrite the tiles (next loop's group 0) only once PACK1 is done.
                     // PACK0 waits for this only before a following loop.
-                    if (loop + 1 < LOOP_FACTOR)
+                    if constexpr (LOOP_FACTOR > 1)
                     {
-                        t6_semaphore_post<p_stall::PACK1>(EPILOGUE_DONE_SEM);
+                        if (loop + 1 < LOOP_FACTOR)
+                        {
+                            t6_semaphore_post<p_stall::PACK1>(EPILOGUE_DONE_SEM);
+                        }
                     }
                 }
             }
@@ -457,12 +424,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         wait_pack_idle();
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 
 #endif
@@ -472,12 +433,8 @@ void uninit_zone()
 #include "ckernel_buf_desc.h"
 #include "llk_pack.h"
 #include "llk_pack_common.h"
-#include "llk_pack_matmul.h"
 #include "llk_sync.h"
 #include "params.h"
-
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -487,7 +444,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_groups  = params.KT_DIM / params.GROUP_KT_DIM;
     const Operand& buffer_Res       = params.buffer_Res;
     const ckernel::TensorShape output_shape =
@@ -500,6 +456,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr bool active = PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE;
     {
         START_PERF_MEASURE("INIT")
+        // compute_kernel_hw_startup's pack setup (llk_pack_hw_configure, llk_pack_init). It sits in INIT like the unpack
+        // and math startup in this kernel and the pack startup of every other Quasar perf kernel.
+        // The SFPU leaves fp32 in Dest; the Int32 format inferred from the matmul does not apply.
+        if constexpr (active)
+        {
+            ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(output_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
+            _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(DataFormat::Float32, ckernel::ReluConfig::none());
+            _llk_pack_init_(ckernel::trisc::BFD_ID_PACK0, output_shape);
+        }
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
             set_up_fpu_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
@@ -507,15 +472,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (active)
         {
             set_up_zero_dest_dvalid_handshake_for_pack();
-        }
-
-        if constexpr (active)
-        {
-            // The SFPU leaves fp32 in Dest; the Int32 format inferred from the matmul does not apply.
-            ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(output_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
-            constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
-            _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(DataFormat::Float32, ckernel::ReluConfig::none());
-            _llk_pack_matmul_init_(bfd_pack, RT_DIM, CT_DIM, 1 /*num_subblocks_c_dim*/, output_shape);
         }
         PROFILER_SYNC();
     }
@@ -537,10 +493,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
                 for (std::uint32_t group = 0; group < num_groups; ++group)
                 {
-                    // Group 0 writes the result tiles; later groups accumulate onto them in L1 (fp32).
-                    TTI_STALLWAIT(p_stall::STALL_CFG, 0, 0, p_stall::PACK0);
+                    // pack_reconfig_l1_acc, then pack_block: group 0 writes the result tiles, later groups
+                    // accumulate onto them in L1 (fp32).
                     _llk_pack_set_l1_acc_<p_pacr::PACK0>(group > 0 /*l1_acc_en*/);
-                    _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, 0 /*start_l1_tile_idx*/, output_shape);
+                    _llk_pack_(0 /*start_math_dest_tile_idx*/, 0 /*start_l1_tile_idx*/, output_shape, RT_DIM * CT_DIM);
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
                         _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
@@ -551,17 +507,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     t6_semaphore_post<p_stall::PACK0>(ACC_READY_SEM);
                 }
             }
-            TTI_STALLWAIT(p_stall::STALL_CFG, 0, 0, p_stall::PACK0);
-            _llk_pack_set_l1_acc_<p_pacr::PACK0>(false /*l1_acc_en*/);
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
+    // Outside the zones: later tests must not inherit L1 accumulation.
+    if constexpr (active)
+    {
+        TTI_STALLWAIT(p_stall::STALL_CFG, 0, 0, p_stall::PACK0);
+        _llk_pack_set_l1_acc_<p_pacr::PACK0>(false /*l1_acc_en*/);
+    }
 }
 
 #endif

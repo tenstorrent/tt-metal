@@ -88,19 +88,25 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
     close = next(i for i in range(loop, len(llk)) if llk[i].strip() == "}" and "dst_reg++" in llk[i - 1])
     assert [l.strip() for l in llk[close + 1 : close + 5]] == [
         "#else",
-        "_sfpu_exp_fp32_accurate_tti_<SCALE_EN, ITERATIONS>(exp_base_scale_factor);",
+        "_sfpu_exp_fp32_accurate_tti_<SCALE_EN, ITERATIONS, SCALE_FP32>(exp_base_scale_factor);",
         "#endif",
         "}",
     ], "the LLK's fp32-dest branch changed after its sfpi loop: re-derive exp_live.h"
     replay_tests = (fp.REPO_ROOT / "tests/tt_metal/tt_metal/llk/test_sfpu_exp_fp32_replay.cpp").read_text()
     assert "TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32ReplayBitExact)" in replay_tests
     body = [l.strip() for l in llk[loop : close + 1]]
-    assert body[1:4] == [
+    # the copy is the bf16-scale branch (SCALE_FP32 false), calculate_exponential's default
+    assert body[1:9] == [
         "sfpi::vFloat val = sfpi::dst_reg[0];",
+        "if constexpr (SCALE_FP32) {",
+        "sfpi::dst_reg[0] = _ckernel_sfpu_exp_accurate_fp32_scale_<SCALE_EN, is_fp32_dest_acc_en>(",
+        "val, exp_base_scale_factor);",
+        "} else {",
         "sfpi::dst_reg[0] =",
         "_ckernel_sfpu_exp_accurate_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);",
+        "}",
     ], body
-    assert body[4] == "sfpi::dst_reg++;" and body[5] == "}"
+    assert body[9] == "sfpi::dst_reg++;" and body[10] == "}"
     expected = "\n".join(
         [
             "    for (int d = 0; d < end; d++) {",  # end = 2 * (last live pair + 1): the face step is CR-based (see the header)
@@ -125,27 +131,28 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
     # the fp32-dest path is the loop, not the bf16 replay body: pinned on the LLK source and on the copy
     llk = (fp.REPO_ROOT / "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_exp.h").read_text()
     assert (
-        "_sfpu_exp_21f_bf16_tti_<SCALE_EN, is_fp32_dest_acc_en, CLAMP_NEGATIVE, ITERATIONS>" in llk
+        "_sfpu_exp_21f_bf16_tti_<SCALE_EN, is_fp32_dest_acc_en, CLAMP_NEGATIVE, ITERATIONS, SCALE_FP32>" in llk
     )  # the other branch
     assert _code('static_assert(is_fp32_dest_acc_en, "the live-vector exp is the precise fp32-dest path') in _code(
         header
     )
-    # the face loop is the LLK's VectorMode::RC dispatch: start, four faces each followed by the face increment, done
-    common = (fp.REPO_ROOT / "tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_sfpu_common.h").read_text()
-    rc = common[
-        common.index("if (vector_mode == VectorMode::RC)") : common.index("else if (vector_mode == VectorMode::R)")
-    ]
+    # the face loop is the LLK's VectorMode::RC dispatch: one calculation scope around the walk of the four faces of
+    # the default shape, each face followed by a one-face step
+    llk_lib = fp.REPO_ROOT / "tt_metal/tt-llk/tt_llk_blackhole/llk_lib"
+    params = (llk_lib / "llk_math_eltwise_unary_sfpu_params.h").read_text()
+    assert "llk::sfpu::walk_faces<llk::sfpu::detail::legacy_shape<VectorMode::RC>()>(dst_index, face);" in params
+    shim = (llk_lib / "sfpu/shim.h").read_text()
     assert (
-        "for (int face = 0; face < 4; face++)" in rc and rc.count("_llk_math_eltwise_sfpu_inc_dst_face_addr_();") == 1
+        "template <VectorMode Mode, int Iterations = MAX_FACE_VECTORS>\nconstexpr ckernel::TensorShape legacy_shape()"
+        in shim
     )
-    params = (
-        fp.REPO_ROOT / "tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_unary_sfpu_params.h"
-    ).read_text()
-    assert (
-        params.index("_llk_math_eltwise_sfpu_start_(dst_index);")
-        < params.index("_llk_math_eltwise_sfpu_apply_vector_mode_(")
-        < params.index("_llk_math_eltwise_sfpu_done_();")
-    )
+    assert "Mode == VectorMode::RC || Mode == VectorMode::C ? ckernel::MAX_NUM_FACES_R_DIM : 1;" in shim
+    assert "Mode == VectorMode::RC || Mode == VectorMode::R ? ckernel::MAX_NUM_FACES_C_DIM : 1;" in shim
+    traverse = (llk_lib / "sfpu/traverse.h").read_text()
+    walk = traverse[traverse.index("inline void walk_faces") :]
+    loop = walk.index("detail::repeat<face_count(Shape), UnrollFaces>(")
+    assert walk.index("CalculationScope scope(output_index);") < loop
+    assert loop < walk.index("functor();\n                step_faces<face_stride>();")
     math = header[header.index("inline void exp_tile_live_math") : header.index("}  // namespace sfpu")]
     assert (
         math.index("_llk_math_eltwise_sfpu_start_(dst_index);")
@@ -154,12 +161,13 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
         < math.index("_llk_math_eltwise_sfpu_inc_dst_face_addr_();")
         < math.index("_llk_math_eltwise_sfpu_done_();")
     )
-    # the face increment is two 8-row steps = 16 DST rows = one face of the fp32 tile; a vector is two rows
-    assert "math::inc_dst_addr<8>();\n    math::inc_dst_addr<8>();" in common
+    # the face increment is the walk's one-face step: 16 DST rows = one face of the fp32 tile; a vector is two rows
+    assert "inline void _llk_math_eltwise_sfpu_inc_dst_face_addr_()\n{\n    llk::sfpu::step_faces<1>();\n}" in shim
+    assert "constexpr std::size_t rows = (Faces * 8) << 1;" in traverse
     assert "_sfpu_check_<DST_SYNC_MODE>(idst, VectorMode::RC)" in header
     exp_api = (fp.REPO_ROOT / "tt_metal/hw/inc/api/compute/eltwise_unary/exp.h").read_text()
-    assert (
-        "(approx, is_fp32_dest_acc_en, scale_en, iterations, (input_clamping == InputClamping::ClampToNegative))"
-        in exp_api
-    )
+    assert _code(
+        "(approx, is_fp32_dest_acc_en, scale_en, iterations, (input_clamping == InputClamping::ClampToNegative),"
+        " (scale_dtype == ScaleDType::Fp32))"
+    ) in _code(exp_api)
     assert "int iterations = 8" in exp_api  # 8 vectors per face
