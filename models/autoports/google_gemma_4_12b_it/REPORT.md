@@ -7,32 +7,33 @@ Work in progress. Sections below are filled as items finish.
 ## Outcomes (working numbers; final tables at the end of the run)
 
 ### 1. Decode (traced, ms per step (DRAM util); util = (weights + KV bytes per step / 512 GB/s) / step)
-**Final, commit dcf77205c21** (work/final/dcf77205c21/decode*.log, 00:20Z on 12-19): bf16 KV cache, bfp8 weights,
-batch-invariant attention (ATTN_M_EXACT, ATTN_DYN, ATTN_EAGER on), cross-layer carry 1024 tiles, config-ring fix.
+**Final, commit 71997481125** (work/final/71997481125/decode*.log, 02:48Z on 12-19): bf16 KV cache, bfp8 weights,
+batch-invariant attention (ATTN_M_EXACT, ATTN_DYN, ATTN_EAGER, ATTN_PS2_FULL=6,270 on), cross-layer carry 1024 tiles,
+config-ring fix. (dcf77205c21, before PS2: same within 0.03 ms everywhere except b1 262144 38.14 ms.)
 
 | batch \ context | 4096 | 32768 | 262144 |
 |---|---|---|---|
-| 1 | **27.83 (0.916)** | **29.06 (0.909)** | **38.14 (0.885)** |
-| 16 | **45.00 (0.829)** | **61.56 (0.844)** | does not fit (16 × 4.6 GB KV); **4 users: 68.19 (0.893)**, 3 users: 58.89 (0.880) |
+| 1 | **27.81 (0.917)** | **29.03 (0.910)** | **37.23 (0.907)** |
+| 16 | **45.03 (0.828)** | **61.58 (0.844)** | does not fit (16 × 4.6 GB KV); **4 users: 68.35 (0.891)**, 3 users: 58.87 (0.881) |
 
 At 262144 the largest batch that fits is 4 (KV 18.5 GB + weights 12.65 GB of the 32 GB device); it is reported in
 place of 16. Floors (ms): b1 25.49 / 26.41 / 33.75; b16 37.29 / 51.97; b4 at 262144 60.88.
-Tokens/s at these steps: b1 35.9 / 34.4 / 26.2 per user; b16 355.5 / 259.9 total; b4 262144 58.7 total.
+Tokens/s at these steps: b1 36.0 / 34.5 / 26.9 per user; b16 355.4 / 259.8 total; b4 262144 58.5 total.
 
 Part by part (scripts/roofline.py on the per-layer M-core stamps of the same runs; measured / floor ms):
 
 | part | b1 4K | b1 32K | b1 262K | b16 4K | b16 32K | b4 262K |
 |---|---|---|---|---|---|---|
-| sliding layers (40) | 20.14 / 19.26 | 20.11 / 19.26 | 20.09 / 19.26 | 34.48 / 29.09 | 34.31 / 29.09 | 23.68 / 21.22 |
-| full layers (8) | 4.50 / 4.15 | 5.75 / 5.06 | 14.85 / 12.40 | 7.28 / 6.11 | 23.85 / 20.79 | 41.16 / 37.57 |
-| program gaps (47) | 0.97 / 0 | 0.97 / 0 | 0.97 / 0 | 0.93 / 0 | 0.94 / 0 | 0.99 / 0 |
-| LM head | 2.11 / 2.09 | 2.11 / 2.09 | 2.12 / 2.09 | 2.13 / 2.09 | 2.12 / 2.09 | 2.12 / 2.09 |
-| outside device stamps | 0.11 | 0.12 | 0.11 | 0.19 | 0.34 | 0.23 |
+| sliding layers (40) | 20.11 / 19.26 | 20.07 / 19.26 | 20.09 / 19.26 | 34.43 / 29.09 | 34.43 / 29.09 | 23.69 / 21.22 |
+| full layers (8) | 4.50 / 4.15 | 5.75 / 5.06 | 13.95 / 12.40 | 7.30 / 6.11 | 23.76 / 20.79 | 41.37 / 37.57 |
+| program gaps (47) | 0.97 / 0 | 0.97 / 0 | 0.97 / 0 | 0.93 / 0 | 0.93 / 0 | 0.99 / 0 |
+| LM head | 2.12 / 2.09 | 2.12 / 2.09 | 2.11 / 2.09 | 2.13 / 2.09 | 2.13 / 2.09 | 2.12 / 2.09 |
+| outside device stamps | 0.12 | 0.12 | 0.11 | 0.25 | 0.33 | 0.18 |
 
 Where the gap is (M-core and attention-core stamps; attention agent's analysis 00:40Z):
 - **b1, sliding layers** (+0.88 ms): the M weight stream runs at ~485 GB/s (drained at 487 µs per layer against a 465 µs
   floor); attention (21 µs) fits inside the 25 µs weight ring, so the reader does not stall.
-- **b1, full layers** (+0.35 ms at 4K, +0.69 at 32K, +2.44 at 262K): the O segment (2048 tiles per core) is ~3× the ring,
+- **b1, full layers** (+0.35 ms at 4K, +0.69 at 32K, +1.55 at 262K, from +2.44 before ATTN_PS2_FULL): the O segment (2048 tiles per core) is ~3× the ring,
   so the M reader stalls until attention returns; the attention stage reads the full layer's KV at ~69% of the DRAM
   rate in its window at 32K.
 - **program gaps** (~0.95 ms at every point): the switches between sliding and full attention programs (16 per step,
@@ -131,7 +132,7 @@ Short texts at 16e3c7af8af / 46b3a96db42 (bf16 KV, ATTN_M_EXACT on; 4 texts deco
 | CPU bit-exact sim, bfp8 weights, bf16 KV/act/residual | 0.0155 / 0.067 / 95.4% | 0.0069 / 0.0081 / 98.4% | 0.0254 / 0.042 / 97.5% | 0.0515 / 0.127 / 94.0% | |
 | CPU sim, bf16 weights, bf16 KV/act/residual | 0.0044 / 0.018 / 98.3% | 0.0008 / 0.0014 / 99.7% | 0.0018 / 0.0066 / 98.4% | 0.0181 / 0.027 / 96.6% | |
 
-**Long, final (dcf77205c21, bf16 KV, accuracy_long 32768)**: long32k, positions 32768–33279 decoded after a 32768-token prefill: KL mean **0.0089**, p95 **0.0229**, max 1.00, top-1 **98.2%** — within the bounds and within a point of short-context top-1 (work/final/dcf77205c21/long.log). Earlier (bfp8 KV, 180c6944584): 0.0124 / 0.029 / 97.5%
+**Long, final (dcf77205c21 and again 71997481125 with identical numbers; bf16 KV, accuracy_long 32768)**: long32k, positions 32768–33279 decoded after a 32768-token prefill: KL mean **0.0089**, p95 **0.0229**, max 1.00, top-1 **98.2%** — within the bounds and within a point of short-context top-1 (work/final/dcf77205c21/long.log). Earlier (bfp8 KV, 180c6944584): 0.0124 / 0.029 / 97.5%
 (rerun on the final setup pending).
 
 What the numbers say (agent-hours ~6 across lead, sim and debugging subagents):
