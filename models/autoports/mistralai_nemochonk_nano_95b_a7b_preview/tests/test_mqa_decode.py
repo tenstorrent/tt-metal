@@ -94,6 +94,9 @@ def placement(batch, ncores):
     return dict(ncores=ncores)
 
 
+KI_STASH = None  # tests (test_append_prefill): a dict -> run_case stores (seed, cached kI row t, h[t]) per (batch, u, t)
+
+
 def e4m3_nbr_misses(dev, ref32):
     """fp8 append, per element: dev (the cached key, qdq'd) must be one of the two e4m3 values bracketing the fp32
     reference (scale: the reference's, a pow2 per 128 from bf16(ref)) -> (misses, flips vs the reference's rounding)."""
@@ -143,6 +146,7 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
     wqi = W["i_wq"] * W["i_qn_w"][None, :]
     ins = dict(q=[], qi=[], wi=[], kvnew=[], kinew=[], h=[], qi_raw=[], ki_raw=[])
     hist = []
+    hist_h = {}
     for u, t in enumerate(ts):
         if t < 0:
             gi = torch.Generator().manual_seed(77 + u)
@@ -154,6 +158,7 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
         h = G.synthetic_h(W, t + 1, seed=seed * 100 + u)
         if land:
             h[t] = r7(h[t])  # the hub rounds h to 1+6 bits; every projection of position t sees that h
+        hist_h[u] = h[t]
         P = G.projections(W, h)
         kv = torch.cat([P["K"], P["V"]], 1)  # [t+1, 512]
         if t > 0:
@@ -220,6 +225,8 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
         app_kv = float((kvd[t] - bf(ins["kvnew"][u])).abs().max())
         ki_ref = F8.qdq_rows(P["kI"][t : t + 1].bfloat16().float())[0] if FP8 else P["kI"][t]
         app_ki = rel(kid[t], ki_ref)
+        if KI_STASH is not None:
+            KI_STASH[(batch, u, t)] = (seed * 100 + u, kid[t].clone(), hist_h[u].clone())
         if FP8:  # per element (with the rel check): one of the two e4m3 neighbours of the fp32 reference
             nmiss, nflip = e4m3_nbr_misses(kid[t], P["kI"][t].float())
             print(f"APPEND8 b{batch} u{u} t={t}: e4m3 neighbour misses {nmiss} / 128, differs from the reference "
