@@ -1,4 +1,4 @@
-Current item: switch tile geometry inside the fused decoder for the attention stage | started 2026-12-19 01:14:07 UTC | next: compare 8-row decode with the full 32-row attention control | latest B1 32768 DRAM utilization: 30.16% corrected at c08572b8502, 50.92% fast real text at a92f48f87c6
+Current item: measure projection error and routing through the first global attention visit | started 2026-12-19 01:15:46 UTC | next: check whether compact history disturbs the earliest expert choices | latest B1 32768 DRAM utilization: 30.16% corrected at c08572b8502, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3187,3 +3187,19 @@ The narrower d872ceb22ab test (.00375 device h) confirmed exact WO and down on 1
 **Visit-15 margin diagnosis.** At 706ca7fb41b the restored-input test ran .0173 device h. On 326955009f8 arithmetic, the reference +1.99676 millionths margin at (15,839) became −2.38419 for the FP32 router on the computed inputs (linear prediction −2.47153). The first wrong choice was restored with fresh inputs. Contributions from resetting the input of each visit separately total −6.26781 for attention, −.39259 for mixing and −.68159 for experts and activation rounding. Their sum predicts −5.33595, so interactions are material. Visit 6 dominates (−5.043 from attention). The separate branch-level diagnostic, which excludes intermediate MLP mix interaction, gave QKV −1.47778, context −1.54538, WO −.38246, attention convolution +.06130, experts +.20051, MLP convolution +.01618, final mix −.87913. On 8b02e48168f signed QKV this selection matched the reference.
 
 **Small tile geometry.** Implement the isolated 8×32 option inside the one-program decoder with a full operand and pack reconfiguration at both edges of SDPA. Leave prologue, TP and projection geometry at 32×32. The two switches can consume at most ~20 µs per visit (assuming .98 ms gain from the eight global visits) before erasing their benefit. Hold the full-row instruction flag off in this trial and reject mixed schedules explicitly. Estimate .08 h programming, .03 h device on five fused layers. The shared-window descriptor 7f73336063b passed the CPU layout and segment tests. Integration awaits the window performance check.
+
+#### Signed QKV at 32K
+
+At 706ca7fb41b (.0404 h board) the teacher-forced and resumed suffix matched exactly. Prompt points 128/4096/32768 .30862/3.92952/34.14273 s (.637%, 1.704%, 1.800% useful FPU). The extra paired issue and weight loads saved .113 s vs .2 forecast at 32K with the sign change. Long n=436 mean KL .009070, p95 .018778, top-1 97.48%.
+
+| Absolute positions | N | Mean KL | p95 KL | Top-1 |
+|---|---:|---:|---:|---:|
+| 32767 | 1 | .011198 | .011198 | 100% |
+| 32768–32895 | 128 | .025423 | .034931 | 94.53% |
+| 32896–33023 | 128 | .001254 | .006126 | 98.44% |
+| 33024–33151 | 127 | .003638 | .015705 | 99.21% |
+| 33152–33279 | 52 | .001288 | .005833 | 98.08% |
+
+Sets differing from FP32 on 32K fell from 271,320 to 213,817. Of 32768 rows, 29631 differed at least once. At visits 5/11/17/23/29/35/41/47 the new counts are 3/161/765/3847/3912/8144/8073/8756. Visit 0 row 11220 remains a disagreement, margin .50664 millionths. Measure the complete first six visits of this prompt for each candidate, requiring reproduction of the signed reference device choices as the control. On each, estimate how much of the local error arises before the router by scoring the actual two activation terms with the checkpoint router on CPU. Track median error up to the input of each expert, and estimate drift in the choices separately. Estimate .1 h coding and .04 h board.
+
+At 2039f6f991d all ten grouped-prefetch comparisons were bitwise exact. B1 savings across visits 0/5/18/23/47 in µs 11.89/−1.08/4.78/16.35/10.47. At B16 −.29/6.99/2.23/4.06/9.07. Compare on the full real graph as local variation is substantial.
