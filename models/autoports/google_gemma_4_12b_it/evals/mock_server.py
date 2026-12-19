@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Tiny mock OpenAI chat server (stdlib only) to test the eval tooling without a model or a device.
 
-  python mock_server.py --port 18000 [--oracle gpqa.csv] [--acc 0.7] [--gold-patch FILE] [--fetch] [--log requests.jsonl]
+  python mock_server.py --port 18000 [--oracle gpqa.csv] [--oracle-json gold.json] [--acc 0.7] [--gold-patch FILE]
+                        [--fetch] [--log requests.jsonl]
 
 Modes are picked from the request: tools with a `bash` tool -> scripted mini-SWE-agent steps (optionally applies a
 gold patch, optionally runs a `git fetch` for the audit test); other tools or a tau2 user prompt -> tau2 turns;
 otherwise GPQA: answers 'Answer: X' (correct with probability --acc when --oracle gives the right answer),
 with thinking in `reasoning` when enable_thinking is on, and some capped, looping and stray-token replies.
+AIME prompts (\\boxed{} instruction) get boxed / 'final answer is' integers, MMLU-Pro prompts 'The answer is (X)'
+over up to 10 options, MMMLU prompts (GPQA's template, non-English question) multilingual 'Answer:' forms; their
+gold comes from --oracle-json {question text: gold letter or integer} (tests/make_oracle.py).
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CFG: dict = {}
+SEEN: dict = {}
 LOCK = threading.Lock()
 
 
@@ -54,6 +59,8 @@ def gpqa_reply(body: dict) -> tuple[str, str, str, int]:
         return "I do not understand.", "", "stop", 20
     q, choices = m.group(1).strip(), [m.group(i).strip() for i in range(2, 6)]
     gold = CFG["oracle"].get(q)
+    if gold is None and q in CFG["oracle_json"]:
+        return mmmlu_reply(body, prompt, str(CFG["oracle_json"][q]))
     u = h("gpqa" + prompt)
     if gold is not None and gold in choices:
         right = letters[choices.index(gold)]
@@ -77,6 +84,85 @@ def gpqa_reply(body: dict) -> tuple[str, str, str, int]:
     if kind < 0.20:  # markdown variant
         return f"**Answer: {pick}**", think, "stop", 260
     return f"Short explanation.\n\nAnswer: {pick}", think, "stop", 280 + int(u * 400)
+
+
+THINK = "Let me think step by step. " + "The relevant quantity is conserved, so we compute it. " * 12
+CAPPED = "step " * 5 + ("I should double check the calculation again. " * 400)
+
+
+def _pick(prompt: str, right, wrong_pool: list):
+    wrong = [x for x in wrong_pool if x != right]
+    return right if h("acc" + prompt) < CFG["acc"] else wrong[int(h("w" + prompt) * len(wrong))]
+
+
+def aime_reply(body: dict, prompt: str) -> tuple[str, str, str, int]:
+    problem = prompt.split("\n\n", 1)[1]
+    gold = CFG["oracle_json"].get(problem)
+    right = int(gold) if gold is not None else int(h("aime" + prompt) * 1000)
+    pick = _pick(prompt, right, [right + 1, right - 1, 0, 999, 500])
+    with LOCK:  # the K samples of a problem get different reply kinds
+        nth = SEEN[prompt] = SEEN.get(prompt, -1) + 1
+    kind = h(f"kind{nth}" + prompt)
+    if kind < 0.08:
+        return "", CAPPED, "length", body.get("max_tokens", 100)
+    if kind < 0.12:
+        return "<|channel>thought\nstill working on it", THINK, "length", body.get("max_tokens", 100)
+    if kind < 0.16:
+        return "I could not finish the computation.", THINK, "stop", 900
+    if kind < 0.24:
+        return f"Adding the cases gives the total.\n\nThe final answer is **{pick}**.", THINK, "stop", 2000
+    if kind < 0.30:
+        return (
+            f"First guess \\boxed{{{pick + 3}}} was wrong; correcting:\n\n$$\\boxed{{{pick:03d}}}$$",
+            THINK,
+            "stop",
+            2500,
+        )
+    return f"So $m+n = {pick}$.\n\n\\boxed{{{pick}}}", THINK, "stop", 3000 + int(h("t" + prompt) * 12000)
+
+
+def mmlupro_reply(body: dict, prompt: str) -> tuple[str, str, str, int]:
+    q = prompt.rsplit("Question: ", 1)[1].split("\nOptions: ", 1)[0]
+    n_opt = len(re.findall(r"(?m)^(?:Options: )?[A-J]\. ", prompt.rsplit("Question: ", 1)[1]))
+    letters = "ABCDEFGHIJ"[:n_opt]
+    gold = CFG["oracle_json"].get(q)
+    right = gold if gold in tuple(letters) else letters[int(h("mp" + prompt) * n_opt)]
+    pick = _pick(prompt, right, list(letters))
+    kind = h("kind" + prompt)
+    if kind < 0.06:
+        return "", CAPPED, "length", body.get("max_tokens", 100)
+    if kind < 0.10:
+        return "None of the options fits exactly.", THINK, "stop", 400
+    if kind < 0.16:
+        return f"Answer: {pick}", THINK, "stop", 500
+    if kind < 0.22:
+        return f"**The answer is {pick}**", THINK, "stop", 500
+    if kind < 0.26:
+        return f"$\\boxed{{{pick}}}$", THINK, "stop", 500
+    return (
+        f"Option analysis done; the answer is ({right if pick != right else 'A'}) at first sight, but checking again, the answer is ({pick}).",
+        THINK,
+        "stop",
+        600 + int(h("t" + prompt) * 3000),
+    )
+
+
+def mmmlu_reply(body: dict, prompt: str, gold: str) -> tuple[str, str, str, int]:
+    pick = _pick(prompt, gold, list("ABCD"))
+    kind = h("kind" + prompt)
+    if kind < 0.06:
+        return "", CAPPED, "length", body.get("max_tokens", 100)
+    if kind < 0.10:
+        return "Keine der Optionen passt.", THINK, "stop", 300
+    if kind < 0.16:
+        return f"Erklärung.\n\nAntwort: {pick}", THINK, "stop", 400
+    if kind < 0.22:
+        return f"解释。\n\n答案：{pick}", THINK, "stop", 400
+    if kind < 0.28:
+        return "شرح.\n\nالإجابة: " + "أبجد"["ABCD".index(pick)], THINK, "stop", 400
+    if kind < 0.32:
+        return f"**Answer: ({pick})**", THINK, "stop", 400
+    return f"Short explanation.\n\nAnswer: {pick}", THINK, "stop", 500 + int(h("t" + prompt) * 2000)
 
 
 def swe_reply(body: dict) -> tuple[str, list, str]:
@@ -194,6 +280,12 @@ class H(BaseHTTPRequestHandler):
         ):
             content, tool_calls, finish = tau2_reply(body)
             reasoning = "Consider what to do." if thinking else ""
+        elif "\\boxed{}" in text_of(body["messages"][-1]) and "between 0 and 999" in text_of(body["messages"][-1]):
+            content, reasoning_, finish, ntok = aime_reply(body, text_of(body["messages"][-1]))
+            reasoning = reasoning_ if thinking else ""
+        elif '"The answer is (X)"' in text_of(body["messages"][-1]):
+            content, reasoning_, finish, ntok = mmlupro_reply(body, text_of(body["messages"][-1]))
+            reasoning = reasoning_ if thinking else ""
         else:
             content, reasoning_, finish, ntok = gpqa_reply(body)
             reasoning = reasoning_ if thinking else ""
@@ -223,6 +315,7 @@ def main():
     ap.add_argument("--port", type=int, default=18000)
     ap.add_argument("--model", default="google/gemma-4-12B-it")
     ap.add_argument("--oracle")
+    ap.add_argument("--oracle-json", help="{question text: gold} for AIME / MMLU-Pro / MMMLU prompts")
     ap.add_argument("--acc", type=float, default=0.7)
     ap.add_argument("--gold-patch")
     ap.add_argument("--fetch", action="store_true")
@@ -232,6 +325,7 @@ def main():
     CFG.update(
         model=a.model,
         oracle=load_oracle(a.oracle) if a.oracle else {},
+        oracle_json=json.load(open(a.oracle_json, encoding="utf-8")) if a.oracle_json else {},
         acc=a.acc,
         gold=a.gold_patch,
         fetch=a.fetch,

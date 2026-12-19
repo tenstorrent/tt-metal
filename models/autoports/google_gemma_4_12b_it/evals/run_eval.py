@@ -5,7 +5,12 @@
   run_eval.py gpqa198  --endpoint ... [--concurrency 16]
   run_eval.py swe-short|swe10|swe100 --endpoint ... [--concurrency 2]
   run_eval.py tau2     --endpoint ... [--concurrency 16] [--num-trials 1]
+  run_eval.py aime30   --endpoint ... [--concurrency 16] [--k 4]           # AIME 2026, 30 problems x K samples
+  run_eval.py mmlupro  --endpoint ... [--concurrency 16] [--n 420]         # MMLU-Pro, 30 per category (--n 0: all)
+  run_eval.py mmlupro-full --endpoint ...                                   # MMLU-Pro, all 12032
+  run_eval.py mmmlu    --endpoint ... [--concurrency 16] [--n 280]         # MMMLU, 20 per language
   run_eval.py --estimate --tok-s 25 --concurrency 16        # expected tokens and wall hours per eval
+  run_eval.py --estimate --total-tok-s 290 --concurrency 16 # same, from the measured aggregate rate
 
 Results: $EVALS_WORK/results/<UTC>_<eval>[_tag]/ with flags.json (every pin, endpoint /v1/models, tool versions,
 git commit of this repo), the runner's own files, scan output, and result.json. Results from different flags are
@@ -33,6 +38,17 @@ EVALS = {
     "swe10": "SWE-10 (first 10 of SWE-100)",
     "swe100": "SWE-100",
     "tau2": "tau2-bench v1.0.1, airline+retail+telecom base splits, local user simulator",
+    "aime30": "AIME 2026 I+II, 30 problems x K samples (default 4), MathArena prompt, thinking on, card sampling",
+    "mmlupro": "MMLU-Pro test, seeded category-stratified subset (default 420 = 30 x 14), 0-shot official prompt",
+    "mmlupro-full": "MMLU-Pro test, all 12032, 0-shot official prompt",
+    "mmmlu": "MMMLU 14 languages, seeded subset stratified by language and subject (default 280 = 20 x 14), simple-evals prompt",
+}
+# runner, results scan kind, default size flag for the single-turn evals
+QA = {
+    "aime30": ("aime.py", "aime", []),
+    "mmlupro": ("mmlupro.py", "mmlupro", []),
+    "mmlupro-full": ("mmlupro.py", "mmlupro", ["--n", "0"]),
+    "mmmlu": ("mmmlu.py", "mmmlu", []),
 }
 # Expected output tokens per task (evals skill facts.md, other models; replace by this model's measurements).
 TOK = {
@@ -42,6 +58,13 @@ TOK = {
     "swe10": (10, 13e3),
     "swe100": (100, 13e3),
     "tau2": (278, 25e3),
+    # thinking models of this class (public reports, e.g. MathArena token counts, Qwen3/gpt-oss model cards):
+    # AIME ~15-20K output tokens per sample, MMLU-Pro and MMMLU a few K (long tails on math items). This model's
+    # GPQA-198 measured 12.7K mean / 11.7K median (vs 16K assumed above), so MMLU-Pro ~4K, MMMLU ~3K.
+    "aime30": (120, 18e3),
+    "mmlupro": (420, 4e3),
+    "mmlupro-full": (12032, 4e3),
+    "mmmlu": (280, 3e3),
 }
 
 
@@ -53,8 +76,13 @@ def estimate(tok_s: float, conc: int):
         c = min(conc, n)
         hours = n * t / (tok_s * c) / 3600
         print(
-            f"  {k:10s} {n:4d} tasks x ~{t / 1e3:.0f}K out tokens = {n * t / 1e6:5.2f}M tokens -> ~{hours:5.1f} h at effective concurrency {c}"
+            f"  {k:12s} {n:5d} tasks x ~{t / 1e3:4.1f}K out tokens = {n * t / 1e6:6.2f}M tokens -> ~{hours:5.1f} h at effective concurrency {c}"
             + ("  (+ prefill/tool time: SWE x1.3-2, tau2 x1.2-1.5)" if k.startswith(("swe", "tau2")) else "")
+            + (
+                "  (+ tail: the longest samples run at low concurrency at the end)"
+                if k in QA or k.startswith("gpqa")
+                else ""
+            )
         )
 
 
@@ -78,11 +106,15 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, help="smoke test: first N tasks")
     ap.add_argument("--csv", help="gpqa_diamond.csv")
     ap.add_argument("--estimate", action="store_true")
-    ap.add_argument("--tok-s", type=float, default=25.0)
+    ap.add_argument("--tok-s", type=float, default=25.0, help="served tok/s per user (estimate)")
+    ap.add_argument(
+        "--total-tok-s", type=float, help="served aggregate tok/s at --concurrency (estimate; overrides --tok-s)"
+    )
     ap.add_argument("--dry-run", action="store_true", help="write flags.json and print the command only")
     a, extra = ap.parse_known_args(argv)
     if a.estimate:
-        estimate(a.tok_s, a.concurrency or 16)
+        conc = a.concurrency or 16
+        estimate(a.total_tok_s / conc if a.total_tok_s else a.tok_s, conc)
         return 0
     if not a.eval or not a.endpoint:
         ap.error("eval and --endpoint are required")
@@ -124,6 +156,28 @@ def main(argv=None):
         ]
         if a.csv:
             cmd += ["--csv", a.csv]
+        if a.limit:
+            cmd += ["--limit", str(a.limit)]
+    elif a.eval in QA:
+        conc = a.concurrency or 16
+        mt = a.max_tokens or 65536
+        cmd = [
+            sys.executable,
+            str(HERE / QA[a.eval][0]),
+            "--endpoint",
+            base,
+            "--model",
+            a.model,
+            "--out",
+            str(out),
+            "--concurrency",
+            str(conc),
+            "--max-tokens",
+            str(mt),
+            "--thinking",
+            str(a.thinking),
+            *QA[a.eval][2],
+        ]
         if a.limit:
             cmd += ["--limit", str(a.limit)]
     elif a.eval.startswith("swe"):
@@ -204,6 +258,10 @@ def main(argv=None):
     scan_rc = None
     if a.eval.startswith("gpqa"):
         scan_rc = subprocess.call([sys.executable, str(HERE / "scan.py"), str(out), "--json", str(out / "scan.json")])
+    elif a.eval in QA:
+        scan_rc = subprocess.call(
+            [sys.executable, str(HERE / "scan.py"), str(out), "--kind", QA[a.eval][1], "--json", str(out / "scan.json")]
+        )
     elif a.eval.startswith("swe"):
         scan_rc = subprocess.call(
             [
@@ -237,8 +295,10 @@ def main(argv=None):
         "wall_s": round(time.time() - t0, 1),
         "finished_at": common.now_utc(),
     }
-    (out / "result.json").write_text(json.dumps(res, indent=1))
-    print(json.dumps(res))
+    if a.eval in QA and (out / "result.json").exists():  # the runner's score file: add the launcher's record
+        res = {**json.loads((out / "result.json").read_text()), "launcher": res}
+    (out / "result.json").write_text(json.dumps(res, indent=1, ensure_ascii=False))
+    print(json.dumps(res.get("launcher", res)))
     return rc
 
 

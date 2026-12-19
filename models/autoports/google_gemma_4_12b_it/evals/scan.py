@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Scan saved replies for serving faults: capped answers, garbled/foreign text, repetition loops, stray tokens.
 
-  python scan.py DIR_OR_JSONL [--kind gpqa|swe|tau2] [--json out.json]
+  python scan.py DIR_OR_JSONL [--kind gpqa|aime|mmlupro|mmmlu|swe|tau2] [--json out.json]
 
-gpqa: DIR/replies.jsonl from gpqa.py. swe: a mini-SWE-agent output dir (*.traj.json). tau2: a tau2 results.json.
+gpqa: DIR/replies.jsonl from gpqa.py; aime, mmlupro, mmmlu: the same format from aime.py, mmlupro.py, mmmlu.py (ids
+get '#repeat'; mmmlu skips the foreign-script check, its answers are in 14 languages). swe: a mini-SWE-agent output dir (*.traj.json). tau2: a tau2 results.json.
 A capped reply is not a loop unless it also repeats. Exit status 0 always; read the table.
 """
 
@@ -41,13 +42,13 @@ def loop_score(text: str) -> dict:
     return {"loop": loop, "zlib_ratio": round(ratio, 3), "top_line_repeats": top_n, "top_8gram_repeats": ng_n}
 
 
-def scan_text(text: str, where: str = "content") -> list[str]:
+def scan_text(text: str, where: str = "content", foreign: bool = True) -> list[str]:
     flags = []
     if not text:
         return flags
     if STRAY.search(text):
         flags.append(f"stray_token[{where}]:{STRAY.search(text).group(0)}")
-    n_foreign = len(FOREIGN.findall(text))
+    n_foreign = len(FOREIGN.findall(text)) if foreign else 0
     if n_foreign and n_foreign / max(1, len(text)) > 0.02:
         flags.append(f"foreign_text[{where}]:{n_foreign / len(text):.1%}")
     if REPL in text:
@@ -63,8 +64,9 @@ def scan_text(text: str, where: str = "content") -> list[str]:
     return flags
 
 
-def scan_gpqa(path: Path) -> list[dict]:
+def scan_gpqa(path: Path, kind: str = "gpqa") -> list[dict]:
     p = path / "replies.jsonl" if path.is_dir() else path
+    foreign = kind != "mmmlu"
     out = []
     for line in p.read_text().splitlines():
         if not line.strip():
@@ -80,11 +82,11 @@ def scan_gpqa(path: Path) -> list[dict]:
                 fl.append("empty_content")
             if r.get("pred") is None and r.get("finish_reason") != "length":
                 fl.append("unparsed_answer")
-            fl += scan_text(r.get("content") or "", "content")
-            fl += scan_text(r.get("reasoning") or "", "reasoning")
+            fl += scan_text(r.get("content") or "", "content", foreign)
+            fl += scan_text(r.get("reasoning") or "", "reasoning", foreign)
         out.append(
             {
-                "id": r["task_id"],
+                "id": r["task_id"] if kind == "gpqa" else f"{r['task_id']}#{r.get('repeat', 0)}",
                 "response_id": r.get("response_id"),
                 "flags": fl,
                 "finish": r.get("finish_reason"),
@@ -152,10 +154,13 @@ def scan_tau2(path: Path) -> list[dict]:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("path")
-    ap.add_argument("--kind", default="gpqa", choices=["gpqa", "swe", "tau2"])
+    ap.add_argument("--kind", default="gpqa", choices=["gpqa", "aime", "mmlupro", "mmmlu", "swe", "tau2"])
     ap.add_argument("--json")
     a = ap.parse_args(argv)
-    rows = {"gpqa": scan_gpqa, "swe": scan_swe, "tau2": scan_tau2}[a.kind](Path(a.path))
+    if a.kind in ("gpqa", "aime", "mmlupro", "mmmlu"):
+        rows = scan_gpqa(Path(a.path), a.kind)
+    else:
+        rows = {"swe": scan_swe, "tau2": scan_tau2}[a.kind](Path(a.path))
     cnt = Counter(f.split("[")[0].split(":")[0] for r in rows for f in r["flags"])
     flagged = [r for r in rows if r["flags"]]
     print(f"{len(rows)} replies/trajectories, {len(flagged)} flagged; by flag: {dict(cnt)}")

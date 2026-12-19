@@ -67,4 +67,7 @@ s=json.load(open(sys.argv[1]+"/summary.json"))
 assert all(v["n"]==2 for v in s["domains"].values()), s
 print("tau2 ok", s["average_text"])
 P
+stop
+echo "== AIME / MMLU-Pro / MMMLU (tests/run_qa_mock_tests.sh)"
+MOCK_PORT=$((PORT + 1)) bash "$HERE/tests/run_qa_mock_tests.sh" | tail -1
 echo "ALL MOCK TESTS PASSED ($T)"
