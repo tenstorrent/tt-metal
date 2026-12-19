@@ -75,6 +75,8 @@ class Layer:
         gate = torch.randn(hl, D, EXPERTS, generator=gen) * D**-0.5
         self.gate = ttnn.to_device(ops.prepare_moe_router_gate(ttnn.from_torch(gate, dtype=ttnn.float32)), mesh_device)
         bias = torch.randn(hl, 1, EXPERTS, generator=gen) * 0.02
+        # MOE_ROUTING_SKEW: a popular eighth of each head's experts (bias + skew; MAGI-2's routing is uneven)
+        bias[:, :, : EXPERTS // 8] += float(os.environ.get("MOE_ROUTING_SKEW", "0"))
         self.bias = ttnn.from_torch(bias, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
         # per ring position p: each head's own experts, then its predecessor's (global id h * EXPERTS + e)
         per = EXPERTS // self.ring
