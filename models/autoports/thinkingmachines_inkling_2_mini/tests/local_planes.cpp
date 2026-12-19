@@ -72,7 +72,7 @@ void kernel_main() {
 #endif
             split.wait_front(8);
 #ifdef INK_SUM_EIGHTHS
-            const unsigned dest = (k + j) / 9;
+            [[maybe_unused]] const unsigned dest = (k + j) / 9;
 #elif defined(INK_SUM_QUARTERS)
             const unsigned dest = (k + j) / 18;
 #else
@@ -82,7 +82,11 @@ void kernel_main() {
             ckernel::stationary_product<2>(k + j, dest);
 #else
             for (unsigned lane = 0; lane < 8; ++lane) {
+#ifdef INK_SUM_LANES
+                matmul_block(0, 2, k + j, lane, lane, 0, 1, 1, 1);
+#else
                 matmul_block(0, 2, k + j, lane, dest, 0, 1, 1, 1);
+#endif
             }
 #endif
             split.pop_front(8);
