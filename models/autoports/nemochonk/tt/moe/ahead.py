@@ -33,6 +33,9 @@ class Ahead:
         self.mesh = moe.mesh
         self.delay, self.pages, last = moe.sparse_ahead if sparse else moe.ahead
         assert self.pages in (48, 64, 80) and last in (GATE, LATENT)
+        self.relay = 0 if sparse else getattr(moe, "gdp_relay", 0)
+        if self.relay:
+            assert self.relay in (5, 10) and self.pages == 80 and last == LATENT
         self.direct = moe.sparse_direct if sparse else None
         self.waves = moe.sparse_waves if sparse else None
         self.wave_peers = ()
@@ -66,6 +69,7 @@ class Ahead:
             kernel_source=str(Path(__file__).with_name("ahead.cpp")),
             core_ranges=ranges(cores),
             compile_time_args=[self.pages],
+            defines=[("NEMO_GDP_RELAY", str(self.relay))] if self.relay else [],
             runtime_args=args,
             config=ttnn.ReaderConfigDescriptor(),
         )

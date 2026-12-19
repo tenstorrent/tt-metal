@@ -125,6 +125,43 @@ class Compare(unittest.TestCase):
                     self.assertEqual([layer.parallel_tail for layer in layers], [0] * 8 + [0, timer, 0] * 28)
                 self.assertFalse(any(layer.parallel_tail for layer in layers))
 
+    def test_gdp_relay(self):
+        pattern = "M-" * 4 + "*EM" * 28
+        layers = [
+            SimpleNamespace(
+                dual=True,
+                gdp_relay=0,
+                ahead=(50000, 80, 2),
+                stage=SimpleNamespace(early_gate=True, early_qk=0, split_values=False),
+                shadow_v=True,
+                head_waves=False,
+                rebalance=False,
+            )
+            for _ in pattern
+        ]
+        model = SimpleNamespace(pattern=pattern, layers=layers)
+        for mode in ("gdp_relay", "gdp_relay_unmarked"):
+            self.assertIn(mode, schedules.MODES)
+            for batch, length in ((16, 32768), (1, 73729)):
+                with self.assertRaises(ValueError):
+                    schedules.plan(mode, batch, [length])
+            cases = schedules.plan(mode, 1, [32768])
+            self.assertEqual(cases[0][1], cases[-1][1])
+            for (_, settings), groups, qk, delay in zip(
+                cases,
+                (0, 10, 0, 10, 10, 10, 5, 10, 0),
+                (0, 0, 1, 1, 1, 1, 1, 2, 0),
+                (50, 50, 50, 50, 51, 52, 51, 51, 50),
+                strict=True,
+            ):
+                with schedules.apply(model, settings):
+                    for i, (k, layer) in enumerate(zip(pattern, layers, strict=True)):
+                        self.assertEqual(layer.gdp_relay, groups if k == "E" else 0)
+                        self.assertEqual(layer.stage.early_qk, qk if k == "M" and i >= 8 else 0)
+                        self.assertEqual(layer.ahead, ((delay if k == "E" else 50) * 1000, 80, 2))
+                self.assertFalse(any(layer.gdp_relay or layer.stage.early_qk for layer in layers))
+                self.assertTrue(all(layer.ahead == (50000, 80, 2) for layer in layers))
+
     def test_early_qk(self):
         pattern = "M-" * 4 + "*EM" * 28
         layers = []

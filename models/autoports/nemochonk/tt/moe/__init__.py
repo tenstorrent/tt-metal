@@ -375,6 +375,7 @@ class MoE:
 
     prior = None
     ahead = None
+    gdp_relay = 0
     batch_ahead = None
     route_stage = 0
     sparse_ahead = None

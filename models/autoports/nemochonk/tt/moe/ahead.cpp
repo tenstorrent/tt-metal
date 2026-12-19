@@ -27,6 +27,33 @@ void kernel_main() {
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), 1);
     }
 #endif
+#ifdef NEMO_GDP_RELAY
+    if (remote) {
+        // Keep all 20 packets in flight, but forward each contiguous group
+        // once its tag drains. No group aliases an outstanding read or write.
+        constexpr uint32_t groups = NEMO_GDP_RELAY;
+        constexpr uint32_t bytes = size / groups;
+        static_assert(size == 80 * 2048 && (groups == 5 || groups == 10));
+        static_assert(groups * bytes == size && bytes % packet == 0);
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+        noc_async_read_one_packet_set_state<true>(src, packet, slot & 3);
+        for (uint32_t i = 0; i < groups; ++i) {
+            noc_async_read_set_trid(i + 1);
+            for (uint32_t j = 0; j < bytes; j += packet) {
+                const uint32_t off = i * bytes + j;
+                noc_async_read_one_packet_with_state_with_trid(static_cast<uint32_t>(src), off, addr + off, i + 1);
+            }
+        }
+        noc_async_read_set_trid(0);
+        const auto dst = get_noc_addr(xy >> 16, xy & 65535, addr);
+        for (uint32_t i = 0; i < groups; ++i) {
+            noc_async_read_barrier_with_trid(i + 1);
+            noc_async_write(addr + i * bytes, dst + i * bytes, bytes);
+        }
+        noc_async_write_barrier();
+        return;
+    }
+#endif
     for (uint32_t off = 0; off < size; off += packet) {
         noc_async_read_one_packet(src + off, addr + off, packet, noc_index, slot & 3);
     }

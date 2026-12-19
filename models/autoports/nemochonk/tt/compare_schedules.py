@@ -24,6 +24,8 @@ MODES = (
     "parallel_gains_unmarked",
     "early_qk",
     "early_qk_unmarked",
+    "gdp_relay",
+    "gdp_relay_unmarked",
     "em_notify",
     "em_release",
     "dsa_output",
@@ -151,6 +153,21 @@ def plan(mode, batch, contexts):
             ("control", {}),
             ("one_port", {"M.parallel_gains": 1}),
             *((f"two_ports_{t}", {"M.parallel_gains": 2, "E.ahead": (t * 1000, 80, 2)}) for t in (50, 49, 48)),
+            ("repeat", {}),
+        ]
+    if mode in ("gdp_relay", "gdp_relay_unmarked"):
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("GDP relay trials require standard B1")
+        return [
+            ("control", {}),
+            ("relay", {"E.gdp_relay": 10}),
+            ("split", {"EM.early_qk": 1}),
+            *(
+                (f"relay10_{t}", {"EM.early_qk": 1, "E.gdp_relay": 10, "E.ahead": (t * 1000, 80, 2)})
+                for t in (50, 51, 52)
+            ),
+            ("relay5_51", {"EM.early_qk": 1, "E.gdp_relay": 5, "E.ahead": (51000, 80, 2)}),
+            ("second_51", {"EM.early_qk": 2, "E.gdp_relay": 10, "E.ahead": (51000, 80, 2)}),
             ("repeat", {}),
         ]
     if mode in ("early_qk", "early_qk_unmarked"):
@@ -952,6 +969,14 @@ def run(model, args, replay, *, sampler=None):
         ):
             raise ValueError("Parallel gains need --stagger-input and retained mode 6")
         check_spares(model, stagger=True)
+    if args.compare_schedules in ("gdp_relay", "gdp_relay_unmarked"):
+        if not model.stagger_input or any(
+            (kind == "E" and layer.gdp_relay)
+            or (kind == "M" and (layer.stage.early_qk or layer.stage.parallel_gains != 2))
+            for kind, layer in zip(model.pattern, model.layers, strict=True)
+        ):
+            raise ValueError("GDP relay trials need --stagger-input, --gdp-gains 2 and the original projection")
+        check_spares(model, stagger=True)
     if args.compare_schedules in ("early_qk", "early_qk_unmarked"):
         if not model.stagger_input:
             raise ValueError("Early QK needs --stagger-input")
@@ -1015,6 +1040,7 @@ def run(model, args, replay, *, sampler=None):
                 "b1_input_unmarked",
                 "b1_input_tail_unmarked",
                 "early_qk_unmarked",
+                "gdp_relay_unmarked",
                 "sampler",
                 "vocabulary",
             ) or (args.compare_schedules == "instrumentation" and name == "unmarked"):

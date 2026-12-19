@@ -607,6 +607,7 @@ def main():
             "b1_input_unmarked",
             "b1_input_tail_unmarked",
             "early_qk_unmarked",
+            "gdp_relay_unmarked",
             "sampler",
             "vocabulary",
             "shared_unmarked",
