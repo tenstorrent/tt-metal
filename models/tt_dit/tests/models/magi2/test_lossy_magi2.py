@@ -75,12 +75,19 @@ def _cache_candidate(name: str) -> dict | None:
     m = re.fullmatch(r"c([0-9.]+)((?:_[a-z]+[0-9.]+)*)", name)
     if m is None:
         return None
-    kw, audio = {"residual_diff_threshold": float(m.group(1))}, None
+    kw, audio, tail = {"residual_diff_threshold": float(m.group(1))}, None, 0
     for key, value in re.findall(r"_([a-z]+)([0-9.]+)", m.group(2)):
         if key == "a":
             audio = float(value)
+        elif key == "x":
+            kw["max_accumulated_residual_diff_threshold"] = float(value)
+        elif key == "e":
+            tail = int(value)
         else:
             kw[_CACHE_KEYS[key]] = int(value)
+    if tail:  # the last `tail` of the 100 steps always computed (a steps mask; the others gated as usual)
+        w = kw.get("max_warmup_steps", 4)
+        kw["steps_computation_mask"] = (1,) * w + (0,) * (100 - w - tail) + (1,) * tail
     return {"preview_cache": _cache(**kw, audio=audio)}
 
 
@@ -330,3 +337,40 @@ def test_compare_latents():
         la, lb = torch.load(a), torch.load(b)
         line = {k: psnr_pcc(la[k], lb[k], peak=None) for k in la if k in lb}
         logger.info(f"LOSSY COMPARE {a} vs {b}: {json.dumps(line)}")
+
+
+# Floors of test_speed_preset_guard (the fastest preset against the reference sampler, low precision, preview only, the
+# chef prompt): measured frames PCC 0.97 / audio PCC 0.78-0.89 / lag 0 / CLIP within 0.3; the floors leave room for
+# the run-to-run divergence an unrelated change brings (low precision itself is PCC 0.80 from lossless).
+GUARD_FLOORS = {"frames_pcc": 0.90, "audio_pcc": 0.60, "audio_lag_ms": 40, "clip_drop": 1.5}
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(900)
+def test_speed_preset_guard(mesh_device, tmp_path):
+    """The "fastest" speed preset on one review input (t2v p0, low precision, preview only) against the reference
+    sampler: frames PCC, audio PCC and lag and CLIP above GUARD_FLOORS, and its second call builds no program."""
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
+                         refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"), low_precision=True)  # fmt: skip
+    prompt, _ = _inputs("t2v", 0)
+    out = {}
+    for name, preset in (("warm", "fastest"), ("base", None), ("fastest", "fastest")):
+        pipe.speed_preset = preset
+        programs = mesh_device.num_program_cache_entries()
+        out[name] = pipe(prompt, seed=SEED, refine=False)
+        out[name]["new_programs"] = mesh_device.num_program_cache_entries() - programs
+        out[name]["run_info"] = dict(pipe.run_info)
+    base, fast = out["base"], out["fastest"]
+    clips = {k: check_frames(out[k]["video"], output_dir(tmp_path, f"guard_{k}"), prompt) for k in ("base", "fastest")}
+    frames = psnr_pcc(fast["video"], base["video"])
+    audio = {**psnr_pcc(fast["audio"], base["audio"], peak=2.0),
+             **audio_lag_ms(fast["audio"], base["audio"], fast["audio_sample_rate"])}  # fmt: skip
+    line = {"frames": frames, "audio": audio, "clip": clips, "new_programs": fast["new_programs"],
+            "computed": fast["run_info"]["preview_cache"]["pair"]["computed"]}  # fmt: skip
+    logger.info(f"LOSSY GUARD {json.dumps(line)}")
+    f = GUARD_FLOORS
+    assert fast["new_programs"] == 0, line
+    assert frames["pcc"] >= f["frames_pcc"], line
+    assert audio["pcc"] >= f["audio_pcc"] and abs(audio["lag_ms"]) <= f["audio_lag_ms"], line
+    assert clips["fastest"] >= clips["base"] - f["clip_drop"], line
