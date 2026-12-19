@@ -81,6 +81,15 @@ def program(
     coords, cores = workers(72)
     assert 1 <= rows <= 32
     copies = (*FP32_COPIES, 42) if "GROUP" in diagnostic else FP32_COPIES
+    if {"FOLD_ONE", "ONE_SEND", "ONE_SPLIT"}.intersection(diagnostic):
+        need = {"FOLD", "FOLD_PAIR", "FOLD_ACT", "FOLD_ONE", "SINGLE"}
+        blocked = {"PUSH", "ROWSEND", "FORWARD", "RELAY", "ROWCAST", "COLUMNSEND", "FOLD_LINE", "FOLD_FAN"}
+        if (
+            not (early and rows == 1 and need.issubset(diagnostic))
+            or blocked.intersection(diagnostic)
+            or {"ONE_SPLIT", "ONE_SEND"}.issubset(diagnostic)
+        ):
+            raise ValueError("Nine-row exchange requires an early one-token activation with direct writes or reads")
     if {"FOLD_KEEP", "FOLD_MATES"}.intersection(diagnostic):
         need = {"FOLD", "FOLD_PAIR", "FOLD_ACT", "ROWSEND", "SINGLE", "BLOCK", "GROUP"}
         incompatible = {

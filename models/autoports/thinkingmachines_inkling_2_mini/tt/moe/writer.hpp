@@ -17,6 +17,14 @@
 namespace ink::moe {
 using Words = volatile tt_l1_ptr uint32_t*;
 
+#ifdef INK_MOE_FOLD_ONE
+#if !defined(INK_MOE_SINGLE) || !defined(INK_MOE_EARLY) || !defined(INK_MOE_FOLD_ACT) ||                          \
+    !defined(INK_MOE_FOLD_PAIR) || !defined(INK_MOE_TRIM) || defined(INK_MOE_ROWSEND) || defined(INK_MOE_PUSH) || \
+    defined(INK_MOE_RELAY) || defined(INK_MOE_ROWCAST) || defined(INK_MOE_FORWARD)
+#error "Nine-row exchange needs early folded B1 without forwarding"
+#endif
+#endif
+
 #ifdef INK_MOE_FOLD_LINE
 #if !defined(INK_MOE_LINE_ROWS) || INK_MOE_LINE_ROWS < 1 || INK_MOE_LINE_ROWS > 3 || !defined(INK_MOE_FOLD) || \
     defined(INK_MOE_FOLD_ACT) || defined(INK_MOE_PACKET) || defined(INK_MOE_FORWARD)
@@ -204,7 +212,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
     // Start clearing the unused faces while the router projection runs.
     if (rows <= 16) {
         gathered.reserve_back(72);
-#ifndef INK_MOE_FOLD_FAN
+#if !defined(INK_MOE_FOLD_FAN) && !defined(INK_MOE_FOLD_ONE)
         noc.async_write_zeros(gathered, 72 * 2048);
 #endif
 #ifdef INK_MOE_FOLD_SHORT
@@ -816,7 +824,26 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         noc.async_read_barrier();
 #endif
 #else
-#ifdef INK_MOE_FOLD_FAN
+#if defined(INK_MOE_FOLD_ONE) && defined(INK_MOE_ONE_SEND)
+        // B1 has exactly one wave. All peers retired earlier uses of
+        // CB47 before the initial epoch. Publish only active face rows
+        // into disjoint stripe slots and fence before consuming them.
+        if (active) {
+            const unsigned dst = gathered.get_write_ptr() + worker * 2048;
+            for (unsigned j = 0; j < 72; ++j) {
+                const unsigned peer = (worker + j) % 72;
+                noc.async_write(
+                    UnicastEndpoint{},
+                    UnicastEndpoint{},
+                    512 + 9 * 32,
+                    {.addr = source.get_read_ptr()},
+                    {.noc_x = x0 + column(peer), .noc_y = y0 + peer / 9, .addr = dst});
+            }
+            noc.async_write_barrier();
+        }
+        barrier(scheduled + 72 * (wave + 1), 3 + wave);
+        mark(7 + wave * 3);
+#elif defined(INK_MOE_FOLD_FAN)
 #if !defined(INK_MOE_EARLY) || !defined(INK_MOE_FOLD_LINE) || defined(INK_MOE_PUSH) || defined(INK_MOE_ROWSEND)
 #error "Direct publication requires private compact face lines"
 #endif
@@ -852,7 +879,13 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 {.offset_bytes = peer * 2048});
         }
 #else
-#ifdef INK_MOE_FOLD_ACT
+#ifdef INK_MOE_FOLD_ONE
+#ifdef INK_MOE_ONE_SPLIT
+        constexpr uint32_t bytes = 9 * 32;
+#else
+        constexpr uint32_t bytes = 512 + 9 * 32;
+#endif
+#elif defined(INK_MOE_FOLD_ACT)
         constexpr uint32_t bytes = 2048;
 #elif defined(INK_MOE_LOW_A)
         const uint32_t bytes = rows == 1 ? 32 : 2048;
@@ -875,7 +908,9 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                     {.offset_bytes = peer * 2048 + offset});
             };
             read(0);
-#ifndef INK_MOE_FOLD_ACT
+#ifdef INK_MOE_ONE_SPLIT
+            read(512);
+#elif !defined(INK_MOE_FOLD_ACT)
             if (rows == 1) {
                 read(512);
 #ifdef INK_MOE_LOW_A

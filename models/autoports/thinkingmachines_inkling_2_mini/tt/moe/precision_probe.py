@@ -311,6 +311,18 @@ def main():
             if not (args.fold and "FOLD_PAIR" in flags) or {"FOLD_BURST", "FOLD_PUSH"}.intersection(flags):
                 ap.error("FOLD_BOTH requires folded pairs without FOLD_BURST or FOLD_PUSH")
             allowed.update({"FOLD_BOTH", "FOLD_BLEND"})
+        if {"FOLD_ONE", "ONE_SEND", "ONE_SPLIT"}.intersection(flags):
+            need = {"FOLD_PAIR", "FOLD_ACT", "FOLD_ONE", "SINGLE"}
+            blocked = {"PUSH", "ROWSEND", "FORWARD", "RELAY", "ROWCAST", "COLUMNSEND", "FOLD_LINE", "FOLD_FAN"}
+            if (
+                set(args.batches) != {1}
+                or not args.fold
+                or not need.issubset(flags)
+                or blocked.intersection(flags)
+                or {"ONE_SPLIT", "ONE_SEND"}.issubset(flags)
+            ):
+                ap.error("FOLD_ONE needs direct B1 exchange and FOLD_ACT")
+            allowed.update({"FOLD_ONE", "ONE_SEND", "ONE_SPLIT"})
         if {"FOLD_KEEP", "FOLD_MATES"}.intersection(flags):
             need = {"FOLD_PAIR", "FOLD_ACT", "ROWSEND", "SINGLE", "BLOCK", "GROUP"}
             unsafe = {"FOLD_BOTH", "FOLD_BURST", "W2", "PUSH", "FORWARD", "RELAY", "ROWCAST", "COLUMNSEND"}
@@ -420,6 +432,9 @@ def main():
                 "FOLD_BLEND",
                 "FOLD_JOIN",
                 "FOLD_OVERLAP",
+                "FOLD_ONE",
+                "ONE_SEND",
+                "ONE_SPLIT",
                 "FOLD_KEEP",
                 "FOLD_MATES",
                 "FOLD_LINE",

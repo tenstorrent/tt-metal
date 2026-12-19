@@ -167,7 +167,17 @@ __attribute__((noinline)) void expand(
                 }
                 const auto lo = __riscv_vle32_v_u32m2(p + low_offset, vl);
 #endif
-                __riscv_vse32_v_u32m2(q + 320 + 8 * t, lo, vl);
+#ifdef INK_MOE_FOLD_ONE
+                // One W2 token leaves room for its dense low term
+                // just beneath the eight high rows in each upper face.
+                // W13 retains its ordinary, full-tile gate layout.
+                if constexpr (Compact) {
+                    __riscv_vse32_v_u32m2(q + 64, lo, vl);
+                } else
+#endif
+                {
+                    __riscv_vse32_v_u32m2(q + 320 + 8 * t, lo, vl);
+                }
             }
         }
     }
@@ -208,7 +218,11 @@ __attribute__((noinline)) void accumulate(
     const unsigned base = (t >> 1) * 512 + (t & 1) * 128;
     for (unsigned f = 0; f < 512; f += 256) {
         auto v = reduce(src + base + f);
+#ifdef INK_MOE_FOLD_ONE
+        auto lo = load(src + 128 + f);
+#else
         auto lo = load(src + 640 + f + 16 * t);
+#endif
         float* q = dest + offset + f;
         auto sum = add(load(q), add(v, lo));
         __riscv_vse32_v_f32m4(q, sum, 16);

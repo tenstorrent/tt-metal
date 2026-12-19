@@ -158,6 +158,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 03:57 | Defer W2 result reduction by one triple | 0.08 | 0.07 | Host emulation verified 3,919,560 ordered scatters and both ring lifetimes. Baseline machine words unchanged. |
 | 04:02 | Pair consecutive decoder W2 products | 0.07 | 0.06 | Ordered host checks passed for 1,320,547 additions under both schedules. Ordinary narrow and wide instruction streams unchanged. |
 | 04:06 | Add lane-zero control after ordered baselines | 0.03 | 0.02 | All 12 planned prefill cases bound to the expected low modes, plus narrow CLI validity. |
+| 04:10 | Exchange only expanded B1 rows | 0.06 | 0.03 | Probe only. The host checked 224M active BF16 lanes and all five processor images remain identical with this option off. |
 
 ### Device results on 8f3296e606b
 
@@ -1029,3 +1030,9 @@ With eight live slots the original schedule issues eight captures and the new on
 ### Ordered lane-zero control
 
 The ordered comparison now appends FIRST_LOW to SEPARATE_LOW and DIRECT_LOW. The prefill comparison finishes both independent signs and both visits in each form. FIRST_LOW uses the original dense product for all low lanes and K class zero on the upper faces. The subsequent seven masked products keep their original order. It needs 32 prefill pages and permits the original paired W2 dispatch. This variant has an 8.2 ms prefill matrix floor at 2048, compared with 9.23 ms for nine products. All three variants still have to match the ordered decoder bit for bit.
+
+### B1 exchange of nine expanded rows
+
+On the isolated folded probe, `FOLD_ONE` moves the dense low correction from row 24 to row 8 of each W2 activation tile. Its addition still follows the balanced eight-way reduction. W13 keeps its ordinary layout. The compact B1 transfers require one token and a single wave, so each worker may publish into its own slot after the initial fence retires the earlier user of CB47. A pull costs 800 B per stripe, `ONE_SPLIT` reads two 288 B face fragments, and `ONE_SEND` sends 800 B to each consumer before the same publication fence. Inactive activation rows cannot affect any consumed matrix row.
+
+Each receiver needs 57,600 or 41,472 B instead of 147,456 B. At 43.2 GB/s per endpoint the payload bounds are 1.33 or 0.96 µs versus 3.41 µs, excluding requests and congestion. Even an ideal gain of 2.45 µs across 36 folded visits removes only 0.088 ms from a token. A host address sweep with sentinels checked 223,948,800 active BF16 lanes, the reduction order and all 72 worker locations. All five processors compile for all three options, with no change to ordinary folded instruction words. Board timings and exactness remain pending.
