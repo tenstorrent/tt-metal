@@ -333,9 +333,10 @@ Compute per touch (one worker, EPB=2: 96 bfp8 tiles, each unpacked once per row 
 0.28 us. The test's replayed tokens touch fewer experts (union 65.2, touches 85.6 per layer) than the served routes
 of decode_routes (union 116.1, touches 136.8).
 
-Floors at the decode_routes routes (B=16, per step, experts only): DRAM 10.60 ms (union x 3.26 us); compute at EPB=2
-12.83 ms (touches x 3.35 us; 28/28 layers compute-bound); max(DRAM, compute) 12.83 ms at EPB=2, 10.60 ms at EPB=4
-(touches x 1.68 us < DRAM in every layer). Bounds: EPB=4 at B=16 -79.8 us/program (-2.24 ms/step); a faster head
+At the decode_routes routes (B=16, per step, experts only) the hardware floor is DRAM, 10.60 ms (union x 3.26 us);
+the FPU term (touches x 0.28 us) is 1.09 ms and does not bind. The unpacker pace of the current kernel layout (3.35 us
+per touch on 16 workers) is a gap, not a floor: 12.83 ms at EPB=2 (28/28 layers above DRAM), 10.60 ms at EPB=4
+(touches x 1.68 us < DRAM in every layer), so EPB=4 at B=16 is the fix for it. Bounds: EPB=4 at B=16 -79.8 us/program (-2.24 ms/step); a faster head
 merge <= 19.9 us/program (local top-k -> experts go; the candidate all-gather is 12.8 of it), <= 0.56 ms/step.
 
 Ring 4 vs 3 (moe_b16tr2, one job): MoE 406.4 -> 398.3 us/program, step 20.655 -> 20.465 ms. L1 on paper at B=16:
