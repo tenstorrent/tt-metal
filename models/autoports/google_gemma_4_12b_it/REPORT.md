@@ -1,4 +1,4 @@
-Status: current item: attention stage b1 full-layer rate at long context + b16 sliding tail (attention agent device window) | started: 2026-12-19T01:43Z | next item: GPQA-198 second run on the final commit (03:45Z) | decode DRAM util at batch 1, context 32768: 0.909 (91% of the DRAM floor; 29.06 ms/step, final commit dcf77205c21) | final tables for outcomes 1-4 and GPQA-10 done on dcf77205c21
+Status: current item: final commit 71997481125 (ATTN_PS2_FULL default): served check + API suite, then GPQA-198 second run | started: 2026-12-19T02:48Z | next item: REPORT final pass (outcome 5 with both GPQA-198 runs), then the item furthest from its goal | decode DRAM util at batch 1, context 32768: 0.910 (91% of the DRAM floor; 29.03 ms/step, final commit 71997481125)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
