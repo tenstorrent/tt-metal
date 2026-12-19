@@ -14848,16 +14848,34 @@ absolute-order G (Cur::ga) for prepared weights only, with 2-tile packets, under
   range-change increment): 16 records clean; and on the line with the workers' RISCs swapped (CCL_SWAP=1: the fabric
   sender on the other NoC; bf8 4-tile, bf16, the one-chunk bf16 S 4096): 6 records clean. 3.8 M producer calls in
   all, 0 bad words on either consumer NoC.
+- test_automatmul_ccl_io.py's line cases (every fused line call on the multicast gather): 160 pass, 2 skip (the
+  Galaxy's mrs_async, by design), 0 fail of 162.
 - fp32 x under FABRIC_2D (coordinator item): SUPPORT_MATRIX row (tt-metal refused every probed call for bf16 and fp32
   alike, for non-dtype reasons; automatmul's 2D route ran at PCC 0.99999).
 
-**Ring vs line: no planner choice [D].** The group's topology is the fabric's (ccl_ops ring_of: a ring where the mesh's
-fabric connects the group's ends, FABRIC_1D_RING; else a line); tt-metal's signatures' topology argument is accepted
-and ignored (§2.52). Where the fabric is a ring the ring dominates for either gather: every ring link carries at most
-n / 2 - 0.5 slices against the line's n - 1 on its end link, and a ring worker's sequence is at most n / 2 segments, so
-a line schedule on a ring fabric never prices lower; on a FABRIC_1D mesh only the line exists. The planner therefore
-picks the gather kind, not the topology. Open for the coordinator: whether an explicit topology=Linear on a ring
-fabric should run the line schedule (tt-metal's semantics) although the ring computes the same result faster.
+**Ring vs line: the fabric's topology; topology=Linear accepted, not honoured (coordinator, 2026-12-19, measured).**
+The group's topology is the fabric's (ccl_ops ring_of: a ring where the mesh's fabric connects the group's ends,
+FABRIC_1D_RING; else a line); tt-metal's signatures' topology argument is accepted and ignored (§2.52). The planner
+picks the gather kind, not the topology: on a ring fabric the ring dominates for either gather (each ring link
+carries at most n / 2 - 0.5 slices against the line's n - 1).
+- Honouring an explicit topology=Linear on a ring fabric was built and measured (branch tcheda/automatmul-gcl7
+  500706bac2e, kept unmerged for reference: the signatures pass the caller's topology, a ttnn weight wrapped with
+  force_line runs the line schedules). Correct: test_requested_topology 8 / 8 (ag and rs, Linear / Ring / None,
+  both axes) and the 100 k consumer race of the line schedule on the ring fabric (CCL_LINE=1 on FABRIC_1D_RING, 4
+  paths x 2 axes, 0 bad words). Rejected for speed: tt-metal's Linear on a ring fabric runs at its Ring speed, so
+  a real line is slower than tt-metal's same call. Galaxy 296161 (a09u20), FABRIC_1D_RING, topology=Linear on both
+  sides, x bf8, ABBA, us (automatmul's line multicast / tt's best):
+
+  | op | S 512 | 1024 | 2048 | 4096 |
+  |---|---|---|---|---|
+  | g3l8 | 104.6 / 113.1 | 200.2 / 192.6 | 376.6 / 372.4 | 753.1 / 738.1 |
+  | q_gdn_out | 112.5 / 91.3 | 207.4 / 163.5 | 409.5 / 305.2 | 797.8 / 553.7 |
+
+  7 of 8 over tt. tt-metal q_gdn_out bf8 S 2048 / 4096: Linear on the ring fabric 305.2 / 553.7, Ring 297.8 / 555.3
+  (292068), Linear on FABRIC_1D 395.3 / 752.4 (295845): its Linear on a ring fabric is its ring. automatmul's line on
+  the ring fabric is also slower than on the line fabric (g3l8 bf8 90.8 / 175.5 / 334.4 / 683.2 on FABRIC_1D vs the row
+  above): the ring configuration's routers cost more per packet. Running the fabric's ring (head) matches tt-metal's
+  real behaviour and stays under it (q_gdn_out bf8 ring 265.7 / 543.7 vs tt 297.8 / 555.3, 292068).
 
 **Offline checks (8cff764d9d2; 0a850d6933d: the collective audit again, every program identical, picks unchanged).**
 - Planner gates (INT's harness): 332 / 498 picks 0 changes vs 50e985f4fca, determinism 0 / 0, 551 accuracy identical,
