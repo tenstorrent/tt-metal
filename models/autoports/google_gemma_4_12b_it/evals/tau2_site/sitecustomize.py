@@ -39,3 +39,29 @@ if os.environ.get("TAU2_JUDGE_MODEL"):
     _N.generate = _generate_json
 
     assert _N.DEFAULT_LLM_NL_ASSERTIONS == os.environ["TAU2_JUDGE_MODEL"], "tau2 judge routing not applied"
+
+if os.environ.get("TAU2_PRESERVE_THINKING") == "1":
+    # The card's agentic setup keeps the model's thinking across tool-call turns. tau2 sends assistant history without
+    # it (litellm message dicts carry content and tool_calls only), so pass each assistant message's served reasoning
+    # back as "reasoning" (the key vLLM 0.32 hands to the chat template; "reasoning_content" is dropped). The Gemma 4
+    # template renders it for assistant turns after the last user message, i.e. the tool-call turns of the current
+    # step. The user simulator's view is built from fresh messages (flip_roles), so the agent's thinking never reaches it.
+    import tau2.utils.llm_utils as _L
+    from tau2.data_model.message import AssistantMessage as _AM
+
+    _to = _L.to_litellm_messages
+
+    def _to_with_reasoning(messages):
+        out = _to(messages)
+        src = [m for m in messages if m is not None]
+        if len(src) != len(out):
+            return out
+        for m, d in zip(src, out):
+            if isinstance(m, _AM) and d.get("role") == "assistant" and isinstance(m.raw_data, dict):
+                ch = (m.raw_data.get("choices") or [{}])[0].get("message") or {}
+                r = ch.get("reasoning_content") or ch.get("reasoning")
+                if r:
+                    d["reasoning"] = r
+        return out
+
+    _L.to_litellm_messages = _to_with_reasoning

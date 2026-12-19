@@ -27,6 +27,9 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=16384)
     ap.add_argument("--agent-thinking", default="on", choices=["on", "off"])
     ap.add_argument("--user-thinking", default="off", choices=["on", "off"])
+    # agent thinking of the current step's tool-call turns sent back in the history (card: keep thinking across
+    # tool calls); off = tau2's own history (content and tool calls only), the setup of runs before 2026-12-19 09:40Z
+    ap.add_argument("--preserve-thinking", default="on", choices=["on", "off"])
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     tag = a.out or f"{DATA}/results/tau2_{time.strftime('%Y%m%dT%H%M%S')}"
@@ -82,6 +85,7 @@ def main():
             cmd += ["--num-tasks", str(a.num_tasks)]
         env = dict(os.environ, OPENAI_API_KEY="x", OPENAI_API_BASE=a.base_url)
         env.update(TAU2_JUDGE_MODEL=f"openai/{a.model}", TAU2_JUDGE_BASE=a.base_url)
+        env["TAU2_PRESERVE_THINKING"] = "1" if a.preserve_thinking == "on" else "0"
         site = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tau2_site")
         env["PYTHONPATH"] = site + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         td = time.time()
@@ -125,6 +129,7 @@ def main():
             user_simulator="same served model, thinking=" + a.user_thinking,
             judges="NL-assertion and env-interface LLMs = same served model, t=0, thinking off (tau2 defaults gpt-5.4-mini / gpt-4.1 need an external key); communicate-info by substring match (original tau2 scorer), not the semantic gpt-5.5 judge",
             agent_thinking=a.agent_thinking,
+            preserve_thinking=a.preserve_thinking + " (tool-call turns after the last user message, as 'reasoning')",
             sampling=dict(temperature=1.0, top_p=0.95, top_k=64),
             max_tokens=a.max_tokens,
             max_steps=a.max_steps,
