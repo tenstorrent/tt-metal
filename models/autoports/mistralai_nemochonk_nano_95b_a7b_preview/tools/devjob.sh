@@ -49,6 +49,11 @@ if [ "$LANE" = all ] && [ -e "$NEEDFULL" ]; then
   echo "[devjob] card-only reset happened earlier: whole-board tt-smi -r, wait 60 s" >&2
   tt-smi -r >/dev/null 2>&1; sleep 60; rm -f "$NEEDFULL"
 fi
+# host page cache: drop the weight cache before a whole-board job (tools/drop_cache.py: model loads' refault stalls
+# pushed memory pressure toward systemd-oomd's 50 % kill line)
+if [ "$LANE" = all ]; then
+  python3 -I "$(dirname "$0")/drop_cache.py" /home/ttuser/bringup-nemochonk-claude/cache >&2 || true
+fi
 START=$(date -u +%FT%TZ)
 echo "[devjob] start $NAME at $START commit $COMMIT lane $LANE log $LOG" >&2
 # never start on busy boards (someone else's process)

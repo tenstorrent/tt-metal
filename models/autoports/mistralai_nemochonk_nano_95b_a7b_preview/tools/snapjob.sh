@@ -14,6 +14,14 @@ flock 9
 if [ ! -d "$SNAP" ]; then
   git -C "$MAIN" worktree add --detach "$SNAP" "$REV" > /dev/null
 fi
+# prune snapshots older than 6 h that no process has as its cwd (459 worktrees had filled the disk: 239 GB, 3 GB free)
+INUSE=" $(for p in /proc/[0-9]*; do readlink $p/cwd 2>/dev/null; done | grep -o "$SNAP_ROOT/[0-9a-f]*" | xargs -rn1 basename | sort -u | tr '\n' ' ') "
+for d in $(find "$SNAP_ROOT" -maxdepth 1 -mindepth 1 -type d -mmin +360); do
+  case "$INUSE" in *" $(basename $d) "*) continue;; esac
+  [ "$d" = "$SNAP" ] && continue
+  git -C "$MAIN" worktree remove --force "$d" > /dev/null 2>&1 || rm -rf "$d"
+done
+git -C "$MAIN" worktree prune
 flock -u 9
 exec 9>&-
 export SNAP PYTHONPATH="$SNAP" TT_METAL_HOME="$MAIN"
