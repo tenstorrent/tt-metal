@@ -991,12 +991,14 @@ void resp_links(
     const std::vector<double>& door_cap,
     double resp_bytes,
     std::vector<std::vector<double>>& fx,
-    std::vector<double>& cx) {
+    std::vector<double>& cx,
+    std::vector<std::vector<char>>& ldoor) {
     const auto& ep = noc == 0 ? EP_NOC0 : EP_NOC1;
     const size_t n = readers.size(), nd = ep.size();
     const double lc = LINK_B / (double(flits(resp_bytes)) * double(FLIT));
     std::map<Link, size_t> id;
     std::vector<std::vector<std::pair<size_t, double>>> col;  // per link: (reader, coefficient)
+    std::vector<std::vector<char>> cdoor;                      // per link: the doors whose responses cross it
     for (size_t i = 0; i < n; ++i) {
         for (size_t d = 0; d < nd; ++d) {
             if (frac[i][d] <= 0.0 || ep[d] == readers[i]) {
@@ -1007,7 +1009,9 @@ void resp_links(
                 if (it == id.end()) {
                     it = id.emplace(l, col.size()).first;
                     col.emplace_back();
+                    cdoor.emplace_back(nd, 0);
                 }
+                cdoor[it->second][d] = 1;
                 auto& c = col[it->second];
                 if (!c.empty() && c.back().first == i) {
                     c.back().second += frac[i][d];
@@ -1033,11 +1037,102 @@ void resp_links(
     for (size_t i = 0; i < n; ++i) {
         std::copy(frac[i].begin(), frac[i].end(), fx[i].begin());
     }
+    ldoor.clear();
     for (size_t k = 0; k < keep.size(); ++k) {
         for (const auto& [i, a] : col[keep[k]]) {
             fx[i][nd + k] = a;
         }
         cx.push_back(lc);
+        ldoor.push_back(cdoor[keep[k]]);
+    }
+}
+
+// DOOR4 (DESIGN.md 2.84 "DOOR4"): readers whose in-flight blocks visit the doors in phases. phase[i][d] numbers the
+// doors reader i reads at the same time (a block pair's banks); the phases follow each other, so the reader's cycle is
+// time-additive: nph windows of pages in sum_g (rt_i + the wait of phase g's slowest door). Stage 1 is unchanged (its
+// price p_i = win_i / pace_i - rt_i is the same per phase, the phases being alike). Every door's request tree is then
+// solved once with each phased reader closed: at door d it asks frac_i,d nph win_i pages per cycle of (rt_i + s) + its
+// other phases at the stage-1 price, (nph - 1)(rt_i + p_i); the readers without phases open at their stage-1 paces. A
+// door runs at its capacity, or, when its responses cross a link stage 1 saturates, at the rate stage 1 serves it
+// (the link holds the door's read slots). pace_i = min(own_i, nph win_i / sum_g (rt_i + max over g's doors of the wait)).
+// One pass (the coupled fixed point of the phase trees is antitone; its damped solve is within 3 % on rowp rpb).
+template <class FW, class FR>
+void phased_trees(
+    int noc,
+    const std::vector<XY>& readers,
+    const std::vector<std::vector<double>>& frac,
+    const std::vector<double>& own,
+    const FW& W,
+    const FR& RT,
+    const std::vector<double>& p1,
+    const std::vector<int>& nph,
+    const std::vector<std::vector<int>>& phase,
+    const std::vector<double>& load,
+    const std::vector<std::vector<char>>& ldoor,
+    const std::vector<double>& CAP,
+    std::vector<double>& pace) {
+    const auto& ep = noc == 0 ? EP_NOC0 : EP_NOC1;
+    const size_t n = readers.size(), nd = ep.size();
+    std::vector<std::vector<double>> pw(n);  // per phased reader: its phases' waits
+    for (size_t i = 0; i < n; ++i) {
+        if (nph[i] > 1) {
+            pw[i].assign(size_t(nph[i]), 0.0);
+        }
+    }
+    for (size_t d = 0; d < nd; ++d) {
+        double served = 0.0;
+        bool any = false, linked = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (frac[i][d] > 0.0) {
+                served += frac[i][d] * p1[i];
+                any = any || nph[i] > 1;
+            }
+        }
+        for (size_t k = 0; k < ldoor.size(); ++k) {  // a saturated link this door's responses cross
+            linked = linked || (ldoor[k][d] && load[nd + k] >= CAP[nd + k] * (1.0 - 1e-9));
+        }
+        if (!any) {
+            continue;
+        }
+        TreeIn t;
+        std::vector<size_t> idx;
+        for (size_t i = 0; i < n; ++i) {
+            if (frac[i][d] <= 0.0) {
+                continue;
+            }
+            idx.push_back(i);
+            t.path.push_back(tree_path(noc, readers[i], ep[d]));
+            if (nph[i] > 1) {
+                const double k = double(nph[i]), p = std::max(0.0, W(i) / p1[i] - RT(i));
+                t.frac.push_back(frac[i][d]);
+                t.win.push_back(k * W(i));
+                t.rt.push_back(RT(i) + (k - 1.0) * (RT(i) + p));
+                t.cap.push_back(kInf);
+            } else {
+                t.frac.push_back(frac[i][d]);
+                t.win.push_back(W(i));
+                t.rt.push_back(RT(i));
+                t.cap.push_back(p1[i]);
+            }
+        }
+        const auto r = door_tree(t, linked ? std::min(CAP[d], served) : CAP[d]);
+        for (size_t j = 0; j < idx.size(); ++j) {
+            const size_t i = idx[j];
+            if (nph[i] > 1 && r[j] > 0.0) {
+                const double w = std::max(0.0, t.win[j] / r[j] - t.rt[j]);
+                auto& g = pw[i][size_t(phase[i][d])];
+                g = std::max(g, w);
+            }
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (nph[i] > 1) {
+            double cyc = 0.0;
+            for (double w : pw[i]) {
+                cyc += RT(i) + w;
+            }
+            pace[i] = std::min(own[i], double(nph[i]) * W(i) / cyc);
+        }
     }
 }
 
@@ -1051,7 +1146,8 @@ Coupled coupled_pace(
     const std::vector<double>& door_cap,
     const std::vector<double>& win,
     const std::vector<double>& rt,
-    double resp_bytes) {
+    double resp_bytes,
+    const std::vector<std::vector<int>>& phase) {
     const auto& ep = noc == 0 ? EP_NOC0 : EP_NOC1;
     const size_t n = readers.size(), nd = ep.size();
     // DOOR3: with resp_bytes > 0 the response network's links are resources too (resp_links): reader i loads link l
@@ -1059,8 +1155,9 @@ Coupled coupled_pace(
     // wire per page) pages a cycle. Stage 1 prices doors and links alike; stage 2 (request trees) is per door.
     std::vector<std::vector<double>> fx;
     std::vector<double> cx;
+    std::vector<std::vector<char>> ldoor;
     if (resp_bytes > 0.0) {
-        resp_links(noc, readers, frac, own, win, rt, door_cap, resp_bytes, fx, cx);
+        resp_links(noc, readers, frac, own, win, rt, door_cap, resp_bytes, fx, cx, ldoor);
     }
     const bool rx = resp_bytes > 0.0;
     const auto& F = rx ? fx : frac;
@@ -1153,6 +1250,19 @@ Coupled coupled_pace(
     }
     // stage 2: each door's request tree among the readers it binds, each capped at the room its other doors leave
     const std::vector<double> p1 = o.pace;
+    // DOOR4: readers whose blocks visit the doors in phases (nph >= 2, finite window) are solved apart (phased_trees)
+    std::vector<int> nph(n, 1);
+    if (!phase.empty()) {
+        for (size_t i = 0; i < n; ++i) {
+            int m = -1;
+            for (size_t d = 0; d < nd; ++d) {
+                if (frac[i][d] > 0.0) {
+                    m = std::max(m, phase[i][d]);
+                }
+            }
+            nph[i] = std::isinf(W(i)) || !fixed[i] || o.pace[i] <= 0.0 ? 1 : std::max(1, m + 1);
+        }
+    }
     for (size_t d = 0; d < nd; ++d) {
         TreeIn t;
         std::vector<size_t> idx;
@@ -1162,7 +1272,7 @@ Coupled coupled_pace(
                 continue;
             }
             double cap = p1[i];
-            if (bind[i] == int(d)) {
+            if (bind[i] == int(d) && nph[i] == 1) {
                 any = true;
                 cap = own[i];
                 for (size_t e = 0; e < nr; ++e) {
@@ -1183,10 +1293,13 @@ Coupled coupled_pace(
         }
         const auto r = door_tree(t, CAP[d]);
         for (size_t j = 0; j < idx.size(); ++j) {
-            if (bind[idx[j]] == int(d)) {
+            if (bind[idx[j]] == int(d) && nph[idx[j]] == 1) {
                 o.pace[idx[j]] = std::min(t.cap[j], r[j]);
             }
         }
+    }
+    if (*std::max_element(nph.begin(), nph.end()) > 1) {
+        phased_trees(noc, readers, frac, own, W, RT, p1, nph, phase, load, ldoor, CAP, o.pace);
     }
     for (size_t i = 0; i < n; ++i) {
         for (size_t d = 0; d < nd; ++d) {
@@ -1209,7 +1322,8 @@ std::vector<double> coupled_drain(
     const std::vector<double>& work,
     const std::vector<double>& win,
     const std::vector<double>& rt,
-    double resp_bytes) {
+    double resp_bytes,
+    const std::vector<std::vector<int>>& phase) {
     const size_t n = readers.size();
     std::vector<double> left = work, fin(n, 0.0);
     std::vector<size_t> act;
@@ -1223,14 +1337,18 @@ std::vector<double> coupled_drain(
         std::vector<XY> r;
         std::vector<std::vector<double>> f;
         std::vector<double> o, w, q;
+        std::vector<std::vector<int>> ph;
         for (size_t i : act) {
+            if (!phase.empty()) {
+                ph.push_back(phase[i]);
+            }
             r.push_back(readers[i]);
             f.push_back(frac[i]);
             o.push_back(own[i]);
             w.push_back(win.empty() ? std::numeric_limits<double>::infinity() : win[i]);
             q.push_back(rt.empty() ? 0.0 : rt[i]);
         }
-        const auto c = coupled_pace(noc, r, f, o, door_cap, w, q, resp_bytes);
+        const auto c = coupled_pace(noc, r, f, o, door_cap, w, q, resp_bytes, ph);
         double dt = std::numeric_limits<double>::infinity();
         for (size_t j = 0; j < act.size(); ++j) {
             if (c.pace[j] > 0.0) {

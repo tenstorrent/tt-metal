@@ -15078,6 +15078,56 @@ open (its Jacobi map is antitone with gain > 1).
 - Not done: SPM9 dshn (295762) and R2D6 GATHER P2 in the sim (both need the in0 multicast and their placements); FIT5
   probe F; probe G (295425, still PENDING).
 
+**DOOR4 (2026-12-19): block phases; the one-door split is cross-door head-of-line (open).**
+- **rpb's per-column spread is the in0 block phases.** In the measured I0_READ series (295940), the two blocks in flight
+  land in lockstep pairs. Each in0 block is 2 pages on 2 banks, so blocks (4k, 4k + 1) read the four column-0 doors and
+  (4k + 2, 4k + 3) the four column-9 doors. Every reader alternates a col-0 phase and a col-9 phase, and its cycle is the
+  sum of the two. Phase time per column, col-0 / col-9 (kcycles), rows flat:
+  - x1 2.9 / 3.5; x2 3.8 / 6.2; x3-7 4.2-4.6 / 6.9-7.3;
+  - x10 4.9 / 2.8; x12-15 5.6-5.7 / 2.1-2.3.
+  - Each column's doors favour the readers nearest them on the door rows' X- request chains: x1, x2, ... at col 0;
+    x10, x12-15 at col 9.
+- **Law (noc::coupled_pace, new optional argument phase[i][d]).** phase[i][d] gives the phase in which reader i reads
+  door d; a phase's doors are read at once, and the phases follow each other. For a reader with >= 2 phases and a finite
+  window:
+  - Stage 1 is unchanged: the same aggregate, and its price p_i = win_i / pace_i - rt_i, the same in every phase.
+  - Every door's request tree (DOOR1's door_tree) is then solved once with the phased readers closed. At door d, reader
+    i asks frac_i,d nph win_i pages per (rt_i + s) + (nph - 1)(rt_i + p_i): its other phases at the stage-1 price.
+  - A door whose responses cross a link that stage 1 saturates runs at the rate stage 1 serves it, because the link
+    holds the door's read slots. Every other door runs at its capacity.
+  - pace_i = min(own_i, nph win_i / sum_g (rt_i + the largest wait among phase g's doors)).
+  - Empty phases or a single phase: bit-identical to DOOR3 (8 random sets x NoC0 / NoC1 / resp 0).
+- **Check on rpb** (96 readers, win 4, rt 930 = a 2 KiB round trip + the 331-cycle block step):
+
+  | per-column pace | x1 | x2 | x3-7 | x10-15 | sum | per-core corr | mean abs error |
+  |---|---|---|---|---|---|---|---|
+  | measured | 1.16 | 0.71 | 0.57-0.61 | 0.97-0.98 | 77.8 | | |
+  | DOOR3 | 0.88 | 0.88 | 0.88 | 0.88 | 84.3 | 0 | 27 % |
+  | DOOR4 | 0.87 | 0.74 | 0.74 | 1.03 | 83.9 | 0.82 | 16 % |
+
+  - The coupled fixed point of the phase trees (offline, damped) is within 3 % of the one pass. Undamped Jacobi keeps a
+    2-cycle, as DOOR1 found.
+  - Cost: 2.0 ms per call (stage 1's links dominate; 96 readers).
+  - Still missed: x1 at the col-9 doors (measured wait 2.6 k, modelled 5.1 k with x1-7 sharing one buffer), and x12-15
+    faster than x10 there. Both point at the next item.
+- **The per-door split for one-door readers fails on rowp (new evidence).** rowp's weight readers each read one bank on
+  NoC0 (blocks 10-38: the in0 reads are done, so weights only). Stage 2 split each door's measured served rate. Against
+  the measured per-core paces:
+  - the law's per-core correlation: rpa 0.59, rpc 0.47;
+  - per door, the Spearman correlation runs from -1.0 to +0.95;
+  - every door, the wrapping ones included ((0,2), (9,3)), favours rows 6-7 and starves rows 2-3. The tree gives the
+    row-local readers of (0,2) / (9,3) the X port's half instead, e.g. rpc (13,3) 9.9 priced against 1.8 measured.
+  - DOOR3's dsim on the same window gives per-core correlation 0.78 (per door 0.60-0.90).
+  - With a per-bank static request VC (2 (bank & 3)), which removes the cross-door head-of-line coupling in the door
+    column's shared FIFO buffers, the sim drops to 0.29, and banks 0 / 1 / 4 / 5 turn negative.
+  - So the mechanism is the one 2.84 (a) suspected: requests to the 4 doors of a column share one request VC's buffers
+    up the column, and a request for a full door blocks the requests behind it for the other doors.
+  - DOOR1's per-door trees do not have it. No closed form yet. It is the leading term for the one-door consumers: sparse
+    (SPM9) and the GATHER P2 readers.
+  - The sim's own door rate is ~1.75x the measured rowp door rate. Doors fed from both NoCs run slower than either NoC
+    alone; GDDR1 (2.85) names the two-AXI-port interleave and does not price it. So rowp's absolute door rate is not
+    priced yet (task 4 is open).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.

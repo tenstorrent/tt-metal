@@ -372,6 +372,10 @@ double level(double cap, const std::vector<double>& others_sorted);
 // cycle (any per-cycle unit, the same for all), win in pages, rt in cycles. DOOR3: resp_bytes > 0 (the bytes of one
 // read) adds the response network: every link of the responses' routes that can bind is a stage-1 resource of
 // LINK_B / (flits x 64) pages a cycle (DESIGN.md 2.84 DOOR3); 0 = without it (bit-identical to DOOR1).
+// DOOR4: phase (n x 8, optional): phase[i][d] = the phase (0, 1, ...) in which reader i reads door d, the doors of
+// one phase read at once (its in-flight blocks' banks), the phases one after the other (e.g. 2-page in0 blocks 2
+// ahead: doors 0-3 then 4-7). A reader with >= 2 phases and a finite window then takes each door tree's wait, time-
+// additive over its phases (DESIGN.md 2.84 DOOR4). Empty or one phase: DOOR3's result, bit-identical.
 struct Coupled {
     std::vector<double> pace;    // per reader, over all its doors
     std::vector<double> served;  // per door
@@ -384,7 +388,8 @@ Coupled coupled_pace(
     const std::vector<double>& door_cap,
     const std::vector<double>& win = {},
     const std::vector<double>& rt = {},
-    double resp_bytes = 0.0);
+    double resp_bytes = 0.0,
+    const std::vector<std::vector<int>>& phase = {});
 
 // DOOR1: finite work[i] pages per reader, drained in phases at reader completions with coupled_pace among the active
 // readers (<= N phases). A block-0 burst = win +inf, work = the block. resp_bytes as coupled_pace. -> finish times (cycles).
@@ -397,7 +402,8 @@ std::vector<double> coupled_drain(
     const std::vector<double>& work,
     const std::vector<double>& win = {},
     const std::vector<double>& rt = {},
-    double resp_bytes = 0.0);
+    double resp_bytes = 0.0,
+    const std::vector<std::vector<int>>& phase = {});
 
 // Fabric streams (N7, DESIGN §2.17.X3: the per-die "Ethernet cap" is NoC links): each stream a flow worker -> its
 // Ethernet core, max-min on 64 B/clk links, no faster than its RISC loop (loop_us). -> us per packet. Open: the shared
