@@ -18,6 +18,7 @@ from helpers.param_config import (
     generate_perf_input_dimensions,
     generate_unary_input_dimensions,
     input_output_formats,
+    max_dest_tiles,
     parametrize,
     quasar_dest_sync_modes,
     select_perf_tile_sizes,
@@ -90,12 +91,46 @@ def stimuli_spec_for(formats: FormatConfig) -> StimuliSpec:
     return StimuliSpec.uniform(low=-bound, high=bound)
 
 
+# (rows, columns) in tiles of rows wider than one Dest section, which the kernel untilizes in
+# column blocks: 16 columns split into equal blocks that fill a section, and 9 columns into blocks
+# of 3 that do not, over two tile rows so the row and column L1 offsets combine.
+WIDE_ROW_TILE_COUNTS = ((1, 16), (2, 9))
+# The wide row the perf sweep times, two Dest sections or more per row.
+PERF_WIDE_ROW_TILE_COUNT = (1, 16)
+
+
+def pack_untilize_block_ct_dim(full_ct_dim, dest_acc, dest_sync):
+    """Largest block that divides the row and fits one Dest section (the LLK packs a block from one section)."""
+    max_block_ct_dim = max_dest_tiles(dest_acc, dest_sync)
+    return max(
+        block_ct_dim
+        for block_ct_dim in range(1, min(full_ct_dim, max_block_ct_dim) + 1)
+        if full_ct_dim % block_ct_dim == 0
+    )
+
+
+def wide_row_input_dimensions(dest_acc, dest_sync, tile_shape, tile_counts):
+    """Input dimensions for the tile counts whose row does not fit one Dest section."""
+    return [
+        [rows * tile_shape.total_row_dim(), columns * tile_shape.total_col_dim()]
+        for rows, columns in tile_counts
+        if columns > max_dest_tiles(dest_acc, dest_sync)
+    ]
+
+
 def pack_untilize_perf_input_dimensions(dest_acc, dest_sync, tile_shape):
-    # Besides the dest-full row and column, time the 2x2-tile block models untilize.
-    # The functional sweep already runs it (generate_unary_input_dimensions).
-    return generate_perf_input_dimensions(
-        dest_acc, dest_sync, tile_shape, use_largest_fallback=True
-    ) + [[2 * tile_shape.total_row_dim(), 2 * tile_shape.total_col_dim()]]
+    # Besides the dest-full row and column, time the 2x2-tile block models untilize, and a row
+    # wider than Dest. The functional sweep runs both (generate_unary_input_dimensions and
+    # WIDE_ROW_TILE_COUNTS).
+    return (
+        generate_perf_input_dimensions(
+            dest_acc, dest_sync, tile_shape, use_largest_fallback=True
+        )
+        + [[2 * tile_shape.total_row_dim(), 2 * tile_shape.total_col_dim()]]
+        + wide_row_input_dimensions(
+            dest_acc, dest_sync, tile_shape, (PERF_WIDE_ROW_TILE_COUNT,)
+        )
+    )
 
 
 def generate_pack_untilize_combinations(
@@ -171,6 +206,9 @@ def generate_pack_untilize_combinations(
                         if is_perf
                         else generate_unary_input_dimensions(
                             dest_acc, dest_sync=dest_sync, tile_shape=tile_shape
+                        )
+                        + wide_row_input_dimensions(
+                            dest_acc, dest_sync, tile_shape, WIDE_ROW_TILE_COUNTS
                         )
                     )
                     for dimensions in dimensions_list:
@@ -275,6 +313,7 @@ def test_pack_untilize_quasar(
         )
 
     num_faces = tile_shape.total_num_faces()
+    full_ct_dim = input_dimensions[1] // tile_dimensions[1]
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -285,7 +324,12 @@ def test_pack_untilize_quasar(
         "templates": [
             LOOP_FACTOR(loop_factor),
             generate_input_dim(
-                input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
+                input_dimensions,
+                input_dimensions,
+                block_ct_dim=pack_untilize_block_ct_dim(
+                    full_ct_dim, dest_acc, dest_sync
+                ),
+                tile_dimensions=tile_dimensions,
             ),
             DEST_SYNC(dest_sync),
             UNPACKER_ENGINE_SEL(),

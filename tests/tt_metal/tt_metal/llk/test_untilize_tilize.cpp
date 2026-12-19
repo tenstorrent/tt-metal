@@ -1889,20 +1889,27 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDstToDest)
 // fast_untilize.h) forwards to the plain pack_untilize path -- this exercises that forwarding on real Quasar
 // single-card CI.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeFastUntilize) {
-    vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}};
+    // {1, 16} / {2, 16} exceed one Dest section in every mode but 16-bit full sync, so the non-Blackhole fallback
+    // splits the row: two 8-tile blocks (16-bit half sync), four 4-tile blocks (32-bit half sync), two 8-tile blocks
+    // (32-bit full sync), or one 16-tile block (16-bit full sync).
+    vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}, {1, 16}, {2, 16}};
     for (auto num_tile : num_tiles) {
-        unit_tests::compute::tilize::TestConfig test_config = {
-            .dst_full_sync_en = false,
-            .fp32_dest_acc_en = false,
-            .fast_untilize = true,
-            .input_single_tile_size = 2 * 1024,
-            .output_single_tile_size = 2 * 1024,
-            .num_tiles_r = num_tile[0],
-            .num_tiles_c = num_tile[1],
-            .untilize_type = unit_tests::compute::tilize::UntilizeType::PACK,
-            .output_fmt = tt::DataFormat::Float16_b,
-            .golden_function = ::unit_tests::compute::gold_standard_untilize};
-        unit_tests::compute::tilize::run_single_core_tilize_program(this->device(), test_config);
+        for (bool fp32_dest_acc_en : {true, false}) {
+            for (bool dst_full_sync_en : {true, false}) {
+                unit_tests::compute::tilize::TestConfig test_config = {
+                    .dst_full_sync_en = dst_full_sync_en,
+                    .fp32_dest_acc_en = fp32_dest_acc_en,
+                    .fast_untilize = true,
+                    .input_single_tile_size = 2 * 1024,
+                    .output_single_tile_size = 1024 * (fp32_dest_acc_en ? 4 : 2),
+                    .num_tiles_r = num_tile[0],
+                    .num_tiles_c = num_tile[1],
+                    .untilize_type = unit_tests::compute::tilize::UntilizeType::PACK,
+                    .output_fmt = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+                    .golden_function = ::unit_tests::compute::gold_standard_untilize};
+                unit_tests::compute::tilize::run_single_core_tilize_program(this->device(), test_config);
+            }
+        }
     }
 }
 
@@ -1974,20 +1981,27 @@ TEST_F(LLKMeshDeviceFixture, TensixComputePackUntilizeDst) {
 }
 
 TEST_F(LLKMeshDeviceFixture, TensixComputeFastUntilize) {
-    vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}};
+    // Wormhole: {1, 16} / {2, 16} exceed one Dest section in every mode but 16-bit full sync, so the fallback splits
+    // the row: two 8-tile blocks (16-bit half sync), four 4-tile blocks (32-bit half sync), two 8-tile blocks (32-bit
+    // full sync), or one 16-tile block (16-bit full sync). Blackhole packs them on its native fast-untilize path.
+    vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 4}, {2, 2}, {1, 16}, {2, 16}};
     for (auto num_tile : num_tiles) {
-        unit_tests::compute::tilize::TestConfig test_config = {
-            .dst_full_sync_en = false,
-            .fp32_dest_acc_en = false,
-            .fast_untilize = true,
-            .input_single_tile_size = 2 * 1024,
-            .output_single_tile_size = 2 * 1024,
-            .num_tiles_r = num_tile[0],
-            .num_tiles_c = num_tile[1],
-            .untilize_type = unit_tests::compute::tilize::UntilizeType::PACK,
-            .output_fmt = tt::DataFormat::Float16_b,
-            .golden_function = ::unit_tests::compute::gold_standard_untilize};
-        unit_tests::compute::tilize::run_single_core_tilize_program(*this->devices_.at(0), test_config);
+        for (bool fp32_dest_acc_en : {true, false}) {
+            for (bool dst_full_sync_en : {true, false}) {
+                unit_tests::compute::tilize::TestConfig test_config = {
+                    .dst_full_sync_en = dst_full_sync_en,
+                    .fp32_dest_acc_en = fp32_dest_acc_en,
+                    .fast_untilize = true,
+                    .input_single_tile_size = 2 * 1024,
+                    .output_single_tile_size = 1024 * (fp32_dest_acc_en ? 4 : 2),
+                    .num_tiles_r = num_tile[0],
+                    .num_tiles_c = num_tile[1],
+                    .untilize_type = unit_tests::compute::tilize::UntilizeType::PACK,
+                    .output_fmt = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+                    .golden_function = ::unit_tests::compute::gold_standard_untilize};
+                unit_tests::compute::tilize::run_single_core_tilize_program(*this->devices_.at(0), test_config);
+            }
+        }
     }
 }
 
