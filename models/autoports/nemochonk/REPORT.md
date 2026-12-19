@@ -1,4 +1,4 @@
-Current item: Stage 32-row dense attention pages once and check all tail lengths | Started 2026-12-19T16:10:44Z | Next: Combine short expert plane reads with activation pulls | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Count candidate bins during resident attention transfers | Started 2026-12-19T16:14:42Z | Next: Combine short expert plane reads with activation pulls | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2102,3 +2102,6 @@ T384 DSA L5 in 1797693286 spends 179.4/187.0/330.4 µs gathering sparse projecti
 Estimated .6–1.1 agent h for dense pages, .255 actual to first patch. 4596957184 source bytes compared, 2129920 ordered tile MACs, 32768 modeled schedules, 1248 mock rank descriptors, 28 offline builds with seven unchanged controls. Owner review and integration estimate .03 h, .035 h isolated trial, .07 h each paired. Demand all ten additional partial-length checks from the window report.
 
 Verified SHA256 and changed only the scheduled DSA sources and report checks. 459+8 CPU tests passed. Owner integration .022 h. Use the isolated twelve-prefix trial followed by paired T4096 at five prefixes on the pipeline, then four prefixes without pipeline. Each launch remains conditional on success of the preceding command.
+
+* 16:14 UTC, 1797696587 (0.0439 device h). T128 planes-all took 28.872 ms across 28 expert blocks. Savings against paired hold-early were 1.343 ± 0.379 ms (95% t interval across layers, 28 wins), trim 1.125 ms and dual 1.088 ms. Retest in combination and end to end before selecting.
+* Resident-bin test (CPU forecast 0.5–1.1 h, actual 0.23 agent h and integration ~0.04 h, device estimate 0.14 h). Model of feeder costs from 1797690784 and 1,024 rows at P811008 predicts saving 0.125–0.250 µs/query or 0.52–1.05 s over the last 524288 queries and eight layers. Advance the private histogram only after issuing all four score packets or both reads, retain cursor checks, reset on compaction and fall back to a fresh count on short progress. CPU cooperative simulation checked 78,336 histograms, 27,260,495 ordered key and ID pairs and 15,095,257 reused counts. Two monotonic or wide-range fixtures had no reuse, verified fallback and added separate positive checks. All 14 disabled offline objects match. Synthetic tests require real-board validation. Off by default.

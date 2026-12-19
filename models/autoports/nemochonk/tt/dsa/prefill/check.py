@@ -307,6 +307,7 @@ def run(
     balance_readers=False,
     resident_early=False,
     dense_pages=False,
+    resident_bins=False,
 ):
     q, kv, iq, ik, mix = data
     if dump_row is not None and refine is None:
@@ -560,6 +561,7 @@ def run(
         short_chain=short_chain,
         resident_four=resident_four,
         resident_early=resident_early,
+        resident_bins=resident_bins,
         relay_depth=relay_depth,
         relay_workspace=relay_workspace,
         score_ahead=score_ahead,
@@ -843,6 +845,7 @@ def run(
                     "short_chain": False,
                     "resident_four": False,
                     "resident_early": False,
+                    "resident_bins": False,
                     "hit_path": False,
                     "idle_bins": False,
                     "pilot_lanes": False,
@@ -1216,6 +1219,7 @@ def check_case(mesh, args, ckpt, path):
                 balance_readers=a.balance_readers,
                 dense_pages=a.dense_pages,
                 resident_early=a.resident_early,
+                resident_bins=a.resident_bins,
             )
 
 
@@ -1320,6 +1324,7 @@ def main():
     parser.add_argument("--short-chain", action="store_true")
     parser.add_argument("--resident-four", action="store_true")
     parser.add_argument("--resident-early", action="store_true")
+    parser.add_argument("--resident-bins", action="store_true")
     parser.add_argument("--relay-ring", action="store_true")
     parser.add_argument("--peer-signals", action="store_true")
     parser.add_argument("--twin-score", action="store_true")
@@ -1418,6 +1423,10 @@ def main():
     parser.add_argument("--expand-replay", action="store_true", help="Store recorded K/V values as BF16")
     parser.add_argument("--pad-to", type=int)
     a = parser.parse_args()
+    if a.resident_bins:
+        if not (a.resident_four and a.idle_bins):
+            parser.error("--resident-bins requires --resident-four --idle-bins")
+        a.check_transport = True
     if a.resident_early:
         if not a.resident_four:
             parser.error("--resident-early requires --resident-four")

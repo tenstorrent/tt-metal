@@ -219,6 +219,7 @@ def bind(
     balance_readers=False,
     resident_early=False,
     dense_pages=False,
+    resident_bins=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -291,6 +292,8 @@ def bind(
         assert not (pack_blend or fold_mask)
         assert short_packet and pilot_bins and sample_threshold == 4 and not pilot_histogram
         assert not (preload_scores or sfpu_keys)
+    if resident_bins:
+        assert resident_four and idle_bins
     if resident_early:
         assert resident_four and window_stream and key_masks
     if resident_four:
@@ -1360,6 +1363,8 @@ def bind(
                 defines.append(("NEMO_PILOT_LANES", "1"))
             if band_cutoff:
                 defines.append(("NEMO_BAND_CUTOFF", "1"))
+            if resident_bins:
+                defines.append(("NEMO_RESIDENT_BINS", "1"))
             if idle_bins:
                 defines.append(("NEMO_IDLE_BINS", "1"))
             if hit_path:

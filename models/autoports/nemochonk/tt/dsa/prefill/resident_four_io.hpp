@@ -22,12 +22,36 @@ inline void notify(uint32_t id, uint32_t dst) {
     noc_async_atomic_barrier();
 }
 
+// Each transfer is independent of the local candidate and histogram
+// buffers. Start one bounded piece of counting before the DMA barrier.
+// The checkpoint is in one of the last two groups (at most three pages
+// of origin skew). All pulls and publications precede both receives.
+template <uint32_t Input>
+inline auto during_transfer(
+    [[maybe_unused]] const Plan& p,
+    [[maybe_unused]] uint32_t phase,
+    [[maybe_unused]] const uint32_t* sizes,
+    [[maybe_unused]] Counters& perf) {
+#ifdef NEMO_RESIDENT_BINS
+    static_assert(READ_LEAD >= 1 && WRITE_LEAD >= 1);
+    const auto checkpoint = phase + 1 < p.phases() ? Plan::cut(phase + 1) : 0;
+    return [checkpoint, sizes, &perf]() {
+        if (checkpoint) {
+            idle_bins::advance<Input>(checkpoint, sizes, perf.bins);
+        }
+    };
+#else
+    return []() {};
+#endif
+}
+
 // Every group publication must precede every response reader's reuse.
 // BRISC sends g only after all peers sent g-2. A peer sending g-2
 // already consumed g-4 on BRISC, and its NCRISC consumed g-5 before
 // publishing the two keys for g-2. Therefore the five-slot destination
 // is free even if the two halves of selection progress at different rates.
-inline void publish(const Plan& p, uint32_t g) {
+template <class Pending>
+inline void publish(const Plan& p, uint32_t g, const Pending& pending) {
     const auto dst = box(g) + lane(p.id) * PAIR;
     // First two packets can leave while PACK is filling the second two.
     for (uint32_t base = 0; base < LANES; base += 2) {
@@ -37,6 +61,7 @@ inline void publish(const Plan& p, uint32_t g) {
             noc_async_write(get_read_ptr(PACKETS) + j * PAIR, address(peer(p.id, q), dst), PAIR);
         }
     }
+    pending();
     noc_async_write_barrier();
     cb_pop_front(PACKETS, PAGES);
     notify(p.id, signal(g));
@@ -69,8 +94,8 @@ inline void prepare(const Plan& p, uint32_t phase) {
     cb_push_back(RING_INPUT, 2 * BANK);
 }
 
-template <class Credit>
-inline void pull(const Plan& p, uint32_t g, Credit& credit) {
+template <class Credit, class Pending>
+inline void pull(const Plan& p, uint32_t g, Credit& credit, const Pending& pending) {
     const auto page = p.page(g);
     const auto block = page / READERS;
     cb_reserve_back(KEY, BANK);
@@ -80,6 +105,7 @@ inline void pull(const Plan& p, uint32_t g, Credit& credit) {
         const auto src = (page % READERS + j) * SHARDS + p.id % SHARDS;
         noc_async_read(address(src, relay::staging(block)), dst + j * relay::PAGE, relay::PAGE);
     }
+    pending();
     noc_async_read_barrier();
     cb_push_back(KEY, BANK);
     if ((g + 1) * PAGES % relay::INTERVAL == 0 || g + 1 == p.rounds()) {
@@ -139,8 +165,12 @@ inline void receive(
         }
         if (!((k + 32) & 2047u)) {
             const auto at = stamp();
-            share_cutoff<Half>(
-                p.id, k + 32, p.start + group_start(0, p.id) + (p.rank + 1) * QUERIES, QUERIES, sizes, threshold);
+            const auto total = p.start + group_start(0, p.id) + (p.rank + 1) * QUERIES;
+#ifdef NEMO_RESIDENT_BINS
+            share_cutoff<Half>(p.id, k + 32, total, QUERIES, sizes, threshold, &perf.bins);
+#else
+            share_cutoff<Half>(p.id, k + 32, total, QUERIES, sizes, threshold);
+#endif
             cost.cutoff += stamp() - at;
         }
     }
@@ -158,10 +188,11 @@ inline ScanCost read(
         prepare(p, phase);
         cost.issue += stamp() - before;
         const auto stop = p.limit(phase);
+        const auto pending = during_transfer<SECOND_LOGITS>(p, phase, sizes, perf);
         for (uint32_t g = begin; g < stop + READ_LEAD; ++g) {
             if (g < stop) {
                 const auto issue = stamp();
-                pull(p, g, credit);
+                pull(p, g, credit, pending);
                 cost.issue += stamp() - issue;
             }
             if (g >= begin + READ_LEAD) {
@@ -185,9 +216,10 @@ inline void write(const Plan& p, uint32_t first, uint32_t end, uint32_t* sizes, 
     for (uint32_t phase = 0; phase < p.phases(); ++phase) {
         notify(p.id, get_semaphore(GATE));
         const auto stop = p.limit(phase);
+        const auto pending = during_transfer<LOGITS>(p, phase, sizes, perf);
         for (uint32_t g = begin; g < stop + WRITE_LEAD; ++g) {
             if (g < stop) {
-                publish(p, g);
+                publish(p, g, pending);
             }
             if (g >= begin + WRITE_LEAD) {
                 receive<0>(p, g - WRITE_LEAD, first, end, sizes, threshold, perf, cost);

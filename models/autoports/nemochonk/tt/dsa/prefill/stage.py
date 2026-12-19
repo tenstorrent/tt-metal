@@ -122,6 +122,7 @@ class DSA:
     short_chain = False
     resident_four = False
     resident_early = False
+    resident_bins = False
     peer_signals = False
     twin_score = False
     twin_pack = False
@@ -359,6 +360,7 @@ class DSA:
                     short_chain=self.short_chain,
                     resident_four=self.resident_four,
                     resident_early=self.resident_early,
+                    resident_bins=self.resident_bins,
                     peer_signals=self.peer_signals,
                     twin_score=self.twin_score,
                     twin_pack=self.twin_pack,

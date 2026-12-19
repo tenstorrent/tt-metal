@@ -137,6 +137,7 @@ def check(mesh, ckpt, args):
             pair.stage.short_chain = False
             pair.stage.resident_four = False
             pair.stage.resident_early = False
+            pair.stage.resident_bins = False
             pair.stage.peer_signals = False
             pair.stage.twin_score = False
             pair.stage.twin_pack = False
@@ -300,7 +301,10 @@ def check(mesh, ckpt, args):
     else:
         variants = [setup(piece, True), setup(rows, False, rolling=bool(args.roll_edges))]
     if args.paired_resident:
-        with patch.multiple(DSA, resident_four=False, resident_early=False):
+        with patch.multiple(DSA, resident_four=False, resident_early=False, resident_bins=False):
+            sibling.append(setup(rows, False))
+    if args.paired_resident_bins:
+        with patch.object(DSA, "resident_bins", False):
             sibling.append(setup(rows, False))
     if args.paired_chain:
         depth = 1 if DSA.short_chain else 3
@@ -427,6 +431,7 @@ def check(mesh, ckpt, args):
                 or args.paired_depth
                 or args.paired_chain
                 or args.paired_resident
+                or args.paired_resident_bins
                 or args.paired_fold
                 or args.paired_first
                 or args.paired_tiles
@@ -494,6 +499,7 @@ def check(mesh, ckpt, args):
                             or args.paired_depth
                             or args.paired_chain
                             or args.paired_resident
+                            or args.paired_resident_bins
                             or args.paired_fold
                             or args.paired_first
                             or args.paired_tiles
@@ -549,6 +555,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.paired_resident_bins:
+                tests.append(("resident without incremental bins", rows))
             elif args.paired_resident:
                 tests.append(("ordinary key pulls", rows))
             elif args.paired_chain:
@@ -692,6 +700,7 @@ def main():
         "--paired-first", action="store_true", help="Compare the 256/384 pair against two serial projections"
     )
     p.add_argument("--paired-pilot", action="store_true", help="Compare pilot and cutoff changes to the original scan")
+    p.add_argument("--paired-resident-bins", action="store_true", help="Compare resident histogram preparation")
     p.add_argument("--paired-resident", action="store_true", help="Compare four resident queries with the same relay")
     p.add_argument("--paired-chain", action="store_true", help="Compare the peer relay with either chain")
     p.add_argument("--paired-readers", action="store_true", help="Compare the same relay with original reader NoCs")
@@ -747,6 +756,23 @@ def main():
         p.error("--paired-feed requires --feed-ahead on six-shard BF16 T4096 without other probes")
     if DSA.chain_relay and args.paired_ahead:
         p.error("--chain-relay needs --score-ahead 24 on both sides")
+    if args.paired_bins and DSA.resident_bins:
+        p.error("Use --paired-resident-bins to keep --idle-bins enabled on both sides")
+    if args.paired_resident_bins and (
+        args.compressed
+        or args.parts
+        or args.time_pair
+        or args.six_core
+        or args.roll_six
+        or args.rows != 4096
+        or args.piece != 512
+        or not DSA.resident_bins
+        or DSA.long_shards != 6
+        or any(
+            value for key, value in vars(args).items() if key.startswith("paired_") and key != "paired_resident_bins"
+        )
+    ):
+        p.error("--paired-resident-bins needs --resident-bins on six-shard BF16 T4096 without other probes")
     if args.paired_resident and (
         args.compressed
         or args.parts

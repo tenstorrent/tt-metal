@@ -108,6 +108,7 @@ def main():
         "short_chain",
         "resident_four",
         "resident_early",
+        "resident_bins",
         "peer_signals",
         "twin_score",
         "twin_pack",
@@ -242,6 +243,8 @@ def main():
     DSA.exit_workers = a.dsa_exit_workers
     DSA.local_index = a.local_index
     DSA.kv_slots = a.kv_slots
+    if a.resident_bins and not (a.resident_four and a.idle_bins and a.long_shards == 6):
+        p.error("--resident-bins requires --resident-four --idle-bins with six shards")
     if a.resident_early and not (a.resident_four and a.long_shards == 6):
         p.error("--resident-early requires --resident-four with six shards")
     if a.split_merge and not a.long_shards:

@@ -34,21 +34,7 @@ inline void extend(uint32_t row, uint32_t base, uint32_t first, uint32_t n) {
 }
 
 template <uint32_t Input>
-inline void prepare(uint32_t processed, uint32_t total, const uint32_t* sizes, BinProgress& progress) {
-    const auto target = checkpoint(processed);
-    if (!target || total <= SHARDS * (target + 32)) {
-        return;
-    }
-    static_assert(Input == LOGITS || Input == SECOND_LOGITS || Input == RING_INPUT);
-    if constexpr (Input == RING_INPUT) {
-        // A six-page group is pending and six more pages follow it.
-        // Poll only. The normal read barrier and reserve still run.
-        if (cb_pages_reservable_at_back(Input, 2 * 6 * 4)) {
-            return;
-        }
-    } else if (cb_pages_available_at_front(Input, 2)) {
-        return;
-    }
+inline __attribute__((always_inline)) void advance(uint32_t target, const uint32_t* sizes, BinProgress& progress) {
     if (progress.checkpoint != target) {
         progress.checkpoint = target;
         progress.turn = 0;
@@ -78,6 +64,25 @@ inline void prepare(uint32_t processed, uint32_t total, const uint32_t* sizes, B
         extend(row, base + 32768 * r, cursor, next);
         cursor = next;
     }
+}
+
+template <uint32_t Input>
+inline void prepare(uint32_t processed, uint32_t total, const uint32_t* sizes, BinProgress& progress) {
+    const auto target = checkpoint(processed);
+    if (!target || total <= SHARDS * (target + 32)) {
+        return;
+    }
+    static_assert(Input == LOGITS || Input == SECOND_LOGITS || Input == RING_INPUT);
+    if constexpr (Input == RING_INPUT) {
+        // A six-page group is pending and six more pages follow it.
+        // Poll only. The normal read barrier and reserve still run.
+        if (cb_pages_reservable_at_back(Input, 2 * 6 * 4)) {
+            return;
+        }
+    } else if (cb_pages_available_at_front(Input, 2)) {
+        return;
+    }
+    advance<Input>(target, sizes, progress);
 }
 
 inline void finish(uint32_t row, uint32_t input, uint32_t n, uint32_t r, const BinProgress* progress) {
