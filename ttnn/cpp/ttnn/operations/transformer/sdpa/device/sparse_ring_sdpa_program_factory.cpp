@@ -4,6 +4,7 @@
 
 #include "ttnn/operations/transformer/sdpa/device/sparse_ring_sdpa_program_factory.hpp"
 
+#include <cstdlib>
 #include <numeric>
 #include <string>
 #include "ttnn/operation.hpp"
@@ -1045,6 +1046,10 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     defines["DHT_GRANULARITY"] = std::to_string(dht_granularity);
     defines["REDUCE_GRANULARITY"] = std::to_string(reduce_granularity);
     defines["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
+    // DEV ONLY (kern-wsdpa): per-RISC cycle accumulators (kernels/sparse_ring_prof.hpp), device profiler builds.
+    if (const char* p = std::getenv("TT_SPARSE_RING_PROF"); p != nullptr && p[0] == '1') {
+        defines["SPARSE_RING_PROF"] = "1";
+    }
     if (args.program_config.matmul_math_fidelity.has_value()) {
         defines["SDPA_MATMUL_FIDELITY"] =
             std::to_string(static_cast<uint32_t>(*args.program_config.matmul_math_fidelity));

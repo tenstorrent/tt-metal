@@ -10,6 +10,7 @@
 
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/chunked_prefill_utils.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_balance_plan.hpp"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_prof.hpp"
 
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 #include "api/compute/experimental/matmul_custom.h"
@@ -508,6 +509,8 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     const uint32_t n_entries,
     const uint8_t* bias_cols,
     const uint32_t n_bias) {
+    SRP_BEGIN(0);
+    SRP_BEGIN(1);
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
     constexpr uint32_t kBlockTiles = get_named_compile_time_arg_val("block_tiles");
     // A step covers n_entries (1, or 2 with kStepPieces == 2: pair steps) consecutive K/V entries of the CB. Run
@@ -569,9 +572,14 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
 
     // ---- S1: Q@K^T into the compact scratch. Units: (member, run, column batch of cw <= qk_cw_cap). ----
     ASSERT(n_entries >= 1 && n_entries <= kStepPieces && (!apply_col_bias || n_entries == 1));
+    SRP_ADD(8, 1);
+    SRP_ADD(9, total);
+    SRP_ADD(11, n_slots);
+    SRP_BEGIN(2);
     CircularBuffer(cb_qkt_im).reserve_back(qk_cap);
     CircularBuffer(cb_kt_in).wait_front(kt_entry_tiles * n_entries);
     CircularBuffer(cb_q_in).wait_front(q_wait_tiles);
+    SRP_END(2);
     sdpa_maybe_pack_reconfig_data_format<cb_out, cb_qkt_im>();
     sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
 #if defined(SPARSE_RING_L1_TABLES)
@@ -688,6 +696,8 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
         end_mask_l1_accumulate();
     }
     cb_push_back_hold_wr_ptr(cb_qkt_im, qk_cap);
+    SRP_END(1);
+    SRP_BEGIN(3);
 
     // Lazy rescale. S2 computes every member's new row max (this piece merged with the stored max) into the
     // scratch. The step rescales (S3 alpha + S4) only when some initialized row's max grew by more than
@@ -930,6 +940,9 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
             sdpa_maybe_pack_reconfig_data_format<cb_prev_out, cb_qkt_im>();
         }
     }  // S2-S4
+    SRP_ADD(10, rescale ? 1u : 0u);
+    SRP_END(3);
+    SRP_BEGIN(4);
 
     // ---- S5 + S6, interleaved per member. S5: in-place exp of each member's scores (broadcast subtract on MATH, exp
     //      and packs on PACK). S6: P@V per member (res_pv_member), issued one S5 batch after the batch holding the
@@ -993,6 +1006,8 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
         s5_flush(st, true);
     }
 
+    SRP_END(4);
+    SRP_BEGIN(5);
     // ---- S6b: the row sums P@I in batches of stat_slots_per_acq members (matmul row stride W_g, re-issued when it
     //      changes), L1-accumulated onto the Float32 sum slots: one partial sum per column, collapsed at
     //      normalization. Every S5 token has been taken by now, so all exp'd scores are in L1. ----
@@ -1045,6 +1060,8 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
     UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
     UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+    SRP_END(5);
+    SRP_END(0);
 }
 
 /**
@@ -1136,6 +1153,7 @@ void sdpa_ring_resident(
     [[maybe_unused]] const volatile uint8_t* block_counts,
     [[maybe_unused]] const volatile uint32_t* unit_table = nullptr) {
     static_assert(resident_slots >= 1 && resident_slots <= 32, "resident state is tracked in a 32-bit mask");
+    SRP_BEGIN(7);
     // The step reconfigures the unpacker/packer only around the Q@K^T and P@V matmuls (whose inputs may be block
     // float) and the Float32 output and sum slots, and otherwise assumes the intermediate format.
 #if defined(TRISC_UNPACK) || defined(TRISC_MATH)
@@ -1637,6 +1655,7 @@ void sdpa_ring_resident(
     }
     initialized_slots = initialized;
 
+    SRP_BEGIN(6);
     if (is_last_ring_iter) {
         // Normalize every resident chunk, in slot order, into cb_out for the writer: the sum and out slots are
         // consumed from the front. Then release the unused slots, the max slots and Q, so every slot CB is empty with
@@ -1686,8 +1705,10 @@ void sdpa_ring_resident(
             sdpa_cb_pop_front_out_of_line(cb_q_in, n_res * q_chunk_tiles);
         }
     }
+    SRP_END(6);
     if constexpr (kPlanInL1) {
         // The plan records were read in place for the whole iteration.
         CircularBuffer(cb_sparse_plan).pop_front(1);
     }
+    SRP_END(7);
 }
