@@ -5,7 +5,7 @@
 import unittest
 from types import SimpleNamespace
 
-from ..tt.decoder.variants import float_history, paired_cache, paired_visits, visit_schedule
+from ..tt.decoder.variants import cache_planes, float_history, paired_cache, paired_visits, visit_schedule
 from ..tt.roofline import decode
 
 
@@ -49,6 +49,25 @@ class TestPairedCache(unittest.TestCase):
         for keys in ((), ("INK_PAIR_ALL",), ("INK_PAIR_THREE", "INK_HALF_QKV"), ("INK_PAIR_SIX", "INK_PAIR_FIRST")):
             with self.assertRaises(ValueError):
                 visit_schedule(fixed + keys, 0)
+
+    def test_byte_cache(self):
+        raw = SimpleNamespace(shape=(12 * 9232, 128))
+        flags = self.base + ("INK_BYTE_KV", "INK_FLOAT_ATTN", "INK_PAIR_FOUR")
+        for visit in range(48):
+            n = 6 if visit < 24 else 4
+            self.assertEqual(cache_planes(flags, visit), n)
+            kv = SimpleNamespace(shape=(n * 9232, 128, 128))
+            self.assertEqual(paired_cache(flags, visit, raw, kv), visit < 24)
+        for n in (4, 5, 7, 8):
+            with self.assertRaises(ValueError):
+                paired_cache(flags, 0, raw, SimpleNamespace(shape=(n * 9232, 128, 128)))
+        for f in (flags[:-1], self.base + ("INK_BYTE_KV", "INK_PAIR_ALL"), flags + ("INK_LIGHT_LATE",)):
+            with self.assertRaises(ValueError):
+                cache_planes(f, 0)
+        for n in (0, 1, 1024, 32768, 1048576):
+            for v in (6, 24, 48):
+                extra = (v // 6) * (n + 5 * min(1023, n)) * 512
+                self.assertEqual(decode(1, n, paired_visits=v, byte_kv=True).total() - decode(1, n).total(), extra)
 
     def test_history(self):
         self.assertFalse(float_history(self.base))

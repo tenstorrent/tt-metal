@@ -139,6 +139,20 @@ def descriptor(
     paired = paired_cache(variant, visit, raw, kv)
     if paired:
         variant = (*variant, "INK_PAIRED_ATTN")
+    elif "INK_BYTE_KV" in variant:
+        variant = tuple(
+            k
+            for k in variant
+            if k
+            not in (
+                "INK_BYTE_KV",
+                "INK_FLOAT_ATTN",
+                "INK_TYPED_PLANES",
+                "INK_HEAD_PLANES",
+                "INK_HEAD_VECTOR",
+                "INK_ALIGNED_HALF_RNE",
+            )
+        )
     coords, cores = workers(72)
     xy = [p.x | p.y << 8 for p in fabric.workers]
     routes = front_routes([(p.x, p.y) for p in fabric.workers])

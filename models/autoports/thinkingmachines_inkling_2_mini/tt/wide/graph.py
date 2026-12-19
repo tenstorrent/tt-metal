@@ -189,6 +189,7 @@ class Workspace:
                 else {}
             ),
             **({"paired": True} if paired else {}),
+            **({"byte_kv": True} if paired and "INK_BYTE_KV" in self.variant else {}),
             **({"float_attn": True} if paired and "INK_FLOAT_ATTN" in self.variant else {}),
         )
         projection = None

@@ -17,7 +17,7 @@ from ..reference.weights import Checkpoint
 from ..serving.launch import CHECKPOINT
 from ..tt.decoder.bench import telemetry
 from ..tt.decoder.graph import Backbone, Plan, cache_pages
-from ..tt.decoder.variants import VARIANTS, schedule, worker_l1_bytes
+from ..tt.decoder.variants import VARIANTS, cache_planes, schedule, worker_l1_bytes
 from ..tt.hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, check_pages
 from ..tt.layer import buffer, kernel, workers
 from ..tt.roofline import GBPS, VISITS, fpu_s, prefill_macs, suffix_bytes
@@ -74,17 +74,18 @@ def measure(profile, plan, tokens, pos, table, pool=POOL):
     return expected
 
 
-def copy_pages(store, source, private, pool=POOL):
+def copy_pages(store, source, private, pool=POOL, *, variant=()):
     """Clone the last page for each independently writable continuation."""
     ids = torch.cat([source[None], private])
     assert ids.shape == (17, GROUPS) and ids.unique().numel() == ids.numel()
     assert 0 < ids.min() and ids.max() < pool
     coords, cores = workers(GROUPS)
-    for physical in store:
+    for i, physical in enumerate(store):
         raw, kv, ah, mh = physical
         stride = 512 if raw.dtype == ttnn.float32 else 256
-        tiles = kv.shape[0] // pool * 16
-        assert tiles in (64, 128) and raw.shape[0] == 12 * pool
+        planes = cache_planes(variant, i * GROUPS)
+        assert kv.shape[0] == planes * pool and raw.shape[0] == 12 * pool
+        tiles = planes * 16
         assert ah.shape[0] == mh.shape[0] == 3 * pool
         addrs = [t.buffer_address() for t in physical]
         args = [(coord, [*addrs, *col.tolist(), stride, tiles]) for coord, col in zip(coords, ids.T)]
@@ -144,7 +145,12 @@ def suffix(plan, start, elapsed, result, decoder, records):
     torch.testing.assert_close(plan.net.tail.to_host(logits), result, rtol=0, atol=0)
     routes = read_records(records, n)
     counts = suffix_bytes(
-        routes, start, scaled=plan.net.scaled, paired_visits=decoder.paired_visits, float_ring=decoder.float_ring
+        routes,
+        start,
+        scaled=plan.net.scaled,
+        paired_visits=decoder.paired_visits,
+        float_ring=decoder.float_ring,
+        byte_kv=decoder.byte_kv,
     )
     unions = [layer.unique().numel() for layer in routes]
     read = counts.total() / GBPS / 1e9
@@ -273,7 +279,7 @@ def run(mesh, options):
         assert torch.isfinite(partial).all()
 
         def restore():
-            copy_pages(store, table[:, start // BLOCK], private, pool)
+            copy_pages(store, table[:, start // BLOCK], private, pool, variant=options.variant)
             ttnn.synchronize_device(mesh)
 
         pos = n - 1
@@ -298,7 +304,7 @@ def run(mesh, options):
         for observer in observers.values():
             observer.run()
         if options.last_row:
-            copy_pages(store, pages(0, 1)[0, :, 0], private, pool)
+            copy_pages(store, pages(0, 1)[0, :, 0], private, pool, variant=options.variant)
         # Recording routes adds a separate MoE program-cache entry.
         # Materialize that allocation before capturing any replay.
         seq.prompts[CHUNK].run(exact=True, records=records)

@@ -175,7 +175,14 @@ def exercise(net, cache, opts, fixture):
             actual = host(plan.logits)
             torch.testing.assert_close(actual[0], logits[at], atol=0, rtol=0)
             if plan.rows == 1:
-                floor = decode(1, at, scaled=True, paired_visits=plan.paired_visits, float_ring=plan.float_ring)
+                floor = decode(
+                    1,
+                    at,
+                    scaled=True,
+                    paired_visits=plan.paired_visits,
+                    float_ring=plan.float_ring,
+                    byte_kv=plan.byte_kv,
+                )
                 print("useful floor ms", round(sum(floor.values()) / GBPS / 1e6, 4), flush=True)
             print("decoder", plan.rows, at, step, "ms", flush=True)
             results.append(actual)

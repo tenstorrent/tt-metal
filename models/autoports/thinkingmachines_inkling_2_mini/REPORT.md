@@ -1,4 +1,4 @@
-Current item: combine the validated row exchange and grouped K masks | started 2026-12-19 00:19:41 UTC | next: measure lossless expert input precision and the KV byte schedule | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
+Current item: account for the 1M byte-correction pool in all graphs | started 2026-12-19 00:22:03 UTC | next: test scaled W13 and router inputs on the real checkpoint | latest B1 32768 DRAM utilization: 24.19% corrected arithmetic at 9d4659e9c54, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2883,3 +2883,13 @@ At the second expert boundary the derivative norm at the embedding was .03369 (8
 Full 24-layer host range scan, estimate .03 h and measured .019 h. For the 7077888 nonzero router coefficients, multiplying by exactly 65536 fits all values in the normal binary16 range. The smallest magnitude is 1.20781e−9 and largest .56640625. For W13 the 15371060403 nonzero coefficients range from 2⁻²² to 2688 and the W2 range is 2⁻²¹ to 2688. No common multiplier can preserve the extremes. Use the original inner scale in the 20 NVFP4 layers and multiply by 256 on the four MXFP8 layers when encoding W13. The largest possible normalized MLP input magnitude from the learned gains is 246, leaving room for the two-term projection scaling.
 
 At b5f804934fe the simultaneous attention diagnostics took .0522 device h. The combined job failed the additional tiny and grouped cases, kept disabled. At B1 on 2048 local and 32768 full, the five normal-geometry options matched exactly. They took 67.159 and 431.027 µs against 93.160 and 553.191 µs (KV floors 4.092 and 131.072). Project 40 × 26 + 8 × 122 µs = 2.02 ms off B1 at 32K before overlap. Integrate these with the distributed local controller and ordinary rank signs in a diagnostic, .05 agent and .06 hardware hours estimated. Compare all 16 branches and both prompt shapes before keeping these options. The attention-only options are specific to decode.
+
+#### Router recovery and row verification
+
+At 86ac257b18b (.0138 h), all 20 comparisons passed using only CB44 for writer transfers. At visits 0, 5, 18, 23 and 47 the median B1 savings from the distributed router were 17.75 µs vs 18.1 forecast, equivalent to .852 ms over 48 visits, and 20.41 µs at B16. No further stall. At 4ade3806a51 (.00425 h) all 32 spare-row QKV comparisons were exact. Folded BF16 49.96–51.26 µs, 1.37–1.67 ppm error vs FP64. Scaled six-bit high plus binary16 remainder 50.26–50.72 µs, .391–.481 ppm. Against the 83.1 µs single-term projection this saves about 32.5 µs of 62.94 µs theoretical headroom. These are pre-expanded inputs. Against the 166.8–178.4 µs pair of full 32-row kernels, this measurement uses only two tokens.
+
+The six-bit signed path 3ddea475485 (.0372 h) changed 88 short sets and 6755 SWE sets. 553 short mean .00012965, p95 .00003569 and 100% top-1. SWE .140024, .539547, 90.62%, still first change at (10,149). The 579 and 1066 prompts took .90183 and 1.50510 s and B1/B16 steps took 21.921/132.6816 ms at 512 and 21.9699/141.943 at 1024. Every branch and all grouped comparisons matched. The projection-only change is insufficient.
+
+#### Byte accounting
+
+Estimate .05 h and .01 h CPU for descriptors and tests. With six instead of eight 128×128 BF16 matrices per paired page, a 9232-page, eight-bank pool saves 4,840,226,816 bytes. Against the observed free space at 786432 that projects 620,898,304 B free per rank at 1M. The B1 32K read floor for correction data falls by .303064 ms before decompression. Propagate the exact physical stride for both forks and counters, reject mismatched geometry. The attention implementation at e57f541557a is still under standalone test. Wait for that result before full model runs.

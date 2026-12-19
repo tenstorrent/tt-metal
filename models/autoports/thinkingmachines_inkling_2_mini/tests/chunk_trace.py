@@ -119,6 +119,7 @@ class ChunkTrace:
             scaled=self.prompt.net.scaled,
             paired_visits=self.decoder.paired_visits,
             float_ring=self.decoder.float_ring,
+            byte_kv=self.decoder.byte_kv,
             low_wo="INKLING_LOW_WO" in variant,
             low_x="INK_MOE_LOW_X" in variant,
             fused_output="project_tp_conv" in parts,

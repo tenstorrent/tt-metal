@@ -14,6 +14,7 @@ VARIANTS = (
     "INK_PAIR_SIX",
     "INK_LIGHT_LATE",
     "INK_PAIR_ALL",
+    "INK_BYTE_KV",
     "INK_FLOAT_ATTN",
     "INK_PRECISE_TAU",
     "INK_WIDE_FLOAT_PIPE",
@@ -258,7 +259,16 @@ def paired_visits(variant):
         raise ValueError("Select just one paired-cache extent")
     if selected and not {"INKLING_FIXED_SPLITS", "INKLING_FP16_KV"}.issubset(variant):
         raise ValueError("The paired schedule extends the fixed FP16 KV path")
+    if "INK_BYTE_KV" in variant and (not selected or "INK_FLOAT_ATTN" not in variant or "INK_LIGHT_LATE" in variant):
+        raise ValueError("Byte corrections require precise paired attention with a uniform compute schedule")
     return selected[0] if selected else 0
+
+
+def cache_planes(variant, visit):
+    """Physical 128 × 128 matrices per page on one chip."""
+    if visit >= paired_visits(variant):
+        return 4
+    return 6 if "INK_BYTE_KV" in variant else 8
 
 
 def visit_schedule(variant, visit):
@@ -307,10 +317,10 @@ def visit_schedule(variant, visit):
 
 def paired_cache(variant, visit, raw, kv):
     """Validate the physical stride before emitting any paired kernel."""
-    active = visit < paired_visits(variant)
-    if active and (raw.shape[0] % 12 or kv.shape[0] != 8 * (raw.shape[0] // 12)):
-        raise ValueError("Paired attention requires eight KV planes per physical page")
-    return active
+    planes = cache_planes(variant, visit)
+    if planes > 4 and (raw.shape[0] % 12 or kv.shape[0] != planes * (raw.shape[0] // 12)):
+        raise ValueError(f"Paired attention requires {planes} KV planes per physical page")
+    return planes > 4
 
 
 def worker_l1_bytes(variant):

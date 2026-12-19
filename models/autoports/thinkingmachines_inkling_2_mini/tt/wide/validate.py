@@ -115,6 +115,7 @@ def point(net, cache, rows, opts):
             scaled=net.scaled,
             paired_visits=paired_visits(opts.variant),
             float_ring=float_history(opts.variant),
+            byte_kv="INK_BYTE_KV" in opts.variant,
             low_wo="INKLING_LOW_WO" in opts.variant,
             low_x="INK_MOE_LOW_X" in opts.variant,
             fused_output="project_tp_conv" in t,

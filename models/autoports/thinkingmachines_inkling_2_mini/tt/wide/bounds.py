@@ -16,6 +16,7 @@ def stage_bounds(
     mhz=1350,
     paired_visits=0,
     float_ring=False,
+    byte_kv=False,
     low_wo=False,
     low_x=False,
     fused_output=False,
@@ -59,7 +60,7 @@ def stage_bounds(
             w["conv_clip_bias"]
             - 4 * 4 * 2 * H
             + length * 2240 * 4
-            + (start if full else min(start, 1023)) * 2 * K * 2 * (1 + (v < paired_visits))
+            + (start if full else min(start, 1023)) * 2 * K * (2 + (v < paired_visits) * (1 if byte_kv else 2))
         )
         read["attention"] += min(start, 3) * 2 * K * (4 if float_ring else 2)
         read["project"] += w["output"] + length * Q * 2 * (1 + low_wo)
