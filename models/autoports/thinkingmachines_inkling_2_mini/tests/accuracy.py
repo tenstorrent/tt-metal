@@ -16,8 +16,7 @@ import ttnn
 
 from ..reference.metrics import compare
 from ..serving.launch import CHECKPOINT
-from ..tt.decoder.variants import worker_l1_bytes
-from ..tt.generator import SERVING_VARIANT
+from ..tt.configuration import SMALL_L1, TRACE_BYTES, WORKER_L1
 from ..tt.generator_vllm import VOCAB, Inkling2ForCausalLM
 from ..tt.hybrid import Inkling2ForCausalLM as Hybrid
 from .alignment import population
@@ -177,7 +176,7 @@ if __name__ == "__main__":
     parser.add_argument("--pool", type=int, default=131072)
     parser.add_argument("--controls", type=Path, help="Also run the offline controls for tests.served")
     parser.add_argument("--profile", choices=("smoke", "full"), default="full")
-    parser.add_argument("--trace-bytes", type=int, default=128 << 20)
+    parser.add_argument("--trace-bytes", type=int, default=TRACE_BYTES)
     parser.add_argument("--hybrid", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--save", action="store_true")
@@ -187,8 +186,8 @@ if __name__ == "__main__":
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
-        l1_small_size=24576,
-        worker_l1_size=worker_l1_bytes(SERVING_VARIANT),
+        l1_small_size=SMALL_L1,
+        worker_l1_size=WORKER_L1,
         trace_region_size=args.trace_bytes,
     )
     try:

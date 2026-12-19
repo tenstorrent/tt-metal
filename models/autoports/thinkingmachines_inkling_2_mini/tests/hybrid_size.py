@@ -9,6 +9,8 @@ from types import SimpleNamespace
 import torch
 
 from ..serving.launch import CHECKPOINT
+from ..tt import configuration
+from ..tt.decoder.variants import cache_planes, float_history
 from ..tt.generator_vllm import VOCAB
 from ..tt.hybrid import Inkling2ForCausalLM
 from ..tt.hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, VISIT_COUNT
@@ -41,7 +43,12 @@ def run(mesh):
         print(stage, json.dumps(result, sort_keys=True), flush=True)
         return result
 
-    print(f"{CONTEXT=} {BATCH=} {BLOCKS=} {TRACE_BYTES=} {PAYLOAD=}", flush=True)
+    flags = configuration.SERVING_VARIANT
+    raw_bytes = 12 * 128 * (4 if float_history(flags) else 2)
+    planes = sum(cache_planes(flags, v) for v in range(0, VISIT_COUNT, GROUPS))
+    required = BLOCKS * (planes * BLOCK * 128 * 2 + BUFFER_COUNT * (raw_bytes + 2 * 3 * 2304 * 4))
+    assert required >= PAYLOAD
+    print(f"{CONTEXT=} {BATCH=} {BLOCKS=} {configuration.TRACE_BYTES=} {required=}", flush=True)
     memory("mesh")
     config = SimpleNamespace(inkling_checkpoint=str(CHECKPOINT), vocab_size=VOCAB, inkling_standin=False)
     model = Inkling2ForCausalLM.initialize_vllm_model(config, mesh, BATCH, CONTEXT)
@@ -52,7 +59,7 @@ def run(mesh):
         if len(cache) != VISIT_COUNT or len({id(c) for c in cache}) != BUFFER_COUNT:
             raise AssertionError("Unexpected physical cache sharing")
         allocated = memory("cache_and_plans")
-        if allocated["allocated_bytes"] - loaded["allocated_bytes"] < PAYLOAD:
+        if allocated["allocated_bytes"] - loaded["allocated_bytes"] < required:
             raise AssertionError("Observed allocation smaller than the planned payload")
         model.warmup_model_prefill(kv_cache=cache, can_sample_on_device=False, enable_trace=False)
         for trace in (False, True):
@@ -81,14 +88,14 @@ def run(mesh):
         model.release_persistent_capture()
 
 
-def main(run=run):
+def main(run=run, *, trace_bytes=TRACE_BYTES, small_l1=24576, worker_l1=1368 * 1024):
     import ttnn
 
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=TRACE_BYTES
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=small_l1, worker_l1_size=worker_l1, trace_region_size=trace_bytes
     )
     try:
         run(mesh)
@@ -98,4 +105,4 @@ def main(run=run):
 
 
 if __name__ == "__main__":
-    main()
+    main(trace_bytes=configuration.TRACE_BYTES, small_l1=configuration.SMALL_L1, worker_l1=configuration.WORKER_L1)

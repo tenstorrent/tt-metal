@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from ..serving.launch import CHECKPOINT
+from ..tt.configuration import SMALL_L1, TRACE_BYTES, WORKER_L1
 from ..tt.generator_vllm import VOCAB, Inkling2ForCausalLM
 from ..tt.hybrid import Inkling2ForCausalLM as Hybrid
 from .history import History
@@ -159,7 +160,7 @@ def execute(args, records):
 
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=512 << 20
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=SMALL_L1, worker_l1_size=WORKER_L1, trace_region_size=TRACE_BYTES
     )
     try:
         config = SimpleNamespace(inkling_checkpoint=str(CHECKPOINT), vocab_size=VOCAB, inkling_standin=False)

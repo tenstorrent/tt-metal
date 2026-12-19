@@ -5,6 +5,7 @@
 import logging
 import os
 from pathlib import Path
+from time import monotonic_ns
 from typing import Protocol
 
 import torch
@@ -94,6 +95,11 @@ class Inkling2ForCausalLM:
         self.prefill_tokens = 0
         self.async_decode = None
         self.counts = None
+        self.timeline = None
+        if path := os.environ.get("INKLING_WORKER_TIMING"):
+            from ..serving.timing import Timeline
+
+            self.timeline = Timeline(Path(path))
 
     # Upstream model registry inspection. Execution goes through the plugin.
     def embed_input_ids(self, input_ids):
@@ -136,7 +142,7 @@ class Inkling2ForCausalLM:
     def warmup_model_prefill(self, *, kv_cache, can_sample_on_device, enable_trace):
         self._check_cache(kv_cache)
         if enable_trace or can_sample_on_device:
-            raise ValueError("Use eager prefill with vLLM host sampling")
+            raise ValueError("The generator manages prompt traces and vLLM samples the first output on the host")
         self.generator.warmup_prefill()
 
     def warmup_model_decode(self, *, kv_cache, max_batch_size, num_blocks, can_sample_on_device, enable_trace):
@@ -152,12 +158,19 @@ class Inkling2ForCausalLM:
     ):
         self._check_cache(kv_cache)
         if enable_trace:
-            raise ValueError("Prefill uses eager execution")
+            raise ValueError("The generator manages prompt traces internally")
         starts = torch.as_tensor(start_pos, dtype=torch.int32)
         ends = torch.as_tensor(prompt_lens, dtype=torch.int32)
         self.prefill_tokens += int((ends - starts).sum())
         # empty_slots is unnecessary because history lives in paged storage.
+        started = monotonic_ns() if self.timeline else 0
         out = self.generator.prefill(tokens.int(), starts, ends, page_table.int())
+        if self.timeline:
+            self.timeline.append(
+                started, self.prefill_tokens, self.decode_steps, int(ends.max()), len(tokens), 0, False
+            )
+        if self.counts is not None:
+            self.counts.record(self.async_decode.steps, self.prefill_tokens)
         return _logits(out, len(tokens))
 
     def decode_forward(
@@ -178,6 +191,7 @@ class Inkling2ForCausalLM:
     ):
         self._check_cache(kv_cache)
         if self.async_decode is not None:
+            started = monotonic_ns() if self.timeline else 0
             out = self.async_decode.decode(
                 tokens=tokens,
                 start_pos=start_pos,
@@ -192,7 +206,10 @@ class Inkling2ForCausalLM:
                 reset_sampling_state=reset_sampling_state,
             )
             steps = self.async_decode.steps
-            self.decode_steps = sum(steps.values())
+            total = sum(steps.values())
+            if self.timeline and total > self.decode_steps:
+                self.timeline.decode(started, self.prefill_tokens, total, self.async_decode, reload_inputs)
+            self.decode_steps = total
             if self.counts is not None:
                 self.counts.record(steps, self.prefill_tokens)
             return out
@@ -219,6 +236,8 @@ class Inkling2ForCausalLM:
             self.async_decode.close()
         if self.counts is not None:
             self.counts.close()
+        if self.timeline:
+            self.timeline.close()
         logger.info(
             "Inkling sampling total_decode_steps=%d host_decode_steps=%d computed_prefill_tokens=%d",
             self.decode_steps,

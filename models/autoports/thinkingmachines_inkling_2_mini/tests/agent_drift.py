@@ -63,9 +63,10 @@ def capture(root, dest):
 def run(mesh, root, opts):
     import ttnn
 
+    from ..tt.configuration import SERVING_VARIANT
     from ..tt.decoder.graph import Backbone, cache_pages
     from ..tt.decoder.variants import schedule
-    from ..tt.generator import SERVING_VARIANT
+    from ..tt.generator import _load_backbone
     from ..tt.hybrid_layout import BUFFER_COUNT, GROUPS
     from ..tt.wide.graph import Prompt
     from ..tt.wide.routes import allocate_records, read_records
@@ -76,21 +77,28 @@ def run(mesh, root, opts):
     assert torch.equal(pos, torch.arange(n)) and mask[split:].all()
     padded = (n + 31) // 32 * 32
     variant = tuple(opts.variant or SERVING_VARIANT)
-    net = Backbone(
-        mesh, Checkpoint(CHECKPOINT), scaled="INK_MOE_OUTER" in variant, direct=True, paired="INK_LOW_REL" in variant
-    )
-    if opts.qkv_planes > 1:
-        from ..tt.decoder.planes import split_qkv
+    if opts.variant is None and opts.qkv_planes == opts.route_planes == opts.dense_planes == 1:
+        net = _load_backbone(mesh, CHECKPOINT)
+    else:
+        net = Backbone(
+            mesh,
+            Checkpoint(CHECKPOINT),
+            scaled="INK_MOE_OUTER" in variant,
+            direct=True,
+            paired="INK_LOW_REL" in variant,
+        )
+        if opts.qkv_planes > 1:
+            from ..tt.decoder.planes import split_qkv
 
-        split_qkv(net, Checkpoint(CHECKPOINT), opts.qkv_planes, full_depth=True)
-    if opts.route_planes > 1:
-        from ..tt.moe.planes import configure
+            split_qkv(net, Checkpoint(CHECKPOINT), opts.qkv_planes, full_depth=True)
+        if opts.route_planes > 1:
+            from ..tt.moe.planes import configure
 
-        configure(net, Checkpoint(CHECKPOINT), opts.route_planes)
-    if opts.dense_planes > 1:
-        from ..tt.controller.planes import configure as configure_dense
+            configure(net, Checkpoint(CHECKPOINT), opts.route_planes)
+        if opts.dense_planes > 1:
+            from ..tt.controller.planes import configure as configure_dense
 
-        configure_dense(net, Checkpoint(CHECKPOINT), opts.dense_planes)
+            configure_dense(net, Checkpoint(CHECKPOINT), opts.dense_planes)
     pages = (n + 127) // 128
     count = 1 + GROUPS * pages
     store = [cache_pages(mesh, count, variant=variant, visit=i * GROUPS) for i in range(BUFFER_COUNT)]
@@ -203,9 +211,16 @@ def main():
     opts.output.mkdir(exist_ok=False)
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(4)
+    from ..tt.configuration import SERVING_VARIANT
+    from ..tt.decoder.variants import small_l1_bytes, worker_l1_bytes
+
+    flags = tuple(opts.variant or SERVING_VARIANT)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=32 << 20
+        mesh_shape=ttnn.MeshShape(1, 4),
+        l1_small_size=small_l1_bytes(flags),
+        worker_l1_size=worker_l1_bytes(flags),
+        trace_region_size=32 << 20,
     )
     try:
         run(mesh, opts.root, opts)

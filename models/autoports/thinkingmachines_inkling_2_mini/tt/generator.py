@@ -10,9 +10,12 @@ import torch
 import ttnn
 
 from ..reference.weights import Checkpoint
+from .configuration import PROMPT_WIDTHS, ROUTER_PLANES, SERVING_VARIANT
 from .decoder.graph import Backbone, Plan, cache_pages
+from .decoder.planes import split_qkv
 from .decoder.variants import schedule
 from .hybrid_layout import BUFFER_COUNT, GROUPS, check_pages
+from .moe.planes import configure as configure_router
 from .roofline import VISITS
 from .sampler.shapes import BUCKETS, select_bucket
 from .tail import LOCAL, VOCAB
@@ -22,52 +25,21 @@ logger = logging.getLogger(__name__)
 VARIANT = ("INK_STRIPE", "INK_MULTICAST", "INK_DIRECT", "INKLING_FIXED_SPLITS")
 
 
-SERVING_VARIANT = (
-    "INK_STRIPE",
-    "INK_MULTICAST",
-    "INK_DIRECT",
-    "INKLING_FIXED_SPLITS",
-    "INK_RESIDENT",
-    "INK_MOE_DUAL",
-    "INK_MOE_TRIM",
-    "INKLING_FAST_DECODE",
-    "INK_MOE_OUTER",
-    "INK_STRIPE_VECTOR",
-    "INK_STRIPE_RATIONAL",
-    "INKLING_TEAM_REDUCE",
-    "INKLING_PIPELINED_QK",
-    "INKLING_POLY_EXP",
-    "INK_MOE_EARLY",
-    "INKLING_DUAL_KV",
-    "INK_TP_CONV",
-    "INK_LOCAL_SYNC",
-    "INKLING_PROLOGUE_GROUPS",
-    "INK_STRIPE_REUSE",
-    "INK_TILED_PAIR",
-    "INKLING_LOW_WO",
-    "INK_LOW_QKV",
-    "INKLING_LOW_GATE",
-    "INK_MOE_LOW_X",
-    "INK_MOE_LOW_A",
-    "INKLING_FP16_KV",
-    "INK_PRECISE_HISTORY",
-    "INK_KEEP_STRIPES",
-    "INK_SHARED_COEFF",
-    "INK_WIDE_OVERLAP",
-    "INK_FAST_RELEASE",
-    "INK_PULL_STRIPES",
-    "INK_CORRECT_CTRL",
-    "INK_DENSE_PAGES",
-    "INK_RNE_PACK",
-)
-PROMPT_WIDTHS = (32, 64, 128, 256, 512, 1024, 2048)
+def _load_backbone(mesh, directory):
+    # Every recurrent visit uses one of the same 24 physical weight
+    # banks. Finish all transformations before allocating cache pages.
+    checkpoint = Checkpoint(directory)
+    model = Backbone(mesh, checkpoint, scaled=True, direct=True, paired=True, signs=True)
+    split_qkv(model, checkpoint, 1, full_depth=True, half="INK_HALF_QKV" in SERVING_VARIANT, signs=True)
+    configure_router(model, checkpoint, ROUTER_PLANES, signs="INK_ROUTE_SIGNS" in SERVING_VARIANT)
+    return model
 
 
 class Generator:
     def __init__(self, mesh_device, checkpoint: Path, max_batch_size: int, max_seq_len: int, *, model=None):
         if tuple(mesh_device.shape) != (1, 4) or not 1 <= max_batch_size <= 16 or not 1 <= max_seq_len <= 1048576:
             raise ValueError("Inkling requires TP4, batch 1..16, context up to 1048576")
-        self.model = Backbone(mesh_device, Checkpoint(checkpoint), scaled=True, direct=True) if model is None else model
+        self.model = _load_backbone(mesh_device, checkpoint) if model is None else model
         if self.model.mesh is not mesh_device:
             raise ValueError("Backbone belongs to another mesh")
         self.mesh = mesh_device
@@ -89,10 +61,15 @@ class Generator:
                 raise ValueError("Need separate warmup pages and one null block")
             # Six consecutive visits lease disjoint physical ids from
             # the same allocator. One backing store for each such set.
-            physical = [cache_pages(self.mesh, num_blocks) for _ in range(BUFFER_COUNT)]
+            physical = [
+                cache_pages(self.mesh, num_blocks, variant=SERVING_VARIANT, visit=i * GROUPS)
+                for i in range(BUFFER_COUNT)
+            ]
             self.cache = [physical[i // GROUPS] for i in range(len(VISITS))]
         else:
-            self.cache = [cache_pages(self.mesh, num_blocks) for _ in VISITS]
+            self.cache = [
+                cache_pages(self.mesh, num_blocks, variant=SERVING_VARIANT, visit=i) for i in range(len(VISITS))
+            ]
         self.prefill_plan = Plan(
             self.model, self.cache, 16, self.context, chunk=True, variant=schedule(SERVING_VARIANT, 16), hybrid=hybrid
         )
@@ -176,6 +153,10 @@ class Generator:
         if (starts < 0).any() or (ends <= starts).any() or int(ends.max()) > min(self.context, tokens.shape[1]):
             raise ValueError((starts, ends, tokens.shape))
         self._check_pages(page_table, ends - 1, starts=starts)
+        if self.sequence.packed_logits:
+            return self.sequence.forward_batch(
+                tokens, starts.tolist(), ends.tolist(), page_table, self.prefill_plan, self.prefill_out
+            )
         plan = self.prefill_plan
         output = []
         for i, (start, end) in enumerate(zip(starts.tolist(), ends.tolist())):

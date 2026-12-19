@@ -32,6 +32,14 @@ The default maximum sequence length is 1,048,576 tokens **including output**. Th
 - [Decode](tt/decoder/graph.py) traces batches of 1, 2, 4, 8 and 16. [Prefill](tt/wide/sequence.py) uses 2,048-token chunks and shorter traces for tails. The [attention layout](tt/attention/README.md) has five sliding-window layers for each global layer and 128-token cache pages.
 - [Sampling](tt/sampler/integration.py) handles resident device inputs and page-table reloads. The server enables async scheduling and prefix caching. See the report for host sampling on each workload.
 
+## Serving settings
+
+The [TP4 settings](tt/configuration.py) are shared by the launcher, generator, adapter checks and the real-history benchmark. The [schedule](tt/decoder/variants.py) specializes them first by batch size and then by visit. A request uses the smallest decode bucket that holds its active slots. The four-row bucket has its own input projection pipeline. The generator captures prompt traces internally and the plugin samples the first token from host logits. Subsequent tokens normally stay on the device.
+
+The default cache groups six logical visits per physical store. In order, two stores hold expanded corrections, four hold compact corrections and two use the ordinary representation. All use the same 128-token page index. Early expert sums preserve the original order through visit 11. The core then uses grouped sums through visit 35. See [program boundaries](REPORT.md#program-boundaries) for the fused stages and [the report](REPORT.md) for numerical comparisons.
+
+The runtime reserves 192 MiB per chip for traces. The device benchmark captures the 128- and 2048-token prompt widths used in its sweep, plus instrumented copies for profiling. The live server captures all twelve prompt widths and two sampling modes per decode bucket.
+
 ## CPU checks
 
 From the checkout root in the same Python environment, use these entry points to avoid loading device fixtures.
@@ -58,3 +66,28 @@ For this run, [the job runner](tools/job.py) checks the host and Slurm allocatio
 2. Run [adapter accuracy](tests/accuracy.py) with hybrid pages, session reuse and offline controls. Check agreement and KL per bucket with [the adapter report](tools/adapter_report.py).
 3. Use [the server verifier](serving/verify.py) with the same revision and controls to run the 22 TTI parameter cases, cold speed sweep and concurrent checks. [Served checks](tests/SERVED.md) and [evaluation instructions](evals/README.md) describe the independent comparisons.
 4. Use [real history](tests/real_history.py) for device measurements. The [roofline calculations](tt/roofline.py) count useful work per chip. [The device ledger](DEVICE_RUNS.md) records the revision, duration and exit status of each run.
+
+## Reproduce the device measurements
+
+Use the checkout root, environment and assigned host above. Prepare the [reference data](reference/README.md) first. Each invocation of the runner prints the resolved commit and the local log path.
+
+```bash
+model=models.autoports.thinkingmachines_inkling_2_mini
+directory=models/autoports/thinkingmachines_inkling_2_mini
+revision="$(git rev-parse HEAD)"
+runner=(python "$directory/tools/job.py" --revision "$revision")
+"${runner[@]}" --idle 450 --timeout 11100 -- \
+  python -m "$model.tests.real_history" --serving --length 1048576 \
+    --all-buckets --chunk-trace --last-row
+```
+
+The long run measures 128, 4K, 32K and 1M prefill and all decode widths. The uninstrumented pass supplies wall times. The instrumented replay verifies the result and records layer costs. The history cycles the fixed long reasoning input with disjoint global pages. Position 1,048,575 is the last valid decode query. A separate check uses `--length 32768 --score-suffix` with the same flags and compares the next-token distributions against FP32. For served-path controls and actual HTTP requests follow [the adapter checks](tests/SERVED.md).
+
+The diagnostic entry points below take the resulting log path as their final argument.
+
+```bash
+python -m "$model.tools.decode_report" "$log"
+python -m "$model.tools.decode_report" --terminal "$log"
+python -m "$model.tools.chunk_report" "$log"
+python -m "$model.tools.bank_report" --length 32768 "$log"
+```

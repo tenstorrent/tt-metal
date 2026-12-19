@@ -15,6 +15,7 @@ import ttnn
 from ..reference.weights import Checkpoint
 from ..serving.launch import CHECKPOINT
 from ..tt import generator
+from ..tt.configuration import TRACE_BYTES
 from ..tt.decoder.graph import Backbone, cache_pages
 from ..tt.decoder.planes import split_qkv
 from ..tt.decoder.variants import VARIANTS, cache_planes, float_history, small_l1_bytes, worker_l1_bytes
@@ -24,8 +25,6 @@ from ..tt.moe.planes import configure
 from .accuracy import DATASETS, measure
 from .hybrid_size import BATCH, BLOCKS, CONTEXT, PAYLOAD
 from .hybrid_wide import BUCKETS, WIDTHS, feedback, memory
-
-TRACE_BYTES = 192 << 20
 
 
 def check_pack(model):
@@ -112,10 +111,10 @@ def run(mesh, flags, extra=(), datasets=()):
     payload = 0
     physical = []
 
-    def bank(device, count):
+    def bank(device, count, *, variant, visit):
         nonlocal payload
         assert count == BLOCKS and len(physical) < BUFFER_COUNT
-        visit = len(physical) * GROUPS
+        assert visit == len(physical) * GROUPS and variant == flags
         planes = cache_planes(flags, visit)
         raw_bytes = 12 * 128 * (4 if float_history(flags) else 2)
         payload += count * (raw_bytes + planes * 128 * 128 * 2 + 2 * 3 * 2304 * 4)

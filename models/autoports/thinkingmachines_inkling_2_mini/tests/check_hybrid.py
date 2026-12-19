@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import torch
 
 from ..serving.launch import CHECKPOINT
+from ..tt.configuration import SMALL_L1, WORKER_L1
 from ..tt.generator_vllm import VOCAB
 from ..tt.generator_vllm import Inkling2ForCausalLM as Uniform
 from ..tt.hybrid import Inkling2ForCausalLM as Hybrid
@@ -141,7 +142,7 @@ def main():
     logging.basicConfig(level=logging.INFO)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=512 << 20
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=SMALL_L1, worker_l1_size=WORKER_L1, trace_region_size=512 << 20
     )
     try:
         run(mesh)

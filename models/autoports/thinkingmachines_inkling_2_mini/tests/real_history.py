@@ -396,7 +396,7 @@ def run(mesh, options):
                 p.close()
 
 
-if __name__ == "__main__":
+def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all-buckets", action="store_true")
     parser.add_argument("--last-row", action="store_true")
@@ -406,11 +406,31 @@ if __name__ == "__main__":
     parser.add_argument("--length", type=int, choices=(4096, 32768, *limits), default=32768)
     parser.add_argument("--capacity", type=int, choices=limits, default=CONTEXT)
     for name in ("qkv", "route", "dense"):
-        parser.add_argument(f"--{name}-planes", type=int, choices=(1, 2, 4, 8), default=1)
-    parser.add_argument("--variant", nargs="+", choices=(*VARIANTS, "INK_WIDE_FAST"), required=True)
-    args = parser.parse_args()
+        parser.add_argument(f"--{name}-planes", type=int, choices=(1, 2, 4, 8))
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--variant", nargs="+", choices=(*VARIANTS, "INK_WIDE_FAST"))
+    mode.add_argument("--serving", action="store_true", help="Use the deployed TP4 schedule and trace allocation.")
+    args = parser.parse_args(argv)
+    if args.serving:
+        from ..tt.configuration import ROUTER_PLANES, SERVING_VARIANT, TRACE_BYTES
+
+        if any(x is not None for x in (args.qkv_planes, args.dense_planes, args.route_planes)):
+            parser.error("The serving configuration already specifies the projection and router formats")
+        args.variant = SERVING_VARIANT
+        args.route_planes = ROUTER_PLANES
+        args.trace_bytes = TRACE_BYTES
+    else:
+        args.trace_bytes = 128 << 20
+    args.qkv_planes = args.qkv_planes or 1
+    args.dense_planes = args.dense_planes or 1
+    args.route_planes = args.route_planes or 1
     if args.score_suffix and args.length != 32768:
         parser.error("The scored suffix follows exactly 32768 tokens")
+    return args
+
+
+if __name__ == "__main__":
+    args = options()
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
@@ -418,7 +438,7 @@ if __name__ == "__main__":
         mesh_shape=ttnn.MeshShape(1, 4),
         l1_small_size=small_l1_bytes(args.variant),
         worker_l1_size=worker_l1_bytes(args.variant),
-        trace_region_size=128 << 20,
+        trace_region_size=args.trace_bytes,
     )
     try:
         run(mesh, args)

@@ -9,6 +9,7 @@ import shlex
 import sys
 from pathlib import Path
 
+from ..tt.configuration import SMALL_L1, TRACE_BYTES, WORKER_L1
 from .template import text_template
 
 MODEL = Path(__file__).resolve().parents[1]
@@ -77,7 +78,7 @@ def main():
     parser.add_argument("--chunk", type=int, default=2048)
     parser.add_argument("--standin", action="store_true", help="Serve random weights under a distinct model name")
     parser.add_argument("--eager", action="store_true")
-    parser.add_argument("--trace-bytes", type=int, default=128 * 1024**2)
+    parser.add_argument("--trace-bytes", type=int, default=TRACE_BYTES)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.batch <= 16 or not 1 <= args.context <= 1048576:
@@ -94,15 +95,15 @@ def main():
         HF_HUB_OFFLINE="1",
         HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
         VLLM_PLUGINS="tt,tt_model_registry",
-        VLLM_SERVER_DEV_MODE="1",
+        VLLM_SERVER_DEV_MODE="0",
         VLLM_NO_USAGE_STATS="1",
         OMP_NUM_THREADS=os.environ.get("INKLING_HOST_THREADS", "4"),
     )
     tt = dict(
         trace_mode="none" if args.eager or args.standin else "decode_only",
         trace_region_size=args.trace_bytes,
-        worker_l1_size=1368 * 1024,
-        l1_small_size=24576,
+        worker_l1_size=1368 * 1024 if args.standin else WORKER_L1,
+        l1_small_size=24576 if args.standin else SMALL_L1,
         fabric_config="FABRIC_1D",
     )
     if not args.standin:

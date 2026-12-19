@@ -1,4 +1,4 @@
-Current item: evaluate restored late expert and projection precision at fixed KV storage | started 2026-12-19 06:20:42 UTC | next: freeze selected model defaults and run the six adapter fixtures | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: run FP32 and cache checks through the deployed adapter | started 2026-12-19 06:24:05 UTC | next: run all 22 HTTP parameter cases, speed sweep, concurrent controls and short evaluations | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -1963,3 +1963,15 @@ The reasoning and SWE prompts have 579 and 1066 input positions respectively. Vi
 | 47 | 17 | 2090.073 | 1862.204 | 486049.5 | 50 | 1792.524 | 1738.546 | 708985.3 |
 
 </details>
+
+**Late correction result at 669b80a1832.** .0544 device h. At 128, 4K and 32K the costs were .1784, 2.6032 and 22.4576 s. The extra 1.526 s at 32K reduced mean KL by .000006 to .00298182, raised p95 to .0106052 and lost a top choice, 423/436. The suffix matched after resuming. The same first changed route at visit 6 position 22966 preceded 170170 changed sets. These late corrections do not recover the lost agreement. Leave them off. The discrepancy starts earlier than the storage transition. Analysis .007 h.
+
+## Production configuration
+
+The selected setup uses the ordinary eight-plane router, signed scaled QKV, signed TP sums, expanded KV for visits 0–11, compact for 12–35, ordinary for 36–47 and direct low products for the ordered prefix. Grouped expert products run with the measured width-dependent dispatch. The tuned schedules preserve the unoptimized arithmetic on the program checks. These settings, all 12 prompt widths, five decode buckets, TP4 worker limits and 192 MiB trace reservation are now defaults. The launcher binds to loopback and turns development mode off. The 50% fast configuration's accuracy was insufficient for release.
+
+The standalone agent diagnostic uses the serving weight loader on default invocations. The replay, accuracy and allocation checks share the same memory settings. Optional worker timing records model entry and exit plus decode submissions. Its counters include the last prefills even when no decode follows. When evaluating speed, keep the production sampler active and separate host sampling in the instrumented teacher replay. No new core or plugin changes.
+
+Estimate .08 agent h for launch, CPU checks, hooks and audit, ~.29 device h for the six adapter fixtures through 131K including independent cold and resumed controls. Start the 22-case API verifier on this exact commit after the offline controls are ready. The long CPU reference remains independent.
+
+The first in-tree CPU-only preflight caught an import of the hardware sampler package through its shape module. The device guard stopped before importing TTNN. Load just the same standalone geometry module for the unit test so the host check stays independent. The staged test directory lacked the sampler initializer.
