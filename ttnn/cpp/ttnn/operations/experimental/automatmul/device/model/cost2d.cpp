@@ -1733,8 +1733,9 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
     if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv(), cfg.tw) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
-                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) + cfg.tern_cb() >
-                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
+                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) + cfg.tern_cb() +
+                             rm_l1_extra(cfg.rm, int64_t(Nt_), pcn, cfg.sh, cfg.sw, cfg.ocbv()) >
+                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs (+ NAT19 rm)
         nslot0 = dbuf;
     }
     b.nslot1 = nslot1;
@@ -4095,8 +4096,9 @@ LbCfg lb_cfg(LbGrid& G, const Cfg& cfg) {
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
     if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * G.w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv(), cfg.tw) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
-                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) + cfg.tern_cb() >
-                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
+                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) + cfg.tern_cb() +
+                             rm_l1_extra(cfg.rm, G.Nt, pcn, cfg.sh, cfg.sw, cfg.ocbv()) >
+                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs (+ NAT19 rm)
         nslot0 = dbuf;
     }
     return {&q, &s, nslot0, nslot1};
@@ -4423,7 +4425,7 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
                                                          (kw.bias ? 0.0 : double(sh_ * sw_ * 4096))
                                                    : 0.0);
                     if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb, kw.tw) +
-                            double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b >
+                            double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b + rm_l1_extra(kw.rm, Nt, pcn, sh_, sw_, kw.ocb) >
                         double(budget)) {
                         continue;
                     }

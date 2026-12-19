@@ -196,6 +196,23 @@ double tra_pass_cycles(double n);
 // tiles, internal::reload_cycles, with bf16 tiles as the bf16 partials' reload; plus the writer's one request per row
 // segment, pcm 32 rows, C_ISS1_REQ each, on top of the tile writes the span already holds)
 double rm_tail_cycles(uint32_t pcm, uint32_t pcn, bool out_fp32);
+// NAT19 (DESIGN.md 2.82): the 2D row assembly runs where the block row has more than one core and its CB (two slots of
+// ceil(32 / nbx) rows of the output's row bytes, Nt x 32 datums of ocb / 1024 bytes, 64 B-aligned) fits RMG_MAX_L1
+inline constexpr double RMG_MAX_L1 = 64.0 * 1024.0;
+inline double rm_gather_cb(int64_t Nt, int64_t pcn, double ocb) {
+    const int64_t nbx = (Nt + pcn - 1) / pcn;
+    if (nbx <= 1) {
+        return 0.0;
+    }
+    const double rowb = double(((Nt * 32 * int64_t(ocb / 1024.0)) + 63) / 64 * 64);
+    const double b = 2.0 * double((32 + nbx - 1) / nbx) * rowb;
+    return b <= RMG_MAX_L1 ? b : 0.0;
+}
+// NAT19: a row-major output's L1 beyond the tiled output's (program_2d): CB 4 keeps one subblock row (sh x the padded
+// width) besides the row-major block (which takes the tiled CB 4's place), plus the row assembly's CB
+inline double rm_l1_extra(bool rm, int64_t Nt, int64_t pcn, int64_t sh, int64_t sw, double ocb) {
+    return rm ? double(sh * ((pcn + sw - 1) / sw) * sw) * ocb + rm_gather_cb(Nt, pcn, ocb) : 0.0;
+}
 
 std::vector<Cfg> candidates(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, uint32_t w_tb, std::pair<uint32_t, uint32_t> grid,

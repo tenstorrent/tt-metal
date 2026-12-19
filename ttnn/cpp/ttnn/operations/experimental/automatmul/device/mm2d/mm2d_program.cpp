@@ -17,6 +17,7 @@
 #include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "../amm_lock_scheme.hpp"
+#include "../model/cost2d.hpp"  // NAT19: rm_l1_extra / rm_gather_cb (the planner's L1 rule)
 #include "../model/cost_bands.hpp"  // SPM4: door_vcs (the sparse reader's crossing-free request VCs)
 
 namespace ttnn::experimental::prim::automatmul::mm2d {
@@ -707,7 +708,8 @@ Mm2dProgram build_mm2d_program(
     const uint32_t tb_tiles = epi.tern_brow ? pcn : pcm * pcn;
     const uint32_t tern_cb_b = tern ? pcm * pcn * ta_tb + tb_tiles * tb_tb + (bias ? 0 : sh * sw * 4096) : 0;
     if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096 * tw / 32) +
-                              pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b + tern_cb_b >
+                              pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b + tern_cb_b +
+                              uint32_t(cost2d::rm_l1_extra(epi.rm, Nt, pcn, sh, sw, double(out_tb))) >
                           c.cb_budget)) {  // + the output CB's padded slots (VOC) (NAT8: cost2d out_l1's partials tile)
         nslot0 = dbuf;
     }
@@ -996,8 +998,10 @@ Mm2dProgram build_mm2d_program(
     // plant (owners write without waiting)
     constexpr uint32_t CB_RMG = 12, SEM_RMG_FULL = 4, SEM_RMG_FREE = 5, RMG_MAX_L1 = 64 * 1024;
     const uint32_t rmg_k = (32 + nbx - 1) / nbx;
-    const bool rmg = rm && !io.out_l1 && nbx > 1 && 2 * rmg_k * io.out_rowb <= RMG_MAX_L1 &&
+    // (the planner's rule, cost2d::rm_gather_cb, on the whole tiles' row bytes: the L1 it reserved)
+    const bool rmg = rm && !io.out_l1 && cost2d::rm_gather_cb(Nt, pcn, double(out_tb)) > 0.0 &&
                      debug::get_or("RM_GATHER", "1") != "0";
+    (void)RMG_MAX_L1;
     if (rmg) {
         std::string cx = "{", cy = "{";
         for (uint32_t i = 0; i < nby; ++i) {
