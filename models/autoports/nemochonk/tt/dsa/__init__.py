@@ -67,6 +67,7 @@ def bind(
     direct=None,
     wave_relay=None,
     index_lead=False,
+    batch_index=0,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -309,6 +310,15 @@ def bind(
         cache_options.append(("LOCAL_RANGES", "1"))
     if filtered or batch_filter or local_filter:
         cache_options.append(("FILTER_INDEX", "1"))
+    if batch_index:
+        assert batch_index in range(1, 8) and bins and heads and batch == 16 and groups == 4
+        assert norm is not None and not scan_trial and not cache.TILED_INDEX
+        assert block_size == 32 and kv_pipeline == 7 and prefetch_keys == (12 if batch_index & 4 else 8)
+        assert len(projection_peers) == len(set(projection_peers)) == 24
+        if batch_index & 1:
+            cache_options.append(("NEMO_BATCH_W2_GATE", "1"))
+        if batch_index & 2:
+            cache_options.append(("NEMO_BATCH_KEY_PREFETCH", "1"))
     if batch_return:
         assert batch_return in range(1, 16) and bins and heads and batch == 16 and groups == 4
         assert len(projection_peers) == len(set(projection_peers)) == 24 and norm is not None
@@ -452,6 +462,9 @@ def bind(
             selected.buffer_address() if selected is not None else 0,
             exchange.xy if exchange else 0,
             *norm_args[i],
+            # Workers 40..63 have no norm arguments. Use word 79
+            # to release one weight reader each on projection sem 6.
+            *([projection_peers[i - 40]] if batch_index & 1 and i >= 40 else []),
             *([projection_peers[i]] if scan_trial & 2 and i < 24 else []),
             # Reserve word 79 even on workers without a W2 peer. Relay XY follows it.
             *([projection_peers[i] if i < 24 else 0] if index_lead else []),

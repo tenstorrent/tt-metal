@@ -101,6 +101,10 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
     # W2 can use one 16-row activation tile and a 16-row collector stride.
     dsa_depth = stage.tall_projection if sparse and batch == 16 else 0
     batch_return = stage.batch_return if sparse and batch == 16 else 0
+    gate_w2 = sparse and batch == 16 and stage.batch_index & 1
+    if gate_w2:
+        assert stage.batch_mode == 2 and stage.out_k == 32 and layer.readers == layer.cols == 3
+        assert not (layer.bfp8 or layer.head_waves or staged or layer.protect_v)
     if batch_return:
         assert gather and stage.batch_mode == 2 and not layer.bfp8
         assert layer.readers == layer.cols == 3 and stage.out_k == 32
@@ -300,6 +304,24 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
         reader, wcbs = layer.weight_reader(
             workers, depth, early=early, waves=waves, rebalance=rebalance, defer=defer_w2, pace=pace, staged=staged
         )
+        if gate_w2:
+            # Use the B1 two-tag reader with all 288 W1 and 128 W2 tiles.
+            # Publish the ninth W1 chunk before waiting for W2 release.
+            assert list(reader.compile_time_args) == [1, 32, 13, 2048, 16384, depth]
+            rt = ttnn.RuntimeArgs()
+            for c, bank, slot, vc in workers.assignments:
+                base, b_id, channel, offset = reader.runtime_args[c.x][c.y]
+                assert (b_id, channel, offset) == (bank, vc, slot * 416 * 2048)
+                rt[c.x][c.y] = [base, bank, vc, slot, 0, 0, 0, 0, 288]
+            reader.kernel_source = str(gdp.HERE / "projection" / "mixed_read.cpp")
+            reader.runtime_args = rt
+            reader.compile_time_args = [288, 128, 32, depth, 1]
+            reader.defines = [
+                ("NEMO_SHARED_WEIGHT_CB", "1"),
+                ("NEMO_REBALANCE", "1"),
+                ("NEMO_DEFER_W2", "1"),
+                ("NEMO_DSA_W2_GATE", "1"),
+            ]
         if staged is not None:
             assert staged.layer is layer and staged.buf is projected and tall and not ring
             assert ahead is None or getattr(ahead, "mode", 0) in (1, 2)
@@ -418,6 +440,8 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
             extra.extend(bufs)
             kernels.extend(readers)
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, involved, 0) for i in (1, 2)]
+        if gate_w2:
+            sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, workers.cores, 0))
         if batch_return & 4:
             sems.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, workers.cores, 0) for i in (4, 14))
         return ttnn.ProgramDescriptor(

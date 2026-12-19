@@ -52,6 +52,8 @@ class Attention:
     index_lead = None  # (early W2 tiles, late W2 packet bytes) for standard B1
     kv_pipeline = 0
     batch_return = 0
+    batch_index = 0
+    batch_selected = None  # Test-only ordered B16 ID readback
     batch_digits = 0
     compact_bins = False
     overlap_bins = False
@@ -183,6 +185,12 @@ class Attention:
         if lead is not None:
             assert batch == 1 and mode == "all_digits" and self.single_projection in (None, 2)
             assert self.projection_ahead is None and not self.scan_trial
+        batch_index = self.batch_index if batch == 16 else 0
+        if batch_index or self.batch_selected is not None:
+            assert batch == 16 and overlap and self.batch_mode == 2 and not self.scan_trial
+            if self.batch_selected is not None:
+                assert self.index_timing is not None and tuple(self.batch_selected.shape) == (16, 2048)
+                assert self.index_selected is None
         part = dsa.bind(
             self.mesh,
             excluded.merge(self.grid),
@@ -198,10 +206,11 @@ class Attention:
             histogram=1 if compact else self.histogram,
             probability=(3 if self.use_pull(mode) else self.probability) if batch == 1 else 0,
             timing=self.index_timing,
-            selected=self.index_selected,
+            selected=self.batch_selected if self.batch_selected is not None else self.index_selected,
+            batch_index=batch_index,
             key_vc=self.key_vc,
             key_network=self.key_network,
-            prefetch_keys=8 if overlap else self.prefetch_keys,
+            prefetch_keys=(12 if batch_index & 4 else 8) if overlap else self.prefetch_keys,
             tp_history=self.tp_history,
             tp_packets=self.tp_packets,
             tp_balance=self.tp_balance,
@@ -231,7 +240,10 @@ class Attention:
         self.done = 8 * len(self.ready)
         self.norm_peers = part.norm_peers
         if self.norm_peers:
-            return part.kernels, part.cbs, part.semaphores, [pos, table, kv, ik, self.params, normalized]
+            state = [pos, table, kv, ik, self.params, normalized]
+            if self.batch_selected is not None:
+                state.append(self.batch_selected)
+            return part.kernels, part.cbs, part.semaphores, state
         xy = self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, 1))
         rows = rows or [(xy.x << 16) | xy.y]
         rt = ttnn.RuntimeArgs()

@@ -40,6 +40,8 @@ MODES = (
     "index_lead_waves",
     "index_lead_waves_unmarked",
     "dsa_return",
+    "batch_index",
+    "batch_index_unmarked",
     "dsa_tall",
     "dsa_unmarked",
     "batch",
@@ -192,6 +194,14 @@ def plan(mode, batch, contexts):
             ("tall4", {"*.tall_projection": 4}),
             ("tall6", {"*.tall_projection": 6}),
             ("repeat", {}),
+        ]
+    if mode in ("batch_index", "batch_index_unmarked"):
+        if batch != 16 or max(contexts) > 245760:
+            raise ValueError("Batch index trials require B16 and a context up to 245760")
+        return [
+            ("control", {"*.batch_index": 0}),
+            *((f"index{mask}", {"*.batch_index": mask}) for mask in (1, 2, 3, 7)),
+            ("repeat", {"*.batch_index": 0}),
         ]
     if mode == "dsa_return":
         if batch != 16 or max(contexts) > 245760:
@@ -974,6 +984,7 @@ def run(model, args, replay, *, sampler=None):
                 "paired_late_unmarked",
                 "dsa_output_unmarked",
                 "dsa_unmarked",
+                "batch_index_unmarked",
                 "shared_unmarked",
                 "batch_next_unmarked",
                 "batch_idle_unmarked",

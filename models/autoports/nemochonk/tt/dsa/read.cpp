@@ -85,7 +85,16 @@ void kernel_main() {
     constexpr auto ka = TensorAccessorArgs<ta.next_compile_time_args_offset()>();
     constexpr auto ia = TensorAccessorArgs<ka.next_compile_time_args_offset()>();
 #ifdef DSA_BATCH_NORM
+#ifdef NEMO_BATCH_KEY_PREFETCH
+    static_assert(batch == 16 && N == 16 && GROUPS == 4 && block == 32 && rounds(batch) == 1);
+    // Input normalization and the join must still start immediately.
+    const bool key_worker = get_arg_val<uint32_t>(0) / N == 1;
+    if (!key_worker) {
+        normalize_index(TensorAccessorArgs<ia.next_compile_time_args_offset()>(), stride);
+    }
+#else
     normalize_index(TensorAccessorArgs<ia.next_compile_time_args_offset()>(), stride);
+#endif
 #endif
     const auto pos = TensorAccessor(pa, get_arg_val<uint32_t>(73), pos_bytes);
     const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(74), table_bytes);
@@ -328,6 +337,22 @@ void kernel_main() {
         }
 #else
         constexpr uint32_t early_pages = 0;
+#endif
+#ifdef NEMO_BATCH_KEY_PREFETCH
+        // The lookahead excludes the current key's page. It depends
+        // only on positions, rank and immutable history, never on W1.
+        if (key_worker) {
+            normalize_index(TensorAccessorArgs<ia.next_compile_time_args_offset()>(), stride);
+        }
+#endif
+#ifdef NEMO_BATCH_W2_GATE
+        static_assert(batch == 16 && N == 16 && GROUPS == 4 && rounds(batch) == 1);
+        auto release_weight = []() {
+            if (get_arg_val<uint32_t>(0) >= 40) {
+                signal(get_arg_val<uint32_t>(79), 6);
+                noc_async_atomic_barrier();
+            }
+        };
 #endif
         auto publish_cache = [&](uint32_t user, uint32_t slot) {
             const uint32_t tmp = scratch + 256;
@@ -638,6 +663,11 @@ void kernel_main() {
             signal(relay, 8);
             noc_async_atomic_barrier();
 #endif
+#ifdef NEMO_BATCH_W2_GATE
+            // Retire all local key reads before releasing W2. No
+            // dependency on histogram refinement or selected KV.
+            release_weight();
+#endif
             cb_wait_front(SELECTED, 1);
             invalidate_l1_cache();
             selected = get_read_ptr(SELECTED);
@@ -645,6 +675,9 @@ void kernel_main() {
 #ifdef NEMO_DSA_W2_GATE
             // Dense and inactive lanes have no score loop.
             release_down(id);
+#endif
+#ifdef NEMO_BATCH_W2_GATE
+            release_weight();
 #endif
             cb_push_back(INFO, 1);
         }

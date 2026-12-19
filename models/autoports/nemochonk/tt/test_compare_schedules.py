@@ -250,6 +250,8 @@ class Compare(unittest.TestCase):
             ("scan", 1, 32768),
             ("dsa_tall", 16, 32768),
             ("dsa_return", 16, 32768),
+            ("batch_index", 16, 32768),
+            ("batch_index_unmarked", 16, 32768),
             ("route_stage", 16, 32768),
             ("batch", 16, 32768),
             ("networks", 16, 32768),
@@ -319,6 +321,7 @@ class Compare(unittest.TestCase):
                     index_lead=None,
                     tall_projection=0,
                     batch_return=0,
+                    batch_index=0,
                 )
                 for _ in range(8)
             ]
@@ -385,6 +388,7 @@ class Compare(unittest.TestCase):
                     "index_lead_unmarked",
                     "index_lead_waves_unmarked",
                     "dsa_unmarked",
+                    "batch_index_unmarked",
                     "shared_unmarked",
                     "batch_idle_unmarked",
                     "batch_startup_unmarked",
@@ -411,6 +415,14 @@ class Compare(unittest.TestCase):
                         self.assertTrue(all(getattr(x, field) == original[id(x)][field] for x in by_kind[symbol]))
             with self.assertRaises(ValueError):
                 schedules.plan(mode, 8, [c])
+
+    def test_batch_index(self):
+        for mode in ("batch_index", "batch_index_unmarked"):
+            self.assertIn(mode, schedules.MODES)
+            variants = schedules.plan(mode, 16, [32768, 4096])
+            self.assertEqual([v["*.batch_index"] for _, v in variants], [0, 1, 2, 3, 7, 0])
+            with self.assertRaises(ValueError):
+                schedules.plan(mode, 16, [1048576])
 
     def test_attention_return(self):
         for context in (4096, 32768, 245760):

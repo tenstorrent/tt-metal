@@ -1,4 +1,4 @@
-Current item: Check fused attention edges over 1048064 tokens and combined prompt serving | Started 2026-12-19T14:52:11Z | Next: Measure B1 routed tail and 2048 expert pipelines | B1 32768 decode DRAM utilization: 75.570% unmarked at 6.1800 ms (1797690233, 112 steps), best marked 75.585% (1797683699)
+Current item: Compare medium prefill expert traffic across two chunk sizes | Started 2026-12-19T14:57:14Z | Next: Time idle histogram reuse and the 245K teacher | B1 32768 decode DRAM utilization: 75.570% unmarked at 6.1800 ms (1797690233, 112 steps), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2624,3 +2624,11 @@ HTTP C7 estimate .04 h host and .07 h board. Relative to C6, use half_both for 4
 1797691834 (.0242 board h), 811008 prefix with both loader ports. Eight exact heads and ordered selections. 12.493 µs/token incl readback, of which mesh index 8.483, scan 6.972, shared segment 5.494, vs 11.032/7.175/5.698/4.270 with four resident groups in 1797690784. Keep resident groups ahead of this combination for full-chunk trials. One-port control queued.
 
 445 + 8 CPU tests passed. Three HTTP command dry runs accepted, worker settings independently reconstructed with the full launch environment, including PACK_JOIN which is outside weight_environment. Shared controls use half_both and medium_lead, joined attention, two GDP gates, 32 sparse pages and region 64. Compare carry-low with the C6 schedule for the combined trial. Host .023 h through verification.
+
+1f8dee3880d. C7 queued with carry-low. Additional B16 index work estimate .50–1 agent h plus .04 h integration, .03–.05 h isolated trial and .07–.13 h paired replay. The last W1 credit normally waits on the first W2 issue. Use a final tagged barrier to release W1 independently. Hold 6 MiB W2 per layer until each of 24 index workers releases a dedicated reader, and test initiating the second group’s lookahead before key normalization, on immutable history only. Project 11–19 µs/layer reduction (.088–.152 ms) from 12.29 µs peak read time plus recovery of delayed scan start. Check ordered winner IDs independently on all user and rank slots. Skip IQ sharing alone at a 1.47 µs upper bound. 1024 cooperative CPU launches, 2304 plans and 21 offline Blackhole objects.
+
+### Million-token twin projection teacher and expert tail
+
+1797691921 (.0714 h) vs 1797675877. Twin-score kernel with both adjacent projections, same TP packet plan, half carry protection and 256 blocks. 189.5893 vs 194.0247 s through 1048064 (4.4354 s or 2.29% saved vs 2.61 projected). At 786432 the gain was 3.241 s, at 917504 it was 3.835. Through 1048576 including forced readbacks, 194.198 vs 199.481 s. All ten carry comparisons and all 536870912 bytes of fp32 logits identical, as were the position arrays. 482 scored, .0025428/.0083926 KL, 99.17% top1. Same sub-block limitations. 474.37 MB free per chip after capture (474372096 bytes), largest free extent per bank 55521664. Promote to HTTP testing at this length. Same numerical result as 1797690870 which separately tested the KV rotation. Host verification .014 h.
+
+1797692179 (.0049 h), expert tail 12/12 exact L5,27,66 × P0,17,235,511 each with 20 shard comparisons. All 15 logged route checks exact including repeat. 75 rank-equality checks passed. Wait for full trace comparisons. B16 index prep actual .217 agent h + .038 review and integration. 446+8 CPU tests.

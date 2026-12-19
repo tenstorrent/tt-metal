@@ -156,6 +156,7 @@ def run(mesh, args, order=None):
             index_lead,
             tall_projection,
             batch_return,
+            batch_index,
             phase,
         ) in product(
             args.modes,
@@ -176,6 +177,7 @@ def run(mesh, args, order=None):
             (None, (0, 16384), (0, 4096), (32, 4096), (64, 4096)) if args.index_lead else (None,),
             args.tall_projection,
             args.batch_return,
+            args.batch_index,
             args.kv_phase,
         ):
             if any(args.kv_phase):
@@ -186,6 +188,15 @@ def run(mesh, args, order=None):
             layer.stage.tall_projection = tall_projection
             if any(args.tall_projection):
                 print("tall projection depth", tall_projection, flush=True)
+            if any(args.batch_index):
+                # All variants including mask zero use the release settings.
+                layer.stage.overlap_bins = layer.stage.compact_bins = True
+                layer.stage.batch_return = 15
+                layer.stage.tall_projection = 4
+                layer.stage.batch_index = batch_index
+                print("batch index", batch_index, "tall 4 return 15 prefetch", 12 if batch_index & 4 else 8, flush=True)
+                if args.batch_ids:
+                    layer.stage.batch_selected = upload(mesh, torch.full((16, 2048), -1, dtype=torch.int32))
             layer.stage.index_lead = index_lead
             if args.index_lead:
                 print("Index overlap (early W2 tiles, late packet bytes)", index_lead, flush=True)
@@ -213,13 +224,15 @@ def run(mesh, args, order=None):
             layer.stage.key_burst = burst
             print("key burst KiB", burst, flush=True)
             layer.stage.prefetch_keys = prefetch
-            print("prefetch keys", prefetch, flush=True)
+            if not any(args.batch_index):
+                print("prefetch keys", prefetch, flush=True)
             layer.stage.key_network = network
             print("key network", network, "linear pages", args.linear_pages, flush=True)
             layer.stage.probability = probability
             print("probability", probability, flush=True)
             layer.stage.histogram = histogram
-            print("histogram", histogram, flush=True)
+            if not any(args.batch_index):
+                print("histogram", histogram, flush=True)
             depth, credits = map(int, queue.split(","))
             layer.stage.single_depth, layer.stage.single_credits = depth, credits
             print("weight queue", queue, flush=True)
@@ -286,6 +299,12 @@ def run(mesh, args, order=None):
                         f"attention us: inputs, scan, select, QK, AV, subtotal, {details}, total",
                         marks[:, :64],
                     )
+                if any(args.batch_index):
+                    # Keep worker spans correlated across phases and report
+                    # each user group separately to detect rank or norm skew.
+                    times = marks[:, :64, :5].cumsum(dim=2).reshape(4, 4, 16, 5)
+                    for group in range(4):
+                        show(f"group {group} cumulative inputs, scores, IDs, QK, output", times[:, group])
                 for label, region in (
                     ("raw", slice(64, 80)),
                     ("normalized", slice(80, 86)),
@@ -314,6 +333,23 @@ def run(mesh, args, order=None):
                 else:
                     assert torch.equal(ids, id_reference)
                 print("verified ordered B1 index IDs", p, index_lead, flush=True)
+            if args.batch_ids:
+                ids = torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(layer.stage.batch_selected)])
+                assert ids.shape == (4, 16, 2048)
+                for rank in range(4):
+                    for user, absolute in enumerate(positions.tolist()):
+                        selected = ids[rank, user]
+                        if user // 4 == rank and absolute >= 2048:
+                            assert (
+                                selected.unique().numel() == 2048 and 0 <= selected.min() and selected.max() <= absolute
+                            )
+                        else:
+                            assert (selected == -1).all()
+                if id_reference is None:
+                    id_reference = ids
+                else:
+                    assert torch.equal(ids, id_reference)
+                print("verified ordered B16 index IDs", p, batch_index, flush=True)
             if p < len(q):
                 assert check("update", update, gold["attention_output"][row[:active]])
             if args.check_cache or args.check_packed_cache:
@@ -346,18 +382,18 @@ def run(mesh, args, order=None):
             current = ring.tile_rows_to_flat(
                 ttnn.to_torch(ttnn.get_device_tensors(update)[0]), args.batch * 3072
             ).float()
-            if args.index_lead:
+            if args.index_lead or any(args.batch_index):
                 update_bits = current.contiguous().view(torch.int32)
                 assert current.isfinite().all()
                 for t in ttnn.get_device_tensors(update)[1:]:
-                    other_update = ring.tile_rows_to_flat(ttnn.to_torch(t), 3072).float()
+                    other_update = ring.tile_rows_to_flat(ttnn.to_torch(t), args.batch * 3072).float()
                     assert torch.equal(other_update.contiguous().view(torch.int32), update_bits)
             if reference is None:
                 reference = values, current
                 results[p] = reference
             else:
                 torch.testing.assert_close((values, current), reference, atol=0, rtol=0)
-                if args.index_lead:
+                if args.index_lead or any(args.batch_index):
                     for actual, expected in zip((values, current), reference):
                         assert torch.equal(
                             actual.contiguous().view(torch.int32), expected.contiguous().view(torch.int32)
@@ -451,6 +487,15 @@ def main():
         default=[0],
         help="B16 duplex probability/PV (1), paired TP reads (2), W2 row relays (4), projection packet state (8).",
     )
+    parser.add_argument(
+        "--batch-index",
+        type=int,
+        nargs="+",
+        choices=range(8),
+        default=[0],
+        help="B16 tall 4, return 15. Delay W2 (1), prefetch before key norm (2), twelve lookahead pages (4).",
+    )
+    parser.add_argument("--batch-ids", action="store_true", help="Verify ordered IDs during --batch-index")
     parser.add_argument("--kv-pipeline", type=int, nargs="+", choices=range(8), default=[0])
     parser.add_argument("--key-waves", type=int, nargs="+", choices=(1, 2, 4), default=[1])
     parser.add_argument("--key-bursts", type=int, nargs="+", choices=key_bursts.WIDTHS, default=[1])
@@ -470,6 +515,31 @@ def main():
     args = parser.parse_args()
     if any(args.kv_phase) and (args.kv_phase[0] or not args.check_cache or args.compressed or args.key_bursts != [1]):
         parser.error("--kv-phase requires a leading 0, BF16 --check-cache and default key bursts")
+    if args.batch_ids and not any(args.batch_index):
+        parser.error("--batch-ids requires --batch-index")
+    if any(args.batch_index) and (
+        args.batch_index[0]
+        or args.batch != 16
+        or args.modes != ["heads_bins"]
+        or args.schedules != [2]
+        or not args.check_cache
+        or not args.profile
+        or max(args.positions) >= 245760
+        or any(
+            args.batch_return
+            + args.tall_projection
+            + args.kv_pipeline
+            + args.prefetch_keys
+            + args.histogram
+            + args.batch_digits
+            + args.scan_trial
+            + args.kv_phase
+        )
+    ):
+        parser.error(
+            "Use --batch-index 0 N with --batch 16 --modes heads_bins --schedules 2 --check-cache --profile "
+            "below 245760 and no other schedule overrides"
+        )
     if any(args.batch_return) and (
         args.batch_return[0]
         or args.batch != 16
