@@ -1192,6 +1192,64 @@ def test_untilize_with_unpadding_zero_volume_rejects_nonempty_output(device, exp
         ttnn.untilize_with_unpadding(tilized, ttnn.Shape([0, 31]))
 
 
+# output_tensor_end holds inclusive end indices, and the output is sized from them alone, so an end at or past the
+# input's padded extent would read beyond the input and return a larger tensor (issue 63761). Each case puts at least
+# one end there.
+@pytest.mark.parametrize(
+    "shape, output_end",
+    [
+        ((1, 1, 64, 64), (1, 1, 64, 32)),  # every end one past the input, as sizes rather than last indices
+        ((1, 1, 64, 64), (0, 0, 63, 64)),  # the last dimension
+        ((1, 1, 64, 64), (0, 0, 64, 31)),  # the rows
+        ((2, 1, 64, 64), (2, 0, 63, 63)),  # a leading dimension
+        ((1, 1, 60, 60), (0, 0, 64, 59)),  # past the tile padding of the rows
+        ((2, 2, 1, 32, 32), (1, 2, 0, 31, 31)),  # rank 5, a leading dimension
+        ((2, 2, 1, 32, 32), (0, 3, 0, 31, 31)),  # rank 5: folded into 4D, this end comes back within the input
+        ((40,), (64,)),  # rank 1, whose padded shape has one more dimension
+    ],
+)
+def test_untilize_with_unpadding_rejects_end_past_input(device, expect_error, shape, output_end):
+    tilized = ttnn.from_torch(
+        torch.rand(shape, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "is past the input"):
+        ttnn.untilize_with_unpadding(tilized, ttnn.Shape(output_end))
+
+
+# The largest ends the bound allows, the input's last indices, return the whole input.
+@pytest.mark.parametrize("shape", [(1, 1, 64, 64), (2, 1, 64, 32), (1, 1, 60, 60), (2, 2, 1, 32, 32), (40,)])
+def test_untilize_with_unpadding_last_index_ends(device, shape):
+    torch_input = torch.rand(shape, dtype=torch.bfloat16)
+    tilized = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    untilized = ttnn.untilize_with_unpadding(tilized, ttnn.Shape([extent - 1 for extent in shape]))
+    assert_equal(ttnn.to_torch(untilized), torch_input)
+
+
+# 2**32 - 1 keeps no index of a dimension. On a non-empty input that leaves nothing to write, so the op returns the
+# empty output without running a program.
+_NO_INDEX = 2**32 - 1
+
+
+@pytest.mark.parametrize(
+    "shape, output_end, expected_shape",
+    [
+        ((1, 1, 64, 64), (0, 0, 63, _NO_INDEX), (1, 1, 64, 0)),
+        ((1, 1, 64, 64), (0, 0, _NO_INDEX, 31), (1, 1, 0, 32)),
+        ((2, 1, 64, 64), (_NO_INDEX, 0, 63, 63), (0, 1, 64, 64)),
+        ((2, 2, 1, 32, 32), (1, _NO_INDEX, 0, 31, 31), (2, 0, 1, 32, 32)),
+        ((40,), (_NO_INDEX,), (0,)),
+    ],
+)
+def test_untilize_with_unpadding_no_index_end_on_nonempty_input(device, shape, output_end, expected_shape):
+    tilized = ttnn.from_torch(
+        torch.rand(shape, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    untilized = ttnn.untilize_with_unpadding(tilized, ttnn.Shape(output_end))
+    assert tuple(untilized.shape) == expected_shape
+    assert untilized.layout == ttnn.ROW_MAJOR_LAYOUT
+    assert ttnn.to_torch(untilized).numel() == 0
+
+
 # A sharded empty input is the case that routes to ttnn::untilize rather than
 # untilize_with_unpadding, because its padded shape already equals its logical one. The early
 # return feeds memory_config.value_or(input.memory_config()) into TensorLayout, so this is also the
