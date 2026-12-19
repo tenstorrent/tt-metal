@@ -461,7 +461,11 @@ def test_hf_load_export_and_offline_export_mapped_buffers_device_free(tmp_path, 
         ),
     }
     (dcp_dir / "index.json").write_text(
-        json.dumps(dcp.Index(checkpoint_id="t", world={}, files=[file_rec], entries=entries, scalars={}).to_json())
+        json.dumps(
+            dcp.Index(
+                checkpoint_id="t", world={"group_size": 1}, files=[file_rec], entries=entries, scalars={}
+            ).to_json()
+        )
     )
 
     # Real unmocked dcp.iter_canonical resolves tied buffer live_key alias, skips optimizer & unmapped U32 buffer, and widens BF16->F32.
@@ -528,7 +532,11 @@ def test_hf_load_export_and_offline_export_mapped_buffers_device_free(tmp_path, 
         "model/M/buf", (1, 1, 1, 4), dtype="U32", role="buffer", live_keys=("model/M/buf", "model/M/buf_alias")
     )
     (dcp_dir / "index.json").write_text(
-        json.dumps(dcp.Index(checkpoint_id="t", world={}, files=[file_rec], entries=entries, scalars={}).to_json())
+        json.dumps(
+            dcp.Index(
+                checkpoint_id="t", world={"group_size": 1}, files=[file_rec], entries=entries, scalars={}
+            ).to_json()
+        )
     )
     bad_out = tmp_path / "off_bad_buf"
     with expect_error(ValueError, "saved as U32"):
