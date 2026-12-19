@@ -49,6 +49,18 @@ inline bool quasar_tilize_needs_32_bit_dest(tt::tt_metal::DataType input, tt::tt
     return input == tt::tt_metal::DataType::INT32 || output == tt::tt_metal::DataType::FLOAT32;
 }
 
+// True when a data-movement ops' requested output dtype makes it reinterpret a UINT16 source's bits
+// instead of converting them. Those ops move tile data between differently formatted unpacker and
+// packer CBs and back the conversion with the shared eltwise-copy compute kernel (copy_tile into a
+// differently formatted DFB, then pack_tile out of it), which is a raw bit copy: a uint16 value lands
+// in the target format's exponent field (uint16 0 arrives as int32 1024, uint16 1 as 8421375).
+// A UINT8 source converts correctly through the same path, so only the 16-bit source needs this.
+// Callers must route by value through ttnn::typecast and let the move run at the converted dtype.
+constexpr bool uint16_output_dtype_needs_typecast(
+    tt::tt_metal::DataType input_dtype, tt::tt_metal::DataType output_dtype) {
+    return input_dtype == tt::tt_metal::DataType::UINT16 && output_dtype != tt::tt_metal::DataType::UINT16;
+}
+
 // Datacopy ops (clone/copy/sharding/tilize) convert dtype via the unpack/pack format conversion,
 // which reinterprets integer<->float bits instead of converting the value. Only pairs listed here
 // preserve values; others must go through ttnn.typecast's SFPU kernel.
