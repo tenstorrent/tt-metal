@@ -120,6 +120,16 @@ class Magi2Config:
     # Step caching of the preview DiT (DBCache: skip the middle layers on steps whose first layer barely changed its
     # output); None: every step computes every layer. Lossy.
     preview_cache: PreviewCacheConfig | None = None
+    # A guidance interval: the unconditional (negative prompt) sequence runs on the first `uncond_warmup` steps and then
+    # on every `uncond_interval`-th step; the other steps run the conditional sequence alone and reuse the last
+    # unconditional output. 1: every step (the reference). Lossy.
+    uncond_interval: int = 1
+    uncond_warmup: int = 0
+
+    def runs_uncond(self, step: int) -> bool:
+        """Whether preview step `step` (from 0) runs the unconditional sequence."""
+        i, w = self.uncond_interval, self.uncond_warmup
+        return i <= 1 or step < w or (step - w) % i == 0
 
 
 @dataclass
@@ -156,6 +166,9 @@ class Magi2RefinerConfig:
     # sequence reserves the cond's text rows (empty text blocks, masked), so both share one layout and one set of
     # per-shape buffers; else each forward's buffers are freed after it (a device sync between them)
     equal_layouts: bool = False
+    # the unconditional forward on the first `uncond_steps` steps only, the later ones reusing its last output; 0: none
+    # (no guidance, one forward a step); None: every step (the reference). Lossy.
+    uncond_steps: int | None = None
 
 
 def zero_snr_sigmas(
@@ -411,17 +424,23 @@ class Magi2Pipeline:
             # one layout for both (the uncond reserves the cond's text rows): one set of the ring attention's buffers
             seqs = model.cfg_sequences((t_len, h, w), n_audio, [x.shape[0] for x in (text, null_text)], ref_hw,
                                        equal_layouts=True)  # fmt: skip
-            pair = PreviewSequencePair(*seqs, release_parts=True)
+            # steps without the unconditional sequence run the conditional one alone (its own device state and rows)
+            cond_alone = any(not c.runs_uncond(i) for i in range(steps))
+            pair = PreviewSequencePair(*seqs, release_parts=not cond_alone)
             text_rows = model.prepare_run_text(pair, (text, null_text), special)
+            cond_rows = model.prepare_run_text(seqs[0], [text], special) if cond_alone else None
             self.run_info.update(preview_tokens=[s.n for s in seqs], preview_rows=[s.padded for s in seqs],
                                  text_tokens=[x.shape[0] for x in (text, null_text)])  # fmt: skip
             logger.info(f"preview: latent {tuple(latent.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond), "
                         f"{seqs[0].n_ref} of them for {len(ref_hw)} reference images")  # fmt: skip
 
-            cache = None
-            if c.preview_cache is not None:  # its buffers before the run's transient ones
-                cache = PreviewStepCache(c.preview_cache, len(model.block.layers))
-                cache.begin(model, pair)
+            caches = {}  # step caches by the sequence run: "pair" (CFG pair) and "cond" (the conditional one alone)
+            if c.preview_cache is not None:  # their buffers before the run's transient ones
+                for key, seq in (("pair", pair), ("cond", seqs[0] if cond_alone else None)):
+                    if seq is not None:
+                        caches[key] = PreviewStepCache(c.preview_cache, len(model.block.layers))
+                        caches[key].begin(model, seq)
+            forwards, uncond = {"pair": 0, "cond": 0}, None
             v_sched, a_sched = flow_unipc_scheduler(c.shift), flow_unipc_scheduler(c.shift)
             set_flow_timesteps(v_sched, steps, c.shift)
             set_flow_timesteps(a_sched, steps, c.shift)
@@ -429,8 +448,15 @@ class Magi2Pipeline:
             self.timings["preview_setup_s"] = t0 - t_setup  # host work and queued uploads (no sync)
             for i, t in enumerate(v_sched.timesteps):
                 tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
-                (vc, ac), (vu, au) = model.forward_cfg(pair, text_rows, tv, audio[0], float(t), ref_tokens,
-                                                       step_cache=cache)  # fmt: skip
+                key = "pair" if c.runs_uncond(i) else "cond"
+                forwards[key] += 1
+                cache = caches.get(key)
+                if key == "pair":
+                    (vc, ac), uncond = model.forward_cfg(pair, text_rows, tv, audio[0], float(t), ref_tokens,
+                                                         step_cache=cache)  # fmt: skip
+                else:
+                    vc, ac = model.forward(seqs[0], cond_rows, tv, audio[0], float(t), ref_tokens, step_cache=cache)
+                vu, au = uncond
                 v = vu + c.video_guidance * (vc - vu)
                 a = au + c.audio_guidance * (ac - au)
                 v = v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0)
@@ -440,19 +466,25 @@ class Magi2Pipeline:
                     self.step_callback(i, v, latent)
                 if i == 0:
                     self.timings["preview_first_step_s"] = time.time() - t0
-                tag = (" (cached)" if cache.cached[-1] else "") if cache is not None else ""
+                tag = "" if key == "pair" else " (conditional only)"
+                tag += " (cached)" if cache is not None and cache.cached[-1] else ""
                 logger.info(f"step {i + 1}/{steps} t={int(t)}{tag}: {(time.time() - t0) / (i + 1):.2f} s/step")
             model.release_trace()
             ttnn.synchronize_device(self.mesh_device)  # nothing in flight reads the buffers the scope frees
-            if cache is not None:
-                self.run_info["preview_cache"] = cache.summary()
+            self.run_info["preview_forwards"] = forwards
+            for key, cache in caches.items():
+                summary = self.run_info.setdefault("preview_cache", {})[key] = cache.summary()
                 cache.release()
-                logger.info(f"preview step cache: {self.run_info['preview_cache']['computed']} of {steps} steps "
-                            f"computed, cached {self.run_info['preview_cache']['cached_steps']}")  # fmt: skip
-            if hasattr(text_rows, "release"):
-                text_rows.release()
-            else:
-                ttnn.deallocate(text_rows)
+                logger.info(f"preview step cache ({key}): {summary['computed']} of {summary['steps']} forwards "
+                            f"computed, cached {summary['cached_steps']}")  # fmt: skip
+            for rows in (text_rows, cond_rows):
+                if hasattr(rows, "release"):
+                    rows.release()
+                elif rows is not None:
+                    ttnn.deallocate(rows)
+            if cond_alone:  # the sequences' own device state (the pair's goes with it)
+                for seq in seqs:
+                    seq.release_device_state()
         model.release_run_buffers()
         release_pool(self.layout.ccl_manager)
         self.timings["preview_denoise_s"] = time.time() - t0
@@ -506,7 +538,10 @@ class Magi2Pipeline:
         with self.layout.ccl_manager.transient_ping_pong_buffers():
             # equal_layouts: the uncond reserves the cond's text rows where they are more (built once)
             null_rows = max(text_slots(text.shape[0]), text_slots(null_text.shape[0])) if rc.equal_layouts else None
-            seqs = [model.sequence(thw, text.shape[0]), model.sequence(thw, null_text.shape[0], null_rows)]
+            uncond_steps = steps if rc.uncond_steps is None else min(rc.uncond_steps, steps)
+            seqs = [model.sequence(thw, text.shape[0])]
+            if uncond_steps:
+                seqs.append(model.sequence(thw, null_text.shape[0], null_rows))
             t_seqs = time.time()
             text_rows = [model.prepare_text(s, t, blocks_only=True) for s, t in zip(seqs, (text, null_text))]
             ttnn.synchronize_device(self.mesh_device)  # the setup's device work in its own time, not the first step's
@@ -516,7 +551,8 @@ class Magi2Pipeline:
                         f"{t_seqs - t_noise:.2f}, text rows {t_end - t_seqs:.2f}")  # fmt: skip
             self.run_info.update(refiner_tokens=[s.n for s in seqs], refiner_rows=[s.rows.padded_len for s in seqs],
                                  refiner_k_chunk=[s.k_chunk for s in seqs])  # fmt: skip
-            logger.info(f"refiner: latent {tuple(x.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond)")
+            logger.info(f"refiner: latent {tuple(x.shape)}, {' / '.join(str(q.n) for q in seqs)} tokens (cond / "
+                        f"uncond), the uncond forward on {uncond_steps} of {steps} steps")  # fmt: skip
             sched = flow_unipc_scheduler(rc.shift)
             set_flow_timesteps(sched, steps, rc.shift)
             z = self.config.z_dim
@@ -525,13 +561,14 @@ class Magi2Pipeline:
             # buffers kept per shape (the attention's gathered K / V, about 1 GiB per chip a set; the collectives'
             # ping-pong buffers) then come in two sets, which do not fit beside the resident models. Then each
             # forward's set is freed after it (a device sync between the two forwards).
-            one_set = seqs[0].rows.rows_per_shard == seqs[1].rows.rows_per_shard
+            one_set = len({q.rows.rows_per_shard for q in seqs}) == 1
+            vu = None
             ccl = self.layout.ccl_manager
             for i, t in enumerate(sched.timesteps):
                 tokens = x[0].permute(1, 2, 3, 0).reshape(-1, z)
                 # both forwards queued before the first download: no host round trip between them on the device
                 outs = []
-                for s, r in zip(seqs, text_rows):
+                for s, r in list(zip(seqs, text_rows))[: 2 if i < uncond_steps else 1]:
                     if one_set:
                         outs.append(model.velocity(s, r, tokens, text_blocks=True))
                         continue
@@ -539,10 +576,11 @@ class Magi2Pipeline:
                         outs.append(model.velocity(s, r, tokens, text_blocks=True))
                         ttnn.synchronize_device(self.mesh_device)  # nothing in flight reads the buffers freed here
                     release_pool(ccl)
-                vc, vu = (s.download_video(o, z) for s, o in zip(seqs, outs))
+                vc, *rest = (s.download_video(o, z) for s, o in zip(seqs, outs))
+                vu = rest[0] if rest else vu
                 for o in outs:
                     ttnn.deallocate(o)
-                v = vu + rc.video_guidance * (vc - vu)
+                v = vc if vu is None else vu + rc.video_guidance * (vc - vu)
                 v = v.reshape(*thw, z).permute(3, 0, 1, 2).unsqueeze(0)
                 x = sched.step(v, t, x, return_dict=False)[0]
                 if i == 0:

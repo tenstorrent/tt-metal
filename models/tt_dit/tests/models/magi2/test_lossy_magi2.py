@@ -10,7 +10,7 @@ baseline's steady times, PSNR and PCC of the frames and latents against the base
 lag against the baseline's and the audio-to-motion offset of both, and the mp4 (with audio). The baseline runs first
 (it also loads and compiles) and, with MAGI2_LOSSY_TIME=1 (default), again at the end for its steady time.
 
-Candidates: MAGI2_CANDIDATES, comma-separated names of CANDIDATES. Opt-in: MAGI2_FULL_SIZE=1; time at 160 W.
+Candidates: MAGI2_CANDIDATES, comma-separated; each a name of CANDIDATES or several joined by "+" (combined). Opt-in: MAGI2_FULL_SIZE=1; time at 160 W.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.tt_dit.pipelines.magi2.pipeline_magi2 import Magi2Config, Magi2Pipeline
+from models.tt_dit.pipelines.magi2.pipeline_magi2 import Magi2Config, Magi2Pipeline, Magi2RefinerConfig
 from models.tt_dit.pipelines.magi2.step_cache_magi2 import PreviewCacheConfig
 from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
 from models.tt_dit.tests.models.magi2.test_performance_magi2 import MESH_PRODUCTION, RUN_PARTS
@@ -64,15 +64,28 @@ CANDIDATES = {
         for mc in (1, 2, 3)
         for o in (0, 1, 2)
     },
+    # fewer preview steps
     "s70": {"num_inference_steps": 70},
     "s50": {"num_inference_steps": 50},
+    # a guidance interval: the unconditional sequence on every k-th preview step (after w steps with it)
+    **{f"g{k}_w{w}": {"uncond_interval": k, "uncond_warmup": w} for k in (2, 3, 4) for w in (0, 10, 20)},
+    # the refiner: its unconditional forward on the first n steps only (0: none), fewer steps
+    **{f"ru{n}": {"refiner": {"uncond_steps": n}} for n in (0, 1, 2, 3)},
+    **{f"rs{n}": {"refiner": {"num_inference_steps": n}} for n in (3, 4)},
+    **{f"rs{n}_ru0": {"refiner": {"num_inference_steps": n, "uncond_steps": 0}} for n in (3, 4)},
 }
 
 
-def _config(base: Magi2Config, name: str) -> Magi2Config:
-    if name not in CANDIDATES:
-        raise KeyError(f"unknown candidate {name}; known: {sorted(CANDIDATES)[:20]} ...")
-    return dataclasses.replace(base, **CANDIDATES[name])
+def _settings(names: str) -> dict:
+    """The overrides of '+'-joined candidate names, merged (e.g. "c0.08_w4_mc2_t1+ru0")."""
+    out = {"refiner": {}}
+    for name in names.split("+"):
+        if name not in CANDIDATES:
+            raise KeyError(f"unknown candidate {name}")
+        spec = dict(CANDIDATES[name])
+        out["refiner"].update(spec.pop("refiner", {}))
+        out.update(spec)
+    return out
 
 
 def psnr_pcc(a: np.ndarray | torch.Tensor, b: np.ndarray | torch.Tensor, peak: float | None = 255.0) -> dict:
@@ -150,7 +163,7 @@ def _inputs(mode: str):
 def test_lossy_candidates(mesh_device, precision, mode, refine, tmp_path):
     names = [n for n in os.environ.get("MAGI2_CANDIDATES", "c0.05_w4_mc2_t0").split(",") if n and n != "base"]
     timed = os.environ.get("MAGI2_LOSSY_TIME", "1") == "1"
-    base_cfg = Magi2Config()
+    base_cfg, base_rcfg = Magi2Config(), Magi2RefinerConfig()
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), config=base_cfg,
                          text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
                          preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
@@ -162,7 +175,9 @@ def test_lossy_candidates(mesh_device, precision, mode, refine, tmp_path):
     results_path = os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), "results.jsonl")
 
     def run(name: str) -> tuple[dict, dict]:
-        pipe.config = _config(base_cfg, name)
+        spec = _settings(name)
+        pipe.refiner_config = dataclasses.replace(base_rcfg, **spec.pop("refiner"))
+        pipe.config = dataclasses.replace(base_cfg, **spec)
         pipe.timings = {}
         programs = mesh_device.num_program_cache_entries()
         result = pipe(prompt, images=images, seed=SEED, refine=refine)
@@ -179,11 +194,12 @@ def test_lossy_candidates(mesh_device, precision, mode, refine, tmp_path):
         write_video(result["video"], result["fps"], out_dir, result["audio"], result["audio_sample_rate"])
         t = info["timings"]
         line = {"config": name, "tag": tag, "mode": mode, "precision": precision, "refine": refine,
-                "settings": {k: str(v) for k, v in CANDIDATES.get(name, {}).items()},
+                "settings": {k: str(v) for k, v in _settings(name).items()},
                 "run_s": round(sum(t.get(k, 0.0) for k in RUN_PARTS), 2),
                 "preview_s": round(t["preview_denoise_s"], 2), "refiner_s": round(t.get("refiner_denoise_s", 0.0), 2),
-                "steps": pipe.config.num_inference_steps,
-                "cache": info["run_info"].get("preview_cache"), "new_programs": info["new_programs"],
+                "steps": pipe.config.num_inference_steps, "refiner_steps": pipe.refiner_config.num_inference_steps,
+                "forwards": info["run_info"].get("preview_forwards"), "cache": info["run_info"].get("preview_cache"),
+                "new_programs": info["new_programs"],
                 "dram_gib": info["dram_gib"], "timings": t,
                 "clip_score": round(check_frames(result["video"], out_dir, prompt), 2),
                 "av": av_offset_ms(result["video"], result["audio"], result["fps"], result["audio_sample_rate"]),
@@ -219,4 +235,4 @@ def test_lossy_candidates(mesh_device, precision, mode, refine, tmp_path):
             base_s = sum(steady["timings"].get(k, 0.0) for k in RUN_PARTS)
             logger.info(f"LOSSY SPEEDUP {tag} {name}: {run_s:.1f} s vs base {base_s:.1f} s = {base_s / run_s:.3f}x "
                         f"(preview {t['preview_denoise_s']:.1f} vs {steady['timings']['preview_denoise_s']:.1f} s)")  # fmt: skip
-    pipe.config = base_cfg
+    pipe.config, pipe.refiner_config = base_cfg, base_rcfg
