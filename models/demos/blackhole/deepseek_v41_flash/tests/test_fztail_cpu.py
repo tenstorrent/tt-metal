@@ -211,3 +211,147 @@ def test_tar2_plan_free_cores(T, nm):
     assert tiles == list(range(160))
     sizes = {n for _, _, n in plan["plan"]}
     assert max(sizes) - min(sizes) <= 1
+
+
+# ---- DSV41_FZTAIL_DSPO: the dispatch program joins the router + shared-expert program, one per chip
+
+
+def _cs(*cores):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cores])
+
+
+class _DMesh:
+    shape = (4, 8)
+
+    def __init__(self, cls_of):
+        self.cls_of = cls_of
+
+    def get_optimal_dram_bank_to_logical_worker_assignment(self, noc, coord=None):
+        cores = self.cls_of(int(coord[0]), int(coord[1])) if coord is not None else self.cls_of(0, 0)
+        return {b: ttnn.CoreCoord(x, y) for b, (x, y) in enumerate(cores)}
+
+    def worker_core_from_logical_core(self, c):
+        return ttnn.CoreCoord(c.x + 100, c.y + 200)
+
+    def compute_with_storage_grid_size(self):
+        return _G()
+
+
+class _DGate:
+    def __init__(self):
+        self.dones = []
+
+    def fused2_s(self):
+        return 5
+
+    def fused2_program(self, h, cores, signal=None, outs=None, done=None, **kw):
+        self.dones.append(done)
+        k = ttnn.KernelDescriptor(
+            kernel_source="router_fused_writer.cpp",
+            core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores]),
+            compile_time_args=[],
+            runtime_args=ttnn.RuntimeArgs(),
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        p = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[])
+        p.custom_program_hash = 11
+        return p, ["x"], ("w", "i")
+
+
+class _DSk:
+    w01, w2 = "w01", "w2"
+
+    def __init__(self, md):
+        self.md = md
+
+    def _program(self, cores, h, MT, out, wait=None):
+        k = ttnn.KernelDescriptor(
+            kernel_source="sk_reader.cpp",
+            core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores]),
+            compile_time_args=[],
+            runtime_args=ttnn.RuntimeArgs(),
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        p = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[])
+        p.custom_program_hash = 22
+        return p
+
+
+class _DDec:
+    def __init__(self):
+        self.marked = None
+
+    def dspo_descriptor(self, x, w, i, wc):
+        self.wc = [(c.x, c.y) for r in wc.ranges() for c in [r.start]]
+        m = ttnn.MeshProgramDescriptor()
+        for r in range(4):
+            for c in range(8):
+                rd = ttnn.KernelDescriptor(
+                    kernel_source="ttnn/cpp/x/kernels/dataflow/reader_all_to_all_dispatch_metadata.cpp",
+                    core_ranges=_cs(*self.wc[:2]),
+                    compile_time_args=[r, c],
+                    runtime_args=ttnn.RuntimeArgs(),
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+                wr = ttnn.KernelDescriptor(
+                    kernel_source="ttnn/cpp/x/kernels/dataflow/writer_all_to_all_dispatch_metadata.cpp",
+                    core_ranges=_cs(*self.wc[:2]),
+                    compile_time_args=[r, c],
+                    runtime_args=ttnn.RuntimeArgs(),
+                    config=ttnn.WriterConfigDescriptor(),
+                )
+                sems = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, _cs(*self.wc[:2]), 0)]
+                m[
+                    ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(r, c), ttnn.MeshCoordinate(r, c))
+                ] = ttnn.ProgramDescriptor(kernels=[rd, wr], semaphores=sems, cbs=[])
+        return m, ["xt", "map", "o0", "o1", "o2"]
+
+    def dspo_mark(self, x, w, i):
+        self.marked = (x, w, i)
+
+
+@pytest.mark.parametrize("place", ["0", "1"])
+def test_dspo_one_program_per_chip(monkeypatch, place):
+    from models.demos.blackhole.deepseek_v41_flash.tests.test_bank_place_cpu import A, B
+    from models.demos.blackhole.deepseek_v41_flash.tt import bank_place as BP
+    from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
+
+    monkeypatch.setenv("DSV41_DENSE_PLACE", place)
+    monkeypatch.setenv("DSV41_ROUTER_SHARED_SEQ", "1")
+    monkeypatch.setenv("DSV41_ROUTER_LAYOUT", "wide")
+    monkeypatch.delenv("DSV41_KF_TAIL_RPF", raising=False)
+    monkeypatch.setattr(BP, "front_cores", lambda md: [ttnn.CoreCoord(x, y) for x, y in A])
+    BP._CHIPS.clear()
+    CD._PENDING.clear()
+    seen = []
+    monkeypatch.setattr(ttnn, "generic_op", lambda io, prog: seen.append((io, prog)))
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", lambda *a, **k: "out")
+    md = _DMesh(lambda r, c: A if c < 3 else B)
+    gate, sk, dec = _DGate(), _DSk(md), _DDec()
+    part, routs = RS.run(gate, sk, "h", 8, dspo=(dec, "xtok"))
+    assert part == "out" and routs == ("w", "i") and dec.marked == ("xtok", "w", "i")
+    assert len(seen) == 1
+    io, mpd = seen[0]
+    assert io == ["x", "w01", "w2", "out", "xt", "map", "o0", "o1", "o2"]
+    progs = list(mpd)
+    assert len(progs) == 32
+    rc = {(c.x, c.y) for c in RS.router_cores(5)}
+    for rng, p in progs:
+        r, c = (int(v) for v in __import__("re").search(r"\[(\d+), (\d+)\]", repr(rng)).groups())
+        bank = set(A if (place == "0" or c < 3) else B)
+        k_src = [str(k.kernel_source) for k in p.kernels]
+        rd = [k for k in p.kernels if "reader_all_to_all_dispatch_metadata" in str(k.kernel_source)][0]
+        assert list(rd.compile_time_args) == [r, c]  # this chip's own dispatch program
+        d = dict(rd.defines)
+        assert d["DSPO_N"] == "8"
+        sem = int(d["DSPO_SEM"])
+        assert sem != 0  # not the dispatch's own semaphore
+        dcores = {(x, y) for x, y in dec.wc[:2]}
+        assert not dcores & (rc | bank)
+        assert any(s.id == sem for s in p.semaphores)
+        assert "sk_reader.cpp" in k_src and "router_fused_writer.cpp" in k_src
+    # every router build of the merged path signals the two dispatch reader cores (NOC coordinates) on that semaphore
+    builds = [d for d in gate.dones if d is not None]
+    assert builds and all(
+        sorted((q.x, q.y) for q in d[0]) == sorted((x + 100, y + 200) for x, y in dec.wc[:2]) for d in builds
+    )
