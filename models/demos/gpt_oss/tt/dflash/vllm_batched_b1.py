@@ -14,7 +14,6 @@ import ttnn
 from .vllm import K, RetainedProposal
 from .vllm_batched_config import (
     B1_DEVIN,
-    B1_ROWS,
     B1_V4,
     B1_V4_T,
     B1TAB,

@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Batched DFlash (vllm_batched.py) settings: the DFLASH_* environment variables every vllm_batched_* module reads,
-read once at import, and the plugin / vLLM patches some of them install at import
-(DFLASH_LOOKAHEAD)."""
+read once at import, and the vLLM InputBatch patch DFLASH_FASTADD installs."""
 
 import os
 
@@ -107,18 +106,6 @@ RELSNAP = os.environ.get("DFLASH_SWR_RELSNAP", "0") == "1"
 EARLY = os.environ.get("DFLASH_EARLY", "1") == "1"
 EARLY_B2 = os.environ.get("DFLASH_EARLY_B2", "1") == "1"  # (EARLY) relaunch a finished two-user pair as a pair
 NPIDX = os.environ.get("DFLASH_NPIDX", "0") == "1"  # prompt-lookup index as a numpy hash array (_KeyIdx)
-if int(os.environ.get("DFLASH_LOOKAHEAD", "0") or 0) > 0:
-    try:
-        import vllm_tt_plugin.scheduler as _tts
-
-        if not getattr(_tts, "_dflash_lookahead", False):
-            _orig_sla = _tts.spec_lookahead_tokens
-            _tts.spec_lookahead_tokens = lambda plan, n, m: max(
-                _orig_sla(plan, n, m), int(os.environ["DFLASH_LOOKAHEAD"])
-            )
-            _tts._dflash_lookahead = True
-    except Exception as _e:
-        print(f"DFLASH_LOOKAHEAD patch failed: {_e!r}", flush=True)
 # lookup rounds skip the draft (~4.9 vs ~5.7 ms): take one when its tokens per round beat GATE x the drafter's
 BA_SORT = os.environ.get("DFLASH_BA_SORT", "1") == "1"  # compacted lane rows by position, longest first
 COMPACT = os.environ.get("DFLASH_COMPACT", "1") == "1"  # batched rounds pack the live rows into the smallest lane
