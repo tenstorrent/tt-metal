@@ -133,9 +133,30 @@ PipePlan plan_pipe(const PipeShape& s) {
         const double shard_b = double(s.MR) * s.KB * s.a_tb;
         const double pkts = std::ceil(shard_b / noc::PKT_MAX);
         const double step = std::max(pkts * noc::C_ISS_FLOOR, shard_b / noc::LINK_B + pkts);
-        in0_cyc = rt + s.R * step;
-        res_cyc = s.ring_order ? rt + std::max(step + comp, s.R * step + c_block) + pack
-                               : rt + std::max((s.R - 1) * step + comp, s.R * step + c_block) + pack;
+        // GCB6: R (R - 1) shard replies cross the ring's links at once: the busiest link (g_link_b, from the routes)
+        // carries them at a flit per cycle, so the gather lasts at least that long (Galaxy 293450 tg_ff2: 15-20 k
+        // cycles where R steps are 3.9 k)
+        const double g_all = std::max(double(s.R) * step, s.g_link_b / noc::LINK_B);
+        in0_cyc = rt + g_all;
+        res_cyc = s.ring_order ? rt + std::max(step + comp, g_all + c_block) + pack
+                               : rt + std::max(g_all * (s.R - 1) / s.R + comp, g_all + c_block) + pack;
+        // GCB6 GMC (K order, the ring one rectangle): one sender reads the shards in K order (its NIU: R shards in) and
+        // multicasts each behind its read with the landed count (mc_unlinked + a 4 B mc_packet to R - 1 destinations,
+        // mc_hops to the far corner): shard 0 lands everywhere after one read and one multicast
+        if (!s.ring_order && s.n_rects == 1 && s.R >= 2 && s.mc_hops > 0) {
+            const double H = double(s.mc_hops);
+            const double mcb = noc::mc_unlinked(shard_b, H, double(s.R - 1)) +
+                               noc::mc_packet(4.0, H, double(s.R - 1), true, false);
+            const double gm_all = rt + std::max(double(s.R) * step + mcb, double(s.R) * mcb) + noc::lat_oneway(H);
+            const double gm0 = rt + step + mcb + noc::lat_oneway(H);
+            const double gm_res = std::max(gm0 + comp, gm_all + c_block) + pack;
+            const bool take = s.force_gmc >= 0 ? s.force_gmc == 1 : (gm_res <= res_cyc && gm_all <= in0_cyc);
+            if (take) {
+                p.in0_gmc = 1;
+                in0_cyc = gm_all;
+                res_cyc = gm_res;
+            }
+        }
     } else if (s.in0_stream) {
         // GCB4 streamed activation (M x K over L1): every worker reads all NB blocks itself, one at a time into a
         // two-block ring, at its NIU's rate (MODE 1: a read per tile; MODE 0: a read per (block, row, shard run));

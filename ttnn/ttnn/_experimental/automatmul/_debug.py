@@ -192,6 +192,8 @@ ones this package applies (the ops' arguments):
                       blocks (the race test must fail with it; never for use)
   PIPE_GKORD=1        C++ (GCB6): gather_in0 K order (stream_in1=False): every ring core reads shard 0 first (K-order
                       reads) instead of its own neighbour first (the A/B of the ring cores' first block)
+  PIPE_GMC=0|1        C++ (GCB6, DESIGN.md 2.88): gather_in0 K order's activation: 1 the sender's multicast of the shards
+                      (GMC; the ring one rectangle), 0 the direct gather; default by price (the A/B)
   PIPE_NOBLKZ=1       C++ (GCB6): the pipe programs' compute without its per-block profiler zones (C_W0 / C_W1), so a
                       profiled run's kernel spans compare with tt-metal's (profiling only)
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
@@ -216,7 +218,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "A
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
-                   "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_NOBLKZ", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
+                   "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_NOBLKZ", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
                    "CCL_ROW4"})
 
 

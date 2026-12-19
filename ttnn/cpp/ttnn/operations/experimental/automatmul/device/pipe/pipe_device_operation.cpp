@@ -36,6 +36,7 @@
 #include "../amm_hw.hpp"
 #include "../amm_unary.hpp"
 #include "../model/call_path.hpp"
+#include "../model/noc.hpp"
 #include "../amm_lock_scheme.hpp"
 #include "../arg_tables.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -44,6 +45,7 @@ namespace ttnn::experimental::prim::automatmul::pipe {
 
 using namespace tt::tt_metal;
 namespace metal_exp = tt::tt_metal::experimental;
+namespace anoc = ttnn::experimental::prim::automatmul::noc;
 
 namespace {
 
@@ -176,7 +178,7 @@ std::vector<uint32_t> in0_crt(const PipeParams& a, ttnn::MeshDevice* dev) {
         v.push_back(uint32_t(n.x));
         v.push_back(uint32_t(n.y));
     }
-    if (a.plan.in0_direct == 2) {  // GCB6 MCAST: the rectangle for the kernel's NoC (sender's corner first), the sender
+    if (a.plan.in0_direct == 2 || a.plan.in0_gmc) {  // GCB6 MCAST / GMC: the rectangle (sender's corner first), sender
         const auto m = mcast_geom(a.workers, dev, in0_noc1());
         v.insert(v.end(), {m.x0, m.y0, m.x1, m.y1, m.sender});
     }
@@ -191,9 +193,41 @@ std::vector<uint32_t> in1_rt(const PipeParams& a, uint32_t i, uint32_t o_addr, u
 }
 
 uint32_t nsem(const PipeParams& a) {
+    if (a.shape.form == PipeForm::Gather) {
+        return a.plan.in0_gmc ? 1u : 0u;  // GCB6 GMC: the landed count
+    }
     return (a.shape.form == PipeForm::Mcast && a.shape.in0 == In0Src::Interleaved && !a.shape.in0_stream)
                ? (a.shape.R + 31) / 32
                : 0u;
+}
+
+// GCB6 (DESIGN.md 2.88): the busiest link of the gather_in0 direct gather (reader i reads shard (i + j) % R, or j with
+// PIPE_GKORD, from its owner: R (R - 1) replies of shard_b), bytes on the column model's routes (noc::Die, harvest-free:
+// the 12-17 decision) for the gather kernel's NoC; 0 when a ring core lies outside the model's columns
+double gather_link_bytes(const std::vector<CoreCoord>& ring, double shard_b, int noc_id) {
+    const anoc::Die die;
+    std::map<anoc::Link, double> load;
+    for (const auto& c : ring) {
+        if (int(c.x) >= die.gx || int(c.y) >= die.gy) {
+            return 0.0;
+        }
+    }
+    for (size_t i = 0; i < ring.size(); ++i) {
+        for (size_t k = 0; k < ring.size(); ++k) {
+            if (k == i) {
+                continue;
+            }
+            const auto src = die.phys(int(ring[k].x), int(ring[k].y)), dst = die.phys(int(ring[i].x), int(ring[i].y));
+            for (const auto& l : anoc::route(noc_id, src, dst)) {
+                load[l] += shard_b;
+            }
+        }
+    }
+    double mx = 0;
+    for (const auto& [l, b] : load) {
+        mx = std::max(mx, b);
+    }
+    return mx;
 }
 
 // The program as a descriptor (the audit's form; the spec is lowered from it). Buffers are not attached (the output
@@ -279,6 +313,11 @@ ProgramDescriptor build_descriptor(
         k0.compile_time_args = {kIn0, s.R, s.MR * s.KB * s.a_tb, s.MR * s.KB};
         if (s.ring_order) {
             k0.defines.emplace_back("AMM_IN0_ROT", "1");
+        } else if (p.in0_gmc) {
+            k0.defines.emplace_back("AMM_IN0_GMC", "1");  // GCB6: the sender's multicast of the shards (K order)
+            if (debug::get("PIPE_MCPLANT") == std::optional<std::string>("1")) {
+                k0.defines.emplace_back("AMM_IN0_MCPLANT", "8000");  // GCB6 race hook (the check must fail)
+            }
         } else if (debug::get("PIPE_GKORD") == std::optional<std::string>("1")) {
             k0.defines.emplace_back("AMM_IN0_KORD", "1");  // GCB6 A/B hook: the K-order gather reads shard 0 first
         }
@@ -844,8 +883,11 @@ Tensor pipe_matmul(
         const CoreRangeSet recv = metal_exp::GetPrefetcherPipeReceiverCores(ttnn::prefetcher_pipe_refs(pipes));
         const CoreRangeSet wk = cores_of(workers);
         s.n_rects = uint32_t(std::max<size_t>(1, wk.ranges().size()));
-        if (!call.gather && s.n_rects == 1 && workers.size() >= 2) {  // GCB6: the activation multicast's reach
+        if (s.n_rects == 1 && workers.size() >= 2) {  // GCB6: the activation multicast's reach (MCAST / GMC)
             s.mc_hops = std::max(1u, mcast_geom(workers, dev, in0_noc1()).hops);
+        }
+        if (call.gather) {  // GCB6: the direct gather's busiest link
+            s.g_link_b = gather_link_bytes(workers, double(s.MR) * s.KB * s.a_tb, in0_noc1() ? 1 : 0);
         }
         if (recv.num_cores() != wk.num_cores() || !recv.contains(wk)) {
             refuse("the pipes' receivers " + recv.str() + " must be exactly the " + std::to_string(workers.size()) +
@@ -959,6 +1001,9 @@ Tensor pipe_matmul(
     }
     // a generic unary op (KEY:UNARY:..., the package's form of an activation tt-metal does not fuse) keeps its key
     s.epi.act = hw::is_unary_key(key) ? key : hw::act_variant(key, s.epi.odt, act_exact);
+    if (const auto m = debug::get("PIPE_GMC"); m.has_value()) {  // GCB6 A/B hook: gather_in0 K order's multicast
+        s.force_gmc = *m == "1" ? 1 : 0;
+    }
     if (const auto m = debug::get("PIPE_IN0MODE"); m.has_value()) {  // GCB6 A/B hook: the activation path forced
         s.force_in0 = *m == "peer" ? 0 : *m == "direct" ? 1 : *m == "mcast" ? 2 : -1;
         if (s.force_in0 < 0) {
@@ -1022,7 +1067,8 @@ Tensor pipe_matmul(
                        uint64_t(attrs.plan.sbw), uint64_t(attrs.plan.win), uint64_t(attrs.fabric),
                        uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows), uint64_t(s.in0_stream),
                        uint64_t(s.in0_tr), uint64_t(s.rpb), uint64_t(attrs.plan.in0_direct), uint64_t(s.n_rects), uint64_t(attrs.plan.in0_win),
-                       uint64_t(attrs.plan.in0_mcg), uint64_t(s.mc_hops)}) {
+                       uint64_t(attrs.plan.in0_mcg), uint64_t(s.mc_hops),
+                       uint64_t(attrs.plan.in0_gmc)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {

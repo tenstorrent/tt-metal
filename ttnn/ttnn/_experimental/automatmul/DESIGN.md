@@ -14513,8 +14513,18 @@ and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6`
   included. So an activation automatmul routes after the pipe program (LGAMMA: one in-place unary_chain) has no
   tt-metal counterpart over pipes: beyond tt, and the route is allowed. untilize_out with that route runs tiled, then
   ttnn.to_layout; tt-metal's untilize_out over pipes is wrong (PCC 0.033 interleaved, 0.503 gather_in0, QB2 292978),
-  so that route is beyond tt as well (SUPPORT_MATRIX). Device check: ttacc6 in the Galaxy round (LGAMMA as fused_activation
-  and as activation= on mcast_in0 / gather_in0, SOFTPLUS / SIGMOID / TANH accepted-type controls, matmul untilize_out).
+  so that route is beyond tt as well (SUPPORT_MATRIX). Device check, ttacc6 (Galaxy 295567, a09u14, tree 8f36838eb42;
+  ttacc.py, one subprocess per consumer):
+  - tt-metal refuses LGAMMA as fused_activation, on mcast_in0 sharded / interleaved and on gather_in0 (TT_THROW at
+    matmul_utilities.hpp:392). It refuses activation="lgamma" too (unary_op_utils.cpp:1208).
+  - All ten KernelActivation types as fused_activation (GELU, GELU_TANH, TANH, SILU, RELU6, SIGMOID, HARDSIGMOID,
+    HARDTANH, SELU, SOFTPLUS) run on both consumers. The forms vary between mcast_in0 and gather_in0, sharded and
+    interleaved. PCC vs torch is equal to the 7th digit: 0.99992-0.999994 by op. In automatmul every one is fused in the
+    pipe program's epilogue (pack-thread AMM_SFPU_ACT, as dense), with none routed after: _split_act keeps RELU / SWIGLU
+    / the ten as the fused activation. NAT17's _UNARY_AFTER is LGAMMA only.
+  - This tree predates NAT17 P2 and fuses LGAMMA's one-tile SFPU form in the program: PCC 0.9858 (wrong, NAT13-1's
+    finding). P2 (item 49) routes it after; this branch takes P2 at its merge.
+  - ttnn.matmul untilize_out over pipes (interleaved): tt-metal PCC 0.0326, automatmul 0.999996 (as QB2 292978).
 
 **Attribution (zone stamps; GCB5's profiles re-read; scratchpad/gcb6/tools zk.py / zwb.py / zcore2.py).**
 - Calls are aligned per core by their BRISC-FW zones. A traced call's FW zone opens on the preloaded launch, before the
