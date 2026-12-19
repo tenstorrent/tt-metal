@@ -13,11 +13,12 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
-from .profiles import CONVERSATION, DECODE_AUX, MILLION, PROFILES, STANDARD
+from .profiles import DECODE_AUX, EXTENDED, MILLION, PROFILES, STANDARD
 
 DEFAULT_ROOT = Path(os.environ.get("TT_METAL_HOME", Path(__file__).resolve().parents[4])) / "models/autoports/nemochonk"
 GPQA = ("gpqa10", "gpqa198")
 SWE = ("swe-short", "swe100")
+SESSIONS = ("conversation", "extended")
 ACTIONS = {
     "serve": tuple(PROFILES),
     "http": ("standard", "million"),
@@ -31,9 +32,9 @@ ACTIONS = {
     "carry": ("million",),
     "api": ("standard",),
     "probe": ("standard",),
-    "stagger": ("conversation",),
-    "turns": ("conversation",),
-    **{key: ("conversation",) for key in SWE},
+    "stagger": SESSIONS,
+    "turns": SESSIONS,
+    **{key: SESSIONS for key in SWE},
     **{key: ("standard", "conversation") for key in GPQA},
 }
 
@@ -61,7 +62,7 @@ def options(argv=None):
         p.error("--port applies to serve")
     if a.action == "turns" and not a.load_log:
         p.error("turns needs --load-log from an SWE job")
-    if a.load_log and (a.action not in ("accuracy", "turns", "stagger") or a.profile != "conversation"):
+    if a.load_log and (a.action not in ("accuracy", "turns", "stagger") or a.profile not in SESSIONS):
         p.error("--load-log needs a conversation replay")
     return a
 
@@ -102,7 +103,7 @@ def command(a):
                 args += [
                     "--capture-turns",
                     "--swe-workers",
-                    "12",
+                    "13" if profile == EXTENDED else "12",
                     "--swe-images",
                     str(harness / "repair-r2" / "swe100-astra-r2.json"),
                 ]
@@ -150,7 +151,7 @@ def command(a):
         measurement = [str(gold / "long_1048064"), "--carry-dir", str(gold / "long_carry")]
     else:
         assert action == "accuracy"
-        if profile == CONVERSATION:
+        if profile.snapshots:
             kind = "session"
         measurement = [str(gold / name) for name in ("short", "long_32768", "agent_33811")] + replay
     if a.concurrent:

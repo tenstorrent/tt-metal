@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from ..tt.cache_size import feature_flags
 from . import launch, offline, release, spec_sweep
-from .profiles import CONVERSATION, MILLION, PROFILES
+from .profiles import CONVERSATION, EXTENDED, MILLION, PROFILES
 from .sweep import flags
 
 
@@ -98,9 +98,22 @@ class Release(unittest.TestCase):
             self.assertEqual((opt.users, opt.context, opt.kv_tokens), (profile.users, profile.context, profile.kv))
             self.assertEqual(opt.prefix_slots, profile.snapshots)
             self.assertEqual(bool(opt.bf16_million), profile == MILLION)
-            self.assertEqual(bool(opt.conversation_pool), profile == CONVERSATION)
+            self.assertEqual(bool(opt.conversation_pool), profile in (CONVERSATION, EXTENDED))
             self.assertEqual(profile.arena.slots, profile.kv + profile.users * 32)
             self.assertFalse(profile.arena.compact)
+
+    def test_extended_session(self):
+        self.assertEqual(EXTENDED.context, 245760)
+        self.assertEqual(EXTENDED.kv, 983040)
+        self.assertEqual(EXTENDED.snapshots, 32)
+        for name in ("conversation", "extended"):
+            mod, cmd = release.command(release.options(["accuracy", "--profile", name, "--load-log", "/example"]))
+            self.assertEqual((mod, cmd[0]), ("offline", "session"))
+            self.assertIn("--turn-count", cmd)
+            self.assertEqual(cmd[cmd.index("--turn-count") + 1], "5")
+            self.assertEqual("--extended-route" in cmd, name == "extended")
+        for action in ("accuracy", "serve", "turns", "stagger", *release.SWE):
+            self.assertIn("extended", release.ACTIONS[action])
 
     def test_inline_checkpoint(self):
         argv = CONVERSATION.server() + ["--prefix-inline"]
@@ -203,7 +216,7 @@ class Release(unittest.TestCase):
             for name in profiles:
                 with self.subTest(action=action, profile=name):
                     argv = [action, "--profile", name]
-                    if name == "conversation" and action in ("stagger", "turns", "accuracy"):
+                    if name in ("conversation", "extended") and action in ("stagger", "turns", "accuracy"):
                         argv.extend(["--load-log", "/example"])
                     mod, command = release.command(release.options(argv))
                     if mod == "launch":
@@ -227,7 +240,9 @@ class Release(unittest.TestCase):
                             from .evaluate import task_defaults
 
                             task_defaults(obj)
-                            self.assertEqual(obj.swe_workers, 12 if action == "swe100" else None)
+                            self.assertEqual(
+                                obj.swe_workers, (13 if name == "extended" else 12) if action == "swe100" else None
+                            )
                         launch_flags = flags(obj)
                         if getattr(obj, "prefix_slots", 0):
                             launch_flags.extend(["--prefix-slots", str(obj.prefix_slots)])

@@ -116,4 +116,4 @@ STANDARD = Profile("standard", 16, 73728, 589312)
 CONVERSATION = Profile("conversation", 16, 131072, 983040, 32)
 EXTENDED = Profile("extended", 16, ExtendedConversationPool.length, ExtendedConversationPool.token_count, 32)
 MILLION = Profile("million", 1, 1048576, 1048576)
-PROFILES = {p.name: p for p in (STANDARD, CONVERSATION, MILLION)}
+PROFILES = {p.name: p for p in (STANDARD, CONVERSATION, EXTENDED, MILLION)}

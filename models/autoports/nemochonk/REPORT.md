@@ -1,4 +1,4 @@
-Current item: Ragged 16-user full KV capacity and cold replay | Started 2026-12-19T07:41:17Z | Next: Review expert and DSA trial results as the board queue advances | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
+Current item: Assess ordered append in the DSA mask reader | Started 2026-12-19T07:45:39Z | Next: Check T4096 sender isolation and tooling accuracy | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1891,3 +1891,13 @@ Parallel efforts. T4096 pair and unequal boundary agents took .317 h combined. A
 Use one 245631-token request plus fifteen 49023-token requests, each allowed 129 outputs. With prompt + output exactly 983040 positions, every usable page must fit. Cold serial baseline, then all together using one saved recurrent boundary per prompt. Expect 980480 restored positions and 496 newly computed rows on the warm wave. Check counts, 2064 output IDs individually, preemption counter, all sixteen active, device samples and residency. No synthetic allocation beyond the release arena. At .11–.16 ms per token expect 108–157 s of cold prefill plus 16–21 s decode and 2–4 s warm after startup. Forecast .10 h device. Host dry run checks all sixteen first pages distinct and lengths per request. Host .04 h vs .14 for setup and calibration.
 
 GDP BFP8_B alone with protected V plus BF16 head input and BFP8_B weights .001954/.007913 KL 128/128. Two writes and projection operands plus head approximation .002718/.011689 126/128, with GDP compression .002909/.012707 128/128. These component effects are non-additive. CPU studies leave live full protection controls necessary.
+
+#### 07:44 UTC • Extended sessions and expert handoff
+
+349 + 8 host checks. 1797665924 at 32K, extended pool with 16 slots active in the largest bucket. 512/512 complete logit rows equal accepted and cold. KL .002027/.004116, top1 98.13%. Also all 2560 rotating positions exact across 2/4/8/9/16 active users. Expose opt-in extended profile on the session entry points for validation. Keep the 131072 profile unchanged. Estimate .06 h including host tests, expect no direct speed change except admitting longer queries. SWE100 with this geometry admits 13 workers per prior sizing.
+
+1797666108 (70e153ba549), .041 h elapsed. For B16 32768-marker comparison with row12_tall and depths 4/3, feedback control/stage4/stage6/repeat 19.9001/19.8813/20.0320/19.8884 ms. Exact logits, IDs and route histories across all comparisons. Paired sums saved 4.26/−133.19 µs for depth 4/6 across 28 edges versus .237 ms upper opportunity at 6. Forward alone lost 13.07/212.12 µs. Drop both early GDP schedules. No change to attribution of useful bytes.
+
+CPU perturbations 07:33:24–07:42:16 .148 h elapsed for seven, .019/.019/.018/.022/.018/.020/.027 h individually. All three rounding modes plus GDP and head compression, .002277/.010458, 126/128 on tool-control. Same internal approximation with exact head .002303/.010976. In isolation BF16 inputs and BFP8_B head .000039/.000157. Prioritize upstream. No relaxation of accuracy requirements.
+
+07:45 UTC. 350 + 8 host tests passed, .017 h. Extended profile exposed for explicit sessions and SWE, existing defaults unchanged. Additional GDP prompt structural study in parallel, estimate 1–3 h, aim at least 6 ms per T4096. For ordered append, measured 5.990 µs/query stream of which up to 1.17 µs/query in candidate service, near 1.27 µs with faster scanning and larger credits. Forecast .2–.5 µs/query at 811008 depending on burstiness. Compare 1797652907 and 1797666257.
