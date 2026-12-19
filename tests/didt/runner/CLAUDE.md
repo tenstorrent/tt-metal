@@ -119,6 +119,8 @@ Read by the tests the runner launches, never imported by `runner/`:
 - Today: daily `throttle` (`TT_MM_THROTTLE_PERF=5`), then `pin_core`; weekly and install `throttle` on a hang,
   then `vf_sweep` on every `nd_report` pytest step; `throttle_hang` on `each_chip` steps. `nd:mla-soak`
   (`mla_determinism`) has none: no OpTestBase ND lines to sweep, and config validation refuses fallbacks on it.
+  `nd:stage` has none either: it runs its own `generic_op` kernels, which the matmul throttle and the OpTestBase
+  VF sweep do not reach.
 - `pin_core`: each failing device of the first attempt (hung, or with ND data) reruns alone via the step's `pin_id`
   with `DIDT_DEVICE_ID=<dev>`, at twice the iterations and at least the original attempt's loop time
   (`DIDT_MIN_LOOP_SECONDS`, honoured by `op_test_base.run_op_test`; read from the original log's iteration debug
