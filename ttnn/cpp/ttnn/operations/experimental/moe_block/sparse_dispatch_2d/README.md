@@ -81,36 +81,75 @@ There is no BF16 reconstruction between dispatch and the expert. Quantization is
 relative to BF16. The correctness check compares expert and block outputs against the
 same BFP8 conversion in the original injector.
 
-#### How a row fits in a tile
+#### From one row to a transport tile
 
-Each worker feeds consecutive values of **one token** to the native packer. A full tile
-holds 1,024 values from that row. Its four faces contain 64 groups of 16 adjacent values.
-Each group has its own exponent. No other token participates in the conversion.
+The head writes one contiguous BF16 row per token. A worker reads a piece of that row
+into L1. Every 2,048 bytes already fit a tile slot. The [codec](device/kernels/compute/sparse_dispatch_2d_codec.cpp)
+runs one `copy_tile` into destination registers and one `pack_tile` to BFP8_b per slot.
+It needs no transpose, SFPU arithmetic or other tokens.
 
-```text
-one BF16 row        [values 0..1023] [values 1024..2047] ...
-one BFP8_b tile     [64 exponent bytes][1,024 sign and magnitude bytes]
-receiver            write packed pieces into a global P-byte page
-expert injector     gather rows by expert, then tilize for matrix multiplication
-```
+| Layout | Contents of one full tile |
+|---|---|
+| Source in L1 | 1,024 adjacent BF16 features of one token, in four consecutive 256-value faces |
+| Packed row | 64 exponent bytes followed by 1,024 sign-and-magnitude bytes |
+| Expert matrix | 32 selected tokens × 32 adjacent features, stored as four 16 × 16 faces |
 
-The native packer rounds each value to E8M6 before rounding at the group's shared exponent.
-For example, with a group maximum of 1.0, 38.25/64 becomes 38.5/64 and then 39/64.
-Rounding directly would produce 38/64. The expert reader preserves the exponent groups when assembling compute tiles.
+The first 32 features occupy two consecutive rows of the first source face.
+Each group of 16 features shares its largest exponent. The native packer rounds each
+value to E8M6 before rounding at that shared exponent. For example, with a group maximum
+of 1.0, 38.25/64 becomes 38.5/64 and then 39/64. Rounding directly would produce 38/64.
+Dispatch preserves the expert's BFP8_b inputs. This conversion discards BF16 precision.
 
-Each piece travels in one fabric packet. If the packed row fits the configured payload,
-the owner sends the entire row. Otherwise it splits at the midpoint, which must be a
-whole-tile boundary. Both halves must fit. For instance, a GLM row contains six tiles
-and travels in two packets of 3,264 bytes each. A Kimi row ends in a half tile, so the
-last tile contributes 64 exponent bytes and 512 mantissa bytes.
+Kimi K3.1 has 3,584 routed features. Its four copy/pack pairs produce three full tiles
+and a final slot with only two live faces. L1 holds 4 × 1,088 = 4,352 bytes. The last
+slot contributes its entire 64-byte exponent area and just 512 value bytes to the
+packet and DRAM page, so both carry 3 × 1,088 + 576 = **3,840 data bytes**.
 
-| Model | Values per row | Raw bytes | BFP8 bytes | Payload bytes | Packets per encoded row |
-|---|---:|---:|---:|---:|---:|
-| Kimi K3 and K3.1 | 3,584 | 7,168 | 3,840 | 7,232 | 1 |
-| DeepSeek V4.1 Flash | 5,120 | 10,240 | 5,440 | 10,304 | 1 |
-| GLM 5.3 and Mistral Large 4 stage | 6,144 | 12,288 | 6,528 | 6,208 | 2 |
-| MiniMax M3 and Mistral Large 4 whole mesh | 6,144 | 12,288 | 6,528 | 12,352 | 1 |
-| MiniMax M4 | 7,168 | 14,336 | 7,616 | 14,400 | 1 |
+#### Fabric bytes per token per forwarding hop
+
+The [port writer](device/kernels/dataflow/sparse_dispatch_2d_port_writer.cpp) sends the
+actual payload length. If the row exceeds the configured limit it splits at the midpoint,
+which must fall on a whole-tile boundary. Both pieces must fit. Each packet in the tested
+Blackhole 2D builds adds a 96-byte `HybridMeshPacketHeaderT<36>`.
+
+| Model | Features | Transport tiles | Payload limit | Payload sent | Packets including headers | Total per hop |
+|---|---:|---:|---:|---:|---:|---:|
+| Kimi K3 and K3.1 | 3,584 | 3½ | 7,232 B | 1 × 3,840 B | 1 × 3,936 B | 3,936 B |
+| DeepSeek V4.1 Flash | 5,120 | 5 | 10,304 B | 1 × 5,440 B | 1 × 5,536 B | 5,536 B |
+| GLM 5.3 and Mistral Large 4 stage | 6,144 | 6 | 6,208 B | 2 × 3,264 B | 2 × 3,360 B | 6,720 B |
+| MiniMax M3 and Mistral Large 4 whole mesh | 6,144 | 6 | 12,352 B | 1 × 6,528 B | 1 × 6,624 B | 6,624 B |
+| MiniMax M4 | 7,168 | 7 | 14,400 B | 1 × 7,616 B | 1 × 7,712 B | 7,712 B |
+
+Local delivery sends no fabric packets. Each forwarding link carries the row again.
+Totals exclude control traffic, acknowledgments and physical link framing.
+
+#### From packed rows to expert matrix tiles
+
+The [expert reader](../flat_routed_expert/device/kernels/x_injector_reader.cpp) gathers
+the same feature segment from up to 32 token pages selected for one expert. It issues
+two reads per live row per segment into separate L1 planes. The value plane has a
+1,024-byte row stride. Each row of the exponent plane reserves 64 bytes, one per
+group of 16 values.
+
+- GLM gathers six 1,024-feature segments, reading 6 × (64 + 1,024) = 6,528 bytes per row.
+- Kimi gathers seven 512-feature segments, reading 7 × (32 + 512) = 3,808 bytes per row.
+  Its 3,840-byte DRAM page includes 32 unused exponent bytes in the last partial tile.
+  The reader skips those bytes and reads each live exponent only once.
+
+For each half tile the reader copies 32 exponent bytes into the matching half of the
+L1 slot. The lower half uses offset 0 at both ends and the upper half uses offset 32.
+This keeps the source and destination addresses congruent modulo 64 for Blackhole
+DRAM reads and preserves the hardware tilizer's layout.
+
+The [fast tilizer](../flat_routed_expert/device/kernels/x_injector_tilize_compute.cpp)
+unpacks the planes and repacks four compute tiles at a time. In the first output tile,
+each token contributes features 0–15 to the left face and 16–31 to the right face.
+Token positions 0–15 fill the upper faces and 16–31 fill the lower faces. The exponent
+groups stay intact. No BF16 intermediate goes back to DRAM.
+
+Across the full width, each group of 32 routed tokens produces **112 compute tiles for
+Kimi** or **192 for GLM**. Only the source row pieces travel over fabric.
+
 
 #### Overlap and completion
 

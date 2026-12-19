@@ -129,18 +129,19 @@ void kernel_main() {
                     const uint32_t live = r0 >= count ? 0 : (count - r0 < 32 ? count - r0 : 32);
                     const auto* indices = idx + m * gathered_tiles;
                     if constexpr (packed) {
-                        // The NoC requires aligned 64 B exponent reads even for a half tile.
-                        // Lay out the planes separately so the unpacker can step through columns.
+                        // Each exponent covers 16 values. Use the same offset in DRAM and L1
+                        // so half-tile reads preserve the unpacker's 64-byte exponent stride.
+                        constexpr uint32_t values = sbt * rows::kColumns;
                         const uint32_t start = j * sbt;
                         const uint32_t at = (start / rows::kColumns) * rows::kBfpTile;
                         const uint32_t half = (start % rows::kColumns) * rows::kColumns;
+                        const uint32_t exponents = dst + half / 16;
                         const uint32_t mantissas = dst + gathered_tiles * rows::kBfpExponents + half;
                         const auto fetch = [&](uint32_t r, uint64_t addr) {
-                            noc_async_read_one_packet(addr, dst + r * rows::kBfpExponents, rows::kBfpExponents);
                             noc_async_read_one_packet(
-                                addr + rows::kBfpExponents + half,
-                                mantissas + r * rows::kMantissas,
-                                sbt * rows::kColumns);
+                                addr + half / 16, exponents + r * rows::kBfpExponents, values / 16);
+                            noc_async_read_one_packet(
+                                addr + rows::kBfpExponents + half, mantissas + r * rows::kMantissas, values);
                         };
                         if constexpr (limit_read_bursts) {
                             for (uint32_t r = 0; r < live; ++r) {
