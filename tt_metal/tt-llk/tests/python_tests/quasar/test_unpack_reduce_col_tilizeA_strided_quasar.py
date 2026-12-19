@@ -49,9 +49,9 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
-    REINIT_PER_BLOCK,
     TEST_FACE_DIMS,
     TILE_COUNT,
+    TILIZEA_REDUCE_REINIT_PER_BLOCK,
     generate_input_dim,
 )
 from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
@@ -212,6 +212,19 @@ UNPACK_REDUCE_COL_TILIZEA_STRIDED_FORMATS = input_output_formats(
     ],
 )
 UNPACK_REDUCE_COL_TILIZEA_STRIDED_REINIT_PER_BLOCK = [False, True]
+
+
+def unpack_reduce_col_tilizeA_strided_reinit_per_block(
+    input_dimensions: List[int], tile_dimensions: List[int]
+) -> List[bool]:
+    """Re-init per block row only when there is more than one block row. With one, True just
+    repeats the INIT-zone init with no work in between. The perf twin keeps both values,
+    because every loop after the first re-inits after real work."""
+    if input_dimensions[0] // tile_dimensions[0] > 1:
+        return [False, True]
+    return [False]
+
+
 # Column names of the tuples ``generate_unpack_reduce_col_tilizeA_strided_combinations`` returns.
 UNPACK_REDUCE_COL_TILIZEA_STRIDED_FLAT_NAMES = (
     "formats",
@@ -261,7 +274,7 @@ def reduced_row_mask(tile_cnt: int, tile_shape: TileShape) -> torch.Tensor:
     math_fidelity=unpack_reduce_col_tilizeA_strided_math_fidelity,
     # True re-runs the unpack and math reduce inits before every block row, the
     # tilizeA_B_reduce_init cadence of the Quasar pool kernels.
-    reinit_per_block=UNPACK_REDUCE_COL_TILIZEA_STRIDED_REINIT_PER_BLOCK,
+    reinit_per_block=unpack_reduce_col_tilizeA_strided_reinit_per_block,
     run_types=[[PerfRunType.L1_TO_L1]],
     loop_factor=[1],
 )
@@ -341,7 +354,7 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
             MATH_OP(mathop=mathop, pool_type=pool_type),
             MATH_FIDELITY(math_fidelity),
             DEST_SYNC(dest_sync),
-            REINIT_PER_BLOCK(reinit_per_block),
+            TILIZEA_REDUCE_REINIT_PER_BLOCK(reinit_per_block),
         ],
         "runtimes": [
             generate_input_dim(
