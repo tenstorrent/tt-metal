@@ -17,6 +17,7 @@ def stage_bounds(
     paired_visits=0,
     float_ring=False,
     byte_kv=False,
+    expanded_prefix=0,
     low_wo=False,
     low_x=False,
     fused_output=False,
@@ -24,6 +25,8 @@ def stage_bounds(
     """Return milliseconds by stage. If unions are absent, give the all-expert weight scenario."""
     if paired_visits not in range(len(VISITS) + 1):
         raise ValueError("Invalid count of paired KV visits")
+    if not 0 <= expanded_prefix <= paired_visits or (expanded_prefix and not byte_kv):
+        raise ValueError("An expanded prefix must fit within the paired cache")
     macs = prefill_macs(length, start)
     if unions is None:
         unions = [min(128, length * 8)] * len(VISITS)
@@ -56,11 +59,12 @@ def stage_bounds(
             w["residual"] - post + w["qkv_gate_rel_sink"] + 3 * w["controllers"] // 4 + x * (blocks + 2 * ctrl)
         )
         read["mlp_mix"] += post + w["controllers"] // 4 + x * (blocks + save + 2 * ctrl)
+        low_bytes = 1 if byte_kv and v >= expanded_prefix else 2
         read["attention"] += (
             w["conv_clip_bias"]
             - 4 * 4 * 2 * H
             + length * 2240 * 4
-            + (start if full else min(start, 1023)) * 2 * K * (2 + (v < paired_visits) * (1 if byte_kv else 2))
+            + (start if full else min(start, 1023)) * 2 * K * (2 + (v < paired_visits) * low_bytes)
         )
         read["attention"] += min(start, 3) * 2 * K * (4 if float_ring else 2)
         read["project"] += w["output"] + length * Q * 2 * (1 + low_wo)

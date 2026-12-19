@@ -1,4 +1,4 @@
-Current item: trace the first B1 divergence at position 512 | started 2026-12-19 02:41:14 UTC | next: compare short expert variants and corrected router transfer | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
+Current item: repair prefill cache accounting across mixed visits | started 2026-12-19 02:51:57 UTC | next: check byte expansion and full allocation then compare B1 forks | latest B1 32768 DRAM utilization: 30.58% corrected at c97e3aa884e, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,35 +25,35 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 410 completed jobs through 2026-12-19 02:23:35 UTC. Total 9.9743 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 420 completed jobs through 2026-12-19 02:47:52 UTC. Total 10.3764 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 02:23:52 UTC
+## Run cost at 2026-12-19 02:48:00 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$980.0633 API-equivalent · 1,835,568,872 tokens
+$1,011.3921 API-equivalent · 1,900,416,262 tokens
 
-11.0225 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+11.4249 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1825784940 | 1811319602 | 0 | 3463759 | 1829248699 | 978.8009 | 53.6041 |
+| gpt-6.3-astra | 1890551575 | 1875797818 | 0 | 3544514 | 1894096089 | 1010.1297 | 55.5946 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1832068806 | 1817460895 | 0 | 3500066 | 1835568872 | 980.0633 | 11.0225 |
+| Total (elapsed) | 1896835441 | 1881939111 | 0 | 3580821 | 1900416262 | 1011.3921 | 11.4249 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 741701866 | 735756722 | 0 | 1315428 | 743017294 | 394.4810 | 11.0225 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 395780303 | 392468810 | 0 | 778429 | 396558732 | 214.6166 | 11.0141 |
+| main | 769551505 | 763441103 | 0 | 1357349 | 770908854 | 408.5536 | 11.4249 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 408826271 | 405480050 | 0 | 791215 | 409617486 | 220.6104 | 11.4150 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 396037155 | 393093520 | 0 | 766254 | 396803409 | 211.4366 | 10.8247 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 411854658 | 408848323 | 0 | 784951 | 412639609 | 218.9880 | 11.2254 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 178421751 | 177003341 | 0 | 412192 | 178833943 | 98.6363 | 6.8102 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 10.9638 |
-| Total (elapsed) | 1832068806 | 1817460895 | 0 | 3500066 | 1835568872 | 980.0633 | 11.0225 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 186475276 | 185031133 | 0 | 419543 | 186894819 | 102.3473 | 7.2405 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 11.3199 |
+| Total (elapsed) | 1896835441 | 1881939111 | 0 | 3580821 | 1900416262 | 1011.3921 | 11.4249 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -342,8 +342,17 @@ $980.0633 API-equivalent · 1,835,568,872 tokens
 | screen the changed MoE reduction across all visits at tight L1 | 8840400 | 8733091 | 0 | 21064 | 8861464 | 5.1943 | 0.0618 |
 | check prefetch of tiny attention terms and direct B2 and B4 assembly | 9104658 | 9029259 | 0 | 17074 | 9121732 | 4.8979 | 0.0512 |
 | issue eight contiguous router products at once on prefill | 4495773 | 4459967 | 0 | 10794 | 4506567 | 2.5022 | 0.0254 |
-| isolate the effect of lowering precision in each stage after visit 24 | 6751483 | 6647778 | 0 | 11181 | 6762664 | 3.9360 | 0.0519 |
-| Total (elapsed) | 1832068806 | 1817460895 | 0 | 3500066 | 1835568872 | 980.0633 | 11.0225 |
+| isolate the effect of lowering precision in each stage after visit 24 | 6751483 | 6647778 | 0 | 11181 | 6762664 | 3.9360 | 0.0540 |
+| measure long-context changes at fixed scaled projection weights | 1724850 | 1714196 | 0 | 1413 | 1726263 | 0.8274 | 0.0099 |
+| correct the split reader cursor for sharded router columns | 3682028 | 3666996 | 0 | 6353 | 3688381 | 1.8412 | 0.0229 |
+| score real-text decode on the timing traces with all five batch buckets | 6320656 | 6293692 | 0 | 8181 | 6328837 | 3.0604 | 0.0681 |
+| reduce vector work in offset KV expansion during decode | 6500956 | 6478657 | 0 | 8120 | 6509076 | 3.0947 | 0.0597 |
+| size additional prompt traces at 1M and compare resumed requests | 8808555 | 8775802 | 0 | 12707 | 8821262 | 4.2806 | 0.0471 |
+| preflight folded experts with direct head arrivals on five decoder widths | 8160344 | 8132776 | 0 | 10054 | 8170398 | 3.8758 | 0.0365 |
+| model asynchronous SWE requests and measured tool waits | 4420272 | 4404433 | 0 | 6514 | 4426786 | 2.1490 | 0.0170 |
+| qualify folded expert projections against all routes and independent branches | 8559176 | 8510324 | 0 | 10107 | 8569283 | 4.1992 | 0.0261 |
+| trace the first B1 divergence at position 512 | 16589798 | 16501340 | 0 | 17306 | 16607104 | 8.0004 | 0.1129 |
+| Total (elapsed) | 1896835441 | 1881939111 | 0 | 3580821 | 1900416262 | 1011.3921 | 11.4249 |
 
 <!-- /measured-costs -->
 
@@ -3602,3 +3611,24 @@ At c97e3aa884e measured step costs, 7 widths give B1/B2/B4 28.35/30.71/24.85 h w
 At a1a38dfb1d5 the standalone correction window run failed the optional native conversion comparison after passing physical pages. Native changed about 1.1% of outputs. Exclude it. The exact 32768+512 wide trials measured 13.721 ms baseline, 12.730 ms deferring softmax work, 12.802 ms using the shared base for PV, 12.215 ms with staging and both options. Retain only after full coverage.
 
 **Single-row mismatch.** a1a38dfb1d5 measured .699 s for 579 rows in the full folded expert test. KL .000001418/.000008400, top-1 100%, zero expert set changes. All 579 rows matched narrow B16 chunks exactly, then all 200058 B1 logits differed from the first fork at 512, peak 2.552. Reject until fixed. The new test records the first mismatched attention or expert branch against a simultaneous independent B16 fork before performing the same strict checks. Independently vary the expert handoff, head operand shape and QKV tile construction without changing arithmetic. Estimate .06 h agent, .06 h device. e055f7dd3ac (.0051 h) stopped at the B8 assertion for options meant for B2 and B4. Its single-layer harness passed the options directly. Repeat with per-batch scheduling, keeping the guard.
+
+#### Role of individual corrections at c3de2dae880
+
+.1151 device h. Same columns as the last sweep. The split24 tests restore individual or combined high-product masks from visit 24. The first two mixed12 tests disable the expert masks on visits 12–35, the second also restores the late controller and WO. Mixed12_all uses all masks to the end. The cache storage changes independently.
+
+| Case | Reasoning 553 | Matched 436 | Changed sets | SWE 1066 | Generated 67 | Changed sets |
+|---|---|---|---|---|---|---|
+| split24_ctrl | 0.0014132 / 0.002189 / 99.64 | 0.00070702 / 0.00082009 / 100.00 | 351 at 24,346 | 0.017409 / 0.030063 / 96.62 | 1.2837e-05 / 2.1278e-05 / 100.00 | 1177 at 24,164 |
+| split24_wo | 0.0012496 / 0.0025957 / 99.28 | 0.00073088 / 0.0011881 / 99.31 | 335 at 24,126 | 0.026871 / 0.033788 / 97.56 | 3.3642e-06 / 1.8013e-05 / 100.00 | 1055 at 24,387 |
+| split24_expert | 0.00088585 / 0.0021223 / 99.82 | 0.00081209 / 0.0015159 / 99.77 | 419 at 24,346 | 0.04183 / 0.047366 / 96.90 | 2.8671e-06 / 1.8513e-05 / 100.00 | 1153 at 24,387 |
+| split24_projections | 0.00082372 / 0.0014002 / 99.64 | 0.00042111 / 0.00055832 / 99.77 | 352 at 24,114 | 0.028338 / 0.032553 / 97.19 | 2.456e-06 / 1.4404e-05 / 100.00 | 1001 at 24,387 |
+| split24_all | 0.00047413 / 0.0014247 / 99.64 | 0.00029628 / 0.001194 / 99.54 | 361 at 24,114 | 0.014265 / 0.025522 / 98.22 | 4.0608e-06 / 1.6543e-05 / 100.00 | 879 at 24,387 |
+| mixed12_early_expert | 0.0027403 / 0.012458 / 98.37 | 0.001236 / 0.0035021 / 99.31 | 855 at 17,5 | 0.09288 / 0.31063 / 93.15 | 4.2941e-05 / 0.00023465 / 100.00 | 4785 at 13,585 |
+| mixed12_projections | 0.0026046 / 0.011784 / 98.37 | 0.0010442 / 0.0034337 / 99.31 | 852 at 17,5 | 0.092232 / 0.29843 / 93.06 | 4.0077e-05 / 0.00021824 / 100.00 | 4782 at 13,585 |
+| mixed12_all | 7.1769e-05 / 0.00012079 / 100.00 | 7.9318e-05 / 0.00016734 / 100.00 | 88 at 26,293 | 0.005041 / 0.0031206 / 99.34 | 9.3468e-07 / 2.4789e-06 / 100.00 | 293 at 25,712 |
+
+The joint restoration on split24 recovered 1.22 points on the SWE prompt and completion together, while individual changes range from −.38 to +.56 points. None recovers the mixed12 prompt quality. Removing expert masks at visit 12 brought the first changed expert set forward to visit 13 from 25 in the SWE trace and cost six points. Reject. Full masks in mixed12_all give the best short reasoning KL among these eight and a .18 point gain on SWE relative to mixed12_scaled. The earlier ordinary mixed12 test was .38 points better again on that trace and uses the original eight signed planes in place of six. Carry forward full masks only where the measured time and precision warrant it. No model-written disagreements in this comparison.
+
+337ebb9a49b stopped at fixture selection in 2.8 s. The long fixture covers visits 0 and 5. Use both instead of requesting the missing 18.
+
+**Stage counters.** At 788b3e0777b (.0596 h) warmed all ten decode plans and both dynamic widths with 435084288 bytes free per chip after trace capture on a 9232-block pool. First 128 tokens took .24301 s. Stage accounting failed before emitting the bounds as the driver supplied expanded_prefix to a function without that argument. Mirror the byte width rule in decode and check all cache transitions against it at short, local-window, long and maximum lengths. Estimate .015 h agent and .09 h device to repeat the complete measurement. The joint controller/attention/activation offline compilation also passed all 15 relocation checks in .005 h.

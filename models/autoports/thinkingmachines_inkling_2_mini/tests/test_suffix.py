@@ -40,6 +40,18 @@ class SuffixTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             stage_bounds(2048, paired_visits=49)
 
+    def test_mixed_cache(self):
+        for start in (0, 1, 1023, 1024, 32768, 1048576 - 128):
+            base = stage_bounds(128, start)["attention"]["dram"]
+            for n, prefix in ((24, 0), (30, 18), (36, 12), (42, 6), (48, 48)):
+                opts = dict(paired_visits=n, byte_kv=True, expanded_prefix=prefix)
+                added = stage_bounds(128, start, **opts)["attention"]["dram"] - base
+                self.assertEqual(round(added * GBPS * 1e6), decode(1, start, **opts)["low_kv"])
+        with self.assertRaises(ValueError):
+            stage_bounds(128, 0, paired_visits=12, byte_kv=True, expanded_prefix=13)
+        with self.assertRaises(ValueError):
+            stage_bounds(128, 0, paired_visits=12, expanded_prefix=1)
+
     def test_route_layout(self):
         reference = torch.arange(48 * 64, dtype=torch.int32).reshape(48, 64, 1)
         reference = (reference + torch.arange(8)) % 128
