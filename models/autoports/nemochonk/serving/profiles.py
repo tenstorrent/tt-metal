@@ -29,7 +29,7 @@ class Profile:
             return ["--prefix-slots", str(self.snapshots), "--prefix-consumed"]
         return []
 
-    def model(self):
+    def model(self, *, candidate=False):
         # Use native checkpoint exponent groups for routed experts, BF16
         # for shared FFN, and retain the sensitive GDP value projections.
         args = [
@@ -45,14 +45,14 @@ class Profile:
             "4096",
             "--local-plans",
             "--expert-read",
-            "prefix32",
+            "front_peer" if candidate else "prefix32",
             "--short-read",
-            "full64_late2",
+            "dot-five-all" if candidate else "full64_late2",
             "--ring-kib",
             "149",
             "--rolling-gdp",
             "--gdp-transport",
-            "wave64",
+            "wave64_lag_compact_x24" if candidate else "wave64",
             "--short-projection",
             "--row-decode",
             "--early-experts",
@@ -75,7 +75,7 @@ class Profile:
                 "--retain-batch",
                 "--reuse-mixed",
                 "--batch-projection",
-                "row12",
+                "row12_tall" if candidate else "row12",
             ]
         if self.name == "million":
             args += [
@@ -85,7 +85,7 @@ class Profile:
                 "--page-order",
                 "xor",
                 "--million-scan",
-                "paired_adjacent",
+                "fused_buffered_adjacent" if candidate else "paired_adjacent",
                 "--protect-gdp",
                 "half",
             ]
@@ -105,10 +105,38 @@ class Profile:
                 "--coalesce-ms",
                 "12",
             ]
+        if candidate:
+            args += ["--gdp-short", "fold", "--dense-pipeline", "18", "--vocab-stream", "split"]
+            if self.name == "million":
+                args += ["--tp-packets"]
+            else:
+                args += ["--sparse-experts", "48", "--stagger-input"]
+            if self.users == 16:
+                args += [
+                    "--batch-shared-depth",
+                    "3",
+                    "--batch-return",
+                    "15",
+                    "--batch-attention-depth",
+                    "4",
+                    "--batch-startup",
+                    "3",
+                    "--batch-stage",
+                    "1",
+                    "--batch-idle",
+                    "2",
+                    "--retain-down",
+                    "--tiled-up",
+                    "--join-first",
+                ]
+                if self.snapshots:
+                    args += ["--prefix-inline", "--prefix-reserve"]
+                else:
+                    args += ["--finish-burst", "--cohort-decode", "--cold-finish"]
         return args
 
-    def server(self):
-        return self.geometry() + self.scheduler() + self.model()
+    def server(self, *, candidate=False):
+        return self.geometry() + self.scheduler() + self.model(candidate=candidate)
 
 
 POOL_REPLAYS = {"pool-b1": 1, "pool-b16": 16}

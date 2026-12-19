@@ -1,4 +1,4 @@
-Current item: Propagate reservation and inline prefix settings to the five-turn replay | Started 2026-12-19T13:36:13Z | Next: Confirm short and medium expert timings and plan release controls | B1 32768 decode DRAM utilization: 74.826% vocabulary repeat (1797684828), best unmarked 75.339% at 6.1989 ms (short), best marked 75.585% (1797683699)
+Current item: Pin common serving and validation schedules for a release candidate | Started 2026-12-19T13:40:34Z | Next: Compare agent logits and expert routing at worst positions | B1 32768 decode DRAM utilization: 74.826% vocabulary repeat (1797684828), best unmarked 75.339% at 6.1989 ms (short), best marked 75.585% (1797683699)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2392,3 +2392,24 @@ The turnover harness carried inline and consumed options explicitly but lacked t
 1797687249 (.0249 h), feed-ahead with pack blend, all eight rank and attention comparisons exact. Mean T512 at P811008 6.44464 ms vs 1797686782 6.50651 ms, .06187 ms saved. 1797687339 (.0047 h) normalized W1 cadence T4096 4.0217 ms, window agreement through 511 and the next empty tail. 1797687356 (.0083 h), T128 24 exact expert snapshots. Hold-early 1475.569/857.432 µs vs dot-five-all 1544.602/924.982 on layers 5/27. Estimate 1.91 ms across 28, requires full measurement.
 
 1797687387 (.0164 h), 48 dense outputs with identical replay. Pipeline 1→18 T128/T512/T4096 four-layer means 373.15→337.01, 704.43→672.80, 4035.51→3886.78 µs. At depth 18 alias increased total time .74, 5.74, 42.32 µs respectively. Keep depth 18 and decline alias.
+
+### One candidate for serving and validation
+
+2971b50dc77 fixed reservation propagation. The process-session limit also displaced the older C1 concurrent accuracy waiter (937289) before obtaining the lock. Preserved its complete command and verified absence of a launch against the job ledger. Holding new submissions until the queue drains. No interruption to an open mesh.
+
+The validation option in serving.release builds the prior HTTP combination from the four profile definitions. Keep previous parser, range and opt-in checks and exercise every action and profile pair twice. The standard launch has the same set of model arguments as the queued HTTP comparison. 437+8 passed including scheduling, resolution, unique options and consistency between HTTP, validation, eval and serving. Engineering estimate .08 h, actual .036 h through tests. The changes below are conditional on the pending performance and accuracy results.
+
+- All profiles use front_peer at T4096, dot-five-all at T128, wave64_lag_compact_x24, pipeline 18, short folded GDP and the split vocabulary stream. Project an additional 1.49 ms off 128-token prefill from 1797684531 and about .044 ms per B1 decode from 1797684828 vs HTTP 1797683832. Check interaction with the reserved pool and full traces.
+- Standard B16 includes the prompt and decode overlaps of 1797683832 plus the partial batch skip. The two conversation profiles use the same layer choices with consumed prefix preference, inline checks and active decode reservation as verified in 1797686232. Keep the existing conversation attention order while the alternate layout is under numerical investigation.
+- Million uses the three-credit workspace with fused TP and normalization and the existing GDP weight protection. No stagger at that precision. Based on the paired tests 1797686874 and 1797685960, expect ~4 s from combined overlap and relay depth if independent. Check the horizon and memory use before selection.
+
+1797687446 (.09335 h) compared 34322 sequential admissions with chunked prefill on fixed agent text. Range 33811–34322. Chunked mean/p95 KL .002291/.008177 vs single .001881/.008513, both 99.023% top-1. Replayed chunked logits exact on all 512 positions after instrumenting 72 residual boundaries and 28 gates at the four highest cold KL positions. The comparison below selects those four, so the lower single KL there is not an unbiased performance measure.
+
+| Position | KL chunked / sequential | Changed expert sets vs FP32, chunked / sequential | First FP32 margin on chunked path |
+|---|---:|---|---:|
+| 34001 | .12502 / .00862 | 42 58 62 / 42 62 | .002828 |
+| 34293 | .04933 / .02354 | 24 37 60 / 24 26 60 | .000120 |
+| 34099 | .04577 / .01353 | 35 40 42 49 55 / 35 | .001022 |
+| 34003 | .03365 / .00718 | 17 19 58 67 / none | .000085 |
+
+Top predictions agree on all eight. reference.ingress_report reproduces every expert set using the observed scores. All 15 + 6 changes already occur with FP32 gate and normalization on the device residual. Zero additional set changes at normalization or final scoring. Relative residual L2 error through layer 15 below .0038 in both. Chunked final relative error at these four .0750/.0330/.0756/.1130, sequential .0373/.0261/.0367/.0589. Continue investigating the earlier residuals. 1797687782 (.0120 h), four consumer layout loses at five of six prefixes, projected 8 ms slower through 36864 tokens. Drop.

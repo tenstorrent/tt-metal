@@ -395,10 +395,51 @@ class Release(unittest.TestCase):
             self.assertNotIn("--profile", args)
 
     def test_commands(self):
+        self.check_commands(False)
+
+    def test_candidate_commands(self):
+        self.check_commands(True)
+
+    def test_candidate_profiles(self):
+        for name, profile in PROFILES.items():
+            with self.subTest(profile=name):
+                _, args = release.command(release.options(["serve", "--profile", name, "--candidate"]))
+                opt = launch.options(args)
+                switches = [k for k in args if k.startswith("--")]
+                self.assertEqual(len(switches), len(set(switches)))
+                self.assertEqual((opt.expert_read, opt.short_read), ("front_peer", "dot-five-all"))
+                self.assertEqual((opt.dense_pipeline, opt.gdp_short, opt.vocab_stream), (18, "fold", "split"))
+                self.assertEqual(opt.gdp_transport, "wave64_lag_compact_x24")
+                self.assertEqual(opt.batch_projection, "row12_tall" if profile.users == 16 else None)
+                self.assertEqual(bool(opt.prefix_inline), bool(profile.snapshots))
+                self.assertEqual(bool(opt.prefix_reserve), bool(profile.snapshots))
+                self.assertEqual(bool(opt.stagger_input), name != "million")
+                self.assertEqual(opt.million_scan, "fused_buffered_adjacent" if name == "million" else None)
+                self.assertEqual(bool(opt.tp_packets), name == "million")
+                if profile.users == 16:
+                    self.assertTrue(opt.retain_down and opt.tiled_up and opt.join_first)
+                    self.assertEqual(
+                        (
+                            opt.batch_shared_depth,
+                            opt.batch_return,
+                            opt.batch_attention_depth,
+                            opt.batch_startup,
+                            opt.batch_stage,
+                            opt.batch_idle,
+                        ),
+                        (3, 15, 4, 3, 1, 2),
+                    )
+                    self.assertEqual(
+                        bool(opt.cold_finish and opt.cohort_decode and opt.finish_burst), name == "standard"
+                    )
+
+    def check_commands(self, candidate):
         for action, profiles in release.ACTIONS.items():
             for name in profiles:
                 with self.subTest(action=action, profile=name):
                     argv = [action, "--profile", name]
+                    if candidate:
+                        argv.append("--candidate")
                     if name in ("conversation", "extended") and action in ("stagger", "turns", "accuracy"):
                         argv.extend(["--load-log", "/example"])
                     mod, command = release.command(release.options(argv))
@@ -439,7 +480,7 @@ class Release(unittest.TestCase):
                     if action == "decode-one":
                         self.assertEqual((opt.users, opt.pack_prefill), (1, 0))
                         continue
-                    expected = launch.options(PROFILES[name].server())
+                    expected = launch.options(PROFILES[name].server(candidate=candidate))
                     ignored = {"cache", "path"}
 
                     def settings(args):
