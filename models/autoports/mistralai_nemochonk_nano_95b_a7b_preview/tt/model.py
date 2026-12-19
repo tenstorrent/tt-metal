@@ -255,10 +255,16 @@ class NemoChonk:
         # get no experts and a zero routed output, as the pass's tail past `off` (n_valid)
         from .moe.prefill import valid_mask
 
-        v = torch.zeros(Tt, dtype=torch.int32)
-        for o, T, _ in segs:
-            v[o: o + T] = 1
-        vt = valid_mask(self.mesh, v)
+        # Only when the inner pads are a large share of a long pass: moe_vmaskt (378fe6e) measured the mask variant
+        # +0.18 ms at T 1024 (10% pads), +0.07 (40%), +0.46 at 8192 (1.3%), -0.7 at 8192 (34%) per MoE layer. Without
+        # it the pad rows take experts like real rows; MoE is row-wise, so the real rows are bit-identical either way.
+        inner = sum(Tp - T for _, T, Tp in segs)
+        vt = None
+        if Tt >= 4096 and inner > 0.15 * Tt:
+            v = torch.zeros(Tt, dtype=torch.int32)
+            for o, T, _ in segs:
+                v[o: o + T] = 1
+            vt = valid_mask(self.mesh, v)
 
         def block_reads(gl, b):
             return [(gl.mix_read, gl.mix_norm)] + ([(gl.sc_read, gl.sc_norm)] if b.ffn == "moe" else [])
