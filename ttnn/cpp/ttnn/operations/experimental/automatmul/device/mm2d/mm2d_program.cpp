@@ -275,7 +275,7 @@ Mm2dProgram build_batched_program(
         } else {
             k.defines.emplace_back("AMM_FAST_MM", "1");
         }
-        const auto ad = hw::act_defines(epi.act, 0);
+        const auto ad = hw::act_defines(epi.act, 0, epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.emplace_back("AMM_FASTBLK", "1");
         if (q > 1) {
@@ -582,7 +582,7 @@ static Mm2dProgram build_sparse_program(
         if (l1acc_en) {
             k.defines.emplace_back("PACKER_L1_ACC", "1");
         }
-        const auto ad = hw::act_defines(epi.act, 0);
+        const auto ad = hw::act_defines(epi.act, 0, epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
@@ -662,7 +662,9 @@ Mm2dProgram build_mm2d_program(
     const uint32_t nsw = cdiv(pcn, sw);
     // NAT: a sharded input is read only through the tt in0 sender's TensorAccessor (automatmul's sender walks the
     // interleaved banks); a sharded output only through the writers' TensorAccessor (all 2D writers)
-    TT_FATAL(!io.in_sharded || !c.in0_amm, "automatmul 2D: a sharded input needs the tt in0 sender");
+    // (GCL4: a two-tensor input reads a sharded part through automatmul's sender's accessors, AMM_IN0_ACC)
+    TT_FATAL(!io.in_sharded || !c.in0_amm || (epi.kspl && io.kspl_acc),
+             "automatmul 2D: a sharded input needs the tt in0 sender");
     // NAT: a fused bias (tt-metal's FUSE_BIAS data movement in the in1 kernels: the sender reads the block's pcn bias
     // tiles after the K loop and multicasts them like an in1 block; mm2d_compute adds them per subblock of the last K
     // block). One output block per core, no SwiGLU. An in-place interleaved weight's permuted columns (AMM_OUT_PERM_WB)
@@ -807,6 +809,17 @@ Mm2dProgram build_mm2d_program(
         in0_s_ct[3] = pcm * ktf;
         in0_s_ct[19] = Mt * ktf;
     }
+    // GCL4 (two-tensor input): a is the K prefix [.., M, kspl tiles] and io kIoKspl the K suffix [.., M, Kt - kspl tiles]
+    // (tt-metal's two-tensor reduce-scatter x): automatmul's in0 sender reads K block k from the prefix (row stride
+    // kspl) or the suffix (row stride Kt - kspl), each block inside one tensor (AMM_IN0_KSPL; runtime args 8 / 9: the
+    // suffix's address and the core's first row). Both interleaved in one buffer type: by bank; otherwise (a sharded
+    // part, L1 or DRAM, or two buffer types: io.kspl_acc) each through its own TensorAccessor (AMM_IN0_ACC: the
+    // prefix's args at ct 29, the suffix's after them)
+    const uint32_t kspl = epi.kspl;
+    TT_FATAL(!kspl || (c.in0_amm && (!io.in_sharded || io.kspl_acc) && !tra && !epi.ktf && kspl < Kt &&
+                       kspl % ibw == 0 && !c.bq),
+             "automatmul 2D: a two-tensor input needs automatmul's in0 sender on interleaved inputs, no transpose_a or "
+             "in0_column_offset, and K blocks inside one tensor (kspl {}, ibw {}, Kt {})", kspl, ibw, Kt);
     std::vector<uint32_t> in0_s_ct_full = in0_s_ct;
     in0_s_ct_full.insert(in0_s_ct_full.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
     in0_s_ct_full.insert(in0_s_ct_full.end(), {0, 0, 0});
@@ -984,6 +997,24 @@ Mm2dProgram build_mm2d_program(
             perm_def.emplace_back("AMM_OW_A64", "1");
         }
     }
+    // NAT12b / NAT19: a row-major output: compute untilizes each subblock row into CB 11, the writers' row pages (amm_rm.h)
+    const bool rm = epi.rm;
+    TT_FATAL(!rm || (nobt == 1 && !pair && !rem && !io.out_sharded && io.out_rowb != 0),
+             "automatmul 2D: a row-major output needs one interleaved output block per core, whole subblocks");
+    constexpr uint32_t CB_RM = 11;
+    if (rm) {
+        perm_def.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));
+        perm_def.emplace_back("AMM_RM_M", std::to_string(io.M) + "u");
+        perm_def.emplace_back("AMM_RM_N", std::to_string(io.out_n) + "u");
+        perm_def.emplace_back("AMM_RM_E", epi.odt == Dt::FP32 ? "4u" : "2u");
+        perm_def.emplace_back("AMM_RM_ROWB", std::to_string(io.out_rowb) + "u");
+        perm_def.emplace_back("AMM_RM_DRAM", io.out_l1 ? "0" : "1");
+        perm_def.emplace_back("AMM_RM_ROWS", std::to_string(pcm) + "u");
+        perm_def.emplace_back("AMM_RM_W", std::to_string(pcno_cb) + "u");
+        if (debug::get_or("RM_ROT", "1") == "0") {  // NAT19: the probe's A / B of the writer's bank rotation
+            perm_def.emplace_back("AMM_RM_NOROT", "1");
+        }
+    }
     in1_s_def.insert(in1_s_def.end(), perm_def.begin(), perm_def.end());
     if (nslot1 > 2 && !il) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
         in1_s_def.emplace_back("AMM_IN1_EARLY", "1");
@@ -991,7 +1022,7 @@ Mm2dProgram build_mm2d_program(
     const std::string kdir = io.kernel_dir;
     // (KRN: posted writes need the automatmul copy; tt-metal's stays byte-identical to upstream)
     // (GCL4 C8: output chunks too: the automatmul copy carries the chunk writes, amm_och.h)
-    std::string in1_r_src = kdir + (((w.out_perm && !natw) || posted || och) ? "/mm2d_in1_receiver_writer.cpp"
+    std::string in1_r_src = kdir + (((w.out_perm && !natw) || posted || och || rm) ? "/mm2d_in1_receiver_writer.cpp"
                                                                                : "/tt_mm2d_in1_receiver_writer.cpp");
     hw::Defines nob_def;
     if (nobt > 1) {  // interleaved writers (amm_ob_wr.h)
@@ -1036,6 +1067,10 @@ Mm2dProgram build_mm2d_program(
                 slots.push_back({"in0_s", pc, 0, 0, 0});
                 rt_in0_s[pc] = {io.a_addr, (mt0 + nob * pcm * y) * (tra ? 1 : ktf) + koff, st[0], st[1], en[0], en[1],
                                 y == ye ? rows_last : nob * pcm, 0};
+                if (kspl) {  // GCL4 (two-tensor input): the K suffix's address (io kIoKspl) and the core's first row
+                    rt_in0_s[pc].insert(rt_in0_s[pc].end(), {io.a2_addr, mt0 + nob * pcm * y});
+                    slots.push_back({"in0_s", pc, 8, kIoKspl, 0});
+                }
                 if (tern) {  // GCL5 (C9): the operands' args at TERN_RT_S
                     add_tern(rt_in0_s[pc], TERN_RT_S, "in0_s", pc, x, y);
                 }
@@ -1190,6 +1225,18 @@ Mm2dProgram build_mm2d_program(
             }
         }
         k.defines.insert(k.defines.end(), nob_def2.begin(), nob_def2.end());
+        if (kspl) {  // GCL4 (two-tensor input): the prefix's K tiles
+            k.defines.emplace_back("AMM_IN0_KSPL", std::to_string(kspl));
+            if (io.kspl_acc) {  // both tensors through their accessors (ct 29: the prefix's, then the suffix's)
+                TT_FATAL(k.compile_time_args.size() == 29 && !io.a_accessor_ct.empty() && !io.a2_accessor_ct.empty(),
+                         "automatmul 2D: a two-tensor input's accessors");
+                std::vector<uint32_t> ct(k.compile_time_args.begin(), k.compile_time_args.end());
+                ct.insert(ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
+                ct.insert(ct.end(), io.a2_accessor_ct.begin(), io.a2_accessor_ct.end());
+                k.compile_time_args = ct;
+                k.defines.emplace_back("AMM_IN0_ACC", "1");
+            }
+        }
         k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
         k.config = dm(R1, n_in0s);
         if (tern) {
@@ -1308,9 +1355,15 @@ Mm2dProgram build_mm2d_program(
         // NAT8: a [32, 16] output tile is Dst faces 0-1 (rows 0-31 of the tile's slot: the in1 32x16 MOP's DEST rows),
         // the region act_half's 16-row form covers (VectorMode::R, 16 SFPU rows per tile), so the bf16-grade forms run
         // on it alone; tt-metal's own forms (whole tile) run on all four faces, as tt-metal does (faces 2-3 unpacked)
-        const auto ad = hw::act_defines(epi.act, tw == 32 ? 0 : hw::act_half_t16(epi.act));
+        const auto ad = hw::act_defines(epi.act, tw == 32 ? 0 : hw::act_half_t16(epi.act), epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.insert(k.defines.end(), nob_def1.begin(), nob_def1.end());
+        if (rm) {
+            k.defines.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));  // NAT12b / NAT19: the untilize per subblock row
+            if (epi.odt == Dt::BF16) {
+                k.defines.emplace_back("AMM_RM_FAST", "1");  // NAT19: tt-metal's fast untilize (bf16; contiguous rows)
+            }
+        }
         if (rem) {
             k.defines.emplace_back("AMM_REM_W", std::to_string(rem));
         }
@@ -1339,12 +1392,16 @@ Mm2dProgram build_mm2d_program(
     const tt::DataFormat out_fmt = hw::dt_format(epi.odt);
     pd.cbs.push_back(cb(pcm * ibw * nslot0 * in0_tb, all_cores, 0, hw::dt_format(epi.idt), in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * in1_tb, all_cores, 1, weight_format(w.wdtype), in1_tb, std::nullopt, tile_w));
-    pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, 4, out_fmt, out_tb, std::nullopt, tile_w));
+    // (NAT19: a row-major output: CB 4 holds one subblock row, untilized into CB_RM, the block, before the next one)
+    pd.cbs.push_back(cb((rm ? sh * pcno_cb : pcm * pcno_cb) * out_tb, all_cores, 4, out_fmt, out_tb, std::nullopt, tile_w));
     if (tra) {  // NAT-4: the transposed in0 block (one block: the pass fills it before each block's matmul)
         pd.cbs.push_back(cb(pcm * ibw * in0_tb, all_cores, 10, hw::dt_format(epi.idt), in0_tb));
     }
     pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb,
                         std::nullopt, tile_w));
+    if (rm) {  // NAT19: the row-major block (each subblock row untilized into it as it completes; never refilled)
+        pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, CB_RM, out_fmt, out_tb));
+    }
     if (bias) {
         const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32) * tw / 32;  // NAT: the bias's dtype (NAT8: [32, tw] tiles)
         pd.cbs.push_back(cb(pcn * btb, all_cores, CB_BIAS, hw::dt_format(epi.bdt), btb, std::nullopt, tile_w));

@@ -99,6 +99,7 @@ struct CostEpi {
     Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB bytes)
     bool tra = false;   // NAT-4: transpose_a (the activation stored [K, M]; 1D / 2D with the tt in0 sender, C++ only)
     bool coff = false;  // NAT5: in0_column_offset (a K-column window of a wider activation; 1D / 2D, tt in0 sender)
+    bool rm = false;    // NAT12b: a row-major output (1D / 2D, one output block per core, no remainder subblock)
     // GCL5 (C9, DESIGN.md 2.76): tt-metal's fused addcmul out = a + s (y + bias) b (0 none; 1 b [M, N]; 2 b one row):
     // only the 2D plan applies it (in its kernels): with one, the planners offer 2D plans only; the operands' dtypes
     uint32_t tern = 0;
@@ -107,6 +108,9 @@ struct CostEpi {
     bool fp32_out() const { return odt == Dt::FP32; }
     std::optional<OutGeo> out_geo;  // ISR-5: set for an L1-sharded output (native_matmul plan_entry)
     uint32_t ochunk = 0;  // GCL4 (C8): the output written as column chunks of ochunk tiles (2D only; 0: one output)
+    // GCL4 (two-tensor input, Epilogue::kspl): the activation is two tensors concatenated over K, the first kspl K
+    // tiles wide: 2D with automatmul's in0 sender only, every K block inside one tensor (0: one tensor)
+    uint32_t kspl = 0;
 };
 
 struct Reader {
@@ -208,6 +212,9 @@ struct Detail {
     double t_bank = 0, t_link = 0, act_end = 0, w_end = 0, comp_end = 0, t_w = 0, end = 0, wr_delay = 0, busy_cyc = 0;
     uint32_t cores = 0;
     double dram_bytes = 0, noc_bytes = 0, clk = 0;
+    // TRC's replay boundary share at the solved clock (dispatch_terms_bands: reset wait + the dispatch with binaries over
+    // the protocol's calls a trace), us: reported only (the scorer's term, FIT-3b), not in the price
+    double replay10 = 0;
     // estimate_plan's det.update: the plan's shape (wr_tie reads them)
     uint32_t Da = 0, NB = 0, nchunk = 0, Ga = 0;
     std::vector<uint32_t> S;

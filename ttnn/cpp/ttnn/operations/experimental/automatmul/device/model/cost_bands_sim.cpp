@@ -38,6 +38,7 @@
 
 #include "cost_bands.hpp"
 #include "cost1d.hpp"  // n_rects
+#include "cost2d.hpp"  // rm_tail_cycles (NAT17)
 #include "cost_bands_internal.hpp"
 
 #pragma STDC FP_CONTRACT OFF
@@ -2182,6 +2183,10 @@ std::tuple<double, double, Detail> Sim::run() {
         }
     }
     std::map<Core, double> ends, epi_end;
+    // NAT20 (DESIGN.md 2.82 "Price"): a row-major output: each member's row writer end (its own chain) and the row
+    // segments' door time per bank (us), summed over the members
+    std::map<Core, double> rm_wend;
+    double rm_door = 0.0;
     std::vector<std::pair<Core, double>> ends_order, out_starts;
     std::map<Core, std::vector<double>> part_arr;
     auto set_end = [&](const Core& m, double v) {
@@ -2244,6 +2249,22 @@ std::tuple<double, double, Detail> Sim::run() {
         }
         t += us(cy + hw::act_tail_cycles(epi.act, ntile, pl.M, th));
         busy += cy;
+        if (epi.rm) {
+            // NAT20 (DESIGN.md 2.82 "Price"): compute.cpp untilizes the member's m_r tile rows one call each (U) into the
+            // two-row ring; astream_out writes each tile row (Rw: its issue; the doors' pace is rm_door from the first
+            // row). The writer ends m_r Rw after the first row (it binds) or one Rw after the last row (the untilize
+            // binds); the ring only stalls the untilize, not the writer's end
+            const double U = cost2d::rm_untilize_cycles(wd, 1, epi.odt == Dt::BF16 && wd >= 2, false);
+            // (astream_out's AMM_OCOL column map of an in-place weight: one request per tile and datum row)
+            const int64_t runs = cost2d::rm_runs(wd, w.out_perm);
+            const double Rw = cost2d::rm_row_issue_cycles(runs);
+            busy += double(m_r) * U;
+            rm_wend[m] = t + us(std::max(double(m_r) * Rw + U, double(m_r) * U + Rw));
+            const double ob = 2.0 * hw::out_scale(epi.act, epi.odt);
+            rm_door += us(double(m_r) * 32.0 / 8.0 * double(runs) *
+                          cost2d::rm_door_seg_cycles(double(std::max<uint32_t>(1, wd) * 32) * ob / double(runs), 1, f));
+            t += us(U);  // (its first row: the writer's and the doors' start)
+        }
         epi_end[m] = t;
         t = std::max(t, act_chunk(member_grp.at(m), nchunk - 1));
         out_starts.emplace_back(m, t);
@@ -2357,10 +2378,14 @@ std::tuple<double, double, Detail> Sim::run() {
         // scaled by the page bytes (default), or the held PWR probe form WR_DOOR_PKT + WR_DOOR_FLIT x flits with debug
         // hook WRDOOR=1 (DESIGN §2.33 round 16, §2.18 BSM2)
         t_w = us(mx / otb * noc::wr_door_cyc(otb));
+        if (epi.rm) {  // NAT20: the same bytes on the same routes, as row segments through the doors (the later binds)
+            t_w = std::max(t_w, rm_door);
+        }
     }
     for (const auto& [m, t] : out_starts) {
-        const double iss =
-            nt.at(m) ? us(C::C_WPAGE0 + C::C_WPAGE * double(std::max<int64_t>(wpt * nt.at(m) - 1, 0))) : 0.0;
+        const double iss = epi.rm ? (rm_wend.count(m) ? std::max(0.0, rm_wend.at(m) - t) : 0.0)  // NAT20: the row writer
+                           : nt.at(m) ? us(C::C_WPAGE0 + C::C_WPAGE * double(std::max<int64_t>(wpt * nt.at(m) - 1, 0)))
+                                      : 0.0;
         // member end = max(its own write issue, the write phase from the first member's output) + the write barrier
         // (L_WR_US DRAM, L_L1_US L1); KRN (DESIGN.md 2.41): a posted DRAM output closes with the fence instead.
         // Fence-early (astream_out.cpp; debug FENCE_EARLY=all only, KRN7): the banks written before the member's last
@@ -2660,6 +2685,7 @@ std::pair<double, Detail> estimate_plan(const WeightLayout& w, const CostEpi& ep
     r.state.clk = r.f;
     r.state.Da = pl.Da;
     r.state.NB = pl.NB;
+    r.state.replay10 = dispatch_terms_bands(pl, r.f).replay10;  // FIT-3b: reported for the scorer
     r.state.nchunk = pl.nchunk;
     r.state.Ga = pl.Ga;
     for (const auto& g : pl.agroups) {

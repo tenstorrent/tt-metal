@@ -266,6 +266,53 @@ def test_ag_options(mesh_device, device_params, axis, path, opt):
 @FABRICS
 @AXES
 @pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("opt", ["inplace", "prep", "bias", "odt_bf8", "x_bf8", "l1", "untransposed"])
+def test_ag_transposed(mesh_device, device_params, axis, opt):
+    """GCL6 (DESIGN.md 2.80): the fused path on a transposed 2D plan (the in0 senders and the gather's gate cores in row
+    0, M across the columns): a flux_o-shaped call (K 3072, N' 768, S 2048) whose fused plan is transposed on QB2 and on
+    either Galaxy axis (asserted through the price's "tr"), with a ttnn weight read in place or a prepared one, a fused
+    bias, a bf8_b output, a bf8_b x, an L1 output; "untransposed" (CCL_TR=0) runs the same call on the column-0 plan"""
+    n = ngroups(axis)[1]
+    S, K, Nn = 2048, 3072, 768
+    torch.manual_seed(0)
+    Ws = [torch.randn(K, Nn) / math.sqrt(K) for _ in range(n)]
+    x, xs = group_x(mesh_device, axis, S, K // n, dtype="bf8" if opt == "x_bf8" else "bf16")
+    if opt == "prep":
+        wt = amm().prepare_ag_weight(mesh_device, Ws, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2", cluster_axis=axis)
+        Wr = {r: Ws[r] for r in range(n)}
+    else:
+        wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+        Wr = {rank_of(axis, e): t.reshape(K, Nn) for e, t in enumerate(device_rounded(wt))}
+    kw, bias_r = {}, None
+    if opt == "bias":
+        bs = [torch.randn(Nn) * 0.1 for _ in range(n)]
+        b = mesh_per_die(mesh_device, [bs[rank_of(axis, d)].reshape(1, Nn) for d in range(R * C)], ttnn.bfloat16)
+        kw["bias"] = b
+        bias_r = {rank_of(axis, e): t.reshape(-1, Nn)[0] for e, t in enumerate(per_die(b))}
+    if opt == "odt_bf8":
+        kw["dtype"] = ttnn.bfloat8_b
+    if opt == "l1":
+        kw["memory_config"] = ttnn.L1_MEMORY_CONFIG
+    hooks = {"AG_PATH": "fused"}
+    if opt == "untransposed":
+        hooks["CCL_TR"] = "0"
+    for i in range(2):  # the second call reuses the programs and the gather buffer
+        with forced(**hooks):
+            y = amm().all_gather_matmul(x, wt, cluster_axis=axis, **kw)
+            cw = wt if opt == "prep" else list(amm()._CCL_RAW.values())[-1]
+            from ttnn._experimental.automatmul import _ccl
+
+            tr = _ccl.ag_prices(cw, S)["tr"]  # (the plain bf16 call's plan; the variants' plans: krn_audit cases_tr)
+        assert tr == (0.0 if opt == "untransposed" else 1.0), f"the fused plan's orientation: tr {tr}"
+        floor = 0.995 if opt in ("odt_bf8", "x_bf8") else 0.998
+        check(y, lambda d: ag_ref(axis, xs, Wr, d, bias=bias_r), floor, f"transposed {opt} call {i}")
+        ttnn.deallocate(y)
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
 @pytest.mark.parametrize("path", ["fused", "split"])
 @pytest.mark.parametrize("h", [1088, 2176, 4352])
 def test_ag_swiglu_tt_weight(mesh_device, device_params, axis, path, h):
@@ -336,9 +383,6 @@ def test_all_gather_minimal_matmul_async_refusals(mesh_device, device_params, ax
     x, _ = group_x(mesh_device, axis, 128, K // n)
     with pytest.raises(ValueError):  # FSDP
         amm().all_gather_minimal_matmul_async(x, wt, cluster_axis=axis, fsdp_cluster_axis=1 - axis)
-    with pytest.raises(ValueError):  # bias with SwiGLU on the fused path (GCL4 F22: the split path's 2D program only)
-        b = mesh_per_die(mesh_device, [torch.zeros(1, Nn)] * (R * C), ttnn.bfloat16)
-        amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b, path="fused")
     with pytest.raises(ValueError):  # a gather buffer of the wrong width
         gb = ttnn.from_torch(torch.zeros(1, 1, 128, K // 2), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                              device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))
@@ -480,3 +524,44 @@ def test_fabric_2d(mesh_device, device_params, axis):
     x2, xs2 = group_x(mesh_device, axis, S, Kr, seed=3)
     z = amm().matmul_reduce_scatter(x2, wr, cluster_axis=axis)
     check(z, lambda d: rs_ref(axis, xs2, Wrr, d), 0.998, "2D matmul_reduce_scatter")
+
+
+# ------------------------------------------------------------------------------------------------ C1 AG (GCL4)
+def _x_mc(kind, S, Kr):
+    """x placements tt-metal's fused AG takes (GCL4 probes): L1 interleaved, L1 / DRAM width-sharded"""
+    if kind == "l1":
+        return ttnn.L1_MEMORY_CONFIG
+    if kind == "l1ws":
+        crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1,
+                                 ttnn.ShardSpec(crs, (S, Kr // 8), ttnn.ShardOrientation.ROW_MAJOR))
+    crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM,
+                             ttnn.ShardSpec(crs, (S, Kr // 8), ttnn.ShardOrientation.ROW_MAJOR))
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("xk", ["l1", "l1ws", "dramws"])
+@pytest.mark.parametrize("S", [256, 1024])
+def test_ag_x_in_place(mesh_device, device_params, axis, xk, S):
+    """C1 (AG): x in L1 interleaved or L1 / DRAM width-sharded (tt-metal's fused AG takes each) is gathered where it is
+    by tt-metal's all_gather (no copy to DRAM), then automatmul's matmul; tt-metal's AG signature too"""
+    n = ngroups(axis)[1]
+    K, Nn = 2048, 1024
+    torch.manual_seed(0)
+    Ws = [torch.randn(K, Nn) / math.sqrt(K) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+    Wr = {rank_of(axis, e): t.reshape(K, Nn) for e, t in enumerate(device_rounded(wt))}
+    x0, xs = group_x(mesh_device, axis, S, K // n)
+    x = ttnn.to_memory_config(x0, _x_mc(xk, S, K // n))
+    y = amm().all_gather_matmul(x, wt, cluster_axis=axis)
+    check(y, lambda d: ag_ref(axis, xs, Wr, d), 0.998, f"ag x {xk}")
+    cw, _ = amm()._ccl_weight(wt, "ag", cluster_axis=axis)
+    io = (amm()._op().automatmul_last_info(cw.layout) or {}).get("io") or []
+    assert any("gathered in place" in e for e in io), io
+    y2 = amm().all_gather_minimal_matmul_async(x, wt, cluster_axis=axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    y2 = y2[0] if isinstance(y2, list) else y2
+    check(y2, lambda d: ag_ref(axis, xs, Wr, d), 0.998, f"agmm x {xk}")

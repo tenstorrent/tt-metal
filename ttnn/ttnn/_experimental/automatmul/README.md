@@ -69,16 +69,18 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
   interleaved one in place: open, NAT5);
 * output: bf8 / bf4 in 8x32 tiles or with a bias added after the call (typecast), DRAM sharded (to_memory_config;
   tt-metal refuses it), a preallocated output of another dtype / placement / layout (copy; tt-metal refuses it),
-  `untilize_out` (to_layout, listed in last_info()["io"]; tt-metal's own untilize_out returns wrong data on BH);
+  `untilize_out` / a ROW_MAJOR output_tensor outside the row-major programs' reach (sharded I/O, tiny tiles,
+  batched weights, SwiGLU, transpose_a, block-float out; to_layout, listed in last_info()["io"]). Elsewhere it is
+  native (NAT12b / NAT17, DESIGN.md 2.82): the BANDS, ROWS, 1D and 2D programs write row-major pages, or, where the
+  planner prices it lower, the best tiled plan + to_layout runs (io says so). tt-metal's own untilize_out returns wrong data on BH (T-10);
 * epilogue: a full `[M, N]` bias, a row-major bias, or a row bias with a batched weight (one ttnn.add after the call
   with the activation, selu / softplus included, as its post-op; tt-metal adds these after too, then runs its
   activation as one more op; it fuses a full bias only in an explicit reuse program config: open, NAT5). A row bias is
   fused on every plan, the L1S conversion route included, also with tiny-tile input (in the input's tiles) and into
   an `output_tensor` in place (NAT6); an
-  activation outside the fused list (`exp`, `sqrt`, `mish`, ...: one ttnn.unary_chain after the call and its bias, as
-  ttnn.linear runs an activation it cannot fuse: tt-metal's matmul fuses exactly the fused list above,
-  matmul_utilities.hpp get_activation_type, and throws on any other program_config.fused_activation; with a bf4
-  output too, as tt-metal: NAT6).
+  activation outside the pack-thread list (`exp`, `sqrt`, `mish`, any UnaryOpType / UnaryWithParam: fused too, NAT12,
+  DESIGN.md 2.81: tt-metal's own SFPU op on the final Dst tiles after the bias, where ttnn.linear runs a trailing
+  ttnn.unary_chain and tt-metal's matmul throws on it in program_config.fused_activation).
 
 Every conversion left is one of: a configuration tt-metal's matmul refuses (served here with one op, beyond tt-metal),
 one where tt-metal runs the same extra op itself, or one marked "open" (tt-metal reads it in place; not yet native).
@@ -534,6 +536,7 @@ Nothing needs setting. The user-relevant switches:
 | `AMM_DIE_CONTOUR=<file>` | use this contour file for every device instead of the cache and the defaults ("Performance model"); read at a device's first sight; an unreadable file raises RuntimeError |
 | `AMM_CACHE_DIR=<dir>` | where the per-mesh contour cache is looked up and `amm.calibrate` writes it (default `~/.cache/automatmul`) |
 | `AMM_AICLK_MHZ=<mhz>` | price every device's plans at this pinned AICLK (800-1350) instead of the contour, for a model run with the clock forced; `amm.set_clock(device, mhz)` overrides it per device; read at a device's first sight; a bad value raises ValueError ("Performance model") |
+| `AMM_PLAN_THREADS=<n>` | threads the fused collectives' 2D plan search uses (default half the cores, at most 16; 1 = the calling thread only); the plans are the same at any count, only the planning time changes (DESIGN.md 2.80); read at every plan |
 | `AMM_KERNEL_DIR=<dir>` | read the kernel sources from this directory instead of the package's `kernels/` (part of every program-cache key); read at import |
 | `AMM_DEBUG="NAME=value,..."` | experiment hooks (`_debug.py`); never needed for speed or correctness; read at import |
 | `AMM_GLX_WLAT=0` | Galaxy only: price the BANDS first fill's door wait the pre-11-27 way (`WLAT_START` off; DESIGN.md §2.21). `0` turns it off; unset or any other value leaves it on (the default); read at a device's first sight |
@@ -722,8 +725,9 @@ y = amm.matmul(x, w, activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0))
 Accepted: `None`, `"relu"`, `"silu"`, `"gelu"` (accurate, erf; what `ttnn.linear(activation="gelu")` means),
 `"gelu_approx"`, `"gelu_tanh"`, `"tanh"`, `"sigmoid"`, `"sigmoid_approx"`, `"relu6"`, `"hardsigmoid"`, `"hardtanh"`,
 `"selu"`, `"softplus"`, or the `ttnn.UnaryOpType` / `ttnn.UnaryWithParam` of those (parameters as tt-metal's
-`get_activation_params`). ttnn.linear's other activation strings (`exp`, `sqrt`, `mish`, ...) and a UnaryOpType /
-UnaryWithParam of another op run after the call as one `ttnn.unary_chain`, not fused; an unknown string raises
+`get_activation_params`). NAT12 (DESIGN.md 2.81): ttnn.linear's other activation strings (`exp`, `sqrt`, `mish`, ...)
+and a UnaryOpType / UnaryWithParam of any other op are fused as well: tt-metal's own SFPU op (its `get_defines`) on the
+math thread over the final Dst tiles, after the bias, priced per op; no op runs after the call. An unknown string raises
 `ValueError`. Every fused path supports it: BANDS (all P / column split / K split, tiny tiles), 2D, ROWS, and the L1-sharded
 GATHER and conversion paths, with DRAM or L1 I/O.
 

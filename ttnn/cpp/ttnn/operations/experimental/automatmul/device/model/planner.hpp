@@ -83,6 +83,9 @@ public:
     uint64_t in_sg = 0;
     // NWT R1: sparse_matmul (the weight [E, K, N]; cost2d::plan_sparse): nullopt where no configuration fits
     std::optional<PlanC> plan_sparse(uint32_t M, const cost2d::SparseShape& sp, bool in_l1, bool out_l1);
+    // NAT13: an upper bound for the unforced walk (the row-major call's other route, plan_call): candidates priced at or
+    // above it are pruned as by a found plan; none below it -> plan() throws std::invalid_argument("no feasible plan")
+    std::optional<double> bound0;
 
 private:
     std::vector<PlanC> plan_others(uint32_t M, std::optional<uint32_t> th, bool in_l1, bool out_l1, double bound);

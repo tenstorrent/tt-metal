@@ -28,6 +28,23 @@ namespace {
 
 constexpr uint32_t cb_in0 = 0, cb_in1 = 1, cb_out = 16, cb_part = 24, cb_recv = 25;
 constexpr uint32_t cb_bias = 5;  // NAT: the fused bias (this core's output columns, one bf16 tile each)
+// NAT17 / NAT19 (NAT13-2, DESIGN.md "Row-major output"): a row-major output: compute.cpp untilizes cb_out into CB_RM
+// (two tile rows of the core's width; amm_rm.h untilize_rows) after the last pack; astream_out writes its rows as row
+// pages (amm_rm.h; posted through the fence on DRAM, never fence-early; a row flushed before its pop: AMM_RM_RING)
+constexpr uint32_t CB_RM = 11;
+hw::Defines rm_defines(const CallIo& io, Dt odt) {
+    hw::Defines d{{"AMM_OUT_RM", std::to_string(CB_RM)},
+            {"AMM_RM_M", std::to_string(io.M) + "u"},
+            {"AMM_RM_N", std::to_string(io.out_n) + "u"},
+            {"AMM_RM_E", odt == Dt::FP32 ? "4u" : "2u"},
+            {"AMM_RM_ROWB", std::to_string(io.out_rowb) + "u"},
+            {"AMM_RM_DRAM", io.out_l1 ? "0" : "1"},
+            {"AMM_RM_RING", "1"}};
+    if (debug::get_or("RM_ROT", "1") == "0") {  // NAT19: the probe's A / B of the writer's bank rotation (amm_rm.h)
+        d.emplace_back("AMM_RM_NOROT", "1");
+    }
+    return d;
+}
 
 tt::DataFormat weight_format(WeightDtype d) {
     switch (d) {
@@ -571,11 +588,18 @@ BandsProgram build_bands_program(
     // KRN (DESIGN.md 2.41): a DRAM interleaved output's pages go posted, each writer fencing its own (amm_ow_fence.h)
     if (!io.out_l1 && !io.out_sharded && !(gather && gather->og.has_value()) && out_posted()) {
         ak.defines.emplace_back("AMM_OUT_POSTED", "1");
-        if (fence_early_astream()) {  // KRN7: BANDS keeps the flush-first fence by default (DESIGN.md 2.41)
+        if (fence_early_astream() && !epi.rm) {  // KRN7: BANDS keeps the flush-first fence by default (DESIGN.md 2.41)
             ak.defines.emplace_back("AMM_FENCE_EARLY", "1");
         }
     }
     ak.defines.insert(ak.defines.end(), ow_def.begin(), ow_def.end());
+    if (epi.rm) {  // NAT17 (NAT13-2)
+        TT_FATAL(!gather && th == 32 && io.in_tile_h == 32 && !pair && io.out_rowb != 0 && !io.out_sharded,
+                 "automatmul BANDS: a row-major output needs 32-row tiles, interleaved I/O, no SwiGLU");
+        const auto rd = rm_defines(io, epi.odt);
+        ak.defines.insert(ak.defines.end(), rd.begin(), rd.end());
+        pd.cbs.push_back(cb(std::min<uint32_t>(2, m_r) * wmax * otb, everyone, CB_RM, out_fmt, otb, th));
+    }
     ak.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = noc_a};
 
     ComputeConfigDescriptor cc;
@@ -634,11 +658,17 @@ BandsProgram build_bands_program(
         // path (SPILL 0 packed it on the hw-startup configuration and returned garbage at M 16)
         ck.defines.emplace_back("AMM_OUT_RECONF", "1");
     }
-    const auto ad = hw::act_defines(epi.act, hw::act_half(epi.act, M, th));
+    const auto ad = hw::act_defines(epi.act, hw::act_half(epi.act, M, th), epi.odt);
     ck.defines.insert(ck.defines.end(), ad.begin(), ad.end());
     ck.defines.insert(ck.defines.end(), wslot_def.begin(), wslot_def.end());
     if (epi.bias) {
         ck.defines.emplace_back("AMM_BIAS", std::to_string(cb_bias));
+    }
+    if (epi.rm) {
+        ck.defines.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));  // NAT17: the untilize pass after the last pack
+        if (epi.odt == Dt::BF16) {
+            ck.defines.emplace_back("AMM_RM_FAST", "1");  // NAT19: tt-metal's fast untilize (bf16)
+        }
     }
     ck.config = cc;
 

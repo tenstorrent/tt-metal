@@ -463,9 +463,29 @@ Mode1DProgram build_1d_program(
             if (otb % 64 != 0 && debug::get_or("OW_A64", "1") != "0") {  // NAT15 (DESIGN.md 2.75): [32, 16] bf8 / bf4 pages: the fence's reads 64 B-aligned
                 ow_def.emplace_back("AMM_OW_A64", "1");
             }
-            if (cfg.fence_early) {  // KRN7: the planner's per-program pick (DESIGN.md 2.41)
+            if (cfg.fence_early && !epi.rm) {  // KRN7: the planner's per-program pick (DESIGN.md 2.41; NAT12b: not rm)
                 ow_def.emplace_back("AMM_FENCE_EARLY", "1");
             }
+        }
+    }
+
+    // NAT12b: a row-major output: compute's untilize pass into CB 11, the writer's row pages (amm_rm.h): the in0 RISC's
+    // NoC1 writer (DRAM) or the in1 RISC's (L1)
+    constexpr uint32_t CB_RM = 11;
+    if (epi.rm) {
+        TT_FATAL(io.out_rowb != 0 && !io.out_sharded && !hw::is_pair(epi.act),
+                 "automatmul 1D: a row-major output needs an interleaved output, no SwiGLU");
+        const hw::Defines rm_def{{"AMM_OUT_RM", std::to_string(CB_RM)},
+                                 {"AMM_RM_M", std::to_string(io.M) + "u"},
+                                 {"AMM_RM_N", std::to_string(io.out_n) + "u"},
+                                 {"AMM_RM_E", epi.odt == Dt::FP32 ? "4u" : "2u"},
+                                 {"AMM_RM_ROWB", std::to_string(io.out_rowb) + "u"},
+                                 {"AMM_RM_DRAM", io.out_l1 ? "0" : "1"},
+                                 {"AMM_RM_ROWS", std::to_string(Mt) + "u"},
+                                 {"AMM_RM_W", std::to_string(pcno) + "u"}};
+        (wr_r1 ? ow_def : in1_def).insert((wr_r1 ? ow_def : in1_def).end(), rm_def.begin(), rm_def.end());
+        if (debug::get_or("RM_ROT", "1") == "0") {  // NAT19: the probe's A / B of the writer's bank rotation
+            (wr_r1 ? ow_def : in1_def).emplace_back("AMM_RM_NOROT", "1");
         }
     }
 
@@ -718,8 +738,14 @@ Mode1DProgram build_1d_program(
             k.defines.emplace_back("AMM_BIAS", std::to_string(CB_BTMP));  // the bias pass's fp32 scratch CB
         }
         // NAT8: a [32, 16] output tile is Dst faces 0-1: act_half's 16-row form covers it (as mm2d_program.cpp)
-        const auto ad = hw::act_defines(epi.act, tw == 32 ? 0 : hw::act_half_t16(epi.act));
+        const auto ad = hw::act_defines(epi.act, tw == 32 ? 0 : hw::act_half_t16(epi.act), epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
+        if (epi.rm) {
+            k.defines.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));  // NAT12b / NAT19: the untilize per subblock row
+            if (epi.odt == Dt::BF16) {
+                k.defines.emplace_back("AMM_RM_FAST", "1");  // NAT19: tt-metal's fast untilize (bf16; contiguous rows)
+            }
+        }
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
         k.config = cc;
@@ -729,7 +755,11 @@ Mode1DProgram build_1d_program(
     const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32);  // the activation's dtype (NAT)
     pd.cbs.push_back(cb(Mt * ibw * nslot0 * in0_tb, box, 0, hw::dt_format(epi.idt), in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * w.tb, box, 1, weight_format(w.wdtype), w.tb, tile_w));
-    pd.cbs.push_back(cb(Mt * pcno * otb, box, 4, out_fmt, otb, tile_w));
+    // (NAT19: a row-major output: CB 4 holds one subblock row, untilized into CB_RM, the block, never refilled)
+    pd.cbs.push_back(cb((epi.rm ? sh * pcno : Mt * pcno) * otb, box, 4, out_fmt, otb, tile_w));
+    if (epi.rm) {
+        pd.cbs.push_back(cb(Mt * pcno * otb, box, CB_RM, out_fmt, otb));
+    }
     // ISR-7: the partials in the Dst's format; INT: a fused bias's scratch (NAT) too (a bf16 Dst packs bf16 tiles)
     const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());
     const uint32_t ptb = hw::part_tile_bytes(32, d32) * tw / 32;  // (NAT8: [32, tw] partials tiles)

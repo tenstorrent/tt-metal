@@ -52,6 +52,18 @@
     noc.async_write(dfb_out, (acc), output_single_tile_size_bytes, {.offset_bytes = out_read_offset}, {.page_id = (pid)})
 #endif
 
+#ifdef AMM_OUT_RM
+#include "amm_rm.h"  // NAT12b: a row-major output's row-page writes
+#ifdef AMM_OUT_POSTED
+#define FENCEPTR (&amm_fence)
+#else
+#define FENCEPTR ((int*)nullptr)
+#endif
+#ifndef AMM_OWVC
+#define AMM_OWVC(p) NOC_UNICAST_WRITE_VC
+#endif
+#define AMM_RM_VC(r) AMM_OWVC(r)
+#endif
 #include "amm_icpf.h"  // ICACHE: the kernel-scoped I$ prefetcher experiment (off unless AMM_IC_PREFETCH)
 #define AMM_2D_OWRITE(pid) AMM_2D_OWRITE_ACC(s, pid)
 #include "amm_och.h"  // GCL4 (C8): output chunks
@@ -213,6 +225,13 @@ void kernel_main() {
                 if (bw == num_blocks_w_dim_ - 1) {
                     out_num_nonzero_subblocks_w_ = out_last_num_nonzero_subblocks_w;
                 }
+#ifdef AMM_OUT_RM
+                // NAT12b: the row-major block (compute's untilize pass) as row pages (amm_rm.h)
+                amm_rm::block(
+                    AMM_OUT_RM, out_tensor_current_w_dim_block_tile_id, AMM_RM_ROWS, AMM_RM_W, out_tensor_stride_h,
+                    bh < num_blocks_h_dim_ && bw < num_blocks_w_dim_, [](uint32_t p) { return AMM_OPAGE(p, out_tensor_stride_h); },
+                    FENCEPTR, out_tensor_addr, [](uint32_t b) { return uint32_t(AMM_RM_VC(b)); });
+#else
                 uint32_t out_tensor_sbh_start_tile_id = out_tensor_current_w_dim_block_tile_id;
                 for (uint32_t sbh = 0; sbh < out_num_nonzero_subblocks_h_; ++sbh) {
                     uint32_t out_tensor_sbw_start_tile_id = out_tensor_sbh_start_tile_id;
@@ -274,6 +293,7 @@ void kernel_main() {
                     dfb_out.wait_front(static_cast<uint16_t>(padded_block_tiles_h_skip));
                     dfb_out.pop_front(static_cast<uint16_t>(padded_block_tiles_h_skip));
                 }
+#endif  // AMM_OUT_RM
 #endif
                 out_tensor_current_w_dim_block_tile_id += out_tensor_next_w_dim_block_stride;
             }

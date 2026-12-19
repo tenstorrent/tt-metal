@@ -5,6 +5,8 @@
 #include "amm_debug.hpp"
 
 #include <atomic>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 
@@ -14,6 +16,15 @@ namespace {
 std::mutex g_mu;
 std::map<std::string, std::string> g_hooks;
 std::string g_key;
+// GCL8 (DESIGN.md 2.80, planning time): readers take an immutable snapshot through one atomic load, no lock (the
+// planner reads hooks on its hot paths from up to 16 threads; the mutex serialized them). Every map ever set stays
+// alive for the process (set() runs a handful of times per process or test; a reader holds its pointer only inside get)
+const std::map<std::string, std::string> g_empty;
+std::atomic<const std::map<std::string, std::string>*> g_snap{&g_empty};
+std::deque<std::unique_ptr<const std::map<std::string, std::string>>>& snap_store() {
+    static std::deque<std::unique_ptr<const std::map<std::string, std::string>>> s;
+    return s;
+}
 std::atomic<uint32_t> g_act_fast{4};
 std::atomic<bool> g_act_rows{true};
 std::atomic<uint64_t> g_gen{0};
@@ -36,6 +47,8 @@ void set(const std::map<std::string, std::string>& hooks) {
     std::lock_guard<std::mutex> lock(g_mu);
     g_hooks = hooks;
     g_key = std::move(k);
+    snap_store().push_back(std::make_unique<const std::map<std::string, std::string>>(hooks));
+    g_snap.store(snap_store().back().get(), std::memory_order_release);
     g_act_fast.store(fast, std::memory_order_relaxed);
     g_act_rows.store(r == hooks.end() || r->second != "0", std::memory_order_relaxed);
     g_gen.fetch_add(1, std::memory_order_release);
@@ -47,9 +60,9 @@ std::map<std::string, std::string> all() {
 }
 
 std::optional<std::string> get(const std::string& name) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    auto it = g_hooks.find(name);
-    if (it == g_hooks.end()) {
+    const auto* m = g_snap.load(std::memory_order_acquire);
+    auto it = m->find(name);
+    if (it == m->end()) {
         return std::nullopt;
     }
     return it->second;

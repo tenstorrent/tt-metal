@@ -44,6 +44,7 @@ tags to list a file's fitted or unsourced terms. Every `debug::get_or` site name
 | `model/plan_bands.cpp/.hpp` | BANDS candidates, bound order, ties (vpref, wr_tie, l1b_tie) | §2.0, §2.3 |
 | `model/cost2d.cpp/.hpp` | 2D multicast: blk_pre / blk_at terms, the closed-form schedule (simple_span), chunking; in1_paths (held: 2D_RESP, 2D_QPATH) | §2.4, §2.18, §2.32, §2.37, §2.45 |
 | `model/cost1d.cpp/.hpp`, `cost1d_kresp.cpp` | 1D: strip closed form (P8), the il read (ILCF2 + IL0 + edge (a) + barrier tail), writer | §2.5, §2.30, §2.33 (r13-r19), §2.39 |
+| `model/dram_door.cpp/.hpp` | GDDR6 page locality at a door (reads + posted writes): address map, T_conf, conflict probability | §2.85 |
 | `model/il_req.hpp` | request-level il read (A / B only); IL_RT, IL_ISS0, HOP, DELIVER | §2.33 r9-r11, §4 IBW-1 |
 | `model/cost_rows.cpp` | ROWS | §2.6 |
 | `model/dispatch.cpp/.hpp`, `cost1d_dispatch.cpp` | launch and dispatch floors | §2.16, §2.27, §2.31 |
@@ -419,6 +420,18 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
 - **tt-metal 2D:** the subblock needs h == 1 or w == per_core_N. [CAT TLM-9]
 - **Incoming NoC writes** cost compute +90 cycles per K block (+100-110 with 2 streams). [CP s4; CB C_BLK_NOC line 272]
 - **Unpacker config contexts:** write start addresses only into the idle one of the two contexts. [K/mm_fast.h line 110-112]
+- **pack_untilize_dest reads Dst in the A2D datacopy layout, not the matmul's** (NAT19, §2.82). The BH packer's untilize
+  mode (pack_untilize_dest / llk_pack_untilize) expects the Dst tiles as `_llk_math_eltwise_unary_datacopy_` (A2D), or an
+  eltwise op, writes them: tt-llk `tt_llk_blackhole/llk_lib/llk_pack_untilize.h` (the `_llk_pack_untilize_init_` doc:
+  "On the math thread, `_llk_math_eltwise_unary_datacopy_` (A2D) populates the dest register this packer reads"). Packed
+  straight from a matmul's Dst it returns wrong data; with a pack-thread SFPU epilogue on that Dst it hung (Galaxy 295753:
+  every row-major test untilizing a matmul's Dst failed, 1D / 2D / BANDS SPILL 0 / ROWS; those through copy_tile or the bias
+  add passed). Untilize a matmul's output from tiles: pack them, then copy_tile + pack_untilize_dest or the fast untilize
+  (both also need the BH Dst remap, llk_math_reconfig_remap(true), set with no Dst tile live). tt-metal's own
+  untilize_out (SUPPORT_MATRIX T-10) is wrong on BH too. tt-metal's fast untilize (api/compute/experimental/
+  fast_untilize.h) does not set the unpacker / math SrcA and SrcB formats: a standalone untilize program starts with its
+  input's; inside a matmul kernel they hold the weight's (bf8 / bf4) or the partials' (fp32), so reconfig_data_format(in,
+  in) first (Galaxy 295926: every bf16 fast untilize after a bf8 weight read garbage, PCC ~0).
 
 ### 1.7 SFPU
 
@@ -10494,7 +10507,8 @@ Branch `tcheda/automatmul-gcl2`. [D] = from source, [M] = measured.
   tuning arguments (semaphores, links, workers, buffers per channel, core offsets, configs, topology, force_transpose,
   use_mcast) are accepted and ignored: automatmul places its own workers on the fabric the mesh has. Refused with
   ValueError: FSDP (fsdp_cluster_axis, persistent_weight_buffer), transpose_a / b, sub-devices and core grids, a fused
-  activation before a reduction, a two-tensor (K-concatenated) RS input. Not wrapped: llama_all_gather_matmul_async and
+  activation before a reduction, a two-tensor (K-concatenated) RS input (GCL4: native since, "Two-tensor RS input,
+  native"). Not wrapped: llama_all_gather_matmul_async and
   llama_rs_matmul (Wormhole TG prefetcher ops: sharded ring configs and global CBs, no BH caller) and
   matmul_reduce_scatter_prefill (an M-scatter, scatter_dim -2, deepseek only) and strided_all_gather (tt_dit only).
 - **Weights read in place.** A ttnn mesh tensor [K, N'] (AG) or [K_r, N] (RS) per die, as tt-metal's ops take it:
@@ -10948,6 +10962,33 @@ axes x ring / line) clean. Galaxy 290786 (a09u02, 75 W): 65 points, geomean 0.76
   fused, ring, both axes) was clean; a pure tt-metal arm hung on a08u20 too, which also has /scratch I/O errors. The
   program's offline audit is clean and identical to one that ran clean in 290786 / 289179.
 
+
+**INT's merge check of 803d378f256 (2026-12-18).** The collective audit against 136a073784a showed 15 Galaxy split -> fused
+moves (fused-at-own-clock price + the counted reader; QB2 0 moves). Each mapped to a measured fused / split pair (us,
+a09u14): from 292068, l70_ff2 bf8 512 / 1024 / 2048 70.96 / 121.13 / 230.7 vs split 70.16 / 127.1 / 250.46 (tt 80.8 /
+134.7 / 256.9); q_gdn_out bf8 2048 / 4096 262.07 / 541.98 vs 334.7 / 668.2 (tt 297.8 / 555.3); l70_ff2 bf16 512 84.53
+vs 84.02 (tt 90.3; this one moves only with the fabric off). **l70_ff2 bf8 S 512: fused 1 % over split (70.96 vs
+70.16), inside the noise, 0.878 of tt: accepted.** The three without a pair, ABBA 295155 (f s t t s f, fabric on, tree
+803d378f256):
+
+| case | fused | split | tt best | fused / tt |
+|---|---|---|---|---|
+| q_attn_qkv bf16 S 512 (ring 8) | 144.2, 146.6 | 166.9, 166.9 | tt_fused 176.9, 176.8 | 0.822 |
+| ring 4, S 512, K 3584, N 512, x bf8 | 57.7, 57.7 | 58.3, 58.3 | tt_fused 61.7, 61.8 | 0.934 |
+| line 8 (FABRIC_1D), S 1024, K 5120, N 1024, x bf8 | 213.4, 213.0 | 266.3, 266.7 | tt_fused 193.1, 193.3 | 1.104 |
+
+Landed (items 42 / 43, head c6975aa95ee); 295140 (the post-hoc bf8 confirmation) cancelled: 292068 and 295155 measured
+the programs the price picks.
+- **GCL3-L8 (open, release blocker): the Galaxy line of 8 under FABRIC_1D.** tt-metal accepts Topology.Linear, so a line
+  is on the bar. At the line-8 point above automatmul's fused AG is 1.104 of tt's fused AG (its split 1.38). Model view:
+  on a line the store-and-forward gather's longest worker (die n - 2's forward worker) sends n - 1 = 7 segments against
+  3.5 on a ring; the offline prices of the Qwen / Llama shapes on a line of 8 / 4 are 1.3-1.9x their ring prices
+  (q_gdn_out bf16 4096 1500 vs 783 us). tt's fused AG on a line is not measured beyond this point. Next: per-worker
+  zone stamps (XG_SEND0 / XG_SENT / XG_TAIL) line vs ring, a Linear-topology bench of every AG shape vs tt, and the
+  multicast gather (GCL-1) for natural-weight lines (the routers forward; each worker sends its own slice once).
+  **Addressed by §2.83 (GCL7):** the multicast gather for natural-weight lines, priced with the measured link law;
+  295539: g3l8 / q_gdn_out bf8 S 512-4096 0.83-0.98 of tt (store-and-forward 1.04-1.15).
+
 ### 2.48 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
 
 Branch `tcheda/automatmul-fit`. Scope: every numeric constant the planner's price reads (`device/model/*`,
@@ -11335,6 +11376,142 @@ ibw 10's clock fixed point across the step. PLN2's closed-form door pricing (in 
 merge neither move happens (t5120 d3 keeps ibw 8: 65.32 against ibw 10 65.49).
 io (test_automatmul_io transpose_b + weight_tiles): 19 passed on QB2 and on the Galaxy. No kernel changed (no race or krn
 audit needed).
+
+**FIT-3b (FIT3, 2026-12-18; debug hook 1D_OVH=1 for the A / B): the 1D period from its parts, OVH out of the 1D price;
+the replay boundary moved to the scorer (coordinator's decision, 2026-12-18).**
+Planner: T = max(the traced launch floor FLOOR_A + FLOOR_B x cores, span + T_LAUNCH_1D_CYC / f) (cost1d.cpp period1d,
+cost2d::launch_floor), in the model-like context FLR / TRC price: a model's trace replays a program many times, so the
+replay boundary is the timing protocol's, not the op's.
+- T_LAUNCH_1D_CYC = 1107 (0.82 us at 1.35 GHz), class H (stamped): the in-replay launch gap of a 1D program (last
+  core's end -> the next call's kernels start) in each core's own clock, BSM's N14 stamps on live 1D programs
+  (qb2-120-p11t03 d0, 2026-11-26; fp_model/bsm/design_218.md line 54, own1d.py): L1 output 0.78-0.86 us; 1107 is the
+  range's midpoint. **Stamped on a pre-fence tree** (acked output writes; its DRAM-output 1.17-1.20 us included the
+  closing write barrier, now FIT3's fence inside the span). Open (FIT-3c): re-stamp the 1D launch gap on current
+  kernels in own clocks (BSM's call-slot stamps, a 1D L1-output and a DRAM-output program) in the next device job of
+  whoever touches 1D. Check, not source: sub84 (290056) in-replay period P 16.627 us less FIT3's span 15.834 = 0.79.
+- Per-tile clock offsets are not a part (they distorted only the raw-stamp reading of the gap, FIT-3 above); no
+  per-core term (the gap is flat over 20-110 cores, BSM).
+Scorer (the comparison and accuracy tooling, where the protocol is known): the measured sustained time of the 10-call
+protocol = P + E / 10, E the replay boundary (TRC: DISP_RST_CYC reset wait + the first program's dispatch with
+binaries, dispatch::Terms::replay10 = E / TRACE_CALLS, reported, never priced). The accuracy compares the price with
+sust - replay10 of the same plan at the same clock, for every mode (BANDS now reports replay10 too:
+cost_bands Detail.replay10, planner terms; reporting only). Measured E agrees with TRC's dispatch with binaries: sub84
+5.26-5.30 us (disp_bin 5.70), QB2 t5120_m128 prep 7.6-9.4 (8.43), Galaxy tra_m32 prep 8.2-8.4 (7.18). Tools
+(FIT3's copies): scratchpad/fit3/h pharn.cpp (REPLAY10 line), acc0/reprice.py / an.py (r10 fields), acc0/stats.py
+(SCORER=1).
+Clock: the TDP contour's points (clock.hpp: tt-metal matmuls timed in traced loops) count busy cycles over the measured
+period, which holds the replay boundary's share; the model-like price does not. The 1D clock solve's activity therefore
+adds the plan's replay10 back (estimate: act / fixed_clock over T + replay10), so the solve reads the contour on its own
+time base. Without it the shorter period read a higher activity and a lower clock: QB2 t5120_m128 prep solved ibw 8 at
+~1.22 GHz and ibw 10 at ~1.24 (measured 1.317 / 1.33) and moved ibw 8 -> ibw 10 although ibw 8 is cheaper at every
+pinned clock 1.25-1.35 (by 0.38-0.41 us) and measured 1.9 % faster (290056, d3); with it ibw 8 prices 63.31 against
+63.45 us.
+Offline gates in model mode (the op plans on hw::model_columns on every die; FIT3's harness ran in die mode until
+2026-12-18 (PLN3's finding, §2.58), so the q27_inproj_p128 / tra_m32 / d1-d3 "moves" listed earlier were die-mode:
+on the device both arms planned the same configs), head 5b552453350 + BANDS' replay10 reporting vs this branch:
+- 830 runs: **0 picks move**; 85 prices move (all 1D, -7.3 % .. 0: the replay share and the OVH residual out);
+  1D_OVH=1 reproduces the head; determinism: two runs identical (332 + 498); krn audit fabric off / on (5ca3698ac9f's
+  picks): 857 programs OK, 0 exposed.
+- 551 set, stamped / solved: raw head -0.011 / 0.066, +0.003 / 0.056; branch -0.015 / 0.067, -0.001 / 0.056. Scorer
+  (price vs sust - replay10): head +0.004 / 0.068, +0.018 / 0.060; branch +0.001 / 0.066, +0.015 / 0.058. BANDS' bias
+  vanishes under the scorer as predicted (-0.024 -> -0.005, both platforms); 2D rises (+0.010): its OVH lump still
+  holds a replay share (open: the same split for 2D, with 2D's launch gap stamped); 1D-strip QB2 +0.003 / 0.053.
+Device: 291412 / 291931 (0d811cd6bca / 9b262058407, die 0): q27_inproj_p128 in place 48.83 / 48.83 us (tt-metal
+64.3), tra_m32 prep 13.67 / 13.67 (tt-metal 15.5), t5120_m128 prep d2 63.58 / 63.62 (tt-metal 80.4), new / old.
+292981 (QB2 qb2-120-p03t06, tree 6ee73069099, forced pcn 2 amm, ABBA; us, ibw 8 / ibw 10): t5120_m128 prep d1 63.448 /
+63.466 vs 64.869 / 64.871, d2 63.568 / 63.539 vs 65.123 / 65.102, d3 63.504 / 63.457 vs 64.864 / 64.852: ibw 8 2.2 %
+faster on every die (device clocks 1.276-1.312 vs 1.303-1.333 GHz: ibw 8 runs at the lower clock, as the solve says, and
+is still faster), the pick (ibw 8) is the faster; tt-metal 80.19. io 19 passed. On the final merge 2f205a58e2b (with
+136a073784a): 0 pick moves (332 / 498, model mode), determinism identical, 551 as above (raw -0.015 / 0.067, -0.001 /
+0.056; scorer +0.001 / 0.066, +0.015 / 0.058 against the head's +0.004 / 0.067, +0.018 / 0.060).
+FIT-3c attempt (292981): the device profiler cannot re-stamp the launch gap. Its build compiles our kernels' own zones
+(C_MM / C_PACK / C_WAIT* per block on the TRISCs, I0_* on the in0 sender, O1_* / F_* on the writer), which lengthen
+the own span by more than the gap: t5120 prep ibw 8 d1's profiled own span exceeds the timed in-replay period by 1.8-4.4 k
+cycles; sub84 in place d0 leaves 0.09-0.39 k. The re-stamp needs BSM's call-slot stamps (a store of the wall clock at
+kernel start / end per call into a CB, copied out every 16th call; no profiler) on a current 1D L1-output and DRAM-output
+program: still open (FIT-3c).
+
+**FIT6 (2026-12-19; debug hook 1D_DEDPUB=0 for the A / B): the dedicated in0 sender's pages queue behind the strip
+reads at the NoC0 doors.** Under the fabric bit, Galaxy 293527 (bh-glx-110-a09u02, tree abee598f987) measured FIT-3b's
+pick, the 1D program with the dedicated in0 sender (pcn 2 ibw 32 1x2 near, 56 cores + the sender), at 43.14-45.06 us.
+The head's BANDS P2 measured 40.75-42.63 on the same dies. Priced at each arm's own device clock, BANDS came out 1.4-1.7 %
+light and the 1D program 8.2-8.8 % light (39.39 at 1.165 GHz against 43.14). The miss was in the existing
+dedicated-sender price (FAB, §2.41 item 4), not in FIT-3b's terms.
+- Zones, Galaxy 295798 (bh-glx-110-a09u20 die 0; tree 376a7da1b49; in0d_rd / in0d_mc's own zones + D0_ISS, PLN3's strip
+  and compute zones; each core's own clock, the last of 6 profiled calls; scratchpad/fit6/an/zan.py):
+  - The sender's block 0: issued 0.2-6.4 k cycles (48 cycles a page; later blocks 4.0 k, 31 a page). It landed at
+    11.6 k, 5.2 k after its last request. The strips' block 0 landed at 6.9 k (median) and 9.0 k (max).
+  - Blocks 1-3 landed 10.1-11.1 k cycles after their issue started.
+  - The multicasts started at 11.7, 17.8, 23.9, 30.4 and 36.9 k: after block 0 the multicast chain binds (5.0-5.4 k a
+    multicast plus about 1 k of receiver credits).
+  - The price had put block 0's landing at L0 + rd0 (about 5 k) and its multicast's end at 11.0 k; the measured end is
+    16.8 k.
+- **Mechanism:** the sender reads its pages through the MRISC (NoC0) doors, the doors the 56 slices' strips use, and a
+  door serves requests in arrival order. The strip readers keep a block of requests at their doors (each re-issues as
+  soon as its block lands), so each sender block lands one strip block after its own read. The block's latency from
+  its issue start is lat = max(iss0, rd0) + max(L0, rd1ch), where rd1ch is the busiest door's strip block at the
+  channel, already priced; the queue covers the latency.
+  - Block 0's multicast starts at lat.
+  - RISCV_0 keeps two blocks in flight: cl >= lat / 2.
+  - A block's read waits for the multicast of block g - IN0_NSLOT: (lat + poll + multicast) / IN0_NSLOT.
+  - There is no wait for an L1 weight, which sends no strip request to a DRAM door.
+  - The in-place interleaved (il) weight's readers keep their NoC0 door requests the same way. There the queue ahead is
+    one il block at the doors, Rb / nb: ILCF2's read bound, which already counts the sender's pages at the NoC0 doors,
+    per K block.
+    - FAB's 288962 il_q27_inproj_m128 in place with the sender measured 74.73 us against a solved price of 69.67
+      (-7 %); it now prices 71.73 (-4 %).
+    - At the run's recorded clock (0.969 GHz) the il model is light even without the bit (the off arm prices 67.3
+      against 72.6 measured): an il-path residual outside the sender (open, §4).
+  - No new constant and no fitted term.
+  - At 1.182 GHz the multicast 0 end prices 16.57 k against the measured 16.8 k, and the chain from compute block 0 to
+    compute block 4 prices 25.2 k against 25.4 k.
+  - Priced at the device clocks, the 1D arms of 293527 and 295798 (10 runs, 4 dies) are +2.1 .. +2.4 % against the
+    sustained time (was -8.2 .. -8.9 %). The rest is outside the sender's chain: the period's launch / tail parts,
+    FIT-3c.
+- **Refuted first reading (kept for the record):** in0d_rd publishes block g - 1 only after it has issued block g, so
+  the publication lags by one issue. A first FIT6 price (376a7da1b49) priced that lag (block 0 at two issues, a loop
+  of IN0_NSLOT - 1 blocks). It matched the totals (-0.1 .. -0.7 %), but for the wrong reason. 295798's experiment P1
+  (in0d_rd patched in the job to publish block g - 1 before issuing block g) did not speed up: 42.61 / 42.69 against
+  42.53 / 42.58 on die 0, 45.13 against 42.12 / 42.18 on die 10. The zones show why: block 0 lands at 11.6 k, after the
+  two issues (10.5 k), so the publication never bound. Publishing earlier is no kernel fix.
+- Device, 295798 ABBA (us, a / b; BANDS = the pick of this change and of the head; 1D = forced ded with 1D_DEDPUB=0):
+  die 0 BANDS 40.09 / 40.20 vs 1D 42.53 / 42.58, die 10 BANDS 39.62 / 39.72 vs 1D 42.12 / 42.18. BANDS is 5.7-6.0 %
+  faster, as 293527 measured on its three dies (5.6-5.8 %). PCC 0.993304 every arm.
+Offline gates, final (model mode, head 47dc62b97b8 vs this branch merged with it, i.e. FIT-3b + FIT6; harness
+scratchpad/fit6/h, gates6.sh):
+- Fabric off: 0 / 332 and 0 / 498 picks move. 34 + 51 1D prices change, -0.1 .. -7.3 %: FIT-3b's parts in place of OVH,
+  as recorded above.
+- fabric=1: 1 pick moves, Galaxy il_q27_inproj_m128 prep, the dedicated sender pcn 2 ibw 16, in1 slots 2 -> 3 (head
+  72.41, now 74.76 against 75.01 for slots 2). Galaxy q27_qkvg_p128 prep stays on the head's BANDS P2.
+- Device check of the move, Galaxy 295965 (bh-glx-110-a09u14, tree 376a7da1b49, pinned configs, AMM_DEBUG=FABRIC_BIT=1;
+  template v2, end reset served, host reset on exit rc 0). ABBA, us, a / b:
+  - die 0: slots 3 72.86 / 73.71 vs slots 2 74.38 / 74.77.
+  - die 10: 75.96 / 76.15 vs 76.97 / 77.01.
+  - The new pick is 1.2-2.0 % faster. tt-metal's best (1d_in0 g12x8 ibw8 pcn2) measured 86.41-86.68 (new / tt 0.84).
+    PCC 0.999963 every arm.
+  - Priced at the runs' own clocks (0.93-0.98 GHz): slots 3 -5.4 .. -5.8 % and slots 2 -7.1 .. -7.3 %. The head priced
+    them at -4.9 .. -5.2 % and -13.4 .. -13.5 %: its slots-2 price was 8 % too light, which is why it picked slots 2.
+  - The common -5 .. -7 % of this compute-heavy il cell (bf8 HiFi2) is outside the sender (open, with FAB's il
+    residual).
+- Determinism: 3 fresh-thread reps of all 830 runs, fabric off and fabric=1, bit-identical to the main-thread run.
+  Planning max 71 ms.
+- 551: raw stamped -0.015 / 0.067, solved -0.001 / 0.056 (head -0.011 / 0.066, +0.002 / 0.056). Scorer +0.001 /
+  0.066, +0.015 / 0.058 (head -0.003 / 0.068, +0.011 / 0.060).
+- krn audit: 857 programs OK, 0 exposed, fabric off and fabric=1.
+Earlier offline gates (head 4407d8f6235 + fit3 merged = 00ee84f0021 vs FIT6 before the il term; harness
+scratchpad/fit6/h):
+- Fabric off: 332 / 498 prices and picks identical (the dedicated sender is offered only under the bit). 551 identical
+  (raw stamped -0.015 / 0.067, solved -0.001 / 0.056; scorer +0.001 / 0.066, +0.015 / 0.058).
+- fabric=1: 3 + 3 prices change (all dedicated-sender programs on DRAM strips); 2 picks move:
+  - Galaxy q27_qkvg_p128 prep **1D ded 41.46 -> BANDS 41.98**: FIT-3b's fabric-on move is undone (the head's pick,
+    measured faster above).
+  - Galaxy il_q27_inproj_m128 prep, ded pcn 2 ibw 16: **in1 slots 2 -> 3** (75.01 vs 74.76; device ABBA in FIT6's
+    next job).
+  - QB2 il_q27_inproj_m128 prep (d0-d3) 58.34 -> 60.38, pick unchanged.
+- Determinism: 830 runs x 3 reps on fresh threads with fabric=1, bit-identical to the main-thread run; planning max
+  73 ms. Harness note: the fabric bit is thread-local (lock_detail::t_fabric), and pharn's thr=1 reps ran without it
+  until FIT6 set it on the body's thread. Earlier "fresh threads, fabric on" determinism runs were fabric-off runs.
+- krn audit (INT's krn_audit_hall): 857 programs OK, 0 exposed, fabric off and fabric=1. No kernel changed.
 
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
@@ -13572,6 +13749,10 @@ ABBA off / on with "2"; `r2d6/vcchg.py` lists the 830 cells each value changes: 
   bf8 P in place) and q27_down_p4k prep 1.20 (500.4 -> 600.3 us, both arms): more reasons for the transposed in-place
   scope. Race (p_race_r2d6.py, 100k producer calls, both consumer NoCs, comparator check 1): clean on Galaxy (the hooked
   transposed R) and on QB2 (the hooked P pick).
+  QB2 race of the transposed in-place program under the default "4" (exabox 295204, p03t06, tree c8806ee04af: dt_dn
+  in place R 3/7/16, AMM_IN1_VCMAP 21760, and its prepared twin): 100k producer calls each, 0 bad words on both consumer
+  NoCs, comparator check 1 (294968 before it failed at ttnn.open_device, the fabric topology mapper on that node: not
+  the op).
 
 
 **A forced gather plan that cannot be built is refused at planning.** `plan="gather:P=2"` keeps the planner's cs, so on
@@ -13778,8 +13959,41 @@ to a bf8_b / bf4_b output, `to_memory_config` to a sharded placement, `copy` int
 
 **C1 for the reduce-scatter.** A priced `matmul_reduce_scatter` whose x is not DRAM interleaved (L1 interleaved or
 sharded) takes the split path: its matmul reads x where it is (matmul_io), where the fused programs copied x to DRAM
-first (FIX-1). A forced fused / decoupled path (RS_PATH) still copies. The all-gather's x copy (C1 for the AG) stays:
-the gather kernels read DRAM pages (GCL3's kernels).
+first (FIX-1). A forced fused / decoupled path (RS_PATH) still copies.
+
+**C1 for the all-gather.** automatmul's gather kernels read DRAM-interleaved pages, so an x in L1 (interleaved) or
+width-sharded in L1 / DRAM (tt-metal's fused AG takes each: GCL4's probes) was copied to DRAM first. Now, with a weight
+read in place (natural K order), tt-metal's all_gather reads x where it is into G and automatmul's matmul follows (the
+split path; recorded in last_info io). A forced fused path, a prepared (K-permuted) weight and the debug hook
+CCL_XCONV=1 keep the copy. Its ABBA against tt-metal's fused AG on each placement decides whether the gather kernels
+must read x in place themselves (open until measured).
+
+**Two-tensor RS input, native.** tt-metal's `minimal_matmul_strided_reduce_scatter_async` takes x as two tensors
+concatenated over K (prefix [.., M, Kp], suffix [.., M, K - Kp], the weight the full [K, N]; GCL4 probe on Galaxy
+295920: PCC 0.99999), which automatmul refused. Now `_rs_common` (both RS signatures) passes the suffix to the matmul
+(private `_a2` -> the C++ op's `a2`) and one 2D program reads both in place, no concat: the io slot after the addcmul's
+(`kIoKspl` = `kIoTern` + 2) carries the suffix's address (patched per call), `Epilogue::kspl` / `CostEpi::kspl` = Kp / 32
+is in the plan key and the program hash, and automatmul's own in0 sender (`AMM_IN0_KSPL`) reads K block k from the
+prefix (page row Kp_t + k ibw + w) or the suffix (page row (Kt - Kp_t) + k ibw - Kp_t + w); runtime args 8 / 9: the
+suffix's address and the core's first row. Every K block lies in one tensor: the planner (`CandKw::kspl`) keeps only
+2D candidates with automatmul's sender whose ibw divides Kp_t, priced as any call; the call is forced to 2D (as F22). The
+suffix is read by read_pages' own loop (the same AMM_IN0_RD / L1 read, command size and NoC), so the DRAM door and
+response-VC audit model of the sender covers it. Each tensor sits on its own padded tiles (a prefix K that is not a
+multiple of 32 against a weight padded per segment, as tt-metal's fused concat: kspl = ceil(Kp / 32)).
+Placements (follow-up; tt-metal's two-tensor MMRS accepts them, Galaxy probes PCC 0.99999): each part DRAM or L1,
+interleaved or sharded, in any pairing. Two interleaved parts in one buffer type are walked by bank (as above);
+any other pair (a sharded part, L1 or DRAM, or two buffer types) is read through the two tensors' own TensorAccessors
+(`CallIo::kspl_acc`: AMM_IN0_ACC with AMM_IN0_KSPL, the prefix's accessor args at ct 29 and the suffix's after them
+(`CallIo::a2_accessor_ct`), AMM_IN0_RD per tile, so under fabric every DRAM read is <= 1 KiB on NoC1 either way). The
+audit model reads both accessors (DRAM if either is). A sharded part is planned as interleaved input (never the L1S
+routes; matmul_io neither converts it), priced at the prefix's buffer type; the plan key carries both placements and
+the program hash both specs. Refused (ValueError): two dtypes (tt-metal refuses it too), 16x32 / 8x32 or row-major
+parts (tt-metal accepts a 16x32 two-tensor x and returns PCC 0.05: SUPPORT_MATRIX defect T-13), a sharded part with
+leading dims to fold, transpose_a, in0_column_offset, output chunks, the fused addcmul in the matmul, SwiGLU, batched /
+sparse weights; more than two tensors. Without the defines the in0 sender is unchanged (preprocessed source identical
+with AMM_IN0_KSPL off, and with AMM_IN0_KSPL on and AMM_IN0_ACC off identical to the first, device-validated version). Tests: `test_automatmul_ccl_bias.py::test_rs_two_tensor` (S 256 / 1024, Kp 512 / 384
+of 1024, a bias), `test_rs_two_tensor_unaligned`, `test_rs_two_tensor_placements` (l1, l1ws, dramws, mixed, bf8, fp32),
+`test_rs_two_tensor_addcmul` (the RS's addcmul, s 0.5) and `test_rs_two_tensor_refused`.
 
 **C8: output chunks written natively (tt-metal's `chunks` / `chunk_sizes`).** tt-metal's fused all-gather returns its
 output as equal column chunks, each its own tensor; automatmul sliced its one output (one ttnn.slice per chunk). Now
@@ -13839,7 +14053,14 @@ b + 8 j, the output permuted back), so the pair fold took two gates or two ups, 
 N' 2176 only, Nt % 8 != 0, read tile by tile). Fix (e1510366536): wrap_weight(natural=true) reads a SwiGLU weight in
 place tile by tile in natural column order; matmul() refuses a SwiGLU on permuted columns (TT_FATAL). F22 then serves
 the bias on that weight (a prepared paired weight keeps refusing a bias: its strip order gives the bias no visible
-pair order). Debug hook SWIGLU_BIAS=0: refused (A / B).
+pair order). Debug hook SWIGLU_BIAS=0: refused (A / B). F22b: on the split path alone the Galaxy's S 2048 call was
+0.99-1.04 x tt (295601: the gather is not overlapped), so the fused AG's 2D program serves it too (the same compute
+bias pass and epi_pack<2>; ccl plan_2d kw.bias with the pair) and the path is priced as any call.
+
+**AG fused_activation (GCL4, on NAT17's P2, DESIGN 2.81).** all_gather_matmul / tt-metal's AG signatures take any
+ttnn UnaryOpType / UnaryWithParam as the activation (tt-metal's fused_activation): fused into the 2D epilogue after the
+bias (KEY:UNARY) on both paths; LGAMMA runs after the call (one ttnn.unary_chain, as ttnn.linear; not with an
+output_tensor or an addcmul). The RS signatures already took P2 through their matmul (F21).
 
 **C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
 bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS
@@ -13943,7 +14164,6 @@ transaction id per read).** Class H for the quantities each part isolates.
   the wait away in the model.
 - Open: hol_waits under-prices deep same-door blocks (q36 pcn 1 ibw 16: core term 158 us against 200-217 measured).
   - Probe 291878 (above) measured the law. Pricing φ into plan_sparse is SPM4's step (§4 GDDR-1).
-
 ### 2.72 The TDP activity per role: the activation format, DRAM and NoC bytes from role-pure probes (CAL2, 2026-12-18)
 
 **Why.** §2.57 item 5 (CAL-1): the clock map is not a function of busy cycles alone. The activity G the solve reads
@@ -14366,6 +14586,16 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
   price takes the same floor; GCB ABBA (QB2 294141, 12 Llama cells, one-slice GCB) 0.889-0.937 of tt-metal, as before
   (290141: 0.892-0.937). The merged ranges did not move ring32_stream / ff1_r64_stream (1.0088 / 1.0020): the
   dispatch was hidden behind the previous call (§4 GCB5-R).
+- **DIRECT's reads in flight (round (b), QB2 294530 / Galaxy 294910, ABBA x 3).** wk_mcast_r2 with 8 / 2 in flight,
+  block 0 first + 4, block 0 first + 8: QB2 1.004 / 0.9995 / 0.9974 / 1.0345, Galaxy 1.0205 / 1.0131 / 1.0113 / 1.0497.
+  Every worker's further blocks in flight only queue at the banks (R x n block reads), and block 0 and the prefetcher's
+  own reads wait behind them; reading block 0 alone while the others wait behind it costs more than it saves. The plan
+  sets DIRECT's reads in flight to cover the loaded DRAM page latency at the stream's pace, ceil(L_PAGE_DRAM_US f /
+  period), bounded by 2 (double buffering: the next block lands while the current one is consumed; 1 exposes the
+  latency on every block) and 15 (the NoC's read transaction ids; pipe_in0 waits per block on its own id)
+  (in0_win; wk_mcast_r2: 2). The gather's reads in flight (gcb_in0, 2 / 4 vs 8) moved nothing beyond the
+  spread (QB2 ring32 1.007 / 1.0036 / 1.0042, Galaxy 0.9925 / 0.9938 / 0.9936, Galaxy tg_ff2 1.013 / 1.0157 at 2):
+  kept at 8.
 - **Price of the stream** (t_stream): the first block one turn after the layer starts (the sender's ring is empty then),
   NB - 1 periods, the last block's compute and the pack. Not priced (DESIGN-open GCB5-1): the row links several senders'
   writes share (the per-sender spread above), the end-of-layer barrier's last ack, the producer's DRAM reader.
@@ -14699,6 +14929,786 @@ moves to 8:4:1:0:0 (1.012 of the measured best; the head's 16:3:1 1.028, SPM6's 
   identical (stamped -0.009 / 0.064, solved +0.004 / 0.055); krn audit 0 / 830 exposed, fabric off and FABRIC_BIT=1, no
   diff; sparse audit 39 / 39 doors OK fabric off and on (38 programs differ: the moved picks), with SPM7-T16's 13 32x16
   cases K18 OK, response-VC lock SAFE, fence OK on all 52 x 2; gated -Werror sandbox build of 710a74461f9 OK.
+### 2.80 The fused all-gather on a transposed 2D plan; the orientation priced fused (GCL6, 2026-12-18)
+
+Branch `tcheda/automatmul-gcl6` (head 8a033cb02d5 + GCL3 f1bedf9d438). Release blocker (coordinator, 2026-12-18): the
+plain fused AG lost to tt_dit's own get_agmm_config at large S on QB2 (GCL5 294245): flux_o bf16 1.035 / 1.063 at S
+4096 / 8192 (bf8 weights 1.036 / 1.061), wan_o bf16 1.176 at S 8192. Tools: `scratchpad/gcl6/` (krn: krn_audit with
+PRICES / PLAN2D / PLANMS, cases_dit / cases_tr / cases_race / cases_q4; scripts: gcl6_inner.sh phases 1 io, 2 ccl,
+3 race, 8 orientation probe, 9 zone stamps (wz.py), 4 ABBA; an6.py).
+- **Mechanism (GCL3, §2.55 tail).** The fused-AG builder took only untransposed 2D plans: the in0 senders in column 0,
+  which are the gather's gate cores (0, y), so plan_2d never offered transposed candidates for a collective. flux_o's
+  N' 768 (24 tiles) then spreads over 8 columns (8 x 9 = 72 cores, pcm 29 at S 8192); tt_dit runs transposed, M over
+  11 columns.
+- **Transposed fused AG.** `build_fused_ag`: on a transposed plan (`Cfg::tr`, mm2d's `P(x, y) = (y, x)`) the in0
+  senders, one per M block, are row 0 (core (y, 0)); the gather's gate semaphores (GATE_BASE..) live there, the gate
+  table (`Spec` gate cores, `xag_wr.cpp` raise: unicast increments by NoC x / y) names them, and the x-address runtime
+  word 7 is patched on them. No kernel changes: xfu_in0_sender reads its block and multicast rectangle from runtime
+  args, the workers raise gates by coordinates, the in0 credit handshake is mm2d's (K18 checks it at launch:
+  `guard::check_program`). `program_2d` passes the plan's orientation (was false) and, transposed, splits the in1
+  sender's weight reads under AMM_RD1 (mm2d runs the transposed in1 sender on NoC1; every NoC1 DRAM read of a
+  collective is split, the response-VC lock rule; cost2d prices it so under plan_2d's FabricScope). The gather
+  workers keep their free cores: a transposed grid is at most 11 x 9 on (fx, fy - 1), row 9 free (choose_workers).
+- **Pricing: each orientation fused.** price_ag prices the untransposed plan, the transposed plan (`Plan2DArgs::tr_only`)
+  and, where either chunks, the one-chunk plan, each through fused_of (gate stalls, gather, the fused clock), and keeps
+  the cheapest fused price (untransposed on a tie). The matmul-cheapest orientation is not always the fused-cheapest:
+  Galaxy q_gdn_out bf8 2048 / 4096's transposed plan is matmul-cheaper and fused-dearer (+0.3 / +1.4 %, more gate stall
+  per row block); it stays untransposed. SwiGLU, output chunks, GCL5's fused addcmul (§2.76) and GCL4's L1 weight read
+  in place keep the untransposed plan (plan_2d's kw.tr): a transposed collective with them is untested on device, not
+  refused (they run as before).
+  Debug hook CCL_TR=0: untransposed only (A / B).
+- **One-chunk plans per orientation.** The one-chunk plan is searched in the orientation of each multi-chunk plan (a
+  one-chunk search over both orientations returns only the matmul-cheaper one, whose fused price can be the dearer:
+  Galaxy q_gdn_out bf16 4096 under CCL_PLRD; tr_qkv_x8 S 4096 -1.8 % by default).
+- **L1 room.** The collectives plan under the device's L1 CB room at call time (ccl_room = call_cb_room(
+  cb_room_from_allocator): the lowest allocated L1 address less the output's L1 pages, rounded down to 16 KiB; unset
+  when it covers the full budget; CclRoomScope; ccl_cb_budget = min(1400 KiB, room - the fence CB)). The room is part
+  of the call key (room_sig), so a call is planned once per room it sees, and the price, the 2D plan, the gather
+  placement and the sender NoC are one function of that room: price_ag prices the plan plan_fused_ag builds (the
+  choice's AgPrice is reused) on the placement build_fused_ag places. A different room can give a different plan:
+  flux_o bf16 S 8192 takes the transposed 11 x 8 grid (NoC1 senders, priced 568) at the full budget or at a room under
+  ~1.25 MB, and the 11 x 6 grid (1 % matmul-cheaper; NoC0 senders, the reader on NoC1 with its split, priced 676) at
+  1.3-1.4 MB, which QB2 295297's bench process had (measured 642.7; 294874's planned 11 x 8: flux_o8 597.6). For a fixed room planning is deterministic:
+  krn_audit at croom 1350000, two runs over the DiT / q4 / GCL3-bench cases, identical prices, plans and programs.
+- **Planning.** ccl_ops priced every AG call twice (choose_ag's price_ag, then plan_fused_ag's own): plan_fused_ag now
+  takes the choice's AgPrice. Per call (krn_audit PLANMS, M1 Mac): S <= 4096 max 102 ms (was 2 x 84), S 8192 180 ms
+  (was 2 x 119); the transposed searches cost ~+20 %. A union search over plan_2d's K blocks (one cost2d::plan) was
+  3.5x faster but not the same plans (cost2d's chunk search is not exhaustive over a union: wan_o S 1024 +0.5 %,
+  q4_mlp_gu bf16 4096 +5 %): not taken.
+- **R2D6 interaction (fixed here).** R2D6's in1 VC map (2D_I1VC default "4": transposed programs with an in-place
+  weight) excluded the collectives by `extra.posted`, but program_2d builds them posted since KRN; a transposed
+  in-place fused-AG plan would have taken the map unchecked against the gather's streams. `Mm2dExtra::collective`
+  keeps every collective 2D program off it.
+- **The gather's sender NoC (not changed; debug hook CCL_PLRD=1).** For 2-tile packets choose_workers ranks placements
+  without the NoC1 reader split that fused_of then charges (GCL3, §2.55), so offline most of the "transposed" gain in
+  the price is the sender NoC: flux_o S 8192 untransposed 685.5, + NoC1 senders 577.8, transposed 567.4. Device (QB2
+  294874, ABBA arms, bf8 weights): the orientation is real (flux_o8 8192: transposed 597.6, untransposed + NoC1 senders
+  642.3, untransposed 645.2; tt_dit 613.0); CCL_PLRD (rank with the split) gains 1-2.5 % on q4_gdn_out / q4_mlp_gu bf16
+  where the price promised 5-13 %, and GCL3 measured NoC1 senders slower on Galaxy at 2-tile bf16 (§2.55, 292054). The
+  unpriced term is the NoC1 senders' shared-link cost (X9 M1, ~0.28 us per packet); CCL_PLRD stays off (§4 GCL6-1).
+- **Offline.** 830 / 332: 0 picks move, determinism, 551 accuracy unchanged; krn audit fabric off / on clean. Collective
+  audit (cases_cclall, cases_gcl2, the transposed / race / DiT / q4 / GCL3-bench cases; grd=1, K18 on; fabric off and
+  on): every program GRD OK, 0 exposed, 0 fence findings, the 11 build refusals of the base (Galaxy FusedRS).
+  Fused-price moves vs the base, every one cheaper or equal (0 dearer): the DiT ops (S >= 2048 0.83-0.90), q4_gdn_out
+  bf16 (0.88-0.90), Galaxy q_gdn_out bf16 (0.88), l70_ff2 bf16 2048 (0.92), the rest <= 1 %.
+
+#### 2.80 (GCL8) The gather's sender NoC by topology: M1 on Galaxy; planning time (GCL8, 2026-12-19)
+
+Branch `tcheda/automatmul-gcl8` (GCL6 823d5e8f0c5 + head 4407d8f6235). Tools: `scratchpad/gcl8/` (krn: krn_audit with
+PLACE lines, `cfx` / `cfy` / `ceth=`; m1: the X9 flit simulator runs on the Galaxy and QB2 geometries).
+- **Rule (coordinator, 2026-12-19): on a Galaxy group the gather never places senders whose routes are shared, on
+  either NoC.** `LoopCosts::no_shared` (set by fused_ag_loops on a Galaxy group) keeps choose_workers off every
+  placement row with `shared` set: a sender route sharing a link with another sender's route, or, on NoC1, with the
+  router's writes into the NoC1 doors (`rx_door_links`). A plan with no unshared placement is no fused plan (t_pair
+  +inf, fused price +inf), and each search whose plan is dropped (an orientation's matmul-cheapest plan, or its
+  one-chunk plan) runs again one column narrower, whose free column gives the gather workers distinct rows, with the
+  narrower plan's own one-chunk plan where it chunks; those are priced as any other. It is a structural avoidance rule
+  like the DRAM door rule, with no constant; its scope is the platform where M1 was measured, not a derivation (QB2
+  shows the same census without the slowdown, below). Debug hooks XRD_NOC / XRD_PLACE still force any placement
+  (A / B), and CCL_M1R=0 drops the rule (the GCL6 picks, checked offline on every moved case). Besides it, the
+  placement ranking stays scoped by topology: QB2's 4-die ring ranks by the packet time fused_of charges (GCL6: the
+  2-tile reader's NoC1 split, NoC1 senders against the incoming payload writes); any Galaxy group keeps GCL3's ranking.
+  - First form NoC1 only (10a44e0b634); then GCL5 295813 (10a44e0b634, Galaxy) measured plan B with its row + NoC0
+    senders (4 streams east along row 11, the row of NoC0 doors 0 / 4) 415 / 421.8 us (plain / addcmul) against A's
+    rows + NoC0 381 / 393.3, priced as a tie (394.1 / 394.2): the shared NoC0 row is slow too, so the rule covers both
+    NoCs. The plain cell picks transposed 12 x 4 rows + NoC0 there at ~359 us (tt_dit 409-428).
+  - Picks it moves (krn_audit, the Galaxy grid fx 12 and axis-0 channels 2-5, fabric bit; 16 Galaxy cases, every QB2
+    and non-CCL line identical): flux_o_n8 bf8 S 4096 (fluxn8b8, rg4 / rg8 n8) 12 x 8 row + NoC1 (330.5) ->
+    transposed 12 x 4 rows + NoC0 (388.2); untransposed only (the fused addcmul, CCL_TR=0) bf8 12 x 8 -> A 6 x 8 (394.2);
+    rg4 / rg8 flux bf8 weight 2 chunks 12 x 6 NoC1 (351.0 / 388.1) -> 1 chunk transposed 12 x 6 NoC0 (371.1 / 415.5);
+    gi_bf16_4096 transposed 12 x 9 NoC1 (926.4) -> untransposed 11 x 9 NoC0 (1045.1); cov_gcl_ag_r8_m1k (and the
+    multicast variant) 12 x 8 row + NoC1 (377.9) -> transposed 11 x 9 rows + NoC0 (398.2); bf8-x points with a 12-wide
+    row + NoC0 plan -> 11 columns: ff2_bf8_4096 380.1 -> 380.8, gi_bf8_4096 800.2 -> 804.3, rg4 / rg8 x8 273.2 / 292.4
+    -> 273.7 / 292.9. The new prices are higher because the old ones charged the shared senders 0.227 us per packet
+    against ~0.315 measured. Device check: every moved case old (CCL_M1R=0) vs new vs tt in the GCL8 Galaxy job.
+  - GCL5's diag4 (Galaxy 295752, flux_o_n8_full S 4096, plans forced with AMM_2D_FORCE, 2 runs each): B (12 x 8 row +
+    NoC1) costs a constant +48-52 us over A (6 x 8 rows + NoC0) in every arm: plain bf16 381.1 / 433.0, bf8 380.7 /
+    432.4; the fused addcmul s 0.5 392.7 / 441.5 (bf16), 393.1 / 441.0 (bf8). tt_dit 428.4 / 418.4 (plain 419.5 /
+    409.3). Unforced, the GCL3 ranking picked B for bf8 and every s != 1 (priced 330.5 against A's 396.9): GCL3's
+    ranking decides the placement within a plan, but A against B is decided by the plan's fused price, which charged
+    B's NoC1 senders 0.227. Hence the rule above rather than the ranking alone.
+  - So the placement's sender NoC is ranked per topology, a property of the call's fabric group (ring), not of a die,
+    and the Galaxy avoids shared NoC1 sender routes. The closed-form M1 price (or X9's distinct sender VCs) that would
+    lift both is §4 GCL8-1. Release condition (coordinator): every Galaxy AG pick <= tt and <= its old pick on the
+    device (GCL8 Galaxy job).
+- **Planning time: the 2D searches in parallel, lock-free debug hooks.** price_ag spent its time in plan_2d's
+  cost2d::plan calls, one per (orientation, ibw): flux_o bf16 S 8192 untransposed 90 ms, transposed 65 ms, the split
+  path's plan (amm) 13 ms, the rest about 2 ms.
+  - `plan_2d_multi` runs every (args, ibw) search on up to min(16, cores / 2) threads (planning runs in the user's
+    process during op dispatch; env `AMM_PLAN_THREADS=<n>` overrides, 1 = the calling thread only). The caller's thread-local inputs
+    (clock model, CCL room, fabric bit) are carried to each worker; the memos are thread-local caches. Each args' plan
+    is then chosen over its ibws in their order, as the sequential loop did, so the result is the same bit for bit.
+    price_ag runs both orientations through it and prices the split path's plan on the calling thread meanwhile.
+    plan_2d is plan_2d_multi with one args.
+  - The threads at first ran slower than one (2 / 4 / 8 / 14 threads: 140 / 203 / 328 / 306 ms against 171): every
+    `debug::get` took a process mutex, and the planner reads hooks on its hot paths. Readers now load an immutable
+    snapshot through one atomic pointer. Every map `debug::set` installs stays alive for the process: a handful per
+    process or test, and a reader holds its pointer only inside get. This also serves cost1d's existing par_for
+    threads.
+  - Result: flux_o bf16 S 8192 at 1 / 2 / 4 / 8 / 14 threads: 170 / 95 / 74 / 55 / 45 ms (M-series Mac, krn_audit
+    PLANMS, one price_ag, cold process).
+  - The plans do not depend on the thread count: the CCL sweep at AMM_PLAN_THREADS=1 and at the default (half the
+    cores) gives identical PRICES / PLAN2D / PLACE lines (slowest call 174.0 ms on 1 thread, 69.5 ms on 7).
+  - Over the CCL sweep (cases_cclall, gcl2, gcl3, q4, dit, tr, race and the Galaxy cells; 293 price_ag calls, fabric
+    bit on), the slowest call drops from 119.1 to 56.1 ms at S <= 4096 and from 180.9 to 73.4 ms at S 8192. Every
+    PRICES / PLAN2D / PLACE line is identical to the sequential build.
+
+### 2.81 Every ttnn unary activation in the compute epilogue (NAT12, 2026-12-18)
+
+**The gap.** An activation outside the pack-thread epilogue's list (relu + the ten KernelActivations of §2.13 / round
+3: ttnn.linear's strings exp, sqrt, rsqrt, recip, log, log1p, log2, log10, sin, cos, sinh, cosh, abs, sign, square,
+xielu, hardmish, mish, mish_approx, and any other ttnn.UnaryOpType / UnaryWithParam) ran after the call as one
+`ttnn.unary_chain` (USE §2.40; py `_matmul` and `_gcb_matmul`): one more op, the output read and written once more.
+tt-metal does the same for `linear(activation=...)` without core_grid (matmul.cpp:399-405 trailing_activation, :499
+unary_chain: for *every* activation, fused list included) and TT_THROWs on any other op in
+`program_config.fused_activation` (matmul_utilities.hpp get_activation_type). Inventory of every op around our
+programs: scratchpad/nat12/inventory.md.
+
+**Change.** Such an op is the key KEY:UNARY:p0:p1:p2 (p0 = UnaryOpType | parameter count << 16, p1 / p2 the parameters'
+fp32 bits; py `_unary_key`) and runs in the program: tt-metal's own SFPU code for it (unary_op_utils `get_defines`,
+id ACTIVATION, idst i_: the defines its unary program and its bmm / minimal_matmul kernels use) on the math thread over
+each final subblock's Dst tiles, after the fused bias, right before the commit (`amm_epi.h` AMM_MATH_EPI, shared with
+GCB4's pipes, GCB4's section "Native epilogue"). Kernels: compute.cpp (BANDS, GATHER, ROWS, GCB) as GCB4 wrote it, and
+mm2d_compute.cpp (1D, 2D, batched; the collectives' 2D programs, which GCL wires): AMM_MATH_EPI(n) runs the op's init
+then the op (BH LLK: reciprocal's, typecast's, unary max / min's, signbit's and the compare-with-zero ops' SFPU init
+reprograms ADDR_MOD_6, which mm_fast.h's row MOP also uses), and mm2d_compute re-inits the matmul (matmul_block_init +
+row_mop_init) after it for the next subblock, as its bias pass does. math_approx_mode: tt-metal's unary program runs
+every op with math_approx_mode false (unary_program_factory.cpp:545), and so does every automatmul program, so the
+numerics are tt-metal's op on the fp32 Dst value (tt-metal's chain applies it to the rounded output: ours is at least
+as accurate, notably for a bf8 / bf4 output); the op's own fast / approximate parameter (exp's, mish_approx's, ...) is
+passed as given. Host: `hw::act_defines` builds them through a builder amm_unary.cpp registers (the planner and the
+program builders compile without ttnn's unary headers: the offline harnesses link). After an unfused bias (R9a / R9c)
+the op rides in the bias add's post-activations (binary_ng runs the same SFPU code), as before for the fused list.
+
+**Beyond tt.** `program_config.fused_activation` with any unary op now runs (fused) where tt-metal's matmul TT_THROWs;
+`activation=` with any op is one program where ttnn.linear runs two.
+
+**Dedicated-kernel ops (NAT13, 2026-12-18).** tt-metal's unary program runs seven ops with their own compute kernels
+(unary_op_utils `get_compute_kernel_path` / `uses_dedicated_compute_kernel`): HARDSWISH, LOGSIGMOID, LGAMMA, LOGIT and
+IDENTITY get empty defines from `get_defines` (an identity), WHERE_TSS and MAC_TSS defines over Dst tiles 1 and 2 that
+their kernels fill with the scalars first. Fused as they came, the epilogue computed x for the first four and
+overwrote the neighbouring output tiles for the last two (NAT12's tree; ttnn.linear accepts all seven as a
+UnaryWithParam activation and runs them by unary_chain). `hw::unary_act_defines` now builds them on the one Dst tile
+(amm_unary.cpp `dedicated_defines`) from tt-metal's generic SFPU ops, each op's init right before its call, as tt-metal's
+own unary chains do (SFPU_OP_CHAIN_0; SFPU_OP_INIT_ACTIVATION empty, SFPU_OP_FUNC_ACTIVATION the chain):
+- MAC_TSS(b, c) = mul_unary(b), add_unary(c) (two fp32 roundings where tt-metal's mac_tile has one);
+- WHERE_TSS(t, f) = unary_ne(0) (1 / 0), mul_unary(t - f), add_unary(f): t - f is rounded to fp32 once, so the true
+  branch is t to within one fp32 rounding of max(|t|, |f|) (exact when f = 0 or t = f);
+- LOGSIGMOID = neg, softplus(beta 1, threshold 20), neg (-softplus(-x); tt-metal's kernel uses its fast exp);
+- LOGIT(eps) = [clamp_tss(min(eps, 1 - eps), max(eps, 1 - eps)) when eps >= 0, as tt-metal], recip, add_unary(-1),
+  log, neg (-log(1 / x - 1)): one value per lane cannot hold both x and 1 - x, so near x = 1 the absolute error is
+  about u / (1 - x) (u = 2^-24) where tt-metal's x / (1 - x) keeps u; below the bf16 output rounding for 1 - x > 2^-15;
+- IDENTITY = nothing; HARDSWISH = tt-metal's hardsigmoid init (Prgm0 = 1 / 6, Prgm1 = 0.5) and one SFPU pass
+  x * _relu_max_body_(x Prgm0 + Prgm1, 1) written as a lambda in the FUNC define (`_llk_math_eltwise_unary_sfpu_params_`).
+LGAMMA's kernel needs five Dst tiles (Stirling, the reflection's sin and floor, where): no one-tile form, so the package
+runs it after the call by one ttnn.unary_chain (py `_UNARY_AFTER`, recorded in last_info io), as ttnn.linear runs every
+activation; a native form needs scratch Dst tiles beside the subblock (§4 NAT13-1). The probe measures the chains as built
+(test_unary_cycles; job 292986 used a Python mirror of these defines on the older tree,
+test_dedicated_defines_mirror checks the mirror against the C++). Accuracy: test_dedicated_ops compares each against
+torch and against tt-metal's own unary_chain on the same values (identity weight): QB2 293494 and Galaxy 293458 (2026-12-18), max error vs torch, ours / tt-metal's: hardswish bf16 7.8e-3 / 1.2e-7 (one bf16
+ulp; fp32 1.2e-7 both), logsigmoid 1.6e-2 / 1.8e-2 (fp32 5.2e-5 / 1.8e-2), mac_tss 1.6e-2 / 0 (fp32 0 / 0), where_tss 0 / 0,
+logit_eps 1.6e-2 / 1.3e-5 (fp32 1.53e-5 / 1.29e-5: the eps scalars in fp32, NAT13), logit without eps 1.53e-5 in fp32 (tt-metal
+refuses that form), identity 0 / 0, lgamma 3.8e-2 / 3.8e-2 (after the call, as tt); PCC >= 0.999996 everywhere; sin vs
+ttnn.sin at |x| 1-1000: identical errors (fp32 5.96e-8, bf16 1.95e-3).
+
+**Parameter-only ops.** get_defines takes FILL, ROUND, RELU_MAX / MIN, POWER, POWER_ITERATIVE, HEAVISIDE, REMAINDER, FMOD,
+RDIV, RSUB, RPOW, the four *_UNARY_SFPU, the six UNARY_ compares, PRELU_SFPU, MAXIMUM / MINIMUM, CELU, SOFTCAP,
+POLYGAMMA, HARD / SOFTSHRINK, CLAMP_TSS, THRESHOLD only with parameters: the probe measures each at one representative
+parameter set (PARAM_OPS), and another set of the same op takes the dearest measured set. The bitwise and shift ops
+need an integer input (get_defines throws for a float matmul output; tt-metal's unary_chain refuses them there too).
+
+**sin against ttnn.sin (NAT13, QB2 293257, qb2-120-p01t01).** test_sin_vs_ttnn_sin: values uniform in [-r, r] (bf16, r = 1, 10, 30, 100, 1000) through an identity weight (the fp32 Dst holds them exactly), automatmul's fused sin vs ttnn.sin on the same values, against torch (float64). fp32 output: max error 5.96e-8 at every r, the same as ttnn.sin on a float32 tensor (mean 1.9e-9 .. 1.4e-8, equal to tt-metal's at every r); bf16 output: max 1.95e-3, mean 6.4e-4 .. 7.7e-4, the same as ttnn.sin on the bf16 tensor. Parity: the same SFPU code on the same value, so the range reduction does not lose accuracy up to |x| = 1000; the lower PCC GCB4 saw for in-kernel sin at |x| 30-100 is the matmul's own error amplified by sin's slope (a fixed absolute error in x is a large relative one in sin x), not the op.
+
+**Price (first principles, measured per op).** The op holds the math thread: each final subblock's math share grows by
+`tiles x tile + call` (cost2d / cost1d tails: `hw::act_cyc_arg` < 0 marks a math-thread epilogue, `act_math_part` goes
+into per_sub, `act_pack_part` into the pack side's pass; the serial tails (BANDS, ROWS, GCB and the closed forms that sum
+the epilogue) take its magnitude). `tile` and `call` (the op's init + the matmul re-init) are one measured hardware
+constant per op and parameter set (`hw::unary_table`): kernels/act_probe.cpp's AMM_MATH_ACT mode times AMM_MATH_EPI on
+8 and 2 fp32 Dst tiles (R = 8 / 264 passes differenced, the RISC wall clock in AICLK cycles), test_unary_cycles, every
+UnaryOpType tt-metal's get_defines takes. A parameter set not in the table takes the dearest measured set of the same op;
+an op not in the table is refused at planning (no price without a measurement; debug hook UNARY_BOUND=1 prices it at an
+upper bound, for the measuring job only). The per-application `call` is spread over 8 tiles (ACT_MATH_TILES_PER_CALL,
+the same subblock-size assumption as ACT_LM_TILES_PER_CALL). Table source (NAT13): QB2 exabox 293302 / 293390 (qb2-120-p01t01) and 292986 (qb2-120-p03t06), 2026-12-18, tree 313d2400ea1 with NAT13's test file (act_probe.cpp, amm_epi.h and mm2d_compute unchanged since): 122 parameter sets of 109 UnaryOpTypes, each term the dearer over the runs (the runs agree within 1 cycle per tile except LEZ, 22); about 0.6 s per op, the whole probe 80 s. Examples (cycles per tile / per application): abs 146 / 93, leaky_relu 218 / 95, exp 1011 / 122 (fast form 126 / 177), sin 879 / 134, erf 1314 / 150, sigmoid 1543 / 130, acosh 3247 / 143, IDENTITY 0 / 120 (the matmul re-init alone). Not in the table, by design: the pack-thread activations (relu and the ten KernelActivations: SOFTPLUS / HARDTANH / SELU never reach the UNARY path), LGAMMA (runs after the call, §4 NAT13-1), the bitwise and shift ops, DROPOUT and ZERO_POINT (get_defines throws for a float input; tt-metal's unary_chain refuses them on a matmul output too). RDIV first failed to build in the epilogue (293302 / 293390: tt-metal's unary kernels include rdiv.h and the Converter it needs unconditionally, get_macro_definition gives RDIV no switch): unary_act_defines adds SFPU_OP_RDIV_INCLUDE and SFPU_OP_BINOP_WITH_SCALAR_INCLUDE (292986: 434 / 77).
+
+**Two routes (NAT13, QB2 293039).** Fused is not always cheaper: the op's SFPU cycles land on the plan's own output cores, serial after the K loop, where ttnn.unary_chain spreads them over the whole grid. mish (2327 cycles per tile) at M 128, K 4096, N 4096 ran fused on 1D in 67.9 us against 51.4 for BANDS + unary_chain (the head's route) and 66.7 for tt-metal. So cost::plan_call prices both for a UNARY op on 32-row tiles with no forced plan: the best plan with it fused, and the best plan without it plus unary_after_us (ttnn.unary_chain: CONV_FIXED_US + the larger of the output's bytes read and written at CONV_GBPS and the op's measured SFPU cycles plus the copy and pack per tile, C_COPY + C_PACK_BF16, on ceil(tiles / cores) tiles per core at F_MAX, plus one application). The cheaper runs (CallPlan::act_after; a tie fuses), matmul_io applies the op in place after the call (ActAfterScope: no other caller of matmul() gets an unfused plan) and last_info io names it. As the row-major route (§2.82), this keeps every call at least as fast as the head's route; the op runs fused wherever that is cheaper (every cheap op: exp, abs, leaky_relu, sin at these shapes). The fused walk prices the op on every candidate (1D / 2D: act_cyc_arg in each configuration's per-subblock math share and out_tail; BANDS / ROWS: act_tail_cycles per member core), so a plan with more output cores (smaller blocks) wins for an expensive op before the after-route is considered (pharn, mish M 128 K 4096 N 4096 QB2: BANDS 28.7 -> 35.1, 1D 36.9 -> 43.8, 2D 33.8 -> 43.3 us with the op). Fused-vs-after is a priced choice bounded by tt-metal's own behaviour: ttnn.linear runs every activation by unary_chain after its matmul, so the after-route is at worst tt's structure on automatmul's matmul.
+
+**Offline (NAT13, nat12 3d67b4f55b3 vs the head a7736148d28).** 0 / 332 and 0 / 498 moves (no UNARY activation in the sets; the pack-thread activations' prices are unchanged), determinism (two runs equal), plan max 0.081 s warm under the gate's 8-way load, accuracy 551 identical (stamped -0.009 / 0.064), krn audit 857 OK with fabric off and on, 0 diff (the UNARY epilogue changes the compute kernel's defines only, no DRAM request). Mock JIT (a P150 mock, every plan family x exp / recip / sin / leaky_relu / mish and every dedicated-kernel op, RDIV, TYPECAST): 0 failures.
+
+**Device.** Tests, races and ABBA on both platforms. QB2 293039 (tree 3d67b4f55b3, before the two routes): nat12 392
+passed, act 127, act_fast 254, epi 118, use 16, io 631; race 5 x 100k bad 0 (bands_exp, d1_exp, d2_exp, d2_bias_sin,
+rows_recip); ABBA new / old_chain, new / best tt: exp_m32 0.92 / 0.69, exp_m256 0.90 / 0.77, exp_m2048 0.89 / 0.80, sin_m512
+0.87 / 0.81, leaky_relu 0.90 / 0.78, abs 0.89 / 0.80, erf_m512 1.000 / 0.90, mish_m128 1.32 / 1.017 (fused on 1D; hence the
+two routes). QB2 293494 (tree nat17 f0739a5bbe1 = this code + row-major, head c6975aa95ee): nat12 477 passed, act 127,
+act_fast 254, epi 118; PAR 324 lines (ours vs torch >= tt-metal's own - 1e-3; worst -1.2e-5); race d2_bias_sin bad 0; ABBA
+mish_m128 1.000 / 0.768 (BANDS + unary_chain, 51.32 vs 51.33 us), erf_m512 0.999 / 0.920, recip_m1024 0.927 / 0.842, sqrt_m32
+0.905 / 0.548, log_m4096 0.933 / 0.836. Galaxy 293458 (tree 3f521e443ff, bh-glx-110-a09u02): nat12 413 passed, dedicated 26
+passed, fabric bit (test_fab_nat12) 217 passed; PAR 324, worst -1.2e-5; race 5 x 100k bad 0 on both consumer NoCs; ABBA
+exp_m256 0.894 / 0.843, erf_m512 1.000 / 0.869, leaky_m256 0.899 / 0.847, abs_m2048 0.860 / 0.684, mish_m128 1.060 / 0.865
+(fused 1D 71.3 us priced below BANDS + unary_chain 67.2: §4 NAT17-1).
+
+### 2.82 Row-major output native in 1D / 2D; the row-major call priced on both routes (NAT12b / NAT13, 2026-12-18)
+
+**The gap.** `program_config.untilize_out` (ttnn.matmul; ttnn.linear builds its MatmulParams with untilize_out false
+and ignores it, and so does amm.linear) and a ROW_MAJOR `output_tensor` ran as the tiled call plus ttnn.to_layout
+(inventory P3 / P3o). tt-metal's own untilize_out (its 1D program, pack_untilize per subblock) returns wrong data on BH
+(SUPPORT_MATRIX tt defect T-10: NAT12B_TT_DEFECT), so its correct reference is its interleaved output plus to_layout.
+
+**Change (NAT12b).** The 1D and 2D programs write it: after the K loop mm2d_compute packs the final tiles in subblock
+order, then an untilize pass (amm_rm.h: copy_tile back, pack_untilize_dest into CB 11, the BH math Dst remap restored
+for the next matmul) turns each tile row into 32 row segments; the writers (2D sender / receiver, the 1D NoC1 writer)
+write one request per row segment and run of consecutive output columns, posted with the AmmOwFence read-back fence on
+DRAM (the last 64 B aligned down), plain on L1. Restrictions (planner, CandKw rm): 1D / 2D only (tiles_only), one output
+block per core (nob 1), no remainder subblocks, no AMM_OUT_R1, no half32 view. Served on interleaved 32x32-tile I/O,
+one weight matrix, bf16 / fp32 out (no block-float row-major), a fused bias; everything else keeps to_layout (listed in
+SUPPORT_MATRIX; tt-metal's 1D program refuses or is wrong on each). Price: cost2d::rm_tail_cycles (the untilize pass
+as the reload of the block's tiles, plus 32 x rows row-write issues at C_ISS1_REQ each), added to the 1D / 2D span.
+
+**Both routes priced (NAT13; coordinator 2026-12-18: nothing may get slower than the head).** The 1D / 2D restriction
+costs where another family wins: on the 332 set (offline pharn, row-major on every case) the restricted pick is priced
++5.5 % median on raw weights, worst q27_qkvg_p128 1.26 (BANDS 33.4 -> 2D 42.0 us) and notra_m32 1.17 (BANDS -> 1D), and
+on prepared weights il_head_m32 1.64 (BANDS 678 -> 2D 1114 us: no 1D config for a prepared weight at that N). So a
+row-major call has two routes in one planning entry (call_path plan_call): the tiled walk (any family, its pick plus
+`rm_after_us`, ttnn's to_layout as one conversion op over the bytes it reads and writes, cost::conversion_us), then the
+native walk bounded by that price (Planner::bound0: only a cheaper row-major 1D / 2D plan is priced in full; none ->
+the tiled route). The cheaper runs (CallPlan::rm_tiled; a tie keeps the native one, no op after the call) and
+last_info io names the tiled route ("row-major by the tiled plan + to_layout (priced cheaper ...)"). Planning: 3-10 ms
+standalone for the dearest rm signatures (q27_*_p128 prep on Galaxy), 0.102 s max over the 332 set under the gate's
+8-way parallel load (tiled alone there: 0.073 s). The real fix for the cases where the tiled route wins: row-major page
+writers for BANDS (astream_out) and ROWS (§4 NAT13-2).
+
+**Offline (NAT13).** Gates on nat12b 80057e1029e vs the head (a7736148d28): 0 / 332 and 0 / 498 moves (no row-major case in the sets), determinism, accuracy 551 identical, krn 857 OK with fabric off and on, 0 diff. The static door audit with every case's output row-major (krn_audit rm=1: the row-page writers' requests, io.out_rowb as the buffer's aligned page): 861 programs OK with fabric off and on; 8 refused at build (Galaxy dt_* M 1024 with a bf8 / bf4 output, which matmul_io never sends row-major: no block-float row-major).
+
+**Device.** NAT12B_DEVICE.
+
+**BANDS and ROWS (NAT17, NAT13-2).** The two families the tiled route won on now write row pages too. compute.cpp,
+after the last pack (cb_out holds the core's MR x W tiles row-major, epilogue applied; a K split's other bands have
+returned before), runs amm_rm::untilize_block<W, 1, W> into CB 11 (two tile rows of the core's width); astream_out takes
+it tile row by tile row and writes each datum row as one request per run of consecutive output columns (amm_rm::block
+with astream_out's AMM_OCOL column map; a padded core pops unwritten), posted with the fence read-back on DRAM (finish
+at CB 11's free space), never fence-early. Planner: tiles_only and the ROWS gate no longer exclude a row-major call;
+32-row tiles only (BANDS shapes of 16-row tiles skipped). L1: shape5 / rows::shape count CB 11. Price: rm_tail_cycles
+(the untilize pass as a reload of the core's tiles plus 32 x rows row issues) added in the BANDS tail per output core and
+at each ROWS core's end (ROWS drops its per-tile-page issue term for it); both routes stay priced (plan_call). Offline
+(nat17 vs head 8ea3457c8e3): 0 / 332, 0 / 498, determinism, accuracy 551 identical, krn 857 OK fabric off / on, 0 diff
+(no row-major case in those sets); the row-major door audit (krn rm=1 on every case): 821 programs OK fabric off and on,
+48 refused at build, all configurations matmul_io never sends row-major (40 on 16-row-tile inputs, 8 Galaxy dt_* with a
+bf8 / bf4 output). Over the 332 set with every call row-major (pharn rm=1) the picks move from 1D 88 / BANDS 68 (tiled
+route) to BANDS 124 / 1D 34 native, e.g. qb2 notra_m32 prep 1D -> BANDS (0.90 x), glx l70_wo prep 0.88 x. Planning
+(both walks): serial max 0.089 s (glx q27_inproj_p128 prep; median 9 ms), the bar (coordinator 2026-12-18); 0.101 s
+on that one case under the harness's 8-way parallel load is host-load-induced (the same walk, CPU shared).
+Mock JIT (P150): every BANDS / ROWS row-major case (forced BANDS, P2, K split, spill, ragged, raw strips, ROWS, bias +
+activation, output_tensor) builds. Device: NAT17_DEVICE.
+
+**The untilize per subblock row; banked row writers (NAT19, 2026-12-19).** QB2 293494 measured the NAT12b / NAT17
+kernels at 0.85-1.29 x the tiled plan + ttnn.to_layout (rm_q27_qkvg_p128 1.294, rm_dt_up_m1024 1.113, rm_notra_m32 1.104,
+rm_m2048 1.078; coordinator: to_layout after our op breaks the native-I/O bar, so the kernels must win, not the route
+choice). Mechanisms the tiled output has not got: (1) the untilize as a serial pass after the last pack (copy_tile back and
+pack_untilize_dest, a full Dst acquire / commit / wait / release per <= 4 tiles), the writer idle until it starts, where
+the tiled writer drains subblocks as they are packed; (2) the untilize pack itself: Galaxy 295753's zones (BANDS spill, one
+tile row per core) put pack_untilize_dest at 339 / 418 / 620 cycles per tile at W 4 / 12 / 30 against about 85 for the
+tiled copy-out's copy + pack; (3) every core writing its rows in the same order: row r is page r, in bank r % 8, so at any
+moment every output core writes the same bank (a convoy on one door of eight).
+Change:
+- Compute: the final tiles are packed as for a tiled output (every epilogue unchanged) into cb_out, then
+  amm_rm::untilize_rows turns tile rows into the row-major CB: tt-metal's fast untilize (fast_untilize.h, the path ttnn's
+  untilize ops take: bf16, W >= 2, contiguous tile rows; host define AMM_RM_FAST), else copy_tile + pack_untilize_dest UB
+  tiles at a time (fp32, W = 1, tile rows split over subblocks). mm2d_compute (1D / 2D): per subblock row of the last K
+  block, right after its last subblock's pack, then the matmul's configuration back (the writer drains the row while the
+  next one computes); cb_out holds one subblock row, the row-major CB the whole block (never refilled). compute.cpp
+  (BANDS / ROWS): after the copy-out pass, tile row by tile row into a two-row row-major CB. The BH Dst remap the untilize
+  needs is set once (amm_rm::remap_on, math thread, no Dst tile live) before the last K block / the untilize, and left on
+  (matmuls and tile packs under it are unchanged: 295753's bias-pass tests).
+- Rejected (Galaxy 295753, NAT19's first form): pack_untilize_dest straight from the final Dst tiles. The packer's
+  untilize mode expects Dst as an A2D datacopy or an eltwise op writes it (tt-llk llk_pack_untilize.h), not a matmul's:
+  every row-major test that untilized a matmul's Dst failed (1D, 2D without bias, BANDS SPILL 0, ROWS) and one hung (2D
+  with the pack-thread silu); those through a copy or the bias add passed. It is tt-metal's untilize_out defect (T-10) too.
+- Writers (amm_rm::block): per tile row, bank by bank (its rows d = b, b + 8, b + 16, b + 24; row0 is a multiple of 32),
+  the bank's door and static VC set once (noc_async_write_set_state on the writer's NoC, the bank-id address as before:
+  the same doors) and each row segment issued with its addresses and size only (noc_async_write_with_state, posted under
+  AMM_OUT_POSTED; the fence's last-block per bank, AmmOwFence::note_rm); the bank order rotated per block (rot = the
+  block's column index + its first tile row), so the cores writing the same rows spread over the eight banks (debug hook
+  RM_ROT=0: no rotation, the probe's A / B). BANDS / ROWS (a two-row CB the compute refills, AMM_RM_RING): a row's writes
+  have left L1 (flushed) before it is popped. A segment is the largest request the layout allows: consecutive row pages
+  are in different banks and the rows of one bank (d, d + 8, ...) are not contiguous in the CB, so a core owning whole
+  rows (ROWS) writes one request per row; an L1 output and a block with more than 16 column runs keep one write per run
+  and row.
+Offline: mock JIT (P150) 0 failures over every family x (none, relu, silu, exp) x bias x bf16 / fp32 x DRAM / L1, raw
+strips, ragged, K split, spill, P2, ROWS, the probe's BANDS W 4 / 12 / 30, output_tensor; sandbox -Werror 0 warnings;
+the row-major door audit (krn rm=1) 821 OK fabric off and on (48 refused at build, as NAT17: never sent row-major).
+Device: Galaxy 295926 / 296146 (kernels 4ec0580da91, the landing (a) kernels): every row-major test passes; ABBA below.
+
+**Price (NAT20 / NAT21, 2026-12-19).** One set of mechanisms in every family, AICLK cycles at the plan's clock
+(cost2d.hpp "NAT20"):
+- The untilize (amm_rm::untilize_rows) on the compute pipeline: per call RM_U_CALL 1014, per tile RM_U_TILE 152 (fast
+  untilize) or RM_U_TILE_COPY 174 (copy + pack_untilize_dest), RM_U_REINIT 48 in mm2d_compute [M: 296146 zones C_RMR].
+  1D / 2D: the last block's units are its subblock rows, each followed by its untilize; BANDS / ROWS: per tile row.
+- The writer's issue per tile row (rm_row_issue_cycles): per bank its door state (C_WPG) and per datum row and column
+  run one stateful request (C_ISS1_REQ). Under the in-place weight's column map (AMM_OUT_PERM_WB = Nt / 8,
+  AMM_OPAGE / AMM_OCOL) consecutive block tiles are 8 output columns apart, so every tile is its own run: 32 x W
+  requests of 32 datums per tile row (m2048 O_RMR 11.2-12 k cycles a row = 384 x 30 + 8 x 48: issue-bound).
+- The doors (rm_door_rows_cycles): per request the larger of the write door (noc::wr_door_cyc + GDDR1's row locality,
+  ~0 at these windows) and **the busiest GDDR bank's share** (NAT21, rm_bank_conflict_ns): the writing regions' first
+  tile rows are in flight together (2D: one per block row; 1D / BANDS: one), each datum row's page split in its segments
+  and counted per GDDR bank (noc::gddr::touched). A bank holding two or more rows serves each request in a full write row
+  cycle (noc::gddr::t_conf_ns: ACT, write, recovery, precharge, 54 ns at 64 B); a bank with one row only its bursts.
+  Measured (Galaxy 296287 dt_up, 296146 m2048's 120-core chunk; profiler ticks are AICLK, ~0.81 GHz there): the writers'
+  aggregate issue holds at 3.26 / 3.52 cycles a request a door for 32 k cycles while the fence reads behind it wait < 2 k
+  (scratchpad/nat21/rate.py) = 4.02 / 4.35 ns; priced 3.68 / 4.05 (11 / 10 block rows: tile row t's four rows of a
+  channel sit in the GDDR banks with (BG1, BA1) = t mod 4, so 3 of 11 / 3 of 10 regions share the busiest bank; the
+  measured ratio 1.08, priced 1.10). il_head (1D, one region: one row per bank) writes its 7760 requests a door within the
+  tiled tail + 3.4 us: bursts only, so it is the conflicts, not a per-request floor (a flat floor of 3.26 cycles,
+  tried, would cost il_head ~20 us).
+- **The starved writer** (NAT21, cost2d rm_door_tail): when the doors bind (their total above one writer's own issue)
+  the routers' input round robin (the saturated parking lot, noc::rr_shares) serves the last-merging writer least: its
+  first unit ends as the doors drain, its other units then run at its own issue. dt_up: east writers' first unit 42-51 k
+  cycles against 10-12 k issue, the next two 12 k each; last writer done at 190.7 k, this term 188.6 k from the first
+  write (scratchpad/nat21/pc.py). Not yet in 1D (il_head: one unit per core, no effect).
+- **ttnn's to_layout on the tiled route** (NAT21, call_path rm_after_us; was conversion_us over the bytes, NAT13):
+  ttnn::untilize's codegen factory as a program. Units: a tile row in ncol column blocks (build_2d_column), one tile
+  row over the cores (build_column_parallel) or whole tile rows (main split / unpadding); every cell runs one unit per
+  core. Per core: the first page's round trip (L_PAGE_DRAM), pack_untilize_block 406 + 80.4 per tile [M: 296287 to_layout
+  zones, TRISC_2 end less the reader's end, the same on all 64 cores to +-6 cycles at 64 / 128 tiles], the last
+  acked write's round trip; the cores' phases drift apart (reads end 8-73 k cycles apart; each core writes when its
+  untilize ends), so the DRAM part is the largest of the reads' doors (door_read_cycles), the writes' doors
+  (wr_door_cyc), the channel's bytes (reads and writes on one GDDR channel) and one core's own issue; plus the launch
+  between the two programs (dispatch TRC: notify 770 + launch 280; the configuration and binaries go out while the
+  matmul runs). At the tiled plan's clock (the firmware's 1 ms DVFS loop, as unary_after_us); the bounded tiled walk
+  takes it at F_MAX (the smallest, so the bound stays exact).
+
+Against Galaxy 296287 (to_layout chain marginal = old_to_layout - old_tiled; priced): m32 3.28 / 4.00, notra 2.73 /
+3.15, q27 4.44 / 6.55, m256 15.1 / 12.6, m1000 16.1 / 14.2, il_head 21.2 / 19.5, il_head prep 21.5 / 19.6, m2048 62.6 or
+117.9 / 81.9, dt_up 27.4 or 62.2 / 42.3 (ttnn's to_layout alone: 91.5 / 45.5). The old route is bimodal across
+captures (m2048's two ABBA records 556.1 / 500.8 in one run; dt_up 200.2 on 296146, 235.0 on 296287; tiled alone and
+new are stable to 0.1 %): its to_layout's addresses against the matmul's output, not priced (§4 NAT21-2). Tiled alone
+prices within 2 % on the big cells (m2048 438.2 / 446.7, dt_up 172.8 / 170.5, m256 104.5 / 103.6).
+
+Debug hook 2D_NATW=force (NAT21, planner natw_forced; A / B and offline audits only): wherever R2D's natural-order read
+is planned (an L1-sharded output; nat20: a row-major output), it is taken whenever it has a plan. INT's krn audit never
+built a natw program (its chunk config dropped Cfg::natw, and the sharded calls passed no out_sg); the forced cases
+(scratchpad/nat21/krn/cases_natw.txt, harness scratchpad/nat21/krn_audit_rm.cpp: natw carried, out_sg passed, KRN_RM)
+build 6 / 8 natw programs on the head (fabric off / on) and 11 on nat20 3505d401ecc, the chunked rm_m2048 included: all
+doors OK, rvl SAFE, fence OK.
+
+Orders, new / old measured (296146 | 296287) against priced (offline rmr, harness pharn_hrv rm=1 rmroutes=1): m32
+0.993 | 0.998 / 0.972, m256 0.990 | 0.992 / 0.983, m2048 1.041 | 1.085 / 1.156, m1000 0.775 | 0.788 / 0.990, q27 1.009 |
+1.007 / 1.005, notra 0.992 | 0.992 / 0.952, dt_up 1.167 | 0.989 / 1.158, il_head 0.976 | 0.976 / 0.974, il_head prep
+0.972 | 0.972 / 0.977. Every order right except dt_up on 296287, whose old route is the bimodal one (the native call
+232.5-233.9 sits between its two old modes 200 / 235). The tiled route now takes dt_up (and m2048): ttnn's to_layout
+after our op, until the row assembly (NAT20 job 5 / 6) makes the native writes cheaper. Known misses: q27's to_layout
++2.1 us; m1000's native +19 % (61.7 priced, 51.8 measured on the head's pick); the BANDS 27 % over-price (§4 NAT17-1).
+
+### 2.83 The multicast gather for natural-weight lines, priced against store-and-forward (GCL7, 2026-12-18)
+
+Branch `tcheda/automatmul-gcl7` (from GCL3's docs head 50e985f4fca = c6975aa95ee's code). Release blocker GCL3-L8
+(§2.55): on a Galaxy line (FABRIC_1D: 8 dies on axis 0, 4 on axis 1) automatmul's fused all-gather + matmul ran over
+tt-metal's (g3l8: x bf8 S 1024, K 5120, N 1024 per die: fused 213 vs tt 193 us, 295155). [D] = from source, [K] =
+counted, [M] = measured, [H] = a hardware constant measured in isolation (§2.48).
+
+**Mechanism [D].** The store-and-forward gather's die r forward worker sends r + 1 segments (its own slice, then each
+upstream slice it received), so on a line of n the longest worker sends n - 1 = 7 segments, each packet read from DRAM
+and shipped by the worker's loops (~0.2-0.3 us per packet at 1.35 GHz, §2.55), against n / 2 = 4 (3.5 packets'
+worth) on a ring. tt-metal's line all-gather multicasts: each worker sends its own slice once with a multicast range
+and the routers write it on every die in range and forward it. Every link carries the same slices either way (the
+link r -> r + 1 carries slices 0..r); only the per-packet cost of the forwarding moves from the worker's loops to the
+router.
+
+**Fix: the multicast gather (XAG_MC) for a weight in its natural K order (XAG_NAT).** GCL's multicast gather wrote an
+absolute-order G (Cur::ga) for prepared weights only, with 2-tile packets, under the CCL_MC hook. Now:
+- **Address map.** Under XAG_MC + XAG_NAT a packet's G pages are the natural G's (Cur::gn of the source rank, the same
+  pages on every die: `xag_common.h` mc_page); the local copy goes to the same pages. The in0 sender reads the natural
+  G through XAG_NAT's map (XAG_ORD = the die's ring order, the in1 K map unchanged); its gates are the general
+  gather's (block_table / NSR per direction: a multicast worker's sources by distance are the store-and-forward
+  worker's received segments, the event order kb x NSR + distance - 1 is the same). The program builder adds XAG_MC
+  to the in0 sender only for a prepared weight (absolute G), and XAG_RANK once.
+- **4-tile packets under multicast.** A bf8_b / bf4_b x keeps GCL3's 4-tile packets (plain 4-chunk scatter, the slot's
+  header built once per slot with the multicast range); the arrival increment, when due (every CH = 8 packets, each
+  segment's last, and on a ring the range change), is its own multicast atomic increment (fabric_multicast_noc_unicast_
+  atomic_inc, flush on) to this rank's counter on every die of the data packet's range, sent right behind it on the
+  same channel (each router on the path processes the channel in order and flushes its writes before the increment,
+  as for the fused header). The reader puts the range in bits 16..23 of the increment word. A ring's two ranges are set
+  per packet. fp32 x (1-tile packets) stays store-and-forward.
+- **The choice (price_ag).** gather_kinds: on a general group's line both gathers are priced and FusedAG runs the
+  cheaper (store-and-forward on a tie); a ring keeps store-and-forward (GCL-1: measured slower there on compute-bound
+  shapes, not re-measured); QB2's ring of 4 is unchanged. CCL_MC=0 / 1 (A / B) restrict / force (1: rings too).
+- **Price.** A multicast source's packet waits for its own worker's loops (the same counted reader / sender loops as
+  store-and-forward, at the call's clock) and for the busiest link of its path, which carries every stream crossing it
+  (line: n - 1, ring: n / 2 - 0.5): per counted packet max(the worker's loop, spl x the link's time per packet). The
+  worker sends one slice (na packets per link) instead of the longest store-and-forward sequence ((n - 1) na on a
+  line), so the worker loop stays a binding term and multicast helps only by cutting each worker's packet count.
+- **The link's time per packet: measured hardware constants [H], AICLK cycles** (`ccl_model.hpp` FAB_FWD_CYC,
+  FAB_LINK_C0, FAB_LINK_CPB). Source: tt-metal's fabric benchmark `test_tt_fabric` (tests/tt_metal/tt_fabric/test_infra,
+  benchmark mode, the ERISC telemetry's cycle count per 20011 packets), Galaxy bh-glx-110-a09u20, job 295539,
+  FABRIC_1D (Topology Linear), num_links 1, one sender at mesh (0, 0), AICLK 1337-1350 MHz (the firmware's settled
+  clock; the NoC and most of the Ethernet tile run on AICLK: tt-isa-documentation "Clock domains", so the constants
+  are AICLK cycles and scale with the call's clock). The test binary was built from this tree with its 1350 +- 20 MHz
+  check skippable (GCL7_ANYFREQ, build tree only, not in the branch).
+
+  | test (ntype unicast_write unless noted) | payload B | cycles / packet |
+  |---|---|---|
+  | unicast 1 hop / 7 hops / multicast 1 hop | 256, 1024, 2048 | 117.2, 117.0, 117.6 / 118.1, 118.5, 119.2 / 117.2, 117.0, 117.5 |
+  | multicast 7 hops | 256, 1024, 2048 | 149.2, 149.5, 150.0 |
+  | unicast 1 hop, multicast 7 hops | 4096 | 232.5, 232.7 (scatter write 232.5; fused atomic inc 232.2) |
+  | unicast 1 hop, multicast 7 hops | 4352 | 246.5, 246.4 |
+  | all_to_all multicast on the line (7 streams on the busiest link) | 4096 | 230.8 per packet on that link |
+
+  So a multicast hop forwards one packet per FAB_FWD_CYC = 150 cycles (a packet-count floor, independent of size up
+  to 2 KiB), and a link moves FAB_LINK_C0 + FAB_LINK_CPB x payload = 12.8 + 0.0537 x B cycles per packet (the 4096 /
+  4352 B points; ~24 GB/s per link per direction at 1.35 GHz, not X1's 52 GB/s, which T_WIRE_US keeps for the other
+  prices); merged streams add nothing (the all_to_all point). The link's time per packet is max(FAB_FWD_CYC,
+  FAB_LINK_C0 + FAB_LINK_CPB x payload) / f. Check against zone stamps (295539, line of 8): g3l8 bf8 S 1024's
+  longest multicast worker sends for 131.7 k cycles (model: 7 x 80 packets x 246 = 138 k), q_gdn_out bf16 S 2048's
+  653 k (model 7 x 384 x 232.7 = 625 k).
+- **fp32 x:** the ttnn.all_gather route under the CCL_MC hook is gone (an fp32 x is gathered store-and-forward in
+  1-tile packets whatever the gather kinds); only a 2D fabric config takes tt-metal's all_gather.
+
+**Device results (Galaxy 295539, a09u20, tree 8cff764d9d2: the same picks as 0a850d6933d).**
+- Zone stamps, line of 8 (the longest gather worker's send span, AICLK cycles): g3l8 bf8 S 1024 246.9 k store-and-
+  forward vs 131.7 k multicast; q_gdn_out bf16 S 2048 867 k vs 653 k (295430 on the head's programs: 248 k line vs
+  139 k ring for g3l8; ~440-500 cycles per packet either way, the worker loop binds store-and-forward).
+- Line ABBA (a / store-and-forward a / tt a / tt b / store-and-forward b / b), x bf8, us (ratio to tt's best):
+
+  | op | S 512 | 1024 | 2048 | 4096 |
+  |---|---|---|---|---|
+  | g3l8 multicast (priced pick) | 90.7 (0.831) | 175.5 (0.909) | 334.4 (0.896) | 677.1 (0.924) |
+  | g3l8 store-and-forward | 113.7 (1.043) | 216.3 (1.120) | 412.4 (1.105) | 839.7 (1.145) |
+  | g3l8 tt best (tt_fused) | 109.1 | 193.1 | 373.3 | 733.1 |
+  | q_gdn_out multicast | 96.7 (0.873) | 174.4 (0.857) | 361.4 (0.915) | 743.1 (0.983) |
+  | q_gdn_out store-and-forward | 123.9 (1.119) | 222.0 (1.091) | 419.0 (1.061) | 848.0 (1.122) |
+  | q_gdn_out tt best | 110.8 | 203.5 | 395.0 | 756.0 (tt_split) |
+
+  Priced (0a850d6933d): g3l8 87.5 / 161.4 / 314.0 / 634.6, q_gdn_out 87.4 / 165.6 / 321.0 / 632.6 (4-15 % under).
+- 100 k consumer race, multicast forced (CCL_MC=1), line of 8 and of 4, consumers on both NoCs: bf8 x (4-tile
+  multicast packets with the multicast increment) and bf16 x (2-tile): 0 bad words, PCC 0.999999 / 0.999994,
+  comparator check 1.
+- The head's programs on the line (295430, a09u20): 19 of 40 cells over tt (bf8 15: g3l8 1.04-1.14, q_gdn_out
+  1.05-1.13, q_gdn_in / q_attn_qkv 1024-4096 1.02-1.07, l70_ff2 4096 1.004; bf16 4: q_gdn_out 1024-4096 1.01-1.07,
+  g3l8 4096 1.008).
+
+**Landing measurement (Galaxy 295845, a09u20, tree 0a850d6933d).**
+- Line ABBA over three (priced pick a / store-and-forward CCL_MC=0 a / tt a / tt b / store-and-forward b / pick b),
+  every AG shape of the release bench, S 512-4096, x bf8 and bf16, FABRIC_1D, us: pick / store-and-forward / tt's best
+  (pick / tt). Every pick is the multicast gather; 40 of 40 at or below tt (geomean 0.884; worst 0.992 q_attn_qkv
+  bf8 4096), and the multicast pick is faster than store-and-forward in all 40 (the head's programs: 19 over tt).
+
+  | op x | S 512 | 1024 | 2048 | 4096 |
+  |---|---|---|---|---|
+  | g3l8 bf8 | 90.8 / 113.6 / 108.8 (0.834) | 175.5 / 215.7 / 192.7 (0.911) | 334.4 / 412.5 / 372.8 (0.897) | 683.2 / 844.2 / 730.2 (0.936) |
+  | q_gdn_in bf8 | 135.0 / 154.6 / 167.0 (0.808) | 260.0 / 290.3 / 278.0 (0.935) | 501.6 / 513.5 / 527.1 (0.952) | 1002.2 / 1076.2 / 1012.2 (0.990) |
+  | q_attn_qkv bf8 | 130.5 / 151.7 / 168.8 (0.773) | 256.4 / 285.9 / 279.5 (0.917) | 501.0 / 514.0 / 524.5 (0.955) | 1005.2 / 1045.6 / 1013.6 (0.992) |
+  | q_gdn_out bf8 | 97.0 / 123.4 / 111.0 (0.874) | 175.5 / 216.7 / 204.4 (0.859) | 362.0 / 416.3 / 395.3 (0.916) | 743.1 / 851.6 / 752.4 (0.988) |
+  | l70_ff2 bf8 | 74.4 / 79.4 / 82.7 (0.899) | 133.0 / 138.4 / 141.9 (0.937) | 255.3 / 271.9 / 270.2 (0.945) | 442.1 / 528.6 / 523.0 (0.845) |
+  | g3l8 bf16 | 129.0 / 154.7 / 157.0 (0.822) | 250.4 / 291.6 / 300.0 (0.835) | 505.3 / 580.0 / 584.1 (0.865) | 1021.0 / 1161.7 / 1139.4 (0.896) |
+  | q_gdn_in bf16 | 168.5 / 190.7 / 200.1 (0.842) | 315.2 / 346.0 / 371.8 (0.848) | 641.8 / 667.8 / 724.5 (0.886) | 1280.7 / 1400.8 / 1408.7 (0.909) |
+  | q_attn_qkv bf16 | 163.9 / 187.2 / 200.2 (0.819) | 311.9 / 338.3 / 373.2 (0.836) | 638.4 / 667.7 / 725.1 (0.880) | 1289.1 / 1391.0 / 1404.7 (0.918) |
+  | q_gdn_out bf16 | 138.8 / 172.0 / 173.5 (0.800) | 289.3 / 337.9 / 333.6 (0.867) | 598.3 / 669.3 / 637.9 (0.938) | 1208.5 / 1340.6 / 1252.1 (0.965) |
+  | l70_ff2 bf16 | 97.2 / 98.1 / 110.4 (0.880) | 187.8 / 190.2 / 207.6 (0.905) | 306.9 / 379.0 / 400.4 (0.767) | 609.0 / 750.8 / 768.2 (0.793) |
+
+- 100 k consumer race, multicast forced (CCL_MC=1), line, both axes, consumers on both NoCs, 8 paths (bf8 / bf4 x
+  4-tile incl. a prepared bf4 weight's absolute G, bf16 x 2-tile, bias, bf8 output, gdn_out shapes bf8 and the
+  one-chunk bf16 S 4096, the il weight): 16 records, 0 bad words, PCC >= 0.99997, comparator checks >= 1.
+  The same 8 paths with the multicast gather forced on the rings (FABRIC_1D_RING, two ranges per worker and the
+  range-change increment): 16 records clean; and on the line with the workers' RISCs swapped (CCL_SWAP=1: the fabric
+  sender on the other NoC; bf8 4-tile, bf16, the one-chunk bf16 S 4096): 6 records clean. 3.8 M producer calls in
+  all, 0 bad words on either consumer NoC.
+- test_automatmul_ccl_io.py's line cases (every fused line call on the multicast gather): 160 pass, 2 skip (the
+  Galaxy's mrs_async, by design), 0 fail of 162.
+- fp32 x under FABRIC_2D (coordinator item, Galaxy 295539 / 295845 / 296161 / 296276): tt-metal's
+  all_gather_minimal_matmul_async runs an fp32 or bf16 x under FABRIC_2D correctly when untransposed with workers per
+  link matching its grid (2 links x 5, 1 link x 9: PCC 0.99999); automatmul's 2D route is ttnn.all_gather + its
+  matmul (PCC 0.99999). So the 2D fabric (GCL-6) is on the native bar for every x dtype: open (SUPPORT_MATRIX).
+
+**Ring vs line: the fabric's topology; topology=Linear accepted, not honoured (coordinator, 2026-12-19, measured).**
+The group's topology is the fabric's (ccl_ops ring_of: a ring where the mesh's fabric connects the group's ends,
+FABRIC_1D_RING; else a line); tt-metal's signatures' topology argument is accepted and ignored (§2.52). The planner
+picks the gather kind, not the topology: on a ring fabric the ring dominates for either gather (each ring link
+carries at most n / 2 - 0.5 slices against the line's n - 1).
+- Honouring an explicit topology=Linear on a ring fabric was built and measured (branch tcheda/automatmul-gcl7
+  500706bac2e, kept unmerged for reference: the signatures pass the caller's topology, a ttnn weight wrapped with
+  force_line runs the line schedules). Correct: test_requested_topology 8 / 8 (ag and rs, Linear / Ring / None,
+  both axes) and the 100 k consumer race of the line schedule on the ring fabric (CCL_LINE=1 on FABRIC_1D_RING, 4
+  paths x 2 axes, 0 bad words). Rejected for speed: tt-metal's Linear on a ring fabric runs at its Ring speed, so
+  a real line is slower than tt-metal's same call. Galaxy 296161 (a09u20), FABRIC_1D_RING, topology=Linear on both
+  sides, x bf8, ABBA, us (automatmul's line multicast / tt's best):
+
+  | op | S 512 | 1024 | 2048 | 4096 |
+  |---|---|---|---|---|
+  | g3l8 | 104.6 / 113.1 | 200.2 / 192.6 | 376.6 / 372.4 | 753.1 / 738.1 |
+  | q_gdn_out | 112.5 / 91.3 | 207.4 / 163.5 | 409.5 / 305.2 | 797.8 / 553.7 |
+
+  7 of 8 over tt. tt-metal q_gdn_out bf8 S 2048 / 4096: Linear on the ring fabric 305.2 / 553.7, Ring 297.8 / 555.3
+  (292068), Linear on FABRIC_1D 395.3 / 752.4 (295845): its Linear on a ring fabric is its ring. automatmul's line on
+  the ring fabric is also slower than on the line fabric (g3l8 bf8 90.8 / 175.5 / 334.4 / 683.2 on FABRIC_1D vs the row
+  above): the ring configuration's routers cost more per packet. Running the fabric's ring (head) matches tt-metal's
+  real behaviour and stays under it (q_gdn_out bf8 ring 265.7 / 543.7 vs tt 297.8 / 555.3, 292068).
+
+**Offline checks (8cff764d9d2; 0a850d6933d: the collective audit again, every program identical, picks unchanged).**
+- Planner gates (INT's harness): 332 / 498 picks 0 changes vs 50e985f4fca, determinism 0 / 0, 551 accuracy identical,
+  plan time <= 79 ms; krn audit fabric off / on: 830 runs, 857 programs, doors clean, 0 exposed, programs identical.
+- Collective audit (krn_audit_tern with the VC-map check, fabric bit on): 174 cases (cclall, gcl2, gcl3, c_all3, the
+  40 line cases), 2159 programs: doors clean under both tables, 0 lock exposures, fence clean, no AMM_IN1_VCMAP in a
+  collective program, the 11 known refusals. Programs differ from the base only in the 45 line cases (35 lines of 8,
+  10 of 4), every one now the multicast FusedAG; every ring and QB2 program identical.
+- Every multicast gather kernel config of the line cases (natural bf16 2-tile, natural bf8 4-tile, prepared 2-tile)
+  and of a forced ring (two ranges, 4-tile) compiles with the JIT's flags (riscv-tt-elf-g++, 0 warnings).
+- Merged with head 47dc62b97b8 (f2b4a2b6403): 332 / 498 picks 0 changes vs the head, determinism 0 / 0, 551 accuracy
+  identical, plan time <= 73 ms; krn audit off / on clean and identical to the head's; collective audit 174 cases /
+  2159 programs clean (0 VC-map), only the 45 line cases differ from the head (all multicast FusedAG); sandbox build
+  -Werror, 0 warnings.
+
+### 2.88 prefetcher_pipes: the activation multicast, the stream gated by block 0, the over-tt cells (GCB6, 2026-12-18)
+
+Requirement (GCB5-R, §4): every prefetcher_pipes pick <= tt-metal's best on the same I/O. Open at the start: wk_mcast_r2
+Galaxy 1.013 (activation block 0's start latency), Galaxy tg_ff2 1.013 (unattributed), QB2 ring32_stream 1.004-1.009
+and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6` (on GCB5 (b) 659ebfe9619); scratch
+`scratchpad/gcb6/`.
+
+**Decisions.**
+- **MCAST: the mcast_in0 interleaved activation read once and multicast (pipe_in0.cpp ct 13 = 2; GCB5-4, simplified).**
+  When the workers are one rectangle (n_rects 1, R >= 2), one worker, the sender, reads every activation block from the
+  banks (K order, 8 blocks in flight, AMM_RD1-split under the fabric bit as every NoC1 DRAM read) into its own in0 DFB,
+  and multicasts it to the rectangle at the same in0 offset (non-linked, path-reserving: tt-metal's default; R - 1
+  destinations, itself excluded; K7). After the data has left its L1 (writes flushed) it multicasts the landed count
+  b + 1 (a 4 B multicast write from its own semaphore word, same NoC, VC and tree as the data, so it lands after the
+  block: in0d_mc.cpp's order) into the others' semaphore 0. The others read nothing and push the K-order prefix as
+  their count rises. Block 0 is multicast alone (the first ack waits for it); then G landed blocks per write, G = the
+  blocks one packet holds (PKT_MAX / block bytes, 1..8): the path reservation (PR_FIX + PR_HOP H) and the count are paid
+  once per group.
+  - **One sender, not an owner per block** (DESIGN §4 GCB5-4's first sketch). R owners multicasting into one rectangle
+    are R broadcast chains whose trees share links on one NoC: K6 (§1.2) refuses that pairing. Their landed increments
+    would be atomic multicasts whose initiator sits inside the rectangle, which the NoC API does not allow. A per-owner
+    count also cannot say which block landed. One sender keeps one chain. Its count is a monotone set, with no atomics.
+    Its NIU takes the activation in at a flit per cycle while it sends (two directions); for the model cells that is
+    far ahead of the weight stream.
+  - **The sender's corner**: a NoC0 tree leaves the rectangle's min corner towards +x / +y, a NoC1 tree its max corner
+    towards -x / -y. So the sender is the worker at the corner the kernel's NoC leaves from: the tree reaches every worker
+    without wrapping the torus. The rectangle goes to the kernel with the sender's corner first, as tt-metal's in0
+    senders pass NoC1 rectangles swapped. Hops H = the corners' distance in NoC coordinates (PipeShape mc_hops).
+  - **No slot-ready handshake.** The count is a program semaphore: the dispatcher writes its initial value (0) with the
+    launch, before the go. The next launch's go waits for every worker of this one, so no block or count of another call
+    can reach a worker mid-call. The peer path's bits (MODE 1 phase 2) already rely on the same invariant.
+  - Kernel rules: RISCV_1 on NoC1 (the pipe consumer RISCV_0 on NoC0: K1); DRAM reads only by the sender, through the
+    NoC1 door (bank-id addresses for its NoC), static VCs, <= 1 KiB per command under the fabric bit (amm_read); no DRAM
+    writes; no linked run, so no read inside one (K2); the multicast VC is tt-metal's static NOC_MULTICAST_WRITE_VC. The
+    DRAM audit's table is unchanged: pipe_in0.cpp MODE 1 + IN0_DRAM reads the activation tiles by bank id. In MCAST only
+    the sender issues them.
+  - Race hook PIPE_MCPLANT=1: the sender multicasts the count NB first, waits 8000 cycles, then sends the blocks. With
+    activations alternating per call (pipe_race.py RACE_ALT_A=1) the planted early count must fail the check.
+- **The stream is gated by activation block 0** (plan_pipe stream_from). The pipe's first ack waits for compute's first
+  block, which needs both its weight entry (one turn after the layer starts) and activation block 0 (a0). So the stream
+  starts at max(turn, a0), then NB - 1 periods, the last block's compute and the pack. a0 per path:
+  - DIRECT: the block's MR KB pages issued, the bank's R copies of its pages of block 0 back to back (R x ceil(MR KB /
+    8) pages at the channel's rate: every worker reads the same pages), the loaded page latency;
+  - MCAST: the page latency, block 0's reads and bytes into the sender, one multicast and count (mc_unlinked +
+    mc_packet), the trip to the far corner;
+  - peers: phase 1's barrier (it includes block 0, read directly).
+  The path (peers / DIRECT / MCAST) is the cheapest by max(resident, stream from a0); GCB5's peers-vs-DIRECT rule is
+  kept, and MCAST is taken when its total and its a0 are both no later. Info: in0_direct (2 = MCAST), in0_mcg, mc_hops,
+  t_a0_us. Hook PIPE_IN0MODE=peer|direct|mcast forces the path (the A/B).
+- **GMC: gather_in0 in K order, the shards read once and multicast (gcb_in0.cpp AMM_IN0_GMC; round 2).** The direct
+  gather is link-bound: every reader takes R - 1 shards over the ring's NoC1 links. Now priced: the busiest link's bytes
+  on the column model's routes (noc::route, harvest-free; PipeShape g_link_b). For the Galaxy TG ring (3 x 8, 10 KB
+  shards) that is 860 KB, 13.4 k cycles, where the old price had R steps = 3.9 k (Galaxy 293450 measured 15-20 k). On
+  the worst core shard 0 is the last read, so compute and the pipe's first acks wait. When the ring is one rectangle,
+  one sender (the rectangle's corner for the kernel's NoC) reads shard k from owner k in K order and multicasts each
+  one with the landed count, as MCAST does. Each owner then serves one copy, and shard 0 lands everywhere after one read
+  and one multicast. Priced (rt + max(R step + mcb, R mcb) + trip; mcb = the shard's mc_unlinked + the count's
+  mc_packet): tg_ff2 ~11.6 k vs 13.4 k, shard 0 at ~0.5 k; tg_ff1 (6 KB shards) direct 8.1 k vs GMC ~9.9 k. **Measured
+  slower** (Galaxy 295893, tg_ff2: GMC 1.017, direct 1.0131 of tt-metal). The layer is bound by the dram_prefetcher,
+  and how the gather's timing moves that producer is not priced. So GMC is the A/B hook's only (PIPE_GMC=1), not a pick
+  (section 4 GCB6-1). The direct gather's link term stays in the price (a measured mechanism). Ring order (stream_in1)
+  never takes GMC (core i needs its own shard first). One semaphore (the count). Plant: PIPE_MCPLANT with GMC.
+- **The senders' shared links in the window's price (GCB5-1, round 2).** Worker-sender pipes: per K block every sender
+  writes one entry to each receiver. The busiest NoC0 link's bytes per block, on the column model's routes from the
+  senders to the receivers (snd_link_b), bound the period from below next to the sender's own writes and its channel.
+  wk_mcast_r2: the senders sit in one row, and the middle banks' writes cross that row's eastward links. Round 1's
+  zones: worker pairs end between 13 k and 29 k cycles, and tt-metal's lockstep ends all at ~29 k. Where the link binds
+  both windows, the tie keeps tt-metal's WIN 2. On wk_mcast_r2 the busiest link carries 56 KB per block, 896 cycles,
+  under WIN 2's credit period (992) and equal to WIN 1's: the plan keeps WIN 1. Measured (295893): WIN 1 1.0054, WIN 2
+  1.0123. Hook PIPE_WIN=1|2|all (all: a whole-layer ring held and acked at the end, as tt-metal's K-order gather
+  consumer).
+- Hooks for attribution, debug only: PIPE_GKORD=1 makes gather_in0's K-order gather read shard 0 first (every ring core
+  in K order) instead of its neighbour first. PIPE_NOBLKZ=1 builds compute without its per-block profiler zones (C_W0 /
+  C_W1), so a profiled run's kernel spans compare with tt-metal's.
+
+- **Fused activations over pipes: what tt-metal accepts** (coordinator 12-19, for NAT17 P2's LGAMMA route, §2.81).
+  Offline, from the tree of record: over pipes the weight is DRAM-sharded, so ttnn.linear / matmul with an activation=
+  string fails (matmul.cpp: "Sharded matmul run with {} activation"). The program config's fused_activation reaches
+  matmul_utilities.hpp get_activation_params, which takes only the ten KernelActivation types (GELU, GELU_TANH, TANH,
+  SILU, RELU6, SIGMOID, HARDSIGMOID, HARDTANH, SELU, SOFTPLUS) and TT_THROWs for any other UnaryOpType, LGAMMA
+  included. So an activation automatmul routes after the pipe program (LGAMMA: one in-place unary_chain) has no
+  tt-metal counterpart over pipes: beyond tt, and the route is allowed. untilize_out with that route runs tiled, then
+  ttnn.to_layout; tt-metal's untilize_out over pipes is wrong (PCC 0.033 interleaved, 0.503 gather_in0, QB2 292978),
+  so that route is beyond tt as well (SUPPORT_MATRIX). Device check, ttacc6 (Galaxy 295567, a09u14, tree 8f36838eb42;
+  ttacc.py, one subprocess per consumer):
+  - tt-metal refuses LGAMMA as fused_activation, on mcast_in0 sharded / interleaved and on gather_in0 (TT_THROW at
+    matmul_utilities.hpp:392). It refuses activation="lgamma" too (unary_op_utils.cpp:1208).
+  - All ten KernelActivation types as fused_activation (GELU, GELU_TANH, TANH, SILU, RELU6, SIGMOID, HARDSIGMOID,
+    HARDTANH, SELU, SOFTPLUS) run on both consumers. The forms vary between mcast_in0 and gather_in0, sharded and
+    interleaved. PCC vs torch is equal to the 7th digit: 0.99992-0.999994 by op. In automatmul every one is fused in the
+    pipe program's epilogue (pack-thread AMM_SFPU_ACT, as dense), with none routed after: _split_act keeps RELU / SWIGLU
+    / the ten as the fused activation. NAT17's _UNARY_AFTER is LGAMMA only.
+  - Tree 8f36838eb42 predated NAT17 P2 and fused LGAMMA's one-tile SFPU form in the program: PCC 0.9858 (wrong,
+    NAT13-1's finding). P2 (item 49, merged here from head 47dc62b97b8) routes it after.
+  - ttnn.matmul untilize_out over pipes (interleaved): tt-metal PCC 0.0326, automatmul 0.999996 (as QB2 292978).
+
+**Attribution (zone stamps; GCB5's profiles re-read; scratchpad/gcb6/tools zk.py / zwb.py / zcore2.py).**
+- Calls are aligned per core by their BRISC-FW zones. A traced call's FW zone opens on the preloaded launch, before the
+  go, so "FW start -> KERNEL start" includes the wait for the previous call's last core. The launch turn (the last core's
+  FW end -> the next call's first KERNEL start) is no longer for automatmul than for tt-metal: ring32_stream QB2 104 vs
+  307, Galaxy 518 vs 512 cycles; wk_mcast_r2 QB2 472 vs 849. The profiled period difference is in the kernels' span,
+  and automatmul's per-block zones (64 per call per TRISC) are in that span. Hence PIPE_NOBLKZ for the next profiles.
+- **The launch is not the stream cells' gap** (zlast.py: per call, the core whose FW zone ended last). Its firmware loop
+  back to the next preloaded launch takes 1179-1210 cycles for both consumers. Its setup to the kernel takes BRISC 559-568
+  for automatmul vs 581-594 for tt, NCRISC 452-465 vs 472-503, TRISC 388-510 vs 403-546. Every core has started the
+  next kernel 1751-1775 cycles after the previous call's last FW end for automatmul, 1774-1802 for tt-metal (QB2 294141
+  ring32_stream / wk_mcast_r2, Galaxy 293450 ring32_stream). So automatmul's launch is 20-30 cycles shorter.
+- **Kernel binaries per launch** (the trace re-sends them with every call; mock P150 JIT of ring32_stream,
+  .text + .data): automatmul 1808 + 1060 + 1548 (TRISC 0-2) + 772 (NCRISC) + 2124 (BRISC) = 7.3 KB; tt-metal 1468 +
+  2668 + 2276 + 936 + 2144 = 9.5 KB. The dispatch payload is smaller too.
+- **tg_ff2 (Galaxy 293450, profiled):** the calls alternate between two kinds. In a fast call the whole layer is already
+  in the ring (weight block 0 at ~1.5 k cycles on every core), and activation block 0 lands at 21.5 k on the last core
+  (median 9 k): the K-order gather's ring core i reads shard 0 last but i. Compute and every ack wait for it. In a slow
+  call the weight entries arrive at up to ~4 k cycles per block on the slowest core. Two consecutive calls take ~151 k
+  cycles for automatmul and ~154 k for tt-metal: the layer pair is bound by the dram_prefetcher, whose next layer refills
+  slot j only after slot j's ack. Automatmul's first acks wait for the gather's shard 0, and a sender serves its three
+  receivers in order. PIPE_GKORD (shard 0 first everywhere) is the A/B of that mechanism.
+
+**Validation.**
+- Galaxy round 1, 295567 (a09u14, tree 8f36838eb42; scripts /data/tcheda/ibwx/gcb6_scripts, gcb6_job.sh):
+  - test_pipe 69 / 69 as built and 69 / 69 forced MCAST (PIPE_IN0MODE=mcast).
+  - Races of 100k calls, activations alternating per call (pipe_race.py RACE_ALT_A), 0 bad: wk_mcast as built (MCAST),
+    PIPE_SWAP, L1 activation, forced MCAST, forced DIRECT, and wk_gather GKORD. The MCAST plant was caught: 4953 / 5000
+    bad, PCC 0.47.
+  - ABBA (traced, 200 calls, tt / amm / amm / tt x 3):
+
+    | cell | amm / tt |
+    |---|---|
+    | wk_mcast_r2, MCAST | 1.0048 |
+    | wk_mcast_r2, DIRECT | 1.0145 |
+    | tg_ff2 | 1.0134 |
+    | tg_ff2, GKORD | 1.0112 |
+    | tg_ff1 | 1.0007 |
+    | ring32_stream | 0.9948 |
+
+  - Profiles without the per-block zones (PIPE_NOBLKZ) disagree with the traced ABBA by up to 2 % (ring32: profiled
+    +1.9 %, traced -0.5 %): the profiler cannot attribute gaps of ~1 %.
+- Galaxy round 2, 295893 (a09u14, tree 8fdd74c88c8 = head 47dc62b97b8 + GCB6, GMC still by price):
+  - test_pipe 69 / 69 as built and 69 / 69 forced GMC (PIPE_GMC=1).
+  - Races of 100k calls with alternating activations, 0 bad: wk_gather as built, PIPE_SWAP and GMC; wk_mcast as built
+    and PIPE_SWAP. Plants caught: GMC 4444 / 5000 bad (PCC 0.03), MCAST 4969 / 5000.
+  - ABBA x 3 (amm / tt):
+
+    | cell | amm / tt |
+    |---|---|
+    | wk_mcast_r2, by price (MCAST, WIN 1) | 1.0048 |
+    | wk_mcast_r2, WIN 1 | 1.0054 |
+    | wk_mcast_r2, WIN 2 | 1.0123 |
+    | tg_ff2, GMC by price | 1.017 |
+    | tg_ff2, direct (GMC=0) | 1.0131 |
+    | tg_ff1 | 0.9994 |
+    | tg_ff1, GMC=0 | 1.0004 |
+    | tg_qkv | 0.981 |
+    | ring32_stream | 0.9927 |
+    | ff1_r64_stream | 1.0009 |
+
+    ff1_r64_stream's arms spread ±0.4 % within a round.
+- Galaxy round 3, 296112 (a09u14, tree c7dddad9335 = the landing tree: GMC hook-only):
+  - test_pipe 69 / 69, test_gcb 27 / 27, test_automatmul_io 631 passed / 1 skipped.
+  - Races of 100k calls, 0 bad: wk_mcast as built (MCAST) and PIPE_SWAP, wk_gather as built and PIPE_SWAP, tp_stream.
+    The MCAST plant was caught: 4965 / 5000.
+  - ABBA x 3 (amm / tt):
+
+    | cell | amm / tt |
+    |---|---|
+    | wk_mcast_r2 | 0.9928 |
+    | tg_ff2 | 1.0134 |
+    | tg_ff2, WIN=all | 1.0129 |
+    | tg_ff2, WIN 1 | 1.0196 |
+    | ff1_r64_stream (WIN 2 by price) | 1.0008 |
+    | ff1_r64_stream, WIN 1 | **0.9455** |
+    | ring32_stream | 1.0079 |
+
+  - Between jobs on the same node and tree, the ~1 % cells move by about 1 %: wk_mcast_r2 1.0048 (295893) vs 0.9928
+    (296112), ring32_stream 0.9927 vs 1.0079. One job's ABBA cannot settle them.
+  - ff1_r64_stream's WIN 1 result is the price's miss (section 4 GCB6-2). The price ties the windows at the channel floor
+    (rpb 8 x 15 KB at CH_GBPS: 2.6 k cycles) and keeps WIN 2. Measured, the stream runs ~3.5 k cycles per block, and
+    holding one entry instead of two (two free slots of a 3-entry ring for the DRAM sender) makes it 5.5 % faster than
+    tt-metal. ring32_stream (rpb 4) was slower with WIN 1 (GCB5: 1.016 / 1.023).
+- Round 2, tree 87cd6d18b6f: offline gates vs 659ebfe9619: 0 / 332, 0 / 498, deterministic, planning max 75 ms, 551
+  accuracy unchanged, krn audit 0 / 830 exposed with fabric off and with FABRIC_BIT=1, krn diff 0. Mock 50 / 50 with
+  fabric off and with FABRIC_BIT=1 (+ GMC, GMC fabric + swap, GMC plant, the ring-64 gather by price). Device: Galaxy
+  round 2 and QB2 295568 (pending).
+- Round 1 offline (8f36838eb42):
+- Offline (base 659ebfe9619 vs 8f36838eb42): 0 / 332, 0 / 498 pick moves, deterministic, planning max 74 ms warm, 551
+  accuracy unchanged. krn audit 0 / 830 exposed with fabric off and with FABRIC_BIT=1, krn diff 0. Mock JIT (mock P150)
+  46 / 46 forms with fabric off and with FABRIC_BIT=1 (check_program_all_tables on every pipe program). The 12 new ones: MCAST DRAM / L1 interleaved,
+  fabric bit, PIPE_SWAP, the plant, bias + untilize, transpose_a, M 512 (G 1), by price / forced DIRECT, the gather
+  GKORD, NOBLKZ.
+
+### 2.85 GDDR6 page locality at a DRAM door (GDDR1, 2026-12-19)
+A closed-form, fitted-constant-free door term for the time the GDDR controller loses when a request reopens a bank on
+another row (`model/dram_door.{hpp,cpp}`, namespace `noc::gddr`). One function for reads and posted writes. It is NOT
+wired into any price yet: the TINY successor (il reads) and NAT20 (row-major writes) call it.
+- **Address map (docs).** Rambus GDDR6 Controller V2 UG 1.03 §8.7.2: one l_addr = one BL16 word (64 B on the x32
+  channel); bank-group interleave puts BG0 at l_addr[2]. BH SOC MAS Table 4: 16 Gbps, 2 x 16, clamshell (x8 devices,
+  7 column bits, an 8 KB row per bank). Bank-local byte address: b6-7 col, b8 BG0, b9-13 col, b14 BA0, b15 BA1, b16 BG1,
+  b17+ row: the 16 banks repeat every 128 KB, a 2 KiB-aligned request opens one row of a BG0 bank pair, 16 KB of
+  consecutive address is one row of one pair. BH GDDR deck: no address hashing on BH ("memory hashing" = future).
+  Confirmed by GDDR 291878 E (64 B, one stream advancing S at the door): S 128 / 256 / 512 KB 68 cycles at 1.35 GHz
+  (one bank: tRC), 64 KB 34.6 (2 banks: tRC / 2); priced 66.2 / 33.1. (1 MB = 46 there is the probe's 8 MB wrap: each
+  source rereads one address.)
+- **Timing (datasheet).** Samsung K4ZAF325BC rev 1.4 Table 101 (14/16 Gbps): tRC 49, tRAS 32, tRCDRD 17, tRCDWR 17,
+  tRP 17, tWR 17, tWTR 9 ns; tRTP 2 tCK, tCCDS = tCCDL 2 tCK, tRRD max(2.5 ns, 4 tCK), tFAW max(10 ns, 16 tCK);
+  tCK 0.5 ns, BL16 = 1 ns. WL (MR0) is not documented for BH: 4 tCK, JESD250's minimum (a lower bound on the write term).
+- **Scheduler (docs).** Rambus UG §9.2: reorder queue, oldest page hit first, look-ahead ACT / PRE, aggressive
+  auto-precharge (close the row when no queued entry hits it). Queue depth: the GDDR6 regspec's AM_CTRLR_QUEUE_MIN resets
+  to 0x1f = 31 words (the BH configuration sheet was not found; this is the documented reset). So a request of >= 16
+  words (>= 1 KiB) has no other request to pick: requests leave in door-arrival order; smaller ones get a window of
+  W = 31 / words requests.
+- **The term.** Two requests conflict when they share a bank and open different rows. If service i conflicts with the
+  service k back, its ACT waits T_conf after that one's ACT:
+  read T_conf = max(tRC, tRCD + (t_bus - tBURST) + tRTP + tRP); write T_conf = max(tRC, tRCDWR + (t_bus - tBURST) + WL +
+  tBURST + tWR + tRP); the wait beyond the bus is bubble_k = max(0, T_conf - k t_bus). 2 KiB read: T_conf 66 ns, bubble
+  34 / 2 ns at k 1 / 2 (the data alone is 32 ns); 64 B: 49 ns (= tRC). 2 KiB write: 85 ns.
+  The door serves its s streams round robin (TINY9 295973: readers interleave at the door). (a) Another stream's head
+  (k % s != 0): heads are independent and uniform over each stream's in-flight window, so p_other = the conflicting
+  fraction of head pairs, exact over the finite in-flight sets (key histograms, O(K^2) in distinct (banks, rows) keys);
+  penalty = sum_k bubble_k pe prod_{j<k} (1 - pe), pe = p_other^W (the nearest conflict sets the wait). (b) A stream
+  with itself m requests back (door distance m s): periodic, so a rate bound: per request >= p_self(m) T_conf / (m s).
+  Per request = max(t_bus + (a), (b)); the term is that minus t_bus, in ns; callers add penalty x f cycles on top of
+  door_read_cycles / wr_door_cyc (which keep CH_GBPS's bytes, the per-request floor and the flits).
+- **Il read helper.** `il_door_streams(page, Nt, bank, depth)`: page p = kt Nt + nt in bank p % 8 at (p / 8) page;
+  each column with pages in the bank is a stream; depth = the block depth ibw (the reader issues its whole block; the
+  door's unequal shares spread the heads over it, TINY9). N2048 bf16 (Nt 64): stride 16 KB per kt, a bank pair recurs
+  every 8 kt on the next row, so heads conflict when their kt differ by a nonzero multiple of 8: depth 8 -> 0, 16 ->
+  p 0.0625, 32 -> 0.094. Rates (channel = 1): Nt 64 d 8 / 16 / 32: 1.000 / 0.935 / 0.905; Nt 128 (stride 32 KB, recurs
+  every 4 kt) d 4 / 8 / 16 / 32: 1.000 / 0.939 / 0.911 / 0.898. bfp8 1088 B: larger relative loss (bus 17 ns, same
+  reopen), Nt 64 d 32 0.814.
+- **Validation (offline, no device time).**
+  - DOOR2 296207 (Galaxy, p1, Nt 64, 2 KiB, 8 readers per door): single-NoC doors (banks 1 / 2 / 5 / 6) p1i32 over p1i8
+    1.200 / 1.070 / 1.095 / 1.206 cycles per request (mean 1.143); the term gives 1.105 (d 32 vs d 8): about 73 % of the
+    mean depth effect. Note: p1i8 bank 1's 39.5 cycles per 2 KiB is 63.3 GB/s only at f ~ 1.22 GHz, so the run's AICLK
+    was below the CSV's nominal 1350 MHz; ratios are clock-free, absolute rates are not.
+  - TINY9 295973 bank 6 p1i32: 0.876 of the 43.7-cycle reference; the term 0.905 (77 % of the loss). Of bank 6's 20.2k
+    cycle excess, >= 12.6k is "busy but slow"; the term accounts for 2048 x 3.36 ns x 1.35 = 9.3k of it. The rest is
+    TINY9's start-up starvation (uncovered time), not GDDR.
+  - TINY7 295720 M40 1D (price / measured, price at the channel): K8192 N2048 p1 i8 0.999 (term 1.000), i32 0.832 ->
+    0.919 with the term; K4096 N4096 p2 i8 1.007 -> 1.072 (over-priced: the uniform-head assumption over-spreads an i8
+    block at Nt 128), i16 0.879 -> 0.965; K3072 N4096 p2 i8 0.992 -> 1.056, i16 0.877 -> 0.963. The term closes 52-71 %
+    of the deep-block gap and keeps i8 as the pick at Nt 128; at K8192 N2048 p1 i32 stays marginally under i8 (87.6 vs
+    88.0 if the read is the whole time) and the pick does not move on this term alone.
+  - "Deeper blocks lose more": yes, monotone in depth until the in-flight span covers every pair (P -> 1/pairs).
+  - NAT20 writes (296146): 768-832 B writes spread over ~10-20 rows cost 0.2-1.1 cycles per write at 0.8 GHz (window 2,
+    p^2): GDDR locality does not explain the 2D row-write 39-64 cycles; 2 KiB writes over 16-32 rows 3.9-5.6 cycles.
+- **Not modelled / open.** The heads' spread is taken as uniform over the block (the real spread follows the door's
+  unequal NoC shares: under-spreads deep blocks, over-spreads Nt 128 i8). Doors fed from both NoCs (banks 0 / 3 / 4 / 7
+  here) run at 0.6-0.76: two AXI ports interleave at the controller, not priced here. Refresh (tRFCpb 65 ns per tREFIpb
+  119 ns) is hidden by the scheduler for these patterns and stays in CH_GBPS. Read <-> write mixing: door_mix_ns (W->R
+  WL + tBURST + tWTR) is separate; R->W needs the controller's CL (undocumented).
+- **Discriminating probe (designed, not run):** scratchpad/gddr1/probe/mk_gddr1.py, il_probe mode 10 (GDDR2 tooling):
+  8 sources at one door, 2 KiB at stride 16 KB, fixed kt offsets: lock (0) / near (r) / far8 (8 r) / half / u32 (spread 23,
+  no multiple of 8), plus 1088 B lock / far8. Fixed-offset predictions: 32 / 32 / 66 / 37.1 / 32 ns per request. far8 at
+  ~0.49 of lock and u32 at lock's rate = the GDDR term; no movement = the loss is NoC-side.
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -14820,16 +15830,44 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
+- **GCB6-R (2026-12-19, §2.88): where the GCB5-R cells stand after GCB6** (Galaxy 295567 / 295893; QB2 295568 pending).
+  - wk_mcast_r2: 1.0048 with MCAST (was 1.0145 DIRECT). The layer is bound by the senders' shared row links (worker
+    pairs end 13-29 k cycles) for both consumers; the residual 0.1 us per call is unattributed. Candidate: the last
+    pair to finish one call is the last to start the next (its firmware setup after the go: launch skew 1.3 k vs
+    tt-metal's 0.83 k in the round-1 profile).
+  - tg_ff2: 1.0131 (GKORD 1.0112, GMC 1.017), producer-bound: two calls take one dram_prefetcher layer pair (154 k
+    cycles for tt-metal, 157 k for automatmul in the profiles). Next A/B: PIPE_WIN=all (hold the layer and ack it at the
+    end, as tt-metal), PIPE_WIN=1.
+  - ring32_stream: Galaxy 0.9927 / 0.9948. ff1_r64_stream: Galaxy 1.0009, within its arms' ±0.4 % spread. QB2 is
+    pending. The launch and kernel binaries are ruled out (§2.88 "Attribution").
+- **GCB6-2: the DRAM-sender stream's per-block cost is unpriced** (ff1_r64_stream: priced floor 2.6 k cycles per block,
+  measured ~3.5 k). WIN 1 makes it 0.9455 of tt-metal (Galaxy 296112), and ring32_stream (rpb 4) was slower with it.
+  Next: zone the tensor prefetcher's pusher (its per-receiver credit poll and run writes; tensor_prefetcher_pusher.cpp)
+  under both windows, and price the turn with that loop.
+- **GCB6-1: GMC is priced ahead of the direct gather but measured behind it** (tg_ff2 1.017 vs 1.0131). The
+  producer-bound layer's coupling to the gather's timing is unpriced; GMC stays hook-only until it is.
 - **GCB5-R (2026-12-18, §2.74): three prefetcher_pipes cells still above tt-metal (open release items).** QB2 294141
   (tree 5729bcee1df, traced ABBA of 200 calls, tt / amm / amm / tt x 2): wk_mcast_r2 1.0057 (was 1.061), ring32_stream
-  1.0088, ff1_r64_stream 1.0020 (both stream-bound by the tensor prefetcher's DRAM senders; under the device profiler
+  1.0088, ff1_r64_stream 1.0020; Galaxy 293450 (fa3dcbe104c, a09u14): tg_ff2 1.0139 (292979: 1.015), wk_mcast_r2
+  1.0213, ring32_stream 0.992 (under tt there), tg_ff1 1.000 (ring32 / ff1_r64_stream: both stream-bound by the tensor
+  prefetcher's DRAM senders; under the device profiler
   their kernels span the same cycles as tt-metal's). Every model-shaped pipe cell is under tt-metal (o_proj 0.967, qkv
   0.997, ff1 0.994, mcast_pcn2 0.675, wk_qb 0.93 / 0.925). Ruled out: the pipe window (WIN 1 made ring32 1.016-1.023),
   dispatch (merged ranges: no change), the gather's reads in flight alone (PIPE_IN0W 2: 1.0006-1.0043, within the
   spread). wk_mcast_r2's remaining start latency: activation block 0 lands at 1.7-2.6 k cycles (16 workers read the
   same 2 tiles from 2 banks behind the prefetcher's reads); tt-metal reads it once and multicasts. Next: the gather-in0
   window A/B and DIRECT reading block 0 alone first (one QB2 + Galaxy round), then the owner-multicast of the
-  activation (GCB5-4).
+  activation (GCB5-4). tg_ff2 (Galaxy, worker senders, K-order gather, the weight ring holds the whole layer): our
+  activation gather (every core reads the 24 owners' 10 KB shards directly) runs 15-20 k cycles where tt-metal's ring
+  all-gather takes 8-9 k; tg_ff1 (same entry, 6 KB shards) is at 1.000. Candidate: the gather's NoC1 / L1-port load on
+  the ring cores against the prefetcher's writes into them: refuted by round (b) (tg_ff2 at 2 gather reads in flight
+  1.0157 vs 1.013 at 8). tg_ff2 stays unattributed. wk_mcast_r2 after round (b) (DIRECT, 2 in flight): QB2 0.9995,
+  Galaxy 1.013 (the start latency: GCB5-4).
+- **Pipe static audit (GCB5, item 40)**: every pipe program runs guard::dram::check_program_all_tables on its
+  descriptor at build; the mock sweep (scratchpad/gcb3/mock_gcb3.py, runner scratchpad/gcb5/mock_gcb5.sh) built 34
+  forms on 181f65aed92 with fabric off and with FABRIC_BIT=1 forced: 34 / 34 each, 0 failed (sandbox logs
+  /home/tcheda/bt/gcb5_mock_off.log / _on.log): gather K / ring order, mcast shards / DRAM DIRECT / peer (M 512) /
+  streamed (M 2048) / L1 interleaved, transpose_a, untilize, bias, unary epilogues, PIPE_SWAP, PIPE_PLANT.
 - **GCB5-1: the pipe producer's row links and DRAM reader are not priced** (§2.74 "Window"): several worker senders'
   writes share the senders' row links (wk_mcast_r2: the middle banks run 2-4 k cycles per block while the edge banks
   run 0.65 k); the tensor prefetcher's pusher (DRAM senders) is priced as a per-bank channel floor only.
@@ -16352,7 +17390,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   deadlock out of routers; BH-76 is the endpoint case. Hangs classified: K17 malformed request, BH-76 endpoint protocol
   deadlock, X9-4 suspected BH-76 class, K2 NIU self-deadlock, K3 / K5 software-owned hold / broadcast deadlock, K6 flit
   loss; M1 slowdowns drain. Animated in the Atlas "Stalls and deadlock" section.
-- **GCL-1: the multicast gather is slower than store-and-forward on compute-bound shapes** (§2.23; CCL_MC=1). Same
+- **GCL-1: the multicast gather is slower than store-and-forward on compute-bound shapes** (§2.23; CCL_MC=1). (GCL7,
+  §2.83: on lines it is now priced and picked, 2- and 4-tile packets, natural weights; the link law measured: a link
+  moves ~24 GB/s, not 52, and a multicast hop costs 150 AICLK cycles per packet, which explains part of the "lands
+  later than its wire-rate price" below. Rings keep store-and-forward until re-measured.) Same
   chips, alternating rounds: gdn_in / attn qkv 1024-4096 +10-15 %, MLP gate|up 512-4096 +6-22 %; faster only at
   gdn_out 4096 (811 vs 925 us); and the gather lands far later than its wire-rate price (gdn_out 1024 fused priced 130,
   measured 200 us). Candidates, none measured: the routers' local writes of every multicast hop arrive on all dies at
@@ -16395,6 +17436,20 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   FABRIC_1D_RING falls back per topology_mapper and the op runs whatever `_ccl.topology` reports (a line runs the line
   schedules, validated here under FABRIC_1D).
 
+- **GCL8-1 (§2.80 GCL8): a closed-form M1 price for the gather's NoC1 senders, which would drop the topology scope of
+  the sender-NoC ranking.** M1 (§2.17.X9) is chained wormhole blocking on one held static VC, triggered by the router's
+  incoming writes. The X9 flit simulator reproduces its order on the Galaxy (0.25-0.37 us per packet against about
+  0.315 measured) and its absence on QB2's picks. No census rule (same-VC streams per link, hold demand, router-write
+  overlap, merge points) separates QB2 dies 1 / 3 from Galaxy plan B, and max-min cannot produce M1. Next step: a
+  closed-loop VC-held server model or a max-plus cycle mean of the per-link VC hold chains, validated against the flit
+  simulator (X3 ethcap, X8 dies, the Galaxy placements) and the two Galaxy device points (GCL3 292054, GCL5 295535).
+  Meanwhile the Galaxy avoids shared NoC1 sender routes (the §2.80 GCL8 rule, coordinator 2026-12-19); this item, or
+  X9's fix (the gather senders on distinct static VCs: our own fabric send path, tt-metal's adapter pins VC 1), would
+  lift that rule and the topology scope of the ranking.
+- **GCL6-1 (§2.80; superseded by GCL8-1: the term is M1, not the 2D program's flows): the gather's NoC1 senders' shared-link cost is unpriced, so the placement ranks 2-tile readers
+  without their NoC1 split (debug hook CCL_PLRD=1 ranks with it).** QB2 294874: CCL_PLRD 1-2.5 % faster on q4_gdn_out /
+  q4_mlp_gu bf16 (priced 5-13 %); Galaxy 292054 the opposite at q_gdn_out bf16 4096. Pricing the shared NoC1 links
+  (X9 M1, ~0.28 us per packet) would let the placement and the price agree; until then the default stays.
 - **GCL3-1 (§2.55): the in-place RS weight, GCL-3 and GCL-4 stay open; none of them is on the drop-in path.** tt-metal's
   RS signatures (minimal_matmul_strided_reduce_scatter_async, matmul_reduce_scatter_async) return [mm, rs] with a real
   mm, so automatmul runs them split whatever the weight or topology (§2.52); the split measured at or below tt-metal at
@@ -16877,9 +17932,25 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   whether a NoC0 crossing-free map can help untransposed readers (dt_up bf16 untransposed measured 1.009 with "3").
 - **R2D6-2 (§2.67): OWL1's in-place writes.** Price the L1-sharded output writes with l1_wormhole over writer groups
   released at their own rows' last-block start (the R2D-1 per-row lag), not from one c_last; then re-run OWL1's moves.
+  R2D6 device (OWL1 + I0RT + GPROG vs the default): QB2 292220 every move <= old (bs_cm_m1024 prep 0.963-0.969,
+  bs_rm_m1024 in place 0.962-0.966 / prep 0.992-0.996 on d0-d3, ws_p512 0.865 / 0.985); Galaxy 292363 ws_p512 in place
+  0.967, bs_cm_m256 prep ibw 8 -> 16 1.001 (a repeat decides tie vs the clock-solve move). Held: without BANDS_GPROG,
+  OWL1 moves bs_cm_m256 prep to GATHER P 2 (11 % slower), and GPROG fails (Galaxy 16, QB2 11 cells: P 2's own miss,
+  R2D5-2). OWL1 lands after P 2 is priced and GPROG passes.
 - **R2D5-2 (§2.66): GATHER P = 2 priced 6-14 % light.** On every measured cell (291749 GSND ABBA, 1.35 GHz), weight /
   compute bound in the model. It holds BANDS_GPROG (which prices P 1 right and so moves picks to P 2) and BANDS_GSND. Next:
   zones of a P 2 plan (2880 x 4096 M 128 bs in place) against its P 1 cs 2 twin.
+  R2D6 (zones, QB2 292220 p03t06, 2880 x 4096 M 128 bs in place, gather:P=2,cs=1 vs P=1,cs=2; `r2d6/zp2.py`, the
+  WDBG print of the weight chains in a debug copy): P 1 cs 2 is activation-bound (compute's C_W0 waits 23.8 k cycles of
+  45.5 k, as priced: act_end 34.6 us); P 2 is weight-bound on every core (C_W1 waits median 15.8 k of a 37.5 k compute
+  span), kernel end 49.1 k vs 43.5 k priced. The model prices P 2's forwarding (resident rings, slots = NB: no credit
+  coupling; 32 readers forwarding to one partner each, rounds of Gw = 3 blocks): the reader classes' last forward ends
+  31.0-36.8 k and the partners' availability 31.1-37.6 k, against measured readers' W_READ end median 39.1 k (max 47.8 k)
+  and partners' W_PART median 40.2 k (max 49.0 k). So the miss is (i) the forward rounds ~7 % light on the median and
+  (ii) one outlier pair: readers (11, 3) / (11, 4) (the column east of the DRAM column; requests to the west doors wrap
+  through column 0 on NoC0) with partners (11, 8) / (11, 9), +12 k. Compute per block is as priced (627 vs 608 cycles);
+  the output writes end with compute. Next: the forward round's per-round RISC / ack terms against measured round
+  times (a per-round zone), and the x 11 readers' request routes (door crossings under the program's door_vcs).
 - **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
   L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),
   XRD_LOOP_US, CONV_FIXED_US were measured at ~1.35 GHz and are priced as fixed times; NoC hops, L1 access, the
@@ -17097,6 +18168,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   call slots) and replace OVH by T_LAUNCH + the replay share + what the 1D launch adds; (b) the last-served reader
   term rides on l1_resp_link, which reads the die's physical columns (HRV2's harvest-free planning must bound it);
   (c) closed: the clock-solve step of QB2 d3 t5120_m128 prep at 1.150 GHz was the base's door term, gone with PLN2.
+  (a) FIT-3b landed for 1D (§2.48 "FIT-3b"): span + the 1D launch gap in place of OVH (the replay boundary is the
+  scorer's: sust - replay10); 2D keeps OVH until its own launch gap is stamped. FIT-3c: re-stamp the 1D launch gap
+  (1107, stamped on a pre-fence tree) on current kernels in the next 1D device job.
 
 - **REL-1 (2026-12-18): open items recorded elsewhere, tracked here for the release (REL audit of 087797f1427).**
   - USE2-1..3 (§2.51): a dirty tree's plans are accepted by another dirty build of the same commit; the plan file's
@@ -17140,6 +18214,87 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
   the banks, twice the bytes each). Mechanism to add: the page -> bank map from the buffer's distribution spec in
   cost1d il_col_reads / the 2D il read and plan_batched's bank count.
+- **NAT21-1 (2026-12-19, §2.82 "Price"): the row writes' busiest-bank term is 8 % under the measured rate** (3.68 / 4.05
+  ns priced, 4.02 / 4.35 measured). Candidates: WL above JESD250's 4 tCK lower bound (the BH MRISC value is not
+  documented), or the request-side link into a door column (busiest link 3.09 / 3.17 cycles a request on NoC1). The
+  term is applied only through rm_door_rows_cycles (1D / 2D); BANDS / ROWS keep rm_door_seg_cycles (ROWS: one region
+  per core, so its 64 B perm writes are likely under-priced the same way).
+- **NAT21-2 (2026-12-19): the tiled route's ttnn.to_layout is bimodal across trace captures** (m2048 62.6 / 117.9 us in
+  one run; dt_up 27.4 / 62.2 across runs), while ttnn's to_layout alone and our calls are stable. Likely its input /
+  output addresses against each other (GDDR bank conflicts between its reads and writes); not priced (the planner has
+  no addresses). q27's to_layout is priced 2.1 us high (6.55 / 4.44).
+- **NAT17-1 (2026-12-18, §2.81 "Two routes"): Galaxy mish_m128 picks fused 1D (71.3 us) over BANDS + unary_chain (67.2 us).**
+  Priced the other way round on the Galaxy 75 W die (QB2 picks the route after, 51.32 vs 51.33). Still <= tt (0.865). Missing
+  mechanism in the fused 1D epilogue's math-thread share or in unary_after_us at the Galaxy clock; to measure (zones of the 1D
+  final subblocks with mish, and the unary_chain op alone, on Galaxy). NAT19: unary_after_us now prices the chain's SFPU at
+  the call's own solved clock (call_path plan_clock: the plan it follows; the DVFS loop runs at 1 ms) instead of F_MAX
+  (coordinator, 2026-12-19). Offline (pharn, glx) that alone does not move the pick: fused 1D 68.9 us against BANDS 60.2 +
+  the chain (higher at the lower clock), measured 71.3 / 67.2. The parts are measured in Galaxy 295753 (f1d, u1d, ubands,
+  chain, profiled f1d / u1d / ubands / old_chain), Galaxy 296146 (bh-glx-110-a09u08): the clock is 1.25-1.28 GHz (f1d
+  91.2 k cycles in 71.37 us, the chain 13.1 k in 10.45 us). Fused 1D = the 1D matmul (72.8 k cycles, 57.3 us; priced
+  60.4) + mish (18.4 k = 8 tiles x 2327, as the table); priced 68.9, measured 71.4. The route after: BANDS without the
+  op 60.4 k cycles = 47.5 us, priced 60.2 (27 % high), + the chain 10.45 (priced at the solved clock now) = 64.2
+  measured (old_chain). The missing mechanism is the BANDS price at this shape on Galaxy (M 128, K 4096, N 4096 bf8,
+  P1 cs2), not the fused epilogue: a separate item (a general BANDS price issue, not row-major or UNARY work).
+- **NAT17-2 (2026-12-18): row-major planning time.** Both routes planned (tiled walk, then the native walk bounded by it):
+  serial max 0.089 s (glx q27_inproj_p128 prep; median 9 ms) is the bar (< 100 ms); 0.101 s on that case under the harness's
+  8-way load is host-load-induced. NAT19: the native walk first (unbounded), then the tiled route bounded by its price less
+  the to_layout (plan_call_one's bound: Planner::bound0, exact below it; unbounded where the planner's kept rule can
+  override a BANDS pick, and for a UNARY activation's two routes). Over the 332 set with every call row-major: 0 picks
+  changed, serial max 0.094 -> 0.084 s (glx q27_inproj_p128 prep; the native walk itself is most of it).
+- **NAT13-1 (2026-12-18, §2.81 "Dedicated-kernel ops"): LGAMMA runs after the call (ttnn.unary_chain).** Its tt-metal
+  kernel (lgamma_kernel / lgamma_fast_kernel) needs five Dst tiles (Stirling, the reflection's sin and floor, a where),
+  so it has no one-tile SFPU form; ttnn.linear runs it (as every activation) by unary_chain too, so this is parity, not
+  a loss. Native form (coordinator, 2026-12-18): a plan with 1-tile final subblocks, leaving 4 Dst tiles of scratch for
+  tt-metal's LLK sequence per output tile (planner flag like tiles_only; priced by the probe on that sequence).
+- **NAT13-2 (2026-12-18, §2.82; native on tcheda/automatmul-nat17, device check pending): row-major output from BANDS and ROWS.** A row-major call whose best plan is BANDS / ROWS
+  runs that plan and ttnn.to_layout (priced cheaper than the 1D / 2D row-major plan): one op after the call. Native:
+  row-major page writers in astream_out (BANDS) and the ROWS writer, the untilize pass in compute.cpp (GCB's
+  amm_epi::untilize_rows), priced by the same rm tail.
+- **GCL5-FB (2026-12-18, §2.76): the full-b addcmul on the Galaxy at S 4096 (release blocker).** Galaxy 291967 (tree
+  c0c563062ae, ABBA one process per side): flux_o_n8_full (axis 0, K 3072, N' 384, b full [S, N'], s 0.5, no bias) at S
+  4096: bf8_b weight 440.6 us vs tt_dit's 414.6 (1.063); bf16 441.6 vs tt_dit 442.5 (0.998) but vs the head's route
+  (all_gather_matmul then ttnn.addcmul) 412.1 (1.072), the one cell above the route (every other bf16 cell 0.93-0.98;
+  on bf8 the route crashes: ttnn.addcmul takes one dtype). The plan is the same with and without the addcmul (FusedAG
+  6 x 8, one chunk) and cost2d prices the addcmul at about +1 us, so the full-b reads (a and b [4096, 384] per die, in
+  <= 1 KiB NoC1 pieces on the in0 RISCs during the gather) cost some 30-50 us cost2d does not see. Landing decision
+  (coordinator, 2026-12-18): item 41 landed (9f59aa13f42) with this cell, since the head's route breaks the native bar
+  and crashes on bf8; the cell must reach <= tt. Next: Galaxy 295308 (the same shapes at S 1024 / 2048 / 4096, with and
+  without the addcmul) splits the plain AG's gap from the addcmul's cost; then the in0 RISC's full-b reads during the
+  gather priced from first principles (issue rate, NoC1 pieces, DRAM share) and the pick or the kernel fixed.
+  Diagnosis (Galaxy 295321 / 295535 / 295752, bh-glx-110-a09u14, trees 3be9bc1e4f7 / 3aaf5503051 with timing hooks
+  TERN_NORD / TERN_NOPASS and the plan log CCL_PLAN_LOG): the addcmul's own cost is small (reads ~6 us, pass 3-9 us;
+  about +12 us in either plan); the gap is the FusedAG plan. The device picks one of two: A, 2D grid 6 x 8 (pcn 2, sh 1
+  sw 2) leaving a free column, gather senders on NoC0 (t_pkt 0.210); B, 12 x 8 (pcn 1, sh 4 sw 1), senders on NoC1 (t_pkt
+  0.227). B is taken for every bf8 arm and for bf16 with s != 1, A for bf16 plain / s 1 (the planner's t_amm of the two
+  within 2-10 us). Forced (AMM_2D_FORCE, 295752): B costs a constant 48-52 us over A in every arm (bf16 plain 381.1 vs
+  433.0, the cell 392.7 vs 441.5; bf8 plain 380.7 vs 432.4, the cell 393.1 vs 441.0); with A the cell is 0.917 (bf16) /
+  0.940 (bf8) x tt_dit and 0.952 x the head's route, and bf8 plain 0.930 x tt_dit_plain. Not harvest-dependent (the
+  plan is the same offline under four Galaxy column maps; geometry and choose_workers take the model columns); the
+  device ranks A and B differently from the offline harness through the die's calibrated clock contour (§2.10, by
+  design). Cause: B's NoC1 senders share NoC1 with the 2D program's own flows (the in0 senders' x reads, 25 MB per die
+  in <= 1 KiB pieces, the row multicast, the addcmul reads), which choose_workers does not count (its shared-link check
+  covers the RX doors' links only). The term (the 2D program's NoC1 flows in the sender NoC's max-min fill, capped at
+  bytes per call / t_matmul) is owned by GCL8 (GCL6's formulation, the same mechanism as GCL6-1's q_gdn_out); GCL5
+  verifies this cell on the Galaxy when it lands (the M1 price: release blocker, target B >= A + ~52 us on this cell).
+  GCL5-FB-2 (offline vs device agreement; resolved): the offline harness planned 6 x 8 everywhere because its ccl
+  ring kept the default compute grid fx = 11 on the Galaxy (ring.fx / fy unset for plat=glx) and synthetic eth
+  channels; the device's grid is 12 x 10 (compute_with_storage_grid_size). With cfx / cfy 12 x 10 and the real axis-0
+  channels (ceth from the cluster yaml; GCL8's scratchpad/gcl8/krn/krn_audit_hall.cpp) the harness reproduces the
+  device's plan logs exactly (A 6 x 8 NoC0 0.2100, B 12 x 8 NoC1 0.2270; the unforced bf8 pick B, priced 330.5 vs A's
+  396.9). The clock contour was not the cause (the harness's 75 W and default contours both kept 6 x 8 with fx = 11);
+  the harness can also load a die's cached contour (contour=<file>) where one is captured.
+  CLOSED (2026-12-19, tcheda/automatmul-gcl5fb2 64b2f5bd5e4 = 04e032f8060 + GCL8's ef4f112fc9e): the fused addcmul is
+  offered on the transposed FusedAG (ccl plan_2d's kw.tr no longer excludes epi.tern; amm_tern.h reads its block from
+  runtime args and mm2d's add_tern uses the logical block; in the transposed program the in0 senders' operand reads
+  stay on NoC1 in <= 1 KiB pieces (AMM_RD1) and the receivers read whole tiles on NoC0, which carries no acked write:
+  RVL SAFE fabric on), with GCL8's Galaxy rule (no shared sender placement on either NoC). The cell picks transposed
+  12 x 4 / 12 x 6 with NoC0 senders. Galaxy 295964 (bh-glx-110-a09u08): flux_o_n8_full S 4096 bf16 367.3 us (0.812 x
+  tt_dit 452.1, 0.935 x the route 392.8), bf8 361.7 (0.849 x tt_dit 425.8); S 1024 0.72 / 0.73 x tt_dit; wan_o_n8 0.65 -
+  0.79 x tt_dit, 0.91 - 0.93 x the route; the addcmul +1.6 - 4.5 us over plain. Under CCL_TR=2 (debug hook: the
+  transposed plan wherever one exists) test_automatmul_ccl_addcmul.py's fused ring cases 44 passed and the 100k race
+  (fused_flux_full, fused_row; axes 0 and 1; both NoCs, planted check) clean. Audit 40 cases / 246 programs (10
+  transposed) doors OK, RVL SAFE, K18 OK; INT gates vs head 47dc62b97b8: 0 / 332, 0 / 498, 551 identical, krn diff 0.
 
 ## 5. Contradictions between sources (latest state)
 

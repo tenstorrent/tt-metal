@@ -183,18 +183,28 @@ struct Epilogue {
     // NAT-4: transpose_a: the activation tensor is [K, M]; the 1D / 2D in0 reads swap the tile strides and compute
     // transposes each in0 tile (tt-metal's transpose_tile_block) before the matmul
     bool tra = false;
+    // NAT12b: a row-major output (tt-metal's untilize_out / a ROW_MAJOR output_tensor): the compute packs each final
+    // subblock row-major (pack_untilize_dest) and the writers write row pages (1D / 2D programs, interleaved output)
+    bool rm = false;
     // NAT5: in0_column_offset (ttnn.linear's wider-input read): the activation is [.., M, ktf tiles] and its K columns
     // start at tile koff (the 1D / 2D tt in0 sender's row stride ktf, start tile + koff); ktf 0: a is [.., M, K]
     uint32_t koff = 0, ktf = 0;
     // GCL4 (C8): the output is written as equal column chunks of ochunk tiles, each its own tensor (tt-metal's
     // chunks): chunk c of a 2D program at io_of_chunk(c); 0: one output
     uint32_t ochunk = 0;
+    // GCL4 (two-tensor input): the activation is two tensors concatenated over K (tt-metal's two-tensor
+    // minimal_matmul_strided_reduce_scatter_async x): K tiles [0, kspl) from the prefix (io 0, kspl tiles wide), [kspl,
+    // Kt) from the suffix (io kIoKspl, Kt - kspl tiles wide); read by automatmul's 2D in0 sender (AMM_IN0_KSPL), every K
+    // block inside one tensor (ibw divides kspl). 0: one activation tensor
+    uint32_t kspl = 0;
     bool fp32_out() const { return odt == Dt::FP32; }
 };
 
 // GCL5 (C9): the io index of the fused addcmul's a (b: + 1): after the bias (3), the sparsity (4) and GCL4's C8 output
 // chunks 1..7 (io 5..11), i.e. kIoAfterChunks (12). CallIo::ta_io carries it to the builders
 inline constexpr uint32_t kIoTern = kIoAfterChunks;
+// GCL4 (two-tensor input, Epilogue::kspl): the io index of the activation's K suffix, after the addcmul's a / b
+inline constexpr uint32_t kIoKspl = kIoTern + 2;
 
 // The io of one call as the factory sees it.
 struct CallIo {
@@ -212,10 +222,18 @@ struct CallIo {
     // GCL5 (C9): the fused addcmul's a / b (Epilogue::tern): addresses, accessors, io indices (a at ta_io, b at ta_io + 1)
     uint32_t ta_addr = 0, tb_addr = 0, ta_io = kIoTern;
     std::vector<uint32_t> ta_accessor_ct, tb_accessor_ct;
+    // GCL4 (two-tensor input, Epilogue::kspl): the K suffix's address (io kIoKspl) and accessor args; kspl_acc: the in0
+    // sender reads both tensors through their TensorAccessors (AMM_IN0_ACC: either sharded, or the two in different
+    // buffer types); else both interleaved in one buffer type, walked by bank
+    uint32_t a2_addr = 0;
+    std::vector<uint32_t> a2_accessor_ct;
+    bool kspl_acc = false;
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
     tt::tt_metal::Buffer* w_buffer = nullptr;              // NWT-3: the weight's buffer (an in-place in1 CB)
     std::string kernel_dir;                                // where automatmul's kernels live
     bool fabric = false;  // FAB (DESIGN.md 2.41 item 4): the fabric bit (NativeLaunch::fabric)
+    // NAT12b: a row-major output's logical columns and its row pages' aligned bytes (0: a tiled output)
+    uint32_t out_n = 0, out_rowb = 0;
 };
 
 }  // namespace ttnn::experimental::prim::automatmul

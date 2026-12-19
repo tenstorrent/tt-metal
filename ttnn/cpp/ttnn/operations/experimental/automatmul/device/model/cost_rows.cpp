@@ -30,6 +30,7 @@
 #include "../amm_lock_scheme.hpp"
 #include "../rows/rows_program.hpp"
 #include "clock.hpp"
+#include "cost2d.hpp"  // rm_tail_cycles (NAT17)
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
@@ -67,6 +68,7 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
     e.idt = epi.idt;
     e.bias = epi.bias;  // NAT5: ROWS fuses a row bias (its CBs count in the shape's L1)
     e.bdt = epi.bdt;
+    e.rm = epi.rm;  // NAT17: the row-major CB in the shape's L1
     const auto sh = rows::shape(w, e, M, cb_room);
     // NAT5: the fused bias (not with SwiGLU): wdist's sender reads its Nt tiles after the weight and multicasts them as
     // one more block; every core adds it to its partials after all of K (compute.cpp bias_copy_out)
@@ -301,6 +303,9 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
         double busy = 0.0;
         std::vector<std::pair<Core, double>> ends;
         double tot_out = 0;
+        // NAT20 (DESIGN.md 2.82 "Price"): a row-major output: each core's row writer end and the row writes' door time
+        std::map<Core, double> rm_wend;
+        double rm_door = 0.0;
         for (const auto& cc : cores) {
             const int64_t n = rows[cc];
             if (!n) {
@@ -354,6 +359,22 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
                 busy += bc;
                 t = std::max(t, t_wb) + us(bc);
             }
+            if (epi.rm) {
+                // NAT20 (DESIGN.md 2.82 "Price"): compute.cpp untilizes the core's n tile rows (whole rows, Nt tiles) one
+                // call each (U) into the two-row ring; astream_out writes each datum row as one request (Rw per tile
+                // row: its issue); the writer ends n Rw after the first row or one Rw after the last. The doors: n x 32
+                // whole rows over the eight banks, every core its own rows (one DRAM-row region per core)
+                const double U = cost2d::rm_untilize_cycles(int64_t(Nt), 1, epi.odt == Dt::BF16 && Nt >= 2, false);
+                const int64_t runs = cost2d::rm_runs(Nt, w.out_perm);  // (AMM_OCOL: one request per tile)
+                const double Rw = cost2d::rm_row_issue_cycles(runs);
+                const double tc = std::max(t, us(cyc));
+                busy += double(n) * U;
+                rm_wend[cc] = tc + us(std::max(double(n) * Rw + U, double(n) * U + Rw));
+                const double ob = 2.0 * hw::out_scale(epi.act, epi.odt);
+                rm_door += us(double(n) * 32.0 / 8.0 * double(runs) *
+                              cost2d::rm_door_seg_cycles(double(Nt * 32) * ob / double(runs), int64_t(cores.size()), f));
+                t = tc + us(U);  // (its first row)
+            }
             ends.emplace_back(cc, std::max(t, us(cyc)));
             tot_out += double(n * Nt * 2048) * hw::out_scale(epi.act, epi.odt);
         }
@@ -367,7 +388,9 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
         double end = 0;
         bool first = true;
         for (const auto& [cc, t] : ends) {
-            const double v = std::max(t + us(double(rows[cc] * Nt) * C::C_WPAGE), t_first + t_out);
+            // (NAT20: a row-major output's own row writer chain, and its row segments through the doors)
+            const double v = epi.rm ? std::max(rm_wend.at(cc), t_first + std::max(t_out, out_l1 ? 0.0 : rm_door))
+                                    : std::max(t + us(double(rows[cc] * Nt) * C::C_WPAGE), t_first + t_out);
             end = first ? v : std::max(end, v);
             first = false;
         }

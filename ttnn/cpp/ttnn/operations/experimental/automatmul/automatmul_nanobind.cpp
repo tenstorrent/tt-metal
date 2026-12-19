@@ -38,6 +38,7 @@
 #include "weight_prep.hpp"
 #include "device/model/call_path.hpp"
 #include "device/amm_hw.hpp"
+#include "device/amm_unary.hpp"
 #include "device/arg_tables.hpp"
 #include <nanobind/stl/map.h>
 #include "device/automatmul_program_factory.hpp"
@@ -926,9 +927,19 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("th"),
         R"doc(Rows of every output tile the epilogue covers when it may run on part of a tile, else 0 (hw::act_half).)doc");
     mod.def(
+        "automatmul_unary_name",
+        [](const std::string& activation) {
+            const auto k = prim::hw::act_key(activation);
+            return prim::hw::is_unary_key(k) ? prim::hw::unary_op_name(*k) : std::string();
+        },
+        nb::arg("activation"),
+        R"doc(NAT12: a KEY:UNARY:... activation's ttnn UnaryOpType name (hw::unary_op_name; "" for any other key).)doc");
+    mod.def(
         "automatmul_act_defines",
         [](const std::optional<std::string>& activation, uint32_t half) {
-            return prim::hw::act_defines(prim::hw::act_key(activation), half);
+            const auto k = prim::hw::act_key(activation);  // (NAT12: a UNARY key's tt-metal defines, unpriced too)
+            return prim::hw::is_unary_key(k) ? prim::hw::unary_act_defines(*k, prim::Dt::BF16)
+                                             : prim::hw::act_defines(k, half);
         },
         nb::arg("activation"),
         nb::arg("half") = 0,
@@ -996,7 +1007,9 @@ void bind_automatmul(nb::module_& mod) {
         one ttnn op after the call otherwise (SwiGLU, a full [M, N] bias); transpose_a: read in place (1D / 2D) for an
         interleaved 32x32-tile input of one batch with an interleaved output, else transposed first; sub_device_id: the
         plan and programs on that sub-device's worker rectangle (NAT-4); in0_column_offset: a's K columns start at this
-        tile-aligned column of a wider interleaved TILE a (ttnn.linear's argument), read in place (NAT5). A call signature first seen inside a trace
+        tile-aligned column of a wider interleaved TILE a (ttnn.linear's argument), read in place (NAT5); a2 (GCL4): a
+        two-tensor input's K suffix (a the K prefix, whole tiles; tt-metal's two-tensor reduce-scatter x), both read in
+        place by the 2D program's own in0 sender (no concat). A call signature first seen inside a trace
         capture raises ValueError (warm it up first: tt-metal cannot load a new program while capturing; USE). The
         plan is cached per weight on whole input tiles (M 33 and M 64 share one), at most PLAN_CACHE_MAX signatures
         per weight (least recently used dropped).)doc",
@@ -1004,7 +1017,7 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
         nb::arg("plan") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true,
         nb::arg("bias") = nb::none(), nb::arg("transpose_a") = false, nb::arg("sub_device_id") = nb::none(),
-        nb::arg("in0_column_offset") = nb::none());
+        nb::arg("in0_column_offset") = nb::none(), nb::arg("untilize_out") = false, nb::arg("a2") = nb::none());
     ttnn::bind_function<"automatmul_sparse_matmul", "ttnn.experimental.">(
         mod,
         R"doc(NWT R1 / SPM: ttnn.sparse_matmul's semantics, native (b-sparse, a-sparse, both, indexed; the expanded
@@ -1256,6 +1269,13 @@ void bind_automatmul(nb::module_& mod) {
             d["turn_cyc"] = info.plan.turn_cyc;
             d["period_cyc"] = info.plan.period_cyc;
             d["in0_direct"] = info.plan.in0_direct;
+            d["in0_win"] = info.plan.in0_win;
+            d["mc_hops"] = info.shape.mc_hops;
+            d["in0_mcg"] = info.plan.in0_mcg;
+            d["in0_gmc"] = info.plan.in0_gmc;
+            d["g_link_kb"] = info.shape.g_link_b / 1024.0;
+            d["snd_link_kb"] = info.shape.snd_link_b / 1024.0;
+            d["t_a0_us"] = info.plan.t_a0_cyc / (info.plan.f_ghz * 1e3);
             d["n_rects"] = info.shape.n_rects;
             d["t_disp_us"] = info.plan.t_disp_us;
             d["f_ghz"] = info.plan.f_ghz;

@@ -62,6 +62,19 @@
 #include "amm_ow_fence.h"
 #endif
 
+#ifdef AMM_OUT_RM
+// NAT17 (NAT13-2): compute.cpp's untilize pass fills the row-major CB AMM_OUT_RM tile row by tile row; the output is
+// written as row pages (amm_rm.h), posted through the fence on DRAM
+#if defined(ROWS_HALF) || defined(AMM_OUT_PAIR) || defined(AMM_OUT_DSTRIDE) || defined(AMM_FENCE_EARLY)
+#error "AMM_OUT_RM: 32-row tiles, no pairs, no fence-early"
+#endif
+#include "amm_rm.h"
+#ifdef AMM_OUT_POSTED
+#define FENCEPTR (&fence)
+#else
+#define FENCEPTR ((int*)nullptr)
+#endif
+#endif
 #include "amm_icpf.h"  // ICACHE: the kernel-scoped I$ prefetcher experiment (off unless AMM_IC_PREFETCH)
 void kernel_main() {
     AMM_IC_PREFETCH_SCOPE;
@@ -427,6 +440,25 @@ void kernel_main() {
         cb_push_back(cb_recv, n);
     }
     // ---------------- output
+#ifdef AMM_OUT_RM
+    if (has_out == 1) {
+        DeviceZoneScopedN("O_WRITE");
+        // row pages: tile row m of this core's band is output tile row mt0 + m; its columns are oc0.. (AMM_OCOL: the
+        // permuted weight's output column); a padded core (no_out, or past the output's columns) pops unwritten
+        const uint32_t ow = w;
+#ifdef AMM_OUT_POSTED
+        AmmOwFence fence;
+#endif
+        amm_rm::block(
+            AMM_OUT_RM, mt0 * Nt_out + c0, m_r, ow, Nt_out, !no_out && c0 < Nt_out,
+            [](uint32_t p) { return (p / Nt_out) * Nt_out + AMM_OCOL(p % Nt_out); }, FENCEPTR, out_addr,
+            [](uint32_t b) { return uint32_t(AMM_WVC(b)); });
+#ifdef AMM_OUT_POSTED
+        fence.finish(get_write_ptr(AMM_OUT_RM));  // every row popped: the CB's free space takes the fence reads
+#endif
+        noc_async_write_barrier();
+    }
+#else
     if (has_out == 1) {
         DeviceZoneScopedN("O_WRITE");
         const auto s_out = TensorAccessor(out_args, out_addr);
@@ -526,6 +558,7 @@ void kernel_main() {
 #endif
         cb_pop_front(cb_out, nt);
     }
+#endif  // AMM_OUT_RM
     noc_async_write_barrier();
     noc_async_atomic_barrier();
 }

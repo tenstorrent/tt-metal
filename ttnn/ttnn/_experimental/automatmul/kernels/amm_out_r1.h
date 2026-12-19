@@ -33,6 +33,9 @@
 #ifdef AMM_OUT_POSTED
 #include "amm_ow_fence.h"
 #endif
+#ifdef AMM_OUT_RM
+#include "amm_rm.h"  // NAT12b: a row-major output's row-page writes
+#endif
 
 #ifdef AMM_OUT_PERM_WB
 #define AMM_OPAGE_R1(p, nf) ((p) / (nf) * (nf) + (((p) % (nf)) % AMM_OUT_PERM_WB) * 8 + ((p) % (nf)) / AMM_OUT_PERM_WB)
@@ -64,6 +67,25 @@ inline void amm_out_r1(uint32_t rt0) {
     uint32_t sbh_start = tile0;
 #ifdef AMM_OUT_POSTED
     AmmOwFence fence;
+#endif
+#ifdef AMM_OUT_RM
+    // NAT12b: the row-major block (compute's untilize pass) as row pages (amm_rm.h), on the same banks' doors and VCs
+    (void)sbh_start, (void)last_h, (void)skip_h, (void)last_w, (void)skip_addr, (void)skip_w;
+#ifdef AMM_OUT_POSTED
+    AmmOwFence* fp = &fence;
+#else
+    int* fp = nullptr;
+#endif
+    amm_rm::block(AMM_OUT_RM, tile0, AMM_RM_ROWS, AMM_RM_W, NF, nsbh > 0 && nsbw > 0,
+                  [](uint32_t p) { return AMM_OPAGE_R1(p, NF); }, fp, addr, [](uint32_t b) {
+                      return (AMM_OW_DRAM && (b % NB) >= 4) ? 3u : uint32_t(NOC_UNICAST_WRITE_VC);
+                  });
+#ifdef AMM_OUT_POSTED
+    fence.finish(get_write_ptr(AMM_OUT_RM));
+#else
+    noc_async_write_barrier();
+#endif
+    return;
 #endif
     for (uint32_t sbh = 0; sbh < nsbh; ++sbh) {
         uint32_t sbw_start = sbh_start;

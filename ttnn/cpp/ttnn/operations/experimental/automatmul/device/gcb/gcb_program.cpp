@@ -250,7 +250,7 @@ ProgramDescriptor build_gcb_program(const GcbShape& s, const GcbPlan& p, const G
     }
     ck.defines = hw::fast_mm_defines(32);
     ck.defines.emplace_back("AMM_KV", std::to_string(s.KV));
-    const auto ad = hw::act_defines(s.epi.act, hw::act_half(s.epi.act, s.MR * 32, 32));
+    const auto ad = hw::act_defines(s.epi.act, hw::act_half(s.epi.act, s.MR * 32, 32), s.epi.odt);
     ck.defines.insert(ck.defines.end(), ad.begin(), ad.end());
     ComputeConfigDescriptor cc;
     cc.math_fidelity = fidelity(s.fid);

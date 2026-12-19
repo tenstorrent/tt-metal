@@ -370,5 +370,9 @@ struct EthStream {
 // GCL3: pkt_flits = one packet's flits on the worker -> Ethernet-core route (ETH_PKT_FLITS: 4 KB + the header)
 std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, double f_ghz = 1.35, double pkt_bytes = 4096,
                                      int pkt_flits = ETH_PKT_FLITS);
+// GCL6 (DESIGN.md 2.80): the same with other flows sharing the links (their routes and caps, in wire B per clock, as the
+// streams'), e.g. the fabric's incoming payload writes to DRAM on NoC1; the streams' times only
+std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, const Flows& others, double f_ghz,
+                                     double pkt_bytes, int pkt_flits);
 
 }  // namespace ttnn::experimental::prim::automatmul::noc

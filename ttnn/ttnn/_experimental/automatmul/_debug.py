@@ -19,10 +19,13 @@ ones this package applies (the ops' arguments):
   CCL_SWAP=0|1        C++: the gather workers' RISCs swapped (fabric sender on NoC0 / NoC1): the gate-race test
   CCL_LINE=1          C++ (GCL): a collective weight prepared under it runs its axis' groups as lines even where the
                       fabric closes them into rings (the line schedule's test on a torus-cabled Galaxy)
-  CCL_MC=1            C++ (GCL): FusedAG on a Galaxy group gathers by fabric multicast instead of store-and-forward
+  CCL_MC=0|1          C++ (GCL / GCL7): FusedAG's gather kind on a Galaxy group: 0 store-and-forward only, 1 fabric
+                      multicast wherever the general gather runs (rings too); unset: priced (multicast offered on lines)
   CCL_OCHUNK=1        C++ (GCL4): all_gather_matmul chunks written natively by the 2D program (off: wrong data on QB2
                       291947, diagnosis only); chunked calls slice the one output otherwise
   CCL_OCHUNK_FUSED=1  C++ (GCL4): the fused AG program writes all_gather_matmul chunks natively (unchecked: diagnosis only)
+  CCL_XCONV=1         C++ (GCL4 C1): an all-gather x not in DRAM interleaved copied to DRAM for automatmul's gather
+                      (default: tt-metal's all_gather reads it in place, then the matmul; A / B only)
   SWIGLU_BIAS=0       C++ (GCL4 F22): a bias with SwiGLU refused (default: the 2D program adds it before the pair fold
                       on tt-metal's fuse_swiglu weight read in place; A / B only)
   2D_TR=0             C++ (GCL4): no transposed 2D grid (A / B only)
@@ -103,6 +106,10 @@ ones this package applies (the ops' arguments):
   1D_BLKMAX=1         C++: the same for the 1D price (held)
   1D_FIT3=0           C++: the 1D price without FIT-3's mechanisms (the reader's preamble, the last-served reader on a
                       binding response link, the serial writer tail; DESIGN.md 2.48 FIT-3; A / B only)
+  1D_OVH=1            C++: the 1D period with the per-op overhead lump OVH_A + OVH_B x cores instead of FIT-3b's parts
+                      (the 1D launch gap + the replay boundary's share; DESIGN.md 2.48 FIT-3b; A / B only)
+  1D_DEDPUB=0         C++: the dedicated in0 sender (fabric bit) priced with each block landing at its own read, without
+                      the strip block queued ahead of it at the NoC0 doors (DESIGN.md 2.48 FIT6; A / B only)
   OUT_POSTED=0        C++ (offline audit only): the acked DRAM output writes of the tree before the KRN hang fix; the
                       launch check refuses every such program, so none reaches a device (DESIGN.md 2.41)
   RD1_SPLIT=1|2       C++ (KRN pricing study, DESIGN.md 2.41 item 4): every NoC1 DRAM read <= 1 KiB per command (1);
@@ -113,6 +120,12 @@ ones this package applies (the ops' arguments):
   CCL_DEPTH=n         C++: the gathers' packets of reads in flight per worker (default 8, <= 15; A / B only)
   CCL_ROW4=0          C++: the 4-tile gather reader without its row form (per-tile cursor; A / B, priced as such)
   CCL_SEGK=0|1        C++: the gathers forward per K block (0) or per row chunk (1) (A / B only)
+  CCL_PLRD=1          C++: the fused gather's placement ranked by the packet time it is priced at: the 2-tile reader
+                      with its NoC1 split, NoC1 senders with the incoming payload writes (DESIGN.md 2.80; A / B only)
+  CCL_M1R=0           C++: drop the Galaxy rule that keeps the fused gather off NoC1 senders on shared routes (M1;
+                      DESIGN.md 2.80 GCL8; A / B only: the GCL6 picks)
+  CCL_TR=0            C++: the fused all_gather_matmul's 2D plan untransposed only (GCL6's transposed plans off;
+                      priced as such; DESIGN.md 2.80; A / B only)
   CCL_TPP=2           C++: the gathers keep 2-tile packets for a bf8_b / bf4_b x (GCL3's 4-tile packets off; priced as
                       such; DESIGN.md 2.55; A / B only)
   IL_DOORSLOT=1       C++ (KRN study): the 1D il door slots counted per door, not pooled per bank
@@ -163,8 +176,13 @@ ones this package applies (the ops' arguments):
                       since INT4; DESIGN.md 2.37; A / B only)
   K6=0                C++: the K5 / K6 / K7 broadcast checks off (BANDS candidate filter and launch check): only to
                       measure a plan the rule refuses (DESIGN.md §1.2 K6); such a plan can hang the NoC
+  UNARY_BOUND=1       C++ (NAT12): a UNARY activation (any ttnn unary op, math-thread epilogue) whose op the measured
+                      table (amm_hw.cpp unary_table) does not hold is priced at an upper bound (2830.98 cycles per tile,
+                      200 per application) instead of being refused: for the probe job that measures the table.
   BIAS_NOFUSE=1       C++: every plan runs without its bias and activation and matmul_io adds both after (one ttnn.add,
                       into an output_tensor in place): exercises the unfused-bias paths on plans that fuse (NAT6, tests)
+  RM_ROT=0            C++ (NAT19, DESIGN.md 2.82): a row-major output's writers take the banks in the same order on
+                      every core (no per-block rotation; amm_rm.h AMM_RM_NOROT): the probe's A / B only
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)
@@ -187,6 +205,20 @@ ones this package applies (the ops' arguments):
                       every block) at any size, as it does when M x K does not fit L1 (the test of that path)
   PIPE_IN0W=n         C++ (GCB5, DESIGN.md 2.74): the pipe programs' activation reads in flight (gcb_in0 / pipe_in0
                       IN0_WIN, 1..15; default 8): the A/B of the activation gather's NoC load against the stream
+  PIPE_B0FIRST=1      C++ (GCB5): mcast_in0 DIRECT reads block 0 alone before the others go in flight (the A/B of
+                      block 0's bank contention)
+  PIPE_IN0MODE=m      C++ (GCB6, DESIGN.md 2.88): mcast_in0's interleaved resident activation path forced: peer, direct
+                      or mcast (the sender's multicast; one rectangle of workers, else direct); the A/B of the price's pick
+  PIPE_MCPLANT=1      C++ (GCB6): the planted race of the activation multicast: the landed counts multicast before the
+                      blocks (the race test must fail with it; never for use)
+  PIPE_GKORD=1        C++ (GCB6): gather_in0 K order (stream_in1=False): every ring core reads shard 0 first (K-order
+                      reads) instead of its own neighbour first (the A/B of the ring cores' first block)
+  PIPE_GMC=0|1        C++ (GCB6, DESIGN.md 2.88): gather_in0 K order's activation: 1 the sender's multicast of the shards
+                      (GMC; the ring one rectangle), 0 the direct gather; default by price (the A/B)
+  PIPE_WIN=1|2|all    C++ (GCB6): pipe_in1's window forced (the A/B of the price's pick; GCB5's window, DESIGN.md 2.74;
+                      all: a whole-layer ring held and acked at the end, as tt-metal's K-order gather consumer)
+  PIPE_NOBLKZ=1       C++ (GCB6): the pipe programs' compute without its per-block profiler zones (C_W0 / C_W1), so a
+                      profiled run's kernel spans compare with tt-metal's (profiling only)
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)
@@ -202,14 +234,15 @@ and call reset_caches() after changing one in a running process (a newly prepare
 import os
 
 KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
-                   "CCL_SWAP", "CCL_LINE", "CCL_MC", "CCL_MM_PLAN", "CCL_OCHUNK", "CCL_OCHUNK_FUSED", "SWIGLU_BIAS", "2D_TR", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
+                   "CCL_SWAP", "CCL_LINE", "CCL_MC", "CCL_MM_PLAN", "CCL_OCHUNK", "CCL_OCHUNK_FUSED", "CCL_XCONV", "SWIGLU_BIAS", "2D_TR", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY", "CAL2",
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_OVH", "1D_DEDPUB", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY", "CAL2",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
-                   "PIPE_STREAM", "PIPE_IN0W", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK", "CCL_ROW4"})
+                   "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_NOBLKZ", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
+                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "CCL_TR", "CCL_PLRD", "CCL_M1R"})
 
 
 def _check(names, where):

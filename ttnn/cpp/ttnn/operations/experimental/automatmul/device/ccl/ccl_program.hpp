@@ -112,10 +112,13 @@ struct AgPlan {  // FusedAG.__init__
     double t_pkt = 0;
     std::vector<PlaceRow> place_table;
     uint32_t tpp = 2;  // GCL3 (DESIGN.md 2.55): the gather's tiles per packet (gather_tpp)
+    bool mc = false;   // GCL7 (DESIGN.md 2.83): the multicast gather (price_ag's choice)
 };
+// priced: the call's own price_ag result (same weight, epilogue, kbw, ilv, S, group, geometry, output) when the caller
+// already priced the call (GCL6: the op's path choice; planning it twice doubled the call's planning time)
 AgPlan plan_fused_ag(
     const WeightLayout& w, const cost::CostEpi& epi, uint32_t kbw, uint32_t S, const RingGeo& ring,
-    const cost::Geometry& geo, bool out_l1 = false, uint32_t ilv = 2);
+    const cost::Geometry& geo, bool out_l1 = false, uint32_t ilv = 2, const AgPrice* priced = nullptr);
 
 struct RsPlan {  // FusedRS / FusedRS1 / FusedRSD.__init__
     double t_step = 0;

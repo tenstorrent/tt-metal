@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -39,6 +40,9 @@
 
 #include "../amm_hw.hpp"
 #include "../bands/bands_geometry.hpp"
+#include "clock.hpp"
+#include "cost_bands_internal.hpp"
+#include "noc.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
@@ -70,25 +74,205 @@ std::optional<uint32_t> call_cb_room(uint32_t room) {
 CallPlan plan_call(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
     const Force& force, bool in_l1, bool out_l1) {
+    if (epi.rm) {
+        // NAT13 (DESIGN.md "Row-major output"; nothing slower than the head's route): the tiled route (the best plan of
+        // any family, then to_layout) is planned first; the native 1D / 2D row-major walk is bounded by its price, so
+        // only a cheaper row-major plan is priced in full. A tie keeps the native one (no op after the call).
+        // NAT17: a forced plan runs its family's row-major program (as a forced plan always fuses a UNARY op): the
+        // tiled route only where that family has no row-major plan (QB2 293494: forced 1D ragged took the tiled route)
+        if (!std::holds_alternative<std::monostate>(force)) {
+            try {
+                CostEpi e = epi;
+                e.half32 = false;
+                Planner pl(w, e, cb_room);
+                return CallPlan{pl.plan(M, th, force, in_l1, out_l1).first, false, false};
+            } catch (const std::invalid_argument&) {
+            }
+        }
+        // NAT19 (NAT17-2, planning time): the native walk first, unbounded, then the tiled route bounded by its price
+        // less the to_layout (only a tiled plan that wins is priced in full). The pick is unchanged: native when
+        // N <= (T + after) (1 + 1e-12), as before (the branch and bound is exact below its bound). The bounded tiled
+        // walk is skipped (unbounded) where the planner's kept rule can override a BANDS pick by a 2D plan regardless of
+        // its price, and for a UNARY activation (plan_call's two routes)
+        const uint32_t out_N = hw::is_pair(epi.act) ? w.N / 2 : w.N;
+        // NAT21: to_layout's price at the clock of the plan it follows: the native plan's here (the bound; the tiled
+        // plan's own below)
+        const uint32_t cores_all = w.gx * w.gy;
+        double after = rm_after_us(M, out_N, epi.odt, cores_all, clk::F_MAX);
+        std::optional<CallPlan> native;
+        try {
+            CostEpi e = epi;
+            e.half32 = false;
+            Planner pl(w, e, cb_room);
+            native = CallPlan{pl.plan(M, th, force, in_l1, out_l1).first, false, false};
+        } catch (const std::invalid_argument&) {  // (no row-major plan at all)
+        }
+        CostEpi et = epi;
+        et.rm = false;
+        const uint32_t mt32 = (M + 31) / 32;
+        const bool kept_rule = M > 32 && mt32 <= w.gy && w.Nt <= w.gx;
+        const bool unary2 = et.act && et.act->op == "UNARY";
+        std::optional<CallPlan> tiled;
+        try {
+            if (native && !kept_rule && !unary2) {
+                tiled = plan_call_one(w, et, cb_room, M, th, force, in_l1, out_l1,
+                                      native->plan.t_us / (1.0 + 1e-12) - after);
+            } else {
+                tiled = plan_call(w, et, cb_room, M, th, force, in_l1, out_l1);
+            }
+        } catch (const std::invalid_argument&) {  // (no tiled plan under the bound, or none at all)
+        }
+        if (tiled) {
+            after = rm_after_us(M, out_N, epi.odt, cores_all, plan_clock(tiled->plan));
+        }
+        if (native && (!tiled || native->plan.t_us <= (tiled->plan.t_us + after) * (1.0 + 1e-12))) {
+            return *native;
+        }
+        if (!tiled) {
+            throw std::invalid_argument("no feasible plan");
+        }
+        tiled->rm_tiled = true;
+        return *tiled;
+    }
+    if (epi.act && epi.act->op == "UNARY" && !epi.rm && th == 32 && w.tw == 32 && !epi.tern &&
+        std::holds_alternative<std::monostate>(force)) {  // (NAT17: not with GCL5's fused addcmul, applied after the op)
+        // (ttnn's unary takes 32x32 tiles: not tiny-tile inputs, nor a weight in 32x16 tiles, whose output is in
+        // [32, 16] tiles (NAT8, exabox 292041): fused only)
+        // NAT13: the fused plan against the plan without the op plus ttnn.unary_chain after it (the head's route for
+        // these ops); the cheaper runs, a tie keeps the fused one (no op after the call)
+        CostEpi eu = epi;
+        eu.act.reset();
+        const CallPlan fused = plan_call_one(w, epi, cb_room, M, th, force, in_l1, out_l1);
+        std::optional<CallPlan> unf;
+        try {
+            unf = plan_call_one(w, eu, cb_room, M, th, force, in_l1, out_l1);
+        } catch (const std::invalid_argument&) {
+        }
+        const uint32_t out_N = w.N;
+        if (unf && unf->plan.t_us + unary_after_us(*epi.act, M, out_N, epi.odt, w.gx * w.gy, plan_clock(unf->plan)) <
+                       fused.plan.t_us) {
+            unf->act_after = true;
+            return *unf;
+        }
+        return fused;
+    }
+    return plan_call_one(w, epi, cb_room, M, th, force, in_l1, out_l1);
+}
+
+double plan_clock(const PlanC& p) {
+    for (const char* n : {"f", "chunk0.f", "clk"}) {
+        for (const auto& [k, v] : p.terms) {
+            if (k == n && v >= clk::F_MIN && v <= clk::F_MAX) {
+                return v;
+            }
+        }
+    }
+    return clk::price_clock();
+}
+
+namespace {
+// pack_untilize_block's untilize of n tiles (bf16, block_ct_dim 8), AICLK cycles: TL_U_INIT + n TL_U_TILE. Measured:
+// Galaxy 296287 ttnn.to_layout zones, per core TRISC_2 end less NCRISC (reader) end, the same on all 64 cores to +-6:
+// 128 tiles 10696-10708 (m2048), 64 tiles 5548-5557 (dt_up): 80.4 a tile, 406 the call
+constexpr double TL_U_INIT = 406.0, TL_U_TILE = 80.4;
+// a lone DRAM page's round trip (us; L_PAGE_DRAM of cost1d / cost2d), a page read's issue (astream_out's
+// C_PG_ISSUE_DRAM), a page write's issue and an acked DRAM write's round trip (cost2d C_WPG / RTT_W_DRAM_CYC)
+constexpr double TL_L_PAGE_US = 0.43, TL_C_RD = 34.2, TL_C_WPG = 48.0, TL_RTT_W = 389.0;
+// dispatch.hpp DISP_ONE_CYC's notify (770) and launch (280) parts (TRC, DESIGN 2.18)
+constexpr double TL_GAP_CYC = 770.0 + 280.0;
+}  // namespace
+
+double rm_after_us(uint32_t M, uint32_t out_N, Dt odt, uint32_t cores, double f_ghz) {
+    const double ob = double(hw::dt_tile_bytes(odt, 32)) / 1024.0;  // bytes per datum
+    const double tile_b = 1024.0 * ob;
+    const int64_t wt = (int64_t(out_N) + 31) / 32, ht = (int64_t(M) + 31) / 32;
+    const int64_t nc = std::max<int64_t>(1, cores);
+    const bool aligned = M % 32 == 0 && out_N % 32 == 0;
+    int64_t units = ht, tpc = wt;  // work units and tiles per unit (main split: whole tile rows)
+    if (aligned && ht == 1 && wt > 1) {  // build_column_parallel (split_work_to_cores over the tiles)
+        units = std::min(nc, wt);
+        tpc = (wt + units - 1) / units;
+    } else if (aligned && wt > 1 && ht < nc) {  // build_2d_column when choose_2d_ncol >= 2
+        int64_t ncol = 1;
+        for (int64_t d = 2; d <= std::min(nc / ht, wt); ++d) {
+            if (wt % d == 0) {
+                ncol = d;
+            }
+        }
+        if (ncol >= 2) {
+            units = ht * ncol;
+            tpc = wt / ncol;
+        }
+    }
+    const int64_t used = std::min(nc, units), per_core = (units + used - 1) / used;
+    // one core's chain outside the shared DRAM: the first page's round trip, its untilize, the last write's ack; and
+    // its own issue (the reader's page issues, the writer's 32 row writes). The DRAM part: the cores' phases drift apart
+    // (Galaxy 296287 to_layout zones: reads end 8-73 k cycles apart, writes start as each core's untilize ends), so the
+    // reads' doors, the writes' doors and the channel's bytes (reads and writes on one GDDR channel) bind as totals
+    const double chunk = double(tpc) * 32.0 * ob;
+    const double rd_door = double(units * tpc) / 8.0 * noc::door_read_cycles(tile_b, f_ghz, 4);
+    const double wr_door = double(units * 32) / 8.0 * noc::wr_door_cyc(chunk);
+    const double chan = 2.0 * double(units * tpc) * tile_b / 8.0 / noc::ch_bclk(f_ghz);
+    const double own = double(per_core) * (double(tpc) * TL_C_RD + 32.0 * TL_C_WPG);
+    const double un = TL_U_INIT + double(tpc) * TL_U_TILE;
+    const double cyc = TL_L_PAGE_US * f_ghz * 1e3 + double(per_core) * un + TL_RTT_W +
+                       std::max({own, rd_door, wr_door, chan});
+    // the launch between the two programs: the previous program's done notify and this one's launch message (dispatch
+    // TRC: notify 770 + launch 280 dispatch-core cycles; its configuration and binaries go out while the matmul runs)
+    return (cyc + TL_GAP_CYC) / (f_ghz * 1e3);
+}
+
+double unary_after_us(const ActKey& key, uint32_t M, uint32_t out_N, Dt odt, uint32_t cores, double f_ghz) {
+    const auto c = hw::unary_cycles(key);
+    const double tiles = std::ceil(double(M) / 32.0) * std::ceil(double(out_N) / 32.0);
+    const double per_core = std::ceil(tiles / double(std::max<uint32_t>(1, cores)));
+    const double comp_us = (per_core * (c.tile + C::C_COPY + C::C_PACK_BF16) + c.call) / (f_ghz * 1e3);
+    const double ob = double(hw::dt_tile_bytes(odt, 32)) / 1024.0;
+    const double bytes_us = 2.0 * double(M) * double(out_N) * ob / (CONV_GBPS * 1e3);
+    return CONV_FIXED_US + std::max(comp_us, bytes_us);
+}
+
+CallPlan plan_call_one(
+    const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
+    const Force& force, bool in_l1, bool out_l1, std::optional<double> bound) {
     CostEpi e = epi;
     e.half32 = false;
-    Planner pl(w, e, cb_room);
-    CallPlan r{pl.plan(M, th, force, in_l1, out_l1).first, false};
+    std::optional<CallPlan> r0;
+    try {
+        Planner pl(w, e, cb_room);
+        pl.bound0 = bound;
+        r0 = CallPlan{pl.plan(M, th, force, in_l1, out_l1).first, false};
+    } catch (const std::invalid_argument&) {
+        if (!bound) {
+            throw;
+        }
+    }
     // (the half-tile view reads / writes the top or bottom 16 rows of a 32-row tile as contiguous bytes: bf16 / fp32
     // only; a block-float tile keeps its exponents apart from its mantissas)
     // (a fused bias needs 32-row tiles: its bias CB holds 32-row bf16 tiles)
     const bool half_ok = epi.idt == Dt::BF16 && (epi.odt == Dt::BF16 || epi.odt == Dt::FP32) && !epi.bias && !w.il &&
-                         !epi.tra && !epi.coff && !w.subdev && !epi.tern;  // (NAT-4: 1D / 2D only; GCL5: 2D's addcmul)
+                         !epi.tra && !epi.coff && !w.subdev && !epi.rm && !epi.tern &&  // (NAT-4, NAT12b, GCL5)
+                         !epi.kspl;  // (GCL4: a two-tensor input, 2D only)
     if (std::holds_alternative<std::monostate>(force) && th == 32 && M <= 16 && half_ok) {
         CostEpi e16 = epi;
         e16.half32 = true;
         Planner pl16(w, e16, cb_room);
-        auto p16 = pl16.plan(M, 16, std::monostate{}, in_l1, out_l1).first;
-        if (p16.t_us < r.plan.t_us) {
-            r = {p16, true};
+        pl16.bound0 = bound;  // (NAT19: the row-major call's bounded tiled route; nullopt otherwise)
+        try {
+            auto p16 = pl16.plan(M, 16, std::monostate{}, in_l1, out_l1).first;
+            if (!r0 || p16.t_us < r0->plan.t_us) {
+                r0 = CallPlan{p16, true};
+            }
+        } catch (const std::invalid_argument&) {
+            if (!bound) {
+                throw;
+            }
         }
     }
-    return r;
+    if (!r0) {
+        throw std::invalid_argument("no feasible plan under the bound");
+    }
+    return *r0;
 }
 
 
@@ -110,11 +294,13 @@ L1sChoice l1s_choice(
         return in_sharded ? pl.plan2d_sharded(M, out_l1, in_mh, in_kw) : pl.plan2d(M, in_l1, out_l1, std::nullopt);
     };
     // GCL5 (C9, DESIGN.md 2.76): the fused addcmul: the native 2D plan only (no GATHER, no conversion route)
-    if (epi.tern) {
+    // GCL4 (two-tensor input): likewise (automatmul's in0 sender reads the two interleaved tensors)
+    if (epi.tern || epi.kspl) {
         auto pn = native2d();
         if (!pn || in_sharded || (force.has_value() && *force != "2D") || !ov.empty()) {
-            throw std::invalid_argument("the fused addcmul runs in the native 2D plan only (interleaved input, "
-                                        "32-row tiles; no other plan forced)");
+            throw std::invalid_argument(std::string(epi.tern ? "the fused addcmul" : "a two-tensor input") +
+                                        " runs in the native 2D plan only (interleaved input, 32-row tiles; no other "
+                                        "plan forced)");
         }
         out.interleaved = pn;
         out.native2d = true;

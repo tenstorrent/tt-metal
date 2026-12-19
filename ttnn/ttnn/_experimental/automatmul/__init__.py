@@ -163,6 +163,8 @@ def _act_arg(activation):
     if activation is None:
         return None
     if isinstance(activation, str):
+        if activation.startswith("KEY:"):  # NAT12: a C++ key as given (KEY:UNARY:... from _unary_key)
+            return activation
         if activation.lower() not in ACT_STRINGS:
             raise ValueError(f"activation {activation!r} not supported; one of {sorted(ACT_STRINGS)}")
         return activation.lower()
@@ -731,9 +733,10 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        spec, else filled by a copy).
     activation: fused into the kernels: "relu", "silu", "gelu" ("gelu_approx" fast), "gelu_tanh", "tanh", "sigmoid",
        "sigmoid_approx", "relu6", "hardsigmoid", "hardtanh", "selu", "softplus", a ttnn.UnaryOpType /
-       ttnn.UnaryWithParam of those, or "swiglu" (a paired weight). USE: the other ttnn.linear activations (TRAIL_STRINGS:
-       "exp", "sqrt", "mish", ...; or a UnaryOpType / UnaryWithParam of another op) run after the matmul and its bias
-       as one ttnn.unary_chain, as ttnn.linear runs an activation it cannot fuse (last_info io says so).
+       ttnn.UnaryWithParam of those, or "swiglu" (a paired weight). NAT12: every other ttnn.linear activation
+       (TRAIL_STRINGS: "exp", "sqrt", "mish", ...; or any UnaryOpType / UnaryWithParam ttnn's unary ops run) is fused
+       too, by tt-metal's own SFPU op on the final Dst tiles (after the bias): no op after the call (ttnn.linear runs
+       it as a separate ttnn.unary_chain).
        program_config.fused_activation is taken when activation is None.
     bias: act(a W + b), as ttnn.linear: fused into the kernels (BANDS, GATHER, 2D, 1D); added by one ttnn op after the
        call otherwise (ROWS, SwiGLU, a full [M, N] bias).
@@ -780,6 +783,9 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
     A call signature first seen inside a trace capture raises ValueError: warm it up first (warmup()).
     Returns [..., M, N] (swiglu: [..., M, n]) in dtype, TILE layout with the input's tile height. See SUPPORT_MATRIX.md."""
     linear_call = bool(kwargs.pop("_linear", False))
+    # GCL4 (two-tensor input, private): a is the K prefix and _a2 the K suffix of an activation concatenated over K
+    # (tt-metal's two-tensor reduce-scatter x), read in place by the 2D program's own in0 sender; never falls back
+    a2 = kwargs.pop("_a2", None)
     kw = dict(memory_config=memory_config, output_tensor=output_tensor, activation=activation,
               math_fidelity=math_fidelity, dtype=dtype, bias=bias, transpose_a=transpose_a, transpose_b=transpose_b,
               program_config=program_config, compute_kernel_config=compute_kernel_config, core_grid=core_grid,
@@ -790,9 +796,10 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
         if kwargs:
             raise TypeError(f"automatmul: unknown argument(s) {sorted(kwargs)} (pass fallback=True to run such a call "
                             "as ttnn.linear / ttnn.matmul)")
-        return _matmul(a, w, plan=plan, linear_call=linear_call, **{k: v for k, v in kw.items() if k != "extra"})
+        return _matmul(a, w, plan=plan, linear_call=linear_call, a2=a2,
+                       **{k: v for k, v in kw.items() if k != "extra"})
     except (ValueError, TypeError, NotImplementedError) as e:
-        if not _fallback_on(fallback) or "trace capture" in str(e):
+        if not _fallback_on(fallback) or "trace capture" in str(e) or a2 is not None:
             raise
         return _to_ttnn(e, a, w, kw, linear_call)
 
@@ -828,7 +835,10 @@ def _check_config_grid(a, program_config, sub_device_id):
 
 def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fidelity, dtype, bias, transpose_a,
             transpose_b, program_config, compute_kernel_config, core_grid, output_tile, optional_output_tensor,
-            global_cb, sub_device_id, in0_column_offset, prefetcher_pipes=None, linear_call=False):
+            global_cb, sub_device_id, in0_column_offset, prefetcher_pipes=None, linear_call=False, a2=None):
+    if a2 is not None and (prefetcher_pipes or global_cb is not None):  # GCL4: the two-tensor input is 2D's
+        raise ValueError("automatmul: a two-tensor input (concatenated over K) is not served with global_cb / "
+                         "prefetcher_pipes")
     if core_grid is not None:  # USE (user decision, 2026-12-16): not ignored silently
         raise ValueError("automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. "
                          "To keep it on a rectangle of cores, pass a rectangular sub_device_id (planned and run on that "
@@ -848,7 +858,7 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
             activation = fused
         elif not _same_act(activation, fused):
             raise ValueError(f"activation={activation!r} and program_config.fused_activation={fused!r} differ")
-    activation, trail = _split_act(activation)  # USE: an activation automatmul does not fuse runs after the call
+    activation, trail = _split_act(activation)  # trail: an op the pack-thread epilogue lacks (NAT12: KEY:UNARY, fused)
     ckc_fid = _ckc_fidelity(compute_kernel_config)
     if math_fidelity is not None and ckc_fid is not None and _fid_name(math_fidelity) != ckc_fid:
         raise ValueError(f"math_fidelity={math_fidelity} and compute_kernel_config.math_fidelity={ckc_fid} differ")
@@ -891,11 +901,13 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         if _is_swiglu(act) and not w.pairs:
             raise ValueError('activation="swiglu" needs a paired weight: prepare_weight(device, (W_gate, W_up), '
                              'swiglu=True)')
-        # (NAT6, F13: a bfloat4_b output is taken, as tt-metal's linear: the matmul writes bf4, unary_chain runs on it;
-        # exabox 291640: tt-metal accepts it, its accuracy that of bf4 rounding before the activation)
+        # (NAT6, F13: a bfloat4_b output is taken; tt-metal's linear writes bf4 and runs unary_chain on it, exabox
+        # 291640; NAT12 applies the op to the fp32 result before the bf4 pack)
+        if trail is not None and not _unary_after(trail):  # NAT12: fused natively (tt-metal's SFPU op on the final
+            act = _unary_key(trail)                          # Dst tiles), no unary_chain
+            trail = None
         if trail is not None and _is_swiglu(act):
-            raise ValueError(f"activation {trail} is not fused by automatmul and runs after the call (ttnn.unary_chain), "
-                             "which takes no SwiGLU pair")
+            raise ValueError(f"activation {trail} runs after the call (ttnn.unary_chain), which takes no SwiGLU pair")
         if output_tile is not None:
             th = a.tile.tile_shape[0] if a.layout == ttnn.TILE_LAYOUT else 32
             tw = int(getattr(w.layout, "tw", 32))  # NAT8: [th, 16] with a weight in 32x16 tiles (tt-metal's output tile)
@@ -912,15 +924,21 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
                                  f"interleaved TILE input of width >= offset + K ({coff} + {w.K}) and no transpose_a "
                                  "(as ttnn.linear)")
         out_mm = output_tensor if trail is None else None
-        if trail is not None:
-            py_io.append(f"activation {trail} after the call by ttnn.unary_chain (not fused, as ttnn.linear)")
-        untilize = output_tensor is None and bool(getattr(program_config, "untilize_out", False))
+        if trail is not None:  # NAT13: LGAMMA (_UNARY_AFTER), as ttnn.linear
+            py_io.append(f"activation {trail} after the call by ttnn.unary_chain (no one-tile SFPU form; as ttnn.linear)")
+        # NAT12b: program_config.untilize_out -> a row-major output written by the programs (C++: 1D / 2D; elsewhere
+        # converted after, recorded in last_info io); tt-metal's own untilize_out is wrong on BH
+        # (as tt-metal: ttnn.linear builds its MatmulParams with untilize_out false, so only ttnn.matmul honours it;
+        # GCB4, QB2 292977)
+        untilize = (output_tensor is None and not linear_call and
+                    bool(getattr(program_config, "untilize_out", False)))
         if untilize and int(getattr(w.layout, "tw", 32)) != 32:  # NAT8: no untilize of [32, 16] tiles (wrong on BH)
             raise ValueError("program_config.untilize_out with a weight in 32x16 tiles is not supported (ttnn's untilize "
                              "of 32x16 tiles is wrong on Blackhole; DESIGN.md 2.73)")
-        if untilize:  # NAT6 (P3): recorded and logged as every other route
-            py_io.append("out: program_config.untilize_out -> row-major by ttnn.to_layout (tt-metal's 1D untilize_out "
-                         "is wrong on BH, PCC 0.07)")
+        untilize_after = untilize and trail is not None  # (NAT13: LGAMMA's unary_chain runs on the tiled result)
+        if untilize_after:
+            py_io.append("out: program_config.untilize_out -> row-major by ttnn.to_layout after the activation's "
+                         "unary_chain")
         w._py_last = w0._py_last = {"io": py_io} if py_io else None
         if py_io:
             _log_io(py_io)
@@ -928,9 +946,13 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
                                     output_tensor=out_mm, plan=None if plan is None else str(plan),
                                     kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0", bias=bias,
                                     transpose_a=bool(transpose_a), sub_device_id=sub_device_id,
-                                    in0_column_offset=coff)
+                                    in0_column_offset=coff, untilize_out=untilize and not untilize_after, a2=a2)
         if trail is not None:
             z = ttnn.unary_chain(y, [trail], memory_config=y.memory_config(), output_tensor=output_tensor)
+            ttnn.deallocate(y)
+            y = z
+        if untilize_after:
+            z = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
             ttnn.deallocate(y)
             y = z
     finally:
@@ -939,10 +961,6 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
             _note_raw(t_raw, w)  # (NAT5: the weight that ran: a numerics copy has its own plans and last call)
     if output_tensor is not None:
         return output_tensor
-    if untilize:  # tt-metal's 1D config with a row-major output (NAT6 P3: in last_info()["io"], logged)
-        r = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(y)
-        return r
     return y
 
 
@@ -969,17 +987,20 @@ def _gcb_matmul(a, w, global_cb, *, activation, trail, fidelity, dst_fp32, act_e
     act = _act_arg(activation)
     if _is_swiglu(act):
         raise ValueError('automatmul: global_cb: activation="swiglu" needs automatmul\'s paired weight')
+    if trail is not None and not _unary_after(trail):  # NAT12: fused natively (tt-metal's SFPU op on the final Dst
+        act = _unary_key(trail)                          # tiles), no unary_chain
+        trail = None
     out_mm = output_tensor if trail is None else None
     y, info = _op().automatmul_gcb_matmul(
         a, w, global_cb, activation=act, dtype=dtype, memory_config=memory_config, output_tensor=out_mm,
         fidelity=_fid_name(fidelity) if fidelity is not None else "HiFi2", dst_fp32=bool(dst_fp32),
         act_exact=bool(act_exact), kernel_dir=KDIR, sub_device_id=sub_device_id)
     io = []
-    if trail is not None:
+    if trail is not None:  # NAT13: LGAMMA (_UNARY_AFTER), as ttnn.linear
         z = ttnn.unary_chain(y, [trail], memory_config=y.memory_config(), output_tensor=output_tensor)
         ttnn.deallocate(y)
         y = z
-        io.append(f"activation {trail} after the call by ttnn.unary_chain (not fused, as ttnn.linear)")
+        io.append(f"activation {trail} after the call by ttnn.unary_chain (no one-tile SFPU form; as ttnn.linear)")
     if untilize_out:  # tt-metal's 1D config with a row-major output
         r = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(y)
@@ -991,6 +1012,17 @@ def _gcb_matmul(a, w, global_cb, *, activation, trail, fidelity, dst_fp32, act_e
     if output_tensor is not None and trail is None and not untilize_out:
         return output_tensor
     return y
+
+
+# NAT13 (DESIGN.md "Dedicated-kernel ops"): ttnn unary ops with no one-tile SFPU form (tt-metal's unary program runs
+# LGAMMA with its own five-Dst-tile kernel): run after the call by one ttnn.unary_chain, as ttnn.linear runs every
+# activation; every other UnaryOpType is fused (hw::unary_act_defines; the other dedicated-kernel ops as one-tile chains)
+_UNARY_AFTER = ("LGAMMA",)
+
+
+def _unary_after(u):
+    op = getattr(u, "op_type", u)
+    return str(op).split(".")[-1].upper() in _UNARY_AFTER
 
 
 def _unary_key(u):
@@ -1045,9 +1077,14 @@ def _pipe_matmul(a, w, pipes, program_config, *, activation, trail, fidelity, ds
     act = _act_arg(activation)
     if _is_swiglu(act):
         raise ValueError('automatmul: prefetcher_pipes: activation="swiglu" needs automatmul\'s paired weight')
+    after = None
     if trail is not None:  # GCB4: fused natively (tt-metal's SFPU op on the final Dst tiles), not a unary_chain after
-        act = _unary_key(trail)
+        if _unary_after(trail):  # NAT13 / NAT17: LGAMMA (no one-tile SFPU form): one ttnn.unary_chain after the call,
+            after = trail        # as ttnn.linear runs every activation (never refused here: the pipes' producer is queued)
+        else:
+            act = _unary_key(trail)
         trail = None
+    untilize = bool(getattr(pc, "untilize_out", False)) and not linear_call
     g = _grid_xy(getattr(pc, "compute_with_storage_grid_size", None)) or (1, 1)
     out_mm = output_tensor
     y, info = _op().automatmul_pipe_matmul(
@@ -1057,10 +1094,19 @@ def _pipe_matmul(a, w, pipes, program_config, *, activation, trail, fidelity, ds
         memory_config=memory_config, output_tensor=out_mm, bias=bias,
         fidelity=_fid_name(fidelity) if fidelity is not None else "HiFi2", dst_fp32=bool(dst_fp32),
         act_exact=bool(act_exact), kernel_dir=KDIR, sub_device_id=sub_device_id,
-        untilize_out=bool(getattr(pc, "untilize_out", False)) and not linear_call, transpose_a=bool(transpose_a))
+        untilize_out=untilize and after is None, transpose_a=bool(transpose_a))
     # GCB4: the activation (any ttnn unary op) and untilize_out run inside the program: no op before or after it
+    # (NAT17: except LGAMMA: its unary_chain on the tiled result, then the row-major conversion if untilize_out)
     info = dict(info)
     info["io"] = []
+    if after is not None:
+        ttnn.unary_chain(y, [after], memory_config=y.memory_config(), output_tensor=y)
+        info["io"].append(f"activation {after} after the call by ttnn.unary_chain (no one-tile SFPU form; as ttnn.linear)")
+        if untilize and output_tensor is None:
+            z = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.deallocate(y)
+            y = z
+            info["io"].append("out: program_config.untilize_out -> row-major by ttnn.to_layout after the unary_chain")
     _note_raw(w, info)
     if output_tensor is not None:
         return output_tensor
@@ -1554,21 +1600,45 @@ def all_gather_matmul(x, w, *, activation=None, path=None, dtype=None, memory_co
     io)."""
     if (addcmul_input_tensor1 is None) != (addcmul_input_tensor2 is None):
         raise ValueError("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together")
+    act, after = _ccl_act(activation)
+    if after is not None and (output_tensor is not None or addcmul_input_tensor1 is not None):
+        raise ValueError(f"automatmul: activation {after} runs after the call (ttnn.unary_chain): no output_tensor or "
+                         "addcmul with it")
     cw, wt = _ccl_weight(w, "ag", math_fidelity=math_fidelity, cluster_axis=cluster_axis, swiglu=swiglu)
     if int(chunks or 1) > 1:
         if output_tensor is not None:
             raise ValueError("automatmul: chunks > 1 takes no output_tensor (the chunks are the outputs)")
-        return list(_op().automatmul_all_gather_matmul_chunks(
-            x, cw, int(chunks), activation=_act_arg(activation),
+        ys = list(_op().automatmul_all_gather_matmul_chunks(
+            x, cw, int(chunks), activation=act,
             path=path if path is not None else _debug.get("AG_PATH"), kernel_dir=KDIR, dtype=dtype,
             memory_config=memory_config, bias=bias, gather_buffer=gather_buffer, w_tensor=wt,
             addcmul_a=addcmul_input_tensor1, addcmul_b=addcmul_input_tensor2,
             scalar=None if scalar is None else float(scalar)))
-    return _op().automatmul_all_gather_matmul(
-        x, cw, activation=_act_arg(activation), path=path if path is not None else _debug.get("AG_PATH"),
+        return [_ccl_after(t, after) for t in ys] if after is not None else ys
+    y = _op().automatmul_all_gather_matmul(
+        x, cw, activation=act, path=path if path is not None else _debug.get("AG_PATH"),
         kernel_dir=KDIR, dtype=dtype, memory_config=memory_config, bias=bias, output_tensor=output_tensor,
         gather_buffer=gather_buffer, w_tensor=wt, addcmul_a=addcmul_input_tensor1, addcmul_b=addcmul_input_tensor2,
         scalar=None if scalar is None else float(scalar))
+    return _ccl_after(y, after) if after is not None else y
+
+
+def _ccl_act(activation):
+    """GCL4 (NAT17's P2, DESIGN 2.81): a collective's activation -> (the C++ op's argument, an op run after the call or
+    None). Every ttnn UnaryOpType / UnaryWithParam is fused into the 2D epilogue (KEY:UNARY, tt-metal's SFPU op on the
+    final Dst tiles, after the bias), as amm.matmul; LGAMMA runs after the call by one ttnn.unary_chain (as ttnn.linear)."""
+    act, trail = _split_act(activation)
+    if trail is None:
+        return _act_arg(act), None
+    if _unary_after(trail):
+        return None, trail
+    return _unary_key(trail), None
+
+
+def _ccl_after(y, after):
+    z = ttnn.unary_chain(y, [after])
+    ttnn.deallocate(y)
+    return z
 
 
 def matmul_reduce_scatter(x, w, *, path=None, dtype=None, memory_config=None, bias=None, output_tensor=None,
@@ -1699,8 +1769,15 @@ def _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, mm_m
                rs_out, intermediate=None, fused_activation=None, tern=None):
     if dim not in (3, -1):
         raise ValueError(f"automatmul: dim={dim}: the reduce-scatter runs on the last dim (3)")
+    # GCL4 (two-tensor input): tt-metal's x = [prefix, suffix] concatenated over K (prefix [.., M, Kp], suffix
+    # [.., M, K - Kp], the weight the full [K, N]): one matmul program whose in0 sender reads K tiles [0, Kp / 32) from
+    # the prefix and the rest from the suffix, in place (no concat); refused (ValueError) where that does not apply
+    a2 = None
     if isinstance(input_tensor, (list, tuple)):
-        raise ValueError("automatmul: a two-tensor input (concatenated over K) is not served")
+        if len(input_tensor) != 2:
+            raise ValueError(f"automatmul: a multi-tensor input takes two tensors (concatenated over K), got "
+                             f"{len(input_tensor)}")
+        input_tensor, a2 = input_tensor
     cw, wt = _ccl_weight(weight_tensor, "rs", math_fidelity=_ckc_fid(compute_kernel_config), cluster_axis=cluster_axis)
     # the matmul's output (tt-metal returns it): materialized by the split path (automatmul's matmul, then the RS)
     # GCL4 (F21): tt-metal's fused_activation applies to the matmul's output (bias included) before the reduction, as
@@ -1708,7 +1785,7 @@ def _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, mm_m
     # own activation (fused in its epilogue where the plan fuses it, as amm.matmul)
     mm = matmul(input_tensor, wt if wt is not None else _rs_as_matmul_weight(cw), bias=bias, dtype=dtype,
                 memory_config=mm_mc, output_tensor=intermediate, compute_kernel_config=compute_kernel_config,
-                activation=fused_activation)
+                activation=fused_activation, **({} if a2 is None else {"_a2": a2}))
     # GCL5 (C9): the addcmul on the RS output, in the RS's last step (tt-metal's MMRS place for it)
     ta, tb, ts = tern if tern is not None else (None, None, None)
     if (ta is None) != (tb is None):

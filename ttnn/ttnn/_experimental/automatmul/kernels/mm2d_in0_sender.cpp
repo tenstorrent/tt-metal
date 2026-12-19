@@ -33,6 +33,22 @@
 #ifdef AMM_TERN
 #include "amm_tern.h"
 #endif
+// GCL4 (two-tensor input): AMM_IN0_KSPL = KP: the activation is two tensors concatenated over K (tt-metal's two-tensor
+// reduce-scatter x): K tiles [0, KP) from the prefix (rt 0, row stride KP), [KP, Kt) from the suffix (rt 8, row stride
+// Kt - KP); every K block lies inside one tensor (the host's ibw divides KP). rt 9: this core's first row. Both
+// interleaved in one buffer type: read_pages' bank loop (AMM_IN0_RD / the L1 read) with the tensor's base address;
+// otherwise (either sharded, L1 / DRAM, or the two in different buffer types) AMM_IN0_ACC: each through its own
+// TensorAccessor (the prefix's args at ct 29, the suffix's right after), read by AMM_IN0_RD
+#ifdef AMM_IN0_KSPL
+#if defined(AMM_SPARSE)
+#error "AMM_IN0_KSPL reads one dense activation (no AMM_SPARSE)"
+#endif
+#define AMM_IN0_BASE kbase
+#define AMM_IN0_RSTRIDE krs
+#else
+#define AMM_IN0_BASE in0_addr
+#define AMM_IN0_RSTRIDE Kt
+#endif
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
@@ -59,6 +75,12 @@ void kernel_main() {
 #ifndef AMM_NOBW
 #define AMM_NOBW 1  // PF: of them along N (the same activation rows for each)
 #endif
+#ifdef AMM_IN0_KSPL
+    constexpr uint32_t KSP_P = AMM_IN0_KSPL, KSP_S = Kt - AMM_IN0_KSPL;
+    static_assert(KSP_P > 0 && KSP_P < Kt && KSP_P % ibw == 0, "AMM_IN0_KSPL: a K block inside one tensor");
+    const uint32_t in0b_addr = get_arg_val<uint32_t>(8);  // the K suffix
+    const uint32_t krow0 = get_arg_val<uint32_t>(9);      // this core's first row (tile row of both tensors)
+#endif
 
 #ifdef AMM_IN0_TB
     // SPM2 (sparse, tt-metal's tiny tiles): a block-float th-row tile is read as its whole 64 B-aligned page (the
@@ -71,6 +93,11 @@ void kernel_main() {
     // NAT-13 (the batched mode): a sharded activation read in place through its TensorAccessor (args from ct 29)
     constexpr auto in0_acc_args = TensorAccessorArgs<29>();
     const auto s0 = TensorAccessor(in0_acc_args, in0_addr);
+#ifdef AMM_IN0_KSPL
+    // GCL4 (two-tensor input): the K suffix's own accessor (its args after the prefix's)
+    constexpr auto in0b_acc_args = TensorAccessorArgs<decltype(in0_acc_args)::next_compile_time_args_offset()>();
+    const auto s0b = TensorAccessor(in0b_acc_args, in0b_addr);
+#endif
 #endif
 #ifdef AMM_SPARSE
     // NWT R1 / SPM (sparse_matmul, DESIGN 2.43 R1): this core's items from the mask (or the index row), built here and,
@@ -151,6 +178,12 @@ void kernel_main() {
         // page order (bank and offset by counters, no division per page)
 #ifdef AMM_SPARSE
         uint32_t prow = tile0 + sp_in0_of(g / nblocks) * bh * Kt + blk * ibw + h0 * Kt;
+#elif defined(AMM_IN0_KSPL)
+        // K block blk from the prefix (row stride KP) or the suffix (row stride Kt - KP)
+        const bool kpre = blk * ibw < KSP_P;
+        const uint32_t krs = kpre ? KSP_P : KSP_S;
+        const uint32_t kbase = kpre ? in0_addr : in0b_addr;
+        uint32_t prow = (krow0 + (g / nblocks / AMM_NOBW) * bh + h0) * krs + (kpre ? blk * ibw : blk * ibw - KSP_P);
 #else
         uint32_t prow = tile0 + (g / nblocks / AMM_NOBW) * bh * Kt + blk * ibw + h0 * Kt;
 #endif
@@ -160,12 +193,20 @@ void kernel_main() {
             const uint32_t wh = (h + 1) * ibw <= p1 ? ibw : p1 - h * ibw;
             const uint32_t page = prow + wl;
 #ifdef AMM_IN0_ACC
+#ifdef AMM_IN0_KSPL
+            if (!kpre) {  // GCL4: a suffix block through the suffix's accessor
+                for (uint32_t w = wl; w < wh; ++w) {
+                    AMM_IN0_RD(s0b.get_noc_addr(page + (w - wl)), dst, tb);
+                    dst += tb;
+                }
+            } else
+#endif
             for (uint32_t w = wl; w < wh; ++w) {
                 AMM_IN0_RD(s0.get_noc_addr(page + (w - wl)), dst, tb);
                 dst += tb;
             }
 #else
-            uint32_t bank = page % NB, off = in0_addr + (page / NB) * tb;
+            uint32_t bank = page % NB, off = AMM_IN0_BASE + (page / NB) * tb;
             for (uint32_t w = wl; w < wh; ++w) {
                 if constexpr (IN0_DRAM == 1) {
                     AMM_IN0_RD(get_noc_addr_from_bank_id<true>(bank, off), dst, tb);
@@ -179,7 +220,7 @@ void kernel_main() {
                 }
             }
 #endif
-            prow += Kt;
+            prow += AMM_IN0_RSTRIDE;
         }
         // rows past the tensor (last M block) keep whatever the slot held: their outputs are not written
         noc_async_read_set_trid(0);

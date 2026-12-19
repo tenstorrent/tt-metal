@@ -624,7 +624,10 @@ def test_io_output_tensor(device, kind):
     assert y is out
     copied = any("preallocated" in s for s in w.last_info["io"])
     # (NAT: a bf8 output_tensor is written in place: the kernels pack bf8)
-    assert copied == (kind in ("dram_ws", "row_major")), w.last_info["io"]
+    # (NAT12b / NAT17: a ROW_MAJOR output_tensor is written in place by the row-major programs, or by the tiled plan +
+    # to_layout + a copy where that route is priced cheaper)
+    rm_copied = any("to_layout" in s for s in w.last_info["io"])
+    assert copied == (kind == "dram_ws" or (kind == "row_major" and rm_copied)), w.last_info["io"]
     check(f"output_tensor:{kind}", w, out, a_q @ w_t, out_dt={ttnn.bfloat8_b: "bf8", ttnn.float32: "fp32"}.get(dt, "bf16"))
 
 
@@ -1039,7 +1042,7 @@ def test_io_refusals(device):
         "block-sharded output without spec": (dict(memory_config=ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG), "shard spec"),
         "output_tile": (dict(output_tile=ttnn.Tile((16, 32))), "output_tile"),
         "bias with swiglu": None,
-        "activation": (dict(activation="not_an_activation"), "not supported"),  # (USE: "exp" runs after the call)
+        "activation": (dict(activation="not_an_activation"), "not supported"),  # (NAT12: "exp" is fused)
         "core_grid": (dict(core_grid=ttnn.CoreGrid(y=4, x=8)), "core_grid"),
         "prefetcher_pipes": (dict(prefetcher_pipes=[object()]), "prefetcher_pipes"),
     }

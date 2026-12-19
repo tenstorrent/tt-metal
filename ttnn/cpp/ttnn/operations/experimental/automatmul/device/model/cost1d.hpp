@@ -115,6 +115,10 @@ struct Cfg {
     uint32_t atbv() const { return atb.value_or(2048); }
     bool bias = false;  // NAT: a fused bias (the bias / scratch CBs, the last block's bias pass)
     bool tra = false;   // NAT-4: transpose_a (the in0 transpose pass per K block; tt sender)
+    bool rm = false;    // NAT12b: a row-major output (NAT20: cost2d rm_* terms)
+    // NAT20: a row-major output's writer column map: the in-place weight's AMM_OUT_PERM_WB (0: natural columns). Each
+    // tile of a core's block is then its own output column run (one request per tile and datum row)
+    uint32_t rm_wb = 0;
     uint32_t l1b = 0;   // NAT-4: an L1 weight's banks (0: DRAM)
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: an L1-sharded weight's shard in tiles (0: interleaved)
     bool subdev = false;  // NAT-4: planned on a sub-device's rectangle (WeightLayout::subdev)
@@ -161,6 +165,10 @@ struct CandKw {
     bool bias = false;    // NAT: a fused bias (C++ only)
     uint32_t bias_tb = 2048;  // NAT: its tile bytes (dtype)
     bool tra = false;         // NAT-4: transpose_a
+    bool rm = false;          // NAT12b: a row-major output
+    // NAT20: a row-major output's writer column map: the in-place weight's AMM_OUT_PERM_WB (0: natural columns). Each
+    // tile of a core's block is then its own output column run (one request per tile and datum row)
+    uint32_t rm_wb = 0;
     uint32_t l1b = 0;         // NAT-4: an L1 weight's banks
     uint32_t l1shr = 0, l1shc = 0;
     bool subdev = false;      // NAT-4: WeightLayout::subdev

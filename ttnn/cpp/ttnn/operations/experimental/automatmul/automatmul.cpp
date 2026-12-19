@@ -100,7 +100,8 @@ tt::tt_metal::TensorSpec bands_output_spec(
     const ttnn::experimental::prim::automatmul::WeightLayout& w,
     const ttnn::experimental::prim::automatmul::Epilogue& epi,
     uint32_t plan_tile_h,
-    tt::tt_metal::BufferType out_buffer) {
+    tt::tt_metal::BufferType out_buffer,
+    bool rm) {
     namespace hw = ttnn::experimental::prim::automatmul::hw;
     ttnn::Shape shape = a.logical_shape();
     shape[shape.rank() - 1] = hw::is_pair(epi.act) ? w.n_half : w.N;
@@ -111,7 +112,7 @@ tt::tt_metal::TensorSpec bands_output_spec(
         shape,
         TensorLayout(
             data_type_of(epi.odt),
-            PageConfig(Layout::TILE, Tile({th, w.tw})),
+            rm ? PageConfig(Layout::ROW_MAJOR) : PageConfig(Layout::TILE, Tile({th, w.tw})),
             MemoryConfig(TensorMemoryLayout::INTERLEAVED, out_buffer)));
 }
 
@@ -147,12 +148,14 @@ Tensor automatmul_bands(
     bool arg_tables,
     const std::optional<Tensor>& bias,
     uint32_t koff,
-    uint32_t ktf) {
+    uint32_t ktf,
+    bool rm) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
     L.weight = layout;
     L.weight_hash = layout->content_hash();
+    L.epi.rm = rm;  // NAT17 (NAT13-2): a row-major output (compute.cpp's untilize pass, astream_out's row pages)
     L.epi.koff = koff;  // NAT5: in0_column_offset (astream_out's Kt_in / AMM_IN_KOFF)
     L.epi.ktf = ktf;
     L.epi.odt = odt;
@@ -166,7 +169,7 @@ Tensor automatmul_bands(
     L.fabric = fabric_enabled(a.device());  // FAB: the fabric bit (DESIGN.md 2.41 item 4)
     Tensor out = output.has_value()
                      ? *output
-                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, config.tile_h, out_buffer), a.device());
+                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, config.tile_h, out_buffer, rm), a.device());
     return ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
 }
 
@@ -188,9 +191,11 @@ Tensor automatmul_2d(
     uint32_t ktf,
     uint32_t nchunks,
     std::vector<Tensor>* chunk_outs,
+    bool rm,
     const std::optional<Tensor>& tern_a,
     const std::optional<Tensor>& tern_b,
-    uint32_t tern_sc) {
+    uint32_t tern_sc,
+    const std::optional<Tensor>& a2) {
     namespace prim = ttnn::experimental::prim::automatmul;
     TT_FATAL(!chunks.empty(), "automatmul 2D: no chunks");
     prim::NativeLaunch L;
@@ -204,6 +209,7 @@ Tensor automatmul_2d(
     L.epi.tra = transpose_a;  // NAT-4
     L.epi.koff = koff;        // NAT5: in0_column_offset
     L.epi.ktf = ktf;
+    L.epi.rm = rm;  // NAT12b
     if (tern_a.has_value()) {  // GCL5 (C9): the fused addcmul (b one row: [.., 1, N] with every leading dim 1)
         TT_FATAL(tern_b.has_value(), "automatmul 2D: a fused addcmul needs a and b");
         L.epi.tern = true;
@@ -211,6 +217,9 @@ Tensor automatmul_2d(
         L.epi.tadt = dt_of(tern_a->dtype());
         L.epi.tbdt = dt_of(tern_b->dtype());
         L.epi.tern_sc = tern_sc;
+    }
+    if (a2.has_value()) {  // GCL4 (two-tensor input): the prefix's K tiles (matmul() checked the shapes)
+        L.epi.kspl = a.padded_shape()[-1] / 32;
     }
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
@@ -233,19 +242,19 @@ Tensor automatmul_2d(
         for (const auto& ch : chunks) {
             L.config = ch;
             ttnn::prim::automatmul_native_launch(a, w, chunk_outs->front(), L, std::nullopt, std::nullopt, bias,
-                                                 std::nullopt, rest, tern_a, tern_b);  // (GCL5: the addcmul too)
+                                                 std::nullopt, rest, tern_a, tern_b, a2);  // (GCL5: the addcmul too)
         }
         return chunk_outs->front();
     }
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(transpose_a ? tra_output_spec(a, *layout, L.epi, out_buffer)
-                                                              : bands_output_spec(a, *layout, L.epi, 32, out_buffer),
+                                                              : bands_output_spec(a, *layout, L.epi, 32, out_buffer, rm),
                                                   a.device());
     for (const auto& ch : chunks) {  // consecutive programs into one output (as the Python op runs them)
         L.config = ch;
         ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias, std::nullopt, {}, tern_a,
-                                             tern_b);
+                                             tern_b, a2);
     }
     return out;
 }
@@ -313,7 +322,8 @@ Tensor automatmul_1d(
     const std::optional<Tensor>& bias,
     bool transpose_a,
     uint32_t koff,
-    uint32_t ktf) {
+    uint32_t ktf,
+    bool rm) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
@@ -327,6 +337,7 @@ Tensor automatmul_1d(
     L.epi.tra = transpose_a;  // NAT-4
     L.epi.koff = koff;        // NAT5: in0_column_offset
     L.epi.ktf = ktf;
+    L.epi.rm = rm;  // NAT12b
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -334,7 +345,7 @@ Tensor automatmul_1d(
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(transpose_a ? tra_output_spec(a, *layout, L.epi, out_buffer)
-                                                              : bands_output_spec(a, *layout, L.epi, 32, out_buffer),
+                                                              : bands_output_spec(a, *layout, L.epi, 32, out_buffer, rm),
                                                   a.device());
     return ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
 }
@@ -353,10 +364,12 @@ Tensor automatmul_rows(
     bool arg_tables,
     const std::optional<Tensor>& bias,
     uint32_t koff,
-    uint32_t ktf) {
+    uint32_t ktf,
+    bool rm) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
+    L.epi.rm = rm;  // NAT17 (NAT13-2)
     L.epi.koff = koff;  // NAT5: in0_column_offset (astream_out's Kt_in / AMM_IN_KOFF)
     L.epi.ktf = ktf;
     L.epi.bias = bias.has_value();  // NAT5: ROWS fuses a row bias
@@ -372,7 +385,7 @@ Tensor automatmul_rows(
     L.fabric = fabric_enabled(a.device());  // FAB: the fabric bit (DESIGN.md 2.41 item 4)
     Tensor out = output.has_value()
                      ? *output
-                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, 32, out_buffer), a.device());
+                     : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, 32, out_buffer, rm), a.device());
     return ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
 }
 

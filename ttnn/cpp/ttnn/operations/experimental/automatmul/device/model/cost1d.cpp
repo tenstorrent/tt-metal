@@ -22,7 +22,8 @@
 // - In-place interleaved weight (il): ILCF2's whole-run bound (DESIGN §2.33 round 13) plus round 19's barrier tail,
 //   maxed with the in0 sender's chain (IL0, round 15) and round 17's edge (a).
 // - Output: the writer's tail after the last block (per subblock issue, the DRAM doors' write pace, the closing ack).
-// - T = max(cost2d::period(span), the in-replay dispatch floor) (FLR, DESIGN §2.27).
+// - T = max(period1d(span): the 1D launch gap (FIT-3b), the in-replay dispatch floor) (FLR,
+//   DESIGN §2.27).
 // Units: per-block terms are us at f; ILCF2 and the door / NoC terms count AICLK cycles (fk = f x 1e3 cycles per us
 // converts); DRAM channel rates are fixed in GB/s (noc::CH_GBPS), so their cycle cost grows with f.
 // Clock: estimate() solves f = clk::clock(busy / T(f)) (clk::solve_clock, regula falsi, DESIGN §1.8 / §2.0), busy =
@@ -401,6 +402,15 @@ bool out_noc1(bool dout) { return dout; }        // debug hook 1D_WNOC unset: No
 //     round trip. sub84 (4 pages, 4 banks): 292 + 210 + 455 = 957 against ~965 stamped (288412 fence-early less its
 //     zones) and 775 before.
 bool fit3_enabled() { return debug::get_or("1D_FIT3", "1") != "0"; }
+// FIT6 (DESIGN.md 2.48 FIT6): the dedicated in0 sender's pages wait at the doors behind the strip reads. Its RISCV_0
+// reads the activation through the MRISC (NoC0) doors, the doors the slices' DRAM weight strips use, and a door serves
+// its requests in arrival order. The strip readers keep a block of requests at their doors (each re-issues as soon as
+// its block lands), so a dedicated-sender block lands one strip block later than its own read: max(its issue, its
+// read) + the busiest door's strip block at the channel (rd1ch), which covers the latency. Measured in own clocks
+// (Galaxy 295798 zones, q27_qkvg_p128 prep): block 0 issued over 0.2-6.4 k cycles, landed at 11.6 k, the strip block
+// window 5.0-5.6 k; each later block 10.1-11.1 k cycles from its issue start. An L1 weight sends no strip request to a
+// DRAM door (no wait). Debug hook 1D_DEDPUB=0: the block lands at its own read (the price before FIT6; A / B only)
+bool dedq_enabled() { return debug::get_or("1D_DEDPUB", "1") != "0"; }
 // FIT4 (DESIGN.md 2.48, FIT2-4): transpose_a's pass before the in1 wait (simulate's t_mm). HELD: debug hook 1D_TRAOV=1
 // opts in (A / B only). It moves QB2 tra_m32 prep pcn 2 ibw 8 1 x 2 -> pcn 1 ibw 16 1 x 1, measured a tie over the dies
 // (291729: d0 +0.01 %, d1 +0.31 %, d2 -0.15 %, d3 -0.19 %) and it prices pcn 1 5 % under its measured time: pcn 1's
@@ -432,6 +442,28 @@ double pre_1d_cyc() { return fit3_enabled() ? PRE_1D_LINES * L1_LINE_CYC + NOC_R
 // a posted page's issue on the writer's chain: the issue floor + the packet's flits (the command buffer takes the next
 // write when the previous packet has left)
 double posted_page_cyc(double page_bytes) { return noc::C_ISS_FLOOR + noc::wr_flits(page_bytes); }
+
+// FIT-3b (DESIGN.md 2.48): the 1D call's period from its parts instead of OVH_A + OVH_B x cores (cost2d::period's lump):
+// T = max(the traced launch floor, span + T_LAUNCH_1D), in the model-like context FLR / TRC price (a trace replays the
+// program many times; the replay boundary E, reset wait + the first program's dispatch with binaries, is the timing
+// protocol's and is the scorer's term: dispatch::Terms::replay10, reported, subtracted from the measured sustained time
+// by the accuracy tooling for every mode). Debug hook 1D_OVH (_debug.py): "1" the lump as before (A / B only).
+// - T_LAUNCH_1D_CYC: the in-replay launch gap of a 1D program, last core's end -> the next call's kernels start, in each
+//   core's own clock: BSM's N14 stamps on 1D programs (qb2-120-p11t03 d0, fp_model/bsm/design_218.md line 54,
+//   own1d.py), L1 output 0.78-0.86 us at 1.35 GHz; the midpoint 0.82 us = 1107 cycles (class H, stamped). Stamped on a
+//   pre-fence tree (acked output writes; their DRAM-output 1.17-1.20 us included the closing write barrier, now FIT3's
+//   fence in the span): re-stamp on current kernels (open, DESIGN 2.48 FIT-3b). sub84 (290056): the in-replay period P
+//   16.627 us less FIT3's priced span 15.834 = 0.79 us.
+// - Per-tile clock offsets are not a part (they distorted only the raw-stamp reading of the gap); no per-core term (the
+//   gap is flat over 20-110 cores, BSM).
+bool fit3b_enabled() { return debug::get_or("1D_OVH", "") != "1"; }
+constexpr double T_LAUNCH_1D_CYC = 1107.0;
+double period1d(double span, uint32_t cores, double f) {
+    if (!fit3b_enabled()) {
+        return cost2d::period(span, cores, f);
+    }
+    return std::max(cost2d::launch_floor(cores, f), span + T_LAUNCH_1D_CYC / (f * 1e3));
+}
 
 }  // namespace
 
@@ -1332,6 +1364,8 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 c.kt = uint32_t(Kt);
                                 c.trb8 = trb8_q(kw.trb8, uint32_t(ibw), uint32_t(sw), uint32_t(w_tb));
                                 c.tra = kw.tra;
+                                c.rm = kw.rm;  // NAT12b
+                                c.rm_wb = kw.rm_wb;  // NAT20
                                 c.l1b = kw.l1b;
                                 c.l1shr = kw.l1shr;
                                 c.l1shc = kw.l1shc;
@@ -2830,7 +2864,13 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // the last block's partials reload (L1 accumulation, nb >= 2): cost2d reload_cycles, paid once
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
     const double reload = rl_cyc / fk;
-    const int64_t nsub = (Mt / sh) * (pcn / sw);
+    // NAT20 (DESIGN.md 2.82 "Price"): a row-major output's units are the last block's subblock rows (nsc1 subblocks,
+    // then the row's untilize, rm_u1, on the compute pipeline), as cost2d's simple_span
+    const int64_t nsub = cfg.rm ? Mt / sh : (Mt / sh) * (pcn / sw);
+    const double nsc1 = cfg.rm ? double(pcn / sw) : 1.0;
+    const double rm_u1 = cfg.rm ? cost2d::rm_untilize_cycles(pcn, sh, cfg.osc() <= 1.0 && pcn >= 2 && (sh == 1 || sw == pcn),
+                                                             true) / fk
+                                : 0.0;
     // FIT4 (DESIGN.md 2.48, FIT2-4): transpose_a's pass needs in0 only. mm2d_compute (AMM_IN0_TR) transposes block k's
     // in0 (C_TR0) before it waits for in1 (C_WAIT1), so block k ends at max(in0 delivered (and block k - 1 done) +
     // t_blk, in1 delivered + t_mm), t_mm = t_blk less the pass (the kernel's order, K). 291308 / 291392 zones (tra_m32
@@ -2844,9 +2884,15 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // last block's compute end and the last landing; IBW round 11: also the request read's bound on T)
     const double osc = cfg.osc();
     const auto wdc = out_writer(Mt, Nt, double(sh * sw) * osc, osc, dout, n, &cfg, &segs, w_tb, f);
-    const double w = wdc.first / fk, door_cyc = wdc.second;
-    const double p_act = double(sh * sw) * act_cyc / fk +
-                         (cfg.bias ? cost2d::bias_sub_cycles(double(sh * sw)) / fk : 0.0);  // NAT: + the bias pass
+    // NAT20: a row-major output: the writer's issue per subblock row and the row segments' busiest door (every core
+    // writes the same rows: one DRAM-row region)
+    const double w = cfg.rm ? double(sh) * cost2d::rm_row_issue_cycles(cost2d::rm_runs(pcn, cfg.rm_wb)) / fk : wdc.first / fk;
+    const double door_cyc =
+        cfg.rm ? (dout ? cost2d::rm_door_rows_cycles(Mt * 32, Nt, pcn, 2.0 * osc, 1, f, cfg.rm_wb > 1) : 0.0) : wdc.second;
+    const double p_act = nsc1 * (double(sh * sw) * hw::act_pack_part(act_cyc) / fk +
+                                 (cfg.bias ? cost2d::bias_sub_cycles(double(sh * sw)) / fk : 0.0));  // NAT: + the bias pass
+    // NAT12: a math-thread epilogue (hw::act_cyc_arg < 0) holds the math thread per final subblock (per_sub below)
+    const double mth1 = nsc1 * double(sh * sw) * hw::act_math_part(act_cyc) / fk;
     // PLN2 (DESIGN.md 2.54, PLN-2): the fused bias read. mm2d_in1_sender_writer (SKIP_MCAST) reads the core's pcn bias
     // tiles after its K loop, on the in1 RISC that then writes the output: pcn page issues (C_ISS1_REQ) and one lone
     // DRAM page's round trip (L_PAGE_DRAM, its fixed part at the clock as L0), from the core's last in1 landing. The
@@ -2894,7 +2940,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     auto span_of = [&](double C_last, double r1v, std::optional<bool> fe_arm = std::nullopt) {
         const bool e = fe_arm.value_or(fe);
         const double last_start = C_last - t_blk - reload;
-        const double per_sub = (t_blk + reload) / double(nsub);
+        const double per_sub = (t_blk + reload) / double(nsub) + mth1 + rm_u1;
         const double b_rdy = cfg.bias ? r1v + bias_lat : NEG;  // PLN2 (PLN-2): the bias tiles landed
         double wr = std::max({r1v, b_rdy, last_start});
         double avail = last_start;
@@ -2927,10 +2973,11 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const bool ilq = il_applies(cfg);
     std::optional<IlOut> ilo;
     double il_T1 = -1.0;  // DBK (a): one reader block (us) when in1 block k + 1 follows in0 block k's delivery; < 0: no
+    double il_blk = 0.0;  // FIT6: one il block's read at the doors (Rb / nb, us), the dedicated sender's queue ahead
     if (ilq && t_ilr) {  // IBW round 11: T from the last block's compute end (the last landing at 0: a lower bound)
         IlReqCtx* q = t_ilr;
         q->T_of = [&, q](double C_last) {
-            const double per = cost2d::period(span_of(C_last, 0.0) + pre_1d_cyc() / fk, uint32_t(n), f);  // FIT-3 (1)
+            const double per = period1d(span_of(C_last, 0.0) + pre_1d_cyc() / fk, uint32_t(n), f);  // FIT-3 (1), 3b
             return q->disp_bin > per ? q->disp_bin : per;
         };
     }
@@ -3023,6 +3070,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             const double t1 = IL_ISS0 + IL_ISS * double(rq_blk) + IL_RT;
             il_T1 = (il_late_enabled() ? std::max(t1, IL_ISS0 + IL_RT + Rb / double(nb)) : t1) / fk;
         }
+        il_blk = Rb / double(nb) / fk;  // FIT6
         // DBK round 19: the barrier tail per block boundary (the laggards' share of the block's read, less the chain
         // the next block pays anyway). In the lower bound (lb_at: a bound for every clock <= f) the chain is taken at
         // the firmware floor: its time in us is at most its cycles at f over F_MIN, while the share's time does not
@@ -3215,6 +3263,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double W1 = ilq ? 0.0 : std::max({L1 + rd1c, rd1ch, iss1, lk + reiss, strad});  // a core's strip block, back to back
         const double Wwin = ilq ? 0.0 : std::max(L1 + rd1c, rd1ch);        // the block's strip window on the doors
         const double ns0 = double(nslot0), ns1 = double(nslot1);
+        // FIT6: the strip block queued ahead of the dedicated sender's pages at the doors (DRAM weight strips only)
+        // (FIT6 il: the il readers' block at the doors, Rb / nb, in place of the strip block)
+        const double dedw = (ded && cfg.l1b == 0 && dedq_enabled()) ? (ilq ? il_blk : rd1ch) : 0.0;
         // the in0 read and multicast at a trial period
         auto rd0_at = [&](double lam) {
             double r = rd0;
@@ -3254,6 +3305,13 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                 // FAB: two RISCs: RISCV_0 issues and lands (iss0; L0 + R0 per block, nslot0 blocks in flight), RISCV_1
                 // polls the landed count and multicasts (C_ISS_FLOOR + mz); a slot frees when its multicast has left
                 cl[1] = std::max({cl[1], iss0, ded_h + mz});
+                if (dedw > 0.0) {
+                    // FIT6: a block lands lat after its issue starts; RISCV_0 keeps two blocks in flight (block g + 1's
+                    // issue, then block g - 1's barrier), and block g's read waits for block g - nslot0's multicast
+                    const double lat = std::max(iss0, r0) + std::max(L0, dedw);
+                    cl[1] = std::max(cl[1], lat / 2.0);
+                    slots.emplace_back((lat + ded_h + mz) / ns0, ns0);
+                }
                 slots.emplace_back((t_blk + cred + mz + fl0) / ns0, ns0);
                 slots.emplace_back((iss0 + L0 + R0 + ded_h + mz) / ns0, ns0);
             } else {
@@ -3342,7 +3400,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                 t = std::max(t + iss0, done1 - q_frac * rd0);
                 slow = C::MC_RESP_SLOW;
             }
-            t = std::max({t, done0 + ded_h, cred});
+            // FIT6: the dedicated sender's block 0 lands one strip block after its read (the doors' queue)
+            const double pub0 = dedw > 0.0 ? std::max(iss0, rd0) + std::max(L0, dedw) : done0;
+            t = std::max({t, pub0 + ded_h, cred});
             t = l1_cont ? land_end(t + mc_fix, mc0 - mc_fix, mc_slow, w1) : t + mc0 * slow;
             A0 = t + fl0;
         }
@@ -3536,7 +3596,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // KRN7: fence-early's early round before the last subblock's write: max(chain to it + round, avail(n - 1)) + w
     auto span_closed = [&](double C_last, bool e) {
         const double last_start = C_last - t_blk - reload;
-        const double ns = double(nsub), per_sub = (t_blk + reload) / ns;
+        const double ns = double(nsub), per_sub = (t_blk + reload) / ns + mth1 + rm_u1;
         // PLN2 (PLN-2): the bias tiles land bias_lat after the core's last in1 landing (as span_of)
         const double b_rdy = cfg.bias ? r1_last_c + bias_lat : NEG;
         auto avail = [&](double j) {
@@ -3616,23 +3676,34 @@ std::pair<double, Terms> estimate(int64_t Mt, int64_t Kt, int64_t Nt, const std:
     auto run = [&](double f) {
         auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc);
         tm.disp = dispatch_terms(cfg, Nt, w_tb, segs, f);
-        const double per = cost2d::period(span, tm.cores, f), d = tm.disp ? tm.disp->disp_bin : 0.0;  // FLR
+        const double d = tm.disp ? tm.disp->disp_bin : 0.0;  // FLR
+        const double per = period1d(span, tm.cores, f);       // FIT-3b
         return std::make_pair(d > per ? d : per, tm);
     };
+    // FIT-3b (DESIGN.md 2.48): the TDP contour's points (clock.hpp: tt-metal matmuls timed in traced loops) count busy
+    // cycles over the measured period, which holds the replay boundary's share; the model-like price does not, so the
+    // activity adds it back (TRC's replay10 of this plan) or the clock solve would read a higher activity and a lower
+    // clock than the contour's own points (QB2 t5120_m128 prep: ibw 8 solved 1.22 GHz against ibw 10's 1.24, both
+    // measured 1.32-1.33, ibw 8 1.9 % faster)
+    auto act_extra = [&](const Terms& tm) { return fit3b_enabled() && tm.disp ? tm.disp->replay10 : 0.0; };
     if (il_applies(cfg) && il_cf_enabled()) {
         // ILCF2: T(f) is a max of a + b / f terms (the door channel's time per read is fixed in us, every other term
         // counts cycles) and the activity does not depend on f: the clock's fixed point in closed form
         const auto& cv = clk::curve_cached(dtype, fid, cfg.dst16);
         if (cv.monotone) {
             const double busy = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, C::F_MAX, dtype, segs, act_cyc).second.busy;
-            const auto fT = clk::fixed_clock([&](double f) { return run(f).first; }, busy, cv);
+            // FIT-3b: the activity over the protocol's period (T + the replay share), the time base of the contour's points
+            const auto fT = clk::fixed_clock([&](double f) { const auto r = run(f); return r.first + act_extra(r.second); },
+                                             busy, cv);
             const double f = std::max(fT.first, f_lo);
             return run(f);
         }
     }
     // otherwise the fixed point f = clock(busy / T(f)) by clk::solve_clock (regula falsi from F_MAX; tolerance 5e-4 =
     // TIE, the solve's resolution; at most 10 runs; DESIGN §2.0 "Clock" / "Ties")
-    auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
+    auto act = [&](double T, const Terms& tm, double) {
+        return clk::clock(dtype, fid, tm.busy / ((T + act_extra(tm)) * 1e3), cfg.dst16);
+    };
     const auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
     return {r.T, r.state};
 }
@@ -3661,7 +3732,7 @@ std::optional<std::pair<double, Terms>> il_req_run(int64_t Mt, int64_t Kt, int64
         return std::nullopt;
     }
     r.second.disp = disp;
-    const double per = cost2d::period(r.first, r.second.cores, f), d = q.disp_bin;
+    const double d = q.disp_bin, per = period1d(r.first, r.second.cores, f);  // FIT-3b
     return std::make_pair(d > per ? d : per, r.second);
 }
 
@@ -3812,7 +3883,7 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
         } no_tail;
         const auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, 0.0);
         const auto dt = dispatch_terms(cfg, Nt, w_tb, segs, f);
-        const double per = cost2d::period(span, tm.cores, f), dd = dt ? dt->disp_bin : 0.0;
+        const double dd = dt ? dt->disp_bin : 0.0, per = period1d(span, tm.cores, f);  // FIT-3b
         return dd > per ? dd : per;
     }
     const int64_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
@@ -3860,11 +3931,12 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
     const auto [w, door_cyc] = out_writer(Mt, Nt, double(sh * sw) * osc, osc, dout, n, &cfg, &segs, w_tb, f);
     // each chain alone bounds the span (maxed, never summed): compute; the in0 chain + the last block; the strip
     // reads + the last block; nb - 1 blocks + the writer (its subblocks one at a time, or the doors' paced phase)
+    // (NAT20: a row-major output's writer is priced on its subblock rows, not the tiled writer: left out of the bound)
     const double span = std::max({comp, s0 + blk, s1 + blk,
-                                  double(nb - 1) * blk + std::max(double(nsub) * w, door_cyc) / fk});
-    const double per = cost2d::period(span, uint32_t(n), f);
+                                  cfg.rm ? 0.0 : double(nb - 1) * blk + std::max(double(nsub) * w, door_cyc) / fk});
     const auto dt = dispatch_terms(cfg, Nt, w_tb, segs, f);
     const double d = dt ? dt->disp_bin : 0.0;  // FLR
+    const double per = period1d(span, uint32_t(n), f);  // FIT-3b
     return d > per ? d : per;
 }
 
@@ -4105,7 +4177,7 @@ bool enabled() {
 std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std::optional<uint32_t> cb_room,
                            uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool w_interleaved) {
     const int64_t Mt = cdiv(M, 32);
-    if (!(mt_min(w, epi.tra) <= Mt && Mt <= MT_MAX) || w.Kt < 1) {
+    if (!(mt_min(w, epi.tra || epi.rm) <= Mt && Mt <= MT_MAX) || w.Kt < 1) {
         return std::nullopt;
     }
     CandKw kw;  // dict(places=PLANNER_PLACES) + _cand_kw() + geo + w_interleaved + epi_kw
@@ -4150,6 +4222,8 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     kw.mmb = kw.mmb || w.tw != 32;
     kw.trb8 = trb8_weight(w);  // BLK (DESIGN.md 2.46)
     kw.tra = epi.tra;        // NAT-4
+    kw.rm = epi.rm;          // NAT12b
+    kw.rm_wb = epi.rm && !w.il ? w.out_perm : 0;  // NAT20: the 1D writer's column map (an il read is natural, N14)
     kw.l1b = w.l1_banks;     // NAT-4
     kw.l1shr = w.l1_shr;
     kw.l1shc = w.l1_shc;
@@ -4171,7 +4245,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     const uint32_t budget = cb_room ? std::min(L1_CB_BUDGET, *cb_room) : L1_CB_BUDGET;  // cb_budget2d
     return choose(Mt, w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), Io{!in_l1, !out_l1},
                   {w.gx, w.gy}, budget, w.tb, bound,
-                  hw::act_cycles(epi.act, w.tw == 32 ? 0 : hw::act_half_t16(epi.act)), kw);  // (NAT8: faces 0-1)
+                  hw::act_cyc_arg(epi.act, w.tw == 32 ? 0 : hw::act_half_t16(epi.act)), kw);  // (NAT8: faces 0-1)
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::cost1d

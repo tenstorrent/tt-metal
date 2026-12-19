@@ -46,6 +46,9 @@
 // same VC, so it has left this NIU before the read leaves, and the read's response arrives later still. The caller
 // guarantees that nothing writes those source bytes, or sends from them, until close() returns (1D: the out CB holds
 // the core's whole block and is never refilled in a run; BANDS / ROWS: the out CB is popped after close()).
+#if defined(AMM_OUT_RM) && defined(AMM_FENCE_EARLY)
+#error "AMM_OUT_RM: the row segments have no fence-early landing"
+#endif
 // NAT15 (DESIGN.md 2.75, §4 NAT8-2): AMM_OW_A64 (host: output pages whose bytes are not a multiple of 64, the [32, 16]
 // bf8 / bf4 tiles of 544 / 288 B). A Blackhole NoC read from DRAM needs its L1 address equal to its DRAM address modulo
 // 64 (NOC_DRAM_READ_ALIGNMENT_BYTES 64; the watcher's DebugSanitizeNocAlignment check). The DRAM pages are 64 B-aligned
@@ -95,6 +98,21 @@ struct AmmOwFence {
 #else
         last[bank] = dst + bytes - 64;
 #endif
+        vc[bank] = static_cast<uint8_t>(v);
+        mask |= 1u << bank;
+    }
+    // NAT12b: a row page's segment (amm_rm.h): any length; the fence reads the 64 B block holding its last byte (the
+    // row pages are 64 B aligned, so it lies inside the segment's page). No fence-early landing (AMM_OUT_RM excludes it)
+    FORCE_INLINE void write_rm(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t bank, uint32_t v) {
+        noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(src, dst, bytes, noc_index, v);
+        last[bank] = (dst + bytes - 1) & ~uint64_t(63);
+        vc[bank] = static_cast<uint8_t>(v);
+        mask |= 1u << bank;
+    }
+    // NAT19: row segments the caller issued (amm_rm.h: posted, set_state / with_state on static VC v through bank b's
+    // door); last_blk = the NoC address of the 64 B block holding the last byte of its last write to the bank
+    FORCE_INLINE void note_rm(uint64_t last_blk, uint32_t bank, uint32_t v) {
+        last[bank] = last_blk;
         vc[bank] = static_cast<uint8_t>(v);
         mask |= 1u << bank;
     }

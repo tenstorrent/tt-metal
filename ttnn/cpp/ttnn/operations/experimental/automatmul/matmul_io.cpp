@@ -31,6 +31,7 @@
 
 #include "device/amm_debug.hpp"
 #include "device/amm_hw.hpp"
+#include "device/amm_unary.hpp"
 #include "device/l1s/l1s_geometry.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/core/to_layout/to_layout_op.hpp"
@@ -38,6 +39,7 @@
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
+#include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/experimental/reshape/view.hpp"
 
 namespace ttnn::experimental::automatmul {
@@ -132,6 +134,13 @@ operations::unary::EltwiseUnaryWithParam unary_of(const std::string& act) {
     };
     const auto k = prim::hw::act_key(act);  // (throws std::invalid_argument for an unknown activation)
     const std::string& op = k->op;
+    if (op == "UNARY") {  // NAT12: any ttnn unary op (its key: op | parameter count << 16, the parameters' fp32 bits)
+        const auto t = static_cast<UnaryOpType>(prim::hw::unary_op_of(*k));
+        const uint32_t np = prim::hw::unary_nparams_of(*k);
+        if (np == 0) return U(t);
+        if (np == 1) return U(t, bits(k->p1));
+        return U(t, bits(k->p1), bits(k->p2));
+    }
     if (op == "RELU") return U(UnaryOpType::RELU);
     if (op == "SILU") return U(UnaryOpType::SILU);
     if (op == "GELU") return U(UnaryOpType::GELU, static_cast<float>(k->p0));
@@ -226,7 +235,9 @@ Tensor io_impl(
     std::vector<std::string> io,  // the conversions this call ran (last_info()["io"])
     bool allow_tiny,
     std::optional<uint32_t> coff = std::nullopt,  // NAT5: in0_column_offset (read in place)
-    const std::optional<Tern>& tern = std::nullopt) {  // GCL5 (C9): the fused addcmul
+    bool untilize_out = false,                    // NAT12b: program_config.untilize_out (a row-major output)
+    const std::optional<Tern>& tern = std::nullopt,  // GCL5 (C9): the fused addcmul
+    const std::optional<Tensor>& a2_in = std::nullopt) {  // GCL4: the K suffix of a two-tensor input (a_in the prefix)
     std::vector<Tensor> temps;    // converted copies, freed after the call
     auto keep = [&](const Tensor& t) {
         if (t.buffer() != a_in.buffer()) {  // (an op that returned its input as it was owns nothing new)
@@ -282,6 +293,58 @@ Tensor io_impl(
     std::vector<operations::unary::EltwiseUnaryWithParam> post_acts;
     if (bias.has_value() && activation.has_value() && !pair) {  // (GCL4 F22: SwiGLU's bias is fused before the fold)
         post_acts.push_back(unary_of(*activation));
+    }
+    // GCL4 (two-tensor input; tt-metal's minimal_matmul_strided_reduce_scatter_async with x = [prefix, suffix]
+    // concatenated over K): read in place by the 2D program's own in0 sender, K block by K block from one tensor or the
+    // other (no concat). TILE 32x32 in one float dtype (tt-metal refuses a mismatch too), any placement each
+    // (interleaved or sharded, L1 or DRAM: two interleaved tensors in one buffer type are walked by bank, else both are
+    // read through their TensorAccessors), the same leading dims and rows; refused with anything this would have to
+    // convert first (row-major; 16x32 / 8x32 tiles: tt-metal accepts those and returns wrong data, defect T-10; a
+    // sharded part with leading dims to fold), transpose_a, in0_column_offset, the fused addcmul, a batched / sparse
+    // weight, SwiGLU's paired read
+    if (a2_in.has_value()) {
+        const Tensor& b = *a2_in;
+        if (!b.is_allocated() || b.storage_type() != StorageType::DEVICE || b.device() != a_in.device()) {
+            refuse("the second input tensor (concatenated over K) must be allocated on the input's device");
+        }
+        const auto& s1 = a_in.logical_shape();
+        const auto& s2 = b.logical_shape();
+        bool same = s1.rank() == s2.rank() && s1.rank() >= 2;
+        for (size_t i = 0; same && i + 1 < s1.rank(); ++i) {
+            same = s1[i] == s2[i];
+        }
+        auto t32 = [](const Tensor& t) {
+            return t.layout() == Layout::TILE && t.tensor_spec().tile().get_height() == 32 &&
+                   t.tensor_spec().tile().get_width() == 32;
+        };
+        if (!same || !t32(a_in) || !t32(b) || a_in.dtype() != b.dtype() || !is_float(a_in.dtype())) {
+            refuse("a two-tensor input (concatenated over K) is read in place as two TILE tensors in 32x32 tiles (16x32 "
+                   "/ 8x32 tiles are refused: tt-metal returns wrong data for them, defect T-10) in one float dtype, "
+                   "with the same leading dims and M");
+        }
+        uint64_t lead = 1;
+        for (size_t i = 0; i + 2 < s1.rank(); ++i) {
+            lead *= s1[i];
+        }
+        if (lead > 1 && (sharded(a_in.memory_config()) || sharded(b.memory_config()))) {
+            refuse("a two-tensor input with a sharded part takes leading dims of 1 (its rows are not folded)");
+        }
+        if (s1[-1] == 0 || s2[-1] == 0) {
+            refuse("a two-tensor input's tensors must both hold K columns");
+        }
+        if (transpose_a || coff.has_value() || tern.has_value() || layout->batch > 1 ||
+            (activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation)))) {
+            refuse("a two-tensor input is not served with transpose_a, in0_column_offset, the fused addcmul, a batched "
+                   "or sparse weight, or SwiGLU");
+        }
+        // (as tt-metal's fused concat: each tensor on its own padded tiles, prefix_padded_K + suffix_padded_K = the
+        // weight's K, the weight padded per segment, prepare_weight_for_concatenated_input; a prefix K that is not a
+        // multiple of 32 reads its zero-padded last tile against the weight's zero rows)
+        if ((s1[-1] + 31) / 32 * 32 + (s2[-1] + 31) / 32 * 32 != layout->K) {
+            refuse("a two-tensor input's padded K = " + std::to_string((s1[-1] + 31) / 32 * 32) + " + " +
+                   std::to_string((s2[-1] + 31) / 32 * 32) + " does not match weight K = " + std::to_string(layout->K) +
+                   " (each tensor on its own tiles, the weight padded per segment, as tt-metal's fused concat)");
+        }
     }
     if (coff.has_value() && (transpose_a || sharded(a_in.memory_config()) || a_in.layout() != Layout::TILE)) {
         // NAT5: as tt-metal's validate_matmul_in0_column_window (an interleaved TILE input, no transpose_a)
@@ -437,7 +500,8 @@ Tensor io_impl(
                          "with an interleaved output)");
         }
     }
-    if (sharded(a.memory_config()) && a.memory_config().buffer_type() != BufferType::L1) {
+    // (GCL4: a two-tensor input's sharded parts are read in place, DRAM ones included)
+    if (sharded(a.memory_config()) && a.memory_config().buffer_type() != BufferType::L1 && !a2_in.has_value()) {
         a = keep(ttnn::to_memory_config(a, ttnn::DRAM_MEMORY_CONFIG));
         io.push_back("in0: " + mc_name(a_in.memory_config()) + " -> DRAM interleaved (to_memory_config)");
     }
@@ -445,7 +509,9 @@ Tensor io_impl(
     const size_t rank = lshape.rank();
     const uint32_t th = a.tensor_spec().tile().get_height();
     // NAT5: with in0_column_offset a is wider than K; matmul() checks the window (tile-aligned, inside a's width)
-    const uint32_t a_K = coff.has_value() ? layout->K : (tra_native ? lshape[-2] : lshape[-1]);
+    const uint32_t a_K = coff.has_value() ? layout->K
+                         : a2_in.has_value() ? layout->K  // (GCL4: the two tensors' K, checked above)
+                                             : (tra_native ? lshape[-2] : lshape[-1]);
     // NWT: K is compared in whole tiles, as tt-metal's matmul (validate_matmul_matrix_dimensions: Kt of the padded
     // shapes): a logical K that is not a multiple of 32 (gemma4-26B's MoE combine, K = 8) runs on the padded tile, whose
     // padding is zero in both operands as tt-metal assumes. layout->K is the weight's padded K.
@@ -475,9 +541,27 @@ Tensor io_impl(
         io.push_back("in0: batch " + std::to_string(B) + " folded into M (" + std::to_string(B) + " x " +
                      std::to_string(Mp) + " rows, view)");
     }
+    // GCL4 (two-tensor input): the suffix as the prefix (folded by the same view; its own K)
+    std::optional<Tensor> a2;
+    if (a2_in.has_value()) {
+        a2 = *a2_in;
+        if (fold) {
+            const auto& l2 = a2_in->logical_shape();
+            const auto& p2 = a2_in->padded_shape();
+            ttnn::Shape f(l2);
+            for (size_t i = 0; i + 2 < rank; ++i) {
+                f[i] = 1;
+            }
+            f[rank - 2] = B * Mp;
+            f[rank - 1] = p2[-1];
+            ttnn::Shape fl(f);
+            fl[rank - 1] = l2[-1];
+            a2 = view_as(*a2_in, fl, f);
+        }
+    }
     const uint32_t Mc = fold ? B * Mp : M;  // the M matmul() sees
     const uint32_t Mt = (Mc + th - 1) / th;
-    if (sharded(a.memory_config()) &&
+    if (sharded(a.memory_config()) && !a2_in.has_value() &&
         (layout->batch > 1 ? a.memory_config().buffer_type() != BufferType::L1
                            : !shards_ok(a.memory_config(), Mt, layout->Kt, th))) {
         // (NAT-13: the batched mode reads an L1-sharded activation in place through its TensorAccessor)
@@ -620,7 +704,28 @@ Tensor io_impl(
         out_inplace = (!bias.has_value() || bias_try) && output->layout() == Layout::TILE && output->dtype() == core_dt &&
                       ot.get_height() == th && ot.get_width() == layout->tw && mc_native && out_dt == output->dtype();
     }
-    const bool post0 = !dt_native || !mc_native || (output.has_value() && !out_inplace);
+    // NAT12b (DESIGN.md "Row-major output"): program_config.untilize_out, or a ROW_MAJOR output_tensor, written row-major
+    // by the 1D / 2D programs (compute's untilize pass, row-page writers) on interleaved I/O in 32x32 tiles, one weight
+    // matrix, bf16 / fp32 out, every batch's rows whole tiles; elsewhere the tiled result is converted after (to_layout,
+    // recorded; tt-metal's own untilize_out is wrong on BH, SUPPORT_MATRIX tt defects)
+    const bool want_rm = (untilize_out && !output.has_value()) ||
+                         (output.has_value() && output->layout() == Layout::ROW_MAJOR);
+    // NAT17 (head merge with NAT8): a weight in 32x16 tiles has its output in [32, 16] tiles: the row-major pass and
+    // writers take 32x32 tiles, and ttnn's untilize of [32, 16] tiles is wrong on Blackhole (NAT8, DESIGN 2.73), so no
+    // route converts it either (tt-metal's untilize_out is wrong on BH in every case it takes, T-10)
+    if (want_rm && layout->tw != 32) {
+        refuse("a row-major output (untilize_out / a ROW_MAJOR output_tensor) with a weight in 32x16 tiles is not "
+               "supported (DESIGN 2.73); use 32x32 weight tiles or a TILE output");
+    }
+    const bool rm = want_rm && !sharded(want_mc) && !sharded(a.memory_config()) && th == 32 && layout->batch == 1 &&
+                    !pair && !transpose_a && (out_dt == DataType::BFLOAT16 || out_dt == DataType::FLOAT32) &&
+                    core_dt == out_dt && (!bias.has_value() || bias_try) && (!fold || M % 32 == 0) &&
+                    (!output.has_value() || output->dtype() == out_dt) && !tern.has_value() &&  // (NAT17: no addcmul)
+                    !a2.has_value();  // (NAT20: a GCL4 two-tensor input keeps the tiled route + to_layout, not tested)
+    if (rm && output.has_value()) {
+        out_inplace = true;
+    }
+    bool post0 = !dt_native || !mc_native || (output.has_value() && !out_inplace) || (want_rm && !rm);
     // matmul()'s own output: the requested placement where it writes that natively, else interleaved in the requested
     // buffer type (DRAM for a DRAM-sharded request)
     const MemoryConfig core_mc = mc_native ? want_mc : interleaved(want_mc.buffer_type());
@@ -643,12 +748,15 @@ Tensor io_impl(
     // act(x W + b): the activation after the bias (a bias matmul() may fuse goes with it; it drops both if it cannot)
     const auto core_act = (bias.has_value() && !bias_try) ? std::nullopt : activation;
     std::optional<Tensor> yc;
+    bool rm_native = rm;  // NAT13: matmul() reports whether its priced route wrote the row-major output
     try {
         const BiasAfterScope bias_after_scope;  // GCL4: an unfused bias is added below (bias_after), with the activation
-        const auto force_c = f22 ? std::optional<std::string>(force.value_or("2D")) : force;  // (F22: on 2D)
+        // (F22: on 2D; GCL4: a two-tensor input too, read by the 2D program's own in0 sender)
+        const auto force_c = (f22 || a2.has_value()) ? std::optional<std::string>(force.value_or("2D")) : force;
+        const ActAfterScope act_after_scope;    // NAT13: a UNARY activation priced cheaper after the call (below)
         yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force_c, kernel_dir, arg_tables,
-                    bias_try ? bias : std::nullopt, tra_native, coff, nullptr,
-                    tern_try ? tern : std::nullopt);
+                    bias_try ? bias : std::nullopt, tra_native, coff, nullptr, rm, &rm_native,
+                    tern_try ? tern : std::nullopt, a2);
     } catch (const std::invalid_argument&) {
         if (th == 32 || !allow_tiny || force.has_value()) {
             throw;
@@ -664,10 +772,26 @@ Tensor io_impl(
         refuse_retile16(M);
     }
     Tensor y = *yc;
+    // NAT13 (DESIGN.md "Native epilogue: two routes"): the plan priced cheaper with its UNARY activation run after the
+    // call by one ttnn.unary_chain over the grid (an expensive op on few output tiles per core): applied here, in place
+    if (core_act.has_value() && last_act_after(*layout)) {
+        const auto u = unary_of(*core_act);
+        ttnn::unary_chain(y, {u}, y.memory_config(), y);
+        io.push_back("activation " + *core_act + " after the call by ttnn.unary_chain (priced cheaper than fused)");
+    }
     // NAT: the bias still to add (none when the kernels fused it)
     const bool bias_after = bias.has_value() && !(bias_try && last_bias_fused(*layout));
     // GCL4 (F22): with SwiGLU the bias is fused before the fold or not at all (a bias added after the fold is wrong)
     TT_FATAL(!(pair && bias_after), "automatmul: internal: a bias with SwiGLU was not fused by the 2D plan");
+    TT_FATAL(!rm_native || !bias_after, "automatmul: a row-major output's plan did not fuse its bias");
+    if (rm && !rm_native) {  // NAT13: the tiled route was priced cheaper (plan + to_layout): converted below, recorded
+        io.push_back("out: row-major by the tiled plan + to_layout (priced cheaper than the native 1D / 2D row-major "
+                     "plan)");
+        if (output.has_value()) {
+            out_inplace = false;  // (matmul() wrote its own tiled tensor: copied into output_tensor below)
+        }
+        post0 = true;
+    }
     // GCL5 (C9): the kernels applied the addcmul (the planners offer only the 2D plans that do; checked)
     TT_FATAL(!tern.has_value() || last_tern_fused(*layout), "automatmul: internal: the fused addcmul was not applied");
     const bool post = post0 || bias_after;
@@ -742,6 +866,15 @@ Tensor io_impl(
         y.deallocate(true);
         io.push_back(std::string("out: ") + dt_name(core_dt) + " -> " + dt_name(out_dt) + " (typecast)");
     }
+    if (want_rm && !rm_native && !output.has_value()) {  // NAT12b: a row-major result the programs do not write
+        Tensor r = ttnn::to_layout(out, Layout::ROW_MAJOR);
+        out.deallocate(true);
+        out = r;
+        if (!rm) {
+            io.push_back("out: untilize_out -> row-major (to_layout; native only for interleaved 32x32-tile I/O, one "
+                         "weight matrix, bf16 / fp32 out)");
+        }
+    }
     set_last_io(*layout, io);
     return out;
 }
@@ -763,14 +896,16 @@ Tensor matmul_io(
     bool arg_tables,
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id,
     std::optional<uint32_t> in0_column_offset,
-    const std::optional<Tern>& tern) {
+    bool untilize_out,
+    const std::optional<Tern>& tern,
+    const std::optional<Tensor>& a2) {
     auto lay = layout;
     if (sub_device_id.has_value()) {  // NAT-4: plan and run on the sub-device's worker rectangle
         const auto cores = a.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
         lay = io_detail::sub_view(layout, cores);
     }
     Tensor y = io_detail::io_impl(a, w, lay, activation, dtype, memory_config, output, bias, transpose_a, force,
-                                  kernel_dir, arg_tables, {}, true, in0_column_offset, tern);
+                                  kernel_dir, arg_tables, {}, true, in0_column_offset, untilize_out, tern, a2);
     if (lay != layout) {
         share_last(*lay, *layout);
     }
