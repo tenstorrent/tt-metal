@@ -9,6 +9,7 @@ harvesting classes of the galaxy), so the outputs are bit-identical to the two p
 """
 
 import os
+import re
 
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import bank_place as BP
@@ -181,9 +182,10 @@ def _dspo(md, gate, rc, routs, build, io, dspo, T):
             cls_of[tuple(rc_)] = cores
     mpd = ttnn.MeshProgramDescriptor()
     for rng, p in progs:
-        co = rng.start()
+        # (MeshCoordinateRange has no Python accessors; its repr names the coordinates)
+        co = tuple(int(v) for v in re.search(r"start=MeshCoordinate\(\[(\d+), (\d+)\]\)", repr(rng)).groups())
         cur["d"] = p
-        cores = cls_of[(int(co[0]), int(co[1]))]
+        cores = cls_of[co]
         mpd[rng] = build2([ttnn.CoreCoord(x, y) for x, y in cores])
     ttnn.generic_op(io2, mpd)
     dec.dspo_mark(x_tok, w_out, i_out)
