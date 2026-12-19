@@ -7,7 +7,7 @@ import torch
 
 import ttnn
 
-from . import million_scan
+from . import million_scan, window_kv
 from .cache_size import ExtendedConversationPool
 from .dispatch import prompt_buckets, prompt_gdp_mode
 from .gdp.connection import Exchange
@@ -187,6 +187,10 @@ class Prefill:
                     pair.stage.fast_scatter = True
                     pair.stage.prefetch_panels = True
                     pair.stage.local_kv = cache[i][0].shape[-1] == 512
+                    if rows == 4096 and (options := os.environ.get("NEMO_WINDOW_KV")):
+                        assert self.standard_dsa and pair.stage.local_kv and model.bucket == 16
+                        assert self.retain_down and self.tiled_up and self.join_first
+                        window_kv.configure(pair.stage, options)
                     if rows == 4096 and pair.stage.hold_kv:
                         # Decode projections and the vocabulary head share
                         # these shards. Neither runs between DSA windows.

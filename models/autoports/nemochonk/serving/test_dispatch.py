@@ -303,6 +303,39 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(cfg.wide_shared, wide)
             self.assertEqual(weight_environment(cfg)["NEMO_WIDE_SHARED"], str(int(wide)))
 
+    def test_window_kv(self):
+        from types import SimpleNamespace
+
+        from ..tt import window_kv
+        from .launch import weight_environment
+        from .profiles import CONVERSATION, EXTENDED, MILLION, STANDARD
+
+        with patch.dict(os.environ, NEMO_WINDOW_KV="hold-kv"):
+            self.assertEqual(weight_environment(options([]))["NEMO_WINDOW_KV"], "")
+        for profile in (STANDARD, CONVERSATION, EXTENDED):
+            for value in ("pipe-kv", "dense-pages,hold-kv", ",".join(window_kv.FEATURES)):
+                cfg = options(profile.server(tuned=True) + ["--window-kv", value])
+                self.assertEqual(cfg.window_kv, value)
+                self.assertEqual(weight_environment(cfg)["NEMO_WINDOW_KV"], value)
+                self.assertEqual(flags(cfg)[flags(cfg).index("--window-kv") + 1], value)
+                attrs = {k.replace("-", "_"): False for k in window_kv.FEATURES}
+                stage = SimpleNamespace(**attrs)
+                window_kv.configure(stage, value)
+                self.assertEqual({k.replace("_", "-") for k, v in vars(stage).items() if v}, set(value.split(",")))
+        base = STANDARD.server(tuned=True)
+        for invalid in ("", "pipe-kv,", "quick-local", "row-exp,row-exp", "missing"):
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                options(base + ["--window-kv", invalid])
+        for worker in (
+            STANDARD.server(),
+            MILLION.server(tuned=True),
+            EXTENDED.server(tuned=True) + ["--extended-scan"],
+            base + ["--prompt-precision", "fp32"],
+            [x for x in base if x != "--join-first"],
+        ):
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                options(worker + ["--window-kv", "pipe-kv"])
+
     def test_gdp_prompt_tp(self):
         from .launch import weight_environment
 

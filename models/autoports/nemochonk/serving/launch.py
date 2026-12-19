@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from ..tt import dispatch, million_scan, read_channels
+from ..tt import dispatch, million_scan, read_channels, window_kv
 from ..tt.cache_size import ExtendedConversationPool, prefix_features, service_pool
 from ..tt.dispatch import resolve_service, ring_option, service_options, shared_environment, worker_l1_size
 from ..tt.page_order import check_order
@@ -316,6 +316,11 @@ def interleave_options(parser):
         type=int,
         choices=(1, 9, 18),
         help="Dense prompt FFN with ordinary packets (1), whole panels (9), or fused activation and earlier W1 reads (18)",
+    )
+    parser.add_argument(
+        "--window-kv",
+        type=window_kv.parse,
+        help="Comma-separated 4096-row gather options from " + ", ".join(window_kv.FEATURES),
     )
     parser.add_argument(
         "--retain-down",
@@ -655,6 +660,17 @@ def options(argv=None):
         parser.error("--dense-alias requires --dense-pipeline")
     if args.dense_pipeline and not (args.dual and args.shadow_v):
         parser.error("--dense-pipeline requires --dual and --shadow-v")
+    if args.window_kv and not (
+        args.users == 16
+        and args.early_experts
+        and args.retain_down
+        and args.join_first
+        and args.prompt_precision in (None, "standard")
+        and not args.extended_scan
+    ):
+        parser.error(
+            "--window-kv needs a 16-slot standard attention worker with --early-experts --retain-down --join-first"
+        )
     if args.retain_down and not (args.four_scatter and args.prefill_4096):
         parser.error("--retain-down requires --four-scatter and --prefill-4096")
     if args.tiled_up and not (args.four_scatter and args.prefill_4096):
@@ -796,6 +812,7 @@ def weight_environment(args):
         NEMO_EARLY_TP=str(getattr(args, "early_tp", None) or 0),
         **({"NEMO_SPLIT_EXPANSION": str(args.split_expansion)} if getattr(args, "split_expansion", None) else {}),
         NEMO_SHORT_FOURTH=str(int(bool(getattr(args, "short_fourth", False)))),
+        NEMO_WINDOW_KV=getattr(args, "window_kv", None) or "",
         NEMO_RETAIN_DOWN=str(int(bool(getattr(args, "retain_down", False)))),
         NEMO_TILED_UP=str(int(bool(getattr(args, "tiled_up", False)))),
         NEMO_JOIN_FIRST=str(int(bool(getattr(args, "join_first", False)))),

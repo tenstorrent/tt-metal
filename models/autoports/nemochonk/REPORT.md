@@ -1,4 +1,4 @@
-Current item: Cache NoC coordinates while all selected K and V rows are local | Started 2026-12-19T16:30:26Z | Next: Check 1M resident gains and single-slot FP32 agreement | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
+Current item: Route verified attention window settings through vLLM and offline commands | Started 2026-12-19T16:32:37Z | Next: Audit million-token accuracy on the rolling scan | B1 32768 decode DRAM utilization: 73.214% marked timing probe (1797694219), unmarked 75.570%, 6.1800 ms (1797690233, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2153,3 +2153,9 @@ d528229eb9a. 1797697626 (.0403 h) controlled comparison of resident-four against
 Long attention agent total .66 h. Held + dense + coordinate agent .558 h at first quick handoff. Estimated .3–.55 agent h for the latter incremental change, .04 h integration and .1 h device. At P8192 in 1797693286, K delivery took ~74 µs, 27–36 scalar instructions per half-row plus spills. Hoisting 96 peer coordinates and unrolling the all-local path leaves 12 instructions/row or 16 with the larger held layout. Estimate 10–18 µs per sparse window, .45–.85 ms at T4096, 2–4 ms T32768 or 4–9 ms with held K/V. 8308 eligible and 17570 fallback rows simulated, 768 descriptors, 35 offline builds including 7 byte-identical disabled objects. Keep the sparse hole and partial tail path. Require the same 12 extra verification lengths as for held rows.
 
 464+8 host tests. Add the 1048064-token carry trial with the new tuned flags except resident_twin_adjacent, half GDP protection and KV phase retained. Estimate .09 h device at the measured ~190 s prefill plus load. Compare all 512 rows to the previous checkpoints.
+
+### Through the adapter, 16:32 UTC
+
+b40f3fe0fdf. Dense, held and coordinate agent finished in .62 h. Add --window-kv for compatible standard 16-slot prefill only, .07 owner h estimate and .039 h to working integration. 465+8 CPU checks. Only T4096 binds select the changed layout. Preserve every smaller window and the packed cold path. Explicit empty env overrides stale flags. Require fresh CPU parse through server, sweep and worker. Plan .04 device h per configuration using 1797684694 with unchanged logits as a baseline.
+
+1797697771-e204d06d27, .0731 h, unprotected GDP. 193.3263 s through 1048064. Recomputed FP32 at 482 scored positions and the strict check rejected mean KL .0048471 at p95 .0087730 and 98.96% top 1. Against the only flag difference in 1797690870, half protection, mean was .0025428, p95 .0083926 and top 1 99.17%. Gain of removing protection is only .149 s in this sample. Keep protection. The KL increase totals 1.110666, of which .904810 is at position 1048273 and .167060 at 1048083. At 1048273 the reference gives .6111 probability to token 14236, protected .3593 and unprotected .0768. Check wide and full on the same prefix before release. Estimated .02 host h, actual .012 h. A piped cost summary hit a broken pipe after four lines, use the complete ledger at the next checkpoint.

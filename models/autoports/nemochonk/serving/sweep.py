@@ -113,6 +113,7 @@ def flags(args):
         "vocab_stream",
         "gdp_input",
         "gdp_history",
+        "window_kv",
         "gdp_wide_gate",
     ):
         if getattr(args, name, None):
@@ -409,6 +410,7 @@ def run(base, args, stats, ids):
                 "sample_region",
                 "gdp_input",
                 "gdp_history",
+                "window_kv",
                 "gdp_wide_gate",
                 "local_plans",
                 "protect_gdp",

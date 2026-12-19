@@ -506,6 +506,8 @@ def main():
     p.add_argument("--suffix-at", type=int, nargs="+", default=[4096, 32768, 1048576])
     ring_option(p)
     a = p.parse_args()
+    if a.short_dsa and os.getenv("NEMO_WINDOW_KV"):
+        p.error("Select only one of --window-kv and --short-dsa")
     if a.short_dsa:
         if not (
             a.capacity == 16
