@@ -502,6 +502,11 @@ void Spec::set_tb(uint32_t tb_, std::optional<uint32_t> tpp_) {
     if (const auto sh = debug::get("CCL_SEGK"); sh && ilv == 2 && !(mode & (4 | 4096))) {
         segk = *sh == "1" ? 1 : 0;
     }
+    // GCL11 debug hook CCL_CH=n (A / B only, not priced): the multicast gather's packets per arrival increment (each
+    // increment a flushed atomic at every router of the range; 4-tile packets: its own packet behind the data)
+    if (const auto hh = debug::get("CCL_CH"); hh && mc && !(mode & (4 | 4096))) {
+        ch = std::clamp<uint32_t>(uint32_t(std::stoul(*hh)), 1, 64);
+    }
 }
 
 void Spec::set_group(const RingGeo& g) {
@@ -549,7 +554,7 @@ uint32_t gather_pace(bool mc_line, bool f2d, uint32_t ch) {
     if (!mc_line) {
         return 0;
     }
-    uint32_t pace = f2d ? GAG_PACE : 0;
+    uint32_t pace = f2d ? std::max<uint32_t>(GAG_PACE, 2 * ch) : 0;
     if (const auto h = debug::get("CCL_PACE")) {
         pace = uint32_t(std::stoul(*h));
     }
