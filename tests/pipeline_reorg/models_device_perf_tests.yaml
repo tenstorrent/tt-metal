@@ -34,28 +34,23 @@
   team: models
   budget_type: device_perf
 
-- name: Qwen3-32B two DRAM readers accuracy
+- name: Llama 3.3-70B Galaxy LLK null
   cmd: |
-    export HF_MODEL=Qwen/Qwen3-32B
-    out=$PWD/generated/test_reports/ds_acc_qwen3_32b
-    for arm in base pr prpad; do
-      unset TT_TRIAL_DS_WORKERS PAD_MLP_CORES
-      export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3-32B
-      if [ $arm = base ]; then export TT_TRIAL_DS_WORKERS=1; fi
-      if [ $arm = prpad ]; then export PAD_MLP_CORES=16 TT_CACHE_PATH=$PWD/generated/qcache_pad; mkdir -p $TT_CACHE_PATH; fi
-      mkdir -p $out/$arm
-      for t in performance-ci-token-matching performance-ci-eval-32; do
-        tt-smi -r > /dev/null 2>&1 || true
-        TT_METAL_CACHE=/tmp/cache_q_$arm timeout -k 30 3000 pytest --timeout 2900 models/ttt_compat/demo/simple_text_demo.py -k "$t" > $out/$arm/$t.log 2>&1 || true
-        echo "=== arm $arm test $t"; grep -oE "TRIAL_DS .*" $out/$arm/$t.log | sort | uniq -c; grep -E "Top1 Accuracy|t/s/u|tok/s/user|TTFT|passed|failed|Error|padding hidden" $out/$arm/$t.log | tail -15
-      done
+    export LLAMA_DIR=/mnt/MLPerf/tt_dnn-models/llama/Llama3.3-70B-Instruct/ FAKE_DEVICE=TG TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
+    out=$PWD/generated/test_reports/null_llama70b_galaxy
+    sub=generated/profiler/tg-llama-demo-device-perf-default
+    for arm in base null; do
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch|gdn|deltanet|conv1d"; fi
+      mkdir -p $out/$arm; rm -rf $sub
+      TT_METAL_CACHE=/tmp/cache_g_$arm timeout -k 30 1500 pytest --timeout 1400 models/demos/llama3_70b_galaxy/tests/test_decoder_device_perf.py::test_llama_TG_perf_device > $out/$arm/run.log 2>&1 || true
+      cp $sub/reports/*/ops_perf_results_*.csv $out/$arm/ || true
+      echo "=== arm $arm: null kernels $(grep -c TT_LLK_NULL: $out/$arm/run.log)"; grep -E "passed|failed|Timeout|TT_THROW|hang" $out/$arm/run.log | tail -4
     done
-    rm -rf $PWD/generated/qcache_pad
     ls -R $out
-  model: llk-sweep-ds
+  model: llk-null-galaxy
   skus:
-    bh_quietbox_2:
-      timeout: 180
+    wh_galaxy_perf:
+      timeout: 60
   owner_id: U08GELBB1AP
   team: models
   budget_type: device_perf
