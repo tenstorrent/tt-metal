@@ -50,3 +50,4 @@
 | A.1 NEMO_MOE_UPUSH (per-unit transaction ids and pushes, W1 per unit), offline compiles B=1/16; A.6 re-bounded from the moe_final2 trace (rn send 0.5-0.8 us after the TRISC's rn, half of it overlappable) | 0.5 | 0.4 | A.1 expected -0.3..-0.5 us/program, moe_upush queued; A.6 -0.2 us/program (-0.006 ms/step): not built |
 | moe_tail1 readout (RED2 bit-identical -0.96 us/program, -0.019 ms/step; NC1 12/8 slower, rejected) | 0.2 | 0.2 | RED2 default flip proposed to the lead (B=1 only) |
 | RED2 default flip (lead approved; =0 restores); A.6 closed as not done at its -0.006 ms/step bound | 0.1 | 0.1 | - |
+| moe_final3 readout (FINAL2 fixed: experts start -1.5 us, but reads done +0.5, whole step +0.005 ms: no gain, not flipped) | 0.2 | 0.2 | experts phase paced by ring + compute, not its start |

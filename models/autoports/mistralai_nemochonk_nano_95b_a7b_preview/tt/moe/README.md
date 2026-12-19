@@ -360,7 +360,14 @@ first expert's weights arrive). Expected: experts go -1.9 us (merge -0.6, softfl
   60.9 -> 62.3 and the program got slower in-step (span 80.9 -> 81.6); whole step 5.296 -> 5.304 ms (noise level);
   test_moe_ffn B=1 83.92 -> 84.76, B=16 425.4 -> 419.8 us (replays differ).
 - Fix (28d8c845986): the expert BRISC builds the union and pushes ctl and x on the ids and waits for the weights only
-  before the weight tiles. Expected: compute start ~22.1 (-1.0 vs default), program -1..-1.4 us. moe_final3 queued.
+  before the weight tiles. Expected: compute start ~22.1 (-1.0 vs default), program -1..-1.4 us.
+- Measured with the fix (moe_final3, 28d8c845986): bit-identical again (z sha1 b2461feddc191ae6, logits sha
+  f19478f37d90802d). Expert readers start 22.6 -> 21.1 us and the TRISCs 23.1 -> 21.6 (-1.5), against b1t0 (default,
+  moe_tail1). But reads done is 61.0 -> 61.5 and the program end 81.2 -> 81.4. The readers' ring-room wait grows
+  7.1 -> 8.9 us and the unpacker's weight wait stays 10.6 us. The experts phase does not shorten when it starts
+  earlier: the 3-expert ring and the per-expert compute pace it, not its start. Whole step, two alternating pairs:
+  5.294 / 5.295 default vs 5.299 / 5.301 FINAL2 (+0.005 ms, noise). test_moe_ffn B=1 84.31 us. Not flipped: no gain.
+  The tree merge alone (-1.6 us on the router) stays opt-in under the flag.
 
 NCF_W2UP_STAGE=1 (framework flag, measured here): whole step B=1 5.304 -> 5.251 ms (-0.053 ms, ~-1.9 us/program;
 expected -1.8 from moe_w2gate4), logits sha identical.
