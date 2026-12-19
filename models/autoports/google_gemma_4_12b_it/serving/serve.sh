@@ -51,8 +51,10 @@ case "$MODEL" in
     export TT_MODEL_CLASS_OVERRIDES="TTGemma4UnifiedForConditionalGeneration=models.autoports.google_gemma_4_12b_it.tt.generator_vllm:Gemma4ForCausalLM"
     # SEEDED_POLICY=host: requests with an API seed (and their whole batch) sample on vLLM's host sampler, prefill and
     # decode, so a seed means the same random stream whatever else shares the batch (auto: seeded requests sample on
-    # the device until a logprobs/penalty request moves their batch to the host, which switches streams mid-request)
-    SEEDED_POLICY=${SEEDED_POLICY:-host}
+    # the device until a logprobs/penalty request moves their batch to the host, which switches streams mid-request).
+    # Default auto: host costs a seeded request 47.3 vs 15.6 ms per token (logs/seedcost_g29.log) and does not change
+    # the API suite's result (REPORT.md, served checks c651c24e994)
+    SEEDED_POLICY=${SEEDED_POLICY:-auto}
     TT_CFG=${TT_CFG:-'{"tt":{"sample_on_device_mode":"all","trace_mode":"all","trace_region_size":536870912,"l1_small_size":24576,"worker_l1_size":1427552,"seeded_sampling_policy":"'$SEEDED_POLICY'"}}'}   # worker_l1_size = tt/model_config.py WORKER_L1_SIZE
     EXTRA+=(--reasoning-parser gemma4 --enable-auto-tool-choice --tool-call-parser gemma4)
     ;;
