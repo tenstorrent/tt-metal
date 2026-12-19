@@ -105,7 +105,7 @@ def test_gather_codegen_program_cache_hit(device, shape, kwargs, dtype, layout):
     golden = ttnn.to_torch(_force_native(xt, **kwargs))
     assert_equal(golden, ttnn.to_torch(_force_codegen(xt, **kwargs)))
     entries_after_miss = device.num_program_cache_entries()
-    # Same spec, a distinct allocation: the cached program must rebind its Buffer*s
+    # Same spec, a distinct allocation: the cached program must refresh its tensor bindings
     # instead of reusing the first dispatch's addresses.
     yt = ttnn.from_torch(_make_input(shape, dtype), dtype=dtype, layout=layout, device=device)
     second_golden = ttnn.to_torch(_force_native(yt, **kwargs))
@@ -142,16 +142,16 @@ _TILE_BYTES = 32 * 32 * 2  # bfloat16 tile page, already 64-byte aligned
 
 
 def _brimful_streaming_case(device, wt_index, ht_tiles=2):
-    """A gather whose streaming input CB fills the whole per-core L1 budget in a single block.
+    """A gather whose streaming input DFB fills the whole per-core SRAM budget in a single block.
 
-    The block count, not the row width, is what puts the CB against the ceiling: a row the budget
+    The block count, not the row width, is what puts the DFB against the ceiling: a row the budget
     can just hold streams in one block whose depth IS the row, leaving under a page of slack, while
     a wider row splits into two blocks of half the depth and fits under any budget. So the witness
     row is the budget itself, in tile pages, minus the index and output pages that share it — and it
-    has to be computed per device, because Wormhole's L1 is 36 pages smaller than Blackhole's and a
+    has to be computed per device, because Wormhole's SRAM is 36 pages smaller than Blackhole's and a
     row hardcoded for one is not brimful on the other.
 
-    wt_index sizes the row-buffered plan's max(4, Wt_index)-deep output CB past the same budget, so
+    wt_index sizes the row-buffered plan's max(4, Wt_index)-deep output DFB past the same budget, so
     selection reaches the streaming factory rather than the interleaved one.
     """
     # total_bytes_per_bank is the allocator's allocatable size, i.e. already net of the base the
@@ -165,9 +165,9 @@ def _brimful_streaming_case(device, wt_index, ht_tiles=2):
 
 
 def test_gather_codegen_streaming_yields_to_a_live_l1_buffer(device):
-    # L1 tensors allocate downward from the top of L1 and static CBs stack upward from the allocator
-    # base, so a co-resident L1 tensor is a hard ceiling on the streaming input CB: a depth taken
-    # from the architecture's L1 size fails program creation instead of streaming in more blocks.
+    # SRAM tensors allocate downward from the top of SRAM and static DFBs stack upward from the allocator
+    # base, so a co-resident SRAM tensor is a hard ceiling on the streaming input DFB: a depth taken
+    # from the architecture's SRAM size fails program creation instead of streaming in more blocks.
     # A brimful row leaves under one page of slack, so displacing a single page per bank is enough;
     # this tensor displaces dozens on any grid, well clear of alignment effects.
     shape, kwargs = _brimful_streaming_case(device, wt_index=16)
@@ -197,10 +197,10 @@ def test_gather_codegen_streaming_honours_an_l1_output(device):
 
 
 def test_gather_codegen_streaming_replans_when_l1_fills_after_the_first_dispatch(device):
-    # The two tests above put the L1 buffer down before the first dispatch, so the plan is derived
+    # The two tests above put the SRAM buffer down before the first dispatch, so the plan is derived
     # under the lowered ceiling and cached that way. This is the opposite order: the first dispatch
     # caches the deepest plan a clear frontier affords, and the second one arrives with the ceiling
-    # now below the baked CB region. Program::validate_circular_buffer_region re-reads
+    # now below the baked DFB region. ProgramImpl::validate_dataflow_buffer_region re-reads
     # lowest_occupied_compute_l1_address on every enqueue, cache hit included, and checks it against
     # the region the cached program already carries — so unless the derived plan is part of the
     # program-cache key, the second dispatch fails program creation on a plan that was legal when it
@@ -230,7 +230,7 @@ def test_gather_codegen_streaming_replans_when_l1_fills_after_the_first_dispatch
 def test_gather_codegen_tiled_honours_a_partial_core_grid(device):
     # Ht=4 tile-rows and Wt_index=6 select the tiled factory, and restricting the split to 5 cores
     # gives 5 of the 24 output tiles to each: every core after the first starts mid-row, so its
-    # w_count-sized pop batches straddle the output CB's ring end. cb_pop_front wraps the read
+    # w_count-sized pop batches straddle the output DFB's ring end. pop_front wraps the read
     # pointer only on an exact ring landing, and the full worker grid cannot produce this split
     # (tiled requires Ht < core count, which bounds work per core below the ring depth).
     #
@@ -263,8 +263,8 @@ def test_gather_codegen_strided_split_honours_a_multi_range_core_grid(device):
 
 
 def test_gather_codegen_refuses_a_preallocated_output_off_the_created_spec(device, expect_error):
-    # A preallocated destination is handed straight back by compute_output_specs, so its page -- not
-    # the input's -- sizes every CB and the writer's per-tile transfer, while the readers still emit
+    # A preallocated destination is handed straight back by compute_output_specs, so its page, not
+    # the input's, sizes every DFB and the writer's per-tile transfer, while the readers still emit
     # a 32x32 tile of the input's dtype at a stride derived from that page. Only the spec the op
     # would have created for itself keeps the two in step, so anything else has to be declined at the
     # gate rather than written through.
@@ -290,7 +290,7 @@ def test_gather_codegen_refuses_a_preallocated_output_off_the_created_spec(devic
 
 def test_gather_codegen_refuses_a_non_default_tile(device, expect_error):
     # Layout::TILE also covers tiny and transposed tiles. Every reader walks a fixed 2x2 grid of
-    # 16x16 faces and the CB descriptors carry no tile override, so the kernels address a 32x32 tile
+    # 16x16 faces and the DFB specs carry no tile override, so the kernels address a 32x32 tile
     # whatever the spec says; the geometry helper also divides both padded widths by the input tile's
     # width, which only yields the right Wt_index when the two tensors carry the same tile.
     shape, kwargs = ([1, 1, 32, 64], {"dim": -1, "index": [1, 1, 32, 32]})

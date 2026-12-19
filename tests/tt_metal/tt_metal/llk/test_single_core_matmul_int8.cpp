@@ -2,12 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <chrono>
 #include <fmt/base.h>
 #include <gtest/gtest.h>
 #include <cstdint>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <functional>
 #include <random>
 #include <map>
@@ -17,19 +18,21 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llk_device_fixture.hpp"
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/program.hpp>
+#include "single_node_dfb_program.hpp"
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/comparison.hpp"
 #include "tt_metal/test_utils/df/float32.hpp"
 #include "tt_metal/test_utils/float8_utils.hpp"
+#include "tt_metal/test_utils/int8.hpp"
 #include "tt_metal/test_utils/packing.hpp"
 #include "tt_metal/test_utils/print_helpers.hpp"
 #include "tt_metal/test_utils/stimulus.hpp"
@@ -69,6 +72,21 @@ void convert_to_sign_mag(std::vector<int8_t>& vec) {
     }
 }
 
+// in0 x in1 for one 32x32 int8 tile in face-major order, unclamped.
+std::vector<int32_t> golden_single_tile_matmul_int8(
+    const std::vector<int8_t>& input_0, const std::vector<int8_t>& input_1) {
+    std::vector<int32_t> golden(32 * 32, 0);
+    for (int x = 0; x < 32; x++) {
+        for (int y = 0; y < 32; y++) {
+            for (int z = 0; z < 32; z++) {
+                golden[byte_tile_face_major_index(x, y)] += (int32_t)input_0[byte_tile_face_major_index(z, y)] *
+                                                            (int32_t)input_1[byte_tile_face_major_index(x, z)];
+            }
+        }
+    }
+    return golden;
+}
+
 bool single_tile_matmul_int8(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     bool pass = true;
 
@@ -81,7 +99,7 @@ bool single_tile_matmul_int8(const std::shared_ptr<distributed::MeshDevice>& mes
     ////////////////////////////////////////////////////////////////////////////
     //                      Application Setup
     ////////////////////////////////////////////////////////////////////////////
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
@@ -156,18 +174,8 @@ bool single_tile_matmul_int8(const std::shared_ptr<distributed::MeshDevice>& mes
     ////////////////////////////////////////////////////////////////////////////
     //                      Golden Generation
     ////////////////////////////////////////////////////////////////////////////
-    std::vector<int32_t> golden_output_int32(tile_size, 0);
+    std::vector<int32_t> golden_output_int32 = golden_single_tile_matmul_int8(input_0, input_1);
     std::vector<int8_t> golden_output(tile_size, 0);
-    // matmul
-    for (int x = 0; x < 32; x++) {
-        for (int y = 0; y < 32; y++) {
-            for (int z = 0; z < 32; z++) {
-                golden_output_int32[byte_tile_face_major_index(x, y)] +=
-                    (int32_t)input_0[byte_tile_face_major_index(z, y)] *
-                    (int32_t)input_1[byte_tile_face_major_index(x, z)];
-            }
-        }
-    }
     // clamping to int8
     for (int i = 0; i < 1024; i++) {
         if (golden_output_int32[i] > 127) {
@@ -229,13 +237,166 @@ bool single_tile_matmul_int8(const std::shared_ptr<distributed::MeshDevice>& mes
     return pass;
 }
 
+// Quasar port of single_tile_matmul_int8 on the Quasar kernel API, with an Int32 output as tt-llk's Quasar int8 matmul
+// tests use. Each fidelity phase multiplies int8 operands in full, so the LLK must program LoFi for them whatever
+// fidelity the kernel asks for.
+bool single_tile_matmul_int8_quasar(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device, MathFidelity fidelity) {
+    constexpr uint32_t tile_size = 32 * 32;  // one byte per Int8 datum
+    int8_t min = -5, max = 5;
+    std::vector<int8_t> input_0 = generate_uniform_int8(tile_size, min, max, 0 /*seed*/);
+    std::vector<int8_t> input_1 = generate_uniform_int8(tile_size, min, max, 1 /*different seed*/);
+    std::vector<int32_t> golden_int32 = golden_single_tile_matmul_int8(input_0, input_1);
+    std::vector<uint32_t> golden_output(golden_int32.size());
+    std::transform(golden_int32.begin(), golden_int32.end(), golden_output.begin(), int32_to_sign_mag_word);
+    convert_to_sign_mag(input_0);
+    convert_to_sign_mag(input_1);
+
+    auto input = [](const std::vector<int8_t>& data, const char* accessor) {
+        return llk::single_node_dfb::Input{
+            .data = pack_vector<uint32_t>(data),
+            .format = tt::DataFormat::Int8,
+            .num_tiles = 1,
+            .accessor = accessor,
+            .num_entries = 1};
+    };
+    std::vector<uint32_t> dest_buffer_data = llk::single_node_dfb::run(
+        *mesh_device,
+        {.name = "matmul_int8",
+         .inputs = {input(input_0, "in0"), input(input_1, "in1")},
+         .output = {.format = tt::DataFormat::Int32, .num_tiles = 1, .accessor = "out", .num_entries = 1},
+         .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/matmul_single_tile_quasar.cpp",
+         .hw_config = ComputeHardwareConfig{.fpu_math_fidelity = fidelity, .enable_32_bit_dest = true}});
+
+    size_t mismatches = 0;
+    for (size_t i = 0; i < tile_size; i++) {
+        if (dest_buffer_data[i] != golden_output[i] && mismatches++ < 8) {
+            log_info(tt::LogTest, "element {}: {} vs. golden {}", i, dest_buffer_data[i], golden_output[i]);
+        }
+    }
+    return mismatches == 0;
+}
+
+// in0 + in1 for one 32x32 int8 tile, element by element (the inputs and the output share the face-major order).
+std::vector<int32_t> golden_single_tile_add_int8(
+    const std::vector<int8_t>& input_0, const std::vector<int8_t>& input_1) {
+    std::vector<int32_t> golden(input_0.size());
+    std::transform(input_0.begin(), input_0.end(), input_1.begin(), golden.begin(), [](int8_t a, int8_t b) {
+        return static_cast<int32_t>(a) + static_cast<int32_t>(b);
+    });
+    return golden;
+}
+
+// Quasar, 32-bit Dest, in a kernel that unpacks to Dest: an Int8 FPU op (matmul or eltwise add), a Float16_b copy on
+// the SrcA route, then the same op again (see the kernels). The copy init sets unpacker 1 to Float16_b, so the second
+// op's init must give unpacker 1 the format of the Int8 operand it feeds to SrcB. Expected: both results are exact.
+bool single_tile_int8_op_around_bf16_copy_quasar(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    const char* name,
+    const char* compute_kernel,
+    const std::function<std::vector<int32_t>(const std::vector<int8_t>&, const std::vector<int8_t>&)>& golden_op) {
+    constexpr uint32_t tile_size = 32 * 32;
+    int8_t min = -5, max = 5;
+    std::vector<int8_t> input_0 = generate_uniform_int8(tile_size, min, max, 0 /*seed*/);
+    std::vector<int8_t> input_1 = generate_uniform_int8(tile_size, min, max, 1 /*different seed*/);
+    std::vector<int32_t> golden_int32 = golden_op(input_0, input_1);
+    std::vector<uint32_t> golden_one(golden_int32.size());
+    std::transform(golden_int32.begin(), golden_int32.end(), golden_one.begin(), int32_to_sign_mag_word);
+    std::vector<uint32_t> golden_output = golden_one;  // DST[0], then DST[2]
+    golden_output.insert(golden_output.end(), golden_one.begin(), golden_one.end());
+    convert_to_sign_mag(input_0);
+    convert_to_sign_mag(input_1);
+
+    // The copied tile is not packed; any Float16_b values do.
+    std::vector<uint32_t> bf16_tile(tile_size / 2, pack_two_bfloat16_into_uint32({bfloat16(1.5f), bfloat16(-2.0f)}));
+
+    auto int8_input = [](const std::vector<int8_t>& data, const char* accessor) {
+        return llk::single_node_dfb::Input{
+            .data = pack_vector<uint32_t>(data),
+            .format = tt::DataFormat::Int8,
+            .num_tiles = 1,
+            .accessor = accessor,
+            .num_entries = 1};
+    };
+    // The harness names the DFB of input i "in<i>_dfb". The Float16_b input (in2) is in the to-Dest mode, so the
+    // kernel unpacks to Dest (UnpackToDestEn); on a 32-bit Dest it still takes the SrcA route.
+    ComputeHardwareConfig::ComputeUnpackModes unpack_modes = {
+        {DFBSpecName{"in2_dfb"}, tt::tt_metal::UnpackMode::UnpackToDest}};
+    std::vector<uint32_t> dest_buffer_data = llk::single_node_dfb::run(
+        *mesh_device,
+        {.name = name,
+         .inputs =
+             {int8_input(input_0, "in0"),
+              int8_input(input_1, "in1"),
+              {.data = bf16_tile,
+               .format = tt::DataFormat::Float16_b,
+               .num_tiles = 1,
+               .accessor = "bf16_in",
+               .num_entries = 1}},
+         .output = {.format = tt::DataFormat::Int32, .num_tiles = 2, .accessor = "out", .num_entries = 2},
+         .compute_kernel = compute_kernel,
+         .hw_config = ComputeHardwareConfig{.enable_32_bit_dest = true, .unpack_modes = unpack_modes}});
+
+    if (dest_buffer_data.size() != golden_output.size()) {
+        log_error(tt::LogTest, "size mismatch: device {} vs. golden {}", dest_buffer_data.size(), golden_output.size());
+        return false;
+    }
+    size_t mismatches = 0;
+    for (size_t i = 0; i < golden_output.size(); i++) {
+        if (dest_buffer_data[i] != golden_output[i] && mismatches++ < 8) {
+            log_info(
+                tt::LogTest,
+                "DST[{}] element {}: {} vs. golden {}",
+                i < tile_size ? 0 : 2,
+                i % tile_size,
+                dest_buffer_data[i],
+                golden_output[i]);
+        }
+    }
+    if (mismatches != 0) {
+        log_error(tt::LogTest, "Total mismatches: {}/{}", mismatches, golden_output.size());
+    }
+    return mismatches == 0;
+}
+
 }  // namespace unit_tests::compute::matmul
 
 TEST_F(LLKMeshDeviceFixture, TensixTestSingleCoreSingleTileComputeMatmulInt8) {
     if (this->arch_ == ARCH::QUASAR) {
-        GTEST_SKIP() << "disabled due to hang on Quasar (tenstorrent/tt-metal#59923)";
+        GTEST_SKIP() << "Quasar runs QuasarMatmulInt8/LLKQuasarMatmulInt8Fixture instead";
     }
     ASSERT_TRUE(unit_tests::compute::matmul::single_tile_matmul_int8(this->devices_.at(0)));
 }
+
+class LLKQuasarMatmulInt8Fixture : public LLKQuasarMeshDeviceSingleCardFixture,
+                                   public testing::WithParamInterface<MathFidelity> {};
+
+TEST_P(LLKQuasarMatmulInt8Fixture, TensixTestSingleCoreSingleTileComputeMatmulInt8) {
+    ASSERT_TRUE(unit_tests::compute::matmul::single_tile_matmul_int8_quasar(this->devices_.at(0), GetParam()));
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixTestMatmulInt8AroundBf16CopyOn32BitDest) {
+    ASSERT_TRUE(unit_tests::compute::matmul::single_tile_int8_op_around_bf16_copy_quasar(
+        this->devices_.at(0),
+        "matmul_int8_around_bf16_copy",
+        "tests/tt_metal/tt_metal/test_kernels/compute/matmul_int8_around_bf16_copy_quasar.cpp",
+        unit_tests::compute::matmul::golden_single_tile_matmul_int8));
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixTestEltwiseAddInt8AroundBf16CopyOn32BitDest) {
+    ASSERT_TRUE(unit_tests::compute::matmul::single_tile_int8_op_around_bf16_copy_quasar(
+        this->devices_.at(0),
+        "eltwise_add_int8_around_bf16_copy",
+        "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_add_int8_around_bf16_copy_quasar.cpp",
+        unit_tests::compute::matmul::golden_single_tile_add_int8));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    QuasarMatmulInt8,
+    LLKQuasarMatmulInt8Fixture,
+    testing::Values(MathFidelity::LoFi, MathFidelity::HiFi4),
+    [](const testing::TestParamInfo<MathFidelity>& info) {
+        return info.param == MathFidelity::LoFi ? "LoFi" : "HiFi4";
+    });
 
 }  // namespace tt::tt_metal

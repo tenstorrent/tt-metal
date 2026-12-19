@@ -3,22 +3,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "all_to_all_dispatch_device_operation.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <vector>
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "cpp/ttnn/operations/ccl/shared_with_host/sharded_tensor_addr_gen.hpp"
 #include "cpp/ttnn/operations/ccl/sharding_addrgen_helper.hpp"
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "cpp/ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/sub_device.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <limits>
 
 namespace ttnn::operations::ccl {
@@ -317,7 +317,8 @@ tt::tt_metal::ProgramDescriptor build_dispatch_program_descriptor(
     log_debug(tt::LogOp, "directions: {}", common::stringify(directions));
 
     auto fabric_max_packet_size = tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
-    const auto l1_alignment = tt::tt_metal::hal::get_l1_alignment();
+    const auto l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(*mesh_device).node_local_mem_alignment();
 
     std::vector<uint32_t> reader_compile_time_args = {
         input_tensor_cb_id,
@@ -366,11 +367,11 @@ tt::tt_metal::ProgramDescriptor build_dispatch_program_descriptor(
         operation_attributes.impl == AllToAllTransferType::PageByPage ? 1u : 0u,
         linearized_mesh_coord,
     };
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(indices_tensor.buffer()).append_to(reader_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(mapping_tensor.buffer()).append_to(reader_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(reader_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(metadata_tensor.buffer()).append_to(reader_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(indices_tensor.mesh_tensor()).append_to(reader_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(mapping_tensor.mesh_tensor()).append_to(reader_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(reader_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(metadata_tensor.mesh_tensor()).append_to(reader_compile_time_args);
 
     const auto& writer_compile_time_args = reader_compile_time_args;
 
@@ -431,11 +432,11 @@ tt::tt_metal::ProgramDescriptor build_dispatch_program_descriptor(
 
         // Reader runtime args: positions 0..4 are Buffer*'s for BufferBinding fast-path.
         KernelDescriptor::RTArgList reader_rt_args;
-        reader_rt_args.push_back(input_tensor.buffer());
-        reader_rt_args.push_back(indices_tensor.buffer());
-        reader_rt_args.push_back(mapping_tensor.buffer());
-        reader_rt_args.push_back(output_tensor.buffer());
-        reader_rt_args.push_back(metadata_tensor.buffer());
+        reader_rt_args.push_back(input_tensor.mesh_tensor());
+        reader_rt_args.push_back(indices_tensor.mesh_tensor());
+        reader_rt_args.push_back(mapping_tensor.mesh_tensor());
+        reader_rt_args.push_back(output_tensor.mesh_tensor());
+        reader_rt_args.push_back(metadata_tensor.mesh_tensor());
         reader_rt_args.push_back((uint32_t)cross_device_semaphore.address());  // smuggled-rta-ok
         reader_rt_args.push_back(token_range_start);
         reader_rt_args.push_back(token_range_end);
@@ -481,11 +482,11 @@ tt::tt_metal::ProgramDescriptor build_dispatch_program_descriptor(
 
         KernelDescriptor::RTArgList writer_rt_args_builder;
         writer_rt_args_builder.reserve(writer_runtime_args.size());
-        writer_rt_args_builder.push_back(input_tensor.buffer());
-        writer_rt_args_builder.push_back(indices_tensor.buffer());
-        writer_rt_args_builder.push_back(mapping_tensor.buffer());
-        writer_rt_args_builder.push_back(output_tensor.buffer());
-        writer_rt_args_builder.push_back(metadata_tensor.buffer());
+        writer_rt_args_builder.push_back(input_tensor.mesh_tensor());
+        writer_rt_args_builder.push_back(indices_tensor.mesh_tensor());
+        writer_rt_args_builder.push_back(mapping_tensor.mesh_tensor());
+        writer_rt_args_builder.push_back(output_tensor.mesh_tensor());
+        writer_rt_args_builder.push_back(metadata_tensor.mesh_tensor());
         for (size_t i = 5; i < writer_runtime_args.size(); ++i) {
             writer_rt_args_builder.push_back(writer_runtime_args[i]);
         }

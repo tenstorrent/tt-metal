@@ -57,6 +57,20 @@ def test_regression_is_reported():
     )
 
 
+def test_a_coverage_miss_alone_is_skipped():
+    status, reason = verdict(exit_code=2, have_baseline=True, report_written=True)
+    assert status == "skipped"
+    assert "every point" in reason
+
+
+def test_a_coverage_miss_with_regressions_still_reports_them():
+    status, reason = verdict(
+        exit_code=2, have_baseline=True, report_written=True, regressions=3
+    )
+    assert status == "regressed"
+    assert "every point" in reason
+
+
 def test_pass_needs_a_baseline_and_a_report():
     assert verdict(exit_code=0, have_baseline=True, report_written=True)[0] == "clean"
 
@@ -77,7 +91,8 @@ def test_missing_report_is_skipped_not_clean():
 
 def test_regression_message_names_the_author_and_the_pr():
     text = build_text("regressed", [_ROW], _CTX)
-    assert "someone" in text
+    assert "Author: 𝘀𝗼𝗺𝗲𝗼𝗻𝗲" in text
+    assert "𝗦𝗽𝗲𝗲𝗱 𝘂𝗽 𝘁𝗵𝗲 𝗺𝗮𝘁𝗺𝘂𝗹" in text
     assert "/pull/123" in text
     assert "1 point(s) regressed" in text
 
@@ -118,13 +133,18 @@ def test_skipped_message_denies_the_green_check():
 
 def test_bullet_leads_with_the_marker():
     line = _describe(_ROW)
-    assert line.startswith("• TILE_LOOP L1_TO_L1")
+    assert line.startswith(":large_orange_circle: *TILE_LOOP* L1_TO_L1  +𝟲.𝟱𝟬%")
+
+
+def test_the_dot_grows_with_the_regression():
+    assert _describe(dict(_ROW, delta_pct="12")).startswith(":red_circle:")
+    assert _describe(dict(_ROW, delta_pct="1.5")).startswith(":large_yellow_circle:")
 
 
 def test_a_broadcast_in_the_pr_title_cannot_ping_the_channel():
     text = build_text("regressed", [_ROW], dict(_CTX, pr_title="<!channel> ship it"))
-    assert "<!channel>" not in text
-    assert "@channel" in text
+    assert "<!" not in text
+    assert "&lt;!" in text
 
 
 def test_payload_escapes_a_config_value_that_holds_a_quote(tmp_path, monkeypatch):
@@ -155,7 +175,10 @@ def test_payload_escapes_a_config_value_that_holds_a_quote(tmp_path, monkeypatch
 
     payload = json.loads(out.read_text())
     assert payload["channel"] == "C0TEST"
-    assert "newline" in payload["text"]
+    assert "newline" in payload["thread"]
+    assert payload["text"].endswith(
+        "*1 point(s) regressed, in 1 finding(s).* _Details in the thread._"
+    )
 
 
 def test_have_baseline_absent_reads_as_no_baseline(tmp_path, monkeypatch):
@@ -305,6 +328,11 @@ def _post(tmp_path, monkeypatch, exit_code, have_baseline="true", *extra):
         args + ["--channel", "C0TEST", "--out", str(tmp_path / "payload.json"), *extra]
     )
     return output.read_text()
+
+
+def test_a_pass_has_no_thread(tmp_path, monkeypatch):
+    _post(tmp_path, monkeypatch, "0")
+    assert "thread" not in json.loads((tmp_path / "payload.json").read_text())
 
 
 def test_post_pass_false_keeps_a_pass_out_of_slack(tmp_path, monkeypatch):

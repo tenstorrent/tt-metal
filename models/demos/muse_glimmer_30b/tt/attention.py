@@ -18,6 +18,7 @@ from models.demos.gemma4.tt.dram_sharded import TILE_SIZE, DramShardedLinear, ca
 from models.demos.muse_glimmer_30b.tt.common import (
     as_tt,
     decode_memcfg,
+    decode_norm_compute_config,
     is_decode,
     matmul_compute_config,
     norm_compute_config,
@@ -292,6 +293,7 @@ class MuseGlimmerAttention:
         self.matmul_cfg = matmul_compute_config(mesh_device)
         self.sdpa_cfg = sdpa_compute_config(mesh_device)
         self.rope_cfg = norm_compute_config(mesh_device)
+        self.decode_norm_cfg = decode_norm_compute_config(mesh_device)
 
         g = lambda k: state_dict[f"self_attn.{k}_proj.weight"]  # noqa: E731
         i = layer_idx
@@ -455,10 +457,16 @@ class MuseGlimmerAttention:
 
         # Per-head weightless norm in L1. No fp32 acc for decode (the fp32 config lowered paged-decode PCC).
         q = ttnn.rms_norm(
-            ttnn.to_memory_config(q, ttnn.L1_MEMORY_CONFIG), epsilon=a.rms_norm_eps, memory_config=ttnn.L1_MEMORY_CONFIG
+            ttnn.to_memory_config(q, ttnn.L1_MEMORY_CONFIG),
+            epsilon=a.rms_norm_eps,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            compute_kernel_config=self.decode_norm_cfg,
         )
         k = ttnn.rms_norm(
-            ttnn.to_memory_config(k, ttnn.L1_MEMORY_CONFIG), epsilon=a.rms_norm_eps, memory_config=ttnn.L1_MEMORY_CONFIG
+            ttnn.to_memory_config(k, ttnn.L1_MEMORY_CONFIG),
+            epsilon=a.rms_norm_eps,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            compute_kernel_config=self.decode_norm_cfg,
         )
 
         if self.uses_rope and rope is not None:

@@ -7,12 +7,13 @@
 #include <fmt/core.h>
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 namespace ttnn::operations::data_movement {
 
@@ -22,11 +23,15 @@ bool is_fast_path_input(const Tensor& t) {
 }
 
 tt::tt_metal::ShardSpec synthesize_fold_output_shard_spec(
-    const Tensor& input_tensor, tt::tt_metal::TensorMemoryLayout layout, uint32_t rows, uint32_t cols) {
+    const Tensor& input_tensor,
+    tt::tt_metal::TensorMemoryLayout layout,
+    uint32_t rows,
+    uint32_t cols,
+    tt::tt_metal::BufferType buffer_type) {
     // COL_MAJOR input now yields column-wise H/W CoreRangeSet (documented via fold COL_MAJOR H/W shrink test).
     auto* device = input_tensor.device();
     return common::synthesize_output_shard_spec(
-        device->compute_with_storage_grid_size(),
+        common::shard_synthesis_grid(device, buffer_type),
         static_cast<uint64_t>(rows),
         static_cast<uint64_t>(cols),
         layout,
@@ -127,8 +132,8 @@ Fold::spec_return_value_t Fold::compute_output_specs(
     ttnn::Shape output_shape = op_attr.collapse_output ? ttnn::Shape({1, 1, out_N * out_H * out_W, out_C})
                                                        : ttnn::Shape({out_N, out_H, out_W, out_C});
 
-    tt::tt_metal::MemoryConfig out_mem_config = input_tensor.memory_config();
-    if (input_tensor.is_sharded()) {
+    tt::tt_metal::MemoryConfig out_mem_config = op_attr.output_mem_config.value_or(input_tensor.memory_config());
+    if (!op_attr.output_mem_config.has_value() && input_tensor.is_sharded()) {
         const uint32_t patch_size = op_attr.stride_h * op_attr.stride_w;
         // Concrete spec → rescale (h/=patch, w*=patch); specless → synthesise via shared helper.
         tt::tt_metal::ShardSpec output_spec =
@@ -139,7 +144,12 @@ Fold::spec_return_value_t Fold::compute_output_specs(
                       s.shape[1] *= patch_size;
                       return s;
                   }()
-                : synthesize_fold_output_shard_spec(input_tensor, input_tensor.memory_config().memory_layout(), out_N * out_H * out_W, out_C);
+                : synthesize_fold_output_shard_spec(
+                      input_tensor,
+                      input_tensor.memory_config().memory_layout(),
+                      out_N * out_H * out_W,
+                      out_C,
+                      input_tensor.memory_config().buffer_type());
         out_mem_config = MemoryConfig(
             input_tensor.memory_config().memory_layout(), input_tensor.memory_config().buffer_type(), output_spec);
     }
@@ -163,9 +173,25 @@ namespace ttnn::prim {
 ttnn::operations::data_movement::Fold::tensor_return_value_t fold(
     const ttnn::Tensor& input_tensor, uint32_t stride_h, uint32_t stride_w, bool collapse_output) {
     using OperationType = ttnn::operations::data_movement::Fold;
-    auto operation_attributes = OperationType::operation_attributes_t{
-        .stride_h = stride_h, .stride_w = stride_w, .collapse_output = collapse_output};
-    auto tensor_args = OperationType::tensor_args_t{.input_tensor = input_tensor};
-    return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
+    const auto attributes = [&](const std::optional<tt::tt_metal::MemoryConfig>& mem_config) {
+        return OperationType::operation_attributes_t{
+            .stride_h = stride_h,
+            .stride_w = stride_w,
+            .collapse_output = collapse_output,
+            .output_mem_config = mem_config};
+    };
+    // Fold derives its output config from its input's, so the output config to check is the input's.
+    return ttnn::operations::data_movement::launch_with_aligned_shard_rows(
+        input_tensor,
+        input_tensor.memory_config(),
+        std::nullopt,
+        [&] {
+            return OperationType::compute_output_specs(
+                attributes(std::nullopt), OperationType::tensor_args_t{.input_tensor = input_tensor});
+        },
+        [&](const Tensor& input, const std::optional<tt::tt_metal::MemoryConfig>& explicit_mem_config) {
+            return ttnn::device_operation::launch<OperationType>(
+                attributes(explicit_mem_config), OperationType::tensor_args_t{.input_tensor = input});
+        });
 }
 }  // namespace ttnn::prim
