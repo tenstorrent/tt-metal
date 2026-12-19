@@ -5,20 +5,21 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/core_local_mem.h"
 #include "api/dataflow/endpoints.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t src_addr           = get_arg_val<uint32_t>(0);
-    uint32_t bank_id            = get_arg_val<uint32_t>(1);
-    uint32_t src_buffer_size    = get_arg_val<uint32_t>(2);
+    uint32_t src_addr           = get_arg(args::src_addr);
+    uint32_t bank_id            = get_arg(args::bank_id);
+    uint32_t src_buffer_size    = get_arg(args::src_buffer_size);
 
-    uint32_t local_addr         = get_arg_val<uint32_t>(3);
+    uint32_t local_addr         = get_arg(args::local_addr);
 
-    uint32_t dst_addr           = get_arg_val<uint32_t>(4);
-    uint32_t dst_noc_x_start    = get_arg_val<uint32_t>(5);
-    uint32_t dst_noc_y_start    = get_arg_val<uint32_t>(6);
-    uint32_t dst_noc_x_end      = get_arg_val<uint32_t>(7);
-    uint32_t dst_noc_y_end      = get_arg_val<uint32_t>(8);
-    uint32_t num_dests          = get_arg_val<uint32_t>(9);
+    uint32_t dst_addr           = get_arg(args::dst_addr);
+    uint32_t dst_noc_x_start    = get_arg(args::dst_noc_x_start);
+    uint32_t dst_noc_y_start    = get_arg(args::dst_noc_y_start);
+    uint32_t dst_noc_x_end      = get_arg(args::dst_noc_x_end);
+    uint32_t dst_noc_y_end      = get_arg(args::dst_noc_y_end);
+    uint32_t num_dests          = get_arg(args::num_dests);
 
     // Read src buffer into local L1 buffer
     constexpr auto bank_type = AllocatorBankType::DRAM;

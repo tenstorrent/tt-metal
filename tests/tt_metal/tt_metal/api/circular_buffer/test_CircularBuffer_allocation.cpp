@@ -44,6 +44,7 @@
 // Access to CircularBufferImpl::size(), local_buffer_indices(), etc.
 #include "impl/buffers/circular_buffer.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include "quasar_skip.hpp"
 
 using std::vector;
 using namespace tt::tt_metal;
@@ -81,6 +82,7 @@ void validate_cb_address(
 }
 
 TEST_F(MeshDeviceFixture, TensixTestCircularBuffersSequentiallyPlaced) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& device : this->devices_) {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
@@ -113,6 +115,7 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBuffersSequentiallyPlaced) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestCircularBufferSequentialAcrossAllCores) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& device : this->devices_) {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
@@ -165,6 +168,7 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBufferSequentialAcrossAllCores) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestValidCircularBufferAddress) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& device : this->devices_) {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
@@ -212,6 +216,7 @@ TEST_F(MeshDeviceFixture, TensixTestValidCircularBufferAddress) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestCircularBuffersAndL1BuffersCollision) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& mesh_device : this->devices_) {
         auto& cq = mesh_device->mesh_command_queue(0);
         distributed::MeshWorkload workload;
@@ -259,6 +264,7 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBuffersAndL1BuffersCollision) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestValidUpdateCircularBufferSize) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& device : this->devices_) {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
@@ -300,6 +306,7 @@ TEST_F(MeshDeviceFixture, TensixTestValidUpdateCircularBufferSize) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestInvalidUpdateCircularBufferSize) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& device : this->devices_) {
         auto& cq = device->mesh_command_queue(0);
         distributed::MeshWorkload workload;
@@ -338,6 +345,7 @@ TEST_F(MeshDeviceFixture, TensixTestInvalidUpdateCircularBufferSize) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestUpdateCircularBufferAddress) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& device : this->devices_) {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
@@ -381,6 +389,7 @@ TEST_F(MeshDeviceFixture, TensixTestUpdateCircularBufferAddress) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestCircularBufferBoundLater) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& device : this->devices_) {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
@@ -415,6 +424,7 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBufferBoundLater) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestUpdateCircularBufferAddressFromMeshTensor) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& mesh_device : this->devices_) {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
@@ -464,6 +474,7 @@ TEST_F(MeshDeviceFixture, TensixTestUpdateCircularBufferAddressFromMeshTensor) {
 // operator== compares total_size, globally_allocated_address, data_formats, page_sizes, tiles, and
 // shadow_global_buffer.
 TEST_F(MeshDeviceFixture, TensixTestSetGloballyAllocatedAddressFromMeshTensorMatchesBuffer) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& mesh_device : this->devices_) {
         CBConfig cb_config;
 
@@ -491,6 +502,7 @@ TEST_F(MeshDeviceFixture, TensixTestSetGloballyAllocatedAddressFromMeshTensorMat
 }
 
 TEST_F(MeshDeviceFixture, TensixTestSetGloballyAllocatedAddressAndTotalSizeFromMeshTensorMatchesBuffer) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& mesh_device : this->devices_) {
         CBConfig cb_config;
 
@@ -524,6 +536,7 @@ TEST_F(MeshDeviceFixture, TensixTestSetGloballyAllocatedAddressAndTotalSizeFromM
 }
 
 TEST_F(MeshDeviceFixture, TensixTestUpdateCircularBufferPageSize) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& device : this->devices_) {
         auto& cq = device->mesh_command_queue(0);
         distributed::MeshWorkload workload;
@@ -615,6 +628,7 @@ TEST_F(MeshDeviceFixture, TensixTestUpdateCircularBufferPageSize) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestDataCopyWithUpdatedCircularBufferConfig) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& device : this->devices_) {
         auto& cq = device->mesh_command_queue(0);
         distributed::MeshWorkload workload;
@@ -730,6 +744,7 @@ TEST_F(MeshDeviceFixture, TensixTestDataCopyWithUpdatedCircularBufferConfig) {
 // Replicates dispatch.cpp's CB config payload construction using
 // circular_buffers_unique_coreranges() and circular_buffers_on_corerange().
 TEST_F(MeshDispatchFixture, TensixTestCircularBufferConfigDispatchWithOverlappingCoreRanges) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     // The argmax factory creates:
     //   1. CB index 0 on cores0 with size0   (first core group)
     //   2. CB index 0 on cores1 with size1   (second core group, different size)

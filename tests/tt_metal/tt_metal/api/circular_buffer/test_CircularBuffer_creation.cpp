@@ -29,6 +29,7 @@
 #include <tt-umd/types/core_coordinates.hpp>
 
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include "quasar_skip.hpp"
 
 namespace tt {
 enum class DataFormat : uint8_t;
@@ -82,6 +83,7 @@ bool test_cb_config_written_to_core(
 }
 
 TEST_F(MeshDeviceFixture, TensixTestCreateCircularBufferAtValidIndices) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     CBConfig cb_config;
 
     CoreRange cr({0, 0}, {0, 1});
@@ -129,6 +131,7 @@ TEST_F(MeshDeviceFixture, TensixTestCreateCircularBufferAtValidIndices) {
 }
 
 TEST_F(MeshDeviceFixture, TestCreateCircularBufferAtInvalidIndex) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     CBConfig cb_config;
 
     EXPECT_ANY_THROW(CircularBufferConfig(cb_config.page_size, {{NUM_CIRCULAR_BUFFERS, cb_config.data_format}}));
@@ -146,6 +149,7 @@ TEST_F(MeshDeviceFixture, TestCreateCircularBufferAtInvalidIndex) {
 }
 
 TEST_F(MeshDeviceFixture, TestCreateCircularBufferWithMismatchingConfig) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     Program program = CreateProgram(*this->devices_[0]);
     CBConfig cb_config;
 
@@ -158,6 +162,7 @@ TEST_F(MeshDeviceFixture, TestCreateCircularBufferWithMismatchingConfig) {
 // CircularBufferConfig::operator== covers total_size, globally_allocated_address, data_formats, page_sizes, tiles,
 // and shadow_global_buffer.
 TEST_F(MeshDeviceFixture, TestCircularBufferConfigConstructorWithDataTypeMatchesDataFormat) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     CBConfig cb_config;
 
     const std::map<uint8_t, DataType> data_type_spec = {
@@ -181,6 +186,7 @@ TEST_F(MeshDeviceFixture, TestCircularBufferConfigConstructorWithDataTypeMatches
 }
 
 TEST_F(MeshDeviceFixture, TensixTestCreateCircularBufferAtOverlappingIndex) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     Program program = CreateProgram(*this->devices_[0]);
     CBConfig cb_config;
 
@@ -205,6 +211,7 @@ TEST_F(MeshDeviceFixture, TensixTestCreateCircularBufferAtOverlappingIndex) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestCreateCircularBufferWithTooManyPages) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     Program program = CreateProgram(*this->devices_[0]);
     CBConfig cb_config;
 
@@ -218,6 +225,7 @@ TEST_F(MeshDeviceFixture, TensixTestCreateCircularBufferWithTooManyPages) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestCreateCircularBufferOnOutOfRangeCores) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (auto& device : this->devices_) {
         auto& cq = device->mesh_command_queue(0);
         distributed::MeshWorkload workload;
@@ -256,6 +264,7 @@ CBDescriptor make_cb_descriptor(const CoreRangeSet& cr_set, uint8_t buffer_index
 
 // A program built from a ProgramDescriptor merges a CB's core ranges as CreateCircularBuffer does.
 TEST_F(MeshDispatchFixture, TensixTestCircularBufferFromDescriptorMergesCoreRanges) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     CBConfig cb_config;
     CoreRangeSet cr_set(std::vector<CoreRange>{CoreRange({0, 0}, {2, 0}), CoreRange({3, 0}, {4, 0})});
 
@@ -280,6 +289,7 @@ TEST_F(MeshDispatchFixture, TensixTestCircularBufferFromDescriptorMergesCoreRang
 // CB index 0 has a different size on two adjacent core groups, and the merged range of CB index 1 overlaps both.
 // Each core must still receive its own group's config for index 0.
 TEST_F(MeshDispatchFixture, TensixTestCircularBufferFromDescriptorWithOverlappingCoreRanges) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     CoreRangeSet cores0(CoreRange({0, 0}, {2, 0}));
     CoreRangeSet cores1(CoreRange({3, 0}, {4, 0}));
     CoreRangeSet all_cores(std::vector<CoreRange>{CoreRange({0, 0}, {2, 0}), CoreRange({3, 0}, {4, 0})});

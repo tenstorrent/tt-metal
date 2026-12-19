@@ -40,6 +40,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "multi_device_fixture.hpp"
+#include "quasar_skip.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/buffers/circular_buffer.hpp"
 #include "impl/program/program_impl.hpp"
@@ -176,8 +177,16 @@ TEST(DescriptorPatching, CPU_ResolvedBindings_EmptyAfterAddingCb_IsFalse) {
 // SECTION 2: Device integration tests
 // ============================================================================
 
+constexpr const char* kDescriptorPatchingIsGen1Only = "ProgramDescriptor patching is not supported on Quasar.";
+
 class DescriptorPatchingDeviceTest : public GenericMeshDeviceFixture {
 protected:
+    // The Quasar skip comes first, so that no mesh device is opened for a test that is then skipped.
+    void SetUp() override {
+        SKIP_ON_QUASAR(kDescriptorPatchingIsGen1Only);
+        GenericMeshDeviceFixture::SetUp();
+    }
+
     auto* device() { return get_mesh_device()->impl().get_devices()[0]; }
 };
 

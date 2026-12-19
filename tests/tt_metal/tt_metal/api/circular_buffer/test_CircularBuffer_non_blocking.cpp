@@ -27,6 +27,7 @@
 #include <tt_stl/span.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
+#include "quasar_skip.hpp"
 
 using namespace tt::tt_metal;
 
@@ -67,13 +68,14 @@ std::vector<uint32_t> generate_rt_args(
     rt_args.reserve(2 + n_cbs);
     rt_args.push_back(master_semaphore);
     rt_args.push_back(subordinate_semaphore);
-    std::transform(data_buffers.begin(), data_buffers.end(), std::back_inserter(rt_args), [](auto const& buffer) {
+    std::transform(data_buffers.begin(), data_buffers.end(), std::back_inserter(rt_args), [](const auto& buffer) {
         return buffer->address();
     });
     return rt_args;
 }
 
 TEST_F(MeshDeviceFixture, TensixTestCircularBufferNonBlockingAPIs) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     for (const auto& mesh_device : this->devices_) {
         auto& cq = mesh_device->mesh_command_queue(0);
         auto zero_coord = distributed::MeshCoordinate(0, 0);

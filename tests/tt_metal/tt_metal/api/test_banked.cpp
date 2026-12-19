@@ -12,7 +12,9 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -20,17 +22,19 @@
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "device_fixture.hpp"
 #include "gtest/gtest.h"
 #include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/stimulus.hpp"
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 
 using std::vector;
 using namespace tt::tt_metal;
@@ -57,7 +61,43 @@ struct BankedConfig {
 
 namespace local_test_functions {
 
-/// @brief Does Direct/Banked Reader --> CB --> Direct/Banked Writer on a single core
+// TensorSpec that describes a banked (interleaved) buffer of cfg.num_tiles pages of cfg.page_size_bytes each, so a
+// Metal 2.0 tensor binding gives the kernel the same TensorAccessor the legacy TensorAccessorArgs(buffer) did.
+// The element type is UINT32 only so the buffer is seen as raw page storage (one row of words per page); the
+// kernels move whole pages and never interpret the elements.
+TensorSpec make_banked_tensor_spec(const BankedConfig& cfg, BufferType buffer_type) {
+    const uint32_t num_pages = static_cast<uint32_t>(cfg.num_tiles);
+    const uint32_t page_size_words = static_cast<uint32_t>(cfg.page_size_bytes / sizeof(uint32_t));
+    auto page_config = PageConfig(Layout::ROW_MAJOR);
+    auto memory_config = MemoryConfig{TensorMemoryLayout::INTERLEAVED, buffer_type};
+    auto tensor_layout = TensorLayout(DataType::UINT32, page_config, memory_config);
+    return TensorSpec(Shape{num_pages, page_size_words}, tensor_layout);
+}
+
+// Wormhole/Blackhole pick the processor/noc through config_1xx; Quasar ignores it.
+// explicit_dfb_sync: the kernel drives its DFBs with explicit reserve/push/wait/pop (the banked kernels), so on Quasar
+// the DFB implicit sync is turned off for it. The direct kernels use the DFB-integrated NOC path on Quasar and keep
+// the default (implicit sync).
+DataMovementHardwareConfig make_dm_config(
+    tt::ARCH arch, DataMovementProcessor processor, NOC noc, bool explicit_dfb_sync) {
+    if (arch == tt::ARCH::QUASAR && explicit_dfb_sync) {
+        return DataMovementHardwareConfig{
+            .config_2xx =
+                DataMovementHardwareConfig::DataMovement2XXConfig{
+                    .disable_dfb_implicit_sync_for_all = true,
+                },
+        };
+    }
+    return DataMovementHardwareConfig{
+        .config_1xx =
+            DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = processor,
+                .noc = noc,
+            },
+    };
+}
+
+/// @brief Does Direct/Banked Reader --> DFB --> Direct/Banked Writer on a single core
 /// @param device
 /// @param test_config - Configuration of the test -- see struct
 /// @return
@@ -68,7 +108,6 @@ bool reader_cb_writer(
     const bool banked_writer) {
     bool pass = true;
 
-    const uint32_t cb_id = 0;
     ////////////////////////////////////////////////////////////////////////////
     //                      Application Setup
     ////////////////////////////////////////////////////////////////////////////
@@ -76,29 +115,27 @@ bool reader_cb_writer(
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
+    const tt::ARCH arch = mesh_device->arch();
 
     std::string reader_kernel_name;
     std::string writer_kernel_name;
     size_t input_page_size_bytes = 0;
     size_t output_page_size_bytes = 0;
-    std::vector<uint32_t> reader_runtime_args = {};
-    std::vector<uint32_t> writer_runtime_args = {};
     if (banked_reader) {
-        reader_kernel_name = "tests/tt_metal/tt_metal/test_kernels/dataflow/banked_reader.cpp";
+        reader_kernel_name = "tests/tt_metal/tt_metal/test_kernels/dataflow/banked_reader_2_0.cpp";
         input_page_size_bytes = cfg.page_size_bytes;
     } else {
-        reader_kernel_name = "tests/tt_metal/tt_metal/test_kernels/dataflow/direct_reader_unary.cpp";
+        reader_kernel_name =
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_reader_unary_2_0_named_args.cpp";
         input_page_size_bytes = cfg.size_bytes;
     }
 
     if (banked_writer) {
-        writer_kernel_name = "tests/tt_metal/tt_metal/test_kernels/dataflow/banked_writer.cpp";
+        writer_kernel_name = "tests/tt_metal/tt_metal/test_kernels/dataflow/banked_writer_2_0.cpp";
         output_page_size_bytes = cfg.page_size_bytes;
     } else {
-        writer_kernel_name = "tests/tt_metal/tt_metal/test_kernels/dataflow/direct_writer_unary.cpp";
+        writer_kernel_name =
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_writer_unary_2_0_named_args.cpp";
         output_page_size_bytes = cfg.size_bytes;
     }
 
@@ -124,89 +161,152 @@ bool reader_cb_writer(
         cfg.num_tiles,
         cfg.page_size_bytes,
         cfg.size_bytes);
-    CircularBufferConfig input_buffer_cb_config =
-        CircularBufferConfig(cfg.page_size_bytes, {{cb_id, cfg.l1_data_format}})
-            .set_page_size(cb_id, cfg.page_size_bytes);
-    CreateCircularBuffer(program_, cfg.logical_core, input_buffer_cb_config);
+
+    // A banked kernel reaches its buffer through a tensor binding, which needs a MeshTensor: wrap the buffer that was
+    // allocated above (same page size, buffer type and allocation direction as before) in one. The MeshTensor takes
+    // over the MeshBuffer, so from here on the buffers are used through input_mesh_buffer / output_mesh_buffer only.
+    std::optional<MeshTensor> input_tensor;
+    std::optional<MeshTensor> output_tensor;
+    if (banked_reader) {
+        input_tensor.emplace(
+            MeshTensor::from_buffer(std::move(*input_buffer), make_banked_tensor_spec(cfg, cfg.input_buffer_type)));
+    }
+    if (banked_writer) {
+        output_tensor.emplace(
+            MeshTensor::from_buffer(std::move(*output_buffer), make_banked_tensor_spec(cfg, cfg.output_buffer_type)));
+    }
+    const distributed::MeshBuffer& input_mesh_buffer = banked_reader ? input_tensor->mesh_buffer() : *input_buffer;
+    const distributed::MeshBuffer& output_mesh_buffer = banked_writer ? output_tensor->mesh_buffer() : *output_buffer;
+
+    const DFBSpecName DFB{"dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const TensorParamName SRC_TENSOR{"src_tensor"};
+    const TensorParamName DST_TENSOR{"dst_tensor"};
+
+    const uint32_t num_tiles = static_cast<uint32_t>(cfg.num_tiles);
+    const uint32_t tile_size_bytes = static_cast<uint32_t>(cfg.page_size_bytes);
+
+    // One-tile DFB between the reader and the writer (the legacy CircularBuffer was one page of page_size_bytes).
+    DataflowBufferSpec dfb_spec{
+        .unique_id = DFB,
+        .entry_size = tile_size_bytes,
+        .num_entries = 1,
+        .data_format_metadata = cfg.l1_data_format,
+    };
 
     bool input_is_dram = cfg.input_buffer_type == BufferType::DRAM;
     bool output_is_dram = cfg.output_buffer_type == BufferType::DRAM;
-    std::map<std::string, std::string> reader_defines = {
-        {"INTERFACE_WITH_L1", std::to_string((uint32_t)(not input_is_dram))}};
-    std::map<std::string, std::string> writer_defines = {
-        {"INTERFACE_WITH_L1", std::to_string((uint32_t)(not output_is_dram))}};
+    KernelSpec::CompilerOptions::Defines reader_defines;
+    reader_defines.emplace("INTERFACE_WITH_L1", std::to_string((uint32_t)(not input_is_dram)));
+    KernelSpec::CompilerOptions::Defines writer_defines;
+    writer_defines.emplace("INTERFACE_WITH_L1", std::to_string((uint32_t)(not output_is_dram)));
 
-    std::vector<uint32_t> reader_compile_time_args = {cb_id, uint32_t(input_buffer->page_size())};
-    tt::tt_metal::TensorAccessorArgs(input_buffer).append_to(reader_compile_time_args);
-    auto reader_kernel = CreateKernel(
-        program_,
-        reader_kernel_name,
-        cfg.logical_core,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::NOC_0,
-            .compile_args = reader_compile_time_args,
-            .defines = reader_defines});
-    std::vector<uint32_t> writer_compile_time_args = {cb_id, uint32_t(output_buffer->page_size())};
-    tt::tt_metal::TensorAccessorArgs(output_buffer).append_to(writer_compile_time_args);
-    auto writer_kernel = CreateKernel(
-        program_,
-        writer_kernel_name,
-        cfg.logical_core,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = NOC::NOC_1,
-            .compile_args = writer_compile_time_args,
-            .defines = writer_defines});
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = reader_kernel_name,
+        .num_threads = 1,
+        .compiler_options = {.defines = reader_defines},
+        .dfb_bindings = {ProducerOf(DFB, "out")},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_0, NOC::NOC_0, banked_reader),
+    };
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = writer_kernel_name,
+        .num_threads = 1,
+        .compiler_options = {.defines = writer_defines},
+        .dfb_bindings = {ConsumerOf(DFB, "in")},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_1, NOC::NOC_1, banked_writer),
+    };
+
+    ProgramSpec spec;
+    spec.name = "banked_reader_cb_writer";
+    spec.dataflow_buffers = {dfb_spec};
+
+    ProgramRunArgs run_args;
+    ProgramRunArgs::KernelRunArgs reader_run_args{.kernel = READER};
+    ProgramRunArgs::KernelRunArgs writer_run_args{.kernel = WRITER};
 
     if (banked_reader) {
-        reader_runtime_args = {(uint32_t)input_buffer->address(), (uint32_t)cfg.num_tiles};
+        reader_spec.tensor_bindings.push_back(KernelSpec::TensorBinding{
+            .tensor_parameter_name = SRC_TENSOR, .accessor_name = "src_tensor"});
+        reader_spec.runtime_arg_schema.runtime_arg_names = {"num_tiles"};
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = SRC_TENSOR, .spec = input_tensor->tensor_spec()});
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values, cfg.logical_core, {{"num_tiles", num_tiles}});
+        run_args.tensor_args.emplace(SRC_TENSOR, ProgramRunArgs::TensorArgument{*input_tensor});
     } else {
-        reader_runtime_args = {
-            (uint32_t)input_buffer->address(),
-            0,
-            (uint32_t)cfg.num_tiles,
-        };
+        // The whole buffer is one page in bank 0; the kernel walks it one tile at a time.
+        reader_spec.runtime_arg_schema.runtime_arg_names = {"src_addr", "src_bank_id", "num_tiles", "dram_page_stride"};
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            cfg.logical_core,
+            {{"src_addr", static_cast<uint32_t>(input_mesh_buffer.address())},
+             {"src_bank_id", 0u},
+             {"num_tiles", num_tiles},
+             {"dram_page_stride", tile_size_bytes}});
     }
     if (banked_writer) {
-        writer_runtime_args = {(uint32_t)output_buffer->address(), (uint32_t)cfg.num_tiles};
+        writer_spec.tensor_bindings.push_back(KernelSpec::TensorBinding{
+            .tensor_parameter_name = DST_TENSOR, .accessor_name = "dst_tensor"});
+        writer_spec.runtime_arg_schema.runtime_arg_names = {"num_tiles"};
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = DST_TENSOR, .spec = output_tensor->tensor_spec()});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values, cfg.logical_core, {{"num_tiles", num_tiles}});
+        run_args.tensor_args.emplace(DST_TENSOR, ProgramRunArgs::TensorArgument{*output_tensor});
     } else {
-        writer_runtime_args = {
-            (uint32_t)output_buffer->address(),
-            0,
-            (uint32_t)cfg.num_tiles,
-        };
+        // The whole buffer is one page in bank 0; the kernel walks it one tile at a time.
+        writer_spec.runtime_arg_schema.runtime_arg_names = {"dst_addr", "dst_bank_id", "num_tiles", "dram_page_stride"};
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            cfg.logical_core,
+            {{"dst_addr", static_cast<uint32_t>(output_mesh_buffer.address())},
+             {"dst_bank_id", 0u},
+             {"num_tiles", num_tiles},
+             {"dram_page_stride", tile_size_bytes}});
     }
+
+    spec.kernels = {reader_spec, writer_spec};
+    spec.work_units = {WorkUnitSpec{
+        .name = "main",
+        .kernels = {READER, WRITER},
+        .target_nodes = cfg.logical_core,
+    }};
+    Program program = Program(*mesh_device, spec);
+
+    run_args.kernel_run_args = {reader_run_args, writer_run_args};
+    program.set_program_run_args(run_args);
+    workload.add_program(device_range, std::move(program));
+
     ////////////////////////////////////////////////////////////////////////////
     //                      Compile and Execute Application
     ////////////////////////////////////////////////////////////////////////////
     auto input_packed =
         tt::test_utils::generate_uniform_random_vector<uint32_t>(0, 100, cfg.size_bytes / sizeof(uint32_t));
-    distributed::WriteShard(cq, input_buffer, input_packed, zero_coord, false);
-    SetRuntimeArgs(program_, reader_kernel, cfg.logical_core, reader_runtime_args);
-    SetRuntimeArgs(program_, writer_kernel, cfg.logical_core, writer_runtime_args);
+    slow_dispatch::WriteToBuffer(input_mesh_buffer, input_packed);
 
     distributed::EnqueueMeshWorkload(cq, workload, false);
+    distributed::Finish(cq);
     std::vector<uint32_t> reread_input_packed;
-    distributed::ReadShard(cq, reread_input_packed, input_buffer, zero_coord, false);
+    slow_dispatch::ReadFromBuffer(input_mesh_buffer, reread_input_packed);
 
     std::vector<uint32_t> output_packed;
-    distributed::ReadShard(cq, output_packed, output_buffer, zero_coord, false);
+    slow_dispatch::ReadFromBuffer(output_mesh_buffer, output_packed);
 
     pass &= (output_packed == input_packed);
 
     return pass;
 }
 
-/// @brief Does Interleaved Reader --> CB --> Datacopy --> CB --> Interleaved Writer --> on a single core
+/// @brief Does Interleaved Reader --> DFB --> Datacopy --> DFB --> Interleaved Writer --> on a single core
 /// @param device
 /// @param test_config - Configuration of the test -- see struct
 /// @return
 bool reader_datacopy_writer(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const BankedConfig& cfg) {
     bool pass = true;
 
-    const uint32_t input0_cb_index = 0;
-    const uint32_t output_cb_index = 16;
     ////////////////////////////////////////////////////////////////////////////
     //                      Application Setup
     ////////////////////////////////////////////////////////////////////////////
@@ -214,9 +314,7 @@ bool reader_datacopy_writer(const std::shared_ptr<distributed::MeshDevice>& mesh
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
+    const tt::ARCH arch = mesh_device->arch();
 
     distributed::DeviceLocalBufferConfig in_config{
         .page_size = cfg.page_size_bytes, .buffer_type = cfg.input_buffer_type, .bottom_up = false};
@@ -235,47 +333,87 @@ bool reader_datacopy_writer(const std::shared_ptr<distributed::MeshDevice>& mesh
         cfg.num_tiles,
         cfg.page_size_bytes,
         cfg.size_bytes);
-    CircularBufferConfig l1_input_cb_config =
-        CircularBufferConfig(cfg.page_size_bytes, {{input0_cb_index, cfg.l1_data_format}})
-            .set_page_size(input0_cb_index, cfg.page_size_bytes);
-    CreateCircularBuffer(program_, cfg.logical_core, l1_input_cb_config);
 
-    CircularBufferConfig l1_output_cb_config =
-        CircularBufferConfig(cfg.page_size_bytes, {{output_cb_index, cfg.l1_data_format}})
-            .set_page_size(output_cb_index, cfg.page_size_bytes);
-    CreateCircularBuffer(program_, cfg.logical_core, l1_output_cb_config);
+    // The banked kernels reach their buffers through tensor bindings, which need MeshTensors: wrap the buffers that
+    // were allocated above (same page size, buffer type and allocation direction as before). The MeshTensors take
+    // over the MeshBuffers, so from here on the buffers are used through the tensors only.
+    MeshTensor input_tensor =
+        MeshTensor::from_buffer(std::move(*input_buffer), make_banked_tensor_spec(cfg, cfg.input_buffer_type));
+    MeshTensor output_tensor =
+        MeshTensor::from_buffer(std::move(*output_buffer), make_banked_tensor_spec(cfg, cfg.output_buffer_type));
 
-    std::vector<uint32_t> reader_compile_time_args_dc = {input0_cb_index, uint32_t(input_buffer->page_size())};
-    tt::tt_metal::TensorAccessorArgs(input_buffer).append_to(reader_compile_time_args_dc);
-    auto reader_kernel = CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/banked_reader.cpp",
-        cfg.logical_core,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = NOC::RISCV_1_default,
-            .compile_args = reader_compile_time_args_dc});
+    const DFBSpecName INPUT_DFB{"input_dfb"};
+    const DFBSpecName OUTPUT_DFB{"output_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const TensorParamName SRC_TENSOR{"src_tensor"};
+    const TensorParamName DST_TENSOR{"dst_tensor"};
 
-    std::vector<uint32_t> writer_compile_time_args_dc = {output_cb_index, uint32_t(output_buffer->page_size())};
-    tt::tt_metal::TensorAccessorArgs(output_buffer).append_to(writer_compile_time_args_dc);
-    auto writer_kernel = CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/banked_writer.cpp",
-        cfg.logical_core,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = writer_compile_time_args_dc});
+    const uint32_t num_tiles = static_cast<uint32_t>(cfg.num_tiles);
+    const uint32_t tile_size_bytes = static_cast<uint32_t>(cfg.page_size_bytes);
 
-    vector<uint32_t> compute_kernel_args = {
-        uint(cfg.num_tiles),  // per_core_tile_cnt
-        false                 // use_dfbs
+    // One-tile input and output DFBs (the legacy CircularBuffers were one page of page_size_bytes each).
+    DataflowBufferSpec input_dfb_spec{
+        .unique_id = INPUT_DFB,
+        .entry_size = tile_size_bytes,
+        .num_entries = 1,
+        .data_format_metadata = cfg.l1_data_format,
     };
-    CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_copy.cpp",
-        cfg.logical_core,
-        ComputeConfig{.compile_args = compute_kernel_args});
+    DataflowBufferSpec output_dfb_spec{
+        .unique_id = OUTPUT_DFB,
+        .entry_size = tile_size_bytes,
+        .num_entries = 1,
+        .data_format_metadata = cfg.l1_data_format,
+    };
+
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/banked_reader_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ProducerOf(INPUT_DFB, "out")},
+        .tensor_bindings = {{.tensor_parameter_name = SRC_TENSOR, .accessor_name = "src_tensor"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles"}},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_1, NOC::RISCV_1_default, true),
+    };
+
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/banked_writer_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ConsumerOf(OUTPUT_DFB, "in")},
+        .tensor_bindings = {{.tensor_parameter_name = DST_TENSOR, .accessor_name = "dst_tensor"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles"}},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_0, NOC::RISCV_0_default, true),
+    };
+
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_copy_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ConsumerOf(INPUT_DFB, "in"), ProducerOf(OUTPUT_DFB, "out")},
+        .compile_time_args = {{"per_core_tile_cnt", num_tiles}},
+        .hw_config = ComputeHardwareConfig{},
+    };
+
+    WorkUnitSpec work_unit{
+        .name = "main",
+        .kernels = {READER, WRITER, COMPUTE},
+        .target_nodes = cfg.logical_core,
+    };
+
+    ProgramSpec spec{
+        .name = "banked_reader_datacopy_writer",
+        .kernels = {reader_spec, writer_spec, compute_spec},
+        .dataflow_buffers = {input_dfb_spec, output_dfb_spec},
+        .tensor_parameters =
+            {
+                {.unique_id = SRC_TENSOR, .spec = input_tensor.tensor_spec()},
+                {.unique_id = DST_TENSOR, .spec = output_tensor.tensor_spec()},
+            },
+        .work_units = {work_unit},
+    };
+    Program program = Program(*mesh_device, spec);
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Stimulus Generation
@@ -287,27 +425,33 @@ bool reader_datacopy_writer(const std::shared_ptr<distributed::MeshDevice>& mesh
     //                      Compile and Execute Appli   cation
     ////////////////////////////////////////////////////////////////////////////
 
-    distributed::WriteShard(cq, input_buffer, input_packed, zero_coord, false);
+    slow_dispatch::WriteToBuffer(input_tensor.mesh_buffer(), input_packed);
 
-    SetRuntimeArgs(
-        program_,
-        reader_kernel,
-        cfg.logical_core,
-        {
-            (uint32_t)input_buffer->address(),
-            (uint32_t)cfg.num_tiles,
-        });
-    SetRuntimeArgs(
-        program_,
-        writer_kernel,
-        cfg.logical_core,
-        {
-            (uint32_t)output_buffer->address(),
-            (uint32_t)cfg.num_tiles,
-        });
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = READER,
+            .runtime_arg_values =
+                MakeRuntimeArgsForSingleNode(cfg.logical_core, {{"num_tiles", num_tiles}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = WRITER,
+            .runtime_arg_values =
+                MakeRuntimeArgsForSingleNode(cfg.logical_core, {{"num_tiles", num_tiles}}),
+        },
+        ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
+    };
+    run_args.tensor_args = {
+        {SRC_TENSOR, ProgramRunArgs::TensorArgument{input_tensor}},
+        {DST_TENSOR, ProgramRunArgs::TensorArgument{output_tensor}},
+    };
+    program.set_program_run_args(run_args);
+    workload.add_program(device_range, std::move(program));
+
     distributed::EnqueueMeshWorkload(cq, workload, false);
+    distributed::Finish(cq);
     std::vector<uint32_t> dest_buffer_data;
-    distributed::ReadShard(cq, dest_buffer_data, output_buffer, zero_coord, false);
+    slow_dispatch::ReadFromBuffer(output_tensor.mesh_buffer(), dest_buffer_data);
     pass &= input_packed == dest_buffer_data;
 
     return pass;
@@ -353,6 +497,10 @@ TEST_F(MeshDeviceFixture, TensixTestSingleCoreMultiTileBankedDramReaderOnly) {
     for (auto& device : this->devices_) {
         BankedConfig test_config;
         auto num_banks = device->allocator()->get_num_banks(BufferType::DRAM);
+        if (num_banks < 2) {
+            GTEST_SKIP() << "Needs at least 2 DRAM banks (the test starts at num_banks / 2 tiles); this device has "
+                         << num_banks << ".";
+        }
         size_t num_tiles = num_banks / 2;
         size_t tile_increment = num_tiles;
         uint32_t num_iterations = 6;
@@ -406,6 +554,10 @@ TEST_F(MeshDeviceFixture, TensixTestSingleCoreMultiTileBankedDramWriterOnly) {
     for (auto& device : this->devices_) {
         BankedConfig test_config;
         auto num_banks = device->allocator()->get_num_banks(BufferType::DRAM);
+        if (num_banks < 2) {
+            GTEST_SKIP() << "Needs at least 2 DRAM banks (the test starts at num_banks / 2 tiles); this device has "
+                         << num_banks << ".";
+        }
         size_t num_tiles = num_banks / 2;
         size_t tile_increment = num_tiles;
         uint32_t num_iterations = 6;

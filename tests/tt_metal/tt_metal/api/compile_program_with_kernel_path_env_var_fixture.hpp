@@ -11,6 +11,8 @@
 #include <gtest/gtest.h>
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-logger/tt-logger.hpp>
 
 #include "device_fixture.hpp"
@@ -24,17 +26,31 @@ protected:
         }
 
         tt::tt_metal::UnitMeshAnyDispatchFixture::SetUp();
-        this->program_.emplace(tt::tt_metal::CreateProgram(this->device()));
     }
 
+    // Makes program_ a Metal 2.0 program with one data-movement kernel, built from kernel_file, on core (0, 0).
     void create_kernel(const std::string& kernel_file) {
-        tt::tt_metal::CoreCoord core(0, 0);
-        tt::tt_metal::CreateKernel(
-            *this->program_,
-            kernel_file,
-            core,
-            tt::tt_metal::DataMovementConfig{
-                .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = tt::tt_metal::NOC::RISCV_1_default});
+        using namespace tt::tt_metal;
+        const KernelSpecName KERNEL{"kernel"};
+        KernelSpec kernel_spec{
+            .unique_id = KERNEL,
+            .source = std::filesystem::path(kernel_file),
+            .num_threads = 1,
+            .hw_config =
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = DataMovementProcessor::RISCV_1,
+                            .noc = NOC::RISCV_1_default,
+                        },
+                },
+        };
+        ProgramSpec spec{
+            .name = "kernel_path",
+            .kernels = {kernel_spec},
+            .work_units = {{.name = "main", .kernels = {KERNEL}, .target_nodes = NodeCoord{0, 0}}},
+        };
+        this->program_.emplace(Program(this->device(), spec));
     }
 
     void setup_kernel_dir(const std::string& orig_kernel_file, const std::string& new_kernel_file) {

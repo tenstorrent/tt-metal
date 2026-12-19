@@ -8,6 +8,7 @@
 #include "tt-metalium/workload/legacy/host_api.hpp"
 #include "tt-metalium/execution/slow_dispatch.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include "quasar_skip.hpp"
 namespace tt::tt_metal {
 
 /**
@@ -100,6 +101,7 @@ static const std::vector<DataT> EXPECTED_RESULT = {WRAP_WRITE_VALUE, WRAP_WRITE_
  * Here, cb_reserve_back is implemented in compute kernel API while cb_wait_front is implemented in dataflow API.
  */
 TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingBlockingToWriter) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     auto mesh_device = devices_.at(0);
     auto& cq = mesh_device->mesh_command_queue(0);
     distributed::MeshWorkload workload;
@@ -141,6 +143,7 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingBlockingToWriter) {
  * Here, cb_reserve_back is implemented in dataflow API while cb_wait_front is implemented in Compute Kernel API.
  */
 TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingBlockingToCompute) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     auto mesh_device = devices_.at(0);
     auto& cq = mesh_device->mesh_command_queue(0);
     distributed::MeshWorkload workload;
@@ -202,6 +205,7 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingBlockingToCompute) {
  * 3. Reader asks for available pages, should be false.
  */
 TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingNonBlockingFront) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     static constexpr DataT SUCCESS_TOKEN = 0xC0FFEE;
 
     auto mesh_device = devices_.at(0);
@@ -256,6 +260,7 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingNonBlockingFront) {
  * 3. Writer asks if there's any reserable pages, should be false.
  */
 TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingNonBlockingBack) {
+    SKIP_ON_QUASAR("circular buffers are not supported on Quasar.");
     static constexpr DataT SUCCESS_TOKEN = 0xBABE;
 
     auto mesh_device = devices_.at(0);

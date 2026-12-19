@@ -15,8 +15,9 @@
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include "impl/kernels/kernel.hpp"
@@ -31,7 +32,42 @@ namespace tt::tt_metal {
 
 using CompilerIncludePathsTest = UnitMeshAnyDispatchFixture;
 
-// Verifies that DataMovementConfig::compiler_include_paths is honored by the JIT build:
+namespace test_compiler_include_paths_ns {
+
+const KernelSpecName kKernelName{"kernel"};
+
+// A Metal 2.0 program with one data-movement kernel on core (0, 0), built from the inline source kernel_src with
+// include_paths as its KernelSpec::CompilerOptions::include_paths.
+Program make_program(
+    distributed::MeshDevice& mesh_device,
+    const std::string& kernel_src,
+    const std::vector<std::filesystem::path>& include_paths) {
+    ProgramSpec spec{
+        .name = "compiler_include_paths",
+        .kernels = {KernelSpec{
+            .unique_id = kKernelName,
+            .source = KernelSpec::SourceCode{kernel_src},
+            .num_threads = 1,
+            .compiler_options = {.include_paths = include_paths},
+            // The processor and NOC are Wormhole/Blackhole settings; Quasar ignores them.
+            .hw_config =
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = DataMovementProcessor::RISCV_0,
+                            .noc = NOC::RISCV_0_default,
+                        },
+                },
+        }},
+        .work_units = {WorkUnitSpec{
+            .name = "main", .kernels = {kKernelName}, .target_nodes = NodeCoord{0, 0}}},
+    };
+    return Program(mesh_device, spec);
+}
+
+}  // namespace test_compiler_include_paths_ns
+
+// Verifies that KernelSpec::CompilerOptions::include_paths is honored by the JIT build:
 // the user-supplied directory is added as an `-I` flag, so a header placed there is
 // resolvable from the kernel source.
 TEST_F(CompilerIncludePathsTest, TensixCompilerIncludePathsAreHonoredByJitBuild) {
@@ -61,16 +97,8 @@ void kernel_main() {
 }
 )";
 
-    Program program = CreateProgram(this->device());
-
-    DataMovementConfig config{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::RISCV_0_default,
-        .compiler_include_paths = {include_dir},
-    };
-
     EXPECT_NO_THROW({
-        CreateKernelFromString(program, kernel_src, CoreCoord{0, 0}, config);
+        Program program = test_compiler_include_paths_ns::make_program(this->device(), kernel_src, {include_dir});
         program.impl().compile(&this->device());
     });
 
@@ -108,16 +136,9 @@ void kernel_main() {
 }
 )";
 
-    Program program = CreateProgram(this->device());
-
-    DataMovementConfig config{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::RISCV_0_default,
-        .compiler_include_paths = {relative_include_dir},
-    };
-
     EXPECT_NO_THROW({
-        CreateKernelFromString(program, kernel_src, CoreCoord{0, 0}, config);
+        Program program =
+            test_compiler_include_paths_ns::make_program(this->device(), kernel_src, {relative_include_dir});
         program.impl().compile(&this->device());
     });
 
@@ -127,16 +148,12 @@ void kernel_main() {
 // Relative paths that don't resolve to an existing directory must fail-fast at kernel
 // construction (rather than silently degrading at compile time).
 TEST_F(CompilerIncludePathsTest, TensixCompilerIncludePathsUnresolvedRelativePathThrows) {
-    Program program = CreateProgram(this->device());
-
-    DataMovementConfig config{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::RISCV_0_default,
-        .compiler_include_paths = {"this_directory_does_not_exist_anywhere_xyz123"},
-    };
-
     EXPECT_THROW(
-        { CreateKernelFromString(program, "void kernel_main() {}", CoreCoord{0, 0}, config); }, std::exception);
+        {
+            test_compiler_include_paths_ns::make_program(
+                this->device(), "void kernel_main() {}", {"this_directory_does_not_exist_anywhere_xyz123"});
+        },
+        std::exception);
 }
 
 // Two kernels identical in every respect except their compiler_include_paths must
@@ -145,24 +162,13 @@ TEST_F(CompilerIncludePathsTest, TensixCompilerIncludePathsUnresolvedRelativePat
 // at the same `#include` line, so the resulting binaries can semantically differ.
 TEST_F(CompilerIncludePathsTest, TensixCompilerIncludePathsAffectKernelHash) {
     // Absolute paths that don't need to exist (resolver passes them through unmodified).
-    Program program_a = CreateProgram(this->device());
-    DataMovementConfig config_a{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::RISCV_0_default,
-        .compiler_include_paths = {"/tmp/compiler_include_paths_test_path_a"},
-    };
-    auto handle_a = CreateKernelFromString(program_a, "void kernel_main() {}", CoreCoord{0, 0}, config_a);
+    Program program_a = test_compiler_include_paths_ns::make_program(
+        this->device(), "void kernel_main() {}", {"/tmp/compiler_include_paths_test_path_a"});
+    Program program_b = test_compiler_include_paths_ns::make_program(
+        this->device(), "void kernel_main() {}", {"/tmp/compiler_include_paths_test_path_b"});
 
-    Program program_b = CreateProgram(this->device());
-    DataMovementConfig config_b{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::RISCV_0_default,
-        .compiler_include_paths = {"/tmp/compiler_include_paths_test_path_b"},
-    };
-    auto handle_b = CreateKernelFromString(program_b, "void kernel_main() {}", CoreCoord{0, 0}, config_b);
-
-    auto kernel_a = program_a.impl().get_kernel(handle_a);
-    auto kernel_b = program_b.impl().get_kernel(handle_b);
+    auto kernel_a = program_a.impl().get_kernel_by_spec_name(test_compiler_include_paths_ns::kKernelName.get());
+    auto kernel_b = program_b.impl().get_kernel_by_spec_name(test_compiler_include_paths_ns::kKernelName.get());
 
     EXPECT_NE(kernel_a->compute_hash(), kernel_b->compute_hash())
         << "Kernels with different compiler_include_paths must produce different compute_hash() values";
@@ -209,25 +215,18 @@ void kernel_main() {
 )";
 
     auto compile_and_get_elf_path = [&]() -> fs::path {
-        Program program = CreateProgram(this->device());
-        DataMovementConfig config{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compiler_include_paths = {include_dir},
-        };
-        auto kernel_handle = CreateKernelFromString(program, kernel_src, CoreCoord{0, 0}, config);
+        Program program = test_compiler_include_paths_ns::make_program(this->device(), kernel_src, {include_dir});
         program.impl().compile(&this->device());
 
         const uint32_t tensix_core_type =
             MetalContext::instance().hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
         const uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
-        const int riscv_id = static_cast<std::underlying_type_t<DataMovementProcessor>>(DataMovementProcessor::RISCV_0);
+        // RISCV_0 on Wormhole/Blackhole; Quasar assigns the kernel a data-movement processor itself.
+        const auto kernel = program.impl().get_kernel_by_spec_name(test_compiler_include_paths_ns::kKernelName.get());
         const JitBuildState& build_state =
             this->device().impl().metal_context().build_env_manager().get_kernel_build_state(
-                this->device().build_id(), tensix_core_type, dm_class_idx, riscv_id);
-        const auto& kernels = program.impl().get_kernels(static_cast<uint32_t>(HalProgrammableCoreType::TENSIX));
-        const std::string full_kernel_name = kernels.at(kernel_handle)->get_full_kernel_name();
-        return build_state.get_target_out_path(full_kernel_name);
+                this->device().build_id(), tensix_core_type, dm_class_idx, kernel->get_kernel_processor_type(0));
+        return build_state.get_target_out_path(kernel->get_full_kernel_name());
     };
 
     // First compile: header has sentinel 0xC0DE.

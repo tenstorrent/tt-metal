@@ -6,6 +6,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/core_local_mem.h"
 #include "api/dataflow/endpoints.h"
+#include "experimental/kernel_args.h"
 
 /**
  * NOC APIs are prefixed w/ "ncrisc" (legacy name) but there's nothing NCRISC specific, they can be used on BRISC or
@@ -13,11 +14,11 @@
  * APIs explicit flushes need to be used since the calls are non-blocking
  * */
 void kernel_main() {
-    std::uint32_t dram_buffer_src_addr_base = get_arg_val<uint32_t>(0);
-    std::uint32_t src_dram_bank_id = get_arg_val<uint32_t>(1);
+    std::uint32_t dram_buffer_src_addr_base = get_arg(args::dram_buffer_src_addr_base);
+    std::uint32_t src_dram_bank_id = get_arg(args::src_dram_bank_id);
 
-    std::uint32_t l1_buffer_dst_addr_base = get_arg_val<uint32_t>(2);
-    std::uint32_t dram_buffer_size = get_arg_val<uint32_t>(3);
+    std::uint32_t l1_buffer_dst_addr_base = get_arg(args::l1_buffer_dst_addr_base);
+    std::uint32_t dram_buffer_size = get_arg(args::dram_buffer_size);
 
     std::uint32_t dram_buffer_src_addr = dram_buffer_src_addr_base;
 
