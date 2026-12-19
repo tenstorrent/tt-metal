@@ -111,6 +111,7 @@ class Prompt:
     split_expand = 0
     overlap_scatter = 0
     early_odd = 0
+    packet_headers = 0
     front_replica = 0
     front_half = False
     front_gate = False
@@ -207,6 +208,7 @@ class Prompt:
             "split_expand",
             "overlap_scatter",
             "early_odd",
+            "packet_headers",
             "front_replica",
             "front_half",
             "front_gate",
@@ -1366,6 +1368,11 @@ class Prompt:
                     moe=True,
                 )
                 sender.defines = [*sender.defines, ("NEMO_MOE_WINDOW", str(window))]
+                if self.packet_headers:
+                    assert self.packet_headers in (1, 2) and self.rows == 4096 and window == 128
+                    assert self.h == 16 and self.links == 2 and self.publish_rows == 4
+                    assert {(c.x, c.y) for c in self.senders}.isdisjoint((c.x, c.y) for c in self.helpers)
+                    sender.defines = [*sender.defines, ("NEMO_MOE_HEADERS", str(self.packet_headers))]
                 if self.early_odd:
                     sender.defines = [*sender.defines, ("NEMO_MOE_EARLY_ODD", str(self.early_odd))]
                 if timeline is not None and self.profile_sender:

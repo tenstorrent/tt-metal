@@ -1,4 +1,4 @@
-Current item: Validate tall B16 GDP and DSA projection combination without timing markers | Started 2026-12-19T04:36:06Z | Next: Read T4096 sender stalls and remaining FP32 stress controls | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Check HTTP scheduling and T4096 release residuals | Started 2026-12-19T04:44:21Z | Next: Compare shared W2 depth on the served decode path | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3389,3 +3389,43 @@ and another .064–.073 ms DSA. Integration .023 h vs .04 h,
 308+7 CPU tests, budget .09 h for device. The round-trip
 launcher test needed the normal explicit prefix slot count
 on its conversation case. Added it and kept the check.
+
+1797655009, T128, 25 s. For the second GDP mode the
+mixed layer 2 took 349.40 µs at depth 8 and 360.51,
+359.76, 358.80 at 32/33/34. For the first mode,
+358.50 vs 368.94/369.52/368.22. On BF16 layer 0 the
+best gain was only 1.51 µs. Reject larger depths.
+Full FP32 stress row 1 10208/10228, all 2244 after
+repeated histories. CPU .170 h. Initial four trajectories
+.350 h combined vs .18 h estimated, concurrent with device.
+GDP and expert agents finished at .65 h each and attention
+at .70 h, including CPU validation and handoff.
+
+#### 04:38 UTC. Expert sender publication
+
+1797654917, .026 device h, analysis .02 h. L5/27 total
+through last combine µs for all_late2 8899.6/8796.6,
+prefix32 7316.6/7046.2 and join64-late 7255.8/7128.5.
+All snapshots exact. At join64-late a sender window took
+115.93/128.69 µs mean excluding startup, with credit
+1.26/11.40, first heartbeat 9.25/10.08, second 14.80/12.39,
+pull 7.12/7.48, fence 8.68/9.24 and other publication
+74.82/78.10. Repeated header writes currently flush before
+every part of every row. At 128 packets/sender/window even
+100 cycles exposed per packet give 9.48 µs/window or
+8.2 ms/28 layers before masking by other stages. Aim to
+save 2–5 ms. Compare one header per inflight packet
+reusing after payload drain and immutable headers across
+the 256-row address cycle. Guard the 16-worker,
+128-row-window, two-link case. Estimate .14 h implementation
+and checks, .04 h device.
+
+The C++ sender simulator ran all 48 combinations of two header
+lifetimes, two links (ordinary and early odd), four ranks and
+2048/4096/6144-byte chunks under ASan and UBSan. It checked
+every send's addresses, distance, packet length, generation,
+count, payload offset, semaphore and acknowledgements over all
+4096 rows and 16 reuses. 308 CPU tests and 7 image tests passed.
+Implementation and checks took .075 h so far. Hardware pending.
+SWE100 entered the exclusive device queue's active slot at
+04:43:37 UTC on 6ff4361793c, job 1797655417.

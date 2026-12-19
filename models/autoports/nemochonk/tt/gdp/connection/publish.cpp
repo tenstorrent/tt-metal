@@ -246,22 +246,45 @@ void kernel_main() {
 #endif
         for (uint32_t offset = 0; offset < payload_bytes; offset += chunk) {
             uint32_t bytes = payload_bytes - offset < chunk ? payload_bytes - offset : chunk;
-            const uint64_t dst = safe_get_noc_addr(x, y, slot + offset, 0);
-            const uint64_t sem = safe_get_noc_addr(x, y, arrival, 0);
+#ifdef NEMO_MOE_HEADERS
+            // On the two *senders*, CB4 mirrors the address of each helper's
+            // receive ring. Only helpers receive payloads. Use the sender's
+            // private storage for disjoint packet headers. Heartbeats keep
+            // the two packet-pool entries and their blocking send.
+            static_assert(workers == 16 && links == 2 && NEMO_MOE_WINDOW == 128 && batch == 4 && payload_bytes == 8192);
+            static_assert(NEMO_MOE_HEADERS == 1 || NEMO_MOE_HEADERS == 2);
+            constexpr uint32_t parts = (payload_bytes + chunk - 1) / chunk;
+            constexpr uint32_t period = NEMO_MOE_HEADERS == 1 ? batch * links : workers * 16;
+            static_assert(chunk >= 2048 && chunk % 2048 == 0);
+            static_assert(period / links * parts * 2 * sizeof(PACKET_HEADER_TYPE) <= 16 * 4 * payload_bytes);
+            uint32_t packet = (i % period) / links * parts + offset / chunk;
+            auto data = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(get_write_ptr(4)) + 2 * packet;
+            volatile PACKET_HEADER_TYPE* pair[2] = {data, data + 1};
+            // Mode 1 rewrites only after the batch write barrier. Mode 2
+            // never rewrites: helper, slot, signal, size and direction
+            // repeat every 256 rows, including a partial last packet.
+            if (NEMO_MOE_HEADERS == 1 || i < period) {
+#else
+            auto& pair = hdr;
             noc_async_writes_flushed();
-            for (uint32_t j = 0; j < 2; ++j) {
-                bool long_route = ((i / links) & 1) == j;
-                hdr[j]->to_chip_multicast(
-                    tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(1 + long_route)});
-                hdr[j]->to_noc_fused_unicast_write_atomic_inc(
-                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst, sem, 1, true}, bytes);
+            {
+#endif
+                const uint64_t dst = safe_get_noc_addr(x, y, slot + offset, 0);
+                const uint64_t sem = safe_get_noc_addr(x, y, arrival, 0);
+                for (uint32_t j = 0; j < 2; ++j) {
+                    bool long_route = ((i / links) & 1) == j;
+                    pair[j]->to_chip_multicast(
+                        tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(1 + long_route)});
+                    pair[j]->to_noc_fused_unicast_write_atomic_inc(
+                        tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst, sem, 1, true}, bytes);
+                }
             }
             fwd.wait_for_empty_write_slot();
             fwd.send_payload_without_header_non_blocking_from_address(src + offset, bytes);
-            fwd.send_payload_flush_non_blocking_from_address((uint32_t)hdr[0], sizeof(PACKET_HEADER_TYPE));
+            fwd.send_payload_flush_non_blocking_from_address((uint32_t)pair[0], sizeof(PACKET_HEADER_TYPE));
             bwd.wait_for_empty_write_slot();
             bwd.send_payload_without_header_non_blocking_from_address(src + offset, bytes);
-            bwd.send_payload_flush_non_blocking_from_address((uint32_t)hdr[1], sizeof(PACKET_HEADER_TYPE));
+            bwd.send_payload_flush_non_blocking_from_address((uint32_t)pair[1], sizeof(PACKET_HEADER_TYPE));
         }
 #ifdef NEMO_BATCH_PUBLISH
         if (row + 1 == batch) {

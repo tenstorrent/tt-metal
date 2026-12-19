@@ -115,6 +115,15 @@ def schedules():
         "join-late": (dict(handoff, split_expand=2), 2, 128),
         "join64-late": (dict(handoff, split_expand=2, norm_prefix=64), 2, 128),
         **{
+            f"{base}-headers{mode}": (dict(handoff, **settings, packet_headers=mode), 2, 128)
+            for base, settings in (
+                ("prefix32", dict(norm_prefix=32)),
+                ("join64-late", dict(split_expand=2, norm_prefix=64)),
+                ("prefix32-fence8", dict(norm_prefix=32, overlap_scatter=2, early_odd=8)),
+            )
+            for mode in (1, 2)
+        },
+        **{
             f"{base}-peer{suffix}": (dict(handoff, **settings, peer_reads=split, **options), 2, 128)
             for base, settings in (
                 ("prefix32", dict(norm_prefix=32)),
