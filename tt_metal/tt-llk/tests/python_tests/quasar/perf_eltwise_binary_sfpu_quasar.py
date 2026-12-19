@@ -9,7 +9,7 @@ from helpers.llk_params import (
     ApproximationMode,
     MathOperation,
 )
-from helpers.param_config import parametrize
+from helpers.param_config import parametrize, select_perf_tile_sizes
 
 _PERF_AXES = dict(
     run_types=PERF_RUN_TYPES_QUASAR,
@@ -131,6 +131,38 @@ def test_perf_eltwise_binary_sfpu_bf16_rne_quasar(
     _func.test_eltwise_binary_sfpu_bf16_rne_quasar(
         mathop,
         unpack_to_dest,
+        _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
+        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
+    )
+
+
+_TILE_SIZE_PERF_SWEEP = {
+    **_func.TILE_SIZE_SWEEP,
+    "tile_dimensions": select_perf_tile_sizes(_func.TILE_SIZE_SWEEP["tile_dimensions"]),
+}
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **_TILE_SIZE_PERF_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_tile_sizes_quasar(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    tile_dimensions,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_tile_sizes_quasar(
+        formats,
+        dest_acc,
+        mathop,
+        tile_dimensions,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )
