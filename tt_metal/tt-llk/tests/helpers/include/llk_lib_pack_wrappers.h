@@ -11,7 +11,11 @@
 #include <cstdint>
 
 #include "llk_pack.h"
+// A test kernel that does not use pack untilize defines LLK_TEST_WRAPPERS_NO_PACK_UNTILIZE before this header, so that it does not link the pack untilize
+// writer (a kernel that links it turns the live-output skip of the pack API off).
+#ifndef LLK_TEST_WRAPPERS_NO_PACK_UNTILIZE
 #include "llk_pack_untilize.h"
+#endif
 #ifdef ARCH_BLACKHOLE
 #include "pack_harness_blocks.h"
 #endif
@@ -113,6 +117,7 @@ inline void _llk_pack_dest_init_wrapper_(const std::uint32_t face_r_dim = FACE_R
     _llk_pack_dest_init_<Dst, is_fp32_dest_acc_en, pack_mode>(face_r_dim, narrow_tile);
 }
 
+#ifndef LLK_TEST_WRAPPERS_NO_PACK_UNTILIZE
 template <
     std::uint32_t block_ct_dim,
     std::uint32_t full_ct_dim    = block_ct_dim,
@@ -154,6 +159,7 @@ inline void _llk_pack_untilize_uninit_wrapper_(
 {
     _llk_pack_untilize_uninit_();
 }
+#endif // LLK_TEST_WRAPPERS_NO_PACK_UNTILIZE
 
 #elif defined(ARCH_BLACKHOLE)
 
@@ -239,6 +245,7 @@ inline void _llk_pack_dest_init_wrapper_([[maybe_unused]] const std::uint32_t fa
     _llk_pack_dest_init_<Dst, is_fp32_dest_acc_en>();
 }
 
+#ifndef LLK_TEST_WRAPPERS_NO_PACK_UNTILIZE
 template <
     std::uint32_t block_ct_dim,
     std::uint32_t full_ct_dim    = block_ct_dim,
@@ -280,6 +287,7 @@ inline void _llk_pack_untilize_uninit_wrapper_(const std::uint32_t pack_src_form
 {
     _llk_pack_untilize_uninit_(pack_src_format);
 }
+#endif // LLK_TEST_WRAPPERS_NO_PACK_UNTILIZE
 
 #else
 #error "Unsupported architecture"

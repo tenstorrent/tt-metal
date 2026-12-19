@@ -47,6 +47,7 @@ inline void _llk_pack_hw_cleanup_configure_current_bank_()
  */
 inline void _llk_pack_hw_cleanup_poison_pack_ambient_()
 {
+    ckernel::packer::llk_pack_live_forget();
     namespace cfg      = hal::cfg;
     namespace sync     = hal::sync;
     namespace adc      = hal::counters::adc;

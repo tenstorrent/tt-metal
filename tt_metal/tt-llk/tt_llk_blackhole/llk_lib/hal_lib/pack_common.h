@@ -89,6 +89,7 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     constexpr auto Ch0 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg0];
     constexpr auto Ch1 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg1];
 
+    llk_pack_live_forget();
     // datum_size_in_bytes() as a nibble lookup: with the ternary chain GCC specializes the SETDMAREGs below per datum
     // size and moves the Float32 case out of line, a cold-fetch detour in every hw-configure.
     const std::uint32_t x_stride = (0x1124u >> ((pack_src_format & 0x3u) << 2)) & 0xfu;
@@ -276,6 +277,7 @@ inline void configure_pack(
     const bool partial_face                         = false,
     const std::uint32_t relu_config                 = 0)
 {
+    llk_pack_live_forget();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT(
         is_packer_to_L1_conversion_supported(static_cast<DataFormat>(pack_src_format & 0xF), static_cast<DataFormat>(pack_dst_format & 0xF)),
@@ -376,6 +378,7 @@ __attribute__((always_inline)) inline void reconfig_packer_data_format_impl(
     const std::uint32_t num_faces,
     const bool partial_face)
 {
+    llk_pack_live_forget();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT_BLOCK(llk_assert_pack_block_faces4 = num_faces == 4);
     LLK_ASSERT_BLOCK(llk_assert_pack_block_no_bfp = !IS_BFP_FORMAT(pack_dst_format));
@@ -436,21 +439,30 @@ __attribute__((always_inline)) inline void reconfig_packer_data_format_impl(
     }
 
     const bool is_fp8_e4m3 = (pack_dst_format & 0x1F) == static_cast<DataFormatType>(DataFormat::Fp8_e4m3);
-    cfg::write<cfg::Access::TensixCfgUnit, R1.Pac_LF8_4b_exp, cfg::Sec::S0>(is_fp8_e4m3 ? 1 : 0);
+    if constexpr (!(skip & LLK_PACK_RECONFIG_SKIP_PAC_LF8))
+    {
+        cfg::write<cfg::Access::TensixCfgUnit, R1.Pac_LF8_4b_exp, cfg::Sec::S0>(is_fp8_e4m3 ? 1 : 0);
+    }
 
     hal::scalar::set_low(hal::gpr<p_gpr_pack::TILE_HEADER>(), LOWER_HALFWORD(tile_size));
 
-    reconfigure_exp_threshold<is_fp32_dest_acc_en>(pack_output_dst_format);
+    if constexpr (!(skip & LLK_PACK_RECONFIG_SKIP_EXP_THRESHOLD))
+    {
+        reconfigure_exp_threshold<is_fp32_dest_acc_en>(pack_output_dst_format);
+    }
 
-    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg2::Dstacc, cfg::Sec::S0>(
-        is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format);
+    if constexpr (!(skip & LLK_PACK_RECONFIG_SKIP_DSTACC))
+    {
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg2::Dstacc, cfg::Sec::S0>(
+            is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format);
+    }
 
     // Set packer strides
-    if constexpr (size)
+    if constexpr (!(skip & LLK_PACK_RECONFIG_SKIP_STRIDES) && size)
     {
         set_packer_strides<PackMode::Default, false, true, false, is_fp32_dest_acc_en>(pack_output_src_format, tile_c_dim);
     }
-    else
+    else if constexpr (!(skip & LLK_PACK_RECONFIG_SKIP_STRIDES))
     {
         set_packer_strides<PackMode::Default, true, false, false, is_fp32_dest_acc_en>(pack_output_src_format, tile_c_dim);
     }
@@ -511,8 +523,12 @@ inline void reconfig_packer_data_format_and_state(
     }
     if constexpr (!size)
     {
-        pack_strides_width = datum_size_in_bytes(pack_src_format);
-        llk_pack_state_store<is_fp32_dest_acc_en && pack_strides_u2d<llk_pack_default_mode<skip>>>(LLK_PACK_RECONFIG_STATE());
+        if constexpr (!(skip & LLK_PACK_RECONFIG_SKIP_STRIDES))
+        {
+            pack_strides_width = datum_size_in_bytes(pack_src_format);
+        }
+        llk_pack_state_store<!(skip & LLK_PACK_RECONFIG_SKIP_STRIDES) && is_fp32_dest_acc_en && pack_strides_u2d<llk_pack_default_mode<skip>>>(
+            LLK_PACK_RECONFIG_STATE());
     }
 }
 

@@ -97,6 +97,7 @@ __attribute__((noinline)) void _llk_pack_fast_tilize_configure_addrmod_()
 
 __attribute__((noinline)) void _llk_pack_fast_tilize_load_replay_()
 {
+    ckernel::packer::llk_pack_live_forget();
     namespace fast_tilize_pack = hal_lib::fast_tilize_pack;
     namespace cfg              = hal::cfg;
     namespace sync             = hal::sync;
@@ -159,6 +160,7 @@ __attribute__((noinline)) void _llk_pack_fast_tilize_init_(
     [[maybe_unused]] const std::uint32_t num_faces = 4,
     const std::uint32_t pack_src_format            = static_cast<std::uint32_t>(DataFormat::Float16_b))
 {
+    ckernel::packer::llk_pack_live_forget();
     namespace cfg  = hal::cfg;
     namespace sync = hal::sync;
     namespace adc  = hal::counters::adc;
@@ -303,6 +305,7 @@ inline void _llk_pack_fast_tilize_uninit_(
     [[maybe_unused]] const std::uint32_t num_faces,
     const std::uint32_t pack_src_format = static_cast<std::uint32_t>(DataFormat::Float16_b))
 {
+    ckernel::packer::llk_pack_live_forget();
     if constexpr (is_fp32_dest_acc_en)
     {
         // Mirror of init: restore caller's pack_src_format via reconfig, which also

@@ -42,6 +42,7 @@ inline std::uint32_t custom_mm_pack_row_bytes(const std::uint32_t pack_src_forma
 template <CustomMmDestLayout layout = CustomMmDestLayout::Default>
 inline void _llk_pack_custom_mm_init_(const std::uint32_t pack_src_format)
 {
+    ckernel::packer::llk_pack_live_forget();
     namespace cfg      = hal::cfg;
     constexpr auto Ch0 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg0];
 
@@ -71,6 +72,7 @@ inline void _llk_pack_custom_mm_init_(const std::uint32_t pack_src_format)
 template <CustomMmDestLayout layout = CustomMmDestLayout::Default>
 inline void _llk_pack_custom_mm_uninit_(const std::uint32_t pack_src_format)
 {
+    ckernel::packer::llk_pack_live_forget();
     namespace cfg      = hal::cfg;
     constexpr auto Ch0 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg0];
 

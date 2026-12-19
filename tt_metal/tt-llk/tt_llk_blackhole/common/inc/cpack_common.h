@@ -350,6 +350,10 @@ constexpr std::uint32_t LLK_PACK_STATE_BYTE1_SHIFT  = 8;
 // inside the packer drain and sets LLK_PACK_PRE_WRITTEN, and a pack to it then writes none. 0: none. Every pack, per tile or
 // block, replaces or clears it.
 [[maybe_unused]] static std::uint32_t pack_pre_next = 0;
+// joint_sdpa with its mask CB: a push of 8+ tiles happened (llk_push_tiles); its reconfigures take the full form from then on.
+[[maybe_unused]] static bool pack_sdpa_long_push = false;
+// A push of this many tiles or more is joint_sdpa's k512 QK row.
+constexpr std::uint32_t LLK_PACK_SDPA_LONG_PUSH_TILES = 8;
 constexpr std::uint32_t LLK_PACK_PRE_WRITTEN        = 0x80000000u;
 inline void llk_pack_live_forget()
 {
@@ -449,6 +453,21 @@ struct llk_pack_lofi_api
 {
     static constexpr bool value = false;
 };
+// Specialized from the kernel's CB formats (llk_pack_common_api.h): in0 or in1 is 32 bit, which the unpackers read at twice the
+// bytes of a 16-bit operand.
+template <int api>
+struct llk_pack_in32_api
+{
+    static constexpr bool value = false;
+};
+
+// Specialized from the kernel's pack formats (llk_pack_common_api.h): every pack output is 32 bit.
+template <int api>
+struct llk_pack_out32_api
+{
+    static constexpr bool value = false;
+};
+
 // Only a kernel with a matmul API reaches the matmul contexts; dep, a template parameter of the caller, delays the lookup.
 template <std::uint32_t dep, int... id>
 constexpr bool llk_pack_matmul_any(std::integer_sequence<int, id...>)
@@ -485,6 +504,42 @@ struct llk_pack_shape_set
 };
 
 #pragma GCC diagnostic pop
+// the probe depends on dep, so it reads the marks of the whole kernel (at the end of the unit); a mark is set only where a matmul
+// header instantiates llk_pack_shape_set<N>, so the probe is false in a kernel without one
+template <int N, std::uint32_t dep, typename = decltype(llk_pack_shape_used(llk_pack_shape_tag<N + 0 * dep>{}))>
+constexpr bool llk_pack_shape_marked(int)
+{
+    return true;
+}
+template <int N, std::uint32_t dep>
+constexpr bool llk_pack_shape_marked(...)
+{
+    return false;
+}
+
+// A custom matmul (no MOP) at LoFi with a 32-bit operand or output keeps the early release: its math does not wait on it there.
+template <std::uint32_t dep>
+constexpr bool llk_pack_custom_early()
+{
+    return llk_pack_matmul_api<dep * 0 + 3>::value && llk_pack_lofi_api<dep * 0 + 1>::value &&
+           (llk_pack_in32_api<dep * 0 + 1>::value || llk_pack_out32_api<dep * 0 + 1>::value);
+}
+
+// A matmul kernel other than a norm one, whose unpackers bound it: at half sync with fp32 DEST or at LoFi an earlier pack start
+// costs them L1 grants. Only tall blocks lose them, so a kernel whose constant blocks are all not tall keeps the early start; at LoFi
+// a one-row block of two or more tiles (mark 9) loses them too.
+template <std::uint32_t dep>
+constexpr bool llk_pack_late_start(const bool is_fp32_dest_acc_en)
+{
+    return (is_fp32_dest_acc_en || llk_pack_lofi_api<dep * 0 + 1>::value) && llk_pack_matmul_kernel<dep>() && !llk_pack_norm_api<dep * 0 + 1>::value &&
+           !(llk_pack_shape_marked<5, dep>(0) && !llk_pack_shape_marked<6, dep>(0) &&
+             !(llk_pack_lofi_api<dep * 0 + 1>::value && llk_pack_shape_marked<9, dep>(0) && !llk_pack_shape_marked<11, dep>(0))) &&
+           !llk_pack_custom_early<dep>();
+}
+
+// The capability marker the tt-llk test shim tests for (pack_api_shim.h): llk_pack_late_start exists.
+#define LLK_PACK_LATE_START 1
+
 // Specialized by each header of a pack-thread SFPU init with its own id, 1 to llk_pack_sfpu_api_ids: a kernel that includes
 // one can run SFPU code on the pack thread.
 inline constexpr int llk_pack_sfpu_api_ids = 9;
@@ -581,6 +636,7 @@ inline constexpr PackMode llk_pack_default_mode = PackMode::Default;
 template <PackMode pack_mode = PackMode::Default, bool reconfigured = false, bool store_state = true, bool zero_ch1 = false, bool ch1_u2d = true>
 inline void set_packer_strides(const std::uint32_t pack_src_format, const std::uint32_t tile_c_dim)
 {
+    llk_pack_live_forget();
     std::uint32_t x_stride = datum_size_in_bytes(pack_src_format);
     // The state stores first: behind the config writes they wait for them.
     if constexpr (store_state)
@@ -639,6 +695,25 @@ inline void reconfigure_packer_l1_acc(const std::uint32_t pack_l1_acc)
     cfg_reg_rmw_tensix<PACK_GLOBAL_CFG_CTL_pack_disable_fast_tile_end_drain_RMW>(pack_l1_acc ? 1 : 0);
 }
 
+// The exponent threshold word for an output format (reconfigure_exp_threshold).
+template <bool is_fp32_dest_acc_en>
+constexpr std::uint32_t pack_exp_threshold_bits(const std::uint32_t pack_dst_format)
+{
+    // Workaround for HW bug: tenstorrent/budabackend#1394
+    // After early format conversion the exponent is EXP_B; packing to BFP-A uses EXP_A.
+    // Zero out values too small to represent in EXP_A.
+    //
+    // For a given EXP_B number to be representable in EXP_A, it must satisfy:
+    // EXP_BIAS_B = 127, EXP_BIAS_A = 15, and EXP_MIN_A = 1 - EXP_BIAS_A = -14
+    //   EXP_B - EXP_BIAS_B >= EXP_MIN_A
+    //   EXP_B - 127 >= -14
+    //   EXP_B >= 113
+    // The packer compares against threshold 113 and forces datums with EXP_B < 113 to zero.
+    const bool enable             = is_fp32_dest_acc_en && IS_BFP_A_FORMAT(pack_dst_format);
+    const std::uint32_t threshold = enable ? 113 : 0;
+    return (threshold << THCON_SEC0_REG1_Exp_threshold_SHAMT) | (static_cast<std::uint32_t>(enable) << THCON_SEC0_REG1_Exp_threshold_en_SHAMT);
+}
+
 /**
  * @brief Configure packer exponent thresholding for the current destination and output formats.
  *
@@ -651,44 +726,88 @@ inline void reconfigure_packer_l1_acc(const std::uint32_t pack_l1_acc)
  * @param pack_dst_format Pack output data format.
  */
 template <bool is_fp32_dest_acc_en>
+inline void reconfigure_exp_threshold(const std::uint32_t pack_dst_format);
+
+// The threshold word itself (pack_exp_threshold_bits), for a caller that knows it at compile time.
+inline void reconfigure_exp_threshold_word(const std::uint32_t bits)
+{
+    constexpr std::uint32_t THRESHOLD_RMW_MASK = THCON_SEC0_REG1_Exp_threshold_en_MASK | THCON_SEC0_REG1_Exp_threshold_MASK;
+
+    cfg_reg_rmw_tensix<THCON_SEC0_REG1_Exp_threshold_ADDR32, 0, THRESHOLD_RMW_MASK>(bits);
+}
+
+// The PCK_DEST_RD_CTRL word itself (pack_dest_rd_ctrl_bits), for a caller that knows it at compile time.
+inline void reconfigure_dest_rd_ctrl_word(const std::uint32_t bits)
+{
+    cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Read_32b_data_ADDR32, PCK_DEST_RD_CTRL_Read_32b_data_SHAMT, PCK_DEST_RD_CTRL_FIELDS_MASK>(bits);
+}
+
+template <bool is_fp32_dest_acc_en>
 inline void reconfigure_exp_threshold(const std::uint32_t pack_dst_format)
 {
-    bool enable             = false;
-    std::uint32_t threshold = 0;
-
-    // Workaround for HW bug: tenstorrent/budabackend#1394
-    if constexpr (is_fp32_dest_acc_en)
-    {
-        if (IS_BFP_A_FORMAT(pack_dst_format))
-        {
-            // After early format conversion the exponent is EXP_B; packing to BFP-A uses EXP_A.
-            // Zero out values too small to represent in EXP_A.
-            //
-            // For a given EXP_B number to be representable in EXP_A, it must satisfy:
-            // EXP_BIAS_B = 127, EXP_BIAS_A = 15, and EXP_MIN_A = 1 - EXP_BIAS_A = -14
-            //   EXP_B - EXP_BIAS_B >= EXP_MIN_A
-            //   EXP_B - 127 >= -14
-            //   EXP_B >= 113
-            // The packer compares against threshold 113 and forces datums with EXP_B < 113 to zero.
-            enable    = true;
-            threshold = 113;
-        }
-    }
-
     static_assert(
         THCON_SEC0_REG1_Exp_threshold_en_ADDR32 == THCON_SEC0_REG1_Exp_threshold_ADDR32,
         "THCON_SEC0_REG1_Exp_threshold_en and Exp_threshold must share ADDR32 for combined RMW");
 
     constexpr std::uint32_t THRESHOLD_RMW_MASK = THCON_SEC0_REG1_Exp_threshold_en_MASK | THCON_SEC0_REG1_Exp_threshold_MASK;
 
-    std::uint32_t threshold_rmw_data = (threshold << THCON_SEC0_REG1_Exp_threshold_SHAMT) | (enable << THCON_SEC0_REG1_Exp_threshold_en_SHAMT);
-
-    cfg_reg_rmw_tensix<THCON_SEC0_REG1_Exp_threshold_ADDR32, 0, THRESHOLD_RMW_MASK>(threshold_rmw_data);
+    cfg_reg_rmw_tensix<THCON_SEC0_REG1_Exp_threshold_ADDR32, 0, THRESHOLD_RMW_MASK>(pack_exp_threshold_bits<is_fp32_dest_acc_en>(pack_dst_format));
 }
+
+// Keep in sync with the branches of reconfig_packer_data_format_impl.
+// PCK_DEST_RD_CTRL for a packer input and output format (set_packer_config, reconfig_packer_data_format): bit 0 Read_32b_data,
+// 1 Read_unsigned, 2 Read_int8, 3 Round_10b_mant.
+template <bool is_fp32_dest_acc_en>
+constexpr std::uint32_t pack_dest_rd_ctrl_bits(const std::uint32_t pack_src_format, const std::uint32_t pack_dst_format)
+{
+    const bool is_32b_format = pack_src_format == to_underlying(DataFormat::Int32) || pack_src_format == to_underlying(DataFormat::UInt32) ||
+                               pack_src_format == to_underlying(DataFormat::Float32);
+    const bool is_int8_format = pack_src_format == to_underlying(DataFormat::Int8) || pack_src_format == to_underlying(DataFormat::UInt8);
+    const bool read_32b       = is_32b_format || is_fp32_dest_acc_en;
+    const bool read_int8      = !(is_fp32_dest_acc_en || is_32b_format) && is_int8_format;
+    const bool read_unsigned  = pack_dst_format == to_underlying(DataFormat::UInt8);
+    // Round to 10 bit mantissa from fp32 dest
+    const bool round_10b = (is_fp32_dest_acc_en && (pack_src_format == to_underlying(DataFormat::Float16))) ||
+                           (!IS_A_FORMAT(pack_src_format) && (pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3));
+    return static_cast<std::uint32_t>(read_32b) | (static_cast<std::uint32_t>(read_unsigned) << 1) | (static_cast<std::uint32_t>(read_int8) << 2) |
+           (static_cast<std::uint32_t>(round_10b) << 3);
+}
+
+constexpr bool pack_is_fp8_e4m3(const std::uint32_t pack_dst_format)
+{
+    return (pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3);
+}
+
+// ALU_FORMAT_SPEC_REG2_Dstacc for a packer input and output format (configure_pack, reconfig_packer_data_format).
+constexpr std::uint32_t pack_dstacc_format(const std::uint32_t pack_src_format, const std::uint32_t pack_dst_format)
+{
+    return pack_is_fp8_e4m3(pack_dst_format) ? to_underlying(DataFormat::Float16) : masked_data_format(pack_src_format);
+}
+
+// The reconfigure's global writes a kernel can drop (llk_pack_reconfig_data_format): those whose value is the same for every
+// pack CB, so hw_configure already wrote it and no reconfigure can change it. dest_rd_ctrl is not one: the run-time FP32 DEST
+// switch and fast tilize write it too.
+constexpr std::uint32_t LLK_PACK_RECONFIG_SKIP_PAC_LF8       = 2;
+constexpr std::uint32_t LLK_PACK_RECONFIG_SKIP_EXP_THRESHOLD = 4;
+constexpr std::uint32_t LLK_PACK_RECONFIG_SKIP_DSTACC        = 8;
+constexpr std::uint32_t LLK_PACK_RECONFIG_SKIP_STRIDES       = 16;
+// Every write, the drain included: the reconfigure is a no-op (llk_pack_reconfig_skip_all).
+constexpr std::uint32_t LLK_PACK_RECONFIG_SKIP_ALL = 32;
+// The capability marker the tt-llk test shim tests for (pack_api_shim.h), as LLK_PACK_LIVE_OUTPUT is for the live output.
+#define LLK_PACK_RECONFIG_SKIP_ALL_API 1
 // A header with stride writes of its own (other pack programs, custom matmul and SDPA packs) specializes its tag, so the
 // reconfigure keeps its stride write in that kernel.
 template <int tag>
 inline constexpr bool pack_strides_writer = false;
+// The output marks of the compute API's pack_reconfig_data_format (PACK_RECONFIG_MARK): LLK_PACK_MARK_BASE + the output id, or
+// LLK_PACK_MARK_BASE + LLK_PACK_MARK_RUNTIME for a run time one; and the strides tags of the tilize and untilize headers.
+constexpr int LLK_PACK_MARK_BASE    = 256;
+constexpr int LLK_PACK_MARK_RUNTIME = 0xFF;
+constexpr int LLK_PACK_TAG_UNTILIZE = 1;
+constexpr int LLK_PACK_TAG_TILIZE   = 5;
+// The pack_strides_writer tag of llk_pack_hw_cleanup, and the pack_init_writer tag of the 2.0 llk_pack_tile.
+constexpr int LLK_PACK_TAG_HW_CLEANUP      = 4;
+constexpr int LLK_PACK_TAG_INIT_2_0_WRITER = 2;
 // One list of the pack_strides_writer tags (1 to LLK_PACK_STRIDES_WRITER_TAGS). d is 0 through a template parameter of the caller
 // (static_cast<int>(dep) * 0), so the tags are read where the caller is instantiated, after the headers that specialize them.
 constexpr int LLK_PACK_STRIDES_WRITER_TAGS = 10;
@@ -726,6 +845,14 @@ inline constexpr bool pack_reconfig_u2d = true;
 template <DstSync>
 inline constexpr bool pack_size_mode = false;
 
+// Half sync, fp32 DEST and an unpack to DEST: a reconfigure whose writes the skip mask drops lets the pack start into the
+// unpack to DEST of the other half, so the reconfigure helpers gate it (gate = true) unless the caller waits for the unpacker.
+template <bool is_fp32_dest_acc_en, DstSync sync>
+constexpr bool llk_pack_reconfig_u2d_half()
+{
+    return is_fp32_dest_acc_en && sync == DstSync::SyncHalf && pack_reconfig_u2d<sync>;
+}
+
 constexpr bool llk_pack_out32(const unsigned char f)
 {
     return f == to_underlying(DataFormat::Float32) || f == to_underlying(DataFormat::Tf32) || f == to_underlying(DataFormat::Int32) ||
@@ -749,9 +876,238 @@ constexpr bool llk_pack_all_out32(const unsigned char (&pack_dst_format)[n])
 template <int>
 inline constexpr bool pack_reconfig_nc = false;
 
+// 0 no pack CB is 32 bit, 1 every one is, 2 both kinds.
+template <std::size_t n>
+constexpr int llk_pack_out32_kind(const unsigned char (&pack_dst_format)[n])
+{
+    bool w = false, o = false;
+    for (const unsigned char f : pack_dst_format)
+    {
+        if (f != to_underlying(DataFormat::Invalid))
+        {
+            (llk_pack_out32(f) ? w : o) = true;
+        }
+    }
+    return w ? (o ? 2 : 1) : 0;
+}
+
+// pack_init_writer<d + 2> (declared below), read where llk_pack_reconfig_skip is instantiated.
+template <int d>
+constexpr bool llk_pack_init_writer_2_linked();
+
+// The reconfigure's global writes that a kernel's pack formats keep constant (LLK_PACK_RECONFIG_SKIP_*), from the descriptor
+// arrays (constant in the JIT): a field with the same value for every pack CB was written by hw_configure, and no reconfigure
+// can change it. The strides stay where another stride writer is linked (fast tilize and untilize, pack_strides_writer tags).
+template <bool is_fp32_dest_acc_en, DstSync sync, std::size_t n, bool gate = true, typename S>
+constexpr std::uint32_t llk_pack_reconfig_skip(const S& pack_src_format, const unsigned char (&pack_dst_format)[n])
+{
+    std::uint32_t skip = LLK_PACK_RECONFIG_SKIP_PAC_LF8 | LLK_PACK_RECONFIG_SKIP_EXP_THRESHOLD | LLK_PACK_RECONFIG_SKIP_DSTACC | LLK_PACK_RECONFIG_SKIP_STRIDES;
+    bool any           = false;
+    std::uint32_t lf8 = 0, thr = 0, acc = 0, src0 = 0;
+    for (std::size_t i = 0; i < n; i++)
+    {
+        const std::uint32_t src = pack_src_format[i];
+        const std::uint32_t dst = pack_dst_format[i];
+        if (src == to_underlying(DataFormat::Invalid) || dst == to_underlying(DataFormat::Invalid))
+        {
+            continue;
+        }
+        const std::uint32_t v_lf8 = pack_is_fp8_e4m3(dst);
+        const std::uint32_t v_thr = pack_exp_threshold_bits<is_fp32_dest_acc_en>(masked_data_format(dst));
+        const std::uint32_t v_acc = pack_dstacc_format(src, dst);
+        if (!any)
+        {
+            any  = true;
+            lf8  = v_lf8;
+            thr  = v_thr;
+            acc  = v_acc;
+            src0 = masked_data_format(src);
+            continue;
+        }
+        if (v_lf8 != lf8)
+        {
+            skip &= ~LLK_PACK_RECONFIG_SKIP_PAC_LF8;
+        }
+        if (v_thr != thr)
+        {
+            skip &= ~LLK_PACK_RECONFIG_SKIP_EXP_THRESHOLD;
+        }
+        if (v_acc != acc)
+        {
+            skip &= ~LLK_PACK_RECONFIG_SKIP_DSTACC;
+        }
+        // Default-mode strides follow the packer input format alone.
+        if (masked_data_format(src) != src0)
+        {
+            skip &= ~LLK_PACK_RECONFIG_SKIP_STRIDES;
+        }
+    }
+    // Half sync, fp32 DEST and an unpack to DEST: the pack restarts sooner after a skipping reconfigure and loses L1 to the unpacker.
+    // hw cleanup (strides tag 4) and the 2.0 descriptor writers (init tag 2) leave fields the mask skips (Dstacc, threshold, LF8):
+    // mask 0 is the full reconfigure.
+    if (!any || (gate && llk_pack_reconfig_u2d_half<is_fp32_dest_acc_en, sync>()) || pack_strides_writer<static_cast<int>(n * 0) + LLK_PACK_TAG_HW_CLEANUP> ||
+        llk_pack_init_writer_2_linked<static_cast<int>(n * 0)>())
+    {
+        return 0;
+    }
+    // Fast tilize's fp32 path reconfigures through a Float16_b input with this mask, so Dstacc is written.
+    if (is_fp32_dest_acc_en && pack_fast_tilize_linked<sync>)
+    {
+        skip &= ~LLK_PACK_RECONFIG_SKIP_DSTACC;
+    }
+    if (pack_fast_tilize_linked<sync> || pack_fast_untilize_linked<sync> || llk_pack_any_strides_writer<static_cast<int>(n * 0)>())
+    {
+        skip &= ~LLK_PACK_RECONFIG_SKIP_STRIDES;
+    }
+    return skip;
+}
+
+// The whole reconfigure, its drain included, where every pack output has one format pair and face count and no partial
+// face: hw_configure wrote the same values and the other writers of those fields are other programs, which the stride
+// writers already exclude. Fast tilize writes a Float16_b input; the tile header register has no reader on Blackhole.
+template <bool is_fp32_dest_acc_en, DstSync sync, std::size_t n, bool gate = true, typename S>
+constexpr std::uint32_t llk_pack_reconfig_skip_all(
+    const S& pack_src_format,
+    const unsigned char (&pack_dst_format)[n],
+    const std::uint8_t (&pack_tile_num_faces)[n],
+    const std::uint8_t (&pack_partial_face)[n])
+{
+    constexpr std::uint32_t every =
+        LLK_PACK_RECONFIG_SKIP_PAC_LF8 | LLK_PACK_RECONFIG_SKIP_EXP_THRESHOLD | LLK_PACK_RECONFIG_SKIP_DSTACC | LLK_PACK_RECONFIG_SKIP_STRIDES;
+    const std::uint32_t skip = llk_pack_reconfig_skip<is_fp32_dest_acc_en, sync, n, gate>(pack_src_format, pack_dst_format);
+    if (skip != every || pack_fast_tilize_linked<sync>)
+    {
+        return skip;
+    }
+    bool any                 = false;
+    bool absent              = false;
+    std::uint32_t src0       = 0;
+    std::uint32_t dst0       = 0;
+    std::uint32_t num_faces0 = 0;
+    for (std::size_t i = 0; i < n; i++)
+    {
+        const std::uint32_t src = pack_src_format[i];
+        const std::uint32_t dst = pack_dst_format[i];
+        if (src == to_underlying(DataFormat::Invalid) || dst == to_underlying(DataFormat::Invalid))
+        {
+            absent = true;
+            continue;
+        }
+        if (pack_partial_face[i] != 0)
+        {
+            return skip;
+        }
+        if (!any)
+        {
+            any        = true;
+            src0       = src;
+            dst0       = dst;
+            num_faces0 = pack_tile_num_faces[i];
+            continue;
+        }
+        if (src != src0 || dst != dst0 || pack_tile_num_faces[i] != num_faces0)
+        {
+            return skip;
+        }
+    }
+    // hw_startup(icb, ocb) of an output with no CB on this core hw_configures the first valid output's formats with the default tile, four faces:
+    // for a block-float output that writes an exponent section of four faces, which only a reconfigure rewrites. With fewer faces the call is not a no-op.
+    if (any && absent && num_faces0 != TILE_NUM_FACES && IS_BFP_FORMAT(masked_data_format(dst0)))
+    {
+        return skip;
+    }
+    return any ? (skip | LLK_PACK_RECONFIG_SKIP_ALL) : skip;
+}
+
+// The exponent threshold word that every pack CB shares at the kernel's FP32 DEST mode, where llk_pack_reconfig_skip drops the threshold write
+// (shared). A reconfigure at the other mode (llk_pack_mask_ok false: the full reconfigure) writes that mode's word, and once the run time FP32
+// switch is back at the kernel's mode no masked or immediate reconfigure writes it again: the switch (llk_pack_wait_fp32_dest_acc) does.
+struct llk_pack_threshold_t
+{
+    bool shared;
+    std::uint32_t bits;
+};
+// The capability marker the tt-llk test shim tests for (pack_api_shim.h).
+#define LLK_PACK_SHARED_THRESHOLD_API 1
+
+template <bool is_fp32_dest_acc_en, DstSync sync, std::size_t n, typename S>
+constexpr llk_pack_threshold_t llk_pack_shared_threshold(const S& pack_src_format, const unsigned char (&pack_dst_format)[n])
+{
+    // gate = false is the mask of the unpack-gated forms with the u2d guard off: where the guard would give mask 0 the reconfigure writes the
+    // threshold itself, and an extra write here is the same word.
+    if ((llk_pack_reconfig_skip<is_fp32_dest_acc_en, sync, n, false>(pack_src_format, pack_dst_format) & LLK_PACK_RECONFIG_SKIP_EXP_THRESHOLD) == 0)
+    {
+        return {false, 0};
+    }
+    for (std::size_t i = 0; i < n; i++)
+    {
+        if (pack_src_format[i] != to_underlying(DataFormat::Invalid) && pack_dst_format[i] != to_underlying(DataFormat::Invalid))
+        {
+            return {true, pack_exp_threshold_bits<is_fp32_dest_acc_en>(masked_data_format(pack_dst_format[i]))};
+        }
+    }
+    return {false, 0};
+}
+
+// The PCK_DEST_RD_CTRL word that every pack CB shares at the kernel's FP32 DEST mode, where llk_pack_reconfig_skip_all drops the whole reconfigure
+// (shared). A reconfigure at the other mode (llk_pack_mask_ok false: the full reconfigure) writes that mode's Read_int8 and Round_10b_mant bits, and
+// once the run time FP32 switch is back at the kernel's mode no reconfigure writes them again; the switch itself writes only Read_32b_data, so the
+// switch (llk_pack_wait_fp32_dest_acc) writes the word. Where the reconfigure is not a no-op it writes dest_rd_ctrl itself.
+struct llk_pack_dest_rd_ctrl_t
+{
+    bool shared;
+    std::uint32_t bits;
+};
+
+// The capability marker the tt-llk test shim tests for (pack_api_shim.h).
+#define LLK_PACK_SHARED_DEST_RD_CTRL_API 1
+
+template <bool is_fp32_dest_acc_en, DstSync sync, std::size_t n, typename S>
+constexpr llk_pack_dest_rd_ctrl_t llk_pack_shared_dest_rd_ctrl(
+    const S& pack_src_format,
+    const unsigned char (&pack_dst_format)[n],
+    const std::uint8_t (&pack_tile_num_faces)[n],
+    const std::uint8_t (&pack_partial_face)[n])
+{
+    // gate = false is the mask of the unpack-gated forms with the u2d guard off: where the guard would give mask 0 the reconfigure writes
+    // dest_rd_ctrl itself, and an extra write here is the same word.
+    if ((llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, sync, n, false>(pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face) &
+         LLK_PACK_RECONFIG_SKIP_ALL) == 0)
+    {
+        return {false, 0};
+    }
+    for (std::size_t i = 0; i < n; i++)
+    {
+        if (pack_src_format[i] != to_underlying(DataFormat::Invalid) && pack_dst_format[i] != to_underlying(DataFormat::Invalid))
+        {
+            return {true, pack_dest_rd_ctrl_bits<is_fp32_dest_acc_en>(pack_src_format[i], pack_dst_format[i])};
+        }
+    }
+    return {false, 0};
+}
+
 // A header that writes the pack address modes, the X counter or a MOP of its own without the other-program mark specializes its tag.
 template <int tag>
 inline constexpr bool pack_init_writer = false;
+
+template <int d>
+constexpr bool llk_pack_init_writer_2_linked()
+{
+    return pack_init_writer<d + LLK_PACK_TAG_INIT_2_0_WRITER>;
+}
+
+// Where the skip masks (llk_pack_reconfig_skip*) hold: they assume hw_configure's values stay in every field that is the same for all pack CBs,
+// which is so only where the call's FP32 DEST flag is the one hw_configure used (kernel_dest_acc; the run time FP32 DEST switch writes only some of those
+// fields) and no hw cleanup or 2.0 descriptor writer ran (they configure fixed formats). Elsewhere the call takes mask 0, the full reconfigure.
+// One definition for the metal compute API (llk_pack_mask_ok) and the tt-llk test shim.
+template <bool is_fp32_dest_acc_en, bool kernel_dest_acc>
+constexpr bool llk_pack_mask_ok_at()
+{
+    constexpr int t = static_cast<int>(is_fp32_dest_acc_en) * 0;
+    return is_fp32_dest_acc_en == kernel_dest_acc && !pack_strides_writer<t + LLK_PACK_TAG_HW_CLEANUP> && !llk_pack_init_writer_2_linked<t>();
+}
+// The capability marker the tt-llk test shim tests for (pack_api_shim.h).
+#define LLK_PACK_MASK_OK_API 1
 
 // No other pack program, stride or init writer linked. dep: a template argument of the caller, so the tags are read at its
 // instantiation.
@@ -1019,6 +1375,8 @@ extern bool llk_assert_pack_block_faces4;
 extern bool llk_assert_pack_block_no_bfp;
 #endif
 
+// impl: the body, inlined both into the out-of-line form below and into a caller that needs no out-of-line copy.
+// size: LLK_SIZE_MODE, the branching dest_rd_ctrl writes and the strides through hw_configure's out-of-line copy.
 template <bool is_fp32_dest_acc_en, std::uint32_t skip = 0, bool size = false>
 __attribute__((always_inline)) inline void reconfig_packer_data_format_impl(
     const std::uint32_t pack_src_format,
@@ -1028,6 +1386,7 @@ __attribute__((always_inline)) inline void reconfig_packer_data_format_impl(
     const std::uint32_t num_faces,
     const bool partial_face)
 {
+    llk_pack_live_forget();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT_BLOCK(llk_assert_pack_block_faces4 = num_faces == 4);
     LLK_ASSERT_BLOCK(llk_assert_pack_block_no_bfp = !IS_BFP_FORMAT(pack_dst_format));
@@ -1058,30 +1417,40 @@ __attribute__((always_inline)) inline void reconfig_packer_data_format_impl(
         "(invariant violated; reduce mask should have been cleared via _llk_pack_reduce_mask_clear_). Please uncomment "
         "DEVICE_PRINT #2111 for debugging.");
 
-    dest_rd_ctrl_u dest_rd_ctrl;
-    dest_rd_ctrl.val = 0;
-
-    bool is_32b_format = pack_src_format == to_underlying(DataFormat::Int32) || pack_src_format == to_underlying(DataFormat::UInt32) ||
-                         pack_src_format == to_underlying(DataFormat::Float32);
-    bool is_int8_format = pack_src_format == to_underlying(DataFormat::Int8) || pack_src_format == to_underlying(DataFormat::UInt8);
-
-    dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_32b_data = is_32b_format || is_fp32_dest_acc_en;
-    dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_int8     = !(is_fp32_dest_acc_en || is_32b_format) && is_int8_format;
-
-    if (pack_dst_format == to_underlying(DataFormat::UInt8))
-    {
-        dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_unsigned = 1;
-    }
-    // Round to 10 bit mantissa from fp32 dest
-    if ((is_fp32_dest_acc_en && (pack_src_format == to_underlying(DataFormat::Float16))) ||
-        (!IS_A_FORMAT(pack_src_format) && (pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)))
-    {
-        dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Round_10b_mant = 1;
-    }
     // Read_int8 is what makes an Int8/UInt8 pack read 16-bit Dest datums as 8-bit integers, so a
     // reconfig onto or away from Int8/UInt8 must write it like the full configure does: the RMW
     // covers every dest_rd_ctrl field.
-    cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Read_32b_data_ADDR32, PCK_DEST_RD_CTRL_Read_32b_data_SHAMT, PCK_DEST_RD_CTRL_FIELDS_MASK>(dest_rd_ctrl.val);
+    if constexpr (skip == 0 || size)
+    {
+        // Mask 0 (the u2d gate among them) writes dest_rd_ctrl through these branches: the branch-free word costs its serial path a cycle.
+        // Keep in sync with pack_dest_rd_ctrl_bits (the branch-free word below and the immediate form).
+        dest_rd_ctrl_u dest_rd_ctrl;
+        dest_rd_ctrl.val = 0;
+
+        bool is_32b_format = pack_src_format == to_underlying(DataFormat::Int32) || pack_src_format == to_underlying(DataFormat::UInt32) ||
+                             pack_src_format == to_underlying(DataFormat::Float32);
+        bool is_int8_format = pack_src_format == to_underlying(DataFormat::Int8) || pack_src_format == to_underlying(DataFormat::UInt8);
+
+        dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_32b_data = is_32b_format || is_fp32_dest_acc_en;
+        dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_int8     = !(is_fp32_dest_acc_en || is_32b_format) && is_int8_format;
+
+        if (pack_dst_format == to_underlying(DataFormat::UInt8))
+        {
+            dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Read_unsigned = 1;
+        }
+        // Round to 10 bit mantissa from fp32 dest
+        if ((is_fp32_dest_acc_en && (pack_src_format == to_underlying(DataFormat::Float16))) ||
+            (!IS_A_FORMAT(pack_src_format) && (pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)))
+        {
+            dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Round_10b_mant = 1;
+        }
+        cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Read_32b_data_ADDR32, PCK_DEST_RD_CTRL_Read_32b_data_SHAMT, PCK_DEST_RD_CTRL_FIELDS_MASK>(dest_rd_ctrl.val);
+    }
+    else
+    {
+        cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Read_32b_data_ADDR32, PCK_DEST_RD_CTRL_Read_32b_data_SHAMT, PCK_DEST_RD_CTRL_FIELDS_MASK>(
+            pack_dest_rd_ctrl_bits<is_fp32_dest_acc_en>(pack_src_format, pack_dst_format));
+    }
 
     if (IS_BFP_FORMAT(pack_output_dst_format))
     {
@@ -1092,21 +1461,29 @@ __attribute__((always_inline)) inline void reconfig_packer_data_format_impl(
         TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, THCON_SEC0_REG1_Row_start_section_size_ADDR32);
     }
 
-    bool is_fp8_e4m3 = (pack_dst_format & 0x1F) == static_cast<DataFormatType>(DataFormat::Fp8_e4m3);
-    cfg_reg_rmw_tensix<THCON_SEC0_REG1_Pac_LF8_4b_exp_RMW>(is_fp8_e4m3);
+    if constexpr (!(skip & LLK_PACK_RECONFIG_SKIP_PAC_LF8))
+    {
+        cfg_reg_rmw_tensix<THCON_SEC0_REG1_Pac_LF8_4b_exp_RMW>(pack_is_fp8_e4m3(pack_dst_format));
+    }
 
     TT_SETDMAREG(0, LOWER_HALFWORD(tile_size), 0, LO_16(p_gpr_pack::TILE_HEADER));
 
-    reconfigure_exp_threshold<is_fp32_dest_acc_en>(pack_output_dst_format);
+    if constexpr (!(skip & LLK_PACK_RECONFIG_SKIP_EXP_THRESHOLD))
+    {
+        reconfigure_exp_threshold<is_fp32_dest_acc_en>(pack_output_dst_format);
+    }
 
-    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG2_Dstacc_RMW>(is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format);
+    if constexpr (!(skip & LLK_PACK_RECONFIG_SKIP_DSTACC))
+    {
+        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG2_Dstacc_RMW>(pack_dstacc_format(pack_src_format, pack_dst_format));
+    }
 
     // Set packer strides
-    if constexpr (size)
+    if constexpr (!(skip & LLK_PACK_RECONFIG_SKIP_STRIDES) && size)
     {
         set_packer_strides<PackMode::Default, false, true, false, is_fp32_dest_acc_en>(pack_output_src_format, tile_c_dim);
     }
-    else
+    else if constexpr (!(skip & LLK_PACK_RECONFIG_SKIP_STRIDES))
     {
         set_packer_strides<PackMode::Default, true, false, false, is_fp32_dest_acc_en>(pack_output_src_format, tile_c_dim);
     }
@@ -1167,8 +1544,346 @@ inline void reconfig_packer_data_format_and_state(
     }
     if constexpr (!size)
     {
+        if constexpr (!(skip & LLK_PACK_RECONFIG_SKIP_STRIDES))
+        {
+            pack_strides_width = datum_size_in_bytes(pack_src_format);
+        }
+        llk_pack_state_store<!(skip & LLK_PACK_RECONFIG_SKIP_STRIDES) && is_fp32_dest_acc_en && pack_strides_u2d<llk_pack_default_mode<skip>>>(
+            LLK_PACK_RECONFIG_STATE());
+    }
+}
+
+// The words the reconfigure leaves for one output, as set_packer_config, reconfig_packer_data_format and
+// set_packer_strides<Default> write them.
+constexpr std::uint32_t pack_cfg_format_word(const std::uint32_t pack_src_format, const std::uint32_t pack_dst_format)
+{
+    const std::uint32_t hw_src = pack_is_fp8_e4m3(pack_dst_format) ? to_underlying(DataFormat::Float16) : masked_data_format(pack_src_format);
+    return (1u << THCON_SEC0_REG1_Disable_zero_compress_SHAMT) | (masked_data_format(pack_dst_format) << THCON_SEC0_REG1_Out_data_format_SHAMT) |
+           (hw_src << THCON_SEC0_REG1_In_data_format_SHAMT);
+}
+
+constexpr bool pack_cfg_no_exp_section(const std::uint32_t pack_dst_format)
+{
+    return masked_data_format(pack_dst_format) == to_underlying(DataFormat::Lf8) || masked_data_format(pack_dst_format) == to_underlying(DataFormat::Int8);
+}
+
+constexpr std::uint32_t pack_cfg_ystride_word(const std::uint32_t pack_src_format)
+{
+    return (FACE_C_DIM * datum_size_in_bytes(pack_src_format)) << PCK0_ADDR_CTRL_XY_REG_0_Ystride_SHAMT;
+}
+
+constexpr std::uint32_t pack_cfg_zwstride_word(const std::uint32_t pack_src_format)
+{
+    const std::uint32_t x_stride = datum_size_in_bytes(pack_src_format);
+    return ((FACE_R_DIM * FACE_C_DIM * x_stride) << PCK0_ADDR_CTRL_ZW_REG_0_Zstride_SHAMT) |
+           ((TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * x_stride) << PCK0_ADDR_CTRL_ZW_REG_0_Wstride_SHAMT);
+}
+
+// Per config word, the bits the kernel's CBs set differently; the other stride writers leave strides no CB has (strides_full:
+// written whole, as the full reconfigure does). No ok under the unpack-to-DEST gate.
+struct llk_pack_reconfig_imm_t
+{
+    bool ok;
+    bool strides_full;
+    std::uint32_t format, section, lf8, threshold, dstacc, ystride, zwstride;
+};
+
+// compute_mpwi's CB format signature, by CB id: a UInt16 CB, one index format (UInt16 or UInt32) on a CB and a range of CBs, Float16_b on three.
+// If its CBs are renumbered the kernel takes the immediate reconfigure instead of the full one, which is correct for every kernel (the
+// forms differ in speed only).
+constexpr std::size_t LLK_PACK_MPWI_CBS             = 13; // the CBs the signature reads: ids 0 to 12
+constexpr std::size_t LLK_PACK_MPWI_UINT16_CB       = 3;
+constexpr std::size_t LLK_PACK_MPWI_INDEX_CB        = 6;
+constexpr std::size_t LLK_PACK_MPWI_INDEX_CBS_BEGIN = 8;
+constexpr std::size_t LLK_PACK_MPWI_INDEX_CBS_LAST  = 12;
+constexpr std::size_t LLK_PACK_MPWI_FLOAT16_B_CB_A  = 0;
+constexpr std::size_t LLK_PACK_MPWI_FLOAT16_B_CB_B  = 4;
+constexpr std::size_t LLK_PACK_MPWI_FLOAT16_B_CB_C  = 7;
+template <std::size_t n>
+constexpr bool llk_pack_mpwi_cbs(const unsigned char (&f)[n])
+{
+    if (n < LLK_PACK_MPWI_CBS)
+    {
+        return false;
+    }
+    constexpr std::uint32_t f16b = to_underlying(DataFormat::Float16_b);
+    const std::uint32_t idx      = f[LLK_PACK_MPWI_INDEX_CB];
+    bool ok                      = f[LLK_PACK_MPWI_UINT16_CB] == to_underlying(DataFormat::UInt16) &&
+              (idx == to_underlying(DataFormat::UInt16) || idx == to_underlying(DataFormat::UInt32)) && f[LLK_PACK_MPWI_FLOAT16_B_CB_A] == f16b &&
+              f[LLK_PACK_MPWI_FLOAT16_B_CB_B] == f16b && f[LLK_PACK_MPWI_FLOAT16_B_CB_C] == f16b;
+    for (std::size_t i = LLK_PACK_MPWI_INDEX_CBS_BEGIN; i <= LLK_PACK_MPWI_INDEX_CBS_LAST; i++)
+    {
+        ok = ok && f[i] == idx;
+    }
+    return ok;
+}
+
+template <bool is_fp32_dest_acc_en, DstSync sync, std::size_t n, bool gate = true, typename S>
+constexpr llk_pack_reconfig_imm_t llk_pack_reconfig_imm(
+    const S& pack_src_format, const unsigned char (&pack_dst_format)[n], const unsigned char (&pack_num_faces)[n], const unsigned char (&pack_partial_face)[n])
+{
+    llk_pack_reconfig_imm_t m {false, false, 0, 0, 0, 0, 0, 0, 0};
+    bool any    = false;
+    bool absent = false;
+    std::uint32_t f0 = 0, s0 = 0, l0 = 0, t0 = 0, a0 = 0, y0 = 0, z0 = 0, d0 = 0;
+    // Fast tilize and hw_cleanup leave configs no CB has: fast tilize's fp32 path reconfigures each output through a
+    // Float16_b input, hw_cleanup configures Float16_b to Float16_b. Those enter the masks as extra entries after the CBs.
+    constexpr std::uint32_t f16b  = to_underlying(DataFormat::Float16_b);
+    const bool ftz_fp32           = is_fp32_dest_acc_en && pack_fast_tilize_linked<sync>;
+    const bool cleanup            = pack_strides_writer<static_cast<int>(n * 0) + LLK_PACK_TAG_HW_CLEANUP>;
+    const std::size_t entries     = n + (ftz_fp32 ? n : 0) + (cleanup ? 1 : 0);
+    for (std::size_t e = 0; e < entries; e++)
+    {
+        const std::size_t i     = e < n ? e : (e < 2 * n && ftz_fp32 ? e - n : 0);
+        const bool canonical    = e == entries - 1 && cleanup;
+        const std::uint32_t src = canonical ? f16b : (e < n ? pack_src_format[i] : f16b);
+        const std::uint32_t dst = canonical ? f16b : pack_dst_format[i];
+        absent                  = absent || (e < n && (src == to_underlying(DataFormat::Invalid) || dst == to_underlying(DataFormat::Invalid)));
+        if (src == to_underlying(DataFormat::Invalid) || dst == to_underlying(DataFormat::Invalid) || (e >= n && !canonical && pack_src_format[i] == to_underlying(DataFormat::Invalid)))
+        {
+            continue;
+        }
+        const std::uint32_t faces   = canonical ? 4 : pack_num_faces[i];
+        const std::uint32_t partial = canonical ? 0 : pack_partial_face[i];
+        const std::uint32_t f = pack_cfg_format_word(src, dst);
+        // Word 0 after hw_configure on this output, and after a reconfigure to it (which writes it for block-float,
+        // Lf8 and Int8 outputs only).
+        const std::uint32_t s_hw = pack_cfg_no_exp_section(dst) ? 0 : (partial ? 1u : faces) << THCON_SEC0_REG1_Exp_section_size_SHAMT;
+        const std::uint32_t s_rc = IS_BFP_FORMAT(masked_data_format(dst)) ? faces << THCON_SEC0_REG1_Exp_section_size_SHAMT : s_hw;
+        const std::uint32_t l = std::uint32_t(pack_is_fp8_e4m3(dst)) << THCON_SEC0_REG1_Pac_LF8_4b_exp_SHAMT;
+        const std::uint32_t t = pack_exp_threshold_bits<is_fp32_dest_acc_en>(masked_data_format(dst));
+        const std::uint32_t a = pack_dstacc_format(src, dst) << ALU_FORMAT_SPEC_REG2_Dstacc_SHAMT;
+        const std::uint32_t y = pack_cfg_ystride_word(src);
+        const std::uint32_t z = pack_cfg_zwstride_word(src);
+        if (!any)
+        {
+            any = e < n;
+            f0 = f, s0 = s_hw, l0 = l, t0 = t, a0 = a, y0 = y, z0 = z, d0 = dst;
+        }
+        m.format |= f ^ f0;
+        m.section |= (s_hw ^ s0) | (s_rc ^ s0);
+        m.lf8 |= l ^ l0;
+        m.threshold |= t ^ t0;
+        m.dstacc |= a ^ a0;
+        m.ystride |= y ^ y0;
+        m.zwstride |= z ^ z0;
+    }
+    // An output with no CB on this core (an unused CB slot) hw_configures the first valid output's formats with the default tile, four faces: the
+    // section word it leaves differs from that of a block-float CB of fewer faces, which a reconfigure must then write.
+    if (any && absent)
+    {
+        const std::uint32_t s_absent = pack_cfg_no_exp_section(d0) ? 0 : (std::uint32_t(TILE_NUM_FACES) << THCON_SEC0_REG1_Exp_section_size_SHAMT);
+        m.section |= s_absent ^ s0;
+    }
+    m.ok = any;
+    // compute_mpwi keeps the full reconfigure; its 3x3 rows lose with it, but the
+    // window size is a kernel compile arg the LLK cannot see
+    if ((gate && llk_pack_reconfig_u2d_half<is_fp32_dest_acc_en, sync>()) || ((pack_fast_tilize_linked<sync> || cleanup) && llk_pack_mpwi_cbs(pack_dst_format)))
+    {
+        m.ok = false;
+        return m;
+    }
+    // Fast tilize, fast untilize and every stride writer (tag 4 is hw_cleanup) write the strides.
+    if (pack_fast_tilize_linked<sync> || pack_fast_untilize_linked<sync> || llk_pack_any_strides_writer<static_cast<int>(n * 0)>())
+    {
+        m.strides_full = true;
+    }
+    return m;
+}
+
+// The kernel's distinct (packer input, output, face count) triples: a run-time output's reconfigure picks its immediate
+// sequence among them (llk_pack_reconfig_data_format's table path); n above the capacity means too many to list.
+constexpr std::uint32_t LLK_PACK_RECONFIG_MAX_PROFILES = 8;
+struct llk_pack_reconfig_profiles_t
+{
+    std::uint32_t n;
+    std::uint8_t src[LLK_PACK_RECONFIG_MAX_PROFILES], dst[LLK_PACK_RECONFIG_MAX_PROFILES], faces[LLK_PACK_RECONFIG_MAX_PROFILES];
+};
+
+template <std::size_t n, typename S>
+constexpr llk_pack_reconfig_profiles_t llk_pack_reconfig_profiles(
+    const S& pack_src_format, const unsigned char (&pack_dst_format)[n], const unsigned char (&pack_num_faces)[n])
+{
+    llk_pack_reconfig_profiles_t p {0, {}, {}, {}};
+    for (std::size_t i = 0; i < n; i++)
+    {
+        if (pack_src_format[i] == to_underlying(DataFormat::Invalid) || pack_dst_format[i] == to_underlying(DataFormat::Invalid))
+        {
+            continue;
+        }
+        bool seen = false;
+        for (std::uint32_t k = 0; k < p.n && k < LLK_PACK_RECONFIG_MAX_PROFILES; k++)
+        {
+            seen = seen || (p.src[k] == pack_src_format[i] && p.dst[k] == pack_dst_format[i] && p.faces[k] == pack_num_faces[i]);
+        }
+        if (!seen)
+        {
+            if (p.n < LLK_PACK_RECONFIG_MAX_PROFILES)
+            {
+                p.src[p.n]   = pack_src_format[i];
+                p.dst[p.n]   = pack_dst_format[i];
+                p.faces[p.n] = pack_num_faces[i];
+            }
+            p.n++;
+        }
+    }
+    return p;
+}
+
+// The bits of mask in one config word, set to val's: one RMWCIB per byte the mask touches.
+template <std::uint32_t addr, std::uint32_t mask, std::uint32_t val>
+TT_ALWAYS_INLINE void pack_cfg_rmw_imm()
+{
+    if constexpr ((mask & 0xff) != 0)
+    {
+        TTI_RMWCIB0(mask & 0xff, val & mask & 0xff, addr);
+    }
+    if constexpr (((mask >> 8) & 0xff) != 0)
+    {
+        TTI_RMWCIB1((mask >> 8) & 0xff, ((val & mask) >> 8) & 0xff, addr);
+    }
+    if constexpr (((mask >> 16) & 0xff) != 0)
+    {
+        TTI_RMWCIB2((mask >> 16) & 0xff, ((val & mask) >> 16) & 0xff, addr);
+    }
+    if constexpr ((mask >> 24) != 0)
+    {
+        TTI_RMWCIB3(mask >> 24, (val & mask) >> 24, addr);
+    }
+}
+
+// reconfig_packer_data_format_and_state for a constant output: only the bits the kernel's formats change, as immediates.
+// dest_rd_ctrl is always written (the run-time FP32 DEST switch writes it too); the tile header GPR has no Blackhole reader.
+template <
+    bool is_fp32_dest_acc_en,
+    bool strides_full,
+    std::uint32_t format_mask,
+    std::uint32_t section_mask,
+    std::uint32_t lf8_mask,
+    std::uint32_t threshold_mask,
+    std::uint32_t dstacc_mask,
+    std::uint32_t ystride_mask,
+    std::uint32_t zwstride_mask,
+    std::uint32_t pack_src_format,
+    std::uint32_t pack_dst_format,
+    std::uint32_t num_faces>
+TT_ALWAYS_INLINE void reconfig_packer_data_format_imm_and_state()
+{
+    llk_pack_live_forget();
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT_BLOCK(llk_assert_pack_block_faces4 = num_faces == 4);
+    LLK_ASSERT_BLOCK(llk_assert_pack_block_no_bfp = !IS_BFP_FORMAT(masked_data_format(pack_dst_format)));
+    LLK_ASSERT(
+        is_packer_to_L1_conversion_supported(
+            static_cast<DataFormat>(masked_data_format(pack_src_format)), static_cast<DataFormat>(masked_data_format(pack_dst_format))),
+        "Unsupported packer to L1 conversion.");
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK | p_stall::THCON);
+    pack_cfg_rmw_imm<THCON_SEC0_REG1_Row_start_section_size_ADDR32 + 2, format_mask, pack_cfg_format_word(pack_src_format, pack_dst_format)>();
+    LLK_ASSERT(
+        is_pack_reads_per_xy_plane(1),
+        "reconfig_packer_data_format: pack_reads_per_xy_plane counter must be 1 before packer reconfig "
+        "(invariant violated; reduce mask should have been cleared via _llk_pack_reduce_mask_clear_).");
+    pack_cfg_rmw_imm<
+        PCK_DEST_RD_CTRL_Read_32b_data_ADDR32,
+        PCK_DEST_RD_CTRL_FIELDS_MASK,
+        pack_dest_rd_ctrl_bits<is_fp32_dest_acc_en>(pack_src_format, pack_dst_format) << PCK_DEST_RD_CTRL_Read_32b_data_SHAMT>();
+    if constexpr (IS_BFP_FORMAT(masked_data_format(pack_dst_format)))
+    {
+        pack_cfg_rmw_imm<
+            THCON_SEC0_REG1_Row_start_section_size_ADDR32,
+            section_mask & THCON_SEC0_REG1_Exp_section_size_MASK,
+            num_faces << THCON_SEC0_REG1_Exp_section_size_SHAMT>();
+    }
+    else if constexpr (pack_cfg_no_exp_section(pack_dst_format))
+    {
+        pack_cfg_rmw_imm<THCON_SEC0_REG1_Row_start_section_size_ADDR32, section_mask, 0>();
+    }
+    pack_cfg_rmw_imm<THCON_SEC0_REG1_Pac_LF8_4b_exp_ADDR32, lf8_mask, std::uint32_t(pack_is_fp8_e4m3(pack_dst_format)) << THCON_SEC0_REG1_Pac_LF8_4b_exp_SHAMT>();
+    pack_cfg_rmw_imm<THCON_SEC0_REG1_Exp_threshold_ADDR32, threshold_mask, pack_exp_threshold_bits<is_fp32_dest_acc_en>(masked_data_format(pack_dst_format))>();
+    pack_cfg_rmw_imm<ALU_FORMAT_SPEC_REG2_Dstacc_ADDR32, dstacc_mask, pack_dstacc_format(pack_src_format, pack_dst_format) << ALU_FORMAT_SPEC_REG2_Dstacc_SHAMT>();
+    if constexpr (strides_full)
+    {
+        set_packer_strides<PackMode::Default, true, false, false, is_fp32_dest_acc_en>(pack_src_format, TILE_C_DIM);
+    }
+    else
+    {
+        pack_cfg_rmw_imm<PCK0_ADDR_CTRL_XY_REG_0_Ystride_ADDR32, ystride_mask, pack_cfg_ystride_word(pack_src_format)>();
+        pack_cfg_rmw_imm<PCK0_ADDR_CTRL_ZW_REG_0_Zstride_ADDR32, zwstride_mask, pack_cfg_zwstride_word(pack_src_format)>();
+    }
+    TTI_SETADCXX(p_setadc::PAC, FACE_C_DIM - 1, 0x0);
+    if constexpr (strides_full || ystride_mask != 0 || zwstride_mask != 0)
+    {
         pack_strides_width = datum_size_in_bytes(pack_src_format);
-        llk_pack_state_store<is_fp32_dest_acc_en && pack_strides_u2d<llk_pack_default_mode<skip>>>(LLK_PACK_RECONFIG_STATE());
+    }
+    llk_pack_state_store<strides_full && is_fp32_dest_acc_en && pack_strides_u2d<llk_pack_default_mode<format_mask>>>(LLK_PACK_RECONFIG_STATE());
+}
+
+// The table path of a run-time output's reconfigure: where the immediate reconfigure is allowed and no SKIP_ALL applies, the output's
+// (packer input, output, face count) picks one of the kernel's profiles (llk_pack_reconfig_profiles) and the profile's immediates are
+// written. The arrays are the kernel's per-CB format arrays; mask_ok is llk_pack_mask_ok_at for the call, size_mode a kernel bound by
+// the kernel config buffer, which keeps the masked reconfigure.
+template <
+    bool is_fp32_dest_acc_en,
+    DstSync sync,
+    bool gate,
+    bool mask_ok,
+    bool size_mode,
+    auto& pack_src_format,
+    auto& pack_dst_format,
+    auto& pack_num_faces,
+    auto& pack_partial_face>
+constexpr bool llk_pack_reconfig_table_ok()
+{
+    constexpr llk_pack_reconfig_imm_t imm = llk_pack_reconfig_imm<is_fp32_dest_acc_en, sync, sizeof(pack_dst_format), gate>(
+        pack_src_format, pack_dst_format, pack_num_faces, pack_partial_face);
+    constexpr bool skip_all = (llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, sync, sizeof(pack_dst_format), gate>(
+                                   pack_src_format, pack_dst_format, pack_num_faces, pack_partial_face) &
+                               LLK_PACK_RECONFIG_SKIP_ALL) != 0;
+    constexpr llk_pack_reconfig_profiles_t prof = llk_pack_reconfig_profiles(pack_src_format, pack_dst_format, pack_num_faces);
+    return !size_mode && mask_ok && imm.ok && !skip_all && prof.n >= 1 && prof.n <= LLK_PACK_RECONFIG_MAX_PROFILES;
+}
+
+// The reconfigure of the profile k (or the next one) that equals (src, dst, faces): its immediates through
+// reconfig_packer_data_format_imm_and_state; false where no profile does.
+template <
+    bool is_fp32_dest_acc_en,
+    DstSync sync,
+    bool gate,
+    std::uint32_t k,
+    auto& pack_src_format,
+    auto& pack_dst_format,
+    auto& pack_num_faces,
+    auto& pack_partial_face>
+TT_ALWAYS_INLINE bool llk_pack_reconfig_table_case(const std::uint32_t src, const std::uint32_t dst, const std::uint32_t faces)
+{
+    constexpr llk_pack_reconfig_profiles_t prof = llk_pack_reconfig_profiles(pack_src_format, pack_dst_format, pack_num_faces);
+    if constexpr (k >= prof.n)
+    {
+        return false;
+    }
+    else
+    {
+        if (src == prof.src[k] && dst == prof.dst[k] && faces == prof.faces[k])
+        {
+            constexpr llk_pack_reconfig_imm_t imm = llk_pack_reconfig_imm<is_fp32_dest_acc_en, sync, sizeof(pack_dst_format), gate>(
+                pack_src_format, pack_dst_format, pack_num_faces, pack_partial_face);
+            reconfig_packer_data_format_imm_and_state<
+                is_fp32_dest_acc_en,
+                imm.strides_full,
+                imm.format,
+                imm.section,
+                imm.lf8,
+                imm.threshold,
+                imm.dstacc,
+                imm.ystride,
+                imm.zwstride,
+                prof.src[k],
+                prof.dst[k],
+                prof.faces[k]>();
+            return true;
+        }
+        return llk_pack_reconfig_table_case<is_fp32_dest_acc_en, sync, gate, k + 1, pack_src_format, pack_dst_format, pack_num_faces, pack_partial_face>(
+            src, dst, faces);
     }
 }
 
@@ -1185,6 +1900,7 @@ inline void configure_pack(
     const bool partial_face                         = false,
     const std::uint32_t relu_config                 = 0)
 {
+    llk_pack_live_forget();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT(
         is_packer_to_L1_conversion_supported(static_cast<DataFormat>(pack_src_format & 0xF), static_cast<DataFormat>(pack_dst_format & 0xF)),

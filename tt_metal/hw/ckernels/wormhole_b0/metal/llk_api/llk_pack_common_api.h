@@ -32,6 +32,11 @@ inline void llk_pack_wait_fp32_dest_acc(bool enable) {
 }
 
 /**
+ * Forget the live pack output (Blackhole's constant-output reconfigure skips a live one; here every reconfigure writes). A no op.
+ */
+inline void llk_pack_live_forget() {}
+
+/**
  * Configure the packer hardware for the given output operand.
  *
  * Face geometry (face_r_dim, num_faces), partial-face flag, narrow-tile flag and tile size are
@@ -231,6 +236,29 @@ inline void llk_pack_reconfig_data_format(const std::uint32_t old_output, const 
         (pack_dst_format[new_output_id] != (uint)DataFormat::Invalid)) {
         llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(new_output);
     }
+}
+
+/**
+ * llk_pack_reconfig_data_format for an output known at compile time (the constant call sites of pack_reconfig_data_format):
+ * here the same reconfigure as with the output at run time.
+ */
+template <bool is_fp32_dest_acc_en, std::uint32_t new_output>
+inline void llk_pack_reconfig_data_format_ct() {
+    llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(new_output);
+}
+
+/**
+ * llk_pack_reconfig_data_format(old_output, new_output) for a new output known at compile time: here the same call as with
+ * both outputs at run time. The first form takes old_output at run time, the second at compile time.
+ */
+template <bool is_fp32_dest_acc_en, std::uint32_t new_output>
+inline void llk_pack_reconfig_data_format_ct2(const std::uint32_t old_output) {
+    llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(old_output, new_output);
+}
+
+template <bool is_fp32_dest_acc_en, std::uint32_t old_output, std::uint32_t new_output>
+inline void llk_pack_reconfig_data_format_ct2() {
+    llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(old_output, new_output);
 }
 
 /**
