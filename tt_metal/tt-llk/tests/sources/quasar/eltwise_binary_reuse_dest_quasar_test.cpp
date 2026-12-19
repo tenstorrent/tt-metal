@@ -27,6 +27,9 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #include "llk_unpack_common.h"
 #include "llk_unpack_unary_operand.h"
 #include "params.h"
+#ifdef REUSE_DEST_AFTER_MXFP4_MATMUL
+#include "llk_unpack_matmul.h"
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -54,8 +57,51 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // Setup data valid scheme
         set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
 
+#ifdef REUSE_DEST_AFTER_PACKED_SRCB
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            // Phase 0 writes SrcB as MxFp4_2x_B, a packed register format, in both of its banks: two MxFp4 tiles go through Unpacker1 with that output
+            // format, each with its dvalid. The math thread releases both. No Dest or pack work is involved.
+            constexpr std::uint32_t PACKED_SRCB_WRITES = 2;
+            ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(tensor_shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+            _llk_unpack_hw_configure_<p_unpacr::UNP_B>(DataFormat::MxFp4_2x_B);
+            _llk_unpack_unary_operand_init_<p_unpacr::UNP_B, false /*TRANSPOSE_EN*/, false /*EN_32BIT_DEST*/>(
+                ckernel::trisc::BFD_ID_UNP1, tensor_shape, 1 /*num_tiles_per_unpack*/);
+            for (std::uint32_t k = 0; k < PACKED_SRCB_WRITES; k++)
+            {
+                _llk_unpack_unary_operand_<p_unpacr::UNP_B>(k, tensor_shape);
+            }
+        }
+#endif
+
+#ifdef REUSE_DEST_AFTER_MXFP4_MATMUL
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            // Phase 0: a real 2x MxFp4 matmul of one output tile with two K steps (A tiles 0, 1 times B tiles 0, 1). Its unpack writes SrcB as MxFp4_2x_B in both
+            // banks. Matmul flips the unpacker roles: operand A goes through Unpacker1 into SrcB, operand B through Unpacker0 into SrcA.
+            constexpr std::uint32_t MATMUL_KT = 2;
+            set_ttsync_enables<TRACK_ALL>(ckernel::TRISC_ID);
+            ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(tensor_shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+            ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape, L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
+            _llk_unpack_hw_configure_<p_unpacr::UNP_B>(DataFormat::MxFp4_2x_B);
+            _llk_unpack_hw_configure_<p_unpacr::UNP_A>(DataFormat::MxFp4_2x_B);
+            _llk_unpack_matmul_init_<false /*TRANSPOSE_EN*/>(
+                ckernel::trisc::BFD_ID_UNP1, ckernel::trisc::BFD_ID_UNP0, 1 /*ct_dim*/, 1 /*rt_dim*/, MATMUL_KT, tensor_shape, tensor_shape);
+            for (std::uint32_t k = 0; k < MATMUL_KT; k++)
+            {
+                _llk_unpack_matmul_(1 /*ct_dim*/, 1 /*rt_dim*/, MATMUL_KT, k /*start_l1_tile_idx_0*/, k /*start_l1_tile_idx_1*/, tensor_shape, tensor_shape);
+            }
+        }
+#endif
+
+#ifdef REUSE_DEST_AFTER_MXFP4_MATMUL_SRCA_ONLY
+        // Only unpacker 0 (SrcA) is configured back to the operand format; unpacker 1 keeps the MxFp4_2x_B output format the matmul gave it, so the retag of
+        // the reuse-Dest Elwadd runs with a packed unpacker 1 output format.
+        _llk_unpack_hw_configure_<p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_A_dst));
+#else
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
+#endif
 
         PROFILER_SYNC();
     }
@@ -98,7 +144,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
                 }
-                _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, TRANSPOSE_EN, IS_32B_DEST_EN, REUSE_DEST_TYPE>(
+                _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, TRANSPOSE_EN, IS_32B_DEST_EN, REUSE_DEST_TYPE, ELTWISE_BINARY_OP>(
                     bfd_phase2, tensor_shape, 1 /*num_tiles_per_unpack*/);
                 for (std::uint32_t i = 0; i < TILE_CNT; ++i)
                 {
@@ -119,6 +165,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_eltwise_unary_datacopy.h"
 #include "params.h"
 #include "tensor_shape.h"
+#ifdef REUSE_DEST_AFTER_MXFP4_MATMUL
+#include "llk_math_matmul.h"
+#endif
 
 using namespace ckernel;
 
@@ -143,6 +192,30 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
         }
+
+#ifdef REUSE_DEST_AFTER_PACKED_SRCB
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            // Phase 0: release the two SrcB writes of the unpack thread (one dvalid each).
+            _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(2);
+        }
+#endif
+
+#ifdef REUSE_DEST_AFTER_MXFP4_MATMUL
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            // Phase 0: the 2x MxFp4 matmul with two K steps. Its Dest section goes to the pack thread, which packs it to L1 before the test proper.
+            constexpr std::uint32_t MATMUL_KT = 2;
+            _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(DataFormat::MxFp4_2x_B, DataFormat::MxFp4_2x_B);
+            _llk_math_matmul_init_<MathFidelity::LoFi, false /*ENABLE_DIRECT_INDEXING*/, true /*ENABLE_2X_FORMAT*/>(
+                DataFormat::MxFp4_2x_B, DataFormat::MxFp4_2x_B, 1 /*ct_dim*/, 1 /*rt_dim*/, tensor_shape, tensor_shape);
+            for (std::uint32_t k = 0; k < MATMUL_KT; k++)
+            {
+                _llk_math_matmul_block_(1 /*ct_dim*/, 1 /*rt_dim*/);
+            }
+            _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
+        }
+#endif
 
         DataFormat src_format = static_cast<DataFormat>(formats.math);
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
@@ -221,6 +294,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_pack.h"
 #include "llk_pack_common.h"
 #include "params.h"
+#ifdef REUSE_DEST_AFTER_MXFP4_MATMUL
+#include "llk_pack_matmul.h"
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -252,6 +328,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
+#ifdef REUSE_DEST_AFTER_MXFP4_MATMUL
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            // Phase 0: pack the matmul tile to L1 as the matmul tests do. The test proper overwrites it.
+            _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+            _llk_pack_matmul_init_(bfd_pack, 1 /*rt_dim*/, 1 /*ct_dim*/, 1 /*num_subblocks_c_dim*/, tensor_shape);
+            _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, 0 /*start_l1_tile_idx*/, tensor_shape);
+            _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+        }
+#endif
         _llk_pack_init_(bfd_pack, tensor_shape, 1 /*num_tiles_per_pack*/);
         PROFILER_SYNC();
     }

@@ -59,7 +59,14 @@ ALWI void binary_reuse_dest_init(std::uint32_t icb0, std::uint32_t call_line) {
 #else
     UNPACK(constexpr bool acc_to_dest = false);
 #endif
+#ifndef ARCH_QUASAR
     UNPACK((llk_unpack_A_init<BroadcastType::NONE, acc_to_dest, reuse_dest>(false, false, icb0)));
+#else
+    // Quasar: with DEST_TO_SRCB and a 16-bit Dest only the add zeroes SrcB, so the unpack init takes the op.
+    UNPACK(
+        (llk_unpack_A_init<BroadcastType::NONE, acc_to_dest, reuse_dest, false /*unpack_to_dest*/, eltwise_binary_type>(
+            false, false, icb0)));
+#endif
     MATH((llk_math_eltwise_binary_init<eltwise_binary_type, BroadcastType::NONE, MATH_FIDELITY, reuse_dest>(
         icb0, icb0, false /* acc_to_dest */)));
 }
