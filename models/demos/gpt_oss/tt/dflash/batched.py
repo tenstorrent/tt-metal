@@ -37,31 +37,30 @@ LANE_KCAP = os.environ.get("DFLASH_LANE_KCAP", os.environ.get("DFLASH_LANE_EARLY
 # the lane round's tail (input unpack, both argmax combines, draft -> verify glue, acceptance) as one-core programs
 # (fused_decode/kernels/tail_fuse.cpp, _tail_* below); off: the op chains
 TAIL_FUSE = os.environ.get("DFLASH_TAIL_FUSE", "1") == "1"
-# DFLASH_SAMPLE: temperature / top-k / top-p verify draws on the lanes (_LaneSample; the tail fusion stays off)
-SAMPLE = os.environ.get("DFLASH_SAMPLE", "1") == "1"
-# DFLASH_SAMPLE_LEV (with DFLASH_SAMPLE): lane drafts sampled from the drafter's distribution and verified by Leviathan
-# speculative sampling (accept min(1, p / q), else the residual): more accepted drafts than the one-hot rule at T > 0
-# (DFLASH_SAMPLE_LEV_LANE: the lanes' Leviathan drafts on their own; default DFLASH_SAMPLE_LEV. The batch-1 / two-user
-# merges follow DFLASH_SAMPLE_LEV, dflash/verify.py)
-SAMPLE_LEV = SAMPLE and os.environ.get("DFLASH_SAMPLE_LEV_LANE", os.environ.get("DFLASH_SAMPLE_LEV", "1")) == "1"
-# DFLASH_SAMPLE_FOLD=F (2 / 4): the lane topk over the vocabulary folded F times by an elementwise maximum
+# temperature / top-k / top-p verify draws on the lanes (_LaneSample; the tail fusion stays off)
+SAMPLE = True
+# SAMPLE_LEV (with SAMPLE): lane drafts sampled from the drafter's distribution and verified by Leviathan speculative
+# sampling (accept min(1, p / q), else the residual): more accepted drafts than the one-hot rule at T > 0 (the batch-1 /
+# two-user merges follow dflash/verify.py SAMPLE_LEV)
+SAMPLE_LEV = SAMPLE
+# FOLD = F (2 / 4): the lane topk over the vocabulary folded F times by an elementwise maximum
 # (kernels/lane_fold_*: y[j] = max_k x[j + k 65536 / F], topk(y) -> the top-32 positions, their F candidates fetched
 # and the row's exact top 32 kept): F times less topk work, the same per-device lists
-FOLD = int(os.environ.get("DFLASH_SAMPLE_FOLD", "4") or 0)
-# DFLASH_SAMPLE_NOX16: the fold writes no BF16 copy of the logits; the fetch reads (BFP8: decodes) the logits as stored
-NOX16 = os.environ.get("DFLASH_SAMPLE_NOX16", "1") == "1"
-# DFLASH_SAMPLE_2RISC: the row-bound sampler kernels (lane_fold_fetch, lane_sample) on both data-movement RISCs of
-# each core (unit u: core u // 2, RISCV_(u % 2), each with its own CB): twice the row parallelism
-TWO_RISC = os.environ.get("DFLASH_SAMPLE_2RISC", "1") == "1"
-# DFLASH_SAMPLE_SEG=S: the fold's y written segment-major [S R, H / S] (ttnn.topk is cheaper on taller, narrower
-# rows); the fetch merges each row's S x 32 segment winners (lane_fold_fetch.cpp SEG)
-SEG = int(os.environ.get("DFLASH_SAMPLE_SEG", "4") or 0)
-# DFLASH_LANE_TREE (with DFLASH_SAMPLE_LEV, DFLASH_LANE_KCAP): block-8 lanes verify an 8-row draft tree
-# [t0, a, a2, a3, a3', a2', b, b2] (fused_decode/kernels/lane_tree.hpp) in place of the 7-draft chain for users whose
-# drafter's depth-1 top weight is below DFLASH_LANE_TREE_GATE (default 0.95) of its kept mass; exact (recursive
-# rejection over siblings drawn without replacement). _lane_tree_* below.
-LANE_TREE = os.environ.get("DFLASH_LANE_TREE", "1") == "1"
-LANE_TREE_GATE = float(os.environ.get("DFLASH_LANE_TREE_GATE", "0.95"))
+FOLD = 4
+# NOX16: the fold writes no BF16 copy of the logits; the fetch reads (BFP8: decodes) the logits as stored
+NOX16 = True
+# TWO_RISC: the row-bound sampler kernels (lane_fold_fetch, lane_sample) on both data-movement RISCs of each core
+# (unit u: core u // 2, RISCV_(u % 2), each with its own CB): twice the row parallelism
+TWO_RISC = True
+# SEG = S: the fold's y written segment-major [S R, H / S] (ttnn.topk is cheaper on taller, narrower rows); the fetch
+# merges each row's S x 32 segment winners (lane_fold_fetch.cpp SEG)
+SEG = 4
+# LANE_TREE (with SAMPLE_LEV, LANE_KCAP): block-8 lanes verify an 8-row draft tree [t0, a, a2, a3, a3', a2', b, b2]
+# (fused_decode/kernels/lane_tree.hpp) in place of the 7-draft chain for users whose drafter's depth-1 top weight is
+# below LANE_TREE_GATE of its kept mass; exact (recursive rejection over siblings drawn without replacement).
+# _lane_tree_* below.
+LANE_TREE = True
+LANE_TREE_GATE = 0.95
 
 
 def _risc_split(units, allc, mk_kernel, mk_cb):

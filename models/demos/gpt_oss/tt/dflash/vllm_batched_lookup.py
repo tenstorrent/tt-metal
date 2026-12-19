@@ -4,8 +4,6 @@
 """Per-request token state: DFLASH_SAMPLE sampling parameters and seeds, the prompt-lookup history, its index and
 lookup (DFLASH_LOOKUP), and the lookup diagnosis counters."""
 
-import os
-
 import torch
 from loguru import logger
 
@@ -26,11 +24,14 @@ from .vllm_batched_config import (
     _dbin,
 )
 
+# (temperature, top_k, top_p) of a new request whose prefill had no sampling parameters, before any decode step gave some
+SAMPLE_INIT = (1.0, 32, 1.0)
+
 
 class _LookupMixin:
     """GptOssBatchedDFlashForCausalLM (vllm_batched.py) methods: sampling parameters and the prompt lookup."""
 
-    # -- DFLASH_SAMPLE ------------------------------------------------------------------------------------------------
+    # -- sampling ----------------------------------------------------------------------------------------------------
     def _samp_rseed(self):
         if getattr(self, "_rseed", None) is None:
             import random as _rnd
@@ -60,15 +61,13 @@ class _LookupMixin:
     def _samp_prefill(self, sampling, slots):
         """A new request's parameters before its first decode step (DFLASH_PRE_BOOT runs its first round at the end of
         the prefill): the prefill's sampling parameters when it has them (device-sampled prefill), else the last ones a
-        decode step gave (one workload's requests share them), else DFLASH_SAMPLE_INIT ("temperature,top_k,top_p",
-        default "1.0,32,1.0"); the next decode step replaces them."""
+        decode step gave (one workload's requests share them), else SAMPLE_INIT; the next decode step replaces them."""
         if getattr(self, "_samp", None) is None:
             self._samp = [(0, 0.0, 1, 1.0)] * USERS
         rs = self._samp_rseed()
         init = getattr(self, "_samp_last", None)
         if init is None:
-            t_, k_, p_ = os.environ.get("DFLASH_SAMPLE_INIT", "1.0,32,1.0").split(",")
-            init = (float(t_), int(k_), float(p_))
+            init = SAMPLE_INIT
         for i_, s_ in enumerate(slots):
             u = int(s_)
             if u >= USERS:

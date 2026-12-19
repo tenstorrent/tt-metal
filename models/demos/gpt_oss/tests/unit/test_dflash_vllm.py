@@ -87,7 +87,7 @@ BATCHED_PARTS = tuple(
 
 
 def _reimport_batched():
-    """vllm_batched imported again with its parts, so their DFLASH_* settings are read again from the environment."""
+    """vllm_batched imported again with its parts, so their settings are read again."""
     for m in (MODS[1],) + BATCHED_PARTS:
         sys.modules.pop(m, None)
     return importlib.import_module(MODS[1])
@@ -202,8 +202,7 @@ def _batched(dflash, rows_allocated=4):
 def test_batched_has_no_sampled_ids_capability(dflash, monkeypatch):
     _, batched = dflash
     assert not batched.GptOssBatchedDFlashForCausalLM.model_capabilities.get("spec_ids_are_sampled", False)
-    # DFLASH_SAMPLE: the rounds' verify ids are the device's draws
-    monkeypatch.setenv("DFLASH_SAMPLE", "1")
+    # SAMPLE: the rounds' verify ids are the device's draws
     sampled = _reimport_batched()
     assert sampled.GptOssBatchedDFlashForCausalLM.model_capabilities["spec_ids_are_sampled"] is True
 
@@ -223,8 +222,7 @@ def test_batched_sampled_row_runs_the_plain_decode(dflash, monkeypatch):
 
 
 def test_batched_sample_rounds_answer_a_sampled_row(dflash, monkeypatch):
-    """DFLASH_SAMPLE: the rounds draw a temperature row's tokens; a penalty still runs the plain decode."""
-    monkeypatch.setenv("DFLASH_SAMPLE", "1")
+    """SAMPLE: the rounds draw a temperature row's tokens; a penalty still runs the plain decode."""
     vllm, batched = dflash
     batched = _reimport_batched()
     m, _ = _batched((vllm, batched))

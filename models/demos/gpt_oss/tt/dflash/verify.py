@@ -62,21 +62,21 @@ BA_SLICES = 26  # block attention slices per (kv head, tile group), capped by th
 # (block attention 228 -> 340-385 us there; 233 us flat without them, 23 slices instead of 24)
 BA_EXCLUDE = [(1, 1), (2, 1), (3, 1)]
 LM_READERS = 2  # the BF8 head's padded layout (the rescore reads it)
-# DFLASH_SAMPLE: temperature / top-k / top-p DFlash (dflash/argmax.py sample, kernels/argmax_merge.cpp SAMPLE): the
+# SAMPLE: temperature / top-k / top-p DFlash (dflash/argmax.py sample, kernels/argmax_merge.cpp SAMPLE): the
 # merge draws every verify row's token from the devices' candidates, each device's exact top SAMPLE_K per row (the
 # sampled verify's LM head streams the BF8 head, not the BFP4 prescreen: see FusedVerify), so the draw's top
 # min(top_k, 32) of the 4 x 32 is the row's global top min(top_k, 32) whatever the vocabulary shards hold
-SAMPLE = __import__("os").environ.get("DFLASH_SAMPLE", "1") == "1"
-# DFLASH_SAMPLE_LEV (with DFLASH_SAMPLE): the drafter merge draws its drafts from the drafter's candidates and the
-# verify merge accepts them with min(1, p / q) (Leviathan; dflash/argmax.py lev). DFLASH_SAMPLE_LEV_N: each device's
-# drafter candidates per row (default 8)
-SAMPLE_LEV = SAMPLE and __import__("os").environ.get("DFLASH_SAMPLE_LEV", "1") == "1"
-SAMPLE_LEV_N = int(__import__("os").environ.get("DFLASH_SAMPLE_LEV_N", "8"))
-# DFLASH_TREE=1 (with DFLASH_SAMPLE_LEV, the 4-row batch-1 drafter round, DFLASH_B1_V4): a gated 2-candidate tree in
+SAMPLE = True
+# SAMPLE_LEV (with SAMPLE): the drafter merge draws its drafts from the drafter's candidates and the verify merge
+# accepts them with min(1, p / q) (Leviathan; dflash/argmax.py lev). SAMPLE_LEV_N: each device's drafter candidates
+# per row
+SAMPLE_LEV = SAMPLE
+SAMPLE_LEV_N = 8
+# TREE (with SAMPLE_LEV, the 4-row batch-1 drafter round, vllm_batched_config.B1_V4): a gated 2-candidate tree in
 # the 4 verify rows [last, a, a2, b] when the drafter's top weight at depth 1 is below 0.9 (exact multi-draft
 # speculative sampling; kernels/argmax_merge.cpp TREE_DRAFT / TREE_VERIFY, row_attn_reader.cpp RA_TREE, ba_reader.cpp
 # BA_SPEC_TREE, stream_linear_writer.cpp QKV_TREE, kv_move.cpp). Greedy rounds never draft a tree (q one-hot).
-TREE = SAMPLE_LEV and __import__("os").environ.get("DFLASH_TREE", "1") == "1"
+TREE = SAMPLE_LEV
 LM_PRESCREEN = 12 if SAMPLE else 8  # each row's best candidates per BFP4 stage-1 core (the greedy verify, the drafter)
 SAMPLE_K = 32  # (DFLASH_SAMPLE, <= 8 rows) each device's candidates per row: argmax.py MAX_SAMPLE_TOP_K
 LM_PRESCREEN_READERS = 3  # the BFP4 stage-1 head's readers per bank

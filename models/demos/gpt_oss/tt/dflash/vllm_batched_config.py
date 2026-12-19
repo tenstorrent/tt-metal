@@ -77,11 +77,11 @@ LOOKUP = True
 # tables per drafter cache): switching the batch-1 runner to another row is a device copy instead of host writes,
 # which queue behind a running round and hold the host (the batch-1 table writes are counted / timed).
 B1TAB = os.environ.get("DFLASH_B1TAB", "1") == "1"
-# DFLASH_SAMPLE: temperature / top-k / top-p DFlash. Each request's (seed, temperature, top_k, top_p) (the step's
+# SAMPLE: temperature / top-k / top-p DFlash. Each request's (seed, temperature, top_k, top_p) (the step's
 # sampling_params; seed: the request's, else a random one drawn at its prefill) is loaded into the batch-1 / two-user
 # verify's merge parameters before its round (dflash/argmax.py sample; kernels/argmax_merge.cpp SAMPLE)
-SAMPLE = os.environ.get("DFLASH_SAMPLE", "1") == "1"
-PSEED = os.environ.get("DFLASH_SAMPLE_PSEED", "1") == "1"  # (measurement) per-request seed = hash of the prompt
+SAMPLE = True
+PSEED = True  # per-request seed = hash of the prompt
 TABSTAT = B1TAB
 # (lv EARLY) batch-1 rows: collect the queued round row by row and queue each row's next round as soon as its own
 # result is read (inputs from the host, as _queue_next would write them), while the other rows' rounds still run

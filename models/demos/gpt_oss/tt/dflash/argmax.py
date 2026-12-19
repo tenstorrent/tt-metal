@@ -22,8 +22,8 @@ LEV_DRAFT_SALT = 0x2545F491
 
 
 _LEV_STASH = {}
-# DFLASH_SAMPLE_RUNS=0: the merge's top K by insertion over all candidates (the pre-12-14 path) instead of sorted runs
-_RUNS = __import__("os").environ.get("DFLASH_SAMPLE_RUNS", "1") == "1"
+# the merge's top K from sorted runs (False: by insertion over all candidates)
+_RUNS = True
 
 
 def lev_stash(mesh_device):

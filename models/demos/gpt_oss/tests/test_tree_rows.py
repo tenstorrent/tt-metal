@@ -7,7 +7,7 @@
    step, the same argmax), and rows 0 .. 2 == the chain [t0, a, a2, ..];
 2. kv_move (record [1, p + 3, p + 1]): every checked layer's K / V row at slot p + 1 == the chain run's row of b at
    p + 1 (bit-exact).
-Env: DFLASH_SAMPLE=1 DFLASH_SAMPLE_LEV=1 DFLASH_TREE=1 DFLASH_B1_V4=1 (greedy parameters: the merge's draws are argmaxes).
+Runs with verify.TREE and the 4-row batch-1 round on (their defaults; greedy parameters: the merge's draws are argmaxes).
 
     pytest models/demos/gpt_oss/tests/test_tree_rows.py -s
 """
@@ -33,7 +33,7 @@ def test_tree_rows(mesh_device, device_params):
     fetch_books(ISL + 64)
     runner, tokenizer = build_dflash(mesh_device, 16384)
     v4 = runner.verify4
-    assert v4 is not None and v4.tree, "DFLASH_B1_V4=1 DFLASH_TREE=1 DFLASH_SAMPLE_LEV=1"
+    assert v4 is not None and v4.tree, "the 4-row batch-1 round with verify.TREE"
     ids = book_prompt(tokenizer, ISL)
     while (len(ids) + 3) % 32 < 2 or (len(ids) + 3) % 32 > 29:  # (p + 1 .. p + 3 in one chunk, not at its end)
         ids = ids[:-1]
