@@ -62,7 +62,7 @@ ones this package applies (the ops' arguments):
   TR_TDIM=0           C++: transpose_a with 32x16 weight tiles without the packer's tile-dimension reconfig (AMM_TR_TDIM;
                       NAT15, DESIGN.md 2.75: the cause of section 4 NAT8-3; A / B only, wrong data)
   1D_ILCAP=N          C++ (DOOR5, DESIGN.md 2.94): the 1D il tile read's in-flight cap per RISC within a block (a read
-                      barrier every N reads; default 16; 0: the whole block in flight, the head's read)
+                      barrier every N reads; default 0: the whole block in flight; A / B only, DESIGN 2.94)
   1D_ILTAIL=0         C++: the 1D il price without round 19's barrier tail (the laggards' share of each block past the
                       chain the next block pays; DESIGN.md 2.33 round 19; A / B only)
   1D_ILCF=0           C++: the 1D il price by the fluid il read and the request-level refine (1D_ILR) instead of ILCF2's

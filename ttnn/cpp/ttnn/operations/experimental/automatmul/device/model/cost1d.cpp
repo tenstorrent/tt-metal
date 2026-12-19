@@ -571,11 +571,12 @@ bool trb8_weight(const WeightLayout& w) {
 // threshold (NOC_LOW, 48 of a link's 64 flit credits), where every VC of the link sends only with all its credits back:
 // the door's input and its responses starve. Offline flit simulation (scratchpad/door5/t dsim, ttsim's RTL rules): p1i32
 // (32 reads per reader per bank) reads 116 k cycles against 99 k with the rule off or with at most 16 reads in flight;
-// 16 in flight still covers the door (8 readers x 16 per door against DOOR_RD 8 + a round trip). Constant 16: the
-// simulated threshold. Galaxy 297357 (DESIGN 2.94): 0.982-0.989 on the deepest blocks, 0.994-1.009 elsewhere; the
-// deep blocks' remaining loss is the start-up starvation (TINY9), not this. Debug hook 1D_ILCAP (_debug.py): N (0: off)
+// 16 in flight still covers the door (8 readers x 16 per door against DOOR_RD 8 + a round trip). Galaxy 297357
+// (DESIGN 2.94): at 16, 0.982-0.989 on the deepest blocks but 1.009 on p2i16 K8192 and no pick moved, so it is not the
+// default (a kernel change must not be slower anywhere): off (0, the head's whole-block issue) unless the hook sets it.
+// The deep blocks' remaining loss is the start-up starvation (TINY9), not this. Debug hook 1D_ILCAP (_debug.py): N
 uint32_t il_cap() {
-    const std::string v = debug::get_or("1D_ILCAP", "16");
+    const std::string v = debug::get_or("1D_ILCAP", "0");
     return static_cast<uint32_t>(std::stoul(v));
 }
 uint32_t trb8_q(bool weight_ok, uint32_t ibw, uint32_t sw, uint32_t tb) {

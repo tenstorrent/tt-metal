@@ -16205,7 +16205,7 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | **A second (Python) implementation kept bit-exact with the C++ op** (`_pyref`, the parity gate) | Not a measurement: the user's call (2026-12-11). It doubled every planner / cost-model change and needed the TTOP sandbox to check; the C++ op had C++-only features since NAT | §2.34; cpp-op/PORT_STATUS.md | Removed (NPY, 2026-12-11) |
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
-### 2.94 The 1D il tile read in chunks of 16 reads in flight; the deep-block loss is not the in-flight depth (DOOR5, 2026-12-19)
+### 2.94 The 1D il tile read in chunks of 16 reads in flight (opt-in, off by default); the deep-block loss is not the in-flight depth (DOOR5, 2026-12-19)
 
 Branch `tcheda/automatmul-door5t` (from the head 21c9bedb5d1). Tools: `scratchpad/door5/t` (dsim.cpp: DOOR3 / DOOR4's flit
 simulator + `P gsync`; lock.py, il.py, sweep.sh), `scratchpad/door5/jt` (Galaxy job 297357), `scratchpad/door5/gi` (gates).
@@ -16220,7 +16220,7 @@ simulator + `P gsync`; lock.py, il.py, sweep.sh), `scratchpad/door5/jt` (Galaxy 
   holds 48 of its 64 credits lets each VC send only with all its credits back, and a reader's whole deep burst puts it
   there. p2i16 / p8i4 (interleaved banks) show no simulated excess (measured 11.2 k / 3.4 k).
 - **The kernel (AMM_IL_CAP, mm2d_in1_sender_writer.cpp row-major il read, in0r_il.cpp cross reads).** A read barrier every
-  il_cap() reads within a block (cost1d::il_cap, hook 1D_ILCAP, default 16, 0 = the head's whole-block issue); set by
+  il_cap() reads within a block (cost1d::il_cap, hook 1D_ILCAP; default 0 = the head's whole-block issue); set by
   mode1d_program where ibw x pcn exceeds it. ILCF2 adds the chunks' round trips to the reader's chain and T1
   ((chunks - 1) x IL_RT per block). No DRAM access changes (same reads, a barrier between them).
 - **Device (Galaxy 297357, bh-glx-110-a09u02).** Forced 1D variants at M64 (th 32; the head refuses a forced 1D with
@@ -16235,6 +16235,10 @@ simulator + `P gsync`; lock.py, il.py, sweep.sh), `scratchpad/door5/jt` (Galaxy 
   81 / 82 (test_1d_senders[io=dram-corner=1-in0=amm] asserts the in0 sender "amm" and gets the fabric bit's dedicated
   sender "ded": the forced bit, not the cap); race il_deep_k8 (p1i32) / il_deep_k4 (p2i16) / il 100 k producer calls,
   both consumer NoCs, 0 bad, comparator check 1, plain and FAB.
+- **Decision: off by default (coordinator, 2026-12-19).** At 16 no pick moves and p2i16 K8192 measured 1.009 (slower);
+  a kernel change with no pick benefit that is slower anywhere cannot be the default (native-I/O rule "not slower"). The
+  default is 0 (the head's whole-block issue); the hook 1D_ILCAP=N, the kernels' AMM_IL_CAP and ILCF2's chunk term
+  (inert at 0) stay for A / B.
 - **Picks.** None move (gates vs the head: 0 / 332, 0 / 498, deterministic, 551 accuracy identical, krn audit clean
   off and on). The head now picks BANDS for the c_m40 cells (role new, both caps equal): K8192 93.5 (tt 101.4), K4096
   83.2 (96.3), K2048 87.5 (100.0), but K3072 78.7 against tt 73.3 (1.074) and K1024 104.2 against 103.2 (1.009).
