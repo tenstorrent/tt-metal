@@ -8645,7 +8645,8 @@ def test_ring_joint_attention_score_bound_edge_cases(case, local_seq, pad_rows, 
 def test_ring_joint_attention_score_bound_interleave_pv(
     kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size, expect_error
 ):
-    """interleave_pv only reorders the work: outputs byte-identical to score_bound without it."""
+    """interleave_pv only reorders the work and stream_scores only shrinks the score buffer: outputs byte-identical to
+    score_bound without them."""
     nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
     torch.manual_seed(1234)
     inputs = tuple(torch.randn(1, nh, sq, 128) for _ in range(3))
@@ -8667,8 +8668,19 @@ def test_ring_joint_attention_score_bound_interleave_pv(
             runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bound, "interleave_pv": True}, **case
         )
         assert torch.equal(on, off)
+        streamed, _ = run_ring_joint_non_causal(
+            runtime,
+            MESH_CONFIG,
+            program_config_kwargs={"score_bound": bound, "interleave_pv": True, "stream_scores": True},
+            **case,
+        )
+        assert torch.equal(streamed, off)
         with expect_error(RuntimeError, "interleave_pv needs score_bound"):
             run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"interleave_pv": True}, **case)
+        with expect_error(RuntimeError, "stream_scores needs interleave_pv"):
+            run_ring_joint_non_causal(
+                runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bound, "stream_scores": True}, **case
+            )
     finally:
         close_ring_joint_sdpa_runtime(runtime)
 

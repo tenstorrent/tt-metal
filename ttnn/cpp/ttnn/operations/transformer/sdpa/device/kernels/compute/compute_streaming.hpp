@@ -485,6 +485,39 @@ constexpr bool kSdpaFixedMaxInterleave = kSdpaFixedMax;
 constexpr bool kSdpaFixedMaxInterleave = false;
 #endif
 
+// SDPAProgramConfig::stream_scores (with interleave_pv): the score block is a FIFO of Q@K^T rows that each P@V row
+// group pops, so cb_qkt_im holds a few row groups instead of the whole Q chunk (host-sized, a multiple of both the
+// Q@K^T row and the P@V row group).
+#ifdef SDPA_FIXED_MAX_STREAM
+constexpr bool kSdpaFixedMaxStream = kSdpaFixedMaxInterleave;
+#else
+constexpr bool kSdpaFixedMaxStream = false;
+#endif
+
+// Tile index `idx` past a CB's read pointer, wrapped at the end of its FIFO (unpack thread; others unchanged): a row
+// of a streamed score FIFO can lie past the FIFO end when older rows are still unread.
+ALWI uint32_t sdpa_cb_front_index_wrapped([[maybe_unused]] uint32_t cb, uint32_t idx) {
+#ifdef TRISC_UNPACK
+    const auto& intf = get_local_cb_interface(cb);
+    const uint32_t to_end = (intf.fifo_limit - intf.fifo_rd_ptr) / intf.fifo_page_size;
+    if (idx >= to_end) {
+        idx -= intf.fifo_size / intf.fifo_page_size;
+    }
+#endif
+    return idx;
+}
+
+// Advance a CB's write pointer past tiles already made visible by cb_push_back_hold_wr_ptr (pack thread).
+ALWI void sdpa_cb_release_held_wr_ptr([[maybe_unused]] uint32_t cb, [[maybe_unused]] uint32_t num_tiles) {
+    PACK(({
+        auto& intf = get_local_cb_interface(cb);
+        intf.fifo_wr_ptr += num_tiles * intf.fifo_page_size;
+        if (intf.fifo_wr_ptr >= intf.fifo_limit) {
+            intf.fifo_wr_ptr -= intf.fifo_size;
+        }
+    }));
+}
+
 // Offset the approximate exp by -c. exp_packthread_tile_init<true, scale, InputClamping::None> (Blackhole) computes
 // i = A * scale * x + (B - C) with A = 256 / ln 2 in LREG12 and B - C = 32500.818359375 in LREG13; LREG13 =
 // (B - C) - A * c makes the pack-thread exp compute exp(scale * x - c).
@@ -570,20 +603,25 @@ ALWI void sdpa_fixed_max_exp_inplace(
     uint32_t sum_cb,
     uint32_t cols_in_row,
     uint32_t row_base,
+    uint32_t pack_row_base,
     uint32_t sum_row_base,
     uint32_t col_base,
     uint32_t sbh,
     uint32_t sbw) {
+    // row_base counts from inout_cb's read pointer (the unpack side), pack_row_base from its write pointer.
     tile_regs_acquire();
     uint32_t dst_index = 0;
     for (uint32_t i = 0; i < sbh; i++) {
         for (uint32_t j = 0; j < sbw; j++) {
-            copy_tile(inout_cb, (row_base + i) * cols_in_row + col_base + j, dst_index++);
+            copy_tile(
+                inout_cb,
+                sdpa_cb_front_index_wrapped(inout_cb, (row_base + i) * cols_in_row + col_base + j),
+                dst_index++);
         }
     }
     tile_regs_commit();
     tile_regs_wait();
-    sdpa_fixed_max_exp_pack(inout_cb, sum_cb, row_base, sum_row_base, cols_in_row, col_base, sbh, sbw);
+    sdpa_fixed_max_exp_pack(inout_cb, sum_cb, pack_row_base, sum_row_base, cols_in_row, col_base, sbh, sbw);
     tile_regs_release();
 }
 
@@ -1175,14 +1213,19 @@ static void sdpa_inner_loop_step(
     uint32_t q_index_offset = has_q_base_tiles ? q_base_tiles : 0;
     uint32_t kt_index_offset = 0;
 
-    exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
     constexpr bool fixed_max = kSdpaFixedMax && ring_mode && !kt_inplace_v && !use_provided_mask;
+    exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
     if constexpr (fixed_max) {
         sdpa_fixed_max_exp_bias();
     }
 
+    // Streamed scores: each Q@K^T row reserves its own slot (below); P@V pops each row group.
+    constexpr bool fx_stream = fixed_max && kSdpaFixedMaxStream;
+    static_assert(!fx_stream || !is_causal_sdpa, "streamed scores: the mask stamp addresses non-causal rows only");
     // Use KT_stride for cb_qkt_im layout to keep CB pointers aligned across iterations
-    CircularBuffer(cb_qkt_im).reserve_back(Sq_chunk_t * KT_stride);
+    if constexpr (!fx_stream) {
+        CircularBuffer(cb_qkt_im).reserve_back(Sq_chunk_t * KT_stride);
+    }
 
     CircularBuffer(cur.sum).reserve_back(Sq_chunk_t);
     if (save_max_cb != INVALID_CB) {
@@ -1203,10 +1246,23 @@ static void sdpa_inner_loop_step(
     // the previous output and row sums L1-accumulated onto it (correction factor exactly 1), then push / normalize.
     // Runs after phase 1, or (kSdpaFixedMaxInterleave) inside it one row group behind the Q@K^T rows, so the pack
     // thread's exp overlaps the P@V matmuls. Not on the normalizing K chunk: its SFPU work on the math thread must
-    // not run between the pack thread's exps.
+    // not run between the pack thread's exps. Streamed scores interleave there too (the FIFO holds only a few row
+    // groups) and normalize every row group after the last Q@K^T row instead.
     [[maybe_unused]] constexpr uint32_t fx_groups = Sq_chunk_t / fx_qktv_h;
     [[maybe_unused]] uint32_t fx_next_group = 0;
-    [[maybe_unused]] const bool fx_interleave = kSdpaFixedMaxInterleave && !is_last_iter;
+    [[maybe_unused]] const bool fx_interleave = kSdpaFixedMaxInterleave && (!is_last_iter || fx_stream);
+    [[maybe_unused]] auto fx_normalize_group = [&](auto g) {
+        normalize_row_streaming<
+            profiling_enabled,
+            vDHt,
+            dst_size,
+            cb_col_identity,
+            cb_recip_scratch,
+            cb_normalized_out,
+            scale_fp32,
+            use_attention_sink,
+            cb_attention_sink>(cur.sum, fx_out_cb, fx_qktv_h, cur.max, g * fx_qktv_h);
+    };
     // A generic lambda: instantiated only where called (the fixed-max branches), not for every SDPA config.
     [[maybe_unused]] auto fx_pv_group = [&](auto g) {
         static_assert(Sq_chunk_t % fx_qktv_h == 0, "fixed-max P@V: whole row groups");
@@ -1215,7 +1271,8 @@ static void sdpa_inner_loop_step(
         if (g == 0) {
             CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
         }
-        CircularBuffer(cb_qkt_im).wait_front((g + 1) * fx_qktv_h * KT_stride);
+        // Streamed: this group is at the FIFO front; otherwise the whole score block stays until the step's end.
+        CircularBuffer(cb_qkt_im).wait_front((fx_stream ? 1 : g + 1) * fx_qktv_h * KT_stride);
         if constexpr (fx_kv8) {
             reconfig_data_format(cb_v_in, cb_qkt_im);  // srcA V, srcB P
         }
@@ -1226,7 +1283,7 @@ static void sdpa_inner_loop_step(
                 cb_qkt_im,
                 cb_v_in,
                 fx_out_cb,
-                g * fx_qktv_h * KT_stride,
+                fx_stream ? 0 : g * fx_qktv_h * KT_stride,
                 v_subblock * qktv_subblock_w,
                 0,  // the previous row groups are pushed: this group is at the write pointer
                 v_subblock * qktv_subblock_w,
@@ -1245,19 +1302,13 @@ static void sdpa_inner_loop_step(
             PACK((llk_pack_reconfig_l1_acc(0)));
             CircularBuffer(prev.out).pop_front(fx_qktv_h * vDHt);
         }
+        if constexpr (fx_stream) {
+            CircularBuffer(cb_qkt_im).pop_front(fx_qktv_h * KT_stride);
+        }
         CircularBuffer(cur.sum).push_back(fx_qktv_h);
         CircularBuffer(fx_out_cb).push_back(fx_qktv_h * vDHt);
-        if (is_last_iter) {
-            normalize_row_streaming<
-                profiling_enabled,
-                vDHt,
-                dst_size,
-                cb_col_identity,
-                cb_recip_scratch,
-                cb_normalized_out,
-                scale_fp32,
-                use_attention_sink,
-                cb_attention_sink>(cur.sum, fx_out_cb, fx_qktv_h, cur.max, g * fx_qktv_h);
+        if (is_last_iter && !fx_stream) {
+            fx_normalize_group(g);
         }
     };
 
@@ -1332,6 +1383,14 @@ static void sdpa_inner_loop_step(
         if constexpr (fixed_max) {
             // Masked rows: raw scores, mask stamp, then the exp in place. Others take the exp on the Q@K^T DEST.
             const bool stamp = uses_lightweight_mask && should_apply_lightweight_mask;
+            // Streamed: this row's own FIFO slot at the write pointer; otherwise its place in the whole block.
+            const uint32_t qk_row = fx_stream ? 0 : q_subblock;
+            // Rows of this K step still in the FIFO ahead of this one (read-pointer side).
+            const uint32_t qk_rows_ahead = fx_stream ? q_subblock * qkt_subblock_h - fx_next_group * fx_qktv_h
+                                                     : q_subblock * qkt_subblock_h;
+            if constexpr (fx_stream) {
+                CircularBuffer(cb_qkt_im).reserve_back(row_tiles);
+            }
             for (uint32_t kt_subblock = 0; kt_subblock < kt_num_full_subblocks; ++kt_subblock) {
                 if (stamp) {
                     blocked_matmul_and_pack<true, KT_stride, KT_stride>(
@@ -1340,7 +1399,7 @@ static void sdpa_inner_loop_step(
                         cb_qkt_im,
                         q_index_offset,
                         kt_index_offset,
-                        q_subblock,
+                        qk_row,
                         kt_subblock * actual_sbw,
                         actual_sbw,
                         qkt_subblock_h,
@@ -1354,7 +1413,7 @@ static void sdpa_inner_loop_step(
                         cur.sum,
                         q_index_offset,
                         kt_index_offset,
-                        q_subblock,
+                        qk_row,
                         q_subblock * qkt_subblock_h - fx_next_group * fx_qktv_h,
                         kt_subblock * actual_sbw,
                         actual_sbw,
@@ -1381,7 +1440,7 @@ static void sdpa_inner_loop_step(
                         packed_kv_enabled>(
                         cb_mask_in,
                         cb_qkt_im,
-                        q_subblock,
+                        fixed_max ? qk_row : q_subblock,
                         kv_pad_rotation_enabled ? 0 : Sk_chunk_t - active_Sk,
                         !kv_pad_rotation_enabled && (apply_mask && lw_partial_tile_idx > 0),
                         kv_pad_rotation_enabled ? 0 : lw_partial_tile_idx,
@@ -1403,14 +1462,15 @@ static void sdpa_inner_loop_step(
                     end_mask_l1_accumulate();
                     // The stamped row must be visible to UNPACK before its in-place exp reads it.
                     cb_push_back_hold_wr_ptr(cb_qkt_im, row_tiles);
-                    CircularBuffer(cb_qkt_im).wait_front((q_subblock + 1) * row_tiles);
+                    CircularBuffer(cb_qkt_im).wait_front(qk_rows_ahead * KT_stride + row_tiles);
                     copy_init(cb_qkt_im);
                     for (uint32_t kt_subblock = 0; kt_subblock < kt_num_full_subblocks; ++kt_subblock) {
                         sdpa_fixed_max_exp_inplace(
                             cb_qkt_im,
                             cur.sum,
                             KT_stride,
-                            q_subblock * qkt_subblock_h,
+                            qk_rows_ahead,
+                            qk_row * qkt_subblock_h,
                             q_subblock * qkt_subblock_h - fx_next_group * fx_qktv_h,
                             kt_subblock * actual_sbw,
                             qkt_subblock_h,
@@ -1420,10 +1480,17 @@ static void sdpa_inner_loop_step(
                     PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
                     UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
                     UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+                    if constexpr (fx_stream) {
+                        sdpa_cb_release_held_wr_ptr(cb_qkt_im, row_tiles);
+                    }
                 }
             }
             if (!stamp) {
-                cb_push_back_hold_wr_ptr(cb_qkt_im, row_tiles);
+                if constexpr (fx_stream) {
+                    CircularBuffer(cb_qkt_im).push_back(row_tiles);
+                } else {
+                    cb_push_back_hold_wr_ptr(cb_qkt_im, row_tiles);
+                }
             }
             if constexpr (kSdpaFixedMaxInterleave) {
                 if (fx_interleave) {
@@ -1629,6 +1696,13 @@ static void sdpa_inner_loop_step(
         while (fx_next_group < fx_groups) {
             fx_pv_group(fx_next_group++);
         }
+        if constexpr (fx_stream) {
+            if (is_last_iter) {
+                for (uint32_t g = 0; g < fx_groups; ++g) {
+                    fx_normalize_group(g);
+                }
+            }
+        }
         if constexpr (use_attention_sink) {
             if (is_last_iter) {
                 CircularBuffer(cb_attention_sink).pop_front(1);
@@ -1637,7 +1711,9 @@ static void sdpa_inner_loop_step(
         if (!keep_kv) {
             CircularBuffer(cb_v_in).pop_front(KT_stride * v_cb_physical_width_t);
         }
-        CircularBuffer(cb_qkt_im).pop_front(Sq_chunk_t * KT_stride);
+        if constexpr (!fx_stream) {
+            CircularBuffer(cb_qkt_im).pop_front(Sq_chunk_t * KT_stride);
+        }
         return;
     }
 

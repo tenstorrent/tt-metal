@@ -23,6 +23,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <map>
 #include <optional>
 #include <cmath>
@@ -2554,6 +2555,19 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (args.program_config.has_value() && args.program_config->interleave_pv) {
         TT_FATAL(args.program_config->score_bound.has_value(), "interleave_pv needs score_bound");
         defines["SDPA_FIXED_MAX_IL"] = "1";
+    }
+    if (args.program_config.has_value() && args.program_config->stream_scores) {
+        TT_FATAL(args.program_config->interleave_pv, "stream_scores needs interleave_pv");
+        // Score FIFO rows: P@V of row group g is issued once the Q@K^T rows of group g + 1 are done and before the
+        // next row's slot is reserved, so that reserve only waits on pops already issued. At most one row group plus
+        // a partial one (pv_rows - gcd rows) is left when the next Q@K^T row is reserved; a multiple of both row sizes
+        // keeps every row and row group contiguous in the FIFO.
+        const uint32_t pv_rows = Sq_chunk_t % writer_out_row_group_h == 0 ? writer_out_row_group_h : out_out_subblock_h;
+        const uint32_t unit = std::lcm(qk_out_subblock_h, pv_rows);
+        const uint32_t live_rows = 2 * pv_rows - std::gcd(qk_out_subblock_h, pv_rows) + qk_out_subblock_h;
+        const uint32_t fifo_rows = std::min<uint32_t>(Sq_chunk_t, tt::round_up(live_rows, unit));
+        qk_tiles = fifo_rows * Sk_chunk_t;
+        defines["SDPA_FIXED_MAX_STREAM"] = "1";
     }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {
