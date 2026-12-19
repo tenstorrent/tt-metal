@@ -99,9 +99,9 @@ def runs_tile_shape_paths(
     direct-indexing paths depend on dest width, LoFi vs HiFi phases and accumulation, so a
     representative slice of the matrix covers them.
 
-    Perf times partial tiles on the rows WH/BH perf also times: Float16_b add, and the
-    same-format Float16_b multiply, Float32 add and Float32 HiFi4 multiply. Direct indexing
-    stays on the Float16_b add row.
+    Perf times partial tiles on the rows WH/BH perf also times: Float16_b add, the
+    same-format Float16_b multiply, Float32 add and Float32 HiFi4 multiply, and Int8 -> Int32
+    add and subtract. Direct indexing stays on the Float16_b add row.
     """
     if dest_sync != DestSync.Half:
         return False
@@ -113,8 +113,11 @@ def runs_tile_shape_paths(
             and math_fidelity == MathFidelity.LoFi
         ):
             return True
-        # The wider rows: same-format only, as the mixed pairs' functional test runs full tiles.
-        if enable_direct_indexing or formats.output_format != input_format:
+        # The mixed Float16_b/Float32 pairs stay on full tiles, as their functional test does.
+        mixed_float_pair = (input_format == DataFormat.Float32) != (
+            formats.output_format == DataFormat.Float32
+        )
+        if enable_direct_indexing or mixed_float_pair:
             return False
     if math_fidelity == MathFidelity.HiFi4:
         # Float32 is the only swept input format that keeps HiFi fidelities on Quasar.
@@ -125,10 +128,10 @@ def runs_tile_shape_paths(
         # The 32-bit Dest add, without direct indexing.
         return mathop == MathOperation.Elwadd and not enable_direct_indexing
     if is_perf:
-        return input_format == DataFormat.Float16_b and mathop in (
-            MathOperation.Elwadd,
-            MathOperation.Elwmul,
-        )
+        # Float16_b add returned above. Int8 multiply stays on full tiles, as on WH/BH.
+        if input_format == DataFormat.Int8:
+            return mathop in (MathOperation.Elwadd, MathOperation.Elwsub)
+        return input_format == DataFormat.Float16_b and mathop == MathOperation.Elwmul
     lofi_formats = (
         (DataFormat.Float16_b,)
         if enable_direct_indexing
@@ -420,10 +423,19 @@ def test_eltwise_binary(
     # Verify results match golden
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
+    # Float32 sources reach SrcA/SrcB as tf32, and the golden models that. The result lands
+    # within 3.1e-5 of it, while bf16-rounded sources miss by up to 3.9e-3, which the
+    # 0.05 Float32 default lets through. 1e-4 tells the two apart.
+    tight_float32 = (
+        dict(custom_atol=1e-4, custom_rtol=1e-4)
+        if formats.input_format == formats.output_format == DataFormat.Float32
+        else {}
+    )
     assert passed_test(
         golden_tensor,
         res_tensor,
         formats.output_format,
+        **tight_float32,
     ), "Assert against golden failed"
 
 
