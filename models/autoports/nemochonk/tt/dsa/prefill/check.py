@@ -221,6 +221,7 @@ def run(
     four_scatter,
     zero_scatter,
     four_consume,
+    wide_direct,
     share_short,
     local_kv,
     spare_kv,
@@ -462,6 +463,11 @@ def run(
         canonical=canonical,
         metadata=state[0] if pad_to else None,
     )
+    direct_workspace = None
+    if wide_direct:
+        from ...moe.ahead import workspace
+
+        direct_workspace = workspace(mesh)
     op = bind(
         mesh,
         inputs,
@@ -501,6 +507,7 @@ def run(
         four_scatter=four_scatter,
         zero_scatter=zero_scatter,
         four_consume=four_consume,
+        direct_workspace=direct_workspace,
         share_short=share_short,
         local_kv=local_kv,
         spare_kv=spare_kv,
@@ -1099,6 +1106,7 @@ def check_case(mesh, args, ckpt, path):
                 a.four_scatter,
                 zero_scatter,
                 a.four_consume,
+                a.wide_direct,
                 a.share_short,
                 a.local_kv,
                 a.spare_kv,
@@ -1242,6 +1250,7 @@ def main():
         "--replay-tail-384", action="store_true", help="Check the final 384 rows of native short BF16 captures"
     )
     parser.add_argument("--four-consume", action="store_true")
+    parser.add_argument("--wide-direct", action="store_true")
     parser.add_argument("--share-short", action="store_true")
     parser.add_argument("--local-kv", action="store_true")
     parser.add_argument("--spare-kv", action="store_true")

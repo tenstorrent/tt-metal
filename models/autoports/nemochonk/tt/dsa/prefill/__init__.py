@@ -168,6 +168,7 @@ def bind(
     relay_ring=False,
     relay_depth=1,
     relay_workspace=None,
+    direct_workspace=None,
     peer_signals=False,
     twin_score=False,
     twin_pack=False,
@@ -773,6 +774,17 @@ def bind(
         assert tuple(relay_workspace.shape) == (1, 1, 32, 32 * PAGES * grid.x * grid.y)
         cbs.append(ttnn.cb_descriptor_from_sharded_tensor(58, relay_workspace, 0, 60 * 2048, staging))
     cache_options = cache.configure(kv, cores, cbs, 8 if fabric and not split_kv else 16, peer=36 if split_kv else None)
+    if direct_workspace is not None:
+        from ...moe.ahead import PAGES
+
+        assert parallel_select and four_scatter and short_direct and split_suffix
+        assert (tokens, n, queries, shards) == (384, 96, 4, 4)
+        assert not (four_consume or multicast_index or paired or early_direct or relay_workspace is not None)
+        assert reuse[3] == reuse[11] == 20 and not (half_index or half_attention)
+        assert PAGES >= 72 and direct_workspace.dtype == ttnn.bfloat16
+        assert tuple(direct_workspace.shape) == (1, 1, 32, 32 * PAGES * grid.x * grid.y)
+        cbs.append(ttnn.cb_descriptor_from_sharded_tensor(58, direct_workspace, 0, 72 * 2048, cores))
+        cache_options.append(("NEMO_WIDE_DIRECT", "1"))
     if cache.TILED_INDEX:
         assert block_size % 32 == 0
         cache_options.append(("TILED_INDEX_CACHE", "1"))
@@ -1451,6 +1463,8 @@ def bind(
         tensors[-1:-1] = extra_tensors
     if relay_workspace is not None:
         tensors.insert(-1, relay_workspace)
+    if direct_workspace is not None:
+        tensors.insert(-1, direct_workspace)
 
     def run(keepalive=exchange):
         # Hold the global entry semaphore across repeated calls.

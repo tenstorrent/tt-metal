@@ -14,7 +14,11 @@ constexpr bool SPLIT_INDEX_ROWS = false;
 #endif
 constexpr bool split_direct(uint32_t count, uint32_t rows) {
 #ifdef SPLIT_DIRECT
+#ifdef NEMO_WIDE_DIRECT
+    return rows == 4 && count <= 49152;
+#else
     return rows == 4 && count <= 32768;
+#endif
 #else
     return false;
 #endif

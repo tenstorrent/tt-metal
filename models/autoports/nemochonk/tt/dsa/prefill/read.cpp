@@ -523,7 +523,11 @@ void kernel_main() {
 #endif
 #ifdef SPLIT_DIRECT
 #ifdef SPLIT_SUFFIX
+#ifdef NEMO_WIDE_DIRECT
+            const bool compact_suffix = end > ROW_SIZE && !split_direct(end, nr);
+#else
             const bool compact_suffix = end > 32768;
+#endif
             const bool both = split_scores(end, nr);
             uint32_t threshold[2] = {};
             Counters counters;
@@ -583,6 +587,11 @@ void kernel_main() {
                     static_assert(QUERIES == 2 || (QUERIES == 4 && SHARDS == 4));
 #else
                     static_assert(QUERIES == 4 && SHARDS == 4);
+#endif
+#ifdef NEMO_WIDE_DIRECT
+                    if (end > ROW_SIZE) {
+                        return wide_row(1 + 2 * j);
+                    }
 #endif
                     return get_read_ptr(SORT) + (1 + 2 * j) * 32768;
 #else

@@ -114,6 +114,7 @@ class DSA:
     relay_ring = False
     relay_depth = 1
     relay_workspace = None
+    direct_workspace = None
     chain_relay = False
     short_chain = False
     peer_signals = False
@@ -425,6 +426,7 @@ class DSA:
                 four_scatter=self.four_scatter and parallel,
                 zero_scatter=self.zero_scatter and parallel,
                 four_consume=self.four_consume and parallel,
+                direct_workspace=self.direct_workspace if parallel else None,
                 share_short=self.share_short and parallel,
                 local_kv=self.local_kv and parallel,
                 spare_kv=self.spare_kv and parallel,

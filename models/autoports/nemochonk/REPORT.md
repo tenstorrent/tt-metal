@@ -1,4 +1,4 @@
-Current item: Measure long sequential ingress with progress on completed decode blocks | Started 2026-12-19T12:12:35Z | Next: Test DSA prompt-window cutoffs and GDP precision | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
+Current item: Extend direct four-way sparse indexing to 49152 with decode scratch | Started 2026-12-19T12:14:26Z | Next: Check measured TTFT gain, GDP history and expert launches | B1 32768 decode DRAM utilization: 74.754% best unmarked at 6.2474 ms (1797674242), latest marked group-down 72.65% at 6.4280 ms and repeat 72.511% (1797677985)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2131,3 +2131,11 @@ The first CPU validation of the flag stopped before any device job. The generic 
 ### Sequential long teacher replay progress
 
 The 1797682045 restored and cold 33,811-token agent teacher matched (512 scored, KL .002291/.008177). The independent token-at-a-time history then made no visible progress for 200 s and hit the idle watchdog at 12:12:19, SIGKILL 12:12:28 and automatic QB2 reset. No replay comparison from this attempt (.084 h). At 6.25 ms × 34k, over 212 s of silent work is expected even before readback. Print progress after each completed 1,024 actual replay tokens to distinguish lack of logging from a stall. Keep both watchdogs, observations and bitwise checks unchanged. Estimate .025 h engineering + .10 h board. The preceding dense alias candidate passed 417 + 8 CPU tests and is queued for exactness and capacity checks.
+
+1797682451, .0039 h, resumed after automatic reset at 12:14:11 UTC. Existing direct and compact T384 forced ties checked against full selection, every ID and output head equal. 3be516c1b98 passed 417 + 8 CPU tests. Replay progress implementation and validation .027 h, requeued.
+
+### Direct parallel selection through 49,152
+
+Estimate .22 agent h, .03 board h. 1797682019 one-token crossing of 32768 costs 1.268 ms/window. Four ranks compute in parallel, an affected full 4096 prompt has 10 T384 windows per DSA layer. SWE100 1797655417 steps.jsonl has 465 prefill steps ending in (32768,49152], 955365 tokens, 190.63 s. With 8 such windows per 4096, proportional to these tokens alone, reclaiming 1 ms/window would save about 1.87 s per DSA layer across the run. Check measured gain vs control including unaligned crossings before deciding. No promise of gains near 1M, or on the standard <=32K sweep.
+
+Reuse the dormant 160 KiB decode buffer (CB58), store a 96 KiB list of 16-bit tie positions plus the fourth raw 48 KiB row. SORT retains two rows, SUMS above the 8 KiB IQ at +16 KiB stores the third before the release barrier and IDS publication. CUTOFF holds original histograms, the full 192 KiB score vector and four histogram copies. No change to ranking, stable handling, synchronization or the number of static L1 pages. Restrict to full four-row groups on 384-row windows with four-way scatter. Partial groups above the old boundary retain compaction. CPU .work/wide12/host.py checks the extra alias, same static CBs, semaphore descriptors and defines on 120 mocked launches plus row, scratch and transfer bounds at 16,384 lengths.

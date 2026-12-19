@@ -276,6 +276,11 @@ inline void index(
 #ifdef DIRECT_MERGE
         if (direct) {
 #ifdef SHORT_DIRECT
+#ifdef NEMO_WIDE_DIRECT
+            if (origin + first + nr > ROW_SIZE) {
+                return wide_row(r);
+            }
+#endif
             return row_base(r);
 #else
             return row_base(r) + (r / 2) * direct_mid(origin + first + nr) * 4;
@@ -777,6 +782,8 @@ void kernel_main() {
                 const auto local = ALL_HEADS ? dst_id : dst_id + rank * LOCAL_ROWS * TOP * 4;
 #ifdef EARLY_DIRECT
                 const bool direct = s.early;
+#elif defined(NEMO_WIDE_DIRECT)
+                const bool direct = start + mine + owned <= ROW_SIZE || split_direct(start + mine + owned, owned);
 #elif defined(SHORT_DIRECT)
                 const bool direct = start + mine + owned <= 32768;
 #elif defined(DIRECT_MERGE)

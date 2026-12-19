@@ -10,6 +10,25 @@ static_assert(QUERIES == 4 && SHARDS == 4 && LOCAL_ROWS == 1 && TOKENS == EPOCH)
 constexpr uint32_t SELECT_GATE = 6;
 constexpr uint32_t ROW_SIZE = 32768, BINS = 8192;
 
+#ifdef NEMO_WIDE_DIRECT
+// A full group has four raw rows on each worker. Until the owners
+// return the reads, keep two in SORT, one above IQ (4 tiles in SUMS)
+// and one above the tie list in the inactive decode staging buffer.
+// All three bases are identical on the 96 workers. After the release
+// barrier and IDS publication the attention pass can use SUMS again.
+constexpr uint32_t wide_end = 49152;
+constexpr uint32_t tie_bytes = 2 * wide_end;
+static_assert(2 * wide_end <= 128 * 1024 && wide_end + 16384 <= 64 * 1024);
+static_assert(tie_bytes + wide_end <= 72 * 2048);
+static_assert(4 * BINS + wide_end * 4 + 4 * BINS == 256 * 1024);
+inline uint32_t wide_row(uint32_t row) {
+    if (row < 2) {
+        return get_read_ptr(SORT) + row * wide_end;
+    }
+    return row == 2 ? get_read_ptr(SUMS) + 16384 : get_read_ptr(58) + tie_bytes;
+}
+#endif
+
 // Sum only through the crossing digit, retaining both components of the
 // exclusive sums. The left half precedes the right half in both arrays.
 struct Partition {
@@ -103,8 +122,15 @@ inline void parallel_select(uint32_t id, uint32_t first, uint32_t local) {
     const auto gate = words(get_semaphore(SELECT_GATE));
     const auto hist = get_read_ptr(CUTOFF);
     const auto scores = hist + ROW_SIZE;
+#ifdef NEMO_WIDE_DIRECT
+    const auto raw = end > ROW_SIZE ? wide_row(row) : get_read_ptr(SORT) + row * ROW_SIZE;
+    const auto counts = scores + 4 * wide_end;
+    const auto scratch = get_read_ptr(58);
+#else
+    const auto raw = get_read_ptr(SORT) + row * ROW_SIZE;
     const auto counts = scores + 4 * ROW_SIZE;
     const auto scratch = counts + 4 * BINS;
+#endif
     if constexpr (Right) {
         noc_semaphore_set(gate, 1);
     } else {
@@ -115,7 +141,7 @@ inline void parallel_select(uint32_t id, uint32_t first, uint32_t local) {
         auto peer = [xy](uint32_t addr) { return get_noc_addr(xy >> 16, xy & 65535, addr); };
         const auto lo = boundary(end, j);
         const auto hi = j == 3 ? n : boundary(end, j + 1);
-        noc_async_read(peer(get_read_ptr(SORT) + row * ROW_SIZE), scores + lo * 4, (hi - lo) * 4);
+        noc_async_read(peer(raw), scores + lo * 4, (hi - lo) * 4);
         noc_async_read(peer(hist + row * BINS), counts + j * BINS, BINS);
     }
     noc_async_read_barrier();
