@@ -28,6 +28,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/circular_buffer.h"
 #include "work_split.hpp"
+#include "api/debug/kernel_profiler.hpp"
 
 #ifdef TRISC_MATH
 #include "sfpi.h"
@@ -172,6 +173,8 @@ void kernel_main() {
     for (uint32_t r = j; r < RT; r += J) {
         cbcol.wait_front(N_COL);
         cbsn.reserve_back(KC);
+        {
+        DeviceZoneScopedN("PSC-MIX");  // device-profiler zones (no-ops without the profiler)
         for (uint32_t cl = 0; cl < CC; ++cl) {
             cbx.wait_front(N);
             cby.wait_front(1);
@@ -198,8 +201,10 @@ void kernel_main() {
             cbx.pop_front(N);
             cby.pop_front(1);
         }
+        }
         cbsn.push_back(KC);
         cbcol.pop_front(N_COL);
+        DeviceZoneScopedN("PSC-STATS");
 
         // statistics of the unit's new tiles (compute_mhc_stats.cpp's sums)
         cbsn.wait_front(KC);

@@ -13,6 +13,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "work_split.hpp"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
@@ -94,6 +95,7 @@ void kernel_main() {
     }
     uint32_t slot = 0;
     for (uint32_t r = j; r < RT; r += J) {
+        DeviceZoneScopedN("PSR-UNIT");  // device-profiler zones (no-ops without the profiler)
         // the unit's CC column positions (CB_X / CB_Y hold three units) and the next unit's coefficients in flight
         // while the coefficient tiles are built
         cbx.reserve_back(CC * N);
@@ -118,6 +120,7 @@ void kernel_main() {
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(raw_base + (2 * slot + 1) * raw_page);
         cbcol.reserve_back(N_COL);
         const uint32_t col_base = get_write_ptr(cb_col);
+        DeviceZoneScopedN("PSR-BUILD");
         for (uint32_t k = 0; k < N_COL; ++k) {
             volatile tt_l1_ptr uint32_t* src = (k < N) ? comb_w : post_w;
             const uint32_t off = (k < N) ? k * N : POST_OFF;

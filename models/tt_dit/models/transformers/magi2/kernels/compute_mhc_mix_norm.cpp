@@ -30,6 +30,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "fold_lanes.hpp"
 #include "work_split.hpp"
+#include "api/debug/kernel_profiler.hpp"
 
 #ifdef TRISC_MATH
 #include "sfpi.h"
@@ -178,7 +179,9 @@ void kernel_main() {
     CircularBuffer cbx(CB_X), cbcol(CB_COL), cbxn(CB_XN), cbss(CB_SS), cbrb(CB_RB), cbrs(CB_RS), cbw(CB_W),
         cbo(CB_OUT), cbf(CB_FLAG);
     for (uint32_t u = 0; u < count; ++u) {
-        // 1. the pre mix of every column tile into CB_XN
+        // 1. the pre mix of every column tile into CB_XN (device-profiler zones: no-ops without the profiler)
+        {
+        DeviceZoneScopedN("MNC-MIX");
         reconfig_data_format_srca(CB_X);
         pack_reconfig_data_format(CB_XN);
         cbcol.wait_front(1);
@@ -203,8 +206,11 @@ void kernel_main() {
             tile_regs_release();
         }
         cbcol.pop_front(1);
+        }
 
         // 2. the row sums of squares
+        {
+        DeviceZoneScopedN("MNC-SUMSQ");
         cbxn.wait_front(CT);
         tile_regs_acquire();
         sumsq_batches<0>();
@@ -216,8 +222,10 @@ void kernel_main() {
         pack_tile(D_ACC, CB_SS);
         cbss.push_back(1);
         tile_regs_release();
+        }
 
         // 3. rs, then the apply (compute_norm_apply.cpp)
+        DeviceZoneScopedN("MNC-APPLY");
         cbrb.wait_front(1);
         tile_regs_acquire();
         reconfig_data_format_srca(CB_RB);

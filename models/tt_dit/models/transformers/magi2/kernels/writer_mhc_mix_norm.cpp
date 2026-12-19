@@ -17,6 +17,7 @@
 #include "api/tensor/noc_traits.h"
 #include "work_split.hpp"
 #include "row_runs.hpp"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
@@ -73,6 +74,7 @@ void kernel_main() {
     RowRuns rr;
     rr.n = 0;
     for (uint32_t r = start; r < start + count; ++r) {
+        DeviceZoneScopedN("MNW-ROW");  // device-profiler zone (no-op without the profiler)
         uint32_t ucode = 0;  // < M: every row modality ucode; M: no row has a modality; 0xFF: mixed
         if constexpr (has_masks) {
             const uint32_t rm = r % RTM;

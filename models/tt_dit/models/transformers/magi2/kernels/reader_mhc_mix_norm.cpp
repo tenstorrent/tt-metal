@@ -12,6 +12,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "work_split.hpp"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
@@ -45,6 +46,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint16_t* comb_w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_raw));
 
     for (uint32_t r = start; r < start + count; ++r) {
+        DeviceZoneScopedN("MNR-ROW");  // device-profiler zone (no-op without the profiler)
         noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = 0});
         noc.async_read_barrier();
         cbcol.reserve_back(1);
