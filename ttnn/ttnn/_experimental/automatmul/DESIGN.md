@@ -11441,8 +11441,17 @@ scratchpad/fit6/h, gates6.sh):
 - Fabric off: 0 / 332 and 0 / 498 picks move. 34 + 51 1D prices change, -0.1 .. -7.3 %: FIT-3b's parts in place of OVH,
   as recorded above.
 - fabric=1: 1 pick moves, Galaxy il_q27_inproj_m128 prep, the dedicated sender pcn 2 ibw 16, in1 slots 2 -> 3 (head
-  72.41, now 74.76 against 75.01 for slots 2: a near tie, device ABBA 295965). Galaxy q27_qkvg_p128 prep stays on the
-  head's BANDS P2.
+  72.41, now 74.76 against 75.01 for slots 2). Galaxy q27_qkvg_p128 prep stays on the head's BANDS P2.
+- Device check of the move, Galaxy 295965 (bh-glx-110-a09u14, tree 376a7da1b49, pinned configs, AMM_DEBUG=FABRIC_BIT=1;
+  template v2, end reset served, host reset on exit rc 0). ABBA, us, a / b:
+  - die 0: slots 3 72.86 / 73.71 vs slots 2 74.38 / 74.77.
+  - die 10: 75.96 / 76.15 vs 76.97 / 77.01.
+  - The new pick is 1.2-2.0 % faster. tt-metal's best (1d_in0 g12x8 ibw8 pcn2) measured 86.41-86.68 (new / tt 0.84).
+    PCC 0.999963 every arm.
+  - Priced at the runs' own clocks (0.93-0.98 GHz): slots 3 -5.4 .. -5.8 % and slots 2 -7.1 .. -7.3 %. The head priced
+    them at -4.9 .. -5.2 % and -13.4 .. -13.5 %: its slots-2 price was 8 % too light, which is why it picked slots 2.
+  - The common -5 .. -7 % of this compute-heavy il cell (bf8 HiFi2) is outside the sender (open, with FAB's il
+    residual).
 - Determinism: 3 fresh-thread reps of all 830 runs, fabric off and fabric=1, bit-identical to the main-thread run.
   Planning max 71 ms.
 - 551: raw stamped -0.015 / 0.067, solved -0.001 / 0.056 (head -0.011 / 0.066, +0.002 / 0.056). Scorer +0.001 /
