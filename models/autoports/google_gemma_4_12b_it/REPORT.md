@@ -1,4 +1,4 @@
-STATUS: current item: served validation of ba572dbacc8 (28-block weight rings, P4->P1 and P2->P4 ring preloads) | started at: 2026-12-19T00:05Z | next item: P1 x hand-off from P4 (P1 waits ~10 µs for x) | latest decode DRAM util @ b1/32K: 0.795 (79.5% of the DRAM floor; target 40%)
+STATUS: current item: served validation of 029b2659655 (P4 ring 35, P1->P4 preload, q/k/v user cores off the P4 workers) | started at: 2026-12-19T01:50Z | next item: P2 latency at small B (b1/4K: 1.86 ms per step vs 0.24 ms of KV reads) | latest decode DRAM util @ b1/32K: 0.804 (80.4% of the DRAM floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -12,29 +12,33 @@ through `tt/generator_vllm.py` (`serving/serve.sh MODEL=gemma4`).
 Floor = bytes each chip reads per step / 512 GB/s (`scripts/roofline.py`: bfp8 weights 5.80 GB + bfp8 LM head 0.535 GB
 per chip + bfp8 KV at the context; sliding layers read the 1024 window).
 
-Commit ba572dbacc8: the weight rings of P1 and P4 hold 28 blocks of 20 tiles (609 KB per worker; 11 reads stay in
+Commit 029b2659655 (columns ba572dbacc8 and older for comparison): P4's weight ring holds 35 blocks, and P1 reads
+the first 12 blocks of its own layer's P4 weights into it once P1's weights are in (DRAM idles in P1's head-norm /
+rope tail); at B <= 2 P2's 12 blocks follow them, so P4 starts with 24 of its 196 blocks in L1. Programs between P1
+and P4 keep off P4's 24 cores (P2 places its workers and buffers elsewhere; the per-user q/k/v buffers that the
+stock KV-update programs run on at B > 4 sit on cores that are not P4 workers). Before that, at ba572dbacc8: the weight rings of P1 and P4 hold 28 blocks of 20 tiles (609 KB per worker; 11 reads stay in
 flight) so DRAM keeps streaming through P4's O -> gate/up exchange and P1's wait for x; each program's ring is its
 first circular buffer, so consecutive programs on the same cores find it at the same L1 address: P4 of layer i
 reads the first 8 blocks of layer i+1's P1 weights into its ring after its own last block (DRAM idles in P4's
 all-reduce / norm tail), and at B <= 2 P2 of a sliding layer reads the first 12 blocks of its P4's weights into P4's
 ring on P4's 24 cores (P2's workers avoid them), starting 14 µs in, after P2's own KV reads. The receiving program
 uses the blocks only if it finds the sender's tag (magic, layer) next to them, else it reads everything (P1 of
-layer 0, ablations, any other placement): outputs bit-identical. Earlier columns: 9064e748ec4 (new K/V rows written
-inside P2 for B <= 4 from P1's packer-made bfp8 rows; P4 all-reduces carry rows < B), 5743e9847c0 (P4 x1/h multicasts
+layer 0, ablations, any other placement): outputs bit-identical. Earlier columns: ba572dbacc8 (as just described; before it 9064e748ec4,
+new K/V rows written inside P2 for B <= 4, P4 all-reduces carry rows < B: 16.87 / 17.41 / 19.82 / 22.47 / 30.91), 5743e9847c0 (P4 x1/h multicasts
 on both NoCs, P1 head norms on the workers, LM top-64 split, rope tiles once per step), 0c011a21318, 0de775d7a00
 (fused attention P2, kernel-config ring +32 KB), P2 alone (fcb423e4a87), before P2 (stock SDPA decode, not
 batch-invariant). 262144 rows: page tables as vLLM keeps them (sliding groups hold only the window's blocks),
 `DM_TEXT= DM_TIME=1:262144,4:262144`.
 
-| batch | context | ms/step | floor ms | DRAM util | tok/s total | 9064e748ec4 | 5743e9847c0 | 0c011a21318 | 0de775d7a00 | P2 alone | before P2 |
+| batch | context | ms/step | floor ms | DRAM util | tok/s total | ba572dbacc8 | 5743e9847c0 | 0c011a21318 | 0de775d7a00 | P2 alone | before P2 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 4096 | 15.95 | 12.61 | 0.791 | 62.7 | 16.87 | 17.97 | 18.88 | 18.85 | 19.48 | 19.39 |
-| 1 | 32768 | 16.47 | 13.10 | 0.795 | 60.7 | 17.41 | 18.52 | 19.44 | 19.40 | 20.04 | 20.19 |
-| 1 | 262144 | 20.73 | 17.00 | 0.820 | 48.2 | | 22.88 | | | | |
-| 4 | 32768 | 19.02 | 15.30 | 0.804 | 210.3 | 19.82 | 20.73 | 21.55 | 22.06 | 22.69 | 23.71 |
-| 4 | 262144 (largest power-of-two batch that fits; 16 needs 38 GB KV per chip) | 35.82 | 30.89 | 0.862 | 111.7 | | 37.71 | | | | |
-| 16 | 4096 | 21.35 | 16.27 | 0.762 | 749.6 | 22.47 | 22.46 | 24.28 | 26.87 | 27.63 | 28.15 |
-| 16 | 32768 | 29.87 | 24.07 | 0.806 | 535.7 | 30.91 | 30.86 | 32.74 | 35.33 | 35.95 | 38.68 |
+| 1 | 4096 | 15.75 | 12.61 | 0.801 | 63.5 | 15.95 | 17.97 | 18.88 | 18.85 | 19.48 | 19.39 |
+| 1 | 32768 | 16.30 | 13.10 | 0.804 | 61.3 | 16.47 | 18.52 | 19.44 | 19.40 | 20.04 | 20.19 |
+| 1 | 262144 | (val21) | 17.00 | | | 20.73 | 22.88 | | | | |
+| 4 | 32768 | 18.71 | 15.30 | 0.818 | 213.8 | 19.02 | 20.73 | 21.55 | 22.06 | 22.69 | 23.71 |
+| 4 | 262144 (largest power-of-two batch that fits; 16 needs 38 GB KV per chip) | (val21) | 30.89 | | | 35.82 | 37.71 | | | | |
+| 16 | 4096 | 20.96 | 16.27 | 0.776 | 763.5 | 21.35 | 22.46 | 24.28 | 26.87 | 27.63 | 28.15 |
+| 16 | 32768 | 29.47 | 24.07 | 0.817 | 543.0 | 29.87 | 30.86 | 32.74 | 35.33 | 35.95 | 38.68 |
 | 16 | 262144 | does not fit: 38 GB KV per chip (16 x 262144 tokens) > 33.9 GB DRAM | 86.46 | | | | | | | | |
 
 Kernel-config ring: dispatch writes a program's binaries and runtime args into a ring in each core's L1 (default
@@ -366,3 +370,5 @@ tt-inference-server test suite 560d03fc50f8.
 | P1 ring preload by P4 (separate L1 buffer at the next P1 ring's address, tag-checked; expected -0.35 to -0.55 ms from the tail) | 1.0 | 0.9 | -0.06 ms b1, -0.18 b16: P1 waits ~10 µs for x with a full 12-block ring, so its reader idles anyway. Ablation `DM_ABLATE=xmc` (x multicast skipped, timing only): with the preload 16.52 vs 16.91 ms at b1/4K, without it no change. Superseded by the next row |
 | 24- then 28-block weight rings in P1 and P4 (11 reads in flight), the P1 preload written into P4's own ring after its last block (no extra L1; expected -0.9 ms at b1) | 0.7 | 0.8 | kept: b1/4K 16.87 -> 16.26, b1/32K 17.41 -> 16.79, b4/32K 19.82 -> 19.04, b16/4K 22.47 -> 21.37, b16/32K 30.91 -> 29.85; outputs identical. Sweep (b1/4K, b16/4K ms): ring 24 + preload 14 blocks 16.56 / 21.56, preload 8 16.25 / 21.53, preload 20 17.01 / 21.84 (the tail grows), no preload 16.46 / 21.84, ring 28 + preload 8 16.26 / 21.36, ring 32 16.26 / 21.35 |
 | P2 -> P4 ring preload: sliding P2 at B <= 2 reads P4's first blocks into P4's ring on P4's 24 cores (P2 workers placed elsewhere; tag-checked; expected -0.8 to -1 ms at b1 from ~20 µs of idle DRAM per sliding P2) | 1.5 | 1.6 | kept at K=12 blocks, 14 µs start delay, B <= 2: b1/4K 16.30 -> 15.95, b1/32K 16.83 -> 16.47, b2/4K 16.45 -> 16.06; outputs identical. P4 alone drops 22 µs with 20 blocks but P2 grows more when the preload starts with it (its KV reads queue behind ~1.3 MB per bank: K=20 16.99, K=12 16.51 without delay); B=4 slower with every setting (17.03-17.92 vs 16.86). The delay is a fixed time tuned on P2's sliding-layer duration at B <= 2 (known limit) |
+| P4 -> P1 preload size for buckets B > 4 (`GEMMA4_PRELOAD_K_BIG`, 28-block rings; expected -0.1 to -0.3 ms at b16 from P4's longer tail) | 0.2 | 0.3 | K 8 / 14 / 20 / 26: b16/4K 21.32 / 21.36 / 21.69 / 22.06, b8/4K 18.64 / 18.79 / 19.25 / 19.64: no gain at 28-block rings (kept 8 then) |
+| P1 -> P4 ring preload: once P1's own weight blocks are in, its reader reads the first K1 blocks of the same layer's P4 weights into the ring (DRAM idles in P1's head-norm / rope tail, 13 µs from the profile zones); at B <= 2 P2's preload stacks after them (second tag); PRE_EARLY: P4's preload of the next P1 starts once its target ring blocks are free (expected -0.4 to -0.5 ms) | 1.0 | 2.1 | at 28-block P4 rings no gain (b1/4K 16.03 -> 15.97, b16 21.36 -> 21.24): P4's ring was already full when gate/up started; at 35 blocks (the most that fits next to the per-user L1 buffers) b1/4K 15.99 -> 15.76, b16/4K 21.36 -> 20.92 (K1 12, P4 -> P1 12 at B > 4); K1 14 / 16 / 20: 15.84 / 15.87 / 15.97 at b1 (longer P1). The first build gave wrong output (KL 6.7): P2 on global layers and at B > 2, and the stock KV-update programs at B > 4 (q/k/v on cores 0..B-1, three of them P4 workers), ran on P4's cores between P1 and P4 with buffers over the preloaded blocks while the tag survived. Fixed: P2 then keeps its workers and buffers off P4's cores and holds a placeholder buffer over the ring there; q/k/v user cores skip the 24 P4 workers. New check `DM_TEXT_B=16`: every user's logits equal user 0's (max difference 0.000000 over 300 steps) and match the preload-off build. Kept: b1/4K 15.75, b1/32K 16.30, b4/32K 18.71, b16/4K 20.96, b16/32K 29.47 |
