@@ -69,13 +69,16 @@ void validate_row_dependent_invariants(const AllGatherAsyncParams& args, const A
             output_shape.size() == input_shape.size(),
             "Error, Output tensor shape should have same number of dimensions as input tensor but has {}",
             output_shape.size());
+        // Must match exactly what create_output_tensors would allocate (TensorLayout alignment rules included).
+        const auto expected_output_shape =
+            AllGatherAsyncDeviceOperation::compute_output_specs(args, tensor_args).padded_shape();
         for (size_t i = 0; i < input_shape.size(); ++i) {
             if (i == args.dim) {
                 TT_FATAL(
-                    output_shape[i] <= input_shape[i] * args.ring_size,
+                    output_shape[i] == expected_output_shape[i],
                     "Error, Output tensor shape at dimension {} should be {} but has {}",
                     i,
-                    input_shape[i] * args.ring_size,
+                    expected_output_shape[i],
                     output_shape[i]);
             } else {
                 TT_FATAL(
