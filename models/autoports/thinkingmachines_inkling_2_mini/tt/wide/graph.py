@@ -22,6 +22,18 @@ from .output import project
 from .program import front
 
 
+def _fold_options(variant, rows):
+    """Use the padded trace width to choose a folded W13 schedule."""
+    if rows < 64 or "INK_WIDE_FOLD_DUO" not in variant:
+        return {}
+    if "INK_WIDE_FOLD_TUNE" in variant:
+        if rows == 128:
+            return dict(fold_grid=True, fold_coop=2, fold_work=True)
+        if rows in (256, 512, 1024, 2048):
+            return dict(fold_grid=True, fold_coop=1, fold_work=True, fold_columns=20, fold_assist=85, fold_overlap=True)
+    return {"fold_grid": True, "fold_coop": 2}
+
+
 def correction_buffer(mesh):
     """Two correction matrices for each of 512 KV pages, shared across visits."""
     return ttnn.allocate_tensor_on_device(
@@ -290,7 +302,7 @@ class Workspace:
                 if "INK_WIDE_FOLD_DOWN" in self.variant
                 else {}
             ),
-            **({"fold_grid": True, "fold_coop": 2} if "INK_WIDE_FOLD_DUO" in self.variant and self.rows >= 64 else {}),
+            **_fold_options(self.variant, self.rows),
             fast=(
                 5
                 if "INK_WIDE_TEAM" in self.variant

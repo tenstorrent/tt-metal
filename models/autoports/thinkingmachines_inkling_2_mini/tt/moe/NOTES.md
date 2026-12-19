@@ -169,6 +169,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 04:51 | Signed ordered comparison | 0.08 | 0.05 | 67a733cc38 matched decoder outputs, routes and repeated signs across all cases. Direct was fastest at all tested prefill lengths. FIRST_LOW stayed in the probe. |
 | 05:13 | Ordered decoder kernel budget | 0.04 | 0.03 | Measured 392 B extra isolated post-LTO text for DIRECT_LOW compared with SEPARATE_LOW. |
 | 05:22 | Signed narrow ordered experts | 0.03 | 0.014 | 903cee81fd passed 60 cases at B2/4/8/16, with identical FP32 rank payloads and route records. |
+| 05:16 | Wide dispatch and storage checks | 0.12 | 0.10 | Checked the width controls against 13,440 visit schedules and 4,992 full pilot settings. Same 1,296 KiB CB allocation as the cooperative route. |
+| 05:55 | Folded prefill timing and accuracy | 0.08 | 0.054 | a7a29ce2fe passed 336 full rank comparisons, with zero route changes. Paired W13 lowered 2048 by 5.43 ms per folded visit. |
 
 ### Device results on 8f3296e606b
 
@@ -1130,3 +1132,25 @@ Job 903cee81fd negated W2 on the odd ranks and subtracted their contributions at
 | Direct | 371.1 | 549.6 | 762.1 | 1122.7 |
 
 Post-LTO isolated decoder expert text summed over five processors measured 43,104 B for separate corrections, 43,496 B for direct and 43,180 B for folded pairs. Direct left both DM sizes unchanged. The UNPACK, MATH and PACK deltas were −228, +2516 and −1896 B. These are static estimates with the grouped router, four signed router sums and eight planes. Integrated kernel config size still depends on full-program linking, arguments and alignment.
+
+### Selecting the folded schedule by physical prompt width
+
+Job a7a29ce2fe used both signed and unsigned W2 on the 2048-token prefixes for visits 0 and 5, the tight 1328 KiB layout, a 4096 B small reservation and one bank of router replicas. For all seven schedules and six lengths the direct and recorded launches matched every FP32 rank bit from the independent folded decoder. All records matched the router IDs and weights of that same decoder. The largest observed relative error versus the FP32 visit was 2.469 ppm, with zero expert-set changes.
+
+Median times in ms across both signs and visits. The last three columns use recorded stages for 2048 tokens, with the first including routing, dispatch and the compact metadata copy.
+
+| Schedule | 64 | 128 | 256 | 512 | 1024 | 2048 | Dispatch | W13 | W2 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| duo | 1.345 | 2.000 | 3.348 | 5.542 | 9.965 | 18.680 | 1.749 | 11.652 | 5.009 |
+| duo-work | 1.323 | 1.906 | 2.975 | 5.169 | 9.421 | 18.100 | 1.818 | 11.035 | 5.060 |
+| lead-work | 1.338 | 1.956 | 3.032 | 5.244 | 9.535 | 18.300 | 1.816 | 11.215 | 5.064 |
+| columns20-work | 1.507 | 2.121 | 2.835 | 4.628 | 8.351 | 15.809 | 1.819 | 8.684 | 5.018 |
+| duo-work-lag | 1.324 | 1.905 | 2.979 | 5.165 | 9.419 | 18.109 | 1.819 | 11.043 | 5.053 |
+| lead-work-lag | 1.336 | 1.959 | 3.022 | 5.235 | 9.525 | 18.290 | 1.817 | 11.222 | 5.060 |
+| columns20-four-work-lag | 1.363 | 1.910 | 2.468 | 3.880 | 6.986 | 13.251 | 1.814 | 6.033 | 5.057 |
+
+The optional INK_WIDE_FOLD_TUNE flag requires INK_WIDE_FOLD_DUO. It selects duo-work at 128 tokens and columns20-four-work-lag at 256, 512, 1024 and 2048 tokens. Other trace lengths retain their existing schedule. At 64 tokens the balanced control helped visit 0 but slowed visit 5 by about 2%. The visit filter removes this flag for the ordered expert prefix and for all ordinary expert suffixes. The graph chooses by padded trace width, independently of tokens and page tables.
+
+The long case uses 22 workers per pair of W13 stripes and 20 for the final stripe. Each worker balances triples with cold weight reads and sends chunks 0, 2, 4 and 6 of nine to BRISC for input expansion. The matrix floor on the longest paired worker is 3.96 ms at visit 0. The ordinary W2 floor stays at 1.81 ms. The lagged W2 capture on the unpaired control made little difference. In the selected paired measurement lag and BRISC assistance changed together, so this comparison does not isolate their contributions.
+
+Compared with the existing DUO control, 5.429 ms per 2048-token visit projects 2.61 s saved over 30 folded visits at 32K. At 128 tokens the matching projection is 2.82 ms. These estimates exclude changes in other visits and launch overhead. Whole-graph testing remains separate.
