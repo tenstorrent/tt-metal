@@ -47,7 +47,7 @@ JitDeviceConfig create_jit_device_config(ChipId device_id, uint8_t num_hw_cqs, M
     const size_t num_l1_banks = get_logical_compute_cores(env, device_id, num_hw_cqs, dispatch_core_config).size();
 
     auto pcie_cores = soc_d.get_cores(CoreType::PCIE, CoordSystem::TRANSLATED);
-    CoreCoord pcie_core = pcie_cores.empty() ? soc_d.grid_size : pcie_cores[0];
+    CoreCoord pcie_core = pcie_cores.empty() ? soc_d.get_grid_size() : pcie_cores[0];
 
     // Quasar with an ATT map: whether the address generator's interleaved recipe (bank b's selector = bank 0's + b)
     // holds for this device's L1 banks; see quasar_att::worker_banks_form_selector_run.

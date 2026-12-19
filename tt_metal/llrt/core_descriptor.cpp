@@ -58,7 +58,7 @@ inline std::string get_core_descriptor_file(
             CoreType::WORKER;
 
     if (env.get_rtoptions().is_simulator_or_emulated()) {
-        const tt_xy_pair& grid_size = soc_desc.grid_size;
+        const tt_xy_pair& grid_size = soc_desc.get_grid_size();
         if (grid_size.y <= 2 || grid_size.x <= 2) {  // small simulation grids (any dimension <= 2)
             switch (arch) {
                 default:
