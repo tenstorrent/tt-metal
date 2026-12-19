@@ -19,7 +19,8 @@ from models.tt_dit.models.vae.vae_wan_2d import WanVaeDecoder2DAdapter, WanVaeEn
 from models.tt_dit.parallel.config import VaeHWParallelConfig
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.cfg import submesh_shape
-from models.tt_dit.pipelines.qwenimage.pipeline_qwenimage import QwenImagePipelineConfig
+from models.tt_dit.pipelines.pipeline_api import MissingPresetError
+from models.tt_dit.pipelines.qwenimage.pipeline_qwenimage import QwenImagePipeline, QwenImagePipelineConfig
 from models.tt_dit.utils.check import assert_quality
 from models.tt_dit.utils.test import line_params_req_exact_devices
 
@@ -95,7 +96,11 @@ def test_vae_encoder(*, mesh_device: ttnn.MeshDevice, height: int, width: int) -
 
 def _pipeline_vae_setup(mesh_device: ttnn.MeshDevice) -> tuple[ttnn.MeshDevice, CCLManager, VaeHWParallelConfig]:
     """Returns the submesh, CCL manager and parallel config the pipeline runs the VAE with."""
-    config = QwenImagePipelineConfig.default(mesh_shape=mesh_device.shape)
+    try:
+        pipeline_config = QwenImagePipeline.get_pipeline_config(tuple(mesh_device.shape))
+    except MissingPresetError as error:
+        pytest.skip(str(error))
+    config = QwenImagePipelineConfig.default(**pipeline_config)
     submesh_device = mesh_device.create_submesh(submesh_shape(config.dit_parallel_config))
     ccl_manager = CCLManager(submesh_device, num_links=config.num_links, topology=config.topology)
     return submesh_device, ccl_manager, config.vae_parallel_config

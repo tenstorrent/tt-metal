@@ -27,9 +27,9 @@ from .device_params import DBCACHE_MESH_DEVICE_PARAMS, EDIT_MESH_DEVICE_PARAMS, 
 DOG_IMAGE_PATH = Path(__file__).resolve().parents[4] / "demos" / "multimodal" / "gemma3" / "dog.jpg"
 
 
-def create_1024_pipeline(mesh_device: ttnn.MeshDevice) -> QwenImagePipeline:
+def create_1024_pipeline(mesh_device: ttnn.MeshDevice, pipeline_config: dict) -> QwenImagePipeline:
     """A text-to-image pipeline that only warms up 1024x1024, the size these tests generate."""
-    config = QwenImagePipelineConfig.default(mesh_shape=mesh_device.shape, resolutions=[(1024, 1024)])
+    config = QwenImagePipelineConfig.default(**{**pipeline_config, "resolutions": [(1024, 1024)]})
     return QwenImagePipeline(device=mesh_device, config=config)
 
 
@@ -37,7 +37,9 @@ def create_1024_pipeline(mesh_device: ttnn.MeshDevice) -> QwenImagePipeline:
     "no_prompt",
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), False)],
 )
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESH_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESH_DEVICE_PARAMS, indirect=["mesh_device", "device_params"]
+)
 @pytest.mark.parametrize(
     "traced",
     [
@@ -48,6 +50,7 @@ def create_1024_pipeline(mesh_device: ttnn.MeshDevice) -> QwenImagePipeline:
 def test_qwenimage_pipeline(
     *,
     mesh_device: ttnn.MeshDevice,
+    pipeline_config: dict,
     no_prompt: bool,
     traced: bool,
     is_ci_env: bool,
@@ -59,7 +62,7 @@ def test_qwenimage_pipeline(
 
     width, height = 1024, 1024
 
-    pipeline = create_1024_pipeline(mesh_device)
+    pipeline = create_1024_pipeline(mesh_device, pipeline_config)
 
     prompts = [
         'A coffee shop entrance features a chalkboard sign reading "Qwen Coffee 😊 $2 per cup," with a neon light '
@@ -120,14 +123,20 @@ def test_qwenimage_pipeline(
             run(prompt=prompt, number=i, seed=i)
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), DBCACHE_MESH_DEVICE_PARAMS, indirect=True)
-def test_qwenimage_dbcache(*, mesh_device: ttnn.MeshDevice, is_ci_env: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"),
+    DBCACHE_MESH_DEVICE_PARAMS,
+    indirect=["mesh_device", "device_params"],
+)
+def test_qwenimage_dbcache(
+    *, mesh_device: ttnn.MeshDevice, pipeline_config: dict, is_ci_env: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Compares a DBCache run with a full one, which caches nothing at threshold 0."""
     if is_ci_env:
         monkeypatch.setenv("TT_DIT_CACHE_DIR", "/tmp/TT_DIT_CACHE")
 
     config = QwenImagePipelineConfig.default(
-        mesh_shape=mesh_device.shape, resolutions=[(1024, 1024)], dbcache=DEFAULT_DBCACHE
+        **{**pipeline_config, "resolutions": [(1024, 1024)]}, dbcache=DEFAULT_DBCACHE
     )
     pipeline = QwenImagePipeline(device=mesh_device, config=config)
     prompt = 'A coffee shop entrance with a chalkboard sign reading "Qwen Coffee $2 per cup".'
@@ -189,12 +198,16 @@ def test_qwenimage_dbcache(*, mesh_device: ttnn.MeshDevice, is_ci_env: bool, mon
     assert full_times["denoising"] / cached_times["denoising"] >= 1.4
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESH_DEVICE_PARAMS, indirect=True)
-def test_qwenimage_inpaint(*, mesh_device: ttnn.MeshDevice, is_ci_env: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESH_DEVICE_PARAMS, indirect=["mesh_device", "device_params"]
+)
+def test_qwenimage_inpaint(
+    *, mesh_device: ttnn.MeshDevice, pipeline_config: dict, is_ci_env: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     if is_ci_env:
         monkeypatch.setenv("TT_DIT_CACHE_DIR", "/tmp/TT_DIT_CACHE")
 
-    pipeline = create_1024_pipeline(mesh_device)
+    pipeline = create_1024_pipeline(mesh_device, pipeline_config)
 
     image = Image.open(DOG_IMAGE_PATH).convert("RGB")
     # Repaints the dog, with a margin around it.
@@ -231,15 +244,26 @@ EDIT_CHECKPOINTS = [
 ]
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), EDIT_MESH_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"),
+    EDIT_MESH_DEVICE_PARAMS,
+    indirect=["mesh_device", "device_params"],
+)
 @pytest.mark.parametrize("checkpoint_name", EDIT_CHECKPOINTS)
 def test_qwenimage_edit(
-    *, mesh_device: ttnn.MeshDevice, checkpoint_name: str, is_ci_env: bool, monkeypatch: pytest.MonkeyPatch
+    *,
+    mesh_device: ttnn.MeshDevice,
+    pipeline_config: dict,
+    checkpoint_name: str,
+    is_ci_env: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if is_ci_env:
         monkeypatch.setenv("TT_DIT_CACHE_DIR", "/tmp/TT_DIT_CACHE")
 
-    pipeline = QwenImagePipeline.create_pipeline(mesh_device=mesh_device, checkpoint_name=checkpoint_name)
+    pipeline = QwenImagePipeline.create_pipeline(
+        mesh_device=mesh_device, checkpoint_name=checkpoint_name, pipeline_config=pipeline_config
+    )
 
     image = Image.open(DOG_IMAGE_PATH).convert("RGB")
     (edited,) = pipeline(
@@ -260,15 +284,21 @@ def test_qwenimage_edit(
     assert 1 < diff < 40
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), EDIT_MESH_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"),
+    EDIT_MESH_DEVICE_PARAMS,
+    indirect=["mesh_device", "device_params"],
+)
 def test_qwenimage_edit_multiple_images(
-    *, mesh_device: ttnn.MeshDevice, is_ci_env: bool, monkeypatch: pytest.MonkeyPatch
+    *, mesh_device: ttnn.MeshDevice, pipeline_config: dict, is_ci_env: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Edit-2509 combines two input images."""
     if is_ci_env:
         monkeypatch.setenv("TT_DIT_CACHE_DIR", "/tmp/TT_DIT_CACHE")
 
-    pipeline = QwenImagePipeline.create_pipeline(mesh_device=mesh_device, checkpoint_name="Qwen/Qwen-Image-Edit-2509")
+    pipeline = QwenImagePipeline.create_pipeline(
+        mesh_device=mesh_device, checkpoint_name="Qwen/Qwen-Image-Edit-2509", pipeline_config=pipeline_config
+    )
 
     dog = Image.open(DOG_IMAGE_PATH).convert("RGB")
     scarf = Image.new("RGB", (512, 512), (200, 30, 30))
@@ -283,15 +313,26 @@ def test_qwenimage_edit_multiple_images(
     assert edited.size == (1024, 1024)
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), EDIT_MESH_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"),
+    EDIT_MESH_DEVICE_PARAMS,
+    indirect=["mesh_device", "device_params"],
+)
 @pytest.mark.parametrize("checkpoint_name", EDIT_CHECKPOINTS)
 def test_qwenimage_edit_inpaint(
-    *, mesh_device: ttnn.MeshDevice, checkpoint_name: str, is_ci_env: bool, monkeypatch: pytest.MonkeyPatch
+    *,
+    mesh_device: ttnn.MeshDevice,
+    pipeline_config: dict,
+    checkpoint_name: str,
+    is_ci_env: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if is_ci_env:
         monkeypatch.setenv("TT_DIT_CACHE_DIR", "/tmp/TT_DIT_CACHE")
 
-    pipeline = QwenImagePipeline.create_pipeline(mesh_device=mesh_device, checkpoint_name=checkpoint_name)
+    pipeline = QwenImagePipeline.create_pipeline(
+        mesh_device=mesh_device, checkpoint_name=checkpoint_name, pipeline_config=pipeline_config
+    )
 
     image = Image.open(DOG_IMAGE_PATH).convert("RGB")
     mask = Image.new("L", image.size, 0)

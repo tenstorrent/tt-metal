@@ -220,10 +220,13 @@ def print_report(
         ),
     ],
 )
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESH_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESH_DEVICE_PARAMS, indirect=["mesh_device", "device_params"]
+)
 def test_qwenimage_pipeline_performance(
     *,
     mesh_device: ttnn.MeshDevice,
+    pipeline_config: dict,
     all_resolutions: bool,
     is_ci_env: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -238,7 +241,7 @@ def test_qwenimage_pipeline_performance(
     # The pipeline warms up every resolution of its config while it is constructed, so the 1024² case
     # only configures that one.
     config = QwenImagePipelineConfig.default(
-        mesh_shape=mesh_device.shape, resolutions=None if all_resolutions else [(1024, 1024)]
+        **(pipeline_config if all_resolutions else {**pipeline_config, "resolutions": [(1024, 1024)]})
     )
     pipeline = QwenImagePipeline(device=mesh_device, config=config)
 
@@ -332,10 +335,15 @@ def test_qwenimage_pipeline_performance(
 
 # Off in CI, where it would lengthen the job; set QWENIMAGE_PERF_EDIT=1 to run it.
 @pytest.mark.skipif(os.environ.get("QWENIMAGE_PERF_EDIT") != "1", reason="set QWENIMAGE_PERF_EDIT=1")
-@pytest.mark.parametrize(("mesh_device", "device_params"), EDIT_MESH_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"),
+    EDIT_MESH_DEVICE_PARAMS,
+    indirect=["mesh_device", "device_params"],
+)
 def test_qwenimage_edit_pipeline_performance(
     *,
     mesh_device: ttnn.MeshDevice,
+    pipeline_config: dict,
     is_ci_env: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -347,8 +355,10 @@ def test_qwenimage_edit_pipeline_performance(
         monkeypatch.setenv("TT_DIT_CACHE_DIR", "/tmp/TT_DIT_CACHE")
 
     checkpoint_name = "Qwen/Qwen-Image-Edit-2511"
-    pipeline = QwenImagePipeline.create_pipeline(mesh_device=mesh_device, checkpoint_name=checkpoint_name)
-    config = QwenImagePipelineConfig.default(mesh_shape=mesh_device.shape, checkpoint_name=checkpoint_name)
+    pipeline = QwenImagePipeline.create_pipeline(
+        mesh_device=mesh_device, checkpoint_name=checkpoint_name, pipeline_config=pipeline_config
+    )
+    config = QwenImagePipelineConfig.default(**pipeline_config, checkpoint_name=checkpoint_name)
 
     dog = Image.open(DOG_IMAGE_PATH).convert("RGB")
     cases = [
