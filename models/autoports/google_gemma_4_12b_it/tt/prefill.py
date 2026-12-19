@@ -269,12 +269,14 @@ class Gemma4Prefill:
         # kernel rescales and adds its fp32 row sum on the FPU every K chunk, which truncates it to tf32, so the sum
         # shrinks with the number of K chunks and the output comes out too large (full-layer gain 1.045 at 32K keys,
         # measured on device and reproduced by a CPU model of the kernel, scripts/probe/sdpa_state_emu2.py). With the
-        # switch the row sum stays fp32 (SFPU update). Read when a program is built (one setting per process).
-        self.sdpa_row_sum = os.environ.get("GEMMA4_PREFILL_SDPA_ROW_SUM", "0") == "1"
+        # switch the row sum stays fp32 (SFPU update): gain 0.999, long32k KL 0.0116 -> 0.0065, +0.6% wall at 32K with
+        # the fast exp below (P33). Read when a program is built (one setting per process). Default on (needs the ttnn
+        # build of c90ddb24d17; an older build ignores the variable).
+        self.sdpa_row_sum = os.environ.get("GEMMA4_PREFILL_SDPA_ROW_SUM", "1") == "1"
         os.environ["TTNN_SDPA_LEGACY_FP32_ROW_SUM"] = "1" if self.sdpa_row_sum else "0"
         # score exp of the legacy SDPA kernel (ttnn TTNN_SDPA_LEGACY_FAST_EXP; P35): 1 = init once per K step and no
         # multiply by the unit scale (bit-exact), 2 = also the exp_21f body (about 3 fp32 ulp) with an fp32 result.
-        self.sdpa_fast_exp = os.environ.get("GEMMA4_PREFILL_SDPA_FAST_EXP", "0")
+        self.sdpa_fast_exp = os.environ.get("GEMMA4_PREFILL_SDPA_FAST_EXP", "1")
         assert self.sdpa_fast_exp in ("0", "1", "2"), self.sdpa_fast_exp
         os.environ["TTNN_SDPA_LEGACY_FAST_EXP"] = self.sdpa_fast_exp
         self.sliding_qsplit = int(os.environ.get("GEMMA4_PREFILL_SL_QSPLIT", "0" if self.sliding_narrow else "1024"))
