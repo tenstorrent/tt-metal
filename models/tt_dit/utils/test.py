@@ -5,6 +5,7 @@
 import pytest
 
 import ttnn
+from models.tt_dit.pipelines.pipeline_api import MissingPresetError
 
 
 def create_fabric_router_config(max_packet_payload_size_bytes=8192):
@@ -37,6 +38,24 @@ line_params_8k_req_exact_devices = {**line_params_8k, "require_exact_physical_nu
 ring_params_req_exact_devices = {**ring_params, "require_exact_physical_num_devices": True}
 ring_params_4k_req_exact_devices = {**ring_params_4k, "require_exact_physical_num_devices": True}
 ring_params_8k_req_exact_devices = {**ring_params_8k, "require_exact_physical_num_devices": True}
+REQ_EXACT = {"require_exact_physical_num_devices": True}
+
+
+def preset_row(pipeline, mesh_shape, *, device=None, config=None, extra=(), id=None, marks=()):
+    """A test row `(mesh_shape, device params, pipeline config, *extra)` from the pipeline's presets.
+
+    `config` holds the `get_pipeline_config` overrides and `device` those of `get_device_params`; the device params are
+    built from that same config, so the fabric matches its topology. `extra` holds further columns of the row; `id` and
+    `marks` are the row's pytest id and marks. On a chip type with no preset for the shape, the row is skipped, so the
+    test module still collects.
+    """
+    try:
+        pipeline_config = pipeline.get_pipeline_config(mesh_shape, **(config or {}))
+        device_params = pipeline.get_device_params(mesh_shape, pipeline_config, **(device or {}))
+    except MissingPresetError as error:
+        skip = pytest.mark.skip(reason=str(error))
+        return pytest.param(mesh_shape, None, None, *extra, id=id, marks=[*marks, skip])
+    return pytest.param(mesh_shape, device_params, pipeline_config, *extra, id=id, marks=marks)
 
 
 def is_global_rank_zero():
