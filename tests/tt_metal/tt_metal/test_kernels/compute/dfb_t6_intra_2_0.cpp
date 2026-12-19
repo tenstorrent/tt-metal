@@ -18,7 +18,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_buffer.h"
-#include "api/compute/common.h"          // for dummy_pack (TEN-4746 no-write pack ordering)
+#include "api/compute/common.h"          // for dummy_pack (TEN-4746 push ordering)
 #include "api/compute/tile_move_copy.h"  // for dummy_unpack (TEN-4746 unpack pop ordering)
 #include "experimental/kernel_args.h"
 
@@ -33,14 +33,12 @@ void kernel_main() {
     std::uint32_t trisc_id = ckernel::csr_read<ckernel::CSR::TRISC_ID>();
 #endif
 
-    // dummy_pack's PACR_STRIDE validates a pack-partition bd_table entry; compute_kernel_hw_startup
-    // is what runs llk_pack_init and programs that entry. copy_init is not needed: dummy_unpack is
-    // UNPACR_NOP and does not fetch a descriptor.
+    // dummy_pack needs no pack init; startup stays for the unpack side (dummy_unpack).
     compute_kernel_hw_startup(dfb::out, dfb::out);
 
     for (std::uint32_t i = 0; i < entries_per_neo; ++i) {
         dfb.reserve_back(1);
-        // TEN-4746: issue a no-write PACR after reserve_back to order the later push_back.
+        // TEN-4746: dummy_pack orders the later push_back after reserve_back.
         // The PACK thread waits for it below before directly incrementing the reserved L1 entry.
         ckernel::dummy_pack(dfb::out);
 #ifdef UCK_CHLKC_PACK

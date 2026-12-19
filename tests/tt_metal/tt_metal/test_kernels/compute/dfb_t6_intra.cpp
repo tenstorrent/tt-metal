@@ -4,7 +4,7 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_buffer.h"
-#include "api/compute/common.h"          // for dummy_pack (TEN-4746 no-write pack ordering)
+#include "api/compute/common.h"          // for dummy_pack (TEN-4746 push ordering)
 #include "api/compute/tile_move_copy.h"  // for dummy_unpack (TEN-4746 unpack pop ordering)
 #include "api/kernel_thread_globals.h"   // for get_my_thread_id
 #include "experimental/kernel_args.h"
@@ -27,15 +27,13 @@ void kernel_main() {
     // the same self-looped DFB, so dfb::out and dfb::in resolve to the same ID.
     DataflowBuffer dfb(dfb::out);
 
-    // dummy_pack's PACR_STRIDE validates a pack-partition bd_table entry; compute_kernel_hw_startup
-    // is what runs llk_pack_init and programs that entry. copy_init is not needed: dummy_unpack is
-    // UNPACR_NOP and does not fetch a descriptor.
+    // dummy_pack needs no pack init; startup stays for the unpack side (dummy_unpack).
     compute_kernel_hw_startup(dfb::out, dfb::out);
 
     for (std::uint32_t i = 0; i < entries_per_neo; i++) {
         // Producer: wait for free space, increment the entry in place, post the credit.
         dfb.reserve_back(1);
-        // TEN-4746: issue a no-write PACR after reserve_back to order the later push_back. The pack
+        // TEN-4746: dummy_pack orders the later push_back after reserve_back. The pack
         // thread waits for it below before directly incrementing the reserved L1 entry. On a producer
         // thread that drives no packer, reserve_back itself blocks the RISC until the space is free.
         dummy_pack(dfb::out);
