@@ -31,6 +31,49 @@ struct ColumnSpan {
 constexpr uint32_t partitions = 3;
 constexpr uint32_t max_span = 116;
 constexpr uint32_t max_slots = teams * max_span;
+#ifdef INK_MOE_FOLD_WORK
+struct FoldSpan {
+    unsigned start;
+    unsigned waves;
+};
+// A gate tile group processes up to three tokens. Include one fixed
+// cost per activation and a cold weight cost when the expert changes.
+// Short prompts spend a larger fraction of their time on weight reads.
+inline FoldSpan fold_span(
+    const volatile tt_l1_ptr uint8_t* length,
+    const volatile tt_l1_ptr uint8_t* expert,
+    unsigned total,
+    unsigned blocks,
+    unsigned groups,
+    unsigned rank) {
+    const unsigned cold = blocks <= 16 ? 3 : 1;
+    const auto units = [&](unsigned b) {
+        const unsigned n = length[b];
+        return 1 + (n ? (n + 2) / 3 : 1) + (b && expert[b - 1] == expert[b] ? 0 : cold);
+    };
+    unsigned cost = 0;
+    for (unsigned j = 0; j < total; ++j) {
+        cost += units(j);
+    }
+    unsigned next = 0, done = 0, start = 0;
+    for (unsigned p = 0; p <= rank; ++p) {
+        start = next;
+        const unsigned target = (cost * (p + 1) + groups / 2) / groups;
+        const unsigned remaining = groups - p - 1;
+        // Ensure a nonempty prefix and at least one slot per suffix
+        // group, with no more than max_span slots per worker.
+        while (next < total - remaining && next - start < max_span) {
+            const unsigned step = units(next);
+            if (next > start && total - next <= remaining * max_span && 2 * done + step > 2 * target) {
+                break;
+            }
+            done += step;
+            ++next;
+        }
+    }
+    return {start, next - start};
+}
+#endif
 constexpr uint32_t max_partition = 480;
 constexpr uint32_t factors_flags = 768;
 constexpr uint32_t x_pages = 88;

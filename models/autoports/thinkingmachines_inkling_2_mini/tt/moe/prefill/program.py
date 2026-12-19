@@ -90,6 +90,7 @@ def program(
     fold_coop=0,
     fold_order=0,
     fold_columns=0,
+    fold_work=False,
     fold_w2=0,
     router_copies=0,
     router_short=False,
@@ -121,6 +122,8 @@ def program(
         raise ValueError("Grouped issue requires DM expansion, shared W2 requires local down tiles")
     if fold_w2 and (fold_w2 not in (1, 2) or not (fold_teams and fold_issue) or (fold_w2 == 2 and not fold_stream)):
         raise ValueError("Adjacent lanes require down teams and grouped copies, paired W2 requires pipelined capture")
+    if fold_work and (fold_coop not in (1, 2) or not fold_teams):
+        raise ValueError("Balanced folded projections require independent W13 inputs and shared W2")
     if fold_columns and (
         fold_columns not in (16, 20, 24)
         or rows <= 32
@@ -223,6 +226,8 @@ def program(
             flags.append(("INK_MOE_FOLD_ISSUE", "1"))
         if fold_w2:
             flags.append(("INK_MOE_FOLD_W2", str(int(fold_w2))))
+        if fold_work:
+            flags.append(("INK_MOE_FOLD_WORK", "1"))
         if fold_columns:
             flags.append(("INK_MOE_FOLD_COLUMNS", str(int(fold_columns))))
         if fold_coop:
@@ -524,6 +529,7 @@ def launch(
     fold_coop=0,
     fold_order=0,
     fold_columns=0,
+    fold_work=False,
     fold_w2=0,
     router_copies=0,
     router_short=False,
@@ -606,6 +612,7 @@ def launch(
         fold_coop=fold_coop,
         fold_order=fold_order,
         fold_columns=fold_columns,
+        fold_work=fold_work,
         fold_w2=fold_w2,
         router_copies=router_copies,
         router_short=router_short,

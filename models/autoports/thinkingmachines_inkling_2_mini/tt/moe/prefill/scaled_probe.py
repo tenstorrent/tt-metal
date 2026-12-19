@@ -132,11 +132,20 @@ def report(profile, dual):
     )
 
 
-def resident_times(profile, experiment="", fold_clocks=False, fold_columns=0):
+def resident_times(profile, experiment="", fold_clocks=False, fold_columns=0, fold_work=False):
     workers = profile.shape[1]
     raw = profile.reshape(4, workers, 2, 16, 2, 16).transpose(3, 4).reshape(4, workers, 1024).long()
     sizes = raw[:, :, 6]
-    if fold_columns:
+    if fold_work and fold_columns:
+        width = (108 - fold_columns) // 4
+        assert workers == 108 and sizes.min() >= 1 and sizes.max() <= 116
+        total = int(sizes[0, :width].sum())
+        assert total % 12 == 0 and 24 <= total <= 1392
+        assert (sizes[:, : 4 * width].reshape(4, 4, width) == sizes[0, :width]).all()
+        assert (sizes[:, 4 * width :] == sizes[0, 4 * width :]).all()
+        assert int(sizes[0, 4 * width :].sum()) == total
+        waves = int(sizes.max())
+    elif fold_columns:
         width = (108 - fold_columns) // 4
         assert workers == 108 and sizes.min() >= 1 and sizes.max() <= 116
         total = int(sizes[0, :width].sum())
@@ -146,7 +155,7 @@ def resident_times(profile, experiment="", fold_clocks=False, fold_columns=0):
             expected += [total * (i + 1) // n - total * i // n for i in range(n)]
         assert (sizes == torch.tensor(expected)[None, :]).all()
         waves = int(sizes.max())
-    elif "B" in experiment:
+    elif "B" in experiment or fold_work:
         assert workers == 108 and sizes.min() >= 1 and sizes.max() <= 116
         assert (sizes.reshape(4, 12, 9) == sizes[0, ::9].reshape(1, 12, 1)).all()
         assert sizes[0, ::9].sum() % 12 == 0
@@ -399,6 +408,8 @@ def check(
                 print("fold schedule", key, flush=True)
             fold_stream = fold_schedule.endswith("-stream")
             method = fold_schedule.removesuffix("-stream")
+            fold_work = method.endswith("-work")
+            method = method.removesuffix("-work")
             fold_publish = method if method in ("write", "cast") else ""
             fold_order = {"lead24": 3, "lead": 7, "lead48": 15, "alternate": 21, "tail": 56}.get(method, 0)
             fold_coop = 2 if fold_order else {"solo": 1, "duo": 2, "trio": 3}.get(method, 0)
@@ -484,6 +495,7 @@ def check(
                             fold_coop=fold_coop,
                             fold_order=fold_order,
                             fold_columns=fold_columns,
+                            fold_work=fold_work,
                             fold_w2=fold_w2,
                             router_copies=copies,
                             router_short=router_short,
@@ -545,6 +557,7 @@ def check(
                     fold_coop=fold_coop,
                     fold_order=fold_order,
                     fold_columns=fold_columns,
+                    fold_work=fold_work,
                     fold_w2=fold_w2,
                     fold_clocks=fold_clocks,
                     router_copies=copies,
@@ -556,7 +569,7 @@ def check(
                 partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
                 routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
                 if resident:
-                    resident_times(routes[:, -workers:], experiment, fold_clocks, fold_columns)
+                    resident_times(routes[:, -workers:], experiment, fold_clocks, fold_columns, fold_work)
                 else:
                     report(routes[:, -workers:], dual)
                 routes = routes[:, :-workers]
@@ -618,6 +631,12 @@ def main():
     ap.add_argument("--weight-mask", action="store_true")
     ap.add_argument("--separate-low", action="store_true")
     ap.add_argument("--direct-low", action="store_true")
+    ap.add_argument(
+        "--compare-ordered-low",
+        action="store_true",
+        help="Compare DIRECT_LOW and SEPARATE_LOW with the ordinary ordered contractions",
+    )
+    ap.add_argument("--small-reserve", type=int, choices=(4096, 8192, 24576), default=24576)
     ap.add_argument(
         "--first-low",
         action="store_true",
@@ -690,6 +709,13 @@ def main():
             "columns16",
             "columns20",
             "columns24",
+            "duo-work",
+            "duo-work-stream",
+            "lead-work",
+            "alternate-work",
+            "columns16-work",
+            "columns20-work",
+            "columns24-work",
         ),
     )
     ap.add_argument("--group", action="store_true", help="Use the 16-worker router in the optimized decode comparison")
@@ -705,6 +731,25 @@ def main():
         help="Compare high-only and fully masked schedules against their separate references",
     )
     args = ap.parse_args()
+    if args.small_reserve != 24576 and not args.tight:
+        ap.error("Shared L1 reserve settings require the tight worker region")
+    if args.compare_ordered_low and not (
+        args.weight_mask
+        and args.separate_low
+        and not args.both_terms
+        and not args.first_low
+        and not args.fold
+        and args.compare_decode
+        and args.planes == 8
+        and not args.expert_sum
+        and args.wide_load
+        and args.modes == ["XA"]
+        and args.precise_situ
+        and args.precise_norm
+    ):
+        ap.error(
+            "Ordered low comparison requires optimized XA controls with --weight-mask --separate-low --wide-load --compare-decode"
+        )
     if args.fold_schedules and not args.fold:
         ap.error("--fold-schedules requires --fold")
     if args.direct_low and (not args.weight_mask or args.mask_low or args.separate_low or args.expert_sum):
@@ -730,7 +775,7 @@ def main():
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
-        l1_small_size=24576,
+        l1_small_size=args.small_reserve,
         worker_l1_size=(1328 if args.tight else 1368) * 1024,
         trace_region_size=33554432,
     )
@@ -742,9 +787,12 @@ def main():
             terms = [(False, False), (True, False)]
             if args.first_low:
                 terms.append((False, True))
-        for visit, (masked, first), signs in itertools.product(
-            args.visits, terms, (False, True) if args.both_signs else (False,)
+        forms = (False, True) if args.compare_ordered_low else (args.direct_low,)
+        for visit, (masked, first), signs, direct in itertools.product(
+            args.visits, terms, (False, True) if args.both_signs else (False,), forms
         ):
+            if args.compare_ordered_low:
+                print("ordered low", "direct" if direct else "separate", flush=True)
             if args.both_signs:
                 print("TP signs", int(signs), flush=True)
             if args.both_terms:
@@ -775,9 +823,9 @@ def main():
                 args.expert_sum,
                 args.mask_low or masked,
                 args.weight_mask,
-                args.separate_low and not masked,
+                args.separate_low and not masked and not direct,
                 first,
-                args.direct_low,
+                direct,
                 args.mask_batch,
                 args.wide_load,
                 args.mask_bench,

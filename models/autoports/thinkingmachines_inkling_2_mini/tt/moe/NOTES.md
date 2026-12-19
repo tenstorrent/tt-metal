@@ -153,6 +153,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 03:37 | Repeated W2 reuse and adjacent W13 peer exchange | 0.12 | 0.08 | Probe-only. C++ checked 1,113,214 waves and 7,992,498 slots. All five baseline instruction streams match. |
 | 03:42 | Adjacent W13 column pairs with shared folded inputs | 0.14 | 0.11 | Probe-only. Exhaustive ownership check for 2,198,340 columns. All five baseline instruction streams match. |
 | 03:51 | Compare ordered products independently of folded controls | 0.035 | 0.025 | Explicit ordered baseline plus CACHE, SEPARATE_LOW and DIRECT_LOW. CLI and call checks passed. |
+| 03:49 | Token-balanced spans and ordered prefill controls | 0.08 | 0.08 | 635,280 CPU span checks. All five baseline instruction streams match. |
 
 ### Device results on 8f3296e606b
 
@@ -987,3 +988,9 @@ The 22-worker paired case shares the input expansion once per pair, about 5/9 of
 ### Ordered prefix comparison
 
 The precision probe option `--also-ordered` runs an independent original high-only baseline before each folded visit. The cached activation path, separate activation halves and direct low destination path all compare their raw TP partials, expert IDs, routing weights and batch prefixes bit for bit. The folded sweep retains its own independent baseline. These groups preserve different summation orders and are never treated as interchangeable for the exact checks. No graph dispatch changes.
+
+### Balancing according to tokens and expert changes
+
+For the 2048-token layer 0 prefix, the paired workers using 22 workers per pair run at most 314 triples. The W13 matrix floor is 4.287 ms. The single-column group runs up to 348 triples. For layer 5 the corresponding counts are 311 and 351 with a paired matrix floor of 4.246 ms. The diagnostic work split estimates a unit per slot plus one per triple. Each expert transition adds one more unit above 512 tokens and three at shorter lengths. A local scan splits cumulative cost at the nearest available boundary, leaving at least one slot and at most 116 for each remaining worker. The layer 0 predicted paired maximum falls to 290 triples. The ordinary cooperative projection has a predicted 527 in place of 563, reducing its matrix floor by 0.246 ms. The target is 0.5 ms saved at 2048. Host tests covered slot counts 12 through 1392, all supported worker group widths, both cost rules, constant and random occupancies.
+
+The independent switch `--compare-ordered-low` runs both SEPARATE_LOW and DIRECT_LOW against the same ordered narrow baseline, including signed weights when requested. The probe can select a 4096 or 8192 byte small allocation reserve with the tight 1328 KiB worker layout. These choices are confined to diagnostics.

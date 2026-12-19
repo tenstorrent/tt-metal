@@ -42,6 +42,8 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
     const uint32_t waves = plan->waves;
 #ifdef INK_MOE_FOLD_COLUMNS
     const ColumnSpan span{worker};
+#endif
+#if defined(INK_MOE_FOLD_COLUMNS) || defined(INK_MOE_FOLD_WORK)
     const unsigned start = plan->pad[19];
 #elif defined(INK_MOE_BALANCE)
     const uint32_t start = plan->pad[worker / 9];

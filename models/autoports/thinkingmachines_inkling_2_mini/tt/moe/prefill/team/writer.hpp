@@ -75,6 +75,19 @@ inline uint32_t write(
     const uint32_t average = full->waves;
 #ifdef INK_MOE_FOLD_COLUMNS
     const ColumnSpan span{worker};
+#endif
+#ifdef INK_MOE_FOLD_WORK
+#ifdef INK_MOE_FOLD_COLUMNS
+    const unsigned groups = span.columns() == 2 ? span.width : span.singles;
+    const unsigned rank = span.columns() == 2 ? worker % span.width : worker - span.cutoff;
+#else
+    constexpr unsigned groups = teams;
+    const unsigned rank = worker / 9;
+#endif
+    const auto interval = fold_span(full->length, full->expert, average * teams, blocks, groups, rank);
+    const unsigned start = interval.start;
+    const unsigned waves = interval.waves;
+#elif defined(INK_MOE_FOLD_COLUMNS)
     const unsigned start = span.boundary(average * teams, 0);
     const unsigned waves = span.boundary(average * teams, 1) - start;
 #elif defined(INK_MOE_BALANCE)
@@ -99,7 +112,7 @@ inline uint32_t write(
         {.noc_x = origin & 255, .noc_y = origin >> 8, .addr = addr + prefix + start * 64},
         {.offset_bytes = prefix});
     noc.async_read_barrier();
-#ifdef INK_MOE_FOLD_COLUMNS
+#if defined(INK_MOE_FOLD_COLUMNS) || defined(INK_MOE_FOLD_WORK)
     plan->waves = waves;
     plan->pad[19] = start;
 #elif defined(INK_MOE_BALANCE)
