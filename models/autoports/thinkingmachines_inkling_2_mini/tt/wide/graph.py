@@ -275,6 +275,7 @@ class Workspace:
             **({"weight_mask": True} if "INK_MOE_WEIGHT_MASK" in self.variant else {}),
             **({"separate_low": True} if "INK_MOE_SEPARATE_LOW" in self.variant else {}),
             **({"first_low": True} if "INK_MOE_FIRST_LOW" in self.variant else {}),
+            **({"direct_low": True} if "INK_MOE_DIRECT_LOW" in self.variant else {}),
             **({"wide_load": True} if "INK_MOE_WIDE_LOAD" in self.variant else {}),
             **({"mask_batch": True} if "INK_MOE_MASK_BATCH" in self.variant else {}),
             **({"route_signs": True} if "INK_ROUTE_SIGNS" in self.variant else {}),

@@ -165,6 +165,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 04:20 | Ordered and folded stage probe | 0.07 | 0.04 | bd25aaca5c passed 550 cases. B16 ordered separate 1654→1130 µs direct. Folded 649→605 µs with repeated expert reuse. |
 | 04:23 | Signed ordered and folded controls | 0.03 | 0.03 | Added a sign-inverted W2 comparison and paired ordered decoder diagnostics. The signed inverse preserved 147,456 CPU values including signed zeros. |
 | 04:25 | Compact B1 ordered cache controls | 0.07 | 0.05 | Checked 5,184 packets, 20,736 face rows, interleaved weight order and native five-processor builds. |
+| 04:52 | Enable direct ordered products by explicit flag | 0.06 | 0.03 | INK_ORDERED_DIRECT keeps cached B1 and applies only on ordered, expanded visits. Signed 2048-prefix B16 and micro checks passed. |
 
 ### Device results on 8f3296e606b
 
@@ -1095,3 +1096,9 @@ The decoder probe now accepts `--signed-down` to measure the odd-rank sign conve
 The optional `--also-cache` extension to `--also-ordered` compares two activation-mask changes on the original B1 precision path. CACHE_PAIR shares each input between the gate and up columns with 72 expansions instead of 144. CACHE_LINE packs four 32-byte activation rows in order before each transfer into its usual 2048-byte slot. The eight-way mask consumes those compact rows in place and copies the low row once. It supports the early prefix push and independent pull protocols. These controls require exactly one row, the cached high planes and ordinary low terms.
 
 The W13 and W2 matrix floors are 54.61 and 27.31 µs. In bd25aaca5c visit 0 the cached W13 including SiTU took 65.59 µs and activation exchange took 8.42 µs. Compact transfer uses the same 9 KiB payload per receiver and reduces request count from 288 to 72. Target 4 µs from sharing and 4 µs from compact transfer or overlap. The host packet sweep checked each live face row across the pull, push and split prefix orders, with no changes to the ordinary native instruction streams.
+
+### Direct low products on the ordered prefix
+
+The optional INK_ORDERED_DIRECT flag requires one existing INK_ORDERED_EXPERTS boundary. B1 retains the single-token cached path. Widths 2–16 use a second pair of destinations to evaluate the low term, then install its two faces without changing lane order. Ordered prefill also uses direct low products, requiring 32 instead of 40 mask pages. The marker disappears from every later visit. Existing compact and late expert policies are unaffected.
+
+The host checks exercised 13,440 schedule combinations and 8,232 B2/B4 QKV combinations including packed prompts and the optional compact face layout. No change occurred in any other flag, and the host bound the prefill launch arguments. The unsigned narrow reference at bd25aaca5c and both TP sign conventions on visit 0 at 67a733cc38 matched the ordered raw rank payloads exactly. Integrated checks still belong to the full graph.

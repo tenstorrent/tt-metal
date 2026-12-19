@@ -58,6 +58,7 @@ VARIANTS = (
     "INK_MOE_GROUP",
     "INK_GROUP_AHEAD",
     "INK_MOE_PLANES",
+    "INK_ORDERED_DIRECT",
     "INK_ORDERED_EXPERTS_6",
     "INK_ORDERED_EXPERTS_12",
     "INK_MOE_FOLD",
@@ -315,6 +316,7 @@ def expert_schedule(variant):
         "INK_MOE_WEIGHT_MASK",
         "INK_MOE_WIDE_LOAD",
         "INK_MOE_SEPARATE_LOW",
+        "INK_MOE_DIRECT_LOW",
         "INK_MOE_FIRST_LOW",
         "INK_MOE_MASK_BATCH",
     }
@@ -614,6 +616,7 @@ EXPERT_MASKS = frozenset(
         "INK_MOE_MASK_LOW",
         "INK_MOE_WEIGHT_MASK",
         "INK_MOE_SEPARATE_LOW",
+        "INK_MOE_DIRECT_LOW",
         "INK_MOE_FIRST_LOW",
         "INK_MOE_WIDE_LOAD",
         "INK_MOE_MASK_BATCH",
@@ -661,6 +664,8 @@ def visit_schedule(variant, visit):
         # operands. Keep the physical layout and compact KV correction.
         plain_limit = PLAIN_BANKS[next(iter(plain))]
     ordered = ORDERED_BANKS.keys() & set(variant)
+    if "INK_ORDERED_DIRECT" in variant and not ordered:
+        raise ValueError("Direct low products require an ordered expert prefix")
     if ordered:
         if len(ordered) != 1:
             raise ValueError("Choose exactly one ordered expert boundary")
@@ -672,7 +677,7 @@ def visit_schedule(variant, visit):
         ):
             raise ValueError("Ordered expert visits must fit entirely on expanded banks")
         # Limit changes to a whole number of six-visit banks.
-        drop = ordered
+        drop = ordered | {"INK_ORDERED_DIRECT"}
         restore = ()
         if visit < limit:
             drop.update(
@@ -680,7 +685,8 @@ def visit_schedule(variant, visit):
             )
             restore = ("INK_MOE_CACHE", "INK_MOE_AHEAD")
             if "INK_MOE_SINGLE" not in variant:
-                restore += ("INK_MOE_WEIGHT_MASK", "INK_MOE_SEPARATE_LOW", "INK_MOE_WIDE_LOAD")
+                low = "INK_MOE_DIRECT_LOW" if "INK_ORDERED_DIRECT" in variant else "INK_MOE_SEPARATE_LOW"
+                restore += ("INK_MOE_WEIGHT_MASK", low, "INK_MOE_WIDE_LOAD")
         variant = (*(k for k in variant if k not in drop), *(k for k in restore if k not in variant))
     if plain:
         if visit >= plain_limit:
