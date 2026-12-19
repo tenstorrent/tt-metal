@@ -12,6 +12,21 @@ from .project_pool import SUFFIX_MS, Call, Pool, Replay, backtest, observed, str
 
 
 class TestProjectedPool(unittest.TestCase):
+    def test_extended_envelope(self):
+        at_limit = [[(0.0, 245759, 1)]]
+        with self.assertRaises(ValueError):
+            Replay(at_limit, 1, 983040, count=1)
+        with self.assertRaises(ValueError):
+            Replay(at_limit, 1, 884736, count=1, extended=True)
+        with self.assertRaises(ValueError):
+            Replay(at_limit, 1, 983040, count=1, extended=True, slots=16)
+        with self.assertRaises(ValueError):
+            Replay([[(0.0, 245760, 1)]], 1, 983040, count=1, extended=True)
+        with self.assertRaises(ValueError):
+            Replay([[(0.0, 128, 16385)]], 1, 983040, count=1, extended=True)
+        result = Replay(at_limit, 1, 983040, count=1, extended=True).run()
+        self.assertEqual(result["prompt"], 245759)
+
     def test_guard_null_and_fifo(self):
         pool = Pool(2, 7 * 32, 4, True)
         self.assertEqual(pool.capacity, 8)

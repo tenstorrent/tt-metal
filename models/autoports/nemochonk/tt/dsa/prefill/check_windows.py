@@ -201,6 +201,11 @@ def check(mesh, ckpt, args):
                 )
             else:
                 run, normalized, update = pair.bind_wide(exchange, src, dst, n, metadata=meta, cache=cache, table=table)
+        if args.paired_down and n in (128, 512):
+            # These exact widths each bind one (up, attention, down) triplet.
+            # An adjacent pair needs two windows, checked at 2048 and 4096.
+            assert not stage.overlap_projections and len(run.parts) == 3
+            assert all(callable(op) for op in run.parts)
         if stage.overlap_projections and not rolling:
             assert run.overlaps > 0
             print("adjacent projection pairs", run.overlaps, flush=True)
@@ -636,7 +641,11 @@ def main():
             for n in (128, 512, 2048, 4096):
                 args.rows = n
                 args.piece = min(n, 512)
-                check(mesh, ckpt, args)
+                if n in (128, 512):
+                    with patch.object(DSA, "overlap_projections", False):
+                        check(mesh, ckpt, args)
+                else:
+                    check(mesh, ckpt, args)
         else:
             check(mesh, ckpt, args)
     finally:

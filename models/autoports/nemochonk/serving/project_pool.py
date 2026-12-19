@@ -237,6 +237,7 @@ class Replay:
         output_scale=1.0,
         host_ms=2.0,
         inline=False,
+        extended=False,
         fit=None,
     ):
         if not tasks or not all(tasks):
@@ -251,6 +252,13 @@ class Replay:
         self.pool = Pool(users, tokens, slots, consumed)
         self.cost = {k: v for k, v in SUFFIX_MS.items() if k <= chunk and (intermediate or k != 1024)}
         self.inline = inline
+        self.context = 131072
+        if extended:
+            from ..tt.cache_size import ExtendedConversationPool
+
+            layout = ExtendedConversationPool(tokens, 16, ExtendedConversationPool.length)
+            layout.check_prefix(slots, chunk)
+            self.context = layout.context
         self.fit = fit
         self.prefill_scale = prefill_scale
         self.host = host_ms * 0.001
@@ -297,7 +305,7 @@ class Replay:
         previous = self.work[job][turn - 1][1] if turn else 0
         if not (
             previous < n
-            and n + output <= 131072
+            and n + output <= self.context
             and n + output - 1 <= self.pool.capacity * BLOCK
             and 1 <= output <= 16384
             and delay >= 0
@@ -546,6 +554,7 @@ def main():
     cli.add_argument("--tokens", type=int, nargs="+", default=[524288, 786432, 884736])
     cli.add_argument("--users", type=int, nargs="+", default=[8, 16])
     cli.add_argument("--seeds", type=int, default=5)
+    cli.add_argument("--extended", action="store_true", help="Use the extended B16 conversation profile geometry")
     cli.add_argument("--interleave", type=int, nargs=2, default=(2, 1))
     cli.add_argument("--chunk", type=int, choices=(2048, 4096), default=4096)
     cli.add_argument("--intermediate", action=argparse.BooleanOptionalAction, default=True, help="1024-row trace")
