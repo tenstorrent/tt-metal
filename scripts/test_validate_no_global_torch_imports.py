@@ -22,8 +22,13 @@ def test_only_module_scope_torch_imports_are_rejected():
     assert statements("import torch") == ["import torch"]
     assert statements("import torch, numpy") == ["import torch"]
     assert statements("from torch import nn") == ["from torch import ..."]
-    assert statements("import torch.nn") == []
-    assert statements("from torch.nn import Module") == []
+    # A submodule import loads torch as well.
+    assert statements("import torch.nn as nn") == ["import torch.nn"]
+    assert statements("import torch.distributed") == ["import torch.distributed"]
+    assert statements("from torch.nn.functional import relu") == ["from torch.nn.functional import ..."]
+    assert statements("import torchvision\nfrom torchtune import models") == []
+    assert statements("from . import torch") == []
+    assert statements("async def load():\n    import torch.nn\n    from torch.nn import Linear") == []
     assert (
         statements(
             """
