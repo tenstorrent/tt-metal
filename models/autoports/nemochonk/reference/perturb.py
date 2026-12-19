@@ -22,6 +22,41 @@ def rounded(x, mode):
     raise ValueError(mode)
 
 
+def switches(ckpt, index, expected, trial):
+    """Measure FP32 top-k discontinuities on the exact inputs to this router."""
+    prefix = f"layers.{index}."
+    gate = ckpt(prefix + "gate.weight")
+    bias = ckpt(prefix + "router_biases")
+
+    def rank(state):
+        raw = torch.nn.functional.linear(state["shortcut"], gate).sigmoid()
+        values, ids = (raw + bias).topk(11)
+        if not torch.equal(ids[:, :10].sort(-1).values, state["expert_ids"].sort(-1).values):
+            raise AssertionError(f"Inconsistent selection at {index}")
+        return raw, values[:, 9] - values[:, 10]
+
+    ideal, margin = rank(expected)
+    actual, _ = rank(trial)
+    selected = expected["expert_ids"]
+    changed = (selected.sort(-1).values != trial["expert_ids"].sort(-1).values).any(-1)
+    delta = (ideal - actual).abs().amax(-1)
+    # A different member requires crossing the reference rank 10/11 gap.
+    if (margin[changed] > 2 * delta[changed] + 2e-7).any():
+        raise AssertionError("Selection inconsistent with measured scores")
+    result = dict(reference_gap_median=margin.median().item(), max_error=delta.max().item())
+    if changed.any():
+        value, position = margin.masked_fill(~changed, -1).max(0)
+        result.update(
+            changed_gap_max=value.item(),
+            position=int(position),
+            first_positions=changed.nonzero().flatten()[:8].tolist(),
+            original=selected[position].tolist(),
+            trial=trial["expert_ids"][position].tolist(),
+            changed_gap_median=margin[changed].median().item(),
+        )
+    return result
+
+
 class FixedRoutes:
     """Diagnostic intervention on top-k membership only. Never used to generate a golden."""
 
@@ -83,6 +118,8 @@ def replay(ckpt, root, layer, mode, out, *, fix_routes=False):
         if routes is not None:
             changed = (routes.sort(-1).values != gold["expert_ids"].sort(-1).values).any(dim=1)
             row["changed_sets"] = int(changed.sum())
+            if not fix_routes and mode != "control":
+                row["cutoff"] = switches(ckpt, i, gold, state)
         rows.append(row)
         print(json.dumps(row), flush=True)
     save_logits(ckpt, x, out, first)

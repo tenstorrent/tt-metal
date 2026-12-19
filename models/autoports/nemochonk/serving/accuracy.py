@@ -125,6 +125,9 @@ def main():
     p.add_argument(
         "--session", action="store_true", help="Check cold and restored exact logits for the same teacher tokens"
     )
+    p.add_argument(
+        "--bf16-head", action="store_true", help="Diagnostic control with the entire vocabulary projection in BF16"
+    )
     p.add_argument("--compare", type=Path, help="Directory with accepted session_*.pt teacher logits")
     p.add_argument("--kv-tokens", type=int, help="Total requested pool, excluding per-user output guards")
     options(p)
@@ -144,6 +147,10 @@ def main():
     prefix_features(p)
     page_option(p)
     a = p.parse_args()
+    if a.bf16_head:
+        from ..tt.model import Model
+
+        Model.head_precision = "bf16"
     if a.page_order:
         os.environ["NEMO_PAGE_ORDER"] = a.page_order
     check_order(os.getenv("NEMO_PAGE_ORDER"), a.capacity, a.context)
@@ -204,6 +211,11 @@ def main():
     try:
         model = initialize(mesh, a.capacity, a.context, a.cache, pool=pool)
         try:
+            if a.bf16_head:
+                head = model.generator.model.head
+                if any(stripe.bfp8 for stripe in head.stripes) or any(w.dtype != ttnn.bfloat16 for w in head.weights):
+                    raise AssertionError("Vocabulary control contains a reduced precision stripe")
+                print("Verified BF16 vocabulary weights on all", len(head.stripes), "streams", flush=True)
             if a.concurrent:
                 from .concurrent import replay
 

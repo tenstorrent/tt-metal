@@ -1,4 +1,4 @@
-Current item: Separate expert route changes from recurrent error on interrupted and framed inputs | Started 2026-12-19T04:48:33Z | Next: Measure per-layer growth and sharp query-key scores | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Establish matched all-BF16 GDP and output projection controls through the serving adapter | Started 2026-12-19T04:52:30Z | Next: Check switch amplification on a complete tool exchange | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3495,3 +3495,44 @@ equality check, before the first intervention. With four
 OMP and MKL threads, as used for these goldens, every
 residual was identical and all 514 next-token distributions
 gave KL 0. Control cost .015 h. The check stays exact.
+
+04:50 UTC. Replay with expert choices fixed and weights
+recomputed, .014 h vs .045 h. The single BF16 cast after
+block 0 followed by FP32 now gives mean relative error
+.000375 at layer 30 and .000603 at 70 rather than
+.01454 and .08281. KL mean 5.1483e−6, p95 1.5942e−5,
+all 514 top-1 match. Natural top-10 switches account for
+nearly the entire KL difference in that CPU experiment.
+They can affect future rows through attention and GDP. It
+does not attribute all served error to the router kernel.
+Diagnose cutoffs and compare a later cast at 30 (forecast
+less than half the KL if the early routes dominate) with
+a matched four-thread replay from zero. Estimate .06 h
+host, .06 h CPU.
+
+04:52 UTC. After the BF16 cast at 0, the first affected
+positions at L5 were 3, 365, 403, 529, 586 of 640.
+Maximum displaced rank 10/11 gap .000196 vs median gap
+.002159. All sets match direct FP32 recomputation on
+their own inputs. Changed memberships by L21/30/41/61/66
+grew to 9/47/140/240/234. At 30 the maximum displaced
+margin reached .020508. Final distributions reproduce
+the original CPU perturbation scores. .015 CPU h.
+
+Add an independent diagnostic switch on the accuracy
+runner for BF16 output projection. That leg adds
+188743680 bytes/chip or 368.64 µs at peak. Full GDP
+and vocabulary combined leave nominal headroom
+346331136 bytes/chip at the conversation pool allocation.
+The head cannot change any previous route on a fixed teacher
+and provides a useful KL control. Verify the loaded stripes.
+Estimate .05 h host, .09 h device beyond the GDP-only run.
+
+Moving the CPU cast from layer 0 to 30 reduced mean KL
+to .00313635, p95 .007909, 507/514 matches, .007 CPU h.
+The layer-70 mean relative error .01918 is still 32×
+the value when holding routes fixed throughout. Host .03 h.
+Added --bf16-head only to the diagnostic teacher runner.
+Dry-run plans match required geometries and enable full
+GDP with a 192/112 MB trace respectively. 309+7 CPU checks
+passed. Implementation .012 h.
