@@ -76,6 +76,9 @@ VARIANTS = (
     "INK_HEAD_PLANES",
     "INK_HEAD_VECTOR",
     "INK_TYPED_PLANES",
+    "INK_TINY_HEADS",
+    "INK_HEAD_CACHE",
+    "INK_DENSE_HEADS",
     "INK_ALIGNED_HALF_RNE",
     "INK_DUAL_COEFF",
     "INK_STRIPE_ROWS",
@@ -359,6 +362,15 @@ def paired_visits(variant):
         raise ValueError("FP16 round-to-even needs alignment to the BF16 shift")
     if "INK_TINY_HEADS" in variant and "INK_TYPED_PLANES" in variant:
         raise ValueError("The matrix row MOP requires 32 by 32 tiles")
+    if "INK_TINY_HEADS" in variant:
+        required = {"INK_HEAD_PLANES", "INK_FLOAT_ATTN", "INK_FLOAT_RING", "INKLING_LOW_GATE", "INKLING_LOW_WO"}
+        conflicts = {"INK_HALF_QKV", "INK_HALF_WO", "INK_HALF_MLP"}
+        if not selected or not required.issubset(variant) or conflicts.intersection(variant):
+            raise ValueError("Small attention operands require paired attention and ordinary projection formats")
+        if selected[0] != 48 and not {"INK_LIGHT_LATE", "INK_LIGHT_POST", "INK_BYTE_KV"}.intersection(variant):
+            raise ValueError("Small attention operands must be disabled with unpaired KV pages")
+    elif "INK_HEAD_CACHE" in variant or "INK_DENSE_HEADS" in variant:
+        raise ValueError("Cached and dense 8-row schedules require small attention operands")
     return selected[0] if selected else 0
 
 
@@ -400,6 +412,9 @@ def visit_schedule(variant, visit):
         "INK_HEAD_PLANES",
         "INK_HEAD_VECTOR",
         "INK_TYPED_PLANES",
+        "INK_TINY_HEADS",
+        "INK_HEAD_CACHE",
+        "INK_DENSE_HEADS",
         "INK_HALF_RNE",
         "INK_ALIGNED_HALF_RNE",
         "INK_WIDE_FLOAT_PIPE",

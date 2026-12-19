@@ -26,6 +26,8 @@ def buffers(
     paired=False,
     float_ring=False,
     tiny=False,
+    tiny_heads=False,
+    cache_heads=False,
     expert_planes=False,
     local_wo=False,
 ):
@@ -60,6 +62,8 @@ def buffers(
     options = {"paired": True} if paired else {}
     if float_ring:
         options["float_ring"] = True
+    if tiny_heads:
+        options.update(low_gate=True, tiny_heads=True, cache_heads=cache_heads)
     attention = attention_buffers(cores, fixed=fixed, **options)
     if resident:
         if not stripe:
@@ -152,6 +156,9 @@ def descriptor(
                 "INK_WIDE_BYTES",
                 "INK_FLOAT_ATTN",
                 "INK_TYPED_PLANES",
+                "INK_TINY_HEADS",
+                "INK_HEAD_CACHE",
+                "INK_DENSE_HEADS",
                 "INK_HEAD_PLANES",
                 "INK_HEAD_VECTOR",
                 "INK_HALF_RNE",
@@ -361,6 +368,8 @@ def descriptor(
             paired=paired,
             float_ring=float_ring,
             tiny=tiny,
+            tiny_heads="INK_TINY_HEADS" in variant,
+            cache_heads="INK_HEAD_CACHE" in variant,
             expert_planes=expert_planes or "INK_LOCAL_QKV" in variant or local_ctrl,
             local_wo=local_wo,
         ),

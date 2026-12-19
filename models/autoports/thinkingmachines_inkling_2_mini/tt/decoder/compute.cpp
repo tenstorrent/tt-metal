@@ -223,8 +223,21 @@ void kernel_main() {
     DataflowBuffer(2).pop_front(72);
 #endif
     attn::prologue_compute(p.worker, p.rows, p.full, p.chunk);
+#ifdef INK_TINY_HEADS
+    // The last prologue use of 32-row operands is complete. Only the
+    // query and probability matrix and their results switch geometry.
+    if (p.worker < 64) {
+        reconfig_full_operand<SrcOrder::Reverse>(18, 21);
+        pack_reconfig_data_format<true>(24);
+    }
+#endif
     attn::sdpa_compute(p.worker, p.rows, p.full);
+#ifdef INK_TINY_HEADS
+    reconfig_full_operand<SrcOrder::Reverse>(3, 1);
+    pack_reconfig_data_format<true>(17);
+#else
     reconfig_data_format<SrcOrder::Reverse>(3, 1);
+#endif
 #ifdef INKLING_LOW_WO
     pack_reconfig_data_format(17);
 #ifdef INK_LOCAL_WO

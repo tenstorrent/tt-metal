@@ -95,6 +95,31 @@ class TestPairedCache(unittest.TestCase):
             with self.assertRaises(ValueError):
                 schedule(base + required + (opt,), 1)
 
+    def test_tiny_heads(self):
+        fixed = self.base + (
+            "INK_HEAD_PLANES",
+            "INK_FLOAT_ATTN",
+            "INK_FLOAT_RING",
+            "INKLING_LOW_GATE",
+            "INKLING_LOW_WO",
+        )
+        small = ("INK_TINY_HEADS", "INK_HEAD_CACHE", "INK_DENSE_HEADS")
+        valid = fixed + ("INK_PAIR_ALL",) + small
+        self.assertEqual(paired_visits(valid), 48)
+        for k in valid[:-2]:
+            with self.assertRaises(ValueError):
+                paired_visits(tuple(f for f in valid if f != k))
+        for k in ("INK_TYPED_PLANES", "INK_HALF_QKV", "INK_HALF_WO", "INK_HALF_MLP"):
+            with self.assertRaises(ValueError):
+                paired_visits(valid + (k,))
+        split = fixed + ("INK_PAIR_FOUR",) + small
+        with self.assertRaises(ValueError):
+            paired_visits(split)
+        for v in range(48):
+            s = visit_schedule(split + ("INK_LIGHT_LATE",), v)
+            self.assertEqual(paired_visits(s), 24)
+            self.assertEqual(set(s).intersection(small), set(small) if v < 24 else set())
+
     def test_correction_window(self):
         flags = self.base + (
             "INK_PAIR_ALL",
