@@ -3,12 +3,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // MAGI-2 refiner residual add + row sum of squares (rf_kernels.add_sumsq): per row-tile r of this core, the WT
-// tiles of x (fp32) and d (bf16) of row r (pages r * WT + k) in blocks of BLOCK.
+// tiles of x (fp32) and d (bf16) of row r (pages r * WT + k) in blocks of BLOCK. D_SPLIT: d in two row parts, pages
+// from D_SPLIT on in the second (common arg 2; split_pages.hpp).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "split_pages.hpp"
+
+#ifndef D_SPLIT
+#define D_SPLIT 0
+#endif
 
 void kernel_main() {
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
@@ -29,6 +35,7 @@ void kernel_main() {
     const uint32_t dp = get_local_cb_interface(cb_d).fifo_page_size;
     const auto s_x = TensorAccessor(x_args, x_addr);
     const auto s_d = TensorAccessor(d_args, d_addr);
+    const auto s_d1 = TensorAccessor(d_args, D_SPLIT ? get_common_arg_val<uint32_t>(2) : d_addr);
 
     Noc noc;
     CircularBuffer cbx(cb_x), cbd(cb_d);
@@ -38,7 +45,9 @@ void kernel_main() {
             cbd.reserve_back(BLOCK);
             for (uint32_t b = 0; b < BLOCK; ++b) {
                 noc.async_read(s_x, cbx, xp, {.page_id = r * WT + k + b}, {.offset_bytes = b * xp});
-                noc.async_read(s_d, cbd, dp, {.page_id = r * WT + k + b}, {.offset_bytes = b * dp});
+                uint32_t dpage = r * WT + k + b;
+                const auto& sd = split_part<D_SPLIT>(s_d, s_d1, dpage);
+                noc.async_read(sd, cbd, dp, {.page_id = dpage}, {.offset_bytes = b * dp});
             }
             noc.async_read_barrier();
             cbx.push_back(BLOCK);

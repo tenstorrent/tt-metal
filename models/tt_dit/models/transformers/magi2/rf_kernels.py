@@ -18,6 +18,7 @@ import zlib
 
 import ttnn
 
+from .eltwise_kernel import split_pages
 from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
@@ -37,11 +38,15 @@ def _ok(t: ttnn.Tensor, dtype) -> bool:
     return t.dtype == dtype and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded()
 
 
-def add_sumsq(x: ttnn.Tensor, d: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-    """x [1, 1, R, C] fp32, d [1, 1, R, C] bf16 -> (h = x + d fp32 [1, 1, R, C], ss = sum_c h^2 fp32 [1, 1, R, 1],
-    column 0 of each tile)."""
+def add_sumsq(x: ttnn.Tensor, d: ttnn.Tensor | list[ttnn.Tensor]) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """x [1, 1, R, C] fp32, d [1, 1, R, C] bf16 (or its two row parts, `eltwise_kernel.split_pages`) -> (h = x + d fp32
+    [1, 1, R, C], ss = sum_c h^2 fp32 [1, 1, R, 1], column 0 of each tile)."""
+    ds, d_split = split_pages(d)
+    d = ds[0]
     assert _ok(x, ttnn.float32) and _ok(d, ttnn.bfloat16), (x.dtype, d.dtype)
-    assert list(x.padded_shape) == list(d.padded_shape) and x.shape[-1] == x.padded_shape[-1], (x.shape, d.shape)
+    dshape = list(d.padded_shape)
+    dshape[-2] *= len(ds)
+    assert list(x.padded_shape) == dshape and x.shape[-1] == x.padded_shape[-1], (x.shape, d.shape)
     c = x.padded_shape[-1]
     rows = 1
     for s in list(x.padded_shape)[:-1]:
@@ -52,8 +57,8 @@ def add_sumsq(x: ttnn.Tensor, d: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]
     h = ttnn.allocate_tensor_on_device(x.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, x.memory_config())
     ss = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x.shape)[:-1] + [1]), ttnn.float32, ttnn.TILE_LAYOUT, device,
                                         x.memory_config())  # fmt: skip
-    io = [x, d, h, ss]
-    key = ("rf_addss", id(device), rt, wt, block) + tuple(t.memory_config().buffer_type for t in io)
+    io = [x, *ds, h, ss]
+    key = ("rf_addss", id(device), rt, wt, block, d_split) + tuple(t.memory_config().buffer_type for t in io)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -74,7 +79,8 @@ def add_sumsq(x: ttnn.Tensor, d: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_rf_addss.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * (1 + len(ds)), config=ttnn.ReaderConfigDescriptor(),
+                                  defines=wd + ([("D_SPLIT", str(d_split))] if d_split else [])),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_rf_addss.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0, 0], config=ttnn.WriterConfigDescriptor(), defines=wd),
@@ -85,7 +91,7 @@ def add_sumsq(x: ttnn.Tensor, d: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686345 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    kernels[0].common_runtime_args = [x.buffer_address(), d.buffer_address()]
+    kernels[0].common_runtime_args = [x.buffer_address()] + [t.buffer_address() for t in ds]
     kernels[1].common_runtime_args = [h.buffer_address(), ss.buffer_address()]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash

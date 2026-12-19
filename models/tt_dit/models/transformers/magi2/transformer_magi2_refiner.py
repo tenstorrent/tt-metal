@@ -64,7 +64,8 @@ AG_MUX_BUFFERS = 16
 WORKER_GRID = (11, 10)  # the window attention's cores: all but the CCL column
 # The all-gather matmuls and the matmul + reduce-scatters run on this many row chunks of a shard: their gathered
 # input (a ping-pong pair) and the reduce-scatter's intermediate are [rows, 4096] bf16 each, which at full size
-# (65,536 rows: 512 MB) do not fit beside what the preview leaves resident in the pipeline.
+# (65,536 rows: 512 MB) do not fit beside what the preview leaves resident in the pipeline. In one-modality layers the
+# chunks are the row parts the layer's own kernels write and read (eltwise_kernel.split_pages): no slices or concats.
 ROW_CHUNKS = 2
 
 
@@ -100,10 +101,11 @@ def _tp_sum(layout: MeshLayout, ss: ttnn.Tensor) -> ttnn.Tensor:
     return out
 
 
-def _norm(norm: MultiModalityRMSNorm, x: ttnn.Tensor, ss: ttnn.Tensor | None, masks, layout) -> ttnn.Tensor:
+def _norm(norm: MultiModalityRMSNorm, x: ttnn.Tensor, ss: ttnn.Tensor | None, masks, layout,
+          parts: int = 1) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
     """bf16(norm(x, masks)) for x [1, 1, R, 4096 / tp] fp32 or bf16 (this device's columns; MultiModalityRMSNorm.exact's
     arithmetic); `ss`: x's row sums of squares (this device's columns) when the residual add made them (deallocated
-    here), else computed."""
+    here), else computed. `parts` 2: as its two row parts (a list)."""
     if ss is None:
         ss = row_sumsq(x)
     ss = _tp_sum(layout, ss)
@@ -116,7 +118,7 @@ def _norm(norm: MultiModalityRMSNorm, x: ttnn.Tensor, ss: ttnn.Tensor | None, ma
 
     mk = list(masks)[: norm.num_modality] if norm.num_modality > 1 else None
     out = norm_apply(x, ss, norm._cached("tp_cols", make), mk, dtype=ttnn.bfloat16, inv_dim=1.0 / norm.dim,
-                     eps=norm.eps)  # fmt: skip
+                     eps=norm.eps, parts=parts)  # fmt: skip
     ttnn.deallocate(ss)
     return out
 
@@ -186,6 +188,11 @@ def _row_chunks(x: ttnn.Tensor) -> list[ttnn.Tensor]:
     step = r // ROW_CHUNKS
     assert step * ROW_CHUNKS == r and step % TILE == 0, r
     return [ttnn.slice(x, [0, 0, a, 0], [1, 1, a + step, c]) for a in range(0, r, step)]
+
+
+def _free(t: ttnn.Tensor | list[ttnn.Tensor]) -> None:
+    for x in t if isinstance(t, list) else [t]:
+        ttnn.deallocate(x)
 
 
 def _cat_rows(parts: list[ttnn.Tensor]) -> ttnn.Tensor:
@@ -263,11 +270,14 @@ class RefinerAttention(Module):
         return q.derived_weight("qkv gate", lambda w: ttnn.concat([q.modality_weight(VIDEO),
                                                                    g.modality_weight(VIDEO)], dim=-1))  # fmt: skip
 
-    def forward(self, qkv: ttnn.Tensor, seq: RefinerSequence) -> ttnn.Tensor:
-        """qkv [1, 1, R, (hq + 2 hkv) D] bf16 (the raw projections of this device's heads, its shard's rows) ->
-        attention [1, hq, R, D] bf16: the heads split with q / k norm + RoPE in one op, window attention."""
+    def forward(self, qkv: ttnn.Tensor | list[ttnn.Tensor], seq: RefinerSequence) -> ttnn.Tensor:
+        """qkv [1, 1, R, (hq + 2 hkv) D] bf16 (the raw projections of this device's heads, its shard's rows; one-modality
+        layers: or its row parts) -> attention [1, hq, R, D] bf16: the heads split with q / k norm + RoPE in one op,
+        window attention."""
         rope = seq.rope
-        q, k, v = qkv_heads_norm_rope(qkv, self.hq, qkv.shape[-2], _video_bcast(self.q_norm), _video_bcast(self.k_norm),
+        rows = sum(t.shape[-2] for t in qkv) if isinstance(qkv, list) else qkv.shape[-2]
+        assert self.num_modality == 1 or not isinstance(qkv, list)
+        q, k, v = qkv_heads_norm_rope(qkv, self.hq, rows, _video_bcast(self.q_norm), _video_bcast(self.k_norm),
                                       rope.cos, rope.sin_s, eps=self.q_norm.eps, half=rope.half,
                                       kv_heads=self.hkv)  # fmt: skip
         if self.num_modality > 1:  # the text blocks' rows again with each row's modality weight
@@ -338,20 +348,20 @@ class RefinerMLP(Module):
             return lin.derived_weight("swiglu pairs", swiglu_pairs)
         return lin.derived_weight("swiglu pairs", lambda w: swiglu_pairs(lin.modality_weight(VIDEO)))
 
-    def forward(self, h: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence) -> ttnn.Tensor:
-        """h [1, 1, R, 4096 / tp] fp32 (this device's columns) -> bf16, the same columns."""
+    def forward(self, h: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence) -> ttnn.Tensor | list[ttnn.Tensor]:
+        """h [1, 1, R, 4096 / tp] fp32 (this device's columns) -> bf16, the same columns (one-modality layers: as
+        ROW_CHUNKS row parts)."""
         lay, lin = self.layout, self.up_gate_proj
-        xn = _norm(self.pre_norm, h, ss, seq.head_masks, lay)
         glu = ttnn.experimental.SwigluMode.Oai
-        if self.num_modality == 1:  # each row chunk through both linears
+        if self.num_modality == 1:  # each row part through both linears
             outs = []
-            for xs in _row_chunks(xn):
+            for xs in _norm(self.pre_norm, h, ss, seq.head_masks, lay, parts=ROW_CHUNKS):
                 sc = lay.ag_matmul(xs, self.swiglu_weight(), lin.compute, AG_MUX_BUFFERS, swiglu_mode=glu)
                 ttnn.deallocate(xs)
                 outs.append(lay.matmul_reduce_scatter(sc, self.down_proj.weight.data, self.down_proj.compute))
                 ttnn.deallocate(sc)
-            ttnn.deallocate(xn)
-            return _cat_rows(outs)
+            return outs
+        xn = _norm(self.pre_norm, h, ss, seq.head_masks, lay)
         s = _ag_matmul_rows(lay, xn, self.swiglu_weight(), lin.compute, swiglu_mode=glu)
         xt = _text_input(lay, xn, seq, gather=True)
         _col_text(lin, s, xt, seq, glu=True)
@@ -371,11 +381,29 @@ class RefinerLayer(Module):
         self.attention = RefinerAttention(layout, num_modality=nm)
         self.mlp = RefinerMLP(layout, num_modality=nm)
 
-    def attention_out(self, x: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence) -> ttnn.Tensor:
+    def attention_out(self, x: ttnn.Tensor, ss: ttnn.Tensor | None,
+                      seq: RefinerSequence) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
         """attention(x) bf16 for x [1, 1, R, 4096 / tp] (this device's columns; `ss`: see `_norm`), the same
-        columns."""
+        columns (one-modality layers: as ROW_CHUNKS row parts)."""
         att = self.attention
         lay, lq, lg = att.layout, att.linear_qkv, att.linear_g
+        if att.num_modality == 1:  # row parts from the norm to the projection
+            qkv, g = [], []
+            for xs in _norm(att.pre_norm, x, ss, seq.head_masks, lay, parts=ROW_CHUNKS):
+                q_, g_ = lay.ag_matmul(xs, att.qkv_gate_weight(), lq.compute, AG_MUX_BUFFERS,
+                                       chunk_sizes=[lq.local_out, lg.local_out])  # fmt: skip
+                ttnn.deallocate(xs)
+                qkv.append(q_)
+                g.append(g_)
+            o_h = att(qkv, seq)
+            _free(qkv)
+            gated = gate_mul_gseg([o_h], g, HEAD_DIM // TILE, parts=ROW_CHUNKS)
+            _free(g)
+            ttnn.deallocate(o_h)
+            lp = att.linear_proj
+            outs = [lay.matmul_reduce_scatter(t, lp.weight.data, lp.compute) for t in gated]
+            _free(gated)
+            return outs
         xn = _norm(att.pre_norm, x, ss, seq.head_masks, lay)
         qkv, g = _ag_matmul_rows(lay, xn, att.qkv_gate_weight(), lq.compute, chunk_sizes=[lq.local_out, lg.local_out])
         if att.num_modality > 1:
@@ -403,13 +431,15 @@ class RefinerLayer(Module):
         over these columns (None for layer 0) -> (fp32 output, its row sums of squares over these columns)."""
         a = self.attention_out(x, ss, seq)
         if x.dtype == ttnn.bfloat16:  # layer 0: bf16 + bf16 stays bf16 in torch
+            if isinstance(a, list):
+                a = _cat_rows(a)
             h, ss = to_f32(to_bf16(ttnn.add(to_f32(x), to_f32(a)))), None
         else:
             h, ss = add_sumsq(x, a)
-        ttnn.deallocate(a)
+        _free(a)
         d = self.mlp_out(h, ss, seq)
         out, ss = add_sumsq(h, d)
-        ttnn.deallocate(d)
+        _free(d)
         ttnn.deallocate(h)
         return out, ss
 

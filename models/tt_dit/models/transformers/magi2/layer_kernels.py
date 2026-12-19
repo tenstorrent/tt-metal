@@ -20,7 +20,7 @@ import zlib
 
 import ttnn
 
-from .eltwise_kernel import BF16_TILE, F32_TILE, _cb, _launch, _rows
+from .eltwise_kernel import BF16_TILE, F32_TILE, _cb, _launch, _rows, alloc_parts, split_pages
 from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines, f32_bits
 
 _PROGRAMS: dict[tuple, tuple] = {}
@@ -230,24 +230,27 @@ def qk_norm_rope(q: ttnn.Tensor, k: ttnn.Tensor, wq: ttnn.Tensor, wk: ttnn.Tenso
 QK_V = 8
 
 
-def qkv_heads_norm_rope(qkv: ttnn.Tensor, heads: int, r0: int, wq: ttnn.Tensor, wk: ttnn.Tensor, cos: ttnn.Tensor,
+def qkv_heads_norm_rope(qkv: ttnn.Tensor | list[ttnn.Tensor], heads: int, r0: int, wq: ttnn.Tensor, wk: ttnn.Tensor,
+                        cos: ttnn.Tensor,
                         sin_s: ttnn.Tensor, *, eps: float, half: int,
                         kv_heads: int | None = None) -> list[ttnn.Tensor]:  # fmt: skip
     """nlp_create_qkv_heads(qkv, heads, kv_heads) -> q [1, H, R, 128], k, v [1, Hk, R, 128] (kv_heads: H by
     default); q / k = qk_norm_rope(q, k, ...); then each sliced to the row segments [0, r0) and [r0, R) (r0 = R: one
-    segment) as one op. qkv [1, 1, R, (H + 2 Hk) 128] bf16 -> [q_0, k_0, v_0] (+ [q_1, k_1, v_1]) bf16; the same values
-    (qk_norm_rope's compute kernel).
+    segment) as one op. qkv [1, 1, R, (H + 2 Hk) 128] bf16 (or its two row parts, `eltwise_kernel.split_pages`) ->
+    [q_0, k_0, v_0] (+ [q_1, k_1, v_1]) bf16; the same values (qk_norm_rope's compute kernel).
     """
+    qkvs, qkv_split = split_pages(qkv)
+    qkv = qkvs[0]
     for t in (wq, wk, cos, sin_s):
         assert _ok(t, ttnn.float32), (t.dtype, t.layout)
     assert _ok(qkv, ttnn.bfloat16), (qkv.dtype, qkv.layout)
     D = 4 * TILE
-    R = qkv.padded_shape[-2]
+    R = qkv.padded_shape[-2] * len(qkvs)
     hk = kv_heads or heads
     assert heads % hk == 0, (heads, hk)
     width = (heads + 2 * hk) * D
-    assert list(qkv.padded_shape) == [1, 1, R, width] and qkv.shape[-1] == width, qkv.shape
-    assert qkv.shape[-2] == R and R % TILE == 0 and r0 % TILE == 0 and 0 < r0 <= R, (qkv.shape, r0)
+    assert list(qkv.padded_shape) == [1, 1, R // len(qkvs), width] and qkv.shape[-1] == width, qkv.shape
+    assert qkv.shape[-2] * len(qkvs) == R and R % TILE == 0 and r0 % TILE == 0 and 0 < r0 <= R, (qkv.shape, r0)
     assert half > 0 and half % 16 == 0 and 2 * half <= D, half
     assert list(cos.padded_shape)[-2:] == [R, D] and list(sin_s.padded_shape) == list(cos.padded_shape)
     assert list(wq.padded_shape)[-2:] == [TILE, D] and list(wk.padded_shape)[-2:] == [TILE, D]
@@ -260,8 +263,8 @@ def qkv_heads_norm_rope(qkv: ttnn.Tensor, heads: int, r0: int, wq: ttnn.Tensor, 
              for h in (heads, hk, hk)] for a, b in segs]  # fmt: skip
     q0, k0, v0 = outs[0]
     q1, k1, v1 = outs[-1]  # one segment: the same tensors (never addressed: r < R0T always)
-    io = [qkv, wq, wk, cos, sin_s] + [t for o in outs for t in o]
-    key = ("qkh", id(device), rt, r0t, heads, hk, half, f32_bits(eps)) + tuple(
+    io = [*qkvs, wq, wk, cos, sin_s] + [t for o in outs for t in o]
+    key = ("qkh", id(device), rt, r0t, heads, hk, half, f32_bits(eps), qkv_split) + tuple(
         t.memory_config().buffer_type for t in io[:6]
     )
     hit = _PROGRAMS.get(key)
@@ -272,6 +275,7 @@ def qkv_heads_norm_rope(qkv: ttnn.Tensor, heads: int, r0: int, wq: ttnn.Tensor, 
         wd = _work_defines(total, grid) + [("V_TOTAL", str(hk * rt)), ("QK_RMAJ", "1"), ("QK_RTM", str(rt))]
         if hk != heads:
             wd.append(("QK_HK", str(hk)))
+        rd = wd + ([("QKV_SPLIT", str(qkv_split))] if qkv_split else [])
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
         cbs = [_cb(cores, QK_X, 8, ttnn.bfloat16, BF16_TILE), f(QK_CS, 16), f(QK_W, 8), f(QK_RS, 1), f(QK_N, 4),
                f(QK_NR, 4), f(QK_ROT, 4), f(QK_Z, 1), _cb(cores, QK_V, 4, ttnn.bfloat16, BF16_TILE),
@@ -291,7 +295,8 @@ def qkv_heads_norm_rope(qkv: ttnn.Tensor, heads: int, r0: int, wq: ttnn.Tensor, 
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_qkv_heads.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0] * 7, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * (6 + len(qkvs)), config=ttnn.ReaderConfigDescriptor(),
+                                  defines=rd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_qkv_heads.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0] * 4, config=ttnn.WriterConfigDescriptor(), defines=wd),
@@ -302,13 +307,17 @@ def qkv_heads_norm_rope(qkv: ttnn.Tensor, heads: int, r0: int, wq: ttnn.Tensor, 
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686368 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    _launch(io, kernels, cbs, phash, [qkv, wq, wk, cos, sin_s, v0, v1], [q0, k0, q1, k1])
+    _launch(io, kernels, cbs, phash, [qkv, wq, wk, cos, sin_s, v0, v1, *qkvs[1:]], [q0, k0, q1, k1])
     return [t for o in outs for t in o]
 
 
-def gate_mul_gseg(outs: list[ttnn.Tensor], g: ttnn.Tensor, head_tiles: int) -> ttnn.Tensor:
+def gate_mul_gseg(outs: list[ttnn.Tensor], g: ttnn.Tensor | list[ttnn.Tensor], head_tiles: int,
+                  parts: int = 1) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
     """gate_mul_g(nlp_concat_heads(concat(outs, dim=2)), g, head_tiles) as one op: outs = the SDPA's
-    per-segment outputs [1, H, R_s, 128] bf16 (one or two), g [1, 1, R, 32] bf16 -> bf16 [1, 1, R, H * 128]."""
+    per-segment outputs [1, H, R_s, 128] bf16 (one or two), g [1, 1, R, 32] bf16 (or its two row parts,
+    `eltwise_kernel.split_pages`) -> bf16 [1, 1, R, H * 128]; `parts` 2: as its two row parts (a list)."""
+    gs, g_split = split_pages(g)
+    g = gs[0]
     assert 1 <= len(outs) <= 2 and _ok(g, ttnn.bfloat16), (len(outs), g.dtype)
     for t in outs:
         assert _ok(t, ttnn.bfloat16) and t.shape[-1] == t.padded_shape[-1] == head_tiles * TILE, t.padded_shape
@@ -317,15 +326,16 @@ def gate_mul_gseg(outs: list[ttnn.Tensor], g: ttnn.Tensor, head_tiles: int) -> t
     assert all(t.shape[1] == H for t in outs) and H <= TILE
     R = sum(t.shape[-2] for t in outs)
     r0 = outs[0].shape[-2]
-    assert g.padded_shape[-1] == TILE and _rows(g) == R, (g.padded_shape, R)
+    assert g.padded_shape[-1] == TILE and _rows(g) * len(gs) == R, (g.padded_shape, R)
     ct = H * head_tiles
     device = g.device()
-    res = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, R, ct * TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
-                                         outs[0].memory_config())  # fmt: skip
+    res = alloc_parts([1, 1, R, ct * TILE], ttnn.bfloat16, device, outs[0].memory_config(), parts)
+    out_split = split_pages(res)[1]
     a0, a1 = outs[0], outs[-1]
-    io = list(outs) + [g, res]
+    io = list(outs) + gs + res
     rt = R // TILE
-    key = ("gseg", id(device), rt, r0 // TILE, ct, head_tiles) + tuple(t.memory_config().buffer_type for t in io)
+    key = ("gseg", id(device), rt, r0 // TILE, ct, head_tiles, g_split, out_split) + tuple(
+        t.memory_config().buffer_type for t in io)  # fmt: skip
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -337,7 +347,7 @@ def gate_mul_gseg(outs: list[ttnn.Tensor], g: ttnn.Tensor, head_tiles: int) -> t
         reader_ct = [EW_A, EW_B, EW_G, ct, head_tiles, rt, r0 // TILE]
         for t in (a0, a1, g):
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
-        writer_ct = [EW_OUT, 1, ct] + ttnn.TensorAccessorArgs(res).get_compile_time_args()
+        writer_ct = [EW_OUT, 1, ct] + ttnn.TensorAccessorArgs(res[0]).get_compile_time_args()
         cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[EW_B] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -348,10 +358,12 @@ def gate_mul_gseg(outs: list[ttnn.Tensor], g: ttnn.Tensor, head_tiles: int) -> t
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_gate_expand_segments.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0, 0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * (2 + len(gs)), config=ttnn.ReaderConfigDescriptor(),
+                                  defines=wd + ([("G_SPLIT", str(g_split))] if g_split else [])),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * len(res), config=ttnn.WriterConfigDescriptor(),
+                                  defines=wd + ([("OUT_SPLIT", str(out_split))] if out_split else [])),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_pair.cpp"), core_ranges=cores,
                                   compile_time_args=[EW_A, EW_B, EW_OUT], runtime_args=ttnn.RuntimeArgs(),
                                   config=cfg, defines=cd),
@@ -359,7 +371,8 @@ def gate_mul_gseg(outs: list[ttnn.Tensor], g: ttnn.Tensor, head_tiles: int) -> t
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686369 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    return _launch([a0, a1, g, res] if len(outs) == 2 else [a0, g, res], kernels, cbs, phash, [a0, a1, g], [res])
+    _launch(io, kernels, cbs, phash, [a0, a1, *gs], res)
+    return res if parts > 1 else res[0]
 
 
 EM_IN, EM_MB, EM_RV, EM_RAW, EM_OUT = 0, 1, 2, 3, 16
