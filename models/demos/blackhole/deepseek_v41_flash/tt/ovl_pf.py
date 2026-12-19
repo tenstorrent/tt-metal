@@ -166,6 +166,7 @@ def host(md, progs):
         m.custom_program_hash = _hash(0x0F1, p.custom_program_hash, sig)
         out[coord] = m
     extra = [t for j in jobs if j is not None for t in (j["src"], j["buf"])]
+    dump_l1(md, "host " + " ".join(f"{j['kind']}@{j['buf'].buffer_address()}" for j in jobs if j is not None))
     for k, j in enumerate(jobs):
         if j is not None and not parts[k][1]:
             kft_fpf.arm(md, j, j["buf"])  # every page is the host's: ready for its reader once the host has run
@@ -214,3 +215,21 @@ def settle(md, jobs):
         got = kft_fpf._ARMED.get((id(md), j["kind"]))
         if got is None or got[1] is not j["buf"]:
             ttnn.deallocate(j["buf"])
+
+
+_DUMPS = [0]
+
+
+def dump_l1(md, tag):
+    """DSV41_OVL_L1DUMP=<n> (diagnostics): the first n calls print the allocated L1 blocks (base-relative address, size), highest first"""
+    n = int(os.environ.get("DSV41_OVL_L1DUMP", "0") or 0)
+    if _DUMPS[0] >= n:
+        return
+    _DUMPS[0] += 1
+    mv = ttnn.get_memory_view(md, ttnn.BufferType.L1)
+    blocks = sorted(
+        (int(b["address"]), int(b["size"]))
+        for b in mv.block_table
+        if str(b.get("allocated", "")).lower() in ("yes", "true", "1")
+    )
+    print(f"OVL_L1DUMP {tag} #{_DUMPS[0]} " + " ".join(f"{a}+{s}" for a, s in reversed(blocks)), flush=True)
