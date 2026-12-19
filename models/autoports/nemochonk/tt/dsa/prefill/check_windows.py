@@ -53,7 +53,7 @@ def check(mesh, ckpt, args):
 
     probe = None
 
-    def setup(n, control, *, six=False):
+    def setup(n, control, *, six=False, rolling=False):
         nonlocal probe
         stage = DSA.from_decode(layer.stage)
         if control:
@@ -180,8 +180,15 @@ def check(mesh, ckpt, args):
         cache = kv_buffer, allocate(mesh, arena, 128), 32
         rt.put(src, input_rows[: 3 * n])
         with patch.object(kv_format, "TILED_INDEX", kv_format.TILED_INDEX and not control):
-            run, normalized, update = pair.bind_wide(exchange, src, dst, n, metadata=meta, cache=cache, table=table)
-        if stage.overlap_projections:
+            if rolling:
+                from .overlay.rolling import bind
+
+                run, normalized, update = bind(
+                    pair, exchange, src, dst, n, metadata=meta, cache=cache, table=table, tail=args.roll_six
+                )
+            else:
+                run, normalized, update = pair.bind_wide(exchange, src, dst, n, metadata=meta, cache=cache, table=table)
+        if stage.overlap_projections and not rolling:
             assert run.overlaps > 0
             print("adjacent projection pairs", run.overlaps, flush=True)
         return src, dst, cache, run, (update, normalized)
@@ -196,6 +203,8 @@ def check(mesh, ckpt, args):
             variants = [setup(piece, True), setup(rows, False)]
     else:
         variants = [setup(piece, True), setup(rows, False)]
+    if args.roll_six:
+        sibling.append(setup(rows, False, rolling=True))
     if args.paired_down:
         with patch.object(DSA, "retain_down", False):
             sibling.append(setup(rows, False))
@@ -237,6 +246,10 @@ def check(mesh, ckpt, args):
             values = [ttnn.to_torch(t)[:n].clone() for t in ttnn.get_device_tensors(tensor)]
             assert torch.isfinite(values[0]).all()
             assert all(torch.equal(values[0], v) for v in values[1:])
+            if args.roll_six:
+                assert len(values) == 4 and all(
+                    torch.equal(values[0].view(torch.uint8), v.view(torch.uint8)) for v in values[1:]
+                )
             out.append(values[0])
         return out
 
@@ -250,8 +263,11 @@ def check(mesh, ckpt, args):
         if probe is not None:
             for op in [*variants[1][3].parts, probe.alone, sibling[0][3].parts[1]]:
                 traces.append(rt.capture(op))
+        lengths = {0, 1, min(rows, 513), rows - 7, rows}
+        if args.roll_six:
+            lengths.update((rows - WINDOW, rows - 128))
         for prefix in args.prefix:
-            for valid in sorted({0, 1, min(rows, 513), rows - 7, rows}):
+            for valid in sorted(lengths):
                 set_input(prefix, valid)
                 rt.replay(traces[1])
                 rt.sync()
@@ -259,12 +275,19 @@ def check(mesh, ckpt, args):
                 if sibling:
                     if probe is not None:
                         probe.poison()
+                    if args.roll_six:
+                        # Poison both alternates and shared wide scratch after
+                        # copying the baseline outputs. Inputs and KV persist.
+                        for t in sibling[0][3].scratch:
+                            rt.put(t, torch.full(tuple(t.shape), torch.nan, dtype=torch.bfloat16))
                     rt.replay(traces[2])
                     rt.sync()
                     if probe is not None:
                         probe.verify()
                     for x, y in zip(whole, outputs(2, valid), strict=True):
                         assert torch.equal(x, y), ("sibling", prefix, valid)
+                        if args.roll_six:
+                            assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), ("bytes", prefix, valid)
                 for offset in range(0, valid, piece):
                     count = min(piece, valid - offset)
                     set_input(prefix + offset, count)
@@ -308,6 +331,8 @@ def check(mesh, ckpt, args):
                         "concurrent",
                     )
                 )
+            elif args.roll_six:
+                tests.append(("rolling", rows))
             elif sibling:
                 tests.append(("streamed" if args.paired_down else "two movers", rows))
             if args.parts:
@@ -345,6 +370,13 @@ def main():
         choices=(0, 16, 24, 32, 40, 48, 56, 64, 80, 96),
         help="Start W1 this many relay blocks before the end and run W2 on retired relays",
     )
+    p.add_argument(
+        "--roll-six",
+        type=int,
+        default=0,
+        choices=(0, 16, 24, 32, 40, 48, 56, 64, 80, 96),
+        help="Compare rolling W1 and W2 with the baseline, starting W1 this many relay blocks from the end",
+    )
     p.add_argument("--gate-six", action="store_true", help="Wait for the index pilot before starting projections")
     p.add_argument("--six-core", action="store_true", help="Probe two projections on idle attention workers")
     p.add_argument("--piece", type=int, choices=(128, 256, 512), default=WINDOW)
@@ -365,6 +397,24 @@ def main():
         help="Compare retained and streamed output weights at all standard prompt sizes",
     )
     args = p.parse_args()
+    if args.roll_six and (
+        args.paired_down
+        or args.paired_scatter
+        or args.six_core
+        or args.time_pair
+        or args.parts
+        or args.compressed
+        or args.rows not in (1024, 2048, 4096)
+        or args.piece != 512
+        or DSA.long_shards != 6
+        or not DSA.relay_ring
+        or not DSA.peer_signals
+        or DSA.relay_pilot
+        or not DSA.dual_sender
+    ):
+        p.error(
+            "--roll-six needs BF16 six-shard relay peers, dual senders and multiple 512-row windows without other probes"
+        )
     if args.paired_down and (
         not DSA.retain_down
         or args.paired_scatter

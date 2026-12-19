@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
-#ifdef DSA_TAIL_SIX
+#ifdef DSA_OUT_ARGS
 #include "overlay/activation.hpp"
 #endif
 #ifdef RING_PAIRS
@@ -105,7 +105,7 @@ void kernel_main() {
     };
     // No registration occurs on an empty stream. A short scan without
     // the full pilot benefits from starting both projections immediately.
-#ifdef DSA_TAIL_SIX
+#ifdef DSA_OUT_ARGS
     auto finish_projection = [&]() {
         // No projection data reaches the tilizer before this signal.
         // The final registration has released both staging buffers.
@@ -113,6 +113,8 @@ void kernel_main() {
         constexpr auto wide = TensorAccessorArgs<DSA_OUT_ARGS>();
         side::transfer<32, 4, 6144, 48, 51>(ya, wide, 6 + 3 * packets + READERS + 1 + 6);
     };
+#endif
+#ifdef DSA_TAIL_SIX
     const bool defer = relay::blocks(2 * count_pairs) > DSA_TAIL_SIX;
 #else
     const bool defer = count_pairs && start >= 262144;
@@ -123,7 +125,7 @@ void kernel_main() {
 #endif
     // No final pair exists on an empty or partial window.
     if (count_pairs == 0) {
-#ifdef DSA_TAIL_SIX
+#ifdef DSA_OUT_ARGS
         finish_projection();
 #endif
         return;
@@ -146,7 +148,7 @@ void kernel_main() {
 #endif
 #ifdef RELAY_RING
     relay::publish(2 * count_pairs, 6 + 3 * packets, send);
-#ifdef DSA_TAIL_SIX
+#ifdef DSA_OUT_ARGS
     finish_projection();
 #endif
 #else

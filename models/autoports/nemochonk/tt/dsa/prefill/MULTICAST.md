@@ -1669,3 +1669,62 @@ timing and synchronization still require the committed device replay.
 
 Estimated 0.22–0.35 agent h, actual 0.14 h through the host checks,
 excluding the earlier 0.36 h design study and the device test.
+
+### Rolling projections on six spares and six retired relays
+
+The one-window tail probe 1797648181 used 16 remaining relay blocks.
+All tested parts were exact. At prefixes 262144, 811008 and 1044480,
+the measured W1 + W2 time minus the increase from adding projections
+to standalone attention was 1.658, 1.705 and 1.677 µs/query.
+For eight windows, assume seven overlapped pairs and boundary costs
+of 2 × 0.985 + 5 × 0.65 µs/query across the eight. Subtract the
+adjacent savings measured between 1797640403 and 1797640911. This
+predicts 2.10, 1.91 and 2.02 ms saved per 4096-row DSA layer.
+A second estimate uses the absolute concurrent time plus one eighth
+of the measured gross saving and the same boundary allowance.
+Compared with 1797640911 this gives −0.54, 1.27 and 1.11 ms.
+Standalone part timings do not add up to the trace timing, especially
+at the first point. Use the same-run comparison to decide.
+
+The opt-in window check keeps the original first input projection
+and last output projection. Attention window i runs W1(i+1) on six
+spare workers and W2(i−1) after the final reader acknowledgements on
+the six relay workers. The first relay retains the W1 signal but has
+no W2 destination or second metadata phase. Each final spare waits
+for its one signal without issuing any reads. Even an empty stream
+releases the spare and, when applicable, starts W2.
+
+Before each scan, the input for the next W1 can be normalized while
+the TP exit for W2(i−2) reads the single partial buffer. The 32 entry
+workers publish eight panels to 32 index normalization workers on
+semaphores 0 and 6. The 32 exit workers and two fabric senders use
+disjoint cores and semaphore 5. Ordered programs keep all logical
+positions, attention, cache mutations and TP exits in order. A final
+exit drains the penultimate W2 before reusing its partial buffer.
+Alternating projected and mixed buffers add 3.25 MiB of DRAM per chip.
+Only the wide X, residual, output and update carry physical offsets.
+The normalized index input and W2 partial always start at row zero.
+
+CPU checks covered 288 schedules and 10,080 interior rank descriptors.
+These used 1024, 2048 and 4096 rows, ordinary and shared long scratch,
+page-table widths 32768 and 32800, pull groups 1/4/8 and every subset
+of skew, team refinement with rank windows, and sparse table reads.
+The mocked launches verified slot provenance, row offsets, all gate
+addresses, disjoint roles and CB slots, with estimated high waters
+739328 B for attention and 493568 B for the combined boundary.
+Twenty existing rank descriptors were unchanged. C++ mocks under
+UBSan exercised 1536 relay schedules covering empty, partial, full
+and threshold cases with and without skew. The mocks check counts,
+addresses and sequencing. They cannot validate numerical results,
+fabric progress or hardware timing.
+
+Repeat 1797640911 with `--roll-six 16` **after** the window check name
+and start with `--prefix 32768 262144 811008 1044480`. Compare
+`rolling` against `candidate` in one process. Both alternating buffers,
+partial, normalization and wide outputs are poisoned before each
+correctness replay. Check byte identity of live outputs on all ranks
+and both complete caches. Separately try `--sparse-table --team-refine
+--rank-window` before the check name. Keep `--relay-skew` independent.
+It regressed 1797648237 against 1797640911 at 811008 and 1044480.
+No production schedule changes. Estimated CPU effort 0.65–1.0 agent h,
+actual 0.27 agent h including validation and packaging.

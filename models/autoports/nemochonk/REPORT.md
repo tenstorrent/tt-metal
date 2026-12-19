@@ -1,4 +1,4 @@
-Current item: Count long-attention scores in independent lanes with exact saturation fallback | Started 2026-12-19T03:03:07Z | Next: Integrate the rolling million-token projection checks | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Replay rolling projections against matched million-token attention | Started 2026-12-19T03:06:09Z | Next: Integrate measured expert input replication trials | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2366,3 +2366,21 @@ matched byte for byte including saturation under ASan and
 UBSan. Six simulated cooperating workers retained all
 thresholds, score lists and selected indices across 110 cases,
 3003520 pages. 294+7 CPU tests passed.
+
+### Rolling million-token projections, 03:06 UTC
+
+The [long-attention notes](tt/dsa/prefill/MULTICAST.md)
+give the bounds and conditions. Start W1 on the six spare
+workers 16 blocks before end of scan, then W2 on the six
+retiring relay workers. Keep projected and mixed pairs in
+distinct buffers. Shared preparation and TP exit reuse a
+single partial in order. On the two long prefixes the
+projection estimates range from 1.11–2.02 ms saved per
+4096-row DSA layer. The 262144 point could lose .54 ms.
+288 mocked schedules covering 10080 rank descriptors and
+1536 C++ relay replays with UBSan passed. Agent .27 h vs
+.65–1.0 estimated. Integration .006 h vs .025 h. 294+7 CPU
+tests passed. Allow .04 h board for checks with partial
+lengths, NaN scratch and both caches. Also compare each
+with the ordinary adjacent-window control in the same trace
+session. Use absolute paths to the external oracle.

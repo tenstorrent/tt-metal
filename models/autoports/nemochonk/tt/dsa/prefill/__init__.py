@@ -522,9 +522,11 @@ def bind(
         aliases.setdefault(later, []).extend([earlier, *aliases.pop(earlier, ())])
 
     tail_six = overlay.tail if overlay is not None else 0
+    has_down = tail_six and overlay.down
     if tail_six:
         assert overlay.gate and relay_ring and shared_tiles and ring_pairs == 3
         assert not (dual_ring or relay_pilot)
+    if has_down:
         # Fresh FIFO counters for W2 on retired loaders. Storage is
         # unchanged. In order: 32 input, 48 weight, 192 tiled, 16 output.
         for src, alias in ((20, 48), (39, 49), (40, 50), (9, 51)):
@@ -998,9 +1000,11 @@ def bind(
     def kernel(name, args, config, grid=cores, extra=()):
         defines = cache_options + list(extra)
         compile_args = ct
-        if tail_six and name in ("multicast.cpp", "multicast_tilize.cpp", "shared_fetch.cpp"):
+        # In window zero the relay releases W1 but has no preceding
+        # attention result for W2. Leave both feeder kernels unchanged.
+        if tail_six and (name == "multicast.cpp" or has_down and name in ("multicast_tilize.cpp", "shared_fetch.cpp")):
             defines.append(("DSA_TAIL_SIX", str(tail_six)))
-            if name == "multicast.cpp":
+            if has_down and name == "multicast.cpp":
                 assert overlay.mixed_args == list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
                 defines.append(("DSA_OUT_ARGS", str(len(ct))))
                 compile_args = [*ct, *overlay.wide_args]
@@ -1123,7 +1127,7 @@ def bind(
                         *(v for packet in packets for v in packet),
                         *(peers[j::shards] if relay_ring else []),
                         *([gate_peers[j]] if gate_peers else []),
-                        *(overlay.loader_args[j] if tail_six else []),
+                        *(overlay.loader_args[j] if has_down else []),
                     ]
                 if shared_tiles:
                     # Each feeder uses the NoC opposite its multicast
