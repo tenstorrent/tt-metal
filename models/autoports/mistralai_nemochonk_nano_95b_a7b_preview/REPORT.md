@@ -1,4 +1,4 @@
-STATUS: current item: RC defect: L1_SMALL exhaustion in the stable prefill path under agentic traffic (swe100, rc_served4 14:41Z) | started 2026-12-19T14:45Z | next: rerun API + swe100 at the fix; fused B=16+qlnx (mqaf16_e4); SEL32 default; batched prefill | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
+STATUS: current item: RC served job rc_served5 (API, bench, swe100 at B=16, WORKERS=16) at ab3f596efeb (fused B=16 + qlnx, gather pieces, prefix pin, KCHUNK, EPB16=2) | queued 2026-12-19T16:10Z | next: SEL32 default (tau32 fix); batched prefill; gpqa198 at the final config | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -408,6 +408,10 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
     expert rows, MQA prefill weights). Weights live on the device; the host copy is read once per process.
   - For jobs at older commits, my watcher drops the weight cache whenever pressure passes 15 %. At 15:30:54 it took
     the pressure from 33 % to 5 % within 20 s.
+- 16:06Z l1small1 PASS (582544b3250). Gathering in fixed pieces bounds L1_SMALL: +512 B per bank in all, +0 over the last 20
+  calls over every key bucket to 192K, against +6400 B without pieces. The gathers are bit-identical. Default on at
+  ab3f596efeb (NEMOCHONK_MQA_GATHER_PIECES=0 restores). Also on HEAD since the last served run: fused B=16 + qlnx,
+  KCHUNK above 128K keys, MoE RED2, weight page-cache eviction. rc_served5 (API, bench, swe100) queued at ab3f596efeb.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
