@@ -83,6 +83,7 @@ public:
     DeviceAddr high_water_mark(const CoreRangeSet& cores) const;
     std::vector<std::pair<DeviceAddr, DeviceAddr>> occupied_ranges() const;
     std::vector<std::pair<DeviceAddr, DeviceAddr>> occupied_ranges(const CoreCoord& core) const;
+    bool is_allocation_live(uint64_t allocation_id, DeviceAddr address, DeviceAddr size) const;
 
     // Persistent allocations must be established before program-local L1 is
     // placed. Once a core is sealed, no new persistent allocation may use it.

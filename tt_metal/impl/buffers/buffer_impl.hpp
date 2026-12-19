@@ -80,6 +80,12 @@ public:
     std::shared_ptr<Buffer> root_buffer(Buffer& self);
     BufferRegion root_buffer_region() const { return BufferRegion(root_buffer_offset_, size_); }
     std::optional<SubDeviceId> sub_device_id() const { return sub_device_id_; }
+    std::optional<size_t> owner_buffer_id() const {
+        return owns_data_ ? std::optional<size_t>(unique_id_) : backing_unique_id_;
+    }
+    std::optional<SubDeviceId> owner_sub_device_id() const {
+        return sub_device_id_.has_value() ? sub_device_id_ : backing_sub_device_id_;
+    }
     void mark_as_deallocated() { allocation_status_ = AllocationStatus::DEALLOCATED; }
 
     void allocate_impl(Buffer& self);
@@ -120,6 +126,12 @@ public:
 
     std::shared_ptr<Buffer> root_buffer_;
     DeviceAddr root_buffer_offset_ = 0;
+
+    // Backing MeshBuffer ownership metadata for non-owning lockstep device buffers created at a MeshBuffer's address.
+    // Kept separate from unique_id_ and sub_device_id_ so LightMetal/Emule ID uniqueness and per-device validation are
+    // unaffected.
+    std::optional<size_t> backing_unique_id_;
+    std::optional<SubDeviceId> backing_sub_device_id_;
 
     size_t unique_id_ = 0;
     static std::atomic<size_t> next_unique_id;

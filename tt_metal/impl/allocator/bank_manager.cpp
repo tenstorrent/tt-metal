@@ -591,6 +591,15 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> BankManager::get_allocated_ranges
     return ranges;
 }
 
+std::optional<DeviceAddr> BankManager::get_allocation_size(
+    DeviceAddr address, BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
+    const auto* alloc = this->get_allocator_from_id(allocator_id);
+    if (alloc == nullptr) {
+        return std::nullopt;
+    }
+    return alloc->get_allocation_size(address);
+}
+
 void BankManager::shrink_size(
     DeviceAddr shrink_size, bool bottom_up, BankManager::AllocatorDependencies::AllocatorID allocator_id) {
     if (allocator_dependencies_.num_allocators() == 1 || allocator_id.get() != 0) {
