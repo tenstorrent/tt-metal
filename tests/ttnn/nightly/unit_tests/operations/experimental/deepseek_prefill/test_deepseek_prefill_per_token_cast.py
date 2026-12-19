@@ -72,6 +72,14 @@ def _make_e4m3_from_torch(x_fp8_torch, *, device):
 # ---------------------------------------------------------------------------
 
 
+def _decode_fp8(e4m3_tt, scale_tt):
+    # Every E4M3 value is representable in BF16. Apply the block scales on the host
+    # so encoder correctness does not depend on the standalone cast-back kernel.
+    values = ttnn.to_torch(ttnn.typecast(e4m3_tt, ttnn.bfloat16)).float()
+    scales = ttnn.to_torch(scale_tt).float()
+    return values * scales.repeat_interleave(BLOCK_W, dim=-1)
+
+
 def _ref_scale(x_fp32):
     """Per-token reference scale [.., H/128] = clamp(amax over each 128-wide block, 1e-4) / 448."""
     *leading, H = x_fp32.shape
@@ -209,8 +217,7 @@ def test_cast_to_fp8_power_of_two_scale_for_sparse_kv(device, dtype, shape, inpu
         f"values={normalized_amax.tolist()}"
     )
 
-    y_tt = ttnn.experimental.deepseek_prefill.per_token_cast_back(e4m3_tt, scale_tt, output_dtype=ttnn.float32)
-    y = ttnn.to_torch(y_tt).float()
+    y = _decode_fp8(e4m3_tt, scale_tt)
     assert_quality(y, x.float(), pcc_threshold=0.999, rtol=0.15, atol=1e-3, label=f"sparse KV {dtype} {shape}")
 
 
@@ -231,8 +238,7 @@ def test_cast_to_fp8_power_of_two_scale_e4m3fn_boundary(device):
         scale, expected_scale
     ), f"Unexpected boundary scales: got {scale.tolist()}, expected {expected_scale.tolist()}"
 
-    y_tt = ttnn.experimental.deepseek_prefill.per_token_cast_back(e4m3_tt, scale_tt, output_dtype=ttnn.float32)
-    y = ttnn.to_torch(y_tt).float()
+    y = _decode_fp8(e4m3_tt, scale_tt)
     # Power-of-two scales and their reciprocals are exact, so every boundary
     # value is representable after scaling and must round-trip exactly.
     expected_output = (block_maxima / expected_scale).to(torch.float8_e4m3fn).float() * expected_scale
@@ -258,8 +264,7 @@ def test_cast_to_fp8_rounds_to_nearest(device, round_scale_to_power_of_two):
     e4m3_tt, scale_tt = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
         x_tt, round_scale_to_power_of_two=round_scale_to_power_of_two
     )
-    y_tt = ttnn.experimental.deepseek_prefill.per_token_cast_back(e4m3_tt, scale_tt, output_dtype=ttnn.float32)
-    y = ttnn.to_torch(y_tt).float()
+    y = _decode_fp8(e4m3_tt, scale_tt)
     scale = ttnn.to_torch(scale_tt).float().repeat_interleave(BLOCK_W, dim=-1)
 
     xf = x.float()
@@ -337,7 +342,7 @@ def test_cast_back_dequant(device, out_dtype, shape, narrow_scales_to_bf16):
 
 
 # ---------------------------------------------------------------------------
-# Round-trip: per_token_cast_to_fp8 followed by per_token_cast_back.
+# Quantization quality against host reconstruction.
 # ---------------------------------------------------------------------------
 
 
@@ -357,8 +362,7 @@ def test_round_trip_random(device, dtype, shape, input_layout):
         x, dtype=ttnn_dtype, layout=input_layout, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
     e4m3_tt, scale_tt = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(x_tt)
-    y_tt = ttnn.experimental.deepseek_prefill.per_token_cast_back(e4m3_tt, scale_tt, output_dtype=ttnn.float32)
-    y = ttnn.to_torch(y_tt).float()
+    y = _decode_fp8(e4m3_tt, scale_tt)
 
     # fp8 quantization (~12% worst-case relative error) bounds the reconstruction.
     assert_quality(y, x_in, pcc_threshold=0.999, rtol=0.1, atol=0.2, label=f"roundtrip {dtype} shape={shape}")

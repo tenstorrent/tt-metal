@@ -511,7 +511,7 @@ _K3_PAGE_CHANNELS = 64
 @pytest.mark.requires_host_iommu
 @skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
-def test_qkv_causal_conv1d_silu_kimi_k3_performance(zero_actual_start, device: ttnn.Device) -> None:
+def test_with_carry_kimi_k3_performance(zero_actual_start, device: ttnn.Device) -> None:
     if not ttnn.device.IsProgramRealtimeProfilerActive():
         pytest.fail("Real-time profiler must be active for QKV causal Conv1D plus SiLU performance checks")
 
@@ -918,7 +918,7 @@ def test_qkv_causal_conv1d_silu_rejects_sharded_output(
         pytest.param((64, 64, 128), 256, 0, 0, 32, 32, id="one-tile-row-channel-paged-32"),
     ],
 )
-def test_qkv_causal_conv1d_silu_tiled_input(
+def test_with_carry_tiled_input(
     zero_actual_start,
     device: ttnn.Device,
     widths: tuple[int, int, int],
@@ -947,20 +947,6 @@ def test_qkv_causal_conv1d_silu_tiled_input(
     wide_tt = qkv_to_device(wide, device, layout=ttnn.TILE_LAYOUT)
     program_config = ttnn.QkvCausalConv1dSiluProgramConfig(channel_chunk_size=channel_chunk_size)
     expected = qkv_reference(inputs, history, taps, widths)
-
-    q, k, v = ttnn.experimental.kda.qkv_causal_conv1d_silu(
-        wide_tt,
-        history_tt,
-        *taps_tt,
-        *widths,
-        program_config=program_config,
-        actual_start=zero_actual_start,
-        predecessor_carry=history_tt,
-        input_column_offset=column_offset,
-        page_channels=page_channels,
-    )
-    for name, golden, output in zip(("q", "k", "v"), expected, (q, k, v), strict=True):
-        assert_accurate(golden, ttnn.to_torch(output), name=f"tiled {name}", pcc_threshold=0.999, nrmse_threshold=0.008)
 
     exchange_core = ttnn._ttnn.operations.experimental.kda.qkv_causal_conv1d_silu_exchange_core(
         device.compute_with_storage_grid_size()

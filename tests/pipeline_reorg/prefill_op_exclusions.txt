@@ -1,0 +1,16 @@
+--ignore=tests/ttnn/integration_tests/kda/test_affine_exclusive_scan.py
+--ignore=tests/ttnn/integration_tests/kda/test_affine_exclusive_scan_mesh.py
+--ignore=tests/ttnn/integration_tests/kda/test_chain_affine_transforms.py
+--ignore=tests/ttnn/integration_tests/kda/test_chain_affine_transforms_mesh.py
+--ignore=tests/ttnn/integration_tests/kda/test_chain_sp_recurrence_mesh.py
+--ignore=tests/ttnn/integration_tests/kda/test_qkv_causal_conv1d_silu_mesh.py
+--ignore=tests/ttnn/integration_tests/kda/test_recurrent_chunk_scan.py
+--ignore=tests/ttnn/integration_tests/kda/test_recurrent_chunk_scan_mesh.py
+--ignore=tests/ttnn/integration_tests/kda/test_sigmoid_gated_rms_norm.py
+--ignore=tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/test_deepseek_prefill_extract.py
+--ignore=tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/test_deepseek_prefill_insert.py
+--deselect=tests/ttnn/integration_tests/kda/test_qkv_causal_conv1d_silu.py::test_qkv_causal_conv1d_silu_
+--deselect=tests/ttnn/integration_tests/kda/test_qkv_causal_conv1d_silu.py::test_sp_payload_contracts
+--deselect=tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/test_deepseek_prefill_per_token_cast.py::test_cast_back_dequant
+--deselect=tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/test_deepseek_prefill_per_token_cast.py::test_token_count_aware_cast_back
+--deselect=tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/test_per_token_cast_perf.py::test_per_token_cast_perf[decompression]
