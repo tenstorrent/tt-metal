@@ -92,34 +92,26 @@ void kernel_main() {
         signal(shared, 16, 3, get_write_ptr(24));
     }
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), 16);
+#ifdef NEMO_HIDDEN_L1
+    // W2 and the tiler use distinct storage. Prime two panels here,
+    // then stage each successive panel inside the W2 loop.
+    for (uint32_t p = 0; p < hidden_l1::inputs; ++p) {
+        stage_input<hidden_l1::panel>(x, first, p * hidden_l1::panel, p);
+    }
+#else
     constexpr uint32_t step = batch > 2048 ? 256 : 128;
-    auto retire = [](uint32_t p) {
-        auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
-        noc_semaphore_wait_min(flag, 0x10101010u & (~0u << (8 * (3 - p % 4))));
-    };
     for (uint32_t base = shared_prefix; base < batch; base += step) {
         const uint32_t p = (base - shared_prefix) / step;
         if (base >= shared_prefix + 512) {
-            retire(p - 512 / step);
+            wait_for_w1(p - 512 / step);
         }
-        for (uint32_t row = base; row < base + step; row += 32) {
-            cb_reserve_back(25, 8);
-            const auto dst = get_write_ptr(25);
-            for (uint32_t j = 0; j < 32; ++j) {
-                noc_async_read_one_packet(x.get_noc_addr(row + j) + first * 384, dst + j * 384, 384);
-            }
-            noc_async_read_barrier();
-            cb_push_back(25, 8);
-        }
-        constexpr uint32_t tiles = step / 32 * 6;
-        cb_wait_front(24, tiles);
-        signal(shared, 16, 8 + p / 4, 1u << (8 * (3 - p % 4)));
-        cb_pop_front(24, tiles);
+        stage_input<step>(x, first, base, p);
     }
     // W1 acknowledges each panel after all of its outputs have landed.
     for (uint32_t p = (batch - shared_prefix - 512) / step; p < (batch - shared_prefix) / step; ++p) {
-        retire(p);
+        wait_for_w1(p);
     }
+#endif
 #endif
 #if defined(NEMO_PROMPT_EVENTS) && !defined(NEMO_EARLY_SHARED)
     if (!get_arg_val<uint32_t>(0)) {

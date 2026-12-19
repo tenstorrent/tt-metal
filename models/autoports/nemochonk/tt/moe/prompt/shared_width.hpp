@@ -16,6 +16,15 @@ static_assert(shared_prefix > 0 && shared_prefix <= 2048 && shared_prefix % 512 
 constexpr uint32_t shared_prefix = 0;
 #endif
 
+#ifdef NEMO_HIDDEN_L1
+namespace hidden_l1 {
+constexpr uint32_t panel = 128, inputs = 2, outputs = inputs + 1;
+constexpr uint32_t stripes = panel / 32;
+static_assert(NEMO_SPLIT_SHARED && shared_workers == 16 && !shared_prefix);
+static_assert(inputs * stripes * 6 == 48 && outputs * stripes * 2 == 24);
+}  // namespace hidden_l1
+#endif
+
 // The first shared matrix and latent expansion stay on the original
 // workers. After their shortcut, partners apply the middle projection.
 constexpr bool owns_projection(uint32_t pass) {

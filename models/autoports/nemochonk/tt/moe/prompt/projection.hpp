@@ -54,6 +54,23 @@ void run() {
         [[maybe_unused]] constexpr bool steady = false;
 #endif
         for (uint32_t row = 0; row < batch; row += 32 * blocks) {
+#if defined(NEMO_HIDDEN_L1) && NEMO_SPLIT_SHARED == 2
+            // The first two W1 panels are ready. Stage p+2 before
+            // consuming the tiles of panel p produced by W1.
+            static_assert(kind == 0 && batch == 4096 && blocks == 1);
+            if (row % hidden_l1::panel == 0 && row + hidden_l1::inputs * hidden_l1::panel < batch) {
+                pack_reconfig_data_format(24);
+                fast_tilize_init_with_dt<true>(input, 6, 24);
+                for (uint32_t j = 0; j < hidden_l1::stripes; ++j) {
+                    cb_wait_front(input, 8);
+                    cb_reserve_back(24, 6);
+                    fast_tilize_block<true>(input, 6, 24);
+                    cb_push_back(24, 6);
+                    cb_pop_front(input, 8);
+                }
+                fast_tilize_uninit<true>(input, 24, 6);
+            }
+#endif
 #ifdef NEMO_W1_PIECES
             // The two W1 columns share the same K stripe. Consume it on
             // both columns in DST before releasing the tiler's input.
@@ -78,7 +95,7 @@ void run() {
 #endif
                 if (!steady || row == 0) {
                     matmul_block_init<true>(tilized, weights, 0, 1, 1, 96);
-#ifndef NEMO_TILED_HIDDEN
+#if !defined(NEMO_TILED_HIDDEN) && !defined(NEMO_HIDDEN_L1)
                     pack_untilize_dest_init<2>(result);
 #endif
                 }
@@ -98,7 +115,7 @@ void run() {
                 tile_regs_commit();
                 cb_reserve_back(result, 2);
                 tile_regs_wait();
-#ifdef NEMO_TILED_HIDDEN
+#if defined(NEMO_TILED_HIDDEN) || defined(NEMO_HIDDEN_L1)
                 pack_tile(0, result);
                 pack_tile(1, result);
 #else
@@ -106,7 +123,7 @@ void run() {
 #endif
                 tile_regs_release();
                 cb_push_back(result, 2);
-#ifndef NEMO_TILED_HIDDEN
+#if !defined(NEMO_TILED_HIDDEN) && !defined(NEMO_HIDDEN_L1)
                 if (!steady || row + 32 >= batch) {
                     pack_untilize_uninit(result);
                 }
@@ -139,7 +156,7 @@ void run() {
             }
 #else
 #ifdef NEMO_STAGE_SHARED
-#ifdef NEMO_TILED_HIDDEN
+#if defined(NEMO_TILED_HIDDEN) || defined(NEMO_HIDDEN_L1)
             if (pass == 2) {
 #else
             if (pass) {

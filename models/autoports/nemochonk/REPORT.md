@@ -1,4 +1,4 @@
-Current item: Qualify gate correction at million capacity and wire long window scheduling | Started 2026-12-19T00:27:44Z | Next: Measure late-position accuracy, cache safety and HTTP speed | B1 32768 decode DRAM utilization: 70.599% forward, 70.359% sampled (1797639638 control, 117 KiB, best 72.246% at 149 KiB)
+Current item: Overlap shared MLP panels while checking adjacent long projections | Started 2026-12-19T00:29:14Z | Next: Isolated service layer sweep and batched routing timings | B1 32768 decode DRAM utilization: 70.599% forward, 70.359% sampled (1797639638 control, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1840,3 +1840,17 @@ agent .0020857/.0072976/99.61%. Apply the same correction as standard.
 Retain BF16 on the five extra layers pending a speed and KL comparison.
 Implementation for paired, pilot and adjacent options 0.015 h plus
 259+7 CPU tests.
+
+00:29 UTC. 1797640049 at 91cddb32cb 91 s board, A/B against
+1797637109. Direct pilot phase fell 1.439→1.343 µs/query versus
+0.3–0.55 predicted saving. Overall 14.151→14.231, all 8 exact.
+Leave relay pilot off. Paired masks remain fastest at 13.777.
+
+For T4096 shared MLP, overlap the first and second projection using
+a three-panel ring on the 16 W1 cores. Reuse the existing W2/tiler
+cores in round-robin order. The current W1 and W2 panels take 65
+and 43 µs. Removing 142.6 MB DRAM round trips and earlier TP startup
+are worth an estimated 350–700 µs per layer (10–20 ms/prompt).
+Estimate 0.18–0.26 h implementation + .04 h device. Agent took .095 h
+and checked 32 stragglers plus induced overwrites under a simulated
+schedule. Compare to norm24 and prefer4, with and without PACK.

@@ -30,6 +30,29 @@ void signal(uint32_t first, uint32_t n, uint32_t sem, uint32_t amount = 1) {
     }
     noc_async_atomic_barrier();
 }
+#if defined(NEMO_STREAM_SHARED) && NEMO_SPLIT_SHARED == 2
+template <uint32_t step, typename Input>
+inline void stage_input(const Input& x, uint32_t first, uint32_t base, uint32_t p) {
+    for (uint32_t row = base; row < base + step; row += 32) {
+        cb_reserve_back(25, 8);
+        const auto dst = get_write_ptr(25);
+        for (uint32_t j = 0; j < 32; ++j) {
+            noc_async_read_one_packet(x.get_noc_addr(row + j) + first * 384, dst + j * 384, 384);
+        }
+        noc_async_read_barrier();
+        cb_push_back(25, 8);
+    }
+    constexpr uint32_t tiles = step / 32 * 6;
+    cb_wait_front(24, tiles);
+    signal(shared, 16, 8 + p / 4, 1u << (8 * (3 - p % 4)));
+    cb_pop_front(24, tiles);
+}
+
+inline void wait_for_w1(uint32_t p) {
+    auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
+    noc_semaphore_wait_min(flag, 0x10101010u & (~0u << (8 * (3 - p % 4))));
+}
+#endif
 #if defined(NEMO_SHORTCUT_PANELS) || defined(NEMO_SHARED_PANELS)
 void await_panel(uint32_t start, uint32_t sem, uint32_t active) {
     static_assert(helpers == 16);
@@ -190,6 +213,13 @@ void run() {
 #endif
     }
     uint32_t index = arg(0);
+#if defined(NEMO_HIDDEN_L1) && NEMO_SPLIT_SHARED == 1
+    // All W1 workers use the same CB28 base. W2 waits for every
+    // producer at each panel before reading these packed tiles.
+    if (!index) {
+        signal(shared + shared_workers, 16, 1, get_read_ptr(28));
+    }
+#endif
     if constexpr (role == 24) {
         if (index % 4 >= 2) {
 #ifdef NEMO_L1_PROJECTION
@@ -263,7 +293,21 @@ void run() {
 #endif
             }
 #endif
-#if NEMO_SPLIT_SHARED == 2 && !defined(NEMO_STREAM_SHARED)
+#if defined(NEMO_HIDDEN_L1) && NEMO_SPLIT_SHARED == 2
+            if (start % hidden_l1::panel == 0) {
+                const auto p = start / hidden_l1::panel;
+                wait_for_w1(p);
+                // The wait covers all remote reads of input p, so the
+                // tiler may overwrite its slot with panel p+2. Publishing
+                // p+2 also certifies that W2 has retired every read of
+                // hidden panel p-1, the previous owner of its CB28 slot.
+                const auto next = p + hidden_l1::inputs;
+                if (next * hidden_l1::panel < batch) {
+                    const auto original = TensorAccessor(accessor, arg(36), 6144);
+                    stage_input<hidden_l1::panel>(original, index, next * hidden_l1::panel, next);
+                }
+            }
+#elif NEMO_SPLIT_SHARED == 2 && !defined(NEMO_STREAM_SHARED)
             constexpr uint32_t panel_rows = batch > 2048 ? 256 : 128;
             if (start % panel_rows == 0) {
                 const uint32_t p = start / panel_rows;
@@ -306,7 +350,13 @@ void run() {
 #ifdef NEMO_STAGE_SHARED
             if (!pass) {
                 static_assert(role == 0 && shared_workers == 16 && blocks == 1);
+#ifdef NEMO_HIDDEN_L1
+                constexpr uint32_t panel = hidden_l1::panel;
+                constexpr uint32_t slots = hidden_l1::inputs * hidden_l1::stripes;
+#else
                 constexpr uint32_t panel = batch > 2048 ? 256 : 128;
+                constexpr uint32_t slots = 16;
+#endif
                 uint32_t sources = shared + shared_workers, from;
                 const uint32_t p = start < shared_prefix ? 0 : (start - shared_prefix) / panel;
 #if defined(NEMO_SHARED_PREFIX) && NEMO_SPLIT_SHARED == 1
@@ -343,7 +393,7 @@ void run() {
                     }
                     auto* address = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
                     noc_semaphore_wait_min(address, 1);
-                    from = *address + start / 32 % 16 * 12288;
+                    from = *address + start / 32 % slots * 12288;
 #ifdef NEMO_SHARED_PREFIX
                     if (start == shared_prefix) {
                         events::stamp(24);
@@ -436,6 +486,25 @@ void run() {
 #endif
 #else
                 auto load_stripe = [&](uint32_t source) {
+#if defined(NEMO_HIDDEN_L1) && NEMO_SPLIT_SHARED == 2
+                    if (pass == 1) {
+                        constexpr auto slots = hidden_l1::outputs * hidden_l1::stripes;
+                        auto address = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+                        noc_semaphore_wait_min(address, 1);
+                        const auto from = *address + source / 32 % slots * 4096;
+                        cb_reserve_back(27, 32);
+                        const auto dst = get_write_ptr(27);
+                        for (uint32_t j = 0; j < 16; ++j) {
+                            const auto lane = (j + index) % 16;
+                            const auto xy = arg(shared + lane);
+                            const auto src = get_noc_addr(xy >> 16, xy & 65535, from);
+                            noc_async_read_one_packet(src, dst + lane * 4096, 4096);
+                        }
+                        noc_async_read_barrier();
+                        cb_push_back(27, 32);
+                        return;
+                    }
+#endif
 #ifdef NEMO_NORM_L1
                     if (pass == 2) {
                         static_assert(NEMO_SPLIT_SHARED == 1 && helpers == 16 && norm_rows == 128);
@@ -489,7 +558,11 @@ void run() {
                 // CB25 is free once tilize has consumed this stripe. CB30
                 // can hold all six W2 or expansion outputs while the next
                 // read runs. Never prefetch across a normalization fence.
+#if defined(NEMO_HIDDEN_L1) && NEMO_SPLIT_SHARED == 2
+                constexpr uint32_t panel_rows = hidden_l1::panel;
+#else
                 const uint32_t panel_rows = pass == 1 ? batch : norm_rows;
+#endif
                 const bool ahead = (pass & NEMO_SHARED_AHEAD) != 0;
                 if (!ahead || start % panel_rows == 0) {
                     load_stripe(start);
@@ -522,6 +595,15 @@ void run() {
 #endif
             for (uint32_t c = 0; c < cols; c += packed) {
                 cb_wait_front(output, blocks * packed);
+#if defined(NEMO_HIDDEN_L1) && NEMO_SPLIT_SHARED == 1
+                if (!pass) {
+                    static_assert(first_cols == 2 && blocks == 1);
+                    // The W1 input fence for panel p+3 protects this
+                    // storage from reuse until every W2 reader is done.
+                    cb_pop_front(output, 2);
+                    continue;
+                }
+#endif
                 uint32_t tile = get_read_ptr(output);
 #ifdef NEMO_TILED_HIDDEN
                 if (!pass) {
@@ -561,9 +643,13 @@ void run() {
                 events::stamp(7);
             }
 #endif
-            // The 16 down workers can consume a panel once every W1
-            // stripe has reached DRAM, independent of other panels.
+            // W2 can consume a panel once every W1 stripe is visible
+            // in its selected storage, independent of later panels.
+#ifdef NEMO_HIDDEN_L1
+            constexpr uint32_t panel_rows = hidden_l1::panel;
+#else
             constexpr uint32_t panel_rows = batch > 2048 ? 256 : 128;
+#endif
             if (!pass && start >= shared_prefix && ((start + 32) % panel_rows == 0 || start + 32 >= batch)) {
                 const uint32_t p = (start - shared_prefix) / panel_rows;
                 signal(shared + shared_workers, shared_workers, 8 + p / 4, 1u << (8 * (3 - p % 4)));

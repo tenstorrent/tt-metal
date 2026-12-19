@@ -47,6 +47,11 @@ def schedules():
         "queue": (dict(local, plane_issue=2), 0, 128),
         "queue-large": (dict(local, plane_issue=3), 0, 128),
         **{
+            f"hidden{skew or ''}{suffix}": (dict(local, prefer_lane=skew, hidden_l1=True), pack, 128)
+            for skew in (0, 4, 8)
+            for suffix, pack in (("", 0), ("-pack", 2))
+        },
+        **{
             f"prefer{skew}{suffix}": (dict(local, prefer_lane=skew), pack, 128)
             for skew in (2, 4, 8)
             for suffix, pack in (("", 0), ("-pack", 2))

@@ -56,6 +56,7 @@ class Prompt:
     compact_split = False
     shared_prefix = 0
     norm_l1 = 0
+    hidden_l1 = False
     feed = 0
     packed_shared = None
     shared_ahead = 0
@@ -132,6 +133,7 @@ class Prompt:
             "plane_issue",
             "shared_prefix",
             "norm_l1",
+            "hidden_l1",
         ):
             value = (self.local_reads or {}).get(name, getattr(self, name))
             setattr(self, name, value if rows == 4096 else 0)
@@ -273,6 +275,9 @@ class Prompt:
             assert self.shared_ahead in (1, 2, 3) and self.packed_shared and self.stage_shared and not self.split_shared
         if self.compact_split:
             assert self.packed_split
+        if self.hidden_l1:
+            assert self.compact_split and self.norm_l1 == 24 and not self.shared_prefix
+            assert not (self.normalize_half or self.half_credit or self.steady_projection)
         if self.prefer_lane:
             assert self.prefer_lane in (2, 4, 8) and self.lane_reuse and not self.lane_bias
         if self.shared_prefix or self.norm_l1:
@@ -435,6 +440,9 @@ class Prompt:
                 k.defines = [*k.defines, ("NEMO_SPLIT_SHARED", "2" if down else "1")]
                 if down:
                     k.defines = [*k.defines, ("NEMO_SIDE_SHORTCUT", "1")]
+        if self.hidden_l1:
+            for k in ks[1:]:
+                k.defines = [*k.defines, ("NEMO_HIDDEN_L1", "1")]
         if side:
             ks[2].defines = [*ks[2].defines, ("EXACT_MIX", "1")]
             if getattr(self.layer.wide, "scalar_mode", None) in ("prompt", "both"):
@@ -445,7 +453,7 @@ class Prompt:
             sizes = ((3, 18 if staged else 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3))
             if self.compact_split:
                 # The last shortcut read retires CB11 before the tiler starts.
-                # Shared W2 writes CB30 only after staging and W1 both finish.
+                # Shared W2 writes CB30 only after the shortcut has drained.
                 assert down and staged and sizes[-1] == (11, 3)
                 sizes = sizes[:-1]
                 triplets = [
@@ -458,18 +466,21 @@ class Prompt:
                         ],
                     )
                 ]
-            # The tiler and W2 share storage, with a separate counter
-            # for each consumer. BRISC retires CB24, unpack retires CB27.
-            projection = (
-                [
+            if self.hidden_l1:
+                # The tiler and W2 run concurrently. CB24 keeps two
+                # 128-row input stripes, CB27 two 32-row W2 operands.
+                # Their pages must be disjoint. Only the tiler uses CB25.
+                projection = [cb(grid, [i], n, BF16) for i, n in ((25, 16), (26, 192), (24, 48), (27, 64), (28, 4))]
+            elif down or self.early_shared:
+                # BRISC retires CB24, unpack retires CB27 after staging.
+                projection = [
                     cb(grid, [25], 32, BF16),
                     cb(grid, [26], 192, BF16),
                     cb(grid, [24, 27] if staged else [27], 96 if staged or self.early_shared else 32, BF16),
                     cb(grid, [28], 4, BF16),
                 ]
-                if down or self.early_shared
-                else buffers(grid, 0)
-            )
+            else:
+                projection = buffers(grid, 0)
             return ks, [
                 *projection,
                 *triplets,
@@ -487,7 +498,10 @@ class Prompt:
             # W1 and the expansion own CB27. A distinct W2 cursor on the same
             # bytes avoids realigning the 96-tile ring after one tile per row.
             panels = [27, 31] if self.tiled_hidden else [27]
-            data = [cb(grid, ids, n, BF16) for ids, n in (([25], 32), ([26], 192), (panels, 96), ([28], 4))]
+            # Three hidden panels of 4 blocks × 2 tiles. Expansion uses
+            # CB30 and leaves the final hidden panels in place.
+            result = 24 if self.hidden_l1 else 4
+            data = [cb(grid, ids, n, BF16) for ids, n in (([25], 32), ([26], 192), (panels, 96), ([28], result))]
             if self.shared_prefix:
                 # Each W1 worker prepares one 384-byte stripe of a 128-row
                 # panel, while the usual tilers produce the shortcut.

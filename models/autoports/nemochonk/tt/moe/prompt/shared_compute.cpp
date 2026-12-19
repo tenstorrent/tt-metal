@@ -22,7 +22,12 @@ void kernel_main() {
 #ifdef NEMO_STREAM_SHARED
     compute_kernel_hw_startup(25, 25, 24);
     fast_tilize_init_with_dt<true>(25, 6, 24);
-    for (uint32_t row = shared_prefix; row < NEMO_STREAM_SHARED; row += 32) {
+#ifdef NEMO_HIDDEN_L1
+    constexpr uint32_t initial = hidden_l1::inputs * hidden_l1::panel;
+#else
+    constexpr uint32_t initial = NEMO_STREAM_SHARED;
+#endif
+    for (uint32_t row = shared_prefix; row < initial; row += 32) {
         cb_wait_front(25, 8);
         cb_reserve_back(24, 6);
         fast_tilize_block<true>(25, 6, 24);

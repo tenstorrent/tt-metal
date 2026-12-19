@@ -157,3 +157,41 @@ tt.audit --layouts tt.moe.prompt.check "$M/reference/_local/fp4096" \
   --dual --fast-dual 1 --phases 2 --balance 0 \
   --short-pipeline planner front lag front-lag packet queue queue-large full full-pack full-large
 ```
+
+## Overlapping the shared projections
+
+Affinity saved 1.96 ms over 28 layers in job 1797639717, from 234.971 ms
+with `norm24` to 233.015 ms at a skew of four. Increasing the limit to
+eight raised modeled hits by only ten groups. Removing the limit gave
+fifteen additional hits and much less predictable lane lengths.
+
+In job 1797639567 `prefer4-pack` finished scattering by 7.29 and 6.83 ms
+at layers 5 and 27. First TP receipts came at 4.23 and 4.26 ms and the
+last at 8.12 and 8.04 ms. Replaying the measured intervals, with a
+3.50 ms first TP receipt and each receipt at least 150 µs after its
+corresponding sum, projects savings up to 470 and 762 µs respectively.
+The 128-row W1 cadence of about 65 µs leaves about 22 µs for staging
+beside a 43 µs W2. The actual gain depends on simultaneous NoC traffic.
+
+`hidden4-pack` uses `prefer4-pack` plus `hidden_l1=True`. Sixteen W1
+workers pack two hidden tiles apiece into CB28. The 16 tilers can now
+read the hidden tiles directly into W2's CB27. This eliminates the
+intermediate write, 16 DRAM reads, and the second tilization. CB25
+holds two eight-page tiler inputs, CB24 holds two 24-page tiled panels,
+and CB27 holds two 32-page W2 operands. CB24 and CB27 are disjoint.
+CB30 reuses CB11 only after the shortcut drains. The total static
+high water stays at 747,648 B with counters enabled.
+
+The tilers first publish input panels 0 and 1. When all W1 workers
+have finished panel p, each tiler can reuse the input slot to stage
+p+2 before computing W2 on p. This protects two rings. W1 has finished
+every read of input p before its slot is reused. W1 cannot start panel
+p+3 until every tiler has published that input, which each does only
+after completing W2 reads of hidden panel p. Three panels in CB28 thus
+suffice even with a slow W2 receiver. Expansion writes CB30, leaving
+the final hidden panels in CB28 until every W2 reader finishes.
+
+Run `python3 -I -B -S tt/moe/prompt/verify_hidden.py` for the host
+ordering test with each of the 32 participants as the slow reader and
+two induced overwrite cases. Use the T4096 job above with
+`--expert-pipeline all_late2 norm24 prefer4 prefer4-pack hidden hidden-pack hidden4 hidden4-pack`.
