@@ -14,7 +14,7 @@ namespace tensor_accessor {
  * Specifies whether the tensor is sharded, stored in DRAM, and which arguments should be passed as compile-time vs
  * runtime arguments.
  */
-enum class ArgConfig : uint8_t {
+enum class ArgConfig : uint16_t {
     None = 0,
     Sharded = 1 << 0,
     IsDram = 1 << 1,
@@ -24,8 +24,9 @@ enum class ArgConfig : uint8_t {
     RuntimeShardShape = 1 << 5,
     RuntimeBankCoords = 1 << 6,
     RuntimePageSize = 1 << 7,
-    Runtime =
-        RuntimeRank | RuntimeNumBanks | RuntimeTensorShape | RuntimeShardShape | RuntimeBankCoords | RuntimePageSize
+    RuntimeIsDram = 1 << 8,
+    Runtime = RuntimeRank | RuntimeNumBanks | RuntimeTensorShape | RuntimeShardShape | RuntimeBankCoords |
+              RuntimePageSize | RuntimeIsDram
 };
 
 using ArgsConfig = Flags<ArgConfig>;
@@ -48,5 +49,15 @@ constexpr uint32_t unpack_num_banks(uint32_t packed_num_banks) { return packed_n
 constexpr bool unpack_is_shard_contiguous(uint32_t packed_num_banks) {
     return (packed_num_banks & ShardContiguousBit) != 0;
 }
+
+// Runtime layout flags word emitted as the first CRTA word when RuntimeIsDram is set.
+// Bit 0: is_sharded (reserved for future RuntimeSharded), Bit 1: is_dram.
+inline constexpr uint32_t RuntimeLayoutIsShardedBit = 1u << 0;
+inline constexpr uint32_t RuntimeLayoutIsDramBit = 1u << 1;
+constexpr uint32_t pack_runtime_layout_flags(bool is_sharded, bool is_dram) {
+    return (is_sharded ? RuntimeLayoutIsShardedBit : 0u) | (is_dram ? RuntimeLayoutIsDramBit : 0u);
+}
+constexpr bool unpack_runtime_is_sharded(uint32_t flags) { return (flags & RuntimeLayoutIsShardedBit) != 0; }
+constexpr bool unpack_runtime_is_dram(uint32_t flags) { return (flags & RuntimeLayoutIsDramBit) != 0; }
 
 }  // namespace tensor_accessor

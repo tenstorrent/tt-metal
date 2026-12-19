@@ -304,6 +304,51 @@ struct InterleavedAddrGen {
     }
 };
 
+struct InterleavedAddrGenRuntime {
+    const bool is_dram;
+    uint32_t bank_base_address;  // Base address for the whole tensor.
+    const uint32_t page_size;    // Num bytes in page.
+    const uint32_t aligned_page_size;
+
+    FORCE_INLINE
+    InterleavedAddrGenRuntime(bool is_dram_in, uint32_t bank_base_address_in, uint32_t page_size_in) :
+        is_dram(is_dram_in),
+        bank_base_address(bank_base_address_in),
+        page_size(page_size_in),
+        aligned_page_size(align_power_of_2(
+            page_size_in,
+            is_dram_in ? interleaved_addr_gen::get_allocator_alignment<true>()
+                       : interleaved_addr_gen::get_allocator_alignment<false>())) {}
+
+    FORCE_INLINE
+    uint32_t get_addr(
+        const uint32_t id,
+        const uint32_t bank_offset_index,
+        const uint32_t bank_index,
+        const uint32_t offset = 0) const {
+        const uint32_t bank_offset = is_dram ? interleaved_addr_gen::get_bank_offset<true>(bank_index)
+                                             : interleaved_addr_gen::get_bank_offset<false>(bank_index);
+        return (bank_offset_index * this->aligned_page_size) + this->bank_base_address + offset + bank_offset;
+    }
+
+    FORCE_INLINE
+    std::uint64_t get_noc_addr(const uint32_t id, const uintptr_t offset = 0, uint8_t noc = noc_index) const {
+        if (is_dram) {
+            uint32_t bank_offset_index = interleaved_addr_gen::get_bank_offset_index<true>(id);
+            uint32_t bank_index = interleaved_addr_gen::get_bank_index<true>(id, bank_offset_index);
+            uint32_t addr = (bank_offset_index * this->aligned_page_size) + this->bank_base_address + offset +
+                            interleaved_addr_gen::get_bank_offset<true>(bank_index);
+            return noc_address_backend::bank_address<true>(bank_index, addr, noc);
+        } else {
+            uint32_t bank_offset_index = interleaved_addr_gen::get_bank_offset_index<false>(id);
+            uint32_t bank_index = interleaved_addr_gen::get_bank_index<false>(id, bank_offset_index);
+            uint32_t addr = (bank_offset_index * this->aligned_page_size) + this->bank_base_address + offset +
+                            interleaved_addr_gen::get_bank_offset<false>(bank_index);
+            return noc_address_backend::bank_address<false>(bank_index, addr, noc);
+        }
+    }
+};
+
 template <bool DRAM>
 struct InterleavedPow2AddrGen {
     static constexpr bool is_dram = DRAM;
