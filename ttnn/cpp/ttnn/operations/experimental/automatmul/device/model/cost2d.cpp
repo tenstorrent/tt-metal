@@ -1624,15 +1624,30 @@ double bias_sub_cycles(double tiles) { return tiles * (43.3 + 59.0 + 16.0) + 370
 double tern_sub_cycles(double tiles, bool scalar) {
     return tiles * (43.3 + 59.0 + 16.0 + 16.0 + (scalar ? 210.0 : 0.0)) + 370.0;
 }
+double rm_untilize_cycles(int64_t W, int64_t rows, bool fast, bool mm) {
+    return RM_U_CALL + (mm ? RM_U_REINIT : 0.0) + double(W * rows) * (fast ? RM_U_TILE : RM_U_TILE_COPY);
+}
+double rm_row_issue_cycles(int64_t runs) { return 8.0 * C::C_WPG + 32.0 * double(runs) * C::C_ISS1_REQ; }
+double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f) {
+    (void)req_bytes, (void)regions, (void)write, (void)f;
+    return 0.0;  // GDDR1's term (DESIGN 2.82 "Price"): not landed; RM_DOORLOC=0 keeps this when it is
+}
+double rm_door_seg_cycles(double seg_bytes, int64_t regions, double f) {
+    const double pkt = noc::WR_DOOR_PKT + noc::WR_DOOR_FLIT * noc::wr_flits(seg_bytes);
+    const bool loc = debug::get_or("RM_DOORLOC", "1") != "0";
+    return std::max(pkt, loc ? door_loc_cyc(seg_bytes, regions, true, f) : 0.0);
+}
+double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f) {
+    const int64_t nbx = internal::cdiv(Nt, pcn), wl = Nt - (nbx - 1) * pcn;
+    const double per_row = double(nbx - 1) * rm_door_seg_cycles(double(pcn * 32) * ob, regions, f) +
+                           rm_door_seg_cycles(double(wl * 32) * ob, regions, f);
+    return double(internal::cdiv(rows, int64_t(8))) * per_row;
+}
+
 // NAT-4: transpose_a's pass (tt-metal's transpose_tile_block, 4 tiles per Dst acquire): per tile the packer's tile pack
 // (59 cycles, the copy-out pack of bias_sub_cycles) bounds the unpack-with-transpose and the datacopy it overlaps;
 // per block the two reconfigurations and the matmul re-init (C_TR_BLK). [A] until tra_probe measures them.
 // (C_TR_BLK 120: PROVENANCE UNKNOWN beyond DESIGN §2.24's "[A]"; C_TR_TILE 59 = the copy-out pack.)
-double rm_tail_cycles(uint32_t pcm, uint32_t pcn, bool out_fp32) {
-    constexpr double C_ISS_ROW = 30.0;  // the writer's issue per request (cost1d C_ISS1_REQ, K: DM s10B zones)
-    return internal::reload_cycles(int64_t(pcm) * pcn, !out_fp32) + double(pcm) * 32.0 * C_ISS_ROW;
-}
-
 double tra_pass_cycles(double n) {
     constexpr double C_TR_TILE = 59.0, C_TR_BLK = 120.0;
     return n * C_TR_TILE + C_TR_BLK;
@@ -1680,6 +1695,12 @@ struct Blk {
     // GCL5 (C9, DESIGN.md 2.76): the fused addcmul's reads in in0 pages (atb bytes): the row's per piece (after each K
     // block but the last) and one core's last piece; the pass's cycles per subblock; the operands' DRAM bytes
     double tern_pg = 0, tern_core_pg = 0, tern_cyc = 0, tern_bytes = 0;
+    // NAT20 (DESIGN.md 2.82 "Price"): a row-major output: the last block's units are its rm_nsr subblock rows, each
+    // followed by its untilize (rm_u, us at f); w is then the writer's issue per subblock row and out_door the row
+    // segments' busiest door (rm_door_rows_cycles)
+    bool rm = false;
+    int64_t rm_nsr = 0;
+    double rm_u = 0;
 };
 
 // P6: blk_consts split into its AICLK-independent part (BlkPre: the shapes, the cycle counts, the in1 strip shape and
@@ -1691,6 +1712,7 @@ struct BlkPre {
     double bal = 0, cap = 0, B0 = 0, mc0c = 0, mccol0 = 0, fl0c = 0, mc1c = 0, mccol1 = 0, fl1c = 0, npk1 = 0;
     double tb_c = 0, blk_cyc = 0, wc = 0, odc = 0, resc = 0, pgc = 0, fencec = 0, k0 = 1, effr = 1;
     double tra_cyc = 0;  // FIT4: transpose_a's pass (cycles)
+    double rm_uc = 0;  // NAT20: one subblock row's untilize (cycles)
     double bias_x = 0, bias_xb = 0;  // PLN: the bias read's split per K block (cycles; channel bytes-equivalent)
     double i0l0 = 0, i0l = 0;  // R2D2 (R2D-1): the tt in0 senders' shard reads' busiest link, block 0 / later (cycles)
     double bias_rdc = -1, bias_mcc = 0, bias_nrd = 1;  // PLN2 (PLN-2): the bias read's issue and multicast (cycles)
@@ -1916,6 +1938,14 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     p.effr = p.k0 > 1.0 ? req_eff(std::min<double>(atb, RD1_MAX)) / req_eff(atb) : 1.0;
     b.iss0pg *= rd1_iss(p.k0, C::C_ISS0_PG());  // (RD1_WS: the stateful split)
     p.fencec = posted_out(io, dout) ? fence_cycles(pcm, pcn) : 0.0;
+    if (cfg.rm) {  // NAT20 (DESIGN.md 2.82 "Price"): mm2d_compute's untilize per subblock row, amm_rm::block's writer
+        b.rm = true;
+        b.rm_nsr = pcm / sh;
+        const bool fast = b.osc <= 1.0 && pcn >= 2 && (sh == 1 || sw == pcn);
+        p.rm_uc = rm_untilize_cycles(pcn, sh, fast, true);
+        p.wc = double(sh) * rm_row_issue_cycles(1);
+        p.odc = 0.0;  // (blk_at: the row segments' door at f)
+    }
     p.resc = C::MC_PR_CYC() + C::MC_PR_HOP * b.h0;  // the in0 multicast's first packet with its reservation
     // MC_RESP_PG (N1): each in0 page landing on the row links during the multicast costs its flits (33 for 2 KB),
     // no threshold; _noc.Sim gives 29.9 per page vs W8's median 30 (DESIGN §2.18 "2D in0 landing")
@@ -2017,6 +2047,10 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     b.w = p.wc / fk;
     b.out_door = p.odc >= 0 ? p.odc / fk : 0.0;
     b.fence = p.fencec / fk;
+    if (b.rm) {  // NAT20: the untilize and the row segments' busiest door (DRAM output; L1 rows have no door)
+        b.rm_u = p.rm_uc / fk;
+        b.out_door = b.dout ? rm_door_rows_cycles(b.Mt * 32, b.Nt, b.pcn, 2.0 * b.osc, b.nby, f) / fk : 0.0;
+    }
     // res: the multicast's first packet; pages landing after it slow the rest (mc_pend in simple_span)
     b.res = b.nbx > 1 ? std::min(b.mc0, p.resc / fk) : 0.0;
     b.p_ = p.pgc / fk;
@@ -3616,9 +3650,13 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     const double last_start = c_last - tb - b.reload;
     // NAT12: a math-thread epilogue (hw::act_cyc_arg < 0) holds the math thread per final subblock (per_sub)
     const double mth = b.tiles * hw::act_math_part(act_cyc) / fk;
-    const double ns = double(b.nsub), per_sub = (tb + b.reload) / ns + mth;
-    const double pa = b.tiles * hw::act_pack_part(act_cyc) / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0) +
-                      b.tern_cyc / fk;
+    // NAT20 (DESIGN.md 2.82 "Price"): a row-major output's units are the last block's subblock rows (nsc subblocks each,
+    // then the row's untilize on the compute pipeline); the writer takes a unit when its untilize is done
+    const double nsc = b.rm ? double(b.nsub) / double(b.rm_nsr) : 1.0;
+    const double ns = b.rm ? double(b.rm_nsr) : double(b.nsub);
+    const double per_sub = (tb + b.reload) / ns + nsc * mth + b.rm_u;
+    const double pa = nsc * (b.tiles * hw::act_pack_part(act_cyc) / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0) +
+                             b.tern_cyc / fk);
     // PLN2 (DESIGN.md 2.54, PLN-2): the bias tiles reach the cores bias_lat (blk_at) after the in1 sender's last block:
     // that block's delivery on the in1 chain, or after its slot frees (block nbt - 1 - nslot1 computed: at most
     // last_start - (nslot1 - 1) t_blk) and one read, multicast and flag; not after the last block's compute starts
@@ -3642,7 +3680,7 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     wr = std::max(wr, avail(ns - 1) + b.w);
     double span = std::max({wr, c_last, avail(ns - 1)});
     if (b.out_door > 0.0) {
-        span = std::max(span, last_start + per_sub + b.tiles * hw::act_pack_part(act_cyc) / fk + b.out_door);
+        span = std::max(span, last_start + per_sub + nsc * b.tiles * hw::act_pack_part(act_cyc) / fk + b.out_door);
     }
     span += b.fence;  // KRN: the posted writes' fence after the last page
     // the in0 read duty (IN0_CONC): the rows' stream busy time over the stream's span
@@ -3702,11 +3740,13 @@ double simple_lb(const Blk& b, const Cfg& cfg, double act_cyc) {
     // NAT12: a math-thread epilogue (hw::act_cyc_arg < 0): mth per final subblock on the math thread (after c_last's
     // matmul share: the last subblock's pass ends ns mth after it)
     const double mth = b.tiles * hw::act_math_part(act_cyc) / fk;
-    const double ns = double(b.nsub), per_sub = (tb + rl) / ns + mth;
-    const double pa = b.tiles * hw::act_pack_part(act_cyc) / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0);
-    double tail = std::max(ns * mth + pa + b.w, per_sub + pa + ns * b.w - tb - rl);
+    // NAT20: a row-major output's units (simple_span's): subblock rows, each with its untilize
+    const double nsc = b.rm ? double(b.nsub) / double(b.rm_nsr) : 1.0;
+    const double ns = b.rm ? double(b.rm_nsr) : double(b.nsub), per_sub = (tb + rl) / ns + nsc * mth + b.rm_u;
+    const double pa = nsc * (b.tiles * hw::act_pack_part(act_cyc) / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0));
+    double tail = std::max(ns * (nsc * mth + b.rm_u) + pa + b.w, per_sub + pa + ns * b.w - tb - rl);
     if (b.out_door > 0.0) {
-        tail = std::max(tail, per_sub + b.tiles * hw::act_pack_part(act_cyc) / fk + b.out_door - tb - rl);
+        tail = std::max(tail, per_sub + nsc * b.tiles * hw::act_pack_part(act_cyc) / fk + b.out_door - tb - rl);
     }
     return c_last + std::max(0.0, tail) + b.fence;  // KRN: the fence, as the prices add it
 }
@@ -3825,10 +3865,7 @@ std::pair<double, Terms> estimate(
         const double bin = dispatch::dispatch_cyc(n_cfg, n_kg, true);
         const BlkPre pre = blk_pre(Mt, Kt, Nt, w_tb, fid, cfg, io, dtype);
         auto run = [&](double f) {
-            auto [span, tm] = simple_at(pre, w_tb, fid, cfg, f, act_cyc);
-            if (cfg.rm) {  // NAT12b: the untilize pass and the row writes after the last block
-                span += rm_tail_cycles(cfg.pcm, cfg.pcn, cfg.osc() > 1.0) / (f * 1e3);
-            }
+            auto [span, tm] = simple_at(pre, w_tb, fid, cfg, f, act_cyc);  // (NAT20: a row-major output's units inside)
             return std::make_pair(std::max(period(span, tm.cores, f), bin / (f * 1e3)), tm);
         };
         if (f_at) {
