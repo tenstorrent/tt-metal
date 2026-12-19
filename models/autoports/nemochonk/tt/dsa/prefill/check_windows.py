@@ -127,6 +127,8 @@ def check(mesh, ckpt, args):
             pair.stage.quick_pull = False
             pair.stage.short_packet = False
             pair.stage.relay_prefetch = False
+            pair.stage.pilot_burst = False
+            pair.stage.pilot_pair = False
             pair.stage.relay_pilot = False
             pair.stage.mask_pairs = False
             pair.stage.sparse_table = False

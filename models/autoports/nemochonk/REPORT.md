@@ -1,4 +1,4 @@
-Current item: GDP prompt normalization on two spare workers | Started 2026-12-19T04:22:00Z | Next: Review B4/B8 and refresh the per-eval service table | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Group sparse attention pilot keys and score adjacent pages together | Started 2026-12-19T04:23:52Z | Next: Review complete auxiliary decode curves and integrate expert trials | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -647,31 +647,31 @@ Current DSA fit after 32768 with x = midpoint / 1048576 gives 12.276 + 12.976x �
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-19 03:59:42 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1425 completed attempts, including 149 nonzero exits. See entries [1–800](device_jobs.csv), 801–1425 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-19 04:25:10 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1435 completed attempts, including 149 nonzero exits. See entries [1–800](device_jobs.csv), 801–1435 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$2,454.6381 API-equivalent · 4,525,943,881 tokens
+$2,508.8708 API-equivalent · 4,623,636,809 tokens
 
-26.7988 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+27.2232 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 4514808507 | 4473945678 | 0 | 8439035 | 4523247542 | 2454.0423 | 134.6464 |
+| gpt-6.3-astra | 4612277822 | 4570585991 | 0 | 8662648 | 4620940470 | 2508.2750 | 136.8006 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 4517486066 | 4476549410 | 0 | 8457815 | 4525943881 | 2454.6381 | 26.7988 |
+| Total (elapsed) | 4614955381 | 4573189723 | 0 | 8681428 | 4623636809 | 2508.8708 | 27.2232 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1885994322 | 1870432292 | 0 | 2831315 | 1888825637 | 985.9218 | 26.7988 |
+| main | 1922450027 | 1906676209 | 0 | 2874907 | 1925324934 | 1003.8573 | 27.2232 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 515381890 | 510757739 | 0 | 1031294 | 516413184 | 282.5481 | 21.6975 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 1022112490 | 1012624872 | 0 | 2191774 | 1024304264 | 568.6219 | 26.6458 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 1047525796 | 1037805500 | 0 | 2247005 | 1049772801 | 582.7648 | 27.0704 |
 | 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 35237341 | 34589322 | 0 | 80329 | 35317670 | 22.2330 | 1.6613 |
 | 01a28b59-2bc3-7bf3-a4c8-ce43187e800a | 15868607 | 15655173 | 0 | 34591 | 15903198 | 9.3532 | 1.0610 |
-| 01a28b70-0c55-7cc3-a7f6-57949817474f | 168754162 | 166727421 | 0 | 435918 | 169190080 | 100.3416 | 4.7403 |
-| 01a28b86-9687-72b0-b997-82e781701f34 | 131028232 | 129320725 | 0 | 359901 | 131388133 | 79.7844 | 4.3092 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 26.7516 |
-| Total (elapsed) | 4517486066 | 4476549410 | 0 | 8457815 | 4525943881 | 2454.6381 | 26.7988 |
+| 01a28b70-0c55-7cc3-a7f6-57949817474f | 185976697 | 183785638 | 0 | 498206 | 186474903 | 110.9710 | 5.1467 |
+| 01a28b86-9687-72b0-b997-82e781701f34 | 149406001 | 147478276 | 0 | 422403 | 149828404 | 91.3092 | 4.7570 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 27.2024 |
+| Total (elapsed) | 4614955381 | 4573189723 | 0 | 8681428 | 4623636809 | 2508.8708 | 27.2232 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1469,8 +1469,23 @@ $2,454.6381 API-equivalent · 4,525,943,881 tokens
 | Bound T128 cold TTFT outside expert and GDP work | 2752287 | 2723143 | 0 | 8067 | 2760354 | 1.6451 | 0.0172 |
 | Reuse exact fused expert activation and prioritize W1 in dense prefill | 5449232 | 5404023 | 0 | 13833 | 5463065 | 3.0766 | 0.0270 |
 | Halve score packet bytes and combine DSA metadata at 1M | 3487069 | 3428348 | 0 | 5527 | 3492596 | 2.0622 | 0.0140 |
-| Validate the end of GPQA-198 and account for reply lengths | 7664922 | 7579718 | 0 | 19322 | 7684244 | 4.4864 | 0.0402 |
-| Total (elapsed) | 4517486066 | 4476549410 | 0 | 8457815 | 4525943881 | 2454.6381 | 26.7988 |
+| Validate the end of GPQA-198 and account for reply lengths | 8063254 | 7974461 | 0 | 21737 | 8084991 | 4.7696 | 0.0418 |
+| Measure sparse page-table reads and rebalanced index work at 811008 | 9279658 | 9176752 | 0 | 16608 | 9296266 | 5.1583 | 0.0374 |
+| Combine sparse page tables with five-processor index refinement | 5589721 | 5552569 | 0 | 12401 | 5602122 | 3.0143 | 0.0242 |
+| Measure GDP output rotation at T4096 and review relay address reuse | 7710438 | 7654788 | 0 | 16983 | 7727421 | 4.1864 | 0.0282 |
+| Check interleaved GDP output versus wave64 on all layers | 6716838 | 6681671 | 0 | 10679 | 6727517 | 3.3812 | 0.0247 |
+| Pair uninterrupted 4096-row adapter runs with alternating GDP schedules | 6018891 | 5981634 | 0 | 13466 | 6032357 | 3.2293 | 0.0249 |
+| Verify conversation teacher logits, then schedule T4096 input and output overlap | 5285910 | 5243159 | 0 | 14162 | 5300072 | 3.0058 | 0.0195 |
+| Bound partially filled B16 decode from GPQA occupancy intervals | 9996782 | 9901686 | 0 | 24660 | 10021442 | 5.7078 | 0.0478 |
+| Masked DSA twin score blend and resident proof | 2593712 | 2570230 | 0 | 4774 | 2598486 | 1.4069 | 0.0116 |
+| GDP T4096 active faces for SiLU, beta and decay | 1920004 | 1902798 | 0 | 6635 | 1926639 | 1.1642 | 0.0111 |
+| Staggered cold and batched output checks | 6093337 | 6018123 | 0 | 20963 | 6114300 | 3.8475 | 0.0350 |
+| Check repeated greedy code continuations against CPU FP32 | 10317592 | 10190237 | 0 | 32378 | 10349970 | 6.3901 | 0.0611 |
+| Measure prompt ID logging for a 100-task SWE concurrency replay | 7112455 | 7053871 | 0 | 17021 | 7129476 | 3.9711 | 0.0348 |
+| Replay real task delays and cache pressure from multi-worker SWE runs | 2682167 | 2664400 | 0 | 6108 | 2688275 | 1.4522 | 0.0100 |
+| GDP prompt normalization on two spare workers | 9571919 | 9504334 | 0 | 16733 | 9588652 | 5.0117 | 0.0310 |
+| Group sparse attention pilot keys and score adjacent pages together | 6181559 | 6149318 | 0 | 7627 | 6189186 | 3.0227 | 0.0216 |
+| Total (elapsed) | 4614955381 | 4573189723 | 0 | 8681428 | 4623636809 | 2508.8708 | 27.2232 |
 <!-- cost-end -->
 
 ## Experiments from 01:16 UTC, 19 December
@@ -3235,3 +3250,21 @@ CB at most 532480 on the spare vs 737280 at preparation.
 Estimate .5 h offload, total GDP trial work .53 h so far,
 integration .018 h, isolated board allowance .05 h. 306+7
 CPU tests pass. No release change pending device results.
+
+1797654100-e8cf348225 62 parameters audited. B4 sampled
+4096/32768/65536 11.9924/12.3731/12.6063 ms at
+55.123/55.465/55.255% DRAM. B2 and B4 ran during CPU
+FP32 continuation scoring. Device trials use seven timed
+trace groups and report the median.
+
+#### 04:23 UTC. Pilot reads
+
+The repeated setup cost of single-page pilot transfer can
+be reduced using two groups of eight pages, in an unused
+128 KiB sort buffer. The 7680 common keys save .675 µs/query
+at peak, goal .3–.55 µs/query exposed, 1.9–3.5 s in a
+million-token prompt. Keep the 16 edge pages on the raw
+path. Test exact full capture first and then across windows.
+Host address, credit and schedule tests in MULTICAST.md,
+306 + 7 CPU tests pass. Estimated .25–.38 agent h, actual
+.16 plus integration .008. Estimate .06 h device.

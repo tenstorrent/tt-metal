@@ -113,6 +113,8 @@ class DSA:
     quick_pull = False
     short_packet = False
     relay_prefetch = False
+    pilot_burst = False
+    pilot_pair = False
     relay_pilot = False
     mask_pairs = False
     sparse_table = False
@@ -320,6 +322,8 @@ class DSA:
                     quick_pull=self.quick_pull,
                     short_packet=self.short_packet,
                     relay_prefetch=self.relay_prefetch,
+                    pilot_burst=self.pilot_burst,
+                    pilot_pair=self.pilot_pair,
                     relay_pilot=self.relay_pilot,
                     mask_pairs=self.mask_pairs,
                     sparse_table=self.sparse_table,

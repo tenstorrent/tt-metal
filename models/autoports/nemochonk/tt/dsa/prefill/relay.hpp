@@ -214,6 +214,56 @@ inline void fetch(uint32_t id, uint32_t first, uint32_t n, uint32_t pending = 0,
 #endif
 }
 
+#ifdef NEMO_PILOT_BURST
+// Exact pilot rows already common to all 16 readers. Pack two groups
+// per ARRIVED block into a private 16-page ring. All pages belonging
+// to one block reside at the same byte offset on different peers.
+namespace burst {
+constexpr uint32_t GROUP = 8;
+static_assert(GROUP * 2 == READERS && SLOTS == 5 && PAGE <= NOC_MAX_BURST_SIZE);
+static_assert(2 * GROUP * PAGE == 64 * 2048 && TOKENS == EPOCH);
+static_assert((8192 - TOKENS) % (32 * READERS) == 0 && SAMPLE_THRESHOLD == 4);
+
+template <class Fetch, class Credit>
+inline void feed(uint32_t id, SharedStream stream, uint32_t k, bool publish, Fetch& fetch, Credit& acknowledge) {
+    const auto offset = k - stream.sample;
+    if (offset >= stream.width) {
+        // No common span, or one of the private origin and end pages.
+        if (!publish) {
+            cb_reserve_back(IK_RM, 4);
+            fetch(k, get_write_ptr(IK_RM));
+        } else {
+            noc_async_read_barrier();
+            cb_push_back(IK_RM, 4);
+        }
+        return;
+    }
+    const auto first = offset / 32;
+    if (first % GROUP) {
+        return;
+    }
+    const auto block = first / READERS;
+    if (publish) {
+        noc_async_read_barrier();
+        cb_push_back(PILOT_RING, GROUP * 4);
+        if ((first + GROUP) % READERS == 0) {
+            acknowledge(credit(block));
+        }
+        return;
+    }
+    cb_reserve_back(PILOT_RING, GROUP * 4);
+    noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), block + 1);
+    const auto dst = get_write_ptr(PILOT_RING);
+    const auto src = staging(block);
+    for (uint32_t j = 0; j < GROUP; ++j) {
+        const auto rel = (j + id / SHARDS) % GROUP;
+        const auto xy = get_arg_val<uint32_t>(9 + ((first + rel) % READERS) * SHARDS + id % SHARDS);
+        noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), dst + rel * PAGE, PAGE);
+    }
+}
+}  // namespace burst
+#endif
+
 #ifdef RELAY_PILOT
 // The pilot cannot use RING_INPUT. Its private endpoints and the
 // initial scan still need the original page table. Read the already
@@ -251,6 +301,11 @@ inline void issue(uint32_t id, uint32_t delta, uint32_t total, Credit acknowledg
     if (page == first_page) {
 #ifdef RELAY_PREFETCH
         reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+#endif
+#if defined(NEMO_PILOT_BURST) && defined(NEMO_QUICK_PULL)
+        if (first_page && total >= quick::MINIMUM) {
+            quick::prepare(id);
+        }
 #endif
         fetch(id, first_page, n, 0, total);
     }

@@ -170,6 +170,8 @@ def bind(
     quick_pull=False,
     short_packet=False,
     relay_prefetch=False,
+    pilot_burst=False,
+    pilot_pair=False,
     relay_pilot=False,
     mask_pairs=False,
     sparse_table=False,
@@ -264,6 +266,12 @@ def bind(
     if mask_pairs:
         assert relay_ring and pair_stream and window_stream and key_masks
         assert screen_rows and probe is None and not (relay_prefetch or preload_scores or split_suffix)
+    if pilot_pair:
+        assert pilot_burst
+    if pilot_burst:
+        assert relay_ring and peer_signals and window_stream and pilot_bins and key_masks and mask_pairs
+        assert lookahead and prefetch_index and sample_threshold == 4
+        assert not (relay_pilot or relay_prefetch or share_startup or pilot_histogram or retained_pairs or sparse_table)
     if relay_pilot:
         assert relay_ring and peer_signals and window_stream and pilot_bins and key_masks
         assert not (relay_prefetch or share_startup or pilot_histogram)
@@ -471,6 +479,10 @@ def bind(
     # scores through softmax, then reuses the allocation for value tiles.
     # All three stages finish before BRISC consumes the last output.
     aliases = {16: [33, 13], 18: [8]}
+    if pilot_burst:
+        # Pilot histograms live in CUTOFF. Reuse the inactive 128 KiB
+        # SORT/PROBS region until the pilot's last raw score has drained.
+        aliases[18].append(57)
     if key_masks:
         aliases[41] = [42]
     temp_tiles = (8 if local_kv else 4) + (pt_bytes + 2047) // 2048
@@ -746,6 +758,8 @@ def bind(
         cache_options.append(("OVERLAP_LOADER", "1"))
     if relay_ring:
         cache_options.append(("RELAY_RING", "1"))
+        if pilot_burst:
+            cache_options.append(("NEMO_PILOT_BURST", "1"))
         if relay_pilot:
             cache_options.append(("RELAY_PILOT", "1"))
     elif striped_tail:
@@ -1085,6 +1099,8 @@ def bind(
             defines.append(("NEMO_SPARSE_TABLE", "1"))
         if mask_pairs and name in ("read.cpp", "write.cpp"):
             defines.append(("MASK_PAIRS", "1"))
+        if pilot_pair and name == "compute.cpp":
+            defines.append(("NEMO_PILOT_PAIR", "1"))
         if relay_prefetch and name == "read.cpp":
             defines.append(("RELAY_PREFETCH", "1"))
         if record is not None and name == "read.cpp":

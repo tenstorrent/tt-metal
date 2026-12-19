@@ -222,6 +222,9 @@ constexpr uint32_t pilot_origin(uint32_t total, uint32_t shard, uint32_t n) {
 constexpr uint32_t SOURCE_RM = 39, SOURCE_TILES = 40;
 #ifdef RING_PAIRS
 constexpr uint32_t RING_INPUT = 43;
+#ifdef NEMO_PILOT_BURST
+constexpr uint32_t PILOT_RING = 57;
+#endif
 #ifdef DUAL_RING
 constexpr uint32_t EVEN_RM = 49, ODD_RM = 50, EVEN_TILES = 51, ODD_TILES = 52;
 #endif
@@ -307,20 +310,20 @@ constexpr uint32_t shared_end(uint32_t start, uint32_t live, uint32_t shard) {
 // regular interval. Keep the offsets distinct through the last ACK.
 struct SharedStream {
     uint32_t lo, hi;
-#ifdef RELAY_PILOT
+#if defined(RELAY_PILOT) || defined(NEMO_PILOT_BURST)
     uint32_t sample, width;
 #elif defined(SHARE_STARTUP)
     uint32_t sample, initial, width;
 #else
     static constexpr uint32_t width = 0;
 #endif
-#ifdef RELAY_PILOT
+#if defined(RELAY_PILOT) || defined(NEMO_PILOT_BURST)
     constexpr uint32_t size() const { return width + hi - lo; }
 #else
     constexpr uint32_t size() const { return 2 * width + hi - lo; }
 #endif
     constexpr uint32_t logical(uint32_t offset) const {
-#ifdef RELAY_PILOT
+#if defined(RELAY_PILOT) || defined(NEMO_PILOT_BURST)
         return offset < width ? sample + offset : lo + offset - width;
 #elif defined(SHARE_STARTUP)
         if (offset < width) {
@@ -345,7 +348,7 @@ struct SharedStream {
 constexpr SharedStream shared_stream(uint32_t start, uint32_t live, uint32_t shard) {
     const auto lo = shared_begin(start, shard);
     const auto hi = shared_end(start, live, shard);
-#ifdef RELAY_PILOT
+#if defined(RELAY_PILOT) || defined(NEMO_PILOT_BURST)
     // Sixteen query groups on each of four ranks span 512 keys.
     // The common 7680-key pilot is aligned to a whole number of
     // sixteen-page relay blocks as well as six-page DMA groups.

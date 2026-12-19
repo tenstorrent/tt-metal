@@ -215,6 +215,8 @@ def run(
     quick_pull,
     short_packet,
     relay_prefetch,
+    pilot_burst,
+    pilot_pair,
     relay_pilot,
     mask_pairs,
     sparse_table,
@@ -476,6 +478,8 @@ def run(
         quick_pull=quick_pull,
         short_packet=short_packet,
         relay_prefetch=relay_prefetch,
+        pilot_burst=pilot_burst,
+        pilot_pair=pilot_pair,
         relay_pilot=relay_pilot,
         mask_pairs=mask_pairs,
         sparse_table=sparse_table,
@@ -1036,6 +1040,8 @@ def check_case(mesh, args, ckpt, path):
                 a.quick_pull,
                 a.short_packet,
                 a.relay_prefetch,
+                a.pilot_burst,
+                a.pilot_pair,
                 a.relay_pilot,
                 a.mask_pairs,
                 a.sparse_table,
@@ -1161,6 +1167,8 @@ def main():
     parser.add_argument("--quick-pull", action="store_true")
     parser.add_argument("--short-packet", action="store_true")
     parser.add_argument("--relay-prefetch", action="store_true")
+    parser.add_argument("--pilot-burst", action="store_true")
+    parser.add_argument("--pilot-pair", action="store_true")
     parser.add_argument("--relay-pilot", action="store_true")
     parser.add_argument("--mask-pairs", action="store_true")
     parser.add_argument("--sparse-table", action="store_true")

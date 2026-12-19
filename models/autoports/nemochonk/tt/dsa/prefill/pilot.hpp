@@ -23,10 +23,15 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
     // A pair is sufficient to start either score kernel. Replenish one
     // page after consuming each result. The physical ring wraps exactly.
     auto stage = [&](uint32_t offset) {
+#ifdef NEMO_PILOT_BURST
+        fetch(first + offset, false);
+        fetch(first + offset, true);
+#else
         cb_reserve_back(IK_RM, 4);
         fetch(first + offset, get_write_ptr(IK_RM));
         noc_async_read_barrier();
         cb_push_back(IK_RM, 4);
+#endif
     };
 #if defined(PILOT_HISTOGRAM) || defined(PILOT_BINS)
     for (uint32_t r = 0; r < 4; ++r) {
@@ -44,8 +49,12 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
         // so this slot can be reserved before histogramming its scores.
         if constexpr (Half) {
             if (k + 64 < n) {
+#ifdef NEMO_PILOT_BURST
+                fetch(first + k + 64, false);
+#else
                 cb_reserve_back(IK_RM, 4);
                 fetch(first + k + 64, get_write_ptr(IK_RM));
+#endif
             }
         }
 #endif
@@ -92,8 +101,12 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
         if constexpr (Half) {
             if (k + 64 < n) {
 #ifdef PILOT_BINS
+#ifdef NEMO_PILOT_BURST
+                fetch(first + k + 64, true);
+#else
                 noc_async_read_barrier();
                 cb_push_back(IK_RM, 4);
+#endif
 #else
                 stage(k + 64);
 #endif

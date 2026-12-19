@@ -669,7 +669,15 @@ void kernel_main() {
 #endif
             };
 #ifdef SAMPLE_THRESHOLD
-#ifdef RELAY_PILOT
+#ifdef NEMO_PILOT_BURST
+            if (stream.width) {
+                credit(REGISTER);
+            }
+            auto fetch_sample = [&](uint32_t k, bool publish) {
+                relay::burst::feed(id, stream, k, publish, fetch_page, credit);
+            };
+            pilot_bound<1>(id, end, nr, threshold, fetch_sample);
+#elif defined(RELAY_PILOT)
             // SUMS is now free above the IQ tiles. No shared read
             // touches the page table before the usual suffix save.
             if (stream.width) {
@@ -836,7 +844,7 @@ void kernel_main() {
 #ifdef MULTICAST_INDEX
 #ifdef FLOW_RING
                 if (from_ring) {
-#ifdef RELAY_PILOT
+#if defined(RELAY_PILOT) || defined(NEMO_PILOT_BURST)
                     relay::issue(id, stream.width + k - begin_shared, stream.size() / 32, credit, stream.width / 32);
 #elif defined(RELAY_RING)
                     relay::issue(id, k - begin_shared, stream.size() / 32, credit);

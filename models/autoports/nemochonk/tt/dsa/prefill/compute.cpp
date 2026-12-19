@@ -235,12 +235,13 @@ ALWI sfpi::vFloat pilot_bin(sfpi::vFloat a) {
     return as<vFloat>(as<vUInt>(bin) | vUInt(0x3f800000u));
 }
 
+template <uint32_t W>
 inline void blend_and_bin() {
     static_assert(QUERIES == 8);
 #pragma GCC unroll 4
     for (uint32_t r = 0; r < 4; ++r) {
-        sfpi::dst_reg[0] = pilot_bin(mixed_register<32, 0>());
-        sfpi::dst_reg[8] = pilot_bin(mixed_register<32, 8>());
+        sfpi::dst_reg[0] = pilot_bin(mixed_register<W, 0>());
+        sfpi::dst_reg[8] = pilot_bin(mixed_register<W, 8>());
         sfpi::dst_reg++;
     }
 }
@@ -461,7 +462,10 @@ ALWI void rank_scores(
 #endif
 #if defined(MULTICAST_TILES) || defined(STRIPED_TAIL) || defined(SHARED_TILES)
         const auto tiled = shared_lo <= k && k < shared_hi;
-#ifdef RELAY_PILOT
+#ifdef NEMO_PILOT_BURST
+        const bool sample = k - sample_begin < width;
+        const auto source = tiled ? RING_INPUT : sample ? PILOT_RING : IK;
+#elif defined(RELAY_PILOT)
         const auto source = tiled ? RING_INPUT : (k - sample_begin < width ? IK_RM : IK);
 #elif defined(FLOW_RING)
         const auto source = tiled ? RING_INPUT : IK;
@@ -476,6 +480,35 @@ ALWI void rank_scores(
         // Only complete, pretilized pairs starting on even LOGITS
         // slots. IK_RM and RING_INPUT can wrap between the two pages.
         // Unpack each page in turn, retaining both results in DST.
+#ifdef NEMO_PILOT_PAIR
+        if (sample && !(k & 32u) && k + 64 <= sample_begin + width) {
+            // Only even LOGITS slots. An odd private prefix leaves a
+            // leading and trailing single, even across input ring wraps.
+            if (k < sample_begin + 64) {
+#ifdef NEMO_SHORT_PACKET
+                reconfig_data_format(PILOT_RING, IQ);
+                pack_reconfig_data_format<true>(LOGITS);
+#else
+                configure(PILOT_RING, IQ, LOGITS);
+#endif
+            }
+            cb_reserve_back(LOGITS, 2);
+            cb_reserve_back(SECOND_LOGITS, 2);
+            tile_regs_acquire();
+            matmul_init(IQ, PILOT_RING, 1);
+            score_pages(PILOT_RING);
+            copy_init(WEIGHTS);
+            copy_tile(WEIGHTS, 0, 2);
+            binop_with_scalar_tile_init();
+            MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_bin<64>, 0, VectorMode::RC_custom)));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_bin<32>, 1, VectorMode::RC_custom)));
+            pack_result<LOGITS, 2>();
+            cb_push_back(LOGITS, 2);
+            cb_push_back(SECOND_LOGITS, 2);
+            k += 32;
+            continue;
+        }
+#endif
         if (tiled && !(k & 32u) && k + 64 <= shared_hi) {
             static_assert(QUERIES == 8 && SPLIT_INDEX_ROWS);
 #ifdef RETAINED_PAIRS
@@ -609,7 +642,7 @@ ALWI void rank_scores(
 #ifdef BLEND_AND_SCREEN
 #ifdef PILOT_BINS
         if (k < pilot) {
-            MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_bin, 0, VectorMode::RC_custom)));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_bin<32>, 0, VectorMode::RC_custom)));
         } else {
 #endif
 #ifdef KEY_MASKS
@@ -945,7 +978,7 @@ void kernel_main() {
 #else
             constexpr uint32_t mask_total = 0;
 #endif
-#ifdef RELAY_PILOT
+#if defined(RELAY_PILOT) || defined(NEMO_PILOT_BURST)
             const auto stream = shared_stream(start, live, id % SHARDS);
             const auto sample_begin = stream.width ? stream.sample - pilot_origin(end, id % SHARDS, pilot) : 0;
             rank_scores(
