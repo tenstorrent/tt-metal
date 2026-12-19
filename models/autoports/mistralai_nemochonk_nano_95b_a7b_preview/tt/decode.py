@@ -129,8 +129,12 @@ class DecodeStep:
                 # and mqaf16_e3 (00fd8d1a642: test_decode_step, buckets at 1M). The served hangs (rc_served fused, 08:38Z;
                 # rc_served2 interim, 09:54Z) were a stuck NoC write on chip 1 core (8,0) under NEMO_MOE_EPB16=4 (2 again
                 # since 9f798fb7e57), not this placement. With qlnx by default at B=16 (mqa/decode.mqa_exp: fused alone
-                # had a teacher-forced KL max 0.563 vs interim, qlnx 0.018). NEMO_DECODE_MQA=interim opts out.
-                self.mqa, why = "fused", "free-core placement at B=16 (MoE EPB16=2, qlnx)"
+                # had a teacher-forced KL max 0.563 vs interim, qlnx 0.018).
+                # Back to interim by default for the release: fused + qlnx hung the device in serving after 157K decode
+                # steps (rc_served5 at ab3f596efeb, 19:31Z, swe100: a traced B=16 step with 3 active rows after a slot
+                # remap and re-capture; check_cb_inactive passed, no callstacks). Interim has the clean served record
+                # (rc_served3: 251K B=16 steps). NEMO_DECODE_MQA=fused opts in (B=16 decode -15 %).
+                self.mqa, why = "interim", "free-core fused placement at B=16 hung in serving (rc_served5); opt-in"
             else:
                 self.mqa, why = "interim", (f"fused MQA rows {MQA_ROWS} do not place at B={batch}; free-core "
                                             "placement not yet validated (NEMO_DECODE_MQA=fused forces)")
