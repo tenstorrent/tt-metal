@@ -121,10 +121,17 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
     # with the lane-local records. Compare against the active control.
     p.expert_schedules = local_schedules() if Prompt.local_plans else schedules()
     if short:
-        from .read_channels import short_panels, short_schedules
+        from .read_channels import active_schedules, short_panels, short_schedules
 
         assert not (pipeline or channels or Prompt.short_reads or Prompt.short_fourth)
         variants = short_schedules()
+        if short == "active":
+            variants = {
+                "full64_late2": variants["full64_late2"],
+                "tail16-third": variants["tail16-third"],
+                **active_schedules(),
+                "tail_repeat": variants["tail16-third"].copy(),
+            }
         if short == "panels":
             variants = {"full64_late2": variants["full64_late2"], **short_panels()}
         if short == "channels":

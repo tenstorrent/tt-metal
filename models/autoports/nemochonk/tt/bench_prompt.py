@@ -388,7 +388,7 @@ def main():
         "--compare-short",
         nargs="?",
         const="all",
-        choices=("all", "channels", "panels"),
+        choices=("all", "channels", "panels", "active"),
         help="Compare T128 planner, W1 lag, PACK and response channels",
     )
     p.add_argument("--compare-channels", action="store_true", help="Include targeted response channels on T4096")

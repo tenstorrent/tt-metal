@@ -81,6 +81,76 @@ def short_panels():
     }
 
 
+def short_active():
+    """The same T128 work assignment for isolated and integrated replays."""
+    panels = short_panels()
+    return {
+        **{
+            name: dict(panels["tail16-third"], lists=2, **opts)
+            for name, opts in (
+                ("route-tail", dict(route=1)),
+                ("route-dual", dict(route=2)),
+                ("route-three", dict(route=3)),
+                ("route-four", dict(route=4)),
+                ("route-five", dict(route=5)),
+                ("sparse-up", dict(sparse=1)),
+                ("sparse-down", dict(sparse=2)),
+                ("sparse-both", dict(sparse=3)),
+                ("act16", dict(active_rows=1)),
+                ("act4", dict(active_rows=2)),
+                ("act16-sparse", dict(active_rows=1, sparse=3)),
+                ("act4-sparse", dict(active_rows=2, sparse=3)),
+                ("route-three-act4", dict(route=3, active_rows=2)),
+                ("route-five-act4", dict(route=5, active_rows=2)),
+                ("route-three-both", dict(route=3, active_rows=2, sparse=3)),
+                ("route-five-both", dict(route=5, active_rows=2, sparse=3)),
+                ("route-three-sparse", dict(route=3, sparse=3)),
+                ("route-five-sparse", dict(route=5, sparse=3)),
+                ("route-three-split", dict(route=3, split_gate=True)),
+                ("route-five-split", dict(route=5, split_gate=True)),
+                ("route-three-faces", dict(route=3, faces=2)),
+                ("route-five-faces", dict(route=5, faces=2)),
+                ("route-three-overlap", dict(route=3, tilize=2)),
+                ("dot-math", dict(dot_rows=4)),
+                ("dot-up", dict(dot_rows=1)),
+                ("dot-down", dict(dot_rows=2)),
+                ("dot-both", dict(dot_rows=3)),
+                ("dot-act4", dict(dot_rows=3, active_rows=2)),
+                ("dot-sparse", dict(dot_rows=3, active_rows=2, sparse=3)),
+                ("dot-three", dict(dot_rows=3, active_rows=2, route=3)),
+                ("dot-five", dict(dot_rows=3, active_rows=2, route=5)),
+                ("dot-five-all", dict(dot_rows=3, active_rows=2, route=5, sparse=3)),
+            )
+        },
+        **{
+            name: dict(panels["tail16-third"], lists=2, faces=mode, split_gate=split)
+            for name, mode, split in (("active-early", 1, False), ("active-faces", 2, False), ("split-faces", 2, True))
+        },
+        **{
+            name: dict(panels["tail16-third"], lists=lists, tilize=tilize, split_gate=split)
+            for name, lists, tilize, split in (
+                ("gate-split", 0, 0, True),
+                ("lane-list", 1, 0, False),
+                ("active-list", 2, 0, False),
+                ("active-split", 2, 0, True),
+                ("active-tilize", 2, 1, False),
+                ("active-overlap", 2, 2, False),
+                ("active-defer", 2, 3, False),
+                ("split-tilize", 2, 1, True),
+                ("split-overlap", 2, 2, True),
+            )
+        },
+    }
+
+
+def active_schedules():
+    active = short_active()
+    return {
+        key: active[key]
+        for key in ("route-five-both", "dot-five", "dot-five-all", "gate-split", "split-faces", "split-overlap")
+    }
+
+
 def short_schedules():
     pack = dict(lag=True, planner=True, pack=True)
     queue = dict(pack, plane_issue=2)
@@ -99,6 +169,7 @@ def short_schedules():
         "gate64_late2": dict(gate, channel="late2", pack=True),
         "full64_late2": dict(gate, channel="late2", pack=True, plane_issue=2, parallel_input=True),
         **short_panels(),
+        **active_schedules(),
         "full64_one": dict(gate, channel="one", pack=True, plane_issue=2, parallel_input=True),
     }
 

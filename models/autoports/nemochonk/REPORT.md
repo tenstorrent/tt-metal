@@ -1,4 +1,4 @@
-Current item: Validate faster full-vocabulary sampling on saved logits | Started 2026-12-19T08:10:09Z | Next: Compare rolling projections and select medium attention trials | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest marked B1 sampled 74.699% at 6.2520 ms (1797666547)
+Current item: Compare short prompt gate and expert scheduling at full model width | Started 2026-12-19T08:13:19Z | Next: Check replicated prompt projections and B16 startup timing | B1 32768 decode DRAM utilization: 73.353% sampled release (1797647431). Latest unmarked B1 sampled 74.013% at 6.3100 ms (1797667867), best marked 74.699% (1797666547)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1993,3 +1993,15 @@ GDP precision study took .122 agent h including .056 h CPU sensitivity, estimate
 #### 08:10 UTC • B16 sampling costs
 
 c1f99e3bd57 host 354 + 8 passed. Sample decode is already entirely on device during both large evaluations. GPQA198 187257 physical B16 steps, SWE100 r1 168347. B16 single-logit-read lower bound 8.192 µs vs 88.96 greedy, 106.11 stochastic fixture and 186.93 on frozen benchmark logits at temperature .8. Compute region score first and recover the first tied ID only in the winning region. Rotate pages per pair of rows with an XOR permutation. Preserve page order at reduction and exact seed, transformed score, min-p mask and vocabulary order. Estimate 20–35 µs reduction per physical B16 step, 7–12 s in aggregate in the two large runs. Host simulation covered B1/2/3/7/16 and penalties. First live run .01–.02 h estimate, four corpora at T=1 and min-p .005, eight groups each. Compare smaller batches, penalties and actual B16 trace if beneficial. Budget .1–.13 h for the trace. Use the unmarked setting inside the sweep while preserving the launcher's paired profile check.
+
+#### 08:11 UTC • Integrated sparse attention
+
+9a90381e6fc, 355 + 8 CPU tests. Sampler work .177 agent h against revised .45 estimate. Simulated 47185920 logit and history entries, decisions and positions. Disabled scan/reduce objects byte-identical. GDP route study .057 h against .18, simulated one GDP update on each of 20 edges and recomputed shared FFN. Rounding reduced rank-10/11 score gap RMS across all three CPU cases. Selection disagreements tool-control 98→104/6480, stagger-0 214→209/12800, full reply 273→234/18320. Actual TT replay needed.
+
+1797667758 .0303 h. Six prefixes, 42 exact results and six exact caches. Additional rolling projection cost per 4096-row attention layer at P0/4096/28672 5516/3065/3049 µs. At P81920/196608/200704 the savings are 1544/1551/1480 µs. The scan switches to multicast at P32768. Over one million rows the first 8 chunks cost an estimated extra .215 s, against ~3.0 s saved across 248 later chunks. A dedicated early 4096 trace would recover <.1% of that prompt, using the same trace arena as the BF16 KV pool. Keep ordinary short buckets and test a single T4096 trace with skewed relay, sparse lookup and team refinement, plus the tested TP index packets. Forecast .10–.14 board h for full prefix with carried recurrence checks and 512 teacher steps against FP32.
+
+#### 08:13 UTC • Full T128 schedule
+
+The 28-layer sweep 1797647647 established 35.7316 ms for the full64_late2 control and 33.1604 for tail16-third. In 1797666521 the two layers tested improved by a further 45/28 µs on dot-five-all. Test active-row read, gate splitting and combined schedules against both controls, including all TP replicas, with 11 iterations in both forward and reverse order across layers. Forecast further .6–1.1 ms if both endpoint layers are representative, estimate .05 h preparation and .06 h on device. Share exact definitions between isolated, whole-model and serving configurations.
+
+1797667867 preliminary unmarked sampled 6.1509/6.3100 ms at 4K/32K, 74.062/74.013%. Against 1797647431 this saves 67.7/56.8 µs. At 32K forward alone 6.2860. Earlier DSA expert staging only, B1. All 31360 selections match in each unmarked leg.
