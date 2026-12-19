@@ -1,4 +1,4 @@
-Current item: Check batch invariance at the final 245760-token page | Started 2026-12-19T05:15:52Z | Next: Review B16 expert-to-GDP staging and integrate paired timing | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Start B16 GDP projection DMA as the preceding expert finishes | Started 2026-12-19T05:18:17Z | Next: Bound short expert sparse transfers and review long selector patches | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -3642,3 +3642,9 @@ Estimate 0.10 h CPU, spent 0.06 h including exploratory fit. serving.fit_pool es
 #### 05:17 UTC • End-of-context adapter check
 
 Use a restored long teacher with the same shuffled pages and short real-token companions through 2, 4, 8, 9 and 16 active rows. Rotate slots just before, at and just after page boundaries, including padded rows in B9. Compare all logits bitwise to the solo teacher on every step and verify that exact GDP prefix length was restored each time. Estimate 0.05 h CPU, actual 0.035 h including the CPU model double reaching the last row of its 4608-token test cache, 318 + 7 tests pass. Hardware estimate 0.025 h at 32K and 0.07 h at 240K. Use existing 32K during the separate 240K FP32 stream's host RAM wait.
+
+#### 05:18 UTC • Batched transfer from MoE to GDP
+
+Test B16 --compare-schedules batch_next on row12_tall. Feedback markers in 1797647129 on the 28 eligible edges show 55.185 µs average to W1. Two edges are likely limited by dispatch. Depth 6 predicts 0.237 ms gross exposed W1 saving at C32768 (0.178–0.296 ms over the modeled bank and endpoint rates), before any loss on the expert side. No reduction in whole-step bytes. Move 135389184/201341952 useful B per chip at depth 4/6 from GDP to MoE (149323776/223985664 physical B). Use two immutable fragments per stripe in existing L1 beyond the live 12288-byte router range. All three down-weight readers per bank must finish before that bank's publishers read. No cross-program semaphore wait.
+
+Estimated 1–2 agent h, actual 0.322 agent h plus 0.01 h integration. Preflight 1728 synthetic TP rank pairs, 36 graphs, 409600 W1 packets under address and undefined behavior sanitizers, 27 Blackhole objects with 6 unchanged controls. CPU tests 320 + 7. Budget 0.04 board h per control/depth4/depth6/repeat comparison. Check exact logits, separate marked vs unmarked. A gain must cover both dependent stages and the effect on dispatch.

@@ -46,6 +46,8 @@ MODES = (
     "mixed",
     "row_depth",
     "row_tall",
+    "batch_next",
+    "batch_next_unmarked",
     "joint",
     "batched_ahead",
     "route_stage",
@@ -182,6 +184,15 @@ def plan(mode, batch, contexts):
         if batch != 16:
             raise ValueError("Boundary retention requires B16")
         return [("control", {}), *((f"retain{m}", {"B.retain_decode": m}) for m in (1, 2, 3))]
+    if mode in ("batch_next", "batch_next_unmarked"):
+        if batch != 16 or max(contexts) > 73728:
+            raise ValueError("Staging batched GDP weights requires B16 standard context")
+        return [
+            ("control", {}),
+            ("stage4", {"B.batch_next_w1": 4}),
+            ("stage6", {"B.batch_next_w1": 6}),
+            ("repeat", {}),
+        ]
     if mode == "row_tall":
         if batch != 16:
             raise ValueError("Paired row projections require B16")
@@ -503,7 +514,15 @@ def run(model, args, replay):
         replay(model, args, None)
         return
     cases = plan(args.compare_schedules, args.batch, args.contexts)
-    if args.compare_schedules in ("mixed", "row_depth", "row_tall"):
+    if args.compare_schedules in ("batch_next", "batch_next_unmarked"):
+        if model.early_weights is None or model.boundary.mixed_w1 != "row12_tall" or model.boundary.batch_next_w1:
+            raise ValueError("Staging requires --early-experts --batch-projection row12_tall and no prior staging")
+        if (
+            sum(model.pattern[i : i + 2] == "EM" and model.layers[i + 1].shadow_v for i in range(len(model.pattern)))
+            != 28
+        ):
+            raise ValueError("Staging requires all 28 expert to protected GDP edges")
+    if args.compare_schedules in ("mixed", "row_depth", "row_tall", "batch_next", "batch_next_unmarked"):
         mixed = [
             layer for kind, layer in zip(model.pattern, model.layers, strict=True) if kind == "M" and layer.shadow_v
         ]
@@ -526,6 +545,7 @@ def run(model, args, replay):
                 "sparse_unmarked",
                 "dsa_unmarked",
                 "shared_unmarked",
+                "batch_next_unmarked",
             ) or (args.compare_schedules == "instrumentation" and name == "unmarked"):
                 case.profile = 0
             replay(model, case, verify)

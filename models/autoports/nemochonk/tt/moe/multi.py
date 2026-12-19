@@ -40,7 +40,9 @@ class Group:
         self.cores = ranges([w[0] for w in workers])
         self.peers = coords(mesh, [w[0] for w in workers])
 
-    def fragment(self, layer, b, rows, routers, storage, depth, pipeline, reuse, striped, positions, ahead=None):
+    def fragment(
+        self, layer, b, rows, routers, storage, depth, pipeline, reuse, striped, positions, ahead=None, staged=None
+    ):
         role = self.role
         tile_out = layer.tail_tiles and role == SHARED and rows >= 8
         split = layer.split_expansion if rows == 16 else 0
@@ -91,7 +93,7 @@ class Group:
             from ..route_observer import PAGES
 
             assert len(extra) == 8
-        for core, bank, r in self.workers:
+        for k, (core, bank, r) in enumerate(self.workers):
             if parallel:
                 scalars[core.x][core.y] = [*layer.router.scalars, 2 * bank + r - 2]
             stride = 264 if role == SHARED else 96
@@ -105,6 +107,7 @@ class Group:
                 *row_xy,
                 *[t.buffer_address() for t in extra],
                 *history,
+                *(staged.produce(self.peers[k], bank) if staged is not None else []),
             ]
             wt[core.x][core.y] = [
                 bank * (3 if role == LATENT else 4) + r,
@@ -187,6 +190,14 @@ class Group:
                 core_ranges=self.cores,
                 compile_time_args=[role, rows, n] + (ct if name == "traffic" else []),
                 defines=([("NEMO_ROUTE_AUDIT", str(PAGES))] if name == "weight" and history else [])
+                + (
+                    [
+                        ("NEMO_BATCH_NEXT_W1", str(staged.depth)),
+                        ("NEMO_NEXT_W1_AT", str(5 + rows + len(extra) + len(history))),
+                    ]
+                    if staged is not None and name == "weight"
+                    else []
+                )
                 + (
                     [("NEMO_REUSE", str(reuse)), ("NEMO_CACHE_DEPTH", str(depth)), ("NEMO_CREDITS", str(credits))]
                     if reuse and role != SHARED
@@ -494,6 +505,7 @@ def bind_moe(
     striped=False,
     positions=None,
     ahead=None,
+    staged=None,
 ):
     parallel = layer.parallel_shortcut and batch >= 8
     if positions is not None:
@@ -505,6 +517,10 @@ def bind_moe(
     assignments, routers = placement(b, 1 if parallel else min(batch, 4), mode)
     groups = [Group(layer.mesh, i, cores) for i, cores in enumerate(assignments)]
     shared, gate, down, up = groups
+    if staged is not None:
+        assert batch == 16 and layer.dual and parallel and reuse and striped and pipeline
+        assert staged.buf is b.projection and (ahead is None or stage is not None)
+        staged.connect(shared, gate, down, up)
     router = Routes(b, routers)
     if parallel:
         up.shortcut = old
@@ -554,6 +570,7 @@ def bind_moe(
                     striped,
                     positions,
                     None if stage else ahead,
+                    staged,
                 )
             )
         if stage is not None:
@@ -621,6 +638,8 @@ def bind_moe(
         *b.tensors(site, moe=True),
         *([positions] if positions is not None else []),
         *([ahead.buf] if ahead is not None else []),
+        *([staged.buf] if staged is not None and ahead is None else []),
+        *(staged.tensors if staged is not None else []),
         *([layer.gate_capture] if getattr(layer, "gate_capture", None) is not None else []),
         out,
     ]

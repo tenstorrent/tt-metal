@@ -63,11 +63,21 @@ void stream() {
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
 #ifdef NEMO_STAGED
     static_assert(panels == 1 && chunk == 12 && up_tiles == 480);
+#ifdef NEMO_STAGED_PAIR
+    static_assert(NEMO_STAGED == 4 || NEMO_STAGED == 6);
+    constexpr uint32_t fragment = chunk * (protect ? NEMO_STAGED : 3 * NEMO_STAGED / 2);
+    constexpr uint32_t staged_count = fragment * 2;
+#else
     constexpr uint32_t staged_count = chunk * NEMO_STAGED * (protect ? 1 : 2);
+#endif
     constexpr uint32_t coord = protect ? 11 : 8;
     const uint32_t xy = get_arg_val<uint32_t>(coord);
     const auto peer = get_noc_addr(xy >> 16, xy & 65535, get_arg_val<uint32_t>(coord + 1));
     const uint32_t start = get_arg_val<uint32_t>(coord + 2);
+#ifdef NEMO_STAGED_PAIR
+    const uint32_t other = get_arg_val<uint32_t>(coord + 3);
+    const auto partner = get_noc_addr(other >> 16, other & 65535, get_arg_val<uint32_t>(coord + 1));
+#endif
 #endif
 #ifdef NEMO_DSA_STAGED
     static_assert(panels == 1 && chunk == 32 && up_tiles == 288 && down_tiles == 128 && stride == 416);
@@ -144,6 +154,10 @@ void stream() {
 #ifdef NEMO_STAGED
             if (tile == start) {
                 noc_async_read_one_packet_set_state<true>(peer, packet, vc);
+#ifdef NEMO_STAGED_PAIR
+            } else if (tile == start + fragment) {
+                noc_async_read_one_packet_set_state<true>(partner, packet, vc);
+#endif
             } else if (tile == start + staged_count) {
                 noc_async_read_one_packet_set_state<true>(up, packet, vc);
             }
@@ -203,6 +217,12 @@ void stream() {
 #ifdef NEMO_STAGED
             if (tile - start < staged_count) {
                 src = (tile - start) * tile_bytes;
+#ifdef NEMO_STAGED_PAIR
+                // Both immutable fragments start at the same L1 address.
+                if (tile >= start + fragment) {
+                    src -= fragment * tile_bytes;
+                }
+#endif
                 addr = static_cast<uint32_t>(peer);
             }
 #endif

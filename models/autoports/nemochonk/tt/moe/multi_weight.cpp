@@ -108,6 +108,38 @@ void kernel_main() {
         }
 #endif
     }
+#ifdef NEMO_BATCH_NEXT_W1
+    // Counter 7 on these shared, gate and expert workers is independent
+    // of the router and wide counters. The down workers need no response.
+    constexpr uint32_t arg = NEMO_NEXT_W1_AT, sem = 7;
+    static_assert(batch == 16 && (NEMO_BATCH_NEXT_W1 == 4 || NEMO_BATCH_NEXT_W1 == 6));
+    tape.mark(13);
+    if constexpr (role == latent) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            const auto xy = get_arg_val<uint32_t>(arg + i);
+            noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(sem)), 1);
+        }
+        noc_async_atomic_barrier();
+    } else {
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), 3);
+        tape.mark(14);
+        const auto dst = get_arg_val<uint32_t>(arg);
+        const auto stripe = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(arg + 1));
+        auto j = get_arg_val<uint32_t>(arg + 2);
+        const bool high = get_arg_val<uint32_t>(arg + 3);
+        const uint32_t bytes = 12 * (high ? 2048 : 1088);
+        const uint32_t packet = high ? bytes / 2 : bytes;
+        const uint32_t packets = high ? 2 * NEMO_BATCH_NEXT_W1 : 3 * NEMO_BATCH_NEXT_W1 / 2;
+        for (uint32_t k = 0; k < packets; ++k) {
+            const uint32_t p = high ? k % 2 : 0;
+            noc_async_read_one_packet(stripe + j * bytes + p * packet, dst + k * packet, packet);
+            if (!high || p) {
+                j = j == 39 ? 0 : j + 1;
+            }
+        }
+        noc_async_read_barrier();
+    }
+#endif
     tape.mark(15);
     auto target_xy = get_arg_val<uint32_t>(5);
     tape.finish(target_xy >> 16, target_xy & 65535, bank * (role == latent ? 3 : 4) + (role == expert ? r - 2 : r));

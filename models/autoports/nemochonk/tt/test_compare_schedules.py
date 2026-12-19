@@ -14,6 +14,20 @@ from . import compare_schedules as schedules
 
 
 class Compare(unittest.TestCase):
+    def test_batch_next(self):
+        for mode in ("batch_next", "batch_next_unmarked"):
+            for n, c in ((1, 32768), (8, 32768), (16, 1048576)):
+                with self.assertRaises(ValueError):
+                    schedules.plan(mode, n, [c])
+            b = SimpleNamespace(batch_next_w1=0)
+            model = SimpleNamespace(boundary=b)
+            runs = schedules.plan(mode, 16, [32768])
+            self.assertEqual([name for name, _ in runs], ["control", "stage4", "stage6", "repeat"])
+            for (_, changes), expected in zip(runs, (0, 4, 6, 0), strict=True):
+                with schedules.apply(model, changes):
+                    self.assertEqual(b.batch_next_w1, expected)
+                self.assertEqual(b.batch_next_w1, 0)
+
     def test_weighted_history(self):
         for batch, contexts in ((1, [32768]), (16, [1048576])):
             with self.assertRaises(ValueError):

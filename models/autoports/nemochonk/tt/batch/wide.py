@@ -34,6 +34,7 @@ class Boundary:
     # layers (bit 0) and expert layers (bit 1) independently.
     retain_decode = 0
     mixed_w1 = "control"
+    batch_next_w1 = 0
 
     def __init__(self, mesh, capacity=16, links=2, *, wide_fp32=False, early_experts=False):
         if tuple(mesh.shape) != (1, 4) or capacity not in (2, 4, 8, 16) or links not in (1, 2):

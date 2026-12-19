@@ -293,12 +293,17 @@ class Model:
         b = self.boundary
         res = self.residual_path(batch)
         ops = [self.embedding.bind(tokens, res[0], batch, boundary=b)]
-        ahead = None
+        ahead = staged = None
         for i, (kind, layer) in enumerate(zip(self.pattern, self.layers)):
             src, dst = res[i], res[i + 1]
             site = i % 2
             if kind == "E":
                 reuse = layer.reuse_window(batch)
+                assert staged is None
+                if batch == 16 and b.batch_next_w1 and self.pattern[i : i + 2] == "EM" and self.layers[i + 1].shadow_v:
+                    from .batch.next_w1 import NextW1
+
+                    staged = NextW1(b, self.early_weights, self.layers[i + 1])
                 run, _ = bind_moe(
                     layer,
                     b,
@@ -314,6 +319,7 @@ class Model:
                     striped=layer.striped,
                     pipeline=layer.pipeline and batch >= 8,
                     ahead=ahead,
+                    staged=staged,
                 )
                 ahead = None
             elif kind == "-":
@@ -333,8 +339,10 @@ class Model:
 
                         assert ahead is None
                         ahead = RouteStage(b, self.early_weights, self.layers[i + 1], src)
-                run, _, _ = bind_mixer(layer, b, site, src, dst, batch, ahead=ahead)
+                run, _, _ = bind_mixer(layer, b, site, src, dst, batch, ahead=ahead, staged=staged)
+                staged = None
             ops.append(run)
+        assert staged is None
         project, logits = self.head.bind(res[-1], batch, scratch=self.head_scratch, boundary=b)
         ops.append(project)
 

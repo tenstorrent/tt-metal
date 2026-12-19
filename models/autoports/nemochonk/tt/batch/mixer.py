@@ -18,7 +18,7 @@ from .mixed import TRIALS, near_values
 HERE = Path(__file__).resolve().parent
 
 
-def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
+def bind_mixer(layer, b, site, res, out, batch, *, ahead=None, staged=None):
     mesh = b.mesh_device
     stage = layer.stage
     sparse = isinstance(stage, Attention)
@@ -279,8 +279,12 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
             return workers._cb(index, BF16, 64 * projection_rows, count * groups, tiny=True, rows=projection_rows)
 
         reader, wcbs = layer.weight_reader(
-            workers, depth, early=early, waves=waves, rebalance=rebalance, defer=defer_w2, pace=pace
+            workers, depth, early=early, waves=waves, rebalance=rebalance, defer=defer_w2, pace=pace, staged=staged
         )
+        if staged is not None:
+            assert staged.layer is layer and staged.buf is projected and tall and not ring
+            assert ahead is None or getattr(ahead, "mode", 0) in (1, 2)
+            reader.defines = [*reader.defines, ("NEMO_STAGED_PAIR", "1")]
         if ring:
             assert pace and chunk == 12 and down * dk == 36
             # Each worker reads W1 in exactly one format. The shared
