@@ -314,9 +314,15 @@ Placement choose_workers(
     for (const auto& e : out.table) {
         if ((!fp || e.place == *fp) && (!fn || e.noc == std::stoi(*fn)) &&
             (fp || fn || std::find(exclude.begin(), exclude.end(), std::make_pair(e.place, e.noc)) == exclude.end()) &&
-            (fp || fn || !(lc.no_shared_noc1 && e.noc == 1 && e.shared))) {
+            (fp || fn || !(lc.no_shared && e.shared))) {
             ok.push_back(&e);
         }
+    }
+    if (ok.empty() && lc.no_shared && !fp && !fn) {  // GCL8: every placement shares routes: the plan is not placeable
+        out.cores = out.table.front().cores;
+        out.noc = out.table.front().noc;
+        out.t_pair = std::numeric_limits<double>::infinity();
+        return out;
     }
     if (ok.empty()) {
         for (const auto& e : out.table) {
@@ -590,11 +596,12 @@ LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb, const RingGeo* ring) {
     // on / off (A / B)
     const std::string h = debug::get_or("CCL_PLRD", "");
     const bool on = h.empty() ? (ring != nullptr && !ring->galaxy) : h == "1";  // (QB2's ring; any Galaxy group: off)
-    // GCL8 (DESIGN.md 2.80): on a Galaxy group, no NoC1 senders on shared routes (M1: GCL5 295752 flux_o_n8_full 12 x 8
-    // row + NoC1 432-433 vs 6 x 8 rows + NoC0 380-381 us, every dtype / scalar; GCL3 292054 q_gdn_out 860 vs 743): a
-    // structural avoidance rule, not a price; §4 GCL8-1 (a closed-form M1 price or distinct sender VCs) would lift it.
+    // GCL8 (DESIGN.md 2.80): on a Galaxy group, no senders on shared routes, either NoC (M1: GCL5 295752 flux_o_n8_full
+    // 12 x 8 row + NoC1 432-433 vs 6 x 8 rows + NoC0 380-381 us, every dtype / scalar; GCL3 292054 q_gdn_out 860 vs 743;
+    // GCL5 295813 12 x 8 row + NoC0 415 / 421.8 vs 381 / 393.3): a structural avoidance rule, not a price; a plan with
+    // no unshared placement is not a fused plan; §4 GCL8-1 (a closed-form M1 price or distinct sender VCs) would lift it.
     // Debug hook CCL_M1R=0 drops the rule (A / B: the GCL6 picks)
-    c.no_shared_noc1 = ring != nullptr && ring->galaxy && debug::get_or("CCL_M1R", "1") != "0";
+    c.no_shared = ring != nullptr && ring->galaxy && debug::get_or("CCL_M1R", "1") != "0";
     if (on) {
         if (tpp == 2) {
             c.ret_us = {0.0, gather_rd_us(2, tb, 1) - gather_rd_us(2, tb, 0)};
@@ -960,6 +967,10 @@ AgPrice price_ag(
             }
             const LoopCosts lc = fused_ag_loops(tpp_f, tb, ring);  // (GCL6: the consistent ranking on the 4-die ring)
             const auto pl_w = choose_workers(*ring, *geo, {gx, gy}, ring->L, lc);
+            if (!(pl_w.t_pair < INF)) {  // GCL8 (DESIGN.md 2.80): no placement the Galaxy rule allows: not a fused plan
+                o.fused = INF;
+                return;
+            }
             tp = pl_w.t_pair;
             // GCL3 (DESIGN.md 2.55): the chosen placement's reader at its counted cost on its NoC, the KRN NoC1 split
             // included (gather_rd_us); the placement choice itself is unchanged
@@ -1017,13 +1028,60 @@ AgPrice price_ag(
         o.tpp = tpp_f;
         o.plan = pl;
     };
-    fused_of(*p_best, out);
-    for (const auto* q : {&p_tr, &p_one, &p_one_t}) {
-        if (*q) {
-            AgPrice o1 = out;
-            fused_of(**q, o1);
-            if (o1.fused < out.fused) {
-                out = o1;
+    // GCL8 (DESIGN.md 2.80): on a Galaxy group a plan whose every gather placement shares routes is no fused plan (the
+    // M1 rule). Each search whose plan is dropped (the orientation's matmul-cheapest, or its one-chunk plan) is run again
+    // one column narrower (the free column takes the gather workers in distinct rows), with the narrower plan's own
+    // one-chunk plan where that chunks, and priced the same way
+    struct Cand {
+        const Plan2D* p;
+        bool one;
+    };
+    const std::vector<Cand> cands{{&*p_best, false}, {p_tr ? &*p_tr : nullptr, false}, {p_one ? &*p_one : nullptr, true},
+                                  {p_one_t ? &*p_one_t : nullptr, true}};
+    std::vector<Plan2DArgs> redo;
+    bool first = true;
+    for (const auto& c : cands) {
+        if (c.p == nullptr) {
+            continue;
+        }
+        AgPrice o1 = out;
+        fused_of(*c.p, o1);
+        if (first || o1.fused < out.fused) {
+            out = o1;
+        }
+        first = false;
+        if (!(o1.fused < INF)) {
+            Plan2DArgs x = a;
+            x.tr = c.p->chunks[0].cfg.tr;
+            x.tr_only = x.tr;
+            x.one_chunk = c.one;
+            redo.push_back(x);
+        }
+    }
+    const bool rule = ring != nullptr && geo != nullptr && fused_ag_loops(2, tb, ring).no_shared;
+    if (rule && !redo.empty() && a.grid.first > 1) {
+        for (auto& x : redo) {
+            x.grid = {a.grid.first - 1, a.grid.second};
+        }
+        auto pn = plan_2d_multi(w, epi, S, redo);
+        std::vector<Plan2DArgs> one;
+        for (size_t i = 0; i < redo.size(); ++i) {
+            if (pn[i] && !redo[i].one_chunk && pn[i]->chunks.size() > 1) {
+                Plan2DArgs x = redo[i];
+                x.one_chunk = true;
+                one.push_back(x);
+            }
+        }
+        for (auto& q : plan_2d_multi(w, epi, S, one)) {
+            pn.push_back(std::move(q));
+        }
+        for (const auto& q : pn) {
+            if (q) {
+                AgPrice o1 = out;
+                fused_of(*q, o1);
+                if (o1.fused < out.fused) {
+                    out = o1;
+                }
             }
         }
     }

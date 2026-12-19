@@ -174,9 +174,10 @@ struct LoopCosts {  // choose_workers' snd_us / rd_us / ret_us (defaults: the de
     // GCL6 (DESIGN.md 2.80): the NoC1 write flits of one incoming packet's payload (the fabric router writes it to
     // the receiving die's DRAM through each bank's NoC1 door, acked, as fast as the neighbour sends); 0: not counted
     int rx_wr_flits = 0;
-    // GCL8 (DESIGN.md 2.80): never choose NoC1 senders whose routes are shared (PlaceRow::shared): the Galaxy gather's
-    // M1 avoidance rule (fused_ag_loops sets it on a Galaxy group); the debug hooks XRD_NOC / XRD_PLACE still force any
-    bool no_shared_noc1 = false;
+    // GCL8 (DESIGN.md 2.80): never choose senders whose routes are shared (PlaceRow::shared), on either NoC: the Galaxy
+    // gather's M1 avoidance rule (fused_ag_loops sets it on a Galaxy group). A plan with no other placement gets
+    // t_pair = +inf (not placeable); the debug hooks XRD_NOC / XRD_PLACE still force any placement
+    bool no_shared = false;
 };
 // GCL6 (DESIGN.md 2.80): the fused gather's loops for its placement (choose_workers): LoopCosts::ag, ranked by the
 // packet time fused_of charges (the 2-tile reader's NoC1 split, gather_rd_us; NoC1 senders against the incoming payload
