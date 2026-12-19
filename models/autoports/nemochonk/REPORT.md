@@ -1,4 +1,4 @@
-Current item: Select wave64 for served prefill and verify staggered GDP input timings | Started 2026-12-19T01:38:48Z | Next: Run served short evals with the faster exact transport | B1 32768 decode DRAM utilization: 72.570% forward, 72.264% sampled (1797643792 unmarked, 149 KiB)
+Current item: Monitor GPQA-10 and sweep bidirectional prefetch delays on the CPU | Started 2026-12-19T01:40:17Z | Next: Inspect completion flags and start SWE-short verifier after serving | B1 32768 decode DRAM utilization: 73.108% forward, 72.863% sampled (1797644313 tail4_59 trial, 72.264% sampled release)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1482,3 +1482,17 @@ and 28,409,856 history/state bytes. Select wave64 for the next
 HTTP comparison, with an expected .032 s gain at 32768. The
 01:38 standard profile audit was recorded before this change.
 Budget .02 h for integration and .18 h for adapter and HTTP replay.
+
+01:40 UTC. 1797644313 f58415b9fa, 87 s. All variants identical.
+Control B1 32768 sampled 6.4654 ms. Staging at 100k, four/six
+chunks, expert lead 59k cycles. Spread 6.4122/6.4390 ms. Tail
+6.4095/6.4266 ms. Four chunks with 64k lead took 6.4812 ms and
+59k lead alone 6.6193 ms. Tail4_59 improves 2.00 µs/pair vs 1–3
+target. The input read occupies 1.84 µs extra in E to start GDP
+compute 4.29 µs earlier. At depth 6 it cost 2.91 µs, starts 6.38
+µs earlier but cuts GDP time by only 4.31 µs. Bound a 2 µs/pair
+opportunity for deeper transfers by moving the expert read ahead
+2.07 µs × 1350 cycles/µs and using later staging. Target .02–.05
+ms extra on B1. Allow .035 h design, .04 h board. Recheck control
+without instrumentation. 1797644400 GPQA-10 on the wave64 release
+at 183e0deff3 budget .13 h based on the prior 457 s.

@@ -21,6 +21,7 @@ MODES = (
     "prior",
     "next_input",
     "stagger",
+    "tail_delays",
     "late",
     "networks",
     "route_input",
@@ -154,6 +155,31 @@ def plan(mode, batch, contexts):
         return [
             ("control", {}),
             *((f"delay{t}_{p}", {"E.batch_ahead": (t * 1000, p)}) for t in times for p in (48, 80)),
+        ]
+    if mode == "tail_delays":
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Paired tail timing needs the standard B1 programs")
+        # Compare all cases without the timing buffers. Bound drift
+        # with identical unstaged trials before and after the sweep.
+        return [
+            ("control", {}),
+            *(
+                (f"tail{d}_{t}_{a}", {"E.next_input": (t * 1000, d, "tail"), "E.ahead": (a * 1000, 80, 2)})
+                for d, t, a in (
+                    (4, 100, 59),
+                    (4, 100, 57),
+                    (4, 103, 58),
+                    (4, 106, 58),
+                    (6, 100, 59),
+                    (6, 100, 56),
+                    (6, 100, 54),
+                    (6, 102, 56),
+                    (6, 104, 56),
+                    (6, 104, 54),
+                    (6, 106, 56),
+                )
+            ),
+            ("repeat", {}),
         ]
     if mode == "stagger":
         if batch != 1 or max(contexts) > 73728:
@@ -337,7 +363,7 @@ def run(model, args, replay):
         with apply(model, changes), chdir(directory), Path("output.log").open("x") as log, redirect_stdout(Mirror(log)):
             print("schedule", name, changes, flush=True)
             case = copy(args)
-            if args.compare_schedules == "tp_unmarked" or (
+            if args.compare_schedules in ("tp_unmarked", "tail_delays") or (
                 args.compare_schedules == "instrumentation" and name == "unmarked"
             ):
                 case.profile = 0
