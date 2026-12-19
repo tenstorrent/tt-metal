@@ -47,6 +47,7 @@ class ServingDefaults(unittest.TestCase):
             ("--max-num-seqs", "16"),
             ("--max-num-batched-tokens", "2048"),
             ("--block-size", "128"),
+            ("--prefix-cache-retention-interval", "128"),
         ):
             self.assertEqual(cmd[cmd.index(name) + 1], value)
         for key in ("--enable-prefix-caching", "--enable-chunked-prefill", "--async-scheduling"):
@@ -77,6 +78,8 @@ class ServingDefaults(unittest.TestCase):
     def test_scheduled_layout(self):
         flags = SERVING_VARIANT
         self.assertEqual(len(set(flags)), len(flags))
+        self.assertIn("INK_KEY_GLOBAL", flags)
+        self.assertEqual(WIDE_W13_ROWS.keys() & set(flags), {"INK_WIDE_W13_64"})
         self.assertEqual(BUCKETS, (1, 2, 4, 8, 16))
         self.assertEqual(ROUTER_PLANES, 8)
         self.assertEqual(PROMPT_WIDTHS, (32, 64, 96, 128, 160, 192, 224, 256, 512, 736, 1024, 2048))

@@ -178,7 +178,9 @@ def run(args):
     follow = Request("continued", parent.prompt + concurrent_results[-1]["token_ids"] + prompt(12, 17), parent.count)
     hit = records["continued"] = send("continued", follow, "session")
     cold = records["continued-cold"] = send("continued-cold", follow)
-    required = len(parent.prompt) // 128 * 128
+    # The final sampled ID need not have been consumed. Every preceding
+    # reply token has a KV position, including pages crossing the boundary.
+    required = (len(parent.prompt) + parent.count - 1) // 128 * 128
     if hit["cached"] < required:
         failures.append(dict(comparison="prefix reuse", cached=hit["cached"], minimum=required))
     check("continuation", cold, hit)

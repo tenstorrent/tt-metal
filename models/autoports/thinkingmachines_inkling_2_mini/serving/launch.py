@@ -150,7 +150,10 @@ def main():
         json.dumps({"tt": tt}),
     ]
     if not args.standin:
-        cmd.append("--no-disable-hybrid-kv-cache-manager")
+        # Retain evictable sliding-window checkpoints at every completed
+        # page, including pages filled during generation. With interval
+        # zero, resuming a tool loop repeats the generated suffix.
+        cmd.extend(["--no-disable-hybrid-kv-cache-manager", "--prefix-cache-retention-interval", "128"])
     print(shlex.join(cmd), flush=True)
     if not args.dry_run:
         os.execv(sys.executable, cmd)

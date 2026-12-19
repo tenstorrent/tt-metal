@@ -630,7 +630,7 @@ inline void compute(
     pack_mark(1);
     scratch.push_back(1);
     gather.wait_front(8);
-    auto rows = gather.get_tile_address(0);
+    [[maybe_unused]] auto rows = gather.get_tile_address(0);
     pack_mark(2);
 #ifdef INK_PAIR_SFPU
     const bool staged = controlled && count == 16 && blocks > 1;

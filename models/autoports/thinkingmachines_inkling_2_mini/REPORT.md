@@ -1,4 +1,4 @@
-Current item: measure 778fb43be3b on real history with adapter tensor equality | started 2026-12-19 08:40:18 UTC | next: verify the 64-row cutoff and packed inputs on 78d00c654d0 | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: validate the updated serving defaults against all six FP32 datasets | started 2026-12-19 08:50:10 UTC | next: run all 22 API cases, serving sweeps, exact session checks and short evaluations | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2346,3 +2346,48 @@ All 32 cases preserved all rank-local output words, routing IDs and scales again
 | 2048 | 3939.19 | 3980.03 | 3999.51 | 3694.29 | −18.28 |
 
 Project .7642 s saved over 32K and 7.46 ms at 128. The worst average W2 loss was 2.34% of the plain net gain at that width. The threshold test and additional checks in 78d00c654d0 passed 127 host tests. Actual .026 h through hooks. Use the full-pool comparison to test the lower threshold, including the 12 selected prompt widths. No selection until the full decoder runs.
+
+### Integrated comparison at 778fb43be3b
+
+With global key helpers and 2048-row ordered W13, the five decode widths passed the sharing and restored-row checks at 128, 4096 and 32768. The 462 × 200,058 full-vocabulary FP32 words matched the saved serving adapter at 3d05333c791 bit for bit. So did each complete-page prefill in the teacher-forced suffix. The 436 scored positions retained .002987795 mean KL, .01057237 p95 and 97.25% top-1. The profiled B16 decoder linked and ran on all four chips. B1/B16 gains at 32K .3340/7.9892 ms vs .4142/8.0839 expected. 32K prefill improved .74024 s vs .7642 s expected. Duration 20.19175 s vs 20.9320, 3.044% useful FPU. Real 4K prefill 2.32335 s, 2.883%. The second trial uses the same decoder with the ordered projection threshold lowered to 64 for short traces, including the packed-versus-serial 128 check.
+
+All times in milliseconds, gain equals previous minus current. Fresh continuation pages. Both use 1M context, 9,232 physical pages. Eager setup, extra timing markers and validation replays excluded. The standalone W13 threshold of 2048 leaves the 128-input calibration unchanged.
+
+| Users | Cached | Old step | New step | DRAM | Utilization | Gain | Attention gain |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 13.3700 | 13.4836 | 5.0150 | 37.19% | -0.1136 | -0.0119 |
+| 1 | 4096 | 14.1314 | 14.2615 | 5.2176 | 36.59% | -0.1301 | -0.0360 |
+| 1 | 32768 | 16.1072 | 15.7732 | 5.9058 | 37.44% | 0.3340 | 0.3754 |
+| 2 | 128 | 22.9780 | 23.1393 | 6.8277 | 29.51% | -0.1613 | -0.1008 |
+| 2 | 4096 | 24.1071 | 24.1914 | 7.7850 | 32.18% | -0.0843 | -0.0161 |
+| 2 | 32768 | 27.6044 | 26.7566 | 8.2360 | 30.78% | 0.8478 | 0.9056 |
+| 4 | 128 | 30.2795 | 30.4950 | 9.2478 | 30.33% | -0.2155 | -0.1149 |
+| 4 | 4096 | 34.3294 | 34.2937 | 10.5093 | 30.64% | 0.0357 | 0.1295 |
+| 4 | 32768 | 39.9871 | 38.1507 | 11.7144 | 30.71% | 1.8364 | 1.9875 |
+| 8 | 128 | 40.7810 | 40.9823 | 12.7116 | 31.02% | -0.2013 | -0.0668 |
+| 8 | 4096 | 45.8217 | 45.5897 | 13.3140 | 29.20% | 0.2320 | 0.3956 |
+| 8 | 32768 | 60.4501 | 56.5496 | 18.0881 | 31.99% | 3.9005 | 3.9278 |
+| 16 | 128 | 53.9226 | 54.1104 | 15.5024 | 28.65% | -0.1878 | -0.1235 |
+| 16 | 4096 | 65.5314 | 64.8116 | 18.5967 | 28.69% | 0.7198 | 0.8781 |
+| 16 | 32768 | 94.0246 | 86.0354 | 28.0749 | 32.63% | 7.9892 | 8.1307 |
+
+At 32K the instrumented expert spans by bank were as follows. Only the first two used the new projection schedule.
+
+| Visits | Previous | Current | Gain |
+|---|---:|---:|---:|
+| 0–5 | 1669.38 | 1318.00 | 351.38 |
+| 6–11 | 1679.29 | 1324.77 | 354.52 |
+| 12–17 | 1245.53 | 1245.94 | -0.41 |
+| 18–23 | 1249.06 | 1248.67 | 0.39 |
+| 24–29 | 1248.41 | 1248.19 | 0.22 |
+| 30–35 | 1249.99 | 1250.26 | -0.27 |
+| 36–41 | 590.61 | 591.06 | -0.45 |
+| 42–47 | 585.77 | 585.74 | 0.03 |
+
+Profile took .0873 h on device. Analysis .012 h. 128-context decode costs .114–.216 ms extra, <1% in every bucket. 32K is faster at all widths, by 2.07–8.50%. A per-request switch between two traces would need history tracking through async feedback and another set of decode programs in the trace budget. The absolute upper bound for B1 at the shortest context is .114 ms/step. Use long session performance and all-bucket scores to decide. Do not weaken the existing full-vocabulary check.
+
+### Full pool under the 64-row policy at 78d00c654d0
+
+287.24 s (.0798 h). All 12 prompt widths, 5 decoder widths and both feedback modes fit at full capacity, with 153,899,008 bytes of free DRAM per rank and 58,777,600 bytes free in the 192 MiB trace region. Same allocation after replay and scoring. The independent 128-row calls took 2.46973 s for sixteen prompts (154.36 ms each) and their packed 2,048-row trace took 1.09644 s. Both logits and the subsequent decode were exact. All 9 partial prefix checks (96, 160, 192, 224, 736 and combinations 480, 960, 1472, 1984) matched final and next logits and saved .069–.202 s each. All 553 short predictions and all 67 generated first SWE predictions kept top-1, with the same KL summary and exact cold and resumed control logits.
+
+**Selection.** Use the compact global K helpers and W13 at 64 rows and above. The standalone savings, integrated profile and all selected task lengths favor this over the 2048-only choice. Preserve the model's arithmetic and 1M capacity. Enable the 128-token prefix retention interval on the actual checkpoint to reduce repeated prefill work at tool turns. Require the continuation test to use the first page completed by generation. Also mark an address used only in the vector PACK specialization as maybe unused in other processors, removing repeated compiler diagnostics. No change to the operations. The previous deployment is the exact reference for all six adapter tensors and served controls. Estimate .025 h promotion, .19 h accuracy, .56 h server warmup/API/sweep and stress, .60 h short SWE, 1.1 h Terminal subset. The next API suite on these settings must run before broader evaluations.
