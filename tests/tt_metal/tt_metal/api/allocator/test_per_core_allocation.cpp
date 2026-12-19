@@ -32,6 +32,7 @@
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
+#include <tt-metalium/experimental/sockets/d2h_socket.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -555,6 +556,71 @@ bool overlaps_any(const per_core::AddressRanges& ranges, DeviceAddr begin, Devic
 }
 
 }  // namespace
+
+// In HYBRID mode a host socket's config buffer is per-core on its endpoint core, like the H2D FIFO.
+// A lockstep config buffer would take the same address range out of the L1 of every other core.
+TEST_F(PerCoreAllocationTest, H2DSocketConfigBufferIsPerCore) {
+    auto md = this->devices_[0];
+    if (auto reason = per_core_h2d_skip_reason(md)) {
+        GTEST_SKIP() << *reason;
+    }
+    const distributed::MeshCoordinate coord(0, 0);
+    const CoreCoord other_core(0, 0);
+    const uint32_t fifo_size = 4 * h2d_host_alignment();
+    const distributed::MeshCoreCoord recv_core(coord, CoreCoord(0, 1));
+    distributed::H2DSocket socket(md, recv_core, BufferType::L1, fifo_size, distributed::H2DMode::HOST_PUSH);
+
+    const DeviceAddr config_addr = socket.get_config_buffer_address();
+    const DeviceAddr config_end = config_addr + sizeof(receiver_socket_md);
+    EXPECT_GT(config_addr, 0u) << "a per-core buffer has no lockstep address(), so 0 means the wrong address was read";
+    EXPECT_LE(config_end, md->l1_size_per_core());
+    EXPECT_EQ(config_addr % MetalContext::instance().hal().get_alignment(HalMemType::L1), 0u);
+
+    EXPECT_TRUE(covers(per_core::get_l1_occupied_ranges(*md, coord, recv_core.core_coord), config_addr, config_end));
+    EXPECT_FALSE(overlaps_any(per_core::get_l1_occupied_ranges(*md, coord, other_core), config_addr, config_end))
+        << "the config buffer also occupies L1 on a core that is not the receiver core";
+
+    // The metadata the socket wrote must be at the address it reports.
+    const auto config = read_h2d_receiver_config(md, socket, recv_core);
+    EXPECT_EQ(config.is_h2d, 1u);
+    EXPECT_EQ(config.fifo_total_size, fifo_size);
+    EXPECT_EQ(config.fifo_addr, socket.populate_descriptor().aligned_data_buf_start);
+}
+
+TEST_F(PerCoreAllocationTest, D2HSocketConfigBufferIsPerCore) {
+    auto md = this->devices_[0];
+    if (auto reason = per_core_h2d_skip_reason(md)) {
+        GTEST_SKIP() << *reason;
+    }
+    const distributed::MeshCoordinate coord(0, 0);
+    const CoreCoord other_core(0, 0);
+    const uint32_t fifo_size = 4 * h2d_host_alignment();
+    const distributed::MeshCoreCoord sender_core(coord, CoreCoord(0, 1));
+    distributed::D2HSocket socket(md, sender_core, fifo_size);
+
+    const uint32_t l1_alignment = MetalContext::instance().hal().get_alignment(HalMemType::L1);
+    const DeviceAddr config_addr = socket.get_config_buffer_address();
+    const DeviceAddr config_end = config_addr + distributed::D2HSocket::required_config_buffer_size(l1_alignment);
+    EXPECT_GT(config_addr, 0u) << "a per-core buffer has no lockstep address(), so 0 means the wrong address was read";
+    EXPECT_LE(config_end, md->l1_size_per_core());
+    EXPECT_EQ(config_addr % l1_alignment, 0u);
+
+    EXPECT_TRUE(covers(per_core::get_l1_occupied_ranges(*md, coord, sender_core.core_coord), config_addr, config_end));
+    EXPECT_FALSE(overlaps_any(per_core::get_l1_occupied_ranges(*md, coord, other_core), config_addr, config_end))
+        << "the config buffer also occupies L1 on a core that is not the sender core";
+
+    // The metadata the socket wrote must be at the address it reports.
+    sender_socket_md config{};
+    const auto virtual_core = md->worker_core_from_logical_core(sender_core.core_coord);
+    MetalContext::instance().get_cluster().read_core(
+        &config,
+        sizeof(config),
+        tt_cxy_pair(internal::get_device(*md, sender_core.device_coord)->id(), virtual_core),
+        socket.get_config_buffer_address());
+    EXPECT_EQ(config.is_d2h, 1u);
+    EXPECT_EQ(config.num_downstreams, 1u);
+    EXPECT_EQ(config.downstream_fifo_total_size, fifo_size);
+}
 
 TEST_F(PerCoreAllocationTest, OccupiedRangesCoverLockstepAndPerCore) {
     auto& mesh_device = *this->devices_[0];

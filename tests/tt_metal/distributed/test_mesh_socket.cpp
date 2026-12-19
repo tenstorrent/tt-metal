@@ -2499,8 +2499,8 @@ TEST_F(MeshSocketTest, PerCoreSocketAllocatesOnlyOnEndpointDevice) {
     EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
 }
 
-// An H2D socket's per-core FIFO takes L1 only on the receiver core of the receiver device. Its config buffer is
-// lockstep, so it takes the same bytes on every core.
+// An H2D socket takes L1 only on the receiver core of the receiver device: its FIFO and its config buffer are both
+// per-core there. It has no lockstep buffer, so every other core of every device is untouched.
 TEST_F(MeshSocketTest, PerCoreH2DSocketAllocatesOnlyOnReceiverDevice) {
     if (auto reason = host_socket_skip_reason(*mesh_device_)) {
         GTEST_SKIP() << *reason;
@@ -2516,16 +2516,18 @@ TEST_F(MeshSocketTest, PerCoreH2DSocketAllocatesOnlyOnReceiverDevice) {
     {
         H2DSocket socket(mesh_device_, recv_core, BufferType::L1, fifo_size, H2DMode::HOST_PUSH);
         const auto after = occupied_l1_bytes(*mesh_device_);
-        const DeviceAddr lockstep = expect_per_core_l1_only_on(before, after, *endpoint_device, {recv_core.core_coord});
+        EXPECT_EQ(expect_per_core_l1_only_on(before, after, *endpoint_device, {recv_core.core_coord}), 0u);
         const auto& recv = recv_core.core_coord;
-        EXPECT_GE(after.at(*endpoint_device).at(recv) - before.at(*endpoint_device).at(recv) - lockstep, fifo_size);
+        EXPECT_GE(
+            after.at(*endpoint_device).at(recv) - before.at(*endpoint_device).at(recv),
+            fifo_size + sizeof(receiver_socket_md));
     }
     EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
 }
 
-// A D2H socket has no per-core buffer: its FIFO is in host memory and its config buffer is lockstep, so it takes the
-// same L1 on every core of every device.
-TEST_F(MeshSocketTest, D2HSocketHasNoPerCoreL1) {
+// A D2H socket's FIFO is in host memory, so its only L1 is the config buffer. That buffer is per-core on the sender
+// core of the sender device. It has no lockstep buffer, so every other core of every device is untouched.
+TEST_F(MeshSocketTest, PerCoreD2HSocketAllocatesOnlyOnSenderDevice) {
     if (auto reason = host_socket_skip_reason(*mesh_device_)) {
         GTEST_SKIP() << *reason;
     }
@@ -2539,7 +2541,12 @@ TEST_F(MeshSocketTest, D2HSocketHasNoPerCoreL1) {
     const auto before = occupied_l1_bytes(*mesh_device_);
     {
         D2HSocket socket(mesh_device_, sender_core, fifo_size);
-        EXPECT_GT(expect_per_core_l1_only_on(before, occupied_l1_bytes(*mesh_device_), *endpoint_device, {}), 0u);
+        const auto after = occupied_l1_bytes(*mesh_device_);
+        EXPECT_EQ(expect_per_core_l1_only_on(before, after, *endpoint_device, {sender_core.core_coord}), 0u);
+        const auto& sender = sender_core.core_coord;
+        EXPECT_GE(
+            after.at(*endpoint_device).at(sender) - before.at(*endpoint_device).at(sender),
+            D2HSocket::required_config_buffer_size(MetalContext::instance().hal().get_alignment(HalMemType::L1)));
     }
     EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
 }

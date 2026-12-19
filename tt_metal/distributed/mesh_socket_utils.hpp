@@ -26,7 +26,8 @@ namespace tt::tt_metal::distributed {
 bool host_socket_endpoint_is_service_core(MeshDevice& mesh_device, const MeshCoreCoord& endpoint);
 
 // Collective over a shared mesh: reject service endpoints before ranks enter different allocators.
-void validate_host_socket_allocation(MeshDevice& mesh_device, const MeshCoreCoord& endpoint);
+// Returns whether endpoint is a claimed service core, the same answer on every co-owner.
+bool validate_host_socket_allocation(MeshDevice& mesh_device, const MeshCoreCoord& endpoint);
 
 // Host I/O is only valid on the rank that owns the endpoint. Sockets resolve this once at
 // construction and check the stored answer on every I/O call: the real-time profiler receiver
@@ -105,6 +106,23 @@ std::shared_ptr<MeshBuffer> create_per_core_socket_buffer(
     const DeviceLocalBufferConfig& device_local_config,
     MeshDevice& mesh_device,
     const MeshCoordinate& device_coord);
+
+// Allocates a host socket's config buffer on a worker core and returns its address in config_buffer_address.
+// Call it on every rank sharing the mesh, and not for a claimed service core.
+// HYBRID allocator mode: the buffer is per-core on endpoint only, like the H2D data FIFO, so it takes no L1 from any
+// other core or device. The rank driving endpoint's device allocates it and sends its address to the co-owners, which
+// allocate nothing and get a null buffer.
+// The endpoint core then has one per-core buffer more than the other cores. A per-core tensor allocated afterwards
+// can get a different address on that core than elsewhere, the same as after an H2D data FIFO. A caller that needs
+// equal per-core addresses on all cores and devices must allocate such tensors first, or reserve the same L1 on the
+// other cores itself.
+// LOCKSTEP allocator mode: a lockstep buffer, as before.
+std::shared_ptr<MeshBuffer> create_host_socket_config_buffer(
+    const ReplicatedBufferConfig& replicated_config,
+    DeviceLocalBufferConfig device_local_config,
+    MeshDevice& mesh_device,
+    const MeshCoreCoord& endpoint,
+    uint32_t& config_buffer_address);
 
 // Create send/receive socket config buffers
 std::shared_ptr<MeshBuffer> create_socket_config_buffer(

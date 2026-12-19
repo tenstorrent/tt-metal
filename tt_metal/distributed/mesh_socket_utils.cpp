@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <exception>
+#include <limits>
 #include <string_view>
 #include <tt_stl/fmt.hpp>
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
@@ -42,17 +44,18 @@ bool host_socket_endpoint_is_service_core(MeshDevice& mesh_device, const MeshCor
     return service_core != 0;
 }
 
-void validate_host_socket_allocation(MeshDevice& mesh_device, const MeshCoreCoord& endpoint) {
-    if (!mesh_device.impl().coowner_context()) {
-        return;
-    }
+bool validate_host_socket_allocation(MeshDevice& mesh_device, const MeshCoreCoord& endpoint) {
     const bool service_core = host_socket_endpoint_is_service_core(mesh_device, endpoint);
+    if (!mesh_device.impl().coowner_context()) {
+        return service_core;
+    }
     // TT_METAL_SOCKET_COOWNERS_MIRROR=1 (see mesh_socket.cpp): every co-owner builds the same host socket on its own
     // chips' service cores, so the claim is symmetric across the shared mesh.
     if (mesh_device.impl().metal_env().get_rtoptions().get_socket_coowners_mirror()) {
-        return;
+        return service_core;
     }
     TT_FATAL(!service_core, "Host sockets on shared meshes do not support claimed service-core endpoints.");
+    return service_core;
 }
 
 bool rank_owns_host_socket_endpoint(const MeshDevice* mesh_device, const MeshCoreCoord& endpoint) {
@@ -359,6 +362,65 @@ std::shared_ptr<MeshBuffer> create_per_core_socket_buffer(
     auto buffer = experimental::per_core_allocation::create_on_single_device(
         replicated_config, device_local_config, &mesh_device, device_coord);
     Inspector::mesh_buffer_allocated(buffer.get());
+    return buffer;
+}
+
+std::shared_ptr<MeshBuffer> create_host_socket_config_buffer(
+    const ReplicatedBufferConfig& replicated_config,
+    DeviceLocalBufferConfig device_local_config,
+    MeshDevice& mesh_device,
+    const MeshCoreCoord& endpoint,
+    uint32_t& config_buffer_address) {
+    const bool endpoint_is_local = mesh_device.is_local(endpoint.device_coord);
+    const auto& context = mesh_device.impl().coowner_context();
+    // Read the mode through the mesh's own context, as the allocation below resolves it. A rank that does not drive
+    // the endpoint device needs the co-owners' context to learn the address; without one it keeps the lockstep buffer.
+    const bool per_core = mesh_device.impl().metal_env().get_rtoptions().get_allocator_mode_hybrid() &&
+                          (endpoint_is_local || context != nullptr);
+    if (!per_core) {
+        auto buffer = MeshBuffer::create(replicated_config, device_local_config, &mesh_device);
+        config_buffer_address = buffer->address();
+        return buffer;
+    }
+
+    // Sent in place of the address when the allocation failed, so that the co-owners fail too instead of waiting.
+    constexpr uint32_t allocation_failed = std::numeric_limits<uint32_t>::max();
+    std::shared_ptr<MeshBuffer> buffer;
+    uint32_t local_address = 0;
+    std::exception_ptr failure;
+    if (endpoint_is_local) {
+        try {
+            experimental::per_core_allocation::set_per_core_allocation(device_local_config.sharding_args, true);
+            buffer = create_per_core_socket_buffer(
+                replicated_config, device_local_config, mesh_device, endpoint.device_coord);
+            // A per-core buffer has no lockstep address(); ask for the address on its one core.
+            local_address = static_cast<uint32_t>(experimental::per_core_allocation::get_per_core_address(
+                *buffer, endpoint.device_coord, endpoint.core_coord));
+        } catch (...) {
+            failure = std::current_exception();
+            local_address = allocation_failed;
+        }
+    }
+    // Only the rank driving the endpoint device knows the address. Co-owners send 0, so the maximum is that address.
+    uint32_t shared_address = local_address;
+    if (context) {
+        context->all_reduce(
+            ttsl::Span<uint32_t>(&local_address, 1), ttsl::Span<uint32_t>(&shared_address, 1), ReduceOp::MAX);
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    TT_FATAL(
+        shared_address != allocation_failed,
+        "The rank driving device {} failed to allocate the host socket config buffer.",
+        endpoint.device_coord);
+    // With TT_METAL_SOCKET_COOWNERS_MIRROR=1 several co-owners can own a socket in this same call, so a rank that
+    // allocated keeps its own address.
+    config_buffer_address = endpoint_is_local ? local_address : shared_address;
+    TT_FATAL(
+        config_buffer_address != 0,
+        "No rank sharing the mesh allocated the host socket config buffer on device {}.",
+        endpoint.device_coord);
     return buffer;
 }
 
