@@ -106,6 +106,7 @@ def main():
     options(p)
     p.add_argument("--prefix-slots", type=int, default=32)
     p.add_argument("--prefix-consumed", action="store_true")
+    p.add_argument("--prefix-inline", action="store_true")
     p.add_argument("--generate", type=int, default=24)
     p.add_argument("--stagger-ms", type=int, default=7)
     p.add_argument("--timeout", type=int, default=600)
@@ -122,6 +123,8 @@ def main():
     launch = [*flags(args), "--dev-mode", "--prefix-slots", str(args.prefix_slots)]
     if args.prefix_consumed:
         launch.append("--prefix-consumed")
+    if args.prefix_inline:
+        launch.append("--prefix-inline")
     print("launch", launch, flush=True)
     print(
         "warm and cold prompt rows",
