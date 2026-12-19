@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""DFLASH_TREE merges (kernels/argmax_merge.cpp TREE_DRAFT / TREE_VERIFY) on a 1 x 4 mesh with synthetic LM-head lists:
-the 8-row drafter merge feeding the 4-row LEV verify merge (as the batch-1 4-row round, DFLASH_B1_V4).
+"""TREE merges (kernels/argmax_merge.cpp TREE_DRAFT / TREE_VERIFY) on a 1 x 4 mesh with synthetic LM-head lists:
+the 8-row drafter merge feeding the 4-row LEV verify merge (as the batch-1 4-row round, B1_V4).
 1. gate on (flat q1, (p + 3) % 32 >= 2): the drafts, the stash (record 2 = q1 without a), the TREE_BIT in vpos[3]
    == a host mirror; the verify's virtual-chain result, next positions, context rows and K / V move record == a host
    mirror of the 2-candidate rejection, over many positions (all three outcomes seen);

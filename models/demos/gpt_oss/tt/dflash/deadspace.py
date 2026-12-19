@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""(DFLASH_B1_DEAD) L1 for buffers that must not lower the resident L1 floor.
+"""(B1_DEAD) L1 for buffers that must not lower the resident L1 floor.
 
 L1 buffers are allocated in lockstep: a sharded buffer at [A, A + S) holds that range on every core, but only its shard
 cores ever touch it. On any other core the range is dead for as long as the buffer lives. A buffer whose cores avoid an

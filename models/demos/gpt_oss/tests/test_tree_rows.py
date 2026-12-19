@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""DFLASH_TREE model pieces on the batch-1 4-row verify (real weights, a book prompt):
+"""TREE model pieces on the batch-1 4-row verify (real weights, a book prompt):
 1. row 3 with TREE_BIT (K / V slot p + 3, RoPE p + 1, slots p + 1 / p + 2 masked: kernels QKV_TREE, RA_TREE,
    BA_SPEC_TREE) == row 1 of a chain verify [t0, b, ..] (the LM head's candidate lists per device: keys within 1 BF16
    step, the same argmax), and rows 0 .. 2 == the chain [t0, a, a2, ..];

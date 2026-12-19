@@ -78,7 +78,7 @@ SAMPLE_LEV_N = 8
 # BA_SPEC_TREE, stream_linear_writer.cpp QKV_TREE, kv_move.cpp). Greedy rounds never draft a tree (q one-hot).
 TREE = SAMPLE_LEV
 LM_PRESCREEN = 12 if SAMPLE else 8  # each row's best candidates per BFP4 stage-1 core (the greedy verify, the drafter)
-SAMPLE_K = 32  # (DFLASH_SAMPLE, <= 8 rows) each device's candidates per row: argmax.py MAX_SAMPLE_TOP_K
+SAMPLE_K = 32  # (SAMPLE, <= 8 rows) each device's candidates per row: argmax.py MAX_SAMPLE_TOP_K
 LM_PRESCREEN_READERS = 3  # the BFP4 stage-1 head's readers per bank
 QKV_WAIT_SEM = 3  # the QKV writers -> the attention cores (Q and the block's K / V rows written)
 
@@ -259,7 +259,7 @@ class FusedVerify:
             # the pipelined fixed-reference loop with G = 4 chunks per group, 2 groups in flight: fewer K / V bytes in
             # flight per core spread the DRAM service over the cores, the pipelined loop hides the exps behind P . V
             self.block_attn.b1att = dict(G=4, cap=2)
-            _lg.info(f"verify block attention: DFLASH_B1ATT {self.block_attn.b1att}, {S} slices")
+            _lg.info(f"verify block attention: b1att {self.block_attn.b1att}, {S} slices")
         _lg.info(f"verify block attention cores: {[(c.x, c.y) for c in self.block_attn.core_list]}")
         # the MoE's down weights in the balanced layout (experts/weights.py load_decode_down_bal: one more copy per
         # layer, ~57 MB per device)
@@ -326,7 +326,7 @@ class FusedVerify:
         )
         # LM head, two stages: the BFP4 head keeps each row's LM_PRESCREEN best columns per core; the device's best
         # per row are rescored with the BF8 weights (laid out round-robin over the banks for the rescore's reads).
-        # The sampled verify (DFLASH_SAMPLE, <= 8 rows: exact top-k draws) streams the BF8 head itself instead (the
+        # The sampled verify (SAMPLE, <= 8 rows: exact top-k draws) streams the BF8 head itself instead (the
         # same round-robin weights, the same logits as the rescore's) keeping each row's SAMPLE_K best per core; the
         # device's SAMPLE_K best per row (LMRescore select) go to the merge. A BFP4 prescreen cannot guarantee a
         # device's true top 32: a column ranked below its prescreen cut can still rank in the BF8 top 32.
@@ -439,10 +439,10 @@ class FusedVerify:
         self.page_table = ttnn.from_torch(
             pt.repeat(M, 1), dtype=ttnn.int32, device=mesh, memory_config=dram, mesh_mapper=rep
         )
-        # (DFLASH_SWR: the sliding-window layers' ring page table, rewritten per request by the vLLM class)
+        # (SWR: the sliding-window layers' ring page table, rewritten per request by the vLLM class)
         self.swa_page_table = ttnn.from_torch(torch.zeros_like(pt).repeat(M, 1), dtype=ttnn.int32, device=mesh,
                                               memory_config=dram, mesh_mapper=rep)  # fmt: skip
-        if alias is not None:  # (img_b1k DFLASH_B1_V4) the 8-row verify's positions and page tables ([>= M] rows, row r
+        if alias is not None:  # (img_b1k B1_V4) the 8-row verify's positions and page tables ([>= M] rows, row r
             # read by row r): the 4-row verify reads their first 4 rows, so no table / position writes of its own
             assert alias.M >= M and alias.U == 1
             self.pos, self.page_table, self.swa_page_table = alias.pos, alias.page_table, alias.swa_page_table
@@ -453,7 +453,7 @@ class FusedVerify:
         self.cos_table, self.sin_table = model.rope_setup.cos_matrix, model.rope_setup.sin_matrix
         # the on-device merge of the rescored lists (dflash/argmax.py): result = [block tokens, 8 target argmaxes]
         # (UINT32 [1, 2 M], read by read_result)
-        # (DFLASH_TREE) the 4-row batch-1 verify of drafter rounds (an alias of the 8-row one's positions / tokens)
+        # (TREE) the 4-row batch-1 verify of drafter rounds (an alias of the 8-row one's positions / tokens)
         self.tree = TREE and M == 4 and users == 1 and alias is not None
         self.argmax_gather = ArgmaxGather(
             mesh,
@@ -535,7 +535,7 @@ class FusedVerify:
         )
         nt = int(self.tokens.shape[-1])
         emb = ttnn.reshape(emb, (1, 1, nt, self.H))
-        if nt != M:  # (DFLASH_B1_V4: the 8-row verify's token input, rows 0 .. M - 1)
+        if nt != M:  # (B1_V4: the 8-row verify's token input, rows 0 .. M - 1)
             emb = ttnn.slice(emb, [0, 0, 0, 0], [1, 1, M, self.H], memory_config=ttnn.L1_MEMORY_CONFIG)
         pending = PendingBoundary(b, emb, self.gamma_in[0], entry=True)
         for i, layer in enumerate(self.layers):
@@ -547,7 +547,7 @@ class FusedVerify:
                 self.rot, self.cos_table, self.sin_table, self.pos, ptl, k_cache, v_cache, users=self.U
             )
             wait = (QKV_WAIT_SEM, len(self.qkv.assignments))
-            _tq = [("QKV_TREE", "1")] if self.tree else None  # (DFLASH_TREE: row 3's RoPE position from its slot)
+            _tq = [("QKV_TREE", "1")] if self.tree else None  # (TREE: row 3's RoPE position from its slot)
             if sliding:  # row attention fused into the QKV program
                 kern, cbs, io = self.row_attn.parts(
                     self.q,
@@ -635,7 +635,7 @@ class FusedVerify:
             self.kv_move()
 
     def kv_move(self):
-        """(DFLASH_TREE) after the merge: when the tree's second candidate b was accepted, every layer's K / V row of b
+        """(TREE) after the merge: when the tree's second candidate b was accepted, every layer's K / V row of b
         moves from slot p + 3 to p + 1 (kernels/kv_move.cpp; the merge's record argmax_gather.tree_mv; a no-op
         otherwise). Layers spread over KV_MOVE_CORES cores (one 32-row tile per (layer, K / V, kv head, head tile))."""
         mesh = self.model.mesh_device
@@ -656,7 +656,7 @@ class FusedVerify:
             args = [rec.buffer_address(), pt_full.buffer_address(), pt_swa.buffer_address(), len(mine)]
             for i in mine:
                 kc, vc = self.kv_cache[i]
-                # (DFLASH_SWR: the sliding layers' ring caches have fewer blocks; tiles are addressed by block id)
+                # (SWR: the sliding layers' ring caches have fewer blocks; tiles are addressed by block id)
                 assert kc.dtype == k0.dtype and tuple(kc.shape)[1:] == tuple(k0.shape)[1:], (i, kc.shape, k0.shape)
                 sliding = bool(self.layers[i].self_attn.config.sliding_window)
                 args += [kc.buffer_address(), vc.buffer_address(), 1 if sliding else 0]
@@ -680,7 +680,7 @@ class FusedVerify:
         ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[cb]))
 
     def _capture4(self, L, res):
-        """(DFLASH_B1_V4) _capture of a 4-row verify into the drafter's 8-row context tiles: per [4, 32] row tile
+        """(B1_V4) _capture of a 4-row verify into the drafter's 8-row context tiles: per [4, 32] row tile
         (256 B: faces of [4, 16], 128 B each), face f to byte 256 f of the [8, 32] tile (kernels/l1_copy_rows.cpp)."""
         buf, split = self.ctx_buffer
         slot = self.capture_layers.index(L)

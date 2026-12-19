@@ -176,7 +176,7 @@ def prefill_forward(
     tt_k_pre_cast.deallocate(True)
     tt_v_pre_cast.deallocate(True)
 
-    # sliding-window rings (dflash/vllm_batched.py DFLASH_SWR): this layer's KV is a small ring / snapshot pool, not
+    # sliding-window rings (dflash/vllm_batched.py SWR): this layer's KV is a small ring / snapshot pool, not
     # the full-length cache: its own page tables (or all-zero tables outside a request: warmups)
     chunk, swr_fill2, swr_fill3 = CHUNK, None, None
     if SWR is not None and config.sliding_window:

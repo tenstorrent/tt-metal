@@ -94,7 +94,7 @@ class _StepMixin:
             self._pt[: min(rows, USERS), :n] = pt[: min(rows, USERS), :n].int()
 
     def _round_reject(self, sampling, row, kwargs):
-        """Why a round cannot answer this row (None: it can): GptOssDFlashForCausalLM._not_greedy; with DFLASH_SAMPLE
+        """Why a round cannot answer this row (None: it can): GptOssDFlashForCausalLM._not_greedy; with SAMPLE
         the rounds draw temperature / top-k / top-p samples, so only a penalty, logprobs, a grammar or a host-sampled
         step rule the row out."""
         why = self._not_greedy(sampling, row, kwargs)

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""DFLASH_TAIL_FUSE: a lane round's tail (dflash/batched.py BatchedDFlashRunner: _unpack, the drafter's argmax combine +
+"""TAIL_FUSE: a lane round's tail (dflash/batched.py BatchedDFlashRunner: _unpack, the drafter's argmax combine +
 draft -> verify glue, the verify argmax combine + _next_inputs) as the op chains vs the fused programs
 (fused_decode/kernels/tail_fuse.cpp + one all-gather of the packed (value, index) per combine), on a 1 x 4 mesh, from
 the same random LM-head logits (BFP8, the even split: 50272 columns per device, a padded vocabulary on the last
@@ -171,7 +171,7 @@ def check(mesh, U, B, kcap_on, seed=0):
     so = _state(mesh, U, B, starts, lasts, kcap, limit, look, vocab)
     sn = _state(mesh, U, B, starts, lasts, kcap, limit, look, vocab)
     sn.lane.tail_ok = True
-    assert bm._tail_supported(sn), "shapes outside DFLASH_TAIL_FUSE"
+    assert bm._tail_supported(sn), "shapes outside TAIL_FUSE"
     d_out = am.device(dl, rows)
     dp, vp = am.device(dl, rows, packed=True)[0], am.device(vl, packed=True)[0]
     oo, on = _old(so, d_out, v_out), _new(sn, dp, vp)

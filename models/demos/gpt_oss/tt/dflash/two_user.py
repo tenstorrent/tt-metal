@@ -73,15 +73,15 @@ class TwoUserRunner:
         self.v2.accept = (d.mask_token_id, [self.v2.pos] + [self.inp[u][k] for u in range(2) for k in NAMES]
                           + ([self.jinp[k] for k in NAMES[:4]] if self.jinp is not None else []), d.block)  # fmt: skip
         self.trace = None
-        self.tlook = {}  # (DFLASH_B2_LOOK) (user 0 lookup, user 1 lookup) -> trace of round_pass_look
+        self.tlook = {}  # (B2_LOOK) (user 0 lookup, user 1 lookup) -> trace of round_pass_look
 
     @staticmethod
     def _joint_rows(rows2, n):
-        """(DFLASH_B2_JOINT) the joint page table: rows 0 .. 3 user 0's, 4 .. n - 1 user 1's."""
+        """(two-user JOINT) the joint page table: rows 0 .. 3 user 0's, 4 .. n - 1 user 1's."""
         return torch.stack([rows2[0] if r < 4 else rows2[1] for r in range(n)]).int()
 
     def use_joint(self):
-        """(DFLASH_B2_JOINT) point the drafter at the joint inputs (both users' 4-row blocks)."""
+        """(two-user JOINT) point the drafter at the joint inputs (both users' 4-row blocks)."""
         d = self.r.draft
         for k, t in self.jinp.items():
             setattr(d, k, t)
@@ -139,7 +139,7 @@ class TwoUserRunner:
             for k, vals_k in vals.items():
                 dst = self.inp[u][k]
                 ttnn.copy_host_to_device_tensor(d._host_rows(vals_k, dst.dtype, tuple(dst.shape)), dst)
-        if self.jinp is not None:  # (DFLASH_B2_JOINT) rows 4 u .. 4 u + 3: user u's 4-row block, bound at its 4th row
+        if self.jinp is not None:  # (two-user JOINT) rows 4 u .. 4 u + 3: user u's 4-row block, bound at its 4th row
             jv = {
                 "t_toks": [
                     (lasts[r // 4] if r % 4 == 0 else d.mask_token_id) if r < 8 else d.mask_token_id
@@ -162,13 +162,13 @@ class TwoUserRunner:
         self.set_round(lasts, starts)
 
     def _lev_params(self):
-        """(DFLASH_SAMPLE_LEV) the two-user verify's sampling parameters (user u's at words 4 u ..)."""
+        """(SAMPLE_LEV) the two-user verify's sampling parameters (user u's at words 4 u ..)."""
         ag = getattr(self.v2, "argmax_gather", None)
         return getattr(ag, "params", None) if getattr(ag, "lev", False) else None
 
     def round_pass(self):
         f = self.r.fused
-        if self.jinp is not None:  # (DFLASH_B2_JOINT) one draft pass for both users
+        if self.jinp is not None:  # (two-user JOINT) one draft pass for both users
             self.use_joint()
             f.forward(tokens_out=self.v2.tokens, joint=True, lev_params=self._lev_params())
         else:
@@ -182,7 +182,7 @@ class TwoUserRunner:
         self.use(None)
 
     def round_pass_look(self, mask):
-        """(DFLASH_B2_LOOK) a two-user round where user u with mask[u] verifies host-written lookup tokens
+        """(B2_LOOK) a two-user round where user u with mask[u] verifies host-written lookup tokens
         (set_look_tokens: [anchor, 3 lookup tokens] in its 4 verify rows) and skips its draft pass."""
         f = self.r.fused
         for u in range(2):
@@ -196,7 +196,7 @@ class TwoUserRunner:
         self.use(None)
 
     def set_look_tokens(self, block):
-        """(DFLASH_B2_LOOK) all 8 verify-input tokens from the host (a drafted user's rows are rewritten by its
+        """(B2_LOOK) all 8 verify-input tokens from the host (a drafted user's rows are rewritten by its
         draft pass)."""
         t = ttnn.from_torch(
             torch.tensor(block, dtype=torch.int32).reshape(1, -1),

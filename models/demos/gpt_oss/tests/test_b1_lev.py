@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""DFLASH_SAMPLE_LEV batch-1 merges (dflash/argmax.py lev; kernels/argmax_merge.cpp LEV_DRAFT / LEV_VERIFY) on a 1 x 4
+"""SAMPLE_LEV batch-1 merges (dflash/argmax.py lev; kernels/argmax_merge.cpp LEV_DRAFT / LEV_VERIFY) on a 1 x 4
 mesh, with synthetic LM-head lists:
 1. the drafter merge's drafts == a host reference (each device's top LEV_N, then the integer sampler, DRAFT salt);
 2. the verify merge's outputs == a host Leviathan reference (rows 0 .. 6 against the stashed q, row 7 a plain draw);

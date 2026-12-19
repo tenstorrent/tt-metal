@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Batched DFlash (tt/dflash/batched.py BatchedDFlashRunner, 32 users) served through vllm-tt-plugin's
-speculative-decoding contract. The rounds commit the target's argmax (DFLASH_SAMPLE: temperature / top-k / top-p
-draws); a step with a row they cannot serve (a sampled row without DFLASH_SAMPLE, a penalty, logprobs, a grammar, a
+speculative-decoding contract. The rounds commit the target's argmax (SAMPLE: temperature / top-k / top-p
+draws); a step with a row they cannot serve (a sampled row without SAMPLE, a penalty, logprobs, a grammar, a
 host-sampled step, or a row without a proposal whose anchor has no KV block) runs the plain decode.
 
 Select it with
@@ -131,7 +131,7 @@ class GptOssBatchedDFlashForCausalLM(
         from vllm_tt_plugin.spec_decode import SpecPlan, SpecReject
 
         if not 1 < int(max_num_seqs) <= MAX_USERS:
-            return SpecReject(reason=f"gpt-oss batched DFlash serves 2 to {MAX_USERS} sequences (DFLASH_LANES "
+            return SpecReject(reason=f"gpt-oss batched DFlash serves 2 to {MAX_USERS} sequences (LANES "
                                      f"{','.join(map(str, LANES))}, batch-1 runner {'on' if B1 else 'off'})",
                               supported_k=())  # fmt: skip
         if int(requested_k) < KQ:
@@ -456,7 +456,7 @@ class GptOssBatchedDFlashForCausalLM(
         _pc0 = r.mesh.num_program_cache_entries()
         if SWR:
             if batched:
-                raise RuntimeError("gpt-oss batched DFlash: DFLASH_SWR needs DFLASH_NO_BATCHED_PREFILL=1")
+                raise RuntimeError("gpt-oss batched DFlash: SWR needs DFLASH_NO_BATCHED_PREFILL=1")
             self._swr.ctx = (getattr(self, "_swr_ctx", None) or {}).get(reqs[0][0])
         try:
             out = super(GptOssDFlashForCausalLM, self).prefill_forward_single_user_text(

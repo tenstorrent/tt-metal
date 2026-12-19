@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Sliding-window rings (DFLASH_SWR): the sliding layers' KV block layout (_SlidingRings: per-request rings, scratch,
+"""Sliding-window rings (SWR): the sliding layers' KV block layout (_SlidingRings: per-request rings, scratch,
 window snapshots)."""
 
 import torch
@@ -12,7 +12,7 @@ from .vllm_batched_config import SWR_COARSE, SWR_POOL, SWR_PROMOTE, SWR_R, SWR_R
 
 
 class _SlidingRings:
-    """The sliding-window layers' KV blocks (DFLASH_SWR). A sliding layer attends only the last `window` (128)
+    """The sliding-window layers' KV blocks (SWR). A sliding layer attends only the last `window` (128)
     positions, so its cache holds, per drafter cache p (a request's ring follows its drafter cache across slot remaps),
     a ring of R blocks (logical block b at 1 + p R + b mod R), a scratch region (a resumed prompt's suffix: the
     resumed prefill's attention reads its own rows from the cache) and a pool of window snapshots: the 2 blocks before

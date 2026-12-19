@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Per-request token state: DFLASH_SAMPLE sampling parameters and seeds, the prompt-lookup history, its index and
-lookup (DFLASH_LOOKUP), and the lookup diagnosis counters."""
+"""Per-request token state: SAMPLE sampling parameters and seeds, the prompt-lookup history, its index and
+lookup (LOOKUP), and the lookup diagnosis counters."""
 
 import torch
 from loguru import logger
@@ -160,7 +160,7 @@ class _LookupMixin:
         if len(h) != pos + 1 or h[pos] != anchor:
             self._lstat["why_len"] = self._lstat.get("why_len", 0) + 1
             if self._lstat["why_len"] < 6:
-                logger.info(f"DFLASH_LOOKUP len {len(h)} pos {pos} last {h[-3:]} anchor {anchor}")
+                logger.info(f"LOOKUP len {len(h)} pos {pos} last {h[-3:]} anchor {anchor}")
             return None
         L, N = len(h), LOOKUP_N
         if L <= N:

@@ -62,7 +62,7 @@ class _BuildMixin:
                                 cache_users=USERS + 1)  # fmt: skip
         assert r.block == K + 1 and len(r.lanes) == 1, (r.block, len(r.lanes))
         self._dflash = r
-        assert MAX_USERS <= USERS, f"DFLASH_LANES {LANES}: at most {USERS} users"
+        assert MAX_USERS <= USERS, f"LANES {LANES}: at most {USERS} users"
         # (the 32-user runner owns the drafter and its caches; it runs rounds only as a lane of its own)
         self._lanes = {USERS: r} if USERS in LANES else {}
         low = lambda: model.mesh_device.lowest_occupied_compute_l1_address() or 0
@@ -74,7 +74,7 @@ class _BuildMixin:
                 logger.info(f"gpt-oss batched DFlash: {L}-user lane with 4-row blocks; lowest resident L1 {low()}")
         for L in sorted(set(LANES)):
             if 0 < L < USERS and L not in LANE4:
-                assert (L * r.block) % 32 == 0, f"DFLASH_LANES: {L} users x {r.block} rows is not whole 32-row tiles"
+                assert (L * r.block) % 32 == 0, f"LANES: {L} users x {r.block} rows is not whole 32-row tiles"
                 self._lanes[L] = BatchedDFlashRunner(self, model, self._pt[:L].clone(), kv, users=L,
                                                      window=DRAFT_WINDOW, block=r.block, share=r)  # fmt: skip
                 logger.info(f"gpt-oss batched DFlash: lowest resident L1 after the {L}-user lane: {low()}")
@@ -161,7 +161,7 @@ class _BuildMixin:
         Each prefill shape's CCL ops allocate global semaphores (64 B per core) that stay with their cached programmes.
         An L1 allocation takes the highest free range it fits, so without the fence a semaphore built while a large
         prefill transient sits right under the resident buffers lands under that transient and stays there after it is
-        freed, below l1_end (DFLASH_APC's resumed prefills with DFLASH_B1_DEAD: 4 semaphores 62 KB under it, and the
+        freed, below l1_end (DFLASH_APC's resumed prefills with B1_DEAD: 4 semaphores 62 KB under it, and the
         routed-expert MoE's static circular buffers clash with them at boot). With the fence the semaphores fill the
         free range above it instead (the agent profile's boot uses ~15 KB of it) and l1_end stays put."""
         grid = mesh.compute_with_storage_grid_size()
@@ -206,11 +206,11 @@ class _BuildMixin:
         self._l1_fence_held = held
         self._l1_fence_low = f0
         assert (mesh.lowest_occupied_compute_l1_address() or 0) == f0, (f0, a0, top)
-        logger.info(f"gpt-oss batched DFlash: DFLASH_L1_FENCE {L1_FENCE}: free L1 [{a0}, {top}) above a fence at {f0}; "
+        logger.info(f"gpt-oss batched DFlash: L1_FENCE {L1_FENCE}: free L1 [{a0}, {top}) above a fence at {f0}; "
                     f"{len(held)} pieces filled free ranges above the resident floor; lowest resident L1 {top} -> {f0}")  # fmt: skip
 
     def _l1_fence_check(self):
-        """(DFLASH_L1_FENCE) before a prefill: resident L1 below the fence (its free range overflowed) lowers l1_end."""
+        """(L1_FENCE) before a prefill: resident L1 below the fence (its free range overflowed) lowers l1_end."""
         if getattr(self, "_l1_fence", None) is None:
             return
         m_ = self.model[0]
@@ -218,8 +218,8 @@ class _BuildMixin:
         if lo_ and lo_ < self._l1_fence_low:
             from .batched import hold_prefill_l1
 
-            logger.warning(f"gpt-oss batched DFlash: DFLASH_L1_FENCE range full: resident L1 at {lo_} below the fence "
-                           f"{self._l1_fence_low}; prefill l1_end lowered to it (a larger DFLASH_L1_FENCE avoids this)")  # fmt: skip
+            logger.warning(f"gpt-oss batched DFlash: L1_FENCE range full: resident L1 at {lo_} below the fence "
+                           f"{self._l1_fence_low}; prefill l1_end lowered to it (a larger L1_FENCE avoids this)")  # fmt: skip
             self._l1_fence_low = lo_
             hold_prefill_l1(m_)
 
@@ -316,7 +316,7 @@ class _BuildMixin:
             new = set(self._b1_dead.live()) - set(self._b1_dead_before)
             n_tree = self._b1_dead.relocate_tree([self], new, "b1 (tree)")
             ttnn.synchronize_device(model.mesh_device)
-            logger.info(f"gpt-oss batched DFlash: DFLASH_B1_DEAD moved {self._b1_dead.moved} ({n_tree} by tree), "
+            logger.info(f"gpt-oss batched DFlash: B1_DEAD moved {self._b1_dead.moved} ({n_tree} by tree), "
                         f"kept {self._b1_dead.kept[:12]}, owners {self._b1_dead.check()}, lowest resident L1 "
                         f"{self._b1_dead_low0} -> {model.mesh_device.lowest_occupied_compute_l1_address() or 0}; "
                         f"left: {leftover(self._b1_dead, self._b1_dead_before)}")  # fmt: skip

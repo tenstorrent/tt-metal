@@ -105,7 +105,7 @@ class BlockAttention:
         self.uniform, self.window, self.q_rows, self.swin = uniform, window, q_rows, swin
         assert not tt_users or (
             rows == 8 and users == 1
-        ), "tt_users: one 8-row block, two users of 4 rows (uniform: DFLASH_B2_JOINT)"
+        ), "tt_users: one 8-row block, two users of 4 rows (uniform: two-user JOINT)"
         self.tt_users = tt_users
         assert not tq2 or (rows == 8 and not uniform and not swin and not tt_users), "tq2: the verify's 8-row block"
         self.tq2 = tq2
@@ -114,10 +114,10 @@ class BlockAttention:
         assert len(cores) == users * self.cores_needed(n_kv, rows, slices, tq2)
         self.users = users
         # (img_b1att) per-instance kernel settings (verify.py sets it on the batch-1 4-row verify's instance with
-        # DFLASH_B1ATT=1): dict(G=, cap=): the pipelined fixed-reference loop (BA_FIXM + BA_PIPE + the ba3
+        # b1att): dict(G=, cap=): the pipelined fixed-reference loop (BA_FIXM + BA_PIPE + the ba3
         # overflow guard) with G chunks per group and cap groups in flight, whatever the global BA_* settings
         self.b1att = None
-        # (DFLASH_TREE, set by dflash/verify.py on the 4-row batch-1 verify) row 3's position word may carry bit 30
+        # (TREE, set by dflash/verify.py on the 4-row batch-1 verify) row 3's position word may carry bit 30
         # (kernels/ba_reader.cpp BA_SPEC_TREE)
         self.spec_tree = False
         self.core_list = list(cores)
@@ -218,7 +218,7 @@ class BlockAttention:
         # (fixed score reference after group 0, raised by a margin of 32, partials re-referenced before the merge
         # tree; pipelined: group g + 1's scores / exps before group g's P . V)
         fixm = pipe = lane_pipe
-        if self.b1att is not None:  # (img_b1att, DFLASH_B1ATT=1)
+        if self.b1att is not None:  # (img_b1att, b1att)
             assert not self.tq2 and not self.swin and not self.uniform and not self.tt_users and user is None
             cap, G = self.b1att["cap"], self.b1att["G"]
             fixm = pipe = True
@@ -377,7 +377,7 @@ class BlockAttention:
         defines = [("BA_WAIT_SEM", str(wait[0])), ("BA_WAIT_N", str(wait[1])), ("BA_TREE_SEM", str(TREE_SEM))]
         if self.spec_tree:
             defines.append(("BA_SPEC_TREE", "1"))
-        if getattr(self, "lane_tree", False):  # (DFLASH_LANE_TREE: flagged users' tree masks, dflash/batched.py)
+        if getattr(self, "lane_tree", False):  # (LANE_TREE: flagged users' tree masks, dflash/batched.py)
             defines.append(("BA_LANE_TREE", "1"))
         defines += [("BA_TQ", str(self.Tt)), ("BA_GX", str(gx)), ("BA_NKV", str(self.nkv))]
         if self.tq2:

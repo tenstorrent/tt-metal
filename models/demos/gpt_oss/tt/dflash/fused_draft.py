@@ -168,7 +168,7 @@ class FusedDraft:
             lev=self.lev,
             lev_n=SAMPLE_LEV_N,
         )
-        # (DFLASH_TREE) set by dflash/runner.py around the 4-row round's drafter pass: the verify positions, which the
+        # (TREE) set by dflash/runner.py around the 4-row round's drafter pass: the verify positions, which the
         # tree draft marks (kernels/argmax_merge.cpp TREE_DRAFT); None: the plain drafter merge
         self.tree_vpos = None
 
@@ -252,7 +252,7 @@ class FusedDraft:
             self.ba2 = self._block_attention2(w or 0)
 
     def _block_attention2(self, window):
-        """(DFLASH_B2_JOINT) the joint pass's block attention: the drafter's cores, slices, mask library and packed
+        """(two-user JOINT) the joint pass's block attention: the drafter's cores, slices, mask library and packed
         Q / output buffers (no L1 of its own), tile group t = user t (rows 4 t .. 4 t + 3, page-table row 4 t), each
         user's rows bounded by its own 4th position."""
         d = self.d
@@ -271,7 +271,7 @@ class FusedDraft:
                 del BlockAttention._shared_mask_libs[key]
 
     def enable_joint(self):
-        """(DFLASH_B2_JOINT) one draft pass for two users' 4-row blocks (forward(joint=True)): the per-user block
+        """(two-user JOINT) one draft pass for two users' 4-row blocks (forward(joint=True)): the per-user block
         attention, the K / V cache write skipped (notify only: the attention patches the block's rows in from the
         head shards; the context pass writes the accepted rows)."""
         from .kv_write import DraftKVWrite
@@ -589,10 +589,10 @@ class FusedDraft:
         pending.residual.deallocate(True)
         pending.residual_out.deallocate(True)
         lev = None
-        if self.lev:  # (DFLASH_SAMPLE_LEV: the checking verify's sampling parameters, the drafter row positions)
+        if self.lev:  # (SAMPLE_LEV: the checking verify's sampling parameters, the drafter row positions)
             lev = (lev_params if lev_params is not None else v.argmax_gather.params, d.t_pos)
         plain = lev is not None and tokens_out is None and out_rows is None and not joint
-        tree_vpos = self.tree_vpos if plain else None  # (DFLASH_TREE: the plain batch-1 drafter merge only)
+        tree_vpos = self.tree_vpos if plain else None  # (TREE: the plain batch-1 drafter merge only)
         self.gather(
             self.lists,
             d.t_toks,

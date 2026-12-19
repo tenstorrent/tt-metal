@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Launching and collecting rounds: the lane rounds' page-table / input uploads, the dispatch to the batch-1, two-user
-or lane path (_launch), reading any round's result into RetainedProposals (_collect), DFLASH_INSKIP and the early
-lane round (DFLASH_LANE_EARLY)."""
+or lane path (_launch), reading any round's result into RetainedProposals (_collect), INSKIP and the early
+lane round (LANE_EARLY)."""
 
 import time
 
@@ -66,7 +66,7 @@ class _RoundsMixin:
                 ttnn.copy_host_to_device_tensor(host, dst)
         self._uploaded[U] = (tgt, drf, swa)
         if SAMPLE and getattr(getattr(r, "lane", None), "samp", None) is not None:
-            # (DFLASH_SAMPLE) each lane row's user's sampling parameters, written when they change
+            # (SAMPLE) each lane row's user's sampling parameters, written when they change
             from .batched import _LaneSample
 
             samp = getattr(self, "_samp", None) or [(0, 0.0, 1, 1.0)] * USERS
@@ -184,7 +184,7 @@ class _RoundsMixin:
         self._bstats["rounds"] += 1
         self._bstats.setdefault("lane_rounds", {}).setdefault(U, 0)
         self._bstats["lane_rounds"][U] += 1
-        self._lseq = getattr(self, "_lseq", 0) + 1  # (DFLASH_INSKIP: lane rounds enqueued)
+        self._lseq = getattr(self, "_lseq", 0) + 1  # (INSKIP: lane rounds enqueued)
         if r.traces is not None:
             host, event = r._enqueue_round()
         else:  # (before the warmup's capture)
@@ -270,11 +270,11 @@ class _RoundsMixin:
                 res = ttnn.to_torch(ttnn.get_device_tensors(host)[0]).reshape(-1).long().tolist()
                 v4s_ = getattr(self, "_v4seq", None)
                 v4_ = bool(v4s_) and seq in v4s_
-                if v4_:  # (DFLASH_B1_V4) [4 block tokens, 4 target argmaxes]
+                if v4_:  # (B1_V4) [4 block tokens, 4 target argmaxes]
                     v4s_.discard(seq)
                     anchor, pos = pending["rows"][u]
                     assert res[0] == anchor, f"batch-1 4-row round anchor {res[0]} != {anchor} (row {u})"
-                    # (DFLASH_TREE: the merged tree output marks unused rows INV; as the two-user rounds, valid ids that
+                    # (TREE: the merged tree output marks unused rows INV; as the two-user rounds, valid ids that
                     # cannot match there: acceptance stops at the first)
                     p4_ = [0 if x == 0xFFFFFFFF else x for x in res[4:8]]  # (unused rows: past the accepted count)
                     d4_ = [(p4_[i] + 1) % 200000 if res[1 + i] == 0xFFFFFFFF else res[1 + i] for i in range(3)]
@@ -331,7 +331,7 @@ class _RoundsMixin:
                     self._lstat["da"] += a
                     self._lstat["h"][min(a, 8)] += 1
                     # (img_b1k) drafter-round tokens by the row's pre-round dema bucket (dh: [<1.5, <2, .., >=4]) and by
-                    # its previous drafter round's tokens (ph): data for the 4-row verify policy (DFLASH_B1_V4)
+                    # its previous drafter round's tokens (ph): data for the 4-row verify policy (B1_V4)
                     db_ = min(6, max(0, int((self._dema[u] - 1.0) * 2)))
                     self._lstat.setdefault("dh", [[0] * 9 for _ in range(7)])[db_][min(a, 8)] += 1
                     pv_ = getattr(self, "_dprev", None)
@@ -414,7 +414,7 @@ class _RoundsMixin:
         return out
 
     def _inskip_note(self, pending, out, U, col, B_):
-        """(DFLASH_INSKIP) after a lane round's collect: each row's (token, position) its acceptance wrote on the device
+        """(INSKIP) after a lane round's collect: each row's (token, position) its acceptance wrote on the device
         as the lane's next inputs, if every lane row was live and no row's acceptance hit its KV cap (as _early_finish
         checks); else nothing."""
         self._inskip = None
@@ -464,7 +464,7 @@ class _RoundsMixin:
             logger.info(f"DFLASH_INSKIP_CHECK {s['inskip_chk']} checked, {s.get('inskip_bad', 0)} mismatched")
 
     def _inskip_order(self, rows, U):
-        """(DFLASH_INSKIP) the lane order of the noted round when lane U's device-written inputs are exactly rows'
+        """(INSKIP) the lane order of the noted round when lane U's device-written inputs are exactly rows'
         (token, position) and no lane round or prefill ran since, else None."""
         d = getattr(self, "_inskip", None)
         if (
@@ -532,7 +532,7 @@ class _RoundsMixin:
             return None
         self._b2_dev = None  # (as _launch_impl: any other launch invalidates the two-user round's device inputs)
         r.set_look(None)
-        self._lseq = getattr(self, "_lseq", 0) + 1  # (DFLASH_INSKIP: lane rounds enqueued)
+        self._lseq = getattr(self, "_lseq", 0) + 1  # (INSKIP: lane rounds enqueued)
         host, event = r._enqueue_round()
         s["rounds"] += 1
         s.setdefault("lane_rounds", {}).setdefault(U, 0)

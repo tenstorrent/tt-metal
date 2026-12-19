@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""(DFLASH_LANE_TREE) the lane verify's block attention with tree users (BA_LANE_TREE, kernels/lane_tree.hpp), one chip:
+"""(LANE_TREE) the lane verify's block attention with tree users (BA_LANE_TREE, kernels/lane_tree.hpp), one chip:
 full-attention (as BatchedVerify builds it under the T=1 serve flags: DYN pool, tq2 / ba3 from 16 users, lane pipe
 below) and sliding-window (128) programs, per lane width:
   1. chain users' outputs bit-identical to the program without BA_LANE_TREE;

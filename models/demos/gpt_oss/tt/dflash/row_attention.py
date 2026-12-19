@@ -46,7 +46,7 @@ class RowAttention:
         # rows per user (two-user verify: user u's block is rows u user_rows ..): a row waits for the QKV writes from
         # its own user's first position (kernels/row_attn_reader.cpp RA_USER_ROWS)
         self.user_rows = user_rows or rows
-        # (DFLASH_TREE, set by dflash/verify.py on the 4-row batch-1 verify) a row position word with bit 30: K / V slot
+        # (TREE, set by dflash/verify.py on the 4-row batch-1 verify) a row position word with bit 30: K / V slot
         # = the low bits, logical position 2 less, slots - 2 / - 1 masked (kernels/row_attn_reader.cpp RA_TREE)
         self.tree = False
         assert rows % self.user_rows == 0

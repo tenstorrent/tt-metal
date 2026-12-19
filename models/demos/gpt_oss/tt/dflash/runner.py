@@ -69,7 +69,7 @@ class DFlashRunner:
         self.lookup_trace = None
 
     def _zero_pad4(self, rows=4):
-        """(DFLASH_B1_V4) before a 4-row pass: zero that layout's pad bytes of the shared partial (an 8-row
+        """(B1_V4) before a 4-row pass: zero that layout's pad bytes of the shared partial (an 8-row
         pass leaves its data there; the boundary sends whole pages, whose pad must be zero for the RMSNorm sums)."""
         from ..fused_decode.boundary import BOUNDARY_CORE, KERNEL_DIR, rowtile_pages
 
@@ -99,7 +99,7 @@ class DFlashRunner:
         ttnn.generic_op([v.partial, v.partial], mesh_program)
 
     def look4_pass(self):
-        """(DFLASH_B1_V4) the 4-row verify + the drafter context pass."""
+        """(B1_V4) the 4-row verify + the drafter context pass."""
         self._zero_pad4()
         self.verify4.forward()
         self.fused.context()
@@ -112,7 +112,7 @@ class DFlashRunner:
         self.fused.context()
         if self.verify4 is not None:
             self.look4_pass()
-            if getattr(self.verify4, "tree", False):  # (DFLASH_TREE: the 4-row round's tree drafter merge)
+            if getattr(self.verify4, "tree", False):  # (TREE: the 4-row round's tree drafter merge)
                 self.fused.tree_vpos = self.verify.pos
                 try:
                     self.fused.forward()
@@ -147,7 +147,7 @@ class DFlashRunner:
             ttnn.end_trace_capture(mesh, tid4, cq_id=0)
             self.look4_trace = tid4
             tid5 = ttnn.begin_trace_capture(mesh, cq_id=0)  # the 4-row drafter round: draft + 4-row verify + context
-            if getattr(self.verify4, "tree", False):  # (DFLASH_TREE: the tree drafter merge in this round only)
+            if getattr(self.verify4, "tree", False):  # (TREE: the tree drafter merge in this round only)
                 self.fused.tree_vpos = self.verify.pos
             try:
                 self.fused.forward()
@@ -262,7 +262,7 @@ class DFlashRunner:
         return host, ttnn.record_event(mesh, 0)
 
     def _enqueue_round4(self):
-        """(DFLASH_B1_V4) queue one 4-row drafter round (inputs on the device as for _enqueue_round) and a
+        """(B1_V4) queue one 4-row drafter round (inputs on the device as for _enqueue_round) and a
         non-blocking read of [4 block tokens, 4 target argmaxes]."""
         mesh = self.model.mesh_device
         ttnn.execute_trace(mesh, self.round4_trace, cq_id=0, blocking=False)

@@ -91,7 +91,7 @@ class DraftKVWrite:
         ] + self.coords
         rt[core.x][core.y] = list(rt[core.x][core.y]) + [t.buffer_address() for kc_vc in more_caches for t in kc_vc]
         extra = [] if wait is None else [("KV_WAIT_SEM", str(wait[0])), ("KV_WAIT_N", str(wait[1]))]
-        if getattr(self, "notify_only", False):  # (DFLASH_B2_JOINT: synchronization only, no cache write)
+        if getattr(self, "notify_only", False):  # (two-user JOINT: synchronization only, no cache write)
             extra.append(("KV_NOTIFY_ONLY", "1"))
         if more_caches:
             extra.append(("KV_LAYERS", str(1 + len(more_caches))))

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""DFLASH_B2_JOINT with DFLASH_SAMPLE_LEV (dflash/argmax.py joint=True; kernels/argmax_merge.cpp ARGMAX_JOINT2 in the
+"""two-user JOINT with SAMPLE_LEV (dflash/argmax.py joint=True; kernels/argmax_merge.cpp ARGMAX_JOINT2 in the
 LEV_DRAFT merge, ACCEPT_JOINT in the two-user SAMPLE verify) on a 1 x 4 mesh, synthetic LM-head lists:
 1. the joint drafter merge (one 8-row pass: user u's block = rows 4 u .. 4 u + 3) == a host reference (user u's
    params, positions and rows), rows 0 and 4 = the users' last tokens;

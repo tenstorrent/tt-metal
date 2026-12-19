@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""DFLASH_SAMPLE_LEV lanes (dflash/batched.py _LaneSample, kernels/lane_sample.cpp LEV / SEED_SALT) on a 1 x 4 mesh:
+"""SAMPLE_LEV lanes (dflash/batched.py _LaneSample, kernels/lane_sample.cpp LEV / SEED_SALT) on a 1 x 4 mesh:
 1. drafter draws (row0 offset, salt) == a host reference of the integer sampler;
 2. Leviathan verify outputs == a host reference (accept min(1, p / q), else the residual) for drafter drafts, the
    one-hot rule for lookup drafts and the last rows;

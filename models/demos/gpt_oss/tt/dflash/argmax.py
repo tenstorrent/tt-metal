@@ -27,7 +27,7 @@ _RUNS = True
 
 
 def lev_stash(mesh_device):
-    """(DFLASH_SAMPLE_LEV) the drafter merge -> verify merge stash of q per draft row, two users (DRAM, one per mesh;
+    """(SAMPLE_LEV) the drafter merge -> verify merge stash of q per draft row, two users (DRAM, one per mesh;
     tags start invalid)."""
     k = id(mesh_device)
     if k not in _LEV_STASH:
@@ -80,14 +80,14 @@ class ArgmaxGather:
         self.coords = [ttnn.MeshCoordinate(0, c) for c in range(mesh_device.shape[1])]
         self.ring = mesh_device.shape[1]
         self.slot = 64  # [key, id] x rows (<= 8)
-        # sample (DFLASH_SAMPLE, kernels/argmax_merge.cpp SAMPLE): every device sends all n_lists candidates per row and
+        # sample (SAMPLE, kernels/argmax_merge.cpp SAMPLE): every device sends all n_lists candidates per row and
         # the merge draws each row's token (temperature / top-k / top-p) from the gathered candidates; self.params:
         # [seed, inv_temp Q16, top_k, top_p Q16] per user (two users: 8 words), set by the host (set_params)
         self.sample = sample
         if sample:
             assert kind == 1 and rows <= 8, "sample: the verify merge, <= 8 rows"
             self.slot = rows * n_lists * 8
-        # lev (DFLASH_SAMPLE_LEV, kernels/argmax_merge.cpp LEV_DRAFT / LEV_VERIFY): kind 0 sends each device's top lev_n
+        # lev (SAMPLE_LEV, kernels/argmax_merge.cpp LEV_DRAFT / LEV_VERIFY): kind 0 sends each device's top lev_n
         # candidates per row, draws the drafts from them and stashes q; kind 1 (with sample) verifies them against q
         self.lev = lev
         self.lev_n = min(lev_n, n_lists, 64 // self.ring) if lev else 0
@@ -97,7 +97,7 @@ class ArgmaxGather:
             self.slot = rows * self.lev_n * 8
         if lev and kind == 1:
             assert sample, "lev verify merge: with sample"
-        # tree (DFLASH_TREE, kind 1, the 4-row batch-1 verify: kernels/argmax_merge.cpp TREE_VERIFY): the gated
+        # tree (TREE, kind 1, the 4-row batch-1 verify: kernels/argmax_merge.cpp TREE_VERIFY): the gated
         # 2-candidate depth-1 verify; tree_mv = [move, src slot, dst slot, ..] (INT32 [16], DRAM) for kernels/kv_move.cpp.
         # The drafter merge's tree draft (TREE_DRAFT) is per call (__call__ tree_vpos).
         self.tree = bool(tree)
@@ -193,12 +193,12 @@ class ArgmaxGather:
             if len(ts) in (13, 17):
                 assert rows == 8 and len(accept) == 3
                 defines += [("ACCEPT_USERS", "2"), ("ACCEPT_DRAFT_ROWS", str(accept[2]))]
-                if len(ts) == 17:  # (DFLASH_B2_JOINT: + the joint draft pass's t_toks, t_pos, t_rot, t_bound)
+                if len(ts) == 17:  # (two-user JOINT: + the joint draft pass's t_toks, t_pos, t_rot, t_bound)
                     defines.append(("ACCEPT_JOINT", "1"))
-            elif len(accept) == 3 and accept[2] != rows:  # (img_b1k DFLASH_B1_V4: 4 verify rows, 8 drafter rows)
+            elif len(accept) == 3 and accept[2] != rows:  # (img_b1k B1_V4: 4 verify rows, 8 drafter rows)
                 assert accept[2] > rows and accept[2] <= 32
                 defines += [("ACCEPT_DRAFT_ROWS", str(accept[2]))]
-        if joint:  # (DFLASH_B2_JOINT: two users' 4-row blocks, row 4 = user 1's last token)
+        if joint:  # (two-user JOINT: two users' 4-row blocks, row 4 = user 1's last token)
             assert self.kind == 0 and rows == 8 and out_rows is None and accept is None
             defines.append(("ARGMAX_JOINT2", "1"))
         if out_rows is not None:
@@ -220,7 +220,7 @@ class ArgmaxGather:
             sample_rt = [t_pos.buffer_address(), self.stash.buffer_address(), params.buffer_address()]
             io += [t_pos, self.stash, params]
             scratch += 64 + nc * 8 + 128 + 128 + 128 + LEV_USER_BYTES + 256  # (+ row_weights' packed words)
-            # (DFLASH_TREE: the 4-row round's drafter merge; tree_vpos = the verify positions)
+            # (TREE: the 4-row round's drafter merge; tree_vpos = the verify positions)
             if tree_vpos is not None:
                 assert out_rows is None and not joint and rows >= 4
                 ct += ttnn.TensorAccessorArgs(tree_vpos).get_compile_time_args()
@@ -243,7 +243,7 @@ class ArgmaxGather:
                 sample_rt.append(self.stash.buffer_address())
                 io.append(self.stash)
                 scratch += 128 + 2 * LEV_USER_BYTES + 512  # (+ lev_row's q table after the packed words)
-                if self.tree:  # (DFLASH_TREE) the K / V move record after the stash (runtime arg SAMPLE_ARG + 2)
+                if self.tree:  # (TREE) the K / V move record after the stash (runtime arg SAMPLE_ARG + 2)
                     assert accept is not None and len(accept[1]) == 7, "tree verify: one user, device acceptance"
                     ct += ttnn.TensorAccessorArgs(self.tree_mv).get_compile_time_args()
                     defines += [("TREE_VERIFY", "1"),

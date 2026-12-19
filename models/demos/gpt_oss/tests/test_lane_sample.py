@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""DFLASH_SAMPLE lanes (dflash/batched.py _LaneSample, fused_decode/kernels/lane_sample.cpp) on a 1 x 4 mesh:
+"""SAMPLE lanes (dflash/batched.py _LaneSample, fused_decode/kernels/lane_sample.cpp) on a 1 x 4 mesh:
 1. greedy (top_k 1) ids == the argmax path's (_Argmax.device + combine) on the same BFP8 logits, every device;
 2. sampled ids == a host reference of the same integer sampler over the global top-32 (rows without a tie at the
    32nd value), every device identical;

@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The batch-1 and two-user round paths (DFLASH_B1, DFLASH_B2): the batch-1 runner's page / drafter / sliding tables
-(DFLASH_B1TAB), launching batch-1 rounds, launching and collecting two-user rounds."""
+"""The batch-1 and two-user round paths (DFLASH_B1, B2): the batch-1 runner's page / drafter / sliding tables
+(B1TAB), launching batch-1 rounds, launching and collecting two-user rounds."""
 
 import time
 
@@ -48,7 +48,7 @@ class _B1Mixin:
                               for p in range(int(self._swr.rows.shape[0]))]  # fmt: skip
         ttnn.synchronize_device(v.mesh)
         logger.info(
-            f"gpt-oss batched DFlash: DFLASH_B1TAB {USERS} verify tables {tuple(v.page_table.shape)}, "
+            f"gpt-oss batched DFlash: B1TAB {USERS} verify tables {tuple(v.page_table.shape)}, "
             f"{USERS + 1} drafter tables {tuple(d.page_table.shape)}, "
             f"{0 if self._b1tab_sw is None else len(self._b1tab_sw)} sliding tables"
         )
@@ -134,7 +134,7 @@ class _B1Mixin:
             a = out[u].accepted() + 1
             self._lstat["b2r"] = self._lstat.get("b2r", 0) + 1
             self._lstat["b2a"] = self._lstat.get("b2a", 0) + a
-            if u in (pending.get("look") or ()):  # (DFLASH_B2_LOOK) a lookup row's tokens
+            if u in (pending.get("look") or ()):  # (B2_LOOK) a lookup row's tokens
                 self._lstat["b2la"] = self._lstat.get("b2la", 0) + a
         if B2_DEVIN and pending.get("seq2") is not None and pending["seq2"] == getattr(self, "_b2_seq", -1):
             self._b2_dev = tuple((u, *(int(x) for x in out[u].device_next())) for u in pending["b2"])
@@ -177,7 +177,7 @@ class _B1Mixin:
         return self._lookup(u, anchor, pos)
 
     def _launch_b2(self, rows, look=None):
-        """Queue one two-user round of the 2 live rows (inputs from the host). look: (DFLASH_B2_LOOK) {row: lookup
+        """Queue one two-user round of the 2 live rows (inputs from the host). look: (B2_LOOK) {row: lookup
         tokens} of the rows that verify lookup tokens this round."""
         b2 = self._b2
         us = sorted(rows)

@@ -33,7 +33,7 @@ class _PrefillMixin:
         if not isinstance(t, torch.Tensor):
             return
         if SAMPLE and t.is_floating_point():
-            # (DFLASH_SAMPLE) vLLM's host sampler draws a sampled request's first token from these logits: its argmax
+            # (SAMPLE) vLLM's host sampler draws a sampled request's first token from these logits: its argmax
             # is no anchor for the pre-boot round
             sp_ = (getattr(self, "_samp", None) or [(0, 0.0, 1, 1.0)] * USERS)[s_]
             if not (sp_[1] <= 0.0 or sp_[2] == 1):

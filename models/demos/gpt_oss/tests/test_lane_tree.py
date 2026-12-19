@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""DFLASH_LANE_TREE (dflash/batched.py, kernels/lane_tree.hpp) on a 1 x 4 mesh:
+"""LANE_TREE (dflash/batched.py, kernels/lane_tree.hpp) on a 1 x 4 mesh:
 1. drafter draws with TREE_DRAFT (chain draws, siblings without replacement, gate, b2) == a host mirror;
 2. the glue (gate, slots 4 .. 7, logical / flagged positions) == a host mirror;
 3. the tree verify (LANE_TREE: rrs2x / lev_row / plain draws on tree users' rows, chain LEV elsewhere) == a host mirror;
