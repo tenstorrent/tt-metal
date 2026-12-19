@@ -159,17 +159,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     const auto datacopy_init = [&]()
     {
+        if constexpr (!tilize_en)
+        {
+            // copy_tile_init also sets the Src zero flag: clear for an ELWADD copy, else from the CB's unpack dst
+            // format. tilize_init does not.
+            _configure_datacopy_a2d_zero_flag_state_<is_fp32_dest_acc_en, is_int_fpu_en>(formats.unpack_A_dst);
+        }
         _llk_math_eltwise_unary_datacopy_init_wrapper_<
             DataCopyType::A2D,
             is_fp32_dest_acc_en,
             BroadcastType::NONE,
             is_int_fpu_en,
             llk_test_pack_mode_v<false, tilize_en>>(tensor_shape, formats.math);
-        if constexpr (!tilize_en)
-        {
-            // copy_tile_init also sets the Src zero flag from the CB's unpack dst format; tilize_init does not.
-            math::_configure_copy_zero_flag_state_(formats.unpack_A_dst);
-        }
     };
     {
         START_PERF_MEASURE("INIT")

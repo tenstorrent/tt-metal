@@ -82,8 +82,9 @@ ALWI void unary_bcast_init(LLKOperand<Format, Shape> /*src*/) {
           is_fp32_dest_acc_en,
           bcast_type>()));
     if constexpr (dcopy == DataCopyType::B2D && bcast_type != BroadcastType::COL) {
-        // Same Src zero-flag policy as copy_init; otherwise MOVB2D flushes bf16 -0.0 to +0.0.
-        MATH((ckernel::math::_configure_copy_zero_flag_state_(
+        // Same Src zero-flag policy as copy_init; otherwise MOVB2D flushes bf16 -0.0 to +0.0. A copy that runs as
+        // ELWADD (FP32 dest) keeps the flag clear.
+        MATH((_configure_datacopy_b2d_zero_flag_state_<bcast_type, is_fp32_dest_acc_en>(
             static_cast<std::uint32_t>(ckernel::infer_unpack_dst_format(Format, is_fp32_dest_acc_en)))));
     }
 }

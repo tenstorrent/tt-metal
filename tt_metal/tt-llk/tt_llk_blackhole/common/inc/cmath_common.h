@@ -39,10 +39,12 @@ constexpr std::uint32_t replay_buf_offset = 16; // split replay buffer usage bet
 // caches that physical value (0xff = unknown, only at power-on).
 //
 // What each op wants:
-//   FP compute (matmul / eltwise-binary / reduce compute-phase) and format reconfigs -> the
+//   FP compute (matmul / reduce compute-phase) and format reconfigs -> the
 //     operand-driven value (keep for the int formats that require it, flush otherwise; see
 //     ckernel::requires_disabled_src_zero_flag). The cached operand formats feed this.
-//   Data-movement (datacopy / copy_init / transpose_dest / reduce mov-phase) -> keep (1), so bf16 -0.0
+//   ELWADD/ELWSUB/ELWMUL (eltwise binary, the ELWADD datacopy, the reduce row transpose) -> flush (0),
+//     whatever the formats; see _configure_elw_zero_flag_state_.
+//   MOVA2D/MOVB2D data-movement (datacopy / copy_init / transpose_dest) -> keep (1), so bf16 -0.0
 //     (which the SFPU sign ops read back out of DEST) and 16b/32b int datums pass through faithfully.
 //
 // Canonical (non-experimental) LLKs only touch the flag from math-thread code, so the tracked value
@@ -54,15 +56,21 @@ static std::uint32_t src_zero_flag_hw       = 0xff; // last value written to the
 static std::uint32_t src_zero_flag_srca_fmt = 0xff; // cached operand formats feeding the compute default
 static std::uint32_t src_zero_flag_srcb_fmt = 0xff;
 
-// The one writer. Out-of-line so the write exists in a single copy (code size — a matmul kernel
-// otherwise overflows its slot).
+// The one writer.
 // No STALLWAIT: every reader (SrcB zero-flag generation, the SrcA MOV path) latches this flag when its
 // FPU instruction issues and carries it down the pipe, so the write cannot change an instruction already
 // in flight. The SFPU never reads it.
-inline __attribute__((noinline)) void _apply_src_zero_flag_(const std::uint32_t value)
+inline __attribute__((always_inline)) void _apply_src_zero_flag_(const std::uint32_t value)
 {
     src_zero_flag_hw = value;
     cfg_reg_rmw_tensix<ALU_ACC_CTRL_Zero_Flag_disabled_src_RMW>(value);
+}
+
+// The writer out-of-line, so the write exists in a single copy (code size — a matmul kernel
+// otherwise overflows its slot).
+inline __attribute__((noinline)) void _apply_src_zero_flag_outline_(const std::uint32_t value)
+{
+    _apply_src_zero_flag_(value);
 }
 
 // Set the flag to `disable`; skip if it already holds that value. The check is inlined at every call
@@ -75,7 +83,7 @@ inline void _configure_src_zero_flag_(const bool disable)
     {
         return;
     }
-    _apply_src_zero_flag_(value);
+    _apply_src_zero_flag_outline_(value);
 }
 
 // A kernel tight on program-config space (e.g. ring-joint SDPA, which reconfigs ~30x) can
@@ -103,13 +111,25 @@ inline LLK_ZEROFLAG_DEFAULT_ATTR void _configure_default_zero_flag_state_()
     {
         return;
     }
-    _apply_src_zero_flag_(value);
+    _apply_src_zero_flag_outline_(value);
 }
 
 // Data-movement ops keep the flag set so values pass through faithfully (bf16 -0.0, 16b/32b ints).
 inline void _configure_preserve_zero_flag_state_()
 {
     _configure_src_zero_flag_(true);
+}
+
+// ELWADD/ELWSUB/ELWMUL need the flag clear: with it set, SrcB datums get no zero flag, so a SrcB 0.0
+// does not read as an exact zero. The ISA makes that mode UnsupportedFunctionality for these ops.
+// The check and the write are both inline: a Blackhole flag write needs no stall, so the write is two instructions
+// (the tracked value and one RMWCIB), and with no call on the path a hot loop keeps its registers.
+inline void _configure_elw_zero_flag_state_()
+{
+    if (src_zero_flag_hw != 0)
+    {
+        _apply_src_zero_flag_(0);
+    }
 }
 
 // Datacopy zero-flag, chosen by the source (SrcA) format. Default is preserve (keep) so bf16 -0.0 and

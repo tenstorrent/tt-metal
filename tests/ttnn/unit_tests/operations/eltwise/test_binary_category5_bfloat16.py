@@ -2,8 +2,6 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-import os
-
 import torch
 import pytest
 import ttnn
@@ -35,8 +33,7 @@ Category 5: division family + power
 div/div_no_nan are checked exact against the device's own bfloat16 quotient
 (see _bf16_quotient). div's trunc/floor modes and floor_div keep the quotient
 in float32 until it is rounded, so they're checked exact against torch's
-rounded float32 quotient instead (see _rounded_quotient), apart from operands
-below 2**-104 (see _tiny_operand). divide's rounding_mode=None also covers
+rounded float32 quotient instead (see _rounded_quotient). divide's rounding_mode=None also covers
 fast_and_approximate_mode=True (the FPU path), which is genuinely distinct
 from the accurate/SFPU path the trunc/floor branches force. remainder/fmod
 use a magnitude-matched grid since a - b * trunc(a / b) loses precision once
@@ -81,18 +78,6 @@ def _rounded_quotient(input_a, input_b, rounding_mode):
     quotient = flush_subnormal_values_to_zero(input_a.float() / input_b.float())
     rounded = torch.trunc(quotient) if rounding_mode == "trunc" else torch.floor(quotient)
     return rounded.to(torch.bfloat16).float()
-
-
-def _tiny_operand(*inputs):
-    """Lanes where any nonzero operand is below 2**-104: widening those to
-    float32 on device adds ~2**-127 (https://github.com/tenstorrent/tt-metal/issues/66568),
-    which the float32 quotient of div's rounding modes inherits.
-    """
-    mask = torch.zeros_like(inputs[0], dtype=torch.bool)
-    for values in inputs:
-        values = values.float()
-        mask |= (values != 0) & (values.abs() < 2.0**-104)
-    return mask
 
 
 @pytest.mark.parametrize(
@@ -157,9 +142,7 @@ def test_divide_round_modes(device, rounding_mode, fast_and_approximate_mode):
         assert_equal(_bf16_quotient(tt_a, tt_b, input_a, input_b), result)
         return
 
-    golden = _rounded_quotient(input_a, input_b, rounding_mode)
-    tiny = _tiny_operand(input_a, input_b)
-    assert_equal(golden[~tiny], result[~tiny])
+    assert_equal(_rounded_quotient(input_a, input_b, rounding_mode), result)
 
 
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
@@ -255,17 +238,10 @@ def test_divide_round_modes_bfloat8_b(device, rounding_mode, fast_and_approximat
     assert_equal(torch.div(a, 3.0, rounding_mode=rounding_mode), ttnn.to_torch(result).float())
 
 
-# tt-sim widens bfloat16 to float32 exactly, so it does not reproduce #66568 and both cases pass there (#68530).
-# Expect the failure on hardware only.
-@pytest.mark.xfail(
-    condition=not os.environ.get("TT_METAL_SIMULATOR"),
-    strict=True,
-    reason="#66568: widening an operand below 2**-104 to float32 on device adds ~2**-127",
-)
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 def test_divide_round_modes_near_minimum_normal_operands(device, rounding_mode):
-    """The lanes _tiny_operand masks elsewhere: with near-minimum-normal bfloat16 operands the float32 quotient picks
-    up the widening error, so for example floor(2**-126 / -2**-126) is not -1."""
+    """Near-minimum-normal bfloat16 operands, which must widen to float32 exactly, so for example
+    floor(2**-126 / -2**-126) is -1 (#66568)."""
     input_a = torch.tensor([[2.0**-126, 2.0**-126, 3 * 2.0**-127, 2.0**-110]], dtype=torch.bfloat16)
     input_b = torch.tensor([[-(2.0**-126), 2.0**-126, -(2.0**-126), 2.0**-120]], dtype=torch.bfloat16)
     tt_a = ttnn.from_torch(input_a, layout=ttnn.TILE_LAYOUT, device=device)
@@ -340,9 +316,6 @@ def test_divide_scalar(device, fast_and_approximate_mode, rounding_mode, scalar)
             ttnn.divide(tt_a, scalar, rounding_mode=rounding_mode, fast_and_approximate_mode=fast_and_approximate_mode)
         ).float()
         golden = torch.sign(input_a.float()) * float("inf")
-        if rounding_mode is not None:
-            tiny = _tiny_operand(input_a)
-            golden, result = golden[~tiny], result[~tiny]
         assert_div_by_zero_outputs(golden, result)
         return
 
@@ -355,9 +328,7 @@ def test_divide_scalar(device, fast_and_approximate_mode, rounding_mode, scalar)
     if rounding_mode is not None:
         # The scalar is packed in the input's dtype, so the device divides by bfloat16(scalar).
         bf16_scalar = torch.full_like(input_a, scalar)
-        golden = _rounded_quotient(input_a, bf16_scalar, rounding_mode)
-        tiny = _tiny_operand(input_a)
-        assert_equal(golden[~tiny], result[~tiny])
+        assert_equal(_rounded_quotient(input_a, bf16_scalar, rounding_mode), result)
         return
 
     raw_quotient = flush_subnormal_values_to_zero((input_a.float() / scalar).clone())
@@ -599,8 +570,7 @@ def test_floor_div(device):
     golden = torch.where(nan_divisor, torch.zeros_like(golden), golden)
 
     result = ttnn.to_torch(ttnn.floor_div(tt_a, tt_b)).float()
-    tiny = _tiny_operand(input_a, input_b)
-    assert_equal(golden[~tiny], result[~tiny])
+    assert_equal(golden, result)
 
 
 @pytest.mark.parametrize("scalar", _DIV_SCALAR_VALUES)
