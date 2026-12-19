@@ -456,6 +456,15 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   - B=16 128 / 4K / 32K: 19.93 / 47.24 / 271.5 ms/token (was 23.0 / 50.2 / 274.6 with interim MQA), TTFT 1.72 / 4.30 /
     36.1 s.
   swe100 started 17:16Z.
+- 18:1xZ Terminal-Bench with the Vibe harness (card 25.8, Coding Agent Index) is NOT measurable on this host. Vibe runs inside
+  the task container and must reach our server, but the host's iptables carries deliberate "tk-evals-block" rules:
+  INPUT from docker0/br-+ drops new connections, and DOCKER-USER drops the LAN and flannel. Internet egress works. Not
+  loosened and not worked around. A docker-exec relay would bypass the rule's intent. For the owner: an INPUT accept rule
+  for one proxy port from the docker bridges would enable it; everything else for Vibe is ready (PoC images pulled,
+  8.6 GB). Instead: Terminal-Bench 4.1 (card 32.8) and Terminal-Bench-Science 0.1 (card 18.1) as the AA Intelligence
+  Index runs them, with mini-swe-agent (bash tool, step caps, repeats). The agent runs on the host and executes
+  commands in the task container, like our SWE eval, so no firewall change is needed. Being prepared by the
+  agentic-evals agent.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
