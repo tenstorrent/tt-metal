@@ -291,7 +291,9 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     marks[671] = 672 + 16 * mlp;
 #endif
 #ifdef INK_DIRECT
-#if defined(INK_HALF_FACES) || defined(INK_FACECAST)
+#ifdef INK_BATCH_STRIPES
+    DataflowBuffer landing(2), result(7);
+#elif defined(INK_HALF_FACES) || defined(INK_FACECAST)
     DataflowBuffer landing(0), result(7);
 #else
     DataflowBuffer landing(p.rows == 16 ? 0 : 2), result(7);
@@ -351,6 +353,7 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
             return;
         }
 #endif
+#ifndef INK_BATCH_READ
 #ifdef INK_PULL_STRIPES
         if (p.rows != 1) {
 #endif
@@ -380,6 +383,10 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
                 control::Group all{peers};
                 unsigned peer = begin + local % (end - begin);
                 for (unsigned i = begin; i < end; ++i) {
+#ifdef INK_BATCH_STRIPES
+                    constexpr unsigned bytes = INK_COMPACT_ROWS * 384;
+                    all.send(result, 0, peer, landing.get_write_ptr() + local * bytes, bytes);
+#else
                     if (p.rows == 1) {
                         all.send(result, 0, peer, landing.get_write_ptr() + local * 192, 192);
 #if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV)
@@ -397,6 +404,7 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
                             all.send(result, t * 2048, peer, landing.get_write_ptr() + (local * 3 + t) * 2048, bytes);
                         }
                     }
+#endif
                     if (++peer == end) {
                         peer = begin;
                     }
@@ -413,6 +421,7 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
 #ifdef INK_PULL_STRIPES
         }
 #endif
+#endif
     }
 #ifdef INK_STRIPE_PROFILE
     stripe::stamp(13);
@@ -421,8 +430,12 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
 #ifdef INK_STRIPE_PROFILE
     stripe::stamp(14);
 #endif
-#ifdef INK_PULL_STRIPES
+#if defined(INK_PULL_STRIPES) || defined(INK_BATCH_READ)
+#ifdef INK_BATCH_READ
+    {
+#else
     if (p.rows == 1) {
+#endif
         // All 24 partial activations for this projection are now in L1.
         // Rotate the source order to distribute the simultaneous requests.
         const unsigned source = groups == 1 || p.worker < 52 ? 0 : p.worker < 61 ? 24 : 48;
@@ -433,7 +446,10 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
         for (unsigned j = 0; j < 24; ++j) {
             const unsigned xy = senders.coord(block);
             const auto base = get_noc_addr(xy & 255, xy >> 8, src);
-#ifdef INK_STRIPE_LINEAR
+#ifdef INK_BATCH_READ
+            constexpr unsigned bytes = INK_COMPACT_ROWS * 384;
+            noc_async_read<bytes>(base, dst + block * bytes, bytes);
+#elif defined(INK_STRIPE_LINEAR)
             const auto bytes = split_input(mlp) ? 384u : 192u;
             noc_async_read<384>(base, dst + block * bytes, bytes);
 #else

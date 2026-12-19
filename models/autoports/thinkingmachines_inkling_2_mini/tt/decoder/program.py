@@ -244,6 +244,13 @@ def descriptor(
     if expert_planes and {"INK_MOE_ROWSEND", "INK_MOE_ROWCAST"}.intersection(variant):
         raise ValueError("The row exchange and expert planes need the same workspace")
     compute_flags = [(name, "8" if name == "INK_MOE_PLANES" else "1") for name in variant]
+    if "INK_BATCH_READ" in variant and "INK_BATCH_STRIPES" not in variant:
+        raise ValueError("Batch reads need contiguous multirow stripes")
+    if "INK_BATCH_STRIPES" in variant:
+        required = {"INK_LOW_QKV", "INK_MOE_LOW_X", "INK_DIRECT", "INK_STRIPE", "INK_HALF_FACES"}
+        if batch not in (2, 4) or not required.issubset(variant) or "INK_FACECAST" in variant:
+            raise ValueError("Compact stripes need two or four rows and both activation terms")
+        compute_flags.append(("INK_COMPACT_ROWS", str(batch)))
     local_wo = "INK_LOCAL_WO" in variant
     local_ctrl = "INK_LOCAL_CTRL" in variant
     if local_wo:

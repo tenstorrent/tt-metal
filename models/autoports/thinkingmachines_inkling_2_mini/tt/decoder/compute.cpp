@@ -30,6 +30,35 @@
 #endif
 
 namespace ink::decoder {
+#ifdef INK_BATCH_STRIPES
+// Each producer sends one contiguous sequence of [96 high, 96 low]
+// rows. Reconstruct only the live rows in the matching three tiles.
+static __attribute__((noinline)) void compact_input() {
+    DataflowBuffer landing(2), x(0);
+    landing.wait_front(72);
+    x.reserve_back(72);
+    [[maybe_unused]] auto src = landing.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    auto input = reinterpret_cast<const uint16_t*>(src);
+    auto output = reinterpret_cast<uint16_t*>(x.get_write_ptr() << 4);
+    for (unsigned j = 0; j < 24; ++j) {
+#pragma GCC unroll 1
+        for (unsigned row = 0; row < INK_COMPACT_ROWS; ++row) {
+            auto in = input + (j * INK_COMPACT_ROWS + row) * 192;
+            auto out = output + j * 3072 + row * 16;
+#pragma GCC unroll 12
+            for (unsigned k = 0; k < 12; ++k) {
+                auto face = (k % 6 / 2) * 1024 + (k / 6 * 2 + k % 2) * 256;
+                __riscv_vse16_v_u16m2(out + face, __riscv_vle16_v_u16m2(in + k * 16, 16), 16);
+            }
+        }
+    }
+#endif
+    x.push_back(72);
+    landing.pop_front(72);
+}
+#endif
+
 static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     unsigned n = p.blocks + (mlp && p.save);
 #ifdef INK_HALF_MLP
@@ -41,7 +70,9 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
 #endif
 #ifdef INK_STRIPE
 #ifdef INK_DIRECT
-#if defined(INK_HALF_FACES) || defined(INK_FACECAST)
+#ifdef INK_BATCH_STRIPES
+    constexpr bool tile = false;
+#elif defined(INK_HALF_FACES) || defined(INK_FACECAST)
     constexpr bool tile = true;
 #else
     const bool tile = p.rows == 16;
@@ -93,6 +124,10 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
 #endif
     }
     if (!tile) {
+#ifdef INK_BATCH_STRIPES
+        compact_input();
+        return;
+#endif
 #ifdef INK_STRIPE_LINEAR
         if (p.rows == 1 && split_input(mlp)) {
 #ifdef INK_FOLD_QKV

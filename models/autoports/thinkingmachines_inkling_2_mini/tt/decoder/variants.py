@@ -124,6 +124,8 @@ VARIANTS = (
     "INK_STRIPE_PLANES",
     "INK_STRIPE_WIDE_RNE",
     "INK_STRIPE_WIDE_SUM",
+    "INK_BATCH_STRIPES",
+    "INK_BATCH_READ",
     "INK_STRIPE_LINEAR",
     "INK_DENSE_PAGES",
     "INK_HEAD_WORKERS",
@@ -268,7 +270,7 @@ def schedule(variant, rows):
             raise ValueError("Weight masks need a pipelined cache and both ordinary lower terms")
     skip = set() if rows == 1 else expansion
     if rows not in (2, 4):
-        skip.add("INK_FOLD_BATCH")
+        skip.update(("INK_FOLD_BATCH", "INK_BATCH_STRIPES", "INK_BATCH_READ"))
     if "INK_LOCAL_WO" in variant:
         skip.add("INK_WO_SUM")
     if "INK_LOCAL_CTRL" in variant:
