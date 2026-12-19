@@ -245,7 +245,7 @@ def run(model, args, data):
                 args.progress,
                 suffix,
                 args.trials,
-                experts=args.compare_experts,
+                experts=args.compare_experts or args.compare_short,
                 record_dsa=args.record_dsa,
             )
             assert torch.equal(profiled, ref), (length, (profiled - ref).abs().max().item())
@@ -310,6 +310,7 @@ def main():
     p.add_argument(
         "--compare-pipeline", action="store_true", help="Compare T4096 expert packing, tilization and lane reuse"
     )
+    p.add_argument("--compare-short", action="store_true", help="Compare T128 planner, W1 lag and PACK")
     p.add_argument("--compare-channels", action="store_true", help="Include targeted response channels on T4096")
     p.add_argument("--compare-experts", action="store_true", help="Compare exact T4096 split expert programs in place")
     p.add_argument("--suffix", type=int, nargs="+", default=[])
@@ -347,6 +348,16 @@ def main():
         p.error("--compare-pipeline needs --compare-experts and --local-plans without --compare-channels")
     if a.compare_channels and not (a.compare_experts and os.getenv("NEMO_LOCAL_PLANS") == "1"):
         p.error("--compare-channels needs --compare-experts and --local-plans")
+    if a.compare_short and not (
+        a.parts
+        and not (a.compare_experts or a.suffix or a.record_dsa or a.short_depth)
+        and a.paired_mode is None
+        and a.lengths == [128]
+        and 128 in a.sizes
+        and max(a.sizes) == 4096
+        and a.trials >= 2
+    ):
+        p.error("--compare-short requires unpaired --parts --lengths 128 with 128/4096 buckets and at least two trials")
     if a.compare_experts and not (
         a.parts
         and not a.suffix
@@ -411,10 +422,12 @@ def main():
                 from .short_projection import compare
 
                 compare(adapter, tokens[:128], a.short_depth, a.trials, recurrent_snapshot, fourth=a.compare_fourth)
-            if a.compare_experts:
+            if a.compare_experts or a.compare_short:
                 from .compare_prompt import prepare_experts
 
-                prepare_experts(model.prompt, model, channels=a.compare_channels, pipeline=a.compare_pipeline)
+                prepare_experts(
+                    model.prompt, model, channels=a.compare_channels, pipeline=a.compare_pipeline, short=a.compare_short
+                )
             adapter.generator.runtime.sync()
 
         model = initialize(
@@ -423,7 +436,7 @@ def main():
             a.context,
             a.cache,
             pool=pool,
-            before_capture=prepare if a.suffix or a.compare_experts or a.short_depth else None,
+            before_capture=prepare if a.suffix or a.compare_experts or a.compare_short or a.short_depth else None,
         )
         try:
             if a.layer_check:

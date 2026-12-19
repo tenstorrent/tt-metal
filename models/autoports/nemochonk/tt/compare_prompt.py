@@ -59,7 +59,7 @@ def compare(rt, trace, build, read, repeats, index, plan=None):
     return results
 
 
-def bind_schedule(prompt, p, layer, index, settings):
+def bind_schedule(prompt, p, layer, index, settings, rows=4096):
     x = p.residuals
     with ExitStack() as stack:
         for key, value in settings.items():
@@ -69,15 +69,16 @@ def bind_schedule(prompt, p, layer, index, settings):
                 stack.enter_context(patch.object(Pipeline, key, value))
             else:
                 stack.enter_context(patch.object(prompt, key, value))
-        op, _ = prompt(layer, p.exchange, x[(index - 1) % 3], x[index % 3], x[(index + 1) % 3], 4096).bind()
+        op, _ = prompt(layer, p.exchange, x[(index - 1) % 3], x[index % 3], x[(index + 1) % 3], rows).bind()
         return op
 
 
-def prepare_experts(p, model, *, channels=False, pipeline=False):
+def prepare_experts(p, model, *, channels=False, pipeline=False, short=False):
     from .moe.prompt.front import Prompt
     from .moe.prompt.grouped import Pipeline
 
-    if p.sizes[-1] != 4096:
+    rows = 128 if short else 4096
+    if rows not in p.sizes or p.sizes[-1] != 4096:
         raise ValueError("Comparisons require T4096")
     # Populate every additional program cache entry before the first
     # trace. Use ordinary one-token warmup data and valid layer inputs.
@@ -85,6 +86,21 @@ def prepare_experts(p, model, *, channels=False, pipeline=False):
     # Slot reuse uses the original global plan and is incompatible
     # with the lane-local records. Compare against the active control.
     p.expert_schedules = local_schedules() if Prompt.local_plans else schedules()
+    if short:
+        from .moe.prompt.pipeline_cases import short_schedules
+
+        assert not (pipeline or channels or Prompt.short_reads or Prompt.short_fourth)
+        plan = short_schedules()
+        pack = dict(lag=True, planner=True, pack=True)
+        p.expert_schedules = {
+            k: dict(short_reads=v)
+            for k, v in {
+                "lag": plan["lag"],
+                "pack": pack,
+                "queue": dict(pack, plane_issue=2),
+                "full": plan["full-pack"],
+            }.items()
+        }
     if pipeline:
         from .read_channels import pipeline_schedules
 
@@ -95,10 +111,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False):
     if channels:
         assert Prompt.local_plans and Pipeline.expert_vc == "one"
         p.expert_schedules = channel_schedules()
-    if Prompt.local_plans:
+    if Prompt.local_plans and not short:
         assert Prompt.dram_reorder == 0 and Prompt.lane_bias == 0 and not Prompt.local_reads
     p.inputs([1], 0, 0)
-    for index, (kind, op) in enumerate(zip("I" + model.pattern, p.bindings[4096].programs, strict=True), -1):
+    for index, (kind, op) in enumerate(zip("I" + model.pattern, p.bindings[rows].programs, strict=True), -1):
         op()
         if kind != "E":
             continue
@@ -106,10 +122,10 @@ def prepare_experts(p, model, *, channels=False, pipeline=False):
         if not layer.dual:
             raise ValueError("Comparisons require split weights")
         trials = p.expert_trials[index] = {}
-        for settings in p.expert_schedules.values():
-            trial = bind_schedule(Prompt, p, layer, index, settings)
+        for name, settings in p.expert_schedules.items():
+            trial = bind_schedule(Prompt, p, layer, index, settings, rows)
             trial()
-            trials[tuple(settings.items())] = trial
+            trials[name] = trial
         op()
     p.rt.sync()
     assert len(p.expert_trials) == 28
@@ -121,10 +137,10 @@ def check(p, model, index, trace, repeats):
     assert model.pattern[index] == "E"
     dst = p.residuals[(index + 1) % 3]
 
-    def build(settings):
-        return p.expert_trials[index][tuple(settings.items())]
+    def build(name):
+        return p.expert_trials[index][name]
 
     def read():
         return [ttnn.to_torch(t).contiguous().clone() for t in ttnn.get_device_tensors(dst)]
 
-    return compare(p.rt, trace, build, read, repeats, index, p.expert_schedules)
+    return compare(p.rt, trace, build, read, repeats, index, {key: key for key in p.expert_schedules})

@@ -1,4 +1,4 @@
-Current item: Measure retained DSA pairs, qualify release profiles | Started 2026-12-19T00:32:50Z | Next: Verify concurrent accuracy and HTTP timing | B1 32768 decode DRAM utilization: 70.599% forward, 70.359% sampled (1797639638 control, 117 KiB, best 72.246% at 149 KiB)
+Current item: Pair T128 expert lag and planner across 28 layers | Started 2026-12-19T00:34:05Z | Next: Verify concurrent accuracy and HTTP timing | B1 32768 decode DRAM utilization: 70.599% forward, 70.359% sampled (1797639638 control, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1886,3 +1886,12 @@ to bound scratch traffic on deep prefixes, see tt/dsa/prefill/MULTICAST.md
 for design and preflight checks. Estimate .03 h per experiment. Measure
 the single-row and full capacity release entrypoints (.04 h each),
 route counts (.01 h) and standard cold prompt and accuracy (.05 h).
+
+00:34 UTC. 1797640329 4e2363a8cb 20 s, T128 all 20 trials exact.
+Lag saved 235/96 µs in layers 5/27. Full-pack brought 2038/1240 µs
+down to 1738/1114. Expect 4.77 ms/prompt at 76.5 groups on the
+longest lane. Compare lag, pack with early planner, then queued
+requests and increased input parallelism across 28 real layers
+(.04 h). 1797640349 53 s T4096 all 10 exact. Reject earlier requests
+on long prompts. Queue 8478/8371 µs vs control 8470/8370, larger
+queue 8771/8523 and shorter packets 8712/8519.

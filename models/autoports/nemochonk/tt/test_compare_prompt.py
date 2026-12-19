@@ -136,6 +136,8 @@ class ComparePrompt(unittest.TestCase):
         p = SimpleNamespace(residuals=["x", "y", "z"], exchange=4)
         out = bind_schedule(Prompt, p, 5, 5, schedules()["reuse"])
         self.assertEqual(out, (256, 1, (5, 4, "y", "z", "x", 4096)))
+        short = bind_schedule(Prompt, p, 5, 5, dict(shared_ahead=1), rows=128)
+        self.assertEqual(short, (0, 1, (5, 4, "y", "z", "x", 128)))
         self.assertEqual((Prompt.slot_reuse, Prompt.shared_ahead), (0, 0))
         with self.assertRaises(AttributeError):
             bind_schedule(Prompt, p, 5, 5, dict(slot_reuse=256, invalid_mode=1))
