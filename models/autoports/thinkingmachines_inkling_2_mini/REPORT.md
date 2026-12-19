@@ -1,4 +1,4 @@
-Current item: test an intermediate cache schedule on reasoning and agent text | started 2026-12-19 04:02:23 UTC | next: compare model-written continuations on the full 1M-capacity adapter | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
+Current item: compare long reasoning at two expert and two cache boundaries | started 2026-12-19 04:06:07 UTC | next: profile precise output projections and late attention | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -41,35 +41,35 @@ The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout
 | 32a3c87bc37 | No cases, then 22/22 | Harness discovery failure. [Isolated HTTP recorder](#http-diagnostic-at-32a3c87bc37) passed all parameters in 590.09 s. The separate trajectory check failed. |
 | 8a98e57bd17 | 22/22 | [HTTP recorder](#http-teacher-run-at-8a98e57bd17), 580.34 s. All 139 teacher-forced replies replayed. |
 
-[Device job ledger](DEVICE_RUNS.md) · 438 completed jobs through 2026-12-19 03:36:07 UTC. Total 11.0924 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 447 completed jobs through 2026-12-19 04:05:25 UTC. Total 11.5513 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 03:36:44 UTC
+## Run cost at 2026-12-19 04:06:08 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,085.4501 API-equivalent · 2,039,612,188 tokens
+$1,131.3170 API-equivalent · 2,129,375,216 tokens
 
-12.2371 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+12.7269 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2029497230 | 2013629140 | 0 | 3794785 | 2033292015 | 1084.1878 | 59.7119 |
+| gpt-6.3-astra | 2119106552 | 2102728609 | 0 | 3948491 | 2123055043 | 1130.0546 | 62.2052 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 2035781096 | 2019770433 | 0 | 3831092 | 2039612188 | 1085.4501 | 12.2371 |
+| Total (elapsed) | 2125390418 | 2108869902 | 0 | 3984798 | 2129375216 | 1131.3170 | 12.7269 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 818783752 | 812339406 | 0 | 1434331 | 820218083 | 433.8638 | 12.2371 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 437448375 | 433905058 | 0 | 833921 | 438282296 | 235.2654 | 12.2029 |
+| main | 854068646 | 847401582 | 0 | 1484232 | 855552878 | 451.6664 | 12.7269 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 458226748 | 454611619 | 0 | 860427 | 459087175 | 245.1828 | 12.7201 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 447989471 | 444631673 | 0 | 872495 | 448861966 | 239.6149 | 12.0424 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 473683801 | 470143073 | 0 | 937419 | 474621220 | 253.8798 | 12.5324 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 211431767 | 209755794 | 0 | 462582 | 211894349 | 115.8134 | 8.0579 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 12.2028 |
-| Total (elapsed) | 2035781096 | 2019770433 | 0 | 3831092 | 2039612188 | 1085.4501 | 12.2371 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 219283492 | 217575126 | 0 | 474957 | 219758449 | 119.6953 | 8.5494 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 12.7075 |
+| Total (elapsed) | 2125390418 | 2108869902 | 0 | 3984798 | 2129375216 | 1131.3170 | 12.7269 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -386,8 +386,22 @@ $1,085.4501 API-equivalent · 2,039,612,188 tokens
 | preserve the original expert reductions in the first two banks | 12970302 | 12841963 | 0 | 24438 | 12994740 | 7.1410 | 0.0804 |
 | audit served teacher buckets and resumed logits | 12478176 | 12401319 | 0 | 25434 | 12503610 | 6.5927 | 0.0623 |
 | reduce wide output projection time with resident mask products | 4734738 | 4672164 | 0 | 10750 | 4745488 | 2.7995 | 0.0400 |
-| distribute wide WO over 108 workers | 2476762 | 2456018 | 0 | 4809 | 2481571 | 1.3407 | 0.0209 |
-| Total (elapsed) | 2035781096 | 2019770433 | 0 | 3831092 | 2039612188 | 1085.4501 | 12.2371 |
+| distribute wide WO over 108 workers | 2476762 | 2456018 | 0 | 4809 | 2481571 | 1.3407 | 0.0212 |
+| fit twelve prompt shapes and all sampled decoder traces | 3244156 | 3212219 | 0 | 4316 | 3248472 | 1.7130 | 0.0226 |
+| index the API checks and precision controls by commit | 10577824 | 10512195 | 0 | 18952 | 10596776 | 5.4880 | 0.0585 |
+| restore shared reads and resident scores on unpaired visits | 9095323 | 9038029 | 0 | 16203 | 9111526 | 4.7217 | 0.0419 |
+| attribute prefill time by six-visit bank and verify long device clocks | 8998507 | 8952201 | 0 | 20507 | 9019014 | 4.7716 | 0.0552 |
+| profile both scaled QKV and signed router on the same 32K teacher | 1826682 | 1818964 | 0 | 1952 | 1828634 | 0.8674 | 0.0074 |
+| prepare the release configuration and adapter checks without changing defaults | 5257135 | 5234945 | 0 | 8729 | 5265864 | 2.6207 | 0.0231 |
+| compare route changes over every 32K prefix position | 7806569 | 7771909 | 0 | 14426 | 7820995 | 3.9631 | 0.0357 |
+| measure ordered expert arithmetic at six and twelve visits | 9361307 | 9332558 | 0 | 10679 | 9371986 | 4.3902 | 0.0443 |
+| check ordered prefill against narrow paths at every visit | 3090183 | 3079425 | 0 | 3944 | 3094127 | 1.4756 | 0.0113 |
+| reconcile per-bank prefill times with the existing stage profiles | 10907080 | 10829581 | 0 | 14283 | 10921363 | 5.5231 | 0.0702 |
+| fit the 108-worker projection to the physical worker grid | 2305012 | 2284221 | 0 | 3795 | 2308807 | 1.2318 | 0.0233 |
+| issue the wide QKV masks in groups of four | 4306200 | 4262964 | 0 | 14531 | 4320731 | 2.6323 | 0.0339 |
+| test an intermediate cache schedule on reasoning and agent text | 12598582 | 12537698 | 0 | 21327 | 12619909 | 6.3552 | 0.0623 |
+| compare long reasoning at two expert and two cache boundaries | 234762 | 232560 | 0 | 62 | 234824 | 0.1131 | 0.0000 |
+| Total (elapsed) | 2125390418 | 2108869902 | 0 | 3984798 | 2129375216 | 1131.3170 | 12.7269 |
 
 <!-- /measured-costs -->
 
@@ -2597,3 +2611,60 @@ d27c293580e, 43.8 s on device, passed 240 wide and 8 narrow checks. Fused waves 
 **Adapter capacity at 643740188b9.** Weights, KV and plans per rank used 13951401984, 19058393088 and 802733056 bytes. All 12 prompt widths and ten decode traces fit with 155750400 DRAM and 63430656 trace bytes free. The traces use 137895936 B. All feedback buckets passed. Packing 16 independent 128-token prompts took 1.4515 s vs 2.8582 s serial, exact next logits. Nine partial-page suffixes (96, 160, 192, 224, 736 and compositions of 480, 960, 1472, 1984 padded rows) were exact including a following decode. At 224 and 736, elapsed .2543 and .6283 s vs .4071 and .8948 s. Retain 12 widths and 192 MiB trace space.
 
 **Intermediate cache.** The measured attention and expert cost difference from mixed12 to split24 at 713dae6cc26 is ~4.63 s at 32K. Try 18 visits of expanded KV, 12 compact and 18 ordinary, maintaining the 48-plane budget. Half the measured difference is ~2.3 s and a six-visit boundary change should also reduce B16 time. The original mixed18 trial at 98.41% on agent text used the ordinary QKV weights. Check whether pairing scaled weights with ordered early experts and the faster exact WO variant can improve on that value. Estimate .04 h preparation and .08 device h.
+
+### Adapter at 643740188b9 with 12 ordered expert visits
+
+Device .1297 h including capture, five full checks and replays. All 12 prefill widths, five decode buckets, feedback and final-logit comparisons passed. This uses the signed scaled input matrix and ordinary router. Each 128-row bucket uses absolute positions. The first 32K prompt took 28.063 s before decode. Scoring and replays left DRAM and trace allocations unchanged. All five cold, resumed and final decoded logits were exactly equal within their own fixture.
+
+| Fixture | Population | Positions | Count | Mean KL | p95 KL | Top-1 |
+|---|---|---|---:|---:|---:|---:|
+| short | all scored | all | 553 | 0.0004710218 | 0.0005457519 | 100.00% |
+| short | matched | all | 436 | 0.0003533684 | 0.0003497884 | 100.00% |
+| agent_first | all scored | all | 1066 | 0.005320212 | 0.006458866 | 99.25% |
+| agent_first | generated | all | 67 | 1.011293e-06 | 3.118275e-06 | 100.00% |
+| long | matched | all | 436 | 0.002987795 | 0.01057237 | 97.25% |
+| agent10k | generated | all | 512 | 0.0001012835 | 0.0003936131 | 99.80% |
+| agent32k | generated | all | 512 | 0.0002827692 | 0.00126672 | 99.61% |
+
+| Fixture | Population | Positions | Count | Mean KL | p95 KL | Top-1 |
+|---|---|---|---:|---:|---:|---:|
+| short | all scored | 0-127 | 128 | 0.0008320394 | 0.003235153 | 100.00% |
+| short | all scored | 128-255 | 128 | 0.001096056 | 0.001054378 | 100.00% |
+| short | all scored | 256-383 | 128 | 6.675915e-05 | 0.0003271143 | 100.00% |
+| short | all scored | 384-511 | 117 | 2.980198e-05 | 1.592489e-05 | 100.00% |
+| short | all scored | 512-639 | 52 | 3.167098e-05 | 0.000193659 | 100.00% |
+| short | matched | 0-127 | 11 | 8.602132e-06 | 1.78068e-05 | 100.00% |
+| short | matched | 128-255 | 128 | 0.001096056 | 0.001054378 | 100.00% |
+| short | matched | 256-383 | 128 | 6.675915e-05 | 0.0003271143 | 100.00% |
+| short | matched | 384-511 | 117 | 2.980198e-05 | 1.592489e-05 | 100.00% |
+| short | matched | 512-639 | 52 | 3.167098e-05 | 0.000193659 | 100.00% |
+| agent_first | all scored | 0-127 | 128 | 0.001046853 | 0.001343558 | 100.00% |
+| agent_first | all scored | 128-255 | 128 | 6.353492e-05 | 0.0001166451 | 100.00% |
+| agent_first | all scored | 256-383 | 128 | 0.0002871413 | 0.0003575433 | 99.22% |
+| agent_first | all scored | 384-511 | 128 | 0.02424455 | 0.001668777 | 100.00% |
+| agent_first | all scored | 512-639 | 128 | 0.00101162 | 0.0007961624 | 100.00% |
+| agent_first | all scored | 640-767 | 128 | 0.00563094 | 0.02396855 | 100.00% |
+| agent_first | all scored | 768-895 | 128 | 0.003974967 | 0.01371629 | 97.66% |
+| agent_first | all scored | 896-1023 | 128 | 0.008047436 | 0.06626252 | 96.88% |
+| agent_first | all scored | 1024-1151 | 42 | 1.050084e-06 | 1.516678e-06 | 100.00% |
+| agent_first | generated | 896-1023 | 25 | 9.461237e-07 | 3.257484e-06 | 100.00% |
+| agent_first | generated | 1024-1151 | 42 | 1.050084e-06 | 1.516678e-06 | 100.00% |
+| long | matched | 32640-32767 | 1 | 0.002022589 | 0.002022589 | 100.00% |
+| long | matched | 32768-32895 | 128 | 0.00731841 | 0.02298329 | 92.97% |
+| long | matched | 32896-33023 | 128 | 0.0009874531 | 0.004882102 | 99.22% |
+| long | matched | 33024-33151 | 127 | 0.001365502 | 0.004649107 | 98.43% |
+| long | matched | 33152-33279 | 52 | 0.001232438 | 0.005632637 | 100.00% |
+| agent10k | generated | 10368-10495 | 126 | 0.0002699098 | 0.001233324 | 100.00% |
+| agent10k | generated | 10496-10623 | 128 | 3.145982e-05 | 0.0001464782 | 99.22% |
+| agent10k | generated | 10624-10751 | 128 | 5.221575e-05 | 0.0001295327 | 100.00% |
+| agent10k | generated | 10752-10879 | 128 | 5.563491e-05 | 9.55114e-05 | 100.00% |
+| agent10k | generated | 10880-11007 | 2 | 8.399891e-06 | 9.498158e-06 | 100.00% |
+| agent32k | generated | 33536-33663 | 54 | 0.0006218942 | 0.002594146 | 100.00% |
+| agent32k | generated | 33664-33791 | 128 | 0.0004069539 | 0.00111283 | 100.00% |
+| agent32k | generated | 33792-33919 | 128 | 0.0001073673 | 0.0006841769 | 100.00% |
+| agent32k | generated | 33920-34047 | 128 | 0.0001327439 | 0.0007084758 | 99.22% |
+| agent32k | generated | 34048-34175 | 74 | 0.0003833949 | 0.002140609 | 98.65% |
+
+The 32K matched continuation has 12 top-1 differences from fp32 including nine in the first full bucket. The 2.75 percentage-point gap vs short exceeds the two-point goal, although reversing the fp32 expert summation alone gave 13 differences. Leave the original comparison in effect. Model-written SWE tokens differed at 0/67, 1/512 and 2/512 including the two independent longer continuations.
+
+**Boundary measurements.** Compare 6/12 ordered visits with 18 expanded KV visits, and six ordered visits with 12 expanded. Same long reasoning reference, independent prompts and recorded sets. One ordered bank fewer could save up to 12.5 ms at 128 at the cost of more early set changes. Target a balanced trade on both prompts. Estimate .02 h setup and .094 device h based on 713dae6cc26. Compare to the 12/12 adapter above.
