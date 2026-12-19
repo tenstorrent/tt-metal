@@ -11,10 +11,13 @@ from math import ceil, isclose
 from pathlib import Path
 from statistics import median
 
+from ..tt.wide.lengths import EXTRA_WIDTHS, select
 from .workload_budget import SERVED, Cost, workload
 
 BASE = (32, 64, 128, 256, 512, 1024, 2048)
 DENSE = tuple(sorted((*BASE, 96, 192, 384)))
+SLOTS = tuple(sorted((*BASE, *EXTRA_WIDTHS)))
+SMALL = tuple(w for w in SLOTS if w != 224)
 
 
 def load(folder):
@@ -42,9 +45,9 @@ def load(folder):
 def prompt(cost, widths, end, start):
     duration = 0.0
     while start < end:
-        width = next(w for w in reversed(widths) if end - start > w - 32)
+        width, valid = select(end - start, widths)
         duration += cost.fixed + width * (cost.slope + start * cost.history)
-        start += min(end - start, width)
+        start += valid
     return duration
 
 
@@ -158,6 +161,6 @@ if __name__ == "__main__":
     control = project(base, base, smoke, waits, 1, BASE, 2)
     assert isclose(control["hours"] * 3600, SERVED["wall"], abs_tol=1e-6)
     for b in trial.batches:
-        for w in (BASE, DENSE):
+        for w in (BASE, DENSE, SMALL, SLOTS):
             result = project(base, trial, smoke, waits, b, w, 100)
             print(json.dumps({k: round(v, 3) for k, v in result.items()}))

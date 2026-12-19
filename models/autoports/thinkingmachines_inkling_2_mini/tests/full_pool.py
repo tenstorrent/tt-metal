@@ -65,7 +65,7 @@ def check_extra_widths(model, widths):
     if 736 in widths:
         # Exercise combinations selected by the table, as well as each
         # isolated trace. Deliberately cross a partial physical page.
-        checks.extend([480, 960, 1984])
+        checks.extend([480, 960, 1472, 1984])
     for width in checks:
         end = start + width - 9
         tokens = torch.arange(end + 1, dtype=torch.int32)
