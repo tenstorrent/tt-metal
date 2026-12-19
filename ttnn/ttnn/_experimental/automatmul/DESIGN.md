@@ -15765,6 +15765,61 @@ and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6`
   46 / 46 forms with fabric off and with FABRIC_BIT=1 (check_program_all_tables on every pipe program). The 12 new ones: MCAST DRAM / L1 interleaved,
   fabric bit, PIPE_SWAP, the plant, bias + untilize, transpose_a, M 512 (G 1), by price / forced DIRECT, the gather
   GKORD, NOBLKZ.
+### 2.95 prefetcher_pipes: the tensor prefetcher's DRISC round prices the window; tg_ff2's producer (GCB7, 2026-12-19)
+
+Requirement (GCB6-2, GCB6-R, section 4): every prefetcher_pipes pick <= tt-metal and <= the head's pick, on Galaxy and
+QB2, with no hangs. Open at the start (Galaxy 296516, medians of 5 ABBA rounds): tg_ff2 1.0142; ff1_r64_stream WIN 2 by
+price 1.0013 while WIN 1 forced measured 0.9471; ring32_stream WIN 2 1.0064, WIN 1 1.0195. Branch
+`tcheda/automatmul-gcb7` (head 63bcb5f7ef2 + GCB6's 2f5f4eb845a: the PIPE_ZACK hook); scratch `scratchpad/gcb7/`.
+
+**The DRISC round (tt_metal/impl/buffers/kernels/tensor_prefetcher.cpp, receiver-contiguous path).** The Blackhole
+tensor prefetcher runs one kernel per DRISC (the DRAM tile's RISC). With receiver-contiguous shards (stream_in1's
+CONTIGUOUS_1D layout) a bank has two DRISC senders (its free subchannel and its NoC1-endpoint subchannel, both on NoC0;
+dram_sender_topology.hpp DramSenderSplit::TwoPerBank) and the bank's receivers are split between them. A DRISC works in
+rounds:
+- it polls until every one of its receivers has a free entry (pipe_sender_min_free_units: the most backed-up one);
+- it takes B = the fewest free entries, capped by the visit cap (target_per_visit_pages: 6 stage thirds' worth of
+  entries) and by the ring's end (pages_to_wrap);
+- it serves its receivers one after another, B entries each: GDDR DMA into one of three stage slots (~23 KB each),
+  posted NoC writes out of it, depth-2 pipelined;
+- it flushes and credits every receiver at the round's end (prefetcher_finalize_block: one credit atomic per receiver).
+So every receiver's entries of a round land at the round's end, and a round costs T(B) = B x F + T0:
+- F = rpb x entry / the GDDR channel's rate (CH_GBPS / f). The bank's two DRISCs read their receivers' entries from the
+  one channel. The busiest DRISC's own writes (nps x entry at a flit per cycle) are below it on these cells.
+- T0 = DOOR_LAT_CYC (the round's first DMA) + chunk / LINK_B (the last chunk's writes, which the flush waits for) +
+  nps x C_ATOM_ISS (the credits) + C_ISS_FLOOR (the poll). No new constant.
+The window sets B:
+- WIN 2 holds two entries, so a round finds E - 2 free: B2 = min(cap, E - 2); the DRISC-bound period per block is
+  (ceil(E / B2) T0 + E F) / E.
+- WIN 1 holds one, but a round finds only the entries its receivers acked during the round before it. A one-block
+  round lasts T(1). Each ack comes after the credit loop (2 (C_CRED_RET1 + C_CRED_SEEN)) and one compute block plus
+  its hand-off (c_block + h). So B1 = clamp((T(1) - loop) / (c_block + h), 1, min(cap, E - 1)). B1 > 1 spreads T0 over
+  more blocks; B1 = 1 gives WIN 2's period, a tie, and the tie keeps tt-metal's WIN 2.
+- The first entry lands one credit loop and one round after its slot frees: turn = loop + T(1). The loop terms of
+  §2.74 stay as lower bounds.
+Only where the pipes say two DRISCs per bank (PipeShape dram_spb from the pipes' banks, dram_nps = the receivers of the
+busiest pipe). One sender per bank (the K-row path, a different loop) keeps §2.74's price: it was not measured.
+
+| cell (Galaxy 296516, PIPE_ZACK mean landing period, cycles) | T(1) priced | WIN 2 measured | WIN 1 priced (B1) | WIN 1 measured |
+|---|---|---|---|---|
+| ff1_r64_stream (rpb 8, nps 4, 15232 B, E 3) | 3113 | 3139 | 2942 (2) | 2962 |
+| ring32_stream (rpb 4, nps 2, 13056 B, E 3) | 1544 | 1510 | = WIN 2 (1) | 1475 (ABBA: 1.3 % slower) |
+
+GCB6-2's "turn 2.4x the priced one" was the queue in front of a DRISC that is never idle: the measured turn is
+(E - 1) rounds, the period one round. GCB6-2's "refill queue under WIN 1" was B: twice the free entries made two-block
+rounds. ring32's B1 = floor((1544 - 734) / 522) = 1: its receivers cannot ack two entries within one round, so WIN 1
+gains nothing there. Measured WIN 1 periods there are a mix of one- and two-block rounds (1475 vs 1510), while traced
+it measured 1.3 % slower.
+
+**Picks (offline, plan_pipe; scratchpad/gcb7/h/pdrv.cpp).** ff1_r64_stream WIN 2 -> WIN 1 (period 2599 -> 2942, price
+123.8 -> 140.7 us: the price now carries T0; measured 168 us per call, the rest is the ~32 k-cycle gap between calls,
+below). ring32_stream WIN 2 kept (period 1114 -> 1544). tp_mcast_pcn2 (rpb 2, nps 1, 4 KB) WIN 1 kept (loop-bound).
+Worker-sender pipes (wk_*, tg_*) and the K-row DRAM-sender cells (one sender per bank) are unchanged.
+
+**Not priced: the gap between calls.** The ZACK stamps show ~32 k cycles (ff1_r64_stream) and 6-8 k (ring32) from a
+call's last ack to the next call's first landing. The DRISC refills the ring for the next request in that gap. Both
+consumers pay it, and the window choice does not move it.
+
 ### 2.85 GDDR6 page locality at a DRAM door (GDDR1, 2026-12-19)
 A closed-form, fitted-constant-free door term for the time the GDDR controller loses when a request reopens a bank on
 another row (`model/dram_door.{hpp,cpp}`, namespace `noc::gddr`). One function for reads and posted writes. It is NOT
@@ -16221,7 +16276,10 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
     end, as tt-metal), PIPE_WIN=1.
   - ring32_stream: Galaxy 0.9927 / 0.9948. ff1_r64_stream: Galaxy 1.0009, within its arms' ±0.4 % spread. QB2 is
     pending. The launch and kernel binaries are ruled out (§2.88 "Attribution").
-- **GCB6-2: the DRAM-sender turn is unpriced** (§2.88 "The DRAM-sender turn"). Measured: ~0.75 k cycles per
+- **GCB6-2 (priced by GCB7, §2.95): the DRAM-sender turn was unpriced** (§2.88 "The DRAM-sender turn"). GCB7: the
+  turn is the DRISC round (two DRISCs per bank, every receiver served in turn, credited at the round's end) and the
+  "refill queue" is the round's B; plan_pipe prices T(B) = B F + T0 and picks WIN 1 on ff1_r64_stream (B1 2), WIN 2 on
+  ring32_stream (B1 1, a tie). Device check: Galaxy 297375, QB2 t20261219T180202_GCB7. GCB6's text: Measured: ~0.75 k cycles per
   receiver-entry of pusher service (the turn ~2.4x the priced one), and under WIN 1 the turn grows by the doubled
   refill queue (+2.2 k at rpb 8, +1.0 k at rpb 4). WIN 1: ff1_r64_stream 0.9471 of tt-metal (median of 5 rounds) vs
   WIN 2 1.0013; ring32_stream 1.0195 vs 1.0064. Next: price the pusher's per-entry service and its queue in
