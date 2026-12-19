@@ -213,17 +213,25 @@ class NemoGenerator:
     def warm_prefill(self, max_tokens: int, num_kv_blocks: int):
         """Compile every prefill bucket up to max_tokens (model.PREFILL_BUCKETS) at start 0, into the dummy GDP slot
         and the first KV blocks (no request holds them yet). Returns {bucket: seconds}."""
-        from .model import PREFILL_BUCKETS
+        from .model import PREFILL_BUCKETS, RT_LAST
 
         self._eager_since_capture = True
         done = {}
+
+        def run(ids, start, pt):
+            # RT_LAST: the last-token read and logits_rows are shape-stable, so they are warmed too (and the persistent
+            # zero rows exist before the decode capture)
+            h = self.model.prefill_row(ids, start, self.model.dummy_slot, pt, want_hidden=RT_LAST)
+            if h is not None:
+                self.model.logits_rows({0: h}, SAMPLE_ROWS, out=self.logits)
+
         for b in PREFILL_BUCKETS:
             if b > max_tokens or b > num_kv_blocks * self.block_size:
                 break
             t = time.perf_counter()
             ids = torch.full((b,), 1000, dtype=torch.int64)
             pt = torch.arange(0, math.ceil(b / self.block_size), dtype=torch.int32)
-            self.model.prefill_row(ids, 0, self.model.dummy_slot, pt, want_hidden=False)
+            run(ids, 0, pt)
             ttnn.synchronize_device(self.mesh)
             done[b] = round(time.perf_counter() - t, 2)
             print(f"[nemochonk] warm prefill bucket {b}: {done[b]} s", flush=True)  # progress for the job watchdog
@@ -236,7 +244,7 @@ class NemoGenerator:
             t = time.perf_counter()
             ids = torch.full((bs + b,), 1000, dtype=torch.int64)
             pt = torch.arange(0, math.ceil((bs + b) / bs), dtype=torch.int32)
-            self.model.prefill_row(ids, bs, self.model.dummy_slot, pt, want_hidden=False)
+            run(ids, bs, pt)
             ttnn.synchronize_device(self.mesh)
             done[f"{bs}+{b}"] = round(time.perf_counter() - t, 2)
             print(f"[nemochonk] warm prefill continuation {bs}+{b}: {done[f'{bs}+{b}']} s", flush=True)

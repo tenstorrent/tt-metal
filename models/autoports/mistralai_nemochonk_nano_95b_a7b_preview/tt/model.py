@@ -33,6 +33,15 @@ PKG = __name__.rsplit(".", 1)[0]
 PREFILL_BUCKETS = (32, 64, 128, 256, 384, 512, 768, 1024, 1280, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 8192)
 
 
+# NEMOCHONK_PREFILL_RTLAST=1 (opt-in): no prefill program keyed on the prompt length or on the slots of a call.
+# served_warm found, after warm-up, 1-3 compiles per new (start, length) piece and per new slot set: the last-token
+# ttnn.slice at row T - 1 (slice keys its program on the start), and logits_rows' ttnn.concat, whose program hash
+# carries an input-aliasing signature (one zero tensor repeated for the absent rows, so each set of present rows was
+# another program). With RT_LAST the head read runs over all Tp rows (row-wise) and a runtime-indexed copy
+# (gdp/rtcopy.EntryCopy) picks row T - 1; the absent rows of logits_rows are distinct persistent zero rows.
+RT_LAST = os.environ.get("NEMOCHONK_PREFILL_RTLAST", "0") != "0"
+
+
 def buckets_on() -> bool:
     return os.environ.get("NEMOCHONK_PREFILL_BUCKETS", "0") != "0"
 
@@ -97,6 +106,7 @@ class NemoChonk:
         self.prof = {}  # NEMO_TRACE=2: seconds per prefill part (synchronized; for breakdowns only)
         self.caches = caches  # set by allocate_caches()
         self._tail_pad = {}  # prefill_rows: zero tail pads of the mixer output, per (rows, width, dtype)
+        self._zero_rows = []  # RT_LAST: logits_rows' absent rows, one distinct zero tensor per row
 
     # ---------------------------------------------------------------- caches / state
     def allocate_caches(self, num_kv_blocks: int, block_size: int):
@@ -180,13 +190,40 @@ class NemoChonk:
             for x in X.xs:
                 ttnn.deallocate(x)
             return None
-        last = Streams([ttnn.slice(x, (0, 0, T - 1, 0), (1, 1, T, ckpt.D)) for x in X.xs])
+        (h,) = self._last_hidden(X, [T - 1])  # [1,1,1,D]
         for x in X.xs:
             ttnn.deallocate(x)
-        h = last.read(self.head.f, self.head.norm, out_dtype=ttnn.bfloat16)  # [1,1,1,D]
-        for x in last.xs:
-            ttnn.deallocate(x)
         return h
+
+    def _last_hidden(self, X, idx):
+        """Normed final hidden of rows idx of the streams X -> [[1,1,1,D] bf16 TILE] per row. RT_LAST: the head read
+        over all rows, then each row by EntryCopy (row index a runtime arg); else ttnn.slice at the row (a program per
+        row index), then the read."""
+        if not RT_LAST:
+            out = []
+            for t in idx:
+                last = Streams([ttnn.slice(x, (0, 0, t, 0), (1, 1, t + 1, ckpt.D)) for x in X.xs])
+                out.append(last.read(self.head.f, self.head.norm, out_dtype=ttnn.bfloat16))
+                for x in last.xs:
+                    ttnn.deallocate(x)
+            return out
+        from .gdp import rtcopy
+
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        h = X.read(self.head.f, self.head.norm, out_dtype=ttnn.bfloat16)  # [1,1,Tp,D] TILE
+        hr = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+        ttnn.deallocate(h)
+        Tp = int(hr.shape[2])
+        src = ttnn.reshape(hr, (Tp, 1, ckpt.D))  # one 6 KB page per row
+        out = []
+        for t in idx:
+            dst = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, ckpt.D]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT,
+                                                 self.mesh, dram)
+            rtcopy.entry_copy(self.mesh)(src, int(t), dst, 0)
+            out.append(ttnn.to_layout(ttnn.reshape(dst, (1, 1, 1, ckpt.D)), ttnn.TILE_LAYOUT, memory_config=dram))
+            ttnn.deallocate(dst)
+        ttnn.deallocate(hr)  # (src: a view of hr)
+        return out
 
     def prefill_rows(self, rows):
         """Batched rows (NEMOCHONK_PREFILL_BATCH=1, opt-in): rows = [(ids, start, slot, page_table_row, want_hidden)],
@@ -260,15 +297,9 @@ class NemoChonk:
             ttnn.deallocate(g)
             if u is not None:
                 ttnn.deallocate(u)
-        out = []
-        for (*_, wh), (o, T, _) in zip(rows, segs):
-            if not wh:
-                out.append(None)
-                continue
-            last = Streams([ttnn.slice(x, (0, 0, o + T - 1, 0), (1, 1, o + T, ckpt.D)) for x in X.xs])
-            out.append(last.read(self.head.f, self.head.norm, out_dtype=ttnn.bfloat16))
-            for x in last.xs:
-                ttnn.deallocate(x)
+        want = [o + T - 1 for (*_, wh), (o, T, _) in zip(rows, segs) if wh]
+        hs = iter(self._last_hidden(X, want) if want else [])
+        out = [next(hs) if wh else None for (*_, wh) in rows]
         for x in X.xs:
             ttnn.deallocate(x)
         return out
@@ -278,9 +309,16 @@ class NemoChonk:
         per-chip vocab slice [1,1,nrows,V/tp] bf16 (written into `out` if given)."""
         zero = None
         parts = []
+        if RT_LAST:  # distinct zero rows: concat's program hash includes which inputs alias (see RT_LAST)
+            while len(self._zero_rows) < nrows:
+                self._zero_rows.append(ttnn.from_torch(torch.zeros(1, 1, 1, ckpt.D), dtype=ttnn.bfloat16,
+                                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
+                                                       mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)))
         for r in range(nrows):
             if r in rows:
                 parts.append(ttnn.to_layout(rows[r], ttnn.ROW_MAJOR_LAYOUT))
+            elif RT_LAST:
+                parts.append(self._zero_rows[r])
             else:
                 if zero is None:
                     zero = ttnn.from_torch(torch.zeros(1, 1, 1, ckpt.D), dtype=ttnn.bfloat16,
