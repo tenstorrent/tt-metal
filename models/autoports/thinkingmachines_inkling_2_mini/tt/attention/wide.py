@@ -167,6 +167,12 @@ def launch(
             flags.append(("INK_SPLIT_PV", "1"))
         if "defer" in float_options:
             flags.append(("INK_DEFER_STATS", "1"))
+        if "scaled" in float_options:
+            flags.append(("INK_ROW_SCALE", "1"))
+        if "coeff" in float_options:
+            flags.append(("INK_CONST_EXP8", "1"))
+        if "keep" in float_options:
+            flags.append(("INK_KEEP_STRIPE", "1"))
         if "row" in float_options:
             flags.extend((("INK_CONTROL_ROW", "1"), ("INK_ROW_SOFTMAX", "1")))
         if "tile" in float_options:

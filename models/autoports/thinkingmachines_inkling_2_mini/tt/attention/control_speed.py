@@ -56,7 +56,7 @@ def tau_compare(mesh, checkpoint, data):
             assert torch.isfinite(err).all() and err.max() < 0.04 and gain.abs() < 0.015
 
 
-def compare(mesh, checkpoint, data, visit, start, failures, pipeline, tiles, inner=False, stages=False):
+def compare(mesh, checkpoint, data, visit, start, failures, pipeline, tiles, inner=False, stages=False, exp8=()):
     # One full wave of 96 workers. Long and local windows see the
     # same queries, with 257–260 pages and 8–9 pages respectively.
     args = mesh, checkpoint, data, visit, start, 512
@@ -64,7 +64,31 @@ def compare(mesh, checkpoint, data, visit, start, failures, pipeline, tiles, inn
     print("control timing", visit, start, "original", flush=True)
     base = check(*args, **common)
     merged = ("cache", "store", "aligned")
-    if stages:
+    if exp8:
+        prefix = (
+            *merged,
+            "exp8",
+            "cast",
+            "mop",
+            "double",
+            "rel",
+            "ahead",
+            "tile",
+            "bias",
+            "fold",
+            "cross",
+            "row",
+            *exp8,
+        )
+        cases = (
+            prefix,
+            (*prefix, "scaled"),
+            (*prefix, "coeff"),
+            (*prefix, "scaled", "coeff"),
+        )
+        if "defer" in exp8:
+            cases += ((*prefix, "keep"), (*prefix, "scaled", "coeff", "keep"))
+    elif stages:
         prefix = (*merged, "exp8", "cast", "mop", "double", "rel", "ahead", "tile", "bias", "fold", "cross")
         row = (*prefix, "row")
         cases = (

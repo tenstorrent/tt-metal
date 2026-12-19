@@ -5,12 +5,28 @@
 
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
+#ifdef INK_CONST_EXP8
+inline void ink_init_exp8() {
+    math::reset_counters(p_setrwc::SET_ABD_F);
+    sfpi::vConstFloatPrgm0 = 1.44269504089f;
+    sfpi::vConstFloatPrgm1 = -0.69314718056f;
+    sfpi::vConstFloatPrgm2 = 1.904654299957768e-9f;
+}
+#endif
 sfpi_inline sfpi::vFloat ink_exp_shifted(sfpi::vFloat x) {
     x = sfpi::max(x, -80.f);
+#ifdef INK_CONST_EXP8
+    sfpi::vFloat n = x * sfpi::vConstFloatPrgm0 + 12582912.f;
+    sfpi::vFloat r = (n - 12582912.f) * sfpi::vConstFloatPrgm1 + x;
+    r = (n - 12582912.f) * sfpi::vConstFloatPrgm2 + r;
+#else
     sfpi::vFloat n = x * 1.44269504089f + 12582912.f;
     sfpi::vFloat r = (n - 12582912.f) * (-0.69314718056f) + x;
 #ifdef INK_FLOAT_EXP8
     r = (n - 12582912.f) * 1.904654299957768e-9f + r;
+#endif
+#endif
+#ifdef INK_FLOAT_EXP8
     sfpi::vFloat p = r * (1.f / 40320) + (1.f / 5040);
     p = p * r + (1.f / 720);
     p = p * r + (1.f / 120);

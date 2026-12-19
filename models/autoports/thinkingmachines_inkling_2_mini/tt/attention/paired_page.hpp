@@ -88,8 +88,15 @@ inline void paired_probabilities(
     }
 #endif
     binop_with_scalar_tile_init();
-    for (unsigned j = 0; j < 4; ++j) {
-        mul_unary_tile(j, __builtin_bit_cast(uint32_t, 0.08838834764831845f / (1u << 18)));
+#ifdef INK_ROW_SCALE
+    // Pages after the first 32 are outside the learned horizon.
+    // Scale the raw peak and each shifted row inside its own SFPU loop.
+    if (fresh)
+#endif
+    {
+        for (unsigned j = 0; j < 4; ++j) {
+            mul_unary_tile(j, __builtin_bit_cast(uint32_t, 0.08838834764831845f / (1u << 18)));
+        }
     }
 #ifdef INK_BIAS_TILES
     if (learned) {
@@ -179,6 +186,9 @@ inline void paired_probabilities(
 inline void paired_values(unsigned step, [[maybe_unused]] unsigned address, [[maybe_unused]] unsigned crossing) {
     DataflowBuffer pr(masks), scales(max_a);
     const unsigned start = step % 32 * 4;
+#ifdef INK_KEEP_STRIPE
+    bool keep = false;
+#endif
 #ifndef INK_SPLIT_PV
     pr.wait_front(vector_tiles);
 #endif
@@ -200,26 +210,57 @@ inline void paired_values(unsigned step, [[maybe_unused]] unsigned address, [[ma
 #if defined(TRISC_PACK) && defined(__riscv_vector)
         auto& state = *reinterpret_cast<Ordered*>(address);
         auto column = reinterpret_cast<uint32_t*>(scales.get_write_ptr() << 4);
+#ifdef INK_KEEP_STRIPE
+        unsigned changed = 0;
+#endif
         for (unsigned i = 0; i < 32; ++i) {
             column[tile_offset(i, 0)] = state.scale[i];
             column[tile_offset(i, 1)] = state.scale[i];
+#ifdef INK_KEEP_STRIPE
+            changed |= state.scale[i] ^ 0x3f800000u;
+#endif
         }
+#ifdef INK_KEEP_STRIPE
+        // All three TRISCs consume the same decision before release.
+        column[2] = changed;
+#endif
 #endif
         scales.push_back(1);
         scales.wait_front(1);
-        sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 7);
+#ifdef INK_KEEP_STRIPE
+        keep = read_tile_value(max_a, 0, 2) == 0;
+        if (!keep)
+#endif
+        {
+            sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 7);
+        }
         scales.pop_front(1);
-        update_stripe<0>(start);
-        update_stripe<2>(start);
+#ifdef INK_KEEP_STRIPE
+        if (!keep)
+#endif
+        {
+            update_stripe<0>(start);
+            update_stripe<2>(start);
+        }
 #ifdef INK_DEFER_STATS
     }
     {
 #endif
         tile_regs_commit();
         tile_regs_wait();
+#ifdef INK_KEEP_STRIPE
+        if (keep) {
+            pack_reconfig_l1_acc(1);
+        }
+#endif
         for (unsigned j = 0; j < 4; ++j) {
             pack_tile<true>(j, 24, start + j);
         }
+#ifdef INK_KEEP_STRIPE
+        if (keep) {
+            pack_reconfig_l1_acc(0);
+        }
+#endif
         tile_regs_release();
     }
 #if defined(INK_SPLIT_PV) || defined(INK_DEFER_STATS)

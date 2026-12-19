@@ -116,6 +116,8 @@ def run(
         and ("cross" not in float_options or {"tile", "bias"}.issubset(float_options))
         and ("native" not in float_options or "cast" in float_options)
         and (not {"staged", "defer"}.intersection(float_options) or {"cross", "cast"}.issubset(float_options))
+        and (not {"scaled", "coeff"}.intersection(float_options) or {"row", "cross"}.issubset(float_options))
+        and ("keep" not in float_options or "defer" in float_options)
         and ("row" not in float_options or {"tile", "cast"}.issubset(float_options))
         and not {"merge32", "merge64"}.issubset(float_options)
         and set(float_options).issubset(
@@ -139,6 +141,9 @@ def run(
                 "native",
                 "staged",
                 "defer",
+                "scaled",
+                "coeff",
+                "keep",
             }
         )
     ):

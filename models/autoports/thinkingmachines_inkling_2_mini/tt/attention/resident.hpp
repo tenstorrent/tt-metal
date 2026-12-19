@@ -39,7 +39,7 @@ inline void ink_row_peak() {
             }
             peak = max(peak, r);
         }
-#ifdef INK_FUSED_EXP
+#if defined(INK_FUSED_EXP) || defined(INK_ROW_SCALE)
         if constexpr (!Fresh) {
             peak = peak * (0.08838834764831845f / (1u << 18));
         }
@@ -75,6 +75,13 @@ inline void ink_row_peak() {
                 unsigned delta = face / 2 * 32 + face % 2 * 8 + parity;
                 vFloat qk = dst_reg[delta];
 #ifdef INK_CONTROL_ROW
+#ifdef INK_ROW_SCALE
+                if constexpr (!Fresh) {
+                    // Avoid FMA contraction. Restore the sign of the
+                    // unscaled input after multiplying by a positive factor.
+                    qk = copysgn(qk * (0.08838834764831845f / (1u << 18)), qk);
+                }
+#endif
                 vFloat p = ink_exp_shifted(qk - peak);
 #else
                 vFloat p = ink_exp_probability(qk, peak, scale, c2, c3);
@@ -100,6 +107,9 @@ inline void ink_row_peak() {
 namespace ckernel {
 template <bool Fresh = false>
 inline void ink_row_peak_tile() {
+#ifdef INK_CONST_EXP8
+    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::exponential>(sfpu::ink_init_exp8)));
+#endif
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_row_peak, (4, Fresh), 0, VectorMode::C));
 }
 }  // namespace ckernel

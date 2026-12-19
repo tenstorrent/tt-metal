@@ -129,7 +129,7 @@ def main():
     parser.add_argument("--eight", action="store_true")
     parser.add_argument("--packed", action="store_true")
     parser.add_argument("--physical", action="store_true")
-    parser.add_argument("--stages", nargs="+", choices=("row", "defer", "staged", "native"))
+    parser.add_argument("--stages", nargs="+", choices=("row", "defer", "staged", "native", "scaled", "coeff", "keep"))
     parser.add_argument("--controls", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
