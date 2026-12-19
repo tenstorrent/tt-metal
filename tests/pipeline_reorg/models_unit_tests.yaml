@@ -453,6 +453,117 @@
   team: shield
   budget_type: unit
 
+# Blackhole PCC unit tests. Timeouts are provisional: measured on a P100a without the
+# watcher (empty kernel cache) + ~25%, to be re-measured with TT_METAL_WATCHER=30.
+- name: Vanilla UNet BH unit tests
+  cmd: |
+    export TT_METAL_WATCHER=30
+    pytest --timeout 600 \
+      models/demos/vision/segmentation/vanilla_unet/tests/test_unet_model.py \
+      models/demos/vision/segmentation/vanilla_unet/tests/test_unet_model_multi_device.py
+  model: vanilla-unet
+  model_family: UNet
+  skus:
+    bh_p150:
+      timeout: 2
+      tier: 3
+  owner_id: U0B25UFEEAX # Milos Micic
+  team: X
+  budget_type: unit
+
+- name: RetinaNet BH unit tests
+  cmd: |
+    export TT_METAL_WATCHER=30
+    pytest --timeout 600 models/experimental/retinanet/tests/pcc/
+  model: retinanet
+  model_family: RetinaNet
+  skus:
+    bh_p150:
+      timeout: 4
+      tier: 3
+  owner_id: U0B25UFEEAX # Milos Micic
+  team: X
+  budget_type: unit
+
+- name: VAD BH unit tests
+  cmd: |
+    export TT_METAL_WATCHER=30
+    pytest --timeout 600 models/experimental/vad/tests/pcc/
+  model: vad
+  model_family: VAD
+  skus:
+    bh_p150:
+      timeout: 7
+      tier: 3
+  owner_id: U0B25UFEEAX # Milos Micic
+  team: X
+  budget_type: unit
+
+- name: RT-DETR BH unit tests
+  cmd: |
+    export TT_METAL_WATCHER=30
+    pytest --timeout 600 models/demos/vision/detection/rtdetr/tests/pcc.py
+  model: rt-detr
+  model_family: RT-DETR
+  skus:
+    bh_p150:
+      timeout: 5
+      tier: 3
+  owner_id: U0B25UFEEAX # Milos Micic
+  team: X
+  budget_type: unit
+
+- name: BERT-Large BH unit tests
+  cmd: |
+    export TT_METAL_WATCHER=30
+    # Reduced set: one DRAM, one mixed-precision and one sharded config + the demo.
+    pytest --timeout 600 \
+      "models/demos/metal_BERT_large_11/tests/test_bert_batch_dram.py::test_bert_batch_dram_with_program_cache[BERT_LARGE-batch_9-BFLOAT8_B-DRAM]" \
+      "models/demos/metal_BERT_large_11/tests/test_bert_batch_dram.py::test_bert_batch_dram_with_program_cache[BERT_LARGE-batch_8-MIXED_PRECISION_BATCH8]" \
+      "models/demos/metal_BERT_large_11/tests/test_bert_batch_dram.py::test_bert_batch_dram_with_program_cache[BERT_LARGE-batch_8-BFLOAT8_B-SHARDED]" \
+      models/demos/metal_BERT_large_11/tests/test_demo.py::test_demo_batch_7
+  model: bert-large
+  model_family: BERT
+  skus:
+    bh_p150:
+      timeout: 2
+      tier: 3
+  owner_id: U0B25UFEEAX # Milos Micic
+  team: X
+  budget_type: unit
+
+- name: ViT BH unit tests
+  cmd: |
+    export TT_METAL_WATCHER=30
+    pytest --timeout 600 \
+      models/demos/vision/classification/vit/blackhole/tests/test_ttnn_optimized_sharded_vit_bh.py \
+      models/demos/vision/classification/vit/blackhole/tests/test_ttnn_optimized_sharded_vit_hiRes_bh.py
+  model: vit
+  model_family: ViT
+  skus:
+    bh_p150:
+      timeout: 4
+      tier: 3
+  owner_id: U0B25UFEEAX # Milos Micic
+  team: X
+  budget_type: unit
+
+- name: BEVFormer BH unit tests
+  cmd: |
+    export TT_METAL_WATCHER=30
+    # base variant only: tiny/small are ~1-2 min shorter and add little coverage.
+    export BEVFORMER_VARIANT=base
+    pytest --timeout 660 models/experimental/bevformer/tests/pcc/
+  model: bevformer
+  model_family: BEVFormer
+  skus:
+    bh_p150:
+      timeout: 17
+      tier: 3
+  owner_id: U0B25UFEEAX # Milos Micic
+  team: X
+  budget_type: unit
+
 # Gemma-4 unit tests: one entry per model variant, multiple SKUs per entry.
 # parametrize_mesh_with_fabric() picks the largest mesh shape that fits on each
 # runner when CI=true is set, so the same `pytest` invocation runs 1x1 on N150,
@@ -2139,7 +2250,7 @@
   skus:
     bh_p150b_civ2:
       timeout: 36
-      tier: 3
+      tier: deprecated
   owner_id: U08E1JCMAJF # Marko Bezulj
   team: shield
   budget_type: unit
