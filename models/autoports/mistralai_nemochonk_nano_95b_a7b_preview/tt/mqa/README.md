@@ -323,6 +323,25 @@ partials), e.g. a per-chip top-2048 candidate set merged in one exchange.
   chip rows and 1+6-bit rounding: std(gain-1) 1.74e-4, max 4.0e-4 (output rounding alone 1.16e-4 / 3.0e-4); device
   2.57e-4 / 7.8e-4. Unexplained ~1.9e-4 std. Next: the dbgo stage dumps on this row (MQA_DBGO_TMAX=2048: core
   partial, combiner, leader inputs; mqa_diag).
+- mqa_diag (53cedef438a, MQA_DBGO_TMAX=2048): the run died at b16 u2 t=2047 with an IndexError (garbage selected
+  index 1992653478). This was a defect in the dump layout: the dbgo dump wrote to words 272.. of the same DRAM debug
+  page as core 0's selected-index list, so lists past 256 keys came back garbled. The kernel's own selection and
+  output were unaffected: final out per head was 0.999-1.002 on the rows dumped before the crash. Fixed at
+  91835f3a856: DBGW gives the dump its own 2064-word area after the list (debug only, DRAM). The cb_m page dumps
+  were inconsistent (page 1 per-head 0.72 / 0.53; chip 1 page 1 all zeros, giving nan) while the final outputs
+  were right. Reread these on a rerun before trusting them. The dense-row stage numbers still need that rerun.
+- sel24 device scores vs golden (mqa_diag SC8, over the golden's top 4096; scores run about ±0.1, and the threshold
+  is -0.086..+0.075 by row):
+  - Non-land B=16: median |d| 1e-5 to 2e-5, max 7.8e-4.
+  - Land b8 (the fused default form, tt/fused/mqa_block.py land=): median up to 1.7e-4; max 1.9e-3 (u3),
+    1.1e-3 (u4), 3.7e-3 (u6 t=5867, where the threshold is about -4e-3; key 1139 is -2.60e-3 on the device vs
+    -4.33e-3 in the golden).
+  - The keys swapped in or out of the top 2048 lie within that error band, so sel24's misses come from the scoring,
+    not from the select's resolution.
+  - Land shows a few large outliers. Candidates: single kI elements on a different e4m3 value (mqa_klnx: 42
+    rounding diffs, 5 non-neighbour), or the in-stage qI LN stats.
+  - model_sel24's short users are 2800-7000 tokens, so selection applies to them. This is ranked above sel24 as a
+    cause of the short-user divergence (lead).
 - Rule incident (own): host emulation scripts imported tt.mqa.golden, whose package __init__ imports cache -> ttnn
   (05:29Z, and earlier host_kln_emu runs); no device opened (l1ctx3 running then passed). Scripts now stub the package
   and assert "ttnn" not in sys.modules.
