@@ -204,12 +204,15 @@ ALWI sfpi::vFloat compare_shift(sfpi::vFloat a) {
 #ifdef BLEND_AND_SCREEN
 // One register for each face is live across the rejection reduction.
 // Every store targets either its original slot or an already read head.
-template <uint32_t W, uint32_t Face>
+template <uint32_t W, uint32_t Face, bool ShareWeights = false>
 ALWI sfpi::vFloat mixed_register() {
-    auto v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + Face]);
-    v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face + 4]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + Face + 4]) + v;
-    v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face + 16]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + Face + 16]) + v;
-    return sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face + 20]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + Face + 20]) + v;
+    // When mix and threshold share a tile, one copy in the left
+    // faces serves both score columns. Arithmetic order is unchanged.
+    constexpr uint32_t w = W + (ShareWeights ? 0 : Face);
+    auto v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[w]);
+    v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face + 4]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[w + 4]) + v;
+    v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face + 16]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[w + 16]) + v;
+    return sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face + 20]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[w + 20]) + v;
 }
 
 #ifdef PILOT_BINS
@@ -257,18 +260,23 @@ ALWI sfpi::vFloat add_shift(sfpi::vFloat a) {
 #ifdef NEMO_FOLD_MASK
 #include "fold_mask.hpp"
 #else
-template <uint32_t W>
+template <uint32_t W, bool Shared = false>
 inline void blend_and_mask() {
     static_assert(QUERIES == 8);
+    // Packed layout places the threshold in the top-right face
+    // followed by two basis blocks, skipping the bottom-left face.
+    constexpr uint32_t t = W + (Shared ? 8 : 32);
+    constexpr uint32_t x0 = W + (Shared ? 12 : 40);
+    constexpr uint32_t y0 = W + (Shared ? 24 : 48);
 #pragma GCC unroll 4
     for (uint32_t r = 0; r < 4; ++r) {
-        auto a = mixed_register<W, 0>();
-        auto b = mixed_register<W, 8>();
+        auto a = mixed_register<W, 0, Shared>();
+        auto b = mixed_register<W, 8, Shared>();
         sfpi::dst_reg[0] = a;
         sfpi::dst_reg[8] = b;
-        const sfpi::vFloat lower = sfpi::dst_reg[W + 32];
-        sfpi::vFloat x = sfpi::dst_reg[W + 40];
-        sfpi::vFloat y = sfpi::dst_reg[W + 48];
+        const sfpi::vFloat lower = sfpi::dst_reg[t];
+        sfpi::vFloat x = sfpi::dst_reg[x0];
+        sfpi::vFloat y = sfpi::dst_reg[y0];
         v_if(a < lower) { x = 0.0f; }
         v_endif;
         v_if(b < lower) { y = 0.0f; }

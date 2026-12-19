@@ -88,8 +88,13 @@ ALWI void finish_on_pack() {
     TTI_SEMWAIT(p_stall::STALL_THREAD, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
     TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset());
     SFPU_UNARY_INIT(unused);
+#ifdef NEMO_PROBE_META
+    _llk_math_eltwise_unary_sfpu_params_(blend_and_mask<64, true>, 0, VectorMode::RC_custom);
+    _llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32, true>, 1, VectorMode::RC_custom);
+#else
     _llk_math_eltwise_unary_sfpu_params_(blend_and_mask<64>, 0, VectorMode::RC_custom);
     _llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32>, 1, VectorMode::RC_custom);
+#endif
     TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
 #endif
     pack_tile(0, LOGITS);
@@ -136,7 +141,13 @@ void kernel_main() {
                 pack_owner = on_pack(round, j);
             }
 #endif
+#ifndef NEMO_PROBE_PACKET
             configure(IK, IQ, LOGITS);
+#else
+            // Startup already installed the two-face output shape.
+            // All inputs retain full BF16 tiles through this interval.
+            static_assert(!INVERT && LANES == 16 && DST_ACCUM_MODE && DST_SYNC_MODE == DstSync::SyncHalf);
+#endif
             cb_reserve_back(LOGITS, 2);
             tile_regs_acquire();
             matmul_init(IQ, IK, 1);
@@ -160,7 +171,9 @@ void kernel_main() {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(mask_resident, 1, VectorMode::RC_custom)));
             } else {
                 copy_tile(WEIGHTS, lane, 2);
+#ifndef NEMO_PROBE_META
                 copy_tile(BOUNDS, lane, 3);
+#endif
 #ifdef NEMO_PROBE_PACK_BLEND
                 if (on_pack(round, j)) {
                     finish_on_pack();
@@ -169,8 +182,13 @@ void kernel_main() {
                 }
 #endif
                 binop_with_scalar_tile_init();
+#ifdef NEMO_PROBE_META
+                MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<64, true>, 0, VectorMode::RC_custom)));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32, true>, 1, VectorMode::RC_custom)));
+#else
                 MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<64>, 0, VectorMode::RC_custom)));
                 MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask<32>, 1, VectorMode::RC_custom)));
+#endif
             }
             pack_result<LOGITS, 2>();
 #endif

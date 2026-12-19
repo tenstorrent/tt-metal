@@ -1,4 +1,4 @@
-Current item: Reuse exact fused expert activation and prioritize W1 in dense prefill | Started 2026-12-19T03:54:50Z | Next: Verify dense sweep at 128 through 4096 rows | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Halve score packet bytes and combine DSA metadata at 1M | Started 2026-12-19T03:56:27Z | Next: Verify synthetic Blackhole layout then time matched score rows | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2903,3 +2903,22 @@ yielded identical UNPACK and PACK objects and MATH text
 and eager vs trace to agree, bitwise normalized inputs,
 updates and residuals vs the ordered control on the device
 and the original FP32 thresholds.
+
+#### Two-face FP32 score packets, Dec 19 03:56 UTC
+
+Earlier masked score cost 695.53 cycles including a HiFi4
+floor of 256. The 2,509 mean shared pages use ~30.45 ms
+per saved cycle across one million tokens and eight layers.
+Saving 8 s would require ~263 cycles/page before overlap.
+Halve the local PACK output traffic from 4096 to 2048 bytes
+per score tile and double the queue depth within the original
+32 KiB. Try the two metadata payloads in opposite faces of
+one BF16 tile, avoiding an unpack. Test the serial cases first
+and the PACK processor only after validating its separate
+probe. Keep all output and mask checks. Aim for 25–65 cycles
+(~0.8–2.0 s) as part of a larger study of the score loop.
+Estimate 1.5–2.5 h total agent work, first stage .13 h and
+integration .006 h so far. 22 synthetic Blackhole objects
+compiled, including all 441 identical SFPU words in serial
+vs PACK and exactly 56 expected address differences vs
+control. All 304 + 7 CPU tests pass.

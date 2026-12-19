@@ -23,7 +23,12 @@ void kernel_main() {
             }
             for (uint32_t j = 0; j < 4; ++j) {
                 const auto dst = target(lane, first + j);
+#ifdef NEMO_PROBE_PACKET
+                static_assert(!ROUTE && PACKET <= 2048);
+                const auto page = get_read_ptr(LOGITS) + j * 2048;
+#else
                 const auto page = get_read_ptr(LOGITS) + j * 4096;
+#endif
                 if constexpr (ROUTE) {
                     const auto offset = get_write_ptr(INBOX) + box(round) + lane * PACKET;
                     noc_async_write(page, remote(dst, offset), PACKET);

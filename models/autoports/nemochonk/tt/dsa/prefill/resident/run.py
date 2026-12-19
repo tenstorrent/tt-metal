@@ -51,10 +51,12 @@ def data():
     return torch.cat(parts).view(-1, 512), expected
 
 
-def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=False, fold=False):
+def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=False, fold=False, packet=0):
     assert not retained or mode == 0
     assert not pack_blend or (mode == 0 and not retained)
     assert not switch or pack_blend
+    assert packet in (0, 1, 2)
+    assert not packet or (mode == 0 and not retained and not fold)
     workers = [[ttnn.CoreCoord(j % 8, 2 * s + j // 8) for j in range(LANES)] for s in range(SHARDS - 1)]
     workers.append([ttnn.CoreCoord(8 + j % 2, j // 2) for j in range(LANES)])
     assert len({(c.x, c.y) for group in workers for c in group}) == SHARDS * LANES
@@ -67,6 +69,10 @@ def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=F
 
     def kernel(name, args, cores, config):
         defines = ("OWN_QUERIES", "SPLIT_INDEX", "MAX_SCORES", "BLEND_AND_SCREEN", "KEY_MASKS")
+        if packet:
+            defines += ("NEMO_PROBE_PACKET",)
+            if packet == 2:
+                defines += ("NEMO_PROBE_META",)
         if fold and name == "math.cpp":
             assert not (mode or retained or pack_blend)
             defines += ("NEMO_FOLD_MASK",)
@@ -123,11 +129,16 @@ def plan(mesh, x, y, mode, rounds, retained=False, *, pack_blend=False, switch=F
     # tensor is a separate diagnostic and does not share any payload.
     for index, tiles in [(38, 36), (39, (rounds + 31) // 32), (3, 64), (4, 16), (5, 8), (6, 64), (7, 8), (41, 16)]:
         size, dtype = (4096, ttnn.float32) if index == 7 else (2048, ttnn.bfloat16)
+        fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=size)
+        if packet and index == 7:
+            fmt = ttnn.CBFormatDescriptor(
+                buffer_index=index, data_format=dtype, page_size=2048, tile=ttnn.TileDescriptor(ttnn.Tile([16, 32]))
+            )
         cbs.append(
             ttnn.CBDescriptor(
                 total_size=tiles * size,
                 core_ranges=all_cores,
-                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=size)],
+                format_descriptors=[fmt],
             )
         )
     sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in range(7)]
@@ -162,8 +173,8 @@ def verify(output, expected, mode, rounds, reference):
     return reference, error
 
 
-def run(mesh, retained_pairs=False, pack_blend=False, fold_mask=False):
-    assert sum((retained_pairs, pack_blend, fold_mask)) <= 1
+def run(mesh, retained_pairs=False, pack_blend=False, fold_mask=False, short_packet=False, short_pack_blend=False):
+    assert sum((retained_pairs, pack_blend, fold_mask, short_packet, short_pack_blend)) <= 1
     host, expected = data()
     x = ttnn.from_torch(
         host, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, device=mesh
@@ -180,6 +191,23 @@ def run(mesh, retained_pairs=False, pack_blend=False, fold_mask=False):
         ]
     if fold_mask:
         cases = [cases[0], (0, "paired mask rows", False, False, False), cases[0]]
+    layout = {}
+    if short_packet or short_pack_blend:
+        cases = [
+            cases[0],
+            (0, "two-face scores", False, False, False),
+            (0, "two-face + combined metadata", False, False, False),
+        ]
+        layout = {1: 1, 2: 2}
+        if short_pack_blend:
+            cases.extend(
+                [
+                    (0, "two-face + combined metadata + PACK", False, True, False),
+                    (0, "two-face + combined metadata + PACK with transitions", False, True, True),
+                ]
+            )
+            layout.update({3: 2, 4: 2})
+        cases.append(cases[0])
     for index, (mode, name, retained, packed, switch) in enumerate(cases):
         times = []
         lengths = (24, 264)
@@ -192,7 +220,16 @@ def run(mesh, retained_pairs=False, pack_blend=False, fold_mask=False):
                 ttnn.DRAM_MEMORY_CONFIG,
             )
             pd = plan(
-                mesh, x, y, mode, rounds, retained, pack_blend=packed, switch=switch, fold=fold_mask and index == 1
+                mesh,
+                x,
+                y,
+                mode,
+                rounds,
+                retained,
+                pack_blend=packed,
+                switch=switch,
+                fold=fold_mask and index == 1,
+                packet=layout.get(index, 0),
             )
             us = traced_us(mesh, lambda: ttnn.generic_op([x, y], pd), group=1)
             times.append(us)
@@ -211,11 +248,13 @@ if __name__ == "__main__":
     probe.add_argument("--retained-pairs", action="store_true")
     probe.add_argument("--pack-blend", action="store_true")
     probe.add_argument("--fold-mask", action="store_true")
+    probe.add_argument("--short-packet", action="store_true")
+    probe.add_argument("--short-pack-blend", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     device = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        run(device, args.retained_pairs, args.pack_blend, args.fold_mask)
+        run(device, args.retained_pairs, args.pack_blend, args.fold_mask, args.short_packet, args.short_pack_blend)
     finally:
         ttnn.close_mesh_device(device)

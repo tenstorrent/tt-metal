@@ -24,7 +24,11 @@ void kernel_main() {
     const auto lane = get_arg_val<uint32_t>(0);
     const auto input = TensorAccessor(xa, get_arg_val<uint32_t>(2), X_PAGE);
     load<IQ, LANES * 4>(input, IQ_FIRST, lane);
+#ifdef NEMO_PROBE_META
+    load<WEIGHTS, LANES>(input, PACKED_FIRST, lane);
+#else
     load<WEIGHTS, LANES>(input, INVERT ? PACKED_FIRST : WEIGHT_FIRST, lane);
+#endif
     if constexpr (!INVERT) {
         load<BOUNDS, LANES>(input, MASK_FIRST, lane);
     }
