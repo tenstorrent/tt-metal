@@ -1,4 +1,4 @@
-Current item: Check KV bank permutation on full prompt cache updates | Started 2026-12-19T07:14:09Z | Next: Inspect B16 unmarked attention and peer timing | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
+Current item: Optimize admission of simultaneous medium prompts at 16 users | Started 2026-12-19T07:17:32Z | Next: Check residual sensitivity and B16 shared depth | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Latest marked trial 73.877% best, 72.555% repeat (1797661779)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1811,3 +1811,15 @@ T4096 test 7 schedules × 28 layers × 5 timings. Check if the ~8 ms peer read b
 e92d988cb95 CPU 340+8 passed. Preserve the segmented and full-width controls for KV permutation, and test the candidate on the same physical allocation sizes, random page table, garbage page 0 and staggered valid rows. Reverse the new physical layout on readback. Require byte agreement across all 4 ranks for residuals, updates and normalized input and both full caches, including unused tails. The .214 ms seeded decode opportunity would save at most 27.4 ms on 128 outputs at 1M. Extra address operations may cost more in prefill. Test 10 prefixes including an unaligned start. Estimated .03 h, .019 h spent on code and inspection. Board estimate .04 h.
 
 New agent work at 07:13 UTC. T4096 experts take ~212 ms against 43 ms FPU, including ~116 ms compressed expert traffic. Study planning and cross-group reuse, aiming at 15–35 ms. DSA ~76 vs 5.68 ms at 4096, study short-context arrival and exit for ≥10 ms saving. Estimates 1.5–2.5 h each. Both independent of the long score pipeline.
+
+#### 07:15 UTC • Unmarked decode check
+
+1797664108 (361 s, .1003 h). At B16 C32768 on row12_tall, markers off, controls 20.7709/20.7916 ms sampled, 16.9365/16.8875 forward. Queue depth 4 yielded 20.6897 (67.670%)/16.8035. Depth 6 yielded 20.6941/16.8122. Estimate .073 ms from marked DSA times, observed .09155 sampled and .1085 forward at depth 4, which uses less L1. Each variant reproduced 32 IDs, 4194304 logits, 501760 routes per direction. Carry depth 4 into combined validation. 45f66abe4e9 host suite 340 + 8 passed.
+
+Single-cast BF16 breaks the stress case even with FP32 elsewhere. Measure an optimistic compute budget by rounding only the block boundaries, and separately rounding the prefix or continuation. If 10 fraction bits suffice, consider one paired residual plane. Extra 18432 B per row per full residual, 32 such reads plus 32 writes per 4096 would cost 9.44 ms/chip at 512 GB/s without overlap. If 14–16 bits are needed even with ideal math then residual widening by itself cannot repair this drift. Scope is the same 514 decisions with no filtering. Estimate .04 h implementation and .03–.07 h CPU per replay.
+
+#### 07:17 UTC • Weight sender and response scheduling
+
+1797664469, .022 h. 14 exact pipeline snapshots. L5/27 prefix32 7834/7576 µs vs headers1 7781/7562, headers2 7752/7551, headers2 with fence8 7736/7545. On join64-late 7797/7538 vs header2 7763/7571. Last case means 115/128 vs 114/131 µs per sender window. Publication work falls from 77.84/78.66 to 62.23/62.38, but second heartbeat stalls rise from 10.83/12.49 to 21.05/22.99 µs. Overall below 2–5 ms/28 forecast, keep off by itself. Analysis .011 h. Boundary code .015 h, running the CPU control first.
+
+T4096 B16 TTFT 5.17 s, aggregate decode 178/s and 30.63/s/user. With ~.42 s/prompt and 15.93 ms per step at B8, two groups of eight each given up to 127 steps would take about 10.8 s total with mean TTFT 4.58 s and 36.3/s/user. Compare a general medium-context burst policy with the current interleave by replay on 1797655035 timings. Include heterogeneous output limits and quantify waiting time. Estimate .12 h design and .12 h validation for a viable candidate.
