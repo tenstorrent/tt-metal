@@ -80,6 +80,10 @@ YBLOCK_DEFINES = [("MOE_YBLOCK", "1")] if YBLOCK else []
 # write the expert BRISC waits for. In-step B=1 (moe_b1head): candidates in -> merged + weighted 3.58 us, -> route at the
 # experts ~1.1 us more, on the head's critical path while DRAM is idle (streamer reads end ~20.8 us, experts go 23.1).
 FINAL2 = os.environ.get("NEMO_MOE_FINAL2", "0") == "1"
+# RED TRISC trims for the all-gather tail (opt-in, NEMO_MOE_RED2=1, B = 1): the row sum of the 24 squared tiles as ONE
+# K-block custom_mm (kt = 24 over 24 J tiles in cb_j, same accumulation order as 24 kt = 1 calls) and rs = rsqrt(..)
+# computed in each norm pass's DEST slot (no rs pack / unpack pass). In-step B=1 (moe_b1head): acc landed -> rn 4.3 us.
+RED2 = os.environ.get("NEMO_MOE_RED2", "0") == "1"
 
 
 def final2_defines(B):
@@ -408,7 +412,8 @@ class MoEDecode:
         cb_accout = prog.cb(f"{n}.accout", [red] + cc, f32, TP * RT * S, tile=T)
         cb_acc, cb_stats = land_cb["acc"], land_cb["stats"]
         cb_gamma = prog.cb(f"{n}.gamma", [red], f32, S, tile=T)
-        cb_j = prog.cb(f"{n}.j", [red], bf16, 1)
+        NJ = 24 if (RED2 and AG) else 1  # J (ones) tiles: one per K tile of the RED2 row-sum matmul
+        cb_j = prog.cb(f"{n}.j", [red], bf16, NJ)
         if AG:  # s and sq of all 24 tiles: packed through the [8,32] view, read per [1,32] tile
             cb_s8, cb_s = views_cb(prog, f"{n}.s", [red], 24 * tb32, [(f32, (8, 32)), (f32, T)])
             cb_sq8, cb_sq = views_cb(prog, f"{n}.sq", [red], 24 * tb32, [(f32, (8, 32)), (f32, T)])
@@ -650,9 +655,9 @@ class MoEDecode:
             {"moe_R": R, "moe_RT": RT, "moe_TP": TP, "moe_S": S, "moe_AG": int(AG), "moe_cb_s8": cb_s8,
              "moe_cb_sq8": cb_sq8, "moe_cb_acc": cb_acc, "moe_cb_stats": cb_stats,
              "moe_cb_gamma": cb_gamma, "moe_cb_j": cb_j, "moe_cb_s": cb_s, "moe_cb_sq": cb_sq, "moe_cb_rs": cb_rs,
-             "moe_cb_rn": cb_rn, "moe_cb_go": cb_go, "moe_cb_scr": cb_dscr},
+             "moe_cb_rn": cb_rn, "moe_cb_go": cb_go, "moe_cb_scr": cb_dscr, "moe_NJ": NJ},
             [Variant([red])], unpack_fp32_cbs=(cb_acc, cb_stats, cb_s, cb_rs, cb_gamma), dst_full_sync=True,
-            defines=list(SFPU_DEFINES),
+            defines=list(SFPU_DEFINES) + ([("MOE_RED2", "1")] if NJ > 1 else []),
             per_core={"ncrisc": lambda chip, core: red_ops(chip, "ncrisc"),
                       "brisc": lambda chip, core: red_ops(chip, "brisc"),
                       "trisc": lambda chip, core: [chip[1], f32_bits(1.0 / L.LATENT), f32_bits(ckpt.EPS)]},

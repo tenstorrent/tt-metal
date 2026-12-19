@@ -104,10 +104,13 @@ def moe_fixed_cores(mesh, per_bank=3, epb=None, B=None):
     return fixed
 
 
-def moe_layout(mesh, B, hub_cores, per_bank=3, nc=24, epb=None):
+def moe_layout(mesh, B, hub_cores, per_bank=3, nc=None, epb=None):
     """Cores of the MoE FFN program around fixed hub cores: experts (epb per bank, default epb_for(B), next to
     the banks), streamers (per_bank per bank, moe_bank_cores), router rectangle (B cores), red, CCL, relay, combine
-    (nc, fewer if the grid is short)."""
+    (nc, fewer if the grid is short; default 24, at B = 1 NEMO_MOE_NC1: fewer combine cores = fewer y-slice writes and
+    semaphore increments per expert worker, more partial tiles summed per combine core)."""
+    if nc is None:
+        nc = int(os.environ.get("NEMO_MOE_NC1", "24")) if B == 1 else 24
     grid = mesh.compute_with_storage_grid_size()
     hub = {(c.x, c.y) for c in hub_cores}
     allc = {(x, y) for y in range(grid.y) for x in range(grid.x)}

@@ -66,6 +66,7 @@ constexpr uint32_t cb_rs = get_named_compile_time_arg_val("moe_cb_rs");
 constexpr uint32_t cb_rn = get_named_compile_time_arg_val("moe_cb_rn");
 constexpr uint32_t cb_go = get_named_compile_time_arg_val("moe_cb_go");
 constexpr uint32_t cb_scr = get_named_compile_time_arg_val("moe_cb_scr");
+constexpr uint32_t NJ = get_named_compile_time_arg_val("moe_NJ");  // J tiles in cb_j (MOE_RED2: 24)
 constexpr uint32_t OP_END = 0, OP_WAIT = 1, OP_GWAIT = 2, OP_SEND = 3, OP_DEST = 4, OP_PUSH = 5, OP_WAITCB = 6,
                    OP_CONST = 7, OP_ANNOUNCE = 8, OP_ENTRY = 9, OP_SIGNAL = 10;
 }  // namespace
@@ -154,12 +155,21 @@ FORCE_INLINE void run_ops(ncf::ArgCursor& a, ncf::Tracer& tr, uint32_t rx, uint3
             // gamma: S [R,32] fp32 tiles, pre-expanded on the host (consts page at + off)
             cb_reserve_back(cb_gamma, S);
             noc_async_read(get_noc_addr_from_bank_id<true>(0, dram) + off, get_write_ptr(cb_gamma), S * R * 128);
-            cb_reserve_back(cb_j, 1);
+            cb_reserve_back(cb_j, NJ);
             volatile tt_l1_ptr uint32_t* j = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_j));
             for (uint32_t i = 0; i < 512; ++i) {
                 j[i] = 0x3F803F80u;  // bf16 1.0 pairs
             }
-            cb_push_back(cb_j, 1);
+            if constexpr (NJ > 1) {  // copies of tile 0 by local NoC reads, doubling (2 KB bf16 tiles)
+                const uint32_t j0 = get_write_ptr(cb_j);
+                for (uint32_t have = 1; have < NJ;) {
+                    const uint32_t n = have < NJ - have ? have : NJ - have;
+                    noc_async_read(get_noc_addr(j0), j0 + have * 2048, n * 2048);
+                    noc_async_read_barrier();
+                    have += n;
+                }
+            }
+            cb_push_back(cb_j, NJ);
             noc_async_read_barrier();
             cb_push_back(cb_gamma, S);
         }
@@ -229,14 +239,20 @@ void kernel_main() {
         cb_reserve_back(cb_sq, NSA);
         cb_push_back(cb_sq, NSA);
         cb_wait_front(cb_sq, NSA);
-        cb_wait_front(cb_j, 1);
+        tr.mark(0x305);
+        cb_wait_front(cb_j, NJ);
         cb_reserve_back(cb_stats, 1);
         reconfig_full_operand(cb_j, cb_sq);
         custom_mm_block_init<false, DEF>(cb_sq, cb_j, cb_stats, 1);
         tile_regs_acquire();
+#ifdef MOE_RED2
+        static_assert(NJ == NSA, "one J tile per K tile");
+        custom_mm_block<DEF>(cb_sq, cb_j, 0, 0, 0, NSA, 1);
+#else
         for (uint32_t j = 0; j < NSA; ++j) {
             custom_mm_block<DEF>(cb_sq, cb_j, j, 0, 0, 1, 1);
         }
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile<true>(0, cb_stats, 0);
@@ -296,6 +312,37 @@ void kernel_main() {
         cb_wait_front(cb_stats, TP * RT);
         tr.mark(0x303);
     }
+#ifdef MOE_RED2
+    // AG (NQ = 1, RT = 1): rs = rsqrt(stats * inv_n + eps) in DEST slot 3 of each norm pass (the same SFPU arithmetic
+    // as the rs pass below, whose fp32 pack / unpack round trip is exact), then rn = round(s * rs * gamma)
+    static_assert(AG && NQ == 1 && RT == 1, "RED2: all-gather tail only");
+    reconfig_full_operand(cb_stats, cb_stats);
+    cb_wait_front(cb_gamma, S);
+    cb_wait_front(cb_s, NSA);
+    cb_reserve_back(cb_rn, NS);
+    pack_reconfig_data_format(cb_rn);
+    copy_init(cb_s);
+    for (uint32_t j0 = 0; j0 < S; j0 += 3) {
+        tile_regs_acquire();
+        for (uint32_t q = 0; q < 3; ++q) {
+            copy_tile(cb_s, s0 + j0 + q, q);
+        }
+        copy_tile(cb_stats, 0, 3);
+        for (uint32_t q = 0; q < 3; ++q) {
+            copy_tile(cb_gamma, j0 + q, 4 + q);
+        }
+        MATH(moe_sfpu::rms_init());
+        MATH(moe_sfpu::sum_rms<moe_sfpu::it_for<R>>(3, 1, inv_n, eps));
+        MATH(moe_sfpu::init());
+        MATH(moe_sfpu::norm3<moe_sfpu::it_for<R>>(0));
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t q = 0; q < 3; ++q) {
+            pack_tile<true>(q, cb_rn, j0 + q);
+        }
+        tile_regs_release();
+    }
+#else
     reconfig_full_operand(cb_stats, cb_stats);
     cb_reserve_back(cb_rs, RT);
     pack_reconfig_data_format(cb_rs);
@@ -313,6 +360,7 @@ void kernel_main() {
         tile_regs_release();
     }
     cb_push_back(cb_rs, RT);
+    tr.mark(0x306);
     cb_wait_front(cb_rs, RT);
     cb_wait_front(cb_gamma, S);
     cb_wait_front(cb_s, NSA);
@@ -341,6 +389,7 @@ void kernel_main() {
             tile_regs_release();
         }
     }
+#endif
     cb_push_back(cb_rn, NS);
     tr.mark(0x304);
 #endif
