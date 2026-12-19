@@ -6,7 +6,9 @@
 
 #include <tt_stl/indestructible.hpp>
 #include <atomic>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 #include <llrt/hal.hpp>  // Hal — full definition needed to call hal().get_*() via MetalContext
 #include <llrt/rtoptions.hpp>
@@ -14,7 +16,7 @@
 #include "impl/device/firmware/firmware_initializer.hpp"
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include "context_types.hpp"
-#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include "hostdevcommon/common_values.hpp"
 namespace tt::tt_fabric {
 class ControlPlane;
@@ -79,13 +81,6 @@ public:
 
     // Check if a MetalContext for a given context id exists.
     static bool instance_exists(ContextId context_id = DEFAULT_CONTEXT_ID);
-
-    // Deprecated thread-local command queue selection (see Push/Pop/GetCurrentCommandQueueIdForThread in host_api.hpp).
-    // Returns the id on top of this thread's stack, or 0 if the stack is empty or the default context does not exist
-    // (never creates a context). Only consulted when a caller omits the queue id; Metal-internal code and TTNN always
-    // pass one. Removed together with the public API.
-    // TODO: https://github.com/tenstorrent/tt-metal/issues/39819 (make this work for non-default contexts)
-    static uint8_t current_command_queue_id_for_thread();
 
     // Returns the id of this instance. The ID cannot be used to uniquely identify the context.
     // IDs are recycled after instances are destroyed.
@@ -224,21 +219,19 @@ public:
 
     tt_fabric::FabricManagerMode get_fabric_manager() const;
 
-    // This is used to track the current thread's command queue id stack
-    using CommandQueueIdStack = std::vector<uint8_t>;
-    CommandQueueIdStack& get_command_queue_id_stack_for_thread();
-    const CommandQueueIdStack& get_command_queue_id_stack_for_thread() const;
-
     // Utilities
     bool is_coord_in_range(CoreCoord coord, CoreType core_type);
 
     // Hang detection
     void on_dispatch_timeout_detected();
 
-    // Set when a Tensix BRISC is found with a halt record. Until the next init, halt checks throw at once and device
-    // close skips dispatch teardown.
-    bool l1_ecc_halt_detected() const { return l1_ecc_halt_detected_.load(std::memory_order_acquire); }
-    void set_l1_ecc_halt_detected(bool detected) { l1_ecc_halt_detected_.store(detected, std::memory_order_release); }
+    // A device error the open cannot recover from, such as a Tensix BRISC halted on an L1 ECC error. Callable from any
+    // thread. Logs each message and keeps the first; until the next init, waits throw it at once, device close skips
+    // dispatch teardown and the next init tears the context down first.
+    void report_device_error(const std::string& message);
+    bool device_error_detected() const { return device_error_detected_.load(std::memory_order_acquire); }
+    std::string device_error_message() const;
+    void clear_device_error();
 
 private:
     friend class ttsl::Indestructible<MetalContext>;
@@ -281,7 +274,9 @@ private:
     std::mutex dispatch_timeout_detection_mutex_;
     bool dispatch_timeout_detection_processed_ = false;
 
-    std::atomic<bool> l1_ecc_halt_detected_{false};
+    mutable std::mutex device_error_mutex_;
+    std::string device_error_message_;
+    std::atomic<bool> device_error_detected_{false};
 
     // The MetalEnv is normally owned by the user
     // For the legacy code, we will initialize it in the MetalContext constructor and own the env
@@ -314,11 +309,6 @@ private:
     std::unordered_set<InitializerKey> risc_fw_init_done_;
 
     std::unique_ptr<DispatchMemMap> dispatch_mem_map_;
-
-    // We are using a thread_local to allow each thread to have its own command queue id stack.
-    // This not only allows consumers to set active command queue for a thread
-    // but to also easily push/pop ids to temporarily change the current cq id.
-    static thread_local CommandQueueIdStack command_queue_id_stack_for_thread_;
 };
 
 }  // namespace tt::tt_metal

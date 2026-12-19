@@ -6,432 +6,78 @@
 #include <fmt/base.h>
 #include <gtest/gtest.h>
 #include <sys/types.h>
-#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/tilize_utils.hpp>
-#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
-#include <iterator>
-#include <map>
 #include <memory>
-#include <set>
-#include <tuple>
-#include <type_traits>
+#include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/mesh/legacy/device.hpp>
 #include "mesh_dispatch_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/vocabulary/hal_types.hpp>
-#include "hostdevcommon/common_values.hpp"
-#include "hostdevcommon/kernel_structs.h"
 #include <tt-logger/tt-logger.hpp>
 #include "matmul_test_utils.hpp"
 #include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt_stl/span.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/deprecated/tensor.hpp"
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 namespace tt::tt_metal {
 
 using std::vector;
 using namespace tt;
+
 namespace unit_tests_common::matmul::test_matmul_multi_core_multi_dram_in0_mcast_in1_mcast {
 
-std::tuple<
-    distributed::MeshWorkload,
-    tt_metal::KernelHandle,
-    tt_metal::KernelHandle,
-    tt_metal::KernelHandle,
-    tt_metal::KernelHandle,
-    tt_metal::KernelHandle,
-    tt_metal::KernelHandle,
-    uint32_t,
-    uint32_t,
-    uint32_t,
-    uint32_t>
-create_program(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    int start_core_x,
-    int start_core_y,
-    int num_cores_r,
-    int num_cores_c,
-    int /*M*/,
-    int /*N*/,
-    int K,
-    int in0_block_w,
-    int out_subblock_h,
-    int out_subblock_w,
-    int per_core_M,
-    int per_core_N) {
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    distributed::MeshWorkload workload;
-    Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
+using namespace matmul_multi_core;
 
-    uint32_t single_tile_size = 2 * 1024;
-    uint32_t in0_block_tiles = per_core_M * in0_block_w;
-    uint32_t in0_CB_size = in0_block_tiles * 2 * single_tile_size;  // double buffer
-    uint32_t in1_block_tiles = per_core_N * in0_block_w;
-    uint32_t in1_CB_size = in1_block_tiles * 2 * single_tile_size;  // double buffer
-    uint32_t out_CB_tiles = per_core_M * per_core_N;
-    uint32_t out_CB_size = out_CB_tiles * single_tile_size;
-    TT_FATAL(in0_CB_size <= 130 * 1024, "in0_CB_size {} too large", in0_CB_size);
-    TT_FATAL(in1_CB_size <= 130 * 1024, "in1_CB_size {} too large", in1_CB_size);
-    TT_FATAL(out_CB_size <= 540 * 1024, "out_CB_size {} too large", out_CB_size);
+const KernelSpecName READER_IN0_SENDER_IN1_SENDER{"reader_in0_sender_in1_sender"};
+const KernelSpecName READER_IN0_SENDER_IN1_RECEIVER{"reader_in0_sender_in1_receiver"};
+const KernelSpecName READER_IN0_RECEIVER_IN1_SENDER{"reader_in0_receiver_in1_sender"};
+const KernelSpecName READER_IN0_RECEIVER_IN1_RECEIVER{"reader_in0_receiver_in1_receiver"};
+const KernelSpecName WRITER_NOC0{"writer_noc0"};
+const KernelSpecName WRITER_NOC1{"writer_noc1"};
+const SemaphoreSpecName IN0_MCAST_SENDER_SEMAPHORE{"in0_mcast_sender_semaphore"};
+const SemaphoreSpecName IN0_MCAST_RECEIVER_SEMAPHORE{"in0_mcast_receiver_semaphore"};
+const SemaphoreSpecName IN1_MCAST_SENDER_SEMAPHORE{"in1_mcast_sender_semaphore"};
+const SemaphoreSpecName IN1_MCAST_RECEIVER_SEMAPHORE{"in1_mcast_receiver_semaphore"};
 
-    CoreRange all_cores(
-        {(std::size_t)start_core_x, (std::size_t)start_core_y},
-        {(std::size_t)start_core_x + num_cores_c - 1, (std::size_t)start_core_y + num_cores_r - 1});
-
-    CoreRange left_column(
-        {(std::size_t)start_core_x, (std::size_t)start_core_y},
-        {(std::size_t)start_core_x, (std::size_t)start_core_y + num_cores_r - 1});
-
-    CoreRange all_except_left_column(
-        {(std::size_t)start_core_x + 1, (std::size_t)start_core_y},
-        {(std::size_t)start_core_x + num_cores_c - 1, (std::size_t)start_core_y + num_cores_r - 1});
-
-    CoreRange in0_sender_in1_sender(
-        {(std::size_t)start_core_x, (std::size_t)start_core_y}, {(std::size_t)start_core_x, (std::size_t)start_core_y});
-
-    CoreRange in0_sender_in1_receiver(
-        {(std::size_t)start_core_x, (std::size_t)start_core_y + 1},
-        {(std::size_t)start_core_x, (std::size_t)start_core_y + num_cores_r - 1});
-
-    CoreRange in0_receiver_in1_sender(
-        {(std::size_t)start_core_x + 1, (std::size_t)start_core_y},
-        {(std::size_t)start_core_x + num_cores_c - 1, (std::size_t)start_core_y});
-
-    CoreRange in0_receiver_in1_receiver(
-        {(std::size_t)start_core_x + 1, (std::size_t)start_core_y + 1},
-        {(std::size_t)start_core_x + num_cores_c - 1, (std::size_t)start_core_y + num_cores_r - 1});
-
-    uint32_t ouput_cb_index = tt::CBIndex::c_16;
-    uint32_t interm0_cb_index = tt::CBIndex::c_24;
-    std::map<uint8_t, tt::DataFormat> partials_and_out_data_format_spec = {
-        {ouput_cb_index, tt::DataFormat::Float16_b}, {interm0_cb_index, tt::DataFormat::Float16_b}};
-    for (int i = 0; i < num_cores_r; i++) {
-        for (int j = 0; j < num_cores_c; j++) {
-            CoreCoord core = {(std::size_t)start_core_x + j, (std::size_t)start_core_y + i};
-
-            uint32_t src0_cb_index = tt::CBIndex::c_0;
-            uint32_t cb0_tiles = in0_block_tiles * 2;  // double buffer
-            tt_metal::CircularBufferConfig cb_src0_config =
-                tt_metal::CircularBufferConfig(
-                    cb0_tiles * single_tile_size, {{src0_cb_index, tt::DataFormat::Float16_b}})
-                    .set_page_size(src0_cb_index, single_tile_size);
-            tt_metal::CreateCircularBuffer(program_, core, cb_src0_config);
-
-            uint32_t src1_cb_index = tt::CBIndex::c_1;
-            uint32_t cb1_tiles = in1_block_tiles * 2;  // double buffer
-            tt_metal::CircularBufferConfig cb_src1_config =
-                tt_metal::CircularBufferConfig(
-                    cb1_tiles * single_tile_size, {{src1_cb_index, tt::DataFormat::Float16_b}})
-                    .set_page_size(src1_cb_index, single_tile_size);
-            tt_metal::CreateCircularBuffer(program_, core, cb_src1_config);
-
-            CoreRangeSet cores(std::set<CoreRange>{CoreRange(core, core)});
-            tt_metal::CircularBufferConfig cb_output_config =
-                tt_metal::CircularBufferConfig(out_CB_size, partials_and_out_data_format_spec)
-                    .set_page_size(ouput_cb_index, single_tile_size)
-                    .set_page_size(interm0_cb_index, single_tile_size);
-            tt_metal::CreateCircularBuffer(program_, cores, cb_output_config);
-        }
-    }
-
-    std::vector<uint32_t> reader_ss_cta;
-    tt::tt_metal::TensorAccessorArgs::create_dram_interleaved().append_to(reader_ss_cta);
-    tt::tt_metal::TensorAccessorArgs::create_dram_interleaved().append_to(reader_ss_cta);
-    auto mm_reader_kernel_in0_sender_in1_sender = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_matmul_tile_layout_in0_sender_in1_sender.cpp",
-        in0_sender_in1_sender,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_0_default,
-            .compile_args = reader_ss_cta});
-
-    std::vector<uint32_t> reader_sr_cta;
-    tt::tt_metal::TensorAccessorArgs::create_dram_interleaved().append_to(reader_sr_cta);
-    tt::tt_metal::TensorAccessorArgs::create_dram_interleaved().append_to(reader_sr_cta);
-    auto mm_reader_kernel_in0_sender_in1_receiver = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_matmul_tile_layout_in0_sender_in1_receiver.cpp",
-        in0_sender_in1_receiver,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_0_default,
-            .compile_args = reader_sr_cta});
-
-    std::vector<uint32_t> reader_rs_cta;
-    tt::tt_metal::TensorAccessorArgs::create_dram_interleaved().append_to(reader_rs_cta);
-    tt::tt_metal::TensorAccessorArgs::create_dram_interleaved().append_to(reader_rs_cta);
-    auto mm_reader_kernel_in0_receiver_in1_sender = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_matmul_tile_layout_in0_receiver_in1_sender.cpp",
-        in0_receiver_in1_sender,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_1_default,
-            .compile_args = reader_rs_cta});
-
-    std::vector<uint32_t> reader_rr_cta;
-    tt::tt_metal::TensorAccessorArgs::create_dram_interleaved().append_to(reader_rr_cta);
-    tt::tt_metal::TensorAccessorArgs::create_dram_interleaved().append_to(reader_rr_cta);
-    auto mm_reader_kernel_in0_receiver_in1_receiver = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_matmul_tile_layout_in0_receiver_in1_receiver.cpp",
-        in0_receiver_in1_receiver,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_1_default,
-            .compile_args = reader_rr_cta});
-
-    std::vector<uint32_t> writer_cta;
-    tt::tt_metal::TensorAccessorArgs::create_dram_interleaved().append_to(writer_cta);
-    auto unary_writer_kernel_noc0 = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_matmul_tile_layout.cpp",
-        all_except_left_column,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::RISCV_0_default,
-            .compile_args = writer_cta});
-
-    auto unary_writer_kernel_noc1 = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_matmul_tile_layout.cpp",
-        left_column,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::RISCV_1_default,
-            .compile_args = writer_cta});
-
-    int num_blocks = (K / in0_block_w);
-
-    int in0_num_subblocks = (per_core_M / out_subblock_h);
-    int in0_block_num_tiles = out_subblock_h * in0_block_w * in0_num_subblocks;
-    int in0_subblock_num_tiles = out_subblock_h * in0_block_w;
-
-    int in1_num_subblocks = (per_core_N / out_subblock_w);
-    int in1_block_num_tiles = out_subblock_w * in0_block_w * in1_num_subblocks;
-    int in1_per_core_w = out_subblock_w * in1_num_subblocks;
-
-    int out_subblock_num_tiles = out_subblock_h * out_subblock_w;
-
-    vector<uint32_t> compute_kernel_args = {
-        uint(in0_block_w),
-        uint(in0_num_subblocks),
-        uint(in0_block_num_tiles),
-        uint(in0_subblock_num_tiles),
-
-        uint(in1_num_subblocks),
-        uint(in1_block_num_tiles),
-        uint(in1_per_core_w),
-
-        uint(num_blocks),
-
-        uint(out_subblock_h),
-        uint(out_subblock_w),
-        uint(out_subblock_num_tiles)};
-
-    tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/compute/matmul_large_block_zm.cpp",
-        all_cores,
-        tt_metal::ComputeConfig{.compile_args = compute_kernel_args});
-
-    uint32_t in0_mcast_sender_semaphore_id = tt::tt_metal::CreateSemaphore(program_, all_cores, INVALID);
-    uint32_t in0_mcast_receiver_semaphore_id = tt::tt_metal::CreateSemaphore(program_, all_cores, INVALID);
-    uint32_t in1_mcast_sender_semaphore_id = tt::tt_metal::CreateSemaphore(program_, all_cores, INVALID);
-    uint32_t in1_mcast_receiver_semaphore_id = tt::tt_metal::CreateSemaphore(program_, all_cores, INVALID);
-
+NamedArgs sender_mcast_args(const std::string& mcast_in, const McastRect& rect, uint32_t num_dests) {
     return {
-        std::move(workload),
-        mm_reader_kernel_in0_sender_in1_sender,
-        mm_reader_kernel_in0_sender_in1_receiver,
-        mm_reader_kernel_in0_receiver_in1_sender,
-        mm_reader_kernel_in0_receiver_in1_receiver,
-        unary_writer_kernel_noc0,
-        unary_writer_kernel_noc1,
-        in0_mcast_sender_semaphore_id,
-        in0_mcast_receiver_semaphore_id,
-        in1_mcast_sender_semaphore_id,
-        in1_mcast_receiver_semaphore_id};
+        {mcast_in + "_mcast_dest_noc_start_x", (uint32_t)rect.start.x},
+        {mcast_in + "_mcast_dest_noc_start_y", (uint32_t)rect.start.y},
+        {mcast_in + "_mcast_dest_noc_end_x", (uint32_t)rect.end.x},
+        {mcast_in + "_mcast_dest_noc_end_y", (uint32_t)rect.end.y},
+        {mcast_in + "_mcast_num_dests", num_dests},
+    };
 }
 
-bool write_runtime_args_to_device(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    distributed::MeshWorkload& workload,
-    int start_core_x,
-    int start_core_y,
-    int num_cores_r,
-    int num_cores_c,
-    tt_metal::KernelHandle mm_reader_kernel_in0_sender_in1_sender,
-    tt_metal::KernelHandle mm_reader_kernel_in0_sender_in1_receiver,
-    tt_metal::KernelHandle mm_reader_kernel_in0_receiver_in1_sender,
-    tt_metal::KernelHandle mm_reader_kernel_in0_receiver_in1_receiver,
-    tt_metal::KernelHandle unary_writer_kernel_noc0,
-    tt_metal::KernelHandle unary_writer_kernel_noc1,
-    int M,
-    int N,
-    int K,
-    int in0_block_w,
-    int out_subblock_h,
-    int out_subblock_w,
-    int per_core_M,
-    int per_core_N,
-    uint32_t in0_dram_addr,
-    uint32_t in1_dram_addr,
-    uint32_t out_dram_addr,
-    uint32_t in0_mcast_sender_semaphore_id,
-    uint32_t in1_mcast_sender_semaphore_id,
-    uint32_t in0_mcast_receiver_semaphore_id,
-    uint32_t in1_mcast_receiver_semaphore_id) {
-    bool pass = true;
-    uint32_t single_tile_size = 2 * 1024;
-
-    uint32_t dram_buffer_size_act =
-        single_tile_size * M * K;  // num_tiles of FP16_B, hard-coded in the reader/writer kernels
-    uint32_t dram_buffer_size_weights =
-        single_tile_size * K * N;  // num_tiles of FP16_B, hard-coded in the reader/writer kernels
-    uint32_t dram_buffer_size_out =
-        single_tile_size * M * N;  // num_tiles of FP16_B, hard-coded in the reader/writer kernels
-
-    TT_FATAL(
-        in0_dram_addr + dram_buffer_size_act < 1024 * 1024 * 1024,
-        "addr {} + size {} too large",
-        in0_dram_addr,
-        dram_buffer_size_act);
-    TT_FATAL(
-        in1_dram_addr + dram_buffer_size_weights < 1024 * 1024 * 1024,
-        "addr {} + size {} too large",
-        in1_dram_addr,
-        dram_buffer_size_weights);
-    TT_FATAL(
-        out_dram_addr + dram_buffer_size_out < 1024 * 1024 * 1024,
-        "addr {} + size {} too large",
-        out_dram_addr,
-        dram_buffer_size_out);
-
-    for (int core_idx_y = 0; core_idx_y < num_cores_r; core_idx_y++) {
-        for (int core_idx_x = 0; core_idx_x < num_cores_c; core_idx_x++) {
-            CoreCoord core = {(std::size_t)start_core_x + core_idx_x, (std::size_t)start_core_y + core_idx_y};
-            // log_info(LogTest, "Runtime kernel args for core {}, {}", core.x, core.y);
-
-            CoreCoord left_core = {(std::size_t)start_core_x, (std::size_t)core.y};
-            CoreCoord left_core_plus_one = {(std::size_t)start_core_x + 1, (std::size_t)core.y};
-            CoreCoord right_core = {(std::size_t)start_core_x + num_cores_c - 1, (std::size_t)core.y};
-            CoreCoord top_core = {(std::size_t)core.x, (std::size_t)start_core_y};
-            CoreCoord top_core_plus_one = {(std::size_t)core.x, (std::size_t)start_core_y + 1};
-            CoreCoord bottom_core = {(std::size_t)core.x, (std::size_t)start_core_y + num_cores_r - 1};
-
-            auto left_core_physical = mesh_device->worker_core_from_logical_core(left_core);
-            auto left_core_plus_one_physical = mesh_device->worker_core_from_logical_core(left_core_plus_one);
-            auto right_core_physical = mesh_device->worker_core_from_logical_core(right_core);
-            auto top_core_physical = mesh_device->worker_core_from_logical_core(top_core);
-            auto top_core_plus_one_physical = mesh_device->worker_core_from_logical_core(top_core_plus_one);
-            auto bottom_core_physical = mesh_device->worker_core_from_logical_core(bottom_core);
-
-            auto zero_coord = distributed::MeshCoordinate(0, 0);
-            auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-            auto& program_ = workload.get_programs().at(device_range);
-            std::vector<uint32_t> mm_reader_args = {
-                (std::uint32_t)in0_dram_addr,                // in0_tensor_addr
-                (std::uint32_t)K * per_core_M * core_idx_y,  // in0_tensor_start_tile_id
-                (std::uint32_t)1,                            // in0_tensor_stride_w
-                (std::uint32_t)K,                            // in0_tensor_stride_h
-                (std::uint32_t)in0_block_w,                  // in0_tensor_next_block_stride
-
-                (std::uint32_t)in0_block_w,               // in0_block_w
-                (std::uint32_t)per_core_M,                // in0_block_h
-                (std::uint32_t)in0_block_w * per_core_M,  // in0_block_num_tiles
-
-                (std::uint32_t)in1_dram_addr,            // in1_tensor_addr
-                (std::uint32_t)per_core_N * core_idx_x,  // in1_tensor_start_tile_id
-                (std::uint32_t)1,                        // in1_tensor_stride_w
-                (std::uint32_t)N,                        // in1_tensor_stride_h
-                (std::uint32_t)in0_block_w * N,          // in1_tensor_next_block_stride
-
-                (std::uint32_t)per_core_N,                // in1_block_w
-                (std::uint32_t)in0_block_w,               // in1_block_h
-                (std::uint32_t)per_core_N * in0_block_w,  // in1_block_num_tiles
-
-                (std::uint32_t)K / in0_block_w,  // num_blocks
-
-                (std::uint32_t)right_core_physical.x,          // in0_mcast_dest_noc_start_x
-                (std::uint32_t)right_core_physical.y,          // in0_mcast_dest_noc_start_y
-                (std::uint32_t)left_core_plus_one_physical.x,  // in0_mcast_dest_noc_end_x
-                (std::uint32_t)left_core_plus_one_physical.y,  // in0_mcast_dest_noc_end_y
-                (std::uint32_t)(num_cores_c - 1),              // in0_mcast_num_dests
-                (std::uint32_t)left_core_physical.x,           // in0_mcast_sender_noc_x
-                (std::uint32_t)left_core_physical.y,           // in0_mcast_sender_noc_y
-                (std::uint32_t)in0_mcast_sender_semaphore_id,
-                (std::uint32_t)in0_mcast_receiver_semaphore_id,
-
-                (std::uint32_t)bottom_core_physical.x,        // in0_mcast_dest_noc_start_x
-                (std::uint32_t)bottom_core_physical.y,        // in0_mcast_dest_noc_start_y
-                (std::uint32_t)top_core_plus_one_physical.x,  // in0_mcast_dest_noc_end_x
-                (std::uint32_t)top_core_plus_one_physical.y,  // in0_mcast_dest_noc_end_y
-                (std::uint32_t)(num_cores_r - 1),             // in0_mcast_num_dests
-                (std::uint32_t)top_core_physical.x,           // in0_mcast_sender_noc_x
-                (std::uint32_t)top_core_physical.y,           // in0_mcast_sender_noc_y
-                (std::uint32_t)in1_mcast_sender_semaphore_id,
-                (std::uint32_t)in1_mcast_receiver_semaphore_id};
-            std::vector<uint32_t> writer_args = {
-                (std::uint32_t)out_dram_addr,                                              // out_tensor_addr
-                ((std::uint32_t)core_idx_x * per_core_N) + (core_idx_y * per_core_M * N),  // out_tensor_start_tile_id
-                (std::uint32_t)1,                                                          // out_tensor_stride_w
-                (std::uint32_t)N,                                                          // out_tensor_stride_h
-                (std::uint32_t)out_subblock_w,      // out_tensor_next_subblock_stride_w
-                (std::uint32_t)out_subblock_h * N,  // out_tensor_next_subblock_stride_h
-
-                (std::uint32_t)out_subblock_w,                     // out_subblock_w
-                (std::uint32_t)out_subblock_h,                     // out_subblock_h
-                (std::uint32_t)(out_subblock_w * out_subblock_h),  // out_subblocks_w * out_subblocks_h
-                (std::uint32_t)(per_core_N / out_subblock_w),      // out_num_subblocks_w
-                (std::uint32_t)(per_core_M / out_subblock_h),      // out_num_subblocks_h
-            };
-
-            if (core_idx_x == 0 and core_idx_y == 0) {
-                tt_metal::SetRuntimeArgs(
-                    program_, mm_reader_kernel_in0_sender_in1_sender, core, mm_reader_args);      // RISCV_0_default
-                tt_metal::SetRuntimeArgs(program_, unary_writer_kernel_noc1, core, writer_args);  // RISCV_1_default
-            } else if (core_idx_x == 0 and core_idx_y != 0) {
-                tt_metal::SetRuntimeArgs(
-                    program_, mm_reader_kernel_in0_sender_in1_receiver, core, mm_reader_args);    // RISCV_0_default
-                tt_metal::SetRuntimeArgs(program_, unary_writer_kernel_noc1, core, writer_args);  // RISCV_1_default
-            } else if (core_idx_x != 0 and core_idx_y == 0) {
-                tt_metal::SetRuntimeArgs(
-                    program_, mm_reader_kernel_in0_receiver_in1_sender, core, mm_reader_args);    // RISCV_1_default
-                tt_metal::SetRuntimeArgs(program_, unary_writer_kernel_noc0, core, writer_args);  // RISCV_0_default
-            } else {
-                tt_metal::SetRuntimeArgs(
-                    program_, mm_reader_kernel_in0_receiver_in1_receiver, core, mm_reader_args);  // RISCV_1_default
-                tt_metal::SetRuntimeArgs(program_, unary_writer_kernel_noc0, core, writer_args);  // RISCV_0_default
-            }
-        }
-    }
-
-    return pass;
+NamedArgs receiver_mcast_args(const std::string& mcast_in, const CoreCoord& sender) {
+    return {
+        {mcast_in + "_mcast_sender_noc_x", (uint32_t)sender.x},
+        {mcast_in + "_mcast_sender_noc_y", (uint32_t)sender.y},
+    };
 }
 
-bool matmul_multi_core_multi_dram_in0_mcast_in1_mcast(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+NamedArgs concat(NamedArgs a, const NamedArgs& b, const NamedArgs& c) {
+    a.insert(a.end(), b.begin(), b.end());
+    a.insert(a.end(), c.begin(), c.end());
+    return a;
+}
+
+// The first column reads in0 and multicasts it along its row; the first row reads in1 and multicasts it down its
+// column. That gives four reader roles: the corner core sends both, the rest of the first column sends in0 and
+// receives in1, the rest of the first row receives in0 and sends in1, and every other core receives both.
+bool matmul_multi_core_multi_dram_in0_mcast_in1_mcast(
+    tt_metal::MeshDispatchFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     bool pass = true;
+    const auto arch = mesh_device->arch();
     int start_core_x = 0;
     int start_core_y = 0;
     int num_cores_r = mesh_device->compute_with_storage_grid_size().y;
@@ -445,10 +91,6 @@ bool matmul_multi_core_multi_dram_in0_mcast_in1_mcast(const std::shared_ptr<dist
     int in0_block_w = 2;
     int per_core_M = M / num_cores_r;
     int per_core_N = N / num_cores_c;
-    uint32_t single_tile_size = 2 * 1024;
-    uint32_t in0_dram_addr = mesh_device->allocator()->get_base_allocator_addr(tt_metal::HalMemType::DRAM);
-    uint32_t in1_dram_addr = 400 * 1024 * 1024;
-    uint32_t out_dram_addr = 800 * 1024 * 1024;
 
     log_info(LogTest, "Grid size = {}x{}", num_cores_r, num_cores_c);
     log_info(LogTest, "M = {}, N = {}, K = {}", M, N, K);
@@ -471,108 +113,263 @@ bool matmul_multi_core_multi_dram_in0_mcast_in1_mcast(const std::shared_ptr<dist
     SHAPE shape = {1, 1, M * 32, K * 32};
     tt::deprecated::Tensor<bfloat16> tensor = tt::deprecated::initialize_tensor<bfloat16>(
         shape, tt::deprecated::Initialize::RANDOM, 0, 100, std::chrono::system_clock::now().time_since_epoch().count());
-    auto identity = create_identity_matrix(K * 32, N * 32, std::min(K, N) * 32);  // bflaot16 identity
+    auto identity = create_identity_matrix(K * 32, N * 32, std::min(K, N) * 32);  // bfloat16 identity
     auto golden = tt_metal::select_columns(tensor.get_values(), M, K, N);
 
-    auto
-        [workload,
-         mm_reader_kernel_in0_sender_in1_sender,
-         mm_reader_kernel_in0_sender_in1_receiver,
-         mm_reader_kernel_in0_receiver_in1_sender,
-         mm_reader_kernel_in0_receiver_in1_receiver,
-         unary_writer_kernel_noc0,
-         unary_writer_kernel_noc1,
-         in0_mcast_sender_semaphore_id,
-         in0_mcast_receiver_semaphore_id,
-         in1_mcast_sender_semaphore_id,
-         in1_mcast_receiver_semaphore_id] =
-            create_program(
-                mesh_device,
-                start_core_x,
-                start_core_y,
-                num_cores_r,
-                num_cores_c,
-                M,
-                N,
-                K,
-                in0_block_w,
-                out_subblock_h,
-                out_subblock_w,
-                per_core_M,
-                per_core_N);
+    const PerCoreMatmul mm{
+        .per_core_M = per_core_M,
+        .per_core_N = per_core_N,
+        .K = (int)K,
+        .in0_block_w = in0_block_w,
+        .out_subblock_h = out_subblock_h,
+        .out_subblock_w = out_subblock_w};
+
+    // Activation, weights and output tensors: one tile per page, interleaved over all DRAM banks.
+    auto activation_tensor = make_tile_tensor(mesh_device, M * K);
+    auto weight_tensor = make_tile_tensor(mesh_device, K * N);
+    auto out_tensor = make_tile_tensor(mesh_device, M * N);
+
+    CoreRange all_cores(
+        {(std::size_t)start_core_x, (std::size_t)start_core_y},
+        {(std::size_t)start_core_x + num_cores_c - 1, (std::size_t)start_core_y + num_cores_r - 1});
+
+    CoreRange in0_sender_in1_sender(
+        {(std::size_t)start_core_x, (std::size_t)start_core_y}, {(std::size_t)start_core_x, (std::size_t)start_core_y});
+
+    CoreRange in0_sender_in1_receiver(
+        {(std::size_t)start_core_x, (std::size_t)start_core_y + 1},
+        {(std::size_t)start_core_x, (std::size_t)start_core_y + num_cores_r - 1});
+
+    CoreRange in0_receiver_in1_sender(
+        {(std::size_t)start_core_x + 1, (std::size_t)start_core_y},
+        {(std::size_t)start_core_x + num_cores_c - 1, (std::size_t)start_core_y});
+
+    CoreRange in0_receiver_in1_receiver(
+        {(std::size_t)start_core_x + 1, (std::size_t)start_core_y + 1},
+        {(std::size_t)start_core_x + num_cores_c - 1, (std::size_t)start_core_y + num_cores_r - 1});
+
+    // Every reader runs on RISCV_1. The first column (the in0 senders) uses NOC 0 for the reader and NOC 1 for the
+    // writer; every other column uses NOC 1 for the reader and NOC 0 for the writer. The one writer source therefore
+    // appears as two KernelSpecs.
+    const auto reader_processor = tt_metal::DataMovementProcessor::RISCV_1;
+    const auto in0_sender_noc = tt_metal::NOC::RISCV_0_default;
+    const auto in0_receiver_noc = tt_metal::NOC::RISCV_1_default;
+
+    const NamedArgs reader_arg_template = tile_layout_reader_args(mm, N, 0, 0);
+    const NamedArgs writer_arg_template = tile_layout_writer_args(mm, N, 0, 0);
+    const NamedArgs in0_sender_template = sender_mcast_args("in0", McastRect{}, 0);
+    const NamedArgs in0_receiver_template = receiver_mcast_args("in0", CoreCoord{});
+    const NamedArgs in1_sender_template = sender_mcast_args("in1", McastRect{}, 0);
+    const NamedArgs in1_receiver_template = receiver_mcast_args("in1", CoreCoord{});
+
+    const Group<SemaphoreBinding> semaphore_bindings = {
+        {.semaphore_spec_name = IN0_MCAST_SENDER_SEMAPHORE, .accessor_name = "in0_mcast_sender"},
+        {.semaphore_spec_name = IN0_MCAST_RECEIVER_SEMAPHORE, .accessor_name = "in0_mcast_receiver"},
+        {.semaphore_spec_name = IN1_MCAST_SENDER_SEMAPHORE, .accessor_name = "in1_mcast_sender"},
+        {.semaphore_spec_name = IN1_MCAST_RECEIVER_SEMAPHORE, .accessor_name = "in1_mcast_receiver"}};
+    const TensorBinding in0_tensor_binding{.tensor_parameter_name = IN0_TENSOR, .accessor_name = "in0_tensor"};
+    const TensorBinding in1_tensor_binding{.tensor_parameter_name = IN1_TENSOR, .accessor_name = "in1_tensor"};
+
+    // A reader binds only the tensors it reads from DRAM: the ones it sends.
+    auto make_reader_spec = [&](const KernelSpecName& name,
+                                const std::string& role,
+                                NOC noc,
+                                const Group<TensorBinding>& tensor_bindings,
+                                const NamedArgs& in0_mcast_template,
+                                const NamedArgs& in1_mcast_template) {
+        return KernelSpec{
+            .unique_id = name,
+            .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_matmul_tile_layout_" + role + ".cpp",
+            .num_threads = 1,
+            .dfb_bindings = {ProducerOf(IN0_DFB, "in0"), ProducerOf(IN1_DFB, "in1")},
+            .semaphore_bindings = semaphore_bindings,
+            .tensor_bindings = tensor_bindings,
+            .runtime_arg_schema =
+                {.runtime_arg_names = arg_names(concat(reader_arg_template, in0_mcast_template, in1_mcast_template))},
+            .hw_config = make_dm_config(arch, reader_processor, noc),
+        };
+    };
+    auto make_writer_spec = [&](const KernelSpecName& name, NOC noc) {
+        return KernelSpec{
+            .unique_id = name,
+            .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_matmul_tile_layout.cpp",
+            .num_threads = 1,
+            .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
+            .tensor_bindings = {{.tensor_parameter_name = OUT_TENSOR, .accessor_name = "out_tensor"}},
+            .runtime_arg_schema = {.runtime_arg_names = arg_names(writer_arg_template)},
+            .hw_config = make_dm_config(arch, tt_metal::DataMovementProcessor::RISCV_0, noc),
+        };
+    };
+
+    auto make_semaphore_spec = [&](const SemaphoreSpecName& name) {
+        return SemaphoreSpec{.unique_id = name, .target_nodes = all_cores};
+    };
+
+    ProgramSpec spec{
+        .name = "matmul_multi_core_multi_dram_in0_mcast_in1_mcast",
+        .kernels =
+            {make_reader_spec(
+                 READER_IN0_SENDER_IN1_SENDER,
+                 "in0_sender_in1_sender",
+                 in0_sender_noc,
+                 {in0_tensor_binding, in1_tensor_binding},
+                 in0_sender_template,
+                 in1_sender_template),
+             make_reader_spec(
+                 READER_IN0_SENDER_IN1_RECEIVER,
+                 "in0_sender_in1_receiver",
+                 in0_sender_noc,
+                 {in0_tensor_binding},
+                 in0_sender_template,
+                 in1_receiver_template),
+             make_reader_spec(
+                 READER_IN0_RECEIVER_IN1_SENDER,
+                 "in0_receiver_in1_sender",
+                 in0_receiver_noc,
+                 {in1_tensor_binding},
+                 in0_receiver_template,
+                 in1_sender_template),
+             make_reader_spec(
+                 READER_IN0_RECEIVER_IN1_RECEIVER,
+                 "in0_receiver_in1_receiver",
+                 in0_receiver_noc,
+                 {},
+                 in0_receiver_template,
+                 in1_receiver_template),
+             make_writer_spec(WRITER_NOC0, tt_metal::NOC::RISCV_0_default),
+             make_writer_spec(WRITER_NOC1, tt_metal::NOC::RISCV_1_default),
+             make_compute_spec(mm)},
+        .dataflow_buffers = make_dfb_specs(arch, mm),
+        .semaphores =
+            {make_semaphore_spec(IN0_MCAST_SENDER_SEMAPHORE),
+             make_semaphore_spec(IN0_MCAST_RECEIVER_SEMAPHORE),
+             make_semaphore_spec(IN1_MCAST_SENDER_SEMAPHORE),
+             make_semaphore_spec(IN1_MCAST_RECEIVER_SEMAPHORE)},
+        .tensor_parameters =
+            {{.unique_id = IN0_TENSOR, .spec = activation_tensor.tensor.tensor_spec()},
+             {.unique_id = IN1_TENSOR, .spec = weight_tensor.tensor.tensor_spec()},
+             {.unique_id = OUT_TENSOR, .spec = out_tensor.tensor.tensor_spec()}},
+        .work_units =
+            {WorkUnitSpec{
+                 .name = "in0_sender_in1_sender",
+                 .kernels = {READER_IN0_SENDER_IN1_SENDER, WRITER_NOC1, COMPUTE},
+                 .target_nodes = in0_sender_in1_sender},
+             WorkUnitSpec{
+                 .name = "in0_sender_in1_receiver",
+                 .kernels = {READER_IN0_SENDER_IN1_RECEIVER, WRITER_NOC1, COMPUTE},
+                 .target_nodes = in0_sender_in1_receiver},
+             WorkUnitSpec{
+                 .name = "in0_receiver_in1_sender",
+                 .kernels = {READER_IN0_RECEIVER_IN1_SENDER, WRITER_NOC0, COMPUTE},
+                 .target_nodes = in0_receiver_in1_sender},
+             WorkUnitSpec{
+                 .name = "in0_receiver_in1_receiver",
+                 .kernels = {READER_IN0_RECEIVER_IN1_RECEIVER, WRITER_NOC0, COMPUTE},
+                 .target_nodes = in0_receiver_in1_receiver}},
+    };
+    Program program(*mesh_device, spec);
+
+    log_debug(LogTest, "Writing kernel runtime args to device");
+    KernelRunArgs reader_ss_run_args{.kernel = READER_IN0_SENDER_IN1_SENDER};
+    KernelRunArgs reader_sr_run_args{.kernel = READER_IN0_SENDER_IN1_RECEIVER};
+    KernelRunArgs reader_rs_run_args{.kernel = READER_IN0_RECEIVER_IN1_SENDER};
+    KernelRunArgs reader_rr_run_args{.kernel = READER_IN0_RECEIVER_IN1_RECEIVER};
+    KernelRunArgs writer_noc0_run_args{.kernel = WRITER_NOC0};
+    KernelRunArgs writer_noc1_run_args{.kernel = WRITER_NOC1};
+    for (int core_idx_y = 0; core_idx_y < num_cores_r; core_idx_y++) {
+        for (int core_idx_x = 0; core_idx_x < num_cores_c; core_idx_x++) {
+            CoreCoord core = {(std::size_t)start_core_x + core_idx_x, (std::size_t)start_core_y + core_idx_y};
+
+            CoreCoord left_core = {(std::size_t)start_core_x, (std::size_t)core.y};
+            CoreCoord left_core_plus_one = {(std::size_t)start_core_x + 1, (std::size_t)core.y};
+            CoreCoord right_core = {(std::size_t)start_core_x + num_cores_c - 1, (std::size_t)core.y};
+            CoreCoord top_core = {(std::size_t)core.x, (std::size_t)start_core_y};
+            CoreCoord top_core_plus_one = {(std::size_t)core.x, (std::size_t)start_core_y + 1};
+            CoreCoord bottom_core = {(std::size_t)core.x, (std::size_t)start_core_y + num_cores_r - 1};
+
+            auto left_core_physical = mesh_device->worker_core_from_logical_core(left_core);
+            auto left_core_plus_one_physical = mesh_device->worker_core_from_logical_core(left_core_plus_one);
+            auto right_core_physical = mesh_device->worker_core_from_logical_core(right_core);
+            auto top_core_physical = mesh_device->worker_core_from_logical_core(top_core);
+            auto top_core_plus_one_physical = mesh_device->worker_core_from_logical_core(top_core_plus_one);
+            auto bottom_core_physical = mesh_device->worker_core_from_logical_core(bottom_core);
+
+            const bool in0_sender = core_idx_x == 0;
+            const bool in1_sender = core_idx_y == 0;
+            // The NOC this core's reader multicasts on.
+            const NOC reader_noc = in0_sender ? in0_sender_noc : in0_receiver_noc;
+
+            // in0 goes from the first column to the rest of the row, in1 from the first row to the rest of the column.
+            const NamedArgs in0_mcast_args =
+                in0_sender ? sender_mcast_args(
+                                 "in0",
+                                 make_mcast_rect(arch, reader_noc, left_core_plus_one_physical, right_core_physical),
+                                 num_cores_c - 1)
+                           : receiver_mcast_args("in0", left_core_physical);
+            const NamedArgs in1_mcast_args =
+                in1_sender ? sender_mcast_args(
+                                 "in1",
+                                 make_mcast_rect(arch, reader_noc, top_core_plus_one_physical, bottom_core_physical),
+                                 num_cores_r - 1)
+                           : receiver_mcast_args("in1", top_core_physical);
+            const NamedArgs reader_args =
+                concat(tile_layout_reader_args(mm, N, core_idx_x, core_idx_y), in0_mcast_args, in1_mcast_args);
+            const NamedArgs writer_args = tile_layout_writer_args(mm, N, core_idx_x, core_idx_y);
+
+            if (in0_sender && in1_sender) {
+                set_args_for_node(reader_ss_run_args, core, reader_args);
+            } else if (in0_sender) {
+                set_args_for_node(reader_sr_run_args, core, reader_args);
+            } else if (in1_sender) {
+                set_args_for_node(reader_rs_run_args, core, reader_args);
+            } else {
+                set_args_for_node(reader_rr_run_args, core, reader_args);
+            }
+            set_args_for_node(in0_sender ? writer_noc1_run_args : writer_noc0_run_args, core, writer_args);
+        }
+    }
+    ProgramRunArgs params;
+    params.kernel_run_args = {
+        reader_ss_run_args,
+        reader_sr_run_args,
+        reader_rs_run_args,
+        reader_rr_run_args,
+        writer_noc0_run_args,
+        writer_noc1_run_args,
+        KernelRunArgs{.kernel = COMPUTE}};
+    params.tensor_args = {
+        {IN0_TENSOR, ProgramRunArgs::TensorArgument{activation_tensor.tensor}},
+        {IN1_TENSOR, ProgramRunArgs::TensorArgument{weight_tensor.tensor}},
+        {OUT_TENSOR, ProgramRunArgs::TensorArgument{out_tensor.tensor}}};
+    program.set_program_run_args(params);
+    log_debug(LogTest, "Writing kernel runtime args to device complete");
 
     log_debug(LogTest, "Scattering inputs (activation & weights) to dram channels using tiled layout");
     auto activations_tilized = tilize_swizzled(tensor.get_values(), M * 32, K * 32);
     auto activations_tile_layout =
         convert_layout_tile_swizzled_to_tile_nfaces(ttsl::make_const_span(activations_tilized));
     auto activations = pack_bfloat16_vec_into_uint32_vec(activations_tile_layout);
-    pass &= move_tiles_to_dram(*mesh_device, activations, M, K, in0_dram_addr);
+    pass &= move_tiles_to_dram(mesh_device, activations, M, K, activation_tensor.io);
 
     auto identity_tilized = tilize_swizzled(identity, K * 32, N * 32);
     auto weights_tile_layout = convert_layout_tile_swizzled_to_tile_nfaces(ttsl::make_const_span(identity_tilized));
     auto weights = pack_bfloat16_vec_into_uint32_vec(weights_tile_layout);
-    pass &= move_tiles_to_dram(*mesh_device, weights, K, N, in1_dram_addr);
+    pass &= move_tiles_to_dram(mesh_device, weights, K, N, weight_tensor.io);
     log_debug(LogTest, "Copying inputs to dram complete");
-
-    log_debug(LogTest, "Writing kernel runtime args to device");
-
-    pass &= write_runtime_args_to_device(
-        mesh_device,
-        workload,
-        start_core_x,
-        start_core_y,
-        num_cores_r,
-        num_cores_c,
-        mm_reader_kernel_in0_sender_in1_sender,
-        mm_reader_kernel_in0_sender_in1_receiver,
-        mm_reader_kernel_in0_receiver_in1_sender,
-        mm_reader_kernel_in0_receiver_in1_receiver,
-        unary_writer_kernel_noc0,
-        unary_writer_kernel_noc1,
-        M,
-        N,
-        K,
-        in0_block_w,
-        out_subblock_h,
-        out_subblock_w,
-        per_core_M,
-        per_core_N,
-        in0_dram_addr,
-        in1_dram_addr,
-        out_dram_addr,
-        in0_mcast_sender_semaphore_id,
-        in1_mcast_sender_semaphore_id,
-        in0_mcast_receiver_semaphore_id,
-        in1_mcast_receiver_semaphore_id);
-    log_debug(LogTest, "Writing kernel runtime args to device complete");
 
     log_debug(LogTest, "Running Matmul {} core test", num_cores_r * num_cores_c);
 
-    auto& cq = mesh_device->mesh_command_queue();
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
+    distributed::MeshWorkload workload;
+    auto zero_coord = distributed::MeshCoordinate(0, 0);
+    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+    workload.add_program(device_range, std::move(program));
+    fixture->RunProgram(mesh_device, workload);
     log_debug(LogTest, "Matmul test done");
 
     log_debug(LogTest, "Gathering data back from dram and checking against golden");
-
-    for (int i = 0; i < M; i++) {
-        auto row = tt_metal::get_row_slice(golden, M, i, M * 32, N * 32);
-        for (int j = 0; j < N; j++) {
-            auto golden_tile = tt_metal::get_col_slice(row, N, j, 32, N * 32);
-            int tile_id = (i * N) + j;
-            int dram_bank = tile_id % mesh_device->num_dram_channels();
-            uint32_t dram_address = ((tile_id / mesh_device->num_dram_channels()) * single_tile_size) + out_dram_addr;
-            std::vector<uint32_t> result_vec;
-            slow_dispatch::ReadFromDRAMChannel(*mesh_device, dram_bank, dram_address, single_tile_size, result_vec);
-            auto result_bfp16 = unpack_uint32_vec_into_bfloat16_vec(result_vec);
-            auto result_flat_layout =
-                convert_layout_tile_nfaces_to_tile_swizzled(ttsl::make_const_span(result_bfp16));
-
-            // log_info(LogTest, "Tile id {} on dram bank {}, address {}", tile_id, dram_bank, dram_address);
-            // print_vec_of_bfloat16(result_flat_layout, 1, "Result - tile#" + std::to_string(tile_id));
-            pass &= (golden_tile == result_flat_layout);
-        }
-    }
+    vector<uint32_t> result;
+    fixture->ReadBuffer(mesh_device, out_tensor.io, result);
+    pass &= tile_layout_output_matches_golden(result, golden, M, N);
     log_debug(LogTest, "Golden check complete");
     return pass;
 }
@@ -580,13 +377,18 @@ bool matmul_multi_core_multi_dram_in0_mcast_in1_mcast(const std::shared_ptr<dist
 }  // namespace unit_tests_common::matmul::test_matmul_multi_core_multi_dram_in0_mcast_in1_mcast
 
 TEST_F(MeshDispatchFixture, TensixMatmulMultiCoreMultiDRAMIn0MCastIn1MCast) {
-    if (!getenv("TT_METAL_SLOW_DISPATCH_MODE")) {
-        log_info(tt::LogTest, "This test is only supported in slow dispatch mode");
-        GTEST_SKIP();
+    if (!this->IsSlowDispatch()) {
+        GTEST_SKIP() << "This test is only supported in slow dispatch mode";
+    }
+    const CoreCoord grid = devices_.at(0)->compute_with_storage_grid_size();
+    if (grid.x < 2 || grid.y < 2) {
+        GTEST_SKIP() << "Needs a compute grid of at least 2x2 (in0 is multicast along rows and in1 down columns, with "
+                        "all four sender/receiver reader roles); this device has "
+                     << grid.x << "x" << grid.y;
     }
     for (const auto& device : devices_) {
         ASSERT_TRUE(unit_tests_common::matmul::test_matmul_multi_core_multi_dram_in0_mcast_in1_mcast::
-                        matmul_multi_core_multi_dram_in0_mcast_in1_mcast(device));
+                        matmul_multi_core_multi_dram_in0_mcast_in1_mcast(this, device));
     }
 }
 

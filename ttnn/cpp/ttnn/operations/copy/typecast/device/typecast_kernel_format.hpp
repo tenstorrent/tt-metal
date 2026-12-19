@@ -11,16 +11,20 @@
 namespace ttnn::prim {
 
 // The typecast compute kernel takes the input and output formats as template arguments and casts them to the
-// DataFormat of the architecture it compiles for. On Quasar the codes of MxInt8, MxInt4 and MxInt2 differ from the
-// host enumerators (host 12, 16, 17; Quasar 2, 3, 11, tensix_types.h). Passed as host values they name other
-// formats (host MxInt4 = 16 is Quasar Fp8P, host MxInt2 = 17 is Quasar UInt8) or none (12), so the kernel would
-// not treat the tensor as MX. The other MX formats (MxFp8R/P, MxFp6R/P, MxFp4) have the same code on both sides.
+// DataFormat of the architecture it compiles for. On Quasar some host enumerators differ from the hardware codes
+// (tensix_types.h): passed as host values they name another format or none, e.g. host UInt8 = 30 is no Quasar
+// format, and host MxInt4 = 16 is Quasar Fp8P. The JIT remaps the DFB formats with host_data_format_to_hw
+// (tt_metal/impl/data_format/hw_data_format.cpp), which ttnn cannot include; keep this table in sync with it.
 inline std::uint32_t typecast_kernel_data_format(tt::DataFormat format, bool is_quasar) {
     if (is_quasar) {
         switch (format) {
+            case tt::DataFormat::Int16: return 9;
+            case tt::DataFormat::MxFp4_2x_B: return 24;
             case tt::DataFormat::MxInt8: return 2;
             case tt::DataFormat::MxInt4: return 3;
             case tt::DataFormat::MxInt2: return 11;
+            case tt::DataFormat::UInt8: return 17;
+            case tt::DataFormat::Fp8_e4m3: return 16;
             default: break;
         }
     }

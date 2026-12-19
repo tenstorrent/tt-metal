@@ -23,7 +23,6 @@ void kernel_main() {
     Semaphore<> reduce_sender_sem(sem::reduce_sender);
     DataflowBuffer dfb_ex_global_obj(dfb::ex_global);
 
-    reduce_sender_sem.set(INVALID);
     dfb_ex_global_obj.reserve_back(stats_tiles * block_h);
     reduce_sender_sem.wait(VALID);
     dfb_ex_global_obj.push_back(stats_tiles * block_h);

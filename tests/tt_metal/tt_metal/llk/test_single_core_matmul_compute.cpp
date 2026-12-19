@@ -19,6 +19,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include <tuple>
+#include <algorithm>
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/data_formats/bfloat8.hpp>
@@ -235,9 +237,16 @@ struct OperandStimulus {
     std::vector<float> floats;
 };
 
-OperandStimulus make_operand_stimulus(tt::DataFormat fmt, std::uint32_t tile_count, std::uint32_t seed) {
+OperandStimulus make_operand_stimulus(
+    tt::DataFormat fmt, std::uint32_t tile_count, std::uint32_t seed, std::uint32_t tile_hw = tt::constants::TILE_HW) {
+    // Bfp8_b and MxFp4 pack in 32x32 blocks; only element formats support other tile sizes.
+    TT_FATAL(
+        tile_hw == tt::constants::TILE_HW || fmt == tt::DataFormat::Float16_b || fmt == tt::DataFormat::Fp8_e4m3,
+        "make_operand_stimulus: tile_hw {} needs an element format, got {}",
+        tile_hw,
+        static_cast<int>(fmt));
     constexpr float rng = 1.0f;
-    const size_t num_elements = tt::constants::TILE_HW * tile_count;
+    const size_t num_elements = tile_hw * tile_count;
     OperandStimulus out;
     if (fmt == tt::DataFormat::Fp8_e4m3) {
         out.packed = generate_packed_uniform_random_vector<std::uint32_t, float8_e4m3>(
@@ -282,9 +291,15 @@ OperandStimulus make_operand_stimulus(tt::DataFormat fmt, std::uint32_t tile_cou
 }
 
 MatmulStimulus make_matmul_stimulus(
-    tt::DataFormat in0_fmt, tt::DataFormat in1_fmt, std::uint32_t M, std::uint32_t K, std::uint32_t N) {
-    OperandStimulus a = make_operand_stimulus(in0_fmt, M * K, /*seed=*/0);
-    OperandStimulus b = make_operand_stimulus(in1_fmt, K * N, /*seed=*/1);
+    tt::DataFormat in0_fmt,
+    tt::DataFormat in1_fmt,
+    std::uint32_t M,
+    std::uint32_t K,
+    std::uint32_t N,
+    std::uint32_t in0_tile_hw = tt::constants::TILE_HW,
+    std::uint32_t in1_tile_hw = tt::constants::TILE_HW) {
+    OperandStimulus a = make_operand_stimulus(in0_fmt, M * K, /*seed=*/0, in0_tile_hw);
+    OperandStimulus b = make_operand_stimulus(in1_fmt, K * N, /*seed=*/1, in1_tile_hw);
     MatmulStimulus out;
     out.packed_input0 = std::move(a.packed);
     out.packed_input1 = std::move(b.packed);
@@ -364,7 +379,7 @@ bool single_tile_matmul(
     const std::uint32_t in1_tile_size = tt::tile_size(in1_fmt);
     const std::uint32_t out_tile_size = tt::tile_size(out_fmt);
 
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
@@ -516,7 +531,7 @@ bool single_block_matmul(
     ////////////////////////////////////////////////////////////////////////////
     //                      Application Setup
     ////////////////////////////////////////////////////////////////////////////
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
@@ -676,7 +691,7 @@ bool blocked_matmul(const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     ////////////////////////////////////////////////////////////////////////////
     //                      Application Setup
     ////////////////////////////////////////////////////////////////////////////
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
@@ -972,16 +987,66 @@ bool blocked_matmul(const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     return pass;
 }
 
-// MOP-less matmul (issue #52329): out[rt x ct] = in0[rt x kt] * in1[kt x ct] in one dest acquire.
+// Resident-block matmul: out[rt x ct] = in0[rt x kt] * in1[kt x ct] in one dest acquire, through
+// the MOP-less (issue #52329) or the regular kernel.
 struct MatmulConfig {
     std::uint32_t rt_dim = 1;
     std::uint32_t ct_dim = 1;
     std::uint32_t kt_dim = 1;
     MathFidelity math_fidelity = MathFidelity::LoFi;
+    // {rows, cols} of one in0 / in1 tile; the output tile is in0 rows x in1 cols.
+    std::array<std::uint32_t, 2> in0_tile = {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH};
+    std::array<std::uint32_t, 2> in1_tile = {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH};
+    bool no_mop = true;  // false: the regular (MOP) matmul_block kernel
 };
 
-void run_matmul_no_mop(const std::shared_ptr<distributed::MeshDevice>& mesh_device, const MatmulConfig& test_config) {
-    auto& cq = mesh_device->mesh_command_queue();
+// Face-major offset of (row, col) in one rows x cols tile: faces of min(rows, 16) x 16, row-major,
+// the dense layout the unpacker reads and the packer writes for tiny tiles.
+inline std::size_t tile_face_major_index(std::uint32_t row, std::uint32_t col, std::uint32_t rows, std::uint32_t cols) {
+    constexpr std::uint32_t face_cols = tt::constants::FACE_WIDTH;
+    const std::uint32_t face_rows = std::min<std::uint32_t>(rows, tt::constants::FACE_HEIGHT);
+    const std::uint32_t face = (row / face_rows) * (cols / face_cols) + col / face_cols;
+    return face * face_rows * face_cols + (row % face_rows) * face_cols + col % face_cols;
+}
+
+// Host matmul over face-major tiles of any supported shape: in0 is M x K tiles of in0_tile,
+// in1 is K x N tiles of in1_tile, the output is M x N tiles of in0 rows x in1 cols.
+std::vector<float> make_matmul_golden_tiled(
+    const std::vector<float>& in0,
+    const std::vector<float>& in1,
+    std::uint32_t M,
+    std::uint32_t K,
+    std::uint32_t N,
+    std::array<std::uint32_t, 2> in0_tile,
+    std::array<std::uint32_t, 2> in1_tile) {
+    const std::uint32_t a_rows = in0_tile[0], a_cols = in0_tile[1];  // a_cols == in1 tile rows
+    const std::uint32_t b_rows = in1_tile[0], b_cols = in1_tile[1];
+    const std::size_t a_size = a_rows * a_cols, b_size = b_rows * b_cols, o_size = a_rows * b_cols;
+    std::vector<float> out(M * N * o_size, 0.0f);
+    for (std::uint32_t mt = 0; mt < M; mt++) {
+        for (std::uint32_t nt = 0; nt < N; nt++) {
+            for (std::uint32_t y = 0; y < a_rows; y++) {
+                for (std::uint32_t x = 0; x < b_cols; x++) {
+                    float acc = 0.0f;
+                    for (std::uint32_t kt = 0; kt < K; kt++) {
+                        const std::size_t a_off = (mt * K + kt) * a_size;
+                        const std::size_t b_off = (kt * N + nt) * b_size;
+                        for (std::uint32_t z = 0; z < a_cols; z++) {
+                            acc += in0[a_off + tile_face_major_index(y, z, a_rows, a_cols)] *
+                                   in1[b_off + tile_face_major_index(z, x, b_rows, b_cols)];
+                        }
+                    }
+                    out[(mt * N + nt) * o_size + tile_face_major_index(y, x, a_rows, b_cols)] = acc;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+void run_matmul_block_resident(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device, const MatmulConfig& test_config) {
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
@@ -995,30 +1060,40 @@ void run_matmul_no_mop(const std::shared_ptr<distributed::MeshDevice>& mesh_devi
     const std::uint32_t in0_num_tiles = rt_dim * kt_dim;
     const std::uint32_t in1_num_tiles = kt_dim * ct_dim;
     const std::uint32_t out_num_tiles = rt_dim * ct_dim;
-    const std::uint32_t single_tile_size = tt::constants::TILE_HW * sizeof(bfloat16);
+    const auto in0_tile = test_config.in0_tile;
+    const auto in1_tile = test_config.in1_tile;
+    const std::array<std::uint32_t, 2> out_tile = {in0_tile[0], in1_tile[1]};
+    const std::uint32_t in0_tile_size = in0_tile[0] * in0_tile[1] * sizeof(bfloat16);
+    const std::uint32_t in1_tile_size = in1_tile[0] * in1_tile[1] * sizeof(bfloat16);
+    const std::uint32_t out_tile_size = out_tile[0] * out_tile[1] * sizeof(bfloat16);
 
     log_info(
         tt::LogTest,
-        "Testing matmul_block_no_mop rt_dim={} ct_dim={} kt_dim={} fidelity={}",
+        "Testing matmul_block{} rt_dim={} ct_dim={} kt_dim={} in0={}x{} in1={}x{} fidelity={}",
+        test_config.no_mop ? "_no_mop" : "",
         rt_dim,
         ct_dim,
         kt_dim,
+        in0_tile[0],
+        in0_tile[1],
+        in1_tile[0],
+        in1_tile[1],
         static_cast<int>(test_config.math_fidelity));
 
     // One page per buffer, not one per tile: the reader and writer kernels walk a single DRAM bank
-    // linearly (one bank_id, the address advancing by a tile per transfer), and a page-per-tile
+    // linearly (one bank_id, the address advancing by one operand tile per transfer), and a page-per-tile
     // buffer is interleaved across the channels, so tile k would be fetched from page
     // k * num_banks and the walk would leave that bank's share of the buffer part way through.
-    auto make_dram = [&](std::uint32_t num_tiles) {
-        const std::uint32_t buffer_size = single_tile_size * num_tiles;
+    auto make_dram = [&](std::uint32_t num_tiles, std::uint32_t tile_size) {
+        const std::uint32_t buffer_size = tile_size * num_tiles;
         distributed::DeviceLocalBufferConfig dram_config{
             .page_size = buffer_size, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
         distributed::ReplicatedBufferConfig cfg{.size = buffer_size};
         return distributed::MeshBuffer::create(cfg, dram_config, mesh_device.get());
     };
-    auto in0_dram = make_dram(in0_num_tiles);
-    auto in1_dram = make_dram(in1_num_tiles);
-    auto out_dram = make_dram(out_num_tiles);
+    auto in0_dram = make_dram(in0_num_tiles, in0_tile_size);
+    auto in1_dram = make_dram(in1_num_tiles, in1_tile_size);
+    auto out_dram = make_dram(out_num_tiles, out_tile_size);
 
     KernelSpec::CompilerOptions::Defines defines_vec;
     defines_vec.emplace("RT_DIM", std::to_string(rt_dim));
@@ -1032,19 +1107,24 @@ void run_matmul_no_mop(const std::shared_ptr<distributed::MeshDevice>& mesh_devi
     const KernelSpecName WRITER{"writer"};
     const KernelSpecName COMPUTE{"compute"};
 
-    auto make_dfb = [&](const DFBSpecName& name, std::uint32_t num_entries) {
+    auto make_dfb = [&](const DFBSpecName& name,
+                        std::uint32_t num_entries,
+                        std::uint32_t tile_size,
+                        std::array<std::uint32_t, 2> tile) {
         return DataflowBufferSpec{
             .unique_id = name,
-            .entry_size = single_tile_size,
+            .entry_size = tile_size,
             .num_entries = num_entries,
             .data_format_metadata = tt::DataFormat::Float16_b,
+            .tile_format_metadata = tt_metal::Tile({tile[0], tile[1]}),
         };
     };
-    // One matmul_block_no_mop call indexes a rt_dim x 1 slice of in0 and a 1 x ct_dim slice of in1 off
-    // the read pointer within a single dest acquire, so both operands must be fully resident.
-    DataflowBufferSpec inp0_dfb_spec = make_dfb(INP0_DFB, in0_num_tiles);
-    DataflowBufferSpec inp1_dfb_spec = make_dfb(INP1_DFB, in1_num_tiles);
-    DataflowBufferSpec out_dfb_spec = make_dfb(OUT_DFB, out_num_tiles);
+
+    // One matmul_block call indexes a rt_dim x 1 slice of in0 and a 1 x ct_dim slice of in1 off the
+    // read pointer within a single dest acquire, so both operands must be fully resident.
+    DataflowBufferSpec inp0_dfb_spec = make_dfb(INP0_DFB, in0_num_tiles, in0_tile_size, in0_tile);
+    DataflowBufferSpec inp1_dfb_spec = make_dfb(INP1_DFB, in1_num_tiles, in1_tile_size, in1_tile);
+    DataflowBufferSpec out_dfb_spec = make_dfb(OUT_DFB, out_num_tiles, out_tile_size, out_tile);
 
     // Quasar drives dataflow through the Gen2 config and takes its DFB sync explicitly
     DataMovementHardwareConfig reader_hw_config;
@@ -1118,7 +1198,8 @@ void run_matmul_no_mop(const std::shared_ptr<distributed::MeshDevice>& mesh_devi
 
     KernelSpec compute_spec{
         .unique_id = COMPUTE,
-        .source = "tests/tt_metal/tt_metal/test_kernels/compute/matmul_no_mop.cpp",
+        .source = test_config.no_mop ? "tests/tt_metal/tt_metal/test_kernels/compute/matmul_no_mop.cpp"
+                                     : "tests/tt_metal/tt_metal/test_kernels/compute/matmul_block_resident.cpp",
         .num_threads = 1,
         .compiler_options = {.defines = defines_vec},
         .dfb_bindings =
@@ -1144,12 +1225,12 @@ void run_matmul_no_mop(const std::shared_ptr<distributed::MeshDevice>& mesh_devi
     };
 
     WorkUnitSpec wu{
-        .name = "main",
+        .name = test_config.no_mop ? "single_core_matmul_no_mop" : "single_core_matmul_block_resident",
         .kernels = {READER, WRITER, COMPUTE},
         .target_nodes = node,
     };
     ProgramSpec spec{
-        .name = "single_core_matmul_no_mop",
+        .name = test_config.no_mop ? "single_core_matmul_no_mop" : "single_core_matmul_block_resident",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {inp0_dfb_spec, inp1_dfb_spec, out_dfb_spec},
         .work_units = {wu},
@@ -1184,11 +1265,18 @@ void run_matmul_no_mop(const std::shared_ptr<distributed::MeshDevice>& mesh_devi
     };
     program_run.set_program_run_args(params);
 
-    // make_operand_stimulus emits face-major tile order, which is the DRAM page order the reader
-    // streams and the order make_matmul_golden indexes, so no tilize/untilize round trip is needed.
-    MatmulStimulus stimulus = make_matmul_stimulus(tt::DataFormat::Float16_b, rt_dim, kt_dim, ct_dim);
+    // streams and the order make_matmul_golden_tiled indexes (face-major per operand tile shape), so no
+    // tilize/untilize round trip is needed.
+    MatmulStimulus stimulus = make_matmul_stimulus(
+        tt::DataFormat::Float16_b,
+        tt::DataFormat::Float16_b,
+        rt_dim,
+        kt_dim,
+        ct_dim,
+        in0_tile[0] * in0_tile[1],
+        in1_tile[0] * in1_tile[1]);
     std::vector<float> golden_floats =
-        make_matmul_golden(stimulus.in0_floats, stimulus.in1_floats, rt_dim, kt_dim, ct_dim);
+        make_matmul_golden_tiled(stimulus.in0_floats, stimulus.in1_floats, rt_dim, kt_dim, ct_dim, in0_tile, in1_tile);
 
     distributed::WriteShard(cq, in0_dram, stimulus.packed_input0, zero_coord);
     distributed::WriteShard(cq, in1_dram, stimulus.packed_input1, zero_coord);
@@ -1213,23 +1301,41 @@ void run_matmul_no_mop(const std::shared_ptr<distributed::MeshDevice>& mesh_devi
     ASSERT_TRUE(pass);
 }
 
-}  // namespace unit_tests::compute::matmul
-
-// Compute-layer coverage: experimental MOP-less matmul (issue #52329). Ordered so the first
-// failure localises: 1x1x1 is a single tile through init + execute, kt_dim>1 adds dest
-// accumulation across inner steps, rt/ct > 1 adds the block reuse walk.
-TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixTestSingleCoreComputeMatmulNoMop) {
-    using unit_tests::compute::matmul::MatmulConfig;
-    const std::vector<MatmulConfig> cases = {
-        {.rt_dim = 1, .ct_dim = 1, .kt_dim = 1},
-        {.rt_dim = 1, .ct_dim = 1, .kt_dim = 2},
-        {.rt_dim = 2, .ct_dim = 2, .kt_dim = 1},
-        {.rt_dim = 2, .ct_dim = 2, .kt_dim = 2},
+// in0/in1 shape pairs validate_matmul_tensor_shapes_ accepts, incl. Blackhole custom_mm's 1/8x32 in0
+// with 32x32 and 32x16 in1.
+std::vector<std::pair<std::array<std::uint32_t, 2>, std::array<std::uint32_t, 2>>> tiny_matmul_shapes() {
+    return {
+        {{32, 32}, {32, 32}},
+        {{1, 32}, {32, 32}},
+        {{8, 32}, {32, 16}},
+        {{16, 16}, {16, 16}},
+        {{32, 16}, {16, 32}},
     };
-    for (const auto& cfg : cases) {
-        unit_tests::compute::matmul::run_matmul_no_mop(this->devices_.at(0), cfg);
+}
+
+// (rt, ct, kt): one tile; K accumulation; a block with no K accumulation; reuse_a over several output tiles; !reuse_a.
+void run_tiny_matmul(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    std::array<std::uint32_t, 2> in0_tile,
+    std::array<std::uint32_t, 2> in1_tile,
+    bool no_mop) {
+    const std::vector<std::array<std::uint32_t, 3>> dims = {
+        {1, 1, 1}, {1, 1, 2}, {2, 2, 1}, {2, 2, 2}, {2, 4, 2}, {4, 2, 2}};
+    for (const auto& [rt, ct, kt] : dims) {
+        run_matmul_block_resident(
+            mesh_device,
+            MatmulConfig{
+                .rt_dim = rt,
+                .ct_dim = ct,
+                .kt_dim = kt,
+                .in0_tile = in0_tile,
+                .in1_tile = in1_tile,
+                .no_mop = no_mop,
+            });
     }
 }
+
+}  // namespace unit_tests::compute::matmul
 
 TEST_F(LLKMeshDeviceFixture, TensixTestSingleCoreSingleTileComputeMatmul) {
     if (arch_ == tt::ARCH::QUASAR) {
@@ -1427,4 +1533,31 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixMatmulBlockIdFreeGolden) {
     EXPECT_TRUE(check_pcc(result_floats, golden, /*min_pcc=*/0.99));
 }
 
+// Tiny tiles through the Compute API: the operand shapes come from the DFB tile metadata.
+// One test per shape pair and kernel (false = MOP, true = no-MOP).
+class MatmulTinyTilesFixture
+    : public LLKQuasarMeshDeviceSingleCardFixture,
+      public ::testing::WithParamInterface<
+          std::tuple<std::pair<std::array<std::uint32_t, 2>, std::array<std::uint32_t, 2>>, bool>> {};
+
+TEST_P(MatmulTinyTilesFixture, TensixTestSingleCoreComputeMatmulTinyTiles) {
+    const auto& [shapes, no_mop] = GetParam();
+    unit_tests::compute::matmul::run_tiny_matmul(this->devices_.at(0), shapes.first, shapes.second, no_mop);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Quasar,
+    MatmulTinyTilesFixture,
+    ::testing::Combine(::testing::ValuesIn(unit_tests::compute::matmul::tiny_matmul_shapes()), ::testing::Bool()),
+    [](const ::testing::TestParamInfo<MatmulTinyTilesFixture::ParamType>& info) {
+        const auto& shapes = std::get<0>(info.param);
+        const bool no_mop = std::get<1>(info.param);
+        return fmt::format(
+            "in0_{}x{}_in1_{}x{}_{}",
+            shapes.first[0],
+            shapes.first[1],
+            shapes.second[0],
+            shapes.second[1],
+            no_mop ? "nomop" : "mop");
+    });
 }  // namespace tt::tt_metal

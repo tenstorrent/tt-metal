@@ -10,7 +10,8 @@ axis, keeps its Shard elsewhere and holds the mean of the per-device gradients. 
 overload, which runs the same loop as the ParallelismContext one without a context to set up per mesh.
 
 The Llama tests check which gradients ``ttml.sync_gradients`` reduces, and over which axes, under TP, SP (each with
-and without LoRA) and FSDP.
+and without LoRA) and FSDP, and, with LoRA under TP and SP, that ``SFTTrainer`` clips them after the sync, by the norm
+of the whole model.
 
 Each mesh fixture is module-scoped and reopens the device, so each mesh has its own class, in fixture order. DP x TP
 and HSDP on a ``[2, 2]`` are in test_sync_gradients_placements_2x2.py.
@@ -42,6 +43,7 @@ from sync_gradients_placements_common import (
     _placements,
     _reduce_set,
     _shards,
+    assert_sft_trainer_clips_by_whole_model_norm,
     assert_sync_reduces_exactly,
     is_sharded_on_axis,
     llama_backward,
@@ -85,6 +87,12 @@ LLAMA_FSDP_CASES = {
     "fsdp": ([], []),
     "fsdp-replicated-norms": (FSDP_REPLICATED_NORMS, [NORMS]),
 }
+
+# The clipping tests need a case where a clip before the sync would take another norm on some device, by more than
+# 2 * CLIP_RTOL. With LoRA the summed gradients (lora_A, and lora_B under SP) move a device's norm by about 8-18%; the
+# norms' partial gradients alone (sp) and the FSDP-replicated norms move it by under 0.1%, and tp and fsdp sum or
+# average nothing.
+CLIP_TP_CASES = ["tp-lora", "sp-lora"]
 
 
 # --- TP on [1, 2] ("dp", "tp") ----------------------------------------------------------------------------------
@@ -210,6 +218,13 @@ class TestTP:
         params = model.parameters()
         llama_backward(model, ())
         assert_sync_reduces_exactly(params, reductions_by_rule(params, [("tp", "sum", p) for p in summed]))
+
+    @pytest.mark.parametrize("case", CLIP_TP_CASES)
+    def test_sft_trainer_clips_by_the_whole_model_norm(self, tp_mesh, case):
+        """LoRA's partial gradients (the column-parallel lora_A; under SP also the row-parallel lora_B and the norms)
+        must be summed by the sync before the clip, or each device would take a different norm."""
+        strategy, lora, _ = LLAMA_TP_CASES[case]
+        assert_sft_trainer_clips_by_whole_model_norm(tiny_llama(strategy, lora=lora), ())
 
 
 # --- FSDP on [1, 2] ("dp", "fsdp") ------------------------------------------------------------------------------

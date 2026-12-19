@@ -3,6 +3,9 @@
 ## Overview
 This repository contains a high-performance training framework developed in C++ designed to efficiently leverage the computational capabilities of Tenstorrent hardware. The framework is optimized to accelerate model training tasks, providing a seamless interface for training deep learning models on Tenstorrent's advanced hardware architecture.
 
+## Supported hardware
+tt-train supports Blackhole only: P100, P150 and P300 cards, LoudBox, QuietBox and Galaxy. Wormhole is not supported. tt-train's CI runs on Blackhole only, and some of its kernels, such as the fused SwiGLU backward, build only for Blackhole.
+
 # Prerequisites
 
 tt-train is built as part of tt-metal. Before building, ensure you have:
@@ -61,24 +64,13 @@ Training loss example from [wandb project](https://wandb.ai/tenstorrent-ml/tt_tr
 More information on available configuration options can be found in the [configs directory](configs/README.md).
 
 ### Nightly only tests
-Most TT-Train nightly tests are gtests whose names contain `NIGHTLY_` (for
-example SDPA, MoE, and optimizer tests). They run in the Blackhole nightly legs
-via `--gtest_filter=*NIGHTLY_*` in `tests/pipeline_reorg/train_unit_tests.yaml`,
-with no Wormhole-specific gate.
+TT-Train nightly tests are gtests whose names contain `NIGHTLY_` (for example
+SDPA, MoE, and optimizer tests). They run in the Blackhole nightly legs via
+`--gtest_filter=*NIGHTLY_*` in `tests/pipeline_reorg/train_unit_tests.yaml`.
 
-The nano_gpt nightly tests in `tt-train/tests/model/nano_gpt_test.cpp` are an
-exception: they run only on Wormhole B0 when **both** are true (currently
-disabled; see [issue #37337](https://github.com/tenstorrent/tt-metal/issues/37337)):
-
-- `is_nigthly_tt_train_tests_enabled` is set to `true` in `nano_gpt_test.cpp`
-  (spelling matches the source constant)
-- `ENABLE_NIGHTLY_TT_TRAIN_TESTS` is set in the environment (for example
-  `ENABLE_NIGHTLY_TT_TRAIN_TESTS=1`)
-
-If CI fails but local runs pass, confirm both conditions (for nano_gpt) or the
-gtest filter and SKU (for other `NIGHTLY_` tests) before changing expected values
-or thresholds. To run them in GitHub Actions, search for `Nightly tt-metal L2
-tests`.
+If CI fails but local runs pass, confirm the gtest filter and SKU before changing
+expected values or thresholds. To run them in GitHub Actions, search for
+`Nightly tt-metal L2 tests`.
 
 ### wandb support
 The NanoGPT example (Python `train.py`) does not log to wandb and has no wandb flag. Built-in wandb logging is available only in the GRPO trainer (`report_to="wandb"`); see [GRPO_TRAINER.md](docs/GRPO_TRAINER.md).

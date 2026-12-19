@@ -746,6 +746,7 @@ def sfpu_binary(
         "test_name": "sources/sfpu_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(block_dimensions, block_dimensions),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
@@ -759,7 +760,6 @@ def sfpu_binary(
             TILE_COUNT(result_tile_cnt),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(),
             ZERO_POINT(0),
             OUT_ZERO_POINT(0),
@@ -1094,6 +1094,31 @@ def test_eltwise_binary_sfpu_div(formats, dest_acc, **run_kwargs):
         MathOperation.SfpuElwdiv,
         broadcast_type=LlkBroadcastType.None_,
         **run_kwargs,
+    )
+
+
+# Every dividend class over both signed zeros; the random and nightly edge sweeps never
+# divide by -0. The golden flushes a subnormal dividend, so it gives NaN like 0 / 0.
+_DIV_BY_SIGNED_ZERO_PAIRS = [
+    (a, b)
+    for a in (0.0, -0.0, 1.5, -1.5, 1e-40, -1e-40, math.inf, -math.inf, math.nan)
+    for b in (0.0, -0.0)
+]
+
+
+# Float32 with a 32-bit Dest delivers -0.0 and subnormal operands to the SFPU intact.
+@parametrize(
+    formats=input_output_formats([DataFormat.Float32]),
+    dest_acc=[DestAccumulation.Yes],
+)
+def test_eltwise_binary_sfpu_div_by_signed_zero(formats, dest_acc):
+    sfpu_binary(
+        formats,
+        dest_acc,
+        MathOperation.SfpuElwdiv,
+        src_A_override=_build_paired_tile_override(
+            _DIV_BY_SIGNED_ZERO_PAIRS, torch.float32
+        ),
     )
 
 
@@ -1472,6 +1497,7 @@ def _run_sfpu_binary_word_pairs(
         "test_name": "sources/sfpu_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
@@ -1486,7 +1512,6 @@ def _run_sfpu_binary_word_pairs(
             TILE_COUNT(tile_cnt_A),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(),
             ZERO_POINT(zero_point_bits),
             OUT_ZERO_POINT(out_zero_point_bits),
@@ -2911,6 +2936,7 @@ def _run_sfpu_add_top_row(
         "test_name": "sources/sfpu_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
@@ -2924,7 +2950,6 @@ def _run_sfpu_add_top_row(
             TILE_COUNT(tile_cnt_A),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(),
             ZERO_POINT(0),
             OUT_ZERO_POINT(0),
@@ -3144,6 +3169,7 @@ def _run_sfpu_binary_bcast(
         "test_name": "sources/sfpu_binary_bcast_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
@@ -3158,7 +3184,6 @@ def _run_sfpu_binary_bcast(
             TILE_COUNT(tile_cnt_A + tile_cnt_B),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(),
             ZERO_POINT(0),
             # Unread by this kernel. Present so the report columns match sfpu_binary.
@@ -3265,3 +3290,295 @@ def test_eltwise_binary_sfpu_bcast_col_nonfinite_ignored_columns(
         src_B_override=_column_vector_with_nonfinite_ignored_columns(),
         **run_kwargs,
     )
+
+
+# =============================================================================
+# Shallow depth
+# =============================================================================
+# The family sweeps above fill Dest. [64, 32] is one in0/in1 pair: one result tile, production
+# depth 1, and two operand tiles, the tile_cnt of the Quasar twins. [128, 32] is two pairs:
+# sharded depth 2. Shared with perf_eltwise_binary_sfpu.py.
+SHALLOW_DIMENSIONS = [[64, 32], [128, 32]]
+_SHALLOW_FLOAT_FORMATS = input_output_formats(
+    [DataFormat.Float16_b, DataFormat.Float32], same=True
+)
+
+FLOAT_SHALLOW_SWEEP = dict(
+    formats=_SHALLOW_FLOAT_FORMATS,
+    broadcast_type=[LlkBroadcastType.None_],
+    mathop=[
+        MathOperation.SfpuElwadd,
+        MathOperation.SfpuElwmul,
+        MathOperation.SfpuCopyDest,
+    ],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+DIV_SHALLOW_SWEEP = dict(
+    formats=_SHALLOW_FLOAT_FORMATS,
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+ATAN2_SHALLOW_SWEEP = dict(
+    formats=_SHALLOW_FLOAT_FORMATS,
+    mathop=[MathOperation.SfpuAtan2],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+MAX_MIN_SHALLOW_SWEEP = dict(
+    formats=_SHALLOW_FLOAT_FORMATS,
+    mathop=[MathOperation.SfpuBinaryMax, MathOperation.SfpuBinaryMin],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+# The Int32 ops of the Quasar int sweep, without Gcd and Lcm.
+INT_SHALLOW_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Int32]),
+    mathop=[
+        MathOperation.SfpuElwadd,
+        MathOperation.SfpuMulInt32,
+        MathOperation.SfpuElwLt,
+        MathOperation.SfpuElwGt,
+        MathOperation.SfpuElwLe,
+        MathOperation.SfpuElwGe,
+        MathOperation.SfpuCopyDest,
+    ],
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+
+
+@parametrize(**FLOAT_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_float_shallow(
+    formats, dest_acc, mathop, broadcast_type, input_dimensions, **run_kwargs
+):
+    test_eltwise_binary_sfpu_float(
+        formats,
+        dest_acc,
+        mathop,
+        broadcast_type,
+        input_dimensions=input_dimensions,
+        **run_kwargs,
+    )
+
+
+@parametrize(**DIV_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_div_shallow(
+    formats, dest_acc, input_dimensions, **run_kwargs
+):
+    test_eltwise_binary_sfpu_div(
+        formats, dest_acc, input_dimensions=input_dimensions, **run_kwargs
+    )
+
+
+@parametrize(**ATAN2_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_atan2_shallow(
+    formats, dest_acc, mathop, input_dimensions, **run_kwargs
+):
+    test_eltwise_binary_sfpu_atan2(
+        formats, dest_acc, mathop, input_dimensions=input_dimensions, **run_kwargs
+    )
+
+
+@parametrize(**MAX_MIN_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_max_min_shallow(
+    formats, dest_acc, mathop, input_dimensions, **run_kwargs
+):
+    # Skip here as well as in the wrapped driver: the accuracy-budget gate reads each
+    # driver's own source for its skip predicates.
+    skip_if_32bit_input_without_dest_acc(formats, dest_acc)
+    test_eltwise_binary_sfpu_float_extended(
+        formats, dest_acc, mathop, input_dimensions=input_dimensions, **run_kwargs
+    )
+
+
+@parametrize(**INT_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_int_shallow(
+    formats, dest_acc, mathop, input_dimensions, **run_kwargs
+):
+    test_eltwise_binary_sfpu_int(
+        formats, dest_acc, mathop, input_dimensions=input_dimensions, **run_kwargs
+    )
+
+
+# fmod edges, Float32 into a 32-bit Dest (the pipeline that delivers -0.0, subnormals, inf and NaN to the SFPU intact).
+_FMOD_TINY = torch.finfo(torch.float32).tiny
+_FMOD_IEEE_CASES = {
+    # sign combinations, exact multiples (zero result) and non-multiples
+    "signs": [
+        (a, b)
+        for a in (-7.0, -6.0, -5.5, -4.0, -1.0, 1.0, 4.0, 5.5, 6.0, 7.0)
+        for b in (2.0, -2.0, 3.0, -3.0, 0.5, -0.5)
+    ],
+    # a == +-b, a == -b, a below / above b
+    "equal_opposite_smaller": [
+        (3.0, 3.0),
+        (-3.0, -3.0),
+        (3.0, -3.0),
+        (-3.0, 3.0),
+        (1.0, 3.0),
+        (-1.0, 3.0),
+        (3.0, 1.0),
+        (-3.0, 1.0),
+    ],
+    # -0.0 and +0.0 dividends; zero results keep the sign of a
+    "zero_dividend": [
+        (a, b) for a in (0.0, -0.0) for b in (2.0, -2.0, 0.5, 7.25, 1e30, -1e30)
+    ],
+    # quotient around the reciprocal-error scale: just below and above integer multiples
+    "near_multiple": [
+        (2.9999998, 1.0),
+        (3.0000002, 1.0),
+        (-2.9999998, 1.0),
+        (-3.0000002, 1.0),
+        (0.99999994, 1.0),
+        (1.0000001, 1.0),
+        (0.99999994, 0.33333334),
+        (6.0, 2.0000002),
+        (6.0, 1.9999999),
+    ],
+}
+
+# Characterization, not a spec: these pin the current non-IEEE results as a regression tripwire, and the listed
+# behaviors are accepted, not endorsed. a == b gives a zero with the sign of a for inf/inf, NaN/NaN and -0/-0 (0/0 is NaN), a NaN operand or
+# a zero divisor with a != b gives NaN, a finite a over an infinite b gives NaN (torch gives a), and quotients above
+# about 2^22 lose the remainder. Each entry is (a bits, b bits, result bits); NaN matches any NaN, zero sign is
+# compared. The result takes the sign of a (copysgn), also for the wrong magnitudes of large quotients and for a == b.
+_FMOD_PINNED_CASES = {
+    "zero_divisor": [
+        (0x3F800000, 0x00000000, 0x7FC00000),
+        (0x3F800000, 0x80000000, 0x7FC00000),
+        (0xBF800000, 0x00000000, 0x7FC00000),
+        (0xBF800000, 0x80000000, 0x7FC00000),
+        (0x40B00000, 0x00000000, 0x7FC00000),
+        (0x40B00000, 0x80000000, 0x7FC00000),
+        (0x00000000, 0x00000000, 0x7FC00000),
+        (0x00000000, 0x80000000, 0x7FC00000),
+        (0x80000000, 0x00000000, 0x7FC00000),
+        (0x80000000, 0x80000000, 0x80000000),
+    ],
+    "inf_dividend": [
+        (0x7F800000, 0x40000000, 0x7FC00000),
+        (0x7F800000, 0xC0000000, 0x7FC00000),
+        (0x7F800000, 0x3F000000, 0x7FC00000),
+        (0x7F800000, 0x7F800000, 0x00000000),
+        (0x7F800000, 0xFF800000, 0x7FC00000),
+        (0xFF800000, 0x40000000, 0x7FC00000),
+        (0xFF800000, 0xC0000000, 0x7FC00000),
+        (0xFF800000, 0x3F000000, 0x7FC00000),
+        (0xFF800000, 0x7F800000, 0x7FC00000),
+        (0xFF800000, 0xFF800000, 0x80000000),
+    ],
+    "inf_divisor": [
+        (0x40B00000, 0x7F800000, 0x7FC00000),
+        (0x40B00000, 0xFF800000, 0x7FC00000),
+        (0xC0B00000, 0x7F800000, 0x7FC00000),
+        (0xC0B00000, 0xFF800000, 0x7FC00000),
+        (0x0DA24260, 0x7F800000, 0x7FC00000),
+        (0x0DA24260, 0xFF800000, 0x7FC00000),
+        (0x00000000, 0x7F800000, 0x7FC00000),
+        (0x00000000, 0xFF800000, 0x7FC00000),
+        (0x7F61B1E6, 0x7F800000, 0x7FC00000),
+        (0x7F61B1E6, 0xFF800000, 0x7FC00000),
+    ],
+    "nan_operand": [
+        (0x7FC00000, 0x40000000, 0x7FC00000),
+        (0x40000000, 0x7FC00000, 0x7FC00000),
+        (0x7FC00000, 0x7FC00000, 0x00000000),
+        (0x7FC00000, 0x00000000, 0x7FC00000),
+        (0x00000000, 0x7FC00000, 0x7FC00000),
+        (0x7F800000, 0x7FC00000, 0x7FC00000),
+    ],
+    "subnormal": [
+        (0x000116C2, 0x40000000, 0x00000000),
+        (0x800116C2, 0x40000000, 0x80000000),
+        (0x40000000, 0x000116C2, 0x7FC00000),
+        (0xC0000000, 0x800116C2, 0x7FC00000),
+        (0x000116C2, 0x000116C2, 0x00000000),
+        (0x00800000, 0x40000000, 0x00800000),
+        (0x40000000, 0x00800000, 0x00000000),
+        (0x01000000, 0x00800000, 0x00000000),
+    ],
+    "large_quotient": [
+        (0x4A800002, 0x3F800000, 0x00000000),
+        (0x4B000001, 0x3F800000, 0x00000000),
+        (0x4B800001, 0x3F800000, 0x00000000),
+        (0xCA800002, 0x3F800000, 0x80000000),
+        (0x501502F9, 0x40400000, 0x43FD0000),
+        (0xD01502F9, 0x40400000, 0xC3FD0000),
+        (0x60AD78EC, 0x40E00000, 0x54000000),
+        (0x7F61B1E6, 0x3F8CCCCD, 0x73200000),
+        (0x7F61B1E6, 0x012355E6, 0x7F800000),
+        (0x4B400001, 0x40400000, 0x3F800000),
+    ],
+    "extreme_normals": [
+        (0x7F7FFFFF, 0x7F7FFFFF, 0x00000000),
+        (0x7F7FFFFF, 0x3F800000, 0x00000000),
+        (0xFF7FFFFF, 0x7149F2CA, 0xF2A6C1A7),
+        (0x00800000, 0x00800000, 0x00000000),
+        (0x00800000, 0x01000000, 0x00800000),
+        (0x01400000, 0x01000000, 0x00800000),
+        (0x3F800000, 0x7F7FFFFF, 0x3F800000),
+        (0xBF800000, 0x7F7FFFFF, 0xBF800000),
+    ],
+}
+
+
+def _fmod_edge_run(pairs):
+    src = _build_paired_tile_override(pairs, torch.float32)
+    res, _ = sfpu_binary(
+        input_output_formats([DataFormat.Float32])[0],
+        DestAccumulation.Yes,
+        MathOperation.SfpuBinaryFmod,
+        src_A_override=src,
+        input_dimensions=_EXACT_DIMS,
+        check_contract=False,
+    )
+    return (
+        src[:_ELEMENTS_PER_TILE],
+        src[_ELEMENTS_PER_TILE:],
+        res[:_ELEMENTS_PER_TILE].to(torch.float32),
+    )
+
+
+def _fmod_same_bits_or_nan(got, want):
+    # Bit-exact, zero sign included; NaNs match any NaN (the payload is unspecified).
+    both_nan = torch.isnan(got) & torch.isnan(want)
+    return (fp32_bits_as_int32(got) == fp32_bits_as_int32(want)) | both_nan
+
+
+def _fmod_report(name, a, b, got, want, same):
+    bad = (~same).nonzero().flatten().tolist()
+    assert not bad, f"fmod {name}: {len(bad)} lanes differ, first " + ", ".join(
+        f"fmod({float(a[i])!r}, {float(b[i])!r}) got {float(got[i])!r} want {float(want[i])!r}"
+        for i in bad[:8]
+    )
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@pytest.mark.parametrize("case", list(_FMOD_IEEE_CASES))
+def test_eltwise_binary_sfpu_fmod_edges(case):
+    # Against torch.fmod, subnormal operands read as zero, zero sign compared, NaNs by value.
+    a, b, got = _fmod_edge_run(_FMOD_IEEE_CASES[case])
+    a, b = (
+        torch.where(x.abs() < _FMOD_TINY, torch.copysign(torch.zeros_like(x), x), x)
+        for x in (a, b)
+    )
+    want = torch.fmod(a, b)
+    _fmod_report(case, a, b, got, want, _fmod_same_bits_or_nan(got, want))
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@pytest.mark.parametrize("case", list(_FMOD_PINNED_CASES))
+def test_eltwise_binary_sfpu_fmod_edges_pinned(case):
+    table = _FMOD_PINNED_CASES[case]
+    pairs = [tuple(_fp32_from_bits([w]).item() for w in row[:2]) for row in table]
+    a, b, got = _fmod_edge_run(pairs)
+    expected = {(row[0], row[1]): row[2] for row in table}
+    a_bits, b_bits = (
+        fp32_bits_as_int32(x).to(torch.int64) & 0xFFFFFFFF for x in (a, b)
+    )
+    want = _fp32_from_bits([expected[(int(x), int(y))] for x, y in zip(a_bits, b_bits)])
+    _fmod_report(case, a, b, got, want, _fmod_same_bits_or_nan(got, want))

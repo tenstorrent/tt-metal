@@ -17,7 +17,7 @@
 #include "context_types.hpp"
 #include <internal/service/service_core_manager.hpp>
 #include "context/metal_env_accessor.hpp"
-#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include "impl/dispatch/dispatch_engine_cores.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -41,11 +41,11 @@
 #include "dispatch/dispatch_core_common.hpp"
 #include "profiler/host_capture.hpp"
 #include "profiler/profiler_state_manager.hpp"
-#include <experimental/fabric/control_plane.hpp>
-#include <experimental/mock_device/mock_device.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include <tt-metalium/experimental/mock_device/mock_device.hpp>
 #include "device/device_manager.hpp"
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
-#include <experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -156,8 +156,8 @@ void MetalContext::initialize(
     if (MetalEnvAccessor(*env_).impl().consume_force_reinit()) {
         force_reinit_ = true;
     }
-    // After an L1 ECC halt, tear down so the dispatch cores stuck on the halted worker are reset.
-    if (l1_ecc_halt_detected()) {
+    // After a device error, tear down so the dispatch cores stuck on the failed worker are reset.
+    if (device_error_detected()) {
         force_reinit_ = true;
     }
 
@@ -203,7 +203,7 @@ void MetalContext::initialize(
         }
     }
     // run_launch_phase below releases any BRISC still halted and zeroes every halt record.
-    set_l1_ecc_halt_detected(false);
+    clear_device_error();
 
     initialized_ = true;
 
@@ -228,9 +228,8 @@ void MetalContext::initialize(
                 rank = *world_context->rank();
             }
         }
-        inspector_data_ = Inspector::initialize(rank, get_context_id());
-        // Set fw_compile_hash for Inspector RPC build environment info
-        Inspector::set_build_env_fw_compile_hash(fw_compile_hash);
+        // The fw_compile_hash is reported by the Inspector RPC build environment info
+        inspector_data_ = Inspector::initialize(*this, rank, fw_compile_hash);
     }
     // Reset timeout detection state
     dispatch_timeout_detection_processed_ = false;
@@ -261,11 +260,7 @@ void MetalContext::initialize(
         TT_FATAL(!rtoptions().get_profiler_enabled(), "Both DPRINT and Profiler cannot be enabled at the same time.");
         dprint_server_ = std::make_unique<DPrintServer>(this, *this->env_, num_hw_cqs, dispatch_core_config_);
     }
-    // Emulated devices have no firmware for the watcher to poll; skip it. A null
-    // watcher is handled downstream (kernel registration, teardown).
-    if (get_cluster().get_target_device_type() != tt::TargetDevice::Emule) {
-        watcher_server_ = std::make_unique<WatcherServer>(*this->env_);
-    }
+    watcher_server_ = std::make_unique<WatcherServer>(*this->env_);
     noc_debug_state_ = std::make_unique<NOCDebugState>();
 
     if (rtoptions().get_experimental_noc_debug_dump_enabled()) {
@@ -367,7 +362,7 @@ void MetalContext::teardown() {
     }
 
     if (dprint_server_) {
-        if (!get_cluster().is_mock_or_emulated()) {
+        if (get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
             dprint_server_->detach_devices();
         }
         dprint_server_.reset();
@@ -391,9 +386,8 @@ void MetalContext::teardown() {
 
     teardown_dispatch_state();
 
-    // Clear dispatch, dispatch_s and prefetcher core info in inspector data
-    Inspector::clear_all_core_info();
-    // Destroy inspector before cluster to prevent RPC handlers from accessing destroyed cluster
+    // Destroy inspector before cluster to prevent RPC handlers from accessing destroyed cluster. This also drops the
+    // dispatch, dispatch_s and prefetcher core info it holds.
     inspector_data_.reset();
 
     noc_debug_state_.reset();
@@ -794,25 +788,6 @@ void MetalContext::init_risc_fw_context_descriptor(int num_hw_cqs, size_t worker
         rtoptions().get_mock_cluster_desc_path());
 }
 
-// ─── Command queue id stack ──────────────────────────────────────────────────
-
-thread_local MetalContext::CommandQueueIdStack MetalContext::command_queue_id_stack_for_thread_;
-
-uint8_t MetalContext::current_command_queue_id_for_thread() {
-    if (!MetalContext::instance_exists(DEFAULT_CONTEXT_ID)) {
-        return 0;
-    }
-    const auto& cq_stack = MetalContext::instance().get_command_queue_id_stack_for_thread();
-    return cq_stack.empty() ? 0 : cq_stack.back();
-}
-
-MetalContext::CommandQueueIdStack& MetalContext::get_command_queue_id_stack_for_thread() {
-    return MetalContext::command_queue_id_stack_for_thread_;
-}
-const MetalContext::CommandQueueIdStack& MetalContext::get_command_queue_id_stack_for_thread() const {
-    return MetalContext::command_queue_id_stack_for_thread_;
-}
-
 bool MetalContext::is_coord_in_range(CoreCoord coord, CoreType core_type) {
     ChipId id = *get_cluster().all_chip_ids().begin();
     if (core_type == CoreType::ACTIVE_ETH || core_type == CoreType::IDLE_ETH) {
@@ -824,6 +799,26 @@ bool MetalContext::is_coord_in_range(CoreCoord coord, CoreType core_type) {
            get_cluster().is_dram_core(virtual_coord, id) || get_cluster().is_dispatch_core(virtual_coord, id);
 }
 
+void MetalContext::report_device_error(const std::string& message) {
+    log_error(tt::LogMetal, "{}", message);
+    std::lock_guard<std::mutex> lock(device_error_mutex_);
+    if (!device_error_detected_.load(std::memory_order_relaxed)) {
+        device_error_message_ = message;
+        device_error_detected_.store(true, std::memory_order_release);
+    }
+}
+
+std::string MetalContext::device_error_message() const {
+    std::lock_guard<std::mutex> lock(device_error_mutex_);
+    return device_error_message_;
+}
+
+void MetalContext::clear_device_error() {
+    std::lock_guard<std::mutex> lock(device_error_mutex_);
+    device_error_message_.clear();
+    device_error_detected_.store(false, std::memory_order_release);
+}
+
 void MetalContext::on_dispatch_timeout_detected() {
     std::lock_guard<std::mutex> lock(dispatch_timeout_detection_mutex_);
 
@@ -833,7 +828,7 @@ void MetalContext::on_dispatch_timeout_detected() {
         // Serialize Inspector RPC data if enabled
         if (rtoptions().get_serialize_inspector_on_dispatch_timeout()) {
             log_info(tt::LogMetal, "Serializing Inspector RPC data");
-            Inspector::serialize_rpc();
+            Inspector::serialize_rpc(*this);
         }
 
         // Execute command if specified (mostly used to call tt-triage when a timeout occurs)

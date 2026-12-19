@@ -10,12 +10,12 @@
 
 namespace fabric_router {
 
-FORCE_INLINE bool sync_requested(Phase phase) {
-    return (read_stream_scratch_register<MULTI_RISC_TEARDOWN_SYNC_STREAM_ID>() & 0x1FFF) ==
-           (0x0A00 | static_cast<uint32_t>(phase));
+FORCE_INLINE bool sync_requested(EriscSyncPhase phase) {
+    return (read_stream_scratch_register<MULTI_RISC_TEARDOWN_SYNC_STREAM_ID>() & k_erisc_sync_mask) ==
+           make_erisc_sync_value(EriscSyncStep::START, phase);
 }
 
-template <Phase PHASE>
+template <EriscSyncPhase PHASE>
 FORCE_INLINE bool finish_step(bool outcome, InterDomainState s) {
     if constexpr (!is_teardown_master) {
         while (!sync_requested(PHASE)) {
@@ -38,7 +38,7 @@ constexpr bool is_receive_relay_channel() {
 }
 
 FORCE_INLINE void drain() {
-    while (!sync_requested(Phase::DRAINED)) {
+    while (!sync_requested(EriscSyncPhase::DRAINED)) {
         for_each_index<NUM_RECEIVER_CHANNELS>([](auto rx) {
             if constexpr (!is_receive_relay_channel<decltype(rx)::value>()) {
                 constexpr uint32_t stream = to_receiver_packets_sent_streams[decltype(rx)::value];
@@ -104,7 +104,7 @@ FORCE_INLINE bool drain() {
 constexpr uint32_t most_slots_to_send = [] {
     uint32_t most = 1;
     for (size_t ch = 0; ch < NUM_SENDER_CHANNELS; ch++) {
-        if (enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel_all_[ch] &&
+        if (enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel[ch] &&
             vc_of_sender_channel(ch) < BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS.size()) {
             most = std::max<uint32_t>(
                 most, BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc_of_sender_channel(ch)]);
@@ -117,13 +117,19 @@ __attribute__((noinline, cold)) bool connect() {
     using namespace erisc::datamover::handshake;
     auto* c = inter_domain_control();
     c->peer_marker = 0;
-    // every VC sends into the peer's VC2 receiver channel, wherever its layout put it
+    // every VC sends into the peer's VC2 receiver channel, wherever its layout put it. Its slots may be smaller than
+    // this router's (a packet too large for one goes as pieces, as many slots as it takes) or larger.
     const uint32_t first = c->peer_vc2_receiver_addr;
     const uint32_t slots = c->peer_vc2_receiver_slots;
-    bool connected = c->peer_domain_id != c->local_domain_id && PeerReceiverChannelProgress::encodable(first, slots) &&
-                     slots >= most_slots_to_send && c->peer_max_packet_size_bytes == channel_buffer_size;
+    const uint32_t slot_size = c->peer_max_packet_size_bytes;
+    bool connected = c->peer_domain_id != c->local_domain_id && slot_size > split_send::header_size &&
+                     PeerReceiverChannelProgress::encodable(first, slots, slot_size);
     if (connected) {
-        PeerReceiverChannelProgress::set_peer(first, slots);
+        const uint32_t most_pieces = split_send::set_peer(slot_size);
+        connected = slots >= most_slots_to_send + most_pieces - 1;
+    }
+    if (connected) {
+        PeerReceiverChannelProgress::set_peer(first, slots, slot_size);
         const auto& rt = l1_routing_table();
         const auto aborted = [] { return terminating() || inter_domain_command() == InterDomainCommand::ABORT; };
         if (c->local_domain_id < c->peer_domain_id) {
@@ -200,6 +206,7 @@ __attribute__((noinline, cold)) void return_forwarding_slots(
             tt::tt_fabric::worker_handshake_noc);
     }
     progress.sent = progress.completed = progress.first_level_acked = 0;
+    progress.pieces_completed = {};
 }
 
 __attribute__((noinline, cold)) void reset_link(const RuntimeArgs& args) {
@@ -211,6 +218,9 @@ __attribute__((noinline, cold)) void reset_link(const RuntimeArgs& args) {
         if constexpr (((SenderChannels::forwarding_channels >> CH) & 1u) != 0) {
             auto& state = carried_forwarding.template get<CH>();
             return_forwarding_slots(state.progress, state.upstream_free_slots_addr, SenderChannel<CH>::first_level_ack);
+        }
+        if constexpr (is_sender_channel_serviced[CH]) {
+            split_send::clear(split_send::ledger_of<CH>());
         }
     });
 }
@@ -228,27 +238,27 @@ FORCE_INLINE void run_inter_domain(const RuntimeArgs& args, Loop&& loop) {
         } else {
             receiver::drain();
         }
-        if (!finish_step<Phase::DRAINED>(on, InterDomainState::CONNECT)) {
+        if (!finish_step<EriscSyncPhase::DRAINED>(on, InterDomainState::CONNECT)) {
             break;
         }
         if constexpr (is_teardown_master) {
             on = sender::connect();
         }
-        if (!finish_step<Phase::PEER_CONNECTED>(on, InterDomainState::SERVICE_TRAFFIC)) {
+        if (!finish_step<EriscSyncPhase::PEER_CONNECTED>(on, InterDomainState::SERVICE_TRAFFIC)) {
             continue;
         }
         loop();
         if constexpr (is_teardown_master) {
             on = sender::start_disconnect();
         }
-        if (!finish_step<Phase::SERVICE_DONE>(on, InterDomainState::DISCONNECT)) {
+        if (!finish_step<EriscSyncPhase::SERVICE_DONE>(on, InterDomainState::DISCONNECT)) {
             break;
         }
         init_context_switch_state();
         if constexpr (is_teardown_master) {
             sender::exchange_markers();
         }
-        sync_erisc(Phase::MARKERS_EXCHANGED);
+        sync_erisc(EriscSyncPhase::MARKERS_EXCHANGED);
         if constexpr (is_receiver_role) {
             receiver::reset_link();
         }
