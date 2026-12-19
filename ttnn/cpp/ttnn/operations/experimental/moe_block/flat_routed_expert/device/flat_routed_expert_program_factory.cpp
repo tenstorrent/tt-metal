@@ -299,7 +299,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["x_arrived_sem"] = XARR;
     options["x_slot_free_sem"] = SFREE;
     // The standalone op reads BF16. Only the combined op consumes PackedExpertRows.
-    options["x_packed"] = cfg.cmb_rt != 0;
+    options["x_packed"] = cfg.x_packed;
     options["x_indexed"] = t.token_index.has_value() ? 1 : 0;
     options["x_chain_pieces"] = x_pieces;
     // x (the primaries' writes into the snake heads, the snake's forwarding) gets unicast VC 3 to itself, so it does
@@ -475,20 +475,17 @@ FlatProgramHandles add_flat_routed_expert_program(
         const bool indexed = t.token_index.has_value();
         const uint32_t idx_arg = 3 + static_cast<uint32_t>(dyn.v.size());
         const uint32_t x_page_bytes = t.x.buffer()->page_size();
-        if (cfg.cmb_rt) {
+        if (cfg.x_packed) {
             TT_FATAL(
                 !cfg.layout.x_bf16 && indexed && t.x.dtype() == DataType::UINT32 &&
                     x_page_bytes == packed_expert_rows::row_bytes(p.hidden),
                 "routed_experts_combine requires indexed packed rows with one slot per token");
-            TT_FATAL(
-                2 * p.super_block_tiles == tt::constants::TILE_WIDTH ||
-                    p.super_block_tiles == tt::constants::TILE_WIDTH,
-                "Unsupported packed reader width");
         } else {
             // Standalone flat experts also accept BF16 rows striped across DRAM pages.
             const uint32_t seg_bytes = p.row_segment_bytes;
             TT_FATAL(
-                x_page_bytes % seg_bytes == 0 || seg_bytes % x_page_bytes == 0,
+                x_page_bytes != 0 && (p.hidden * kBf16Bytes) % x_page_bytes == 0 &&
+                    (x_page_bytes % seg_bytes == 0 || seg_bytes % x_page_bytes == 0),
                 "flat_routed_expert: incompatible BF16 page {} and segment {} sizes",
                 x_page_bytes,
                 seg_bytes);
@@ -500,12 +497,13 @@ FlatProgramHandles add_flat_routed_expert_program(
              {"x_super_block_cb", X_SUPER_BLOCK_CB},
              {"x_meta_cb", META_CB},
              {"x_page_bytes", x_page_bytes},
-             {"row_chunks_per_read_barrier", cfg.cmb_rt ? p.gather_batch() : kRmChunks / 2},
+             {"row_chunks_per_read_barrier", cfg.x_packed ? p.gather_batch() : kRmChunks / 2},
              {"token_index_arg", idx_arg}});
         const auto k_x_reader =
             dm("x_injector_reader.cpp", helper_relays, DataMovementProcessor::RISCV_0, NOC::NOC_1, x_options);
         cp("x_injector_tilize_compute.cpp", helper_relays, x_options);
-        // one kernel per primary, its credits to the helpers on its own semaphore (5 / 6 there)
+        // Each primary returns credits to both helpers on its own semaphore.
+        constexpr uint32_t credit_sem[] = {5, 6};
         std::vector<KernelHandle> k_x_injectors;
         k_x_injectors.reserve(NR);
         for (uint32_t q = 0; q < NR; ++q) {
@@ -514,7 +512,7 @@ FlatProgramHandles add_flat_routed_expert_program(
                    {p.relay_cores[q]},
                    DataMovementProcessor::RISCV_1,
                    NOC::NOC_0,
-                   with(options, {{"x_credit_sem", 5 + q}})));
+                   with(options, {{"x_credit_sem", credit_sem[q]}})));
         }
         // one kernel per helper k: its arrivals are semaphore {4, 7}[k] on both primaries, its credits come back on 5
         // (primary 0) and 6 (primary 1)
@@ -529,12 +527,13 @@ FlatProgramHandles add_flat_routed_expert_program(
                    with_added(
                        options,
                        {{"x_super_block_cb", X_SUPER_BLOCK_CB},
-                        {"x_landing_slots", p.relay_landing_slots},
+                        {"x_landing_slots", kRelayLandingSlots},
                         {"x_primary_data_sem", k ? 7u : 4u},
-                        {"x_helper_credit_sem", 5}})));
+                        {"x_helper_credit_sem_0", credit_sem[0]},
+                        {"x_helper_credit_sem_1", credit_sem[1]}})));
         }
         // (a super-block as the x path ships it: XR row tiles. On the primary, helper k's landing ring starts after k
-        // rings of relay_landing_slots such super-blocks - x_injector_writer.cpp)
+        // rings of kRelayLandingSlots such super-blocks - x_injector_writer.cpp)
         const uint32_t sbb = XR * p.super_block_tiles * x_tile;
         for (uint32_t idx = 0; idx < p.relay_cores.size(); ++idx) {
             const CoreCoord rl = p.relay_cores[idx];
@@ -548,7 +547,7 @@ FlatProgramHandles add_flat_routed_expert_program(
                     .a(FlatAddr::Words)
                     .lit(pk(p.relay_cores[NR]))
                     .a(FlatAddr::Arena, p.relay_landing_offset)
-                    .lit(p.relay_landing_slots)
+                    .lit(kRelayLandingSlots)
                     .lit(pk(p.relay_cores[NR + 1]));
                 xm.cat(dyn);
                 add_rt(k_x_injectors[idx], rl, xm);
@@ -563,7 +562,7 @@ FlatProgramHandles add_flat_routed_expert_program(
 
                 Args hl;
                 hl.lit(pk(p.relay_cores[0]))
-                    .a(FlatAddr::Arena, p.relay_landing_offset + k * p.relay_landing_slots * sbb)
+                    .a(FlatAddr::Arena, p.relay_landing_offset + k * kRelayLandingSlots * sbb)
                     .lit(pk(p.relay_cores[1]))
                     .lit(NR)
                     .lit(k)
@@ -795,10 +794,10 @@ FlatProgramHandles add_flat_routed_expert_program(
     arena_cb(
         X_ROW_MAJOR_CB,
         0,
-        cfg.cmb_rt ? p.gather_bytes() : kRmChunks * TILE_HEIGHT * p.row_segment_bytes,
+        p.relay_input_bytes(cfg.x_packed),
         helper_relays,
-        cfg.cmb_rt ? xf : tt::DataFormat::Float16_b,
-        cfg.cmb_rt ? x_tile : p.row_segment_bytes);
+        cfg.x_packed ? xf : tt::DataFormat::Float16_b,
+        cfg.x_packed ? x_tile : p.row_segment_bytes);
     arena_cb(
         X_SUPER_BLOCK_CB,
         p.super_block_offset,

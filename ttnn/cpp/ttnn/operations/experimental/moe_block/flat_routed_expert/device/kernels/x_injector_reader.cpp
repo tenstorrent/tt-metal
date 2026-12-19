@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Gather one super-block of indexed packed dispatch rows, or standalone BF16 rows.
-// RT arguments are the input base, this relay's stride and offset, then the schedule.
+// RT arguments are the input base, this relay's stride and first super-block, then the schedule.
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/packed_expert_rows.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <stdint.h>
@@ -89,8 +89,7 @@ void kernel_main() {
     uint32_t j = first;
     for (uint32_t a = 0; a < schedule.entries; ++a) {
         const uint32_t off = schedule.first_row[a], count = schedule.tokens[a];
-        const uint32_t subs = (count + xr * 32 - 1) / (xr * 32);
-        for (uint32_t s = 0; s < subs; ++s) {
+        for (uint32_t s = 0; s < schedule.sub_blocks[a]; ++s) {
             volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
             if constexpr (flat_options::x_indexed) {
                 if (j < nsb) {

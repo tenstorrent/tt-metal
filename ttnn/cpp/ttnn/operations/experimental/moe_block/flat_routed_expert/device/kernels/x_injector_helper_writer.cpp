@@ -25,7 +25,8 @@ void kernel_main() {
     constexpr uint32_t tb = flat_options::x_tile_bytes;
     constexpr uint32_t land_slots = get_named_compile_time_arg_val("x_landing_slots");
     constexpr uint32_t data_sem = get_named_compile_time_arg_val("x_primary_data_sem");
-    constexpr uint32_t credit_sem = get_named_compile_time_arg_val("x_helper_credit_sem");
+    constexpr uint32_t credit_sem = get_named_compile_time_arg_val("x_helper_credit_sem_0");
+    constexpr uint32_t credit_sem_1 = get_named_compile_time_arg_val("x_helper_credit_sem_1");
     constexpr uint32_t sbt = flat_options::super_block_tiles;
     constexpr uint32_t sb_tiles = xr * sbt, sb_bytes = sb_tiles * tb;
     const uint32_t pxy = moe_block_args::arg(0), land = moe_block_args::arg(1), p2xy = moe_block_args::arg(2);
@@ -38,7 +39,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* credit = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(credit_sem));
     const uint64_t prim2_land = get_noc_addr(p2xy >> 16, p2xy & 0xFFFF, land);
     const uint64_t prim2_data = get_noc_addr(p2xy >> 16, p2xy & 0xFFFF, get_semaphore(data_sem));
-    volatile tt_l1_ptr uint32_t* credit2 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6));
+    volatile tt_l1_ptr uint32_t* credit2 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(credit_sem_1));
     constexpr uint32_t nsb = flat_options::super_blocks_per_sub_block;
     const uint32_t total = schedule.total_sub_blocks * nsb;
     for (uint32_t g = first, b = 0; g < total; g += stride, ++b) {

@@ -60,6 +60,7 @@ fre::FlatRoutedExpertConfig base_flat_config(MoEBlockResources& res, uint32_t m,
         res.dtypes().routed_weights == DataType::BFLOAT8_B,
         1,
         layout);
+    cfg.x_packed = true;  // The first arena plan precedes the combine handoff configuration.
     cfg.activation = routed_activation_code(dims.routed_expert_activation);  // (the model's, from the resources)
     cfg.down_fp32 = true;
     return cfg;
