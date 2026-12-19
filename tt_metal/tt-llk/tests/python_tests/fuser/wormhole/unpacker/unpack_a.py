@@ -11,10 +11,7 @@ from fuser.fuser_config import GlobalConfig
 from fuser.golden.unpack.unpack_a import unpack_a_golden
 from fuser.indexing import InvocationGranularity
 from fuser.l1_operation import L1Operation
-from helpers.format_config import DataFormat
 from helpers.llk_params import BroadcastType, UnpackToDest
-
-_DEST_32BIT = (DataFormat.Float32, DataFormat.Int32)
 
 
 class UnpackerA(Unpacker):
@@ -35,7 +32,7 @@ class UnpackerA(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        if not self._unpacks_to_dest(config, operation, compute_unit):
+        if not self._unpacks_to_dest(compute_unit):
             return self._perf_set_source_valid(compute_unit)
         # A 32-bit unpack to Dest posts no source dvalids; math takes the tile back through the mailbox and
         # UNPACK_TO_DEST (as unpack_A_bcast_test.cpp does). Mocked source dvalids would stall both threads.
@@ -46,19 +43,12 @@ class UnpackerA(Unpacker):
         )
 
     @staticmethod
-    def _unpacks_to_dest(
-        config: GlobalConfig, operation: L1Operation, compute_unit: FpuNode
-    ) -> bool:
-        # Decided from the node's own formats: the sentinel formats are not reconfigured in the isolate runs
-        # that skip unpack/math configuration. Mirrors should_unpack_to_dest in cunpack_common.h.
-        output_format = operation._get_pack_nodes()[0].output.data_format
-        src, dst, *_ = config.sentinel._infer_node_formats(
-            config, compute_unit, output_format, operation
-        )
+    def _unpacks_to_dest(compute_unit: FpuNode) -> bool:
+        # Mirrors should_unpack_to_dest in cunpack_common.h (UInt32 masks to Int32 there).
         return (
             compute_unit.unpack_to_dest == UnpackToDest.Yes
-            and src in _DEST_32BIT
-            and dst in _DEST_32BIT
+            and compute_unit.unpack_A_src.is_32_bit()
+            and compute_unit.unpack_A_dst.is_32_bit()
         )
 
     @staticmethod
@@ -83,7 +73,7 @@ class UnpackerA(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        if not self._unpacks_to_dest(config, operation, compute_unit):
+        if not self._unpacks_to_dest(compute_unit):
             return self._perf_clear_source_valid(compute_unit)
         # No source dvalid is posted for a 32-bit unpack to Dest; do the datacopy's per-tile Dest handshake instead.
         return (

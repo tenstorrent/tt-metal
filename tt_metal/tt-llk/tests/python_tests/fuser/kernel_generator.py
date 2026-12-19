@@ -190,6 +190,14 @@ class FusedKernelGenerator:
             else '#include "operand.h"\n'
         )
 
+        # Pack-to-unpack L1 token between stages. PACK_DONE, the usual name for it, and UNPACK_OPERAND_SYNC belong to
+        # the profiler barrier (barrier.h), so the fused kernels borrow UNPACK_MATH_DONE, which none of their ops use.
+        stage_semaphore = (
+            ""
+            if self.config.global_config.architecture == ChipArchitecture.QUASAR
+            else "constexpr std::uint32_t FUSER_PACK_DONE = ckernel::semaphore::UNPACK_MATH_DONE;\n"
+        )
+
         common = (
             f"#define FUSED_TEST\n"
             f'#include "ckernel.h"\n'
@@ -204,6 +212,7 @@ class FusedKernelGenerator:
             f"std::uint32_t pack_sync_tile_dst_ptr   = 0;\n"
             f"std::uint32_t math_sync_tile_dst_index = 0;\n"
             f"\n"
+            f"{stage_semaphore}"
             f"#define UNUSED __attribute__((unused))\n"
             f"struct RuntimeParams {{}};\n"
             f"\n"
