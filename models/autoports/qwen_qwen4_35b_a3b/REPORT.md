@@ -692,3 +692,7 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 - 02:30Z QSA B=1 options c (fold tree) and d (drop the M exchange) closed without building: the leader's fold
   (~27 µs) is bound by per-tile op overhead, not matmul count or fidelity (LoFi −3 µs, 1×4 block matmuls 0 µs), and
   dropping the 12.5 µs exchange needs one rescale op per partial tile (99 at B=1) in that same fold, net ≈ 0.
+- 02:05Z GDN B=1: letting the GDN core start without the z tiles (GDN_GZ_SPLIT) and computing b|a first
+  (GDN_BA_FIRST), alone or together: bit-identical, end −0.4 µs at B=1, −2 µs at B=4 / B=32 (job37) → off. The GDN
+  core's start equals the projection send in every run: after mixed x lands, the critical path is the projection's
+  compute (~15 µs, ~65 ticks per tile matmul at B=1) and then the norms' per-tile init overhead.
