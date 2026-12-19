@@ -75,6 +75,65 @@ DEFAULT_KV_TOKENS = 262144
 SNAPSHOTS = int(os.environ.get("QWEN4_SNAPSHOTS", "48"))  # ~32 MB per snapshot per chip
 
 
+# Worker-L1 margin (SERVING_NOTES 7.14): every decode bucket adds L1 buffers and global semaphores below the static
+# CB regions of the fused programs; a clash only throws when a program is launched. The adapter records the highest
+# CB end any fused program's check_l1 reported and, after decode warm-up, reads the allocator's lowest occupied L1
+# address (memory view block table, bank-relative + allocator base). warmup_model_decode refuses to serve when the
+# margin is below QWEN4_L1_MIN_MARGIN bytes (default 2048); log_stats prints it again.
+L1_MIN_MARGIN = int(os.environ.get("QWEN4_L1_MIN_MARGIN", "2048"))
+_L1 = {"cb_end": 0, "cb_label": None, "known_low": None}
+
+
+def _track_check_l1():
+    from tt.fused import common as fc
+
+    if getattr(fc.LayoutAlloc.check_l1, "_q4_tracked", False):
+        return
+    orig = fc.LayoutAlloc.check_l1
+
+    def check_l1(self, md, l1_addrs, label=""):
+        r = orig(self, md, l1_addrs, label)
+        if r is not None:
+            end, lim = r
+            if end > _L1["cb_end"]:
+                _L1["cb_end"], _L1["cb_label"] = end, label
+            if lim is not None and (_L1["known_low"] is None or lim < _L1["known_low"]):
+                _L1["known_low"] = lim
+        return r
+
+    check_l1._q4_tracked = True
+    fc.LayoutAlloc.check_l1 = check_l1
+
+
+def l1_margin(ttnn, md):
+    """(margin bytes, lowest occupied L1, allocator-view lowest, highest CB end, its program); margin None if
+    unknown. The lowest occupied address is the min of the allocator view and the addresses check_l1 saw."""
+    low_view = None
+    try:
+        v = ttnn.get_memory_view(md, ttnn.BufferType.L1)
+        base = ttnn.get_allocator_base_address(md, ttnn.BufferType.L1)
+        rel = [int(b["address"]) for b in v.block_table if b.get("allocated") == "yes"]
+        low_view = base + min(rel) if rel else None
+    except Exception as e:  # noqa: BLE001
+        log.warning("L1 memory view unavailable: %s", e)
+    lows = [x for x in (low_view, _L1["known_low"]) if x is not None]
+    low = min(lows) if lows else None
+    end = _L1["cb_end"] or None
+    margin = low - end if (low is not None and end is not None) else None
+    return margin, low, low_view, end, _L1["cb_label"]
+
+
+def _l1_str(m):
+    margin, low, low_view, end, label = m
+    f = lambda x: f"{x:#x}" if x is not None else None  # noqa: E731
+    return (
+        f"L1 margin {margin} B ({margin / 1024:.1f} KB): lowest occupied {f(low)} (allocator view {f(low_view)}, "
+        f"check_l1 {f(_L1['known_low'])}), highest CB end {f(end)} ({label})"
+        if margin is not None
+        else f"L1 margin unknown: lowest {f(low)}, CB end {f(end)}"
+    )
+
+
 def _caps(backend):
     caps = {
         "supports_chunked_prefill": True,
@@ -446,6 +505,8 @@ class FusedDecodeBackend(DecodeBackend):
         from tt.fused.ple import PleHost
 
         import ttnn
+
+        _track_check_l1()
 
         self.ttnn, self.ad = ttnn, ad
         missing = [m for m in self.REQUIRED if not hasattr(Qwen4Decoder, m)]
@@ -1187,6 +1248,14 @@ class Qwen4ForCausalLM:
         if isinstance(self.backend, ScaffoldDecodeBackend):
             log.warning("decode backend: TEMPORARY SCAFFOLD (prefill at T=1 per user, host-sampled) - not Qwen4 decode")
         log.info("decode warmup (trace=%s) %.1f s", enable_trace, time.time() - t0)
+        if isinstance(self.backend, FusedDecodeBackend):
+            m = l1_margin(self.backend.ttnn, self.mesh)
+            log.info("after decode warmup (trace=%s): %s", enable_trace, _l1_str(m))
+            if m[0] is None or m[0] < L1_MIN_MARGIN:
+                raise RuntimeError(
+                    f"worker L1 margin below QWEN4_L1_MIN_MARGIN={L1_MIN_MARGIN} B after decode warm-up "
+                    f"(buckets {self.backend.decode_batch_sizes}): {_l1_str(m)}"
+                )
 
     def release_request(self, slot):
         if 0 <= slot < SLOTS:
@@ -1209,6 +1278,11 @@ class Qwen4ForCausalLM:
             extra = f" scaffold: {b.steps} steps {b.row_steps} row-steps {1e3 * b.t / b.row_steps:.1f} ms/row-step"
         elif isinstance(b, FusedDecodeBackend):
             extra = " " + b.stats()
+            now = time.time()
+            if now - getattr(self, "_l1_logged", 0) > 60:  # memory view: at most once a minute
+                self._l1_logged = now
+                m = l1_margin(self.backend.ttnn, self.mesh)
+                (log.info if m[0] is not None and m[0] >= L1_MIN_MARGIN else log.warning)("%s", _l1_str(m))
         log.info(
             "stats: %s prefill unaligned %s snapshots %s decode steps %d host-sampled %d%s",
             self.stats,
