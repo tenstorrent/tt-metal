@@ -70,8 +70,25 @@ def to_torch_concat(t, dim) -> torch.Tensor:
 
 
 def all_reduce(t, mem=ttnn.DRAM_MEMORY_CONFIG):
-    """Sum of the per-chip partials, replicated on every chip."""
+    """Sum of the per-chip partials, replicated on every chip.
+
+    ttnn.all_reduce on a tile tensor whose last dim splits into 4 tile groups is reduce_scatter(dim 3) then
+    all_gather(dim 3) (all_reduce_async.cpp, plain path); its reduce_scatter allocates 4 global semaphores per
+    program in L1, not L1_SMALL (use_l1_small_for_semaphores defaults to False and all_reduce does not pass it).
+    Each new prefill shape leaves 4 x 64 B per bank below the decode residents, inside the decode programs' CB
+    region: the served decode build threw the static-CB clash on them after the prefill warm-up (compile_all2,
+    l1dump), and without the warm-up they land there after the decode build, unchecked. Same two ops, so the
+    result is the same; semaphores in L1_SMALL. NEMOCHONK_ALLREDUCE_STOCK=1 restores ttnn.all_reduce."""
+    if not _AR_STOCK and t.layout == ttnn.TILE_LAYOUT and t.padded_shape[-1] % (32 * 4) == 0:
+        rs = ttnn.reduce_scatter(t, 3, cluster_axis=1, memory_config=mem, topology=ttnn.Topology.Ring,
+                                 use_l1_small_for_semaphores=True)
+        out = ttnn.all_gather(rs, 3, cluster_axis=1, memory_config=mem)
+        ttnn.deallocate(rs)
+        return out
     return ttnn.all_reduce(t, cluster_axis=1, memory_config=mem, topology=ttnn.Topology.Ring)
+
+
+_AR_STOCK = os.environ.get("NEMOCHONK_ALLREDUCE_STOCK", "0") == "1"
 
 
 def all_gather(t, dim, mem=ttnn.DRAM_MEMORY_CONFIG):
