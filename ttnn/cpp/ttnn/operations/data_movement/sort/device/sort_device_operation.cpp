@@ -15,15 +15,15 @@ using namespace tt::tt_metal;
 namespace ttnn::prim {
 
 constexpr uint32_t SORT_WT_THRESHOLD = 64;
-// UINT16 + ROW_MAJOR uses a lower SingleCore threshold: the SingleCore RM path
-// promotes the value CBs (rm_input_cb, rm_value_output_cb) from UInt16 to
-// Float32 (2× storage) and its per-row page size scales with the full W (Wt *
-// TILE_W * 4 B), so at Wt = 64 the sum of static CBs exceeds the ~1.5 MB L1
-// budget.  The MultiCore factory's UINT16 RM path uses per-tile pages and does
-// not scale with Wt, so we route Wt > 32 UINT16 RM inputs there.  Empirically
-// Wt = 32 stays comfortably below the L1 cap (~1.1 MB static CBs); Wt = 64
-// OOMs during program allocation.
-constexpr uint32_t SORT_WT_THRESHOLD_UINT16_ROW_MAJOR = 32;
+// UINT16 and FLOAT32 + ROW_MAJOR use a lower SingleCore threshold: both sort in
+// 32-bit DEST mode, so the SingleCore RM path holds values as Float32 (UINT16 is
+// promoted to it, 2× storage) and indices as UINT32, and its per-row page size
+// scales with the full W (Wt * TILE_W * 4 B).  At Wt = 64 the sum of static CBs
+// exceeds the ~1.5 MB L1 budget; Wt = 32 stays below it (~1.1 MB).  The
+// MultiCore factory's RM path uses per-tile pages and does not scale with Wt, so
+// UINT16 RM inputs above the threshold go there, and so do FLOAT32 RM inputs up
+// to Wt = 64 (see below).
+constexpr uint32_t SORT_WT_THRESHOLD_ROW_MAJOR_32BIT = 32;
 
 SortDeviceOperation::program_factory_t SortDeviceOperation::select_program_factory(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
@@ -51,8 +51,8 @@ SortDeviceOperation::program_factory_t SortDeviceOperation::select_program_facto
             SortProgramFactoryCrossCoreDataExchange::CrossCoreDataExchangeSortSlicingStrategy::USE_AS_MANY_CORES);
 
     const bool is_uint16 = (input_dtype == DataType::UINT16);
-    const uint32_t single_core_wt_threshold =
-        (is_uint16 && is_row_major) ? SORT_WT_THRESHOLD_UINT16_ROW_MAJOR : SORT_WT_THRESHOLD;
+    const bool row_major_32bit = is_row_major && (is_uint16 || input_dtype == DataType::FLOAT32);
+    const uint32_t single_core_wt_threshold = row_major_32bit ? SORT_WT_THRESHOLD_ROW_MAJOR_32BIT : SORT_WT_THRESHOLD;
 
     if (Wt <= single_core_wt_threshold) {
         // Single-core implementation
@@ -65,7 +65,11 @@ SortDeviceOperation::program_factory_t SortDeviceOperation::select_program_facto
     // DRAM factory, which already has both reader and writer UInt16↔Float32
     // conversion paths for TILE and ROW_MAJOR (see
     // SortProgramFactorySingleRowMultiCore and its dataflow kernels).
-    if (!is_uint16 && Wt <= total_number_of_tiles_for_hybrid_approach) {
+    // FLOAT32 RM inputs that left SingleCore only for L1 (Wt <= SORT_WT_THRESHOLD)
+    // take the same DRAM route: CrossCore's row-major path mishandles inputs
+    // taller than one tile row (#54309).
+    const bool row_major_l1_fallback = row_major_32bit && Wt <= SORT_WT_THRESHOLD;
+    if (!is_uint16 && !row_major_l1_fallback && Wt <= total_number_of_tiles_for_hybrid_approach) {
         // Hybrid implementation
         return SortProgramFactoryCrossCoreDataExchange{};
     }
