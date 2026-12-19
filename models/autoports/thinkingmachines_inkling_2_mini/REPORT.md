@@ -1,4 +1,4 @@
-Current item: test the error jump at visit 36 by restoring late expert and projection precision | started 2026-12-19 06:10:06 UTC | next: compare first-pass ordering and the integrated real-history replay | latest B1 32768 DRAM utilization: 33.57% mixed at c5c3def23c5, 50.92% fast real text at a92f48f87c6
+Current item: time the twelve-ordered combined schedule at every real 32K history bucket | started 2026-12-19 06:13:54 UTC | next: verify arithmetic identity at all visits before selecting defaults | latest B1 32768 DRAM utilization: 33.57% mixed at c5c3def23c5, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -94,35 +94,35 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 476 completed jobs through 2026-12-19 05:48:02 UTC. Total 13.2295 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 483 completed jobs through 2026-12-19 06:13:38 UTC. Total 13.6555 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-19 05:48:31 UTC
+## Run cost at 2026-12-19 06:16:51 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,238.8215 API-equivalent · 2,338,771,963 tokens
+$1,261.1049 API-equivalent · 2,385,155,280 tokens
 
-14.4336 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+14.9056 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2328162332 | 2310436550 | 0 | 4289458 | 2332451790 | 1237.5592 | 70.5147 |
+| gpt-6.3-astra | 2374490482 | 2356561353 | 0 | 4344625 | 2378835107 | 1259.8426 | 72.3972 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 2334446198 | 2316577843 | 0 | 4325765 | 2338771963 | 1238.8215 | 14.4336 |
+| Total (elapsed) | 2380774348 | 2362702646 | 0 | 4380932 | 2385155280 | 1261.1049 | 14.9056 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 952542320 | 945310741 | 0 | 1642572 | 954184892 | 501.6798 | 14.4336 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 489881250 | 486051961 | 0 | 917783 | 490799033 | 261.7664 | 14.4023 |
+| main | 981652072 | 974284360 | 0 | 1676769 | 983328841 | 515.7262 | 14.9056 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 497304122 | 493461297 | 0 | 923962 | 498228084 | 265.0856 | 14.8780 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 522014332 | 518133203 | 0 | 1004733 | 523019065 | 278.4916 | 14.1345 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 525330517 | 521429232 | 0 | 1008663 | 526339180 | 280.1285 | 14.4401 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 249880565 | 247943436 | 0 | 532914 | 250413479 | 135.9910 | 10.2597 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 14.3158 |
-| Total (elapsed) | 2334446198 | 2316577843 | 0 | 4325765 | 2338771963 | 1238.8215 | 14.4336 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 256359906 | 254389255 | 0 | 543775 | 256903681 | 139.2719 | 10.4746 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 14.7301 |
+| Total (elapsed) | 2380774348 | 2362702646 | 0 | 4380932 | 2385155280 | 1261.1049 | 14.9056 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -505,7 +505,21 @@ $1,238.8215 API-equivalent · 2,338,771,963 tokens
 | measure native PACK saturation on compact KV corrections | 2318731 | 2312510 | 0 | 2662 | 2321393 | 1.0813 | 0.0310 |
 | integrate saturating byte corrections into the twelve-visit candidate | 2124146 | 2117344 | 0 | 1863 | 2126009 | 0.9759 | 0.0204 |
 | profile signed routing and six ordered visits on a real 32K history | 3816853 | 3805867 | 0 | 3673 | 3820526 | 1.7572 | 0.0698 |
-| Total (elapsed) | 2334446198 | 2316577843 | 0 | 4325765 | 2338771963 | 1238.8215 | 14.4336 |
+| compare signed router with twelve or eighteen expanded KV visits | 1715587 | 1709376 | 0 | 2184 | 1717771 | 0.8208 | 0.0146 |
+| disable unused development routes in the release launcher | 496793 | 495274 | 0 | 1256 | 498049 | 0.2605 | 0.0085 |
+| check signed routing against the 32K control and expert sets | 2634183 | 2625684 | 0 | 2093 | 2636276 | 1.2020 | 0.0451 |
+| preserve expert order across the entire first recurrent pass | 3764702 | 3752535 | 0 | 3801 | 3768503 | 1.7504 | 0.0387 |
+| document the fused program boundaries and link development evidence | 6073619 | 6048272 | 0 | 6137 | 6079756 | 2.8676 | 0.0285 |
+| bound batch-specific projection changes and test the serving configuration | 11801191 | 11746773 | 0 | 16534 | 11817725 | 5.7954 | 0.0665 |
+| align the standalone SWE drift diagnostic with production weights | 1283079 | 1279836 | 0 | 742 | 1283821 | 0.5676 | 0.0039 |
+| verify the tuned wide experts and four-row pipeline before the real-history job | 5562796 | 5550778 | 0 | 3963 | 5566759 | 2.4750 | 0.0450 |
+| verify the integrated prompt and decode choices on the complete 32K benchmark | 4667279 | 4650423 | 0 | 5343 | 4672622 | 2.2087 | 0.0395 |
+| lock launch defaults and serving cache invariants into CPU tests | 3694421 | 3684971 | 0 | 4607 | 3699028 | 1.7339 | 0.0473 |
+| compare both per-visit audits with and without the wide tuning | 1919219 | 1913734 | 0 | 2639 | 1921858 | 0.9149 | 0.0224 |
+| test the error jump at visit 36 by restoring late expert and projection precision | 1109985 | 1087554 | 0 | 1134 | 1111119 | 0.6598 | 0.0438 |
+| verify candidate configuration and early routed errors against the two FP32 histories | 398383 | 387345 | 0 | 1648 | 400031 | 0.3092 | 0.0190 |
+| time the twelve-ordered combined schedule at every real 32K history bucket | 1206913 | 1192248 | 0 | 3086 | 1209999 | 0.7177 | 0.0490 |
+| Total (elapsed) | 2380774348 | 2362702646 | 0 | 4380932 | 2385155280 | 1261.1049 | 14.9056 |
 
 <!-- /measured-costs -->
 
@@ -1692,3 +1706,13 @@ The 209694 and 209744 changed sets vs FP32 begin at visit 2 position 14051 as wi
 **Integrated layer audit.** Re-run the 49fd36dad82 golden comparison with the exact 8c6959f23ad options. The changes to wide expert dispatch and shared KV reads must not change a single layer's error measurements or any prompt-to-narrow replay. B4 additionally has the direct B16 fork comparisons from real history. Estimate .06 h device and .02 h analysis. The static configuration removes four unused input options only after checking the resulting schedules at every decode width.
 
 **Final precision intervention.** The first reasoning pass on 49fd36dad82 localized a large median hidden error rise at visit 36 (21.692 to 554.747 ppm). Fix the 12/24/12 KV and ordinary signed-scaled projection layout and restore the missing corrections to all remaining experts, control and WO. The earlier late-projection-only case at 6b37d53f71f lost a top-1 match. Here the additional expert work costs up to 12 × 16 × (13.25 − 6.1) ms, ~1.37 s per 32K plus the measured .13 s for the other projections. A short unscaled mixed12 experiment had .0000718 KL with these additional corrections. Check long-position KL and agreement under the actual arithmetic. Estimate .015 h setup, .06 device h.
+
+**Independent forks at 49fd36dad82.** 147.4 s (.041 h). On reasoning and SWE the first changed expert sets are at visit 26, position 293 and visit 25, position 712. Counts are 117 and 351. Median output error rises from 8.876 to 520.390 ppm across visits 35 and 36 in SWE, the same transition as reasoning. The 16 independent decode forks matched the prompt comparison including all logits and routes on both datasets. The combined run will supply the detailed table. Analysis .008 h.
+
+The twelve-ordered candidate passed the host preflight against the exact schedule, including both layouts and all 16 batch sizes, validation of launch parameters, eight speed options, negative arguments, loader and counter unit tests. Twelve widths and five decode buckets. Estimate .02 h, actual .012 h.
+
+**Eighteen-visit result at fd834ae3950.** .0471 device h. The expert set first diverges from CPU at visit 6, position 22966 (selection margin 0.0596 ppm). Total 170134 sets differ across 29459 positions. Against the split24 control, the first difference now comes at visit 20. The continuation agrees less often with CPU than the twelve-ordered case (422/436 vs 424/436), and mean KL is higher. Keep twelve. Analysis .007 h.
+
+| Schedule | 128 s | 4K s | 32K s | Mean KL | p95 | Top-1 % | 128-position buckets, matches / scored |
+|---|---:|---:|---:|---:|---:|---:|---|
+| mixed18_pass | 0.1744 | 2.5106 | 21.5815 | 0.00374136 | 0.0105497 | 96.79 | 1/1, 117/128, 127/128, 125/127, 52/52 |
