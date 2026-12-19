@@ -565,7 +565,9 @@ class AttnStage:
             int(os.environ.get("ATTN_RING_SCHED", RING)),
             int(kvdt == ttnn.bfloat16),
             int(O_FP32),
-            int(os.environ.get("ATTN_EAGER", "0") == "1"),
+            int(
+                os.environ.get("ATTN_EAGER", "1") == "1"
+            ),  # on: b16 32K 63.25 -> 61.57 ms, neutral elsewhere (gate 23:53Z)
             int(os.environ.get("ATTN_SNAKE", "0") == "1"),
             (2 if os.environ.get("ATTN_DYN_FAKE") == "1" else 1)
             * int(
