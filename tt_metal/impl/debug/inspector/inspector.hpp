@@ -9,6 +9,7 @@
 #include <string>
 #include "impl/program/program_impl.hpp"
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/vocabulary/mesh_trace_id.hpp>
 #include "impl/dispatch/dispatch_core_common.hpp"
 
@@ -72,7 +73,12 @@ public:
         uint32_t fifo_size,
         uint64_t data_buffer_address) noexcept;
 
-    static void global_semaphore_created(const distributed::MeshBuffer* buffer, const CoreRangeSet& cores) noexcept;
+    // `device_coord` is given for a semaphore that lives on one device of the mesh only; then only that device is
+    // recorded. Without it every local device is recorded.
+    static void global_semaphore_created(
+        const distributed::MeshBuffer* buffer,
+        const CoreRangeSet& cores,
+        const std::optional<distributed::MeshCoordinate>& device_coord = std::nullopt) noexcept;
     static void global_semaphore_reset(const distributed::MeshBuffer* buffer, uint32_t value) noexcept;
 
     static void emit_debug_entry(

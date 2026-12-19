@@ -26,7 +26,12 @@ namespace tt::tt_metal::experimental::per_core_allocation {
 //  - With `device_coord`: L1 is reserved on `cores` of that one device only, and only that device is written, at
 //    creation and by reset_semaphore_value(). No other device holds the semaphore: do not hand its address to a
 //    kernel running on another device. On a mesh shared by several MPI ranks every rank must make the call, in the
-//    same order: the rank driving the device reserves and writes, and the others learn the address from it.
+//    same order: the rank driving the device reserves and writes, and the others learn the address from it. If the
+//    reservation or the write of `initial_value` fails on that rank, the call fails on every rank.
+//  - The address is shared only between MPI ranks that each drive a device of the mesh. A process that opened the
+//    mesh but drives none of its devices, while one other process drives all of them, cannot learn the address:
+//    there the call fails, with or without `device_coord`, while it succeeds on the process that drives the devices.
+//    Make the call only on the driving process in that setup.
 //  - The semaphore owns the reservation. It is freed when the last copy of the GlobalSemaphore is destroyed.
 //  - GlobalSemaphore::address() returns the address, which is the same on every core and device it is reserved on.
 //  - The call fails, and reserves nothing, when no address is free on all of those cores at once.

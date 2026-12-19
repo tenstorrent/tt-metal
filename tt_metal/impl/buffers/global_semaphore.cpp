@@ -96,6 +96,7 @@ GlobalSemaphoreImpl GlobalSemaphoreImpl::create_per_core(
         .sharding_args = std::move(sharding_args),
     };
 
+    // The co-owners' context exists, on every rank, only when several MPI ranks each drive a device of the mesh.
     const auto& context = mesh_device->impl().coowner_context();
     if (!device_coord.has_value()) {
         // A common address on every device needs every device's free L1, and this rank sees only its own devices.
@@ -104,61 +105,81 @@ GlobalSemaphoreImpl GlobalSemaphoreImpl::create_per_core(
             context == nullptr,
             "A per-core global semaphore on every device of the mesh is not supported on a mesh that several MPI "
             "ranks share. Pass a device coordinate to place it on one device, or create a lockstep GlobalSemaphore.");
+        // Without that context a device can still belong to another rank: one other rank drives the whole mesh.
+        for (const auto& coord : distributed::MeshCoordinateRange(mesh_device->shape())) {
+            TT_FATAL(
+                mesh_device->impl().is_local(coord),
+                "Per-core global semaphore: this process does not drive device {} of the mesh. Without a device "
+                "coordinate the semaphore can only be created by the process that drives every device of the mesh.",
+                coord);
+        }
         impl.buffer_ = experimental::per_core_allocation::create_at_common_address(
             replicated_config, device_local_config, mesh_device, std::nullopt);
-    } else {
-        const bool device_is_local = mesh_device->impl().is_local(*device_coord);
-        TT_FATAL(
-            device_is_local || context != nullptr,
-            "Per-core global semaphore: this process does not drive device {}, and the mesh has no context to learn "
-            "the address from the process that does.",
-            *device_coord);
-
-        // Sent in place of the address when the allocation failed, so that the co-owners fail too instead of
-        // waiting.
-        constexpr uint32_t allocation_failed = std::numeric_limits<uint32_t>::max();
-        uint32_t local_address = 0;
-        std::exception_ptr failure;
-        if (device_is_local) {
-            try {
-                impl.buffer_ = experimental::per_core_allocation::create_at_common_address(
-                    replicated_config, device_local_config, mesh_device, device_coord);
-                local_address = static_cast<uint32_t>(impl.buffer_->address());
-            } catch (...) {
-                failure = std::current_exception();
-                local_address = allocation_failed;
-            }
-        }
-        // Only a rank driving the device knows the address. The others send 0, so the maximum is that address.
-        uint32_t shared_address = local_address;
-        if (context) {
-            context->all_reduce(
-                ttsl::Span<uint32_t>(&local_address, 1),
-                ttsl::Span<uint32_t>(&shared_address, 1),
-                distributed::multihost::ReduceOp::MAX);
-        }
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
-        TT_FATAL(
-            shared_address != allocation_failed,
-            "The rank driving device {} failed to allocate the per-core global semaphore.",
-            *device_coord);
-        if (!device_is_local) {
-            TT_FATAL(
-                shared_address != 0,
-                "No rank sharing the mesh allocated the per-core global semaphore on device {}.",
-                *device_coord);
-            impl.remote_address_ = shared_address;
-        }
-    }
-
-    // A rank that does not drive the device holds no buffer: there is nothing for it to report or to write.
-    if (impl.buffer_ != nullptr) {
         Inspector::global_semaphore_created(impl.buffer_.get(), impl.cores_);
+        if (initial_value.has_value()) {
+            impl.reset_semaphore_value(initial_value.value(), mesh_cq);
+        }
+        return impl;
     }
-    if (initial_value.has_value()) {
-        impl.reset_semaphore_value(initial_value.value(), mesh_cq);
+
+    const bool device_is_local = mesh_device->impl().is_local(*device_coord);
+    // A lockstep buffer is no way out here: on a process that drives no device it has address 0, which is not the
+    // address the driving process reserved. So this process cannot learn the address, and it fails.
+    TT_FATAL(
+        device_is_local || context != nullptr,
+        "Per-core global semaphore: this process does not drive device {}, and it cannot learn the address from the "
+        "process that does. The address is only shared between MPI ranks that each drive a device of the mesh. "
+        "Create the semaphore only on the rank that drives the device.",
+        *device_coord);
+
+    // Sent in place of the address when the owner failed, so that the co-owners fail too instead of waiting.
+    constexpr uint32_t allocation_failed = std::numeric_limits<uint32_t>::max();
+    uint32_t local_address = 0;
+    std::exception_ptr failure;
+    if (device_is_local) {
+        try {
+            impl.buffer_ = experimental::per_core_allocation::create_at_common_address(
+                replicated_config, device_local_config, mesh_device, device_coord);
+            local_address = static_cast<uint32_t>(impl.buffer_->address());
+            Inspector::global_semaphore_created(impl.buffer_.get(), impl.cores_, device_coord);
+            // The initial value is written before the address is shared, so that a failed write also reaches the
+            // co-owners. The blocking write takes no call that the other ranks would have to join.
+            if (initial_value.has_value()) {
+                impl.reset_semaphore_value(initial_value.value(), mesh_cq);
+            }
+        } catch (...) {
+            failure = std::current_exception();
+            local_address = allocation_failed;
+            // Frees the L1 if the allocation succeeded and the write failed.
+            impl.buffer_ = nullptr;
+        }
+    }
+    // Only a rank driving the device knows the address. The others send 0, so the maximum is that address.
+    uint32_t shared_address = local_address;
+    if (context) {
+        context->all_reduce(
+            ttsl::Span<uint32_t>(&local_address, 1),
+            ttsl::Span<uint32_t>(&shared_address, 1),
+            distributed::multihost::ReduceOp::MAX);
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    TT_FATAL(
+        shared_address != allocation_failed,
+        "The rank driving device {} failed to create the per-core global semaphore.",
+        *device_coord);
+    if (context) {
+        // Checked on every rank sharing the mesh, the rank that allocated included, so that they all fail together.
+        // 0 means no rank reserved L1: no rank drives the device, or graph capture intercepted the allocation.
+        TT_FATAL(
+            shared_address != 0,
+            "No rank sharing the mesh allocated the per-core global semaphore on device {}.",
+            *device_coord);
+    }
+    if (!device_is_local) {
+        // This rank holds no buffer: there is nothing for it to report or to write.
+        impl.remote_address_ = shared_address;
     }
     return impl;
 }
@@ -230,7 +251,7 @@ void GlobalSemaphoreImpl::setup_buffer(
         },
         device_,
         address);
-    Inspector::global_semaphore_created(buffer_.get(), cores_);
+    Inspector::global_semaphore_created(buffer_.get(), cores_, device_coord_);
 
     if (initial_value.has_value()) {
         this->reset_semaphore_value(initial_value.value(), mesh_cq);

@@ -547,7 +547,10 @@ void Inspector::host_socket_created(
     }
 }
 
-void Inspector::global_semaphore_created(const distributed::MeshBuffer* buffer, const CoreRangeSet& cores) noexcept {
+void Inspector::global_semaphore_created(
+    const distributed::MeshBuffer* buffer,
+    const CoreRangeSet& cores,
+    const std::optional<distributed::MeshCoordinate>& device_coord) noexcept {
     auto* data = get_inspector_data(buffer);
     if (!data) {
         return;
@@ -556,8 +559,15 @@ void Inspector::global_semaphore_created(const distributed::MeshBuffer* buffer, 
         inspector::GlobalSemaphoreData semaphore_data;
         semaphore_data.address = buffer->address();
         semaphore_data.cores = cores;
-        for (const auto* device : buffer->device()->impl().get_devices()) {
-            semaphore_data.chip_ids.push_back(device->id());
+        if (device_coord.has_value()) {
+            // The semaphore is used on this one device only. A device another process drives is not recorded here.
+            if (buffer->device()->impl().is_local(*device_coord)) {
+                semaphore_data.chip_ids.push_back(buffer->device()->impl().get_device(*device_coord)->id());
+            }
+        } else {
+            for (const auto* device : buffer->device()->impl().get_devices()) {
+                semaphore_data.chip_ids.push_back(device->id());
+            }
         }
         std::lock_guard<std::mutex> lock(data->mesh_buffers_mutex);
         data->global_semaphores_data.insert_or_assign(buffer, std::move(semaphore_data));

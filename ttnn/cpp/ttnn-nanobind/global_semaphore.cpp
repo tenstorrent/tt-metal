@@ -88,7 +88,11 @@ void py_module(nb::module_& mod) {
             - ``device_coord`` given: L1 is reserved on ``cores`` of that one device only, and only that device
               is written, at creation and by ``reset_global_semaphore_value``. No other device holds the
               semaphore, so do not pass its address to a kernel on another device. On a mesh that several MPI
-              ranks share, every rank must make the call, in the same order.
+              ranks share, every rank must make the call, in the same order. If it fails on the rank that
+              drives the device, it raises on every rank.
+            - A process that opened the mesh but drives none of its devices, while one other process drives
+              all of them, cannot learn the address. There the call raises, with or without ``device_coord``.
+              Make the call only on the process that drives the devices in that setup.
             - The semaphore owns the reservation. It is freed when the returned object is destroyed.
             - ``get_global_semaphore_address`` returns the address. It is the same on every core and device
               the semaphore is reserved on.
