@@ -176,6 +176,7 @@ def main():
         "--credits", nargs="+", default=[",".join(map(str, MoE.credits))], help="W1,W2 in-flight cache entries"
     )
     p.add_argument("--evict", nargs="+", type=int, choices=(0, 1), default=[int(MoE.evict)])
+    p.add_argument("--early-tp", nargs="+", type=int, choices=range(8), default=[0])
     p.add_argument("--route-input", nargs="+", type=int, choices=(0, 1, 2, 3, 5, 6, 7), default=[0])
     p.add_argument("--cache-level", nargs="+", type=int, choices=range(7), default=[MoE.cache_level])
     p.add_argument("--striped", nargs="+", type=int, choices=(0, 1), default=[0])
@@ -295,6 +296,7 @@ def main():
                         phases,
                         plane_reads,
                         networks,
+                        early_tp,
                         route_input,
                         shared_depth,
                         steady_up,
@@ -321,6 +323,7 @@ def main():
                         ([4, 2] if a.compare_input_passes else a.dual_phases),
                         a.plane_reads,
                         a.batch_networks,
+                        a.early_tp,
                         a.route_input,
                         a.shared_depth,
                         a.steady_up,
@@ -332,6 +335,10 @@ def main():
                         if any(a.route_input):
                             assert batch == 16 and a.route_input[0] == 0
                             print("route input", route_input, flush=True)
+                        if any(a.early_tp):
+                            assert batch == 16 and a.early_tp[0] == 0
+                            print("early TP", early_tp, flush=True)
+                        model.early_tp = early_tp
                         model.route_input = route_input
                         model.batch_networks = networks
                         model.shared_depth = shared_depth

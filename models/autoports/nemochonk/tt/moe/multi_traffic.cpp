@@ -4,6 +4,9 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "multi.hpp"
+#ifdef NEMO_EARLY_TP
+#include "../batch/early_tp.hpp"
+#endif
 constexpr uint32_t row_arg = 8;
 constexpr uint32_t peer_arg = 8 + batch;
 uint64_t addr(uint32_t xy, uint32_t address) { return get_noc_addr(xy >> 16, xy & 65535, address); }
@@ -467,8 +470,26 @@ void kernel_main() {
             }
             tape.mark(4 + u / 2);
         }
+#ifdef NEMO_EARLY_TP
+        static_assert(batch == 16);
+        early_tp::send_columns(
+            [&](uint32_t first) {
+                cb_wait_front(17, 2);
+                const uint32_t dst = output + 6144 + slot * 64;
+                for (uint32_t i = 0; i < 2; ++i) {
+                    noc_async_write_one_packet(get_read_ptr(17) + i * 64, row(first + i, dst), 64);
+                }
+                // CB17 holds all 16 rows. No page wraps during this call.
+                cb_pop_front(17, 2);
+            },
+            [&](uint32_t id) {
+                noc_async_write_barrier();
+                signal(leader, id);
+            });
+#else
         scatter<17>(output + 6144 + slot * 64);
         signal(leader, 0);
+#endif
     }
     noc_async_atomic_barrier();
     tape.mark(15);

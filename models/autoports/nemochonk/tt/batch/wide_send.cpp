@@ -7,6 +7,9 @@
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 
+#ifdef NEMO_EARLY_TP
+#include "early_tp.hpp"
+#endif
 #ifndef NEMO_DIRECT_TP
 #define NEMO_DIRECT_TP 0
 #endif
@@ -89,11 +92,28 @@ void kernel_main() {
     for (uint32_t wave = 0; wave < batch / links; ++wave) {
         const auto row = wave * links + link;
         const auto xy = core(row);
+#ifdef NEMO_EARLY_TP
+        static_assert(links == 2 && producers == 56 && batch == 16 && payload == 8192);
+        if (const auto id = early_tp::ready(wave * links)) {
+            // All shared branches were ready before wave zero. Each
+            // remaining group needs only the 24 routed down columns.
+            auto* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id));
+            noc_semaphore_wait(done, link == 0 ? 24 : 1);
+            if constexpr (link == 0) {
+                noc_semaphore_inc(addr(core(1), get_semaphore(id)), 1);
+            }
+            noc_async_read(addr(xy, partial), buffer(wave), payload);
+        }
+#endif
 #if NEMO_DIRECT_TP < 2
         setup(wave, xy);
 #endif
         noc_async_read_barrier();
-        if (row + links < batch) {
+        if (row + links < batch
+#ifdef NEMO_EARLY_TP
+            && !early_tp::ready((wave + 1) * links)
+#endif
+        ) {
             noc_async_read(addr(core(row + links), partial), buffer(wave + 1), payload);
         }
 #if !NEMO_DIRECT_TP

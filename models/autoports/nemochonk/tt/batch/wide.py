@@ -193,8 +193,11 @@ class Boundary:
         )
         return cbs, [reader, mix]
 
-    def sending_program(self, build, site, producers, batch, moe=False, *, release=0):
+    def sending_program(self, build, site, producers, batch, moe=False, *, release=0, early_tp=0):
         """Complete a worker program with a two-link all-gather. Alternate sites across all branches."""
+        assert not early_tp or (
+            batch == 16 and moe and self.links == 2 and producers.num_cores() == 56 and early_tp in range(1, 8)
+        )
         assert not release or (batch == 16 and not moe and self.links == 2)
         payload = 8192 if moe else 6144
         packet = min(payload, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // PAGE * PAGE)
@@ -231,7 +234,8 @@ class Boundary:
                     core_ranges=ranges([worker]),
                     compile_time_args=[batch, payload, packet, producers.num_cores(), link, self.links],
                     runtime_args=args(worker, params),
-                    defines=[("NEMO_DIRECT_TP", str(release))] if release else [],
+                    defines=([("NEMO_DIRECT_TP", str(release))] if release else [])
+                    + ([("NEMO_EARLY_TP", str(early_tp))] if early_tp else []),
                     config=ttnn.DataMovementConfigDescriptor(
                         processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
                     ),

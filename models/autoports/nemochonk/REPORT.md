@@ -1,4 +1,4 @@
-Current item: Verify release HTTP under standard capacity and concurrent load | Started 2026-12-19T00:38:14Z | Next: Probe six-core DSA projections and batch expert tail | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
+Current item: Overlap B16 expert output exchange with down projection | Started 2026-12-19T00:39:22Z | Next: Time the release sweep and select the ring | B1 32768 decode DRAM utilization: 70.647% forward, 70.414% sampled (1797640488 unmarked, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1965,3 +1965,28 @@ target 3.3 µs/wave at 1.66 µs/row. .12–.20 h prototype. HTTP
 use of six otherwise idle workers (.4–.7 h prototype, .04 h board).
 Ideal additional saving below 1.3 µs/query against a 2.465 µs
 projection floor. Compare with concurrent cost to attention.
+
+00:39 UTC. Estimate .18 h + .04 h device for overlapping the
+B16 exchange with the end of the expert computation. 1797640534
+L66 mode 2 both14, final latent W2 stripe sent 376.41 µs,
+all ranks finished normalizing at 408.18, output returned to row
+workers by 421.52. Start sending after rows 8,12 or 14, optionally
+all three, with independent semaphores on the boundary cores.
+The first wave waits for all 32 shared and 24 down workers, later
+waves for 24 down workers each. Two links, 8192 B/row, ~3.93 µs
+link floor including forwarding at 25 GB/s. Aim to recover 8–14
+of the 31.77 µs post-scatter exchange/normalization time, .22–.39 ms
+at 28 layers, without changing reduction order or buffers.
+
+00:41 UTC. B16 early TP prototype .025 h. Initial CPU mock compile
+failed signed comparison in an assertion. Fixed expected count to
+unsigned. ASan/UBSan passed 57,344 shuffled delivery schedules on
+the production header and 261+7 CPU checks pass. No change in the
+unselected kernels. 1797640670 90b49c0180 173 s, first HTTP gate
+on the combined accuracy defaults. Standard capacity, 117 KiB.
+B1 128/4096/32768 TTFT .05772/.45036/3.87796 s, 153.37/152.46/
+149.89 t/s. B16 .26791/5.47755/39.61664 s and 48.35/29.00/
+31.52 t/s/user. No preemptions or host decode sampling. Against
+1797638279 B1 T4096 saved 16.9 ms, T32768 saved 156.7 ms, but
+B1 128/128 lost 7.9 t/s. Measure the ring before attributing this
+to added gate work.

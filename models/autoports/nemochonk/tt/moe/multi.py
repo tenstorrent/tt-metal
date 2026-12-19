@@ -220,6 +220,11 @@ class Group:
                 + ([("NEMO_MOE_ALIAS_INPUT", "1")] if alias and not dual else [])
                 + ([("NEMO_MOE_STRIPE", "1")] if striped else [])
                 + ([("NEMO_ROUTE_INPUT", str(route_input))] if route_input and name != "weight" else [])
+                + (
+                    [("NEMO_EARLY_TP", str(layer.early_tp))]
+                    if name == "traffic" and role == LATENT and rows == 16 and layer.early_tp
+                    else []
+                )
                 + ([("NEMO_BATCH_AHEAD", str(ahead.pages))] if ahead is not None else [])
                 + (
                     [("NEMO_ROW_ACTIVATION", "1")]
@@ -550,7 +555,7 @@ def bind_moe(
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, involved, 0) for i in range(1, 8)]
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
-    plan = b.sending_program(build, site, producers, batch, moe=True)
+    plan = b.sending_program(build, site, producers, batch, moe=True, early_tp=layer.early_tp if batch == 16 else 0)
     tensors = [
         old,
         res,
