@@ -3,6 +3,7 @@
 
 import argparse
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -11,6 +12,8 @@ import ttnn
 
 from ...reference.fp32 import Checkpoint, snapshot_path
 from ..dense import args, flat, ring
+from ..kv_order import permute
+from ..page_order import index_pages
 from ..probe import traced_us
 from . import KERNELS, bind
 from . import cache as kv_format
@@ -163,24 +166,31 @@ def replay_index(mesh, ckpt, options):
             inputs = captured_inputs(data, p, options.replay_row)
             seed = torch.get_rng_state()
             baseline = None
-            for mode in modes:
+            cases = [(mode, False) for mode in modes]
+            if options.paired_banks:
+                cases.extend([("tp_bitmap_pad", True), ("tp_bitmap_pad", False)])
+            for mode, phase in cases:
                 torch.set_rng_state(seed)
                 print("capture", file.name, "row", options.replay_row, "mode", mode)
-                result = run(
-                    mesh,
-                    inputs,
-                    w,
-                    None,
-                    [p],
-                    options.block,
-                    options.timing,
-                    options.ties,
-                    options.dump_scores,
-                    options.compressed,
-                    mode,
-                    1,
-                    options.profile,
-                )
+                if options.paired_banks:
+                    print("xor page mapping, KV phase", int(phase), flush=True)
+                with patch.object(kv_format, "KV_PHASE", phase):
+                    result = run(
+                        mesh,
+                        inputs,
+                        w,
+                        None,
+                        [p],
+                        options.block,
+                        options.timing,
+                        options.ties,
+                        options.dump_scores,
+                        options.compressed,
+                        mode,
+                        1,
+                        options.profile,
+                        xor_pages=options.paired_banks,
+                    )
                 if baseline is None:
                     baseline = result
                 else:
@@ -203,6 +213,8 @@ def run(
     index_mode=None,
     groups=1,
     profile=False,
+    *,
+    xor_pages=False,
 ):
     batch = len(positions)
     q, kv, iq, ik, mix = inputs
@@ -216,10 +228,19 @@ def run(
         mix = torch.zeros_like(mix)
     n = -(-rows // block)
     perm = torch.randperm(batch * n).reshape(batch, n)
-    table = F.pad(perm, (0, -n % 16)).int()
+    if xor_pages:
+        assert batch == 1 and block == 32 and n <= 32768 and not compressed
+        # Use 32768 table entries, with page zero reserved and 1..n
+        # allocated in arrival order. Poison even unreferenced pages.
+        physical = 32769
+        perm = index_pages("xor", physical)[1 : n + 1].reshape(1, n)
+        table = F.pad(perm, (0, 32768 - n)).int()
+    else:
+        physical = perm.numel()
+        table = F.pad(perm, (0, -n % 16)).int()
     pos = F.pad(torch.tensor(positions, dtype=torch.int32), (0, -batch % 16), value=-1)[None]
     slots = (perm[:, :, None] * block + torch.arange(block)).flatten(1)
-    cache = torch.full((perm.numel() * block, 512), torch.nan, dtype=torch.bfloat16)
+    cache = torch.full((physical * block, 512), torch.nan, dtype=torch.bfloat16)
     keys = torch.full((len(cache), 128), torch.nan, dtype=torch.bfloat16)
     expected = []
     reference_ids = {}
@@ -270,7 +291,13 @@ def run(
 
         return ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-    state = list(map(upload, (pos, table, pack_cache(cache) if compressed else cache, kv_format.pack_index(keys))))
+    def formatted_cache():
+        if kv_format.KV_PHASE:
+            assert not compressed and xor_pages
+            return permute(cache)
+        return pack_cache(cache) if compressed else cache
+
+    state = list(map(upload, (pos, table, formatted_cache(), kv_format.pack_index(keys))))
     selected = upload(torch.full((batch, 2048), -1, dtype=torch.int32))
     addrs = [vectors_tt.buffer_address() + offset * 2 for offset in (0, 1024, 1280, 1536, 2048, 2176)]
     trace = [upload(torch.zeros(batch, -(-rows // 32), 32, dtype=torch.int32))] if dump else []
@@ -288,6 +315,11 @@ def run(
         index_mode=index_mode,
         groups=groups,
         timing=profile_marks[0] if profile else None,
+        **(
+            dict(tp_history=8, key_network=4, tp_packets=1, probability=3)
+            if xor_pages and index_mode == "tp_bitmap_pad"
+            else {}
+        ),
     )
     core = ttnn.CoreCoord(0, 1)
     send = ttnn.KernelDescriptor(
@@ -367,9 +399,7 @@ def run(
         slot = slots[user, p]
         cache[slot] = kv[p].bfloat16()
         keys[slot] = ik[p].bfloat16()
-    for device_cache, target in zip(
-        state[2:], (pack_cache(cache) if compressed else cache, kv_format.pack_index(keys))
-    ):
+    for device_cache, target in zip(state[2:], (formatted_cache(), kv_format.pack_index(keys))):
         for rank in ttnn.get_device_tensors(device_cache):
             torch.testing.assert_close(ttnn.to_torch(rank), target, rtol=0, atol=0, equal_nan=True)
     print("cache checks passed")
@@ -436,7 +466,22 @@ def main():
     parser.add_argument("--groups", type=int, choices=(1, 4), default=1)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--compare-groups", action="store_true")
+    parser.add_argument(
+        "--paired-banks",
+        action="store_true",
+        help="Replay BF16 TP attention with XOR page placement and alternate KV bank order",
+    )
     a = parser.parse_args()
+    if a.paired_banks and not (
+        a.replay_index
+        and a.index_mode == "tp_bitmap_pad"
+        and a.block == 32
+        and not (a.ties or a.compressed or a.batch or a.dump_scores)
+        and a.timing
+    ):
+        parser.error(
+            "--paired-banks needs --replay-index --index-mode tp_bitmap_pad --timing, B1, BF16 and 32-token pages"
+        )
     if a.positions is None:
         a.positions = [32768] if a.replay_index else [0, 17, 32, 235, 511]
     a.positions *= a.repeat
