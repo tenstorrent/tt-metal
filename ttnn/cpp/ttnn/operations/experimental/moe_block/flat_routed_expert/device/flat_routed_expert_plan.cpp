@@ -1231,11 +1231,14 @@ FlatRoutedExpertPlan make_flat_routed_expert_plan(
                     return p;
                 }
                 tried += fmt::format(
-                    "{}{} rows {} h buffers: {} B",
+                    "{}{} rows {} h buffers: {} B (gu {} dn {} x {})",
                     tried.empty() ? "" : "; ",
                     p.row_tiles_per_sub_block * TILE_HEIGHT,
                     p.down_h_buffers,
-                    p.arena_tiles * kArenaUnitBytes);
+                    p.arena_tiles * kArenaUnitBytes,
+                    p.gate_up_arena_bytes,
+                    p.down_arena_bytes,
+                    p.x_feeder_arena_bytes);
                 // (fewer rows than mt: the rows a sub-block were already at their least)
                 mt = std::min(mt, p.row_tiles_per_sub_block);
             } catch (const std::exception& e) {
