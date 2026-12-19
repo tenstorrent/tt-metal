@@ -138,6 +138,33 @@ class Release(unittest.TestCase):
         with self.assertRaises(SystemExit), patch("sys.stderr"):
             launch.options(MILLION.server() + ["--batch-attention-depth", "4"])
 
+    def test_inactive_rows_and_short_gdp(self):
+        for profile in (CONVERSATION, EXTENDED, release.STANDARD, MILLION):
+            basic = profile.server()
+            env = launch.weight_environment(launch.options(basic))
+            self.assertEqual(env["NEMO_BATCH_IDLE"], "0")
+            self.assertEqual(env["NEMO_GDP_SHORT"], "control")
+            for mode in ("lag", "fold"):
+                extra = ["--gdp-short", mode]
+                if profile != MILLION:
+                    extra += ["--batch-idle", "2", "--batch-startup", "3", "--batch-stage", "1"]
+                opt = launch.options(basic + extra)
+                args = flags(opt) + feature_flags(opt)
+                if profile.snapshots:
+                    args += ["--prefix-slots", str(profile.snapshots)]
+                active = launch.weight_environment(launch.options(args))
+                self.assertEqual(active["NEMO_BATCH_IDLE"], "0" if profile == MILLION else "2")
+                self.assertEqual(active["NEMO_GDP_SHORT"], mode)
+        standard = release.STANDARD.server()
+        for args in [
+            list(x for x in standard if x != "--short-projection") + ["--gdp-short", "fold"],
+            standard + ["--batch-idle", "3"],
+            MILLION.server() + ["--batch-idle", "2"],
+            list(x for x in standard if x != "--deep-experts") + ["--batch-idle", "2"],
+        ]:
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                launch.options(args)
+
     def test_batch_schedules(self):
         extra = ["--batch-stage", "1", "--batch-startup", "3", "--batch-return", "15"]
         for profile in (CONVERSATION, EXTENDED, release.STANDARD):

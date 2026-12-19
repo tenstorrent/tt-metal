@@ -65,6 +65,17 @@ def interleave_options(parser):
         help="Use the full precision reciprocal in the selected wide residual reads",
     )
     parser.add_argument(
+        "--batch-idle",
+        type=int,
+        choices=(1, 2),
+        help="B16 inactive rows: shorten reads (1) or skip both routed products (2)",
+    )
+    parser.add_argument(
+        "--gdp-short",
+        choices=("fold", "lag"),
+        help="Fold short GDP preparation and overlap projections on 128-row chunks",
+    )
+    parser.add_argument(
         "--batch-startup",
         type=int,
         choices=(1, 2, 3),
@@ -550,6 +561,12 @@ def options(argv=None):
                 "--extended-route requires the 240K conversation pool, --four-scatter, --batch-unpack and --overlap-decode, without --batch-route"
             )
         args.batch_route = args.extended_route
+    if args.gdp_short and not args.short_projection:
+        parser.error("--gdp-short requires --short-projection")
+    if args.batch_idle and not (
+        args.batch_route and args.dual and args.stripe_decode and args.deep_experts and args.early_tp
+    ):
+        parser.error("--batch-idle requires early TP, split experts, striped decode, deep experts and B16 routing")
     if args.batch_return and not (args.batch_route and args.dual and args.stripe_decode):
         parser.error("--batch-return needs split experts, striped decode and B16 BF16 routing")
     if (args.batch_startup or args.batch_stage) and not (
@@ -733,6 +750,8 @@ def weight_environment(args):
         NEMO_ROUTED_PRECISION=str(getattr(args, "routed_precision", None) or 0),
         NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",
         NEMO_BATCH_STAGE=str(getattr(args, "batch_stage", None) or 0),
+        NEMO_BATCH_IDLE=str(getattr(args, "batch_idle", None) or 0),
+        NEMO_GDP_SHORT=getattr(args, "gdp_short", None) or "control",
         NEMO_BATCH_STARTUP=str(getattr(args, "batch_startup", None) or 0),
         NEMO_BATCH_RETURN=str(getattr(args, "batch_return", None) or 0),
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),

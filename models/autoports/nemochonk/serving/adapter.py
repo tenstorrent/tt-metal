@@ -98,6 +98,7 @@ def configure_weights():
             from ..tt.gdp.mixer import ProjectionPair
 
             ProjectionPair.short_w1_depth = 8
+            ProjectionPair.short_pipeline = os.getenv("NEMO_GDP_SHORT", "control")
         Prefill.four_scatter = os.getenv("NEMO_FOUR_SCATTER") == "1"
         Prefill.retain_down = os.getenv("NEMO_RETAIN_DOWN") == "1"
         Prefill.tiled_up = os.getenv("NEMO_TILED_UP") == "1"
@@ -131,6 +132,7 @@ def configure_weights():
         from ..tt.attention import Attention
 
         MoE.route_stage = int(os.getenv("NEMO_BATCH_STAGE", "0"))
+        MoE.batch_idle = int(os.getenv("NEMO_BATCH_IDLE", "0"))
         MoE.batch_startup = int(os.getenv("NEMO_BATCH_STARTUP", "0"))
         Attention.batch_return = int(os.getenv("NEMO_BATCH_RETURN", "0"))
         MoE.shared_depth = int(os.getenv("NEMO_BATCH_SHARED_DEPTH", "1"))
