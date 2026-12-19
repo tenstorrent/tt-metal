@@ -22,7 +22,12 @@ void kernel_main() {
     reconfig_data_format<SrcOrder::Reverse>(2, w);
     matmul_block_init<true>(2, w, 0, 1, m, chunk);
     pack_untilize_dest_init<1, up>(16);
-    for (uint32_t panel = 0; panel < 2; ++panel) {
+#ifdef NEMO_WAVE_W1
+    const uint32_t waves = get_arg_val<uint32_t>(0) / 64;
+#else
+    constexpr uint32_t waves = 2;
+#endif
+    for (uint32_t panel = 0; panel < waves; ++panel) {
         cb_reserve_back(16, m * up);
         tile_regs_acquire();
         for (uint32_t k = 0; k < 96; k += chunk) {

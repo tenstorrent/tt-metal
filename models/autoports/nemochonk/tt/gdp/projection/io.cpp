@@ -101,6 +101,11 @@ void kernel_main() {
     [[maybe_unused]] constexpr uint32_t notifications = 4;
 #endif
 #endif
+#ifdef NEMO_WAVE_W1
+    static_assert(first == 0 && stop == 1 && up == 4 && NEMO_GDP_K_BLOCK == 2 && NEMO_WAVE_W1 <= 2);
+    uint32_t prefetched = 0;
+    const auto entry_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(get_arg_val<uint32_t>(sync)));
+#endif
     for (uint32_t pass = first; pass < stop; ++pass) {
 #ifdef NEMO_GDP_K_BLOCK
         const uint32_t m = pass ? 2 : NEMO_GDP_K_BLOCK;
@@ -134,7 +139,14 @@ void kernel_main() {
         constexpr bool pipeline_both = false;
 #endif
 #ifdef NEMO_PANEL_DETAIL
+#ifdef NEMO_WAVE_W1
+        // Five fields × 64 waves use the same 320 words as the long
+        // panel timeline. The next start supplies the barrier exit.
+        static_assert(NEMO_PANEL_DETAIL == 32);
+        constexpr uint32_t panels = 64;
+#else
         constexpr uint32_t panels = NEMO_PANEL_DETAIL;
+#endif
         stamps.mark(Markers::detail);
 #endif
         if (pass || pipeline_both) {
@@ -152,7 +164,7 @@ void kernel_main() {
         for (uint32_t start = 0; start < rows; start += m * 32) {
 #ifdef NEMO_GDP_PANELS
 #ifdef NEMO_PANEL_DETAIL
-            const uint32_t panel = start / 128;
+            const uint32_t panel = start / (32 * NEMO_GDP_K_BLOCK);
             if (start) {
                 stamps.mark(Markers::detail + panel);
             }
@@ -472,14 +484,31 @@ void kernel_main() {
 #ifdef NEMO_ORDERED_K
                 cb_reserve_back(2, 192);
 #endif
+#ifdef NEMO_WAVE_W1
+                // Offer the next K0/K1 to compute while the current result
+                // is still being packed. Never block publication on entry.
+                const uint32_t first_block = prefetched;
+                prefetched = 0;
+                for (uint32_t step = first_block; step < 8 + NEMO_WAVE_W1; ++step) {
+                    if (step >= 8) {
+                        if (start + 64 >= rows || *entry_ready < start / 64 + 2) {
+                            break;
+                        }
+                        ++prefetched;
+                    }
+                    const uint32_t block = step % 8;
+                    const uint32_t row = start + (step / 8) * 64;
+#else
                 for (uint32_t block = 0; block < 8; ++block) {
+                    const uint32_t row = start;
+#endif
                     constexpr uint32_t slices = 4 * NEMO_GDP_K_BLOCK;
 #ifndef NEMO_ORDERED_K
                     cb_reserve_back(2, 3 * slices);
 #endif
                     for (uint32_t r = 0; r < slices; ++r) {
                         uint32_t i = (index + r) % slices;
-                        uint32_t page = start / 32 + i / 4;
+                        uint32_t page = row / 32 + i / 4;
                         if (page * 32 >= rows) {
                             continue;
                         }
@@ -557,6 +586,8 @@ void kernel_main() {
 #endif
 #ifdef NEMO_PAIR_PUBLISH
             static_assert(first == 0 && stop == 1 && NEMO_GDP_K_BLOCK == 4);
+#endif
+#if defined(NEMO_PAIR_PUBLISH) || defined(NEMO_WAVE_W1)
             cb_wait_front(stripe, m * cols);
             const uint32_t line_stride = 32 * bytes;
 #else
@@ -564,7 +595,7 @@ void kernel_main() {
             [[maybe_unused]] constexpr uint32_t line_stride = 0;
 #endif
             for (uint32_t i = 0; i < m; ++i) {
-#ifndef NEMO_PAIR_PUBLISH
+#if !defined(NEMO_PAIR_PUBLISH) && !defined(NEMO_WAVE_W1)
                 stamps.accumulate(14, [&]() { cb_wait_front(stripe, cols); });
 #if defined(NEMO_GDP_CADENCE) && defined(NEMO_HELPER_DOWN)
                 stamps.wave(3 + i, start);
@@ -632,12 +663,12 @@ void kernel_main() {
                     }
                 }
 #endif
-#ifndef NEMO_PAIR_PUBLISH
+#if !defined(NEMO_PAIR_PUBLISH) && !defined(NEMO_WAVE_W1)
                 noc_async_write_barrier();
                 cb_pop_front(stripe, cols);
 #endif
             }
-#ifdef NEMO_PAIR_PUBLISH
+#if defined(NEMO_PAIR_PUBLISH) || defined(NEMO_WAVE_W1)
             noc_async_write_barrier();
             cb_pop_front(stripe, m * cols);
 #endif
@@ -707,7 +738,7 @@ void kernel_main() {
             }
 #endif
 #endif
-#ifdef NEMO_PANEL_DETAIL
+#if defined(NEMO_PANEL_DETAIL) && !defined(NEMO_WAVE_W1)
             stamps.mark(Markers::detail + 5 * panels + panel);
 #endif
 #if defined(NEMO_GDP_CADENCE) && defined(NEMO_HELPER_DOWN)

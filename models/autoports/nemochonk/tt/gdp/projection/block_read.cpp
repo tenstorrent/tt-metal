@@ -7,7 +7,10 @@ template <bool protect>
 void stream() {
     constexpr uint32_t dk = get_compile_time_arg_val(1), up = get_compile_time_arg_val(2);
     constexpr uint32_t down = get_compile_time_arg_val(3), chunk = get_compile_time_arg_val(6);
-#ifdef NEMO_SHORT_W1
+#ifdef NEMO_WAVE_W1
+    static_assert(up == 4 && chunk == 12 && NEMO_GDP_K_BLOCK == 2);
+    constexpr uint32_t depth = protect ? 17 : 32;
+#elif defined(NEMO_SHORT_W1)
     constexpr uint32_t depth = NEMO_SHORT_W1;
     static_assert(up == 4 && depth >= 3 && depth <= 15);
 #elif defined(NEMO_MIXED_W1)
@@ -20,7 +23,7 @@ void stream() {
     constexpr uint32_t depth = protect && NEMO_GDP_K_BLOCK == 4 ? 4 : 2 * up;
 #endif
     constexpr uint32_t cb = protect ? 19 : 1;
-#if defined(NEMO_CACHE_X) || defined(NEMO_SHORT_W1)
+#if defined(NEMO_CACHE_X) || defined(NEMO_SHORT_W1) || defined(NEMO_WAVE_W1)
     static_assert(chunk == 12 && (up == 4 || up == 5));
 #else
     static_assert(chunk == 12 && up == 5);
@@ -79,7 +82,14 @@ void stream() {
 #else
     uint32_t next = 1, previous = 0;
 #endif
-    for (uint32_t start = 0; start < rows; start += 32 * NEMO_GDP_K_BLOCK) {
+#ifdef NEMO_WAVE_W1
+    // The transaction ID alternates independently of the ring slot.
+    uint32_t slot = 0;
+    const uint32_t streamed = protect ? rows : 64;
+#else
+    const uint32_t streamed = rows;
+#endif
+    for (uint32_t start = 0; start < streamed; start += 32 * NEMO_GDP_K_BLOCK) {
         for (uint32_t k = 0; k < 96; k += chunk) {
             for (uint32_t c = 0; c < up; ++c) {
 #ifdef NEMO_W1_PREFETCH
@@ -89,7 +99,7 @@ void stream() {
 #endif
                 uint32_t address;
 #ifdef NEMO_ORDERED_K
-#ifdef NEMO_SHORT_W1
+#if defined(NEMO_SHORT_W1) || defined(NEMO_WAVE_W1)
                 // Keep four output columns live across every activation slice.
                 const uint32_t column = c, group = k / chunk;
 #else
@@ -138,10 +148,16 @@ void stream() {
 #else
                 const uint32_t origin = src;
 #endif
+#ifdef NEMO_WAVE_W1
+                const uint32_t buffer = slot;
+                slot = slot + 1 == depth ? 0 : slot + 1;
+#else
+                const uint32_t buffer = next - 1;
+#endif
                 noc_async_read_set_trid(next);
                 for (uint32_t b = 0; b < chunk * tile; b += packet) {
                     const uint32_t addr = address + b;
-                    const uint32_t dst = base + (next - 1) * chunk * tile + b;
+                    const uint32_t dst = base + buffer * chunk * tile + b;
                     noc_async_read_one_packet_with_state_with_trid(origin, addr, dst, next);
                 }
 #ifdef NEMO_W1_PREFETCH
@@ -155,7 +171,11 @@ void stream() {
                 }
                 previous = next;
 #endif
+#ifdef NEMO_WAVE_W1
+                next = next == 2 ? 1 : 2;
+#else
                 next = next == depth ? 1 : next + 1;
+#endif
             }
         }
     }
@@ -168,6 +188,18 @@ void stream() {
     cb_push_back(cb, chunk);
 #endif
     noc_async_read_set_trid(0);
+#ifdef NEMO_WAVE_W1
+    if constexpr (!protect) {
+        static_assert(depth * chunk == up * 96);
+        // Reuse precisely the same read order on every 64-row wave.
+        for (uint32_t start = 64; start < rows; start += 64) {
+            for (uint32_t k = 0; k < up * 96; k += chunk) {
+                cb_reserve_back(cb, chunk);
+                cb_push_back(cb, chunk);
+            }
+        }
+    }
+#endif
     if constexpr (get_compile_time_arg_val(5) == 1) {
         return;
     }

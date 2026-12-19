@@ -22,7 +22,7 @@ from .mixer import WINDOW, ProjectionPair, allocate
 from .prefill_op import CADENCE_ROWS, PROFILE_ROWS, STALL_ROWS
 
 
-def report_cadence(us, rank, stamps, tp_profile):
+def report_cadence(us, rank, stamps, tp_profile, wave_w1=False):
     """Compare last completions, retaining the individual 64-row wave times for dependency analysis."""
     workers = len(stamps)
     events = us[STALL_ROWS : STALL_ROWS + 68 * 28].reshape(68, 7, 64)
@@ -43,19 +43,28 @@ def report_cadence(us, rank, stamps, tp_profile):
         print(f"rank {rank} {name} latest us", (last * 10).round().div(10).tolist())
 
     timeline("entry64", "start mixed released", events[:32, :3])
-    timeline(
-        "W1_128",
-        "start ready local paired second_pair last_read prefetched computed written released",
-        torch.cat([stamps[:, :2], extra, stamps[:, 2:]], dim=1),
-    )
+    if wave_w1:
+        # Same capacity as 10 × 32. The next start follows the barrier,
+        # with the loop exit in summary field 5 for the final wave.
+        stamps = torch.cat([stamps, extra], dim=1).reshape(workers, 5, 64)
+        release = torch.cat([stamps[:, :1, 1:], us[:workers, 5, None, None]], dim=2)
+        stamps = torch.cat([stamps, release], dim=1)
+        timeline("W1_64", "start ready fetched computed written released", stamps)
+    else:
+        timeline(
+            "W1_128",
+            "start ready local paired second_pair last_read prefetched computed written released",
+            torch.cat([stamps[:, :2], extra, stamps[:, 2:]], dim=1),
+        )
     timeline("W2_64", "start scan_ready fetched packed0 packed1 written released", events[32:64])
     if tp_profile:
         timeline("pull64", "start ready first last", events[64:66, :4])
         timeline("send64", "start credit heartbeat first last", events[66:68, :5])
     timeline("exit64", "start first second written", events[:32, 3:])
+    return stamps
 
 
-def report(tape, workers, detail, rows, tp_profile=False):
+def report(tape, workers, detail, rows, tp_profile=False, wave_w1=False):
     """Time the last worker at each quarter and the critical path of each 128-row panel."""
     panels = rows // 128
     panel_ids = torch.arange(panels)
@@ -107,13 +116,13 @@ def report(tape, workers, detail, rows, tp_profile=False):
         if len(us) >= PROFILE_ROWS:
             stamps = us[128 : 128 + 6 * workers * pages].reshape(workers, 6, panels)
             if len(us) == CADENCE_ROWS:
-                report_cadence(us, rank, stamps, tp_profile)
+                stamps = report_cadence(us, rank, stamps, tp_profile, wave_w1)
             # Report the worker whose last output write landed latest
             # on each panel. The barrier re-synchronizes them afterwards.
             final = stamps[:, 4].argmax(0)
-            elapsed = stamps.diff(dim=1)[final, :, panel_ids]
+            elapsed = stamps.diff(dim=1)[final, :, torch.arange(len(final))]
             print(
-                f"rank {rank} W1 per 128 rows entry/fetch/compute wait/write/sync us",
+                f"rank {rank} W1 per {64 if wave_w1 else 128} rows entry/fetch/compute wait/write/sync us",
                 (elapsed * 10).round().div(10).tolist(),
                 "workers",
                 final.tolist(),
@@ -146,9 +155,10 @@ def report(tape, workers, detail, rows, tp_profile=False):
                     return times[slow, :, panel_ids]
 
                 r, w, c = map(select, [reader, writer, counts])
+                first_write = stamps[:, 4, ::2] if wave_w1 else stamps[:, 4]
                 intervals = torch.stack(
                     [
-                        r[:, 0] - stamps[:, 4].amax(0),
+                        r[:, 0] - first_write.amax(0),
                         w[:, 0] - r[:, 0],
                         w[:, 1] - w[:, 0],
                         w[:, 2] - w[:, 1],
@@ -213,6 +223,10 @@ def check(
     cache = layer.stage.history, layer.stage.state
     exchange = Exchange(mesh, links=2).reserve(rows)
     tape = None
+    wave_w1 = bool((mode >> 64) & 3)
+    if wave_w1:
+        assert rows == 4096 and layer.shadow_v and layer.bfp8
+        assert not stalls and (not profile or cadence)
     if cadence:
         # Four columns per W1 worker, paired K slices and the streamed
         # helper geometry. Joint reads can skip a measured K step.
@@ -300,7 +314,7 @@ def check(
     us = traced_us(mesh, run, group=2)
     print(f"GDP {rows} rows {us:.3f} us, {us/rows:.3f} us/token", flush=True)
     if profile:
-        report(tape, len((pair.up_layout or pair.layout).assignments), bool(mode & 32), rows, pair.tp_profile)
+        report(tape, len((pair.up_layout or pair.layout).assignments), bool(mode & 32), rows, pair.tp_profile, wave_w1)
 
 
 def main():

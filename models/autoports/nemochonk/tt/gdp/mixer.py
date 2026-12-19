@@ -264,8 +264,17 @@ class ProjectionPair:
             assert self.mode & 1024
         shadow = ordered and pair.shadow_v and stop == 1
         dedicated = ordered and (not pair.bfp8 or shadow) and stop == 1
-        cached = dedicated and rows >= 512 and bool(self.mode & 262144)
-        assert up_layout is None or cached or short_depth
+        # Bits 64–65 select 64-row waves on the shadow-V prompt path.
+        # Values 1–3 fetch up to 0–2 slices of the next wave before writing.
+        wave_w1 = (self.mode >> 64) & 3 if shadow and sync.streaming and rows == 4096 else 0
+        if wave_w1:
+            assert dedicated and up_layout is not None and up_cols == 4 and len(layout.assignments) == 38
+            assert sync.direct_groups == 5 and not sync.counters and sync.weight_cache and not sync.head_ready
+            assert not sync.w1_packets and self.mode & 8192
+            assert self.profile is None or self.profile.shape[0] == prefill_op.CADENCE_ROWS
+        sliced = short_depth or wave_w1
+        cached = dedicated and rows >= 512 and bool(self.mode & 262144) and not wave_w1
+        assert up_layout is None or cached or sliced
         if short_depth:
             assert rows == 128 and dedicated and not cached and up_cols == 4 and sync.direct_groups
         paired = bool(cached and self.mode & 1048576)
@@ -301,9 +310,9 @@ class ProjectionPair:
             peer_xy = coords(self.mesh, [peers[i] for i in range(len(peers))])
             if directed:
                 sources, targets = cache_routes(peers, directed)
-        cache_xy = coords(self.mesh, sync.weight_cache) if cached and sync.weight_cache else []
+        cache_xy = coords(self.mesh, sync.weight_cache) if (cached or wave_w1) and sync.weight_cache else []
         if cache_xy:
-            assert paired and not pair.head_waves and len(cache_xy) in (32, 38, 40)
+            assert (paired or wave_w1) and not pair.head_waves and len(cache_xy) in (32, 38, 40)
             assert layout.readers == (4 if len(cache_xy) == 32 else 5)
         block_m = 4 if cached else 2 if ordered or self.mode & 32768 else 4
         if helper_outputs:
@@ -311,6 +320,21 @@ class ProjectionPair:
             # The reader and compute kernel already serve the normalization
             # and TP reduction. Use the helper's spare writer for down I/O.
             cbs = [cb(grid, [i], n, BF16) for i, n in [(15, 24), (17, 6), (19, 36)]]
+        elif wave_w1:
+            # Each worker reads one weight format only. The low stream fits
+            # exactly in L1. The same bytes give a 17-slot BF16 ring.
+            cbs = [
+                ttnn.CBDescriptor(
+                    total_size=384 * 1088,
+                    core_ranges=grid,
+                    format_descriptors=[
+                        ttnn.CBFormatDescriptor(buffer_index=1, data_format=ttnn.bfloat8_b, page_size=1088),
+                        ttnn.CBFormatDescriptor(buffer_index=19, data_format=BF16, page_size=2048),
+                    ],
+                ),
+                cb(grid, [2], 3 * block_m * chunk, BF16),
+                cb(grid, [16], 2 * block_m * up_cols, BF16),
+            ]
         elif dedicated:
             # The helper cores own all of the down-projection storage.
             depth = short_depth or (3 if shadow else 4)
@@ -472,7 +496,7 @@ class ProjectionPair:
                 )
                 + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_GDP_STREAM", "1")] if sync.streaming and name == "io" else [])
-                + (prefill_op.cadence(self.profile) if (helper_outputs or cached) and name == "io" else [])
+                + (prefill_op.cadence(self.profile) if (helper_outputs or cached or wave_w1) and name == "io" else [])
                 + ([("DSA_RETAIN_DOWN", "1")] if retain_down else [])
                 + ([("DSA_SHARED_STRIPS", "1")] if strips else [])
                 + ([("DSA_NORM24", "1")] if name == "dsa_io" and len(norm_xy) == 24 else [])
@@ -481,13 +505,14 @@ class ProjectionPair:
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
                 # Short W1 reuses the sliced activation reader in io.cpp.
-                + ([("NEMO_ORDERED_K", "1")] if ordered and not (short_depth and name == "io") else [])
+                + ([("NEMO_ORDERED_K", "1")] if ordered and not (sliced and name == "io") else [])
                 + ([("NEMO_SHORT_W1", str(short_depth))] if short_depth and name == "block_read" else [])
+                + ([("NEMO_WAVE_W1", str(wave_w1 - 1))] if wave_w1 else [])
                 + ([("NEMO_CACHE_X", "1")] if cached else [])
                 + (
                     [("NEMO_PANEL_DETAIL", str(rows // 128))]
                     if name == "io"
-                    and cached
+                    and (cached or wave_w1)
                     and rows in (2048, 4096)
                     and self.profile is not None
                     and self.profile.shape[0] >= prefill_op.PROFILE_ROWS
@@ -521,7 +546,7 @@ class ProjectionPair:
                 )
                 + (
                     [("NEMO_DIRECT_W1", str(sync.direct_groups))]
-                    if name == "io" and (cached or short_depth) and sync.direct_groups
+                    if name == "io" and (cached or sliced) and sync.direct_groups
                     else []
                 )
                 + ([("NEMO_DIRECT_CACHE", "1")] if name == "io" and cache_xy and sync.direct_groups else [])
@@ -582,7 +607,7 @@ class ProjectionPair:
                 ttnn.TensorAccessorArgs(x).get_compile_time_args(),
             ),
             kernel(
-                "short" if short_depth else compute,
+                "short" if sliced else compute,
                 (
                     prefill_op.compute_config([18])
                     if blocked and not ordered
@@ -590,7 +615,7 @@ class ProjectionPair:
                         math_fidelity=ttnn.MathFidelity.HiFi4,
                         fp32_dest_acc_en=True,
                         math_approx_mode=False,
-                        dst_full_sync_en=paired or bool(short_depth),
+                        dst_full_sync_en=paired or bool(sliced),
                     )
                 ),
                 ct,

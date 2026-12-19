@@ -1,4 +1,4 @@
-Current item: Pair GDP transport schedules across 32 layers and compare recurrent states | Started 2026-12-19T01:02:57Z | Next: Check packed ring headroom, expert panel times and million decode | B1 32768 decode DRAM utilization: 72.125% forward, 71.848% sampled (1797641700 unmarked, 133 KiB, best 72.246% at 149 KiB)
+Current item: Stage next GDP weights in shared expert workers and verify reader trials | Started 2026-12-19T01:05:12Z | Next: Verify T128 gates, direct expansion and packed 149 KiB layout | B1 32768 decode DRAM utilization: 72.125% forward, 71.848% sampled (1797641700 unmarked, 133 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2145,3 +2145,26 @@ control, direct8lead8, direct8lead8 and control in order. Also
 select hidden4_pack in launch profiles after 1797641965.
 1797642153 bd2a4b969d, seeded 1048576 unmarked 8.4206/8.4510 ms
 forward/sampled for 67.481/67.239% of 512 GB/s. 117 KiB config.
+
+01:05 UTC. Reverse direction of the B1 lead. Target GDP gap after
+expert layers. GDP takes ~66 µs vs ~42 µs at DRAM peak. Its own
+tail is already staging 6.55 MB of MoE weights. The 32 shared
+workers finish their weights before routed work and have a distinct
+unused shard each in the existing 80-page arena. Let each stage
+6 BF16 or 12 BFP8_B chunks (12 tiles each) for the following GDP,
+1 high and 3 low per bank, 4,939,776 B/chip or ~9.65 µs peak.
+Send the first queries for the next layer to their L1, protecting
+the shards from future gate and latent transfers. Compare delayed
+release times near 62–73 µs and 2/3 coverage. Estimate .20 h code,
+.05 h host and .04 h device. Expect 2–6 µs per eligible pair net
+of congestion. Unchanged decode program count and arithmetic.
+1797642231 bd2a4b969d 58 s T4096 reader4-pack 7977/7771 µs vs
+hidden4-pack 8113/7948, W1 completed 342/268 µs earlier.
+
+01:05 UTC. GDP W1 split into 64-row halves, queue 1 or 2 if
+ready without stalling. Expect 50–120 µs/layer with earlier
+transport, simulated final relief 45–50 µs. Analysis and M2
+rebase .064 h vs .13–.27, previous scratch .08 h vs .26–.39.
+488 controls, 24 candidate descriptors, 24 timing parser cases,
+12 negative checks. ASan/UBSan 38 workers × 3 depths × 3 arrival
+patterns. Estimate .012 h device to compare lead8 + M2.
