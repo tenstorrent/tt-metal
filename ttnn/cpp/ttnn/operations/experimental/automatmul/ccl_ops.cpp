@@ -205,7 +205,27 @@ MeshRing& ring_of(MeshDevice* mesh, uint32_t axis, bool force_line = false) {
     }
     r_->geo.n = n;
     r_->geo.ring = ring;
-    if (fabric_2d_of(*mesh)) {  // GCL2: no 1D fabric connections to probe; geo.L = 0 marks the tt-collective split paths
+    // GCL9 (DESIGN.md 2.89): under a 2D fabric config a group whose consecutive ranks are fabric neighbours (every
+    // group of a Galaxy's axes) runs automatmul's gather with the 2D packet header (geo.f2d): its links are the
+    // forwarding links of each neighbour pair, a ring where the fabric joins its ends (a torus axis). A group that is
+    // not a neighbour chain keeps GCL2's route (geo.L = 0: tt-metal's all_gather, then automatmul's matmul)
+    const bool f2d = fabric_2d_of(*mesh);
+    bool chain = f2d;
+    for (uint32_t gi = 0; gi < r_->groups && chain; ++gi) {
+        for (uint32_t r = 0; r + 1 < n && chain; ++r) {
+            chain = tt::tt_fabric::are_intra_mesh_neighbors(*mesh, r_->nodes[gi][r], r_->nodes[gi][r + 1]);
+        }
+    }
+    if (chain) {
+        ring = n >= 4 && n % 2 == 0 && !force_line;
+        for (uint32_t gi = 0; gi < r_->groups && ring; ++gi) {
+            ring = tt::tt_fabric::are_intra_mesh_neighbors(*mesh, r_->nodes[gi][n - 1], r_->nodes[gi][0]);
+        }
+        r_->geo.ring = ring;
+        r_->geo.f2d = true;
+        r_->geo.hdr_b = uint32_t(tt::tt_fabric::get_tt_fabric_packet_header_size_bytes());
+    }
+    if (f2d && !chain) {  // GCL2: no 1D fabric connections to probe; geo.L = 0 marks the tt-collective split paths
         r_->geo.ring = false;
         r_->geo.L = 0;
         const auto g = mesh->compute_with_storage_grid_size();
@@ -340,6 +360,15 @@ ccl::CclEnv env_of(MeshDevice* mesh, MeshRing& ring, uint32_t gi, const std::str
                                  const prim::Core& core) {
         return fabric_args(*mesh, ring.nodes[gi][r], ring.nodes[gi][o], li, pd, CoreCoord{core.first, core.second});
     };
+    if (ring.geo.f2d) {  // GCL9 (DESIGN.md 2.89): the 2D routes (chip, mesh, eth direction of the first hop)
+        e.node2d = [mesh, &ring, gi](uint32_t r, uint32_t o) {
+            const auto& src = ring.nodes[gi][r];
+            const auto& dst = ring.nodes[gi][o];
+            const auto d = eth_dir(*mesh, src, dst);
+            TT_FATAL(d && *d < 4, "automatmul CCL: no cardinal fabric direction from rank {} to {}", r, o);
+            return std::array<uint32_t, 3>{uint32_t(dst.chip_id), uint32_t(*dst.mesh_id), uint32_t(*d)};
+        };
+    }
     e.sems = [mesh](const std::vector<prim::Core>& cores) { return sems_of(mesh, cores); };
     e.sems_n = [mesh](const std::vector<prim::Core>& cores, uint32_t k) { return sems_n_of(mesh, cores, k); };
     e.kernel_dir = kernel_dir;
@@ -777,7 +806,9 @@ std::vector<std::pair<std::string, double>> ccl_prices(
     // CAL (DESIGN §2.57): priced under the weight's mesh's clock model
     const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const auto& L = *w.layout;
-    if (ring_of(w.mesh, w.axis, w.force_line).geo.L == 0) {  // GCL2: a 2D fabric config: tt-metal's collectives
+    // GCL2: a 2D fabric config: tt-metal's collectives. GCL9 (DESIGN.md 2.89): a 2D fabric's neighbour chain prices
+    // the all-gather (automatmul's gather on the 2D header); its reduce-scatter stays tt-metal's (split)
+    if (const auto& g2 = ring_of(w.mesh, w.axis, w.force_line).geo; g2.L == 0 || (g2.f2d && w.kind != "ag")) {
         return {{"split", 0.0}};
     }
     const ccl::CclRoomScope room_scope(ccl_room(w.mesh));
@@ -1124,8 +1155,9 @@ Tensor all_gather_matmul(
                                        check_tern(*o.tern_b, S, outN, true, "addcmul_input_tensor2", &tern_row),
                                        o.tern_s};
     }
-    // A 2D fabric config (GCL-6): the gather kernels use the 1D fabric API: tt-metal's all_gather (natural K order),
-    // then automatmul's matmul (DESIGN.md 2.52). GCL3 (DESIGN.md 2.55) / GCL7 (DESIGN.md 2.83): a float32 x is gathered
+    // A 2D fabric config whose groups are not fabric neighbour chains (GCL-6; GCL9, DESIGN.md 2.89: a chain runs
+    // automatmul's gather on the 2D header, fused or split as priced): tt-metal's all_gather (natural K order), then
+    // automatmul's matmul (DESIGN.md 2.52). GCL3 (DESIGN.md 2.55) / GCL7 (DESIGN.md 2.83): a float32 x is gathered
     // by automatmul's store-and-forward gather in 1-tile packets (fused or split, priced) whatever the gather kinds
     const bool x32 = ring.geo.L == 0;
     if (x32 && !w.natural) {
@@ -1487,6 +1519,10 @@ Tensor matmul_reduce_scatter(
                                     std::to_string(L.K));
     }
     auto& ring = ring_of(mesh, w.axis, w.force_line);
+    // GCL9 (DESIGN.md 2.89): under a 2D fabric the reduce-scatter stays tt-metal's line RS on one link, as
+    // before GCL9 (the gather alone ports to the 2D header)
+    const uint32_t rs_L = ring.geo.f2d ? 0 : ring.geo.L;
+    const bool rs_ring = ring.geo.ring && !ring.geo.f2d;
     const DataType odt_t = o.dtype.value_or(x.dtype());  // tt-metal: the matmul's dtype, else the input's
     if (o.bias) {
         check_bias(*o.bias, L.N);
@@ -1496,7 +1532,7 @@ Tensor matmul_reduce_scatter(
     // GCL2 (DESIGN.md 2.52): the fused RS programs serve X8's call (bf16 x and output, DRAM interleaved, a prepared
     // weight, no bias); any other option runs the split path (automatmul's matmul with the option, tt-metal's RS)
     const bool plain = x.dtype() == DataType::BFLOAT16 && odt_t == DataType::BFLOAT16 && !o.bias && !w.natural &&
-                       !o.memory_config.has_value() && ring.geo.L > 0;  // GCL2: L 0 = a 2D fabric config (GCL-6)
+                       !o.memory_config.has_value() && rs_L > 0;  // GCL2: L 0 = a 2D fabric config (GCL-6)
     if (!plain && path_in && *path_in != "split") {
         throw std::invalid_argument("automatmul matmul_reduce_scatter: the " + *path_in +
                                     " path serves bf16 x and output, DRAM interleaved, a prepared weight and no bias");
@@ -1514,13 +1550,13 @@ Tensor matmul_reduce_scatter(
         const auto out_mc = place.convert_to.value_or(place.mc);
         Tensor y;
         try {
-            y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring, out_mc, user_out);
+            y = tt_reduce_scatter(p, mesh, rs_L, ring.axis, rs_ring, out_mc, user_out);
         } catch (const std::exception&) {
             if (!place.convert_to || user_out) {
                 throw;
             }
             // a sharded placement tt-metal's RS refuses (its validation runs before anything): DRAM, then converted
-            y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.mc);
+            y = tt_reduce_scatter(p, mesh, rs_L, ring.axis, rs_ring, place.mc);
             Tensor z = ttnn::to_memory_config(y, *place.convert_to);
             y.deallocate(true);
             y = z;
@@ -1572,7 +1608,7 @@ Tensor matmul_reduce_scatter(
     if (ent->program == "split") {
         Tensor p = matmul_io(x, w.W, w.layout, std::nullopt, DataType::BFLOAT16, std::nullopt, std::nullopt, std::nullopt,
                              false, split_mm_plan(), kernel_dir, true);
-        Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring, tt::tt_metal::MemoryConfig{},
+        Tensor y = tt_reduce_scatter(p, mesh, rs_L, ring.axis, rs_ring, tt::tt_metal::MemoryConfig{},
                                      user_out);  // GCL4 (C7): a persistent output written in place
         p.deallocate(true);
         if (user_out) {
@@ -1642,6 +1678,10 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
     const XFold f = fold_x(p_in);
     MeshDevice* mesh = live_mesh(w, f.x);
     auto& ring = ring_of(mesh, w.axis, w.force_line);
+    // GCL9 (DESIGN.md 2.89): under a 2D fabric the reduce-scatter stays tt-metal's line RS on one link, as
+    // before GCL9 (the gather alone ports to the 2D header)
+    const uint32_t rs_L = ring.geo.f2d ? 0 : ring.geo.L;
+    const bool rs_ring = ring.geo.ring && !ring.geo.f2d;
     if (f.K % (32 * ring.n)) {
         throw std::invalid_argument("automatmul: N = " + std::to_string(f.K) + " must split into " +
                                     std::to_string(ring.n) + " whole-tile blocks");
@@ -1668,7 +1708,7 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
         // (beyond tt-metal). Operands in another dtype: the same (tt-metal returns wrong data there, T-9; DESIGN.md 2.76)
         const bool conv = place.convert_to.has_value() && !user_out;
         const auto omc = place.mc;
-        if (ring.geo.ring && ta.dtype() == f.x.dtype() && tb.dtype() == f.x.dtype()) {
+        if (rs_ring && ta.dtype() == f.x.dtype() && tb.dtype() == f.x.dtype()) {
             auto& st = g_rs_sems[mesh->id()];
             if (st.rs.empty()) {
                 const auto g = mesh->compute_with_storage_grid_size();
@@ -1693,7 +1733,7 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
                     bw = d;
                 }
             }
-            const auto r = prim::rs_tern::launch(f.x, user_out, std::max<uint32_t>(ring.geo.L, 1), ring.n, omc,
+            const auto r = prim::rs_tern::launch(f.x, user_out, std::max<uint32_t>(rs_L, 1), ring.n, omc,
                                                  st.rs[si], st.bar[si], ring.axis, std::min<uint32_t>(8, Mt), bw, ta, tb,
                                                  tern_s);
             Tensor inter = r.at(0);
@@ -1719,7 +1759,7 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
         Tensor z = ttnn::addcmul(ta, yv, tb, tern_s, yv.memory_config(), user_out);
         y0.deallocate(true);
         add_io(*w.layout, "rs addcmul: ttnn.addcmul after the reduce-scatter (" +
-                              std::string(!ring.geo.ring ? "not a closed ring: beyond tt-metal's Ring-only MMRS"
+                              std::string(!rs_ring ? "not a closed ring: beyond tt-metal's Ring-only MMRS"
                                                          : "operands not in p's dtype") +
                               ")");
         if (user_out) {
@@ -1730,13 +1770,13 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
     // GCL4: the placement (C6) and the persistent output (C7) written by the RS itself
     Tensor y;
     try {
-        y = tt_reduce_scatter(f.x, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.convert_to.value_or(place.mc),
+        y = tt_reduce_scatter(f.x, mesh, rs_L, ring.axis, rs_ring, place.convert_to.value_or(place.mc),
                               user_out);
     } catch (const std::exception&) {
         if (!place.convert_to || user_out) {
             throw;
         }
-        y = tt_reduce_scatter(f.x, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.mc);
+        y = tt_reduce_scatter(f.x, mesh, rs_L, ring.axis, rs_ring, place.mc);
         Tensor z = ttnn::to_memory_config(y, *place.convert_to);
         y.deallocate(true);
         y = z;
@@ -1753,7 +1793,7 @@ std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std:
     const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const auto& L = *w.layout;
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);
-    if (ring.geo.L == 0) {  // GCL2: a 2D fabric config
+    if (ring.geo.L == 0 || (ring.geo.f2d && w.kind != "ag")) {  // GCL2: a 2D fabric config (GCL9: its RS)
         return "split";
     }
     const ccl::CclRoomScope room_scope(ccl_room(w.mesh));

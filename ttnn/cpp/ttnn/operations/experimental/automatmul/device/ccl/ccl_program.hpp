@@ -53,6 +53,9 @@ struct CclEnv {
     std::function<std::pair<uint32_t, uint32_t>(const std::vector<Core>&)> sems;
     // GCL: k more global semaphores on a worker core set (the multicast gather's per-source arrival counters)
     std::function<std::vector<uint32_t>(const std::vector<Core>&, uint32_t k)> sems_n;
+    // GCL9 (DESIGN.md 2.89, ring.f2d): the 2D fabric node of rank o and the eth direction (0 E, 1 W, 2 N, 3 S) from
+    // rank r to it: {chip id, mesh id, direction} (the header bytes: ring.hdr_b)
+    std::function<std::array<uint32_t, 3>(uint32_t r, uint32_t o)> node2d;
     std::string kernel_dir;
     std::vector<uint32_t> a_accessor_ct{0, 0}, out_accessor_ct{0, 0}, w_accessor_ct{0, 0};
     std::vector<uint32_t> bias_accessor_ct;  // GCL2: the fused bias's TensorAccessorArgs (empty: no bias)
@@ -101,6 +104,9 @@ struct Spec {
     std::vector<uint32_t> ct_args(uint32_t link, uint32_t d) const;
 };
 std::vector<Core> default_cores(uint32_t L, uint32_t y = 9, uint32_t x0 = 0);
+// GCL9 (DESIGN.md 2.89): the gather ring slot's payload offset (xag_common.h POFF): 1D 64 (1- / 2-tile) / 128 (4-tile);
+// under a 2D fabric (hdr2d > 0: the fabric's header bytes) the header and the slot words, 64 B aligned (XAG_POFF)
+uint32_t gather_poff(uint32_t tpp, uint32_t hdr2d);
 
 // ------------------------------------------------------------------------------------------------ plans (constructors)
 struct AgPlan {  // FusedAG.__init__

@@ -146,7 +146,9 @@ McWorker mc_worker(const RingGeo& g, uint32_t r, uint32_t d) {
 // re-measured), for 2- / 4-tile packets; CCL_MC=0 / 1 (A / B) restrict / force it
 GatherKinds gather_kinds(const RingGeo& g, uint32_t tb) {
     GatherKinds k;
-    const bool can = gen(g) && 2 * tb <= FAB_PAYLOAD_B;  // (an fp32 x: 1-tile packets, store-and-forward)
+    // (an fp32 x: 1-tile packets, store-and-forward; GCL9: a 2D torus ring stays store-and-forward even when forced, its
+    // two ranges per worker would need two 2D maps per packet: xag_common.h asserts one range under XAG_F2D)
+    const bool can = gen(g) && 2 * tb <= FAB_PAYLOAD_B && !(g.f2d && g.ring);
     const auto h = debug::get_or("CCL_MC", "");
     if (h == "0" || !can) {
         return k;
@@ -158,9 +160,12 @@ GatherKinds gather_kinds(const RingGeo& g, uint32_t tb) {
     return k;
 }
 
-double mc_link_us(uint32_t payload_bytes, double f_ghz) {
-    // GCL7 (DESIGN.md 2.83): the slower of the hop's forwarding and the link's bytes, AICLK cycles at f [H]
-    return pmax(FAB_FWD_CYC, FAB_LINK_C0 + FAB_LINK_CPB * double(payload_bytes)) / (f_ghz * 1e3);
+double mc_link_us(uint32_t payload_bytes, double f_ghz, uint32_t hdr_b) {
+    // GCL7 (DESIGN.md 2.83): the slower of the hop's forwarding and the link's bytes, AICLK cycles at f [H]. GCL9
+    // (DESIGN.md 2.89): FAB_LINK_C0 holds the 1D header's bytes (measured with it); a 2D header's further bytes move at
+    // FAB_LINK_CPB
+    const double extra = hdr_b > FAB_HDR_B ? double(hdr_b - FAB_HDR_B) : 0.0;
+    return pmax(FAB_FWD_CYC, FAB_LINK_C0 + FAB_LINK_CPB * (double(payload_bytes) + extra)) / (f_ghz * 1e3);
 }
 
 std::pair<uint32_t, uint32_t> mm_grid(const RingGeo* g) {
@@ -464,9 +469,12 @@ int gather_pkt_flits(uint32_t tpp, uint32_t tb) {
     return int((FAB_HDR_B + tpp * tb + noc::FLIT - 1) / noc::FLIT);
 }
 
-LoopCosts LoopCosts::ag(uint32_t tpp, uint32_t tb) {
+LoopCosts LoopCosts::ag(uint32_t tpp, uint32_t tb, uint32_t hdr_b) {
     LoopCosts c = ag();
     if (tpp == 2) {
+        if (hdr_b != 0) {  // GCL9 (DESIGN.md 2.89): a 2D header's packet flits
+            c.pkt_flits = int((hdr_b + tpp * tb + noc::FLIT - 1) / noc::FLIT);
+        }
         return c;  // the stamped 2-tile loops (X8-3), unchanged
     }
     // GCL3 (DESIGN.md 2.55): the loops at tpp tiles per packet: the stamped 2-tile loop times the ratio of the counted
@@ -479,7 +487,7 @@ LoopCosts LoopCosts::ag(uint32_t tpp, uint32_t tb) {
     c.rd_us = n0;
     c.ret_us = {0.0, n1 - n0};
     c.snd_us = XAG_SND_US * (XAG_SND_INS[tpp] + (tpp == 4 ? XAG4_INC_INS / XAG_CH : 0.0)) / XAG_SND_INS[2];
-    c.pkt_flits = gather_pkt_flits(tpp, tb);
+    c.pkt_flits = hdr_b != 0 ? int((hdr_b + tpp * tb + noc::FLIT - 1) / noc::FLIT) : gather_pkt_flits(tpp, tb);
     return c;
 }
 
@@ -760,7 +768,7 @@ AgPrice price_ag(
     // GCL3: the standalone gather's packet time (senders on NoC0, readers on NoC1: build_all_gather's swap; offline the
     // fused gather's too): its 4-stream cap T_PKT_US (X3), or the loops at tpp tiles per packet, the slower
     auto pkt_t = [&](uint32_t tpp) {
-        const LoopCosts a = LoopCosts::ag(tpp, tb);
+        const LoopCosts a = LoopCosts::ag(tpp, tb, ring != nullptr ? ring->hdr_b : 0u);
         // the 2-tile loop is the stamped one (XAG_RD_US was stamped on this standalone gather, X7); a 1- / 4-tile reader
         // has no stamp of its own: its counted path at the stamp's cycles per instruction (gather_rd_us, the NoC1 split
         // included); GCL3 292068: bf8 q_attn_qkv S 1024 split measured 288 us, priced 243 with the 2-tile ratio form
@@ -813,7 +821,7 @@ AgPrice price_ag(
                 gx = std::max(gx, c.cfg.grid_x);
                 gy = std::max(gy, c.cfg.grid_y);
             }
-            const LoopCosts lc = LoopCosts::ag(tpp_f, tb);
+            const LoopCosts lc = LoopCosts::ag(tpp_f, tb, ring->hdr_b);
             const auto pl_w = choose_workers(*ring, *geo, {gx, gy}, ring->L, lc);
             tp = pl_w.t_pair;
             // GCL3 (DESIGN.md 2.55): the chosen placement's reader at its counted cost on its NoC, the KRN NoC1 split
@@ -845,7 +853,7 @@ AgPrice price_ag(
             double stall = 0.0;
             // us per counted packet at f; GCL7: a multicast source's packet at the slower of its worker's loops and
             // the busiest link's spl packets (each the slower of the hop's forwarding and the link's bytes, at f)
-            const double tpe = mc ? pmax(tp * sc, spl * mc_link_us(pkt_b, f)) : tp * sc;
+            const double tpe = mc ? pmax(tp * sc, spl * mc_link_us(pkt_b, f, ring->hdr_b)) : tp * sc;
             if (gn) {  // GCL: the slowest die's gates; the K loop runs n slices of nkb gather K blocks
                 for (uint32_t r = 0; r < ring->n; ++r) {
                     const auto arr = gate_arrivals_gen(*ring, r, Ktl, kbw, rows0, Mt, ring->L, mc, tpp_f).arr;
