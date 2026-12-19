@@ -432,7 +432,7 @@ next to this file.
 
 ## Known limits (running list)
 - 262144-token context: one user (KV pool 7339 blocks with the bf16 cache); prefill of 262144 tokens takes ~200+ s.
-- Requests that use min_tokens, penalties or logprobs are sampled on the host (vLLM logits processors).
+- Requests that use min_tokens, penalties or logprobs are sampled on the host (vLLM logits processors). Host-sampled steps are slow: ~197 ms per step at batch 5 against ~29 ms device-sampled (stand-in measurement by the serving agent; ~25 ms of it is logits readback and conversion, the rest vLLM's host sampler). The card's sampling (temperature, top_p, top_k ≤ 64, seeds) stays on device.
 - Short-text accuracy on window1536 (text beyond the sliding window) stays above the short bound in every affordable
   precision configuration simulated (p95 0.06–0.11).
 
