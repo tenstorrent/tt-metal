@@ -5,6 +5,7 @@ import ttnn
 
 TIES_EVEN = False
 TILED_INDEX = False
+KV_PHASE = False
 
 
 def pack_index(keys, tiled=None):
@@ -39,7 +40,11 @@ def allocate(mesh, pages, block_size):
 def configure(kv, cores, buffers, tiles, peer=None):
     if kv.shape[-1] == 512:
         assert kv.dtype == ttnn.bfloat16
+        if KV_PHASE:
+            assert kv.shape[0] % 32 == 0
+            return [("NEMO_KV_PHASE", "1")]
         return []
+    assert not KV_PHASE
     assert kv.shape[-1] == 272 and kv.dtype == ttnn.int32
     for index, count in ((45, 1), (46, 1), (47, tiles), (48, 1)):
         packed = index in (46, 47)

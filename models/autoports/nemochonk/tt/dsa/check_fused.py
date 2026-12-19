@@ -12,7 +12,7 @@ import torch.nn.functional as F
 import ttnn
 
 from ...reference.fp32 import Checkpoint, snapshot_path
-from .. import key_bursts
+from .. import key_bursts, kv_order
 from ..attention import Attention, upload
 from ..check_dense import check
 from ..dense import Exchange, flat, ring
@@ -154,6 +154,7 @@ def run(mesh, args, order=None):
             scan_trial,
             tall_projection,
             batch_return,
+            phase,
         ) in product(
             args.modes,
             indices,
@@ -172,7 +173,10 @@ def run(mesh, args, order=None):
             args.scan_trial,
             args.tall_projection,
             args.batch_return,
+            args.kv_phase,
         ):
+            if any(args.kv_phase):
+                print("KV page phase", phase, flush=True)
             layer.stage.batch_return = batch_return
             if any(args.batch_return):
                 print("batch return", batch_return, flush=True)
@@ -225,11 +229,12 @@ def run(mesh, args, order=None):
                 # A fresh allocation for each schedule prevents a previous
                 # program's writes from hiding a missing remote publication.
                 assert not (tiled or args.compressed)
-                kv_pages, index_buffer = (staged(a) for a in poisoned)
+                kv_pages = staged(kv_order.permute(poisoned[0]) if phase else poisoned[0])
+                index_buffer = staged(poisoned[1])
             else:
                 kv_pages, index_buffer = cache, indices[tiled]
             layer.stage.cache = (pos, table, kv_pages, index_buffer, 32)
-            with patch.object(kv_format, "TILED_INDEX", tiled):
+            with patch.object(kv_format, "TILED_INDEX", tiled), patch.object(kv_format, "KV_PHASE", bool(phase)):
                 op, x, update = bind(0)
                 other, _, _ = bind(1)
             us = traced_us(mesh, lambda: (op(), other()), group=2 if p > 131072 else 8) / 2
@@ -294,9 +299,12 @@ def run(mesh, args, order=None):
                 published = []
                 for index, tensor in enumerate((kv_pages, index_buffer)):
                     for chip in ttnn.get_device_tensors(tensor):
+                        host = ttnn.to_torch(chip)
+                        if phase and index == 0:
+                            host = kv_order.permute(host)
                         published.append(
                             checked_rows(
-                                key_bursts.unpack(ttnn.to_torch(chip), burst) if index == 1 else ttnn.to_torch(chip),
+                                key_bursts.unpack(host, burst) if index == 1 else host,
                                 expected_rows[index],
                                 touched[:active],
                                 args.check_packed_cache and index == 0,
@@ -425,7 +433,10 @@ def main():
     cache_checks.add_argument("--check-packed-cache", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
+    parser.add_argument("--kv-phase", type=int, choices=(0, 1), nargs="+", default=[0])
     args = parser.parse_args()
+    if any(args.kv_phase) and (args.kv_phase[0] or not args.check_cache or args.compressed or args.key_bursts != [1]):
+        parser.error("--kv-phase requires a leading 0, BF16 --check-cache and default key bursts")
     if any(args.batch_return) and (
         args.batch_return[0]
         or args.batch != 16

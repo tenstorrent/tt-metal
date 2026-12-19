@@ -89,7 +89,11 @@ void kernel_main() {
 #endif
     const auto pos = TensorAccessor(pa, get_arg_val<uint32_t>(73), pos_bytes);
     const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(74), table_bytes);
+#ifdef NEMO_KV_PHASE
+    const auto cache = packed_kv::BankOrder{TensorAccessor(ka, get_arg_val<uint32_t>(75), packed_kv::bytes)};
+#else
     const auto cache = TensorAccessor(ka, get_arg_val<uint32_t>(75), packed_kv::bytes);
+#endif
     const auto keys = TensorAccessor(ia, get_arg_val<uint32_t>(76), 256);
 #ifdef NEMO_DSA_DIRECT_TILES
     // After the normal W1 join, all 24 projection readers have finished

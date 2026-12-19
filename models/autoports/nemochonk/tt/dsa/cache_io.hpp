@@ -3,6 +3,26 @@
 #include "api/dataflow/dataflow_api.h"
 
 namespace packed_kv {
+#ifdef NEMO_KV_PHASE
+#ifdef BFP8_CACHE
+#error "Page-dependent bank order requires full BF16 KV rows"
+#endif
+// The physical page number cannot change when the bottom three bits
+// are permuted. Key indices, attention order and the page table stay
+// logical. Each page still owns all 32 of its original DRAM addresses.
+template <class Accessor>
+struct BankOrder {
+    Accessor original;
+
+    inline uint64_t get_noc_addr(uint32_t slot) const {
+        const auto bank_xor = ((slot >> 5) ^ (slot >> 9)) & 7;
+        return original.get_noc_addr(slot ^ bank_xor);
+    }
+};
+template <class Accessor>
+BankOrder(Accessor) -> BankOrder<Accessor>;
+#endif
+
 #ifdef BFP8_CACHE
 constexpr uint32_t bytes = 1088;
 

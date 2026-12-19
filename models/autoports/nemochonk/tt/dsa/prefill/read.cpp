@@ -64,7 +64,11 @@ void kernel_main() {
     const auto x = TensorAccessor(xa, get_arg_val<uint32_t>(1), 4608);
     const auto pos = TensorAccessor(pa, get_arg_val<uint32_t>(2), POS_BYTES);
     const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(3), TABLE_BYTES);
+#ifdef NEMO_KV_PHASE
+    const auto kv = packed_kv::BankOrder{TensorAccessor(ka, get_arg_val<uint32_t>(4), packed_kv::bytes)};
+#else
     const auto kv = TensorAccessor(ka, get_arg_val<uint32_t>(4), packed_kv::bytes);
+#endif
     const auto ik = TensorAccessor(ia, get_arg_val<uint32_t>(5), 256);
 
 #ifdef BFP8_CACHE

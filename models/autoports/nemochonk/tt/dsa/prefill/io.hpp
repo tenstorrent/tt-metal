@@ -143,7 +143,11 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
     const auto table = words(tmp + 8192);
 #endif
     auto physical = words(tmp + Half * 4096);
+#ifdef NEMO_KV_PHASE
+    const auto kv = packed_kv::BankOrder{TensorAccessor(ka, get_arg_val<uint32_t>(4), packed_kv::bytes)};
+#else
     const auto kv = TensorAccessor(ka, get_arg_val<uint32_t>(4), packed_kv::bytes);
+#endif
     const auto valid = length(count);
 #ifdef RESIDENT_COMPACT
     const auto info = get_read_ptr(INFO);

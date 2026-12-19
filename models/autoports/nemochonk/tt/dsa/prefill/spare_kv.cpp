@@ -7,7 +7,11 @@ void kernel_main() {
     const auto id = get_arg_val<uint32_t>(0);
     const auto pos = TensorAccessor(pa, get_arg_val<uint32_t>(1), POS_BYTES);
     const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(2), TABLE_BYTES);
+#ifdef NEMO_KV_PHASE
+    const auto kv = packed_kv::BankOrder{TensorAccessor(ka, get_arg_val<uint32_t>(3), 1024)};
+#else
     const auto kv = TensorAccessor(ka, get_arg_val<uint32_t>(3), 1024);
+#endif
     const auto offset = get_arg_val<uint32_t>(4);
     const auto info = get_write_ptr(INFO);
     noc_async_read(pos.get_noc_addr(0), info, POS_BYTES);

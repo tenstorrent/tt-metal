@@ -108,6 +108,11 @@ def seed_cache(model, cache, ckpt, folder, rt, *, mapping=None):
         compressed = kv.shape[-1] == 272
         assert kv.shape[0] * (2 if compressed else 1) == slots
         host = physical(extend(data, slots)[:slots].bfloat16())
+        if kv_format.KV_PHASE:
+            from ..kv_order import permute
+
+            assert not compressed
+            host = permute(host)
         rt.put(kv, pack_cache(host) if compressed else host)
         del host
         rt.put(ik, kv_format.pack_index(physical(extend(keys, slots)[:slots].bfloat16())))
