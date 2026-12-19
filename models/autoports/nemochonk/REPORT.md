@@ -1,4 +1,4 @@
-Current item: Compare every release layer from isolated FP32 inputs at prompt and decode widths | Started 2026-12-19T00:18:43Z | Next: Choose accuracy defaults and verify serving under load | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
+Current item: Locate 117 KiB configuration buffer slowdown during layer validation | Started 2026-12-19T00:22:20Z | Next: Verify 16-user snapshot accuracy and qualify selected serving defaults | B1 32768 decode DRAM utilization: 70.599% forward, 70.359% sampled (1797639638 control, 117 KiB, best 72.246% at 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1768,3 +1768,18 @@ Agent estimated 0.17 h CPU, actual 0.11 h, 0.04 h device estimate.
 windows. Combine with adjacent projections on long shards if validated,
 expected 0.3–0.65 µs/query based on seven fewer launches at T4096
 and hiding the two projection times. Estimate 0.05 h.
+
+00:22 UTC. 1797639567 7ce0884eb3 71 s. All two-layer affinity
+candidates give exact snapshots. L5/L27 in µs compact 8876/8745,
+norm24 8499/8391, prefer4 8402/8306, prefer8 8409/8294.
+1797639707 bdb0b28998 9 s, 24/24 exact expert sets (each whole
+batch checked) at L5/27/66, B2/4/8/16, traced and full.
+
+1797639638 bdb0b28998 69 s board. Eight DSA layers at 32768,
+control 114.65 µs and trials 1,3,7 at 113.37,112.36,112.31.
+Fused outputs exact. Sampled model 6.6377/6.6598/6.6648/6.6609 ms.
+GDP regressed 71.29→72.60 µs on trial 7. Keep all three off. Control
+already slower than 6.4643 at 149 KiB. Test 117,133,149 KiB for B1,
+fixed routing split and RMS scaling. Recovering the 4.71 µs GDP delta
+would save 0.151 ms/step. Check the L1 margin separately for batched
+service. Estimate 0.025 h preparation + 0.05 h board.
