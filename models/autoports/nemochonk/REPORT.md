@@ -1,4 +1,4 @@
-Current item: Reduce NoC waits in T4096 expert projection and scatter | Started 2026-12-19T04:25:54Z | Next: Reconcile measured auxiliary decode curves and per-eval gaps | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
+Current item: Measure propagation of one BF16 cast in a truncated tool response | Started 2026-12-19T04:31:07Z | Next: Replay 127-token launch with full logits and verify the million-token sender trial | B1 32768 decode DRAM utilization: 73.590% forward, 73.353% sampled release (1797647431). Trial 74.327/74.102% (1797648419 48k cycles)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -136,9 +136,9 @@ No matching card scores were found for these tasks. See [evaluation setup](eval/
 
 | Run | Calls | Cached tokens/call | Prefill calls (s) | Share of wall | Share of dispatch time | Steady steps matched | Served ms | Device ms | Est. gap ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| gpqa10 1797644400-183e0deff3 | 10 | 0.0 | 0.97 | 0.20% | 0.20% | 18066/47759 | 7.2879 | 7.3495 | -0.0616 |
-| swe-short 1797644933-bb5a63c5ef | 44 | 35634.2 | 23.52 | 6.76% | 6.88% | 29820/40661 | 6.6830 | 6.3651 | 0.3179 |
-| gpqa198 1797648519-111915076a | 198 | 0.0 | 19.31 | 0.47% | 0.54% | 198487/220372 | 19.2345 | 19.9995 | -0.7650 |
+| gpqa10 1797644400-183e0deff3 | 10 | 0.0 | 0.97 | 0.20% | 0.20% | 47759/47759 | 10.0676 | 10.5458 | -0.4782 |
+| swe-short 1797644933-bb5a63c5ef | 44 | 35634.2 | 23.52 | 6.76% | 6.88% | 40661/40661 | 7.6889 | 7.4641 | 0.2248 |
+| gpqa198 1797648519-111915076a | 198 | 0.0 | 19.31 | 0.47% | 0.54% | 220372/220372 | 18.6483 | 19.4828 | -0.8345 |
 
 Prefill calls measure adapter wall time. Dispatch share estimates device occupancy from step starts, including any waits before the next dispatch. The estimated host gap subtracts the nearest measured seeded decode at the same physical batch and sampling path from steady server intervals. The signed difference includes context, routing, padding and overlap effects. Missing matches are excluded.
 
@@ -163,10 +163,25 @@ transitions and 22.36 s from prompt dispatch to next dispatch.
 Useful tokens filled 97.44% of physical decode slots. The
 physical B1/2/4/8/16 traces ran 12008/2258/8405/11243/187257
 decode steps and steady steps averaged 6.499/10.723/12.140/
-14.746/20.054 ms. The initial host gap estimate uses only B1
-and B16 seeded references. Seeded contexts and expert choices
-differ from the live traffic. A negative estimate is not a
-negative host latency.
+14.746/20.054 ms. Every steady dispatch interval in these
+three runs now has a matched physical bucket. The seeded
+contexts and expert choices differ from the live traffic.
+A negative difference means the served run was faster than
+the matched seeded workload. It cannot determine actual
+CPU idle time.
+
+| Physical batch | Job | 4096 ms | 32768 ms | 65536 ms |
+|---|---|---:|---:|---:|
+| 1 | 1797647431 | 6.2186 | 6.3668 | — |
+| 2 | 1797653968 | 9.8962 | 10.5526 | 11.2317 |
+| 4 | 1797654100 | 11.9924 | 12.3731 | 12.6063 |
+| 8 | 1797654230 | 15.9838 | 16.6182 | 17.1501 |
+| 16 | 1797647486 | 20.1622 | 20.9528 | — |
+
+Each column reports sampled step time for the indicated
+seeded context. The three auxiliary traces each passed
+62 launch parameter checks. The B1 measurement uses one
+slot, all other runs have 16 available.
 
 **Short runs.** GPQA used the standard profile and both SWE tasks ran concurrently
 on the 16-slot conversation server. Both patches submitted.
@@ -3289,3 +3304,32 @@ in fp4096 match. Integrated verify_peers.py passed 256 stripe
 sets, 592 reservations and 593 lengths. 306+7 tests pass.
 Estimated 1.5–2.5 h, .5 h through design, .01 h integration
 and .04 h planned for the first device sweep. Defaults unchanged.
+
+1797654230-336253c81e B8 sampled 4096/32768/65536
+15.9838/16.6182/17.1501 ms, 57.588/57.829/57.331%.
+Every steady interval matched. GPQA10, SWE-short, GPQA198
+estimated server minus benchmark −.4782, +.2248, −.8345 ms.
+B8 board .048 h. Host accounting .008 h.
+
+#### 04:27 UTC. Stress case 0
+
+The 127-token greedy stress prompt truncates a tool result
+after the first two source file headers at “# SPDX”. Output
+starts with repeated words and later answers coherently,
+requesting the actual source file. FP32 teacher disagrees
+on 62/958 before and including stop (896/958 agreement)
+and 37/9283 after stop. Only 5 of the first 958 histories
+repeat length-32 spans. Among 7446 repeated histories after
+stop, 7439 agree. The first mismatch is zero-based output 2,
+with .895 logit gap. The ninth index has gap 7.879 and
+the maximum 16.675 is at 198. FP32 full, 958-output
+and 514-output recomputations agree on the maximum gap
+within .0001. The last uses the exact 127 prompt IDs
+and first 513 model outputs, saving FP32 layer traces
+and logits from position 126. CPU .126 + .042 + .033 h.
+
+This is an unexplained accuracy excursion. Diagnose with a
+single layer-0 residual cast followed by FP32, then replay
+the same teacher on the frozen conversation profile both
+cold and with a restored 96-token prefix, at 512 outputs.
+Estimate .15 h investigation, .06 h CPU and .05 h board.
