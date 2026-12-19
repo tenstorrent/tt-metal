@@ -380,10 +380,12 @@ class MQADecode:
         # go into the peers' leaders' program CBs (cb_dm, cb_land) under the entry handshake. The global semaphores
         # are shared by every instance with the same group cores (the MQA blocks run one after another; each waiter
         # resets its semaphore after use)
-        # stglocal (opt-in): a one-core landing on the CCL core instead (every access is the CCL core's: the group
-        # cores write it through ccl_addr, the CCL kernel sends from it): saves stg_bytes (180 KB at B=16, nd=4) on
-        # every other core of the program. Resolving its address freezes the program-wide landings (a later one raises)
-        if "stglocal" in exp:
+        # stglocal (default since mqa_stgl at ea6f01d0394 + decode_mqaf_b16g2d at 405b19bfb76, StepTrace marks cleared
+        # by mqa_stdiag at 0596e392b7b; nostglocal: the program-wide landing): a one-core landing on the CCL core
+        # (every access is the CCL core's: the group cores write it through ccl_addr, the CCL kernel sends from it):
+        # saves stg_bytes (180 KB at B=16, nd=4) on every other core of the program. Resolving its address freezes the
+        # program-wide landings (a later one raises)
+        if "nostglocal" not in exp:
             stg = P.landing_addr(P.local_landing(pfx + "stg", cc, stg_bytes))
         else:
             _, stg = P.landing(pfx + "stg", ttnn.uint32, 1, page=stg_bytes)
