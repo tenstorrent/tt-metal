@@ -6,18 +6,28 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set as AbstractSet
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
-import ml_dtypes
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
-from ttml.formats import AddOffset, FormatSpec, Transpose, WeightRule, validate_positive_int
+from ttml.common.utils import BF16_DTYPE as _BF16, NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES, has_rope_scaling
+from ttml.formats import (
+    AddOffset,
+    FormatSpec,
+    GroupLayout,
+    Transpose,
+    WeightRule,
+    validate_positive_int,
+    validate_rules,
+    validate_str_iterable,
+)
 
-_BF16 = np.dtype(ml_dtypes.bfloat16)
+if TYPE_CHECKING:
+    from ._reader import HfCheckpoint
 
 # Float dtypes supported in HuggingFace safetensors checkpoints and exports.
 HF_FLOAT_DTYPES: Mapping[str, np.dtype] = MappingProxyType(
@@ -27,16 +37,61 @@ HF_FLOAT_DTYPES: Mapping[str, np.dtype] = MappingProxyType(
         "F16": np.dtype(np.float16),
     }
 )
-HF_DTYPE_NAMES: Mapping[np.dtype, str] = MappingProxyType(
-    {
-        np.dtype(np.float32): "float32",
-        _BF16: "bfloat16",
-        np.dtype(np.float16): "float16",
-    }
-)
+HF_DTYPE_NAMES: Mapping[np.dtype, str] = MappingProxyType({dt: dt.name for dt in HF_FLOAT_DTYPES.values()})
 
 # Mutate a copied HF config.json dict in place (return value is ignored).
 ConfigPatcher = Callable[[dict[str, Any]], Any]
+
+
+def validate_aliases(aliases: Any, *, source: str) -> dict[str, str]:
+    """Validate that *aliases* maps non-empty ``str`` tensor names to non-empty ``str`` tensor names."""
+    if not isinstance(aliases, Mapping):
+        raise TypeError(f"{source} must be a mapping of str to str, got {type(aliases).__name__}")
+    validated: dict[str, str] = {}
+    for key, value in aliases.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TypeError(f"{source} must map str to str, got ({type(key).__name__}, {type(value).__name__})")
+        if not key or not value:
+            raise ValueError(f"{source} keys and values must be non-empty strings")
+        validated[key] = value
+    return validated
+
+
+def validate_str_collection(values: Any, *, source: str, item_desc: str = "parameter names") -> tuple[str, ...]:
+    """Validate *values* as a non-mapping iterable of non-empty ``str`` items (rejecting ``str``/``bytes``/``memoryview``/``Mapping``)."""
+    if isinstance(values, _NON_SEQ_ITERABLES):
+        raise TypeError(f"{source} must be an iterable of {item_desc}, not {type(values).__name__}")
+    return validate_str_iterable(values, source=source, item_desc=item_desc)
+
+
+@dataclass(frozen=True)
+class HfLoadPlan:
+    """Optional per-checkpoint adjustments returned by :attr:`HfSpec.prepare_load`."""
+
+    rules: tuple[WeightRule, ...] | None = None
+    aliases: Mapping[str, str] = field(default_factory=dict)
+    allow_row_padding: Collection[str] = ()
+    slice_rows: Collection[str] = ()
+
+    def __post_init__(self) -> None:
+        if self.rules is not None:
+            object.__setattr__(self, "rules", validate_rules(self.rules, source="HfLoadPlan.rules"))
+        object.__setattr__(
+            self, "aliases", MappingProxyType(validate_aliases(self.aliases, source="HfLoadPlan.aliases"))
+        )
+        object.__setattr__(
+            self,
+            "allow_row_padding",
+            validate_str_collection(self.allow_row_padding, source="HfLoadPlan.allow_row_padding"),
+        )
+        object.__setattr__(
+            self,
+            "slice_rows",
+            validate_str_collection(self.slice_rows, source="HfLoadPlan.slice_rows"),
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.rules, tuple(sorted(self.aliases.items())), self.allow_row_padding, self.slice_rows))
 
 
 @dataclass(frozen=True)
@@ -44,12 +99,22 @@ class HfSpec(FormatSpec):
     """Model-specific conversion contract between canonical TTML parameters and a HuggingFace checkpoint.
 
     Model classes declare ``@classmethod def hf_spec(cls, config, parameter_names=None) -> HfSpec``; ``ttml.formats.hf``
-    executes the spec's declarative :class:`~ttml.formats.WeightRule` entries and owns writing the safetensors
-    directory. When provided, ``patch_hf_config`` mutates a copied ``config.json`` dict in place (any return value is
+    executes the spec's declarative :class:`~ttml.formats.WeightRule` entries and owns reading and writing safetensors
+    directories. When provided, ``patch_hf_config`` mutates a copied ``config.json`` dict in place (any return value is
     ignored).
     """
 
     patch_hf_config: ConfigPatcher | None = None
+    canonical_name: Callable[[str], str] | None = None
+    aliases: Mapping[str, str] = field(default_factory=dict)
+    ignored_key_suffixes: tuple[str, ...] = ()
+    # (embed_key, head_key) for architectures that support weight tying:
+    # - when head_key is unmapped (weight-tied model), load() refuses a checkpoint shipping a distinct head_key;
+    # - when head_key is mapped (untied model) and only head_key is missing while embed_key is present, load() hints
+    #   to enable weight tying or pass aliases={head_key: embed_key} to hf.load().
+    tied_embeddings: tuple[str, str] | None = None
+    # Called before FSDP reshard with (checkpoint, param_names, spec); ``param_names`` holds ``role == "param"`` names.
+    prepare_load: Callable[[HfCheckpoint, AbstractSet[str], HfSpec], HfLoadPlan | None] | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -57,6 +122,50 @@ class HfSpec(FormatSpec):
             raise TypeError(
                 f"HfSpec.patch_hf_config must be callable or None, got {type(self.patch_hf_config).__name__}"
             )
+        if self.canonical_name is not None and not callable(self.canonical_name):
+            raise TypeError(f"HfSpec.canonical_name must be callable or None, got {type(self.canonical_name).__name__}")
+        object.__setattr__(self, "aliases", MappingProxyType(validate_aliases(self.aliases, source="HfSpec.aliases")))
+        object.__setattr__(
+            self,
+            "ignored_key_suffixes",
+            validate_str_collection(
+                self.ignored_key_suffixes, source="HfSpec.ignored_key_suffixes", item_desc="suffix strings"
+            ),
+        )
+        if self.tied_embeddings is not None:
+            if isinstance(self.tied_embeddings, _NON_SEQ_ITERABLES) or not isinstance(self.tied_embeddings, Sequence):
+                raise TypeError(
+                    "HfSpec.tied_embeddings must be a (embed_key, head_key) 2-tuple of str or None, "
+                    f"got {type(self.tied_embeddings).__name__}"
+                )
+            if len(self.tied_embeddings) != 2:
+                raise ValueError(f"HfSpec.tied_embeddings must have length 2, got {len(self.tied_embeddings)}")
+            embed_key, head_key = self.tied_embeddings
+            if not isinstance(embed_key, str) or not isinstance(head_key, str):
+                raise TypeError(
+                    "HfSpec.tied_embeddings elements must be str, "
+                    f"got ({type(embed_key).__name__}, {type(head_key).__name__})"
+                )
+            if not embed_key or not head_key:
+                raise ValueError("HfSpec.tied_embeddings elements must be non-empty strings")
+            if embed_key == head_key:
+                raise ValueError(f"HfSpec.tied_embeddings embed_key and head_key must differ, got {embed_key!r}")
+            object.__setattr__(self, "tied_embeddings", (embed_key, head_key))
+        if self.prepare_load is not None and not callable(self.prepare_load):
+            raise TypeError(f"HfSpec.prepare_load must be callable or None, got {type(self.prepare_load).__name__}")
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.rules,
+                self.patch_hf_config,
+                self.canonical_name,
+                tuple(sorted(self.aliases.items())),
+                self.ignored_key_suffixes,
+                self.tied_embeddings,
+                self.prepare_load,
+            )
+        )
 
 
 class HfSpecProvider(Protocol):
@@ -118,8 +227,7 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
     """Keep RoPE fields (``rope_theta``, ``rope_parameters``, ``rope_scaling``) consistent with *config* across
     ``transformers`` v4 and v5 schemas."""
     rs = getattr(config, "rope_scaling", None)
-    has_llama3 = rs is not None and rs.scaling_factor != 0.0 and rs.original_context_length != 0
-    llama3 = _llama3_fields(rs) if has_llama3 else None
+    llama3 = _llama3_fields(rs) if has_rope_scaling(rs) else None
     if isinstance(hf_config.get("rope_parameters"), dict):
         cur = hf_config["rope_parameters"]
         if llama3 is not None:
@@ -177,25 +285,41 @@ def _reject_class_spec(spec: type) -> None:
     raise TypeError(f"{_SPEC_KIND_ERROR}class {spec.__name__}")
 
 
-def check_spec_kind(model: Any | None, spec: HfSpecLike | None) -> None:
-    """Fail fast on invalid *spec* or a model class lacking ``hf_spec`` before touching device state."""
+def _checked_hf_spec(result: Any, source: str) -> HfSpec:
+    if not isinstance(result, HfSpec):
+        raise TypeError(f"{source} must return an HfSpec, got {type(result).__name__}")
+    return result
+
+
+def _validate_spec_source(
+    model: Any | None,
+    spec: HfSpecLike | None,
+) -> Callable[[tuple[str, ...]], HfSpec]:
+    """Validate *spec* (or *model*'s ``hf_spec``) and return a resolver ``parameter_names -> HfSpec``."""
     if spec is None:
         if model is None:
             raise TypeError("spec is required when no live model is provided")
-        _check_model_cls_has_hf_spec(type(model))
+        model_cls = type(model)
+        spec_fn = _check_model_cls_has_hf_spec(model_cls)
         if not hasattr(model, "config"):
-            raise TypeError(f"{type(model).__name__} has no .config attribute; pass spec explicitly")
-        return
+            raise TypeError(f"{model_cls.__name__} has no .config attribute; pass spec explicitly")
+        return lambda names: _checked_hf_spec(spec_fn(model.config, names), f"{model_cls.__name__}.hf_spec()")
     if isinstance(spec, HfSpec):
-        return
+        return lambda _names: spec
     if _is_model_config_pair(spec):
-        _check_model_cls_has_hf_spec(spec[0])
-        return
+        model_cls, config = spec
+        spec_fn = _check_model_cls_has_hf_spec(model_cls)
+        return lambda names: _checked_hf_spec(spec_fn(config, names), f"{model_cls.__name__}.hf_spec()")
     if isinstance(spec, type):
         _reject_class_spec(spec)
     if callable(spec):
-        return
+        return lambda names: _checked_hf_spec(spec(names), "spec callable")
     raise TypeError(f"{_SPEC_KIND_ERROR}{type(spec).__name__}")
+
+
+def check_spec_kind(model: Any | None, spec: HfSpecLike | None) -> None:
+    """Fail fast on invalid *spec* or a model class lacking ``hf_spec`` before touching device state."""
+    _validate_spec_source(model, spec)
 
 
 def resolve_spec(
@@ -209,56 +333,50 @@ def resolve_spec(
     Fail-closed: raises ``TypeError`` if the model class does not define ``hf_spec`` or if *spec* does not return an
     :class:`HfSpec`.
     """
-    if spec is None:
-        if model is None:
-            raise TypeError("spec is required when no live model is provided")
-        model_cls = type(model)
-        spec_fn = _check_model_cls_has_hf_spec(model_cls)
-        if not hasattr(model, "config"):
-            raise TypeError(f"{model_cls.__name__} has no .config attribute; pass spec explicitly")
-        result = spec_fn(model.config, parameter_names)
-        if not isinstance(result, HfSpec):
-            raise TypeError(f"{model_cls.__name__}.hf_spec() must return an HfSpec, got {type(result).__name__}")
-        return result
-    if isinstance(spec, HfSpec):
-        return spec
-    if _is_model_config_pair(spec):
-        model_cls, config = spec
-        spec_fn = _check_model_cls_has_hf_spec(model_cls)
-        result = spec_fn(config, parameter_names)
-        if not isinstance(result, HfSpec):
-            raise TypeError(f"{model_cls.__name__}.hf_spec() must return an HfSpec, got {type(result).__name__}")
-        return result
-    if isinstance(spec, type):
-        _reject_class_spec(spec)
-    if callable(spec):
-        result = spec(parameter_names)
-        if not isinstance(result, HfSpec):
-            raise TypeError(f"spec callable must return an HfSpec, got {type(result).__name__}")
-        return result
-    raise TypeError(f"{_SPEC_KIND_ERROR}{type(spec).__name__}")
+    return _validate_spec_source(model, spec)(parameter_names)
 
 
 def resolve_rule_primaries(
     rules: Sequence[WeightRule],
     name_to_primary: Mapping[str, str],
     *,
-    missing_msg: str,
+    require_known: bool = True,
+    missing_msg: str = "the spec maps parameters the model does not have:",
 ) -> dict[str, str]:
-    """Resolve every TTML name referenced by *rules* to its primary model/checkpoint name, refusing missing names and
-    duplicate aliases pointing to the same tied parameter."""
+    """Resolve every TTML name referenced by *rules* to its primary model/checkpoint name, refusing duplicate aliases
+    pointing to the same tied parameter (and unknown names when *require_known* is True)."""
     ttml_names = [ref.name for rule in rules for ref in rule.ttml.tensors]
-    if missing := sorted(set(ttml_names) - set(name_to_primary)):
+    if require_known and (missing := sorted(set(ttml_names) - set(name_to_primary))):
         raise RuntimeError(f"{missing_msg} {missing}")
     seen_primary: dict[str, str] = {}
     for name in ttml_names:
-        primary = name_to_primary[name]
+        primary = name_to_primary[name] if require_known else name_to_primary.get(name, name)
         if primary in seen_primary:
             raise ValueError(
                 f"{name} and {seen_primary[primary]} map the same tied parameter ({primary}); include only one"
             )
         seen_primary[primary] = name
     return seen_primary
+
+
+def normalize_rules_to_primaries(
+    rules: Sequence[WeightRule],
+    name_to_primary: Mapping[str, str],
+    *,
+    require_known: bool = True,
+    missing_msg: str = "the spec maps parameters the model does not have:",
+) -> tuple[WeightRule, ...]:
+    """Rewrite known TTML tied-parameter aliases in *rules* to their primary names, refusing duplicate aliases pointing
+    to the same tied parameter (and optionally unknown names when *require_known* is True)."""
+    resolve_rule_primaries(rules, name_to_primary, require_known=require_known, missing_msg=missing_msg)
+    normalized: list[WeightRule] = []
+    for rule in rules:
+        if all(name_to_primary.get(ref.name, ref.name) == ref.name for ref in rule.ttml.tensors):
+            normalized.append(rule)
+            continue
+        ttml_refs = tuple(replace(ref, name=name_to_primary.get(ref.name, ref.name)) for ref in rule.ttml.tensors)
+        normalized.append(WeightRule(ttml=GroupLayout(ttml_refs, rule.ttml.combine), target=rule.target))
+    return tuple(normalized)
 
 
 def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]) -> None:
@@ -274,7 +392,7 @@ def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]
         raise TypeError(f"rule must be a WeightRule, got {type(rule).__name__}")
     if not isinstance(transform, (dcp.Identity, dcp.Pad, dcp.Segments)):
         raise TypeError(f"transform must be a DCP Transform, got {type(transform).__name__}")
-    if isinstance(tp_split, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(tp_split, Sequence):
+    if isinstance(tp_split, _NON_SEQ_ITERABLES) or not isinstance(tp_split, Sequence):
         raise TypeError(f"tp_split must be a sequence of positive ints, got {type(tp_split).__name__}")
     if len(rule.ttml.tensors) != 1 or len(rule.target.tensors) < 2:
         return

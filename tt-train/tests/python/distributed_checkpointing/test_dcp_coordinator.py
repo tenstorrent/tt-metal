@@ -32,6 +32,7 @@ from dcp_oracle import (
     tp_split_of,
     world,
 )
+from thread_ranks import FakeTransport as _Fake, run_ranks as _run_ranks
 
 import ttml.distributed_checkpointing as dcp
 from ttml.distributed_checkpointing._boxes import Box
@@ -472,72 +473,6 @@ def test_merge_results_refuses_parts_that_do_not_match_the_election(case, expect
     election, r0, r1 = _big_mesh_save()
     with expect_error(CheckpointError, f"^{message}$"):
         merge_results([r0, dataclasses.replace(r1, entries=entries_of(r1))], election, "x")
-
-
-class _Fake:
-    """An in-process transport: ``size`` threads share a barrier for allgathers and queues for point-to-point."""
-
-    def __init__(self, size):
-        self.size = size
-        self.values = [None] * size
-        self.barrier = threading.Barrier(size)
-        self.boxes = {(s, d): [] for s in range(size) for d in range(size)}
-        self.cv = threading.Condition()
-        self.die = set()
-
-    def transport(self, rank):
-        fake = self
-
-        class T:
-            def __init__(self):
-                self.rank = rank
-                self.size = fake.size
-                self.world_rank = rank
-
-            def allgather_int(self, value):
-                if rank in fake.die:
-                    raise RuntimeError("MPI_ERR_PROC_FAILED")
-                fake.values[rank] = int(value)
-                fake.barrier.wait()
-                out = list(fake.values)
-                fake.barrier.wait()
-                return out
-
-            def send_bytes(self, data, dest):
-                with fake.cv:
-                    fake.boxes[(rank, dest)].append(bytes(data))
-                    fake.cv.notify_all()
-
-            def recv_bytes(self, size, source):
-                with fake.cv:
-                    fake.cv.wait_for(lambda: fake.boxes[(source, rank)] or source in fake.die)
-                    if not fake.boxes[(source, rank)]:  # the sender died: what ULFM reports to the receiver
-                        raise RuntimeError("MPI_ERR_PROC_FAILED")
-                    data = fake.boxes[(source, rank)].pop(0)
-                assert len(data) == size
-                return data
-
-        return T()
-
-
-def _run_ranks(size, body):
-    fake = _Fake(size)
-    results, errors = {}, {}
-
-    def run(rank):
-        try:
-            results[rank] = body(Group(fake.transport(rank)), fake)
-        except BaseException as err:  # noqa: BLE001
-            errors[rank] = err
-
-    # Daemon threads: a rank that hangs fails its test without keeping the process from exiting.
-    threads = [threading.Thread(target=run, args=(r,), daemon=True) for r in range(size)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=30)
-    assert not any(t.is_alive() for t in threads), "a rank hung"
-    return results, errors
 
 
 def test_phases_gather_and_broadcast_over_three_ranks():
@@ -1325,23 +1260,35 @@ def test_a_check_that_fails_on_one_rank_stops_every_rank_before_any_device_work(
 
 
 def test_listed_ranks_holding_part_of_a_mesh_are_refused_before_any_device_work(tmp_path, monkeypatch):
-    """With ranks=, save and load check that the listed ranks hold their meshes whole before any device work: four
-    listed ranks of a context of five, each holding one device of an eight-device mesh, are refused on every rank by
-    both, before any rank reshards its FSDP modules or writes anything. Both make their group from the ranks= passed."""
+    """With ranks=, save, load, assign_canonical, and assign_canonical_stream check that the listed ranks hold their
+    meshes whole before any device work: four listed ranks of a context of five, each holding one device of an
+    eight-device mesh, are refused on every rank by all four, before any rank reshards its FSDP modules or writes
+    anything. All four make their group from the ranks= passed."""
     this = threading.local()
     resharded, asked = [], []
-    for module in (_save, _load):
+    for module in (_save, _load, _canonical):
         monkeypatch.setattr(module, "current_group", lambda ranks=None: asked.append(ranks) or this.group)
         monkeypatch.setattr(module, "reshard_fsdp_modules", lambda model, m=module: resharded.append(m.__name__) or [])
         monkeypatch.setattr(module, "mesh_holding", lambda: (0, 8, 1))
     target = str(tmp_path / "step_0000001")
+    arr = np.zeros((1, 1, 4, 2), dtype=np.float32)
 
     def body(group, fake):
         this.group = Group(group.transport, (1, 2, 3, 4), 5)
         refused = []
-        for call in (_save.save, _load.load):
+        calls = (
+            lambda: _save.save(target, model=object(), ranks=[1, 2, 3, 4]),
+            lambda: _load.load(target, model=object(), ranks=[1, 2, 3, 4]),
+            lambda: _canonical.assign_canonical(object(), {"w": arr}, ranks=[1, 2, 3, 4]),
+            lambda: _canonical.assign_canonical_stream(
+                object(),
+                lambda _s: dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: [("w", arr)]),
+                ranks=[1, 2, 3, 4],
+            ),
+        )
+        for call in calls:
             try:
-                call(target, model=object(), ranks=[1, 2, 3, 4])
+                call()
             except CheckpointError as err:
                 refused.append(str(err))
         return refused
@@ -1349,11 +1296,11 @@ def test_listed_ranks_holding_part_of_a_mesh_are_refused_before_any_device_work(
     results, errors = _run_ranks(4, body)
     assert errors == {}
     for rank, refused in results.items():
-        assert len(refused) == 2, (rank, refused)
+        assert len(refused) == 4, (rank, refused)
         for message in refused:
             assert message.startswith("the listed ranks hold only part of their meshes (mesh 0: 4 of its 8 devices)")
     assert resharded == [] and not os.path.exists(target)
-    assert asked == [[1, 2, 3, 4]] * 8, "save and load pass ranks= on to current_group, on every rank"
+    assert asked == [[1, 2, 3, 4]] * 16, "all four entry points pass ranks= on to current_group, on every rank"
 
 
 def test_save_and_load_refuse_ranks_that_disagree_on_trainable_only(tmp_path, monkeypatch):
@@ -1473,7 +1420,7 @@ def test_assign_canonical_refuses_ranks_that_disagree_on_arrays(monkeypatch):
     write."""
     this = threading.local()
     resharded = []
-    monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
+    monkeypatch.setattr(_canonical, "current_group", lambda ranks=None: this.group)
     monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: (resharded.append(this.group.rank), [])[1])
 
     def shape_mismatch(group, fake):
@@ -1582,7 +1529,7 @@ def test_assign_canonical_judges_unknown_names_over_union_of_ranks(monkeypatch):
     this = threading.local()
     placed: dict[int, dict[str, dict]] = {0: {}, 1: {}}
 
-    monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
+    monkeypatch.setattr(_canonical, "current_group", lambda ranks=None: this.group)
     monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: [])
     monkeypatch.setattr(_canonical, "local_coords", lambda: [(0, 0)])
     monkeypatch.setattr(_canonical, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
@@ -1622,6 +1569,19 @@ def test_assign_canonical_judges_unknown_names_over_union_of_ranks(monkeypatch):
         assert type(err) is UnexpectedKeyError and "nope" in str(err), (rank, str(err))
     assert placed == {0: {}, 1: {}}, "no rank placed anything when an unknown name was present"
 
+    # Batched assign where one rank holds none of the batch's parameters still enters the placing collective.
+    placed[0].clear()
+    placed[1].clear()
+
+    def one_sided_batch_body(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"stage0/w": a0})
+
+    _, errors = _run_ranks(2, one_sided_batch_body)
+    assert errors == {}, errors
+    assert {r: list(v) for r, v in placed.items()} == {0: ["model/stage0/w"], 1: []}
+    assert_shards_equal(placed[0]["model/stage0/w"], expected_shards(a0, single))
+
 
 def test_assign_canonical_multi_rank_partial_update_reports_shared_mesh_restart(monkeypatch):
     """When one rank of a shared mesh fails mid-placement in ``assign_canonical``, every rank's error reports the
@@ -1633,7 +1593,7 @@ def test_assign_canonical_multi_rank_partial_update_reports_shared_mesh_restart(
     this = threading.local()
     placed_shards: dict[int, dict[str, dict]] = {0: {}, 1: {}}
 
-    monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
+    monkeypatch.setattr(_canonical, "current_group", lambda ranks=None: this.group)
     monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: [])
     monkeypatch.setattr(_canonical, "local_coords", lambda: [(0, this.group.rank)])
     monkeypatch.setattr(_canonical, "mesh_device", lambda: SimpleNamespace(shape=(1, 2)))

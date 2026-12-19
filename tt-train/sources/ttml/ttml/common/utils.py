@@ -7,13 +7,107 @@
 from __future__ import annotations
 
 import operator
-import os, random
-from collections.abc import Mapping
+import os
+import random
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from typing import Any
 
+import ml_dtypes
 import numpy as np
 import ttnn
 import ttml
+
+BF16_DTYPE = np.dtype(ml_dtypes.bfloat16)
+FINITE_RANGE_BLOCK = 2 * 1024 * 1024  # 2M elements (8 MiB float32 temporary)
+NON_SEQ_ITERABLES = (str, bytes, bytearray, memoryview, Mapping)
+
+
+def native_dtype(dt: np.dtype) -> np.dtype:
+    """Return *dt* in native byteorder (unchanged when already native or byteorder-independent)."""
+    return dt if dt.byteorder in ("=", "|") else dt.newbyteorder("=")
+
+
+def _iter_bounded_chunks_validated(arr: np.ndarray, block_elems: int) -> Iterator[np.ndarray]:
+    if arr.size <= block_elems:
+        yield arr
+        return
+    for axis, dim in enumerate(arr.shape):
+        if dim <= 1:
+            continue
+        stride_elems = arr.size // dim
+        prefix = (slice(None),) * axis
+        if stride_elems <= block_elems:
+            step = max(1, block_elems // stride_elems)
+            for s in range(0, dim, step):
+                yield arr[prefix + (slice(s, s + step),)]
+            return
+        for idx in range(dim):
+            yield from _iter_bounded_chunks_validated(arr[prefix + (slice(idx, idx + 1),)], block_elems)
+        return
+
+
+def iter_bounded_chunks(arr: np.ndarray, block_elems: int) -> Iterator[np.ndarray]:
+    """Yield C-order slices of *arr* each bounded to ~*block_elems* elements.
+
+    Slices along the first axis with extent > 1 (recursing inward if one slice still exceeds *block_elems*) so
+    non-contiguous 4-D ``(1, 1, R, C)`` tensors and strided views stay within the block memory budget.
+    """
+    validated = validate_int_arg(block_elems, "block_elems")
+    if validated <= 0:
+        raise ValueError(f"block_elems must be positive, got {validated}")
+    return _iter_bounded_chunks_validated(arr, validated)
+
+
+def finite_range(
+    arr: np.ndarray,
+    *,
+    widen_f32: bool = False,
+    stop_on_nonfinite: bool = False,
+    block_elems: int | None = None,
+) -> tuple[Any, Any]:
+    """Compute ``(min, max)`` of a non-empty float array in bounded blocks to cap temporary memory.
+
+    *widen_f32* casts each block to ``float32`` before reducing (exact and ~25x faster than unvectorised NumPy
+    reductions on ``ml_dtypes.bfloat16``). When *stop_on_nonfinite* is True, returns ``(blo, bhi)`` immediately on the
+    first block containing NaN/Inf; otherwise skips non-finite elements and returns ``(None, None)`` if none are finite.
+    """
+    step = FINITE_RANGE_BLOCK if block_elems is None else validate_int_arg(block_elems, "block_elems")
+    if step <= 0:
+        raise ValueError(f"block_elems must be positive, got {step}")
+    lo = hi = None
+    if arr.flags.c_contiguous or arr.flags.f_contiguous:
+        flat = arr.ravel(order="K")
+        blocks: Iterator[np.ndarray] = (flat[s : s + step] for s in range(0, arr.size, step))
+    else:
+        blocks = (np.ascontiguousarray(chunk) for chunk in _iter_bounded_chunks_validated(arr, step))
+    for raw_blk in blocks:
+        blk = raw_blk.astype(np.float32) if widen_f32 else raw_blk
+        with np.errstate(invalid="ignore"):
+            blo, bhi = blk.min(), blk.max()
+        if not (np.isfinite(blo) and np.isfinite(bhi)):
+            if stop_on_nonfinite:
+                return blo, bhi
+            finite = blk[np.isfinite(blk)]
+            if finite.size == 0:
+                continue
+            blo, bhi = finite.min(), finite.max()
+        if lo is None or blo < lo:
+            lo = blo
+        if hi is None or bhi > hi:
+            hi = bhi
+    return lo, hi
+
+
+def range_fits_dtype(lo: Any, hi: Any, target: np.dtype) -> bool:
+    """True when finite bounds *lo* and *hi* remain finite after casting to *target*."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        return bool(np.isfinite(np.asarray(lo).astype(target)) and np.isfinite(np.asarray(hi).astype(target)))
+
+
+def has_rope_scaling(rs: Any) -> bool:
+    """True when a RoPE scaling config object enables Llama-3 frequency scaling."""
+    return rs is not None and rs.scaling_factor != 0.0 and rs.original_context_length != 0
 
 
 def set_seed(seed: int = 42):
@@ -171,7 +265,8 @@ def resolve_padded_load_shape(src_shape, target_shape, expected_shape=None, *, n
     )
 
 
-def _validate_int_arg(value, name: str) -> int:
+def validate_int_arg(value, name: str) -> int:
+    """Validate that *value* is an exact integer (rejecting ``bool``, ``np.bool_``, and ``float``)."""
     if isinstance(value, (bool, np.bool_)):
         raise TypeError(f"{name} must be int, not bool")
     try:
@@ -180,44 +275,65 @@ def _validate_int_arg(value, name: str) -> int:
         raise TypeError(f"{name} must be int, got {type(value).__name__}") from None
 
 
-def _proj_rows_per_head(w: np.ndarray, n_heads: int) -> int:
-    if not isinstance(w, np.ndarray):
-        raise TypeError(f"expected np.ndarray, got {type(w).__name__}")
-    if w.ndim < 1:
-        raise RuntimeError(f"expected at least a 1-D array, got shape {w.shape}")
-    heads = _validate_int_arg(n_heads, "n_heads")
+def validate_rope_shape(
+    shape: tuple[int, ...],
+    num_heads: int,
+    rotary_dim: int | None = None,
+    *,
+    error_cls: type[Exception] = ValueError,
+    prefix: str = "",
+    heads_name: str = "num_heads",
+    max_ndim: int | None = None,
+) -> tuple[int, int, int | None]:
+    """Validate RoPE tensor *shape* against *num_heads* and optional *rotary_dim*, returning ``(heads, per_head, rdim)``."""
+    if len(shape) < 1 or (max_ndim is not None and len(shape) > max_ndim):
+        if max_ndim == 1:
+            raise error_cls(f"{prefix}applies to 1-D tensors, got shape {shape}")
+        if max_ndim == 2:
+            raise error_cls(f"{prefix}applies to 1-D or 2-D tensors, got shape {shape}")
+        if max_ndim is not None:
+            raise error_cls(f"{prefix}applies to 1-D..{max_ndim}-D tensors, got shape {shape}")
+        raise error_cls(f"{prefix}expected at least a 1-D array, got shape {shape}")
+    heads = validate_int_arg(num_heads, heads_name)
     if heads <= 0:
-        raise RuntimeError(f"n_heads must be positive, got {heads}")
-    rows = w.shape[0]
+        raise error_cls(f"{prefix}{heads_name} must be positive, got {heads}")
+    rows = shape[0]
     if rows % heads != 0:
-        raise RuntimeError(f"rows {rows} not divisible by n_heads {heads}")
-    return rows // heads
+        raise error_cls(f"{prefix}rows {rows} not divisible by {heads_name} {heads}")
+    per_head = rows // heads
+    rdim: int | None = None
+    if rotary_dim is not None:
+        rdim = validate_int_arg(rotary_dim, "rotary_dim")
+        if rdim <= 0 or rdim % 2 != 0:
+            raise error_cls(f"{prefix}rotary_dim {rdim} must be positive and even")
+        if rdim > per_head:
+            raise error_cls(f"{prefix}rotary_dim {rdim} exceeds rows per head {per_head}")
+    elif per_head % 2 != 0:
+        raise error_cls(f"{prefix}rows per head {per_head} must be even")
+    return heads, per_head, rdim
 
 
 def _apply_rotary_slice(w: np.ndarray, n_heads: int, rotary_dim: int | None, *, to_interleaved: bool) -> np.ndarray:
     """Reorder axis 0 between HF's ``[first_half, second_half]`` and TTML's interleaved RoPE pairs."""
-    per_head = _proj_rows_per_head(w, n_heads)
-    heads_n = operator.index(n_heads)
-    if rotary_dim is not None:
-        rdim = _validate_int_arg(rotary_dim, "rotary_dim")
-        if rdim % 2 != 0 or not 0 < rdim <= per_head:
-            raise RuntimeError(f"rotary_dim {rdim} must be even and in (0, rows per head {per_head}]")
-        if rdim < per_head:
-            half = rdim // 2
-            tail = w.shape[1:]
-            heads = w.reshape(heads_n, per_head, *tail)
-            out = np.empty(heads.shape, dtype=w.dtype)
-            if to_interleaved:
-                out[:, 0:rdim:2] = heads[:, :half]
-                out[:, 1:rdim:2] = heads[:, half:rdim]
-            else:
-                out[:, :half] = heads[:, 0:rdim:2]
-                out[:, half:rdim] = heads[:, 1:rdim:2]
-            out[:, rdim:] = heads[:, rdim:]
-            out.shape = w.shape
-            return out
-    if per_head % 2 != 0:
-        raise RuntimeError(f"rows per head {per_head} must be even")
+    if not isinstance(w, np.ndarray):
+        raise TypeError(f"expected np.ndarray, got {type(w).__name__}")
+    heads_n, per_head, rdim = validate_rope_shape(
+        w.shape, n_heads, rotary_dim, error_cls=RuntimeError, heads_name="n_heads"
+    )
+    if rdim is not None and rdim < per_head:
+        half = rdim // 2
+        tail = w.shape[1:]
+        heads = w.reshape(heads_n, per_head, *tail)
+        out = np.empty(heads.shape, dtype=w.dtype)
+        if to_interleaved:
+            out[:, 0:rdim:2] = heads[:, :half]
+            out[:, 1:rdim:2] = heads[:, half:rdim]
+        else:
+            out[:, :half] = heads[:, 0:rdim:2]
+            out[:, half:rdim] = heads[:, 1:rdim:2]
+        out[:, rdim:] = heads[:, rdim:]
+        out.shape = w.shape
+        return out
     shape_2d = (
         (heads_n, 2, per_head // 2, *w.shape[1:]) if to_interleaved else (heads_n, per_head // 2, 2, *w.shape[1:])
     )
@@ -386,7 +502,7 @@ def build_rope_params_from_config(config, head_dim: int) -> "ttml.ops.rope.Rotar
     ``rope_scaling`` and ``rotary_dim`` (the number of leading channels of each head that rotate) where it has them."""
     scaling = ttml.ops.rope.RopeScalingParams()
     rs = getattr(config, "rope_scaling", None)
-    if rs is not None and rs.scaling_factor != 0.0 and rs.original_context_length != 0:
+    if has_rope_scaling(rs):
         scaling.scaling_factor = rs.scaling_factor
         scaling.high_freq_factor = rs.high_freq_factor
         scaling.low_freq_factor = rs.low_freq_factor

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import ml_dtypes
 import numpy as np
@@ -28,6 +29,7 @@ from llama_safetensors_helpers import (
     N_LAYERS,
     SEQ_LEN,
     VOCAB,
+    assert_live_and_offline_export,
     assert_same_tensors,
     coverage_config,
     e2e_config,
@@ -53,7 +55,15 @@ from ttml.formats import (
     resolve_root,
 )
 from ttml.formats import hf as hf_format
-from ttml.formats.hf import HfSpec, check_fused_layout
+from ttml.formats import _spec as formats_spec_mod
+from ttml.formats.hf import (
+    HfCheckpoint,
+    HfLoadPlan,
+    HfSpec,
+    LoadResult,
+    check_fused_layout,
+)
+from ttml.formats.hf._reader import _check_missing_sources, _check_tied_embeddings
 from ttml.formats.hf._writer import _export_dtype, _order_rules
 from ttml.models import EmbeddingPlacement, WeightTyingType
 from ttml.models.llama import (
@@ -62,27 +72,12 @@ from ttml.models.llama import (
     LlamaRopeScalingConfig,
     load_from_safetensors,
     patch_hf_config,
-    safetensors_loader,
 )
-from ttml.models.llama.safetensors_loader import (
-    COL_DIM,
-    ROW_DIM,
-    _TIED_NAMES,
-    _Checkpoint,
-    _Rule,
-    _TpAxis,
-    _assemble,
-    _assembled_shape,
-    _canonical,
-    _check_coverage,
-    _check_sources,
-    _load_plan,
-    _pad_to,
-    _rules,
-    _sharded_dim,
-    _tp_axis,
-)
+from ttml.models.llama.hf_format import _TIED_SUFFIXES, _canonical, _check_coverage
 from ttml.parallel import TPStrategy
+
+ROW_DIM, COL_DIM = 2, 3
+_TIED_NAMES = tuple(f"Llama/{s}" for s in _TIED_SUFFIXES)
 
 HEAD_DIM = 8  # even: RoPE splits each head into two halves
 HIDDEN = 16
@@ -98,14 +93,22 @@ QKV_CASES = [
 ]
 
 
+def _interleave_rows(blocks: list[np.ndarray], tp_size: int) -> np.ndarray:
+    """Interleave canonical row blocks per TP shard: ``[b0_0, b1_0, ..., b0_1, b1_1, ...]``."""
+    if tp_size == 1 or len(blocks) == 1:
+        return np.concatenate(blocks, axis=0)
+    splits = [np.split(b, tp_size, axis=0) for b in blocks]
+    return np.concatenate([splits[i][r] for r in range(tp_size) for i in range(len(blocks))], axis=0)
+
+
 def fuse_qkv(q, k, v, num_heads, num_kv_heads, tp_size):
-    """What ``_rules`` asks the driver to do for ``qkv_linear``, without the device."""
+    """What Llama's QKV fusion produces per TP shard, without the device."""
     blocks = [unpermute_proj_rows(q, num_heads), unpermute_proj_rows(k, num_kv_heads), v]
-    return _assemble(blocks, ROW_DIM, tp_size)
+    return _interleave_rows(blocks, tp_size)
 
 
 def fuse_gate_up(gate, up, tp_size):
-    return _assemble([gate, up], ROW_DIM, tp_size)
+    return _interleave_rows([gate, up], tp_size)
 
 
 def hf_qkv(num_heads: int, num_kv_heads: int, seed: int):
@@ -188,156 +191,18 @@ class TestFuseGateUp:
         assert np.array_equal(got_up, up), "up rows scrambled"
 
 
-class TestAssemble:
-    """Interleaving follows from the destination's placement, not from the caller."""
-
-    @pytest.mark.parametrize("shard_dim", [None, 3], ids=["replicated", "cols-sharded"])
-    def test_only_row_sharding_interleaves(self, shard_dim):
-        rng = np.random.default_rng(7)
-        a, b = rng.standard_normal((8, 4)), rng.standard_normal((8, 4))
-        plain = np.concatenate([a, b], axis=0)
-        assert np.array_equal(_assemble([a, b], shard_dim, 4), plain)
-
-    @pytest.mark.parametrize("shard_dim", [None, ROW_DIM, COL_DIM], ids=["replicated", "rows", "cols"])
-    def test_the_shape_check_predicts_the_assembly(self, shard_dim):
-        """``_assembled_shape`` must predict the shape ``_assemble`` actually builds."""
-        blocks = [np.zeros((8, HIDDEN), np.float32), np.zeros((4, HIDDEN), np.float32)]
-        shapes = [block.shape for block in blocks]
-        assert _assembled_shape(shapes, shard_dim, 4, "w") == _assemble(blocks, shard_dim, 4).shape
-
-    def test_rejects_rows_not_divisible_over_the_mesh(self, expect_error):
-        with expect_error(RuntimeError, "not divisible over 4 devices"):
-            _assembled_shape([(6, HIDDEN), (6, HIDDEN)], ROW_DIM, 4, "w_gate_up")
-
-    def test_replicated_blocks_need_not_divide_the_mesh(self):
-        """Only a row-shard splits, so an indivisible replicated weight is fine."""
-        assert _assembled_shape([(3, HIDDEN), (3, HIDDEN)], None, 4, "w_gate_up") == (6, HIDDEN)
-
-    def test_rejects_mismatched_widths(self, expect_error):
-        with expect_error(RuntimeError, "columns, expected"):
-            _assembled_shape([(4, HIDDEN), (4, HIDDEN + 1)], ROW_DIM, 2, "qkv_linear")
-
-
-class TestPlacementWithoutTensorParallelism:
-    """Single-device loads (GRPO, inference) take this path, with nothing sharded."""
-
-    @pytest.mark.parametrize("mesh", [None, SimpleNamespace(has_axis=lambda _: False)], ids=["no mesh", "no tp axis"])
-    def test_has_no_tp_axis(self, monkeypatch, mesh):
-        monkeypatch.setattr(ttml, "maybe_mesh", lambda: mesh)
-        assert _tp_axis() is None
-
-    def test_rejects_a_shard_over_another_axis(self, expect_error):
-        """Assigning the whole tensor to a dp-sharded parameter would silently undo the sharding."""
-        sharded = SimpleNamespace(placements=[ttnn.PlacementShard(ROW_DIM)])
-        with expect_error(RuntimeError, "Llama/fc/weight: sharded over mesh axis 0"):
-            _sharded_dim(sharded, None, "Llama/fc/weight")
-
-    def test_rejects_a_tp_shard_on_neither_rows_nor_columns(self, expect_error):
-        sharded = SimpleNamespace(placements=[ttnn.PlacementReplicate(), ttnn.PlacementShard(1)])
-        with expect_error(RuntimeError, "Llama/fc/weight: sharded on dim 1 over 'tp'"):
-            _sharded_dim(sharded, _TpAxis(index=1, size=2), "Llama/fc/weight")
-
-
-class HeadersOnly:
-    """A fake checkpoint with shapes but no data, so any attempt to read a tensor fails."""
-
-    def __init__(self, shapes: dict[str, tuple[int, int]]) -> None:
-        self._shapes = shapes
-        self.names = frozenset(shapes)
-
-    def shape(self, name: str) -> tuple[int, int]:
-        return self._shapes[name]
-
-
-class TestLoadPlan:
-    """Runs without a device: each parameter's layout is stubbed, and the checkpoint's shapes come from
-    ``HeadersOnly``."""
-
-    @staticmethod
-    def param(rows: int, cols: int):
-        """A parameter whose stubbed layout reports a global shape of ``[rows, cols]``."""
-        return SimpleNamespace(global_shape=[1, 1, rows, cols])
-
-    @pytest.fixture
-    def placements(self, monkeypatch):
-        """The placements every parameter reports; a test may change them in place."""
-        current = [ttnn.PlacementReplicate()]
-        monkeypatch.setattr(
-            ttml.Sharding,
-            "from_tensor",
-            lambda param: SimpleNamespace(placements=current, global_shape=param.global_shape),
-        )
-        return current
-
-    def test_without_a_source_shape_requires_the_parameter_shape(self, placements, expect_error):
-        with expect_error(RuntimeError, "does not match the config-implied shape"):
-            _load_plan(_Rule("w", ("a",)), self.param(3, 4), None, 1, HeadersOnly({"a": (4, 3)}))
-
-    def test_grows_the_config_vocab_to_the_tile_padded_parameter(self, placements):
-        rule = _Rule("w", ("a",), source_shape=(120, 3))
-        assert _load_plan(rule, self.param(128, 3), None, 1, HeadersOnly({"a": (120, 3)})) == (None, (128, 3))
-
-    def test_rejects_a_vocab_that_disagrees_with_the_config(self, placements, expect_error):
-        """A slightly short vocab still fits the tile-padded parameter, so only the config check catches it."""
-        rule = _Rule("w", ("a",), source_shape=(128, 3))
-        with expect_error(RuntimeError, "does not match the config-implied shape"):
-            _load_plan(rule, self.param(128, 3), None, 1, HeadersOnly({"a": (120, 3)}))
-
-    def test_a_row_shard_expects_the_global_shape(self, placements):
-        """Each of the 2 tp ranks holds 64 rows, so the checkpoint must supply all 128."""
-        placements[:] = [ttnn.PlacementReplicate(), ttnn.PlacementShard(ROW_DIM)]
-        tp = _TpAxis(index=1, size=2)
-        rule = _Rule("w_gate_up", ("gate", "up"), block_rows=(64, 64))
-        headers = HeadersOnly({"gate": (64, HIDDEN), "up": (64, HIDDEN)})
-        assert _load_plan(rule, self.param(128, HIDDEN), tp, 2, headers) == (ROW_DIM, (128, HIDDEN))
-
-    @pytest.mark.parametrize(
-        "suffix,rows",
-        [("attention/qkv_linear/weight", (96, 96, 64)), ("mlp/w_gate_up/weight", (96, 160))],
-        ids=["q short, k long", "gate short, up long"],
-    )
-    def test_rejects_a_fused_block_of_the_wrong_size(self, placements, suffix, rows, expect_error):
-        """One block is 32 rows short and the next 32 rows long, so together they still fill the parameter.
-        Each block must still have the rows the config gives it."""
-        rule = next(
-            rule
-            for rule in _rules(coverage_config(), param_names(_PER_LAYER_FUSED))
-            if rule.param == f"Llama/blocks/0/{suffix}"
-        )
-        headers = HeadersOnly({source: (n, MODEL_HIDDEN) for source, n in zip(rule.sources, rows)})
-        with expect_error(RuntimeError, "the config implies"):
-            _load_plan(rule, self.param(sum(rows), MODEL_HIDDEN), None, 1, headers)
-
-    @pytest.mark.parametrize("block_rows", [None, (64,)], ids=["none", "too few"])
-    def test_a_fused_rule_needs_the_rows_of_every_block(self, block_rows, expect_error):
-        """Without each block's rows, the check above would not run for that rule."""
-        with expect_error(ValueError, "needs block_rows for each of its 2 sources"):
-            _Rule("w_gate_up", ("gate", "up"), block_rows=block_rows)
-
-
 class TestHelpers:
     @pytest.mark.parametrize(
         "raw,canonical",
         [
-            ("model.embed_tokens.weight", "embed_tokens.weight"),
-            ("model.wte.weight", "embed_tokens.weight"),
-            ("transformer.wte.weight", "embed_tokens.weight"),
+            ("model.embed_tokens.weight", "model.embed_tokens.weight"),
+            ("model.wte.weight", "model.embed_tokens.weight"),
+            ("transformer.wte.weight", "model.embed_tokens.weight"),
             ("lm_head.weight", "lm_head.weight"),
         ],
     )
     def test_canonical_collapses_checkpoint_spellings(self, raw, canonical):
         assert _canonical(raw) == canonical
-
-    def test_pad_grows_the_rows_with_deterministic_noise(self):
-        arr = np.arange(6, dtype=np.float32).reshape(2, 3)
-        first, second = _pad_to(arr, (4, 3)), _pad_to(arr, (4, 3))
-        assert np.array_equal(first[:2], arr), "checkpoint block moved"
-        assert np.array_equal(first, second), "padding differs between loads of one checkpoint"
-        assert (first[2:] != 0).all(), "padding is zeros rather than init-like noise"
-
-    def test_pad_never_grows_the_columns(self, expect_error):
-        with expect_error(RuntimeError, "only rows are padded"):
-            _pad_to(np.zeros((2, 3), np.float32), (4, 6))
 
     def test_unpermute_matches_the_explicit_definition(self):
         """out[2i] = w[i], out[2i+1] = w[half+i], per head."""
@@ -420,46 +285,95 @@ class TestReadCheckpoint:
     def test_rejects_a_directory_without_safetensors_files(self, tmp_path, expect_error):
         (tmp_path / "config.json").write_text("{}")
         with expect_error(FileNotFoundError, "No .safetensors files found"):
-            _Checkpoint(tmp_path)
+            HfCheckpoint(tmp_path, _canonical)
 
     def test_rejects_a_quantized_tensor_before_reading_it(self, tmp_path, expect_error):
         """An int8 weight would otherwise load as raw integers, and an FP8 one fail after earlier writes."""
         save_checkpoint(tmp_path, {"model.layers.0.mlp.down_proj.weight": np.zeros((3, 4), np.int8)})
-        with _Checkpoint(tmp_path) as checkpoint, expect_error(RuntimeError, "stored as I8"):
-            checkpoint.shape("layers.0.mlp.down_proj.weight")
+        with HfCheckpoint(tmp_path, _canonical) as checkpoint, expect_error(RuntimeError, "stored as I8"):
+            checkpoint.shape("model.layers.0.mlp.down_proj.weight")
 
     @pytest.mark.parametrize("dtype", [np.float32, ml_dtypes.bfloat16], ids=["f32", "bf16"])
     def test_reads_a_tensor_in_its_stored_dtype(self, tmp_path, dtype):
         """Real checkpoints are bf16; safetensors resolves it only through ml_dtypes."""
         w = np.arange(12, dtype=np.float32).reshape(3, 4).astype(dtype)
         save_checkpoint(tmp_path, {"model.layers.0.mlp.down_proj.weight": w})
-        with _Checkpoint(tmp_path) as checkpoint:
-            got = checkpoint["layers.0.mlp.down_proj.weight"]
+        with HfCheckpoint(tmp_path, _canonical) as checkpoint:
+            got = checkpoint["model.layers.0.mlp.down_proj.weight"]
         assert got.dtype == dtype and got.shape == (3, 4)
         assert np.array_equal(got.astype(np.float32), w.astype(np.float32))
 
-    def test_reshapes_a_1d_gamma_to_one_row(self, tmp_path):
+    def test_reads_1d_norm_in_its_hf_shape(self, tmp_path):
         save_checkpoint(tmp_path, {"model.norm.weight": np.arange(4, dtype=np.float32)})
-        with _Checkpoint(tmp_path) as checkpoint:
-            assert checkpoint.shape("norm.weight") == (1, 4)
-            assert checkpoint["norm.weight"].shape == (1, 4)
-
-    def test_rejects_a_tensor_that_is_neither_1d_nor_2d(self, tmp_path, expect_error):
-        save_checkpoint(tmp_path, {"model.norm.weight": np.zeros((2, 2, 2), np.float32)})
-        with _Checkpoint(tmp_path) as checkpoint, expect_error(RuntimeError, "expected a 1-D or 2-D tensor"):
-            checkpoint.shape("norm.weight")
+        with HfCheckpoint(tmp_path, _canonical) as checkpoint:
+            assert checkpoint.shape("model.norm.weight") == (4,)
+            assert checkpoint["model.norm.weight"].shape == (4,)
 
     def test_rejects_two_spellings_of_one_tensor(self, tmp_path, expect_error):
         zeros = np.zeros((2, 2), np.float32)
         save_checkpoint(tmp_path, {"model.wte.weight": zeros, "embed_tokens.weight": zeros})
         with expect_error(RuntimeError, "collides with another tensor"):
-            _Checkpoint(tmp_path)
+            HfCheckpoint(tmp_path, _canonical)
 
     def test_rejects_a_tensor_present_in_two_shards(self, tmp_path, expect_error):
         zeros = np.zeros((2, 2), np.float32)
         save_checkpoint(tmp_path, {"norm.weight": zeros}, {"norm.weight": zeros})
         with expect_error(RuntimeError, "collides with another tensor"):
-            _Checkpoint(tmp_path)
+            HfCheckpoint(tmp_path, _canonical)
+
+    def test_rejects_missing_dir_file_path_subdir_and_bad_canonical_name(self, tmp_path, expect_error):
+        with expect_error(FileNotFoundError, "does not exist"):
+            HfCheckpoint(tmp_path / "missing")
+        file_path = tmp_path / "file.safetensors"
+        file_path.write_bytes(b"not a dir")
+        with expect_error(NotADirectoryError, "not a directory"):
+            HfCheckpoint(file_path)
+        subdir = tmp_path / "dir_with_subdir_safetensors"
+        (subdir / "fake.safetensors").mkdir(parents=True)
+        with expect_error(FileNotFoundError, "No .safetensors files found"):
+            HfCheckpoint(subdir)
+
+        broken_dir = tmp_path / "broken_symlink"
+        broken_dir.mkdir()
+        (broken_dir / "model.safetensors").symlink_to(tmp_path / "nonexistent_blob.safetensors")
+        with expect_error(FileNotFoundError, "Broken safetensors symlink"):
+            HfCheckpoint(broken_dir)
+
+        valid_dir = tmp_path / "valid"
+        valid_dir.mkdir()
+        save_checkpoint(valid_dir, {"w": np.zeros((2, 2), np.float32)})
+        ckpt_manual = HfCheckpoint(valid_dir)
+        assert "w" in ckpt_manual
+        ckpt_manual.close()
+        with expect_error(Exception, "closed"):
+            _ = ckpt_manual["w"]
+        with expect_error(TypeError, "canonical_name must be callable"):
+            HfCheckpoint(valid_dir, canonical_name="not-callable")
+        with expect_error(TypeError, "must return a non-empty str"):
+            HfCheckpoint(valid_dir, canonical_name=lambda _: 42)
+        with expect_error(ValueError, "must return a non-empty str"):
+            HfCheckpoint(valid_dir, canonical_name=lambda _: "")
+        with expect_error(ValueError, "non-empty or None"):
+            HfCheckpoint(valid_dir, allowed_dtypes=())
+        with expect_error(TypeError, "iterable of dtype names"):
+            HfCheckpoint(valid_dir, allowed_dtypes="F32")
+        with expect_error(TypeError, "iterable of dtype names"):
+            HfCheckpoint(valid_dir, allowed_dtypes={"F32": False})
+
+    @pytest.mark.parametrize("dtype", [np.float32, ml_dtypes.bfloat16], ids=["f32", "bf16"])
+    def test_slice_reads_leading_rows_and_rejects_quantized(self, tmp_path, dtype, expect_error):
+        w = np.arange(20, dtype=np.float32).reshape(5, 4).astype(dtype)
+        q = np.zeros((5, 4), dtype=np.int8)
+        save_checkpoint(tmp_path, {"w": w, "q": q})
+        with HfCheckpoint(tmp_path) as ckpt:
+            assert "w" in ckpt and "missing" not in ckpt
+            assert ckpt.dtype("w") == ("F32" if dtype is np.float32 else "BF16")
+            assert ckpt.dtype("q") == "I8"
+            sliced = ckpt.slice("w", slice(0, 3))
+            assert sliced.shape == (3, 4) and sliced.dtype == dtype
+            assert np.array_equal(sliced.astype(np.float32), w[:3].astype(np.float32))
+            with expect_error(RuntimeError, "stored as I8"):
+                ckpt.slice("q", slice(0, 2))
 
 
 # ── Coverage: does the rule set match the model? ──
@@ -506,17 +420,21 @@ def hf_sources(param: str, tied: bool = False) -> tuple[str, ...]:
 
 
 class TestCoverage:
-    """Device-free: ``_rules`` is pure and ``_check_coverage`` takes a set of names."""
+    """Device-free: ``Llama.hf_spec`` is pure and ``_check_coverage`` takes a set of names."""
 
     def test_accepts_the_current_model(self):
         config, names = coverage_config(), param_names(_PER_LAYER_FUSED)
-        _check_coverage(names, list(_rules(config, names)), frozenset())
+        _check_coverage(names, Llama.hf_spec(config, names), frozenset())
 
-    def test_rules_name_the_sources_each_parameter_holds(self):
+    def test_spec_names_the_sources_each_parameter_holds(self):
         config, names = coverage_config(), param_names(_PER_LAYER_FUSED)
-        rules = list(_rules(config, names))
-        assert {r.param: r.sources for r in rules} == {n: tuple(map(_canonical, hf_sources(n))) for n in names}
-        transformed = {r.param for r in rules if r.transform is not None}
+        spec = Llama.hf_spec(config, names)
+        assert {rule.ttml.tensors[0].name: tuple(r.name for r in rule.target.tensors) for rule in spec.rules} == {
+            n: hf_sources(n) for n in names
+        }
+        transformed = {
+            rule.ttml.tensors[0].name for rule in spec.rules if any(ref.transforms for ref in rule.target.tensors)
+        }
         assert transformed == {n for n in names if n.endswith("qkv_linear/weight")}, "only qkv is unpermuted"
 
     def test_rejects_the_pre_fusion_model_naming_both_directions(self, expect_error):
@@ -524,10 +442,25 @@ class TestCoverage:
         rules still named q_linear/kv_linear/w1/w3."""
         config, names = coverage_config(), param_names(_PER_LAYER_PRE_FUSION)
         with expect_error(RuntimeError, "disagree about its parameters") as excinfo:
-            _check_coverage(names, list(_rules(config, names)), frozenset())
+            _check_coverage(names, Llama.hf_spec(config, names), frozenset())
         message = str(excinfo.value)
         assert "no rule feeds       Llama/blocks/0/attention/q_linear/weight" in message
         assert "no such parameter   Llama/blocks/0/attention/qkv_linear/weight" in message
+
+    def test_hf_spec_infers_custom_root_prefix_from_parameter_names(self):
+        config = coverage_config()
+        custom_names = {n.replace("Llama/", "MyModel/", 1) for n in param_names(_PER_LAYER_FUSED)}
+        spec = Llama.hf_spec(config, custom_names)
+        assert set(spec.ttml_names) == custom_names
+        _check_coverage(custom_names, spec, frozenset())
+
+        nested_names = {n.replace("Llama/", "Wrapper/backbone/", 1) for n in param_names(_PER_LAYER_FUSED)}
+        nested_spec = Llama.hf_spec(config, nested_names | {"Adapter/lora_a"})
+        assert set(nested_spec.ttml_names) == nested_names
+
+        explicit = Llama.hf_spec(config, ["Wrapper/backbone/tok_emb/weight"], root="Wrapper/backbone")
+        assert "Wrapper/backbone/ln_fc/gamma" in explicit.ttml_names
+        assert "Llama/fc/weight" in Llama.hf_spec(config, ["bias"]).ttml_names
 
     def test_attention_biases_are_declared_init_only(self):
         """HF Llama ships no attention biases, so a biased model must still be loadable."""
@@ -537,91 +470,172 @@ class TestCoverage:
             for i in range(N_LAYERS)
             for linear in ("qkv_linear", "out_linear")
         }
-        _check_coverage(names, list(_rules(config, names)), frozenset())
+        _check_coverage(names, Llama.hf_spec(config, names), frozenset())
 
     def test_rejects_a_checkpoint_that_ships_a_bias_the_model_has(self, expect_error):
         config = coverage_config(attention_bias=True)
         names = param_names(_PER_LAYER_FUSED) | {"Llama/blocks/0/attention/qkv_linear/bias"}
         with expect_error(RuntimeError, "bias shipped for    Llama/blocks/0/attention/qkv_linear/bias"):
-            _check_coverage(names, list(_rules(config, names)), frozenset({"layers.0.self_attn.q_proj.bias"}))
+            _check_coverage(names, Llama.hf_spec(config, names), frozenset({"model.layers.0.self_attn.q_proj.bias"}))
 
     def test_a_bias_for_another_linear_keeps_the_exemption(self):
         config = coverage_config(attention_bias=True)
         names = param_names(_PER_LAYER_FUSED) | {"Llama/blocks/0/attention/qkv_linear/bias"}
-        _check_coverage(names, list(_rules(config, names)), frozenset({"lm_head.bias"}))
+        _check_coverage(names, Llama.hf_spec(config, names), frozenset({"lm_head.bias"}))
 
-    def test_rejects_two_rules_for_one_parameter(self, expect_error):
-        """A set of targets would hide the duplicate, and the load loop would assign the parameter twice."""
-        config, names = coverage_config(), param_names(_PER_LAYER_FUSED)
-        rules = list(_rules(config, names))
-        twice = next(rule for rule in rules if rule.param == "Llama/ln_fc/gamma")
-        with expect_error(RuntimeError, r"fed by 2 rules\s+Llama/ln_fc/gamma"):
-            _check_coverage(names, rules + [twice], frozenset())
+    def test_canonical_preserves_lm_head_bias_so_coverage_rejects_it(self, expect_error):
+        assert _canonical("lm_head.bias") == "lm_head.bias"
+        config = coverage_config(attention_bias=True)
+        names = param_names(_PER_LAYER_FUSED) | {"Llama/fc/bias"}
+        with expect_error(RuntimeError, "bias shipped for    Llama/fc/bias"):
+            _check_coverage(names, Llama.hf_spec(config, names), frozenset({_canonical("lm_head.bias")}))
+
+    def test_deprecated_safetensors_loader_shim_and_runtime_load_result(self):
+        import importlib
+        import sys
+        import ttml.models.llama.hf_format as llama_hf_format
+
+        assert llama_hf_format.LoadResult is LoadResult
+        assert "LoadResult" in dir(llama_hf_format)
+        sys.modules.pop("ttml.models.llama.safetensors_loader", None)
+        with pytest.warns(DeprecationWarning, match="ttml.models.llama.safetensors_loader is deprecated"):
+            mod = importlib.import_module("ttml.models.llama.safetensors_loader")
+        assert mod.load_from_safetensors is load_from_safetensors
+        assert mod.patch_hf_config is patch_hf_config
+        assert mod.LoadResult is LoadResult
+        assert "LoadResult" in dir(mod)
 
     @pytest.mark.parametrize("survivor", ["Llama/fc/weight", "Llama/tok_emb/weight"])
     def test_tying_feeds_whichever_name_survived(self, survivor):
         """Which of the two names survives dedup is a module-traversal detail, not a contract."""
         config = coverage_config(weight_tying=WeightTyingType.Enabled)
         names = (param_names(_PER_LAYER_FUSED) - set(_TIED_NAMES)) | {survivor}
-        targets = [rule.param for rule in _rules(config, names)]
-        assert targets.count(survivor) == 1, "tied embedding must be written once"
-        _check_coverage(names, list(_rules(config, names)), frozenset())
+        spec = Llama.hf_spec(config, names)
+        assert spec.ttml_names.count(survivor) == 1, "tied embedding must be written once"
+        _check_coverage(names, spec, frozenset())
 
     def test_tying_rejects_two_separate_parameters(self, expect_error):
         """Both names present means unshared tensors: the rule feeds one, coverage flags the other."""
         config, names = coverage_config(weight_tying=WeightTyingType.Enabled), param_names(_PER_LAYER_FUSED)
         with expect_error(RuntimeError, "no rule feeds       Llama/tok_emb/weight"):
-            _check_coverage(names, list(_rules(config, names)), frozenset())
+            _check_coverage(names, Llama.hf_spec(config, names), frozenset())
 
 
 class TestSources:
-    """Runs without a device. ``_check_sources`` reads tensor data
+    """Runs without a device. ``_check_tied_embeddings`` reads tensor data
     only to compare a tied checkpoint's ``lm_head.weight`` with its embedding."""
 
     @staticmethod
-    def rules(tying: WeightTyingType):
+    def spec(tying: WeightTyingType) -> HfSpec:
         names = param_names(_PER_LAYER_FUSED)
         if tying == WeightTyingType.Enabled:
             names -= {"Llama/fc/weight"}
-        return list(_rules(coverage_config(weight_tying=tying), names))
-
-    @staticmethod
-    def sources_of(rules):
-        return {source for rule in rules for source in rule.sources}
+        return Llama.hf_spec(coverage_config(weight_tying=tying), names)
 
     def test_a_missing_source_names_its_parameter(self, expect_error):
-        rules = self.rules(WeightTyingType.Disabled)
-        headers = HeadersOnly(dict.fromkeys(self.sources_of(rules) - {"layers.0.mlp.up_proj.weight"}, (1, 1)))
+        spec = self.spec(WeightTyingType.Disabled)
+        present = frozenset(spec.target_names) - {"model.layers.0.mlp.up_proj.weight"}
         with expect_error(RuntimeError, r"blocks/0/mlp/w_gate_up/weight: the checkpoint has no .*up_proj.weight"):
-            _check_sources(rules, headers)
+            _check_missing_sources(
+                spec.rules, lambda n: n if n in present else None, tied_embeddings=spec.tied_embeddings
+            )
 
-    def test_tied_checkpoint_on_an_untied_model_says_to_tie(self, expect_error):
-        rules = self.rules(WeightTyingType.Disabled)
-        with expect_error(RuntimeError, "load it with weight_tying=Enabled"):
-            _check_sources(rules, HeadersOnly(dict.fromkeys(self.sources_of(rules) - {"lm_head.weight"}, (1, 1))))
+    def test_tied_checkpoint_on_an_untied_model_says_to_tie_and_alias_resolves_it(self, expect_error):
+        spec = self.spec(WeightTyingType.Disabled)
+        present = frozenset(spec.target_names) - {"lm_head.weight"}
+        with expect_error(RuntimeError, "weight_tying=Enabled.*aliases"):
+            _check_missing_sources(
+                spec.rules, lambda n: n if n in present else None, tied_embeddings=spec.tied_embeddings
+            )
+        aliases = {"lm_head.weight": "model.embed_tokens.weight"}
+        resolved = _check_missing_sources(
+            spec.rules,
+            lambda n: n if n in present else (aliases.get(n) if aliases.get(n) in present else None),
+            tied_embeddings=spec.tied_embeddings,
+        )
+        assert resolved["lm_head.weight"] == "model.embed_tokens.weight"
 
     @staticmethod
-    def write_tied(directory, rules, lm_head_offset: float) -> _Checkpoint:
+    def write_tied(directory, spec: HfSpec, lm_head_offset: float) -> HfCheckpoint:
         """Write every source as zeros, a random embedding, and ``lm_head = embedding + lm_head_offset``."""
-        tensors = {name: np.zeros((2, 2), np.float32) for name in TestSources.sources_of(rules)}
-        tensors["embed_tokens.weight"] = np.random.default_rng(3).standard_normal((4, 2)).astype(np.float32)
-        tensors["lm_head.weight"] = tensors["embed_tokens.weight"] + lm_head_offset
+        tensors = {name: np.zeros((2, 2), np.float32) for name in spec.target_names}
+        tensors["model.embed_tokens.weight"] = np.random.default_rng(3).standard_normal((4, 2)).astype(np.float32)
+        tensors["lm_head.weight"] = tensors["model.embed_tokens.weight"] + lm_head_offset
         save_checkpoint(directory, tensors)
-        return _Checkpoint(directory)
+        return HfCheckpoint(directory, _canonical)
 
     def test_untied_checkpoint_on_a_tied_model_says_to_untie(self, tmp_path, expect_error):
-        rules = self.rules(WeightTyingType.Enabled)
+        spec = self.spec(WeightTyingType.Enabled)
         with (
-            self.write_tied(tmp_path, rules, 1.0) as checkpoint,
-            expect_error(RuntimeError, "load it with weight_tying=Disabled"),
+            self.write_tied(tmp_path, spec, 1.0) as checkpoint,
+            expect_error(RuntimeError, "weight_tying=Disabled"),
         ):
-            _check_sources(rules, checkpoint)
+            _check_tied_embeddings(checkpoint, spec.rules, spec.tied_embeddings)
 
     def test_a_tied_checkpoint_may_keep_a_copy_of_its_embedding_as_lm_head(self, tmp_path):
         """Some tied exports include lm_head.weight as a copy of the embedding; HF ignores it, and so do we."""
-        rules = self.rules(WeightTyingType.Enabled)
-        with self.write_tied(tmp_path, rules, 0.0) as checkpoint:
-            _check_sources(rules, checkpoint)
+        spec = self.spec(WeightTyingType.Enabled)
+        with self.write_tied(tmp_path, spec, 0.0) as checkpoint:
+            _check_tied_embeddings(checkpoint, spec.rules, spec.tied_embeddings)
+
+    def test_tied_check_handles_chunked_comparison_shape_mismatch_nan_and_aliases(
+        self, tmp_path, monkeypatch, expect_error
+    ):
+        from ttml.formats.hf import _reader as reader_mod
+
+        monkeypatch.setattr(reader_mod, "_TIED_CHECK_CHUNK_ROWS", 2)
+        rules = (WeightRule.one_to_one("p", "embed", (5, 2)),)
+        emb = np.arange(10, dtype=np.float32).reshape(5, 2)
+
+        d_eq = tmp_path / "eq"
+        d_eq.mkdir()
+        save_checkpoint(d_eq, {"embed": emb, "head": emb.copy()})
+        with HfCheckpoint(d_eq) as ckpt:
+            _check_tied_embeddings(ckpt, rules, ("embed", "head"))
+
+        d_diff = tmp_path / "diff"
+        d_diff.mkdir()
+        head_diff = emb.copy()
+        head_diff[4, 1] = 999.0
+        save_checkpoint(d_diff, {"embed": emb, "head": head_diff})
+        with HfCheckpoint(d_diff) as ckpt, expect_error(RuntimeError, "differs from embed"):
+            _check_tied_embeddings(ckpt, rules, ("embed", "head"))
+
+        # NaN in identical positions counts as equal (equal_nan=True), including mixed BF16/F32 (bypasses uint16 fast path).
+        d_nan = tmp_path / "nan"
+        d_nan.mkdir()
+        emb_nan = emb.astype(ml_dtypes.bfloat16)
+        emb_nan[3, 0] = ml_dtypes.bfloat16(np.nan)
+        save_checkpoint(d_nan, {"embed": emb_nan, "head": emb_nan.astype(np.float32)})
+        with HfCheckpoint(d_nan) as ckpt:
+            _check_tied_embeddings(ckpt, rules, ("embed", "head"))
+        d_nan_diff = tmp_path / "nan_diff"
+        d_nan_diff.mkdir()
+        head_nan_diff = emb_nan.astype(np.float32)
+        head_nan_diff[0, 0] = 999.0
+        save_checkpoint(d_nan_diff, {"embed": emb_nan, "head": head_nan_diff})
+        with HfCheckpoint(d_nan_diff) as ckpt, expect_error(RuntimeError, "differs from embed"):
+            _check_tied_embeddings(ckpt, rules, ("embed", "head"))
+
+        # Shape mismatch between head and embed is refused without reading tensor data.
+        d_shape = tmp_path / "shape_mismatch"
+        d_shape.mkdir()
+        save_checkpoint(d_shape, {"embed": emb, "head": np.zeros((4, 2), dtype=np.float32)})
+        with HfCheckpoint(d_shape) as ckpt, expect_error(RuntimeError, "differs from embed"):
+            _check_tied_embeddings(ckpt, rules, ("embed", "head"))
+
+        # Aliased head key is resolved and checked just like direct head key.
+        d_aliased = tmp_path / "aliased_head"
+        d_aliased.mkdir()
+        save_checkpoint(d_aliased, {"embed": emb, "renamed_head_diff": head_diff, "renamed_head_eq": emb.copy()})
+        with HfCheckpoint(d_aliased) as ckpt:
+            _check_tied_embeddings(
+                ckpt, rules, ("embed", "head"), source=lambda n: "renamed_head_eq" if n == "head" else n
+            )
+            with expect_error(RuntimeError, "renamed_head_diff"):
+                _check_tied_embeddings(
+                    ckpt, rules, ("embed", "head"), source=lambda n: "renamed_head_diff" if n == "head" else n
+                )
 
 
 # ── End-to-end: a synthetic HF checkpoint through the real loader ──
@@ -684,7 +698,7 @@ def expected_value(param: str, hf: dict[str, np.ndarray], tp_size: int, tied: bo
 
 def assert_every_parameter_loaded(model, hf, tp_size=1, placement=EmbeddingPlacement.Replicated):
     """Every parameter holds its HF sources bit-exactly, in the layout its placement demands. A
-    tile-padded parameter holds them in its leading rows, with noise rather than zeros below."""
+    tile-padded parameter holds them in its leading rows, zero-filled below."""
     params = model.parameters()
     tied = model.config.weight_tying == WeightTyingType.Enabled
     for name in params:
@@ -694,7 +708,7 @@ def assert_every_parameter_loaded(model, hf, tp_size=1, placement=EmbeddingPlace
         assert got.shape[0] >= rows and got.shape[1] == expected.shape[1], f"{name}: {got.shape} vs {expected.shape}"
         assert np.array_equal(got[:rows], expected), f"{name}: does not hold its checkpoint sources"
         if got.shape[0] > rows:
-            assert got[rows:].any(), f"{name}: padding is all zeros rather than init-like noise"
+            assert not got[rows:].any(), f"{name}: padding rows should be zero-filled"
 
 
 TYINGS = [WeightTyingType.Disabled, WeightTyingType.Enabled]
@@ -746,7 +760,7 @@ class TestLoadIntoModel:
         model = Llama(e2e_config(TPStrategy.NONE, EmbeddingPlacement.Replicated))
         before = {name: param.to_numpy(ttnn.DataType.FLOAT32) for name, param in model.parameters().items()}
 
-        with expect_error(RuntimeError, "does not match the config-implied shape"):
+        with expect_error(RuntimeError, "the model's config implies"):
             load_from_safetensors(model, tmp_path)
         for name, param in model.parameters().items():
             assert np.array_equal(param.to_numpy(ttnn.DataType.FLOAT32), before[name]), f"{name} was assigned"
@@ -766,7 +780,7 @@ class TestLoadIntoModel:
         hf[f"{pfx}.{short}.weight"] = short_block[:-MODEL_HEAD_DIM]
         hf[f"{pfx}.{long}.weight"] = np.concatenate([long_block, short_block[-MODEL_HEAD_DIM:]])
         write_hf_checkpoint(tmp_path, hf)
-        with expect_error(RuntimeError, "the config implies"):
+        with expect_error(RuntimeError, "the model's config implies"):
             load_from_safetensors(Llama(e2e_config(TPStrategy.NONE, EmbeddingPlacement.Replicated)), tmp_path)
 
     @pytest.mark.parametrize("tying", TYINGS, ids=lambda v: v.name)
@@ -811,7 +825,7 @@ class TestLoadIntoModel:
     def test_rejects_a_checkpoint_whose_vocab_disagrees_with_the_config(self, tmp_path, vocab, expect_error):
         """A shorter vocab would leave noise for real tokens; main cropped a longer one."""
         write_hf_checkpoint(tmp_path, hf_tensors(vocab=vocab))
-        with expect_error(RuntimeError, "does not match the config-implied shape"):
+        with expect_error(RuntimeError, "the model's config implies"):
             load_from_safetensors(Llama(e2e_config(TPStrategy.NONE, EmbeddingPlacement.Replicated)), tmp_path)
 
 
@@ -913,7 +927,7 @@ class TestMatchesHuggingFace:
 
     def test_sees_q_and_k_left_in_hf_row_order(self, tmp_path, monkeypatch, expect_error):
         """The end-to-end oracle shares this bug with the loader, so only HF can see it."""
-        monkeypatch.setattr(safetensors_loader, "unpermute_proj_rows", lambda rows, n_heads: rows)
+        monkeypatch.setattr(formats_spec_mod, "unpermute_proj_rows", lambda rows, n_heads, rotary_dim=None: rows)
         with expect_error(AssertionError, "logits vs HF: ulp="):
             assert_logits_match_hf(tmp_path, tied=False)
 
@@ -1050,6 +1064,18 @@ class TestWeightRulesAndTransforms:
             RopePermute(2, rotary_dim=3)
         with expect_error(ValueError, "exceeds rows per head"):
             WeightRule.one_to_one("p", "w", (8, 2), transforms=(RopePermute(2, rotary_dim=6),))
+        with expect_error(ValueError, "1-D or 2-D tensors"):
+            WeightRule.one_to_one("p", "w", (2, 4, 2), transforms=(RopePermute(2),))
+        from ttml.common.utils import has_rope_scaling, validate_rope_shape
+
+        with expect_error(ValueError, "1-D tensors"):
+            validate_rope_shape((4, 2), 2, max_ndim=1)
+        with expect_error(ValueError, "1-D..3-D tensors"):
+            validate_rope_shape((1, 2, 4, 2), 2, max_ndim=3)
+        assert has_rope_scaling(None) is False
+        assert has_rope_scaling(SimpleNamespace(scaling_factor=8.0, original_context_length=0)) is False
+        assert has_rope_scaling(SimpleNamespace(scaling_factor=0.0, original_context_length=8192)) is False
+        assert has_rope_scaling(SimpleNamespace(scaling_factor=8.0, original_context_length=8192)) is True
         with expect_error(ValueError, "finite"):
             AddOffset(float("nan"))
         with expect_error(TypeError, "must be a finite float"):
@@ -1550,6 +1576,817 @@ class TestHfSpec:
         assert "Custom/ln_fc/gamma" in Llama.hf_spec(cfg, root="Custom").ttml_names
 
 
+class TestLoad:
+    """Device-free tests for ``ttml.formats.hf.load`` on top of DCP's public streaming canonical assign API."""
+
+    @staticmethod
+    def _stub_model(
+        monkeypatch,
+        param_shapes: dict[str, tuple[int, ...]],
+        *,
+        dtypes: dict[str, str] | None = None,
+        tied_aliases: dict[str, tuple[str, ...]] | None = None,
+        tp_splits: dict[str, tuple[int, ...]] | None = None,
+        transforms: dict[str, Any] | None = None,
+        spec_fn=None,
+        has_hf_spec: bool = True,
+    ):
+        from ttml.distributed_checkpointing import _canonical as canonical_mod
+        from ttml.distributed_checkpointing._state_dict import LiveTensor
+
+        label = dcp.Label.normalized([dcp.Placement.replicate()], [1], [(0,)], rank=4)
+        placed: dict[str, np.ndarray] = {}
+        reshard_calls = [0]
+        cached_shards = {"dummy": object()}
+        fsdp_state = SimpleNamespace(_cached_shards=cached_shards)
+
+        live_tensors = []
+        alias_entries = []
+        for name, shape in param_shapes.items():
+            dt = (dtypes or {}).get(name, "F32")
+            aliases = (tied_aliases or {}).get(name, ())
+            live_keys = tuple(sorted({f"model/{name}", *(f"model/{a}" for a in aliases)}))
+            tinfo = dcp.TensorInfo(
+                key=f"model/{name}",
+                role="param",
+                dtype=dt,
+                layout="TILE",
+                label=label,
+                local_shape=shape,
+                transform=(transforms or {}).get(name, dcp.Identity()),
+                tp_split=(tp_splits or {}).get(name, (1,) * len(shape)),
+                live_keys=live_keys,
+            )
+            live_tensors.append(LiveTensor(key=f"model/{name}", tensor=None, info=tinfo, fused_name=False))
+            alias_entries.append((f"model/{name}", live_keys, name))
+
+        name_to_primary = dcp.alias_map(alias_entries, "model/")
+        param_names_tuple = tuple(param_shapes)
+
+        def fake_reshard(_m):
+            reshard_calls[0] += 1
+            return [fsdp_state]
+
+        def fake_place(lt, shards, _dev, _loc):
+            carrier_arr = next(iter(shards.values()))
+            logical = ml_dtypes.bfloat16 if lt.info.dtype == "BF16" else np.float32
+            placed[lt.key[len("model/") :]] = carrier_arr.view(logical).copy()
+
+        monkeypatch.setattr(
+            canonical_mod, "collect_model_names", lambda _m, include_buffers=False: (param_names_tuple, name_to_primary)
+        )
+        monkeypatch.setattr(canonical_mod, "reshard_fsdp_modules", fake_reshard)
+        monkeypatch.setattr(canonical_mod, "collect_model", lambda _m: live_tensors)
+        monkeypatch.setattr(canonical_mod, "mesh_device", lambda: SimpleNamespace(shape=(1,)))
+        monkeypatch.setattr(canonical_mod, "local_coords", lambda: [(0,)])
+        monkeypatch.setattr(canonical_mod, "_place", fake_place)
+        monkeypatch.setattr(canonical_mod, "check_label_unchanged", lambda lt, when: None)
+
+        if has_hf_spec:
+
+            class StubModel:
+                def __init__(self):
+                    self.config = SimpleNamespace()
+
+                @classmethod
+                def hf_spec(cls, _cfg, names=None):
+                    return spec_fn(names)
+
+            model = StubModel()
+        else:
+
+            class NoSpecModel:
+                def __init__(self):
+                    self.config = SimpleNamespace()
+
+            model = NoSpecModel()
+
+        return model, placed, reshard_calls, cached_shards
+
+    def test_hf_spec_and_load_plan_validate_and_freeze_all_fields(self, expect_error):
+        r = WeightRule.one_to_one("p", "w", (4, 2))
+        spec = HfSpec(
+            rules=(r,),
+            patch_hf_config=lambda c: None,
+            canonical_name=lambda n: n,
+            aliases={"a": "b"},
+            ignored_key_suffixes=(".inv_freq",),
+            tied_embeddings=("embed", "head"),
+            prepare_load=lambda ckpt, names, sp: None,
+        )
+
+        # Positional HfSpec(rules, patch_hf_config) keeps patch_hf_config as the second field; both types remain hashable.
+        def patcher(c):
+            return None
+
+        assert HfSpec((r,), patcher).patch_hf_config is patcher
+        assert isinstance(hash(spec), int) and isinstance(hash(Llama.hf_spec(coverage_config())), int)
+        with expect_error(TypeError, "does not support item assignment"):
+            spec.aliases["x"] = "y"  # type: ignore[index]
+
+        plan = HfLoadPlan(rules=(r,), aliases={"h": "e"}, allow_row_padding=["p"], slice_rows=["p"])
+        assert plan.allow_row_padding == ("p",) and plan.slice_rows == ("p",)
+        assert isinstance(hash(plan), int)
+        with expect_error(TypeError, "does not support item assignment"):
+            plan.aliases["x"] = "y"  # type: ignore[index]
+
+        with expect_error(TypeError, "canonical_name must be callable"):
+            HfSpec(rules=(r,), canonical_name="bad")
+        with expect_error(TypeError, "aliases must be a mapping"):
+            HfSpec(rules=(r,), aliases=["a"])
+        with expect_error(ValueError, "must be non-empty"):
+            HfSpec(rules=(r,), aliases={"a": ""})
+        for bad_suffixes in (".inv_freq", {".inv_freq": False}, memoryview(b"")):
+            with expect_error(TypeError, "ignored_key_suffixes must be an iterable"):
+                HfSpec(rules=(r,), ignored_key_suffixes=bad_suffixes)
+        with expect_error(TypeError, "tied_embeddings must be a"):
+            HfSpec(rules=(r,), tied_embeddings=memoryview(b"ab"))
+        with expect_error(ValueError, "length 2"):
+            HfSpec(rules=(r,), tied_embeddings=("only_one",))
+        with expect_error(ValueError, "must differ"):
+            HfSpec(rules=(r,), tied_embeddings=("embed", "embed"))
+        with expect_error(TypeError, "prepare_load must be callable"):
+            HfSpec(rules=(r,), prepare_load="bad")
+        for bad_pad in ({"p": False}, memoryview(b"")):
+            with expect_error(TypeError, "iterable of parameter names"):
+                HfLoadPlan(allow_row_padding=bad_pad)
+        for bad_slice in ({"p": 4}, "p", memoryview(b"")):
+            with expect_error(TypeError, "iterable of parameter names"):
+                HfLoadPlan(slice_rows=bad_slice)
+
+    def test_fail_closed_spec_forms_open_checkpoint_and_load_result_str(self, tmp_path, monkeypatch, expect_error):
+        w = np.arange(8, dtype=np.float32).reshape(4, 2)
+        save_checkpoint(tmp_path, {"raw_w": w, "extra.weight": w, "layer.rotary_emb.inv_freq": w})
+
+        no_spec_model, _, reshard_calls, _ = self._stub_model(monkeypatch, {"p1": (1, 1, 4, 2)}, has_hf_spec=False)
+        with expect_error(TypeError, "does not define hf_spec"):
+            hf_format.load(no_spec_model, tmp_path)
+        assert reshard_calls[0] == 0
+
+        spec = HfSpec(
+            rules=(WeightRule.one_to_one("p1", "w", (4, 2)),),
+            canonical_name=lambda n: n.removeprefix("raw_"),
+            ignored_key_suffixes=("rotary_emb.inv_freq",),
+        )
+        model, placed, _, _ = self._stub_model(
+            monkeypatch, {"p1": (1, 1, 4, 2), "p_unused": (1, 1, 4, 2)}, spec_fn=lambda _n: spec
+        )
+        res = hf_format.load(model, tmp_path)
+        assert res.loaded == ("p1",)
+        assert res.left_at_init == ("p_unused",)
+        assert res.unused == ("extra.weight",)
+        assert "Loaded 1 parameters." in str(res)
+        assert "parameters the spec does not map (kept as they were):" in str(res)
+        assert "p_unused" in str(res) and "extra.weight" in str(res)
+        assert np.array_equal(placed["p1"].reshape(4, 2), w)
+
+        # Reusing an already-open HfCheckpoint works, and rejects canonical_name alongside it.
+        with HfCheckpoint(tmp_path, canonical_name=lambda n: n.removeprefix("raw_")) as ckpt:
+            with expect_error(ValueError, "canonical_name cannot be passed"):
+                hf_format.load(model, ckpt, canonical_name=lambda n: n)
+            res2 = hf_format.load(model, ckpt)
+            assert res2.loaded == ("p1",)
+            # Caller-owned HfCheckpoint must stay open after hf.load returns.
+            assert np.array_equal(ckpt["w"], w)
+        with expect_error(TypeError, "allowed_dtypes must be an iterable"):
+            HfCheckpoint(tmp_path, allowed_dtypes=memoryview(b""))
+
+        # Explicit spec forms: (ModelClass, cfg), callable, bare class refusal, canonical_name override,
+        # prepare_load rules override & invalid return type, slice_rows/allow_row_padding guards, and fused layout check.
+        assert hf_format.load(no_spec_model, tmp_path, spec=(type(model), model.config)).loaded == ("p1",)
+        assert hf_format.load(no_spec_model, tmp_path, spec=lambda _names: spec).loaded == ("p1",)
+        assert hf_format.load(
+            no_spec_model,
+            tmp_path,
+            spec=HfSpec(rules=(WeightRule.one_to_one("p1", "w", (4, 2)),)),
+            canonical_name=lambda n: n.removeprefix("raw_"),
+        ).loaded == ("p1",)
+        with expect_error(TypeError, "pass \\(StubModel, config\\)"):
+            hf_format.load(no_spec_model, tmp_path, spec=type(model))
+        with expect_error(TypeError, "canonical_name must be callable"):
+            hf_format.load(model, tmp_path, canonical_name="bad")
+        bad_plan_spec = HfSpec(rules=(WeightRule.one_to_one("p1", "w", (4, 2)),), prepare_load=lambda *_: "bad")
+        with expect_error(TypeError, "must return an HfLoadPlan or None"):
+            hf_format.load(no_spec_model, tmp_path, spec=bad_plan_spec)
+        override_rules_spec = HfSpec(
+            rules=(WeightRule.one_to_one("p_unused", "raw_w", (4, 2)),),
+            prepare_load=lambda *_: HfLoadPlan(rules=(WeightRule.one_to_one("p1", "raw_w", (4, 2)),)),
+        )
+        assert hf_format.load(model, tmp_path, spec=override_rules_spec).loaded == ("p1",)
+
+        # slice_rows rejects non-1-to-1 / stack_dim0 / transformed / 1-D / short / col-mismatch; allow_row_padding rejects 1-D.
+        d_guards = tmp_path / "guards"
+        d_guards.mkdir()
+        save_checkpoint(
+            d_guards,
+            {
+                "v1d": np.ones(4, np.float32),
+                "short2d": np.ones((2, 2), np.float32),
+                "badcol2d": np.ones((6, 3), np.float32),
+                "tr2d": np.ones((2, 4), np.float32),
+                "s3d": np.ones((1, 4, 2), np.float32),
+                "f0": np.ones((2, 2), np.float32),
+                "f1": np.ones((2, 2), np.float32),
+            },
+        )
+        m_g, _, _, _ = self._stub_model(
+            monkeypatch,
+            {
+                "p1d": (1, 1, 1, 4),
+                "p2d": (1, 1, 4, 2),
+                "ptr": (1, 1, 4, 2),
+                "pcol": (1, 1, 4, 2),
+                "pfused": (1, 1, 4, 2),
+            },
+            has_hf_spec=False,
+        )
+        g_spec = HfSpec(
+            rules=(
+                WeightRule.one_to_one("p1d", "v1d", (4,)),
+                WeightRule.one_to_one("p2d", "short2d", (4, 2)),
+                WeightRule.one_to_one("ptr", "tr2d", (2, 4), transforms=(Transpose(),)),
+                WeightRule.one_to_one("pcol", "badcol2d", (4, 2)),
+                WeightRule.fuse("pfused", (TensorRef("f0", (2, 2)), TensorRef("f1", (2, 2)))),
+            )
+        )
+        with expect_error(ValueError, "1-to-1 untransformed 2-D"):
+            hf_format.load(m_g, d_guards, spec=g_spec, slice_rows=("p1d",))
+        with expect_error(ValueError, "1-to-1 untransformed 2-D"):
+            hf_format.load(m_g, d_guards, spec=g_spec, slice_rows=("ptr",))
+        with expect_error(ValueError, "1-to-1 untransformed 2-D"):
+            hf_format.load(m_g, d_guards, spec=g_spec, slice_rows=("pfused",))
+        with expect_error(RuntimeError, r"implies \[>= 4, 2\]"):
+            hf_format.load(m_g, d_guards, spec=g_spec, slice_rows=("p2d",))
+        with expect_error(RuntimeError, r"badcol2d: has shape \[6, 3\]; the model's config implies \[>= 4, 2\]"):
+            hf_format.load(
+                m_g,
+                d_guards,
+                spec=HfSpec(rules=(WeightRule.one_to_one("pcol", "badcol2d", (4, 2)),)),
+                slice_rows=("pcol",),
+            )
+        with expect_error(ValueError, "supports only 2-D"):
+            hf_format.load(m_g, d_guards, spec=g_spec, allow_row_padding=("p1d",))
+
+        # stack_dim0 single-ref rule changes rank (2-D <-> 3-D) and must be refused by slice_rows before placement.
+        m_stack, _, reshard_stack, _ = self._stub_model(monkeypatch, {"p2d": (1, 1, 4, 2)}, has_hf_spec=False)
+        stack_rule = WeightRule(
+            ttml=GroupLayout((TensorRef("p2d", (4, 2)),), "stack_dim0"),
+            target=GroupLayout((TensorRef("s3d", (1, 4, 2)),), "single"),
+        )
+        with expect_error(ValueError, "1-to-1 untransformed 2-D"):
+            hf_format.load(m_stack, d_guards, spec=HfSpec(rules=(stack_rule,)), slice_rows=("p2d",))
+        assert reshard_stack[0] == 0
+
+        # check_fused_layout refusal inside hf.load runs after reshard and BEFORE clearing _cached_shards or writing.
+        m_fused, placed_fused, reshard_fused, cached_fused = self._stub_model(
+            monkeypatch,
+            {"pfused": (1, 1, 4, 2)},
+            tp_splits={"pfused": (1, 1, 2, 1)},
+            transforms={"pfused": dcp.Identity()},
+            has_hf_spec=False,
+        )
+        fused_spec = HfSpec(rules=(WeightRule.fuse("pfused", (TensorRef("f0", (2, 2)), TensorRef("f1", (2, 2)))),))
+        with expect_error(ValueError, "fused_segments and the model's HF spec disagree"):
+            hf_format.load(m_fused, d_guards, spec=fused_spec)
+        assert reshard_fused[0] == 1 and cached_fused and not placed_fused
+
+    def test_loads_n_to_1_split_rule_and_nm_repack_through_hf_load(self, tmp_path, monkeypatch):
+        """``hf.load`` streams target-fused (N TTML <-> 1 HF) and N <-> M rules directly through DCP."""
+        rng = np.random.default_rng(13)
+        q_hf = rng.standard_normal((8, 4)).astype(np.float32)
+        k_hf = rng.standard_normal((4, 4)).astype(np.float32)
+        v_hf = rng.standard_normal((4, 4)).astype(np.float32)
+        fused_qkv = np.concatenate([q_hf, k_hf, v_hf], axis=0)
+        save_checkpoint(tmp_path, {"model.qkv.weight": fused_qkv})
+
+        split_spec = HfSpec(
+            rules=(
+                WeightRule.split(
+                    (
+                        TensorRef("tt/q", (8, 4), transforms=(RopePermute(2),)),
+                        TensorRef("tt/k", (4, 4), transforms=(RopePermute(1),)),
+                        TensorRef("tt/v", (4, 4)),
+                    ),
+                    "model.qkv.weight",
+                ),
+            )
+        )
+        model, placed, _, _ = self._stub_model(
+            monkeypatch,
+            {"tt/q": (1, 1, 8, 4), "tt/k": (1, 1, 4, 4), "tt/v": (1, 1, 4, 4)},
+            spec_fn=lambda _n: split_spec,
+        )
+        res = hf_format.load(model, tmp_path)
+        assert res.loaded == ("tt/q", "tt/k", "tt/v") and res.left_at_init == () and res.unused == ()
+        assert np.array_equal(placed["tt/q"].reshape(8, 4), unpermute_proj_rows(q_hf, 2))
+        assert np.array_equal(placed["tt/k"].reshape(4, 4), unpermute_proj_rows(k_hf, 1))
+        assert np.array_equal(placed["tt/v"].reshape(4, 4), v_hf)
+
+        # N <-> M repack (2 TTML [q; kv] <-> 3 HF [q; k; v]) through hf.load.
+        nm_dir = tmp_path / "nm"
+        nm_dir.mkdir()
+        save_checkpoint(nm_dir, {"q.w": q_hf, "k.w": k_hf, "v.w": v_hf})
+        nm_spec = HfSpec(
+            rules=(
+                WeightRule(
+                    ttml=GroupLayout((TensorRef("tt/q", (8, 4)), TensorRef("tt/kv", (8, 4))), "concat_rows"),
+                    target=GroupLayout(
+                        (
+                            TensorRef("q.w", (8, 4), transforms=(RopePermute(2),)),
+                            TensorRef("k.w", (4, 4), transforms=(RopePermute(1),)),
+                            TensorRef("v.w", (4, 4)),
+                        ),
+                        "concat_rows",
+                    ),
+                ),
+            )
+        )
+        nm_model, nm_placed, _, _ = self._stub_model(
+            monkeypatch,
+            {"tt/q": (1, 1, 8, 4), "tt/kv": (1, 1, 8, 4)},
+            spec_fn=lambda _n: nm_spec,
+        )
+        nm_res = hf_format.load(nm_model, nm_dir)
+        assert nm_res.loaded == ("tt/q", "tt/kv") and nm_res.unused == ()
+        assert np.array_equal(nm_placed["tt/q"].reshape(8, 4), unpermute_proj_rows(q_hf, 2))
+        assert np.array_equal(
+            nm_placed["tt/kv"].reshape(8, 4), np.concatenate([unpermute_proj_rows(k_hf, 1), v_hf], axis=0)
+        )
+
+    def test_aliases_allow_row_padding_slice_rows_and_prepare_load_precedence(
+        self, tmp_path, monkeypatch, expect_error
+    ):
+        w_emb = np.arange(12, dtype=np.float32).reshape(6, 2)
+        w_pos = np.arange(20, dtype=np.float32).reshape(10, 2)
+        save_checkpoint(tmp_path, {"embed": w_emb, "wpe": w_pos})
+
+        # Verify plan.aliases overrides spec.aliases without caller override.
+        plan_wins_spec = HfSpec(
+            rules=(
+                WeightRule.one_to_one("emb", "embed", (6, 2)),
+                WeightRule.one_to_one("head", "lm_head", (6, 2)),
+                WeightRule.one_to_one("pos", "wpe", (4, 2)),
+            ),
+            aliases={"lm_head": "nonexistent_spec_alias"},
+            prepare_load=lambda ckpt, names, sp: HfLoadPlan(
+                aliases={"lm_head": "embed"},
+                allow_row_padding=("emb", "head"),
+                slice_rows=("pos",),
+            ),
+        )
+        model, placed, _, _ = self._stub_model(
+            monkeypatch,
+            {"emb": (1, 1, 8, 2), "head": (1, 1, 8, 2), "pos": (1, 1, 4, 2)},
+            spec_fn=lambda _n: plan_wins_spec,
+        )
+        res = hf_format.load(model, tmp_path)
+        assert set(res.loaded) == {"emb", "head", "pos"}
+        assert np.array_equal(placed["emb"].reshape(8, 2)[:6], w_emb)
+        assert np.all(placed["emb"].reshape(8, 2)[6:] == 0.0)
+        assert np.array_equal(placed["head"].reshape(8, 2)[:6], w_emb)
+        assert np.all(placed["head"].reshape(8, 2)[6:] == 0.0)
+        assert np.array_equal(placed["pos"].reshape(4, 2), w_pos[:4])
+
+        # Caller aliases override plan.aliases, and explicit allow_row_padding=() / slice_rows=() withdraw plan entries.
+        base_spec = HfSpec(
+            rules=plan_wins_spec.rules,
+            aliases={"lm_head": "nonexistent_spec_alias"},
+            prepare_load=lambda ckpt, names, sp: HfLoadPlan(
+                aliases={"lm_head": "nonexistent_plan_alias"},
+                allow_row_padding=("emb", "head"),
+                slice_rows=("pos",),
+            ),
+        )
+        model2, placed2, reshard_calls, _ = self._stub_model(
+            monkeypatch, {"emb": (1, 1, 8, 2), "head": (1, 1, 8, 2), "pos": (1, 1, 4, 2)}, spec_fn=lambda _n: base_spec
+        )
+        res2 = hf_format.load(model2, tmp_path, aliases={"lm_head": "embed"})
+        assert set(res2.loaded) == {"emb", "head", "pos"} and np.array_equal(placed2["head"].reshape(8, 2)[:6], w_emb)
+
+        # Withdrawing plan's slice_rows via slice_rows=() rejects the 10-row checkpoint before resharding.
+        reshard_calls[0] = 0
+        with expect_error(RuntimeError, "the model's config implies"):
+            hf_format.load(model2, tmp_path, aliases={"lm_head": "embed"}, slice_rows=())
+        assert reshard_calls[0] == 0
+
+        # Withdrawing plan's allow_row_padding via allow_row_padding=() fails canonical shape check for 6-row emb -> 8.
+        with expect_error(RuntimeError, "canonical shape"):
+            hf_format.load(model2, tmp_path, aliases={"lm_head": "embed"}, allow_row_padding=())
+
+        # Invalid slice_rows and allow_row_padding fail before resharding.
+        reshard_calls[0] = 0
+        with expect_error(ValueError, "slice_rows names a parameter not in spec"):
+            hf_format.load(model2, tmp_path, aliases={"lm_head": "embed"}, slice_rows=("no_such_param",))
+        with expect_error(ValueError, "allow_row_padding names a parameter not in spec"):
+            hf_format.load(model2, tmp_path, aliases={"lm_head": "embed"}, allow_row_padding=("no_such_param",))
+        assert reshard_calls[0] == 0
+
+    def test_tied_parameter_aliases_and_duplicate_tied_refusal(self, tmp_path, monkeypatch, expect_error):
+        emb = np.arange(8, dtype=np.float32).reshape(4, 2)
+        save_checkpoint(tmp_path, {"model.embed_tokens.weight": emb, "lm_head.weight": emb})
+
+        alias_spec = HfSpec(rules=(WeightRule.one_to_one("fc/weight", "model.embed_tokens.weight", (4, 2)),))
+        model, placed, _, _ = self._stub_model(
+            monkeypatch,
+            {"tok_emb/weight": (1, 1, 4, 2)},
+            tied_aliases={"tok_emb/weight": ("fc/weight",)},
+            spec_fn=lambda _n: alias_spec,
+        )
+        res = hf_format.load(model, tmp_path)
+        assert res.loaded == ("tok_emb/weight",)
+        assert np.array_equal(placed["tok_emb/weight"].reshape(4, 2), emb)
+
+        dup_spec = HfSpec(
+            rules=(
+                WeightRule.one_to_one("tok_emb/weight", "model.embed_tokens.weight", (4, 2)),
+                WeightRule.one_to_one("fc/weight", "lm_head.weight", (4, 2)),
+            )
+        )
+        with expect_error(ValueError, "map the same tied parameter"):
+            hf_format.load(model, tmp_path, spec=dup_spec)
+
+    def test_validation_errors_reshard_ordering_and_write_nothing(self, tmp_path, monkeypatch, expect_error):
+        # Non-float tensor via HfCheckpoint(..., allowed_dtypes=None) is still refused before reshard (both mapped and tied head).
+        save_checkpoint(tmp_path, {"a": np.zeros((4, 2), np.int8)})
+        spec = HfSpec(rules=(WeightRule.one_to_one("p1", "a", (4, 2)),))
+        model, placed, reshard_calls, cached_shards = self._stub_model(
+            monkeypatch, {"p1": (1, 1, 4, 2)}, spec_fn=lambda _n: spec
+        )
+        with HfCheckpoint(tmp_path, allowed_dtypes=None) as ckpt:
+            with expect_error(RuntimeError, "stored as I8"):
+                hf_format.load(model, ckpt)
+        assert reshard_calls[0] == 0 and cached_shards and not placed
+
+        d_tied_i8 = tmp_path / "tied_i8"
+        d_tied_i8.mkdir()
+        save_checkpoint(d_tied_i8, {"embed": np.ones((4, 2), np.float32), "head": np.zeros((4, 2), np.int8)})
+        tied_i8_spec = HfSpec(rules=(WeightRule.one_to_one("p1", "embed", (4, 2)),), tied_embeddings=("embed", "head"))
+        with HfCheckpoint(d_tied_i8, allowed_dtypes=None) as ckpt:
+            with expect_error(RuntimeError, "stored as I8"):
+                hf_format.load(model, ckpt, spec=tied_i8_spec)
+        assert reshard_calls[0] == 0 and cached_shards and not placed
+
+        d_fused_i8 = tmp_path / "fused_i8"
+        d_fused_i8.mkdir()
+        save_checkpoint(d_fused_i8, {"f0": np.ones((2, 2), np.float32), "f1": np.zeros((2, 2), np.int8)})
+        fused_i8_spec = HfSpec(rules=(WeightRule.fuse("p1", (TensorRef("f0", (2, 2)), TensorRef("f1", (2, 2)))),))
+        with HfCheckpoint(d_fused_i8, allowed_dtypes=None) as ckpt:
+            with expect_error(RuntimeError, "stored as I8"):
+                hf_format.load(model, ckpt, spec=fused_i8_spec)
+        assert reshard_calls[0] == 0 and cached_shards and not placed
+
+        # Spec mapping a parameter absent from the model fails before FSDP reshard.
+        unknown_param_spec = HfSpec(rules=(WeightRule.one_to_one("no_such_param", "a", (4, 2)),))
+        with expect_error(RuntimeError, "the spec maps parameters the model does not have"):
+            hf_format.load(model, tmp_path, spec=unknown_param_spec)
+        assert reshard_calls[0] == 0 and cached_shards and not placed
+
+        # Direct checkpoint hit wins over aliases, and tied aliases work in allow_row_padding / slice_rows.
+        d_alias_prio = tmp_path / "alias_prio"
+        d_alias_prio.mkdir()
+        w_direct = np.full((6, 2), 7.0, np.float32)
+        w_fallback = np.full((6, 2), 9.0, np.float32)
+        save_checkpoint(d_alias_prio, {"direct": w_direct, "fallback": w_fallback})
+        m_ap, placed_ap, _, _ = self._stub_model(
+            monkeypatch,
+            {"emb": (1, 1, 8, 2)},
+            tied_aliases={"emb": ("head_alias",)},
+            has_hf_spec=False,
+        )
+        ap_spec = HfSpec(rules=(WeightRule.one_to_one("emb", "direct", (4, 2)),), aliases={"direct": "fallback"})
+        hf_format.load(m_ap, d_alias_prio, spec=ap_spec, allow_row_padding=("head_alias",), slice_rows=("head_alias",))
+        assert np.all(placed_ap["emb"].reshape(8, 2)[:4] == 7.0) and np.all(placed_ap["emb"].reshape(8, 2)[4:] == 0.0)
+
+        # Unsupported live parameter dtype (I32) fails after reshard and BEFORE clearing _cached_shards.
+        d_f32 = tmp_path / "f32"
+        d_f32.mkdir()
+        save_checkpoint(d_f32, {"a": np.ones((4, 2), np.float32)})
+        model_i32, placed_i32, reshard_i32, cached_i32 = self._stub_model(
+            monkeypatch, {"p1": (1, 1, 4, 2)}, dtypes={"p1": "I32"}, spec_fn=lambda _n: spec
+        )
+        with expect_error(ValueError, "supports BF16, F32 parameters, not I32"):
+            hf_format.load(model_i32, d_f32)
+        assert reshard_i32[0] == 1 and cached_i32 and not placed_i32
+
+    def test_numerics_overflow_nonfinite_and_partial_failure_advice(self, tmp_path, monkeypatch, expect_error):
+        d_ovf = tmp_path / "ovf"
+        d_ovf.mkdir()
+        save_checkpoint(d_ovf, {"w": np.full((4, 2), 3.4e38, dtype=np.float32)})
+        spec = HfSpec(rules=(WeightRule.one_to_one("p1", "w", (4, 2)),))
+        model, _, _, _ = self._stub_model(
+            monkeypatch, {"p1": (1, 1, 4, 2)}, dtypes={"p1": "BF16"}, spec_fn=lambda _n: spec
+        )
+        with expect_error(dcp.DtypeMismatchError, "overflows"):
+            hf_format.load(model, d_ovf)
+
+        # Partial failure after 1 of 2 parameters reports partial load advice.
+        d_part = tmp_path / "part"
+        d_part.mkdir()
+        save_checkpoint(d_part, {"a": np.ones((4, 2), np.float32), "b": np.full((4, 2), np.nan, np.float32)})
+        spec2 = HfSpec(
+            rules=(
+                WeightRule.one_to_one("p1", "a", (4, 2)),
+                WeightRule.one_to_one("p2", "b", (4, 2)),
+            )
+        )
+        model2, placed2, _, _ = self._stub_model(
+            monkeypatch, {"p1": (1, 1, 4, 2), "p2": (1, 1, 4, 2)}, spec_fn=lambda _n: spec2
+        )
+        with expect_error(dcp.CheckpointError, "hf.load failed at p2 after 1 of 2 parameters were loaded"):
+            hf_format.load(model2, d_part)
+        assert set(placed2) == {"p1"}
+
+    def test_multirank_loopback_happy_path_and_disagreement(self, tmp_path, monkeypatch):
+        """Two-rank in-process Group exercises multi-rank agreement, content CRC, symlinks, CustomTransform,
+        coordinated phase failures, partial-load notes, and single-rank ``ranks=[0]`` loading (GRPO remote rollout)."""
+        import dataclasses
+        import functools
+        import threading
+        from thread_ranks import run_ranks
+        from ttml.distributed_checkpointing import _canonical as canonical_mod
+        from ttml.formats import TensorTransform
+        from ttml.formats.hf import _reader as reader_mod
+
+        d1 = tmp_path / "d1"
+        d2 = tmp_path / "d2"
+        d1.mkdir()
+        d2.mkdir()
+        a = np.ones((4, 2), np.float32)
+        b = np.full((4, 2), 2.0, np.float32)
+        save_checkpoint(d1, {"a": a, "b": b})
+        save_checkpoint(d2, {"a": a, "b": b * 3.0})
+
+        spec = HfSpec(
+            rules=(
+                WeightRule.one_to_one("p1", "a", (4, 2)),
+                WeightRule.one_to_one("p2", "b", (4, 2)),
+            )
+        )
+        model, _, _, _ = self._stub_model(
+            monkeypatch, {"p1": (1, 1, 4, 2), "p2": (1, 1, 4, 2)}, spec_fn=lambda _n: spec
+        )
+        tls = threading.local()
+        reshards = [0, 0]
+
+        from ttml.distributed_checkpointing._coordinator import Group, LoopbackTransport
+
+        monkeypatch.setattr(
+            canonical_mod,
+            "current_group",
+            lambda ranks=None: Group(LoopbackTransport(tls.rank), (tls.rank,), tls.group.size)
+            if ranks == [tls.rank]
+            else tls.group,
+        )
+        monkeypatch.setattr(canonical_mod, "mesh_holding", lambda: (0, 1, 1))
+        monkeypatch.setattr(
+            canonical_mod,
+            "reshard_fsdp_modules",
+            lambda _m: (reshards.__setitem__(tls.rank, reshards[tls.rank] + 1), [])[1],
+        )
+        monkeypatch.setattr(canonical_mod, "_place", lambda lt, shards, dev, loc: None)
+
+        def run_two(dirs):
+            def body(group, _fake):
+                tls.rank = group.rank
+                tls.group = group
+                return hf_format.load(model, dirs[group.rank])
+
+            return run_ranks(2, body)
+
+        ok_res, ok_err = run_two([d1, d1])
+        assert not ok_err and all(val.loaded == ("p1", "p2") for val in ok_res.values()), (ok_res, ok_err)
+
+        # Ranks disagreeing on checkpoint directory stop BEFORE FSDP reshard.
+        reshards[:] = [0, 0]
+        _, dis_err = run_two([d1, d2])
+        assert set(dis_err) == {0, 1} and all(
+            isinstance(v, dcp.CheckpointError) and "the HF checkpoint and load options" in str(v)
+            for v in dis_err.values()
+        ), dis_err
+        assert reshards == [0, 0]
+
+        # Same logical path with different tensor bytes (stale local copy on rank 1) is caught by post-place CRC.
+        def same_path_diff_bytes(group, _fake):
+            tls.rank = group.rank
+            tls.group = group
+            with HfCheckpoint(d1 if group.rank == 0 else d2) as ckpt:
+                ckpt._directory = "/shared/logical/ckpt"
+                return hf_format.load(model, ckpt)
+
+        _, crc_err = run_ranks(2, same_path_diff_bytes)
+        assert set(crc_err) == {0, 1} and all(
+            isinstance(v, dcp.CheckpointError) and "streamed tensor contents" in str(v) for v in crc_err.values()
+        ), crc_err
+
+        # Per-host symlinks resolving to different physical directories with identical contents agree cleanly.
+        d1_copy = tmp_path / "d1_copy"
+        d1_copy.mkdir()
+        save_checkpoint(d1_copy, {"a": a, "b": b})
+        link_dir = tmp_path / "host_link"
+        link_dir.symlink_to(d1)
+        with HfCheckpoint(link_dir) as c_link:
+            assert c_link._directory == str(link_dir)
+
+        def symlink_same_logical(group, _fake):
+            tls.rank = group.rank
+            tls.group = group
+            with HfCheckpoint(d1 if group.rank == 0 else d1_copy) as ckpt:
+                ckpt._directory = str(link_dir)
+                return hf_format.load(model, ckpt)
+
+        sym_res, sym_err = run_ranks(2, symlink_same_logical)
+        assert not sym_err and all(val.loaded == ("p1", "p2") for val in sym_res.values()), (sym_res, sym_err)
+
+        # Process-stable transform & arg signatures: CustomTransform (with partial, Mapping, circular list, big ndarray),
+        # dataclass transform holding a callable, plain non-dataclass TensorTransform, and 2-rank hf.load with CustomTransform.
+        def make_ct():
+            def helper(x):
+                return x
+
+            def fwd(fn, bag, x, *, opts, mapping):
+                return fn(x)
+
+            def inv(x):
+                return x
+
+            return CustomTransform(
+                functools.partial(fwd, helper, [helper], opts={1, "a", helper}, mapping={"k": helper, 1: 2}), inv
+            )
+
+        r_a = WeightRule.one_to_one("p1", "a", (4, 2), transforms=(make_ct(),))
+        r_b = WeightRule.one_to_one("p1", "a", (4, 2), transforms=(make_ct(),))
+        assert reader_mod._rule_agreement_sig(r_a) == reader_mod._rule_agreement_sig(r_b)
+        assert "0x" not in str(reader_mod._rule_agreement_sig(r_a))
+
+        @dataclasses.dataclass(frozen=True)
+        class _DcTransform(TensorTransform):
+            fn: Any
+
+            def forward_np(self, x):
+                return self.fn(x)
+
+            def inverse_np(self, x):
+                return self.fn(x)
+
+        class _PlainTransform(TensorTransform):
+            def forward_np(self, x):
+                return x
+
+            def inverse_np(self, x):
+                return x
+
+        assert "0x" not in str(reader_mod._transform_sig(_DcTransform(make_ct().to_target)))
+        assert reader_mod._transform_sig(_PlainTransform()) == reader_mod._transform_sig(_PlainTransform())
+        cyc: list[Any] = []
+        cyc.append(cyc)
+        assert "cycle" in str(reader_mod._arg_sig(cyc))
+        big1 = np.zeros(2000, dtype=np.float32)
+        big2 = big1.copy()
+        big2[1000] = 999.0
+        assert reader_mod._arg_sig(big1) != reader_mod._arg_sig(big2)
+
+        @dataclasses.dataclass(frozen=True)
+        class _CallableScale:
+            factor: float
+
+            def __call__(self, x):
+                return x * self.factor
+
+            def inv(self, x):
+                return x / self.factor
+
+        assert reader_mod._callable_sig(_CallableScale(2.0)) != reader_mod._callable_sig(_CallableScale(3.0))
+        assert reader_mod._callable_sig(_CallableScale(2.0).inv) != reader_mod._callable_sig(_CallableScale(3.0).inv)
+
+        reshards[:] = [0, 0]
+
+        def run_two_divergent_callable_dc(group, _fake):
+            tls.rank = group.rank
+            tls.group = group
+            sc = _CallableScale(2.0 if group.rank == 0 else 3.0)
+            ct_spec = HfSpec(
+                rules=(
+                    WeightRule.one_to_one("p1", "a", (4, 2), transforms=(CustomTransform(sc, sc.inv),)),
+                    WeightRule.one_to_one("p2", "b", (4, 2)),
+                )
+            )
+            return hf_format.load(model, d1, spec=ct_spec)
+
+        _, dc_dis_err = run_ranks(2, run_two_divergent_callable_dc)
+        assert set(dc_dis_err) == {0, 1} and all(
+            isinstance(v, dcp.CheckpointError) and "the HF checkpoint and load options" in str(v)
+            for v in dc_dis_err.values()
+        ), dc_dis_err
+        assert reshards == [0, 0], "divergent callable dataclass must fail BEFORE FSDP reshard"
+
+        # SimpleNamespace containing callables, sets, and self-cycles hashes process-stably without ASLR addresses.
+        from ttml.formats.hf import _reader as reader_mod
+
+        def _ns_helper(x):
+            return x
+
+        ns_a = SimpleNamespace(cb=_ns_helper, keys={"alpha", "beta", "gamma"})
+        ns_b = SimpleNamespace(keys={"gamma", "alpha", "beta"}, cb=_ns_helper)
+        sig_a = reader_mod._arg_sig(ns_a)
+        sig_b = reader_mod._arg_sig(ns_b)
+        assert sig_a == sig_b and "0x" not in str(sig_a)
+        ns_cyc = SimpleNamespace()
+        ns_cyc.self_ref = ns_cyc
+        assert "cycle" in str(reader_mod._arg_sig(ns_cyc))
+
+        # operator.itemgetter / attrgetter / methodcaller distinguish distinct arguments without ASLR addresses.
+        import operator
+
+        assert reader_mod._callable_sig(operator.itemgetter(0)) != reader_mod._callable_sig(operator.itemgetter(1))
+        assert reader_mod._callable_sig(operator.itemgetter(0)) == reader_mod._callable_sig(operator.itemgetter(0))
+        assert reader_mod._callable_sig(operator.attrgetter("a")) != reader_mod._callable_sig(operator.attrgetter("b"))
+        mc_sig = reader_mod._callable_sig(operator.methodcaller("m", _ns_helper, k=1))
+        assert mc_sig != reader_mod._callable_sig(operator.methodcaller("m", _ns_helper, k=2))
+        assert "0x" not in str(mc_sig)
+
+        def run_two_custom(group, _fake):
+            tls.rank = group.rank
+            tls.group = group
+            ct_spec = HfSpec(
+                rules=(
+                    WeightRule.one_to_one("p1", "a", (4, 2), transforms=(make_ct(),)),
+                    WeightRule.one_to_one("p2", "b", (4, 2)),
+                )
+            )
+            return hf_format.load(model, d1, spec=ct_spec)
+
+        ct_res, ct_err = run_ranks(2, run_two_custom)
+        assert not ct_err and all(val.loaded == ("p1", "p2") for val in ct_res.values()), (ct_res, ct_err)
+
+        # Coordinated phase failure: rank 1 failing in prepare stops rank 0 too as CheckpointError.
+        reshards[:] = [0, 0]
+        _, phase_err = run_two([d1, tmp_path / "missing_rank1"])
+        assert set(phase_err) == {0, 1} and all(
+            isinstance(v, dcp.CheckpointError) and "FileNotFoundError" in str(v) for v in phase_err.values()
+        ), phase_err
+        assert reshards == [0, 0]
+
+        # Multi-rank mid-placement failure reports hf.load wording in placed_note on every rank.
+        def fail_rank1_p2(lt, shards, dev, loc):
+            if tls.rank == 1 and lt.key == "model/p2":
+                raise RuntimeError("rank1 device fault")
+
+        monkeypatch.setattr(canonical_mod, "_place", fail_rank1_p2)
+        _, part_err = run_two([d1, d1])
+        assert set(part_err) == {0, 1} and all(
+            isinstance(v, dcp.CheckpointError)
+            and "hf.load failed at p2 after 1 of 2 parameters were loaded" in str(v)
+            and "rank 0 had loaded 2 of 2 parameters" in str(v)
+            for v in part_err.values()
+        ), part_err
+        monkeypatch.setattr(canonical_mod, "_place", lambda lt, shards, dev, loc: None)
+
+        # GRPO remote-rollout regression: 2-rank world where only rank 0 loads via load_from_safetensors(..., ranks=[0])
+        # then sends handshake, while rank 1 blocks on recv_bytes without calling load.
+        def grpo_remote_rollout(group, _fake):
+            tls.rank = group.rank
+            tls.group = group
+            if group.rank == 0:
+                res = load_from_safetensors(model, d1, ranks=[0])
+                group.transport.send_bytes(b"ready", 1)
+                return res.loaded
+            return group.transport.recv_bytes(5, 0)
+
+        grpo_res, grpo_err = run_ranks(2, grpo_remote_rollout)
+        assert not grpo_err and grpo_res == {0: ("p1", "p2"), 1: b"ready"}, (grpo_res, grpo_err)
+
+        # Verify grpo_ttml_model._build_llama passes ranks=[TTML_RANK] to load_from_safetensors.
+        import sys
+        import ttml.trainers.grpo_trainer.grpo_ttml_model as grpo_model_mod
+        from ttml.trainers.grpo_trainer.remote_rollout.weight_bridge import TTML_RANK
+
+        seen_ranks: list[object] = []
+        fake_src = tmp_path / "grpo_hf"
+        fake_src.mkdir()
+        monkeypatch.setattr(
+            grpo_model_mod, "LlamaConfig", SimpleNamespace(from_hf=lambda *a, **kw: SimpleNamespace(vocab_size=128))
+        )
+        monkeypatch.setattr(grpo_model_mod, "Llama", lambda cfg: SimpleNamespace(parameters=lambda: {}))
+        monkeypatch.setattr(grpo_model_mod, "apply_precision", lambda m, p: None)
+        monkeypatch.setattr(
+            grpo_model_mod,
+            "load_from_safetensors",
+            lambda m, p, *, ranks=None: seen_ranks.append(ranks) or "ok",
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "transformers",
+            SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda src: [0] * 16)),
+        )
+        grpo_model_mod._build_llama(
+            SimpleNamespace(max_sequence_length=64, dropout_prob=0.0, runner_type="default"),
+            SimpleNamespace(enable_ddp=False),
+            str(fake_src),
+            None,
+        )
+        assert seen_ranks == [[TTML_RANK]]
+
+
 class TestWrite:
     """Device-free: validation, error paths, and per-file replacement rolled back on error in ``hf.write``."""
 
@@ -1837,10 +2674,6 @@ class TestWrite:
 
         with expect_error(ValueError, "unsupported safetensors dtype"):
             hf_writer._save_safetensors_streaming({"bad": np.zeros(4, dtype=np.int32)}, tmp_path / "bad.safetensors")
-        with expect_error(ValueError, "'__metadata__' is reserved"):
-            hf_writer._save_safetensors_streaming(
-                {"__metadata__": np.zeros((2, 2), dtype=np.float32)}, tmp_path / "meta.safetensors"
-            )
         with expect_error(ValueError, "metadata must map str -> str"):
             hf_writer._save_safetensors_streaming(
                 {"w": np.zeros((2, 2), dtype=np.float32)}, tmp_path / "bad_meta.safetensors", metadata={"n": 1}
@@ -1992,21 +2825,40 @@ class TestWrite:
             hf_format.export_from_checkpoint(tmp_path / "ckpt", (object, coverage_config()), tmp_path / "out")
         assert not (tmp_path / "out").exists()
 
+    @staticmethod
+    def _inject_replace_failure(
+        monkeypatch,
+        out_dir: Path | None,
+        *,
+        fail_on: int = 2,
+        install_exc: BaseException | None = None,
+        restore_exc: BaseException | None = None,
+    ):
+        real_replace = os.replace
+        resolved_out = out_dir.resolve() if out_dir is not None else None
+        err = OSError("injected replace failure") if install_exc is None else install_exc
+        installs = 0
+
+        def wrapped(src, dst):
+            nonlocal installs
+            if resolved_out is None or (
+                Path(dst).parent == resolved_out and Path(src).parent.name.startswith(".hf_export_")
+            ):
+                installs += 1
+                if installs == fail_on:
+                    raise err
+            if restore_exc is not None and Path(src).parent.name == ".backup":
+                raise restore_exc
+            return real_replace(src, dst)
+
+        monkeypatch.setattr("ttml.formats.hf._writer.os.replace", wrapped)
+        return real_replace
+
     def test_failed_install_on_new_nested_out_dir_cleans_up_out_and_parents(self, tmp_path, monkeypatch, expect_error):
         a = np.arange(8, dtype=np.float32).reshape(4, 2)
         b = np.arange(8, 16, dtype=np.float32).reshape(4, 2)
         nested = tmp_path / "fresh_a" / "fresh_b" / "out"
-        real_replace = os.replace
-        calls = 0
-
-        def fail_second_replace(src, dst):
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                raise OSError("simulated install failure")
-            return real_replace(src, dst)
-
-        monkeypatch.setattr("ttml.formats.hf._writer.os.replace", fail_second_replace)
+        self._inject_replace_failure(monkeypatch, None, install_exc=OSError("simulated install failure"))
         with expect_error(OSError, "simulated install failure"):
             hf_format.write([("a", a), ("b", b)], self.SPEC, nested, dtype=np.float32, max_shard_size=40)
         assert not (tmp_path / "fresh_a").exists()
@@ -2059,42 +2911,19 @@ class TestWrite:
 
         # 1. Sharded -> sharded: failing on the second staged replacement restores every prior shard.
         out = tmp_path / "sharded"
-        resolved_out = out.resolve()
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, out, dtype=np.float32, max_shard_size=40)
         before_files = sorted(p.name for p in out.iterdir())
-        real_replace = os.replace
-        installs = 0
-
-        def fail_second_install(src, dst):
-            nonlocal installs
-            if Path(dst).parent == resolved_out and Path(src).parent.name.startswith(".hf_export_"):
-                installs += 1
-                if installs == 2:
-                    raise OSError("injected replace failure")
-            return real_replace(src, dst)
-
-        monkeypatch.setattr(os, "replace", fail_second_install)
+        real_replace = self._inject_replace_failure(monkeypatch, out)
         with expect_error(OSError, "injected replace failure"):
             hf_format.write([("a", new_a), ("b", new_b)], self.SPEC, out, dtype=np.float32, max_shard_size=40)
         assert sorted(p.name for p in out.iterdir()) == before_files
         assert_same_tensors(read_safetensors_dir(out), {"a.weight": old_a, "b.weight": old_b})
 
         # 2. Single-file -> sharded: failing on the second staged replacement removes new shards and keeps the prior file.
-        monkeypatch.setattr(os, "replace", real_replace)
+        monkeypatch.setattr("ttml.formats.hf._writer.os.replace", real_replace)
         single_out = tmp_path / "single"
-        resolved_single_out = single_out.resolve()
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, single_out, dtype=np.float32)
-        installs = 0
-
-        def fail_second_single(src, dst):
-            nonlocal installs
-            if Path(dst).parent == resolved_single_out and Path(src).parent.name.startswith(".hf_export_"):
-                installs += 1
-                if installs == 2:
-                    raise OSError("injected replace failure")
-            return real_replace(src, dst)
-
-        monkeypatch.setattr(os, "replace", fail_second_single)
+        self._inject_replace_failure(monkeypatch, single_out)
         with expect_error(OSError, "injected replace failure"):
             hf_format.write([("a", new_a), ("b", new_b)], self.SPEC, single_out, dtype=np.float32, max_shard_size=40)
         assert sorted(p.name for p in single_out.iterdir()) == ["model.safetensors"]
@@ -2293,14 +3122,15 @@ class TestWrite:
             assert not out.exists()
 
         # Safe widening (bf16 -> f32) skips range scanning; bf16 -> f16 blocked range handles NaN/Inf, -0.0, boundaries.
+        from ttml.common import utils as common_utils
         from ttml.formats.hf import _writer as writer_mod
 
         bf16_vals = np.array([-0.0, np.nan, np.inf, -np.inf, 65280.0, -65280.0], dtype=ml_dtypes.bfloat16)
-        real_range = writer_mod._finite_range_f32_blocks
+        real_range = writer_mod.finite_range
         monkeypatch.setattr(
             writer_mod,
-            "_finite_range_f32_blocks",
-            lambda _v: (_ for _ in ()).throw(AssertionError("safe widening must not scan range")),
+            "finite_range",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("safe widening must not scan range")),
         )
         cast_f32 = writer_mod._cast_for_export("w", bf16_vals, np.dtype(np.float32))
         assert cast_f32.dtype == np.float32
@@ -2308,7 +3138,7 @@ class TestWrite:
         assert np.isnan(cast_f32[1]) and np.isposinf(cast_f32[2]) and np.isneginf(cast_f32[3])
         assert cast_f32[4] == 65280.0 and cast_f32[5] == -65280.0
 
-        monkeypatch.setattr(writer_mod, "_finite_range_f32_blocks", real_range)
+        monkeypatch.setattr(writer_mod, "finite_range", real_range)
         cast_f16 = writer_mod._cast_for_export("w", bf16_vals, np.dtype(np.float16))
         assert cast_f16.dtype == np.float16
         assert np.signbit(cast_f16[0]) and cast_f16[0] == 0.0
@@ -2316,7 +3146,7 @@ class TestWrite:
         assert cast_f16[4] == 65280.0 and cast_f16[5] == -65280.0
 
         # Non-contiguous 1-D, 2-D, and 3-D strided bf16 views exercise chunked contiguous range scanning (multi-block).
-        monkeypatch.setattr(writer_mod, "_RANGE_BLOCK", 4)
+        monkeypatch.setattr(common_utils, "FINITE_RANGE_BLOCK", 4)
         strided_1d = np.array([np.nan, np.inf, -np.inf, 1.0, 2.0, -3.0, 4.0, 5.0, -6.0, 7.0], dtype=ml_dtypes.bfloat16)[
             ::-2
         ]
@@ -2488,20 +3318,9 @@ class TestWrite:
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, out, dtype=np.float32, max_shard_size=40)
         before = {p.name: p.read_bytes() for p in out.iterdir()}
 
-        real_replace = os.replace
-        installs = 0
-
-        def fail_install_then_restore(src, dst):
-            nonlocal installs
-            if Path(dst).parent == resolved_out and Path(src).parent.name.startswith(".hf_export_"):
-                installs += 1
-                if installs == 2:
-                    raise OSError("install failed")
-            if Path(src).parent.name == ".backup":
-                raise OSError("restore failed")
-            return real_replace(src, dst)
-
-        monkeypatch.setattr(os, "replace", fail_install_then_restore)
+        real_replace = self._inject_replace_failure(
+            monkeypatch, out, install_exc=OSError("install failed"), restore_exc=OSError("restore failed")
+        )
         with expect_error(RuntimeError, r"prior files are preserved in .*\.backup") as exc_info:
             hf_format.write([("a", new_a), ("b", new_b)], self.SPEC, out, dtype=np.float32, max_shard_size=40)
         # Staging dir was kept beside out_dir (not inside it) with the backed-up files byte-identical to originals.
@@ -2518,21 +3337,11 @@ class TestWrite:
         # Ctrl-C during rollback warns with reprs + backup path and re-raises KeyboardInterrupt (not RuntimeError).
         out_kb = tmp_path / "out_kb"
         resolved_out_kb = out_kb.resolve()
-        monkeypatch.setattr(os, "replace", real_replace)
+        monkeypatch.setattr("ttml.formats.hf._writer.os.replace", real_replace)
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, out_kb, dtype=np.float32, max_shard_size=40)
-        installs_kb = 0
-
-        def fail_install_then_interrupt_restore(src, dst):
-            nonlocal installs_kb
-            if Path(dst).parent == resolved_out_kb and Path(src).parent.name.startswith(".hf_export_"):
-                installs_kb += 1
-                if installs_kb == 2:
-                    raise KeyboardInterrupt()
-            if Path(src).parent.name == ".backup":
-                raise KeyboardInterrupt()
-            return real_replace(src, dst)
-
-        monkeypatch.setattr(os, "replace", fail_install_then_interrupt_restore)
+        self._inject_replace_failure(
+            monkeypatch, out_kb, install_exc=KeyboardInterrupt(), restore_exc=KeyboardInterrupt()
+        )
         with pytest.warns(RuntimeWarning, match=r"KeyboardInterrupt\(\).*KeyboardInterrupt\(\).*\.backup"):
             with expect_error(KeyboardInterrupt, r"^$"):
                 hf_format.write([("a", new_a), ("b", new_b)], self.SPEC, out_kb, dtype=np.float32, max_shard_size=40)
@@ -2689,26 +3498,8 @@ class TestWrite:
 
         # Offline export_from_checkpoint with hf_source_dir and no patcher warns rather than silently skipping.
         ckpt = tmp_path / "ckpt"
-        ckpt.mkdir()
-        entry = dcp.Entry(
-            key="model/a",
-            role="param",
-            dtype="F32",
-            layout="TILE",
-            global_shape=(1, 1, 4, 2),
-            canonical_shape=(1, 1, 4, 2),
-            transform=dcp.Identity(),
-            label=label,
-            tp_split=(1, 1, 1, 1),
-            chunks=[],
-            live_keys=("model/a",),
-        )
-        (ckpt / "index.json").write_text(
-            json.dumps(
-                dcp.Index(
-                    checkpoint_id="t", world={"group_size": 1}, files=[], entries={"model/a": entry}, scalars={}
-                ).to_json()
-            )
+        TestExportFromCheckpointValidation._write_fake_index(
+            ckpt, {"model/a": TestExportFromCheckpointValidation._entry("model/a", (1, 1, 4, 2), dtype="F32")}
         )
         monkeypatch.setattr(
             dcp,
@@ -3013,6 +3804,8 @@ class TestExportFromCheckpointValidation:
             hf_format.export_from_checkpoint(ckpt, (ModelWithSpec, object()), tmp_path / "out")
         assert seen == ["a"]
 
+        with expect_error(TypeError, "spec is required when no live model is provided"):
+            hf_format.export_from_checkpoint(ckpt, None, tmp_path / "out")
         with expect_error(TypeError, "spec must be an HfSpec"):
             hf_format.export_from_checkpoint(ckpt, "not-a-spec", tmp_path / "out")
         with expect_error(TypeError, "must return an HfSpec"):
@@ -3251,13 +4044,9 @@ class TestExportHfModel:
     def test_a_dcp_checkpoint_exports_offline_as_the_live_model_does(self, tmp_path, tying):
         """The checkpoint is read on the host: identical shard files and weight_map as exporting the live model."""
         model, hf = loaded_model(tmp_path / "source", weight_tying=tying)
-        live = hf_format.export(model, tmp_path / "live", max_shard_size=SHARD_BYTES)
-        ckpt = tmp_path / "ckpt"
-        dcp.save(str(ckpt), model=model)
-        offline = hf_format.export_from_checkpoint(
-            ckpt, (Llama, model.config), tmp_path / "offline", max_shard_size=SHARD_BYTES
+        live, offline = assert_live_and_offline_export(
+            model, hf, tmp_path, export_dir="live", max_shard_size=SHARD_BYTES
         )
-        assert_same_tensors(read_safetensors_dir(offline), hf)
         assert sorted(p.name for p in offline.iterdir()) == sorted(p.name for p in live.iterdir())
         assert (offline / "model.safetensors.index.json").read_text(encoding="utf-8") == (
             live / "model.safetensors.index.json"
