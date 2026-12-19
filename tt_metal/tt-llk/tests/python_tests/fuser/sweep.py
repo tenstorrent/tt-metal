@@ -12,7 +12,7 @@ from helpers.chip_architecture import get_chip_architecture
 from helpers.logger import logger
 
 from .arch_common import _get_parser
-from .config_parser import FUSER_CONFIG_DIR, FuserConfigSchema
+from .config_parser import FUSER_CONFIG_DIR, ArchSupportSchema, FuserConfigSchema
 from .format_inference import supported_operand_formats
 from .fuser_config import FuserConfig
 from .validator import SUPPORTED_TILE_SIZES
@@ -261,9 +261,7 @@ def _expand_axes(
             if axis in shape_axes:
                 continue
             value_id = "x".join(map(str, value)) if isinstance(value, tuple) else value
-            # The original datacopy/SFPU cases used unpack_to_dest: true.
-            if axis.path[-1] != "unpack_to_dest" or value is not True:
-                suffix.append(f"{axis.label}_{value_id}")
+            suffix.append(f"{axis.label}_{value_id}")
         case_name = "__".join([test_name, *suffix])
         yield case_name, config_dict
 
@@ -272,11 +270,20 @@ def validated_fuser_configs(
     test_name: str, definition: dict
 ) -> Iterator[tuple[str, FuserConfig]]:
     """Build valid cases before parametrization, filtering rejected sweep combinations."""
-    supported_archs = definition.get("supported_archs")
-    if (
-        supported_archs is not None
-        and get_chip_architecture().value not in supported_archs
-    ):
+    support = ArchSupportSchema.load(test_name, definition)
+    arch = get_chip_architecture().value
+    if support.supported_archs is not None and arch not in support.supported_archs:
+        exclusion = support.excluded_archs.get(arch)
+        logger.debug(
+            "EXCLUDED {} on {}: {}",
+            test_name,
+            arch,
+            (
+                f"{exclusion.reason}: {exclusion.detail}"
+                if exclusion
+                else "no excluded_archs reason recorded"
+            ),
+        )
         return
 
     valid_count = 0
