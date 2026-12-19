@@ -1,4 +1,4 @@
-Status: current item: final served bench + check + GPQA-10 on release commit 35a9412f66b, then the bfp8 GPQA control (98 questions) | started: 2026-12-19T13:54Z | next item: REPORT final pass, then the item furthest from its goal | decode DRAM util: 94% (b1, 32K: 28.21 ms/step, floor 26.41 ms)
+Status: current item: bfp8 GPQA control (98 questions, same setup as the bf16 run) and prefill long-context SDPA (bias + speed) | started: 2026-12-19T14:44Z | next item: REPORT final pass, then the item furthest from its goal | decode DRAM util: 94% (b1, 32K: 28.21 ms/step, floor 26.41 ms)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
