@@ -171,6 +171,12 @@ def configure_weights():
             if delay not in (28, 48) or MoE.next_input != (100000, 6, "tail"):
                 raise ValueError("Unexpected sparse expert staging configuration")
             MoE.sparse_ahead = (1000 * delay, 80, LATENT)
+        Model.stagger_input = os.getenv("NEMO_STAGGER_INPUT") == "1"
+        if Model.stagger_input:
+            if delay != 48 or MoE.next_input != (100000, 6, "tail"):
+                raise ValueError("Unexpected staggered GDP staging configuration")
+            MoE.next_input = (100000, 6, "stagger")
+            MoE.ahead = (50000, 80, LATENT)
         if os.getenv("NEMO_STRIPE_DECODE") == "1":
             from ..tt.attention import Attention
 

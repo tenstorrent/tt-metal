@@ -55,12 +55,12 @@ def verify_routes(path, batch, routed_us, tile_bytes=1088):
     return distinct / MOE
 
 
-def tail_bytes(depth):
+def tail_bytes(depth, *, stagger=False):
     """Return useful and physical bytes moved per mixed GDP input."""
     from .reference.value_columns import VALUE_SLOTS
-    from .tt.next_input import first_column
+    from .tt.next_input import SPARE_COLUMNS, first_column, interior_start
 
-    if depth not in (0, 4, 6):
+    if depth not in (0, 4, 6) or (stagger and depth != 6):
         raise ValueError("Unknown input stage depth")
     useful = physical = 0
     for stripe in range(32):
@@ -68,9 +68,17 @@ def tail_bytes(depth):
         width = 2048 if high else 1088
         # Eight 12-tile K blocks per 32 output columns. As in the
         # primary floor, charge zero padding only to physical traffic.
-        for k in range(40 - depth * (1 if high else 2), 40):
-            col = (first_column(stripe) + k // 8) % 5
-            start = 160 * stripe + 32 * col
+        chunks = depth * (1 if high else 2)
+        offset = 40 - chunks
+        if stagger:
+            slot = stripe % 4 - int(stripe % 4 > VALUE_SLOTS[stripe // 4])
+            active = 32 if 5 * stripe + 4 in SPARE_COLUMNS else 40
+            offset = interior_start(high, slot, active - chunks)
+        for k in range(offset, offset + chunks):
+            col = 5 * stripe + (first_column(stripe) + k // 8) % 5
+            if stagger and col >= 147:
+                col = SPARE_COLUMNS[col - 147]
+            start = 32 * col
             live = sum(i < 6 * 784 and i % 784 < 772 for i in range(start, start + 32))
             useful += 12 * width * live // 32
             physical += 12 * width
@@ -94,7 +102,7 @@ def transfers(job):
     pages = 80 if env.get("NEMO_ROW_DECODE") == "1" else 64
     gate_and_latent = pattern.count("ME") * 40 * pages * 2048
     depth = int(env.get("NEMO_STAGE_INPUT", 0))
-    useful, physical = tail_bytes(depth)
+    useful, physical = tail_bytes(depth, stagger=env.get("NEMO_STAGGER_INPUT") == "1")
     keep = retained(env.get("NEMO_PROTECT_GDP"))
     mixed = sum(pattern[i - 1 : i + 1] == "EM" and i not in keep for i in range(1, len(pattern)))
     sparse = 0

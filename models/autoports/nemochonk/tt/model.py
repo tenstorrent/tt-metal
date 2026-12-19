@@ -32,6 +32,7 @@ class Model:
     head_precision = HEAD_PRECISION
     wide_fp32 = True
     reuse_mixed = False
+    stagger_input = False
 
     def __init__(self, mesh, ckpt, capacity, max_seq_len, *, cache_dir=None, stage_spares=False):
         assert tuple(mesh.shape) == (1, 4) and 1 <= capacity <= 16
@@ -57,7 +58,7 @@ class Model:
             if kind == "M":
                 full = not GDP.uses_bfp8(i)
                 overlap = self.overlap_gdp and not GDP.head_waves
-                replicas = stage_spares and not full and i > 0 and self.pattern[i - 1] == "E"
+                replicas = (stage_spares or self.stagger_input) and not full and i > 0 and self.pattern[i - 1] == "E"
                 layer = Mixer(mesh, ckpt, i, GDP, 4, rebalance=overlap and full, stage_spares=replicas)
                 layer.stage.compact = True
                 if overlap:

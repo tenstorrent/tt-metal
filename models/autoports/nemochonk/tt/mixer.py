@@ -13,6 +13,7 @@ from .attention import Attention
 from .dense import BF16, Wide, coords, ring, stream
 from .gdp import op as gdp
 from .gdp.cases import parameters, state_tiles
+from .next_input import SPARE_COLUMNS
 from .probe import KERNELS
 
 
@@ -25,12 +26,6 @@ def packed_layouts(up, down, readers):
     for parts in zip(*(t for t in (up, down) if t is not None)):
         wt = torch.cat([pack(w) for w in parts], dim=2)
         yield wt.reshape(8, -1, 32).transpose(0, 1).reshape(-1, 256)
-
-
-# 147 of the original 160 columns carry data. Give bank seven
-# replicas of the last column of 12 unrotated, unprotected workers.
-# Keep the last padding column unused so every bank skips at least one read.
-SPARE_COLUMNS = (9, 14, 39, 54, 59, 64, 79, 84, 89, 114, 129, 134, 159)
 
 
 def input_columns(bank, slot, split, rebalance):
@@ -155,7 +150,7 @@ class Mixer(stream._BankStreamOp):
         self.rebalance = stage is GDP and (GDP.rebalance or rebalance)
         self.staged_chunks = None
         if stage_spares:
-            # Only the B1 paired trial uses these padded slots. Its control
+            # Only B1 staggered or spare-column schedules need these slots. The control
             # consumes the original columns, ignoring everything past 146.
             assert stage is GDP and stage.uses_bfp8(index) and stage.protect_v and stage.shadow_v
             assert not (self.rebalance or stage.head_waves or stage.split_values)

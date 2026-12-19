@@ -122,6 +122,23 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options([*base, "--sparse-experts", "48", *extra.split()])
 
+    def test_stagger_input(self):
+        base = "--dual --stripe-decode --overlap-decode --shadow-v --early-experts --row-decode --stage-input 6 --stagger-input".split()
+        for users in (1, 16):
+            config = options([*base, "--users", str(users), "--sparse-experts", "48"])
+            self.assertTrue(options(flags(config)).stagger_input)
+            with TemporaryDirectory() as tmp:
+                env, _ = command(config, tmp)
+            self.assertEqual(env["NEMO_STAGGER_INPUT"], "1")
+        for extra in (
+            "",
+            "--sparse-experts 28",
+            "--sparse-experts 48 --protect-gdp half",
+            "--sparse-experts 48 --stage-input 4",
+        ):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*base, *extra.split()])
+
     def test_stage_input(self):
         base = "--dual --stripe-decode --overlap-decode --shadow-v --early-experts --row-decode".split()
         for depth in (4, 6):

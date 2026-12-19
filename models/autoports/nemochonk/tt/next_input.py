@@ -2,12 +2,22 @@
 """Stage a protected GDP input stripe after each shared expert's last weight read."""
 
 
+# 147 of the original 160 columns carry data. Give bank seven
+# replicas of the last column of 12 unrotated, unprotected workers.
+# Keep the last padding column unused so every bank skips at least one read.
+SPARE_COLUMNS = (9, 14, 39, 54, 59, 64, 79, 84, 89, 114, 129, 134, 159)
+
+
 def first_column(stripe):
     for head in range(6):
         owner, column = divmod((head * 784 + 704) // 32, 5)
         if owner == stripe:
             return column
     return 0
+
+
+def interior_start(high, slot, last):
+    return min(last, 10 if high else 16 + 4 * slot)
 
 
 class NextInput:
@@ -58,7 +68,7 @@ class NextInput:
             return last
         # Keep DRAM issuing while each reader consumes its own L1 window.
         # Slot counts omit the BF16 stripe, independent of physical row order.
-        return min(last, 10 if high else 16 + 4 * slot)
+        return interior_start(high, slot, last)
 
     def written(self, stripe):
         pointer, slot, high = self.sources[stripe]

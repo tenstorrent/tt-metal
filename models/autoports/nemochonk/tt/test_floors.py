@@ -27,6 +27,9 @@ class Floors(unittest.TestCase):
         self.assertEqual(tail_bytes(0), (0, 0))
         self.assertEqual(tail_bytes(4), (2979840, 3293184))
         self.assertEqual(tail_bytes(6), (4469760, 4939776))
+        self.assertEqual(tail_bytes(6, stagger=True), (4841856, 4939776))
+        with self.assertRaises(ValueError):
+            tail_bytes(4, stagger=True)
         raw = {name: 500 for names in DRAM.values() for name in names}
         raw["wide norm"] = 101
         base = decode_floor(raw)
