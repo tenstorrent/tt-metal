@@ -113,6 +113,7 @@ def main():
         "short_packet",
         "feed_ahead",
         "split_feed",
+        "balance_readers",
         "pack_blend",
         "fold_mask",
         "relay_prefetch",

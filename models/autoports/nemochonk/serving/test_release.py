@@ -203,6 +203,31 @@ class Release(unittest.TestCase):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 launch.options(args)
 
+    def test_sample_region(self):
+        import os
+        from types import SimpleNamespace
+
+        from ..tt.dispatch import configure_sampler
+
+        sampler = SimpleNamespace()
+        for profile in (release.STANDARD, CONVERSATION, EXTENDED, MILLION):
+            for region in (64, 128, 0):
+                opt = launch.options(profile.server() + (["--sample-region", str(region)] if region else []))
+                args = flags(opt) + feature_flags(opt)
+                if profile.snapshots:
+                    args += ["--prefix-slots", str(profile.snapshots)]
+                env = launch.weight_environment(launch.options(args))
+                self.assertEqual(env["NEMO_SAMPLE_REGION"], str(region))
+                with patch.dict(os.environ, env):
+                    configure_sampler(sampler)
+                self.assertEqual(
+                    (sampler.region, sampler.score_first, sampler.rotate), (region or 128, bool(region), bool(region))
+                )
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            launch.options(release.STANDARD.server() + ["--sample-region", "32"])
+        with self.assertRaises(ValueError), patch.dict(os.environ, NEMO_SAMPLE_REGION="32"):
+            configure_sampler(sampler)
+
     def test_vocab(self):
         for profile in (release.STANDARD, CONVERSATION, EXTENDED, MILLION):
             opts = launch.options(profile.server())

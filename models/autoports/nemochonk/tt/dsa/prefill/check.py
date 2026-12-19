@@ -304,6 +304,7 @@ def run(
     replay,
     decode_workspace=False,
     pilot_tiles=False,
+    balance_readers=False,
 ):
     q, kv, iq, ik, mix = data
     if dump_row is not None and refine is None:
@@ -561,6 +562,7 @@ def run(
         short_packet=short_packet,
         feed_ahead=feed_ahead,
         split_feed=split_feed,
+        balance_readers=balance_readers,
         pack_blend=pack_blend,
         fold_mask=fold_mask,
         relay_prefetch=relay_prefetch,
@@ -845,6 +847,7 @@ def run(
                     "score_ahead": 0,
                     "feed_ahead": False,
                     "split_feed": False,
+                    "balance_readers": False,
                     "pack_blend": False,
                     "fold_mask": False,
                     "twin_score": False,
@@ -1205,6 +1208,7 @@ def check_case(mesh, args, ckpt, path):
                 replay,
                 decode_workspace=a.decode_workspace,
                 pilot_tiles=a.pilot_tiles,
+                balance_readers=a.balance_readers,
             )
 
 
@@ -1315,6 +1319,7 @@ def main():
     parser.add_argument("--quick-pull", action="store_true")
     parser.add_argument("--feed-ahead", action="store_true")
     parser.add_argument("--split-feed", action="store_true")
+    parser.add_argument("--balance-readers", action="store_true")
     parser.add_argument("--short-packet", action="store_true")
     parser.add_argument("--pack-blend", action="store_true")
     parser.add_argument("--fold-mask", action="store_true")
@@ -1404,6 +1409,12 @@ def main():
     parser.add_argument("--expand-replay", action="store_true", help="Store recorded K/V values as BF16")
     parser.add_argument("--pad-to", type=int)
     a = parser.parse_args()
+    if a.balance_readers:
+        if not (a.relay_ring and a.peer_signals and a.aligned_loaders and a.dual_sender and a.split_index) or (
+            a.chain_relay or a.short_chain or a.resident_four or a.compressed
+        ):
+            parser.error("--balance-readers requires the BF16 16-reader relay")
+        a.check_transport = True
     if a.decode_workspace:
         if not (a.relay_depth == 3 and a.relay_ring) or a.compressed or a.wide_direct:
             parser.error("--decode-workspace needs --relay-depth 3 and --relay-ring with BF16")

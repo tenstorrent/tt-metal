@@ -76,6 +76,12 @@ def interleave_options(parser):
         help="Fold short GDP preparation and overlap projections on 128-row chunks",
     )
     parser.add_argument(
+        "--sample-region",
+        type=int,
+        choices=(64, 128),
+        help="Find the winning sampler score before the first matching token ID. Rotate batch reads over workers.",
+    )
+    parser.add_argument(
         "--vocab-stream",
         choices=("narrow", "short", "split"),
         help="BFP8 head reader schedule. Split uses short on a single row, narrow on larger batches",
@@ -791,6 +797,7 @@ def weight_environment(args):
         NEMO_BATCH_STAGE=str(getattr(args, "batch_stage", None) or 0),
         NEMO_BATCH_IDLE=str(getattr(args, "batch_idle", None) or 0),
         NEMO_GDP_SHORT=getattr(args, "gdp_short", None) or "control",
+        NEMO_SAMPLE_REGION=str(getattr(args, "sample_region", None) or 0),
         NEMO_VOCAB_STREAM=getattr(args, "vocab_stream", None) or "control",
         NEMO_BATCH_STARTUP=str(getattr(args, "batch_startup", None) or 0),
         NEMO_BATCH_RETURN=str(getattr(args, "batch_return", None) or 0),

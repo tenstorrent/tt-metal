@@ -6,6 +6,7 @@ import torch
 import ttnn
 
 from ..serving.sampler.device import Sampler
+from .dispatch import configure_sampler
 
 
 class Runtime:
@@ -13,6 +14,8 @@ class Runtime:
         self.mesh = mesh
         self.mapper = ttnn.ReplicateTensorToMesh(mesh)
         self.sampler = Sampler(mesh, penalty_capacity=penalty_capacity) if sampler else None
+        if self.sampler is not None:
+            configure_sampler(self.sampler)
         first = ttnn.MeshCoordinate(0, 0)
         self.read_range = ttnn.MeshCoordinateRange(first, first)
 

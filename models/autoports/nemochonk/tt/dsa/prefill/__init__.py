@@ -216,6 +216,7 @@ def bind(
     feed_ahead=False,
     resident_four=False,
     split_feed=False,
+    balance_readers=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -318,6 +319,11 @@ def bind(
     if score_ahead:
         assert score_ahead in (24, 48, 96) and mask_pairs and pilot_tail == 81920
         assert pilot_bins and sample_threshold == 4 and not (pilot_histogram or fifth_cutoff or spaced_cutoff)
+    if balance_readers:
+        assert peer_signals and aligned_loaders and relay_ring and dual_sender and split_index
+        assert not (chain_relay or short_chain or resident_four or dual_ring or share_short)
+        assert (tokens, n, queries, shards, ring_pairs, ranks) == (512, 96, 8, 6, 3, 4)
+        assert kv.shape[-1] == 512 and kv.dtype == ttnn.bfloat16
     if split_feed:
         assert feed_ahead and peer_signals and aligned_loaders and relay_ring
         assert not (chain_relay or short_chain or dual_ring or relay_pilot or pilot_burst or share_startup)
@@ -1400,8 +1406,18 @@ def bind(
         assert len(sems) == 13
         sems.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (13, 14))
 
+    if balance_readers:
+        # Bit g selects NoC1 for the reader in query group g. Minimize
+        # estimated busiest-link traffic from the 16-way relay pulls,
+        # including loader ingress and publication, on a 17x12 torus.
+        # Each shard sends one copy of every key to its relay, then
+        # the 16 readers pull one page each from all 16 relay slots.
+        reader_masks = (0xAAC4, 0x2D13, 0x6CCA, 0xA515, 0x1B6E, 0x461B)
+        directions = {(c.x, c.y): (reader_masks[i % shards] >> (i // shards)) & 1 for i, c in enumerate(workers)}
+        assert len(directions) == n
+
     def network(core):
-        if chain_relay or short_chain:
+        if chain_relay or short_chain or balance_readers:
             return directions[core.x, core.y]
         return int((core.x + core.y) % 3 != 0)
 

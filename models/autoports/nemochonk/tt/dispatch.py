@@ -195,3 +195,12 @@ def worker_l1_size(ring_kib):
     if ring_kib < 69 or size <= 0:
         raise ValueError("Ring must cover the 69 KiB Blackhole reservation and leave worker L1")
     return size
+
+
+def configure_sampler(sampler):
+    """Configure this runtime's sampler before either prefill or decode is traced."""
+    region = int(os.getenv("NEMO_SAMPLE_REGION", "0"))
+    if region not in (0, 64, 128):
+        raise ValueError(f"Unsupported sample region {region}")
+    sampler.region = region or 128
+    sampler.score_first = sampler.rotate = bool(region)

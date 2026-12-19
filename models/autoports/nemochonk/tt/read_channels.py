@@ -294,6 +294,8 @@ def short_schedules():
         "full64_late2": dict(gate, channel="late2", pack=True, plane_issue=2, parallel_input=True),
         **short_panels(),
         **active_schedules(),
+        "split-rows32": short_scores()["split-rows32"],
+        "hold-early": short_hold()["hold-early"],
         "full64_one": dict(gate, channel="one", pack=True, plane_issue=2, parallel_input=True),
     }
 

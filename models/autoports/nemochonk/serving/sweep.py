@@ -95,6 +95,7 @@ def flags(args):
         "batch_stage",
         "batch_idle",
         "batch_startup",
+        "sample_region",
         "batch_return",
     ):
         if getattr(args, name, None):
@@ -402,6 +403,7 @@ def run(base, args, stats, ids):
                 "gdp_pack_round",
                 "gdp_short",
                 "vocab_stream",
+                "sample_region",
                 "gdp_input",
                 "gdp_history",
                 "gdp_wide_gate",
