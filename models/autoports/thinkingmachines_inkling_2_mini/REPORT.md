@@ -1,4 +1,4 @@
-Current item: check ordered prefill against narrow paths at every visit | started 2026-12-19 03:53:21 UTC | next: compare the two wide projection probes and full-pool captures | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
+Current item: reconcile per-bank prefill times with the existing stage profiles | started 2026-12-19 03:54:44 UTC | next: check the 72-worker and 108-worker projections against the same fp32 fixture | latest B1 32768 DRAM utilization: 28.74% mixed at 20483a46a98, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2587,3 +2587,5 @@ The 12-visit prefix reduced mean KL 71.3% in the split case and 56.5% in the mix
 **Narrow consistency.** Next check the 12 ordered then 12 folded then 24 ordinary schedule using the masked, cache-enabled B1 projection and the original 16-row expert layout. Estimate .05 h device based on the previous path comparison. Test every layer on both prompts, exact resumed projections, every 16-row chunk and independent B1 page branches.
 
 **Path harness defect.** 713dae6cc26 ended the separate narrow test before execution (.0093 device h). The optional extra control list was None after the fork diagnostics started constructing control plans eagerly. Supply an empty tuple when the option is omitted. The 16-branch, per-visit, all-logit and resume checks remain unconditional. The host parsed both omitted and explicit trial lists. Repeat the same flags on the corrected version. Estimate .025 agent h and .05 device h.
+
+**Per-bank reporting.** Estimate .03 h CPU, actual .015 h through local tests. Reconcile the 48 visits aggregated by bank with stage totals, including both attention types and each independent 128-token or 2048-token prefill. Tests cover the cold prompt and two consecutive chunks, truncated logs, repeated chunks and inconsistent times. Prompt totals keep the entry and projection cost separate. The eight six-visit banks are indexed by logical visit to make the repeated middle layers visible.
