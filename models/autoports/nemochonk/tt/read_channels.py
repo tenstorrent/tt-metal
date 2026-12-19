@@ -108,5 +108,25 @@ def hidden_schedules():
     }
 
 
+def tagged_schedules():
+    name = "hidden4_reader_both_pack"
+    base = hidden_schedules()[name]
+    return {
+        name: base,
+        **{
+            f"tag{tag}{suffix}": dict(base, tagged_input=tag, input_mix=mix)
+            for tag in range(4)
+            for suffix, mix in (("", 0), ("_mix", 2), ("_shortcut", 3), ("_shared", 4))
+            if tag and not mix or tag in (0, 3) and mix
+        },
+    }
+
+
 def available():
-    return {**local_schedules(), **channel_schedules(), **pipeline_schedules(), **hidden_schedules()}
+    return {
+        **local_schedules(),
+        **channel_schedules(),
+        **pipeline_schedules(),
+        **hidden_schedules(),
+        **tagged_schedules(),
+    }

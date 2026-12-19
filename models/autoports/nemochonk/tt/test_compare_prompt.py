@@ -107,6 +107,18 @@ class ComparePrompt(unittest.TestCase):
             self.assertEqual(values.get("expanded_l1", False), "_direct" in key or "_both" in key)
             self.assertEqual(values.get("combine_gains", False), "_gains" in key or "_both" in key)
 
+    def test_tagged(self):
+        from .read_channels import available, tagged_schedules
+
+        ref = available()["hidden4_reader_both_pack"]
+        settings = tagged_schedules()
+        self.assertEqual(len(settings), 10)
+        for k, v in settings.items():
+            self.assertTrue(ref.items() <= v.items())
+            self.assertEqual(v, available()[k])
+            self.assertEqual(v.get("input_mix", 0), {"mix": 2, "shared": 4, "shortcut": 3}.get(k.split("_")[-1], 0))
+            self.assertEqual(v.get("tagged_input", 0), int(k[3]) if k.startswith("tag") else 0)
+
     def test_channels(self):
         from .read_channels import CHANNELS, available, channel_schedules, local_schedules
 

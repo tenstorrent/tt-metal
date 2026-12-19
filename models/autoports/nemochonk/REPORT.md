@@ -1,4 +1,4 @@
-Current item: Qualify tagged T4096 projections and million-token index prefetch | Started 2026-12-19T01:12:08Z | Next: Select B16 TP, measure six-core interference and hidden transfers | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
+Current item: Bind joint T4096 tiler, direct expansion and output schedules | Started 2026-12-19T01:13:20Z | Next: Verify B16 TP choice, retest integrated prompts | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2279,3 +2279,8 @@ At 16 the modeled DSA static size is below the T4096 maximum.
 C++ with ASan/UBSan verified 94,471,168 cases with the actual
 stripe function for all table sizes from 2048 through 32800 pages
 and 1/17/32 valid keys on the last page. All 271+7 CPU tests pass.
+
+01:13 UTC. T4096 full comparison hooks, .015 h planned, .007 h
+actual with 272+7 CPU checks. Device budget .05 h. Cross the
+reader and gate selection with input arithmetic and require exact
+outputs from every layer on all ranks before timing is accepted.

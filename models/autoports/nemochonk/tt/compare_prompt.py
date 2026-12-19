@@ -108,7 +108,11 @@ def prepare_experts(p, model, *, channels=False, pipeline=False, short=False, hi
         assert not (pipeline or short or channels)
         assert Prompt.local_plans and Pipeline.expert_vc == "one"
         variants = hidden_schedules()
-        if hidden == "transfer":
+        if hidden == "tagged":
+            from .read_channels import tagged_schedules
+
+            p.expert_schedules = tagged_schedules()
+        elif hidden == "transfer":
             p.expert_schedules = {k: v for k, v in variants.items() if k.startswith("hidden4") and v.get("local_pack")}
         else:
             p.expert_schedules = {
