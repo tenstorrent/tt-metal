@@ -1,4 +1,4 @@
-Current item: separate waiting for other prefills from decode time during the cold HTTP sweep | started 2026-12-19 06:50:05 UTC | next: verify the long staggered generations, solo requests and reused prefix | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
+Current item: verify staggered long generations, batched versus solo and continuation versus cold | started 2026-12-19 06:56:59 UTC | next: run short SWE and nine Terminal tasks with counters and audit the replies | latest B1 32768 DRAM utilization: 36.67% mixed at 8c6959f23ad, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -19,7 +19,7 @@ The deployed revision is **3d05333c791**. The default settings are in [configura
 |---|---|---|
 | Decode | B1/B16 at 32,768 cached tokens took 16.1072/94.0246 ms. Floors 5.9058/28.0749 ms, **36.67/29.86%**. At 4,096 the times were 14.1314/65.5314 ms. | [Integrated program timing](#combined-schedule-with-twelve-ordered-visits-at-8c6959f23ad) before promotion. The chosen per-visit schedules match the tested ones for every decode bucket. The largest B1 excess is 4.418 ms in attention and its projection. |
 | Prefill | At 128, 4,096 and 32,768 tokens, .1692/2.4133/20.9320 s and 1.16/2.78/2.94% useful FPU. | Experts consumed 9.518 s at 32K with a .336 s FPU floor and .604 s DRAM floor. The adapter measured 21.026 s cold at 32K. |
-| HTTP | **73.19 tokens/s** at 128/128, TTFT 211.82 ms, FUNCTIONAL. At B16 the total was 274.68 tokens/s. All 508 decode steps at these two points used the device sampler. | [22/22 API cases passed](#api-parameter-checks). The one-user 100 ms TTFT target remains open. |
+| HTTP | **73.19 tokens/s** at 128/128, TTFT 211.82 ms, FUNCTIONAL. At B16 the total was 274.68 tokens/s. One-user 4K and 32K TTFT 2.446 and 21.306 s. [All 1,797 decode steps](#cold-http-sweep-at-3d05333c791) used the device sampler. | [22/22 API cases passed](#api-parameter-checks). The one-user 100 ms TTFT target remains open. |
 | FP32 | Short, 32K and 131K reasoning top-1 was 100/97.25/98.39% over 436 matched targets. Mean KL .000353/.002988/.002244 and p95 .000350/.010572/.009349. | [Adapter and bucket results](#adapter-accuracy-at-3d05333c791). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All six resumed sessions were exact. |
 | Evaluations | Short SWE and the Terminal subset are scheduled on this server. The earlier smoke result is separated below. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
 
@@ -2092,3 +2092,49 @@ The first three cold 128-input trials had client TTFT 224.46, 206.03 and 204.97 
 At B16 with 4096 input tokens, the mean request observed 5.18 tokens/s after first text despite a model step of 65.53 ms. A batch took 142 decode submissions for 127 output intervals, with 65,536 prompt tokens arriving throughout. Audit by joining the worker events at consecutive sampling-counter boundaries. Distinguish the observed elapsed wall span, blocking prefill time and resident decode intervals. Estimate .045 h. All points run with the same server.
 
 **Interleaved prefill accounting.** The [sweep analysis](tools/sweep_report.py) joins the API and worker counters to each forward, retiring one row after 127 decode submissions and checking the expected total exactly. For each blocking prefill, allocate its duration to requests already in decode, then average across all requests. For the model estimate, weight the interpolated time at each bucket by the active rows. It cannot represent differences in expert overlap, routing or measurement jitter. All negative residuals are retained. Engine intervals use the exact vLLM sum and count. The client times begin with streamed text, which can arrive after the first token. This is observable at B16 4K, with 22.861 vs 21.200 s first token. Of 26.212 s on the engine from first to last token, 18.166 s were spent in other users' prefills. The modeled decode time was 8.223 s, leaving −.177 s. This is a calibration discrepancy. Offline only, .029 h implementation and analysis, 120 CPU tests passed. The first offline attempt omitted the preceding counter anchor and failed its completeness check. Each window now supplies the preceding record with both absolute boundaries.
+
+**Further floor analysis.** During the live checks, two independent CPU-only design reviews target the largest measured prefill and decode gaps. Measure the potential of changes to expert dispatch and accumulation (8.914 s excess at 32K) and paired attention (4.418 ms excess including projection at B1 32K). Estimate .13 h each. Require unchanged arithmetic and an explicit stage estimate before coding. No interference with the device job.
+
+## Cold HTTP sweep at 3d05333c791
+
+128 output tokens per request. Mean cold TTFT over all requests at a point. The client rate uses 127 subsequent token intervals, and the total decode column multiplies that rate by concurrency. End-to-end divides all generated tokens by trial wall time, including first-token latency. The three trials at one user and 128 inputs are averaged. All other points in this sweep had one trial, unique salt, zero prefix hits and no preemptions. Measurement wall .141 h including five concurrency points at 4K. The three priority TTFT measurements are 2.12×, 4.89× and 5.33× their targets. The tier uses the standard 560 GB/s proxy and the model card's active/total parameter counts. The separate workload floors use the requested 512 GB/s.
+
+| Users | Input | TTFT s | Floor ms | Floor / TTFT | User t/s | Decode t/s | End-to-end t/s | Engine TTFT s | Engine ITL ms | Host steps | Preemptions |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 0.21182 | 54.796 | 25.87% | 73.19 | 73.19 | 64.87 | 0.16522 | 14.210 | 0/381 | 0.0 |
+| 16 | 128 | 1.33451 | — | — | 17.17 | 274.68 | 233.51 | 1.29162 | 58.729 | 0/127 | 0.0 |
+| 1 | 4096 | 2.44641 | 72.190 | 2.95% | 66.49 | 66.49 | 29.38 | 2.43526 | 15.088 | 0/127 | 0.0 |
+| 1 | 2048 | 1.25939 | 54.949 | 4.36% | 68.52 | 68.52 | 41.11 | 1.23529 | 14.690 | 0/127 | 0.0 |
+| 1 | 8192 | 4.98374 | 142.393 | 2.86% | 64.79 | 64.79 | 18.43 | 4.97205 | 15.471 | 0/127 | 0.0 |
+| 1 | 32768 | 21.30645 | 620.556 | 2.91% | 60.98 | 60.98 | 5.47 | 21.22197 | 17.029 | 0/127 | 0.0 |
+| 16 | 4096 | 22.86087 | — | — | 5.18 | 82.94 | 42.80 | 21.20012 | 206.396 | 0/142 | 0.0 |
+| 16 | 32768 | 184.97371 | — | — | 0.74 | 11.88 | 5.70 | 184.73688 | 1347.882 | 0/247 | 0.0 |
+| 2 | 4096 | 3.71073 | — | — | 29.63 | 59.27 | 31.95 | 3.67412 | 34.064 | 0/128 | 0.0 |
+| 4 | 4096 | 6.18232 | — | — | 16.05 | 64.20 | 36.20 | 6.16124 | 62.494 | 0/130 | 0.0 |
+| 8 | 4096 | 12.09299 | — | — | 9.59 | 76.70 | 40.13 | 11.10904 | 112.231 | 0/134 | 0.0 |
+
+Host sampling covered 0/1797 steps (0.000%).
+
+**FUNCTIONAL** at 128/128. Decode 35.29% of 207.41 t/s, TTFT 8.99× 23.571 ms. FUNCTIONAL needs ≥20.74 t/s and ≤235.71 ms. COMPLETE needs ≥103.70 t/s and ≤47.14 ms. At 512 GB/s the 13.663 ms step reaches 36.70% of the bandwidth bound (5.015 ms). The first-token floor of 54.796 ms is 25.87% of observed TTFT.
+
+### Time from first to last token in the same sweep
+
+All durations average over users. Engine seconds use inter-token latency counters. Other prefills and decode estimate are the two contributions described above. Remainder is engine time less those terms. Resident milliseconds average successive submissions with unchanged bucket and no intervening prefill or reload. The final column subtracts interpolated isolated step cost for those intervals, so scheduling, routing and calibration differences are included.
+
+| Users | Input | Client s | Engine s | Other prefills s | Decode estimate s | Remainder s | Resident ms | Gap ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 1.7352 | 1.8047 | 0.0000 | 1.6995 | 0.1052 | 14.127 | 0.745 |
+| 16 | 128 | 7.3977 | 7.4586 | 0.0000 | 6.8716 | 0.5870 | 56.561 | 2.455 |
+| 1 | 4096 | 1.9100 | 1.9162 | 0.0000 | 1.7952 | 0.1210 | 15.025 | 0.889 |
+| 1 | 2048 | 1.8535 | 1.8657 | 0.0000 | 1.7463 | 0.1194 | 14.592 | 0.842 |
+| 1 | 8192 | 1.9602 | 1.9648 | 0.0000 | 1.8311 | 0.1337 | 15.351 | 0.933 |
+| 1 | 32768 | 2.0828 | 2.1627 | 0.0000 | 2.0462 | 0.1166 | 16.834 | 0.722 |
+| 16 | 4096 | 24.4982 | 26.2123 | 18.1658 | 8.2230 | -0.1765 | 60.269 | -5.332 |
+| 16 | 32768 | 170.9874 | 171.1810 | 158.1328 | 10.4903 | 2.5578 | 59.662 | -10.056 |
+| 2 | 4096 | 4.2857 | 4.3261 | 1.2154 | 3.0526 | 0.0581 | 24.174 | 0.059 |
+| 4 | 4096 | 7.9129 | 7.9367 | 3.6442 | 4.3411 | -0.0486 | 33.129 | -1.213 |
+| 8 | 4096 | 13.2471 | 14.2534 | 8.4935 | 5.7847 | -0.0249 | 44.366 | -1.489 |
+
+The 16 independent cold 32K prompts fit the pool. After first token, 92.38% of the engine time went to other prefills. Batch 16 is practical for warm sessions and short inputs, but the 32K cold burst is poor for latency. For low interactive latency on long uncached requests, admit one at a time. Four workers are the chosen balance for SWE, which uses cached conversation prefixes. The 4K burst at that concurrency delivered 16.05 tokens/s per user with zero preemptions.
+
+For comparison, one-user decode at 128 inputs declined from 87.60 to 73.19 tokens/s and 128-input TTFT grew 190.8 to 211.82 ms. At 4K and 32K TTFT fell from 3.142 and 29.007 s to 2.446 and 21.306 s. The more precise build cuts mean KL by 94% on the short matched set and 84% at 32K. At 16 users and 128 inputs, total decode fell from 306.85 to 274.68 tokens/s and TTFT improved from 2.028 to 1.335 s. Keep the improved long prefill and precision.
