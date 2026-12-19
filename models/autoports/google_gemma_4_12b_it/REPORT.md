@@ -1,4 +1,4 @@
-Status: current item: GPQA-198 second run on the final commit 71997481125 | started: 2026-12-19T03:17Z | next item: prefill speed (agent window after the eval) | decode DRAM util: 91% (b1, 32K: 29.03 ms/step, floor 26.41 ms)
+Status: current item: prefill speed (prefill agent device window: chunk size, SDPA key block, sliding narrowing, fused qkv epilogue) | started: 2026-12-19T05:45Z | next item: GPQA subset with all-bf16 weights (does weight precision explain the 6-point gap to the card?) at ~08:15Z | decode DRAM util: 91% (b1, 32K: 29.03 ms/step, floor 26.41 ms)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
