@@ -1,4 +1,4 @@
-Status: current item: GPQA subset with all-bf16 weights on 71997481125 (does weight precision explain the gap to the card?) | started: 2026-12-19T09:41Z | next item: REPORT final pass on release commit ab8a44d1adb, then the item furthest from its goal | decode DRAM util: 91% (b1, 32K: 29.03 ms/step, floor 26.41 ms)
+Status: current item: final served bench + check + GPQA-10 on release commit 35a9412f66b, then the bfp8 GPQA control (98 questions) | started: 2026-12-19T13:54Z | next item: REPORT final pass, then the item furthest from its goal | decode DRAM util: 94% (b1, 32K: 28.21 ms/step, floor 26.41 ms)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
@@ -59,7 +59,7 @@ and PV) × 32 cycles per tile ÷ (110 cores × AICLK read during the run):
 | 32768 | **9.01** | 3,637 | 2.88 | 0.32 | 1100–1350 MHz |
 | 262144 | **204.6** (1 run) | 1,282 | 49.0 | 0.24 | 1087–1168 MHz |
 
-Before the package (dcf77205c21): 0.061 / 0.911 / 9.20 / 195.8 s. At 262144 the package is ~4% slower: HiFi3 in the
+Re-measured on the release commit 35a9412f66b (kernel-config ring +72 KB; work/final/35a9412f66b/prefill.log): 0.059 / 0.870 / 8.98 / 204.2 s, FPU util 0.16 / 0.43 / 0.32 / 0.24 — unchanged. Before the package (dcf77205c21): 0.061 / 0.911 / 9.20 / 195.8 s. At 262144 the package is ~4% slower: HiFi3 in the
 full layers' SDPA, which dominates there (kept for accuracy, section 4; `GEMMA4_PREFILL_SDPA_FID=hifi2` restores it).
 Served-shape chunks (2048 rows, as vLLM schedules them; work/final/ab8a44d1adb/ttft_attr): package vs before at start
 0 / 2048 / 4096 / 16384 / 30720: 447 / 494 / 518 / 630 / 771 ms vs 473 / 513 / 531 / 625 / 745 ms.
@@ -158,7 +158,7 @@ Short texts at 16e3c7af8af / 46b3a96db42 (bf16 KV, ATTN_M_EXACT on; 4 texts deco
 | CPU bit-exact sim, bfp8 weights, bf16 KV/act/residual | 0.0155 / 0.067 / 95.4% | 0.0069 / 0.0081 / 98.4% | 0.0254 / 0.042 / 97.5% | 0.0515 / 0.127 / 94.0% | |
 | CPU sim, bf16 weights, bf16 KV/act/residual | 0.0044 / 0.018 / 98.3% | 0.0008 / 0.0014 / 99.7% | 0.0018 / 0.0066 / 98.4% | 0.0181 / 0.027 / 96.6% | |
 
-**Long, release commit ab8a44d1adb (prefill package on)**: long32k KL mean **0.0116**, p95 **0.0252**, max 2.79, top-1 **97.7%**, within the bounds. Attribution on the same commit (work/final/ab8a44d1adb/long_attr): prefill as before 0.0089 / 0.0229 / max 1.00 / 98.2%; HiFi3 SDPA alone 0.0053 / 0.0232 / 0.12 / 98.4%; fused q/k/v epilogue alone (HiFi2) 0.0171 / 0.0221 / 5.64 / 97.9%. So at long context HiFi3 helps and the fused epilogue adds one spike; on the four short texts (prefill model KL, positions after a full-text prefill; mean / p95 / top-1):
+**Long, release commits ab8a44d1adb and 35a9412f66b (prefill package on; identical numbers)**: long32k KL mean **0.0116**, p95 **0.0252**, max 2.79, top-1 **97.7%**, within the bounds. Attribution on the same commit (work/final/ab8a44d1adb/long_attr): prefill as before 0.0089 / 0.0229 / max 1.00 / 98.2%; HiFi3 SDPA alone 0.0053 / 0.0232 / 0.12 / 98.4%; fused q/k/v epilogue alone (HiFi2) 0.0171 / 0.0221 / 5.64 / 97.9%. So at long context HiFi3 helps and the fused epilogue adds one spike; on the four short texts (prefill model KL, positions after a full-text prefill; mean / p95 / top-1):
 
 | text | before (HiFi2, ttnn q/k/v chain) | HiFi3 only | package (fused epilogue + HiFi3) |
 |---|---|---|---|
