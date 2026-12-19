@@ -177,6 +177,24 @@ void kernel_main() {
         compute_kernel_hw_startup<SrcOrder::Reverse>(4, 5, 18);
         pack_reconfig_data_format(18);
         matmul_init(4, 5);
+#ifdef NEMO_SPLIT_EXPANSION
+        static_assert(tiles == 2 && batch == 16);
+        cb_wait_front(5, 72);
+        // CB4, CB18 keep the same size. Each half comprises a full
+        // eight-row tile. Column and K orders within each dot do not change.
+        for (uint32_t g = 0; g < tiles; ++g) {
+            cb_wait_front(4, 24);
+            for (uint32_t c = 0; c < 3; ++c) {
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < 24; ++k) {
+                    matmul_tiles(4, 5, k, c * 24 + k, 0);
+                }
+                emit<18>();
+            }
+            cb_pop_front(4, 24);
+        }
+        cb_pop_front(5, 72);
+#else
         cb_wait_front(4, tiles * 24);
         cb_wait_front(5, 72);
         for (uint32_t c = 0; c < 3; ++c) {
@@ -197,6 +215,7 @@ void kernel_main() {
         }
         cb_pop_front(5, 72);
         cb_pop_front(4, tiles * 24);
+#endif
 #else
         cb_wait_front(4, batch * 24);
         for (uint32_t c = 0; c < 3; ++c) {

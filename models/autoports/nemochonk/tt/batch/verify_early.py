@@ -72,6 +72,11 @@ def main():
         name = f"trial{mask}"
         copies.append(header.replace("#pragma once", "").replace("early_tp", name).replace("NEMO_EARLY_TP", str(mask)))
         calls.append(f"test({mask}, [](auto a,auto b){{ {name}::send_columns(a,b); }}, {name}::ready);")
+        if mask & 1:
+            calls.append(
+                f"test({mask}, [](auto a,auto b){{ {name}::send_columns<0,8>(a,b);"
+                f" {name}::send_columns<8,16>(a,b); }}, {name}::ready);"
+            )
     with tempfile.TemporaryDirectory() as tmp:
         exe = str(Path(tmp) / "verify")
         subprocess.run(
@@ -93,7 +98,7 @@ def main():
             check=True,
         )
         subprocess.run([exe], check=True)
-    print("Verified 7 masks, 57344 shuffled delivery schedules")
+    print("Verified 7 masks and 4 pipelined variants, 90112 shuffled delivery schedules")
 
 
 if __name__ == "__main__":

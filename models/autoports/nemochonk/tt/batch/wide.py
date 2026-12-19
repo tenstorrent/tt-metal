@@ -105,7 +105,7 @@ class Boundary:
             result += [self.routed, self.normed]
         return result
 
-    def program(self, wide, site, peers, res, out, batch, mixer=(), done=0, gamma=None):
+    def program(self, wide, site, peers, res, out, batch, mixer=(), done=0, gamma=None, *, split_expansion=False):
         """Add one row-local wide compute and NCRISC per active row. BRISCs run the senders."""
         if batch not in (2, 4, 8, 16) or batch > self.capacity:
             raise ValueError("Invalid wide batch")
@@ -166,7 +166,8 @@ class Boundary:
             cm[core.x][core.y] = wide.scalars
         reader = ttnn.KernelDescriptor(
             kernel_source=str(HERE / "wide_reader.cpp"),
-            defines=[("NEMO_SUBSTEP", "1")] if wide.substep else [],
+            defines=([("NEMO_SUBSTEP", "1")] if wide.substep else [])
+            + ([("NEMO_SPLIT_EXPANSION", "1")] if split_expansion else []),
             core_ranges=active,
             compile_time_args=[
                 batch,

@@ -1,4 +1,4 @@
-Current item: Test first-panel normalization handoff for the 4096-row experts | Started 2026-12-19T01:29:45Z | Next: Score release accuracy and decode throughput | B1 32768 decode DRAM utilization: 72.545% forward, 72.305% sampled (1797642348 unmarked, 149 KiB)
+Current item: Pipeline batched expert expansion with the second half of W2 | Started 2026-12-19T01:32:17Z | Next: Time both half-panel and full release checks, compare exact output logits | B1 32768 decode DRAM utilization: 72.570% forward, 72.264% sampled (1797643792 unmarked, 149 KiB)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1342,3 +1342,52 @@ test with malformed, missing and duplicate rows rejected.
 destination in semaphore 7. Project 124–248 µs/layer on real
 routes. Test L5/27 with the selected reader and then all 28
 layers at fixed weights and routes. Budget .05 h for full sweep.
+
+01:30 UTC. 1797643714 0772d752bc, 78 s. All 1920 teacher-forced
+positions match 1797641535 exactly across the vocabulary. Cold,
+after T128, T32768 and agent KL p95 .0050411, .0041242, .0060213,
+.0069832, top1 98.55%, 98.02%, 98.13%, 99.22%. Launcher audit
+passed both release jobs. 276+7 CPU checks after registering the
+prefix variants. Batched GDP W1 trial estimate .35 h. T16 with
+BF16 inputs measured 3.45 µs/column in 1797583076 vs 6.8–7.8 µs
+now, but ~50 µs sustained DRAM at current mixed precision vs 61.6
+µs measured end in 1797642676. Target 0.31–0.34 ms for 32 layers
+by starting mixed W1 earlier while retaining the measured state VC.
+
+01:32 UTC. 1797643792 c7c9d85ebe (56 s). Uninstrumented
+forward/sampled at C4096 6.2785/6.2974 ms, C32768 6.4354/6.4627,
+sampled utilization 72.339/72.264%. 112-step trajectories. B1 GDP
+2.128 vs 1.356 ms floor, DSA .919 vs .472, expert 2.506 vs
+2.130, dense .363 vs .295 and head .520 vs .418 ms.
+
+B16 expansion trial estimate .16 h CPU, .05 h board. The first
+eight rows finish roughly 180 µs before the last. Currently W2
+waits until all activations arrive to begin TP. Each row's partial
+is independent. Send rows 0–7 while W2 is active on 8–15, exchange
+the normalized vectors and complete their 24 × 3 expansion on
+the 32 shared workers. At 1797642676 the expert program ended
+44.34 µs after first receipt on row zero. The mean expansion
+and return took ~13 µs. Relative to the early TP control this
+can only save half the computation, 72 tiles at 64 cycles plus
+1536 B per row × 8 × 32, ~3.41 µs compute, .29 µs ideal local
+delivery at 43 GB/s per receiver, plus 8 return scatters and
+the last 7 row-pair scatters. Aim for 4–8 µs/layer net (.11–.22 ms).
+Use disjoint group and return counters. Keep W2 matmul order and
+pairwise summation unchanged and reject on any logit or route change.
+
+01:34 UTC. 1797643848 1413d4534e (107 s). B16 C4096 and
+32768 sampled 20.3532/21.1445 ms at 66.112%/66.215%.
+C32768 124.67 unique routes per layer. GDP 3.272 vs 1.564,
+DSA 2.255 vs .963, MoE 14.189 vs 10.761 ms. 1797643955 same
+commit (53 s) cold T128/4096/32768 .046847/.423767/3.706754 s
+or 5.22/18.79/17.44% FPU. Exact final logits and all eight suffix
+route tensors vs 1797641474. Saved 7.4/19.4/159.3 ms with
+full64_late2 and hidden4_reader_both_pack at 149 KiB. The
+expert portion alone removed 6.70/19.52/159.26 ms.
+
+Expansion trial integration .034 h. ASan/UBSan with 90,112
+reordered deliveries across complete and half-panel sends passed.
+The first eight normalized rows use counter 2 on row zero, the
+remainder use 1. Shared input tilers use separate counters 2 and
+3, the first after the original FFN exchange. Every CB holds both
+panels. The last return still requires all 32 columns.

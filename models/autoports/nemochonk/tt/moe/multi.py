@@ -43,6 +43,10 @@ class Group:
     def fragment(self, layer, b, rows, routers, storage, depth, pipeline, reuse, striped, positions, ahead=None):
         role = self.role
         tile_out = layer.tail_tiles and role == SHARED and rows >= 8
+        split = layer.split_expansion if rows == 16 else 0
+        if split:
+            assert layer.tail_tiles and split in (10, 12, 14, 16)
+            assert layer.early_tp & 1 and not layer.half_row
         striped = striped and role in (GATE, LATENT)
         n = len(routers)
         shortcut, scores, selected, latent, acts = storage
@@ -232,6 +236,11 @@ class Group:
                     else []
                 )
                 + ([("NEMO_MOE_TILED_OUT", "1")] if tile_out else [])
+                + (
+                    [("NEMO_SPLIT_EXPANSION", str(split))]
+                    if split and (tile_out and name != "weight" or role == LATENT and name == "traffic")
+                    else []
+                )
                 + ([("NEMO_GATE_CORRECTION", "1")] if correction or parallel else [])
                 + ([("NEMO_GATE_FRACTION", str(layer.gate_fraction))] if parallel and layer.gate_fraction else [])
                 + (
@@ -502,7 +511,16 @@ def bind_moe(
     ]
 
     def build():
-        cbs, kernels = b.program(layer.wide, site, shared.peers, res, out, batch, gamma=layer.gamma)
+        cbs, kernels = b.program(
+            layer.wide,
+            site,
+            shared.peers,
+            res,
+            out,
+            batch,
+            gamma=layer.gamma,
+            split_expansion=batch == 16 and bool(layer.split_expansion),
+        )
 
         def add(part):
             cbs.extend(part[0])

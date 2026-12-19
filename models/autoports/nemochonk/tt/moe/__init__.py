@@ -270,6 +270,7 @@ class MoE:
     stripe_unpack = 0
     route_input = 0
     early_tp = 0
+    split_expansion = 0
     batch_unpack = None
     dual_phases = 4
     input_phases = 4

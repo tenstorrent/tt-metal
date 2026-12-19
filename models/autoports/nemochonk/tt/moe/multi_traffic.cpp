@@ -271,6 +271,51 @@ void kernel_main() {
         signal(leader, 0);
         tape.mark(4);
         noc_async_atomic_barrier();
+#if defined(NEMO_SPLIT_EXPANSION) && defined(NEMO_MOE_TILED_OUT)
+        static_assert(batch == 16);
+        // Wide rows have independent normalized inputs and remain
+        // resident until the final acknowledgement on semaphore 7.
+        for (uint32_t g = 0; g < 2; ++g) {
+            wait(5 + g, 1);
+            if (g) {
+                tape.mark(5);
+            }
+            cb_reserve_back(4, 24);
+            if (slot < 24) {
+                const auto start = get_write_ptr(4) + 512 * slot;
+                for (uint32_t i = 0; i < 8; ++i) {
+                    const auto src = row(g * 8 + i, latent_addr + 64 * slot);
+                    noc_async_read_one_packet(src, start + 32 * i, 32);
+                    noc_async_read_one_packet(src + 32, start + 256 + 32 * i, 32);
+                }
+                noc_async_read_barrier();
+                for (uint32_t j = 1; j < 32; ++j) {
+                    auto peer = get_arg_val<uint32_t>(peer_arg + (slot + j) % 32);
+                    noc_async_write_one_packet(start, addr(peer, start), 512);
+                }
+                noc_async_write_barrier();
+                for (uint32_t j = 0; j < 32; ++j) {
+                    signal(get_arg_val<uint32_t>(peer_arg + j), 2 + g);
+                }
+                noc_async_atomic_barrier();
+            }
+            // Distinct epochs even when a peer is slow to enter g=0.
+            // The initial FFN exchange already contributed 32 on sem 2.
+            wait(2 + g, g ? 24 : 56);
+            cb_push_back(4, 24);
+            cb_wait_front(18, 3);
+            for (uint32_t i = 0; i < 8; ++i) {
+                for (uint32_t c = 0; c < 3; ++c) {
+                    const auto src = get_read_ptr(18) + 512 * c + 32 * i;
+                    const auto dst = row(8 * g + i, target + slot * 192 + 64 * c);
+                    noc_async_write_one_packet(src, dst, 32);
+                    noc_async_write_one_packet(src + 256, dst + 32, 32);
+                }
+            }
+            noc_async_write_barrier();
+            cb_pop_front(18, 3);
+        }
+#else
         wait(6, 1);
         tape.mark(5);
 #ifdef NEMO_MOE_TILED_OUT
@@ -318,6 +363,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < 3; ++i) {
             scatter<18>(target + slot * 192 + i * 64);
         }
+#endif
 #endif
         signal(leader, 7);
         tape.mark(6);
@@ -435,6 +481,21 @@ void kernel_main() {
         }
     }
     if constexpr (role == latent) {
+#ifdef NEMO_EARLY_TP
+        auto deliver = [&](uint32_t first) {
+            cb_wait_front(17, 2);
+            const uint32_t dst = output + 6144 + slot * 64;
+            for (uint32_t i = 0; i < 2; ++i) {
+                noc_async_write_one_packet(get_read_ptr(17) + i * 64, row(first + i, dst), 64);
+            }
+            // CB17 holds all 16 rows. No page wraps during this call.
+            cb_pop_front(17, 2);
+        };
+        auto notify = [&](uint32_t id) {
+            noc_async_write_barrier();
+            signal(leader, id);
+        };
+#endif
         for (uint32_t u = 0; u < batch; ++u) {
 #if NEMO_HALF_ROW
             constexpr uint32_t parts = 2;
@@ -469,23 +530,20 @@ void kernel_main() {
                 cb_push_back(2, tiles);
             }
             tape.mark(4 + u / 2);
+#if defined(NEMO_SPLIT_EXPANSION) && defined(NEMO_EARLY_TP)
+            static_assert(NEMO_SPLIT_EXPANSION >= 10 && NEMO_SPLIT_EXPANSION <= 16);
+            if (u + 1 == NEMO_SPLIT_EXPANSION) {
+                early_tp::send_columns<0, 8>(deliver, notify);
+            }
+#endif
         }
 #ifdef NEMO_EARLY_TP
         static_assert(batch == 16);
-        early_tp::send_columns(
-            [&](uint32_t first) {
-                cb_wait_front(17, 2);
-                const uint32_t dst = output + 6144 + slot * 64;
-                for (uint32_t i = 0; i < 2; ++i) {
-                    noc_async_write_one_packet(get_read_ptr(17) + i * 64, row(first + i, dst), 64);
-                }
-                // CB17 holds all 16 rows. No page wraps during this call.
-                cb_pop_front(17, 2);
-            },
-            [&](uint32_t id) {
-                noc_async_write_barrier();
-                signal(leader, id);
-            });
+#ifdef NEMO_SPLIT_EXPANSION
+        early_tp::send_columns<8, 16>(deliver, notify);
+#else
+        early_tp::send_columns(deliver, notify);
+#endif
 #else
         scatter<17>(output + 6144 + slot * 64);
         signal(leader, 0);

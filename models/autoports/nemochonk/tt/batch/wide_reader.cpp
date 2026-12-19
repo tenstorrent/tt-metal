@@ -89,10 +89,22 @@ void kernel_main() {
     if constexpr (moe) {
         cb_wait_front(15, 1);
         clock.mark(5);
+#ifdef NEMO_SPLIT_EXPANSION
+        // Row zero counts each half separately. Semaphores 3,5,6 on
+        // this core belong to the fabric sender. Sem 2 is free on MoE.
+        static_assert(moe && !mixer && batch == 16 && peers == 32);
+        signal(rows, 1, row < 8 ? 2 : 1);
+        if (row == 0) {
+            wait_and_clear(2, 8);
+            signal(projections, peers, 5);
+            wait_and_clear(1, 8);
+            signal(projections, peers, 6);
+#else
         signal(rows, 1, 1);
         if (row == 0) {
             wait_and_clear(1, batch);
             signal(projections, peers, 6);
+#endif
             wait_and_clear(7, peers);
             clock.mark(6);
             signal(rows + 1, batch - 1, 7);

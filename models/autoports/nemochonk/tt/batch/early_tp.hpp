@@ -20,10 +20,12 @@ constexpr uint32_t ready(uint32_t row) {
     return 0;
 }
 
-template <class Deliver, class Notify>
+template <uint32_t begin = 0, uint32_t end = 16, class Deliver, class Notify>
 inline void send_columns(Deliver deliver, Notify notify) {
-    uint32_t sem = 0;
-    for (uint32_t row = 0; row < 16; row += 2) {
+    static_assert(begin < end && end <= 16 && begin % 2 == 0 && end % 2 == 0);
+    static_assert((!begin || ready(begin)) && (end == 16 || ready(end)));
+    uint32_t sem = ready(begin);
+    for (uint32_t row = begin; row < end; row += 2) {
         deliver(row);
         const auto next = ready(row + 2);
         if (next || row == 14) {

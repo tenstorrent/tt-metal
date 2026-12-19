@@ -25,6 +25,7 @@ MODES = (
     "networks",
     "route_input",
     "exchange",
+    "expansion",
     "mixer",
     "mixed",
     "row_depth",
@@ -62,6 +63,16 @@ def plan(mode, batch, contexts):
             ("rotate", {"*.key_network": 6}),
             ("project", {"*.key_network": 4, "*.projection_vc": 11}),
             ("pull", {"*.key_network": 4, "*.pull_exchange": True}),
+        ]
+    if mode == "expansion":
+        if batch != 16:
+            raise ValueError("Pipelined expansion requires B16")
+        return [
+            ("control", {"E.route_input": 2, "E.early_tp": 4, "E.split_expansion": 0}),
+            *(
+                (f"prefix_{mask}_{n}", {"E.route_input": 2, "E.early_tp": mask, "E.split_expansion": n})
+                for mask, n in ((5, 16), (5, 10), (5, 12), (5, 14), (1, 10), (7, 10))
+            ),
         ]
     if mode == "exchange":
         if batch != 16:
