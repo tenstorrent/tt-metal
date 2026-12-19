@@ -46,9 +46,10 @@ def preset_row(pipeline, mesh_shape, *, device=None, config=None, extra=(), id=N
 
     `config` holds the `get_pipeline_config` overrides and `device` those of `get_device_params`; the device params are
     built from that same config, so the fabric matches its topology. `extra` holds further columns of the row; `id` and
-    `marks` are the row's pytest id and marks. On a chip type with no preset for the shape, the row is skipped, so the
-    test module still collects.
+    `marks` (one mark or several) are the row's pytest id and marks. On a chip type with no preset for the shape, the
+    row is skipped, so the test module still collects.
     """
+    marks = [marks] if isinstance(marks, (pytest.MarkDecorator, pytest.Mark)) else list(marks)
     try:
         pipeline_config = pipeline.get_pipeline_config(mesh_shape, **(config or {}))
         device_params = pipeline.get_device_params(mesh_shape, pipeline_config, **(device or {}))
