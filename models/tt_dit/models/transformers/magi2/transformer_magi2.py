@@ -396,17 +396,10 @@ class PreviewLayer(Module):
                 ttnn.deallocate(x)
                 s = self._post(s, coefs[1], h_res, out, where)
                 continue
-            held = False  # x is the CCL manager's gather buffer (MeshLayout.rows_full_ag): not freed here
             if lmasks is not None:
-                # the attention's qkv / gate linears straight from the local rows (all-to-all + all-gather matmul);
-                # the MoE layer's rows from its split linear's all-gather matmul
+                # the attention's qkv / gate linears straight from the local rows (all-to-all + all-gather matmul)
                 xn = x
-                x = None
-                if sub is self.attention:
-                    x = lay.rows_full_mm(xn, sub.linear_qkv, (sub.linear_g,))
-                elif isinstance(sub, MultiHeadMoELayer):
-                    x = lay.rows_full_ag(xn, sub.split_linear)
-                    held = x is not None
+                x = lay.rows_full_mm(xn, sub.linear_qkv, (sub.linear_g,)) if sub is self.attention else None
                 if x is None:
                     x = lay.rows_full(xn)
                 ttnn.deallocate(xn)
@@ -415,7 +408,7 @@ class PreviewLayer(Module):
                 out = sub(x, rope, masks, logical_n) if sub is self.attention else sub(x, masks)
             finally:
                 lay.rs_rows = False
-            if lmasks is not None and not held:
+            if lmasks is not None:
                 ttnn.deallocate(x)
             s = self._post(s, coefs[1], h_res, out, where)
         return s
