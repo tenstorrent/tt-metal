@@ -7,7 +7,7 @@ Work in progress. Sections below are filled as items finish.
 ## Outcomes (working numbers; final tables at the end of the run)
 
 ### 1. Decode (traced, ms per step (DRAM util); util = (weights + KV bytes per step / 512 GB/s) / step)
-**Final, release commit 35a9412f66b** (work/final/35a9412f66b/decode*.log, 13:54Z on 12-19): bf16 KV cache, bfp8
+**Final, release commit 35a9412f66b** (work/final/35a9412f66b/decode*.log, 13:54Z on 12-19; re-measured on the final release commit 9e3b32d36df at 18:23Z, work/final/9e3b32d36df: identical within 0.03 ms at every point — prefill changes do not touch decode): bf16 KV cache, bfp8
 weights, batch-invariant attention (ATTN_M_EXACT, ATTN_DYN, ATTN_EAGER, ATTN_PS2_FULL=6,270), cross-layer carry 1024
 tiles, kernel-config ring +72 KB (both layer kinds' binaries resident, A33–A34).
 
@@ -47,7 +47,19 @@ Where the gap is (M-core and attention-core stamps; attention agent's analysis 0
   floor (M-only chain 27.16 ms at b16 4K).
 
 ### 2. Prefill (seconds; FPU util = tile-matmul FPU floor at HiFi2, 110 cores, 1350 MHz / wall)
-**Final, release commit ab8a44d1adb** (tests/test_prefill perf, eager default path, best of 2 runs after a warm-up;
+**Final, release commit 9e3b32d36df** (work/final/9e3b32d36df/prefill.log, 18:28Z on 12-19): the prefill package
+plus the exact SDPA row sum and fast exp level 1 (tt-metal c90ddb24d17, installed; P33, P35):
+
+| prompt | seconds | tokens/s | FPU floor (s) | FPU util | AICLK during run |
+|---|---|---|---|---|---|
+| 128 | **0.060** | 2,125 | 0.009 | 0.16 | 1350 MHz |
+| 4096 | **0.868** | 4,720 | 0.365 | 0.42 | 1143 MHz |
+| 32768 | **9.07** | 3,614 | 2.88 | 0.32 | 1350 MHz (samples to ~1100) |
+| 262144 | **205.7** (1 run) | 1,274 | 49.7 | 0.24 | 1331 MHz (samples) |
+
++0.1–1% against the previous release (row-sum cost, P33), for long32k KL 0.0116 → 0.0065 (section 4).
+
+Previous: **Final, release commit ab8a44d1adb** (tests/test_prefill perf, eager default path, best of 2 runs after a warm-up;
 work/final/ab8a44d1adb/prefill.log, 08:29Z on 12-19): prefill package on (sliding K-loop narrowing in the SDPA op
 79b1364e21d, fused q/k/v epilogue pf_qkv, HiFi3 SDPA). FPU floor = tile matmuls (projections, LM head, attention QK
 and PV) × 32 cycles per tile ÷ (110 cores × AICLK read during the run):
@@ -124,8 +136,19 @@ Synced part-by-part pass at 4096 (eager, a device sync after every op): matmuls 
 0.397, SDPA 0.179, KV write 0.017, LM head 0.009.
 
 ### 3. Served speed (vLLM 0.32 + vllm-tt-plugin, scripts/served_bench.py, bf16 KV)
-**Release commit 35a9412f66b** (work/final/35a9412f66b/bench, 14:02Z on 12-19; server opened with worker_l1_size
-1,386,560 from tt/l1cfg.py; 0 program-cache misses in the whole server run, eager + SDPA warmup on):
+**Final release commit 9e3b32d36df** (work/final/9e3b32d36df/bench, 18:34Z on 12-19; prefill chunk 4096
+(max_num_batched_tokens), worker_l1_size 1,386,560, exact SDPA row sum; 0 program-cache misses in the server run):
+
+| case | TTFT (s) | tok/s per user | tok/s total (steady) |
+|---|---|---|---|
+| 128 in / 128 out, 1 user, warm (3 runs: TTFT 0.0705 / 0.0706 / 0.0703 s) | **0.070** | **36.2** (27.8 ms/token) | 36.2 |
+| 4096 in / 256 out, 1 user | **0.885** | 35.2 | 35.2 |
+| 32768 in / 256 out, 1 user | **9.23** | 33.8 | 33.8 |
+| 4096 in / 512 out, 16 users (arriving together) | 7.64 mean (prefill queue) | 21.0 steady | **337** steady |
+
+Previous release commit 35a9412f66b (work/final/35a9412f66b/bench, 14:02Z on 12-19; prefill chunk 2048; server
+opened with worker_l1_size 1,386,560 from tt/l1cfg.py; 0 program-cache misses in the whole server run, eager + SDPA
+warmup on):
 
 | case | TTFT (s) | tok/s per user | tok/s total (steady) |
 |---|---|---|---|
@@ -163,7 +186,7 @@ the users sit at mixed contexts and one prefill chunk interleaves now and then.
 128/128 floors: TTFT floor = 128-token prefill floor (weights 24.7 ms) + one decode step (24.8 ms) = 49.5 ms ->
 share 0.71; decode floor 24.8 ms at that context (40.4 tok/s) -> share 0.89 (27.8 ms/token served).
 Tier (tt-inference-server convention): ceiling step = 11.9 G params × 2 B / 560 GB/s = 42.5 ms -> decode ceiling
-23.5 tok/s, TTFT ceiling 85 ms. Measured (release commit 35a9412f66b) 36.3 tok/s = 1.54× the ceiling (COMPLETE needs ≥ 0.5×), TTFT 70 ms =
+23.5 tok/s, TTFT ceiling 85 ms. Measured (release commit 9e3b32d36df; 35a9412f66b the same) 36.2 tok/s = 1.54× the ceiling (COMPLETE needs ≥ 0.5×), TTFT 70 ms =
 0.82× its ceiling (COMPLETE needs ≤ 2×): **COMPLETE** (top tier; no bar missed).
 
 Served-path defects found and fixed on the way: page tables were rebuilt and checked at full 8192-column width every
@@ -183,7 +206,9 @@ Short texts at 16e3c7af8af / 46b3a96db42 (bf16 KV, ATTN_M_EXACT on; 4 texts deco
 | CPU bit-exact sim, bfp8 weights, bf16 KV/act/residual | 0.0155 / 0.067 / 95.4% | 0.0069 / 0.0081 / 98.4% | 0.0254 / 0.042 / 97.5% | 0.0515 / 0.127 / 94.0% | |
 | CPU sim, bf16 weights, bf16 KV/act/residual | 0.0044 / 0.018 / 98.3% | 0.0008 / 0.0014 / 99.7% | 0.0018 / 0.0066 / 98.4% | 0.0181 / 0.027 / 96.6% | |
 
-**Long, release commits ab8a44d1adb and 35a9412f66b (prefill package on; identical numbers)**: long32k KL mean **0.0116**, p95 **0.0252**, max 2.79, top-1 **97.7%**, within the bounds. Attribution on the same commit (work/final/ab8a44d1adb/long_attr): prefill as before 0.0089 / 0.0229 / max 1.00 / 98.2%; HiFi3 SDPA alone 0.0053 / 0.0232 / 0.12 / 98.4%; fused q/k/v epilogue alone (HiFi2) 0.0171 / 0.0221 / 5.64 / 97.9%. So at long context HiFi3 helps and the fused epilogue adds one spike; on the four short texts (prefill model KL, positions after a full-text prefill; mean / p95 / top-1):
+**Long, final release commit 9e3b32d36df (exact SDPA row sum, P33)**: long32k KL mean **0.0065**, p95 **0.0215**, max 0.32, top-1 **97.5%** (work/final/9e3b32d36df/long.log); short texts on the same build (P33): agentic 0.0167 / 0.0822 / 95.6%, code 0.0083 / 0.0121 / 98.8%, reasoning 0.0367 / 0.0509 / 96.6%, window1536 0.0474 / 0.1524 / 94.6% (mean / p95 / top-1).
+
+**Long, previous release commits ab8a44d1adb and 35a9412f66b (prefill package on; identical numbers)**: long32k KL mean **0.0116**, p95 **0.0252**, max 2.79, top-1 **97.7%**, within the bounds. Attribution on the same commit (work/final/ab8a44d1adb/long_attr): prefill as before 0.0089 / 0.0229 / max 1.00 / 98.2%; HiFi3 SDPA alone 0.0053 / 0.0232 / 0.12 / 98.4%; fused q/k/v epilogue alone (HiFi2) 0.0171 / 0.0221 / 5.64 / 97.9%. So at long context HiFi3 helps and the fused epilogue adds one spike; on the four short texts (prefill model KL, positions after a full-text prefill; mean / p95 / top-1):
 
 | text | before (HiFi2, ttnn q/k/v chain) | HiFi3 only | package (fused epilogue + HiFi3) |
 |---|---|---|---|
@@ -242,7 +267,8 @@ not the served path (accuracy skill: compare failures with fp32).
 | dcf77205c21, 20261219T011722Z | ALL PASS (same probes; determinism 653 s) | 22/22 pass (605 s) | none |
 | 71997481125, 20261219T025507Z | ALL PASS (same probes incl. 2 users to 10,000 tokens; 0 host-sampled steps for card sampling) | 22/22 pass (560 s) | none |
 | ab8a44d1adb, 20261219T083731Z | ALL PASS (same probes incl. 2 users to 10,000 tokens; 0 host-sampled steps for card sampling) | 22/22 pass (585 s) | none |
-| **35a9412f66b, 20261219T140445Z (release)** | **ALL PASS** (same probes; worker_l1_size 1,386,560) | **22/22 pass** (583 s) | none |
+| 35a9412f66b, 20261219T140445Z | ALL PASS (same probes; worker_l1_size 1,386,560) | 22/22 pass (583 s) | none |
+| **9e3b32d36df, 20261219T183723Z (final release)** | **ALL PASS** (same probes; prefill chunk 4096; 6 program-cache misses on packed multi-row prefill passes, retried transparently) | **22/22 pass** (568 s) | none |
 
 Host-sampled share over the final check runs: 19.6% / 19.6% / 17.4% of decode steps (dcf77205c21: 6308 of 32194; 71997481125: 6308 of 32119; ab8a44d1adb: 5359 of 30720), again all from
 the API suite's penalty / logprobs requests; the probes ran 100% on device.
@@ -485,7 +511,7 @@ ring (P1) 30.3 / 4.2 / 0.4; release-commit measurements (35a9412f66b) 1.8 / 1.0 
 
 ## Versions
 Claude Code 2.1.352, model claude-opus-5-5 (subagents: opus; one sonnet helper). tt-metal bringup-base 59554af9 +
-the commits above on branch `bringup`; vllm-tt-plugin 9af1a57 (stack base) + 284d5dc; vLLM 0.32.0. Release commit 35a9412f66b (model folder; worker L1
+the commits above on branch `bringup`; vllm-tt-plugin 9af1a57 (stack base) + 284d5dc; vLLM 0.32.0. Release commit 9e3b32d36df (model folder; prefill chunk 4096 in serve.sh; worker L1
 1,386,560 B from tt/l1cfg.py, passed to vLLM as override_tt_config worker_l1_size; tt-metal changes after bringup-base: SDPA chunked K/V chains, P18, and sliding K-loop narrowing 79b1364e21d, the latter
 installed as build_Release/lib/_ttnncpp.so sha256 97c63bff…01c8; then the legacy SDPA opt-ins c90ddb24d17, fp32 row sum and fast exp, installed 17:48Z on 12-19 as sha256 e5f9952d…ff1b8, previous kept as _ttnncpp.so.pre-w4). Host: Linux
 7.0.0-44-generic, 16 cores, 249 GB RAM, shared with another run on chips 0–1. Board firmware bundle 19.8.1.0 (all 4
@@ -499,7 +525,7 @@ next to this file.
   misses in both. The projections run at 0.63 FPU util at 4096-row passes vs 0.50 at 2048 (P34). Cost: while a long
   prompt prefills, the other users' next token waits for one chunk, now up to ~1.1 s at a 30K start instead of ~0.8 s.
 - Owner note at ~18:20Z on 12-19: (1) the release needs the 22 API spec tests passing or a clear waiver: all 22 pass
-  on every release commit so far (ab8a44d1adb, 35a9412f66b) and are rerun on each new one; no waiver needed. (2) once
+  on every release commit so far (ab8a44d1adb, 35a9412f66b, 9e3b32d36df) and are rerun on each new one; no waiver needed. (2) once
   speed with proven accuracy is mostly done, spend the remaining time on evals that have a model-card score rather than
   minor improvements or long checks without a reference: added AIME 2026 (card 77.5), MMLU-Pro (77.2) and MMMLU (83.4)
   to the harness (text-only, offline-gradable; LiveCodeBench v6, BBEH and HLE not chosen: code-execution sandbox,
