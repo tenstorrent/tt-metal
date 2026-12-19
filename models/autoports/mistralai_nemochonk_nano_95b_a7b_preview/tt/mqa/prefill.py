@@ -621,7 +621,7 @@ def kchunk_len(Lb: int) -> int:
     lim = int(os.environ.get("NEMOCHONK_MQA_ST_KCHUNK", "131072"))
     if lim <= 0 or Lb <= lim:
         return 0
-    kc = 8192
+    kc = int(os.environ.get("NEMOCHONK_MQA_ST_KC", "8192"))  # debug (test_st_kchunk_diag): the largest key chunk
     while Lb % kc:
         kc //= 2
     assert kc > 2 * TOPK, (Lb, kc)
@@ -739,6 +739,8 @@ def _st_attn_kchunk(mesh, caches, pt, q, qI, wI, Lb, Kc, pos0, valid):
         _free(sc)
         keep = ttnn.logical_and(fin, ge)
         _free(fin, ge)
+        if DEBUG_KEEP is not None:
+            _debug_keep(keep, (pos0, k0), R)
         m0 = ttnn.where(keep, 0.0, -1e30)
         _free(keep)
         mask = ttnn.typecast(m0, ttnn.bfloat16)
