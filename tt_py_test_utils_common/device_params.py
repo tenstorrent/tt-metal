@@ -33,3 +33,85 @@ def get_updated_device_params(device_params):
     new_device_params["dispatch_core_config"] = dispatch_core_config
 
     return new_device_params
+
+
+FABRIC_PARAMS = ("fabric_config", "reliability_mode", "fabric_tensix_config", "fabric_manager", "fabric_router_config")
+
+
+# Must be called before creating the mesh device. Does nothing if fabric_config is not set.
+def apply_fabric_config(
+    fabric_config, reliability_mode=None, fabric_tensix_config=None, fabric_manager=None, fabric_router_config=None
+):
+    import ttnn
+
+    if not fabric_config:
+        return
+    args = [
+        fabric_config,
+        ttnn.FabricReliabilityMode.STRICT_INIT if reliability_mode is None else reliability_mode,
+        None,
+        # Tensix extensions move some fabric router sender channels onto a tensix (mux) kernel.
+        ttnn.FabricTensixConfig.DISABLED if fabric_tensix_config is None else fabric_tensix_config,
+        ttnn.FabricUDMMode.DISABLED,
+        ttnn.FabricManagerMode.DEFAULT if fabric_manager is None else fabric_manager,
+    ]
+    if fabric_router_config is not None:
+        args.append(fabric_router_config)
+    ttnn.set_fabric_config(*args)
+
+
+# Only after apply_fabric_config set a fabric: setting DISABLED without one might be unstable.
+def reset_fabric_config(fabric_config):
+    import ttnn
+
+    if fabric_config:
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+def open_mesh(mesh_shape, device_params):
+    """Set the fabric and open a mesh with device_params, as the mesh_device fixture does. Close it with close_mesh."""
+    import ttnn
+
+    params = get_updated_device_params(device_params)
+    params.pop("require_exact_physical_num_devices", None)
+    fabric = {key: params.pop(key, None) for key in FABRIC_PARAMS}
+    apply_fabric_config(**fabric)
+
+    if not isinstance(mesh_shape, ttnn.MeshShape):
+        mesh_shape = ttnn.MeshShape(*mesh_shape)
+    system_mesh_shape = ttnn._ttnn.multi_device.SystemMeshDescriptor().shape()
+    # Fabric requires every device in the system to be active, so on all-PCIe systems a smaller fabric mesh is opened
+    # as a submesh of the full system mesh. On clusters with remote chips, fast dispatch already opens every chip once a
+    # remote chip is requested.
+    open_as_submesh = (
+        fabric["fabric_config"]
+        and not ttnn.using_distributed_env()
+        and ttnn.get_num_pcie_devices() == ttnn.get_num_devices()
+        and "offset" not in params
+        and "physical_device_ids" not in params
+        and mesh_shape.mesh_size() < system_mesh_shape.mesh_size()
+        and mesh_shape.dims() == system_mesh_shape.dims()
+        and all(mesh_shape[i] <= system_mesh_shape[i] for i in range(mesh_shape.dims()))
+    )
+    if open_as_submesh:
+        parent_mesh_device = ttnn.open_mesh_device(mesh_shape=system_mesh_shape, **params)
+        mesh_device = parent_mesh_device.create_submesh(mesh_shape)
+    else:
+        parent_mesh_device = mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape, **params)
+    mesh_device.opened_parent_mesh_device = parent_mesh_device
+    mesh_device.opened_fabric_config = fabric["fabric_config"]
+    return mesh_device
+
+
+def close_mesh(mesh_device):
+    """Close a mesh from open_mesh, its submeshes and parent, and disable the fabric it set."""
+    import ttnn
+
+    parent_mesh_device, fabric_config = mesh_device.opened_parent_mesh_device, mesh_device.opened_fabric_config
+    del mesh_device.opened_parent_mesh_device, mesh_device.opened_fabric_config
+    for submesh in mesh_device.get_submeshes():
+        ttnn.close_mesh_device(submesh)
+    if parent_mesh_device is not mesh_device:
+        ttnn.close_mesh_device(mesh_device)
+    ttnn.close_mesh_device(parent_mesh_device)
+    reset_fabric_config(fabric_config)

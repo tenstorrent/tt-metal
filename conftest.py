@@ -22,7 +22,13 @@ from models.common.ci_failure import DeterministicFailure, record_deterministic_
 from models.demos.utils.trace_region_sizes import TRACE_MODEL_KEY_PARAM, resolve_trace_region_size
 from models.ttt_compat.demo.trace_region_config import get_logical_sku, get_supported_trace_region_size
 from tests.scripts.common import run_process_and_get_result
-from tt_py_test_utils_common.device_params import get_updated_device_params
+from tt_py_test_utils_common.device_params import (
+    apply_fabric_config,
+    close_mesh,
+    get_updated_device_params,
+    open_mesh,
+    reset_fabric_config,
+)
 
 # Constants for device configurations
 SIX_U_NUM_PCIE_DEVICES = 32
@@ -486,10 +492,7 @@ def device(request, device_params):
 # Temporarily require previous state to be passed in as even setting it to DISABLED might be unstable
 # This is to ensure that we don't propagate the instability to the rest of CI
 def reset_fabric(fabric_config):
-    import ttnn
-
-    if fabric_config:
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+    reset_fabric_config(fabric_config)
 
 
 # Set fabric config to passed in value
@@ -498,51 +501,21 @@ def reset_fabric(fabric_config):
 def set_fabric(
     fabric_config, reliability_mode=None, fabric_tensix_config=None, fabric_manager=None, fabric_router_config=None
 ):
+    if fabric_config:
+        skip_fabric_payload_over_arch_max(fabric_router_config)
+    apply_fabric_config(fabric_config, reliability_mode, fabric_tensix_config, fabric_manager, fabric_router_config)
+
+
+def skip_fabric_payload_over_arch_max(fabric_router_config):
     import ttnn
 
-    # If fabric_config is not None, set it to fabric_config
-    if fabric_config:
-        if reliability_mode is None:
-            reliability_mode = ttnn.FabricReliabilityMode.STRICT_INIT
-
-        # Apply default logic for fabric_tensix_config,
-        # fabric_tensix_config is used for enabling tensix extensions for the fabric router,
-        # some sender channels in the fabric router are moved to the fabric tensix extension
-        # (currently the extension is mux kernel, can have other kernels in future as well).
-        if fabric_tensix_config is None:
-            fabric_tensix_config = get_default_fabric_tensix_config()
-
-        if fabric_manager is None:
-            fabric_manager = ttnn.FabricManagerMode.DEFAULT
-
-        if fabric_router_config is not None:
-            requested_payload = fabric_router_config.max_packet_payload_size_bytes
-            arch_max_payload = MAX_FABRIC_PACKET_PAYLOAD_SIZE_BYTES.get(ttnn.get_arch_name())
-            if requested_payload is not None and arch_max_payload is not None and requested_payload > arch_max_payload:
-                pytest.skip(
-                    f"Test requests a fabric packet payload of {requested_payload} B, more than the "
-                    f"{arch_max_payload} B maximum on {ttnn.get_arch_name()}. Test not applicable for machine"
-                )
-
-        # Build kwargs for set_fabric_config, only include fabric_router_config if provided
-        if fabric_router_config is not None:
-            ttnn.set_fabric_config(
-                fabric_config,
-                reliability_mode,
-                None,
-                fabric_tensix_config,
-                ttnn.FabricUDMMode.DISABLED,
-                fabric_manager,
-                fabric_router_config,
-            )
-        else:
-            ttnn.set_fabric_config(
-                fabric_config,
-                reliability_mode,
-                None,
-                fabric_tensix_config,
-                ttnn.FabricUDMMode.DISABLED,
-                fabric_manager,
+    if fabric_router_config is not None:
+        requested_payload = fabric_router_config.max_packet_payload_size_bytes
+        arch_max_payload = MAX_FABRIC_PACKET_PAYLOAD_SIZE_BYTES.get(ttnn.get_arch_name())
+        if requested_payload is not None and arch_max_payload is not None and requested_payload > arch_max_payload:
+            pytest.skip(
+                f"Test requests a fabric packet payload of {requested_payload} B, more than the "
+                f"{arch_max_payload} B maximum on {ttnn.get_arch_name()}. Test not applicable for machine"
             )
 
 
@@ -554,13 +527,6 @@ def skip_fabric_on_one_chip(fabric_config):
     num_devices = ttnn.get_num_devices()
     if fabric_config not in (None, ttnn.FabricConfig.DISABLED) and num_devices < 2 and not ttnn.using_distributed_env():
         pytest.skip(f"{fabric_config} needs at least 2 chips, but this machine has {num_devices}")
-
-
-def get_default_fabric_tensix_config():
-    import ttnn
-
-    # Default to DISABLED for all architectures
-    return ttnn.FabricTensixConfig.DISABLED
 
 
 @pytest.fixture(scope="function")
@@ -665,33 +631,11 @@ def mesh_device(request, silicon_arch_name, device_params):
         else:
             device_params["trace_region_size"] = override_trace_region_size
 
-    updated_device_params = get_updated_device_params(device_params)
-    updated_device_params.pop("require_exact_physical_num_devices", False)
-    fabric_config = updated_device_params.pop("fabric_config", None)
-    fabric_tensix_config = updated_device_params.pop("fabric_tensix_config", None)
-    reliability_mode = updated_device_params.pop("reliability_mode", None)
-    fabric_manager = updated_device_params.pop("fabric_manager", None)
-    fabric_router_config = updated_device_params.pop("fabric_router_config", None)
+    fabric_config = device_params.get("fabric_config")
     skip_fabric_on_one_chip(fabric_config)
-    set_fabric(fabric_config, reliability_mode, fabric_tensix_config, fabric_manager, fabric_router_config)
-    # Fabric requires every device in the system to be active, so on all-PCIe systems a smaller fabric mesh is opened
-    # as a submesh of the full system mesh. On clusters with remote chips, fast dispatch already opens every chip once a
-    # remote chip is requested.
-    open_as_submesh = (
-        fabric_config
-        and not ttnn.using_distributed_env()
-        and ttnn.get_num_pcie_devices() == ttnn.get_num_devices()
-        and "offset" not in updated_device_params
-        and "physical_device_ids" not in updated_device_params
-        and mesh_shape.mesh_size() < system_mesh_shape.mesh_size()
-        and mesh_shape.dims() == system_mesh_shape.dims()
-        and all(mesh_shape[i] <= system_mesh_shape[i] for i in range(mesh_shape.dims()))
-    )
-    if open_as_submesh:
-        parent_mesh_device = ttnn.open_mesh_device(mesh_shape=system_mesh_shape, **updated_device_params)
-        mesh_device = parent_mesh_device.create_submesh(mesh_shape)
-    else:
-        parent_mesh_device = mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape, **updated_device_params)
+    if fabric_config:
+        skip_fabric_payload_over_arch_max(device_params.get("fabric_router_config"))
+    mesh_device = open_mesh(mesh_shape, device_params)
 
     from tests.tests_common.cache_entries_counter import CacheEntriesCounter
 
@@ -700,14 +644,8 @@ def mesh_device(request, silicon_arch_name, device_params):
     logger.debug(f"multidevice with {mesh_device.get_num_devices()} devices is created")
     yield mesh_device
 
-    for submesh in mesh_device.get_submeshes():
-        ttnn.close_mesh_device(submesh)
-
-    if parent_mesh_device is not mesh_device:
-        ttnn.close_mesh_device(mesh_device)
-    ttnn.close_mesh_device(parent_mesh_device)
-    reset_fabric(fabric_config)
-    del mesh_device, parent_mesh_device
+    close_mesh(mesh_device)
+    del mesh_device
 
 
 @pytest.fixture(scope="function")

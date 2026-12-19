@@ -10,6 +10,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
 import ttnn
+from tt_py_test_utils_common.device_params import close_mesh, open_mesh
 
 from ..utils.tracing import Tracer
 from .residency import Residency
@@ -179,6 +180,21 @@ class PipelineAPIMixin:
         Every key must be a parameter of the function the config is passed to.
         """
         raise NotImplementedError(f"{cls.__name__} must define get_pipeline_config")
+
+    @classmethod
+    def open_mesh_device(
+        cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None, **overrides
+    ) -> ttnn.MeshDevice:
+        """Set the fabric and open a mesh with `get_device_params(mesh_shape, pipeline_config, **overrides)`.
+
+        Pass `create_pipeline` the same `pipeline_config`, so the fabric matches its topology.
+        """
+        return open_mesh(mesh_shape, cls.get_device_params(mesh_shape, pipeline_config, **overrides))
+
+    @classmethod
+    def close_mesh_device(cls, mesh_device: ttnn.MeshDevice) -> None:
+        """Close a mesh from `open_mesh_device` and disable the fabric it set."""
+        close_mesh(mesh_device)
 
     @cached_property
     def residency(self) -> Residency:
