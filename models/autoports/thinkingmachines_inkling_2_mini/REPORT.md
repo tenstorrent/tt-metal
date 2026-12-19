@@ -1,4 +1,4 @@
-Current item: test signed routing with twelve ordered visits and one compact input load | started 2026-12-19 05:24:14 UTC | next: compare ordinary routing with and without late projection corrections | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
+Current item: measure the precision contribution of late control and output projections | started 2026-12-19 05:25:41 UTC | next: verify the full hybrid pool and native PACK expansion | latest B1 32768 DRAM utilization: 36.41% mixed at 3b861876e8d, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -3480,3 +3480,9 @@ The staged benchmark parser passed all eight length selections, the 32K suffix r
 The signed expert run 903cee81fd matched all 60 launches on raw products, routes and scales at B2–16, including the last controller visit. Independent low products reduced median stage time by 174/271/355/535 µs for B2/4/8/16. Board time .014 h. The concurrent 48fd816b242 attention test reduced local compact 32768+2048 from ~4.92 to 3.00 ms by staging compact inputs once, with exact agreement including the irregular tail. At 20 local compact visits over 16 chunks this could save .61 s at 32K. The separate vector update did not improve the final global chunk, so omit it.
 
 **Signed router and twelve ordered visits.** Estimate .015 h setup + .09 device h. Isolate whether improving the precision of the earliest expert sums also helps with the signed routing transform. Test with and without the two late projection corrections. Compare to both ordinary router sweeps. Use direct low products and one-time local staging to measure the combined timing.
+
+The signed comparison is queued at the revision recorded in the job ledger. Setup .015 h.
+
+**HTTP comparison.** Estimate .05 h. The prior and proposed generators have different arithmetic. Keep every same-build assertion on seeds, solo control, cold prefix, cache reuse and repeated calls, then compare recorded free-running IDs with the earlier accepted engine. A token change alters later inputs, including the two 30K continuations. Record the exact common prefix for each comparable request, with an independent teacher-forced trajectory score for the entire SWE comparison.
+
+The cross-precision HTTP report at tools/greedy_report.py checked all 21460 token IDs of 13 distinct requests on the earlier accepted build. Synthetic changes of the last token, parent output and continuation input produced the expected common prefix counts. All seven perturbed checks were rejected, including changed seeds, lengths, same-build repeat, solo and continuation mismatches. .016 h setup and test.
