@@ -79,18 +79,27 @@ class WideGenerator(Generator):
 def feedback(model, rows):
     g = model.generator
     active = torch.arange(BATCH - 1, -1, -(BATCH // rows)).flip(0)
-    pages = torch.zeros(BATCH, GROUPS, CONTEXT // BLOCK, dtype=torch.int32)
-    pages[active, :, :2] = torch.arange(BLOCKS - 2 * rows * GROUPS, BLOCKS, dtype=torch.int32).reshape(rows, GROUPS, 2)
-    tables = list(pages.unbind(1)) * BUFFER_COUNT
-    kw = dict(kv_cache=model.cache, page_table=tables[0], page_tables_per_layer=tables, enable_trace=True)
-    ids = torch.zeros(BATCH, 1, dtype=torch.int32)
     positions = torch.full((BATCH,), -1, dtype=torch.int32)
     positions[active] = BLOCK - 1
-    for slot in active.tolist():
-        prompt = torch.arange(BLOCK - 1, dtype=torch.int32) + slot * BLOCK
-        output = g.sequence.forward(prompt, 0, pages[slot], g.prefill_plan, g.prefill_out)
-        assert output.shape == (1, VOCAB) and torch.isfinite(output).all()
-        ids[slot] = output.argmax(-1)
+
+    def prepare(end):
+        pages = torch.zeros(BATCH, GROUPS, CONTEXT // BLOCK, dtype=torch.int32)
+        pages[active, :, :2] = torch.arange(end - 2 * rows * GROUPS, end, dtype=torch.int32).reshape(rows, GROUPS, 2)
+        tables = list(pages.unbind(1)) * BUFFER_COUNT
+        kw = dict(kv_cache=model.cache, page_table=tables[0], page_tables_per_layer=tables, enable_trace=True)
+        logits = []
+        for slot in active.tolist():
+            prompt = torch.arange(BLOCK - 1, dtype=torch.int32) + slot * BLOCK
+            output = g.sequence.forward(prompt, 0, pages[slot], g.prefill_plan, g.prefill_out)
+            assert output.shape == (1, VOCAB) and torch.isfinite(output).all()
+            logits.append(output.clone())
+        return pages, kw, torch.cat(logits)
+
+    # Each page stores only three previous raw projections. The first
+    # decode at 127 overwrites 124, so it cannot be replayed on that page.
+    history, kw, initial = prepare(BLOCKS - 2 * rows * GROUPS)
+    ids = torch.zeros(BATCH, 1, dtype=torch.int32)
+    ids[active] = initial.argmax(-1, keepdim=True).int()
     expected = []
     tokens = ids
     pos = positions.clone()
@@ -104,6 +113,10 @@ def feedback(model, rows):
 
     # The second page becomes available only after the last position on
     # the first page. Submit all three steps before waiting for any output.
+    pages, kw, restored = prepare(BLOCKS)
+    assert history.max() < pages[active, :, :2].min()
+    torch.testing.assert_close(restored, initial, atol=0, rtol=0)
+    print("independent prefixes exact", rows, flush=True)
     second = pages[:, :, 1].clone()
     pages[:, :, 1] = 0
     params = SimpleNamespace(temperature=[0.0] * BATCH, top_k=[1] * BATCH, top_p=[1.0] * BATCH, seed=[7] * BATCH)
