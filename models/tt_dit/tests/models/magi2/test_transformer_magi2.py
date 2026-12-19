@@ -905,6 +905,7 @@ def test_mhc_speed(mesh_device):
             xs, hps, n, hr, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, skc, norm._weight_bcast(),
             inv_dim=1.0 / c, norm_eps=norm.eps)
     grid = mesh_device.compute_with_storage_grid_size()
+    calls = 4 if os.environ.get("TTNN_OP_PROFILER") else 20  # the kernels' profiler zones fill the device log fast
     marker = put(torch.zeros(32, 32))
     for name, fn in cases.items():
         ttnn.add(marker, marker)  # a case boundary in a device profile (refs/job/mhc_prof.py)
@@ -913,11 +914,11 @@ def test_mhc_speed(mesh_device):
         ttnn.synchronize_device(mesh_device)
         del outs
         t0 = time.perf_counter()
-        for _ in range(20):
+        for _ in range(calls):
             outs = fn()
             del outs
         ttnn.synchronize_device(mesh_device)
-        logger.info(f"MHC SPEED {name}: {(time.perf_counter() - t0) / 20 * 1e6:.1f} us per call (grid {grid.x}x{grid.y})")
+        logger.info(f"MHC SPEED {name}: {(time.perf_counter() - t0) / calls * 1e6:.1f} us per call (grid {grid.x}x{grid.y})")
     ttnn.add(marker, marker)
     if os.environ.get("TTNN_OP_PROFILER"):
         ttnn.synchronize_device(mesh_device)
