@@ -1662,7 +1662,7 @@ class TestUnsupportedCases:
         torch_t = random_torch_tensor(ttnn.bfloat16, shape)
         ttnn_t = ttnn.from_torch(torch_t, layout=ttnn.TILE_LAYOUT, device=device, dtype=ttnn.bfloat16)
 
-        with expect_error(RuntimeError, r"Index is out of bounds for the rank"):
+        with expect_error(RuntimeError, r"Index 4 is out of range for a shape of rank 4"):
             ttnn.concat([ttnn_t, ttnn_t], dim=4)
 
     def test_optional_output_tensor_unsupported(self, device, expect_error):
