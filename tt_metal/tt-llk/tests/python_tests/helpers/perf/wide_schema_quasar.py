@@ -78,6 +78,7 @@ DB_SCHEMA = [
     Column("c_dimm", "int64", True, "configuration"),
     Column("chunk_base", "int64", True, "configuration"),
     Column("chunk_base_mode", "string", True, "configuration"),
+    Column("copy_block", "bool", True, "configuration"),
     Column("core_id", "int64", True, "configuration"),
     Column("data_copy_type", "string", True, "configuration"),
     Column("dest_sync", "string", True, "configuration"),

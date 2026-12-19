@@ -56,6 +56,7 @@ from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_INDEX,
     DEST_SYNC,
+    ELTWISE_BCAST_HIFI_INIT,
     LOOP_FACTOR,
     MATH_OP,
     NUM_FACES,
@@ -1771,6 +1772,7 @@ def _run_quant(
     loop_factor=1,
     is_perf=False,
     perf_report=None,
+    bcast_hifi_init=None,
 ):
     src0_idx, src1_idx, dst_idx = tile_indices
     dest_acc = DestAccumulation.Yes  # all quant endpoints are 32-bit
@@ -1867,7 +1869,12 @@ def _run_quant(
             TYPECAST_FORMATS(),
             SFPU_BCAST_DIM(BroadcastType.None_),
             VECTOR_MODE(),
-        ],
+        ]
+        + (
+            [compile_only(ELTWISE_BCAST_HIFI_INIT(bcast_hifi_init))]
+            if bcast_hifi_init
+            else []
+        ),
         "runtimes": [
             TILE_COUNT(tile_cnt),
             NUM_FACES(num_faces),
@@ -1955,6 +1962,30 @@ def test_eltwise_binary_sfpu_quant_quasar(
         is_perf=is_perf,
         perf_report=perf_report,
     )
+
+
+# A HiFi3 Float32 Elwmul broadcast init after the SFPU init, before the SFPU calculate. The broadcast schedule records
+# its replay body at the top of bank 0 so that the quant body recorded from slot 0 upwards survives it: scalar (15 slots,
+# 16 to 30) with requant (6 to 14), row (two slots, 29 and 30) with quant (0 to 5). Dequant (15 to 18) overlaps the scalar schedule.
+@pytest.mark.quasar
+@parametrize(
+    mathop=[MathOperation.SfpuRequant, MathOperation.SfpuQuant],
+    bcast_hifi_init=lambda mathop: [
+        (
+            BroadcastType.Scalar
+            if mathop == MathOperation.SfpuRequant
+            else BroadcastType.Row
+        )
+    ],
+    tile_indices=runtime([DEFAULT_SFPU_BINARY_TILE_INDICES]),
+)
+def test_eltwise_binary_sfpu_quant_after_bcast_hifi_init_quasar(
+    mathop,
+    bcast_hifi_init,
+    tile_indices,
+):
+    """Quant or requant as the Compute API runs it, with a HiFi3 Elwmul broadcast init between the SFPU init and its calculate."""
+    _run_quant(mathop, tile_indices, False, bcast_hifi_init=bcast_hifi_init)
 
 
 # ===========================================================================
