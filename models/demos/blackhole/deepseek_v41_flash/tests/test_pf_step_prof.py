@@ -91,6 +91,7 @@ class Book:
         self.rec = None
         self.depth = 0
         self.keys = []  # (step tag, P chunk trace key or None, captured)
+        self.keylog = []  # (PF_KEYLOG) every key decision / tap arm / carry-ids refusal
 
     def install(self):
         if REC:
@@ -158,12 +159,34 @@ class Book:
         f_key = RA.DS41PrefillRuntime._ptrace_key
 
         def key_w(rt, *a, **k):
+            w0 = dict(getattr(rt, "ptrace_why", {}) or {})
             key = f_key(rt, *a, **k)
             ts = getattr(rt, "ptraces", None)
             book.keys.append((book.tag, str(key), bool(key is not None and ts is not None and key in ts.traces)))
+            if os.environ.get("PF_KEYLOG", "0") == "1":  # (every chunk's key at boot and after: start, end, key, why)
+                w1 = dict(getattr(rt, "ptrace_why", {}) or {})
+                why = [x for x in w1 if w1[x] != w0.get(x, 0)]
+                book.keylog.append((book.tag, int(a[1]), int(a[2]), str(a[3]), str(key), why))
             return key
 
         RA.DS41PrefillRuntime._ptrace_key = key_w
+        f_arm = PW.PoneBackend.tap_arm
+
+        def arm_w(be, user, at):
+            ok = f_arm(be, user, at)
+            book.keylog.append((book.tag, "tap_arm", int(user), int(at), bool(ok)))
+            return ok
+
+        PW.PoneBackend.tap_arm = arm_w
+        f_pre = RA._prewrite_carry_ids
+
+        def pre_w(st, start, reads):
+            why = f_pre(st, start, reads)
+            if why is not None:
+                book.keylog.append((book.tag, "prewrite_refused", int(start), str(why)))
+            return why
+
+        RA._prewrite_carry_ids = pre_w
 
 
 BOOK = Book()
@@ -408,6 +431,8 @@ def test_pf_step_prof(mesh_device):
             open(os.path.join(OUT, "meta.json"), "w"),
             indent=1,
         )
+        if BOOK.keylog:
+            json.dump(BOOK.keylog, open(os.path.join(OUT, "keylog.json"), "w"))
         if BOOK.rec is not None:
             json.dump(dict(rows=BOOK.rec.rows, marks=BOOK.rec.marks), open(os.path.join(OUT, "oprows.json"), "w"))
         _log(f"PF_DONE steps {len(d.steps)} replays {len(BOOK.replays)} rows {len(BOOK.rec.rows) if BOOK.rec else 0}")
