@@ -16803,7 +16803,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   in <= 1 KiB pieces, the row multicast, the addcmul reads), which choose_workers does not count (its shared-link check
   covers the RX doors' links only). The term (the 2D program's NoC1 flows in the sender NoC's max-min fill, capped at
   bytes per call / t_matmul) is owned by GCL8 (GCL6's formulation, the same mechanism as GCL6-1's q_gdn_out); GCL5
-  verifies this cell on the Galaxy when it lands.
+  verifies this cell on the Galaxy when it lands (the M1 price: release blocker, target B >= A + ~52 us on this cell).
+  Open (GCL5-FB-2): offline vs device contour agreement. The offline harness (scratchpad krn, contour=<file>) loads a
+  die's cached contour, but the jobs found no contour file under their AMM_CACHE_DIR (/tmp/g5_amm_new on a09u14): the
+  dies' calibrated contours the device planner used are not yet captured, so the harness still plans this cell with
+  its static 75 W Galaxy contour (6 x 8 everywhere) where the device ranks 12 x 8 first for bf8 and s != 1.
 
 ## 5. Contradictions between sources (latest state)
 
