@@ -56,6 +56,8 @@ void bind_transpose(nb::module_& mod) {
                 TILE tensors must use 32x32 tiles, except in a transpose that keeps the input's memory configuration and
                 whose ``dim1`` and ``dim2`` name the same dimension or two size-1 dimensions before the last two.
 
+                On Quasar, input values can't be ``BFLOAT8_B``, ``BFLOAT4_B`` or ``UINT32``.
+
                 On Quasar, ``BFLOAT16`` input values must not be NaN when ``dim1`` or ``dim2`` is the last dimension, and
                 ``-0.0`` can come out as ``0.0``.
 

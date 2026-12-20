@@ -33,6 +33,20 @@ _SHAPES_AND_DIM_PAIRS = [
 _BLOCK_FLOATS = (ttnn.bfloat8_b, ttnn.bfloat4_b)
 
 
+def _docstring_quasar_excluded_dtypes():
+    """The dtypes the ttnn.transpose docstring rules out on Quasar, from its sentence "On Quasar, input values can't be
+    ``<DTYPE>``, ``<DTYPE>`` or ``<DTYPE>``.". Fails the test if the sentence isn't there or names an unknown dtype."""
+    doc = " ".join(ttnn.transpose.__doc__.split())
+    match = re.search(r"On Quasar, input values can't be (.+?)\.", doc)
+    if not match:
+        pytest.fail('no "On Quasar, input values can\'t be ..." sentence in the ttnn.transpose docstring')
+    names = re.findall(r"``(\w+)``", match.group(1))
+    dtypes = {getattr(ttnn.DataType, name, None) for name in names}
+    if not names or not all(isinstance(dtype, ttnn.DataType) for dtype in dtypes):
+        pytest.fail(f"not a list of ttnn.DataType names in the ttnn.transpose Quasar sentence: {match.group(1)!r}")
+    return dtypes
+
+
 def _one_exponent_input(shape):
     """Values in +-[1, 2). They share one exponent, so block-float values that move into another block come back
     exactly."""
@@ -96,7 +110,7 @@ def _docstring_sharded_params():
 @pytest.mark.parametrize("shape, dims", _SHAPES_AND_DIM_PAIRS)
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.transpose))
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.transpose))
-def test_transpose_docstring_supported_inputs(dtype, layout, buffer_type, shape, dims, device):
+def test_transpose_docstring_supported_inputs(dtype, layout, buffer_type, shape, dims, device, expect_error):
     """Runs every dtype, layout and interleaved buffer type the ttnn.transpose docstring lists, swapping each pair of
     dims of a tile-aligned rank-4 tensor, of a rank-4 tensor with last dims 33 and 40, and of such a rank-3 tensor.
     The rank-3 case covers the docstring's rank rule for ``BFLOAT8_B`` and ``BFLOAT4_B``.
@@ -106,6 +120,8 @@ def test_transpose_docstring_supported_inputs(dtype, layout, buffer_type, shape,
     padding that the transpose exposes on a TILE output (new rows when the second-to-last dim is swapped, new columns
     when the last one is) holds it for the dtypes the docstring's ``pad_value`` line names, and a ROW_MAJOR output has
     no padding.
+
+    On Quasar, a dtype the docstring's Quasar sentence rules out must raise.
     """
     check_readable(dtype, layout, buffer_type)
     pad_value_dtypes = _docstring_pad_value_dtypes()
@@ -121,6 +137,10 @@ def test_transpose_docstring_supported_inputs(dtype, layout, buffer_type, shape,
     else:
         x = full_range_input(shape, dtype, nan=not last_dim_bfloat16, negative_zero=not last_dim_bfloat16)
     input_tensor = ttnn.from_torch(x, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
+    if is_quasar() and dtype in _docstring_quasar_excluded_dtypes():
+        with expect_error(RuntimeError, "not supported on architecture quasar"):
+            ttnn.transpose(input_tensor, *dims)
+        return
     expected = ttnn.to_torch(input_tensor).transpose(*dims)
 
     output = ttnn.transpose(input_tensor, *dims)
