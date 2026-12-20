@@ -6381,6 +6381,15 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     if (kw.l1b && !v_tt2 && !v_in && 2 * pcn * ibw > 16) {
                         continue;
                     }
+                    // PV3 (DESIGN 2.102): one batch per core in at most two K blocks gives the pipe nothing to read
+                    // ahead of. One block reads as TT2 at the same ibw. With two, block 1's reads go out right after
+                    // block 0's (its slot is free), so the pipe reads what TT2 reads at twice the ibw in one block,
+                    // and adds a K split: the last block's partials reload after the last block lands (296-332
+                    // unpacker cycles at one tile, 413 at two; Galaxy 298508 zones). TT2 at 2 ibw is a candidate
+                    // under the same in-flight limit (2 pcn ibw <= 16), so the pipe is dominated there
+                    if (kw.l1b && !v_tt2 && !v_in && q == 1 && nb <= 2) {
+                        continue;
+                    }
                     const int64_t s1 = v_in ? 0 : (v_tt2 ? std::min<int64_t>(s0, 2) : s0);
                     const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s1 * w_tb) +
                                       double(Mt * pcn) * (ocb + 4096.0);
