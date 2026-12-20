@@ -1,4 +1,4 @@
-Current item: verify the final tables, floor arithmetic, branch limits and costs | started 2026-12-20 15:19:48 UTC | next: close the 48 hour run | latest B1 32768 DRAM utilization: 37.45% default repeat at 67f1856b425, 37.50% full sweep, 40.00% optional B1
+Current item: close the 48 hour run and capture final cost | started 2026-12-20 15:21:39 UTC | next: none | latest B1 32768 DRAM utilization: 37.45% default repeat at 67f1856b425, 37.50% full sweep, 40.00% optional B1
 
 # Inkling 2 Mini on QB2
 
@@ -167,24 +167,24 @@ P = passed, F = failed. Each column covers one revision that completed the 22-ca
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 15:20:45 UTC
+## Run cost at 2026-12-20 15:21:39 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,418.3494 API-equivalent · 2,664,862,399 tokens
+$1,418.6453 API-equivalent · 2,665,306,259 tokens
 
-47.9707 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+47.9858 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2648960734 | 2627856354 | 0 | 4916946 | 2653877680 | 1416.6554 | 153.2591 |
+| gpt-6.3-astra | 2649402505 | 2628293429 | 0 | 4919035 | 2654321540 | 1416.9514 | 153.2741 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2659883430 | 2638495479 | 0 | 4978969 | 2664862399 | 1418.3494 | 47.9707 |
+| Total (elapsed) | 2660325201 | 2638932554 | 0 | 4981058 | 2665306259 | 1418.6453 | 47.9858 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1151811643 | 1143223503 | 0 | 1941081 | 1153752724 | 603.6378 | 47.9707 |
+| main | 1152253414 | 1143660578 | 0 | 1943170 | 1154196584 | 603.9337 | 47.9858 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -194,7 +194,7 @@ $1,418.3494 API-equivalent · 2,664,862,399 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2659883430 | 2638495479 | 0 | 4978969 | 2664862399 | 1418.3494 | 47.9707 |
+| Total (elapsed) | 2660325201 | 2638932554 | 0 | 4981058 | 2665306259 | 1418.6453 | 47.9858 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -707,8 +707,8 @@ $1,418.3494 API-equivalent · 2,664,862,399 tokens
 | measure ranks and score errors for 32K disagreements on saved adapter logits | 449332 | 440175 | 0 | 1955 | 451287 | 0.3275 | 0.0192 |
 | compare 32K errors across arithmetic variants and reconcile device records | 379411 | 370598 | 0 | 2105 | 381516 | 0.3029 | 0.0152 |
 | make the long-context rank and KL audit reproducible and test it | 431725 | 426073 | 0 | 2941 | 434666 | 0.3333 | 0.0233 |
-| verify the final tables, floor arithmetic, branch limits and costs | 407176 | 400478 | 0 | 1886 | 409062 | 0.2892 | 0.0156 |
-| Total (elapsed) | 2659883430 | 2638495479 | 0 | 4978969 | 2664862399 | 1418.3494 | 47.9707 |
+| verify the final tables, floor arithmetic, branch limits and costs | 848947 | 837553 | 0 | 3975 | 852922 | 0.5852 | 0.0307 |
+| Total (elapsed) | 2660325201 | 2638932554 | 0 | 4981058 | 2665306259 | 1418.6453 | 47.9858 |
 
 <!-- /measured-costs -->
 
@@ -3127,3 +3127,9 @@ The three counts and mean KL values reproduced to within 1e−9. All 165 guarded
 The [ledger](DEVICE_RUNS.md) covers 518 nonoverlapping jobs on 390 distinct local revisions, all in the branch history. All 518 local logs are present. Command time was 46.5814 h. Exit 0 accounts for 398 jobs (29.9006 h), exit 1 for 105 (16.0638 h), exit 2 for two (.0018 h) and signal 9 for 13 (.6152 h). In particular [SWE-100](#swe-100-audited-at-70c002d4a37) alone used 14.2109 h of the exit 1 group. Its server exited cleanly. The evaluation runner flagged the ungraded trial. The ledger preserves that status. Remaining estimates for final cross-checks and cost capture are .05 h.
 
 Recomputed all 55 decode percentages from the published times and DRAM floors, all four prefill percentages from [useful MAC counts](tt/roofline.py), and 56 prefill stage gaps. All match to reporting precision. The 13 HTTP points reconcile to 2,291 decode steps, all device sampled. The one-user first-token floor ratios and the user-to-total rate conversions agree within rounding. All local Markdown targets resolved and the run specification matches the input byte for byte.
+
+### Closing checks
+
+The new speed summary matches the underlying device and HTTP tables, including the distinct legal end positions. Reran all **165 CPU tests** from the checkout root at 9089ecad3be with the import guard, 4.195 s, all passed. Regenerating the device ledger gave byte-identical output. The prepared plugin HEAD is unchanged, the Metal diff outside this model directory is empty, and no weights, generated logits or local job logs are in the commit set. No push or release actions. Scope and floor review .029 h. Allow .02 h for the last ledger capture. In all cases the per-item time from the run cost script includes overlapping work.
+
+**Decision at the budget limit.** Keep the evaluated default, including the precision corrections. The service is functional. The remaining 32K accuracy, default decode bandwidth, first-token latency and benchmark gaps preclude release sign-off. The [release assessment](#release-assessment) lists the limits and the [evaluation summary](#evaluation-summary) separates the available comparisons from unavailable scores. The 48-hour window ends at 2026-12-20 15:22:31 UTC. The timestamped cost snapshot excludes the closing seconds needed to commit and verify that snapshot and the final reply.
