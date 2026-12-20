@@ -411,9 +411,7 @@ def test_a_version_6_transpose_dest_baseline_matches_the_tile_form(tmp_path):
     # A v6 baseline has no transpose_block column: its points ran one transpose_tile per tile.
     baseline = [_transpose_block_csv(tmp_path, "b", [])]
     current = [
-        _transpose_block_csv(
-            tmp_path, "c", [False, True], tile_loop=_TILE_LOOP * 1.5
-        )
+        _transpose_block_csv(tmp_path, "c", [False, True], tile_loop=_TILE_LOOP * 1.5)
     ]
 
     result = compare_runs(current, baseline)
