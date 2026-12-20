@@ -743,8 +743,10 @@ Mm2dProgram build_mm2d_program(
     const uint32_t ta_tb = hw::dt_tile_bytes(epi.tadt, 32), tb_tb = hw::dt_tile_bytes(epi.tbdt, 32);
     const uint32_t tb_tiles = epi.tern_brow ? pcn : pcm * pcn;
     const uint32_t tern_cb_b = tern ? pcm * pcn * ta_tb + tb_tiles * tb_tb + (bias ? 0 : sh * sw * 4096) : 0;
+    // NAT22-2 (DESIGN.md 2.99): a row-major output's CB 4 subblock row beside CB_RM (cost2d Cfg::rm_cb)
+    const uint32_t rm_cb_b = epi.rm ? sh * (nsw * sw / q) * out_tb : 0;
     if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096 * tw / 32) +
-                              pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b + tern_cb_b >
+                              pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b + tern_cb_b + rm_cb_b >
                           c.cb_budget)) {  // + the output CB's padded slots (VOC) (NAT8: cost2d out_l1's partials tile)
         nslot0 = dbuf;
     }
