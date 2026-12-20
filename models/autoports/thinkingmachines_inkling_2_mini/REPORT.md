@@ -1,4 +1,4 @@
-Current item: measure the twelve GraphWalks BFS requests | started 2026-12-20 09:36:07 UTC | next: ARC numerical checks and the paired low-effort comparison | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: measure GraphWalks and make all CPU validation reproducible | started 2026-12-20 09:37:10 UTC | next: complete GraphWalks then compare the captured ARC turns | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2759,3 +2759,7 @@ Interim triage at four of eight. The first, third and fourth runs stopped with e
 Elapsed 1.92756 h vs 1.5–2.4 h estimated. Serial requests, 3,488,884 input tokens (315,883–572,682, no reuse), 58,262 generated. TTFT 601.429 s engine, 601.613 s client. Inter-token rate 27.38 tokens/s for the active user, client 27.40. Total 8.40 tokens/s over wall time. Host sampling 0/58,256 steps. 1,708 prefill calls took 4,799.65 s, 69.28% of calibrated model time. 58,248 resident intervals averaged 36.510 ms vs 36.531 ms calibrated. The −.020 ms difference is within calibration uncertainty. Counts agree with server metrics.
 
 [Protocol](evals/README.md#mrcr-v2) uses the corrected public MRCR set, one item per source-length octile with each target ordinal represented once. The benchmark bin uses o200k_base prompt plus answer. The model uses the checkpoint tokenizer and template, an 8,192-token generation limit including high effort reasoning and one sample with temperature and top-p 1. Card row selection, effort, budget, sample averaging, exact template and sampling equivalence are unconfirmed. The omissions affect this score substantially. No credit assigned for partial reasoning.
+
+### CPU validation entry point
+
+Expose the same guarded host validation used throughout development, including free functions and the mock streaming evaluator. Estimate .05 h. Restrict documentation to actual entry points, remove superseded pre-run statements in the evaluation guide and check relative Markdown references.

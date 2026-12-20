@@ -42,20 +42,10 @@ The runtime reserves 192 MiB per chip for traces. The device benchmark captures 
 
 ## CPU checks
 
-From the checkout root in the same Python environment, use these entry points to avoid loading device fixtures.
+From the checkout root in the same Python environment, run the complete CPU suite in a fresh process. It discovers the model, reference, evaluator and server checks and blocks imports of device modules. It includes mocked HTTP tests. No mesh or checkpoint is required for these checks.
 
 ```bash
-model=models.autoports.thinkingmachines_inkling_2_mini
-directory=models/autoports/thinkingmachines_inkling_2_mini
-export OMP_NUM_THREADS=2
-modules=("$model.reference.test_reference")
-for test_path in "$directory"/tests/test_*.py; do
-    filename=${test_path##*/}
-    modules+=("$model.tests.${filename%.py}")
-done
-python -m unittest "${modules[@]}"
-python -m "$model.tt.attention.test_byte_kv"
-(cd "$directory/evals" && python -m unittest test_offline)
+OMP_NUM_THREADS=2 python -m models.autoports.thinkingmachines_inkling_2_mini.tools.host_checks
 ```
 
 ## Device validation
