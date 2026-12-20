@@ -22,14 +22,19 @@ def free(output) -> None:
             free(getattr(output, f.name))
 
 
-def time_untraced(step, sync):
+def time_untraced(step, sync, *, prepare=None):
     """Host ms of `step()` plus `sync()`, per sample, and the last sample's output (owned by the caller)."""
     for _ in range(10):
+        if prepare is not None:
+            prepare()
         free(step())
         sync()
     result, out = [], None
     for _ in range(10):
         free(out)
+        if prepare is not None:
+            prepare()
+            sync()
         t0 = time.perf_counter()
         out = step()
         sync()
