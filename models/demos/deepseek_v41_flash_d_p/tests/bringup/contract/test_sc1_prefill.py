@@ -50,7 +50,9 @@ def test_sc1_prefill(mesh_device, tmp_path, monkeypatch):
     golden = Golden.for_rung(R._spec(), "s56320")
     ids = golden.tokens().numpy()
     assert len(ids) == 56320 and R.CHUNK == 5120
-    monkeypatch.setattr(R, "MAX_SEQ", len(ids))
+    # Ratio-two compression over 32 owners requires a multiple of 2048 tokens.
+    # Reserve one extra chunk to give each owner whole 32-row tiles.
+    monkeypatch.setattr(R, "MAX_SEQ", 61440)
     _, kvc, _ = R.harness()
     threshold = R.state_threshold()
     layers = C.served_prefix()
@@ -63,7 +65,7 @@ def test_sc1_prefill(mesh_device, tmp_path, monkeypatch):
     reader = C.TableReader(path, C.device_map(mesh_device, str(tmp_path / "devices.json")))
     view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
     print(
-        f"[SC1] 20 + KV, 2 x 56320 slots, {view.total_bytes_allocated_per_bank * view.num_banks} DRAM bytes per chip",
+        f"[SC1] 20 + KV, 2 x 61440 slots, {view.total_bytes_allocated_per_bank * view.num_banks} DRAM bytes per chip",
         flush=True,
     )
     received = []
