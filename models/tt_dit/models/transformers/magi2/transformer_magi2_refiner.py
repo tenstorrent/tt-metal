@@ -46,7 +46,7 @@ from .layers_magi2 import (
     to_f32,
 )
 from .reference_magi2 import RefinerWindowGeometry
-from .rf_kernels import add_sumsq
+from .rf_kernels import add_norm, add_sumsq
 from .transformer_magi2 import Magi2PreviewTransformer, PostAdapter, PreAdapter, _safetensors_weight_map, get_coords
 from .window_attention_magi2 import BLOCK, RefinerWindowLayout, refiner_window_attention, window_k_chunk
 
@@ -100,14 +100,9 @@ def _tp_parts(layout: MeshLayout, ss: ttnn.Tensor) -> ttnn.Tensor:
     return g
 
 
-def _norm(norm: MultiModalityRMSNorm, x: ttnn.Tensor, ss: ttnn.Tensor | None, masks, layout,
-          parts: int = 1) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
-    """bf16(norm(x, masks)) for x [1, 1, R, 4096 / tp] fp32 or bf16 (this device's columns; MultiModalityRMSNorm.exact's
-    arithmetic); `ss`: x's row sums of squares (this device's columns) when the residual add made them (deallocated
-    here), else computed. `parts` 2: as its two row parts (a list)."""
-    if ss is None:
-        ss = row_sumsq(x)
-    ss = _tp_parts(layout, ss)
+def _norm_weight(norm: MultiModalityRMSNorm, layout: MeshLayout) -> ttnn.Tensor:
+    """The norm's weight rows broadcast over a tile row per modality, this device's columns ([1, 1, 32 M, 4096 / tp]
+    fp32: norm_apply's / add_norm's wb)."""
 
     def make(w):
         nm = norm.num_modality
@@ -115,11 +110,36 @@ def _norm(norm: MultiModalityRMSNorm, x: ttnn.Tensor, ss: ttnn.Tensor | None, ma
         return tensor.from_torch(wb, device=layout.mesh_device, dtype=ttnn.float32,
                                  mesh_axes=[None, None, None, layout.tp_axis])  # fmt: skip
 
+    return norm._cached("tp_cols", make)
+
+
+def _norm(norm: MultiModalityRMSNorm, x: ttnn.Tensor, ss: ttnn.Tensor | list[ttnn.Tensor] | None, masks, layout,
+          parts: int = 1) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
+    """bf16(norm(x, masks)) for x [1, 1, R, 4096 / tp] fp32 or bf16 (this device's columns; MultiModalityRMSNorm.exact's
+    arithmetic); `ss`: x's row sums of squares (this device's columns) when the residual add made them (deallocated
+    here), the normed row parts themselves when the add made those (add_norm), else None: computed here. `parts` 2:
+    as its two row parts (a list)."""
+    if isinstance(ss, list):
+        assert len(ss) == parts, (len(ss), parts)
+        return ss
+    if ss is None:
+        ss = row_sumsq(x)
+    ss = _tp_parts(layout, ss)
     mk = list(masks)[: norm.num_modality] if norm.num_modality > 1 else None
-    out = norm_apply(x, ss, norm._cached("tp_cols", make), mk, dtype=ttnn.bfloat16, inv_dim=1.0 / norm.dim,
+    out = norm_apply(x, ss, _norm_weight(norm, layout), mk, dtype=ttnn.bfloat16, inv_dim=1.0 / norm.dim,
                      eps=norm.eps, parts=parts)  # fmt: skip
     ttnn.deallocate(ss)
     return out
+
+
+def _add_then_norm(x: ttnn.Tensor, d: ttnn.Tensor | list[ttnn.Tensor], norm: MultiModalityRMSNorm | None,
+                   layout: MeshLayout, fuse: bool) -> tuple[ttnn.Tensor, ttnn.Tensor | list[ttnn.Tensor]]:
+    """The residual add h = x + d (x fp32) and what the next sublayer's `_norm` takes: with `fuse` and a one-modality
+    next norm its normed row parts (add_norm, the TP sums exchanged inside the op), else h's row sums of squares."""
+    if fuse and norm is not None and norm.num_modality == 1:
+        return add_norm(x, d, _norm_weight(norm, layout), inv_dim=1.0 / norm.dim, eps=norm.eps,
+                        tp_axis=layout.tp_axis, parts=ROW_CHUNKS, num_links=layout.ccl_manager.num_links)  # fmt: skip
+    return add_sumsq(x, d)
 
 
 def _video_bcast(norm: MultiModalityRMSNorm) -> ttnn.Tensor:
@@ -398,9 +418,12 @@ class RefinerLayer(Module):
     """`TransformerLayer` (no post norms): h += attention(h); h += mlp(h), on the residual's columns.
 
     mm_row_parts: multi-modality layers on row parts as one-modality layers (no row slices or concatenations around
-    the linears; the text rows read from and patched into the parts); off: whole tensors (bit-identical)."""
+    the linears; the text rows read from and patched into the parts); off: whole tensors (bit-identical).
+    fuse_add_norm: a residual add followed by a one-modality norm as one op (rf_kernels.add_norm); off: add_sumsq,
+    then the norm's TP all-gather and norm_apply (bit-identical)."""
 
     mm_row_parts = True
+    fuse_add_norm = True
 
     def __init__(self, layout: MeshLayout, layer_idx: int):
         super().__init__()
@@ -467,19 +490,23 @@ class RefinerLayer(Module):
         """mlp(h) bf16 for h [1, 1, R, 4096 / tp] fp32, this device's columns (`ss`: see `_norm`)."""
         return self.mlp(h, ss, seq, row_parts=self.mm_row_parts)
 
-    def forward(self, x: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence):
+    def forward(self, x: ttnn.Tensor, ss: ttnn.Tensor | list[ttnn.Tensor] | None, seq: RefinerSequence,
+                next_norm: MultiModalityRMSNorm | None = None):  # fmt: skip
         """x [1, 1, R, 4096 / tp], this device's columns (bf16 for layer 0, else fp32), ss: x's row sums of squares
-        over these columns (None for layer 0) -> (fp32 output, its row sums of squares over these columns)."""
+        over these columns, or x's normed row parts (see `_norm`; None for layer 0) -> (fp32 output, its row sums of
+        squares over these columns or, with fuse_add_norm and a one-modality `next_norm` (the next layer's attention
+        pre-norm), the output's normed row parts)."""
+        lay = self.attention.layout
         a = self.attention_out(x, ss, seq)
         if x.dtype == ttnn.bfloat16:  # layer 0: bf16 + bf16 stays bf16 in torch
             if isinstance(a, list):
                 a = _cat_rows(a)
             h, ss = to_f32(to_bf16(ttnn.add(to_f32(x), to_f32(a)))), None
         else:
-            h, ss = add_sumsq(x, a)
+            h, ss = _add_then_norm(x, a, self.mlp.pre_norm, lay, self.fuse_add_norm)
         _free(a)
         d = self.mlp_out(h, ss, seq)
-        out, ss = add_sumsq(h, d)
+        out, ss = _add_then_norm(h, d, next_norm, lay, self.fuse_add_norm)
         _free(d)
         ttnn.deallocate(h)
         return out, ss
@@ -769,9 +796,10 @@ class Magi2RefinerTransformer(Module):
         h = ttnn.mesh_partition(rows, 3, cluster_axis=lay.tp_axis)
         ttnn.deallocate(rows)
         ss = None
-        for layer in self.layers:
-            h, ss = layer(h, ss, seq)
-        ttnn.deallocate(ss)
+        for i, layer in enumerate(self.layers):
+            nxt = self.layers[i + 1].attention.pre_norm if i + 1 < len(self.layers) else None
+            h, ss = layer(h, ss, seq, nxt)
+        _free(ss)
         cols = lay.ccl_manager.all_gather(h, dim=3, mesh_axis=lay.tp_axis, use_hyperparams=True)
         ttnn.deallocate(h)
         h = lay.rows_local(cols)

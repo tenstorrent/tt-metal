@@ -23,8 +23,14 @@ from models.tt_dit.models.transformers.magi2 import reference_magi2 as ref
 from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as tr
 from models.tt_dit.models.transformers.magi2.eltwise_kernel import mask_kcat, norm_apply, row_sumsq
 from models.tt_dit.models.transformers.magi2.layer_kernels import gate_mul_gseg, qkv_heads_norm_rope, swiglu7
-from models.tt_dit.models.transformers.magi2.layers_magi2 import MeshLayout, matmul, reduce_scatter, sdpa_setup
-from models.tt_dit.models.transformers.magi2.rf_kernels import add_sumsq, side_merge, sum_parts
+from models.tt_dit.models.transformers.magi2.layers_magi2 import (
+    MeshLayout,
+    MultiModalityRMSNorm,
+    matmul,
+    reduce_scatter,
+    sdpa_setup,
+)
+from models.tt_dit.models.transformers.magi2.rf_kernels import add_norm, add_sumsq, side_merge, sum_parts
 from models.tt_dit.models.transformers.magi2.window_attention_magi2 import (
     BLOCK,
     MAX_K_PIECES,
@@ -358,6 +364,94 @@ def test_mm_row_parts(mesh_device):
     finally:
         layer.mm_row_parts = tr.RefinerLayer.mm_row_parts
     _bitwise(outs[True], outs[False])
+
+
+def _all_devices_equal(a, b, label) -> None:
+    """a and b (tensors or equal-length lists) bit-identical on every device."""
+    pairs = list(zip(a, b)) if isinstance(a, (tuple, list)) else [(a, b)]
+    for i, (x, y) in enumerate(pairs):
+        for dev, (u, v) in enumerate(zip(ttnn.get_device_tensors(x), ttnn.get_device_tensors(y))):
+            u, v = ttnn.to_torch(u).contiguous(), ttnn.to_torch(v).contiguous()
+            assert list(u.shape) == list(v.shape) and u.dtype == v.dtype, (label, i, dev, u.shape, v.shape)
+            view = torch.int16 if u.dtype == torch.bfloat16 else torch.int32
+            bad = int((u.view(view) != v.view(view)).sum())
+            assert bad == 0, f"{label}: output {i} differs on device {dev} ({bad} values)"
+
+
+class _AddNormCase:
+    """Random residual columns x fp32, sublayer output d bf16 (rows split over SP, columns over TP: every device's
+    data differs) and a one-modality norm; the reference: add_sumsq, the TP gather and norm_apply (`tr._norm`)."""
+
+    def __init__(self, mesh_device, rows: int, seed: int):
+        self.layout = mesh_layout(mesh_device)
+        gen = torch.Generator().manual_seed(seed)
+        sp = self.layout.sp
+        axes = [None, None, self.layout.sp_axis, self.layout.tp_axis]
+        up = lambda a, dtype: tensor.from_torch(a, device=mesh_device, dtype=dtype, mesh_axes=axes)  # noqa: E731
+        self.x = up(torch.randn(1, 1, sp * rows, tr.HIDDEN, generator=gen) * 3, ttnn.float32)
+        self.d = up(torch.randn(1, 1, sp * rows, tr.HIDDEN, generator=gen), ttnn.bfloat16)
+        self.norm = MultiModalityRMSNorm(tr.HIDDEN, num_modality=1, mesh_device=mesh_device)
+        self.norm.load_torch_state_dict({"weight": torch.randn(1, tr.HIDDEN, generator=gen) * 0.2})
+        h, ss = add_sumsq(self.x, self.d)
+        self.want = (h, tr._norm(self.norm, h, ss, None, self.layout, parts=2))
+
+    def run(self, d=None):
+        n = self.norm
+        h, xn = add_norm(self.x, self.d if d is None else d, tr._norm_weight(n, self.layout), inv_dim=1.0 / n.dim,
+                         eps=n.eps, tp_axis=self.layout.tp_axis, parts=2, num_links=NUM_LINKS)  # fmt: skip
+        return h, xn
+
+    def check(self, got, label):
+        _all_devices_equal([got[0], *got[1]], [self.want[0], *self.want[1]], label)
+        for t in (got[0], *got[1]):
+            ttnn.deallocate(t)
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("rows", [2048, 8192, 65536], ids=["64-row-tiles", "256-row-tiles", "full-size"])
+def test_add_norm(mesh_device, rows):
+    """add_norm (residual add + norm with the TP sums exchanged inside the op) vs add_sumsq, the TP all-gather and
+    norm_apply: bit-identical h and normed row parts on every device; d whole and as row parts."""
+    case = _AddNormCase(mesh_device, rows, 101)
+    case.check(case.run(), "add_norm")
+    halves = [ttnn.slice(case.d, [0, 0, a, 0], [1, 1, a + rows // 2, case.d.shape[-1]]) for a in (0, rows // 2)]
+    case.check(case.run(halves), "add_norm, d in row parts")
+
+
+@GALAXY
+@pytest.mark.timeout(1200)
+def test_add_norm_soak(mesh_device):
+    """add_norm launched back to back through the program cache (two sizes interleaved, no other op between most
+    launches): every launch bit-identical to the reference (monotonic global semaphores, receive slot reuse)."""
+    cases = [_AddNormCase(mesh_device, 2048, 102), _AddNormCase(mesh_device, 8192, 103)]
+    t0 = time.time()
+    for i in range(200):
+        case = cases[i % 3 == 2]
+        case.check(case.run(), f"add_norm soak launch {i}")
+    logger.info(f"add_norm soak: 200 launches in {time.time() - t0:.1f} s")
+
+
+@GALAXY
+@pytest.mark.timeout(1500)
+def test_refiner_layer_add_norm(mesh_device):
+    """A one-modality refiner layer with fuse_add_norm (its MLP norm and the next layer's attention norm made by the
+    residual adds) vs without: bit-identical output and normed next input."""
+    _, layer, rf, gen = _layers(mesh_device, 2, 92)
+    nxt = tr.RefinerLayer(layer.attention.layout, 3).attention.pre_norm
+    nxt.load_torch_state_dict({"weight": torch.randn(1, tr.HIDDEN, generator=gen) * 0.2})
+    x = structured_hidden(rf.n, tr.HIDDEN, gen)
+    res = {}
+    try:
+        for fuse in (False, True):
+            layer.fuse_add_norm = fuse
+            out, ss = layer(rf.seq.upload(x), None, rf.seq, nxt)
+            assert isinstance(ss, list) == fuse
+            xn = ss if fuse else tr._norm(nxt, out, ss, None, layer.attention.layout, parts=2)
+            res[fuse] = [out, *xn]
+    finally:
+        layer.fuse_add_norm = tr.RefinerLayer.fuse_add_norm
+    _all_devices_equal(res[True], res[False], "refiner layer add_norm")
 
 
 @GALAXY
