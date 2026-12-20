@@ -142,22 +142,27 @@ SharedMemoryStatsProvider::~SharedMemoryStatsProvider() {
     if (region_ != nullptr && region_ != MAP_FAILED) {
         pid_t my_pid = getpid();
 
-        if (per_pid_tracking_enabled_ && my_pid == owner_pid_) {
-            // Each chip can hold a different share of this provider's allocations.
-            for (size_t i = 0; i < MAX_CHIPS_PER_DEVICE; ++i) {
-                auto& chip = region_->chip_stats[i];
-                const auto& allocations = process_chip_allocations_[i];
-                auto remove = [&](std::atomic<uint64_t>& counter, ShmBufferType type) {
-                    const auto size = allocations[static_cast<size_t>(type)].load(std::memory_order_relaxed);
-                    if (size != 0) {
-                        safe_sub(counter, size);
+        if (my_pid == owner_pid_) {
+            // Remove what this provider still holds from the totals and from each chip it used.
+            for (size_t i = 0; i < process_chip_allocations_.size(); ++i) {
+                auto remove = [&](ShmBufferType type, auto total, auto per_chip) {
+                    const auto size =
+                        process_chip_allocations_[i][static_cast<size_t>(type)].load(std::memory_order_relaxed);
+                    if (size == 0) {
+                        return;
+                    }
+                    safe_sub(region_->*total, size);
+                    if (i < MAX_CHIPS_PER_DEVICE) {
+                        safe_sub(region_->chip_stats[i].*per_chip, size);
                     }
                 };
-                remove(chip.dram_allocated, ShmBufferType::DRAM);
-                remove(chip.l1_allocated, ShmBufferType::L1);
-                remove(chip.l1_small_allocated, ShmBufferType::L1_SMALL);
-                remove(chip.trace_allocated, ShmBufferType::TRACE);
-                remove(chip.cb_allocated, ShmBufferType::CB);
+                using Region = DeviceMemoryRegion;
+                using Chip = DeviceMemoryRegion::ChipStats;
+                remove(ShmBufferType::DRAM, &Region::total_dram_allocated, &Chip::dram_allocated);
+                remove(ShmBufferType::L1, &Region::total_l1_allocated, &Chip::l1_allocated);
+                remove(ShmBufferType::L1_SMALL, &Region::total_l1_small_allocated, &Chip::l1_small_allocated);
+                remove(ShmBufferType::TRACE, &Region::total_trace_allocated, &Chip::trace_allocated);
+                remove(ShmBufferType::CB, &Region::total_cb_allocated, &Chip::cb_allocated);
             }
         }
 
@@ -165,46 +170,6 @@ SharedMemoryStatsProvider::~SharedMemoryStatsProvider() {
         if (per_pid_tracking_enabled_) {
             for (auto & processe : region_->processes) {
                 if (processe.pid.load(std::memory_order_relaxed) == my_pid) {
-                    // Subtract this process's allocations from aggregated totals
-                    // before clearing the entry (to properly track memory when process exits)
-                    uint64_t dram = processe.dram_allocated.load(std::memory_order_relaxed);
-                    uint64_t l1 = processe.l1_allocated.load(std::memory_order_relaxed);
-                    uint64_t l1_small = processe.l1_small_allocated.load(std::memory_order_relaxed);
-                    uint64_t trace = processe.trace_allocated.load(std::memory_order_relaxed);
-                    uint64_t cb = processe.cb_allocated.load(std::memory_order_relaxed);
-
-                    // Subtract from aggregated totals with underflow protection
-                    if (region_->total_dram_allocated >= dram) {
-                        region_->total_dram_allocated.fetch_sub(dram, std::memory_order_relaxed);
-                    } else {
-                        region_->total_dram_allocated.store(0, std::memory_order_relaxed);
-                    }
-
-                    if (region_->total_l1_allocated >= l1) {
-                        region_->total_l1_allocated.fetch_sub(l1, std::memory_order_relaxed);
-                    } else {
-                        region_->total_l1_allocated.store(0, std::memory_order_relaxed);
-                    }
-
-                    if (region_->total_l1_small_allocated >= l1_small) {
-                        region_->total_l1_small_allocated.fetch_sub(l1_small, std::memory_order_relaxed);
-                    } else {
-                        region_->total_l1_small_allocated.store(0, std::memory_order_relaxed);
-                    }
-
-                    if (region_->total_trace_allocated >= trace) {
-                        region_->total_trace_allocated.fetch_sub(trace, std::memory_order_relaxed);
-                    } else {
-                        region_->total_trace_allocated.store(0, std::memory_order_relaxed);
-                    }
-
-                    if (region_->total_cb_allocated >= cb) {
-                        region_->total_cb_allocated.fetch_sub(cb, std::memory_order_relaxed);
-                    } else {
-                        region_->total_cb_allocated.store(0, std::memory_order_relaxed);
-                    }
-
-                    // Now clear this PID's entry
                     processe.pid.store(0, std::memory_order_relaxed);
                     processe.dram_allocated.store(0, std::memory_order_relaxed);
                     processe.l1_allocated.store(0, std::memory_order_relaxed);
@@ -374,6 +339,10 @@ void SharedMemoryStatsProvider::record_allocation(pid_t pid, uint64_t size, ShmB
         }
     }
 
+    if (auto type_idx = static_cast<size_t>(type); pid == owner_pid_ && type_idx < buffer_type_count) {
+        allocations_for(chip_entry)[type_idx].fetch_add(size, std::memory_order_relaxed);
+    }
+
     // Update timestamp
     region_->last_update_timestamp.store(current_timestamp_ns(), std::memory_order_relaxed);
 
@@ -390,11 +359,6 @@ void SharedMemoryStatsProvider::record_allocation(pid_t pid, uint64_t size, ShmB
                 case ShmBufferType::TRACE: pid_entry->trace_allocated.fetch_add(size, std::memory_order_relaxed); break;
                 case ShmBufferType::CB: pid_entry->cb_allocated.fetch_add(size, std::memory_order_relaxed); break;
                 default: break;
-            }
-            auto type_idx = static_cast<size_t>(type);
-            if (pid == owner_pid_ && chip_entry && type_idx < buffer_type_count) {
-                auto& counter = process_chip_allocations_[chip_entry - region_->chip_stats][type_idx];
-                counter.fetch_add(size, std::memory_order_relaxed);
             }
             pid_entry->last_update_timestamp.store(current_timestamp_ns(), std::memory_order_relaxed);
         }
@@ -455,6 +419,10 @@ void SharedMemoryStatsProvider::record_deallocation(pid_t pid, uint64_t size, Sh
         }
     }
 
+    if (auto type_idx = static_cast<size_t>(type); pid == owner_pid_ && type_idx < buffer_type_count) {
+        safe_sub(allocations_for(chip_entry)[type_idx], size);
+    }
+
     // Update timestamp
     region_->last_update_timestamp.store(current_timestamp_ns(), std::memory_order_relaxed);
 
@@ -478,11 +446,6 @@ void SharedMemoryStatsProvider::record_deallocation(pid_t pid, uint64_t size, Sh
                 case ShmBufferType::TRACE: safe_atomic_sub(pid_entry->trace_allocated, size); break;
                 case ShmBufferType::CB: safe_atomic_sub(pid_entry->cb_allocated, size); break;
                 default: break;
-            }
-            auto type_idx = static_cast<size_t>(type);
-            if (pid == owner_pid_ && chip_entry && type_idx < buffer_type_count) {
-                auto& counter = process_chip_allocations_[chip_entry - region_->chip_stats][type_idx];
-                safe_sub(counter, size);
             }
             pid_entry->last_update_timestamp.store(current_timestamp_ns(), std::memory_order_relaxed);
         }

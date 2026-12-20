@@ -64,7 +64,11 @@ TEST(RunTimeOptionsShmTracking, CPU_OtherValuesKeepItOff) {
     }
 }
 
-TEST(SharedMemoryStatsProvider, CPU_PerChipStatsAfterProcessExit) {
+class SharedMemoryStatsProviderTest : public ::testing::TestWithParam<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(TrackingDisabled, SharedMemoryStatsProviderTest, ::testing::Bool());
+
+TEST_P(SharedMemoryStatsProviderTest, CPU_PerChipStatsAfterProcessExit) {
     using namespace tt::tt_metal;
 
     const auto asic_id = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -86,7 +90,7 @@ TEST(SharedMemoryStatsProvider, CPU_PerChipStatsAfterProcessExit) {
     ASSERT_NE(child, -1);
     if (child == 0) {
         {
-            SharedMemoryStatsProvider departing(asic_id, local_chip, false, false);
+            SharedMemoryStatsProvider departing(asic_id, local_chip, GetParam(), false);
             if (!departing.is_initialized()) {
                 _exit(1);
             }
