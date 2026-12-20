@@ -271,8 +271,12 @@ inline bool broadcast_column_tiny_pairs_selected(const MathFidelitySchedule fide
 }
 
 /**
- * @brief The replay slots of phase 0 of the column pair pass: the first row group of each face, the face's last row group releasing the SrcB post of the first
- * face, the last one stepping to the next phase. TTI encodings must be immediates, so the accumulate bit is a template argument.
+ * @brief The replay slots of phase 0 of the column pair pass, the last one stepping to the next phase. TTI encodings must be immediates, so the accumulate bit
+ * is a template argument.
+ *
+ * With two row groups per face (GROUPS 2) the second row group releases the SrcB post of the first face, and the rest of the pass reads the second post.
+ * With one row group per face (GROUPS 1) both faces of phase 0 read the first post and the last instruction of phase 0 releases it: a release after the
+ * first instruction left the last rows of 4-row and 8-row faces wrong from the second tile on.
  *
  * @tparam GROUPS: Row groups per face, 1 or 2
  * @tparam ACC: The accumulate bit of phase 0 (1 with acc_to_dest)
@@ -284,13 +288,15 @@ inline void column_pairs_phase0_slots()
     if constexpr (GROUPS == 2)
     {
         TTI_ELWMUL(p_elwise::CLR_NONE, ACC /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
-    }
-    TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, ACC /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
-    if constexpr (GROUPS == 2)
-    {
+        TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, ACC /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
         TTI_ELWMUL(p_elwise::CLR_NONE, ACC /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+        TTI_ELWMUL(p_elwise::CLR_NONE, ACC /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
     }
-    TTI_ELWMUL(p_elwise::CLR_NONE, ACC /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
+    else
+    {
+        TTI_ELWMUL(p_elwise::CLR_NONE, ACC /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+        TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, ACC /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
+    }
 }
 
 /**
@@ -318,8 +324,8 @@ inline void column_pairs_later_phase_slots()
  * @ref broadcast_column_pairs_selected and @ref broadcast_column_tiny_pairs_selected.
  *
  * The unpacker posts each SrcB face once per face, and both faces of a face row broadcast the same source face. Math runs a face row in one pass,
- * phase-major over its 2 * GROUPS row groups, so a dependent phase issues 2 * GROUPS instructions behind its producer. Phase 0 releases the first face's
- * SrcB post after its row groups and reads the second post from then on.
+ * phase-major over its 2 * GROUPS row groups, so a dependent phase issues 2 * GROUPS instructions behind its producer. Phase 0 releases the first
+ * SrcB post after the row groups of the first face (the last instruction of phase 0 when GROUPS is 1) and the rest of the pass reads the second post.
  *
  * Only ELWMUL has a fidelity above LoFi (init static_asserts it), so the gate that reaches this function is false for ELWADD and ELWSUB.
  *
