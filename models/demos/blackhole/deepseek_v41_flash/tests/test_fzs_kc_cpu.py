@@ -46,14 +46,19 @@ def _fresh(monkeypatch, gx=12, gy=10):
     return m
 
 
+def _git_show(path):
+    """``path`` of the base commit; the test is skipped where there is no git checkout holding it (the CPU-test image mounts models/ without .git)"""
+    try:
+        return subprocess.run(
+            ["git", "-C", REPO, "show", f"{BASE}:{path}"], capture_output=True, text=True, check=True
+        ).stdout
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        pytest.skip(f"needs a git checkout with commit {BASE} (FZS_BASE)")
+
+
 def _base_sdpa2(m):
     """the base commit's tt/sdpa2.py as a module bound to the mock"""
-    src = subprocess.run(
-        ["git", "-C", REPO, "show", f"{BASE}:models/demos/blackhole/deepseek_v41_flash/tt/sdpa2.py"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
+    src = _git_show("models/demos/blackhole/deepseek_v41_flash/tt/sdpa2.py")
     mod = types.ModuleType("sdpa2_base")
     mod.__file__ = os.path.join(HERE, "tt", "sdpa2.py")
     exec(compile(src, mod.__file__, "exec"), mod.__dict__)
@@ -281,14 +286,7 @@ def test_stock_preprocessed_identical(name, defs, tmp_path):
     """without S2_KC the kernel's preprocessed text equals the base commit's (comments and line markers aside)"""
     cur = os.path.join(HERE, "tt", "sdpa2_kernels", name)
     old = tmp_path / name
-    old.write_text(
-        subprocess.run(
-            ["git", "-C", REPO, "show", f"{BASE}:models/demos/blackhole/deepseek_v41_flash/tt/sdpa2_kernels/{name}"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    )
+    old.write_text(_git_show(f"models/demos/blackhole/deepseek_v41_flash/tt/sdpa2_kernels/{name}"))
 
     def pp(path):
         src = tmp_path / ("noinc_" + os.path.basename(str(path)) + str(abs(hash(str(path)))))
