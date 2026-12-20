@@ -199,7 +199,7 @@ ALWI void tilize_block(
  * |------------|------------------|------------------------------------------|--------------|-------------|----------|
  * | Template   | neginf_srcA      | NegInf source A flag                     | bool         | true/false  | False    |
  * | Template   | reload_srcB      | Reload source B flag                     | std::uint32_t| true/false  | False    |
- * | Template   | zero_srcA        | Zero source A flag                       | bool         | true/false  | False    |
+ * | Template   | zero_srcA        | Zero source A flag (false only on WH/QSR)| bool         | true/false  | False    |
  * | Template   | zero_srcA_reduce | Zero source A for reduce flag            | bool         | true/false  | False    |
  * | Function   | icb0             | Input circular buffer A identifier       | uint32_t     | 0 to 31     | True     |
  * | Function   | icb1             | Input circular buffer B identifier       | uint32_t     | 0 to 31     | True     |
