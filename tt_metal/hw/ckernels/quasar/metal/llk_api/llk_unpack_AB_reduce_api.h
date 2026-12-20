@@ -56,10 +56,11 @@ inline void llk_unpack_AB_reduce_init(const std::uint32_t operandA, const std::u
                         get_operand_src_format(operandA_id) == static_cast<std::uint32_t>(DataFormat::MxFp4) &&
                         get_operand_src_format(operandB_id) == static_cast<std::uint32_t>(DataFormat::MxFp4);
 
-    // The same tile_bank and column test as llk_math_reduce_init: both threads read the same kernel-wide descriptors
-    constexpr bool tile_bank = reduce_tile_bank_enabled<pool_type, reduce_dim, col_tile_bank>();
+    // The same decision as llk_math_reduce_init, from the same helpers: the compile-time gate, then for Column the run-time phase rule
+    // (src_2x only deviates from it for MxFp4 data, whose formats are not low-mantissa, and the LLK checks clear_data_src itself)
+    constexpr bool tile_bank = reduce_tile_bank<pool_type, reduce_dim, col_tile_bank>();
     if constexpr (tile_bank && reduce_dim == ReduceDim::REDUCE_COL) {
-        if (reduce_col_tile_bank(operandA_id, operandB_id)) {
+        if (reduce_col_multi_phase(operandA_id, operandB_id)) {
             _llk_unpack_reduce_init_<pool_type, reduce_dim, true>(
                 bfd_a, bfd_b, tensor_shape, ckernel::trisc::NUM_TILES, src_2x /*clear_data_src*/);
         } else {

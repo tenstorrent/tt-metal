@@ -58,12 +58,12 @@ inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32
     };
 
     _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(alu_format(srcA_format), alu_format(srcB_format));
-    // The same tile_bank and column test as llk_unpack_AB_reduce_init: both threads read the same kernel-wide descriptors
-    constexpr bool tile_bank = reduce_tile_bank_enabled<pool_type, reduce_dim, col_tile_bank>();
-    // The Column bank walk takes its phase count from math_fidelity, the unpack side decides from MATH_FIDELITY
+    // The same decision as llk_unpack_AB_reduce_init, from the same helpers: the compile-time gate, then for Column the run-time phase rule
+    constexpr bool tile_bank = reduce_tile_bank<pool_type, reduce_dim, col_tile_bank>();
+    // The Column bank walk takes its phase count from math_fidelity, the gate decides from MATH_FIDELITY
     static_assert(!col_tile_bank || math_fidelity == MATH_FIDELITY, "col_tile_bank needs math_fidelity equal to MATH_FIDELITY");
     if constexpr (tile_bank && reduce_dim == ReduceDim::REDUCE_COL) {
-        if (reduce_col_tile_bank(operandA_id, operandB_id)) {
+        if (reduce_col_multi_phase(operandA_id, operandB_id)) {
             _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity, true>(
                 srcA_format, srcB_format, tensor_shape);
         } else {

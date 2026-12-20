@@ -51,34 +51,6 @@ constexpr std::uint32_t _reduce_dest_face_rows_(const TensorShape& tensor_shape)
 }
 
 /**
- * @brief Whether a REDUCE_ROW SUM/AVG with TILE_BANK set takes the tile-bank path: a full 4-face tile of 16-row faces on the 8-row FPU.
- *
- * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
- * @param src_b_format: SrcB register format of the data; MxFp4_2x data keeps one bank per face, as the unpacker does for clear_data_src.
- */
-inline bool _reduce_row_sum_tile_bank_(const TensorShape& tensor_shape, const DataFormat src_b_format)
-{
-    return FACE_R_DIM == 2 * ELTWISE_MATH_ROWS && tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM &&
-           src_b_format != DataFormat::MxFp4_2x_A && src_b_format != DataFormat::MxFp4_2x_B;
-}
-
-/**
- * @brief Whether a REDUCE_COL SUM/AVG with TILE_BANK set takes the tile-bank path: a full 4-face tile of 16-row faces on the 8-row FPU.
- *
- * The rule depends on the tile shape and MxFp4_2x data only, as the unpacker's rule does (shape and clear_data_src), so a TILE_BANK passed
- * to both inits always gives the same layout on both threads. A caller that wants the tile bank only for formats with more than one fidelity
- * phase decides that before it sets TILE_BANK (the walk is also correct with one phase).
- *
- * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
- * @param src_a_format: SrcA register format of the data; MxFp4_2x data keeps one bank per face, as the unpacker does for clear_data_src.
- */
-inline bool _reduce_col_tile_bank_(const TensorShape& tensor_shape, const DataFormat src_a_format)
-{
-    return FACE_R_DIM == 2 * ELTWISE_MATH_ROWS && tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM &&
-           src_a_format != DataFormat::MxFp4_2x_A && src_a_format != DataFormat::MxFp4_2x_B;
-}
-
-/**
  * @brief Sets up addrmods for REDUCE_ROW SUM/AVG.
  *
  * @tparam TILE_BANK: The data tile is in one SrcB bank (see @ref _llk_math_reduce_init_); false is the one-bank-per-face walk.
@@ -90,14 +62,19 @@ inline void _llk_math_reduce_row_sum_addrmod_(const MathFidelitySchedule fidelit
 {
     const std::uint32_t dest_row_pitch = _reduce_dest_face_rows_(tensor_shape) * tensor_shape.num_faces_c_dim;
 
+    static_assert(!TILE_BANK || FACE_R_DIM == 2 * ELTWISE_MATH_ROWS, "The tile-bank walk steps SrcB over two row groups per face, see reduce_row_tile_bank");
     if constexpr (TILE_BANK)
     {
-        // Phase-major walk of one SrcB bank (face k at rows 16k): f0, f2, f1, f3 rows 0 and 8 per phase. Only forward SrcB moves:
-        // +8 within a face, +24 across a face pair row, carriage return +16 from f2 back to f1, clear at the end of the phase.
+        // Walk of one SrcB bank (face k at rows 16k) for a face pair: face a rows 0 and 8, face a + 2 rows 0 and 8, once per phase.
+        // Only forward SrcB moves: +8 within a face, +24 across to the second face (rows 32 and 40 of the bank). The end of a phase
+        // returns to the carriage return, which is 0 for the f0/f2 pass and 16 for the f1/f3 pass.
         addr_mod_t {.srcb = {.incr = ELTWISE_MATH_ROWS}}.set(ADDR_MOD_0);
         addr_mod_t {.srcb = {.incr = FACE_R_DIM + ELTWISE_MATH_ROWS}}.set(ADDR_MOD_1);
-        addr_mod_t {.srcb = {.incr = FACE_R_DIM, .cr = 1}}.set(ADDR_MOD_2);
-        addr_mod_t {.srcb = {.clr = 1}, .fidelity = {.incr = fidelity.phase_increment}}.set(ADDR_MOD_3);
+        // Last phase of the f0/f2 pass: carriage return moves to the f1 face (16) and the fidelity phase restarts
+        addr_mod_t {.srcb = {.incr = FACE_R_DIM, .cr = 1}, .fidelity = {.clr = 1}}.set(ADDR_MOD_2);
+        // End of a phase that is followed by another phase of the same pass
+        addr_mod_t {.srcb = {.incr = 0, .cr = 1}, .fidelity = {.incr = fidelity.phase_increment}}.set(ADDR_MOD_3);
+        // End of the tile
         addr_mod_t {.srcb = {.clr = 1}, .fidelity = {.clr = 1}}.set(ADDR_MOD_4);
         return;
     }
@@ -129,56 +106,53 @@ inline void _llk_math_reduce_row_sum_mop_config_(const MathFidelitySchedule fide
 {
     const std::uint32_t row_groups = std::max<std::uint32_t>(tensor_shape.face_r_dim / ELTWISE_MATH_ROWS, 1);
     const std::uint32_t last_row   = (row_groups - 1) * ELTWISE_MATH_ROWS;
+    static_assert(
+        !TILE_BANK || FACE_R_DIM == 2 * ELTWISE_MATH_ROWS, "The tile-bank MOP hard-codes rows 0/8/32/40 and SrcB steps +24/+16, see reduce_row_tile_bank");
     if constexpr (TILE_BANK)
     {
-        // One SrcB bank holds the whole tile: per phase f0, f2, f1, f3 puts four MVMULs between two writes of the same Dest rows
-        // (face-major had two), and only the tile's last MVMUL releases the bank.
+        // One phase of a face pair is one MVMUL per row group of each of its two faces
+        constexpr std::uint32_t mvmuls_per_phase = 2 * REDUCE_ROW_GROUPS;
+        static_assert(!TILE_BANK || mvmuls_per_phase == 4, "The replay bodies below issue four MVMULs per phase");
+        // One SrcB bank holds the whole tile. Two passes, f0/f2 and then f1/f3, each walking every fidelity phase of its two faces
+        // (f0 then f2 within a phase). The faces of one pass write different Dest rows (f0 and f1 rows 0-15, f2 and f3 rows 16-31), so
+        // two writes of the same Dest rows are four MVMULs apart (face-major had two), and every Dest lane still accumulates all
+        // phases of its first face and then all phases of its second, the order of the one-bank-per-face walk. Only the tile's last
+        // MVMUL releases the bank.
         // Dest rows of the f0/f1 pair and of the f2/f3 pair (one output face pair further: 2 faces of FACE_R_DIM rows)
         constexpr std::uint32_t pair0_row0 = 0;
         constexpr std::uint32_t pair0_row1 = ELTWISE_MATH_ROWS;
         constexpr std::uint32_t pair1_row0 = 2 * FACE_R_DIM;
         constexpr std::uint32_t pair1_row1 = 2 * FACE_R_DIM + ELTWISE_MATH_ROWS;
-        // Slots 0-7 hold a phase that moves on to the next fidelity phase, slots 8-15 the tile's last phase
+        // Slots 0-3 hold a phase that is followed by another phase of its pass, slots 4-7 the last phase of the f0/f2 pass, slots 8-11 the
+        // tile's last phase
         load_replay_buf(
-            0,
-            16,
+            0 /*start_idx*/,
+            3 * mvmuls_per_phase /*len*/,
             false,
             0,
             0,
             []
             {
-                for (std::uint32_t last = 0; last < 2; last++)
+                for (std::uint32_t form = 0; form < 3; form++)
                 {
+                    const std::uint32_t end_mod = form == 0 ? ADDR_MOD_3 : (form == 1 ? ADDR_MOD_2 : ADDR_MOD_4);
+                    const std::uint32_t clear_b = form == 2 ? p_setrwc::CLR_B : p_setrwc::CLR_NONE;
                     TTI_MVMUL(p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ADDR_MOD_0, pair0_row0);
                     TTI_MVMUL(p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ADDR_MOD_1, pair0_row1);
                     TTI_MVMUL(p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ADDR_MOD_0, pair1_row0);
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ADDR_MOD_2, pair1_row1);
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ADDR_MOD_0, pair0_row0);
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ADDR_MOD_1, pair0_row1);
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ADDR_MOD_0, pair1_row0);
-                    if (last == 0)
-                    {
-                        TTI_MVMUL(p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ADDR_MOD_3, pair1_row1);
-                    }
-                    else
-                    {
-                        TTI_MVMUL(p_setrwc::CLR_B, 0 /*instr_mod19*/, ADDR_MOD_4, pair1_row1);
-                    }
+                    TT_MVMUL(clear_b, 0 /*instr_mod19*/, end_mod, pair1_row1);
                 }
             });
-        const std::uint32_t next_phase = TT_OP_REPLAY(0 /*start_idx*/, 8, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
-        const std::uint32_t last_phase = TT_OP_REPLAY(8 /*start_idx*/, 8, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
-        if (fidelity.phase_count > 1)
-        {
-            ckernel_template temp(1 /*outer loop*/, fidelity.phase_count - 1, next_phase);
-            temp.set_end_op(last_phase);
-            temp.program_bank0_sw_cntl(instrn_buffer);
-        }
-        else
-        {
-            ckernel_template temp(1 /*outer loop*/, 1 /*inner loop*/, last_phase);
-            temp.program_bank0_sw_cntl(instrn_buffer);
-        }
+        constexpr std::uint32_t next_phase =
+            TT_OP_REPLAY(0 /*start_idx*/, mvmuls_per_phase /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        constexpr std::uint32_t pass_last_phase =
+            TT_OP_REPLAY(mvmuls_per_phase /*start_idx*/, mvmuls_per_phase /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        constexpr std::uint32_t tile_last_phase = TT_OP_REPLAY(
+            2 * mvmuls_per_phase /*start_idx*/, mvmuls_per_phase /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        ckernel_template temp(2 /*outer loop: f0/f2 pass, f1/f3 pass*/, fidelity.phase_count /*inner loop: phases*/, next_phase);
+        temp.set_last_inner_loop_instr(pass_last_phase);
+        temp.set_last_outer_loop_instr(tile_last_phase);
+        temp.program_bank0_sw_cntl(instrn_buffer);
         return;
     }
     // Every tiny face is its own SrcB bank, so each face waits for its bank.
@@ -317,6 +291,7 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
 template <bool TILE_BANK = false>
 inline void _llk_math_reduce_col_addrmod_(const MathFidelitySchedule fidelity, const TensorShape& tensor_shape)
 {
+    static_assert(!TILE_BANK || FACE_R_DIM == 2 * ELTWISE_MATH_ROWS, "The Column tile-bank walk steps SrcA over two row groups per face, see reduce_col_tile_bank");
     if constexpr (TILE_BANK)
     {
         // Face k sits at SrcA row 16k of one bank; the SrcA carriage return holds the face pair's first face (0, then 32)
@@ -358,6 +333,7 @@ inline void _llk_math_reduce_col_addrmod_(const MathFidelitySchedule fidelity, c
 template <PoolType POOL_TYPE, bool TILE_BANK = false>
 inline void _llk_math_reduce_col_mop_config_(const MathFidelitySchedule fidelity, const TensorShape& tensor_shape)
 {
+    static_assert(!TILE_BANK || FACE_R_DIM == 2 * ELTWISE_MATH_ROWS, "The Column tile-bank MOP issues 16-row face pools on the 8-row FPU, see reduce_col_tile_bank");
     if constexpr (TILE_BANK)
     {
         // Each phase pools both faces of a face pair (f0 then f1, later f2 then f3), so two pools into the same Dest rows are two
@@ -567,9 +543,10 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
  * @tparam REDUCE_DIMENSION: Sets the reduce dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
  * @tparam EN_32BIT_DEST: Set to true when destination registers use 32-bit addressing.
  * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity for SUM/AVG; MAX always runs LoFi, values = <LoFi/HiFi2/HiFi3/HiFi4>
- * @tparam TILE_BANK: REDUCE_ROW or REDUCE_COL SUM/AVG takes a full 4-face data tile in one source bank (SrcB for REDUCE_ROW, SrcA for
- *         REDUCE_COL) with one data valid and issues the phases phase-major (see @ref _reduce_row_sum_tile_bank_ and
- *         @ref _reduce_col_tile_bank_ for the shapes); pass the same value to @ref _llk_unpack_reduce_init_.
+ * @tparam TILE_BANK: REDUCE_ROW or REDUCE_COL SUM/AVG takes a full 4-face data tile in one source bank (SrcB for Row, SrcA for Column) with one data
+ *         valid; take it from @ref reduce_row_tile_bank or @ref reduce_col_tile_bank and pass the same value to @ref _llk_unpack_reduce_init_. A tile that
+ *         is not a full 4-face tile of 16-row faces, or MxFp4_2x data, keeps one bank per face (@ref reduce_row_tile_bank_tile). Column follows TILE_BANK
+ *         for every format, as the unpack side does (the walk is also correct with one fidelity phase).
  * @param src_a_format: Effective SrcA register format for the data operand (scaler for REDUCE_ROW SUM/AVG).
  * @param src_b_format: Effective SrcB register format for the scaler operand (data for REDUCE_ROW SUM/AVG).
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
@@ -608,7 +585,9 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
     {
         if constexpr (TILE_BANK)
         {
-            if (_reduce_row_sum_tile_bank_(tensor_shape, src_b_format))
+            // MxFp4_2x data keeps one SrcB bank per face; the unpack thread reads the same fact as clear_data_src
+            const bool data_is_2x = src_b_format == DataFormat::MxFp4_2x_A || src_b_format == DataFormat::MxFp4_2x_B;
+            if (reduce_row_tile_bank_tile(tensor_shape, data_is_2x))
             {
                 _llk_math_reduce_row_sum_addrmod_<true>(fidelity, tensor_shape);
                 _llk_math_reduce_row_sum_mop_config_<true>(fidelity, tensor_shape);
@@ -629,7 +608,9 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
     {
         if constexpr (TILE_BANK && POOL_TYPE != PoolType::MAX)
         {
-            if (_reduce_col_tile_bank_(tensor_shape, src_a_format))
+            // MxFp4_2x data keeps one SrcA bank per face; the unpack thread reads the same fact as clear_data_src
+            const bool data_is_2x = src_a_format == DataFormat::MxFp4_2x_A || src_a_format == DataFormat::MxFp4_2x_B;
+            if (reduce_row_tile_bank_tile(tensor_shape, data_is_2x))
             {
                 _llk_math_reduce_col_addrmod_<true>(fidelity, tensor_shape);
                 _llk_math_reduce_col_mop_config_<POOL_TYPE, true>(fidelity, tensor_shape);

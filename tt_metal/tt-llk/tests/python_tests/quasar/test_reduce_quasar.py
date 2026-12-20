@@ -93,12 +93,28 @@ class REDUCE_TILE_BANK_OFF(TemplateParameter):
         return "constexpr bool REDUCE_TILE_BANK = false;"
 
 
+@dataclass
+class REDUCE_OPERAND_FORMATS_ON(TemplateParameter):
+    """The math thread programs SrcA and SrcB from the two operands' own register formats, as llk_math_reduce_init does. Fieldless."""
+
+    def convert_to_cpp(self) -> str:
+        return "constexpr bool REDUCE_OPERAND_FORMATS = true;"
+
+
+@dataclass
+class REDUCE_OPERAND_FORMATS_OFF(TemplateParameter):
+    """The math thread programs SrcA and SrcB from the one math format, which every id with equal operand formats uses."""
+
+    def convert_to_cpp(self) -> str:
+        return "constexpr bool REDUCE_OPERAND_FORMATS = false;"
+
+
 LOW_MANTISSA_FORMATS = (DataFormat.Float16, DataFormat.Tf32, DataFormat.Float32)
 
 
 def kernel_table_has_low_mantissa(formats, dest_acc):
-    """The Column gate of the llk_api inits: a low-mantissa format anywhere in the kernel's descriptor table (data, scaler and
-    output buffer), here the formats the harness infers for the data, scaler and output.
+    """The Column gate of the llk_api inits (kernel_table_has_low_mantissa in llk_operands.h): a low-mantissa format anywhere in the
+    kernel's descriptor table (data, scaler and output buffer), here the formats the harness infers for the data, scaler and output.
     """
     config = data_formats(
         input_format=formats.input_format,
@@ -125,24 +141,121 @@ def reduce_tile_bank(
     *,
     full_tile_only,
 ):
-    """The opt-in of one build, the compile-time tile_bank of the llk_api inits (the harness kernels read their formats at run time,
-    so the table gate is decided here). Row: with the tile dimensions a compile axis (perf ids) only a full 32x32 tile takes it, with
-    them a runtime axis (functional ids) the LLK falls back to one bank per face at run time. Column: every tile shape, if the table has a low-mantissa format.
-    """
+    """The opt-in of one build, the compile-time tile_bank of the llk_api inits (the harness kernels read their formats at run time, so
+    the Column table gate is decided here). With the tile dimensions a compile axis (perf ids) only a full 32x32 tile takes it, so a
+    partial-tile build is the per-face build; with the tile dimensions a runtime axis (functional ids) the build serves every tile shape
+    and the LLK falls back to one bank per face at run time. Column SUM/AVG also needs a low-mantissa format in the table, as the llk_api
+    does (the kernel then decides the one-phase fallback at run time)."""
     eligible = (
         dest_acc == DestAccumulation.Yes
         and reduce_dim in (ReduceDimension.Row, ReduceDimension.Column)
         and pool_type in (ReducePool.Sum, ReducePool.Average)
         and math_fidelity in (MathFidelity.HiFi3, MathFidelity.HiFi4)
     )
-    if eligible and reduce_dim == ReduceDimension.Column:
-        if kernel_table_has_low_mantissa(formats, dest_acc):
-            return REDUCE_TILE_BANK_ON()
+    if (
+        eligible
+        and reduce_dim == ReduceDimension.Column
+        and not kernel_table_has_low_mantissa(formats, dest_acc)
+    ):
         return REDUCE_TILE_BANK_OFF()
     full_tile = tile_shape.total_num_faces() == 4 and tile_shape.face_r_dim == 16
     if eligible and (full_tile or not full_tile_only):
         return REDUCE_TILE_BANK_ON()
     return REDUCE_TILE_BANK_OFF()
+
+
+def reduce_row_phase_products(
+    src_a, src_b, input_format, math_fidelity, tile_idx, tile_shape
+):
+    """Per fidelity phase and face, the 16x16 products one tile of a Row SUM/AVG adds into Dest (shape [phases][4 faces][256]).
+
+    Same operands, transposes and phase masks as ReduceGapoolGolden; the products are exact for the sparse stimuli this is used with.
+    """
+    golden = ReduceGapoolGolden()
+    dim = tile_shape.face_c_dim
+    face_size = dim * dim
+    tile_size = tile_shape.total_tile_size()
+    a = src_a[tile_idx * tile_size : (tile_idx + 1) * tile_size].to(torch.float32)
+    a = a.view(4, dim, dim).transpose(1, 2).contiguous().flatten()
+    b = src_b[:face_size].to(torch.float32)
+    phases = ReduceGapoolGolden.MATH_FIDELITY_TO_ITER_COUNT[math_fidelity] + 1
+    products = []
+    for phase in range(phases):
+        # The scaler is SrcA and the data SrcB, as in ReduceGapoolGolden._compute_gapool
+        scaler_masked, data_masked = golden._apply_fidelity_masking(
+            input_format, b, a, phase
+        )
+        products.append(
+            torch.matmul(
+                scaler_masked.view(1, dim, dim).float(),
+                data_masked.view(4, dim, dim).float(),
+            ).view(4, -1)
+        )
+    return products
+
+
+def reduce_row_exact_order(
+    src_a,
+    src_b,
+    input_format,
+    math_fidelity,
+    tile_cnt,
+    tile_shape,
+    *,
+    phase_major=False,
+):
+    """Dest value of every lane of a Row SUM to-one reduce when each MVMUL rounds into Dest (fp32 per write).
+
+    Output faces 0 and 2 hold the f0+f1 and f2+f3 sums. The one-bank-per-face walk and the tile-bank walk accumulate all phases of
+    a lane's first face and then all phases of its second (phase_major=False). phase_major=True is the order that interleaves the
+    two faces phase by phase, kept only to prove a stimulus tells the two orders apart.
+    """
+    dim = tile_shape.face_c_dim
+    golden = ReduceGapoolGolden()
+    acc = torch.zeros(2, dim * dim, dtype=torch.float32)
+    for tile in range(tile_cnt):
+        products = reduce_row_phase_products(
+            src_a, src_b, input_format, math_fidelity, tile, tile_shape
+        )
+        for pair in range(2):
+            first, second = 2 * pair, 2 * pair + 1
+            order = (
+                [(f, p) for p in range(len(products)) for f in (first, second)]
+                if phase_major
+                else [(f, p) for f in (first, second) for p in range(len(products))]
+            )
+            for face, phase in order:
+                acc[pair] = acc[pair] + products[phase][face]
+    face_results = torch.zeros(4, dim * dim, dtype=torch.float32)
+    face_results[0], face_results[2] = acc[0], acc[1]
+    return golden._accumulate_gapool_results(
+        face_results,
+        src_b,
+        DataFormat.Float32,
+        ReduceDimension.Row,
+        ReduceGapoolGolden.MATH_FIDELITY_TO_ITER_COUNT[math_fidelity],
+        tile_shape,
+        fp32_acc=True,
+    )
+
+
+def reduce_row_order_stimulus(tile_cnt):
+    """Float32 tiles whose Row SUM to-one result depends on the order of the Dest accumulation.
+
+    Every face row holds one non-zero element, so each MVMUL product is exact. In each lane the first face of a pair holds 1 + 2^-10
+    (its 2^-10 comes with a later fidelity phase than the 1), the second face 2^24, and the second tile -2^24 in the first face (any further tile is zero). Adding
+    all phases of the first face before the second gives 2^24 + 2 - 2^24 = 2; interleaving them phase by phase loses the 2^-10 against
+    2^24 and gives 0.
+    """
+    dim = 16
+    tiles = torch.zeros(tile_cnt, 4, dim, dim, dtype=torch.float32)
+    for row in range(dim):
+        for pair in range(2):
+            first, second = 2 * pair, 2 * pair + 1
+            tiles[0, first, row, row] = 1 + 2**-10
+            tiles[0, second, row, (row + 3) % dim] = 2.0**24
+            tiles[1, first, row, (row + 5) % dim] = -(2.0**24)
+    return tiles.flatten()
 
 
 # Per-tile SrcA scales: distinct magnitudes make a re-read SrcA tile miss the golden
@@ -250,6 +363,9 @@ def test_reduce_quasar(
     unpack_num_tiles=1,
     distinct_tile_magnitudes=False,
     input_dimensions=None,
+    operand_formats=False,
+    order_sensitive=False,
+    per_face_path=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
 
@@ -259,7 +375,7 @@ def test_reduce_quasar(
     src_A, tile_cnt, _, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_dimensions,
-        stimuli_format_B=formats.input_format_B,
+        stimuli_format_B=formats.input_format,
         input_dimensions_B=tile_dimensions,
         tile_dimensions=tile_dimensions,
     )
@@ -292,9 +408,34 @@ def test_reduce_quasar(
                 1 / math.sqrt(tile_dimensions[0] * tile_dimensions[1]),
             )
 
+    if order_sensitive:
+        # Dest accumulation order: sparse stimulus, golden that rounds into Dest per MVMUL, bit-exact compare
+        src_A = reduce_row_order_stimulus(tile_cnt)
+
     output_tile_cnt = 1 if is_reduce_to_one else tile_cnt
 
-    if not is_perf:
+    if not is_perf and order_sensitive:
+        golden_tensor = reduce_row_exact_order(
+            src_A,
+            src_B,
+            formats.input_format,
+            math_fidelity,
+            tile_cnt,
+            tile_shape,
+        )
+        phase_major_tensor = reduce_row_exact_order(
+            src_A,
+            src_B,
+            formats.input_format,
+            math_fidelity,
+            tile_cnt,
+            tile_shape,
+            phase_major=True,
+        )
+        assert not torch.equal(
+            golden_tensor, phase_major_tensor
+        ), "the stimulus does not tell the two accumulation orders apart"
+    elif not is_perf:
         if pool_type == ReducePool.Max:
             generate_golden = get_golden_generator(ReduceGolden)
             golden_tensor = generate_golden(
@@ -334,6 +475,26 @@ def test_reduce_quasar(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
+    tile_bank_template = (
+        REDUCE_TILE_BANK_OFF()
+        if per_face_path
+        else reduce_tile_bank(
+            dest_acc,
+            reduce_dim,
+            pool_type,
+            math_fidelity,
+            tile_shape,
+            formats,
+            full_tile_only=is_perf,
+        )
+    )
+    # A full tile in a tile-bank build takes the tile-bank path (the other tile shapes fall back to one bank per face)
+    on_tile_bank_path = (
+        isinstance(tile_bank_template, REDUCE_TILE_BANK_ON)
+        and tile_shape.total_num_faces() == 4
+        and tile_shape.face_r_dim == 16
+    )
+
     test_config_kwargs = {
         "test_name": "sources/quasar/reduce_quasar_test.cpp",
         "formats": formats,
@@ -343,14 +504,11 @@ def test_reduce_quasar(
             MATH_OP(mathop=mathop, pool_type=pool_type),
             UNPACKER_ENGINE_SEL(),
             DEST_SYNC(dest_sync),
-            reduce_tile_bank(
-                dest_acc,
-                reduce_dim,
-                pool_type,
-                math_fidelity,
-                tile_shape,
-                formats,
-                full_tile_only=is_perf,
+            tile_bank_template,
+            (
+                REDUCE_OPERAND_FORMATS_ON()
+                if operand_formats
+                else REDUCE_OPERAND_FORMATS_OFF()
             ),
         ],
         "runtimes": [
@@ -399,6 +557,32 @@ def test_reduce_quasar(
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
+    if order_sensitive:
+        assert torch.equal(
+            res_tensor.to(torch.float32), golden_tensor.to(torch.float32)
+        ), "Dest accumulation order differs from the one-bank-per-face walk"
+        return
+
+    if on_tile_bank_path:
+        # The tile-bank path adds the same products into Dest in the same order as the one-bank-per-face walk, so the result is the
+        # golden bit for bit: a dropped fidelity phase moves a Float32 result by thousands of steps and fails here, where the default
+        # tolerance (about 3e-3 relative) lets a HiFi2 sum pass against a HiFi3 golden. The one exception is a Float16_b result of a
+        # wider input: the packer rounds Dest to bfloat16 and the golden rounds the other way in a few lanes, one step apart.
+        narrowed = (
+            formats.output_format == DataFormat.Float16_b
+            and formats.input_format != DataFormat.Float16_b
+            and not formats.input_format.is_mx_format()
+        )
+        assert passed_test(
+            golden_tensor,
+            res_tensor,
+            formats.output_format,
+            tile_shape=tile_shape,
+            print_errors=True,
+            max_ulp=1 if narrowed else 0,
+        ), "Assert against golden failed"
+        return
+
     assert passed_test(
         golden_tensor,
         res_tensor,
@@ -432,44 +616,6 @@ def test_reduce_quasar_multi_tile_unpack(
         loop_factor=1,
         unpack_num_tiles=unpack_num_tiles,
         distinct_tile_magnitudes=True,
-    )
-
-
-# Narrow data with a wide scaler (Float16_b data, Float32 scaler), the pair metal takes when a kernel scales Float16_b data by a Float32
-# buffer: the scaler adds the second fidelity phase at HiFi3 and HiFi4 and steps the fidelity counter by 2. Unpack and math decide the
-# Column tile bank from the SrcA and SrcB formats separately (not from the data format alone), so these ids run that decision for a
-# pair where one operand is narrow. Float16_b and Float32 outputs are both paired with the Float32 scaler.
-NARROW_DATA_WIDE_SCALER_FORMATS = [
-    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b, DataFormat.Float32),
-    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32, DataFormat.Float32),
-]
-
-
-@pytest.mark.quasar
-@parametrize(
-    formats=NARROW_DATA_WIDE_SCALER_FORMATS,
-    tile_dimensions=[(32, 32), (16, 32), (32, 16)],
-    reduce_dim=[ReduceDimension.Column],
-    pool_type=[ReducePool.Sum, ReducePool.Average],
-    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
-    is_reduce_to_one=[False, True],
-)
-def test_reduce_quasar_narrow_data_wide_scaler(
-    formats, tile_dimensions, reduce_dim, pool_type, math_fidelity, is_reduce_to_one
-):
-    """Column SUM/AVG of Float16_b data with a Float32 scaler in a 32-bit Dest, full and partial tiles, at HiFi2 (one phase),
-    HiFi3 and HiFi4 (two phases)."""
-    test_reduce_quasar(
-        formats,
-        tile_dimensions,
-        DestAccumulation.Yes,
-        reduce_dim,
-        pool_type,
-        math_fidelity,
-        is_reduce_to_one,
-        DEST_SYNC().dest_sync,  # DestSync.Half
-        [PerfRunType.L1_TO_L1],
-        1,
     )
 
 
@@ -544,6 +690,145 @@ def test_reduce_quasar_dest_depth(
         [PerfRunType.L1_TO_L1],
         1,
         input_dimensions=[32 * blocks * max_dest_tiles(dest_acc, DestSync.Half), 32],
+    )
+
+
+# Row SUM/AVG with HiFi3/HiFi4 and a 32-bit Dest takes one SrcB bank per tile (the tile-bank path). The scaler is in SrcA and the
+# data in SrcB; with a 32-bit Dest Float16_b stays Float16_b in the source registers and Float32 becomes Tf32, and only
+# Float16/Tf32 carry the low mantissa bits the HiFi phases use. So the formats of the two operands fix the phase schedule
+# (phase count, counter step): equal-format ids of test_reduce_quasar reach 3 (HiFi3) and 4 (HiFi4) phases with step 1, and
+# these (data, scaler) pairs reach the others (a data format in the list below that is not named takes the schedule of its register format):
+#   Float16_b data, Float16_b scaler: 1 phase (SrcA and SrcB narrow), the single replay branch
+#   Float16_b data, Float32 scaler:   2 phases, step 1 (SrcA wide, SrcB narrow)
+#   Float32 data,   Float16_b scaler: 2 phases, step 2 (SrcA narrow, SrcB wide)
+# Float32 data with a Float32 scaler is the equal-format Float32 id of test_reduce_quasar, so it is not repeated here. MxFp4 data
+# (the one MX pair every other test keeps) unpacks to Float16_b registers, so it takes the one-phase schedule of the Float16_b data.
+TILE_BANK_DATA_FORMATS = [DataFormat.Float16_b, DataFormat.Float32, DataFormat.MxFp4]
+
+
+def tile_bank_scaler_formats(data_format):
+    return [DataFormat.Float16_b] + (
+        [DataFormat.Float32] if data_format == DataFormat.Float16_b else []
+    )
+
+
+def tile_bank_operand_formats(data_format, scaler_format):
+    outputs = (
+        [DataFormat.Float16_b]
+        if data_format.is_mx_format()
+        else [DataFormat.Float16_b, DataFormat.Float32]
+    )
+    return [
+        InputOutputFormat(data_format, output, input_format_B=scaler_format)
+        for output in outputs
+    ]
+
+
+@pytest.mark.quasar
+@parametrize(
+    data_format=TILE_BANK_DATA_FORMATS,
+    scaler_format=tile_bank_scaler_formats,
+    formats=tile_bank_operand_formats,
+    pool_type=[ReducePool.Sum, ReducePool.Average],
+    # Float16_b is exact at LoFi, which is why get_valid_math_fidelities stops there; this test exercises the phase
+    # schedule that HiFi3/HiFi4 resolve to for these operand formats, so it names the fidelities itself.
+    math_fidelity=[MathFidelity.HiFi3, MathFidelity.HiFi4],
+    is_reduce_to_one=lambda formats, pool_type: reduce_is_reduce_to_one_modes(
+        formats, ReduceDimension.Row, pool_type
+    ),
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+)
+def test_reduce_quasar_tile_bank_operand_formats(
+    data_format,
+    scaler_format,
+    formats,
+    pool_type,
+    math_fidelity,
+    is_reduce_to_one,
+    dest_sync,
+):
+    """Row SUM/AVG tile-bank path with the data and the scaler in different formats, one id per phase schedule."""
+    test_reduce_quasar(
+        formats,
+        (32, 32),
+        DestAccumulation.Yes,
+        ReduceDimension.Row,
+        pool_type,
+        math_fidelity,
+        is_reduce_to_one,
+        dest_sync,
+        [PerfRunType.L1_TO_L1],
+        1,
+        operand_formats=True,
+    )
+
+
+# Narrow data with a wide scaler (Float16_b data, Float32 scaler), the pair metal takes when a kernel scales Float16_b data by a Float32
+# buffer: the scaler adds the second fidelity phase at HiFi3 and HiFi4 and steps the fidelity counter by 2. Unpack and math decide the
+# Column tile bank from the SrcA and SrcB formats separately, so these ids run that decision for a pair where one operand is narrow.
+NARROW_DATA_WIDE_SCALER_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32, DataFormat.Float32),
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=NARROW_DATA_WIDE_SCALER_FORMATS,
+    tile_dimensions=[(32, 32), (16, 32), (32, 16)],
+    pool_type=[ReducePool.Sum, ReducePool.Average],
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    is_reduce_to_one=[False, True],
+)
+def test_reduce_quasar_narrow_data_wide_scaler(
+    formats, tile_dimensions, pool_type, math_fidelity, is_reduce_to_one
+):
+    """Column SUM/AVG of Float16_b data with a Float32 scaler in a 32-bit Dest, full and partial tiles, at HiFi2 (one phase),
+    HiFi3 and HiFi4 (two phases)."""
+    test_reduce_quasar(
+        formats,
+        tile_dimensions,
+        DestAccumulation.Yes,
+        ReduceDimension.Column,
+        pool_type,
+        math_fidelity,
+        is_reduce_to_one,
+        DEST_SYNC().dest_sync,  # DestSync.Half
+        [PerfRunType.L1_TO_L1],
+        1,
+        operand_formats=True,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=[InputOutputFormat(DataFormat.Float32, DataFormat.Float32)],
+    math_fidelity=[MathFidelity.HiFi3, MathFidelity.HiFi4],
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    tile_cnt=runtime([2, 8]),
+    per_face_path=[False, True],
+)
+def test_reduce_quasar_tile_bank_dest_order(
+    formats, math_fidelity, dest_sync, tile_cnt, per_face_path
+):
+    """Row SUM to-one with 32-bit Dest: every lane accumulates its faces and fidelity phases in the order of the one-bank-per-face
+    walk, bit for bit (a cancellation stimulus that an interleaving of the two faces of a lane fails, see reduce_row_order_stimulus).
+    per_face_path=True builds the same ids without the tile-bank path: the control that the model follows the one-bank-per-face kernels.
+    """
+    test_reduce_quasar(
+        formats,
+        (32, 32),
+        DestAccumulation.Yes,
+        ReduceDimension.Row,
+        ReducePool.Sum,
+        math_fidelity,
+        True,
+        dest_sync,
+        [PerfRunType.L1_TO_L1],
+        1,
+        input_dimensions=[32 * tile_cnt, 32],
+        order_sensitive=True,
+        per_face_path=per_face_path,
     )
 
 
@@ -653,6 +938,7 @@ def test_reduce_mxfp4_2x_gapool_quasar(
                 formats,
                 full_tile_only=is_perf,
             ),
+            REDUCE_OPERAND_FORMATS_OFF(),
         ],
         "runtimes": [
             generate_input_dim(input_dimensions, input_dimensions),

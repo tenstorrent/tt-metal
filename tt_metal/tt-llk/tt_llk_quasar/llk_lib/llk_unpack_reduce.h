@@ -27,8 +27,9 @@ using namespace ckernel;
  * @param num_tiles: Number of tiles to unpack at a time for SrcA; SrcB will only have its first face unpacked.
  * @param clear_data_src: Clear the data source bank before every face, values = <true/false>
  * @tparam TILE_BANK: REDUCE_ROW or REDUCE_COL SUM/AVG of a full 4-face tile: one UNPACR writes the whole data tile into one source bank (SrcB for
- *         REDUCE_ROW, SrcA for REDUCE_COL) and sets one data valid
- *         (the math side must run @ref _llk_math_reduce_init_ with the same TILE_BANK); ignored for any other shape or clear_data_src.
+ *         Row, SrcA for Column) and sets one data valid (the math side must run @ref _llk_math_reduce_init_ with the same TILE_BANK, for any
+ *         format: both LLK inits apply the same shape rule); take it from @ref reduce_row_tile_bank or @ref reduce_col_tile_bank, which are
+ *         false on the 4-row FPU. Any other shape, or clear_data_src, keeps one bank per face (@ref reduce_row_tile_bank_tile).
  */
 template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION, bool TILE_BANK = false>
 inline void _llk_unpack_reduce_mop_config_(
@@ -44,28 +45,22 @@ inline void _llk_unpack_reduce_mop_config_(
 
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
 
-    if constexpr (swap_operands && TILE_BANK)
+    constexpr bool col_sum_avg = REDUCE_DIMENSION == ReduceDim::REDUCE_COL && POOL_TYPE != PoolType::MAX;
+    static_assert(
+        !TILE_BANK || ((swap_operands || col_sum_avg) && FACE_R_DIM == 2 * MATH_ROWS),
+        "TILE_BANK is for Row and Column SUM/AVG on the 8-row FPU, see reduce_row_tile_bank and reduce_col_tile_bank");
+    if constexpr (TILE_BANK)
     {
-        // Same shape rule as _reduce_row_sum_tile_bank_ on the math thread (the 4-row FPU stays per face)
-        if (!clear_data_src && num_faces == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM && FACE_R_DIM == 2 * MATH_ROWS)
+        // The shape rule the math thread applies in _llk_math_reduce_init_; clear_data_src is set for exactly the MxFp4_2x data
+        if (reduce_row_tile_bank_tile(tensor_shape, clear_data_src))
         {
-            // One UNPACR writes all four faces into one SrcB bank and sets its data valid once
-            const std::uint32_t unpack_data_tile = TT_OP_UNPACR1_TILE_INC(0, 1 /*Src Tile Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/);
+            // One UNPACR writes all four faces of the data tile into one source bank (SrcB for Row, SrcA for Column) and sets its data valid once
+            const std::uint32_t unpack_data_tile = swap_operands ? TT_OP_UNPACR1_TILE_INC(0, 1 /*Src Tile Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/)
+                                                                 : TT_OP_UNPACR0_TILE_INC(0, 1 /*Src Tile Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/);
+            const std::uint32_t unpack_scaler_face = swap_operands ? TT_OP_UNPACR0_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/)
+                                                                   : TT_OP_UNPACR1_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/);
             ckernel_template temp(num_tiles, 1, unpack_data_tile);
-            temp.set_start_op(TT_OP_UNPACR0_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/));
-            temp.program_bank0_sw_cntl(instrn_buffer);
-            return;
-        }
-    }
-    if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_COL && POOL_TYPE != PoolType::MAX && TILE_BANK)
-    {
-        // Same shape rule as _reduce_col_tile_bank_ on the math thread
-        if (!clear_data_src && num_faces == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM && FACE_R_DIM == 2 * MATH_ROWS)
-        {
-            // One UNPACR writes all four faces into one SrcA bank and sets its data valid once
-            const std::uint32_t unpack_data_tile = TT_OP_UNPACR0_TILE_INC(0, 1 /*Src Tile Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/);
-            ckernel_template temp(num_tiles, 1, unpack_data_tile);
-            temp.set_start_op(TT_OP_UNPACR1_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/));
+            temp.set_start_op(unpack_scaler_face);
             temp.program_bank0_sw_cntl(instrn_buffer);
             return;
         }
