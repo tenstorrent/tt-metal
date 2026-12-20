@@ -99,6 +99,7 @@ def test_ring_sdpa_math_exp(mesh_device):
                 fp32_dest_acc_en=False, packer_l1_acc=False)  # fmt: skip
             pc.matmul_row_sums = True
         pc.math_exp_tiles = tiles
+        pc.accumulate_in_place = os.environ.get("SDPX_INPLACE", "0") == "1"
         return pc, compute, offset, f"{prec} q{q_chunk} k{k_chunk} w{width} extra{use_extra} bound{bound}"
 
     # Under the device profiler (TT_METAL_PROFILER_MID_RUN_DUMP=1): SDPX_REPS untraced calls per variant, no trace /

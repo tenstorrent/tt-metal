@@ -135,6 +135,8 @@ class PreviewAttention(Module):
         self.matmul_row_sums = False  # low precision: the softmax row sums on the math thread (score bound only)
         self.math_exp_tiles = 0  # low precision: exps per Q@K^T block on the math thread (score bound only)
         self.accumulate_in_place = True  # score bound: each K chunk's P@V / row sums L1-accumulated onto the state
+        if os.environ.get("MAGI2_SDPA_IN_PLACE") == "0":  # DEV ONLY: model-path A/B
+            self.accumulate_in_place = False
         self._sdpa_configs: dict[int, tuple] = {}  # local rows -> (program config, ccl offset)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
