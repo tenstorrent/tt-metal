@@ -19,7 +19,32 @@ caching with GDP snapshots; serve.sh defaults (max context 1048576, decode bucke
 | 16 | 4096 | 19.654 | 50.9 | 814 | | 0.818 |
 | 16 | 32768 | 20.634 | 48.5 | 775 | 16.536 | 0.801 |
 | 16 | 65470 (largest at B=16: 16 x 1M needs 131072 KV blocks, the pool holds 8208) | 21.184 | 47.2 | 755 | | 0.805 |
-Gap part by part: DECODE_PARTS_PENDING
+Gap part by part (final_parts at 4b59035cdcf, 11:48Z: decode code same as the release; one traced step with
+NEMO_STEP_TRACE=1 marks, per program kind, "until next mark" so gaps count to the kind before them; floors from
+tools/roofline.py with each term assigned to its program: MoE = experts + shared + router gate + latent projections,
+MQA = mqa_proj + indexer + KV/indexer cache, GDP = gdp_proj + gdp_wo + state):
+
+| part | B=1 ctx 32768: measured / floor / gap (ms) | B=16 every row at 32768: measured / floor / gap (ms) |
+|---|---|---|
+| MoE FFN (28 layers) | 2.280 / 1.968 / 0.312 | 11.417 / 13.718* / -2.30* |
+| MQA mixer (8; fused at B=1, interim at B=16) | 1.066 / 0.214 / **0.852** | 6.724 (pre 5.442 + wo 1.282) / 0.828 / **5.896** |
+| GDP mixer (32) | 1.498 / 1.047 / 0.451 | 3.834 / 1.415 / **2.419** |
+| dense FFN (4) | 0.171 / 0.157 / 0.014 | 0.343 / 0.157 / 0.186 |
+| lm_head | 0.453 / 0.418 / 0.035 | 0.473 / 0.418 / 0.056 |
+| embed | 0.023 / 0 / 0.023 | 0.042 / 0 / 0.042 |
+| sum of kinds | 5.491 / 3.802 / 1.689 | 22.834 / 16.536 / 6.30 |
+| timed step (no marks) | 5.500 (residual +0.009 outside the kinds) | 22.320 (marks add 0.51 ms) |
+
+\* The B=16 MoE floor assumes 138.6 distinct experts per layer, which is what uniform routing of 16 rows x top-k
+would give. The test rows are real text, and their routes hit fewer experts (the MoE span varies 265-558 us per
+layer), so this floor does not bind here.
+This step (22.32 ms) is slower than final_speed's 20.63 ms at the same B and context. The two use different prompts,
+so they route differently.
+Where the gap is:
+- B=1 (1.70 ms): MQA is 0.85 ms, about 0.11 ms per layer over its floor (the fused MQA program at 133 us vs a
+  27 us floor). GDP is 0.45 ms (47 us vs 33 us per layer), MoE 0.31 ms.
+- B=16: the interim MQA path is 5.9 ms. Its unmarked ops between mqa_pre and mqa_wo take ~570 us per layer. Fused
+  MQA at B=16 is opt-in after the served hang. GDP is 2.4 ms (120 us vs 44 us per layer at B=16).
 
 ### 2. Prefill (FPU util = FPU floor / measured; served L1 reserve on)
 PREFILL_PENDING
