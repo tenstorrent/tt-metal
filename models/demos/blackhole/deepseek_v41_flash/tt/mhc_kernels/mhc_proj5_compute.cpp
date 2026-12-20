@@ -28,7 +28,12 @@ void kernel_main() {
     constexpr uint32_t cb_q = get_compile_time_arg_val(6);
     constexpr uint32_t cb_p = get_compile_time_arg_val(7);
     constexpr uint32_t TPJ = get_compile_time_arg_val(8);
+#if defined(FZ_NG)
+    // DSV41_FZMHC gs: the groups of this core (a twin core of the same column range has the others)
+    const uint32_t NGRP = get_arg_val<uint32_t>(0);
+#else
     constexpr uint32_t NGRP = get_compile_time_arg_val(9);
+#endif
 
     compute_kernel_hw_startup(cb_x, cb_w, cb_p);
     CircularBuffer x(cb_x), w(cb_w), ones(cb_ones), sel(cb_sel), sq(cb_sq), z(cb_z), q(cb_q), p(cb_p);
