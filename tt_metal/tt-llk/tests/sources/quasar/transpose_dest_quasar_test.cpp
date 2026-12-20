@@ -103,7 +103,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
                     if constexpr (
-                        unpack_to_dest && MATH_TRANSPOSE_FACES && (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE))
+                        unpack_to_dest && MATH_TRANSPOSE_FACES && !TRANSPOSE_BLOCK &&
+                        (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE))
                     {
                         // transpose_tile: one DEST loan per tile, holding that tile's unpack and dummy SrcB valid.
                         for (std::uint32_t i = 0; i < tiles_in_block; ++i)
@@ -120,9 +121,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         for (std::uint32_t i = 0; i < tiles_in_block; ++i)
                         {
                             _llk_unpack_unary_operand_to_dest_tile_(block * tiles_in_block + i /*l1_tile_idx*/, i /*dst_tile_idx*/);
-                            // transpose_tile posts each tile's dummy SrcB valid; L1_TO_L1 hands DEST over per section,
-                            // so its transposes cannot start before the section is done.
-                            if constexpr (MATH_TRANSPOSE_FACES && PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
+                            // transpose_tile posts each tile's dummy SrcB valid in the loan; transpose_block and L1_TO_L1 post them after it.
+                            if constexpr (MATH_TRANSPOSE_FACES && !TRANSPOSE_BLOCK && PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
                             {
                                 _llk_unpack_set_srcB_dummy_valid_();
                             }
@@ -140,7 +140,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         }
                     }
 
-                    if constexpr (!(unpack_to_dest && MATH_TRANSPOSE_FACES &&
+                    if constexpr (!(unpack_to_dest && MATH_TRANSPOSE_FACES && !TRANSPOSE_BLOCK &&
                                     (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)))
                     {
                         // After datacopy consumes SrcA and clears its dvalid, provide
@@ -199,7 +199,7 @@ inline void run_datacopy_transpose_loop(
                     _llk_math_eltwise_unary_datacopy_(dst_index + i);
                 }
             }
-            else if constexpr (sync_dest && !MATH_TRANSPOSE_FACES)
+            else if constexpr (sync_dest && (!MATH_TRANSPOSE_FACES || TRANSPOSE_BLOCK))
             {
                 _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
                 _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
@@ -215,7 +215,7 @@ inline void run_datacopy_transpose_loop(
             }
             for (std::uint32_t i = 0; i < tiles_in_block; ++i)
             {
-                if constexpr (sync_dest && unpack_to_dest && MATH_TRANSPOSE_FACES)
+                if constexpr (sync_dest && unpack_to_dest && MATH_TRANSPOSE_FACES && !TRANSPOSE_BLOCK)
                 {
                     // transpose_tile lends DEST to unpack for each tile.
                     _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
@@ -292,7 +292,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 // cannot produce until the preceding SrcB block is consumed.
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    if constexpr (unpack_to_dest && MATH_TRANSPOSE_FACES)
+                    if constexpr (unpack_to_dest && MATH_TRANSPOSE_FACES && !TRANSPOSE_BLOCK)
                     {
                         // transpose_tile: math lends DEST for each tile's unpack, then consumes its dummy SrcB valid.
                         for (std::uint32_t i = 0; i < tiles_in_block; ++i)

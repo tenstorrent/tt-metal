@@ -186,6 +186,27 @@ ALWI void transpose_tile(uint32_t icb, uint32_t itile, uint32_t idst) {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void transpose_block(uint32_t icb, uint32_t start_itile, uint32_t start_idst, uint32_t ntiles) {
+#if defined(ARCH_QUASAR) && (defined(TRISC_MATH) || defined(TRISC_UNPACK))
+    const std::uint32_t dst_format = get_operand_dst_format(icb);
+    const bool is_32bit =
+        (dst_format == (std::uint32_t)DataFormat::Float32) || (dst_format == (std::uint32_t)DataFormat::Int32);
+    if (is_32bit && UnpackToDestEn && operand_fits_unpack_to_dest<false>(get_operand_id(icb))) {
+        LLK_SAN_FUNCTION();
+        // One Dest loan for the block. SrcB holds two dummy valids and math drains them only after the return,
+        // so they follow it.
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+        for (uint32_t i = 0; i < ntiles; ++i) {
+            UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+                icb, start_itile + i, start_idst + i)));
+        }
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+        for (uint32_t i = 0; i < ntiles; ++i) {
+            UNPACK((llk_unpack_set_srcb_dummy_valid()));
+            MATH((llk_math_transpose_dest(start_idst + i)));
+        }
+        return;
+    }
+#endif
     for (uint32_t i = 0; i < ntiles; ++i) {
         transpose_tile<is_fp32_dest_acc_en>(icb, start_itile + i, start_idst + i);
     }
