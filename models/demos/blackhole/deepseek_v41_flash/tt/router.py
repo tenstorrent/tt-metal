@@ -356,6 +356,46 @@ class DSV41Gate(TTMoEGate):
         S = S or (big_s if T > 16 else ROUTER_S)
         rb = router_rbank()
         wk, bt = self._mm_consts(S, rb, router_wbfp8())
+        outs = self.__dict__.pop("_fzt_outs", None)
+        dspo = self.__dict__.pop("_fzt_dspo", None)
+        if (outs is not None or dspo is not None) and T <= 16:
+            # DSV41_FZTAIL_RPFS: the attention-side call_post prefetched this router's weights into L1 on the 'wide' cores
+            # (tt/kft_fpf.py); same program on those cores, weights read locally: bit-identical.
+            # DSV41_FZTAIL_DSPO at T 9..16: the MoE dispatch joins this program (tt/router_shared.py _dspo)
+            from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
+            from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+            from models.demos.blackhole.deepseek_v41_flash.tt import router_shared as RS
+            from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_outputs, router_program
+
+            md = tt_x.device()
+            rpf = kft_fpf.take(md, "router", wk) if outs is not None and S == ROUTER_S else None
+            if outs is None:
+                outs = router_outputs(md, T, self.k)
+            rc = RS.router_cores(S, "wide")
+
+            def build(cores, done=None):
+                return router_program(
+                    tt_x,
+                    wk,
+                    bt,
+                    S,
+                    self.k,
+                    1e-20,
+                    self.scaling_factor / ROUTED_GAIN,
+                    out_l1=True,
+                    cores=rc,
+                    outs=outs,
+                    rbank=rb,
+                    rpf=rpf,
+                    done=done,
+                )
+
+            prog, io, outs = build(None)
+            if dspo is None or not RS._dspo(md, self, rc, outs, lambda c, done=None: build(c, done)[0], io, dspo, T):
+                ttnn.generic_op(*CD.host_prog(md, io, prog))
+            if rpf is not None:
+                ttnn.deallocate(rpf)  # (enqueued: the router reads it before any later program can reuse the space)
+            return outs
         return router_fused(
             tt_x,
             wk,
@@ -372,7 +412,7 @@ class DSV41Gate(TTMoEGate):
     def fused2_s(self):
         return ROUTER_S
 
-    def fused2_program(self, tt_x: ttnn.Tensor, cores, signal=None, outs=None, rpf=None):
+    def fused2_program(self, tt_x: ttnn.Tensor, cores, signal=None, outs=None, rpf=None, done=None):
         """The program ``_forward_fused2`` runs at T <= 16, on ``cores`` (12 * ROUTER_S logical cores), not run: (ProgramDescriptor,
         io tensors, (weights, ids)); None where the forward would not use it (tt/router_shared.py)."""
         from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_program, router_rbank, router_wbfp8
@@ -396,6 +436,7 @@ class DSV41Gate(TTMoEGate):
             outs=outs,
             rbank=rb,
             rpf=rpf,
+            done=done,
         )
 
     def _forward_exact(self, tt_x: ttnn.Tensor):

@@ -255,7 +255,22 @@ void kernel_main() {
         noc.async_write(cbo, w_acc, K * 2, {.offset_bytes = 0}, {.page_id = t, .offset_bytes = 0});
         noc.async_write(cbo, i_acc, K * 2, {.offset_bytes = 64}, {.page_id = t, .offset_bytes = 0});
         noc.async_write_barrier();
+#ifdef DSPO_SIG_N
+        // DSV41_FZTAIL_DSPO: the MoE dispatch in this program reads the row once every row owner has signalled (L1
+        // outputs)
+        for (uint32_t q = 0; q < DSPO_SIG_N; ++q) {
+            noc_semaphore_inc(
+                get_noc_addr(
+                    get_common_arg_val<uint32_t>(DSPO_BASE + 2 * q),
+                    get_common_arg_val<uint32_t>(DSPO_BASE + 2 * q + 1),
+                    get_semaphore(DSPO_SEM)),
+                1);
+        }
+#endif
     }
+#ifdef DSPO_SIG_N
+    noc_async_atomic_barrier();
+#endif
     *fa = 0;
     *fb = 0;
 }

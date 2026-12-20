@@ -82,13 +82,26 @@ def front_job(mhc, T):
     return dict(kind="front", src=wt, page=4096, count=NW, stride=1, bases=bases, dtype=ttnn.float32)
 
 
-def router_job(gate, T):
+def rpfs_enabled():
+    """DSV41_FZTAIL_RPFS=1 (call time): the router weights are prefetched for the STANDALONE router too (T 9..16: the layers that run the
+    tensor-parallel shared expert and the one-program router as separate programs, B=16 k=3 and B=8 k=5)"""
+    return os.environ.get("DSV41_FZTAIL_RPFS", "0") == "1"
+
+
+def router_job(gate, T, standalone=False):
     """the prefetch job of the router + shared-expert program at T token rows (tt/router_shared.py), or None when it would not run or not
-    take the prefetched path (switch off, T > 16, a router reader variant other than the stock one)."""
-    if not rpf_enabled() or gate is None or T > 16 or not hasattr(gate, "fused2_program"):
-        return None
-    if os.environ.get("DSV41_ROUTER_SHARED", "0") != "1" or os.environ.get("DSV41_ROUTER", "fused") != "fused2":
-        return None
+    take the prefetched path (switch off, T > 16, a router reader variant other than the stock one). ``standalone``: the job of the
+    one-program router that runs alone (DSV41_FZTAIL_RPFS, router.DSV41Gate._forward_fused2), on the 'wide' cores"""
+    if standalone:
+        if not rpfs_enabled() or gate is None or T > 16 or not hasattr(gate, "fused2_program"):
+            return None
+        if os.environ.get("DSV41_ROUTER", "fused") != "fused2":
+            return None
+    else:
+        if not rpf_enabled() or gate is None or T > 16 or not hasattr(gate, "fused2_program"):
+            return None
+        if os.environ.get("DSV41_ROUTER_SHARED", "0") != "1" or os.environ.get("DSV41_ROUTER", "fused") != "fused2":
+            return None
     from models.demos.blackhole.deepseek_v41_flash.tt import router_mm as RM
     from models.demos.blackhole.deepseek_v41_flash.tt import router_shared as RS
 
@@ -100,13 +113,15 @@ def router_job(gate, T):
     KS, NC = RM.KT // S, RM.NT * S
     chain = S > 1 and os.environ.get("DSV41_ROUTER_CHAIN", "0") == "1"
     wk = gate._mm_consts(S)[0]
-    cores = RS.router_cores(S)
+    cores = RS.router_cores(S, "wide" if standalone else None)
     bases = {}
     for n in range(RM.NT):
         for s in range(S):
             c = cores[n * S + s]
             bases[(c.x, c.y)] = n * S + ((S - 1 - s) if chain else s)  # weight core index kw0 (router_mm_reader.cpp)
-    return dict(kind="router", src=wk, page=2048, count=KS, stride=NC, bases=bases, dtype=ttnn.bfloat16)
+    return dict(
+        kind="router", src=wk, page=2048, count=KS, stride=NC, bases=bases, dtype=ttnn.bfloat16, standalone=standalone
+    )
 
 
 def arm(md, job, buf):

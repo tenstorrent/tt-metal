@@ -37,6 +37,13 @@ CHUNK = Q * TILE_B
 GRID_W = 13
 NP_MAX = 10
 KSEM = 12  # DSV41_KF_TAIL_TAILAR: local semaphore of the comm / reducer cores counting the expand cores whose tail tiles are written
+GATE_SEM, REL_SEM = (
+    15,
+    13,
+)  # DSV41_FZTAIL_PFGATE: x-landed count on the gate core / prefetch release on the prefetching cores
+T2SEM = (
+    14  # DSV41_FZTAIL_TAR2: local semaphore of the comm / reducer cores counting the tail tiles written into their L1
+)
 TA_RM, TA_A, TA_S, TA_TMP, TA_O, TA_FOLD, TA_MID = (
     16,
     17,
@@ -217,7 +224,10 @@ class FuseTailAR:
             post_args.get("tail") if post_args is not None else None
         )  # DSV41_KF_TAIL_TAILAR: the MoE tail in this program
         tar_def = []
-        if tail is not None:
+        tar2 = tail is not None and bool(tail.get("tar2"))
+        if tar2:
+            tail = dict(tail)
+        if tail is not None and not tar2:
             n_prod = (2 if (post_args["T"] + V["TG"] - 1) // V["TG"] > 1 else 1) * NM
             tar_def = [("KFT_TAR_N", str(n_prod)), ("KFT_TAR_SEM", str(KSEM))]
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
@@ -240,6 +250,10 @@ class FuseTailAR:
             mset = _cores(mcores)
             gpc = QL
             assert max(c[1] for c in mcores) < min(c[1] for c in red)
+        t2 = None
+        if tar2:
+            t2 = self._tar2_plan(red, mcores if fused else [], post_args.get("pf") or [], T)
+            t2_set = _cores(t2["cores"])
         mpd = ttnn.MeshProgramDescriptor()
         rows = self.rows
         for r in range(rows):
@@ -275,7 +289,7 @@ class FuseTailAR:
                 )
                 cb_own = ttnn.CBDescriptor(
                     total_size=Q * TILE_B,
-                    core_ranges=red_set,
+                    core_ranges=_cores(red + t2["cores"]) if tar2 else red_set,
                     format_descriptors=[
                         ttnn.CBFormatDescriptor(
                             buffer_index=CB_OWN,
@@ -295,13 +309,21 @@ class FuseTailAR:
                 maxpn = max(len(ps) for ps in link_p)
                 cb_pkt = ttnn.CBDescriptor(
                     total_size=4 * maxpn * CHUNK,
-                    core_ranges=comm_set,
+                    core_ranges=_cores(list(self.comm.values()) + t2["cores"]) if tar2 else comm_set,
                     format_descriptors=[
                         ttnn.CBFormatDescriptor(buffer_index=CB_PKT, data_format=ttnn.bfloat16, page_size=CHUNK)
                     ],
                 )
                 cbs = [cb_recv, cb_out, cb_stg, cb_pkt, cb_own]
                 sems = [ttnn.SemaphoreDescriptor(SEM0 + p, ttnn.CoreType.WORKER, comm_set, 0) for p in range(NP)]
+                t2_def = []
+                if tar2:
+                    sems.append(
+                        ttnn.SemaphoreDescriptor(
+                            T2SEM, ttnn.CoreType.WORKER, _cores(red + list(self.comm.values()) + t2["cores"]), 0
+                        )
+                    )
+                    t2_def = [("FZT_TAR2_N", str(Q)), ("FZT_TAR2_SEM", str(T2SEM))]
 
                 kernels = []
                 rt_rd, rt_cp, rt_wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -319,7 +341,7 @@ class FuseTailAR:
                         compile_time_args=[CB_RECV, Q, NT, RING, int(self.in_l1), CB_OWN, TILE_B] + acc(part),
                         runtime_args=rt_rd,
                         common_runtime_args=[in_addr, gsem_addr],
-                        defines=tar_def,
+                        defines=tar_def + t2_def,
                         config=ttnn.ReaderConfigDescriptor(),
                     )
                 )
@@ -404,7 +426,12 @@ class FuseTailAR:
                                 + acc(part),
                                 runtime_args=rt,
                                 common_runtime_args=[in_addr, recv_addr, gsem_addr, land_addr],
-                                defines=tar_def,
+                                defines=tar_def
+                                + (
+                                    [("FZT_TAR2_N", str(ndist * len(ps) * Q)), ("FZT_TAR2_SEM", str(T2SEM))]
+                                    if tar2
+                                    else []
+                                ),
                                 config=ttnn.WriterConfigDescriptor(),
                             )
                         )
@@ -412,7 +439,7 @@ class FuseTailAR:
                 if fused:
                     sems.append(ttnn.SemaphoreDescriptor(SEM_PARTNER, ttnn.CoreType.WORKER, mset, 0))
                     sig = None
-                    if tail is not None:
+                    if tail is not None and not tar2:
                         sems.append(
                             ttnn.SemaphoreDescriptor(
                                 KSEM, ttnn.CoreType.WORKER, _cores(red + list(self.comm.values()) + mcores), 0
@@ -420,7 +447,21 @@ class FuseTailAR:
                         )
                         sig = [v for xy in list(comm_xy.values()) + red_xy for v in xy]
                     kernels += self._mhc_kernels(
-                        px, mcores, mset, gsem_addr, land_addr, SEM_PARTNER, cbs, acc, V, sig=sig
+                        dict(px, tail=None, no_gate=True) if tar2 else px,
+                        mcores,
+                        mset,
+                        gsem_addr,
+                        land_addr,
+                        SEM_PARTNER,
+                        cbs,
+                        acc,
+                        V,
+                        sig=sig,
+                    )
+                    sems += self._xsems
+                if tar2:
+                    kernels += self._tar2_kernels(
+                        t2, tail, col, red, link_p, link_of, Q, NP, TILE_B, CHUNK, cbs, CB_PKT, CB_OWN, T
                     )
                 prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
                 for (name, lk), ki in comm_kidx.items():
@@ -431,8 +472,124 @@ class FuseTailAR:
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         return mpd
 
+    def _pf_gate_core(self, mcores, rest, V):
+        """DSV41_FZTAIL_PFGATE: a core no kernel of this call_post uses (the last free one of the grid), or None"""
+        g = self.md.compute_with_storage_grid_size()
+        used = set(mcores) | set(rest) | set(self.red_all[: V["NP"]]) | set(self.comm.values())
+        free = [(x, y) for y in range(int(g.y)) for x in range(int(g.x)) if (x, y) not in used]
+        return free[-1] if free else None
+
+    def _tar2_plan(self, red, mcores, pf, T):
+        """DSV41_FZTAIL_TAR2: the MoE tail's cores = the grid cores no kernel of this call_post uses (not expand, reducer, comm or prefetch
+        job cores), up to DSV41_FZTAIL_TAR2_CORES (40); the 160 column tiles split as evenly as possible (first cores one tile more).
+        """
+        g = self.md.compute_with_storage_grid_size()
+        used = set(mcores) | set(red) | set(self.comm.values()) | {c for job in pf for c in job["bases"]}
+        free = [(x, y) for y in range(int(g.y)) for x in range(int(g.x)) if (x, y) not in used]
+        n = min(len(free), int(os.environ.get("DSV41_FZTAIL_TAR2_CORES", "40")))
+        assert n > 0, "DSV41_FZTAIL_TAR2: no free core"
+        nt = RING * NT
+        q, r = divmod(nt, n)
+        plan, j0 = [], 0
+        for i, c in enumerate(free[:n]):
+            tpc = q + (1 if i < r else 0)
+            plan.append((c, j0, tpc))
+            j0 += tpc
+        return dict(cores=free[:n], plan=plan)
+
+    def _tar2_kernels(self, t2, tail, col, red, link_p, link_of, Q, NP, TILE_B, CHUNK, cbs, CB_PKT, CB_OWN, T):
+        """DSV41_FZTAIL_TAR2: the moe_tail kernels (moe_tail2_reader / moe_tail2_compute unchanged, same per-tile maths as tt/moe_tail.py)
+        on the tail cores, with fzt_tail_writer.cpp handing every output tile to the all-reduce core that reads it (L1, no DRAM).
+        """
+        cmb, sc, ix, mp, cl, fold = (tail[k] for k in ("combine", "scores", "indices", "mapping", "col", "fold"))
+        K, H = int(cmb.shape[0]), int(cmb.shape[-1])
+        mesh_cols = int(tuple(self.md.shape)[1])
+        map_page = int(mp.shape[-1]) * 2
+        tmp_bytes = (2 * T * 64 + 256 + map_page + 63) // 64 * 64
+        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        bf = ttnn.bfloat16
+        comm_phys = {k: self._phys(*v) for k, v in self.comm.items()}
+        red_phys = [self._phys(*c) for c in red]
+
+        def dest(gt):
+            who, cb, off = tar2_dest(gt, col, Q, link_p, link_of, TILE_B)
+            x, y = red_phys[who] if cb else comm_phys[who]
+            return x, y, cb, off
+
+        groups = {}
+        for c, j0, tpc in t2["plan"]:
+            groups.setdefault(tpc, []).append((c, j0))
+        kernels = []
+        for tpc, members in sorted(groups.items()):
+            cs = _cores([c for c, _ in members])
+
+            def cb(i, pages, page):
+                return ttnn.CBDescriptor(
+                    total_size=pages * page,
+                    core_ranges=cs,
+                    format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=bf, page_size=page)],
+                )
+
+            cbs += [
+                cb(TA_RM, 32 * K, tpc * 64),
+                cb(TA_A, K * tpc, 2048),
+                cb(TA_S, K, 2048),
+                cb(TA_TMP, 1, tmp_bytes),
+                cb(TA_O, tpc, 2048),
+                cb(TA_FOLD, tpc, 2048),
+                cb(TA_MID, tpc, 2048),
+            ]
+            rt_r, rt_w, rt_c = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+            for (cx, cy), j0 in members:
+                rt_r[cx][cy] = [j0]
+                rt_c[cx][cy] = []
+                ds = [dest(j0 + j) for j in range(tpc)]
+                cnt = {}
+                for x, y, _, _ in ds:
+                    cnt[(x, y)] = cnt.get((x, y), 0) + 1
+                rt_w[cx][cy] = (
+                    [v for d in ds for v in d] + [len(cnt)] + [v for (x, y), n in cnt.items() for v in (x, y, n)]
+                )
+            kernels += [
+                ttnn.KernelDescriptor(
+                    kernel_source=os.path.join(os.path.dirname(KDIR), "moe_tail_kernels", "moe_tail2_reader.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=cs,
+                    compile_time_args=[TA_RM, TA_S, TA_TMP, T, K, tpc, mesh_cols, K * 2, K * 2, map_page, H * 2]
+                    + acc(cmb)
+                    + acc(sc)
+                    + acc(ix)
+                    + acc(mp)
+                    + acc(cl)
+                    + acc(fold),
+                    runtime_args=rt_r,
+                    common_runtime_args=[t.buffer_address() for t in (cmb, sc, ix, mp, cl, fold)],
+                    defines=[("TAIL_FOLD", "1"), ("CB_FOLD", str(TA_FOLD))],
+                    config=ttnn.ReaderConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=f"{KDIR}/fzt_tail_writer.cpp",
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=cs,
+                    compile_time_args=[TA_O, tpc, TILE_B, T2SEM, CB_PKT, CB_OWN],
+                    runtime_args=rt_w,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=os.path.join(os.path.dirname(KDIR), "moe_tail_kernels", "moe_tail2_compute.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=cs,
+                    compile_time_args=[tpc, K, TA_A, TA_S, TA_O, TA_RM],
+                    runtime_args=rt_c,
+                    defines=[("TAIL_FOLD", "1"), ("CB_FOLD", str(TA_FOLD)), ("CB_MID", str(TA_MID))],
+                    config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True),
+                ),
+            ]
+        return kernels
+
     def _mhc_kernels(self, px, mcores, mset, gsem_addr, land_addr, sem_partner, cbs, acc, V, sig=None):
         """The mHC expand (mhc_expand3 fast + token-group layout) reader / writer / compute on the 80 expand cores; the reader takes y from the landing buffers."""
+        self._xsems = []  # semaphores of these kernels beyond the caller's (DSV41_FZTAIL_PFGATE)
         x, comb, post, out, T = px["x"], px["comb"], px["post"], px["out"], px["T"]
         nt = RING * NT
         TG = V["TG"]
@@ -536,6 +693,40 @@ class FuseTailAR:
                 r_def += [("KFT_PF_FIRST", "1")]
             mc_set = set(mcores)
             rest = sorted({c for job in pf for c in job["bases"] if c not in mc_set}, key=lambda c: (c[1], c[0]))
+            gate = (
+                self._pf_gate_core(mcores, rest, V)
+                if pfgate_enabled() and tail is None and not px.get("no_gate")
+                else None
+            )
+            if gate is not None and os.environ.get("DSV41_KF_TAIL_PF_FIRST", "0") != "1":
+                # DSV41_FZTAIL_PFGATE: the prefetch starts once every expand reader has its x rows (kft_pf_gate.cpp)
+                gx, gy = self._phys(*gate)
+                r_def += [
+                    ("KFT_PF_GATE", "1"),
+                    ("KFT_PF_GATE_X", str(gx)),
+                    ("KFT_PF_GATE_Y", str(gy)),
+                    ("KFT_PF_GATE_SEM", str(GATE_SEM)),
+                    ("KFT_PF_REL_SEM", str(REL_SEM)),
+                ]
+                rel = list(mcores) + list(rest)
+                rt_g = ttnn.RuntimeArgs()
+                rt_g[gate[0]][gate[1]] = [v for c in rel for v in self._phys(*c)]
+                extra.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{KDIR}/kft_pf_gate.cpp",
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=_cores([gate]),
+                        compile_time_args=[len(mcores), GATE_SEM, REL_SEM, len(rel)],
+                        runtime_args=rt_g,
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                )
+                self._xsems += [
+                    ttnn.SemaphoreDescriptor(REL_SEM, ttnn.CoreType.WORKER, _cores(rel), 0),
+                    ttnn.SemaphoreDescriptor(GATE_SEM, ttnn.CoreType.WORKER, _cores([gate]), 0),
+                ]
+            else:
+                gate = None
             if rest:  # job cores with no expand kernel (T <= 4: 40 expand cores; router cores outside the expand grid)
                 rt_f = ttnn.RuntimeArgs()
                 for cx, cy in rest:
@@ -548,7 +739,7 @@ class FuseTailAR:
                         compile_time_args=jct,
                         runtime_args=rt_f,
                         common_runtime_args=jcm,
-                        defines=[("KFT_PF", str(len(pf)))],
+                        defines=[("KFT_PF", str(len(pf)))] + ([("KFT_PF_REL_SEM", str(REL_SEM))] if gate else []),
                         config=ttnn.ReaderConfigDescriptor(),
                     )
                 )
@@ -626,6 +817,18 @@ class FuseTailAR:
             # (a job that already has a buffer was partly read by an earlier host program, tt/ovl_pf.py: this call_post reads the rest)
             pf = [j if j.get("buf") is not None else dict(j, buf=kft_fpf.new_buffer(self.md, j)) for j in pf]
         fio = [t for j in pf for t in (j["src"], j["buf"])]
+        if tail is not None and tail.get("tar2"):
+            # DSV41_FZTAIL_TAR2: the MoE tail runs on this program's free cores and hands its tiles to the all-reduce in L1; there is no
+            # partial tensor (the fold tensor stands in for its accessor, never read through it)
+            assert len(parts) == 1, T
+            part = tail["fold"]
+            mpd = self._build(
+                part, dict(x=x, comb=comb, post=post, out=out, T=T, base=0, part_off=0, tail=tail, pf=pf, xpack=xpack)
+            )
+            io = [tail[k] for k in ("combine", "scores", "indices", "mapping", "col")]
+            ttnn.generic_op([part, x, comb, post, out, self.recv, self.out] + io + fio, mpd)
+            self._armed(pf)
+            return out
         if tail is not None:
             # DSV41_KF_TAIL_TAILAR: ``part`` is written by the MoE tail inside this program (tail = the moe_tail inputs, see FusedTail)
             assert len(parts) == 1, T
@@ -718,6 +921,39 @@ class FusedTail(FusedPartial):
 def xpack_stream(x):
     """DSV41_KF_TAIL_XPACK (call time): ``x`` is the packed mHC stream [1, 1, 32 ceil(T / 8), D] of kf_attn's pool (kf_attn/P1B_LAYOUT.md)"""
     return os.environ.get("DSV41_KF_TAIL_XPACK", "0") == "1" and int(x.shape[0]) == 1 and int(x.shape[2]) % 32 == 0
+
+
+def pfgate_enabled():
+    """DSV41_FZTAIL_PFGATE=1 (call time, default off): the call_post's weight prefetch (DSV41_KF_TAIL_FPF / _RPF) starts only once every
+    expand reader has read its own x rows; timing only, bit-identical"""
+    return os.environ.get("DSV41_FZTAIL_PFGATE", "0") == "1"
+
+
+def tar2_dest(gt, col, Q, link_p, link_of, tileb):
+    """DSV41_FZTAIL_TAR2: where column tile ``gt`` of chip ``col``'s MoE partial is read by the all-reduce: (reducer index, 1, byte offset in
+    its CB_OWN) for the own slice, ((direction, link) of the comm core, 0, byte offset in its CB_PKT) for a foreign slice -- the place
+    ar_comm.cpp's C_READ / ar_red_reader.cpp would copy it to (farthest owner first, reducer chunks of the link in order).
+    """
+    j, t = gt // NT, gt % NT
+    p, i = t // Q, t % Q
+    if j == col:
+        return p, 1, i * tileb
+    df = (j - col) % RING
+    name, d, nd = ("fwd", df, 4) if df <= 4 else ("bwd", RING - df, 3)
+    ps = link_p[link_of[p]]
+    return (name, link_of[p]), 0, ((nd - d) * len(ps) + (p - ps[0])) * Q * tileb + i * tileb
+
+
+def tar2_applies(md, T):
+    """DSV41_FZTAIL_TAR2 (call time, default off): the MoE tail inside the MoE call_post program on its free cores, tiles handed to the
+    all-reduce in L1; T <= 16 (one call_post program), the tilize tail with the shared-expert fold"""
+    return (
+        os.environ.get("DSV41_FZTAIL_TAR2", "0") == "1"
+        and T <= 16
+        and applies(md, T)
+        and os.environ.get("DSV41_TAIL_TILIZE", "0") == "1"
+        and os.environ.get("DSV41_TAIL_FOLD", "0") == "1"
+    )
 
 
 def tar_enabled():

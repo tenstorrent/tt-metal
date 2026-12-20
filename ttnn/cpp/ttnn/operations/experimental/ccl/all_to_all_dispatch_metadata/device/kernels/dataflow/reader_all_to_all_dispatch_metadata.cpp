@@ -128,6 +128,17 @@ void kernel_main() {
     noc_obj.async_read_barrier();
     cb_mapping.push_back(mapping_pages_to_read);
 
+#ifdef DSPO_SEM
+    // the dispatch shares a program with the router that writes the indices / scores (DeepSeek-V4.1-Flash
+    // DSV41_FZTAIL_DSPO): every row owner of the router adds 1 to this core's semaphore DSPO_SEM once its row is
+    // written (L1 write, barrier, then the increment)
+    {
+        volatile tt_l1_ptr uint32_t* dspo = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(DSPO_SEM));
+        noc_semaphore_wait_min(dspo, DSPO_N);
+        noc_semaphore_set(dspo, 0);
+    }
+#endif
+
     for (uint32_t i = token_start_idx; i < token_end_idx; i++) {
         cb_indices.reserve_back(1);
         cb_input.reserve_back(1);

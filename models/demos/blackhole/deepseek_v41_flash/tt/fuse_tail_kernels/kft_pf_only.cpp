@@ -12,6 +12,15 @@
 
 void kernel_main() {
     DeviceZoneScopedN("PF_ONLY");
+#ifdef KFT_PF_REL_SEM
+    {
+        // DSV41_FZTAIL_PFGATE: start once every expand reader of the program has its x rows (kft_pf_gate.cpp)
+        volatile tt_l1_ptr uint32_t* rel =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(KFT_PF_REL_SEM));
+        noc_semaphore_wait_min(rel, 1);
+        noc_semaphore_set(rel, 0);
+    }
+#endif
     constexpr auto a0 = TensorAccessorArgs<3>();
     const uint32_t b0 = get_arg_val<uint32_t>(0);
     if (b0 != 0xFFFFFFFFu) {

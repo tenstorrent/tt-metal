@@ -50,6 +50,18 @@ void kernel_main() {
         noc_semaphore_set(ks, 0);
     }
 #endif
+#ifdef FZT_TAR2_N
+    {
+        // DSV41_FZTAIL_TAR2: the MoE tail cores write the own chunk's Q tiles straight into CB_OWN (see
+        // fzt_tail_writer.cpp)
+        DeviceZoneScopedN("R_T2W");
+        volatile tt_l1_ptr uint32_t* ts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FZT_TAR2_SEM));
+        noc_semaphore_wait_min(ts, Q);
+        noc_semaphore_set(ts, 0);
+    }
+    (void)base;
+    (void)src_addr;
+#else
     for (uint32_t i = 0; i < Q; ++i) {
         if constexpr (TILEB == 512) {
             noc_async_read(src_addr(p * Q + i, 0), base + i * TILEB, PIECE);
@@ -59,6 +71,7 @@ void kernel_main() {
         }
     }
     noc_async_read_barrier();
+#endif
     volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem);
     {
         DeviceZoneScopedN("R_WAIT");

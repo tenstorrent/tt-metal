@@ -45,6 +45,74 @@ class _TailDecode(TTMoEDecode):
             or cfg.num_shared_experts != 0
         )
 
+    _dspo = None  # DSV41_FZTAIL_DSPO: (x, scores, indices) whose dispatch already ran inside the router + shared-expert program
+
+    def _disp_args(self):
+        """(dispatch kwargs, mapping) of forward()'s dispatch op, the in-column replicas included"""
+        disp = self.config.dispatch.model_dump()
+        disp_map = self.expert_state.tt_expert_mapping
+        rcl = getattr(self.expert_state, "rc_layer", None)
+        if rcl is not None and os.environ.get("DSV41_MOE_RC_ACTIVE", "1") == "0":
+            rcl = None
+        if rcl is not None:
+            disp_map = getattr(self.expert_state, "rc_disp_map", None)
+            if disp_map is None:
+                disp_map = self.expert_state.tt_expert_mapping
+                disp["dispatch_algorithm"] = ttnn.DispatchAlgorithm.BROADCAST
+            else:
+                disp["dispatch_algorithm"] = ttnn.DispatchAlgorithm.SPARSE_MCAST_SHORTEST_PATH
+        return disp, disp_map
+
+    def dspo_descriptor(self, tt_x, tt_scores, tt_indices, worker_cores):
+        """DSV41_FZTAIL_DSPO: forward()'s dispatch op as a MeshProgramDescriptor (persistent mode, not run) + its io tensors, or None when it
+        does not apply (inputs that forward() would convert first, the stock tail path, no descriptor binding in this ttnn).
+        """
+        cfg = self.config
+        fn = getattr(
+            getattr(getattr(ttnn._ttnn.operations, "experimental", None), "ccl_experimental", None),
+            "all_to_all_dispatch_metadata_descriptor",
+            None,
+        )
+        if fn is None or not self.tail_ok():
+            print(f"DSV41_FZTAIL_DSPO: descriptor binding {fn is not None}, tail path {self.tail_ok()}", flush=True)
+            return None
+        if (
+            getattr(self, "dspo_route", None) is not None
+        ):  # (round harnesses with forced routes: those tensors, not the router's)
+            tt_scores, tt_indices = self.dspo_route
+        if (
+            tt_x.memory_config() != cfg.dispatch_input_memory_config
+            or tt_indices.memory_config() != cfg.dispatch_input_memory_config
+            or tt_scores.memory_config() != cfg.dispatch_input_expert_scores_memory_config
+            or tt_indices.dtype != ttnn.uint16
+            or tt_scores.dtype != ttnn.bfloat16
+        ):
+            print(
+                "DSV41_FZTAIL_DSPO: dispatch inputs not in the dispatch layouts "
+                f"x {tt_x.memory_config()} ids {tt_indices.memory_config()} {tt_indices.dtype} "
+                f"scores {tt_scores.memory_config()} {tt_scores.dtype}",
+                flush=True,
+            )
+            return None
+        disp, disp_map = self._disp_args()
+        outs = self.buffers.tt_dispatch_output_tensors
+        mpd = fn(
+            tt_x,
+            tt_indices,
+            tt_scores,
+            disp_map,
+            **disp,
+            output_tensors=outs,
+            cross_device_semaphore=self.buffers.dispatch_global_semaphore,
+            worker_core_range_set=worker_cores,
+        )
+        return mpd, [tt_x, tt_indices, tt_scores, disp_map] + list(outs)
+
+    def dspo_mark(self, tt_x, tt_scores, tt_indices):
+        if getattr(self, "dspo_route", None) is not None:
+            tt_scores, tt_indices = self.dspo_route
+        self._dspo = (tt_x, tt_scores, tt_indices)
+
     fold = None  # DSV41_SHARED_EXPERT_TP=1: [1,1,T,D] bf16 partial of the column-sharded shared expert, added to the routed partial before the reduce_scatter
     ft_defer = False  # DSV41_FUSE_TAIL: return the un-reduced partial (FusedPartial) instead of the reduce_scatter result; the layer fuses RS + AG + mHC post (tt/fuse_tail_ar.py)
 
@@ -76,15 +144,21 @@ class _TailDecode(TTMoEDecode):
                 disp["dispatch_algorithm"] = ttnn.DispatchAlgorithm.BROADCAST
             else:  # the only writer that reads the 0x5RCC entries
                 disp["dispatch_algorithm"] = ttnn.DispatchAlgorithm.SPARSE_MCAST_SHORTEST_PATH
-        sparse, o_idx, o_sc = ttnn.experimental.all_to_all_dispatch_metadata(
-            x_t,
-            i_t,
-            s_t,
-            disp_map,
-            **disp,
-            output_tensors=self.buffers.tt_dispatch_output_tensors,
-            cross_device_semaphore=self.buffers.dispatch_global_semaphore,
-        )
+        pre, self._dspo = self._dspo, None
+        if pre is not None and pre[0] is tt_x and pre[1] is tt_scores and pre[2] is tt_indices:
+            # DSV41_FZTAIL_DSPO: this dispatch ran inside the router + shared-expert program (tt/router_shared.py)
+            sparse, o_idx, o_sc = self.buffers.tt_dispatch_output_tensors
+        else:
+            assert pre is None, "DSV41_FZTAIL_DSPO: the merged dispatch ran on other inputs"
+            sparse, o_idx, o_sc = ttnn.experimental.all_to_all_dispatch_metadata(
+                x_t,
+                i_t,
+                s_t,
+                disp_map,
+                **disp,
+                output_tensors=self.buffers.tt_dispatch_output_tensors,
+                cross_device_semaphore=self.buffers.dispatch_global_semaphore,
+            )
         cmp_map = self.expert_state.tt_expert_mapping
         if rcl is not None:
             # the tilize cores choose (the mapping's extra page is the choice table), or the rc_choice op renames ids
@@ -140,6 +214,24 @@ class _TailDecode(TTMoEDecode):
             from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as _FT
 
             T = int(combine.shape[-2])
+            if _FT.tar2_applies(self._mesh, T):
+                # DSV41_FZTAIL_TAR2: the tail runs inside the MoE call_post program (tt/fuse_tail_ar.py) and hands its tiles to the
+                # all-reduce in L1: no partial tensor
+                self.ft_defer = False
+                if d_i:
+                    ttnn.deallocate(i_t)
+                return _FT.FusedTail(
+                    None,
+                    dict(
+                        combine=combine,
+                        scores=tt_scores,
+                        indices=tt_indices,
+                        mapping=self.expert_state.tt_expert_mapping,
+                        col=self._col,
+                        fold=self.fold,
+                        tar2=True,
+                    ),
+                )
             if _FT.tar_applies(self._mesh, T):
                 # DSV41_KF_TAIL_TAILAR: the tail runs inside the MoE call_post program (tt/fuse_tail_ar.py FusedTail); its partial goes to
                 # this unwritten buffer there
