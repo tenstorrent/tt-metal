@@ -127,7 +127,8 @@ def max_dest_tiles(
 def quasar_dest_sync_modes(*, is_perf: bool = False) -> List[DestSync]:
     """Dest sync modes a Quasar test sweeps: Half only for perf runs, else Half and Full.
 
-    Non-MX ``perf_matmul_quasar`` is the exception and also sweeps Full.
+    Non-MX ``perf_matmul_quasar`` is the exception: it also sweeps Full, but only for cases that
+    also run at Half (shapes that need a Full section are functional-only).
     """
     return [DestSync.Half] if is_perf else [DestSync.Half, DestSync.Full]
 
