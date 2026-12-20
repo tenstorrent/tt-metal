@@ -67,7 +67,10 @@ PROMPTS = os.environ.get("FD_PROMPTS", "")
 PARAMS = [
     pytest.param(
         {
-            "l1_small_size": 16384,
+            # DSV41_HARNESS_L1SMALL=<bytes> (A/B harness only): moe_compute keeps one L1_SMALL semaphore per cached program; a round A/B of a
+            # lever that changes the program-cache key (DSV41_OVL_SHMOE: the guest) holds both arms' programs in one process, which fills
+            # the 2 KiB left beside the fuse-tail receive buffer (16 KiB bank). Served runs hold one arm: no change there.
+            "l1_small_size": int(os.environ.get("DSV41_HARNESS_L1SMALL", "16384")),
             "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING,
             "trace_region_size": int(os.environ.get("DSV41_TRACE_REGION", "1200000000")),
             # DSV41_HARNESS_WL1=<bytes>: open the mesh with the served catalog's worker_l1_size (1344544), whose larger kernel-config
