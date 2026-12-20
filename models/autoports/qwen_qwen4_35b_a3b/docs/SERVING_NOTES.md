@@ -1074,3 +1074,15 @@ Served at 262144, buckets 1,8,32, port 8248:
 - Cold TTFT: 2048 tokens 0.745 s, 8192 tokens 2.775 s.
 - Tokenization parity: server mismatches 0 (4 cases; jinja-only differences as before).
 - burst_check 28 x 500 tokens: PASS, 601.6 tok/s aggregate, 0 preemptions, bad 0, distinct4 0.93-1.00; served B=32 step 36.6 ms at shallow context.
+
+### 7.20 gpqa198 on the release root bcf9a1605a2 (MOE_RT_STATIC default)
+
+Frozen root bcf9a1605a2, MOE_RT_STATIC unset (default on for B>1), eval env as 7.19, 262144, buckets 1,8,32, port 8249;
+recipe of gpqa198_9374bd2b5c1 (card sampling T 1.0 / top_p 0.95 / top_k 20, reasoning high, --max-tokens 0, concurrency 32).
+Device job 01:14:45-03:33Z (gpqa 01:23:49-03:31:55Z, wall 7686 s); log logs/gpqa198_release.log, run evals/runs/gpqa198_release.
+L1 margin after warm-up 16064 B. Not cut: 198/198 finished before the 03:57Z stop.
+- Score 88.9% (176/198), Wilson 83.8-92.5 (9374bd2b5c1: 87.9%, 174/198; card 86.9).
+- Finish: 197 stop, 1 length (row 127, Biology: 2,811 prompt + 259,333 output = 262,144 context cap, tail distinct8 0.99,
+  not a loop; no parsable answer, scored wrong). Completion tokens median 1,390, p90 22,128, total 1.958M; 255 tok/s.
+- Answers > 64K tokens: 6 (259K cap, 184K, 170K, 112K, 91K, 78K), all varied tails (distinct8 >= 0.98).
+- Preemptions 26, adapter recompute 0, request errors 0.

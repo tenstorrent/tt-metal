@@ -1,0 +1,23 @@
+{
+ "eval": "gpqa198",
+ "base_url": "http://127.0.0.1:8249/v1",
+ "model": "Qwen/Qwen4-35B-A3B",
+ "out": "runs/gpqa198_release",
+ "concurrency": 32,
+ "n_attempts": 1,
+ "max_tokens": 0,
+ "temperature": 1.0,
+ "top_p": 0.95,
+ "presence_penalty": 0.0,
+ "top_k": 20,
+ "min_p": 0.0,
+ "repetition_penalty": 1.0,
+ "reasoning_effort": "high",
+ "no_preserve_thinking": false,
+ "seed": null,
+ "extra_body": null,
+ "timeout": 14400,
+ "limit": null,
+ "retry_errors": true,
+ "started_utc": "2026-12-20T01:23:49.709423+00:00"
+}
