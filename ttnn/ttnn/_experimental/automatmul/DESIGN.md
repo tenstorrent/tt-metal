@@ -17165,6 +17165,46 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     (tra_m32, the il_q27_inproj_m128 prep tie) and 6 overs left. 551: 1D-il +0.013 / 0.109 -> +0.053 / 0.126, 1D-strip
     -0.052 / 0.088 -> -0.009 / 0.086.
 
+- **TINY14 (2026-12-20, branch `tcheda/automatmul-tiny14`; tools `scratchpad/tiny14`): TINY13's sender terms re-measured.
+  NOT merge-ready (4 measured overs, below).**
+  - **(1) The per-block steps net of the profiler (C_I0_BLK 15, both senders; hook 1D_I0BLK=N).** TINY13's 128 (I0S_RSV 50
+    + I0S_BAR end -> I0S_SEM 32 + I0S_SEM 45) is mostly the zones' own cost: a zone around a statement that does not wait
+    reads 38-43 cycles (§2.97 BANDS zone probe, 288194), and the 32-cycle gap between two back-to-back zones is their own
+    code. Net: reserve 10 + credit check 5 = 15. The amm sender runs the same calls (DataflowBuffer::reserve_back is
+    cb_reserve_back on Blackhole; noc_semaphore_wait): z64t32 (298366, amm 32-row) I0_READ end -> I0_RECV 34, I0_RECV 44 at
+    ready receivers. Priced on both senders' landing chain (R0). Gate effect: the M 32 amm / tt ties (sub84 / sub86o /
+    il_head / il_q27_inproj_m32) stay ties with the fabric bit off (TINY13: 13 / 21 moves).
+  - **(2) The page issue is flat, 44.4 cycles per page at any page size (C_I0TT_PG; hook 1D_I0ISS=line: TINY13's line).**
+    Galaxy 298541 zones on 2 KiB pages (tt sender forced, z_patch.py): notra_m128_k4096 pcn 1 ibw 32, 128 pages per block,
+    issue 5669-5685 cycles = 44.4 per page; il_q27_inproj_m128 pcn 2 ibw 16, 64 pages, 2837-2857 = 44.5; every block to
+    +-0.4 %. The 512 B cells read 40.1-50.5 (median 44). TINY13's 58.6 at 2 KiB was one cell (z128t32, 16 pages). The
+    line priced notra_m128_k4096 p1i32 at 1.185 of measured (45.18 / 38.13 us); il_q27_inproj_m128 p2i16 tt with the door
+    term (3) prices 84.20 / 84.1 measured (1.001; its barrier 3.2-3.5 k cycles per block behind the il block). Grid 2007
+    picks identical to the line's; tra_m32 prep (QB2) no longer moves.
+  - **(3) The door share (hook 1D_I0DOOR=0|1|2) stays TINY13's p / q (1).** Mode 2 (the share by the door's rounds,
+    cdiv(Mt ibw, 8) / (ibw cdiv(pcn, 8))) measured worse: 7 overs (the M 40 pcn >= 2 cells 1.011-1.045 return).
+  - **Device: Galaxy 298541 (bh-glx-110-a09u02, tree 7ff6fa8ab7d; scratchpad/tiny14/r298541).** ABBA new / old (head hooks
+    TINY_PAIR=0, TINY_1D=0, BANDS_LCORE=0, BANDS_NOC1L=0, 1D_I0ISS=0, 1D_I0BLK=0, 1D_I0DOOR=0: bit-identical to the head
+    744f198b0c8 over grid 2007 + 332 incl. prices) + alt roles d2 / i0 / d2i0 on their own picks / old / new, tt in pass 1;
+    118 cells (every Galaxy move of any variant, incl. gate tra_m32 with transpose_a). Pass spread median 0.06 %, p90
+    0.33 %, max 3.0 %; band 1.005. tiny suite 170 / 170. Release cells: c_m40 K3072 p2i6 61.9 us (head 78.7, tt this run
+    73.3: 0.845; 298366's tt 65.5: 0.945), K1024 p8i2 84.2 (head 104.2, tt 103.5: 0.813); gate tra_m32 inplace p1i16 ->
+    p2i16 0.983 of the head. Moves 104: 4 over the head (> 1.005): g_t8_m40_k3072_n16384 pcn8 i3 1.088, m64_k512_n2048
+    pcn1 i8 1.055 (and 1.008 of tt), m40_k3072_n8192 pcn4 i6 1.045, m64_k3072_n2048 pcn1 i8 1.013. Variants: d2 7 overs,
+    i0 6, d2i0 11. Over tt where moved (the head over tt too): m64_k1024_n2048 1.024, m96_k512_n2048 1.043 (head 1.198),
+    m96_k1024_n2048 1.013, m64_k3072 1.018.
+  - **The overs, by mechanism (power phase of 298541: TINY11's protocol, 75 W, telemetry clock; prices at f_tel).** BANDS
+    P1c2k1's cross price at the telemetry clock is 1.016-1.039 of measured; at its solved clock 1.045-1.115 (solved 1.16-1.31
+    GHz against 1.23-1.35): k_cur 0.575 = k_die 0.62 at d 0.695 (m64 N2048), so duty_k_bands holds and the solve's miss is
+    the contour (the die's G above glx75's, TINY11), largest near the ceiling. The 8-row 1D at f_tel: m40_k3072_n16384
+    0.863, m40_k3072_n8192 0.963, m64_k3072 0.995, m64_k512 0.914 (cycles under-priced). Step 4 (z40n16, pcn 8 ibw 3): the
+    compute's own block is 7.5 k cycles (median, C_WAIT0 start to start, waits ~20; p10 6.1 k) against 6.2 k priced, and the
+    sender's barrier swings 0.6-6.9 k behind the il block (credit waits up to 11 k): not closed.
+  - **Gates (h744 / hf20 vs the branch): 3 / 332, 6 / 498 moves:** tra_m32 inplace p1i16 -> p2i16 (Galaxy measured 0.983),
+    QB2 il_q27_inproj_m128 prep tt -> amm (unmeasured; QB2 paused; 289411 measured tt 4.8 % faster there, 298541's Galaxy
+    in-place twin amm 0.89 of tt). Fabric bit on (krn audit): sub84 / sub86o m32 inplace tt -> amm (unmeasured; the RD1
+    split doubles the tt sender's commands). 551: 1D-il +0.013 -> +0.037, 1D-strip -0.052 -> -0.026.
+
 ## 4. Open questions and known gaps
 - **TINY10-2 (2026-12-19, §2.97): the 1D on 16-row tiles is ported but not offered (hook TINY_1D=16).** Offered, it
   moves ~250 Galaxy grid picks (16-row bf16 / bf8 / bf4, mostly ibw 4-8) with no device record of the 1D price on

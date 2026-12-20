@@ -427,7 +427,14 @@ bool dedq_enabled() { return debug::get_or("1D_DEDPUB", "1") != "0"; }
 // - Per block besides the pages (the slot reserve, barrier end -> credit check, the credit check): C_I0_BLK, on both
 //   in0 senders (i0blk_cyc).
 // - The barrier's tail: i0door_mode.
-constexpr double C_I0TT_PG = 38.975, C_I0TT_B = 0.0095640;
+// TINY14 (DESIGN.md 2.97 TINY14): the page issue does not depend on the page's bytes. Galaxy 298541 zones on 2 KiB pages
+// (32-row bf16 in0, tt sender forced): notra_m128_k4096 pcn 1 ibw 32 (128 pages per block) 5669-5685 cycles = 44.4 per
+// page, il_q27_inproj_m128 pcn 2 ibw 16 (64 pages) 2837-2857 = 44.5, every block to +-0.4 %; the 512 B cells 40.1-50.5
+// (median 44). TINY13's 58.6 (z128t32, 16 pages per block, one cell) was the line's only 2 KiB point. C_I0TT_PG: the
+// compiled loop (TensorAccessor page -> bank / offset, the read command) per page at any page size: 44.4. The line
+// (hook 1D_I0ISS=line) priced notra_m128_k4096 p1i32 at 1.185 of its measured time (45.18 / 38.13 us), the flat issue
+// at its zones' rate. Debug hook 1D_I0ISS=0: noc::C_ISS in0_tt 36 (A / B only)
+constexpr double C_I0TT_PG = 44.4, C_I0TT_L0 = 38.975, C_I0TT_B = 0.0095640;
 bool i0iss_enabled() { return debug::get_or("1D_I0ISS", "1") != "0"; }
 // TINY14 (DESIGN.md 2.97 TINY14): the in0 sender's per-block steps net of the profiler's own cost. The zones read 50
 // (I0S_RSV) + 32 (I0S_BAR end -> I0S_SEM start) + 45 (I0S_SEM at ready receivers) = 128 cycles per block (TINY13), but a
@@ -610,7 +617,10 @@ double in0_l1_page_cyc(const Cfg& cfg) { return !cfg.in0_amm ? C_PG_L1_TT : C::C
 // a probe loop with two runtime divides, not the sender's). TINY13 (DESIGN.md 2.97): the tt sender's per page by the
 // page's bytes, in0_tt_page_cyc
 double in0_tt_page_cyc(double page_bytes) {
-    return i0iss_enabled() ? C_I0TT_PG + C_I0TT_B * page_bytes : noc::c_iss("in0_tt");
+    if (!i0iss_enabled()) {
+        return noc::c_iss("in0_tt");
+    }
+    return debug::get_or("1D_I0ISS", "1") == "line" ? C_I0TT_L0 + C_I0TT_B * page_bytes : C_I0TT_PG;
 }
 double in0_page_cyc(const Cfg& cfg) {
     return !cfg.in0_amm ? in0_tt_page_cyc(double(cfg.atbv())) : noc::c_iss("in0_amm");
