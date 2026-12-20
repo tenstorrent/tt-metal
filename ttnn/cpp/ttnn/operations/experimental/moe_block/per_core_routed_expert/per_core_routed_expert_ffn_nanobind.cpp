@@ -303,6 +303,7 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
             pair_lists (bool, optional): combine_row_index is moe_routing_index's output, which carries each tile's
                 pairs as a list in the tile's face 1; read the lists instead of scanning the index rows (default
                 False; same result).
+            grid_rows (int, optional): grid rows to run on (default 0: the whole compute grid).
 
         Returns:
             ttnn.Tensor: TILE DRAM (rows of combine_row_index, d).
@@ -313,7 +314,8 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
         nb::arg("weights").noconvert(),
         nb::kw_only(),
         nb::arg("dtype") = nb::none(),
-        nb::arg("pair_lists") = false);
+        nb::arg("pair_lists") = false,
+        nb::arg("grid_rows") = 0);
 
     ttnn::bind_function<"moe_routed_combine_reduce_scatter", "ttnn.experimental.moe_block.">(
         mod,

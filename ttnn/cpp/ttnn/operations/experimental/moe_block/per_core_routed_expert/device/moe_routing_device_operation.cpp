@@ -862,7 +862,11 @@ MoeRoutedCombineDeviceOperation::tensor_return_value_t MoeRoutedCombineDeviceOpe
 
 ProgramDescriptor MoeRoutedCombineDeviceOperation::create_descriptor(
     const operation_attributes_t& op, const tensor_args_t& t, tensor_return_value_t& out) {
-    return routed_combine_descriptor(op, t, out, t.combine_row_index.device()->compute_with_storage_grid_size());
+    auto grid = t.combine_row_index.device()->compute_with_storage_grid_size();
+    if (op.grid_rows > 0) {
+        grid.y = std::min<std::size_t>(grid.y, op.grid_rows);
+    }
+    return routed_combine_descriptor(op, t, out, grid);
 }
 
 ProgramDescriptor routed_combine_descriptor(
@@ -1181,10 +1185,11 @@ ttnn::Tensor moe_routed_combine(
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
     tt::tt_metal::DataType output_dtype,
-    bool pair_lists) {
+    bool pair_lists,
+    uint32_t grid_rows) {
     using Op = pc::MoeRoutedCombineDeviceOperation;
     return ttnn::device_operation::launch<Op>(
-        Op::operation_attributes_t{.output_dtype = output_dtype, .pair_lists = pair_lists},
+        Op::operation_attributes_t{.output_dtype = output_dtype, .pair_lists = pair_lists, .grid_rows = grid_rows},
         Op::tensor_args_t{.expert_output = expert_output, .combine_row_index = combine_row_index, .weights = weights});
 }
 
