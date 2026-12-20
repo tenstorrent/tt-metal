@@ -14,13 +14,20 @@ from quasar.test_matmul_quasar import (
     QUASAR_PERF_MATH_MATMUL_CASES,
     QUASAR_TILE_MODE_MATMUL_CASES,
     _run_matmul_case,
+    perf_dest_sync_twins,
 )
+
+# SyncFull is timed only as a twin of a SyncHalf row; see perf_dest_sync_twins.
+PERF_LONG_MATMUL_CASES = perf_dest_sync_twins(QUASAR_PERF_LONG_MATMUL_CASES)
+PERF_MATH_MATMUL_CASES = perf_dest_sync_twins(QUASAR_PERF_MATH_MATMUL_CASES)
+PERF_DEST_HANDOFF_CASES = perf_dest_sync_twins(QUASAR_DEST_HANDOFF_CASES)
+PERF_TILE_MODE_MATMUL_CASES = perf_dest_sync_twins(QUASAR_TILE_MODE_MATMUL_CASES)
 
 
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    **flat_axes(MATMUL_CASE_AXES, QUASAR_PERF_LONG_MATMUL_CASES),
+    **flat_axes(MATMUL_CASE_AXES, PERF_LONG_MATMUL_CASES),
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
@@ -64,7 +71,7 @@ def test_perf_matmul_quasar(
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    **flat_axes(MATMUL_CASE_AXES, QUASAR_PERF_MATH_MATMUL_CASES),
+    **flat_axes(MATMUL_CASE_AXES, PERF_MATH_MATMUL_CASES),
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
@@ -108,7 +115,7 @@ def test_perf_math_matmul_quasar(
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    **flat_axes(MATMUL_CASE_AXES, QUASAR_DEST_HANDOFF_CASES),
+    **flat_axes(MATMUL_CASE_AXES, PERF_DEST_HANDOFF_CASES),
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
@@ -155,7 +162,7 @@ def test_perf_math_matmul_dest_handoff_quasar(
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    **flat_axes(MATMUL_CASE_AXES, QUASAR_TILE_MODE_MATMUL_CASES),
+    **flat_axes(MATMUL_CASE_AXES, PERF_TILE_MODE_MATMUL_CASES),
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],

@@ -496,6 +496,27 @@ def _dedupe_cases(cases):
     return list(unique.values())
 
 
+def perf_dest_sync_twins(cases):
+    """Perf rows: every SyncHalf case, and a SyncFull case only when the same case also runs at SyncHalf.
+
+    With both modes timed on one shape, a Full row differs from its Half twin only in the one-section
+    handshake (math waits for pack's whole-Dest clear) instead of two sections that overlap. Shapes
+    that need a Full section (ct or rt * ct over one Half section) stay functional-only.
+    """
+
+    def key(case):
+        return tuple(
+            repr(plain(value))
+            for field, value in zip(case._fields, case)
+            if field != "dest_sync"
+        )
+
+    half = {key(case) for case in cases if case.dest_sync == DestSync.Half}
+    return [
+        case for case in cases if case.dest_sync == DestSync.Half or key(case) in half
+    ]
+
+
 def quasar_perf_long_matmul_cases():
     """The existing non-MX K=32 perf rows, with every row owned by a functional golden."""
     formats_list = MATMUL_FORMAT + FLOAT32_MATMUL_FORMATS
