@@ -38,7 +38,8 @@ STATS = None
 
 
 def fast() -> bool:
-    return os.environ.get("NEMOCHONK_SEL32_FAST", "0") != "0"
+    # default on since rc_cand (12-20 12:03Z, served); bit-equal to FAST=0 (sel32_fast1, sel32_pieces1); =0 off
+    return os.environ.get("NEMOCHONK_SEL32_FAST", "1") != "0"
 
 
 def enabled() -> bool:

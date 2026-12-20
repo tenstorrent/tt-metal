@@ -138,7 +138,8 @@ _AR_STOCK = os.environ.get("NEMOCHONK_ALLREDUCE_STOCK", "0") == "1"
 # served warm-up. With fixed semaphores L1_SMALL no longer grows with the number of T buckets.
 # NEMOCHONK_AR_SEMS=rs: only the reduce_scatter on fixed semaphores, the stock all_gather (its own faster program;
 # 128 B per bank per shape stays).
-_ARS = os.environ.get("NEMOCHONK_AR_SEMS", "0")
+# Default rs since rc_cand (12-20 12:03Z, served: L1_SMALL 14144 B vs 20224 B with 0; bit-equal, ar_sems3); =0 stock.
+_ARS = os.environ.get("NEMOCHONK_AR_SEMS", "rs")
 AR_SEMS = False if _ARS == "0" else ("rs" if _ARS == "rs" else True)
 _CCL_SEMS = {}
 _NSETS = 3
