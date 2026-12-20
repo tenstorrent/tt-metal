@@ -181,6 +181,18 @@ on the cached WorkloadDescriptor: each distinct all_gather shape holds L1_SMALL 
 bank). stable._gather all-gathered [1, Lb / B, SUB, *]: one program per key bucket and cache kind; rc_served4
 (fad8742fa3f) ran out at a 83766-token SWE prompt. Fix: NEMOCHONK_MQA_GATHER_PIECES (582544b3250): pieces of 8192
 keys plus binary remainders (<= 5 sizes per kind for every key bucket to 1M), concatenated. test_l1small (l1small1).
+- common.all_reduce on fixed semaphores (NEMOCHONK_AR_SEMS, 304134a10fb .. b4f133c5a47; opt-in): the ring
+  reduce_scatter as reduce_scatter_minimal_async (the program ttnn.reduce_scatter builds) on 3 rotated semaphore sets
+  made once per mesh in L1_SMALL; =1 also the all_gather (all_gather_async), =rs only the reduce_scatter. ar_sems2 /
+  ar_sems3: both modes bit-equal to stock on the 29 ring T-bucket cases on 4 chips. Race stress (both): 100 rounds of
+  every case back to back without sync (~3000 all-reduces, every 10th round checked vs stock: 0 / 290 differ) and
+  1000-call dependent chains on [8192, 3072] bf16 and [2048, 768] fp32, bit-equal to the stock chains. L1_SMALL over
+  the sweep: both 1344 B, rs 3712 B, stock 11136 B. Whole-model prefill vs off: both +1.0 % at 4K / 32K; rs +0.16 %
+  (noise 0.04-0.4 %). Row pieces (the first scheme) cost +75-79 % per call: not used. With
+  NEMOCHONK_PREFILL_ROWINV=1 the all-reduce is ROWINV's all_gather + fp32 sum and AR_SEMS does not apply.
+  rc_served6 logged L1_SMALL 20224 B per bank, flat over 5 h of serving (30691 stats lines), as l1s_bound1 predicted.
+- ttnn logs a deprecation warning on every ttnn.all_gather call that passes topology / num_links (common.all_gather,
+  the MQA gathers): 1.9M lines in rc_served6's log. Noted only (lead: fix only as a bit-equal argument drop).
 - l1s_bound1 (13ad466bbb1, tests/l1s_bound.py: served generator B16, 8208 blocks, L1_SMALL per bank per phase, growth
   attributed per (op, shape, dtype) in slow-dispatch mode): FAIL, 20224 of 24576 B after the served prefill warm-up
   (limit 16384), largest free 4352. Build, caches and decode traces add 0. MQA key buckets to 1M add 0 (pieces), and
@@ -300,7 +312,23 @@ MQA layer per 8192-row chunk at Lb 128K (431 vs 243 ms, sel32_t5 / stkc_t1), +83
   S1, stock ops, bit-equal in sel32_prof1: relu fused into the multiply (input_tensor_a_activations) -2.5 ms; keep =
   ge(sc32, max(t32, -1e30)) without finite / logical_and -1.6 ms; tau_b read by the kernel from sc_b at the top-k's
   last index instead of ttnn.gather -5.4 ms. S2: the kernel's scan with plain unrolled loads (estimated 2-3x on 9.2 ms).
-  Bound: -14 to -15.5 ms per pass, about 65 % of the extra (115-125 ms per 8192-row chunk at ~120K). Check sel32_fast1.
+  Bound: -14 to -15.5 ms per pass, about 65 % of the extra (115-125 ms per 8192-row chunk at ~120K).
+  sel32_fast1 (d1ab5858f8b): FAST vs reference bit-equal everywhere: keep masks and kernel stats on crafted rows (ties,
+  +-0, rescans, < 2048 finite) at L 2080 / 4128 / 8192 / 65536; sc32 and keep at the served pass shapes; test_st_cap
+  A/B (2-chip lane): y chip sum, caches and per-chip partials identical at 122880+8192, 57344+8192, 3037+263;
+  test_sel32 with FAST: keep mask equal to torch (0 differences) at every L. Measured: -8.9 ms per pass at 128K (31.2
+  -> 22.2 ms) and -9.4 at 64K, about 40 % of the extra (~70 ms per 8192-row chunk at ~120K). S1 gave it all; S2 (plain
+  unrolled loads) gave ~0: the kernel is bound by its 64 B NOC reads per tile face row, not the compare loop.
+- SERVED OOM (rc_final at 28cfccbdbc3, 02:53Z, bench 32K prompt, chunk [24576, 32768)): select() asked for a 128 MB
+  fp32 [R 1024, Lb 32768] buffer with 13.7 MB free and an 8 MB largest block per bank. As served the KV pool sits at
+  its floor (8208 blocks, "fit 8115") and ~1.0 GiB per chip is left after the decode traces. sel32_t5's peaks (0.71 /
+  0.78 GiB) were measured on a free device. The unpieced path held several 128 MB fp32 temporaries (sc32, relu /
+  multiply / add outputs, an fp32 keep and an fp32 where() output). Lead: SEL32 back to opt-in (07946de012e).
+  Fix (403baa5e143, 4ccc6453e24): row pieces of <= 8M elements (NEMOCHONK_SEL32_PIECE; every fp32 temporary <= 32 MB
+  = 4 MB per bank) and a bf16 keep (the mask is then built as in the bf16 path, same 0 / -inf bits). Checks:
+  sel32_pieces1 (test_st_cap A/B old vs FAST + pieces, incl. 24576+8192, rc_final's chunk shape) and sel32_served2
+  (tests/sel32_served: the adapter built as served, KV pool from kv_budget, snapshot pool, prefill + decode warm-up
+  with traces; 32K and 128K prompts with SEL32, bf16, and the old code, which should reproduce the OOM).
 - NOT DONE: a fused fp32 indexer-score kernel (4 matmul heads, relu, head weights, sum, causal mask in one program;
   scores written once as fp32 and bf16). With S1 + S2 it would bring the extra to about 2-3 ms per pass, about 90 %
   of it. Estimate 4 h or more (FPU accumulation trap above: needs the same packer_l1_acc fp32 path, re-validation of
