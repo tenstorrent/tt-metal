@@ -53,6 +53,7 @@ import ttnn
 from models.experimental.xtts.config import (
     AUDIO_POST,
     CHUNKING,
+    CJK_CHAR_RE,
     CJK_CLAUSE_SPLIT_RE,
     CJK_SENTENCE_SPLIT_RE,
     CLAUSE_SPLIT_RE,
@@ -156,7 +157,7 @@ def _split_into_chunks(text, lang):
                 continue
             for clause in re.split(CJK_CLAUSE_SPLIT_RE, sentence):
                 if est_codes(clause) > max_codes:
-                    atoms.extend(clause)
+                    atoms.extend(re.findall(CJK_CHAR_RE, clause, re.DOTALL))
                 else:
                     atoms.append(clause)
         # Keep the original text boundaries without inserting space markers.
