@@ -1,4 +1,4 @@
-Current item: verify the ten B1 fixtures and document the measured launch choices | started 2026-12-20 15:02:03 UTC | next: compare vocabulary matrices and recheck the default schedule | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
+Current item: repeat the 32K baseline on the final serving code and 192 MiB trace reserve | started 2026-12-20 15:13:15 UTC | next: audit final API matrix, scope, release limits and cost | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -3054,3 +3054,9 @@ The service reported zero preemptions, no cached prompts, matching usage and no 
 ### Extended B1 transfer exactness
 
 Run the same serving adapter from c7d90386297 with `INKLING_B1_TRANSFER_PROBE=1` on all ten available fixtures up to 131K. Compare the FP32 scores, cold and resumed replies and every saved vocabulary word to the baseline outputs. This covers all four ARC tails in addition to the three reasoning and three SWE fixtures. Estimate .20–.24 h on device using the recorded 131K and ARC timings.
+
+**Ten-fixture result.** 698.0 s (.194 h) including warm-up on the 9,232-page pool. [Adapter log audit](tools/adapter_report.py) passed for all ten original populations and all 128-position buckets. Every cold, incremental and prefix-resumed final vector matched exactly. Compared by FP32 bit pattern against the original [six fixtures](#six-fixture-adapter-comparison-at-70c002d4a37) and [four ARC windows](#arc-1-generated-tails-at-2cacbe1033c), **1,128,527,178/1,128,527,178 words identical** (5,641 rows × 200,058 vocabulary). This proves equality for these fixtures only. The same 32K accuracy defect remains. The full 1M profile and long evals used the default, so this experiment stays separate.
+
+### Final default verification
+
+Run the 67f1856b425 tree with the explicit `--serving` selection, full 192 MiB reserve and no test variables. Compare the identical physical-pool size, markers, five widths, private and shared pages, suffix words from 70c002d4a37 and restored rows. Expect about 15.75 ms target decode and 20.16 s prefill at 32K, .07 h job. This closes the comparison after the opt-in experiments without relying on an assumed empty diff for the selected schedule.
