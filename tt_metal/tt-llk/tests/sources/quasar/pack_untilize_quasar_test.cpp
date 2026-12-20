@@ -372,7 +372,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_pack_untilize_<is_fp32_dest_acc_en>(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
                     // Stands in for the idle math's post, so the section done's SEMGET never underflows.
                     ckernel::trisc::t6_semaphore_post(ckernel::trisc::semaphore::MATH_PACK);
-                    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+                    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en, (BLOCK_CT_DIM <= 2)>();
                 }
             }
         }
@@ -384,7 +384,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     _llk_packer_wait_for_math_done_();
                     _llk_pack_untilize_<is_fp32_dest_acc_en>(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
-                    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+                    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en, (BLOCK_CT_DIM <= 2)>();
                 }
             }
         }

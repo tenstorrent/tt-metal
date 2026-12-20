@@ -284,50 +284,6 @@ inline void _llk_packer_set_math_semaphore_()
 }
 
 /**
- * @brief The RMWCIB writes of cfg_rmw for a compile-time value, issued as immediate instructions.
- */
-template <std::uint32_t CFG_ADDR32, std::uint32_t CFG_SHAMT, std::uint32_t CFG_MASK, std::uint32_t VAL>
-inline void _cfg_rmw_imm_()
-{
-    constexpr std::uint32_t wrdata = VAL << CFG_SHAMT;
-    if constexpr ((CFG_MASK & 0xff) != 0)
-    {
-        TTI_RMWCIB0(CFG_ADDR32, CFG_MASK & 0xff, wrdata & 0xff);
-    }
-    if constexpr (((CFG_MASK >> 8) & 0xff) != 0)
-    {
-        TTI_RMWCIB1(CFG_ADDR32, (CFG_MASK >> 8) & 0xff, (wrdata >> 8) & 0xff);
-    }
-    if constexpr (((CFG_MASK >> 16) & 0xff) != 0)
-    {
-        TTI_RMWCIB2(CFG_ADDR32, (CFG_MASK >> 16) & 0xff, (wrdata >> 16) & 0xff);
-    }
-    if constexpr (((CFG_MASK >> 24) & 0xff) != 0)
-    {
-        TTI_RMWCIB3(CFG_ADDR32, (CFG_MASK >> 24) & 0xff, (wrdata >> 24) & 0xff);
-    }
-}
-
-/**
- * @brief @ref _set_packer_dest_registers_ for a compile-time Dest offset.
- *
- * @tparam PACK_SEL: Packer to configure, values = <p_pacr::PACK0/PACK1>
- * @tparam OFFSET: Dest bank base the packer reads from next
- */
-template <std::uint32_t PACK_SEL, std::uint32_t OFFSET>
-inline void _set_packer_dest_offset_imm_()
-{
-    if constexpr (PACK_SEL == p_pacr::PACK0)
-    {
-        _cfg_rmw_imm_<THCON_PACKER0_REG0_SRC_ADDR_OFFSET_ADDR32, THCON_PACKER0_REG0_SRC_ADDR_OFFSET_SHAMT, THCON_PACKER0_REG0_SRC_ADDR_OFFSET_MASK, OFFSET>();
-    }
-    else
-    {
-        _cfg_rmw_imm_<THCON_PACKER1_REG0_SRC_ADDR_OFFSET_ADDR32, THCON_PACKER1_REG0_SRC_ADDR_OFFSET_SHAMT, THCON_PACKER1_REG0_SRC_ADDR_OFFSET_MASK, OFFSET>();
-    }
-}
-
-/**
  * @brief Finishes a dest section: waits for pack, clears the dest section, and signals math it is ready to reuse.
  *
  * Uses the semaphore math <-> pack synchronization scheme (the alternative to @ref _llk_pack_dest_dvalid_section_done_).
@@ -335,10 +291,11 @@ inline void _set_packer_dest_offset_imm_()
  * @tparam PACK_SEL: Packer to configure, values = <p_pacr::PACK0/PACK1>
  * @tparam DST: Destination register buffering mode, values = <DstSync::SyncHalf/DstSync::SyncFull>
  * @tparam EN_32BIT_DEST: True if the math destination register is set to 32-bit mode, values = <true/false>
+ * @tparam ONE_BYTE_BANK_SWITCH: True to switch the SyncHalf bank of PACK0 with one config byte write, values = <true/false>
  * @note Call @ref _llk_tile_regs_return_ first if this section is on loan.
  * @note Kept noinline to save TRISC2 .text space.
  */
-template <std::uint32_t PACK_SEL, DstSync DST, bool EN_32BIT_DEST>
+template <std::uint32_t PACK_SEL, DstSync DST, bool EN_32BIT_DEST, bool ONE_BYTE_BANK_SWITCH = false>
 NOINLINE void _llk_pack_dest_semaphore_section_done_()
 {
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::NOTHING, p_stall::PACK); // wait for pack to finish
@@ -353,21 +310,37 @@ NOINLINE void _llk_pack_dest_semaphore_section_done_()
     else
     {
         static_assert(DST == DstSync::SyncHalf);
-        constexpr std::uint32_t dest_bank1_offset = EN_32BIT_DEST ? ckernel::trisc::DEST_REGISTER_HALF_SIZE >> 1 : ckernel::trisc::DEST_REGISTER_HALF_SIZE;
-        // One branch per bank, so every instruction below is an immediate instead of one encoded at run time.
+        // Bank bases differ only in byte 1; _llk_pack_dest_init_ wrote the full field, so bytes 0 and 2 stay zero.
+        constexpr std::uint32_t bank_bases = ckernel::trisc::DEST_REGISTER_HALF_SIZE | (ckernel::trisc::DEST_REGISTER_HALF_SIZE >> 1);
+        static_assert(!ONE_BYTE_BANK_SWITCH || (PACK_SEL == p_pacr::PACK0 && THCON_PACKER0_REG0_SRC_ADDR_OFFSET_SHAMT == 0 && (bank_bases & ~0xff00u) == 0));
+        // One branch per bank, so the clear and the bank switch get constant operands and issue as immediates.
         if (dest_register_offset != 0)
         {
             TTI_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0, ADDR_MOD_0, 1);
             _llk_packer_set_math_semaphore_();
-            dest_register_offset = 0;
-            _set_packer_dest_offset_imm_<PACK_SEL, 0>();
+            _update_dest_register_offset_<EN_32BIT_DEST>();
+            if constexpr (ONE_BYTE_BANK_SWITCH)
+            {
+                TT_RMWCIB1(THCON_PACKER0_REG0_SRC_ADDR_OFFSET_ADDR32, 0xff, dest_register_offset >> 8);
+            }
+            else
+            {
+                _set_packer_dest_registers_<PACK_SEL, DST>();
+            }
         }
         else
         {
             TTI_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0, ADDR_MOD_0, 0);
             _llk_packer_set_math_semaphore_();
-            dest_register_offset = dest_bank1_offset;
-            _set_packer_dest_offset_imm_<PACK_SEL, dest_bank1_offset>();
+            _update_dest_register_offset_<EN_32BIT_DEST>();
+            if constexpr (ONE_BYTE_BANK_SWITCH)
+            {
+                TT_RMWCIB1(THCON_PACKER0_REG0_SRC_ADDR_OFFSET_ADDR32, 0xff, dest_register_offset >> 8);
+            }
+            else
+            {
+                _set_packer_dest_registers_<PACK_SEL, DST>();
+            }
         }
     }
 }

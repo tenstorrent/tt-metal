@@ -434,7 +434,6 @@ HeadWorkload build_head_workload(
                 }
             }
         }
-        addresses.arena_cbs = arena_backed_cbs(program.descriptor, buffers[SOURCE_ARENA]);
         out.addresses.push_back(std::move(addresses));
     }
     out.workload = std::move(workload);

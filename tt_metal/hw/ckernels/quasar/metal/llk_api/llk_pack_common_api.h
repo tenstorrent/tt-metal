@@ -129,14 +129,15 @@ inline void llk_packer_wait_for_math_done() { _llk_packer_wait_for_math_done_();
  * same path: UNPACK writes Dest only under a loan from a section owner, which comes after this release.
  *
  * @tparam EN_32BIT_DEST True if the math destination uses 32 bits per value, false if it uses 16 bits.
+ * @tparam ONE_BYTE_BANK_SWITCH True to switch the SyncHalf bank with one config byte write.
  *
  * @warning SYNC SCHEME: semaphores. There are two mutually exclusive Dest register synchronization schemes: the
  * dest-dvalid scheme and the semaphore scheme. Never mix them. Currently the semaphore scheme is used in llk and
  * compute APIs.
  */
-template <bool EN_32BIT_DEST>
+template <bool EN_32BIT_DEST, bool ONE_BYTE_BANK_SWITCH = false>
 inline void llk_pack_dest_section_done() {
-    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, DST_SYNC_MODE, EN_32BIT_DEST>();
+    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, DST_SYNC_MODE, EN_32BIT_DEST, ONE_BYTE_BANK_SWITCH>();
 }
 
 /**

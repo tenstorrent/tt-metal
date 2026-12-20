@@ -76,11 +76,11 @@ CASES = [
 # Host time in ms per MoE layer on a 14 kW Galaxy. Each pair gives the fastest untraced run
 # and the mean traced time. Cases without targets only report measurements.
 TARGETS_MS = {
-    "kimi_k3-8x4-5120": (2.11, 2.03),
-    "kimi_k3_1-xy4-2560": (3.06, 3.00),
-    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.69, 3.59),
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.40, 4.99),
-    "glm53-8x4-5120": (1.26, 1.20),
+    "kimi_k3-8x4-5120": (2.07, 1.98),
+    "kimi_k3_1-xy4-2560": (3.01, 2.94),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.64, 3.54),
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.16, 5.07),
+    "glm53-8x4-5120": (1.11, 1.02),
     "glm53-xy4-2560": (1.37, 1.30),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (1.78, 1.68),
     "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.87, 2.77),
