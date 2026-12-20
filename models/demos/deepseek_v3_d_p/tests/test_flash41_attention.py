@@ -16,7 +16,7 @@ from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
 from models.demos.deepseek_v3_d_p.tests.test_flash41_front import _host
 from models.demos.deepseek_v3_d_p.tests.test_flash41_input import _read, _request
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH, SlidingAttention
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH, FlashAttention
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
@@ -43,7 +43,7 @@ def test_layer_zero_attention(mesh_device):
         weights.load("embed.weight")["embed.weight"], device=mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
     )
     angle = FlashAngles(mesh, len(tokens), theta=10000)
-    op = SlidingAttention(mesh, weights, 0, 2)
+    op = FlashAttention(mesh, weights, 0, 2)
     start = 51200
     cache = torch.zeros((1, 1, 2 * DEPTH, 512), dtype=torch.bfloat16)
     with safe_open(d.parent / "kv_cache" / "layer_0_at_51200.safetensors", framework="pt") as f:

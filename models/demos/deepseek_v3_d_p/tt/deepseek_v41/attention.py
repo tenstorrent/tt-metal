@@ -16,6 +16,35 @@ WINDOW = 128
 DEPTH = 5120 + WINDOW
 
 
+def run_workers(source, tensors, constants, scratch):
+    """A 32-worker dataflow launch per chip with a private scratch page per worker."""
+    addresses = [t.buffer_address() for t in tensors]
+    args = list(constants)
+    for t in tensors:
+        args.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    workers = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 3))])
+    cb = ttnn.CBDescriptor(
+        total_size=scratch, core_ranges=workers, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, scratch)]
+    )
+    program = ttnn.MeshProgramDescriptor()
+    for chip in range(32):
+        coord = ttnn.MeshCoordinate(*divmod(chip, 4))
+        rt = ttnn.RuntimeArgs()
+        for i in range(32):
+            rt[i % 8][i // 8] = [*addresses, chip, i]
+        kernel = ttnn.KernelDescriptor(
+            kernel_source=str(Path(__file__).with_name(source)),
+            core_ranges=workers,
+            compile_time_args=args,
+            runtime_args=rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        program[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
+            kernels=[kernel], cbs=[cb], semaphores=[]
+        )
+    ttnn.generic_op(tensors, program)
+
+
 class Window:
     """One ring per slot per layer, with space for one pulled-back chunk.
 
@@ -40,39 +69,16 @@ class Window:
         gathered = ttnn.all_gather(row, dim=2, cluster_axis=0)
         values = ttnn.to_layout(gathered, ttnn.ROW_MAJOR_LAYOUT)
         tensors = [metadata, values, self.cache, self.indices]
-        addresses = [t.buffer_address() for t in tensors]
-        args = [self.slots]
-        for t in tensors:
-            args.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        workers = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 3))])
-        cb = ttnn.CBDescriptor(
-            total_size=16448, core_ranges=workers, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, 16448)]
-        )
-        program = ttnn.MeshProgramDescriptor()
-        for chip in range(32):
-            coord = ttnn.MeshCoordinate(*divmod(chip, 4))
-            rt = ttnn.RuntimeArgs()
-            for i in range(32):
-                rt[i % 8][i // 8] = [*addresses, chip, i]
-            kernel = ttnn.KernelDescriptor(
-                kernel_source=str(Path(__file__).with_name("window.cpp")),
-                core_ranges=workers,
-                compile_time_args=args,
-                runtime_args=rt,
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            program[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
-                kernels=[kernel], cbs=[cb], semaphores=[]
-            )
-        ttnn.generic_op(tensors, program)
+        run_workers("window.cpp", tensors, [self.slots], 16448)
         return self.cache, self.indices
 
 
-class SlidingAttention:
-    """Flash layers with only local attention. All 64 heads run on each chip."""
+class FlashAttention:
+    """Flash sliding and compressed attention. All 64 heads run on each chip."""
 
-    def __init__(self, mesh, checkpoint, layer, slots):
-        if layer not in (0, 1):
+    def __init__(self, mesh, checkpoint, layer, slots, *, pairs=None, owner=False):
+        self.pairs, self.owner = pairs, owner
+        if (layer >= 2) != (pairs is not None) or (owner and pairs is None):
             raise ValueError("Subsequent Flash blocks require compressed attention")
         prefix = f"layers.{layer}."
         names = [
@@ -96,11 +102,15 @@ class SlidingAttention:
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
 
-    def __call__(self, x, rope, metadata):
+    def __call__(self, x, rope, metadata, *, angles=None, positions=None):
         norm = self.norm(ttnn.typecast(x, ttnn.bfloat16))
         latent, q = self.query(norm, rope)
         kv = self.kv(norm, rope)
         table, indices = self.window(kv, metadata)
+        if self.pairs is not None:
+            if self.owner:
+                self.pairs.update(norm, latent, rope, metadata, angles, positions)
+            table, indices = self.pairs.extend(table)
         result = ttnn.transformer.sparse_sdpa(
             ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT),
             table,
