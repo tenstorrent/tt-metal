@@ -20,6 +20,63 @@
 #endif
 #include "amm_sparse.h"
 #endif
+#ifdef AMM_SP_ROLE
+// SPM10 (DESIGN 2.93): sparse_matmul's multicast receivers run this kernel too (rt 9 = 1), so the sparse program has one
+// kernel group. tt-metal dispatches every kernel group's binaries once per core range of the group (dispatch.cpp,
+// ProgramBinaryCommandGenerator): with several groups a row, the receivers' own kernel split the cores into a sender and a
+// receiver group of several rectangles each, and the kernels started 2.4-2.6 k cycles later (Galaxy 297309 / 295762
+// zones). The receiver (amm_sp_in0r.cpp's logic, unchanged): the sender's ct (block_tiles 6, nblocks 12, semaphores 15 /
+// 16, the mask accessor at AMM_SP_ACC_OFF); rt 2 / 3 its group's sender (NoC coordinates), rt 7 / 8 the mask and group.
+static void amm_sp_in0_receiver() {
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(6);
+    constexpr uint32_t nblocks = get_compile_time_arg_val(12);
+    constexpr uint32_t sem_s_id = get_compile_time_arg_val(15);
+    constexpr uint32_t sem_r_id = get_compile_time_arg_val(16);
+    constexpr auto sp_args = TensorAccessorArgs<AMM_SP_ACC_OFF>();
+    constexpr uint32_t cb_in0 = 0;
+    const uint32_t snd_x = get_arg_val<uint32_t>(2), snd_y = get_arg_val<uint32_t>(3);
+    const uint32_t sp_addr = get_arg_val<uint32_t>(7), g = get_arg_val<uint32_t>(8);
+
+    const amm_sp::List lst = amm_sp::build_list<false, false, get_named_compile_time_arg_val("sp_T"),
+                                                get_named_compile_time_arg_val("sp_E"),
+                                                get_named_compile_time_arg_val("sp_pages"),
+                                                get_named_compile_time_arg_val("sp_page_bytes"),
+                                                get_named_compile_time_arg_val("sp_stride"),
+                                                get_named_compile_time_arg_val("sp_idx"),
+                                                get_named_compile_time_arg_val("sp_d0one"),
+                                                get_named_compile_time_arg_val("sp_G"),
+                                                get_named_compile_time_arg_val("sp_cap")>(
+        TensorAccessor(sp_args, sp_addr), get_write_ptr(get_named_compile_time_arg_val("cb_sparsity")), g);
+    const uint32_t ntot = lst.n * nblocks;
+
+    const uint32_t sem_r_addr = get_semaphore(sem_r_id);
+    volatile tt_l1_ptr uint32_t* sem_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_r_addr);
+    const uint64_t snd_sem = get_noc_addr(snd_x, snd_y, get_semaphore(sem_s_id));
+#ifdef AMM_SP_RES
+    // the sender's replay rule (AMM_SP_RES below): item j replays when its in0 batch is item j - 1's
+    uint32_t j = 0, kb = 0;
+#endif
+    for (uint32_t blk = 0; blk < ntot; ++blk) {
+        cb_reserve_back(cb_in0, block_tiles);
+#ifdef AMM_SP_RES
+        const bool rep = j > 0 && lst.aux[j] == lst.aux[j - 1];
+        if (++kb == nblocks) {
+            kb = 0;
+            ++j;
+        }
+        if (rep) {
+            cb_push_back(cb_in0, block_tiles);  // the slot still holds this K block of the same activation rows
+            continue;
+        }
+#endif
+        DeviceZoneScopedN("I0R_WAIT");
+        noc_semaphore_set(sem_r, INVALID);
+        noc_semaphore_inc(snd_sem, 1);
+        noc_semaphore_wait(sem_r, VALID);
+        cb_push_back(cb_in0, block_tiles);
+    }
+}
+#endif
 // KRN (DESIGN.md 2.41): AMM_RD1 (host: the collectives' 2D programs, and any program built under fabric) reads each
 // DRAM tile through amm_dram_read: <= 1 KiB per command on NoC1 (the fabric routers write acked on NoC1)
 #ifdef AMM_RD1
@@ -51,6 +108,12 @@
 #endif
 
 void kernel_main() {
+#ifdef AMM_SP_ROLE
+    if (get_arg_val<uint32_t>(9) != 0) {  // SPM10: a multicast receiver (above)
+        amm_sp_in0_receiver();
+        return;
+    }
+#endif
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
     constexpr uint32_t ibw = get_compile_time_arg_val(4);
     constexpr uint32_t bh = get_compile_time_arg_val(5);

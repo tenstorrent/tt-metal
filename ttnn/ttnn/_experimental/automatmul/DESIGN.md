@@ -14684,6 +14684,131 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   as whole slots, as BANDS).
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
 
+### 2.93 The sparse multicast's late start: one kernel group where the groups split into several rectangles (SPM10, 2026-12-19)
+
+Branch `tcheda/automatmul-spm10c` (on head 4b59d084872). Tools: `scratchpad/spm10/tools/zfw.py` (per RISC: firmware and
+kernel start / end spread), `zstart.py` (per-core start map), `job/spm10c_inner.sh`.
+- **Measurement (Galaxy 297309 and 295762 zones).** Every sparse multicast plan with several groups a row (s 4, 3 groups a
+  row: sp3_small_b 2:8:4:1:1, sp2_l1ws 4:8:8:1:1, sp3_small_t16 2:8:2:1:1, sp3_b512 4:11:1:1:1) started its kernels 2.4-2.6
+  k cycles later than the other 14 plans captured (BRISC kernel start 3.3-4.3 k vs 0.7-1.9 k); the kernel spans themselves
+  were equal (t16 2:8:2:1:1 vs 2:8:2:1:0: 9.4 k vs 9.6 k). Per core: the sender columns entered the firmware at 0-1.8 k,
+  the receivers at 1.9-3.5 k. These were int-j's small-cell losses (§2.91: sp3_small_b / glx_small 1.09, t16 2:8:2:1:1
+  1.18).
+- **Mechanism.** tt-metal sends each kernel group's binaries once per core range of the group (tt_metal/impl/program/
+  dispatch.cpp, ProgramBinaryCommandGenerator: one transfer per (kernel group, core range), every binary of the group).
+  The sparse program's receivers ran their own kernel (amm_sp_in0r.cpp), so the senders and the receivers were two kernel
+  groups; with several groups a row each is 3 rectangles (hw::rects_crs), 6 range transfers of the whole group's
+  binaries instead of 2.
+- **Fix (kernel + program, no price change).** Where the senders' or the receivers' cores span more than one rectangle, the
+  receivers run the in0 sender kernel (mm2d_in0_sender.cpp, define AMM_SP_ROLE; runtime arg 9 the role): amm_sp_in0r.cpp's
+  logic unchanged, on the sender's compile-time args (block tiles ct 6, blocks ct 12, semaphores ct 15 / 16, the mask
+  accessor at AMM_SP_ACC_OFF), runtime args 2 / 3 its group's sender, 7 / 8 the mask and the group. One kernel group. The
+  launch check reads the role (guard program_mcasts: a receiver is no multicast source; K18: receivers grouped by runtime
+  args 2 / 3). With one rectangle each (one group a row, every pick the planner makes today) the program is the head's,
+  bit for bit (sparse audit: 0 / 78 diffs). Debug hook SP_SPLIT_IN0=1: the split program (A / B).
+- **Device (Galaxy 297590, bh-glx-110-a09u02, tree 01dafd44fc1 = the role on every multicast plan).** Kernel start back to
+  0.8-1.7 k (t16 role / split 1.69 k / 4.22 k, b512 1.75 k / 4.26 k). ABBA role / split, same forced plan: sp3_small_t16
+  2:8:2:1:1 6.87 / 8.11 us (0.847), sp3_small_b 2:8:4:1:1 8.37 / 9.10 (0.919), sp2_l1ws 4:8:8:1:1 0.959, sp3_b512
+  4:11:1:1:1 0.964, kol_idx_gu 8:6:2:1:1 0.978; one rectangle each (the head's picks): sp2_dsh 1.000, sp2_glx_dsh 0.997,
+  g4_dn_d 0.993, sp2_th8_a 0.988, q36_dn_d8 1.008 (82.95 vs 82.06 / 82.50, every window): hence the role only where the
+  groups split. Race 100 k producer calls, both consumer NoCs, comparator check, plain and FABRIC_BIT=1: the planner's
+  picks (6 cases) and a forced 3-groups-a-row plan (sp_bg 4:8:*:*:1), 0 bad; sparse tests 150 passed / 1 skipped plain
+  and FABRIC_BIT=1; PCC 0.9999-1.0.
+- **Effect on picks.** None today (no planner pick has several groups a row). int-j's small-cell moves are now near ties
+  (sp3_small_b 2:8:4:1:1 8.37 vs the head's 8.30 us): §4 SPM10-1 keeps the door-law moves below the queue limit unlanded.
+- **Offline gates (vs 4b59d084872).** Dense 0 / 332, 0 / 498, deterministic, 551 identical, krn 0 / 830 off and on, sparse
+  audit 0 / 72 exposed off and on and 0 diffs, kspl / kspl2 / natw / KRN_RM clean, lint ok; -Werror build 0 warnings.
+
+### 2.98 sparse_matmul: the in0 multicast is not what separates int-j's wins from its losses; SPM10-1 held (SPM11, 2026-12-20)
+
+Branch `tcheda/automatmul-spm11` (on head 215521bde4f): no code change lands (two kernel probes reverted); this section and
+§4 SPM10-1. Tools: `scratchpad/spm11/` (tools/ev.py the 76-pair order check, tools/an11.py, job/spm11_inner.sh,
+job/spm11b_inner.sh, dbgsrc/ = cost2d with the SPX_CHAIN / SPX_RD price hooks, local only).
+- **Question (§4 SPM10-1).** On the head's multicast plans the receivers wait for the activation (Galaxy 297309 zones:
+  q36_dn_d8 I0R_WAIT 55 k of 97 k cycles, sp2_dsh_a 37 k of 88 k, kol 32 k of 43 k, th8_a 14 k of 35 k), and int-j's
+  non-multicast plans win on some of these cells (q36_dn_d8 0.952, sp2_dsh_a 0.857, g4_dn_d 0.927, glm_dn_bat 0.980) and
+  lose on others (kol 1.084, th8_a 1.017, sp2_ttr_a 1.06-1.18, sp2_glx_dsh 1.08-1.12). Hypothesis: the in0 multicast
+  sender's period (tt-metal's handshake: one block in flight a receiver, so per block the receiver's increment, the
+  sender's wait, the multicast and the flag in series) is the missing mechanism.
+- **Price probe (offline).** The handshake chain per block (semaphore packet + the multicast's priced time with C_LOOP0 +
+  the flag over the segment's hops, PKT_CYC / MC_COL_A / MC_COL_PKT / MC_PR_HOP) as a floor on the multicast block, and
+  the two-block read path (the dense model's term, 0.5 (loop + C_ISS0_BLK + L0 + n tp)) on every plan: 76-pair order
+  errors 28 (head) -> 29 (chain), 28 (read path); with the chain 9 picks move to unmeasured multicast plans with a larger
+  K block (q36_dn_d8 8:2:2:0:1, kol 4:6:4:0:1, sp2_ttr_a 10:7:1:0:1, ...) and sp2_th4_idx's measured pairs flip
+  (model 0.75 for measured 1.02). Not landed.
+- **Kernel probe 1 (Galaxy 297715, bh-glx-110-a09u02, tree e2c96fd8184).** (a) Credits: the receivers granted the sender a
+  credit per free in0 slot ahead of the flags (the flag carrying the block count), so the sender could multicast up to
+  the slots ahead with no round trip per block; (b) IN0_PFWAIT for the sparse in0 sender (the 2D default). ABBA,
+  unforced head picks, 34 cells: (b) alone 0.992-1.002 on the non-multicast cells (no effect); (a) 0.981-1.035 on the
+  17 non-resident multicast cells (kol 0.98, q36_dn_p512 0.99, sp2_glx_dsh 1.035, sp2_dsh 1.02), i.e. no gain, and the
+  credit build returned wrong data on 15 of them (PCC 0.70-0.95; race: mismatches on every multicast case; sparse tests
+  5 / 10 failed plain / FAB). Root cause of the corruption not pinned (the slot accounting looked right on paper); both
+  reverted (4861433d705). The same job's int-j plans forced (j / head, head kernels): gpt_dn_d 0.736, sp2_dsh_a 0.828,
+  g4_dn_d 0.945, glm_dn_bat 0.953, q36_dn_d8 0.952, th8_a 0.986, kol 1.073, q36_dn_p512 1.208: the SPM10 measurements
+  reproduce.
+- **Kernel probe 2 (Galaxy 297874, a09u02, tree 4532954f2e4, debug hook SP_IN0SLOTS).** The non-resident multicast's in0
+  CB at 6 or 12 slots instead of 3 (each core's activation may run further ahead of the group's slowest core): 0.975-1.039
+  of 3 slots on the 17 cells (q36_dn_d8 0.995, sp2_dsh_a 0.999, kol 0.976, q36_dn_p512 0.975, sp2_glx_dsh 1.024, sp2_dsh
+  1.029). Race 100 k, both consumer NoCs, plain and FABRIC_BIT=1, 12 slots (planner picks, every case forced to a
+  non-resident multicast, sp_bg 4:8:*:0:1): 0 bad, comparator checks 1; sparse tests 150 passed / 1 skipped plain and FAB.
+  No gain: reverted (hook removed).
+- **Reading.** Neither the handshake nor the slot depth moves the head's multicast plans, so the receivers' I0R_WAIT is
+  slack, not the critical path: in the zones the in1 reader-writer (BRISC) is the longest RISC on every core (q36_dn_d8:
+  BRISC kernel 96 k mean / 116 k max, NCRISC 78 k, TRISC 82-89 k; SP_ISS 437 cycles a block median 414, p90 679). int-j's
+  wins and losses come from its weight-read layout (pcn / G: the in1 reader's tiles per block and the doors it queues
+  on), which §2.91's door law already prices and still misorders (§2.91: 27-36 of 76 pairs). The in0 multicast term is
+  not the separator.
+- **Decision.** SPM10-1 held: the head's law stays; no pick moves; every pick as on the head (<= tt everywhere measured:
+  297715 head / tt 0.32-0.84 on the 9 multicast cells timed). Offline gates of e2c96fd8184 vs 215521bde4f (the planner is
+  untouched): dense 0 / 332, 0 / 498, deterministic, plan <= 0.072 s, 551 identical, krn 0 / 830 off and on, sparse audit
+  0 / 72 off and on, 0 diffs.
+
+### 2.96 NAT21 open items: the row gather's hang root-caused (not landed), the row writes' door term, to_layout's two modes (NAT21, 2026-12-19)
+
+**NAT21-3, the row gather hang: root cause.** NAT19's row assembly (amm_rm.h block_gather, branch tcheda/automatmul-nat20
+c1908545880; never on the head) finds its block row as `bi = m0 / rows_t` with `m0 = tile0 / NF` and `tile0` the writer's
+absolute output start (mm2d_program: `out_start = (ont0 + x pcn) / q + (mt0 + y nob pcm) NFo`) and `rows_t` the block's
+own tile rows (pcm, or rows_last on the last block row). It is the block row's index only when the chunk starts at tile
+row 0 and the block is a full one. In a chunked plan's second chunk (rm_m2048: mt0 = 28, pcm 3) bi runs from 9 past the
+chunk's block rows (12), so `CX[bi N + o]` / `CY[...]` read past the constexpr core tables: the segments and the FULL /
+FREE semaphore increments go to garbage coordinates, and every owner waits forever for its N increments (Galaxy 296517,
+296592, 296670: every chunked rm_m2048 with the gather hung; one-chunk plans ran). The same index is wrong on a last
+block row with rows_last < pcm (bi = m0 / rows_last), and bj = n0 / W on a column chunk (nt0 > 0). The fix would be the
+chunk-relative indices from the host (block row = (m0 - mt0) / pcm, column = (n0 - nt0) / pcn, as defines or runtime
+args). Not done: the gather stays out (§2.82 "Landing (b)"): it was slower wherever it ran (296592: dt_up 215.9 k vs
+196.1 k ticks without it, m1000 62.6 k vs 47.5 k), and the race harness misses its free-side plant (RM_GPLANT=2). §4
+NAT21-3 closed on this record.
+
+**NAT21-1, the row writes' door term.** cost2d::rm_bank_conflict_ns (§2.82 "Price") charges each write a full GDDR row
+cycle in banks holding two or more rows in flight. GDDR1's Galaxy probe 296529 refutes that premise (the controller
+hides cross-stream reopens: far8 1.02-1.035 measured where 2.06 was predicted; rows_locality_cycles returns 0 on
+tcheda/automatmul-gddr1 63bcb5f7ef2), so its fit to 296287 / 296146 (3.68 / 4.05 ns priced, 4.02 / 4.35 measured) is not
+evidence for it. The NoC-side candidate: the busiest link into a door column. With every writer core sending its rows
+evenly to the eight doors, a 64 B posted write is two flits, and the link into a NoC1 door at column 0 from column 1
+carries that door's traffic plus the west cores' traffic to the column-9 door of the same row: 170 of 110 writers'
+(dt_up) and 190 of 120 (m2048's chunk) -> 3.09 / 3.17 cycles a request a door against 3.26 / 3.52 measured; on NoC0 the
+busiest link (column 0, south) gives 5.0 (scratchpad/nat21/link.py). The deciding probe: the same dt_up row-major plan
+with its writers on NoC0 (tr 0) and NoC1 (tr 1): the link term predicts 5.0 vs 3.09 cycles a request, the bank term the
+same rate. The residual 5-10 % above the link: the parking-lot shares (noc::rr_shares) at the column's merges. Probes
+(NoC0 writers, the same 64 B strips): Galaxy 296670 m2048 1-chunk pc 7,11 tr 0 (120 writers) and 297321 m256 2D_TR=0
+pcm 1 pcn 12 (88 writers) hold 2.57-2.73 cycles a request a door with most writers at their own issue (10.3 k / 11.2 k
+cycles a tile row = 352 / 384 requests x 29): NoC0's doors are not saturated there and serve faster than NoC1's 3.26
+(dt_up, saturated, starved east writers). The bank term predicts 3.28 for 296670's NoC0 plan (+24 %: refuted, as GDDR1
+refutes its premise); link.py's NoC0 busiest link (5.0) is refuted too (its NoC0 routes / door endpoints are not the
+hardware's). So the 64 B row writes' door rate is a NoC1 cost: the busiest link into the column-0 door (3.09 / 3.17
+against 3.26 / 3.52) plus the parking-lot shares; on NoC0 the writers' issue binds. (297321's dt_up under 2D_TR=0 took the
+tiled route, so it has no NoC0 saturation point.) The replacement price (open, NAT21-1): rm_door_rows_cycles = the
+writer NoC's term (NoC1: noc::route's busiest door-column link, two flits a 64 B request; NoC0: none beyond
+wr_door_cyc), rm_bank_conflict_ns removed; it moves no measured order (natw, landed in §2.82 "Landing (b)", writes
+pcn-wide segments where both terms are below the bursts). Until then the priced term stays.
+
+**NAT21-2, to_layout's two modes.** The tiled route's ttnn.to_layout after our op measured 62.6 or 117.9 us on m2048
+inside one run (ABBA records 556.1 / 500.8 for the chain) and 27.4 or 62.2 us on dt_up across runs; to_layout alone and
+our own calls are stable to 0.1 %. Candidates: the relative bank-local placement of the tiled input and the row-major
+output (the allocator gives each trace capture its own addresses), or the clock (the chain's to_layout runs at the
+matmul's DVFS point). The probe: the chain with a filler allocation of k x 2 KB before the to_layout output (k = 0..15)
+and the clock pinned (§1 pinned-clock API), one ABBA per k. Not priced (the planner has no addresses).
+
 ### 2.91 sparse_matmul's plan: the head's law, the door law past the door's queue; the door cap and per-call cost measured, not priced (SPM10, 2026-12-19)
 
 Branch `tcheda/automatmul-spm10` (int-j 721c3c33cab merged with int-u c325ed0ed45, which holds the release head
@@ -15718,6 +15843,43 @@ and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6`
     (rpb 8 x 15 KB at CH_GBPS: 2.6 k cycles) and keeps WIN 2. Measured, the stream runs ~3.5 k cycles per block, and
     holding one entry instead of two (two free slots of a 3-entry ring for the DRAM sender) makes it 5.5 % faster than
     tt-metal. ring32_stream (rpb 4) was slower with WIN 1 (GCB5: 1.016 / 1.023).
+- Galaxy round 4, 296516 (a09u02, tree 1cdb1127d02 = item 56 + the PIPE_ZACK probe hook). ABBA, 5 rounds; each
+  round's ratio is (amm + amm) / (tt + tt), and the median over rounds is shown with the same-job tt repeat:
+
+  | cell | median | rounds | tt repeat |
+  |---|---|---|---|
+  | wk_mcast_r2 | 0.9933 | 0.991-0.994 | 1.000-1.001 |
+  | tg_ff2 | 1.0142 | 1.012-1.015 | 0.999-1.001 |
+  | ff1_r64_stream (WIN 2 by price) | 1.0013 | | |
+  | ff1_r64_stream, WIN 1 | **0.9471** | 0.945-0.947 | |
+  | ring32_stream (WIN 2) | 1.0064 | | |
+  | ring32_stream, WIN 1 | 1.0195 | | |
+
+  wk_mcast_r2 is under tt-metal in every round, so MCAST closes it. tg_ff2 stays ~1.4 % over: the producer probe
+  (296114) shows the dram_prefetcher writer bound by its own DRAM reader's staging, with ~26 cycles per block of
+  receiver-space waits under either consumer; open (§4 GCB6-R).
+- **The DRAM-sender turn (PIPE_ZACK stamps, 296516; scratchpad/gcb6/tools/zack.py).** Turn = block b + E's landing
+  minus block b's ack; hold = ack - landing (the consumer holding the entry):
+
+  | cell | window | turn | hold | period |
+  |---|---|---|---|---|
+  | ff1_r64 (rpb 8, E 3) | WIN 2 | 6214 | 3297 | 3173 |
+  | ff1_r64 (rpb 8, E 3) | WIN 1 | 8428 | 621 | 2685 (p10-p90 0.7-6.1 k) |
+  | ring32 (rpb 4, E 3) | WIN 2 | 2940 | 1648 | 1527 |
+  | ring32 (rpb 4, E 3) | WIN 1 | 3914 | 555 | 1231 (p90 2.8 k) |
+
+  - The credit-loop structure of §2.74 holds. WIN 2's period is turn / (E - 1): 3.1 k and 1.47 k. WIN 1's is
+    (turn + hold) / E: 3.0 k and 1.49 k.
+  - Two things are unpriced:
+    - (a) The measured turn is ~2.4x the priced one (2 (C_CRED_RET1 + C_CRED_SEEN) + rpb x entry / LINK_B = 2.6 k for
+      ff1). Per receiver-entry it is ~0.75 k cycles on both cells (6214 / 8, 2940 / 4): the DRAM-core pusher serves a
+      receiver's entry at ~19 B / cycle (DRAM read + write), not at the NIU's 64.
+    - (b) Under WIN 1 the turn grows, because twice the free slots queue twice the refills at the pusher: +2.2 k cycles
+      at rpb 8, +1.0 k at rpb 4.
+  - What separates the cells is the queue's growth against the extra slot. At rpb 8 the turn grows 36 % against
+    WIN 1's 3 / 2 gain, so WIN 1 wins (measured 5.3 % faster). At rpb 4 the two terms tie, and WIN 1's period scatter
+    (p90 2.8 k) makes it lose.
+  - Pricing (a) as a per-entry pusher service and (b) as that queue is GCB6-2. A per-shape window pick is not taken.
 - Round 2, tree 87cd6d18b6f: offline gates vs 659ebfe9619: 0 / 332, 0 / 498, deterministic, planning max 75 ms, 551
   accuracy unchanged, krn audit 0 / 830 exposed with fabric off and with FABRIC_BIT=1, krn diff 0. Mock 50 / 50 with
   fabric off and with FABRIC_BIT=1 (+ GMC, GMC fabric + swap, GMC plant, the ring-64 gather by price). Device: Galaxy
@@ -15728,6 +15890,116 @@ and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6`
   46 / 46 forms with fabric off and with FABRIC_BIT=1 (check_program_all_tables on every pipe program). The 12 new ones: MCAST DRAM / L1 interleaved,
   fabric bit, PIPE_SWAP, the plant, bias + untilize, transpose_a, M 512 (G 1), by price / forced DIRECT, the gather
   GKORD, NOBLKZ.
+### 2.95 prefetcher_pipes: the tensor prefetcher's DRISC round prices the window; tg_ff2's producer (GCB7, 2026-12-19)
+
+Requirement (GCB6-2, GCB6-R, section 4): every prefetcher_pipes pick <= tt-metal and <= the head's pick, on Galaxy and
+QB2, with no hangs. Open at the start (Galaxy 296516, medians of 5 ABBA rounds): tg_ff2 1.0142; ff1_r64_stream WIN 2 by
+price 1.0013 while WIN 1 forced measured 0.9471; ring32_stream WIN 2 1.0064, WIN 1 1.0195. Branch
+`tcheda/automatmul-gcb7` (head 63bcb5f7ef2 + GCB6's 2f5f4eb845a: the PIPE_ZACK hook); scratch `scratchpad/gcb7/`.
+
+**The DRISC round (tt_metal/impl/buffers/kernels/tensor_prefetcher.cpp, receiver-contiguous path).** The Blackhole
+tensor prefetcher runs one kernel per DRISC (the DRAM tile's RISC). With receiver-contiguous shards (stream_in1's
+CONTIGUOUS_1D layout) a bank has two DRISC senders (its free subchannel and its NoC1-endpoint subchannel, both on NoC0;
+dram_sender_topology.hpp DramSenderSplit::TwoPerBank) and the bank's receivers are split between them. A DRISC works in
+rounds:
+- it polls until every one of its receivers has a free entry (pipe_sender_min_free_units: the most backed-up one);
+- it takes B = the fewest free entries, capped by the visit cap (target_per_visit_pages: 6 stage thirds' worth of
+  entries) and by the ring's end (pages_to_wrap);
+- it serves its receivers one after another, B entries each: GDDR DMA into one of three stage slots (~23 KB each),
+  posted NoC writes out of it, depth-2 pipelined;
+- it flushes and credits every receiver at the round's end (prefetcher_finalize_block: one credit atomic per receiver).
+So every receiver's entries of a round land at the round's end, and a round costs T(B) = B x F + T0:
+- F = rpb x entry / the GDDR channel's rate (CH_GBPS / f). The bank's two DRISCs read their receivers' entries from the
+  one channel. The busiest DRISC's own writes (nps x entry at a flit per cycle) are below it on these cells.
+- T0 = DOOR_LAT_CYC (the round's first DMA) + chunk / LINK_B (the last chunk's writes, which the flush waits for) +
+  nps x C_ATOM_ISS (the credits) + C_ISS_FLOOR (the poll). No new constant.
+The window sets B:
+- WIN 2 holds two entries, so a round finds E - 2 free: B2 = min(cap, E - 2); the DRISC-bound period per block is
+  (ceil(E / B2) T0 + E F) / E.
+- WIN 1 holds one, but a round finds only the entries its receivers acked during the round before it. A one-block
+  round lasts T(1). Each ack comes after the credit loop (2 (C_CRED_RET1 + C_CRED_SEEN)) and one compute block plus
+  its hand-off (c_block + h). So B1 = clamp((T(1) - loop) / (c_block + h), 1, min(cap, E - 1)). B1 > 1 spreads T0 over
+  more blocks; B1 = 1 gives WIN 2's period, a tie, and the tie keeps tt-metal's WIN 2.
+- The first entry lands one credit loop and one round after its slot frees: turn = loop + T(1). The loop terms of
+  §2.74 stay as lower bounds.
+Only where the pipes say two DRISCs per bank (PipeShape dram_spb from the pipes' banks, dram_nps = the receivers of the
+busiest pipe). One sender per bank (the K-row path, a different loop) keeps §2.74's price: it was not measured.
+
+| cell (Galaxy 296516, PIPE_ZACK mean landing period, cycles) | T(1) priced | WIN 2 measured | WIN 1 priced (B1) | WIN 1 measured |
+|---|---|---|---|---|
+| ff1_r64_stream (rpb 8, nps 4, 15232 B, E 3) | 3113 | 3139 | 2942 (2) | 2962 |
+| ring32_stream (rpb 4, nps 2, 13056 B, E 3) | 1544 | 1510 | = WIN 2 (1) | 1475 (ABBA: 1.3 % slower) |
+
+GCB6-2's "turn 2.4x the priced one" was the queue in front of a DRISC that is never idle: the measured turn is
+(E - 1) rounds, the period one round. GCB6-2's "refill queue under WIN 1" was B: twice the free entries made two-block
+rounds. ring32's B1 = floor((1544 - 734) / 522) = 1: its receivers cannot ack two entries within one round, so WIN 1
+gains nothing there. Measured WIN 1 periods there are a mix of one- and two-block rounds (1475 vs 1510), while traced
+it measured 1.3 % slower.
+
+**Picks (offline, plan_pipe; scratchpad/gcb7/h/pdrv.cpp).** ff1_r64_stream WIN 2 -> WIN 1 (period 2599 -> 2942, price
+123.8 -> 140.7 us: the price now carries T0; measured 168 us per call, the rest is the ~32 k-cycle gap between calls,
+below). ring32_stream WIN 2 kept (period 1114 -> 1544). tp_mcast_pcn2 (rpb 2, nps 1, 4 KB) WIN 1 kept (loop-bound).
+Worker-sender pipes (wk_*, tg_*) and the K-row DRAM-sender cells (one sender per bank) are unchanged.
+
+**Validation (Galaxy 297599, bh-glx-110-a09u02, tree 4a81433439c; scripts /data/tcheda/ibwx/gcb7_scripts, gcb7_job.sh).**
+- test_automatmul_pipe 69 / 69, test_automatmul_gcb 27 / 27, test_automatmul_io 631 passed / 1 skipped.
+- Races of 100k calls, two weights alternating, 0 bad: tp_ff1 (the ff1_r64 stream shape: 64 receivers, rpb 8, a
+  3-entry ring, WIN 1 with B1 2 by price; new form in pipe_race.py), tp_stream (WIN 1, B1 1), wk_gather (glx, two
+  activations alternating). The plant on tp_ff1 (PIPE_PLANT) was caught: 1016 / 5000 bad, PCC 0.005.
+- ABBA, 5 rounds of tt / amm / amm / tt, median over rounds of (amm + amm) / (tt + tt); the tt repeat within a round
+  stays within 0.990-1.003:
+
+  | cell | median | rounds | pick |
+  |---|---|---|---|
+  | tp_ff1_r64_stream | **0.9467** | 0.9458-0.9489 | WIN 1 (B1 2), by price |
+  | tp_ff1_r64_stream, PIPE_WIN=2 (the head's pick) | 1.0019 | 1.0011-1.0022 | |
+  | tp_ring32_stream | 1.0088 | 1.0062-1.0129 | WIN 2 (B1 1), as the head |
+  | tp_mcast_pcn2 | 0.6781 | | WIN 1, as the head |
+  | tp_o_proj_r64 / tp_qkv_r64 / tp_ff1_r64 | 0.9692 / 0.9985 / 0.9960 | | as the head |
+  | wk_mcast_r2 | 0.9934 | 0.9880-0.9947 | as the head |
+  | wk_glx_tg_ff2 | 1.0141 | 1.0125-1.0167 | as the head |
+  | wk_glx_tg_ff2, PIPE_SWAP=1 (the gather on NoC0) | 1.1909 | | A/B |
+  | wk_glx_tg_ff2, PIPE_IN0W=1 (one gather read in flight) | 1.0201 | | A/B |
+  | wk_glx_tg_ff1 / wk_glx_tg_qkv | 1.0005 / 0.9819 | | as the head |
+
+- Offline (4a81433439c vs head 63bcb5f7ef2): 0 / 332, 0 / 498 pick moves (plan_pipe is not in the dense harness),
+  deterministic, planning max 73 ms, 551 accuracy identical, krn audit 0 / 830 exposed with fabric off and with
+  FABRIC_BIT=1, krn diff 0, kspl / natw audits clean. Mock JIT (mock P150, worker senders: the mock has no DRISC) 51 / 51
+  with fabric off and with FABRIC_BIT=1. QB2: t20261219T180202_GCB7 queued (TTOP mount outage).
+
+**tg_ff2: the producer's writer is slowed by our gather (producer probe, 297599; scratchpad/gcb7/tools/pzsum.py).** The
+dram_prefetcher's reader and writer got per-layer stamps (reader: read issue, read-barrier waits by quarter of the
+layer's blocks, staging-space waits; writer: writes and staging waits by quarter, receiver-space waits, the layer-end
+barrier). Means per layer on the critical sender (1, 2), cycles:
+
+| arm | writer layer | staging waits | writes (first quarter) | layer-end barrier | reader read-barrier waits | reader issue |
+|---|---|---|---|---|---|---|
+| tt | 79.4 k | 47.7 k | 27.9 k (7.1 k) | 2.0 k | 61.7 k | 6.6 k |
+| amm (two runs) | 80.6 k / 80.5 k | 47.5 k / 46.9 k | 28.7 k / 28.8 k (7.4 k) | 2.7 k / 3.1 k | 61.3 k | 6.6 k |
+| amm, PIPE_SWAP=1 | 86.5 k | 42.9 k | 38.5 k (14.2 k) | 3.4 k | 57.4 k | 6.6 k |
+
+- The reader's DRAM side is the same under both consumers (its read-barrier waits and its issue are equal). GCB6's "the
+  reader delivers ~2 % less" is the reader held back. It waits for staging space (the writer) longer under amm: median
+  7.8-9.3 k cycles per layer vs 5.6 k.
+- The writer's writes into the ring cores take ~0.8 k cycles more per layer under amm. Half of that is in the layer's
+  first quarter. That is when every ring core runs our direct gather: 23 shard reads in and 23 out, a burst of
+  15-20 k cycles on NoC1 at each call's start. The tail barrier is +0.7-1 k. Together that is the ABBA's 1.1 k cycles
+  per call.
+- PIPE_SWAP puts the same gather on the producer's NoC0. The first-quarter writes double, and the cell goes to 1.19.
+  So the coupling is our gather's traffic against the producer's writes into the same cores.
+- IN0W=1 stretches the burst over more of the layer and is worse (1.020). Earlier: in-flight 2 1.0157; GMC (the
+  shards multicast into every core at once) 1.017; GKORD 1.0112.
+- tt-metal's ring all-gather moves the same bytes one hop at a time, paced by its compute, across the whole layer.
+- Under the device profiler the call periods of both consumers are equal (81.7-81.8 k cycles), so the probe's own load
+  hides the 1.4 %. The quarter split is the evidence, not the period.
+- So tg_ff2 is not bound by tt-metal's reader alone: our gather's start-of-call burst slows the producer. The fix is a
+  paced K-order gather that does not burst at layer start (tt-metal's neighbour ring all-gather, or reads issued behind
+  compute's progress). It is a kernel project and is not in this round (section 4 GCB7-1).
+
+**Not priced: the gap between calls.** The ZACK stamps show ~32 k cycles (ff1_r64_stream) and 6-8 k (ring32) from a
+call's last ack to the next call's first landing. The DRISC refills the ring for the next request in that gap. Both
+consumers pay it, and the window choice does not move it.
+
 ### 2.85 GDDR6 page locality at a DRAM door (GDDR1, 2026-12-19)
 A closed-form, fitted-constant-free door term for the time the GDDR controller loses when a request reopens a bank on
 another row (`model/dram_door.{hpp,cpp}`, namespace `noc::gddr`). One function for reads and posted writes. It is NOT
@@ -16336,21 +16608,42 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
   under-priced the same way before the pair term). Open: the per-bank door rate of 8 one-column readers with 2 KB rows
   (each strip row one 2 KB request, row stride 16 KB). The pick is under tt (101.4), so no release cell depends on it.
 - **GCB6-R (2026-12-19, §2.88): where the GCB5-R cells stand after GCB6** (Galaxy 295567 / 295893; QB2 295568 pending).
-  - wk_mcast_r2: 1.0048 with MCAST (was 1.0145 DIRECT). The layer is bound by the senders' shared row links (worker
+  GCB7 (297599, 5 rounds): wk_mcast_r2 0.9934, ff1_r64_stream 0.9467 (WIN 1 by price), ring32_stream 1.0088 (GCB7-2),
+  tg_ff2 1.0141 (GCB7-1: mechanism found, fix not built).
+  - wk_mcast_r2: closed by MCAST. Galaxy 296516, 5 rounds: median 0.9933, every round under tt (296112: 0.9928). It
+    was 1.0145 with DIRECT. History: The layer is bound by the senders' shared row links (worker
     pairs end 13-29 k cycles) for both consumers; the residual 0.1 us per call is unattributed. Candidate: the last
     pair to finish one call is the last to start the next (its firmware setup after the go: launch skew 1.3 k vs
     tt-metal's 0.83 k in the round-1 profile).
-  - tg_ff2: 1.0131 (GKORD 1.0112, GMC 1.017), producer-bound: two calls take one dram_prefetcher layer pair (154 k
+  - tg_ff2: 1.0131 (GKORD 1.0112, GMC 1.017; GCB7: see GCB7-1), producer-bound: two calls take one dram_prefetcher layer pair (154 k
     cycles for tt-metal, 157 k for automatmul in the profiles). Next A/B: PIPE_WIN=all (hold the layer and ack it at the
     end, as tt-metal), PIPE_WIN=1.
   - ring32_stream: Galaxy 0.9927 / 0.9948. ff1_r64_stream: Galaxy 1.0009, within its arms' ±0.4 % spread. QB2 is
     pending. The launch and kernel binaries are ruled out (§2.88 "Attribution").
-- **GCB6-2: the DRAM-sender stream's per-block cost is unpriced** (ff1_r64_stream: priced floor 2.6 k cycles per block,
-  measured ~3.5 k). WIN 1 makes it 0.9455 of tt-metal (Galaxy 296112), and ring32_stream (rpb 4) was slower with it.
-  Next: zone the tensor prefetcher's pusher (its per-receiver credit poll and run writes; tensor_prefetcher_pusher.cpp)
-  under both windows, and price the turn with that loop.
+- **GCB6-2 (priced by GCB7, §2.95): the DRAM-sender turn was unpriced** (§2.88 "The DRAM-sender turn"). GCB7: the
+  turn is the DRISC round (two DRISCs per bank, every receiver served in turn, credited at the round's end) and the
+  "refill queue" is the round's B; plan_pipe prices T(B) = B F + T0 and picks WIN 1 on ff1_r64_stream (B1 2), WIN 2 on
+  ring32_stream (B1 1, a tie). Device check: Galaxy 297599, QB2 t20261219T180202_GCB7. GCB6's text: Measured: ~0.75 k cycles per
+  receiver-entry of pusher service (the turn ~2.4x the priced one), and under WIN 1 the turn grows by the doubled
+  refill queue (+2.2 k at rpb 8, +1.0 k at rpb 4). WIN 1: ff1_r64_stream 0.9471 of tt-metal (median of 5 rounds) vs
+  WIN 2 1.0013; ring32_stream 1.0195 vs 1.0064. Next: price the pusher's per-entry service and its queue in
+  plan_pipe's turn, so the window pick takes WIN 1 at rpb 8 and WIN 2 at rpb 4 from the closed form.
+- **GCB7-1 (2026-12-19, §2.95): tg_ff2 1.0141 (Galaxy 297599): our gather's start-of-call burst slows tt-metal's
+  producer.** Probe: the dram_prefetcher's DRAM reads are unchanged; its writes into the ring cores are +0.8 k cycles a
+  layer (half in the first quarter, during the gather), and the layer-end barrier is +0.7-1 k. The reader waits for the
+  writer longer. PIPE_SWAP (the gather on the producer's NoC0) 1.19 amplifies the same coupling. Fix: a paced K-order
+  gather (tt-metal's neighbour ring, or reads issued behind compute) instead of the direct burst. tg_ff1 (6 KB shards)
+  1.0005, tg_qkv 0.982.
+- **GCB7-2 (2026-12-19): ring32_stream 1.0088 (297599, rounds 1.006-1.013), WIN 2 as tt-metal.** Earlier jobs 0.9927 /
+  0.9948 / 1.0079 / 1.0064. DRISC-bound (period T(1)); WIN 1 gains nothing at B1 1. Unattributed. The ZACK stamps put
+  6-8 k cycles between calls (the DRISC refills the next request's ring), which is not split between the consumers yet.
+- **GCB7-3: one DRISC per bank (the K-row path, tensor_prefetcher.cpp's other loop) keeps §2.74's channel floor.** Its
+  layer-depth rings make the window moot on the measured cells (o_proj / qkv / ff1_r64 0.969-0.999). Not measured with
+  stamps.
 - **GCB6-1: GMC is priced ahead of the direct gather but measured behind it** (tg_ff2 1.017 vs 1.0131). The
-  producer-bound layer's coupling to the gather's timing is unpriced; GMC stays hook-only until it is.
+  producer-bound layer's coupling to the gather's timing is unpriced; GMC stays hook-only until it is. GCB7 (§2.95,
+  GCB7-1): the coupling is the gather's traffic against the producer's writes into the ring cores; GMC lands every
+  shard in every core at once, a denser burst.
 - **GCB5-R (2026-12-18, §2.74): three prefetcher_pipes cells still above tt-metal (open release items).** QB2 294141
   (tree 5729bcee1df, traced ABBA of 200 calls, tt / amm / amm / tt x 2): wk_mcast_r2 1.0057 (was 1.061), ring32_stream
   1.0088, ff1_r64_stream 1.0020; Galaxy 293450 (fa3dcbe104c, a09u14): tg_ff2 1.0139 (292979: 1.015), wk_mcast_r2
@@ -16418,6 +16711,12 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
   q36_dn_d8 0.952, sp2_th16_bf8 0.970, glm_dn_bat 0.980 of the head's plan; 19 other moves measured slower. Needed: a law
   that orders the 76 measured pairs (scratchpad/spm10/tools/ev.py: the doors' aggregate shared by row rank, DOOR5; the
   6-9 us cells' per-call part, which no zone capture covers yet), or faster kernels for the head's plans.
+  Update (§2.93): the 6-9 us cells' per-call part was the sparse multicast's late start (several groups a row), fixed in the
+  program; the in-kernel order (the activation multicast's receivers waiting against own activation reads) stays open.
+  Update (SPM11, §2.98, 2026-12-20): HELD. The activation multicast is not the mechanism: credits ahead of the flags
+  (297715) and 6 / 12 in0 slots (297874) left the head's multicast plans at 0.975-1.039, and pricing the handshake chain
+  misordered more pairs (29 vs 28). The receivers' wait is slack; the in1 reader-writer is every core's longest RISC.
+  What remains is the door law's misorder of the weight-read layouts (§2.91); the head's law stays.
 
 - **GDDR-1 (2026-12-18, §2.70): the cross-door request law, measured; priced per door in plan_sparse (SPM6, §2.86, from H4's per-door rates; SPM6-1 / SPM6-2 open).** Probe 291878 measured the law in
   isolation:
@@ -18754,7 +19053,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   documented), or the request-side link into a door column (busiest link 3.09 / 3.17 cycles a request on NoC1). The
   term is applied only through rm_door_rows_cycles (1D / 2D); BANDS / ROWS keep rm_door_seg_cycles (ROWS: one region
   per core, so its 64 B perm writes are likely under-priced the same way).
-- **NAT21-3 (2026-12-19, §2.82 "Landing (b)"): NAT19's row assembly (RM_GATHER, branch tcheda/automatmul-nat20 /
+- **NAT21-3 (closed 2026-12-19 by §2.96: root cause = absolute block-row index in a chunk; not landed). Was: NAT19's row assembly (RM_GATHER, branch tcheda/automatmul-nat20 /
   nat19) hangs on the chunked rm_m2048 plan** (Galaxy 296517 / 296592 / 296670, every attempt; one-chunk plans run),
   is slower where it runs, and its free-side plant (RM_GPLANT=2) is not caught by the race harness. Not landed; the
   cause (chunk 1's row offset 896 against the owner map d % nbx, or the semaphore count across chunks) is open.
