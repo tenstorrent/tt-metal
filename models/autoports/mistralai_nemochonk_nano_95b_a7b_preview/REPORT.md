@@ -591,6 +591,17 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   ~0.4x the 3806 re-captures before the served hang, so it does not clear fused B=16. A ~3x replay (~2 h) does not fit
   while the device runs TB 4.1. Fused B=16 stays opt-in (known limit; tests/served_tail_replay.py,
   NEMO_TAIL_STRESS_POS for the position bisect).
+- 04:16Z Batched prefill: both defects closed.
+  - Batch dependence: the ring all-reduce summed the 4 chips in an order tied to the tile's position in the tensor.
+    Fixed in 0fcb559aba6: under ROWINV an all-gather plus an fp32 sum in chip order 0+1+2+3.
+  - pbatch_diag7: every block and all-reduce max|d| 0; test_prefill_batch logits, GDP state and MQA caches bit-identical
+    to per-row.
+  - The warmcheck stall was the stall limit (900 s) below the cold warm-up (1093 s); pbatch_wc3 PASS.
+  - Burst 16x128: ~880 ms batched vs ~1610 ms per-row today. ROWINV costs +4-10% per row.
+  - Still opt-in until a warmcheck with the new all-reduce and a served check pass. Plan: one served candidate job
+    (rc_cand) after rc_final2, with every change that passed its own checks on (batched prefill + ROWINV, SEL32 pieces,
+    AR_SEMS); api, bench, gpqa10, 32K and ~128K prompts. The changes that pass become defaults; the long evals are then
+    marked as run without them.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
