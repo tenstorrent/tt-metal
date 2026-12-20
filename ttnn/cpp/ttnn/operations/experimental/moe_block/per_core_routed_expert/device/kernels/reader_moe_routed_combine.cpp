@@ -8,7 +8,8 @@
 // token, column c = the pair's place) and, per output column block, the kq K tiles' 32 rows each (row-major, zeros
 // after the last pair). combine_row_index is moe_routing_index's UINT32 TILE [..., T, K] (with whole tiles per T a
 // token tile's rows are faces 0 and 2, read as 32 rows of 64 bytes); the weights are moe_router's UINT16 TILE routing
-// ([..., T, 3 K]: the weights' upper fp32 halves in columns [K, 2 K), lower halves in [2 K, 3 K)).
+// ([..., T, 3 K]: the weights' upper fp32 halves in columns [K, 2 K), lower halves in [2 K, 3 K)). With pair lists the
+// op runs reader_moe_routed_combine_lists.cpp instead (the matrices built on the writer).
 //
 // Pipelined over the token tiles: tile n's rows travel while tile n + 1's pairs and weight matrices are built and
 // tile n + 2's routing is read (two routing buffers), so the NoC latency hides behind the scalar work. A tile's pairs
@@ -48,9 +49,6 @@ constexpr uint32_t W_COLUMN_TILES = (3 * K + 31) / 32;
 constexpr uint32_t I_T = get_named_compile_time_arg_val("index_rows");
 constexpr uint32_t I_T_TILES = (I_T + 31) / 32;
 constexpr bool I_FACES = I_T % 32 == 0;
-// combine_row_index carries each tile's pair list in its face 1 (moe_routing_index.cpp, PAIR_LISTS): read that instead
-// of the index rows
-constexpr bool PAIR_LISTS = get_named_compile_time_arg_val("pair_lists") != 0;
 // scratch layout (bytes)
 constexpr uint32_t O_INDEX = get_named_compile_time_arg_val("o_index");          // 32 index rows (routing buffer 0)
 constexpr uint32_t O_WEIGHT = get_named_compile_time_arg_val("o_weight");        // the routing tiles (buffer 0)
@@ -70,7 +68,6 @@ constexpr uint32_t W_PAGES = K;  // per pair tile its weight matrix
 constexpr uint32_t MAX_PAIRS = 32 * K;
 static_assert(ZERO_BYTES >= K_TILE_BYTES);
 static_assert(ROW_STRIDE == 64 && K <= 16);
-static_assert(!PAIR_LISTS || (I_FACES && K <= 8));
 
 // the pair lists in the local data RAM (2-cycle loads, 1-cycle stores) when they fit, else in the scratch CB
 constexpr bool LOCAL_PAIRS = MAX_PAIRS * 6 <= 2048;
@@ -184,11 +181,7 @@ void kernel_main() {
             const uint32_t r = row % W_T % 32;
             route_row[h][i] = base + o_weight + (slots - 1) * W_COLUMN_TILES * 2048 + (r / 16) * 1024 + (r % 16) * 32;
         }
-        if constexpr (PAIR_LISTS) {
-            const uint32_t page = (t0 / I_T) * I_T_TILES + (t0 % I_T) / 32;
-            noc.async_read(
-                index_acc, CoreLocalMem<uint32_t>(base + o_index), 1024, {.page_id = page, .offset_bytes = 1024}, {});
-        } else if constexpr (I_FACES) {
+        if constexpr (I_FACES) {
             const uint32_t page = (t0 / I_T) * I_T_TILES + (t0 % I_T) / 32;
             for (uint32_t f = 0; f < 2; ++f) {
                 noc.async_read(
@@ -225,22 +218,7 @@ void kernel_main() {
         for (uint32_t p = 0; p < last_pairs[n % W_BUFS]; ++p) {
             w_tiles[pair_at[p]] = 0;
         }
-        if constexpr (PAIR_LISTS) {  // count, then row << 8 | token << 3 | choice: one pass
-            npairs = index[0];
-            for (uint32_t p = 0; p < npairs; ++p) {
-                const uint32_t e = index[1 + p];
-                const uint32_t i = (e >> 3) & 31, j = e & 7;
-                const uint32_t row = route_row[h][i];
-                const uint32_t hi = *reinterpret_cast<const uint16_t*>(row + off_hi[j]);
-                const uint32_t lo = *reinterpret_cast<const uint16_t*>(row + off_lo[j]);
-                const uint32_t c = p % 32;
-                const uint32_t at = (p / 32) * 1024 + ((i >> 4) * 2 + (c >> 4)) * 256 + (i & 15) * 16 + (c & 15);
-                pair_row[p] = e >> 8;
-                w_tiles[at] = (hi << 16) | lo;
-                pair_at[p] = at;
-            }
-        }
-        for (uint32_t i = 0; i < (PAIR_LISTS ? 0 : tokens); ++i, index += ROW_STRIDE / 4) {
+        for (uint32_t i = 0; i < tokens; ++i, index += ROW_STRIDE / 4) {
             uint32_t v[K];
             for (uint32_t j = 0; j < K; ++j) {
                 v[j] = index[j];
@@ -252,7 +230,7 @@ void kernel_main() {
             }
         }
 
-        for (uint32_t p = 0; p < (PAIR_LISTS ? 0 : npairs); ++p) {
+        for (uint32_t p = 0; p < npairs; ++p) {
             const uint32_t tk = pair_tk[p];
             const uint32_t i = tk >> 4, j = tk & 15;
             const uint32_t row = route_row[h][i];
