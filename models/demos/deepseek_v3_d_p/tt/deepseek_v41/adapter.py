@@ -10,21 +10,36 @@ from types import SimpleNamespace
 
 from models.demos.common.prefill.adapter import PrefillModelAdapter
 
+from .expert_cache import EXPERTS, HIDDEN, INNER
 from .roles import prefill_roles
 
 
-class FlashConfig:
+class FlashMoEDims:
+    EMB_SIZE = HIDDEN
+    MOE_BLOCK_SPLIT_ROWS = 1
+    # Five packed BFP8 tiles cannot split evenly. Use the GLM-5.3 payload.
+    FABRIC_PAYLOAD_SIZE = 6208
+    NUM_ROUTED_EXPERTS = EXPERTS
+    NUM_EXPERTS_PER_TOKEN = 6
+    NUM_SHARED_EXPERTS = 1
+    MOE_INTERMEDIATE_SIZE = INNER
+    SWIGLU_LIMIT = 10.0
+    SCORE_FUNC = "sqrtsoftplus"
+    ROUTE_SCALE = 1.5
+    ROUTED_EXPERT_ACTIVATION = "clamped_silu"
+
+
+class FlashConfig(FlashMoEDims):
     NUM_LAYERS = 40
-    EMB_SIZE = 5120
     HEAD_DIM = 512
     INDEX_HEAD_DIM = 128
     HC_MULT = 4
     VOCAB_SIZE = 129280
-    FABRIC_PAYLOAD_SIZE = 4352
     HF_ID = "deepseek-ai/DeepSeek-V4.1-Flash"
 
 
 class FlashAdapter(PrefillModelAdapter):
+    moe_impl = "block"
     name = "deepseek_v41_flash_d_p"
     model_config = FlashConfig
     hf_model_default = ""

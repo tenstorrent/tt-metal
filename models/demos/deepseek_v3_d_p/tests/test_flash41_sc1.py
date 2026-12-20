@@ -21,7 +21,9 @@ from models.demos.common.prefill.runners.migration import serialize_device_map
 from models.demos.deepseek_v3_d_p.tests.flash41.metrics import measure, report
 from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
 from models.demos.deepseek_v3_d_p.tests.test_flash41_input import _request
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.adapter import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import CHUNK, RECORDS
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
 
 pytestmark = [
     pytest.mark.skipif(
@@ -31,7 +33,15 @@ pytestmark = [
     pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True),
     pytest.mark.parametrize(
         "device_params",
-        [dict(l1_small_size=24576, trace_region_size=512 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+        [
+            moe_block_device_params(
+                FlashConfig,
+                dict(
+                    l1_small_size=24576, trace_region_size=512 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY
+                ),
+                moe_impl="block",
+            )
+        ],
         indirect=True,
     ),
     pytest.mark.parametrize("trace", [False, True], ids=["eager", "trace"]),

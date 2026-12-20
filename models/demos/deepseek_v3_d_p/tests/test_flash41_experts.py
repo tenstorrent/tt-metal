@@ -14,10 +14,10 @@ from safetensors import safe_open
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
 from models.demos.deepseek_v3_d_p.tests.test_flash41_front import _host
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.adapter import FlashMoEDims
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import INNER, load_experts
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.experts import FlashExperts
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.shared_experts import FlashMoEDims
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
 
 

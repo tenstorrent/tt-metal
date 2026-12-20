@@ -4,6 +4,7 @@
 """One serial Flash 1017 prefill stage on a Blackhole Galaxy."""
 
 import json
+import os
 from pathlib import Path
 
 from loguru import logger
@@ -18,6 +19,7 @@ from .residual import FlashResidual, TerminalKV
 from .roles import prefill_roles
 from .rope import FlashAngles
 from .serving import ServedCache
+from .shared_experts import SharedFlashExperts
 
 
 class FlashStage:
@@ -42,6 +44,12 @@ class FlashStage:
             mesh, capacity, theta=config["compress_rope_theta"], scaling=config["rope_scaling"]
         )
         self.blocks = []
+        implementation = os.getenv("FLASH_SC1_EXPERTS", "block")
+        if implementation not in ("reference", "block"):
+            raise ValueError(f"Unsupported Flash expert implementation {implementation}")
+        self.use_block = implementation == "block"
+        expert_type = SharedFlashExperts if self.use_block else FlashExperts
+        logger.info("Flash experts {}", expert_type.__name__)
         pairs = {}
         for role in roles[:-1]:
             layer = role.layer_id
@@ -51,7 +59,7 @@ class FlashStage:
             source = None if role.topk_source is None else pairs[role.topk_source]
             attention = FlashAttention(mesh, weights, layer, slots, pairs=source, owner=role.runs_indexer)
             residual = FlashResidual(mesh, weights, role, config)
-            experts = FlashExperts(mesh, weights, layer, config, cache)
+            experts = expert_type(mesh, weights, layer, config, cache)
             self.blocks.append((residual, attention, experts))
         self.head = TerminalKV(mesh, weights, roles[-1], config)
         self.terminal_history = History(mesh, slots, capacity, 1)
@@ -61,6 +69,7 @@ class FlashStage:
         streams, pre, positions, rows = self.front(ids, metadata)
         # Keep the caller's wire record unchanged for the completion sink.
         metadata = self.front.input.compute_record
+        expert_input = self.front.input.expert_span if self.use_block else positions
         sliding = self.sliding(positions)
         compressed = self.compressed(positions)
         for layer, (residual, attention, experts) in enumerate(self.blocks):
@@ -70,7 +79,7 @@ class FlashStage:
                 return attention(x, rope, metadata, angles=self.compressed, positions=positions)
 
             streams, pre = residual(
-                streams, pre, rows=rows.get(layer), attention=attend, ffn=lambda x: experts(x, positions)
+                streams, pre, rows=rows.get(layer), attention=attend, ffn=lambda x: experts(x, expert_input)
             )
             self.served.window(layer, metadata, attention.window.cache)
             if on_ready is not None:

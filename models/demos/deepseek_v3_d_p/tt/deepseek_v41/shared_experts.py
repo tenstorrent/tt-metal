@@ -5,23 +5,9 @@
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
 
+from .adapter import FlashMoEDims
 from .expert_cache import EXPERTS, HIDDEN, INNER, load_experts
 from .norm import TtLocalRmsNorm
-
-
-class FlashMoEDims:
-    EMB_SIZE = HIDDEN
-    MOE_BLOCK_SPLIT_ROWS = 1
-    # Five whole packed BFP8 tiles cannot split evenly. Match the Galaxy GLM-5.3 payload.
-    FABRIC_PAYLOAD_SIZE = 6208
-    NUM_ROUTED_EXPERTS = EXPERTS
-    NUM_EXPERTS_PER_TOKEN = 6
-    NUM_SHARED_EXPERTS = 1
-    MOE_INTERMEDIATE_SIZE = INNER
-    SWIGLU_LIMIT = 10.0
-    SCORE_FUNC = "sqrtsoftplus"
-    ROUTE_SCALE = 1.5
-    ROUTED_EXPERT_ACTIVATION = "clamped_silu"
 
 
 def _exchange(tensor, source, target):

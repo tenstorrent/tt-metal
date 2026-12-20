@@ -57,6 +57,7 @@ def _inventory(stage):
 
 
 def main():
+    os.environ["FLASH_SC1_EXPERTS"] = "reference"  # Mock graph patches the original expert loader.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--capacity", type=int, default=61440, help="Reserved positions per slot, in whole 5120-token chunks"
