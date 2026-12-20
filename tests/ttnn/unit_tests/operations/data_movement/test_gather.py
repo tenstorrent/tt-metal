@@ -660,10 +660,11 @@ def test_gather_rank_mismatch(input_shape, index_shape, device, expect_error):
         ttnn.gather(ttnn_input, -1, index=ttnn_index)
 
 
-def test_gather_rejects_row_major_out_for_tile_input(device, expect_error):
+@pytest.mark.parametrize("dim", [-1, -2])
+def test_gather_rejects_row_major_out_for_tile_input(dim, device, expect_error):
     torch.manual_seed(0)
     input = torch.randn(1, 1, 32, 64, dtype=torch.bfloat16)
-    index = torch.randint(0, 64, (1, 1, 32, 32), dtype=torch.int64)
+    index = torch.randint(0, input.shape[dim], (1, 1, 32, 32), dtype=torch.int64)
     ttnn_input = ttnn.from_torch(input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
     ttnn_index = ttnn.from_torch(index, ttnn.uint16, layout=ttnn.Layout.TILE, device=device)
     ttnn_output = ttnn.from_torch(torch.zeros(1, 1, 32, 32), ttnn.bfloat16, layout=ttnn.Layout.ROW_MAJOR, device=device)
@@ -671,7 +672,7 @@ def test_gather_rejects_row_major_out_for_tile_input(device, expect_error):
         torch.full((1, 1, 512, 1024), 768.0), ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device
     )
     with expect_error(RuntimeError, "Output tensor layout must match the input tensor layout"):
-        ttnn.gather(ttnn_input, -1, index=ttnn_index, out=ttnn_output)
+        ttnn.gather(ttnn_input, dim, index=ttnn_index, out=ttnn_output)
     assert torch.equal(ttnn.to_torch(neighbour), torch.full((1, 1, 512, 1024), 768.0, dtype=torch.bfloat16))
 
 
@@ -688,15 +689,25 @@ def test_gather_row_major_out_for_row_major_input(device):
 
 @pytest.mark.parametrize("layout", [ttnn.Layout.TILE, ttnn.Layout.ROW_MAJOR])
 @pytest.mark.parametrize("out_dtype", [ttnn.float32, ttnn.uint16])
-def test_gather_rejects_out_with_different_dtype(layout, out_dtype, device, expect_error):
+@pytest.mark.parametrize("dim", [-1, -2])
+def test_gather_rejects_out_with_different_dtype(layout, out_dtype, dim, device, expect_error):
     torch.manual_seed(0)
     input = torch.randn(1, 1, 32, 64, dtype=torch.bfloat16)
-    index = torch.randint(0, 64, (1, 1, 32, 32), dtype=torch.int64)
+    index = torch.randint(0, input.shape[dim], (1, 1, 32, 32), dtype=torch.int64)
     ttnn_input = ttnn.from_torch(input, ttnn.bfloat16, layout=layout, device=device)
     ttnn_index = ttnn.from_torch(index, ttnn.uint16, layout=layout, device=device)
     ttnn_output = ttnn.from_torch(torch.zeros(1, 1, 32, 32), out_dtype, layout=layout, device=device)
     with expect_error(RuntimeError, "Output tensor dtype must match the input tensor dtype"):
-        ttnn.gather(ttnn_input, -1, index=ttnn_index, out=ttnn_output)
+        ttnn.gather(ttnn_input, dim, index=ttnn_index, out=ttnn_output)
+
+
+def test_gather_rejects_non_last_dim_out_with_different_shape(device, expect_error):
+    layout = ttnn.TILE_LAYOUT
+    ttnn_input = ttnn.from_torch(torch.zeros(1, 1, 64, 64), ttnn.bfloat16, layout=layout, device=device)
+    ttnn_index = ttnn.from_torch(torch.zeros(1, 1, 32, 64), ttnn.uint16, layout=layout, device=device)
+    ttnn_output = ttnn.from_torch(torch.zeros(1, 1, 64, 32), ttnn.bfloat16, layout=layout, device=device)
+    with expect_error(RuntimeError, "Output tensor shape must be the same as index tensor shape"):
+        ttnn.gather(ttnn_input, -2, index=ttnn_index, out=ttnn_output)
 
 
 def test_gather_rank1_nd_sharded_input(device):
