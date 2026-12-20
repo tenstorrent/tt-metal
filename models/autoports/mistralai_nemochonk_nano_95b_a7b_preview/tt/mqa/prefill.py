@@ -235,7 +235,7 @@ def _sel32() -> bool:
     decode traces, fragmented), select() hit a DRAM OOM on a 32K prompt's last 8K chunk (rc_final at 28cfccbdbc3,
     02:53Z: 128 MB buffer, largest free block 8 MB per bank). Back on by default only after a served-config run."""
     v = os.environ.get("NEMOCHONK_MQA_SEL32")
-    return False if v is None else (v != "0" and C.IDX_FP8)
+    return False if v is None else v != "0"
 
 
 def _sel32_keep(w, hq, qI, kI, first_pos):
