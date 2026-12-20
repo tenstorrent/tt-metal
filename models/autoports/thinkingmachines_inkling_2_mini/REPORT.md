@@ -1,4 +1,4 @@
-Current item: compare separate W2 expert sums with FP32 on short, 32K and SWE | started 2026-12-20 13:31:57 UTC | next: replay 32K profiles with matching adapter logits | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: measure W2 timing and exactness across every decode width | started 2026-12-20 13:36:30 UTC | next: profile 2048-row prefill transfer changes | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2856,3 +2856,35 @@ Run time .31583 h. 22,537 prompt and 171,837 output tokens. Zero cached, no pree
 ### W2 trial at a4162134089
 
 Run the [predeclared arithmetic control](#separate-w2-expert-sums) on a separate adapter, preserving the measured serving choice. Three fixtures first, with the full 9,232-page allocation and all traces. Compare to 70c002d4a37 on the same masks and targets.
+
+**Do not select separate W2 sums.** Adapter check 257.1 s (.0714 h). Three cold, incremental and resumed comparisons were exact. 32K had 416/436 agreements vs 424/436, mean KL .006920 vs .002988 and p95 .038689 vs .010572. Short agreement stayed perfect and SWE 32K recovered two argmaxes, yet SWE KL rose too. The proposed accumulation order fails the primary long-context test. The same variant's full-width replay will quantify its time cost and test for width-dependent defects on an independent page layout. The original adapter logits remain the comparison for the original schedule, and the new logits are the exact comparison for the altered arithmetic. Further population sweeps cannot rescue this result.
+
+| Fixture | Population | Positions | Count | Mean KL | p95 KL | Top-1 |
+|---|---|---|---:|---:|---:|---:|
+| short | all scored | all | 553 | 0.000467947 | 0.0004951818 | 100.00% |
+| short | matched | all | 436 | 0.0003501948 | 0.0003241406 | 100.00% |
+| long | matched | all | 436 | 0.00692049 | 0.03868945 | 95.41% |
+| agent32k | generated | all | 512 | 0.0004942646 | 0.002423987 | 100.00% |
+
+| Fixture | Population | Positions | Count | Mean KL | p95 KL | Top-1 |
+|---|---|---|---:|---:|---:|---:|
+| short | all scored | 0-127 | 128 | 0.0008295412 | 0.003262545 | 100.00% |
+| short | all scored | 128-255 | 128 | 0.001094374 | 0.001046238 | 100.00% |
+| short | all scored | 256-383 | 128 | 6.635873e-05 | 0.0003250032 | 100.00% |
+| short | all scored | 384-511 | 117 | 2.928846e-05 | 1.688991e-05 | 100.00% |
+| short | all scored | 512-639 | 52 | 1.140169e-05 | 1.305105e-05 | 100.00% |
+| short | matched | 0-127 | 11 | 8.32099e-06 | 1.746596e-05 | 100.00% |
+| short | matched | 128-255 | 128 | 0.001094374 | 0.001046238 | 100.00% |
+| short | matched | 256-383 | 128 | 6.635873e-05 | 0.0003250032 | 100.00% |
+| short | matched | 384-511 | 117 | 2.928846e-05 | 1.688991e-05 | 100.00% |
+| short | matched | 512-639 | 52 | 1.140169e-05 | 1.305105e-05 | 100.00% |
+| long | matched | 32640-32767 | 1 | 0.06294697 | 0.06294697 | 100.00% |
+| long | matched | 32768-32895 | 128 | 0.01846174 | 0.1076306 | 87.50% |
+| long | matched | 32896-33023 | 128 | 0.001537116 | 0.006398616 | 98.44% |
+| long | matched | 33024-33151 | 127 | 0.002600646 | 0.008712658 | 99.21% |
+| long | matched | 33152-33279 | 52 | 0.001235589 | 0.004758357 | 98.08% |
+| agent32k | generated | 33536-33663 | 54 | 0.0005838849 | 0.002227445 | 100.00% |
+| agent32k | generated | 33664-33791 | 128 | 0.0005077302 | 0.002114145 | 100.00% |
+| agent32k | generated | 33792-33919 | 128 | 0.0002585987 | 0.001323246 | 100.00% |
+| agent32k | generated | 33920-34047 | 128 | 0.0003385482 | 0.00129736 | 100.00% |
+| agent32k | generated | 34048-34175 | 74 | 0.00108256 | 0.003690736 | 100.00% |
