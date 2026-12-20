@@ -128,7 +128,8 @@ ttnn::Tensor moe_routed_combine(
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
     const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
-    bool pair_lists = false);
+    bool pair_lists = false,
+    uint32_t grid_rows = 0);
 
 // moe_routed_combine and a reduce-scatter of its output in one program (Blackhole): the combine writes num_batches
 // batches ([B, 1, T, d]) and the reduce-scatter reduces each along T while the next is combined. Returns
