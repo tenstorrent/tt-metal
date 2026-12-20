@@ -119,7 +119,9 @@ jobs:
           done
           if [ -z "$TEST_TYPE" ] || \
             echo "$TEST_TYPE" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -Fxq "all"; then
-            :
+            # Flash SC1 needs a separately staged 752 GB weight cache and its calibrated reference.
+            # Leave nightly coverage unchanged until those inputs are available on the CI pool.
+            MATRIX=$(echo "$MATRIX" | jq -c '[.[] | select(.test_group != "flash41_sc1")]')
           else
             MATRIX=$(echo "$MATRIX" | jq -c --arg sel "$TEST_TYPE" '
               ($sel | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $tokens

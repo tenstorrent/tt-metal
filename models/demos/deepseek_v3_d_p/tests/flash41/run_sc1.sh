@@ -29,8 +29,12 @@ export FLASH_SC1_METRICS_DIR
 FLASH_SC1_METRICS_DIR=$(realpath "$3")
 out=$FLASH_SC1_METRICS_DIR
 exec > >(tee "$out/run.log") 2>&1
-git rev-parse HEAD
-git status --short
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git rev-parse HEAD
+    git status --short
+else
+    echo "Build revision ${GITHUB_SHA:-unavailable in installed artifact}"
+fi
 date -u
 echo "$item"
 free -h
