@@ -229,6 +229,20 @@ ends inside the reasoning, or the stop string occurs inside it. None is a defect
   stop case again inside the reasoning; with max_tokens 1024 the seeding and no-stop cases answer.
 
 
+### API spec tests per serving commit (tt-inference-server's 22; failures by test)
+| when (UTC) | commit / setup | pass | failing tests |
+|---|---|---|---|
+| 12-18 03:20 | stand-in Llama-3.1-8B (stack check) | 22/22 | - |
+| 12-18 14:19 | served_fused2 (first fused served path) | 11/22 | stop, verbatim_echo, non_uniform_seeding, penalties |
+| 12-18 15:26 | served_fused3, reasoning_effort low (probe) | 14/22 | stop, non_uniform_seeding, penalties |
+| 12-19 04:38 | served_warm (warm-up / bucket defaults) | 12/22 | stop, verbatim_echo, non_uniform_seeding, penalties |
+| 12-19 10:36 | 2458279b3ff (rc_served3) | 12/22 | same |
+| 12-19 14:14 | fad8742fa3f (rc_served4) | 12/22 | same |
+| 12-19 17:06 | ab3f596efeb (rc_served5) | 12/22 | same |
+| 12-19 21:13 | 245c657479b (rc_served6) | 12/22 | same |
+| 12-20 ~11:35 | rc_cand (release HEAD) | RC_CAND_API_PENDING | |
+Every failure is the waived class below; no test failed for another reason after 12-18 14:19.
+
 ### API spec tests: waivers for the release (owner's rule: pass, or a clear reason)
 At the release-candidate config, 12 of 22 pass (rc_served3, rc_served4; rc_served5 pending). The 10 failures are
 waived, for the reasons below. None is a defect of this port, and in every case the parameter itself is shown to
