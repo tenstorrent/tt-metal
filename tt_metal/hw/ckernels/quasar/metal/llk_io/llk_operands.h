@@ -38,6 +38,20 @@ constexpr bool operand_fits_unpack_to_dest(const std::uint32_t operand_id) {
     return (!is_broadcast && is_8bit_int) || (is_32bit == DST_ACCUM_MODE);
 }
 
+/**
+ * @brief The TILE_BANK of a REDUCE_ROW SUM/AVG, the single decision llk_unpack_AB_reduce_init and llk_math_reduce_init
+ * both take.
+ *
+ * Keyed on the kernel-wide DST_ACCUM_MODE and MATH_FIDELITY on purpose: the unpack thread has no Dest-width or fidelity
+ * parameter, and the dvalid handshake (one SrcB data valid per tile, or one per face) only holds while both threads
+ * read the same values. Do not replace either call by the EN_32BIT_DEST / math_fidelity template parameters of
+ * llk_math_reduce_init.
+ */
+template <ckernel::PoolType pool_type, ckernel::ReduceDim reduce_dim>
+constexpr bool reduce_tile_bank() {
+    return ckernel::trisc::reduce_row_tile_bank<pool_type, reduce_dim, DST_ACCUM_MODE, MATH_FIDELITY>();
+}
+
 inline const std::uint32_t get_operand_num_faces(const std::uint32_t operand_id) {
     return static_cast<std::uint32_t>(unpack_tile_num_faces[operand_id]);
 }
