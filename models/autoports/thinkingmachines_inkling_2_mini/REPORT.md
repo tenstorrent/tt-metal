@@ -1,4 +1,4 @@
-Current item: measure W2 timing and exactness across every decode width | started 2026-12-20 13:36:30 UTC | next: profile 2048-row prefill transfer changes | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: time folded 2048-row gate and down transfers with the narrow control | started 2026-12-20 13:40:31 UTC | next: separate the prefill costs and verify partial widths | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2888,3 +2888,9 @@ Run the [predeclared arithmetic control](#separate-w2-expert-sums) on a separate
 | agent32k | generated | 33792-33919 | 128 | 0.0002585987 | 0.001323246 | 100.00% |
 | agent32k | generated | 33920-34047 | 128 | 0.0003385482 | 0.00129736 | 100.00% |
 | agent32k | generated | 34048-34175 | 74 | 0.00108256 | 0.003690736 | 100.00% |
+
+Every width and shared/private check passed on a4162134089. A separate profile matched its own adapter logits, 462 × 200,058 exact FP32 words and all three complete page replays. The numerical regression reproduces with different table placements. B1 decode at 32K took 15.8225 ms vs 15.7504, 37.33% useful DRAM with the same 5.9058 ms floor. Experts took 5.115 vs 5.069 ms, +46 µs, compared with the +16 µs additional traffic service estimate. B16 took 86.3893 vs 86.0277 ms, 32.52% vs 32.63%, with a slightly different union of experts. .0618 h for profiling. Total .133 h for the two device runs. Leave the change disabled.
+
+### Folded probe on 0b181a7e815
+
+Start with visit 0, 2,048 rows, the original schedule and the combined four changes. Require all existing replay, route and narrow comparisons before measuring additional widths and signs.
