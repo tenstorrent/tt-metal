@@ -44,3 +44,27 @@ inline void llk_math_transpose_dest(const std::uint32_t dst_index) {
         "llk_math_transpose_dest: dst_index exceeds dest capacity");
     _llk_math_transpose_dest_(dst_index);
 }
+
+/**
+ * @brief llk_math_transpose_dest_init without the MOP and replay load, which
+ * @ref llk_math_transpose_dest_load_mop runs later (after the lender posts a Dest loan).
+ *
+ * @tparam transpose_of_faces Transpose faces as well.
+ * @tparam EN_32BIT_DEST True if dest is in 32-bit mode.
+ * @param operand Logical dataflow buffer id whose dest data format programs the transpose ALU config.
+ */
+template <bool transpose_of_faces = true, bool EN_32BIT_DEST = false>
+inline void llk_math_transpose_dest_init_cfg(const std::uint32_t operand) {
+    const std::uint32_t operand_id = get_operand_id(operand);
+    const DataFormat operand_format = static_cast<DataFormat>(get_operand_dst_format(operand_id));
+    _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, EN_32BIT_DEST>(operand_format, operand_format);
+    _llk_math_transpose_dest_init_cfg_<transpose_of_faces, EN_32BIT_DEST>();
+}
+
+/**
+ * @brief Loads the transpose MOP and replay that @ref llk_math_transpose_dest_init_cfg left pending; no-op otherwise.
+ */
+template <bool transpose_of_faces = true, bool EN_32BIT_DEST = false>
+inline void llk_math_transpose_dest_load_mop() {
+    _llk_math_transpose_dest_load_mop_<transpose_of_faces, EN_32BIT_DEST>();
+}
