@@ -6272,6 +6272,11 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         // PV: more than one K block spills the fp32 partials, and the last block reloads them before
                         // its matmul (mm2d_compute; the measured reload, internal::reload_cycles: 379 cycles at 4 tiles;
                         // exabox 288959 P V 4:8:2 N0, the unpacker idles 725-870 cycles before the last block)
+                        // PV4 (DESIGN 2.104, PV4-1 open): with one output subblock per core (sh = Mt, sw = pcn) the
+                        // kernel keeps the sum in Dst (mm2d_compute AMM_DSTRES) and runs no reload; the price keeps
+                        // it. Priced at 0 it moved 17 Galaxy cells, 12 of them to configurations 1.02-1.45x slower
+                        // than the unmoved pick on the same kernel (3 faster, 2 equal; Galaxy 298831): it exposes the
+                        // wormhole bound's over-price of few-reader L1 streams (PV2-1), which binds the unmoved pick
                         const double rl = nb >= 2 ? internal::reload_cycles(Mt * pcn, kw.dst16) : 0.0;
                         const double tail = comp + rl + double(Mt * pcn) * std::abs(act_cyc) + out;
                         // PV: the core's q nb blocks are one pipeline (both readers one block ahead, the next batch's
