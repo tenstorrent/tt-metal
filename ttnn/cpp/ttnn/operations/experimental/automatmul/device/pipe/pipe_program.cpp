@@ -253,6 +253,23 @@ PipePlan plan_pipe(const PipeShape& s) {
                 res_cyc = res_p;
             }
         }
+        // GCB8 (DESIGN.md 2.95 round 3, section 4 GCB7-1): the neighbour ring (tt-metal's ring all-gather). Ring core i
+        // forwards the shard it holds to ring core i - 1, one shard at a time: a step is one shard's write over one
+        // hop (its flits at a flit per cycle, a header flit per packet), its flush, the count's atomic and the
+        // neighbour's poll seeing it; R - 1 steps carry every shard everywhere. Ring order: step s's shard is compute's
+        // block s; K order: ring core 1 gets shard 0 (its first block) last, after R - 1 steps, and then computes the
+        // layer. Hook PIPE_RING=1 (forced) / 0 (never).
+        if (s.force_ring == 1 && s.R >= 2) {
+            const double pkts_r = std::ceil(shard_b / noc::PKT_MAX);
+            const double step_r = shard_b / noc::LINK_B + pkts_r + noc::lat_oneway(1.0) + noc::C_ATOM_ISS +
+                                  cost::C::C_CRED_SEEN;
+            const double g_ring = rt + double(s.R - 1) * step_r;
+            p.in0_ring = 1;
+            p.in0_gmc = 0;
+            p.in0_pace = 0;
+            in0_cyc = g_ring;
+            res_cyc = s.ring_order ? std::max(rt + comp, g_ring + c_block) + pack : g_ring + comp + pack;
+        }
     } else if (s.in0_stream) {
         // GCB4 streamed activation (M x K over L1): every worker reads all NB blocks itself, one at a time into a
         // two-block ring, at its NIU's rate (MODE 1: a read per tile; MODE 0: a read per (block, row, shard run));

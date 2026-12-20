@@ -63,6 +63,7 @@ struct PipeShape {
     uint32_t dram_nps = 0;
     int32_t force_gmc = -1;
     int32_t force_pace = -1;  // GCB7: the A/B hook PIPE_PACE (-1 by price, 0 never, N > 0 forced with P = N)
+    int32_t force_ring = -1;  // GCB8: the A/B hook PIPE_RING (-1 by price, 0 never, 1 the neighbour ring forced)
     int32_t force_in0 = -1;
     bool ring_order = false;   // gather_in0 + stream_in1: block b of worker i is K block (i + b) % NB
     bool dram_sender = false;  // the pipes' senders are DRAM cores (the tensor prefetcher)
@@ -99,6 +100,9 @@ struct PipePlan {
     // GCB7 (DESIGN.md 2.95): the paced gather (gcb_in0 AMM_IN0_PACE): 0 = the burst; P > 0 = shard j is read once this
     // core's pipe has landed block j - P (ring order: the direct reads; K order: GMC's sender)
     uint32_t in0_pace = 0;
+    // GCB8 (DESIGN.md 2.95 round 3): gather_in0's neighbour ring (gcb_in0 AMM_IN0_NRING): every ring core forwards the
+    // shard it holds to its ring neighbour, one at a time (tt-metal's ring all-gather), in either order
+    uint32_t in0_ring = 0;
     // GCB6: activation block 0 on every worker (cycles from the kernels' start): it gates compute's first block and so
     // the pipe's first ack (the stream starts at the later of it and the first entry)
     double t_a0_cyc = 0;
