@@ -16057,6 +16057,63 @@ barrier). Means per layer on the critical sender (1, 2), cycles:
   ack to the next first landing (11.5 % of the call), with a tail of 121 cycles. tt-metal has no such stamps. Over 10
   traced rounds the paced cell stays at 1.0007-1.0085 of tt-metal, so the 0.4 % is small but not noise around parity.
 
+**Round 3 (GCB8, 2026-12-20; branch `tcheda/automatmul-gcb8`): the neighbour ring and tt-metal's gathered consumer, both
+hook-only; the gather is not what keeps tg_ff2 over tt-metal.**
+- **Kernels (all A/B hooks, no pick moves).**
+  - gcb_in0 AMM_IN0_NRING (hook PIPE_RING=1): tt-metal's ring all-gather. Ring core i forwards the shard it holds at
+    step s, (i + s) % R, to ring core i - 1 into the same CB slot address (the in0 CB sits at one L1 address on every
+    ring core), flushes it, then increments that core's program semaphore 0. Step s waits for s shards from core i + 1.
+    K order: slot k = shard k, the K-order prefix pushed as shards land; ring order (AMM_IN0_ROT): slot s, pushed per
+    step. One shard in and one out per core at a time, one hop, NoC1 (the pipe consumer stays on NoC0), static VC,
+    L1 only. Race hook PIPE_RPLANT=1: forward before landing (no step waits for its count).
+  - compute AMM_RKO + pipe_in1 AMM_PIPE_RKO (hook PIPE_RKO=1): tt-metal's gathered K-order consumer
+    (reader_bmm_tile_layout_in1_prefetcher_pipe_metal2, in1_in_ring_order false). The weight arrives in K order into
+    a ring that holds the layer; compute walks it in ring order with the ring-order neighbour ring: it steps over the
+    layer's first i blocks, and after K block NB - 1 over the ring's entries past the layer; pipe_in1 publishes the
+    layer as it lands, then the ring's rest and the first i again (no wait: the same slots), and hands the whole layer
+    back once compute is done. SPILL 0 only.
+  - A/B hooks PIPE_SKIPMM=1 (no matmul: timing only), PIPE_FASTMM=0 (matmul_block, as tt-metal's compute),
+    PIPE_PACEPOST=1 (the paced gather's count after the ack, off the ack's path).
+- **Correctness (Galaxy 297983 a09u02, tree 3e4c40f34f0; 298057 a09u14, tree 6fd38f122c1).** Races of 100k calls,
+  0 bad: the ring at tg_ff2's K / N with the consumer on NoC0 and with PIPE_SWAP (NoC1), tp_ff1 (ring order, 64
+  receivers), tp_stream. test_pipe 69 / 69 with PIPE_RING=1 forced and 69 / 69 with PIPE_RKO=1 forced. Plants
+  (forward before landing): tg_ff2 3251 / 5000 bad (consumer NoC0), 4990 / 5000 (NoC1); tp_stream's single activation
+  cannot show a stale shard (not a check). A count-first plant (the count 8000 cycles ahead of the data) was not caught:
+  each step published its shard only after its own delay, by which time the data had landed.
+- **ABBA (297983, 5 rounds; amm / tt, as built vs PIPE_RING=1).**
+
+  | cell | as built | ring | | cell | as built | ring |
+  |---|---|---|---|---|---|---|
+  | wk_glx_tg_ff2 | 1.0138 | 1.0135 | | tp_ring32_stream | 1.0033 | 1.0060 |
+  | wk_glx_tg_ff1 | 1.0002 | 1.0050 | | tp_ff1_r64_stream | 0.9453 | 0.9450 |
+  | wk_glx_tg_qkv | 0.9820 | 1.0070 | | tp_o_proj_r64 / qkv_r64 / ff1_r64 | 0.9702 / 0.9982 / 0.9954 | 0.9721 / 0.9987 / 0.9949 |
+
+  K order, ring core 1 computes nothing until shard 0 has gone round (R - 1 steps): on the short layers (tg_qkv) that
+  is on the path. The ring is no pick anywhere; it stays the hook's.
+- **tg_ff2 diagnostics (297983, 5 rounds).** The null gather (a probe copy of gcb_in0: no reads at all, every block
+  published at once, results wrong) 1.0094; PIPE_WIN=all (the layer held and handed back at the end, as tt-metal)
+  1.0127; ring + WIN=all 1.0139. RKO (298057; tt-metal's own structure: ring gather, ring-order compute, whole-layer
+  hold) 1.0092 (head 1.0130 there). So the gather's traffic is ~0.45 % of tg_ff2's 1.4 %, and ~0.9 % stays with no
+  gather and with tt-metal's ack pattern and order. RKO on the other cells: tg_ff1 0.9943 (head 1.0007), tg_qkv 1.0013
+  (0.9812), o_proj_r64 0.9954 (0.9343), qkv_r64 0.9992 (0.9958), ff1_r64 0.9995 (0.9938): only tg_ff1 gains.
+- **Is it compute? (Galaxy 298187, a09u14, tree e435886c30e, 5 rounds.)** tg_ff2: as built 1.0131, PIPE_SKIPMM (no
+  matmul at all) 1.0149, PIPE_FASTMM=0 (matmul_block, as tt-metal) 1.0145; RKO + FASTMM=0 **1.0008** (rounds
+  1.0000-1.0018), RKO + SKIPMM 1.0048 (RKO alone, 298057 on the same node: 1.0092). tg_ff1: 0.9999 / SKIPMM 1.0060 /
+  FASTMM=0 1.0004. ring32_stream: 1.0014 / PACEPOST 1.0049 / SKIPMM 0.9967 / FASTMM=0 1.0024. So in K order the
+  residual does not depend on compute; under RKO the compute's form moves tg_ff2 by 0.8 % (matmul_block's tail after
+  the last landing: core i computes K blocks R - 1 and 0 .. i - 1 after it), and no compute is not the fastest: the
+  mechanism is not the compute's duration alone. RKO races (100k, tg_ff2 K / N, consumer NoC0 and NoC1, and the
+  default shape): 0 bad; RKO plant (forward before landing) 3088 / 5000 caught.
+- **The producer's layer end.** writer_pipe_metal2 closes every layer with PrefetcherPipe::barrier(): it waits until
+  each of its receivers has acked every entry of the layer, so the consumers' end of a layer is on the producer's path
+  (the reader keeps reading into staging meanwhile, which hides part of it).
+- **ring32_stream (GCB7-2).** 25 rounds (297983): 1.0040 (rounds 0.9969-1.0099; tt-metal's own repeat 0.995-1.010),
+  ring 1.0050. tt-metal's in1 consumer stamped (a probe copy of prefetcher_pipe_in1_window.hpp with automatmul's
+  PZ_LAND / PZ_ACK) against PIPE_ZACK, two runs each, cycles: landing period 1478 / 1480 (ring 1486); last landing to
+  last ack 608 (tt-metal drains its window after the loop) / 121; last ack to the next call's first landing 5.7-6.1 k
+  / 5.9-6.3 k. The profiler's spread is larger than 0.4 %: it does not split it.
+- Kernel binaries (mock JIT, tg_ff2's K-order program): automatmul 7.5 KB, tt-metal 9.2 KB; both one rectangle.
+
 **Not priced: the gap between calls.** The ZACK stamps show ~32 k cycles (ff1_r64_stream) and 6-8 k (ring32) from a
 call's last ack to the next call's first landing. The DRISC refills the ring for the next request in that gap. Both
 consumers pay it, and the window choice does not move it.
@@ -16885,7 +16942,12 @@ simulator + `P gsync`; lock.py, il.py, sweep.sh), `scratchpad/door5/jt` (Galaxy 
   WIN 2 1.0013; ring32_stream 1.0195 vs 1.0064. Next: price the pusher's per-entry service and its queue in
   plan_pipe's turn, so the window pick takes WIN 1 at rpb 8 and WIN 2 at rpb 4 from the closed form.
 - **GCB7-1 (2026-12-19, §2.95): tg_ff2 1.0141 (Galaxy 297599): our gather's start-of-call burst slows tt-metal's
-  producer.** Round 2 (297768): the paced K-order gather (GMC sender, PIPE_PACE) equalizes the producer's writes with
+  producer.** GCB8 (§2.95 round 3): the gather is ~0.45 % of it (the null gather 1.0094); with tt-metal's own
+  structure (PIPE_RKO: neighbour ring, ring-order compute, the layer held to the end) 1.0092, and with matmul_block
+  besides (RKO + PIPE_FASTMM=0) 1.0008 (Galaxy 298187); no compute at all does not close it (SKIPMM 1.0149, RKO +
+  SKIPMM 1.0048). Open: the ~0.9 % that stays without any gather traffic; candidates left: the consumer's interplay
+  with the producer's per-layer pipe barrier. The ring and RKO are hooks (no pick: the ring loses on tg_ff1 / tg_qkv /
+  ring32, RKO on tg_qkv / o_proj_r64). Round 2 (297768): the paced K-order gather (GMC sender, PIPE_PACE) equalizes the producer's writes with
   tt-metal's, but the producer's reader side loses about as much. tg_ff2 goes to 1.0116 and tg_ff1 regresses to
   1.0032, so the K-order pace is hook-only. Still open: the reader-side +1.4 k cycles per layer under any of our
   gathers. Next: stamp the reader per block (read issue to landing) under the paced gather. A tt-style neighbour ring
@@ -16894,7 +16956,9 @@ simulator + `P gsync`; lock.py, il.py, sweep.sh), `scratchpad/door5/jt` (Galaxy 
   writer longer. PIPE_SWAP (the gather on the producer's NoC0) 1.19 amplifies the same coupling. Fix: a paced K-order
   gather (tt-metal's neighbour ring, or reads issued behind compute) instead of the direct burst. tg_ff1 (6 KB shards)
   1.0005, tg_qkv 0.982.
-- **GCB7-2 (2026-12-19): ring32_stream 1.0088 (297599, rounds 1.006-1.013), WIN 2 as tt-metal.** Round 2 (297768):
+- **GCB7-2 (2026-12-19): ring32_stream 1.0088 (297599, rounds 1.006-1.013), WIN 2 as tt-metal.** GCB8: 25 rounds (297983) 1.0040 (rounds 0.997-1.010, tt-metal's own repeat 0.995-1.010); the ring
+  1.0050; PACEPOST 1.0049, FASTMM=0 1.0024, SKIPMM 0.9967 (298187: as built 1.0014). Stamped tt-metal consumer vs ours:
+  landing period 1478 / 1480, the inter-call gap equal within the profiler's spread. Round 2 (297768):
   the paced gather by price brings it to 1.0042 over 10 rounds (every round 1.0007-1.0085; unpaced 1.0091). It is
   still above tt-metal by 0.4 %, consistently. The profiler's run-to-run spread (4-7 %) is too large to split it by
   consumer (§2.95). Round 1: Earlier jobs 0.9927 /

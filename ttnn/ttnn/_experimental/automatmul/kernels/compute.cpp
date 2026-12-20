@@ -35,6 +35,12 @@
 // AMM_KROT (host define, GCB3 2026-12-18, DESIGN.md 2.74): the blocks arrive rotated by this core's ring index
 // (runtime arg 4): stream block b is K block (b + ring) % NB (tt-metal's stream_in1 ring order), so AMM_KV's real
 // depth is taken at that K block.
+// AMM_RKO (host define = the pipe ring's entries past the layer, GCB8, DESIGN.md 2.95 round 3; pipe programs, SPILL 0):
+// tt-metal's gathered K-order consumer. The weight arrives in K order and the whole layer stays in the pipe's ring;
+// compute walks it in ring order (block b is K block (b + ring) % NB, ring = runtime arg 4, with the activation's
+// ring-order shards): it steps over the layer's first `ring` blocks (waits for and pops them unread), and after K block
+// NB - 1 over the AMM_RKO entries past the layer, which brings the relay back round to K block 0 (pipe_in1.cpp
+// AMM_PIPE_RKO publishes both spans again). As tt-metal's bmm_large_block_zm_fused_bias_activation_gathered.
 // AMM_PIPE (host define, GCB3, DESIGN.md 2.74): a Metal 2.0 program whose weight arrives over a PrefetcherPipe: in1 is
 // the pipe's relay DFB (accessor "in1"), whose TRISC-side pointers must be aligned to the pipe's durable cursor by
 // constructing it once before use (DataflowBuffer(dfb::in1)); every DFB id equals its CB index ct arg (checked).
@@ -198,6 +204,16 @@ inline void body() {
 #else
     constexpr uint32_t wslot = wblk;
 #endif
+#ifdef AMM_RKO
+    static_assert(SPILL == 0 && !W_RES, "AMM_RKO: an unspilled output block over the pipe's relay");
+    const uint32_t rko_ring = get_arg_val<uint32_t>(4);
+    auto rko_skip = [&](uint32_t n) {  // step over n published blocks (pops them unread)
+        for (uint32_t j = 0; j < n; ++j) {
+            cb_wait_front(cb_in1, wslot);
+            cb_pop_front(cb_in1, wslot);
+        }
+    };
+#endif
 #ifdef AMM_SFPU_ACT
     amm_act::init();  // before the hw startup, as tt-metal's bmm kernels
 #endif
@@ -219,6 +235,9 @@ inline void body() {
             MATH((amm::row_mop_init<MATH_FIDELITY, true>(W)));
         }
         tile_regs_acquire();
+#ifdef AMM_RKO
+        rko_skip(rko_ring);  // to this core's own K block
+#endif
         for (uint32_t b = 0; b < NB; ++b) {
 #ifdef AMM_NO_BLKZONE  // (GCB6 profiling hook PIPE_NOBLKZ: no per-block zones, the kernels' spans comparable)
             cb_wait_front(cb_in1, W_RES ? (b + 1) * wblk : wslot);
@@ -279,6 +298,11 @@ inline void body() {
             if constexpr (!A_RES) {
                 cb_pop_front(cb_in0, ablk);
             }
+#ifdef AMM_RKO
+            if (rko_ring > 0 && (b + rko_ring) % NB == NB - 1) {
+                rko_skip(AMM_RKO);  // past the ring's entries beyond the layer, back round to K block 0
+            }
+#endif
         }
 #ifndef AMM_BIAS
         AMM_MATH_EPI(MR * W);  // (with a bias: after it, in bias_copy_out)
