@@ -18,6 +18,7 @@ from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.common.prefill.runners.layer_completion_ring_writer import LayerCompletionSink
 from models.demos.common.prefill.runners.migration import serialize_device_map
+from models.demos.deepseek_v3_d_p.tests.flash41.metrics import measure, report
 from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
 from models.demos.deepseek_v3_d_p.tests.test_flash41_input import _request
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import CHUNK, RECORDS
@@ -119,7 +120,7 @@ def _send(runtime, cache, sink, request, payload):
         metadata_msg=ttnn.to_device(meta, runtime.mesh_device),
     )
     assert [r[1:] for r in sink.events] == [(i, i + 1, c.slot_id, c.actual_start, c.actual_end) for i in range(40)]
-    return submit, sink.events[0][0], sink.events[-1][0]
+    return submit, [row[0] for row in sink.events]
 
 
 def _decode(raw, index):
@@ -224,17 +225,19 @@ def test_stage_timing(mesh_device, trace, monkeypatch):
         sink = _Sink()
         runtime.set_layer_completion_sink(sink)
         prompts = [_payload(mesh_device, ids, 0, a, a + CHUNK) for a in range(0, len(ids), CHUNK)]
+        samples = []
         for run in range(7):
             times = [_send(runtime, cache, sink, run, payload) for payload in prompts]
-            submit, first, done = times[0]
-            last = times[-1][-1]
+            sample = measure(times, trace)
+            if run >= 2:
+                samples.append(sample)
             print(
                 f"[SC1] {'trace' if trace else 'eager'} {'warmup' if run<2 else 'sample'} {run} "
-                f"TTFS_ms={(done-submit)/1e6:.3f} first_chunk_ack_span_ms={(done-first)/1e6:.3f} "
-                f"prompt_tokens_per_s={len(ids)*1e9/(last-submit):.2f} "
-                f"steady_tokens_per_s={(len(ids)-CHUNK)*1e9/(last-done):.2f} "
-                f"chunk_ms={[round((c-a)/1e6,3) for a,_,c in times]}",
+                f"TTFS_ms={sample['ttfs_ms']:.3f} prompt_tokens_per_s={sample['prompt_tokens_per_s']:.2f} "
+                f"steady_tokens_per_s={sample['steady_tokens_per_s']:.2f} "
+                f"chunk_ms={[round(x,3) for x in sample['submit_to_completion_ms']]}",
                 flush=True,
             )
+        report(samples, os.getenv("FLASH_SC1_METRICS_DIR"), trace)
     finally:
         runtime.release_trace()
