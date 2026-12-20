@@ -134,8 +134,8 @@ ShardSpec generate_shard_spec_specless(
 // factory splits the per-core work over the input's shard grid while the kernels go on the worker grid.
 // A worker grid that misses any shard core leaves that shard without a kernel, so its output is never
 // written (silently wrong values), and a worker grid with fewer cores than shards deadlocks the program.
-// The composite eltwise path rejects exactly this configuration, so the native path must too. The gate is
-// the same predicate the program factory uses to decide it is on that path, so an op that reads its operands
+// The composite eltwise path rejects exactly this configuration, so the native path must too. The output's
+// shard volume is recorded only when the program factory takes that path, so an op that reads its operands
 // through the TensorAccessor path is unaffected no matter what grid it is given.
 void validate_sub_core_grids_contain_shard_cores(
     const BinaryNgDeviceOperation::operation_attributes_t& attributes,
@@ -146,19 +146,7 @@ void validate_sub_core_grids_contain_shard_cores(
     const auto& input_tensor_a = tensor_args.input_tensor_a;
     const auto& input_tensor_b = tensor_args.input_tensor_b;
 
-    const bool any_operand_sharded = input_tensor_a.memory_config().is_sharded() ||
-                                     (input_tensor_b.has_value() && input_tensor_b->memory_config().is_sharded()) ||
-                                     attributes.memory_config.is_sharded();
-    if (!any_operand_sharded) {
-        return;
-    }
-
-    const bool native_L1_sharding = is_native_L1_sharding(
-        input_tensor_a.tensor_spec(),
-        input_tensor_b.has_value() ? std::optional<tt::tt_metal::TensorSpec>{input_tensor_b->tensor_spec()}
-                                   : std::nullopt,
-        attributes.memory_config);
-    if (!native_L1_sharding) {
+    if (!attributes.c_shard_volume.has_value()) {
         return;
     }
 

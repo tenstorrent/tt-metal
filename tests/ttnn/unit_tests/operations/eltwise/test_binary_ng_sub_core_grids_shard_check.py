@@ -10,6 +10,8 @@ import torch
 
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
 
+pytestmark = pytest.mark.requires_grid_size((8, 7))
+
 SHAPE = [1, 1, 32, 256]
 SHARD_SHAPE = [32, 64]
 
@@ -101,6 +103,23 @@ def test_binary_ng_sub_core_grids_must_contain_output_shard_cores(ttnn_op, torch
 
     out = ttnn_op(a, b, sub_core_grids=grid(0, 0, 3, 0), **kwargs)
     assert torch.equal(ttnn.to_torch(out), torch_op(torch_a, torch_b))
+
+
+def test_binary_ng_sub_core_grids_uneven_output_shards_accept_any_grid(device):
+    # 8 tile columns in shards of 3: an uneven output is written through the TensorAccessor, from any worker core.
+    values = torch.arange(SHAPE[-2] * SHAPE[-1]).reshape(SHAPE)
+    torch_a = values.remainder(7).to(torch.bfloat16)
+    torch_b = values.remainder(5).add(1).to(torch.bfloat16)
+    a, b = (
+        ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG)
+        for t in (torch_a, torch_b)
+    )
+    shard_spec = ttnn.ShardSpec(grid(0, 0, 2, 0), [32, 96], ttnn.ShardOrientation.ROW_MAJOR)
+    memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+    out = ttnn.add(a, b, memory_config=memory_config, sub_core_grids=grid(1, 0, 3, 0))
+
+    assert torch.equal(ttnn.to_torch(out), torch_a + torch_b)
 
 
 @pytest.mark.parametrize(
