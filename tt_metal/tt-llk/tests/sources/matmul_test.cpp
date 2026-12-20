@@ -38,6 +38,20 @@ static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest
 #define MATMUL_UNPACK_DEST_ARGS
 #endif
 
+// MATMUL_UNPACK_TTSYNC (Blackhole): the matmul unpack takes its row base addresses through Auto TTSync (auto_ttsync 1), which the harness turns on before
+// the kernel and off after it, as the TRISC wrapper does for a kernel of the compute API
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_UNPACK_TTSYNC)
+#define MATMUL_UNPACK_TTSYNC_ARGS 0, 0, 1
+#define MATMUL_UNPACK_TTSYNC_CALL_ARGS 0, 0, 1, MAX_TILES_DEST
+#define MATMUL_TTSYNC_ENABLE()    _llk_unpack_AB_matmul_ttsync_enable_()
+#define MATMUL_TTSYNC_RESTORE()   _llk_unpack_AB_matmul_ttsync_restore_()
+#else
+#define MATMUL_UNPACK_TTSYNC_ARGS
+#define MATMUL_UNPACK_TTSYNC_CALL_ARGS MATMUL_UNPACK_DEST_ARGS
+#define MATMUL_TTSYNC_ENABLE()
+#define MATMUL_TTSYNC_RESTORE()
+#endif
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -58,6 +72,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
     constexpr ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim);
 
+    MATMUL_TTSYNC_ENABLE();
     {
 #line 48
         START_PERF_MEASURE("INIT")
@@ -73,7 +88,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             num_faces_A, // in0
             TILE_SIZE_UNPACK_B,
             TILE_SIZE_UNPACK_B); // in0 tiles sit in full-size L1 slots too (a tiny in0 is r rows at the start of its slot): the unpack steps rt tiles of in0 by this size
-        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
+        _llk_unpack_AB_matmul_init_<MATMUL_UNPACK_TTSYNC_ARGS>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
         PROFILER_SYNC();
     }
     {
@@ -102,7 +117,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t j = 0; j < KT_DIM; j++)
                     {
                         // the DEST capacity of the sync and accumulation mode picks the context 1 zmask, as the compute API's unpack does
-                        _llk_unpack_AB_matmul_<MATMUL_UNPACK_DEST_ARGS>(
+                        _llk_unpack_AB_matmul_<MATMUL_UNPACK_TTSYNC_CALL_ARGS>(
                             addr_a,
                             addr_b,
                             j /*tile_index_a*/,
@@ -120,6 +135,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
+    MATMUL_TTSYNC_RESTORE();
 }
 
 #endif
