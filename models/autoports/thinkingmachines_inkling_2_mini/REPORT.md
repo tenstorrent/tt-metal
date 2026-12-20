@@ -1,4 +1,4 @@
-Current item: run ARC low effort and stage the 2048-row expert transfer benchmark | started 2026-12-20 12:44:43 UTC | next: compare W2 summation and prefill speed | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: measure ARC completion and compare identical task manifests | started 2026-12-20 12:52:41 UTC | next: ARC-2 then the W2 arithmetic control | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -84,61 +84,62 @@ The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout
 | 3d05333c791 | **22/22** | Calibrated TP4, 437.94 s. Host 6,048 of 8,676 parameter-test steps (69.71%), full-device 2,620, filtered 8. No failures. |
 | 70c002d4a37 | **22/22** | Compact K helpers, paired prompts, 128-token retention. 439.54 s. Host 6,037/8,656 (69.74%), full-device 2,611, filtered 8. No failures. |
 | 6fa2f94e6cf | **22/22** | Evaluation harness only. Same model, launcher and default arguments. 359.97 s. Host 6,029/8,657, full-device 2,620, filtered 8. No failures or waivers. |
+| 4b040c0134f | **22/22** | Evaluation control only. Same engine and defaults. 358.16 s. Host 6,009/8,637, full-device 2,620, filtered 8. No failures or waivers. |
 
 <details><summary>Results by API parameter and revision</summary>
 
 P = passed, F = failed. Each column covers one completed 22-case suite. Earlier attempts that failed before case discovery are listed above. The stand-in uses random weights.
 
-| Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 | 3d05333 | 70c002d | 6fa2f94 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `n[2]` | P | P | P | P | P | P | P | P | P | P |
-| `n[3]` | P | P | P | P | P | P | P | P | P | P |
-| `max_tokens[5]` | P | P | P | P | P | P | P | P | P | P |
-| `max_tokens[10]` | P | P | P | P | P | P | P | P | P | P |
-| `stop[stop_seq0]` | P | F | P | P | P | P | P | P | P | P |
-| `stop[stop_seq1]` | P | P | P | P | P | P | P | P | P | P |
-| `seed_reproducibility` | P | P | P | P | P | P | P | P | P | P |
-| `coherence_verbatim_echo` | F | F | P | P | P | P | P | P | P | P |
-| `non_uniform_seeding` | P | F | P | P | P | P | P | P | P | P |
-| `logprobs` | P | P | P | P | P | P | P | P | P | P |
-| `determinism_parameters[temperature-0.0]` | P | P | P | P | P | P | P | P | P | P |
-| `determinism_parameters[top_k-1]` | P | P | F | P | P | P | P | P | P | P |
-| `determinism_parameters[top_p-0.01]` | P | P | F | P | P | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-repeat_trap-messages0]` | P | P | F | P | P | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-semantic_repetition-messages2]` | P | P | F | P | P | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-repeat_trap-messages0]` | P | F | F | P | P | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | P | F | F | P | P | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-repeat_trap-messages0]` | F | F | F | P | P | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-natural_repetition-messages1]` | F | F | F | P | P | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | F | F | F | P | P | P | P | P | P | P |
-| Passed | 18 | 14 | 11 | 22 | 22 | 22 | 22 | 22 | 22 | 22 |
+| Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 | 3d05333 | 70c002d | 6fa2f94 | 4b040c0 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `n[2]` | P | P | P | P | P | P | P | P | P | P | P |
+| `n[3]` | P | P | P | P | P | P | P | P | P | P | P |
+| `max_tokens[5]` | P | P | P | P | P | P | P | P | P | P | P |
+| `max_tokens[10]` | P | P | P | P | P | P | P | P | P | P | P |
+| `stop[stop_seq0]` | P | F | P | P | P | P | P | P | P | P | P |
+| `stop[stop_seq1]` | P | P | P | P | P | P | P | P | P | P | P |
+| `seed_reproducibility` | P | P | P | P | P | P | P | P | P | P | P |
+| `coherence_verbatim_echo` | F | F | P | P | P | P | P | P | P | P | P |
+| `non_uniform_seeding` | P | F | P | P | P | P | P | P | P | P | P |
+| `logprobs` | P | P | P | P | P | P | P | P | P | P | P |
+| `determinism_parameters[temperature-0.0]` | P | P | P | P | P | P | P | P | P | P | P |
+| `determinism_parameters[top_k-1]` | P | P | F | P | P | P | P | P | P | P | P |
+| `determinism_parameters[top_p-0.01]` | P | P | F | P | P | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-repeat_trap-messages0]` | P | P | F | P | P | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-semantic_repetition-messages2]` | P | P | F | P | P | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-repeat_trap-messages0]` | P | F | F | P | P | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | P | F | F | P | P | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-repeat_trap-messages0]` | F | F | F | P | P | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-natural_repetition-messages1]` | F | F | F | P | P | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | F | F | F | P | P | P | P | P | P | P | P |
+| Passed | 18 | 14 | 11 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 |
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 499 completed jobs through 2026-12-20 04:41:57 UTC. Total 36.0790 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 501 completed jobs through 2026-12-20 12:43:34 UTC. Total 44.0995 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 11:37:20 UTC
+## Run cost at 2026-12-20 12:52:41 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,401.6001 API-equivalent · 2,632,427,634 tokens
+$1,403.2116 API-equivalent · 2,635,327,314 tokens
 
-44.2471 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+45.5030 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2616579946 | 2595691079 | 0 | 4862969 | 2621442915 | 1399.9061 | 149.5354 |
+| gpt-6.3-astra | 2619473856 | 2598555622 | 0 | 4868739 | 2624342595 | 1401.5177 | 150.7913 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2627502642 | 2606330204 | 0 | 4924992 | 2632427634 | 1401.6001 | 44.2471 |
+| Total (elapsed) | 2630396552 | 2609194747 | 0 | 4930762 | 2635327314 | 1403.2116 | 45.5030 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1119430855 | 1111058228 | 0 | 1887104 | 1121317959 | 586.8885 | 44.2471 |
+| main | 1122324765 | 1113922771 | 0 | 1892874 | 1124217639 | 588.5000 | 45.5030 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -148,7 +149,7 @@ $1,401.6001 API-equivalent · 2,632,427,634 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2627502642 | 2606330204 | 0 | 4924992 | 2632427634 | 1401.6001 | 44.2471 |
+| Total (elapsed) | 2630396552 | 2609194747 | 0 | 4930762 | 2635327314 | 1403.2116 | 45.5030 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -624,8 +625,13 @@ $1,401.6001 API-equivalent · 2,632,427,634 tokens
 | triage MRCR v2 source occurrences and measure the last four histories | 269824 | 268582 | 0 | 503 | 270327 | 0.1375 | 1.1645 |
 | measure the twelve GraphWalks BFS requests | 596289 | 582870 | 0 | 1959 | 598248 | 0.4189 | 0.0174 |
 | measure GraphWalks and make all CPU validation reproducible | 1038033 | 1024657 | 0 | 2708 | 1040741 | 0.6252 | 0.8118 |
-| GraphWalks depths four through ten and release checks | 487641 | 482793 | 0 | 1583 | 489224 | 0.2952 | 1.1909 |
-| Total (elapsed) | 2627502642 | 2606330204 | 0 | 4924992 | 2632427634 | 1401.6001 | 44.2471 |
+| GraphWalks depths four through ten and release checks | 487641 | 482793 | 0 | 1583 | 489224 | 0.2952 | 1.1911 |
+| finish GraphWalks depths eight through ten | 401590 | 397594 | 0 | 428 | 402018 | 0.2081 | 1.0132 |
+| check FP32 agreement at the tail of all four selected ARC requests | 517796 | 512137 | 0 | 731 | 518527 | 0.2794 | 0.0123 |
+| score the ARC tails and verify each 128-position bucket | 656755 | 651963 | 0 | 1885 | 658640 | 0.3745 | 0.0839 |
+| measure ARC completion at low effort and 8192 output tokens | 817139 | 805325 | 0 | 1377 | 818516 | 0.4717 | 0.0135 |
+| run ARC low effort and stage the 2048-row expert transfer benchmark | 500630 | 497524 | 0 | 1349 | 501979 | 0.2778 | 0.1328 |
+| Total (elapsed) | 2630396552 | 2609194747 | 0 | 4930762 | 2635327314 | 1403.2116 | 45.5030 |
 
 <!-- /measured-costs -->
 
@@ -2835,3 +2841,5 @@ Run all 22 API cases followed by the paired low-effort samples. This is the orig
 At 2,048 tokens the 24 folded visits run 384 times per 32K prompt. A 1.20 s reduction requires 3.125 ms saved per expert program. [Prior isolated timing](tt/moe/NOTES.md) measured 13.251 ms including 1.814 ms dispatch, 6.033 ms gate/up and 5.057 ms down. The 290-triple critical worker has a 3.960 ms gate/up multiplication bound at 64 cycles per tile and 1,350 MHz. The down bound alone is 1.81 ms. Expect about 1.03 s off 32K if the combined transfer changes work, with optimistic 1.28 s. Test in the isolated program first. The 128-row case already has a .86–.94 ms weight floor and lacks this long transfer schedule.
 
 Keep the physical 16-row slots and try packing five triples, falling back on the original plan if any partition or table overflows. Batch each down stripe into one read. Rotate the order of the independent router destinations without changing the order inside a sum. Expand the first PACK chunk of the next gate/up triple while retiring the last. Compare each against the unmodified schedule and the narrow independent control on the same inputs. No change to the deployed graph. Preparation estimate .20 h bound and 1.50 h prototype, actual .36 h total including .14 h initial bound. Offline checks covered over 16 million assignments, capacity fallbacks, both signs, router and expansion order and 100 cross-compiled native objects. Additional integration estimate .06 h and .15–.4 h on hardware.
+
+Isolated prefill benchmark integration .017 h, 161 host checks passed. The ARC control worker passed the [full TTI suite](#api-parameter-checks) before evaluation at 12:52:30 UTC. Its run uses the same immutable serving code as the other card samples.
