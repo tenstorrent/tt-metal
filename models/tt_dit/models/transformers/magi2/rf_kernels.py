@@ -214,7 +214,7 @@ def side_merge(g: ttnn.Tensor, heads: int, scale: float) -> ttnn.Tensor:
 # add_norm: worker CBs, the receive region (first: the same address in every add_norm program), forwarder CBs
 AN_RECV, AN_X, AN_D, AN_ACC, AN_W, AN_RB, AN_RS, AN_STG, AN_HDR = 0, 1, 2, 3, 4, 5, 6, 7, 8
 AN_HOUT, AN_SS, AN_KEEP, AN_OUT = 16, 17, 18, 19
-AN_SEM_ARR, AN_SEM_GO = 0, 1
+AN_SEM_GO, AN_SEM_ARR = 0, 1  # arrival semaphores: AN_SEM_ARR + slot
 AN_LOOK = 1  # norms run this many row-tiles behind the adds
 AN_SLOTS = 2 * AN_LOOK + 2  # receive slots: a slot is rewritten only after every reader is done with it
 AN_FORWARDERS = 2  # one per fabric link
@@ -386,7 +386,7 @@ def _add_norm_build(device, key, x, ds, wb, h, outs, d_split, o_split, wt, rt, b
                                       compile_time_args=fwd_ct, runtime_args=fwd_rt,
                                       common_runtime_args=[0] * (1 + 2 * nf), config=ttnn.WriterConfigDescriptor()),
             ]  # fmt: skip
-            sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=allset, initial_value=0) for i in (AN_SEM_ARR, AN_SEM_GO)]
+            sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=allset, initial_value=0) for i in range(1 + AN_SLOTS)]
             prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
             src = device.get_fabric_node_id(coord)
             for f, core in enumerate(fcores):
