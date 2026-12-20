@@ -469,10 +469,12 @@ double i0blk_cyc() {
 // TINY14: debug hook 1D_I0DOOR=2: the share by the door's rounds (the sender's pages at the busiest door, cdiv(p, 8),
 // over one reader's reads at a door, ibw x cdiv(pcn, 8): each core's columns in their own bank when Nt % 8 == 0,
 // TINY10's d) instead of p / q (A / B only)
-// TINY15 (experiment hooks, DESIGN.md 2.97 TINY15): PK_DOOR=1: the door share on PK's (amm) sender too; PK_D8=1: PK
-// candidates bounded by IL_D_TINY as the th-row 1D
-bool pk_door() { return debug::get_or("PK_DOOR", "0") == "1"; }
-bool pk_d8() { return debug::get_or("PK_D8", "0") == "1"; }
+// TINY15 / TINY16 (DESIGN.md 2.97 TINY16): the door share on PK's (amm) sender too (its read lands behind its share of the
+// il block at the doors, 298736 zones: the read barrier waits 0.3-2.2 k cycles at two K blocks), and PK candidates
+// bounded by IL_D_TINY as the th-row 1D (deep il blocks, d 16: the receivers' start-up spread). Default on; debug
+// hooks PK_DOOR=0 / PK_D8=0: off (A / B only)
+bool pk_door() { return debug::get_or("PK_DOOR", "1") != "0"; }
+bool pk_d8() { return debug::get_or("PK_D8", "1") != "0"; }
 int i0door_mode() {
     const std::string v = debug::get_or("1D_I0DOOR", "1");
     return v == "0" ? 0 : (v == "2" ? 2 : 1);
@@ -3831,11 +3833,16 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     tm.cyc = cyc;
     tm.busy = busy;
     tm.fence_early = fe;
-    // TINY15 experiment hook PK_CB=x: a PK candidate only where its compute block is at least x times its sender's
-    // serial chain (issue + multicast + flag; A / B only)
+    // TINY16 (DESIGN.md 2.97 TINY16): PK only where its compute binds. PK's gain is its compute (32-row tiles: 4x the
+    // rows of an 8-row pair for 1.4x the cycles); where its block is shorter than the sender's serial chain (issue +
+    // multicast + flag: Mt32 <= 2 at few pages, 298736 zones) or than the il weight read of its block (Rb / nb: the
+    // read floor, which 298801 measured at 0.81-0.90 of its channel price at N 16384, flat in the subblock shape and
+    // pcn and proportional to the weight's bytes, so not the 1 x 1 compute term TINY15 suspected), the call is bound
+    // by a resource PK does not speed up, and PK's price there is under its measured time (TINY13b-1). Debug hook
+    // PK_CB=0: off; PK_CB=s: the sender's chain only (A / B only)
     if (cfg.pk) {
-        const double cbx = std::atof(debug::get_or("PK_CB", "0").c_str());
-        if (cbx > 0.0 && t_blk < cbx * (iss0 + mc0 + fl0)) {
+        const std::string cb = debug::get_or("PK_CB", "1");
+        if (cb != "0" && (t_blk < iss0 + mc0 + fl0 || (cb != "s" && t_blk < il_blk))) {
             return {std::numeric_limits<double>::infinity(), tm};
         }
     }

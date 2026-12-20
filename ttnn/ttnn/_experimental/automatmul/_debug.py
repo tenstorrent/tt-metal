@@ -87,12 +87,14 @@ ones this package applies (the ops' arguments):
                       default: both priced, the cheaper taken
   TINY_PKK=p|s|ps      C++ (TINY15, DESIGN.md 2.97 TINY15): PK's in0 sender: p = the next block's prefetch with two slots
                       (AMM_IN0_PF2), s = the bank-major stateful page issue (AMM_IN0_PKST); A / B only
-  PK_DOOR=1           C++ (TINY15, DESIGN.md 2.97 TINY15): PK's (amm) sender priced with TINY13's door share (its block lands
-                      no earlier than its share of the busiest door's il block), as the tt sender (A / B only)
-  PK_D8=1             C++ (TINY15): PK candidates bounded by IL_D_TINY (d = ibw x cdiv(pcn, 8) <= 8) as the th-row 1D (A / B)
+  PK_DOOR=0           C++ (TINY15 / TINY16, DESIGN.md 2.97 TINY16): default on: PK's (amm) sender priced with TINY13's door
+                      share (its block lands no earlier than its share of the busiest door's il block); 0 = off (A / B only)
+  PK_D8=0             C++ (TINY16): default on: PK candidates bounded by IL_D_TINY (d = ibw x cdiv(pcn, 8) <= 8) as the
+                      th-row 1D; 0 = off (A / B only)
   PK_NBMIN=N          C++ (TINY15): PK candidates with at least N K blocks only (A / B)
-  PK_CB=x             C++ (TINY15): PK candidates only where the compute block is >= x times the sender's serial chain
-                      (issue + multicast + flag; A / B)
+  PK_CB=0|s           C++ (TINY16): default on: PK candidates only where the compute block is at least the sender's serial
+                      chain (issue + multicast + flag) and the il weight read of its block; s = the sender's chain only;
+                      0 = off (A / B only)
   XP_KEEP=1           C++ (TINY15): the chosen BANDS plan keeps its BANDS-scope price in the cross-mode comparison (no TINY12
                       re-price; A / B only)
   TINY_K=0            C++ (TINY10 from TINY4, DESIGN.md 2.97): the tiny pair's power per busy cycle read from duty_k
