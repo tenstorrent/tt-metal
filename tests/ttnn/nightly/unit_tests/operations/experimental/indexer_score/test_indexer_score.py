@@ -27,6 +27,7 @@ Run all (the perf-check needs the real-time profiler, i.e. a host-IOMMU sku; it 
 """
 
 import os
+import statistics
 import time
 
 import pytest
@@ -1164,7 +1165,7 @@ def run_indexer_m3(device):
 # ---------------------------------------------------------------------------
 # The math-utilization band checks (CI runs these on the IOMMU-enabled BH sku): deployed TP=4/SP=8 shapes
 # GLM5 at LoFi, MiniMax-M3 at HiFi2, plus the resharded TP=1/SP=32 grid-fill shape glm5_tp1
-# at LoFi (block-split, fullest causal). Each profiles one dispatch of its op with the real-time
+# at LoFi (block-split, fullest causal). Each profiles its op with the real-time
 # device profiler, reads the device kernel duration, computes
 # math_util = matmul FLOPs / (cores x device cycles x matmul peak), and asserts it within +/-
 # the per-case margin of the value measured on a Blackhole dev board. mm_flops is a thunk so the shape-derived
@@ -1178,7 +1179,7 @@ _MATH_UTIL_CASES = [
         "glm5",
         lambda device: run_indexer_sp7(device, 8),
         lambda: indexer_mm_flops(sp7_valid_tiles(), 8),
-        37.7,
+        38.4,
         "LoFi",
         0.04,
     ),
@@ -1186,7 +1187,7 @@ _MATH_UTIL_CASES = [
         "minimax_m3",
         run_indexer_m3,
         lambda: m3_valid_tiles() * (32 * 32) * (2 * M3_DIM),
-        43.5,
+        44.7,
         "HiFi2",
         INDEXER_PERF_MARGIN,
     ),
@@ -1216,7 +1217,7 @@ _MATH_UTIL_CASES = [
 def test_indexer_score_math_util(device, case_id, run_fn, mm_flops_thunk, expected_util, math_fidelity, margin):
     """Per-deployment matmul math utilization via real-time device program records, asserted within +/-
     the per-case margin: GLM5 / MiniMax-M3 at the deployed TP=4/SP=8, plus
-    glm5_tp1 at the resharded TP=1/SP=32 grid-fill shapes. Profiles one dispatch of the case's op
+    glm5_tp1 at the resharded TP=1/SP=32 grid-fill shapes. Profiles each case
     with the real-time device profiler and compares the achieved math_util to the expected value (measured on
     a BH dev board). Marked requires_host_iommu so the marker-selected IOMMU job runs it and broad non-IOMMU
     jobs exclude it; an inactive profiler here is therefore a regression -> fail."""
@@ -1225,8 +1226,12 @@ def test_indexer_score_math_util(device, case_id, run_fn, mm_flops_thunk, expect
         # profiler means it regressed on a sku that should have it -- fail (not skip), matching the sprint /
         # ring-joint perf checks.
         pytest.fail("Real-time profiler must be active for indexer_score perf checks (needs IOMMU)")
-    _, perf_record = profile_realtime_program(device, lambda: run_fn(device))
-    duration_ns = perf_record["duration_ns"]
+    # GLM5 ranged from 37.1% to 40.1% across 400 dispatches on eight P150s.
+    # Use the median to keep a single unusually fast or slow dispatch from deciding the gate.
+    samples = 9 if case_id == "glm5" else 1
+    duration_ns = statistics.median(
+        profile_realtime_program(device, lambda: run_fn(device))[1]["duration_ns"] for _ in range(samples)
+    )
     core_count = INDEXER_PERF_CORES
     peak = _MM_FLOPS_PER_CYCLE_PER_CORE[math_fidelity]
     cycles = duration_ns * _BH_CLOCK_GHZ

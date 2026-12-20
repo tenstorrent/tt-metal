@@ -756,17 +756,13 @@ inline void _calculate_sfpu_normalize_bcast_scalar_full_tile_(
     }
 }
 
-// ============================================================================
-// Pre-broadcast column-fill and normalisation stubs (unsupported on Quasar)
-// ============================================================================
-//
-// The pre-broadcast column-fill and fused normalisation helpers (sfpu_bcast_col_fill and
-// sfpu_*normalize_prebcast_col*) are not ported to Quasar. The Compute API keeps their entry
-// points on every arch; a kernel that calls one fails to build.
+[[gnu::error("sfpu_bcast_col_fill is not supported on Quasar")]] void sfpu_bcast_col_fill_is_not_supported_on_quasar();
+
+[[gnu::error("sfpu_{add,mul}_prebcast_col_block is not supported on Quasar")]] void
+sfpu_prebcast_col_block_is_not_supported_on_quasar();
+
 [[gnu::error("sfpu_*normalize_prebcast_col* is not supported on Quasar")]] void
 sfpu_normalize_prebcast_col_is_not_supported_on_quasar();
-
-[[gnu::error("sfpu_bcast_col_fill is not supported on Quasar")]] void sfpu_bcast_col_fill_is_not_supported_on_quasar();
 
 template <bool NEGATE = false>
 inline void _calculate_sfpu_bcast_col_fill_(
@@ -774,6 +770,14 @@ inline void _calculate_sfpu_bcast_col_fill_(
     [[maybe_unused]] const std::uint32_t unused_in1,
     [[maybe_unused]] const std::uint32_t unused_out) {
     sfpu_bcast_col_fill_is_not_supported_on_quasar();
+}
+
+template <BinaryOp BINOP>
+inline void _calculate_sfpu_prebcast_col_block_(
+    [[maybe_unused]] const std::uint32_t unused_in0,
+    [[maybe_unused]] const std::uint32_t num_tiles,
+    [[maybe_unused]] const std::uint32_t unused_out) {
+    sfpu_prebcast_col_block_is_not_supported_on_quasar();
 }
 
 inline void _calculate_sfpu_normalize_prebcast_col_full_tile_(

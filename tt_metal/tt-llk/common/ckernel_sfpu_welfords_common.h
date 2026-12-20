@@ -307,6 +307,8 @@ namespace sfpu
 {
 constexpr std::uint32_t WELFORD_SFPU_MEAN_TILE_OFFSET = 0;
 constexpr std::uint32_t WELFORD_SFPU_M2_TILE_OFFSET   = 64;
+// Width shards reuse the anchor slot after pass two. Keep both vectors in face 0 because only that face is transferred.
+constexpr std::uint32_t WELFORD_SFPU_COMPACT_M2_OFFSET = 4;
 
 /**
  * @brief Clears the previous Welford's mean and m2 stored in registers LREG4 and LREG5.
@@ -327,15 +329,21 @@ sfpi_inline void _clear_previous_mean_and_m2_()
  * Input tiles are transposed before these helpers run, so tile rows select
  * channels and the 32 spatial samples occupy vector lanes. Pass one keeps a
  * common anchor in LREG4 and accumulates `(x - anchor)` in LREG5, optionally
- * alternating with LREG6. `_two_pass_finish_shifted_mean_` replaces LREG4 with
- * the mean and clears LREG5/LREG6. Pass two accumulates `(x - mean)^2` in
- * LREG5/LREG6. LREG11 must retain its boot-time -1.0 value; callers must not
- * leave programmable constant register 11 clobbered before entering these helpers.
+ * alternating with LREG6. Both finishes clear LREG5/LREG6 for pass two.
  *
- * State spill helpers use two consecutive DST tiles: mean at raw offset 0 and
- * M2 at raw offset 64. The optional retained anchor uses the otherwise-unused
- * vector at mean-tile offset 4. Helpers that finalise to row or raw-face layout
- * consume reciprocal values as FP32 bit patterns to avoid runtime division.
+ * - @ref _two_pass_finish_shifted_mean_ leaves the full mean in LREG4, even when
+ *   it retains the anchor in LREG7. Use @ref _two_pass_update_rows_ to accumulate
+ *   `(x - mean)^2`.
+ * - @ref _two_pass_finish_mean_offset_ leaves the mean offset in LREG4 and the
+ *   anchor in LREG7. Use @ref _two_pass_accumulate_anchored_m2_tile_ to accumulate
+ *   `((x - anchor) - offset)^2`.
+ *
+ * Preserve the boot-time value of -1.0 in LREG11 throughout both passes.
+ *
+ * The standard spill stores the mean at raw offset 0, M2 at offset 64 in the
+ * next DST tile, and an optional anchor at offset 4. After pass two, the compact
+ * shard spill stores the mean offset at 0 and reuses the anchor slot at 4 for M2.
+ * Finalisers consume reciprocal values as FP32 bit patterns to avoid runtime division.
  */
 
 /** Accumulate one shifted input vector into the selected sum register. */
@@ -501,18 +509,27 @@ sfpi_inline void _two_pass_accumulate_m2_dual_block_()
  * Load and process the intersection of a tile row range with one four-row block.
  * @tparam accumulate_m2 Selects centred-M2 rather than shifted-sum accumulation.
  * @tparam dual_accumulator Enables the second sum or M2 dependency chain.
- * @tparam shifted_mean Marks the only supported pass-one mode.
+ * @tparam subtract_anchor Subtract the anchor for shifted sums or for M2 centred on a mean offset.
  * @tparam I Tile face-row index.
  * @tparam J Four-row block index within the face row.
  */
-template <bool accumulate_m2, bool dual_accumulator, bool shifted_mean, std::uint32_t I, std::uint32_t J>
+template <bool accumulate_m2, bool dual_accumulator, bool subtract_anchor, std::uint32_t I, std::uint32_t J>
 sfpi_inline void _two_pass_block_rows_(std::uint32_t start_row, std::uint32_t end_row)
 {
-    static_assert(accumulate_m2 || shifted_mean, "plain-sum accumulation is not a supported two-pass state");
+    static_assert(accumulate_m2 || subtract_anchor, "plain-sum accumulation is not a supported two-pass state");
     TWO_PASS_BLOCK_ROW_INTERSECTION(I, J);
     _welfords_load_block_<I, J>();
     if constexpr (accumulate_m2)
     {
+        if constexpr (subtract_anchor)
+        {
+            static_assert(dual_accumulator, "anchored M2 requires the dual accumulators");
+            // Subtract the shared anchor first. The dual-M2 helper then subtracts the shard's mean offset in LREG4.
+            TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG0, 0);
+            TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG1, ckernel::p_sfpu::LREG1, 0);
+            TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG2, ckernel::p_sfpu::LREG2, 0);
+            TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG3, ckernel::p_sfpu::LREG3, 0);
+        }
         if (first == 0 && last == 4)
         {
             if constexpr (dual_accumulator)
@@ -752,6 +769,61 @@ sfpi_inline void _two_pass_store_split_mean_var_to_dst_row_(std::uint32_t recipr
     TTI_SFPSTORE(ckernel::p_sfpu::LREG7, sfpi::SFPSTORE_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, WELFORD_SFPU_M2_TILE_OFFSET + offset3);
 }
 
+/**
+ * @brief Finish a shard's mean offset without rounding it back onto the common anchor.
+ *
+ * Uses LREG0 as scratch for the anchor. Leaves the mean offset in LREG4 and the anchor in LREG7.
+ * @param reciprocal_bits FP32 bit pattern for the reciprocal of the shard's sample count.
+ */
+sfpi_inline void _two_pass_finish_mean_offset_(std::uint32_t reciprocal_bits)
+{
+    TTI_SFPMOV(0, ckernel::p_sfpu::LREG4, ckernel::p_sfpu::LREG0, 0);
+    TTI_SFPLOADI(ckernel::p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_FLOATB, 0);
+    _two_pass_finish_shifted_mean_<true>(reciprocal_bits);
+    TTI_SFPMOV(0, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG7, 0);
+}
+
+/**
+ * @brief Accumulate squared residuals from the first num_rows rows using the anchor and mean offset.
+ * @note Call @ref _two_pass_finish_mean_offset_ before this pass. Do not pair this helper with
+ *       `_two_pass_finish_shifted_mean_<true, true>` because the anchor would be subtracted twice.
+ * @param num_rows Number of valid rows in the transposed tile (0 to 32).
+ */
+sfpi_inline void _two_pass_accumulate_anchored_m2_tile_(std::uint32_t num_rows)
+{
+    _two_pass_block_rows_<true, true, true, 0, 0>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 0, 1>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 0, 2>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 0, 3>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 1, 0>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 1, 1>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 1, 2>(0, num_rows);
+    _two_pass_block_rows_<true, true, true, 1, 3>(0, num_rows);
+}
+
+/**
+ * Fold one block's two accumulation chains (shifted sum or M2) into a running
+ * total at raw offset zero of the current scratch tile. The first block does
+ * not read scratch. The last leaves the total in LREG5 with LREG6 zero.
+ * LREG4 and LREG7 remain live across blocks.
+ */
+sfpi_inline void _two_pass_fold_accumulator_block_(bool first, bool last)
+{
+    TTI_SFPADD(ckernel::p_sfpu::LREG5, ckernel::p_sfpu::LCONST_1, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LREG5, 0);
+    TTI_SFPLOADI(ckernel::p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, 0);
+    if (!first)
+    {
+        TTI_SFPLOAD(ckernel::p_sfpu::LREG0, sfpi::SFPLOAD_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, 0);
+        TTI_SFPADD(ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LCONST_1, ckernel::p_sfpu::LREG5, ckernel::p_sfpu::LREG5, 0);
+        WELFORD_SFPU_ONLINE_HAZARD_NOP();
+    }
+    if (!last)
+    {
+        TTI_SFPSTORE(ckernel::p_sfpu::LREG5, sfpi::SFPSTORE_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, 0);
+        TTI_SFPLOADI(ckernel::p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, 0);
+    }
+}
+
 /** Store the retained LREG7 anchor at raw offset zero of the current DST tile. */
 sfpi_inline void _two_pass_store_anchor_to_dst_()
 {
@@ -789,20 +861,29 @@ sfpi_inline void _two_pass_clear_stats_()
 }
 
 /**
- * Spill the current mean/M2 state to two consecutive DST tiles.
+ * @brief Spill the current mean/M2 state to DST.
  * @tparam dual_m2 Whether LREG6 must be folded into LREG5 before the spill.
+ * @tparam compact Store M2 in the mean tile's anchor slot instead of the following tile.
  */
-template <bool dual_m2>
+template <bool dual_m2, bool compact = false>
 sfpi_inline void _two_pass_store_mean_m2_to_dst_()
 {
+    constexpr auto m2_offset = compact ? WELFORD_SFPU_COMPACT_M2_OFFSET : WELFORD_SFPU_M2_TILE_OFFSET;
     if constexpr (dual_m2)
     {
         TTI_SFPADD(ckernel::p_sfpu::LREG5, ckernel::p_sfpu::LCONST_1, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LREG5, 0);
         WELFORD_SFPU_ONLINE_HAZARD_NOP();
     }
     TTI_SFPSTORE(ckernel::p_sfpu::LREG4, sfpi::SFPSTORE_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, WELFORD_SFPU_MEAN_TILE_OFFSET);
-    TTI_SFPSTORE(ckernel::p_sfpu::LREG5, sfpi::SFPSTORE_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, WELFORD_SFPU_M2_TILE_OFFSET);
+    TTI_SFPSTORE(ckernel::p_sfpu::LREG5, sfpi::SFPSTORE_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, m2_offset);
     TTI_SFPLOADI(ckernel::p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, 0);
+}
+
+/** @brief Restore a single tile's mean offset and M2 vectors to LREG4 and LREG5. */
+sfpi_inline void _two_pass_load_compact_state_()
+{
+    TTI_SFPLOAD(ckernel::p_sfpu::LREG4, sfpi::SFPLOAD_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, WELFORD_SFPU_MEAN_TILE_OFFSET);
+    TTI_SFPLOAD(ckernel::p_sfpu::LREG5, sfpi::SFPLOAD_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, WELFORD_SFPU_COMPACT_M2_OFFSET);
 }
 
 /**
@@ -846,7 +927,9 @@ sfpi_inline void _two_pass_combine_block_to_dst_(std::uint32_t total_reciprocal_
     TTI_SFPMAD(ckernel::p_sfpu::LREG11 /* -1 */, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG4, ckernel::p_sfpu::LREG7, 0);
     TTI_SFPADD(ckernel::p_sfpu::LREG1, ckernel::p_sfpu::LCONST_1, ckernel::p_sfpu::LREG5, ckernel::p_sfpu::LREG5, 0);
     TTI_SFPMAD(ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG2, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG4, 0);
-    TTI_SFPMAD(ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LCONST_0, ckernel::p_sfpu::LREG7, 0);
+    // Apply the population weight before squaring so a small delta does not flush
+    // to zero when its weighted contribution to M2 is a normal FP32 value.
+    TTI_SFPMUL(ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG3, ckernel::p_sfpu::LCONST_0, ckernel::p_sfpu::LREG3, 0);
     TTI_SFPSTORE(ckernel::p_sfpu::LREG4, sfpi::SFPSTORE_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, WELFORD_SFPU_MEAN_TILE_OFFSET);
     TTI_SFPMUL(ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG3, ckernel::p_sfpu::LCONST_0, ckernel::p_sfpu::LREG7, 0);
     TTI_SFPLOADI(ckernel::p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, 0);
