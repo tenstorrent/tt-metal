@@ -63,7 +63,8 @@ void bind_scatter_add(nb::module_& mod) {
         Adds the values of `src` into a copy of `input` along dimension `dim`. Each value of `src` at a position that
         `index` covers is added to the same position of the output, except along `dim`, where the position is the value
         of `index` there. Values that go to the same position all add up. For a 3D tensor and `dim` 1,
-        ``output[i][index[i][j][k]][k] += src[i][j][k]``.
+        ``output[i][index[i][j][k]][k] += src[i][j][k]``. If `input` has no elements or ``index.shape[dim]`` is 0,
+        returns `input` itself, without copying it or applying `memory_config`.
 
         `input`, `index` and `src` must have the same rank. In every dimension, `index` must be no larger than `src`,
         and in every dimension other than `dim`, no larger than `input`. Each index value must be in
@@ -74,14 +75,14 @@ void bind_scatter_add(nb::module_& mod) {
             input (ttnn.Tensor): the input tensor to scatter values onto, on device.
             dim (int): the dimension to scatter along, in ``[-rank, rank)`` for the input's rank.
             index (ttnn.Tensor): the tensor specifying indices where values from the source tensor must go to, on device.
-            src (ttnn.Tensor): the tensor containing the source values to be scattered onto input, on device, with the input's dtype.
+            src (ttnn.Tensor): the tensor containing the source values to be scattered onto input, on device, with the input's dtype, or ``BFLOAT8_B`` with a ``BFLOAT16`` input and ``BFLOAT16`` with a ``BFLOAT8_B`` input.
 
         Keyword Args:
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the output tensor. Defaults to `None`, which uses the input's memory configuration.
             sub_core_grids (ttnn.CoreRangeSet, optional): specifies which cores scatter should run on. Defaults to `None`.
 
         Returns:
-            ttnn.Tensor: the output tensor with scattered values, with the input's shape, dtype and layout.
+            ttnn.Tensor: the output tensor with scattered values, with the input's shape, dtype and layout, except that the dtype is ``BFLOAT16`` for a ``BFLOAT8_B`` input.
 
         Note:
             Supported dtypes and layouts for input and source tensor values:
@@ -95,6 +96,8 @@ void bind_scatter_add(nb::module_& mod) {
                   - TILE, ROW_MAJOR
                 * - FLOAT32, UINT8
                   - ROW_MAJOR
+                * - BFLOAT8_B
+                  - TILE
 
             Supported dtypes and layouts for index tensor values:
 
@@ -106,7 +109,12 @@ void bind_scatter_add(nb::module_& mod) {
                 * - INT32, UINT32, UINT16, UINT8
                   - TILE, ROW_MAJOR
 
-            ``BFLOAT16`` input and source values in TILE layout must not be NaN, and ``-0.0`` can come out as ``0.0``.
+            ``BFLOAT16`` and ``BFLOAT8_B`` input and source values in TILE layout must not be NaN, and ``-0.0`` can come
+            out as ``0.0``. With a TILE input, this also holds for a ROW_MAJOR source.
+
+            On Quasar, input and source values can't be ``BFLOAT8_B``; ``UINT32`` and ``UINT16`` input and source
+            values, and ``UINT32`` index values, must be in ROW_MAJOR layout; and when `dim` isn't the last dimension,
+            no input, source or index values can be ``UINT32`` or ``UINT16``.
 
         Memory Support:
             - Interleaved: DRAM and L1
