@@ -122,8 +122,8 @@ def _vector_mode_for_tile(tile_dimensions):
     if tile_elements == MAX_TILE_ELEMENTS:
         return VectorMode.RC
     assert tile_elements <= MAX_TILE_ELEMENTS // MAX_NUM_FACES, (
-        f"{tile_dimensions} tiles are not swept: the kernel's TensorShape maps two "
-        "16-row faces to 16x32 only"
+        f"{tile_dimensions} tiles are not swept: a narrow tile must fit one SFPU face under "
+        f"VectorMode.None_ (at most {MAX_TILE_ELEMENTS // MAX_NUM_FACES} datums)"
     )
     return VectorMode.None_
 
@@ -287,7 +287,7 @@ def _run_sfpu_binary_llk_golden(
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A * num_blocks),
-            NUM_FACES(num_faces),
+            NUM_FACES(num_faces, num_faces, num_faces),
             TEST_FACE_DIMS(tile_shape.face_r_dim),
             DEST_INDEX(0),
             SFPU_TILE_INDICES(src0_idx, src1_idx, dst_idx),
@@ -1082,6 +1082,35 @@ def test_add_compute_api_kernel_quasar(mathop, formats, dest_acc):
         prepare_stimuli=_prepare_float_stimuli,
         format_variant=format_variant,
         compute_api_kernels=True,
+    )
+
+
+# The tile-size perf ids time ADD through calculate_sfpu_binary as well, so it gets a golden check on those tiles.
+@pytest.mark.quasar
+@parametrize(
+    formats=TILE_SIZE_SWEEP["formats"],
+    dest_acc=TILE_SIZE_SWEEP["dest_acc"],
+    tile_dimensions=TILE_SIZE_SWEEP["tile_dimensions"],
+)
+def test_add_compute_api_kernel_tile_sizes_quasar(formats, dest_acc, tile_dimensions):
+    """Float ADD through calculate_sfpu_binary on the tiles narrower than 32x32 the tile-size perf ids time."""
+    format_variant = resolve_quasar_sfpu_variant(
+        MathOperation.SfpuElwadd, formats, dest_acc, unpack_to_dest=False
+    )
+    assert (
+        format_variant is not None
+    ), f"no Quasar SFPU datacopy route for {formats} dest_acc={dest_acc}"
+    _run_sfpu_binary_llk_golden(
+        formats,
+        dest_acc,
+        DEFAULT_SFPU_BINARY_TILE_INDICES,
+        MathOperation.SfpuElwadd,
+        prepare_stimuli=lambda f, dims, s0, s1, op: _prepare_float_stimuli(
+            f, dims, s0, s1, op, tile_dimensions=tile_dimensions
+        ),
+        format_variant=format_variant,
+        compute_api_kernels=True,
+        tile_dimensions=tile_dimensions,
     )
 
 
