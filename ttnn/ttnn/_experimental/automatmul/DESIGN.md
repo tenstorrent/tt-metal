@@ -17314,6 +17314,41 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
   - **Offline variants (ev.py over the 659 measured moves; unmeasured = a PK configuration 298614 / 298615 did not run):**
     PK_DOOR 75 overs + 164 unmeasured; PK_D8 83 + 228; PK_NBMIN=3 83 + 147; XP_KEEP 72 + 34; all four 37 + 314. No
     variant reaches the bar on the measured moves, so none is the default (§4 TINY15-1).
+- **TINY16 (2026-12-20, same branch; tools `scratchpad/tiny16`): PK narrowed to where its compute binds; PK_DOOR and PK_D8
+  default; NAT25 merged. RESULTS PENDING (Galaxy ABBA below).**
+  - **Galaxy 298801 (bh-glx-110-a09u02, tree 180ef29ebe0; scratchpad/tiny16/r298801): test_automatmul_tiny 230 / 230,
+    test_automatmul_1d 82 / 82; forced PK timed variants, two passes (spread <= 0.31 %).** Sustained us by pcn / ibw /
+    subblock: A (M40 K4096 N16384 bf8 HiFi2 th16): p11 i1 1x1 226.0; i2 1x1 177.6; i4 1x1 170.9; i8 1x1 182.5; p12 i2 1x2 /
+    1x3 / 1x4 177.2 / 177.2 / 177.0; p12 i4 1x4 169.3; p10 i2 1x2 / 1x5 173.9 / 173.7. B (M40 K1024 N16384 bf16 HiFi4 th8):
+    p11 i1 / i2 / i4 1x1 81.9 / 81.3 / 85.1; p12 i1 1x2 / 1x4 80.6 / 80.6; p12 i2 1x4 82.2. C (M64 K4096 N8192 bf4 LoFi
+    th16, pcn 6): i2 / i4 / i8 1x1 72.3 / 69.0 / 68.1; i4 1x2 / 1x3 68.1 / 68.2; i8 1x3 67.4. **The 1 x 1 compute term
+    TINY15 suspected (mechanism (2)) is refuted:** at ibw >= 2 the time is flat in the subblock shape (1 x 1 = 1 x 4 within
+    0.3 %, priced 26 % apart in compute) and in pcn 10-12, and A / B scale with the weight's bytes (time ratio 2.10-2.18,
+    bytes 71.3 / 33.5 MB = 2.13): the call runs at its il weight read, ~405-415 GB/s, against a price of ~455-470 GB/s
+    (price / measured 0.86-0.92 there; BANDS P1c3k1 measured 451 GB/s on cell A's shape, 158.0 us). So PK's under-price in
+    the N 16384 class is the 1D il read floor (not priced closer here: it is the same read in every 1D plan, §4 TINY16-1),
+    and the subblock / pair price needs no new term (NAT25's 1 x 1 HiFi form, merged below, is the pair price used).
+  - **Rule (cost1d simulate, PK candidates; hook PK_CB=0 off, s = the sender chain only).** PK is offered only where its
+    compute binds: its block t_blk >= the sender's serial chain (issue + multicast + flag; 298736: the sender-bound
+    two-block cells) and >= the il read of its block (Rb / nb). PK's gain is its compute (32-row tiles); where the sender or
+    the weight read binds, PK does not speed the call up and its price there is the one that measured under (TINY13b-1), so
+    the th-row 1D or BANDS keeps the call. PK_DOOR (the door share on PK's sender) and PK_D8 (d <= 8) are on by default
+    (hooks PK_DOOR=0 / PK_D8=0). Offline over the 659 moves 298614 / 298615 measured: 0 overs among those that stay; c_m40
+    K3072 N4096 falls to the 8-row tt 1D p2i6 (TINY14 measured 0.845 of tt), K1024 N16384 to the 8-row tt 1D p8i2.
+  - **NAT25 merged (12767c1d38f).** Its 1 x 1 HiFi pair (max(unpack + 9, MVMUL) + call) and the DRAM output's write
+    requests in the TDP activity reach cost1d; the merge counts PK's writer requests as its th-row pages (pk_mt x Nt, two
+    writes each at th 8). It moves 81 of the 454 grid moves' new picks; the hooks 2D_P1X1=1, WREQ=0 reproduce the branch
+    before the merge bit for bit (grid 2007 picks and prices), so the ABBA times both (role pre25).
+  - **BANDS: the spill window's pack overlapped (BND1's mechanism A, Galaxy 298815 zones; cost_bands C::spill_pack_win).**
+    In the spill loop the pack of subblock s runs on the other Dst half while subblock s + 1's math runs: the subblock
+    period is its math plus the Dst handoff C_PACK_HO 69 cycles (math -> period 348 -> 410, 1523 -> 1595, 2440 -> 2506,
+    1691 -> 1767: 62 / 72 / 66 / 76; bf4 / bf8 / bf16, 8 / 16-row, 1 x 6 - 1 x 8 subblocks) plus whatever of the pack the
+    math does not cover; the head and TINY15 priced the pack serially after the math. In closed(), the BANDS_SIM loop and
+    lower_bound, only in the cross re-price on th-row tiles (TINY12's scope; the BANDS walk keeps its head pricing);
+    hook BANDS_PO=0: serial. BANDS re-price / measured over the 659 j2 cells (head BANDS plans): median 1.046 -> 1.041, p10
+    0.974 -> 0.966, p90 1.105 -> 1.098, max 1.269 -> 1.194. Grid: 9 picks move (7 back to the head's BANDS pick, 2 new
+    BANDS -> PK moves: g_t8_m40_k512_n4096_bf4, g_t16_m64_k4096_n16384_bf8). BND1's mechanism B (bf4 LoFi 8-row math per
+    subblock ~226 + ~5 a pair against 16 + 16.4 priced; b6 an exception) is not priced (it binds none of these moves).
 
 ### 2.103 PK: 8 / 16-row calls computed on 32-row tiles in the 1D program (TINY13b, 2026-12-20)
 
@@ -17365,6 +17400,12 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
 
 
 ## 4. Open questions and known gaps
+- **TINY16-1 (2026-12-20, §2.97 TINY16): the 1D il weight read's floor at N 16384 is priced ~10-15 % fast.** Galaxy
+  298801: PK 1D calls at Nt 512, pcn 10-12 (43-52 readers) run at ~405-415 GB/s of weight, flat in subblock and pcn and
+  proportional to the bytes; the price's read floor (the busiest bank's tiles at CH_GBPS, the door floor, the link) is
+  ~455-506 GB/s there; BANDS on the same shape measured 451. PK is now offered only where its compute binds above that read
+  (§2.97 TINY16), so no PK pick depends on it; the th-row and 32-row 1D at this read floor are priced by the same term.
+  Next: a zone / probe of the 1D il read at N 16384 (per-door rate on NoC0 alone vs BANDS' doors).
 - **TINY15-1 (2026-12-20, §2.97 TINY15): PK vs BANDS is mispriced on both sides.** PK: the door share on its read
   (hook PK_DOOR), the 1 x 1 subblock at ibw 1-2 (~30 cycles a subblock unpriced, 32-row compute), deep il blocks
   (PK_D8); BANDS (head price): bf4 / large-N c3k1 plans priced 1.2-2.1x their measured time. Next: a zone or probe of

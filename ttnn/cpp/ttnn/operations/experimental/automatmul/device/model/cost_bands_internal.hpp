@@ -212,6 +212,23 @@ inline constexpr double C_COPY_ACC = 16.0 + C_COPY + C_PACK_ACC;
 inline double pack_acc_cycles(uint32_t th) {
     return !hw::tiny_pair_on() ? C_PACK_ACC : (th <= 8 ? 18.8 : (th <= 16 ? 26.1 : C_PACK_ACC));  // (TINY10 hook TINY_PAIR=0)
 }
+// TINY16 (DESIGN.md 2.97 TINY16, from BND1's Galaxy 298815 zones): in the spill loop the pack of subblock s runs after its
+// commit on the other Dst half while subblock s + 1's math runs, so a window's pack is hidden behind the math: the
+// subblock period is its math plus the Dst handoff C_PACK_HO (measured math -> period 348 -> 410, 1523 -> 1595, 2440 ->
+// 2506, 1691 -> 1767 cycles: 62 / 72 / 66 / 76, mean 69; bf4 / bf8 / bf16, 8 / 16-row, 1 x 6 - 1 x 8 subblocks), plus
+// whatever of the pack the math does not cover. Applied in the cross re-price on th-row tiles (TINY12's scope, where
+// the pack and pair terms were measured); the BANDS walk (head scope) keeps the serial pack. Debug hook BANDS_PO=0: the
+// serial pack (A / B only). psub: the subblock's pack (its tiles x pack_acc_cycles), msub: its math in the window
+inline constexpr double C_PACK_HO = 69.0;
+bool pack_overlap(uint32_t th);
+inline double spill_pack_win(uint32_t th, uint32_t m_r, uint32_t wd, uint32_t sbh, uint32_t sbw, double msub) {
+    if (!pack_overlap(th)) {
+        return double(int64_t(m_r) * wd) * pack_acc_cycles(th);
+    }
+    const double nsub = double(m_r / sbh) * double(wd / sbw);
+    const double psub = double(sbh * sbw) * pack_acc_cycles(th);
+    return nsub * (C_PACK_HO + std::max(0.0, psub - msub));
+}
 // NAT: a fused bias reads one more tile per output tile (the bias row into SrcB): the SrcA unpack time of a tile,
 // 16 cycles (mm_fast.h, measured for the weight tiles of any format) [A: the SrcB unpack of a bf16 tile taken equal]
 // DESIGN §2.24 (NAT).

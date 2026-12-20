@@ -57,6 +57,12 @@
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
+// TINY16 (DESIGN.md 2.97 TINY16, C::spill_pack_win): the spill window's pack overlapped with the next subblock's math,
+// in the cross re-price on th-row tiles only (not in the BANDS walk's head scope; off with TINY_PAIR=0); hook BANDS_PO=0
+bool C::pack_overlap(uint32_t th) {
+    return !hw::bands_head_scope() && hw::bands_xreprice(th) && hw::tiny_pair_on() && debug::get_or("BANDS_PO", "1") != "0";
+}
+
 
 
 namespace {
@@ -1346,7 +1352,10 @@ void Sim::closed() {
             blk_c[wd] =
                 double(int64_t(kb) * m_r * wd) * hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)) +
                 C::C_BLK_NOC;
-            pack_c[wd] = spill ? double(int64_t(m_r) * wd) * C::pack_acc_cycles(th) : 0.0;
+            pack_c[wd] = spill ? C::spill_pack_win(th, m_r, wd, sbh, sbw,
+                                                   double(int64_t(step) * kb * sbh * sbw) *
+                                                       hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)))
+                               : 0.0;  // (TINY16: the pack overlapped)
         }
     }
     // ---- weight chains, one per reader class
@@ -1985,6 +1994,7 @@ std::tuple<double, double, Detail> Sim::run() {
     }
     const double stretch = t_bank > 0 ? std::max(1.0, t_link / t_bank) : 1.0;
     std::map<uint32_t, double> cyc_pair;
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> sub_hw;  // (TINY16: the subblock of a width)
     auto pair_cyc = [&](uint32_t wd) {
         auto it = cyc_pair.find(wd);
         if (it != cyc_pair.end()) {
@@ -2008,6 +2018,7 @@ std::tuple<double, double, Detail> Sim::run() {
             sbh = m_r;
             sbw = wd;
         }
+        sub_hw[wd] = {sbh, sbw};
         return cyc_pair[wd] = hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w));
     };
     all_members = pl.member_order;
@@ -2172,7 +2183,9 @@ std::tuple<double, double, Detail> Sim::run() {
     for (const auto& [m, wd] : pl.member_w) {
         if (!blk_cyc.contains(wd)) {
             blk_cyc[wd] = double(int64_t(kb) * m_r * wd) * pair_cyc(wd) + C::C_BLK_NOC;
-            pack[wd] = spill ? double(int64_t(m_r) * wd) * C::pack_acc_cycles(th) : 0.0;
+            const auto [sbh, sbw] = sub_hw.at(wd);
+            pack[wd] = spill ? C::spill_pack_win(th, m_r, wd, sbh, sbw, double(int64_t(step) * kb * sbh * sbw) * pair_cyc(wd))
+                             : 0.0;  // (TINY16: the pack overlapped)
         }
     }
     for (uint32_t b0 = 0; b0 < NB; b0 += step) {
@@ -2574,7 +2587,10 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
         double cyc = double(int64_t(NB) * kb * m_r * wd) *
                          hw::mm_pair_cycles(pl.th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)) +
                      NB * C::C_BLK_NOC;
-        cyc += double(nwin * m_r * wd) * C::pack_acc_cycles(pl.th);
+        // (TINY16: the pack overlapped; full KCB windows: a lower bound for a shorter last window)
+        cyc += double(nwin) * C::spill_pack_win(pl.th, m_r, wd, sbh, sbw,
+                                                double(int64_t(KCB) * kb * sbh * sbw) *
+                                                    hw::mm_pair_cycles(pl.th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)));
         comp_max = std::max(comp_max, cyc);
         busy += tiny_busy(w, pl.th, cyc, double(int64_t(NB) * kb * m_r * wd), clk::sub_class(sbh, sbw));  // (NAT14: as the estimate's)
         const auto bi = pl.member_of.at(m).second;
