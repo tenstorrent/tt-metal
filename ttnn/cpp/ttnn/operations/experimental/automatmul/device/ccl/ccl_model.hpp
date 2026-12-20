@@ -34,6 +34,11 @@ namespace ttnn::experimental::prim::automatmul::ccl {
 inline constexpr uint32_t N = 4;  // dies on the ring
 inline constexpr uint32_t ILV = 2;
 inline constexpr uint32_t SEGK_MIN_PKTS = 48;
+// GCL12 (DESIGN.md 2.100): forwarding per K block on a 2D torus ring: each forwarded segment of a K block waits for its
+// upstream segment's last packet (the flushed increment, a hop, the first read): us per forwarded segment start at
+// F_LOOP_GHZ [M] (zone stamps 298182, l70_ff2 bf16 S 1024, ring of 4: the longest gather span 112.1 us per K block
+// against 105.7 per chunk, 7 K blocks)
+inline constexpr double FWD_BUBBLE_US = 0.9;
 inline constexpr uint32_t GATE_BASE = 4, RS_GATE = 4, RS_CB = 8, STASH_CB = 12, RS1_MIN_BLOCKS = 4;
 // KRN (DESIGN.md 2.41): the 2D writers' fence scratch under XRS_SIG (ccl_program.cpp program_2d)
 inline constexpr uint32_t FENCE_CB = 13;
@@ -301,6 +306,9 @@ struct AgPrice {
     std::optional<Plan2D> plan;
     uint32_t tpp = 2;
     bool mc = false;  // GCL7 (DESIGN.md 2.83): the fused path's gather is the multicast one
+    // GCL12 (DESIGN.md 2.100): the store-and-forward gather's forwarding granularity where price_ag chose it (0: per K
+    // block, 1: per chunk); -1: Spec's packet-count rule (SEGK_MIN_PKTS)
+    int segk = -1;
 };
 // ring nullptr: offline (T_PKT_US); else the FusedAG placement's packet time (choose_workers with the XAG_* loops)
 AgPrice price_ag(

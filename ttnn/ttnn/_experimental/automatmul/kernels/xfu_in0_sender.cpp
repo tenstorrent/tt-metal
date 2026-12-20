@@ -246,13 +246,19 @@ void kernel_main() {
             const uint32_t wl = h == h0 ? p0 - h0 * ibw : 0;
             const uint32_t wh = (h + 1) * ibw <= p1 ? ibw : p1 - h * ibw;
             const uint32_t page = prow + wl;
-#if defined(XAG) && defined(XAG_PK4)
-            // GCL11 (DESIGN.md 2.100): G in 4-tile super-pages (xag_common.h XAG_PK4); the own slice is read from X
+#if defined(XAG) && (defined(XAG_PK4) || defined(XAG_PK2))
+            // GCL11 (DESIGN.md 2.100): G in 4-tile super-pages (xag_common.h XAG_PK4); GCL12 (DESIGN.md 2.100): in
+            // 2-tile pages (XAG_PK2); the own slice is read from X
             if (!own) {
-                static_assert(IN0_DRAM == 1, "XAG_PK4: G in DRAM");
+                static_assert(IN0_DRAM == 1, "XAG_PK4 / XAG_PK2: G in DRAM");
+#ifdef XAG_PK4
+                constexpr uint32_t PG = 4, PSH = 2;
+#else
+                constexpr uint32_t PG = 2, PSH = 1;
+#endif
                 for (uint32_t w = wl; w < wh; ++w) {
-                    const uint32_t pg = page + (w - wl), sp = pg >> 2;
-                    amm_dram_read(get_noc_addr_from_bank_id<true>(sp & 7u, src_addr + (sp >> 3) * (4u * tb) + (pg & 3u) * tb),
+                    const uint32_t pg = page + (w - wl), sp = pg >> PSH;
+                    amm_dram_read(get_noc_addr_from_bank_id<true>(sp & 7u, src_addr + (sp >> 3) * (PG * tb) + (pg & (PG - 1)) * tb),
                                   dst, tb);
                     dst += tb;
                 }
