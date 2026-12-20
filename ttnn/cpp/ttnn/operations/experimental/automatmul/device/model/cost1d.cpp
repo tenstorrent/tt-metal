@@ -3770,9 +3770,11 @@ void par_for(size_t count, unsigned n, F&& body) {
     std::mutex mu;
     const bool fab = fabric_bit();  // FAB: the caller's fabric bit (thread-local) on every worker
     const auto mdl = clk::model_ptr();  // CAL: the caller's clock model (thread-local) on every worker
+    const uint32_t atb = c2::t_atb;      // NAT26: the caller's activation tile bytes (thread-local) on every worker
     auto wk = [&] {
         const FabricScope fab_scope(fab);
         const clk::ModelScope clk_scope(mdl);
+        const c2::AtbScope atb_scope(atb);
         for (;;) {
             const size_t j = nx.fetch_add(1);
             if (j >= count) {
@@ -4202,6 +4204,10 @@ bool enabled() {
 
 std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std::optional<uint32_t> cb_room,
                            uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool w_interleaved) {
+    // NAT26 (DESIGN.md 2.99.5): the 1D price keeps MB-1a's 1x1 table at every fidelity (pair_cycles without the
+    // activation: the HiFi re-unpack form is measured on 2D programs only; 1D 1x1 vs 1x4 at HiFi is unmeasured, and
+    // trb_n2k's 1D ibw 32 / 16 close call measured +4 % against the form's pick, Galaxy 298868)
+    const c2::AtbScope atb_1d(0);
     const int64_t Mt = cdiv(M, 32);
     if (!(mt_min(w, epi.tra || epi.rm) <= Mt && Mt <= MT_MAX) || w.Kt < 1) {
         return std::nullopt;

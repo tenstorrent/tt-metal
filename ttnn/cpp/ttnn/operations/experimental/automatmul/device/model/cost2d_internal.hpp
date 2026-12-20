@@ -15,6 +15,17 @@
 
 namespace ttnn::experimental::prim::automatmul::cost2d::internal {
 
+// NAT26 (DESIGN.md 2.99.5): the call's activation bytes per 32-row tile, for the one-column subblock's re-unpack in
+// pair_cycles (thread-local: set by Planner::plan and cost2d::plan, carried to par_for's workers; 0 = unknown: the
+// MB-1a table as before)
+inline thread_local uint32_t t_atb = 0;
+struct AtbScope {
+    uint32_t old;
+    explicit AtbScope(uint32_t atb) : old(t_atb) { t_atb = atb; }
+    ~AtbScope() { t_atb = old; }
+    AtbScope(const AtbScope&) = delete;
+    AtbScope& operator=(const AtbScope&) = delete;
+};
 double reload_cycles(int64_t tiles, bool dst16 = false);  // ISR-7 dst16: bf16 partials
 // fixed cycles per K block by subblock size (nb > 2: FASTBLK; power: the TDP activity's cycles)
 double c_blk(int64_t tiles_per_sub, int64_t nb, bool power);

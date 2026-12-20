@@ -21,6 +21,7 @@
 #include "../amm_debug.hpp"
 #include "../amm_guard.hpp"
 #include "../amm_hw.hpp"
+#include "cost2d_internal.hpp"
 #include "../amm_lock_scheme.hpp"
 #include "call_path.hpp"
 #include "../bands/bands_geometry.hpp"
@@ -445,6 +446,8 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
 
 std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     uint32_t M, std::optional<uint32_t> th, const Force& force, bool in_l1, bool out_l1) {
+    // NAT26 (DESIGN.md 2.99.5): the activation's 32-row tile bytes for the one-column subblock's re-unpack (pair_cycles)
+    const cost2d::internal::AtbScope atb_scope(hw::dt_tile_bytes(epi_.idt, 32));
     const std::string* fs = std::get_if<std::string>(&force);
     const uint32_t* fP = std::get_if<uint32_t>(&force);
     const bool fnone = std::holds_alternative<std::monostate>(force);

@@ -370,6 +370,15 @@ double blk_compute_cycles(const std::string& dtype, int64_t pairs, double cyc, i
 // 1x1 subblocks: the 1x4 pair cost + the measured in-place extra of a 1x1 over a 1x4 subblock per (dtype, fid)
 // (Measured: MEAS_cp s2 MB-1a), with the per-block cost moved out of that difference over MB-1a's 32 x kdepth pairs
 // (register: the normalisation, [D]). Other shapes: mm_pair_cycles.
+bool hifi1x1_on() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("HIFI1X1", "") != "0";
+        gen = g;
+    }
+    return on;
+}
 double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
                    int64_t kdepth, bool mmb, int64_t tw) {
     if (mmb) {  // NWT R2: the 1x1 table below was measured on the row loop's binaries; matmul_block is priced as such
@@ -378,6 +387,19 @@ double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::
     static const std::map<std::pair<std::string, std::string>, double> m1x1{
         {{"bf8", "LoFi"}, 10.69}, {{"bf4", "LoFi"}, 6.26},   {{"bf8", "HiFi2"}, 3.46},
         {{"bf16", "HiFi2"}, 3.32}, {{"bf16", "HiFi4"}, 3.14}, {{"bf8", "HiFi4"}, 3.27}};
+    // NAT26 (DESIGN.md 2.99.5): at HiFi2 / HiFi4 a 1x1 subblock is its unpack chain or its MVMUL, whichever binds, + the
+    // call: the weight tile's unpack (16 / 17) + the activation tile's re-unpack on every pair (one column: no reuse),
+    // against the MVMUL's 16 x phases. The re-unpack: 9 (probe p5, mm_pair_cycles; MEAS_cp s7 4.5-11.9 by format) for a
+    // 16-bit or block-float activation, hidden under the HiFi MVMUL (32 / 64 >= 17 + 11.9); 24 for an fp32 activation
+    // (a 4 KB tile): Galaxy 298869 dt_dn / dt_up fp32 activations, tiled pc 3,7 / 3,13 ibw 16, 1x1 - 1x4 = +8.9 / +9.6 /
+    // +7.7 / +8.5 cycles a pair at the floor clock (16 + 24 + 1 = 41 vs 32 + 0.25). bf16 / bf8 activations measured the
+    // 1x1 within -2.6..+1.3 % of the 1x4 (wl1, wl1bs, notra, tra, dt_dn_bf8, 298869), which MB-1a's HiFi extras (3.1-3.5
+    // a pair, +3 %) did not hold. LoFi keeps the table (MVMUL 16 < 25: the re-unpack binds, which the table carries).
+    // Debug hook HIFI1X1=0: the table at every fidelity (before NAT26). Unknown activation (t_atb 0): the table
+    if (sh * sw == 1 && tw == 32 && t_atb != 0 && phases(fid) > 1 && hifi1x1_on()) {
+        const double ua = w_tb >= 2048 ? 17.0 : 16.0, ure = t_atb >= 4096 ? 24.0 : 9.0;
+        return std::max(ua + ure, 16.0 * double(phases(fid))) + hw::C_SUB_CALL / double(std::max<int64_t>(1, kdepth));
+    }
     if (sh * sw == 1) {  // P7: the table looked up only for 1x1 subblocks, the last (dtype, fid) kept per thread
         thread_local std::string last_dt, last_fid;
         thread_local const double* last = nullptr;
@@ -1645,6 +1667,22 @@ double in0_shard_cap(double r0, const Io& io, int64_t pcm, int64_t ibw, int64_t 
 // an accumulating pack (43.3), a copy pass (59) and one more unpack (16), per pass 370 [A: BANDS-measured, the 2D
 // kernel's pass not measured; DESIGN §2.24 NAT]
 double bias_sub_cycles(double tiles) { return tiles * (43.3 + 59.0 + 16.0) + 370.0; }
+// NAT26 (DESIGN.md 2.99.5): the bias pass is on the compute pipeline's critical path, serial with the next subblock's
+// matmul: mm2d_compute (AMM_BIAS, last K block) packs the subblock to the scratch CB, waits for that pack
+// (tile_regs_wait / release, cb push / wait), unpacks it with the bias row and adds on the math thread, packs, and
+// re-inits the matmul, all before the next subblock's matmul starts. Priced as a pack-thread pass overlapping the later
+// subblocks' matmuls before (PRV-2), which made a 1x1 subblock's 3x more passes look free: Galaxy 298869 bias_m1024
+// tiled pc 3,13 ibw 15, 1x1 (39 passes) vs 1x4 rem 1 (12): +8.7 k / +12.6 k cycles at the floor (27 extra passes x 370 +
+// the same tiles: +10 k here). Debug hook BIAS_SER=0: the overlapped form (before)
+bool bias_serial() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("BIAS_SER", "") != "0";
+        gen = g;
+    }
+    return on;
+}
 // GCL5 (C9, DESIGN.md 2.76): one subblock's addcmul pass in mm2d_compute (AMM_TERN), from the same pieces: per tile the
 // pack of the sum to the scratch CB (43.3), the x b pass (a copy pass 59 with its second operand's unpack 16), a's
 // unpack in the dest-reuse add (16), with s != 1 one SFPU pass over the tile (HARDTANH's 210 [M]: a one-op SFPU pass,
@@ -3390,11 +3428,12 @@ std::pair<double, Terms> simulate(
     const double t_first = std::max(A0, B0_);
     const double last_start = C_end.back() - t_blk - reload;
     // NAT12: a math-thread epilogue (hw::act_cyc_arg < 0) holds the math thread per final subblock (per_sub)
-    const double per_sub = (t_blk + reload) / double(nsub) + tiles * hw::act_math_part(act_cyc) / fk;
+    const double b_ser = cfg.bias && bias_serial() ? bias_sub_cycles(tiles) / fk : 0.0;  // NAT26: on the math path
+    const double per_sub = (t_blk + reload) / double(nsub) + tiles * hw::act_math_part(act_cyc) / fk + b_ser;
     const double b_rdy = cfg.bias ? risc1 + bk.bias_lat : -std::numeric_limits<double>::infinity();  // PLN2 (PLN-2)
     double wr = std::max({risc1, b_rdy, last_start});
     const double p_act = tiles * hw::act_pack_part(act_cyc) / fk;
-    const double p_bias = (cfg.bias ? bias_sub_cycles(tiles) / fk : 0.0) + bk.tern_cyc / fk;  // (+ GCL5's pass)
+    const double p_bias = (cfg.bias && !bias_serial() ? bias_sub_cycles(tiles) / fk : 0.0) + bk.tern_cyc / fk;  // (+ GCL5's pass)
     double avail = last_start;
     for (int64_t j = 0; j < nsub; ++j) {
         avail = std::max({avail, last_start + double(j + 1) * per_sub, j == 0 ? b_rdy : avail}) + p_act + p_bias;
@@ -3842,9 +3881,10 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     // then the row's untilize on the compute pipeline); the writer takes a unit when its untilize is done
     const double nsc = b.rm ? double(b.nsub) / double(b.rm_nsr) : 1.0;
     const double ns = b.rm ? double(b.rm_nsr) : double(b.nsub);
-    const double per_sub = (tb + b.reload) / ns + nsc * mth + b.rm_u;
-    const double pa = nsc * (b.tiles * hw::act_pack_part(act_cyc) / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0) +
-                             b.tern_cyc / fk);
+    const double bser = cfg.bias && bias_serial() ? nsc * bias_sub_cycles(b.tiles) / fk : 0.0;  // NAT26: math path
+    const double per_sub = (tb + b.reload) / ns + nsc * mth + b.rm_u + bser;
+    const double pa = nsc * (b.tiles * hw::act_pack_part(act_cyc) / fk +
+                             (cfg.bias && !bias_serial() ? bias_sub_cycles(b.tiles) / fk : 0.0) + b.tern_cyc / fk);
     // PLN2 (DESIGN.md 2.54, PLN-2): the bias tiles reach the cores bias_lat (blk_at) after the in1 sender's last block:
     // that block's delivery on the in1 chain, or after its slot frees (block nbt - 1 - nslot1 computed: at most
     // last_start - (nslot1 - 1) t_blk) and one read, multicast and flag; not after the last block's compute starts
@@ -3861,7 +3901,7 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
         b_rdy = std::max(b_rdy, t0 + L0 + b.tern_core_pg * tp);
     }
     auto avail = [&](double j) {
-        return std::max(last_start + std::max((j + 1) * per_sub + pa, per_sub + (j + 1) * pa), b_rdy + (j + 1) * pa);
+        return std::max(last_start + std::max((j + 1) * per_sub + pa, per_sub + (j + 1) * pa), b_rdy + (j + 1) * (pa + bser));
     };
     double wr = std::max(last_start, b_rdy) + ns * b.w;
     wr = std::max(wr, avail(0) + ns * b.w);
@@ -3930,9 +3970,11 @@ double simple_lb(const Blk& b, const Cfg& cfg, double act_cyc) {
     const double mth = b.tiles * hw::act_math_part(act_cyc) / fk;
     // NAT20: a row-major output's units (simple_span's): subblock rows, each with its untilize
     const double nsc = b.rm ? double(b.nsub) / double(b.rm_nsr) : 1.0;
-    const double ns = b.rm ? double(b.rm_nsr) : double(b.nsub), per_sub = (tb + rl) / ns + nsc * mth + b.rm_u;
-    const double pa = nsc * (b.tiles * hw::act_pack_part(act_cyc) / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0));
-    double tail = std::max(ns * (nsc * mth + b.rm_u) + pa + b.w, per_sub + pa + ns * b.w - tb - rl);
+    const double bser = cfg.bias && bias_serial() ? nsc * bias_sub_cycles(b.tiles) / fk : 0.0;  // NAT26: math path
+    const double ns = b.rm ? double(b.rm_nsr) : double(b.nsub), per_sub = (tb + rl) / ns + nsc * mth + b.rm_u + bser;
+    const double pa = nsc * (b.tiles * hw::act_pack_part(act_cyc) / fk +
+                             (cfg.bias && !bias_serial() ? bias_sub_cycles(b.tiles) / fk : 0.0));
+    double tail = std::max(ns * (nsc * mth + b.rm_u + bser) + pa + b.w, per_sub + pa + ns * b.w - tb - rl);
     if (b.out_door > 0.0) {
         tail = std::max(tail, per_sub + nsc * b.tiles * hw::act_pack_part(act_cyc) / fk + rm_door_tail(b, ns) - tb - rl);
     }
@@ -4291,7 +4333,8 @@ struct LbGrid {
         double bias_tail = 0.0;
         if (g.bias) {
             const double pb = bias_sub_cycles(double(sh * sw)), ns = double(nsub);
-            bias_tail = std::max(pb, ns * pb - (ns - 1.0) * (s.blk_cyc + s.rl_cyc) / ns);
+            // (NAT26: serial with the matmuls, every pass after its subblock's: ns pb, BIAS_SER=0 the overlap)
+            bias_tail = bias_serial() ? ns * pb : std::max(pb, ns * pb - (ns - 1.0) * (s.blk_cyc + s.rl_cyc) / ns);
         }
         s.comp_cyc = double(nob) * (double(nb) * s.blk_cyc + s.rl_cyc) + bias_tail;
         double w_cyc = w_cyc_of(sh * sw);
@@ -5925,6 +5968,7 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan(
     uint32_t K, uint32_t N, uint32_t M, const std::string& dtype, const std::string& fid, Io io,
     std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, std::optional<double> bound, double act_cyc,
     uint32_t m_mult, CandKw kw) {
+    const internal::AtbScope atb_scope(internal::t_atb ? internal::t_atb : kw.atb);  // NAT26: the 1x1 re-unpack's activation (Planner::plan's, else the collectives' 32-row kw.atb)
     const uint32_t nob = kw.nob, nobw = kw.nobw;
     kw.nob = 1;
     kw.nobw = 1;
