@@ -145,11 +145,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
         }
 
-        DataFormat math_format = static_cast<DataFormat>(formats.math);
-        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+        DataFormat math_format = static_cast<DataFormat>(MATH_SRC_A_FORMAT);
+        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, static_cast<DataFormat>(MATH_SRC_B_FORMAT));
 
         _llk_math_eltwise_binary_broadcast_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY>(
-            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape, ACC_TO_DEST);
+            static_cast<DataFormat>(MATH_SRC_A_FORMAT), static_cast<DataFormat>(MATH_SRC_B_FORMAT), tensor_shape, ACC_TO_DEST);
         PROFILER_SYNC();
     }
     {

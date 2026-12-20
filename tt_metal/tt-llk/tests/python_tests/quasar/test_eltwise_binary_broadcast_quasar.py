@@ -19,6 +19,8 @@ from helpers.golden_generators import (
 )
 from helpers.llk_params import (
     BroadcastType,
+    DestAccumulation,
+    DestSync,
     EltwiseBinaryReuseDestType,
     MathFidelity,
     MathOperation,
@@ -101,6 +103,21 @@ BROADCAST_TYPES = [
     BroadcastType.Row,
     BroadcastType.Scalar,
 ]
+
+
+@dataclass
+class MATH_SRC_FORMATS(TemplateParameter):
+    """``#define MATH_SRC_A_FORMAT`` and ``MATH_SRC_B_FORMAT``: the source register formats the math thread schedules the fidelity phases from. Equal (the test's math format) unless the two sources have different formats."""
+
+    mixed: bool
+
+    def convert_to_cpp(self) -> str:
+        a, b = (
+            ("formats.unpack_A_dst", "formats.unpack_B_dst")
+            if self.mixed
+            else ("formats.math", "formats.math")
+        )
+        return f"#define MATH_SRC_A_FORMAT {a}\n#define MATH_SRC_B_FORMAT {b}"
 
 
 @dataclass
@@ -230,7 +247,7 @@ def test_eltwise_binary_broadcast_quasar(
     src_A, tile_cnt_A, src_B, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_dimensions,
-        stimuli_format_B=formats.input_format,
+        stimuli_format_B=formats.input_format_B,
         input_dimensions_B=input_dimensions,
         spec_A=stimuli_spec,
         spec_B=stimuli_spec,
@@ -247,7 +264,7 @@ def test_eltwise_binary_broadcast_quasar(
         num_faces=num_faces,
         tile_cnt=tile_cnt_A,
         face_r_dim=tile_shape.face_r_dim,
-        input_format=formats.input_format,
+        input_format=formats.input_format_B,
     )
 
     generate_golden = get_golden_generator(EltwiseBinaryGolden)
@@ -255,7 +272,7 @@ def test_eltwise_binary_broadcast_quasar(
     input_format_B = (
         DataFormat.Float16_b
         if formats.input_format.is_mx_format()
-        else formats.input_format
+        else formats.input_format_B
     )
     golden_tensor = generate_golden(
         mathop,
@@ -284,6 +301,9 @@ def test_eltwise_binary_broadcast_quasar(
         # Broadcast never reuses Dest; recorded so the perf CSV matches the WH/BH column.
         REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
     ]
+    templates.append(
+        compile_only(MATH_SRC_FORMATS(formats.input_format_B != formats.input_format))
+    )
     if is_perf:
         templates.append(
             compile_only(
@@ -325,7 +345,7 @@ def test_eltwise_binary_broadcast_quasar(
             src_A,
             formats.input_format,
             src_B,
-            formats.input_format,
+            formats.input_format_B,
             formats.output_format,
             tile_count_A=tile_cnt_A,
             tile_count_B=tile_cnt_A,
@@ -382,3 +402,60 @@ def test_eltwise_binary_broadcast_quasar(
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32, DataFormat.Float32),
+    ],
+    dest_acc=[DestAccumulation.Yes],
+    mathop=[MathOperation.Elwmul],
+    broadcast_type=[BroadcastType.Column],
+    math_fidelity=[MathFidelity.HiFi3, MathFidelity.HiFi4],
+    dest_sync=[DestSync.Half],
+    unpack_to_dest=[False],
+    tile_dimensions=lambda formats, broadcast_type: binary_broadcast_tile_dimensions(
+        formats, broadcast_type, is_perf=False
+    ),
+    input_dimensions=runtime(
+        lambda dest_acc, dest_sync, tile_dimensions: binary_broadcast_input_dimensions(
+            dest_acc, dest_sync, tile_dimensions, is_perf=False
+        )[:2]
+    ),
+    acc_to_dest=lambda input_dimensions, tile_dimensions: binary_broadcast_acc_to_dest_modes(
+        input_dimensions, tile_dimensions
+    ),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_eltwise_binary_broadcast_mixed_formats_quasar(
+    formats,
+    dest_acc,
+    mathop,
+    broadcast_type,
+    math_fidelity,
+    dest_sync,
+    unpack_to_dest,
+    tile_dimensions,
+    input_dimensions,
+    acc_to_dest,
+    run_types,
+    loop_factor,
+):
+    """HiFi3 and HiFi4 column multiplies whose two sources have different register formats, so the schedule has two fidelity phases (a wide SrcA with a narrow SrcB, or the reverse with a phase step of two)."""
+    test_eltwise_binary_broadcast_quasar(
+        formats,
+        dest_acc,
+        mathop,
+        broadcast_type,
+        math_fidelity,
+        dest_sync,
+        unpack_to_dest,
+        tile_dimensions,
+        input_dimensions,
+        acc_to_dest,
+        run_types,
+        loop_factor,
+    )
