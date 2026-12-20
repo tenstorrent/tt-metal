@@ -114,7 +114,12 @@ prefills an empty `[THINK][/THINK]` block after the low-effort prompt,
 counted as two prompt tokens. For native reasoning set the top-level
 `reasoning_effort` to `low`, `high` or `max`. Use `max` for evaluation.
 Tool requests and assistant continuations retain native prompting.
-Generated reasoning consumes output tokens and can precede visible content.
+Generated reasoning consumes output tokens. With explicit reasoning effort,
+a request can reach its limit with no visible answer. Check the finish
+reason and content before using the result. For automatic parallel tools,
+validate each argument object before dispatch. The model can emit malformed
+JSON when the request leaves the schema unconstrained. See the
+[observed failures and FP32 checks](REPORT.md#release-limits-and-remaining-work).
 The default sampling values are temperature 1, top_p 1 and min_p 0.005.
 Eligible greedy and full-vocabulary requests use device sampling for
 the first token and decode. Structured responses, logprobs, penalties
