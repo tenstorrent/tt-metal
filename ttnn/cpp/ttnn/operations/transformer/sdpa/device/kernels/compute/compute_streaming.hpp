@@ -503,6 +503,61 @@ constexpr bool kSdpaFixedMaxStream = kSdpaFixedMaxInterleave;
 constexpr bool kSdpaFixedMaxStream = false;
 #endif
 
+// SDPAProgramConfig::math_exp_tiles: the math thread runs the exp of the first kSdpaFixedMaxMathExpTiles tiles of each
+// Q@K^T DEST block after its matmul, the pack thread the rest. Both threads then issue SFPU work, which shares one
+// set of LREGs: every exp batch and every exp init (they stage constants through LREG0) holds the SFPU mutex, released
+// once the SFPU is idle. No thread waits on anything else while it holds the mutex.
+#ifdef SDPA_FIXED_MAX_MATH_EXP
+constexpr uint32_t kSdpaFixedMaxMathExpTiles = kSdpaFixedMax ? SDPA_FIXED_MAX_MATH_EXP : 0;
+#else
+constexpr uint32_t kSdpaFixedMaxMathExpTiles = 0;
+#endif
+constexpr bool kSdpaSharedSfpu = kSdpaFixedMaxMathExpTiles > 0;
+
+// Issue on the thread that takes the SFPU (inside MATH() / PACK()).
+ALWI void sdpa_sfpu_acquire() { ckernel::t6_mutex_acquire(ckernel::mutex::SFPU); }
+ALWI void sdpa_sfpu_release() {
+    TTI_STALLWAIT(p_stall::STALL_SYNC, p_stall::WAIT_SFPU);
+    ckernel::t6_mutex_release(ckernel::mutex::SFPU);
+}
+
+#if defined(TRISC_MATH) && defined(ARCH_BLACKHOLE)
+// The pack thread's exp_packthread_tile<true, false, InputClamping::None, 32> (Blackhole calculate_exponential, one
+// whole tile) on the math thread. exp_init records a 32-entry replay image that repeats every 8 instructions; the
+// matmul records its own image at ckernel::math::replay_buf_offset (16), so this replays entries 0..15 four times
+// instead of 0..31 twice: the same instruction stream, hence the same results.
+inline void sdpa_exp_tile_math_body() {
+#ifdef DISABLE_SFPLOADMACRO
+    ckernel::sfpu::calculate_exponential<true, false, false, 32, false>();
+#else
+    static_assert(ckernel::math::replay_buf_offset >= 16, "the exp replays entries 0..15");
+    TTI_REPLAY(0, 16, 0, 0);
+    TTI_REPLAY(0, 16, 0, 0);
+    TTI_REPLAY(0, 16, 0, 0);
+    TTI_REPLAY(0, 16, 0, 0);
+    // Drain: the last two SHFT2s, as calculate_exponential's 32-iteration form.
+    TTI_SFPNOP;
+    TTI_SFPSHFT2(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+    TTI_SFPNOP;
+    TTI_SFPSHFT2(p_sfpu::LREG3, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+#endif
+}
+#endif
+
+// The exp of DEST tiles [0, num_tiles) on the math thread (between its matmul and tile_regs_commit). Blackhole only,
+// as score_bound.
+ALWI void sdpa_fixed_max_math_exp([[maybe_unused]] uint32_t num_tiles) {
+#if defined(TRISC_MATH) && defined(ARCH_BLACKHOLE)
+    sdpa_sfpu_acquire();
+    for (uint32_t i = 0; i < num_tiles; i++) {
+        _llk_math_eltwise_unary_sfpu_params_(sdpa_exp_tile_math_body, i, VectorMode::None);
+    }
+    sdpa_sfpu_release();
+#endif
+}
+
 // Tile index `idx` past a CB's read pointer, wrapped at the end of its FIFO (unpack thread; others unchanged): a row
 // of a streamed score FIFO can lie past the FIFO end when older rows are still unread.
 ALWI uint32_t sdpa_cb_front_index_wrapped([[maybe_unused]] uint32_t cb, uint32_t idx) {
@@ -541,6 +596,27 @@ ALWI void sdpa_fixed_max_exp_bias() {
     }
 }
 
+// math_exp_tiles: the exp init and bias on both threads, each under the SFPU mutex. The math thread's exp_init
+// records the replay image over entries 0..31; the step's first Q@K^T matmul init records its own over 16..31 after.
+template <uint32_t scale_fp32>
+ALWI void sdpa_fixed_max_shared_exp_init() {
+    PACK((sdpa_sfpu_acquire()));
+    exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+    sdpa_fixed_max_exp_bias();
+    PACK((sdpa_sfpu_release()));
+    MATH((sdpa_sfpu_acquire()));
+    exp_tile_init<true, scale_fp32, InputClamping::None>();
+    if constexpr (kSdpaFixedMax) {
+        [[maybe_unused]] constexpr float c = __builtin_bit_cast(float, kSdpaFixedMaxBits);
+        [[maybe_unused]] constexpr float bias = 32500.818359375f - 256.0f * 1.4426950408889634f * c;
+        [[maybe_unused]] constexpr uint32_t bits = __builtin_bit_cast(uint32_t, bias);
+        MATH((TTI_SFPLOADI(0, 0xA, bits & 0xFFFF)));
+        MATH((TTI_SFPLOADI(0, 0x8, bits >> 16)));
+        MATH((TTI_SFPCONFIG(0, 13, 0)));
+    }
+    MATH((sdpa_sfpu_release()));
+}
+
 // The first column block (col_base == 0) overwrites sum_cb's row tiles; later ones L1-accumulate onto them.
 // sum_row_base counts from sum_cb's write pointer (row groups already pushed are not counted).
 ALWI void sdpa_fixed_max_exp_pack(
@@ -551,14 +627,22 @@ ALWI void sdpa_fixed_max_exp_pack(
     uint32_t out_num_cols,
     uint32_t col_base,
     uint32_t sbh,
-    uint32_t sbw) {
+    uint32_t sbw,
+    [[maybe_unused]] uint32_t math_tiles = 0) {
     // ReLU: the approximate exp without input clamping returns negative values below -88.
     PACK((llk_pack_relu_config(ReluConfig::zero())));
-    uint32_t dst_index = 0;
-    for (uint32_t i = 0; i < sbh * sbw; i++) {
+    // math_exp_tiles: DEST tiles [0, math_tiles) already hold the math thread's exp.
+    uint32_t dst_index = kSdpaSharedSfpu ? math_tiles : 0;
+    if constexpr (kSdpaSharedSfpu) {
+        PACK((sdpa_sfpu_acquire()));
+    }
+    for (uint32_t i = dst_index; i < sbh * sbw; i++) {
         exp_packthread_tile<true, false, InputClamping::None, 32>(dst_index++, VectorMode::None);
     }
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+    if constexpr (kSdpaSharedSfpu) {
+        PACK((sdpa_sfpu_release()));
+    }
     configure_row_pack_width(out_cb, sbw);
     pack_contiguous_rows_nocfg(out_cb, row_base, sbh, out_num_cols, col_base, sbw);
     if constexpr (kSdpaFixedMaxPackSums) {
@@ -604,9 +688,15 @@ void sdpa_fixed_max_qk_block(
         in0_index++;
         in1_index += in1_stride;
     }
+    [[maybe_unused]] uint32_t math_tiles = 0;
+    if constexpr (kSdpaSharedSfpu) {
+        math_tiles = kSdpaFixedMaxMathExpTiles < sbh * sbw ? kSdpaFixedMaxMathExpTiles : sbh * sbw;
+        sdpa_fixed_max_math_exp(math_tiles);
+    }
     tile_regs_commit();
     tile_regs_wait();
-    sdpa_fixed_max_exp_pack(out_cb, sum_cb, row_subblock_idx * sbh, sum_row_base, out_num_cols, col_base, sbh, sbw);
+    sdpa_fixed_max_exp_pack(
+        out_cb, sum_cb, row_subblock_idx * sbh, sum_row_base, out_num_cols, col_base, sbh, sbw, math_tiles);
     tile_regs_release();
 }
 
@@ -1227,9 +1317,13 @@ static void sdpa_inner_loop_step(
     uint32_t kt_index_offset = 0;
 
     constexpr bool fixed_max = kSdpaFixedMax && ring_mode && !kt_inplace_v && !use_provided_mask;
-    exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
-    if constexpr (fixed_max) {
-        sdpa_fixed_max_exp_bias();
+    if constexpr (fixed_max && kSdpaSharedSfpu) {
+        sdpa_fixed_max_shared_exp_init<scale_fp32>();
+    } else {
+        exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+        if constexpr (fixed_max) {
+            sdpa_fixed_max_exp_bias();
+        }
     }
 
     // Streamed scores: each Q@K^T row reserves its own slot (below); P@V pops each row group.

@@ -8734,6 +8734,61 @@ def test_ring_joint_attention_score_bound_matmul_row_sums(
         close_ring_joint_sdpa_runtime(runtime)
 
 
+@pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.LoFi], ids=["hifi2", "lofi"])
+@pytest.mark.parametrize(
+    "kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [
+            {"bf16": (ttnn.bfloat16, False), "bf8_kv_sink": (ttnn.bfloat8_b, True)},
+            {**NON_CAUSAL_SHAPE_AXIS, "q384": (1536, 0, 384, 256), "q384_padded": (1536, 45, 384, 256)},
+        ],
+        {"bf16-padded", "bf8_kv_sink-q384"},
+    ),
+)
+def test_ring_joint_attention_score_bound_math_exp_tiles(
+    fidelity, kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size, expect_error
+):
+    """math_exp_tiles: the math thread runs part of each Q@K^T block's exp (the same SFPU sequence as the pack thread,
+    the two threads taking turns on the SFPU). Outputs byte-identical to every exp on the pack thread, alone and with
+    interleave_pv / stream_scores / matmul_row_sums, for part of a block and the whole block (8 = the cap here, every block); repeated
+    calls (the program cache) stay identical."""
+    nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
+    torch.manual_seed(1234)
+    inputs = tuple(torch.randn(1, nh, sq, 128) for _ in range(3))
+    bound = float(math.ceil(score_bound(*inputs[:2])))
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        case = dict(
+            heads_per_chip=4,
+            local_seq=local_seq,
+            pad_rows=pad_rows,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            kv_dtype=kv_dtype,
+            use_attention_sink=use_attention_sink,
+            inputs=inputs,
+            compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                runtime.mesh_device.arch(), math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=False
+            ),
+        )
+        for extra in ({}, {"interleave_pv": True, "stream_scores": True, "matmul_row_sums": True}):
+            base = {"score_bound": bound, **extra}
+            ref, _ = run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs=base, **case)
+            for tiles in (1, 3, 8):
+                kwargs = {**base, "math_exp_tiles": tiles}
+                for _ in range(2):
+                    out, _ = run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs=kwargs, **case)
+                    assert torch.equal(out, ref), f"math_exp_tiles {tiles} {extra}: not byte-identical"
+        with expect_error(RuntimeError, "math_exp_tiles needs score_bound"):
+            run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"math_exp_tiles": 2}, **case)
+        with expect_error(RuntimeError, "is more than the 16 tiles"):
+            run_ring_joint_non_causal(
+                runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bound, "math_exp_tiles": 64}, **case
+            )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
 @pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
 @pytest.mark.parametrize(
     "heads_per_chip, local_seq, pad_rows, q_chunk_size, k_chunk_size",

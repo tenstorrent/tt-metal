@@ -2573,6 +2573,16 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         TT_FATAL(args.program_config->score_bound.has_value(), "matmul_row_sums needs score_bound");
         defines["SDPA_FIXED_MAX_MM_SUMS"] = "1";
     }
+    if (args.program_config.has_value() && args.program_config->math_exp_tiles > 0) {
+        TT_FATAL(args.program_config->score_bound.has_value(), "math_exp_tiles needs score_bound");
+        // At most a DEST half of bf16 tiles; past a block's own tile count the math thread takes the whole block.
+        TT_FATAL(
+            args.program_config->math_exp_tiles <= 16,
+            "math_exp_tiles {} is more than the 16 tiles a Q@K^T block can have",
+            args.program_config->math_exp_tiles);
+        defines["SDPA_FIXED_MAX_MATH_EXP"] = std::to_string(
+            std::min<uint32_t>(args.program_config->math_exp_tiles, qk_out_subblock_h * qk_out_subblock_w));
+    }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {
         defines["SDPA_COMPUTE_LOFI"] = "1";

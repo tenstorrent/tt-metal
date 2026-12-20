@@ -60,6 +60,12 @@ struct SDPAProgramConfig {
     // math thread, next to softmax @ V, instead of packs of every exp tile on the pack thread. Faster where the pack
     // thread limits the op (low math fidelity); the sums round differently (the matmul's DEST accumulation).
     bool matmul_row_sums = false;
+    // Ring joint SDPA with score_bound only: the math thread runs the exp of the first math_exp_tiles tiles of each
+    // Q@K^T DEST block (after its matmul), the pack thread the rest; the two take turns on the SFPU (its mutex).
+    // Faster where the pack thread limits the op and the math thread has room (low math fidelity). 0 leaves every
+    // exp on the pack thread; at most 16, and a block's whole tile count puts all of it on the math thread.
+    // Byte-identical outputs: the same SFPU sequence runs on either thread.
+    uint32_t math_exp_tiles = 0;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and
