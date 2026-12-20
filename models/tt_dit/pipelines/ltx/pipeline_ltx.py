@@ -767,7 +767,7 @@ class LTXPipeline(PipelineAPIMixin):
         cache_dir = os.environ.get("TT_DIT_CACHE_DIR") or os.path.expanduser("~/.cache/tt-dit")
         embed_cache_dir = os.path.join(cache_dir, "ltx-embeddings")
         os.makedirs(embed_cache_dir, exist_ok=True)
-        key = hashlib.md5(("device||" + "||".join(prompts)).encode()).hexdigest()
+        key = hashlib.md5(("device||" + "||".join(prompt.strip() for prompt in prompts)).encode()).hexdigest()
         return os.path.join(embed_cache_dir, f"{key}.device.pt")
 
     def encode_prompts(
@@ -782,7 +782,7 @@ class LTXPipeline(PipelineAPIMixin):
             return torch.load(cache_path, weights_only=False)
 
         with Watchdog("gemma text-encode"):
-            results = self.gemma_encoder_pair.encode(prompts)
+            results = self.gemma_encoder_pair.encode([prompt.strip() for prompt in prompts])
 
         if use_cache:
             torch.save(results, cache_path)
