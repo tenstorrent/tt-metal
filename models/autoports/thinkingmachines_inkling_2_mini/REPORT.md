@@ -1,4 +1,4 @@
-Current item: verify the single-token folded activation multicast | started 2026-12-20 13:44:04 UTC | next: all three expert schedules then B1 sliding | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
+Current item: time all B1 activation exchanges on five visits | started 2026-12-20 13:44:27 UTC | next: measure the unmodified sliding baseline | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2923,3 +2923,5 @@ The [32K phase estimate](#next-bounds-for-b1-at-32k) identified .580 ms in 20 co
 Offline design estimate .30 h plus up to 1.50 h implementation, actual .22 h. Checked 824 unaffected descriptors, 40 normal or profiled changed descriptors and the page and row offsets through the maximum context, and linked 19 images. Allow .20 h integration plus control and trial with shared, private, restored, width and exact suffix checks. Reject any bit change against the saved 70c002d4a37 logits.
 
 The 24 partial-width prefill comparisons passed on 0b181a7e815, .0122 h. Slots at 513, 1,023 and 2,047 saved 69.9, 206.8 and 394.1 µs median. All 98 comparisons across the three jobs passed in .047 h. This bounds the benefit tightly at the exercised lengths and routes. A new default would require testing served gains of less than 1% and repeating the long evaluations, with over 14 hours for SWE alone. Retain the measured configuration. Begin the [B1 activation test](#b1-expert-activation-exchange) on 9062f94ffed with signed W2 and visit 0.
+
+Visit 0 folded outputs all passed on 9062f94ffed (.0047 h). A split multicast took 271 µs in the expert stage, vs 103 µs in the original. Measure the other options and repeat across five visits for the three schedules.
