@@ -79,5 +79,5 @@ void kernel_main() {
         dfb_in.pop_front(1);
         dfb_out.push_back(1);
     }
-}
 #endif
+}
