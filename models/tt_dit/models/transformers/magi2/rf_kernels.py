@@ -223,18 +223,15 @@ AN_HDR_BYTES = 128
 
 
 class _AddNormState:
-    """Per mesh device and forwarder count: the forwarders' hello and data semaphores (global semaphores, never
-    reset) and, per forwarder, the counts they reached by the end of the last launch (the same on every device; the
-    next launch waits for counts past them)."""
+    """Per mesh device and forwarder count: the forwarders' hello and data semaphores (global semaphores; each launch
+    takes its own counts off them, fwd_rf_addnorm.cpp)."""
 
-    def __init__(self, device, cores, nf: int):
+    def __init__(self, device, cores):
         # held: while this state lives, no other mesh device can take the id it is keyed by (and _PROGRAMS' keys,
         # whose programs carry these semaphores' addresses, stay unique too)
         self.device = device
         self.sems = [ttnn.create_global_semaphore(device, cores, 0) for _ in range(2)]
         self.hello_addr, self.data_addr = (ttnn.get_global_semaphore_address(g) for g in self.sems)
-        self.hello = [0] * nf
-        self.data = [0] * nf
 
 
 _AN_STATE: dict[tuple, _AddNormState] = {}
@@ -287,7 +284,7 @@ def add_norm(x: ttnn.Tensor, d: ttnn.Tensor | list[ttnn.Tensor], wb: ttnn.Tensor
     allset = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
     st = _AN_STATE.get((id(device), nf))
     if st is None or st.device is not device:
-        st = _AN_STATE[(id(device), nf)] = _AddNormState(device, fset, nf)
+        st = _AN_STATE[(id(device), nf)] = _AddNormState(device, fset)
 
     h = ttnn.allocate_tensor_on_device(x.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, x.memory_config())
     outs = alloc_parts(x.shape, ttnn.bfloat16, device, x.memory_config(), parts)
@@ -307,18 +304,10 @@ def add_norm(x: ttnn.Tensor, d: ttnn.Tensor | list[ttnn.Tensor], wb: ttnn.Tensor
                                                ds[-1].buffer_address()]  # fmt: skip
         prog.kernels[1].common_runtime_args = [h.buffer_address(), outs[0].buffer_address(), outs[-1].buffer_address(),
                                                me]  # fmt: skip
-        prog.kernels[3].common_runtime_args = [me] + [v for f in range(nf) for v in (st.hello[f], st.data[f])]
+        prog.kernels[3].common_runtime_args = [me]
         prog.custom_program_hash = phash
         mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
     ttnn.generic_op(io, mpd)
-    # what every device's forwarder f counted (hellos, its group's packets from the other TP devices): the next bases
-    base, rem = divmod(rt, nw)
-    for f in range(nf):
-        g0, gn = f * gsz, min(gsz, nw - f * gsz)
-        st.hello[f] = (st.hello[f] + tp - 1) & 0xFFFFFFFF
-        for j in range(base + (1 if rem else 0)):
-            pc = gn if j < base else max(0, min(rem - g0, gn))
-            st.data[f] = (st.data[f] + (tp - 1) * -(-pc // AN_STICKS)) & 0xFFFFFFFF
     return h, outs
 
 
@@ -384,7 +373,7 @@ def _add_norm_build(device, key, x, ds, wb, h, outs, d_split, o_split, wt, rt, b
                                       config=cfg, defines=wd),
                 ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "fwd_rf_addnorm.cpp"), core_ranges=fset,
                                       compile_time_args=fwd_ct, runtime_args=fwd_rt,
-                                      common_runtime_args=[0] * (1 + 2 * nf), config=ttnn.WriterConfigDescriptor()),
+                                      common_runtime_args=[0], config=ttnn.WriterConfigDescriptor()),
             ]  # fmt: skip
             sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=allset, initial_value=0) for i in range(1 + AN_SLOTS)]
             prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
