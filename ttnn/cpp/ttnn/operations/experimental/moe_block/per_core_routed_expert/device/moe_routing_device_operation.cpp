@@ -686,6 +686,7 @@ ProgramDescriptor routing_index_descriptor(
         ids_faces ? tt::round_up(tt::div_up(rows, workers), TILE_DIM) : tt::div_up(rows, workers);
     const uint32_t num_chunks = tt::div_up(rows, chunk_rows);
     TT_FATAL(chunk_rows < 0x10000, "moe_routing_index: {} rows are too many for the scan's uint16 row offsets", rows);
+    TT_FATAL(local < 0x1000, "moe_routing_index: {} local experts are too many for the scan's pair words", local);
     const uint32_t count_row_words = tt::round_up(local + (ring > 1 ? ring : 0), 4);
 
     // scratch layout per worker, every region 64-byte aligned
@@ -702,7 +703,7 @@ ProgramDescriptor routing_index_descriptor(
     const uint32_t o_lists = region(list_bytes);
     const uint32_t o_before = region(count_row_words * 4);
     const uint32_t o_total = region(count_row_words * 4);
-    const uint32_t o_pslot = region(chunk_rows * top_k * 2);
+    const uint32_t o_pslot = region(chunk_rows * top_k * 4);  // the chunk's local pairs, a word each
     const uint32_t o_map = region(experts * 2);
     const uint32_t o_table = region(local * 4);
     const uint32_t o_out_rows = region(INDEX_BATCH_ROWS * ROW_STRIDE);
