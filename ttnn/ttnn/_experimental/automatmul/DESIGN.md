@@ -16588,7 +16588,26 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     reloc OK, rvl SAFE, fence OK, 0 exposed.
   - Device: Galaxy ABBA (new / TINY_PAIR=0 / tt) on every moved Galaxy pick (88 cells), tests (tiny incl.
     test_tiny8_1d_*, io, 1d; plain and FABRIC_BIT=1), races tiny8_1d_k3072 / k1024 / k2048 / m128 at 100k producer
-    calls, both consumer NoCs, plain and FAB: pending, results below.
+    calls, both consumer NoCs, plain and FAB.
+- **Device results (Galaxy bh-glx-110-a09u02, tree dcf32205d85; scratchpad/tiny10/r297642, r297643; jt/abba.py, pvm.py).**
+  - 297643 (b): races tiny8_1d_k3072 / k1024 / k2048 / m128, 100 k producer calls, both consumer NoCs, plain and FAB: 0 bad,
+    comparator check 1, PCC >= 0.99998. Tests tiny 170 / 170, tiny8_1d under FABRIC_BIT=1 12 / 12, io 631 passed 1
+    skipped, 1d 82 / 82. 297642: tiny 158 / 158 (TINY_1D=0).
+  - c_m cells (b) vs the head vs tt (ABBA means, us): c_m40 K3072 61.9 / 78.7 / 73.0 (0.847 of tt), K1024 84.2 / 104.2 /
+    103.1 (0.817), K4096 80.1 / 83.3 / 96.2, K2048 82.0 / 87.5 / 99.9, K8192 93.6 (unchanged) / 101.5; every c_m40-128 cover
+    cell <= the head (0.71-1.00) and <= tt (0.78-0.98).
+  - NOT merge-ready by the bar (every measured moved pick <= the head within 1.005 and <= tt):
+    - (b) 88 Galaxy moves measured (every Galaxy (a) -> (b) move): 9 over the head, worst 1.084 (grid M 40 K 3072 N 16384:
+      1D 240.1 vs BANDS cs2 221.6); all are the 1D replacing a BANDS plan that is compute-bound at a TDP-limited clock
+      (price clk < 1.2 GHz) and over-priced by (a) 5-11 % (p / m 1.05-1.11; the 1D 0.95-1.03): grid M 40 N >= 8192 at K >= 3072,
+      M 64 N 2048. 4 more over tt where the head was further over (M 96-128 N 2048, <= 1.050).
+    - (a) 74 of 311 Galaxy moves measured: 10 over the head, worst 1.147 (t8_m1_k5120_n512_bf4, the swap variant: TINY4's
+      unported NoC1 link term); classes: K-split growth at small shapes (t8_m33_k256 1.051, t16 M 128 K 1024 N 256 1.125:
+      TINY6's unported per-core launch term), BANDS variant flips (aside / swap / l1b, 1.008-1.147), cs1 -> cs2 on one-column
+      N 2048 strips (1.106: §4 TINY10-1's read miss), cs2 -> cs3 at 16-row M 128 (1.033).
+  - The re-priced BANDS 8-row HiFi4 plans (141 measured configurations): price / measured median 0.978 with (a) against
+    0.776 on the head, but 1.06 (p90 1.12) where the solved clock is TDP-limited: the tiny duty table (TINY4, measured on the
+    2D probe) still states the BANDS loop's power per busy cycle high (with duty_k instead: 1.20).
 
 ## 4. Open questions and known gaps
 - **TINY10-2 (2026-12-19, §2.97): the 1D on 16-row tiles is ported but not offered (hook TINY_1D=16).** Offered, it
