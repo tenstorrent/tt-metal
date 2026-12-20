@@ -185,8 +185,12 @@ def consts_dev(device, inp):
     }
 
 
-def run(x, consts, state, hist, fast_mode, fp32_state, output_dtype=ttnn.bfloat16, key_dim=DK, value_dim=DV, **paged):
+def run(
+    x, consts, state, hist, fast_mode, fp32_state, output_dtype=ttnn.bfloat16, key_dim=None, value_dim=None, **paged
+):
     """gdn_decode_step with the test shapes; `paged` passes state_page_idx, state_pool2 and conv_hist_pool2."""
+    key_dim = DK if key_dim is None else key_dim
+    value_dim = DV if value_dim is None else value_dim
     return ttnn.experimental.gdn.gdn_decode_step(
         x,
         consts["dtb"],

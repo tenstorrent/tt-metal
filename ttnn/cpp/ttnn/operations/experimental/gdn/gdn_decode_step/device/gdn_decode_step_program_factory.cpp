@@ -99,7 +99,7 @@ ttnn::device_operation::ProgramArtifacts GdnDecodeStepProgramFactory::create_pro
     const auto bf16 = tt::DataFormat::Float16_b;
     const auto in_fmt = datatype_to_dataformat_converter(in.qkv.dtype());
     const auto out_fmt = datatype_to_dataformat_converter(a.output_dtype);
-    const uint32_t tmp_tiles = std::max(Kt, Vt);
+    const uint32_t tmp_tiles = Kt * Vt;
 
     // ---- dataflow buffers: {name, tiles, format}; producer/consumer roles listed per kernel below
     // produced by reader, consumed by compute
