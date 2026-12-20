@@ -238,8 +238,8 @@ ones this package applies (the ops' arguments):
   PIPE_AVOG=0|1       C++ (GCB10): availability order's activation gather: 0 the direct reads, 1 the neighbour ring
                       (default by price)
   PIPE_AVOPLANT=w|a   C++ (GCB10): availability order's planted races (the race test must fail with them; never for use):
-                      w (with PIPE_AVO=ring) each weight block published before it lands; a the activation's waits at
-                      K-order positions
+                      w (with PIPE_AVO=ring) each weight block published before it lands; a compute waits for the
+                      first activation shard only
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)

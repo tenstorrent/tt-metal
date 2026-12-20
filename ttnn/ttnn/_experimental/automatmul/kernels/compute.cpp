@@ -47,8 +47,8 @@
 // mailboxes). Ring order walks the relay as AMM_RKO; K order as the default loop. The activation shards sit in K order
 // (slot k = shard k) and land in ring order from this core's own (gcb_in0.cpp AMM_IN0_AVO, either gather): K block k is
 // the ((k - ring) mod NB)-th to land, so its wait counts that many blocks, in either order. AMM_AVO_APLANT (race hook
-// PIPE_AVOPLANT=a): the wait counts K block k's K-order position instead (k + 1 blocks): a shard that lands later in
-// ring order is read before it lands (the check must fail).
+// PIPE_AVOPLANT=a): every block waits for the first landing only: shards are read before they land (the check must
+// fail).
 // AMM_PIPE (host define, GCB3, DESIGN.md 2.74): a Metal 2.0 program whose weight arrives over a PrefetcherPipe: in1 is
 // the pipe's relay DFB (accessor "in1"), whose TRISC-side pointers must be aligned to the pipe's durable cursor by
 // constructing it once before use (DataflowBuffer(dfb::in1)); every DFB id equals its CB index ct arg (checked).
@@ -269,7 +269,7 @@ inline void body() {
 #ifdef AMM_AVO
             const uint32_t kb = (b + rko_ring) % NB;  // the K block (ring order: this core's own first)
 #ifdef AMM_AVO_APLANT
-            const uint32_t a_wait = (kb + 1) * ablk;
+            const uint32_t a_wait = ablk;
 #else
             const uint32_t a_wait = (((kb + NB - ring_i) % NB) + 1) * ablk;  // it lands after this many (ring order)
 #endif
