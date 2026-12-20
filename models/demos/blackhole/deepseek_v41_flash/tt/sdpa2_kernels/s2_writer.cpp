@@ -129,12 +129,18 @@ void kernel_main() {
 
     kreq_cb.wait_front(1);
     uint32_t my_cnt, n_remote, split_g, n_used;
+#if defined(S2_KC) || defined(S2_KCH)
+    bool gather = true;
+#endif
     {
         volatile tt_l1_ptr uint32_t* hdr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_read_ptr());
         my_cnt = hdr[RQ_BASE];
         n_remote = hdr[RQ_SPLIT];
         split_g = hdr[RQ_LAST];
         n_used = hdr[RQ_DST];
+#if defined(S2_KC) || defined(S2_KCH)
+        gather = hdr[RQ_ROWS] != 0;  // (DSV41_FZ_SDPA_KC: 0 = the chunk's tiles come from the cache, no slab requests)
+#endif
     }
     kreq_cb.pop_front(1);
 
@@ -142,7 +148,11 @@ void kernel_main() {
     bool setup_done = false;
     {
         uint32_t sc = 0, prev_trid = 0;
+#if defined(S2_KC) || defined(S2_KCH)
+        bool have_prev = false, last = (my_cnt == 0) || !gather, drain = false;
+#else
         bool have_prev = false, last = (my_cnt == 0), drain = false;
+#endif
         while (!last) {
             kreq_cb.wait_front(1);
             uint32_t base, split, dst, rows;

@@ -299,6 +299,10 @@ void kernel_main() {
             ckernel::read_tile_value(cb_ctrl, /*tile=*/0, /*element_offset=*/ssplit::control_message::N_REMOTE);
         const uint32_t n_used = ckernel::read_tile_value(cb_ctrl, /*tile=*/0, /*element_offset=*/5);
         const uint32_t split_g = ckernel::read_tile_value(cb_ctrl, /*tile=*/0, /*element_offset=*/6);
+#if defined(S2_KC) && S2_KC == 2
+        // DSV41_FZ_SDPA_KC role 2: 1 = the reader put this chunk's K tiles into cb_k_in from the cache (no tilize)
+        const uint32_t kc_hit = ckernel::read_tile_value(cb_ctrl, /*tile=*/0, /*element_offset=*/7);
+#endif
         ctrl_cb.pop_front(1);
         // key split roles: leader (c_start == 0) merges the n_remote partial states of the other cores and writes the
         // output; a sender (c_start > 0) leaves its (out, max, sum) state in the ping-pong CBs for its writer.
@@ -389,9 +393,19 @@ void kernel_main() {
                 // tilize K rows -> [Skt, DHt] (waits on reader cb_k_rm -> absorbs the K-read stall)
                 {
                     DeviceZoneScopedN("S2_KTIL");
-                    compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(
-                        /*num_blocks=*/Skt, /*total_input_pages=*/Skt * tt::constants::TILE_HEIGHT);
+#if defined(S2_KC) && S2_KC == 2
+                    if (!kc_hit)
+#endif
+                        compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(
+                            /*num_blocks=*/Skt, /*total_input_pages=*/Skt * tt::constants::TILE_HEIGHT);
                 }
+#if defined(S2_KC) && S2_KC == 1
+                // DSV41_FZ_SDPA_KC role 1: the reader copies a chunk c >= 1 to the cache once its tiles are packed
+                if (c_start + chunk >= 1) {
+                    cb_reserve_back(KC_CB_TOK, 1);
+                    cb_push_back(KC_CB_TOK, 1);
+                }
+#endif
             }
             // fp8 K tilize leaves srcA in fp8. QK reads K (transposed -> srcA) and Q (srcB), so restore
             // srcA=cb_k_in (bfp8 for fp8 K), srcB=cb_q_in. Reconfigure the tiled descriptor geometry/strides;
@@ -573,7 +587,7 @@ void kernel_main() {
 
                 // ===== Phase 2: probs@V -> out_cur band =====
                 {
-                    DeviceZoneScopedN("S2_PV");
+                    DeviceZoneScopedN("S2_PVM");
                     qk_cb.wait_front((qg + 1) * qsb * KT_stride);
                     // out[q,vd]=Σprobs·K, V = the latent feature cols. PV reads V into srcA and
                     // probs (cb_qk_im) into srcB (operands swap); set srcA=cb_k_in, srcB=cb_qk_im.

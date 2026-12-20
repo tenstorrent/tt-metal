@@ -755,7 +755,16 @@ class Model:
         )
         if meta["is_kv_source"]:
             idx.set_key_weights(iw["wk"], iw["k_norm"])
-            idx.load_keys(torch.zeros(self.B, 0, 128))
+            if os.environ.get("DSV41_SYNTH_IDX_KEYS") == "1" and idx.cs:
+                # round / layer harnesses only (default off): random index keys for the first DSV41_SYNTH_IDX_KEYS_POS positions, so the
+                # indexer scores are distinct; all-zero keys tie every score and the selection, the merge and the SDPA gather then run
+                # a tie pattern a served model does not (ids = every 8th entry, cs_sel3's tie path)
+                n_syn = min(self.max_ctx, int(os.environ.get("DSV41_SYNTH_IDX_KEYS_POS", "131072"))) // meta["ratio"]
+                n_syn = min(n_syn, idx.n_global - 64)
+                _g = torch.Generator().manual_seed(1234 + int(L))
+                idx.load_keys(torch.randn(self.B, n_syn, 128, generator=_g) * 0.5)
+            else:
+                idx.load_keys(torch.zeros(self.B, 0, 128))
             self.index_owner[L] = idx
             if idx.cs:
                 self.log(

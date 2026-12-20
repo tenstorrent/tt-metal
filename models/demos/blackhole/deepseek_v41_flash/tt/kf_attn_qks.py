@@ -182,7 +182,7 @@ def cb_bytes(layout, T, topk_out, maxp, post, fp8=True):
     }
 
 
-def attend(d, pool, lat, pos, page_table, ids, kvs, *, scale, split, ckc, sink, post):
+def attend(d, pool, lat, pos, page_table, ids, kvs, *, scale, split, ckc, sink, post, kc=None):
     """qkh_kv_step(d, ...) + sparse_sdpa_v2(q_rot, pool, idx, ...) as one program -> (q_rot, idx, sdpa output), or None (not covered:
     the caller runs the stock programs)."""
     import ttnn
@@ -242,6 +242,7 @@ def attend(d, pool, lat, pos, page_table, ids, kvs, *, scale, split, ckc, sink, 
             sem_pool=lay["sem_pool"],
             nqsig=NQSIG,
         ),
+        kc=kc,
     )
     assert b["cores"] == lay["s2"] and b["G"] == G, "sdpa2 layout differs from kf_attn_qks.s2_cores"
     prog = ttnn.ProgramDescriptor(
@@ -259,9 +260,13 @@ def attend(d, pool, lat, pos, page_table, ids, kvs, *, scale, split, ckc, sink, 
 def kind_ok(T, owner):
     """DSV41_KF_ATTN_QKS_GATE (default 'kind'): the fused program wins at T <= 8 on every layer and at T = 12 on layers that write no latent
     (window / compressed readers); at T = 12 / 16 owner layers run the KV step on half the split and lose, T = 16 readers gain < 1 us
-    [M kf_attn runs/one_qks_s2]. 'all' = every T the layout fits."""
-    if os.environ.get("DSV41_KF_ATTN_QKS_GATE", "kind") == "all":
+    [M kf_attn runs/one_qks_s2]. 'all' = every T the layout fits; 'r16' = as 'kind' plus the T = 16 readers (B=16 k=3).
+    """
+    gate = os.environ.get("DSV41_KF_ATTN_QKS_GATE", "kind")
+    if gate == "all":
         return True
+    if gate == "r16":
+        return T <= 8 or (T <= 16 and not owner)
     return T <= 8 or (T <= 12 and not owner)
 
 
@@ -270,6 +275,7 @@ def attend_layer(layer, d, lat, st, ids, kvs):
     (same deallocations, same return values). None when not covered (the caller runs the stock path)."""
     import ttnn
     from models.demos.blackhole.deepseek_v41_flash.tt import attn_fused as AF
+    from models.demos.blackhole.deepseek_v41_flash.tt import fz_sdpa_kc as _FZKC
     from models.demos.blackhole.deepseek_v41_flash.tt import sdpa2 as S2
     from models.demos.blackhole.deepseek_v41_flash.tt.attention import NH
 
@@ -308,6 +314,7 @@ def attend_layer(layer, d, lat, st, ids, kvs):
         ckc=ckc,
         sink=layer.sp_sink,
         post=post,
+        kc=_FZKC.kc_arg(layer),
     )
     if r is None:
         return None

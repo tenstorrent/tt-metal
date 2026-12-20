@@ -98,6 +98,7 @@ def sparse_sdpa_v2(
     fuse_m=True,
     post=None,
     qks=None,
+    kc=None,
 ):
     """Variant 2: same inputs / outputs as sparse_split.sparse_sdpa_split (q must be the [1,S,32,512] TILE layout), kernels sdpa2_kernels/s2_*.cpp.
 
@@ -108,6 +109,10 @@ def sparse_sdpa_v2(
 
     qks (DSV41_KF_ATTN_QKS, tt/kf_attn_qks.py): the program's parts are returned (dict) instead of run, the reader with define
     S2_QKS (waits for the index row, q_rot and the pool writes of the qk_heads + KV-step cores of the same program).
+
+    kc (DSV41_FZ_SDPA_KC, tt/fz_sdpa_kc.py): dict(role="w" | "r", buf=<cache tensor>). Role w: every core whose chunk c >= 1 (top-k entries
+    only) also writes its tilized K chunk + the chunk's 128 index entries to cache page t * 4 + c - 1. Role r: such a core reads that page
+    and, when the stored entries equal its own, takes the tiles instead of gathering and tilizing (define S2_KC = 1 / 2).
     """
     md = q.device()
     H, S, D = 32, int(q.shape[1]), int(q.shape[3])
@@ -203,6 +208,26 @@ def sparse_sdpa_v2(
     QKS_POS = 35  # (qks: the pos row of the KV step, for the reader's hazard bounds)
     if qks is not None:
         cbs.append(cb(QKS_POS, (qks["rows"] * 4 + 63) // 64 * 64, 1, bf))
+    KC_TOK = 36  # (kc role w: compute -> reader, the chunk's K tiles are packed)
+    kch = False
+    if kc is not None:
+        from models.demos.blackhole.deepseek_v41_flash.tt import fz_sdpa_kc as _KC
+
+        if not (fp8 and k_chunk == 128 and n_chunks_row <= G and S * (n_chunks_row - 1) <= _KC.MAX_PAGES):
+            kc = None
+    if kc is not None:
+        # helpers (DSV41_FZ_SDPA_KCH): one chunk-0 slab per core g = 1..Skt of the row; the NORTA place gives core 0's coordinates
+        kch = (
+            bool(kc.get("helpers"))
+            and G == Skt + 1
+            and os.environ.get("DSV41_SDPA2_NORTA", "0") == "1"
+            and kc["role"] != "w"
+        )
+        if kc["role"] == "n" and not kch:
+            kc = None
+    has_buf = kc is not None and kc["role"] in ("w", "r")
+    if has_buf and kc["role"] == "w":
+        cbs.append(cb(KC_TOK, 32, 1, bf))
     reader_ct = (
         [S, topk, k_chunk, D, K_RM, MASK_PART, IDX, CTRL, kv_b, KREQ, KACK, G, Q_IN, qface]
         + _acc(q)
@@ -261,6 +286,24 @@ def sparse_sdpa_v2(
         ]
         reader_ct = reader_ct + _acc(qks["pos"])
         reader_common = reader_common + [qks["pos"].buffer_address()]
+    kc_def, kch_def = [], []
+    KCH_SEM0 = G + 4  # (0..G merge, G+1..G+3 qks)
+    if kch:
+        kch_def = [("S2_KCH", "1"), ("KCH_SEM0", str(KCH_SEM0))]
+    if has_buf:
+        kc_def = [
+            ("S2_KC", "1" if kc["role"] == "w" else "2"),
+            ("KC_CTA", str(len(reader_ct))),
+            ("KC_ADDR", str(len(reader_common))),
+            ("KC_CRTA", str(len(reader_common) + 1)),
+            ("KC_PAGE", str(_KC.PAGE)),
+            ("KC_TILE_BYTES", str(_KC.TILE_BYTES)),
+            ("KC_CB_TOK", str(KC_TOK)),
+            ("KC_CB_KIN", str(K_IN)),
+            ("KC_NCH", str(n_chunks_row - 1)),
+        ]
+        reader_ct = reader_ct + _acc(kc["buf"])
+        reader_common = reader_common + [kc["buf"].buffer_address()]
     reader = ttnn.KernelDescriptor(
         kernel_source=f"{KDIR}/s2_reader.cpp",
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -268,7 +311,7 @@ def sparse_sdpa_v2(
         compile_time_args=reader_ct,
         runtime_args=rt_r,
         common_runtime_args=reader_common,
-        defines=nr_def + po_def + qks_def,
+        defines=nr_def + po_def + qks_def + kc_def + kch_def,
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -278,7 +321,7 @@ def sparse_sdpa_v2(
         compile_time_args=writer_ct,
         runtime_args=rt_w,
         common_runtime_args=[out.buffer_address(), kv.buffer_address(), sink.buffer_address()],
-        defines=nr_def + po_def,
+        defines=nr_def + po_def + kc_def[:1] + kch_def[:1],
         config=ttnn.WriterConfigDescriptor(),
     )
     cc = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=fp32)
@@ -293,21 +336,30 @@ def sparse_sdpa_v2(
         compile_time_args=compute_ct,
         runtime_args=rt_c,
         common_runtime_args=[],
-        defines=po_def,
+        defines=po_def + ([kc_def[0], ("KC_CB_TOK", str(KC_TOK))] if has_buf else []),
         config=cc,
     )
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(G + 1)]
+    if kch:
+        sems += [ttnn.SemaphoreDescriptor(id=KCH_SEM0 + s, core_ranges=core_set, initial_value=0) for s in range(Skt)]
     key = ((tag, W, out_l1, out_rows, stream, fuse_m, S, G, k_chunk, topk, int(fp8), str(fid), int(approx), int(fp32), _bits(scale), qface, tuple(_acc(q)),
             tuple(_acc(kv)), tuple(_acc(idx)), tuple(_acc(out)), tuple(_acc(sink)))
            + ((gw,) if gw else ()) + (("norta",) if norta else ())
-           + (("post", post["nh"], bool(post["compact"]), tuple(_acc(post["c"])), tuple(_acc(post["s"]))) if post is not None else ()))  # fmt: skip
+           + (("post", post["nh"], bool(post["compact"]), tuple(_acc(post["c"])), tuple(_acc(post["s"]))) if post is not None else ())
+           + (("kc", kc["role"], tuple(_acc(kc["buf"]))) if has_buf else ())
+           + (("kch", KCH_SEM0) if kch else ()))  # fmt: skip
     if qks is not None:
         assert min(qks["sem_idx"], qks["sem_q"], qks["sem_pool"]) > G  # (0..G: the merge semaphores)
         sems += [
             ttnn.SemaphoreDescriptor(id=qks[k], core_ranges=core_set, initial_value=0)
             for k in ("sem_idx", "sem_q", "sem_pool")
         ]
-        io = [kv, idx, sink] + ([post["c"], post["s"]] if post is not None else []) + [out]  # (q: the caller's q_rot)
+        io = (
+            [kv, idx, sink]
+            + ([post["c"], post["s"]] if post is not None else [])
+            + ([kc["buf"]] if has_buf else [])
+            + [out]
+        )  # (q: the caller's q_rot)
         return dict(
             kernels=[reader, writer, compute],
             cbs=cbs,
@@ -320,9 +372,10 @@ def sparse_sdpa_v2(
         )
     prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
     prog.custom_program_hash = (0x5C3 << 40) | (hash(key) & ((1 << 40) - 1))
+    extra = [kc["buf"]] if has_buf else []
     if post is not None:
-        return ttnn.generic_op([q, kv, idx, sink, post["c"], post["s"], out], prog)
-    return ttnn.generic_op([q, kv, idx, sink, out], prog)
+        return ttnn.generic_op([q, kv, idx, sink, post["c"], post["s"]] + extra + [out], prog)
+    return ttnn.generic_op([q, kv, idx, sink] + extra + [out], prog)
 
 
 def post_fits(S, ckc):

@@ -176,7 +176,7 @@ void kernel_main() {
     // y from the all-reduce
     uint32_t y_l1;
     {
-        DeviceZoneScopedN("ER_ywait");
+        DeviceZoneScopedN("ER_ywait2");
         if (role == 0) {
             volatile tt_l1_ptr uint32_t* gs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem);
             noc_semaphore_wait_min(gs, PPL);

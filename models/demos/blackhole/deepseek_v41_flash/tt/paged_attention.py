@@ -57,6 +57,9 @@ class _PagedMixin:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ShardTensor2dMesh(md, dims=(None, 3), mesh_shape=(self.rows, self.cols)),
         )
+        from models.demos.blackhole.deepseek_v41_flash.tt import fz_sdpa_kc as _FZKC
+
+        _FZKC.alloc(md)  # (DSV41_FZ_SDPA_KC: the per-device key-tile cache, once)
         self.ckc_sp = ttnn.init_device_compute_kernel_config(
             md.arch(),
             math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("DSV41_ATTN_SDPA_FID", "HiFi4")),
@@ -148,8 +151,21 @@ class _PagedMixin:
                     nh=NH,
                     compact=self._skin_on() and os.environ.get("DSV41_SKINNY_COMPACT", "1") == "1",
                 )
+            from models.demos.blackhole.deepseek_v41_flash.tt import fz_sdpa_kc as _FZKC
+
             o = S2.sparse_sdpa_v2(
-                qh, self.kv.pool, idx, HEAD_DIM, self.scale, 128, split, ckc, self.sp_sink, W=4, post=post
+                qh,
+                self.kv.pool,
+                idx,
+                HEAD_DIM,
+                self.scale,
+                128,
+                split,
+                ckc,
+                self.sp_sink,
+                W=4,
+                post=post,
+                kc=_FZKC.kc_arg(self),
             )
             if post is not None:
                 ttnn.deallocate(idx)
