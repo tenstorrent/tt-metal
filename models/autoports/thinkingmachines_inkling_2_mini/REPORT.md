@@ -1,4 +1,4 @@
-Current item: audit the HTTP trajectory and consolidate scored comparisons | started 2026-12-20 14:18:40 UTC | next: check the recorded FP32 logits and remaining release criteria | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
+Current item: replay the SWE trajectory and prepare direct ARC completion controls | started 2026-12-20 14:30:48 UTC | next: verify the complete replay then test direct answers | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -3009,3 +3009,9 @@ The enabled probe passed the full accepted-session comparison. Peak ten requests
 ### HTTP teacher replay with evaluation defaults
 
 Run c7d90386297 with the transfer probe off. Replay every recorded turn from the two original SWE sessions through the dedicated [HTTP teacher](tests/SERVED.md#http-teacher-forcing). Estimate .82 h plus .05 h analysis. Verify the prompt and output IDs, lengths, all 58,152 generated positions and prefix accounting. The accepted baseline at 8a98e57bd17 has different arithmetic. Its divergences are diagnostic. Use the actual CPU references for FP32 agreement. The teacher requires the host sampler to capture the entire vocabulary and feed each fixed next ID. Its throughput is excluded from the speed sweep.
+
+**Intermediate HTTP reconciliation.** The recorder passed the 22 API tests at c7d90386297 in 370.26 s with host sampling on all 8,666 steps as expected. Each test passed in both variants of this commit. At recorded turns 0, 5 and 18 all 1,091 × 200,058 FP32 logit words matched the offline adapter for those rows, with unchanged CPU top-1 counts. Continue the comparison to 139 turns.
+
+### Direct ARC control
+
+Both high and low efforts timed out on all 24 ARC-2 prompts at their output limits. The [serving template](serving/template.py) can start directly in visible text for non-tool requests. Test that interface with the same tasks and grader, without prescribing any answer content or editing the returned text. Use the TTI direct continuation settings, temperature 1 and unrestricted sampling as before, 2,048 output tokens. This exceeds the longest compact target JSON containing both attempts (1,597 tokens). This control can distinguish inability to finish reasoning within the cap from an incorrect or malformed final grid. It is a different recipe and must stay separate from the reported card comparisons. Run ARC-2 first, then ARC-1 if the remaining time supports both predeclared samples. Estimate .05 h preparation, .15 h for startup and TTI, roughly .03 h per sample for 500 tokens per answer and up to .10 h per sample at the cap.

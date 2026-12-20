@@ -96,6 +96,8 @@ Present each grid as digit rows. Accept an ordered JSON array with two complete 
 
 For a separate completion diagnostic, append `"--arc-low"` to the argument list and choose a fresh output directory. This runs the same ARC tasks and grader with low reasoning effort and an 8,192-token response limit. Compare the task hashes and completion counts across runs. Keep the default high-effort score separate.
 
+For a separate direct-answer control choose `"--arc-direct"` alone. It sets reasoning effort to none, passes `enable_thinking=false` to the model template and limits the response to 2,048 output tokens. The model starts in visible text. The prompt requests the same two attempts. Neither control changes the grader or the primary results.
+
 ### GraphWalks
 
 Download the [pinned 256K–1M Parquet file](https://huggingface.co/datasets/openai/graphwalks/resolve/f338bb265735a56a79f4b0f5def722c9c3268ead/graphwalks_256k_to_1mil.parquet) to a local path. Verify its publisher digest and prepare a subset with `python prepare_graphwalks.py /path/to/graphwalks_256k_to_1mil.parquet /data/graph`. This step uses pyarrow. Run `python validate_graphwalks.py /data/graph` to independently recompute the BFS answers.

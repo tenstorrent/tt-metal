@@ -66,6 +66,9 @@ class TestCard(unittest.TestCase):
     def test_arc_control(self):
         self.check_driver("arc", "low", 8192, ["--arc-low"])
 
+    def test_direct_arc_control(self):
+        self.check_driver("arc", "none", 2048, ["--arc-direct"])
+
     def check_driver(self, name, effort, limit, extra):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
@@ -149,6 +152,10 @@ class TestCard(unittest.TestCase):
             self.assertEqual(plan["max_new_tokens"], limit)
             self.assertEqual(requests[1]["reasoning_effort"], effort)
             self.assertEqual(requests[1]["max_tokens"], limit)
+            if "--arc-direct" in extra:
+                self.assertEqual(requests[1]["chat_template_kwargs"], {"enable_thinking": False})
+            else:
+                self.assertNotIn("chat_template_kwargs", requests[1])
             self.assertEqual(requests[1]["messages"], task["messages"])
             self.assertNotIn("complete", json.dumps(requests))
             summary = read_json(out / "summary.json")
