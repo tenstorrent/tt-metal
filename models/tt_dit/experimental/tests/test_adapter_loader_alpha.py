@@ -37,6 +37,9 @@ def test_adapter_loader_applies_alpha(tmp_path, pair_naming, alpha_naming, expec
         state[f"{base}.lora_B.weight"] = torch.ones(dim, rank)
         if alpha_naming is not None:
             state[f"transformer.blocks.0.{names[alpha_naming]}.alpha"] = torch.tensor(alpha)
+            if pair_naming == "diffusers" and alpha_naming == "lightx2v":
+                # The lightx2v value wins when both spellings are present.
+                state[f"transformer.blocks.0.{diffusers}.alpha"] = torch.tensor(alpha + rank)
 
     adapter_path = tmp_path / "adapter.safetensors"
     save_file(state, str(adapter_path))
