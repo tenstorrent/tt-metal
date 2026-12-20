@@ -1213,9 +1213,10 @@ class PoneApc(APM.PagedApc):
         )
         return new
 
-    def restore_keys(self, user, plan, total):
+    def restore_keys(self, user, plan, total, defer=None):
         """the hit's key blocks -> the user's k_cache (+ k_head when it can decode in head mode). Before the store's bind: its KeyCache view
-        is rebuilt from k_cache at the bind (state/pone_apc_resume_contract.md)."""
+        is rebuilt from k_cache at the bind (state/pone_apc_resume_contract.md). ``defer`` (a list): the k_head rebuilds are appended to it as
+        callables instead of run (DSV41_PF2_HEAD_DEFER: nothing in the P chunk reads k_head)."""
         b = int(user)
         U = int(self.model.U)
         row, u = b // U, b % U
@@ -1225,7 +1226,11 @@ class PoneApc(APM.PagedApc):
         for L, ix in self.ks.owners.items():
             ne = head_entries(ix, total)
             if ne:
-                rebuild_head(ix, {u: [row]}, min(ne, int(plan.hit_tokens) // int(ix.ratio)), self._head_ids)
+                args = (ix, {u: [row]}, min(ne, int(plan.hit_tokens) // int(ix.ratio)), self._head_ids)
+                if defer is not None:
+                    defer.append(lambda a=args: rebuild_head(*a))
+                else:
+                    rebuild_head(*args)
                 self.stats["head_rebuilds"] += 1
 
     def restore_carry(self, user, plan, put_carry=None, halo_dst=None, on_part=None, rows_only=False):
@@ -1581,6 +1586,7 @@ class ApcBackend:
             {}
         )  # user -> (plan, total): restored at the first chunk (it has the tokens for the Engram history)
         self.pos = {}  # user -> where its P state ends (the next chunk starts here)
+        self.head_pending = {}  # user -> the deferred k_head rebuilds of its begin() (DSV41_PF2_HEAD_DEFER)
         if hasattr(inner, "resume_ok"):
             apc.set_resume(inner.resume_ok)
         self.stats = {"catchup_chunks": 0}
@@ -1624,7 +1630,11 @@ class ApcBackend:
         dk = 0.0
         if plan is not None:
             tk = time.perf_counter()
-            self.apc.restore_keys(u, plan, total)
+            if os.environ.get("DSV41_PF2_HEAD_DEFER", "0") == "1":
+                self.head_pending[u] = []
+                self.apc.restore_keys(u, plan, total, defer=self.head_pending[u])
+            else:
+                self.apc.restore_keys(u, plan, total)
             dk = time.perf_counter() - tk
             if sp is not None:
                 sp["keys"] = 1e3 * dk
@@ -1808,6 +1818,10 @@ class ApcBackend:
         try:
             ev = self.inner.chunk(u, tokens, lo, hi, size, final, vis, want_logits)
             self.pos[u] = int(hi)
+            for fn in self.head_pending.pop(
+                u, ()
+            ):  # (the k_head rebuilds of begin(): after the chunk is enqueued, before any decode step)
+                fn()
             if self.apc.committing(u):
                 hr = getattr(self.inner, "halo_rows", None)
                 held = []
