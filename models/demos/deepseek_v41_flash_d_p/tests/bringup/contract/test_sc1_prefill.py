@@ -10,6 +10,7 @@ Every layer still gets a completion, including layers with no writes.
 
 import hashlib
 from pathlib import Path
+from time import perf_counter_ns
 
 import pytest
 import torch
@@ -31,13 +32,10 @@ def _check_instance(runtime, layers):
     assert {i: b.part for i, b in model.blocks.items()} == {**dict.fromkeys(range(20), "full"), 20: "kv"}
 
 
-@mesh_parametrize
-def test_sc1_prefill(mesh_device, tmp_path, monkeypatch):
+def _prepare(mesh_device, monkeypatch):
     if mesh_device is None:
         pytest.skip("device test")
     import json
-
-    import ttnn
 
     root = Path(R._spec().hf_dir)
     index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
@@ -54,12 +52,20 @@ def test_sc1_prefill(mesh_device, tmp_path, monkeypatch):
     # Reserve one extra chunk to give each owner whole 32-row tiles.
     monkeypatch.setattr(R, "MAX_SEQ", 61440)
     monkeypatch.setattr(R, "GOLDEN_RUNG", "s56320")
-    _, kvc, _ = R.harness()
-    threshold = R.state_threshold()
     layers = C.served_prefix()
-    cfgs = C.served_configs(layers)
     _, runtime, kv = C.build(mesh_device, layers, 2)
     _check_instance(runtime, layers)
+    return golden, ids, layers, runtime, kv
+
+
+@mesh_parametrize
+def test_sc1_prefill(mesh_device, tmp_path, monkeypatch):
+    import ttnn
+
+    golden, ids, layers, runtime, kv = _prepare(mesh_device, monkeypatch)
+    _, kvc, _ = R.harness()
+    threshold = R.state_threshold()
+    cfgs = C.served_configs(layers)
     path = C.export_table(runtime, kv, mesh_device, str(tmp_path / "sc1.pb"), 40)
     issues = C.table_rules(path, layers, 2)
     assert not issues, issues
@@ -146,3 +152,51 @@ def test_sc1_prefill(mesh_device, tmp_path, monkeypatch):
             prior = shipped.copy()
     assert not reader.replica_mismatch, reader.replica_detail[:3]
     assert not issues, issues[:30]
+
+
+@mesh_parametrize
+def test_sc1_host_timing(mesh_device, monkeypatch):
+    """In-process producer and synchronous host acknowledgements, without cache inspection.
+
+    Includes input upload. Excludes IPC, external KV consumers and all generation.
+    Each repetition replaces the same prompt, with two full warmup prompts.
+    """
+    import ttnn
+
+    _, ids, layers, runtime, kv = _prepare(mesh_device, monkeypatch)
+    payloads = [R.server_payload(ids[a : a + R.CHUNK], a, a + R.CHUNK) for a in range(0, len(ids), R.CHUNK)]
+    received = []
+
+    class Sink(LayerCompletionSink):
+        def chunk_failed(self, *args, **kwargs):
+            pytest.fail(f"chunk failed {args} {kwargs}")
+
+        def layers_completed(self, layer_start, layer_end, slot_id, pos_start, pos_end):
+            now = perf_counter_ns()
+            received.append((now, layer_start, layer_end, slot_id, pos_start, pos_end))
+
+    runtime.set_layer_completion_sink(Sink())
+    for request in range(7):
+        ttnn.synchronize_device(mesh_device)
+        samples = []
+        for i, payload in enumerate(payloads):
+            a = i * R.CHUNK
+            b = a + R.CHUNK
+            received.clear()
+            submit = perf_counter_ns()
+            inp = C.payload_tensor(mesh_device, payload)
+            runtime.prefill_chunk(
+                inp, kv, slot_id=0, actual_start=a, actual_end=b, request_id=request, last=False, global_write_start=a
+            )
+            assert [r[1:] for r in received] == [(k, k + 1, 0, a, b) for k in layers]
+            samples.append((submit, received[0][0], received[-1][0]))
+        submit, first, done = samples[0]
+        last = samples[-1][-1]
+        print(
+            f"[SC1] host {'warmup' if request<2 else 'sample'} {request} TTFS_ms={(done-submit)/1e6:.3f} "
+            f"first_chunk_ack_span_ms={(done-first)/1e6:.3f} "
+            f"prompt_tokens_per_s={len(ids)*1e9/(last-submit):.2f} "
+            f"steady_tokens_per_s={(len(ids)-R.CHUNK)*1e9/(last-done):.2f} "
+            f"chunk_ms={[round((c-a)/1e6,3) for a,_,c in samples]}",
+            flush=True,
+        )
