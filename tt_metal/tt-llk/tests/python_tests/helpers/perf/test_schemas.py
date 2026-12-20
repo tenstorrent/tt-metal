@@ -3195,7 +3195,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_matmul_quasar": "perf_matmul_quasar"},
     },
     "perf_pack_l1_acc_quasar": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -3215,6 +3215,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "input_num_blocks",
             "input_num_tiles_in_block",
             "l1_acc",
+            "l1_acc_dst",
             "loop_factor",
             "marker",
             "num_blocks",
@@ -3230,8 +3231,12 @@ PERF_TEST_SCHEMAS_QSR = {
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_pack_l1_acc_quasar": "perf_pack_l1_acc_quasar"},
-        # A baseline without the column ran every block after the first with L1 accumulation on.
-        "column_defaults": {"l1_acc": "L1Accumulation.Yes"},
+        # A baseline without these columns ran every block after the first with L1 accumulation on,
+        # packing each Dest tile into its own L1 tile.
+        "column_defaults": {
+            "l1_acc": "L1Accumulation.Yes",
+            "l1_acc_dst": "PackL1AccDst.PerTile",
+        },
     },
     "perf_pack_quasar": {
         "version": 7,
@@ -3592,7 +3597,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_sfpu_ema_quasar": "perf_sfpu_ema_quasar"},
     },
     "perf_sfpu_ternary_quasar": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "approx_mode",
             "data_copy_type",
@@ -3615,6 +3620,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "num_faces_A",
             "num_faces_B",
             "out_tile",
+            "ternary_scalar_bits",
             "tile_cnt",
             "unpack_to_dest",
             "unpacker_engine_sel",
@@ -3625,6 +3631,8 @@ PERF_TEST_SCHEMAS_QSR = {
             "perf_sfpu_where_quasar": "perf_sfpu_ternary_quasar",
             "perf_sfpu_ternary_quasar": "perf_sfpu_ternary_quasar",
         },
+        # where ignores the scalar; v5 rows were where only.
+        "column_defaults": {"ternary_scalar_bits": 1073741824},
     },
     "perf_topk_xl_quasar": {
         "version": 2,
