@@ -1,4 +1,4 @@
-Current item: measure control and integrate the compact folded unicast probe | started 2026-12-20 13:46:38 UTC | next: compare sliding and expert options to the control | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
+Current item: check sliding attention timing and exact restored rows | started 2026-12-20 13:49:59 UTC | next: check compact unicast against the same baseline | latest B1 32768 DRAM utilization: 37.48% explicit control at e387119dc87, 37.50% served at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2931,3 +2931,5 @@ Visit 0 folded outputs all passed on 9062f94ffed (.0047 h). A split multicast to
 Run the same command for all 32K comparisons with the explicit serving variants, 1M pool and the 70c002d4a37 adapter scores. First the unmodified schedule at e387119dc87, using the 128 MiB benchmark trace reserve. The serving launcher reserves 192 MiB for additional traces.
 
 **Unicast integration bound.** Use the 800-byte direct publication from the isolated expert test only for folded B1, a single wave. The 24 × 17.26 µs opportunity would bring 15.750 ms to 15.336 ms or 38.51% at fixed traffic. A combined measurement with sliding attention is useful only after both individual candidates agree bit for bit. Estimated .10 h integration and .14 h device validation per change.
+
+The e387119dc87 control passed all five widths, restored rows and every suffix word. Elapsed .060 h. B1 decode at 128/32K took 13.4440/15.7563 ms. B16 at 32K took 86.0246 ms. B1 attention and output at 32K were 5.223 ms, routing and experts 5.063 ms. 32K prefill 20.1562 s. Use this baseline for the individual trials. 162 CPU tests passed after the unicast integration on 0571feef093.
