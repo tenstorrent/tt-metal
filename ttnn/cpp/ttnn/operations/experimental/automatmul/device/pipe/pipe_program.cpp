@@ -231,7 +231,12 @@ PipePlan plan_pipe(const PipeShape& s) {
             // read outlasts a period (one read at a time)
             const double in0_p = lat + double(s.NB - 1) * std::max(p.period_cyc, lat);
             const double res_p = std::max(a0p + comp, in0_p + c_block) + pack;
-            bool pace = (s.ring_order || kord_ok) && res_p <= stream_from(a0p);
+            // (Galaxy 297768, 5 ABBA rounds, paced vs not: ring32_stream 1.0056 vs 1.0105 of tt-metal (10 rounds 1.0042
+            // vs 1.0091), ff1_r64_stream 0.9450 vs 0.9466; K order through GMC: tg_ff2 1.0116 vs 1.0144 but tg_ff1
+            // 1.0032 vs 1.0002. The producer probe shows the paced K-order gather equalizes the producer's writes with
+            // tt-metal's, while its reader-side staging waits grow by about as much: the K-order (GMC) pace is not
+            // a gain that holds, so it is the hook's only (PIPE_PACE=N); ring order is taken by price.)
+            bool pace = s.ring_order && res_p <= stream_from(a0p);
             uint32_t P = uint32_t(std::clamp(std::ceil(lat / std::max(1.0, p.period_cyc)), 1.0, double(s.R - 1)));
             if (s.force_pace == 0) {
                 pace = false;
