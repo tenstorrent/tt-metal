@@ -480,9 +480,9 @@ def run_correctness(bench, emit: Callable[[dict], None]) -> list[str]:
         bench.free(routing["block_mask"])
         if index == 0 and stats.forced_pairs == 0:
             failures.append(f"window {name}: no forced block in this case; pick a window that leaves far shards empty")
-        if record["pcc"] < min_pcc:
+        if not (math.isfinite(record["pcc"]) and record["pcc"] >= min_pcc):
             failures.append(f"window {name}: PCC over the real rows {record['pcc']} < {min_pcc}")
-        if record["row_rel_max"] > max_rel:
+        if not (math.isfinite(record["row_rel_max"]) and record["row_rel_max"] <= max_rel):
             failures.append(f"window {name}: worst row is {record['row_rel_max']} off: {record['worst_row']}")
         if not repeats:
             failures.append(f"window {name}: the second call did not repeat the first bit for bit")
@@ -496,6 +496,7 @@ def run_whole_clip(bench, emit: Callable[[dict], None]) -> list[str]:
     layout = _small_layout(bench)
     rows, logical = layout.rows_per_chip, layout.logical_rows
     min_pcc = _env_float("C2S_SPARSE_MIN_PCC", 0.999)
+    max_rel = _env_float("C2S_SPARSE_ROW_MAX_REL", 0.25)
     q, k, v = _small_inputs(bench, layout)
     tq, tk, tv = bench.upload_shards(q), bench.upload_shards(k), bench.upload_shards(v)
     length = bench.length(logical)
@@ -531,10 +532,16 @@ def run_whole_clip(bench, emit: Callable[[dict], None]) -> list[str]:
     for tensor in (routing["block_mask"], tq, tk, tv, length):
         bench.free(tensor)
     failures = []
-    if sparse_vs_dense["pcc"] < min_pcc:
-        failures.append(f"sparse op with everything kept against the dense ring op: PCC {sparse_vs_dense['pcc']}")
-    if record["sparse_vs_torch_pcc"] < min_pcc:
-        failures.append(f"sparse op with everything kept against torch: PCC {record['sparse_vs_torch_pcc']}")
+    # PCC alone would pass a scaled output (and a NaN one, which no `<` catches), so the worst row's relative
+    # error is checked too, against both references.
+    for reference, errors in (("the dense ring op", sparse_vs_dense), ("torch", record["sparse_vs_torch"])):
+        if not (math.isfinite(errors["pcc"]) and errors["pcc"] >= min_pcc):
+            failures.append(f"sparse op with everything kept against {reference}: PCC {errors['pcc']} < {min_pcc}")
+        if not (math.isfinite(errors["row_rel_max"]) and errors["row_rel_max"] <= max_rel):
+            failures.append(
+                f"sparse op with everything kept against {reference}: worst row is {errors['row_rel_max']} off: "
+                f"{errors['worst_row']}"
+            )
     return failures
 
 

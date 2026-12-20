@@ -1166,6 +1166,11 @@ class HostBench:
         out, _ = device_test.kept_blocks_reference(q, k, v, mask, logical_rows=length, block_size=routing["block_size"])
         if self.fault == "is noisy":
             out = out + 0.2 * out.std() * torch.randn_like(out)
+        if self.fault == "doubles the output":
+            out = 2.0 * out
+        if self.fault == "returns a nan":
+            out = out.clone()
+            out[0, 0, 0] = float("nan")
         if self.fault == "differs between calls" and self.sparse_calls % 2 == 0:
             out = out + 1e-3
         return out
@@ -1345,9 +1350,26 @@ def test_device_correctness_case_catches_a_faulty_op(small_device_cases, fault, 
     assert rows[-1] == {**rows[-1], "case": "correctness", "done": True, "failures": len(failures)}
 
 
-def test_device_whole_clip_case_catches_a_faulty_op(small_device_cases):
-    failures = device_test.run_cases(HostBench("attends the pad rows"), ["whole_clip"], device_test.make_emitter())
-    assert len(failures) == 2 and "against the dense ring op" in failures[0] and "against torch" in failures[1]
+@pytest.mark.parametrize(
+    ("fault", "expect"),
+    [
+        # against the dense ring op, then against torch; per reference the PCC bar, then the worst-row bar
+        ("attends the pad rows", [("dense", "PCC"), ("dense", "worst row"), ("torch", "PCC"), ("torch", "worst row")]),
+        # the PCC of a scaled output is 1.0: only the worst-row bar sees it
+        ("doubles the output", [("dense", "worst row"), ("torch", "worst row")]),
+        # a NaN passes every `<`: both bars want a finite number
+        ("returns a nan", [("dense", "PCC"), ("dense", "worst row"), ("torch", "PCC"), ("torch", "worst row")]),
+    ],
+)
+def test_device_whole_clip_case_catches_a_faulty_op(small_device_cases, fault, expect):
+    failures = device_test.run_cases(HostBench(fault), ["whole_clip"], device_test.make_emitter())
+    kinds = [
+        ("dense" if "against the dense ring op" in failure else "torch", "PCC" if ": PCC " in failure else "worst row")
+        for failure in failures
+    ]
+    assert kinds == expect, failures
+    rows = read_results(small_device_cases)
+    assert rows[-1] == {**rows[-1], "case": "whole_clip", "done": True, "failures": len(failures)}
 
 
 def test_device_cases_stop_after_a_case_raises_unless_told_to_go_on(small_device_cases, monkeypatch, expect_error):

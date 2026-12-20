@@ -726,6 +726,9 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
         with self._track_cache_misses(on_event, "denoising"):
             t_previous = time.perf_counter()
             last_sigma = start_sigma
+            # The sigma the latents are at: pure noise before the first forward, then the last sigma of the stage
+            # that ran, or what a re-grid that re-times them returned. Every stage has to start exactly there.
+            state_sigma = 1.0 if start_sigma is None else float(start_sigma)
             for position, stage in enumerate(run_stages):
                 between: dict = {}
                 regrid = regrids[position]
@@ -771,6 +774,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                                     f"{float(regrid_sigma)}, but the stage's sigma list starts at "
                                     f"{float(stage.video_sigmas[0])}"
                                 )
+                            state_sigma = float(regrid_sigma)
                         else:
                             latents = result
                         expected = (1, channels, num_latent_frames, *stage.grid)
@@ -826,6 +830,14 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                         between["dump_s"] = round(dump_s, 4)
                     grid = stage.grid
                 between["since_previous_s"] = round(time.perf_counter() - t_previous, 4)
+                stage_sigma = float(stage.video_sigmas[0])
+                if abs(state_sigma - stage_sigma) > 1e-6:
+                    # A stage list with a gap or an overlap would otherwise run the model at the wrong noise level.
+                    raise ValueError(
+                        f"stage {stage.index}: the latents are at sigma {state_sigma}, but the stage's sigma list "
+                        f"starts at {stage_sigma} (a stage starts where the one before it ended, or where its "
+                        "re-grid put the latents)"
+                    )
                 ctx.grid = grid
                 ctx.pending = {"first_forward": stage.first_forward, "between": between}
                 # `_denoise` frees the prompt embeddings it is given after the text refiner: every stage but the
@@ -842,7 +854,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                     on_event=on_event,
                 )
                 t_previous = time.perf_counter()
-                last_sigma = float(stage.video_sigmas[-1])
+                last_sigma = state_sigma = float(stage.video_sigmas[-1])
 
         if ctx.want_latents:
             ctx.video_latents = unpatchify_video_tokens(video_rows.clone(), num_latent_frames, *grid, channels, patch)

@@ -677,7 +677,8 @@ class C2SRequest:
 
     - `spatial` = `{"A": .., "beta": ..}`: power law of the latents' spatial spectrum (needed with `delta` or `eta`);
     - `delta`: the coarse schedule's tolerance; None = one full-grid stage (the base request);
-    - `grids`: allowed TOKEN grids `[h_tok, w_tok]` (latent grid = 2x), the full grid is always allowed;
+    - `grids`: allowed TOKEN grids `[h_tok, w_tok]` (latent grid = 2x), the full grid is always allowed; the default
+      is the 16:9 ladder `C2S_DEFAULT_TOKEN_GRIDS`, so a request on another canvas gives its own list;
     - `noise`: `coupled` (default) or `fresh`, see `C2S_NOISE`; the audio noise is always the baseline's;
     - `eta`, `temporal` (`{"A", "beta"}`), `window` (`{"floor": [wt, wh, ww], "temporal_window": bool}`): the
       sparse schedule's settings. With `eta` every forward attends through the plan's window

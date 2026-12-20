@@ -47,6 +47,7 @@ import pytest
 from loguru import logger
 
 import ttnn
+from models.common.utility_functions import is_blackhole
 from models.perf.benchmarking_utils import BenchmarkProfiler
 
 from ....pipelines.events import profiler_event_callback
@@ -114,14 +115,15 @@ _STATE_KEYS = ("start", "dump_states")
 _ATTENTION_KEYS = ("window", "attn_window", "attn_windows", "windows", "attn_force_sparse", "attn_dense_above")
 
 # Denoise stage of the unchanged pipeline for the 15 s 1344x768 fox request (50 sigma points, seed 0): one measurement
-# through this harness with mode off at main b2782108 on one galaxy at 130 W. Rows of that shape carry their ratio
-# against it; `speedup_vs_off_job_denoise` is the same ratio against a mode-off job of the same run (see `_run_job`).
+# through this harness with mode off at main b2782108 on one Blackhole galaxy (mesh 4x8) at 130 W. Rows of that shape
+# on that mesh carry their ratio against it (the power limit is not visible here); `speedup_vs_off_job_denoise` is
+# the same ratio against a mode-off job of the same run (see `_run_job`).
 BASELINE_DENOISE_S = 236.506
 BASELINE_DENOISE_SOURCE = (
     "stage_denoising_s of one mode off job at main b2782108 (15 s 1344x768, 50 sigma points, seed 0, fox prompt, "
-    "one galaxy at 130 W)"
+    "one Blackhole galaxy, mesh 4x8, at 130 W)"
 )
-BASELINE_SHAPE = {"duration_s": 15.0, "steps": 50, "aspect": (16, 9)}
+BASELINE_SHAPE = {"duration_s": 15.0, "steps": 50, "aspect": (16, 9), "mesh": (4, 8)}
 
 
 def _utc() -> str:
@@ -299,6 +301,9 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
         duration_s == BASELINE_SHAPE["duration_s"]
         and steps == BASELINE_SHAPE["steps"]
         and aspect == BASELINE_SHAPE["aspect"]
+        # The baked-in number comes from one Blackhole galaxy: another mesh or arch gets no ratio against it.
+        and tuple(pipeline.mesh_device.shape) == BASELINE_SHAPE["mesh"]
+        and is_blackhole()
     )
     start_forward = int((request.get("start") or {}).get("forward", 0))
     whole_request = start_forward == 0
@@ -370,7 +375,7 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
                 else f"not computed: the request starts at forward {start_forward} from a given state"
             )
             if same_shape_as_baseline
-            else "not computed: the baseline number is for 15 s, 50 sigma points, 16:9",
+            else "not computed: the baseline is 15 s, 50 sigma points, 16:9, one Blackhole galaxy (4x8)",
             # Against the first mode-off job of the same length that ran before this one in the same file.
             "off_job": None if reference is None else reference[0],
             "speedup_vs_off_job_denoise": round(reference[1] / denoise_s, 4)
@@ -474,6 +479,8 @@ def test_c2s_bench(mesh_device, reset_seeds):
             "label": label,
             "job": name,
             "job_index": index,
+            "mesh": [int(n) for n in mesh_device.shape],
+            "arch": ttnn.get_arch_name(),
             "note": job.get("note"),
             "utc_start": _utc(),
             "create_s": round(create_s, 1),
