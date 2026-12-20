@@ -18,8 +18,16 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
-#ifdef XRS_PZ
+#if defined(XRS_PZ) || defined(PROFILE_KERNEL)
 #include "api/debug/kernel_profiler.hpp"
+#endif
+// NAT23 zone stamps (device-profiler builds only, PROFILE_KERNEL; nothing otherwise): the in1 sender's block phases,
+// I1_RSV (its CB slot), I1_BAR (the read barrier after the block's issue: interleaved / natural-order reads),
+// I1_SEMW (the receivers' ready count) and I1_MC (the block's multicast and flag)
+#if defined(PROFILE_KERNEL)
+#define AMM_I1Z(n) DeviceZoneScopedN(n)
+#else
+#define AMM_I1Z(n)
 #endif
 #include "api/debug/assert.h"
 #include "hostdevcommon/common_values.hpp"
@@ -882,7 +890,10 @@ void kernel_main() {
                         }
 #elif !defined(IN1_SHARDED)
                         // Operand 1 - interleaved
-                        dfb_in1.reserve_back(in1_block_num_tiles);
+                        {
+                            AMM_I1Z("I1_RSV");
+                            dfb_in1.reserve_back(in1_block_num_tiles);
+                        }
                         uint32_t in1_write_offset = 0;
                         const uint64_t in1_start_address =
                             dfb_in1.get_write_ptr();  // copy start address of block, to be used for mcasting
@@ -1015,7 +1026,10 @@ void kernel_main() {
                         in1_tensor_current_inner_dim_block_start_tile_id += in1_tensor_next_block_stride;
 
                         // Barrier! make sure the reads are done
-                        noc.async_read_barrier();
+                        {
+                            AMM_I1Z("I1_BAR");
+                            noc.async_read_barrier();
+                        }
 #ifdef AMM_IN1_SPLIT
                         while (*amm_il_done < amm_il_blk) {  // the NoC1 RISC's half of this block has landed
                             invalidate_l1_cache();
@@ -1034,8 +1048,13 @@ void kernel_main() {
                         // wait until all in1 mcast destinations have atomically incremented the in1 semaphore_addr
                         // (i.e. its value should be in0_mcast_num_dests), then reset the semaphore_addr value back to
                         // zero for the next block
-                        sender_sem.wait(in1_mcast_num_dests);
+                        {
+                            AMM_I1Z("I1_SEMW");
+                            sender_sem.wait(in1_mcast_num_dests);
+                        }
                         sender_sem.set(0);
+                        {
+                        AMM_I1Z("I1_MC");
 
                         // Now we have the block in the CB address, we can mcast to dests!
                         const MulticastEndpoint mcast_dst;
@@ -1072,6 +1091,7 @@ void kernel_main() {
                             in1_mcast_dest_noc_end_x,
                             in1_mcast_dest_noc_end_y,
                             in1_mcast_num_cores);
+                        }  // I1_MC
 #endif  // SKIP_MCAST
 
 #ifndef IN1_SHARDED
