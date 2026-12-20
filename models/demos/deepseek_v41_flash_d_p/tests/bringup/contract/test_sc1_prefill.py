@@ -112,9 +112,14 @@ def test_sc1_prefill(mesh_device, tmp_path, monkeypatch):
     # Slot 0 must remain identical to the uninterrupted golden prompt.
     plan = [(0, 0, 5120), (1, 0, 2536), (0, 5120, 10240), (1, 2496, 6072)]
     plan.extend((0, a, a + 5120) for a in range(10240, len(ids), 5120))
-    plan.extend([(1, 0, 31), (0, 51200, 56320)])
+    plan.append((1, 0, 31))
+    # The source ring holds 192 rows. Rewinding 5120 discards the previous
+    # window, so running the last chunk twice gives different starting states.
+    # Rebuild from position zero and compare every exported record instead.
+    repeat_at = len(plan)
+    plan.extend((0, a, a + R.CHUNK) for a in range(0, len(ids), R.CHUNK))
     other = ids[::-1].copy()
-    prior = None
+    prior = {}
     for request, (slot, start, end) in enumerate(plan):
         received.clear()
         shipped.clear()
@@ -141,6 +146,21 @@ def test_sc1_prefill(mesh_device, tmp_path, monkeypatch):
             if mismatches:
                 pytest.fail(f"Cache changed after acknowledgement for slot {slot} [{start}, {end}): {mismatches}")
         print(f"[SC1] slot {slot} [{start}, {end}) 40 ordered completions, stable cache bytes", flush=True)
+        if not slot:
+            fingerprints = {
+                key: {pos: hashlib.sha256(raw).digest() for pos, raw in records.items()}
+                for key, records in shipped.items()
+            }
+            if request >= repeat_at:
+                changed = [
+                    key
+                    for key in prior[start].keys() | fingerprints.keys()
+                    if prior[start].get(key) != fingerprints.get(key)
+                ]
+                print(f"[SC1] replay {start}, {len(changed)} cache groups changed", flush=True)
+                issues.extend(f"replay {start} changed {key}" for key in changed)
+                continue
+            prior[start] = fingerprints
         for cfg in cfgs:
             name = cfg["name"]
             for layer in cfg["layers"]:
@@ -167,12 +187,7 @@ def test_sc1_prefill(mesh_device, tmp_path, monkeypatch):
                     tensor = "compress_kv" if cfg["kind"] == "compress" else "index_k"
                     want = golden.state(src)[tensor][a:b]
                 issues.extend(C.pcc_failures(kvc, cfg, got, want.float().numpy(), layer, threshold, f"end {end}"))
-        if not slot and end == len(ids):
-            if prior is not None:
-                errors = _differences(prior, shipped)
-                print(f"[SC1] repeated final chunk, {len(errors)} cache groups differ", flush=True)
-                issues.extend(errors)
-            prior = shipped.copy()
+        print(f"[SC1] numerical and format failures so far {len(issues)}", flush=True)
     print(f"[SC1] replica mismatch {reader.replica_mismatch}, issues {len(issues)}", flush=True)
     if reader.replica_mismatch:
         pytest.fail(f"Replica mismatch: {str(reader.replica_detail[:3])[:600]}")
