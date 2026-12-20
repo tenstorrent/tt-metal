@@ -1,4 +1,4 @@
-STATUS: current item: one more card-scored eval (MMMLU, multilingual MMLU, card 83.4) | started at: 2026-12-20T06:05Z | next item: final REPORT pass (eval table vs card, hours, cost) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
+STATUS: current item: BBEH runner (subagent) and run, card 53.0 | started at: 2026-12-20T07:08Z | next item: final REPORT pass (eval table vs card, hours, cost) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -522,8 +522,11 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
   (b16 P4 is 9 µs per layer slower than b1 standalone). The stock KV update at B=16 (0.63 ms per step; the P2-fused
   write is slower there): ~2 h.
 - A 16 GB KV pool (3 GB per chip more): needs the short-chunk path off the separate gate / up weights (above).
-- Accuracy: a bf16-weight TT run to size the bfp8 weight cost directly (~1-1.5 h; bf16 weights fit for a test, not
-  next to the served KV pool); free-text (not copy) decode accuracy against fp32 beyond 32K positions (done at 119K
+- Accuracy: a bf16-weight TT decode run to size the bfp8 weight cost directly: tried 2026-12-20 (`tests/test_decode_model.py`
+  DM_WDTYPE=bf16, `logs/bf16ab_bf16_*.log`): the decode programs' static circular buffers for bf16 weight tiles clash
+  with the bucket L1 (TT_THROW, CB region ends at 1505408 B, L1 buffer at 1376192 B); making it fit means smaller
+  weight rings for a test build, ~2-3 h. The prefill-path measurement (doc/PREFILL.md) stands: bf16 weights halve
+  the prompt-token KL; free-text (not copy) decode accuracy against fp32 beyond 32K positions (done at 119K
   on a copy task only, outcome 4; a free-text 119K reference is ~3 h of CPU and a 256-token decode tail more).
 - SWE-100 (replaced by tau2, per the owner); multimodal (vision) inputs.
 
