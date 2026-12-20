@@ -57,7 +57,7 @@ def test_distinct_ids_are_left_alone():
 
 
 def test_ci_collision_case_renders_distinct_ids(monkeypatch, tmp_path):
-    # WH perf_fused hit TILE_LOOP (line 96) and UNINIT (line 117) sharing id 29134 in this case's L1_TO_L1 source.
+    # without padding, TILE_LOOP (line 96) and UNINIT (line 117) of this WH L1_TO_L1 source share id 29134.
     if get_chip_architecture() != ChipArchitecture.WORMHOLE:
         return
     monkeypatch.setattr(FuserConfig, "ARTEFACTS_DIR", tmp_path, raising=False)
