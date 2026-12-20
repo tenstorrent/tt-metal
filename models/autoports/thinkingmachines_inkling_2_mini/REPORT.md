@@ -1,4 +1,4 @@
-Current item: compare 512K served adapter and resumed session with FP32 | started 2026-12-20 02:55:12 UTC | next: measure full cold HTTP sweep and all API cases | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: time HTTP through the last full prompt at B1 and B16 | started 2026-12-20 03:24:25 UTC | next: run the four pinned supplemental card comparisons | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2647,3 +2647,5 @@ At 32K B1 the repeat on the serving revision took 15.7504 ms (37.50%). At 256K B
 | 1,048,576 | 2,555.607715 | 105.754759 | 4.14% | Attention 1,845.160 s |
 
 The 1M measurement was within .8% of the 256K extrapolation. Attention consumed 1,934.942 s in the clocked pass, against 89.782 s useful matmul time. The entire profile took 2,556.326 s versus 2,452.620 s within the timed stages. The last prompt chunk alone took 8.843 s. Unlike the short prompts, global attention dominates the longest case. All eight global visits retain full cache history.
+
+**Full HTTP sweep.** 512K resume and teacher controls passed on 70c002d4a37. Repeat all 22 API cases on that revision, measure cold prompts through 1,048,448 and 16 × 65,408 with 128 output tokens per user, verify overlap and continuation again. Estimated 1.6 h including 22 API tests and controls. The 1M capacity is shared across requests.
