@@ -4,7 +4,7 @@ next-token logits of a W-row window in the long32k golden format, for tests/test
 Window: --at loop  -> starts 128 tokens before the first 8-token repetition run (loop onset)
         --at end   -> the last W rows of the reply
         --at <int> -> starts at that token position
-Usage: python replay_ref.py <replies.jsonl> <id> <out_prefix> [--at end|loop|N] [--w 256] [--eval gpqa198|bbeh]
+Usage: python replay_ref.py <replies.jsonl> <id> <out_prefix> [--at end|loop|N] [--w 256] [--eval gpqa198|bbeh|mmmlu] [--seed 2026]
 Saves ids (only up to the window end), tail_logits [W, V] (row j = position P-1+j), json n_prompt = P, role."""
 import argparse
 import json
@@ -40,12 +40,17 @@ def main():
     ap.add_argument("--w", type=int, default=256)
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--threads", type=int, default=10)
-    ap.add_argument("--eval", default="gpqa198", choices=["gpqa198", "bbeh"])
+    ap.add_argument("--eval", default="gpqa198", choices=["gpqa198", "bbeh", "mmmlu"])
+    ap.add_argument("--seed", type=int, default=2026)  # mmmlu task-list seed
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     rows = [json.loads(l) for l in open(a.replies)]
     r = next(x for x in rows if x["id"] == a.id)
-    if a.eval == "bbeh":
+    if a.eval == "mmmlu":
+        import mmmlu as Mm
+
+        qs = {q["id"]: q for q in Mm.load(50, a.seed)[0]}
+    elif a.eval == "bbeh":
         import bbeh as B
 
         qs = {q["id"]: q for q in B.load("mini", None, 0)[0]}
