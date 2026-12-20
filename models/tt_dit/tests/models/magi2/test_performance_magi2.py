@@ -368,6 +368,16 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
         prompt, images = (PROMPT2 if os.environ.get("MAGI2_FULL_PROMPT") == "2" else PROMPT), None
     seed = int(os.environ.get("MAGI2_SEED", SEED))  # accuracy studies over seeds
     code = "new" if hasattr(tm, "SplitText") else "base"
+    # with MAGI2_SAVE_LATENT (comparing code versions): outputs tagged by the inputs and the model files
+    variant = ""
+    if os.environ.get("MAGI2_SAVE_LATENT"):
+        from models.tt_dit.models.transformers.magi2 import moe_magi2, transformer_magi2
+
+        digest = hashlib.sha1()
+        for module in (transformer_magi2, moe_magi2):
+            with open(module.__file__, "rb") as f:
+                digest.update(f.read())
+        variant = f"-p{os.environ.get('MAGI2_FULL_PROMPT', '1')}-s{seed}-{digest.hexdigest()[:8]}"
     for clip in (1, 2):
         pipe.timings = {}
         peak.start()
@@ -385,7 +395,7 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
             build["call"] = t1["call_s"] - timings["call_s"] - sum(v for k, v in t1.items() if k.endswith("_load_s"))
         view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
         frames = result["video"]
-        out_dir = output_dir(tmp_path, f"full_{tag}_{clip}")
+        out_dir = output_dir(tmp_path, f"full_{tag}{variant}_{clip}")
         write_video(frames, result["fps"], out_dir, result["audio"], result["audio_sample_rate"])
         mean = check_frames(frames, out_dir, prompt)
         # the first frame copies <Figure 1> where it has the frame's shape: a 16:9 "original" image (not a square one)
@@ -411,14 +421,7 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
         }  # fmt: skip
         logger.info(f"MAGI2 RESULT {json.dumps(line)}")
         if os.environ.get("MAGI2_SAVE_LATENT"):  # for comparing two code versions' latents (tagged by the model file)
-            from models.tt_dit.models.transformers.magi2 import moe_magi2, transformer_magi2
-
-            digest = hashlib.sha1()
-            for module in (transformer_magi2, moe_magi2):
-                with open(module.__file__, "rb") as f:
-                    digest.update(f.read())
-            code = digest.hexdigest()[:8]
-            inputs = f"-p{os.environ.get('MAGI2_FULL_PROMPT', '1')}-s{seed}"
+            inputs, code = variant.rsplit("-", 1)
             name = f"latent_{tag}{inputs}_{clip}_{code}.pt"
             torch.save(result["video_latent"], os.path.join(os.environ["MAGI2_OUTPUT"], name))
         with open(results_path, "a") as f:
