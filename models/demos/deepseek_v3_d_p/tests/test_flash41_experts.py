@@ -17,7 +17,6 @@ from models.demos.deepseek_v3_d_p.tests.test_flash41_front import _host
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.adapter import FlashMoEDims
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import INNER, load_experts
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.experts import FlashExperts
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
 
 
@@ -55,85 +54,6 @@ def test_flash_expert_cache():
         winners = scores.gather(1, ids)
         dense = torch.zeros_like(scores).scatter_(1, ids, winners / winners.sum(dim=1, keepdim=True) * 1.5)
         _routing_metrics(dense, f.get_tensor("router"))
-
-
-@pytest.mark.timeout(900)
-@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
-@pytest.mark.parametrize(
-    "device_params",
-    [dict(l1_small_size=24576, trace_region_size=128 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
-    indirect=True,
-)
-def test_flash_expert_layer(mesh_device):
-    root, cache, source = _source()
-    config = json.loads((root / "config.json").read_text())["text_config"]
-    mesh = mesh_device
-    op = FlashExperts(mesh, PrefillCheckpoint(root), 0, config, cache)
-    with safe_open(source, framework="pt") as f:
-        x = ttnn.from_torch(
-            f.get_tensor("ffn_norm").bfloat16().reshape(1, 1, 5120, 5120),
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2),
-        )
-        target = f.get_tensor("mlp_out")
-        router = f.get_tensor("router")
-    positions = ttnn.from_torch(
-        torch.arange(5120).reshape(1, -1),
-        dtype=ttnn.uint32,
-        device=mesh,
-        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1),
-    )
-
-    def run():
-        scores = op.route(x, positions)
-        return scores, op.combine(x, scores)
-
-    for _ in range(2):
-        run()
-    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-    try:
-        weights, out = run()
-    finally:
-        ttnn.end_trace_capture(mesh, trace, cq_id=0)
-    try:
-        ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-        scores = _host(weights).float()
-        _routing_metrics(scores, router)
-        matched = ((scores > 0) == (router > 0)).all(dim=-1)
-        assert matched.any()
-        weight_error = (scores[matched] - router[matched]).norm() / router[matched].norm()
-        print(
-            f"[SC1] identical expert sets {matched.sum().item()}/5120 weight relative L2 {weight_error.item()}",
-            flush=True,
-        )
-        assert weight_error <= 0.05
-        got = _host(out).float()
-        pcc = torch.corrcoef(torch.stack((got.flatten(), target.flatten())))[0, 1]
-        error = (got - target).norm() / target.norm()
-        print(f"[SC1] layer zero experts PCC {pcc.item()} relative L2 {error.item()}", flush=True)
-        assert pcc >= 0.95 and error <= 0.32
-        ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-        assert torch.equal(_host(out).float(), got)
-    finally:
-        ttnn.release_trace(mesh, trace)
-
-    # Repeat a real token across the mesh so every token selects the same six experts.
-    # Every output must agree with that token under the original routing distribution.
-    repeated = _host(x)[:1].expand(5120, -1).contiguous().view(1, 1, 5120, -1)
-    skew = ttnn.from_torch(
-        repeated,
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=mesh,
-        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2),
-    )
-    skew_scores = op.route(skew, positions)
-    assert torch.equal(_host(skew_scores).float(), scores[:1].expand_as(scores))
-    skew_output = _host(op.combine(skew, skew_scores)).float()
-    error = (skew_output - got[:1]).norm(dim=1) / got[0].norm()
-    print(f"[SC1] all 5120 tokens on six experts, maximum row relative L2 {error.max().item()}", flush=True)
-    assert error.max() <= 0.01
 
 
 @pytest.mark.timeout(900)

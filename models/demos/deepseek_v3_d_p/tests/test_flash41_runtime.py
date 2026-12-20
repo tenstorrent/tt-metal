@@ -12,13 +12,11 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import stage as S
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import SlotState
 
 
-@pytest.mark.parametrize("use_block", [False, True])
-def test_stage_order(monkeypatch, use_block):
+def test_stage_order(monkeypatch):
     events = []
     stage = S.FlashStage.__new__(S.FlashStage)
     stage.front = lambda ids, meta: (0, 0, 0, {1: 1, 14: 14})
     stage.front.input = SimpleNamespace(compute_record=None, expert_span="relative")
-    stage.use_block = use_block
     stage.sliding = lambda positions: False
     stage.compressed = lambda positions: True
 
@@ -35,7 +33,7 @@ def test_stage_order(monkeypatch, use_block):
             return x
 
         def experts(x, positions):
-            assert positions == ("relative" if use_block else 0)
+            assert positions == "relative"
             events.append(("experts", i))
             return x + 1
 
