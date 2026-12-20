@@ -74,61 +74,62 @@ The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout
 | 8a98e57bd17 | 22/22 | [HTTP recorder](DEVELOPMENT.md#http-teacher-run-at-8a98e57bd17), 580.34 s. All 139 teacher-forced replies replayed. |
 | 3d05333c791 | **22/22** | Calibrated TP4, 437.94 s. Host 6,048 of 8,676 parameter-test steps (69.71%), full-device 2,620, filtered 8. No failures. |
 | 70c002d4a37 | **22/22** | Compact K helpers, paired prompts, 128-token retention. 439.54 s. Host 6,037/8,656 (69.74%), full-device 2,611, filtered 8. No failures. |
+| 6fa2f94e6cf | **22/22** | Evaluation harness only. Same model, launcher and default arguments. 359.97 s. Host 6,029/8,657, full-device 2,620, filtered 8. No failures or waivers. |
 
 <details><summary>Results by API parameter and revision</summary>
 
 P = passed, F = failed. Each column covers one completed 22-case suite. Earlier attempts that failed before case discovery are listed above. The stand-in uses random weights.
 
-| Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 | 3d05333 | 70c002d |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `n[2]` | P | P | P | P | P | P | P | P | P |
-| `n[3]` | P | P | P | P | P | P | P | P | P |
-| `max_tokens[5]` | P | P | P | P | P | P | P | P | P |
-| `max_tokens[10]` | P | P | P | P | P | P | P | P | P |
-| `stop[stop_seq0]` | P | F | P | P | P | P | P | P | P |
-| `stop[stop_seq1]` | P | P | P | P | P | P | P | P | P |
-| `seed_reproducibility` | P | P | P | P | P | P | P | P | P |
-| `coherence_verbatim_echo` | F | F | P | P | P | P | P | P | P |
-| `non_uniform_seeding` | P | F | P | P | P | P | P | P | P |
-| `logprobs` | P | P | P | P | P | P | P | P | P |
-| `determinism_parameters[temperature-0.0]` | P | P | P | P | P | P | P | P | P |
-| `determinism_parameters[top_k-1]` | P | P | F | P | P | P | P | P | P |
-| `determinism_parameters[top_p-0.01]` | P | P | F | P | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-repeat_trap-messages0]` | P | P | F | P | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-semantic_repetition-messages2]` | P | P | F | P | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-repeat_trap-messages0]` | P | F | F | P | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | P | F | F | P | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-repeat_trap-messages0]` | F | F | F | P | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-natural_repetition-messages1]` | F | F | F | P | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | F | F | F | P | P | P | P | P | P |
-| Passed | 18 | 14 | 11 | 22 | 22 | 22 | 22 | 22 | 22 |
+| Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 | 3d05333 | 70c002d | 6fa2f94 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `n[2]` | P | P | P | P | P | P | P | P | P | P |
+| `n[3]` | P | P | P | P | P | P | P | P | P | P |
+| `max_tokens[5]` | P | P | P | P | P | P | P | P | P | P |
+| `max_tokens[10]` | P | P | P | P | P | P | P | P | P | P |
+| `stop[stop_seq0]` | P | F | P | P | P | P | P | P | P | P |
+| `stop[stop_seq1]` | P | P | P | P | P | P | P | P | P | P |
+| `seed_reproducibility` | P | P | P | P | P | P | P | P | P | P |
+| `coherence_verbatim_echo` | F | F | P | P | P | P | P | P | P | P |
+| `non_uniform_seeding` | P | F | P | P | P | P | P | P | P | P |
+| `logprobs` | P | P | P | P | P | P | P | P | P | P |
+| `determinism_parameters[temperature-0.0]` | P | P | P | P | P | P | P | P | P | P |
+| `determinism_parameters[top_k-1]` | P | P | F | P | P | P | P | P | P | P |
+| `determinism_parameters[top_p-0.01]` | P | P | F | P | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-repeat_trap-messages0]` | P | P | F | P | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-semantic_repetition-messages2]` | P | P | F | P | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-repeat_trap-messages0]` | P | F | F | P | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | P | F | F | P | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-repeat_trap-messages0]` | F | F | F | P | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-natural_repetition-messages1]` | F | F | F | P | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | F | F | F | P | P | P | P | P | P | P |
+| Passed | 18 | 14 | 11 | 22 | 22 | 22 | 22 | 22 | 22 | 22 |
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 498 completed jobs through 2026-12-20 03:24:16 UTC. Total 34.7871 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 499 completed jobs through 2026-12-20 04:41:57 UTC. Total 36.0790 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 04:37:09 UTC
+## Run cost at 2026-12-20 04:51:06 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,394.9418 API-equivalent · 2,620,398,881 tokens
+$1,395.8733 API-equivalent · 2,622,395,713 tokens
 
-37.2440 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+37.4766 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2604574690 | 2583806389 | 0 | 4839472 | 2609414162 | 1393.2478 | 142.5324 |
+| gpt-6.3-astra | 2606569435 | 2585794534 | 0 | 4841559 | 2611410994 | 1394.1794 | 142.7649 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2615497386 | 2594445514 | 0 | 4901495 | 2620398881 | 1394.9418 | 37.2440 |
+| Total (elapsed) | 2617492131 | 2596433659 | 0 | 4903582 | 2622395713 | 1395.8733 | 37.4766 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1107425599 | 1099173538 | 0 | 1863607 | 1109289206 | 580.2302 | 37.2440 |
+| main | 1109420344 | 1101161683 | 0 | 1865694 | 1111286038 | 581.1617 | 37.4766 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -138,7 +139,7 @@ $1,394.9418 API-equivalent · 2,620,398,881 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2615497386 | 2594445514 | 0 | 4901495 | 2620398881 | 1394.9418 | 37.2440 |
+| Total (elapsed) | 2617492131 | 2596433659 | 0 | 4903582 | 2622395713 | 1395.8733 | 37.4766 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -606,8 +607,9 @@ $1,394.9418 API-equivalent · 2,620,398,881 tokens
 | audit SWE trial 89 onward and investigate reply flags | 314320 | 312552 | 0 | 667 | 314987 | 0.1658 | 1.4610 |
 | measure 1M prefill and every decode bucket on real histories | 5385691 | 5208870 | 0 | 7564 | 5393255 | 3.8007 | 1.4925 |
 | compare 512K served adapter and resumed session with FP32 | 3736818 | 3717338 | 0 | 4822 | 3741640 | 1.8357 | 0.4869 |
-| time HTTP through the last full prompt at B1 and B16 | 3367026 | 3354488 | 0 | 2841 | 3369867 | 1.5557 | 1.2121 |
-| Total (elapsed) | 2615497386 | 2594445514 | 0 | 4901495 | 2620398881 | 1394.9418 | 37.2440 |
+| time HTTP through the last full prompt at B1 and B16 | 4027361 | 4011678 | 0 | 4025 | 4031386 | 1.8911 | 1.2948 |
+| run all 22 API tests then both ARC text samples | 1334410 | 1330955 | 0 | 903 | 1335313 | 0.5961 | 0.1498 |
+| Total (elapsed) | 2617492131 | 2596433659 | 0 | 4903582 | 2622395713 | 1395.8733 | 37.4766 |
 
 <!-- /measured-costs -->
 
@@ -2715,3 +2717,5 @@ The evaluation convention uses 5.4B active and 26.4B physical parameters at 560 
 At 16 users with 65,408 input tokens each, 253.40 of 263.72 s (96.1%) between first and last tokens went to the other prefill forwards. At 32K the corresponding fraction is 151.74/162.33 (93.5%). For this workload faster standalone decode would have little effect on the cold burst. A 1-user long request has no such overlap. Its full-pool TTFT was within .5% of standalone 1M prefill, despite sending and validating 1M input IDs through HTTP.
 
 **Additional evaluations, first two groups.** The full HTTP job and all interleaved controls passed again (0/11,318 controls sampled on host, 62,807 new prompt positions). Job duration 1.292 h. Run four samples on the identical engine in 6fa2f94e6cf after the full TTI suite. Estimated 1.3–3 h ARC, 1.5–2.4 h MRCR and 1.4–4 h GraphWalks. No changes to the engine, stack or defaults. Predeclare scores, tasks and methods from the committed driver.
+
+The last 70c002d4a37 full interleaving test reached ten simultaneous generations and had no failed controls. TTI completed 22/22 again at 6fa2f94e6cf in 359.97 s immediately before ARC. The two revisions have no differences in model kernels, adapter, serving code or test controls. All future evaluations in this group use the same engine instance. Sampling counts start after each suite's preflight.

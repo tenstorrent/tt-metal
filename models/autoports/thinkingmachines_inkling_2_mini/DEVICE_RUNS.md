@@ -1,6 +1,6 @@
 # Device job ledger
 
-498 completed jobs through 2026-12-20 03:24:16 UTC. Total 34.7871 device hours.
+499 completed jobs through 2026-12-20 04:41:57 UTC. Total 36.0790 device hours.
 
 Each line measures command start through exit, including JIT, setup, checks, and any triage. Queue time, snapshot setup and post-exit board resets are outside the interval. A zero exit code records completion only. See [REPORT.md](REPORT.md) for estimates, kernel timings, failures, accuracy and decisions.
 
@@ -506,6 +506,7 @@ The shape column lists selected numeric or boolean CLI options. Build references
 | 496 | 12-19 11:12:58 | 70c002d4a37 | serving.verify | context 1048576 pool 1048576 evaluation | – | 1 | 51159.2 | 14.21090 |
 | 497 | 12-20 01:25:38 | 70c002d4a37 | tests.real_history | length 1048576 chunk-trace last-row | – | 0 | 5362.8 | 1.48967 |
 | 498 | 12-20 02:55:13 | 70c002d4a37 | tests.accuracy | context 1048576 pool 1181696 hybrid resume | – | 0 | 1742.7 | 0.48407 |
+| 499 | 12-20 03:24:26 | 70c002d4a37 | serving.verify | context 1048576 pool 1048576 speed-long speed-buckets controls | – | 0 | 4650.9 | 1.29193 |
 
 ## Explicit kernel options
 
