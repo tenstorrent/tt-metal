@@ -1,4 +1,4 @@
-Status: current item: BBEH Mini (460, card 53.0 micro avg) on release commit 9e3b32d36df | started: 2026-12-20T05:35Z | next item: REPORT final pass (cost, versions, summary) before the budget ends ~14:05Z | decode DRAM util: 94% (b1, 32K: 28.22 ms/step, floor 26.41 ms)
+Status: current item: BBEH Mini, first 6 of each task (138 of 460; the full Mini ran at ~1 reply/1.7 min, ~11 h, past the budget), card 53.0 micro avg, on release commit 9e3b32d36df | started: 2026-12-20T06:50Z | next item: REPORT final pass (cost, versions, summary) before the budget ends ~14:05Z | decode DRAM util: 94% (b1, 32K: 28.22 ms/step, floor 26.41 ms)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
@@ -558,6 +558,8 @@ next to this file.
   minor improvements or long checks without a reference: added AIME 2026 (card 77.5), MMLU-Pro (77.2) and MMMLU (83.4)
   to the harness (text-only, offline-gradable; LiveCodeBench v6, BBEH and HLE not chosen: code-execution sandbox,
   harmonic-mean scoring and a 5% score respectively). They run on the release commit after the prefill window.
+  Later, with time left, LiveCodeBench v6 (sandboxed grading) and BBEH (card 53.0 is the micro average, the
+  harmonic mean is reported beside it) were added too; HLE stayed out (5% card score, a near-floor comparison).
 - Prefill package (sliding K-loop narrowing, fused q/k/v epilogue, HiFi3 SDPA) on by default: kept by accuracy
   against fp32 first (agentic, the served workload closest to its bound, KL 0.0265 → 0.0195; reasoning better; code
   p95/top-1 better, mean worse from one position; window1536 top-1 −0.3 point; long32k 0.0089 → 0.0116, within bounds)
