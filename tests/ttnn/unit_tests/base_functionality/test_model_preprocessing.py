@@ -120,20 +120,46 @@ def test_fold_batch_norm2d_without_affine(with_bias):
     assert torch.allclose(expected, actual, atol=1e-5, rtol=1e-4)
 
 
-def test_model_cache_without_git_hash(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_bias", [True, False])
+def test_fold_batch_norm2d_keeps_conv_dtype(with_bias):
+    conv = torch.nn.Conv2d(4, 8, 3, bias=with_bias, dtype=torch.bfloat16)
+    bn = torch.nn.BatchNorm2d(8, affine=False)
+    bn.eval()
+
+    weight, bias = fold_batch_norm2d_into_conv2d(conv, bn)
+
+    assert weight.dtype == bias.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("saved_version", [None, "abc123"])
+def test_model_cache_without_git_hash(tmp_path, monkeypatch, saved_version):
     import ttnn.model_preprocessing as model_preprocessing
 
-    monkeypatch.setattr(model_preprocessing, "git_hash", lambda: None)
+    current_version = [saved_version]
+    monkeypatch.setattr(model_preprocessing, "git_hash", lambda: current_version[0])
     monkeypatch.setattr(ttnn.CONFIG, "model_cache_path", tmp_path)
+    monkeypatch.setattr(ttnn.CONFIG, "enable_model_cache", True)
     created = []
 
     def initialize_model():
         created.append(1)
         return torch.nn.Sequential(torch.nn.Linear(32, 32))
 
-    with use_ttnn_model_cache():
-        first = preprocess_model_parameters(model_name="no_git_model", initialize_model=initialize_model)
-        second = preprocess_model_parameters(model_name="no_git_model", initialize_model=initialize_model)
+    def load():
+        return preprocess_model_parameters(model_name="no_git_model", initialize_model=initialize_model)
 
+    first = load()
+    current_version[0] = None
+    second = load()
     assert len(first) == len(second) == 1
     assert len(created) == 1
+
+    # A dump that stopped before the version file was written is rebuilt
+    (tmp_path / "no_git_model" / "version.txt").unlink()
+    load()
+    assert len(created) == 2
+
+    # A known version still has to match
+    current_version[0] = "def456"
+    load()
+    assert len(created) == 3

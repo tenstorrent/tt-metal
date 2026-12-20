@@ -1116,7 +1116,7 @@ def test_group_norm_DRAM_mean_rstd_program_cache(device):
     assert device.num_program_cache_entries() == cache_entries
 
 
-def test_dram_group_norm_params_from_torch_on_host():
+def test_dram_group_norm_params_from_torch_on_host(expect_error):
     # device=None is documented as host setup when a core_grid is given
     channels, groups = 64, 2
     weight = torch.randn(channels)
@@ -1132,3 +1132,6 @@ def test_dram_group_norm_params_from_torch_on_host():
     assert tt_weight.storage_type() == ttnn.StorageType.HOST
     assert tt_mask.storage_type() == ttnn.StorageType.HOST
     assert torch.equal(ttnn.to_torch(tt_weight).float(), expected_weight.to(torch.bfloat16).float())
+
+    with expect_error(ValueError, "device must be provided"):
+        ttnn.dram_group_norm_params_from_torch(weight, channels, groups, None, mesh_axis=0, core_grid=core_grid)
