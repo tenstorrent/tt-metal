@@ -30,11 +30,13 @@ inline void require_hardware(const distributed::MeshShape& mesh_shape, std::opti
 
     std::vector<uint32_t> needed(mesh_shape.cbegin(), mesh_shape.cend());
     bool fits = false;
-    if (mesh_shape.is_line_topology() && system_shape.dims() == 2) {
-        // A line is laid out as a snake through the 2-D system mesh, so only the device count matters.
-        fits = mesh_shape.mesh_size() <= system_shape.mesh_size();
+    if (mesh_shape.is_line_topology()) {
+        // A line is laid out as a snake through a 2-D system mesh, so only the device count matters.
+        fits = system_shape.dims() == 2 && mesh_shape.mesh_size() <= system_shape.mesh_size();
     } else if (mesh_shape.dims() == system_shape.dims()) {
-        for (size_t rotation = 0; rotation < needed.size() && !fits; ++rotation) {
+        // Only 2-D meshes may be placed rotated.
+        const size_t orientations = system_shape.dims() == 2 ? 2 : 1;
+        for (size_t rotation = 0; rotation < orientations && !fits; ++rotation) {
             fits = true;
             for (size_t i = 0; i < needed.size(); ++i) {
                 fits = fits && needed[i] <= system_shape[i];

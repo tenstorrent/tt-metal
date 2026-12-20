@@ -7,6 +7,8 @@
 // the mutually exclusive TT_METAL_DEVICE_PROFILER); add TT_METAL_STREAMING_PROFILER_TRACY=1 to check against a
 // connected tracy-capture. Grid and iterations via argv.
 //
+// Hardware: Wormhole or Blackhole; the streaming profiler isn't supported on Quasar.
+//
 // --bench K prices one marker kind on the device instead: K = 0 spin only, 1 empty DeviceZoneScopedN,
 // 2 DeviceRecordEvent, 3 DeviceTimestampedData, 4 / 5 DeviceZoneScopedNIf with an opaque runtime true / false.
 // Each RISC times bursts against its wall clock and the host prints cycles per marker; the K = 0 run with the
