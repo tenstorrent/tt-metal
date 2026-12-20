@@ -57,7 +57,7 @@ from .storage import (  # noqa: F401
 )
 from .units.fidelity import PhaseMemo
 from .units.pack_effects import PackEdgeMask
-from .units.sfpu import Dst, Sfpu, VectorUnit
+from .units.sfpu import Dst, Sfpu, SrcSBank, VectorUnit
 from .units.warn import UnmodelledHardwareWarning  # noqa: F401
 
 
@@ -212,6 +212,31 @@ class DataTransferBlocks:
             l1_acc_onto=l1_acc_onto,
         )
 
+    def srcs_to_l1(
+        self,
+        srcs_values: torch.Tensor,
+        l1_format: DataFormat,
+        srcs_format: DataFormat,
+        *,
+        geometry: Geometry = Geometry(),
+    ) -> bytearray:
+        """Pack SrcS into L1, the PACK1 half mirroring :meth:`l1_to_srcS`.
+        Quasar only.
+
+        The packer converts from a SrcS holding `srcs_format` as from a Dest
+        holding it. An MX output, which SrcS packs slice by slice, is not
+        modelled.
+        """
+        self.arch.unpack.check_has_srcs()
+        if l1_format.is_mx_format():
+            raise ValueError(
+                f"a pack of SrcS to {l1_format}, whose blocks follow the SrcS "
+                f"slices, is not modelled"
+            )
+        return self.arch.pack.dest_to_l1(
+            srcs_values, l1_format, srcs_format, geometry=geometry
+        )
+
     # ------------------------------------------------------------------
     # L1 access and format queries
     # ------------------------------------------------------------------
@@ -359,9 +384,16 @@ class DataTransferBlocks:
         """A Dst for the SFPU to work on, all zeros."""
         return self._sfpu.dst()
 
-    def sfpu_vector_unit(self, dst: Dst, passes: int) -> VectorUnit:
-        """The SFPU in its reset state on `dst`, run as `passes` loop trips."""
-        return self._sfpu.vector_unit(dst, passes)
+    def sfpu_srcs(self, slices: int, srcs_format: DataFormat) -> SrcSBank:
+        """A SrcS for the SFPU to work on, one bank of zeros per slice."""
+        return self._sfpu.srcs(slices, srcs_format)
+
+    def sfpu_vector_unit(
+        self, dst: Dst, passes: int, srcs: Optional[SrcSBank] = None
+    ) -> VectorUnit:
+        """The SFPU in its reset state on `dst` and `srcs`, run as `passes`
+        loop trips."""
+        return self._sfpu.vector_unit(dst, passes, srcs)
 
 
 # Factory functions rather than subclasses, because a subclass would bring back

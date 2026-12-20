@@ -49,6 +49,13 @@ class Mod0(IntEnum):
     HI16_ONLY = 15
 
 
+class SfpuReg(IntEnum):
+    """The register an SFPLOAD or SFPSTORE reaches, bit 10 of its address."""
+
+    DST = 0
+    SRCS = 1
+
+
 class CastMod1(IntEnum):
     """The conversion an SFPCAST does."""
 
@@ -125,6 +132,16 @@ class MadMod1(IntFlag):
     INDIRECT_VD = 8
 
 
+class IaddMod1(IntFlag):
+    """SFPIADD's modifiers. With none set it adds LReg[VC] and LReg[VD] and
+    sets the lane flags where the sum is negative."""
+
+    ARG_IMM = 1
+    ARG_2SCOMP_LREG_DST = 2
+    CC_NONE = 4
+    CC_GTE0 = 8
+
+
 class EnccMod1(IntFlag):
     """SFPENCC's modifiers."""
 
@@ -146,6 +163,7 @@ class ConfigMod1(IntFlag):
 #: format Dest holds.
 _MODE_FORMAT = {
     Mod0.FP32: DataFormat.Float32,
+    Mod0.FP16: DataFormat.Float16,
     Mod0.BF16: DataFormat.Float16_b,
     Mod0.INT32: DataFormat.Int32,
     Mod0.INT16: DataFormat.Int16,
@@ -173,6 +191,21 @@ _CONFIG_DEFAULTS = {
 def flush_to_zero(values: torch.Tensor) -> torch.Tensor:
     """A value below the fp32 normal range becomes a zero of its sign."""
     return torch.where(values.abs() < _MIN_NORMAL, values * 0.0, values)
+
+
+def to_fp16_toward_zero(values: torch.Tensor) -> torch.Tensor:
+    """Float16 values narrowed toward zero, never to nearest, as SFPSTORE
+    narrows an fp32."""
+    nearest = values.to(torch.float32).to(torch.float16)
+    grew = nearest.to(torch.float64).abs() > values.to(torch.float64).abs()
+    return torch.where(
+        grew, torch.nextafter(nearest, torch.zeros_like(nearest)), nearest
+    )
+
+
+def _wrap_int32(values: torch.Tensor) -> torch.Tensor:
+    """An integer as a 32-bit two's complement register keeps it."""
+    return torch.remainder(values + 2.0**31, 2.0**32) - 2.0**31
 
 
 def _to_fp32(values: torch.Tensor) -> torch.Tensor:
@@ -219,15 +252,17 @@ _STORE_BITS = {
 def _store_rule(values: torch.Tensor, dest_format: DataFormat) -> torch.Tensor:
     """What a Dest holding `dest_format` keeps of LReg values stored into it.
 
-    A float below the normal range is zero, and Float16_b keeps the top 16 bits
-    of the fp32, which truncates. Int32 keeps the value. A narrower signed
-    integer keeps the sign and the low bits of the magnitude, and an unsigned
-    one keeps the low bits.
+    A float below the normal range is zero. Float16_b keeps the top 16 bits
+    of the fp32, which truncates, and Float16 narrows toward zero too. Int32
+    keeps the value. A narrower signed integer keeps the sign and the low bits
+    of the magnitude, and an unsigned one keeps the low bits.
     """
     if dest_format == DataFormat.Float32:
         return flush_to_zero(values)
     if dest_format == DataFormat.Float16_b:
         return _to_bf16(flush_to_zero(values), nearest=False)
+    if dest_format == DataFormat.Float16:
+        return to_fp16_toward_zero(flush_to_zero(values)).to(torch.float64)
     if dest_format == DataFormat.Int32:
         return values
     width = _STORE_BITS[dest_format]
@@ -274,10 +309,66 @@ class Dst:
         if dest_format != self.format:
             raise ValueError(f"Dest holds {self.format}, not {dest_format}")
         flat = self.values[self._rows(count)].reshape(-1)
-        if dest_format == DataFormat.Float16_b:
-            # Exact, as every Float16_b store truncates to 16 bits.
-            return flat.to(torch.bfloat16)
-        return flat.to(format_dict[dest_format])
+        return _as_format(flat, dest_format)
+
+
+def _as_format(values: torch.Tensor, fmt: DataFormat) -> torch.Tensor:
+    """Register values in the dtype of `fmt`. Exact, as every store into a
+    register holding `fmt` keeps no more than it holds."""
+    if fmt == DataFormat.Float16_b:
+        return values.to(torch.bfloat16)
+    return values.to(format_dict[fmt])
+
+
+class SrcSBank:
+    """SrcS as the Vector Unit reaches it: a bank of 24 rows of 16 values, or
+    12 rows of a 32-bit format, and the format record the unpacker leaves.
+
+    A tile passes through SrcS one slice at a time. Here every slice of it
+    sits in a bank of its own, ``values[slice]``, so that the passes of the
+    whole tile run side by side.
+    """
+
+    ROWS = 24
+    COLUMNS = 16
+
+    def __init__(self, slices: int, srcs_format: DataFormat) -> None:
+        self.values = torch.zeros(
+            (slices, self.ROWS, self.COLUMNS), dtype=torch.float64
+        )
+        self.format = srcs_format
+
+    @property
+    def slices(self) -> int:
+        """The banks side by side, one per slice of the tile."""
+        return self.values.shape[0]
+
+    @property
+    def rows(self) -> int:
+        """The rows a bank holds of its format."""
+        return self.ROWS // 2 if self.format in _32_BIT_FORMATS else self.ROWS
+
+    def _check_rows(self, row: int, slice_rows: int) -> None:
+        if row < 0 or row + slice_rows > self.rows:
+            raise ValueError(
+                f"rows {row} to {row + slice_rows - 1} are outside a SrcS bank "
+                f"of {self.rows} rows of {self.format}"
+            )
+
+    def write_values(self, values: torch.Tensor, row: int, slice_rows: int) -> None:
+        """Lay a tile out across the banks, `slice_rows` rows of each from
+        `row`, as the unpacker leaves one slice at a time."""
+        self._check_rows(row, slice_rows)
+        self.values[:, row : row + slice_rows] = values.to(torch.float64).reshape(
+            self.slices, slice_rows, self.COLUMNS
+        )
+
+    def read_values(self, row: int, slice_rows: int) -> torch.Tensor:
+        """`slice_rows` rows of each bank from `row`, as one tile of the
+        bank's format, as the packer reads one slice at a time."""
+        self._check_rows(row, slice_rows)
+        flat = self.values[:, row : row + slice_rows].reshape(-1)
+        return _as_format(flat, self.format)
 
 
 class VectorUnit:
@@ -291,14 +382,20 @@ class VectorUnit:
     the kernel's loop finds it on its p-th trip, with its own Dst address. That
     is exact only for a loop body that carries nothing from one trip to the
     next and whose trips touch disjoint Dst rows, which the op that builds the
-    unit has to ensure.
+    unit has to ensure. On `srcs`, the passes split evenly over its banks, in
+    order.
 
     Instruction arguments follow the ``TT_SFP*`` macros of the ISA, in order.
     """
 
-    def __init__(self, dst: Dst, passes: int) -> None:
+    def __init__(self, dst: Dst, passes: int, srcs: Optional[SrcSBank] = None) -> None:
         self.dst = dst
+        self.srcs = srcs
         self.passes = passes
+        if srcs is not None and passes % srcs.slices:
+            raise ValueError(
+                f"{passes} passes do not split evenly over {srcs.slices} SrcS banks"
+            )
         shape = (passes, LANES)
         self.lreg = torch.zeros((17,) + shape, dtype=torch.float64)
         self.lreg[8] = _to_fp32(torch.tensor(0.8373, dtype=torch.float64))
@@ -323,18 +420,30 @@ class VectorUnit:
             self.lreg[vd] = torch.where(lanes, value, self.lreg[vd])
 
     # ------------------------------------------------------------------
-    # Dst access
+    # Dst and SrcS access
     # ------------------------------------------------------------------
 
-    def _cells(self, mode: Mod0, addr: torch.Tensor, name: str):
-        """The format of `mode`, and the Dst row and column each lane of each
-        pass reaches at `addr`: four rows of 8 lanes, on the even or the odd
-        columns as bit 1 of the address says."""
+    def _cells(self, mode: Mod0, addr: torch.Tensor, reg: SfpuReg, name: str):
+        """The register `reg`, the format of `mode` in it, and the cell each
+        lane of each pass reaches at `addr`: four rows of 8 lanes, on the even
+        or the odd columns as bit 1 of the address says.
+
+        The format is the one the register holds, which a load has to read
+        and a store into SrcS has to keep, as converting between formats is
+        not modelled.
+        """
+        reg = SfpuReg(reg)
+        if reg == SfpuReg.SRCS:
+            if self.srcs is None:
+                raise ValueError(f"{name} of SrcS on a unit given no SrcS")
+            held = self.srcs.format
+        else:
+            held = self.dst.format
         mode = Mod0(mode)
         if mode == Mod0.SRCB:
-            dest_format = self.dst.format
+            fmt = held
         elif mode in _MODE_FORMAT:
-            dest_format = _MODE_FORMAT[mode]
+            fmt = _MODE_FORMAT[mode]
         else:
             raise ValueError(f"{name} in mode {mode.name} is not modelled")
         if addr.numel() != self.passes:
@@ -342,38 +451,58 @@ class VectorUnit:
                 f"{name} needs one address per pass, {self.passes}, got "
                 f"{addr.numel()}"
             )
-        if dest_format in _32_BIT_FORMATS and bool((addr >= 512).any()):
-            raise ValueError(f"{name} past Dst32b row 511 is undefined")
         addr = addr.reshape(-1, 1)
         rows = (addr & ~3) + _LANE // 8
         columns = (_LANE & 7) * 2 + ((addr >> 1) & 1)
-        return dest_format, rows, columns
+        if reg == SfpuReg.SRCS:
+            if fmt != held:
+                raise ValueError(
+                    f"{name} of {fmt} from a SrcS holding {held} is not modelled"
+                )
+            if bool((addr >= self.srcs.rows).any()):
+                raise ValueError(
+                    f"{name} past SrcS row {self.srcs.rows - 1} of {held} is "
+                    f"undefined"
+                )
+            bank = torch.arange(self.passes).reshape(-1, 1) // (
+                self.passes // self.srcs.slices
+            )
+            cells = torch.broadcast_tensors(bank, rows, columns)
+            return self.srcs.values, fmt, cells
+        if fmt in _32_BIT_FORMATS and bool((addr >= 512).any()):
+            raise ValueError(f"{name} past Dst32b row 511 is undefined")
+        return self.dst.values, fmt, (rows, columns)
 
-    def sfpload(self, vd: int, mod0: Mod0, addr: torch.Tensor) -> None:
-        """SFPLOAD from Dst, each pass at its own address.
+    def sfpload(
+        self, vd: int, mod0: Mod0, addr: torch.Tensor, reg: SfpuReg = SfpuReg.DST
+    ) -> None:
+        """SFPLOAD from Dst or SrcS, each pass at its own address.
 
-        `addr` is the whole 10-bit address, the immediate plus the RWC and the
-        base offsets, which the op works out. The mode has to read the format
-        Dest holds, as reading one format as another is not modelled.
+        `addr` is the whole address, the immediate plus the RWC and the base
+        offsets, which the op works out. The mode has to read the format the
+        register holds, as reading one format as another is not modelled.
         """
-        dest_format, rows, columns = self._cells(mod0, addr, "SFPLOAD")
-        if dest_format != self.dst.format:
+        values, fmt, cells = self._cells(mod0, addr, reg, "SFPLOAD")
+        if reg == SfpuReg.DST and fmt != self.dst.format:
             raise ValueError(
-                f"SFPLOAD of {dest_format} from a Dest holding {self.dst.format} "
+                f"SFPLOAD of {fmt} from a Dest holding {self.dst.format} "
                 f"is not modelled"
             )
-        self._write(vd, self.dst.values[rows, columns], self.lane_enabled())
+        self._write(vd, values[cells], self.lane_enabled())
 
-    def sfpstore(self, vd: int, mod0: Mod0, addr: torch.Tensor) -> None:
-        """SFPSTORE to Dst, each pass at its own address. Dest then holds the
-        format of the mode."""
-        dest_format, rows, columns = self._cells(mod0, addr, "SFPSTORE")
-        if dest_format is None:
+    def sfpstore(
+        self, vd: int, mod0: Mod0, addr: torch.Tensor, reg: SfpuReg = SfpuReg.DST
+    ) -> None:
+        """SFPSTORE to Dst or SrcS, each pass at its own address. Dest then
+        holds the format of the mode."""
+        values, fmt, cells = self._cells(mod0, addr, reg, "SFPSTORE")
+        if fmt is None:
             raise ValueError("SFPSTORE in mode SRCB of a Dest holding no format")
         lanes = self.lane_enabled()
-        value = _store_rule(self.lreg[vd], dest_format)
-        self.dst.values[rows[lanes], columns[lanes]] = value[lanes]
-        self.dst.format = dest_format
+        value = _store_rule(self.lreg[vd], fmt)
+        values[tuple(cell[lanes] for cell in cells)] = value[lanes]
+        if reg == SfpuReg.DST:
+            self.dst.format = fmt
 
     # ------------------------------------------------------------------
     # Immediates and configuration
@@ -448,7 +577,8 @@ class VectorUnit:
         """SFPMAD: LReg[VD] = LReg[VA] * LReg[VB] + LReg[VC], rounded once to
         fp32. A denormal input is zero, a product beyond the fp32 range is
         infinite before the add, and a result below the normal range is a zero
-        of its sign. SFPMUL is the same instruction with VC 9."""
+        of its sign. SFPMUL is the same instruction with VC 9, and SFPADD
+        with VA 10, which holds 1.0."""
         mod1 = MadMod1(mod1)
         if mod1 & (MadMod1.INDIRECT_VA | MadMod1.INDIRECT_VD):
             raise ValueError("SFPMAD with an indirect VA or VD is not modelled")
@@ -464,6 +594,29 @@ class VectorUnit:
         self._write(vd, flush_to_zero(_to_fp32(product + c)), self.lane_enabled())
 
     sfpmul = sfpmad
+    sfpadd = sfpmad
+
+    def sfpiadd(self, imm12: int, vc: int, vd: int, mod1: IaddMod1) -> None:
+        """SFPIADD: LReg[VD] = LReg[VC] + LReg[VD], or LReg[VC] - LReg[VD],
+        or LReg[VC] plus the signed `imm12`, wrapping as a 32-bit integer.
+        Unless told not to, it sets the lane flags where the result is
+        negative, or with CC_GTE0 where it is not."""
+        mod1 = IaddMod1(mod1)
+        c = self.lreg[vc]
+        subtract = bool(mod1 & IaddMod1.ARG_2SCOMP_LREG_DST)
+        if mod1 & IaddMod1.ARG_IMM:
+            other = torch.full_like(c, imm12 - 4096 if imm12 & 0x800 else imm12)
+        else:
+            other = self.lreg[vd]
+        result = _wrap_int32(c - other if subtract else c + other)
+        lanes = self.lane_enabled()
+        self._write(vd, result, lanes)
+        if vd >= 8:
+            return
+        flags = self.lane_flags if mod1 & IaddMod1.CC_NONE else result < 0
+        if mod1 & IaddMod1.CC_GTE0:
+            flags = ~flags
+        self.lane_flags = torch.where(lanes, flags, self.lane_flags)
 
     def sfpgt(self, vc: int, vd: int, mod1: GtMod1) -> None:
         """SFPGT: whether LReg[VC] is smaller than LReg[VD]. A NaN is
@@ -564,7 +717,7 @@ _NARROW_INT = {
 
 
 class Sfpu:
-    """The architecture's Vector Unit: a fresh Dst and unit per op run."""
+    """The architecture's Vector Unit: a fresh Dst, SrcS and unit per op run."""
 
     @staticmethod
     def dst() -> Dst:
@@ -572,6 +725,13 @@ class Sfpu:
         return Dst()
 
     @staticmethod
-    def vector_unit(dst: Dst, passes: int) -> VectorUnit:
+    def srcs(slices: int, srcs_format: DataFormat) -> SrcSBank:
+        """A SrcS bank of zeros per slice, holding `srcs_format`."""
+        return SrcSBank(slices, srcs_format)
+
+    @staticmethod
+    def vector_unit(
+        dst: Dst, passes: int, srcs: Optional[SrcSBank] = None
+    ) -> VectorUnit:
         """A unit in its reset state, run as `passes` trips of a loop."""
-        return VectorUnit(dst, passes)
+        return VectorUnit(dst, passes, srcs)

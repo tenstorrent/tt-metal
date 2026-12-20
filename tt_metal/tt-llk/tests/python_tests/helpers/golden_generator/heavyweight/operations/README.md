@@ -38,7 +38,7 @@ that runs them.
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
-| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill` and `Square` |
+| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill` and `Square` on Dest, and `Square` and `Add` on SrcS |
 
 Layering, each knowing strictly less about the hardware than the one below:
 
@@ -66,19 +66,21 @@ a math op reads two src registers plus a Dest slot, and a feedback op reads the
 slot it is about to write, neither of which a value-passing pipeline expresses.
 
 Slots are typed, not strings. `Reg` is the fixed set of src registers
-(`Reg.SRC_A`, `Reg.SRC_B`, `Reg.SRC_S`), and three indexed slots name the rest:
+(`Reg.SRC_A`, `Reg.SRC_B`), and four indexed slots name the rest:
 `In(operand, tile=0)` is one tile of one operand's L1 buffer, in L1 order,
-`Dest(tile=0)` is the Dest tile one output tile accumulates in, and
-`Out(tile=0)` is that output tile packed back to L1. A mistyped member fails
+`Dest(tile=0)` is the Dest tile one output tile accumulates in,
+`Out(tile=0)` is that output tile packed back to L1, and `SrcS(slot=0)` is a
+tile in SrcS, slot 0 and 1 for the SrcS pipeline's inputs and 2 for its
+output. A mistyped member fails
 where it is written rather than on whichever path happens to run that step.
 
-`str()` gives the name a trace prints: `srcA`, `in0`, `in0_t1`, `dest_t2`,
-`out_t3`. Tile 0 keeps the plain `in0`, `dest` and `out`, so a single-tile
+`str()` gives the name a trace prints: `srcA`, `srcS2`, `in0`, `in0_t1`,
+`dest_t2`, `out_t3`. Tile 0 keeps the plain `in0`, `dest` and `out`, so a single-tile
 op's trace stays uncluttered.
 
 | Member | Notes |
 |---|---|
-| `Registers(slots=None)` | Construct from a mapping: `Registers({In(0): buf})`. Not keyword arguments, because a slot is a `Reg`, `In`, `Dest` or `Out`, not an identifier. |
+| `Registers(slots=None)` | Construct from a mapping: `Registers({In(0): buf})`. Not keyword arguments, because a slot is a `Reg`, `In`, `Dest`, `Out` or `SrcS`, not an identifier. |
 | `regs[name]` | Raises `KeyError` naming the available slots if nothing wrote it. |
 | `regs[name] = value` | Any type. |
 | `name in regs` | |
@@ -264,11 +266,12 @@ read), `into` (slot written), `index` (which entry of `cfg.in_formats` applies).
 |---|---|---|
 | `l1_to_srcA(cfg, source=In(0), into=Reg.SRC_A, index=0, src_format=None)` | `in0` → `srcA` | `src_format` overrides the storage format the unpacker lands it in. `None` goes through `_default_src_format`: the architecture's mapping, except that a Float32/Tf32 input under a Float16/Float16_b Dest takes the Dest format's family instead. |
 | `l1_to_srcB(cfg, source=In(1), into=Reg.SRC_B, index=1, src_format=None)` | `in1` → `srcB` | |
-| `l1_to_srcS(cfg, source=In(0), into=Reg.SRC_S, index=0, src_format=None)` | `in0` → `srcS` | Buffer must have been packed with `use_srcs=True`. SrcS's own format rules apply, with `dest_acc` taken from the width of `cfg.dest_format`. |
+| `l1_to_srcS(cfg, source=In(0), into=SrcS(0), index=0, src_format=None)` | `in0` → `srcS0` | Buffer must have been packed with `use_srcs=True`, which `operand_geometry` arranges. SrcS's own format rules apply, with `dest_acc` taken from the width of `cfg.dest_format`. |
 | `l1_to_dest(cfg, source=In(0), into=Dest(), index=0)` | `in0` → `dest` | Seeds Dest from L1, bypassing the src registers, so it keeps more mantissa. |
 | `dest_to_srcA(cfg, source=Dest(), into=Reg.SRC_A, src_format=None)` | `dest` → `srcA` | Re-quantizes to a 19-bit datum. Conversion is driven by the **Dest** format. |
 | `dest_to_srcB(cfg, source=Dest(), into=Reg.SRC_B, src_format=None)` | `dest` → `srcB` | |
 | `dest_to_l1(cfg, into=Out(), source=Dest())` | `dest` → `out` | Applies Dest precision, ReLU, edge mask, then really packs. |
+| `srcs_to_l1(cfg, srcs_format, into=Out(), source=SrcS(2))` | `srcS2` → `out` | The pack from a SrcS holding `srcs_format`, which converts as from a Dest holding it. |
 
 ### `src_to_dest(cfg, fn, *, reads=(Reg.SRC_A,), into=Dest(), accumulate=False, mov=False, name=None)`
 
@@ -297,7 +300,10 @@ op:
 2. run the chain once
 3. unpack the `Out` tiles in order
 
-The op shapes the run only through `LAYOUT`, `output_tile_count` and its chain.
+The op shapes the run only through `LAYOUT`, `output_tile_count`,
+`operand_geometry` and its chain. `operand_geometry` is the L1 layout of the
+operands, the tile layout unless the op unpacks them where L1 is laid out
+otherwise, as SrcS lays an MX buffer out in slices.
 
 | Argument | Notes |
 |---|---|
@@ -709,11 +715,13 @@ unpacker tilizes before the pools read them.
 ## `SfpuGolden` — `pipelines/sfpu.py`
 
 ```python
-SfpuGolden(op, arch=None, blocks=None, *, unpack_to_dest=True)
+SfpuGolden(op, arch=None, blocks=None, *, unpack_to_dest=True, unpack_to_srcs=False)
 ```
 
 `SfpuSpec(op, unpack_to_dest=True)` copies each tile into Dest, runs the SFPU
-op `op` on it in place, and packs it, as the SFPU test kernels do.
+op `op` on it in place, and packs it, as the SFPU test kernels do. With
+`unpack_to_srcs=True`, the harness's flag of that name, the op runs on SrcS
+instead (below).
 `unpack_to_dest` is the harness's flag: True unpacks straight to Dest, and
 False unpacks to SrcA and MOVs to Dest, as the kernel's A2D datacopy does. The
 op says what Dest holds once it has run (`dest_format_after`), and the pack
@@ -768,6 +776,26 @@ Dest. The product rounds once to fp32, a denormal input and a result below
 the normal range are zero, which for a square is any input below 2**-63, and a
 Float16_b Dest keeps the top 16 bits. `Simplified` computes the same in torch
 straight on the tile.
+
+### On SrcS
+
+`SfpuSpec(op, unpack_to_srcs=True)` runs the SrcS pipeline of
+`ckernel_sfpu_srcs.h`, with no Dest and no math thread. Per tile, each operand
+is unpacked to its SrcS slot (`l1_to_srcS` into `SrcS(0)`, and `SrcS(1)` for a
+binary op), the op reads those slots and writes `SrcS(2)`, and `srcs_to_l1`
+packs that. SrcS holds the format `srcs_format` gives the input, and every load
+and store names that format rather than SRCB. The tile runs as slices of 8
+rows, or 4 of a 32-bit format, each in its own `SrcSBank`, two rows a pass.
+
+| Op | Instructions |
+|---|---|
+| `Square()` | `op::Square`: SFPLOAD from slot 0, SFPMUL by itself plus LReg[9], SFPSTORE to slot 2. The same rules as on Dest |
+| `Add()`, float | `op::Add<>`: SFPLOAD of slots 0 and 1, one SFPADD, SFPSTORE to slot 2. The sum rounds once to fp32, and the default rounding leaves the rest to the store, which truncates into a Float16_b SrcS |
+| `Add()`, `Int32` | The same loads, an SFPCAST of each from sign-magnitude, an SFPIADD that wraps, and an SFPCAST back, which saturates -2**31 to -(2**31 - 1) |
+
+Only `Square` and `Add` run on SrcS, and `Add` only there: any other pairing
+raises. Both models match the Quasar simulator bit for bit on all 22 variants
+of the two isolate tests, Float16_b, Float32, Int32 and MxFp8P in.
 
 ## One factory, three registries
 
