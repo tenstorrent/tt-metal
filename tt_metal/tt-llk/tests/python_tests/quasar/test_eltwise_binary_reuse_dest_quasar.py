@@ -75,8 +75,9 @@ REUSE_DEST_FORMATS = input_output_formats(
 ) + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 
 #: Input formats whose one-step LoFi gate has a measurement behind it, taken on
-#: the emulator rather than a card and never re-taken by CI. Treat a failure
-#: here as a question for silicon, and widen the set only after a hardware run.
+#: the emulator with a 16-bit Dest rather than a card and never re-taken by CI.
+#: Treat a failure here as a question for silicon, and widen the set or the Dest
+#: width only after a hardware run.
 ULP_GATED_INPUT_FORMATS = frozenset({DataFormat.Float16, DataFormat.Float16_b})
 
 # 32x32 is the pre-existing shape and the no-regression guard.
@@ -411,11 +412,15 @@ def test_eltwise_binary_reuse_dest_quasar(
 
     # LoFi runs bit exact here, and the 5% tolerance it replaces would pass a
     # device that zeroed every datum below 0.05. HiFi keeps the tolerance,
-    # since its fidelity phases drift tens of steps.
+    # since its fidelity phases drift tens of steps. A 32-bit Dest feeds the
+    # reused operand back as Tf32, a rounding path the 16-bit Dest budget never
+    # measured, so it keeps the tolerance until a hardware run (see
+    # ULP_GATED_INPUT_FORMATS).
     max_ulp = (
         1
         if math_fidelity == MathFidelity.LoFi
         and formats.input_format in ULP_GATED_INPUT_FORMATS
+        and dest_acc == DestAccumulation.No
         else None
     )
     if unnarrowed_tensor is not None:
