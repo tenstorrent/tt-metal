@@ -16,8 +16,10 @@ using namespace ckernel::math;
 /**
  * @brief Shape the phase-major gate and schedule see for a broadcast tile.
  *
- * The scalar schedule steps FPU row groups over the whole tile, so for a HiFi multiply it takes the tile as 16-row faces of its padded rows: two tiny
- * faces, one row group each, are one 16-row face. Every other case keeps the tile shape.
+ * The scalar schedule steps FPU row groups over the whole tile, so for a HiFi multiply it takes the tile as 16-row faces of its padded rows
+ * (@ref padded_tile_rows): two tiny faces, one row group each, are one 16-row face, and a tile of 16-row faces keeps its face count. One tiny face does not
+ * fill a 16-row face: its shape has 0 faces, which the scalar gate rejects, so that tile runs the per-face fallback. Every other broadcast keeps the tile
+ * shape.
  *
  * @tparam ELTWISE_BINARY_TYPE: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
  * @tparam BROADCAST_TYPE: Sets the broadcast type, values = <COL/ROW/SCALAR>
@@ -30,9 +32,7 @@ inline decltype(auto) broadcast_phase_major_shape(const TensorShape& tensor_shap
     if constexpr (
         BROADCAST_TYPE == BroadcastType::SCALAR && ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi)
     {
-        // A face shorter than MAX_FPU_ROWS still fills one row group.
-        const std::uint32_t padded_rows = tensor_shape.total_num_faces() * std::max<std::uint32_t>(tensor_shape.face_r_dim, MAX_FPU_ROWS);
-        return make_tensor_shape(MAX_FACE_R_DIM, MAX_FACE_C_DIM, 1, padded_rows / MAX_FACE_R_DIM);
+        return make_tensor_shape(MAX_FACE_R_DIM, MAX_FACE_C_DIM, 1 /*num_faces_r_dim*/, padded_tile_rows(tensor_shape) / MAX_FACE_R_DIM /*num_faces_c_dim*/);
     }
     else
     {
@@ -51,7 +51,8 @@ inline decltype(auto) broadcast_phase_major_shape(const TensorShape& tensor_shap
  * @param fidelity: Resolved source-format phase schedule.
  * @param tensor_shape: Face grid and face row/column dimensions for the operand tile
  * @param acc_to_dest: When true, accumulate into dest even at LoFi. HiFi partial products still accumulate; without this flag the first phase overwrites.
- * @param phase_major_shape: The shape the phase-major gate and schedule see, from @ref broadcast_phase_major_shape
+ * @param phase_major_shape: The shape the phase-major gate and schedule see; must be @ref broadcast_phase_major_shape of tensor_shape, and the same shape
+ * @ref _llk_math_eltwise_binary_broadcast_addrmod_ got, so both gates take the same schedule
  * @note Run after @ref _llk_math_eltwise_binary_broadcast_addrmod_ with the same template arguments: the phase-major schedule uses the address mods it
  * programs.
  */
@@ -60,6 +61,12 @@ inline void _llk_math_eltwise_binary_broadcast_mop_config_(
     const MathFidelitySchedule fidelity, const TensorShape& tensor_shape, bool acc_to_dest, const TensorShape& phase_major_shape)
 {
     static_assert((BROADCAST_TYPE != BroadcastType::NONE), "Broadcast type cannot be NONE for this operation");
+    if constexpr (
+        BROADCAST_TYPE == BroadcastType::SCALAR && ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi)
+    {
+        [[maybe_unused]] const TensorShape expected_shape = broadcast_phase_major_shape<ELTWISE_BINARY_TYPE, BROADCAST_TYPE, MATH_FIDELITY_TYPE>(tensor_shape);
+        LLK_ASSERT(phase_major_shape == expected_shape, "The phase-major shape must be the one broadcast_phase_major_shape derives from the tile shape");
+    }
 
     if (_llk_math_eltwise_binary_phase_major_selected_<
             ELTWISE_BINARY_TYPE,
@@ -155,10 +162,11 @@ inline void _llk_math_eltwise_binary_broadcast_mop_config_(
  * @tparam BROADCAST_TYPE: Sets the broadcast type (must not be NONE for this op), values = <COL/ROW/SCALAR>
  * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity, see @ref _llk_math_eltwise_binary_phase_major_selected_ for the phase-major gate
  * @param fidelity: Resolved source-format phase schedule.
- * @param tensor_shape: Face grid and face row/column dimensions for the operand tile
+ * @param phase_major_shape: The shape the phase-major gate sees, from @ref broadcast_phase_major_shape of the operand tile (not the operand tile itself); the
+ * same shape @ref _llk_math_eltwise_binary_broadcast_mop_config_ gets
  */
 template <EltwiseBinaryType ELTWISE_BINARY_TYPE, BroadcastType BROADCAST_TYPE, ckernel::MathFidelity MATH_FIDELITY_TYPE>
-inline void _llk_math_eltwise_binary_broadcast_addrmod_(const MathFidelitySchedule fidelity, const TensorShape& tensor_shape)
+inline void _llk_math_eltwise_binary_broadcast_addrmod_(const MathFidelitySchedule fidelity, const TensorShape& phase_major_shape)
 {
     static_assert((BROADCAST_TYPE != BroadcastType::NONE), "Broadcast type cannot be NONE for this operation");
 
@@ -167,7 +175,7 @@ inline void _llk_math_eltwise_binary_broadcast_addrmod_(const MathFidelitySchedu
             BROADCAST_TYPE,
             EltwiseBinaryReuseDestType::NONE,
             MATH_FIDELITY_TYPE,
-            false /*ENABLE_DIRECT_INDEXING*/>(fidelity, tensor_shape, false /*acc_to_dest*/))
+            false /*ENABLE_DIRECT_INDEXING*/>(fidelity, phase_major_shape, false /*acc_to_dest*/))
     {
         _llk_math_eltwise_binary_phase_major_addrmod_<phase_major_path<BROADCAST_TYPE, EltwiseBinaryReuseDestType::NONE>()>(fidelity);
         return;
