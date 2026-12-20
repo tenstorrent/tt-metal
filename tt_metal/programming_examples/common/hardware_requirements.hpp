@@ -55,8 +55,7 @@ inline void require_hardware(const distributed::MeshShape& mesh_shape, std::opti
     };
     const std::string needed_arch = arch.has_value() ? tt::arch_to_str(*arch) + " " : "";
     std::cout << "This example needs a " << to_string(mesh_shape) << " " << needed_arch << "mesh; found a "
-              << to_string(system_shape) << " " << tt::arch_to_str(system_arch) << " mesh. Skipping."
-              << std::endl;
+              << to_string(system_shape) << " " << tt::arch_to_str(system_arch) << " mesh. Skipping." << std::endl;
     std::exit(SKIP_EXIT_CODE);
 }
 
