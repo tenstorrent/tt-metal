@@ -1,4 +1,4 @@
-Current item: measure GraphWalks and make all CPU validation reproducible | started 2026-12-20 09:37:10 UTC | next: complete GraphWalks then compare the captured ARC turns | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: GraphWalks depths four through ten and release checks | started 2026-12-20 10:25:52 UTC | next: check the four ARC tails against FP32 | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -9,7 +9,7 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 - Host qb2-120-p02t05, four p300c chips with firmware 19.15.0.0 on two cards. Slurm reports this exact node allocated in job 294137 (vk-release) since 14:43:17 UTC, before checkout preparation at 15:05. The run service uses the local ttuser account, distinct from the allocation owner. Treat the supplied whole-node target as scoped to that active allocation. Verify it remains active and check the four nodes for other holders before every device job. No scheduler or other session changes.
 - At entry, 224 GiB available RAM and 1.2 TiB local free disk. All four device nodes idle. Idle AICLK 800 MHz.
 - Codex 0.179.0 gpt-6.3-astra, bringup plugin 0.2.0. See the spec for stack sources and bases. Checkout after preparation 2973d14fe89e41806072a554b0c42d2a721720f7 and vLLM TT plugin 0.1.0 at 4349966094f9327d60762a6810b9216bb406ef3d. vLLM 0.32.0+empty installed by uv. Neither the installed version file nor distribution metadata gives the source commit. The SHA-256 of the installed RECORD manifest is 8adf642c1cd6bb19ec455baf71313cc6e01f91192f985e97d13dadfde3a8e438. TTNN 0.75.0rc10.dev4821+g047ade5eb65, torch 2.11.0+cpu, Transformers 5.16.1.
-- No changes outside this model directory.
+- No bring-up edits outside this model directory. The prepared Metal commit 2973d14fe89 is one commit past the supplied bringup-base 047ade5eb65. Its same-family removals predate the run. The scoped diff outside this port against 2973d14fe89 is empty. The plugin also remains at its prepared SHA above, with base 6f36d14c579. No replacement builds or stack changes.
 
 ## Results for the serving configuration
 
@@ -22,6 +22,15 @@ The deployed revision is **70c002d4a37**. The default settings are in [configura
 | HTTP | **76.55 tokens/s** at 128/128, TTFT .18992 s, FUNCTIONAL. B16 274.71 total tokens/s. B1 4K and 32K TTFT 2.334 and 20.288 s. | [All 2,291 steps](#full-http-sweep-at-70c002d4a37) used device sampling. [22/22 API cases passed](#api-parameter-checks). All three TTFT targets remain open. |
 | FP32 | Short, 32K, 131K and [512K](#served-adapter-at-512k) reasoning top-1 was 100/97.25/98.39/98.62% over 436 matched targets. Mean KL .000353/.002988/.002244/.002112 and p95 .000350/.010572/.009349/.010145. | [Adapter comparison](#six-fixture-adapter-comparison-at-70c002d4a37). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All seven resumed sessions were exact. |
 | Evaluations | [SWE-100](#swe-100-audited-at-70c002d4a37) raw 81, audited **55/100** (45.24–64.39%) vs 79.2%. One ungraded timeout retained as a failure. [SWE-short](#swe-short-at-70c002d4a37) raw 2/2, audited **0/2** (Wilson 95% 0–65.76%) vs 79.2%. Both agents used external solutions. [Terminal subset](#terminal-bench-21-subset-at-70c002d4a37) **7/9** (77.78%, Wilson 95% 45.26–93.68%) vs 71.6%. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
+
+## Release assessment
+
+The [default launch](README.md#serve) is functional on this host. **Release criteria remain open** for 32K accuracy, bandwidth efficiency and time to first token. Use the selected precision corrections. The faster earlier schedule lost more agreement with FP32. The [short and long controls](#six-fixture-adapter-comparison-at-70c002d4a37), [full profile](PROFILE.md), [HTTP measurements](#full-http-sweep-at-70c002d4a37) and [SWE trial audit](SWE100.md) separate these issues from serving stability.
+
+- At B1 with 32,768 cached, the 50% goal requires 11.812 ms or less. Closing 3.939 ms needs more than the entire 2.028 ms excess in routing and experts. Attention plus output projection has a 4.007 ms gap to useful DRAM alone. Removing all of that gap would barely suffice, and it includes necessary compute. The [phase estimates](#next-bounds-for-b1-at-32k) do not support switching off precision to claim the goal.
+- The one-user HTTP targets require saving 90 ms, 1.83 s and 16.29 s at 128, 4K and 32K. The corresponding engine times through first token were .156, 2.330 and 20.271 s. Even eliminating the client overhead would miss all three goals. At 32K the calibrated forward alone takes 20.165 s.
+- B16 with 128-token inputs delivered 17.17 tokens/s per user. At 4K the cold 16-request burst gave 5.41, dropping to .78 at 32K. Use B1 for latency-sensitive long prompts. Four concurrent 4K prompts still delivered 16.52 per user. Sixteen independent 65,408-token inputs plus 128 outputs each fit the memory limit but stalled one another during prefill. One full 1,048,576-token prompt fits offline. A subsequent query would exceed the model limit. The last legal decode query has 1,048,575 preceding tokens. The sixteen-row test at that position shares earlier pages.
+- The API checks establish the tested parameter behavior. They cannot guarantee benchmark completion within a reasoning cap. The anonymous GPQA dataset request returned HTTP 401. No second attempt, no synthetic score. With dataset access, 15K generated tokens per question at 145 total tokens/s would cost roughly .29 h for ten and 5.69 h for 198 before startup and batch drain. The full 89-task Terminal set includes tasks outside execution scope. The measured nine-task pace projects 12.72 h serial for 89, with substantial composition uncertainty. The specified subset is scored. The [evaluation guide](evals/README.md) records these protocol limits.
 
 <details>
 <summary>Earlier speed and accuracy configurations</summary>
@@ -59,7 +68,7 @@ The [generator](tt/generator.py) and [server adapter](tt/generator_vllm.py) own 
 
 ## API parameter checks
 
-The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout. These are all server jobs in the ledger through 06:48 UTC on 19 December. Every ready engine was submitted to all 22 cases. A failure before collection has no case score.
+The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout. The table groups server jobs by revision. Repeat runs on the same revision appear in the corresponding workload sections. Every ready engine was submitted to all 22 cases. A failure before collection has no case score.
 
 | Revision | Outcome | Classification and evidence |
 |---|---|---|
@@ -112,24 +121,24 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 09:36:07 UTC
+## Run cost at 2026-12-20 10:25:52 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,400.2608 API-equivalent · 2,630,299,421 tokens
+$1,401.3048 API-equivalent · 2,631,938,410 tokens
 
-42.2269 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+43.0560 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2614457983 | 2593600759 | 0 | 4856719 | 2619314702 | 1398.5669 | 147.5152 |
+| gpt-6.3-astra | 2616092305 | 2595208286 | 0 | 4861386 | 2620953691 | 1399.6109 | 148.3443 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2625380679 | 2604239884 | 0 | 4918742 | 2630299421 | 1400.2608 | 42.2269 |
+| Total (elapsed) | 2627015001 | 2605847411 | 0 | 4923409 | 2631938410 | 1401.3048 | 43.0560 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1117308892 | 1108967908 | 0 | 1880854 | 1119189746 | 585.5492 | 42.2269 |
+| main | 1118943214 | 1110575435 | 0 | 1885521 | 1120828735 | 586.5932 | 43.0560 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -139,7 +148,7 @@ $1,400.2608 API-equivalent · 2,630,299,421 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2625380679 | 2604239884 | 0 | 4918742 | 2630299421 | 1400.2608 | 42.2269 |
+| Total (elapsed) | 2627015001 | 2605847411 | 0 | 4923409 | 2631938410 | 1401.3048 | 43.0560 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -612,8 +621,10 @@ $1,400.2608 API-equivalent · 2,630,299,421 tokens
 | ARC-AGI-2 and FP32 checks of capped, wrong and correct ARC replies | 3356022 | 3347713 | 0 | 3930 | 3359952 | 1.5628 | 1.5006 |
 | measure eight MRCR v2 histories and prepare the ARC effort comparison | 915330 | 867569 | 0 | 3457 | 918787 | 0.8674 | 0.0588 |
 | measure MRCR and stage an isolated W2 accumulation probe | 1052748 | 1039017 | 0 | 3512 | 1056260 | 0.6659 | 0.6983 |
-| triage MRCR v2 source occurrences and measure the last four histories | 269824 | 268582 | 0 | 503 | 270327 | 0.1375 | 1.1643 |
-| Total (elapsed) | 2625380679 | 2604239884 | 0 | 4918742 | 2630299421 | 1400.2608 | 42.2269 |
+| triage MRCR v2 source occurrences and measure the last four histories | 269824 | 268582 | 0 | 503 | 270327 | 0.1375 | 1.1645 |
+| measure the twelve GraphWalks BFS requests | 596289 | 582870 | 0 | 1959 | 598248 | 0.4189 | 0.0174 |
+| measure GraphWalks and make all CPU validation reproducible | 1038033 | 1024657 | 0 | 2708 | 1040741 | 0.6252 | 0.8116 |
+| Total (elapsed) | 2627015001 | 2605847411 | 0 | 4923409 | 2631938410 | 1401.3048 | 43.0560 |
 
 <!-- /measured-costs -->
 
@@ -2763,3 +2774,5 @@ Elapsed 1.92756 h vs 1.5–2.4 h estimated. Serial requests, 3,488,884 input tok
 ### CPU validation entry point
 
 Expose the same guarded host validation used throughout development, including free functions and the mock streaming evaluator. Estimate .05 h. Restrict documentation to actual entry points, remove superseded pre-run statements in the evaluation guide and check relative Markdown references.
+
+The guarded CPU entry point passed all 160 tests in 3.311 s, .02 h including preparation and commit. Local Markdown path and section checks passed. Four of twelve GraphWalks requests complete. The two shallowest answers were exact. The depth-three reply stopped with the final marker and a partial list, the first depth-four reply stopped before any answer. Zero credit in both cases. Estimate .08 h release review, including scope, serving recommendations and unresolved criteria.
