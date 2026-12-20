@@ -368,6 +368,51 @@ class Driver:
         return out, wall
 
 
+def _mb_a2a(md):
+    """microbench (scenario mb_a2a): the attention SP->TP reshard's all_to_all at the P step's shapes, num_links 1..4; the outputs must be equal"""
+    import statistics
+
+    from models.demos.deepseek_v41_flash_d_p.tt.common import DRAM
+
+    cases = [
+        ("q [1,8,1280,512] bf16 in1 out2", (1, 8, 1280, 512), ttnn.bfloat16, 1, 2),
+        ("o [1,8,160,4096] bfp8 in2 out1", (1, 8, 160, 4096), ttnn.bfloat8_b, 2, 1),
+    ]
+    for name, shp, dt, idim, odim in cases:
+        x = ttnn.from_torch(
+            torch.randn(*shp).bfloat16(),
+            device=md,
+            layout=ttnn.TILE_LAYOUT,
+            dtype=dt,
+            memory_config=DRAM,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+        )
+        ref = None
+        for nl in (1, 2, 3, 4):
+            try:
+                ts = []
+                for i in range(12):
+                    ttnn.synchronize_device(md)
+                    t = time.perf_counter()
+                    y = ttnn.experimental.all_to_all_async_generic(
+                        x, in_dim=idim, out_dim=odim, num_links=nl, memory_config=DRAM, cluster_axis=1
+                    )
+                    ttnn.synchronize_device(md)
+                    ts.append(1e3 * (time.perf_counter() - t))
+                    if i < 11:
+                        ttnn.deallocate(y)
+                h = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0))
+                same = ref is None or bool(torch.equal(h, ref))
+                ref = h if ref is None else ref
+                _log(
+                    f"PF_MB_A2A {name} num_links {nl}: median {statistics.median(ts[2:]):.3f} ms min {min(ts[2:]):.3f} equal_to_first {same}"
+                )
+                ttnn.deallocate(y)
+            except Exception as e:  # noqa: BLE001
+                _log(f"PF_MB_A2A {name} num_links {nl}: {type(e).__name__}: {str(e)[:200]}")
+        ttnn.deallocate(x)
+
+
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize("device_params", [pytest.param(_params(), id="served")], indirect=True)
 @pytest.mark.timeout(10800)
@@ -404,6 +449,8 @@ def test_pf_step_prof(mesh_device):
                     reqs[sc] = d.request(sc, 0, ids, start=32768, prof={32768, "final"})
                 elif sc == "f128k":
                     reqs[sc] = d.request(sc, 0, s128, prof={"final"} | set(F128_AT))
+                elif sc == "mb_a2a":
+                    _mb_a2a(md)
                 elif sc == "hit128":
                     reqs[sc] = d.request(sc, 0, s128 + _ids(2000, 2128), start=130560, prof={130560, "final"})
                 elif sc == "long":
