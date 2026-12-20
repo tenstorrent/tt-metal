@@ -104,7 +104,8 @@ def main():
         print(f"cases (ring program): {[(T, D) for T, D, _, _ in cases]}", flush=True)
 
         res = {}
-        for name, sems, fn in (("sems", True, common.all_reduce), ("pieces", False, ar_pieces),
+        for name, sems, fn in (("sems", True, common.all_reduce), ("rs", "rs", common.all_reduce),
+                               ("pieces", False, ar_pieces),
                                ("current", False, common.all_reduce)):
             common.AR_SEMS = sems
             a0 = l1s(mesh)
@@ -118,21 +119,22 @@ def main():
             res[(name, "l1s")] = a1 - a0
             print(f"VARIANT {name}: L1_SMALL +{a1 - a0} B per bank over {len(cases)} cases (now {a1})", flush=True)
 
-        tot = {"sems": 0.0, "pieces": 0.0, "current": 0.0}
+        tot = {"sems": 0.0, "rs": 0.0, "pieces": 0.0, "current": 0.0}
         for T, D, dt, _ in cases:
             dc, mc = res[("current", T, D)]
             row = []
-            for name in ("sems", "pieces"):
+            for name in ("sems", "rs", "pieces"):
                 dv, mv = res[(name, T, D)]
                 same = dv == dc
                 row.append(f"{name} {mv:.3f} ms ({(mv / mc - 1) * 100:+.1f} %) {'bit-equal' if same else 'DIFFERS'}")
-                if name == "sems" and not same:
+                if name in ("sems", "rs") and not same:
                     fails.append(f"sems differs at T={T} D={D}")
                 tot[name] += mv
             tot["current"] += mc
             print(f"RES T={T} [{T},{D}] {dt}: current {mc:.3f} ms; " + "; ".join(row), flush=True)
         print(f"RES sum over cases: current {tot['current']:.2f} ms, sems {tot['sems']:.2f} "
-              f"({(tot['sems'] / tot['current'] - 1) * 100:+.2f} %), pieces {tot['pieces']:.2f} "
+              f"({(tot['sems'] / tot['current'] - 1) * 100:+.2f} %), rs {tot['rs']:.2f} "
+              f"({(tot['rs'] / tot['current'] - 1) * 100:+.2f} %), pieces {tot['pieces']:.2f} "
               f"({(tot['pieces'] / tot['current'] - 1) * 100:+.2f} %)", flush=True)
         if res[("sems", "l1s")] > 2048:
             fails.append(f"sems L1_SMALL +{res[('sems', 'l1s')]} > 2048")

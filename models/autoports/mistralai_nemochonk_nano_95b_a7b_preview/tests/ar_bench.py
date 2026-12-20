@@ -15,6 +15,8 @@ from ..tt.common import close_mesh, heartbeat, open_mesh
 from ..tt.model import NemoChonk
 from .bench_prefill import run
 
+MODES = (False, True, "rs")  # current, both CCLs on fixed semaphores, reduce_scatter only
+
 
 def main():
     lens = [int(x) for x in (sys.argv[1] if len(sys.argv) > 1 else "128,4096,32768").split(",")]
@@ -32,20 +34,23 @@ def main():
         g = torch.Generator().manual_seed(0)
         for L in lens:
             ids = torch.randint(1000, 200000, (L,), generator=g)
-            for mode in (False, True):
+            for mode in MODES:
                 common.AR_SEMS = mode
-                with heartbeat(f"prefill {L} warm-up sems={int(mode)}"):
+                with heartbeat(f"prefill {L} warm-up sems={mode}"):
                     run(m, mesh, ids, pt)
-            t = {False: [], True: []}
+            t = {mode: [] for mode in MODES}
             for _ in range(3):
-                for mode in (False, True):
+                for mode in MODES:
                     common.AR_SEMS = mode
-                    with heartbeat(f"prefill {L} sems={int(mode)}"):
+                    with heartbeat(f"prefill {L} sems={mode}"):
                         t[mode].append(sum(run(m, mesh, ids, pt)))
-            off, on = statistics.median(t[False]), statistics.median(t[True])
-            print(f"RES prefill L={L}: off {[round(v, 4) for v in t[False]]} on {[round(v, 4) for v in t[True]]}; "
-                  f"median off {off:.4f} s on {on:.4f} s ({(on / off - 1) * 100:+.2f} %); off spread "
-                  f"{(max(t[False]) - min(t[False])) / off * 100:.2f} %", flush=True)
+            off = statistics.median(t[False])
+            for mode in MODES[1:]:
+                on = statistics.median(t[mode])
+                print(f"RES prefill L={L} sems={mode}: off {[round(v, 4) for v in t[False]]} on "
+                      f"{[round(v, 4) for v in t[mode]]}; median off {off:.4f} s on {on:.4f} s "
+                      f"({(on / off - 1) * 100:+.2f} %); off spread {(max(t[False]) - min(t[False])) / off * 100:.2f} %",
+                      flush=True)
             m.prof.clear()
     finally:
         close_mesh(mesh)

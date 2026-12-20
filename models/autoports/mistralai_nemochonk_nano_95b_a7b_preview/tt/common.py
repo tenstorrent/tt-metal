@@ -136,7 +136,10 @@ _AR_STOCK = os.environ.get("NEMOCHONK_ALLREDUCE_STOCK", "0") == "1"
 # are back at 0; the in-tree async callers rotate too). The stock ops create theirs at every program build and keep
 # them for the process lifetime: 256 + 128 B per bank per prefill T bucket and dtype, 11 KB of the 20.2 KB after the
 # served warm-up. With fixed semaphores L1_SMALL no longer grows with the number of T buckets.
-AR_SEMS = os.environ.get("NEMOCHONK_AR_SEMS", "0") != "0"
+# NEMOCHONK_AR_SEMS=rs: only the reduce_scatter on fixed semaphores, the stock all_gather (its own faster program;
+# 128 B per bank per shape stays).
+_ARS = os.environ.get("NEMOCHONK_AR_SEMS", "0")
+AR_SEMS = False if _ARS == "0" else ("rs" if _ARS == "rs" else True)
 _CCL_SEMS = {}
 _NSETS = 3
 
@@ -170,6 +173,10 @@ def _all_reduce_sems(t, mem):
     rs = ttnn.experimental.reduce_scatter_minimal_async(
         t, persistent_output_buffers=None, dim=3, multi_device_global_semaphore=sems, barrier_semaphore=bar,
         memory_config=mem, topology=ttnn.Topology.Ring, cluster_axis=1)
+    if AR_SEMS == "rs":
+        out = ttnn.all_gather(rs, 3, cluster_axis=1, memory_config=mem)
+        ttnn.deallocate(rs)
+        return out
     sems, bar = _next_sems(st, "ag")
     out = ttnn.experimental.all_gather_async(
         rs, persistent_output_buffer=None, dim=3, multi_device_global_semaphore=sems, memory_config=mem,
