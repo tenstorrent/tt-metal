@@ -287,8 +287,14 @@ PipePlan plan_pipe(const PipeShape& s) {
         // compute ring index + 1 blocks). Per core it is the earlier of the two orders' ends for the layer it gets, so
         // it is taken wherever it applies; its resident term (a landed layer, ring order) is priced here, the stream
         // term is K order's (stream_from, unchanged). The gather: the shards land in ring order into K-order slots,
-        // either by the direct reads (rd: ring order's resident, the R reads at once) or by the neighbour ring (ring
-        // order's resident behind R - 1 one-hop steps); the earlier resident matmul, ties to the direct reads.
+        // either by the direct reads (the R reads at once, up to IN0_WIN in flight) or by the neighbour ring (R - 1
+        // one-hop steps). Which order the cores mostly take follows the producer: the dram_prefetcher (worker senders)
+        // pushes its layers ahead into rings that hold a layer, so every sender but the critical one has landed its
+        // layer before the call (ring order); the tensor prefetcher (DRAM senders) serves each call's request with the
+        // call, so its layers stream (K order). The gather with the earlier resident matmul in that order wins, ties to
+        // the direct reads: ring order, the ring's own shard first vs the direct reads' burst; K order, the ring's R - 1
+        // steps before ring core 1 has shard 0 vs the direct reads' K-order prefix (Galaxy 298911: tg_ff2 the ring
+        // 0.9879 of tt-metal, the direct reads 1.0108; o_proj_r64 the ring 1.0059 of the head's direct K order).
         // Not priced: when the released senders read their next layer against the critical sender's reads (the
         // dram_prefetcher's sender contention, Galaxy 298616: section 4 GCB10-1).
         if (!s.ring_order && s.R >= 2 && s.ring_blocks >= s.NB && p.spill == 0 && s.KV == s.NB * s.KB &&
@@ -297,8 +303,10 @@ PipePlan plan_pipe(const PipeShape& s) {
             const double step_r = shard_b / noc::LINK_B + pkts_r + noc::lat_oneway(1.0) + noc::C_ATOM_ISS +
                                   cost::C::C_CRED_SEEN;
             const double g_ring = rt + double(s.R - 1) * step_r;
-            const double res_ring = std::max(rt + comp, g_ring + c_block) + pack;
-            const double res_dir = rt + std::max(step + comp, g_all + c_block) + pack;
+            const bool landed = !s.dram_sender;  // the order most cores take (above)
+            const double res_ring = landed ? std::max(rt + comp, g_ring + c_block) + pack : g_ring + comp + pack;
+            const double res_dir = landed ? rt + std::max(step + comp, g_all + c_block) + pack
+                                          : rt + std::max(g_all * (s.R - 1) / s.R + comp, g_all + c_block) + pack;
             const bool ring = s.force_avog >= 0 ? s.force_avog == 1 : res_ring < res_dir;
             p.in1_avo = 1;
             p.avo_mode = s.force_avo >= 2 ? uint32_t(s.force_avo - 1) : 0u;
