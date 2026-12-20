@@ -345,7 +345,11 @@ static Mm2dProgram build_sparse_program(
     const uint32_t dbuf1 = sp.in1_slots ? sp.in1_slots : sparse_in1_slots(nb * qmax, ibw * pcn);  // SPM2: read-ahead
     // SPM: the resident activation: the in0 CB is the row block (one slot per K block), same-row items replay it
     TT_FATAL(!sp.res || sp.D0 != 1, "automatmul sparse: a resident activation needs items that share a row block");
-    const uint32_t dbuf0 = sp.res ? nb : dbuf;
+    // SPM11 (A / B, debug hook SP_IN0SLOTS=n): a non-resident multicast's in0 slots (default 3), up to the blocks a core runs
+    const uint32_t in0_slots_hk = uint32_t(std::stoul(debug::get_or("SP_IN0SLOTS", "0")));
+    const uint32_t dbuf0 = sp.res ? nb
+                           : (in0_slots_hk > 3 && sp.mc && NF / pcn > 1 && nb * qmax > 3) ? std::min(in0_slots_hk, nb * qmax)
+                                                                                      : dbuf;
     const bool l1acc_en = c.l1acc && nb > 2;
     // SPM2: th-row activation and output tiles (tt-metal's tiny tiles: io.in_tile_h; the output in th x 32 tiles as
     // tt-metal's sparse factory). CB slots are 64 B-aligned pages (a block-float th-row tile, e.g. bf8 16 x 32 = 544 B,

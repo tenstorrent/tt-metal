@@ -199,6 +199,7 @@ ones this package applies (the ops' arguments):
   SP_SPLIT_IN0=1      C++: sparse_matmul's multicast receivers in their own kernel (amm_sp_in0r.cpp, two kernel
                       groups) instead of the in0 sender kernel's receiver role (SPM10, DESIGN 2.93; A / B only)
   SP_FASTRD=1         C++: sparse_matmul's weight reads grouped by bank, stateful (amm_sp_in1rw AMM_SP_FASTRD; A / B)
+  SP_IN0SLOTS=n       C++: sparse_matmul's non-resident activation multicast with n in0 slots (default 3; SPM11 A / B)
   GCB_SWAP=1          C++ (GCB, DESIGN.md 2.64): the global_cb program's RISCs swapped (activation gather on NoC0, the
                       global CB consumer on NoC1): the race test's second arm
   GCB_PLANT=1         C++ (GCB): the planted race: every global CB page acked to the prefetcher before compute has read
@@ -241,7 +242,7 @@ and call reset_caches() after changing one in a running process (a newly prepare
 """
 import os
 
-KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
+KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_IN0SLOTS", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "CCL_F2D", "CCL_PACE", "CCL_CH", "CCL_MM_PLAN", "CCL_OCHUNK", "CCL_OCHUNK_FUSED", "CCL_XCONV", "SWIGLU_BIAS", "2D_TR", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCAP", "1D_ILCF", "1D_SIM",
