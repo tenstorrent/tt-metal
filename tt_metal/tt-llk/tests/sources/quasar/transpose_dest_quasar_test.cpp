@@ -197,11 +197,9 @@ inline void run_datacopy_transpose_loop(
             }
             if constexpr (!unpack_to_dest)
             {
-                // Datacopy and transpose both use bank0's instruction buffer, so
-                // each operation must program its MOP immediately before execution.
+                // Datacopy and transpose both use bank0's instruction buffer, so each programs its MOP right before it runs.
                 _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
                 _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * face_r_dim /*num_rows_per_matrix*/, 1 /*num_matrices*/);
-
                 for (std::uint32_t i = 0; i < tiles_in_block; ++i)
                 {
                     _llk_math_eltwise_unary_datacopy_(dst_index + i);
@@ -210,11 +208,13 @@ inline void run_datacopy_transpose_loop(
             else if constexpr (sync_dest && (!MATH_TRANSPOSE_FACES || TRANSPOSE_BLOCK))
             {
                 _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                if constexpr (MATH_TRANSPOSE_FACES)
+                {
+                    _llk_math_transpose_dest_load_mop_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
+                }
                 _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
             }
-
-            // transpose_tile (32-bit, faces on) inits once in INIT; topk_large_indices and copy + transpose_dest
-            // re-init per section.
+            // transpose_tile (32-bit, faces on) inits once in INIT; topk_large_indices and copy + transpose_dest re-init per section.
             if constexpr (!(unpack_to_dest && MATH_TRANSPOSE_FACES))
             {
                 // Int32/Float32 transpose dest requires non-default SrcA/SrcB format settings
@@ -224,29 +224,29 @@ inline void run_datacopy_transpose_loop(
             else if constexpr (TRANSPOSE_REINIT != 0)
             {
                 // transpose_init per DEST section (convert_to_hwc.cpp); mode 2 first runs another op's ALU init on odd sections.
-                if constexpr (TRANSPOSE_REINIT == 2)
+                if (TRANSPOSE_REINIT == 2 && (block & 1))
                 {
-                    if (block & 1)
-                    {
-                        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
-                    }
+                    _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
                 }
-                // transpose_init runs no datacopy init for an operand that fits unpack-to-dest:
-                // transpose_dest_init sets the ALU config.
+                // No datacopy init for an operand that fits unpack-to-dest: transpose_dest_init sets the ALU config.
                 _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, is_fp32_dest_acc_en>(math_format, math_format);
-                _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
+                _llk_math_transpose_dest_init_cfg_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
             }
             for (std::uint32_t i = 0; i < tiles_in_block; ++i)
             {
                 if constexpr (sync_dest && unpack_to_dest && MATH_TRANSPOSE_FACES && !TRANSPOSE_BLOCK)
                 {
-                    // transpose_tile lends DEST to unpack for each tile.
+                    // transpose_tile lends DEST to unpack for each tile and loads the MOP transpose_init left pending inside the loan.
                     _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                    _llk_math_transpose_dest_load_mop_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
                     _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                }
+                else if constexpr (!sync_dest && unpack_to_dest && MATH_TRANSPOSE_FACES)
+                {
+                    _llk_math_transpose_dest_load_mop_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
                 }
                 _llk_math_transpose_dest_(dst_index + i);
             }
-
             _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
             if constexpr (!sync_dest)
             {
@@ -296,7 +296,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             if constexpr (MATH_TRANSPOSE_FACES)
             {
                 _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, is_fp32_dest_acc_en>(math_format, math_format);
-                _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
+                _llk_math_transpose_dest_init_cfg_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
             }
         }
         PROFILER_SYNC();

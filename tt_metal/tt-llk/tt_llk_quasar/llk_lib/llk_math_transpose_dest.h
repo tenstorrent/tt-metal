@@ -298,3 +298,44 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
 
     _reset_counters_<p_setrwc::SET_ABD_F>();
 }
+
+// Set by _llk_math_transpose_dest_init_cfg_ until _llk_math_transpose_dest_load_mop_ runs.
+inline bool transpose_dest_mop_pending = false;
+
+/**
+ * @brief First half of @ref _llk_math_transpose_dest_init_: the addr mods only. The MOP and replay load is left pending.
+ *
+ * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
+ * @note Call @ref _llk_math_transpose_dest_load_mop_ with the same template args before the first @ref _llk_math_transpose_dest_.
+ */
+template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
+inline void _llk_math_transpose_dest_init_cfg_()
+{
+    _llk_math_transpose_dest_addrmod_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
+    if constexpr (ELTWISE_MATH_ROWS == 4)
+    {
+        transpose_dest_issue_from_risc = transpose_dest_issue_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
+    }
+    transpose_dest_mop_pending = true;
+}
+
+/**
+ * @brief Second half of @ref _llk_math_transpose_dest_init_: loads the MOP and replay left pending by
+ * @ref _llk_math_transpose_dest_init_cfg_ and resets the counters; does nothing when none is pending.
+ *
+ * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
+ * @note The MOP load waits from the RISC for the previous MOP to finish (mop_sync). A lender calls this after it posts
+ *       a Dest loan, so that wait runs while the borrower writes Dest.
+ */
+template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
+inline void _llk_math_transpose_dest_load_mop_()
+{
+    if (transpose_dest_mop_pending)
+    {
+        _llk_math_transpose_dest_mop_config_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
+        _reset_counters_<p_setrwc::SET_ABD_F>();
+        transpose_dest_mop_pending = false;
+    }
+}

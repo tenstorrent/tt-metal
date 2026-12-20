@@ -88,7 +88,8 @@ ALWI void transpose_init(uint32_t icb, uint32_t call_line = __builtin_LINE()) {
                 UnpackToDestEn>(icb);
         }
 #endif
-        MATH((llk_math_transpose_dest_init<true /*transpose_of_faces*/, is_fp32_dest_acc_en>(icb)));
+        // The MOP load waits for the previous MOP, so transpose_tile and transpose_block run it inside their Dest loan.
+        MATH((llk_math_transpose_dest_init_cfg<true /*transpose_of_faces*/, is_fp32_dest_acc_en>(icb)));
     } else {
         UNPACK((llk_unpack_A_init<
                 BroadcastType::NONE,
@@ -147,6 +148,7 @@ ALWI void transpose_tile(uint32_t icb, uint32_t itile, uint32_t idst) {
         // MOVD2B needs the dummy SrcB valid flag and must wait for the unpacker to finish writing to Dest.
         LLK_ASSERT(UnpackToDestEn, "32-bit transpose on Quasar requires unpack-to-dest to be enabled");
         tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+        MATH((llk_math_transpose_dest_load_mop<true /*transpose_of_faces*/, is_fp32_dest_acc_en>()));
         UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
             icb, itile, idst)));
         UNPACK((llk_unpack_set_srcb_dummy_valid()));
@@ -200,6 +202,7 @@ ALWI void transpose_block(uint32_t icb, uint32_t start_itile, uint32_t start_ids
         // One Dest loan for the block. SrcB holds two dummy valids and math drains them only after the return,
         // so they follow it.
         tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+        MATH((llk_math_transpose_dest_load_mop<true /*transpose_of_faces*/, is_fp32_dest_acc_en>()));
         for (uint32_t i = 0; i < ntiles; ++i) {
             UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
                 icb, start_itile + i, start_idst + i)));
