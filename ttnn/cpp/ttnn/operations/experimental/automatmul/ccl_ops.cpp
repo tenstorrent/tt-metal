@@ -342,6 +342,24 @@ Tensor buf(MeshDevice* mesh, const std::string& key, const std::vector<uint32_t>
     return it->second;
 }
 
+// GCL11 (DESIGN.md 2.100): a packed gather buffer (xag_common.h XAG_PK4): DRAM interleaved with 4-tile pages, as a
+// row-major uint32 tensor of [rows, tb] (one row = one 4 x tb B page); the same cache as buf()
+Tensor buf_pk4(MeshDevice* mesh, const std::string& key, uint32_t rows, uint32_t tb) {
+    std::lock_guard<std::mutex> lock(g_ccl_mu);
+    const std::vector<uint32_t> shape{1, 1, rows, tb};
+    const auto k = std::make_tuple(mesh->id(), key + "/pk4", shape);
+    auto it = g_bufs.find(k);
+    if (it == g_bufs.end()) {
+        const tt::tt_metal::TensorSpec spec(
+            ttnn::Shape({1, 1, rows, tb}),
+            tt::tt_metal::TensorLayout(tt::tt_metal::DataType::UINT32,
+                                       tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR),
+                                       tt::tt_metal::MemoryConfig{}));
+        it = g_bufs.emplace(k, ttnn::create_device_tensor(spec, mesh)).first;
+    }
+    return it->second;
+}
+
 uint32_t addr_of(const Tensor& t) { return uint32_t(t.mesh_buffer().address()); }
 
 std::vector<uint32_t> accessor_ct(const Tensor& t) {
@@ -1299,7 +1317,15 @@ Tensor all_gather_matmul(
         return unfold(y, f);
     };
     if (ent->path == "fused") {
-        const Tensor G = o.gather_buffer ? *o.gather_buffer : buf(mesh, "G", {1, 1, S, gw}, x.dtype());
+        // GCL11 (DESIGN.md 2.100): automatmul's own G in 4-tile super-pages where the plan's gather packs it
+        ccl::AgIo pk_io;
+        pk_io.g_internal = !o.gather_buffer.has_value();
+        pk_io.nat = w.natural;
+        const bool pk4 = ccl::gather_pk4(*ent->ag, ring.geo, pk_io, w.Ktl, w.kbw);
+        const uint32_t g_tb = prim::hw::dt_tile_bytes(idt, 32);
+        const Tensor G = o.gather_buffer ? *o.gather_buffer
+                         : pk4         ? buf_pk4(mesh, "G/" + std::to_string(int(x.dtype())), (S / 32) * (gw / 32) / 4, g_tb)
+                                       : buf(mesh, "G", {1, 1, S, gw}, x.dtype());
         // GCL4 (C8): with output chunks, chunk 0 is the program's output (io 2) and chunks 1.. ride io_of_chunk(c)
         std::vector<Tensor> chunks;
         if (fused_och) {
@@ -1333,6 +1359,7 @@ Tensor all_gather_matmul(
             ccl::AgIo io{addrs[0], addrs[1], addrs[2], addr_of(G)};
             io.tb = prim::hw::dt_tile_bytes(idt, 32);
             io.nat = w.natural;
+            io.g_internal = pk_io.g_internal;  // GCL11 (DESIGN.md 2.100): build_fused_ag packs G under gather_pk4
             io.bias = o.bias ? addr_of(*o.bias) : 0;
             io.out_l1 = out_l1;
             io.out_sharded = sh_out;  // GCL4 (C3)

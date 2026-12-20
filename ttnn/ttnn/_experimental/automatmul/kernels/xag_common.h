@@ -277,6 +277,18 @@ FORCE_INLINE uint64_t page_noc(uint32_t base, uint32_t page, uint8_t noc) {
 // (translated worker coordinates) give the same address on either NoC. Local traffic keeps noc_index.
 constexpr uint8_t FAB_NOC = tt::tt_fabric::edm_to_local_chip_noc;
 FORCE_INLINE uint64_t fab_page_noc(uint32_t base, uint32_t page) { return page_noc(base, page, FAB_NOC); }
+#ifdef XAG_PK4
+// GCL11 (DESIGN.md 2.100): G in 4-tile super-pages (the host allocates it interleaved with 4 TB pages): page p is tile
+// p & 3 of super-page p >> 2 (bank (p >> 2) & 7, offset (p >> 5) 4 TB), so a 4-tile packet's 4 consecutive pages are one
+// contiguous write to one bank: the routers deliver it as one NoC write, not a 4-chunk scatter (a 2D hop's receiver
+// pays ~30 cycles per packet for the scatter's chunks, test_tt_fabric 297328)
+static_assert(TPP == 4, "XAG_PK4: 4-tile packets");
+FORCE_INLINE uint32_t pk_bank(uint32_t page) { return (page >> 2) & 7u; }
+FORCE_INLINE uint32_t pk_off(uint32_t base, uint32_t page) { return base + (page >> 5) * (4u * TB) + (page & 3u) * TB; }
+FORCE_INLINE uint64_t pk_page_noc(uint32_t base, uint32_t page, uint8_t noc) {
+    return get_noc_addr_from_bank_id<true>(pk_bank(page), pk_off(base, page), noc);
+}
+#endif
 
 #ifdef XAG_F2D
 // GCL9 (DESIGN.md 2.89): the 2D fabric (FABRIC_2D, the 2D tori). Its packet header carries a [Y | X] action map, not
