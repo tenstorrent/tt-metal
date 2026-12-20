@@ -14,10 +14,12 @@
 //      write + atomic increment of its data semaphore, CH sticks per packet);
 //   3. wait until the other P - 1 devices' parts of this round have arrived;
 //   4. go to the present workers (their go semaphore + 1).
-// The hello and data semaphores are global semaphores that never reset: each launch waits for counts past the bases
-// the host passes (common args), which it advances by each launch's counts. Hellos and data count apart: a peer's
-// next-launch hello may arrive before this launch's last data from another peer.
-// Common args: `me` (this device's TP index), then per forwarder its hello base and data base. Per-core runtime args:
+// The hello and data semaphores are global semaphores (they persist over launches; a generic_op's cached program
+// takes no new runtime values but buffer addresses, so no per-launch bases): each launch takes its own counts off
+// them, by a NoC atomic add of minus the count once its waits are done. Hellos and data count apart: a peer's
+// next-launch hello may arrive before this launch's end (it stays counted for the next launch); a peer's next-launch
+// data cannot (it waits for this device's next hello).
+// Common args: `me` (this device's TP index). Per-core runtime args:
 // forwarder index, the hello and data semaphores' addresses, per peer (TP index order, `me` skipped) its forwarder's
 // NoC x / y, direction (1: forward) and hops, then the forward / backward fabric connections.
 
@@ -53,8 +55,6 @@ void kernel_main() {
 
     size_t arg_idx = 0;
     const uint32_t f = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t hello_base = get_common_arg_val<uint32_t>(1 + 2 * f);
-    const uint32_t data_base = get_common_arg_val<uint32_t>(2 + 2 * f);
     const uint32_t hello_addr = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t gsem_addr = get_arg_val<uint32_t>(arg_idx++);
     uint32_t peer_x[P - 1], peer_y[P - 1], peer_dir[P - 1], peer_hops[P - 1];
@@ -108,7 +108,10 @@ void kernel_main() {
         conn.wait_for_empty_write_slot();
         conn.send_payload_flush_blocking_from_address((uint32_t)hdr, sizeof(PACKET_HEADER_TYPE));
     }
-    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hello_addr), hello_base + (P - 1));
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hello_addr), P - 1);
+    // this launch's hellos taken off (atomically: a peer's next hello may be arriving)
+    noc_semaphore_inc(get_noc_addr(my_x[0], my_y[0], hello_addr), 0u - (P - 1));
+    noc_async_atomic_barrier();
 
     uint32_t arrived[K] = {0}, received = 0;
     for (uint32_t j = 0; j < ROUNDS; ++j) {
@@ -139,13 +142,17 @@ void kernel_main() {
             }
         }
         received += (P - 1) * chunks;
-        noc_semaphore_wait_min(gsem, data_base + received);
+        noc_semaphore_wait_min(gsem, received);
+        noc_async_writes_flushed();  // the sent payloads have left this slot before its workers may refill it
         for (uint32_t i = 0; i < pc; ++i) {
             noc_semaphore_inc(get_noc_addr(wx[i], wy[i], go_addr), 1);
         }
         noc_async_atomic_barrier();
     }
     noc_async_write_barrier();
+    // this launch's data counts taken off (all of them arrived; the next launch's wait for this device's hello)
+    noc_semaphore_inc(get_noc_addr(my_x[0], my_y[0], gsem_addr), 0u - received);
+    noc_async_atomic_barrier();
     if (fabric.is_logically_connected()) {
         fabric.close_start();
         fabric.close_finish();
