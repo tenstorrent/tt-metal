@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Test for eltwise binary operations with reuse_dest on Quasar.
+import copy
+
 import pytest
 import torch
 from helpers.chip_architecture import is_4row_arch
@@ -16,6 +18,8 @@ from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     Op,
+    Reg,
+    Step,
     get_golden,
 )
 from helpers.llk_params import (
@@ -39,7 +43,7 @@ from helpers.param_config import (
 from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
-from helpers.stimuli_generator import generate_stimuli
+from helpers.stimuli_generator import DistributionKind, StimuliSpec, generate_stimuli
 from helpers.test_config import (
     BootMode,
     should_compute_direct_golden,
@@ -163,6 +167,29 @@ def valid_output_dimensions(formats, dest_sync, tile_dimensions) -> list:
     )
 
 
+def _dest_to_srca_unnarrowed(cfg, source=Reg.DEST, into=Reg.SRC_A, src_format=None):
+    """A golden Dest-to-SrcA step that keeps every Dest bit, where the move keeps what a source register holds."""
+
+    def run(regs):
+        regs[into] = regs[source]
+
+    return Step("dest_to_srcA(unnarrowed)", run, reads=(source,), writes=(into,))
+
+
+def _dest_to_srcb_unnarrowed(cfg, source=Reg.DEST, into=Reg.SRC_B, src_format=None):
+    """A golden Dest-to-SrcB step that keeps every Dest bit, where the move keeps what a source register holds."""
+
+    def run(regs):
+        regs[into] = regs[source]
+
+    return Step("dest_to_srcB(unnarrowed)", run, reads=(source,), writes=(into,))
+
+
+# Fraction of datums that must sit more than 8 Float32 steps (2^-20 relative) from the unnarrowed chain for a result to count as narrowed.
+NARROWING_MIN_FRACTION = 0.5
+NARROWING_REL_GAP = 2.0**-20
+
+
 @pytest.mark.quasar
 @parametrize(
     formats=REUSE_DEST_FORMATS,
@@ -198,6 +225,9 @@ def test_eltwise_binary_reuse_dest_quasar(
     packed_srcb_write_first=False,
     mxfp4_matmul_first=False,
     mxfp4_matmul_srca_only=False,
+    spec_A=None,
+    spec_B=None,
+    require_narrowing=False,
 ):
 
     tile_rows, tile_cols = tile_dimensions
@@ -239,6 +269,8 @@ def test_eltwise_binary_reuse_dest_quasar(
         input_dimensions_A=input_dimensions,
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
+        spec_A=spec_A,
+        spec_B=spec_B,
         tile_dimensions=[tile_rows, tile_cols],
     )
     src_A_tilized = tilize_block(
@@ -268,6 +300,7 @@ def test_eltwise_binary_reuse_dest_quasar(
     # Bound either way, so a run mode that reaches the comparison without a
     # golden fails on the assert instead of a NameError.
     golden_tensor = None
+    unnarrowed_tensor = None
     if not is_perf:
         skip_if_direct_golden_unsupported("the heavyweight reuse_dest golden")
     if not is_perf and should_compute_direct_golden():
@@ -283,10 +316,7 @@ def test_eltwise_binary_reuse_dest_quasar(
             num_faces=num_faces,
             face_r_dim=face_r_dim,
         )
-        golden_tensor = generate_golden.run(
-            [stimuli_A, stimuli_B],
-            formats.input_format,
-            formats.output_format,
+        golden_kwargs = dict(
             # A Float32 input does not name its own register family and the
             # golden refuses to guess. Read it off the same rule the kernel was
             # configured from rather than restating the answer here.
@@ -304,10 +334,29 @@ def test_eltwise_binary_reuse_dest_quasar(
             output_tiles_in_block=output_tiles_in_block,
             num_faces=num_faces,
             face_r_dim=face_r_dim,
+        )
+        golden_tensor = generate_golden.run(
+            [stimuli_A, stimuli_B],
+            formats.input_format,
+            formats.output_format,
             # Keep the golden's Dest as it stood before the pack, to show the
             # expected intermediate value beside a packed-output mismatch.
             dest_out=golden_dest,
+            **golden_kwargs,
         )
+        if require_narrowing:
+            # The same chain with the Dest-to-source step passing Dest through unrounded: what a Dest operand that skipped the move's narrowing would give.
+            unnarrowed_golden = copy.copy(generate_golden)
+            if reuse_dest_type == EltwiseBinaryReuseDestType.DEST_TO_SRCA:
+                unnarrowed_golden.dest_to_srcA = _dest_to_srca_unnarrowed
+            else:
+                unnarrowed_golden.dest_to_srcB = _dest_to_srcb_unnarrowed
+            unnarrowed_tensor = unnarrowed_golden.run(
+                [stimuli_A, stimuli_B],
+                formats.input_format,
+                formats.output_format,
+                **golden_kwargs,
+            )
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -399,6 +448,17 @@ def test_eltwise_binary_reuse_dest_quasar(
         and formats.input_format in ULP_GATED_INPUT_FORMATS
         else None
     )
+    if unnarrowed_tensor is not None:
+        # The golden agrees with the device to a few source register steps, not to a Float32 step, so the narrowing is shown from the other side: the device
+        # must sit away from the chain that never narrows Dest. A Dest operand that skipped the narrowing reproduces that chain datum for datum.
+        reference = unnarrowed_tensor.to(torch.float32)
+        gap = (res_tensor.to(torch.float32) - reference).abs() > (
+            reference.abs() * NARROWING_REL_GAP
+        )
+        assert gap.float().mean().item() >= NARROWING_MIN_FRACTION, (
+            f"only {gap.float().mean().item():.3f} of the datums differ from the chain that keeps Dest unrounded, so the Dest-to-source narrowing did not "
+            f"happen (need {NARROWING_MIN_FRACTION})"
+        )
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format, max_ulp=max_ulp
     ), describe_mismatch(
@@ -525,6 +585,18 @@ def test_eltwise_binary_reuse_dest_wide_dest_quasar(
     )
 
 
+# Operands for the Float32 add and subtract below. Seed A is 128..1024 and the operand B of every reuse step is 1..8, so each step adds a value about seven
+# binades under the running Dest: the sum carries mantissa bits far below the 10 bits a source register keeps, and the Dest-to-source move narrows them away.
+# A Dest operand that skipped the narrowing would differ by up to 2^-10 of its magnitude per step. The tolerance (0.05 absolute and relative) does not see
+# that, and the golden does not match the device to a Float32 step either, so these ids also require the device to sit away from the chain that never narrows.
+WIDE_DEST_ADD_SUB_SPEC_A = StimuliSpec(
+    distribution=DistributionKind.UNIFORM, low=128.0, high=1024.0
+)
+WIDE_DEST_ADD_SUB_SPEC_B = StimuliSpec(
+    distribution=DistributionKind.UNIFORM, low=1.0, high=8.0
+)
+
+
 # Add and subtract into a 32-bit Dest. With DEST_TO_SRCA, and Elwadd with DEST_TO_SRCB, they keep the Dest-to-source move (the move-free path is for a 16-bit
 # Dest only): the move narrows the Dest operand to the source register format, which the golden models, and a move-free add would not. The unpack of these
 # ids keeps the dummy dvalid (32-bit Dest), so a source register left zeroed or stale by a mismatch between the unpack and the math gate shows as a wrong sum.
@@ -554,6 +626,7 @@ def test_eltwise_binary_reuse_dest_wide_dest_add_sub_quasar(
     input_dimensions,
     output_dimensions,
 ):
+    narrowing_sensitive = formats.input_format == DataFormat.Float32
     test_eltwise_binary_reuse_dest_quasar(
         formats,
         mathop,
@@ -566,6 +639,9 @@ def test_eltwise_binary_reuse_dest_wide_dest_add_sub_quasar(
         [PerfRunType.L1_TO_L1],
         1,
         dest_acc=dest_acc,
+        spec_A=WIDE_DEST_ADD_SUB_SPEC_A if narrowing_sensitive else None,
+        spec_B=WIDE_DEST_ADD_SUB_SPEC_B if narrowing_sensitive else None,
+        require_narrowing=narrowing_sensitive,
     )
 
 

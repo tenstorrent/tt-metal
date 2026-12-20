@@ -120,7 +120,8 @@ constexpr bool eltwise_binary_reuse_dest_move_free()
  * eltwise_binary_reuse_move_free.
  *
  * Move-free needs the whole-tile MOP of @ref _llk_math_eltwise_binary_reuse_dest_move_free_mop_config_ and the source register that the move would fill
- * (SrcA for DEST_TO_SRCA, SrcB for DEST_TO_SRCB) zeroed by the unpacker (@ref _llk_unpack_unary_operand_reuse_dest_mop_config_, 16-bit Dest only). The operand
+ * (SrcA for DEST_TO_SRCA, SrcB for DEST_TO_SRCB) zeroed by the unpacker (@ref _llk_unpack_unary_operand_reuse_dest_mop_config_ zeroes SrcA for every DEST_TO_SRCA whatever the Dest width, and
+ * SrcB for ELWADD with DEST_TO_SRCB on a 16-bit Dest only). The operand
  * stays in the register the reuse type documents for it: SrcB for DEST_TO_SRCA, SrcA for DEST_TO_SRCB, so the unpacker formats are the ones callers already
  * program. It is not taken
  * - with direct indexing, whose init programs only the DI replay;
@@ -144,6 +145,11 @@ inline bool _llk_math_eltwise_binary_reuse_dest_move_free_selected_([[maybe_unus
     }
     else
     {
+        // The Dest width is read from the ALU config shadow, which holds what this thread last wrote through _configure_alu_cfg_. That function skips a
+        // call whose {type, srca, srcb} equal what is programmed, and EN_32BIT_DEST is not part of that key (see AluCfgState), so a call with the same type and
+        // formats at another Dest width leaves the shadow, and the hardware, at the old width. The shadow is therefore consistent with the hardware, and
+        // this is the first caller to pick the instructions it issues from that bit instead of only skipping a cfg write: a kernel that changes the Dest
+        // width must go through _llk_math_srcAB_hw_configure_ (it marks the shadow UNCONFIGURED first) before the init that calls this.
         const bool dest_16bit = alu_cfg.programmed.type != AluCfgType::UNCONFIGURED && !alu_cfg.words.f.ALU_ACC_CTRL_Fp32_enabled;
         return !acc_to_dest && dest_16bit;
     }
@@ -607,11 +613,11 @@ inline void _llk_math_eltwise_binary_reuse_dest_move_free_mop_config_(const cker
     static_assert(
         ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWADD || ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWSUB, "move-free reuse is ELWADD/ELWSUB only");
     constexpr std::uint32_t EN_DST_ACC = 1;
-    const std::uint32_t rows_per_group = padded_face_rows(tensor_shape) >> rows_log2(ELTWISE_MATH_ROWS);
-    LLK_ASSERT(rows_per_group > 0, "Eltwise binary must consume at least one group of rows");
+    const std::uint32_t row_groups_per_face = padded_face_rows(tensor_shape) >> rows_log2(ELTWISE_MATH_ROWS);
+    LLK_ASSERT(row_groups_per_face > 0, "Eltwise binary must consume at least one group of rows");
     const std::uint32_t acc_op     = eltwise_binary_func<ELTWISE_BINARY_TYPE, p_elwise::CLR_NONE, p_elwise::SRCB_NO_BCAST, ADDR_MOD_0>(EN_DST_ACC);
     const std::uint32_t acc_op_clr = eltwise_binary_func<ELTWISE_BINARY_TYPE, p_setrwc::CLR_AB, p_elwise::SRCB_NO_BCAST, ADDR_MOD_1>(EN_DST_ACC);
-    ckernel_template temp(tensor_shape.total_num_faces(), rows_per_group, acc_op);
+    ckernel_template temp(tensor_shape.total_num_faces(), row_groups_per_face, acc_op);
     temp.set_last_inner_loop_instr(acc_op_clr);
     temp.set_last_outer_loop_instr(acc_op_clr);
     temp.program_bank0_sw_cntl(instrn_buffer);
@@ -763,11 +769,11 @@ inline void _llk_math_eltwise_di_binary_addrmod_(const MathFidelitySchedule fide
  * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc
  * @param acc_to_dest: When true, accumulate the result into the destination register instead of overwriting
  * @note On the unpack thread (T0): for reuse_dest == NONE pair with @ref _llk_unpack_binary_operands_init_; for DEST_TO_SRCA/DEST_TO_SRCB pair with
- *       @ref _llk_unpack_unary_operand_init_ with the same Dest width. With a 32-bit Dest its NOP only sets the dvalid of the source register that MOVD2A/B
- * fill from Dest. With a 16-bit Dest it zeroes that register (SrcA for DEST_TO_SRCA, SrcB for DEST_TO_SRCB), and ELWADD/ELWSUB with DEST_TO_SRCA and ELWADD
- * with DEST_TO_SRCB without acc_to_dest rely on that: they add the operand into Dest with no move (@ref
- * _llk_math_eltwise_binary_reuse_dest_move_free_selected_), so a dvalid-only unpack would add a stale register into Dest. On the pack thread, pair with @ref
- * _llk_pack_init_ (T2).
+ *       @ref _llk_unpack_unary_operand_init_. For DEST_TO_SRCA its NOP zeroes SrcA whatever the Dest width. For DEST_TO_SRCB with REUSE_OP ELWADD and a
+ *       16-bit Dest it zeroes SrcB; for any other DEST_TO_SRCB it only sets the dvalid of the source register that MOVD2B fills from Dest. ELWADD/ELWSUB with
+ *       DEST_TO_SRCA and ELWADD with DEST_TO_SRCB without acc_to_dest on a 16-bit Dest rely on the zeros: they add the operand into Dest with no move (@ref
+ *       _llk_math_eltwise_binary_reuse_dest_move_free_selected_), so a dvalid-only unpack would add a stale register into Dest. On the pack thread, pair with
+ *       @ref _llk_pack_init_ (T2).
  * @note @ref _llk_math_eltwise_binary_ runs the configured op with matching template args.
  * @note Pass the source register formats: for ELWMUL, init lowers the fidelity to the highest one they can use and skips phases they
  *       cannot use. Run init again whenever either format changes: init stores the schedule it programmed (@ref eltwise_binary_issue_phase0) and

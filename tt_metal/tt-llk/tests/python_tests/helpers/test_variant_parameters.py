@@ -184,6 +184,16 @@ class STOCHASTIC_ROUNDING(TemplateParameter):
 
 
 @dataclass
+class COPY_BLOCK(TemplateParameter):
+    """Math calls the block-shaped datacopy once per block (the production copy_block call shape) instead of once per tile."""
+
+    copy_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool COPY_BLOCK = {str(self.copy_block).lower()};"
+
+
+@dataclass
 class DATA_COPY_TYPE(TemplateParameter):
     data_copy_type: DataCopyType
 
@@ -382,6 +392,16 @@ class PER_OPERAND_SRC_FORMATS(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return "#define PER_OPERAND_SRC_FORMATS"
+
+
+@dataclass
+class PER_TILE_RECONFIG(TemplateParameter):
+    """Reconfigure the SrcA/SrcB unpack and math formats before every tile, as op-to-op reconfig_data_format does."""
+
+    per_tile_reconfig: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "#define PER_TILE_RECONFIG" if self.per_tile_reconfig else ""
 
 
 @dataclass
@@ -783,6 +803,8 @@ class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
     """Quasar: run exp / square / float ADD through ``calculate_exponential`` / ``calculate_square`` /
     ``calculate_sfpu_binary``, the kernels ``exp_tile`` / ``square_tile`` / ``add_binary_tile`` call
     (HW-implied Dest format), not the op types. Every perf id sets it.
+    Sigmoid and silu go through the init-function overload of ``llk_math_eltwise_unary_sfpu_init``
+    (``sigmoid_init`` as ``init_func``) and ``calculate_sigmoid`` / ``calculate_silu``.
 
     A macro because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE.
     """
@@ -843,6 +865,37 @@ class SFPU_SHIFT_AMOUNT(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"#define SFPU_SHIFT_AMOUNT {self.shift_amount}u"
+
+
+@dataclass
+class SFPU_SCAN_CHAIN(TemplateParameter):
+    """cumsum / cumprod chain mode for the unary harness.
+
+    False: every tile starts its own column chain (first = true). True: the tiles of a Dest
+    block form one chain, each continuing the previous Dest tile's last row, so every tile
+    but block tile 0 runs first = false. A macro because sfpu_operations.h, which every
+    unary test includes, defaults it with ``#ifndef``.
+    """
+
+    scan_chain: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_SCAN_CHAIN {int(self.scan_chain)}"
+
+
+@dataclass
+class SFPU_CUMSUM_COMPENSATED(TemplateParameter):
+    """cumsum's CumsumMode for the unary harness.
+
+    False: Default (calculate_cumsum). True: Compensated (calculate_cumsum_compensated), the
+    Kahan sum ttnn.cumsum runs for Float32 input and output. A macro for the same reason as
+    :class:`SFPU_SCAN_CHAIN`.
+    """
+
+    cumsum_compensated: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_CUMSUM_COMPENSATED {int(self.cumsum_compensated)}"
 
 
 @dataclass
@@ -920,6 +973,23 @@ class SFPU_DROPOUT_PARAMS(TemplateParameter):
 
 
 @dataclass
+class UNPACK_TILIZE_REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack tilize: run unpack init, one block row and unpack uninit in TILE_LOOP per block row.
+
+    Unpack side of kernels that call tilize_init / tilize_block / tilize_uninit per block (layernorm
+    on row-major input); the math datacopy and pack re-init of those calls are not included. The perf
+    ``reinit_per_block`` column is True when the TILE_LOOP times that per-block unpack init/uninit.
+    """
+
+    reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr bool REINIT_PER_BLOCK = {str(self.reinit_per_block).lower()};"
+        )
+
+
+@dataclass
 class DISABLE_SRC_ZERO_FLAG(TemplateParameter):
     disable_src_zero_flag: bool
 
@@ -953,6 +1023,28 @@ class SFPU_IMPL(TemplateParameter):
     def convert_to_cpp(self) -> str:
         load_macro = str(self.sfpu_impl == SfpuImpl.LoadMacro).lower()
         return f"constexpr bool SFPU_IMPL_LOADMACRO = {load_macro};"
+
+
+@dataclass
+class SRCS_FORCED_AHEAD_NOPS(TemplateParameter):
+    """Emit a #define: SFPNOPs the SrcS SFPU thread issues before each load phase, so the unpack of the
+    slice ahead reaches its SrcS write while the read bank is still held."""
+
+    nops: int
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SRCS_FORCED_AHEAD_NOPS {self.nops}"
+
+
+@dataclass
+class SRCS_TTI_THREE_PAIRS(TemplateParameter):
+    """Emit a #define: the forced-ahead SrcS add runs the raw TTI add with the three-pair unpack order, whatever
+    impl the add takes by default."""
+
+    tti_three_pairs: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return "#define SRCS_TTI_THREE_PAIRS" if self.tti_three_pairs else ""
 
 
 @dataclass
@@ -1290,14 +1382,17 @@ class BCAST_DEST_REUSE(TemplateParameter):
 
 
 @dataclass
-class REDUCE_BLOCK_CT_DIM(TemplateParameter):
-    """Compile-time block width (in tiles) for the block-based reduce_block_max_row LLKs.
+class REDUCE_BLOCK_CT_DIM(TemplateParameter, RuntimeParameter):
+    """Block width (in tiles) for the block-based reduce_block_max_row LLKs.
+
+    Passed in ``templates`` it is a constexpr (Wormhole/Blackhole); in ``runtimes`` a
+    RuntimeParams field (Quasar, whose LLK takes the width at runtime).
 
     A standalone one-line constant, deliberately *not* routed through the matmul-centric
     ``INPUT_DIMENSIONS`` bundle: this pure block-reduce test has no use for that bundle's
     other fields (``FULL_RT_DIM`` / ``FULL_CT_DIM`` / ``BLOCK_RT_DIM``) or its
-    ``generate_input_dim`` tile-shape validation, and it needs only a plain compile-time
-    block width. The distinct name (``REDUCE_BLOCK_CT_DIM``, not ``BLOCK_CT_DIM``) also
+    ``generate_input_dim`` tile-shape validation, and it needs only a plain block width.
+    The distinct name (``REDUCE_BLOCK_CT_DIM``, not ``BLOCK_CT_DIM``) also
     preempts a redefinition clash if ``INPUT_DIMENSIONS`` — the sole emitter of
     ``BLOCK_CT_DIM`` — is ever added to this test: the header generator concatenates every
     param's ``convert_to_cpp()`` with no de-dup, so two same-named ``constexpr`` lines would
@@ -1310,6 +1405,9 @@ class REDUCE_BLOCK_CT_DIM(TemplateParameter):
         return (
             f"constexpr std::uint32_t REDUCE_BLOCK_CT_DIM = {self.reduce_block_ct_dim};"
         )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t REDUCE_BLOCK_CT_DIM;", "I"
 
 
 @dataclass
@@ -1826,6 +1924,19 @@ class TOPK_XL(TemplateParameter):
         if self.blaze_compat:
             lines.append("#define TOPK_XL_BLAZE_COMPAT 1")
         return "\n".join(lines)
+
+
+@dataclass
+class TOPK_XL_COPY(TemplateParameter):
+    """``topk_xl_test.cpp`` mode knob: ``copy_only`` runs only the topk_xl copy pair
+    (``_llk_unpack_topk_xl_copy_`` + ``_llk_math_topk_xl_copy_``) and packs every copied
+    chunk, so the copy is measured apart from the sort it feeds. Emitted as a define, so the
+    other configs that build that kernel need not carry the knob."""
+
+    copy_only: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "#define TOPK_XL_COPY_ONLY 1" if self.copy_only else ""
 
 
 @dataclass
@@ -3218,3 +3329,13 @@ class BCAST_COL_REINIT_PER_BLOCK(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool REINIT_PER_BLOCK = {str(self.bcast_reinit_per_block).lower()};"
+
+
+@dataclass
+class TILIZEA_REDUCE_REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack and math re-run their reduce inits before every block row, as the pool kernels do per block."""
+
+    reduce_reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_BLOCK = {str(self.reduce_reinit_per_block).lower()};"
