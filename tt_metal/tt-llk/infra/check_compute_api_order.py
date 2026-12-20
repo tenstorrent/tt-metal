@@ -531,6 +531,31 @@ def _decl_is_const(decl) -> bool:
     return "constexpr" in text or re.search(r"\bconst\b", text) is not None
 
 
+def _decl_is_global_bool_guard(decl) -> bool:
+    """True for a namespace-scope inline/static bool with a literal initializer.
+
+    Phase-wrapper startup guards use `inline bool g_started = false;` so the
+    first call performs full startup and later calls only reconfigure.  Folding
+    the initial value is enough to select the first-call startup path; the
+    declaration is intentionally not treated as const elsewhere in the TU.
+    """
+    if _kind(decl) != ci.CursorKind.VAR_DECL:
+        return False
+    try:
+        if decl.type.spelling != "bool":
+            return False
+    except Exception:
+        return False
+    parent = getattr(decl, "semantic_parent", None)
+    parent_kind = _kind(parent) if parent is not None else None
+    if parent_kind not in (ci.CursorKind.NAMESPACE, ci.CursorKind.TRANSLATION_UNIT):
+        return False
+    tokens = [t.spelling for t in decl.get_tokens()]
+    if "inline" not in tokens and "static" not in tokens:
+        return False
+    return "true" in tokens or "false" in tokens
+
+
 def _strip_outer_parens(text: str) -> str:
     """Strip balanced parentheses that wrap the whole canonical expression."""
     while len(text) >= 2 and text[0] == "(" and text[-1] == ")":
@@ -686,7 +711,7 @@ class ExprEval:
         self._active.add(key)
         value = None
         try:
-            if _decl_is_const(decl):
+            if _decl_is_const(decl) or _decl_is_global_bool_guard(decl):
                 for child in decl.get_children():
                     if _kind(child) in (
                         ci.CursorKind.TYPE_REF,
@@ -1048,6 +1073,7 @@ class State:
 class LoopInfo:
     variables: set[str]
     call_depth: int
+    key: tuple = ()
     conditional_depth: int = 0
     warned: set = dataclasses.field(default_factory=set)
 
@@ -1089,6 +1115,11 @@ class Analyzer:
         self._call_stack: list[tuple[str, tuple]] = []
         self._template_params_cache: dict[str, list[str]] = {}
         self._loop_stack: list[LoopInfo] = []
+        # Operation ids initialized on some path inside a loop (including via a
+        # conditional init guard).  Kept across analyze_paths() runs so a path
+        # that skips a loop-carried init does not re-report missing-init when
+        # another path through the same loop initializes it.
+        self._loop_cond_inits: dict[tuple, set[str]] = collections.defaultdict(set)
         self._exit_states: list[State] = []
         self._entry_name = ""
         self._diagnostic_count = 0
@@ -1609,7 +1640,13 @@ class Analyzer:
             state = self._walk_expr(cond_child, state)
             cond_value = self._constant_condition(cond_child)
 
-        info = LoopInfo(variables=loop_vars, call_depth=len(self._call_stack))
+        loc = cursor.location
+        loop_key = (
+            loc.file.name if loc.file else self.source,
+            cursor.extent.start.offset,
+            cursor.extent.end.offset,
+        )
+        info = LoopInfo(variables=loop_vars, call_depth=len(self._call_stack), key=loop_key)
         self._loop_stack.append(info)
         try:
             if body is not None:
@@ -1743,6 +1780,15 @@ class Analyzer:
     def _handle_call_inner(self, call, state: State) -> State:
         ref = call.referenced
         if ref is None:
+            # An unresolved *call* (e.g. a Blackhole-only helper compiled out on
+            # Wormhole, or a macro/generated-argument declaration) may initialize
+            # engine state; do not treat it as a no-op and guess downstream
+            # findings.  Libclang also wraps some error expressions (e.g. a
+            # condition beginning with '!') in CALL_EXPR with no reference; those
+            # are not calls and must not poison the path state.
+            tokens = [t.spelling for t in call.get_tokens()]
+            if tokens and re.fullmatch(r"[A-Za-z_]\w*", tokens[0]) and "(" in tokens:
+                state.unknown = True
             return state
         name = ref.spelling
         if not name:
@@ -1822,6 +1868,13 @@ class Analyzer:
         is_llk_api = name.startswith(LLK_API_PREFIX) and in_surface
 
         if body is not None and in_surface:
+            body_tokens = "".join(t.spelling for t in body.get_tokens())
+            if "/experimental/" in loc_file.replace("\\", "/") and "SAN_HOOK" in body_tokens and "unsupported" in body_tokens:
+                # Experimental LLK APIs marked unsupported by the sanitizer can
+                # reconfigure engine state outside the rule model (e.g.
+                # llk_unpack_A_sdpa_init); treat the path state as unknown.
+                state.unknown = True
+                return state
             params = [c for c in body.get_children() if _kind(c) == ci.CursorKind.PARM_DECL]
             args = list(call.get_arguments())
             # libclang includes the implicit functor/lambda object as the first
@@ -1974,6 +2027,9 @@ class Analyzer:
             state.seated[op.exu] = record
         if op.requires_uninit:
             state.armed[op.id] = record
+        for info in self._loop_stack:
+            if info.conditional_depth > 0:
+                self._loop_cond_inits[info.key].add(op.id)
         self._maybe_loop_invariant_init(call, op, record)
 
     def _apply_extra_init(self, ev: ExtraEvent, call, ref, state: State):
@@ -2090,6 +2146,8 @@ class Analyzer:
         if state.unknown:
             return
         if record is None:
+            if any(op.id in self._loop_cond_inits.get(info.key, ()) for info in self._loop_stack):
+                return
             # Distinguish "never initialized" from "initialized for a different
             # operation" by asking whether any init for this exu has been seen.
             other = self._last_unseated(op.exu, state)
@@ -2261,7 +2319,7 @@ class Analyzer:
         """Check the last unpack format reconfig against the operation's operand order."""
         fmt = state.format
         spec = op.format_operands
-        if fmt is None or spec is None or state.unknown:
+        if fmt is None or spec is None:
             return
         expected_a = args[spec.srca] if spec.srca is not None and spec.srca < len(args) else None
         expected_b = args[spec.srcb] if spec.srcb is not None and spec.srcb < len(args) else None

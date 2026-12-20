@@ -5,9 +5,11 @@ holes**, **100%** of the discovered kernels analysed.  The full report is
 `compute_api_order_corpus.md`; the exact verdict map is
 `compute_api_order_corpus_triage.yaml`.
 
-Error findings: **176 reviewed, 149 true positives, 27 false positives (15.3%)**.
-The 3,163 `loop-invariant-init` warnings are advisory, are reported in a
+Error findings: **125 reviewed, 125 true positives, 0 false positives (0.0%)**.
+The 3,171 `loop-invariant-init` warnings are advisory, are reported in a
 separate table, and are excluded from the error total and false-positive rate.
+No per-site false-positive overrides remain in the triage file; every reported
+error finding is a reviewed true positive.
 
 ## True positives
 
@@ -87,25 +89,20 @@ Fix by calling the matching uninit (`unary_bcast_uninit`, `tilize_uninit`,
   configuration assert; re-initialize with the execute's arguments or make them
   agree.
 
-### Missing init — 30 findings across 9 source files
+### Missing init — 6 findings across 2 source files
 
 Operations with no matching init on the path:
 
-- `tests/.../eltwise_copy_block.cpp:32` (2): pack loop with no
-  `compute_kernel_hw_startup` / `pack_init`;
-- `tt-train/.../sdpa_bw_kv_compute_kernel.cpp:314` (4): `unary_bcast` without
-  `unary_bcast_init` on the broadcast path;
-- `ttnn/.../eltwise/binary_ng/.../compute/eltwise_binary_sfpu_no_bcast.cpp:146,153`
-  (4), `eltwise_binary_sfpu_scalar.cpp:140,146,152` (6),
-  `eltwise_where_sfpu.cpp:120` (2): pack path skips `pack_init` / startup;
-- `ttnn/.../experimental/quasar/transformer/sdpa_decode/.../sdpa_flash_decode.cpp:827`
-  (2), `ttnn/.../normalization/softmax/.../softmax_large_tensor.cpp:733,818,823`
-  (6), `ttnn/.../reduction/topk/.../topk.cpp:534` (2),
-  `ttnn/.../transformer/gated_delta_attn/.../gated_delta_attn.cpp:434` (2): same
-  pack/startup path.
+- `tests/.../eltwise_copy_block.cpp:32` (2 findings: PACK × both architectures):
+  the copy/pack loop calls `copy_tile`/`pack_tile` without
+  `compute_kernel_hw_startup`, `copy_init`, or `pack_init`;
+- `tt-train/.../sdpa_bw_kv_compute_kernel.cpp:314` (4 findings:
+  UNPACK/MATH × both architectures): `unary_bcast` is used without
+  `unary_bcast_init` on the softmax-statistics broadcast path (a raw LLK init is
+  used instead).
 
-Each site should call `compute_kernel_hw_startup` and the operation's init, or
-document why the path is unreachable.
+Each site should call `compute_kernel_hw_startup` and the operation's init (or the
+matching `unary_bcast_init`), or document why the path is unreachable.
 
 ### Stale pack init — 2 findings, 1 site
 
@@ -114,58 +111,80 @@ document why the path is unreachable.
 LLK contract is that `configure_pack` owns the format/strides and must run
 before the packer init; reorder the two calls.
 
-## Triaged false positives
+## False positives eliminated / modelling fixes
 
-### `missing-init` checker limitations — 25 findings
+The previous corpus revision had 27 triaged false positives plus 24
+missing-init findings that were **not** real missing startup calls.  All were
+eliminated by checker fixes in the final run:
 
-- **Legacy 2.0 differential kernels (6 findings):**
-  `pack_block_2_0.cpp:46` and `reconfig_srca_2_0.cpp:40` (4, Blackhole) use the
-  id-free 2.0 `experimental::copy_init`, which is outside the modelled API
-  surface so the legacy `copy_tile` init is not seen; `transpose_wh_dest.cpp:37`
-  (2) has libclang emit the dependent `transpose_dest_init` call as an
-  `UNEXPOSED_EXPR`, so its LLK init is not followed.
-- **Multi-phase startup guard (4 findings):** `owner_b_c.cpp:70` and
-  `owner_c.cpp:95` (2 each, PACK × both architectures) wrap
-  `compute_kernel_hw_startup` in an `inline bool g_started = false` guard.  The
-  checker explores the guard's else path without the once-per-program startup;
-  the first phase actually performs full startup.
-- **Blackhole-only custom_mm kernels analysed on Wormhole (8 findings):**
-  `models/demos/gpt_oss/tt/fused_decode/kernels/{lm_rescore,stream_down_union,stream_gate_up,stream_gate_up_union,stream_matmul,stream_matmul_split}_compute.cpp`
-  (1 each) and `stream_qkv_rope_compute.cpp:93,133` (2).  `custom_mm_block_init`
-  lives under `#if defined(ARCH_BLACKHOLE)`; on Wormhole its body (and its
-  `llk_pack_init`) is not defined, while the Blackhole analysis is clean.
-- **Infeasible first-iteration guard paths (7 findings):**
-  `mhc_post_mix/.../compute_mhc_post_mix.cpp:107` (4) has `copy_init` inside
-  `if (r != cur_r)` where `cur_r` starts `0xFFFFFFFF` and the first token tile is
-  always taken; `stream_prefill_compute.cpp:62` (3) has `matmul_block_init` inside
-  `if (rt != init_rt || ct != init_ct)` with both init counters starting at 0.
-  The bounded path analysis explores the skipped-init branch even though it is
-  infeasible on the first iteration.
+### Newly triaged false positives fixed — 21 findings
 
-### `init-arg-mismatch` checker limitation — 2 findings
+- **Blackhole-only `custom_mm` on Wormhole (8 findings):**
+  `models/demos/gpt_oss/tt/fused_decode/kernels/{lm_rescore,stream_down_union,stream_gate_up,stream_gate_up_union,stream_matmul,stream_matmul_split,stream_qkv_rope}_compute.cpp`.
+  `custom_mm_block_init` is defined only under `#if defined(ARCH_BLACKHOLE)`;
+  on Wormhole the call is unresolved and its `llk_pack_init` body is compiled
+  out.  Unresolved calls now mark analysis state unknown instead of assuming a
+  no-op, so the Wormhole run no longer reports a false missing-init; Blackhole
+  is clean.
+- **Namespace `inline bool` startup guard (4 findings):**
+  `models/autoports/zai_org_glm_5_3_flash/tt/kernels/mla/owner_b_c.cpp` and
+  `owner_c.cpp`.  Namespace-scope `inline bool g_started = false` now folds its
+  initializer for condition evaluation, selecting the first-call full startup
+  path instead of also exploring the reconfiguration-only else branch.
+- **Loop-carried conditional init guards (7 findings):**
+  `models/demos/glm53_flash/custom_ops/mhc_post_mix/kernels/compute_mhc_post_mix.cpp`
+  (4, `if (r != cur_r)` with `cur_r` initialized to `0xFFFFFFFF`), and
+  `models/demos/gpt_oss/tt/fused_decode/kernels/stream_prefill_compute.cpp`
+  (3, `if (rt != init_rt || ct != init_ct)` with counters starting at 0).
+  Inits recorded inside a conditional in a loop are now remembered per loop
+  across path runs, so the infeasible skipped-init path no longer re-reports
+  missing-init for an operation in the same loop.
+- **Experimental LLK init unmodeled by the sanitizer (2 findings):**
+  `models/demos/deepseek_v3_b1/micro_ops/sdpa_tail/kernels/sdpa_tail_compute.cpp`
+  and `tests/.../sdpa_tail_reconciliation.cpp`.  Experimental LLK APIs whose body
+  carries `SAN_HOOK(unsupported())` (outside the rule model, e.g.
+  `llk_unpack_A_sdpa_init`) now mark state unknown instead of leaving the prior
+  `copy_init` snapshot in place.
 
-`models/demos/deepseek_v3_b1/micro_ops/sdpa_tail/kernels/sdpa_tail_compute.cpp:43`
-and `tests/tt_metal/tt_metal/test_kernels/compute/sdpa_tail_reconciliation.cpp:33`
-(1 each, Blackhole UNPACK) use the experimental `llk_unpack_A_sdpa_init`, whose
-sanitizer hook is `unsupported()` and which is outside the modelled API surface.
-The custom init does not replace the earlier `copy_init` snapshot even though its
-`llk_unpack_A` execute matches the custom init.
+### Previously triaged false positives fixed — 6 findings
 
-### `loop-invariant-init` — 3,163 warnings, all advisory
+- **Legacy 2.0 differential kernels (4):** `pack_block_2_0.cpp` and
+  `reconfig_srca_2_0.cpp` call the unmodeled id-free 2.0
+  `experimental::copy_init`; the unresolved template call is now treated as
+  unknown instead of a no-op.
+- **Dependent transpose init (2):** `transpose_wh_dest.cpp` uses the Metal 2.0
+  generated argument/dataflow-buffer bindings (`get_arg(args::...)`,
+  `dfb::...`); unresolved bindings made `transpose_dest_init` unresolvable.
+  Unresolved calls now mark state unknown.
+
+### Metal 2.0 generated-binding false missing-init removed — 24 findings
+
+Seven Metal 2.0 kernels using `experimental/kernel_args.h` generated `args::` /
+`dfb::` bindings previously produced 24 `missing-init` findings for
+`llk_pack` because the generated names are unavailable in synthetic discovery
+and `compute_kernel_hw_startup(...)` failed overload resolution (unresolved
+call).  All seven kernels do call `compute_kernel_hw_startup` before packing:
+`eltwise_binary_sfpu_no_bcast.cpp`, `eltwise_binary_sfpu_scalar.cpp`,
+`eltwise_where_sfpu.cpp`, `sdpa_flash_decode.cpp`, `softmax_large_tensor.cpp`,
+`topk.cpp`, and `gated_delta_attn.cpp`.  Treating unresolved calls as unknown
+removed these false positives; the true `sdpa_bw_kv`/`eltwise_copy_block`
+missing-init findings remain.
+
+### `loop-invariant-init` — 3,171 warnings, all advisory
 
 These are warning-only.  The init is intentionally re-run after a reconfiguration
 or to restore per-iteration SFPU state; hoisting is not valid in the general case.
 They are excluded from the error false-positive rate.
 
-### Previously triaged false positives and fixed modelling gaps
+### Earlier modelling fixes retained
 
 - **Blackhole fast-tilize:** the original five findings in
   `tilize_16x32_kernel.cpp` were eliminated by correlating conditions that differ
   only by redundant parentheses; regression
   `test_blackhole_fast_tilize_fallback_has_no_false_positives`.
 - **Groupnorm `wrong-init`:** the eight false positives were eliminated by
-  folding the helper-local `is_sfpu_reduce_path<...>()` constexpr;
-  regression `test_helper_local_constexpr_reduce_path_has_no_false_positive`.
+  folding the helper-local `is_sfpu_reduce_path<...>()` constexpr; regression
+  `test_helper_local_constexpr_reduce_path_has_no_false_positive`.
 - **Macro-local expansion OOM:** profiler kernel `zones_compute.cpp` exposed
   mutable locals inside a macro being misclassified as `const`, recursively
   expanding canonical text until memory exhaustion.  `_decl_is_const` now

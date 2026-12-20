@@ -98,7 +98,12 @@ library instead of assuming the unknown branch.  The analysis prelude supplies
 ``get_compile_time_arg_val`` and ``get_named_compile_time_arg_val`` (up to 64
 positional arguments) so compute-only kernels resolve their CB IDs consistently;
 macro-expanded cursors whose libclang token stream is empty fall back to their
-source slice instead of collapsing to an empty operand.
+source slice instead of collapsing to an empty operand.  Unresolved calls and
+experimental LLK APIs annotated ``SAN_HOOK(unsupported())`` mark the path state
+unknown instead of being treated as no-ops, namespace-scope ``inline bool``
+startup guards fold their literal initializer, and a conditional init recorded
+inside a loop is remembered per loop across path runs so skipped-guard branches
+do not re-report missing-init for an operation in the same loop.
 
 
 

@@ -175,6 +175,9 @@ CASES = [
     ("operand_format_conditional_lambda_ok.cpp", "wormhole_b0", "UNPACK", {}),
     ("macro_local_const.cpp", "wormhole_b0", "UNPACK", {}),
     ("compile_time_args.cpp", "wormhole_b0", "UNPACK", {}),
+    ("loop_conditional_init.cpp", "wormhole_b0", "UNPACK", {}),
+    ("loop_conditional_init.cpp", "wormhole_b0", "MATH", {}),
+    ("global_bool_startup.cpp", "wormhole_b0", "PACK", {}),
     ("ok_bcast.cpp", "wormhole_b0", "UNPACK", {}),
     ("ok_bcast.cpp", "wormhole_b0", "MATH", {}),
     ("missing_bcast_uninit.cpp", "wormhole_b0", "UNPACK", {"missing-uninit": 1}),
@@ -205,6 +208,9 @@ CASES = [
     ("operand_format_conditional_lambda_ok.cpp", "blackhole", "UNPACK", {}),
     ("macro_local_const.cpp", "blackhole", "UNPACK", {}),
     ("compile_time_args.cpp", "blackhole", "UNPACK", {}),
+    ("loop_conditional_init.cpp", "blackhole", "UNPACK", {}),
+    ("loop_conditional_init.cpp", "blackhole", "MATH", {}),
+    ("global_bool_startup.cpp", "blackhole", "PACK", {}),
     ("ok_bcast.cpp", "blackhole", "UNPACK", {}),
     ("missing_bcast_uninit.cpp", "blackhole", "MATH", {"missing-uninit": 1}),
     ("missing_pack_untilize_uninit.cpp", "blackhole", "PACK", {"missing-uninit": 1}),
@@ -305,6 +311,28 @@ def test_operand_format_mismatch_pair(checker):
         assert [f.rule for f in bad].count("operand-format-mismatch") == 1, [str(f) for f in bad]
         ok = analyze(checker, FIXTURES / "history_39199_reconfig_order_ok.cpp", arch, "UNPACK")
         assert not ok, [str(f) for f in ok]
+
+
+def test_unresolved_call_and_experimental_init_are_conservative(checker):
+    """Unresolved calls and experimental SAN-unsupported inits do not create false findings."""
+    cases = [
+        (
+            "models/demos/gpt_oss/tt/fused_decode/kernels/lm_rescore_compute.cpp",
+            "wormhole_b0",
+            "PACK",
+        ),
+        (
+            "tests/tt_metal/tt_metal/test_kernels/compute/sdpa_tail_reconciliation.cpp",
+            "blackhole",
+            "UNPACK",
+        ),
+    ]
+    for rel, arch, thread in cases:
+        kernel = REPO / rel
+        if not kernel.is_file():
+            pytest.skip(f"{rel} is not present")
+        findings = [f for f in analyze(checker, kernel, arch, thread) if f.severity == "error"]
+        assert not findings, (rel, arch, thread, [str(f) for f in findings])
 
 
 def test_prelude_exposes_compile_time_args(checker):
