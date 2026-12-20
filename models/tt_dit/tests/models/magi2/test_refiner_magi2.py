@@ -11,6 +11,7 @@ model. MAGI2_FULL_SIZE=1 adds the window attention at the production size.
 from __future__ import annotations
 
 import math
+import os
 import time
 from types import SimpleNamespace
 
@@ -419,15 +420,39 @@ def test_add_norm(mesh_device, rows):
     case.check(case.run(halves), "add_norm, d in row parts")
 
 
+def _skew_programs(mesh_device, patterns: int, seed: int) -> list:
+    """`patterns` MeshProgramDescriptors that make each device spin a different time (0 .. ~0.3 ms, a random
+    permutation per pattern) on one core: the next op starts skewed across the mesh."""
+    gen = torch.Generator().manual_seed(seed)
+    rows, cols = tuple(mesh_device.shape)
+    core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "skew_delay.cpp")
+    out = []
+    for _ in range(patterns):
+        delays = torch.randperm(rows * cols, generator=gen).tolist()
+        mpd = ttnn.MeshProgramDescriptor()
+        for i in range(rows * cols):
+            k = ttnn.KernelDescriptor(kernel_source=src, core_ranges=core, compile_time_args=[delays[i] * 12000],
+                                      runtime_args=ttnn.RuntimeArgs(), config=ttnn.ReaderConfigDescriptor())  # fmt: skip
+            coord = ttnn.MeshCoordinate(i // cols, i % cols)
+            mpd[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[])
+        out.append(mpd)
+    return out
+
+
 @GALAXY
 @pytest.mark.timeout(1200)
 def test_add_norm_soak(mesh_device):
     """add_norm launched back to back through the program cache (two sizes interleaved, no other op between most
-    launches): every launch bit-identical to the reference (monotonic global semaphores, receive slot reuse)."""
+    launches; every other launch after a skew: each device starts it up to ~0.3 ms apart): every launch
+    bit-identical to the reference (semaphore counts, receive slot reuse, rounds of peers out of step)."""
     cases = [_AddNormCase(mesh_device, 2048, 102), _AddNormCase(mesh_device, 8192, 103)]
+    skews = _skew_programs(mesh_device, 4, 104)
     t0 = time.time()
     for i in range(200):
         case = cases[i % 3 == 2]
+        if i % 2:
+            ttnn.generic_op([case.d, case.d], skews[i % 4])
         case.check(case.run(), f"add_norm soak launch {i}")
     logger.info(f"add_norm soak: 200 launches in {time.time() - t0:.1f} s")
 
