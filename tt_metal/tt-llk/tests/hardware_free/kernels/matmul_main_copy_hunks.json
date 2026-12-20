@@ -32,18 +32,66 @@
     {
      "original_first_line": "",
      "copy_first_line": "",
-     "original_lines": 91,
+     "original_lines": 93,
      "copy_lines": 0,
-     "sha256": "34e9e62daa78bdb5",
-     "reason": "the original's hal_lib unpack helpers, LLK_UNPACK_AUTO_TTSYNC_OFF and the static_assert on the constants of llk_matmul_forms.h are not repeated: the copy includes the original"
+     "sha256": "68575551ee4cb5b2",
+     "reason": "the original's hal_lib unpack helpers, LLK_UNPACK_AUTO_TTSYNC_OFF and the static_assert on the constants of llk_matmul_forms.h are not repeated: the copy includes the original; the original also keeps the reuse direction its init programmed (unpack_matmul_init_reuse_a), which only its asserts read"
     },
     {
-     "original_first_line": " * @tparam auto_ttsync: A mode, not a flag (0 is LLK_UNPACK_AUTO_TTSYNC_OFF); reserved, not read by any kernel in this change.",
+     "original_first_line": " * @brief Program the matmul's unpack MOP: template 0, one instruction per mask bit (no A1-A3, B or SkipB).",
+     "copy_first_line": "",
+     "original_lines": 11,
+     "copy_lines": 0,
+     "sha256": "d17cb9a8258612ef",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": " * @tparam stream_z: Faces of an in1 tile for a dense in1 whose tiles the unpack Z counter steps (INCADCZW) instead of a base",
+     "copy_first_line": "",
+     "original_lines": 4,
+     "copy_lines": 0,
+     "sha256": "feb743a31beb24d6",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0, std::uint32_t stream_z = 0, std::uint32_t reuse_dir = 0>",
+     "copy_first_line": "template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0>",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "7485a5cebe977e56",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "    const bool reuse_a                      = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim);",
+     "copy_first_line": "    const bool reuse_a                      = ct_dim >= rt_dim;",
+     "original_lines": 28,
+     "copy_lines": 1,
+     "sha256": "9acf354abda5c08a",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "    _llk_unpack_AB_matmul_program_mop_(",
+     "copy_first_line": "    // Template 0, A0 only (no B, no A1-A3): the context-0 half of the replay buffer when the mask bit is clear, the",
+     "original_lines": 3,
+     "copy_lines": 7,
+     "sha256": "9d25a2cf2a208175",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": " * @tparam auto_ttsync, stream_narrow: Reserved, not read by any kernel in this change.",
+     "copy_first_line": "",
+     "original_lines": 4,
+     "copy_lines": 0,
+     "sha256": "595658a9a824c916",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": " * @param held_a: The operand a reuse_dir 3 block holds, 0 in1 (SrcA) or 1 in0 (SrcB); read only with reuse_dir 3. It is kept for this",
      "copy_first_line": "",
      "original_lines": 2,
      "copy_lines": 0,
-     "sha256": "72f15fd27d49ad32",
-     "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
+     "sha256": "5f37f1b471e0062b",
+     "reason": "the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
     },
     {
      "original_first_line": "template <",
@@ -54,6 +102,38 @@
      "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
     },
     {
+     "original_first_line": "    const ckernel::TensorShape in1_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,",
+     "copy_first_line": "    const ckernel::TensorShape in1_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)",
+     "original_lines": 2,
+     "copy_lines": 1,
+     "sha256": "b4019086de1156c6",
+     "reason": "the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+    },
+    {
+     "original_first_line": "    LLK_ASSERT(reuse_dir != 3 || held_a <= 1, \"matmul: a reuse_dir 3 init is given the held operand as held_a (0 holds in1, 1 holds in0)\");",
+     "copy_first_line": "",
+     "original_lines": 2,
+     "copy_lines": 0,
+     "sha256": "1efe099d39163759",
+     "reason": "the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+    },
+    {
+     "original_first_line": "    static_assert(",
+     "copy_first_line": "    _llk_unpack_AB_matmul_mop_config_<kernel_broadcast_a, kernel_broadcast_b>(ct_dim, rt_dim, in0_tensor_shape, in1_tensor_shape);",
+     "original_lines": 6,
+     "copy_lines": 1,
+     "sha256": "83f969483acfc9f7",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": " * @brief The hoist_rows argument of @ref _llk_unpack_AB_matmul_ for the keys a kernel fixes at compile time.",
+     "copy_first_line": "",
+     "original_lines": 13,
+     "copy_lines": 0,
+     "sha256": "12c636608c2a2c0a",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
      "original_first_line": " * @tparam dest_max_tiles: The 32x32 tiles DEST holds in the kernel's sync and accumulation mode (get_dest_max_tiles), which",
      "copy_first_line": "",
      "original_lines": 3,
@@ -62,12 +142,12 @@
      "reason": "[LLK][BH][MATMUL] Context 1 unpack covers 16 tiles: in config context 1 the unpack MOP runs with the full 16-bit zmask where DEST holds 16 tiles (max_row_tiles up to the DEST capacity, 16 at most). A row above max_row_tiles asserts. With main's 0xff, a full-sync block that streams 9 to 16 tiles unpacked every tile past the eighth from the wrong address on every other call (every 1x16 and 16x1 block). The call asserts that a row fits DEST."
     },
     {
-     "original_first_line": " * @tparam auto_ttsync: A mode, not a flag (0 is LLK_UNPACK_AUTO_TTSYNC_OFF); reserved, not read by any kernel in this change.",
+     "original_first_line": " * @tparam auto_ttsync, hoist_rows, one_tile_calls: Reserved, not read by any kernel in this change.",
      "copy_first_line": "",
-     "original_lines": 2,
+     "original_lines": 7,
      "copy_lines": 0,
-     "sha256": "d3b2b6d53e8a2b11",
-     "reason": "[LLK][BH][MATMUL] Context 1 unpack covers 16 tiles: in config context 1 the unpack MOP runs with the full 16-bit zmask where DEST holds 16 tiles (max_row_tiles up to the DEST capacity, 16 at most). A row above max_row_tiles asserts. With main's 0xff, a full-sync block that streams 9 to 16 tiles unpacked every tile past the eighth from the wrong address on every other call (every 1x16 and 16x1 block). The call asserts that a row fits DEST."
+     "sha256": "a2205aebd4242c3c",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
     },
     {
      "original_first_line": "template <",
@@ -78,20 +158,52 @@
      "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
     },
     {
+     "original_first_line": "    const std::uint32_t kt_dim                  = 1,",
+     "copy_first_line": "    const std::uint32_t kt_dim                  = 1)",
+     "original_lines": 2,
+     "copy_lines": 1,
+     "sha256": "8dd465ef9eb2972b",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
      "original_first_line": "    static_assert(",
      "copy_first_line": "",
-     "original_lines": 5,
+     "original_lines": 4,
      "copy_lines": 0,
-     "sha256": "2c04b8f5a6b7226c",
-     "reason": "[LLK][BH][MATMUL] Context 1 unpack covers 16 tiles: in config context 1 the unpack MOP runs with the full 16-bit zmask where DEST holds 16 tiles (max_row_tiles up to the DEST capacity, 16 at most). A row above max_row_tiles asserts. With main's 0xff, a full-sync block that streams 9 to 16 tiles unpacked every tile past the eighth from the wrong address on every other call (every 1x16 and 16x1 block). The call asserts that a row fits DEST."
+     "sha256": "609d643c1d3be21a",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "    const bool reuse_a             = matmul_call_reuse_a<reuse_dir>(ct_dim, rt_dim, held_a);",
+     "copy_first_line": "    const bool reuse_a             = ct_dim >= rt_dim;",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "1436d958f244ba52",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "    LLK_ASSERT(matmul_call_block_reuse_a<reuse_dir>(ct_dim, rt_dim, held_a) == unpack_matmul_init_reuse_a, \"matmul: ct_dim >= rt_dim differs from the init's; re-init for a block of the other reuse direction\");",
+     "copy_first_line": "",
+     "original_lines": 6,
+     "copy_lines": 0,
+     "sha256": "6a14baa87aecea67",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "    const bool unpA_partial_face = ckernel::matmul_unpack_face_by_face(in1_tensor_shape);",
+     "copy_first_line": "",
+     "original_lines": 1,
+     "copy_lines": 0,
+     "sha256": "f926a3801eaaae6a",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
     },
     {
      "original_first_line": "        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : context_1_zmask);",
      "copy_first_line": "        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : 0xff);",
-     "original_lines": 1,
+     "original_lines": 9,
      "copy_lines": 1,
-     "sha256": "bfe2b43d4a8172ad",
-     "reason": "[LLK][BH][MATMUL] Context 1 unpack covers 16 tiles: in config context 1 the unpack MOP runs with the full 16-bit zmask where DEST holds 16 tiles (max_row_tiles up to the DEST capacity, 16 at most). A row above max_row_tiles asserts. With main's 0xff, a full-sync block that streams 9 to 16 tiles unpacked every tile past the eighth from the wrong address on every other call (every 1x16 and 16x1 block). The call asserts that a row fits DEST."
+     "sha256": "f0f1ca6c606242ca",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
     },
     {
      "original_first_line": "",
@@ -150,18 +262,50 @@
     {
      "original_first_line": "// matmul_kernel_ttsync of the kernel's JIT inputs",
      "copy_first_line": "// Unified cores of the CB-id API below. The LLKOperand API (experimental/2_0/) calls the global versions in",
-     "original_lines": 15,
+     "original_lines": 20,
      "copy_lines": 4,
-     "sha256": "cc959bd0caa14488",
-     "reason": "the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it)"
+     "sha256": "d5fa25a5e4a0c6cb",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
     },
     {
-     "original_first_line": "    // max_row_tiles keeps its default, the DEST capacity: a row of 9 to 16 tiles gets the full context 1 mask",
-     "copy_first_line": "    _llk_unpack_AB_matmul_(",
-     "original_lines": 7,
+     "original_first_line": "    const ckernel::TensorShape in1_tensor_shape,",
+     "copy_first_line": "    const ckernel::TensorShape in1_tensor_shape) {",
+     "original_lines": 8,
+     "copy_lines": 2,
+     "sha256": "0704b0fbf7b29585",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync.; the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+    },
+    {
+     "original_first_line": "// kt_per_section, out_format, unkeyed_hoist, one_tile_key and unhoist: reserved, not read by any kernel in this change.",
+     "copy_first_line": "",
+     "original_lines": 10,
+     "copy_lines": 0,
+     "sha256": "3333638ac0d39a39",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "    const std::uint32_t kt_dim,",
+     "copy_first_line": "    const std::uint32_t kt_dim) {",
+     "original_lines": 2,
      "copy_lines": 1,
-     "sha256": "b59efbd962bed6bc",
-     "reason": "[LLK][BH][MATMUL] Context 1 unpack covers 16 tiles: the compute API's run-time blocks take the DEST capacity as max_row_tiles, so they run the full mask where DEST holds 16 tiles (full sync, 16-bit DEST) and main's 8-tile mask otherwise."
+     "sha256": "e03a18b518b2bba8",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "    _llk_unpack_AB_matmul_<",
+     "copy_first_line": "    _llk_unpack_AB_matmul_(",
+     "original_lines": 11,
+     "copy_lines": 1,
+     "sha256": "539bb967643e70fa",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "        kt_dim,",
+     "copy_first_line": "        kt_dim);",
+     "original_lines": 2,
+     "copy_lines": 1,
+     "sha256": "07f14953665ca38e",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
     },
     {
      "original_first_line": "}",
@@ -172,20 +316,76 @@
      "reason": "the init and execute overloads kept for the experimental/2_0 callers are not copied: the LLKOperand API calls the global versions, not these"
     },
     {
-     "original_first_line": "// Takes the reserved lever parameters, none read; forwards to the init above. auto_ttsync is a mode, not a flag: 0",
+     "original_first_line": "template <std::uint32_t auto_ttsync = false, std::uint32_t stream_z = 0, std::uint32_t reuse_dir = 0>",
      "copy_first_line": "",
-     "original_lines": 16,
+     "original_lines": 1,
      "copy_lines": 0,
-     "sha256": "beda38aaa8c80fbc",
-     "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
+     "sha256": "279b50e44b12ac38",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
     },
     {
-     "original_first_line": "// Takes the reserved lever parameters, none read; forwards to the call above.",
-     "copy_first_line": "}  // namespace mm_main",
-     "original_lines": 20,
+     "original_first_line": "    const std::uint32_t kt_dim = 1,",
+     "copy_first_line": "    const std::uint32_t kt_dim = 1) {",
+     "original_lines": 2,
      "copy_lines": 1,
-     "sha256": "e2f49f3366549db5",
-     "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
+     "sha256": "2bb24aa471d6c72f",
+     "reason": "the original's init takes the held operand of a reuse_dir 3 block as held_a (matmul_held_a_arg<reuse_dir>, required for reuse_dir 3); the copy has no reuse_dir"
+    },
+    {
+     "original_first_line": "    llk_unpack_AB_matmul_init_impl<auto_ttsync, false, stream_z, reuse_dir>(",
+     "copy_first_line": "    llk_unpack_AB_matmul_init_impl(",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "3c2dc4bb3e0fadc7",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "        get_operand_tensor_shape(operandA_id),   // in1 -> SrcA",
+     "copy_first_line": "        get_operand_tensor_shape(operandA_id));  // in1 -> SrcA",
+     "original_lines": 2,
+     "copy_lines": 1,
+     "sha256": "d59f3e6a1d91e57d",
+     "reason": "the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+    },
+    {
+     "original_first_line": "template <",
+     "copy_first_line": "",
+     "original_lines": 9,
+     "copy_lines": 0,
+     "sha256": "a591f997050d401f",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "    const std::uint32_t kt_dim = 1,",
+     "copy_first_line": "    const std::uint32_t kt_dim = 1) {",
+     "original_lines": 2,
+     "copy_lines": 1,
+     "sha256": "32fcd25ad72ac6b6",
+     "reason": "the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+    },
+    {
+     "original_first_line": "    llk_unpack_AB_matmul_impl<",
+     "copy_first_line": "    llk_unpack_AB_matmul_impl(",
+     "original_lines": 9,
+     "copy_lines": 1,
+     "sha256": "b695a376c5805c2e",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "        kt_dim,",
+     "copy_first_line": "        kt_dim);",
+     "original_lines": 2,
+     "copy_lines": 1,
+     "sha256": "07f14953665ca38e",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "",
+     "original_lines": 0,
+     "copy_lines": 2,
+     "sha256": "950fbc087b266b8c",
+     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
     }
    ]
   }

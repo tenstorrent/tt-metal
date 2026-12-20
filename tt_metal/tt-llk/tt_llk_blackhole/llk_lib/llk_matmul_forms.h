@@ -38,6 +38,18 @@ inline constexpr const char* matmul_forms_table[48] = {
     "RRRRR", "RRRRR", "RrrRr", "rrrrr", // k 5+, HiFi4
 };
 
+// reuse_dir of a reuse_dir 0 init or call that keeps main's per-call rule: the call holds the operand its own ct_dim >= rt_dim picks (as 0 does in
+// main) and the init records no direction (matmul_init_reuse_a), so the call does not read it and keeps the code main compiles for a block of
+// constant ct_dim and rt_dim. Chosen at compile time by matmul_lib_reuse_dir; every other reuse_dir is unchanged.
+constexpr std::uint32_t matmul_reuse_dir_per_call = 7;
+
+// The reuse_dir a caller gives the lib: matmul_reuse_dir_per_call for reuse_dir 0 where main_dir (a kernel that keeps main's code size), else reuse_dir
+template <std::uint32_t reuse_dir, bool main_dir>
+inline constexpr std::uint32_t matmul_lib_reuse_dir = (main_dir && reuse_dir == 0) ? matmul_reuse_dir_per_call : reuse_dir;
+static_assert(matmul_lib_reuse_dir<0, true> == matmul_reuse_dir_per_call, "main_dir keeps main's per-call rule at reuse_dir 0");
+static_assert(matmul_lib_reuse_dir<0, false> == 0, "without main_dir the init's direction holds");
+static_assert(matmul_lib_reuse_dir<3, true> == 3 && matmul_lib_reuse_dir<1, true> == 1, "only reuse_dir 0 changes");
+
 // Reuse direction of a block: reuse_dir 0 holds in0 in SrcB and streams in1 through SrcA when ct_dim >= rt_dim (main's rule), 1 forces that
 // direction and 2 the other one (in1 held in SrcA, in0 streamed through SrcB). 4 is the two-row scheme: two rows of in0 sit in the two banks
 // of SrcB and every streamed in1 tile is multiplied with both (in0 held whatever the block); 6 the same with two columns of in1 in the two
@@ -45,15 +57,16 @@ inline constexpr const char* matmul_forms_table[48] = {
 template <std::uint32_t reuse_dir>
 constexpr bool matmul_two_row()
 {
-    static_assert(reuse_dir <= 4 || reuse_dir == 6, "reuse_dir is 0, 1, 2, 3, 4 or 6");
+    static_assert(reuse_dir <= 4 || reuse_dir == 6 || reuse_dir == matmul_reuse_dir_per_call, "reuse_dir is 0, 1, 2, 3, 4, 6 or matmul_reuse_dir_per_call");
     return reuse_dir == 4 || reuse_dir == 6;
 }
 
 // reuse_dir 3 runs the default body with the held operand its init was given as held_a (0 holds in1, 1 holds in0, as ct_dim >= rt_dim does).
-// Each thread's init (unpack and math) takes held_a as an argument and keeps it, through matmul_init_held_a, in matmul_runtime_reuse_a, a
-// per-thread cache that the calls of that thread read when they pass matmul_held_a_init; a call may instead pass held_a itself. The unpack and
-// math inits of one matmul must be given the same held_a: each thread holds a copy of the cache, and an init that is not given held_a on
-// one of them leaves that thread holding the operand of its last init
+// Each thread's init (unpack and math) takes held_a as an argument, which for reuse_dir 3 is required (matmul_held_a_arg has no default
+// there, so an init that is not given held_a does not compile on any thread or in any build), and keeps it, through matmul_init_held_a, in
+// matmul_runtime_reuse_a, a per-thread cache that the calls of that thread read when they pass matmul_held_a_init; a call may instead pass
+// held_a itself. The unpack and math inits of one matmul must be given the same held_a: each thread holds its own copy of the cache, and no
+// thread can read the other's, so the agreement is the caller's (the compute API gives both threads the operand one expression names)
 inline bool matmul_runtime_reuse_a = true;
 
 template <std::uint32_t reuse_dir>
@@ -68,20 +81,71 @@ inline void matmul_init_held_a(const std::uint32_t held_a)
 template <std::uint32_t reuse_dir>
 constexpr bool matmul_reuse_a(const std::uint32_t ct_dim, const std::uint32_t rt_dim)
 {
-    static_assert(reuse_dir <= 4 || reuse_dir == 6, "reuse_dir is 0, 1, 2, 3, 4 or 6");
+    static_assert(reuse_dir <= 4 || reuse_dir == 6 || reuse_dir == matmul_reuse_dir_per_call, "reuse_dir is 0, 1, 2, 3, 4, 6 or matmul_reuse_dir_per_call");
     if constexpr (reuse_dir == 3)
     {
         return matmul_runtime_reuse_a;
     }
     else
     {
-        return reuse_dir == 0 ? ct_dim >= rt_dim : (reuse_dir == 1 || reuse_dir == 4);
+        return (reuse_dir == 0 || reuse_dir == matmul_reuse_dir_per_call) ? ct_dim >= rt_dim : (reuse_dir == 1 || reuse_dir == 4);
+    }
+}
+
+// The direction of the MOPs the last matmul init of this thread programmed (matmul_reuse_a of the init's block): written by every matmul init
+// in release builds too (except an init of matmul_reuse_dir_per_call), and read by the calls of reuse_dir 0, so a call whose block crosses
+// ct_dim >= rt_dim keeps the direction of the MOP
+inline bool matmul_init_reuse_a = true;
+
+// What an init of this thread records for the calls of reuse_dir 0: nothing for matmul_reuse_dir_per_call, else the direction of its block
+template <std::uint32_t reuse_dir>
+inline void matmul_record_init_reuse_a(const std::uint32_t ct_dim, const std::uint32_t rt_dim)
+{
+    if constexpr (reuse_dir != matmul_reuse_dir_per_call)
+    {
+        matmul_init_reuse_a = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim);
     }
 }
 
 // The held operand of a matmul call: held_a 0 holds in1, 1 in0, matmul_held_a_init the one the reuse_dir 3 init kept (read only for
-// reuse_dir 3, so other directions fold it away)
+// reuse_dir 3, so other directions fold it away). reuse_dir 0 holds the direction the init programmed (matmul_init_reuse_a).
 constexpr std::uint32_t matmul_held_a_init = 2;
+
+// The held operand argument of an init: required for reuse_dir 3 (no default, so omitting it does not compile), ignored and defaulted to
+// matmul_held_a_init for the other directions, which hold what their rule picks
+template <std::uint32_t reuse_dir>
+struct matmul_held_a_arg
+{
+    std::uint32_t value = matmul_held_a_init;
+
+    constexpr matmul_held_a_arg() = default;
+
+    constexpr matmul_held_a_arg(const std::uint32_t held_a) : value(held_a)
+    {
+    }
+
+    constexpr operator std::uint32_t() const
+    {
+        return value;
+    }
+};
+
+template <>
+struct matmul_held_a_arg<3>
+{
+    std::uint32_t value;
+
+    matmul_held_a_arg() = delete;
+
+    constexpr matmul_held_a_arg(const std::uint32_t held_a) : value(held_a)
+    {
+    }
+
+    constexpr operator std::uint32_t() const
+    {
+        return value;
+    }
+};
 template <std::uint32_t reuse_dir>
 inline bool matmul_call_reuse_a(const std::uint32_t ct_dim, const std::uint32_t rt_dim, const std::uint32_t held_a)
 {
@@ -89,9 +153,28 @@ inline bool matmul_call_reuse_a(const std::uint32_t ct_dim, const std::uint32_t 
     {
         return held_a == matmul_held_a_init ? matmul_runtime_reuse_a : held_a != 0;
     }
+    else if constexpr (reuse_dir == 0)
+    {
+        return matmul_init_reuse_a;
+    }
     else
     {
         return matmul_reuse_a<reuse_dir>(ct_dim, rt_dim);
+    }
+}
+
+// The direction the block of a call picks by itself: reuse_dir 0 by ct_dim >= rt_dim, the other directions as matmul_call_reuse_a. Only an
+// LLK_ASSERT reads it, against the direction the init recorded.
+template <std::uint32_t reuse_dir>
+inline bool matmul_call_block_reuse_a(const std::uint32_t ct_dim, const std::uint32_t rt_dim, const std::uint32_t held_a)
+{
+    if constexpr (reuse_dir == 0)
+    {
+        return matmul_reuse_a<0>(ct_dim, rt_dim);
+    }
+    else
+    {
+        return matmul_call_reuse_a<reuse_dir>(ct_dim, rt_dim, held_a);
     }
 }
 
@@ -105,11 +188,11 @@ constexpr bool matmul_format_is_32bit(const DataFormat f)
 // matmul kernels (other Float32 CBs of a kernel, as partials or flags, are not operands). Its plain calls at half sync take the run-time
 // direction (matmul_api_reuse_dir 3), which holds the wider operand.
 template <std::size_t N>
-constexpr bool matmul_kernel_lofi_mix(const std::uint8_t (&formats)[N])
+constexpr bool matmul_kernel_lofi_mix(const std::uint8_t (&formats)[N], const bool throttled = false)
 {
     static_assert(N >= 2);
-    const auto fast = [](const DataFormat d)
-    { return d == DataFormat::Float16 || d == DataFormat::Float16_b || d == DataFormat::Bfp8_b || d == DataFormat::Bfp4_b; };
+    const auto fast = [throttled](const DataFormat d)
+    { return d == DataFormat::Float16 || d == DataFormat::Float16_b || (!throttled && (d == DataFormat::Bfp8_b || d == DataFormat::Bfp4_b)); };
     const DataFormat a = static_cast<DataFormat>(formats[0]);
     const DataFormat b = static_cast<DataFormat>(formats[1]);
     return (a == DataFormat::Float32 && fast(b)) || (b == DataFormat::Float32 && fast(a));
@@ -1938,7 +2021,7 @@ constexpr bool matmul_kernel_ttsync_block(
     }
     // a LoFi call that pairs a 32-bit operand with a fast one polls at half sync: it holds its operand by run time (matmul_api_reuse_dir
     // 3), and where that resolves to direction 0 its ttsync unpack read slower than main
-    if (fidelity == MathFidelity::LoFi && !full_sync && matmul_kernel_lofi_mix(formats))
+    if (fidelity == MathFidelity::LoFi && !full_sync && matmul_kernel_lofi_mix(formats, throttle != 0))
     {
         return false;
     }

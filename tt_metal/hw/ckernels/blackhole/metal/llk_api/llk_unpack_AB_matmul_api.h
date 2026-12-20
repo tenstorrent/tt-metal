@@ -29,16 +29,37 @@ constexpr bool llk_unpack_AB_matmul_kernel_ttsync() {
 // FORMAT-FREE at the op level (src/dst formats are programmed at compute_kernel_hw_startup<SrcOrder::Reverse>),
 // so the cores take only the in0/in1 tile shapes + runtime addresses + per-tile sizes. The LLK maps
 // in0 -> SrcB and in1 -> SrcA.
+template <
+    std::uint32_t auto_ttsync = false,
+    bool stream_narrow = false,
+    std::uint32_t stream_z = 0,
+    std::uint32_t reuse_dir = 0>
 inline void llk_unpack_AB_matmul_init_impl(
     const std::uint32_t transpose,
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
     const std::uint32_t kt_dim,
     const ckernel::TensorShape in0_tensor_shape,
-    const ckernel::TensorShape in1_tensor_shape) {
-    _llk_unpack_AB_matmul_init_(transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape);
+    const ckernel::TensorShape in1_tensor_shape,
+    const matmul_held_a_arg<reuse_dir> held_a = {}) {
+    // a kernel bound by the kernel config buffer (LLK_SIZE_MODE) keeps main's per-call direction at reuse_dir 0
+    // (matmul_lib_reuse_dir): its init records none and its calls hold the operand their own ct_dim >= rt_dim picks, so
+    // its code stays main's
+    constexpr std::uint32_t lib_dir = matmul_lib_reuse_dir<reuse_dir, LLK_SIZE_MODE>;
+    _llk_unpack_AB_matmul_init_<0, 0, 0, stream_narrow, stream_z, lib_dir>(
+        transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape, matmul_held_a_arg<lib_dir>(held_a));
 }
 
+// kt_per_section, out_format, unkeyed_hoist, one_tile_key and unhoist: reserved, not read by any kernel in this change.
+template <
+    std::uint32_t auto_ttsync = false,
+    std::uint32_t kt_per_section = 0,
+    DataFormat out_format = DataFormat::Invalid,
+    std::uint32_t stream_z = 0,
+    std::uint32_t reuse_dir = 0,
+    bool unkeyed_hoist = true,
+    bool one_tile_key = false,
+    bool unhoist = false>
 inline void llk_unpack_AB_matmul_impl(
     const std::uint32_t base_address_a,
     const std::uint32_t base_address_b,
@@ -50,15 +71,20 @@ inline void llk_unpack_AB_matmul_impl(
     const ckernel::TensorShape in1_tensor_shape,
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
-    const std::uint32_t kt_dim) {
+    const std::uint32_t kt_dim,
+    const std::uint32_t held_a = matmul_held_a_init) {
     WAYPOINT("UPMW");
-    // max_row_tiles keeps its default, the DEST capacity: a row of 9 to 16 tiles gets the full context 1 mask
     _llk_unpack_AB_matmul_<
-        0 /*kernel_broadcast_a*/,
-        0 /*kernel_broadcast_b*/,
-        LLK_UNPACK_AUTO_TTSYNC_OFF /*auto_ttsync*/,
-        get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>() /*dest_max_tiles*/,
-        false /*hoist_rows*/>(
+        0,
+        0,
+        0,
+        get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>(),
+        false,
+        // max_row_tiles: the DEST capacity, so a row of 9 to 16 tiles gets the full context 1 mask
+        get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>(),
+        stream_z,
+        matmul_lib_reuse_dir<reuse_dir, LLK_SIZE_MODE>,
+        false>(
         base_address_a,
         base_address_b,
         tile_index_a,
@@ -69,7 +95,8 @@ inline void llk_unpack_AB_matmul_impl(
         in1_tensor_shape,
         ct_dim,
         rt_dim,
-        kt_dim);
+        kt_dim,
+        held_a);
     WAYPOINT("UPMD");
 }
 
@@ -145,13 +172,15 @@ inline void llk_unpack_AB_matmul_set_in1_column_stride(
     _llk_unpack_AB_matmul_set_in1_column_stride_(tile_size, stride_tiles);
 }
 
+template <std::uint32_t auto_ttsync = false, std::uint32_t stream_z = 0, std::uint32_t reuse_dir = 0>
 __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
     const std::uint32_t operandA,
     const std::uint32_t operandB,
     const std::uint32_t transpose = 0,
     const std::uint32_t ct_dim = 1,
     const std::uint32_t rt_dim = 1,
-    const std::uint32_t kt_dim = 1) {
+    const std::uint32_t kt_dim = 1,
+    const matmul_held_a_arg<reuse_dir> held_a = {}) {
     // In0 -> srcB (supports partial face)
     // In1 -> srcA
     const std::uint32_t operandA_id = get_operand_id(operandB);
@@ -194,31 +223,25 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
         StateVal<Operand<Exu::Unpack>::NumFacesA>(unpA_num_faces),
         StateVal<Operand<Exu::Unpack>::NumFacesB>(unpB_num_faces)));
 
-    llk_unpack_AB_matmul_init_impl(
+    llk_unpack_AB_matmul_init_impl<auto_ttsync, false, stream_z, reuse_dir>(
         transpose,
         ct_dim,
         rt_dim,
         kt_dim,
         get_operand_tensor_shape(operandB_id),   // in0 -> SrcB
-        get_operand_tensor_shape(operandA_id));  // in1 -> SrcA
+        get_operand_tensor_shape(operandA_id),   // in1 -> SrcA
+        held_a);
 }
 
-// Takes the reserved lever parameters, none read; forwards to the init above. auto_ttsync is a mode, not a flag: 0
-// (LLK_UNPACK_AUTO_TTSYNC_OFF) is Auto TTSync off: the unpack polls for a free context.
 template <
-    std::uint32_t auto_ttsync = LLK_UNPACK_AUTO_TTSYNC_OFF,
+    std::uint32_t auto_ttsync = false,
+    std::uint32_t kt_per_section = 0,
+    DataFormat out_format = DataFormat::Invalid,
     std::uint32_t stream_z = 0,
-    std::uint32_t reuse_dir = 0>
-__attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
-    const std::uint32_t operandA,
-    const std::uint32_t operandB,
-    const std::uint32_t transpose = 0,
-    const std::uint32_t ct_dim = 1,
-    const std::uint32_t rt_dim = 1,
-    const std::uint32_t kt_dim = 1) {
-    llk_unpack_AB_matmul_init(operandA, operandB, transpose, ct_dim, rt_dim, kt_dim);
-}
-
+    std::uint32_t reuse_dir = 0,
+    bool unkeyed_hoist = true,
+    bool one_tile_key = false,
+    bool unhoist = false>
 inline void llk_unpack_AB_matmul(
     const std::uint32_t operandA,
     const std::uint32_t operandB,
@@ -226,7 +249,8 @@ inline void llk_unpack_AB_matmul(
     const std::uint32_t tile_index_b,
     const std::uint32_t ct_dim = 1,
     const std::uint32_t rt_dim = 1,
-    const std::uint32_t kt_dim = 1) {
+    const std::uint32_t kt_dim = 1,
+    const std::uint32_t held_a = matmul_held_a_init) {
     // In0/InA -> srcB (supports partial face)
     // In1/InB -> srcA
 
@@ -270,7 +294,15 @@ inline void llk_unpack_AB_matmul(
         StateDiscard<std::uint32_t>(tile_index_a),
         StateDiscard<std::uint32_t>(tile_index_b)));
 
-    llk_unpack_AB_matmul_impl(
+    llk_unpack_AB_matmul_impl<
+        auto_ttsync,
+        kt_per_section,
+        out_format,
+        stream_z,
+        reuse_dir,
+        unkeyed_hoist,
+        one_tile_key,
+        unhoist>(
         base_address_a,
         base_address_b,
         tile_index_a,
@@ -281,26 +313,6 @@ inline void llk_unpack_AB_matmul(
         get_operand_tensor_shape(operandB_id),  // in1 -> SrcA
         ct_dim,
         rt_dim,
-        kt_dim);
-}
-
-// Takes the reserved lever parameters, none read; forwards to the call above.
-template <
-    std::uint32_t auto_ttsync = LLK_UNPACK_AUTO_TTSYNC_OFF,
-    std::uint32_t kt_per_section = 0,
-    DataFormat out_format = DataFormat::Invalid,
-    std::uint32_t stream_z = 0,
-    std::uint32_t reuse_dir = 0,
-    bool unkeyed_hoist = true,
-    bool one_tile_key = false,
-    bool unhoist = false>
-inline void llk_unpack_AB_matmul(
-    const std::uint32_t operandA,
-    const std::uint32_t operandB,
-    const std::uint32_t tile_index_a,
-    const std::uint32_t tile_index_b,
-    const std::uint32_t ct_dim = 1,
-    const std::uint32_t rt_dim = 1,
-    const std::uint32_t kt_dim = 1) {
-    llk_unpack_AB_matmul(operandA, operandB, tile_index_a, tile_index_b, ct_dim, rt_dim, kt_dim);
+        kt_dim,
+        held_a);
 }

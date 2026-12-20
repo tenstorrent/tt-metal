@@ -120,6 +120,8 @@ inline constexpr std::uint32_t LLK_UNPACK_AUTO_TTSYNC_OFF = 0;
 static_assert(
     matmul_tile_dim == TILE_R_DIM && matmul_tile_dim == TILE_C_DIM && matmul_dest_tiles_fp16 == DEST_NUM_TILES_FP16,
     "llk_matmul_forms.h restates TILE_R_DIM, TILE_C_DIM and DEST_NUM_TILES_FP16 of ckernel_defs.h: update both");
+// Reuse direction (ct_dim >= rt_dim) the unpack MOP was programmed for; written and read only under LLK asserts.
+inline bool unpack_matmul_init_reuse_a = true;
 
 /**
  * @brief Set the SrcA address step used to stream matmul in1 columns.
@@ -136,6 +138,17 @@ inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t til
 }
 
 /**
+ * @brief Program the matmul's unpack MOP: template 0, one instruction per mask bit (no A1-A3, B or SkipB).
+ *
+ * @param context_0_instr: The instruction the MOP runs while the config context is 0.
+ * @param context_1_instr: The instruction the MOP runs while the config context is 1.
+ */
+inline void _llk_unpack_AB_matmul_program_mop_(const std::uint32_t context_0_instr, const std::uint32_t context_1_instr)
+{
+    hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(context_0_instr), hal::mop::otherwise(context_1_instr)));
+}
+
+/**
  * @brief Program the unpacker MOP/replay buffer for a matmul operand unpack.
  *
  * Builds a replay buffer that unpacks the streamed (non-reused) operand and advances its L1 base
@@ -145,12 +158,16 @@ inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t til
  *
  * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled).
  * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled).
+ * @tparam stream_z: Faces of an in1 tile for a dense in1 whose tiles the unpack Z counter steps (INCADCZW) instead of a base
+ *                   address write per tile: 2 or 4 and the in1 face count; 0 for the per tile base address.
+ * @tparam reuse_dir: The held operand (matmul_reuse_a): 0 holds the operand that ct_dim >= rt_dim picks, 1 holds in0, 2 holds
+ *                    in1, 3 the direction the init recorded at run time.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
  * @param in0_tensor_shape: Tile shape of in0 (loaded to SrcB).
  * @param in1_tensor_shape: Tile shape of in1 (loaded to SrcA).
  */
-template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0>
+template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0, std::uint32_t stream_z = 0, std::uint32_t reuse_dir = 0>
 inline void _llk_unpack_AB_matmul_mop_config_(
     const std::uint32_t ct_dim, const std::uint32_t rt_dim, const ckernel::TensorShape in0_tensor_shape, const ckernel::TensorShape in1_tensor_shape)
 {
@@ -161,7 +178,34 @@ inline void _llk_unpack_AB_matmul_mop_config_(
     const bool unpA_partial_face = ckernel::matmul_unpack_face_by_face(in1_tensor_shape);
     const bool unpB_partial_face = ckernel::matmul_unpack_face_by_face(in0_tensor_shape);
 
-    const bool reuse_a                      = ct_dim >= rt_dim;
+    const bool reuse_a                      = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim);
+    // the Z step of INCADCZW is a three bit field: stream_z is the faces of one in1 tile
+    static_assert(stream_z == 0 || stream_z == 2 || stream_z == 4, "stream_z is the faces of an in1 tile: 2 or 4");
+    LLK_ASSERT(stream_z == 0 || stream_z == in1_tensor_shape.total_num_faces(), "matmul: stream_z differs from the in1 face count");
+    if constexpr (stream_z != 0 && kernel_broadcast_b != 1)
+    {
+        if (reuse_a && !unpA_partial_face)
+        {
+            // dense in1 tiles back to back: the Z counter steps one tile (stream_z faces) per UNPACR, no config read and write
+            const hal::replay::BufferRange stream_range {0 /*start*/, 4};
+            hal::replay::record(
+                stream_range,
+                []
+                {
+                    constexpr hal_lib::adc::AddrCounter next_tile_z =
+                        hal_lib::adc::AddrCounter {.action = hal_lib::adc::Action::Increment, .channel0 = {.z = stream_z}}
+                            .for_clients<hal_lib::adc::Client::Unpacker0>();
+                    hal::run(hal_lib::MatmulUnpackA::tile);
+                    hal_lib::adc::set<next_tile_z>();
+                    hal::run(hal_lib::MatmulUnpackA::tile);
+                    hal_lib::adc::set<next_tile_z>();
+                });
+            _llk_unpack_AB_matmul_program_mop_(
+                hal::replay::get_operation(hal::replay::BufferRange {0 /*start*/, 2}),
+                hal::replay::get_operation(hal::replay::BufferRange {2 /*start*/, 2}));
+            return;
+        }
+    }
     const std::uint32_t replay_buf_prog_len = (reuse_a && unpA_partial_face) ? 18 : ((!reuse_a && unpB_partial_face) ? 18 : 12);
     const std::uint32_t replay_buf_run_len  = replay_buf_prog_len / 2;
 
@@ -215,13 +259,9 @@ inline void _llk_unpack_AB_matmul_mop_config_(
             });
     }
 
-    // Template 0, A0 only (no B, no A1-A3): the context-0 half of the replay buffer when the mask bit is clear, the
-    // context-1 half when it is set. Production also stores 0 into the unused B, A1-A3 and SkipB slots; the HAL stores
-    // only the slots the flags enable.
-    hal::mop::program(hal::mop::foreach_mask_bit(
-        hal::mop::if_clear(hal::replay::get_operation(hal::replay::BufferRange {0 /*start*/, replay_buf_run_len})), // runs when context is 0
-        hal::mop::otherwise(
-            hal::replay::get_operation(hal::replay::BufferRange {replay_buf_run_len /*start*/, replay_buf_run_len})))); // runs when context is 1
+    _llk_unpack_AB_matmul_program_mop_(
+        hal::replay::get_operation(hal::replay::BufferRange {0 /*start*/, replay_buf_run_len}),
+        hal::replay::get_operation(hal::replay::BufferRange {replay_buf_run_len /*start*/, replay_buf_run_len}));
 }
 
 /**
@@ -233,14 +273,18 @@ inline void _llk_unpack_AB_matmul_mop_config_(
  *
  * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled).
  * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled).
+ * @tparam auto_ttsync, stream_narrow: Reserved, not read by any kernel in this change.
+ * @tparam stream_z: As in @ref _llk_unpack_AB_matmul_mop_config_; pass the same value to the execute.
+ * @tparam reuse_dir: As in @ref _llk_unpack_AB_matmul_mop_config_; pass the same value to the execute. A forced direction
+ *                    needs the per row unpack with the default stream (stream_narrow, stream_z and auto_ttsync off).
  * @param transpose: Nonzero to enable within-face (16x16) transpose for SrcA.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
  * @param kt_dim: Number of tiles along the contraction (K) dimension.
  * @param in0_tensor_shape: Tile shape of in0 (loaded to SrcB). A tile shorter than 32 rows is unpacked face by face.
  * @param in1_tensor_shape: Tile shape of in1 (loaded to SrcA). A tile shorter than 32 rows is unpacked face by face.
- * @tparam auto_ttsync: A mode, not a flag (0 is LLK_UNPACK_AUTO_TTSYNC_OFF); reserved, not read by any kernel in this change.
- * @tparam stream_narrow, stream_z, reuse_dir: Reserved, not read by any kernel in this change.
+ * @param held_a: The operand a reuse_dir 3 block holds, 0 in1 (SrcA) or 1 in0 (SrcB); read only with reuse_dir 3. It is kept for this
+ *        thread's calls (matmul_runtime_reuse_a), and the math thread's init must be given the same value.
  * @note Call @ref _llk_unpack_AB_matmul_uninit_ to restore the modified datum-count state.
  * @ref _llk_unpack_AB_matmul_ is the matching execute call.
  * @ref _llk_math_matmul_init_ is the matching init on the math thread (consumes SrcA/SrcB).
@@ -258,8 +302,11 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
     const std::uint32_t rt_dim                  = 1,
     const std::uint32_t kt_dim                  = 1,
     const ckernel::TensorShape in0_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
-    const ckernel::TensorShape in1_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
+    const ckernel::TensorShape in1_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
+    const matmul_held_a_arg<reuse_dir> held_a   = {})
 {
+    LLK_ASSERT(reuse_dir != 3 || held_a <= 1, "matmul: a reuse_dir 3 init is given the held operand as held_a (0 holds in1, 1 holds in0)");
+    matmul_init_held_a<reuse_dir>(held_a);
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_init_", in0_tensor_shape);
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_init_", in1_tensor_shape);
     // Unpacker A feeds SrcA from in1; unpacker B feeds SrcB from in0.
@@ -316,7 +363,12 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
     // Store kt_dim to gpr for scaling tile size
     hal::scalar::set_low(hal::gpr<p_gpr_unpack::KT_DIM>(), LOWER_HALFWORD(kt_dim));
 
-    _llk_unpack_AB_matmul_mop_config_<kernel_broadcast_a, kernel_broadcast_b>(ct_dim, rt_dim, in0_tensor_shape, in1_tensor_shape);
+    static_assert(
+        reuse_dir == 0 || reuse_dir == matmul_reuse_dir_per_call || (!stream_narrow && stream_z == 0 && !auto_ttsync),
+        "a forced reuse direction runs on the per-row unpack with the default stream");
+    matmul_record_init_reuse_a<reuse_dir>(ct_dim, rt_dim);
+    LLK_ASSERT_BLOCK(unpack_matmul_init_reuse_a = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim));
+    _llk_unpack_AB_matmul_mop_config_<kernel_broadcast_a, kernel_broadcast_b, stream_z, reuse_dir>(ct_dim, rt_dim, in0_tensor_shape, in1_tensor_shape);
 }
 
 /**
@@ -329,6 +381,19 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
  */
 inline void _llk_unpack_AB_matmul_uninit_()
 {
+}
+
+/**
+ * @brief The hoist_rows argument of @ref _llk_unpack_AB_matmul_ for the keys a kernel fixes at compile time.
+ *
+ * Where the composed run is bound by the pack, a shorter unpack call only moves the hand-off between the threads and
+ * can lose; @ref matmul_default_form holds the measured choice.
+ */
+template <MathFidelity math_fidelity, DstSync dst_sync, bool fp32_dest = false, std::uint32_t kt_per_section = 0, DataFormat out_format = DataFormat::Invalid>
+constexpr bool unpack_AB_matmul_hoist_rows()
+{
+    constexpr char form = matmul_default_form<math_fidelity, dst_sync, fp32_dest, kt_per_section, out_format>();
+    return form == 'h' || form == 'R';
 }
 
 /**
@@ -354,8 +419,13 @@ inline void _llk_unpack_AB_matmul_uninit_()
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
  * @param kt_dim: Number of tiles along the contraction (K) dimension.
- * @tparam auto_ttsync: A mode, not a flag (0 is LLK_UNPACK_AUTO_TTSYNC_OFF); reserved, not read by any kernel in this change.
- * @tparam hoist_rows, stream_z, reuse_dir, one_tile_calls: Reserved, not read by any kernel in this change.
+ * @tparam auto_ttsync, hoist_rows, one_tile_calls: Reserved, not read by any kernel in this change.
+ * @tparam stream_z: The value passed to @ref _llk_unpack_AB_matmul_init_.
+ * @tparam reuse_dir: The value passed to @ref _llk_unpack_AB_matmul_init_; the call's held operand follows it (matmul_call_reuse_a).
+ * @param held_a: The held operand of a reuse_dir 3 call: 1 holds in0, 0 holds in1, matmul_held_a_init the one the init
+ *                recorded; the other directions ignore it.
+ * @note A call runs the held operand the init programmed (matmul_init_reuse_a for reuse_dir 0); a block whose ct_dim >= rt_dim
+ *       picks the other one is reported by an LLK assert.
  * @note Call @ref _llk_unpack_AB_matmul_init_ with matching template args before this function, and
  *       @ref _llk_unpack_AB_matmul_uninit_ after it to restore modified state.
  * @ref _llk_math_matmul_ on the math thread consumes the SrcA/SrcB tiles unpacked here.
@@ -381,18 +451,24 @@ inline void _llk_unpack_AB_matmul_(
     const ckernel::TensorShape in1_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
     std::uint32_t ct_dim                        = 1,
     const std::uint32_t rt_dim                  = 1,
-    const std::uint32_t kt_dim                  = 1)
+    const std::uint32_t kt_dim                  = 1,
+    const std::uint32_t held_a                  = matmul_held_a_init)
 {
     // In0/InA -> srcB (supports partial face)
     // In1/InB -> srcA
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_", in0_tensor_shape);
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_", in1_tensor_shape);
 
+    static_assert(
+        reuse_dir == 0 || reuse_dir == matmul_reuse_dir_per_call || (!auto_ttsync && stream_z == 0),
+        "a forced reuse direction runs on the per-row unpack with the default stream");
+
     namespace sync = hal::sync;
 
     const hal::cfg::StateBank bank = hal::cfg::state_bank();
-    const bool reuse_a             = ct_dim >= rt_dim;
+    const bool reuse_a             = matmul_call_reuse_a<reuse_dir>(ct_dim, rt_dim, held_a);
     const std::uint32_t t_dim      = reuse_a ? rt_dim : ct_dim;
+    LLK_ASSERT(matmul_call_block_reuse_a<reuse_dir>(ct_dim, rt_dim, held_a) == unpack_matmul_init_reuse_a, "matmul: ct_dim >= rt_dim differs from the init's; re-init for a block of the other reuse direction");
     static_assert(
         max_row_tiles <= dest_max_tiles && max_row_tiles <= 16, "matmul: max_row_tiles above the DEST capacity or the 16 bit zmask");
     LLK_ASSERT((reuse_a ? ct_dim : rt_dim) <= max_row_tiles, "matmul: a row has more tiles than the context 1 mask covers");
@@ -401,6 +477,7 @@ inline void _llk_unpack_AB_matmul_(
     // Only one operand is unpacked here (in0 when reusing A, else in1). One flag instead of two keeps the TRISC
     // loop free of extra live registers.
     const bool partial_face = ckernel::matmul_unpack_face_by_face(reuse_a ? in0_tensor_shape : in1_tensor_shape);
+    const bool unpA_partial_face = ckernel::matmul_unpack_face_by_face(in1_tensor_shape);
 
     if (!reuse_a)
     {
@@ -462,6 +539,14 @@ inline void _llk_unpack_AB_matmul_(
 
         // Run the MOP.
         hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : context_1_zmask);
+
+        if constexpr (stream_z != 0 && kernel_broadcast_b != 1)
+        {
+            if (reuse_a && !unpA_partial_face)
+            {
+                hal_lib::adc::set<hal_lib::adc::AddrCounter {.channel0 = {.z = 0}}.for_clients<hal_lib::adc::Client::Unpacker0>()>(); // the next row starts at Z = 0
+            }
+        }
 
         // T6::SEMGET for context release
         sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
