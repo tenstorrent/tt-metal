@@ -23,6 +23,26 @@ The long evaluation and main speed sweep used **70c002d4a37**. The final impleme
 | FP32 | Short, 32K, 131K and [512K](#served-adapter-at-512k) reasoning top-1 was 100/97.25/98.39/98.62% over 436 matched targets. Mean KL .000353/.002988/.002244/.002112 and p95 .000350/.010572/.009349/.010145. | [Adapter comparison](#six-fixture-adapter-comparison-at-70c002d4a37). **32K missed 98% agreement by four positions**. Long KL remains above short. [HTTP SWE written top-1](#complete-http-accuracy-result) at 10K and 32K was 99.80/99.61%. All seven resumed sessions were exact. |
 | Evaluations | [SWE-100](#swe-100-audited-at-70c002d4a37) raw 81, audited **55/100** (45.24–64.39%) vs 79.2%. One ungraded timeout retained as a failure. [SWE-short](#swe-short-at-70c002d4a37) raw 2/2, audited **0/2** (Wilson 95% 0–65.76%) vs 79.2%. Both agents used external solutions. [Terminal subset](#terminal-bench-21-subset-at-70c002d4a37) **7/9** (77.78%, Wilson 95% 45.26–93.68%) vs 71.6%. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
 
+### Default speed by length
+
+The [device sweep](PROFILE.md) uses milliseconds per decode step and seconds for a single prompt. Each percentage is the useful floor divided by wall time. The final row uses the last legal decode index and a full-length prefill. With 1,048,576 tokens already cached there is no legal next position.
+
+| Cached tokens | B1 ms / DRAM % | B16 ms / DRAM % | Prompt tokens | FPU floor s | Prefill s / FPU % |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 13.4539 / 37.28% | 54.0842 / 28.66% | 128 | .001967 | .161408 / 1.219% |
+| 4,096 | 14.2343 / 36.66% | 64.7767 / 28.71% | 4,096 | .066972 | 2.319142 / 2.888% |
+| 32,768 | 15.7504 / 37.50% | 86.0277 / 32.63% | 32,768 | .614650 | 20.164585 / 3.048% |
+| 1,048,575 | 67.9002 / 44.60% | 912.4612 / 45.71% | 1,048,576 | 105.754759 | 2,555.607716 / 4.138% |
+
+[Cold HTTP requests](#full-http-sweep-at-70c002d4a37) each generated 128 tokens. TTFT is client wall time to first streamed text. Per-user rates measure subsequent tokens. A cold burst includes stalls from other users prefilling. Each final row uses the largest measured independent input size at that concurrency. The B16 device measurements above share prefix pages.
+
+| Input per user | B1 TTFT s | B1 tokens/s | Input per user at B16 | B16 TTFT s | B16 tokens/s per user | B16 total tokens/s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 | .18992 | 76.55 | 128 | 1.23585 | 17.17 | 274.71 |
+| 4,096 | 2.33359 | 69.99 | 4,096 | 21.70581 | 5.41 | 86.61 |
+| 32,768 | 20.28839 | 63.58 | 32,768 | 176.22461 | .78 | 12.53 |
+| 1,048,448 | 2,567.38673 | 15.29 | 65,408 | 390.24743 | .48 | 7.72 |
+
 ## Evaluation summary
 
 The [model card](https://thinkingmachines.ai/model-card/inkling-2-mini/) and [pinned checkpoint card](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/README.md) give the comparison scores. Binary scores use Wilson 95% intervals. MRCR and GraphWalks are mean scores with percentile bootstrap intervals. The intervals describe the sampled tasks, without adjustments for recipe differences or random generation. User rate is the engine rate between tokens. Wall rate includes any tool, queue and prefill time. All host fractions below count decode steps only. First-token sampling uses host logits.
@@ -147,24 +167,24 @@ P = passed, F = failed. Each column covers one revision that completed the 22-ca
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 15:19:48 UTC
+## Run cost at 2026-12-20 15:20:45 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,418.0601 API-equivalent · 2,664,453,337 tokens
+$1,418.3494 API-equivalent · 2,664,862,399 tokens
 
-47.9549 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+47.9707 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2648553558 | 2627455876 | 0 | 4915060 | 2653468618 | 1416.3662 | 153.2432 |
+| gpt-6.3-astra | 2648960734 | 2627856354 | 0 | 4916946 | 2653877680 | 1416.6554 | 153.2591 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2659476254 | 2638095001 | 0 | 4977083 | 2664453337 | 1418.0601 | 47.9549 |
+| Total (elapsed) | 2659883430 | 2638495479 | 0 | 4978969 | 2664862399 | 1418.3494 | 47.9707 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1151404467 | 1142823025 | 0 | 1939195 | 1153343662 | 603.3485 | 47.9549 |
+| main | 1151811643 | 1143223503 | 0 | 1941081 | 1153752724 | 603.6378 | 47.9707 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -174,7 +194,7 @@ $1,418.0601 API-equivalent · 2,664,453,337 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2659476254 | 2638095001 | 0 | 4977083 | 2664453337 | 1418.0601 | 47.9549 |
+| Total (elapsed) | 2659883430 | 2638495479 | 0 | 4978969 | 2664862399 | 1418.3494 | 47.9707 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -686,8 +706,9 @@ $1,418.0601 API-equivalent · 2,664,453,337 tokens
 | cross-check all 16 API reports and profile the default at 32K | 606895 | 573211 | 0 | 2045 | 608940 | 0.5806 | 0.0328 |
 | measure ranks and score errors for 32K disagreements on saved adapter logits | 449332 | 440175 | 0 | 1955 | 451287 | 0.3275 | 0.0192 |
 | compare 32K errors across arithmetic variants and reconcile device records | 379411 | 370598 | 0 | 2105 | 381516 | 0.3029 | 0.0152 |
-| make the long-context rank and KL audit reproducible and test it | 431725 | 426073 | 0 | 2941 | 434666 | 0.3333 | 0.0231 |
-| Total (elapsed) | 2659476254 | 2638095001 | 0 | 4977083 | 2664453337 | 1418.0601 | 47.9549 |
+| make the long-context rank and KL audit reproducible and test it | 431725 | 426073 | 0 | 2941 | 434666 | 0.3333 | 0.0233 |
+| verify the final tables, floor arithmetic, branch limits and costs | 407176 | 400478 | 0 | 1886 | 409062 | 0.2892 | 0.0156 |
+| Total (elapsed) | 2659883430 | 2638495479 | 0 | 4978969 | 2664862399 | 1418.3494 | 47.9707 |
 
 <!-- /measured-costs -->
 
@@ -3104,3 +3125,5 @@ The three counts and mean KL values reproduced to within 1e−9. All 165 guarded
 ### Device log reconciliation
 
 The [ledger](DEVICE_RUNS.md) covers 518 nonoverlapping jobs on 390 distinct local revisions, all in the branch history. All 518 local logs are present. Command time was 46.5814 h. Exit 0 accounts for 398 jobs (29.9006 h), exit 1 for 105 (16.0638 h), exit 2 for two (.0018 h) and signal 9 for 13 (.6152 h). In particular [SWE-100](#swe-100-audited-at-70c002d4a37) alone used 14.2109 h of the exit 1 group. Its server exited cleanly. The evaluation runner flagged the ungraded trial. The ledger preserves that status. Remaining estimates for final cross-checks and cost capture are .05 h.
+
+Recomputed all 55 decode percentages from the published times and DRAM floors, all four prefill percentages from [useful MAC counts](tt/roofline.py), and 56 prefill stage gaps. All match to reporting precision. The 13 HTTP points reconcile to 2,291 decode steps, all device sampled. The one-user first-token floor ratios and the user-to-total rate conversions agree within rounding. All local Markdown targets resolved and the run specification matches the input byte for byte.
