@@ -542,9 +542,10 @@ constexpr uint32_t kSdpaFixedMaxMathExpTiles = 0;
 #endif
 constexpr bool kSdpaSharedSfpu = kSdpaFixedMaxMathExpTiles > 0;
 
-// DEV ONLY (timing ablation, outputs wrong): TT_SDPA_DEV_ABL bit mask for the fixed-max interleaved step. 1: the
-// Q@K^T row's reconfig / matmul init / pack width only on the step's first row; 2: no P@V setup (reconfigs, matmul
-// setup, pack width); 4: no row-sum matmul (nor its setup); 8: no SALAD add of the previous output.
+// DEV ONLY (timing ablation): TT_SDPA_DEV_ABL bit mask for the fixed-max interleaved step. 1: each Q@K^T row's
+// reconfig / matmul init / pack width issued twice; 2: each P@V setup (reconfigs, matmul setup, pack width) issued
+// twice (both: outputs unchanged, the time added is the cost of one more); 4: no row-sum matmul nor its setup; 8: no
+// SALAD add of the previous output (4 / 8: outputs wrong).
 #ifndef SDPA_DEV_ABL
 #define SDPA_DEV_ABL 0
 #endif
@@ -1418,8 +1419,11 @@ static void sdpa_inner_loop_step(
         }
         // Streamed: this group is at the FIFO front; otherwise the whole score block stays until the step's end.
         CircularBuffer(cb_qkt_im).wait_front((fx_stream ? 1 : g + 1) * fx_qktv_h * KT_stride);
-        if constexpr (!(kSdpaDevAbl & 2)) {
+        for (uint32_t rep_ = 0; rep_ < ((kSdpaDevAbl & 2) ? 2u : 1u); ++rep_) {
         if constexpr (fx_kv8) {
+            if (rep_ > 0) {
+                reconfig_data_format(cb_qkt_im, cb_qkt_im);  // a real switch back, as after the row sums
+            }
             reconfig_data_format(cb_v_in, cb_qkt_im);  // srcA V, srcB P
         }
         sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, fx_qktv_h, KT_stride);
@@ -1440,7 +1444,7 @@ static void sdpa_inner_loop_step(
                 KT_stride,
                 /*skip_pack_configure=*/true);
         }
-        if constexpr (fx_kv8 && !(kSdpaDevAbl & 2)) {
+        if constexpr (fx_kv8) {
             reconfig_data_format(cb_qkt_im, cb_qkt_im);  // bf16 copies / normalize from here
         }
         if constexpr (kSdpaFixedMaxMatmulSums && !(kSdpaDevAbl & 4)) {
@@ -1493,7 +1497,7 @@ static void sdpa_inner_loop_step(
         CircularBuffer(cb_q_in).wait_front(q_wait_tiles);
         kt_index_offset = 0;
 
-        if (!(kSdpaDevAbl & 1) || q_subblock == 0) {
+        for (uint32_t rep_ = 0; rep_ < ((kSdpaDevAbl & 1) ? 2u : 1u); ++rep_) {
         sdpa_maybe_pack_reconfig_data_format<cb_normalized_out, cb_qkt_im>();
         sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_identity_scale_in, cb_q_in>();
         sdpa_mm_init(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
