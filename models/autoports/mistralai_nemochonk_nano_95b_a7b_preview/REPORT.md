@@ -586,6 +586,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   | 16 | 65470 (largest that fits: 16 x 1M needs 131072 KV blocks, the pool holds 8208) | 21.184 | 47.2 | 755 | | 0.805 |
   Prefill at 1048320 (as served, one pass): 1441.8 s (727 tok/s), FPU floor 35.7 s, util 0.025. The 8K chunk time grows
   from 0.92 s at the start to 20.8 s near 1M. A part-by-part breakdown at high position is queued.
+- 04:xxZ tail6 (fused B=16 + qlnx replay of rc_served5's last 5000 decodes, then the hung re-capture sequence) did not
+  hang: 5000 logged decodes (0 mismatches) plus 1560 remap+reset+deferred re-captures with rows at ~118K-200K. That is
+  ~0.4x the 3806 re-captures before the served hang, so it does not clear fused B=16. A ~3x replay (~2 h) does not fit
+  while the device runs TB 4.1. Fused B=16 stays opt-in (known limit; tests/served_tail_replay.py,
+  NEMO_TAIL_STRESS_POS for the position bisect).
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
