@@ -142,7 +142,7 @@ template <class F>
 void fields(cost1d::Cfg& c, F&& fn) {
     auto& [pcn, n, bbox, ibw, sh, sw, pad, in0_amm, corner, nslot0, nslot1, Mt, Nt, place, w_interleaved, il, trb, mmb,
            th, kt, trb8, geo, oscale, ocb, dst16, atb, bias, tra, rm, rm_wb, l1b, l1shr, l1shc, subdev, fence_early, ded, tw,
-           pk, pk_mt, pk_pb, pk_ob, pk_pcn0] = c;
+           pk, pk_mt, pk_pb, pk_ob, pk_pcn0, pk_rep] = c;
     fn("pcn", pcn);
     fn("n", n);
     fn("bbox", bbox);
@@ -185,6 +185,7 @@ void fields(cost1d::Cfg& c, F&& fn) {
     fn("pk_pb", pk_pb);
     fn("pk_ob", pk_ob);
     fn("pk_pcn0", pk_pcn0);  // TINY16: PK's compute test at the finest slice width
+    fn("pk_rep", pk_rep);    // TINY17: PK in place of the th-row program's pick (no compute test)
 }
 
 template <class F>

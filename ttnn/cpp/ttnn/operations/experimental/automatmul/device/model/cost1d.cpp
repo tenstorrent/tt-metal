@@ -1391,6 +1391,9 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
         if (pcn_only && *pcn_only && std::stoll(pcn_only) != pcn) {
             continue;
         }
+        if (kw.th != 32 && pcn == 1 && debug::get_or("TH_P1", "1") == "0") {
+            continue;  // TINY17 A / B only (DESIGN.md 2.97 TINY17, rule B): the th-row 1D held from pcn 1
+        }
         if (!kw.w_interleaved && pcn * w_tb > noc::PKT_MAX) {
             continue;  // K17: a strip segment of one K row is one read request of at most one NoC packet
         }
@@ -1538,6 +1541,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 c.th = kw.th;  // NAT7
                                 c.pk = kw.pk;  // PK (DESIGN.md 2.103)
                                 c.pk_pcn0 = kw.pk ? uint32_t(cdiv(Nt, ncores)) : 0u;  // TINY16
+                                c.pk_rep = kw.pk != 0 && kw.pk_rep;                     // TINY17
                                 c.pk_mt = kw.pk_mt;
                                 c.pk_pb = kw.pk_pb;
                                 c.pk_ob = kw.pk_ob;
@@ -3857,7 +3861,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // (pk_pcn0; the block's pairs scale with pcn), so a wider slice on fewer cores, slower overall, cannot pass it where
     // the finest cannot (ABBA 298876 / 298877: with the candidate's own block, PK moved to pcn 13-20 and lost there).
     // PK_CB=c: the candidate's own block (A / B only)
-    if (cfg.pk) {
+    if (cfg.pk && !cfg.pk_rep) {
         const std::string cb = debug::get_or("PK_CB", "1");
         const double tb0 = (cb == "c" || cfg.pk_pcn0 == 0) ? t_blk : t_blk * double(cfg.pk_pcn0) / double(pcn);
         if (cb != "0" && (tb0 < iss0 + mc0 + fl0 || (cb != "s" && tb0 < il_blk))) {
@@ -4477,6 +4481,9 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
                       budget, w.tb, bound, acy, kw);
     }
     if (kwp) {  // PK: only below the th-row program's price (a tie keeps the th-row program)
+        // TINY17 (DESIGN.md 2.97 TINY17): where the th-row program takes the call (under the bound: the other modes'
+        // best), PK replaces it without the compute test (Cfg::pk_rep; debug hook PK_REP=0: the test always)
+        kwp->pk_rep = best.has_value() && debug::get_or("PK_REP", "1") != "0";
         const auto pb = best ? std::optional<double>(bound ? std::min(*bound, best->t) : best->t) : bound;
         auto p = choose(cdiv(Mt, kwp->pk), w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity),
                         Io{!in_l1, !out_l1}, {w.gx, w.gy}, budget, w.tb, pb, acy, *kwp);

@@ -143,6 +143,10 @@ struct Cfg {
     // TINY16 (DESIGN.md 2.97 TINY16): the finest slice width the grid allows (cdiv(Nt, its cores)): PK's compute test is
     // taken at that split, so a wider slice (fewer cores, longer blocks) does not make a call compute-bound
     uint32_t pk_pcn0 = 0;
+    // TINY17 (DESIGN.md 2.97 TINY17): PK in place of the th-row program's pick (cost1d::plan): the th-row 1D took the
+    // call on the terms PK shares with it (the sender's th-row pages, the il weight read, the writer's th-row pages), so
+    // PK's compute test (pk_pcn0) is not taken; PK is priced against the th-row program's price only
+    bool pk_rep = false;
 };
 
 struct Terms {
@@ -188,6 +192,7 @@ struct CandKw {
     bool ded = false;    // FAB: offer the dedicated in0 sender (Cfg::ded): the fabric bit with a DRAM activation
     uint32_t tw = 32;    // NAT8: WeightLayout::tw (Cfg::tw)
     uint32_t pk = 0, pk_mt = 0, pk_pb = 0, pk_ob = 0;  // PK (DESIGN.md 2.103): Cfg's (candidates on 32-row tiles)
+    bool pk_rep = false;  // TINY17: Cfg::pk_rep
 };
 
 // ---- geometry
