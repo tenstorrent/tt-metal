@@ -1275,7 +1275,10 @@ class SpecRunner:
             # DSV41_OVL_PFHOST builds its hosted-layout programs from a layer's 2nd forward per row count (tt/ovl_pf.py warm): when the
             # compile pass of the server ran a layer once, the hosted programs would first be built inside the capture ("Cannot load new
             # binaries during trace capture"), so the eager warm below runs twice (the second call is hosted)
-            for _warm_i in range(2 if _OVL_PF.enabled() else 1):
+            # DSV41_SPEC_PRECAPTURE_WARM_N=<n> (default 2 with PFHOST, else 1): eager warm passes per runner before its capture. 2 also cleared the
+            # served B=8 "Cannot load new binaries during trace capture" (mhc_mixes_cn) of stack292's c5 candidate
+            _n_warm = int(os.environ.get("DSV41_SPEC_PRECAPTURE_WARM_N", "") or (2 if _OVL_PF.enabled() else 1))
+            for _warm_i in range(_n_warm):
                 if os.environ.get("DSV41_SPEC_PRECAPTURE_WARM", "1") != "1":
                     break
                 # one eager step of every traced function right before its capture (programs that were missing from the program cache at a 1M context after the prefill / decode
