@@ -16967,6 +16967,35 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     tile): computing 8-row calls on 32-row tiles in the kernel (the in0 sender placing four 8-row pages' faces in one
     32-row tile, the writer splitting the output back) is the larger lever at Mt >= 4, open.
 
+- **TINY13 (2026-12-20, branch `tcheda/automatmul-tiny13`; tools `scratchpad/tiny13`): the tt in0 sender's period priced
+  from TINY12's zones (option (a)). NOT merge-ready (offline bar not met; no device job).**
+  - **Change (cost1d.cpp, tt sender only, DRAM in0; hooks 1D_I0ISS / 1D_I0BLK / 1D_I0DOOR = 0: the head's pricing).**
+    (1) The page issue by page bytes, `in0_tt_page_cyc` = 38.975 + 0.009564 x bytes (43.9 cycles at 512 B, 58.6 at 2 KiB:
+    the least-squares line through the 9 zone cells' issue zones and z128t32). (2) Per block besides the pages, the slot
+    reserve, barrier -> credit check and credit check, 128 cycles (C_I0TT_BLK: 50 + 32 + 45 in every cell's steady
+    blocks). (3) The barrier's tail from the door load: the block lands no earlier than min(1, p / q) of the busiest
+    door's il block (ILCF2's Rb / nb) after its issue start, p / q = the sender's pages over the widest il reader's reads
+    per block (a door serves its queue in turns across the requesting cores; the il block is issued with the in0 block:
+    the readers' issue starts 0.1-0.2 k cycles after the sender's in every sender-bound zone cell). Block 0 the same.
+    The block time is the closed form's max over the chains as before (the in0 chain = max(issue + L0, door share) +
+    C_I0TT_BLK + the multicast).
+  - **Mechanism evidence.** Zones (per block, cycles): z40b issue 2024 / bar 676 / mc 793 / period 3604 (priced 3.8 k,
+    head 2.8 k); z64c 2644 / 898 / 990 / 4671 (4.3 k, head 3.8 k); zr3 1752 / 2923 / 817 / 5618 (in0 lands with the il
+    block: 4.6 k from its start; priced 5.6-5.9 k, head 2.7 k, compute-bound 4.3 k). The tt sender's first reserve is
+    635-653 cycles after its kernel start in all 9 cells (the reader's 155-180; not priced: it moves 32-row amm / tt
+    ties). Power job 297924 (34 8-row 1D configurations, price at the telemetry clock / measured): median 0.928 -> 1.013
+    (p10 0.880 -> 0.926, p90 0.990 -> 1.085); at the solved clock 1.002 -> 1.075 (the 8-row 1D's power is over-stated,
+    TINY11: its cycles now priced, the clock solve reads it).
+  - **Offline (grid 2007 vs the head 21054ef0b24 / r298366).** 99 moves (TINY12: 118); 8 of the 11 overs flip back to
+    BANDS. Left: g_t8_m40_k3072_n16384 (1.111: pcn 8 ibw 3, not sender-bound, its 1D price unchanged; 1D priced 0.94 of
+    measured, BANDS cross 1.05), m64 k512 n2048 (1.053) and m64 k3072 n2048 (1.006): the BANDS P1c2k1 cross price is
+    7-11 % over its measured time there (its solved clock 1.17-1.21 GHz against 1.27-1.31 by telemetry, 297924), so
+    the 1D would need pricing above its own measured time to lose. c_m40 K1024 stays p8i2 (83.2); K3072 moves p2i8 ->
+    p2i6 (65.8, unmeasured). Gates: 13 / 332 and 21 / 498 picks move (tt -> amm sender ties at an identical price at
+    M 32 / Mt 1: sub84 / sub86o / il_head / il_q27_inproj; tra_m32 inplace p1i16 -> p2i16); with 1D_I0BLK=0: 3 / 6
+    (tra_m32, the il_q27_inproj_m128 prep tie) and 6 overs left. 551: 1D-il +0.013 / 0.109 -> +0.053 / 0.126, 1D-strip
+    -0.052 / 0.088 -> -0.009 / 0.086.
+
 ## 4. Open questions and known gaps
 - **TINY10-2 (2026-12-19, §2.97): the 1D on 16-row tiles is ported but not offered (hook TINY_1D=16).** Offered, it
   moves ~250 Galaxy grid picks (16-row bf16 / bf8 / bf4, mostly ibw 4-8) with no device record of the 1D price on

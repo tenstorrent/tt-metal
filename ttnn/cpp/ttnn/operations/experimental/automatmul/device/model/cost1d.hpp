@@ -208,6 +208,8 @@ Segs weight_segments(const WeightLayout& w);
 double ch_blind(double req_bytes, const std::vector<std::pair<double, double>>& pts);
 double req_occ(double nbytes, double chb);
 double in0_l1_page_cyc(const Cfg& cfg);
+// TINY13 (DESIGN.md 2.97): the tt in0 sender's DRAM page issue cycles by page bytes
+double in0_tt_page_cyc(double page_bytes);
 double in0_page_cyc(const Cfg& cfg);
 // {bank: slowdown} of the doors whose responses share a link with another door's (cost1d_kresp.cpp); in the order
 // the Python dict has (first flow of each coupled bank)
