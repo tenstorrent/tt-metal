@@ -11,6 +11,7 @@ Card setup: t=1.0 top_p=0.95 top_k=64, thinking on; card "MMMLU" 83.4 (column Ge
 import argparse
 import random
 import re
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -148,10 +149,14 @@ def load(per_lang, seed):
     return out, path
 
 
-def extract(text):
+def extract(text, strip_dollar=True):
+    """simple-evals' extraction; strip_dollar also reads 'Answer: $C' (the template's $LETTER copied literally),
+    which simple-evals scores as no answer."""
     if not text:
         return None
     text = text.replace("**", "")
+    if strip_dollar:
+        text = text.replace("$", "")
     for m in MARKERS:
         found = re.findall(TEMPLATE.format(m), text)
         if found:
@@ -160,7 +165,32 @@ def extract(text):
     return m[-1] if m else None
 
 
+def rescore(path):
+    """Scores of a replies log under both extractions (strict simple-evals, and with '$' stripped), per language."""
+    recs = [json.loads(l) for l in open(path)]
+    out = {}
+    for mode in (False, True):
+        k = sum(extract(r["content"], mode) == r["gold"] for r in recs)
+        by = {}
+        for r in recs:
+            b = by.setdefault(r["lang"], [0, 0])
+            b[0] += extract(r["content"], mode) == r["gold"]
+            b[1] += 1
+        out["dollar_stripped" if mode else "strict_simple_evals"] = dict(
+            score=100 * k / len(recs),
+            correct=k,
+            n=len(recs),
+            ci95=list(wilson(k, len(recs))),
+            no_answer=sum(extract(r["content"], mode) is None for r in recs),
+            by_lang={l: round(100 * v[0] / v[1], 1) for l, v in sorted(by.items())},
+        )
+    return out
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--rescore":
+        print(json.dumps(rescore(sys.argv[2]), indent=1))
+        return
     ap = argparse.ArgumentParser()
     sampling_args(ap, max_tokens=32768, concurrency=16)
     ap.add_argument("--per-lang", type=int, default=50)
