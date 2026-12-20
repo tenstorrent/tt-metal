@@ -665,6 +665,10 @@ ProgramDescriptor MoeRoutingIndexDeviceOperation::create_descriptor(
     return routing_index_descriptor(op, t, out, t.indices.device()->compute_with_storage_grid_size());
 }
 
+bool combine_pair_lists(const Tensor& indices, uint32_t top_k, uint32_t expert_rows) {
+    return indices.logical_shape()[-2] % TILE_DIM == 0 && top_k <= 8 && expert_rows < (1u << 24);
+}
+
 ProgramDescriptor routing_index_descriptor(
     const MoeRoutingIndexDeviceOperation::operation_attributes_t& op,
     const MoeRoutingIndexDeviceOperation::tensor_args_t& t,
@@ -706,7 +710,8 @@ ProgramDescriptor routing_index_descriptor(
     const uint32_t o_pslot = region(chunk_rows * top_k * 4);  // the chunk's local pairs, a word each
     const uint32_t o_map = region(experts * 2);
     const uint32_t o_table = region(local * 4);
-    const uint32_t o_out_rows = region(INDEX_BATCH_ROWS * ROW_STRIDE);
+    // 32 combine_row_index rows, then (pair lists) the tile's pair list: a count and up to 32 top_k words
+    const uint32_t o_out_rows = region(INDEX_BATCH_ROWS * ROW_STRIDE + 1024);
     const uint32_t o_column = region(num_chunks * 32ull + 16);
     const uint32_t o_slots = region(4ull * local * 4);
     const uint32_t o_gather_in = region(list_bytes);
@@ -765,6 +770,7 @@ ProgramDescriptor routing_index_descriptor(
         {"o_table", o_table},
         {"o_ids", o_ids},
         {"o_out_rows", o_out_rows},
+        {"pair_lists", combine_pair_lists(t.indices, top_k, x_row_index.logical_shape()[-1]) ? 1u : 0u},
         {"o_column", o_column},
         {"o_slots", o_slots},
         {"o_gather_in", o_gather_in},
@@ -832,6 +838,10 @@ void MoeRoutedCombineDeviceOperation::validate_on_program_cache_miss(
         t.weights.logical_shape(),
         t.combine_row_index.logical_shape());
     const uint32_t top_k = t.combine_row_index.logical_shape()[-1];
+    TT_FATAL(
+        !op.pair_lists || combine_pair_lists(t.combine_row_index, top_k, y.logical_shape().volume() / d),
+        "pair_lists needs moe_routing_index's combine_row_index with whole tiles per T, top-k <= 8 and < 2^24 expert "
+        "output rows");
     TT_FATAL(top_k > 0 && top_k <= MAX_TOP_K, "top-k ({}) must be in [1, {}]", top_k, MAX_TOP_K);
     TT_FATAL(
         op.output_dtype == DataType::BFLOAT16 || op.output_dtype == DataType::FLOAT32,
@@ -977,6 +987,7 @@ ProgramDescriptor routed_combine_descriptor(
         {"o_pairs", o_pairs},
         {"o_zero", o_zero},
         {"zero_bytes", ZERO_BYTES},
+        {"pair_lists", op.pair_lists ? 1u : 0u},
         {"staged", staged ? 1u : 0u},
         {"staging_buffers", staged ? signal->staging_buffers : 1u},
         {"staging_group_pages", staged ? signal->staging_group_pages : 0u},
@@ -1169,10 +1180,11 @@ ttnn::Tensor moe_routed_combine(
     const ttnn::Tensor& expert_output,
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
-    tt::tt_metal::DataType output_dtype) {
+    tt::tt_metal::DataType output_dtype,
+    bool pair_lists) {
     using Op = pc::MoeRoutedCombineDeviceOperation;
     return ttnn::device_operation::launch<Op>(
-        Op::operation_attributes_t{.output_dtype = output_dtype},
+        Op::operation_attributes_t{.output_dtype = output_dtype, .pair_lists = pair_lists},
         Op::tensor_args_t{.expert_output = expert_output, .combine_row_index = combine_row_index, .weights = weights});
 }
 

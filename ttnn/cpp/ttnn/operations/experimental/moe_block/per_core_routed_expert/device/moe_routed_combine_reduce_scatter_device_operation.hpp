@@ -115,6 +115,7 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     const GlobalSemaphore& barrier_semaphore,
     uint32_t num_links,
     ttnn::ccl::Topology topology,
-    bool l1_handover = true);
+    bool l1_handover = true,
+    bool pair_lists = false);
 
 }  // namespace ttnn::prim

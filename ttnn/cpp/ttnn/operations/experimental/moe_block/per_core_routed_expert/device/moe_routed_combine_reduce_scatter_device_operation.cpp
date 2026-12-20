@@ -284,7 +284,8 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     const GlobalSemaphore& barrier_semaphore,
     uint32_t num_links,
     ttnn::ccl::Topology topology,
-    bool l1_handover) {
+    bool l1_handover,
+    bool pair_lists) {
     namespace pc = ttnn::operations::experimental::moe_block::per_core_routed_expert;
     using Op = pc::MoeRoutedCombineReduceScatterDeviceOperation;
     auto* device = combine_row_index.device();
@@ -293,7 +294,8 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     const auto usable_topology = ::ttnn::ccl::get_usable_topology(combine_row_index, topology, cluster_axis);
     const uint32_t ring_size = ::ttnn::ccl::get_topological_dimension(combine_row_index, cluster_axis);
     const auto sub_device_id = device->get_sub_device_ids().at(0);
-    const pc::MoeRoutedCombineDeviceOperation::operation_attributes_t combine{.output_dtype = output_dtype};
+    const pc::MoeRoutedCombineDeviceOperation::operation_attributes_t combine{
+        .output_dtype = output_dtype, .pair_lists = pair_lists};
     Op::tensor_args_t t{.expert_output = expert_output, .combine_row_index = combine_row_index, .weights = weights};
     // ttnn.reduce_scatter's default workers for the combined tensor's size (the ring kernels need it fixed up front: it
     // sets how many grid rows they take from the combine)
