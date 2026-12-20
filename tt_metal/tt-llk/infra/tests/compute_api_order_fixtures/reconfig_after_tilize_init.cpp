@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Positive: issue #61146 - pack_reconfig_data_format after tilize_init disarms
-// the tilize Z stride, corrupting the second half of every output tile.
+// Positive for #61146 on Blackhole only: pack_reconfig_data_format after
+// tilize_init resets the two-face Tilize Z stride, corrupting the second half
+// of every output tile.  Wormhole's stride setup has no mode toggle and is
+// unaffected, so this fixture must be clean on wormhole_b0.
 #include "api/compute/common.h"
 #include "api/compute/tilize.h"
 #include "api/compute/reconfig_data_format.h"

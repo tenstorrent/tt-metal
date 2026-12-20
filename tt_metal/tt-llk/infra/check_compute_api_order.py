@@ -65,6 +65,26 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
+
+# Python bindings lag libclang in places (e.g. older PyPI clang wheels omit
+# newer OpenMP cursor kinds and the Pack template-argument kind).  Missing
+# names in an otherwise working libclang should be skipped, not abort the walk.
+_UNKNOWN_CURSOR_KIND = object()
+
+
+def _kind(cursor):
+    try:
+        return cursor.kind
+    except ValueError:
+        return _UNKNOWN_CURSOR_KIND
+
+
+def _template_arg_kind(ref, i):
+    try:
+        return ref.get_template_argument_kind(i)
+    except ValueError:
+        return None
+
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 RULES_PATH = HERE / "compute_api_order_rules.yaml"
@@ -176,6 +196,19 @@ class Transition:
     architectures: tuple[str, ...] = ()
 
 
+@dataclasses.dataclass(frozen=True)
+class FormatOperands:
+    """Which execute arguments feed hardware SrcA / SrcB.
+
+    Most unpack operations feed arg0 -> SrcA and arg1 -> SrcB.  Matmul feeds
+    arg0 -> SrcB and arg1 -> SrcA, so a format reconfiguration in natural
+    order leaves the unpacker's format state on the wrong source (#39199).
+    """
+
+    srca: Optional[int] = None
+    srcb: Optional[int] = None
+
+
 @dataclasses.dataclass
 class OperationRule:
     id: str
@@ -188,6 +221,7 @@ class OperationRule:
     citation: str = ""
     additive: bool = False  # SFPU state accumulates instead of seating one op
     descend: bool = False  # compute-level rule: also follow the body
+    format_operands: Optional[FormatOperands] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -268,17 +302,34 @@ class RuleTable:
                 )
             if not transitions:
                 continue
+            invalidated_by = []
+            for item in entry.get("invalidated_by", ()) or ():
+                if isinstance(item, str):
+                    invalidated_by.append(item)
+                elif isinstance(item, dict):
+                    fn = item.get("function")
+                    arches = tuple(item.get("architectures", ()))
+                    if fn and (not arch or not arches or arch in arches):
+                        invalidated_by.append(fn)
+            format_raw = entry.get("format_operands")
+            format_operands = None
+            if isinstance(format_raw, dict):
+                format_operands = FormatOperands(
+                    srca=format_raw.get("srca"),
+                    srcb=format_raw.get("srcb"),
+                )
             op = OperationRule(
                 id=entry["id"],
                 thread=entry["thread"],
                 exu=entry["exu"],
                 transitions=tuple(transitions),
                 requires_uninit=bool(entry.get("requires_uninit", False)),
-                invalidated_by=tuple(entry.get("invalidated_by", ())),
+                invalidated_by=tuple(invalidated_by),
                 sanitizer_operation=entry.get("sanitizer_operation"),
                 citation=entry.get("citation", ""),
                 descend=bool(entry.get("descend", False)),
                 additive=bool(entry.get("additive", False)),
+                format_operands=format_operands,
             )
             ops[op.id] = op
             for tr in op.transitions:
@@ -453,6 +504,48 @@ def _is_primary(text: str) -> bool:
     return False
 
 
+def _decl_is_const(decl) -> bool:
+    """True for a const/constexpr variable declaration.
+
+    Macro-expanded AST nodes can include the whole macro invocation's tokens,
+    so inspect the declaration type and only the prefix tokens before the
+    variable name; scanning the entire token list would misclassify a mutable
+    macro local as const and recursively expand its canonical text.
+    """
+    try:
+        if decl.type.is_const_qualified():
+            return True
+    except Exception:
+        pass
+    name = decl.spelling
+    prefix = []
+    try:
+        for token in decl.get_tokens():
+            spelling = token.spelling
+            if spelling == name or spelling == "=":
+                break
+            prefix.append(spelling)
+    except Exception:
+        return False
+    text = "".join(prefix)
+    return "constexpr" in text or re.search(r"\bconst\b", text) is not None
+
+
+def _strip_outer_parens(text: str) -> str:
+    """Strip balanced parentheses that wrap the whole canonical expression."""
+    while len(text) >= 2 and text[0] == "(" and text[-1] == ")":
+        depth = 0
+        for i, ch in enumerate(text):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i != len(text) - 1:
+                    return text
+        text = text[1:-1]
+    return text
+
+
 class ExprEval:
     """A small integer constant evaluator for kernel argument expressions."""
 
@@ -467,7 +560,7 @@ class ExprEval:
         self.lookup = None  # set to Canonicalizer.lookup
 
     def eval(self, cursor: "ci.Cursor") -> Optional[int]:
-        kind = cursor.kind
+        kind = _kind(cursor)
         try:
             if kind == ci.CursorKind.INTEGER_LITERAL:
                 m = _INT_RE.match(cursor.spelling or "".join(t.spelling for t in cursor.get_tokens()))
@@ -577,12 +670,12 @@ class ExprEval:
     def _eval_decl(self, decl) -> Optional[int]:
         if decl is None:
             return None
-        if decl.kind == ci.CursorKind.ENUM_CONSTANT_DECL:
+        if _kind(decl) == ci.CursorKind.ENUM_CONSTANT_DECL:
             try:
                 return int(decl.enum_value)
             except Exception:
                 return None
-        if decl.kind != ci.CursorKind.VAR_DECL:
+        if _kind(decl) != ci.CursorKind.VAR_DECL:
             return None
         key = decl.get_usr() or f"{decl.location.file}:{decl.location.line}:{decl.spelling}"
         local = self._is_function_local(decl)
@@ -593,11 +686,9 @@ class ExprEval:
         self._active.add(key)
         value = None
         try:
-            tokens = "".join(t.spelling for t in decl.get_tokens())
-            is_const = "constexpr" in tokens or re.search(r"\bconst\b", tokens) is not None
-            if is_const:
+            if _decl_is_const(decl):
                 for child in decl.get_children():
-                    if child.kind in (
+                    if _kind(child) in (
                         ci.CursorKind.TYPE_REF,
                         ci.CursorKind.TEMPLATE_REF,
                         ci.CursorKind.NAMESPACE_REF,
@@ -630,7 +721,7 @@ class ExprEval:
         }
         parent = getattr(decl, "semantic_parent", None)
         while parent is not None:
-            if parent.kind in function_kinds:
+            if _kind(parent) in function_kinds:
                 return True
             parent = getattr(parent, "semantic_parent", None)
         return False
@@ -643,16 +734,16 @@ class ExprEval:
         if index is None:
             return None
         base = children[0]
-        while base is not None and base.kind in (
+        while base is not None and _kind(base) in (
             ci.CursorKind.PAREN_EXPR,
             ci.CursorKind.UNEXPOSED_EXPR,
         ):
             base = next(iter(base.get_children()), None)
-        decl = base.referenced if base is not None and base.kind == ci.CursorKind.DECL_REF_EXPR else None
-        if decl is None or decl.kind != ci.CursorKind.VAR_DECL:
+        decl = base.referenced if base is not None and _kind(base) == ci.CursorKind.DECL_REF_EXPR else None
+        if decl is None or _kind(decl) != ci.CursorKind.VAR_DECL:
             return None
         initializer = next(
-            (c for c in decl.get_children() if c.kind == ci.CursorKind.INIT_LIST_EXPR),
+            (c for c in decl.get_children() if _kind(c) == ci.CursorKind.INIT_LIST_EXPR),
             None,
         )
         if initializer is None:
@@ -672,12 +763,12 @@ class ExprEval:
         """
         ref = cursor.referenced
         callee_expr = next(
-            (c for c in cursor.get_children() if c.kind == ci.CursorKind.DECL_REF_EXPR),
+            (c for c in cursor.get_children() if _kind(c) == ci.CursorKind.DECL_REF_EXPR),
             None,
         )
         if ref is None and callee_expr is not None:
             ref = callee_expr.referenced
-        if ref is None or ref.kind not in (
+        if ref is None or _kind(ref) not in (
             ci.CursorKind.FUNCTION_DECL,
             ci.CursorKind.FUNCTION_TEMPLATE,
             ci.CursorKind.CXX_METHOD,
@@ -690,13 +781,13 @@ class ExprEval:
             head.append(token.spelling)
         if "constexpr" not in head:
             return None
-        body = next((c for c in ref.get_children() if c.kind == ci.CursorKind.COMPOUND_STMT), None)
+        body = next((c for c in ref.get_children() if _kind(c) == ci.CursorKind.COMPOUND_STMT), None)
         if body is None:
             return None
         tparams = [
             c.spelling
             for c in ref.get_children()
-            if c.kind
+            if _kind(c)
             in (
                 ci.CursorKind.TEMPLATE_TYPE_PARAMETER,
                 ci.CursorKind.TEMPLATE_NON_TYPE_PARAMETER,
@@ -708,7 +799,7 @@ class ExprEval:
             targs = [
                 c
                 for c in callee_expr.get_children()
-                if c.kind != getattr(ci.CursorKind, "OVERLOADED_DECL_REF", ci.CursorKind.UNEXPOSED_DECL)
+                if _kind(c) != getattr(ci.CursorKind, "OVERLOADED_DECL_REF", ci.CursorKind.UNEXPOSED_DECL)
             ]
         bindings: dict[str, Optional[int]] = {}
         for name, arg in zip(tparams, targs):
@@ -716,7 +807,7 @@ class ExprEval:
             if value is None:
                 return None
             bindings[name] = value
-        params = [c for c in ref.get_children() if c.kind == ci.CursorKind.PARM_DECL]
+        params = [c for c in ref.get_children() if _kind(c) == ci.CursorKind.PARM_DECL]
         for param, arg in zip(params, cursor.get_arguments()):
             value = self.eval(arg)
             if value is None:
@@ -735,7 +826,7 @@ class ExprEval:
             self._fn_active.discard(key)
 
     def _eval_constexpr_stmt(self, cursor) -> tuple[Optional[int], bool]:
-        kind = cursor.kind
+        kind = _kind(cursor)
         if kind == ci.CursorKind.COMPOUND_STMT:
             for child in cursor.get_children():
                 value, returned = self._eval_constexpr_stmt(child)
@@ -744,16 +835,15 @@ class ExprEval:
             return None, False
         if kind == ci.CursorKind.DECL_STMT:
             for child in cursor.get_children():
-                if child.kind != ci.CursorKind.VAR_DECL:
+                if _kind(child) != ci.CursorKind.VAR_DECL:
                     continue
-                tokens = "".join(t.spelling for t in child.get_tokens())
-                if "constexpr" not in tokens and re.search(r"\bconst\b", tokens) is None:
+                if not _decl_is_const(child):
                     continue
                 initializer = next(
                     (
                         c
                         for c in child.get_children()
-                        if c.kind
+                        if _kind(c)
                         not in (
                             ci.CursorKind.TYPE_REF,
                             ci.CursorKind.TEMPLATE_REF,
@@ -807,16 +897,43 @@ class Canonicalizer:
         return None
 
     def text(self, cursor: "ci.Cursor") -> str:
+        # Parameter/local substitutions depend on the active frames, so the
+        # same header AST node can render differently at different call sites.
+        frame_key = tuple(
+            tuple(sorted((name, "" if value is None else value) for name, value in frame.items()))
+            for frame in self.frames
+        )
+        raw = " ".join(t.spelling for t in cursor.get_tokens())
+        if not raw.strip():
+            # Function-like macro expansions can yield cursors whose libclang
+            # token stream is empty (e.g. get_compile_time_arg_val(0) expands
+            # to get_ct_arg<0>()).  Fall back to the original source slice so
+            # distinct operands do not all collapse to an empty string.
+            loc_file = cursor.location.file
+            extent = cursor.extent
+            if loc_file is not None and extent.start.offset < extent.end.offset:
+                try:
+                    data = Path(loc_file.name).read_bytes()
+                    raw = data[extent.start.offset : extent.end.offset].decode("utf-8", "replace")
+                except OSError:
+                    raw = cursor.spelling or ""
+            else:
+                raw = cursor.spelling or ""
+        raw = _norm(raw)
+        # Macro-expanded argument cursors can share an extent; include the raw
+        # spelling so two distinct operands never alias in the cache.
         key = (
             cursor.location.file.name if cursor.location.file else "",
             cursor.extent.start.offset,
             cursor.extent.end.offset,
+            raw,
+            frame_key,
         )
         cached = self._text_cache.get(key)
         if cached is not None:
             return cached
-        raw = " ".join(t.spelling for t in cursor.get_tokens())
-        raw = _norm(raw)
+        if len(self._text_cache) > 50000:
+            self._text_cache.clear()
         # Substitute bound parameter/local names token-wise.  The substitution
         # values are themselves canonical text, so a helper called from two
         # sites compares equal exactly when the caller expressions are equal.
@@ -837,6 +954,28 @@ class Canonicalizer:
         value = self.eval.eval(cursor)
         if value is not None:
             return f"#{value}", value
+        # Fold a conditional whose condition is known even when the selected
+        # operand is a symbolic CB/operand id rather than an integer.  This is
+        # the common SrcOrder::Reverse / template-parameter case in the
+        # compute API wrappers.
+        node = cursor
+        while _kind(node) in (
+            ci.CursorKind.PAREN_EXPR,
+            ci.CursorKind.UNEXPOSED_EXPR,
+            ci.CursorKind.CXX_STATIC_CAST_EXPR,
+            ci.CursorKind.CXX_FUNCTIONAL_CAST_EXPR,
+            ci.CursorKind.CSTYLE_CAST_EXPR,
+        ):
+            children = list(node.get_children())
+            if len(children) != 1:
+                break
+            node = children[0]
+        if _kind(node) == ci.CursorKind.CONDITIONAL_OPERATOR:
+            children = list(node.get_children())
+            if len(children) == 3:
+                condition = self.eval.eval(children[0])
+                if condition is not None:
+                    return self.canonical(children[1] if condition else children[2])
         return self.text(cursor), None
 
 
@@ -869,10 +1008,30 @@ class InitRecord:
 
 
 @dataclasses.dataclass
+class FormatRecord:
+    """Last unpack format reconfiguration (which operands sit on SrcA/SrcB)."""
+
+    function: str
+    file: str
+    line: int
+    column: int
+    srca: Optional[str] = None
+    srcb: Optional[str] = None
+
+    @property
+    def site(self) -> str:
+        return f"{self.file}:{self.line}"
+
+    def clone(self) -> "FormatRecord":
+        return dataclasses.replace(self)
+
+
+@dataclasses.dataclass
 class State:
     seated: dict[str, Optional[InitRecord]] = dataclasses.field(default_factory=dict)
     armed: dict[str, InitRecord] = dataclasses.field(default_factory=dict)
     sfpu: dict[str, list[InitRecord]] = dataclasses.field(default_factory=dict)
+    format: Optional[FormatRecord] = None
     unknown: bool = False
 
     def clone(self) -> "State":
@@ -880,6 +1039,7 @@ class State:
             seated={k: (v.clone() if v else None) for k, v in self.seated.items()},
             armed={k: v.clone() for k, v in self.armed.items()},
             sfpu={k: [r.clone() for r in v] for k, v in self.sfpu.items()},
+            format=self.format.clone() if self.format is not None else None,
             unknown=self.unknown,
         )
 
@@ -971,7 +1131,7 @@ class Analyzer:
         tt_kernel_names = self._tt_kernel_names()
 
         def visit(cursor):
-            if cursor.kind == ci.CursorKind.FUNCTION_DECL and cursor.is_definition():
+            if _kind(cursor) == ci.CursorKind.FUNCTION_DECL and cursor.is_definition():
                 name = cursor.spelling
                 if name == "kernel_main":
                     candidates.append((0, cursor))
@@ -1111,7 +1271,7 @@ class Analyzer:
             n = -1
         if n and n > 0:
             for i in range(n):
-                kind = ref.get_template_argument_kind(i)
+                kind = _template_arg_kind(ref, i)
                 if kind == ci.TemplateArgumentKind.INTEGRAL:
                     vals.append(("int", ref.get_template_argument_unsigned_value(i)))
                 elif kind == ci.TemplateArgumentKind.TYPE:
@@ -1175,7 +1335,7 @@ class Analyzer:
         self.canon.push(dict(bindings or {}))
         try:
             compound = next(
-                (c for c in body.get_children() if c.kind == ci.CursorKind.COMPOUND_STMT), None
+                (c for c in body.get_children() if _kind(c) == ci.CursorKind.COMPOUND_STMT), None
             )
             if compound is not None:
                 exit_state, flow = self._walk_stmt(compound, state)
@@ -1189,20 +1349,20 @@ class Analyzer:
             self._call_stack.pop()
 
     def _walk_expr(self, cursor, state: State) -> State:
-        kind = cursor.kind
+        kind = _kind(cursor)
         if kind in (ci.CursorKind.CALL_EXPR, ci.CursorKind.CALL_EXPR):
             args = list(cursor.get_arguments())
             arg_set = {id(a) for a in args}
             for child in cursor.get_children():
                 if id(child) in arg_set:
                     continue
-                if child.kind in (
+                if _kind(child) in (
                     ci.CursorKind.DECL_REF_EXPR,
                     ci.CursorKind.MEMBER_REF_EXPR,
                     ci.CursorKind.UNEXPOSED_EXPR,
                 ):
                     # Callee expression: no ordering side effects worth modelling.
-                    if child.kind != ci.CursorKind.UNEXPOSED_EXPR:
+                    if _kind(child) != ci.CursorKind.UNEXPOSED_EXPR:
                         continue
                 state = self._walk_expr(child, state)
             for a in args:
@@ -1213,7 +1373,7 @@ class Analyzer:
         if kind == ci.CursorKind.LAMBDA_EXPR:
             return state
         for child in cursor.get_children():
-            if child.kind in (
+            if _kind(child) in (
                 ci.CursorKind.COMPOUND_STMT,
                 ci.CursorKind.IF_STMT,
                 ci.CursorKind.FOR_STMT,
@@ -1222,7 +1382,7 @@ class Analyzer:
                 ci.CursorKind.SWITCH_STMT,
             ):
                 state = self._walk_stmt(child, state)[0]
-            elif child.kind in (ci.CursorKind.CALL_EXPR, ci.CursorKind.CALL_EXPR):
+            elif _kind(child) in (ci.CursorKind.CALL_EXPR, ci.CursorKind.CALL_EXPR):
                 state = self._walk_expr(child, state)
             else:
                 state = self._walk_expr(child, state)
@@ -1236,12 +1396,12 @@ class Analyzer:
         # libclang spelling is the underlying expression; the evaluated value is
         # the single bool child.
         for child in cursor.get_children():
-            if child.kind == ci.CursorKind.CXX_BOOL_LITERAL_EXPR:
+            if _kind(child) == ci.CursorKind.CXX_BOOL_LITERAL_EXPR:
                 return self.evaluator.eval(child)
         return None
 
     def _walk_stmt(self, cursor, state: State) -> tuple[State, str]:
-        kind = cursor.kind
+        kind = _kind(cursor)
 
         if kind == ci.CursorKind.COMPOUND_STMT:
             for child in cursor.get_children():
@@ -1252,12 +1412,12 @@ class Analyzer:
 
         if kind == ci.CursorKind.DECL_STMT:
             for child in cursor.get_children():
-                if child.kind == ci.CursorKind.VAR_DECL:
+                if _kind(child) == ci.CursorKind.VAR_DECL:
                     init = next(
                         (
                             c
                             for c in child.get_children()
-                            if c.kind
+                            if _kind(c)
                             not in (
                                 ci.CursorKind.TYPE_REF,
                                 ci.CursorKind.TEMPLATE_REF,
@@ -1269,9 +1429,7 @@ class Analyzer:
                     if init is not None:
                         state = self._walk_expr(init, state)
                         canon, value = self.canon.canonical(init)
-                        tokens = "".join(t.spelling for t in child.get_tokens())
-                        is_const = "constexpr" in tokens or re.search(r"\bconst\b", tokens) is not None
-                        self.canon.bind(child.spelling, canon if is_const else None)
+                        self.canon.bind(child.spelling, canon if _decl_is_const(child) else None)
                     else:
                         self.canon.bind(child.spelling, None)
                 else:
@@ -1331,7 +1489,7 @@ class Analyzer:
             body = children[1] if len(children) > 1 else None
             if body is None:
                 return state, Flow.NORMAL
-            cases = [c for c in body.get_children() if c.kind in (ci.CursorKind.CASE_STMT, ci.CursorKind.DEFAULT_STMT)]
+            cases = [c for c in body.get_children() if _kind(c) in (ci.CursorKind.CASE_STMT, ci.CursorKind.DEFAULT_STMT)]
             if not cases:
                 return self._walk_stmt(body, state)
             merged = None
@@ -1366,7 +1524,7 @@ class Analyzer:
             ci.CursorKind.NULL_STMT,
         ):
             for child in cursor.get_children():
-                kind_c = child.kind
+                kind_c = _kind(child)
                 if kind_c in (
                     ci.CursorKind.COMPOUND_STMT,
                     ci.CursorKind.IF_STMT,
@@ -1391,7 +1549,7 @@ class Analyzer:
 
     def _walk_loop(self, cursor, state: State) -> tuple[State, str]:
         children = list(cursor.get_children())
-        kind = cursor.kind
+        kind = _kind(cursor)
         loop_vars: set[str] = set()
         init_child = None
         cond_child = None
@@ -1400,12 +1558,12 @@ class Analyzer:
 
         if kind == ci.CursorKind.FOR_STMT:
             rest = list(children)
-            if rest and rest[0].kind == ci.CursorKind.DECL_STMT:
+            if rest and _kind(rest[0]) == ci.CursorKind.DECL_STMT:
                 init_child = rest.pop(0)
                 for d in init_child.get_children():
-                    if d.kind == ci.CursorKind.VAR_DECL:
+                    if _kind(d) == ci.CursorKind.VAR_DECL:
                         loop_vars.add(d.spelling)
-            if rest and rest[0].kind not in (ci.CursorKind.COMPOUND_STMT,):
+            if rest and _kind(rest[0]) not in (ci.CursorKind.COMPOUND_STMT,):
                 cond_child = rest.pop(0)
             if len(rest) > 1:
                 inc_child = rest.pop(0)
@@ -1428,13 +1586,13 @@ class Analyzer:
             # The induction variable's first-iteration value is known even
             # though the variable is mutable; bind it so `if (x == 0)` resolves.
             for decl in init_child.get_children():
-                if decl.kind != ci.CursorKind.VAR_DECL:
+                if _kind(decl) != ci.CursorKind.VAR_DECL:
                     continue
                 initializer = next(
                     (
                         c
                         for c in decl.get_children()
-                        if c.kind
+                        if _kind(c)
                         not in (
                             ci.CursorKind.TYPE_REF,
                             ci.CursorKind.TEMPLATE_REF,
@@ -1479,6 +1637,15 @@ class Analyzer:
     def _merge(self, a: State, b: State) -> State:
         out = State()
         out.unknown = a.unknown or b.unknown
+        if a.format is not None and b.format is not None:
+            if (a.format.srca, a.format.srcb) == (b.format.srca, b.format.srcb):
+                out.format = a.format.clone()
+        elif a.format is None and b.format is None:
+            out.format = None
+        else:
+            # One path has reconfigured formats and the other has not: the
+            # state is unknown, never guess a mismatch.
+            out.format = None
         for exu in ("Unpack", "Fpu", "Pack"):
             ra = a.seated.get(exu)
             rb = b.seated.get(exu)
@@ -1522,7 +1689,7 @@ class Analyzer:
         except Exception:
             n = -1
         for i in range(max(0, n)):
-            kind = ref.get_template_argument_kind(i)
+            kind = _template_arg_kind(ref, i)
             if kind == ci.TemplateArgumentKind.INTEGRAL:
                 value = ref.get_template_argument_unsigned_value(i)
                 if value is None:
@@ -1580,6 +1747,8 @@ class Analyzer:
         name = ref.spelling
         if not name:
             return state
+
+        self._track_format_state(name, call, ref, state)
 
         # Deprecated functions are reported even when we stop at the rule table.
         # Init-style deprecations keep the historical ``deprecated-init`` rule;
@@ -1653,8 +1822,12 @@ class Analyzer:
         is_llk_api = name.startswith(LLK_API_PREFIX) and in_surface
 
         if body is not None and in_surface:
-            params = [c for c in body.get_children() if c.kind == ci.CursorKind.PARM_DECL]
+            params = [c for c in body.get_children() if _kind(c) == ci.CursorKind.PARM_DECL]
             args = list(call.get_arguments())
+            # libclang includes the implicit functor/lambda object as the first
+            # argument of a C++ operator() call; it is not a function parameter.
+            if ref.spelling == "operator()" and len(args) == len(params) + 1:
+                args = args[1:]
             bindings: dict[str, Optional[str]] = {}
 
             # Non-type template parameters are compile-time values; binding them
@@ -1667,7 +1840,7 @@ class Analyzer:
             for i, tp_name in enumerate(tparam_names):
                 if i >= nta or nta < 0:
                     break
-                kind = ref.get_template_argument_kind(i)
+                kind = _template_arg_kind(ref, i)
                 if kind == ci.TemplateArgumentKind.INTEGRAL:
                     bindings[tp_name] = "#" + str(ref.get_template_argument_unsigned_value(i))
                 elif kind == ci.TemplateArgumentKind.TYPE:
@@ -1701,9 +1874,9 @@ class Analyzer:
         deprecated_kind = getattr(ci.CursorKind, "DEPRECATED_ATTR", None)
         try:
             for child in ref.get_children():
-                if deprecated_kind is not None and child.kind == deprecated_kind:
+                if deprecated_kind is not None and _kind(child) == deprecated_kind:
                     return True
-                if child.kind == ci.CursorKind.UNEXPOSED_ATTR:
+                if _kind(child) == ci.CursorKind.UNEXPOSED_ATTR:
                     tokens = [t.spelling for t in child.get_tokens()]
                     if child.spelling == "deprecated" or (tokens and tokens[0] == "deprecated"):
                         return True
@@ -1835,6 +2008,9 @@ class Analyzer:
         template = self._template_args(ref)
         args, values = self._canon_args(call, None)
         file, line, col = self._record_site(call)
+
+        if op.format_operands is not None:
+            self._check_format_operands(name, op, args, file, line, col, state)
 
         if op.additive:
             records = state.sfpu.get(op.id, [])
@@ -2032,6 +2208,110 @@ class Analyzer:
                 state.seated[op.exu] = None
         state.armed.pop(op.id, None)
 
+    def _track_format_state(self, name: str, call, ref, state: State):
+        """Remember which CB operands the last unpack format reconfig configured."""
+        if self.thread != "UNPACK":
+            return
+        if name not in (
+            "llk_unpack_reconfig_data_format",
+            "llk_unpack_reconfig_data_format_srca",
+            "llk_unpack_reconfig_data_format_srcb",
+        ):
+            return
+        args, _values = self._canon_args(call, None)
+        srca = state.format.srca if state.format is not None else None
+        srcb = state.format.srcb if state.format is not None else None
+        if name == "llk_unpack_reconfig_data_format":
+            if len(args) >= 4:
+                srca, srcb = args[1], args[3]
+            elif len(args) >= 2:
+                srca, srcb = args[0], args[1]
+        elif name.endswith("_srca"):
+            if len(args) >= 2:
+                srca = args[1]
+            elif len(args) == 1:
+                srca = args[0]
+        elif name.endswith("_srcb"):
+            if len(args) >= 2:
+                srcb = args[1]
+            elif len(args) == 1:
+                srcb = args[0]
+        if not srca and not srcb:
+            return
+        file, line, col = self._record_site(call)
+        state.format = FormatRecord(
+            function=name,
+            file=file,
+            line=line,
+            column=col,
+            srca=srca,
+            srcb=srcb,
+        )
+
+    def _check_format_operands(
+        self,
+        name: str,
+        op: OperationRule,
+        args: tuple[str, ...],
+        file: str,
+        line: int,
+        col: int,
+        state: State,
+    ):
+        """Check the last unpack format reconfig against the operation's operand order."""
+        fmt = state.format
+        spec = op.format_operands
+        if fmt is None or spec is None or state.unknown:
+            return
+        expected_a = args[spec.srca] if spec.srca is not None and spec.srca < len(args) else None
+        expected_b = args[spec.srcb] if spec.srcb is not None and spec.srcb < len(args) else None
+        if expected_a is None and expected_b is None:
+            return
+        if fmt.srca is None or fmt.srcb is None or expected_a is None or expected_b is None:
+            return
+        cfg_a = _strip_outer_parens(fmt.srca)
+        cfg_b = _strip_outer_parens(fmt.srcb)
+        exp_a = _strip_outer_parens(expected_a)
+        exp_b = _strip_outer_parens(expected_b)
+        # The compile-time descriptors do not expose the per-CB data formats,
+        # so a same-format CB alias switch (only one side different) is not
+        # provably wrong.  Report the well-defined swapped-order bug tracked by
+        # #39199/#39945, where the configured SrcA/SrcB pair is the reverse of
+        # the operation's expected operand pair.
+        if not (cfg_a != exp_a and cfg_b != exp_b and cfg_a == exp_b and cfg_b == exp_a):
+            return
+        bad = [
+            f"SrcA configured for '{fmt.srca}' but '{name}' uses '{expected_a}'",
+            f"SrcB configured for '{fmt.srcb}' but '{name}' uses '{expected_b}'",
+        ]
+        self._add(
+            Finding(
+                rule="operand-format-mismatch",
+                severity="error",
+                file=file,
+                line=line,
+                column=col,
+                thread=self.thread,
+                arch=self.arch,
+                op=op.id,
+                message=(
+                    f"'{name}' operand formats do not match the last reconfiguration "
+                    f"'{fmt.function}' at line {fmt.line}: " + "; ".join(bad)
+                ),
+                earlier=f"{fmt.site} ({fmt.function})",
+                citation=(
+                    "docs/source/tt-metalium/tools/llk_asserts.rst (operand order, #39945); "
+                    "issue #39199"
+                ),
+                detail={
+                    "configured_srca": fmt.srca,
+                    "configured_srcb": fmt.srcb,
+                    "expected_srca": expected_a,
+                    "expected_srcb": expected_b,
+                },
+            )
+        )
+
     def _invalidate(self, exu: str, fn: str, loc: tuple[str, int, int], state: State):
         candidates = []
         record = state.seated.get(exu)
@@ -2078,7 +2358,7 @@ class Analyzer:
                 for trigger_idx, required_idx in rule.require_args:
                     if trigger_idx >= len(args) or required_idx >= len(record.args):
                         continue
-                    if args[trigger_idx] != record.args[required_idx]:
+                    if _strip_outer_parens(args[trigger_idx]) != _strip_outer_parens(record.args[required_idx]):
                         bad = (
                             f"the required init uses '{record.args[required_idx]}', "
                             f"not the operation's '{args[trigger_idx]}' operand"
@@ -2172,7 +2452,7 @@ def _find_sfpi(explicit: Optional[str]) -> Optional[Path]:
     return None
 
 
-def _sfpi_include_flags(sfpi: Path) -> list[str]:
+def _sfpi_include_flags(sfpi: Path, arch: str = "wormhole_b0") -> list[str]:
     compiler = sfpi / "compiler"
     versions = []
     gcc_dir = compiler / "lib" / "gcc" / "riscv-tt-elf"
@@ -2183,13 +2463,22 @@ def _sfpi_include_flags(sfpi: Path) -> list[str]:
         )
     ver = versions[-1] if versions else ""
     cxx = compiler / "riscv-tt-elf" / "include" / "c++" / ver if ver else None
+    multilib = {"wormhole_b0": "wh-ilp32", "blackhole": "bh-ilp32"}.get(arch, "wh-ilp32")
+    gcc_inc = gcc_dir / ver / "include" if ver else None
+    gcc_inc_fixed = gcc_dir / ver / "include-fixed" if ver else None
     flags = ["-nostdinc++", "-nostdinc"]
+    # C++ wrapper headers use #include_next to reach the C library.  The
+    # C++ dirs must therefore precede the C/newlib dir in the search list, as
+    # GCC's own search order does; otherwise <cstdlib>/<cstdint> stop at the
+    # wrapper and report 'stdlib.h' file not found.
     for path in (
-        gcc_dir / ver / "include" if ver else None,
-        compiler / "riscv-tt-elf" / "include",
         cxx,
+        cxx / "riscv-tt-elf" / multilib if cxx else None,
         cxx / "riscv-tt-elf" if cxx else None,
-        cxx / "riscv-tt-elf" / "wh-ilp32" if cxx else None,
+        cxx / "backward" if cxx else None,
+        gcc_inc,
+        gcc_inc_fixed,
+        compiler / "riscv-tt-elf" / "include",
         sfpi / "include",
     ):
         if path is not None and path.is_dir():
@@ -2258,7 +2547,7 @@ def synth_args(source: str, arch: str, thread: str, sfpi: Path, extra_defines: I
         "-U__UINT_LEAST32_TYPE__",
         "-D__UINT_LEAST32_TYPE__=long unsigned int",
     ]
-    args += _sfpi_include_flags(sfpi)
+    args += _sfpi_include_flags(sfpi, arch)
     args += _arch_include_flags(arch)
     args += [
         "-D" + info["define"],
@@ -2279,7 +2568,8 @@ def synth_args(source: str, arch: str, thread: str, sfpi: Path, extra_defines: I
         "-DNOC_INDEX=0",
         "-DNOC_MODE=0",
         "-DDATA_FORMATS_DEFINED=1",
-        "-DKERNEL_COMPILE_TIME_ARGS=1,1,1,1,1,1,1,1",
+        "-DCOMPUTE_API_ORDER_SYNTHETIC_CT_ARGS=1",
+        "-DKERNEL_COMPILE_TIME_ARGS=" + ",".join(["1"] * 64),
         "-include",
         str(PRELUDE_PATH),
     ]
@@ -2439,7 +2729,7 @@ def _absolutize_args(args: list[str], cwd: str) -> list[str]:
     return out
 
 
-def analyze_entry(entry: dict, table: RuleTable, cfg) -> tuple[Optional[Analyzer], Optional[str]]:
+def analyze_entry(entry: dict, table: RuleTable, cfg, max_paths: int = 24) -> tuple[Optional[Analyzer], Optional[str]]:
     src = _entry_source(entry)
     if not os.path.isfile(src):
         return None, f"source not found: {src}"
@@ -2456,11 +2746,6 @@ def analyze_entry(entry: dict, table: RuleTable, cfg) -> tuple[Optional[Analyzer
     # instantiated before vUInt is complete), while the device build itself is
     # unaffected.  The first -isystem wins.
     analysis_sfpi = _find_sfpi(cfg.sfpi)
-    if analysis_sfpi is not None:
-        args = _sfpi_include_flags(analysis_sfpi) + args
-    # Clang diagnostics are not the product here; keep parsing past SFPI's
-    # analysis-only header quirks and suppress GCC-only warning spellings.
-    args = ["-w", "-ferror-limit=0", "-include", str(HERE / "compute_api_order_sfpi_compat.h")] + args
     arch, thread = detect_from_args(args, src)
     arch = cfg.arch or arch
     thread = cfg.thread or thread
@@ -2468,6 +2753,21 @@ def analyze_entry(entry: dict, table: RuleTable, cfg) -> tuple[Optional[Analyzer
         return None, "cannot determine arch/thread from compile flags"
     if arch not in ARCHES:
         return None, f"unsupported arch: {arch}"
+    if analysis_sfpi is not None:
+        args = _sfpi_include_flags(analysis_sfpi, arch) + args
+    # Clang diagnostics are not the product here; keep parsing past SFPI's
+    # analysis-only header quirks and suppress GCC-only warning spellings.
+    # The parse-only prelude supplies the generated descriptor/constants for
+    # captured TUs as well as synthesized ones.  Check whether the caller's
+    # arguments already carry it before adding the compat include (otherwise
+    # the -include check below always sees our own compat flag).
+    has_prelude = any(
+        a == "-include"
+        and i + 1 < len(args)
+        and os.path.abspath(args[i + 1]) == os.path.abspath(str(PRELUDE_PATH))
+        for i, a in enumerate(args)
+    )
+    args = ["-w", "-ferror-limit=0", "-include", str(HERE / "compute_api_order_sfpi_compat.h")] + args
     # Make the flags self-consistent with the selected thread/arch.
     clean = []
     i = 0
@@ -2490,11 +2790,11 @@ def analyze_entry(entry: dict, table: RuleTable, cfg) -> tuple[Optional[Analyzer
         "-DPROGRAMMABLE_CORE_TYPE=1",
         "-DNAMESPACE=chlkc_" + thread.lower(),
     ]
-    if not any(a == "-include" for a in args):
+    if not has_prelude:
         args += ["-include", str(PRELUDE_PATH)]
     try:
         analyzer = Analyzer(args, thread, arch, table, src)
-        analyzer.analyze_paths()
+        analyzer.analyze_paths(max_paths=max_paths)
     except Exception as exc:  # noqa: BLE001 - report a hole, keep the corpus going
         return None, f"{type(exc).__name__}: {exc}"
     return analyzer, None

@@ -122,12 +122,39 @@ def _sfpi_root():
     return _SFPI_CACHE
 
 
-def _run_one(task, sfpi_root=None, max_paths=24):
+def _task_meta(task):
+    """Return (arch, thread, source) for a synthesized or captured-entry task."""
+    if len(task) == 4 and task[0] == "entry":
+        _kind, arch, thread, entry = task
+        cc = _checker()
+        return arch, thread, cc._entry_source(entry)
     arch, thread, src = task
+    return arch, thread, src
+
+
+def _run_one(task, sfpi_root=None, max_paths=24):
     cc = _checker()
     sfpi = Path(sfpi_root) if sfpi_root else _sfpi_root()
     if sfpi is None:
+        arch, thread, src = _task_meta(task)
         return src, arch, thread, [], {}, "SFPI headers not found"
+    if len(task) == 4 and task[0] == "entry":
+        _kind, arch, thread, entry = task
+        cfg = type("AnalysisCfg", (), {})()
+        cfg.sfpi = str(sfpi)
+        cfg.arch = arch
+        cfg.thread = thread
+        try:
+            analyzer, error = cc.analyze_entry(entry, _table(arch), cfg, max_paths=max_paths)
+        except Exception as exc:  # noqa: BLE001
+            return cc._entry_source(entry), arch, thread, [], {}, f"{type(exc).__name__}: {exc}"
+        if analyzer is None:
+            return cc._entry_source(entry), arch, thread, [], {}, error
+        return cc._entry_source(entry), arch, thread, [f.as_json() for f in analyzer.findings], {
+            "entry": analyzer._entry_name,
+            "parse_errors": len(analyzer.parse_errors),
+        }, None
+    arch, thread, src = task
     args = cc.synth_args(src, arch, thread, sfpi)
     try:
         analyzer = cc.Analyzer(args, thread, arch, _table(arch), src)
@@ -166,7 +193,8 @@ def _worker_main(conn, sfpi_root, unit_timeout, max_tasks, max_paths):
             try:
                 result = _run_one(task, sfpi_root, max_paths)
             except Exception as exc:  # noqa: BLE001
-                result = (task[2], task[0], task[1], [], {}, f"{type(exc).__name__}: {exc}")
+                arch, thread, src = _task_meta(task)
+                result = (src, arch, thread, [], {}, f"{type(exc).__name__}: {exc}")
             finally:
                 if unit_timeout:
                     signal.setitimer(signal.ITIMER_REAL, 0)
@@ -233,11 +261,12 @@ def _run_pool(tasks, jobs, sfpi_root, unit_timeout, max_tasks, max_paths, start_
             try:
                 worker["conn"].send(task)
             except (BrokenPipeError, EOFError, OSError):
+                arch, thread, src = _task_meta(task)
                 holes.append(
                     {
-                        "file": task[2],
-                        "arch": task[0],
-                        "thread": task[1],
+                        "file": src,
+                        "arch": arch,
+                        "thread": thread,
                         "error": "worker pipe closed before the task started",
                     }
                 )
@@ -256,7 +285,8 @@ def _run_pool(tasks, jobs, sfpi_root, unit_timeout, max_tasks, max_paths, start_
         worker = workers.get(wid)
         if worker is not None and worker["task"] is not None:
             task = worker["task"]
-            holes.append({"file": task[2], "arch": task[0], "thread": task[1], "error": reason})
+            arch, thread, src = _task_meta(task)
+            holes.append({"file": src, "arch": arch, "thread": thread, "error": reason})
         retire(wid)
         if pending:
             assign(spawn())
@@ -359,9 +389,9 @@ def main(argv=None) -> int:
             arch, thread = cc.detect_from_args(entry.get("arguments", []), entry.get("file", ""))
             if arch is None:
                 for a in arches:
-                    tasks.append((a, thread or "MATH", cc._entry_source(entry)))
+                    tasks.append(("entry", a, thread or "MATH", entry))
             else:
-                tasks.append((arch, thread or "MATH", cc._entry_source(entry)))
+                tasks.append(("entry", arch, thread or "MATH", entry))
 
     if args.from_json:
         pass

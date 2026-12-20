@@ -49,6 +49,10 @@ def _load_checker():
 
 
 def _sfpi():
+    for env in ("TT_METAL_SFPI_ROOT", "SFPI_ROOT", "TT_METAL_SFPI_PATH"):
+        value = os.environ.get(env)
+        if value and (Path(value) / "include" / "sfpi.h").is_file():
+            return Path(value)
     for p in SFPI_CANDIDATES:
         if (p / "include" / "sfpi.h").is_file():
             return p
@@ -73,6 +77,76 @@ def analyze(checker, fixture: Path, arch: str, thread: str) -> list:
     return analyzer.findings
 
 
+def _captured_sfpi_entry(checker, sfpi: Path, fixture: Path, arch: str, thread: str) -> dict:
+    """Build a captured SFPI g++ compile command for one fixture."""
+    compiler = sfpi / "compiler" / "bin" / "riscv-tt-elf-g++"
+    if not compiler.is_file():
+        pytest.skip("SFPI g++ not present")
+    per_thread = {
+        "UNPACK": (
+            "-DTRISC_UNPACK=1",
+            "-DUCK_CHLKC_UNPACK",
+            "-DCOMPILE_FOR_TRISC=0",
+            "-DPROCESSOR_INDEX=2",
+            "-DNAMESPACE=chlkc_unpack",
+        ),
+        "MATH": (
+            "-DTRISC_MATH=1",
+            "-DUCK_CHLKC_MATH",
+            "-DCOMPILE_FOR_TRISC=1",
+            "-DPROCESSOR_INDEX=3",
+            "-DNAMESPACE=chlkc_math",
+        ),
+        "PACK": (
+            "-DTRISC_PACK=1",
+            "-DUCK_CHLKC_PACK",
+            "-DCOMPILE_FOR_TRISC=2",
+            "-DPROCESSOR_INDEX=4",
+            "-DNAMESPACE=chlkc_pack",
+        ),
+    }[thread]
+    if arch == "wormhole_b0":
+        cpu, arch_define, dram, l1 = "tt-wh-tensix", "ARCH_WORMHOLE", 12, 64
+    else:
+        cpu, arch_define, dram, l1 = "tt-bh-tensix", "ARCH_BLACKHOLE", 8, 140
+    argv = [
+        str(compiler),
+        "-O3",
+        "-std=c++17",
+        "-ftt-nttp",
+        "-ftt-constinit",
+        "-ftt-consteval",
+        "-ftt-no-dyninit",
+        "-flto=1",
+        "-flto-partition=one",
+        "-ffast-math",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-g",
+        "-c",
+        "-o",
+        str(fixture) + ".o",
+        *per_thread,
+        "-mcpu=" + cpu,
+        "-DTENSIX_FIRMWARE",
+        "-DLOCAL_MEM_EN=0",
+        "-DROUTING_FW_ENABLED",
+        "-DDISABLE_SFPLOADMACRO",
+        "-D" + arch_define,
+        "-DPROGRAMMABLE_CORE_TYPE=0",
+        "-DKERNEL_BUILD",
+        "-DDATA_FORMATS_DEFINED=1",
+        f"-DNUM_DRAM_BANKS={dram}",
+        f"-DNUM_L1_BANKS={l1}",
+        "-DPCIE_NOC_X=0",
+        "-DPCIE_NOC_Y=3",
+        "-DKERNEL_COMPILE_TIME_ARGS=1,1,1,1,1,1,1,1",
+    ]
+    argv += checker._arch_include_flags(arch)
+    argv += [f"-I{sfpi / 'include'}", str(fixture)]
+    return {"directory": str(REPO), "file": str(fixture), "arguments": argv}
+
+
 CASES = [
     # (fixture, arch, thread, expected rule counts)
     ("ok_binary.cpp", "wormhole_b0", "MATH", {}),
@@ -89,13 +163,25 @@ CASES = [
     ("ok_tilize.cpp", "wormhole_b0", "UNPACK", {}),
     ("missing_tilize_uninit.cpp", "wormhole_b0", "UNPACK", {"missing-uninit": 1}),
     ("missing_tilize_uninit.cpp", "wormhole_b0", "PACK", {"missing-uninit": 1}),
-    ("reconfig_after_tilize_init.cpp", "wormhole_b0", "PACK", {"wrong-init": 1}),
+    # #61146 is Blackhole-only: Wormhole's stride setup has no pack mode.
+    ("reconfig_after_tilize_init.cpp", "wormhole_b0", "PACK", {}),
+    ("history_59276_transpose_init.cpp", "wormhole_b0", "UNPACK", {}),
+    ("history_59276_transpose_init.cpp", "wormhole_b0", "MATH", {}),
+    ("history_59276_unpack_a_mismatch.cpp", "wormhole_b0", "UNPACK", {"init-arg-mismatch": 1}),
+    ("history_39199_reconfig_order_mismatch.cpp", "wormhole_b0", "UNPACK", {"operand-format-mismatch": 1}),
+    ("history_39199_reconfig_order_ok.cpp", "wormhole_b0", "UNPACK", {}),
+    ("operand_format_binary_mismatch.cpp", "wormhole_b0", "UNPACK", {"operand-format-mismatch": 1}),
+    ("operand_format_binary_ok.cpp", "wormhole_b0", "UNPACK", {}),
+    ("operand_format_conditional_lambda_ok.cpp", "wormhole_b0", "UNPACK", {}),
+    ("macro_local_const.cpp", "wormhole_b0", "UNPACK", {}),
+    ("compile_time_args.cpp", "wormhole_b0", "UNPACK", {}),
     ("ok_bcast.cpp", "wormhole_b0", "UNPACK", {}),
     ("ok_bcast.cpp", "wormhole_b0", "MATH", {}),
     ("missing_bcast_uninit.cpp", "wormhole_b0", "UNPACK", {"missing-uninit": 1}),
     ("missing_bcast_uninit.cpp", "wormhole_b0", "MATH", {"missing-uninit": 1}),
     ("missing_pack_untilize_uninit.cpp", "wormhole_b0", "PACK", {"missing-uninit": 1}),
-    ("deprecated_untilize_init.cpp", "wormhole_b0", "MATH", {"deprecated-init": 1, "deprecated-api": 1}),
+    ("deprecated_copy_dest_values.cpp", "wormhole_b0", "MATH", {"deprecated-api": 1}),
+    ("deprecated_local_init.cpp", "wormhole_b0", "MATH", {"deprecated-init": 1}),
     ("legacy_reg_api.cpp", "wormhole_b0", "MATH", {"deprecated-api": 2}),
     ("unpack_config_mismatch.cpp", "wormhole_b0", "UNPACK", {"init-arg-mismatch": 1}),
     ("loop_invariant_init.cpp", "wormhole_b0", "MATH", {"loop-invariant-init": 1}),
@@ -109,10 +195,21 @@ CASES = [
     ("missing_tilize_uninit.cpp", "blackhole", "UNPACK", {"missing-uninit": 1}),
     ("missing_tilize_uninit.cpp", "blackhole", "PACK", {"missing-uninit": 1}),
     ("reconfig_after_tilize_init.cpp", "blackhole", "PACK", {"wrong-init": 1}),
+    ("history_59276_transpose_init.cpp", "blackhole", "UNPACK", {}),
+    ("history_59276_transpose_init.cpp", "blackhole", "MATH", {}),
+    ("history_59276_unpack_a_mismatch.cpp", "blackhole", "UNPACK", {"init-arg-mismatch": 1}),
+    ("history_39199_reconfig_order_mismatch.cpp", "blackhole", "UNPACK", {"operand-format-mismatch": 1}),
+    ("history_39199_reconfig_order_ok.cpp", "blackhole", "UNPACK", {}),
+    ("operand_format_binary_mismatch.cpp", "blackhole", "UNPACK", {"operand-format-mismatch": 1}),
+    ("operand_format_binary_ok.cpp", "blackhole", "UNPACK", {}),
+    ("operand_format_conditional_lambda_ok.cpp", "blackhole", "UNPACK", {}),
+    ("macro_local_const.cpp", "blackhole", "UNPACK", {}),
+    ("compile_time_args.cpp", "blackhole", "UNPACK", {}),
     ("ok_bcast.cpp", "blackhole", "UNPACK", {}),
     ("missing_bcast_uninit.cpp", "blackhole", "MATH", {"missing-uninit": 1}),
     ("missing_pack_untilize_uninit.cpp", "blackhole", "PACK", {"missing-uninit": 1}),
-    ("deprecated_untilize_init.cpp", "blackhole", "MATH", {"deprecated-init": 1, "deprecated-api": 1}),
+    ("deprecated_copy_dest_values.cpp", "blackhole", "MATH", {"deprecated-api": 1}),
+    ("deprecated_local_init.cpp", "blackhole", "MATH", {"deprecated-init": 1}),
     ("legacy_reg_api.cpp", "blackhole", "MATH", {"deprecated-api": 2}),
     ("unpack_config_mismatch.cpp", "blackhole", "UNPACK", {"init-arg-mismatch": 1}),
     ("loop_invariant_init.cpp", "blackhole", "MATH", {"loop-invariant-init": 1}),
@@ -142,14 +239,18 @@ def test_blackhole_fast_tilize_fallback_has_no_false_positives(checker):
 
 
 def test_legacy_deprecated_calls_are_reported(checker):
-    """acquire_dst/release_dst are deprecated but are not init functions."""
-    kernel = REPO / "tests/tt_metal/tt_metal/test_kernels/compute/dfb_c2_pipeline_2_0.cpp"
+    """A real kernel calling the deprecated copy_dest_values overload is reported."""
+    kernel = (
+        REPO
+        / "ttnn/cpp/ttnn/operations/experimental/deepseek/moe/moe_gate_mm/device/kernels/compute.cpp"
+    )
     if not kernel.is_file():
-        pytest.skip("dfb legacy test kernel is not present")
+        pytest.skip("moe_gate_mm kernel is not present")
     findings = analyze(checker, kernel, "wormhole_b0", "MATH")
     deprecated = [f for f in findings if f.rule == "deprecated-api"]
-    assert {f.op for f in deprecated} == {"acquire_dst", "release_dst"}
-    assert len(deprecated) >= 4, "\n".join(str(f) for f in findings)
+    assert any(f.op == "copy_dest_values" for f in deprecated), "\n".join(
+        str(f) for f in findings
+    )
 
 
 def _find_call(cursor, name):
@@ -187,6 +288,51 @@ def test_helper_local_constexpr_reduce_path_has_no_false_positive(checker):
         findings = analyze(checker, kernel, arch, "MATH")
         wrong = [f for f in findings if f.rule == "wrong-init"]
         assert not wrong, "\n".join(str(f) for f in wrong)
+
+
+def test_61146_is_blackhole_only(checker):
+    """Wormhole has no Tilize stride mode, so pack_reconfig after tilize_init is safe."""
+    for arch, expected in (("wormhole_b0", 0), ("blackhole", 1)):
+        findings = analyze(checker, FIXTURES / "reconfig_after_tilize_init.cpp", arch, "PACK")
+        wrong = [f for f in findings if f.rule == "wrong-init"]
+        assert len(wrong) == expected, (arch, [str(f) for f in findings])
+
+
+def test_operand_format_mismatch_pair(checker):
+    """#39199 / llk_asserts.rst: reconfig_data_format order must match matmul sources."""
+    for arch in ("wormhole_b0", "blackhole"):
+        bad = analyze(checker, FIXTURES / "history_39199_reconfig_order_mismatch.cpp", arch, "UNPACK")
+        assert [f.rule for f in bad].count("operand-format-mismatch") == 1, [str(f) for f in bad]
+        ok = analyze(checker, FIXTURES / "history_39199_reconfig_order_ok.cpp", arch, "UNPACK")
+        assert not ok, [str(f) for f in ok]
+
+
+def test_prelude_exposes_compile_time_args(checker):
+    """Compute-only kernels see get_compile_time_arg_val and high arg indices resolve."""
+    kernel = FIXTURES / "compile_time_args.cpp"
+    for arch in ("wormhole_b0", "blackhole"):
+        table = checker.RuleTable.load(arch)
+        args = checker.synth_args(str(kernel), arch, "UNPACK", _sfpi())
+        analyzer = checker.Analyzer(args, "UNPACK", arch, table, str(kernel))
+        undeclared = [
+            d for d in analyzer.parse_errors if "get_compile_time_arg_val" in str(getattr(d, "spelling", d))
+        ]
+        assert not undeclared, (arch, [str(d) for d in undeclared])
+        analyzer.analyze_paths()
+        assert not analyzer.findings, (arch, [str(f) for f in analyzer.findings])
+
+
+def test_tt_kernel_entry_across_arches_and_threads(checker):
+    """A dedicated TT_KERNEL entry is found on WH/BH and all three threads."""
+    kernel = FIXTURES / "tt_kernel_entry.cpp"
+    for arch in ("wormhole_b0", "blackhole"):
+        table = checker.RuleTable.load(arch)
+        for thread in ("UNPACK", "MATH", "PACK"):
+            args = checker.synth_args(str(kernel), arch, thread, _sfpi())
+            analyzer = checker.Analyzer(args, thread, arch, table, str(kernel))
+            analyzer.analyze_paths()
+            assert analyzer._entry_name == "compute", (arch, thread, analyzer._entry_name)
+            assert not analyzer.findings, (arch, thread, [str(f) for f in analyzer.findings])
 
 
 def test_every_finding_names_the_earlier_call(checker):
@@ -333,6 +479,46 @@ def test_cli_compile_db(checker, tmp_path):
     payload = json.loads(out.read_text())
     assert payload["summary"]["by_rule"] == {"missing-init": 1}
     assert payload["units"] and payload["units"][0]["thread"] == "MATH"
+
+
+def test_captured_log_and_compile_db_replay_prelude(checker, tmp_path):
+    """Captured SFPI commands replay with the parse prelude and real flags."""
+    sfpi = _sfpi()
+    fixture = FIXTURES / "history_39199_reconfig_order_mismatch.cpp"
+    entry = _captured_sfpi_entry(checker, sfpi, fixture, "wormhole_b0", "UNPACK")
+    log = tmp_path / "build.log"
+    log.write_text("    g++ compile cmd: " + " ".join(entry["arguments"]) + " (build.cpp:883)\n")
+    db = tmp_path / "compile_commands.json"
+    db.write_text(json.dumps([entry]))
+    assert len(checker.entries_from_log(log)) == 1
+    for name, mode in (("log", ["--log", str(log)]), ("db", ["--compile-db", str(db)])):
+        out = tmp_path / f"{name}.json"
+        rc = checker.main([*mode, "--sfpi", str(sfpi), "--format", "json", "--output", str(out)])
+        assert rc == 0
+        payload = json.loads(out.read_text())
+        assert not payload["holes"], payload["holes"]
+        assert payload["summary"]["by_rule"] == {"operand-format-mismatch": 1}
+        assert payload["units"][0]["arch"] == "wormhole_b0"
+        assert payload["units"][0]["thread"] == "UNPACK"
+
+
+def test_corpus_runner_replays_captured_entry_arguments(checker, tmp_path):
+    """The corpus runner must analyse captured entries with their own flags."""
+    spec = importlib.util.spec_from_file_location(
+        "run_compute_api_order_corpus", INFRA / "run_compute_api_order_corpus.py"
+    )
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    sfpi = _sfpi()
+    fixture = FIXTURES / "missing_sfpu_init.cpp"
+    entry = _captured_sfpi_entry(checker, sfpi, fixture, "blackhole", "MATH")
+    path, arch, thread, fjson, meta, error = runner._run_one(
+        ("entry", "blackhole", "MATH", entry), str(sfpi), max_paths=4
+    )
+    assert error is None, error
+    assert (path, arch, thread) == (str(fixture), "blackhole", "MATH")
+    assert [f["rule"] for f in fjson] == ["missing-init"]
+    assert meta["entry"] == "kernel_main"
 
 
 def test_cli_log_entry_translation(checker, tmp_path):

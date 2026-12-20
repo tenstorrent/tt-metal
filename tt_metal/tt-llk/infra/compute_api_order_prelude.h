@@ -103,6 +103,29 @@ constexpr uint8_t unpack_num_faces_c_dim[32] = {
 
 #include "api/compute/common.h"
 #include "internal/risc_attribs.h"
+#include "api/compile_time_args.h"
+// Expose get_compile_time_arg_val as a real constexpr function over a plain
+// array rather than the stock wrapper around std::array.  The checker's small
+// constexpr evaluator can then fold kernel compile-time arguments (including
+// enum-indexed CB IDs) consistently instead of treating macro-expanded calls as
+// unknown or empty.
+#undef get_compile_time_arg_val
+#ifdef COMPUTE_API_ORDER_SYNTHETIC_CT_ARGS
+// Discovery uses the checker's all-ones synthetic compile-time arguments.
+// Keep them as source literals so the checker's constexpr evaluator can read
+// each initializer (macro-expanded literals from the command line carry no
+// token text in libclang).
+constexpr std::uint32_t compute_api_order_compile_time_args[] = {0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+#else
+constexpr std::uint32_t compute_api_order_compile_time_args[] = {0, KERNEL_COMPILE_TIME_ARGS};
+#endif
+constexpr std::uint32_t get_compile_time_arg_val(std::uint32_t arg_idx) {
+    return compute_api_order_compile_time_args[arg_idx + 1];
+}
+#ifndef KERNEL_COMPILE_TIME_ARG_MAP
+#include <string_view>
+constexpr std::uint32_t get_named_compile_time_arg_val(std::string_view) { return 1; }
+#endif
 #include "internal/firmware_common.h"
 #include "api/debug/waypoint.h"
 #include "api/debug/dprint.h"

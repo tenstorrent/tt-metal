@@ -85,6 +85,7 @@ operations:
     thread: UNPACK
     requires_uninit: false
     invalidated_by: []
+    format_operands: {srca: 0, srcb: 1}
     transitions:
       - init: llk_unpack_AB_init
         execute: [llk_unpack_AB]
@@ -99,12 +100,16 @@ operations:
     thread: UNPACK
     requires_uninit: false
     invalidated_by: []
+    # Matmul maps in0 (arg 0) to SrcB and in1 (arg 1) to SrcA.  A format
+    # reconfig in natural order swaps the per-source formats and trips the
+    # unpacker verification assert (#39199 / #39945).
+    format_operands: {srca: 1, srcb: 0}
     transitions:
       - init: llk_unpack_AB_matmul_init
         execute: [llk_unpack_AB_matmul]
         match:
           args: [[3, 4], [4, 5], [5, 6]]
-    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_unpack_AB_matmul_api.h:22 (init hook)
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_unpack_AB_matmul_api.h:22 (init hook); issue #39199
 
   - id: unpack.reduce
     compared_fields: [PoolType, ReduceDim]
@@ -320,9 +325,11 @@ operations:
         match: {}
     citation: tt_metal/hw/inc/api/compute/bcast.h:122 (unary_bcast_uninit)
 
-  # PACK-side tilize context: tilize_init arms the packer's tilize mode; a
-  # pack_reconfig_data_format in between breaks it even though it re-runs
-  # llk_pack_init (issue #61146).  Additive so it does not collide with pack.tile.
+  # PACK-side tilize context: tilize_init arms the packer's tilize mode on
+  # Blackhole, where a pack_reconfig_data_format in between resets the two-face
+  # tilize Z stride to Default (#61146).  Wormhole's stride setup has no mode
+  # toggle, so the same sequence is safe there.  Additive so it does not
+  # collide with pack.tile.
   - id: compute.tilize_pack
     sanitizer_operation: null
     exu: Pack
@@ -330,13 +337,15 @@ operations:
     requires_uninit: true
     additive: true
     descend: true
-    invalidated_by: [llk_pack_reconfig_data_format]
+    invalidated_by:
+      - function: llk_pack_reconfig_data_format
+        architectures: [blackhole]
     transitions:
       - init: tilize_init
         execute: [tilize_block]
         uninit: [tilize_uninit]
         match: {}
-    citation: tt_metal/hw/inc/api/compute/tilize.h:51; issue #61146 (pack_reconfig_data_format after tilize_init corrupts output)
+    citation: tt_metal/hw/inc/api/compute/tilize.h:51; issue #61146 (Blackhole only: pack_reconfig_data_format after tilize_init resets the Tilize Z stride)
 
   # -------------------------------------------------------------------- PACK
   - id: pack.tile

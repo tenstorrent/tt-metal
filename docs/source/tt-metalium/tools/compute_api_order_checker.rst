@@ -33,6 +33,10 @@ What it reports
      - an operation has no preceding matching init on some path
    * - ``init-arg-mismatch``
      - the init's compile-time arguments differ from the operation's
+   * - ``operand-format-mismatch``
+     - the last unpack format reconfiguration puts the operand formats on
+       different SrcA / SrcB operands than the operation expects (for example the
+       matmul mapping from issue #39199)
    * - ``wrong-init``
      - an init for a different operation (or a reconfiguration that invalidated the
        init) sits between the init and its operation, or a sequence postcondition
@@ -63,12 +67,38 @@ trigger init body, the checker verifies that a required operation was seated wit
 matching arguments.  For example, ``tilize_init(icb, block, ocb)`` must re-point
 the packer at ``ocb``; otherwise a previous operation's tile geometry is silently
 reused (issue #52175).  A reconfiguration that invalidates a seated init is the
-same mechanism in the other direction (issue #61146).
+same mechanism in the other direction.  The ``compute.tilize_pack`` rule models
+#61146 for Blackhole only: ``pack_reconfig_data_format`` resets the two-face
+Tilize Z stride on Blackhole, while Wormhole's stride setup has no mode toggle,
+so the same sequence is clean on Wormhole.  Architecture-specific invalidations
+are expressed in the rule table as ``{function, architectures}`` entries.
+
+The unpack format state is tracked independently of the init snapshots.  The
+last ``llk_unpack_reconfig_data_format*`` call records which operands were placed
+on SrcA and SrcB, and each operation can declare its ``format_operands`` mapping
+in the rule table.  Matmul maps ``arg1`` to SrcA and ``arg0`` to SrcB, whereas
+binary operations map ``arg0`` to SrcA and ``arg1`` to SrcB.  A subsequent
+execute whose SrcA / SrcB operands are the reverse of the last reconfigured
+pair is reported as ``operand-format-mismatch``; a one-sided alias switch is not
+reported because the compile-time operands do not carry per-CB format data.
+This catches the reversed ``reconfig_data_format(in0, in1)`` pattern fixed by
+#39945 / tracked by #39199; the opposite, correctly ordered pair is clean,
+including through compile-time conditionals, helper wrappers, lambdas, and
+repeated call sites.  The historical regression fixtures live next to the
+checker (``history_39199_reconfig_order_mismatch.cpp``,
+``history_39199_reconfig_order_ok.cpp``,
+``operand_format_binary_mismatch.cpp``, ``operand_format_binary_ok.cpp``,
+``operand_format_conditional_lambda_ok.cpp``, and
+``history_59276_transpose_init.cpp`` / ``history_59276_unpack_a_mismatch.cpp``).
 
 Helper-local ``constexpr`` predicates are folded from the function body when all
 of their template arguments are compile-time known.  This resolves paths such as
 ``constexpr bool is_sfpu = is_sfpu_reduce_path<...>()`` in the compute kernel
-library instead of assuming the unknown branch.
+library instead of assuming the unknown branch.  The analysis prelude supplies
+``get_compile_time_arg_val`` and ``get_named_compile_time_arg_val`` (up to 64
+positional arguments) so compute-only kernels resolve their CB IDs consistently;
+macro-expanded cursors whose libclang token stream is empty fall back to their
+source slice instead of collapsing to an empty operand.
 
 
 
@@ -94,6 +124,12 @@ headers.  The tt-metal build installs SFPI under ``runtime/sfpi``.
    TT_METAL_LOG_KERNELS_COMPILE_COMMANDS=1 TT_LOGGER_LEVEL=info <workload> 2>&1 | tee build.log
    python3 tt_metal/tt-llk/infra/check_compute_api_order.py --log build.log
 
+Captured commands are translated from SFPI ``g++`` to clang using their real
+flags, including the generated kernel descriptors, and the analysis prelude is
+injected even when the capture has its own PCH ``-include``.  Both ``--log`` and
+``--compile-db`` use this path; the corpus runner replays captured entries with
+the same per-entry arguments rather than re-synthesizing flags.
+
 Use ``--format json`` for machine-readable output and ``--output FILE`` to write
 the report.  ``--list-rules`` prints the operation table with citations.
 
@@ -101,11 +137,12 @@ The corpus runner aggregates findings over discovery or a captured database and
 renders a Markdown report with coverage, triage, and false-positive accounting.
 It uses a supervised multiprocessing pool: workers reuse one libclang parse
 environment, recycle periodically to bound memory, and a worker crash is recorded
-as a coverage hole instead of losing the run.  The current discovery set is 758
+as a coverage hole instead of losing the run.  The current discovery set is 985
 kernel files across ``ttnn``, ``models``, ``tests`` (including
-``test_kernels/``), ``tt-train`` and ``tt_metal``.  The report keeps advisory
-warnings (currently ``loop-invariant-init``) in a separate table, so the error
-table's total and false-positive rate are not diluted by warning-only findings.
+``test_kernels/``), ``tt-train`` and ``tt_metal`` (5,910 units across both
+architectures and all three threads).  The report keeps advisory warnings
+(currently ``loop-invariant-init``) in a separate table, so the error table's
+total and false-positive rate are not diluted by warning-only findings.
 
 .. code-block:: bash
 
@@ -168,11 +205,11 @@ Limitations
 * A kernel translation unit that clang cannot parse (typically because host-generated
   defines or descriptor headers are absent) is reported as a coverage hole in the
   corpus report, never as clean.
-* ``--log`` replays the SFPI paths baked into the captured command.  SFPI 7.94's
-  analysis-tool fallback has a header-ordering regression that affects clang only;
-  pass ``--sfpi`` with an analysis-compatible toolchain (7.73 works) when replaying a
-  log produced by a 7.94 device build.  The synthesized ``--kernel`` / ``--discover``
-  modes are unaffected.
+* Captured commands are replayed with their real arguments.  Pass ``--sfpi`` (or
+  set ``TT_METAL_SFPI_ROOT``) to substitute an analysis toolchain's headers for
+  the paths baked into a log; the pinned SFPI 8.7.0 include order and both
+  ``wh-ilp32`` / ``bh-ilp32`` multilib paths are supported, and the synthesized
+  ``--kernel`` / ``--discover`` modes use the same discovery.
 * Loop analysis is may-analysis: an init inside a loop is assumed not to cover the
   next iteration, and the loop-invariant check is advisory.
 * The corpus runner explores a bounded number of correlated condition paths per
