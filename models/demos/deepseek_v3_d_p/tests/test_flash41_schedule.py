@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+
+import pytest
+
+from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import RECORDS, SlotState
+
+
+@pytest.mark.parametrize("records", RECORDS, ids=lambda r: r.name)
+def test_address_coverage(records):
+    length = 61440
+    seen = set()
+    for slot in range(2):
+        for layer in records.layers:
+            for pos in range(0, 128 if records.snapshot else length, 32):
+                chip, page = records.locate(slot, layer, pos, length)
+                assert chip == (None if records.snapshot else (pos % 5120) // 160)
+                assert (chip, page) not in seen
+                assert 0 <= page < 2 * len(records.layers) * records.pages(length)
+                seen.add((chip, page))
+                for alias in records.aliases:
+                    assert (chip, page) == records.locate(slot, alias, pos, length)
+    assert len(seen) == (1 if records.snapshot else 32) * 2 * len(records.layers) * records.pages(length)
+
+
+def test_served_shapes():
+    assert [r.page_bytes for r in RECORDS] == [32768, 16384, 3072, 32768, 6144]
+    assert RECORDS[4].aliases == (24, 28, 32, 36)
+    assert RECORDS[1].layers == RECORDS[2].layers == (2, 8, 14)
+    assert RECORDS[0].layers == tuple(range(40))
+
+
+def test_interleaved_continuations(expect_error):
+    slots = SlotState(2, 61440)
+
+    def serve(*args):
+        chunk = PrefillChunk(*args)
+        slots.validate(chunk)
+        slots.commit(chunk)
+
+    serve(0, 0, 5120)
+    serve(1, 0, 2536)
+    serve(0, 5120, 10240)
+    with expect_error(ValueError, "Missing window"):
+        serve(1, 2528, 6000)
+    serve(1, 2496, 6072)
+    assert slots.ends == [10240, 6016]
+    serve(0, 5120, 10240)
+    serve(0, 5120, 5400)
+    with expect_error(ValueError, "Missing window"):
+        serve(0, 5088, 10208)
+    serve(1, 0, 31)
+    assert slots.ends == [5376, 0]
+    with expect_error(ValueError, "Missing window"):
+        serve(1, 32, 64)
