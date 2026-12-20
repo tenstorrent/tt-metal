@@ -48,9 +48,10 @@ struct SDPAProgramConfig {
     // softmax skip the running row max: the exp takes scale * s - B. A score past B gives wrong results without an
     // error. Up to 40 nothing underflows (every exp input lies in [-2B, 0]). Past 40 a score more than 88 below B
     // contributes 0, so the caller must keep each row's softmax mass within that window, e.g. with an attention sink
-    // whose scaled logit is at least B - 60 (the lost mass is then below N e^-28 of the sink's, N the key count): a row
-    // whose every term (sink included) lies more than 88 below B sums to 0 and normalizes to inf / NaN. Leave it unset
-    // (online softmax) without such a bound, e.g. without q/k norms.
+    // whose scaled logit is at least B - 60 (the lost mass is then below N e^-28 of the sink's, N the key count). A row
+    // whose every term (sink included) lies more than 88 below B comes out wrong without an error (measured: zeros
+    // with bf8 K / V and matmul row sums, large finite values otherwise). Leave it unset (online softmax) without such
+    // a bound, e.g. without q/k norms.
     std::optional<float> score_bound;
     // Ring joint SDPA with score_bound only: run each row group's softmax @ V inside the QK^T phase, one row group
     // behind, so the pack thread's exp overlaps those matmuls. Byte-identical outputs; faster where the pack thread

@@ -8654,7 +8654,8 @@ def score_bound_large_inputs(case, nh, sq):
         return 0.25 * torch.randn(1, nh, sq, d), 0.25 * torch.randn(1, nh, sq, d), v, 60.0, (0.0, 0.0)
     if case == "violated":
         # the rule broken: every score is -10 (1 x 113 / sqrt(128)) with B = 80, so every key's exp input is -90, and
-        # the sink at -30 gives -110: each row sums to 0 and normalizes to inf / NaN (the documented failure mode)
+        # the sink at -30 gives -110: each row's sum underflows and the outputs are wrong (the documented failure mode;
+        # measured: zeros with bf8 K / V and matmul row sums, large finite values with the pack-thread sums)
         return -rows(1.0, 113), rows(1.0, 113), v, 80.0, (-30.0, -30.0)
     raise ValueError(case)
 
@@ -8674,7 +8675,7 @@ def test_ring_joint_attention_score_bound_large(prec, case, local_seq, pad_rows,
     """score_bound past 40 (up to 80) with the caller's sink rule (scaled sink logit >= B - 60), in the MAGI-2
     lossless (HiFi2, bf16 K / V, pack-thread row sums) and low-precision (LoFi, bf8 K / V, matmul row sums)
     configurations: the deepest exp inputs a bound of 80 reaches, the smallest denominators the rule allows, and a
-    broken rule (rows normalized from an all-zero sum: not finite, as documented)."""
+    broken rule (rows normalized from an underflowed sum: wrong, as documented)."""
     nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
     torch.manual_seed(1234)
     q, k, v, bound, sink_range = score_bound_large_inputs(case, nh, sq)
