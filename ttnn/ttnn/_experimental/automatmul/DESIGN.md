@@ -17205,7 +17205,7 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     in-place twin amm 0.89 of tt). Fabric bit on (krn audit): sub84 / sub86o m32 inplace tt -> amm (unmeasured; the RD1
     split doubles the tt sender's commands). 551: 1D-il +0.013 -> +0.037, 1D-strip -0.052 -> -0.026.
 
-### 2.102 PK: 8 / 16-row calls computed on 32-row tiles in the 1D program (TINY13b, 2026-12-20)
+### 2.103 PK: 8 / 16-row calls computed on 32-row tiles in the 1D program (TINY13b, 2026-12-20)
 
 Branch `tcheda/automatmul-tiny13b` (from TINY12's 6389805b367; tools `scratchpad/tiny13b`). TINY12 measured the same M64 K4096
 N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block on an 8-row in0 tile is the LLK's 16x32 class
@@ -17255,7 +17255,7 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
 
 
 ## 4. Open questions and known gaps
-- **TINY13b-1 (2026-12-20, §2.102): PK is under-priced by 5-12 % where it loses to the head's BANDS.** Galaxy 298614 / 298615:
+- **TINY13b-1 (2026-12-20, §2.103): PK is under-priced by 5-12 % where it loses to the head's BANDS.** Galaxy 298614 / 298615:
   116 of 659 moves over the head, 16-row M 40-96 the main class (79), the 8-row ones (37) mostly block-float weights or
   N 16384 with pcn >= 5. Measured so far (298531 zones): the sender's issue 140 + 36 per page (priced since 2476ce5f8fa), 48
   per page at ibw 2 (its per-row loop), the compute per block at ibw 1 (r1: 3.2 k measured against 2.2 k priced), few-block

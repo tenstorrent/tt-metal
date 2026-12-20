@@ -622,10 +622,10 @@ double in0_tt_page_cyc(double page_bytes) {
     }
     return debug::get_or("1D_I0ISS", "1") == "line" ? C_I0TT_L0 + C_I0TT_B * page_bytes : C_I0TT_PG;
 }
-// PK (DESIGN.md 2.102): the amm sender's stacked th-row pages, per block and per page (MEASURED: Galaxy 298531)
+// PK (DESIGN.md 2.103): the amm sender's stacked th-row pages, per block and per page (MEASURED: Galaxy 298531)
 constexpr double PK_ISS_BLK = 140.0, PK_ISS_PG = 36.0;
 double in0_page_cyc(const Cfg& cfg) {
-    // PK (DESIGN.md 2.102): the amm sender's stacked th-row page issue, measured (Galaxy 298531, I0_ISS zones over 11
+    // PK (DESIGN.md 2.103): the amm sender's stacked th-row page issue, measured (Galaxy 298531, I0_ISS zones over 11
     // PK cells: 140 + 36 cycles per 512 B page; noc::C_ISS_FLOOR + the stacked destination's per-page arithmetic)
     if (cfg.pk) {
         return PK_ISS_PG;
@@ -634,7 +634,7 @@ double in0_page_cyc(const Cfg& cfg) {
 }
 
 namespace {
-// PK (DESIGN.md 2.102): the in0 sender's pages a block (Mt x ibw, or the th-row pages pk_mt x ibw), a page's bytes,
+// PK (DESIGN.md 2.103): the in0 sender's pages a block (Mt x ibw, or the th-row pages pk_mt x ibw), a page's bytes,
 // the rows of its page map (in0_bank_balance), and the multicast's bytes a block (the CB's 32-row tiles, the stacked
 // layout's rows past the tensor included)
 int64_t in0_rows(const Cfg& c, int64_t Mt) { return c.pk ? int64_t(c.pk_mt) : Mt; }
@@ -1156,7 +1156,7 @@ std::pair<double, double> out_writer(int64_t Mt, int64_t Nt, double st, double o
                                      const Cfg* cfg, const Segs* segs, int64_t w_tb, double f) {
     const bool paced = dout && cfg != nullptr && cfg->geo.has_value() && segs != nullptr && f != 0.0;
     if (paced) {  // a DRAM output with its geometry: issue per flushed subblock + the paced doors (CLK / N14, §2.18)
-        // PK (DESIGN.md 2.102): the tensor's th-row pages (pk_mt rows), each one write (th 16) or two of half a page
+        // PK (DESIGN.md 2.103): the tensor's th-row pages (pk_mt rows), each one write (th 16) or two of half a page
         // (th 8: amm_out_r1.h AMM_OW_PK); the subblock's writes are its tiles' pages (the core's mean over its subblocks)
         const bool pk = cfg->pk != 0;
         const int64_t np = cfg->pk == 4 ? 2 : 1;
@@ -1414,7 +1414,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                 subs.insert({a, b, false});
             }
         }
-        if (kw.pk) {  // PK (DESIGN.md 2.102): the mm_fast.h row MOP: subblocks at least as wide as tall
+        if (kw.pk) {  // PK (DESIGN.md 2.103): the mm_fast.h row MOP: subblocks at least as wide as tall
             std::erase_if(subs, [](const auto& t) { return std::get<0>(t) > std::get<1>(t); });
         }
         for (int64_t ibw = 1; ibw <= Kt; ++ibw) {
@@ -1511,7 +1511,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                     c.atb = kw.atb;
                                 }
                                 c.th = kw.th;  // NAT7
-                                c.pk = kw.pk;  // PK (DESIGN.md 2.102)
+                                c.pk = kw.pk;  // PK (DESIGN.md 2.103)
                                 c.pk_mt = kw.pk_mt;
                                 c.pk_pb = kw.pk_pb;
                                 c.pk_ob = kw.pk_ob;
@@ -4399,7 +4399,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
         kw.in0s = {false};
         kw.ded = false;
     }
-    // PK (DESIGN.md 2.102): the same call on 32-row tiles (the amm sender stacks th-row pages, mm_fast.h's row MOP,
+    // PK (DESIGN.md 2.103): the same call on 32-row tiles (the amm sender stacks th-row pages, mm_fast.h's row MOP,
     // the writer splits the output; mode1d_program.cpp): the 32-row candidates of ceil(Mt / pk) tile rows with the
     // sender's th-row pages and the writer's th-row pages priced (Cfg::pk); compared with the th-row program's by price
     std::optional<CandKw> kwp;

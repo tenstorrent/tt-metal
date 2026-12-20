@@ -82,7 +82,7 @@ ones this package applies (the ops' arguments):
                       (max(unpack, th / 8 x 4 x phases) per pair, the 32-row pack, every cycle at duty_k; A / B only)
   TINY_1D=0|16        C++ (TINY10, DESIGN.md 2.97): 0 = no 1D plan on 8-row activation tiles (BANDS only, as before);
                       16 = the 1D on 16-row tiles offered too (default: 8-row only; A / B only)
-  TINY_PK=0|force     C++ (PK, DESIGN.md 2.102): 0 = no 1D on 8 / 16-row activation tiles computed on 32-row tiles (the
+  TINY_PK=0|force     C++ (PK, DESIGN.md 2.103): 0 = no 1D on 8 / 16-row activation tiles computed on 32-row tiles (the
                       th-row program only, as before); force = that program alone where it applies (device checks);
                       default: both priced, the cheaper taken
   TINY_PKK=p|s|ps      C++ (TINY15, DESIGN.md 2.97 TINY15): PK's in0 sender: p = the next block's prefetch with two slots

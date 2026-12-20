@@ -203,7 +203,7 @@ def test_tiny8_1d_forced(device, M, K, N, odt):
 
 def test_tiny8_1d_scope(device):
     """What the 8-row 1D does not take is refused when forced (a bias, the hooks TINY_1D=0 and TINY_PK=0) and priced
-    as before. (PK, DESIGN.md 2.102: a block-float weight is the 32-row compute's, taken by the PK program.)"""
+    as before. (PK, DESIGN.md 2.103: a block-float weight is the 32-row compute's, taken by the PK program.)"""
     from ttnn._experimental.automatmul import _debug
 
     with _debug.force(TINY_1D="0", TINY_PK="0"):
@@ -217,7 +217,7 @@ def test_tiny8_1d_scope(device):
     assert info.get("mode") == "1D" and str(info.get("in0")) == "pk4", info
 
 
-# PK (DESIGN.md 2.102): 8 / 16-row calls computed on 32-row tiles in the 1D program: the amm in0 sender stacks 32 / th
+# PK (DESIGN.md 2.103): 8 / 16-row calls computed on 32-row tiles in the 1D program: the amm in0 sender stacks 32 / th
 # pages of a K column into one 32-row tile (one read per page), the row MOP reads the stacked 8-row pages with its own SrcB
 # walk (16-row pages are the 32x32 face layout already), the writer splits each 32-row output tile back into th-row pages
 # (two half-page writes per 8-row page). TINY_PK=force takes it wherever it applies. Rows past the tensor in the last

@@ -392,7 +392,7 @@ bool Planner::pk_ok(uint32_t th) const {
 
 std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, uint32_t th) {
     const uint32_t Mt = (M + th - 1) / th;
-    // PK (DESIGN.md 2.102): which programs on th-row tiles: 1 the th-row tiles (TINY10), 2 on 32-row tiles (a DRAM
+    // PK (DESIGN.md 2.103): which programs on th-row tiles: 1 the th-row tiles (TINY10), 2 on 32-row tiles (a DRAM
     // output); TINY_PK=force: 2 alone where it applies
     const bool pk = th != 32 && pk_ok(th) && !out_l1;
     const unsigned tiny = th == 32 ? 1u

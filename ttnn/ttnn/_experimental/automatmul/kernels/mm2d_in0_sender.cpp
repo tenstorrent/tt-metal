@@ -153,7 +153,7 @@ void kernel_main() {
     const uint32_t tb = get_tile_size(cb_in0);
 #endif
 #ifdef AMM_IN0_PK
-    // PK (DESIGN.md 2.102): an activation in th-row tiles (tt-metal's tiny tiles, th = 32 / AMM_IN0_PK) computed on
+    // PK (DESIGN.md 2.103): an activation in th-row tiles (tt-metal's tiny tiles, th = 32 / AMM_IN0_PK) computed on
     // 32-row tiles. The CB's tiles are 32x32 (tb); each holds AMM_IN0_PK th-row pages of one K column stacked in page
     // order: page row h of K column w lands at 32-row tile (h / PK, w), byte (h % PK) x PB. One read per page as before
     // (rtb = PB bytes, the DRAM page stride); the compute's row MOP reads the stacked layout (mm_fast.h AMM_IN0_PK). The

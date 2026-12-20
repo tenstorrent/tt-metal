@@ -43,7 +43,7 @@
 #define AMM_OPAGE_R1(p, nf) (p)
 #endif
 
-// PK (DESIGN.md 2.102): AMM_OW_PK = q > 0: the output is in th-row tiles (th = 32 / q, AMM_OW_PKPB bytes a page, the
+// PK (DESIGN.md 2.103): AMM_OW_PK = q > 0: the output is in th-row tiles (th = 32 / q, AMM_OW_PKPB bytes a page, the
 // DRAM page stride) and the CB's are 32x32 (TB): 32-row tile (R, c) holds page rows q R .. q R + q - 1 of column c, of
 // which the first AMM_OW_PKMT (the tensor's th-row rows) are written. th 16: page i is the tile's faces 2i, 2i + 1
 // (contiguous, one write); th 8: page i's two 8x16 faces are the upper or lower halves (rows (i % 2) 8) of faces

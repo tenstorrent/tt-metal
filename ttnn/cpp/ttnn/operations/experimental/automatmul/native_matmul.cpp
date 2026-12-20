@@ -561,7 +561,7 @@ Tensor launch(
     if (p.mode == "1D" && p.cfg1d) {
         const auto& c = *p.cfg1d;
         prim::Automatmul1DProgramConfig k;
-        k.Mt = c.pk ? c.pk_mt : c.Mt;  // PK (DESIGN.md 2.102): the program's Mt counts the tensor's th-row tiles
+        k.Mt = c.pk ? c.pk_mt : c.Mt;  // PK (DESIGN.md 2.103): the program's Mt counts the tensor's th-row tiles
         k.pk = c.pk;
         k.pcn = c.pcn;
         k.ibw = c.ibw;

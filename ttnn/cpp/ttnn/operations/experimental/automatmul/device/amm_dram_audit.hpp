@@ -249,7 +249,7 @@ struct KCtx {
 
 // amm_out_r1.h (included by in0s_wr / in0s_tt_wr / in0r_wr / in0r_il with AMM_OUT_R1): one acked noc_async_write per
 // output tile (AMM_OW_TB bytes) to get_noc_addr_from_bank_id<AMM_OW_DRAM>(p % 8, ...), VC 3 / 1 static (amm_out_r1.h:59)
-// PK (DESIGN.md 2.102, AMM_OW_PK): th-row pages of AMM_OW_PKPB bytes, one write each (16 rows) or two of half a page
+// PK (DESIGN.md 2.103, AMM_OW_PK): th-row pages of AMM_OW_PKPB bytes, one write each (16 rows) or two of half a page
 // (8 rows: amm_ow_pk_tile)
 inline void out_r1(const KCtx& c) {
     if (def_u(c.k, "AMM_OW_DRAM", 0) == 1) {
@@ -364,7 +364,7 @@ inline void k_in0_sender_amm(const KCtx& c) {  // mm2d_in0_sender.cpp (and in0s_
     // (AMM_IN0_KSPL, a two-tensor input): the K suffix's tiles are read by the same loop (same command size and NoC):
     // by bank in the prefix's buffer type (both interleaved, one buffer type), or with AMM_IN0_ACC through the suffix's
     // own accessor (its args after the prefix's): DRAM when either tensor is
-    // (PK, DESIGN.md 2.102: AMM_IN0_PK reads th-row pages of AMM_IN0_PKPB bytes into the 32-row CB pages)
+    // (PK, DESIGN.md 2.103: AMM_IN0_PK reads th-row pages of AMM_IN0_PKPB bytes into the 32-row CB pages)
     const uint32_t tb = has_def(c.k, "AMM_IN0_PK") ? def_u(c.k, "AMM_IN0_PKPB", 0)
                                                     : cb_page(c.pd, named_ct(c.k, "cb_in0").value_or(0));
     bool dram = ct_at(c.k, 28) == 1;

@@ -180,7 +180,7 @@ void fields(cost1d::Cfg& c, F&& fn) {
     fn("fence_early", fence_early);
     fn("ded", ded);
     fn("tw", tw);  // NAT8: the weight's tile width
-    fn("pk", pk);  // PK (DESIGN.md 2.102)
+    fn("pk", pk);  // PK (DESIGN.md 2.103)
     fn("pk_mt", pk_mt);
     fn("pk_pb", pk_pb);
     fn("pk_ob", pk_ob);

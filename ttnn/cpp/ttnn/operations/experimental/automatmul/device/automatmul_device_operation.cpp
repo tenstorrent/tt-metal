@@ -229,7 +229,7 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
         for (int x : c1->phys_x) {
             combine(h, uint64_t(int64_t(x)));
         }
-        if (c1->pk) {  // PK (DESIGN.md 2.102): only when set, so every other program's hash stays as it was
+        if (c1->pk) {  // PK (DESIGN.md 2.103): only when set, so every other program's hash stays as it was
             combine(h, 0x504bu);
             combine(h, c1->pk);
         }

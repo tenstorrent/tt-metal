@@ -84,7 +84,7 @@ public:
     // row-major output / fused addcmul / two-tensor input / batched weight / 32x16 weight; 8-row tiles (hook TINY_1D=16:
     // 16-row too, A / B); debug hook TINY_1D=0: none
     bool tiny1d_ok(uint32_t th) const;
-    // PK (DESIGN.md 2.102): the 1D on th-row tiles (8 / 16) computed on 32-row tiles (cost1d Cfg::pk): bf16 / fp32
+    // PK (DESIGN.md 2.103): the 1D on th-row tiles (8 / 16) computed on 32-row tiles (cost1d Cfg::pk): bf16 / fp32
     // activation and output in whole 64 B pages, a 32x32-tile weight, no bias / SwiGLU / transpose_a / row-major output /
     // fused addcmul / two-tensor input / column offset / batched weight (a DRAM output: plan1d). Debug hook TINY_PK=0:
     // not offered (A / B), TINY_PK=force: the only 1D on th-row tiles where it applies (device checks)

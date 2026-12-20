@@ -200,7 +200,7 @@ struct Automatmul1DProgramConfig {
     // FAB (DESIGN.md 2.41 item 4; planned under the fabric bit only): the dedicated in0 sender core one row below the
     // box's SE corner (in0d_rd.cpp reads the activation on NoC0, in0d_mc.cpp multicasts it on NoC1)
     bool ded = false;
-    // PK (DESIGN.md 2.102): th-row tiles (th = 32 / pk) computed on 32-row tiles: Mt counts th-row tiles (the tensor's),
+    // PK (DESIGN.md 2.103): th-row tiles (th = 32 / pk) computed on 32-row tiles: Mt counts th-row tiles (the tensor's),
     // the CBs hold ceil(Mt / pk) 32-row tile rows; sub_h counts 32-row tiles. 0: off
     uint32_t pk = 0;
 

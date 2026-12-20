@@ -274,7 +274,7 @@ Mode1DProgram build_1d_program(
     const CallIo& io,
     const std::vector<uint32_t>& w_accessor_ct,
     const Automatmul1DProgramConfig& cfg) {
-    // PK (DESIGN.md 2.102): cfg.Mt counts the tensor's th-row tiles (Mtp); with cfg.pk the CBs and the compute hold
+    // PK (DESIGN.md 2.103): cfg.Mt counts the tensor's th-row tiles (Mtp); with cfg.pk the CBs and the compute hold
     // ceil(Mtp / pk) 32-row tiles (Mt)
     const uint32_t pk = cfg.pk, Mtp = cfg.Mt;
     const uint32_t Mt = pk ? (Mtp + pk - 1) / pk : Mtp, Kt = w.Kt, Nt = w.Nt, NF = w.Nt;
