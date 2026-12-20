@@ -1,4 +1,4 @@
-STATUS: current item: rc_final2 Terminal-Bench 4.1 seeded 24-task subset (44ac37d56ea, release config) | started 2026-12-20T05:04Z | next: rc_cand served check of opt-in fixes (~11:35Z), REPORT final | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
+STATUS: current item: device queue: sel32_pieces1, final_parts, final_prefill, then rc_cand (long, api, gpqa10; hard end 14:05Z) | started 2026-12-20T11:50Z | next: REPORT final (budget ends 14:20Z) | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -44,7 +44,10 @@ PREFILL_PENDING
 - During evals (host-sampled share of decode steps in brackets):
   - GPQA-198: 510 tok/s aggregate at 16 concurrent, wall 1.64 h [0 of 234,400].
   - SWE-100: wall 0.72 h for the last part, mostly in the agents' tool time [0 of 104K].
-  - Terminal-Bench: TB_SERVED_PENDING.
+  - Terminal-Bench 4.1 (rc_final2, 44ac37d56ea, 4 concurrent agents): wall 6.68 h (24,049 s), 342,360 decode steps
+    [0 host-sampled], 0.96M output tokens = 39.9 tok/s aggregate; 199.2M prompt tokens of which 170.1M were prefix-cache
+    hits, so 29.1M tokens were prefilled. Mean 70 ms of wall per device step, prefills included. Mean trial 192 agent
+    minutes and 138 steps.
   - API tests: 15,687 of 15,880 steps host-sampled; penalties and logprobs take the host path by design.
 
 ### 4. Accuracy on the served path
@@ -64,7 +67,7 @@ PREFILL_PENDING
 |---|---|---|---|---|
 | GPQA Diamond (198) | 89.9% (178/198) | [84.9, 93.4] | no card score; third-party 91.9 (max) / 90.9 (high) | run at 2458279b3ff (EPB16=2, interim B=16): same decode path as release, prefill before KCHUNK/gather-pieces |
 | SWE-bench Verified (100) | 79.0% (79/100), triaged (strict audit 54) | [70.0, 85.8] | no card score | mini-swe-agent; 96 tasks at ab3f596efeb (fused B=16), 4 at 245c657479b |
-| Terminal-Bench 4.1 | TB_PENDING | | 32.8 (AA Intelligence Index, mini-swe-agent) | see TB notes |
+| Terminal-Bench 4.1 | 0/4 finished at 44ac37d56ea; with the PoC (1/3 at 245c657479b) 1/7 = 14% | [0, 49.0]; together [2.6, 51.3] | 32.8 (AA Intelligence Index, mini-swe-agent) | seeded 24-task subset (seed 41), 4 concurrent, 6.7 h deadline: 4 trials finished and verified (0 passed), 4 cut off by the deadline (counted as not run), 16 not started. Too few tasks to compare with the card: the interval holds 32.8. Failed trials read coherently (spot-check of gsea-proteomics and foodstuff-beta-activity: gsea missed one test, EXP_B FDR 0.284 vs < 0.25 required; foodstuff passed its format tests but missed on values): no sign of garbled output |
 | Terminal-Bench 4.1, Vibe harness | not run | | 25.8 | blocked by the host firewall (tk-evals-block) |
 | Terminal-Bench-Science 0.1 | PoC 0/3, all at the 2 h PoC cap | | 18.1 | full set ~50 h: not run |
 | SWE-Atlas-QnA-AA, HLE, AA-Omniscience | not run | | 48.4 / 24.6 / 19.7 | need an LLM judge (no API key) |
