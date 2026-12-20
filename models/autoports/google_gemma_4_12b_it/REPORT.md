@@ -1,4 +1,4 @@
-STATUS: current item: done (release = HEAD; API 21/22 with the one waiver on the HEAD snapshot with shipped defaults) | started at: 2026-12-20T12:56Z | next item: none (budget ends 13:31Z) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
+STATUS: current item: done, budget reached (release = branch bringup HEAD: model code of 6fe61571c90, serving defaults of f083434e3f2; API 21/22 with the one waiver; nothing running, no unfinished branch) | started at: 2026-12-20T13:00Z | next item: none | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -253,6 +253,12 @@ Summary against the card (details, setup differences and scans in the table belo
 | MMMLU | 79.4 [77.2, 81.5] (2 samples pooled, 1400) | 83.4 | no (-1.7 past the bound) | prompt/languages/averaging unpublished; Yoruba 44 (TT = fp32 on Yoruba replies) |
 | tau2 (3 domains) | 47.3 [41.4, 53.2] | 69.0 | no | harness, user simulator (ours: the served model itself), thinking handling |
 | MRCR v2 8-needle | 33.9 [30.9, 37.2] (openai/mrcr 4K-128K) | 43.4 (128K avg) | not comparable | different data and bins; TT = fp32 at 119K |
+
+Build each score belongs to: MMLU-Pro, AIME 2026, BBEH Mini, MMMLU (both samples) and MRCR ran on the c651c24e994
+snapshot, whose model code is the release's (its only difference, the seeded-host option, is inert for these evals:
+they send no seeds). tau2 47.3 ran on 027c884b645 (model code of 96b98b62468 = release minus the greedy tie rule,
+measured within noise). The GPQA pool is three runs: 9be19eb4e36 (69.7) and 6990f49266a (74.7), both older decode
+builds, and 027c884b645 (69.7); the release-model-code run alone is 69.7 [63.0, 75.7].
 
 
 | eval | commit | score | 95% CI | card | wall | tokens | notes |
