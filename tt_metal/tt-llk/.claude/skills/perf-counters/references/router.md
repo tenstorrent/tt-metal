@@ -83,8 +83,11 @@ PYTEST_ADDOPTS="--perf-router-counters=ALL" \
 - Worked check (`router_counters.md`, "Checking on a card"): in
   `metal_example_eltwise_binary` core (0,0) issues 128 read requests on NoC 0,
   so NoC 0 VC 1 shows at least 128 output counts; NoC 1 at least 64. The sum
-  over all VCs is at least the VC 1 total; a few extra counts are expected
-  from poll responses on class 3 channels (VC 9).
+  over all VCs is at least the VC 1 total; a few extra counts are expected.
+  With every VC selected, they sit on the response channels (class 3, dateline
+  variants VC 14 and 15), which fits the tile answering host polls, and on
+  VC 9, a dateline variant of the request channel, whose extra counts are not
+  attributed.
 - To separate traffic kinds, select every VC that can carry it, including the
   dateline and buddy variants.
 

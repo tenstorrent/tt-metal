@@ -71,7 +71,7 @@ ARC and board:
   `python tools/tt-triage.py`; see `docs/source/tt-metalium/tools/triage.rst`):
   - `device_telemetry.py`: AICLK, ASIC and board temperature, DDR status and
     speed, ARC uptime from the heartbeat.
-  - `check_arc.py`: the heartbeat must increase over a 0.1 s sample.
+  - `check_arc.py`: the heartbeat must advance at 9 to 11 per second over a sample of at least 2 s.
   - `check_dram_health.py` (Blackhole only): per-GDDR corrected and uncorrected error counts,
     training, BIST, from ARC telemetry only.
   - `check_eth_status.py`: port and link state, retrains, CRC, FEC, firmware

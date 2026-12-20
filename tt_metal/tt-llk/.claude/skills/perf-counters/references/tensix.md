@@ -115,10 +115,9 @@ LLK_PERF_L1_CLIENT_SEL=41 bash .claude/scripts/run_test.sh run --worktree "$PWD"
   `START_PERF_MEASURE("TILE_LOOP")` open a counted zone. Counters are armed
   before the zone starts and frozen after it ends, so `ref_cnt` is longer than
   the zone's wall clock.
-- Window per run type: the pack thread arms; `L1_TO_L1` and `UNPACK_ISOLATE`
-  freeze after the exit rendezvous, `MATH_ISOLATE` and `PACK_ISOLATE` freeze
-  on the measured thread right after its zone ends
-  (`performance_counters.md`, "PerfRunType").
+- Window per run type: the pack thread arms; `L1_TO_L1` freezes after the exit
+  rendezvous, the isolate run types freeze on the measured thread right after
+  its zone ends (`exit_barrier_for` in `tests/helpers/include/counters.h`).
 
 More in [llk-harness.md](llk-harness.md).
 

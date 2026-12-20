@@ -40,7 +40,7 @@ One pytest invocation runs one build.
 
 ```bash
 cd tt_metal/tt-llk/tests
-./setup_testing_env.sh
+./setup_external_testing_env.sh      # creates tests/.venv and installs sfpi (needs sudo)
 export CHIP_ARCH=blackhole            # or wormhole, quasar
 export TT_LLK_DISABLE_ASSERTS=1       # what Wormhole / Blackhole perf CI uses; Quasar keeps asserts (0)
 ```
@@ -95,8 +95,9 @@ show full commands.
 - Put the zone outside the loop; starting counters is not free.
 - Do not use a bare `ZONE_SCOPED` for a measured zone. The host checks that
   zones do not overlap across threads.
-- `semaphore::PACK_DONE` is used by the exit rendezvous; a measured kernel
-  must not use it.
+- On Wormhole and Blackhole the rendezvous uses `semaphore::PACK_DONE` and
+  `semaphore::UNPACK_OPERAND_SYNC`; a measured kernel must not use them
+  (`barrier.h` poisons both names there).
 
 ## Run types and windows
 
@@ -105,7 +106,7 @@ show full commands.
 | Run type | What runs | Counters frozen by |
 |---|---|---|
 | `L1_TO_L1` | unpack, math and pack together (the functional run) | pack, after the exit rendezvous |
-| `UNPACK_ISOLATE` | unpack only | pack, after the exit rendezvous |
+| `UNPACK_ISOLATE` | unpack only | unpack, right after its zone end |
 | `MATH_ISOLATE` | math only | math, right after its zone end |
 | `PACK_ISOLATE` | pack only | pack, right after its zone end |
 | `SFPU_ISOLATE` (Quasar) | SFPU only | the SFPU TRISC |
@@ -113,8 +114,9 @@ show full commands.
 - The pack thread arms the counters for every run type. They are armed before
   the zone start and frozen after the zone end, so the counter window is longer
   than the wall-clock zone.
-- The rendezvous uses the `PACK_DONE` hardware semaphore, the same code in both
-  builds: 3 threads on Wormhole and Blackhole, 4 on Quasar.
+- The rendezvous uses the `PACK_DONE` and `UNPACK_OPERAND_SYNC` semaphores on
+  Wormhole and Blackhole (3 threads) and semaphores 8 to 11 on Quasar (4 threads),
+  the same code in both builds (`tests/helpers/include/barrier.h`).
 - RISC-V PMC windows are per TRISC, inside the rendezvous. NoC and router
   windows cover the whole launch (marker `LAUNCH`).
 
@@ -128,11 +130,14 @@ Under `perf_data/runs/<tag>/<module>/` (the path the run prints), plus a
 - `<module>.post.csv`: `TILE_LOOP` wall clock divided by loop factor x tile
   count; `INIT` and counter columns stay absolute.
 - `<module>.counters.csv` (with `--dump-perf-counters`): one row per zone,
-  bank and counter. Banks: Tensix banks, `RISCV_UNPACK|MATH|PACK|SFPU`,
+  columns `<RUN_TYPE>_<bank>.<counter>` and `<RUN_TYPE>_<bank>.<counter>.cycles`
+  (with several runs, `<RUN_TYPE>_mean(<bank>.<counter>)` and the matching
+  `std` columns). Banks: Tensix banks, `RISCV_UNPACK|MATH|PACK|SFPU`,
   `NOC0`, `NOC1`, `ROUTER0`, `ROUTER1`.
 
 Python: `read_counters()` in `tests/python_tests/helpers/counters.py` returns
-a long table (`zone, bank, counter_name, counter_id, cycles, count, l1_mux`).
+a long table (`zone, bank, counter_name, counter_id, cycles, count, l1_mux`);
+`export_counters` in `tests/python_tests/helpers/metrics.py` pivots it into the wide CSV above.
 Metric formulas: `tt_metal/tt-llk/tools/python/tt_llk_perf/metrics.py`.
 
 ## How to read it

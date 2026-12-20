@@ -50,7 +50,8 @@ Sources of truth on main (if a flag or name here disagrees, the files win):
   region with its own timing (in the harness, its own counters).
 - **NC / WC build**: LLK harness build without / with counters; different programs.
 - **Marker**: one record in `profile_log_device.csv`; counters travel as
-  `TS_DATA` markers with fixed ids.
+  `TS_DATA` markers with fixed ids (device side families only; DRAM and
+  Ethernet counts are host reads).
 - **Slow / fast dispatch**: slow dispatch runs one program at a time from the
   host (`TT_METAL_SLOW_DISPATCH_MODE=1`); fast dispatch queues programs.
 
@@ -120,7 +121,7 @@ Worked recipes for each row: [interpreting](references/interpreting.md).
   machinery: each family has one environment variable
   (`tt_metal/llrt/rtoptions.cpp`).
 - `python -m tracy -r -m "<command>"` runs a program under the profiler and
-  writes `generated/profiler/reports/ops_perf_results.csv`, one row per op, with
+  writes `generated/profiler/reports/<date>/ops_perf_results_<date>.csv`, one row per op, with
   counter metrics as `<label> Min|Median|Max|Avg` columns and side reports
   `riscv_pmc_report.csv`, `noc_counters_report.csv`,
   `router_counters_report.csv`.

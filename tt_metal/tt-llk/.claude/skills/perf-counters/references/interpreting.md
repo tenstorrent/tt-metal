@@ -128,8 +128,8 @@ Counters do not show a hang; core state does. In order:
    `device_telemetry`, and fabric router telemetry.
 6. In the LLK harness, after `TENSIX TIMED OUT` or a runtime assert, reset with
    `tt-smi -r`. Do not reset for compile errors (`tt_metal/tt-llk/.claude/CLAUDE.md`).
-   After a reset, device timers are skewed; reboot before taking profiler
-   timings.
+   After a reset on Grayskull, device timers are skewed; reboot the host before
+   taking profiler timings (Wormhole needs no reboot after `tt-smi` resets).
 
 DPRINT (`TT_METAL_DPRINT_CORES`) can print any value a kernel reads, including
 a counter register, but it changes timing; use it for function, not timing.

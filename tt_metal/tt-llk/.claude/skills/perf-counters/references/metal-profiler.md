@@ -17,9 +17,10 @@ Sources on main: `docs/source/tt-metalium/tools/device_program_profiler.rst`,
   Tracy GUI when a client is connected.
 - **`python -m tracy`** (`tools/tracy`): a wrapper that sets the environment,
   runs your command and post-processes the logs into the ops report.
-- Every hardware counter family is captured by the same profiler machinery,
-  each turned on by its own option. Counter records are profiler markers
-  (`TS_DATA`).
+- The device side counter families (Tensix, RISC-V PMC, NoC, router) ride on the
+  profiler machinery as `TS_DATA` markers, each turned on by its own option.
+  DRAM and Ethernet counters are host reads written to their own CSVs
+  (`dram_traffic.csv`, `eth_traffic.csv`).
 
 ## What it is for
 
@@ -116,12 +117,13 @@ The LLK harness has its own zones and counter capture: [llk-harness.md](llk-harn
 ## Outputs
 
 - `generated/profiler/.logs/profile_log_device.csv` (or `TT_METAL_PROFILER_DIR`):
-  first line `ARCH: <arch>, CHIP_FREQ[MHz]: <n>`; columns PCIe slot, core_x,
-  core_y, RISC processor type, timer_id, time[cycles since reset], stat value,
-  Run ID, zone name, zone phase, source line, source file.
+  first line `ARCH: <arch>, CHIP_FREQ[MHz]: <n>, Max Compute Cores: <n>`; columns
+  PCIe slot, core_x, core_y, RISC processor type, timer_id, time[cycles since reset],
+  data, run host ID, trace id, trace id counter, zone name, type, source line,
+  source file, meta data.
 - Counter marker ids in that file: 9090 Tensix banks, 9092-9096 RISC-V PMC,
   9100 and up NoC NIU, 9120 router header.
-- `generated/profiler/reports/ops_perf_results.csv`, one row per op:
+- `generated/profiler/reports/<date>/ops_perf_results_<date>.csv`, one row per op:
   - `DEVICE FW DURATION [ns]`, `DEVICE KERNEL DURATION [ns]`,
     `DEVICE KERNEL FIRST TO LAST START [ns]`, per-RISC kernel durations.
   - `DEVICE COMPUTE CB WAIT FRONT [ns]` (average total `cb_wait_front` time on
@@ -170,8 +172,10 @@ The LLK harness has its own zones and counter capture: [llk-harness.md](llk-harn
   use the program support count budget.
 - Many zones distort the timing they measure.
 - Clocks: RISC-V cores of one core are in sync, cores of one chip have minor
-  skew, devices are not in sync. After a `tt-smi` or Tensix reset the timers
-  are skewed; reboot the host for valid numbers.
+  skew, devices are not in sync. On Grayskull, after a `tt-smi` or Tensix reset
+  the timers are skewed and the host needs a full reboot for valid numbers;
+  Wormhole can be profiled after `tt-smi` resets
+  (`docs/source/ttnn/ttnn/profiling_ttnn_operations.rst`).
 - The first run of an op includes host compile and cache cost.
 - Counter options change the firmware and kernel build; NoC counters can move
   the Tensix L1 counters (the runtime warns).
