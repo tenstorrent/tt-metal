@@ -234,9 +234,10 @@ int main(int argc, char** argv) {
     }
     std::cout << std::flush;
 
-    // Check every sum. The bfloat16 inputs and output allow an error of about 1% of the sum.
+    // Check every sum. The bfloat16 inputs and output allow an error of about 1% of the sum, plus 0.001 for sums near
+    // zero, so a result of 0 fails for any sum above about 0.001.
     auto is_close = [](float expected, float result) {
-        return std::abs(expected - result) <= 1e-2f * std::max(1.0f, std::abs(expected));
+        return std::abs(expected - result) <= (1e-2f * std::abs(expected)) + 1e-3f;
     };
     size_t n_mismatches = 0;
     for (size_t i = 0; i < c_data.size(); ++i) {
