@@ -43,7 +43,7 @@ class TextEncoder:
             "openai/clip-vit-large-patch14",
             skip_norm=False,
             true_clip_skip=0,
-            zero_masking=True,
+            zero_masking=False,
             sequence_length=None,
             device=device,
             ccl_manager=ccl_manager,
@@ -55,7 +55,7 @@ class TextEncoder:
             "laion/CLIP-ViT-bigG-14-laion2B-39B-b160k",
             skip_norm=False,
             true_clip_skip=0,
-            zero_masking=True,
+            zero_masking=False,
             sequence_length=None,
             device=device,
             ccl_manager=ccl_manager,
@@ -65,7 +65,7 @@ class TextEncoder:
 
         self._t5 = T5TokenizerEncoderPair(
             "google/flan-t5-xxl",
-            zero_masking=True,
+            zero_masking=False,
             sequence_length=256,
             empty_sequence_length=None,
             embedding_dim=4096,
