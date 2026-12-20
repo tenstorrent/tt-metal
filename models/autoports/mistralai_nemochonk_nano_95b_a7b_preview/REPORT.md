@@ -1,4 +1,4 @@
-STATUS: current item: rc_final2 (44ac37d56ea, release config: interim B=16, SEL32 opt-in after a served OOM): bench, gpqa10, Terminal-Bench 4.1 seeded 24-task subset until 11:30Z | started 2026-12-20T03:00Z (queued) | next: final_speed, REPORT final | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (old floor 3.925 ms; target 0.40 reached; remeasure pending)
+STATUS: current item: rc_final2 (44ac37d56ea, release config: interim B=16, SEL32 opt-in after a served OOM): bench, gpqa10, Terminal-Bench 4.1 seeded 24-task subset until 11:30Z | started 2026-12-20T03:00Z (queued) | next: final_speed, REPORT final | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -573,6 +573,19 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
     memory state: a bounded peak, then 32K and ~128K prompts through the server plus gpqa10.
   - Until then the served prefill uses bf16 selection, as in every served eval so far (GPQA-198, SWE-100, the TB PoCs).
   - Requeued as rc_final2 at 44ac37d56ea: bench, gpqa10, the TB 4.1 subset, deadline still 11:30Z.
+- 03:30Z final_speed at 851c355ae5e (decode at the release config; prefill rows had SEL32 on and are redone at
+  44ac37d56ea). The roofline now counts KV and indexer bytes sequence-sharded over the 4 chips, as the cache is built:
+  the b1/32K floor is 3.802 ms (was 3.925 with KV replicated; --kv-replicated reproduces it).
+  | B | ctx | ms/step | tok/s/user | total tok/s | floor ms | DRAM util |
+  |---|---|---|---|---|---|---|
+  | 1 | 4096 | 5.456 | 183.3 | | | 0.692 |
+  | 1 | 32768 | 5.567 | 179.6 | | 3.802 | 0.683 |
+  | 1 | 1048320 | 8.484 | 117.9 | | 4.818 | 0.568 |
+  | 16 | 4096 | 19.654 | 50.9 | 814 | | 0.818 |
+  | 16 | 32768 | 20.634 | 48.5 | 775 | 16.536 | 0.801 |
+  | 16 | 65470 (largest that fits: 16 x 1M needs 131072 KV blocks, the pool holds 8208) | 21.184 | 47.2 | 755 | | 0.805 |
+  Prefill at 1048320 (as served, one pass): 1441.8 s (727 tok/s), FPU floor 35.7 s, util 0.025. The 8K chunk time grows
+  from 0.92 s at the start to 20.8 s near 1M. A part-by-part breakdown at high position is queued.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
