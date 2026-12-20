@@ -375,91 +375,96 @@ inline void row_pass_tile_end_slots()
  *
  * @tparam BROADCAST_TYPE: COL, or ROW with GROUPS 2. The gates select no other broadcast type, which would take the column sequence here.
  * @tparam GROUPS: Row groups per face: 2 for a four-face tile, 1 for two faces side by side that fit one row group each (column broadcast only)
+ * @tparam FPU_ROWS: Rows one FPU instruction covers; the pass is built for the 8-row FPU and does nothing for another value (it is never taken there)
  * @param fidelity: Resolved source-format phase schedule with phase_count > 2, or > 1 when GROUPS is 1.
  * @param acc_to_dest: When true, the first phase accumulates into dest as well.
  */
-template <BroadcastType BROADCAST_TYPE, std::uint32_t GROUPS>
+template <BroadcastType BROADCAST_TYPE, std::uint32_t GROUPS, std::uint32_t FPU_ROWS = ELTWISE_MATH_ROWS>
 inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySchedule fidelity, const bool acc_to_dest)
 {
     static_assert(GROUPS == 1 || GROUPS == 2, "A face spans one or two row groups");
     static_assert(BROADCAST_TYPE != BroadcastType::ROW || GROUPS == 2, "Row passes take four-face tiles");
-    constexpr bool ROW_PASS             = BROADCAST_TYPE == BroadcastType::ROW;
-    constexpr std::uint32_t BCAST       = ROW_PASS ? p_elwise::SRCB_BCAST_ROW : p_elwise::SRCB_BCAST_COL;
-    constexpr std::uint32_t PASS_GROUPS = 2 * GROUPS;
-    // A row pass skips the face between the two faces of its face column and reads SrcB row 0 only.
-    constexpr std::uint32_t face_gap  = ROW_PASS ? MAX_FACE_R_DIM : 0;
-    constexpr std::uint32_t srcb_step = ROW_PASS ? 0 : ELTWISE_MATH_ROWS;
-    // Back to the first row group of the pass: two's complement, val() masks the increment to the field width.
-    constexpr std::uint32_t rewind = (PASS_GROUPS - 1) * ELTWISE_MATH_ROWS + face_gap;
-    // From the last row group of a pass to the first of the next pass.
-    constexpr std::uint32_t pass_step = (ROW_PASS ? 1 : 2) * GROUPS * ELTWISE_MATH_ROWS - rewind;
+    // The pass spans the two row groups of a face of the 8-row FPU. A four-row build never takes it (the selectors are false at compile time there) but still
+    // compiles this function, so its instantiation is empty.
+    if constexpr (MAX_FACE_R_DIM == 2 * FPU_ROWS)
+    {
+        constexpr bool ROW_PASS             = BROADCAST_TYPE == BroadcastType::ROW;
+        constexpr std::uint32_t BCAST       = ROW_PASS ? p_elwise::SRCB_BCAST_ROW : p_elwise::SRCB_BCAST_COL;
+        constexpr std::uint32_t PASS_GROUPS = 2 * GROUPS;
+        // A row pass skips the face between the two faces of its face column and reads SrcB row 0 only.
+        constexpr std::uint32_t face_gap  = ROW_PASS ? MAX_FACE_R_DIM : 0;
+        constexpr std::uint32_t srcb_step = ROW_PASS ? 0 : FPU_ROWS;
+        // Back to the first row group of the pass: two's complement, val() masks the increment to the field width.
+        constexpr std::uint32_t rewind = (PASS_GROUPS - 1) * FPU_ROWS + face_gap;
+        // From the last row group of a pass to the first of the next pass.
+        constexpr std::uint32_t pass_step = (ROW_PASS ? 1 : 2) * GROUPS * FPU_ROWS - rewind;
 
-    addr_mod_t {.srca = {.incr = ELTWISE_MATH_ROWS}, .srcb = {.incr = srcb_step}, .dest = {.incr = ELTWISE_MATH_ROWS}, .fidelity = {.incr = 0, .clr = 0}}.set(
-        ADDR_MOD_0);
-    // Second face of the pass: SrcB back to the start of the face.
-    addr_mod_t {
-        .srca = {.incr = ELTWISE_MATH_ROWS + face_gap}, .srcb = {.clr = 1}, .dest = {.incr = ELTWISE_MATH_ROWS + face_gap}, .fidelity = {.incr = 0, .clr = 0}}
-        .set(ADDR_MOD_1);
-    // End of the pass: next pass, first fidelity phase.
-    addr_mod_t {
-        .srca     = {.incr = static_cast<std::uint8_t>(pass_step)},
-        .srcb     = {.clr = 1},
-        .dest     = {.incr = static_cast<std::uint16_t>(pass_step)},
-        .fidelity = {.incr = 0, .clr = 1}}
-        .set(ADDR_MOD_2);
-    addr_mod_t {
-        .srca     = {.incr = static_cast<std::uint8_t>(-rewind)},
-        .srcb     = {.clr = 1},
-        .dest     = {.incr = static_cast<std::uint16_t>(-rewind)},
-        .fidelity = {.incr = fidelity.phase_increment, .clr = 0}}
-        .set(ADDR_MOD_3);
+        addr_mod_t {.srca = {.incr = FPU_ROWS}, .srcb = {.incr = srcb_step}, .dest = {.incr = FPU_ROWS}, .fidelity = {.incr = 0, .clr = 0}}.set(ADDR_MOD_0);
+        // Second face of the pass: SrcB back to the start of the face.
+        addr_mod_t {.srca = {.incr = FPU_ROWS + face_gap}, .srcb = {.clr = 1}, .dest = {.incr = FPU_ROWS + face_gap}, .fidelity = {.incr = 0, .clr = 0}}.set(
+            ADDR_MOD_1);
+        // End of the pass: next pass, first fidelity phase.
+        addr_mod_t {
+            .srca     = {.incr = static_cast<std::uint8_t>(pass_step)},
+            .srcb     = {.clr = 1},
+            .dest     = {.incr = static_cast<std::uint16_t>(pass_step)},
+            .fidelity = {.incr = 0, .clr = 1}}
+            .set(ADDR_MOD_2);
+        addr_mod_t {
+            .srca     = {.incr = static_cast<std::uint8_t>(-rewind)},
+            .srcb     = {.clr = 1},
+            .dest     = {.incr = static_cast<std::uint16_t>(-rewind)},
+            .fidelity = {.incr = fidelity.phase_increment, .clr = 0}}
+            .set(ADDR_MOD_3);
 
-    // PASS_GROUPS slots hold phase 0, one fewer the steps of a later phase, then for a row pass the end of the tile.
-    constexpr std::uint32_t PHASE0_SLOTS      = PASS_GROUPS;
-    constexpr std::uint32_t LATER_PHASE_SLOTS = PASS_GROUPS - 1;
-    constexpr std::uint32_t TILE_END_SLOTS    = ROW_PASS ? ROW_PASS_TILE_END_LEN : 0;
-    constexpr std::uint32_t REPLAY_LEN        = PHASE0_SLOTS + LATER_PHASE_SLOTS + TILE_END_SLOTS;
-    constexpr std::uint32_t REPLAY_BASE       = broadcast_replay_base<REPLAY_LEN>();
-    load_replay_buf<REPLAY_BASE, REPLAY_LEN>(
-        [acc_to_dest]
+        // PASS_GROUPS slots hold phase 0, one fewer the steps of a later phase, then for a row pass the end of the tile.
+        constexpr std::uint32_t PHASE0_SLOTS      = PASS_GROUPS;
+        constexpr std::uint32_t LATER_PHASE_SLOTS = PASS_GROUPS - 1;
+        constexpr std::uint32_t TILE_END_SLOTS    = ROW_PASS ? ROW_PASS_TILE_END_LEN : 0;
+        constexpr std::uint32_t REPLAY_LEN        = PHASE0_SLOTS + LATER_PHASE_SLOTS + TILE_END_SLOTS;
+        constexpr std::uint32_t REPLAY_BASE       = broadcast_replay_base<REPLAY_LEN>();
+        load_replay_buf<REPLAY_BASE, REPLAY_LEN>(
+            [acc_to_dest]
+            {
+                if (acc_to_dest)
+                {
+                    face_pairs_phase0_slots<BROADCAST_TYPE, GROUPS, 1 /*ACC*/>();
+                }
+                else
+                {
+                    face_pairs_phase0_slots<BROADCAST_TYPE, GROUPS, 0 /*ACC*/>();
+                }
+                face_pairs_later_phase_slots<BROADCAST_TYPE, GROUPS>();
+                if constexpr (ROW_PASS)
+                {
+                    row_pass_tile_end_slots();
+                }
+            });
+        ckernel_template temp(
+            GROUPS /*outer loop: passes, as many as the row groups per face*/,
+            fidelity.phase_count - 1 /*inner loop: later phases*/,
+            TT_OP_REPLAY(
+                REPLAY_BASE + PHASE0_SLOTS /*start_idx*/, LATER_PHASE_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
+            TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/));
+        temp.set_start_op(
+            TT_OP_REPLAY(REPLAY_BASE /*start_idx*/, PHASE0_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+        temp.set_last_inner_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
+        if constexpr (ROW_PASS)
         {
-            if (acc_to_dest)
-            {
-                face_pairs_phase0_slots<BROADCAST_TYPE, GROUPS, 1 /*ACC*/>();
-            }
-            else
-            {
-                face_pairs_phase0_slots<BROADCAST_TYPE, GROUPS, 0 /*ACC*/>();
-            }
-            face_pairs_later_phase_slots<BROADCAST_TYPE, GROUPS>();
-            if constexpr (ROW_PASS)
-            {
-                row_pass_tile_end_slots();
-            }
-        });
-    ckernel_template temp(
-        GROUPS /*outer loop: passes, as many as the row groups per face*/,
-        fidelity.phase_count - 1 /*inner loop: later phases*/,
-        TT_OP_REPLAY(
-            REPLAY_BASE + PHASE0_SLOTS /*start_idx*/, LATER_PHASE_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
-        TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/));
-    temp.set_start_op(TT_OP_REPLAY(REPLAY_BASE /*start_idx*/, PHASE0_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
-    temp.set_last_inner_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
-    if constexpr (ROW_PASS)
-    {
-        temp.set_last_outer_loop_instr(TT_OP_REPLAY(
-            REPLAY_BASE + PHASE0_SLOTS + LATER_PHASE_SLOTS /*start_idx*/,
-            TILE_END_SLOTS /*len*/,
-            0 /*last*/,
-            0 /*set_mutex*/,
-            0 /*execute_while_loading*/,
-            0 /*load_mode*/));
+            temp.set_last_outer_loop_instr(TT_OP_REPLAY(
+                REPLAY_BASE + PHASE0_SLOTS + LATER_PHASE_SLOTS /*start_idx*/,
+                TILE_END_SLOTS /*len*/,
+                0 /*last*/,
+                0 /*set_mutex*/,
+                0 /*execute_while_loading*/,
+                0 /*load_mode*/));
+        }
+        else
+        {
+            temp.set_last_outer_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
+        }
+        temp.program_bank0_sw_cntl(instrn_buffer);
     }
-    else
-    {
-        temp.set_last_outer_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
-    }
-    temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
 /**
