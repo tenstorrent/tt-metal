@@ -96,7 +96,8 @@ inline void llk_pack_untilize(
     const ckernel::TensorShape tensor_shape = get_output_tensor_shape(output_id);
     // Each tile is packed in two 16x32 halves — top faces (0+1) then bottom faces (2+3)
     // merging adjacent face-columns into a single output row. Hence we use num_faces_r_dim instead of num_faces for L1
-    // strides
+    // strides. With narrow_row only the first face column (faces 0 and 2 of a 32x32 tile) is packed, so a tile adds
+    // one face column to an output row and l1_index_per_entry divides by _llk_pack_untilize_l1_face_columns_.
 
     const std::uint32_t y_stride = full_ct_dim * tensor_shape.num_faces_r_dim * tensor_shape.face_r_dim;
     const LocalDFBInterface& local_dfb_interface = get_local_dfb_interface(output_id);
