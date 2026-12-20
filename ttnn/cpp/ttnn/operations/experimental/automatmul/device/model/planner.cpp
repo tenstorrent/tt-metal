@@ -75,7 +75,7 @@ PlanC from_bands(const BandsCand& c) {
     p.terms = {{"clk", d.clk},          {"t_bank", d.t_bank},     {"t_link", d.t_link},         {"act_end", d.act_end},
                {"w_end", d.w_end},      {"comp_end", d.comp_end}, {"t_w", d.t_w},               {"wr_delay", d.wr_delay},
                {"end", d.end},          {"busy_cyc", d.busy_cyc}, {"cores", double(d.cores)},   {"dram_bytes", d.dram_bytes},
-               {"noc_bytes", d.noc_bytes}, {"replay10", d.replay10}};
+               {"noc_bytes", d.noc_bytes}, {"replay10", d.replay10}, {"tiny_cyc", d.tiny_cyc}, {"tiny_kcyc", d.tiny_kcyc}, {"tiny_mv", d.tiny_mv}};
     return p;
 }
 

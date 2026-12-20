@@ -421,6 +421,7 @@ struct Sim {
     std::map<std::pair<bool, double>, std::map<Core, std::array<double, 3>>> pg_terms_x;  // PLN2: page_terms_at
     double mc_bytes = 0;
     double busy = 0;
+    double tiny_cyc = 0, tiny_kcyc = 0, tiny_mv = 0;  // TINY11: reported only (Detail)
 
     Sim(const WeightLayout& w_, const CostEpi& e_, Plan& pl_, double f_) :
         w(w_), epi(e_), pl(pl_), die(geometry_ref(w_)), f(f_), fk(f_ * 1e3) {}
@@ -1914,9 +1915,15 @@ void Sim::closed() {
         comp_end[m] = ce_at(m, nw - 1);
         // busy cycles for the TDP activity: every block's compute and every window's pack, times the class's member
         // count
-        busy += tiny_busy(w, th, double(NB) * blk_c.at(wd) + double(nw) * pack_c.at(wd),
-                          double(int64_t(NB) * kb * m_r * wd), bands_sub_class(m_r, wd, spill)) *
-                mult.at(m);  // (NAT14: tiny tiles at their FPU duty)
+        const double cyc = double(NB) * blk_c.at(wd) + double(nw) * pack_c.at(wd);
+        const double tb = tiny_busy(w, th, cyc, double(int64_t(NB) * kb * m_r * wd), bands_sub_class(m_r, wd, spill)) *
+                          mult.at(m);  // (NAT14: tiny tiles at their FPU duty)
+        busy += tb;
+        if (th < 32) {  // TINY11: reported (terms tiny_cyc / tiny_kcyc / tiny_mv)
+            tiny_cyc += cyc * mult.at(m);
+            tiny_kcyc += tb;
+            tiny_mv += double(int64_t(NB) * kb * m_r * wd) * double(hw::mvmul_pair_cycles(th, w.fidelity)) * mult.at(m);
+        }
     }
     for (int gi = 0; gi < int(groups.size()); ++gi) {
         groups[size_t(gi)].chunk_arr[nchunk - 1] = A(gi, nchunk - 1);
@@ -2205,8 +2212,16 @@ std::tuple<double, double, Detail> Sim::run() {
                 t0 = ce;
             }
             const double cyc = double(b1 - b0) * blk_cyc.at(wd) + pack.at(wd);
-            busy += tiny_busy(w, th, cyc, double(int64_t(b1 - b0) * kb * m_r * wd), bands_sub_class(m_r, wd, spill)) *
-                    mult.at(m);  // (NAT14; TINY4: the subblock's class)
+            {
+                const double tb = tiny_busy(w, th, cyc, double(int64_t(b1 - b0) * kb * m_r * wd), bands_sub_class(m_r, wd, spill)) *
+                                  mult.at(m);  // (NAT14; TINY4: the subblock's class)
+                busy += tb;
+                if (th < 32) {  // TINY11: the tiny compute's cycles and their TDP activity, reported (terms tiny_cyc / tiny_kcyc / tiny_mv)
+                    tiny_cyc += cyc * mult.at(m);
+                    tiny_kcyc += tb;
+                    tiny_mv += double(int64_t(b1 - b0) * kb * m_r * wd) * double(hw::mvmul_pair_cycles(th, w.fidelity)) * mult.at(m);
+                }
+            }
             ce = comp_end[m] = t0 + cyc / fk;
             for (uint32_t bb = b0; bb < b1; ++bb) {
                 pop.at(m)[bb] = ce;
@@ -2496,6 +2511,9 @@ std::tuple<double, double, Detail> Sim::run() {
     det.end = end;
     det.wr_delay = wr_delay;
     det.busy_cyc = busy * in0_k_of(epi);  // CAL2 (DESIGN §2.72): the activation format's FPU power
+    det.tiny_cyc = tiny_cyc;
+    det.tiny_kcyc = tiny_kcyc;
+    det.tiny_mv = tiny_mv;
     det.cores = pl.bbox.size();
     // TDP activity bytes: weight + activation DRAM reads, DRAM output writes; NoC bytes: the multicasts
     det.dram_bytes = sbe + (pl.out_l1 ? 0.0 : tot_out);
@@ -2690,15 +2708,41 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
 
 // The empty program's traced period with the plan's cores and CBs (BSM fit, constants in cost_bands_internal.hpp), less
 // the replay share that DISP_E includes; a call is never priced below it.
-double launch_floor(const Plan& pl, double f, std::optional<uint32_t> ncb_) {
-    const double n = double(pl.bbox.size());
-    const uint32_t ncb = ncb_.value_or(4 + (pl.ks > 1 ? 1 : 0));  // cb_in0, cb_in1, cb_out, cb_part (+ cb_recv)
+namespace {
+// the empty program's traced period (us at 1.35 GHz) with n cores and ncb CBs, the replay share excluded
+double empty_period_us(double n, uint32_t ncb) {
     // PRV-8 (DESIGN §2.42): through the measured points (1 / 32 / 110 cores), linear between, the last segment beyond
     auto pw = [&](const std::array<double, 3>& y) {
         return n <= C::DISP_N[1] ? y[0] + (y[1] - y[0]) * (n - C::DISP_N[0]) / (C::DISP_N[1] - C::DISP_N[0])
                                  : y[1] + (y[2] - y[1]) * (n - C::DISP_N[1]) / (C::DISP_N[2] - C::DISP_N[1]);
     };
-    return noc::at_clock_us(pw(C::DISP_E) + double(ncb) * pw(C::DISP_CB) - C::REPLAY_US / 10.0, 0.0, f);
+    return pw(C::DISP_E) + double(ncb) * pw(C::DISP_CB) - C::REPLAY_US / 10.0;
+}
+uint32_t plan_ncb(const Plan& pl, std::optional<uint32_t> ncb_) {
+    return ncb_.value_or(4 + (pl.ks > 1 ? 1 : 0));  // cb_in0, cb_in1, cb_out, cb_part (+ cb_recv)
+}
+}  // namespace
+
+double launch_floor(const Plan& pl, double f, std::optional<uint32_t> ncb_) {
+    return noc::at_clock_us(empty_period_us(double(pl.bbox.size()), plan_ncb(pl, ncb_)), 0.0, f);
+}
+
+// TINY6 (DESIGN.md 2.78 (c); ported by TINY11, §2.97): the launch's per-core work on the call's critical path. The empty
+// program's traced period grows with its cores and CBs (BSM's measured points: the per-core CB / semaphore / launch
+// configuration and the per-core completion), and in a trace that growth is not hidden behind the previous program: it
+// adds to a working program's span as it does to the empty one's (the 1D / 2D periods' per-core overhead OVH_B is the
+// same mechanism). The n-independent part (the dispatcher's own commands) overlaps the previous program, as before.
+// Measured (Galaxy 295372, a09u14, traced, unprofiled; kernels equal in cycles under the profiler, TINY5): per call
+// at 10 / 100 calls per trace, 8-row M 33 K 256 N 256 P1c1k1 (8 cores) 5.25 / 4.98 us vs P1c1k2 (90 cores, 5 CBs) 5.47
+// / 5.18; M 9 K 512 N 256 bf8 P1c1k1 3.95 / 3.72 vs P1c1k4 (80 cores) 4.25 / 3.97. This term: the plan's empty
+// period less the same CBs' on one core (>= 0), at the clock f. No new constant. Debug hook BANDS_LCORE=0: without it
+double launch_cores_us(const Plan& pl, double f, std::optional<uint32_t> ncb_) {
+    if (debug::get_or("BANDS_LCORE", "") == "0") {
+        return 0.0;
+    }
+    const uint32_t ncb = plan_ncb(pl, ncb_);
+    const double d = empty_period_us(double(pl.bbox.size()), ncb) - empty_period_us(1.0, ncb);
+    return d > 0.0 ? noc::at_clock_us(d, 0.0, f) : 0.0;
 }
 
 dispatch::Terms dispatch_terms_bands(const Plan& pl, double f, int64_t calls) {
@@ -2722,6 +2766,7 @@ std::pair<double, Detail> estimate_plan(const WeightLayout& w, const CostEpi& ep
     // f = clock(activity(T(f))): regula falsi from F_MAX, tolerance 1e-3 GHz (DESIGN §2.0 Clock); each run is one pass
     auto r = clk::solve_clock<Detail>(run, act, C::F_MAX, 1e-3);
     const double disp = launch_floor(pl, r.f);
+    const double lcore = launch_cores_us(pl, r.f);  // TINY6 (c): the launch's per-core work, on the critical path
     r.state.clk = r.f;
     r.state.Da = pl.Da;
     r.state.NB = pl.NB;
@@ -2731,7 +2776,7 @@ std::pair<double, Detail> estimate_plan(const WeightLayout& w, const CostEpi& ep
     for (const auto& g : pl.agroups) {
         r.state.S.push_back(g.S);
     }
-    return {std::max(r.T, disp), r.state};
+    return {std::max(r.T + lcore, disp), r.state};
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::cost

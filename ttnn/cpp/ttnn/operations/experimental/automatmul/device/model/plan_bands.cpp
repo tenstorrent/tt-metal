@@ -126,6 +126,9 @@ std::vector<BandsVariant> BandsPlanner::variants(
             if (sw && rd1_split()) {  // KRN RD1_SPLIT: the swapped variant streams the weight on NoC1
                 continue;
             }
+            if (const int fs = bands_swap_force(); fs >= 0 && int(sw) != fs) {  // TINY4: debug hook BANDS_SWAP (A / B)
+                continue;
+            }
             for (const char* act : (multi ? std::vector<const char*>{"aside", "onerect"} : std::vector<const char*>{"onerect"})) {
                 out.push_back(BandsVariant{sw, act, comp, std::nullopt});
                 // R2D5 (DESIGN.md 2.66): GATHER at P >= 3 (the program's rule: up to S_MAX senders per band, a chain)

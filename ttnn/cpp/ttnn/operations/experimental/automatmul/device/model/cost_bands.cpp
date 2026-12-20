@@ -68,6 +68,20 @@ bool gather_prog_enabled() {
     return on;
 }
 
+// TINY4 (DESIGN.md 2.77; ported by TINY11, §2.97): debug hook BANDS_SWAP (_debug.py): "0" / "1" keeps only the BANDS
+// variants with the activation on NoC1 (no swap) / on NoC0 (swapped), to time both on one call (A / B only); default ""
+// (both). Read once per debug::set generation, per thread.
+int bands_swap_force() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local int v = -1;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        const std::string s = debug::get_or("BANDS_SWAP", "");
+        v = s == "0" ? 0 : (s == "1" ? 1 : -1);
+        gen = g;
+    }
+    return v;
+}
+
 namespace {
 
 // R2D3 (DESIGN.md 2.62): debug hook BANDS_GSND (_debug.py): "1" prices a BANDS plan over an L1-sharded input as the
@@ -766,15 +780,21 @@ MSet mc_sets(const McRes& r) {
     return out;
 }
 
+// TINY4 (DESIGN.md 2.77 (d); ported by TINY11, §2.97): the swapped variant (pl.noc_w 1) streams its weight from the
+// banks' NoC1 doors (noc::EP_NOC1, tt-metal's worker_endpoint subchannel 1) on NoC1's routes (y first, then x): its
+// busiest link loads the same way (was 0: no link term for a NoC1 weight; Galaxy 294411 zones, t8_m1_k5120_n512_bf4: the
+// swapped variant's weight reads ran 5-15 % longer and its span 11 % longer than the unswapped one priced equal). Debug hook
+// BANDS_NOC1L=0: without it (0 for a NoC1 weight, as before)
 double link_load(const Geometry& die, const Plan& pl) {
-    if (pl.noc_w != 0) {
+    if (pl.noc_w != 0 && debug::get_or("BANDS_NOC1L", "") == "0") {
         return 0.0;
     }
     std::map<std::pair<XY, XY>, int64_t> load;
     for (const auto& r : pl.readers) {
-        const XY ep{bands::EP_NOC0[r.bank].first, bands::EP_NOC0[r.bank].second};
+        const XY ep = pl.noc_w == 0 ? XY{bands::EP_NOC0[r.bank].first, bands::EP_NOC0[r.bank].second}
+                                    : XY{noc::EP_NOC1[r.bank].first, noc::EP_NOC1[r.bank].second};
         const int64_t nbytes = int64_t(r.blk) * r.nb;
-        for (const auto& l : Geometry::path0(ep, die.ph(r.core))) {
+        for (const auto& l : (pl.noc_w == 0 ? Geometry::path0(ep, die.ph(r.core)) : Geometry::path1(ep, die.ph(r.core)))) {
             load[l] += nbytes;
         }
     }
