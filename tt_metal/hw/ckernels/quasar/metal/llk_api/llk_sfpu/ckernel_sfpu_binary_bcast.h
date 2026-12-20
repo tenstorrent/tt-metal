@@ -756,8 +756,7 @@ inline void _calculate_sfpu_normalize_bcast_scalar_full_tile_(
     }
 }
 
-[[gnu::error("sfpu_bcast_col_fill is not supported on Quasar")]] void
-sfpu_bcast_col_fill_is_not_supported_on_quasar();
+[[gnu::error("sfpu_bcast_col_fill is not supported on Quasar")]] void sfpu_bcast_col_fill_is_not_supported_on_quasar();
 
 [[gnu::error("sfpu_{add,mul}_prebcast_col_block is not supported on Quasar")]] void
 sfpu_prebcast_col_block_is_not_supported_on_quasar();
