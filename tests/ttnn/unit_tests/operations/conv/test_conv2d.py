@@ -460,7 +460,7 @@ def test_conv2d_docstring_prepared_weights(device, dtype, layout):
     _docstring_conv2d(device, weights_dtype=dtype, prepared=(weights, bias))
 
 
-_DIRTY_MARKER = 777.0
+_DIRTY_MARKER = 776.0
 
 
 def _dirty_dram(device, num_elements):

@@ -631,7 +631,7 @@ def test_prepare_conv_transpose2d_weights_rejects_zero_params(device, override, 
         )
 
 
-_DIRTY_MARKER = 777.0
+_DIRTY_MARKER = 776.0
 
 
 def _dirty_dram(device, num_elements):
