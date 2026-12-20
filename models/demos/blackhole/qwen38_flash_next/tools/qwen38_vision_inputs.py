@@ -45,8 +45,8 @@ def smart_resize(
         raise Qwen38ImageError(
             f"image aspect ratio {max(height, width) / min(height, width):.1f} is over {MAX_ASPECT_RATIO}"
         )
-    h_bar = max(factor, round(height / factor) * factor)
-    w_bar = max(factor, round(width / factor) * factor)
+    h_bar = round(height / factor) * factor
+    w_bar = round(width / factor) * factor
     if h_bar * w_bar > max_pixels:
         beta = math.sqrt((height * width) / max_pixels)
         h_bar = max(factor, math.floor(height / beta / factor) * factor)

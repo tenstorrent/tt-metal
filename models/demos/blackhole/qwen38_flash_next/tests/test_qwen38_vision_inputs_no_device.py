@@ -5,9 +5,11 @@
 
 import base64
 import hashlib
+import io
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 from models.demos.blackhole.qwen38_flash_next.mrope import (
     IMAGE_TOKEN_ID,
@@ -86,6 +88,16 @@ def test_decode_image_and_the_request_digest(expect_error):
     assert inputs.request_digest([decoded, low]) != inputs.request_digest([low, decoded])  # and the order
     with expect_error(inputs.Qwen38ImageError, match="decoded"):
         inputs.decode_image(b"not an image")
+
+
+def test_thin_image_uses_the_same_grid_for_the_prompt_and_patches():
+    data = io.BytesIO()
+    Image.new("RGB", (2032, 11)).save(data, format="PNG")
+    decoded = inputs.decode_image(data.getvalue())
+
+    assert inputs.pixel_patches(decoded).shape == (436, 1536)
+    assert decoded.grid == Qwen38ImageGrid(1, 2, 218)
+    assert decoded.merged_tokens == 109
 
 
 # -- the protocol ------------------------------------------------------------------------------------------------
