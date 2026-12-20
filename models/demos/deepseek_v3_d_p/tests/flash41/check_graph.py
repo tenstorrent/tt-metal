@@ -9,6 +9,7 @@ uninitialized allocations of the actual device shape. This checks graph wiring
 and API constraints only. No serving throughput or allocator measurement.
 """
 
+import argparse
 import math
 import os
 from pathlib import Path
@@ -56,6 +57,15 @@ def _inventory(stage):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--capacity", type=int, default=61440, help="Reserved positions per slot, in whole 5120-token chunks"
+    )
+    parser.add_argument("--slots", type=int, default=2)
+    parser.add_argument(
+        "--warm", action="store_true", help="Run two forward passes on mock dispatch and inspect its allocator"
+    )
+    args = parser.parse_args()
     path = Path(os.environ["TT_METAL_MOCK_CLUSTER_DESC_PATH"])
     if not path.is_file() or path.name != "blackhole_galaxy.yaml":
         raise ValueError("Set TT_METAL_MOCK_CLUSTER_DESC_PATH to the Blackhole Galaxy mock descriptor")
@@ -92,9 +102,30 @@ def main():
         with patch.object(engram.DeviceTable, "from_cache", new=staticmethod(table)), patch.object(
             experts, "load_experts", new=load
         ), patch.object(ttnn, "from_torch", new=upload):
+            if args.warm:
+                from types import SimpleNamespace
+
+                from models.demos.deepseek_v3_d_p.tt.deepseek_v41.runtime import FlashRuntime
+
+                served = ServedCache(mesh, args.slots, args.capacity)
+                config = SimpleNamespace(use_trace=False, weight_cache_path=Path("."))
+                runtime = FlashRuntime(mesh, Path(os.environ["DSV41_HF"]), config)
+                runtime.compile(served)
+                _inventory(runtime.stage)
+                view = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
+                grid = mesh.compute_with_storage_grid_size()
+                print(
+                    f"Mock warm allocation only, slots={args.slots} capacity={args.capacity} "
+                    f"worker_grid={grid.x}x{grid.y} banks={view.num_banks} "
+                    f"allocated_B_per_chip={view.total_bytes_allocated_per_bank*view.num_banks} "
+                    f"free_B_per_bank={view.total_bytes_free_per_bank} "
+                    f"largest_contiguous_B_per_bank={view.largest_contiguous_bytes_free_per_bank}",
+                    flush=True,
+                )
+                return
             ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
             try:
-                served = ServedCache(mesh, 2, 61440)
+                served = ServedCache(mesh, args.slots, args.capacity)
                 stage = FlashStage(mesh, Path(os.environ["DSV41_HF"]), Path("."), served)
                 ids = alloc([1, 1, 640], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
                 record = alloc([1, 1, 1, 3], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
