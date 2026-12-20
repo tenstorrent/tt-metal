@@ -3831,6 +3831,14 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     tm.cyc = cyc;
     tm.busy = busy;
     tm.fence_early = fe;
+    // TINY15 experiment hook PK_CB=x: a PK candidate only where its compute block is at least x times its sender's
+    // serial chain (issue + multicast + flag; A / B only)
+    if (cfg.pk) {
+        const double cbx = std::atof(debug::get_or("PK_CB", "0").c_str());
+        if (cbx > 0.0 && t_blk < cbx * (iss0 + mc0 + fl0)) {
+            return {std::numeric_limits<double>::infinity(), tm};
+        }
+    }
     return {span, tm};
 }
 
