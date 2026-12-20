@@ -1,4 +1,4 @@
-Current item: measure MRCR and stage an isolated W2 accumulation probe | started 2026-12-20 07:44:21 UTC | next: GraphWalks then ARC numerical controls | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: triage MRCR v2 source occurrences and measure the last four histories | started 2026-12-20 08:26:15 UTC | next: GraphWalks then ARC numerical controls | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -112,24 +112,24 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 07:40:50 UTC
+## Run cost at 2026-12-20 08:26:15 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,398.5900 API-equivalent · 2,628,054,047 tokens
+$1,400.1233 API-equivalent · 2,630,029,094 tokens
 
-40.3053 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+41.0625 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2612220081 | 2591425591 | 0 | 4849247 | 2617069328 | 1396.8960 | 145.5937 |
+| gpt-6.3-astra | 2614188159 | 2593332177 | 0 | 4856216 | 2619044375 | 1398.4294 | 146.3508 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2623142777 | 2602064716 | 0 | 4911270 | 2628054047 | 1398.5900 | 40.3053 |
+| Total (elapsed) | 2625110855 | 2603971302 | 0 | 4918239 | 2630029094 | 1400.1233 | 41.0625 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1115070990 | 1106792740 | 0 | 1873382 | 1116944372 | 583.8784 | 40.3053 |
+| main | 1117039068 | 1108699326 | 0 | 1880351 | 1118919419 | 585.4117 | 41.0625 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -139,7 +139,7 @@ $1,398.5900 API-equivalent · 2,628,054,047 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2623142777 | 2602064716 | 0 | 4911270 | 2628054047 | 1398.5900 | 40.3053 |
+| Total (elapsed) | 2625110855 | 2603971302 | 0 | 4918239 | 2630029094 | 1400.1233 | 41.0625 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -609,8 +609,10 @@ $1,398.5900 API-equivalent · 2,628,054,047 tokens
 | compare 512K served adapter and resumed session with FP32 | 3736818 | 3717338 | 0 | 4822 | 3741640 | 1.8357 | 0.4869 |
 | time HTTP through the last full prompt at B1 and B16 | 4027361 | 4011678 | 0 | 4025 | 4031386 | 1.8911 | 1.2948 |
 | run all 22 API tests then both ARC text samples | 3629034 | 3614299 | 0 | 4661 | 3633695 | 1.7500 | 1.4780 |
-| ARC-AGI-2 and FP32 checks of capped, wrong and correct ARC replies | 3356022 | 3347713 | 0 | 3930 | 3359952 | 1.5628 | 1.5005 |
-| Total (elapsed) | 2623142777 | 2602064716 | 0 | 4911270 | 2628054047 | 1398.5900 | 40.3053 |
+| ARC-AGI-2 and FP32 checks of capped, wrong and correct ARC replies | 3356022 | 3347713 | 0 | 3930 | 3359952 | 1.5628 | 1.5006 |
+| measure eight MRCR v2 histories and prepare the ARC effort comparison | 915330 | 867569 | 0 | 3457 | 918787 | 0.8674 | 0.0588 |
+| measure MRCR and stage an isolated W2 accumulation probe | 1052748 | 1039017 | 0 | 3512 | 1056260 | 0.6659 | 0.6983 |
+| Total (elapsed) | 2625110855 | 2603971302 | 0 | 4918239 | 2630029094 | 1400.1233 | 41.0625 |
 
 <!-- /measured-costs -->
 
@@ -2744,3 +2746,9 @@ The ARC control is prepared at 4b040c0134f (.057 h including driver tests, 159 g
 During the MRCR run, stage a standalone arithmetic test for the 32K disagreement. Split only the first twelve visits' down projection into eight 288-product expert sums before FP32 addition. Leave W13, route selection, scaling, low products, later visits, TP order, storage and the deployed variant unchanged. The CPU comparison in [the MoE investigation](tt/moe/NOTES.md) and the isolated chip comparison give a reason to try this. On the same split operands the measured W2 rounding error fell from 2.823 to .611 ppm. The isolated fixed-input replay predicts only .610 to .598 ppm after convolution in the first six visits, so the effect on top-1 could go either way. Cost bound for B1 is seven extra 4 KiB reads and writes per visit, 56 KiB per core, about 16 µs across twelve visits at 32 B/cycle and 1350 MHz before synchronization and adds. Keep the reference, masks, session checks and comparison populations fixed. Compare each schedule to its own cold adapter for bit equality, and to FP32 for quality. No expectation of bit equality across arithmetic changes.
 
 Initial investigation and offline cross compilation .27 agent h against .25 h review and up to 1 h prototyping. Estimate .10 h integration and .15–.30 h for the standalone check with warm-up. Test only after the evaluation worker releases the mesh.
+
+W2 integration .022 h through 07:45:21 UTC. 160 guarded host checks passed, including each visit's variant across all five decode widths. Experimental adapter isolated in the test driver. No change to the serving choice.
+
+#### MRCR v2 at 6fa2f94e6cf
+
+Interim triage at four of eight. The first, third and fourth runs stopped with empty final answers at the cap. The second had a correct marker, with a 2,192-character continuation that exactly reproduces the eighth occurrence's response, although the request asked for the sixth. Compared against the eight messages following identical user queries, the match was at zero-based message index 1470, expected 1254. This is an occurrence-selection error.
