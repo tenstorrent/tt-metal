@@ -1,4 +1,4 @@
-Current item: finish the paired ARC-2 comparison | started 2026-12-20 13:11:49 UTC | next: W2 against FP32 and exact session replay | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: compare separate W2 expert sums with FP32 on short, 32K and SWE | started 2026-12-20 13:31:57 UTC | next: replay 32K profiles with matching adapter logits | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2850,3 +2850,9 @@ Isolated prefill benchmark integration .017 h, 161 host checks passed. The ARC c
 **ARC-1 5/24** (20.83%, Wilson 95% 9.24–40.47%, [card 84.5%](https://thinkingmachines.ai/model-card/inkling-2-mini/)). All 24 task hashes match. Every prompt changed in exactly one token. Of the nine originally visible answers seven were still visible, including the five correct. None of the 15 originally capped answers finished. All five correct were correct in both runs. 17 caps without visible text and two complete wrong answers. The bounded recipe did not improve completion, so keep the original high-effort evaluation. Both effort and cap changed and fresh samples were drawn. These data do not establish the isolated effect of effort.
 
 Run time .31583 h. 22,537 prompt and 171,837 output tokens. Zero cached, no preemptions or other flags. Engine TTFT 4.098 s, 14.22 tokens/s per user. Client 6.810 s and 14.30. Wall throughput 151.13 tokens/s. Host 0/16,386 steps. 17.45 s in prefill, 1.65% of estimated model time. Resident 16,365 intervals, 68.279 ms vs 63.338 ms calibrated, 4.942 ms overhead.
+
+**ARC-2 0/24** (Wilson 95% 0–13.80%, [card 49.3%](https://thinkingmachines.ai/model-card/inkling-2-mini/)). All 24 task hashes matched and every prompt differed by one token. All 24 capped before a visible answer in both runs. .33635 h elapsed. 34,102 prompt and 196,608 output tokens. Zero cached, no preemptions or other flags. Engine TTFT 6.412 s, 13.68 tokens/s per user. Client 9.284 s and 13.74. Total 162.37 tokens/s wall. Host 0/16,388 steps. 23.73 s in prefill, 2.12% of estimated model time. Resident 16,372 intervals, 72.431 ms vs 66.705 calibrated, 5.725 ms overhead. Both low-effort suites, startup and TTI .798 h vs ~1 h budgeted, clean exit.
+
+### W2 trial at a4162134089
+
+Run the [predeclared arithmetic control](#separate-w2-expert-sums) on a separate adapter, preserving the measured serving choice. Three fixtures first, with the full 9,232-page allocation and all traces. Compare to 70c002d4a37 on the same masks and targets.
