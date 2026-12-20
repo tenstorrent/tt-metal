@@ -309,7 +309,7 @@ def test_automatmul_uneven_dram_sharded_weight_three_widths(device):
     """an uneven DRAM-sharded weight whose cut last shard leaves strips of three widths (N = 3400 as 8 x 480: 2 of 15
     tiles in bank 7). Refused before NAT6; since NAT6 F15 / F16 (DESIGN.md, SUPPORT_MATRIX "native") read in place tile
     by tile through its TensorAccessor, no conversion (REL3 2026-12-19: Galaxy 297213 found the old refusal test stale).
-    prepare_weight still converts it to strips."""
+    prepare_weight keeps it in place too (layout_kind "dram_sharded", as test_automatmul_uneven_dram_sharded_weight)."""
     amm = ttnn.experimental.automatmul
     K, N = 1024, 3400
     w_t, t = _uneven_dram_ws(device, K, N, 480)
@@ -322,7 +322,7 @@ def test_automatmul_uneven_dram_sharded_weight_three_widths(device):
     p = pcc(ttnn.to_torch(y).float(), a_t @ w_t)
     assert p >= PCC["bf8"], f"PCC {p:.5f} ({info})"
     w = amm.prepare_weight(device, t, math_fidelity="HiFi2")
-    assert w.layout_kind == "strips"
+    assert w.layout_kind == "dram_sharded"  # in place, no copy (Galaxy 297901)
     assert pcc(ttnn.to_torch(amm.linear(a, w)).float(), a_t @ w_t) >= PCC["bf8"]
 
 
