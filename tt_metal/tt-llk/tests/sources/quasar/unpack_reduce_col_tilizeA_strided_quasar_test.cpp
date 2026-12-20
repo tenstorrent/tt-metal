@@ -39,6 +39,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const auto tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
 
+    // The unpack half of tilizeA_B_reduce_init: program both buffer descriptors, then the strided reduce init.
+    const auto reduce_init = [&]()
+    {
+        // SrcA is tilized out of a row-major tensor, so its descriptor must address L1 in units of a single
+        // 16-datum row (y_dim = z_dim = 1) for every tile shape.
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::L1AccessMode::Strided>(
+            tensor_shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+
+        // SrcB holds the reduce scalar and is unpacked face by face, so it uses the tile-shaped descriptor.
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(tensor_shape, L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
+
+        _llk_unpack_reduce_col_tilizeA_strided_init_<POOL_TYPE>(ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::BFD_ID_UNP1, FULL_CT_DIM, tensor_shape);
+    };
+
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
@@ -47,17 +61,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("INIT")
-        // SrcA is tilized out of a row-major tensor, so its descriptor must address L1 in units of a single
-        // 16-datum row (y_dim = z_dim = 1) for every tile shape.
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::L1AccessMode::Strided>(
-            tensor_shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
-        constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
-
-        // SrcB holds the reduce scalar and is unpacked face by face, so it uses the tile-shaped descriptor.
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(tensor_shape, L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
-        constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
-
-        _llk_unpack_reduce_col_tilizeA_strided_init_<POOL_TYPE>(bfd_a, bfd_b, FULL_CT_DIM, tensor_shape);
+        reduce_init();
 
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -70,7 +74,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
             for (std::uint32_t bank = 0; bank < 2; bank++)
             {
-                TT_UNPACR1_FACE_INC(0, 0, 0, 0, bfd_b, 1 /*Set Dvalid*/);
+                TT_UNPACR1_FACE_INC(0, 0, 0, 0, ckernel::trisc::BFD_ID_UNP1, 1 /*Set Dvalid*/);
             }
         }
         PROFILER_SYNC();
@@ -100,6 +104,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt++)
                 {
+                    if constexpr (REINIT_PER_BLOCK)
+                    {
+                        // Production pool kernels call tilizeA_B_reduce_init before every block.
+                        reduce_init();
+                    }
                     for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
                     {
                         const std::uint32_t l1_unpack_tilize_idx = block_rt * y_stride_external + block_ct;
@@ -129,10 +138,35 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t TILE_CNT    = params.TILE_CNT;
-    const std::uint32_t num_faces   = params.num_faces;
+    const std::uint32_t TILE_CNT     = params.TILE_CNT;
+    const std::uint32_t num_faces    = params.num_faces;
+    const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
+    const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
 #endif
     const auto tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
+
+    // The math half of tilizeA_B_reduce_init.
+    const auto reduce_init = [&]()
+    {
+        _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>(
+            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape);
+    };
+
+    // Reduces the tiles one block row at a time, in the order the unpacker tilizes them.
+    const auto reduce_blocks = [&]()
+    {
+        for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt++)
+        {
+            if constexpr (REINIT_PER_BLOCK)
+            {
+                reduce_init();
+            }
+            for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
+            {
+                _llk_math_reduce_<POOL_TYPE, REDUCE_DIM>(block_rt * BLOCK_CT_DIM + block_ct, tensor_shape);
+            }
+        }
+    };
 
     DataFormat math_format = static_cast<DataFormat>(formats.math);
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
@@ -149,8 +183,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
         }
 
-        _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>(
-            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape);
+        reduce_init();
 
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -178,20 +211,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                for (std::uint32_t i = 0; i < TILE_CNT; ++i)
-                {
-                    _llk_math_reduce_<POOL_TYPE, REDUCE_DIM>(i, tensor_shape);
-                }
+                reduce_blocks();
             }
         }
         else
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                for (std::uint32_t i = 0; i < TILE_CNT; ++i)
-                {
-                    _llk_math_reduce_<POOL_TYPE, REDUCE_DIM>(i, tensor_shape);
-                }
+                reduce_blocks();
                 _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
             }
         }

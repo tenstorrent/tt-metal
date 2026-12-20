@@ -14,12 +14,17 @@
 #include <enchantum/enchantum.hpp>
 #include <algorithm>
 #include <mutex>
+#include <optional>
+#include <utility>
 
 #include <tt_stl/assert.hpp>
 #include "tt-metalium/memory/buffer/buffer_types.hpp"
 #include "impl/allocator/bank_manager.hpp"
+#include "impl/allocator/bank_layout.hpp"
+#include "impl/allocator/banked_region.hpp"
+#include "impl/allocator/trace_region.hpp"
+#include <tt-metalium/vocabulary/node_coord.hpp>
 #include "impl/allocator/allocator_types.hpp"
-#include "impl/trace/trace_buffer.hpp"
 #include <tt-metalium/utils/math.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "impl/allocator/allocator.hpp"
@@ -45,85 +50,81 @@ AllocatorImpl::AllocatorImpl(const AllocatorConfig& alloc_config) :
     }
 }
 
+namespace {
+
+// The index of buffer_type in AllocatorImpl::regions_.
+size_t region_index(BufferType buffer_type) {
+    const auto index = static_cast<size_t>(buffer_type);
+    TT_FATAL(index < enchantum::count<BufferType>, "Buffer type {} is out of range", index);
+    return index;
+}
+
+}  // namespace
+
+const BankedRegion& AllocatorImpl::region(BufferType buffer_type) const {
+    const BankedRegion& found = regions_[region_index(buffer_type)];
+    if (!found.manager) {
+        TT_THROW("Unsupported buffer type!");
+    }
+    return found;
+}
+
+BankedRegion& AllocatorImpl::region(BufferType buffer_type) {
+    return const_cast<BankedRegion&>(std::as_const(*this).region(buffer_type));
+}
+
+void AllocatorImpl::set_region(BufferType buffer_type, BankedRegion banked_region) {
+    TT_FATAL(banked_region.manager, "The {} region has no bank manager", enchantum::to_string(buffer_type));
+    BankedRegion& stored = regions_[region_index(buffer_type)];
+    TT_FATAL(!stored.manager, "The {} region is already set", enchantum::to_string(buffer_type));
+    stored = std::move(banked_region);
+}
+
 void AllocatorImpl::validate_bank_assignments() const {
-    TT_ASSERT(not bank_id_to_dram_channel_.empty() and not dram_channel_to_bank_ids_.empty());
-    TT_ASSERT(dram_channel_to_bank_ids_.size() == config_->num_dram_channels);
-    TT_ASSERT(not bank_id_to_logical_core_.empty() and not logical_core_to_bank_ids_.empty());
+    TT_ASSERT(region(BufferType::DRAM).layout.num_nodes() > 0);
+    TT_ASSERT(region(BufferType::DRAM).layout.num_nodes() == config_->num_dram_channels);
+    TT_ASSERT(region(BufferType::L1).layout.num_nodes() > 0);
 }
 
 void AllocatorImpl::init_one_bank_per_channel() {
-    // DRAM bank is between unreserved start and trace_region start: UNRESERVED | DRAM BANK | TRACE REGION
-    // trace_region_size is the TOTAL trace budget across all DRAM banks (not per-bank). Trace buffers are
-    // interleaved evenly across banks, so each bank reserves ceil(trace_region_size / num_banks). This is
-    // rounded up to a whole multiple of the max trace buffer page size (rather than just dram_alignment) so
-    // that the per-bank reservation always holds a whole number of trace pages: a trace whose total size fits
-    // the budget but whose pages skew onto a subset of banks (interleaving biases the leading pages toward the
-    // low banks) still fits per-bank. The aggregate reserved capacity (per_bank_trace_size * num_banks) is
-    // therefore >= trace_region_size.
-    DeviceAddr per_bank_trace_size = 0;
-    if (config_->trace_region_size > 0) {
-        per_bank_trace_size = round_up(
-            div_up(config_->trace_region_size, static_cast<size_t>(config_->num_dram_channels)), kMaxTraceBufPageSize);
-    }
-    DeviceAddr dram_bank_size = config_->dram_bank_size - config_->dram_unreserved_base - per_bank_trace_size;
+    // Each DRAM bank is UNRESERVED | DRAM | TRACE, with the trace region at the top.
+    const DeviceAddr per_bank_trace_size =
+        trace_region_size_per_bank(config_->trace_region_size, config_->num_dram_channels);
+    const DeviceAddr dram_bank_size = config_->dram_bank_size - config_->dram_unreserved_base - per_bank_trace_size;
     std::vector<int64_t> bank_offsets(config_->num_dram_channels);
     for (uint32_t channel_id = 0; channel_id < config_->num_dram_channels; channel_id++) {
         bank_offsets.at(channel_id) = static_cast<int32_t>(config_->dram_bank_offsets.at(channel_id));
     }
-    dram_manager_ = std::make_unique<BankManager>(
+    // One bank per channel. The logical DRAM grid is one row, so channel c is the node {c, 0}. Storing the unused y
+    // costs a few bytes per channel and lets DRAM share BankLayout with SRAM.
+    BankLayout dram_layout = BankLayout::one_row(config_->num_dram_channels);
+    set_region(
         BufferType::DRAM,
-        bank_offsets,
-        dram_bank_size,
-        config_->dram_alignment,
-        config_->dram_alignment,
-        config_->dram_unreserved_base,
-        config_->disable_interleaved);
-    for (uint32_t bank_id = 0; bank_id < config_->num_dram_channels; bank_id++) {
-        CoreCoord logical_core = CoreCoord{bank_id, 0};
-        bank_id_to_dram_channel_.insert({bank_id, bank_id});
-        dram_channel_to_bank_ids_.insert({bank_id, {bank_id}});
-        logical_core_to_bank_ids_[BufferType::DRAM].insert({logical_core, {bank_id}});
-    }
-    // Trace buffers are allocated in this region (top-down). Trace region is offset at dram_bank_size + UNRESERVED
-    // offset
-    trace_buffer_manager_ = std::make_unique<BankManager>(
+        BankedRegion{
+            .manager = std::make_unique<BankManager>(
+                BufferType::DRAM,
+                bank_offsets,
+                dram_bank_size,
+                config_->dram_alignment,
+                config_->dram_alignment,
+                config_->dram_unreserved_base,
+                config_->disable_interleaved),
+            .layout = dram_layout,
+        });
+    // Trace buffers are allocated in this region (top-down).
+    set_region(
         BufferType::TRACE,
-        bank_offsets,
-        per_bank_trace_size,
-        config_->dram_alignment,
-        config_->dram_alignment,
-        dram_bank_size + config_->dram_unreserved_base,
-        config_->disable_interleaved);
-    for (uint32_t bank_id = 0; bank_id < config_->num_dram_channels; bank_id++) {
-        CoreCoord logical_core = CoreCoord{bank_id, 0};
-        bank_id_to_dram_channel_.insert({bank_id, bank_id});
-        dram_channel_to_bank_ids_.insert({bank_id, {bank_id}});
-        logical_core_to_bank_ids_[BufferType::TRACE].insert({logical_core, {bank_id}});
-    }
-}
-
-void AllocatorImpl::init_one_bank_per_l1() {
-    TT_ASSERT(config_->l1_small_size == 0);
-    uint32_t num_l1_banks = config_->worker_grid.num_cores();
-    // Space up to L1 unreserved base is reserved for risc binaries, kernel args, debug and perf monitoring tools
-    DeviceAddr l1_bank_size = config_->worker_l1_size - config_->l1_unreserved_base;
-    std::vector<int64_t> bank_offsets(num_l1_banks, 0);
-    l1_manager_ = std::make_unique<BankManager>(
-        BufferType::L1,
-        bank_offsets,
-        l1_bank_size,
-        config_->l1_alignment,
-        config_->dram_alignment,
-        config_->l1_unreserved_base,
-        config_->disable_interleaved);
-
-    uint32_t bank_id = 0;
-    const auto& cores = corerange_to_cores(config_->worker_grid, std::nullopt, true);
-    for (const auto& logical_core : cores) {
-        bank_id_to_logical_core_.insert({bank_id, logical_core});
-        logical_core_to_bank_ids_[BufferType::L1].insert({logical_core, {bank_id}});
-        bank_id++;
-    }
+        BankedRegion{
+            .manager = std::make_unique<BankManager>(
+                BufferType::TRACE,
+                bank_offsets,
+                per_bank_trace_size,
+                config_->dram_alignment,
+                config_->dram_alignment,
+                config_->dram_unreserved_base + dram_bank_size,
+                config_->disable_interleaved),
+            .layout = std::move(dram_layout),
+        });
 }
 
 void AllocatorImpl::verify_safe_allocation() const {
@@ -155,6 +156,9 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
     if (config_->disable_interleaved) {
         TT_FATAL(num_cores.has_value(), "Interleaved allocation is disabled, see validate_num_banks");
     }
+    if (buffer_type == BufferType::L1_SMALL) {
+        TT_FATAL(num_cores.has_value(), "L1_SMALL only supports sharded allocations, see validate_num_banks");
+    }
 
     // Per-core allocation path: each core gets an independent address
     if (buffer->impl().per_core_allocation_) {
@@ -166,13 +170,16 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
         const std::vector<CoreCoord> cores = allocator::per_node_allocation_nodes(buffer->impl().shard_spec_);
         DeviceAddr alloc_size = buffer->aligned_size_per_bank();
 
+        BankedRegion& l1 = region(BufferType::L1);
         std::unordered_map<CoreCoord, DeviceAddr> addrs;
         for (const auto& core : cores) {
-            auto bank_id = logical_core_to_bank_ids_.at(BufferType::L1).at(core).at(0);
+            const auto* bank_ids = l1.layout.bank_ids(core);
+            TT_FATAL(bank_ids != nullptr, "No L1 bank exists for core {}", core.str());
+            auto bank_id = bank_ids->at(0);
             // PrefetcherPipe / persistent L1 sit outside BankManager. Per-core placement
             // must skip this core's persistent occupancy; lockstep uses the flattened
             // all-cores list below because it picks one address for every bank.
-            addrs[core] = l1_manager_->allocate_buffer(
+            addrs[core] = l1.manager->allocate_buffer(
                 alloc_size,
                 page_size,
                 bottom_up,
@@ -190,9 +197,6 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
     }
 
     switch (buffer_type) {
-        case BufferType::DRAM:
-            address = dram_manager_->allocate_buffer(size, page_size, bottom_up, config_->compute_grid, num_cores);
-            break;
         case BufferType::L1: {
             // In HYBRID mode the per-core allocators hand out addresses this one cannot see, so
             // gather their occupied ranges and keep the lockstep address clear of them.
@@ -265,7 +269,8 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
             // so unsorted and overlapping ranges are fine.
             additional_ranges.insert(
                 additional_ranges.end(), hybrid_remote_occupied_ranges_.begin(), hybrid_remote_occupied_ranges_.end());
-            address = l1_manager_->allocate_buffer(
+            BankManager& l1_manager = *region(BufferType::L1).manager;
+            address = l1_manager.allocate_buffer(
                 size,
                 page_size,
                 bottom_up,
@@ -276,17 +281,9 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
                 scoped_dependent_allocators);
             break;
         }
-        case BufferType::L1_SMALL: {
-            TT_FATAL(num_cores.has_value(), "L1_SMALL only supports sharded allocations, see validate_num_banks");
-            address = l1_small_manager_->allocate_buffer(size, page_size, bottom_up, config_->compute_grid, num_cores);
-            break;
-        }
-        case BufferType::TRACE:
-            address =
-                trace_buffer_manager_->allocate_buffer(size, page_size, bottom_up, config_->compute_grid, num_cores);
-            break;
         default: {
-            TT_THROW("Unsupported buffer type!");
+            BankManager& manager = *region(buffer_type).manager;
+            address = manager.allocate_buffer(size, page_size, bottom_up, config_->compute_grid, num_cores);
         }
     }
     allocated_buffers_.insert(buffer);
@@ -306,8 +303,10 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
         TT_FATAL(buffer_type == BufferType::L1, "per_core_allocation is only supported for L1 buffers");
         using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
         for (const auto& [core, addr] : buffer->impl().per_core_addresses_) {
-            auto bank_id = logical_core_to_bank_ids_.at(BufferType::L1).at(core).at(0);
-            l1_manager_->deallocate_buffer(addr, AllocatorID{bank_id + 1});
+            const auto* bank_ids = region(BufferType::L1).layout.bank_ids(core);
+            TT_FATAL(bank_ids != nullptr, "No L1 bank exists for core {}", core.str());
+            auto bank_id = bank_ids->at(0);
+            region(BufferType::L1).manager->deallocate_buffer(addr, AllocatorID{bank_id + 1});
         }
         allocated_buffers_.erase(buffer);
         if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
@@ -316,15 +315,7 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
         return;
     }
 
-    switch (buffer_type) {
-        case BufferType::DRAM: dram_manager_->deallocate_buffer(address); break;
-        case BufferType::L1: l1_manager_->deallocate_buffer(address); break;
-        case BufferType::L1_SMALL: l1_small_manager_->deallocate_buffer(address); break;
-        case BufferType::TRACE: trace_buffer_manager_->deallocate_buffer(address); break;
-        default: {
-            TT_THROW("Unsupported buffer type!");
-        }
-    }
+    region(buffer_type).manager->deallocate_buffer(address);
     allocated_buffers_.erase(buffer);
     if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
         this->record_deallocation(buffer->unique_id());
@@ -333,10 +324,11 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
 
 void AllocatorImpl::deallocate_buffers() {
     std::lock_guard<std::mutex> lock(mutex_);
-    dram_manager_->deallocate_all();
-    l1_manager_->deallocate_all();
-    l1_small_manager_->deallocate_all();
-    trace_buffer_manager_->deallocate_all();
+    for (BankedRegion& banked_region : regions_) {
+        if (banked_region.manager) {
+            banked_region.manager->deallocate_all();
+        }
+    }
     if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
         this->record_all_deallocations();
     }
@@ -380,19 +372,19 @@ void AllocatorImpl::end_hybrid_allocation() {
 std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_l1_allocated_ranges(
     BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return allocator::coalesce(l1_manager_->get_allocated_ranges(allocator_id));
+    return allocator::coalesce(region(BufferType::L1).manager->get_allocated_ranges(allocator_id));
 }
 
 void AllocatorImpl::mirror_lockstep_allocation(DeviceAddr address, DeviceAddr size) {
     std::lock_guard<std::mutex> lock(mutex_);
     using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
-    l1_manager_->mark_allocated(AllocatorID{0}, address, size);
+    region(BufferType::L1).manager->mark_allocated(AllocatorID{0}, address, size);
 }
 
 void AllocatorImpl::unmirror_lockstep_allocation(DeviceAddr address) {
     std::lock_guard<std::mutex> lock(mutex_);
     using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
-    l1_manager_->mark_deallocated(AllocatorID{0}, address);
+    region(BufferType::L1).manager->mark_deallocated(AllocatorID{0}, address);
 }
 
 std::unordered_set<Buffer*> AllocatorImpl::get_allocated_buffers() const {
@@ -407,7 +399,7 @@ size_t AllocatorImpl::get_num_allocated_buffers() const {
 
 std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_dram_allocations() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return dram_manager_->get_allocated_ranges();
+    return region(BufferType::DRAM).manager->get_allocated_ranges();
 }
 
 bool AllocatorImpl::is_buffer_allocated_at(size_t unique_id, DeviceAddr address) const {
@@ -419,30 +411,12 @@ bool AllocatorImpl::is_buffer_allocated_at(size_t unique_id, DeviceAddr address)
 
 uint32_t AllocatorImpl::get_num_banks(const BufferType& buffer_type) const {
     // Don't lock mutex_ because the number of banks is a constant and does not change.
-    switch (buffer_type) {
-        case BufferType::DRAM: return dram_manager_->num_banks();
-        case BufferType::L1: return l1_manager_->num_banks();
-        case BufferType::L1_SMALL: return l1_small_manager_->num_banks();
-        case BufferType::TRACE: return trace_buffer_manager_->num_banks();
-        default: {
-            TT_THROW("Unsupported buffer type!");
-        }
-    }
-    return 0;
+    return region(buffer_type).manager->num_banks();
 }
 
 DeviceAddr AllocatorImpl::get_bank_size(const BufferType& buffer_type) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    switch (buffer_type) {
-        case BufferType::DRAM: return dram_manager_->bank_size();
-        case BufferType::L1: return l1_manager_->bank_size();
-        case BufferType::L1_SMALL: return l1_small_manager_->bank_size();
-        case BufferType::TRACE: return trace_buffer_manager_->bank_size();
-        default: {
-            TT_THROW("Unsupported buffer type!");
-        }
-    }
-    return 0;
+    return region(buffer_type).manager->bank_size();
 }
 
 // Reject reserved, misaligned and out-of-range SRAM before constructing addressed buffers.
@@ -459,55 +433,47 @@ void AllocatorImpl::validate_l1_range(DeviceAddr address, DeviceAddr size, Buffe
 
 uint32_t AllocatorImpl::get_dram_channel_from_bank_id(uint32_t bank_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    TT_ASSERT(bank_id_to_dram_channel_.contains(bank_id));
-    return bank_id_to_dram_channel_.at(bank_id);
+    std::optional<NodeCoord> node = region(BufferType::DRAM).layout.node(bank_id);
+    TT_FATAL(node.has_value(), "No DRAM bank exists with id {}", bank_id);
+    return static_cast<uint32_t>(node->x);
 }
 
 CoreCoord AllocatorImpl::get_logical_core_from_bank_id(uint32_t bank_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    TT_ASSERT(bank_id_to_logical_core_.contains(bank_id));
-    return bank_id_to_logical_core_.at(bank_id);
+    std::optional<NodeCoord> node = region(BufferType::L1).layout.node(bank_id);
+    TT_FATAL(node.has_value(), "No L1 bank exists with id {}", bank_id);
+    return *node;
 }
 
 int32_t AllocatorImpl::get_bank_offset(BufferType buffer_type, uint32_t bank_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    switch (buffer_type) {
-        case BufferType::DRAM: return dram_manager_->bank_offset(bank_id);
-        case BufferType::L1: return l1_manager_->bank_offset(bank_id);
-        case BufferType::L1_SMALL: return l1_small_manager_->bank_offset(bank_id);
-        case BufferType::TRACE: return trace_buffer_manager_->bank_offset(bank_id);
-        default: {
-            TT_THROW("Unsupported buffer type!");
-        }
-    }
+    return region(buffer_type).manager->bank_offset(bank_id);
 }
 
 const std::vector<uint32_t>& AllocatorImpl::get_bank_ids_from_dram_channel(uint32_t dram_channel) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!dram_channel_to_bank_ids_.contains(dram_channel)) {
+    const auto* bank_ids = region(BufferType::DRAM).layout.bank_ids(NodeCoord{dram_channel, 0});
+    if (bank_ids == nullptr) {
         TT_THROW("No DRAM bank exists for DRAM channel {}", dram_channel);
     }
-    return dram_channel_to_bank_ids_.at(dram_channel);
+    return *bank_ids;
 }
 
 const std::vector<uint32_t>& AllocatorImpl::get_bank_ids_from_logical_core(
     BufferType buffer_type, const CoreCoord& logical_core) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!logical_core_to_bank_ids_.at(buffer_type).contains(logical_core)) {
+    const auto* bank_ids = region(buffer_type).layout.bank_ids(logical_core);
+    if (bank_ids == nullptr) {
         TT_THROW("No {} bank exists for core {}", enchantum::to_string(buffer_type), logical_core.str());
     }
-    return logical_core_to_bank_ids_.at(buffer_type).at(logical_core);
+    return *bank_ids;
 }
 
 const std::vector<uint32_t>* AllocatorImpl::find_bank_ids(BufferType buffer_type, const CoreCoord& logical_core) const {
-    // Don't lock mutex_ because logical_core_to_bank_ids_ is populated during init and is not
-    // mutated afterwards, the same reasoning get_num_banks() relies on.
-    auto banks = logical_core_to_bank_ids_.find(buffer_type);
-    if (banks == logical_core_to_bank_ids_.end()) {
-        return nullptr;
-    }
-    auto core_banks = banks->second.find(logical_core);
-    return core_banks == banks->second.end() ? nullptr : &core_banks->second;
+    // Don't lock mutex_ because regions_ is populated during init and is not mutated afterwards,
+    // the same reasoning get_num_banks() relies on.
+    // A buffer type without a region has an empty layout.
+    return regions_[region_index(buffer_type)].layout.bank_ids(logical_core);
 }
 
 bool AllocatorImpl::has_bank(BufferType buffer_type, const CoreCoord& logical_core) const {
@@ -543,54 +509,28 @@ DeviceAddr AllocatorImpl::get_base_allocator_addr(const HalMemType& mem_type) co
 
 Statistics AllocatorImpl::get_statistics(const BufferType& buffer_type) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    Statistics stats;
-    switch (buffer_type) {
-        case BufferType::DRAM: return dram_manager_->get_statistics();
-        case BufferType::L1: return l1_manager_->get_statistics();
-        case BufferType::L1_SMALL: return l1_small_manager_->get_statistics();
-        case BufferType::TRACE: return trace_buffer_manager_->get_statistics();
-        default: {
-            TT_THROW("Unsupported buffer type!");
-        }
-    }
-    return stats;
+    return region(buffer_type).manager->get_statistics();
 }
 
 MemoryBlockTable AllocatorImpl::get_memory_block_table(const BufferType& buffer_type) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    switch (buffer_type) {
-        case BufferType::DRAM: return dram_manager_->get_memory_block_table();
-        case BufferType::L1: return l1_manager_->get_memory_block_table();
-        case BufferType::L1_SMALL: return l1_small_manager_->get_memory_block_table();
-        case BufferType::TRACE: return trace_buffer_manager_->get_memory_block_table();
-        default: {
-            TT_THROW("Unsupported buffer type!");
-        }
-    }
+    return region(buffer_type).manager->get_memory_block_table();
 }
 
 void AllocatorImpl::dump_memory_blocks(const BufferType& buffer_type, std::ostream& out) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    switch (buffer_type) {
-        case BufferType::DRAM: dram_manager_->dump_blocks(out); break;
-        case BufferType::L1: l1_manager_->dump_blocks(out); break;
-        case BufferType::L1_SMALL: l1_small_manager_->dump_blocks(out); break;
-        case BufferType::TRACE: trace_buffer_manager_->dump_blocks(out); break;
-        default: {
-            TT_THROW("Unsupported buffer type!");
-        }
-    }
+    region(buffer_type).manager->dump_blocks(out);
 }
 
 std::optional<DeviceAddr> AllocatorImpl::get_lowest_occupied_l1_address(uint32_t bank_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     // l1_manager always sits below l1_small_manager in the address space, so there is no need to check l1_small_manager
     using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
-    auto lowest = l1_manager_->lowest_occupied_address(bank_id, AllocatorID{0});
+    auto lowest = region(BufferType::L1).manager->lowest_occupied_address(bank_id, AllocatorID{0});
     // In HYBRID mode, also check this bank's per-core allocator (AllocatorID{bank_id + 1}), since it may
     // have occupied a lower address range in this bank.
     if (config_->allocator_mode == AllocatorMode::HYBRID) {
-        auto per_core = l1_manager_->lowest_occupied_address(bank_id, AllocatorID{bank_id + 1});
+        auto per_core = region(BufferType::L1).manager->lowest_occupied_address(bank_id, AllocatorID{bank_id + 1});
         if (per_core.has_value()) {
             lowest = lowest.has_value() ? std::make_optional(std::min(*lowest, *per_core)) : per_core;
         }
@@ -600,61 +540,46 @@ std::optional<DeviceAddr> AllocatorImpl::get_lowest_occupied_l1_address(uint32_t
 
 void AllocatorImpl::shrink_allocator_size(const BufferType& buffer_type, DeviceAddr shrink_size, bool bottom_up) {
     std::lock_guard<std::mutex> lock(mutex_);
-    switch (buffer_type) {
-        case BufferType::DRAM: dram_manager_->shrink_size(shrink_size, bottom_up); break;
-        case BufferType::L1: l1_manager_->shrink_size(shrink_size, bottom_up); break;
-        case BufferType::L1_SMALL: l1_small_manager_->shrink_size(shrink_size, bottom_up); break;
-        case BufferType::TRACE: trace_buffer_manager_->shrink_size(shrink_size, bottom_up); break;
-        default: {
-            TT_THROW("Unsupported buffer type!");
-        }
-    }
+    region(buffer_type).manager->shrink_size(shrink_size, bottom_up);
 }
 
 void AllocatorImpl::reset_allocator_size(const BufferType& buffer_type) {
     std::lock_guard<std::mutex> lock(mutex_);
-    switch (buffer_type) {
-        case BufferType::DRAM: dram_manager_->reset_size(); break;
-        case BufferType::L1: l1_manager_->reset_size(); break;
-        case BufferType::L1_SMALL: l1_small_manager_->reset_size(); break;
-        case BufferType::TRACE: trace_buffer_manager_->reset_size(); break;
-        default: {
-            TT_THROW("Unsupported buffer type!");
-        }
-    }
+    region(buffer_type).manager->reset_size();
 }
 
 void AllocatorImpl::begin_dram_high_water_mark_tracking() {
     std::lock_guard<std::mutex> lock(mutex_);
-    dram_manager_->begin_high_water_mark_tracking();
+    region(BufferType::DRAM).manager->begin_high_water_mark_tracking();
 }
 
 DeviceAddr AllocatorImpl::end_dram_high_water_mark_tracking() {
     std::lock_guard<std::mutex> lock(mutex_);
-    return dram_manager_->end_high_water_mark_tracking();
+    return region(BufferType::DRAM).manager->end_high_water_mark_tracking();
 }
 
 DeviceAddr AllocatorImpl::get_dram_high_water_mark() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return dram_manager_->get_high_water_mark();
+    return region(BufferType::DRAM).manager->get_high_water_mark();
 }
 
 DeviceAddr AllocatorImpl::get_dram_allocation_high_water_mark() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return dram_manager_->get_allocation_high_water_mark();
+    return region(BufferType::DRAM).manager->get_allocation_high_water_mark();
 }
 
 DeviceAddr AllocatorImpl::get_dram_deletion_high_water_mark() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return dram_manager_->get_deletion_high_water_mark();
+    return region(BufferType::DRAM).manager->get_deletion_high_water_mark();
 }
 
 void AllocatorImpl::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
-    dram_manager_->clear();
-    l1_manager_->clear();
-    l1_small_manager_->clear();
-    trace_buffer_manager_->clear();
+    for (BankedRegion& banked_region : regions_) {
+        if (banked_region.manager) {
+            banked_region.manager->clear();
+        }
+    }
     if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
         this->record_all_deallocations();
     }
@@ -674,18 +599,10 @@ AllocatorImpl::~AllocatorImpl() {
     }
     this->clear_trace_allocation_state();
 
-    bank_id_to_dram_channel_.clear();
-    dram_channel_to_bank_ids_.clear();
-    bank_id_to_logical_core_.clear();
-    for (auto& [buffer_type, submap] : logical_core_to_bank_ids_) {
-        submap.clear();
-    }
-
-    // A derived constructor may throw before the bank managers exist.
-    for (BankManager* manager :
-         {dram_manager_.get(), l1_manager_.get(), l1_small_manager_.get(), trace_buffer_manager_.get()}) {
-        if (manager != nullptr) {
-            manager->clear();
+    // A derived constructor may throw before every region has its bank manager.
+    for (BankedRegion& banked_region : regions_) {
+        if (banked_region.manager) {
+            banked_region.manager->clear();
         }
     }
     allocated_buffers_.clear();
@@ -699,23 +616,11 @@ AllocatorState AllocatorImpl::extract_state() const {
 
     std::unordered_map<BufferType, AllocatorState::BufferTypeState> states_per_buffer_type;
 
-    // Extract state for each supported buffer type
-    constexpr std::array<BufferType, 4> BUFFER_TYPES = {
-        BufferType::DRAM, BufferType::L1, BufferType::L1_SMALL, BufferType::TRACE};
-
-    for (const auto& buffer_type : BUFFER_TYPES) {
-        const BankManager* manager = nullptr;
-        switch (buffer_type) {
-            case BufferType::DRAM: manager = dram_manager_.get(); break;
-            case BufferType::L1: manager = l1_manager_.get(); break;
-            case BufferType::L1_SMALL: manager = l1_small_manager_.get(); break;
-            case BufferType::TRACE: manager = trace_buffer_manager_.get(); break;
-            default: continue;
-        }
-
-        if (manager) {
-            auto buffer_type_state = manager->extract_state(BankManager::AllocatorDependencies::AllocatorID{0});
-            states_per_buffer_type[buffer_type] = std::move(buffer_type_state);
+    for (size_t index = 0; index < regions_.size(); index++) {
+        const BankedRegion& banked_region = regions_[index];
+        if (banked_region.manager) {
+            states_per_buffer_type[static_cast<BufferType>(index)] =
+                banked_region.manager->extract_state(BankManager::AllocatorDependencies::AllocatorID{0});
         }
     }
 
@@ -729,10 +634,11 @@ void AllocatorImpl::override_state(const AllocatorState& state) {
     }
 
     // Clear all buffer types
-    dram_manager_->deallocate_all();
-    l1_manager_->deallocate_all();
-    l1_small_manager_->deallocate_all();
-    trace_buffer_manager_->deallocate_all();
+    for (BankedRegion& banked_region : regions_) {
+        if (banked_region.manager) {
+            banked_region.manager->deallocate_all();
+        }
+    }
     if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
         this->record_all_deallocations();
     }
@@ -740,18 +646,10 @@ void AllocatorImpl::override_state(const AllocatorState& state) {
 
     // Apply state for each buffer type
     for (const auto& [buffer_type, type_state] : state.get_states_per_buffer_type()) {
-        BankManager* manager = nullptr;
-        switch (buffer_type) {
-            case BufferType::DRAM: manager = dram_manager_.get(); break;
-            case BufferType::L1: manager = l1_manager_.get(); break;
-            case BufferType::L1_SMALL: manager = l1_small_manager_.get(); break;
-            case BufferType::TRACE: manager = trace_buffer_manager_.get(); break;
-            case BufferType::SYSTEM_MEMORY: TT_THROW("Unsupported buffer type: {}", enchantum::to_string(buffer_type));
+        if (buffer_type == BufferType::SYSTEM_MEMORY) {
+            TT_THROW("Unsupported buffer type: {}", enchantum::to_string(buffer_type));
         }
-
-        if (manager) {
-            manager->override_state(type_state, BankManager::AllocatorDependencies::AllocatorID{0});
-        }
+        region(buffer_type).manager->override_state(type_state, BankManager::AllocatorDependencies::AllocatorID{0});
     }
 }
 
