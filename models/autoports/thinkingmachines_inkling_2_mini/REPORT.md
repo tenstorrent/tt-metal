@@ -1,4 +1,4 @@
-Current item: ARC-AGI-2 and FP32 checks of capped, wrong and correct ARC replies | started 2026-12-20 06:10:48 UTC | next: MRCR and GraphWalks, followed by TT trajectory controls | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: measure eight MRCR v2 histories and prepare the ARC effort comparison | started 2026-12-20 07:40:50 UTC | next: GraphWalks then ARC numerical controls | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -112,24 +112,24 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 04:51:06 UTC
+## Run cost at 2026-12-20 07:40:50 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,395.8733 API-equivalent · 2,622,395,713 tokens
+$1,398.5900 API-equivalent · 2,628,054,047 tokens
 
-37.4766 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+40.3053 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2606569435 | 2585794534 | 0 | 4841559 | 2611410994 | 1394.1794 | 142.7649 |
+| gpt-6.3-astra | 2612220081 | 2591425591 | 0 | 4849247 | 2617069328 | 1396.8960 | 145.5937 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2617492131 | 2596433659 | 0 | 4903582 | 2622395713 | 1395.8733 | 37.4766 |
+| Total (elapsed) | 2623142777 | 2602064716 | 0 | 4911270 | 2628054047 | 1398.5900 | 40.3053 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1109420344 | 1101161683 | 0 | 1865694 | 1111286038 | 581.1617 | 37.4766 |
+| main | 1115070990 | 1106792740 | 0 | 1873382 | 1116944372 | 583.8784 | 40.3053 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -139,7 +139,7 @@ $1,395.8733 API-equivalent · 2,622,395,713 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2617492131 | 2596433659 | 0 | 4903582 | 2622395713 | 1395.8733 | 37.4766 |
+| Total (elapsed) | 2623142777 | 2602064716 | 0 | 4911270 | 2628054047 | 1398.5900 | 40.3053 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -608,8 +608,9 @@ $1,395.8733 API-equivalent · 2,622,395,713 tokens
 | measure 1M prefill and every decode bucket on real histories | 5385691 | 5208870 | 0 | 7564 | 5393255 | 3.8007 | 1.4925 |
 | compare 512K served adapter and resumed session with FP32 | 3736818 | 3717338 | 0 | 4822 | 3741640 | 1.8357 | 0.4869 |
 | time HTTP through the last full prompt at B1 and B16 | 4027361 | 4011678 | 0 | 4025 | 4031386 | 1.8911 | 1.2948 |
-| run all 22 API tests then both ARC text samples | 1334410 | 1330955 | 0 | 903 | 1335313 | 0.5961 | 0.1498 |
-| Total (elapsed) | 2617492131 | 2596433659 | 0 | 4903582 | 2622395713 | 1395.8733 | 37.4766 |
+| run all 22 API tests then both ARC text samples | 3629034 | 3614299 | 0 | 4661 | 3633695 | 1.7500 | 1.4780 |
+| ARC-AGI-2 and FP32 checks of capped, wrong and correct ARC replies | 3356022 | 3347713 | 0 | 3930 | 3359952 | 1.5628 | 1.5005 |
+| Total (elapsed) | 2623142777 | 2602064716 | 0 | 4911270 | 2628054047 | 1398.5900 | 40.3053 |
 
 <!-- /measured-costs -->
 
@@ -2725,3 +2726,13 @@ The last 70c002d4a37 full interleaving test reached ten simultaneous generations
 **8/24, 33.33%** (Wilson 95% 17.97–53.29%) vs [84.5% on the card](https://thinkingmachines.ai/model-card/inkling-2-mini/). Fifteen capped responses reached 32,768 tokens during reasoning, with no visible answer. All count as failures. Nine returned a visible result, including eight exact solutions. The cap alone limits the observed score to at most 37.5%. The card omits its cap, prompt and attempt policy. The [fixed public sample](evals/README.md#arc-agi) uses one high-effort response with two guesses per input. No other reply flags and no preemptions. Additional CPU control, estimated 1.25 h overlapping other runs and .12 h on the chips, uses the last 512 generated positions of two capped requests (first two by ID), the one wrong completed response and the longest correct control. Keep all targets and count all 24 tasks exactly as run.
 
 The 24 requests ran in 1.31138 h (4,721 s). 607,499 generated, 22,537 input, 379–3,240 input tokens, 3,450–32,768 output tokens. No cache hits. Engine TTFT 3.502 s, 13.19 tokens/s per user (client 5.693 s, 13.20 tokens/s). Overall 128.68 tokens/s. Host sampling 0/65,537. Preflight excluded. Across 65,513 resident intervals step time averaged 71.755 ms, calibrated 66.251 ms. Gap 5.503 ms, including sampling and differences in routing. Prefill 17.08 s, .39% of estimated model time. No repeated prompts.
+
+#### ARC-AGI-2 at 6fa2f94e6cf
+
+**0/24** (Wilson 95% 0–13.80%) vs [49.3%](https://thinkingmachines.ai/model-card/inkling-2-mini/). All 24 requests hit 32,768 generated tokens while still reasoning. No final answers. The score measures a failure to complete under this recipe. The single repeat alert on task 80a900e0 was a six-number pattern repeated four times, followed by 13,120 further word units including 173 distinct units in the last 1,000. No sustained repetition, missing usage, transmission failures or preemptions.
+
+Elapsed 1.50717 h. Both ARC samples together 2.81855 h vs 1.3–3 h estimated. ARC-2 consumed 34,102 prompt tokens, range 579–3,240, zero cached, and 786,432 generated. Mean engine TTFT 6.802 s, 12.11 tokens/s per user (client 9.739 s and 12.12). Overall 144.94 output tokens/s. Host 0/65,540 decode steps. 65,524 resident intervals averaged 82.395 ms vs calibrated 75.977 ms, 6.418 ms gap. Device prefill ~25.20 s (.50% of estimated model time), zero repeated prompts.
+
+All four ARC-1 FP32 controls finished (4,927.69 s combined, 1.369 h in parallel against 1.25 h estimated) with all 512 scored positions each and no nonfinite values. 158 CPU tests passed after adding control selection and alignment. Device comparison follows the active server run.
+
+**Additional control.** The two public ARC samples left 39 of 48 tasks without a final answer. Test the checkpoint's low reasoning setting on the entire same 48, preserving original high-effort results and grader. Use 8,192 tokens, sufficient for the longest compact double-answer JSON of 1,597 plus over 6,500 reasoning tokens. The smaller cap limits diagnostic time and cannot rescue an incomplete response by itself. This two-setting comparison assesses completion under a bounded budget, without isolating the effects of sampling and effort. Worst case 393,216 outputs at about 140 aggregate tokens/s, plus startup, TTI and drain, around 1 h. Estimate .10 h preparation. No change to serving defaults.
