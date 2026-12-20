@@ -288,6 +288,10 @@ ttnn::device_operation::ProgramArtifacts IndexFillOperation::IndexFillProgramFac
         // This holds for row-major L1 sharded buffers used here; revisit if padded page sizes are introduced.
         out_write_size = output.mesh_buffer().aligned_page_size();
         out_KW = (input.padded_shape()[-1] * input.element_size()) / out_write_size;
+        if (out_write_size == output.mesh_buffer().page_size()) {
+            // The output row stride includes the final shard even when the input row only partially fills it.
+            out_KW = output.tensor_spec().physical_shape().width() * output.element_size() / out_write_size;
+        }
     } else {
         // INTERLEAVED or HEIGHT_SHARDED output: write size = full input page
         out_write_size = input_page_size;

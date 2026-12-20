@@ -322,6 +322,35 @@ def test_index_fill_cross_layout_to_col_sharded(device, shape, dim, num_indices,
     assert_equal(ttnn.to_torch(tt_out), golden)
 
 
+@pytest.mark.parametrize("width, shard_width, cores, dim", [(30, 8, 4, 0), (30, 8, 4, 1), (130, 64, 3, 1)])
+def test_index_fill_interleaved_to_width_partial_shard(device, width, shard_width, cores, dim):
+    shape = (32, width)
+    out_cfg = ttnn.create_sharded_memory_config_(
+        shape=(shape[0], shard_width),
+        core_grid=ttnn.CoreGrid(y=1, x=cores),
+        strategy=ttnn.ShardStrategy.WIDTH,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    torch_input = torch.rand(shape, dtype=torch.bfloat16)
+    dim_size = shape[dim]
+    torch_index = torch.tensor([0, 7, dim_size - 2, dim_size - 1], dtype=torch.int32)
+    value = -0.5
+
+    tt_input = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    tt_index = _make_index_tensor(torch_index, device)
+    tt_out = ttnn.index_fill(tt_input, dim, tt_index, value, memory_config=out_cfg)
+
+    golden = torch.index_fill(torch_input, dim, torch_index.long(), value)
+    assert_equal(ttnn.to_torch(tt_out), golden)
+
+
 @pytest.mark.parametrize(
     "shape, dim, num_indices, value, in_strategy",
     [
