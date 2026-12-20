@@ -5946,8 +5946,10 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan(
     // see its offset), so a split and its mirror price equal to the bit and the walk kept whichever it met first (the
     // smaller part first). Measured: Galaxy 298868 q27_down_p4k row-major 72 + 56 rows 707.4 us vs 56 + 72 714.7 us
     // (cycles +0.9 % at the floor; 298458 the same); the order's mechanism is open (section 4 NAT26-1). The parts keep
-    // their chunks and prices; only their order and offsets change. Debug hook 2D_SPLIT_ASC=1: the walk's order (before)
-    if (best && best->second.size() > 1 && debug::get_or("2D_SPLIT_ASC", "") != "1") {
+    // their chunks and prices; only their order and offsets change. Not for the fused collectives (kw.amm_only: ccl_model
+    // prices a chunked plan's order against the gather, GCL3: a later chunk starts after the whole gather, so its plan
+    // keeps the order it priced). Debug hook 2D_SPLIT_ASC=1: the walk's order (before)
+    if (best && best->second.size() > 1 && !kw.amm_only && debug::get_or("2D_SPLIT_ASC", "") != "1") {
         auto& ch = best->second;
         std::vector<std::pair<uint32_t, size_t>> grp;  // (the part's Mt, its index), in the walk's order
         std::vector<size_t> gi(ch.size());
