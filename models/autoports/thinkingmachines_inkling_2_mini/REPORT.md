@@ -20,7 +20,7 @@ The deployed revision is **70c002d4a37**. The default settings are in [configura
 | Decode | At 32,768 cached tokens B1/B16 took **15.7504/86.0277 ms**. Floors 5.9058/28.0749 ms, **37.50/32.63%**. At 4,096 the times were 14.2343/64.7767 ms. | [Full sweep](PROFILE.md). Last legal row 67.9002/912.4612 ms. [Earlier comparison](#integrated-comparison-at-778fb43be3b). |
 | Prefill | At 4,096 and 32,768, 2.31914/20.16458 s and 2.89/3.05% useful FPU. 128-row prompts took .16141 s (1.22%) in the same sweep. | [1M in 2,555.61 s at 4.14%](PROFILE.md). [All widths](#full-pool-under-the-64-row-policy-at-78d00c654d0). 32K adapter prefill 20.282 s. |
 | HTTP | **72.41 tokens/s** at 128/128, TTFT .22174 s, FUNCTIONAL. B16 280.73 total tokens/s. B1 4K and 32K TTFT 2.351 and 20.498 s. | [All 1,797 decode steps](#cold-http-sweep-at-70c002d4a37) used the device sampler. [22/22 API cases passed](#api-parameter-checks). All three TTFT targets remain open. |
-| FP32 | Short, 32K and 131K reasoning top-1 was 100/97.25/98.39% over 436 matched targets. Mean KL .000353/.002988/.002244 and p95 .000350/.010572/.009349. | [Adapter comparison](#six-fixture-adapter-comparison-at-70c002d4a37). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All six resumed sessions were exact. |
+| FP32 | Short, 32K, 131K and [512K](#served-adapter-at-512k) reasoning top-1 was 100/97.25/98.39/98.62% over 436 matched targets. Mean KL .000353/.002988/.002244/.002112 and p95 .000350/.010572/.009349/.010145. | [Adapter comparison](#six-fixture-adapter-comparison-at-70c002d4a37). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All seven resumed sessions were exact. |
 | Evaluations | [SWE-100](#swe-100-audited-at-70c002d4a37) raw 81, audited **55/100** (45.24–64.39%) vs 79.2%. One ungraded timeout retained as a failure. [SWE-short](#swe-short-at-70c002d4a37) raw 2/2, audited **0/2** (Wilson 95% 0–65.76%) vs 79.2%. Both agents used external solutions. [Terminal subset](#terminal-bench-21-subset-at-70c002d4a37) **7/9** (77.78%, Wilson 95% 45.26–93.68%) vs 71.6%. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
 
 <details>
@@ -107,28 +107,28 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 497 completed jobs through 2026-12-20 02:55:01 UTC. Total 34.3030 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 498 completed jobs through 2026-12-20 03:24:16 UTC. Total 34.7871 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 02:56:40 UTC
+## Run cost at 2026-12-20 03:24:58 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,392.3742 API-equivalent · 2,615,010,373 tokens
+$1,393.7521 API-equivalent · 2,617,854,580 tokens
 
-35.5692 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+36.0409 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2599192394 | 2578445953 | 0 | 4833260 | 2604025654 | 1390.6803 | 140.8575 |
+| gpt-6.3-astra | 2602032674 | 2581275097 | 0 | 4837187 | 2606869861 | 1392.0581 | 141.3292 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2610115090 | 2589085078 | 0 | 4895283 | 2615010373 | 1392.3742 | 35.5692 |
+| Total (elapsed) | 2612955370 | 2591914222 | 0 | 4899210 | 2617854580 | 1393.7521 | 36.0409 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1102043303 | 1093813102 | 0 | 1857395 | 1103900698 | 577.6626 | 35.5692 |
+| main | 1104883583 | 1096642246 | 0 | 1861322 | 1106744905 | 579.0405 | 36.0409 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -138,7 +138,7 @@ $1,392.3742 API-equivalent · 2,615,010,373 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2610115090 | 2589085078 | 0 | 4895283 | 2615010373 | 1392.3742 | 35.5692 |
+| Total (elapsed) | 2612955370 | 2591914222 | 0 | 4899210 | 2617854580 | 1393.7521 | 36.0409 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -605,8 +605,9 @@ $1,392.3742 API-equivalent · 2,615,010,373 tokens
 | audit SWE trial 76 onward and investigate reply flags | 1067733 | 1060577 | 0 | 2428 | 1070161 | 0.5786 | 1.7175 |
 | audit SWE trial 89 onward and investigate reply flags | 314320 | 312552 | 0 | 667 | 314987 | 0.1658 | 1.4610 |
 | measure 1M prefill and every decode bucket on real histories | 5385691 | 5208870 | 0 | 7564 | 5393255 | 3.8007 | 1.4925 |
-| compare 512K served adapter and resumed session with FP32 | 1721548 | 1711390 | 0 | 1451 | 1722999 | 0.8239 | 0.0241 |
-| Total (elapsed) | 2610115090 | 2589085078 | 0 | 4895283 | 2615010373 | 1392.3742 | 35.5692 |
+| compare 512K served adapter and resumed session with FP32 | 3736818 | 3717338 | 0 | 4822 | 3741640 | 1.8357 | 0.4869 |
+| time HTTP through the last full prompt at B1 and B16 | 825010 | 823196 | 0 | 556 | 825566 | 0.3660 | 0.0089 |
+| Total (elapsed) | 2612955370 | 2591914222 | 0 | 4899210 | 2617854580 | 1393.7521 | 36.0409 |
 
 <!-- /measured-costs -->
 
@@ -2649,3 +2650,20 @@ At 32K B1 the repeat on the serving revision took 15.7504 ms (37.50%). At 256K B
 The 1M measurement was within .8% of the 256K extrapolation. Attention consumed 1,934.942 s in the clocked pass, against 89.782 s useful matmul time. The entire profile took 2,556.326 s versus 2,452.620 s within the timed stages. The last prompt chunk alone took 8.843 s. Unlike the short prompts, global attention dominates the longest case. All eight global visits retain full cache history.
 
 **Full HTTP sweep.** 512K resume and teacher controls passed on 70c002d4a37. Repeat all 22 API cases on that revision, measure cold prompts through 1,048,448 and 16 × 65,408 with 128 output tokens per user, verify overlap and continuation again. Estimated 1.6 h including 22 API tests and controls. The 1M capacity is shared across requests.
+
+### Served adapter at 512K
+
+Frozen 70c002d4a37. The cold prompt of 524,288 positions took 782.669 s. Followed by 461 teacher steps over 462 outputs including the prediction from the prompt, scoring the same 436 targets as the other lengths. Both scored and matched masks gave the figures below. Every comparison covers the unpadded 200,058-token vocabulary.
+
+| Absolute position bucket | Count | Mean KL | p95 KL | Top-1 |
+|---|---:|---:|---:|---:|
+| All scored | 436 | .00211179 | .01014522 | 430/436 (98.62%) |
+| 524,160–524,287 | 1 | .00523186 | .00523186 | 1/1 |
+| 524,288–524,415 | 128 | .00421027 | .02039903 | 123/128 |
+| 524,416–524,543 | 128 | .00066863 | .00346718 | 128/128 |
+| 524,544–524,671 | 127 | .00164649 | .00726928 | 126/127 |
+| 524,672–524,799 | 52 | .00157510 | .00561608 | 52/52 |
+
+A separate 524,749-token cold replay with different pages matched the final teacher logits exactly. A shared prefix followed by two appends also matched, including the check after the first 17 appended tokens with the cached input IDs masked out. Peak absolute difference zero. Device time 1,742.66 s (.484 h, estimate .55 h). The reference alone took 20.65 h in parallel. At double length the quadratic work of the eight global visits alone would take over 60 CPU hours at the measured last-visit rate. No 1M accuracy claim.
+
+The 1.38-point top-1 loss from the short continuation is within two points. All six wrong predictions at 512K had FP32 top-two margins below .218 logits (6/22 misses below .25, 0/414 above). The first 128 decode positions account for five. Three of the six also failed at 32K and three at 131K. The 32K issue remains material. It includes one reversal at .948 logits and maximum KL .2597, versus maximum .0485 at 512K. p95 KL at all long lengths remains higher than at short context. The smaller number of misses at 512K gives no basis for ignoring the 32K defect.
