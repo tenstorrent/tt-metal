@@ -223,5 +223,7 @@ port cores and semaphore words are computed once per resources object.
 Run `scripts/run_safe_pytest.sh models/demos/deepseek_v3_d_p/tests/moe_block/test_dispatch_paths.py`
 on Blackhole ring × ring meshes. The Kimi K3.1 and GLM 5.3 cases check native double rounding
 and negative values that round to zero at the completion markers. They also check that
-owners and destinations have identical payloads. The Kimi 10,240-token case also covers
+owners and destinations have identical payloads. GLM at 15,360 and 20,480 tokens covers
+partial and full second passes. The final two rows check reuse of a previously written
+page and a route that changes between passes. The Kimi 10,240-token case also covers
 idle links, four-hop routes, untouched chips on single-hop routes and replay with changed data.
