@@ -20,6 +20,9 @@ import traceback
 import torch
 
 os.environ.setdefault("NEMOCHONK_MQA_SEL32", "1")  # the SEL32 weights (i_ww_raw) load at build only when on
+# the served warm-up's MQA p0 shapes (warm_p0_shapes to 64K) take ~28 min cold (rc_final: 1712 s) and leave no DRAM
+# allocated (scratch cache, freed): skipped here (device jobs <= 15 min); the prompts below compile theirs lazily
+os.environ.setdefault("NEMOCHONK_WARM_P0_MAX", "0")
 
 import ttnn
 
