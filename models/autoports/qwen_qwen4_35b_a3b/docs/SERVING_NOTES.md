@@ -1052,3 +1052,25 @@ Setup: root 8aff7cec027, `QWEN4_DECODE_BUCKETS=1,32`, concurrency 2. Run dir: ev
 | scriggo-method-declarations | 115 | 98,328 | 171,812 | 100% | fail |
 | skrub-duration-encoding | 63 | 46,210 | 85,414 | 77% | fail |
 | sqlfmt-create-table-ddl-formatting | 62 | 88,096 | 126,259 | 99% | pass |
+
+### 7.19 Release-state validation on 609810346f9 (MOE_RT_STATIC default)
+
+Frozen root 609810346f9 (MOE_RT_STATIC unset: default on for B>1), eval env (QWEN4_PF_GDNPRO=1 QWEN4_PF_ARSEM=1
+QSA_STREAM=1 QWEN4_PF_ROUTE_TILE=0, MOE_XM/MOE_H/GDN_XF/GDN_H_DIRECT=0, GDN_XF_SPLIT=0), quiet host (load < 4).
+Logs: logs/release1.log (01:00-01:12Z), logs/release1_b32_32k.log (01:12-01:13Z). Device time ~13.5 min.
+
+time_decoder (traced / HOST=300 served loop, ms/step):
+
+| B | ctx | traced | HOST loop | DRAM util | note |
+|---|---|---|---|---|---|
+| 1 | 4096 | 11.168 | 11.503 | 0.367 | |
+| 1 | 32768 | 11.525 | 11.950 | 0.358 | |
+| 32 | 4096 | 45.525 | 45.993 | 0.539 | ROUTES=text (union 124.5) |
+| 32 | 32768 | 49.705 | 50.130 | 0.517 | ROUTES=text, ALIAS=1 (32x32K = 1M tokens does not fit DRAM: without ALIAS the weight load OOMs) |
+
+Served at 262144, buckets 1,8,32, port 8248:
+- L1 check after warm-up (trace off and on): margin 16064 B (15.7 KB), lowest occupied 0x176680, highest CB end 0x1727c0 (gdn).
+- 128/128 x3: TTFT 0.163 / 0.160 / 0.167 s, 11.247 / 11.224 / 11.289 ms/token (mean 11.253, 88.9 tok/s/user).
+- Cold TTFT: 2048 tokens 0.745 s, 8192 tokens 2.775 s.
+- Tokenization parity: server mismatches 0 (4 cases; jinja-only differences as before).
+- burst_check 28 x 500 tokens: PASS, 601.6 tok/s aggregate, 0 preemptions, bad 0, distinct4 0.93-1.00; served B=32 step 36.6 ms at shallow context.
