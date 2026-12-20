@@ -120,6 +120,10 @@ def get_valid_formats_dest_acc():
     )
 
 
+# Built once: the parametrize axes and select_quasar_sfpu_variant() must see the same list.
+WHERE_FLOAT_VARIANTS = get_valid_formats_dest_acc()
+
+
 # Perf keeps VectorMode.RC (full-tile throughput) and None_ (1-face SFPU path).
 # Condition regimes are data patterns, not distinct MOPs; pin mixed.
 # Lists (not tuples): helpers.param_config.parametrize treats a tuple as one value.
@@ -317,7 +321,7 @@ def _run_where_quasar(
 
 @pytest.mark.quasar
 @parametrize(
-    **quasar_sfpu_variant_axes(get_valid_formats_dest_acc()),
+    **quasar_sfpu_variant_axes(WHERE_FLOAT_VARIANTS),
     test_case=runtime(["mixed", "all_ones", "all_zeros"]),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
     input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
@@ -355,7 +359,7 @@ def test_sfpu_ternary_quasar(
     is asserted to read 0.
     """
     format_variant = select_quasar_sfpu_variant(
-        get_valid_formats_dest_acc(), formats, dest_acc, unpack_to_dest
+        WHERE_FLOAT_VARIANTS, formats, dest_acc, unpack_to_dest
     )
     torch_format_in = format_dict[formats.input_format]
 
@@ -403,7 +407,7 @@ def test_sfpu_ternary_quasar(
 
 @pytest.mark.quasar
 @parametrize(
-    **quasar_sfpu_variant_axes(get_valid_formats_dest_acc()),
+    **quasar_sfpu_variant_axes(WHERE_FLOAT_VARIANTS),
     test_case=runtime(["mixed", "all_ones", "all_zeros"]),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
     input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
@@ -425,7 +429,7 @@ def test_sfpu_ternary_out_tile_quasar(
 
 @pytest.mark.quasar
 @parametrize(
-    **quasar_sfpu_variant_axes(get_valid_formats_dest_acc()),
+    **quasar_sfpu_variant_axes(WHERE_FLOAT_VARIANTS),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
 )
 def test_sfpu_where_mcw_quasar(
@@ -440,7 +444,7 @@ def test_sfpu_where_mcw_quasar(
     test uses Dest index 0 because the unary Unpack-to-Dest API always starts at Dest[0].
     """
     format_variant = select_quasar_sfpu_variant(
-        get_valid_formats_dest_acc(), formats, dest_acc, unpack_to_dest
+        WHERE_FLOAT_VARIANTS, formats, dest_acc, unpack_to_dest
     )
     torch_format_in = format_dict[formats.input_format]
     height, width = 32, 32
@@ -462,7 +466,7 @@ def test_sfpu_where_mcw_quasar(
 
 @pytest.mark.quasar
 @parametrize(
-    **quasar_sfpu_variant_axes(get_valid_formats_dest_acc()),
+    **quasar_sfpu_variant_axes(WHERE_FLOAT_VARIANTS),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
 )
 def test_sfpu_where_mcw_out_tile_quasar(formats, dest_acc, unpack_to_dest, vector_mode):
@@ -530,9 +534,13 @@ def get_valid_int32_formats():
     )
 
 
+# Built once: the parametrize axes and select_quasar_sfpu_variant() must see the same list.
+WHERE_INT32_VARIANTS = get_valid_int32_formats()
+
+
 @pytest.mark.quasar
 @parametrize(
-    **quasar_sfpu_variant_axes(get_valid_int32_formats()),
+    **quasar_sfpu_variant_axes(WHERE_INT32_VARIANTS),
     test_case=runtime(["mixed", "all_ones", "all_zeros", "large_cond", "int_min_cond"]),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
     input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
@@ -561,7 +569,7 @@ def test_sfpu_ternary_int32_quasar(
     conditions only, with the bit patterns of denormal floats and of values above 2^24).
     """
     format_variant = select_quasar_sfpu_variant(
-        get_valid_int32_formats(), formats, dest_acc, unpack_to_dest
+        WHERE_INT32_VARIANTS, formats, dest_acc, unpack_to_dest
     )
     num_elements = input_dimensions[0] * input_dimensions[1]
 
@@ -604,7 +612,7 @@ def test_sfpu_ternary_int32_quasar(
 
 @pytest.mark.quasar
 @parametrize(
-    **quasar_sfpu_variant_axes(get_valid_int32_formats()),
+    **quasar_sfpu_variant_axes(WHERE_INT32_VARIANTS),
     test_case=runtime(["mixed", "all_ones", "all_zeros", "large_cond", "int_min_cond"]),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
     input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),

@@ -115,6 +115,10 @@ def get_valid_formats_dest_acc():
     )
 
 
+# Built once: the parametrize axes and select_quasar_sfpu_variant() must see the same list.
+LERP_MAC_VARIANTS = get_valid_formats_dest_acc()
+
+
 def _operands(mathop: MathOperation, torch_format) -> tuple:
     """Three operands of NUM_SECTIONS tiles each, with ranges that keep a row left unprocessed, or
     computed from another row or face, far outside the comparison tolerance."""
@@ -205,7 +209,7 @@ def _mac_record_windows(math_elf) -> list:
 @pytest.mark.quasar
 @parametrize(
     mathop=SFPU_LERP_MAC_MATHOPS,
-    **quasar_sfpu_variant_axes(get_valid_formats_dest_acc()),
+    **quasar_sfpu_variant_axes(LERP_MAC_VARIANTS),
 )
 def test_sfpu_lerp_mac_quasar(
     mathop,
@@ -225,7 +229,7 @@ def test_sfpu_lerp_mac_quasar(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
     format_variant = select_quasar_sfpu_variant(
-        get_valid_formats_dest_acc(), formats, dest_acc, unpack_to_dest
+        LERP_MAC_VARIANTS, formats, dest_acc, unpack_to_dest
     )
 
     src_a, src_b, src_c = _operands(mathop, format_dict[formats.input_format])
