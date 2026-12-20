@@ -75,6 +75,27 @@ class ServingDefaults(unittest.TestCase):
         with self.assertRaises(ValueError):
             schedule(("INK_KEY_GLOBAL",), 16)
 
+    def test_expert_accumulation_control(self):
+        selected = (*SERVING_VARIANT, "INK_ORDERED_W2")
+        self.assertNotIn("INK_ORDERED_W2", SERVING_VARIANT)
+        for rows in BUCKETS:
+            baseline = schedule(SERVING_VARIANT, rows)
+            trial = schedule(selected, rows)
+            for visit in range(VISIT_COUNT):
+                original = visit_schedule(baseline, visit)
+                current = visit_schedule(trial, visit)
+                self.assertEqual("INK_MOE_W2_PARTIALS" in current, visit < 12)
+                self.assertEqual(tuple(k for k in current if k != "INK_MOE_W2_PARTIALS"), original)
+        for required in (
+            "INK_ORDERED_DIRECT",
+            "INK_ORDERED_EXPERTS_12",
+            "INK_MOE_PLANES",
+            "INK_MOE_LOW_A",
+            "INK_MOE_TRIM",
+        ):
+            with self.assertRaises(ValueError):
+                visit_schedule(tuple(k for k in selected if k != required), 0)
+
     def test_scheduled_layout(self):
         flags = SERVING_VARIANT
         self.assertEqual(len(set(flags)), len(flags))

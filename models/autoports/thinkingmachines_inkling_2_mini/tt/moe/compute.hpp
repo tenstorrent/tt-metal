@@ -367,6 +367,41 @@ inline void compute(uint32_t worker) {
 #if defined(INK_MOE_FOLD) && !defined(INK_MOE_RESIDENT)
         fold::narrow_down(wave, waves, live);
         activation.pop_front(72);
+#elif defined(INK_MOE_W2_PARTIALS) && !defined(INK_MOE_RESIDENT)
+#if !defined(INK_MOE_TRIM) || !defined(INK_MOE_LOW_A) || !defined(INK_MOE_PLANES) || defined(INK_MOE_PUSH) || \
+    defined(INK_MOE_SUM)
+#error "W2 partials require a full wave publication and ordered trimmed planes"
+#endif
+        // Each expert starts from a fresh matmul destination. The first
+        // completed dot is the first sum, so no SFPU op reads a blank tile.
+        DataflowBuffer weights(48);
+        for (uint32_t e = 0; e < live; ++e) {
+            tile_regs_acquire();
+            const bool has_sum = wave != 0 || e != 0;
+            if (has_sum) {
+                load_scalar_tile<49>(1);
+            }
+            init_precise<47, 48>();
+            weights.wait_front(9);
+            for (uint32_t k = 0; k < 9; ++k) {
+                precise_product<47, 48>(9 * e + k, k, 0);
+            }
+            weights.pop_front(9);
+#ifdef INK_MOE_DIRECT_LOW
+            ink_select_low_tile(0);
+#endif
+            if (has_sum) {
+                add_binary_tile_init();
+                add_binary_tile(1, 0, 0);
+            }
+            if (wave + 1 == waves && e + 1 == live) {
+                ink_residual_tile<false>(0);
+                store_tiles<16>();
+            } else {
+                store_tiles<49>();
+            }
+        }
+        activation.pop_front(72);
 #else
         tile_regs_acquire();
 #if defined(INK_MOE_SUM) && INK_MOE_SUM != 3

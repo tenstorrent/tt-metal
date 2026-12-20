@@ -1,4 +1,4 @@
-Current item: measure eight MRCR v2 histories and prepare the ARC effort comparison | started 2026-12-20 07:40:50 UTC | next: GraphWalks then ARC numerical controls | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: measure MRCR and stage an isolated W2 accumulation probe | started 2026-12-20 07:44:21 UTC | next: GraphWalks then ARC numerical controls | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2736,3 +2736,11 @@ Elapsed 1.50717 h. Both ARC samples together 2.81855 h vs 1.3–3 h estimated. A
 All four ARC-1 FP32 controls finished (4,927.69 s combined, 1.369 h in parallel against 1.25 h estimated) with all 512 scored positions each and no nonfinite values. 158 CPU tests passed after adding control selection and alignment. Device comparison follows the active server run.
 
 **Additional control.** The two public ARC samples left 39 of 48 tasks without a final answer. Test the checkpoint's low reasoning setting on the entire same 48, preserving original high-effort results and grader. Use 8,192 tokens, sufficient for the longest compact double-answer JSON of 1,597 plus over 6,500 reasoning tokens. The smaller cap limits diagnostic time and cannot rescue an incomplete response by itself. This two-setting comparison assesses completion under a bounded budget, without isolating the effects of sampling and effort. Worst case 393,216 outputs at about 140 aggregate tokens/s, plus startup, TTI and drain, around 1 h. Estimate .10 h preparation. No change to serving defaults.
+
+### Separate W2 expert sums
+
+The ARC control is prepared at 4b040c0134f (.057 h including driver tests, 159 guarded host tests passed). The default server remains pinned to 70c002d4a37.
+
+During the MRCR run, stage a standalone arithmetic test for the 32K disagreement. Split only the first twelve visits' down projection into eight 288-product expert sums before FP32 addition. Leave W13, route selection, scaling, low products, later visits, TP order, storage and the deployed variant unchanged. The CPU comparison in [the MoE investigation](tt/moe/NOTES.md) and the isolated chip comparison give a reason to try this. On the same split operands the measured W2 rounding error fell from 2.823 to .611 ppm. The isolated fixed-input replay predicts only .610 to .598 ppm after convolution in the first six visits, so the effect on top-1 could go either way. Cost bound for B1 is seven extra 4 KiB reads and writes per visit, 56 KiB per core, about 16 µs across twelve visits at 32 B/cycle and 1350 MHz before synchronization and adds. Keep the reference, masks, session checks and comparison populations fixed. Compare each schedule to its own cold adapter for bit equality, and to FP32 for quality. No expectation of bit equality across arithmetic changes.
+
+Initial investigation and offline cross compilation .27 agent h against .25 h review and up to 1 h prototyping. Estimate .10 h integration and .15–.30 h for the standalone check with warm-up. Test only after the evaluation worker releases the mesh.

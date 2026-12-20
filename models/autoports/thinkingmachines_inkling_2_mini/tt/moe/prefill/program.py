@@ -99,6 +99,7 @@ def program(
     separate_low=False,
     first_low=False,
     direct_low=False,
+    w2_partials=False,
     w13_rows=False,
     mask_batch=False,
     wide_load=False,
@@ -187,6 +188,8 @@ def program(
         raise ValueError("Signed W13 requires quarter sums")
     if w13_rows and not (direct_low and wide_load and not (fold or mask_batch or half_mlp)):
         raise ValueError("Paired W13 rows need ordered direct low products and wide weight loads")
+    if w2_partials and not direct_low:
+        raise ValueError("Separate W2 dots require direct low products")
     if direct_low and (not weight_mask or mask_low or separate_low or expert_sum):
         raise ValueError("Direct low products need high masks and all four matrix destinations")
     if first_low and not separate_low:
@@ -283,6 +286,8 @@ def program(
             flags.append(("INK_MOE_FOLD_LOCAL", "1"))
         if sparse_rows:
             flags.append(("INK_MOE_FOLD_SPARSE", "1"))
+    if w2_partials:
+        flags.append(("INK_MOE_W2_PARTIALS", "1"))
     if direct_low:
         flags.append(("INK_MOE_DIRECT_LOW", "1"))
     if w13_rows:
@@ -564,6 +569,7 @@ def launch(
     separate_low=False,
     first_low=False,
     direct_low=False,
+    w2_partials=False,
     w13_rows=False,
     mask_batch=False,
     wide_load=False,
@@ -650,6 +656,7 @@ def launch(
         separate_low=separate_low,
         first_low=first_low,
         direct_low=direct_low,
+        w2_partials=w2_partials,
         w13_rows=w13_rows,
         mask_batch=mask_batch,
         wide_load=wide_load,

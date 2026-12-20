@@ -63,6 +63,7 @@ VARIANTS = (
     "INK_GROUP_AHEAD",
     "INK_MOE_PLANES",
     "INK_ORDERED_DIRECT",
+    "INK_ORDERED_W2",
     *WIDE_W13_ROWS,
     "INK_ORDERED_EXPERTS_6",
     "INK_ORDERED_EXPERTS_12",
@@ -712,6 +713,14 @@ def visit_schedule(variant, visit):
     ordered = ORDERED_BANKS.keys() & set(variant)
     if "INK_ORDERED_DIRECT" in variant and not ordered:
         raise ValueError("Direct low products require an ordered expert prefix")
+    if "INK_ORDERED_W2" in variant and not {
+        "INK_ORDERED_EXPERTS_12",
+        "INK_ORDERED_DIRECT",
+        "INK_MOE_PLANES",
+        "INK_MOE_LOW_A",
+        "INK_MOE_TRIM",
+    }.issubset(variant):
+        raise ValueError("Separate W2 dots require twelve ordered expert visits with direct low products")
     if ordered:
         if len(ordered) != 1:
             raise ValueError("Choose exactly one ordered expert boundary")
@@ -723,7 +732,7 @@ def visit_schedule(variant, visit):
         ):
             raise ValueError("Ordered expert visits must fit entirely on expanded banks")
         # Limit changes to a whole number of six-visit banks.
-        drop = ordered | {"INK_ORDERED_DIRECT", *WIDE_W13_ROWS}
+        drop = ordered | {"INK_ORDERED_DIRECT", "INK_ORDERED_W2", *WIDE_W13_ROWS}
         restore = ()
         if visit < limit:
             drop.update(
@@ -737,6 +746,8 @@ def visit_schedule(variant, visit):
                 )
             )
             restore = ("INK_MOE_CACHE", "INK_MOE_AHEAD")
+            if "INK_ORDERED_W2" in variant:
+                restore += ("INK_MOE_W2_PARTIALS",)
             if "INK_MOE_SINGLE" not in variant:
                 low = "INK_MOE_DIRECT_LOW" if "INK_ORDERED_DIRECT" in variant else "INK_MOE_SEPARATE_LOW"
                 restore += ("INK_MOE_WEIGHT_MASK", low, "INK_MOE_WIDE_LOAD")

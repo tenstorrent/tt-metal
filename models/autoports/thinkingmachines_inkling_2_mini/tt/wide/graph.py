@@ -290,6 +290,7 @@ class Workspace:
             **({"weight_mask": True} if "INK_MOE_WEIGHT_MASK" in self.variant else {}),
             **({"separate_low": True} if "INK_MOE_SEPARATE_LOW" in self.variant else {}),
             **({"first_low": True} if "INK_MOE_FIRST_LOW" in self.variant else {}),
+            **({"w2_partials": True} if "INK_MOE_W2_PARTIALS" in self.variant else {}),
             **({"direct_low": True} if "INK_MOE_DIRECT_LOW" in self.variant else {}),
             **({"w13_rows": True} if self.w13_rows and "INK_MOE_DIRECT_LOW" in self.variant else {}),
             **({"wide_load": True} if "INK_MOE_WIDE_LOAD" in self.variant else {}),

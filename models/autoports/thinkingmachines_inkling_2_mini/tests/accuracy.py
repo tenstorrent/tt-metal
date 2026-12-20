@@ -191,8 +191,16 @@ if __name__ == "__main__":
     parser.add_argument("--trace-bytes", type=int, default=TRACE_BYTES)
     parser.add_argument("--hybrid", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--expert-control", action="store_true", help="Isolate W2 arithmetic on the test adapter")
     parser.add_argument("--save", action="store_true")
     args = parser.parse_args()
+    if args.expert_control:
+        from ..tt import generator
+
+        if not (args.resume and args.hybrid and args.save):
+            parser.error("The W2 trial requires --hybrid --resume --save")
+        generator.SERVING_VARIANT = (*generator.SERVING_VARIANT, "INK_ORDERED_W2")
+        print("Experimental W2 arithmetic. Saved scores are for this trial only.", flush=True)
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(8)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)

@@ -136,6 +136,7 @@ inline void project_pair(
             pending = false;
 #endif
             tile_regs_acquire();
+#ifndef INK_MOE_W2_PARTIALS
             prior.wait_front(pages);
             reconfig_data_format_srca(51);
             copy_init(51);
@@ -146,6 +147,7 @@ inline void project_pair(
 #endif
             }
             prior.pop_front(pages);
+#endif
 #ifdef INK_MOE_PLANES
             init_precise<56, 48, 2>();
 #else
@@ -193,6 +195,22 @@ inline void project_pair(
 #ifdef INK_MOE_DIRECT_LOW
             ink_select_low_tile(0);
             ink_select_low_tile(1);
+#endif
+#ifdef INK_MOE_W2_PARTIALS
+#ifndef INK_MOE_DIRECT_LOW
+#error "Separate W2 dots require direct low products"
+#endif
+            // The low faces now live in tiles 0 and 1. Reuse destinations
+            // 2 and 3 to add the gathered FP32 sums after the expert dots.
+            prior.wait_front(2);
+            reconfig_data_format_srca(51);
+            copy_init(51);
+            copy_tile(51, 0, 2);
+            copy_tile(51, 1, 3);
+            prior.pop_front(2);
+            add_binary_tile_init();
+            add_binary_tile(2, 0, 0);
+            add_binary_tile(3, 1, 1);
 #endif
             tile_regs_commit();
 #if defined(INK_MOE_PRIOR) && defined(TRISC_PACK) && !defined(INK_MOE_RESTORE_DM)
