@@ -1,13 +1,13 @@
 - name: LLK util BH LoudBox ttt_compat
   cmd: |
-    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000 ARM_TIMEOUT=1500 MESH_DEVICE=P150x8 HF_HOME=/mnt/MLPerf/huggingface HF_HUB_OFFLINE=1
-    HF_MODEL=meta-llama/Llama-3.3-70B-Instruct TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.3-70B-Instruct ./llk_util_run.sh bh-loudbox-llama70b -- "pytest --timeout 1300 models/ttt_compat/tests/test_device_perf.py -k decode-llama3_70b-2-131072-2-10-1-1-False"
-    HF_MODEL=Qwen/Qwen3-32B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3-32B ./llk_util_run.sh bh-loudbox-qwen3-32b -- "pytest --timeout 1300 models/ttt_compat/tests/test_device_perf.py -k decode-qwen3_32b-2-32768-2-10-1-1-False"
-    HF_MODEL=meta-llama/Llama-3.1-8B-Instruct TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.1-8B-Instruct ./llk_util_run.sh bh-loudbox-llama31-8b -- "pytest --timeout 1300 models/ttt_compat/tests/test_device_perf.py -k decode-llama3_8b-2-131072-2-10-1-1-False"
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000 ARM_TIMEOUT=1500 MESH_DEVICE=P150x8 HF_HOME=/localdev/blackhole_demos/huggingface_data HF_HUB_OFFLINE=1
+    HF_MODEL=meta-llama/Llama-3.3-70B-Instruct TT_CACHE_PATH=$PWD/generated/ttcache/Llama-3.3-70B-Instruct ./llk_util_run.sh bh-loudbox-llama70b -- "pytest --timeout 1300 models/ttt_compat/tests/test_device_perf.py -k decode-llama3_70b-2-131072-2-10-1-1-False"
+    HF_MODEL=Qwen/Qwen3-32B TT_CACHE_PATH=$PWD/generated/ttcache/Qwen3-32B ./llk_util_run.sh bh-loudbox-qwen3-32b -- "pytest --timeout 1300 models/ttt_compat/tests/test_device_perf.py -k decode-qwen3_32b-2-32768-2-10-1-1-False"
+    HF_MODEL=meta-llama/Llama-3.1-8B-Instruct TT_CACHE_PATH=$PWD/generated/ttcache/Llama-3.1-8B-Instruct ./llk_util_run.sh bh-loudbox-llama31-8b -- "pytest --timeout 1300 models/ttt_compat/tests/test_device_perf.py -k decode-llama3_8b-2-131072-2-10-1-1-False"
     ls -R generated/test_reports/llk_util | head -100
   skus:
     bh_loudbox:
-      timeout: 150
+      timeout: 210
   owner_id: U08GELBB1AP
   team: models
   budget_type: e2e
