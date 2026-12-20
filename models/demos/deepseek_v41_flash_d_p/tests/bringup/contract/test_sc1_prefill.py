@@ -58,6 +58,23 @@ def _prepare(mesh_device, monkeypatch):
     return golden, ids, layers, runtime, kv
 
 
+def _differences(before, after):
+    """Summarize changed records without letting pytest expand multi-MiB byte strings."""
+    errors = []
+    for key in sorted(before.keys() | after.keys()):
+        a, b = before.get(key, {}), after.get(key, {})
+        changed = [pos for pos in sorted(a.keys() | b.keys()) if a.get(pos) != b.get(pos)]
+        if changed:
+            pos = changed[0]
+            left, right = a.get(pos, b""), b.get(pos, b"")
+            diffs = [i for i, (x, y) in enumerate(zip(left, right)) if x != y]
+            errors.append(
+                f"{key}: {len(changed)} records differ, first {pos}, lengths {len(left)}/{len(right)}, "
+                f"changed bytes {len(diffs)}, offsets {diffs[:8]}"
+            )
+    return errors
+
+
 @mesh_parametrize
 def test_sc1_prefill(mesh_device, tmp_path, monkeypatch):
     import ttnn
@@ -118,7 +135,11 @@ def test_sc1_prefill(mesh_device, tmp_path, monkeypatch):
         ttnn.synchronize_device(mesh_device)
         assert received == [(layer, slot, start, end) for layer in layers]
         for (name, layer), sent in shipped.items():
-            assert sent == reader.records(name, slot, [layer], start, end), (name, layer, slot, start, end)
+            key = name, layer
+            reread = reader.records(name, slot, [layer], start, end)
+            mismatches = _differences({key: sent}, {key: reread})
+            if mismatches:
+                pytest.fail(f"Cache changed after acknowledgement for slot {slot} [{start}, {end}): {mismatches}")
         print(f"[SC1] slot {slot} [{start}, {end}) 40 ordered completions, stable cache bytes", flush=True)
         for cfg in cfgs:
             name = cfg["name"]
@@ -148,10 +169,15 @@ def test_sc1_prefill(mesh_device, tmp_path, monkeypatch):
                 issues.extend(C.pcc_failures(kvc, cfg, got, want.float().numpy(), layer, threshold, f"end {end}"))
         if not slot and end == len(ids):
             if prior is not None:
-                assert prior == shipped, "Repeated final chunk changed cache bytes"
+                errors = _differences(prior, shipped)
+                print(f"[SC1] repeated final chunk, {len(errors)} cache groups differ", flush=True)
+                issues.extend(errors)
             prior = shipped.copy()
-    assert not reader.replica_mismatch, reader.replica_detail[:3]
-    assert not issues, issues[:30]
+    print(f"[SC1] replica mismatch {reader.replica_mismatch}, issues {len(issues)}", flush=True)
+    if reader.replica_mismatch:
+        pytest.fail(f"Replica mismatch: {str(reader.replica_detail[:3])[:600]}")
+    if issues:
+        pytest.fail("\n".join(issues[:30]))
 
 
 @mesh_parametrize
