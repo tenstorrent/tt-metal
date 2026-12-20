@@ -1,4 +1,4 @@
-STATUS: current item: rc_served6 tbsci-poc (Terminal-Bench-Science PoC) | started 2026-12-20T00:00Z | next: rc_final (28cfccbdbc3, release config: bench, gpqa10, Terminal-Bench 4.1 seeded 24-task subset until 11:30Z), final_speed, REPORT final | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached; remeasure pending)
+STATUS: current item: rc_final2 (44ac37d56ea, release config: interim B=16, SEL32 opt-in after a served OOM): bench, gpqa10, Terminal-Bench 4.1 seeded 24-task subset until 11:30Z | started 2026-12-20T03:00Z (queued) | next: final_speed, REPORT final | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (old floor 3.925 ms; target 0.40 reached; remeasure pending)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -564,6 +564,15 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   cap (AgentTimeoutError, 0.25 x the tasks' own 8 h) while still working: 150-206K output tokens and 165-264 steps
   each. Not a score; it does not compare with the card's 18.1. At ~2+ h per trial, the full 70 tasks (~50 h at 3-4
   concurrent) don't fit the budget. TB-Science is recorded as not run, and the time goes to TB 4.1.
+- 02:53Z rc_final (28cfccbdbc3) died 6 min after the server came up: TT_FATAL DRAM OOM in the MQA prefill's
+  sel32.select() on the bench's 32K prompt, chunk [24576, 32768): a 128 MB buffer, free 13.7 MB per bank, largest free
+  block 8 MB.
+  - As served, the KV pool is clamped to its 8208-block floor (fit 8115), leaving ~1.0 GiB per chip after the decode
+    traces, fragmented. SEL32's 0.71-0.78 GiB peak had been measured on a device without that state.
+  - Decision: SEL32 is opt-in again (07946de012e, 44ac37d56ea). It returns to default only after a run in the served
+    memory state: a bounded peak, then 32K and ~128K prompts through the server plus gpqa10.
+  - Until then the served prefill uses bf16 selection, as in every served eval so far (GPQA-198, SWE-100, the TB PoCs).
+  - Requeued as rc_final2 at 44ac37d56ea: bench, gpqa10, the TB 4.1 subset, deadline still 11:30Z.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
