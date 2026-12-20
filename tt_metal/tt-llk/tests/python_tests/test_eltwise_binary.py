@@ -567,10 +567,8 @@ def _run_eltwise_binary_test(
             face_r_dim=face_r_dim,
         )
 
-    # Transpose and broadcast already quantized a block-float operand to Float16_b. Name the
-    # format each operand is now held in rather than None: None makes EltwiseBinaryGolden round
-    # it to the output format, so a Float32 SrcA into a Float16_b output would be multiplied as
-    # bf16 while the source register holds TF32.
+    # Transpose and broadcast already quantized a block-float operand to Float16_b; any other
+    # operand keeps its own format, so the golden masks what the source register holds.
     def _prepared_format(fmt):
         return DataFormat.Float16_b if fmt.is_block_float() else fmt
 

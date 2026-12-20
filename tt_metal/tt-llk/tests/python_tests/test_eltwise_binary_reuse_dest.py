@@ -556,7 +556,7 @@ def _run_eltwise_binary_dest_reuse_test(
 
 
 def get_dest_reuse_math_fidelities(formats, mathop):
-    """Float32 multiply stays at HiFi3/HiFi4 on Wormhole/Blackhole, as before LoFi/HiFi2 joined.
+    """Float32 multiply stays at HiFi3/HiFi4 on Wormhole/Blackhole.
 
     This runner checks at the default Float32 tolerance, which a wrong-fidelity product can pass,
     and its golden misses a Float32 DEST_TO_SRCA multiply at LoFi even at that tolerance. Lift
