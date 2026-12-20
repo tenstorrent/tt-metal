@@ -150,7 +150,7 @@ jobs:
       - name: Get the llk-sfpu-command-actions token
         id: llk_sfpu_command_actions_token
         timeout-minutes: 10
-        uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: llk-sfpu-command
           github-token: llk-sfpu-command-actions

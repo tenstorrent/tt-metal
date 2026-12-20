@@ -804,7 +804,7 @@ jobs:
         id: release_rc_dispatch_actions_token
         if: ${{ steps.check-new-commits.outputs.has-new-commits == 'true' }}
         timeout-minutes: 10
-        uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: release-rc-dispatch
           github-token: release-rc-dispatch-actions
@@ -868,7 +868,7 @@ jobs:
       - name: Get the release-prod-dispatch-actions token
         id: release_prod_dispatch_actions_token
         timeout-minutes: 10
-        uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: release-prod-dispatch
           github-token: release-prod-dispatch-actions

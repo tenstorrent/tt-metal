@@ -130,7 +130,7 @@ jobs:
         id: retry_nightly_actions_token
         if: ${{ steps.determine-should-continue.outputs.should-continue == 'true' && steps.check-retryable.outputs.all-non-retryable != 'true' }}
         timeout-minutes: 10
-        uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: retry-nightly
           github-token: retry-nightly-actions
