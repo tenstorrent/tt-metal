@@ -367,9 +367,24 @@ double blk_compute_cycles(const std::string& dtype, int64_t pairs, double cyc, i
     return std::max(math, double(pairs) * unpack_pair_cycles(sh, sw, w_tb, mmb) + fixed);
 }
 
-// 1x1 subblocks: the 1x4 pair cost + the measured in-place extra of a 1x1 over a 1x4 subblock per (dtype, fid)
+// 1x1 subblocks at LoFi: the 1x4 pair cost + the measured in-place extra of a 1x1 over a 1x4 subblock per (dtype, fid)
 // (Measured: MEAS_cp s2 MB-1a), with the per-block cost moved out of that difference over MB-1a's 32 x kdepth pairs
 // (register: the normalisation, [D]). Other shapes: mm_pair_cycles.
+// NAT25 (DESIGN.md 2.99.4): at HiFi2 / HiFi4 a 1x1 is mm_pair_cycles' max(unpack + 9, MVMUL) + the call: the one-column
+// subblock's activation re-unpack (+9 a pair) runs in the unpack thread under the MVMUL (32 / 64 cycles a pair >= 25),
+// so MB-1a's HiFi extras (3.1-3.5 a pair) are not added. Measured (Galaxy 298775, sustained, profiler-free stamps): wl1
+// pc 3,7 ibw 16 tiled, 1x1 61.17 k cycles vs 1x4 (rem 3) 62.84 k; priced 63.1 k / 64.5 k (+3.1 / +2.6 %), with the
+// table 66.4 k (+8.6 %). LoFi keeps the table (MVMUL 16 < 25: the re-unpack binds, which the table carries). Debug
+// hook 2D_P1X1=1: the table at every fidelity (the price before NAT25, A / B)
+bool p1x1_table_all() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_P1X1", "") == "1";
+        gen = g;
+    }
+    return on;
+}
 double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
                    int64_t kdepth, bool mmb, int64_t tw) {
     if (mmb) {  // NWT R2: the 1x1 table below was measured on the row loop's binaries; matmul_block is priced as such
@@ -378,7 +393,8 @@ double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::
     static const std::map<std::pair<std::string, std::string>, double> m1x1{
         {{"bf8", "LoFi"}, 10.69}, {{"bf4", "LoFi"}, 6.26},   {{"bf8", "HiFi2"}, 3.46},
         {{"bf16", "HiFi2"}, 3.32}, {{"bf16", "HiFi4"}, 3.14}, {{"bf8", "HiFi4"}, 3.27}};
-    if (sh * sw == 1) {  // P7: the table looked up only for 1x1 subblocks, the last (dtype, fid) kept per thread
+    if (sh * sw == 1 && (phases(fid) == 1 || p1x1_table_all())) {  // P7: the table looked up only for 1x1 subblocks
+                                                                   // (NAT25: at LoFi), the last (dtype, fid) kept per thread
         thread_local std::string last_dt, last_fid;
         thread_local const double* last = nullptr;
         thread_local bool have = false;
