@@ -132,6 +132,10 @@ def test_ring_sdpa_math_exp(mesh_device):
                 if ref is None:
                     ref = out
                 entry["bit_identical"] = bool(torch.equal(out, ref))
+                if not entry["bit_identical"]:
+                    x, y = ref.flatten().double(), out.flatten().double()
+                    entry["pcc_ref"] = round(torch.corrcoef(torch.stack([x, y]))[0, 1].item(), 7)
+                    entry["max_abs_diff"] = round((x - y).abs().max().item(), 5)
                 if profiling:
                     for _ in range(reps):
                         ttnn.deallocate(call())
