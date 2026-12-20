@@ -66,7 +66,7 @@ def _reconfig_unpack(
     if not _reconfig_supported(src, dst, to_dest):
         return f"_llk_unpack_configure_unary_<p_unpacr::{unp_sel}>(static_cast<DataFormat>({dst.cpp_underlying_value}));\n"
     dest_acc = config.dest_acc.cpp_enum_value
-    to_dest_arg = ", true" if to_dest else ""
+    to_dest_arg = ", true /*unpack_to_dest*/" if to_dest else ""
     return f"_llk_unpack_reconfig_data_format_src_<p_unpacr::{unp_sel}, {dest_acc}>({src.cpp_underlying_value}, {dst.cpp_underlying_value}{to_dest_arg});\n"
 
 
