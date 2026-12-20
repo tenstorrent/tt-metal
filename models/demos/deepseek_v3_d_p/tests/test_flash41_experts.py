@@ -132,3 +132,69 @@ def test_flash_expert_layer(mesh_device):
     error = (skew_output - got[:1]).norm(dim=1) / got[0].norm()
     print(f"[SC1] all 5120 tokens on six experts, maximum row relative L2 {error.max().item()}", flush=True)
     assert error.max() <= 0.01
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [dict(l1_small_size=24576, trace_region_size=128 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+    indirect=True,
+)
+def test_shared_flash_experts(mesh_device):
+    """Run the real layer-zero expert input through main's MoEBlock and both exchanges."""
+    from time import perf_counter
+
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.shared_experts import SharedFlashExperts
+
+    root, cache, source = _source()
+    config = json.loads((root / "config.json").read_text())["text_config"]
+    mesh = mesh_device
+    op = SharedFlashExperts(mesh, PrefillCheckpoint(root), 0, config, cache)
+    with safe_open(source, framework="pt") as f:
+        x = ttnn.from_torch(
+            f.get_tensor("ffn_norm").bfloat16().reshape(1, 1, 5120, 5120),
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2),
+        )
+        target = f.get_tensor("mlp_out").float()
+
+    def bounds(n):
+        return ttnn.from_torch(
+            torch.tensor([0, 0, n]).reshape(1, 1, 1, 3), dtype=ttnn.uint32, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
+        )
+
+    span = ttnn.to_device(bounds(5120), mesh)
+
+    def run():
+        return op.normalized(x, span)
+
+    for _ in range(2):
+        initial = run()
+    baseline = _host(initial).float()
+    error = (baseline - target).norm() / target.norm()
+    corr = torch.corrcoef(torch.stack([baseline.flatten(), target.flatten()]))[0, 1]
+    print(f"[SC1] shared expert PCC {corr.item()} relative L2 {error.item()}", flush=True)
+    assert corr >= 0.95 and error <= 0.32
+    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        out = run()
+    finally:
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    try:
+        for end in (5120, 640, 64, 0, 5120):
+            ttnn.copy_host_to_device_tensor(bounds(end), span)
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            observed = _host(out).float()
+            assert torch.equal(observed[:end], baseline[:end])
+            assert not observed[end:].count_nonzero()
+        start = perf_counter()
+        for _ in range(40):
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh)
+        elapsed = perf_counter() - start
+        print(f"[SC1] normalized expert with two exchanges {elapsed*1000/40:.4f} ms per layer", flush=True)
+        assert torch.equal(_host(out).float(), baseline)
+    finally:
+        ttnn.release_trace(mesh, trace)

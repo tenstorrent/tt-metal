@@ -169,5 +169,6 @@ def test_flash41_retained_page(mesh_device):
             _check(stage, PrefillChunk(slot, begin, live), history[slot, begin:live].clone(), history)
             assert torch.equal(_read(meta), torch.tensor([slot, start, end]).expand(32, -1))
             assert torch.equal(_read(stage.compute_record), torch.tensor([slot, begin, end]).expand(32, -1))
+            assert torch.equal(_read(stage.expert_span), torch.tensor([slot, 0, live - begin]).expand(32, -1))
     finally:
         ttnn.release_trace(mesh, trace)

@@ -55,6 +55,7 @@ class FlashInput:
         # projections instead consume this fixed-address compute record.
         self.compute_record = allocate(1, 1, 1, 3)
         self.committed = allocate(num_users, 16)
+        self.expert_span = allocate(1, 1, 1, 3)
 
     def __call__(self, ids: ttnn.Tensor, metadata: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
         """Return local embedding IDs, absolute positions (UINT32_MAX for pads) and preceding IDs."""
@@ -73,6 +74,7 @@ class FlashInput:
             self.preceding,
             self.compute_record,
             self.committed,
+            self.expert_span,
         ]
         core = ttnn.CoreCoord(0, 0)
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])

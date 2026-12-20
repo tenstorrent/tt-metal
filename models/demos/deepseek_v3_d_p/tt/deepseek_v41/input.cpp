@@ -16,6 +16,7 @@ constexpr auto positions_args = TensorAccessorArgs<tokens_args.next_compile_time
 constexpr auto tail_args = TensorAccessorArgs<positions_args.next_compile_time_args_offset()>();
 constexpr auto work_args = TensorAccessorArgs<tail_args.next_compile_time_args_offset()>();
 constexpr auto committed_args = TensorAccessorArgs<work_args.next_compile_time_args_offset()>();
+constexpr auto span_args = TensorAccessorArgs<committed_args.next_compile_time_args_offset()>();
 constexpr uint32_t group = 640;
 constexpr uint32_t chunk = 5120;
 constexpr uint32_t local_tokens = 160;
@@ -33,6 +34,7 @@ void kernel_main() {
     const auto tail = TensorAccessor(tail_args, get_arg_val<uint32_t>(6), 64);
     const auto work = TensorAccessor(work_args, get_arg_val<uint32_t>(7), 12);
     const auto committed = TensorAccessor(committed_args, get_arg_val<uint32_t>(8), 64);
+    const auto span = TensorAccessor(span_args, get_arg_val<uint32_t>(9), 12);
     const uint32_t header = (get_write_ptr(0) + 63) & ~63u;
     const uint32_t source = header + 128;
     const uint32_t previous = source + chunk * 4;
@@ -102,6 +104,11 @@ void kernel_main() {
     record[16] = cap;
     noc_async_write(header, work.get_noc_addr(0), 12);
     noc_async_write(header + 64, committed.get_noc_addr(slot), 4);
+    noc_async_write_barrier();
+    // The MoE block sees the reassembled chunk, with its first live token at row zero.
+    record[1] = 0;
+    record[2] = valid;
+    noc_async_write(header, span.get_noc_addr(0), 12);
     noc_async_write_barrier();
     const uint32_t begin = chip * local_tokens;
     for (uint32_t j = 0; j < 16; ++j) {
