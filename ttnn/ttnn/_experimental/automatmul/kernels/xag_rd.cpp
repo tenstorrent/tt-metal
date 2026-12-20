@@ -62,7 +62,7 @@ void kernel_main() {
         // GCL11 (DESIGN.md 2.100): packed G: the packet's 4 pages are one contiguous 4 TB region, a plain write
         h0->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{0}, PKT);
 #elif defined(XAG_PK2)
-        // GCL12 (DESIGN.md 2.101): G in 2-tile pages: the packet's tiles are two pairs, each one 2 TB page: a 2-chunk
+        // GCL12 (DESIGN.md 2.100): G in 2-tile pages: the packet's tiles are two pairs, each one 2 TB page: a 2-chunk
         // scatter (the sender patches the two addresses)
         h0->to_noc_unicast_scatter_write(
             tt::tt_fabric::NocUnicastScatterCommandHeader({0, 0}, {static_cast<uint16_t>(2 * TB)}), PKT);

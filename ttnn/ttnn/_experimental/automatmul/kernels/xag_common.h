@@ -282,7 +282,7 @@ FORCE_INLINE uint64_t fab_page_noc(uint32_t base, uint32_t page) { return page_n
 // p & 3 of super-page p >> 2 (bank (p >> 2) & 7, offset (p >> 5) 4 TB), so a 4-tile packet's 4 consecutive pages are one
 // contiguous write to one bank: the routers deliver it as one NoC write, not a 4-chunk scatter (a 2D hop's receiver
 // pays ~30 cycles per packet for the scatter's chunks, test_tt_fabric 297328).
-// GCL12 (DESIGN.md 2.101): XAG_PK2, G in 2-tile pages (2 TB): page p is tile p & 1 of page p >> 1 (bank (p >> 1) & 7,
+// GCL12 (DESIGN.md 2.100): XAG_PK2, G in 2-tile pages (2 TB): page p is tile p & 1 of page p >> 1 (bank (p >> 1) & 7,
 // offset (p >> 4) 2 TB). Where a 4-tile packet's tiles are not consecutive pages of one row (K block % 4 != 0: the
 // packet wraps to the next row), they are two page-aligned pairs: the K block, the slice width and the row width even,
 // every packet starts at an even column, so tiles (0, 1) and (2, 3) each sit in one row at an even page: a 2-chunk

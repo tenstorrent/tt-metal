@@ -374,7 +374,7 @@ void kernel_main() {
                 na[0] = static_cast<uint32_t>(a);
                 na[1] = static_cast<uint32_t>(a >> 32);
 #elif defined(XAG_PK2)
-                // GCL12 (DESIGN.md 2.101): G in 2-tile pages: the two pairs' addresses (pages LC_DST and LC_DST + 2,
+                // GCL12 (DESIGN.md 2.100): G in 2-tile pages: the two pairs' addresses (pages LC_DST and LC_DST + 2,
                 // each even, its pair's next page consecutive: xag_common.h XAG_PK2)
                 const uint64_t a = pk_page_noc(g_addr, lc[LC_DST], FAB_NOC);  // X7: NoC1 doors
                 const uint64_t b = pk_page_noc(g_addr, lc[LC_DST + 2], FAB_NOC);

@@ -247,7 +247,7 @@ void kernel_main() {
             const uint32_t wh = (h + 1) * ibw <= p1 ? ibw : p1 - h * ibw;
             const uint32_t page = prow + wl;
 #if defined(XAG) && (defined(XAG_PK4) || defined(XAG_PK2))
-            // GCL11 (DESIGN.md 2.100): G in 4-tile super-pages (xag_common.h XAG_PK4); GCL12 (DESIGN.md 2.101): in
+            // GCL11 (DESIGN.md 2.100): G in 4-tile super-pages (xag_common.h XAG_PK4); GCL12 (DESIGN.md 2.100): in
             // 2-tile pages (XAG_PK2); the own slice is read from X
             if (!own) {
                 static_assert(IN0_DRAM == 1, "XAG_PK4 / XAG_PK2: G in DRAM");

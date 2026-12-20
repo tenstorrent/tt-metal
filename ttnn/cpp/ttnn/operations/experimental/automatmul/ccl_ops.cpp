@@ -1320,7 +1320,7 @@ Tensor all_gather_matmul(
     };
     if (ent->path == "fused") {
         // GCL11 (DESIGN.md 2.100): automatmul's own G in 4-tile super-pages where the plan's gather packs it; GCL12
-        // (DESIGN.md 2.101): in 2-tile pages where its packets are two page-aligned pairs (gather_pk)
+        // (DESIGN.md 2.100): in 2-tile pages where its packets are two page-aligned pairs (gather_pk)
         ccl::AgIo pk_io;
         pk_io.g_internal = !o.gather_buffer.has_value();
         pk_io.nat = w.natural;

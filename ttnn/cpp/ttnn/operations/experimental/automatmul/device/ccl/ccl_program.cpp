@@ -251,7 +251,7 @@ std::vector<ProgramDescriptor> die_programs(
                 }
                 if (s.pk == 4) {  // GCL11 (DESIGN.md 2.100): G in 4-tile super-pages
                     rd.back().defines.emplace_back("XAG_PK4", "1");
-                } else if (s.pk == 2) {  // GCL12 (DESIGN.md 2.101): G in 2-tile pages
+                } else if (s.pk == 2) {  // GCL12 (DESIGN.md 2.100): G in 2-tile pages
                     rd.back().defines.emplace_back("XAG_PK2", "1");
                 }
                 std::vector<uint32_t> a{xa, ga, arr, s.delay, rdy, opp.first, opp.second};
@@ -295,7 +295,7 @@ std::vector<ProgramDescriptor> die_programs(
                     }
                     if (s.pk == 4) {  // GCL11 (DESIGN.md 2.100)
                         v.back().defines.emplace_back("XAG_PK4", "1");
-                    } else if (s.pk == 2) {  // GCL12 (DESIGN.md 2.101)
+                    } else if (s.pk == 2) {  // GCL12 (DESIGN.md 2.100)
                         v.back().defines.emplace_back("XAG_PK2", "1");
                     }
                 }
@@ -645,6 +645,7 @@ AgPlan plan_fused_ag(
     out.row_chunks = (ok && !ends.empty() && at == Mt && ends.size() <= 4) ? ends : std::vector<uint32_t>{Mt};
     out.tpp = pr.tpp;  // GCL3: the gather's packet size for these row chunks (price_ag's)
     out.mc = pr.mc;    // GCL7: the gather kind price_ag picked
+    out.segk = pr.segk;  // GCL12 (DESIGN.md 2.100): the forwarding granularity price_ag picked
     return out;
 }
 
@@ -783,7 +784,7 @@ uint32_t gather_pk(const AgPlan& plan, const RingGeo& g, const AgIo& io, uint32_
     if (gather_row4(plan.tpp, kbw) && Ktl % 4 == 0) {
         return 4;  // GCL11 (DESIGN.md 2.100): one write per packet
     }
-    return (kbw % 2 == 0 && Ktl % 2 == 0) ? 2 : 0;  // GCL12 (DESIGN.md 2.101): two page-aligned pairs per packet
+    return (kbw % 2 == 0 && Ktl % 2 == 0) ? 2 : 0;  // GCL12 (DESIGN.md 2.100): two page-aligned pairs per packet
 }
 
 std::vector<CclLaunch> build_fused_ag(
@@ -829,7 +830,7 @@ std::vector<CclLaunch> build_fused_ag(
         const uint32_t pk = gather_pk(plan, env.ring, io, Ktl, kbw);
         if (pk == 4) {  // GCL11 (DESIGN.md 2.100): every chunk's in0 sender reads the packed G
             add_defines(k0, {{"XAG_PK4", "1"}});
-        } else if (pk == 2) {  // GCL12 (DESIGN.md 2.101): G in 2-tile pages
+        } else if (pk == 2) {  // GCL12 (DESIGN.md 2.100): G in 2-tile pages
             add_defines(k0, {{"XAG_PK2", "1"}});
         }
         // the in0 senders, one per M block: column 0 (core (0, y)), or row 0 of a transposed plan (core (y, 0); GCL6,
@@ -860,8 +861,13 @@ std::vector<CclLaunch> build_fused_ag(
             spec.nat = io.nat;  // GCL2: natural G (store-and-forward only)
             // GCL7 (DESIGN.md 2.83): the multicast gather where price_ag picked it (natural G: XAG_NAT + XAG_MC)
             spec.mc = plan.mc;
-            spec.pk = pk;  // GCL11 (DESIGN.md 2.100), GCL12 (DESIGN.md 2.101)
+            spec.pk = pk;  // GCL11 (DESIGN.md 2.100), GCL12 (DESIGN.md 2.100)
             spec.set_tb(io.tb, plan.tpp);  // GCL2: the activation's pages; GCL3: the plan's (priced) packet size
+            // GCL12 (DESIGN.md 2.100): the forwarding granularity price_ag chose (a 2D torus ring), unless forced by
+            // the debug hook CCL_SEGK (set_tb)
+            if (plan.segk >= 0 && spec.ilv == 2 && !debug::get("CCL_SEGK")) {
+                spec.segk = uint32_t(plan.segk);
+            }
             // GCL11 (DESIGN.md 2.90): on a 2D fabric's line the multicast gather increments every GAG_CH_2D packets
             // (each increment is a flushed atomic forwarded by every router of the range; a 4-tile packet's is its own
             // packet at the 2D forwarding floor); debug hook CCL_CH overrides
