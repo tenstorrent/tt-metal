@@ -9,6 +9,7 @@ Each example runs on one device of any arch, except these:
 | `distributed/3_distributed_eltwise_add` | 2x4 mesh (8 devices, for example a T3K) |
 | `distributed/4_distributed_trace_and_events` | 2x4 mesh (8 devices, for example a T3K) |
 
-On other hardware these examples print one line saying what they need and exit with code 77, which CI counts as
-skipped. To mark a new example, call `examples::require_hardware(...)` from `common/hardware_requirements.hpp` before
-opening the mesh, link `ProgrammingExamples::Common`, and add a row here.
+On other hardware these examples print one line saying what they need and exit with code 77, which the T3K CI
+script (`tests/scripts/t3000/run_t3000_unit_tests.sh`) counts as skipped. To mark a new example, call
+`examples::require_hardware(...)` from `common/hardware_requirements.hpp` before opening the mesh (and after any
+fabric setup), link `ProgrammingExamples::Common`, and add a row here.

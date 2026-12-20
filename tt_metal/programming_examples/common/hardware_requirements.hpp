@@ -18,19 +18,22 @@
 
 namespace tt::tt_metal::examples {
 
-// Exit code that means "this machine can't run this example". CI counts it as skipped.
+// Exit code that means "this machine can't run this example". The T3K CI script counts it as skipped.
 inline constexpr int SKIP_EXIT_CODE = 77;
 
-// Call before opening the mesh: opening a mesh larger than the system fails. Prints one line and exits with
-// SKIP_EXIT_CODE unless the system mesh can hold `mesh_shape` (in either orientation, as MeshDevice::create allows)
-// and, when `arch` is given, the devices are that arch.
+// Call before opening the mesh (opening a mesh larger than the system fails), and after any fabric setup (this reads
+// the system mesh, which fixes the fabric config). Prints one line and exits with SKIP_EXIT_CODE unless the system mesh
+// can hold `mesh_shape` the way MeshDevice::create places it and, when `arch` is given, the devices are that arch.
 inline void require_hardware(const distributed::MeshShape& mesh_shape, std::optional<tt::ARCH> arch = std::nullopt) {
     const distributed::MeshShape& system_shape = distributed::SystemMesh::instance().shape();
     const tt::ARCH system_arch = hal::get_arch();
 
     std::vector<uint32_t> needed(mesh_shape.cbegin(), mesh_shape.cend());
     bool fits = false;
-    if (mesh_shape.dims() == system_shape.dims()) {
+    if (mesh_shape.is_line_topology() && system_shape.dims() == 2) {
+        // A line is laid out as a snake through the 2-D system mesh, so only the device count matters.
+        fits = mesh_shape.mesh_size() <= system_shape.mesh_size();
+    } else if (mesh_shape.dims() == system_shape.dims()) {
         for (size_t rotation = 0; rotation < needed.size() && !fits; ++rotation) {
             fits = true;
             for (size_t i = 0; i < needed.size(); ++i) {
