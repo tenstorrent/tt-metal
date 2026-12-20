@@ -495,6 +495,9 @@ class StimuliConfig:
         - Always strides through buffer at MAX_TILE_ELEMENTS (1024) intervals
         - Packs either full tiles (1024 elements) or partial tiles (num_faces * face_r_dim * 16)
         """
+        # A layout-only config (some perf tests) has no data to write.
+        if buffer is None:
+            return
         if StimuliConfig._write_prepacked(
             buffer, base_address, location, tile_count, tile_size
         ):
@@ -569,6 +572,8 @@ class StimuliConfig:
         - Strides through buffer based on actual tile_dimensions (tile_r * tile_c)
         - Always writes all elements for the given tile dimensions
         """
+        if buffer is None:
+            return
         if StimuliConfig._write_prepacked(
             buffer, base_address, location, tile_count, tile_size
         ):

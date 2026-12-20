@@ -12,6 +12,8 @@
 namespace tt {
 
 // Host MMIO reads/writes don't have alignment restrictions, so no need to check alignment here.
+// A register access must be exactly 4 B: on Quasar-based chips a NOC2AXI register read wider than 8 B returns the
+// first 8 B repeated, and a wider write drops the rest (AIHWE-8572).
 inline bool debug_valid_reg_addr(const tt::tt_metal::Hal& hal, uint64_t addr, uint32_t len) {
     return hal.valid_reg_addr(static_cast<uint32_t>(addr)) && len == 4;
 }
@@ -109,7 +111,8 @@ static void watcher_sanitize_host_noc(
     } else if (
         coord_found_p(soc_d.get_cores(CoreType::DRAM, CoordSystem::NOC0), core) ||
         coord_found_p(virtual_dram_cores, core)) {
-        if (dram_l1_available && coord_found_p(virtual_dram_hw_cores, core) && addr >= dram_l1_noc_offset) {
+        if (dram_l1_available && coord_found_p(virtual_dram_hw_cores, core) &&
+            (addr >= dram_l1_noc_offset || (addr <= UINT32_MAX && debug_valid_reg_addr(hal, addr, lbytes)))) {
             if (!debug_valid_dram_l1_addr(hal, addr, lbytes)) {
                 print_stack_trace();
                 TT_THROW("Host watcher: bad {} dram L1 address {}", what, noc_address(core, addr, lbytes));

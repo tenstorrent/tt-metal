@@ -22,7 +22,7 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 #ifdef LLK_TRISC_UNPACK
 
-#include "llk_bfd_alloc.h"
+#include "ckernel_buf_desc.h"
 #include "llk_unpack_matmul.h"
 #include "params.h"
 
@@ -35,7 +35,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
     const std::uint32_t KT_DIM      = params.KT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_faces_A = params.num_faces_A;
     const std::uint32_t num_faces_B = params.num_faces_B;
     const Operand& buffer_A         = params.buffer_A;
@@ -52,10 +51,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         // Matmul flips the unpacker roles: _llk_unpack_matmul_init_ arg0 drives UNPACR1/SrcB, arg1 drives
         // UNPACR0/SrcA -- so operand A is recorded under Unp1 and operand B under Unp0 (matches product).
-        const auto bfd_a = ckernel::trisc::bfd_alloc_and_program<ckernel::trisc::BfdResource::Unp1>(
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(
             ckernel::tensor_shape_from_num_faces(FACE_R_DIM, num_faces_A), L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
-        const auto bfd_b = ckernel::trisc::bfd_alloc_and_program<ckernel::trisc::BfdResource::Unp0>(
+        constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP1;
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(
             ckernel::tensor_shape_from_num_faces(FACE_R_DIM, num_faces_B), L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
+        constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP0;
         _llk_unpack_configure_binary_<p_unpacr::UNP_B, p_unpacr::UNP_A>(
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
 
@@ -106,7 +107,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
     const std::uint32_t KT_DIM      = params.KT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
     // An output taller than one Dest section runs as blocks of rt_block rows, one section each.
     const std::uint32_t rt_block     = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
@@ -166,11 +166,87 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #include "llk_sfpu/ckernel_sfpu_add.h"
 #include "llk_sfpu/ckernel_sfpu_srcs.h"
+#include "llk_sfpu_common.h"
 #include "llk_sfpu_srcs_api.h"
 #include "params.h"
+#include "sfpu_srcs_test_helpers.h"
 
 using namespace ckernel;
 using namespace ckernel::sfpu;
+
+#ifdef SRCS_FORCED_AHEAD_NOPS
+// The add op with SRCS_FORCED_AHEAD_NOPS SFPNOPs before each load phase, so the production SfpuSrcsOpBase<Op, 2>::run is
+// the code under test: it issues the unpacks as the op's unpack_pair_ahead says (false: the in0 unpack of slice g+2
+// first, so its SrcS write meets the bank slice g still holds, and the in1 unpack after load(); true: the whole pair of
+// slice g+3 after load()) while the SFPU thread waits in the NOPs. A wrong result means the SrcS write did not hold.
+// Layouts without a split release (calculate()) run unchanged. With THREE_PAIRS the op runs the three-pair order
+// whatever its own trait says. The CRTP base is this exact specialization (THREE_PAIRS included), so run() reads the
+// unpack_pair_ahead below.
+template <typename AddOp, bool THREE_PAIRS = false>
+struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp, THREE_PAIRS>, 2>
+{
+    using Layout                           = typename AddOp::Layout;
+    static constexpr bool hw_clears_valids = AddOp::hw_clears_valids;
+    static constexpr bool split_release    = AddOp::split_release;
+    // Only a split_release op declares the trait; run() reads it for those only.
+    static constexpr bool unpack_pair_ahead = []
+    {
+        if constexpr (AddOp::split_release)
+        {
+            return THREE_PAIRS || AddOp::unpack_pair_ahead;
+        }
+        else
+        {
+            return false;
+        }
+    }();
+
+    static void init_op()
+    {
+        AddOp::init_op();
+    }
+
+    static void load()
+    {
+        for (int n = 0; n < SRCS_FORCED_AHEAD_NOPS; n++)
+        {
+            TTI_SFPNOP(0, 0, 0);
+        }
+        AddOp::load();
+    }
+
+    static void op_store()
+    {
+        AddOp::op_store();
+    }
+
+    static void calculate()
+    {
+        AddOp::calculate();
+    }
+};
+
+#ifdef SRCS_TTI_THREE_PAIRS
+// The raw TTI add of the layout an SfpuSrcsOp of the float add is on, whatever impl the dispatcher picked.
+template <typename Op>
+struct TtiAddOf
+{
+    using type = Op;
+};
+
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL>
+struct TtiAddOf<SfpuSrcsOp<AddFloatMath<false>, LAYOUT, IMPL>>
+{
+    using type = SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>;
+};
+
+template <typename Op>
+using ForcedAheadRunOp = ForcedAheadAddOp<typename TtiAddOf<Op>::type, true>;
+#else
+template <typename Op>
+using ForcedAheadRunOp = ForcedAheadAddOp<Op>;
+#endif
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -179,7 +255,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_S         = params.buffer_S;
     const Operand& buffer_T         = params.buffer_T;
     const Operand& buffer_Res       = params.buffer_Res;
@@ -187,15 +262,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     const std::uint32_t num_tiles = TILE_CNT;
 
-    const DataFormat unpack_S_dst = static_cast<DataFormat>(formats.unpack_S_dst);
-    const DataFormat pack_S_src   = static_cast<DataFormat>(formats.pack_S_src);
+    const DataFormat unpack_S_dst  = static_cast<DataFormat>(formats.unpack_S_dst);
+    const DataFormat pack_S_src    = static_cast<DataFormat>(formats.pack_S_src);
+    [[maybe_unused]] const DataFormat l1_in_format  = static_cast<DataFormat>(formats.unpack_S_src);
+    [[maybe_unused]] const DataFormat l1_out_format = static_cast<DataFormat>(formats.pack_S_dst);
 
     {
         START_PERF_MEASURE("INIT")
-        // FormatConfig has no unpack_T_* fields, so T is unpacked with S's format. Callers must keep
-        // stimuli_T_format == stimuli_S_format or T will be read with the wrong format.
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
+        // Callers must keep stimuli_T_format == stimuli_S_format (FormatConfig has no unpack_T_* fields), so T is
+        // unpacked with S's format.
         // The SrcS layout is known only at runtime, so init and the tile loop each dispatch once.
-        dispatch_sfpu_srcs_op<AddSrcs>(
+#ifdef SRCS_FORCED_AHEAD_NOPS
+        // The forced-ahead op runs the production run(num_tiles), which unpacks and packs through the buffers init() sets.
+        dispatch_sfpu_srcs_op<op::Add<>>(
             unpack_S_dst,
             pack_S_src,
             [&](auto op)
@@ -207,20 +287,37 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     L1_ADDRESS(buffer_Res[0]),
                     static_cast<DataFormat>(formats.pack_S_dst));
             });
+#else
+        // init() takes no format: the L1 formats come per tile from Op::unpack and Op::pack in TILE_LOOP.
+        dispatch_sfpu_srcs_op<op::Add<>>(unpack_S_dst, pack_S_src, [&](auto op) { decltype(op)::init(); });
+#endif
         PROFILER_SYNC();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::SFPU_ISOLATE)
         {
-            dispatch_sfpu_srcs_op<AddSrcs>(
+            dispatch_sfpu_srcs_op<op::Add<>>(
                 unpack_S_dst,
                 pack_S_src,
                 [&](auto op)
                 {
+#ifndef SRCS_FORCED_AHEAD_NOPS
+                    using Op = decltype(op);
+#endif
                     for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
                     {
-                        decltype(op)::run(num_tiles);
+#ifdef SRCS_FORCED_AHEAD_NOPS
+                        ForcedAheadRunOp<decltype(op)>::run(num_tiles);
+#else
+                        // As SfpuOp<op::Add<>, SfpuReg::SrcS, Unpack<S, T>, Pack<Res>>: unpack, pack and tile per tile.
+                        for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+                        {
+                            Op::unpack(L1_ADDRESS(buffer_S[tile]), L1_ADDRESS(buffer_T[tile]), l1_in_format); // T is unpacked with S's format
+                            Op::pack(L1_ADDRESS(buffer_Res[tile]), l1_out_format);
+                            Op::run();
+                        }
+#endif
                     }
                 });
         }
@@ -235,7 +332,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #ifdef LLK_TRISC_PACK
 
-#include "llk_bfd_alloc.h"
+#include "ckernel_buf_desc.h"
 #include "llk_pack.h"
 #include "llk_pack_matmul.h"
 #include "params.h"
@@ -248,7 +345,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_faces   = params.num_faces;
     const Operand& buffer_C         = params.buffer_C;
 #endif
@@ -269,8 +365,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_dest_dvalid_per_thread<dest_dvalid_client::PACK>({dest_dvalid_client::FPU, dest_dvalid_client::PACK});
         }
 
-        const auto bfd_pack = ckernel::trisc::bfd_alloc_and_program<ckernel::trisc::BfdResource::Pack0>(
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
             ckernel::tensor_shape_from_num_faces(FACE_R_DIM, num_faces), L1_ADDRESS(buffer_C[0]), formats.pack_dst);
+        constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
         _llk_pack_matmul_init_(bfd_pack, rt_block, CT_DIM, 1 /*num_subblocks_c_dim*/);
         PROFILER_SYNC();

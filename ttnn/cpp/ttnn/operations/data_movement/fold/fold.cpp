@@ -14,9 +14,9 @@
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/operations/sliding_window/halo/halo.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/data_movement/sharded/reshard/reshard.hpp"
 #include "ttnn/device.hpp"
 #include "ttnn/operations/experimental/reshape/view.hpp"
@@ -341,35 +341,39 @@ static Tensor apply_halo_padding(
     return ttnn::reshape(halo_output, padded_shape);
 }
 
+// base with its shard height made a multiple of stride_h·input_width (zero-NOC pre-condition), on a grid that splits
+// the tensor's pixel rows evenly.
+static tt::tt_metal::ShardSpec fast_path_shard_spec(
+    tt::tt_metal::ShardSpec base,
+    const ttnn::Shape& input_shape,
+    uint32_t stride_h,
+    const CoreCoord& compute_grid_size) {
+    uint32_t pixels_per_compute_row = stride_h * input_shape[2];
+    uint32_t max_cores = compute_grid_size.x * compute_grid_size.y;
+    uint32_t total_height = input_shape[0] * input_shape[1] * input_shape[2];
+
+    uint32_t num_cores = max_cores;
+    while (num_cores > 0 && (total_height / pixels_per_compute_row) % num_cores != 0) {
+        num_cores--;
+    }
+    // The loop stops at 1 at the latest, since 1 divides every row count.
+
+    base.shape[0] = tt::round_up(total_height / num_cores, pixels_per_compute_row);
+    base.grid = tt::tt_metal::num_cores_to_corerangeset(num_cores, compute_grid_size, true);
+    return base;
+}
+
 // Reshard so shard_h is a multiple of stride_h·input_width (zero-NOC pre-condition).
 Tensor reshard_if_needed(const Tensor& input, const uint32_t stride_h, const uint32_t /*stride_w*/) {
     ttnn::Shape input_shape = input.logical_shape();
-    uint32_t input_width = input_shape[2];
-    uint32_t pixels_per_compute_row = stride_h * input_width;
+    uint32_t pixels_per_compute_row = stride_h * input_shape[2];
     uint32_t current_shard_height = input.shard_spec().value().shape[0];
-    const CoreCoord& compute_grid_size = input.device()->compute_with_storage_grid_size();
     if (current_shard_height % pixels_per_compute_row != 0) {
-        uint32_t max_cores = compute_grid_size.x * compute_grid_size.y;
-        uint32_t total_height = input_shape[0] * input_shape[1] * input_shape[2];
-
-        uint32_t num_cores = max_cores;
-        while (num_cores > 0 && (total_height / pixels_per_compute_row) % num_cores != 0) {
-            num_cores--;
-        }
-
-        TT_ASSERT(num_cores != 0, "Could not find suitable number of cores for resharing the input tensor");
-
-        uint32_t optimal_shard_height = tt::round_up(total_height / num_cores, pixels_per_compute_row);
-
-        auto new_shard_spec = input.shard_spec().value();
-        new_shard_spec.shape[0] = optimal_shard_height;
-
-        // Create new core range set using the calculated number of cores
-        CoreRangeSet new_core_range = tt::tt_metal::num_cores_to_corerangeset(num_cores, compute_grid_size, true);
-        new_shard_spec.grid = new_core_range;
-
-        auto new_mem_config =
-            MemoryConfig(input.memory_config().memory_layout(), input.memory_config().buffer_type(), new_shard_spec);
+        auto new_mem_config = MemoryConfig(
+            input.memory_config().memory_layout(),
+            input.memory_config().buffer_type(),
+            fast_path_shard_spec(
+                input.shard_spec().value(), input_shape, stride_h, input.device()->compute_with_storage_grid_size()));
         // need to reshard
         return ttnn::reshard(input, new_mem_config, std::nullopt);
     }
@@ -393,11 +397,11 @@ MemoryConfig derive_effective_override_memory_config(
     const uint32_t cols = shape[3];
     const auto layout = override_memory_config.memory_layout();
 
-    // Matching-layout override → rescale the input's own spec (patch_size = stride_h*stride_w). Preserves grid +
-    // orientation even when the composite staged input through L1 interleaved (sub-align W/B RM), so fold_output
-    // has no spec of its own. Mirrors compute_output_specs' rescale.
+    // Matching-layout, same-buffer-type override → rescale the input's own spec (patch_size =
+    // stride_h*stride_w), preserving grid + orientation. A buffer-type change synthesizes fresh below.
     if (input_tensor.is_sharded() && input_tensor.shard_spec().has_value() &&
-        input_tensor.memory_config().memory_layout() == layout) {
+        input_tensor.memory_config().memory_layout() == layout &&
+        input_tensor.memory_config().buffer_type() == override_memory_config.buffer_type()) {
         auto s = input_tensor.shard_spec().value();
         const uint32_t patch_size = stride_h * stride_w;
         s.shape[0] = s.shape[0] / patch_size;
@@ -409,7 +413,7 @@ MemoryConfig derive_effective_override_memory_config(
     return MemoryConfig(
         layout,
         override_memory_config.buffer_type(),
-        synthesize_fold_output_shard_spec(input_tensor, layout, rows, cols));
+        synthesize_fold_output_shard_spec(input_tensor, layout, rows, cols, override_memory_config.buffer_type()));
 }
 
 }  // namespace ttnn::operations::data_movement
@@ -469,6 +473,9 @@ Tensor fold(
                    input_tensor, output_shape, stride_h, stride_w, pad_c, pad_h, pad_w)
             .at(0);
     }
+    // Every path below ends in prim::fold, and the staging decisions on the way read the alignment and L1 budget from
+    // the input's device.
+    TT_FATAL(input_tensor.device() != nullptr, "fold requires an allocated device tensor");
     // Shared with select_program_factory; TILE branch is untilized below before prim dispatch.
     const bool fast_path_input =
         operations::data_movement::is_fast_path_input(input_tensor) ||
@@ -483,19 +490,54 @@ Tensor fold(
     if (fast_path_input) {
         operations::data_movement::validate_height_sharding(input_tensor);
 
-        if (has_hw_padding) {
-            processed_tensor = operations::data_movement::apply_halo_padding(
-                processed_tensor, pad_top, pad_bottom, pad_left, pad_right);
-        }
+        // The halo and the sharded pad below need pixels that fill their shard rows. Narrower pixels (C padded to the
+        // shard width, or a TILE input's 32-wide rows) are padded in interleaved memory, then resharded straight to a
+        // fast-path spec. An RM input keeps its shard width, so the output matches the unpadded case.
+        const uint32_t channels = input_tensor.logical_shape()[-1];
+        const uint32_t shard_width = input_tensor.shard_spec()->shape[1];
+        if (shard_width != channels && (has_hw_padding || has_c_padding)) {
+            processed_tensor = ttnn::to_memory_config(
+                processed_tensor,
+                tt::tt_metal::MemoryConfig(
+                    tt::tt_metal::TensorMemoryLayout::INTERLEAVED, input_tensor.memory_config().buffer_type()),
+                std::nullopt);
+            if (processed_tensor.layout() == Layout::TILE) {
+                processed_tensor = ttnn::to_layout(processed_tensor, Layout::ROW_MAJOR);
+            }
+            ttsl::SmallVector<ttnn::operations::data_movement::PadSpecDim> padding_spec{
+                {0, 0}, {pad_top, pad_bottom}, {pad_left, pad_right}, {pad_c_front, pad_c_back}};
+            processed_tensor = ttnn::pad(processed_tensor, padding_spec, 0.0f, true, std::nullopt);
+            const uint32_t padded_channels = processed_tensor.logical_shape()[-1];
+            auto spec = input_tensor.shard_spec().value();
+            spec.shape[1] =
+                input_tensor.layout() == Layout::TILE ? padded_channels : std::max(shard_width, padded_channels);
+            processed_tensor = ttnn::to_memory_config(
+                processed_tensor,
+                tt::tt_metal::MemoryConfig(
+                    tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED,
+                    input_tensor.memory_config().buffer_type(),
+                    operations::data_movement::fast_path_shard_spec(
+                        spec,
+                        processed_tensor.logical_shape(),
+                        stride_h,
+                        input_tensor.device()->compute_with_storage_grid_size())),
+                std::nullopt);
+        } else {
+            if (has_hw_padding) {
+                processed_tensor = operations::data_movement::apply_halo_padding(
+                    processed_tensor, pad_top, pad_bottom, pad_left, pad_right);
+            }
 
-        if (has_c_padding) {
-            const auto current_shape = processed_tensor.logical_shape();
-            const ttnn::Array4D padded_shape = {
-                static_cast<uint32_t>(current_shape[0]),
-                static_cast<uint32_t>(current_shape[1]),
-                static_cast<uint32_t>(current_shape[2]),
-                static_cast<uint32_t>(current_shape[3] + pad_c_front + pad_c_back)};
-            processed_tensor = ::ttnn::pad(processed_tensor, padded_shape, ttnn::Array4D({0, 0, 0, pad_c_front}), 0);
+            if (has_c_padding) {
+                const auto current_shape = processed_tensor.logical_shape();
+                const ttnn::Array4D padded_shape = {
+                    static_cast<uint32_t>(current_shape[0]),
+                    static_cast<uint32_t>(current_shape[1]),
+                    static_cast<uint32_t>(current_shape[2]),
+                    static_cast<uint32_t>(current_shape[3] + pad_c_front + pad_c_back)};
+                processed_tensor =
+                    ::ttnn::pad(processed_tensor, padded_shape, ttnn::Array4D({0, 0, 0, pad_c_front}), 0);
+            }
         }
 
         if (processed_tensor.layout() == Layout::TILE) {
@@ -523,13 +565,25 @@ Tensor fold(
             const uint32_t shard_row_bytes = spec.shape[1] * processed_tensor.element_size();
             // Match the alignment the TensorAccessor / noc_async_read_sharded pair will actually enforce for this
             // buffer type.
-            const bool is_dram = processed_tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM;
-            const uint32_t alignment =
-                is_dram ? tt::tt_metal::hal::get_dram_alignment() : tt::tt_metal::hal::get_l1_alignment();
+            const uint32_t alignment = processed_tensor.mesh_buffer().alignment();
             return shard_row_bytes % alignment != 0;
         }();
         if (sub_alignment_wb_sharded_rm) {
             processed_tensor = ttnn::to_memory_config(processed_tensor, l1_interleaved, std::nullopt);
+        }
+
+        // A height-sharded RM input in DRAM whose shard is wider than C has padded pixels. pad keeps the input's shard
+        // spec and cannot grow it, so such an input is padded in interleaved memory.
+        const bool padded_pixels = processed_tensor.layout() == Layout::ROW_MAJOR && processed_tensor.is_sharded() &&
+                                   processed_tensor.shard_spec().has_value() &&
+                                   in_ml == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED &&
+                                   processed_tensor.shard_spec()->shape[1] != processed_tensor.logical_shape()[-1];
+        if (padded_pixels && (has_hw_padding || has_c_padding)) {
+            processed_tensor = ttnn::to_memory_config(
+                processed_tensor,
+                tt::tt_metal::MemoryConfig(
+                    tt::tt_metal::TensorMemoryLayout::INTERLEAVED, processed_tensor.memory_config().buffer_type()),
+                std::nullopt);
         }
 
         if (has_hw_padding || has_c_padding) {

@@ -13,20 +13,20 @@
 #include "ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
 #include "ttnn/operations/ccl/common/host/command_backend_runtime_args_overrider.hpp"
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>  // FabricMuxConfig, get_tt_fabric_channel_buffer_size_bytes
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/cb_utils.hpp"
 #include <algorithm>
 #include <map>
 #include <string>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 
 #include <optional>
 #include <ranges>
@@ -113,7 +113,7 @@ NpHaloScatterSetup setup_interior_scatter(
         return setup;
     }
 
-    const auto* padded_buf = &tensor_args.padded_output.value().mesh_buffer();
+    const auto& padded_tensor = tensor_args.padded_output.value().mesh_tensor();
     const uint32_t Hd_i = geom.input_halo_dim_size;      // interior H (input is unpadded in repack mode)
     const uint32_t Wd_i = geom.num_sticks_per_halo_dim;  // interior W
     const uint32_t Hp_i = Hd_i + 2 * op.np_padding_h;
@@ -154,7 +154,7 @@ NpHaloScatterSetup setup_interior_scatter(
         /*border_only=*/0u};
     TensorAccessorArgs(*geom.input_buffer).append_to(sc_ct);
     TensorAccessorArgs(*geom.halo_buffer).append_to(sc_ct);
-    TensorAccessorArgs(*padded_buf).append_to(sc_ct);
+    TensorAccessorArgs(padded_tensor).append_to(sc_ct);
     auto sc_cfg = WriterDataMovementConfig{};
     sc_cfg.compile_args = sc_ct;
     setup.kernel_id = CreateKernel(
@@ -178,7 +178,7 @@ NpHaloScatterSetup setup_interior_scatter(
                 c,
                 {geom.input_buffer->address(),
                  geom.halo_buffer->address(),
-                 padded_buf->address(),
+                 padded_tensor.address(),
                  start,
                  count,
                  /*exchange_done=*/0u,
@@ -734,7 +734,7 @@ NpHaloMeshWorkloadFactory::cached_program_t NpHaloMeshWorkloadFactory::create_at
     (void)tensor_return_value;  // output IS the pre-allocated tensor_args.halo_buffer
     auto* mesh_device = tensor_args.input_tensor.device();
 
-    Program program{};
+    Program program = CreateProgram(*mesh_device);
 
     // Padded-output fused mode: mux worker/mux core ranges
     CoreRangeSet occ_hw_workers, occ_hmux, occ_w_workers, occ_wmux;
