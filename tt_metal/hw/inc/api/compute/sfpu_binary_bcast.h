@@ -35,8 +35,8 @@ inline void _sfpu_bcast_col_band_check_(uint32_t data_band, uint32_t bcast_band)
  * Initialize SFPU state for {add,sub,mul}-with-column-broadcast: the lane
  * mask in LREG6 (LREG_MASK) and the replay-buffer slot of the broadcast
  * helper. Call it before a run of column-broadcast ops (sfpu_*_bcast_col,
- * sfpu_*_bcast_col_band, the sfpu_*normalize_bcast_col*
- * forms); the state persists across them. Any other SFPU operation in between
+ * sfpu_*_bcast_col_band, the sfpu_*normalize_bcast_col* forms); the state
+ * persists across them. Any other SFPU operation in between may overwrite it
  * (sfpu_*_bcast_row, sfpu_bcast_scalar_load, sfpu_normalize_bcast_scalar, any
  * sfpi-based op): call the init again before the next column-broadcast op.
  * A single init is shared across ADD / SUB / MUL because only the broadcast
@@ -487,8 +487,7 @@ ALWI void sfpu_residual_normalize_bcast_col(
  * | dst_inv_std_idx  | Pre-broadcast inverse-std tile (`inv_std` replicated across all 32 columns)   | uint32_t | Must be less than the size of the DST register buffer | True     |
  */
 // clang-format on
-ALWI void sfpu_normalize_prebcast_col(
-    uint32_t dst_data_idx, uint32_t dst_neg_mean_idx, uint32_t dst_inv_std_idx) {
+ALWI void sfpu_normalize_prebcast_col(uint32_t dst_data_idx, uint32_t dst_neg_mean_idx, uint32_t dst_inv_std_idx) {
     MATH(
         (::ckernel::_sfpu_binary_check_<DST_SYNC_MODE>(
              dst_data_idx, dst_neg_mean_idx, dst_data_idx, VectorMode::None),
