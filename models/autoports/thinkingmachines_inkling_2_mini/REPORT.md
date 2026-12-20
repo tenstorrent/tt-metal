@@ -1,4 +1,4 @@
-Current item: time HTTP through the last full prompt at B1 and B16 | started 2026-12-20 03:24:25 UTC | next: run the four pinned supplemental card comparisons | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: run all 22 API tests then both ARC text samples | started 2026-12-20 04:42:06 UTC | next: MRCR eight-needle and GraphWalks long-context scoring | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2713,3 +2713,5 @@ The evaluation convention uses 5.4B active and 26.4B physical parameters at 560 
 | 16 | 65408 | 263.2510 | 263.7213 | 253.3975 | 8.4468 | 1.8770 | 47.696 | -5.656 |
 
 At 16 users with 65,408 input tokens each, 253.40 of 263.72 s (96.1%) between first and last tokens went to the other prefill forwards. At 32K the corresponding fraction is 151.74/162.33 (93.5%). For this workload faster standalone decode would have little effect on the cold burst. A 1-user long request has no such overlap. Its full-pool TTFT was within .5% of standalone 1M prefill, despite sending and validating 1M input IDs through HTTP.
+
+**Additional evaluations, first two groups.** The full HTTP job and all interleaved controls passed again (0/11,318 controls sampled on host, 62,807 new prompt positions). Job duration 1.292 h. Run four samples on the identical engine in 6fa2f94e6cf after the full TTI suite. Estimated 1.3–3 h ARC, 1.5–2.4 h MRCR and 1.4–4 h GraphWalks. No changes to the engine, stack or defaults. Predeclare scores, tasks and methods from the committed driver.
