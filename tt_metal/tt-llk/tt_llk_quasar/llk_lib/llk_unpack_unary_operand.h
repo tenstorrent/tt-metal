@@ -488,6 +488,14 @@ inline void _llk_unpack_unary_operand_(const std::uint32_t l1_tile_idx, const Te
     // in the mop_config, but for back compatibility with APIs, the counter functions must
     // be programmable with users input offset idx
 
+    // DEST_TO_SRCB: the retag count is read first, so that its load overlaps the index writes below. On a 1-face tile the RISC-V side is what bounds the
+    // unpack, and a read placed after the writes delays the MOP launch of every tile by the full load latency.
+    [[maybe_unused]] std::uint32_t retag_left = 0;
+    if constexpr (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB)
+    {
+        retag_left = reuse_srcb_retag_faces_left;
+    }
+
     if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
     {
         // For reuse_dest, set source counter for the unpacker that reads from the Circular Buffer.
@@ -516,12 +524,13 @@ inline void _llk_unpack_unary_operand_(const std::uint32_t l1_tile_idx, const Te
         // The first call after an ELWADD init, the whole first tile (the first two calls for 1-face tiles), runs the MOP with the retag in its replay buffer
         // (see _llk_unpack_unary_operand_reuse_dest_mop_config_). The call that uses up the count then reloads the replay buffer, in instruction order after
         // that MOP, with a no-op in the place of the retag, so every other call runs the clear alone.
-        if (reuse_srcb_retag_faces_left != 0)
+        if (retag_left != 0)
         {
             const std::uint32_t faces   = tensor_shape.total_num_faces();
-            reuse_srcb_retag_faces_left = reuse_srcb_retag_faces_left > faces ? reuse_srcb_retag_faces_left - faces : 0;
+            retag_left                  = retag_left > faces ? retag_left - faces : 0;
+            reuse_srcb_retag_faces_left = retag_left;
             ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
-            if (reuse_srcb_retag_faces_left == 0)
+            if (retag_left == 0)
             {
                 load_replay_buf<0, 2>(
                     []
