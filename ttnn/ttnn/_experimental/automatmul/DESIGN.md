@@ -14771,6 +14771,51 @@ timelines). Galaxy jobs 298458 / 298495 / 298520 / 298529.
   the MB-1a kdepth pair cost), measured ~0.1 k (block 0's compute 7.6 k cycles at ibw 4, 15.1 k at ibw 8). A close call
   (priced 145.38 vs 145.18); not changed here (the compute model's own round).
 
+#### 2.99.4 The per-plan clock under TDP: the floor clamp (NAT23-1 refuted) and the DRAM write requests' activity (NAT25, 2026-12-20)
+
+Branch `tcheda/automatmul-nat25w` (head b479253b20a + the activity term). Tools: `scratchpad/nat25/` (`job/s1`-`s4*`:
+nat19_cmp.py STAMP=1 + `stamp.cpp`, `tele_sampler.py`; `tools/ana1.py` per arm, `tools/busy.py` busy from the contour,
+`tools/mv.py` structural moves; `lk/ginv.cpp` the contour's inverse). Galaxy jobs 298622, 298743, 298775, 298868, 298869.
+- **Profiler-free clock.** A trace [stamp, call x N, stamp] (`stamp.cpp`: one core's RISC wall clock, which ticks at
+  AICLK, into a DRAM page) at N = 10 and 40, replayed back to back in 0.5 s windows after a 10-20 s sustained loop:
+  cycles and us per call from the two slopes (the replay boundary and the stamp programs cancel), f = cycles / us. A
+  read-only sysfs sampler (tt-kmd `tt_aiclk`, hwmon `power1_input`, ~1.8 kHz; the firmware value moves in 6 MHz steps)
+  on the active chip. At the floor the stamp clock and the telemetry agree within 0.1 % (wl1 0.8000-0.8015 GHz, 801-802
+  MHz); above it the telemetry reads ~1 % high.
+- **NAT23-1 refuted for wl1 / m2048.** Every arm runs clamped at the 0.800 GHz floor with power far above the 75 W cap
+  (wl1 head 86 W / link 79 W, m2048 108-111 W; mean AICLK 800.8-803.3 MHz, equal within 0.25 %): no per-plan clock. The
+  losses are cycles (stamps: wl1 head pc 3,7 tr 1 68.9 k, link pc 4,6 ibw 8 69.8 k; m2048 head 2 chunks 391 k, 1 chunk
+  ibw 16 392 k, link 402 k). The "effective clock" of §2.99.3 came from profiled isolated-call spans after WARM, inflated
+  by 2-6 % and by a different amount per plan (q27_o's span clock 1.085 GHz against 1.02-1.03 telemetry).
+- **The real activity case: q27_o_p512 natw vs strips** (2D pc 2,14 ibw 16, above the floor at the 74.5 W equilibrium).
+  busy = G(f) x T on the 75 W contour (G the contour's activity at the stamp clock): strips / natw 1.065 (a09u14,
+  telemetry clock), 1.068 (a09u08), 1.0645 (a09u20); the tiled-output twins 1.004. The clocks order differently per die
+  (strips 1.007 vs natw 1.029 GHz on a09u14, 1.125 vs 1.070 on a09u08: the strips' DRAM-bound tail is fixed in time),
+  the energy ratio does not. The difference is the in-place weight's column-permuted row writes (rm_wb > 1: one 64 B
+  request per tile row, 81920 requests) against the natural-order writes (one per block row, 6144). l70_wo_p1k (pc 3,8,
+  rm_wb 8): strips / natw 1.052, tiled twin 1.000. The solve had q27_o backwards (natw 0.971, strips 0.991 GHz: equal
+  busy, strips' longer period).
+- **Term (clock.hpp `K_WREQ` / `clk::k_wreq`; cost2d `out_wreq_busy`, cost1d `out_wreq_busy_1d`).** 2.18 busy
+  core-cycles per DRAM write request on top of its bytes: q27_o +75776 requests +0.164e6 / +0.165e6 busy (two dies),
+  l70_wo +57344 +0.125e6 (2.17 / 2.18 / 2.19 a request). Requests: a tiled output one per tile page; a row-major output
+  one per datum row and column block, x rm_runs under the column map. Mechanism: a write request is a NoC packet header
+  and a GDDR write command whatever its payload. Read requests: not resolved (q27_o's tiled twins, ~7.4 k more tile reads
+  on natw: |d| < 0.5 %), not counted. BANDS / ROWS outputs: not counted (§4 NAT25-2). Debug hook WREQ=0: the head's
+  prices exactly. The solve now puts q27_o strips below natw (0.958 / 0.969 GHz).
+- **Moves.** Tiled: 0 / 332, 0 / 498 (prices only, through the clock). rm=1: 2 / 332 + 6 / 498, all QB2 q27_gateup_p4k
+  (a 0.05 % close call: 4 chunks pc 4,14 amm -> 2 chunks pc 6,28 ibw 5 tt sender). **QB2 moves to measure** (TTOP
+  paused; accepted unmeasured, coordinator 2026-12-20): q27_gateup_p4k row-major, in place and prep, d0-d3.
+- **Refuted (not landed): MB-1a's HiFi 1x1 extra removed** (`tcheda/automatmul-nat25` 6a05c26e176: a HiFi2 / HiFi4 1x1
+  subblock priced by max(unpack + 9, MVMUL) + the call). Its basis was 298775's wl1 tiled 1x1 61.17 k cycles vs 1x4 rem 3
+  62.84 k (priced 66.4 k / 64.5 k). With NAT22's link price it keeps wl1 / notra on the head's pick and m2048 finds a
+  faster 2-chunk plan (0.984), but the tiled 1x1 moves lose where the activation's re-unpack is dear (Galaxy 298869,
+  new / head, in place / prep): dt_dn_fp32_bf16 1.216 / 1.236, dt_up_fp32_bf16 1.168 / 1.188 (an fp32 activation's
+  re-unpack is far above +9 a pair), bias 1.060 / 1.083, bs_rm 1.031 / 1.042, trb_n2k 1.039, tra_m128 1.010 / 1.012;
+  wins wl1 0.974, bs_cm 0.981 / 0.988, trb 0.950. MB-1a's HiFi extra stands; the wl1 exception is open (§4 NAT25-1).
+- **NAT22's link price re-measured** (298868, stamps tree, new / head): q27_qkvg 0.946 / 0.950, l70_ff1 0.977 / 0.977,
+  l8_down 0.776, w32 0.894 / 0.895, l70_wo 0.974 / 0.987, trb_m1024 0.979; held for its wl1 / m2048 losses (cycles,
+  §4 NAT25-1). rm tests 131 passed (12767c1d38f).
+
 ### 2.98 sparse_matmul: the in0 multicast is not what separates int-j's wins from its losses; SPM10-1 held (SPM11, 2026-12-20)
 
 Branch `tcheda/automatmul-spm11` (on head 215521bde4f): no code change lands (two kernel probes reverted); this section and
@@ -17397,7 +17442,7 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     PK_DOOR 75 overs + 164 unmeasured; PK_D8 83 + 228; PK_NBMIN=3 83 + 147; XP_KEEP 72 + 34; all four 37 + 314. No
     variant reaches the bar on the measured moves, so none is the default (§4 TINY15-1).
 - **TINY16 (2026-12-20, same branch; tools `scratchpad/tiny16`): PK narrowed to where its compute binds; PK_DOOR and PK_D8
-  default; NAT25 merged; BANDS pack overlap. NOT merge-ready: every move measured, 0 PK overs, but 5 overs remain, all
+  default; the head's NAT25 write-request term on PK's pages; BANDS pack overlap. NOT merge-ready: every move measured, 0 PK overs, but 5 overs remain, all
   8-row th-row 1D picks (TINY14's measured four + one), see the ABBA below and section 4 TINY16-2.**
   - **Galaxy 298801 (bh-glx-110-a09u02, tree 180ef29ebe0; scratchpad/tiny16/r298801): test_automatmul_tiny 230 / 230,
     test_automatmul_1d 82 / 82; forced PK timed variants, two passes (spread <= 0.31 %).** Sustained us by pcn / ibw /
@@ -17410,7 +17455,7 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     bytes 71.3 / 33.5 MB = 2.13): the call runs at its il weight read, ~405-415 GB/s, against a price of ~455-470 GB/s
     (price / measured 0.86-0.92 there; BANDS P1c3k1 measured 451 GB/s on cell A's shape, 158.0 us). So PK's under-price in
     the N 16384 class is the 1D il read floor (not priced closer here: it is the same read in every 1D plan, §4 TINY16-1),
-    and the subblock / pair price needs no new term (NAT25's 1 x 1 HiFi form, merged below, is the pair price used).
+    and the subblock / pair price needs no new term (the head's MB-1a 1 x 1 pair: NAT25's HiFi 1 x 1 form was refuted).
   - **Rule (cost1d simulate, PK candidates; hook PK_CB=0 off, s = the sender chain only).** PK is offered only where its
     compute binds: its block t_blk >= the sender's serial chain (issue + multicast + flag; 298736: the sender-bound
     two-block cells) and >= the il read of its block (Rb / nb). PK's gain is its compute (32-row tiles); where the sender or
@@ -17438,10 +17483,13 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     K1024 N16384 p8i2 85.71 (head 104.18, tt 101.01: 0.849), both with 1D_I0ISS held. The tiny suite's PK program tests
     now force PK_CB=0 (they test the program; 299207 ran them with the scope on: 58 'no 1D config'), and the scope test
     checks the refusal (M 40 bf8 K2048 N2048: no 1D program by default, pk4 with PK_CB=0).
-  - **NAT25 merged (12767c1d38f).** Its 1 x 1 HiFi pair (max(unpack + 9, MVMUL) + call) and the DRAM output's write
-    requests in the TDP activity reach cost1d; the merge counts PK's writer requests as its th-row pages (pk_mt x Nt, two
-    writes each at th 8). It moves 81 of the 454 grid moves' new picks; the hooks 2D_P1X1=1, WREQ=0 reproduce the branch
-    before the merge bit for bit (grid 2007 picks and prices), so the ABBA times both (role pre25).
+  - **NAT25.** The head's NAT25 (15cbc2c2059: the DRAM output's write requests in the TDP activity, clk::k_wreq) counts
+    PK's writer requests as its th-row pages (pk_mt x Nt, two writes each at th 8; cost1d out_wreq_busy_1d). The branch
+    had merged NAT25's branch (12767c1d38f) before that landed, with its HiFi 1 x 1 pair (later refuted, not landed) and the
+    NAT22 / NAT23 branch content it carried; the branch was rebuilt on the head without them (history rewritten:
+    15b1837c0e4 + 15cbc2c2059 + the TINY16 commits). The ABBA trees 2c1a9497188 / 6322d8987fb carried that NAT25 pair
+    (role pre25 = hooks 2D_P1X1=1, WREQ=0: the branch without it); the final tree's moves are matched to the measured
+    configurations (pick diffs re-checked on the rebuilt tree below).
   - **BANDS: the spill window's pack overlapped (BND1's mechanism A, Galaxy 298815 zones; cost_bands C::spill_pack_win).**
     In the spill loop the pack of subblock s runs on the other Dst half while subblock s + 1's math runs: the subblock
     period is its math plus the Dst handoff C_PACK_HO 69 cycles (math -> period 348 -> 410, 1523 -> 1595, 2440 -> 2506,
@@ -20058,11 +20106,18 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   cost1d il_col_reads / the 2D il read and plan_batched's bank count.
 - **NAT22-1 (2026-12-20; closed by §2.99.3): a natural-order 2D weight read (il / natw) was priced by the strip request
   chain** (C_REQ1_ALONE 52.8 + in0 share a read) against its measured issue loop (37.9 a read).
-- **NAT23-1 (2026-12-20, §2.99.3): the sustained clock differs between plans the activity model prices alike.** Galaxy
+- **NAT23-1 (2026-12-20, §2.99.3; closed by §2.99.4: wl1 / m2048 run clamped at the floor, their losses are cycles; the one real activity difference, q27_o strips, is the DRAM write requests' term): the sustained clock differs between plans the activity model prices alike.** Galaxy
   298223: q27_o_p512 natw 64.7 k cycles at 59.6 us (1.085 GHz) vs strips 64.9 k at 62.0 us; m2048 2 chunks 402 k cycles
   at 487.3 us vs 1 chunk ibw 16 395 k at 489.9 us. 298461: wl1_m1024 pc 3,7 tr 1 / pc 4,6 ibw 8 / pc 4,6 ibw 16 end their
   writes at 72.4 / 72.4 / 72.8 k cycles (spans 73.6 / 73.4 / 75.0 k) but run 87.4 / 88.6 / 91.4 us. 298495: sub84 ibw 8
   +0.9 % cycles, -0.5 % time. Probe: the power telemetry per plan (read only).
+- **NAT25-1 (2026-12-20, §2.99.4): NAT22's link price over-prices the tr 1 1x1 head plans of wl1 / notra (+2.2 us,
+  unexplained) and m2048's tr 1 chunk** (measured at the floor: wl1 head 68.9 k cycles vs the link pick 69.8 k). Not
+  MB-1a's HiFi 1x1 extra (its removal loses on fp32 activations / bias / bs_rm, Galaxy 298869). Open with it: the
+  row-major tail and the 1x4-rem subblock's cost (wl1 tiled 1x1 61.17 k vs 1x4 rem 3 62.84 k cycles, priced 66.4 k / 64.5
+  k). The link price stays held; its wins (q27_qkvg, l70_ff1, l8_down, w32, l70_wo, trb) re-measured in 298868.
+- **NAT25-2 (2026-12-20, §2.99.4): BANDS / ROWS DRAM write requests are not in their TDP activity** (clk::k_wreq is 2D
+  and 1D only; BANDS ran at F_MAX on Galaxy in the measured case); DRAM read requests unresolved.
 - **NAT23-2 (2026-12-20): the 2D untilize is priced at BANDS' constants** (RM_U_*: 1014 + 48 + 152 a tile, 3190 at W
   14). mm2d_compute's C_RMR zones (Galaxy 298461, sh 1, T0 / T1 / T2): bf16 W 2 / 4 / 8 / 12 / 16: T1 897 / 1500 / 1580 /
   1741 / 1907 (34 a tile past W 4); fp32 (copy path) W 4 / 8 / 12: 1672 / 1833 / 2196 (66 a tile); earlier q27_o W 14 sw 2
