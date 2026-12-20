@@ -199,9 +199,10 @@ int main() {
         ReadShard(cq, c_shard, c, coord, true /* blocking */);
         if (!c_shard.empty()) {
             // Addition gives the right sums even if the data never enters the tiled layout, so also check the tiled
-            // result: there, row 0, column 16 is value 256, the first value of the second 16x16 face.
+            // result: there, row 0, column 16 is value 256, the first value of the second 16x16 face. 2 + 0.5 is exact
+            // in bfloat16, so the value is compared exactly.
             const std::vector<bfloat16> c_tiled = unpack_uint32_vec_into_bfloat16_vec(c_shard);
-            if (!is_close(static_cast<float>(c_tiled[256]), tiled_check_value + val_to_add)) {
+            if (static_cast<float>(c_tiled[256]) != tiled_check_value + val_to_add) {
                 num_layout_failures++;
             }
             c_shard = untilize_tile(c_shard);
