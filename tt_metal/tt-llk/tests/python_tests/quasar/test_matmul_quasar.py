@@ -733,13 +733,14 @@ QUASAR_DEST_HANDOFF_CASES = [
 ]
 
 # Tile mode (one _llk_math_matmul_tile_ per output tile, the per-tile matmul_tiles path): wide,
-# tall, two-section, 32-bit Dest and one tiny-tile output. Standard MOP only.
+# tall, two-section, 32-bit Dest and one tiny-tile output. Standard MOP only. The SyncFull 8x2 case
+# fills the whole 16-tile Dest, so Dest indices 8..15 (rows 512 and up) take the per-tile path too.
 QUASAR_TILE_MODE_MATMUL_CASES = [
     _case(shape, formats, MathFidelity.LoFi, dest_sync, dest_acc, rt, ct, kt)
     for shape, formats, dest_sync, dest_acc, (rt, ct, kt) in (
         (FULL_MATMUL_SHAPES[0], _FP16B, DestSync.Half, DestAccumulation.No, (1, 1, 1)),
         (FULL_MATMUL_SHAPES[0], _FP16B, DestSync.Half, DestAccumulation.No, (2, 4, 2)),
-        (FULL_MATMUL_SHAPES[0], _FP16B, DestSync.Full, DestAccumulation.No, (4, 2, 2)),
+        (FULL_MATMUL_SHAPES[0], _FP16B, DestSync.Full, DestAccumulation.No, (8, 2, 2)),
         (FULL_MATMUL_SHAPES[0], _FP16B, DestSync.Half, DestAccumulation.No, (8, 2, 1)),
         (
             FULL_MATMUL_SHAPES[0],
