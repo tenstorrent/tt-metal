@@ -626,7 +626,12 @@ def test_eltwise_binary_reuse_dest_wide_dest_add_sub_quasar(
     input_dimensions,
     output_dimensions,
 ):
-    narrowing_sensitive = formats.input_format == DataFormat.Float32
+    # Elwsub with DEST_TO_SRCB subtracts Dest from the operand, so the narrowed bits of the running Dest are not what the result keeps: the check needs the
+    # chains where they are (every DEST_TO_SRCA id and Elwadd with DEST_TO_SRCB).
+    narrowing_sensitive = formats.input_format == DataFormat.Float32 and (
+        reuse_dest_type == EltwiseBinaryReuseDestType.DEST_TO_SRCA
+        or mathop == MathOperation.Elwadd
+    )
     test_eltwise_binary_reuse_dest_quasar(
         formats,
         mathop,
