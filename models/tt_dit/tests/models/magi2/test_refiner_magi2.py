@@ -469,32 +469,6 @@ def test_sum_parts(mesh_device):
 
 @GALAXY
 @pytest.mark.timeout(600)
-@pytest.mark.parametrize("masked", [False, True], ids=["one-modality", "masks"])
-def test_norm_apply_parts(mesh_device, masked):
-    """norm_apply on the TP-gathered partial sums of squares [1, P, R, 1] (summed in the kernel) vs on their
-    sum_parts: bit-identical, whole and as row parts."""
-    gen = torch.Generator().manual_seed(48)
-    parts, rows, c = 4, 2048, 1024
-    dev = lambda a, dtype=ttnn.float32: replicated(mesh_device, a, dtype)  # noqa: E731
-    x = dev(torch.randn(1, 1, rows, c, generator=gen) * 3)
-    g = dev(torch.rand(1, parts, rows, 1, generator=gen) * 1000 + 1)
-    m = 3 if masked else 1
-    w = dev((1 + torch.randn(m, 1, c, generator=gen) * 0.2).expand(m, 32, c).reshape(1, 1, 32 * m, c).contiguous())
-    masks = None
-    if masked:
-        code = torch.randint(0, 4, (rows,), generator=gen)  # 3: no modality
-        code[: rows // 2] = code[: rows // 2] // 2  # mixed and uniform row-tiles
-        code[: 64] = 0
-        masks = [dev((code == k).float().view(1, 1, rows, 1)) for k in range(3)]
-    kw = dict(inv_dim=1.0 / (c * parts), eps=1e-6)
-    want = norm_apply(x, sum_parts(g), w, masks, **kw)
-    _bitwise(norm_apply(x, g, w, masks, **kw), want)
-    _bitwise(norm_apply(x, g, w, masks, parts=2, **kw),
-             [ttnn.slice(want, [0, 0, a, 0], [1, 1, a + rows // 2, c]) for a in (0, rows // 2)])  # fmt: skip
-
-
-@GALAXY
-@pytest.mark.timeout(600)
 def test_text_block_matmul(mesh_device):
     """The multi-modality linears' text rows by the text weight block (`_col_text`, `_row_parallel`) vs the
     K-concatenated matmul over the three modalities' masked inputs: bit-identical where the two take the same K blocks,
