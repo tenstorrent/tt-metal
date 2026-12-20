@@ -95,7 +95,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                                 {
                                     for (std::uint32_t c = 0; c < CT_DIM; c++)
                                     {
-                                        _llk_unpack_matmul_(1, 1, KT_DIM, (block * rt_block + r) * KT_DIM + j, j * CT_DIM + c, tensor_shape_A, tensor_shape_B);
+                                        _llk_unpack_matmul_(
+                                            call_ct_dim,
+                                            call_rt_dim,
+                                            KT_DIM,
+                                            (block * rt_block + r) * KT_DIM + j,
+                                            j * CT_DIM + c,
+                                            tensor_shape_A,
+                                            tensor_shape_B);
                                     }
                                 }
                             }
