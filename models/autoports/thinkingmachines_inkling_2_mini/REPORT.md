@@ -1,4 +1,4 @@
-Current item: 48 hour run closed, release criteria open | started 2026-12-20 15:21:39 UTC | next: none | latest B1 32768 DRAM utilization: 37.45% default repeat at 67f1856b425, 37.50% full sweep, 40.00% optional B1
+Current item: closed on c7d90386297 serving defaults, 32K accuracy below bound | started 2026-12-20 15:21:39 UTC | next: none | latest B1 32768 DRAM utilization: 37.45% repeat at 67f1856b425, 37.50% evaluated at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -12,6 +12,10 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 - No bring-up edits outside this model directory. The prepared Metal commit 2973d14fe89 is one commit past the supplied bringup-base 047ade5eb65. Its same-family removals predate the run. The scoped diff outside this port against 2973d14fe89 is empty. The plugin also remains at its prepared SHA above, with base 6f36d14c579. No replacement builds or stack changes.
 
 ## Results for the serving configuration
+
+**Final branch state.** The 48-hour run is closed. No tested version passed both the served checks and every FP32 bound. The retained default passed served checks and still misses the matched 32K reasoning bound. No in-progress changes remain in the worktree. The final job closed the mesh normally. The post-run holder check found zero open records on device nodes 0–3. No jobs or servers from this run remain active.
+
+SWE short, SWE-100 and the Terminal subset used 70c002d4a37. ARC-AGI-1, ARC-AGI-2, MRCR and GraphWalks used 6fa2f94e6cf. Low-effort ARC used 4b040c0134f and direct-answer ARC used 67f1856b425. Those evaluation revisions kept the same serving defaults. The earlier development scores are identified separately. GPQA and the full Terminal set have no score.
 
 The long evaluation and main speed sweep used **70c002d4a37**. The final implementation **c7d90386297** keeps that serving configuration by default. The [B1 transfer test](#http-measurements-at-c7d90386297) is opt-in. The default settings are in [configuration.py](tt/configuration.py) and [the launcher](serving/launch.py). The clock rate used for the FPU calculations is 1,350 MHz. The useful DRAM floor charges the distinct weight and KV bytes required per chip at 512 GB/s. The [initial 50.30% result](DEVELOPMENT.md#real-32k-target-reached) opened the long-evaluation window at 20:33 UTC on 18 December. The selected build spends additional time correcting numerical error. The 50% goal remains open on the selected build. The [final repeat](#default-repeat-at-67f1856b425) reproduced the evaluated 32K logits exactly at 37.45% utilization. See the [rank and KL audit](#rank-changes-at-long-positions) for where this path still differs from FP32.
 
