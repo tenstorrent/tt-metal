@@ -1,4 +1,4 @@
-Current item: Close acceptance with supplemental accuracy limits | Started 2026-12-20T13:11:33Z | Next: No queued jobs | B1 32768 decode DRAM utilization: 76.779% unmarked 1797714287-3ec97591e2 (6.0827ms, 112 steps)
+Current item: Budget closed on 3ec97591e25 inference, supplemental accuracy unresolved | Started 2026-12-20T13:12:24Z | Next: None, boards free | B1 32768 decode DRAM utilization: 76.779% (6.0827 ms, 112 steps, job 1797714287-3ec97591e2)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -11,6 +11,8 @@ Current item: Close acceptance with supplemental accuracy limits | Started 2026-
 **173.46 tokens/s and 41.78 ms TTFT** for one user at 128 in / 128 out meets COMPLETE. All three single-user TTFT targets passed. At 32K, B1 took 6.0827 ms/step, **76.78% DRAM utilization** against a 50% goal. Sixteen users at 128 reached 910.79 tokens/s total. At 32K, 16 cold clients waited 34.88 s on average for the first token.
 
 **Hold unconditional accuracy sign-off.** All 720 layer checks and the primary FP32 windows passed on frozen build `3ec97591e25`. HTTP top-1 agreement reached 98.13% at 32K and 99.17% near 1M. Three [supplemental trajectories](#extended-profile-against-fp32) and one [Atlas tool call](#atlas-tool-argument-at-max) missed the FP32 bounds.
+
+**Build for every score below** and for GPQA-10 and SWE-2 was tt-metal `3ec97591e25` with plugin `6b5d58c`. The local `bringup` branches retain that inference code and configuration. Subsequent changes cover documentation and the checkpoint digest correction in `0a65e38d6d8`.
 
 | Evaluation | QB2 | 95% interval | [Card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/734979ee6f2e51b194a223139ce58b00f7a6dde2/README.md) |
 |---|---:|---:|---:|
@@ -30,6 +32,8 @@ The run uses exactly four Blackhole chips on two P300c cards in a 1×4 TP4 mesh.
 The [board ledger](#time-and-api-equivalent-cost) links job IDs below to model commits, command lines, exit status and measured device hours. See the experiments [through 11:29 UTC](EXPERIMENTS_01.md), [11:30–20:27 UTC](EXPERIMENTS_02.md), [20:28–01:15 UTC](EXPERIMENTS_03.md), [01:16–05:36 UTC](EXPERIMENTS_04.md), [05:36–09:34 UTC](EXPERIMENTS_05.md), [09:34–15:00 UTC](EXPERIMENTS_06.md) and [15:00–17:51 UTC](EXPERIMENTS_07.md) for plans, comparisons, failures and remaining risks. The item ledger below includes overlapping work.
 
 ## Release limits and remaining work
+
+- **Budget close.** The retained version passed the primary accuracy bounds and [served consistency checks](#restored-sessions-and-concurrency). I found no earlier build verified to pass all four additional FP32 cases together with the served checks, so I retained the measured version. No unfinished implementation changes were pending to move to a separate branch. The precision experiments remain disabled. At close there were no running evaluation clients, servers, job containers or device jobs from this run. All four device nodes had no open users visible to `fuser`.
 
 - **Release decision.** I would hold an unconditional accuracy sign-off. All pinned API checks and the primary FP32 measurements pass. The two real tool continuations and the clipped, forced continuation remain outside the numerical bounds in the [additional checks](#extended-profile-against-fp32). One additional Atlas call failed both KL gates. Prefix restoration was exact. The corrected API default stays on for new plain chats. Explicit reasoning can still consume an entire context before a visible answer. Altering explicit effort, adding a hidden repetition penalty or cutting requests short would change the caller’s sampling contract.
 - **Precision.** The measured remedies did not jointly fix those failures. The next experiment would widen residual and projection storage through decode as well as prefill while preserving the 16-user pool. A CPU replica, L1 and DRAM audit and one fused candidate would take an estimated 5–9 agent h based on the prior rounding studies. The clipped trajectory may require wider precision across every mixer and expert. A successful change would require repeating the 4.67 h frozen acceptance and the card comparisons. No such change was made after the freeze.
