@@ -8568,7 +8568,7 @@ def test_ring_joint_attention_score_bound_accuracy(
         )
         bound = bound or float(math.ceil(score_bound(*inputs[:2])))
         run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bound}, **case)
-        for bad in (40.5, 0.0, float("nan")):
+        for bad in (80.5, 0.0, float("nan")):
             with expect_error(RuntimeError, "must be in"):
                 run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bad}, **case)
     finally:
@@ -8628,6 +8628,89 @@ def test_ring_joint_attention_score_bound_edge_cases(case, local_seq, pad_rows, 
             program_config_kwargs={"score_bound": bound},
             inputs=(q, k, v),
         )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+def score_bound_large_inputs(case, nh, sq):
+    """(q, k, v, score_bound, sink_range) past B = 40. q, k = +-a in their first n elements: the raw scores a^2 n are
+    exact in bf16, the scaled ones a^2 n / sqrt(128)."""
+    d = 128
+    v = torch.randn(1, nh, sq, d)
+
+    def rows(a, n):
+        return (a * (torch.arange(d) < n).float()).expand(1, nh, sq, d).contiguous()
+
+    def sign():
+        return torch.randint(0, 2, (1, nh, sq, 1)).float() * 2 - 1
+
+    if case == "pm80":
+        # every score is +-79.5 (9 x 100 / sqrt(128)) and B = 80: the -79.5 keys' exp inputs reach -159.5, the deepest
+        # a bound of 80 allows (the approximate exp's output there is in (-2, 0], ReLU'd to 0); sinks >= B - 60
+        return sign() * rows(3.0, 100), sign() * rows(3.0, 100), v, 80.0, (20.0, 28.0)
+    if case == "small_z60":
+        # scores of a few units under B = 60 with every sink at B - 60 = 0, the rule's edge: every exp input is near
+        # -60, so the unnormalized sums are ~N e^-60 and 1/Z ~e^60 / N
+        return 0.25 * torch.randn(1, nh, sq, d), 0.25 * torch.randn(1, nh, sq, d), v, 60.0, (0.0, 0.0)
+    if case == "violated":
+        # the rule broken: every score is -10 (1 x 113 / sqrt(128)) with B = 80, so every key's exp input is -90, and
+        # the sink at -30 gives -110: each row sums to 0 and normalizes to inf / NaN (the documented failure mode)
+        return -rows(1.0, 113), rows(1.0, 113), v, 80.0, (-30.0, -30.0)
+    raise ValueError(case)
+
+
+@pytest.mark.parametrize("prec", ["lossless", "lp"])
+@pytest.mark.parametrize(
+    "case, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [
+            {c: (c,) for c in ("pm80", "small_z60", "violated")},
+            {"padded": (608, 45, 128, 256), "q384": (1536, 0, 384, 256)},
+        ],
+        {"pm80-q384", "small_z60-q384"},
+    ),
+)
+def test_ring_joint_attention_score_bound_large(prec, case, local_seq, pad_rows, q_chunk_size, k_chunk_size):
+    """score_bound past 40 (up to 80) with the caller's sink rule (scaled sink logit >= B - 60), in the MAGI-2
+    lossless (HiFi2, bf16 K / V, pack-thread row sums) and low-precision (LoFi, bf8 K / V, matmul row sums)
+    configurations: the deepest exp inputs a bound of 80 reaches, the smallest denominators the rule allows, and a
+    broken rule (rows normalized from an all-zero sum: not finite, as documented)."""
+    nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
+    torch.manual_seed(1234)
+    q, k, v, bound, sink_range = score_bound_large_inputs(case, nh, sq)
+    lp = prec == "lp"
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        kwargs = dict(
+            heads_per_chip=4,
+            local_seq=local_seq,
+            pad_rows=pad_rows,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            kv_dtype=ttnn.bfloat8_b if lp else ttnn.bfloat16,
+            use_attention_sink=True,
+            sink_range=sink_range,
+            program_config_kwargs={
+                "score_bound": bound,
+                "interleave_pv": True,
+                "stream_scores": True,
+                "accumulate_in_place": True,
+                "matmul_row_sums": lp,
+            },
+            inputs=(q, k, v),
+            compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                runtime.mesh_device.arch(),
+                math_fidelity=ttnn.MathFidelity.LoFi if lp else ttnn.MathFidelity.HiFi2,
+                math_approx_mode=False,
+                fp32_dest_acc_en=False,
+            ),
+        )
+        if case == "violated":
+            with pytest.raises(AssertionError) as err:
+                run_ring_joint_non_causal(runtime, MESH_CONFIG, **kwargs)
+            logger.info(f"score_bound {bound} with the sink rule broken: {str(err.value).splitlines()[0][:200]}")
+        else:
+            run_ring_joint_non_causal(runtime, MESH_CONFIG, **kwargs)
     finally:
         close_ring_joint_sdpa_runtime(runtime)
 
