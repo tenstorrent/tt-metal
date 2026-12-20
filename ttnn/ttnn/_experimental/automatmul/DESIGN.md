@@ -16864,6 +16864,88 @@ S 1024 7.793 / 7.815 us at 1.339 / 1.337 GHz (10.44 k cycles) vs 8.393 / 8.424 a
 S 4096 pcn 2 wins on the clock alone (equal cycles); priced 44.4 k vs 34.6 k cycles at F_MAX (wormhole bound 43.4 k
 vs 33.8 k). Both terms (the few-reader bound, the clock solve) are needed; open (PV2-1, §4).
 
+### 2.104 The batched program accumulates in Dst: no partials, no reload; PV2-1's cycles and clocks measured (PV4, 2026-12-20)
+
+Branch `tcheda/automatmul-pv4` (from head b479253b20a). Scratchpad pv4/ (h/ the `sdrv` driver and the bound probes, sim/
+L1SAT's flit simulation with a block window, a/ the results, int/ a copy of INT's gate harness). [M] = Galaxy (exabox
+bh_110a_sc16, die 0, one process per arm), traced sustained time, ABBA (a / b); cycles = us x the stamped AICLK (pv_cap
+mode c). Telemetry: NAT25's read-only sysfs sampler (tt_aiclk, hwmon power / vcore / current) over each arm's clock
+windows (no setting changed).
+
+**Mechanism (PV3-1).** With more than one K block the batched compute packs every block's subblock into fp32 partials
+(packer L1 accumulation) and the last block reloads their sum before its matmul (C_RL: 296-332 unpacker cycles at one
+tile, 413-473 at two, PV3 298508 and PV4 298773 zones: srcA reconfiguration, copy and matmul inits, the copy), plus a
+partials pack and the unpack / math / pack handshake per block. Where a core's output block is one subblock (sh = Mt,
+sw = pcn: most attention cells, Mt = 1, pcn <= 4) none of that is needed: the subblock fits Dst (fp32, half-sync: 4
+tiles).
+
+**Fix (kernel, AMM_DSTRES).** mm2d_compute acquires Dst at block 0, every K block's matmul accumulates into it, and only
+the last block commits and packs the output: no partials, no reload, no per-block pack. build_batched_program sets it
+when sh = Mt, sw = pcn and nb >= 2 (fp32 Dst accumulation; not with AMM_RESID / AMM_IN0_TR, a compile error). Probe hook
+`AMM_DSTRES_OFF=1` (an environment variable, measurement probes only) builds the spill path. Zones (298832): P V 32 heads
+S 128 d 64 1:32:2 35 one C_PACK and no C_RL (span 3320 vs 3682); S 1024 hs 2:32:2 26 span 7485 vs 9047.
+
+**Device [M]** (tree ec9fdf04fe5; the final fb4b484f0a2 differs in the price only, below):
+- `test_automatmul_io.py -k batched`: 19 passed (298831, bh-glx-110-a09u20).
+- Races (p_race_pv.py, 100k producer calls each, consumer on NoC0 and NoC1, comparator check 1): all 12 PV cases at
+  their default picks (most of them now AMM_DSTRES): 0 bad words on both NoCs (298831).
+- Every head pick it changes, DSTRES on vs off (same configuration, a / b): 31 Galaxy picks (298905, a09u08) 0.866-0.991,
+  geomean 0.933; the 26 QB2 picks on a Galaxy die plus the S >= 1024 Galaxy picks again (298906, a09u20) 0.865-0.992,
+  geomean 0.938; 17 more cells (298831 / 298832, a09u20 / a09u02) 0.877-1.000 (1.000 where the forced configuration has
+  nb = 1 or two subblocks). Largest: P V 32 heads S 256 hs 0.879, Q K^T 8 / 32 heads S 1024 d 64 / S 256 d 64 0.877,
+  P V 8 heads S 1024 hs 0.880-0.889. PV-1g: P V 32 heads d 64 il S 4096 0.990-0.992, S 1024 0.967-0.968.
+
+| cell (Galaxy, head pick) | on (us, a / b) | off = head | on / off | tt best | on / tt |
+|---|---|---|---|---|---|
+| P V 32 heads S 1024 d 64 il 1:32:2 50 (a09u08) | 8.053 / 8.053 | 8.317 / 8.318 | 0.968 | 8.609 / 8.613 (2:8) | 0.935 |
+| (a09u20) | 8.156 / 8.157 | 8.433 / 8.431 | 0.967 | 8.615 / 8.616 | 0.947 |
+| P V 32 heads S 4096 d 64 il 1:32:2 34 (a09u08) | 26.826 / 26.834 | 27.097 / 27.103 | 0.990 | 27.376 / 27.372 (2:8) | 0.980 |
+| (a09u20) | 26.829 / 26.826 | 27.038 / 27.045 | 0.992 | 27.860 / 27.867 | 0.963 |
+| P V 32 heads S 4096 d 64 hs 2:32:4 26 (a09u08) | 13.119 / 13.121 | 14.470 / 14.469 | 0.907 | 14.965 / 15.012 (2:16, 298831) | 0.88 |
+| Q K^T 32 heads S 1024 d 128 il 4:8:2 23 (a09u08) | 12.580 / 12.575 | 13.920 / 13.930 | 0.903 | 21.42 (32:2) | 0.59 |
+| P V 32 heads S 256 d 64 hs 2:32:2 26 (a09u08) | 2.822 / 2.822 | 3.210 / 3.213 | 0.879 | 3.824 (2:8, 298831) | 0.74 |
+
+- PV3-2 (PV-1g S 4096 at 1.004 of tt on a09u02): the pick is unchanged and 0.8-1.0 % faster with DSTRES: 0.980 / 0.963
+  of tt measured on a09u08 / a09u20; on a09u02 the off arm measured 1.000 of tt (298773: 27.19 / 27.32 vs 27.29 /
+  27.23), so ~0.991 there (not measured on that node with DSTRES).
+
+**Not taken: pricing the reload at 0 where AMM_DSTRES runs (PV4-1, §4).** It is the mechanism, but it moved 33 of the
+128 picks of the 64-cell sweep (both platforms), mostly to smaller in0_block_w; measured on the new kernel (298831 a09u20, 298832
+a09u02, forced picks, a / b) 12 of 17 Galaxy moves were slower than the unmoved pick on the same kernel, 1.019-1.454
+(P V 32 heads S 256 hs 2:32:4 bl1 10 4.129 vs 2:32:2 26 2.840; S 4096 hs ibw 2 vs 4 1.248; P V 8 heads S 256 d 128 il
+1.270), 3 faster (P V 32 heads S 1024 d 128 hs 4:32:4 0.934) and 2 equal. Cause: the per-block costs of the moved
+configurations price about right (P V 32 heads S 4096 hs: 274 / 402 cycles per block priced, ~292 / ~413 measured at
+ibw 2 / 4), but the unmoved pick is bound by the wormhole bound of its activation stream, which over-prices it (19.2 k vs
+15.7 k cycles measured): PV2-1's few-reader over-price, now on INPLACE cells. With the reload in the price the picks are
+the head's (the 64-cell sweep identical, both platforms), so the price over-states these cells by the reload (95-190
+cycles at one or two tiles, up to 758 at 8) until PV2-1 is priced.
+
+**PV2-1 data [M]** (298773 a09u02, 298774 a09u14; PV3's tree 59a7f559ba3, forced; table with power and vcore in
+scratchpad pv4/a/clock_power_pv4.txt, sent to NAT25 through the coordinator). P V 32 heads d 64 il, 75 W TDP:
+- S 4096: pcn 1 pipe (the pick, 64 cores) 32.27-32.41 k cycles at 1.190-1.193 GHz, 74.5-74.8 W, 767 mV; pcn 2 pipe N0
+  (32 cores) 32.44-32.55 k at 1.275-1.279 GHz, 74.5 W, 790 mV (25.40-25.47 us, 0.933 of tt); tt 2:8 36.22-36.27 k at
+  1.330 GHz, 74.1 W; automatmul's TT2 at tt's shape (2:32:8, 307) 36.4-36.6 k at 1.338 GHz (= tt). Energy per cycle
+  62.2-62.9 / 58.2-58.4 / 55.7 nJ (P / AICLK): the 64-core pick draws 7 % more per cycle than pcn 2 at the same cycles.
+- S 1024: pcn 1 pipe 34 10.57-10.61 k at 1.307-1.309 GHz (power-capped, 74.5-75.0 W); pcn 1 N0 (the pick) 10.79-10.88 k
+  at 1.313-1.318; pcn 2 N0 10.49-10.51 k at 1.346-1.347 (71.0-71.3 W, below the cap); tt 11.61-11.62 k at 1.348.
+- So at both S the candidates take the same cycles within 1 % and differ by the 75 W clock: the cycle part of PV2-1 is a
+  tie, and the bound's 1.2-1.3x over-price of pcn 2 is what keeps a priced tie from showing. What the bound gets wrong
+  (offline, pv4/h/pts.py): on pcn 2's busiest NoC1 row link (26.8 k flits, through traffic to ~3 readers per row) it
+  charges the next link's M/D/1 wait (rho 0.62) though nearly all of that link's packets come from this one (already
+  serialized). Counting only the other inputs' traffic fixes pcn 2 (1.09 / 1.01 of measured) but under-prices L1SAT's QB2
+  probes 1.1-1.8x (row-major, many readers): rejected. The per-core Little's-law term also prices pcn 2 above pcn 1
+  (451 vs 418 cycles per block) while both measure ~506: the loaded round trip (~1000 cycles for two blocks, twice
+  L_PAGE_L1) is the missing term; with it the core and the link bound are one fixed point. Not done (PV2-1, §4).
+
+**Offline gates** (fb4b484f0a2 vs b479253b20a; scratchpad pv4 gates_pv4a.log, gates_pv4m.log): 332 / 498 picks 0
+changes, determinism (fresh threads) 0, planning max 77 ms, 551 accuracy unchanged, krn audit fabric off / on clean
+(857 programs, 0 diff), kspl / natw clean; ccl_int2 (365 runs, 3757 programs off / on / I1VC 2, cov 62 runs): the
+head's results, collective picks 0 lines differ, AMM_PLAN_THREADS=1 identical, sequential planning max 76.7 ms; f2d12
+(143 runs, 2000 programs off / on, GRD / rvl / fence clean) and the PV attention audit (72 runs): 0 non-timing diff
+lines vs the head (the 11-12 BUILD_FAIL runs are the head's own: QB2-ring fused RS and the in-place weight's missing
+buffer in the harness). The audit sees programs, not compute defines: AMM_DSTRES is a compute-kernel change with no NoC
+traffic. -Werror sandbox build of fb4b484f0a2: OK, 0 warnings.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -19470,18 +19552,30 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   plan_batched, priced at F_MAX): it favours fewer cores on Galaxy. PV3 (§2.102, 298508, stamped): at S 4096 pcn 2 and
   the pick take the same cycles (32.43 k / 32.29 k) and pcn 2 wins on the clock (1.250 vs 1.195 GHz); at S 1024 pcn 2 is
   3 % fewer cycles and 4 % more clock. The bound prices pcn 2 at 43.4 k cycles (pick 33.8 k): both terms are needed.
+  PV4 (§2.104, two nodes, sampler power): equal cycles within 1 % at S 1024 and S 4096; the 64-core pick draws 62-63 nJ
+  per cycle vs pcn 2's 58 (both at the 75 W cap at S 4096), hence 1.19 vs 1.28 GHz. The missing cycle terms: through
+  traffic does not queue at the next link (fixes pcn 2, breaks L1SAT's row-major probes alone) and the per-core round
+  trip under load (~2x L_PAGE_L1); the clock term is NAT25's.
 - **PV2-2: closed by PV3 (§2.102).** The pipe with one batch per core in two K blocks reads as TT2 at twice the ibw and
   adds the partials reload (zones, Galaxy 298508): not a candidate there; QB2 S 128 is back on the head's TT2 1:32:4. The
   other three QB2 moves measured on the Galaxy proxy at 0.958-0.981 of the head pick: measure them on QB2 when TTOP
   returns (QB2 suite: P V 32 heads d 64 il S 256 / 1024 / 4096, the pipe 1:32:2 vs TT2 1:32:4 and tt 2:4 / 2:8 / 2:8).
-- **PV3-2 (§2.102): PV-1g S 4096 at 1.004 of tt on a09u02 (298583).** PV2's pick, unchanged; 0.990 / 0.972 on two
-  other nodes. Node-dependent at the 75 W clock; closed by PV2-1 (pcn 2 measured 0.95 of tt) once that is priced.
+- **PV3-2: closed by PV4 (§2.104), by the kernel.** The pick is unchanged and AMM_DSTRES makes it 0.8-1.0 % faster: 0.980
+  / 0.963 of tt on a09u08 / a09u20 (298905 / 298906); ~0.991 on a09u02 (its off arm measured 1.000 there, 298773).
+  The margin is thin: pcn 2 (32 cores, 0.933 of tt) is the lever once PV2-1 and the clock term (NAT25) price it.
 - **PV3-1 (§2.102): the partials reload is under-priced at small tile counts, and the wormhole bound's drain omits it.**
   Measured C_RL 296-332 unpacker cycles at one tile, 413 at two (reload_cycles: 95 / 190, a line from 0 to the 8-tile
   point). The bound adds only the last block's compute after the busiest link (`lat + max(wh, all) + comp`), though the
   reload follows the last block's wait. Adding it moved 21 attention cells with mixed measured results (wins 0.87-0.93
   where the K split goes away; losses up to 1.116 at 16-tile TT2 blocks (L1SAT-1) and INPLACE ibw 4 -> 2): it needs
   those other mechanisms priced first, or a cheaper reload in the kernel (the fixed ~240-cycle re-init).
+  **PV4 (§2.104): the reload is gone from the kernel where a core's output is one subblock (AMM_DSTRES, measured
+  0.865-0.992 at every head pick it changes); the reload stays in the price there (PV4-1).** Still open for cores with
+  two or more subblocks (Q K^T pcn 8 / 16), where the measured 1-tile / 2-tile points do not apply.
+- **PV4-1 (§2.104): plan_batched prices a reload that AMM_DSTRES does not run.** Pricing it at 0 moved 17 Galaxy cells,
+  12 of them 1.02-1.45x slower than the unmoved pick on the same kernel: the unmoved pick is bound by the wormhole bound's
+  few-reader over-price (PV2-1; P V 32 heads S 4096 hs: 19.2 k priced vs 15.7 k cycles measured). Price it at 0 when
+  PV2-1 is priced; then the measured wins come with it (P V 32 heads S 1024 d 128 hs 4:32:4, 0.934 of the pick).
 - **NWT-3b: closed by PV (§2.43 PV, 2026-12-17).** The "10 B/cycle per NoC1 reader" was the shared row link of readers
   on one grid row (NoC1 routes Y then X); the batched L1 program now swaps its NoCs where that prices lower (BL1_N0), and
   RD1_L1 is gone. The original entry: the NoC1 RISC's L1 reads at ~10 B/cycle per reader (RD1_L1, Measured), half the
