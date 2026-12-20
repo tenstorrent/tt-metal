@@ -234,8 +234,9 @@ constexpr std::uint32_t FALLBACK_BROADCAST_REPLAY_LEN_MAX = 3;
  * @brief The one gate for the phase-major schedule. Init (addrmod and MOP config) and the broadcast init ask it; the plain and dest-reuse execute does not
  * ask again but reads the decision init stored in @ref eltwise_binary_issue_phase0, so they cannot disagree.
  *
- * The one exception is the HiFi3 and HiFi4 column broadcast pass of a four-face tile: the broadcast init asks @ref broadcast_column_pairs_selected first
- * (llk_math_eltwise_binary_broadcast.h), and a tile it selects runs that one-face-row pass without asking this gate. Every other tile asks this gate.
+ * The exception is the HiFi3 and HiFi4 column broadcast pass: the broadcast init asks @ref broadcast_column_pairs_selected (four-face tile) and then
+ * @ref broadcast_column_tiny_pairs_selected (two faces side by side, one row group each) first (llk_math_eltwise_binary_broadcast.h), and a tile either
+ * selects runs that one-face-row pass without asking this gate. Every other tile asks this gate.
  *
  * Compile time: ELWMUL with a fidelity above LoFi and no direct indexing; the face-local and broadcast paths also need a face of two row groups
  * (MAX_FACE_R_DIM == 2 * ELTWISE_MATH_ROWS), so four-row builds keep the plain MOP. Run time: more than one phase and full 16-row faces, plus
