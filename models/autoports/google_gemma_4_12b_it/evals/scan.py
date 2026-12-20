@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Scan saved replies for serving faults: capped answers, garbled/foreign text, repetition loops, stray tokens.
 
-  python scan.py DIR_OR_JSONL [--kind gpqa|aime|mmlupro|mmmlu|lcb|swe|tau2] [--json out.json]
+  python scan.py DIR_OR_JSONL [--kind gpqa|aime|mmlupro|mmmlu|lcb|bbeh|swe|tau2] [--json out.json]
 
 gpqa: DIR/replies.jsonl from gpqa.py; aime, mmlupro, mmmlu: the same format from aime.py, mmlupro.py, mmmlu.py (ids
 get '#repeat'; mmmlu skips the foreign-script check, its answers are in 14 languages); lcb: the same format from
-lcb.py ('unparsed_answer' = no fenced code block; 'correct' is the sandbox grade from DIR/grades.jsonl when present). swe: a mini-SWE-agent output dir (*.traj.json). tau2: a tau2 results.json.
+lcb.py ('unparsed_answer' = no fenced code block; 'correct' is the sandbox grade from DIR/grades.jsonl when present); bbeh: the same format from bbeh.py
+('no_answer_prefix' = none of the official grader's four 'The answer is' prefixes in the visible answer; the official
+grader then compares the answer's first line). swe: a mini-SWE-agent output dir (*.traj.json). tau2: a tau2 results.json.
 A capped reply is not a loop unless it also repeats. Exit status 0 always; read the table.
 """
 
@@ -27,6 +29,7 @@ STRAY = re.compile(
 # scripts that should not appear in an English science answer (math/greek/arrows are fine)
 FOREIGN = re.compile(r"[\u0400-\u04FF\u0590-\u06FF\u0900-\u0DFF\u0E00-\u0EFF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]")
 REPL = "\ufffd"
+BBEH_PREFIXES = ("The answer is:", "The final answer is ", "The final answer is: ", "The answer is ")  # bbeh.py
 
 
 def loop_score(text: str) -> dict:
@@ -95,6 +98,9 @@ def scan_gpqa(path: Path, kind: str = "gpqa") -> list[dict]:
                 fl.append("empty_content")
             if r.get("pred") is None and r.get("finish_reason") != "length":
                 fl.append("unparsed_answer")
+            vis = (r.get("content") or "").rsplit("<channel|>", 1)[-1]
+            if kind == "bbeh" and r.get("finish_reason") != "length" and not any(p in vis for p in BBEH_PREFIXES):
+                fl.append("no_answer_prefix")
             fl += scan_text(r.get("content") or "", "content", foreign)
             fl += scan_text(r.get("reasoning") or "", "reasoning", foreign)
         out.append(
@@ -172,10 +178,12 @@ def scan_tau2(path: Path) -> list[dict]:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("path")
-    ap.add_argument("--kind", default="gpqa", choices=["gpqa", "aime", "mmlupro", "mmmlu", "lcb", "swe", "tau2"])
+    ap.add_argument(
+        "--kind", default="gpqa", choices=["gpqa", "aime", "mmlupro", "mmmlu", "lcb", "bbeh", "swe", "tau2"]
+    )
     ap.add_argument("--json")
     a = ap.parse_args(argv)
-    if a.kind in ("gpqa", "aime", "mmlupro", "mmmlu", "lcb"):
+    if a.kind in ("gpqa", "aime", "mmlupro", "mmmlu", "lcb", "bbeh"):
         rows = scan_gpqa(Path(a.path), a.kind)
     else:
         rows = {"swe": scan_swe, "tau2": scan_tau2}[a.kind](Path(a.path))

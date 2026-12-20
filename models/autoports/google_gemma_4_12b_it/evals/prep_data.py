@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Fetch (if missing), verify and convert the AIME 2026, MMLU-Pro, MMMLU and LiveCodeBench datasets for aime.py /
-mmlupro.py / mmmlu.py / lcb.py.
+"""Fetch (if missing), verify and convert the AIME 2026, MMLU-Pro, MMMLU, LiveCodeBench and BBEH datasets for
+aime.py / mmlupro.py / mmmlu.py / lcb.py / bbeh.py.
 
-  $EVALS_WORK/venvs/swe/bin/python -I evals/prep_data.py [--data DIR] [--only aime|mmlupro|mmmlu|lcb]
+  $EVALS_WORK/venvs/swe/bin/python -I evals/prep_data.py [--data DIR] [--only aime|mmlupro|mmmlu|lcb|bbeh]
 
 Needs pyarrow (the swe venv has it) for the two parquet files; the runners themselves read only the JSONL/CSV this
 writes (stdlib). Files are downloaded from huggingface.co at pinned revisions into one new directory per dataset,
 and treated as data only (parsed, never executed). Each directory gets SOURCE.json: repo, revision, URLs, sha256
-of every file, row counts and the checks that passed.
+of every file, row counts and the checks that passed. BBEH comes from the google-deepmind/bbeh GitHub repo at a pinned
+commit (raw files; each file's git blob sha1 is checked against the commit's tree from the GitHub API).
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import sys
 import urllib.request
 from collections import Counter
@@ -79,6 +81,13 @@ DATASETS = {
             "test6.jsonl": "bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5",
         },
     },
+    "bbeh": {
+        "github": "google-deepmind/bbeh",
+        "revision": "80d12ca916b7158f22293fcf3144f4d3d854d4be",  # 2025-05-06, head of main (adds BBEH Mini)
+        "dir": "bbeh_80d12ca9",
+        # task.json / README.md of every task are added from the tree (bbeh/benchmark_tasks/bbeh_*/)
+        "files": ["README.md", "leaderboard.md", "LICENSE", "bbeh/evaluate.py", "bbeh/mini/data.json"],
+    },
 }
 
 
@@ -104,6 +113,34 @@ def fetch(spec: dict, root: Path) -> dict:
         want = spec.get("lfs_sha256", {}).get(f)
         assert want is None or want == sums[f], (f, sums[f], want)
     return sums
+
+
+def _get(u: str) -> bytes:
+    with urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=120) as r:
+        return r.read()
+
+
+def fetch_github(spec: dict, root: Path) -> tuple[dict, dict]:
+    """Raw files of a GitHub repo at a pinned commit; each file's git blob sha1 must equal the commit tree's.
+    Returns ({file: {url, sha256, git_blob}}, {tree_url}). The tree is re-read from the API on every run."""
+    repo, rev, d = spec["github"], spec["revision"], root / spec["dir"]
+    tree_url = f"https://api.github.com/repos/{repo}/git/trees/{rev}?recursive=1"
+    tree = json.loads(_get(tree_url))
+    assert not tree.get("truncated"), "tree truncated"
+    blobs = {t["path"]: t["sha"] for t in tree["tree"] if t["type"] == "blob"}
+    tasks = sorted(p for p in blobs if re.fullmatch(r"bbeh/benchmark_tasks/bbeh_\w+/(task\.json|README\.md)", p))
+    out = {}
+    for f in spec["files"] + tasks:
+        p = d / f
+        u = f"https://raw.githubusercontent.com/{repo}/{rev}/{f}"
+        if not p.exists():
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(_get(u))
+        b = p.read_bytes()
+        blob = hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()
+        assert blob == blobs[f], (f, blob, blobs[f])
+        out[f] = {"url": u, "sha256": hashlib.sha256(b).hexdigest(), "git_blob": blob}
+    return out, {"tree_url": tree_url}
 
 
 def parquet_rows(p: Path) -> list[dict]:
@@ -229,6 +266,55 @@ def prep_lcb(d: Path) -> dict:
     }
 
 
+def prep_bbeh(d: Path) -> dict:
+    """bbeh.jsonl: the 4520 examples of the 23 tasks (task, idx in its task.json, input, target[, subtask]);
+    mini.jsonl: the 460 BBEH Mini examples, each mapped to its task and index in the full set."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import bbeh
+
+    rows, per_task, dups, canary = [], {}, {}, set()
+    for t in bbeh.TASKS:
+        j = json.loads((d / f"bbeh/benchmark_tasks/{t}/task.json").read_text(encoding="utf-8"))
+        canary.add(j.get("canary"))
+        ex = j["examples"]
+        per_task[t] = len(ex)
+        dups[t] = len(ex) - len({e["input"] for e in ex})
+        for i, e in enumerate(ex):
+            assert isinstance(e["input"], str) and isinstance(e["target"], str) and e["target"].strip(), (t, i)
+            r = {"task": t, "idx": i, "input": e["input"], "target": e["target"]}
+            if "subtask" in e:
+                r["subtask"] = e["subtask"]
+            rows.append(r)
+    found = sorted(p.name for p in (d / "bbeh/benchmark_tasks").iterdir() if p.is_dir())
+    assert found == sorted(bbeh.TASKS) and len(found) == 23, found
+    assert len(rows) == 4520 and per_task == bbeh.FULL_COUNTS, (len(rows), per_task)
+    by_input = {}
+    for r in rows:
+        by_input.setdefault(r["input"], []).append(r)
+    mini_src = json.loads((d / "bbeh/mini/data.json").read_text(encoding="utf-8"))["examples"]
+    mini = []
+    for e in mini_src:
+        m = [r for r in by_input.get(e["input"], []) if r["target"] == e["target"]]
+        assert m, e["input"][:80]
+        mini.append({"task": m[0]["task"], "idx": m[0]["idx"], "input": e["input"], "target": e["target"]})
+    mini_counts = dict(Counter(r["task"] for r in mini))
+    assert len(mini) == 460 and all(mini_counts.get(t) == 20 for t in bbeh.TASKS), mini_counts
+    write_jsonl(d / "bbeh.jsonl", rows)
+    write_jsonl(d / "mini.jsonl", mini)
+    return {
+        "rows": len(rows),
+        "tasks": per_task,
+        "duplicate_inputs_per_task": {t: n for t, n in dups.items() if n},
+        "canary": sorted(c for c in canary if c),
+        "mini_rows": len(mini),
+        "checks": "every file's git blob sha1 == the pinned commit's tree; 23 task dirs == bbeh.TASKS; 4520 examples "
+        "(200 per task, disambiguation_qa 120); non-empty string targets; BBEH Mini: 460 = 20 per task, every example "
+        "found in the full set with the same target. Duplicates kept (the official set and scores include them; "
+        "the repo notes 7 in linguini and 1 in spatial_reasoning)",
+        "converted": "bbeh.jsonl, mini.jsonl",
+    }
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default=str(WORK / "data"))
@@ -238,17 +324,18 @@ def main(argv=None):
     for name, spec in DATASETS.items():
         if a.only and name != a.only:
             continue
-        sums = fetch(spec, root)
         d = root / spec["dir"]
-        res = {"aime": prep_aime, "mmlupro": prep_mmlupro, "mmmlu": prep_mmmlu, "lcb": prep_lcb}[name](d)
-        src = {
-            "repo": f"https://huggingface.co/datasets/{spec['repo']}",
-            "revision": spec["revision"],
-            "files": {f: {"url": url(spec["repo"], spec["revision"], f), "sha256": s} for f, s in sums.items()},
-            **res,
-        }
+        if "github" in spec:
+            files, extra = fetch_github(spec, root)
+            src = {"repo": f"https://github.com/{spec['github']}", "revision": spec["revision"], **extra}
+        else:
+            sums = fetch(spec, root)
+            src = {"repo": f"https://huggingface.co/datasets/{spec['repo']}", "revision": spec["revision"]}
+            files = {f: {"url": url(spec["repo"], spec["revision"], f), "sha256": s} for f, s in sums.items()}
+        fn = {"aime": prep_aime, "mmlupro": prep_mmlupro, "mmmlu": prep_mmmlu, "lcb": prep_lcb, "bbeh": prep_bbeh}
+        src = {**src, "files": files, **fn[name](d)}
         (d / "SOURCE.json").write_text(json.dumps(src, indent=1, ensure_ascii=False))
-        print(f"{name}: {d} ok {json.dumps({k: v for k, v in res.items() if k != 'splits'})[:300]}")
+        print(f"{name}: {d} ok {json.dumps({k: v for k, v in src.items() if k not in ('splits', 'files')})[:300]}")
     return 0
 
 

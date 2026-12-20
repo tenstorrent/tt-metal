@@ -12,7 +12,9 @@ AIME prompts (\\boxed{} instruction) get boxed / 'final answer is' integers, MML
 over up to 10 options, MMMLU prompts (GPQA's template, non-English question) multilingual 'Answer:' forms; their
 gold comes from --oracle-json {question text: gold letter or integer} (tests/make_oracle.py). LiveCodeBench prompts
 (lcb.py's system message) get fenced code: known-good code from --lcb-solutions, wrong code, an infinite loop, no
-code block or a capped reply, each marked MOCKKIND=... in the answer.
+code block or a capped reply, each marked MOCKKIND=... in the answer. BBEH prompts (the paper's 'The answer is:'
+suffix) get the oracle gold in the official answer forms and some format faults, marked MOCKKIND=... in `reasoning`
+(the answer text itself is graded, so the marker stays out of it).
 """
 
 from __future__ import annotations
@@ -165,6 +167,47 @@ def mmmlu_reply(body: dict, prompt: str, gold: str) -> tuple[str, str, str, int]
     if kind < 0.32:
         return f"**Answer: ({pick})**", THINK, "stop", 400
     return f"Short explanation.\n\nAnswer: {pick}", THINK, "stop", 500 + int(h("t" + prompt) * 2000)
+
+
+BBEH_SUFFIX_START = "\n\nThink step by step, and when you provide the final answer, please use the prefix"
+
+
+def bbeh_reply(body: dict, prompt: str) -> tuple[str, str, str, int]:
+    """BBEH: gold from --oracle-json {question input: target}. Kinds: plain, letter (MC gold '(X)' answered 'X'),
+    commas (', ' -> ',' and upper case), final_boxed ('The final answer is: $\\boxed{..}$.'), trailing (a second
+    line after the answer), rawthought (thought channel left in content), bold ('**The answer is:** ..', which the
+    official grader may reject), noprefix, unterminated, capped; unknown = no oracle gold."""
+    q = prompt.rsplit(BBEH_SUFFIX_START, 1)[0]
+    g = CFG["oracle_json"].get(q)
+    kind = h("bbehkind" + prompt)
+    ntok = 800 + int(h("t" + prompt) * 8000)
+    tag = lambda k: THINK + f" MOCKKIND={k}"  # noqa: E731
+    if kind < 0.07:
+        return "", CAPPED + " MOCKKIND=capped", "length", body.get("max_tokens", 100)
+    if kind < 0.10:
+        return (
+            "<|channel>thought\nstill tracking the objects",
+            tag("unterminated"),
+            "length",
+            body.get("max_tokens", 100),
+        )
+    if kind < 0.15:
+        return "I could not decide between the options.", tag("noprefix"), "stop", 600
+    if g is None:
+        return "The answer is: mock-unknown", tag("unknown"), "stop", ntok
+    if kind < 0.22:
+        return f"**The answer is:** {g}", tag("bold"), "stop", ntok
+    if kind < 0.30 and not any(c in g for c in "{}$"):
+        return f"Summing up.\n\nThe final answer is: $\\boxed{{{g}}}$.", tag("final_boxed"), "stop", ntok
+    if kind < 0.38 and re.fullmatch(r"\([A-Z]\)", g):
+        return f"Checking each option.\n\nThe answer is: {g[1]}", tag("letter"), "stop", ntok
+    if kind < 0.46 and ", " in g and g.isascii():
+        return f"The answer is: {g.replace(', ', ',').upper()}", tag("commas"), "stop", ntok
+    if kind < 0.54:
+        return f"The answer is: {g}\nThis follows from the steps above.", tag("trailing"), "stop", ntok
+    if kind < 0.62:
+        return f"<|channel>thought\nworking<channel|>The answer is: {g}", tag("rawthought"), "stop", ntok
+    return f"Tracking the state step by step.\n\nThe answer is: {g}", tag("plain"), "stop", ntok
 
 
 LCB_SYSTEM = "You are an expert Python programmer."
@@ -320,6 +363,9 @@ class H(BaseHTTPRequestHandler):
         elif "\\boxed{}" in text_of(body["messages"][-1]) and "between 0 and 999" in text_of(body["messages"][-1]):
             content, reasoning_, finish, ntok = aime_reply(body, text_of(body["messages"][-1]))
             reasoning = reasoning_ if thinking else ""
+        elif BBEH_SUFFIX_START in text_of(body["messages"][-1]):
+            content, reasoning_, finish, ntok = bbeh_reply(body, text_of(body["messages"][-1]))
+            reasoning = reasoning_ if thinking else ""
         elif '"The answer is (X)"' in text_of(body["messages"][-1]):
             content, reasoning_, finish, ntok = mmlupro_reply(body, text_of(body["messages"][-1]))
             reasoning = reasoning_ if thinking else ""
@@ -352,7 +398,7 @@ def main():
     ap.add_argument("--port", type=int, default=18000)
     ap.add_argument("--model", default="google/gemma-4-12B-it")
     ap.add_argument("--oracle")
-    ap.add_argument("--oracle-json", help="{question text: gold} for AIME / MMLU-Pro / MMMLU prompts")
+    ap.add_argument("--oracle-json", help="{question text: gold} for AIME / MMLU-Pro / MMMLU / BBEH prompts")
     ap.add_argument("--lcb-solutions", help="{LiveCodeBench question text: known-good code} (tests/make_oracle.py)")
     ap.add_argument("--acc", type=float, default=0.7)
     ap.add_argument("--gold-patch")

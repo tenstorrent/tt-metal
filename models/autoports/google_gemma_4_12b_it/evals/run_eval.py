@@ -10,6 +10,9 @@
   run_eval.py mmlupro-full --endpoint ...                                   # MMLU-Pro, all 12032
   run_eval.py mmmlu    --endpoint ... [--concurrency 16] [--n 280]         # MMMLU, 20 per language
   run_eval.py lcb      --endpoint ... [--concurrency 16] [--n 100] [--k 1] # LiveCodeBench v6 25.02-25.05, Docker-graded
+  run_eval.py bbeh     --endpoint ... [--concurrency 16] [--per-task 20]   # BIG-Bench Extra Hard, 20 per task (460)
+  run_eval.py bbeh-mini --endpoint ...                                      # the official BBEH Mini (460)
+  run_eval.py bbeh-full --endpoint ...                                      # all 4520
   run_eval.py --estimate --tok-s 25 --concurrency 16        # expected tokens and wall hours per eval
   run_eval.py --estimate --total-tok-s 290 --concurrency 16 # same, from the measured aggregate rate
 
@@ -45,6 +48,10 @@ EVALS = {
     "mmmlu": "MMMLU 14 languages, seeded subset stratified by language and subject (default 280 = 20 x 14), simple-evals prompt",
     "lcb": "LiveCodeBench v6 (2025-02-01..2025-05-01, 131 problems), seeded difficulty-stratified subset (default 100) "
     "x K (default 1), official lcb_runner chat prompt, graded in a Docker sandbox after generation",
+    "bbeh": "BIG-Bench Extra Hard @ 80d12ca9, seeded subset of 20 per task (460), official suffix and grader, micro avg"
+    " (card metric) + official harmonic mean",
+    "bbeh-mini": "BIG-Bench Extra Hard, the official BBEH Mini (460 = 20 per task), official suffix and grader",
+    "bbeh-full": "BIG-Bench Extra Hard, all 4520 examples of the 23 tasks, official suffix and grader",
 }
 # runner, results scan kind, default size flag for the single-turn evals
 QA = {
@@ -53,6 +60,9 @@ QA = {
     "mmlupro-full": ("mmlupro.py", "mmlupro", ["--n", "0"]),
     "mmmlu": ("mmmlu.py", "mmmlu", []),
     "lcb": ("lcb.py", "lcb", []),
+    "bbeh": ("bbeh.py", "bbeh", []),
+    "bbeh-mini": ("bbeh.py", "bbeh", ["--mini"]),
+    "bbeh-full": ("bbeh.py", "bbeh", ["--per-task", "0"]),
 }
 # Expected output tokens per task (evals skill facts.md, other models; replace by this model's measurements).
 TOK = {
@@ -72,6 +82,12 @@ TOK = {
     # LiveCodeBench v6 thinking: public reports of thinking models of this class put LCB replies at ~10-20K tokens
     # (hard problems near the top, easy ones a few K); 61 of the window's 131 problems are hard. Assume 16K mean.
     "lcb": (100, 16e3),
+    # BBEH: no public token counts for this model class. Scaled from this model's measured means (MMLU-Pro 5.2K,
+    # GPQA 12.7K, AIME 16.5K): BBEH items are long multi-step state tracking (counting, shuffling, arithmetic, dyck,
+    # buggy tables, zebra) next to short judgement tasks (NYCC, causal, hyperbaton). Assume ~11K mean (range 8-16K).
+    "bbeh": (460, 11e3),
+    "bbeh-mini": (460, 11e3),
+    "bbeh-full": (4520, 11e3),
 }
 
 

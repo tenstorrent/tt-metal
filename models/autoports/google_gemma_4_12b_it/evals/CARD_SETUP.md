@@ -80,7 +80,7 @@ python3 evals/run_eval.py mmmlu    --endpoint http://127.0.0.1:8000/v1          
 python3 evals/run_eval.py --estimate --tok-s 25 --concurrency 16
 python3 evals/run_eval.py --estimate --total-tok-s 290 --concurrency 16
 bash evals/tests/run_mock_tests.sh        # whole tooling against a mock server, ~1.5 min, needs Docker + the 2 SWE images
-bash evals/tests/run_qa_mock_tests.sh     # AIME / MMLU-Pro / MMMLU only (no Docker), ~20 s; run_mock_tests.sh calls it
+bash evals/tests/run_qa_mock_tests.sh     # AIME / MMLU-Pro / MMMLU / BBEH only (no Docker), ~20 s; run_mock_tests.sh calls it
 ```
 Results: `$EVALS_WORK/results/<UTC>_<eval>[_tag]/` with `flags.json` (all pins), runner files, `scan.json`
 (`scan.py`: capped answers, garbled or foreign text, repetition loops, stray special tokens), `result.json`.
@@ -274,3 +274,78 @@ write ~10-20K tokens per LCB v6 problem, hard ones the most; 46 of the 100 are h
 290 tok/s aggregate, **about 2 h wall** with the tail (one 60K-token reply alone takes ~1 h at 16 concurrent). Grading
 afterwards: ~1 s per container plus test time, 4 at a time: a few minutes for 100 replies. `--n 0` (131): ~2.6 h.
 Replace the token estimate with the measured `completion_tokens` after the first run.
+
+## BIG-Bench Extra Hard (`bbeh`, `bbeh-mini`, `bbeh-full`, card 53.0, added 2026-12-20)
+
+Runner `bbeh.py` (through `qa_runner.py`: `replies.jsonl`, `result.json`, resumable), `scan.py --kind bbeh`,
+unit tests `tests/test_bbeh.py`, mock end-to-end in `tests/run_qa_mock_tests.sh`.
+
+**What the card and the report say.** Card "Benchmark Results", Gemma 4 12B Unified column: "| BigBench Extra Hard |
+74.4% | 64.8% | 53.0% | 33.1% | 21.9% | 19.3% |". Report (arXiv:2607.02770 v2) Table 5 row: "Big Bench Extra Hard
+micro avg 74.4 64.8 53.0 33.1 21.9 19.3", caption "Performance comparison of Gemma 3 27B and Gemma 4 models on diverse
+benchmarks. All models are in thinking mode unless explicitly stated." The report cites "M. Kazemi, B. Fatemi, H.
+Bansal, J. Palowitch, ... D. Jindal, P. Chen, et al. Big-bench extra hard. arXiv preprint arXiv:2502.19187, 2025." and
+gives no other setup. **Not stated: full set or subset, prompt, samples, output cap, grader.**
+
+**Metric: micro average.** The BBEH paper (arXiv:2502.19187 v2, 6 May 2025, Section 4) makes the harmonic mean its
+primary metric: "we employ the (adjusted) harmonic mean as our primary evaluation metric for BBEH" with footnote "To
+deal with zero values, we add a value of 1 to all accuracy numbers", and "For BBEH Mini, due to the small number of
+examples per task, we adopt micro average"; Table 4 gives "The micro average performance of various models on BBEH".
+The card's 53.0 is the micro average: (1) the report's row label says "micro avg"; (2) its Gemma 3 27B entry, 19.3, is
+near the BBEH leaderboard's Gemma3 27b micro average (18.8 full set, 17.4 Mini) and far from its harmonic mean (4.9).
+Whether Google ran all 4520 examples or BBEH Mini is not stated (the 19.3 vs 18.8 / 17.4 does not settle it).
+
+**Data.** `$EVALS_WORK/data/bbeh_80d12ca9/` from github.com/google-deepmind/bbeh @
+80d12ca916b7158f22293fcf3144f4d3d854d4be (2025-05-06, head of main: "Adds leaderboard and data for BBEH Mini, 2- Adds
+notes about the duplicates that were found"), raw files from raw.githubusercontent.com, each file's git blob sha1
+checked against the commit's tree (GitHub API); sha256 of every file in `SOURCE.json` (`prep_data.py --only bbeh`).
+23 task directories, **4520 examples (200 per task, disambiguation_qa 120)**, BBEH Mini 460 (20 per task, each mapped to
+its full-set example). The paper (arxiv.org/pdf/2502.19187, v2, sha256 9738f4c1...) and its text are in
+`paper_2502.19187v2/` there. `bbeh/evaluate.py` is kept as text (parsed by the unit test, never run). Known data faults, kept
+as in the official set and scores: linguini has 7 examples with the same input and 7 different targets ("We have found
+that there are 7 duplicate (and problematic) examples in our set, due to issues in post-processing the original
+dataset."), spatial_reasoning one duplicate; 11 linguini targets end in '.', which the official grader can never match
+(it strips a final '.' from the prediction only): 1 of them is in the default 460.
+
+| | Card | Ours | Official (paper + `bbeh/evaluate.py`) |
+|---|---|---|---|
+| Examples | not stated | **seeded 20 per task (460)**, `random.Random(sha256(seed:task))` per task, seed 20261219 (`--per-task N`; `bbeh-full` / `--per-task 0`: 4520; `bbeh-mini` / `--mini`: the official Mini 460) | 4520 (BBEH) or 460 (Mini) |
+| Prompt | not stated | example `input` + blank line + the paper's suffix verbatim, one user turn, no system turn | Appendix C: "For all of our problems, we added the following suffix to the text of the question ...": "Think step by step, and when you provide the final answer, please use the prefix "The answer is:" without any modification, and provide the answer directly, with no formatting, no bolding, and no markup. For instance: "The answer is: 42" or "The answer is: yes". If the question is multiple choice with a single correct answer, the final answer must only be the letter corresponding to the correct answer. For example, "The answer is: (a)"." Separator not stated |
+| Thinking, sampling | Table 5: thinking on; card "Best Practices": temperature 1.0, top_p 0.95, top_k 64 "across all use cases" | thinking on (`enable_thinking`), temperature 1.0, top_p 0.95, top_k 64 | API defaults of each model |
+| Cap | not stated | 65536 output tokens; capped = wrong | not stated |
+| Samples | not stated | 1 per example | 1 |
+| Extraction and matching | not stated | verbatim port of `evaluate.py` (`extract_answer`, `strip_latex`, `fuzzy_match`, `preprocess_sample`, `preprocess_reference`; the unit test checks each function's syntax tree equals the official file's and runs its 8 examples) on the visible answer (the server's reasoning parser removes thinking; a thought channel that never closed = wrong) | `evaluate_correctness(model output, target)` |
+| Score | "micro avg" % | micro average over replies with a Wilson 95% CI (the card comparison), the same weighted to the full set's task sizes (`micro_weighted_to_full_set`, what the full-set micro average would be), per-task accuracy and CI, the official harmonic mean `23 / sum 1/(acc% + 1)` with a percentile bootstrap 95% CI (2000 resamples within tasks); diagnostics: replies without any official prefix, capped per task, a lenient re-grade (case-insensitive prefix, markdown stripped) showing format-only losses | harmonic mean (BBEH), micro average (Table 4, Mini) |
+
+The official grader, as written (pinned by unit tests): prefixes "The answer is:", "The final answer is ", "The final
+answer is: ", "The answer is " are tried in that order, each found one splits what is left and keeps the last part; with
+no prefix the whole answer's first line is compared; case-sensitive prefixes; lower-casing, ', ' -> ',', '**' removed,
+first line, one trailing '.' removed; `$...$`, `boxed{}`, `text{}`, `texttt{}` unwrapped only when they end the answer;
+match if equal, '(x)' vs 'x', equal as floats, equal without single quotes, one side in [ ], or a trailing '?'. The
+paper's prose ("removing single or double quotes or brackets from the beginning and end") is looser than the code; we
+follow the code. A reply in markdown such as "**The answer is:** (A)" fails it (a leading space survives); the lenient
+diagnostic counts these.
+
+Differences, in order of likely effect: (1) a 460-example subset: the micro average's 95% interval is about +-4.6
+points (all 4520: about +-1.5); (2) the card's prompt, cap, extraction and whether it used BBEH Mini or all 4520 are
+unknown (Google may have used its own grader; a stricter or looser extraction moves scores by the format-loss share,
+which `lenient_diagnostic` measures); (3) equal per-task counts weight disambiguation_qa 1/23 instead of 120/4520
+(`micro_weighted_to_full_set` corrects it; the difference is a few tenths of a point); (4) the question-suffix
+separator (blank line) is ours; (5) the harmonic mean from 20 per task is noisy and biased low (a task at 0/20 pins
+it), so compare it with the paper's numbers only for a full run.
+
+Commands:
+
+    $EVALS_WORK/venvs/swe/bin/python -I evals/prep_data.py --only bbeh       # once: fetch, verify (git blob sha1), convert (~10 s)
+    python3 evals/run_eval.py bbeh --endpoint http://127.0.0.1:8000/v1       # 460 (20 per task) [--per-task N] [--concurrency 16]
+    python3 evals/run_eval.py bbeh-mini --endpoint ...                        # the official BBEH Mini (460)
+    python3 evals/run_eval.py bbeh-full --endpoint ...                        # all 4520 (~2 days; not planned)
+    bash evals/tests/run_qa_mock_tests.sh                                     # includes BBEH unit + mock end-to-end
+
+Expected cost: no public per-reply token counts for BBEH with a thinking model of this class. Scaled from this
+model's measured means (MMLU-Pro 5.2K, GPQA 12.7K, AIME 16.5K tokens per reply): BBEH mixes long state tracking
+(object counting, shuffled objects, multistep arithmetic, dyck, buggy tables, zebra puzzles; prompts up to ~4K tokens)
+with short judgement tasks (NYCC, causal understanding, hyperbaton); assume **~11K mean (8-16K)**. 460 x 11K = ~5.1M
+tokens = **4.8 h ideal at 290 tok/s aggregate (3.5-7 h), about 5-5.5 h wall** with the tail. `--per-task 10` (230):
+about half. Replace the estimate with the measured `completion_tokens` (the running mean after the first ~50 replies
+is a good guide; `result.json` `completion_tokens`).
