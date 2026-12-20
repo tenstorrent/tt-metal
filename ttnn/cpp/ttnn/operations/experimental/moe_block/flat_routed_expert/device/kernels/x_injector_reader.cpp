@@ -41,19 +41,14 @@ void kernel_main() {
     }
     // (XR x 32 words, <= 512 B: within this RISC's schedule scratch)
     const uint32_t idx_l1 = schedule_scratch(ScratchOwner::Brisc);
-    // Multi-row activation blocks compete with the gate/up prefetch when it can issue
-    // multiple reads per core. In that configuration, break up each 32-row gather.
-    // Two waits at rows 12 and 24 suppressed long combine stalls on Blackhole.
-    // With one weight read in flight the same waits increase block latency.
-    constexpr bool limit_read_bursts = packed && xr > 1 && flat_options::gate_up_reads_in_flight > 1;
-    constexpr uint32_t rows_per_burst = 12;
-    // Two independent read groups let the unpacker consume the first while the
-    // second is landing. The paced reader already drains at rows 12 and 24,
-    // so hand off each tile row as soon as its final eight rows arrive.
-    constexpr bool pipeline = packed && sbt < rows::kColumns && !limit_read_bursts;
+    // With multiple activation tiles and concurrent gate/up weight reads, publish each
+    // 32-row gather separately. publish() always fences the reads before the handoff.
+    constexpr bool publish_per_gather = packed && xr > 1 && flat_options::gate_up_reads_in_flight > 1;
+    // For other half-width gathers, overlap two groups using separate transaction IDs.
+    constexpr bool pipeline = packed && sbt < rows::kColumns && !publish_per_gather;
     constexpr uint32_t batch = get_named_compile_time_arg_val("row_chunks_per_read_barrier");
     constexpr uint32_t capacity = 2 * batch;  // same size as the host's input CB in 32-row chunks
-    constexpr uint32_t step = limit_read_bursts ? 1 : (pipeline ? batch / 2 : batch);
+    constexpr uint32_t step = publish_per_gather ? 1 : (pipeline ? batch / 2 : batch);
     constexpr uint32_t depth = pipeline ? 2 : 1;
     static_assert(step > 0 && capacity % step == 0);
     constexpr uint32_t index_trid = 1;
@@ -74,6 +69,18 @@ void kernel_main() {
     ExpertSchedule schedule;
     load_schedule<num_e>(schedule, 3, schedule_scratch(ScratchOwner::Brisc));
     to_x_schedule(schedule);
+    // On balanced loads, bound the activation bursts competing with gate/up weight reads.
+    // When one expert has more than twice the local mean, the extra waits slow down its
+    // long gathers. Count all local experts (including idle ones) in the mean. Pinning can
+    // split an expert into entries, but preserves both the total and the pre-split maximum.
+    bool pace_reads = false;
+    if constexpr (publish_per_gather) {
+        uint32_t total_tokens = 0;
+        for (uint32_t a = 0; a < schedule.entries; ++a) {
+            total_tokens += schedule.tokens[a];
+        }
+        pace_reads = schedule.max_tokens * num_e <= 2 * total_tokens;
+    }
     {
         const uint32_t tot = schedule.total_sub_blocks * nsb;
         cb_reserve_back(meta_cb, 1);
@@ -150,9 +157,10 @@ void kernel_main() {
                             noc_async_read_one_packet(
                                 addr + rows::kBfpExponents + half, mantissas + r * rows::kMantissas, values);
                         };
-                        if constexpr (limit_read_bursts) {
+                        if constexpr (publish_per_gather) {
+                            constexpr uint32_t rows_per_burst = 12;
                             for (uint32_t r = 0; r < live; ++r) {
-                                if (r != 0 && r % rows_per_burst == 0) {
+                                if (pace_reads && r != 0 && r % rows_per_burst == 0) {
                                     noc_async_read_barrier();
                                 }
                                 fetch(r, xg.get_noc_addr(indices[r], at));

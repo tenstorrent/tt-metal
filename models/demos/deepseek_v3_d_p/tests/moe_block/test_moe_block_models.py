@@ -76,6 +76,7 @@ class BlockCase:
     # a packed forward through the model adapter: each chunk's (slot, actual_start, actual_end), the forward's metadata
     # words read on device (common/prefill/prefill_chunk.py; each SP row holds every chunk's rows back to back)
     chunks: Optional[tuple] = None
+    correlated: bool = False  # share part of the activation across tokens to skew expert loads
 
     @property
     def id(self) -> str:
@@ -84,7 +85,7 @@ class BlockCase:
         pad = f"-real{self.pad[1] - self.pad[0]}@{self.pad[0]}" if self.pad else ""
         if self.chunks:
             pad += "-packed-" + "-".join(f"{e - s0}@{s0}" for _, s0, e in self.chunks)
-        return f"{self.model}-{self.mesh}-{self.chunk}{w}{p}{pad}"
+        return f"{self.model}-{self.mesh}-{self.chunk}{w}{p}{pad}" + ("-correlated" if self.correlated else "")
 
 
 # MiniMax-M3 / M3.1 in production: the 16-stage pipeline (4 Galaxies) / 4-stage intra-Galaxy pipeline, every stage a
@@ -115,6 +116,8 @@ M3_PRODUCTION = [
 
 CASES = [
     BlockCase("glm53", "8x4", 5120),
+    # Same MoE layout as GLM-5.4 SC1. Independent tokens miss long gathers at heavily loaded experts.
+    BlockCase("glm53", "8x4", 5120, correlated=True),
     BlockCase("glm53", "8x4", 10240),
     BlockCase("glm53", "4x4-y", 5120),
     BlockCase("glm53", "4x4-y", 10240),  # (local baselines: the SP-ring 10240 point, K3 past the old head L1 limit)
@@ -309,7 +312,12 @@ def _setup(
         pcc = case.pcc if case.pcc is not None else K3_GOLDEN_PCC
     else:
         sd = sd if sd is not None else m.state_dict(R * C)
-        x = (torch.randn(case.chunk, H, generator=torch.Generator().manual_seed(7)) * m.x_scale).to(torch.bfloat16)
+        generator = torch.Generator().manual_seed(7)
+        x = torch.randn(case.chunk, H, generator=generator)
+        if case.correlated:
+            # A common direction biases routing without changing the marginal variance (0.8² + 0.6² = 1).
+            x.mul_(0.8).add_(torch.randn(1, H, generator=generator), alpha=0.6)
+        x = (x * m.x_scale).to(torch.bfloat16)
         want = None  # (computed only by the accuracy test: the host reference costs minutes)
         ffn = TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, state_dict=sd, options=opts)
         ffn._test_sd = sd
@@ -413,6 +421,7 @@ BLOCK_US = {
     # GLM-5.3 and Kimi K3 8x4 5k dispatch medians are from Blaze prefill CI run 49167290917.
     # Other GLM-5.3 8x4 5k timings are the mean of two runs on a 14 kW Galaxy.
     "glm53-8x4-5120": (189.8, 165.7, 689.3, 68.3),
+    "glm53-8x4-5120-correlated": (248.5, 184.9, 805.7, 69.8),
     "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (730.2, 446.4, 1382.6, 154.2),
     "glm53-xy4-2560": (199.2, 135.3, 871.6, 52.2),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (357.1, 241.7, 970.1, 84.4),

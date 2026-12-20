@@ -12,12 +12,17 @@ plane and 512 mantissas. The unpacker starts at column 0 or 16 according to the 
 A gather puts the exponent planes of 32 rows before the mantissa planes in L1. Fast tilize
 then produces the same BFP8 compute tiles as the standalone expert's BF16 reader.
 
-The activation and gate/up weight readers share DRAM. When both multiple row tiles and
-multiple weight reads are in flight, the activation reader limits outstanding reads within
-each 32-row gather and hands it off immediately when complete. For half-width
-segments the reader overlaps two groups using separate NoC transaction IDs. This
-lets the unpacker consume one group while the next is still arriving. Full-width
-gathers with a single weight read use one completion barrier per batch.
+The activation and gate/up weight readers share DRAM. With multiple activation row
+tiles and multiple gate/up weight reads in flight, the activation reader publishes
+each 32-row gather separately to the tilizer. For balanced loads it waits after
+every 12 live rows to limit contention. If the busiest expert on a chip has more
+than twice the mean token count across that chip's experts, the reader skips the
+intermediate waits for that chip. It uses counts already in the device schedule,
+so the decision follows routing changes on each trace replay.
+
+For other configurations, full-width segments use one completion barrier per
+batch and half-width segments overlap two groups using separate NoC transaction
+IDs. The reader always waits for the group's reads before publishing its data.
 The gate/up, down and combine computations are unchanged.
 
 ## What it does
