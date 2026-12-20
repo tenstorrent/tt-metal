@@ -318,7 +318,25 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
 - ttnn.all_reduce (linear, 1 link) [1,1,32,3072] bf16: 28.9 us; 9216 wide: 48.7 us -> one stock all-reduce per
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
-## Known limits (as of 03:2xZ; updated with the RC)
+## Known limits (release config; updated 12-20 ~12:00Z)
+- **Exact fp32 top-2048 selection in prefill (SEL32) state: SEL32_STATE_PENDING.** The default prefill selects on bf16
+  indexer scores (KL vs SEL32 mean 1.17e-3, top-1 98.75%). Every long eval (GPQA-198, SWE-100, TB) ran with bf16
+  selection. SEL32 in 8M-element row pieces is bit-identical to unpieced SEL32 (sel32_pieces1). Its cost per MQA layer
+  per 8K chunk: +19% at 128K (998.6 vs 842.4 ms), -16% at 32K. The unpieced SEL32 ran out of DRAM in serving at 32K
+  (rc_final, 02:53Z): the served KV pool leaves ~1.0 GiB per chip and an 8 MB largest free block per bank.
+- **B=16 decode uses the interim MQA mixer** (19.65-21.2 ms/step). The fused free-core MQA placement is ~5% faster
+  but hung once in serving after 157K decodes (rc_served5, a re-capture with slot remap at 118-198K contexts). A
+  0.4x-horizon replay (tail6) did not reproduce it, so the cause is unknown. Opt-in: NEMO_DECODE_MQA=fused.
+- **L1_SMALL**: serving holds 20,224 B of the 24,576 B per bank, flat over 436K decode steps. That is over this port's
+  own 16,384 B target (l1s_bound check stays FAIL; not loosened). AR_SEMS=rs would cut the prefill all-reduce share
+  from 11,136 to 3,712 B (ar_sems3, bit-equal), AR_SEMS_STATE_PENDING.
+- **1M-token prefill takes ~24 min** (1441.8 s, FPU util 0.025). The MQA indexer and attention grow with L^2, and the
+  per-chunk time rises from 0.92 s at the start to 20.8 s at 1M.
+- **Log volume**: every prefill all_gather logs a deprecated-argument warning (num_links, topology, ...; the C++
+  only logs them). rc_final2's 7 h job log is 1.27 GB, and 4.50M of its 4.54M lines are this warning. Harmless;
+  not changed after the RC froze.
+- **Terminal-Bench trials are long** at this model's verbosity: mean 192 agent minutes, 120K output tokens and 29M
+  prefilled tokens per 8 trials at 4 concurrent. A full TB 4.1 run (~89 tasks) needs ~3 days on one QB2.
 - **DSA top-k ties**: where many indexer scores are exactly 0 (seen at b1 t=5000: 345 keys; b16 u15 t=9200: 747),
   the device and the fp32 reference pick different, equally valid top-2048 sets; the layer output then differs
   (gain 0.971 at b1 t=5000). Scored and printed in mqa_ties; not a defect of the port (the checkpoint does not
@@ -348,6 +366,17 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
 - **fp32 reference**: CPU, layer-streamed; long-context references are limited by CPU time.
 
 ## Not done (with estimates)
+- Terminal-Bench 4.1 beyond 8 trials (~3 days for the full set at 4 concurrent), Terminal-Bench-Science (~50 h),
+  TB with the Vibe harness (blocked by the host firewall, not worked around), SWE-Atlas / HLE / Omniscience (need an
+  LLM judge; no API key), CritPt (hidden answers).
+- A whole-model fp32 reference run (denied 12-18 05:15Z, not retried): per-stage fp32 goldens and TT-vs-TT checks
+  stand in.
+- Root cause of the fused B=16 MQA serving hang (~4-8 h: needs a reproducer; tail6's 0.4x replay was clean).
+- SEL32 pieces at 128K: larger pieces cannot fit the 8 MB free block; a fused fp32 score + select kernel (>= 4 h)
+  would remove the temporaries.
+- Inspector RPC reply limit (tt-metal C++ rebuild, ~1 h): triage works around it.
+- MoE weight prefetch across layers (A.6, ~4 h; bound ~0.1 ms/step at B=1 from moe_allf), MoE options listed in
+  tt/moe/README.md.
 - Decode bucket B=4 / B=8 (~4 h): batches between 1 and 16 run in the 16 bucket.
 - A resident arena shared by buckets (~6 h): would free L1 for larger rings at B=16.
 - Prefill MoE as one fused program (pf_moe, shelved): its bound did not pay at served chunk sizes.
