@@ -198,6 +198,14 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
     },
     {
+     "original_first_line": "    }",
+     "copy_first_line": "",
+     "original_lines": 72,
+     "copy_lines": 0,
+     "sha256": "7f97ea09231ebaf0",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row unpack: two held tiles go to the two banks of their source, then the streamed tiles are unpacked once for both; an odd held dimension ends on one held tile. The in0 face-by-face flag (unpB_partial_face) is read by the two-row assert that requires whole faces."
+    },
+    {
      "original_first_line": "        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : context_1_zmask);",
      "copy_first_line": "        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : 0xff);",
      "original_lines": 9,

@@ -24,26 +24,34 @@
     {
      "original_first_line": "#ifndef HF",
      "copy_first_line": "namespace mm_main_rm",
-     "original_lines": 7,
-     "copy_lines": 1,
-     "sha256": "960bfc6576378c78",
-     "reason": "the HF default of the original is not repeated; the copy opens namespace mm_main_rm"
-    },
-    {
-     "original_first_line": "template <hal::AddressModifier AddrMode, hal::fpu::SourceRelease Release = hal::fpu::SourceRelease::None>",
-     "copy_first_line": "// The ct_dim / rt_dim the row MOP was built for by _llk_math_matmul_init_, which every _llk_math_matmul_ must pass. This namespace keeps",
-     "original_lines": 17,
-     "copy_lines": 2,
-     "sha256": "3e31e898a52b6917",
-     "reason": "the original's using namespace ckernel and its hal_lib MVMUL helpers are not repeated (the copy uses the original's); the comment on the row MOP ct_dim / rt_dim counters adds that this namespace keeps its own counters, so the init and the calls of a row MOP kernel must all come from this copy"
-    },
-    {
-     "original_first_line": "// Reuse direction (ct_dim >= rt_dim) the math MOP was programmed for; written and read only under LLK asserts.",
-     "copy_first_line": "",
      "original_lines": 2,
+     "copy_lines": 12,
+     "sha256": "8dfa6f1a1ddc5fbb",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "using namespace ckernel;",
+     "copy_first_line": "/**",
+     "original_lines": 3,
+     "copy_lines": 12,
+     "sha256": "6c618570e873e46d",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "    const bool reuse_a                   = ct_dim >= rt_dim;",
+     "original_lines": 8,
+     "copy_lines": 7,
+     "sha256": "6a42998d560ee0b8",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "",
+     "original_lines": 13,
      "copy_lines": 0,
-     "sha256": "37befec0d15f989b",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+     "sha256": "55aa9c264e78a4a7",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
     },
     {
      "original_first_line": " * throttled MOP and the row forms' clear-all row ends use, is programmed by @ref _llk_math_matmul_ for the duration",
@@ -296,10 +304,10 @@
     {
      "original_first_line": "    // main's ROW_MOP is fixed false here and its arms below are compiled out: the row MOP of this stack is built by matmul_configure_row_mop and",
      "copy_first_line": "",
-     "original_lines": 3,
+     "original_lines": 4,
      "copy_lines": 0,
-     "sha256": "c60cb7fbf4f03158",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "sha256": "f82ccfd4976f8a02",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
     },
     {
      "original_first_line": "    const bool reuse_a        = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim);",
@@ -308,6 +316,30 @@
      "copy_lines": 1,
      "sha256": "acec2fcba5892e8d",
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+    },
+    {
+     "original_first_line": "                else if constexpr (matmul_two_row<reuse_dir>())",
+     "copy_first_line": "                else if (reuse_a)",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "321465acd2c45052",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "                    // the streamed tile is multiplied twice; _llk_math_matmul_ clears the sources",
+     "copy_first_line": "                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>(); // B3A3 or B3A2 // reset srca/srcb/dest, increment",
+     "original_lines": 2,
+     "copy_lines": 2,
+     "sha256": "99d592bc440d74ee",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "                    if (reuse_a)",
+     "copy_first_line": "                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>(); // B3A3 or B2A1 // reset srca/srcb/dest, increment",
+     "original_lines": 10,
+     "copy_lines": 2,
+     "sha256": "5050852a97473958",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
     },
     {
      "original_first_line": "    if constexpr (load_only)",
@@ -335,19 +367,19 @@
     },
     {
      "original_first_line": "namespace ckernel::math",
-     "copy_first_line": "",
-     "original_lines": 7,
-     "copy_lines": 0,
-     "sha256": "cd9a3ae118dc2cb0",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+     "copy_first_line": "/**",
+     "original_lines": 1,
+     "copy_lines": 15,
+     "sha256": "d6e421c815ed7224",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
     },
     {
-     "original_first_line": " * only. The live row MOP is the row_mop form (@ref matmul_configure_row_mop), whose execute reprograms the row MOP for a block of other",
-     "copy_first_line": " * only, and every execute must pass the init's ct_dim and rt_dim (checked under LLK asserts). See",
-     "original_lines": 2,
-     "copy_lines": 1,
-     "sha256": "4e7abda456cfca7f",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "original_first_line": "// Throttle level of the MOP the last _llk_math_matmul_init_ programmed; 0 when it programmed the unthrottled MOP.",
+     "copy_first_line": "    return ROW_MOP && (THROTTLE_LEVEL == 0);",
+     "original_lines": 4,
+     "copy_lines": 27,
+     "sha256": "fbc763522cc0172c",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
     },
     {
      "original_first_line": "template <MathFidelity math_fidelity, int THROTTLE_LEVEL, std::uint32_t reuse_dir = 0>",
@@ -358,12 +390,28 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
     },
     {
+     "original_first_line": "    static_assert(!matmul_two_row<reuse_dir>() || !high_fidelity, \"the two-row scheme is LoFi\");",
+     "copy_first_line": "",
+     "original_lines": 1,
+     "copy_lines": 0,
+     "sha256": "7eb0472e1cea12c3",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
      "original_first_line": "    const bool reuse_a = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim);",
      "copy_first_line": "    const bool reuse_a = ct_dim >= rt_dim;",
      "original_lines": 1,
      "copy_lines": 1,
      "sha256": "c36f24f7fe9dafb9",
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+    },
+    {
+     "original_first_line": "                matmul_two_row<reuse_dir>() ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>",
+     "copy_first_line": "                reuse_a ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>",
+     "original_lines": 3,
+     "copy_lines": 2,
+     "sha256": "f6560165484255ea",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
     },
     {
      "original_first_line": "",
@@ -478,6 +526,14 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
     },
     {
+     "original_first_line": "// The held operand of an _llk_math_matmul_ call (read only with reuse_dir 3; the other directions fold it away). A type of its own, so an integer",
+     "copy_first_line": "",
+     "original_lines": 9,
+     "copy_lines": 0,
+     "sha256": "b576f35ec8b61cd6",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
      "original_first_line": " * @tparam reuse_dir: The reuse direction the init was built with (see llk_matmul_forms.h). 0 holds in0 in SrcB when ct_dim >= rt_dim, whichever",
      "copy_first_line": " * @tparam ROW_MOP: Whether init built the row MOP; must match the value used at init.",
      "original_lines": 7,
@@ -486,12 +542,12 @@
      "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
-     "original_first_line": " * @param k_steps: Number of consecutive inner-dimension (K) steps to accumulate into the same output block, one unpacked in0/in1 set",
+     "original_first_line": " * @param held_a: Which operand the reuse row holds, read only with reuse_dir 3 (other directions fold it away): 0 holds in1 (SrcA),",
      "copy_first_line": " * @param k_steps: Number of consecutive inner-dimension (K) steps to accumulate into the same output block, one",
-     "original_lines": 5,
+     "original_lines": 8,
      "copy_lines": 3,
-     "sha256": "0275cd8c5661b096",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "sha256": "521741426cf02049",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
     },
     {
      "original_first_line": " *       function, and @ref _llk_math_matmul_uninit_ after it to restore modified state.",
@@ -512,34 +568,146 @@
     {
      "original_first_line": "template <",
      "copy_first_line": "template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>",
-     "original_lines": 14,
+     "original_lines": 10,
      "copy_lines": 2,
-     "sha256": "f3e026b8db4a4cc2",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "sha256": "55501afe3a07a139",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
     },
     {
      "original_first_line": "    static_assert(reuse_dir == 0 || reuse_dir == matmul_reuse_dir_per_call || (!row_mop && (tile_mop || THROTTLE_LEVEL > 0)), \"a forced reuse direction runs on the tile MOP\");",
-     "copy_first_line": "    const bool reuse_a          = ct_dim >= rt_dim;",
-     "original_lines": 5,
-     "copy_lines": 1,
-     "sha256": "3de22e04614f684a",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "copy_first_line": "    if constexpr (THROTTLE_LEVEL)",
+     "original_lines": 2,
+     "copy_lines": 9,
+     "sha256": "ec3b4c8bf2511784",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
     },
     {
-     "original_first_line": "    LLK_ASSERT(matmul_call_block_reuse_a<reuse_dir>(ct_dim, rt_dim, held_a) == math_matmul_init_reuse_a, \"matmul: ct_dim >= rt_dim differs from the init's; re-init for a block of the other reuse direction\");",
+     "original_first_line": "    LLK_ASSERT(matmul_call_block_reuse_a<reuse_dir>(ct_dim, rt_dim, static_cast<std::uint32_t>(held_a)) == math_matmul_init_reuse_a, \"matmul: ct_dim >= rt_dim differs from the init's; re-init for a block of the other reuse direction\");",
      "copy_first_line": "",
      "original_lines": 1,
      "copy_lines": 0,
-     "sha256": "367d19e541d74d13",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+     "sha256": "e282cf9888d06f1f",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
     },
     {
-     "original_first_line": "    }",
+     "original_first_line": "    if constexpr (matmul_two_row<reuse_dir>())",
+     "copy_first_line": "    if constexpr (matmul_runs_row_mop<THROTTLE_LEVEL, ROW_MOP>())",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "fa26c08c077938b3",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "        static_assert(!is_high_fidelity(math_fidelity), \"the two-row scheme is LoFi\");",
+     "copy_first_line": "        LLK_ASSERT(",
+     "original_lines": 11,
+     "copy_lines": 7,
+     "sha256": "a11f3cdf4416d594",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "            if constexpr (held_b)",
+     "copy_first_line": "            // A single reuse row: every K step accumulates into the same DEST tiles, so the offset is written once",
+     "original_lines": 1,
+     "copy_lines": 3,
+     "sha256": "f89b53e25f0d2ecc",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "                hal::tensix_registers::SrcB.release();",
+     "copy_first_line": "                hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "6d2f94d9e68b5a23",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "            else",
      "copy_first_line": "",
-     "original_lines": 23,
+     "original_lines": 8,
      "copy_lines": 0,
-     "sha256": "f825f48f9dca0a18",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "sha256": "91db16c746e48cf2",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "            hal::cfg::write<hal::cfg::Access::TensixCfgUnit, hal::cfg::ClrDvalid::SrcA_Disable, hal::cfg::Sec::S0, 1>();",
+     "copy_first_line": "            for (std::uint32_t k = 0; k < k_steps; k++)",
+     "original_lines": 1,
+     "copy_lines": 8,
+     "sha256": "efd894dea3e43e39",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "        // the DEST tile of held tile h and streamed tile s",
+     "copy_first_line": "        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.",
+     "original_lines": 4,
+     "copy_lines": 8,
+     "sha256": "a5e33e4aada982a8",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "            for (std::uint32_t r = 0; r < rut_dim; r++)",
+     "copy_first_line": "            for (std::uint32_t rut = 0; rut < rut_dim; rut++)",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "c201e29c25f811be",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "                const bool last = r == (rut_dim - 1);",
+     "copy_first_line": "                hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + (reuse_a ? ct_dim * t + rut : t + rut * ct_dim));",
+     "original_lines": 5,
+     "copy_lines": 3,
+     "sha256": "c6782e1e1a5e7ba7",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "                    release_held();",
+     "copy_first_line": "                    for (std::uint32_t phase = 0; phase < to_underlying(math_fidelity); phase++)",
+     "original_lines": 1,
+     "copy_lines": 12,
+     "sha256": "171a60e69ccec24b",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "                    hal::counters::rwc::set<hal_lib::matmul_reset_abd_release<clr_h>>();",
+     "copy_first_line": "",
+     "original_lines": 78,
+     "copy_lines": 0,
+     "sha256": "f2ad8cc80432db3c",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "                if (reuse_a)",
+     "copy_first_line": "",
+     "original_lines": 1,
+     "copy_lines": 3,
+     "sha256": "50c08546a1427e31",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "                    hal::counters::rwc::set<hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::A>>();",
+     "copy_first_line": "                    if (reuse_a)",
+     "original_lines": 22,
+     "copy_lines": 8,
+     "sha256": "266ee20971de374c",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "    if constexpr (throttle_mod6)",
+     "copy_first_line": "    if constexpr (THROTTLE_LEVEL)",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "1d413561ad1d919d",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+    },
+    {
+     "original_first_line": "        matmul_restore_addrmod_6();",
+     "copy_first_line": "        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.",
+     "original_lines": 1,
+     "copy_lines": 2,
+     "sha256": "5ef8647f85f00916",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
     },
     {
      "original_first_line": "",
@@ -636,20 +804,20 @@
      "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
     },
     {
-     "original_first_line": "    const std::uint32_t k_steps = 1,",
+     "original_first_line": "    const std::uint32_t held_a = matmul_held_a_init) {",
      "copy_first_line": "    const std::uint32_t k_steps = 1) {",
-     "original_lines": 2,
+     "original_lines": 1,
      "copy_lines": 1,
-     "sha256": "2c1f1b06557771ee",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+     "sha256": "14130b83584fd575",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: matmul_api_reuse_dir picks the two-row directions where the block and formats allow them; the API passes the DEST half base. matmul_block_math_dynamic_throttle runs one llk_math_matmul call per k step."
     },
     {
-     "original_first_line": "    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop || LLK_SIZE_MODE, matmul_lib_reuse_dir<reuse_dir, LLK_SIZE_MODE>, row_end_fold>(",
+     "original_first_line": "    // the branchless DEST half base read faster on LoFi half one-tile blocks, slower at full sync and in",
      "copy_first_line": "    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(dst_index, ct_dim, rt_dim, k_steps);",
-     "original_lines": 2,
+     "original_lines": 6,
      "copy_lines": 1,
-     "sha256": "a7eb1ba477b94998",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the init passes row_mop, tile_mop, the tiny-row bound, the row end fold, the block keys and the bias word (llk_math_matmul_bias_class: a keyed HiFi2 half-sync fp32 init of one tile row or column writes the bias word as main's init does, every other keyed init drops that write; the word is not read by Blackhole's ApplyAddrMod, so the write changes no address). The row-form init arm records the direction it programmed (matmul_init_reuse_a), as the other init arms do."
+     "sha256": "f93eafdc7e1f0763",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: matmul_api_reuse_dir picks the two-row directions where the block and formats allow them; the API passes the DEST half base. matmul_block_math_dynamic_throttle runs one llk_math_matmul call per k step."
     },
     {
      "original_first_line": "",
