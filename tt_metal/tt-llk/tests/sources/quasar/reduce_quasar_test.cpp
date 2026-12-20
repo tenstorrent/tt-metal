@@ -40,10 +40,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr bool tile_bank =
         REDUCE_TILE_BANK && (reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>() || (REDUCE_DIM == ReduceDim::REDUCE_COL && POOL_TYPE != PoolType::MAX)) &&
         is_fp32_dest_acc_en && (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4) && MATH_ROWS == 8;
-    // Column takes the tile bank only with more than one fidelity phase, as _reduce_col_tile_bank_ does for the same formats
+    // Column takes the tile bank only with more than one fidelity phase for the data (SrcA) and scaler (SrcB) formats, as the llk_api does
+    // (reduce_col_tile_bank); both threads decide it from the same two formats
     [[maybe_unused]] const bool col_multi_phase =
         !tile_bank || REDUCE_DIM != ReduceDim::REDUCE_COL ||
-        ckernel::math::math_fidelity_schedule<MATH_FIDELITY>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math)).phase_count > 1;
+        ckernel::math::math_fidelity_schedule<MATH_FIDELITY>(static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst))
+                .phase_count > 1;
     // Isolate mocks: one data valid per data tile on that path (full 4-face tile, no MxFp4_2x data)
     [[maybe_unused]] const std::uint32_t data_valids = col_multi_phase && static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_A &&
                                                                static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_B &&
@@ -67,9 +69,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         const bool data_2x = data_format == DataFormat::MxFp4_2x_A || data_format == DataFormat::MxFp4_2x_B;
         if constexpr (tile_bank && REDUCE_DIM == ReduceDim::REDUCE_COL)
         {
-            // The full-tile test of llk_unpack_AB_reduce_init
-            const bool full_tile = tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_A.face_r_dim == FACE_R_DIM && FACE_R_DIM == 2 * MATH_ROWS;
-            if (full_tile && col_multi_phase)
+            // The LLK checks the tile shape and MxFp4_2x data on both threads
+            if (col_multi_phase)
             {
                 _llk_unpack_reduce_init_<POOL_TYPE, REDUCE_DIM, tile_bank>(bfd_a, bfd_b, tensor_shape_A, INPUT_NUM_TILES_IN_BLOCK, data_2x /*clear_data_src*/);
             }
@@ -146,10 +147,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr bool tile_bank =
         REDUCE_TILE_BANK && (reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>() || (REDUCE_DIM == ReduceDim::REDUCE_COL && POOL_TYPE != PoolType::MAX)) &&
         is_fp32_dest_acc_en && (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4) && MATH_ROWS == 8;
-    // Column takes the tile bank only with more than one fidelity phase, as _reduce_col_tile_bank_ does for the same formats
+    // Column takes the tile bank only with more than one fidelity phase for the data (SrcA) and scaler (SrcB) formats, as the llk_api does
+    // (reduce_col_tile_bank); both threads decide it from the same two formats
     [[maybe_unused]] const bool col_multi_phase =
         !tile_bank || REDUCE_DIM != ReduceDim::REDUCE_COL ||
-        ckernel::math::math_fidelity_schedule<MATH_FIDELITY>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math)).phase_count > 1;
+        ckernel::math::math_fidelity_schedule<MATH_FIDELITY>(static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst))
+                .phase_count > 1;
     // Isolate mocks: one data valid per data tile on that path (full 4-face tile, no MxFp4_2x data)
     [[maybe_unused]] const std::uint32_t data_valids = col_multi_phase && static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_A &&
                                                                static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_B &&
@@ -172,10 +175,31 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
         }
 
-        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
+        // A Column tile-bank build programs SrcA and SrcB with the formats the unpacker writes, as the llk_api does, so narrow data with a wide
+        // scaler gets its own fidelity schedule; every other build keeps the math format for both
+        if constexpr (tile_bank && REDUCE_DIM == ReduceDim::REDUCE_COL)
+        {
+            const auto src_a_format = static_cast<DataFormat>(formats.unpack_A_dst);
+            const auto src_b_format = static_cast<DataFormat>(formats.unpack_B_dst);
+            _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_a_format, src_b_format);
 
-        _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY, tile_bank>(
-            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape_A);
+            if (col_multi_phase)
+            {
+                _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY, tile_bank>(src_a_format, src_b_format, tensor_shape_A);
+            }
+            else
+            {
+                _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>(src_a_format, src_b_format, tensor_shape_A);
+            }
+        }
+        else
+        {
+            _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
+
+            _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY, tile_bank>(
+                static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape_A);
+        }
+#line 126
         PROFILER_SYNC();
     }
     {

@@ -65,14 +65,17 @@ inline bool _reduce_row_sum_tile_bank_(const TensorShape& tensor_shape, const Da
 /**
  * @brief Whether a REDUCE_COL SUM/AVG with TILE_BANK set takes the tile-bank path: a full 4-face tile of 16-row faces on the 8-row FPU.
  *
+ * The rule depends on the tile shape and MxFp4_2x data only, as the unpacker's rule does (shape and clear_data_src), so a TILE_BANK passed
+ * to both inits always gives the same layout on both threads. A caller that wants the tile bank only for formats with more than one fidelity
+ * phase decides that before it sets TILE_BANK (the walk is also correct with one phase).
+ *
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  * @param src_a_format: SrcA register format of the data; MxFp4_2x data keeps one bank per face, as the unpacker does for clear_data_src.
- * @param fidelity: Resolved source-format phase schedule; one phase keeps the face-major path: the pool order would not change, only the data valid count.
  */
-inline bool _reduce_col_tile_bank_(const TensorShape& tensor_shape, const DataFormat src_a_format, const MathFidelitySchedule fidelity)
+inline bool _reduce_col_tile_bank_(const TensorShape& tensor_shape, const DataFormat src_a_format)
 {
     return FACE_R_DIM == 2 * ELTWISE_MATH_ROWS && tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM &&
-           src_a_format != DataFormat::MxFp4_2x_A && src_a_format != DataFormat::MxFp4_2x_B && fidelity.phase_count > 1;
+           src_a_format != DataFormat::MxFp4_2x_A && src_a_format != DataFormat::MxFp4_2x_B;
 }
 
 /**
@@ -360,9 +363,11 @@ inline void _llk_math_reduce_col_mop_config_(const MathFidelitySchedule fidelity
         // Each phase pools both faces of a face pair (f0 then f1, later f2 then f3), so two pools into the same Dest rows are two
         // GAPOOLs apart (face-major had one); only the tile's last pool releases SrcA.
         const std::uint32_t phase_count = fidelity.phase_count;
+        // 2 face pairs x 2 GAPOOLs per phase
+        const std::uint32_t replay_len  = 4 * phase_count;
         load_replay_buf(
             0,
-            4 * phase_count,
+            replay_len,
             false,
             0,
             0,
@@ -388,11 +393,9 @@ inline void _llk_math_reduce_col_mop_config_(const MathFidelitySchedule fidelity
                     }
                 }
             });
-        const std::uint32_t pool_tile =
-            TT_OP_REPLAY(0 /*start_idx*/, 4 * phase_count, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        const std::uint32_t pool_tile = TT_OP_REPLAY(0 /*start_idx*/, replay_len, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        // The 3-argument constructor also sets both last-loop instructions to pool_tile
         ckernel_template temp(1 /*outer loop*/, 1 /*inner loop*/, pool_tile);
-        temp.set_last_inner_loop_instr(pool_tile);
-        temp.set_last_outer_loop_instr(pool_tile);
         temp.program_bank0_sw_cntl(instrn_buffer);
         return;
     }
@@ -626,7 +629,7 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
     {
         if constexpr (TILE_BANK && POOL_TYPE != PoolType::MAX)
         {
-            if (_reduce_col_tile_bank_(tensor_shape, src_a_format, fidelity))
+            if (_reduce_col_tile_bank_(tensor_shape, src_a_format))
             {
                 _llk_math_reduce_col_addrmod_<true>(fidelity, tensor_shape);
                 _llk_math_reduce_col_mop_config_<POOL_TYPE, true>(fidelity, tensor_shape);

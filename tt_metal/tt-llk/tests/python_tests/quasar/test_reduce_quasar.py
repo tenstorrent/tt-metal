@@ -259,7 +259,7 @@ def test_reduce_quasar(
     src_A, tile_cnt, _, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_dimensions,
-        stimuli_format_B=formats.input_format,
+        stimuli_format_B=formats.input_format_B,
         input_dimensions_B=tile_dimensions,
         tile_dimensions=tile_dimensions,
     )
@@ -371,7 +371,7 @@ def test_reduce_quasar(
             src_A,
             formats.input_format,
             src_B,
-            formats.input_format,
+            formats.input_format_B,
             formats.output_format,
             tile_count_A=tile_cnt,
             tile_count_B=1,
@@ -432,6 +432,44 @@ def test_reduce_quasar_multi_tile_unpack(
         loop_factor=1,
         unpack_num_tiles=unpack_num_tiles,
         distinct_tile_magnitudes=True,
+    )
+
+
+# Narrow data with a wide scaler (Float16_b data, Float32 scaler), the pair metal takes when a kernel scales Float16_b data by a Float32
+# buffer: the scaler adds the second fidelity phase at HiFi3 and HiFi4 and steps the fidelity counter by 2. Unpack and math decide the
+# Column tile bank from the SrcA and SrcB formats separately (not from the data format alone), so these ids run that decision for a
+# pair where one operand is narrow. Float16_b and Float32 outputs are both paired with the Float32 scaler.
+NARROW_DATA_WIDE_SCALER_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32, DataFormat.Float32),
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=NARROW_DATA_WIDE_SCALER_FORMATS,
+    tile_dimensions=[(32, 32), (16, 32), (32, 16)],
+    reduce_dim=[ReduceDimension.Column],
+    pool_type=[ReducePool.Sum, ReducePool.Average],
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    is_reduce_to_one=[False, True],
+)
+def test_reduce_quasar_narrow_data_wide_scaler(
+    formats, tile_dimensions, reduce_dim, pool_type, math_fidelity, is_reduce_to_one
+):
+    """Column SUM/AVG of Float16_b data with a Float32 scaler in a 32-bit Dest, full and partial tiles, at HiFi2 (one phase),
+    HiFi3 and HiFi4 (two phases)."""
+    test_reduce_quasar(
+        formats,
+        tile_dimensions,
+        DestAccumulation.Yes,
+        reduce_dim,
+        pool_type,
+        math_fidelity,
+        is_reduce_to_one,
+        DEST_SYNC().dest_sync,  # DestSync.Half
+        [PerfRunType.L1_TO_L1],
+        1,
     )
 
 

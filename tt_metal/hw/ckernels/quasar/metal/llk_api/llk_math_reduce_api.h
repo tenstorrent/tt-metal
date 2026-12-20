@@ -58,28 +58,22 @@ inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32
     };
 
     _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(alu_format(srcA_format), alu_format(srcB_format));
-    static constexpr auto low_mantissa = [](const std::uint32_t format) {
-        return format == static_cast<std::uint32_t>(DataFormat::Float16) ||
-               format == static_cast<std::uint32_t>(DataFormat::Tf32) ||
-               format == static_cast<std::uint32_t>(DataFormat::Float32);
-    };
-    // Column needs a low-mantissa format to run more than one phase; a kernel without one keeps the base init code
-    constexpr bool col_low_mantissa = [] {
-        for (std::uint32_t i = 0; i < sizeof(unpack_dst_format) / sizeof(unpack_dst_format[0]); i++) {
-            if (low_mantissa(unpack_dst_format[i])) {
-                return true;
-            }
+    // The same tile_bank and column test as llk_unpack_AB_reduce_init: both threads read the same kernel-wide descriptors
+    constexpr bool tile_bank = reduce_tile_bank_enabled<pool_type, reduce_dim, col_tile_bank>();
+    // The Column bank walk takes its phase count from math_fidelity, the unpack side decides from MATH_FIDELITY
+    static_assert(!col_tile_bank || math_fidelity == MATH_FIDELITY, "col_tile_bank needs math_fidelity equal to MATH_FIDELITY");
+    if constexpr (tile_bank && reduce_dim == ReduceDim::REDUCE_COL) {
+        if (reduce_col_tile_bank(operandA_id, operandB_id)) {
+            _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity, true>(
+                srcA_format, srcB_format, tensor_shape);
+        } else {
+            _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity>(
+                srcA_format, srcB_format, tensor_shape);
         }
-        return false;
-    }();
-    // Must equal the tile_bank of llk_unpack_AB_reduce_init: both threads read the same kernel-wide descriptors
-    constexpr bool tile_bank =
-        (swap_operands ||
-         (col_tile_bank && reduce_dim == ReduceDim::REDUCE_COL && pool_type != PoolType::MAX && col_low_mantissa)) &&
-        DST_ACCUM_MODE &&
-        (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4);
-    _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity, tile_bank>(
-        srcA_format, srcB_format, tensor_shape);
+    } else {
+        _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity, tile_bank>(
+            srcA_format, srcB_format, tensor_shape);
+    }
 }
 
 /**
