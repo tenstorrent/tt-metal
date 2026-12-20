@@ -230,9 +230,12 @@ def _debug_keep(keep, first_pos, R):
 def _sel32() -> bool:
     """NEMOCHONK_MQA_SEL32: exact fp32 top-2048 (sparse_prefill/sel32.py). Default on with the fp8 indexer (its
     prerequisite; default since sel32_t5, 300247b8b2d: keep mask bit-equal to torch, y / caches identical under the
-    32M row cap; sel32_model1: KL vs bf16 selection mean 1.17e-3), off with NEMOCHONK_MQA_FP8IDX=0; =0 off, =1 on."""
+    32M row cap; sel32_model1: KL vs bf16 selection mean 1.17e-3), off with NEMOCHONK_MQA_FP8IDX=0; =0 off, =1 on.
+    OPT-IN again for the release: as served (KV pool clamped to its 8208-block floor, ~1.0 GiB per chip left after
+    decode traces, fragmented), select() hit a DRAM OOM on a 32K prompt's last 8K chunk (rc_final at 28cfccbdbc3,
+    02:53Z: 128 MB buffer, largest free block 8 MB per bank). Back on by default only after a served-config run."""
     v = os.environ.get("NEMOCHONK_MQA_SEL32")
-    return C.IDX_FP8 if v is None else v != "0"
+    return False if v is None else (v != "0" and C.IDX_FP8)
 
 
 def _sel32_keep(w, hq, qI, kI, first_pos):
