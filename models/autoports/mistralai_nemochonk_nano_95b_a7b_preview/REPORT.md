@@ -1,4 +1,4 @@
-STATUS: current item: resume check at the release (full vs chunked prefill past the 2048-key selection, SEL32 default vs off; resume_rel at 8443b7ab31e) | started 2026-12-20T13:05Z | next: REPORT final (budget ends 14:20Z) | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
+STATUS: current item: none (release final; budget ends 14:20Z) | started 2026-12-20T13:15Z | next: none: everything left is listed under Not done | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -117,6 +117,10 @@ final_prefill at 100095d274a, 12:00Z: release defaults (SEL32 off, per-row prefi
   - the eval scores (5).
 - SEL32 (exact fp32 top-2048 selection in prefill) vs the default bf16 selection: KL mean 1.17e-3, top-1 98.75%.
   Default since 93a9d6a3af0 (after rc_cand); the long evals ran with bf16 selection. See Known limits.
+- Resume check at the release (resume_rel2 at 70eb7fdfeb6, 13:13Z; tests/test_model_prefill NEMO_REPEAT=47): a 3,573-token
+  prompt (past the 2048-key selection), full [0,T) vs resumed [0,2501)+[2501,T) at an unaligned split: SEL32 default
+  top-1 equal, KL 1.73e-4 (max logit diff 0.48); SEL32 off KL 4.58e-5 (0.51). Greedy continuation coherent and equal
+  in both. Repeat of the full prefill bit-identical.
 
 ### 5. Evals vs the card (all served at the release path unless noted; card setup: effort max, T 1.0, top_p 1.0, min_p 0.005)
 The long evals (GPQA-198, SWE-100, Terminal-Bench) ran before 93a9d6a3af0, so prefill used bf16 top-2048 selection
