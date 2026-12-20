@@ -134,3 +134,19 @@ class FlashRuntime:
         if trace and service is None and self.sink is not None:
             for layer in range(40):
                 ready(layer)
+
+    def kv_migration_stages(self, kv_cache, first_layer_idx, num_layers):
+        from models.demos.common.prefill.runners.migration import KvCacheStage
+
+        self._bound(kv_cache)
+        if (first_layer_idx, num_layers) != (0, 40):
+            raise ValueError("SC1 has one stage for all 40 logical layers")
+        return [KvCacheStage(t.buffer_address(), 0, 40) for t in kv_cache.buffers]
+
+    def build_kv_chunk_table(self, kv_cache, path, *, first_layer_idx=0, num_my_layers=None, stage_layouts=None):
+        self._bound(kv_cache)
+        if first_layer_idx or num_my_layers not in (None, 40):
+            raise ValueError("Expected one complete SC1 stage")
+        table = kv_cache.address_table(stage_layouts)
+        ttnn.experimental.disaggregation.export_to_protobuf_file(table, str(path))
+        return str(path)

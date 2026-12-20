@@ -87,3 +87,33 @@ def test_runtime_sequence(monkeypatch, traced):
         else:
             assert calls[2:] == [entry for event in expected for entry in ("sync", event)] + ["sync"]
         assert cache.state.ends[slot] == end // 64 * 64
+
+
+def test_runner_selection(tmp_path, monkeypatch, expect_error):
+    from dataclasses import replace
+
+    from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
+
+    adapter = get_adapter("deepseek_v41_flash_d_p")
+    monkeypatch.setenv("SC1_CACHE", str(tmp_path))
+    monkeypatch.setenv("PREFILL_HF_MODEL", str(tmp_path))
+    params = PrefillRunParams(
+        mesh_shape=(8, 4),
+        num_layers=40,
+        first_layer_idx=0,
+        is_first_rank=True,
+        is_last_rank=True,
+        max_seq_len=61440,
+        chunk_size=5120,
+        num_users=2,
+        capacity_factor=1,
+        num_links=2,
+        gate_mode_name="DEVICE_FP32",
+        kv_only_last_layer=False,
+        weight_cache_path=adapter.weight_cache_path((8, 4)),
+    )
+    runtime = adapter.build_runtime(mesh_device=None, hf_config=None, params=params)
+    assert runtime.config.weight_cache_path == runtime.root == tmp_path
+    for bad in (dict(num_layers=21), dict(forward_chunks=2), dict(chunk_size=4096), dict(mesh_shape=(32, 1))):
+        with expect_error(ValueError, "Flash SC1"):
+            adapter.build_runtime(mesh_device=None, hf_config=None, params=replace(params, **bad))

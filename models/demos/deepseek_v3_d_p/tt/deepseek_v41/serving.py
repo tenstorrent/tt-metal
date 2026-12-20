@@ -6,12 +6,13 @@
 import socket
 
 import ttnn
+from models.demos.common.prefill.adapter import KvCaches
 
 from .attention import run_workers
 from .schedule import RECORDS, SlotState
 
 
-def address_table(mesh, bases, banks, slots, max_seq_len):
+def address_table(mesh, bases, banks, slots, max_seq_len, stage_layouts=None):
     """Map the five record sets to their interleaved DRAM pages on one Galaxy."""
     D = ttnn.experimental.disaggregation
     configs = {}
@@ -27,8 +28,19 @@ def address_table(mesh, bases, banks, slots, max_seq_len):
         configs[records.name] = cfg
     table = D.KvChunkAddressTable(configs)
     devices = [mesh.get_fabric_node_id(ttnn.MeshCoordinate(*divmod(i, 4))) for i in range(32)]
+    host = socket.gethostname()
+    if stage_layouts is not None:
+        for layout, base in zip(stage_layouts, bases, strict=True):
+            if len(layout) != 1:
+                raise ValueError("Expected a single rank per configuration")
+            st = layout[0]
+            if (st["first_layer"], st["count"], st["base_addr"], st["num_banks"]) != (0, 40, base, banks):
+                raise ValueError("Layout does not match the resident Flash cache")
+        st = stage_layouts[0][0]
+        host = f"host-{st['host_tag']:08x}"
+        devices = [node for row in st["fnids"] for node in row]
     for device in devices:
-        table.set_fabric_node_host(device, host_name=socket.gethostname())
+        table.set_fabric_node_host(device, host_name=host)
     groups = {i: table.add_device_group([node]) for i, node in enumerate(devices)}
     groups[None] = table.add_device_group(devices)
     for cid, (base, records) in enumerate(zip(bases, RECORDS, strict=True)):
@@ -46,7 +58,7 @@ def address_table(mesh, bases, banks, slots, max_seq_len):
     return table
 
 
-class ServedCache:
+class ServedCache(KvCaches):
     """Own the persistent export storage separately from attention scratch.
 
     Keep this object alive while any reader holds an address table. Publish
@@ -69,9 +81,11 @@ class ServedCache:
             for r in RECORDS
         ]
 
-    def address_table(self):
+    def address_table(self, stage_layouts=None):
         banks = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM).num_banks
-        return address_table(self.mesh, [t.buffer_address() for t in self.buffers], banks, self.slots, self.max_seq_len)
+        return address_table(
+            self.mesh, [t.buffer_address() for t in self.buffers], banks, self.slots, self.max_seq_len, stage_layouts
+        )
 
     def _write(self, cid, layer, metadata, src, scale=None):
         r = RECORDS[cid]

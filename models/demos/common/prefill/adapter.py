@@ -416,6 +416,7 @@ ADAPTER_PATHS = {
     "minimax_m3": "models.demos.minimax_m3.tt.runners.adapters.minimax_m3:MiniMaxM3PrefillAdapter",
     # Mistral Large 4: DSA MLA + MoE on the GLM-5.3 path; config hand-built.
     "mistral_large_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4:MistralLarge4Adapter",
+    "deepseek_v41_flash_d_p": "models.demos.deepseek_v3_d_p.tt.deepseek_v41.adapter:FlashAdapter",
 }
 
 _ADAPTER_INSTANCES: dict = {}
