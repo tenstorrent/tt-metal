@@ -1329,6 +1329,7 @@ def test_multidevice_tp8_prefetch_native_load_and_relayout(monkeypatch):
     warned = []
     monkeypatch.setattr(prefetch, "_warn_once", lambda key, msg: warned.append((key, msg)))
     monkeypatch.setattr(prefetch, "_ensure_started", lambda d: None)
+
     def _forbid_relayout(*args, **kwargs):
         raise AssertionError("unexpected relayout")
 
@@ -1452,8 +1453,7 @@ def test_gpt_oss_120b_tp8_projection_prefetch_coverage(monkeypatch):
         return {
             name
             for name, (shape, dtype, grouped) in projections.items()
-            if prefetch.weight_memory_config_for_load(dev_1x8, shape, dtype, grouped=grouped)
-            != ttnn.DRAM_MEMORY_CONFIG
+            if prefetch.weight_memory_config_for_load(dev_1x8, shape, dtype, grouped=grouped) != ttnn.DRAM_MEMORY_CONFIG
         }
 
     # 2-node grid (2x1): all 6 decoder-layer projections prefetch (lm_head exceeds 1 MiB ring by 32 KiB).
