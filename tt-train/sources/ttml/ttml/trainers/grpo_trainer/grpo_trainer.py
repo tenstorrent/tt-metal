@@ -1410,7 +1410,8 @@ class GRPOTrainer:
         surr = ttml.ops.binary.min(surr1, surr2)
 
         # Per-completion normalised weight: w[i,t] = mask[i,t] / max(sum_t(mask[i,t]), 1)
-        mask_val = mask.get_value()
+        # Use FP32 so BF16 rounding does not change the token count or reciprocal.
+        mask_val = mask.get_value(ttml.autograd.PreferredPrecision.FULL)
         tokens_per_completion = ttnn.maximum(ttnn.sum(mask_val, dim=1, keepdim=True), 1.0)
         weight_tt = ttml.autograd.create_tensor(ttnn.div(mask_val, tokens_per_completion), requires_grad=False)
 
