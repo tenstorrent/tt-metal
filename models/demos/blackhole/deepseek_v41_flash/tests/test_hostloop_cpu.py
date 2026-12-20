@@ -199,3 +199,90 @@ def test_switch_file(tmp_path, monkeypatch, flags):
     sw.write_bytes(b"0")
     monkeypatch.setitem(HLP._SW, "t", -1.0)
     assert not HLP.on("TABLE")
+
+
+def test_prefeed_copy_traces(monkeypatch):
+    """PREFEED's copy traces (SpecRunner.pf_capture / pf_upload / release, ttnn stubbed): one trace per (B2 pack of the source runner,
+    prepared runner); pf_upload replays the pair's trace, runs the eager program for a pair without one; a runner's release frees the
+    traces it is the source of and only those."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import spec_model as SM
+
+    log = []
+    ids = iter(range(100, 1000))
+    cap = {
+        "on": False,
+        "cache": set(),
+    }  # (a program cache: a program first seen inside a capture fails, as on the device)
+
+    def begin(md, cq_id=0):
+        cap["on"] = True
+        log.append("begin")
+        return next(ids)
+
+    def end(md, tid, cq_id=0):
+        cap["on"] = False
+        log.append(("end", tid))
+
+    def copy(ctrl, pack, params, U, n, U_src):
+        key = (U_src, U, n)
+        if cap["on"] and key not in cap["cache"]:
+            raise RuntimeError("Cannot load new binaries during trace capture")
+        cap["cache"].add(key)
+        log.append(("eager", id(pack)) if not cap["on"] else ("captured", id(pack)))
+
+    monkeypatch.setattr(SM.ttnn, "begin_trace_capture", begin, raising=False)
+    monkeypatch.setattr(SM.ttnn, "end_trace_capture", end, raising=False)
+    monkeypatch.setattr(SM.ttnn, "synchronize_device", lambda md: None, raising=False)
+    monkeypatch.setattr(
+        SM.ttnn, "execute_trace", lambda md, tid, cq_id=0, blocking=False: log.append(("exec", tid)), raising=False
+    )
+    monkeypatch.setattr(SM.ttnn, "release_trace", lambda md, tid: log.append(("release", tid)), raising=False)
+    monkeypatch.setattr(SM.ttnn, "copy_host_to_device_tensor", lambda h, d: log.append("write"), raising=False)
+    monkeypatch.setattr(SM.ttnn, "from_torch", lambda t, **k: object(), raising=False)
+    monkeypatch.setattr(SM.ttnn, "ShardTensor2dMesh", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(HLP, "prefeed_ok", lambda *a, **k: True)
+    monkeypatch.setattr(HLP, "prefeed_copy", copy)
+    m = types.SimpleNamespace(log=print)
+
+    def runner(k, U):
+        r = SM.SpecRunner.__new__(SM.SpecRunner)
+        r.m, r.md, r.k, r.n, r.U, r.rows, r.cols, r.B, r.split_tail = m, None, k, k + 1, U, 4, 8, 4 * U, True
+        r.log = lambda s: None
+        r.dec = types.SimpleNamespace(ctrl=types.SimpleNamespace(shape=(4 * U * (k + 1), 32)))
+        r.pf_params = object()
+        r.tr = {None: {"pack_b2": object()}, 1024: {"pack_b2": object(), "pack_b2m": object()}}
+        return r
+
+    r3, r5, r1 = runner(3, 4), runner(5, 4), runner(3, 1)
+    m._pf_runners = [r3, r5]
+    r3.pf_capture()
+    r5.pf_capture()
+    assert len(m._pf_tids) == 3 * 2 * 2
+    m._pf_runners.append(
+        r1
+    )  # (a bucket runner prepared and captured later: no program of its pairs compiled beforehand)
+    r1.pf_capture()
+    tids = m._pf_tids
+    assert (
+        len(tids) == 12 + 3 * 3 + 2 * 3
+    )  # (+ r1's packs into all three, + r3's / r5's packs into r1; every pair warmed first)
+    pk = r3.tr[1024]["pack_b2m"]
+    X, base, params = (
+        torch.zeros(16, 6, dtype=torch.long),
+        torch.zeros(16, dtype=torch.long),
+        torch.zeros(16, 2, dtype=torch.int32),
+    )
+    log.clear()
+    r5.pf_upload(X, base, params, pk, 4, src_runner=r3)
+    assert ("exec", tids[(id(pk), id(r5), id(r3))]) in log and not any(
+        isinstance(e, tuple) and e[0] == "eager" for e in log
+    )
+    log.clear()
+    other = object()
+    r5.pf_upload(X, base, params, other, 4, src_runner=r3)
+    assert ("eager", id(other)) in log
+    r3.release = SM.SpecRunner.release.__get__(r3)
+    log.clear()
+    r3.release()
+    rel = [e[1] for e in log if isinstance(e, tuple) and e[0] == "release"]
+    assert len(rel) == 9 and all(k[2] != id(r3) for k in tids) and len(tids) == 18

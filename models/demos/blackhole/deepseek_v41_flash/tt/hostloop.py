@@ -9,8 +9,16 @@ Each is bit-exact (same values on the device, same tokens) and default off.
     DSV41_HOSTLOOP_TABLE=1     the host page table is kept between uploads; a user's row is rebuilt only when its page list changed
     DSV41_HOSTLOOP_FILL=1      the drafts go into the verify block with one indexed copy per draft count instead of one per row
     DSV41_HOSTLOOP_PARSE=1     the drafter's read-back (drafts | confidences of every mesh row) is unpacked with numpy views instead of torch ops
+    DSV41_HOSTLOOP_PREFEED=1   the next block's ctrl is written before the host waits for B2 (every k the lazy offer can choose, the drafts
+                               copied on the device from B2's pack), and part 0 is enqueued right after the k choice (DESIGN 6.3 a)
+    DSV41_HOSTLOOP_KLAG=1      (with PREFEED) k chosen at decode_forward entry from the last confidences already read: one block, part 0
+                               enqueued before the wait; changes the k sequence (DESIGN 6.3 b)
     DSV41_HOSTLOOP_VPRE=1      the verify block's rows (tokens, positions, force, spec2 counts) are written with one indexed copy each instead
                                of one torch op per row, the lazy valid counts trimmed inline, and the drafts go in as with FILL
+    DSV41_HOSTLOOP_PREFEED_KS=last|all   feed only the k chosen last round (default; another choice takes the stock path) or every k
+    DSV41_HOSTLOOP_PREFEED_CHECK=N       every N-th fed round, read the device's block back and compare it with the host's (log line)
+    DSV41_HOSTLOOP_SWITCH_SET=a,b        the switch file below drives only these flags (the others keep their env value)
+    DSV41_HOSTLOOP_SWITCH_M=f            the switch file of the model's flags only (the plugin reads DSV41_HOSTLOOP_SWITCH alone)
     DSV41_HOSTLOOP_SWITCH=f    a file whose first byte switches all of them at run time ('1' on, else off; re-read at most every 0.5 s; the
                                env values while it is missing): an in-boot served A/B on one server
 """
@@ -18,13 +26,23 @@ Each is bit-exact (same values on the device, same tokens) and default off.
 import os
 import time
 
-_ENV = {k: os.environ.get(f"DSV41_HOSTLOOP_{k}", "0") == "1" for k in ("PREWAIT", "TABLE", "FILL", "PARSE", "VPRE")}
+_ENV = {
+    k: os.environ.get(f"DSV41_HOSTLOOP_{k}", "0") == "1"
+    for k in ("PREWAIT", "TABLE", "FILL", "PARSE", "VPRE", "PREFEED", "KLAG")
+}
 _SW = {"t": -1.0, "v": None}
 
 
+def switch_file():
+    return os.environ.get("DSV41_HOSTLOOP_SWITCH_M") or os.environ.get("DSV41_HOSTLOOP_SWITCH")
+
+
 def on(name):
-    sw = os.environ.get("DSV41_HOSTLOOP_SWITCH")
-    if sw:
+    sw = switch_file()
+    sset = os.environ.get("DSV41_HOSTLOOP_SWITCH_SET")
+    if sset and name not in sset.split(","):
+        sw = None
+    if sw and name != "KLAG":  # (KLAG changes the k sequence: env only, never switched on by the A/B file)
         t = time.monotonic()
         if t - _SW["t"] > 0.5:
             _SW["t"] = t
@@ -100,3 +118,86 @@ def prewait_ensure(gen, tokens, start_pos):
     n = int(tokens.shape[1])
     m.pool.ensure(full + n, lookahead=n + 16)
     return True
+
+
+def prefeed_params(rows_src, rows_dst, m, U_src, U_dst):
+    """Per target user of one mesh row, what the device-side draft copy of the prefeed (DESIGN 7) needs: [U_dst, 2] int32 = (index of the
+    user in the drafter's pack row, drafts to copy); m = 0 leaves the row's token columns as uploaded. ``rows_src`` / ``rows_dst``: the
+    local user of each live user in the previous round's runner / this round's runner (same order), ``m``: its valid drafts.
+    """
+    import torch
+
+    p = torch.zeros(U_dst, 2, dtype=torch.int32)
+    for s_, d_, k_ in zip(rows_src, rows_dst, m):
+        if not (0 <= int(s_) < U_src and 0 <= int(d_) < U_dst):
+            raise ValueError(f"prefeed row ({s_}, {d_}) outside the runners ({U_src}, {U_dst})")
+        p[int(d_)] = torch.tensor([int(s_), int(k_)], dtype=torch.int32)
+    return p
+
+
+def prefeed_ref(ctrl, pack, params, n, U_src, block=5):
+    """Torch reference of the device-side draft copy of ONE mesh row: ``ctrl`` [U_dst * n, cols] int32 (as uploaded before the drafter
+    ended: column 0 = the plugin's tokens, clamped, placeholders in the draft columns), ``pack`` [1, >= block * U_src] int32 = the drafter's
+    read-back row (draft j of user u at j * U_src + u), ``params`` [U_dst, 2] (prefeed_params). -> the ctrl the host path uploads today:
+    ctrl[u * n + j, 0] = pack[(j - 1) * U_src + src(u)] for 1 <= j <= min(m(u), n - 1)."""
+    out = ctrl.clone()
+    for u in range(params.shape[0]):
+        src, m = int(params[u, 0]), int(params[u, 1])
+        for j in range(1, min(m, n - 1) + 1):
+            out[u * n + j, 0] = pack[0, (j - 1) * U_src + src]
+    return out
+
+
+def prefeed_ok(ctrl, pack, params, U_dst, n, U_src, block=5):
+    """True where ``prefeed_copy`` takes the operands: 4-byte ROW_MAJOR interleaved tensors, ctrl / params one row per page with
+    ctrl >= U_dst * n rows, the pack one page holding >= block * U_src elements."""
+    import ttnn
+
+    def rm(t):
+        return (
+            t is not None
+            and t.layout == ttnn.ROW_MAJOR_LAYOUT
+            and not t.memory_config().is_sharded()
+            and t.dtype in (ttnn.int32, ttnn.uint32)
+            and int(t.buffer_page_size()) % 4 == 0
+        )
+
+    return (
+        rm(ctrl)
+        and rm(pack)
+        and rm(params)
+        and int(ctrl.shape[0]) >= U_dst * n
+        and int(ctrl.buffer_page_size()) == 4 * int(ctrl.shape[-1])
+        and int(params.shape[0]) >= U_dst
+        and int(params.buffer_page_size()) == 4 * int(params.shape[-1])
+        and int(pack.buffer_page_size()) // 4 >= block * U_src
+    )
+
+
+def prefeed_copy(ctrl, pack, params, U_dst, n, U_src):
+    """DSV41_HOSTLOOP_PREFEED's device program (draft_kernels/prefeed.cpp), every device of the mesh on its own shards: the drafts of
+    ``pack`` into column 0 of ``ctrl`` as ``params`` says (prefeed_ref). In place, nothing allocated; enqueue behind the drafter on CQ 0.
+    """
+    import ttnn
+    from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as DF
+
+    slot = lambda t: -(-int(t.buffer_aligned_page_size()) // 64) * 64  # noqa: E731
+    cslot, pslot, kslot = slot(ctrl), slot(params), slot(pack)
+    core_set = DF._crs([(0, 0)])
+    ct = [0, int(U_dst), int(n), int(U_src), cslot, pslot, kslot]
+    io = [ctrl, pack, params]
+    for t in io:
+        ct += DF._acc(t)
+    kern = DF._kernel(
+        f"{DF.KDIR}/prefeed.cpp",
+        core_set,
+        ct,
+        ttnn.RuntimeArgs(),
+        ttnn.ReaderConfigDescriptor(),
+        [t.buffer_address() for t in io],
+    )
+    cbs = [DF._cb(core_set, 0, 1, kslot + U_dst * pslot + U_dst * n * cslot, ttnn.uint32)]
+    prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = DF._hash(0xD17, tuple(ct))
+    ttnn.generic_op(io, prog)
+    return ctrl

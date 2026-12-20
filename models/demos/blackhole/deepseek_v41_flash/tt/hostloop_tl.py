@@ -55,6 +55,8 @@ def mark(k):
     if k == "p0x":
         if "ev" in _T and "tw" in _T and all(a in _T and b in _T for a, b, _ in TSEG):
             rec = {nm: _T[b] - _T[a] for a, b, nm in TSEG}
+            if "pt" in _T:  # (optional split of "tail": the read-back parse, then note_round / k choice)
+                rec["parse"] = _T["pt"] - _T["ev"]
             rec["waited"] = _T["ev"] - _T["tw"] > WAIT_S
             rec["exposed"] = _T["p0x"] - _T["ev"]
             _TR.append(rec)
@@ -164,6 +166,9 @@ def _report_tail():
                 for _, _, nm in TSEG
             )
         )
+    wp = [1e3 * r["parse"] for r in w if "parse" in r]
+    if wp:
+        msg += f"; of tail, read-back parse {sum(wp) / len(wp):.3f}/{_pct(wp, 0.5):.3f}"
     nw = [1e3 * r["exposed"] for r in trs if not r["waited"]]
     if nw:
         msg += f"; not waited ({len(nw)}): event -> part 0 mean {sum(nw) / len(nw):.3f} ms (+ the unknown time B2 was already done)"

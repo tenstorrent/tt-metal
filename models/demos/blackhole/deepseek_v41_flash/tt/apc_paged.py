@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from models.demos.blackhole.deepseek_v41_flash.tt import srv292 as SRV
+
 CHUNK = 512
 PAGE = 128
 
@@ -1426,7 +1428,7 @@ class ApcPagedHook:
 
     def plan_hit(self, request_id, tokens, num_tokens, max_hit=None, mm=None, salt=b"", finished_ids=()):
         """-> (hit_tokens, row). ``tokens``: the prompt token ids; ``mm``: opaque multimodal info for ``key_tokens_fn`` (``[(offset, length, identifier)]`` of the request's images (DSV41_APC_IMG_KEYS) or None)."""
-        if os.environ.get("DSV41_PFINT_PREHASH_DROP", "0") == "1" and request_id is not None:
+        if request_id is not None and (os.environ.get("DSV41_PFINT_PREHASH_DROP", "0") == "1" or SRV.prehash_on()):
             # (the plan is made now: its queued prehash would only run later for nothing, and every shadow pass walks the queue)
             from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
 
