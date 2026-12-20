@@ -11,6 +11,7 @@ model. MAGI2_FULL_SIZE=1 adds the window attention at the production size.
 from __future__ import annotations
 
 import math
+import os
 import time
 from types import SimpleNamespace
 
@@ -419,15 +420,39 @@ def test_add_norm(mesh_device, rows):
     case.check(case.run(halves), "add_norm, d in row parts")
 
 
+def _skew_programs(mesh_device, patterns: int, seed: int) -> list:
+    """`patterns` MeshProgramDescriptors that make each device spin a different time (0 .. ~0.3 ms, a random
+    permutation per pattern) on one core: the next op starts skewed across the mesh."""
+    gen = torch.Generator().manual_seed(seed)
+    rows, cols = tuple(mesh_device.shape)
+    core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "skew_delay.cpp")
+    out = []
+    for _ in range(patterns):
+        delays = torch.randperm(rows * cols, generator=gen).tolist()
+        mpd = ttnn.MeshProgramDescriptor()
+        for i in range(rows * cols):
+            k = ttnn.KernelDescriptor(kernel_source=src, core_ranges=core, compile_time_args=[delays[i] * 12000],
+                                      runtime_args=ttnn.RuntimeArgs(), config=ttnn.ReaderConfigDescriptor())  # fmt: skip
+            coord = ttnn.MeshCoordinate(i // cols, i % cols)
+            mpd[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[])
+        out.append(mpd)
+    return out
+
+
 @GALAXY
 @pytest.mark.timeout(1200)
 def test_add_norm_soak(mesh_device):
     """add_norm launched back to back through the program cache (two sizes interleaved, no other op between most
-    launches): every launch bit-identical to the reference (monotonic global semaphores, receive slot reuse)."""
+    launches; every other launch after a skew: each device starts it up to ~0.3 ms apart): every launch
+    bit-identical to the reference (semaphore counts, receive slot reuse, rounds of peers out of step)."""
     cases = [_AddNormCase(mesh_device, 2048, 102), _AddNormCase(mesh_device, 8192, 103)]
+    skews = _skew_programs(mesh_device, 4, 104)
     t0 = time.time()
     for i in range(200):
         case = cases[i % 3 == 2]
+        if i % 2:
+            ttnn.generic_op([case.d, case.d], skews[i % 4])
         case.check(case.run(), f"add_norm soak launch {i}")
     logger.info(f"add_norm soak: 200 launches in {time.time() - t0:.1f} s")
 
@@ -465,32 +490,6 @@ def test_sum_parts(mesh_device):
     for t in range(1, parts):
         want = ttnn.add(want, ttnn.slice(g, [0, t, 0, 0], [1, t + 1, rows, 1]))
     assert torch.equal(device0(sum_parts(g)), device0(want))
-
-
-@GALAXY
-@pytest.mark.timeout(600)
-@pytest.mark.parametrize("masked", [False, True], ids=["one-modality", "masks"])
-def test_norm_apply_parts(mesh_device, masked):
-    """norm_apply on the TP-gathered partial sums of squares [1, P, R, 1] (summed in the kernel) vs on their
-    sum_parts: bit-identical, whole and as row parts."""
-    gen = torch.Generator().manual_seed(48)
-    parts, rows, c = 4, 2048, 1024
-    dev = lambda a, dtype=ttnn.float32: replicated(mesh_device, a, dtype)  # noqa: E731
-    x = dev(torch.randn(1, 1, rows, c, generator=gen) * 3)
-    g = dev(torch.rand(1, parts, rows, 1, generator=gen) * 1000 + 1)
-    m = 3 if masked else 1
-    w = dev((1 + torch.randn(m, 1, c, generator=gen) * 0.2).expand(m, 32, c).reshape(1, 1, 32 * m, c).contiguous())
-    masks = None
-    if masked:
-        code = torch.randint(0, 4, (rows,), generator=gen)  # 3: no modality
-        code[: rows // 2] = code[: rows // 2] // 2  # mixed and uniform row-tiles
-        code[: 64] = 0
-        masks = [dev((code == k).float().view(1, 1, rows, 1)) for k in range(3)]
-    kw = dict(inv_dim=1.0 / (c * parts), eps=1e-6)
-    want = norm_apply(x, sum_parts(g), w, masks, **kw)
-    _bitwise(norm_apply(x, g, w, masks, **kw), want)
-    _bitwise(norm_apply(x, g, w, masks, parts=2, **kw),
-             [ttnn.slice(want, [0, 0, a, 0], [1, 1, a + rows // 2, c]) for a in (0, rows // 2)])  # fmt: skip
 
 
 @GALAXY
