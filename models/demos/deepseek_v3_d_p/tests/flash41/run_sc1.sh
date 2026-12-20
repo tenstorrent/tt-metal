@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Run one SC1 item from the root of the integration checkout. Never reuse results.
 set -euo pipefail
-if [[ $# != 3 || ! $1 =~ ^(regression|timing)$ || ! $2 =~ ^(eager|trace)$ ]]; then
-    echo "Usage: $0 regression|timing eager|trace NEW_RESULT_DIR" >&2
+if [[ $# != 3 || ! $1 =~ ^(regression|timing|workload)$ || ! $2 =~ ^(eager|trace)$ ]]; then
+    echo "Usage: $0 regression|timing|workload eager|trace NEW_RESULT_DIR" >&2
     exit 2
 fi
 : "${DSV41_HF:?set Flash checkpoint}" "${SC1_CACHE:?set prepared cache}" "${DSV41_GOLDEN_CHUNK:?set reference chunk_10}"
@@ -15,6 +15,13 @@ if [[ -n ${TT_METAL_MOCK_CLUSTER_DESC_PATH:-} ]]; then
 fi
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" TT_METAL_HOME="$PWD" HF_HUB_OFFLINE=1
 export FLASH_SC1_REQUIRED=1 PYTHONUNBUFFERED=1 TT_METAL_TRACE_ALLOC_TRACKING=1
+if [[ $1 == workload ]]; then
+    case ${FLASH_SC1_WORKLOAD:-} in
+        fresh|turns|resumed|sustained|limit) ;;
+        *) echo "Set FLASH_SC1_WORKLOAD to fresh, turns, resumed, sustained or limit" >&2; exit 2 ;;
+    esac
+    test -r "$DSV41_GOLDEN_CHUNK/../../s524288_c2048_o0/metadata.json"
+fi
 tests=models/demos/deepseek_v3_d_p/tests
 item="$tests/test_flash41_sc1.py::test_stage_${1}[blackhole-mesh_device0-device_params0-${2}]"
 mkdir -- "$3"
@@ -38,6 +45,9 @@ cases = ElementTree.parse(sys.argv[1]).findall(".//testcase")
 if len(cases) != 1 or any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
     raise SystemExit("Expected exactly one passing Flash SC1 item")
 PY
+if [[ $1 == workload ]]; then
+    test -s "$out/workload.json"
+fi
 if [[ $1 == timing ]]; then
     python3 models/demos/common/prefill/runners/ci/perf_gate.py "$out/$2.json" --require 1
 fi

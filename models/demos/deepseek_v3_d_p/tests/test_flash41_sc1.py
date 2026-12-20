@@ -50,7 +50,7 @@ def _memory(mesh, phase):
     )
 
 
-def _prepare(mesh, trace, monkeypatch):
+def _prepare(mesh, trace, monkeypatch, capacity=61440):
     root = Path(os.environ["DSV41_HF"])
     check_flash_reference(root)
     monkeypatch.setenv("PREFILL_HF_MODEL", str(root))
@@ -67,7 +67,7 @@ def _prepare(mesh, trace, monkeypatch):
         first_layer_idx=0,
         is_first_rank=True,
         is_last_rank=True,
-        max_seq_len=61440,
+        max_seq_len=capacity,
         chunk_size=CHUNK,
         num_users=2,
         capacity_factor=1,
@@ -102,9 +102,9 @@ class _Sink(LayerCompletionSink):
         self.events.append((perf_counter_ns(), layer_start, layer_end, slot_id, pos_start, pos_end))
 
 
-def _payload(mesh, prompt, slot, start, end):
+def _payload(mesh, prompt, slot, start, end, capacity=61440):
     c = PrefillChunk(slot, start, end)
-    ids, meta, _ = _request(mesh, c, 0, prompt=prompt, capacity=61440)
+    ids, meta, _ = _request(mesh, c, 0, prompt=prompt, capacity=capacity)
     return c, ids, meta
 
 
@@ -241,5 +241,52 @@ def test_stage_timing(mesh_device, trace, monkeypatch):
                 flush=True,
             )
         report(samples, os.getenv("FLASH_SC1_METRICS_DIR"), trace)
+    finally:
+        runtime.release_trace()
+
+
+@pytest.mark.skipif(not os.getenv("FLASH_SC1_WORKLOAD"), reason="Select one explicit SC1 workload")
+def test_stage_workload(mesh_device, trace, monkeypatch):
+    """Measure turn accounting and context length separately from the golden regression."""
+    from models.demos.deepseek_v3_d_p.tests.flash41.scenarios import account, plan, summarize
+
+    name = os.environ["FLASH_SC1_WORKLOAD"]
+    out = Path(os.environ["FLASH_SC1_METRICS_DIR"])
+    capacity, requests = plan(name)
+    records = list(account(capacity, requests))
+    path = Path(os.environ["DSV41_GOLDEN_CHUNK"]).parents[1] / "s524288_c2048_o0" / "metadata.json"
+    ids = torch.tensor(json.loads(path.read_text())["token_ids"])
+    assert len(ids) == 524288
+    if name == "limit":
+        ids = ids.repeat(2)
+    prompts = [ids, ids.flip(0)]
+    runtime, cache, _, _ = _prepare(mesh_device, trace, monkeypatch, capacity)
+    try:
+        sink = _Sink()
+        runtime.set_layer_completion_sink(sink)
+        payloads = [_payload(mesh_device, prompts[s], s, a, b, capacity) for s, a, b in requests]
+        samples = []
+        for run in range(7):
+            times = []
+            for j, payload in enumerate(payloads):
+                times.append(_send(runtime, cache, sink, run * len(requests) + j, payload))
+            summary = summarize(records, times)
+            if run >= 2:
+                samples.append(summary)
+            print(
+                f"[SC1] {name} {'warmup' if run<2 else 'sample'} {run} "
+                f"TTFS_ms={summary['ttfs_ms']:.3f} useful_tokens_per_s={summary['tokens_per_s']:.2f}",
+                flush=True,
+            )
+        result = dict(
+            name=name,
+            trace=trace,
+            capacity=capacity,
+            source=path.parent.name,
+            repeated_prompt=name == "limit",
+            samples=samples,
+        )
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "workload.json").write_text(json.dumps(result, allow_nan=False) + "\n")
     finally:
         runtime.release_trace()
