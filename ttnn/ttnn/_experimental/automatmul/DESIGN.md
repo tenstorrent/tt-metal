@@ -14684,7 +14684,7 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   as whole slots, as BANDS).
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
 
-### 2.92 NAT21 open items: the row gather's hang root-caused (not landed), the row writes' door term, to_layout's two modes (NAT21, 2026-12-19)
+### 2.96 NAT21 open items: the row gather's hang root-caused (not landed), the row writes' door term, to_layout's two modes (NAT21, 2026-12-19)
 
 **NAT21-3, the row gather hang: root cause.** NAT19's row assembly (amm_rm.h block_gather, branch tcheda/automatmul-nat20
 c1908545880; never on the head) finds its block row as `bi = m0 / rows_t` with `m0 = tile0 / NF` and `tile0` the writer's
@@ -14710,8 +14710,18 @@ carries that door's traffic plus the west cores' traffic to the column-9 door of
 (dt_up) and 190 of 120 (m2048's chunk) -> 3.09 / 3.17 cycles a request a door against 3.26 / 3.52 measured; on NoC0 the
 busiest link (column 0, south) gives 5.0 (scratchpad/nat21/link.py). The deciding probe: the same dt_up row-major plan
 with its writers on NoC0 (tr 0) and NoC1 (tr 1): the link term predicts 5.0 vs 3.09 cycles a request, the bank term the
-same rate. The residual 5-10 % above the link: the parking-lot shares (noc::rr_shares) at the column's merges. Until the
-probe, the priced term stays (it lands within 8 % and orders every measured cell right).
+same rate. The residual 5-10 % above the link: the parking-lot shares (noc::rr_shares) at the column's merges. Probes
+(NoC0 writers, the same 64 B strips): Galaxy 296670 m2048 1-chunk pc 7,11 tr 0 (120 writers) and 297321 m256 2D_TR=0
+pcm 1 pcn 12 (88 writers) hold 2.57-2.73 cycles a request a door with most writers at their own issue (10.3 k / 11.2 k
+cycles a tile row = 352 / 384 requests x 29): NoC0's doors are not saturated there and serve faster than NoC1's 3.26
+(dt_up, saturated, starved east writers). The bank term predicts 3.28 for 296670's NoC0 plan (+24 %: refuted, as GDDR1
+refutes its premise); link.py's NoC0 busiest link (5.0) is refuted too (its NoC0 routes / door endpoints are not the
+hardware's). So the 64 B row writes' door rate is a NoC1 cost: the busiest link into the column-0 door (3.09 / 3.17
+against 3.26 / 3.52) plus the parking-lot shares; on NoC0 the writers' issue binds. (297321's dt_up under 2D_TR=0 took the
+tiled route, so it has no NoC0 saturation point.) The replacement price (open, NAT21-1): rm_door_rows_cycles = the
+writer NoC's term (NoC1: noc::route's busiest door-column link, two flits a 64 B request; NoC0: none beyond
+wr_door_cyc), rm_bank_conflict_ns removed; it moves no measured order (natw, landed in §2.82 "Landing (b)", writes
+pcn-wide segments where both terms are below the bursts). Until then the priced term stays.
 
 **NAT21-2, to_layout's two modes.** The tiled route's ttnn.to_layout after our op measured 62.6 or 117.9 us on m2048
 inside one run (ABBA records 556.1 / 500.8 for the chain) and 27.4 or 62.2 us on dt_up across runs; to_layout alone and
@@ -18622,7 +18632,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   documented), or the request-side link into a door column (busiest link 3.09 / 3.17 cycles a request on NoC1). The
   term is applied only through rm_door_rows_cycles (1D / 2D); BANDS / ROWS keep rm_door_seg_cycles (ROWS: one region
   per core, so its 64 B perm writes are likely under-priced the same way).
-- **NAT21-3 (closed 2026-12-19 by §2.92: root cause = absolute block-row index in a chunk; not landed). Was: NAT19's row assembly (RM_GATHER, branch tcheda/automatmul-nat20 /
+- **NAT21-3 (closed 2026-12-19 by §2.96: root cause = absolute block-row index in a chunk; not landed). Was: NAT19's row assembly (RM_GATHER, branch tcheda/automatmul-nat20 /
   nat19) hangs on the chunked rm_m2048 plan** (Galaxy 296517 / 296592 / 296670, every attempt; one-chunk plans run),
   is slower where it runs, and its free-side plant (RM_GPLANT=2) is not caught by the race harness. Not landed; the
   cause (chunk 1's row offset 896 against the owner map d % nbx, or the semaphore count across chunks) is open.
