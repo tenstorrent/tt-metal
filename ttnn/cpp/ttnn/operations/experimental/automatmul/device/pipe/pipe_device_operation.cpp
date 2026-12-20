@@ -321,6 +321,9 @@ ProgramDescriptor build_descriptor(
         } else if (debug::get("PIPE_GKORD") == std::optional<std::string>("1")) {
             k0.defines.emplace_back("AMM_IN0_KORD", "1");  // GCB6 A/B hook: the K-order gather reads shard 0 first
         }
+        if (p.in0_pace) {  // GCB7: the paced gather (ring order direct, or GMC's sender), behind pipe_in1's landings
+            k0.defines.emplace_back("AMM_IN0_PACE", std::to_string(p.in0_pace));
+        }
     } else {
         k0.kernel_source = attrs.kernel_dir + "/pipe_in0.cpp";
         k0.compile_time_args = {s.in0_tr ? raw_id(attrs) : kIn0,
@@ -373,6 +376,9 @@ ProgramDescriptor build_descriptor(
     }
     if (debug::get("PIPE_ZACK") == std::optional<std::string>("1")) {  // GCB6 probe hook: landing / ack timestamps
         k1.defines.emplace_back("AMM_PIPE_ZACK", "1");
+    }
+    if (s.form == PipeForm::Gather && p.in0_pace) {  // GCB7: the landed count for the paced gather
+        k1.defines.emplace_back("AMM_IN0_PACE", std::to_string(p.in0_pace));
     }
     if (!s.out_sharded) {
         k1.defines.emplace_back("AMM_PIPE_OUT_IL", "1");
@@ -549,6 +555,10 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
         spec.semaphores.push_back(SemaphoreSpec{.unique_id = SemaphoreSpecName{fmt::format("in0_ready{}", g)},
                                                 .target_nodes = wk});
     }
+    const bool pace = s.form == PipeForm::Gather && attrs.plan.in0_pace != 0;  // GCB7: pipe_in1 -> gcb_in0, per core
+    if (pace) {
+        spec.semaphores.push_back(SemaphoreSpec{.unique_id = SemaphoreSpecName{"pace"}, .target_nodes = wk});
+    }
     const bool spill = attrs.plan.spill != 0 || s.bias;
     for (uint32_t ki = 0; ki < 3; ++ki) {
         const auto& k = pd.kernels[ki];
@@ -573,12 +583,20 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
                     .semaphore_spec_name = SemaphoreSpecName{fmt::format("in0_ready{}", g)},
                     .accessor_name = fmt::format("in0_ready{}", g)});
             }
+            if (pace) {
+                ks.semaphore_bindings.push_back(
+                    SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"pace"}, .accessor_name = "pace"});
+            }
         } else if (ki == kKin1) {
             ks.dfb_bindings = {DFBBinding{.dfb_spec_name = DFBSpecName{"in1"}, .accessor_name = "in1",
                                           .endpoint_type = DFBEndpointType::PRODUCER},
                                DFBBinding{.dfb_spec_name = DFBSpecName{"out"}, .accessor_name = "out",
                                           .endpoint_type = DFBEndpointType::CONSUMER}};
             ks.advanced_options.prefetcher_pipe_bindings = {{.pipe_parameter_names = names, .accessor_name = "in1"}};
+            if (pace) {
+                ks.semaphore_bindings.push_back(
+                    SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"pace"}, .accessor_name = "pace"});
+            }
             if (s.bias) {
                 ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"bias"}, .accessor_name = "bias",
                                                      .endpoint_type = DFBEndpointType::PRODUCER});
@@ -1035,6 +1053,12 @@ Tensor pipe_matmul(
     }
     // a generic unary op (KEY:UNARY:..., the package's form of an activation tt-metal does not fuse) keeps its key
     s.epi.act = hw::is_unary_key(key) ? key : hw::act_variant(key, s.epi.odt, act_exact);
+    if (const auto m = debug::get("PIPE_PACE"); m.has_value()) {  // GCB7 A/B hook: the paced gather (0 never, N forced)
+        s.force_pace = std::stoi(*m);
+        if (s.force_pace < 0 || s.force_pace > 64) {
+            refuse("PIPE_PACE is 0 (never) or the blocks the gather reads ahead (1 .. 64)");
+        }
+    }
     if (const auto m = debug::get("PIPE_GMC"); m.has_value()) {  // GCB6 A/B hook: gather_in0 K order's multicast
         s.force_gmc = *m == "1" ? 1 : 0;
     }
@@ -1114,7 +1138,7 @@ Tensor pipe_matmul(
                        uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows), uint64_t(s.in0_stream),
                        uint64_t(s.in0_tr), uint64_t(s.rpb), uint64_t(attrs.plan.in0_direct), uint64_t(s.n_rects), uint64_t(attrs.plan.in0_win),
                        uint64_t(attrs.plan.in0_mcg), uint64_t(s.mc_hops),
-                       uint64_t(attrs.plan.in0_gmc), uint64_t(s.snd_link_b), uint64_t(s.dram_spb), uint64_t(s.dram_nps)}) {
+                       uint64_t(attrs.plan.in0_gmc), uint64_t(s.snd_link_b), uint64_t(s.dram_spb), uint64_t(s.dram_nps), uint64_t(attrs.plan.in0_pace)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {
