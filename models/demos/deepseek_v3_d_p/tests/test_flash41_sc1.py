@@ -113,13 +113,13 @@ def _send(runtime, cache, sink, request, payload):
     sink.events.clear()
     submit = perf_counter_ns()
     runtime.prefill_chunk(
-        ttnn.to_device(ids, runtime.mesh_device),
+        ids,
         cache,
         slot_id=c.slot_id,
         actual_start=c.actual_start,
         actual_end=c.actual_end,
         request_id=request,
-        metadata_msg=ttnn.to_device(meta, runtime.mesh_device),
+        metadata_msg=meta,
     )
     assert [r[1:] for r in sink.events] == [(i, i + 1, c.slot_id, c.actual_start, c.actual_end) for i in range(40)]
     return submit, [row[0] for row in sink.events]
@@ -177,53 +177,105 @@ class _Reader:
             yield first
 
 
+def _short_turns(runtime, cache, ids, reader, sink):
+    """Compare published state after split prompts with one-shot inputs in the other slot."""
+
+    def send(slot, start, end, prompt):
+        payload = _payload(runtime.mesh_device, prompt, slot, start, end)
+        _send(runtime, cache, sink, 0, payload)
+
+    def fingerprint(slot, end):
+        result = {}
+        for cid, r in enumerate(RECORDS):
+            for layer in r.layers:
+                if r.snapshot and layer >= 20:
+                    continue
+                pages = reader.read(cid, layer, slot, 0, 128 if r.snapshot else end)
+                result[cid, layer] = hashlib.sha256(b"".join(pages)).digest()
+        return result
+
+    def compare(label, want, got):
+        changed = [k for k in want if got.get(k) != want[k]]
+        if changed:
+            pytest.fail(f"{label} changed cache records {changed[:10]}")
+
+    other = ids.flip(0)
+    send(0, 0, 32, ids)
+    send(1, 0, CHUNK, other)
+    full = fingerprint(1, CHUNK)
+    send(0, 32, 79, ids)
+    first = fingerprint(0, 64)
+    send(1, CHUNK, CHUNK + 1, other)
+    compare("No new complete block", full, fingerprint(1, CHUNK))
+    compare("Other slot update", first, fingerprint(0, 64))
+    send(1, 0, 80, ids)
+    compare("One-shot 80", first, fingerprint(1, 64))
+    send(0, 0, 32, ids)
+    send(0, 32, 80, ids)
+    compare("Split 80", first, fingerprint(0, 64))
+    # Restore the original case on the other slot without changing the graph.
+    send(1, 0, 32, ids)
+    send(1, 32, 79, ids)
+    compare("Split 79 in other slot", first, fingerprint(1, 64))
+    print("[SC1] short turns matched 9 requests, 360 acknowledgements, both slots", flush=True)
+
+
+def _regression(runtime, cache, ids, golden, tmp_path):
+    mesh_device = runtime.mesh_device
+    reader = _Reader(cache, tmp_path)
+    drift = json.loads((golden / "drift-s56320.json").read_text())
+    sink = _Sink()
+    runtime.set_layer_completion_sink(sink)
+    _short_turns(runtime, cache, ids, reader, sink)
+    natural = [(0, a, a + CHUNK) for a in range(0, len(ids), CHUNK)]
+    interleaved = [natural[0], (1, 0, 2536), natural[1], (1, 2496, 6072), *natural[2:], (1, 0, 31)]
+    prior = {}
+    issues = []
+    for req, (slot, start, end) in enumerate(interleaved + natural):
+        payload = _payload(mesh_device, ids.flip(0) if slot else ids, slot, start, end)
+        _send(runtime, cache, sink, req, payload)
+        repeat = req >= len(interleaved)
+        for cid, r in enumerate(RECORDS):
+            for layer in r.layers:
+                if r.snapshot and layer >= 20:
+                    continue
+                lo, hi = (0, 128) if r.snapshot else (start, end // 64 * 64)
+                if lo >= hi:
+                    continue
+                raw = b"".join(reader.read(cid, layer, slot, lo, hi))
+                if slot:
+                    continue
+                key = (cid, layer, start)
+                digest = hashlib.sha256(raw).digest()
+                if repeat:
+                    if prior[key] != digest:
+                        issues.append(f"Replay changed {key}")
+                    continue
+                prior[key] = digest
+                if r.snapshot and end not in (51200, 56320):
+                    continue
+                kind = "window_kv" if r.snapshot else "index_k" if r.row_bytes == 192 else "compress_kv"
+                got = _decode(raw, kind == "index_k")
+                issues.extend(_check(golden, drift, layer, kind, got, start // r.ratio, end // r.ratio))
+        print(f"[SC1] request {req} slot {slot} [{start},{end}) 40 acks issues {len(issues)}", flush=True)
+    if issues:
+        pytest.fail("\n".join(issues[:30]))
+
+
 def test_stage_regression(mesh_device, trace, monkeypatch, tmp_path):
     runtime, cache, ids, golden = _prepare(mesh_device, trace, monkeypatch)
     try:
-        reader = _Reader(cache, tmp_path)
-        drift = json.loads((golden / "drift-s56320.json").read_text())
-        sink = _Sink()
-        runtime.set_layer_completion_sink(sink)
-        natural = [(0, a, a + CHUNK) for a in range(0, len(ids), CHUNK)]
-        interleaved = [natural[0], (1, 0, 2536), natural[1], (1, 2496, 6072), *natural[2:], (1, 0, 31)]
-        prior = {}
-        issues = []
-        for req, (slot, start, end) in enumerate(interleaved + natural):
-            payload = _payload(mesh_device, ids.flip(0) if slot else ids, slot, start, end)
-            _send(runtime, cache, sink, req, payload)
-            repeat = req >= len(interleaved)
-            for cid, r in enumerate(RECORDS):
-                for layer in r.layers:
-                    if r.snapshot and layer >= 20:
-                        continue
-                    lo, hi = (0, 128) if r.snapshot else (start, end // 64 * 64)
-                    if lo >= hi:
-                        continue
-                    raw = b"".join(reader.read(cid, layer, slot, lo, hi))
-                    if slot:
-                        continue
-                    key = (cid, layer, start)
-                    digest = hashlib.sha256(raw).digest()
-                    if repeat:
-                        if prior[key] != digest:
-                            issues.append(f"Replay changed {key}")
-                        continue
-                    prior[key] = digest
-                    if r.snapshot and end not in (51200, 56320):
-                        continue
-                    kind = "window_kv" if r.snapshot else "index_k" if r.row_bytes == 192 else "compress_kv"
-                    got = _decode(raw, kind == "index_k")
-                    issues.extend(_check(golden, drift, layer, kind, got, start // r.ratio, end // r.ratio))
-            print(f"[SC1] request {req} slot {slot} [{start},{end}) 40 acks issues {len(issues)}", flush=True)
-        if issues:
-            pytest.fail("\n".join(issues[:30]))
+        _regression(runtime, cache, ids, golden, tmp_path)
     finally:
         runtime.release_trace()
 
 
-def test_stage_timing(mesh_device, trace, monkeypatch):
-    runtime, cache, ids, _ = _prepare(mesh_device, trace, monkeypatch)
+def test_stage_timing(mesh_device, trace, monkeypatch, tmp_path):
+    runtime, cache, ids, golden = _prepare(mesh_device, trace, monkeypatch)
     try:
+        # Optional same-instance validation before both warm-up prompts.
+        if os.environ.get("FLASH_SC1_PRECHECK") == "1":
+            _regression(runtime, cache, ids, golden, tmp_path)
         sink = _Sink()
         runtime.set_layer_completion_sink(sink)
         prompts = [_payload(mesh_device, ids, 0, a, a + CHUNK) for a in range(0, len(ids), CHUNK)]

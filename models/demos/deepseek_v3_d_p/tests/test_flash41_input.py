@@ -111,3 +111,62 @@ def test_flash41_input(mesh_device):
             replay(first, 0)
     finally:
         ttnn.release_trace(mesh, trace)
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [dict(l1_small_size=24576, trace_region_size=32 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+    indirect=True,
+)
+def test_flash41_retained_page(mesh_device):
+    """One replay graph joins a pending half-block without changing the wire record."""
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import SlotState
+
+    mesh = mesh_device
+    stage = FlashInput(mesh, 2, CAPACITY, serving=True)
+    ids, meta, _ = _request(mesh, PrefillChunk(0, 0, CHUNK), 0)
+    ids, meta = ttnn.to_device(ids, mesh), ttnn.to_device(meta, mesh)
+    for _ in range(2):
+        stage(ids, meta)
+    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        stage(ids, meta)
+    finally:
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    try:
+        state = SlotState(2, CAPACITY)
+        history = torch.zeros((2, CAPACITY), dtype=torch.long)
+        plan = [
+            (0, 0, CHUNK),
+            (0, 0, 32),
+            (1, 0, CHUNK),
+            (0, 32, 79),
+            (1, CHUNK, CHUNK + 1),
+            (0, 32, 80),
+            (1, 32, 80),
+            (0, 0, 32),
+            (0, 32, 32 + CHUNK),
+            (1, 0, 96),
+            (0, 5152, 5279),
+            (1, 96, 192),
+            (0, 0, 31),
+            (0, 0, CHUNK),
+        ]
+        for seed, (slot, start, end) in enumerate(plan):
+            c = PrefillChunk(slot, start, end)
+            state.validate(c)
+            new_ids, new_meta, values = _request(mesh, c, seed)
+            ttnn.copy_host_to_device_tensor(new_ids, ids)
+            ttnn.copy_host_to_device_tensor(new_meta, meta)
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            begin = min(start, state.ends[slot])
+            state.commit(c)
+            stop = state.retained[slot]
+            history[slot, start:stop] = values[: stop - start]
+            live = max(begin, state.ends[slot])
+            _check(stage, PrefillChunk(slot, begin, live), history[slot, begin:live].clone(), history)
+            assert torch.equal(_read(meta), torch.tensor([slot, start, end]).expand(32, -1))
+            assert torch.equal(_read(stage.compute_record), torch.tensor([slot, begin, end]).expand(32, -1))
+    finally:
+        ttnn.release_trace(mesh, trace)

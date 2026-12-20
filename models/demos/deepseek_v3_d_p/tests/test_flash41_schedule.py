@@ -44,7 +44,7 @@ def test_interleaved_continuations(expect_error):
     serve(1, 0, 2536)
     serve(0, 5120, 10240)
     with expect_error(ValueError, "Missing window"):
-        serve(1, 2528, 6000)
+        serve(1, 2560, 6000)
     serve(1, 2496, 6072)
     assert slots.ends == [10240, 6016]
     serve(0, 5120, 10240)
@@ -55,6 +55,10 @@ def test_interleaved_continuations(expect_error):
     assert slots.ends == [5376, 0]
     with expect_error(ValueError, "Missing window"):
         serve(1, 32, 64)
+    serve(1, 0, 32)
+    assert slots.ends[1] == 0 and slots.retained[1] == 32
+    serve(1, 32, 79)
+    assert slots.ends[1] == 64 and slots.retained[1] == 64
 
 
 def test_ttnn_address_table():

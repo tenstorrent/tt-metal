@@ -59,6 +59,8 @@ class FlashStage:
 
     def __call__(self, ids, metadata, *, on_ready=None):
         streams, pre, positions, rows = self.front(ids, metadata)
+        # Keep the caller's wire record unchanged for the completion sink.
+        metadata = self.front.input.compute_record
         sliding = self.sliding(positions)
         compressed = self.compressed(positions)
         for layer, (residual, attention, experts) in enumerate(self.blocks):

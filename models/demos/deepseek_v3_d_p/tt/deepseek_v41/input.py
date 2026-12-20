@@ -51,6 +51,10 @@ class FlashInput:
         self.tokens = allocate(1, _LOCAL)
         self.positions = allocate(1, _LOCAL)
         self.preceding = allocate(1, 16)
+        # Raw request bounds remain available for acknowledgements. All
+        # projections instead consume this fixed-address compute record.
+        self.compute_record = allocate(1, 1, 1, 3)
+        self.committed = allocate(num_users, 8)
 
     def __call__(self, ids: ttnn.Tensor, metadata: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
         """Return local embedding IDs, absolute positions (UINT32_MAX for pads) and preceding IDs."""
@@ -60,7 +64,16 @@ class FlashInput:
             if tensor.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
                 raise ValueError("Flash input requires interleaved DRAM buffers")
         groups = ttnn.all_gather(ids, dim=0, cluster_axis=0)
-        tensors = [groups, metadata, self.history, self.tokens, self.positions, self.preceding]
+        tensors = [
+            groups,
+            metadata,
+            self.history,
+            self.tokens,
+            self.positions,
+            self.preceding,
+            self.compute_record,
+            self.committed,
+        ]
         core = ttnn.CoreCoord(0, 0)
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
         scratch = ttnn.CBDescriptor(

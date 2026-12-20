@@ -84,6 +84,15 @@ class FlashRuntime:
             self.trace = None
         self.service = None
 
+    @staticmethod
+    def _stage_input(src, dst):
+        # Producer uploads must target allocations made before capture. A
+        # transient to_device buffer can alias storage used during replay.
+        if ttnn.is_tensor_storage_on_device(src):
+            ttnn.copy(src, dst)
+        else:
+            ttnn.copy_host_to_device_tensor(src, dst)
+
     def prefill_chunk(
         self,
         input_tensor,
@@ -113,8 +122,8 @@ class FlashRuntime:
             )
             ttnn.copy_host_to_device_tensor(host, self.record)
         else:
-            ttnn.copy(metadata_msg, self.record)
-        ttnn.copy(input_tensor, self.ids)
+            self._stage_input(metadata_msg, self.record)
+        self._stage_input(input_tensor, self.ids)
         service = self.service if trace else d2h_service
 
         def ready(layer):

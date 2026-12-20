@@ -16,6 +16,7 @@ def test_stage_order(monkeypatch):
     events = []
     stage = S.FlashStage.__new__(S.FlashStage)
     stage.front = lambda ids, meta: (0, 0, 0, {1: 1, 14: 14})
+    stage.front.input = SimpleNamespace(compute_record=None)
     stage.sliding = lambda positions: False
     stage.compressed = lambda positions: True
 
@@ -55,7 +56,8 @@ def test_stage_order(monkeypatch):
 
 
 @pytest.mark.parametrize("traced", [False, True])
-def test_runtime_sequence(monkeypatch, traced):
+@pytest.mark.parametrize("host", [True, False])
+def test_runtime_sequence(monkeypatch, traced, host):
     calls = []
     cache = SimpleNamespace(state=SlotState(2, 61440))
 
@@ -71,7 +73,10 @@ def test_runtime_sequence(monkeypatch, traced):
     runtime.ids, runtime.record = object(), object()
     if traced:
         runtime.trace = 123
-    monkeypatch.setattr(R.ttnn, "copy", lambda src, dst: calls.append(("copy", src, dst)))
+    monkeypatch.setattr(R.ttnn, "is_tensor_storage_on_device", lambda src: not host)
+    monkeypatch.setattr(
+        R.ttnn, "copy_host_to_device_tensor" if host else "copy", lambda src, dst: calls.append(("copy", src, dst))
+    )
     monkeypatch.setattr(R.ttnn, "synchronize_device", lambda mesh: calls.append("sync"))
     monkeypatch.setattr(R.ttnn, "execute_trace", lambda mesh, trace, **kwargs: calls.append(("trace", trace)))
     runtime.set_layer_completion_sink(

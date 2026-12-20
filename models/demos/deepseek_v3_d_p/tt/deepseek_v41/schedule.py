@@ -57,6 +57,7 @@ class SlotState:
             raise ValueError("Expected whole 5120-token chunks of storage for each slot")
         self.max_seq_len = max_seq_len
         self.ends = [0] * slots
+        self.retained = [0] * slots
         self.oldest = [0] * slots
 
     def validate(self, chunk):
@@ -64,11 +65,12 @@ class SlotState:
             [chunk], chunk_size=CHUNK, forward_chunks=1, num_users=len(self.ends), max_seq_len=self.max_seq_len
         )
         start, slot = chunk.actual_start, chunk.slot_id
-        if start and not self.oldest[slot] <= start <= self.ends[slot]:
+        if start and not self.oldest[slot] <= start <= self.retained[slot]:
             raise ValueError("Missing window history for this slot. Rebuild the prefix from zero.")
 
     def commit(self, chunk):
         slot = chunk.slot_id
         end = chunk.actual_end // 64 * 64
         self.ends[slot] = end
+        self.retained[slot] = chunk.actual_end // 32 * 32
         self.oldest[slot] = max(self.oldest[slot] if chunk.actual_start else 0, end - CHUNK)
