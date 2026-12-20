@@ -200,7 +200,6 @@ inline void _llk_unpack_A_mop_config_(
             if (row_bcast_datacopy_uses_srca(unpack_dst_format))
             {
                 // As in the SCALAR MOP, the zeroed SrcA bank goes before SrcB: a MOVB2D waits only on SrcB, then releases both.
-                // Edit this template instead of programming a second, as the plain path below does; the last op stays unpack_srcb.
                 tmp.set_loop_op0(unpack_srca_set_dvalid);
                 tmp.set_loop_op1(unpack_srcb);
             }
