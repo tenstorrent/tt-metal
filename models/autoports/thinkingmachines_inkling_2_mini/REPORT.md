@@ -1,4 +1,4 @@
-Current item: measure 1M prefill and every decode bucket on real histories | started 2026-12-20 01:25:37 UTC | next: finish SWE-100 reconciliation, then 512K accuracy and full HTTP sweeps | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: compare 512K served adapter and resumed session with FP32 | started 2026-12-20 02:55:12 UTC | next: measure full cold HTTP sweep and all API cases | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2622,3 +2622,5 @@ Use normal-plan medians for all five bucket widths at 128, 4,096, 32,768, 65,536
 Previously 939,049 of the long eval's 993,598 steps required extrapolation. That gave 39.073 ms model and an apparent 4.708 ms gap. With the longer device points the gap is .822 ms. Eliminating the entire .822 ms on steady batches could save ~806 s, or 1.60% of wall time. The larger measured costs are model decode and prefill.
 
 At 32K B1 the repeat on the serving revision took 15.7504 ms (37.50%). At 256K B1 and B16 took 27.6022 and 270.4655 ms (41.34 and 42.11%). The first 262,144 prompt tokens took ~268 s. A linear fit to the 2,048-row chunk times projects 2,536 s for a million tokens before the extra instrumented pass. Budget for both, including capture and per-bucket checks, remains 1.7 h.
+
+**512K accuracy start.** The complete million-token prefill and last-row checks passed. Check 524,749 positions of context with 436 scored reasoning targets against the now complete CPU reference and require cold/resumed equality. Estimate .55 h on frozen 70c002d4a37.
