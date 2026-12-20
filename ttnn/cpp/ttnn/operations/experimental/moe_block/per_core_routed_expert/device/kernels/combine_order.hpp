@@ -58,4 +58,42 @@ struct StepOrder {
     }
 };
 
+// A core's token tiles in the order its combine kernels take them: batch after batch its contiguous share of each
+// batch's UB tiles, or (step order) the groups of StepOrder.
+template <uint32_t R, uint32_t B, uint32_t UB, uint32_t NC, bool STEP>
+class UnitWalk {
+public:
+    using Order = StepOrder<R, B, UB, NC>;
+    UnitWalk(uint32_t me, uint32_t ring_index) : me_(me), ring_index_(ring_index) {
+        count_ = UB / NC + (me < UB % NC ? 1 : 0);
+        start_ = me * (UB / NC) + (me < UB % NC ? me : UB % NC);
+        if constexpr (STEP) {
+            Order::share(me, 0, g_start_, g_count_);
+            g_j_ = g_start_;
+        }
+    }
+
+    uint32_t total() const { return STEP ? Order::total(me_) : B * count_; }
+
+    // the next token tile (global index b * UB + tile within the batch)
+    uint32_t next() {
+        const uint32_t n = issued_++;
+        if constexpr (STEP) {
+            while (g_j_ == g_start_ + g_count_) {
+                ++group_;
+                Order::share(me_, group_, g_start_, g_count_);
+                g_j_ = g_start_;
+            }
+            return Order::unit(ring_index_, group_, g_j_++);
+        } else {
+            return (n / count_) * UB + start_ + n % count_;
+        }
+    }
+
+private:
+    uint32_t me_, ring_index_;
+    uint32_t count_ = 0, start_ = 0;
+    uint32_t issued_ = 0, group_ = 0, g_start_ = 0, g_count_ = 0, g_j_ = 0;
+};
+
 }  // namespace moe_combine_order
