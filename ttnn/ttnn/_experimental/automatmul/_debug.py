@@ -87,6 +87,12 @@ ones this package applies (the ops' arguments):
                       default: both priced, the cheaper taken
   TINY_PKK=p|s|ps      C++ (TINY15, DESIGN.md 2.97 TINY15): PK's in0 sender: p = the next block's prefetch with two slots
                       (AMM_IN0_PF2), s = the bank-major stateful page issue (AMM_IN0_PKST); A / B only
+  PK_DOOR=1           C++ (TINY15, DESIGN.md 2.97 TINY15): PK's (amm) sender priced with TINY13's door share (its block lands
+                      no earlier than its share of the busiest door's il block), as the tt sender (A / B only)
+  PK_D8=1             C++ (TINY15): PK candidates bounded by IL_D_TINY (d = ibw x cdiv(pcn, 8) <= 8) as the th-row 1D (A / B)
+  PK_NBMIN=N          C++ (TINY15): PK candidates with at least N K blocks only (A / B)
+  XP_KEEP=1           C++ (TINY15): the chosen BANDS plan keeps its BANDS-scope price in the cross-mode comparison (no TINY12
+                      re-price; A / B only)
   TINY_K=0            C++ (TINY10 from TINY4, DESIGN.md 2.97): the tiny pair's power per busy cycle read from duty_k
                       instead of its measured duty_k_th points (A / B only)
   1D_TRB8=0           C++: an in-place [N, K] weight (transpose_b) read tile by tile in 1D (the earlier program and price)
@@ -275,7 +281,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
                    "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_RING", "PIPE_RPLANT", "PIPE_RKO", "PIPE_SKIPMM", "PIPE_FASTMM", "PIPE_PACEPOST", "PIPE_NOBLKZ", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
                    "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "2D_ILREQ", "2D_RMU", "CCL_TR", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K",
-                   "TINY_1D", "BANDS_LCORE", "BANDS_NOC1L", "BANDS_SWAP", "TINY_KB", "BANDS_XP", "TINY_PK", "TINY_PKK", "1D_I0ISS",
+                   "TINY_1D", "BANDS_LCORE", "BANDS_NOC1L", "BANDS_SWAP", "TINY_KB", "BANDS_XP", "TINY_PK", "TINY_PKK", "PK_DOOR", "PK_D8", "PK_NBMIN", "XP_KEEP", "1D_I0ISS",
                    "1D_I0BLK", "1D_I0DOOR"})
 
 

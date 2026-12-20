@@ -469,6 +469,10 @@ double i0blk_cyc() {
 // TINY14: debug hook 1D_I0DOOR=2: the share by the door's rounds (the sender's pages at the busiest door, cdiv(p, 8),
 // over one reader's reads at a door, ibw x cdiv(pcn, 8): each core's columns in their own bank when Nt % 8 == 0,
 // TINY10's d) instead of p / q (A / B only)
+// TINY15 (experiment hooks, DESIGN.md 2.97 TINY15): PK_DOOR=1: the door share on PK's (amm) sender too; PK_D8=1: PK
+// candidates bounded by IL_D_TINY as the th-row 1D
+bool pk_door() { return debug::get_or("PK_DOOR", "0") == "1"; }
+bool pk_d8() { return debug::get_or("PK_D8", "0") == "1"; }
 int i0door_mode() {
     const std::string v = debug::get_or("1D_I0DOOR", "1");
     return v == "0" ? 0 : (v == "2" ? 2 : 1);
@@ -1435,10 +1439,13 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
             // Measured (Galaxy 295720, TINY7, M 40 th 8): price / measured 0.99-1.01 at d 8, 0.83-0.88 at d 16-32: the
             // deep block's start-up starvation (TINY9 295973: the laggard's block 0 served behind the others' first two
             // blocks, carried to the end) is not priced (§4 DBK-1), so deeper tiny blocks are not candidates
-            if (kw.th != 32 && !kw.ibw_only && ibw * cdiv(pcn, IL_BANKS) > IL_D_TINY) {
+            if ((kw.th != 32 || (kw.pk && pk_d8())) && !kw.ibw_only && ibw * cdiv(pcn, IL_BANKS) > IL_D_TINY) {
                 continue;
             }
             const int64_t nb = Kt / ibw;
+            if (kw.pk && nb < std::atoi(debug::get_or("PK_NBMIN", "1").c_str())) {
+                continue;  // TINY15 (DESIGN.md 2.97 TINY15): debug hook PK_NBMIN=N, A / B only
+            }
             for (const bool in0 : kw.in0s) {
                 // ns1 2 or 3 for strip weights from 3 blocks on (both priced); an interleaved weight's reader takes 2
                 const std::vector<int64_t> ns1s =
@@ -3415,7 +3422,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // TINY13: the tt sender's block lands no earlier than its share of the busiest door's il block after its issue
         // start (i0door_mode's note)
         const int dmode = i0door_mode();
-        const double wd0 = (ilq && din && !ded && !cfg.in0_amm && cfg.l1b == 0 && dmode != 0)
+        const double wd0 = (ilq && din && !ded && (!cfg.in0_amm || (cfg.pk && pk_door())) && cfg.l1b == 0 && dmode != 0)
                                ? std::min(1.0, dmode == 2 ? double(cdiv(n0, IL_BANKS)) / double(ibw * cdiv(pcn, IL_BANKS))
                                                           : double(n0) / std::max(1.0, il_rq)) *
                                      il_blk

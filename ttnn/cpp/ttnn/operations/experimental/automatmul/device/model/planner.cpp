@@ -94,9 +94,10 @@ bool same_plan(const PlanC& a, const PlanC& b) {
 // TINY12 (DESIGN.md 2.97): a BANDS plan chosen in the BANDS scope (its price there kept as t_bands) re-priced outside it
 // for the comparison against the other modes, where hw::bands_xreprice(its tile height) (th-row tiles): the same plan
 // (P, cs, ks, variant) built afresh, its price and terms replaced. th: the call's (as the walk's builds)
+// TINY15 (DESIGN.md 2.97 TINY15): debug hook XP_KEEP=1: no re-price (the BANDS-scope price crosses), A / B only
 void cross_price(PlanC& c, BandsPlanner& bp, uint32_t M, std::optional<uint32_t> th, bool in_l1, bool out_l1) {
     c.t_bands = c.t_us;
-    if (!hw::bands_scoped() || !hw::bands_xreprice(c.tile_h) || !c.variant) {
+    if (!hw::bands_scoped() || !hw::bands_xreprice(c.tile_h) || !c.variant || debug::get_or("XP_KEEP", "0") == "1") {
         return;
     }
     const auto r = bp.reprice5(M, c.P, th, c.cs, c.ks, in_l1, out_l1, *c.variant);
