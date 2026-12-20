@@ -58,7 +58,7 @@ constexpr uint32_t O_STARTS = get_named_compile_time_arg_val("o_starts");  // it
 constexpr uint32_t O_LISTS = get_named_compile_time_arg_val("o_lists");    // its lists (same)
 constexpr uint32_t O_BEFORE = get_named_compile_time_arg_val("o_before");  // [W] earlier chunks' pairs (from others)
 constexpr uint32_t O_TOTAL = get_named_compile_time_arg_val("o_total");    // [W] all chunks' pairs (from others)
-constexpr uint32_t O_PSLOT = get_named_compile_time_arg_val("o_pslot");    // per pair of the chunk: its slot (uint16)
+constexpr uint32_t O_PSLOT = get_named_compile_time_arg_val("o_pslot");    // the chunk's pairs on local slots
 constexpr uint32_t O_MAP = get_named_compile_time_arg_val("o_map");        // global expert -> local slot (uint16)
 constexpr uint32_t O_TABLE = get_named_compile_time_arg_val("o_table");
 constexpr uint32_t O_IDS = get_named_compile_time_arg_val("o_ids");            // IB id rows
@@ -127,7 +127,9 @@ void kernel_main() {
     uint32_t* counts = LOCAL_MAPS ? local_counts : counts_l1;
     uint32_t* starts = reinterpret_cast<uint32_t*>(base + O_STARTS);
     uint16_t* lists = reinterpret_cast<uint16_t*>(base + O_LISTS);
-    uint16_t* pslot = reinterpret_cast<uint16_t*>(base + O_PSLOT);
+    // the chunk's pairs on a local slot, in row-then-choice order: row offset << 16 | choice << 12 | slot
+    uint32_t* plocal = reinterpret_cast<uint32_t*>(base + O_PSLOT);
+    uint32_t npl = 0;
     uint16_t* slot_of = LOCAL_MAPS ? local_slot_of : reinterpret_cast<uint16_t*>(base + O_MAP);
     const uint32_t* table = reinterpret_cast<const uint32_t*>(base + O_TABLE);
     const uint32_t* before = reinterpret_cast<const uint32_t*>(base + O_BEFORE);
@@ -191,7 +193,6 @@ void kernel_main() {
         }
         noc.async_read_barrier();
         asm volatile("fence" ::: "memory");
-        uint16_t* ps = pslot + (r - row0) * K;
         for (uint32_t i = 0; i < n; ++i) {
             const uint16_t* ids = reinterpret_cast<const uint16_t*>(
                 IDS_FACES ? base + O_IDS + i * 32 : base + O_IDS + i * ROW_STRIDE + ((r + i) % IDS_T % 2) * 32);
@@ -209,9 +210,9 @@ void kernel_main() {
                     s = slot_of[g];
                     if (s != NO_SLOT) {
                         counts[s]++;
+                        plocal[npl++] = ((r - row0 + i) << 16) | (j << 12) | s;
                     }
                 }
-                ps[i * K + j] = s;
             }
         }
     }
@@ -226,17 +227,9 @@ void kernel_main() {
         run[s] = p;
         p += counts[s];
     }
-    for (uint32_t o = 0; o < rows; ++o) {
-        uint32_t ss[K];
-        for (uint32_t j = 0; j < K; ++j) {
-            ss[j] = pslot[o * K + j];
-        }
-        for (uint32_t j = 0; j < K; ++j) {
-            const uint32_t s = ss[j];
-            if (s != NO_SLOT) {
-                lists[run[s]++] = o;
-            }
-        }
+    for (uint32_t p = 0; p < npl; ++p) {
+        const uint32_t e = plocal[p];
+        lists[run[e & 0xFFF]++] = e >> 16;
     }
 
     // ---- barrier over all workers (round 1, 2, ...): what each wrote before it is in place after it
@@ -429,59 +422,56 @@ void kernel_main() {
     for (uint32_t s = 0; s < L; ++s) {
         run[s] = here[s] > 0 ? offset[s] + before[s] : SKIP;
     }
+    // The staging rows hold SKIP everywhere but the current batch's local pairs, which are reset after the batch
+    // has been sent.
     const uint32_t staging = base + O_OUT_ROWS;
-    if constexpr (IDS_FACES) {  // columns K-15 of the staging rows: SKIP, written once
-        for (uint32_t o = 0; o < 32; ++o) {
-            uint32_t* out = reinterpret_cast<uint32_t*>(staging + o * ROW_STRIDE);
-            for (uint32_t j = K; j < 16; ++j) {
-                out[j] = SKIP;
-            }
+    for (uint32_t o = 0; o < 32; ++o) {
+        uint32_t* out = reinterpret_cast<uint32_t*>(staging + o * ROW_STRIDE);
+        for (uint32_t j = 0; j < 16; ++j) {
+            out[j] = SKIP;
         }
     }
-    for (uint32_t o = 0; o < rows; ++o) {
-        if (o % 32 == 0) {
-            noc_async_writes_flushed();  // the previous batch's rows have left the staging rows
+    const auto at = [&](uint32_t e) {
+        return reinterpret_cast<uint32_t*>(staging + ((e >> 16) % 32) * ROW_STRIDE) + ((e >> 12) & 15);
+    };
+    uint32_t p0 = 0, p1 = 0;  // the previous batch's local pairs
+    for (uint32_t b0 = 0; b0 < rows; b0 += 32) {
+        const uint32_t b1 = rows - b0 < 32 ? rows : b0 + 32;
+        noc_async_writes_flushed();  // the previous batch's rows have left the staging rows
+        for (uint32_t p = p0; p < p1; ++p) {
+            *at(plocal[p]) = SKIP;
         }
-        const uint32_t staged = staging + (o % 32) * ROW_STRIDE;
-        uint32_t* out = reinterpret_cast<uint32_t*>(staged);
-        uint32_t ss[K];
-        for (uint32_t j = 0; j < K; ++j) {
-            ss[j] = pslot[o * K + j];
+        p0 = p1;
+        for (; p1 < npl && (plocal[p1] >> 16) < b1; ++p1) {
+            const uint32_t e = plocal[p1];
+            const uint32_t v = run[e & 0xFFF];
+            run[e & 0xFFF] = v == SKIP ? SKIP : v + 1;
+            *at(e) = v;
         }
-        for (uint32_t j = 0; j < K; ++j) {
-            const uint32_t s = ss[j];
-            uint32_t v = SKIP;
-            if (s != NO_SLOT) {
-                v = run[s];
-                run[s] = v == SKIP ? SKIP : v + 1;
-            }
-            out[j] = v;
-        }
-        const uint32_t row = row0 + o;
+        asm volatile("fence" ::: "memory");
         if constexpr (IDS_FACES) {
             // whole tile-aligned batches: rows 0-15 to face 0, 16-31 to face 2 (columns K-15: SKIP)
-            if (o % 32 == 31) {
-                asm volatile("fence" ::: "memory");
-                const uint32_t page = (row / IDS_T) * IDS_T_TILES + (row % IDS_T) / 32;
-                for (uint32_t f = 0; f < 2; ++f) {
-                    noc.async_write(
-                        CoreLocalMem<uint32_t>(staging + f * 1024),
-                        cri_acc,
-                        1024,
-                        {},
-                        {.page_id = page, .offset_bytes = f * 2048});
-                }
+            const uint32_t row = row0 + b0;
+            const uint32_t page = (row / IDS_T) * IDS_T_TILES + (row % IDS_T) / 32;
+            for (uint32_t f = 0; f < 2; ++f) {
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(staging + f * 1024),
+                    cri_acc,
+                    1024,
+                    {},
+                    {.page_id = page, .offset_bytes = f * 2048});
             }
         } else {
-            asm volatile("fence" ::: "memory");
-            const uint32_t t = row % IDS_T;
-            noc.async_write(
-                CoreLocalMem<uint32_t>(staged),
-                cri_acc,
-                K * 4,
-                {},
-                {.page_id = (row / IDS_T) * IDS_T_TILES + t / 32,
-                 .offset_bytes = ((t % 32) / 16) * 2048 + (t % 16) * 64});
+            for (uint32_t o = b0; o < b1; ++o) {
+                const uint32_t row = row0 + o, t = row % IDS_T;
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(staging + (o % 32) * ROW_STRIDE),
+                    cri_acc,
+                    K * 4,
+                    {},
+                    {.page_id = (row / IDS_T) * IDS_T_TILES + t / 32,
+                     .offset_bytes = ((t % 32) / 16) * 2048 + (t % 16) * 64});
+            }
         }
     }
     noc.async_write_barrier();
