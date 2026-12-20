@@ -22,7 +22,13 @@ inline constexpr bool selu_whole_tile = false;
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_selu(uint32_t scale, uint32_t alpha) {
+#ifdef INP_FLOAT32
+    // The fp32 arm's degree-5 expm1 polynomial leaves no LReg to hold scale across the loop ("too few lregs
+    // to hold live values"), so it is loaded per row where it is used.
+    const float scale_val = Converter::as_float(scale);
+#else
     const sfpi::vFloat scale_val = Converter::as_float(scale);
+#endif
     const sfpi::vFloat scale_alpha = Converter::as_float(scale) * Converter::as_float(alpha);
 // unroll 2: with expm1_cw_clamped inlined the loop body is large enough that
 // partial unroll outperforms both full (unroll 8) and no-unroll (~0.8us on WH)
