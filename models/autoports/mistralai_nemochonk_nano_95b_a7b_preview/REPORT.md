@@ -353,19 +353,24 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
 - GDP compute on idle cores at B=16 (~10-15 h, about -0.32 ms/step).
 
 ## Versions
-- Claude Code 2.1.353; model claude-opus-5-5 (lead and stage agents), sonnet for a few survey/support agents.
+- Claude Code 2.1.353; model claude-opus-5-5 (lead and stage agents), sonnet for a few survey/support agents;
+  plugin tt-metal-qb2-model-bringup 0.1.0.
 - Stack as in run_spec.json (agentic-models@d1ec68c6b15c): tt-metal 37178622051a (+21 patches, base tag
   bringup-base 46e245aa0950), vllm-tt-plugin f6fe76b63366 (+11 patches, base 67e1fac9e105), vLLM 0.32.0.
 - This branch: tt-metal `bringup` (local commits after bringup-base, never pushed); plugin checkout at dde6333 (two
   local commits, below).
 - Host qb2-120-p05t03, kernel 7.0.0-44-generic; QB2 4x Blackhole, firmware bundle 19.15.0.0 on all 4 chips.
+- Plugin checkout: bringup-base-2-gdde6333 (8b578be, dde6333 on top of the stack base 67e1fac).
+- Eval tooling: mini-swe-agent 2.4.6 + swebench 4.1.0 (SWE), Harbor 0.29.0 with mini-swe-agent 2.4.6 on the host
+  (Terminal-Bench), GPQA via evals/gpqa_eval.py.
 
 ## What changed outside the model folder
 - tt-metal `models/common/sampling/tt_sampling.py` (+211/-5, all opt-in hooks or card-setup fixes used by this
   model's device sampler): 5a7f4920cf5 device min_p (fp32 cut, per-row offsets); cde5f67830e / bcad671f5b9 unset
   top_k + min_p on device (64 candidates per shard, bound watch); cccbc600de1 / 8a898443583 / 4785088b504 top_p >= 1
   sent as 2.0 (no nucleus cut; the shared sampler cut tokens at top_p = 1.0, a defect: rank-32 draws 0/6400 before);
-  61fb9a03bc9 candidate_stage hook; 863a9f2563b local_topk hook; ad17c3d884f draw hook (opt-in).
+  61fb9a03bc9 candidate_stage hook; 863a9f2563b local_topk hook; ad17c3d884f draw hook (opt-in); 08c4ed5dbaf one
+  all-gather instead of two in the sampler (opt-in, NEMOCHONK_SAMPLER_AG=one).
 - vllm-tt-plugin (local commits on its checkout): 8b578be device min_p capability and deferred structured prefill
   sampling (supports_device_grammar_prefill); dde6333 supports_device_min_p_unset_top_k.
 - tt-metal `tools/triage/inspector_data.py` (fb9e822291a, 25266735913; debugging only, no runtime effect): an
