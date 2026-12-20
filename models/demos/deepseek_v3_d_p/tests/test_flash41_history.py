@@ -95,8 +95,9 @@ def test_history_projection(mesh_device):
     [dict(trace_region_size=128 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
     indirect=True,
 )
-def test_engram_residual(mesh_device):
-    """Replay layer 1 using only the saved attention and FFN outputs as sublayer substitutes."""
+@pytest.mark.parametrize("layers", [(1, 2), (14,)], ids=["first-and-next", "second"])
+def test_engram_residual(mesh_device, layers):
+    """Exercise both Engram blocks and carry the first result through the following block."""
     if not os.getenv("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Requires Flash checkpoint and native last chunk")
     root = Path(os.environ["DSV41_HF"])
@@ -104,7 +105,8 @@ def test_engram_residual(mesh_device):
     d = Path(os.environ["DSV41_GOLDEN_CHUNK"])
     config = json.loads((root / "config.json").read_text())["text_config"]
     mesh = mesh_device
-    op = FlashResidual(mesh, PrefillCheckpoint(root), prefill_roles(config)[1], config)
+    weights = PrefillCheckpoint(root)
+    roles = prefill_roles(config)
 
     def put(t, dtype=ttnn.float32):
         return ttnn.from_torch(
@@ -115,27 +117,37 @@ def test_engram_residual(mesh_device):
             device=mesh,
         )
 
-    with safe_open(d / "layer_01.safetensors", framework="pt") as f:
-        streams, pre = [put(t) for t in f.get_tensor("in").split([20480, 4], dim=-1)]
-        rows = put(f.get_tensor("engram_rows"), ttnn.bfloat8_b)
-        attn = put(f.get_tensor("attn_out"))
-        mlp = put(f.get_tensor("mlp_out"))
-        expected = [f.get_tensor(name) for name in ("attn_in", "ffn_in")]
-        expected.extend(f.get_tensor("out").split([20480, 4], dim=-1))
+    inputs = []
+    expected = []
+    for layer in layers:
+        op = FlashResidual(mesh, weights, roles[layer], config)
+        with safe_open(d / f"layer_{layer:02}.safetensors", framework="pt") as f:
+            if not inputs:
+                initial = [put(t) for t in f.get_tensor("in").split([20480, 4], dim=-1)]
+            rows = put(f.get_tensor("engram_rows"), ttnn.bfloat8_b) if roles[layer].engram else None
+            inputs.append((op, rows, put(f.get_tensor("attn_out")), put(f.get_tensor("mlp_out"))))
+            expected.extend(f.get_tensor(name) for name in ("attn_in", "ffn_in"))
+            expected.extend(f.get_tensor("out").split([20480, 4], dim=-1))
 
     def forward():
         observed = []
 
-        def attention(x):
+        def substitute(x, output):
             observed.append(x)
-            return attn
+            return output
 
-        def ffn(x):
-            observed.append(x)
-            return mlp
-
-        result = op(streams, pre, rows=rows, attention=attention, ffn=ffn)
-        return [*observed, *result]
+        streams, pre = initial
+        for op, rows, attn, mlp in inputs:
+            # Use the preceding device outputs for both the streams and delayed coefficients.
+            streams, pre = op(
+                streams,
+                pre,
+                rows=rows,
+                attention=lambda x, a=attn: substitute(x, a),
+                ffn=lambda x, m=mlp: substitute(x, m),
+            )
+            observed.extend((streams, pre))
+        return observed
 
     for _ in range(2):
         forward()
@@ -157,7 +169,9 @@ def test_engram_residual(mesh_device):
                     continue
                 prior.append(got)
                 relative = (got - target).norm() / target.norm()
-                print(f"[SC1] layer 1 residual output {i}, relative L2 {relative.item()}", flush=True)
+                print(
+                    f"[SC1] layer {layers[i // 4]} residual output {i % 4}, relative L2 {relative.item()}", flush=True
+                )
                 assert relative <= 0.05
     finally:
         ttnn.release_trace(mesh, trace)

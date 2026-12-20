@@ -231,7 +231,9 @@ def _regression(runtime, cache, ids, golden, tmp_path):
     interleaved = [natural[0], (1, 0, 2536), natural[1], (1, 2496, 6072), *natural[2:], (1, 0, 31)]
     prior = {}
     issues = []
-    for req, (slot, start, end) in enumerate(interleaved + natural):
+    # Repeat from position zero so every comparison sees the same published prefix.
+    repeats = 10
+    for req, (slot, start, end) in enumerate(interleaved + natural * repeats):
         payload = _payload(mesh_device, ids.flip(0) if slot else ids, slot, start, end)
         _send(runtime, cache, sink, req, payload)
         repeat = req >= len(interleaved)
@@ -260,6 +262,18 @@ def _regression(runtime, cache, ids, golden, tmp_path):
         print(f"[SC1] request {req} slot {slot} [{start},{end}) 40 acks issues {len(issues)}", flush=True)
     if issues:
         pytest.fail("\n".join(issues[:30]))
+    # Compare separate processes and execution modes without exporting model data.
+    manifest = {f"{cid}/{layer}/{start}": digest.hex() for (cid, layer, start), digest in sorted(prior.items())}
+    data = json.dumps(manifest, sort_keys=True).encode()
+    fingerprint = hashlib.sha256(data).hexdigest()
+    print(f"[SC1] {repeats} identical repeats of {len(manifest)} groups, fingerprint={fingerprint}", flush=True)
+    if directory := os.getenv("FLASH_SC1_METRICS_DIR"):
+        (Path(directory) / "records.json").write_bytes(data)
+    if baseline := os.getenv("FLASH_SC1_COMPARE"):
+        reference = json.loads(Path(baseline).read_text())
+        changed = [k for k in reference.keys() | manifest.keys() if reference.get(k) != manifest.get(k)]
+        if changed:
+            pytest.fail(f"Cross-run mismatch in {len(changed)} groups, first differences {sorted(changed)[:10]}")
 
 
 def test_stage_regression(mesh_device, trace, monkeypatch, tmp_path):
