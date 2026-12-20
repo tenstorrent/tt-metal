@@ -1495,7 +1495,7 @@ def test_demo_text(
     avg_time_to_first_token = total_inference_prefill_time / global_batch_size
 
     # Average decode time per batch iteration
-    has_decode_timings = iteration > 1 and num_tokens_generated_decode[0] > 1
+    has_decode_timings = num_tokens_generated_decode[0] > 1  # These metrics describe the first repeat batch
     avg_decode_iteration_time = (
         total_inference_decode_time / (num_tokens_generated_decode[0] - 1) if has_decode_timings else 0
     )
