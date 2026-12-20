@@ -8976,8 +8976,10 @@ def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stac
 
     The root conftest's device fixture sets device.cache_entries_counter = CacheEntriesCounter(device), a reference
     cycle, so the closed device's program cache is freed only by a later collection, which can run while a capture is
-    active. ttnn.add's program has circular buffers, so freeing it tracks their deallocation on a device the capture
-    hasn't seen, and the capture used to read that closed device's allocator and segfault.
+    active. masked_bincount's program has circular buffers, so freeing it tracks their deallocation on a device the
+    capture hasn't seen, and the capture used to read that closed device's allocator and segfault. The op stays legacy
+    on Wormhole and Blackhole (only its Quasar copy is Metal 2.0). A Metal 2.0 program, such as ttnn.add's, holds
+    dataflow buffers instead, and freeing those isn't tracked.
 
     Under pytest the session keeps the device's MetalContext, so the per-chip Device objects outlive the close and the
     capture reads a closed device, not a freed one.
@@ -8992,9 +8994,12 @@ def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stac
         try:
             device.cache_entries_counter = CacheEntriesCounter(device)
             counter = weakref.ref(device.cache_entries_counter)
-            a = ttnn.from_torch(torch.rand((32, 32), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
-            b = ttnn.add(a, a)
-            del a, b
+            indices = ttnn.from_torch(
+                torch.zeros((128, 4), dtype=torch.int32), dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device
+            )
+            mask = ttnn.from_torch(torch.zeros((1, 128), dtype=torch.int32), dtype=ttnn.int32, device=device)
+            counts = ttnn.experimental.deepseek_prefill.masked_bincount(indices, mask, 128, 4)
+            del indices, mask, counts
         finally:
             ttnn.close_device(device)
         del device
