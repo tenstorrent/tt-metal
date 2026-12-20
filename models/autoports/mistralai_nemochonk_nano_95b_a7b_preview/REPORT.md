@@ -1,13 +1,15 @@
-STATUS: current item: rc_cand served check of SEL32 pieces + FAST + AR_SEMS=rs (25262d06128; long, api, gpqa10; hard end 14:05Z) | started 2026-12-20T12:03Z | next: flag decision, REPORT final, hours/cost refresh (budget ends 14:20Z) | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
+STATUS: current item: rc_release served check of the release commit 93a9d6a3af0 with no env flags (bench, long, api, gpqa10; hard end 14:05Z) | started 2026-12-20T12:32Z | next: served table at the release commit, hours/cost, REPORT final (budget ends 14:20Z) | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
 Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.json).
 
-## Outcomes at the release config (44ac37d56ea and later REPORT-only commits; every default set)
+## Outcomes at the release config (93a9d6a3af0 and later REPORT-only commits; every default set)
 Release config: fused decode programs for every layer; MQA decode fused at B=1 and interim at B=16 (fused B=16 hung in
-serving, opt-in); MoE EPB16=2 with RED2/UPUSH/W2UP_STAGE; prefill sparse MQA with bf16 selection (SEL32 opt-in after
-a served OOM); KCHUNK above 128K keys; per-row prefill (batched prefill opt-in); device sampling with min_p; prefix
+serving, opt-in); MoE EPB16=2 with RED2/UPUSH/W2UP_STAGE; prefill sparse MQA with exact fp32 top-2048 selection (SEL32 in
+row pieces + FAST) and fixed-semaphore reduce_scatter (AR_SEMS=rs), defaults since 93a9d6a3af0 after the served run
+rc_cand (until then bf16 selection: every long eval and the prefill table below ran with it; decode is unaffected,
+both flags are prefill-only); KCHUNK above 128K keys; per-row prefill (batched prefill opt-in); device sampling with min_p; prefix
 caching with GDP snapshots; serve.sh defaults (max context 1048576, decode buckets 1 and 16, KV pool 8208 blocks).
 
 ### 1. Decode (final_speed, 03:30Z; DRAM util = bytes per chip per step / 512 GB/s / step time)
@@ -106,7 +108,7 @@ final_prefill at 100095d274a, 12:00Z: release defaults (SEL32 off, per-row prefi
   - long positions to 1M (bucket tests KL max 0.0065);
   - the eval scores (5).
 - SEL32 (exact fp32 top-2048 selection in prefill) vs the default bf16 selection: KL mean 1.17e-3, top-1 98.75%.
-  Opt-in; see Known limits.
+  Default since 93a9d6a3af0 (after rc_cand); the long evals ran with bf16 selection. See Known limits.
 
 ### 5. Evals vs the card (all served at the release path unless noted; card setup: effort max, T 1.0, top_p 1.0, min_p 0.005)
 | eval | ours | 95% CI | card / reference | setup differences |
@@ -174,7 +176,9 @@ final_prefill at 100095d274a, 12:00Z: release defaults (SEL32 off, per-row prefi
 - **Endgame (12-20)**: the release keeps the path every long eval ran on (44ac37d56ea defaults). Fixes that passed
   their own checks but no long eval (batched prefill, SEL32 pieces + FAST, AR_SEMS=rs, fused B=16 MQA) stay opt-in.
   The exceptions are those rc_cand clears in serving (32K/128K prompts, 22 API tests, GPQA-10). Why: an unserved
-  default change late in the run is how rc_final died (02:53Z, SEL32 OOM at 32K).
+  default change late in the run is how rc_final died (02:53Z, SEL32 OOM at 32K). rc_cand passed (12:30Z), so SEL32
+  pieces + FAST and AR_SEMS=rs became defaults (93a9d6a3af0); rc_release then served that commit with no env flags.
+  Kept for accuracy (exact selection as the checkpoint specifies) and L1_SMALL margin, at +8% TTFT at 32K.
 - **Terminal-Bench as a seeded subset** (24 tasks, seed 41, 4 concurrent, hard deadline) rather than the first N
   tasks: the subset is unbiased and the deadline keeps budget for the final measurements. It yielded only 4
   finished trials (mean 192 agent minutes each), too few to compare with the card; reported with task counts.
@@ -298,7 +302,8 @@ ends inside the reasoning, or the stop string occurs inside it. None is a defect
 | 12-19 14:14 | fad8742fa3f (rc_served4) | 12/22 | same |
 | 12-19 17:06 | ab3f596efeb (rc_served5) | 12/22 | same |
 | 12-19 21:13 | 245c657479b (rc_served6) | 12/22 | same |
-| 12-20 ~11:35 | rc_cand (release HEAD) | RC_CAND_API_PENDING | |
+| 12-20 12:13 | rc_cand (25262d06128 + SEL32, FAST, AR_SEMS=rs by env = the 93a9d6a3af0 defaults) | 12/22 | same (all 10 empty `content`) |
+| 12-20 ~13:00 | rc_release (93a9d6a3af0, no env flags) | RC_RELEASE_API_PENDING | |
 Every failure in every row is the waived empty-`content` class below (checked case by case; 14:19 had one more
 penalties case with an empty baseline).
 
@@ -374,17 +379,18 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Known limits (release config; updated 12-20 ~12:00Z)
-- **Exact fp32 top-2048 selection in prefill (SEL32) state: SEL32_STATE_PENDING.** The default prefill selects on bf16
-  indexer scores (KL vs SEL32 mean 1.17e-3, top-1 98.75%). Every long eval (GPQA-198, SWE-100, TB) ran with bf16
-  selection. SEL32 in 8M-element row pieces is bit-identical to unpieced SEL32 (sel32_pieces1). Its cost per MQA layer
+- **Exact fp32 top-2048 selection in prefill (SEL32) is the default only since 93a9d6a3af0** (12-20 12:3xZ, after
+  rc_cand served 32K and 128K prompts with it, API as before, GPQA-10 10/10). Every long eval (GPQA-198, SWE-100,
+  TB) ran with the earlier bf16 selection (KL vs SEL32 mean 1.17e-3, top-1 98.75%); NEMOCHONK_MQA_SEL32=0 restores it. SEL32 in 8M-element row pieces is bit-identical to unpieced SEL32 (sel32_pieces1). Its cost per MQA layer
   per 8K chunk: +19% at 128K (998.6 vs 842.4 ms), -16% at 32K. The unpieced SEL32 ran out of DRAM in serving at 32K
   (rc_final, 02:53Z): the served KV pool leaves ~1.0 GiB per chip and an 8 MB largest free block per bank.
 - **B=16 decode uses the interim MQA mixer** (19.65-21.2 ms/step). The fused free-core MQA placement is ~5% faster
   but hung once in serving after 157K decodes (rc_served5, a re-capture with slot remap at 118-198K contexts). A
   0.4x-horizon replay (tail6) did not reproduce it, so the cause is unknown. Opt-in: NEMO_DECODE_MQA=fused.
-- **L1_SMALL**: serving holds 20,224 B of the 24,576 B per bank, flat over 436K decode steps. That is over this port's
-  own 16,384 B target (l1s_bound check stays FAIL; not loosened). AR_SEMS=rs would cut the prefill all-reduce share
-  from 11,136 to 3,712 B (ar_sems3, bit-equal), AR_SEMS_STATE_PENDING.
+- **L1_SMALL**: with AR_SEMS=rs (default since 93a9d6a3af0) serving holds 14,144 B of the 24,576 B per bank (rc_cand,
+  after long, API and GPQA-10; largest free 10,432 B), under this port's 16,384 B target. The release before it
+  held 20,224 B, flat over 436K decode steps (rc_final2), over the target: the l1s_bound1 check FAILed there and was
+  not loosened; it was not rerun as a standalone job, the served log is the evidence.
 - **1M-token prefill takes ~24 min** (1441.8 s, FPU util 0.025). The MQA indexer and attention grow with L^2, and the
   per-chunk time rises from 0.92 s at the start to 20.8 s at 1M.
 - **Log volume**: every prefill all_gather logs a deprecated-argument warning (num_links, topology, ...; the C++
