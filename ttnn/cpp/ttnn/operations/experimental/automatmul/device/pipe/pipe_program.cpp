@@ -21,6 +21,12 @@ namespace ttnn::experimental::prim::automatmul::pipe {
 
 namespace {
 
+// GCB7: the Blackhole tensor prefetcher's DRISC stage (tt_metal/impl/buffers/prefetcher_matmul_design.md section 6 "L1
+// budget": ~70 KB of stage, three rotating thirds on the receiver-contiguous path) and its visit cap (tensor_prefetcher_
+// manager.cpp: target_per_visit_pages = 6 stage thirds' worth of entries)
+constexpr double TP_STAGE_THIRD = 23.0 * 1024.0;
+constexpr double TP_VISIT_SLOTS = 6.0;
+
 uint32_t largest_divisor_le(uint32_t x, uint32_t cap) {
     uint32_t best = 1;
     for (auto d : hw::divisors(x)) {
@@ -108,15 +114,53 @@ PipePlan plan_pipe(const PipeShape& s) {
     const double entry_b = double(s.KB) * s.W * s.w_tb;
     const double snd_b = entry_b * double(std::max(1u, s.rpb));
     const double snd_wr = snd_b / noc::LINK_B + std::ceil(entry_b / noc::PKT_MAX) * std::max(1u, s.rpb);
-    const double turn = 2.0 * (cost::C::C_CRED_RET1 + cost::C::C_CRED_SEEN) + snd_wr;
+    const double loop = 2.0 * (cost::C::C_CRED_RET1 + cost::C::C_CRED_SEEN);  // the ack to the sender, the credit back
+    double turn = loop + snd_wr;
     // (GCB6, GCB5-1: and the busiest link the senders' writes share, a flit per cycle: wk_mcast_r2's senders sit in one
     // row and their writes cross that row's links to the receivers' columns; where it binds, neither window's credit
     // loop sets the period and the tie keeps tt-metal's WIN 2)
     const double floor_cyc = std::max({snd_wr, snd_b / (noc::CH_GBPS / f), s.snd_link_b / noc::LINK_B});
     const double E = double(std::max(2u, s.ring_blocks));
     const double h = noc::C_ATOM_ISS + 2.0 * cost::C::C_CRED_SEEN;
-    const double per2 = std::max({turn / (E - 1.0), c_block, floor_cyc});
-    const double per1 = std::max({(turn + c_block + h) / E, c_block + h, floor_cyc});
+    double per2 = std::max({turn / (E - 1.0), c_block, floor_cyc});
+    double per1 = std::max({(turn + c_block + h) / E, c_block + h, floor_cyc});
+    // GCB7 (DESIGN.md 2.95, GCB6-2): the tensor prefetcher's receiver-contiguous delivery (two DRISC senders per bank,
+    // tensor_prefetcher.cpp). A DRISC works in rounds: it polls until every one of its nps receivers has a free entry,
+    // takes B = the fewest free entries (at most the visit cap, never across the ring's end), then serves its receivers
+    // one after another, B entries each (GDDR DMA into a stage slot, posted writes out of it, depth-2 pipelined), and
+    // credits all of them at the round's end (a flush, then one credit atomic per receiver). So every receiver's entries
+    // land at the round's end, and a round costs
+    //   T(B) = B x F + T0,  F = rpb x entry / the channel's rate (the bank's two DRISCs read their receivers' entries
+    //          from the one GDDR channel; the busiest DRISC's own writes, nps x entry at a flit per cycle, under it),
+    //   T0 = the round's first DMA's door latency (DOOR_LAT_CYC) + its last chunk's writes after their DMA (chunk /
+    //        LINK_B: the flush waits for them) + nps credit atomics (C_ATOM_ISS each) + the poll (C_ISS_FLOOR).
+    // Measured (Galaxy 296516, PIPE_ZACK, mean landing period): ff1_r64 (rpb 8, 15 KB) WIN 2 3139 (T(1) 3113), WIN 1
+    // 2962 (2942); ring32 (rpb 4, 13 KB) WIN 2 1510 (T(1) 1544). The DRISC is the bound when its rounds run back to
+    // back:
+    //   WIN 2 holds two entries, so a round finds E - 2 free: B2 = min(cap, E - 2), period (ceil(E / B2) T0 + E F) / E;
+    //   WIN 1 holds one, but a round finds only the entries its receivers acked during the round before it (a round of
+    //   one block: T(1)), each after the credit loop and one compute block + hand-off (c_block + h) per entry:
+    //   B1 = clamp((T(1) - loop) / (c_block + h), 1, min(cap, E - 1)). B1 > 1 amortizes T0 over more blocks (ff1_r64:
+    //   B1 2, WIN 1 5.3 % faster); B1 = 1 is WIN 2's period, a tie, which keeps tt-metal's WIN 2 (ring32: (1544 - 734)
+    //   / 522 = 1.55, measured WIN 1 1.0195 vs WIN 2 1.0064 of tt-metal).
+    // The first entry lands one credit loop and one round after its slot frees (the turn).
+    if (s.dram_sender && s.dram_spb >= 2 && s.dram_nps > 0) {
+        const double nps = double(s.dram_nps);
+        const double chunk = std::min(entry_b, TP_STAGE_THIRD);
+        const double cap = entry_b <= TP_STAGE_THIRD ? TP_VISIT_SLOTS * std::floor(TP_STAGE_THIRD / entry_b) : 1.0;
+        const double F = std::max(snd_b / (noc::CH_GBPS / f), nps * entry_b / noc::LINK_B +
+                                                                   std::ceil(entry_b / noc::PKT_MAX) * nps);
+        const double T0 = noc::DOOR_LAT_CYC + chunk / noc::LINK_B + nps * noc::C_ATOM_ISS + noc::C_ISS_FLOOR;
+        const double T1 = F + T0;
+        auto per_drisc = [&](double B) { return (std::ceil(E / B) * T0 + E * F) / E; };
+        const double B2 = std::max(1.0, std::min(cap, E - 2.0));
+        const double B1 = std::clamp(std::floor((T1 - loop) / (c_block + h)), 1.0, std::max(1.0, std::min(cap, E - 1.0)));
+        turn = loop + T1;
+        per2 = std::max({turn / (E - 1.0), c_block, per_drisc(B2)});
+        per1 = std::max({(turn + c_block + h) / E, c_block + h, per_drisc(B1)});
+        p.drisc_round_cyc = T1;
+        p.drisc_b1 = uint32_t(B1);
+    }
     p.win = per1 < per2 ? 1u : 2u;
     p.turn_cyc = turn;
     p.period_cyc = p.win == 1 ? per1 : per2;

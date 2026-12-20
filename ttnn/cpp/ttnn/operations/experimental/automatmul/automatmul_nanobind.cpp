@@ -1275,6 +1275,10 @@ void bind_automatmul(nb::module_& mod) {
             d["in0_gmc"] = info.plan.in0_gmc;
             d["g_link_kb"] = info.shape.g_link_b / 1024.0;
             d["snd_link_kb"] = info.shape.snd_link_b / 1024.0;
+            d["dram_spb"] = info.shape.dram_spb;  // GCB7: DRISC senders per bank, receivers of the busiest DRISC,
+            d["dram_nps"] = info.shape.dram_nps;  // its round (one block per receiver) and WIN 1's blocks per round
+            d["drisc_round_cyc"] = info.plan.drisc_round_cyc;
+            d["drisc_b1"] = info.plan.drisc_b1;
             d["t_a0_us"] = info.plan.t_a0_cyc / (info.plan.f_ghz * 1e3);
             d["n_rects"] = info.shape.n_rects;
             d["t_disp_us"] = info.plan.t_disp_us;

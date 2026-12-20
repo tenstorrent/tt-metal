@@ -371,6 +371,9 @@ ProgramDescriptor build_descriptor(
     if (s.bias) {
         k1.defines.emplace_back("AMM_PIPE_BIAS", "1");
     }
+    if (debug::get("PIPE_ZACK") == std::optional<std::string>("1")) {  // GCB6 probe hook: landing / ack timestamps
+        k1.defines.emplace_back("AMM_PIPE_ZACK", "1");
+    }
     if (!s.out_sharded) {
         k1.defines.emplace_back("AMM_PIPE_OUT_IL", "1");
         if (s.untilize) {
@@ -951,6 +954,17 @@ Tensor pipe_matmul(
             s.rpb = std::max(s.rpb, n);
         }
     }
+    if (s.dram_sender) {  // GCB7 (DESIGN.md 2.95): the DRISC sender cores per bank (a pipe per DRISC; its sender's
+                          // DRAM-logical x is the bank) and the receivers of the busiest one
+        std::map<uint32_t, uint32_t> spb;
+        for (const auto& p : pipes) {
+            ++spb[uint32_t(p->sender_core().x)];
+            s.dram_nps = std::max(s.dram_nps, uint32_t(p->receiver_cores().num_cores()));
+        }
+        for (const auto& [b, n] : spb) {
+            s.dram_spb = std::max(s.dram_spb, n);
+        }
+    }
     if (!s.dram_sender) {  // GCB6 (GCB5-1): the senders' writes per block on the column model's NoC0 routes
         const anoc::Die die;
         std::map<anoc::Link, double> load;
@@ -1100,7 +1114,7 @@ Tensor pipe_matmul(
                        uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows), uint64_t(s.in0_stream),
                        uint64_t(s.in0_tr), uint64_t(s.rpb), uint64_t(attrs.plan.in0_direct), uint64_t(s.n_rects), uint64_t(attrs.plan.in0_win),
                        uint64_t(attrs.plan.in0_mcg), uint64_t(s.mc_hops),
-                       uint64_t(attrs.plan.in0_gmc), uint64_t(s.snd_link_b)}) {
+                       uint64_t(attrs.plan.in0_gmc), uint64_t(s.snd_link_b), uint64_t(s.dram_spb), uint64_t(s.dram_nps)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {
