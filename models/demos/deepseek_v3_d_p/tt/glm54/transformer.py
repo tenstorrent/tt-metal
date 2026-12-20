@@ -7,9 +7,8 @@
 
 * the block order (``_build_schedule``): prelude, then per loop pass the loop's blocks (the same blocks every pass,
   shared weights) and that pass's damp gate, then coda, restricted to the stage's layers and loop passes;
-* loop pass 2 (A2-A6): the loop layers' MLA is ``TtGlm54LoopMLA`` on a stage that runs pass 2, whose cache slots
-  hold the window ring past the pass-1 positions (``stage_kv_cache_seq_len``), and pass 2 runs the pass-1 blocks
-  with two-bank attention at pass 1's top-k sets (``loop_index_sets``), with completion IDs in pass order;
+* loop pass 2 reuses the pass-1 blocks with two-bank attention. Each layer keeps its own history
+  and shares one workspace for attention. Completion IDs follow pass order.
 * stage placement (``loop_passes``): a stage running only passes >= 2 (G2) builds its loop layers as shared layers
   and receives the loop handoff (pass 1's KVPE rows and top-k sets); a stage ending on an earlier pass (G1) sends it.
 """
@@ -34,8 +33,9 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
+from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow, StageWindow
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import loop_pass2_layers, pass1_index_set, pass2_kv_cache_seq_len
+from models.demos.deepseek_v3_d_p.tt.mla.two_bank import loop_pass2_layers, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 
 
@@ -46,19 +46,6 @@ def stage_pass2_layers(config, first_layer_idx: int, num_layers: int, loop_passe
     if not runs_later_loop_pass(loop_passes):
         return []
     return [i for i in loop_pass2_layers(config) if first_layer_idx <= i < first_layer_idx + num_layers]
-
-
-def stage_kv_cache_seq_len(
-    config, first_layer_idx: int, num_layers: int, loop_passes: Optional[tuple], max_seq_len, chunk_size: int
-):
-    """KVPE positions per cache slot of a stage: ``max_seq_len``, plus pass 2's window ring past every slot's pass-1
-    positions when the stage runs a loop layer in pass 2 (``pass2_kv_cache_seq_len``). The cache allocator sizes the
-    slots with it (``GLM54Adapter.kv_cache_slot_rows``), and every block that addresses the stage's KVPE cache is built
-    with it, the MTP block included: its slot past the trunk's has the same length."""
-    if stage_pass2_layers(config, first_layer_idx, num_layers, loop_passes):
-        assert max_seq_len is not None, "loop pass 2 runs chunked over a max_seq_len cache"
-        return pass2_kv_cache_seq_len(max_seq_len, chunk_size)
-    return max_seq_len
 
 
 class TtGlm54Transformer(TtPrefillTransformer):
@@ -83,11 +70,10 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # pass 1's top-k sets instead (A5), so its blocks see the stage's full/shared map. Pass 1's top-k sets are
         # numbered by the model's own map (pass1_index_set), so keep it too.
         self._loop_passes = None if loop_passes is None else tuple(loop_passes)
+        self._stage_window = StageWindow()
         self._model_config = config
         config = stage_config(config, self._loop_passes)
-        # The loop layers this instance runs in pass 2 (all passes, or G2; not G1) use the two-bank MLA; their window
-        # lives in a ring past each cache slot's pass-1 positions, so the KVPE cache holds kv_cache_seq_len positions
-        # per slot (the allocator sizes it with stage_kv_cache_seq_len too).
+        # A stage running pass 2 uses the same physical stride for all layers.
         self._pass2_layers = stage_pass2_layers(config, first_layer_idx, num_layers, self._loop_passes)
         assert not self._pass2_layers or is_chunked, "loop pass 2 runs chunked over a max_seq_len cache"
         super().__init__(
@@ -98,9 +84,6 @@ class TtGlm54Transformer(TtPrefillTransformer):
             max_seq_len=max_seq_len,
             is_chunked=is_chunked,
             first_layer_idx=first_layer_idx,
-            kv_cache_seq_len=stage_kv_cache_seq_len(
-                config, first_layer_idx, num_layers, self._loop_passes, max_seq_len, seq_len
-            ),
             **kwargs,
         )
 
@@ -135,8 +118,14 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # MTP follows all logical passes even though its local cache follows the physical layers.
         return len(self._ack_positions)
 
-    def _layer_mla_cls(self, layer_idx: int) -> type:
-        return TtGlm54LoopMLA if layer_idx in self._pass2_layers else super()._layer_mla_cls(layer_idx)
+    @property
+    def shared_window(self) -> SharedWindow | None:
+        return self._stage_window.window
+
+    def _layer_mla_cls(self, layer_idx: int):
+        if layer_idx not in self._pass2_layers:
+            return super()._layer_mla_cls(layer_idx)
+        return functools.partial(TtGlm54LoopMLA, window_factory=self._stage_window)
 
     def _build_schedule(self, config, state_dict: dict, num_links: int, tp_topology, tp_axis: int):
         """(steps, gates): the blocks' execution order as ``LoopStep``s and the damp gates, ``{loop pass: gate}``.
@@ -229,19 +218,17 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # A stage sending the loop handoff sends its top-k sets there.
         return super().forwards_indexer_indices and not self.sends_loop_handoff
 
+    def _consecutive_pass2(self, k: int) -> bool:
+        """One stage forward supplies one slot and chunk to every block."""
+        if not 0 <= k < len(self.steps) - 1:
+            return False
+        step, nxt = self.steps[k : k + 2]
+        return step.kind == nxt.kind == "layer" and step.loop_pass == nxt.loop_pass == 2 and nxt.layer == step.layer + 1
+
     def _pass2_presends_next(self, k: int) -> bool:
-        """Whether loop pass-2 step ``k`` pre-sends for the next step: that step is this instance's pass-2 run of the
-        next layer and reuses the same pass-1 top-k set (A5), so it receives the same rows
-        (TtGlm54LoopMLA.pass2_attention)."""
-        step = self.steps[k]
-        nxt = self.steps[k + 1] if k + 1 < len(self.steps) else None
-        return (
-            nxt is not None
-            and nxt.kind == "layer"
-            and nxt.loop_pass == step.loop_pass
-            and nxt.layer == step.layer + 1
-            and pass1_index_set(self._model_config, nxt.layer) == pass1_index_set(self._model_config, step.layer)
-        )
+        return self._consecutive_pass2(k) and pass1_index_set(
+            self._model_config, self.steps[k + 1].layer
+        ) == pass1_index_set(self._model_config, self.steps[k].layer)
 
     def _run_layers(self, h, rope_tensors, kvpe_cache, *, seed_indexer_indices, intermediates, read_profiler, **kw):
         """The blocks in schedule order (``self.steps``): each loop pass's blocks then its gate, which reads the pass
@@ -260,6 +247,10 @@ class TtGlm54Transformer(TtPrefillTransformer):
         indexer_indices = seed_indexer_indices if reuse else None
         # The input of the loop pass in flight (x_{k-1}), held for that pass's gate.
         pass_input = None
+        # Local to this forward (and thus to one trace body). Never keep a
+        # prepared bit on the model across chunks, slots, or aborted calls.
+        prepared = False
+        writer_metadata = None
         for k, step in enumerate(self.steps):
             if step.kind == "gate":
                 name = f"gate{step.loop_pass}"
@@ -281,17 +272,30 @@ class TtGlm54Transformer(TtPrefillTransformer):
             if step.loop_pass >= 2:
                 # Loop pass 2 (A2-A6): two-bank attention at the pass-1 group's top-k; no indexer, no pass-1 writes.
                 index_set = pass1_index_set(self._model_config, step.layer)
+                # All fused boundaries use the same batch-zero write extent.
+                # Derive it on device once inside this forward, so each replay
+                # reads the current chunk. Host-only eager calls derive it in MLA.
+                if writer_metadata is None and kw.get("metadata") is not None:
+                    writer_metadata = layer.mla._two_bank.workspace_metadata(kw["metadata"])
+                prepare_next = self._consecutive_pass2(k)
                 h, _ = layer(
                     h,
                     rope_tensors,
                     kvpe_cache,
                     cache_layer_idx=i,
                     indexer_indices=self.loop_index_sets[index_set],
-                    attention=functools.partial(layer.mla.pass2_attention, index_set=index_set),
+                    attention=functools.partial(
+                        layer.mla.pass2_attention,
+                        index_set=index_set,
+                        writer_metadata=writer_metadata,
+                        window_prepared=prepared,
+                        prepare_next=prepare_next,
+                    ),
                     ack_layer_idx=self._ack_positions[step.layer, step.loop_pass],
                     next_step=PresendStep(layer_offset=1) if self._pass2_presends_next(k) else None,
                     **{key: value for key, value in kw.items() if key != "index_kv_cache"},
                 )
+                prepared = prepare_next
             else:
                 mode = self.indexer_types[step.layer] if reuse else "full"
                 ret = layer(

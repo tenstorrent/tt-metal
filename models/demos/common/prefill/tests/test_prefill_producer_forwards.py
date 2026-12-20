@@ -522,3 +522,19 @@ def test_packed_shutdown_payload_has_every_mtp_block(env, monkeypatch):
     monkeypatch.setattr(producer, "MTP_LEVELS", 1)
     rows, mtp, _ = producer._shutdown_payload()
     assert mtp.shape == (8, 1, 4 * producer.num_mtp_tokens(1))
+
+
+def test_multi_turn_preserves_glm54_history(env, monkeypatch, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
+
+    env()
+    monkeypatch.setattr(producer, "ADAPTER", GLM54Adapter())
+
+    def turns(length):
+        return run(make_cfg(num_users=1, max_requests=2, slot_lengths={0: length}, multi_turn_prob=1.0))[0]
+
+    # At 159 the ring starts at 31. Resuming from 128 would read positions 1..30 from the wrong turn.
+    with expect_error(ValueError, "cannot resume at 128 after 159 tokens"):
+        turns(159)
+    for length, resume in [(96, 96), (127, 96), (129, 128), (160, 160)]:
+        assert turns(length)[1][0].actual_start == resume

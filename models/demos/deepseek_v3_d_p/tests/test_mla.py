@@ -22,6 +22,14 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.glm54.window_test_utils import (
+    cache_bytes,
+    replicated_uint32_scalar,
+    reset_rows,
+    seeded_rows,
+    window_mesh_params,
+    window_state,
+)
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import RUNS, check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
@@ -37,7 +45,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.utils import (
     reorder_tensor_chunks,
     rotated_chip_positions,
 )
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.chunked_prefill_utils import (
     cpu_mla_reference,
     load_trace,
@@ -1297,3 +1305,35 @@ def test_mla_chunked_perf_check(request, mesh_device, device_params, variant):
             {"prefill_len": 50 * 1024, "chunk": 5120, "mode": mode, "samples_ms": host[mode], "target_ms": target},
         )
     gate("kimi_k3 MLA chunked 50k+5k", results, host["trace_pcc"])
+
+
+@pytest.mark.parametrize("variant", ["kimi_k3"], indirect=True)
+@pytest.mark.parametrize("history_first", [False, True], ids=["dense-first", "history-first"])
+@pytest.mark.parametrize("mesh_device, device_params", window_mesh_params(), indirect=True)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
+@pytest.mark.timeout(600)
+def test_dense_and_history_semaphores(request, mesh_device, device_params, variant, history_first):
+    """Exercise both semaphore claim orders and reuse the same live counters after the other collective."""
+    mesh = mesh_device
+    owner = get_tt_ccl(mesh)
+    meta = [replicated_uint32_scalar(mesh, v) for v in (0, 32, 160)]
+
+    def dense():
+        _run_chunked_prefill(
+            request, mesh, iters_isl=[5120], reference=None, topology=per_axis_topology(device_params["fabric_config"])
+        )
+
+    if not history_first:
+        dense()
+    state = window_state(mesh, slots=1)
+    reset_rows(state.workspace, seeded_rows(state.workspace, 47))
+    state.save(meta, 0, prepare_next=True)
+    saved = cache_bytes(state.history, mesh)
+    assert saved[0].any()
+    dense()
+    ring = owner.get_ring_attention_semaphores()
+    assert len({ttnn.get_global_semaphore_address(s) for s in [*ring, state.semaphore]}) == 3
+    assert owner.get_ring_attention_semaphores() is ring
+    assert owner.get_window_history_semaphore() is state.semaphore
+    state.save(meta, 0, prepare_next=True)
+    assert torch.equal(saved, cache_bytes(state.history, mesh))
