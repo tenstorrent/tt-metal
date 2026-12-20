@@ -461,7 +461,8 @@ def test_conv2d_docstring_prepared_weights(device, dtype, layout):
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
-@pytest.mark.parametrize("act_block_w_div", [8, 16])
+# 3 gives a whole number of tiles for the 3x3 window but not for each kernel position
+@pytest.mark.parametrize("act_block_w_div", [3, 8, 16])
 @pytest.mark.parametrize("in_channels", [256, 512])
 def test_conv2d_width_sharded_rejects_invalid_act_block_w_div(device, in_channels, act_block_w_div, expect_error):
     out_channels = 64
@@ -492,3 +493,32 @@ def test_conv2d_width_sharded_rejects_invalid_act_block_w_div(device, in_channel
             input_width=8,
             conv_config=conv_config,
         )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+def test_conv2d_auto_shard_skips_width_for_invalid_act_block_w_div(device):
+    """act_block_w_div only applies to width sharding, so a value it cannot honor must leave the other layouts usable."""
+    torch.manual_seed(0)
+    in_channels, out_channels = 256, 64
+    torch_input = torch.randn(1, in_channels, 8, 8, dtype=torch.bfloat16)
+    torch_weight = torch.randn(out_channels, in_channels, 3, 3, dtype=torch.bfloat16)
+    expected = torch.nn.functional.conv2d(torch_input.float(), torch_weight.float(), padding=1)
+
+    output = ttnn.conv2d(
+        input_tensor=ttnn.from_torch(torch_input.permute(0, 2, 3, 1), device=device),
+        weight_tensor=ttnn.from_torch(torch_weight),
+        in_channels=in_channels,
+        out_channels=out_channels,
+        device=device,
+        kernel_size=(3, 3),
+        stride=(1, 1),
+        padding=(1, 1),
+        batch_size=1,
+        input_height=8,
+        input_width=8,
+        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat16, act_block_w_div=2),
+    )
+
+    assert output.memory_config().memory_layout != ttnn.TensorMemoryLayout.WIDTH_SHARDED
+    actual = ttnn.to_torch(output).reshape(1, 8, 8, out_channels).permute(0, 3, 1, 2)
+    assert_with_pcc(expected, actual.float(), 0.99)
