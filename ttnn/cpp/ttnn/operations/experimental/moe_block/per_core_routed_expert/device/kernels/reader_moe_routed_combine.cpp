@@ -102,10 +102,12 @@ void kernel_main() {
     }
     // the weight matrices, double-buffered: zero once; afterwards only the entries of the tile two before are
     // cleared (the halves alternate: every token tile reserves and pops a whole half)
-    cbw.reserve_back(2 * W_PAGES);
+    // the weight matrices, W_BUFS sets of W_PAGES (tile n's in set n % W_BUFS)
+    constexpr uint32_t W_BUFS = 3;
+    cbw.reserve_back(W_BUFS * W_PAGES);
     {
         volatile tt_l1_ptr uint32_t* w_all = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbw.get_write_ptr());
-        for (uint32_t i = 0; i < 2 * W_PAGES * 1024; ++i) {
+        for (uint32_t i = 0; i < W_BUFS * W_PAGES * 1024; ++i) {
             w_all[i] = 0;
         }
     }
@@ -122,10 +124,10 @@ void kernel_main() {
 
     uint32_t* const pair_row = LOCAL_PAIRS ? local_pair_row : reinterpret_cast<uint32_t*>(base + O_PAIRS);
     uint16_t* const pair_tk =
-        LOCAL_PAIRS ? local_pair_tk : reinterpret_cast<uint16_t*>(base + O_PAIRS + 3 * MAX_PAIRS * 4);
+        LOCAL_PAIRS ? local_pair_tk : reinterpret_cast<uint16_t*>(base + O_PAIRS + (1 + W_BUFS) * MAX_PAIRS * 4);
     // per W half: its pairs' entries, cleared when the half comes round again
     uint32_t* const pair_at_all = reinterpret_cast<uint32_t*>(base + O_PAIRS + MAX_PAIRS * 4);
-    uint32_t last_pairs[2] = {0, 0};
+    uint32_t last_pairs[W_BUFS] = {};
 
     const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
     // the token tiles of each batch (num_units / num_batches; one batch unless fused with a consumer) dealt over the
@@ -217,12 +219,25 @@ void kernel_main() {
         const uint32_t tokens = tokens_of[h];
         const uint32_t* index = reinterpret_cast<const uint32_t*>(base + O_INDEX + h * ROUTE_BYTES);
         uint32_t npairs = 0;
-        if constexpr (PAIR_LISTS) {  // count, then row << 8 | token << 3 | choice
+        uint32_t* pair_at = pair_at_all + (n % W_BUFS) * MAX_PAIRS;
+        cbw.reserve_back(W_PAGES);
+        volatile tt_l1_ptr uint32_t* w_tiles = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbw.get_write_ptr());
+        for (uint32_t p = 0; p < last_pairs[n % W_BUFS]; ++p) {
+            w_tiles[pair_at[p]] = 0;
+        }
+        if constexpr (PAIR_LISTS) {  // count, then row << 8 | token << 3 | choice: one pass
             npairs = index[0];
             for (uint32_t p = 0; p < npairs; ++p) {
                 const uint32_t e = index[1 + p];
+                const uint32_t i = (e >> 3) & 31, j = e & 7;
+                const uint32_t row = route_row[h][i];
+                const uint32_t hi = *reinterpret_cast<const uint16_t*>(row + off_hi[j]);
+                const uint32_t lo = *reinterpret_cast<const uint16_t*>(row + off_lo[j]);
+                const uint32_t c = p % 32;
+                const uint32_t at = (p / 32) * 1024 + ((i >> 4) * 2 + (c >> 4)) * 256 + (i & 15) * 16 + (c & 15);
                 pair_row[p] = e >> 8;
-                pair_tk[p] = (((e >> 3) & 31) << 4) | (e & 7);
+                w_tiles[at] = (hi << 16) | lo;
+                pair_at[p] = at;
             }
         }
         for (uint32_t i = 0; i < (PAIR_LISTS ? 0 : tokens); ++i, index += ROW_STRIDE / 4) {
@@ -237,13 +252,7 @@ void kernel_main() {
             }
         }
 
-        uint32_t* pair_at = pair_at_all + h * MAX_PAIRS;
-        cbw.reserve_back(W_PAGES);
-        volatile tt_l1_ptr uint32_t* w_tiles = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbw.get_write_ptr());
-        for (uint32_t p = 0; p < last_pairs[h]; ++p) {
-            w_tiles[pair_at[p]] = 0;
-        }
-        for (uint32_t p = 0; p < npairs; ++p) {
+        for (uint32_t p = 0; p < (PAIR_LISTS ? 0 : npairs); ++p) {
             const uint32_t tk = pair_tk[p];
             const uint32_t i = tk >> 4, j = tk & 15;
             const uint32_t row = route_row[h][i];
@@ -254,7 +263,7 @@ void kernel_main() {
             w_tiles[at] = (hi << 16) | lo;
             pair_at[p] = at;
         }
-        last_pairs[h] = npairs;
+        last_pairs[n % W_BUFS] = npairs;
 
         cbmeta.reserve_back(1);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbmeta.get_write_ptr()) = npairs == 0 ? 1 : (npairs + 31) / 32;
