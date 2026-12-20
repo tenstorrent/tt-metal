@@ -1266,6 +1266,36 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeReduceColumnMxFp4) {
     run_single_core_reduce_program(this->device(), test_config);
 }
 
+// Quasar-only, Compute API pairing (reduce_init -> llk_unpack_AB_reduce_init and llk_math_reduce_init, both with
+// col_tile_bank): a full Float16_b tile column-reduced with a Float16_b scaler, 32-bit Dest, at HiFi4 and HiFi3. These formats run one
+// fidelity phase, so both threads keep one bank per face; the result is checked against gold_reduce_h. One config per test: Quasar
+// cannot run back to back configs in one process (#38092).
+void run_quasar_column_float16b_fp32_dest(distributed::MeshDevice& mesh_device, ReduceType reduce_type, MathFidelity fidelity) {
+    ReduceConfig test_config = {
+        .shape = {1, 1, TILE_HEIGHT, TILE_WIDTH},
+        .reduce_dim = ReduceDim::H,
+        .reduce_type = reduce_type,
+        .data_gen_rand_max = 10.0f,
+        .data_gen_seed = 1234,
+        .data_gen_offset = -10.0f,
+        .atol = 1e-2f,
+        .rtol = 0.08f,
+        .golden_function = ::unit_tests::compute::gold_reduce_h,
+        .result_shape = {1, 1, TILE_HEIGHT, TILE_WIDTH},
+        .fp32_dest_acc_en = true,
+        .math_fidelity = fidelity,
+    };
+    run_single_core_reduce_program(mesh_device, test_config);
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeReduceColumnSumFloat16bHiFi4Fp32Dest) {
+    run_quasar_column_float16b_fp32_dest(this->device(), ReduceType::SUM, MathFidelity::HiFi4);
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeReduceColumnAvgFloat16bHiFi3Fp32Dest) {
+    run_quasar_column_float16b_fp32_dest(this->device(), ReduceType::AVG, MathFidelity::HiFi3);
+}
+
 // Quasar-only: MxFp4 column-reduce (SUM) with an MxFp4 scaler, which runs the 2x-packed src-register
 // format (both operands MxFp4), then an ordinary add on the same buffers to check that reduce_uninit
 // restores both unpackers and the ALU. The metal-layer counterpart of the LLK test_reduce_mxfp4_2x_gapool_quasar
