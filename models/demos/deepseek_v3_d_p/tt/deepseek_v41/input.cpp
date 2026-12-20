@@ -81,6 +81,7 @@ void kernel_main() {
     for (uint32_t j = 0; j < 16; ++j) {
         preceding[j] = missing;
     }
+    preceding[3] = begin >= valid ? 0 : (valid - begin < local_tokens ? valid - begin : local_tokens);
     if (begin < valid && (chip || start)) {
         for (uint32_t j = 0; j < 3; ++j) {
             preceding[j] = chip ? data[begin - 3 + j] : prefix[page - 3 + j];

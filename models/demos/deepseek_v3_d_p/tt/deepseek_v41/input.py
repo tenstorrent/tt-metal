@@ -23,7 +23,7 @@ class FlashInput:
     640 IDs. All replicas of the short ID history are updated independently.
     A resumed slot must already contain its prefix. The three preceding IDs
     returned for each chip are raw IDs, oldest first, with missing IDs set to
-    UINT32_MAX. Output buffers are reused on the next call.
+    UINT32_MAX. Word 3 holds the local live token count. Output buffers are reused on the next call.
     """
 
     def __init__(self, mesh: ttnn.MeshDevice, num_users: int, max_seq_len: int):
