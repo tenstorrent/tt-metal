@@ -72,7 +72,7 @@ double tiny_busy(const WeightLayout& w, uint32_t th, double cyc, double pairs, i
         return cyc;
     }
     const double d = pairs * double(hw::mvmul_pair_cycles(th, w.fidelity)) / cyc;
-    return cyc * clk::duty_k_th(dtype_name(w), fid_name(w.fidelity), d, th, sub);
+    return cyc * clk::duty_k_bands(dtype_name(w), fid_name(w.fidelity), d, th, sub);  // (TINY11: the BANDS loop's own)
 }
 // The compute's subblock of a member m_r x wd (DESIGN §2.3 Subblock): with spill sbw = the largest divisor of the width
 // <= 8, sbh <= sbw with sbh x sbw <= 8 (8 tiles = the full-sync fp32 Dst); without spill one subblock covers it

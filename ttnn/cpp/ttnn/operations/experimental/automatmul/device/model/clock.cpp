@@ -597,6 +597,32 @@ double duty_k_th(const std::string& dtype, const std::string& fid, double d, uin
     return interp_hold(c.empty() ? t->all : c, d);
 }
 
+namespace {
+// TINY11 (DESIGN.md 2.97): BANDS-loop points (d, k) by (dtype, fid, th) (filled from the power job; see the DESIGN)
+const std::vector<Point>* bands_tab(const std::string& dtype, const std::string& fid, uint32_t th) {
+    static const std::map<std::tuple<std::string, std::string, uint32_t>, std::vector<Point>> tab{};
+    const auto it = tab.find({dtype, fid, th <= 8 ? 8u : 16u});
+    return it == tab.end() || it->second.empty() ? nullptr : &it->second;
+}
+bool tiny_kb_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("TINY_KB", "") != "0";
+        gen = g;
+    }
+    return on;
+}
+}  // namespace
+
+double duty_k_bands(const std::string& dtype, const std::string& fid, double d, uint32_t th, int sub) {
+    const std::vector<Point>* t = th < 32 && tiny_kb_enabled() && tiny_k_enabled() ? bands_tab(dtype, fid, th) : nullptr;
+    if (!t) {
+        return duty_k_th(dtype, fid, d, th, sub);
+    }
+    return interp_hold(*t, d);
+}
+
 double duty_k_th_min(const std::string& dtype, const std::string& fid, double d, uint32_t th, bool il) {
     const TinyK* t = th < 32 && tiny_k_enabled() ? tiny_tab(dtype, fid, th) : nullptr;
     if (!t) {

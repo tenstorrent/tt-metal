@@ -155,6 +155,11 @@ double duty_k(const std::string& dtype, const std::string& fid, double d, bool i
 // TINY_K=0: duty_k for every tile height (A / B).
 int sub_class(int64_t sh, int64_t sw);
 double duty_k_th(const std::string& dtype, const std::string& fid, double d, uint32_t th, int sub, bool il = false);
+// TINY11 (DESIGN.md 2.97): the BANDS loop's own power per busy cycle on th-row (8 / 16) tiles, by its FPU duty d (as
+// duty_k_th's) : measured on the BANDS program itself (the clock the TDP limiter settles at, sysfs AICLK, against the
+// die's contour; Galaxy TINY11 power job), linear between the measured points, the end point's k beyond them; a
+// (precision, th) without BANDS points: duty_k_th. Debug hook TINY_KB=0: duty_k_th (TINY10's pricing, A / B).
+double duty_k_bands(const std::string& dtype, const std::string& fid, double d, uint32_t th, int sub);
 // the least of duty_k_th over the three classes (a lower bound of the activity whatever the subblock)
 double duty_k_th_min(const std::string& dtype, const std::string& fid, double d, uint32_t th, bool il = false);
 // duty_k_knots' counterpart: the points of every class of (dtype, fid, th) (th >= 32 or no points: duty_k_knots)
