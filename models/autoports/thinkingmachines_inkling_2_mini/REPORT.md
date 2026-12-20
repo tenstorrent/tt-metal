@@ -1,4 +1,4 @@
-Current item: finish folded prompt controls and prepare B1 expert publication | started 2026-12-20 13:41:50 UTC | next: boundary tests then B1 activation traffic | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
+Current item: verify partial prefill widths with 15-row slots | started 2026-12-20 13:43:06 UTC | next: time B1 expert activation publication | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2900,3 +2900,18 @@ The first two isolated cases passed, 19.0 s (.0053 h). Combined latency regresse
 ### B1 expert activation exchange
 
 Each chip has 72 producers of W2 activation stripes, 72 consumers, 288 reads per consumer for 9,216 useful bytes. The B1 measurements charge 8.50 µs per exchange, of which 7.29 follows the barrier. Compare sending the active faces in two multicasts per fragment, including the sender once, with the existing pull. Also try expanding the folded W2 operands at the source, saving the duplicated receiver work. The twelve ordered, twenty-four folded and twelve ordinary visits give a previously estimated .33–.45 ms total opportunity at 32K against 5.064 ms for experts. The [dependency estimate](#next-bounds-for-b1-at-32k) allows at most .965 ms. Estimate .30 h design and up to 1.5 h total prototype. Actual .27 h CPU work so far. Additional review and testing estimate .15 h. Probe limited to B1 and disabled for all serving schedules. Preserve the same arithmetic and require each rank's raw partials, routing IDs and scales to match exactly before considering any improvement.
+
+**Prefill component results.** 106.0 s, 72 exact uninstrumented and instrumented comparisons including the narrow reference. Median paired gains in µs across two visits and two signs, positive is faster.
+
+| Schedule change | 1,024 | 2,048 |
+|---|---:|---:|
+| 15-row slots | 201.9 | 375.7 |
+| Gather bursts | −861.0 | −1,793.0 |
+| Router stagger | 69.8 | −32.5 |
+| Early expansion | 57.5 | 79.2 |
+| Slots and bursts | −538.8 | −1,145.3 |
+| Slots, bursts and stagger | −465.4 | −1,138.6 |
+| Slots, bursts and early expansion | −532.5 | −1,142.1 |
+| All four | −477.9 | −1,157.2 |
+
+The original 2,048-row median was 13.242 ms. The best result, 12.859 ms, came from avoiding a sixth triple. Its W2 interval fell from 5.045 to 4.673 ms even as nominal block count rose from 64.5 to 70. Bursts alone raised the W2 interval to 6.832 ms. Their extra wait and strided unpack hurt. The slot gain would save .144 s over 384 calls if representative, under .8% of 32K and far below the original 1.03 s estimate. Verify 513, 1,023 and 2,047 rows on both signs before concluding.
