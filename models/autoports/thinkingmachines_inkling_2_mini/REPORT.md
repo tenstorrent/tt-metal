@@ -1,4 +1,4 @@
-Current item: measure direct ARC on both fixed task lists and audit the complete HTTP replay | started 2026-12-20 14:48:58 UTC | next: check the best B1 transfers on the FP32 adapter fixtures | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
+Current item: grade direct visible ARC-2 and ARC-1 answers | started 2026-12-20 14:57:53 UTC | next: test the opt-in B1 traces against saved full-vocabulary controls | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -109,36 +109,37 @@ The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout
 | 6fa2f94e6cf | **22/22** | Evaluation harness only. Same model, launcher and default arguments. 359.97 s. Host 6,029/8,657, full-device 2,620, filtered 8. No failures or waivers. |
 | 4b040c0134f | **22/22** | Evaluation control only. Same engine and defaults. 358.16 s. Host 6,009/8,637, full-device 2,620, filtered 8. No failures or waivers. |
 | c7d90386297 | **22/22** | B1 transfer probe enabled. 353.82 s. Host 6,024/8,648, full-device 2,616, filtered 8. No failures or waivers. |
+| 67f1856b425 | **22/22** | Direct-answer evaluation only. Same engine and defaults. 360.97 s. Host 6,036/8,664, full-device 2,620, filtered 8. No failures or waivers. |
 
 <details><summary>Results by API parameter and revision</summary>
 
 P = passed, F = failed. Each column covers one completed 22-case suite. Earlier attempts that failed before case discovery are listed above. The stand-in uses random weights.
 
-| Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 | 3d05333 | 70c002d | 6fa2f94 | 4b040c0 | c7d9038 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `n[2]` | P | P | P | P | P | P | P | P | P | P | P | P |
-| `n[3]` | P | P | P | P | P | P | P | P | P | P | P | P |
-| `max_tokens[5]` | P | P | P | P | P | P | P | P | P | P | P | P |
-| `max_tokens[10]` | P | P | P | P | P | P | P | P | P | P | P | P |
-| `stop[stop_seq0]` | P | F | P | P | P | P | P | P | P | P | P | P |
-| `stop[stop_seq1]` | P | P | P | P | P | P | P | P | P | P | P | P |
-| `seed_reproducibility` | P | P | P | P | P | P | P | P | P | P | P | P |
-| `coherence_verbatim_echo` | F | F | P | P | P | P | P | P | P | P | P | P |
-| `non_uniform_seeding` | P | F | P | P | P | P | P | P | P | P | P | P |
-| `logprobs` | P | P | P | P | P | P | P | P | P | P | P | P |
-| `determinism_parameters[temperature-0.0]` | P | P | P | P | P | P | P | P | P | P | P | P |
-| `determinism_parameters[top_k-1]` | P | P | F | P | P | P | P | P | P | P | P | P |
-| `determinism_parameters[top_p-0.01]` | P | P | F | P | P | P | P | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-repeat_trap-messages0]` | P | P | F | P | P | P | P | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-semantic_repetition-messages2]` | P | P | F | P | P | P | P | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-repeat_trap-messages0]` | P | F | F | P | P | P | P | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | P | F | F | P | P | P | P | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-repeat_trap-messages0]` | F | F | F | P | P | P | P | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-natural_repetition-messages1]` | F | F | F | P | P | P | P | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | F | F | F | P | P | P | P | P | P | P | P | P |
-| Passed | 18 | 14 | 11 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 |
+| Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 | 3d05333 | 70c002d | 6fa2f94 | 4b040c0 | c7d9038 | 67f1856 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `n[2]` | P | P | P | P | P | P | P | P | P | P | P | P | P |
+| `n[3]` | P | P | P | P | P | P | P | P | P | P | P | P | P |
+| `max_tokens[5]` | P | P | P | P | P | P | P | P | P | P | P | P | P |
+| `max_tokens[10]` | P | P | P | P | P | P | P | P | P | P | P | P | P |
+| `stop[stop_seq0]` | P | F | P | P | P | P | P | P | P | P | P | P | P |
+| `stop[stop_seq1]` | P | P | P | P | P | P | P | P | P | P | P | P | P |
+| `seed_reproducibility` | P | P | P | P | P | P | P | P | P | P | P | P | P |
+| `coherence_verbatim_echo` | F | F | P | P | P | P | P | P | P | P | P | P | P |
+| `non_uniform_seeding` | P | F | P | P | P | P | P | P | P | P | P | P | P |
+| `logprobs` | P | P | P | P | P | P | P | P | P | P | P | P | P |
+| `determinism_parameters[temperature-0.0]` | P | P | P | P | P | P | P | P | P | P | P | P | P |
+| `determinism_parameters[top_k-1]` | P | P | F | P | P | P | P | P | P | P | P | P | P |
+| `determinism_parameters[top_p-0.01]` | P | P | F | P | P | P | P | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-repeat_trap-messages0]` | P | P | F | P | P | P | P | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-semantic_repetition-messages2]` | P | P | F | P | P | P | P | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-repeat_trap-messages0]` | P | F | F | P | P | P | P | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | P | F | F | P | P | P | P | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-repeat_trap-messages0]` | F | F | F | P | P | P | P | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-natural_repetition-messages1]` | F | F | F | P | P | P | P | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | F | F | F | P | P | P | P | P | P | P | P | P | P |
+| Passed | 18 | 14 | 11 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 |
 
 </details>
 
@@ -146,24 +147,24 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 14:49:27 UTC
+## Run cost at 2026-12-20 14:57:53 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,413.3470 API-equivalent · 2,655,787,779 tokens
+$1,413.8943 API-equivalent · 2,656,920,065 tokens
 
-47.4491 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+47.5895 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2639904461 | 2618885070 | 0 | 4898599 | 2644803060 | 1411.6531 | 152.7375 |
+| gpt-6.3-astra | 2641035072 | 2620011994 | 0 | 4900274 | 2645935346 | 1412.2004 | 152.8778 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2650827157 | 2629524195 | 0 | 4960622 | 2655787779 | 1413.3470 | 47.4491 |
+| Total (elapsed) | 2651957768 | 2630651119 | 0 | 4962297 | 2656920065 | 1413.8943 | 47.5895 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1142755370 | 1134252219 | 0 | 1922734 | 1144678104 | 598.6355 | 47.4491 |
+| main | 1143885981 | 1135379143 | 0 | 1924409 | 1145810390 | 599.1827 | 47.5895 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -173,7 +174,7 @@ $1,413.3470 API-equivalent · 2,655,787,779 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2650827157 | 2629524195 | 0 | 4960622 | 2655787779 | 1413.3470 | 47.4491 |
+| Total (elapsed) | 2651957768 | 2630651119 | 0 | 4962297 | 2656920065 | 1413.8943 | 47.5895 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -677,8 +678,8 @@ $1,413.3470 API-equivalent · 2,655,787,779 tokens
 | replay 139 recorded SWE replies through the HTTP teacher with evaluation defaults | 1654357 | 1644923 | 0 | 2463 | 1656820 | 0.8320 | 0.0263 |
 | audit the HTTP trajectory and consolidate scored comparisons | 1720262 | 1714058 | 0 | 3535 | 1723797 | 0.8767 | 0.2021 |
 | replay the SWE trajectory and prepare direct ARC completion controls | 1548318 | 1543171 | 0 | 2364 | 1550682 | 0.7530 | 0.3032 |
-| measure direct ARC on both fixed task lists and audit the complete HTTP replay | 446768 | 445638 | 0 | 344 | 447112 | 0.2011 | 0.0075 |
-| Total (elapsed) | 2650827157 | 2629524195 | 0 | 4960622 | 2655787779 | 1413.3470 | 47.4491 |
+| measure direct ARC on both fixed task lists and audit the complete HTTP replay | 1577379 | 1572562 | 0 | 2019 | 1579398 | 0.7483 | 0.1479 |
+| Total (elapsed) | 2651957768 | 2630651119 | 0 | 4962297 | 2656920065 | 1413.8943 | 47.5895 |
 
 <!-- /measured-costs -->
 
@@ -3034,3 +3035,7 @@ Against the **earlier TT server** at 8a98e57bd17, top-1 57,623/58,152 (99.09%), 
 | 33,611 | 510/512 (99.61%) | .000282769 | .001266720 |
 
 Preparation, checking every causal index and scoring took .025 h including partial triage. Independent tests check the corresponding full synthetic 32K continuation. These SWE results do not replace that failing reasoning-text comparison.
+
+#### Direct answer measurements at 67f1856b425
+
+All 22 API cases passed with the transfer option off. The per-test matrix includes this additional evaluation-only revision. Scripts explicitly specify direct answers for the two control subsets. The original answer criteria, task hashes and ordinary sampling parameters remain unchanged.
