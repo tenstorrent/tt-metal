@@ -19213,8 +19213,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   DRAM power per byte (k_dram_b is per byte, not per request), the program gaps of a chunked plan. Probe: the power
   telemetry per plan at a pinned TDP (no device setting changes: read only).
 - **NAT23-2 (2026-12-20, §2.99.3): the 2D untilize is priced at BANDS' constants** (RM_U_*, 3190 cycles at W 14) against
-  mm2d_compute's 0.9-1.3 k (C_RMR, W 14): a 2D fit (C_RMR at several W, few K blocks so the zone buffer holds) before
-  2D_RMU replaces them; with it m2048 picks ibw 16 (489.9 vs the head's 487.3, the NAT23-1 close call).
+  mm2d_compute's C_RMR zones (Galaxy 298345, sh 1, per call, TRISC 0 / 1 / 2): W 6 (l70_wo_p1k, in place and prep) 967 /
+  1263 / 866, W 14 (q27_o_p512) 888 / 1291 / 1186: per call, nearly no per-tile term (T1: 1242 + 3.5 W). With
+  2D_RMU=1242:3.5 m2048 picks 1 chunk ibw 16 (492.8 priced; measured 489.9 vs the head's 2 chunks 487.3, the NAT23-1 close
+  call) and the Galaxy rm=1 moves against the head grow from 29 to 38 of 332 (pharn): each needs its ABBA before it lands.
 - **NAT22-2 (2026-12-20, §2.99): the head's row-major q27_gateup_p4k (Galaxy, 2 chunks tr 1 pc 5,28 / 6,28) throws** on
   device: static circular buffers end at 1557440, an L1 buffer is at 1556480 (program 2). The L1 budget of a row-major
   2D chunk misses about 1 KB. tcheda/automatmul-nat22 picks another plan there (1334.5 us).
