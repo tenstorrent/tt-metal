@@ -1796,8 +1796,13 @@ protected:
             program,
             R"(
 #include "api/dataflow/dataflow_api.h"
+#include "dev_mem_map.h"
 void kernel_main() {
-    volatile tt_l1_ptr uint32_t* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(0));
+    uint32_t flag_addr = get_arg_val<uint32_t>(0);
+#ifdef ARCH_QUASAR
+    flag_addr += MEM_L1_UNCACHED_BASE;
+#endif
+    volatile tt_l1_ptr uint32_t* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flag_addr);
     const uint32_t max_spins = get_arg_val<uint32_t>(1);
     uint32_t result = 3;
     for (uint32_t i = 0; i < max_spins; ++i) {

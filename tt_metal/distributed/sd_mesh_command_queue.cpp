@@ -422,7 +422,17 @@ void SDMeshCommandQueue::dispatch_program(
             tt::llrt::internal_::wait_for_idle(context, device->id(), program_cores);
         }
         for (auto* device : local_devices) {
-            tt_metal::host_capture::program_done(context, device->id(), program);
+            bool others_in_flight = false;
+            {
+                std::lock_guard<std::mutex> guard(logical_cores_mutex_);
+                const auto it = programs_in_flight_.find(device->id());
+                others_in_flight = asynchronous_slow_dispatch_enabled_ && it != programs_in_flight_.end() &&
+                                   !it->second.empty();
+            }
+            // With another program still running the window stays open, so that the next launch is marked as overlapped.
+            if (!others_in_flight) {
+                tt_metal::host_capture::program_done(context, device->id(), program);
+            }
             tt_metal::detail::ReadDeviceProfilerResults(device);
         }
     } else {
