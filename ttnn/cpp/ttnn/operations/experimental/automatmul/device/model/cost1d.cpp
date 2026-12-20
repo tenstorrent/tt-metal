@@ -435,7 +435,12 @@ bool dedq_enabled() { return debug::get_or("1D_DEDPUB", "1") != "0"; }
 // (hook 1D_I0ISS=line) priced notra_m128_k4096 p1i32 at 1.185 of its measured time (45.18 / 38.13 us), the flat issue
 // at its zones' rate. Debug hook 1D_I0ISS=0: noc::C_ISS in0_tt 36 (A / B only)
 constexpr double C_I0TT_PG = 44.4, C_I0TT_L0 = 38.975, C_I0TT_B = 0.0095640;
-bool i0iss_enabled() { return debug::get_or("1D_I0ISS", "1") != "0"; }
+// TINY15 (DESIGN.md 2.97 TINY15): HELD (default 0, the head's in0_tt 36): with PK (DESIGN.md 2.103) the 8-row tt 1D it
+// was measured for is no longer picked (grid 2007: no pick moves either way), and the only picks it moves are 32-row
+// 2 KiB tt / amm sender ties that are unmeasured or contradicted where it matters (QB2 il_q27_inproj_m128 prep tt -> amm:
+// QB2 289411 measured tt 4.8 % faster; fabric on, sub84 / sub86o m32 tt -> amm). Hook 1D_I0ISS=1|line: TINY14's flat
+// 44.4 / TINY13's line (A / B)
+bool i0iss_enabled() { return debug::get_or("1D_I0ISS", "0") != "0"; }
 // TINY14 (DESIGN.md 2.97 TINY14): the in0 sender's per-block steps net of the profiler's own cost. The zones read 50
 // (I0S_RSV) + 32 (I0S_BAR end -> I0S_SEM start) + 45 (I0S_SEM at ready receivers) = 128 cycles per block (TINY13), but a
 // zone around a statement that does not wait reads 38-43 cycles (288194, §2.97 BANDS zone probe: the zone's own cost),
@@ -620,7 +625,7 @@ double in0_tt_page_cyc(double page_bytes) {
     if (!i0iss_enabled()) {
         return noc::c_iss("in0_tt");
     }
-    return debug::get_or("1D_I0ISS", "1") == "line" ? C_I0TT_L0 + C_I0TT_B * page_bytes : C_I0TT_PG;
+    return debug::get_or("1D_I0ISS", "0") == "line" ? C_I0TT_L0 + C_I0TT_B * page_bytes : C_I0TT_PG;
 }
 // PK (DESIGN.md 2.103): the amm sender's stacked th-row pages, per block and per page (MEASURED: Galaxy 298531)
 constexpr double PK_ISS_BLK = 140.0, PK_ISS_PG = 36.0;

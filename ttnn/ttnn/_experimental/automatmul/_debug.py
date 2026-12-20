@@ -127,8 +127,8 @@ ones this package applies (the ops' arguments):
                       (the 1D launch gap + the replay boundary's share; DESIGN.md 2.48 FIT-3b; A / B only)
   1D_DEDPUB=0         C++: the dedicated in0 sender (fabric bit) priced with each block landing at its own read, without
                       the strip block queued ahead of it at the NoC0 doors (DESIGN.md 2.48 FIT6; A / B only)
-  1D_I0ISS=0|line     C++: the tt in0 sender's DRAM page issue at noc::C_ISS in0_tt 36 (0), or TINY13's line by page bytes
-                      (line), instead of C_I0TT_PG 44.4 at every page size (DESIGN.md 2.97 TINY13 / TINY14; A / B only)
+  1D_I0ISS=1|line     C++: the tt in0 sender's DRAM page issue at C_I0TT_PG 44.4 at every page size (1, TINY14), or TINY13's
+                      line by page bytes (line), instead of noc::C_ISS in0_tt 36 (default, held: DESIGN.md 2.97 TINY15)
   1D_I0BLK=N          C++: N cycles per block (0: none) for both in0 senders' per-block steps (slot reserve, credit check)
                       instead of C_I0_BLK 15 (DESIGN.md 2.97 TINY14; TINY13's zone reading was 128 on the tt sender; A / B)
   1D_I0DOOR=0|2       C++: the tt in0 sender's block lands at its own read (0), or after its share of the il block by the
