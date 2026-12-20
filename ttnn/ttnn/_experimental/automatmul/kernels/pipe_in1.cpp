@@ -128,7 +128,7 @@ void kernel_main() {
     for (uint32_t b = 0; b < NB; ++b) {
         relay.reserve_back(static_cast<uint16_t>(wblk));
         pipe.wait_front(b + 1 - acked);  // cumulative from the oldest unacked entry
-#ifdef AMM_IN0_PACE
+#if defined(AMM_IN0_PACE) && !defined(AMM_PACE_POST)
         pace.set(b + 1);
 #endif
 #ifdef AMM_PIPE_ZACK  // (GCB6 probe hook PIPE_ZACK: block b landed, timestamped)
@@ -142,6 +142,9 @@ void kernel_main() {
 #endif
             ++acked;
         }
+#if defined(AMM_IN0_PACE) && defined(AMM_PACE_POST)
+        pace.set(b + 1);  // (GCB8 A/B hook PIPE_PACEPOST: the paced gather's count behind the ack, off its path)
+#endif
     }
     if (acked < NB) {
         pipe.pop_front(NB - acked, noc);

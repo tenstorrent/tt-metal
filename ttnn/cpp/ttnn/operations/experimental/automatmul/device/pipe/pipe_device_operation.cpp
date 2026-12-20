@@ -385,6 +385,9 @@ ProgramDescriptor build_descriptor(
     }
     if (s.form == PipeForm::Gather && p.in0_pace) {  // GCB7: the landed count for the paced gather
         k1.defines.emplace_back("AMM_IN0_PACE", std::to_string(p.in0_pace));
+        if (debug::get("PIPE_PACEPOST") == std::optional<std::string>("1")) {  // GCB8 A/B hook: the count after the ack
+            k1.defines.emplace_back("AMM_PACE_POST", "1");
+        }
     }
     if (p.in1_rko) {  // GCB8: the layer published in arrival order, then the ring's rest and this core's wrap
         k1.defines.emplace_back("AMM_PIPE_RKO", std::to_string(s.ring_blocks - s.NB));
@@ -410,12 +413,16 @@ ProgramDescriptor build_descriptor(
     ck.core_ranges = wk;
     const uint32_t cb_recv = p.spill ? kPart : kOut;  // (ks_role 0: never used; an id the program has)
     ck.compile_time_args = {kIn0, kIn1, s.untilize ? tl_id(attrs) : kOut, kPart, s.MR, s.W, s.KB, s.NB, p.sbh, p.sbw, p.spill, 1u,
-                            (s.in0_stream || s.in0_tr) ? 0u : 1u, 0u, 0u, s.W, p.sbh, p.sbw, cb_recv};
+                            (s.in0_stream || s.in0_tr) ? 0u : 1u, 0u,
+                            // GCB8 A/B hook PIPE_SKIPMM=1: no matmul (timing only: the consumer without its compute)
+                            debug::get("PIPE_SKIPMM") == std::optional<std::string>("1") ? 1u : 0u, s.W, p.sbh, p.sbw,
+                            cb_recv};
     for (uint32_t i = 0; i < s.R; ++i) {
         ck.runtime_args.emplace_back(attrs.workers[i],
                                      std::vector<uint32_t>{1u, 0u, 0u, 0u, (s.ring_order || p.in1_rko) ? i : 0u});
     }
-    ck.defines = hw::fast_mm_defines(32);
+    // (GCB8 A/B hook PIPE_FASTMM=0: matmul_block instead of the row loop, as tt-metal's compute)
+    ck.defines = debug::get("PIPE_FASTMM") == std::optional<std::string>("0") ? hw::Defines{} : hw::fast_mm_defines(32);
     ck.defines.emplace_back("AMM_PIPE", "1");
     if (debug::get("PIPE_NOBLKZ") == std::optional<std::string>("1")) {  // GCB6 profiling hook: no per-block zones
         ck.defines.emplace_back("AMM_NO_BLKZONE", "1");
