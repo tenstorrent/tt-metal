@@ -62,9 +62,17 @@ struct RouterBank {
         const Noc noc;
         DataflowBuffer weights(1);
         const uint32_t copy = worker % copies;
+#ifdef INK_MOE_FOLD_STAGGER
+        for (uint32_t lane = 0; lane < 8; ++lane) {
+            const uint32_t p = column * 8 + shift_plane(worker, lane);
+            weights.reserve_back(72);
+            for (uint32_t i = 0; i < 9; ++i) {
+                const uint32_t j = shift_packet(worker, i);
+#else
         for (uint32_t p = column * 8; p < (column + 1) * 8; ++p) {
             weights.reserve_back(72);
             for (uint32_t j = 0; j < 9; ++j) {
+#endif
                 uint32_t packet = p * 9 + j;
                 auto src = base + (copy * packets + packet / owners) * size;
                 auto peer = xy((packet + copy * 23) % owners);

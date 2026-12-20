@@ -109,7 +109,12 @@ void kernel_main() {
          part += router_step) {
         DataflowBuffer bias_tile(43);
         const uint32_t first_col = (worker % router_parts) * router_columns;
+#ifdef INK_MOE_FOLD_STAGGER
+        for (uint32_t i = first_col; i < first_col + router_columns; ++i) {
+            const auto col = ink::moe::prefill::shift_column(worker, i);
+#else
         for (uint32_t col = first_col; col < first_col + router_columns; ++col) {
+#endif
             bias_tile.reserve_back(1);
             noc.async_read(bias, bias_tile, 4096, {.page_id = col}, {});
             noc.async_read_barrier();

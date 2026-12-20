@@ -337,6 +337,31 @@ struct DownGrid {
             ready.up(noc, peer & 255, peer >> 8, 1);
         }
         ready.wait_min(8 * (i / 2 + 1));
+#ifdef INK_MOE_FOLD_BURSTS
+        // CB56 aliases the two retired 72-page halves of CB1. Each
+        // slot contains nine consecutive packets, one per K tile.
+        // Only real triples are fetched. Never read a padded triple.
+        const unsigned bytes = ((n + 2) / 3) * 2048;
+        dst.reserve_back(72);
+#ifdef INK_MOE_TIMES
+        const auto start = get_timestamp_32b();
+#endif
+        for (unsigned j = 0; j < 9; ++j) {
+            const unsigned index = (slot + j) % 9;
+            const auto peer = xy(origin + 3 * index);
+            noc.async_read(
+                UnicastEndpoint{},
+                dst,
+                bytes,
+                {.noc_x = peer & 255, .noc_y = peer >> 8, .addr = block},
+                {.offset_bytes = index * 6 * 2048});
+        }
+        noc.async_read_barrier();
+#ifdef INK_MOE_TIMES
+        elapsed += get_timestamp_32b() - start;
+#endif
+        dst.push_back(72);
+#else
 #if defined(INK_MOE_FOLD_W2) && INK_MOE_FOLD_W2 == 2
         constexpr unsigned copies = 2;
 #else
@@ -363,6 +388,7 @@ struct DownGrid {
 #endif
             dst.push_back(9 * copies);
         }
+#endif
         return elapsed;
     }
 };

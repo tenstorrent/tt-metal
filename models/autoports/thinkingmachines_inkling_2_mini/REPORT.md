@@ -1,4 +1,4 @@
-Current item: measure ARC completion at low effort and 8192 output tokens | started 2026-12-20 12:43:52 UTC | next: test the separate W2 expert sums against FP32 | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: run ARC low effort and stage the 2048-row expert transfer benchmark | started 2026-12-20 12:44:43 UTC | next: compare W2 summation and prefill speed | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2829,3 +2829,9 @@ The device job completed in 327.1 s (.091 h). All four exact independent and res
 ### ARC completion diagnostic at 4b040c0134f
 
 Run all 22 API cases followed by the paired low-effort samples. This is the original engine with the additional test recipe. The checkpoint template maps high and low to .9 and .2. Each task gets a fresh generation with no output forced.
+
+### Folded prefill transfer experiment
+
+At 2,048 tokens the 24 folded visits run 384 times per 32K prompt. A 1.20 s reduction requires 3.125 ms saved per expert program. [Prior isolated timing](tt/moe/NOTES.md) measured 13.251 ms including 1.814 ms dispatch, 6.033 ms gate/up and 5.057 ms down. The 290-triple critical worker has a 3.960 ms gate/up multiplication bound at 64 cycles per tile and 1,350 MHz. The down bound alone is 1.81 ms. Expect about 1.03 s off 32K if the combined transfer changes work, with optimistic 1.28 s. Test in the isolated program first. The 128-row case already has a .86–.94 ms weight floor and lacks this long transfer schedule.
+
+Keep the physical 16-row slots and try packing five triples, falling back on the original plan if any partition or table overflows. Batch each down stripe into one read. Rotate the order of the independent router destinations without changing the order inside a sum. Expand the first PACK chunk of the next gate/up triple while retiring the last. Compare each against the unmodified schedule and the narrow independent control on the same inputs. No change to the deployed graph. Preparation estimate .20 h bound and 1.50 h prototype, actual .36 h total including .14 h initial bound. Offline checks covered over 16 million assignments, capacity fallbacks, both signs, router and expansion order and 100 cross-compiled native objects. Additional integration estimate .06 h and .15–.4 h on hardware.

@@ -20,6 +20,7 @@ def resident_buffers(
     fold_coop=False,
     fold_assist=False,
     w13_rows=False,
+    fold_bursts=False,
 ):
     """Reuse dead CB storage across router, resident W13 and ordered W2 phases."""
 
@@ -32,8 +33,10 @@ def resident_buffers(
         return ttnn.CBDescriptor(total_size=kib * 1024, core_ranges=cores, format_descriptors=descriptions)
 
     return [
-        shared(144, bf=(0, 56, 59) if fold_coop else (0, 56)),  # tilized input, W2 activation
-        shared(288, bf=(1,), fp=(50, 17)),  # router projection, dispatch plan, W13, low accumulator
+        # On the burst diagnostic CB56 occupies both halves of retired CB1.
+        # W13 consumes the last CB1 stripe before the global activation fence.
+        shared(144, bf=(0, 59) if fold_bursts else (0, 56, 59) if fold_coop else (0, 56)),
+        shared(288, bf=(1, 56) if fold_bursts else (1,), fp=(50, 17)),
         shared(176 if team else 264, bf=(6,), fp=(16,)),  # interleaved input cache, high accumulator
         # Paired W13 consumes one raw input slab at a time. The second
         # slab holds tilized low rows. W2 reuses the first for four
@@ -120,6 +123,7 @@ def program(
     fold_work=False,
     fold_overlap=False,
     fold_w2=0,
+    fold_pack=0,
     router_copies=0,
     router_short=False,
     router_block=False,
@@ -148,6 +152,22 @@ def program(
         raise ValueError("Eight expert planes require resident TMXACD with corrected SiTU and normalization")
     if (fold_issue and not (fold_grid or fold_local)) or (fold_teams and not fold_local):
         raise ValueError("Grouped issue requires DM expansion, shared W2 requires local down tiles")
+    if fold_pack and not (
+        fold_pack in (1, 2, 3, 4, 7, 8, 11, 15)
+        and 512 < rows <= 2048
+        and fold
+        and fold_columns == 20
+        and fold_assist == 85
+        and fold_work
+        and fold_overlap
+        and fold_teams
+        and not fold_w2
+        and router_copies == 1
+        and router_block
+        and not route_signs
+        and tuple(weights[0].shape) == (32, 2304, 32)
+    ):
+        raise ValueError("Long folded probe needs columns20-four-work-lag, one router bank and blocked router")
     if fold_w2 and (fold_w2 not in (1, 2) or not (fold_teams and fold_issue) or (fold_w2 == 2 and not fold_stream)):
         raise ValueError("Adjacent lanes require down teams and grouped copies, paired W2 requires pipelined capture")
     if fold_overlap and (not fold_teams or fold_stream or fold_w2 or fold_coop not in (1, 2)):
@@ -264,6 +284,9 @@ def program(
             flags.append(("INK_MOE_FOLD_W2", str(int(fold_w2))))
         if fold_overlap:
             flags.append(("INK_MOE_FOLD_OVERLAP", "1"))
+        for bit, name in ((1, "PACK15"), (2, "BURSTS"), (4, "STAGGER"), (8, "LEAD")):
+            if fold_pack & bit:
+                flags.append(("INK_MOE_FOLD_" + name, "1"))
         if fold_work:
             flags.append(("INK_MOE_FOLD_WORK", "1"))
         if fold_columns:
@@ -492,6 +515,7 @@ def program(
                 bool(fold_coop),
                 bool(fold_assist),
                 w13_rows,
+                bool(fold_pack & 2),
             )
             + (
                 [
@@ -590,6 +614,7 @@ def launch(
     fold_work=False,
     fold_overlap=False,
     fold_w2=0,
+    fold_pack=0,
     router_copies=0,
     router_short=False,
     router_block=False,
@@ -677,6 +702,7 @@ def launch(
         fold_work=fold_work,
         fold_overlap=fold_overlap,
         fold_w2=fold_w2,
+        fold_pack=fold_pack,
         router_copies=router_copies,
         router_short=router_short,
         router_block=router_block,

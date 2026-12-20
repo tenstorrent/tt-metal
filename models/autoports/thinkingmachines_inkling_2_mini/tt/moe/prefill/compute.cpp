@@ -165,7 +165,12 @@ void kernel_main() {
             for (uint32_t p = 0; p < 8; ++p) {
                 for (uint32_t k = 0; k < 72; k += 8) {
                     bank.wait_front(8);
+#ifdef INK_MOE_FOLD_STAGGER
+                    const unsigned dst = shift_plane(worker, p) / 2;
+                    matmul_block_k<true>(router_input, router_weights, k, 0, dst, 0, 1, 1, 8, 8, 1);
+#else
                     matmul_block_k<true>(router_input, router_weights, k, 0, p / 2, 0, 1, 1, 8, 8, 1);
+#endif
                     bank.pop_front(8);
                 }
             }

@@ -5,6 +5,21 @@
 #include <cstdint>
 
 namespace ink::moe::prefill {
+#ifdef INK_MOE_FOLD_STAGGER
+#if !defined(INK_MOE_ROUTER_BLOCK) || INK_MOE_ROUTER_BANK != 1 || defined(INK_MOE_SHORT_COLUMNS) || \
+    !defined(INK_MOE_FOLD_COLUMNS) || !defined(INK_ROUTE_SUM) || INK_ROUTE_PLANES != 8
+#error "Staggered folded routes require four independent blocked sums and one resident bank"
+#endif
+// A group of 16 workers starts at 16 distinct (column, plane pair)
+// positions. The original output records retain their column order.
+constexpr uint32_t shift_column(uint32_t worker, uint32_t column) { return (column + (worker >> 2)) & 3; }
+constexpr uint32_t stored_column(uint32_t worker, uint32_t column) { return (column - (worker >> 2)) & 3; }
+constexpr uint32_t shift_plane(uint32_t worker, uint32_t plane) { return (plane + worker * 2) & 7; }
+constexpr uint32_t shift_packet(uint32_t worker, uint32_t index) {
+    const uint32_t offset = index + (worker >> 4);
+    return offset < 9 ? offset : offset - 9;
+}
+#endif
 // At most 2048*8 assignments. Rounding each of 128 expert lists to a multiple of
 // group_size adds <128 blocks. Round the final group to eight slots.
 #if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)

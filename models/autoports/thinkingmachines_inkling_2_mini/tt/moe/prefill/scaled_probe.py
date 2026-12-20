@@ -423,8 +423,22 @@ def check(
             if fold:
                 key = fold_schedule + ("-w" + str(fold_w2) if fold_w2 else "")
                 print("fold schedule", key, flush=True)
-            fold_stream = fold_schedule.endswith("-stream")
-            method = fold_schedule.removesuffix("-stream")
+            # Keep the base schedule unchanged for each control. Only the
+            # individual pack, burst and router switches differ.
+            method, _, extra_mode = fold_schedule.partition("+")
+            fold_pack = {
+                "": 0,
+                "slots": 1,
+                "bursts": 2,
+                "slots-bursts": 3,
+                "stagger": 4,
+                "slots-bursts-stagger": 7,
+                "lead": 8,
+                "slots-bursts-lead": 11,
+                "all": 15,
+            }[extra_mode]
+            fold_stream = method.endswith("-stream")
+            method = method.removesuffix("-stream")
             fold_overlap = method.endswith("-lag")
             method = method.removesuffix("-lag")
             fold_work = method.endswith("-work")
@@ -523,6 +537,7 @@ def check(
                             fold_work=fold_work,
                             fold_overlap=fold_overlap,
                             fold_w2=fold_w2,
+                            fold_pack=fold_pack,
                             router_copies=copies,
                             router_short=router_short,
                             router_block=router_block,
@@ -590,6 +605,7 @@ def check(
                     fold_work=fold_work,
                     fold_overlap=fold_overlap,
                     fold_w2=fold_w2,
+                    fold_pack=fold_pack,
                     fold_clocks=fold_clocks,
                     router_copies=copies,
                     router_short=router_short,
@@ -797,6 +813,14 @@ def main():
             "columns16-four-work-lag",
             "columns20-three-work-lag",
             "columns20-four-work-lag",
+            "columns20-four-work-lag+slots",
+            "columns20-four-work-lag+bursts",
+            "columns20-four-work-lag+slots-bursts",
+            "columns20-four-work-lag+stagger",
+            "columns20-four-work-lag+slots-bursts-stagger",
+            "columns20-four-work-lag+lead",
+            "columns20-four-work-lag+slots-bursts-lead",
+            "columns20-four-work-lag+all",
             "columns20-five-work-lag",
             "columns24-four-work-lag",
             "columns24-work-lag",

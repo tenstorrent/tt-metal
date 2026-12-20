@@ -319,7 +319,10 @@ void kernel_main() {
             for (uint32_t i = 0; i < router_step && part + i < remaining; ++i) {
                 for (uint32_t col = 0; col < 4; ++col) {
                     for (uint32_t half = 0; half < 2; ++half) {
-#ifdef INK_MOE_ROUTER_PAIR
+#ifdef INK_MOE_FOLD_STAGGER
+                        static_assert(router_step == 16, "Staggered column stores require 16 rows");
+                        const uint32_t src = stored_column(worker, col) * 2048 + half * 256 + (i % 16) * 16;
+#elif defined(INK_MOE_ROUTER_PAIR)
                         const uint32_t src = (2 * col + i / 16) * 2048 + half * 256 + (i % 16) * 16;
 #else
                         const uint32_t src = col * 2048 + (i / 16) * 512 + half * 256 + (i % 16) * 16;

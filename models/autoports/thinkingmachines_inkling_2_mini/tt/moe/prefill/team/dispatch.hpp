@@ -106,6 +106,37 @@ public:
     }
 };
 
+#ifdef INK_MOE_FOLD_PACK15
+#if !defined(INK_MOE_FOLD_COLUMNS) || defined(INK_MOE_COALESCE) || defined(INK_MOE_BALANCE)
+#error "Compact triple slots require the column planner with per-token scatter"
+#endif
+// Keep physical slots at 16 rows. Nominally fill only five complete
+// triples. Revert to the original layout as a unit if any list would
+// overflow. The slot-count limit is already a multiple of teams.
+inline bool five_triples(Words totals) {
+    uint32_t slots = 0;
+    for (uint32_t p = 0; p < partitions; ++p) {
+        uint32_t n = 0;
+        for (uint32_t e = 0; e < 128; ++e) {
+            n += (totals[128 * p + e] + 14) / 15;
+        }
+        if (n > max_partition) {
+            return false;
+        }
+        slots += n;
+    }
+    return slots <= max_slots;
+}
+constexpr uint32_t slot_flag = 1u << 31;
+inline uint32_t physical_row(uint32_t position) {
+    if (position & slot_flag) {
+        const uint32_t index = position & ~slot_flag;
+        return index + index / 15;
+    }
+    return position;
+}
+#endif
+
 inline void assign(volatile tt_l1_ptr Full* schedule, Words counts, uint32_t blocks) {
     const auto bases = counts + 128 * blocks;
     for (uint32_t p = 0; p < partitions * 128; ++p) {
@@ -121,6 +152,12 @@ inline void assign(volatile tt_l1_ptr Full* schedule, Words counts, uint32_t blo
             data[e] = old;
         }
     }
+#ifdef INK_MOE_FOLD_PACK15
+    const bool compact = five_triples(bases);
+    const uint32_t capacity = compact ? 15 : 16;
+#else
+    constexpr uint32_t capacity = 16;
+#endif
     uint32_t sizes[3] = {};
 #ifdef INK_MOE_SHARE_W2
     uint32_t positions[3] = {};
@@ -142,7 +179,13 @@ inline void assign(volatile tt_l1_ptr Full* schedule, Words counts, uint32_t blo
         for (uint32_t p = 0; p < partitions; ++p) {
             const auto index = 128 * p + e;
             const auto n = bases[index];
+#ifdef INK_MOE_FOLD_PACK15
+            // This bit accompanies the usual prefix and per-row count.
+            // A partition never crosses either table bound.
+            bases[index] = slot * capacity | (compact ? slot_flag : 0);
+#else
             bases[index] = slot * 16;
+#endif
 #ifdef INK_MOE_SHARE_W2
             // Each CB48 slot holds 18 tiles. Only participating workers
             // advance, so each may receive this expert at a different slot.
@@ -150,9 +193,9 @@ inline void assign(volatile tt_l1_ptr Full* schedule, Words counts, uint32_t blo
                 targets |= (128u + positions[p]++ % down_slots * 18) << (8 * p);
             }
 #endif
-            for (uint32_t j = 0; j < n; j += 16) {
+            for (uint32_t j = 0; j < n; j += capacity) {
                 schedule->expert[slot] = e;
-                schedule->length[slot] = n - j < 16 ? n - j : 16;
+                schedule->length[slot] = n - j < capacity ? n - j : capacity;
                 schedule->list[p][sizes[p]++] = slot++;
             }
         }
@@ -234,8 +277,14 @@ inline void distribute(
         for (uint32_t i = 0; i < 32 && worker * 32 + i < rows; ++i) {
             for (uint32_t j = 0; j < 8; ++j) {
                 const uint32_t e = data[256 + 16 * i + j];
+#ifdef INK_MOE_FOLD_PACK15
+                const uint32_t cursor = data[e];
+                data[e] = cursor + 1;
+                const uint32_t pos = physical_row(cursor);
+#else
                 const uint32_t pos = data[e];
                 data[e] = pos + 1;
+#endif
                 put(schedule->token[pos / 16][pos % 16], pack_token(worker * 32 + i, blocks));
                 put(schedule->weight[pos / 16][pos % 16], data[256 + 16 * i + j + 8]);
             }

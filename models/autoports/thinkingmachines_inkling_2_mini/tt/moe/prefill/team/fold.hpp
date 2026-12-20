@@ -10,6 +10,26 @@
 #include "fold_pair.hpp"
 #endif
 
+#ifdef INK_MOE_FOLD_BURSTS
+#if !defined(INK_MOE_FOLD_TEAMS) || !defined(INK_MOE_FOLD_OVERLAP) || defined(INK_MOE_FOLD_W2)
+#error "Down bursts require the grouped triple pipeline"
+#endif
+namespace ckernel {
+// Same tile order and MATH loop as matmul_block_k. Only the left
+// operand's K stride changes, from one tile to six.
+ALWI void down_burst([[maybe_unused]] unsigned triple, unsigned call_line = __builtin_LINE()) {
+    LLK_SAN_FUNCTION();
+    state_configure(48, 56, call_line);
+    UNPACK(({
+        for (unsigned k = 0; k < 9; ++k) {
+            llk_unpack_AB_matmul(56, 48, 6 * k + triple, 2 * k, 2, 1, 9);
+        }
+    }));
+    MATH((matmul_block_math_dynamic_throttle<true>(56, 48, 0, 0, 2, 1, 9)));
+}
+}  // namespace ckernel
+#endif
+
 namespace ink::moe::prefill::resident {
 // A compact W13 or W2 block already carries rows in token order.
 // Reuse the resident weights across its consecutive triples.
@@ -51,7 +71,14 @@ inline bool folded_columns(DataflowBuffer& factors, unsigned i, bool load, unsig
         for (unsigned k = 0; k < 72; k += 8) {
 #ifdef INK_MOE_FOLD_ASSIST
             const unsigned src = (INK_MOE_FOLD_ASSIST >> (k / 8)) & 1 ? 58 : 60;
+#ifdef INK_MOE_FOLD_LEAD
+#if INK_MOE_FOLD_ASSIST != 85
+#error "Early W13 expansion requires BRISC chunks 0, 2, 4 and 6"
+#endif
+            if (src == 60 && !(first && k == 8))
+#else
             if (src == 60)
+#endif
 #else
             constexpr unsigned src = 60;
 #endif
@@ -79,6 +106,20 @@ inline bool folded_columns(DataflowBuffer& factors, unsigned i, bool load, unsig
             }
             DataflowBuffer(src).pop_front(8);
         }
+#if defined(INK_MOE_FOLD_LEAD) && defined(TRISC_PACK)
+        // Chunk 8 of this triple has already been published. Fill
+        // the next free half of CB60 with the next triple's first
+        // PACK-owned chunk while UNPACK and MATH retire the tail.
+        if (first + 3 < n) {
+            expanded.reserve_back(8);
+            fold::expand<false>(
+                reinterpret_cast<const uint32_t*>(input + 8 * 64),
+                reinterpret_cast<uint32_t*>(expanded.get_write_ptr() << 4),
+                triple(first + 3, n),
+                8);
+            expanded.push_back(8);
+        }
+#endif
         lap<4>();
 #ifdef INK_MOE_FOLD_OVERLAP
         // Retain the whole ring boundary for W2 on every worker.
@@ -325,13 +366,19 @@ inline void folded_down(
 #else
             constexpr unsigned step = 3;
 #endif
+#ifdef INK_MOE_FOLD_BURSTS
+            activation.wait_front(72);
+#endif
             for (unsigned first = 0; first < n; first += step) {
 #ifdef INK_MOE_QUADS
                 const unsigned code = full ? quad(first) : triple(first, n);
 #else
                 const unsigned code = triple(first, n);
 #endif
-#ifdef INK_MOE_FOLD_LOCAL
+#ifdef INK_MOE_FOLD_BURSTS
+                tile_regs_acquire();
+                ckernel::down_burst(first / 3);
+#elif defined(INK_MOE_FOLD_LOCAL)
                 activation.wait_front(9);
                 tile_regs_acquire();
                 matmul_block_k<true>(56, 48, 0, 0, 0, 0, 2, 1, 9, 9, 2);
@@ -378,6 +425,9 @@ inline void folded_down(
 #endif
                 lap<9>();
             }
+#ifdef INK_MOE_FOLD_BURSTS
+            activation.pop_front(72);
+#endif
 #ifdef INK_MOE_QUADS
             if (full) {
                 ready.pop_front(2);
