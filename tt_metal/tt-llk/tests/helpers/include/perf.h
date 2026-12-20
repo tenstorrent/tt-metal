@@ -387,7 +387,7 @@ inline void _perf_mock_srcb_reuse_(const std::uint32_t a_count, const std::uint3
 #if defined(ARCH_BLACKHOLE)
 // Blackhole gives a source with UNPACR_NOP, which waits like an UNPACR for the bank the unpacker writes next, zeroes it
 // and sets it valid, as the rest of the Blackhole LLK does. SETDVALID after an unpack to Dest moves the SrcA bank math
-// reads without moving the one unpacks write (TEN-3868), and gives the bank the format of the last UNPACR rather than
+// reads without moving the one unpacks write, and gives the bank the format of the last UNPACR rather than
 // the unpacker's configured one.
 inline void _perf_unpack_zero_set_valid_(const bool set_a, const bool set_b)
 {
