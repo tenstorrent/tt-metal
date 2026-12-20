@@ -100,8 +100,8 @@ def runs_tile_shape_paths(
     representative slice of the matrix covers them.
 
     Perf times partial tiles on the rows WH/BH perf also times: Float16_b add, the
-    same-format Float16_b multiply, Float32 add and Float32 HiFi4 multiply, and Int8 -> Int32
-    add and subtract. Direct indexing stays on the Float16_b add row.
+    same-format Float16_b multiply, Float32 add, Float32 HiFi3 and HiFi4 multiply, and
+    Int8 -> Int32 add and subtract. Direct indexing stays on the Float16_b add row.
     """
     if dest_sync != DestSync.Half:
         return False
@@ -119,8 +119,9 @@ def runs_tile_shape_paths(
         )
         if enable_direct_indexing or mixed_float_pair:
             return False
-    if math_fidelity == MathFidelity.HiFi4:
-        # Float32 is the only swept input format that keeps HiFi fidelities on Quasar.
+    if math_fidelity in (MathFidelity.HiFi3, MathFidelity.HiFi4):
+        # Float32 is the only swept input format that keeps HiFi fidelities on Quasar. HiFi3
+        # and HiFi4 are the Float32 multiply fidelities WH/BH perf times; each phase adds cost.
         return mathop == MathOperation.Elwmul and input_format == DataFormat.Float32
     if math_fidelity != MathFidelity.LoFi:
         return False
