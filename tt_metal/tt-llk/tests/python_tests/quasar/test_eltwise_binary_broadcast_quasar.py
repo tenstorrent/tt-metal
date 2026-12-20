@@ -522,3 +522,61 @@ def test_eltwise_binary_broadcast_math_tile_shape_quasar(
         loop_factor,
         compile_time_math_shape=True,
     )
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=[InputOutputFormat(DataFormat.Float16, DataFormat.Float16)],
+    dest_acc=[DestAccumulation.No],
+    mathop=[MathOperation.Elwmul],
+    broadcast_type=[BroadcastType.Column],
+    math_fidelity=[MathFidelity.HiFi3, MathFidelity.HiFi4],
+    dest_sync=[DestSync.Half],
+    unpack_to_dest=[False],
+    tile_dimensions=lambda formats, broadcast_type: [
+        tile_dims
+        for tile_dims in binary_broadcast_tile_dimensions(
+            formats, broadcast_type, is_perf=False
+        )
+        if tuple(tile_dims) in ((1, 32), (2, 32), (4, 32), (8, 32), (32, 32))
+    ],
+    input_dimensions=runtime(
+        lambda dest_acc, dest_sync, tile_dimensions: binary_broadcast_input_dimensions(
+            dest_acc, dest_sync, tile_dimensions, is_perf=False
+        )
+    ),
+    acc_to_dest=lambda input_dimensions, tile_dimensions: binary_broadcast_acc_to_dest_modes(
+        input_dimensions, tile_dimensions
+    ),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_eltwise_binary_broadcast_float16_dest16_quasar(
+    formats,
+    dest_acc,
+    mathop,
+    broadcast_type,
+    math_fidelity,
+    dest_sync,
+    unpack_to_dest,
+    tile_dimensions,
+    input_dimensions,
+    acc_to_dest,
+    run_types,
+    loop_factor,
+):
+    """HiFi3 and HiFi4 column multiplies with Float16 sources and a 16-bit Dest, on the two-face tiles that run one face row per pass and on the four-face tile, with both accumulation modes and several successive tiles."""
+    test_eltwise_binary_broadcast_quasar(
+        formats,
+        dest_acc,
+        mathop,
+        broadcast_type,
+        math_fidelity,
+        dest_sync,
+        unpack_to_dest,
+        tile_dimensions,
+        input_dimensions,
+        acc_to_dest,
+        run_types,
+        loop_factor,
+    )
