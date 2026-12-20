@@ -5920,83 +5920,212 @@ static double batched_period(double span_cyc, double fk, uint32_t cores, uint32_
 struct L1Links {
     double rd = 0.0, wr = 0.0, all = 0.0;  // the busiest link: the reads alone, the output writes alone, both
     double wh = -1.0;  // L1SAT: the wormhole occupancy bound of every stream together (cycles; l1_wormhole), lazily
+    double wh_rd = -1.0, wh_wr = -1.0;  // PV5: the same bound of the reads alone and of the output writes alone, lazily
+    std::shared_ptr<const struct L1Net> net;  // PV5: the flows on their routes (l1_net), with wh
     struct Flow {
         int noc, sx, sy, dx, dy, fl;
         double c;
+        int cls = 0;  // PV5: the stream class (0 weight, 1 activation, 2 output write)
     };
     std::vector<Flow> flows;  // L1SAT: every (noc, source, destination, packet flits) with its packets
 };
-// L1SAT (DESIGN 2.43 L1SAT): the wormhole occupancy bound of a set of packet flows on the die's two NoCs (it replaces
-// the fitted L1_SAT). Wormhole switching holds a channel for a packet until its tail has passed, so a packet that waits
-// for the next channel of its route holds this one meanwhile: channel i is busy F + W(i+1) per packet (the
-// channel-holding recursion of wormhole networks, to first order: the next channel's wait only), W the M/D/1 residual
-// of the next channel's packets, rho / (1 - rho) x its mean packet flits / 2 with rho = its flits / T (the ejection
-// port is the route's last channel). The program can be no shorter than its busiest channel's occupancy:
-// T = max_l occ_l(T), the fixed point from the plain link load up. flows: (noc, src, dst, flits, packets). Offline
-// (DESIGN 2.43 L1SAT): measured / bound 0.79-1.10 over the 12 link-bound probes of 286127 / 289046 / 289292 / 290512
-// (tt-metal's own reuse program modelled as it places and routes included); the plain busiest link is 1.2-2.7x short.
-static double l1_wormhole(const std::vector<L1Links::Flow>& flows) {
-    constexpr int NX = noc::GX, NY = noc::GY;
+// PV5 (DESIGN 2.106): a flow set on its routes, aggregated for the closed forms below: the links' loads (flits) and
+// packets, each link's load by the input port it arrives on (the kind of the route's previous link: 0 x, 1 y, 2
+// injection; a link id is ((noc 4 + kind) GY + y) GX + x), and the (link, input port) pairs each link's worms and each
+// destination's responses wait at.
+struct L1Net {
+    std::vector<double> load, npk, inl;  // per link: flits, packets; per (link, input kind): flits
+    // per link l: the (link, input kind) pairs at the routers within reach of the worms that cross l (the next
+    // ceil(F / VC_BUF_FLITS) routes' links after l), each with the packets that wait there while holding l; and l's own
+    // flits (load). occ_l = load_l + sum over the list of packets x l1_wait(link, kind).
+    std::vector<uint32_t> ho;                       // per link: its first entry in hl
+    std::vector<std::pair<uint32_t, double>> hl;    // (link 4 + input kind, packets)
+    // per (NoC, destination node): the (link, input kind) pairs its responses pass after their injection, each with their
+    // packets, and the total packets: the route waits' mean (l1_route_waits)
+    std::vector<uint32_t> ro;
+    std::vector<std::pair<uint32_t, double>> rl;
+    std::vector<double> rc;
+};
+static int l1_kind(int l) { return (l / (noc::GY * noc::GX)) % 4; }
+static L1Net l1_net(const std::vector<L1Links::Flow>& flows) {
+    constexpr int NX = noc::GX, NY = noc::GY, NXY = NX * NY;
     auto lid = [](int nc, int kind, int x, int y) { return ((nc * 4 + kind) * NY + y) * NX + x; };
     const size_t NL = size_t(2 * 4 * NX * NY);
-    std::vector<int> pl;           // every flow's links, concatenated
-    std::vector<size_t> po{0};     // per flow: its first link in pl
-    std::vector<double> pc, pf;    // per flow: packets, flits per packet
-    std::vector<double> load(NL, 0.0), npk(NL, 0.0);
-    pl.reserve(flows.size() * 16);
-    for (const auto& fw : flows) {
-        const int nc = fw.noc, sx = fw.sx, sy = fw.sy, dx = fw.dx, dy = fw.dy, fl = fw.fl;
-        const double c = fw.c;
-        int x = sx, y = sy;
-        pl.push_back(lid(nc, 2, x, y));
-        if (nc == 0) {
-            while (x != dx) { pl.push_back(lid(0, 0, x, y)); x = (x + 1) % NX; }
-            while (y != dy) { pl.push_back(lid(0, 1, x, y)); y = (y + 1) % NY; }
-        } else {
-            while (y != dy) { pl.push_back(lid(1, 1, x, y)); y = (y + NY - 1) % NY; }
-            while (x != dx) { pl.push_back(lid(1, 0, x, y)); x = (x + NX - 1) % NX; }
-        }
-        pl.push_back(lid(nc, 3, x, y));
-        for (size_t j = po.back(); j < pl.size(); ++j) {
-            load[size_t(pl[j])] += c * fl;
-            npk[size_t(pl[j])] += c;
-        }
-        po.push_back(pl.size());
-        pc.push_back(c);
-        pf.push_back(double(fl));
-    }
-    double T = *std::max_element(load.begin(), load.end());
-    if (T <= 0.0) {
-        return 0.0;
-    }
-    std::vector<double> occ(NL), w(NL);
-    for (int it = 0; it < 40; ++it) {
-        for (size_t l = 0; l < NL; ++l) {
-            const double rho = std::min(0.98, load[l] / T);
-            w[l] = npk[l] > 0.0 ? rho / (1.0 - rho) * (load[l] / npk[l]) / 2.0 : 0.0;
-        }
-        std::fill(occ.begin(), occ.end(), 0.0);
-        for (size_t f = 0; f + 1 < po.size(); ++f) {
-            const size_t a = po[f], e = po[f + 1];
-            const size_t span = 1;  // (the next link's wait: the channel-holding recursion's first order)
-            // the waits of the next span links, a sliding window from the route's end back
-            double win = 0.0;
-            for (size_t j = e; j-- > a;) {
-                occ[size_t(pl[j])] += pc[f] * (pf[f] + win);
-                win += w[size_t(pl[j])];
-                if (j + span < e) {
-                    win -= w[size_t(pl[j + span])];
+    L1Net n;
+    n.load.assign(NL, 0.0);
+    n.npk.assign(NL, 0.0);
+    n.inl.assign(NL * 4, 0.0);
+    n.rc.assign(size_t(2 * NXY), 0.0);
+    // the hold pairs (link l, the pair (l', k') a worm crossing l waits at): an open-addressing table keyed by both, emitted
+    // per link in key order below
+    struct HoldE {
+        uint64_t key = ~uint64_t(0);
+        double c = 0.0;
+    };
+    std::vector<HoldE> ht(size_t(1) << 16);
+    size_t hn = 0;
+    auto add = [&](size_t l, uint32_t lk, double c) {
+        if (2 * (hn + 1) > ht.size()) {  // (grow: rehash at half load)
+            std::vector<HoldE> old(ht.size() * 2);
+            old.swap(ht);
+            for (const auto& e : old) {
+                if (e.key != ~uint64_t(0)) {
+                    size_t h = size_t((e.key * 0x9E3779B97F4A7C15ull) >> 20) & (ht.size() - 1);
+                    while (ht[h].key != ~uint64_t(0)) {
+                        h = (h + 1) & (ht.size() - 1);
+                    }
+                    ht[h] = e;
                 }
             }
         }
-        const double Tn = *std::max_element(occ.begin(), occ.end());
-        if (std::abs(Tn - T) < 2e-3 * T) {  // (0.2 %: well inside the bound's own accuracy)
+        const uint64_t key = (uint64_t(l) << 32) | lk;
+        size_t h = size_t((key * 0x9E3779B97F4A7C15ull) >> 20) & (ht.size() - 1);
+        while (ht[h].key != ~uint64_t(0) && ht[h].key != key) {
+            h = (h + 1) & (ht.size() - 1);
+        }
+        if (ht[h].key == ~uint64_t(0)) {
+            ht[h].key = key;
+            ++hn;
+        }
+        ht[h].c += c;
+    };
+    // the routes by destination: the flows in (NoC, destination) order, each destination's pairs merged in a dense
+    // scratch row (one entry per (link, input kind)) and emitted in key order
+    std::vector<size_t> ord(flows.size());
+    for (size_t i = 0; i < ord.size(); ++i) {
+        ord[i] = i;
+    }
+    auto dkey = [&](size_t i) { return flows[i].noc * NXY + flows[i].dy * NX + flows[i].dx; };
+    std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return dkey(a) < dkey(b); });
+    std::vector<double> row(NL * 4, 0.0);
+    std::vector<uint32_t> used;
+    n.ro.assign(size_t(2 * NXY) + 1, 0);
+    std::vector<int> pl;
+    size_t oi = 0;
+    for (int d = 0; d < 2 * NXY; ++d) {
+        for (; oi < ord.size() && dkey(ord[oi]) == d; ++oi) {
+            const auto& fw = flows[ord[oi]];
+            const int nc = fw.noc, dx = fw.dx, dy = fw.dy;
+            int x = fw.sx, y = fw.sy;
+            pl.clear();
+            pl.push_back(lid(nc, 2, x, y));
+            if (nc == 0) {
+                while (x != dx) { pl.push_back(lid(0, 0, x, y)); x = (x + 1) % NX; }
+                while (y != dy) { pl.push_back(lid(0, 1, x, y)); y = (y + 1) % NY; }
+            } else {
+                while (y != dy) { pl.push_back(lid(1, 1, x, y)); y = (y + NY - 1) % NY; }
+                while (x != dx) { pl.push_back(lid(1, 0, x, y)); x = (x + NX - 1) % NX; }
+            }
+            pl.push_back(lid(nc, 3, x, y));
+            const size_t span = size_t((fw.fl + noc::VC_BUF_FLITS - 1) / noc::VC_BUF_FLITS);
+            n.rc[size_t(d)] += fw.c;
+            for (size_t j = 0; j < pl.size(); ++j) {
+                const size_t l = size_t(pl[j]);
+                n.load[l] += fw.c * fw.fl;
+                n.npk[l] += fw.c;
+                if (j > 0) {
+                    const uint32_t lk = uint32_t(l * 4 + size_t(l1_kind(pl[j - 1])));
+                    n.inl[lk] += fw.c * fw.fl;
+                    if (row[lk] == 0.0) {
+                        used.push_back(lk);
+                    }
+                    row[lk] += fw.c;
+                }
+                for (size_t i = 1; i <= span && j + i < pl.size(); ++i) {
+                    add(l, uint32_t(size_t(pl[j + i]) * 4 + size_t(l1_kind(pl[j + i - 1]))), fw.c);
+                }
+            }
+        }
+        std::sort(used.begin(), used.end());
+        for (const uint32_t lk : used) {
+            n.rl.push_back({lk, row[lk]});
+            row[lk] = 0.0;
+        }
+        used.clear();
+        n.ro[size_t(d) + 1] = uint32_t(n.rl.size());
+    }
+    std::vector<std::pair<uint64_t, double>> hv;
+    hv.reserve(hn);
+    for (const auto& e : ht) {
+        if (e.key != ~uint64_t(0)) {
+            hv.push_back({e.key, e.c});
+        }
+    }
+    std::sort(hv.begin(), hv.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    n.ho.assign(NL + 1, 0);
+    n.hl.reserve(hv.size());
+    for (const auto& e : hv) {
+        n.hl.push_back({uint32_t(e.first & 0xFFFFFFFFu), e.second});
+        ++n.ho[size_t(e.first >> 32) + 1];
+    }
+    for (size_t l = 0; l < NL; ++l) {
+        n.ho[l + 1] += n.ho[l];
+    }
+    return n;
+}
+// PV5 (DESIGN 2.106): the wait of a packet that enters link l from input port k (lk = l 4 + k), at the program length T:
+// the M/G/1 residual of the packets the OTHER input ports bring to l, rho_o / (1 - rho) x the link's mean packet
+// flits / 2 (rho_o their flits / T, rho all of l's flits / T). Packets from the packet's own input port arrive one after
+// the other at one flit per cycle (the link that brought them), so they never queue behind each other at l: the
+// open-population M/D/1 over every packet (L1SAT) charged that (PV2-1).
+static double l1_wait(const L1Net& n, uint32_t lk, double T) {
+    const size_t l = lk / 4;
+    if (n.npk[l] <= 0.0) {
+        return 0.0;
+    }
+    const double rho = std::min(0.98, n.load[l] / T);
+    const double rho_o = std::min(rho, std::max(0.0, n.load[l] - n.inl[lk]) / T);
+    return rho_o / (1.0 - rho) * (n.load[l] / n.npk[l]) / 2.0;
+}
+// L1SAT (DESIGN 2.43 L1SAT), PV5 (DESIGN 2.106): the wormhole occupancy bound of a set of packet flows on the die's two
+// NoCs. Wormhole switching holds a channel for a packet until its tail has passed, so a packet whose head waits at a
+// router further on holds this channel meanwhile, as long as its tail has not left it: at the routers within the
+// worm's reach, span = ceil(F / VC_BUF_FLITS) hops on (F flits; each router input buffers VC_BUF_FLITS of them). Channel
+// l is busy F + the packet's waits at those routers per packet (l1_wait: the other input ports' packets only). The
+// program can be no shorter than its busiest channel's occupancy: T = max_l occ_l(T), the fixed point from the plain
+// link load up. PV5 replaced L1SAT's first-order form (the next channel's M/D/1 wait over all of its packets, the
+// packet's own input stream included), which priced P V 32 heads d 64 at pcn 2 (a few readers per link: through traffic
+// into the readers' rows) at 1.2-1.4x its measured cycles (PV2-1).
+static double l1_wormhole(const L1Net& n) {
+    double T = *std::max_element(n.load.begin(), n.load.end());
+    if (T <= 0.0) {
+        return 0.0;
+    }
+    for (int it = 0; it < 60; ++it) {
+        double Tn = 0.0;
+        for (size_t l = 0; l + 1 < n.ho.size(); ++l) {
+            if (n.load[l] <= 0.0) {
+                continue;
+            }
+            double o = n.load[l];
+            for (uint32_t e = n.ho[l]; e < n.ho[l + 1]; ++e) {
+                o += n.hl[e].second * l1_wait(n, n.hl[e].first, T);
+            }
+            Tn = std::max(Tn, o);
+        }
+        if (std::abs(Tn - T) < 1e-3 * T) {  // (0.1 %: well inside the bound's own accuracy)
             T = Tn;
             break;
         }
         T = 0.5 * T + 0.5 * Tn;
     }
     return T;
+}
+// PV5 (DESIGN 2.106): a read's loaded round trip beyond its unloaded one: the mean over its packets of the waits along
+// the response's route (l1_wait at every router it passes, the ejection port included), per (NoC, destination node) at
+// the program length T: out[noc GX GY + y GX + x], 0 where no flow ends.
+static void l1_route_waits(const L1Net& n, double T, std::vector<double>& out) {
+    out.assign(n.rc.size(), 0.0);
+    for (size_t d = 0; d < n.rc.size(); ++d) {
+        if (n.rc[d] <= 0.0) {
+            continue;
+        }
+        double w = 0.0;
+        for (uint32_t e = n.ro[d]; e < n.ro[d + 1]; ++e) {
+            w += n.rl[e].second * l1_wait(n, n.rl[e].first, T);
+        }
+        out[d] = w / n.rc[d];
+    }
 }
 static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t Nt, int64_t B, int64_t pcn, int64_t G,
                      int64_t ibw, bool w_l1i, bool in_l1i, bool out_l1i, bool split, bool trb, double w_tb, double atb,
@@ -6118,7 +6247,7 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
         const int d = int(i % NXY), sn = int((i / NXY) % NXY), nc = int((i / NXY / NXY) % 2), k = int(i / NXY / NXY / 2);
         cur = k == 2 ? &lw : &ld;
         walk(nc, {sn % NX, sn / NX}, {d % NX, d / NX}, cnt[i] * fcls[k]);
-        r.flows.push_back({nc, sn % NX, sn / NX, d % NX, d / NX, int(fcls[k]), cnt[i]});
+        r.flows.push_back({nc, sn % NX, sn / NX, d % NX, d / NX, int(fcls[k]), cnt[i], k});
         cnt[i] = 0.0;
     }
     for (size_t i = 0; i < ld.size(); ++i) {
@@ -6228,8 +6357,16 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     //  INPLACE: no in1 read (the shard is the CB).
                     //  out: Mt pcn tiles injected (wr_flits each); acked per subblock (L_PAGE_L1 round trip each)
                     //    unless WFLUSH.
-                    auto price_l1 = [&](bool v_in, bool v_split, bool v_tt2, bool v_wf, bool v_n0, bool v_dg, bool v_st) -> double {
+                    auto price_l1 = [&](bool v_in, bool v_split, bool v_tt2, bool v_wf, bool v_n0, bool v_dg, bool v_st,
+                                        bool v_i0s2) -> double {
                         const double lat = noc::at_clock_us(C::L_PAGE_L1, 0.0, fk / 1e3) * fk;
+                        // PV5 (DESIGN 2.106): an L1 read's unloaded round trip from its pieces (as noc::fence_cyc): NIU
+                        // in / out at both ends, L_HOP per hop (a request and its reply cover each torus ring once,
+                        // FENCE_RT_HOPS), the L1 target's service. It replaces the 2D in1 sender's block issue and the
+                        // first-page intercept (C_ISS1_BLK + L_PAGE_L1, 770 cycles) in the batched readers' blocks: those
+                        // priced a one-tile TT2 block at 803 cycles, measured 449 (QB2 1:32:1).
+                        const double rt = 2.0 * (noc::L_INJ + noc::L_EJ) + double(noc::L_HOP * noc::FENCE_RT_HOPS) +
+                                          double(noc::T_SVC_L1);
                         const double fw = double(noc::flits(double(w_tb)));
                         const double fa = double(noc::flits(atb));
                         const double fo = noc::wr_flits(ocb);
@@ -6243,27 +6380,15 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         const double in0_l1 = !io.din ? std::max(C::C_ISS0_BLK + nin0 * C::C_PG_L1, nin0 * fa)
                                                       : std::max(C::C_ISS0_BLK + nin0 * C::C_PG_L1 + in0_x,
                                                                  nin0 * atb / C::LINK_B_CLK);
-                        double in1 = 0.0, in0 = in0_l1, lat_first = lat;
-                        if (v_split) {
-                            const double ne = std::ceil(nreq / 2.0), no = nreq - ne;
-                            in1 = std::max(C::C_ISS1_BLK + lat + ne * fw,
-                                           C::C_ISS0_BLK + lat + nin0 * fa + no * fw);
-                            in0 = 0.0;
-                            lat_first = 0.0;
-                        } else if (v_tt2) {
-                            in1 = C::C_ISS1_BLK + lat + nreq * fw;
-                            lat_first = 0.0;
-                        } else if (!v_in) {
-                            // PV2 (DESIGN 2.101): the read-ahead pipe keeps two blocks in flight, so a block's issue,
-                            // first response and stream (TT2's per-block read) are shared by two blocks (Little's law
-                            // with two in flight): a block costs at least half of that, besides its issue and its
-                            // responses at the ejection port
-                            in1 = std::max({C::C_ISS1_BLK + nreq * C::C_PG_L1, nreq * fw,
-                                            (C::C_ISS1_BLK + lat + nreq * fw) / 2.0});
-                        }
+                        // PV5: one block's L1 read, request to last response: the reader's block loop (C_ISS0_BLK,
+                        // stamped), the round trip, d (the waits along the responses' route under load, l1_route_waits,
+                        // the fixed point below), then its n requests' issue (C_ISS_FLOOR each) or its responses' flits
+                        // at the core's port, whichever is longer: the responses stream in while the issue goes on
+                        auto rd_blk = [&](double n, double flits, double d) {
+                            return C::C_ISS0_BLK + rt + d + std::max(n * noc::C_ISS_FLOOR, flits);
+                        };
                         const double cyc = internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16, kw.mmb);
                         const double comp = double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false);
-                        const double blk = std::max({in1, in0, comp});
                         const double nsub = double((Mt / sh) * (pcn / sw));
                         // KRN (DESIGN.md 2.41): a DRAM output goes posted (no ack per subblock, as WFLUSH for an L1
                         // output) and the writer's fence closes it once
@@ -6276,7 +6401,10 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         // kernel keeps the sum in Dst (mm2d_compute AMM_DSTRES) and runs no reload; the price keeps
                         // it. Priced at 0 it moved 17 Galaxy cells, 12 of them to configurations 1.02-1.45x slower
                         // than the unmoved pick on the same kernel (3 faster, 2 equal; Galaxy 298831): it exposes the
-                        // wormhole bound's over-price of few-reader L1 streams (PV2-1), which binds the unmoved pick
+                        // wormhole bound's over-price of few-reader L1 streams (PV2-1), which binds the unmoved pick.
+                        // PV5 (DESIGN 2.106): with PV2-1 priced, 0 still moves launch-bound cells (S 128 / 256) to more
+                        // K blocks, measured 1.02-1.05x slower (298831 / 298906): the per-K-block cost under AMM_DSTRES
+                        // is not priced where the read phase binds; the reload stands in for it (PV4-1)
                         const double rl = nb >= 2 ? internal::reload_cycles(Mt * pcn, kw.dst16) : 0.0;
                         const double tail = comp + rl + double(Mt * pcn) * std::abs(act_cyc) + out;
                         // PV: the core's q nb blocks are one pipeline (both readers one block ahead, the next batch's
@@ -6286,10 +6414,38 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         // binds; P V 4:8:8 priced 3.27 us, measured 2.84.) Each batch's reload; with an in1 read (TT2 /
                         // SPLIT) the in1 RISC writes a batch before it reads the next (NWT-3 mechanism 1): that write
                         // is serial, per batch; INPLACE's in1 RISC only writes, under the next batch's blocks.
-                        const double first = (v_tt2 || v_split) ? in1 : in0;
-                        const double wser = (v_tt2 || v_split) ? out : 0.0;
-                        const double core = lat_first + first + double(q * nb - 1) * blk + double(q) * rl +
-                                            double(q - 1) * wser + tail + (pw ? fence_cycles(Mt, pcn) : 0.0);
+                        // d0 / d1: the loaded waits of the in0 / in1 RISC's responses (their NoCs; SPLIT's in0 RISC
+                        // also reads odd weight tiles on its own NoC)
+                        auto core_of = [&](double d0, double d1) {
+                            double in1 = 0.0, in0 = in0_l1, lat_first = rt;
+                            if (!io.din) {
+                                // the in0 reader's slots: three keep two blocks in flight (Little's law: a block costs at
+                                // least half a block's read), BL1_I0S2's two keep one (PV2, DESIGN 2.101)
+                                const double r0 = rd_blk(nin0, nin0 * fa, d0);
+                                in0 = std::max(in0_l1, v_i0s2 ? r0 : r0 / 2.0);
+                            }
+                            if (v_split) {
+                                const double ne = std::ceil(nreq / 2.0), no = nreq - ne;
+                                in1 = std::max(rd_blk(ne, ne * fw, d1), rd_blk(nin0 + no, nin0 * fa + no * fw, std::max(d0, d1)));
+                                in0 = 0.0;
+                                lat_first = 0.0;
+                            } else if (v_tt2) {
+                                // TT2 (two slots, tt-metal's read): one block in flight
+                                in1 = rd_blk(nreq, nreq * fw, d1);
+                                lat_first = 0.0;
+                            } else if (!v_in) {
+                                // PV2 (DESIGN 2.101): the read-ahead pipe keeps two blocks in flight, so a block's read
+                                // is shared by two blocks (Little's law): a block costs at least half of that, besides
+                                // its issue and its responses at the ejection port
+                                in1 = std::max({C::C_ISS0_BLK + nreq * C::C_PG_L1, nreq * fw, rd_blk(nreq, nreq * fw, d1) / 2.0});
+                            }
+                            const double blk = std::max({in1, in0, comp});
+                            const double first = (v_tt2 || v_split) ? in1 : in0;
+                            const double wser = (v_tt2 || v_split) ? out : 0.0;
+                            return lat_first + first + double(q * nb - 1) * blk + double(q) * rl + double(q - 1) * wser +
+                                   tail + (pw ? fence_cycles(Mt, pcn) : 0.0);
+                        };
+                        const double core = core_of(0.0, 0.0);
                         const double dram_b = (io.din ? double(B) * Mt * Kt * atb * s : 0.0) +
                                               (io.dout ? double(B) * Mt * Nt * ocb : 0.0);
                         const double dram_c = dram_b / (8.0 * C::CH_PG_GBPS) * f + tail;
@@ -6315,23 +6471,74 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                                                                            v_n0 ? 0 : 1, v_in, int64_t(grid.second),
                                                                            v_dg, v_st)).first;
                             }
+                            L1Links& lk = it->second;
                             // the cores run their batches in step (one program launch, the same block schedule):
                             // per batch a read phase (its share of the reads' busiest link, the compute of all but
                             // the last block under it: two slots), the last block's compute, then a write phase (its
                             // share of the writes' busiest link): the in1 RISC writes the batch before it reads the
                             // next one, so the two phases do not overlap
-                            L1Links& lk = it->second;
-                            const double ph = lat + double(q) * (std::max(lk.rd / double(q), double(nb - 1) * comp) +
-                                                                 comp + rl + lk.wr / double(q));
-                            tc = std::max(tc, ph);
-                            // L1SAT: the streams' wormhole occupancy (l1_wormhole), the first read's latency ahead of
+                            tc = std::max(tc, lat + double(q) * (std::max(lk.rd / double(q), double(nb - 1) * comp) +
+                                                                 comp + rl + lk.wr / double(q)));
+                            // L1SAT: the streams' wormhole occupancy (l1_wormhole), the first read's round trip ahead of
                             // it and the last block's compute after it (it replaces the fitted L1_SAT stream rate)
                             // (lazily: only while it can still win; the plain link load is its floor)
-                            if (lk.wh < 0.0 && (!best || batched_period(std::max(tc, lat + lk.all + comp), fk,
-                                                                        uint32_t(cores), 4) < best->first * (1 - TIE))) {
-                                lk.wh = l1_wormhole(lk.flows);
+                            // PV5 (DESIGN 2.106): the routes' terms below only raise the price, so a candidate whose
+                            // plain-load floor is already above the best by more than TIE (it can neither win nor tie)
+                            // skips them; any other computes them once per link pattern
+                            const double floor_t = std::max(tc, rt + lk.all + comp);
+                            if (best && batched_period(floor_t, fk, uint32_t(cores), 4) > best->first * (1 + TIE)) {
+                                return batched_period(floor_t, fk, uint32_t(cores), 4);
                             }
-                            tc = std::max(tc, lat + std::max(lk.wh, lk.all) + comp);
+                            if (lk.wh < 0.0) {
+                                // (the reads' and the writes' flows apart: the phases below; the reads' routes also give
+                                // the cores' loaded waits, and their occupancy the bound of the streams together, as the
+                                // writes are a phase of their own after them)
+                                std::vector<L1Links::Flow> frd, fwr;
+                                for (const auto& x : lk.flows) {
+                                    (x.cls == 2 ? fwr : frd).push_back(x);
+                                }
+                                lk.net = std::make_shared<const L1Net>(l1_net(frd));
+                                lk.wh_rd = frd.empty() ? 0.0 : l1_wormhole(*lk.net);
+                                lk.wh_wr = fwr.empty() ? 0.0 : l1_wormhole(l1_net(fwr));
+                                lk.wh = lk.wh_rd;
+                            }
+                            // PV5 (DESIGN 2.106): the read and write phases above at their own streams' wormhole
+                            // occupancy (not the plain link load), each batch's first read a round trip of its own where
+                            // the in1 RISC writes the batch before it reads the next (TT2 / SPLIT)
+                            const double rs = (v_tt2 || v_split) ? double(q) * rt : rt;
+                            tc = std::max(tc, rs + double(q) * (std::max(std::max(lk.wh_rd, lk.rd) / double(q), double(nb - 1) * comp) +
+                                                                comp + rl + std::max(lk.wh_wr, lk.wr) / double(q)));
+                            // L1SAT: the streams' wormhole occupancy (l1_wormhole), the first read's round trip ahead of
+                            // it and the last block's compute after it (it replaces the fitted L1_SAT stream rate)
+                            tc = std::max(tc, rt + std::max(lk.wh, lk.all) + comp);
+                            // PV5 (DESIGN 2.106): the cores' reads under load. A block's read waits along its responses'
+                            // route (l1_route_waits at the program length T), which lengthens the cores' pipelines, which
+                            // lengthens T: the fixed point from the unloaded core up (a longer T, shorter waits). The
+                            // slowest core over the readers' nodes, its in0 / in1 RISC's waits on their NoCs.
+                            const int n0n = v_n0 ? 0 : 1, n1n = 1 - n0n;
+                            constexpr int NXY = noc::GX * noc::GY;
+                            std::vector<double> rw;
+                            double T = std::max(tc, core);
+                            // (a candidate already above the best by more than TIE can neither win nor tie: its waits
+                            // only raise it further)
+                            const bool live = !best || batched_period(T, fk, uint32_t(cores), 4) <= best->first * (1 + TIE);
+                            for (int itr = 0; live && itr < 40; ++itr) {
+                                l1_route_waits(*lk.net, T, rw);
+                                double cm = core;
+                                for (int d = 0; d < NXY; ++d) {
+                                    const double a0 = rw[size_t(n0n * NXY + d)], a1 = rw[size_t(n1n * NXY + d)];
+                                    if (a0 > 0.0 || a1 > 0.0) {
+                                        cm = std::max(cm, core_of(a0, a1));
+                                    }
+                                }
+                                const double Tn = std::max(tc, cm);
+                                if (std::abs(Tn - T) < 1e-3 * T) {
+                                    T = Tn;
+                                    break;
+                                }
+                                T = 0.5 * (T + Tn);
+                            }
+                            tc = std::max(tc, T);
                         }
                         return batched_period(tc, fk, uint32_t(cores), 4);  // in0, in1, out, partials
                     };
@@ -6441,7 +6648,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     }
                     double t = 0.0;
                     if (kw.l1b) {
-                        t = price_l1(v_in, v_split, v_tt2, v_wf, v_n0, v_dg, v_st);
+                        t = price_l1(v_in, v_split, v_tt2, v_wf, v_n0, v_dg, v_st, (v & BL1_I0S2) != 0);
                     } else {
                         // NAT-15: both readers run one block ahead (AMM_IN1_PIPE, the in0 sender's prefetch), so a block
                         // costs each reader its own work, not a read latency: in1 the block's issue and its requests
