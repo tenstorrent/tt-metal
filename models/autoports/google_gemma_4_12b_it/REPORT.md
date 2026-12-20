@@ -533,7 +533,9 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
 - Accuracy: a bf16-weight TT decode run to size the bfp8 weight cost directly: tried 2026-12-20 (`tests/test_decode_model.py`
   DM_WDTYPE=bf16, `logs/bf16ab_bf16_*.log`): the decode programs' static circular buffers for bf16 weight tiles clash
   with the bucket L1 (TT_THROW, CB region ends at 1505408 B, L1 buffer at 1376192 B); making it fit means smaller
-  weight rings for a test build, ~2-3 h. The prefill-path measurement (doc/PREFILL.md) stands: bf16 weights halve
+  weight rings for a test build, ~2-3 h. The bfp8 half of that A/B ran at HEAD (decode path from position 0, all
+  tokens / model-written): gpqa KL 0.0206 / 0.0006, top-1 0.980 / 0.999; math 0.0049 / 0.0005, 0.989 / 0.996; code
+  0.0072 / 0.0036, 0.978 / 0.983; agentic 0.1014 / 0.0017, 0.921 / 0.977 (`logs/bf16ab_bfp8_*.log`). The prefill-path measurement (doc/PREFILL.md) stands: bf16 weights halve
   the prompt-token KL; free-text (not copy) decode accuracy against fp32 beyond 32K positions (done at 119K
   on a copy task only, outcome 4; a free-text 119K reference is ~3 h of CPU and a 256-token decode tail more).
 - SWE-100 (replaced by tau2, per the owner); multimodal (vision) inputs.
