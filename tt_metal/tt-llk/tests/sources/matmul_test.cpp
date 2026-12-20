@@ -76,10 +76,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             const std::uint32_t addr_b = L1_ADDRESS(buffer_B[0]);
             // in0 and in1 tiles sit in full-size L1 slots of their own formats. For a full-height in0 tile
             // TILE_SIZE_UNPACK_A is that slot, and in0 tile j's address is advanced by it here, so the loop stays as
-            // short as with one shared tile size. TILE_SIZE_UNPACK_A is scaled for tiny in0 (r_dim <= FACE_R_DIM),
-            // so tiny in0 is strided by its buffer_A slot instead.
+            // short as with one shared tile size. TILE_SIZE_UNPACK_A is scaled for tiny in0 (r_dim <= FACE_R_DIM), and
+            // tiny in0 is only swept in in1's format, so its slot is TILE_SIZE_UNPACK_B. Both are picked at compile time.
             constexpr bool in0_full_height    = in0_tile_r_dim > FACE_R_DIM;
-            const std::uint32_t in0_slot_size = in0_full_height ? TILE_SIZE_UNPACK_A : L1_ADDRESS(buffer_A[1]) - addr_a;
+            const std::uint32_t in0_slot_size = in0_full_height ? TILE_SIZE_UNPACK_A : TILE_SIZE_UNPACK_B;
+            LLK_ASSERT(L1_ADDRESS(buffer_A[1]) - addr_a == in0_slot_size, "in0 tiles are not one in0 slot apart");
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
