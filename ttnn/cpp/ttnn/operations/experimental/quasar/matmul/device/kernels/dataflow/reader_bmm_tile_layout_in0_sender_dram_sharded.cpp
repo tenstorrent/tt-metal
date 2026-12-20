@@ -18,19 +18,6 @@
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
 
-#ifdef ARCH_QUASAR
-// Quasar emulator self-loopback workaround: a NoC transfer whose source and destination are both this
-// core's L1 (the mcast group degenerates to the sender alone on a single-node grid) is done with the shared RISC copy
-// helper, which also issues the fence that orders the uncached-alias stores ahead of the semaphore / credit that
-// publishes them. The helper takes uncached-alias addresses (what the DFB getters hand out on Quasar DM); a
-// LocalTensorAccessor base is the plain (cached) L1 address, so normalise both operands first.
-#include "ttnn/operations/kernel_helper_functions/local_l1_copy.hpp"
-#include "internal/local_mem/address_access.h"
-FORCE_INLINE uint32_t l1_uncached(uint32_t addr) {
-    return addr >= MEM_L1_UNCACHED_BASE ? addr : MEM_L1_UNCACHED_BASE + (addr - MEM_L1_BASE);
-}
-#endif
-
 // A K block within one activation shard is strided in M. Multicast its row slices
 // directly, avoiding a staging copy. Whole shards and gathered blocks are contiguous. The block lands dst_offset
 // bytes past dst's write pointer.
@@ -46,15 +33,20 @@ FORCE_INLINE void multicast_block(const Noc& noc, uint32_t src, const DFB& dst, 
     constexpr uint32_t bytes = contiguous ? get_arg(args::in0_block_size_bytes) : row_bytes;
     constexpr uint32_t cores = get_arg(args::in0_mcast_num_cores);
     for (uint32_t row = 0; row < transfers; ++row) {
-#ifdef ARCH_QUASAR
         if constexpr (IncludeSource && cores == 1) {
-            local_l1_copy(
-                l1_uncached(dst.get_write_ptr() + dst_offset + row * row_bytes),
-                l1_uncached(src + row * source_stride),
-                bytes);
-        } else
-#endif
-            if constexpr (IncludeSource) {
+            // The multicast group is this core alone, so the block only moves between two buffers of this
+            // core. A multicast whose rectangle holds only the sender never completes with path reservation
+            // on, so the copy is a unicast write to this core's own NoC address.
+            UnicastEndpoint self;
+            noc.async_write(
+                CoreLocalMem<uint32_t>(src + row * source_stride),
+                self,
+                bytes,
+                {},
+                {.noc_x = get_arg(args::in0_mcast_dest_noc_start_x),
+                 .noc_y = get_arg(args::in0_mcast_dest_noc_start_y),
+                 .addr = dst.get_write_ptr() + dst_offset + row * row_bytes});
+        } else if constexpr (IncludeSource) {
             noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
                 CoreLocalMem<uint32_t>(src + row * source_stride),
                 dst,
@@ -161,7 +153,7 @@ void kernel_main() {
     // local address that will be atomically incremented by mcast receivers, to know when all receivers are ready
     // to receive the mcast
 
-    // Raw address needed: this core's shard base is a pad_last_ktile / local_l1_copy / multicast source operand.
+    // Raw address needed: this core's shard base is a pad_last_ktile / multicast source operand.
     uint32_t local_read_addr = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(in0_shard.local_mem()));
 
     // Gather the shards_per_block shards of this sender's block (in0 shards sender_id.., this core's

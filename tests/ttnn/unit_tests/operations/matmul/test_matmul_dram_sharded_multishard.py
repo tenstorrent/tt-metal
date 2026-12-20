@@ -19,14 +19,27 @@ import ttnn
 from tt_py_test_utils_common.utility_functions import comp_pcc
 
 
+def _dram_bank0_worker(device):
+    # Quasar has no bank-to-worker assignment in the runtime; the op gives bank 0 the first compute core.
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        return ttnn.CoreCoord(0, 0)
+    return device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)[0]
+
+
 def _dram_sharded_matmul(device, k, n, in1_dtype, num_storage_cores, in0_block_w, fp32_acc, k_logical=None):
     k_logical = k_logical or k
     dram_x = device.dram_grid_size().x
-    grid = (
-        ttnn.CoreGrid(x=8, y=num_storage_cores // 8)
-        if num_storage_cores % 8 == 0
-        else ttnn.CoreGrid(x=num_storage_cores, y=1)
-    )
+    if num_storage_cores == 1:
+        # A single storage core sits on the worker core of DRAM bank 0. When only that bank holds
+        # in1 data, the op then runs on one core, and the in0 multicast group is the sender alone.
+        core = _dram_bank0_worker(device)
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(core, core)})
+    else:
+        grid = (
+            ttnn.CoreGrid(x=8, y=num_storage_cores // 8)
+            if num_storage_cores % 8 == 0
+            else ttnn.CoreGrid(x=num_storage_cores, y=1)
+        )
     in0_mc = ttnn.create_sharded_memory_config(
         shape=(32, k // num_storage_cores),
         core_grid=grid,
@@ -91,6 +104,7 @@ def _dram_sharded_matmul(device, k, n, in1_dtype, num_storage_cores, in0_block_w
         (2048, 2048, 32, 16, 8),  # Llama-3.2-1B WO at the widest block
         (2304, 7168, 72, 8, 8),  # DeepSeek-V3 decode shape, 72 storage cores, 1 tile per shard
         (7168, 256, 56, 16, 4),  # narrow N: the in1 block is small
+        (64, 32, 1, 2, 1),  # one storage core and one DRAM bank with data: the whole op is on one core
     ],
 )
 @pytest.mark.parametrize("in1_dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b])
