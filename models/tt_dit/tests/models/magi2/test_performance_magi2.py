@@ -364,14 +364,16 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
         n_tokens = len(pipe._tokenizer()([normalize_prompt(ensure_figure_tokens(prompt))])["input_ids"][0])
         logger.info(f"prompt: {n_tokens} tokens with the hint")
     else:
-        prompt, images = PROMPT, None
+        # MAGI2_FULL_PROMPT=2: the second prompt (accuracy studies over inputs)
+        prompt, images = (PROMPT2 if os.environ.get("MAGI2_FULL_PROMPT") == "2" else PROMPT), None
+    seed = int(os.environ.get("MAGI2_SEED", SEED))  # accuracy studies over seeds
     code = "new" if hasattr(tm, "SplitText") else "base"
     for clip in (1, 2):
         pipe.timings = {}
         peak.start()
         peak.dump_prefix = f"magi2_{code}_{tag}_clip{clip}_moe_"
         programs_before = mesh_device.num_program_cache_entries()
-        result = pipe(prompt, images=images, seed=SEED, refine=refine)
+        result = pipe(prompt, images=images, seed=seed, refine=refine)
         new_programs = mesh_device.num_program_cache_entries() - programs_before
         timings = clip_timings[clip] = dict(pipe.timings)
         build = {}
@@ -409,11 +411,15 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
         }  # fmt: skip
         logger.info(f"MAGI2 RESULT {json.dumps(line)}")
         if os.environ.get("MAGI2_SAVE_LATENT"):  # for comparing two code versions' latents (tagged by the model file)
-            from models.tt_dit.models.transformers.magi2 import transformer_magi2
+            from models.tt_dit.models.transformers.magi2 import moe_magi2, transformer_magi2
 
-            with open(transformer_magi2.__file__, "rb") as f:
-                code = hashlib.sha1(f.read()).hexdigest()[:8]
-            name = f"latent_{tag}_{clip}_{code}.pt"
+            digest = hashlib.sha1()
+            for module in (transformer_magi2, moe_magi2):
+                with open(module.__file__, "rb") as f:
+                    digest.update(f.read())
+            code = digest.hexdigest()[:8]
+            inputs = f"-p{os.environ.get('MAGI2_FULL_PROMPT', '1')}-s{seed}"
+            name = f"latent_{tag}{inputs}_{clip}_{code}.pt"
             torch.save(result["video_latent"], os.path.join(os.environ["MAGI2_OUTPUT"], name))
         with open(results_path, "a") as f:
             f.write(json.dumps(line) + "\n")
