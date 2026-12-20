@@ -71,11 +71,13 @@ def _map_key(k):
     return None  # vision_embedder / embed_vision / embed_audio: not part of the text path
 
 
-def load_model(threads=10, embed_scale_bf16=False, attn_impl="sdpa", min_free_gb=40.0):
+def load_model(threads=10, embed_scale_bf16=False, attn_impl="sdpa", min_free_gb=40.0, dtype=torch.float32):
     """Load the text model in true fp32 (bf16 weights upcast exactly).
 
     embed_scale_bf16: HF's fp32 run multiplies embeddings by fp32 sqrt(3840)=61.9677; a bf16 run
     multiplies by bf16(sqrt(3840))=62.0.  Default False = true fp32.
+    dtype: torch.float32 (the reference) or torch.bfloat16 (the checkpoint's own weights, 24 GB, for a check that
+    cannot get the fp32 model's RAM; not a golden).
     """
     from safetensors import safe_open
     from transformers import AutoConfig
@@ -86,9 +88,10 @@ def load_model(threads=10, embed_scale_bf16=False, attn_impl="sdpa", min_free_gb
 
     torch.set_num_threads(threads)
     free = mem_available_gb()
-    if free < min_free_gb + 50:
+    need = 50 if dtype == torch.float32 else 26
+    if free < min_free_gb + need:
         raise RuntimeError(
-            f"MemAvailable {free:.0f} GB too low to load the 48 GB fp32 model and keep {min_free_gb} GB free"
+            f"MemAvailable {free:.0f} GB too low to load the {need - 2} GB {dtype} model and keep {min_free_gb} GB free"
         )
 
     cfg = AutoConfig.from_pretrained(REPO, revision=REVISION)
@@ -97,6 +100,8 @@ def load_model(threads=10, embed_scale_bf16=False, attn_impl="sdpa", min_free_gb
     torch.set_default_dtype(torch.float32)
     with torch.device("meta"):
         model = Gemma4UnifiedForCausalLM(tcfg)
+    if dtype != torch.float32:
+        model.to(dtype)
     model.to_empty(device="cpu")
     model.tie_weights()
     assert model.lm_head.weight.data_ptr() == model.model.embed_tokens.weight.data_ptr(), "lm_head not tied"
@@ -112,7 +117,7 @@ def load_model(threads=10, embed_scale_bf16=False, attn_impl="sdpa", min_free_gb
             assert mk in sd, f"checkpoint key {k} has no model parameter {mk}"
             t = f.get_tensor(k)
             assert t.shape == sd[mk].shape, (k, t.shape, sd[mk].shape)
-            sd[mk].copy_(t.float())
+            sd[mk].copy_(t.to(dtype))
             loaded.add(mk)
     missing = [k for k in sd if k not in loaded and k != "lm_head.weight"]
     assert not missing, f"model tensors not loaded from the checkpoint: {missing[:10]} ({len(missing)})"
@@ -125,7 +130,8 @@ def load_model(threads=10, embed_scale_bf16=False, attn_impl="sdpa", min_free_gb
     model.model.embed_tokens.embed_scale.fill_(scale)
     model.eval().requires_grad_(False)
     for n, b in list(model.named_buffers()) + list(model.named_parameters()):
-        assert b.device.type == "cpu" and b.dtype == torch.float32 and torch.isfinite(b).all(), (n, b.dtype, b.device)
+        ok_dtype = b.dtype == dtype or (dtype != torch.float32 and "rotary" in n)  # rotary inv_freq stays fp32
+        assert b.device.type == "cpu" and ok_dtype and torch.isfinite(b).all(), (n, b.dtype, b.device)
     model.ref_loaded_keys = loaded
     model.ref_embed_scale = scale
     return model
@@ -369,6 +375,8 @@ def score_sequence(model, ids, positions, chunk=1024, out_path=None, log=print, 
     quant_kl = torch.empty(n)
     cap = model.config.final_logit_softcapping
     W = model.lm_head.weight
+    if W.dtype != torch.float32:  # a bf16 model: logits from the upcast head (bf16 logits would round at 0.125)
+        W = W.float()
     cache = DynamicCache(config=model.config)
     t0 = time.time()
     last_pos_needed = positions[-1]
@@ -379,7 +387,7 @@ def score_sequence(model, ids, positions, chunk=1024, out_path=None, log=print, 
         hs = out.last_hidden_state[0]
         sel = [p for p in range(s, e) if p in pos_set]
         if sel:
-            hsel = hs[torch.tensor(sel) - s]
+            hsel = hs[torch.tensor(sel) - s].float()
             for b in range(0, len(sel), 32):
                 z = hsel[b : b + 32] @ W.T
                 z = torch.tanh(z / cap) * cap

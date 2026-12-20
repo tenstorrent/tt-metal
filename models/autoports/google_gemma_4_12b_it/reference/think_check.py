@@ -24,6 +24,7 @@ def main():
     ap.add_argument("--after", type=int, default=12)
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--bf16", action="store_true", help="the checkpoint's bf16 weights (24 GB) instead of fp32")
     a = ap.parse_args()
     from transformers import AutoTokenizer
 
@@ -50,7 +51,9 @@ def main():
         flush=True,
     )
     lo, hi = n0 - 1 - a.before, min(len(ids) - 2, n0 - 1 + a.after)
-    model = fp32_ref.load_model(threads=a.threads)
+    import torch
+
+    model = fp32_ref.load_model(threads=a.threads, dtype=torch.bfloat16 if a.bf16 else torch.float32)
     res = fp32_ref.score_sequence(model, ids, list(range(lo, hi + 1)), chunk=1024, out_path=a.out, log=print)
     for k, p in enumerate(range(lo, hi + 1)):
         print(
