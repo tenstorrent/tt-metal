@@ -222,6 +222,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_pack_common.h"
 #include "params.h"
 
+// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
+__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -283,7 +286,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
             }
         }
-        _llk_pack_reduce_mask_clear_();
         PROFILER_SYNC();
     }
 #ifdef REDUCE_MXFP4_2X_AFTER_WHOLE
@@ -297,7 +299,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
     }
-    _llk_pack_reduce_mask_clear_();
 #endif
+    uninit_zone();
+}
+
+void uninit_zone()
+{
+    ZONE_SCOPED("UNINIT")
+    // reduce_uninit's pack half.
+    _llk_pack_reduce_mask_clear_();
 }
 #endif

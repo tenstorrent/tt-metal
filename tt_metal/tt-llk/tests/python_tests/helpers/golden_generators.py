@@ -5316,7 +5316,10 @@ class ReduceGolden:
         reduce_to_one=False,
         tile_shape=None,
         input_format=None,
+        accumulate_fp32=False,
     ):
+        """``accumulate_fp32`` pools the quantized input in float32, as a 32-bit Dest does;
+        otherwise a Float16_b input is summed in bfloat16."""
         if tile_shape is None:
             tile_shape = construct_tile_shape()
 
@@ -5327,6 +5330,8 @@ class ReduceGolden:
         # else output format (callers that omit input_format typically use matching I/O).
         fmt_for_plain = input_format if input_format is not None else data_format
         operand = self._quantize_reduce_input(operand, input_format, fmt_for_plain)
+        if accumulate_fp32 and operand.is_floating_point():
+            operand = operand.to(torch.float32)
 
         if reduce_to_one:
             # Accumulate all tiles into a single result
