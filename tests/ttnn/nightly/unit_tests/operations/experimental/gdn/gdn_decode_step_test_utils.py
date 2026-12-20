@@ -13,6 +13,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, nrmse
 
 NV, NK, DK, DV = 6, 2, 128, 128
+HOUSEHOLDER_STEPS = 1
 KD, VD = NK * DK, NV * DV
 C = 2 * KD + VD  # convolution channels [q | k | v]
 AZ = C + VD  # qkvz_dim: first column of the a | b tile
@@ -177,7 +178,7 @@ def inputs(n_req, seed):
 
 def token_rows(b, gen):
     rows = (0.5 * torch.randn(b, W, generator=gen)).bfloat16()
-    rows[:, AZ + 2 * NV :] = 0
+    rows[:, AZ + (1 + HOUSEHOLDER_STEPS) * NV :] = 0
     return rows
 
 

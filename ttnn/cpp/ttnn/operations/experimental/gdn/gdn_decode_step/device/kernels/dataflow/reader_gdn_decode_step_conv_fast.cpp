@@ -111,22 +111,26 @@ TT_KERNEL void reader(uint32_t head, uint32_t u0, uint32_t nu) {
             dtb_bits = read_head_scalar_bits < dtb_fp32 != 0 > (dtb_acc, dtb_s, noc, h);
             nea_bits = read_head_scalar_bits < nea_fp32 != 0 > (nea_acc, nea_s, noc, h);
         }
-        // a[b,h], b[b,h]: row b of the a|b tile, columns h and Nv + h
-        a_s.reserve_back(1);
+        // a[b,h], beta[r,b,h]: row b of the gate tile, columns h and Nv + r*Nv + h.
+        a_s.reserve_back(R);
         noc.async_read(qkv_acc, a_s, 2048, {.page_id = ab_page, .offset_bytes = 0}, {.offset_bytes = 0});
         noc.async_read_barrier();
-        uint32_t a_bits, b_bits;
+        uint32_t a_bits, b_bits[R], beta_bits[R], dec_bits = 0;
         {
             auto lock = a_s.scoped_write_lock(1);
             auto p16 = lock.template get_ptr<volatile uint16_t>();
             a_bits = static_cast<uint32_t>(p16[tile_elem_index(b, h)]) << 16;
-            b_bits = static_cast<uint32_t>(p16[tile_elem_index(b, Nv + h)]) << 16;
+            for (uint32_t r = 0; r < R; ++r) {
+                b_bits[r] = static_cast<uint32_t>(p16[tile_elem_index(b, Nv + r * Nv + h)]) << 16;
+            }
         }
-        // a_s <- beta = sigmoid(b), b_s <- decay = exp(-exp(A) * softplus(a + dt_bias)) (softplus threshold 20)
-        uint32_t beta_bits, dec_bits;
-        gate_beta_decay_bits(a_bits, b_bits, dtb_bits, nea_bits, beta_bits, dec_bits);
-        fill_scalar_tile_fast(a_s, beta_bits);
-        a_s.push_back(1);
+        // a_s <- one sigmoid(beta) tile per Householder update; b_s <- the shared decay.
+        gate_beta_decay_bits(a_bits, b_bits[0], dtb_bits, nea_bits, beta_bits[0], dec_bits);
+        for (uint32_t r = 1; r < R; ++r) {
+            beta_bits[r] = gate_beta_bits(b_bits[r]);
+        }
+        fill_scalar_tiles_fast(a_s, beta_bits, R);
+        a_s.push_back(R);
         b_s.reserve_back(1);
         fill_scalar_tile_fast(b_s, dec_bits);
         b_s.push_back(1);

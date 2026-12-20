@@ -378,9 +378,7 @@ TT_KERNEL void compute(uint32_t nu) {
             a_s.wait_front(1);
             multiply_tiles<true>(dfb::tmp, dfb::a_s, dfb::delta, delta, Vt);
             tmp.pop_front(Vt);
-            if (r + 1 == R) {
-                a_s.pop_front(1);
-            }
+            a_s.pop_front(1);
             delta.wait_front(Vt);
 
             // hn = hd + kn^T @ delta ; hnew is written only for the final state.

@@ -110,7 +110,7 @@ ttnn::device_operation::ProgramArtifacts GdnDecodeStepProgramFactory::create_pro
         {"cur", 1, bf16},
         {"sel", Ct, bf16},
         {"z_in", Vt, in_fmt},
-        {"a_s", 1, fp32},
+        {"a_s", R, fp32},
         {"b_s", 1, fp32},
         {"dtb_s", 1, fp32},
         {"nea_s", 1, fp32}};

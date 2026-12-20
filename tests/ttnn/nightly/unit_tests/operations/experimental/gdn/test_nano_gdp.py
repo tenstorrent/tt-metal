@@ -10,6 +10,9 @@ pytestmark = [run_for_blackhole(), pytest.mark.use_module_device]
 def configure(householder_steps):
     u.DK = 128
     u.DV = 64
+    u.NK = 6
+    u.NV = 6
+    u.HOUSEHOLDER_STEPS = householder_steps
     u.KD = u.NK * u.DK
     u.VD = u.NV * u.DV
     u.C = u.KD + householder_steps * (u.KD + u.VD)
@@ -27,12 +30,12 @@ def reference(hist, new_row, taps, dtb, nea, h, w, householder_steps):
     v = conv[(1 + householder_steps) * u.KD : u.C].reshape(householder_steps, u.NV, u.DV)
     z = new_row[u.C : u.AZ]
     a = new_row[u.AZ : u.AZ + u.NV]
-    b = new_row[u.AZ + u.NV : u.AZ + 2 * u.NV]
+    b = new_row[u.AZ + u.NV : u.AZ + (1 + householder_steps) * u.NV].reshape(householder_steps, u.NV)
     beta = torch.sigmoid(b)
     g = nea * torch.nn.functional.softplus(a + dtb, beta=1.0, threshold=20.0)
     out = None
     for step in range(householder_steps):
-        out, h = u.recurrence_reference(q, k[step], v[step], beta, g if step == 0 else torch.zeros_like(g), h, w)
+        out, h = u.recurrence_reference(q, k[step], v[step], beta[step], g if step == 0 else torch.zeros_like(g), h, w)
     return out * torch.nn.functional.silu(z), h, [hist[0], hist[1], hist[2], new_row[: u.C]]
 
 

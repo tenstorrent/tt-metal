@@ -89,13 +89,14 @@ void GdnDecodeStepOperation::validate_on_program_cache_miss(const operation_attr
     const bool paged = in.state_page_idx.has_value();
     TT_FATAL(
         qs.rank() == 3 && qs[0] == 1 && qs[1] >= 1 && qs[1] <= tt::constants::TILE_HEIGHT &&
-            qs[2] >= a.qkvz_dim + 2 * Nv,
-        "{}: qkv (projection rows) must be [1, B <= 32, W >= qkvz_dim + 2*Nv] (got {})",
+            qs[2] >= a.qkvz_dim + (R + 1) * Nv,
+        "{}: qkv (projection rows) must be [1, B <= 32, W >= qkvz_dim + (R+1)*Nv] (got {})",
         kOp,
         qs);
     TT_FATAL(
-        a.qkvz_dim == C + Nv * Dv && a.qkvz_dim % tt::constants::TILE_WIDTH == 0 && 2 * Nv <= tt::constants::TILE_WIDTH,
-        "{}: qkvz_dim must be 2*Nk*Dk + 2*Nv*Dv (tile aligned) and 2*Nv <= 32 (a|b in one tile)",
+        a.qkvz_dim == C + Nv * Dv && a.qkvz_dim % tt::constants::TILE_WIDTH == 0 &&
+            (R + 1) * Nv <= tt::constants::TILE_WIDTH,
+        "{}: qkvz_dim must be C + Nv*Dv (tile aligned) and (R+1)*Nv <= 32 (a|betas in one tile)",
         kOp);
     TT_FATAL(in.conv_hist.has_value() && in.conv_taps.has_value(), "{}: conv_hist and conv_taps are required", kOp);
     check_tiled(*in.conv_hist, "conv_hist", {DataType::BFLOAT16});

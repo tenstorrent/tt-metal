@@ -110,14 +110,14 @@ inline uint32_t read_head_scalar_bits(const Accessor& acc, DataflowBuffer& stagi
 // beta = sigmoid(b), decay = exp(-exp(A) * softplus(a + dt_bias)) (softplus threshold 20), all in fp32 bits: the
 // per-user gate block of reader_gdn_decode_step_conv_fast.cpp (a_bits / b_bits are the bf16 projection values
 // widened to fp32, dtb_bits / nea_bits the head's dt_bias / -exp(A_log)).
+inline uint32_t gate_beta_bits(uint32_t b_bits) { return bits_from_f(1.0f / (1.0f + exp_acc(-f_from_bits(b_bits)))); }
+
 inline void gate_beta_decay_bits(
     uint32_t a_bits, uint32_t b_bits, uint32_t dtb_bits, uint32_t nea_bits, uint32_t& beta_bits, uint32_t& dec_bits) {
-    const float bv = f_from_bits(b_bits);
-    const float beta = 1.0f / (1.0f + exp_acc(-bv));
     const float xv = f_from_bits(a_bits) + f_from_bits(dtb_bits);
     const float sp = xv > 20.0f ? xv : log1p_acc(exp_acc(xv));
     const float dec = exp_acc(f_from_bits(nea_bits) * sp);
-    beta_bits = bits_from_f(beta);
+    beta_bits = gate_beta_bits(b_bits);
     dec_bits = bits_from_f(dec);
 }
 
