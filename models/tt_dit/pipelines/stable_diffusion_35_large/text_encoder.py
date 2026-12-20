@@ -152,7 +152,7 @@ class TextEncoder:
         negative_prompt_embeds, negative_pooled_prompt_embeds = self._encode(
             neg_prompts,
             num_images_per_prompt=num_images_per_prompt,
-            clip_skip=clip_skip,
+            clip_skip=None,  # Diffusers always uses the penultimate CLIP layer for negative prompts.
             traced=traced,
             on_event=on_event,
         )
