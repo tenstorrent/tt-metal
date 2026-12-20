@@ -69,6 +69,12 @@ public:
     // (M <= 32 or a forced BANDS plan): -> (pick index, candidates in the planner's order)
     std::pair<int, std::vector<BandsCand>> plan_bands(
         uint32_t M, std::optional<uint32_t> th, std::optional<uint32_t> force_P, bool in_l1, bool out_l1);
+    // TINY12 (DESIGN.md 2.97): estimate5 and plan_bands choose and price in the BANDS scope (hw::BandsHeadScope: the
+    // BANDS-vs-BANDS order as before 2.97). reprice5: one chosen plan (P, cs, ks, variant) built afresh and priced
+    // outside the scope, for the cross-mode comparison; nullopt where it does not build
+    std::optional<std::pair<double, Detail>> reprice5(
+        uint32_t M, uint32_t P, std::optional<uint32_t> th, uint32_t cs, uint32_t ks, bool in_l1, bool out_l1,
+        const BandsVariant& v) const;
     // R2D3 (DESIGN.md 2.62): the call's input is L1-sharded, so a BANDS plan over it is the GATHER program
     // (BuildArgs::gather_in); clears the variant cache when it changes
     // R2D5: ikw, the input's shard width in tiles (GATHER's read runs)

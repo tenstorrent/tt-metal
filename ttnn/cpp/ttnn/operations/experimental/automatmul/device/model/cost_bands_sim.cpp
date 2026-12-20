@@ -2737,7 +2737,7 @@ double launch_floor(const Plan& pl, double f, std::optional<uint32_t> ncb_) {
 // / 5.18; M 9 K 512 N 256 bf8 P1c1k1 3.95 / 3.72 vs P1c1k4 (80 cores) 4.25 / 3.97. This term: the plan's empty
 // period less the same CBs' on one core (>= 0), at the clock f. No new constant. Debug hook BANDS_LCORE=0: without it
 double launch_cores_us(const Plan& pl, double f, std::optional<uint32_t> ncb_) {
-    if (debug::get_or("BANDS_LCORE", "") == "0") {
+    if (hw::bands_head_scope() || debug::get_or("BANDS_LCORE", "") == "0") {  // (TINY12: not in the BANDS walk)
         return 0.0;
     }
     const uint32_t ncb = plan_ncb(pl, ncb_);

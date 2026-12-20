@@ -114,6 +114,30 @@ uint32_t mvmul_phases(Fidelity fid);
 // TINY10 (DESIGN.md 2.97): the measured tiny-tile pair / pack / TDP duty in the price (default); debug hook TINY_PAIR=0:
 // the head's pricing before 2.97 (the 32-row pair's max(unpack, MVMUL), the 32-row pack, every cycle at duty_k), A / B only
 bool tiny_pair_on();
+// TINY12 (DESIGN.md 2.97): the BANDS planner's own pricing scope. BANDS chooses among its own plans (P / cs / ks,
+// variant, and every BANDS-vs-BANDS comparison: the K-split tweak, the half-tile view, the fused MLP's chain) with the
+// pricing before 2.97 (no tiny pair / pack / BANDS duty_k, no per-core launch term, no NoC1 weight link term); only the
+// plan it chooses is re-priced with them for the comparison against the other modes (1D / 2D / ROWS), and only on th-row
+// tiles (th < 32, where those terms were measured). A thread-local scope (as the fabric bit) set by the planner around
+// its BANDS walks. Debug hook BANDS_XP: "0" no scope and no re-price (2.97's TINY11 pricing everywhere, A / B only),
+// "all" the re-price on 32-row tiles too (offline study only); default: th < 32.
+namespace scope_detail {
+inline thread_local bool t_bands_head = false;
+}  // namespace scope_detail
+inline bool bands_head_scope() { return scope_detail::t_bands_head; }
+struct BandsHeadScope {
+    bool old;
+    explicit BandsHeadScope(bool on) : old(scope_detail::t_bands_head) { scope_detail::t_bands_head = on; }
+    ~BandsHeadScope() { scope_detail::t_bands_head = old; }
+    BandsHeadScope(const BandsHeadScope&) = delete;
+    BandsHeadScope& operator=(const BandsHeadScope&) = delete;
+};
+// BANDS_XP: 0 off (no scope, no re-price), 1 th < 32 (default), 2 every tile height
+int bands_xp_mode();
+// the scope's on / off for a BANDS walk
+inline bool bands_scoped() { return bands_xp_mode() != 0; }
+// whether a BANDS plan on th-row tiles chosen in the scope is re-priced for the cross-mode comparison
+inline bool bands_xreprice(uint32_t th) { return bands_xp_mode() == 2 || (bands_xp_mode() == 1 && th < 32); }
 // NAT14 (DESIGN.md 2.79): the FPU's MVMUL cycles of one tile pair, the TDP duty's numerator: 16 per fidelity phase on a
 // 32-row in0 tile (4 face pairs x 4 cycles, 8-row groups); 8 per phase on an in0 tile of <= 16 rows, both th 8 and th 16
 // (Spec: llk_math_matmul.h's 16x32 in0 class; TINY2's one-core probe QB2 292943: 11.05 / 12.05 cycles per pair per phase)

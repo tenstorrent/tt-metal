@@ -90,6 +90,32 @@ bool same_plan(const PlanC& a, const PlanC& b) {
     }
     return true;
 }
+
+// TINY12 (DESIGN.md 2.97): a BANDS plan chosen in the BANDS scope (its price there kept as t_bands) re-priced outside it
+// for the comparison against the other modes, where hw::bands_xreprice(its tile height) (th-row tiles): the same plan
+// (P, cs, ks, variant) built afresh, its price and terms replaced. th: the call's (as the walk's builds)
+void cross_price(PlanC& c, BandsPlanner& bp, uint32_t M, std::optional<uint32_t> th, bool in_l1, bool out_l1) {
+    c.t_bands = c.t_us;
+    if (!hw::bands_scoped() || !hw::bands_xreprice(c.tile_h) || !c.variant) {
+        return;
+    }
+    const auto r = bp.reprice5(M, c.P, th, c.cs, c.ks, in_l1, out_l1, *c.variant);
+    if (!r) {
+        return;  // (not reached: the plan built in the scope)
+    }
+    BandsCand b;
+    b.t_us = r->first;
+    b.det = r->second;
+    b.v = *c.variant;
+    b.th = c.tile_h;
+    b.Mt = c.Mt;
+    b.P = c.P;
+    b.cs = c.cs;
+    b.ks = c.ks;
+    const double tb = c.t_bands;
+    c = from_bands(b);
+    c.t_bands = tb;
+}
 }  // namespace
 
 void add_terms(std::vector<std::pair<std::string, double>>& out, const cost2d::Terms& t, const std::string& prefix) {
@@ -550,7 +576,9 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         if (!p || (th && p->th != *th)) {  // (TINY: the input's tile height, as the unforced walk below)
             throw std::invalid_argument("no such BANDS plan");
         }
-        return {from_bands(*p), {from_bands(*p)}};
+        PlanC c = from_bands(*p);
+        cross_price(c, bp_, M, th, in_l1, out_l1);  // TINY12
+        return {c, {c}};
     }
     const uint32_t Mt32 = (M + 31) / 32;
     const bool others0 = fnone && M > 32;
@@ -571,6 +599,14 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     e.bias = epi_.bias;
     e.bdt = epi_.bdt;
     e.rm = epi_.rm;  // NAT17: the row-major CB in the shapes' L1
+    // TINY12 (DESIGN.md 2.97): the BANDS jobs are bounded, priced and ordered in the BANDS scope (the BANDS-vs-BANDS order
+    // as before 2.97); the 2D / 1D / ROWS candidates are priced after the walk, outside it, against the chosen BANDS
+    // plan's cross-mode price (cross_price). BANDS_XP=0: no scope, plan_others inside the walk as before
+    const bool scoped = hw::bands_scoped();
+    std::optional<hw::BandsHeadScope> walk_scope;
+    if (scoped) {
+        walk_scope.emplace(true);
+    }
     if ((!fnone || M <= BANDS_MAX_M) && !tiles_only) {
         const auto G = w_.live();
         for (uint32_t P = 1; P <= w_.gy; ++P) {
@@ -639,7 +675,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::tuple<double, Detail, BandsVariant, bands::Shape5>> st;
     for (size_t i = 0; i < jobs.size(); ++i) {
         auto& j = jobs[i];
-        if (i == 1 && others) {
+        if (i == 1 && others && !scoped) {
             auto o = plan_others(M, th, in_l1, out_l1, best);
             cands.insert(cands.end(), o.begin(), o.end());
             for (const auto& p : cands) {
@@ -666,6 +702,8 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         }
         best = std::min(best, t);
     }
+    walk_scope.reset();
+    const size_t nb0 = cands.size();  // (BANDS_XP=0: plan_others' candidates may come first)
     for (const auto& key : order) {
         const auto& [t, det, v, sh] = st.at(key);
         BandsCand c;
@@ -677,6 +715,22 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         std::tie(c.P, c.cs, c.ks) = key;
         cands.push_back(from_bands(c));
     }
+    // TINY12: the BANDS plan the walk chose (its first cheapest, as the pick below would take it), re-priced for the
+    // cross-mode comparison; the other BANDS candidates keep their walk prices and take no part in it
+    std::optional<size_t> bw;
+    if (scoped && cands.size() > nb0) {
+        bw = nb0;
+        for (size_t i = nb0 + 1; i < cands.size(); ++i) {
+            if (cands[i].t_us < cands[*bw].t_us) {
+                bw = i;
+            }
+        }
+        for (size_t i = nb0; i < cands.size(); ++i) {
+            cands[i].t_bands = cands[i].t_us;
+        }
+        cross_price(cands[*bw], bp_, M, th, in_l1, out_l1);
+        best = std::min(bound0.value_or(INF), cands[*bw].t_us);
+    }
     if (others) {
         auto o = plan_others(M, th, in_l1, out_l1, best);
         cands.insert(cands.end(), o.begin(), o.end());
@@ -684,9 +738,13 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     if (cands.empty()) {
         throw std::invalid_argument("no feasible plan");
     }
+    auto in_pick = [&](size_t i) { return !bw || i == *bw || cands[i].mode != "BANDS"; };
     size_t pk = 0;
-    for (size_t i = 1; i < cands.size(); ++i) {
-        if (cands[i].t_us < cands[pk].t_us) {
+    while (!in_pick(pk)) {
+        ++pk;
+    }
+    for (size_t i = pk + 1; i < cands.size(); ++i) {
+        if (in_pick(i) && cands[i].t_us < cands[pk].t_us) {
             pk = i;
         }
     }

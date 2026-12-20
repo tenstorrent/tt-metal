@@ -44,6 +44,9 @@ namespace ttnn::experimental::prim::automatmul::cost {
 struct PlanC {
     std::string mode;  // "BANDS" | "2D" | "ROWS" | "1D"
     double t_us = 0;
+    // TINY12 (DESIGN.md 2.97): a BANDS plan's price in the BANDS scope (hw::BandsHeadScope), for the comparisons of one
+    // BANDS plan with another (t_us is its cross-mode price: re-priced outside the scope on th-row tiles); < 0: t_us
+    double t_bands = -1;
     uint32_t tile_h = 32, Mt = 0, blocks = 1, P = 1, cs = 1, ks = 1;
     std::optional<BandsVariant> variant;
     std::vector<cost2d::Chunk> chunks;  // 2D
@@ -52,6 +55,8 @@ struct PlanC {
     // mode: README "Logging, stats and last_info"); reported only, never read by the planner
     std::vector<std::pair<std::string, double>> terms;
 };
+// TINY12: the price a BANDS-vs-BANDS comparison reads (t_bands where set, else t_us)
+inline double bands_price(const PlanC& p) { return p.t_bands >= 0 ? p.t_bands : p.t_us; }
 // USE2: a 2D chunk's / a 1D choice's reported terms (name prefix: "" for one chunk, "chunk<i>." for several)
 void add_terms(std::vector<std::pair<std::string, double>>& out, const cost2d::Terms& t, const std::string& prefix = "");
 void add_terms(std::vector<std::pair<std::string, double>>& out, const cost1d::Terms& t);

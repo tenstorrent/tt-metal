@@ -6,7 +6,8 @@
 // it, and priced by cost::estimate_plan in that order until the next bound reaches best x (1 + TIE) (branch and bound
 // on the lower bound, DESIGN §2.0 Search; §2.3). Prices are us at each candidate's own TDP clock fixed point
 // (cost_bands_sim.cpp). Ties within TIE go to the measured preference (vpref; DESIGN §2.0 Ties), with the 900 KB twin
-// preferred where l1b_tie or wr_tie says so (DESIGN §2.3 Budget, §2.18 R1 / R2). No debug hooks are read here.
+// preferred where l1b_tie or wr_tie says so (DESIGN §2.3 Budget, §2.18 R1 / R2). No debug hooks are read here but the
+// BANDS scope's (TINY12, hw::bands_scoped: BANDS_XP).
 
 #include "plan_bands.hpp"
 
@@ -21,6 +22,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "../amm_guard.hpp"
+#include "../amm_hw.hpp"
 #include "../amm_lock_scheme.hpp"
 #include "../bands/bands_geometry.hpp"
 
@@ -180,9 +182,21 @@ std::optional<Plan> BandsPlanner::build5(
     return pl;
 }
 
+std::optional<std::pair<double, Detail>> BandsPlanner::reprice5(
+    uint32_t M, uint32_t P, std::optional<uint32_t> th, uint32_t cs, uint32_t ks, bool in_l1, bool out_l1,
+    const BandsVariant& v) const {
+    const hw::BandsHeadScope scope(false);  // TINY12: outside the BANDS scope (a fresh plan: no state carried)
+    auto pl = build5(M, P, th, cs, ks, in_l1, out_l1, v);
+    if (!pl) {
+        return std::nullopt;
+    }
+    return estimate_plan(w_, epi_, *pl);
+}
+
 std::optional<BandsCand> BandsPlanner::estimate5(
     uint32_t M, uint32_t P, std::optional<uint32_t> th, uint32_t cs, uint32_t ks, bool in_l1, bool out_l1,
     const std::optional<BandsVariant>& variant, std::optional<double> bound) {
+    const hw::BandsHeadScope scope(hw::bands_scoped());  // TINY12: BANDS-vs-BANDS in the BANDS scope
     const VKey key{M, P, th, cs, ks, in_l1, out_l1, variant};
     if (auto it = variants_cache_.find(key); it != variants_cache_.end()) {
         const auto& r = it->second;
@@ -254,6 +268,7 @@ std::optional<BandsCand> BandsPlanner::estimate5(
 
 std::pair<int, std::vector<BandsCand>> BandsPlanner::plan_bands(
     uint32_t M, std::optional<uint32_t> th, std::optional<uint32_t> force_P, bool in_l1, bool out_l1) {
+    const hw::BandsHeadScope scope(hw::bands_scoped());  // TINY12: BANDS-vs-BANDS in the BANDS scope
     const auto e = epilogue(epi_);
     const uint32_t Mt32 = (M + 31) / 32;
     struct Job {

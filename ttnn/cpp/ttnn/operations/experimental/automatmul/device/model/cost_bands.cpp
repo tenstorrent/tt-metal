@@ -786,7 +786,7 @@ MSet mc_sets(const McRes& r) {
 // swapped variant's weight reads ran 5-15 % longer and its span 11 % longer than the unswapped one priced equal). Debug hook
 // BANDS_NOC1L=0: without it (0 for a NoC1 weight, as before)
 double link_load(const Geometry& die, const Plan& pl) {
-    if (pl.noc_w != 0 && debug::get_or("BANDS_NOC1L", "") == "0") {
+    if (pl.noc_w != 0 && (hw::bands_head_scope() || debug::get_or("BANDS_NOC1L", "") == "0")) {  // (TINY12: walk)
         return 0.0;
     }
     std::map<std::pair<XY, XY>, int64_t> load;

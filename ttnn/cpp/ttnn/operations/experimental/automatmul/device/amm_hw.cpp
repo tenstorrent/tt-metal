@@ -374,6 +374,9 @@ uint32_t mvmul_phases(Fidelity fid) {
 }
 
 bool tiny_pair_on() {
+    if (bands_head_scope()) {
+        return false;  // TINY12: the BANDS walk's own pricing (as before 2.97)
+    }
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = true;
     if (const uint64_t g = debug::generation(); g != gen) {
@@ -381,6 +384,17 @@ bool tiny_pair_on() {
         gen = g;
     }
     return on;
+}
+
+int bands_xp_mode() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local int m = 1;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        const std::string v = debug::get_or("BANDS_XP", "");
+        m = v == "0" ? 0 : (v == "all" ? 2 : 1);
+        gen = g;
+    }
+    return m;
 }
 
 double mm_pair_cycles(
