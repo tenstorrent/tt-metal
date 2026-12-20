@@ -341,6 +341,9 @@ bit-identical (logits KL 0.8-6.7e-3, one greedy flip); pad rows never reach the 
 prefill_batch_diag (c433b85): block 0's mixer output is identical; the first difference is FFN 0's input at bf16
 rounding (all-reduce: direct one-shot below 512 KB per chip vs ring), amplified by MoE routing. NEMOCHONK_PREFILL_ROWINV=1
 (opt-in, 095e683 + MoE c420fe0): ring all-reduce at every size, T-independent matmul K blocking (DenseFFN, MoE).
+L1_SMALL caveat (l1s_bound1): ROWINV's all-reduce as all_gather [T, 3072] + fp32 sum (0fcb559aba6) compiles one stock
+all_gather per prefill T bucket and dtype, 128 B of L1_SMALL per bank each for the process lifetime, which
+NEMOCHONK_AR_SEMS does not cover. Rerun tests/l1s_bound with ROWINV=1 before making it a default (limit 16384 of 24576).
 Pending: pbatch_rowinv3. Also pending: the per-row mixer slice at offset o is keyed on o (a program per offset).
 Served gap (B=16 bench at the RC config): TTFT mean 1.70 s at 128-token prompts, serial per-row prefill
 (prefill_batch3: burst 16 x 128 per-row 1.30 s; a fresh 2048-token prefill 0.265 s). Floor of one batched
