@@ -14719,6 +14719,50 @@ kernel start / end spread), `zstart.py` (per-core start map), `job/spm10c_inner.
 - **Offline gates (vs 4b59d084872).** Dense 0 / 332, 0 / 498, deterministic, 551 identical, krn 0 / 830 off and on, sparse
   audit 0 / 72 exposed off and on and 0 diffs, kspl / kspl2 / natw / KRN_RM clean, lint ok; -Werror build 0 warnings.
 
+### 2.98 sparse_matmul: the in0 multicast is not what separates int-j's wins from its losses; SPM10-1 held (SPM11, 2026-12-20)
+
+Branch `tcheda/automatmul-spm11` (on head 215521bde4f): no code change lands (two kernel probes reverted); this section and
+§4 SPM10-1. Tools: `scratchpad/spm11/` (tools/ev.py the 76-pair order check, tools/an11.py, job/spm11_inner.sh,
+job/spm11b_inner.sh, dbgsrc/ = cost2d with the SPX_CHAIN / SPX_RD price hooks, local only).
+- **Question (§4 SPM10-1).** On the head's multicast plans the receivers wait for the activation (Galaxy 297309 zones:
+  q36_dn_d8 I0R_WAIT 55 k of 97 k cycles, sp2_dsh_a 37 k of 88 k, kol 32 k of 43 k, th8_a 14 k of 35 k), and int-j's
+  non-multicast plans win on some of these cells (q36_dn_d8 0.952, sp2_dsh_a 0.857, g4_dn_d 0.927, glm_dn_bat 0.980) and
+  lose on others (kol 1.084, th8_a 1.017, sp2_ttr_a 1.06-1.18, sp2_glx_dsh 1.08-1.12). Hypothesis: the in0 multicast
+  sender's period (tt-metal's handshake: one block in flight a receiver, so per block the receiver's increment, the
+  sender's wait, the multicast and the flag in series) is the missing mechanism.
+- **Price probe (offline).** The handshake chain per block (semaphore packet + the multicast's priced time with C_LOOP0 +
+  the flag over the segment's hops, PKT_CYC / MC_COL_A / MC_COL_PKT / MC_PR_HOP) as a floor on the multicast block, and
+  the two-block read path (the dense model's term, 0.5 (loop + C_ISS0_BLK + L0 + n tp)) on every plan: 76-pair order
+  errors 28 (head) -> 29 (chain), 28 (read path); with the chain 9 picks move to unmeasured multicast plans with a larger
+  K block (q36_dn_d8 8:2:2:0:1, kol 4:6:4:0:1, sp2_ttr_a 10:7:1:0:1, ...) and sp2_th4_idx's measured pairs flip
+  (model 0.75 for measured 1.02). Not landed.
+- **Kernel probe 1 (Galaxy 297715, bh-glx-110-a09u02, tree e2c96fd8184).** (a) Credits: the receivers granted the sender a
+  credit per free in0 slot ahead of the flags (the flag carrying the block count), so the sender could multicast up to
+  the slots ahead with no round trip per block; (b) IN0_PFWAIT for the sparse in0 sender (the 2D default). ABBA,
+  unforced head picks, 34 cells: (b) alone 0.992-1.002 on the non-multicast cells (no effect); (a) 0.981-1.035 on the
+  17 non-resident multicast cells (kol 0.98, q36_dn_p512 0.99, sp2_glx_dsh 1.035, sp2_dsh 1.02), i.e. no gain, and the
+  credit build returned wrong data on 15 of them (PCC 0.70-0.95; race: mismatches on every multicast case; sparse tests
+  5 / 10 failed plain / FAB). Root cause of the corruption not pinned (the slot accounting looked right on paper); both
+  reverted (4861433d705). The same job's int-j plans forced (j / head, head kernels): gpt_dn_d 0.736, sp2_dsh_a 0.828,
+  g4_dn_d 0.945, glm_dn_bat 0.953, q36_dn_d8 0.952, th8_a 0.986, kol 1.073, q36_dn_p512 1.208: the SPM10 measurements
+  reproduce.
+- **Kernel probe 2 (Galaxy 297874, a09u02, tree 4532954f2e4, debug hook SP_IN0SLOTS).** The non-resident multicast's in0
+  CB at 6 or 12 slots instead of 3 (each core's activation may run further ahead of the group's slowest core): 0.975-1.039
+  of 3 slots on the 17 cells (q36_dn_d8 0.995, sp2_dsh_a 0.999, kol 0.976, q36_dn_p512 0.975, sp2_glx_dsh 1.024, sp2_dsh
+  1.029). Race 100 k, both consumer NoCs, plain and FABRIC_BIT=1, 12 slots (planner picks, every case forced to a
+  non-resident multicast, sp_bg 4:8:*:0:1): 0 bad, comparator checks 1; sparse tests 150 passed / 1 skipped plain and FAB.
+  No gain: reverted (hook removed).
+- **Reading.** Neither the handshake nor the slot depth moves the head's multicast plans, so the receivers' I0R_WAIT is
+  slack, not the critical path: in the zones the in1 reader-writer (BRISC) is the longest RISC on every core (q36_dn_d8:
+  BRISC kernel 96 k mean / 116 k max, NCRISC 78 k, TRISC 82-89 k; SP_ISS 437 cycles a block median 414, p90 679). int-j's
+  wins and losses come from its weight-read layout (pcn / G: the in1 reader's tiles per block and the doors it queues
+  on), which §2.91's door law already prices and still misorders (§2.91: 27-36 of 76 pairs). The in0 multicast term is
+  not the separator.
+- **Decision.** SPM10-1 held: the head's law stays; no pick moves; every pick as on the head (<= tt everywhere measured:
+  297715 head / tt 0.32-0.84 on the 9 multicast cells timed). Offline gates of e2c96fd8184 vs 215521bde4f (the planner is
+  untouched): dense 0 / 332, 0 / 498, deterministic, plan <= 0.072 s, 551 identical, krn 0 / 830 off and on, sparse audit
+  0 / 72 off and on, 0 diffs.
+
 ### 2.91 sparse_matmul's plan: the head's law, the door law past the door's queue; the door cap and per-call cost measured, not priced (SPM10, 2026-12-19)
 
 Branch `tcheda/automatmul-spm10` (int-j 721c3c33cab merged with int-u c325ed0ed45, which holds the release head
@@ -16370,6 +16414,10 @@ simulator + `P gsync`; lock.py, il.py, sweep.sh), `scratchpad/door5/jt` (Galaxy 
   6-9 us cells' per-call part, which no zone capture covers yet), or faster kernels for the head's plans.
   Update (§2.93): the 6-9 us cells' per-call part was the sparse multicast's late start (several groups a row), fixed in the
   program; the in-kernel order (the activation multicast's receivers waiting against own activation reads) stays open.
+  Update (SPM11, §2.98, 2026-12-20): HELD. The activation multicast is not the mechanism: credits ahead of the flags
+  (297715) and 6 / 12 in0 slots (297874) left the head's multicast plans at 0.975-1.039, and pricing the handshake chain
+  misordered more pairs (29 vs 28). The receivers' wait is slack; the in1 reader-writer is every core's longest RISC.
+  What remains is the door law's misorder of the weight-read layouts (§2.91); the head's law stays.
 
 - **GDDR-1 (2026-12-18, §2.70): the cross-door request law, measured; priced per door in plan_sparse (SPM6, §2.86, from H4's per-door rates; SPM6-1 / SPM6-2 open).** Probe 291878 measured the law in
   isolation:
