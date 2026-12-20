@@ -258,8 +258,8 @@ def summarize(recs: list[dict], boot_reps: int = 2000, seed: int = 0) -> dict:
     n, k = len(recs), sum(int(r["correct"]) for r in recs)
     lo, hi = common.wilson(k, n)
     per_task = qa_runner.group_wilson(recs, "task")
-    by_task = defaultdict(list)
-    for r in recs:
+    by_task = defaultdict(list)  # in a fixed order (replies arrive in any order) so the bootstrap is reproducible
+    for r in sorted(recs, key=lambda r: (r["task"], r["task_id"], r.get("repeat", 0))):
         by_task[r["task"]].append(int(r["correct"]))
     tot = sum(FULL_COUNTS[t] for t in per_task)
     w = {t: FULL_COUNTS[t] / tot for t in per_task}

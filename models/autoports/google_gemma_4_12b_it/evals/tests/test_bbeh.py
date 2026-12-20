@@ -127,7 +127,7 @@ def _recs(per_task_correct: dict) -> list[dict]:
     out = []
     for t, v in per_task_correct.items():
         for i, c in enumerate(v):
-            out.append({"task": t, "correct": bool(c), "gold": "(A)", "content": "The answer is: (A)" if c else "",
+            out.append({"task": t, "task_id": f"{t}_{i:03d}", "correct": bool(c), "gold": "(A)", "content": "The answer is: (A)" if c else "",
                         "finish_reason": "stop", "pred": "(a)" if c else None})  # fmt: skip
     return out
 
@@ -142,6 +142,7 @@ def test_summarize_statistics():
     assert hm["score_pct"] == pytest.approx(bbeh.harmonic_mean([sum(x) / 5 for x in v.values()]))
     assert hm["ci95_pct"][0] <= hm["score_pct"] <= hm["ci95_pct"][1]
     assert s == bbeh.summarize(_recs(v), boot_reps=300, seed=1)  # deterministic
+    assert s == bbeh.summarize(_recs(v)[::-1], boot_reps=300, seed=1)  # whatever order the replies arrived in
     wm = s["micro_weighted_to_full_set"]["score"]
     assert wm == pytest.approx(sum(sum(x) / 5 * bbeh.FULL_COUNTS[t] for t, x in v.items()) / 4520)
     assert s["per_task"]["bbeh_hyperbaton"]["n"] == 5 and s["no_answer_prefix"] == 115 - k
