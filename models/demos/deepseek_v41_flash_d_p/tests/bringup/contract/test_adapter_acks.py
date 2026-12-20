@@ -81,6 +81,22 @@ def test_adapter_acks(mesh_device, tmp_path):
     path = C.export_table(runtime, kv, mesh_device, str(tmp_path / "table.pb"), len(layers))
     tfails = C.table_rules(path, layers, N_SLOTS)
     assert not tfails, "table rules:\n" + "\n".join(tfails)
+    # SC1 prefill loads only the encoder and the KV source. The table and all
+    # forty completion callbacks are unchanged. Decode owns its window snapshots,
+    # while compressed history and index aliases still have to match in full.
+    model = runtime.model
+    if model.serving_load == "prefill":
+        assert model.loaded_skip == "decode"
+        assert layers == list(range(40))
+        assert {i: block.part for i, block in model.blocks.items()} == {**dict.fromkeys(range(20), "full"), 20: "kv"}
+        assert set(model.decoder) == set(range(20, 40))
+        cfgs = [dict(c, layers=list(range(20))) if c.get("snapshot") else c for c in cfgs]
+        memory = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+        print(
+            f"[SC1] 20 full blocks + KV source, {N_SLOTS} slots, {R.MAX_SEQ} tokens per slot, "
+            f"DRAM per bank {memory.total_bytes_allocated_per_bank}/{memory.total_bytes_per_bank} bytes",
+            flush=True,
+        )
     reader = C.TableReader(path, C.device_map(mesh_device, str(tmp_path / "device_map.json")))
 
     acks, cur, fails = [], {}, []
@@ -133,6 +149,9 @@ def test_adapter_acks(mesh_device, tmp_path):
 
     def run_chunk(k, p, **header):
         inp = C.payload_tensor(mesh_device, R.server_payload(tokens[p.start : p.start + R.CHUNK], p.start, p.end))
+        if model.serving_load == "prefill":
+            header.setdefault("last", False)
+            header.setdefault("global_write_start", p.start)
         n0 = len(acks)
         out = []
         try:
