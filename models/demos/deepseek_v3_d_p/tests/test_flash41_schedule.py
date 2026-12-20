@@ -55,3 +55,28 @@ def test_interleaved_continuations(expect_error):
     assert slots.ends == [5376, 0]
     with expect_error(ValueError, "Missing window"):
         serve(1, 32, 64)
+
+
+def test_ttnn_address_table():
+    import ttnn
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.serving import address_table
+
+    class Mesh:
+        def get_fabric_node_id(self, coord):
+            return ttnn.FabricNodeId(ttnn.MeshId(0), coord[0] * 4 + coord[1])
+
+    bases = [(i + 1) << 24 for i in range(5)]
+    length = 10240
+    table = address_table(Mesh(), bases, 8, 2, length)
+    for cid, r in enumerate(RECORDS):
+        for slot in range(2):
+            for layer in r.layers + r.aliases:
+                for pos in range(0, 128 if r.snapshot else length, 32):
+                    chip, page = r.locate(slot, layer, pos, length)
+                    loc = table.lookup(layer, pos, slot, cid)
+                    assert loc.size_bytes == r.page_bytes
+                    assert loc.noc_addr == ((page % 8) << 32) + bases[cid] + (page // 8) * r.page_bytes
+                    group = table.get_device_group(loc.device_group_index)
+                    assert {int(n.chip_id) for n in group.fabric_node_ids} == (
+                        set(range(32)) if chip is None else {chip}
+                    )

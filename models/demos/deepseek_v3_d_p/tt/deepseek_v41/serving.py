@@ -1,0 +1,94 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""Single-Galaxy engine-visible Flash cache. One DRAM page per exported record."""
+
+import socket
+
+import ttnn
+
+from .attention import run_workers
+from .schedule import RECORDS, SlotState
+
+
+def address_table(mesh, bases, banks, slots, max_seq_len):
+    """Map the five record sets to their interleaved DRAM pages on one Galaxy."""
+    D = ttnn.experimental.disaggregation
+    configs = {}
+    for records in RECORDS:
+        cfg = D.KvChunkAddressTableConfig()
+        cfg.num_layers = 40
+        cfg.max_sequence_length = 128 if records.snapshot else max_seq_len
+        cfg.num_slots = slots
+        cfg.chunk_n_tokens = 32
+        cfg.chunk_size_bytes = records.page_bytes
+        if records.snapshot:
+            cfg.tensor_type = D.KvChunkTensorType.Snapshot
+        configs[records.name] = cfg
+    table = D.KvChunkAddressTable(configs)
+    devices = [mesh.get_fabric_node_id(ttnn.MeshCoordinate(*divmod(i, 4))) for i in range(32)]
+    for device in devices:
+        table.set_fabric_node_host(device, host_name=socket.gethostname())
+    groups = {i: table.add_device_group([node]) for i, node in enumerate(devices)}
+    groups[None] = table.add_device_group(devices)
+    for cid, (base, records) in enumerate(zip(bases, RECORDS, strict=True)):
+        if table.config_name(cid) != records.name:
+            raise ValueError("Unexpected address table config order")
+        for slot in range(slots):
+            for layer in records.layers + records.aliases:
+                for pos in range(0, configs[records.name].max_sequence_length, 32):
+                    chip, page = records.locate(slot, layer, pos, max_seq_len)
+                    loc = D.KvCacheLocation()
+                    loc.noc_addr = ((page % banks) << 32) | (base + (page // banks) * records.page_bytes)
+                    loc.size_bytes = records.page_bytes
+                    loc.device_group_index = groups[chip]
+                    table.set(layer, pos, slot, loc, cid)
+    return table
+
+
+class ServedCache:
+    """Own the persistent export storage separately from attention scratch.
+
+    Keep this object alive while any reader holds an address table. Publish
+    before signalling completion. Never write the decoder window pages.
+    """
+
+    def __init__(self, mesh, slots, max_seq_len):
+        self.state = SlotState(slots, max_seq_len)
+        self.mesh = mesh
+        self.slots = slots
+        self.max_seq_len = max_seq_len
+        self.buffers = [
+            ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, slots * len(r.layers) * r.pages(max_seq_len), r.page_bytes]),
+                ttnn.uint8,
+                ttnn.ROW_MAJOR_LAYOUT,
+                mesh,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for r in RECORDS
+        ]
+
+    def address_table(self):
+        banks = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM).num_banks
+        return address_table(self.mesh, [t.buffer_address() for t in self.buffers], banks, self.slots, self.max_seq_len)
+
+    def _write(self, cid, layer, metadata, src, scale=None):
+        r = RECORDS[cid]
+        args = [self.max_seq_len, r.ratio, r.row_bytes, len(r.layers), r.layers.index(layer), int(r.snapshot)]
+        run_workers(
+            "publish.cpp", [metadata, src, self.buffers[cid], scale if scale is not None else metadata], args, 1088
+        )
+
+    def window(self, layer, metadata, ring):
+        if not 0 <= layer < 20:
+            raise ValueError("Only the encoder updates window snapshots")
+        self._write(0, layer, metadata, ring)
+
+    def history(self, layer, metadata, active_kv, gathered_keys):
+        cid = 3 if layer == 20 else 1
+        self._write(cid, layer, metadata, active_kv)
+        e4m3, scale = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
+            gathered_keys, memory_config=ttnn.DRAM_MEMORY_CONFIG, round_scale_to_power_of_two=False
+        )
+        self._write(cid + 1, layer, metadata, e4m3, scale)
