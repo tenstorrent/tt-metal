@@ -395,7 +395,7 @@ class TTMLRolloutSampler(RolloutSampler):
                 logits = self._forward(input_tensor, prefill_mask, kv, new_tokens=cache_advance)
                 # Checkpoint rows past the tokenizer decode to nothing; keep the sampler off them.
                 num_tokens, width = len(self._tokenizer), logits.shape()[-1]
-                if self._kind == "llama" and num_tokens < width:
+                if num_tokens < width:
                     logits_mask = build_logits_mask(num_tokens, width, logits.get_value().dtype)
 
                 prefill_seed = int(np.random.randint(low=1, high=int(1e7)))
