@@ -109,8 +109,9 @@ shape, `rt/ct/kt`, transpose and `NUM_BLOCKS` agree.
 - `HW_STARTUP` is a bare `ZONE_SCOPED`, opened once on every thread. A kernel
   that includes `sfpu_stub.h` defines `LLK_PERF_HW_STARTUP_ZONE` before the
   include, so the SFPU stub opens its empty zone too; a kernel with a real
-  SFPU thread opens the zone there itself. Every zone must be on all four
-  threads, or the report rejects the run.
+  SFPU thread opens the zone there itself. HW_STARTUP is in
+  NON_RENDEZVOUS_MARKERS: a thread that records no zone leaves its column empty, and the
+  stub's empty zone makes the SFPU column read 0.
 - Quasar Dest dvalid handshakes are configured per thread, and CFG state can
   persist between run types. `quasar_test_common.h` has the helpers:
   - the chains `set_up_fpu_to_pack_dest_dvalid_chain<thread>()`,
