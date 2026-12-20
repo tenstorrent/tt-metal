@@ -94,6 +94,7 @@ class Book:
         self.rec = None
         self.depth = 0
         self.keys = []  # (step tag, P chunk trace key or None, captured)
+        self.xt = []  # (perf_counter of every execute_trace call: a piece's host timeline relative to its call start)
         self.keylog = []  # (PF_KEYLOG) every key decision / tap arm / carry-ids refusal
 
     def install(self):
@@ -114,6 +115,7 @@ class Book:
             t = int(tid)
             book.count[t] = book.count.get(t, 0) + 1
             book.replays.append((book.tag, t, book.count[t], ORM.dev_id()))
+            book.xt.append(time.perf_counter())
             return orig(md, tid, *a, **k)
 
         ttnn.execute_trace = xt
@@ -250,7 +252,7 @@ class Driver:
         why0 = self._why()
         BOOK.tag = tag
         i0 = ORM.dev_id()
-        nrep0, nkey0 = len(BOOK.replays), len(BOOK.keys)
+        nrep0, nkey0, nxt0 = len(BOOK.replays), len(BOOK.keys), len(BOOK.xt)
         cp = None
         if CPROF:
             import cProfile
@@ -297,6 +299,7 @@ class Driver:
             i0=i0,
             i1=i1,
             replays=[(t, o) for _tag, t, o, _ in BOOK.replays[nrep0:]],
+            xt_ms=[round(1e3 * (x - t0), 1) for x in BOOK.xt[nxt0:]],
             keys=[(k_, c_) for _t, k_, c_ in BOOK.keys[nkey0:]],
             eager_why={k: v - why0.get(k, 0) for k, v in self._why().items() if v != why0.get(k, 0)},
             prof=prof,

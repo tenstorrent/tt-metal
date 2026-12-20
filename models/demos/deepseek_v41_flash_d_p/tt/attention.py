@@ -617,11 +617,26 @@ def ring_carry_fixed_on() -> bool:
     return os.environ.get("DS41_RING_CARRY_FIXED", "1") == "1"
 
 
+def _carry_rows_vec(ring, start: int, lo: int, chips: int, default: int) -> torch.Tensor:
+    """The ring_carry_ids / store_api.ring_select_ids loop over the WINDOW carry rows as tensor ops: row i (position p = start - WINDOW + i)
+    -> owner x RING + p % RING (owner None: 0), ``default`` for p < max(0, lo). Same values, same asserts."""
+    own = torch.tensor([0 if o is None else int(o) for o in ring.own], dtype=torch.long)
+    nb = int(own.numel())
+    lo = max(0, int(lo))
+    p = start - WINDOW + torch.arange(WINDOW, dtype=torch.long)
+    keep = p >= lo
+    c = own[torch.div(p.clamp(min=0), 32, rounding_mode="floor") % nb]
+    assert bool(((c >= 0) & (c < chips))[keep].all()), (c[keep].tolist(), chips)
+    return torch.where(keep, c * RING + p.clamp(min=0) % RING, torch.full_like(p, default))
+
+
 def ring_carry_ids(ring, start: int, lo: int, chips: int) -> torch.Tensor:
     """int64 [WINDOW] (host): for carry row i (position p = start - WINDOW + i) the row of the mesh-gathered ring plus one zero block
     ([chips x RING + 32, width], chip-linear) holding p: owner x RING + p % RING (a block every chip holds, owner None: chip 0's copy, as
     _ring_carry's owner runs take it), the first zero row chips x RING for p < max(0, lo) (the old path's leading zeros).
     """
+    if os.environ.get("DSV41_PF2_CARRY_IDS", "0") == "1":
+        return _carry_rows_vec(ring, int(start), int(lo), int(chips), int(chips) * RING)
     out = torch.full((WINDOW,), int(chips) * RING, dtype=torch.long)
     lo = max(0, int(lo))
     for i in range(WINDOW):
