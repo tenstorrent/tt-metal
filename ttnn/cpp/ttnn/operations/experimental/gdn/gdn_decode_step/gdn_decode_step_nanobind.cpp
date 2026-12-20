@@ -87,7 +87,8 @@ void bind_gdn_decode_step(nb::module_& mod) {
         nb::arg("fp32_state") = false,
         nb::arg("state_page_idx") = nb::none(),
         nb::arg("state_pool2") = nb::none(),
-        nb::arg("conv_hist_pool2") = nb::none());
+        nb::arg("conv_hist_pool2") = nb::none(),
+        nb::arg("householder_steps") = 1);
 }
 
 }  // namespace ttnn::operations::experimental::gdn::gdn_decode_step::detail

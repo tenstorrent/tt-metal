@@ -160,7 +160,7 @@ inline void gated_user(DataflowBuffer& tmp, uint32_t n) {
 
 }  // namespace
 
-template <uint32_t Kt, uint32_t Vt, uint32_t scale_bits, uint32_t inv_dv_bits>
+template <uint32_t Kt, uint32_t Vt, uint32_t R, uint32_t scale_bits, uint32_t inv_dv_bits>
 TT_KERNEL void compute(uint32_t nu) {
     constexpr uint32_t KV = Kt * Vt;
     constexpr uint32_t Ct = 2 * Kt + Vt;

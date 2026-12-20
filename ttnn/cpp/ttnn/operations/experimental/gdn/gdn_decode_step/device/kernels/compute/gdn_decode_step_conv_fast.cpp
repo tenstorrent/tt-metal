@@ -41,12 +41,12 @@ inline void causal_conv_silu_packed(DataflowBuffer& conv_p) {
 }
 
 // Scatter: tile c (row b = the user's row of conv_p, other rows exactly 0) = sel[c] @ conv_p, packed into qc | kc | vc.
-template <uint32_t Kt, uint32_t Vt>
+template <uint32_t Kt, uint32_t Vt, uint32_t R>
 inline void scatter_conv(DataflowBuffer& qc, DataflowBuffer& kc, DataflowBuffer& vc) {
-    constexpr uint32_t Ct = 2 * Kt + Vt;
+    constexpr uint32_t Ct = (1 + R) * Kt + R * Vt;
     qc.reserve_back(Kt);
-    kc.reserve_back(Kt);
-    vc.reserve_back(Vt);
+    kc.reserve_back(R * Kt);
+    vc.reserve_back(R * Vt);
     pack_reconfig_data_format(dfb::qc);
     reconfig_data_format<SrcOrder::Reverse>(dfb::sel, dfb::conv_p);
     matmul_init(dfb::sel, dfb::conv_p);
@@ -62,17 +62,17 @@ inline void scatter_conv(DataflowBuffer& qc, DataflowBuffer& kc, DataflowBuffer&
             const uint32_t c = c0 + i;
             if (c < Kt) {
                 pack_tile(i, dfb::qc, c);
-            } else if (c < 2 * Kt) {
+            } else if (c < (1 + R) * Kt) {
                 pack_tile(i, dfb::kc, c - Kt);
             } else {
-                pack_tile(i, dfb::vc, c - 2 * Kt);
+                pack_tile(i, dfb::vc, c - (1 + R) * Kt);
             }
         }
         tile_regs_release();
     }
     qc.push_back(Kt);
-    kc.push_back(Kt);
-    vc.push_back(Vt);
+    kc.push_back(R * Kt);
+    vc.push_back(R * Vt);
 }
 
 // beta_t = sigmoid(b) (all-equal scalar tile)
@@ -244,10 +244,10 @@ inline void add_state_sfpu(DataflowBuffer& hn_dfb, DataflowBuffer& hnew_dfb, uin
 
 }  // namespace
 
-template <uint32_t Kt, uint32_t Vt, uint32_t scale_bits, uint32_t inv_dv_bits>
+template <uint32_t Kt, uint32_t Vt, uint32_t R, uint32_t scale_bits, uint32_t inv_dv_bits>
 TT_KERNEL void compute(uint32_t nu) {
     constexpr uint32_t KV = Kt * Vt;
-    constexpr uint32_t Ct = 2 * Kt + Vt;
+    constexpr uint32_t Ct = (1 + R) * Kt + R * Vt;
     constexpr uint32_t one_bits = kOneBits;
     DataflowBuffer hist(dfb::hist);
     DataflowBuffer taps(dfb::taps);
@@ -317,7 +317,7 @@ TT_KERNEL void compute(uint32_t nu) {
         hist.pop_front(3);
         cur.pop_front(1);
         conv_p.wait_front(1);
-        scatter_conv<Kt, Vt>(qc, kc, vc);
+        scatter_conv<Kt, Vt, R>(qc, kc, vc);
         conv_p.pop_front(1);
         sel.pop_front(Ct);
         qc.wait_front(Kt);
@@ -336,77 +336,93 @@ TT_KERNEL void compute(uint32_t nu) {
         scale_rows(dfb::qc, dfb::inv, dfb::qn, qn, Kt);
         inv.pop_front(1);
         qc.pop_front(Kt);
-        square_tiles(dfb::kc, dfb::tmp, tmp, Kt);
-        compute_kernel_lib::
-            reduce<ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW, dfb::tmp, dfb::scaler, dfb::stats>(
-                compute_kernel_lib::ReduceInputBlockShape::of(1, Kt));
-        stats.wait_front(1);
-        inverse_l2(dfb::stats, dfb::eps_l2, dfb::mask, dfb::scratch, scratch, dfb::inv, inv, one_bits);
-        stats.pop_front(1);
-        inv.wait_front(1);
-        scale_rows(dfb::kc, dfb::inv, dfb::kn, kn, Kt);
-        inv.pop_front(1);
-        kc.pop_front(Kt);
-        scale_rows(dfb::vc, dfb::mask, dfb::vm, vm, Vt);  // vm = v masked to row b
-        vc.pop_front(Vt);
+        for (uint32_t r = 0; r < R; ++r) {
+            // Normalize this Householder update's K/V slices.
+            square_tiles(dfb::kc, dfb::tmp, tmp, Kt);
+            compute_kernel_lib::
+                reduce<ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW, dfb::tmp, dfb::scaler, dfb::stats>(
+                    compute_kernel_lib::ReduceInputBlockShape::of(1, Kt));
+            stats.wait_front(1);
+            inverse_l2(dfb::stats, dfb::eps_l2, dfb::mask, dfb::scratch, scratch, dfb::inv, inv, one_bits);
+            stats.pop_front(1);
+            inv.wait_front(1);
+            scale_rows(dfb::kc, dfb::inv, dfb::kn, kn, Kt);
+            inv.pop_front(1);
+            kc.pop_front(Kt);
+            scale_rows(dfb::vc, dfb::mask, dfb::vm, vm, Vt);
+            vc.pop_front(Vt);
 
-        // FAST2: the reader delivers beta (a_s) and decay (b_s) as ready scalar tiles
-        // hd = h * decay
-        state_in.wait_front(KV);
-        b_s.wait_front(1);
+            if (r == 0) {
+                // Only the first update decays the incoming state.
+                state_in.wait_front(KV);
+                b_s.wait_front(1);
 #if GDN_FP32_STATE
-        decay_state_sfpu(hd, hd32, KV);
+                decay_state_sfpu(hd, hd32, KV);
 #else
-        multiply_tiles<true>(dfb::state_in, dfb::b_s, dfb::hd, hd, KV);
+                multiply_tiles<true>(dfb::state_in, dfb::b_s, dfb::hd, hd, KV);
 #endif
-        b_s.pop_front(1);
-        state_in.pop_front(KV);
-        hd.wait_front(KV);
-        kn.wait_front(Kt);
+                b_s.pop_front(1);
+                state_in.pop_front(KV);
+            }
+            hd.wait_front(KV);
+            kn.wait_front(Kt);
 
-        // vread = kn @ hd ; delta = beta * (vm - vread)
-        row_times_matrix(dfb::kn, dfb::hd, dfb::vread, vread, Kt, Vt);
-        vread.wait_front(Vt);
-        vm.wait_front(Vt);
-        subtract_tiles(dfb::vm, dfb::vread, dfb::tmp, tmp, Vt);
-        vread.pop_front(Vt);
-        vm.pop_front(Vt);
-        tmp.wait_front(Vt);
-        a_s.wait_front(1);
-        multiply_tiles<true>(dfb::tmp, dfb::a_s, dfb::delta, delta, Vt);
-        tmp.pop_front(Vt);
-        a_s.pop_front(1);
-        delta.wait_front(Vt);
+            // vread = kn @ hd ; delta = beta * (vm - vread)
+            row_times_matrix(dfb::kn, dfb::hd, dfb::vread, vread, Kt, Vt);
+            vread.wait_front(Vt);
+            vm.wait_front(Vt);
+            subtract_tiles(dfb::vm, dfb::vread, dfb::tmp, tmp, Vt);
+            vread.pop_front(Vt);
+            vm.pop_front(Vt);
+            tmp.wait_front(Vt);
+            a_s.wait_front(1);
+            multiply_tiles<true>(dfb::tmp, dfb::a_s, dfb::delta, delta, Vt);
+            tmp.pop_front(Vt);
+            if (r + 1 == R) {
+                a_s.pop_front(1);
+            }
+            delta.wait_front(Vt);
 
-        // hn = hd + kn^T @ delta ; hnew (writer copy)
-        transpose_tiles(dfb::kn, dfb::kt, kt, Kt);
-        kn.pop_front(Kt);
-        kt.wait_front(Kt);
-        outer_product(dfb::kt, dfb::delta, dfb::outer, outer, Kt, Vt);
-        kt.pop_front(Kt);
-        delta.pop_front(Vt);
-        outer.wait_front(KV);
+            // hn = hd + kn^T @ delta ; hnew is written only for the final state.
+            transpose_tiles(dfb::kn, dfb::kt, kt, Kt);
+            kn.pop_front(Kt);
+            kt.wait_front(Kt);
+            outer_product(dfb::kt, dfb::delta, dfb::outer, outer, Kt, Vt);
+            kt.pop_front(Kt);
+            delta.pop_front(Vt);
+            outer.wait_front(KV);
+            if (r + 1 == R) {
 #if GDN_FP32_STATE
-        hd32.wait_front(KV);
-        add_state_sfpu(hn, hnew, KV);
-        hd32.pop_front(KV);
+                if constexpr (R == 1) {
+                    hd32.wait_front(KV);
+                    add_state_sfpu(hn, hnew, KV);
+                    hd32.pop_front(KV);
+                } else {
+                    // hd32 is the initial decayed state; R>1 must finalize from the latest recurrent state hd.
+                    add_tiles_n_dual(dfb::hd, dfb::outer, dfb::hn, hn, dfb::hnew, hnew, KV);
+                }
 #else
-        add_tiles_n_dual(dfb::hd, dfb::outer, dfb::hn, hn, dfb::hnew, hnew, KV);
+                add_tiles_n_dual(dfb::hd, dfb::outer, dfb::hn, hn, dfb::hnew, hnew, KV);
 #endif
-        hd.pop_front(KV);
-        outer.pop_front(KV);
+            } else {
+                add_tiles_n(dfb::hd, dfb::outer, dfb::hn, hn, KV);
+            }
+            hd.pop_front(KV);
+            outer.pop_front(KV);
+            if (r + 1 != R) {
+                copy_tiles(dfb::hn, dfb::hd, hd, KV);
+            }
+            hn.pop_front(KV);
+        }
+
+        // Only the last Householder update is read by q.
         hn.wait_front(KV);
-
-        // o = qn @ hn
         qn.wait_front(Kt);
         row_times_matrix(dfb::qn, dfb::hn, dfb::o, o, Kt, Vt);
         qn.pop_front(Kt);
         hn.pop_front(KV);
         o.wait_front(Vt);
 
-        if (ui == 0) {
-            w_in.wait_front(Vt);
-        }
         // gated = rmsnorm(o) * w * silu(z) for this user's row; accumulate over the group's users
         square_tiles(dfb::o, dfb::tmp, tmp, Vt);
         compute_kernel_lib::

@@ -44,6 +44,7 @@ ttnn::Tensor gdn_decode_step(
     bool fp32_state = false,
     const std::optional<ttnn::Tensor>& state_page_idx = std::nullopt,
     const std::optional<ttnn::Tensor>& state_pool2 = std::nullopt,
-    const std::optional<ttnn::Tensor>& conv_hist_pool2 = std::nullopt);
+    const std::optional<ttnn::Tensor>& conv_hist_pool2 = std::nullopt,
+    uint32_t householder_steps = 1);
 
 }  // namespace ttnn::experimental::gdn

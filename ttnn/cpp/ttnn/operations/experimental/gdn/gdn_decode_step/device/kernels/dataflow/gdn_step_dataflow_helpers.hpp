@@ -185,31 +185,69 @@ inline void pack_row_from_row(
         {.offset_bytes = base + tile_elem_index(dst_row, 16) * esz});
 }
 
-// Build the packed [q | k | v] tile of value head h for user row b into tile `dst_tile` (zeroed first): channel chunk c
-// goes to row 2c + (b & 1) (same parity as the source row -> 64 B aligned segments).
-template <uint32_t Kt, uint32_t Vt, uint32_t Nk, typename Accessor>
+// Copy one packed row within a tile after its NoC read has completed.
+inline void copy_packed_row(DataflowBuffer& dfb, uint32_t tile, uint32_t src_row, uint32_t dst_row) {
+    auto lock = dfb.scoped_write_lock(tile + 1);
+    auto p = lock.template get_ptr<volatile uint32_t>();
+    const uint32_t base = tile * (dfb.get_entry_size() / 4);
+    for (uint32_t half = 0; half < 2; ++half) {
+        const uint32_t src = base + tile_elem_index(src_row, 16 * half) / 2;
+        const uint32_t dst = base + tile_elem_index(dst_row, 16 * half) / 2;
+        for (uint32_t w = 0; w < 8; ++w) {
+            p[dst + w] = p[src + w];
+            p[src + w] = 0;
+        }
+    }
+}
+
+// Build the packed [q | k0..kR-1 | v0..vR-1] tile of value head h for user row b into tile `dst_tile`
+// (zeroed first). R=1 keeps the original parity layout (chunk c at row 2c + parity). R>1 uses compact rows
+// (chunk c at row c), because the parity layout cannot hold more than 16 chunks in a 32-row tile. Compact rows
+// whose parity differs from the source row are staged in unused row 30/31 to keep every NoC transfer 64 B aligned.
+template <uint32_t Kt, uint32_t Vt, uint32_t Nk, uint32_t R = 1, uint32_t Nv = 0, typename Accessor>
 inline void pack_head_tile_user(
     const Accessor& acc, DataflowBuffer& dfb, Noc& noc, uint32_t hk, uint32_t h, uint32_t b, uint32_t dst_tile) {
     const uint32_t par = b & 1u;
+    static_assert(R >= 1 && (R == 1 || Nv > 0));
+    auto pack = [&](uint32_t page, uint32_t chunk) {
+        const uint32_t dst_row = R == 1 ? 2 * chunk + par : chunk;
+        if constexpr (R == 1) {
+            pack_row_from_row(acc, dfb, noc, page, b, dst_tile, dst_row);
+        } else {
+            if ((dst_row & 1u) == par) {
+                pack_row_from_row(acc, dfb, noc, page, b, dst_tile, dst_row);
+            } else {
+                const uint32_t scratch_row = 30 + par;
+                pack_row_from_row(acc, dfb, noc, page, b, dst_tile, scratch_row);
+                noc.async_read_barrier();
+                copy_packed_row(dfb, dst_tile, scratch_row, dst_row);
+            }
+        }
+    };
     for (uint32_t c = 0; c < Kt; ++c) {
-        pack_row_from_row(acc, dfb, noc, hk * Kt + c, b, dst_tile, 2 * c + par);
-        pack_row_from_row(acc, dfb, noc, Nk * Kt + hk * Kt + c, b, dst_tile, 2 * (Kt + c) + par);
+        pack(hk * Kt + c, c);
     }
-    for (uint32_t c = 0; c < Vt; ++c) {
-        pack_row_from_row(acc, dfb, noc, 2 * Nk * Kt + h * Vt + c, b, dst_tile, 2 * (2 * Kt + c) + par);
+    for (uint32_t r = 0; r < R; ++r) {
+        for (uint32_t c = 0; c < Kt; ++c) {
+            pack((1 + r) * Nk * Kt + hk * Kt + c, (1 + r) * Kt + c);
+        }
+        for (uint32_t c = 0; c < Vt; ++c) {
+            pack((1 + R) * Nk * Kt + r * Nv * Vt + h * Vt + c, (1 + R) * Kt + r * Vt + c);
+        }
     }
 }
 
 // Selector tiles for user row b: sel[c] has a single 1.0 at (row b, col 2c + parity(b)), so sel[c] @ P puts packed row
 // 2c + parity(b) of P into row b. Also the row mask e_b (1.0 at (row b, col 0)).
-inline void build_user_selectors(DataflowBuffer& sel, DataflowBuffer& mask, Noc& noc, uint32_t b, uint32_t Ct) {
+inline void build_user_selectors(
+    DataflowBuffer& sel, DataflowBuffer& mask, Noc& noc, uint32_t b, uint32_t Ct, bool compact = false) {
     sel.reserve_back(Ct);
     zero_reserved(sel, noc, Ct);
     {
         auto lock = sel.scoped_write_lock(Ct);
         auto p16 = lock.template get_ptr<volatile uint16_t>();
         for (uint32_t c = 0; c < Ct; ++c) {
-            p16[c * 1024 + tile_elem_index(b, 2 * c + (b & 1u))] = 0x3F80;
+            p16[c * 1024 + tile_elem_index(b, compact ? c : 2 * c + (b & 1u))] = 0x3F80;
         }
     }
     sel.push_back(Ct);

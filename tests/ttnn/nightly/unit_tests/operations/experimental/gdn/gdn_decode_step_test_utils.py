@@ -78,16 +78,21 @@ def pack_rows(rows, b=0, both=False):
         hk = h // rf
         for j, r in enumerate(rows):
             r = r.reshape(-1).to(torch.bfloat16)
+            r_steps = (C - KD) // (KD + VD)
             chunks = torch.cat(
-                [
-                    r[hk * DK : (hk + 1) * DK],
-                    r[KD + hk * DK : KD + (hk + 1) * DK],
-                    r[2 * KD + h * DV : 2 * KD + (h + 1) * DV],
+                [r[hk * DK : (hk + 1) * DK]]
+                + [r[(1 + rr) * KD + hk * DK : (1 + rr) * KD + (hk + 1) * DK] for rr in range(r_steps)]
+                + [
+                    r[(1 + r_steps) * KD + rr * VD + h * DV : (1 + r_steps) * KD + rr * VD + (h + 1) * DV]
+                    for rr in range(r_steps)
                 ]
             ).reshape(-1, 32)
             n = chunks.shape[0]
-            for par in (0, 1) if both else (b & 1,):
-                out[h, j, par : 2 * n + par : 2, :] = chunks
+            if r_steps == 1:
+                for par in (0, 1) if both else (b & 1,):
+                    out[h, j, par : 2 * n + par : 2, :] = chunks
+            else:
+                out[h, j, :n, :] = chunks
     return out
 
 
@@ -186,7 +191,17 @@ def consts_dev(device, inp):
 
 
 def run(
-    x, consts, state, hist, fast_mode, fp32_state, output_dtype=ttnn.bfloat16, key_dim=None, value_dim=None, **paged
+    x,
+    consts,
+    state,
+    hist,
+    fast_mode,
+    fp32_state,
+    output_dtype=ttnn.bfloat16,
+    key_dim=None,
+    value_dim=None,
+    householder_steps=1,
+    **paged,
 ):
     """gdn_decode_step with the test shapes; `paged` passes state_page_idx, state_pool2 and conv_hist_pool2."""
     key_dim = DK if key_dim is None else key_dim
@@ -208,6 +223,7 @@ def run(
         qkvz_dim=AZ,
         fast_mode=fast_mode,
         fp32_state=fp32_state,
+        householder_steps=householder_steps,
         **paged,
     )
 

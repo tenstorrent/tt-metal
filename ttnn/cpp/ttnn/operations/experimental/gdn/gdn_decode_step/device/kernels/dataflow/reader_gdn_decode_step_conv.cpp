@@ -12,6 +12,7 @@ using namespace gdn_step_df;
 template <
     uint32_t Kt,
     uint32_t Vt,
+    uint32_t R,
     uint32_t Nk,
     uint32_t Nv,
     uint32_t z_tile0,

@@ -32,7 +32,7 @@ inline void write_tiles_2(
 }
 }  // namespace
 
-template <uint32_t Kt, uint32_t Vt, uint32_t Nk, uint32_t Nv>
+template <uint32_t Kt, uint32_t Vt, uint32_t R, uint32_t Nk, uint32_t Nv>
 TT_KERNEL void writer(uint32_t head, uint32_t u0, uint32_t nu) {
     const auto state_acc = TensorAccessor(tensor::state_out);
     const auto out_acc = TensorAccessor(tensor::out);
@@ -84,12 +84,14 @@ TT_KERNEL void writer(uint32_t head, uint32_t u0, uint32_t nu) {
         wshift.reserve_back(4);
         zero_reserved(wshift, noc, 4);
         read_tiles_at_2<hist2>(hist_acc, hist2_acc, hist_pages_a, wshift, noc, hist_page + 1, 3, 0);
-        pack_head_tile_user<Kt, Vt, Nk>(qkv_acc, wshift, noc, hk, h, b, 3);
+        pack_head_tile_user<Kt, Vt, Nk, R, Nv>(qkv_acc, wshift, noc, hk, h, b, 3);
         noc.async_read_barrier();
 #ifdef GDN_STATE_PAGE_IDX
         // the new slot gets both parities, as slots 0..2 already have them (the writer waits on the compute next, so
         // this copy is off the critical path)
-        packed_rows_mirror_parity(wshift, 3, 2 * Kt + Vt, b);
+        if constexpr (R == 1) {
+            packed_rows_mirror_parity(wshift, 3, 2 * Kt + Vt, b);
+        }
 #endif
         wshift.push_back(4);
         // waits for compute -> old history already consumed

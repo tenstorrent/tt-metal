@@ -81,8 +81,11 @@ void GdnDecodeStepOperation::validate_on_program_cache_miss(const operation_attr
     // sequences cannot straddle its ring end.
     TT_FATAL(Dk <= Dv || Dv <= Dk, "{}: unsupported key/value dimensions", kOp);
     TT_FATAL(std::isfinite(a.scale) && a.l2_epsilon > 0.0f && a.norm_epsilon > 0.0f, "{}: bad scale/epsilon", kOp);
+    const uint32_t R = a.householder_steps;
+    TT_FATAL(R >= 1, "{}: householder_steps must be positive", kOp);
+    TT_FATAL(R == 1 || a.fast_mode, "{}: householder_steps > 1 requires fast_mode", kOp);
     const auto& qs = in.qkv.logical_shape();
-    const uint32_t C = 2 * Nk * Dk + Nv * Dv;
+    const uint32_t C = Nk * Dk + R * Nk * Dk + R * Nv * Dv;
     const bool paged = in.state_page_idx.has_value();
     TT_FATAL(
         qs.rank() == 3 && qs[0] == 1 && qs[1] >= 1 && qs[1] <= tt::constants::TILE_HEIGHT &&
@@ -122,8 +125,8 @@ void GdnDecodeStepOperation::validate_on_program_cache_miss(const operation_attr
         kOp,
         ts);
     TT_FATAL(
-        2 * ((2 * Dk + Dv) / tt::constants::TILE_WIDTH) <= tt::constants::TILE_HEIGHT,
-        "{}: packed head row needs <= 16 chunks (chunk c in row 2c)",
+        (R == 1 ? 2 : 1) * ((1 + R) * Dk + R * Dv) / tt::constants::TILE_WIDTH <= tt::constants::TILE_HEIGHT,
+        "{}: packed head tile does not fit the channel chunks",
         kOp);
     TT_FATAL(
         in.beta.logical_volume() == Nv && in.g.logical_volume() == Nv,
@@ -241,7 +244,8 @@ Tensor gdn_decode_step(
     bool fp32_state,
     const std::optional<Tensor>& state_page_idx,
     const std::optional<Tensor>& state_pool2,
-    const std::optional<Tensor>& conv_hist_pool2) {
+    const std::optional<Tensor>& conv_hist_pool2,
+    uint32_t householder_steps) {
     TT_FATAL(!fp32_state || fast_mode, "{}: fp32_state needs fast_mode", kOp);
     return ttnn::device_operation::launch<GdnDecodeStepOperation>(
         GdnDecodeStepParams{
@@ -258,6 +262,7 @@ Tensor gdn_decode_step(
             .qkvz_dim = qkvz_dim,
             .fast_mode = fast_mode,
             .fp32_state = fp32_state,
+            .householder_steps = householder_steps,
         },
         GdnDecodeStepInputs{
             .qkv = qkv,

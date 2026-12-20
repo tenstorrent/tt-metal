@@ -33,6 +33,8 @@ struct GdnDecodeStepParams {
     // (UnpackToDest) instead of the FPU (SrcA, which truncates the fp32 state every token). Costs one extra KV-tile
     // DFB. Part of the program hash (default attribute hashing).
     bool fp32_state = false;
+    // Number of ordered delta-rule updates per token. 1 = standard GDN, 3 = Mistral GDP.
+    uint32_t householder_steps = 1;
 };
 
 struct GdnDecodeStepInputs {

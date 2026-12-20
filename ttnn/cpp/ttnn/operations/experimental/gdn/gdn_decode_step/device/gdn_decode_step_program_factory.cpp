@@ -58,7 +58,8 @@ ttnn::device_operation::ProgramArtifacts GdnDecodeStepProgramFactory::create_pro
     const uint32_t Kt = a.key_dim / TILE_WIDTH;
     const uint32_t Vt = a.value_dim / TILE_WIDTH;
     const uint32_t KV = Kt * Vt;
-    const uint32_t Ct = 2 * Kt + Vt;
+    const uint32_t R = a.householder_steps;
+    const uint32_t Ct = (1 + R) * Kt + R * Vt;
     const uint32_t Nv = a.num_value_heads;
     const uint32_t Nk = a.num_key_heads;
 
@@ -145,14 +146,14 @@ ttnn::device_operation::ProgramArtifacts GdnDecodeStepProgramFactory::create_pro
              {"out_acc", Vt, fp32},
              {"acc2", Vt, fp32},
              {"qc", Kt, fp32},
-             {"kc", Kt, fp32},
-             {"vc", Vt, fp32},
+             {"kc", R * Kt, fp32},
+             {"vc", R * Vt, fp32},
              {"beta_t", 1, fp32},
              {"zs", Vt, fp32}}) {
         compute_local.push_back(d);
     }
     // fp32_state (fast only): exact-fp32 state decay/add on the SFPU (see GdnDecodeStepParams::fp32_state)
-    const bool fp32_state = a.fp32_state && a.fast_mode;
+    const bool fp32_state = a.fp32_state && a.fast_mode && R == 1;  // R>1 uses the standard recurrent-state path
     if (fp32_state) {
         // exact-fp32 copy of hd for the SFPU state add (KV tiles = 64 KB)
         compute_local.push_back({"hd32", KV, fp32});
@@ -230,9 +231,10 @@ ttnn::device_operation::ProgramArtifacts GdnDecodeStepProgramFactory::create_pro
     reader.compile_time_args = {
         {"Kt", Kt},
         {"Vt", Vt},
+        {"R", R},
         {"Nk", Nk},
         {"Nv", Nv},
-        {"z_tile0", (2 * Nk * Kt * TILE_WIDTH + Nv * Vt * TILE_WIDTH) / TILE_WIDTH},
+        {"z_tile0", ((1 + R) * Nk * Kt * TILE_WIDTH + R * Nv * Vt * TILE_WIDTH) / TILE_WIDTH},
         {"ab_page", a.qkvz_dim / TILE_WIDTH},
         {"dtb_fp32", in.beta.dtype() == DataType::FLOAT32 ? 1u : 0u},
         {"nea_fp32", in.g.dtype() == DataType::FLOAT32 ? 1u : 0u},
@@ -250,7 +252,7 @@ ttnn::device_operation::ProgramArtifacts GdnDecodeStepProgramFactory::create_pro
              m2::TensorBinding{OUT, "out"},
              m2::TensorBinding{QKV, "qkv_w"},
              m2::TensorBinding{HIST, "hist_w"}},
-        .compile_time_args = {{"Kt", Kt}, {"Vt", Vt}, {"Nk", Nk}, {"Nv", Nv}},
+        .compile_time_args = {{"Kt", Kt}, {"Vt", Vt}, {"R", R}, {"Nk", Nk}, {"Nv", Nv}},
         .runtime_arg_schema = {.runtime_arg_names = {"head", "u0", "nu"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
@@ -314,6 +316,7 @@ ttnn::device_operation::ProgramArtifacts GdnDecodeStepProgramFactory::create_pro
         .compile_time_args =
             {{"Kt", Kt},
              {"Vt", Vt},
+             {"R", R},
              {"scale_bits", float_bits(a.scale)},
              {"inv_dv_bits", float_bits(1.0f / static_cast<float>(a.value_dim))}},
         .runtime_arg_schema = {.runtime_arg_names = {"nu"}},

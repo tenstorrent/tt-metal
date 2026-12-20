@@ -14,6 +14,7 @@ using namespace gdn_step_df;
 template <
     uint32_t Kt,
     uint32_t Vt,
+    uint32_t R,
     uint32_t Nk,
     uint32_t Nv,
     uint32_t z_tile0,
@@ -68,7 +69,7 @@ TT_KERNEL void reader(uint32_t head, uint32_t u0, uint32_t nu) {
     DataflowBuffer mask(dfb::mask);
     Noc noc;
     constexpr uint32_t KV = Kt * Vt;
-    constexpr uint32_t Ct = 2 * Kt + Vt;
+    constexpr uint32_t Ct = (1 + R) * Kt + R * Vt;
     constexpr uint32_t rf = Nv / Nk;
     const uint32_t h = head;
     const uint32_t hk = h / rf;
@@ -99,11 +100,11 @@ TT_KERNEL void reader(uint32_t head, uint32_t u0, uint32_t nu) {
         const uint32_t state_page = (b * Nv + h) * KV;
         const uint32_t hist_page = (b * Nv + h) * 4;
 #endif
-        build_user_selectors(sel, mask, noc, b, Ct);
+        build_user_selectors(sel, mask, noc, b, Ct, R > 1);
         read_tiles_2<hist2>(hist_acc, hist2_acc, hist_pages_a, hist, noc, hist_page + 1, 3);  // slots 1..3
         cur.reserve_back(1);
         zero_reserved(cur, noc, 1);
-        pack_head_tile_user<Kt, Vt, Nk>(qkv_acc, cur, noc, hk, h, b, 0);
+        pack_head_tile_user<Kt, Vt, Nk, R, Nv>(qkv_acc, cur, noc, hk, h, b, 0);
         noc.async_read_barrier();
         cur.push_back(1);
         if (ui == 0) {
