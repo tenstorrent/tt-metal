@@ -1,4 +1,4 @@
-Current item: measure 1M prefill and every decode bucket on real histories | started 2026-12-20 01:25:37 UTC | next: finish SWE-100 reconciliation, then 512K accuracy and full HTTP sweeps | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: measure 1M prefill and every decode bucket on real histories | started 2026-12-20 01:25:37 UTC | next: finish SWE-100 reconciliation, then 512K accuracy and full HTTP sweeps | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -17,8 +17,8 @@ The deployed revision is **70c002d4a37**. The default settings are in [configura
 
 | Outcome | Measurement | Evidence and limits |
 |---|---|---|
-| Decode | At 32,768 cached tokens B1/B16 took **15.7732/86.0354 ms**. Floors 5.9058/28.0749 ms, **37.44/32.63%**. At 4,096 the times were 14.2615/64.8116 ms. | [Integrated comparison](#integrated-comparison-at-778fb43be3b). Same decoder schedule, wider diagnostic cutoff for prefill. |
-| Prefill | At 4,096 and 32,768, 2.32335/20.19175 s and 2.88/3.04% useful FPU. 128-row prompts averaged .15436 s in the full-pool test. | [All widths](#full-pool-under-the-64-row-policy-at-78d00c654d0). 32K adapter prefill 20.282 s. |
+| Decode | At 32,768 cached tokens B1/B16 took **15.7504/86.0277 ms**. Floors 5.9058/28.0749 ms, **37.50/32.63%**. At 4,096 the times were 14.2343/64.7767 ms. | Full-pool sweep on 70c002d4a37. [Earlier comparison](#integrated-comparison-at-778fb43be3b). |
+| Prefill | At 4,096 and 32,768, 2.31914/20.16458 s and 2.89/3.05% useful FPU. 128-row prompts took .16141 s (1.22%) in the same sweep. | [All widths](#full-pool-under-the-64-row-policy-at-78d00c654d0). 32K adapter prefill 20.282 s. |
 | HTTP | **72.41 tokens/s** at 128/128, TTFT .22174 s, FUNCTIONAL. B16 280.73 total tokens/s. B1 4K and 32K TTFT 2.351 and 20.498 s. | [All 1,797 decode steps](#cold-http-sweep-at-70c002d4a37) used the device sampler. [22/22 API cases passed](#api-parameter-checks). All three TTFT targets remain open. |
 | FP32 | Short, 32K and 131K reasoning top-1 was 100/97.25/98.39% over 436 matched targets. Mean KL .000353/.002988/.002244 and p95 .000350/.010572/.009349. | [Adapter comparison](#six-fixture-adapter-comparison-at-70c002d4a37). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All six resumed sessions were exact. |
 | Evaluations | [SWE-100](#swe-100-audited-at-70c002d4a37) raw 81, audited **55/100** (45.24–64.39%) vs 79.2%. One ungraded timeout retained as a failure. [SWE-short](#swe-short-at-70c002d4a37) raw 2/2, audited **0/2** (Wilson 95% 0–65.76%) vs 79.2%. Both agents used external solutions. [Terminal subset](#terminal-bench-21-subset-at-70c002d4a37) **7/9** (77.78%, Wilson 95% 45.26–93.68%) vs 71.6%. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
@@ -111,24 +111,24 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 01:28:11 UTC
+## Run cost at 2026-12-20 01:38:30 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,390.3952 API-equivalent · 2,610,921,849 tokens
+$1,391.3600 API-equivalent · 2,612,915,099 tokens
 
-34.0946 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+34.2665 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2595108513 | 2574383095 | 0 | 4828617 | 2599937130 | 1388.7013 | 139.3829 |
+| gpt-6.3-astra | 2597099410 | 2576364214 | 0 | 4830970 | 2601930380 | 1389.6661 | 139.5549 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2606031209 | 2585022220 | 0 | 4890640 | 2610921849 | 1390.3952 | 34.0946 |
+| Total (elapsed) | 2608022106 | 2587003339 | 0 | 4892993 | 2612915099 | 1391.3600 | 34.2665 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1097959422 | 1089750244 | 0 | 1852752 | 1099812174 | 575.6836 | 34.0946 |
+| main | 1099950319 | 1091731363 | 0 | 1855105 | 1101805424 | 576.6484 | 34.2665 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -138,7 +138,7 @@ $1,390.3952 API-equivalent · 2,610,921,849 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2606031209 | 2585022220 | 0 | 4890640 | 2610921849 | 1390.3952 | 34.0946 |
+| Total (elapsed) | 2608022106 | 2587003339 | 0 | 4892993 | 2612915099 | 1391.3600 | 34.2665 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -604,8 +604,8 @@ $1,390.3952 API-equivalent · 2,610,921,849 tokens
 | prepare additional card-scored text evaluations during SWE | 12392990 | 12232942 | 0 | 41894 | 12434884 | 6.8228 | 0.2757 |
 | audit SWE trial 76 onward and investigate reply flags | 1067733 | 1060577 | 0 | 2428 | 1070161 | 0.5786 | 1.7175 |
 | audit SWE trial 89 onward and investigate reply flags | 314320 | 312552 | 0 | 667 | 314987 | 0.1658 | 1.4610 |
-| measure 1M prefill and every decode bucket on real histories | 3023358 | 2857402 | 0 | 4372 | 3027730 | 2.6455 | 0.0419 |
-| Total (elapsed) | 2606031209 | 2585022220 | 0 | 4890640 | 2610921849 | 1390.3952 | 34.0946 |
+| measure 1M prefill and every decode bucket on real histories | 5014255 | 4838521 | 0 | 6725 | 5020980 | 3.6103 | 0.2139 |
+| Total (elapsed) | 2608022106 | 2587003339 | 0 | 4892993 | 2612915099 | 1391.3600 | 34.2665 |
 
 <!-- /measured-costs -->
 
@@ -2608,3 +2608,17 @@ Offline estimates .3 h for the shared driver, .3–1 h ARC, .3–1 h MRCR and .2
 **Service.** 14.01443 h evaluation wall time (51.069 summed trial hours), 14.211 h for the entire device job including startup and the 22 API tests. Server-only mean TTFT **1.01943 s**. **18.96 tokens/s per active user** over 3,025,655 inter-token intervals, **60.11 generated tokens/s** over the eval wall. Dedicated engine counters cover 3,032,908 tokens, exactly 7,253 first tokens plus those intervals. The client received usage for 7,241 calls totaling 3,023,910 output, 59.94 per wall second. The unresolved 8,998 generated tokens are excluded from client totals. No per-reply streaming timing was available. Device full-vocabulary sampling on 993,598 steps, **0 host**, zero preemptions. First ten sampled 0/256,899 on host, the remaining 90 sampled 0/736,699.
 
 **Reuse.** Engine prompt input 336,907,392 with 331,867,776 cache hits and 5,039,616 computed across 7,716 forwards (5,922.94 s). For the 7,241 calls with final usage, 330,452,992 of 335,483,488 inputs cached (98.50%). The request ID comparison found 451,925 repeated prompt tokens in partial or final pages, **zero repeated full pages**. Worker counts by B1, B2, B4 and B8 were 78,598, 244,752, 667,832 and 2,416. Maximum observed position 179,334. Use the 1M sweep to calibrate timings for these positions.
+
+#### Worker calibration across the three evaluation runs
+
+Use normal-plan medians for all five bucket widths at 128, 4,096, 32,768, 65,536, 131,072 and 262,144 on 70c002d4a37. Each row check passed. [worker_report.py](tools/worker_report.py) linearly interpolates by largest active position in that batch. No extrapolation needed. These replace earlier short-range estimates. Time in a forward with fresh inputs is observed at the worker. Decode occupancy is estimated for all submissions. The per-step comparison uses adjacent submissions on a resident batch without intervening prefill or changes in layout. Its gap includes sampling, host, interpolation error and batch mix.
+
+| Evaluation | Worker span s | Prefill s | Est. decode s | Prefill share of model | Steady intervals | Observed ms | Model ms | Gap ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| SWE-short | 1,579.57 | 139.43 | 1,058.72 | 11.64% | 63,305 | 17.140 | 16.681 | .459 |
+| Terminal 9 | 4,591.27 | 124.53 | 3,686.64 | 3.27% | 237,704 | 15.981 | 15.497 | .484 |
+| SWE-100 | 50,413.47 | 5,922.94 | 42,690.82 | 12.18% | 979,808 | 43.781 | 42.959 | .822 |
+
+Previously 939,049 of the long eval's 993,598 steps required extrapolation. That gave 39.073 ms model and an apparent 4.708 ms gap. With the longer device points the gap is .822 ms. Eliminating the entire .822 ms on steady batches could save ~806 s, or 1.60% of wall time. The larger measured costs are model decode and prefill.
+
+At 32K B1 the repeat on the serving revision took 15.7504 ms (37.50%). At 256K B1 and B16 took 27.6022 and 270.4655 ms (41.34 and 42.11%). The first 262,144 prompt tokens took ~268 s. A linear fit to the 2,048-row chunk times projects 2,536 s for a million tokens before the extra instrumented pass. Budget for both, including capture and per-bucket checks, remains 1.7 h.
