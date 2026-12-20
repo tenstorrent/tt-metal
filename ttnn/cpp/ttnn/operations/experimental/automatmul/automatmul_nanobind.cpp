@@ -1277,6 +1277,7 @@ void bind_automatmul(nb::module_& mod) {
             d["in1_rko"] = info.plan.in1_rko;
             d["in1_avo"] = info.plan.in1_avo;  // GCB10: availability order (avo_mode: 0 by availability, 1 / 2 forced)
             d["avo_mode"] = info.plan.avo_mode;
+            d["in0_own"] = info.plan.in0_own;
             d["g_link_kb"] = info.shape.g_link_b / 1024.0;
             d["snd_link_kb"] = info.shape.snd_link_b / 1024.0;
             d["dram_spb"] = info.shape.dram_spb;  // GCB7: DRISC senders per bank, receivers of the busiest DRISC,

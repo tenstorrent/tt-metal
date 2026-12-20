@@ -48,7 +48,8 @@
 // (slot k = shard k) and land in ring order from this core's own (gcb_in0.cpp AMM_IN0_AVO, either gather): K block k is
 // the ((k - ring) mod NB)-th to land, so its wait counts that many blocks, in either order. AMM_AVO_APLANT (race hook
 // PIPE_AVOPLANT=a): every block waits for the first landing only: shards are read before they land (the check must
-// fail).
+// fail). AMM_AVO_OWN (host define, GCB10 PIPE_OWN): this core's own K block is read in place from the activation
+// tensor (the DFB "own", borrowed from it; gcb_in0.cpp publishes it at once) instead of from its in0 slot.
 // AMM_PIPE (host define, GCB3, DESIGN.md 2.74): a Metal 2.0 program whose weight arrives over a PrefetcherPipe: in1 is
 // the pipe's relay DFB (accessor "in1"), whose TRISC-side pointers must be aligned to the pipe's durable cursor by
 // constructing it once before use (DataflowBuffer(dfb::in1)); every DFB id equals its CB index ct arg (checked).
@@ -254,6 +255,10 @@ inline void body() {
             MATH((amm::row_mop_init<MATH_FIDELITY, true>(W)));
         }
 #ifdef AMM_AVO
+#ifdef AMM_AVO_OWN
+        constexpr uint32_t cb_own = uint32_t(dfb::own);
+        cb_wait_front(cb_own, ablk);
+#endif
         {
             constexpr uint32_t cb_ord = uint32_t(dfb::ord);
             cb_wait_front(cb_ord, 1);
@@ -273,7 +278,13 @@ inline void body() {
 #else
             const uint32_t a_wait = (((kb + NB - ring_i) % NB) + 1) * ablk;  // it lands after this many (ring order)
 #endif
+#ifdef AMM_AVO_OWN
+            const bool own = kb == ring_i;
+            const uint32_t cba = own ? cb_own : cb_in0;
+            const uint32_t i0 = own ? 0u : kb * ablk;
+#else
             const uint32_t i0 = kb * ablk;
+#endif
 #else
             const uint32_t a_wait = A_RES ? (b + 1) * ablk : ablk;
             const uint32_t i0 = A_RES ? b * ablk : 0;
@@ -308,16 +319,19 @@ inline void body() {
             UNPACK((ckernel::wait(AMM_PIPE_PLANT_WAIT)));
 #endif
             if constexpr (!SKIP) {
+#ifndef AMM_AVO_OWN
+                constexpr uint32_t cba = cb_in0;
+#endif
                 if constexpr (FAST) {
                     if (nk > 0) {
                         for (uint32_t t = 0; t < MR; ++t) {
-                            UNPACK((amm::unpack_row(cb_in0, cb_in1, i0 + t * KB, i1, W, nk, W)));
+                            UNPACK((amm::unpack_row(cba, cb_in1, i0 + t * KB, i1, W, nk, W)));
                             MATH((amm::row_k_block(t * W, nk)));
                         }
                     }
                 } else {
                     for (uint32_t kk = 0; kk < nk; ++kk) {
-                        matmul_block(cb_in0, cb_in1, i0 + kk, i1 + kk * W, 0, AMM_IN1_TR, W, MR, KB);
+                        matmul_block(cba, cb_in1, i0 + kk, i1 + kk * W, 0, AMM_IN1_TR, W, MR, KB);
                     }
                 }
             }
@@ -342,6 +356,9 @@ inline void body() {
             }
 #endif
         }
+#ifdef AMM_AVO_OWN
+        cb_pop_front(cb_own, ablk);
+#endif
 #ifndef AMM_BIAS
         AMM_MATH_EPI(MR * W);  // (with a bias: after it, in bias_copy_out)
 #endif

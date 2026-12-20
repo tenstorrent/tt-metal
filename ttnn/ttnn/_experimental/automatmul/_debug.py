@@ -237,6 +237,8 @@ ones this package applies (the ops' arguments):
                       head's form), 1 where it applies, ring / k every core in that order (the A/B; default by price)
   PIPE_AVOG=0|1       C++ (GCB10): availability order's activation gather: 0 the direct reads, 1 the neighbour ring
                       (default by price)
+  PIPE_OWN=0|1        C++ (GCB10): availability order's own activation shard read in place (a DFB borrowed from the
+                      activation tensor, as tt-metal's ring gather) instead of the gather's NoC copy (default by price)
   PIPE_AVOPLANT=w|a   C++ (GCB10): availability order's planted races (the race test must fail with them; never for use):
                       w (with PIPE_AVO=ring) each weight block published before it lands; a compute waits for the
                       first activation shard only

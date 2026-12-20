@@ -302,6 +302,7 @@ PipePlan plan_pipe(const PipeShape& s) {
             const bool ring = s.force_avog >= 0 ? s.force_avog == 1 : res_ring < res_dir;
             p.in1_avo = 1;
             p.avo_mode = s.force_avo >= 2 ? uint32_t(s.force_avo - 1) : 0u;
+            p.in0_own = s.force_own == 1 ? 1u : 0u;
             p.in0_ring = ring ? 1u : 0u;
             p.in0_gmc = 0;
             p.in0_pace = 0;

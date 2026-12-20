@@ -119,6 +119,8 @@ uint32_t raw_id(const PipeParams& a) { return tl_id(a) + (a.shape.untilize ? 1u 
 // GCB10 availability order: pipe_in1's one-word choice of order for compute (a 1-entry DFB), declared after the others
 uint32_t ord_id(const PipeParams& a) { return raw_id(a) + (a.shape.in0_tr ? 1u : 0u); }
 constexpr uint32_t kOrdBytes = 16;  // one L1-aligned word slot
+// GCB10 PIPE_OWN: this core's activation shard in place (a DFB borrowed from the activation tensor), declared last
+uint32_t own_id(const PipeParams& a) { return ord_id(a) + (a.plan.in1_avo ? 1u : 0u); }
 
 uint32_t relay_tiles(const PipeParams& a) {
     const uint32_t entry = a.shape.KB * a.shape.W * a.shape.w_tb;
@@ -305,6 +307,13 @@ ProgramDescriptor build_descriptor(
         d.format_descriptors.push_back(cbfmt(ord_id(attrs), tt::DataFormat::UInt32, kOrdBytes));
         pd.cbs.push_back(std::move(d));
     }
+    if (p.in0_own) {  // GCB10 PIPE_OWN: the activation's own shard ([MR][KB] tiles, the tensor's L1 on this core)
+        CBDescriptor d;
+        d.total_size = s.MR * s.KB * s.a_tb;
+        d.core_ranges = wk;
+        d.format_descriptors.push_back(cbfmt(own_id(attrs), a_fmt, s.a_tb));
+        pd.cbs.push_back(std::move(d));
+    }
     // race / A-B hooks: PIPE_SWAP=1 puts the activation reads on NoC0 and the pipe consumer on NoC1 (each RISC on its
     // own NoC); PIPE_PLANT=1 plants the race the relay handshake prevents (compute.cpp AMM_PIPE_PLANT: each block handed
     // back before the unpacker reads it)
@@ -321,12 +330,15 @@ ProgramDescriptor build_descriptor(
     k0.core_ranges = wk;
     if (s.form == PipeForm::Gather) {
         k0.kernel_source = attrs.kernel_dir + "/gcb_in0.cpp";
-        k0.compile_time_args = {kIn0, s.R, s.MR * s.KB * s.a_tb, s.MR * s.KB};
+        k0.compile_time_args = {kIn0, s.R, s.MR * s.KB * s.a_tb, s.MR * s.KB, p.in0_own ? own_id(attrs) : 0u};
         if (s.ring_order || p.in1_rko) {  // (GCB8 RKO: the ring-order shards over a K-order weight)
             k0.defines.emplace_back("AMM_IN0_ROT", "1");
         }
         if (p.in1_avo) {  // GCB10: K-order slots, each shard pushed as it lands (ring order)
             k0.defines.emplace_back("AMM_IN0_AVO", "1");
+        }
+        if (p.in0_own) {  // GCB10 PIPE_OWN: the own shard is not copied (compute reads it in place)
+            k0.defines.emplace_back("AMM_IN0_OWN", "1");
         }
         if (p.in0_ring) {  // GCB8: the neighbour ring (either order)
             k0.defines.emplace_back("AMM_IN0_NRING", "1");
@@ -495,6 +507,9 @@ ProgramDescriptor build_descriptor(
         if (debug::get("PIPE_AVOPLANT") == std::optional<std::string>("a")) {
             ck.defines.emplace_back("AMM_AVO_APLANT", "1");
         }
+        if (p.in0_own) {
+            ck.defines.emplace_back("AMM_AVO_OWN", "1");
+        }
     }
     if (s.KV < s.NB * s.KB) {
         ck.defines.emplace_back("AMM_KV", std::to_string(s.KV));
@@ -551,7 +566,8 @@ std::vector<std::pair<std::string, std::string>> defines_of(const KernelDescript
     return v;
 }
 
-ProgramRunArgs run_args_of(const PipeParams& attrs, const ProgramDescriptor& pd, const Tensor& output, bool pipes) {
+ProgramRunArgs run_args_of(const PipeParams& attrs, const ProgramDescriptor& pd, const Tensor& a, const Tensor& output,
+                           bool pipes) {
     ProgramRunArgs ra;
     for (uint32_t ki = 0; ki < 3; ++ki) {
         KernelRunArgs kr{.kernel = KernelSpecName{kKName[ki]}};
@@ -567,6 +583,9 @@ ProgramRunArgs run_args_of(const PipeParams& attrs, const ProgramDescriptor& pd,
     if (attrs.shape.out_sharded) {
         ra.tensor_args.emplace(TensorParamName{"output"}, std::cref(output.mesh_tensor()));
     }
+    if (attrs.plan.in0_own) {
+        ra.tensor_args.emplace(TensorParamName{"a"}, std::cref(a.mesh_tensor()));
+    }
     if (pipes) {
         for (size_t p = 0; p < attrs.prefetcher_pipes.size(); ++p) {
             ra.advanced_options.prefetcher_pipe_args.emplace(
@@ -578,7 +597,7 @@ ProgramRunArgs run_args_of(const PipeParams& attrs, const ProgramDescriptor& pd,
 }
 
 // the descriptor lowered into the Metal 2.0 spec (see the file comment)
-ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Tensor& output) {
+ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Tensor& a, const Tensor& output) {
     const auto& s = attrs.shape;
     const CoreRangeSet wk = cores_of(attrs.workers);
     ProgramSpec spec;
@@ -598,11 +617,15 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
     if (s.out_sharded) {
         spec.tensor_parameters.push_back(TensorParameter{.unique_id = TensorParamName{"output"}, .spec = output.tensor_spec()});
     }
+    if (attrs.plan.in0_own) {
+        spec.tensor_parameters.push_back(TensorParameter{.unique_id = TensorParamName{"a"}, .spec = a.tensor_spec()});
+    }
     for (const auto& c : pd.cbs) {
         const auto& f = c.format_descriptors.front();
         const uint32_t id = f.buffer_index;
         DataflowBufferSpec d{
-            .unique_id = DFBSpecName{(attrs.plan.in1_avo && id == ord_id(attrs)) ? "ord"
+            .unique_id = DFBSpecName{(attrs.plan.in0_own && id == own_id(attrs))  ? "own"
+                                     : (attrs.plan.in1_avo && id == ord_id(attrs)) ? "ord"
                                      : (s.untilize && id == tl_id(attrs))        ? "tl"
                                      : (s.in0_tr && id == raw_id(attrs))         ? "in0r"
                                                                                  : kDfbName[id]},
@@ -616,6 +639,9 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
         }
         if (id == kOut && s.out_sharded) {
             d.borrowed_from = TensorParamName{"output"};
+        }
+        if (attrs.plan.in0_own && id == own_id(attrs)) {
+            d.borrowed_from = TensorParamName{"a"};
         }
         spec.dataflow_buffers.push_back(std::move(d));
     }
@@ -646,6 +672,10 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
         if (ki == kKin0) {
             ks.dfb_bindings = {DFBBinding{.dfb_spec_name = DFBSpecName{s.in0_tr ? "in0r" : "in0"}, .accessor_name = "in0",
                                           .endpoint_type = DFBEndpointType::PRODUCER}};
+            if (attrs.plan.in0_own) {
+                ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"own"}, .accessor_name = "own",
+                                                     .endpoint_type = DFBEndpointType::PRODUCER});
+            }
             for (uint32_t g = 0; g < nsem(attrs); ++g) {
                 ks.semaphore_bindings.push_back(SemaphoreBinding{
                     .semaphore_spec_name = SemaphoreSpecName{fmt::format("in0_ready{}", g)},
@@ -705,6 +735,10 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
             }
             if (attrs.plan.in1_avo) {
                 ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"ord"}, .accessor_name = "ord",
+                                                     .endpoint_type = DFBEndpointType::CONSUMER});
+            }
+            if (attrs.plan.in0_own) {
+                ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"own"}, .accessor_name = "own",
                                                      .endpoint_type = DFBEndpointType::CONSUMER});
             }
             if (s.in0_tr) {  // GCB4 transpose_a: compute reads the raw blocks and produces / consumes the in0 ring
@@ -793,8 +827,8 @@ ttnn::device_operation::ProgramArtifacts PipeProgramFactory::create_program_arti
     // reads on NoC1, AMM_RD1-split under the fabric bit; the interleaved output's posted + fenced writes on NoC0)
     guard::dram::check_program_all_tables(pd, "prefetcher_pipes program", attrs.fabric);
     ttnn::device_operation::ProgramArtifacts art;
-    art.spec = lower(attrs, pd, output);
-    art.run_params = run_args_of(attrs, pd, output, true);
+    art.spec = lower(attrs, pd, t.a, output);
+    art.run_params = run_args_of(attrs, pd, t.a, output, true);
     return art;
 }
 
@@ -802,7 +836,7 @@ ProgramRunArgs PipeProgramFactory::override_runtime_arguments(
     const PipeParams& attrs, const PipeInputs& t, Tensor& output, const std::optional<ttnn::MeshCoordinate>&) {
     // only the activation's and the output's addresses and the output binding move (the rest is in the key)
     const auto pd = build_descriptor(attrs, t.a.device(), a_address(t.a), o_address(output), b_address(t.bias));
-    return run_args_of(attrs, pd, output, false);
+    return run_args_of(attrs, pd, t.a, output, false);
 }
 
 Tensor pipe_matmul(
@@ -1159,6 +1193,12 @@ Tensor pipe_matmul(
         }
         s.force_avog = *m == "1" ? 1 : 0;
     }
+    if (const auto m = debug::get("PIPE_OWN"); m.has_value()) {  // GCB10 A/B hook: the own shard in place
+        if (*m != "0" && *m != "1") {
+            refuse("PIPE_OWN is 0 (the gather copies the own shard) or 1 (compute reads it in place)");
+        }
+        s.force_own = *m == "1" ? 1 : 0;
+    }
     if (const auto m = debug::get("PIPE_GMC"); m.has_value()) {  // GCB6 A/B hook: gather_in0 K order's multicast
         s.force_gmc = *m == "1" ? 1 : 0;
     }
@@ -1240,7 +1280,7 @@ Tensor pipe_matmul(
                        uint64_t(attrs.plan.in0_mcg), uint64_t(s.mc_hops),
                        uint64_t(attrs.plan.in0_gmc), uint64_t(s.snd_link_b), uint64_t(s.dram_spb), uint64_t(s.dram_nps), uint64_t(attrs.plan.in0_pace),
                        uint64_t(attrs.plan.in0_ring), uint64_t(attrs.plan.in1_rko), uint64_t(attrs.plan.in1_avo),
-                       uint64_t(attrs.plan.avo_mode)}) {
+                       uint64_t(attrs.plan.avo_mode), uint64_t(attrs.plan.in0_own)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {

@@ -37,7 +37,11 @@
 // each is pushed as it lands, in this core's ring order (its own first, as AMM_IN0_ROT), so one gather serves a core
 // that computes in ring order and one that computes in K order (compute waits for shard k's landing position). No
 // AMM_IN0_ROT / GMC / PACE / KORD with it.
-// Compile-time args: 0 cb_in0, 1 R, 2 shard bytes, 3 tiles per shard (MR x KB).
+// AMM_IN0_OWN (host define, GCB10 PIPE_OWN; with AMM_IN0_AVO): this core's own shard is not copied into its slot:
+// compute reads it in place from the activation tensor (the DFB ct arg 4, borrowed from the tensor's L1 on this core),
+// which this kernel publishes at once (nothing moves); its slot's landing is still counted (first, as before), so the
+// other shards' positions are unchanged. The neighbour ring forwards it from the tensor as before.
+// Compile-time args: 0 cb_in0, 1 R, 2 shard bytes, 3 tiles per shard (MR x KB), 4 the own-shard DFB (AMM_IN0_OWN).
 // Runtime args: 0 the activation's L1 address (the same on every shard core), 1 this core's ring index i,
 //               2 .. 2 + 2R: NoC x, y of ring core k (k = 0 .. R - 1), the NoC coordinates of this kernel's NoC
 //               (AMM_IN0_COMMON, GCB5: those x, y are common runtime varargs 0 .. 2R - 1 instead).
@@ -49,6 +53,9 @@
 #endif
 #if defined(AMM_IN0_NRING) && (defined(AMM_IN0_GMC) || defined(AMM_IN0_PACE) || defined(AMM_IN0_KORD))
 #error "gcb_in0: the neighbour ring is its own gather (no GMC, pace or K-order direct reads)"
+#endif
+#if defined(AMM_IN0_OWN) && !defined(AMM_IN0_AVO)
+#error "gcb_in0: the own shard in place is availability order's (AMM_IN0_AVO)"
 #endif
 #if defined(AMM_IN0_AVO) && (defined(AMM_IN0_ROT) || defined(AMM_IN0_GMC) || defined(AMM_IN0_PACE) || defined(AMM_IN0_KORD))
 #error "gcb_in0: availability order keeps K-order slots pushed in ring order (no ROT, GMC, pace or K-order reads)"
@@ -72,6 +79,13 @@ void kernel_main() {
     const uint32_t a_addr = get_arg_val<uint32_t>(0);
     const uint32_t ring = get_arg_val<uint32_t>(1);
     DeviceZoneScopedN("G_IN0");
+#ifdef AMM_IN0_OWN
+    {  // the own shard: already in place (the tensor), published at once
+        constexpr uint32_t cb_own = get_compile_time_arg_val(4);
+        cb_reserve_back(cb_own, shard_tiles);
+        cb_push_back(cb_own, shard_tiles);
+    }
+#endif
     cb_reserve_back(cb_in0, R * shard_tiles);
     const uint32_t base = get_write_ptr(cb_in0);
     bool landed[R];
@@ -92,8 +106,10 @@ void kernel_main() {
         auto slot = [](uint32_t, uint32_t k) { return k; };
 #endif
         // this core's own shard into its slot (a read of its own L1); it is forwarded from the activation itself
+#ifndef AMM_IN0_OWN
         noc_async_read(get_noc_addr(get_common_vararg(2 * ring), get_common_vararg(2 * ring + 1), a_addr),
                        base + slot(0, ring) * shard_bytes, shard_bytes);
+#endif
         uint32_t prefix = 0;
         for (uint32_t s = 0; s < R; ++s) {
             const uint32_t k = (ring + s) % R;
@@ -235,6 +251,11 @@ void kernel_main() {
         const uint32_t x = get_common_vararg(2 * k), y = get_common_vararg(2 * k + 1);
 #else
         const uint32_t x = get_arg_val<uint32_t>(2 + 2 * k), y = get_arg_val<uint32_t>(3 + 2 * k);
+#endif
+#ifdef AMM_IN0_OWN
+        if (k == ring) {
+            return;  // in place (its transaction id has nothing outstanding: its barrier passes at once)
+        }
 #endif
         noc_async_read_set_trid((j % WIN) + 1);
 #ifdef AMM_IN0_ROT

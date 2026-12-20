@@ -69,6 +69,7 @@ struct PipeShape {
     // every core in ring / K order) and PIPE_AVOG (-1 by price, 0 the direct reads, 1 the neighbour ring)
     int32_t force_avo = -1;
     int32_t force_avog = -1;
+    int32_t force_own = -1;  // GCB10: the A/B hook PIPE_OWN (-1 by price, 0 never, 1 where it applies)
     int32_t force_in0 = -1;
     bool ring_order = false;   // gather_in0 + stream_in1: block b of worker i is K block (i + b) % NB
     bool dram_sender = false;  // the pipes' senders are DRAM cores (the tensor prefetcher)
@@ -118,6 +119,10 @@ struct PipePlan {
     // the activation in K-order slots, landing in ring order (either gather: in0_ring); avo_mode 0 by availability,
     // 1 / 2 every core in ring / K order (the A/B hook)
     uint32_t in1_avo = 0, avo_mode = 0;
+    // GCB10 (PIPE_OWN): availability order's own shard read in place: compute reads this core's activation shard from
+    // the activation tensor itself (a DFB borrowed from it, as tt-metal's ring gather) instead of the gather's NoC copy of
+    // it into its slot
+    uint32_t in0_own = 0;
     // GCB6: activation block 0 on every worker (cycles from the kernels' start): it gates compute's first block and so
     // the pipe's first ack (the stream starts at the later of it and the first entry)
     double t_a0_cyc = 0;
