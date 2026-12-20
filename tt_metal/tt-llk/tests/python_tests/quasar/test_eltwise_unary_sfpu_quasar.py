@@ -170,10 +170,22 @@ def _erf_fp32_table(mathop, formats):
     return mathop == MathOperation.Erf and formats.input_format == DataFormat.Float32
 
 
+# Kernels with an INP_FLOAT32 arm besides erf: digamma's fp32 table and x >= 51.005 series; i1's fp32
+# exp, longer rational and skipped final bf16 round; and elu / celu / selu, whose shared expm1 helper
+# uses a degree-5 instead of a degree-4 polynomial.
+_INP_FLOAT32_MATHOPS = (
+    MathOperation.Digamma,
+    MathOperation.I1,
+    MathOperation.Elu,
+    MathOperation.Celu,
+    MathOperation.Selu,
+)
+
+
 def _inp_float32(mathop, formats):
-    # Digamma's fp32 table and its x >= 51.005 series also sit behind INP_FLOAT32.
+    # ttnn defines INP_FLOAT32 for a float32 input; build the arm it selects.
     return _erf_fp32_table(mathop, formats) or (
-        mathop == MathOperation.Digamma and formats.input_format == DataFormat.Float32
+        mathop in _INP_FLOAT32_MATHOPS and formats.input_format == DataFormat.Float32
     )
 
 
@@ -1968,6 +1980,13 @@ _APPROX_MATHOPS = (
     MathOperation.Rsqrt,
     MathOperation.Softsign,
     MathOperation.Mish,
+    # gelu_tanh switches to its fast init and kernel; gelu_derivative's x < -3 tail drops Phi(x) and
+    # its init skips the reciprocal setup; i1, polygamma and rdiv run fewer reciprocal Newton steps.
+    MathOperation.GeluTanh,
+    MathOperation.GeluDerivative,
+    MathOperation.I1,
+    MathOperation.Polygamma,
+    MathOperation.Rdiv,
 )
 _QSR_EXTRA_MATHOPS = (
     MathOperation.Relu,
