@@ -10,6 +10,9 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
 #include "api/semaphore.h"
+#ifdef INK_MOE_B1_CAST
+#include "b1_cast.hpp"
+#endif
 #if defined(INK_MOE_PUSH) || defined(INK_MOE_TANDEM) || defined(INK_MOE_TWIN)
 #include "overlap.hpp"
 #endif
@@ -231,7 +234,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         noc.write_zeros_l1_barrier();
     }
 #endif
-#ifdef INK_MOE_PUSH
+#if defined(INK_MOE_PUSH) || defined(INK_MOE_B1_CAST)
 #ifndef INK_MOE_EARLY
 #error "INK_MOE_PUSH requires INK_MOE_EARLY for the shared receive buffer"
 #endif
@@ -832,7 +835,19 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         noc.async_read_barrier();
 #endif
 #else
-#if defined(INK_MOE_FOLD_ONE) && defined(INK_MOE_ONE_SEND)
+#ifdef INK_MOE_B1_CAST
+        // Epoch 2 follows all reservations and zero fills. B1 has
+        // exactly one complete wave. Release the activation ring
+        // only when all remote writes have been acknowledged.
+#ifdef INK_MOE_CACHE_LINE
+        const uint32_t src_addr = line;
+#else
+        const uint32_t src_addr = source.get_read_ptr();
+#endif
+        publish_one(noc, worker, x0, y0, src_addr, gathered.get_write_ptr());
+        barrier(scheduled + 72, 3);
+        mark(7);
+#elif defined(INK_MOE_FOLD_ONE) && defined(INK_MOE_ONE_SEND)
         // B1 has exactly one wave. All peers retired earlier uses of
         // CB47 before the initial epoch. Publish only active face rows
         // into disjoint stripe slots and fence before consuming them.

@@ -1,4 +1,4 @@
-Current item: measure all folded controls at 1024 and 2048 rows with both signs | started 2026-12-20 13:41:03 UTC | next: test the best schedule at the boundary widths | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
+Current item: finish folded prompt controls and prepare B1 expert publication | started 2026-12-20 13:41:50 UTC | next: boundary tests then B1 activation traffic | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2896,3 +2896,7 @@ Every width and shared/private check passed on a4162134089. A separate profile m
 Start with visit 0, 2,048 rows, the original schedule and the combined four changes. Require all existing replay, route and narrow comparisons before measuring additional widths and signs.
 
 The first two isolated cases passed, 19.0 s (.0053 h). Combined latency regressed 13.25776 to 14.32965 ms instead of improving by 2.68 ms. Blocks per row rose 63 to 72. Time after the W13 fence through result rose 5.063 to 6.117 ms. Isolate each change across visits 0 and 5, 1024 and 2048 rows, both signs and nine schedule choices before attributing the regression. For completeness the rejected W2 arithmetic trial's 32K prompt was 20.16111 s vs 20.16458 s, under .02% difference.
+
+### B1 expert activation exchange
+
+Each chip has 72 producers of W2 activation stripes, 72 consumers, 288 reads per consumer for 9,216 useful bytes. The B1 measurements charge 8.50 µs per exchange, of which 7.29 follows the barrier. Compare sending the active faces in two multicasts per fragment, including the sender once, with the existing pull. Also try expanding the folded W2 operands at the source, saving the duplicated receiver work. The twelve ordered, twenty-four folded and twelve ordinary visits give a previously estimated .33–.45 ms total opportunity at 32K against 5.064 ms for experts. The [dependency estimate](#next-bounds-for-b1-at-32k) allows at most .965 ms. Estimate .30 h design and up to 1.5 h total prototype. Actual .27 h CPU work so far. Additional review and testing estimate .15 h. Probe limited to B1 and disabled for all serving schedules. Preserve the same arithmetic and require each rank's raw partials, routing IDs and scales to match exactly before considering any improvement.
