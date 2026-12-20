@@ -215,6 +215,25 @@ def test_dataloader_state_dict_roundtrip():
     assert restored.get_state_dict() == state
 
 
+def test_in_memory_dataloader_epoch_property():
+    """``epoch`` starts at 0, stays at 0 on the last yielded batch, advances only on exhaustion, and restores via
+    ``set_state_dict``."""
+    loader = InMemoryDataloader(_sft_examples(4), lambda x: x, batch_size=2, shuffle=False)
+    assert loader.epoch == 0
+    it = iter(loader)
+    next(it)
+    assert loader.epoch == 0
+    next(it)
+    assert loader.epoch == 0  # still epoch 0 on the last batch before exhaustion
+    with pytest.raises(StopIteration):
+        next(it)
+    assert loader.epoch == 1
+
+    restored = InMemoryDataloader(_sft_examples(4), lambda x: x, batch_size=2, shuffle=False)
+    restored.set_state_dict({"seed": 0, "epoch": 3, "position": 1})
+    assert restored.epoch == 3
+
+
 # ---------------------------------------------------------------------------
 # LoraConfig re-export
 # ---------------------------------------------------------------------------
@@ -263,6 +282,9 @@ def test_sft_config_defaults():
     assert cfg.max_steps == 1000
     assert cfg.learning_rate == 2e-5
     assert cfg.warmup_steps == 0
+    assert cfg.eval_on_start is False
+    assert cfg.eval_on_end is False
+    assert cfg.save_on_end is False
 
 
 def test_sft_config_custom_values():

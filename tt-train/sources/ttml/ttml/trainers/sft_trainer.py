@@ -61,15 +61,16 @@ class SFTConfig:
             memory usage at the cost of ~30 % extra compute.  Sets the
             model's ``runner_type`` to ``MemoryEfficient``.
         eval_on_start: Also validate before the first step, after
-            ``on_train_begin``, when the run starts at step 0 (a resumed run
-            does not). Without an eval dataloader it does nothing, as
-            ``eval_interval`` does.
+            ``on_train_begin``, when the run starts fresh at step 0 (a resumed
+            run does not, even if resumed from step 0). Without an eval
+            dataloader it does nothing, as ``eval_interval`` does.
         eval_on_end: Also validate after the last step, before
-            ``on_train_end``, unless the run just did at its
-            ``eval_interval``. Without an eval dataloader it does nothing.
-        save_on_end: Also save the last step, after its validation and
-            before ``on_train_end``, unless the run just did at its
-            ``save_interval`` or resumed from that step.
+            ``on_train_end``, unless the run already validated at that step
+            (via ``eval_interval`` or, when 0 steps ran, ``eval_on_start``).
+            Without an eval dataloader it does nothing.
+        save_on_end: Also save the last step (when ``step > 0``), after its
+            validation and before ``on_train_end``, unless the run just did at
+            its ``save_interval`` or resumed from that step.
     """
 
     # ---- loop ----
@@ -226,6 +227,7 @@ class SFTTrainer:
         self.config = config
         self.step = 0  # 0-based; incremented after each optimizer step
         self._saved_step: Optional[int] = None  # the step of the newest checkpoint saved or loaded
+        self._in_eval: bool = False
 
         self._optimizer = self._build_optimizer(optimizer, precision)
         self._warn_about_fp32_frozen_parameters()
@@ -282,7 +284,7 @@ class SFTTrainer:
             cb.on_train_begin(self)
         cfg = self.config
         validated = None  # the step this run last validated, which its end doesn't validate again
-        if cfg.eval_on_start and self.step == 0 and self.eval_dataloader is not None:
+        if cfg.eval_on_start and self.step == 0 and self._saved_step is None and self.eval_dataloader is not None:
             self._eval()
             validated = self.step
         data_iter = iter(self.train_dataloader)
@@ -354,19 +356,22 @@ class SFTTrainer:
             for cb in list(self._callbacks):
                 cb.on_step_end(self, self.step, step_loss, lr)
 
-            if cfg.eval_interval > 0 and self.step % cfg.eval_interval == 0:
-                if self.eval_dataloader is not None:
-                    self._eval(
-                        report=lambda val_loss: bar.set_postfix(
-                            {
-                                "loss": f"{step_loss:.4f}",
-                                "val_loss": f"{val_loss:.4f}",
-                                "lr": f"{lr:.2e}",
-                            },
-                            refresh=False,
-                        )
+            is_last = self.step == cfg.max_steps
+            should_eval = self.eval_dataloader is not None and (
+                (cfg.eval_interval > 0 and self.step % cfg.eval_interval == 0) or (is_last and cfg.eval_on_end)
+            )
+            if should_eval:
+                self._eval(
+                    report=lambda val_loss: bar.set_postfix(
+                        {
+                            "loss": f"{step_loss:.4f}",
+                            "val_loss": f"{val_loss:.4f}",
+                            "lr": f"{lr:.2e}",
+                        },
+                        refresh=False,
                     )
-                    validated = self.step
+                )
+                validated = self.step
 
             if cfg.save_interval > 0 and self.step % cfg.save_interval == 0 and self.step > 0:
                 self._save()
@@ -377,7 +382,7 @@ class SFTTrainer:
 
         if cfg.eval_on_end and validated != self.step and self.eval_dataloader is not None:
             self._eval()
-        if cfg.save_on_end and self._saved_step != self.step:
+        if cfg.save_on_end and self.step > 0 and self._saved_step != self.step:
             self._save()
         for cb in list(self._callbacks):
             cb.on_train_end(self)
@@ -419,49 +424,67 @@ class SFTTrainer:
         # Validate loss_mask normalisation: for a standard SFT collate the mask
         # should sum to B*T (one entry per token position).  A large deviation
         # usually indicates a custom collate that forgot to normalise.
-        # Checked once on the first batch — repeating it would force a
-        # device→host sync every step.
-        if batch.loss_mask is not None and not self._mask_validated:
-            self._mask_validated = True
+        # Checked once on the first non-empty training batch — repeating it
+        # would force a device→host sync every step, and eval_on_start must not
+        # consume or falsely trigger training-mask validation.
+        if not self._in_eval and batch.loss_mask is not None and not self._mask_validated:
             mask_np = batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer)
             B, _, T, _ = mask_np.shape
             expected = float(B * T)
             actual = float(mask_np.sum())
-            # use relative tolerance to avoid BF16 precision issues
-            if abs(actual - expected) / expected > 0.01:
-                logger.warning(
-                    "loss_mask sum (%.2f) differs from expected B*T (%d). "
-                    "If you are using a custom collate function, make sure "
-                    "the mask is correctly normalised.",
-                    actual,
-                    int(expected),
-                )
+            if actual > 0.0:
+                self._mask_validated = True
+                # use relative tolerance to avoid BF16 precision issues
+                if abs(actual - expected) / expected > 0.01:
+                    logger.warning(
+                        "loss_mask sum (%.2f) differs from expected B*T (%d). "
+                        "If you are using a custom collate function, make sure "
+                        "the mask is correctly normalised.",
+                        actual,
+                        int(expected),
+                    )
 
         loss = ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.NONE)  # [B, 1, T, 1]
-        loss = loss * batch.loss_mask  # zero out prompt + padding
+        if batch.loss_mask is not None:
+            loss = loss * batch.loss_mask  # zero out prompt + padding
         return ttml.ops.unary.mean(loss)
 
     def _eval(self, report: Optional[Callable[[float], None]] = None) -> float:
         """Run one pass over the eval dataloader, fire ``on_eval_end(step, loss)`` and return the loss.
 
-        The loss is the mean over every token the eval data scores: each batch's mean loss weighs as many as the
-        tokens it is the mean of (:meth:`_loss_tokens`), so a short or padded last batch counts for what it holds.
-        ``report(loss)``, when given, runs before ``on_eval_end``; the loop shows the loss on its progress bar. The
-        model is back in train mode afterwards, also when the pass raises.
+        With the default masked cross-entropy loss, the validation loss is the mean over every scored token across the
+        eval dataloader (canceling bf16 ``loss_mask`` scale quantization and ignoring 0-token batches). With a custom
+        ``compute_loss_func`` (which bypasses ``batch.loss_mask``), each batch is weighted by its global input-token
+        count (or 1 when ``batch.input_ids`` has no shape). ``report(loss)``, when given, runs before ``on_eval_end``;
+        the loop shows the loss on its progress bar. On exception, the autograd graph is reset, a stateful
+        ``eval_dataloader`` is restored to its pre-eval position, and the model returns to train mode.
         """
+        stateful_eval = (
+            self.eval_dataloader
+            if hasattr(self.eval_dataloader, "get_state_dict") and hasattr(self.eval_dataloader, "set_state_dict")
+            else None
+        )
+        saved_eval_state = stateful_eval.get_state_dict() if stateful_eval is not None else None
         self.model.eval()
+        self._in_eval = True
         total, tokens = 0.0, 0
         try:
             with no_grad():
                 for batch in self.eval_dataloader:
                     loss = self._compute_loss(batch)
                     batch_loss = float(loss.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer).mean())
-                    batch_tokens = self._loss_tokens(batch)
+                    batch_sum, batch_tokens = self._eval_batch_contribution(batch, batch_loss)
                     ttml.autograd.AutoContext.get_instance().reset_graph()
                     if batch_tokens:  # a batch with nothing to score adds nothing, not even a NaN
-                        total += batch_loss * batch_tokens
+                        total += batch_sum
                         tokens += batch_tokens
+        except BaseException:
+            if stateful_eval is not None and saved_eval_state is not None:
+                stateful_eval.set_state_dict(saved_eval_state)
+            raise
         finally:
+            self._in_eval = False
+            ttml.autograd.AutoContext.get_instance().reset_graph()
             self.model.train()
         val_loss = total / tokens if tokens else float("nan")
         if report is not None:
@@ -470,13 +493,45 @@ class SFTTrainer:
             cb.on_eval_end(self, self.step, val_loss)
         return val_loss
 
-    def _loss_tokens(self, batch: Batch) -> int:
-        """How many tokens *batch*'s loss is the mean of: the nonzero entries of its ``loss_mask``, which
-        ``sft_collate_fn`` scales so that the masked mean is the mean over them, or every position without a mask."""
-        if batch.loss_mask is None:
-            return int(np.prod(batch.input_ids.shape()))
-        mask = batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer)
-        return int(np.count_nonzero(mask))
+    @staticmethod
+    def _tensor_num_elements(tensor: Any) -> int:
+        """Global element count of *tensor*, or 1 when *tensor* carries no shape (e.g. a stub batch)."""
+        if tensor is None:
+            return 1
+        if isinstance(tensor, ttml.autograd.Tensor):
+            return int(np.prod(ttml.Sharding.from_tensor(tensor).global_shape))
+        shape_fn = getattr(tensor, "shape", None)
+        if callable(shape_fn):
+            return int(np.prod(shape_fn()))
+        return 1
+
+    def _eval_batch_contribution(self, batch: Batch, batch_loss: float) -> tuple[float, int]:
+        """Return ``(weighted_loss_sum, token_count)`` for one eval batch.
+
+        - Default masked loss with ``batch.loss_mask``: gathers the logical global mask (avoiding TP duplication and
+          local-vs-global unit mismatches), counts nonzero scored tokens, and rescales by ``mask.size / mask.sum()`` so
+          bf16 quantization of ``(B*T)/K`` cancels out.
+        - Default loss without ``batch.loss_mask`` or custom ``compute_loss_func`` (which bypasses ``batch.loss_mask``):
+          weights by the global number of input positions (falling back to 1 when ``batch.input_ids`` has no shape).
+        """
+        if self._compute_loss_override is not None or batch.loss_mask is None:
+            n = self._tensor_num_elements(batch.input_ids)
+            return batch_loss * n, n
+        if isinstance(batch.loss_mask, ttml.autograd.Tensor):
+            mask = np.asarray(ttml.Sharding.from_tensor(batch.loss_mask).gather(batch.loss_mask), dtype=np.float32)
+        else:
+            mask = np.asarray(
+                batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer), dtype=np.float32
+            )
+        batch_tokens = int(np.count_nonzero(mask))
+        if batch_tokens == 0:
+            return 0.0, 0
+        mask_sum = float(mask.sum(dtype=np.float64))
+        if mask_sum == 0.0:
+            return 0.0, 0
+        # On the default masked-mean path, batch_loss = (1 / N) * sum_{scored}(ce_i * w), where w = mask_sum / K;
+        # multiplying by (N / mask_sum) * K recovers sum_{scored}(ce_i) and cancels bf16 rounding of (B*T)/K.
+        return batch_loss * (mask.size / mask_sum) * batch_tokens, batch_tokens
 
     def _save(self) -> None:
         """Save the current step through :meth:`_save_checkpoint` and fire ``on_save(step, path)``."""
