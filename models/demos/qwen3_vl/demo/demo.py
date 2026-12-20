@@ -329,7 +329,7 @@ def test_demo(
 
     if determine_device_name(mesh_device) == "N150":
         max_seq_len = min(max_seq_len, N150_KV_CACHE_TOKENS)
-        max_batch_size = N150_KV_CACHE_TOKENS // max_seq_len
+        max_batch_size = max(size for size in (1, 2, 4, 8, 16, 32) if size * max_seq_len <= N150_KV_CACHE_TOKENS)
         if batch_size > max_batch_size:
             logger.warning(f"N150 fits {max_batch_size} users of {max_seq_len} tokens, not {batch_size}")
             batch_size = max_batch_size
