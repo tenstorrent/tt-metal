@@ -137,12 +137,15 @@ def decode(args):
     gdp_layers = 32
     state = gdp_layers * 24 * 64 * 128 * 4 * 2 * args.batch / CHIPS  # fp32 read+write, heads split
     ctx = args.ctx
-    idx_key_bytes = 128 * 2  # bf16 indexer key per token (replicated per chip)
-    kv_bytes = (256 + 256) * 2  # bf16 K and V per token (MQA, 1 head, replicated)
+    idx_key_bytes = 128 * 2  # bf16 indexer key per token
+    kv_bytes = (256 + 256) * 2  # bf16 K and V per token (MQA, 1 head)
     sel = min(ctx, 2048)
     kv = len(mqa) * args.batch * (ctx * idx_key_bytes + sel * kv_bytes)
     per_chip["gdp_state"] = state
-    per_chip["kv+indexer(repl)"] = kv
+    if args.kv_replicated:  # the first design's model (floors quoted before the final tables)
+        per_chip["kv+indexer(repl)"] = kv
+    else:  # as built (tt/mqa/cache.py): KV and indexer keys sharded by sequence, each chip scans its quarter
+        per_chip["kv+indexer(seq/4)"] = kv / CHIPS
     total = sum(per_chip.values())
     t = total / DRAM_BW
     print(f"decode batch={args.batch} ctx={ctx}: unique experts/layer={uniq:.1f}, MoE layers={n_moe}")
@@ -199,6 +202,7 @@ if __name__ == "__main__":
     d.add_argument("--ctx", type=int, default=32768)
     d.add_argument("--ms", type=float)
     d.add_argument("--routes")
+    d.add_argument("--kv-replicated", action="store_true", help="KV/indexer bytes replicated per chip (old model)")
     p = sub.add_parser("prefill")
     p.add_argument("--len", type=int, default=4096)
     p.add_argument("--s", type=float)

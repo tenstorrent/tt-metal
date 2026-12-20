@@ -67,6 +67,18 @@ def main():
                 m.prof.clear()
             print(f"RES prefill L={L}: {tot:.3f} s ({L / tot:.0f} tok/s); chunks {[round(t, 3) for t in ts]} | "
                   f"{floor(L)}", flush=True)
+        # NEMO_BREAKDOWN=L: one more L-token prefill with every part synchronized (NEMO_TRACE=2): seconds per part
+        bl = int(os.environ.get("NEMO_BREAKDOWN", "0"))
+        if bl:
+            ids = torch.randint(1000, 200000, (bl,), generator=g)
+            run(m, mesh, ids, pt)
+            prev = os.environ.get("NEMO_TRACE")
+            os.environ["NEMO_TRACE"] = "2"
+            m.prof.clear()
+            ts = run(m, mesh, ids, pt)
+            os.environ.pop("NEMO_TRACE") if prev is None else os.environ.__setitem__("NEMO_TRACE", prev)
+            print(f"RES breakdown L={bl} (synchronized per part, total {sum(ts):.3f} s):",
+                  {k: round(v, 3) for k, v in sorted(m.prof.items(), key=lambda kv: -kv[1])}, flush=True)
     finally:
         close_mesh(mesh)
 
