@@ -14796,6 +14796,46 @@ scripts; `lk.py` a replica of the link term; `tail.py` the writer tail per run; 
   q27_gateup_p4k row-major throw (§4 NAT22-2) needs a fix either way.
 
 
+#### 2.99.3 The natural-order weight read priced by its issue chain (NAT22-1); m2048's ibw close call (NAT23, 2026-12-20)
+
+Branch `tcheda/automatmul-nat23` (on ec84a101e5f, merged with tcheda/automatmul-nat22 6c17bfcae00: §2.99.2's link
+price). Tools: `scratchpad/nat23/` (`zan.py` / `zi1.py` / `zspan.py` / `zrm.py` the zone timelines, `h/` pharn + `mv.py`
+the structural moves, `intg/gall.sh` the landing gates, `job/` the Galaxy scripts: variants `f<N|S|X>_<pcm>_<pcn>_<ibw>_
+<amm|tt>` force a 2D plan through AMM_2D_FORCE, `new_hd` = RM_LINK=0 + 2D_ILREQ=0 = the head's pick exactly).
+- **Zone stamps (kept; profiler builds only).** mm2d_in1_sender_writer's interleaved / natural-order read: I1_RSV (its CB
+  slot), I1_BAR (the read barrier after the block's issue), I1_SEMW (the receivers' ready count), I1_MC (multicast and
+  flag); tt_mm2d_in0_sender: I0T_* the same. The issue is I1_RSV's end to I1_BAR's start.
+- **NAT22-1, the mechanism (Galaxy 298223, a09u20, q27_o_p512 row-major natw pc 2,14).** ibw 16: every full in1 sender
+  issues its 224 tile reads (576 B, one TensorAccessor read each) in 8.67-9.13 k cycles a block, the barrier after the
+  last 0.38-0.74 k, the multicast 2.3-2.5 k; ibw 8: 112 reads in 4.28-4.47 k. Per read past C_ISS1_BLK: 37.9 / 36.7
+  cycles, i.e. the read stream is the RISC's issue loop (the reads overlap in flight; the barrier is one latency). The
+  price charged each read the strip-row request's in-situ time (C_REQ1_ALONE 52.8 + the in0 queueing share): rd1 12.6 k
+  cycles a block, +40 %. The last column's sender (6 of 14 columns) issues 96 reads in 4.56 k over the same 224 loop
+  iterations: 32.7 a read + 6.3 a skipped iteration.
+- **Price.** In1Pre::chain_us / iss_cyc for that loop (In1Pre::il_iss: il, not trb, not the fabric bit's transposed
+  read): C_ISS1_BLK + requests x noc::c_iss("in0_tt") (36: the same TensorAccessor page loop as tt-metal's in0 sender,
+  N11), the request chain = the issue chain (as the 1D il read since FIT2). The [N, K] column walk (AMM_IN1_COLREAD) and
+  AMM_RD1's <= 1 KiB pieces are their own loops, not measured: unchanged. Debug hook 2D_ILREQ=0 restores the strip
+  chain (pharn: RM_LINK=0 + 2D_ILREQ=0 = ec84a101e5f exactly on the rm=1 332 / dd sets).
+- **q27_o_p512 (298223 ABBA, us):** natw (the head's pick, ibw 16 amm) 59.58 / 59.78, natw ibw 16 tt 59.79 / 59.64, ibw
+  12 59.84 / 59.80, ibw 8 59.89 / 60.52; the strips (NAT22's pick) 62.05 / 62.04. Priced: natw 68.87 -> 62.58, strips
+  63.63: natw again (no move against the head). The rest of natw's over-price is the clock: the zones' 64.7 k / 64.9 k
+  cycles (natw / strips) at the measured 59.6 / 62.0 us run at 1.085 / 1.046 GHz sustained; the clock solve gives
+  0.971 / 0.981 (the strips' 64 B row writes cost the device power the activity model does not see: §4 NAT23-1).
+- **m2048 (298223 ABBA, us; 1 chunk natw pc 7,12 tr 0):** ibw 8 tt (NAT22's pick) 500.68 / 500.59, ibw 8 amm 500.68 /
+  500.67, ibw 16 amm 489.90 / 489.83, ibw 16 tt 489.96 / 489.97; the head's 2 chunks 487.26 / 487.32. The in0 sender
+  does not matter; the K block does. Mechanism (zones): a row-major output is written only in the last K block (all
+  16.8 MB); ibw 8's last block is half as long, its 7 subblock rows land every 6.2 k cycles (ibw 16: 8.9 k), above the
+  NoC0 doors' rate, and the writers furthest along NoC0's +x / +y routes (x 12-14, y 8-10) stall 25-45 k cycles on their
+  first rows (O_RMR): the tail after compute is 26 k against ibw 16's 11 k. The price hides it behind an over-priced 2D
+  untilize: RM_U_* (BANDS-measured, 1014 + 48 + 152 a tile: 3190 cycles at W 14) against mm2d_compute's C_RMR zones at W
+  14 of 868 / 1284 / 1162 cycles (TRISC 0 / 1 / 2, q27_o_p512), so per subblock row the price adds ~2 k cycles of
+  untilize after compute and the door window never binds. Probe (hook 2D_RMU=0:92, 92 a tile from those zones): m2048
+  -> 1 chunk ibw 16 (491.2 priced, 489.9 measured; ibw 8 503.9 / 500.7: the order right). The head's 2 chunks stay
+  0.5 % faster (487.3): their 402 k cycles against the 1 chunk's 395 k run at a 2.4 % higher sustained clock (402 k /
+  487.3 us vs 395 k / 489.9 us), the same unpriced clock difference as q27's: a close call (§2.92) the price cannot order
+  until §4 NAT23-1.
+
 ### 2.98 sparse_matmul: the in0 multicast is not what separates int-j's wins from its losses; SPM10-1 held (SPM11, 2026-12-20)
 
 Branch `tcheda/automatmul-spm11` (on head 215521bde4f): no code change lands (two kernel probes reverted); this section and
@@ -19164,8 +19204,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   nat19) hangs on the chunked rm_m2048 plan** (Galaxy 296517 / 296592 / 296670, every attempt; one-chunk plans run),
   is slower where it runs, and its free-side plant (RM_GPLANT=2) is not caught by the race harness. Not landed; the
   cause (chunk 1's row offset 896 against the owner map d % nbx, or the semaphore count across chunks) is open.
-- **NAT22-1 (2026-12-20, §2.99): the natw (R2D il read) row-major plan is over-priced** (q27_o_p512 69.0 priced, 58.6
-  measured, in its fill and in1 exposure); NAT21's bank term hid it by over-pricing the strips. Blocks NAT22's landing.
+- **NAT22-1 (2026-12-20, §2.99; closed by NAT23 §2.99.3): the natw (R2D il read) row-major plan is over-priced** (q27_o_p512
+  69.0 priced, 58.6 measured, in its fill and in1 exposure); NAT21's bank term hid it by over-pricing the strips. The
+  natural-order read's request chain is its issue loop (37.9 cycles a read measured, 52.8 + in0 share priced): 62.6.
+- **NAT23-1 (2026-12-20, §2.99.3): the sustained clock differs between plans the activity model prices alike.** Galaxy
+  298223: q27_o_p512 natw 64.7 k cycles at 59.6 us (1.085 GHz) vs strips 64.9 k at 62.0 us (1.046 GHz), priced 0.971 /
+  0.981; m2048 2 chunks 402 k at 487.3 us vs 1 chunk ibw 16 395 k at 489.9 us (2.4 %). Candidates: the 64 B row writes'
+  DRAM power per byte (k_dram_b is per byte, not per request), the program gaps of a chunked plan. Probe: the power
+  telemetry per plan at a pinned TDP (no device setting changes: read only).
+- **NAT23-2 (2026-12-20, §2.99.3): the 2D untilize is priced at BANDS' constants** (RM_U_*, 3190 cycles at W 14) against
+  mm2d_compute's 0.9-1.3 k (C_RMR, W 14): a 2D fit (C_RMR at several W, few K blocks so the zone buffer holds) before
+  2D_RMU replaces them; with it m2048 picks ibw 16 (489.9 vs the head's 487.3, the NAT23-1 close call).
 - **NAT22-2 (2026-12-20, §2.99): the head's row-major q27_gateup_p4k (Galaxy, 2 chunks tr 1 pc 5,28 / 6,28) throws** on
   device: static circular buffers end at 1557440, an L1 buffer is at 1556480 (program 2). The L1 budget of a row-major
   2D chunk misses about 1 KB. tcheda/automatmul-nat22 picks another plan there (1334.5 us).
