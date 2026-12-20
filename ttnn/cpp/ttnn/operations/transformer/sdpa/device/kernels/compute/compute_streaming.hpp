@@ -184,6 +184,13 @@ ALWI void sdpa_mm_tile_regs_commit() {
         const std::uint32_t base_addr = get_dest_buffer_base();
         TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
         TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, base_addr);
+#if SDPA_DEV_COMMIT_MATH_ONLY == 2
+        // Positive control: 256 extra math-thread instructions per commit (timing only).
+#pragma GCC unroll 1
+        for (uint32_t i = 0; i < 256; i++) {
+            TTI_NOP;
+        }
+#endif
     }));
 #else
     tile_regs_commit();
