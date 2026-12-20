@@ -4,7 +4,7 @@ next-token logits of a W-row window in the long32k golden format, for tests/test
 Window: --at loop  -> starts 128 tokens before the first 8-token repetition run (loop onset)
         --at end   -> the last W rows of the reply
         --at <int> -> starts at that token position
-Usage: python replay_ref.py <replies.jsonl> <id> <out_prefix> [--at end|loop|N] [--w 256] [--max-tokens N]
+Usage: python replay_ref.py <replies.jsonl> <id> <out_prefix> [--at end|loop|N] [--w 256] [--eval gpqa198|bbeh]
 Saves ids (only up to the window end), tail_logits [W, V] (row j = position P-1+j), json n_prompt = P, role."""
 import argparse
 import json
@@ -40,13 +40,19 @@ def main():
     ap.add_argument("--w", type=int, default=256)
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--threads", type=int, default=10)
+    ap.add_argument("--eval", default="gpqa198", choices=["gpqa198", "bbeh"])
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
-    import gpqa as G
-
     rows = [json.loads(l) for l in open(a.replies)]
     r = next(x for x in rows if x["id"] == a.id)
-    qs = {q["id"]: q for q in G.load("gpqa198")}
+    if a.eval == "bbeh":
+        import bbeh as B
+
+        qs = {q["id"]: q for q in B.load("mini", None, 0)[0]}
+    else:
+        import gpqa as G
+
+        qs = {q["id"]: q for q in G.load("gpqa198")}
     q = qs[a.id]
     head = render([{"role": "user", "content": q["prompt"]}], think=True)
     gen = "<|channel>thought\n" + (r.get("reasoning") or "") + "<channel|>" + (r.get("content") or "")
