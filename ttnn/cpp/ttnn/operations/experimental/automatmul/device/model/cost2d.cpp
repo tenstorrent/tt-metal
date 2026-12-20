@@ -6161,9 +6161,6 @@ std::optional<std::pair<double, Chunk>> plan_batched(
         f_bl1 = std::atoll(v);
     }
     const uint32_t bl1 = f_bl1 >= 0 ? uint32_t(f_bl1) : 0u;
-    // PV4 probe hook AMM_DSTRES_OFF (an environment variable, measurement probes only; mm2d_program reads the same): the
-    // spill path instead of the Dst-resident accumulation, priced with its reload
-    const bool dst_off = std::getenv("AMM_DSTRES_OFF") != nullptr;
     const bool inplace = (bl1 & BL1_INPLACE) && kw.l1bps > 0;
     std::map<std::tuple<int64_t, int64_t, int64_t, bool, bool, bool, bool, bool>, L1Links> link_cache;  // NWT-3: l1_link_flits
     // PV: an L1 weight's tie preference (DESIGN §2.0 "Ties": a measured preference): within TIE, more cores. At a
@@ -6275,10 +6272,12 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         // PV: more than one K block spills the fp32 partials, and the last block reloads them before
                         // its matmul (mm2d_compute; the measured reload, internal::reload_cycles: 379 cycles at 4 tiles;
                         // exabox 288959 P V 4:8:2 N0, the unpacker idles 725-870 cycles before the last block)
-                        // PV4 (DESIGN 2.104): one output subblock per core (sh = Mt, sw = pcn) stays in Dst across
-                        // the K blocks (mm2d_compute AMM_DSTRES): no partials, no reload
-                        const bool dstres = sh == int64_t(Mt) && sw == pcn && !dst_off;
-                        const double rl = (nb >= 2 && !dstres) ? internal::reload_cycles(Mt * pcn, kw.dst16) : 0.0;
+                        // PV4 (DESIGN 2.104, PV4-1 open): with one output subblock per core (sh = Mt, sw = pcn) the
+                        // kernel keeps the sum in Dst (mm2d_compute AMM_DSTRES) and runs no reload; the price keeps
+                        // it. Priced at 0 it moved 17 Galaxy cells, 12 of them to configurations 1.02-1.45x slower
+                        // than the unmoved pick on the same kernel (3 faster, 2 equal; Galaxy 298831): it exposes the
+                        // wormhole bound's over-price of few-reader L1 streams (PV2-1), which binds the unmoved pick
+                        const double rl = nb >= 2 ? internal::reload_cycles(Mt * pcn, kw.dst16) : 0.0;
                         const double tail = comp + rl + double(Mt * pcn) * std::abs(act_cyc) + out;
                         // PV: the core's q nb blocks are one pipeline (both readers one block ahead, the next batch's
                         // first block included): the first block's read, then each further block at the slowest of its
