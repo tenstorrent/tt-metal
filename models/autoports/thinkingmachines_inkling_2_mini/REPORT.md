@@ -1,4 +1,4 @@
-Current item: measure compact B1 unicast alone across all five widths | started 2026-12-20 13:54:00 UTC | next: test both exact changes together | latest B1 32768 DRAM utilization: 38.89% sliding at e387119dc87, 37.50% served at 70c002d4a37
+Current item: verify combined sliding and folded unicast in the 32K decoder | started 2026-12-20 13:57:55 UTC | next: 22 API parameters, cold HTTP speed and concurrent replay | latest B1 32768 DRAM utilization: 38.55% unicast at 0571feef093, 37.50% served at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2935,3 +2935,5 @@ Run the same command for all 32K comparisons with the explicit serving variants,
 The e387119dc87 control passed all five widths, restored rows and every suffix word. Elapsed .060 h. B1 decode at 128/32K took 13.4440/15.7563 ms. B16 at 32K took 86.0246 ms. B1 attention and output at 32K were 5.223 ms, routing and experts 5.063 ms. 32K prefill 20.1562 s. Use this baseline for the individual trials. 162 CPU tests passed after the unicast integration on 0571feef093.
 
 **Sliding result.** B1 32K fell 15.7563 → 15.1864 ms (38.89%) with attention plus output 5.223 → 4.674 ms. The measured .570 ms gain exceeds the .30–.42 ms estimate. B1 128 fell 13.4440 → 12.8098 ms. B16 32K 86.0246 → 86.0030 ms. Prefill 20.156 → 20.163 s. All 462 full vocabulary comparisons and all three pages exact. No additional math differences. The trial took .0617 h on device, the control and trial .1214 h. Begin the standalone folded unicast test on 0571feef093.
+
+**B1 compact unicast.** 0571feef093 matched the 70c002d4a37 adapter on all 462×200,058 words, page replays and all five decode buckets including restored rows. 32K B1 15.3182 ms (38.55%), gain .438 ms vs .414 expected. Routing and experts fell 5.063 → 4.653 ms. 128 B1 13.0205 ms. B16 32K 86.0223 ms. 32K prefill 20.1604 s. Elapsed .0607 h. The sum of the separately measured savings predicts 14.748 ms at B1 32K, 40.04% DRAM, and 12.386 ms at 128. Test both together now.
