@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Load HuggingFace Llama safetensors weights into a Python Llama model."""
+"""Load HuggingFace Llama safetensors weights into a Python Llama model, and describe its HF layout."""
 
 from __future__ import annotations
 
@@ -10,8 +10,9 @@ import os
 from contextlib import ExitStack
 from collections import Counter
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence
 
 import numpy as np
 from safetensors import safe_open
@@ -19,6 +20,9 @@ from safetensors import safe_open
 import ttnn
 import ttml
 from ttml.common.utils import resolve_padded_load_shape, unpermute_proj_rows
+
+if TYPE_CHECKING:
+    from ttml.formats.hf import HfSpec
 
 from .. import WeightTyingType
 from . import Llama, LlamaConfig, compute_swiglu_intermediate_size
@@ -387,4 +391,109 @@ def load_from_safetensors(model: Llama, safetensors_path: str | os.PathLike) -> 
         loaded=tuple(rule.param for rule in rules),
         left_at_init=tuple(sorted(_biases(parameter_names))),
         unused=tuple(sorted(name for name in unused if not name.endswith(_NOT_WEIGHTS))),
+    )
+
+
+_TIED_SUFFIXES = ("fc/weight", "tok_emb/weight")
+
+
+def patch_hf_config(config: LlamaConfig, hf_config: dict[str, Any]) -> None:
+    """Keep a copied Llama ``config.json`` consistent with the exported model weights."""
+    from ttml.formats.hf import sync_rope_config, sync_tie_word_embeddings
+
+    sync_tie_word_embeddings(config.weight_tying == WeightTyingType.Enabled, hf_config)
+    intermediate_size = config.intermediate_size or compute_swiglu_intermediate_size(config.hidden_size)
+    head_dim = config.hidden_size // config.num_attention_heads
+    for key, value in (
+        ("vocab_size", config.vocab_size),
+        ("hidden_size", config.hidden_size),
+        ("num_hidden_layers", config.num_hidden_layers),
+        ("num_attention_heads", config.num_attention_heads),
+        ("num_key_value_heads", config.num_key_value_heads),
+        ("intermediate_size", intermediate_size),
+    ):
+        if hf_config.get(key) != value:
+            hf_config[key] = value
+    if "head_dim" in hf_config and hf_config["head_dim"] != head_dim:
+        hf_config["head_dim"] = head_dim
+    if hf_config.get("rms_norm_eps", 1e-6) != config.rms_norm_eps:
+        hf_config["rms_norm_eps"] = config.rms_norm_eps
+    sync_rope_config(config, hf_config)
+
+
+def _build_hf_spec(
+    config: LlamaConfig,
+    parameter_names: Iterable[str] | None = None,
+    root: str | None = None,
+) -> HfSpec:
+    """Build the declarative HuggingFace conversion spec for a Llama configured by *config*."""
+    from ttml.formats import RopePermute, TensorRef, WeightRule, resolve_root
+    from ttml.formats.hf import HfSpec
+
+    resolved_root, names = resolve_root(parameter_names, root, anchor="/ln_fc/gamma", default="Llama")
+    hidden = config.hidden_size
+    embedding_shape = (config.vocab_size, hidden)
+    rules: list[WeightRule] = []
+    if config.weight_tying == WeightTyingType.Enabled:
+        tied = next(
+            (
+                f"{resolved_root}/{suffix}"
+                for suffix in _TIED_SUFFIXES
+                if names and f"{resolved_root}/{suffix}" in names
+            ),
+            f"{resolved_root}/{_TIED_SUFFIXES[0]}",
+        )
+        rules.append(WeightRule.one_to_one(tied, "model.embed_tokens.weight", embedding_shape))
+    else:
+        rules.append(
+            WeightRule.one_to_one(f"{resolved_root}/tok_emb/weight", "model.embed_tokens.weight", embedding_shape)
+        )
+        rules.append(WeightRule.one_to_one(f"{resolved_root}/fc/weight", "lm_head.weight", embedding_shape))
+    rules.append(WeightRule.one_to_one(f"{resolved_root}/ln_fc/gamma", "model.norm.weight", (hidden,)))
+
+    head_dim = hidden // config.num_attention_heads
+    q_rows, kv_rows = config.num_attention_heads * head_dim, config.num_key_value_heads * head_dim
+    intermediate_size = config.intermediate_size or compute_swiglu_intermediate_size(hidden)
+    q_rope = RopePermute(config.num_attention_heads)
+    k_rope = RopePermute(config.num_key_value_heads)
+
+    for layer in range(config.num_hidden_layers):
+        param, hf = f"{resolved_root}/blocks/{layer}", f"model.layers.{layer}"
+        rules.append(WeightRule.one_to_one(f"{param}/attention_norm/gamma", f"{hf}.input_layernorm.weight", (hidden,)))
+        rules.append(
+            WeightRule.one_to_one(f"{param}/mlp_norm/gamma", f"{hf}.post_attention_layernorm.weight", (hidden,))
+        )
+        # Block order is the contract with heads_creation, which reads [Q | K | V].
+        rules.append(
+            WeightRule.fuse(
+                f"{param}/attention/qkv_linear/weight",
+                (
+                    TensorRef(f"{hf}.self_attn.q_proj.weight", (q_rows, hidden), transforms=(q_rope,)),
+                    TensorRef(f"{hf}.self_attn.k_proj.weight", (kv_rows, hidden), transforms=(k_rope,)),
+                    TensorRef(f"{hf}.self_attn.v_proj.weight", (kv_rows, hidden)),
+                ),
+            )
+        )
+        rules.append(
+            WeightRule.one_to_one(
+                f"{param}/attention/out_linear/weight", f"{hf}.self_attn.o_proj.weight", (hidden, q_rows)
+            )
+        )
+        # Block order is the contract with swiglu_packed, which reads [gate | up].
+        rules.append(
+            WeightRule.fuse(
+                f"{param}/mlp/w_gate_up/weight",
+                (
+                    TensorRef(f"{hf}.mlp.gate_proj.weight", (intermediate_size, hidden)),
+                    TensorRef(f"{hf}.mlp.up_proj.weight", (intermediate_size, hidden)),
+                ),
+            )
+        )
+        rules.append(
+            WeightRule.one_to_one(f"{param}/mlp/w2/weight", f"{hf}.mlp.down_proj.weight", (hidden, intermediate_size))
+        )
+
+    return HfSpec(
+        rules=tuple(rules),
+        patch_hf_config=partial(patch_hf_config, config),
     )

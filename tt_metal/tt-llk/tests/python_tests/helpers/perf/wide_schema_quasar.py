@@ -63,6 +63,10 @@ DB_SCHEMA = [
     Column("unpack_to_dest", "string", True, "flags"),
     # key
     Column("loop_factor", "int64", True, "key"),
+    # tile_cnt counts tiles, not calls. perf_pack_quasar (pack_quasar_test.cpp) packs and unpacks a block per
+    # _llk_pack_ / _llk_unpack_unary_operand_ call, while WH/BH perf_pack and the other Quasar perf kernels issue
+    # one call per tile, so per-call overhead is spread over a block in perf_pack_quasar rows. Stored cycles are
+    # raw loop totals; the per-tile divisor is loop_factor * tile_cnt.
     Column("tile_cnt", "int64", True, "key"),
     # configuration — Quasar test parameters + pipeline-injected dims
     Column("acc_to_dest", "bool", True, "configuration"),
@@ -109,6 +113,7 @@ DB_SCHEMA = [
     Column("k", "int64", True, "configuration"),
     Column("k_dimm", "int64", True, "configuration"),
     Column("l1_acc", "string", True, "configuration"),
+    Column("l1_acc_dst", "string", True, "configuration"),
     Column("lsb_row_major", "bool", True, "configuration"),
     Column("math_fidelity", "string", True, "configuration"),
     Column("math_transpose_faces", "string", True, "configuration"),
@@ -149,6 +154,7 @@ DB_SCHEMA = [
     Column("src0_tile_idx", "int64", True, "configuration"),
     Column("src1_tile_idx", "int64", True, "configuration"),
     Column("tail_elements", "int64", True, "configuration"),
+    Column("ternary_scalar_bits", "int64", True, "configuration"),
     # TopK (perf_topk_quasar): K and the matrix width drive the merge pipeline. The rest are
     # columns here because TOPK emits them for every test that uses it; the Quasar kernel reads
     # only topk_k, topk_matrix_width, topk_sort_direction and topk_stable_sort, so on Quasar the
