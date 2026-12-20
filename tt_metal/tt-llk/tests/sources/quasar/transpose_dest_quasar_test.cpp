@@ -110,6 +110,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         if constexpr (TRANSPOSE_REINIT != TRANSPOSE_REINIT_NONE)
                         {
                             // transpose_init per DEST section (convert_to_hwc.cpp): its unpack half.
+                            if constexpr (TRANSPOSE_REINIT == TRANSPOSE_REINIT_FORMAT_SWITCH)
+                            {
+                                // transpose_init of an operand in the other 32-bit format (moe_gate_common_compute.hpp: Float32, then UInt32
+                                // operand in one section): only its init runs, no tile of it is transposed.
+                                const std::uint32_t other_src_format = (formats.unpack_A_src == static_cast<std::uint32_t>(DataFormat::Float32))
+                                                                           ? static_cast<std::uint32_t>(DataFormat::Int32)
+                                                                           : static_cast<std::uint32_t>(DataFormat::Float32);
+                                ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_A, l1_addr_16B, other_src_format);
+                                _llk_unpack_unary_operand_to_dest_init_(bfd_unpack);
+                            }
                             if constexpr (TRANSPOSE_REINIT == TRANSPOSE_REINIT_AFTER_FOREIGN_INIT)
                             {
                                 if ((loop * num_blocks + block) & 1)
@@ -186,7 +196,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 using namespace ckernel;
 
 static_assert(
-    TRANSPOSE_REINIT <= TRANSPOSE_REINIT_AFTER_FOREIGN_INIT &&
+    TRANSPOSE_REINIT <= TRANSPOSE_REINIT_FORMAT_SWITCH &&
         (TRANSPOSE_REINIT == TRANSPOSE_REINIT_NONE || (unpack_to_dest && MATH_TRANSPOSE_FACES && !TRANSPOSE_BLOCK)),
     "TRANSPOSE_REINIT models transpose_tile on 32-bit Dest");
 
@@ -236,7 +246,16 @@ inline void run_datacopy_transpose_loop(
             }
             else if constexpr (TRANSPOSE_REINIT != TRANSPOSE_REINIT_NONE)
             {
-                // transpose_init per DEST section (convert_to_hwc.cpp); AFTER_FOREIGN_INIT first runs another op's init on odd sections.
+                // transpose_init per DEST section (convert_to_hwc.cpp); AFTER_FOREIGN_INIT first runs another op's init on odd sections,
+                // FORMAT_SWITCH first runs transpose_init for an operand in the other 32-bit format in every section.
+                if constexpr (TRANSPOSE_REINIT == TRANSPOSE_REINIT_FORMAT_SWITCH)
+                {
+                    const DataFormat other_format = (math_format == DataFormat::Int32) ? DataFormat::Float32 : DataFormat::Int32;
+                    // The unpack-to-dest datacopy init of transpose_init, for the other operand.
+                    _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(other_format, other_format);
+                    _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, is_fp32_dest_acc_en>(other_format, other_format);
+                    _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
+                }
                 if constexpr (TRANSPOSE_REINIT == TRANSPOSE_REINIT_AFTER_FOREIGN_INIT)
                 {
                     if ((loop * num_blocks + block) & 1)

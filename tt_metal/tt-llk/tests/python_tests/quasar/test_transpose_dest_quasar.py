@@ -76,6 +76,8 @@ TRANSPOSE_REINIT_PER_SECTION = 1  # transpose_init before every DEST section
 TRANSPOSE_REINIT_AFTER_FOREIGN_INIT = (
     2  # on odd sections another op's math and unpack init runs first
 )
+# every section first runs transpose_init for an operand in the other 32-bit format (Float32 <-> Int32)
+TRANSPOSE_REINIT_FORMAT_SWITCH = 3
 
 
 @dataclass
@@ -90,6 +92,7 @@ class TRANSPOSE_REINIT(TemplateParameter):
                 f"constexpr std::uint32_t TRANSPOSE_REINIT_NONE = {TRANSPOSE_REINIT_NONE};",
                 f"constexpr std::uint32_t TRANSPOSE_REINIT_PER_SECTION = {TRANSPOSE_REINIT_PER_SECTION};",
                 f"constexpr std::uint32_t TRANSPOSE_REINIT_AFTER_FOREIGN_INIT = {TRANSPOSE_REINIT_AFTER_FOREIGN_INIT};",
+                f"constexpr std::uint32_t TRANSPOSE_REINIT_FORMAT_SWITCH = {TRANSPOSE_REINIT_FORMAT_SWITCH};",
                 f"constexpr std::uint32_t TRANSPOSE_REINIT = {self.transpose_reinit};",
             ]
         )
@@ -581,6 +584,7 @@ def test_transpose_dest_block_int_quasar(
     transpose_reinit=[
         TRANSPOSE_REINIT_PER_SECTION,
         TRANSPOSE_REINIT_AFTER_FOREIGN_INIT,
+        TRANSPOSE_REINIT_FORMAT_SWITCH,
     ],
 )
 def test_transpose_dest_reinit_float_quasar(
@@ -621,6 +625,7 @@ def test_transpose_dest_reinit_float_quasar(
     transpose_reinit=[
         TRANSPOSE_REINIT_PER_SECTION,
         TRANSPOSE_REINIT_AFTER_FOREIGN_INIT,
+        TRANSPOSE_REINIT_FORMAT_SWITCH,
     ],
 )
 def test_transpose_dest_reinit_int_quasar(
