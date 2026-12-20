@@ -100,7 +100,10 @@ def http_json(url: str, timeout=20):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    # no prefix matching: runner flags such as --n must pass through to the runner, not become --num-trials
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False
+    )
     ap.add_argument("eval", nargs="?", choices=list(EVALS))
     ap.add_argument("--endpoint")
     ap.add_argument("--model", default=common.SERVED_MODEL_NAME)
