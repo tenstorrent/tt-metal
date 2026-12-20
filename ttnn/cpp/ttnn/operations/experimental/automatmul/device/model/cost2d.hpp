@@ -224,16 +224,17 @@ double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f);
 // banks round robin (row d in bank d % 8): ceil(rows / 8) rows' segments
 // perm: the writer's AMM_OUT_PERM_WB column map: every tile its own run (Nt requests of 32 datums per row)
 double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f, bool perm);
-// NAT21 (DESIGN.md 2.82 "Price"): a request's share of the busiest GDDR bank, ns, when the writing regions' first tile
-// rows are in flight together (2D: one per block row; 1D 1): each datum row's page (one row of a bank pair per 8 KB)
-// split in its segments (perm: one per tile; else per column block), counted per GDDR bank (noc::gddr::touched). A bank
-// holding two or more rows serves each of its requests in a full row cycle (noc::gddr::t_conf_ns: ACT, write, recovery,
-// precharge); a bank with one row only its bursts. The largest of the busiest such bank's total and the channel's
-// bursts, over the requests. Measured: Galaxy 296287 dt_up (11 regions, 64 B) 4.02 ns a request a door (3.26 AICLK
-// cycles at ~0.81 GHz, saturated 32 k cycles) against 3.68 here; 296146 m2048's chunk (10 regions) 4.35 against 4.05:
-// the busiest bank's share sets the ratio (1.08 measured, 1.10 here); il_head (1 region: one row per bank) writes its
-// 7760 requests a door within the tiled tail + 3.4 us (bursts only)
-double rm_bank_conflict_ns(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, bool perm);
+// NAT22 (DESIGN.md 2.99, replaces NAT21's busiest-GDDR-bank term): the busiest NoC1 hop link of a 2D grid's row writes,
+// cycles for the whole output. Each writer (block (bx, by): px[bx], die row by + 2; transposed px[by], die row bx + 2)
+// writes its 32 rows_t datum rows evenly over the eight banks (4 rows_t rows a door) to the doors' NoC1 endpoints
+// (noc::EP_NOC1), routed -y then -x on the torus (noc::route); a request is noc::flits of its bytes (perm: one tile's 32
+// datums; else the block's W tiles of the row), one flit a cycle a link. Measured (Galaxy 296287 dt_up, NoC1, 110
+// writers, perm 64 B): 3.26 cycles a request a door saturated, this term 3.09 (the busiest link: the -x hop into the
+// column-0 door's router carrying that door's traffic and the west cores' to the column-9 door of the same row).
+// NoC0 writers get no link term: their doors hold 2.57-2.73 cycles a request unsaturated, issue-bound (Galaxy 296670
+// m2048 tr 0, 297321 m256 tr 0). 0 when the grid does not fit px / the die rows.
+double rm_link_cycles(int64_t Mt, int64_t Nt, int64_t pcm, int64_t pcn, bool tr, double ob, bool perm,
+                      const std::vector<int>& px);
 // the column runs one datum row of a core's W-tile block splits into (amm_rm::block): W under the column map, else 1
 inline int64_t rm_runs(int64_t W, uint32_t wb) { return wb > 1 ? W : 1; }
 
