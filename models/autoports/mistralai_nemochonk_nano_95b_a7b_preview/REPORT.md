@@ -702,6 +702,15 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
     state), l1s_rs2, and l1s_cand1 (L1_SMALL with the full rc_cand set). l1s_rs1 timed out while compiling (28 min of
     cold p0 warm-up), not hung.
   - Note: with ROWINV=1, common.all_reduce takes the ROWINV path, so AR_SEMS has no effect there.
+- 06:3xZ Endgame decision (budget ends 14:20Z). The pre-checks of every opt-in change (~105 min) plus rc_cand (~50 min)
+  would not finish in time after TB (11:30Z).
+  - Batched prefill ships OPT-IN, documented under Not done. It also conflicts with AR_SEMS, and the ordered
+    all-reduce's DRAM peak in the served state is unmeasured.
+  - rc_cand is queued at 25262d06128 with SEL32 (row pieces) + SEL32_FAST + AR_SEMS=rs: api, bench, gpqa10, and 32K +
+    128K prompts through the server. Its long phase and the serving L1_SMALL log replace the separate served-memory
+    and L1_SMALL jobs.
+  - If rc_cand passes clean and sel32_pieces1 passes, these flags become defaults, and final_prefill measures that
+    config. If not, they ship opt-in.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
