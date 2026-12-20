@@ -240,9 +240,15 @@ ttnn::Tensor moe_routed_combine(
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
     const std::optional<tt::tt_metal::DataType>& dtype,
-    bool pair_lists) {
+    bool pair_lists,
+    uint32_t grid_rows) {
     return ttnn::prim::moe_routed_combine(
-        expert_output, combine_row_index, weights, dtype.value_or(tt::tt_metal::DataType::BFLOAT16), pair_lists);
+        expert_output,
+        combine_row_index,
+        weights,
+        dtype.value_or(tt::tt_metal::DataType::BFLOAT16),
+        pair_lists,
+        grid_rows);
 }
 
 ttnn::Tensor moe_routed_combine_reduce_scatter(

@@ -313,8 +313,10 @@ def test_moe_back_perf(mesh_device, device_params, rows):
     cri = index[3]
     y = layer.experts(x_a_all, index, x_tail=x_b_all)
 
-    def combine(pair_lists=False):
-        return ops.moe_routed_combine(y, cri, routing_all, dtype=ttnn.bfloat16, pair_lists=pair_lists)
+    def combine(pair_lists=False, grid_rows=0):
+        return ops.moe_routed_combine(
+            y, cri, routing_all, dtype=ttnn.bfloat16, pair_lists=pair_lists, grid_rows=grid_rows
+        )
 
     def back(l1_handover=True, pair_lists=False):
         return ops.moe_routed_combine_reduce_scatter(
@@ -345,6 +347,14 @@ def test_moe_back_perf(mesh_device, device_params, rows):
             "back_l1": digest(back(True)), "back_lists": digest(back(True, True))}  # fmt: skip
     ms_c = traced_ms(mesh_device, combine)
     ms_c_lists = traced_ms(mesh_device, lambda: combine(True))
+    # on one and two grid rows: the per-core cost (core-ms) with and without the pair lists
+    for gr in (1, 2):
+        ms_plain, ms_lists = (traced_ms(mesh_device, lambda pl=pl: combine(pl, gr)) for pl in (False, True))
+        cores = gr * mesh_device.compute_with_storage_grid_size().x
+        logger.info(
+            f"MOE COMBINE {cores} cores: {ms_plain:.3f} ms ({ms_plain * cores:.0f} core-ms), with pair lists "
+            f"{ms_lists:.3f} ms ({ms_lists * cores:.0f} core-ms)"
+        )
     ms_b = traced_ms(mesh_device, lambda: back(False))
     ms_l1 = traced_ms(mesh_device, lambda: back(True))
     ms_lists = traced_ms(mesh_device, lambda: back(True, True))
