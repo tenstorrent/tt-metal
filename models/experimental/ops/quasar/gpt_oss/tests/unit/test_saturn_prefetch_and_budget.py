@@ -1055,3 +1055,103 @@ def test_zero_sync_prefetch_uses_op_signals_without_host_sync(monkeypatch):
     # Opt-out flag cleanly disables zero-sync mode.
     monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "0")
     assert prefetch.zero_sync_enabled() is False
+
+
+def test_zero_sync_prefetch_multi_group_per_group_staging(monkeypatch):
+    """Multi-group zero-sync sparse_matmul stages each group's sliced mask row into its own slot with 0 host syncs."""
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_MASK_SLOTS", "4")
+
+    events = []
+    allocated_slots = []
+    temps = []
+
+    class _FakeBuf:
+        def __init__(self, shape, dtype, label=None):
+            self.shape = shape
+            self.dtype = dtype
+            self.label = label
+            self._alive = True
+
+        def is_allocated(self):
+            return self._alive
+
+        def deallocate(self, force=False):
+            self._alive = False
+
+    def _forbid_sync(*args, **kwargs):
+        raise AssertionError("ttnn.synchronize_device must not be called in multi-group zero-sync mode")
+
+    def _fake_from_torch(tensor, **kwargs):
+        slot = _FakeBuf(tuple(tensor.shape), kwargs.get("dtype"), label=len(allocated_slots))
+        allocated_slots.append(slot)
+        return slot
+
+    def _fake_slice(tensor, starts, ends):
+        shape = tuple(e - s for s, e in zip(starts, ends))
+        buf = _FakeBuf(shape, tensor.dtype, label=("slice", starts))
+        temps.append(buf)
+        return buf
+
+    def _fake_copy(src, dst):
+        events.append(("copy", src.label, dst.label))
+
+    def _fake_signal(dev, sig_id):
+        events.append(("signal", sig_id))
+
+    def _fake_wait(dev, sig_id, capture_into_trace=False):
+        events.append(("wait", sig_id, capture_into_trace))
+
+    def _fake_sparse_mm(a, b, *, sparsity, **kwargs):
+        events.append(("sparse_mm", a.label, sparsity.label, kwargs.get("nnz")))
+        out = _FakeBuf((1, 1, 1, 32, 32, 64), a.dtype, label=("out", sparsity.label))
+        temps.append(out)
+        return out
+
+    def _fake_concat(outs, *, dim, memory_config=None):
+        events.append(("concat", dim, [o.label for o in outs]))
+        return _FakeBuf((1, len(outs), 1, 32, 32, 64), outs[0].dtype, label="concat_out")
+
+    dev = _fake_device(2, 1, dram_x=2)
+    session = prefetch._Session(dev)
+    session.started = True
+    session.pipes = "fake_pipes"
+    session.ring_bytes = 4096
+    monkeypatch.setitem(prefetch._sessions, id(dev), session)
+
+    monkeypatch.setattr(ttnn, "synchronize_device", _forbid_sync)
+    monkeypatch.setattr(ttnn, "from_torch", _fake_from_torch)
+    monkeypatch.setattr(ttnn, "slice", _fake_slice)
+    monkeypatch.setattr(ttnn, "copy", _fake_copy)
+    monkeypatch.setattr(ttnn, "sparse_matmul", _fake_sparse_mm)
+    monkeypatch.setattr(ttnn, "concat", _fake_concat)
+    monkeypatch.setattr(ttnn.experimental, "signal_tensor_prefetcher", _fake_signal, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "queue_tensor_prefetcher_wait_for_signal", _fake_wait, raising=False)
+    monkeypatch.setattr(prefetch, "_as_grouped_weight", lambda w: w)
+    monkeypatch.setattr(prefetch, "_ensure_started", lambda d: None)
+    monkeypatch.setattr(prefetch, "_ensure_pipes", lambda d, r: "fake_pipes")
+    monkeypatch.setattr(prefetch, "_sparse_program_config", lambda c, w, per_core_m=None: c)
+    monkeypatch.setattr(prefetch, "_sparse_ring_bytes", lambda c, dt: 4096)
+    monkeypatch.setattr(prefetch, "_l1_budget", lambda d: 2 * _MIB)
+
+    act = SimpleNamespace(shape=(1, 2, 32, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    wt = SimpleNamespace(shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    mask = SimpleNamespace(shape=(1, 1, 2, 32), dtype=ttnn.bfloat16)
+    pc = SimpleNamespace(per_core_M=1, per_core_N=1, in0_block_w=2)
+
+    out = prefetch.sparse_matmul(act, wt, sparsity=mask, nnz=None, program_config=pc, dtype=ttnn.bfloat16)
+    assert out.label == "concat_out"
+    assert events == [
+        ("copy", ("slice", [0, 0, 0, 0]), 0),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", ("slice", [0, 0, 0, 0]), 0, None),
+        ("copy", ("slice", [0, 0, 1, 0]), 1),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", ("slice", [0, 1, 0, 0]), 1, None),
+        ("concat", 1, [("out", 0), ("out", 1)]),
+    ]
+    assert all(not t.is_allocated() for t in temps)
+    assert all(s.is_allocated() for s in allocated_slots)
