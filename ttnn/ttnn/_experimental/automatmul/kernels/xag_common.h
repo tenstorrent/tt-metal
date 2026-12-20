@@ -277,14 +277,28 @@ FORCE_INLINE uint64_t page_noc(uint32_t base, uint32_t page, uint8_t noc) {
 // (translated worker coordinates) give the same address on either NoC. Local traffic keeps noc_index.
 constexpr uint8_t FAB_NOC = tt::tt_fabric::edm_to_local_chip_noc;
 FORCE_INLINE uint64_t fab_page_noc(uint32_t base, uint32_t page) { return page_noc(base, page, FAB_NOC); }
-#ifdef XAG_PK4
+#if defined(XAG_PK4) || defined(XAG_PK2)
 // GCL11 (DESIGN.md 2.100): G in 4-tile super-pages (the host allocates it interleaved with 4 TB pages): page p is tile
 // p & 3 of super-page p >> 2 (bank (p >> 2) & 7, offset (p >> 5) 4 TB), so a 4-tile packet's 4 consecutive pages are one
 // contiguous write to one bank: the routers deliver it as one NoC write, not a 4-chunk scatter (a 2D hop's receiver
-// pays ~30 cycles per packet for the scatter's chunks, test_tt_fabric 297328)
-static_assert(TPP == 4, "XAG_PK4: 4-tile packets");
-FORCE_INLINE uint32_t pk_bank(uint32_t page) { return (page >> 2) & 7u; }
-FORCE_INLINE uint32_t pk_off(uint32_t base, uint32_t page) { return base + (page >> 5) * (4u * TB) + (page & 3u) * TB; }
+// pays ~30 cycles per packet for the scatter's chunks, test_tt_fabric 297328).
+// GCL12 (DESIGN.md 2.101): XAG_PK2, G in 2-tile pages (2 TB): page p is tile p & 1 of page p >> 1 (bank (p >> 1) & 7,
+// offset (p >> 4) 2 TB). Where a 4-tile packet's tiles are not consecutive pages of one row (K block % 4 != 0: the
+// packet wraps to the next row), they are two page-aligned pairs: the K block, the slice width and the row width even,
+// every packet starts at an even column, so tiles (0, 1) and (2, 3) each sit in one row at an even page: a 2-chunk
+// scatter, which a 2D hop delivers at a plain write's cost (297328: 2 x 2048 B 229.6 / 232.1 vs 4096 B 230.0 / 232.4)
+#ifdef XAG_PK4
+constexpr uint32_t PKG = 4;
+#else
+constexpr uint32_t PKG = 2;
+static_assert(W % 2 == 0 && Ktl % 2 == 0 && GS % 2 == 0 && XS % 2 == 0, "XAG_PK2: pairs never straddle a row");
+#endif
+static_assert(TPP == 4, "XAG_PK4 / XAG_PK2: 4-tile packets");
+constexpr uint32_t PKG_SH = PKG == 4 ? 2 : 1;
+FORCE_INLINE uint32_t pk_bank(uint32_t page) { return (page >> PKG_SH) & 7u; }
+FORCE_INLINE uint32_t pk_off(uint32_t base, uint32_t page) {
+    return base + (page >> (PKG_SH + 3)) * (PKG * TB) + (page & (PKG - 1)) * TB;
+}
 FORCE_INLINE uint64_t pk_page_noc(uint32_t base, uint32_t page, uint8_t noc) {
     return get_noc_addr_from_bank_id<true>(pk_bank(page), pk_off(base, page), noc);
 }

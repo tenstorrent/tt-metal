@@ -89,7 +89,9 @@ struct Spec {
     uint32_t n = N;
     bool gen = false;
     bool mc = false;  // GCL: the multicast gather (XAG_MC: FusedAG on a general group)
-    bool pk4 = false;  // GCL11 (DESIGN.md 2.100): G in 4-tile super-pages (XAG_PK4)
+    // GCL11 (DESIGN.md 2.100): G in 4-tile super-pages (XAG_PK4); GCL12 (DESIGN.md 2.101): 2 = G in 2-tile pages
+    // (XAG_PK2); 0 = G in tile pages
+    uint32_t pk = 0;
     // GCL2: G in natural K order (XAG_NAT: a weight read in place in its natural K order), the store-and-forward gather
     bool nat = false;
     // GCL3 (DESIGN.md 2.55): tiles per packet (xag_common.h TPP; 4 = XAG_TPP, else the kernels' default 2)
@@ -159,13 +161,16 @@ struct AgIo {
     uint32_t tern_a = 0, tern_b = 0;
     std::vector<uint32_t> tern_a_ct, tern_b_ct;
     // GCL11 (DESIGN.md 2.100): G is automatmul's own buffer (no caller's persistent gather buffer), so its layout is
-    // automatmul's: gather_pk4 may pack it in 4-tile super-pages
+    // automatmul's: gather_pk may pack it
     bool g_internal = false;
 };
-// GCL11 (DESIGN.md 2.100): G in 4-tile super-pages (xag_common.h XAG_PK4: every 4-tile packet one contiguous write)
-// for the multicast gather on a 2D fabric's line with 4-tile row-form packets, natural G, G automatmul's own; debug hook
-// CCL_PK4=0 (A / B)
-bool gather_pk4(const AgPlan& plan, const RingGeo& g, const AgIo& io, uint32_t Ktl, uint32_t kbw);
+// The tiles per G page of the multicast gather on a 2D fabric's line with 4-tile packets, natural G, G automatmul's own
+// (0: G in tile pages). A 2D hop's receiver delivers a packet's chunks one NoC write each, ~30 cycles per packet per hop
+// for a 4-chunk scatter, none for 2 chunks (test_tt_fabric 297328). GCL11 (DESIGN.md 2.100): 4 (xag_common.h XAG_PK4)
+// where a packet's 4 tiles are consecutive pages of one row (row form: K block % 4, Ktl % 4): one write. GCL12
+// (DESIGN.md 2.101): else 2 (XAG_PK2) where every packet's tiles are two page-aligned pairs (K block and Ktl even: a
+// packet starts at an even column, a pair never straddles a row): a 2-chunk scatter. Debug hook CCL_PK4=0 (A / B: none)
+uint32_t gather_pk(const AgPlan& plan, const RingGeo& g, const AgIo& io, uint32_t Ktl, uint32_t kbw);
 std::vector<CclLaunch> build_fused_ag(
     const WeightLayout& w, const Epilogue& epi, uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t S,
     const AgPlan& plan, const CclEnv& env, const AgIo& io);
