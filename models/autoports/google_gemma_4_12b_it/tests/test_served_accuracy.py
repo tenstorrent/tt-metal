@@ -144,6 +144,13 @@ def main():
                 pt = torch.softmax(lg.float(), -1).gather(1, tgt[:, None])[:, 0]
                 pf = dict(ref_mean=pr.mean().item(), tt_mean=pt.mean().item())
                 pf.update(ref_tail64=pr[-64:].mean().item(), tt_tail64=pt[-64:].mean().item())
+                stops = torch.tensor([1, 106, 50])  # <eos>, <turn|>, <|tool_response>: generation_config's stop ids
+                sr = torch.softmax(tail[: n - 1].float(), -1)[:, stops].sum(-1)  # rows before the forced final stop
+                st = torch.softmax(lg[: n - 1].float(), -1)[:, stops].sum(-1)
+                pf.update(ref_pstop_mean=sr.mean().item(), tt_pstop_mean=st.mean().item())
+                pf.update(ref_pstop_max=sr.max().item(), tt_pstop_max=st.max().item())
+                if os.environ.get("SA_SAVE_LOGITS"):  # TT logits of the replay rows, for per-position comparison
+                    torch.save(lg.float(), f"{os.environ['SA_SAVE_LOGITS']}_{lname.replace('/', '_')}.pt")
                 report[lname + ":p_forced"] = pf
             report[lname] = r
             print(
