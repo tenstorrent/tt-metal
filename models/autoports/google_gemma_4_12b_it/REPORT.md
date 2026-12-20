@@ -9,7 +9,7 @@ through `tt/generator_vllm.py` (`serving/serve.sh MODEL=gemma4`).
 **Release = this branch's HEAD with the defaults in `serving/serve.sh` and the README switch table.** Model code is
 that of 6fe61571c90 (96b98b62468 + exact greedy ties to the lowest vocab id in the device sampler); serving defaults
 as of f083434e3f2 (SEEDED_POLICY=auto, the plugin default). Validated: served checks at 6fe61571c90 / b3a91783432 and
-c651c24e994 (API 21/22 with the one waiver below; probe 3/4 with the long-session limit below), bench at 96b98b62468
+c651c24e994 (API 21/22 with the one waiver below; probe 3/4 with the long-session limit below); the API suite again on a frozen snapshot of the final HEAD b9f98079eb9 with the shipped serve.sh defaults: 21/22, the same waived case, bench at 96b98b62468
 (the tie rule costs <= 0.1 ms per step, measured A/B), long evals at 027c884b645 (same model code as 96b98b62468) and
 card-scored evals at c651c24e994 (model code = release; its seeded-host option does not touch the evals, which send
 no seeds).
