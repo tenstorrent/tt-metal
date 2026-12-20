@@ -1,10 +1,12 @@
-Current item: Final release audit, report and cost reconciliation | Started 2026-12-20T13:09:00Z | Next: Close at the 60 h limit | B1 32768 decode DRAM utilization: 76.779% unmarked 1797714287-3ec97591e2 (6.0827ms, 112 steps)
+Current item: Close acceptance with supplemental accuracy limits | Started 2026-12-20T13:11:33Z | Next: No queued jobs | B1 32768 decode DRAM utilization: 76.779% unmarked 1797714287-3ec97591e2 (6.0827ms, 112 steps)
 
 # NemoChonk Nano 95B A7B on QB2
 
 ## Acceptance results
 
 **22/22 pinned API tests passed in 230.69 s.** All 141 choices had visible content. No waivers or test changes. The [default chat fix](#pinned-api-acceptance) uses two native prompt tokens and preserves explicit reasoning settings.
+
+**Checkpoint verified.** After acceptance, full preflight flagged shard 1. The manifest used cache blob filenames as SHA-256 values. Independent sha256sum on all four files matched all four LFS hashes from the [pinned revision](https://huggingface.co/api/models/mistralai/NemoChonk-Nano-95B-A7B-Preview/revision/734979ee6f2e51b194a223139ce58b00f7a6dde2?blobs=true). Corrected only those four manifest digests. Standard preflight passed again. Full hashes verified separately, without repeating the full CLI. Weights, inference and checks unchanged.
 
 **173.46 tokens/s and 41.78 ms TTFT** for one user at 128 in / 128 out meets COMPLETE. All three single-user TTFT targets passed. At 32K, B1 took 6.0827 ms/step, **76.78% DRAM utilization** against a 50% goal. Sixteen users at 128 reached 910.79 tokens/s total. At 32K, 16 cold clients waited 34.88 s on average for the first token.
 
@@ -1426,24 +1428,24 @@ Targeted run 1797710991 on af075bfdaa0 took 0.0435 device h. The extended profil
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-20 13:09:01 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1890 completed attempts, including 166 nonzero exits. See entries [1–800](device_jobs.csv), 801–1600 in `device_jobs_02.csv` (local), 1601–1890 in `device_jobs_03.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-20 13:11:34 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1890 completed attempts, including 166 nonzero exits. See entries [1–800](device_jobs.csv), 801–1600 in `device_jobs_02.csv` (local), 1601–1890 in `device_jobs_03.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$3,837.3747 API-equivalent · 7,097,354,276 tokens
+$3,839.0315 API-equivalent · 7,100,828,986 tokens
 
-59.9540 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+59.9965 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 6934313750 | 6866182049 | 0 | 13490261 | 6947804011 | 3831.1369 | 235.1371 |
+| gpt-6.3-astra | 6937785429 | 6869634390 | 0 | 13493292 | 6951278721 | 3832.7937 | 235.1796 |
 | gpt-6.2-sol | 5305974 | 5099133 | 0 | 34281 | 5340255 | 1.2664 | 0.6642 |
 | gpt-6.2-astra | 2279081 | 2198614 | 0 | 10907 | 2289988 | 1.9595 | 0.0780 |
 | gpt-6-luna | 138421042 | 133773455 | 0 | 2278163 | 140699205 | 2.9416 | 12.3941 |
 | gpt-5.6-luna | 1209670 | 1027506 | 0 | 11147 | 1220817 | 0.0704 | 0.0840 |
-| Total (elapsed) | 7081529517 | 7008280757 | 0 | 15824759 | 7097354276 | 3837.3747 | 59.9540 |
+| Total (elapsed) | 7085001196 | 7011733098 | 0 | 15827790 | 7100828986 | 3839.0315 | 59.9965 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 3107561982 | 3084024126 | 0 | 4529596 | 3112091578 | 1603.0963 | 59.9540 |
+| main | 3111033661 | 3087476467 | 0 | 4532627 | 3115566288 | 1604.7532 | 59.9965 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 515381890 | 510757739 | 0 | 1031294 | 516413184 | 282.5481 | 21.6975 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
@@ -1644,7 +1646,7 @@ $3,837.3747 API-equivalent · 7,097,354,276 tokens
 | 01a2938a-43e3-7182-aabd-1787c9ef4e84 | 69369 | 61545 | 0 | 3686 | 73055 | 0.0032 | 0.0200 |
 | 01a2938b-9cc3-7981-9914-a119715b34ec | 76092 | 68365 | 0 | 648 | 76740 | 0.0018 | 0.0045 |
 | 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 59.7841 |
-| Total (elapsed) | 7081529517 | 7008280757 | 0 | 15824759 | 7097354276 | 3837.3747 | 59.9540 |
+| Total (elapsed) | 7085001196 | 7011733098 | 0 | 15827790 | 7100828986 | 3839.0315 | 59.9965 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -2909,6 +2911,8 @@ $3,837.3747 API-equivalent · 7,097,354,276 tokens
 | QB2 replay of the Atlas loop and final checks on 210 attempts | 4548789 | 4491895 | 0 | 32222 | 4581011 | 1.6461 | 0.0572 |
 | Final Atlas votes and malformed tool call comparison with FP32 | 5859932 | 5759525 | 0 | 51324 | 5911256 | 1.9891 | 0.0928 |
 | Check higher precision on the two Atlas anomalies and six fixed teachers | 4420770 | 4401683 | 0 | 4763 | 4425533 | 2.0921 | 0.0482 |
-| Combined FP32 prompt storage and GDP precision check against all eight teachers | 3486434 | 3476793 | 0 | 4310 | 3490744 | 1.6402 | 0.0617 |
-| Total (elapsed) | 7081529517 | 7008280757 | 0 | 15824759 | 7097354276 | 3837.3747 | 59.9540 |
+| Combined FP32 prompt storage and GDP precision check against all eight teachers | 3486434 | 3476793 | 0 | 4310 | 3490744 | 1.6402 | 0.0618 |
+| Final release audit, report and cost reconciliation | 3432226 | 3414262 | 0 | 2664 | 3434890 | 1.6160 | 0.0368 |
+| Verify and correct checkpoint manifest | 39453 | 38079 | 0 | 367 | 39820 | 0.0409 | 0.0056 |
+| Total (elapsed) | 7085001196 | 7011733098 | 0 | 15827790 | 7100828986 | 3839.0315 | 59.9965 |
 <!-- cost-end -->
