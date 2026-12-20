@@ -1509,12 +1509,12 @@ def test_preview_real_bound_layers(mesh_device, low_precision):
         def reference(topk):
             if not moe:
                 return ref_run()
-            core = ref_layer.mlp.moe_mlp  # fed the device run's expert choice
-            out, _ = run_with_routing(core, ref_run, topk)
-            P._magi2_moe_registry.pop(core._moe_key, None)
+            out, _ = run_with_routing(ref_layer.mlp.moe_mlp, ref_run, topk)  # fed the device run's expert choice
             return out
 
         ref_fixed, ref_online = reference(topk_fixed), reference(topk_online)
+        if moe:
+            P._magi2_moe_registry.pop(ref_layer.mlp.moe_mlp._moe_key, None)
         logger.info(
             f"BOUND LAYER {i} ({'low_precision' if low_precision else 'lossless'}, bound {bound}): fixed max vs "
             f"reference PCC {pcc(ref_fixed, fixed):.6f}, online vs reference {pcc(ref_online, online):.6f}, fixed vs "
