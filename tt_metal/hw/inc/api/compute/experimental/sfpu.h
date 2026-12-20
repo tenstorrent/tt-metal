@@ -242,6 +242,7 @@ private:
 template <typename OP, auto... IN_DFB_IDS, auto OUT_DFB_ID>
 struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
     // Set up unpacker 2, packer 1 and the SFPU for this op.
+    // The macro state is shared with other SFPU macro inits (other SrcS ops, Dest-side signbit): call init() again after any of them.
     ALWI static void init() { SFPU((Op::init())); }
 
     // The tiles unpacker 2 unpacks into SrcS: the front entry of each DFB of Unpack<>, in that order.
@@ -299,6 +300,7 @@ private:
 template <typename OP, typename DEST, auto IN_DFB_ID, auto OUT_DFB_ID>
 struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
     // Set up unpacker 2, packer 1 and the SFPU for this op.
+    // The macro state is shared with other SFPU macro inits (other SrcS ops, Dest-side signbit): call init() again after any of them.
     ALWI static void init() { SFPU((Op::init())); }
 
     // The tile unpacker 2 unpacks into SrcS: the front entry of the DFB of Unpack<>.
