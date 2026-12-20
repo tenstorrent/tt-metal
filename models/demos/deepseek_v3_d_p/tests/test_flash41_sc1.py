@@ -297,7 +297,9 @@ def test_stage_timing(mesh_device, trace, monkeypatch, tmp_path):
         runtime.release_trace()
 
 
-@pytest.mark.skipif(not os.getenv("FLASH_SC1_WORKLOAD"), reason="Select one explicit SC1 workload")
+@pytest.mark.skipif(
+    os.getenv("FLASH_SC1_WORKLOAD") in (None, "", "capacity"), reason="Select one explicit SC1 workload"
+)
 def test_stage_workload(mesh_device, trace, monkeypatch):
     """Measure turn accounting and context length separately from the golden regression."""
     from models.demos.deepseek_v3_d_p.tests.flash41.scenarios import account, plan, summarize
@@ -339,6 +341,68 @@ def test_stage_workload(mesh_device, trace, monkeypatch):
             samples=samples,
         )
         out.mkdir(parents=True, exist_ok=True)
+        (out / "workload.json").write_text(json.dumps(result, allow_nan=False) + "\n")
+    finally:
+        runtime.release_trace()
+
+
+@pytest.mark.skipif(os.getenv("FLASH_SC1_WORKLOAD") != "capacity", reason="Explicit physical capacity test")
+def test_stage_capacity(mesh_device, trace, monkeypatch, tmp_path):
+    """One physical boundary probe per context. Keep these separate from repeated prompt timing."""
+    from models.demos.deepseek_v3_d_p.tests.flash41.scenarios import account, plan, summarize
+
+    capacity, maximum = plan("limit")
+    out = Path(os.environ["FLASH_SC1_METRICS_DIR"])
+    source = Path(os.environ["DSV41_GOLDEN_CHUNK"]).parents[1] / "s524288_c2048_o0" / "metadata.json"
+    tokens = torch.tensor(json.loads(source.read_text())["token_ids"])
+    assert len(tokens) == 524288
+    prompt = tokens.repeat(2)
+    other = prompt.flip(0)
+    runtime, cache, _, _ = _prepare(mesh_device, trace, monkeypatch, capacity)
+    result = dict(capacity=capacity, trace=trace, source=source.parent.name, repeated_prompt=True)
+    try:
+        sink = _Sink()
+        runtime.set_layer_completion_sink(sink)
+        reader = _Reader(cache, tmp_path)
+
+        def final_records(slot, start, end):
+            states = {}
+            for cid, r in enumerate(RECORDS):
+                for layer in r.layers:
+                    if r.snapshot and layer >= 20:
+                        continue
+                    lo, hi = (0, 128) if r.snapshot else (start, end)
+                    raw = b"".join(reader.read(cid, layer, slot, lo, hi))
+                    values = _decode(raw, r.row_bytes == 192)
+                    assert torch.isfinite(values).all() and values.count_nonzero()
+                    states[cid, layer] = hashlib.sha256(raw).digest()
+            return states
+
+        def check(want, got):
+            changed = [key for key in want if want[key] != got.get(key)]
+            if changed:
+                pytest.fail(f"Cache changed at {changed[:10]}")
+
+        for name, requests in (("turns", plan("turns")[1]), ("resumed", plan("resumed")[1]), ("limit", maximum)):
+            records = list(account(capacity, requests))
+            payloads = [_payload(mesh_device, other if s else prompt, s, a, b, capacity) for s, a, b in requests]
+            times = []
+            for i, payload in enumerate(payloads):
+                times.append(_send(runtime, cache, sink, i, payload))
+                if (i + 1) % 16 == 0 or i + 1 == len(requests):
+                    print(f"[SC1] capacity {name} {i+1}/{len(requests)} requests, end={requests[i][2]}", flush=True)
+            result[name] = summarize(records, times)
+            (out / f"{name}-probe.json").write_text(json.dumps(result[name], allow_nan=False) + "\n")
+            if name == "turns":
+                untouched = final_records(1, 8192, 8256)
+            else:
+                check(untouched, final_records(1, 8192, 8256))
+            slot, start, end = requests[-1]
+            last = final_records(slot, start, end)
+            _send(runtime, cache, sink, len(requests), payloads[-1])
+            check(last, final_records(slot, start, end))
+            print(f"[SC1] capacity {name} repeated final records matched", flush=True)
+            _memory(mesh_device, name)
         (out / "workload.json").write_text(json.dumps(result, allow_nan=False) + "\n")
     finally:
         runtime.release_trace()

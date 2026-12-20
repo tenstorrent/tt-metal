@@ -17,13 +17,17 @@ export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" TT_METAL_HOME="$PWD" HF_HUB_
 export FLASH_SC1_REQUIRED=1 PYTHONUNBUFFERED=1 TT_METAL_TRACE_ALLOC_TRACKING=1
 if [[ $1 == workload ]]; then
     case ${FLASH_SC1_WORKLOAD:-} in
-        fresh|turns|resumed|sustained|limit) ;;
-        *) echo "Set FLASH_SC1_WORKLOAD to fresh, turns, resumed, sustained or limit" >&2; exit 2 ;;
+        fresh|turns|resumed|sustained|limit|capacity) ;;
+        *) echo "Set FLASH_SC1_WORKLOAD to fresh, turns, resumed, sustained, limit or capacity" >&2; exit 2 ;;
     esac
     test -r "$DSV41_GOLDEN_CHUNK/../../s524288_c2048_o0/metadata.json"
 fi
 tests=models/demos/deepseek_v3_d_p/tests
-item="$tests/test_flash41_sc1.py::test_stage_${1}[blackhole-mesh_device0-device_params0-${2}]"
+case_name=$1
+if [[ $1 == workload && ${FLASH_SC1_WORKLOAD:-} == capacity ]]; then
+    case_name=capacity
+fi
+item="$tests/test_flash41_sc1.py::test_stage_${case_name}[blackhole-mesh_device0-device_params0-${2}]"
 mkdir -- "$3"
 export FLASH_SC1_METRICS_DIR
 FLASH_SC1_METRICS_DIR=$(realpath "$3")
