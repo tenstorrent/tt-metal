@@ -16933,6 +16933,40 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
       (K3072 needs the pair's compute price, K1024 the 1D). Best measured state = the head for the bar; 3e540538db3 for the
       release cells (0.84 / 0.81 of tt), with the classes above open.
 
+- **TINY12 (2026-12-20, branch `tcheda/automatmul-tiny12`; tools `scratchpad/tiny12`): the BANDS scope.**
+  - **Change (234255959df, acda4c78d99; merged with the head 21054ef0b24 as e28e3e84d55).** BANDS chooses among its own plans
+    with the pricing before 2.97: a thread-local scope (`hw::BandsHeadScope`, as the fabric bit) in which `tiny_pair_on()`
+    is false (the 32-row pair, pack and duty_k) and the per-core launch and NoC1 weight link terms are 0. `Planner::plan`
+    walks the BANDS jobs in the scope (plan_others after the walk, bounded by the chosen plan's cross-mode price);
+    `estimate5` / `plan_bands` price in it. The plan the walk chooses is re-priced outside the scope (`cross_price`: the
+    same P / cs / ks / variant built afresh) on th-row tiles only (th < 32, where 2.97's terms were measured), and that
+    price is the one compared with the 1D / 2D / ROWS. `PlanC::t_bands` keeps the scope's price for the BANDS-vs-BANDS
+    comparisons outside the planner (the half-tile view, the l1s K-split tweak, the fused MLP's split). Hook BANDS_XP: 0 =
+    TINY11's pricing everywhere (picks identical to 37602c2e1ed over grid 2007), all = the re-price on 32-row tiles too.
+  - **Offline.** Grid 2007 (Galaxy): 118 moves from the head, all BANDS -> 1D (0 BANDS-internal moves; TINY11 had 200 P / cs
+    / ks and 191 variant moves). The head hooks on the branch are the head bit-identical, prices included. Gates vs
+    21054ef0b24: 0 / 332 and 0 / 498 picks move (prices only, on the tiny cells), deterministic, planning <= 0.072 s, 551
+    scorer +0.002 -> +0.004 / 0.066, krn 857 identical; collectives, cov, f2d (krn_audit_tern_f2d12), kspl / natw and the
+    tiny-1D audit (448) clean, picks identical to the head's.
+  - **Device: Galaxy ABBA 298366 (bh-glx-110-a09u14, tree acda4c78d99; every move: new (+ tt) / old (head hooks) / old /
+    new; scratchpad/tiny12/r298366).** Release cells: c_m40 K3072 60.8 us (head 78.7, tt 65.5: 0.929 of tt), K1024 85.7
+    (head 104.2, tt 101.2: 0.847). Moves: median new / old 0.883, 11 of 118 over the head (> 1.005; the passes agree to
+    0.12 % median, 0.6 % p90): the 8-row 1D at Mt 5-8 against the head's BANDS P1c2k1 / c1k1 (worst g_t8_m40_k1024_n2048
+    1.223, m40 k512 n2048 1.178, m40 k2048 n1024 1.139, m40 k3072 n16384 1.111, m64 k2048 n2048 1.072, m64 k512 n2048
+    1.053, m40 k8192 n8192 1.047, m40 k3072 n8192 1.042, m64 k4096 n2048 1.039, m40 k8192 n4096 1.010, m64 k3072 n2048
+    1.006). Not merge-ready: §4 TINY11-1 (below) is the whole remainder. tiny suite 170 / 170 on the tree.
+  - **TINY11-1 mechanism (zones, same job: z_patch.py on the JIT kernels, never --collect-noc-traces; 11 cells).** At Mt <=
+    8 the 8-row 1D runs at its in0 sender's period, not its compute's: per block the tt sender issues Mt x ibw 512 B
+    pages at 40-51 cycles each (priced in0_tt 36), waits for the last response (bar 430-900 cycles; 2.9-3.0 k where the
+    weight stream loads the doors: pcn >= 2, M 40 N 4096-8192), then multicasts (~0.8-1.0 k); the compute waits for in0
+    1.2-2.7 k cycles every block (C_WAIT0; in1 ~0.1 k). M40 K1024 N2048: sender 3.6 k cycles per block against 2.2 k of
+    compute; M64 K4096 N2048: 4.6 k against 3.3 k; M128 K1024 N4096 (Mt 16): compute 12.3 k binds, wait0 0.04 k. Offline,
+    the page issue at 50 cycles (th < 32) alone takes back 7 of the 11 overs (the pcn1 ones, N 1024-2048); the M40 pcn >= 2
+    ones need the in0 read's tail behind the weight stream. Also measured: the same M64 K4096 N2048 call on 32-row tiles
+    (1D pcn1 i8) runs 40.1 us against 60.2 on 8-row tiles (HiFi4 pair 46 cycles per 8-row tile against 64 per 32-row
+    tile): computing 8-row calls on 32-row tiles in the kernel (the in0 sender placing four 8-row pages' faces in one
+    32-row tile, the writer splitting the output back) is the larger lever at Mt >= 4, open.
+
 ## 4. Open questions and known gaps
 - **TINY10-2 (2026-12-19, §2.97): the 1D on 16-row tiles is ported but not offered (hook TINY_1D=16).** Offered, it
   moves ~250 Galaxy grid picks (16-row bf16 / bf8 / bf4, mostly ibw 4-8) with no device record of the 1D price on
