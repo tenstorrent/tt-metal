@@ -20,6 +20,14 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/assert.h"
+#if defined(PROFILE_KERNEL)
+#include "api/debug/kernel_profiler.hpp"
+// NAT23 zone stamps (device-profiler builds only): the tt in0 sender's block phases, I0T_RSV (its CB slot), I0T_BAR (the
+// read barrier after the block's issue), I0T_SEMW (the receivers' ready count), I0T_MC (multicast and flag)
+#define AMM_I0Z(n) DeviceZoneScopedN(n)
+#else
+#define AMM_I0Z(n)
+#endif
 #include "hostdevcommon/common_values.hpp"
 #include "tt_mm2d_worker_sync.hpp"
 #include "tt_mm2d_pad_tile.hpp"
@@ -282,7 +290,10 @@ void kernel_main() {
 
                         // Operand 0
                         // Common for sharded and interleaved paths
-                        dfb_in0.reserve_back(in0_block_num_tiles);
+                        {
+                            AMM_I0Z("I0T_RSV");
+                            dfb_in0.reserve_back(in0_block_num_tiles);
+                        }
 #ifndef IN0_SHARDED
 
                         uint32_t in0_write_offset = 0;
@@ -340,7 +351,10 @@ void kernel_main() {
                         in0_tensor_current_inner_dim_block_start_tile_id += in0_tensor_next_inner_dim_block_stride;
 
                         // Barrier! make sure the reads are done
-                        noc.async_read_barrier();
+                        {
+                            AMM_I0Z("I0T_BAR");
+                            noc.async_read_barrier();
+                        }
 #else
                         if constexpr (extract_shard_sub_blocks) {
                             uint32_t l1_write_addr_in0 = dfb_in0.get_write_ptr();
@@ -397,8 +411,13 @@ void kernel_main() {
                         // wait until all in0 mcast destinations have atomically incremented the in0 semaphore_addr
                         // (i.e. its value should be in0_mcast_num_dests), then reset the semaphore_addr value back to
                         // zero for the next block
-                        sender_sem.wait(in0_mcast_num_dests);
+                        {
+                            AMM_I0Z("I0T_SEMW");
+                            sender_sem.wait(in0_mcast_num_dests);
+                        }
                         sender_sem.set(0);
+                        {
+                        AMM_I0Z("I0T_MC");
 
                         // Now we have the block in the CB address, we can mcast to dests!
                         const MulticastEndpoint mcast_dst;
@@ -434,6 +453,7 @@ void kernel_main() {
                             in0_mcast_dest_noc_end_x,
                             in0_mcast_dest_noc_end_y,
                             in0_mcast_num_cores);
+                        }  // I0T_MC
 #endif  // SKIP_MCAST
 
                         // Common for sharded and interleaved paths

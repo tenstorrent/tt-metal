@@ -198,6 +198,10 @@ ones this package applies (the ops' arguments):
                       into an output_tensor in place): exercises the unfused-bias paths on plans that fuse (NAT6, tests)
   RM_ROT=0            C++ (NAT19, DESIGN.md 2.82): a row-major output's writers take the banks in the same order on
                       every core (no per-block rotation; amm_rm.h AMM_RM_NOROT): the probe's A / B only
+  2D_ILREQ=0          C++ (NAT23, DESIGN.md 2.99.3): a 2D weight read tile by tile (il, natural-order natw) priced with
+                      the strip request chain (C_REQ1_ALONE per request) instead of its issue chain (A / B only)
+  2D_RMU=A:B          C++ (NAT23 probe, DESIGN.md 2.99.3): a 2D row-major output's untilize per subblock row priced as A
+                      + B cycles per tile instead of the BANDS-measured RM_U_* constants (A / B only)
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)
@@ -261,8 +265,8 @@ KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
                    "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_RING", "PIPE_RPLANT", "PIPE_RKO", "PIPE_SKIPMM", "PIPE_FASTMM", "PIPE_PACEPOST", "PIPE_NOBLKZ", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
-                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "CCL_TR", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K", "TINY_1D",
-                   "BANDS_LCORE", "BANDS_NOC1L", "BANDS_SWAP", "TINY_KB", "BANDS_XP", "TINY_PK"})
+                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "2D_ILREQ", "2D_RMU", "CCL_TR", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K",
+                   "TINY_1D", "BANDS_LCORE", "BANDS_NOC1L", "BANDS_SWAP", "TINY_KB", "BANDS_XP", "TINY_PK"})
 
 
 def _check(names, where):
