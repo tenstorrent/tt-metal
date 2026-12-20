@@ -387,16 +387,20 @@ def test_eval_loss_weighting_custom_loss_bf16_mask_cancellation_and_edge_cases(
     )
     assert val[0] == pytest.approx((29 * 1.0 + 3 * 5.0) / 32, rel=1e-6)
 
-    # 2b) Empty and all-masked eval dataloaders return NaN; negative / mixed-sign masks raise ValueError.
+    # 2b) Empty and all-masked eval dataloaders return NaN; negative / mixed-sign / non-finite masks raise ValueError.
     assert math.isnan(_run_default_eval([], [], eval_on_end=True)[0])
     assert math.isnan(_run_default_eval([b1], [np.zeros((1, 1, 32, 1), dtype=np.float32)], eval_on_end=True)[0])
-    signed_mask = np.array([1.0, -2.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 4, 1)
-    with expect_error(ValueError, "non-negative loss_mask"):
-        _run_default_eval(
-            [_stub_batch(seq=4, mask=signed_mask)],
-            [np.array([10.0, 1.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 4, 1)],
-            eval_on_end=True,
-        )
+    for bad_mask in (
+        np.array([1.0, -2.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 4, 1),
+        np.array([np.inf, 1.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 4, 1),
+        np.array([np.nan, 0.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 4, 1),
+    ):
+        with expect_error(ValueError, "non-negative loss_mask"):
+            _run_default_eval(
+                [_stub_batch(seq=4, mask=bad_mask)],
+                [np.array([10.0, 1.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 4, 1)],
+                eval_on_end=True,
+            )
 
     # 2c) loss_mask=None weights by np.prod(input_ids.shape()), and non-callable .shape (e.g. np.ndarray) works too.
     no_mask_eval = [_stub_batch(seq=8, batch_size=2), _stub_batch(seq=8, batch_size=1)]
@@ -453,6 +457,19 @@ def test_eval_loss_weighting_custom_loss_bf16_mask_cancellation_and_edge_cases(
     assert len(neg_warns) == 1 and "-4.00" in neg_warns[0]
     # 1 validation call on step 1 + 2 __mul__ calls (one per step), NOT 2 validation calls.
     assert len(neg_calls) == 3
+
+    # A NaN training mask must still emit the normalization warning once instead of silently skipping it.
+    nan_train = _stub_batch(seq=4, mask=np.full((1, 1, 4, 1), np.nan, dtype=np.float32))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="ttml.trainers.sft_trainer"):
+        _run_default_eval(
+            [],
+            [np.ones((1, 1, 4, 1), dtype=np.float32)],
+            train_batches=[nan_train],
+            max_steps=1,
+        )
+    nan_warns = [r.getMessage() for r in caplog.records if "loss_mask sum" in r.getMessage()]
+    assert len(nan_warns) == 1 and "nan" in nan_warns[0]
 
     # 2e) Multi-device Sharding.from_tensor branch: uses global_shape (DDP) and gather() (no TP duplication).
     class _FakeAutogradTensor:

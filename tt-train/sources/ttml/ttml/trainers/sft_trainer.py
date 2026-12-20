@@ -431,11 +431,11 @@ class SFTTrainer:
             mask_np = batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer)
             B, _, T, _ = mask_np.shape
             expected = float(B * T)
-            actual = float(mask_np.sum())
+            actual = float(mask_np.sum(dtype=np.float64))
             if np.count_nonzero(mask_np):
                 self._mask_validated = True
                 # use relative tolerance to avoid BF16 precision issues
-                if abs(actual - expected) / expected > 0.01:
+                if not np.isfinite(actual) or abs(actual - expected) / expected > 0.01:
                     logger.warning(
                         "loss_mask sum (%.2f) differs from expected B*T (%d). "
                         "If you are using a custom collate function, make sure "
@@ -526,10 +526,10 @@ class SFTTrainer:
             mask = np.asarray(
                 batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer), dtype=np.float32
             )
-        if np.any(mask < 0):
+        if not np.all(np.isfinite(mask)) or np.any(mask < 0):
             raise ValueError(
-                "SFTTrainer default eval loss requires non-negative loss_mask weights; "
-                "pass compute_loss_func for signed weights"
+                "SFTTrainer default eval loss requires finite, non-negative loss_mask weights; "
+                "pass compute_loss_func for signed or custom weights"
             )
         batch_tokens = int(np.count_nonzero(mask))
         if batch_tokens == 0:
