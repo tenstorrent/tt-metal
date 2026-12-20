@@ -113,6 +113,7 @@ DB_SCHEMA = [
     Column("k", "int64", True, "configuration"),
     Column("k_dimm", "int64", True, "configuration"),
     Column("l1_acc", "string", True, "configuration"),
+    Column("l1_acc_dst", "string", True, "configuration"),
     Column("lsb_row_major", "bool", True, "configuration"),
     Column("math_fidelity", "string", True, "configuration"),
     Column("math_transpose_faces", "string", True, "configuration"),
