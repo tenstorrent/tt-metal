@@ -3708,6 +3708,8 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {
             "perf_transpose_dest_quasar": "perf_transpose_dest_quasar"
         },
+        # A baseline without the column ran every config as one transpose_tile per tile.
+        "column_defaults": {"transpose_block": False},
     },
     "perf_unary_broadcast_quasar": {
         "version": 5,

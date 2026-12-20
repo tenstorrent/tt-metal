@@ -60,13 +60,20 @@ from helpers.utils import passed_test, result_tensor
 TILE_DIMENSIONS = [32, 32]
 
 
+# The test kernel has no transpose_block call shape: it builds the same code for every node. While this is
+# False the block nodes skip and TRANSPOSE_BLOCK is recorded in the perf report without reaching the kernel.
+KERNEL_READS_TRANSPOSE_BLOCK = False
+
+
 @dataclass
 class TRANSPOSE_BLOCK(TemplateParameter):
-    """One transpose_block call per DEST section instead of transpose_tile per tile."""
+    """Selects the transpose_block call shape (one Dest loan per DEST section) over one transpose_tile per tile."""
 
     transpose_block: bool = False
 
     def convert_to_cpp(self) -> str:
+        if not KERNEL_READS_TRANSPOSE_BLOCK:
+            return ""
         return f"constexpr bool TRANSPOSE_BLOCK = {str(self.transpose_block).lower()};"
 
 
@@ -243,6 +250,11 @@ def run_transpose_dest(
     perf_report=None,
     transpose_block=False,
 ):
+    if transpose_block and not KERNEL_READS_TRANSPOSE_BLOCK:
+        pytest.skip(
+            "the test kernel has no transpose_block call shape; "
+            "this node would build and time the transpose_tile kernel"
+        )
     data_copy_type = DataCopyType.A2D
     tile_rows, tile_cols = TILE_DIMENSIONS
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(
