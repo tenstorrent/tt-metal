@@ -954,8 +954,10 @@ bool rapcm_enabled() {
 // C_REQ1_ALONE per request (the strip-row request's in-situ time, W8). Measured (Galaxy 298223, q27_o_p512 natw
 // ibw 16, zones I1_RSV -> I1_BAR): 8.67-9.13 k cycles a block for 224 tile reads (37.9 a request past C_ISS1_BLK),
 // the barrier after it 0.38-0.74 k (L1); the strip chain priced 12.6 k. Debug hook 2D_ILREQ=0: the strip chain
-// (nreq x in1_req_us) and the strip issue (C_ISS1_REQ), as before (A / B only). Read once per debug::set
-// generation, per thread.
+// (nreq x in1_req_us) and the strip issue (C_ISS1_REQ), as before (A / B only). Only the measured loop (In1Pre::il_iss):
+// not an [N, K] weight's column walk (AMM_IN1_COLREAD) nor the fabric bit's transposed read (In1Pre::sp, AMM_RD1's
+// <= 1 KiB pieces through amm_read_acc), each its own loop, not measured. Read once per debug::set generation, per
+// thread.
 bool ilreq_enabled() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = true;
@@ -1318,8 +1320,11 @@ struct In1Pre {
     }
     // the widest reader's requests one after another (req_us each); FAB: each extra piece its plain issue
     // (RD1_WS_PLAIN) and the channel residual req_us carries beyond C_REQ1_ALONE
+    // NAT23: the measured loop only: the natural-order TensorAccessor tile read (not an [N, K] weight's column walk,
+    // AMM_IN1_COLREAD, nor FAB's AMM_RD1 pieces: both unmeasured)
+    bool il_iss() const { return il && !trb && !sp && ilreq_enabled(); }
     double chain_us(double f, double req_us) const {
-        if (il && ilreq_enabled()) {  // NAT23: the tile reads' issue chain (FAB: with its extra pieces)
+        if (il_iss()) {  // NAT23: the tile reads' issue chain
             return iss_cyc() / (f * 1e3);
         }
         if (!sp) {
@@ -1335,7 +1340,7 @@ struct In1Pre {
     // the in1 sender RISC's issue per block (C_ISS1_BLK + C_ISS1_REQ per request; FAB: RD1_WS_PLAIN per extra piece)
     double iss_cyc() const {
         // NAT23: an il reader's request is the stock TensorAccessor tile read (noc::c_iss("in0_tt"))
-        const double rq = (il && ilreq_enabled()) ? noc::c_iss("in0_tt") : C::C_ISS1_REQ;
+        const double rq = il_iss() ? noc::c_iss("in0_tt") : C::C_ISS1_REQ;
         if (!sp) {
             return C::C_ISS1_BLK + double(s.nreq_max) * rq;
         }
