@@ -7,7 +7,6 @@
 #include "ckernel_buf_desc.h"
 #include "llk_unpack_common_api.h"
 #include "llk_unpack_unary_broadcast_operands.h"
-#include "llk_unpack_unary_broadcast_operands_to_dest.h"
 #include "llk_unpack_unary_operand.h"
 #include "llk_unpack_unary_operand_to_dest.h"
 #include "tensor_shape.h"
@@ -105,7 +104,8 @@ inline void llk_unpack_A_init_route(
                     (static_cast<DataFormat>(unpack_dst_format[operand_id]) == DataFormat::Float32 ||
                      static_cast<DataFormat>(unpack_dst_format[operand_id]) == DataFormat::Int32) == DST_ACCUM_MODE,
                     "Quasar unpack-to-dest broadcast operand width must match the DEST width");
-                _llk_unpack_unary_broadcast_operands_to_dest_init_<BType>(bfd_id, tensor_shape);
+                // A plain unpack to dest: the math broadcast reads the rows it needs from the full tile.
+                _llk_unpack_unary_operand_to_dest_init_(bfd_id, tensor_shape);
             } else {
                 // The SrcB broadcast LLK takes the TensorShape; it asserts the shapes it does not support (COL).
                 _llk_unpack_unary_broadcast_operands_init_<BType, DST_ACCUM_MODE, acc_to_dest>(
@@ -211,7 +211,7 @@ inline void llk_unpack_A_route(
             dst_tile_index < dest_section_rows / _llk_unpack_to_dest_tile_rows_(tensor_shape),
             "unpack-to-dest broadcast: dst_tile_index exceeds the DEST section capacity for this sync mode, DEST "
             "width and tile shape");
-        _llk_unpack_unary_broadcast_operands_to_dest_tile_(l1_tile_idx, dst_tile_index, tensor_shape);
+        _llk_unpack_unary_operand_to_dest_tile_(l1_tile_idx, dst_tile_index, tensor_shape);
         llk_unpack_set_srcb_dummy_valid();
     } else {
         _llk_unpack_unary_broadcast_operands_(l1_tile_idx, tensor_shape);
@@ -226,7 +226,7 @@ inline void llk_unpack_A_route(
  * Without broadcast, `unpack_to_dest` selects the destination regardless of the operand format. When true,
  * calls `_llk_unpack_unary_operand_to_dest_tile_`, which does not synchronize on its own. The caller must use
  * tile_regs_borrow and tile_regs_return to borrow the lender's section. All copies within that loan use the
- * same section base. With broadcast it calls `_llk_unpack_unary_broadcast_operands_to_dest_tile_` under the same
+ * same section base. With broadcast it calls `_llk_unpack_unary_operand_to_dest_tile_` under the same
  * borrow requirement. When false, calls `_llk_unpack_unary_operand_` on UNP_A (UNP_B with broadcast).
  *
  * @tparam BType: Broadcast type; BroadcastType::NONE selects the plain unary path
@@ -319,7 +319,7 @@ inline void llk_unpack_A_block_route(
                     dst_tile_index < dest_section_rows / _llk_unpack_to_dest_tile_rows_(tensor_shape),
                     "unpack-to-dest broadcast: start_dst_tile_index + ntiles exceeds the DEST section capacity for "
                     "this sync mode, DEST width and tile shape");
-                _llk_unpack_unary_broadcast_operands_to_dest_tile_(l1_tile_idx, dst_tile_index, tensor_shape);
+                _llk_unpack_unary_operand_to_dest_tile_(l1_tile_idx, dst_tile_index, tensor_shape);
                 llk_unpack_set_srcb_dummy_valid();
             } else {
                 _llk_unpack_unary_broadcast_operands_(l1_tile_idx, tensor_shape);
@@ -365,6 +365,43 @@ inline void llk_unpack_A_block(
         }
     }
     llk_unpack_A_block_route<BType, acc_to_dest, binary_reuse_dest, false>(
+        operand, start_tile_index, ntiles, start_dst_tile_index);
+}
+
+/**
+ * @brief Explicit unpack-to-dest init (no broadcast, no transpose): the operand always goes through UNP_DEST.
+ *
+ * Unlike llk_unpack_A_init with `unpack_to_dest = true`, there is no fallback to SrcA: the operand must fit the DEST
+ * width. Pair with llk_unpack_A_to_dest / llk_unpack_A_to_dest_block; the caller borrows the Dest section with
+ * tile_regs_borrow<..., DstClient::UNPACK> around them. A broadcast or transpose of the data is a separate math-only
+ * step on Dest (llk_math_broadcast_dest, llk_math_transpose_dest).
+ *
+ * @param operand: The input operand logical dataflow buffer / CB id
+ */
+inline void llk_unpack_A_to_dest_init(const std::uint32_t operand) {
+    LLK_ASSERT(
+        operand_fits_unpack_to_dest<false>(get_operand_id(operand)),
+        "llk_unpack_A_to_dest_init: operand width does not match the DEST width, it cannot be unpacked to DEST");
+    llk_unpack_A_init_route<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, true>(
+        0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, operand);
+}
+
+/** @brief Explicit unpack-to-dest of one tile into DEST tile dst_tile_index of the borrowed section. See
+ * llk_unpack_A for the index rules and llk_unpack_A_to_dest_init for the pairing. */
+inline void llk_unpack_A_to_dest(
+    const std::uint32_t operand, const std::uint32_t tile_index, const std::uint32_t dst_tile_index = 0) {
+    llk_unpack_A_route<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, true>(
+        operand, tile_index, dst_tile_index);
+}
+
+/** @brief Explicit unpack-to-dest of `ntiles` consecutive tiles into consecutive DEST tiles of the borrowed section.
+ * See llk_unpack_A_block for the index rules and llk_unpack_A_to_dest_init for the pairing. */
+inline void llk_unpack_A_to_dest_block(
+    const std::uint32_t operand,
+    const std::uint32_t start_tile_index,
+    const std::uint32_t ntiles,
+    const std::uint32_t start_dst_tile_index = 0) {
+    llk_unpack_A_block_route<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, true>(
         operand, start_tile_index, ntiles, start_dst_tile_index);
 }
 

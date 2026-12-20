@@ -99,6 +99,7 @@ MATH_FUNCTIONS = (
     "_llk_math_eltwise_unary_datacopy_init_",
     "eltwise_unary_configure_mop",
     "_llk_math_eltwise_unary_broadcast_init_",
+    "_llk_math_broadcast_dest_init_",
     "_llk_math_matmul_init_",
 )
 

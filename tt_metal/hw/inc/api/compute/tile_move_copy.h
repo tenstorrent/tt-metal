@@ -59,11 +59,9 @@ ALWI void copy_init(
     LLK_ASSERT(transpose_within_16x16_face == false, "Transpose within face not supported on Quasar");
     LLK_ASSERT(transpose == 0, "Transpose not supported on Quasar");
 #endif
+#ifndef ARCH_QUASAR
     UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         transpose, transpose_within_16x16_face, cbid)));
-    // 4th template arg is arch-divergent (unpack_to_dest on Quasar, is_int_fpu_en on WH/BH); keep it
-    // arch-specific so WH/BH don't wrongly enable the integer-FPU datacopy MOP.
-#ifndef ARCH_QUASAR
     MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(cbid)));
     // Src zero-substitution flag, chosen by source format: preserve (keep) bf16 -0.0 and 16b integer
     // datums (drop-in for the eltwise-unary short init and the plain-copy path), but flush fp8
@@ -71,11 +69,10 @@ ALWI void copy_init(
     // config: records no format-reconfig diff, so single-SrcA reconfig tracking is unchanged. Not on Quasar.
     MATH((ckernel::math::_configure_copy_zero_flag_state_(get_operand_dst_format(cbid))));
 #else
-    MATH((llk_math_eltwise_unary_datacopy_init<
-          DataCopyType::A2D,
-          is_fp32_dest_acc_en,
-          BroadcastType::NONE,
-          UnpackToDestEn>(cbid)));
+    // Quasar copy_tile always goes through SrcA; unpacking to Dest is copy_init_to_dest / copy_tile_to_dest.
+    UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, false /*unpack_to_dest*/>(
+        transpose, transpose_within_16x16_face, cbid)));
+    MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(cbid)));
 #endif
 }
 // clang-format off
@@ -117,8 +114,8 @@ ALWI void dummy_unpack(std::uint32_t cb_id) { UNPACK((llk_unpack_dummy(cb_id)));
  * up to index n-1 (in a FIFO order). The DST register buffer must be in acquired state via
  * acquire_dst call. This call is blocking and is only available on the compute
  * engine.
- * On Quasar with UnpackToDestEn, call tile_regs_borrow<FROM, DstClient::UNPACK>() before copying
- * and tile_regs_return<FROM, DstClient::UNPACK>() afterward. FROM must own the Dest section.
+ * On Quasar this always goes through SrcA, whatever UnpackToDestEn is; to unpack straight into Dest use
+ * copy_init_to_dest + copy_tile_to_dest.
  *
  * Return value: None
  *
@@ -134,10 +131,18 @@ ALWI void copy_tile(std::uint32_t in_cb_id, std::uint32_t in_tile_index, std::ui
 #ifndef ARCH_QUASAR
     LLK_SAN_FUNCTION();
 #endif
+#ifndef ARCH_QUASAR
     UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         in_cb_id, in_tile_index, dst_tile_index)));
     MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, UnpackToDestEn>(
         dst_tile_index, in_cb_id)));
+#else
+    // Quasar copy_tile always goes through SrcA; unpacking to Dest is copy_tile_to_dest.
+    UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, false /*unpack_to_dest*/>(
+        in_cb_id, in_tile_index, dst_tile_index)));
+    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(
+        dst_tile_index, in_cb_id)));
+#endif
 }
 
 // clang-format off
@@ -149,7 +154,7 @@ ALWI void copy_tile(std::uint32_t in_cb_id, std::uint32_t in_tile_index, std::ui
  * state via *acquire_dst* call, and `cb_wait_front(n)` must have made at least
  * `start_in_tile_index + ntiles` tiles available in the input CB. This call is blocking and is only
  * available on the compute engine.
- * On Quasar, unpacking directly to Dest requires a loan, just like copy_tile.
+ * On Quasar this always goes through SrcA, like copy_tile; to unpack straight into Dest use copy_block_to_dest.
  *
  * NOTE: In the future the blocking must be folded further into a hardware MOP / REPLAY buffer (as
  * is being done for Quasar) inside llk-lib, so the whole block issues as a single packed op, without
@@ -175,6 +180,7 @@ ALWI void copy_block(
 #ifndef ARCH_QUASAR
     LLK_SAN_FUNCTION();
 #endif
+#ifndef ARCH_QUASAR
     UNPACK((llk_unpack_A_block<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         in_cb_id, start_in_tile_index, ntiles, start_dst_tile_index)));
     MATH((llk_math_eltwise_unary_datacopy_block<
@@ -182,6 +188,72 @@ ALWI void copy_block(
           is_fp32_dest_acc_en,
           BroadcastType::NONE,
           UnpackToDestEn>(start_dst_tile_index, ntiles, in_cb_id)));
+#else
+    // Quasar copy_block always goes through SrcA; unpacking to Dest is copy_block_to_dest.
+    UNPACK((llk_unpack_A_block<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, false /*unpack_to_dest*/>(
+        in_cb_id, start_in_tile_index, ntiles, start_dst_tile_index)));
+    MATH((llk_math_eltwise_unary_datacopy_block<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(
+        start_dst_tile_index, ntiles, in_cb_id)));
+#endif
 }
+
+#ifdef ARCH_QUASAR
+// clang-format off
+/**
+ * Explicit unpack-to-dest copy (Quasar only): the operand always goes through UNP_DEST, there is no fallback to SrcA.
+ * Paired init for copy_tile_to_dest / copy_block_to_dest; the operand width must match the DEST width and the kernel
+ * must have UnpackToDestEn. Math, transpose and broadcast of the data are separate calls on Dest
+ * (transpose_dest, broadcast_dest_tile / broadcast_dest_block). compute_kernel_hw_startup must have run once.
+ *
+ * | Argument | Description                                       | Type     | Valid Range | Required |
+ * |----------|---------------------------------------------------|----------|-------------|----------|
+ * | cbid     | The identifier of the input circular buffer (CB)  | uint32_t | 0 to 31     | True     |
+ */
+// clang-format on
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void copy_init_to_dest(std::uint32_t cbid) {
+    LLK_ASSERT(UnpackToDestEn, "copy_init_to_dest requires unpack-to-dest to be enabled");
+    UNPACK((llk_unpack_A_to_dest_init(cbid)));
+    MATH((llk_math_eltwise_unary_datacopy_to_dest_init<is_fp32_dest_acc_en>(cbid)));
+}
+
+// clang-format off
+/**
+ * Unpacks one tile from the CB straight into DST[dst_tile_index] (Quasar only). The caller must borrow the Dest
+ * section: tile_regs_borrow<FROM, DstClient::UNPACK>() before and tile_regs_return<FROM, DstClient::UNPACK>() after
+ * the copies. Pair with copy_init_to_dest.
+ *
+ * | Argument       | Description                                       | Type     | Valid Range                          | Required |
+ * |----------------|---------------------------------------------------|----------|--------------------------------------|----------|
+ * | in_cb_id       | The identifier of the source circular buffer (CB) | uint32_t | 0 to 31                              | True     |
+ * | in_tile_index  | The index of the tile to copy from the input CB   | uint32_t | Must be less than the size of the CB | True     |
+ * | dst_tile_index | The index of the tile in the DST register         | uint32_t | Within the Dest section capacity     | True     |
+ */
+// clang-format on
+ALWI void copy_tile_to_dest(std::uint32_t in_cb_id, std::uint32_t in_tile_index, std::uint32_t dst_tile_index) {
+    UNPACK((llk_unpack_A_to_dest(in_cb_id, in_tile_index, dst_tile_index)));
+}
+
+// clang-format off
+/**
+ * Unpacks `ntiles` consecutive tiles from the CB straight into consecutive DST tiles (Quasar only). Same borrow
+ * requirement and init as copy_tile_to_dest.
+ *
+ * | Argument             | Description                                            | Type     | Valid Range                                         | Required |
+ * |----------------------|--------------------------------------------------------|----------|-----------------------------------------------------|----------|
+ * | in_cb_id             | The identifier of the source circular buffer (CB)      | uint32_t | 0 to 31                                             | True     |
+ * | start_in_tile_index  | The index of the first tile to copy from the input CB  | uint32_t | Must be less than the size of the CB                | True     |
+ * | start_dst_tile_index | The index of the first destination tile in DST         | uint32_t | start_dst_tile_index + ntiles <= Dest section size  | True     |
+ * | ntiles               | The number of consecutive tiles to copy                | uint32_t | N/A                                                 | True     |
+ */
+// clang-format on
+ALWI void copy_block_to_dest(
+    std::uint32_t in_cb_id,
+    std::uint32_t start_in_tile_index,
+    std::uint32_t start_dst_tile_index,
+    std::uint32_t ntiles) {
+    UNPACK((llk_unpack_A_to_dest_block(in_cb_id, start_in_tile_index, ntiles, start_dst_tile_index)));
+}
+#endif  // ARCH_QUASAR
 
 }  // namespace ckernel

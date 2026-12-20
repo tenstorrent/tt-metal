@@ -82,12 +82,13 @@ ALWI void unary_bcast_init(uint32_t icb) {
 #endif
 #else
 #if defined(TRISC_UNPACK) || defined(TRISC_MATH)
-    // With UnpackToDestEn, operands that fit DEST (32-bit on a 32-bit DEST, 16-bit on a 16-bit one) broadcast from
-    // DEST; the rest broadcast from SrcB (B2D).
-    UNPACK((llk_unpack_A_init<bcast_type, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
-        false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
-    MATH((
-        llk_math_eltwise_unary_datacopy_init<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type, UnpackToDestEn>(icb)));
+    // Always broadcasts from SrcB (B2D). A broadcast in place on Dest is copy_init_to_dest + broadcast_dest_init.
+    UNPACK((llk_unpack_A_init<
+            bcast_type,
+            false /*acc_to_dest*/,
+            EltwiseBinaryReuseDestType::NONE,
+            false /*unpack_to_dest*/>(false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
+    MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type>(icb)));
 #endif
 #endif
 }
@@ -117,23 +118,11 @@ ALWI void unary_bcast(uint32_t icb, uint32_t in_tile_index, uint32_t dst_tile_in
 #endif
 #else
 #if defined(TRISC_UNPACK) || defined(TRISC_MATH)
-    // Broadcast mode is fixed in unary_bcast_init. A DEST operand is unpacked under a loan from MATH and broadcast by
-    // math after the return. An operand that does not fit DEST goes through SrcB and takes no loan: ROW and COL post
-    // four SrcB faces per tile, so the unpacker needs math to drain SrcB before it can finish, and math only does that
-    // after the return. The fit check is the one llk_unpack_A and llk_math_eltwise_unary_datacopy use to pick the
-    // route.
-    const bool from_dest =
-        UnpackToDestEn && operand_fits_unpack_to_dest<(bcast_type != BroadcastType::NONE)>(get_operand_id(icb));
-    if (from_dest) {
-        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-    }
-    UNPACK((llk_unpack_A<bcast_type, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+    // Broadcast mode is fixed in unary_bcast_init. Always through SrcB, so no Dest loan. A broadcast in place on Dest
+    // is copy_tile_to_dest + broadcast_dest_tile.
+    UNPACK((llk_unpack_A<bcast_type, false, EltwiseBinaryReuseDestType::NONE, false /*unpack_to_dest*/>(
         icb, in_tile_index, dst_tile_index)));
-    if (from_dest) {
-        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-    }
-    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type, UnpackToDestEn>(
-        dst_tile_index, icb)));
+    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type>(dst_tile_index, icb)));
 #endif
 #endif
 }
@@ -157,11 +146,75 @@ ALWI void unary_bcast_uninit(uint32_t icb) {
 #endif
 #else
     UNPACK((llk_unpack_A_uninit<bcast_type>()));
-    // Quasar's llk_math_eltwise_unary_datacopy_uninit is a no-op for both unpack_to_dest values,
-    // so no runtime dispatch on dst format is needed here.
+    // Quasar's llk_math_eltwise_unary_datacopy_uninit is a no-op, so no runtime dispatch on dst format is needed here.
     MATH((llk_math_eltwise_unary_datacopy_uninit<bcast_type>()));
 #endif
 }
+
+#ifdef ARCH_QUASAR
+// clang-format off
+/**
+ * Broadcast in place on Dest (Quasar only), math only: the unary broadcast without its own unpack. The tiles are first
+ * put in Dest by the caller with copy_init_to_dest + copy_tile_to_dest / copy_block_to_dest under one
+ * tile_regs_borrow<FROM, DstClient::UNPACK> / tile_regs_return pair. Then broadcast_dest_init + broadcast_dest_tile /
+ * broadcast_dest_block broadcast the data already in Dest, with the broadcast source rows of each tile taken from
+ * Dest: ROW = row 0, COL = column 0, SCALAR = element [0,0]. The operand width must match the DEST width (32-bit
+ * operand with a 32-bit DEST), like the unpack-to-dest route of unary_bcast.
+ *
+ *     copy_init_to_dest(icb);
+ *     tile_regs_acquire();
+ *     tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+ *     copy_block_to_dest(icb, 0, 0, n);
+ *     tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+ *     broadcast_dest_init<BroadcastType::ROW>(icb);
+ *     broadcast_dest_block<BroadcastType::ROW>(0, n);
+ *     tile_regs_commit();
+ *
+ * | Argument | Description                                                  | Type     | Valid Range | Required |
+ * |----------|--------------------------------------------------------------|----------|-------------|----------|
+ * | icb      | The CB the tiles were unpacked from (format and tile shape)  | uint32_t | 0 to 31     | True     |
+ */
+// clang-format on
+template <BroadcastType bcast_type, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void broadcast_dest_init(uint32_t icb) {
+    static_assert(bcast_type != BroadcastType::NONE, "broadcast_dest_init: BroadcastType::NONE is not a broadcast");
+    MATH((llk_math_broadcast_dest_init<bcast_type, is_fp32_dest_acc_en>(icb)));
+}
+
+// clang-format off
+/**
+ * Broadcasts the tile at DST[dst_tile_index] in place. The tile must already be in Dest and the borrow returned (see
+ * broadcast_dest_init). The unpack thread only issues the dummy SrcB valid flag that math's MOVD2B waits on.
+ *
+ * | Argument       | Description                              | Type     | Valid Range                                    | Required |
+ * |----------------|------------------------------------------|----------|------------------------------------------------|----------|
+ * | dst_tile_index | The index of the tile in the DST register | uint32_t | Must be less than the acquired size of DST REG | True     |
+ */
+// clang-format on
+template <BroadcastType bcast_type>
+ALWI void broadcast_dest_tile(uint32_t dst_tile_index) {
+    UNPACK((llk_unpack_set_srcb_dummy_valid()));
+    MATH((llk_math_broadcast_dest(dst_tile_index)));
+}
+
+// clang-format off
+/**
+ * Broadcasts `ntiles` consecutive tiles in place, DST[start_dst_tile_index ... start_dst_tile_index + ntiles - 1].
+ * Same requirements as broadcast_dest_tile.
+ *
+ * | Argument             | Description                                  | Type     | Valid Range                                        | Required |
+ * |----------------------|----------------------------------------------|----------|----------------------------------------------------|----------|
+ * | start_dst_tile_index | The index of the first tile in the DST register | uint32_t | start_dst_tile_index + ntiles <= acquired DST size | True     |
+ * | ntiles               | The number of consecutive tiles to broadcast | uint32_t | N/A                                                | True     |
+ */
+// clang-format on
+template <BroadcastType bcast_type>
+ALWI void broadcast_dest_block(uint32_t start_dst_tile_index, uint32_t ntiles) {
+    for (uint32_t i = 0; i < ntiles; ++i) {
+        broadcast_dest_tile<bcast_type>(start_dst_tile_index + i);
+    }
+}
+#endif  // ARCH_QUASAR
 
 /**
  * Shorthand template instantiation of sub_tiles_bcast.

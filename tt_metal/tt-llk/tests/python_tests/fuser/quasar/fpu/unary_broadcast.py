@@ -39,7 +39,7 @@ class UnaryBroadcastFpu(Fpu):
             config, compute_unit, cfg_type="AluCfgType::DEFAULT"
         ) + (
             f"// Operation {stage}: Unary Broadcast FPU\n"
-            f"_llk_math_eltwise_unary_broadcast_init_<{broadcast_type}, {en_32bit_dest}, false>"
+            f"_llk_math_eltwise_unary_broadcast_init_<{broadcast_type}, {en_32bit_dest}>"
             f"({tensor_shape});\n"
         )
 

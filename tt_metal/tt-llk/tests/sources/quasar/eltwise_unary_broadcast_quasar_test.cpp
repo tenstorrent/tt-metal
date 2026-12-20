@@ -20,7 +20,7 @@
 #include "llk_math_common.h"
 #include "llk_unpack_common.h"
 #include "llk_unpack_unary_broadcast_operands.h"
-#include "llk_unpack_unary_broadcast_operands_to_dest.h"
+#include "llk_unpack_unary_operand_to_dest.h"
 #include "params.h"
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -76,7 +76,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (unpack_to_dest)
         {
             _llk_unpack_dest_init_();
-            _llk_unpack_unary_broadcast_operands_to_dest_init_<BROADCAST_TYPE>(bfd_unpack, tensor_shape);
+            _llk_unpack_unary_operand_to_dest_init_(bfd_unpack, tensor_shape);
         }
         else
         {
@@ -125,7 +125,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     // One section: tile t of the block at DEST tile t, then the dest-dvalid hand-off to math.
                     for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
                     {
-                        _llk_unpack_unary_broadcast_operands_to_dest_tile_((block * tiles_in_block) + tile, tile, tensor_shape);
+                        _llk_unpack_unary_operand_to_dest_tile_((block * tiles_in_block) + tile, tile, tensor_shape);
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
@@ -160,6 +160,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #ifdef LLK_TRISC_MATH
 
+#include "llk_math_broadcast_dest.h"
 #include "llk_math_common.h"
 #include "llk_math_unary_broadcast.h"
 #include "params.h"
@@ -214,7 +215,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
         }
-        _llk_math_eltwise_unary_broadcast_init_<BROADCAST_TYPE, is_fp32_dest_acc_en, unpack_to_dest>(tensor_shape, math_format);
+        if constexpr (unpack_to_dest)
+        {
+            _llk_math_broadcast_dest_init_<BROADCAST_TYPE, is_fp32_dest_acc_en>(tensor_shape);
+        }
+        else
+        {
+            _llk_math_eltwise_unary_broadcast_init_<BROADCAST_TYPE, is_fp32_dest_acc_en>(tensor_shape, math_format);
+        }
 
         PROFILER_SYNC();
     }
@@ -256,7 +264,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
                     {
-                        _llk_math_eltwise_unary_broadcast_(tile);
+                        if constexpr (unpack_to_dest)
+                        {
+                            _llk_math_broadcast_dest_(tile);
+                        }
+                        else
+                        {
+                            _llk_math_eltwise_unary_broadcast_(tile);
+                        }
                     }
                 }
             }
@@ -269,7 +284,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
                     {
-                        _llk_math_eltwise_unary_broadcast_(tile);
+                        if constexpr (unpack_to_dest)
+                        {
+                            _llk_math_broadcast_dest_(tile);
+                        }
+                        else
+                        {
+                            _llk_math_eltwise_unary_broadcast_(tile);
+                        }
                     }
                     _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
                 }

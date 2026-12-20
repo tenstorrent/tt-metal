@@ -68,11 +68,12 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
     UNPACK((
         llk_unpack_A_init<BroadcastType::NONE, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
             false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
-    MATH((llk_math_eltwise_unary_datacopy_init<
-          DataCopyType::A2D,
-          is_fp32_dest_acc_en,
-          BroadcastType::NONE,
-          UnpackToDestEn>(icb)));
+    // Same fit check llk_unpack_A_init uses to pick the route: an operand that fits DEST skips the SrcA datacopy.
+    if (UnpackToDestEn && operand_fits_unpack_to_dest<false>(get_operand_id(icb))) {
+        MATH((llk_math_eltwise_unary_datacopy_to_dest_init<is_fp32_dest_acc_en>(icb)));
+    } else {
+        MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(icb)));
+    }
 #endif
     pack_untilize_dest_init_impl<
         block_ct_dim,
@@ -273,11 +274,11 @@ ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb,
                     false /*acc_to_dest*/,
                     EltwiseBinaryReuseDestType::NONE,
                     UnpackToDestEn>(icb, c, c /*dst_tile_index*/)));
-            MATH((llk_math_eltwise_unary_datacopy<
-                  DataCopyType::A2D,
-                  is_fp32_dest_acc_en,
-                  BroadcastType::NONE,
-                  UnpackToDestEn>(c, icb)));
+            // An operand unpacked to DEST needs no math here; the others copy through SrcA.
+            if (!(UnpackToDestEn && operand_fits_unpack_to_dest<false>(get_operand_id(icb)))) {
+                MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(
+                    c, icb)));
+            }
 #endif
         }
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
