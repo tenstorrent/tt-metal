@@ -1,4 +1,4 @@
-Current item: verify paired B1 transfers and prepare an opt-in HTTP comparison | started 2026-12-20 13:58:24 UTC | next: 22 API cases and full accepted sessions | latest B1 32768 DRAM utilization: 38.55% unicast at 0571feef093, 37.50% served at 70c002d4a37
+Current item: serve both B1 changes with API, speed, concurrency and cache checks | started 2026-12-20 14:01:57 UTC | next: HTTP teacher comparison on the evaluation configuration | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2941,3 +2941,5 @@ The e387119dc87 control passed all five widths, restored rows and every suffix w
 ### Served B1 transfer comparison
 
 The public evaluation runs and primary sweep use the unchanged serving schedule. For a paired performance test enable the two transfer changes only on the one-row decoder bucket with `INKLING_B1_TRANSFER_PROBE=1`. Leave the launch defaults, multirow traces, prefill and all numeric choices unchanged. The observed 1.01 ms device opportunity predicts about 83 tokens/s at 128 and 68 at 32K if the host gap stays constant. No TTFT benefit expected. Estimated .05 h integration and .28 h to repeat the full TTI suite, 128/128, one-user cold lengths and the accepted sessions. Compare every output in the concurrency suite to the passing 70c002d4a37 generator and HTTP results. The full evaluation recipe and 1M measurements remain tied to the original default.
+
+**Combined device test.** 0571feef093. 14.7649 ms, 40.00% at B1 with 32K. Gain .9914 ms against 1.008 expected. Attention plus output fell to 4.651 ms and routing plus experts to 4.637 ms. At B1 with 128 cached, 12.3937 ms vs 12.386 predicted. Unchanged B16 32K within .04 ms at 85.9911 ms. 32K prefill 20.15654 s. All normal, restored, shared, complete-page and teacher-suffix word comparisons passed. Device time .0625 h. Additional HTTP switch prepared on c7d90386297, 162 host tests passed. Run the scheduled check with the probe enabled and the original 70c002d4a37 control directory.
