@@ -307,7 +307,7 @@ def _format_input(prompts: Sequence[str], *, system_message: str) -> list[list[d
                 "role": "system",
                 "content": [{"type": "text", "text": system_message}],
             },
-            {"role": "user", "content": [{"type": "text", "text": prompt}]},
+            {"role": "user", "content": [{"type": "text", "text": prompt.replace("[IMG]", "")}]},
         ]
         for prompt in prompts
     ]
