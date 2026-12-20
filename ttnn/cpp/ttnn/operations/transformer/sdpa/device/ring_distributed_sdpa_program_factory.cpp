@@ -306,6 +306,8 @@ ProgramDescriptor build_ring_distributed_sdpa_program_descriptor(
         2,                                            // arg 36: K/V CB depth in chunks (double buffer)
         0,                                            // arg 37: fwd_done_semaphore_id, ring has no chains
         0,                                            // arg 38: K/V retention, off on ring
+        Sk,                                           // arg 39: unpadded K length; K rows past it are zeroed
+        q_shape[2],                                   // arg 40: unpadded Q length (unused: no chunk start tensor)
     };
 
     TensorAccessorArgs(input_tensor_q.mesh_tensor()).append_to(reader_compile_time_args);
