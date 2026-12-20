@@ -2049,6 +2049,18 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     return p;
 }
 
+// NAT25 (DESIGN.md 2.99.4): the DRAM output's write requests' TDP activity (clk::k_wreq a request, on top of the bytes):
+// a tiled output one request a tile page; a row-major output one a datum row per column block (amm_rm::block: a block
+// row is one request), or under the in-place weight's column map (rm_wb > 1) one per tile of the row (rm_runs)
+double out_wreq_busy(const Blk& b) {
+    if (!b.dout) {
+        return 0.0;
+    }
+    const double reqs = b.rm ? double(b.Mt * 32) * double(internal::cdiv(b.Nt, b.pcn)) * double(rm_runs(b.pcn, b.rm_wb))
+                             : double(b.Mt * b.Nt);
+    return clk::k_wreq() * reqs;
+}
+
 Blk blk_at(const BlkPre& p, double f, double rho) {
     Blk b = p.b;
     const double fk = f * 1e3;
@@ -3342,7 +3354,7 @@ std::pair<double, Terms> simulate(
     const double dram_bytes = W_bytes + (din ? A_bytes : 0.0) + (dout ? O_bytes : 0.0) + bk.tern_bytes;  // (GCL5)
     const double noc_bytes = (nbx > 1 ? A_bytes : 0.0) + (nby > 1 ? W_bytes : 0.0) + (din ? 0.0 : A_bytes) +
                              (dout ? 0.0 : O_bytes);
-    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
+    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes + out_wreq_busy(bk);
     std::vector<double> mid;
     for (int64_t j = 2; j < nb - 1; ++j) {
         mid.push_back(C_end[j] - C_end[j - 1]);
@@ -3434,7 +3446,7 @@ std::pair<double, Terms> sched(
     const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0);
     const double noc_bytes = (b.nbx > 1 ? A_bytes : 0.0) + (b.nby > 1 ? W_bytes : 0.0) + (b.din ? 0.0 : A_bytes) +
                              (b.dout ? 0.0 : O_bytes);
-    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
+    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes + out_wreq_busy(b);
     Terms tm;
     tm.f = f;
     tm.cores = b.cores;
@@ -3895,7 +3907,7 @@ std::pair<double, Terms> simple_at(const BlkPre& pre, uint32_t w_tb, const std::
     const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0) + b.tern_bytes;  // (GCL5)
     const double noc_bytes = (b.nbx > 1 ? A_bytes : 0.0) + (b.nby > 1 ? W_bytes : 0.0) + (b.din ? 0.0 : A_bytes) +
                              (b.dout ? 0.0 : O_bytes);
-    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
+    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes + out_wreq_busy(b);
     Terms tm;
     tm.f = f;
     tm.cores = uint32_t(b.cores);
@@ -3934,7 +3946,7 @@ double simple_lb_clocked(const BlkPre& pre, uint32_t w_tb, const std::string& dt
     const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0);
     const double noc_bytes = (b.nbx > 1 ? A_bytes : 0.0) + (b.nby > 1 ? W_bytes : 0.0) + (b.din ? 0.0 : A_bytes) +
                              (b.dout ? 0.0 : O_bytes);
-    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
+    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes + out_wreq_busy(b);
     auto h = [&](double T) {
         const double f = clk::clock(dtype, fid, busy / (T * 1e3), cfg.dst16);
         return period(simple_lb(blk_at(pre, f, 0.0), cfg, act_cyc), cores, f);

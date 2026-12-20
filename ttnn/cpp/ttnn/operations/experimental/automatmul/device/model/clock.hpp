@@ -176,6 +176,16 @@ inline constexpr double K_DRAM_B_CPS3 = 0.022, K_NOC_B_CPS3 = 0.011;
 bool cal2_roles();
 double k_dram_b();  // CAL2=1: K_DRAM_B, else K_DRAM_B_CPS3
 double k_noc_b();   // CAL2=1: K_NOC_B, else K_NOC_B_CPS3
+// NAT25 (DESIGN.md 2.99.4): busy core-cycle equivalents per DRAM write request (a NoC write packet and its GDDR write
+// command), on top of its bytes (k_dram_b): a row-major output's small row segments draw per request, not per byte.
+// Measured (class M; Galaxy 75 W, profiler-free stamps: the clock = cycles / us over two trace lengths, busy = the
+// contour's G at that clock x the period): the same 2D plan with the in-place weight's column-permuted row writes (one
+// 64 B request a tile row) against its natural-order writes (one request a block row), every other activity equal (the
+// tiled-output twins differ by 1.004): q27_o_p512 +75776 requests +0.164e6 / +0.165e6 busy (298743 a09u08 / 298775
+// a09u20, two dies), l70_wo_p1k +57344 requests +0.125e6 (298775): 2.17 / 2.18 / 2.19 a request. Read requests: not
+// resolved (q27_o's tiled twins, ~7.4 k more tile reads natw: |d| < 0.5 %), not counted. Debug hook WREQ=0: off (A / B)
+inline constexpr double K_WREQ = 2.18;
+double k_wreq();  // K_WREQ, or 0 under WREQ=0
 // PSF: the duties at which u * duty_k(c / u) (busy cycles at u core cycles) can change slope: the table's points and
 // where a segment crosses the 0.5 floor (a lower bound of busy over u >= u0 is its least at u0 and these knots)
 std::vector<double> duty_k_knots(const std::string& dtype, const std::string& fid, bool il = false);

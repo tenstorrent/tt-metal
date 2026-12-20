@@ -513,6 +513,15 @@ bool cal2_roles() {
 }
 double k_dram_b() { return cal2_roles() ? K_DRAM_B : K_DRAM_B_CPS3; }
 double k_noc_b() { return cal2_roles() ? K_NOC_B : K_NOC_B_CPS3; }
+double k_wreq() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local double k = K_WREQ;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        gen = g;
+        k = debug::get_or("WREQ", "") == "0" ? 0.0 : K_WREQ;
+    }
+    return k;
+}
 
 // CAL2 (DESIGN §2.72): in0_k by the activation's format: the role probe "in0:<fmt>" (CAL-1's fp32probe / calibrate
 // role) against its bf16 twin, r = 1 + E / G_fpu on the session's own contour, each over its twin's r (the twin program

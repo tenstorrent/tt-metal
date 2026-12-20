@@ -429,6 +429,15 @@ double power_ratio(const std::string& dtype, const std::string& fid, int64_t sh,
 }
 // busy core-cycles of n cores at per_core cycles each with d16 MVMUL cycles per core (16 per pair per phase); CAL2
 // (DESIGN §2.72): x clk::in0_k of the activation's format (atb: its bytes per 32-row page)
+// NAT25 (DESIGN.md 2.99.4, cost2d::out_wreq_busy): a DRAM output's write requests' TDP activity: tiled one a tile page,
+// row-major one a datum row per core's column block (cost2d::rm_runs under the column map)
+double out_wreq_busy_1d(int64_t Mt, int64_t Nt, int64_t pcn, const Cfg& cfg) {
+    const double reqs = cfg.rm ? double(Mt * 32) * double((Nt + pcn - 1) / std::max<int64_t>(1, pcn)) *
+                                     double(cost2d::rm_runs(pcn, cfg.rm_wb))
+                               : double(Mt * Nt);
+    return clk::k_wreq() * reqs;
+}
+
 double busy_1d(const std::string& dtype, const std::string& fid, bool il, int64_t sh, int64_t sw, int64_t n, double per_core,
                double d16, double atb) {
     const double k0 = clk::in0_k(atb / 1024.0);
@@ -3665,6 +3674,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // register), an L1 activation's read, an L1 weight, an L1 output. CP s3 per-byte constants (C)
     busy += clk::k_dram_b() * (double(W_dram + (din ? A_b : 0)) + (dout ? O_b : 0.0));
     busy += clk::k_noc_b() * (double(A_b + (din ? 0 : A_b) + W_noc) + (dout ? 0.0 : O_b));
+    busy += dout ? out_wreq_busy_1d(Mt, Nt, pcn, cfg) : 0.0;  // NAT25 (DESIGN.md 2.99.4)
     Terms tm;
     tm.f = f;
     tm.cores = uint32_t(ded ? n + 1 : n);  // (FAB: + the dedicated sender core)
@@ -3982,6 +3992,7 @@ bool lb_above(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, cons
     const int64_t W_dram = cfg.l1b ? 0 : W_b, W_noc = cfg.l1b ? W_b : 0;
     busy += clk::k_dram_b() * (double(W_dram + (io.din ? A_b : 0)) + (io.dout ? O_b : 0.0));
     busy += clk::k_noc_b() * (double(A_b + (io.din ? 0 : A_b) + W_noc) + (io.dout ? 0.0 : O_b));
+    busy += io.dout ? out_wreq_busy_1d(Mt, Nt, pcn, cfg) : 0.0;  // (NAT25: as simulate)
     const double f = clk::clock(dtype, fid, busy / (thr * 1e3), cfg.dst16);
     return lb_at(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype, segs, std::min(f, C::F_MAX)) > thr;
 }
