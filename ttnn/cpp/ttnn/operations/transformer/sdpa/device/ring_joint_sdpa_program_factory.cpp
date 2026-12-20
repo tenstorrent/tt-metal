@@ -2532,8 +2532,11 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         defines["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*args.program_config->min_blocked_pack_tiles);
     }
     if (args.program_config.has_value() && args.program_config->score_bound.has_value()) {
-        // exp(scale * s - B): every exp input lies in [-2B, 0], so B <= 40 keeps them above -80 where nothing
-        // underflows.
+        // exp(scale * s - B): every exp input lies in [-2B, 0]. B <= 40 keeps them above -80, where nothing
+        // underflows; past that, inputs below -88 come out of the approximate exp in (-2, 0] (never NaN / inf: the
+        // int16 magnitude shifted into the exponent stays below 2) and the pack ReLU makes them 0, so the caller keeps
+        // each row's mass within 88 of B (SDPAProgramConfig::score_bound). The bias LREG13 = (B - C) - A B stays a
+        // normal fp32 and the sink term exp(scale * sink - B) in the normalize uses the accurate exp up to B = 80.
         const float c = *args.program_config->score_bound;
         TT_FATAL(
             device->arch() == tt::ARCH::BLACKHOLE && !fp32_dest_acc_en && !args.is_causal && !args.is_cross &&
@@ -2547,7 +2550,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
                  gathered_input_tensor_k.dtype() == DataType::BFLOAT8_B) &&
                 gathered_input_tensor_v.dtype() == gathered_input_tensor_k.dtype(),
             "score_bound needs bf16 Q and output, and bf16 or bf8 K / V");
-        TT_FATAL(c > 0.0f && c <= 40.0f, "score_bound {} must be in (0, 40]", c);
+        TT_FATAL(c > 0.0f && c <= 80.0f, "score_bound {} must be in (0, 80]", c);
         defines["SDPA_FIXED_MAX"] = std::to_string(std::bit_cast<uint32_t>(c));
         defines["SDPA_FIXED_MAX_SINK_OFFSET"] =
             std::to_string(std::bit_cast<uint32_t>(c / std::bit_cast<float>(scale_packed & 0xFFFF0000u)));

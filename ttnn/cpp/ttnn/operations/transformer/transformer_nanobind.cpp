@@ -81,9 +81,11 @@ void py_module(nb::module_& mod) {
             &SDPAProgramConfig::score_bound,
             R"doc(
             Ring joint SDPA, non-causal, Blackhole only. A bound B on every attention score: |scale * q.k| <= B, with
-            B <= 40. The softmax then skips the running row max. If a score exceeds B the results are wrong and no
-            error is raised (the op cannot check it cheaply). Leave it unset (online softmax) without such a bound,
-            e.g. without q/k norms.
+            B <= 80. The softmax then skips the running row max. If a score exceeds B the results are wrong and no
+            error is raised (the op cannot check it cheaply). Past B = 40, scores more than 88 below B contribute 0:
+            keep each row's softmax mass within that window, e.g. with an attention sink whose scaled logit is at least
+            B - 60; a row with every term (sink included) further down comes out wrong without an error. Leave it unset
+            (online softmax) without such a bound, e.g. without q/k norms.
             )doc")
         .def_rw(
             "interleave_pv",
