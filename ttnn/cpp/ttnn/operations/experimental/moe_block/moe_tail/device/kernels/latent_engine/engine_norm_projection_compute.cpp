@@ -245,11 +245,14 @@ void kernel_main() {
                 if (!delegated) {
                     cb_reserve_back(CB_EXCHANGE_SEND, exchange_tiles);
                 }
-                // Split at the existing exchange boundary. Both groups retain
-                // the full row stride in W and publish their CBs together.
+                // Only the final exchange can start before output_step retires the
+                // previous receive slot. No subsequent step will reuse that slot.
+                const bool send_first = !delegated && block + 1 == row_blocks && step + 1 == steps;
                 const uint32_t first_width = (column_tiles + 1) / 2;
-                for (uint32_t start = 0; start < column_tiles; start += first_width) {
-                    if (start && !delegated && step > 0) {
+                const uint32_t first_start = send_first && finished_offset == 0 ? first_width : 0;
+                for (uint32_t group = 0; group < 2; ++group) {
+                    const uint32_t start = group == 0 ? first_start : first_width - first_start;
+                    if (group == 1 && !delegated && step > 0) {
                         output_step(finished_count);
                         reconfig_data_format(CB_UP_WEIGHTS, CB_RING);
                         pack_reconfig_data_format(CB_FINISHED);
@@ -262,14 +265,14 @@ void kernel_main() {
                     // cannot consume the second half until its ring pages arrive.
                     for (uint32_t k_tile = 0; k_tile < k_half_tiles;) {
                         uint32_t end = k_half_tiles;
-                        if (start == 0 && share_k_end <= panel_tiles && panel_tiles < k_half_tiles) {
+                        if (group == 0 && share_k_end <= panel_tiles && panel_tiles < k_half_tiles) {
                             if (k_tile < panel_tiles) {
                                 end = panel_tiles;
                             } else if (k_tile == panel_tiles) {
                                 cb_wait_front(CB_RING, k_half_tiles);
                             }
                         }
-                        if (start == 0 && block == 0 && step == 0) {
+                        if (group == 0 && block == 0 && step == 0) {
                             if (k_tile == w_k_next) {
                                 w_k_next = get_arg_val<uint32_t>(w_k_bounds_arg + w_ranges_waited++);
                                 cb_wait_front(CB_UP_WEIGHTS, w_k_next * column_tiles);
@@ -300,11 +303,11 @@ void kernel_main() {
                         pack_tile<true>(j, target, offset + j);
                     }
                     tile_regs_release();
+                    if (!delegated && group == (send_first ? 0 : 1)) {
+                        cb_push_back(CB_EXCHANGE_SEND, exchange_tiles);
+                    }
                 }
                 cb_push_back(CB_FINISHED, delegated ? moe_tail_finish::partials : finished_count);
-                if (!delegated) {
-                    cb_push_back(CB_EXCHANGE_SEND, exchange_tiles);
-                }
                 cb_pop_front(CB_RING, k_half_tiles);
             }
         }
