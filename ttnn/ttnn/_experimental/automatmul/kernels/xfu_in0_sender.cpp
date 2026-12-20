@@ -246,6 +246,20 @@ void kernel_main() {
             const uint32_t wl = h == h0 ? p0 - h0 * ibw : 0;
             const uint32_t wh = (h + 1) * ibw <= p1 ? ibw : p1 - h * ibw;
             const uint32_t page = prow + wl;
+#if defined(XAG) && defined(XAG_PK4)
+            // GCL11 (DESIGN.md 2.100): G in 4-tile super-pages (xag_common.h XAG_PK4); the own slice is read from X
+            if (!own) {
+                static_assert(IN0_DRAM == 1, "XAG_PK4: G in DRAM");
+                for (uint32_t w = wl; w < wh; ++w) {
+                    const uint32_t pg = page + (w - wl), sp = pg >> 2;
+                    amm_dram_read(get_noc_addr_from_bank_id<true>(sp & 7u, src_addr + (sp >> 3) * (4u * tb) + (pg & 3u) * tb),
+                                  dst, tb);
+                    dst += tb;
+                }
+                prow += rstride;
+                continue;
+            }
+#endif
             uint32_t bank = page % NB, off = src_addr + (page / NB) * tb;
             for (uint32_t w = wl; w < wh; ++w) {
                 if constexpr (IN0_DRAM == 1) {  // KRN: NoC1 DRAM reads <= 1 KiB per command (amm_rd1.h)

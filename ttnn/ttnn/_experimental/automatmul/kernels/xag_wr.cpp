@@ -367,11 +367,19 @@ void kernel_main() {
             // packet behind it on the same channel; the local copy of TPP tiles
             {
                 volatile tt_l1_ptr uint32_t* na = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot + POFF - HSZ);
+#ifdef XAG_PK4
+                // GCL11 (DESIGN.md 2.100): packed G: one write address, the first page's (pages LC_DST.. consecutive,
+                // the first a multiple of 4: xag_rd.cpp XAG_ROW4)
+                const uint64_t a = pk_page_noc(g_addr, lc[LC_DST], FAB_NOC);  // X7: NoC1 doors
+                na[0] = static_cast<uint32_t>(a);
+                na[1] = static_cast<uint32_t>(a >> 32);
+#else
                 for (uint32_t t = 0; t < TPP; ++t) {
                     const uint64_t a = fab_page_noc(g_addr, lc[LC_DST + t]);  // X7: NoC1 doors
                     na[2 * t] = static_cast<uint32_t>(a);
                     na[2 * t + 1] = static_cast<uint32_t>(a >> 32);
                 }
+#endif
             }
             conn.wait_for_empty_write_slot();
             conn.send_payload_flush_non_blocking_from_address(slot + POFF - HSZ, HSZ + PKT);
@@ -393,7 +401,12 @@ void kernel_main() {
             if constexpr (LOCAL_COPY) {
                 if (lc[0] != 0xffffffffu) {
                     for (uint32_t t = 0; t < TPP; ++t) {
-#ifdef AMM_OUT_POSTED
+#if defined(XAG_PK4) && defined(AMM_OUT_POSTED)
+                        amm_fence.write(slot + POFF + t * TB, pk_page_noc(g_addr, lc[t], noc_index), TB, pk_bank(lc[t]),
+                                        NOC_UNICAST_WRITE_VC);  // GCL11: packed G
+#elif defined(XAG_PK4)
+                        noc_async_write(slot + POFF + t * TB, pk_page_noc(g_addr, lc[t], noc_index), TB);
+#elif defined(AMM_OUT_POSTED)
                         amm_fence.write(slot + POFF + t * TB, page_noc(g_addr, lc[t], noc_index), TB, lc[t] & 7u,
                                         NOC_UNICAST_WRITE_VC);
 #else

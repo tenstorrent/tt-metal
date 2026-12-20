@@ -250,7 +250,7 @@ and call reset_caches() after changing one in a running process (a newly prepare
 import os
 
 KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
-                   "CCL_SWAP", "CCL_LINE", "CCL_MC", "CCL_F2D", "CCL_PACE", "CCL_CH", "CCL_MM_PLAN", "CCL_OCHUNK", "CCL_OCHUNK_FUSED", "CCL_XCONV", "SWIGLU_BIAS", "2D_TR", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
+                   "CCL_SWAP", "CCL_LINE", "CCL_MC", "CCL_F2D", "CCL_PACE", "CCL_CH", "CCL_PK4", "CCL_MM_PLAN", "CCL_OCHUNK", "CCL_OCHUNK_FUSED", "CCL_XCONV", "SWIGLU_BIAS", "2D_TR", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCAP", "1D_ILCF", "1D_SIM",
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_OVH", "1D_DEDPUB", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "2D_I0STEP", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY", "CAL2",
