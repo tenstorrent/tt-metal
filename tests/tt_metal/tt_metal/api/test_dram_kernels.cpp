@@ -448,6 +448,8 @@ TEST_F(DramKernelFixture, DramKernelDRISCReadFromTensixL1) {
 
 // The read of DramKernelDRISCReadFromTensixL1 with the program built from a ProgramDescriptor, the way ttnn.generic_op
 // builds one: a DramConfigDescriptor kernel on a logical DRAM core, with compile-time args and per-core runtime args.
+// Run it with TT_METAL_DRAM_KERNEL_SEATS unset, or with seat 0:0 in the list: the kernel runs on the first usable
+// endpoint of bank 0, and kernel creation refuses a core that is not a named seat.
 TEST_F(DramKernelFixture, DramKernelFromProgramDescriptor) {
     // Not the value the other tests leave at this DRISC L1 address.
     constexpr uint32_t kMagicValue = 0xC0FFEE11;
@@ -478,6 +480,11 @@ TEST_F(DramKernelFixture, DramKernelFromProgramDescriptor) {
     kernel.config = DramConfigDescriptor{.noc = NOC::NOC_0};
     ProgramDescriptor descriptor;
     descriptor.kernels.push_back(std::move(kernel));
+
+    // A DRAM kernel has no compiler include paths: program creation refuses them, before it creates the kernel.
+    ProgramDescriptor with_include_path = descriptor;
+    with_include_path.kernels[0].compiler_include_paths.push_back("tests/tt_metal/tt_metal/test_kernels/misc");
+    EXPECT_ANY_THROW((void)Program(*mesh_device_, with_include_path));
 
     Program program{*mesh_device_, descriptor};
     run_workload(std::move(program));
