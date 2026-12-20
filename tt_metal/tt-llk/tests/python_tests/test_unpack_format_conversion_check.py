@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""is_unpacker_format_conversion_supported_fp32_acc must reject Src conversions that hang or corrupt SrcA.
+"""The _fp32_acc and _dest unpack checks must reject Src conversions that hang or corrupt SrcA.
 
 The kernel LLK_ASSERTs the check's answer for each (L1 format, unpack dst format) pair on-device.
 A wrong answer fails the assert, which surfaces here as a test failure.

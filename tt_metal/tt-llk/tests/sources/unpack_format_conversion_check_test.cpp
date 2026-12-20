@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Checks which (L1 format, unpack dst format) pairs is_unpacker_format_conversion_supported_fp32_acc
-// accepts for SrcA/SrcB. configure_unpack_AB writes the two formats straight into InDataFormat and
+// and is_unpacker_format_conversion_supported_dest accept for SrcA/SrcB. configure_unpack_AB writes the two formats straight into InDataFormat and
 // OutDataFormat, so the check must reject pairs that hang the next MOVA2D/MOVB2D or corrupt SrcA.
 
 #include <cstdint>
@@ -73,6 +73,9 @@ void run_kernel(RUNTIME_PARAMETERS)
         LLK_ASSERT(
             is_unpacker_format_conversion_supported_fp32_acc(c.src, c.dst, /*is_fp32_dest_acc_en=*/true) == c.supported,
             "is_unpacker_format_conversion_supported_fp32_acc gives the wrong answer");
+        LLK_ASSERT(
+            is_unpacker_format_conversion_supported_dest(c.src, c.dst, /*unpack_to_dest=*/false) == c.supported,
+            "is_unpacker_format_conversion_supported_dest gives the wrong answer");
     }
 }
 
