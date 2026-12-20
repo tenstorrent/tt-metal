@@ -241,7 +241,8 @@ ends inside the reasoning, or the stop string occurs inside it. None is a defect
 | 12-19 17:06 | ab3f596efeb (rc_served5) | 12/22 | same |
 | 12-19 21:13 | 245c657479b (rc_served6) | 12/22 | same |
 | 12-20 ~11:35 | rc_cand (release HEAD) | RC_CAND_API_PENDING | |
-Every failure is the waived class below; no test failed for another reason after 12-18 14:19.
+Every failure in every row is the waived empty-`content` class below (checked case by case; 14:19 had one more
+penalties case with an empty baseline).
 
 ### API spec tests: waivers for the release (owner's rule: pass, or a clear reason)
 At the release-candidate config, 12 of 22 pass (rc_served3, rc_served4; rc_served5 pending). The 10 failures are
