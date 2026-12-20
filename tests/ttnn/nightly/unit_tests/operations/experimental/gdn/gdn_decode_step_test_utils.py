@@ -51,7 +51,8 @@ def recurrence_reference(q, k, v, beta, g, h, w, l2_eps=1e-6, norm_eps=1e-6):
     delta = beta[:, None] * (v - v_read)
     h = h + torch.einsum("hk,hv->hkv", kn, delta)
     o = torch.einsum("hk,hkv->hv", qn, h)
-    on = o / torch.sqrt((o * o).mean(-1, keepdim=True) + norm_eps) * w[None, :]
+    on = o / torch.sqrt((o * o).mean(-1, keepdim=True) + norm_eps)
+    on = on * (w[None, :] if w.ndim == 1 else w)
     return on.reshape(-1), h
 
 
@@ -186,7 +187,7 @@ def consts_dev(device, inp):
     return {
         "dtb": tile_dev(device, inp["dtb"], ttnn.bfloat16),
         "nea": tile_dev(device, inp["nea"], ttnn.bfloat16),
-        "w": tile_dev(device, inp["w"], ttnn.bfloat16),
+        "w": tile_dev(device, inp["w"].reshape(-1), ttnn.bfloat16),
         "taps": tile_dev(device, pack_rows(inp["tap_rows"], both=True), ttnn.bfloat16),
     }
 

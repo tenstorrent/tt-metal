@@ -207,7 +207,10 @@ void GdnDecodeStepOperation::validate_on_program_cache_miss(const operation_attr
             ss,
             rows);
     }
-    TT_FATAL(in.weight.logical_volume() == Dv, "{}: weight volume must equal value_dim", kOp);
+    TT_FATAL(
+        in.weight.logical_volume() == Dv || in.weight.logical_volume() == Nv * Dv,
+        "{}: output norm weight must contain one shared Dv vector or one Dv vector per value head",
+        kOp);
 }
 
 GdnDecodeStepOperation::spec_return_value_t GdnDecodeStepOperation::compute_output_specs(

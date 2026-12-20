@@ -19,6 +19,7 @@ template <
     uint32_t ab_page,
     uint32_t dtb_fp32,
     uint32_t nea_fp32,
+    uint32_t per_head_norm,
     uint32_t l2_eps_bits,
     uint32_t norm_eps_bits>
 TT_KERNEL void reader(uint32_t head, uint32_t u0, uint32_t nu) {
@@ -81,7 +82,7 @@ TT_KERNEL void reader(uint32_t head, uint32_t u0, uint32_t nu) {
         calculate_and_prepare_reduce_scaler<dfb::scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>();
     generate_bcast_col_scalar(eps_l2, l2_eps_bits);
     generate_bcast_col_scalar(eps_norm, norm_eps_bits);
-    read_tiles(w_acc, w_in, noc, 0, Vt);
+    read_tiles(w_acc, w_in, noc, per_head_norm ? h * Vt : 0, Vt);
     read_tiles(taps_acc, taps, noc, h * 4, 4);
     read_tiles(qkv_acc, z_in, noc, z_tile0 + h * Vt, Vt);  // all users' rows of this head's z
     load_head_scalar<dtb_fp32 != 0>(dtb_acc, dtb_s, noc, h);

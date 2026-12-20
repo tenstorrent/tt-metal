@@ -21,6 +21,7 @@ template <
     uint32_t ab_page,
     uint32_t dtb_fp32,
     uint32_t nea_fp32,
+    uint32_t per_head_norm,
     uint32_t l2_eps_bits,
     uint32_t norm_eps_bits>
 TT_KERNEL void reader(uint32_t head, uint32_t u0, uint32_t nu) {
@@ -136,7 +137,7 @@ TT_KERNEL void reader(uint32_t head, uint32_t u0, uint32_t nu) {
         b_s.push_back(1);
         read_tiles_2<state2>(state_acc, state2_acc, state_pages_a, state_in, noc, state_page, KV);
         if (ui == 0) {
-            read_tiles(w_acc, w_in, noc, 0, Vt);
+            read_tiles(w_acc, w_in, noc, per_head_norm ? h * Vt : 0, Vt);
         }
     }
 }

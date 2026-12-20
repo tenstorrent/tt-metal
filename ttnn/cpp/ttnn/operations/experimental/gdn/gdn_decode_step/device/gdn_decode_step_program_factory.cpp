@@ -238,6 +238,7 @@ ttnn::device_operation::ProgramArtifacts GdnDecodeStepProgramFactory::create_pro
         {"ab_page", a.qkvz_dim / TILE_WIDTH},
         {"dtb_fp32", in.beta.dtype() == DataType::FLOAT32 ? 1u : 0u},
         {"nea_fp32", in.g.dtype() == DataType::FLOAT32 ? 1u : 0u},
+        {"per_head_norm", in.weight.logical_volume() == Nv * a.value_dim ? 1u : 0u},
         {"l2_eps_bits", float_bits(a.l2_epsilon)},
         {"norm_eps_bits", float_bits(a.norm_epsilon)}};
 

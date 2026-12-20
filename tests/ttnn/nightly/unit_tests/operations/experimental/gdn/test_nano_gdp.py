@@ -44,6 +44,7 @@ def test_nano_gdp_decode(device, householder_steps):
     configure(householder_steps)
     for fast_mode, fp32_state in ((True, False), (True, True)):
         inp = u.inputs(1, seed=1 + householder_steps)
+        inp["w"] = (1.0 + 0.1 * torch.randn(u.NV, u.DV, generator=torch.Generator().manual_seed(50))).bfloat16()
         consts = u.consts_dev(device, inp)
         state = u.tile_dev(device, inp["h"].reshape(1, u.NV, u.DK, u.DV), ttnn.float32)
         hist = u.tile_dev(device, u.pack_rows(inp["rows"][0]).unsqueeze(0), ttnn.bfloat16)
