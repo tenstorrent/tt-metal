@@ -500,10 +500,65 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   live RPC for every other call, serves getPrograms from the job's inspector logs.
 - Python packages: the plugin and vLLM installed as the stack names them (no other versions).
 
-## Hours and API-equivalent cost (bringup/run_cost.py, 21:3xZ)
-- $710 over 19.2 h wall (8,655 model calls; output 8.4M tokens, cache read 1,801.5M, input + cache write 37.4M);
-  opus $700, sonnet $10. Lead $61; stage agents: fused framework $147, MQA decode+prefill $176, GDP $117, MoE $111,
-  sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
+## Hours and API-equivalent cost (bringup/run_cost.py, 12-20 13:1xZ, ~1 h before the budget ends)
+API-equivalent cost: $1293 over 58.7 h (14261 model calls; tokens: output 12.6M, cache read 2932.7M, input + cache write 90.0M)
+
+| Model | $ |
+|---|---|
+| opus | 1282 |
+| sonnet | 11 |
+
+| Agent | $ |
+|---|---|
+| main | 151.5 |
+| subagent: Fused block framework + streamer kernel | 124.4 |
+| subagent: MQA decode (relaunch) | 110.7 |
+| subagent: Sparse MQA stage: decode + prefill | 109.3 |
+| subagent: GDP stage: decode + prefill | 96.3 |
+| subagent: MoE stage: decode + prefill | 90.2 |
+| subagent: Fused framework (relaunch) | 88.4 |
+| subagent: MoE stage (relaunch) | 85.6 |
+| subagent: MQA prefill (relaunch) | 71.6 |
+| subagent: GDP stage (relaunch) | 66.6 |
+| subagent: Fused framework (relaunch 2) | 58.4 |
+| subagent: Served sampling on device: grammar, min_p | 50.0 |
+| subagent: Sampling (relaunch) | 48.1 |
+| subagent: MQA prefill (relaunch 2) | 41.4 |
+| subagent: MQA sparse prefill kernel | 34.3 |
+| subagent: Fused prefill residual kernel | 21.3 |
+| subagent: MoE decode B=1 gap (relaunch 3) | 19.6 |
+| subagent: Card-scored evals: Terminal-Bench 4.1 | 8.7 |
+| subagent: vLLM stack on stand-in model | 5.3 |
+| subagent: fp32 reference, ARCH spec, goldens | 4.7 |
+| subagent: QB2 platform probe | 2.4 |
+| subagent: Eval harness setup | 1.9 |
+| subagent: fp32 reference: goldens + accuracy | 1.1 |
+| subagent: Triage SWE-100 flagged solves | 0.5 |
+| subagent: Survey prefill MoE ttnn ops | 0.4 |
+| subagent: Survey fused framework API | 0.4 |
+
+| Work item (status line, in order) | $ | wall h | active h |
+|---|---|---|---|
+| (before the first status line) | 14.8 | 0.2 | 0.2 |
+| stage kernels (framework, GDP, MQA, MoE agents) + model assembly | 12.1 | 0.2 | 0.2 |
+| architecture study + decode-layer design | 97.0 | 2.7 | 2.3 |
+| whole-model prefill + generator/vLLM adapter integration (stage agents: fused decode stage | 121.9 | 2.3 | 2.1 |
+| served path smoke (real adapter, interim decode vehicle) | 254.4 | 7.6 | 5.6 |
+| served B=16 + API-failure evidence + 2K TTFT anomaly | 96.3 | 3.6 | 1.8 |
+| prefill compile fix verification (prefilllen2) + served B=16 (servedb16) | 29.3 | 0.4 | 0.4 |
+| short evals (gpqa10 done 10/10; swe-short running at 2460bb7d6cd, B=1) + served B=16 (serv | 38.3 | 1.1 | 0.7 |
+| served B=16 (servedb16 at 9edcbb3) and a verified serving snapshot with the new defaults ( | 104.5 | 2.7 | 1.7 |
+| release candidate (RC) decode base 405b19b + bucket default ab84ad63efe; open RC blockers: | 476.3 | 24.8 | 8.0 |
+| rcserved6 tbsci-poc (Terminal-Bench-Science PoC) | 45.0 | 12.0 | 1.0 |
+| device queue: sel32pieces1, finalparts, finalprefill, then rccand (long, api, gpqa10; hard | 0.8 | 0.1 | 0.1 |
+| rccand served check of SEL32 pieces + FAST + ARSEMS=rs (25262d06128; long, api, gpqa10; ha | 1.5 | 0.5 | 0.1 |
+| rcrelease served check of the release commit 93a9d6a3af0 with no env flags (bench, long, a | 0.8 | 0.5 | 0.0 |
+
+- Per-item rows follow the status line's history; items that ran under one status line (e.g. the RC, the long evals and
+  the endgame between 12-19 ~02Z and 12-20 05Z) are summed in that line's row.
+- Estimated vs actual agent-hours per stage item are in each stage's HOURS.md (tt/fused, tt/gdp, tt/moe, tt/mqa,
+  tt/mqa/sparse_prefill, reference/HOURS.md).
+- Wall time also includes ~1.3 h blocked on the account usage limit (12-20 ~04:30-05:45Z) and two session restarts.
 
 ## Log of notable events
 - 07:27Z RC hold released; rc_served queued at 9b84ca68c38. mqa_sel24m3 (one snapshot, whole model, teacher-forced, 200
