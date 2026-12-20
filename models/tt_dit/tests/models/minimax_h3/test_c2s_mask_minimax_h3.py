@@ -891,10 +891,13 @@ def test_bind_window_binds_a_mask_or_dense(expect_error):
     assert bind_window(transformer, layout, (2, 10, 13), cache=cache) is routing and len(device.uploaded) == 1
     with expect_error(ValueError, None):
         bind_window(transformer, layout, (0, 10, 13), cache=cache)
-    # without a cache argument the cache lives on the transformer
+    # without a cache argument the cache lives on the transformer; its size is set once
     own = window_mask_cache(transformer)
     assert own is window_mask_cache(transformer) and own is not cache
     assert (own.mesh_device, own.sp_axis) == ("mesh", 1)
+    assert window_mask_cache(transformer, max_entries=None) is own
+    with expect_error(ValueError, "max_entries"):
+        window_mask_cache(transformer, max_entries=3)
 
 
 # -------------------------------------------------------------------- Model hooks: the real methods on stand-in objects
@@ -911,13 +914,16 @@ def bare_attention(**attributes) -> MiniMaxH3Attention:
         vsa_prepass=None,
         sol_prepass=None,
         static_block_routing=None,
+        mesh_device="mesh",
     )
     for name, value in {**defaults, **attributes}.items():
         setattr(attention, name, value)
     return attention
 
 
-def test_attention_setter_checks_and_binds(expect_error):
+def test_attention_setter_checks_and_binds(expect_error, monkeypatch):
+    capturing = []
+    monkeypatch.setattr(ttnn, "is_trace_capture_active", lambda mesh_device: bool(capturing))
     attention = bare_attention()
     routing = {"block_mask": "mask", "block_counts": None, "block_size": 64}
     attention.set_static_block_routing(routing)
@@ -927,14 +933,22 @@ def test_attention_setter_checks_and_binds(expect_error):
     # the token refiner's attention is local: it cannot take a routing (and None is always fine)
     local = bare_attention(use_ring=False)
     local.set_static_block_routing(None)
-    with expect_error(ValueError, None):
+    with expect_error(ValueError, "ring"):
         local.set_static_block_routing(routing)
-    # off the dynamic-length path only block_counts can hide the pad tail
+    # off the dynamic-length path the pad tail is not hidden: refused, with or without block_counts
     bucketed = bare_attention(dynamic_length=False)
-    with expect_error(ValueError, None):
-        bucketed.set_static_block_routing(routing)
-    bucketed.set_static_block_routing({**routing, "block_counts": "counts"})
-    assert bucketed.static_block_routing["block_counts"] == "counts"
+    for bad in (routing, {**routing, "block_counts": "counts"}):
+        with expect_error(ValueError, "dynamic_length"):
+            bucketed.set_static_block_routing(bad)
+    # a bound VSA or Sol pre-pass would take the forward before the mask: refused
+    for busy in ({"vsa_prepass": "vsa prepass"}, {"sol_prepass": "sol prepass"}):
+        with expect_error(ValueError, "pre-pass"):
+            bare_attention(**busy).set_static_block_routing(routing)
+    # under trace capture: refused (the mask's address would be baked into the trace); unbinding is still fine
+    capturing.append(True)
+    with expect_error(RuntimeError, "eager"):
+        attention.set_static_block_routing(routing)
+    attention.set_static_block_routing(None)
 
 
 def test_transformer_setter_reaches_every_block_and_not_the_refiner():
@@ -1030,11 +1044,12 @@ def test_sparse_attention_passes_the_static_routing_to_the_op(monkeypatch):
 
 
 def test_forward_takes_the_static_branch_only_when_a_routing_is_bound(monkeypatch):
-    """The real ``forward`` with stand-ins around it. No routing bound: the dense ring call, as before the hook
-    existed. A routing bound: the sparse call with that routing, and the mask is not freed. A bound VSA or Sol
-    pre-pass comes first; the local (refiner) path is untouched."""
+    """The real ``forward`` with stand-ins around it. No routing bound: the dense ring call, exactly the call
+    without the hook. A routing bound: the sparse call with that routing, and the mask is not freed. The local
+    (refiner) path is untouched."""
     freed = []
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor, *args, **kwargs: freed.append(tensor))
+    monkeypatch.setattr(ttnn, "is_trace_capture_active", lambda mesh_device: False)
     monkeypatch.setattr(
         ttnn.experimental, "nlp_create_qkv_heads", lambda tensor, **kwargs: (("heads", tensor), None, None)
     )
@@ -1082,7 +1097,7 @@ def test_forward_takes_the_static_branch_only_when_a_routing_is_bound(monkeypatc
     q, k, v = ("normed", "q"), ("normed", "k"), ("heads", "v")
     routing = {"block_mask": "mask", "block_counts": None, "block_size": 64}
 
-    # nothing bound: the dense ring attention, exactly the old call
+    # nothing bound: the dense ring attention
     attention, calls = attention_with()
     assert attention.forward("x", logical_n="length") == ("out", ("unsqueeze", ("concat", "ring result")))
     assert calls == [("ring", (q, k, v, "length"), {})]
@@ -1099,14 +1114,6 @@ def test_forward_takes_the_static_branch_only_when_a_routing_is_bound(monkeypatc
     calls.clear()
     attention.forward("x", logical_n="length")
     assert [name for name, _, _ in calls] == ["ring"]
-
-    # a bound VSA or Sol pre-pass wins over a static routing
-    attention, calls = attention_with(vsa_prepass="vsa prepass", static_block_routing=routing)
-    attention.forward("x", logical_n="length")
-    assert [name for name, _, _ in calls] == ["vsa"]
-    attention, calls = attention_with(sol_prepass="sol prepass", static_block_routing=routing)
-    attention.forward("x", logical_n="length")
-    assert [name for name, _, _ in calls] == ["sol"]
 
     # the refiner's local attention: no ring, no routing, the plain SDPA
     attention, calls = attention_with(use_ring=False)
@@ -1343,7 +1350,7 @@ def test_device_whole_clip_case_catches_a_faulty_op(small_device_cases):
     assert len(failures) == 2 and "against the dense ring op" in failures[0] and "against torch" in failures[1]
 
 
-def test_device_cases_keep_going_after_a_case_raises(small_device_cases, monkeypatch, expect_error):
+def test_device_cases_stop_after_a_case_raises_unless_told_to_go_on(small_device_cases, monkeypatch, expect_error):
     class Broken(HostBench):
         def dense(self, q, k, v, length):
             raise RuntimeError("TT_FATAL stand-in")
@@ -1352,10 +1359,20 @@ def test_device_cases_keep_going_after_a_case_raises(small_device_cases, monkeyp
         monkeypatch.setenv("C2S_SPARSE_CASES", "correctness,nonsense")
         device_test.selected_cases()
     monkeypatch.setenv("C2S_SPARSE_CASES", "whole_clip,upload")
+    # the default: the cases after the one that raised are skipped and named
     failures = device_test.run_cases(Broken(), device_test.selected_cases(), device_test.make_emitter())
-    assert len(failures) == 1 and failures[0].startswith("whole_clip: raised") and "TT_FATAL stand-in" in failures[0]
+    assert len(failures) == 2 and failures[0].startswith("whole_clip: raised") and "TT_FATAL stand-in" in failures[0]
+    assert failures[1] == "not run after the failure of whole_clip: ['upload']"
     rows = read_results(small_device_cases)
-    assert [(r["case"], r.get("failures")) for r in rows if r.get("done")] == [("whole_clip", 1), ("upload", 0)]
+    assert [(r["case"], r.get("failures")) for r in rows if r.get("done")] == [("whole_clip", 1)]
+    assert rows[-1] == {**rows[-1], "case": "whole_clip", "stopped": True, "skipped_cases": ["upload"]}
+    # told to go on: the next case still runs
+    failures = device_test.run_cases(
+        Broken(), device_test.selected_cases(), device_test.make_emitter(), stop_on_failure=False
+    )
+    assert len(failures) == 1 and failures[0].startswith("whole_clip: raised")
+    rows = read_results(small_device_cases)
+    assert [(r["case"], r.get("failures")) for r in rows if r.get("done")][-2:] == [("whole_clip", 1), ("upload", 0)]
 
 
 def test_device_timing_defaults_without_knobs(monkeypatch):

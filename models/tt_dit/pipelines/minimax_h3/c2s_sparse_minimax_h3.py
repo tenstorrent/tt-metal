@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Sequence, Tuple
 
 import torch
+from loguru import logger
 
 import ttnn
 
@@ -264,10 +265,10 @@ class C2SWindowMaskCache:
                     mask, mesh_device=self.mesh_device, sp_axis=self.sp_axis, heads=layout.heads, synchronize=True
                 )
                 break
-            except RuntimeError:
-                # No room on the device for one more mask (an allocation failure is a RuntimeError): free the least
-                # recently used one and try again. With nothing left to free the error is the caller's.
-                if not self._entries:
+            except RuntimeError as error:
+                # No room on the device for one more mask (the allocator's "Out of Memory"): free the least recently
+                # used one and try again. Any other error, or nothing left to free, is the caller's.
+                if "Out of Memory" not in str(error) or not self._entries:
                     raise
                 _, old = self._entries.popitem(last=False)
                 self._free(old["block_mask"])
@@ -320,11 +321,16 @@ class C2SWindowMaskCache:
 
 
 def window_mask_cache(transformer, *, max_entries: Optional[int] = None) -> C2SWindowMaskCache:
-    """The mask cache kept on ``transformer`` (made on first use, on the transformer's mesh and SP axis)."""
+    """The mask cache kept on ``transformer`` (made on first use, on the transformer's mesh and SP axis).
+    ``max_entries`` is applied when the cache is made; a later call with another value raises."""
     cache = getattr(transformer, _CACHE_ATTRIBUTE, None)
     if cache is None:
         cache = C2SWindowMaskCache(transformer.mesh_device, transformer.sp_mesh_axis, max_entries=max_entries)
         setattr(transformer, _CACHE_ATTRIBUTE, cache)
+    elif max_entries is not None and cache.max_entries != max_entries:
+        raise ValueError(
+            f"the transformer's mask cache was made with max_entries={cache.max_entries}, not {max_entries}"
+        )
     return cache
 
 
@@ -356,9 +362,14 @@ def bind_window(
     return routing
 
 
+_DRAM_SUMMARY_WARNED = False
+
+
 def dram_summary(mesh_device) -> Optional[dict]:
     """The allocator's view of the DRAM of device 0, in MB, for a request's records: how much room the resident
-    masks leave. A host-side query; None when it cannot be read (it must never fail a request)."""
+    masks leave. A host-side query; None when it cannot be read (it must never fail a request; the first failure
+    is logged)."""
+    global _DRAM_SUMMARY_WARNED
     try:
         view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
         banks = int(view.num_banks)
@@ -368,7 +379,10 @@ def dram_summary(mesh_device) -> Optional[dict]:
             "allocated_mb": round(view.total_bytes_allocated_per_bank * banks / 1e6, 1),
             "free_mb": round(view.total_bytes_free_per_bank * banks / 1e6, 1),
         }
-    except Exception:  # noqa: BLE001 - a record only
+    except (AttributeError, RuntimeError) as error:
+        if not _DRAM_SUMMARY_WARNED:
+            _DRAM_SUMMARY_WARNED = True
+            logger.warning(f"C2S: the DRAM summary cannot be read ({type(error).__name__}: {error}); records get None")
         return None
 
 

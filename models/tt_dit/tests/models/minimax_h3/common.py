@@ -95,6 +95,12 @@ def random_decoder_state(config: dict, *, num_layers: int | None = None) -> dict
     return dict(module.state_dict())
 
 
+def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
+    """Pearson correlation of two tensors of the same shape, in float64."""
+    a, b = a.flatten().double(), b.flatten().double()
+    return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
+
+
 def psnr(reference: torch.Tensor, test: torch.Tensor) -> float:
     """PSNR in dB, with the peak taken from the reference's own range."""
     mse = torch.mean((reference.float() - test.float()) ** 2).item()

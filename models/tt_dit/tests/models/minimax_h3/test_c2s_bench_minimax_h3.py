@@ -10,47 +10,20 @@ file named by `C2S_JOBS` and every job writes its own folder under `C2S_OUT`:
     C2S_OUT/<job name>/video.y4m, audio.wav, video.mp4, video_latents.npy, audio_latents.npy, row.json
     C2S_OUT/rows.jsonl          one line per job, appended
 
-The jobs file is `{"defaults": {...}, "jobs": [{...}, ...]}` (or a bare list). Job keys:
+The jobs file is `{"defaults": {...}, "jobs": [{...}, ...]}` (or a bare list). A job holds the request's keys
+(`c2s_minimax_h3.C2SRequest` documents them: mode, grid, stages, spatial, delta, grids, noise, eta, temporal,
+window, apply_windows, max_masks, handover, stage_forwards, the attn_* keys, decode, audio_noise, start,
+dump_states; `dump_states` writes the kept states into <job>/states/) and the harness's own keys:
 
     name          folder name, unique in the file
     prompt        text, or "CALIBRATED_FOX_PROMPT" for the calibrated fox prompt (the default)
     seed, steps, duration_s, aspect ([16, 9])
-    mode          "off" | "fixed_grid" | "stages" | "c2s"
-    grid          [H, W] latent grid                                  (fixed_grid)
-    stages        [{"grid": [H, W], "base_range": [first, last]} or {"grid": ..., "sigmas": [...]}, ...] (stages)
-    spatial       {"A": .., "beta": ..} power law of the spatial latent spectrum              (c2s)
-    delta         coarse tolerance in (0, 1), or null = one full-grid stage                    (c2s)
-    grids         allowed TOKEN grids [[h, w], ...], default [[12,21],[16,28],[20,35],[24,42]], or "continuous"
-                  = token rows 12..24 with round(1.75 * rows) columns                           (c2s)
-    handover      {"gain": "none" | "equal" | "taper" | "equal+taper", "rho": 0.75, "spectra": "<json file>"}:
-                  how the carried low band is treated when the grid grows; or the clean-part hand-over (coupled
-                  noise): {"mode": "clean", "gain": "channel_power" | "channel_power_radial" | "slope" | "token" |
-                  "none", "top_rows": "keep" | "drop" | "move", "tables": "<npz>"}, with "channel": {...} for the
-                  other keys of c2s_channel_handover; "catchup" / "catchup_band" go with both      (c2s)
-    stage_forwards  [n1, n2, ..]: the plan by hand instead of delta: forwards on each listed grid, then on the
-                  full grid                                                                    (c2s)
-    noise         "coupled" (default) | "fresh"                                               (c2s)
-    eta, temporal, window   sparse-schedule settings ("window": {"floor": [wt, wh, ww], "temporal_window": bool}):
-                  with eta every forward attends through the plan's window                     (c2s)
-    apply_windows false = plan and report the windows, keep attention dense; max_masks = at most that many
-                  different planned windows per stage                                          (c2s)
-    attn_window   [wt, wh, ww] tokens: this window on every forward ("window" as a list means the same)
-    attn_windows  one [wt, wh, ww] or null (dense) per forward ("windows" means the same)
-    attn_force_sparse   a whole-grid window also runs through the sparse op (everything kept)
-    attn_dense_above    a forward whose window mask would keep more than this fraction runs dense; or one
-                  fraction per token grid, {"24x42": 0.75, "20x35": 0.6}: a grid that is not listed is always dense
-                  (the attn_* keys: every mode but "off")
-    decode        true / "auto" | "native" | "dct_up" | false / "none"
-    audio_noise   "baseline" | "native"
     warm          false | true (the same request once, quietly, first) | N (the same request at N sigma points;
                   not for "stages" and "c2s", whose stage list depends on the sigma list)
-    start         {"video": "<.npy>", "audio": "<.npy>", "forward": k, "sigma": s}: start from this state at
-                  forward k instead of the noise (the state is on the grid of forward k - 1)  (every mode but "off")
-    dump_states   write the latents right before and right after every stage change, and the first state, into
-                  <job>/states/                                                                (every mode but "off")
     dump_latents  write video_latents.npy and audio_latents.npy
     delete_y4m    remove video.y4m after the mp4 and the hashes are written
     clip          score CLIP prompt alignment on 8 frames (as the e2e test does for run 0)
+    note          free text, copied into the row
 
 A failing job is recorded (traceback in its row) and the next job runs; the test fails at the very end, after
 the pipeline is released, so the mesh is always closed by the fixture.
@@ -62,7 +35,6 @@ the pipeline is released, so the mesh is always closed by the fixture.
 from __future__ import annotations
 
 import gc
-import hashlib
 import json
 import os
 import statistics
@@ -78,6 +50,7 @@ import ttnn
 from models.perf.benchmarking_utils import BenchmarkProfiler
 
 from ....pipelines.events import profiler_event_callback
+from ....pipelines.minimax_h3.c2s_channel_handover import file_sha256
 from ....pipelines.minimax_h3.c2s_minimax_h3 import summarize_times
 from ....pipelines.minimax_h3.packing import resolve_canvas_size
 from ....pipelines.minimax_h3.pipeline_minimax_h3_c2s import MiniMaxH3C2SPipeline
@@ -140,25 +113,19 @@ _STATE_KEYS = ("start", "dump_states")
 # c2s setting when it is a dict; the request class tells them apart.
 _ATTENTION_KEYS = ("window", "attn_window", "attn_windows", "windows", "attn_force_sparse", "attn_dense_above")
 
-# Denoise stage of the unchanged pipeline for the 15 s 1344x768 fox request (50 sigma points, seed 0, one galaxy at
-# 130 W), measured once through this harness with mode off; rows of that shape carry their ratio against it.
+# Denoise stage of the unchanged pipeline for the 15 s 1344x768 fox request (50 sigma points, seed 0): one measurement
+# through this harness with mode off at main b2782108 on one galaxy at 130 W. Rows of that shape carry their ratio
+# against it; `speedup_vs_off_job_denoise` is the same ratio against a mode-off job of the same run (see `_run_job`).
 BASELINE_DENOISE_S = 236.506
 BASELINE_DENOISE_SOURCE = (
-    "stage_denoising_s of a mode off job (15 s 1344x768, 50 sigma points, seed 0, fox prompt, one galaxy at 130 W)"
+    "stage_denoising_s of one mode off job at main b2782108 (15 s 1344x768, 50 sigma points, seed 0, fox prompt, "
+    "one galaxy at 130 W)"
 )
 BASELINE_SHAPE = {"duration_s": 15.0, "steps": 50, "aspect": (16, 9)}
 
 
 def _utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1 << 22), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _mem_available_kb() -> int | None:
@@ -240,8 +207,10 @@ def _attention_summary(report: dict) -> dict | None:
     return summary
 
 
-def _run_job(pipeline, job: dict, directory: Path, row: dict) -> None:
-    """One job. Fills `row` as it goes, so a failure keeps everything measured up to that point."""
+def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict) -> None:
+    """One job. Fills `row` as it goes, so a failure keeps everything measured up to that point. `off_denoise`
+    holds `(job name, denoise seconds)` of the first mode-off job of each (duration, steps, aspect) that ran
+    before it in this file: the same build and session, so the ratio against it does not go stale."""
     prompt = job.get("prompt", "CALIBRATED_FOX_PROMPT")
     if prompt == "CALIBRATED_FOX_PROMPT":
         prompt = CALIBRATED_FOX_PROMPT
@@ -334,6 +303,10 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict) -> None:
     start_forward = int((request.get("start") or {}).get("forward", 0))
     whole_request = start_forward == 0
     denoise_s = stages.get("denoising")
+    shape = (duration_s, steps, aspect)
+    reference = off_denoise.get(shape)
+    if reference is None and request["mode"] == "off" and whole_request and denoise_s:
+        off_denoise[shape] = (job["name"], denoise_s)
     row.update(
         {
             "seq_padded": last_stage.get("seq_padded"),
@@ -398,6 +371,11 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict) -> None:
             )
             if same_shape_as_baseline
             else "not computed: the baseline number is for 15 s, 50 sigma points, 16:9",
+            # Against the first mode-off job of the same length that ran before this one in the same file.
+            "off_job": None if reference is None else reference[0],
+            "speedup_vs_off_job_denoise": round(reference[1] / denoise_s, 4)
+            if (reference is not None and whole_request and denoise_s)
+            else None,
             # A given start state (None without one) and the kept hand-over states (None without dump_states).
             "start": report.get("start"),
             "states_kept": report.get("states"),
@@ -427,17 +405,17 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict) -> None:
     if dump_latents and is_host():
         row["latents"] = output.save_latents(directory)
         for entry in row["latents"].values():
-            entry["sha256"] = _sha256(Path(entry["file"]))
+            entry["sha256"] = file_sha256(entry["file"])
     if request.get("dump_states") and is_host():
         row["states"] = output.save_states(directory / "states")
         for state in row["states"]:
             for part in ("video", "audio"):
                 if part in state:
-                    state[part]["sha256"] = _sha256(Path(state[part]["file"]))
+                    state[part]["sha256"] = file_sha256(state[part]["file"])
 
     for key, name in (("y4m", "sha256_y4m"), ("wav", "sha256_wav")):
         if key in paths:
-            row[name] = _sha256(paths[key])
+            row[name] = file_sha256(paths[key])
             row[f"bytes_{key}"] = paths[key].stat().st_size
     if mp4 is not None:
         row["bytes_mp4"] = mp4.stat().st_size
@@ -487,6 +465,7 @@ def test_c2s_bench(mesh_device, reset_seeds):
     )
 
     failed: list[str] = []
+    off_denoise: dict = {}  # the mode-off denoise times of this run, by (duration, steps, aspect)
     for index, job in enumerate(jobs):
         name = job["name"]
         directory = out_root / name
@@ -503,7 +482,7 @@ def test_c2s_bench(mesh_device, reset_seeds):
         logger.info(f"C2S_JOB_START {index + 1}/{len(jobs)} {name}: {json.dumps(job)[:600]}")
         t_job = time.perf_counter()
         try:
-            _run_job(pipeline, job, directory, row)
+            _run_job(pipeline, job, directory, row, off_denoise)
             row["ok"] = True
         except Exception as error:  # noqa: BLE001 - one job's failure must not stop the others
             row["ok"] = False
@@ -542,6 +521,7 @@ def test_c2s_bench(mesh_device, reset_seeds):
                     "stage_forward_median_s",
                     "transitions_total_s",
                     "speedup_vs_baseline_denoise",
+                    "speedup_vs_off_job_denoise",
                     "attention",
                     "clip_mean",
                     "cache_misses",

@@ -27,10 +27,11 @@ open, which is the way to run several):
 
 Every result is logged as one line `C2S_SPARSE_OP {json}` and appended to the file named by C2S_SPARSE_OUT.
 
+A failed case stops the cases after it (each bigger case assumes the smaller one passed).
+
 Knobs (environment, defaults in brackets):
   C2S_SPARSE_CASES [correctness,whole_clip,upload,timing]   cases of test_c2s_sparse_all, in this order
   C2S_SPARSE_OUT [unset]                 a .jsonl file for the result lines
-  C2S_SPARSE_STOP_ON_FAILURE [0]         1: a failed case stops the cases after it (use it on the device)
   C2S_SPARSE_CAPACITY [120320]           rows of the K/V gather pair; also sets the mask's nb_pad
   C2S_SPARSE_BLOCK_SIZE [64]             rows per mask entry
   C2S_SPARSE_SMALL_ROWS [1024], _SMALL_PREFIX [109], _SMALL_GRID [10x24x33], _SMALL_WINDOWS [1x24x33,3x24x33,3x8x33]
@@ -67,14 +68,10 @@ from ....parallel.config import DiTParallelConfig, ParallelFactor
 from ....parallel.manager import CCLManager
 from ....pipelines.minimax_h3.c2s_mask import normalise_window
 from ....pipelines.minimax_h3.c2s_sparse_minimax_h3 import C2SSparseLayout, expand_block_mask, upload_block_mask
-from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
-    MINIMAX_H3_BUCKET_LADDER_4X8,
-    MiniMaxH3Residency,
-    _resolve_denoise_path,
-    resolve_mesh_preset,
-)
+from ....pipelines.minimax_h3.packing import padded_sequence_length
+from ....pipelines.minimax_h3.pipeline_minimax_h3 import MINIMAX_H3_BUCKET_LADDER_4X8, resolve_mesh_preset
 from ....utils.tensor import from_torch, logical_length_tensor
-from .common import MESH_4X8_RING, REAL_BLOCK_CONFIG, ROPE_FREQ_DIM, fabric_topology
+from .common import MESH_4X8_RING, REAL_BLOCK_CONFIG, ROPE_FREQ_DIM, fabric_topology, pcc
 
 HEADS = REAL_BLOCK_CONFIG["num_attention_heads"]
 HEAD_DIM = REAL_BLOCK_CONFIG["attention_head_dim"]
@@ -163,11 +160,6 @@ def kept_blocks_reference(q, k, v, mask, *, logical_rows: int, block_size: int =
         weights[~has_keys] = 0.0
         out[head] = weights @ vf[head]
     return out, allowed
-
-
-def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
-    a, b = a.flatten().double(), b.flatten().double()
-    return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
 
 
 def row_errors(out: torch.Tensor, ref: torch.Tensor, logical_rows: int, rows_per_shard: int) -> dict:
@@ -266,16 +258,6 @@ class MeshBench:
         self.tp_axis, self.sp_axis = preset["tp_axis"], preset["sp_axis"]
         # The pipeline's rule: the open fabric wins over the preset on a line.
         topology = ttnn.Topology.Linear if fabric_topology(mesh_device) == ttnn.Topology.Linear else preset["topology"]
-        dynamic = _resolve_denoise_path(
-            preset,
-            trace_denoise=None,
-            bucket_denoise=None,
-            bucket_ladder=None,
-            dynamic_length=None,
-            coresident="t2va" in preset.get("residency", MiniMaxH3Residency()).coresident_tasks,
-        ).dynamic_length
-        if not dynamic:
-            pytest.skip("the static block routing serves the dynamic-length denoise path")
         self.tp, self.sp = mesh_device.shape[self.tp_axis], mesh_device.shape[self.sp_axis]
         self.heads = HEADS // self.tp
         self.capacity = _env_int("C2S_SPARSE_CAPACITY", MINIMAX_H3_BUCKET_LADDER_4X8[-1])
@@ -562,8 +544,7 @@ def _timing_layouts(bench) -> list[C2SSparseLayout]:
     layouts = []
     for h_tok, w_tok in _env_dims_list("C2S_SPARSE_TIMING_GRIDS", "24x42,20x35,16x28", 2):
         logical = prefix + frames * h_tok * w_tok
-        align = bench.sp * 32
-        padded = -(-logical // align) * align  # the pipeline's padding: up to sp x 32 rows
+        padded = padded_sequence_length(logical, bench.sp)  # the pipeline's padding: up to sp x 32 rows
         layouts.append(_layout(bench, prefix, (frames, h_tok, w_tok), padded // bench.sp))
     return layouts
 
@@ -694,11 +675,10 @@ CASES: dict[str, Callable] = {
 }
 
 
-def run_cases(bench, names: list[str], emit: Callable[[dict], None]) -> list[str]:
-    """Run the named cases in order. A case that fails or raises is recorded and the next one still runs; with
-    C2S_SPARSE_STOP_ON_FAILURE=1 the cases after a failed one are skipped (on the device each bigger case
-    assumes the smaller one passed)."""
-    stop_on_failure = os.environ.get("C2S_SPARSE_STOP_ON_FAILURE", "0") == "1"
+def run_cases(bench, names: list[str], emit: Callable[[dict], None], *, stop_on_failure: bool = True) -> list[str]:
+    """Run the named cases in order. A case that fails or raises is recorded; the cases after it are skipped (on
+    the device each bigger case assumes the smaller one passed, and a raised device error may leave the mesh in
+    an unknown state) unless ``stop_on_failure`` is off."""
     failures = []
     for index, name in enumerate(names):
         t0 = time.perf_counter()

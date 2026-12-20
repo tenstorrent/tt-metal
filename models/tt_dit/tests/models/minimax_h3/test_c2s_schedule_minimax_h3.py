@@ -319,17 +319,17 @@ def test_alignment_matches_the_speed_example():
 
 def test_formula_argument_checks(expect_error):
     for bad in (0.0, 1.0, -0.1, 1.5):
-        with expect_error(ValueError, None):
+        with expect_error(ValueError, "delta"):
             c2s.cutoff_frequency(0.5, 100.0, 2.0, bad)
-        with expect_error(ValueError, None):
+        with expect_error(ValueError, "eta"):
             c2s.resolved_frequency(0.5, 100.0, 2.0, bad)
-    with expect_error(ValueError, None):
+    with expect_error(ValueError, "sigma"):
         c2s.noise_to_signal(1.1)
-    with expect_error(ValueError, None):
+    with expect_error(ValueError, "frequency"):
         c2s.power_law(0.0, 1.0, 1.0)
-    with expect_error(ValueError, None):
+    with expect_error(ValueError, "positive"):
         PowerLaw(-1.0, 2.0)
-    with expect_error(ValueError, None):
+    with expect_error(ValueError, "sigma points"):
         c2s.shifted_sigmas(1, 12.0)
 
 
@@ -449,26 +449,32 @@ def test_kept_fractions():
 
 def test_build_plan_argument_checks(expect_error):
     ok = C2SConfig(spatial=WAN_SPATIAL, delta=0.005, grids=H3_GRIDS)
-    for bad_sigmas in ([1.0], [1.0, 1.0, 0.0], [0.5, 0.6, 0.0], [1.2, 0.0], [0.5, -0.1]):
-        with expect_error(ValueError, None):
+    for bad_sigmas, word in (
+        ([1.0], "sigma points"),
+        ([1.0, 1.0, 0.0], "decreasing"),
+        ([0.5, 0.6, 0.0], "decreasing"),
+        ([1.2, 0.0], "lie in"),
+        ([0.5, -0.1], "lie in"),
+    ):
+        with expect_error(ValueError, word):
             build_plan(bad_sigmas, H3_FULL, ok)
-    with expect_error(ValueError, None):
+    with expect_error(ValueError, "a grid is"):
         build_plan([1.0, 0.0], (107, 24), ok)
-    with expect_error(ValueError, None):
+    with expect_error(ValueError, "positive integers"):
         build_plan([1.0, 0.0], (107, 0, 42), ok)
     bad_configs = [
-        C2SConfig(spatial=WAN_SPATIAL, delta=1.0, grids=H3_GRIDS),
-        C2SConfig(spatial=WAN_SPATIAL, eta=0.0),
-        C2SConfig(spatial=WAN_SPATIAL, delta=0.005),  # nothing to coarsen
-        C2SConfig(spatial=WAN_SPATIAL, delta=0.005, grids=H3_GRIDS, min_short=12),
-        C2SConfig(spatial=WAN_SPATIAL, delta=0.005, grids=[(30, 21)]),  # taller than the full grid
-        C2SConfig(spatial=WAN_SPATIAL, delta=0.005, grids=[(12, 30), (16, 28)]),  # width shrinks as height grows
-        C2SConfig(spatial=WAN_SPATIAL, delta=0.005, min_short=25),
-        C2SConfig(spatial=WAN_SPATIAL, delta=0.005, min_frames=50),  # frames without a temporal law
-        C2SConfig(spatial=WAN_SPATIAL, temporal=WAN_TEMPORAL, delta=0.005, min_frames=200),
+        (C2SConfig(spatial=WAN_SPATIAL, delta=1.0, grids=H3_GRIDS), "delta must"),
+        (C2SConfig(spatial=WAN_SPATIAL, eta=0.0), "eta must"),
+        (C2SConfig(spatial=WAN_SPATIAL, delta=0.005), "nothing to coarsen"),
+        (C2SConfig(spatial=WAN_SPATIAL, delta=0.005, grids=H3_GRIDS, min_short=12), "either grids"),
+        (C2SConfig(spatial=WAN_SPATIAL, delta=0.005, grids=[(30, 21)]), "does not fit"),  # taller than the full grid
+        (C2SConfig(spatial=WAN_SPATIAL, delta=0.005, grids=[(12, 30), (16, 28)]), "never shrink"),  # width shrinks
+        (C2SConfig(spatial=WAN_SPATIAL, delta=0.005, min_short=25), "min_short"),
+        (C2SConfig(spatial=WAN_SPATIAL, delta=0.005, min_frames=50), "temporal"),  # frames without a temporal law
+        (C2SConfig(spatial=WAN_SPATIAL, temporal=WAN_TEMPORAL, delta=0.005, min_frames=200), "min_frames"),
     ]
-    for config in bad_configs:
-        with expect_error(ValueError, None):
+    for config, word in bad_configs:
+        with expect_error(ValueError, word):
             build_plan([1.0, 0.0], H3_FULL, config)
 
 
@@ -757,7 +763,7 @@ def test_predict_with_windows_a_custom_model_and_overrides(expect_error):
     swapped = plan.predict(prefix_rows=prefix, kept_fractions=override)
     assert swapped.per_forward_ms[-1] == (pytest.approx(1670.5 + 2975.0 * 0.2),) * 2
     assert swapped.per_forward_ms[:-1] == prediction.per_forward_ms[:-1]
-    with expect_error(ValueError, None):
+    with expect_error(ValueError, "kept_fractions"):
         plan.predict(kept_fractions=[0.1])
 
 

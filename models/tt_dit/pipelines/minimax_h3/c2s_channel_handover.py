@@ -5,8 +5,8 @@
 """Per-channel hand-over between resolutions for the MiniMax-H3 C2S experiment: the tables, the gains of
 every grid change and the re-grid function the staged pipeline calls.
 
-Why (measured on native H3 latents, see `c2s_channel_tables.py` and the round-3 notes): a native sample has the
-same spectrum per LATENT CELL at every grid, and the 24 channels have different slopes, so SPEED's expansion
+Why (measured on native H3 latents with `tests/models/minimax_h3/tools/c2s_channel_tables.py`): a native sample has
+the same spectrum per LATENT CELL at every grid, and the 24 channels have different slopes, so SPEED's expansion
 carries flat channels too strong and steep ones too weak; and a pattern that is locked to the grid sits at each
 grid's own last DCT row. With the pipeline's "coupled" noise the state is exactly `sigma * Z + C`, so the clean
 part `C` is known at the hand-over and a gain can act on it alone (`c2s_spectral.spectral_expand_clean`).
@@ -58,7 +58,6 @@ from .c2s_spectral import (
     CHANNEL_GAIN_CLIP,
     TOKEN_FEATURES,
     TopMove,
-    band_catchup,
     channel_match_gain,
     channel_match_gain_radial,
     channel_slope_gain,
@@ -68,13 +67,16 @@ from .c2s_spectral import (
     frequency_ramp,
     idct2,
     spectral_expand_clean,
-    token_band_catchup,
     token_expand_clean,
     token_match_gain,
     top_move_gain,
 )
 
 _F64 = torch.float64
+
+# A re-grid function `fn(latents, *, src_grid, dst_grid, sigma_from, sigma_to, generator, stage_index)` moves the
+# video latents (1, C, T, H, W) to the next stage's grid; it may return `(latents, sigma)`, the stage's start sigma.
+RegridFn = Callable[..., torch.Tensor]
 
 CHANNEL_KINDS = ("none", "match", "match_radial", "slope", "token")
 CHANNEL_TOPS = ("keep", "drop", "move")
@@ -230,6 +232,15 @@ class ChannelHandoverSpec:
 # ---------------------------------------------------------------------------------------------- the tables
 
 
+def file_sha256(path: str | Path) -> str:
+    """The sha256 hex digest of a file, read in 1 MB blocks."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def _log_resample(log_map: torch.Tensor, size: int, dim: int, top: int) -> torch.Tensor:
     """`log_map` along `dim` (n entries) read at the per-cell positions of a grid with `size` entries: index k
     -> k * n / size, linear between the two nearest entries; the last `top` entries map to the last `top`
@@ -265,8 +276,9 @@ def resample_per_cell(power_map: torch.Tensor, hw: tuple[int, int], top: tuple[i
 
 
 class ChannelTables:
-    """The measured per-channel power maps of the native grids (`c2s_channel_tables.py` writes the file), as the
-    mean over the clips that are not excluded, and the map of any other grid from the per-cell law."""
+    """The measured per-channel power maps of the native grids (`tests/models/minimax_h3/tools/c2s_channel_tables.py`
+    writes the file), as the mean over the clips that are not excluded, and the map of any other grid from the
+    per-cell law."""
 
     def __init__(self, path: str | Path, exclude: Sequence[str] = ()) -> None:
         self.path = str(path)
@@ -293,11 +305,7 @@ class ChannelTables:
             self.slopes = fit_channel_slopes(self.dct[self.full], 8.0, self.full[0] / 2.0)[0]
         else:
             self.slopes = torch.from_numpy(data["slopes"]).to(_F64)
-        digest = hashlib.sha256()
-        with open(self.path, "rb") as handle:
-            for block in iter(lambda: handle.read(1 << 20), b""):
-                digest.update(block)
-        self.sha256 = digest.hexdigest()
+        self.sha256 = file_sha256(self.path)
 
     def measured(self, grid: tuple[int, int]) -> bool:
         return (int(grid[0]), int(grid[1])) in self.dct
@@ -377,13 +385,17 @@ class ChannelHandover:
         self._tables = tables
         self._operators: dict[tuple[tuple[int, int], tuple[int, int]], ChannelOperator] = {}
 
-    @property
-    def tables(self) -> ChannelTables:
+    def load_tables(self) -> ChannelTables:
+        """The tables, read from the spec's file on the first call and kept."""
         if self._tables is None:
             if self.spec.tables is None:
                 raise ValueError("this hand-over has no tables file")
             self._tables = ChannelTables(self.spec.tables, self.spec.exclude)
         return self._tables
+
+    @property
+    def tables(self) -> ChannelTables:
+        return self.load_tables()
 
     def operator(self, src_grid: tuple[int, int], dst_grid: tuple[int, int]) -> ChannelOperator:
         key = ((int(src_grid[0]), int(src_grid[1])), (int(dst_grid[0]), int(dst_grid[1])))
@@ -524,8 +536,6 @@ class ChannelHandover:
 
 # ---------------------------------------------------------------------------------------------- pipeline hooks
 
-RegridFn = Callable[..., torch.Tensor]
-
 
 def make_coupled_expand_clean(
     noise_field: torch.Tensor,
@@ -544,11 +554,11 @@ def make_coupled_expand_clean(
     The plan must then start the stage at `s3` (`plan_from_stage_forwards(restart_sigma=)` uses the same rule).
 
     After a call, `.last_gain` describes the gain (for the report) and `.last_expand` holds what a catch-up after
-    the next forward needs (`make_clean_catchup`; the keys `make_catchup` reads are there too)."""
+    the next forward needs (`c2s_minimax_h3.make_catchup`)."""
     if not isinstance(handover, ChannelHandover):
         handover = ChannelHandover(handover)
     if handover.spec.tables is not None:
-        handover.tables  # read the file now: a missing or broken tables file fails before any device work
+        handover.load_tables()  # a missing or broken tables file fails before any device work
     if restart_sigma is not None and not 0.0 < float(restart_sigma) < 1.0:
         raise ValueError(f"restart_sigma must be in (0, 1), got {restart_sigma}")
 
@@ -593,56 +603,6 @@ def make_coupled_expand_clean(
     return regrid_expand_clean
 
 
-def make_clean_catchup(expand: RegridFn, strength: float = 1.0, round_bf16: bool = True, band: str = "new") -> RegridFn:
-    """`c2s_minimax_h3.make_catchup` for a `make_coupled_expand_clean` function: the catch-up after the first
-    forward on the new grid, on the coefficients that expansion left without clean part. For a DCT hand-over
-    those are the ones outside the kept rectangle (and outside a moved top line); for a token hand-over the
-    same rule runs in the DCT domain of the token features (`c2s_spectral.token_band_catchup`). Because a
-    clean-part gain leaves the noise alone, the bands `all` and `all_x0` are valid with any gain."""
-
-    def handover_catchup_clean(latents: torch.Tensor, *, src_grid, dst_grid, sigma_from, **_unused):
-        info = getattr(expand, "last_expand", None)
-        if info is None:
-            raise RuntimeError("catch-up without an expansion before it")
-        if tuple(src_grid) != tuple(dst_grid) or tuple(dst_grid) != tuple(info["grid"]):
-            raise ValueError(
-                f"catch-up on grid {tuple(src_grid)} -> {tuple(dst_grid)}, the expansion went to {info['grid']}"
-            )
-        before = info["x"].to(torch.float32)
-        sigma_before = float(torch.tensor(info["sigma"], dtype=torch.float32))  # the value the stage ran at
-        if round_bf16:
-            before = before.to(torch.bfloat16).to(torch.float32)
-        if info.get("domain") == "token":
-            out = token_band_catchup(
-                before, latents, info["src_hw"], sigma_before, float(sigma_from), info["noise"], strength, band
-            )
-        else:
-            out = band_catchup(
-                before,
-                latents,
-                info["low_hw"],
-                sigma_before,
-                float(sigma_from),
-                info["noise"],
-                strength,
-                band,
-                carried=info.get("carried"),
-            )
-        handover_catchup_clean.last_catchup = {
-            "strength": float(strength),
-            "band": band,
-            "domain": info.get("domain", "dct"),
-            "sigma_before": sigma_before,
-            "sigma_after": float(sigma_from),
-            "low_hw": list(info["low_hw"]),
-            "change_rms": float((out.double() - latents.double()).pow(2).mean().sqrt()),
-        }
-        return out
-
-    handover_catchup_clean.last_catchup = {}
-    return handover_catchup_clean
-
-
 __all__ = [
     "CHANNEL_DEFAULT_RAMP",
     "CHANNEL_KINDS",
@@ -652,7 +612,8 @@ __all__ = [
     "ChannelHandoverSpec",
     "ChannelOperator",
     "ChannelTables",
-    "make_clean_catchup",
+    "RegridFn",
+    "file_sha256",
     "make_coupled_expand_clean",
     "resample_per_cell",
 ]

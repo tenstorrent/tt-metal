@@ -14,7 +14,8 @@ What is pinned:
   the token lattice with its gains;
 * the re-grid function of the pipeline (``make_coupled_expand_clean``): with kind ``none`` it is the coupled
   expansion bit for bit; with any gain the noise of the new state is the coupled field's, exactly;
-* the catch-up after the first forward on the new grid (``make_clean_catchup``) for every kind of hand-over.
+* the catch-up after the first forward on the new grid (``c2s_minimax_h3.make_catchup``) for every kind of
+  hand-over.
 """
 
 import hashlib
@@ -31,10 +32,10 @@ from ....pipelines.minimax_h3.c2s_channel_handover import (
     ChannelHandover,
     ChannelHandoverSpec,
     ChannelTables,
-    make_clean_catchup,
     make_coupled_expand_clean,
     resample_per_cell,
 )
+from ....pipelines.minimax_h3.c2s_minimax_h3 import make_catchup
 from ....pipelines.minimax_h3.c2s_spectral import (
     band_catchup,
     channel_match_gain,
@@ -643,7 +644,7 @@ def test_clean_catchup_for_every_kind_of_hand_over(tables_file, expect_error):
     for spec, domain in cases:
         expand = make_coupled_expand_clean(field, spec)
         with expect_error(RuntimeError, None):
-            make_clean_catchup(expand)(state, src_grid=dst, dst_grid=dst, sigma_from=sigma_next)  # nothing expanded yet
+            make_catchup(expand)(state, src_grid=dst, dst_grid=dst, sigma_from=sigma_next)  # nothing expanded yet
         before, aligned = _regrid(expand, state, dst, sigma)
         info = expand.last_expand
         assert info["domain"] == domain
@@ -653,7 +654,7 @@ def test_clean_catchup_for_every_kind_of_hand_over(tables_file, expect_error):
         after = (before_device.double() + (sigma_next - sigma_device) * (noise_big - aim)).to(torch.float32)
         for band in ("new", "all", "all_x0"):
             for strength in (1.0, 0.5):
-                catchup = make_clean_catchup(expand, strength, band=band)
+                catchup = make_catchup(expand, strength, band=band)
                 got = catchup(
                     after,
                     src_grid=dst,
@@ -688,7 +689,7 @@ def test_clean_catchup_for_every_kind_of_hand_over(tables_file, expect_error):
                     and record["change_rms"] > 0
                 )
         # band "new", full strength: every coefficient the hand-over left without clean part is on the straight path
-        got = make_clean_catchup(expand, 1.0, round_bf16=True)(
+        got = make_catchup(expand, 1.0, round_bf16=True)(
             after, src_grid=dst, dst_grid=dst, sigma_from=sigma_next
         ).double()
         on_path = sigma_next * noise_big + (1 - sigma_next) * aim
@@ -706,10 +707,8 @@ def test_clean_catchup_for_every_kind_of_hand_over(tables_file, expect_error):
             assert difference.numel() > 0
         assert float(difference.abs().max()) < 0.05, spec  # bfloat16 rounding of the state, divided by the step
         with expect_error(ValueError, None):
-            make_clean_catchup(expand)(
-                after, src_grid=src, dst_grid=dst, sigma_from=sigma_next
-            )  # a catch-up changes no grid
-    # kind none: the same numbers as the library call the old hand-over's catch-up makes (rectangle = the old grid)
+            make_catchup(expand)(after, src_grid=src, dst_grid=dst, sigma_from=sigma_next)  # a catch-up changes no grid
+    # kind none: the catch-up works on the DCT rectangle of the source grid, with no mask
     expand = make_coupled_expand_clean(field, {"kind": "none"})
     before, aligned = _regrid(expand, state, dst, sigma)
     assert expand.last_expand["low_hw"] == src and expand.last_expand["carried"] is None

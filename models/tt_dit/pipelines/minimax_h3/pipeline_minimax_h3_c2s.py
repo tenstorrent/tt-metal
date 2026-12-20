@@ -6,53 +6,36 @@
 a request may run its denoise on a smaller latent grid, or as a list of stages with a latent grid and a sigma
 list each. The released checkpoint is used as it is; nothing here changes the model.
 
-`__call__` takes one extra argument, `c2s=` (a dict or a `C2SRequest`):
+`__call__` takes one extra argument, `c2s=` (a dict or a `C2SRequest`; the modes and every key are documented
+on `c2s_minimax_h3.C2SRequest`). How the modes run here:
 
 - mode `off` (or no `c2s`): the base pipeline, untouched. Only time marks are taken, and a copy of the final
   latents when asked. The output is bit-identical to `MiniMaxH3Pipeline`.
-- mode `fixed_grid`: the whole request at latent `grid` = (H, W) with the same frame count. The base `__call__`
-  runs with that grid's canvas (it would otherwise snap any canvas back to the served one), so the noise is
-  drawn at that grid and the layout comes from `build_packed_sequence` at that grid.
-- mode `stages`: a list of stages, each a latent grid and an explicit video sigma list for the Euler solver.
-  One base `_denoise` call per stage. Between stages the latents are on the host as float32 rows, go through a
-  re-grid function (nothing when the grid does not change) and into the next stage. Audio rows pass through
-  unchanged and keep the request's audio schedule at the same forward indices.
-- mode `c2s`: the paper's progressive resolution. The stage list is `c2s_schedule.build_plan` on the request's
-  own video sigmas (power law `spatial`, tolerance `delta`, allowed token `grids`); the grid grows by SPEED's
-  spectral noise expansion (`c2s_spectral.spectral_expand`), after which the stage's first forward runs at the
-  aligned (higher) sigma and steps to the next scheduled sigma, so the forward count does not change. `noise`
-  is `coupled` (first-grid noise and every new coefficient come from the DCT of the baseline's own full-grid
-  noise) or `fresh` (SPEED's code: new draws, seed + 10000 * stage). Audio noise is always the baseline's.
-  `delta=None` gives one full-grid stage and is bit-identical to mode `off`. With `eta` every forward attends
-  through the plan's window (below).
+- mode `fixed_grid`: the base `__call__` runs with the small grid's canvas (it would otherwise snap any canvas
+  back to the served one), so the noise is drawn at that grid and the layout comes from `build_packed_sequence`
+  at that grid.
+- modes `stages` and `c2s`: one base `_denoise` call per stage. Between stages the latents are on the host as
+  float32 rows, go through a re-grid function (nothing when the grid does not change) and into the next stage;
+  audio rows pass through unchanged and keep the request's audio schedule at the same forward indices. Mode
+  `c2s` takes its stages from `c2s_schedule.build_plan` and grows the grid by SPEED's spectral noise expansion
+  (`c2s_spectral.spectral_expand`), after which the stage's first forward runs at the aligned (higher) sigma.
+  `delta=None` gives one full-grid stage and is bit-identical to mode `off`.
 
-Window attention (every mode but `off`): a forward may attend through a window `(wt, wh, ww)` in tokens of its
-own grid instead of densely. The windows come from `attn_window` (one for every forward), `attn_windows` (one
-per forward, None = dense) or, in mode `c2s` with `eta`, from the plan (`max_masks` bounds how many different
-ones). A window is a host-made block mask (`c2s_mask`) read by `ttnn.transformer.sparse_ring_sdpa`; it is
-uploaded once per (layout, window), kept in a cache on the pipeline, and bound to the transformer in
-`_before_step`; a dense forward binds nothing, and every `_denoise` call ends with nothing bound. Mode `off`
-never touches any of it. Needs the dynamic-length denoise path. `attn_dense_above` sends a forward whose mask
-would keep more than a given fraction through the dense op instead (one number, or one per token grid; with
-the per-grid form a grid that is not listed is always dense).
+Window attention (every mode but `off`): a window is a host-made block mask (`c2s_mask`) read by
+`ttnn.transformer.sparse_ring_sdpa`; it is uploaded once per (layout, window), kept in a cache on the pipeline,
+and bound to the transformer in `_before_step`; a dense forward binds nothing, and every `_denoise` call ends
+with nothing bound. Mode `off` never touches any of it. Needs the dynamic-length denoise path and a pipeline
+built without `vsa_config` and `sol_config` (those backends would take the forward before the mask does).
 
 Decode of a final grid below the full one (`decode=`): `auto` tries the VAE at the small canvas ("native")
 and falls back to "dct_up" (noise-free DCT zero-pad of the latents to the full grid, decode at full size) when
 that raises; `native` and `dct_up` force one; `none` skips both decodes.
 
-Hand-over options of mode `c2s` (`handover=`): the carried low band may be scaled per DCT coefficient when the
-grid grows (`equal` from measured native spectra, `taper`, or both; `c2s_spectral.spectral_expand(gain=)`), with
-noise added so the noise level in it does not change. The default `none` is SPEED's expansion as before.
-
-Every mode but `off` also takes `start` (a state file and its sigma instead of the noise draw: the request
-enters its own schedule at `start.forward`, see `C2SStart`) and `dump_states` (the latents right before and
-right after every stage change, and the first state, are kept on the output as `states`).
-
 Every output carries `c2s`, a report with per-forward wall times and one record per `_denoise` call.
 
 What each base trap needed:
 - `__call__` snaps an explicit canvas: `_resolve_explicit_canvas` is overridden while a C2S request is active.
-- `_denoise` frees the prompt embeddings: the prompt is encoded again before every stage after the first.
+- `_denoise` frees the prompt embeddings it is given: every stage but the last gets a device copy of them.
 - `set_timesteps(sigmas=...)` refuses a list that stops above 0: stage schedulers get their fields set directly.
 - the K/V gather pair is bound before the loop, as the base `_denoise_and_decode` does.
 - the seed's generator is local to the base `__call__`: the seed is kept on the request context.
@@ -71,10 +54,12 @@ import numpy as np
 import torch
 from loguru import logger
 
+import ttnn
+
 from ...models.transformers.minimax_h3.length_classes import length_class
 from ...utils import dram_probe
 from ..events import DenoiseStep, null_callback
-from .c2s_channel_handover import make_clean_catchup, make_coupled_expand_clean
+from .c2s_channel_handover import make_coupled_expand_clean
 from .c2s_mask import normalise_window, quantise_windows
 from .c2s_minimax_h3 import (
     C2SPlannedStage,
@@ -109,7 +94,7 @@ from .packing import (
     unpatchify_video_tokens,
     video_latent_num_frames,
 )
-from .pipeline_minimax_h3 import MiniMaxH3Output, MiniMaxH3Pipeline, draw_request_latents
+from .pipeline_minimax_h3 import MiniMaxH3Output, MiniMaxH3Pipeline, _is_host_rank, draw_request_latents
 from .policy import MINIMAX_H3_DEFAULT_ASPECT_RATIO
 from .scheduler import MiniMaxH3Scheduler
 
@@ -263,6 +248,11 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
         if request.mode != "off":
             if any(kwargs.get(name) is not None for name in ("image", "last_image", "references")):
                 raise ValueError(f"c2s mode {request.mode!r} serves t2va only (no image, last_image or references)")
+            if self.vsa_config is not None or self.sol_config is not None:
+                raise ValueError(
+                    f"c2s mode {request.mode!r} needs the dense ring attention: build the pipeline without "
+                    "vsa_config and sol_config (a bound pre-pass would take every forward before a window mask)"
+                )
             ratio = self.vae_config.spatial_compression_ratio
             height, width = kwargs.get("height"), kwargs.get("width")
             if (height is None) != (width is None):
@@ -332,7 +322,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
             audio_latents=ctx.audio_latents if ctx.want_latents else None,
             states=ctx.states if request.dump_states else None,
         )
-        if request.dump_dir is not None:
+        if request.dump_dir is not None and _is_host_rank():
             report["latent_files"] = result.save_latents(request.dump_dir)
         return result
 
@@ -401,9 +391,10 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
         t0 = time.perf_counter()
         skipped = None
         layout = ctx.sparse_layout
-        threshold = ctx.request.dense_above_for((layout.h_tok, layout.w_tok))
-        if window is not None and threshold is not None:
-            if threshold <= 0.0:
+        tokens = (layout.h_tok, layout.w_tok)
+        threshold = ctx.request.dense_above_for(tokens)
+        if window is not None:
+            if ctx.request.dense_grid(tokens):
                 # Limits are given per grid and this grid has none: its forwards are dense, no mask is built.
                 if normalise_window(window, layout.grid) is not None:
                     skipped = {
@@ -412,7 +403,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                         "dense_reason": "grid not listed in attn_dense_above",
                     }
                 window = None
-            else:
+            elif threshold is not None:
                 kept = cache.kept_fraction(layout, window)
                 if kept > threshold:
                     # The sparse op would be slower than the dense one here.
@@ -700,9 +691,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
             run_stages = split_for_catchup(
                 run_stages,
                 coupled_expand,
-                (make_clean_catchup if request.handover_channel is not None else make_catchup)(
-                    coupled_expand, request.handover_catchup, band=request.handover_catchup_band
-                ),
+                make_catchup(coupled_expand, request.handover_catchup, band=request.handover_catchup_band),
                 grid,
             )
         # Resolved before any device work, so a plan with a missing re-grid fails at once: one entry per stage that
@@ -815,9 +804,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                         )
                     t2 = time.perf_counter()
                     if position > 0:
-                        # `_denoise` freed the previous stage's prompt embeddings after the text refiner. (The
-                        # first stage that runs still has the base call's embeddings and transformer.)
-                        prompt_embeds, _ = self.encode_prompt(ctx.prompt)
+                        # The first stage that runs still has the base call's transformer.
                         transformer = self._prepare_transformer()
                         if self.dynamic_length and self.resident_kv_gather_pair:
                             self._bind_kv_gather_pair(transformer)
@@ -826,7 +813,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                         {
                             "regrid_s": round(t1 - t0, 4),
                             "layout_s": round(t2 - t1, 4),
-                            "reencode_s": round(t3 - t2, 4),
+                            "prepare_s": round(t3 - t2, 4),
                             "regrid": None if regrid is None else getattr(regrid, "__name__", str(regrid)),
                             "from_grid": list(grid),
                             "to_grid": list(stage.grid),
@@ -841,10 +828,13 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                 between["since_previous_s"] = round(time.perf_counter() - t_previous, 4)
                 ctx.grid = grid
                 ctx.pending = {"first_forward": stage.first_forward, "between": between}
+                # `_denoise` frees the prompt embeddings it is given after the text refiner: every stage but the
+                # last gets a device copy, so the embeddings are encoded once per request.
+                last = position == len(run_stages) - 1
                 video_rows, audio_rows = self._denoise(
                     transformer,
                     layout,
-                    prompt_embeds,
+                    prompt_embeds if last else ttnn.clone(prompt_embeds),
                     video_rows,
                     audio_rows,
                     make_stage_scheduler(MiniMaxH3Scheduler, self.video_shift, stage.video_sigmas),
@@ -869,6 +859,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                     with self._track_cache_misses(on_event, "vae"):
                         video = self._decode_video(self._vae, video_rows, num_latent_frames, grid[0], grid[1], 0)
                     ctx.decode_mode = "full" if at_full else "native"
+                # The VAE refuses a canvas its tile plan cannot cover with an AssertionError (its decode asserts).
                 except Exception as error:  # noqa: BLE001 - any failure of the untried canvas means "fall back"
                     if at_full or request.decode == "native":
                         raise
@@ -952,13 +943,13 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
             )
         summary = summarize_times(all_forwards)
         # One entry per grid change: its cost between the last forward on the old grid and the first on the new one
-        # (re-grid on the host, new layout, prompt encoded again, the next `_denoise` call's preamble).
+        # (re-grid on the host, new layout, transformer prepared again, the next `_denoise` call's preamble).
         transitions = []
         for stage in stages:
             between = stage["between"]
             if "regrid_s" not in between:  # the first stage that runs, unless a `start` state is re-gridded into it
                 continue
-            parts = [between.get("regrid_s"), between.get("layout_s"), between.get("reencode_s"), stage["preamble_s"]]
+            parts = [between.get("regrid_s"), between.get("layout_s"), between.get("prepare_s"), stage["preamble_s"]]
             transitions.append(
                 {
                     "into_stage": stage["index"],
@@ -970,7 +961,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                     "sigma_model": between.get("regrid_sigma", between.get("sigma_to")),
                     "regrid_s": between.get("regrid_s"),
                     "layout_s": between.get("layout_s"),
-                    "reencode_s": between.get("reencode_s"),
+                    "prepare_s": between.get("prepare_s"),
                     "preamble_s": stage["preamble_s"],
                     "total_s": round(sum(v for v in parts if v is not None), 4),
                     "since_previous_s": between.get("since_previous_s"),

@@ -476,10 +476,9 @@ def build_window_block_mask(
 ):
     """The block mask of one window, in the layout ``sparse_ring_sdpa`` reads, and its counts.
 
-    Returns ``(mask, stats)``. ``mask`` is a bool array ``[sp_factor, nqb_pad / F, sp_factor * nb_pad / F]``
-    (``F = block_size / 64``; ``nqb_pad`` defaults to ``nb_pad``): entry ``[s_q, qb, s_k * nb_pad / F + b]`` says
-    whether the Q block ``qb`` of shard ``s_q`` attends K block ``b`` of shard ``s_k``. ``window=None`` is the
-    whole grid: every pair of blocks with a real row is kept. See the module docstring for the rules.
+    Returns ``(mask, stats)``. ``mask`` is a bool array in the layout of the module docstring (``nqb_pad``
+    defaults to ``nb_pad``), built by the rules given there. ``window=None`` is the whole grid: every pair of
+    blocks with a real row is kept.
 
     ``n_prefix_rows`` = rows in front of the video rows (text + audio); ``padded_rows`` = the padded packed
     length (``sp_factor`` x rows per chip); ``nb_pad`` = the padded count of 64-row blocks per shard, the

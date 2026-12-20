@@ -22,17 +22,25 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Mapping, Sequence
+import statistics
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
 
-from .c2s_channel_handover import ChannelHandoverSpec
-from .c2s_schedule import C2SConfig, C2SForward, C2SPlan
-from .c2s_schedule import C2SStage as C2SScheduleStage
-from .c2s_schedule import PowerLaw, aligned_sigma, build_plan, growth_ratio
-from .c2s_spectral import HANDOVER_GAINS, band_catchup, dct2, handover_gain, idct2, spectral_expand, spectral_resize
+from .c2s_channel_handover import ChannelHandoverSpec, RegridFn
+from .c2s_schedule import C2SConfig, C2SForward, C2SPlan, C2SStage, PowerLaw, aligned_sigma, build_plan, growth_ratio
+from .c2s_spectral import (
+    HANDOVER_GAINS,
+    band_catchup,
+    dct2,
+    handover_gain,
+    idct2,
+    spectral_expand,
+    spectral_resize,
+    token_band_catchup,
+)
 
 # off: the base pipeline. fixed_grid: the whole request on one smaller grid. stages: a hand-written stage list.
 # c2s: the paper's plan from `c2s_schedule.build_plan`, grown by SPEED's expansion `c2s_spectral.spectral_expand`.
@@ -80,9 +88,8 @@ def dct_resize_latents(latents: torch.Tensor, height: int, width: int) -> torch.
 
 # ---------------------------------------------------------------------------------------------- re-grid hook
 
-# A re-grid function `fn(latents, *, src_grid, dst_grid, sigma_from, sigma_to, generator, stage_index)` moves the
-# video latents (1, C, T, H, W) to the next stage's grid; it may return `(latents, sigma)`, the stage's start sigma.
-RegridFn = Callable[..., torch.Tensor]
+# A re-grid function (`c2s_channel_handover.RegridFn`) moves the video latents (1, C, T, H, W) to the next stage's
+# grid; it may return `(latents, sigma)`, the stage's start sigma.
 
 
 def regrid_identity(latents: torch.Tensor, *, src_grid, dst_grid, **_unused) -> torch.Tensor:
@@ -172,10 +179,16 @@ def make_coupled_expand(
 
 
 def make_catchup(expand: RegridFn, strength: float = 1.0, round_bf16: bool = True, band: str = "new") -> RegridFn:
-    """The correction that follows the first forward after `expand` (a `make_coupled_expand` function) grew the
-    grid: `c2s_spectral.band_catchup` on the state that forward left, with the state, the aligned sigma, the
-    carried block and the noise of that expansion. It is a re-grid function on one grid (`src_grid == dst_grid`),
-    so the staged loop runs it between the two halves of the stage (`split_for_catchup`).
+    """The correction that follows the first forward after `expand` (a `make_coupled_expand` or
+    `c2s_channel_handover.make_coupled_expand_clean` function) grew the grid: `c2s_spectral.band_catchup` on the
+    state that forward left, with the state, the aligned sigma, the carried coefficients and the noise of that
+    expansion. It is a re-grid function on one grid (`src_grid == dst_grid`), so the staged loop runs it between
+    the two halves of the stage (`split_for_catchup`).
+
+    The carried coefficients are the expansion's `low_hw` rectangle, or its `carried` mask when a hand-over moved
+    or cut some (a clean-part gain leaves the noise alone, so the bands `all` and `all_x0` are valid with any
+    gain). For a token-lattice hand-over (`domain` "token") the same rule runs in the DCT domain of the token
+    features (`c2s_spectral.token_band_catchup`).
 
     `round_bf16`: the device holds the latents as bfloat16, so the state the forward started from is the
     expansion's output rounded to bfloat16; the velocity is taken against that."""
@@ -192,12 +205,27 @@ def make_catchup(expand: RegridFn, strength: float = 1.0, round_bf16: bool = Tru
         sigma_before = float(torch.tensor(info["sigma"], dtype=torch.float32))  # the value the stage ran at
         if round_bf16:
             before = before.to(torch.bfloat16).to(torch.float32)
-        out = band_catchup(
-            before, latents, info["low_hw"], sigma_before, float(sigma_from), info["noise"], strength, band
-        )
+        domain = info.get("domain", "dct")
+        if domain == "token":
+            out = token_band_catchup(
+                before, latents, info["src_hw"], sigma_before, float(sigma_from), info["noise"], strength, band
+            )
+        else:
+            out = band_catchup(
+                before,
+                latents,
+                info["low_hw"],
+                sigma_before,
+                float(sigma_from),
+                info["noise"],
+                strength,
+                band,
+                carried=info.get("carried"),
+            )
         handover_catchup.last_catchup = {
             "strength": float(strength),
             "band": band,
+            "domain": domain,
             "sigma_before": sigma_before,
             "sigma_after": float(sigma_from),
             "low_hw": list(info["low_hw"]),
@@ -261,8 +289,8 @@ def load_native_spectra(path: str | Path) -> dict[tuple[int, int], torch.Tensor]
     """The native radial spectra per latent grid from a JSON file, `{(H, W): power}` (float64, bin i = frequency
     i + 1 cycles per short side, as `c2s_spectral.spatial_power_spectrum` returns them).
 
-    File: `{"grids": {"24x42": {"power": [...]}, "32x56": {...}, ...}}` (other keys are ignored; the tool
-    `c2s_native_spectra.py` writes it from final latents of fixed-grid runs)."""
+    File: `{"grids": {"24x42": {"power": [...]}, "32x56": {...}, ...}}` (other keys are ignored;
+    `tests/models/minimax_h3/tools/c2s_native_spectra.py` writes it from final latents of fixed-grid runs)."""
     data = json.loads(Path(path).read_text())
     grids = data.get("grids") if isinstance(data, Mapping) else None
     if not isinstance(grids, Mapping) or not grids:
@@ -388,8 +416,9 @@ def _grid(value, what: str) -> tuple[int, int]:
 
 
 @dataclass(frozen=True)
-class C2SStage:
-    """One denoise stage: a latent grid and its video sigma list (n forwards = n + 1 values).
+class C2SStageSpec:
+    """One denoise stage of a mode `stages` request: a latent grid and its video sigma list (n forwards = n + 1
+    values).
 
     Give either `sigmas` (explicit, strictly decreasing) or `base_range` = `[first, last]`, inclusive indices
     into the request's own video sigma list (so `[0, 24]` is the first 24 forwards of a 50-point schedule).
@@ -402,8 +431,8 @@ class C2SStage:
     regrid: str | RegridFn | None = None
 
     @classmethod
-    def from_any(cls, value: "C2SStage | Mapping", index: int) -> "C2SStage":
-        if isinstance(value, C2SStage):
+    def from_any(cls, value: "C2SStageSpec | Mapping", index: int) -> "C2SStageSpec":
+        if isinstance(value, C2SStageSpec):
             return value
         unknown = set(value) - {"grid", "sigmas", "base_range", "regrid"}
         if unknown:
@@ -690,7 +719,7 @@ class C2SRequest:
 
     mode: str = "off"
     grid: tuple[int, int] | None = None
-    stages: tuple[C2SStage, ...] = ()
+    stages: tuple[C2SStageSpec, ...] = ()
     decode: str = "auto"
     audio_noise: str = "baseline"
     return_latents: bool = False
@@ -832,7 +861,7 @@ class C2SRequest:
         elif mode == "stages":
             if grid is not None or not stages:
                 raise ValueError("c2s mode 'stages' needs a non-empty 'stages' list and takes no 'grid'")
-            stages = tuple(C2SStage.from_any(stage, index) for index, stage in enumerate(stages))
+            stages = tuple(C2SStageSpec.from_any(stage, index) for index, stage in enumerate(stages))
         else:
             if grid is not None or stages:
                 raise ValueError("c2s mode 'c2s' takes no 'grid' and no 'stages' (the plan makes them)")
@@ -1028,12 +1057,16 @@ class C2SRequest:
         return HandoverGains(self.handover_gain, self.handover_rho, spectra)
 
     def dense_above_for(self, tokens_hw: Sequence[int]) -> float | None:
-        """The kept fraction above which a forward on the token grid `(h_tok, w_tok)` runs dense. None = no limit
-        (every window goes through the sparse op); 0.0 = every forward on that grid is dense (the request gives
-        the limits per grid and does not list this one)."""
+        """The kept fraction above which a forward on the token grid `(h_tok, w_tok)` runs dense; None = no such
+        limit on that grid (with limits per grid, `dense_grid` says whether the grid is left dense altogether)."""
         if self.attn_dense_above_by_grid is not None:
-            return dict(self.attn_dense_above_by_grid).get((int(tokens_hw[0]), int(tokens_hw[1])), 0.0)
+            return dict(self.attn_dense_above_by_grid).get((int(tokens_hw[0]), int(tokens_hw[1])))
         return self.attn_dense_above
+
+    def dense_grid(self, tokens_hw: Sequence[int]) -> bool:
+        """Whether every forward on the token grid runs dense: the request gives its limits per grid and does not
+        list this one."""
+        return self.attn_dense_above_by_grid is not None and self.dense_above_for(tokens_hw) is None
 
     @property
     def dense_above_setting(self):
@@ -1335,7 +1368,7 @@ def plan_from_stage_forwards(
             raise ValueError(f"restart_sigma must be in (0, 1), got {restart_sigma}")
         if respace and (shift is None or float(shift) <= 0.0):
             raise ValueError("a re-spaced restart needs the video shift")
-    stages: list[C2SScheduleStage] = []
+    stages: list[C2SStage] = []
     start = 0
     while start < len(forwards):
         end = start
@@ -1358,7 +1391,7 @@ def plan_from_stage_forwards(
                 forwards[start + offset] = replace(forwards[start + offset], model_sigma=stage_sigmas[offset])
             first = forwards[start]
         stages.append(
-            C2SScheduleStage(
+            C2SStage(
                 index=len(stages),
                 grid=first.grid,
                 first=start,
@@ -1454,14 +1487,12 @@ def summarize_times(values: Sequence[float]) -> dict[str, float | None]:
     values = [float(v) for v in values]
     if not values:
         return {"first": None, "median": None, "min": None, "max": None, "mean": None, "count": 0}
-    rest = sorted(values[1:] if len(values) > 1 else values)
-    middle = len(rest) // 2
-    median = rest[middle] if len(rest) % 2 else 0.5 * (rest[middle - 1] + rest[middle])
+    rest = values[1:] if len(values) > 1 else values
     return {
         "first": values[0],
-        "median": median,
-        "min": rest[0],
-        "max": rest[-1],
+        "median": statistics.median(rest),
+        "min": min(rest),
+        "max": max(rest),
         "mean": sum(values) / len(values),
         "count": len(values),
     }
@@ -1480,7 +1511,7 @@ __all__ = [
     "C2S_NOISE",
     "C2SPlannedStage",
     "C2SRequest",
-    "C2SStage",
+    "C2SStageSpec",
     "C2SStart",
     "HandoverGains",
     "REGRID_FUNCTIONS",

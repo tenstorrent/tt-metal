@@ -72,6 +72,18 @@ def idct2(coefficients: torch.Tensor) -> torch.Tensor:
 # ------------------------------------------------------------------------------------------------ Resolution transition
 
 
+def _expansion_sizes(x: torch.Tensor, new_hw: Tuple[int, int], sigma: float) -> Tuple[int, int, int, int]:
+    if x.ndim < 2:
+        raise ValueError("x needs at least the two spatial axes")
+    if not 0.0 <= sigma <= 1.0:
+        raise ValueError(f"sigma must be in [0, 1], got {sigma}")
+    h, w = int(x.shape[-2]), int(x.shape[-1])
+    big_h, big_w = int(new_hw[0]), int(new_hw[1])
+    if big_h < h or big_w < w or big_h * big_w == h * w:
+        raise ValueError(f"cannot expand ({h}, {w}) to ({big_h}, {big_w}): no axis may shrink and one must grow")
+    return h, w, big_h, big_w
+
+
 def spectral_expand(
     x: torch.Tensor,
     new_hw: Tuple[int, int],
@@ -107,14 +119,7 @@ def spectral_expand(
 
     Returns ``(x_expanded in x's dtype, aligned sigma as float)``.
     """
-    if x.ndim < 2:
-        raise ValueError("x needs at least the two spatial axes")
-    if not 0.0 <= sigma <= 1.0:
-        raise ValueError(f"sigma must be in [0, 1], got {sigma}")
-    h, w = int(x.shape[-2]), int(x.shape[-1])
-    big_h, big_w = int(new_hw[0]), int(new_hw[1])
-    if big_h < h or big_w < w or big_h * big_w == h * w:
-        raise ValueError(f"cannot expand ({h}, {w}) to ({big_h}, {big_w}): no axis may shrink and one must grow")
+    h, w, big_h, big_w = _expansion_sizes(x, new_hw, sigma)
     shape = (*x.shape[:-2], big_h, big_w)
     if noise is None:
         if generator is None:
@@ -175,7 +180,7 @@ def band_catchup(
     ``carried`` (optional): a bool array over the new grid's DCT plane, ``(H2, W2)`` or broadcastable to the
     state, True where the expansion put carried content. It replaces the rectangle ``low_hw`` (which is then only
     checked for size) for hand-overs whose carried coefficients are not the low rectangle (a dropped top row, a
-    top row moved to the new grid's top row: :func:`spectral_expand_clean`). ``None`` is the rectangle, as before.
+    top row moved to the new grid's top row: :func:`spectral_expand_clean`). ``None`` is the rectangle ``low_hw``.
 
     ``x_before`` is the state right after :func:`spectral_expand` (at ``sigma_before``, its aligned sigma),
     ``x_after`` the state one Euler step later (at ``sigma_after``), both ``(..., H2, W2)``; ``low_hw`` is the
@@ -224,29 +229,23 @@ def band_catchup(
     aim = unit - velocity
     rebuilt = float(sigma_after) * unit + (1.0 - float(sigma_after)) * aim
     dtype = x_after.dtype if x_after.is_floating_point() else _F64
-    if carried is not None:
+    if carried is None:
+        mask = torch.zeros(before.shape[-2:], dtype=torch.bool)
+        mask[:h, :w] = True
+    else:
         mask = torch.as_tensor(carried)
         if mask.dtype != torch.bool:
             raise ValueError("carried must be a bool array over the new grid's DCT plane")
-        try:
-            mask = mask.broadcast_to(before.shape)
-        except RuntimeError:
-            raise ValueError(
-                f"carried {tuple(mask.shape)} does not broadcast to the state {tuple(before.shape)}"
-            ) from None
-        if band == "all_x0":
-            prediction = before - float(sigma_before) * velocity
-            rebuilt = torch.where(mask, float(sigma_after) * unit + (1.0 - float(sigma_after)) * prediction, rebuilt)
-        out = after + float(strength) * (rebuilt - after)
-        if band == "new":
-            out = torch.where(mask, after, out)
-        return idct2(out).to(dtype)
+    try:
+        mask = mask.broadcast_to(before.shape)
+    except RuntimeError:
+        raise ValueError(f"carried {tuple(mask.shape)} does not broadcast to the state {tuple(before.shape)}") from None
     if band == "all_x0":
-        prediction = before[..., :h, :w] - float(sigma_before) * velocity[..., :h, :w]
-        rebuilt[..., :h, :w] = float(sigma_after) * unit[..., :h, :w] + (1.0 - float(sigma_after)) * prediction
+        prediction = before - float(sigma_before) * velocity
+        rebuilt = torch.where(mask, float(sigma_after) * unit + (1.0 - float(sigma_after)) * prediction, rebuilt)
     out = after + float(strength) * (rebuilt - after)
     if band == "new":
-        out[..., :h, :w] = after[..., :h, :w]
+        out = torch.where(mask, after, out)
     return idct2(out).to(dtype)
 
 
@@ -318,12 +317,7 @@ def equal_gain(
     if not bool((source > 0).all()) or not bool((target[:bins] > 0).all()):
         raise ValueError("spectra must be positive")
     log_ratio = torch.log(target[:bins] / (float(area_ratio) * source))  # at w = 1 .. bins
-    position = (dct_radial_frequency(height, width) - 1.0).clamp(0.0, float(bins - 1))
-    lower = position.floor().to(torch.int64).clamp(max=bins - 1)
-    upper = (lower + 1).clamp(max=bins - 1)
-    fraction = position - lower.to(_F64)
-    interpolated = log_ratio[lower] * (1.0 - fraction) + log_ratio[upper] * fraction
-    gain = torch.exp(0.5 * interpolated).clamp(max=1.0)
+    gain = torch.exp(0.5 * _radial_to_plane(log_ratio, height, width)).clamp(max=1.0)
     gain[0, 0] = 1.0
     return gain
 
@@ -401,18 +395,6 @@ def _gain_array(value, lead: Tuple[int, ...], block: Tuple[int, ...], what: str)
     return gain
 
 
-def _expansion_sizes(x: torch.Tensor, new_hw: Tuple[int, int], sigma: float) -> Tuple[int, int, int, int]:
-    if x.ndim < 2:
-        raise ValueError("x needs at least the two spatial axes")
-    if not 0.0 <= sigma <= 1.0:
-        raise ValueError(f"sigma must be in [0, 1], got {sigma}")
-    h, w = int(x.shape[-2]), int(x.shape[-1])
-    big_h, big_w = int(new_hw[0]), int(new_hw[1])
-    if big_h < h or big_w < w or big_h * big_w == h * w:
-        raise ValueError(f"cannot expand ({h}, {w}) to ({big_h}, {big_w}): no axis may shrink and one must grow")
-    return h, w, big_h, big_w
-
-
 def spectral_expand_clean(
     x: torch.Tensor,
     new_hw: Tuple[int, int],
@@ -438,9 +420,9 @@ def spectral_expand_clean(
     z_new_block  the unit noise of the new state in the DCT domain, ``(..., H2, W2)``.
     gain         over the carried block: ``(h, w)``, ``(C, h, w)`` for a state ``(..., C, T, h, w)`` (one gain
                  per channel, every frame), or anything that broadcasts to ``(..., h, w)``. Any value >= 0.
-                 ``None`` = 1. With ``z_old=None`` and no ``move`` that case runs SPEED's arithmetic itself and
-                 is bit-identical to ``spectral_expand(x, new_hw, sigma, noise=z_new_block)``; a gain of ones
-                 equals it to float64 rounding.
+                 ``None`` = 1. With ``z_old=None`` and no ``move`` that case is the call
+                 ``spectral_expand(x, new_hw, sigma, noise=z_new_block)``; a gain of ones equals it to float64
+                 rounding.
     move         :class:`TopMove`: the last rows / columns of the block are moved to the last rows / columns of
                  the new block instead of staying in place.
 
@@ -454,12 +436,11 @@ def spectral_expand_clean(
         raise ValueError(f"z_new_block must have shape {shape}, got {tuple(z_new_block.shape)}")
     if z_old is not None and tuple(z_old.shape) != tuple(x.shape):
         raise ValueError(f"z_old must have x's shape {tuple(x.shape)}, got {tuple(z_old.shape)}")
+    if gain is None and move is None and z_old is None:
+        return spectral_expand(x, new_hw, sigma, noise=z_new_block)  # sigma * z + C, as it is
     r = growth_ratio(h * w, big_h * big_w)
     dtype = x.dtype if x.is_floating_point() else _F64
     coefficients = sigma * z_new_block.to(_F64)
-    if gain is None and move is None and z_old is None:
-        coefficients[..., :h, :w] = dct2(x)  # sigma * z + C, as it is: SPEED's own arithmetic
-        return (kappa(sigma, r) * idct2(coefficients)).to(dtype), aligned_sigma(sigma, r)
     if z_old is None:
         clean = dct2(x) - coefficients[..., :h, :w]
     else:
@@ -476,11 +457,7 @@ def spectral_expand_clean(
             raise ValueError(
                 f"move: the last {rows} rows / {cols} columns of ({big_h}, {big_w}) overlap the carried block ({h}, {w})"
             )
-        carried = carried.clone() if carried is clean else carried
-        if rows:
-            carried[..., h - rows :, :] = 0.0
-        if cols:
-            carried[..., :, w - cols :] = 0.0
+        carried = drop_top(carried, rows, cols)
     coefficients[..., :h, :w] += carried
     if move is not None:
 

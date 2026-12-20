@@ -561,18 +561,22 @@ class MiniMaxH3Attention(Module):
 
     def set_static_block_routing(self, routing: dict | None) -> None:
         """Bind a host-made block mask: `{"block_mask", "block_counts", "block_size"}` as
-        `ttnn.transformer.sparse_ring_sdpa` takes them (`block_counts` may be None; on the dynamic-length path the
-        mask is laid out at the gather capacity's `nb_pad`). The forward then runs the block-sparse ring attention
-        over it, kept blocks only, with no gate and no coarse branch, and leaves the tensors allocated: they are the
-        caller's. None restores the dense ring attention. A bound VSA or Sol pre-pass takes precedence."""
+        `ttnn.transformer.sparse_ring_sdpa` takes them (`block_counts` may be None: the mask is laid out at the
+        gather capacity's `nb_pad` and the length tensor hides the pad tail). The forward then runs the block-sparse
+        ring attention over it, kept blocks only, with no gate and no coarse branch, and leaves the tensors
+        allocated: they are the caller's. None restores the dense ring attention. Dynamic-length ring attention
+        only, eager only, and not while a VSA or Sol pre-pass is bound."""
         if routing is not None:
             if not self.use_ring:
                 raise ValueError("a static block routing needs a sequence-parallel (ring) attention")
-            if routing.get("block_counts") is None and not self.dynamic_length:
+            if not self.dynamic_length:
                 raise ValueError(
-                    "a static block routing without block_counts needs dynamic_length: only the length tensor "
-                    "hides the pad tail"
+                    "a static block routing needs dynamic_length: only the length tensor hides the pad tail"
                 )
+            if self.vsa_prepass is not None or self.sol_prepass is not None:
+                raise ValueError("a static block routing cannot be bound while a VSA or Sol pre-pass is")
+            if ttnn.is_trace_capture_active(self.mesh_device):
+                raise RuntimeError("a static block routing is eager-only: a trace would bake in the mask's address")
         self.static_block_routing = routing
 
     def _vsa_program_config(self) -> ttnn.SDPAProgramConfig:
