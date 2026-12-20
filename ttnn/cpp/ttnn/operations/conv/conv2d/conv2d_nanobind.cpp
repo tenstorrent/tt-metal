@@ -413,7 +413,7 @@ void bind_conv2d(nb::module_& mod) {
         - Stride ≤ kernel size in both dimensions
         - Input tensor supports folding (DRAM except bfloat8_b, or L1 Height-sharded)
         - Input dimensions after padding are divisible by stride values
-        - No padding, or padding_mode is Zeros
+        - No padding, or padding_mode is Zeros (unless stride is 1, where nothing is folded)
 
         Example:
         For small channel counts (like 3 RGB channels) with stride=2x2, kernel=7x7:

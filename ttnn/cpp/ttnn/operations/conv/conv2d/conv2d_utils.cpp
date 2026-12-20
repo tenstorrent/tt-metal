@@ -1481,9 +1481,13 @@ bool auto_enable_kernel_folding(
             (input_memory_config.is_dram() && (input_layout == Layout::ROW_MAJOR || is_zero_padding)) ||
             (input_memory_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED));
     }
-    TT_FATAL(
-        !(enable_folding_.value() && replicate_padding),
-        "Conv2D kernel stride folding doesn't support padding_mode Replicate with nonzero padding");
+    if (enable_folding_.value() && replicate_padding) {
+        // Nothing is folded with stride 1, so leave that case unfolded.
+        TT_FATAL(
+            stride[0] == 1 && stride[1] == 1,
+            "Conv2D kernel stride folding doesn't support padding_mode Replicate with nonzero padding");
+        return false;
+    }
     return enable_folding_.value();
 }
 Tensor fold_input_tensor_if_required(

@@ -5372,6 +5372,37 @@ def test_conv2d_replicate_pad_forced_folding_raises(device):
         )
 
 
+# With stride 1 nothing is folded, so forcing folding with replicate padding still replicates.
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+def test_conv2d_replicate_pad_forced_folding_stride_1(device):
+    torch.manual_seed(0)
+    x = torch.randn(1, 32, 16, 16).to(torch.bfloat16)
+    x[:, :, 0, :], x[:, :, -1, :] = 10, -10
+    w = torch.randn(32, 32, 3, 3).to(torch.bfloat16)
+    ref = torch.nn.functional.conv2d(torch.nn.functional.pad(x.float(), (1, 1, 1, 1), mode="replicate"), w.float())
+    conv_config = ttnn.Conv2dConfig(
+        weights_dtype=ttnn.bfloat16, padding_mode=ttnn.PaddingMode.Replicate, enable_kernel_stride_folding=True
+    )
+    out, (out_h, out_w) = ttnn.conv2d(
+        input_tensor=ttnn.from_torch(x.permute(0, 2, 3, 1).contiguous(), ttnn.bfloat16),
+        weight_tensor=ttnn.from_torch(w, ttnn.bfloat16),
+        in_channels=32,
+        out_channels=32,
+        device=device,
+        kernel_size=(3, 3),
+        stride=(1, 1),
+        padding=(1, 1),
+        batch_size=1,
+        input_height=16,
+        input_width=16,
+        conv_config=conv_config,
+        return_output_dim=True,
+    )
+    out = ttnn.to_torch(out).float().reshape(1, out_h, out_w, 32).permute(0, 3, 1, 2)
+    passing, pcc_msg = check_with_pcc_without_tensor_printout(out, ref, pcc=0.99)
+    assert passing, pcc_msg
+
+
 # Width-sharded smoke test: replicate padding should work for WS halo as well.
 # WS needs enough channels per core; use larger input_channels and act_block_w.
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
