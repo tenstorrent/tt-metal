@@ -351,6 +351,21 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
 - A third radix round for exact 32-bit indexer select in decode (~3 h): sel24 closes all non-tie misses in
   emulation.
 - GDP compute on idle cores at B=16 (~10-15 h, about -0.32 ms/step).
+- Batched prefill as default (~1.5 h of checks; opt-in: NEMOCHONK_PREFILL_BATCH=1 NEMOCHONK_PREFILL_ROWINV=1).
+  - Passed:
+    - pbatch_diag7 at 0fcb559aba6, with the ordered all-reduce (all-gather plus an fp32 sum in chip order): every
+      block and all-reduce max|d| 0 between batched and per-row.
+    - test_prefill_batch: logits, GDP state and MQA caches (owned positions) bit-identical for all 6 rows.
+    - pbatch_wc3 warmcheck at 5f2fa6ab360, before the ordered all-reduce: 0 new programs after warm-up, replay
+      bit-identical.
+    - Burst of 16x128: ~880 ms batched vs ~1610-1945 ms per-row. ROWINV costs +4-10% per row.
+  - Open:
+    - Warmcheck with the ordered all-reduce (pbatch_wc4, ~25 min).
+    - Served DRAM peak at 32K/128K prompts (rowinv_mem1, ~20 min). The all-reduce gathers 4 partials, so if the
+      peak does not fit, the gather and sum move to row pieces (~1 h more).
+    - A served soak (api, bench, gpqa10 with it on, ~50 min).
+    - L1_SMALL with ROWINV on was never measured. The ROWINV path uses a stock all_gather and bypasses AR_SEMS.
+  - Both jobs were queued, then withdrawn at the endgame decision for lack of time.
 
 ## Versions
 - Claude Code 2.1.353; model claude-opus-5-5 (lead and stage agents), sonnet for a few survey/support agents;
