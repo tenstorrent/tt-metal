@@ -54,7 +54,7 @@ class FlashInput:
         # Raw request bounds remain available for acknowledgements. All
         # projections instead consume this fixed-address compute record.
         self.compute_record = allocate(1, 1, 1, 3)
-        self.committed = allocate(num_users, 8)
+        self.committed = allocate(num_users, 16)
 
     def __call__(self, ids: ttnn.Tensor, metadata: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
         """Return local embedding IDs, absolute positions (UINT32_MAX for pads) and preceding IDs."""

@@ -32,9 +32,9 @@ void kernel_main() {
     const auto positions = TensorAccessor(positions_args, get_arg_val<uint32_t>(5), local_tokens * 4);
     const auto tail = TensorAccessor(tail_args, get_arg_val<uint32_t>(6), 64);
     const auto work = TensorAccessor(work_args, get_arg_val<uint32_t>(7), 12);
-    const auto committed = TensorAccessor(committed_args, get_arg_val<uint32_t>(8), 32);
+    const auto committed = TensorAccessor(committed_args, get_arg_val<uint32_t>(8), 64);
     const uint32_t header = (get_write_ptr(0) + 63) & ~63u;
-    const uint32_t source = header + 64;
+    const uint32_t source = header + 128;
     const uint32_t previous = source + chunk * 4;
     const uint32_t natural = previous + page * 4;
     const uint32_t pos = natural + (chunk + page) * 4;
@@ -65,9 +65,9 @@ void kernel_main() {
     uint32_t carry = 0;
     if constexpr (serving) {
         if (start % 64) {
-            noc_async_read(committed.get_noc_addr(slot), header + 32, 4);
+            noc_async_read(committed.get_noc_addr(slot), header + 64, 4);
             noc_async_read_barrier();
-            carry = record[8] < start ? page : 0;
+            carry = record[16] < start ? page : 0;
         }
     }
     const uint32_t compute_start = start - carry;
@@ -99,9 +99,9 @@ void kernel_main() {
         noc_async_write(natural + (carry + i) * 4, history.get_noc_addr(first + i / page), page * 4);
     }
     record[1] = compute_start;
-    record[8] = cap;
+    record[16] = cap;
     noc_async_write(header, work.get_noc_addr(0), 12);
-    noc_async_write(header + 32, committed.get_noc_addr(slot), 4);
+    noc_async_write(header + 64, committed.get_noc_addr(slot), 4);
     noc_async_write_barrier();
     const uint32_t begin = chip * local_tokens;
     for (uint32_t j = 0; j < 16; ++j) {

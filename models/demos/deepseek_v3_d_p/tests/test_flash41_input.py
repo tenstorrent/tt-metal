@@ -162,6 +162,7 @@ def test_flash41_retained_page(mesh_device):
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
             begin = min(start, state.ends[slot])
             state.commit(c)
+            assert torch.equal(_read(stage.committed)[:, ::16], torch.tensor(state.ends).expand(32, -1))
             stop = state.retained[slot]
             history[slot, start:stop] = values[: stop - start]
             live = max(begin, state.ends[slot])
