@@ -47,7 +47,28 @@ Where the gap is:
   MQA at B=16 is opt-in after the served hang. GDP is 2.4 ms (120 us vs 44 us per layer at B=16).
 
 ### 2. Prefill (FPU util = FPU floor / measured; served L1 reserve on)
-PREFILL_PENDING
+final_prefill at 100095d274a, 12:00Z: release defaults (SEL32 off, per-row prefill), bench_prefill, warm. FPU floor
+= tile-matmuls per chip at hifi2 and 950 MHz. Weight floor = weight bytes per chip / 512 GB/s.
+
+| prompt | measured s | tok/s | FPU floor s | FPU util | chunks (8192 tokens each, s) |
+|---|---|---|---|---|---|
+| 128 | 0.104 | 1226 | 0.0017 | 0.017 (weight floor 0.046 s -> **0.44 of the DRAM floor**) | 0.104 |
+| 4096 | 0.456 | 8988 | 0.057 | 0.125 | 0.456 |
+| 32768 | 4.128 | 7938 | 0.478 | 0.116 | 0.86, 0.993, 1.086, 1.189 |
+| 1048320 (final_speed, 03:30Z, **measured with SEL32 on**) | 1441.8 (~24 min) | 727 | ~36 | 0.025 | 0.92 first, median 11.1, 20.8 last |
+
+- Weight floor at 128 comes from tools/roofline.py at 128 rows: 23.5 GB per chip, counting the 471 of the experts
+  per layer that uniform routing of 128 tokens x top-k touches. At 128 tokens prefill is bound by weight reads, not
+  the FPU.
+- Breakdown of one 8192 chunk at position 0 (synchronized per part, total 0.929 s): MoE 0.306, GDP 0.183, cache
+  write/read 0.174, MQA 0.161, all-reduce 0.064, dense 0.034, embed and the rest 0.006.
+  - With SEL32 on (final_speed), MQA was 0.221 and the total 0.980.
+- Long context: chunk time grows linearly with the chunk's position, from 0.92 s at 0 to 20.8 s at ~1M. The growth
+  is MQA work over all earlier keys (key-chunked above 128K keys: Kc 8192, two passes). FPU util therefore falls
+  to 0.025 at 1M.
+- Not run: the per-part breakdown of one chunk at 131072 and 1040384, over a synthetic cache with MQA sub-parts.
+  bench_prefill supports it (NEMO_BREAKDOWN_AT), but the job ran without it and there was no device time to
+  rerun. Also not measured: 1M with SEL32 off.
 
 ### 3. Served speed through vLLM (rc_final2 at 44ac37d56ea, 04:42Z; served_bench)
 - 128 in / 128 out, 1 user: TTFT 122 ms, 5.31-5.83 ms/token (171.5-188.2 tok/s/user).
