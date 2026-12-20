@@ -1,4 +1,4 @@
-Current item: measure ARC completion and compare identical task manifests | started 2026-12-20 12:52:41 UTC | next: ARC-2 then the W2 arithmetic control | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: finish the paired ARC-2 comparison | started 2026-12-20 13:11:49 UTC | next: W2 against FP32 and exact session replay | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -122,24 +122,24 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 12:52:41 UTC
+## Run cost at 2026-12-20 13:11:50 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,403.2116 API-equivalent · 2,635,327,314 tokens
+$1,403.4720 API-equivalent · 2,635,836,414 tokens
 
-45.5030 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+45.8220 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2619473856 | 2598555622 | 0 | 4868739 | 2624342595 | 1401.5177 | 150.7913 |
+| gpt-6.3-astra | 2619981904 | 2599061682 | 0 | 4869791 | 2624851695 | 1401.7781 | 151.1103 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2630396552 | 2609194747 | 0 | 4930762 | 2635327314 | 1403.2116 | 45.5030 |
+| Total (elapsed) | 2630904600 | 2609700807 | 0 | 4931814 | 2635836414 | 1403.4720 | 45.8220 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1122324765 | 1113922771 | 0 | 1892874 | 1124217639 | 588.5000 | 45.5030 |
+| main | 1122832813 | 1114428831 | 0 | 1893926 | 1124726739 | 588.7604 | 45.8220 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -149,7 +149,7 @@ $1,403.2116 API-equivalent · 2,635,327,314 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2630396552 | 2609194747 | 0 | 4930762 | 2635327314 | 1403.2116 | 45.5030 |
+| Total (elapsed) | 2630904600 | 2609700807 | 0 | 4931814 | 2635836414 | 1403.4720 | 45.8220 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -630,8 +630,9 @@ $1,403.2116 API-equivalent · 2,635,327,314 tokens
 | check FP32 agreement at the tail of all four selected ARC requests | 517796 | 512137 | 0 | 731 | 518527 | 0.2794 | 0.0123 |
 | score the ARC tails and verify each 128-position bucket | 656755 | 651963 | 0 | 1885 | 658640 | 0.3745 | 0.0839 |
 | measure ARC completion at low effort and 8192 output tokens | 817139 | 805325 | 0 | 1377 | 818516 | 0.4717 | 0.0135 |
-| run ARC low effort and stage the 2048-row expert transfer benchmark | 500630 | 497524 | 0 | 1349 | 501979 | 0.2778 | 0.1328 |
-| Total (elapsed) | 2630396552 | 2609194747 | 0 | 4930762 | 2635327314 | 1403.2116 | 45.5030 |
+| run ARC low effort and stage the 2048-row expert transfer benchmark | 500630 | 497524 | 0 | 1349 | 501979 | 0.2778 | 0.1330 |
+| measure ARC completion and compare identical task manifests | 508048 | 506060 | 0 | 1052 | 509100 | 0.2604 | 0.3187 |
+| Total (elapsed) | 2630904600 | 2609700807 | 0 | 4931814 | 2635836414 | 1403.4720 | 45.8220 |
 
 <!-- /measured-costs -->
 
@@ -2843,3 +2844,9 @@ At 2,048 tokens the 24 folded visits run 384 times per 32K prompt. A 1.20 s redu
 Keep the physical 16-row slots and try packing five triples, falling back on the original plan if any partition or table overflows. Batch each down stripe into one read. Rotate the order of the independent router destinations without changing the order inside a sum. Expand the first PACK chunk of the next gate/up triple while retiring the last. Compare each against the unmodified schedule and the narrow independent control on the same inputs. No change to the deployed graph. Preparation estimate .20 h bound and 1.50 h prototype, actual .36 h total including .14 h initial bound. Offline checks covered over 16 million assignments, capacity fallbacks, both signs, router and expansion order and 100 cross-compiled native objects. Additional integration estimate .06 h and .15–.4 h on hardware.
 
 Isolated prefill benchmark integration .017 h, 161 host checks passed. The ARC control worker passed the [full TTI suite](#api-parameter-checks) before evaluation at 12:52:30 UTC. Its run uses the same immutable serving code as the other card samples.
+
+#### Low-effort results
+
+**ARC-1 5/24** (20.83%, Wilson 95% 9.24–40.47%, [card 84.5%](https://thinkingmachines.ai/model-card/inkling-2-mini/)). All 24 task hashes match. Every prompt changed in exactly one token. Of the nine originally visible answers seven were still visible, including the five correct. None of the 15 originally capped answers finished. All five correct were correct in both runs. 17 caps without visible text and two complete wrong answers. The bounded recipe did not improve completion, so keep the original high-effort evaluation. Both effort and cap changed and fresh samples were drawn. These data do not establish the isolated effect of effort.
+
+Run time .31583 h. 22,537 prompt and 171,837 output tokens. Zero cached, no preemptions or other flags. Engine TTFT 4.098 s, 14.22 tokens/s per user. Client 6.810 s and 14.30. Wall throughput 151.13 tokens/s. Host 0/16,386 steps. 17.45 s in prefill, 1.65% of estimated model time. Resident 16,365 intervals, 68.279 ms vs 63.338 ms calibrated, 4.942 ms overhead.
