@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: final validation of the release HEAD (MOE_RT_STATIC on) + REPORT consolidation | started 2026-12-20T01:05Z | next: budget ends 04:46Z | decode DRAM util @ b1/32K: 0.361 (11.42 ms)
+**Status:** current: gpqa198 on the release HEAD bcf9a1605a2 (MOE_RT_STATIC default; hard stop 04:05Z) | started 2026-12-20T01:15Z | next: final REPORT update, budget ends 04:46Z | decode DRAM util @ b1/32K: 0.358 (11.53 ms, release)
 
 (Full report is filled in as the run progresses; outcome sections below are current, running notes at the end.)
 
