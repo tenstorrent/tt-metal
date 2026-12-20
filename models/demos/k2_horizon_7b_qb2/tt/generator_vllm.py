@@ -70,11 +70,10 @@ class K2HorizonForCausalLM:
         self.generator = K2Generator(mesh_device, override_num_layers=num_layers)
         self.mesh = mesh_device
         self.max_batch_size = max_batch_size
-        # Requests the device sampler cannot serve (top_k outside 1..32, penalties, logit
-        # controls) are routed to host sampling by the plugin; the model's own host sampler
-        # keeps seeded results identical to the device path. K2_VLLM_FORCE_HOST_SAMPLING=1
-        # sends every request there (shared-test mode).
         self.force_host_sampling = os.environ.get("K2_VLLM_FORCE_HOST_SAMPLING", "0") == "1"
+        if self.force_host_sampling:
+            # The plugin checks the loaded model when routing each batch.
+            self.model_capabilities = {**self.model_capabilities, "supports_sample_on_device": False}
         from .host_sampling import K2HostSampler
 
         self.host_sampler = K2HostSampler(max_workers=8)
