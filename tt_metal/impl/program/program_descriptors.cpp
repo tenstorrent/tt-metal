@@ -47,15 +47,25 @@ namespace {
 // Helper function to collect all core ranges from kernels in a descriptor
 // Returns a vector of CoreRange instead of CoreRangeSet to avoid overlap validation
 // (different kernels like reader/writer/compute can legitimately run on the same cores)
-std::vector<CoreRange> collect_all_kernel_core_ranges(const ProgramDescriptor& desc) {
+// A DRAM kernel's core ranges are logical DRAM cores {bank, endpoint}, not worker cores, so the two kinds are
+// collected apart: on_dram_cores picks the kernels with a DramConfigDescriptor, or all the others.
+std::vector<CoreRange> collect_all_kernel_core_ranges(const ProgramDescriptor& desc, bool on_dram_cores) {
+    const auto is_selected = [on_dram_cores](const KernelDescriptor& kernel) {
+        return std::holds_alternative<DramConfigDescriptor>(kernel.config) == on_dram_cores;
+    };
     std::vector<CoreRange> all_ranges;
     size_t total_ranges = 0;
     for (const auto& kernel : desc.kernels) {
-        total_ranges += kernel.core_ranges.ranges().size();
+        if (is_selected(kernel)) {
+            total_ranges += kernel.core_ranges.ranges().size();
+        }
     }
     all_ranges.reserve(total_ranges);
 
     for (const auto& kernel : desc.kernels) {
+        if (!is_selected(kernel)) {
+            continue;
+        }
         for (const auto& range : kernel.core_ranges.ranges()) {
             all_ranges.push_back(range);
         }
@@ -88,17 +98,20 @@ ProgramDescriptor merge_program_descriptors(const std::vector<ProgramDescriptor>
 
     // Check all pairs of descriptors for overlapping core ranges
     // (different kernels within a single descriptor can share cores, but
-    // kernels from different descriptors should not overlap)
-    for (size_t i = 0; i < descriptors.size(); ++i) {
-        auto ranges_i = collect_all_kernel_core_ranges(descriptors[i]);
-        for (size_t j = i + 1; j < descriptors.size(); ++j) {
-            auto ranges_j = collect_all_kernel_core_ranges(descriptors[j]);
-            TT_FATAL(
-                !ranges_overlap_between_descriptors(ranges_i, ranges_j),
-                "Cannot merge ProgramDescriptors with overlapping kernel core ranges between descriptor {} and {}. "
-                "Ensure that each descriptor operates on a distinct set of cores.",
-                i,
-                j);
+    // kernels from different descriptors should not overlap). Worker cores and DRAM cores are compared apart: a
+    // DRAM kernel on logical DRAM core (0, 2) does not overlap a worker kernel on worker core (0, 2).
+    for (const bool on_dram_cores : {false, true}) {
+        for (size_t i = 0; i < descriptors.size(); ++i) {
+            auto ranges_i = collect_all_kernel_core_ranges(descriptors[i], on_dram_cores);
+            for (size_t j = i + 1; j < descriptors.size(); ++j) {
+                auto ranges_j = collect_all_kernel_core_ranges(descriptors[j], on_dram_cores);
+                TT_FATAL(
+                    !ranges_overlap_between_descriptors(ranges_i, ranges_j),
+                    "Cannot merge ProgramDescriptors with overlapping kernel core ranges between descriptor {} and {}. "
+                    "Ensure that each descriptor operates on a distinct set of cores.",
+                    i,
+                    j);
+            }
         }
     }
 

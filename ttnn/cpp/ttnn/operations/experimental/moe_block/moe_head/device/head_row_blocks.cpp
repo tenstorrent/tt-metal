@@ -29,6 +29,9 @@ uint32_t risc_bits(const KernelDescriptor& kernel_descriptor) {
                                                                           : moe_head_row_block_words::kNcriscBit;
             } else if constexpr (std::is_same_v<ConfigType, ReaderConfigDescriptor>) {
                 return moe_head_row_block_words::kNcriscBit;
+            } else if constexpr (std::is_same_v<ConfigType, tt::tt_metal::DramConfigDescriptor>) {
+                // a DRAM core's DRISC is none of a worker core's RISCs
+                TT_THROW("A row block has no kernel on a DRAM core");
             } else {
                 return moe_head_row_block_words::kBriscBit;
             }

@@ -634,8 +634,10 @@ void py_module_types(nb::module_& mod) {
         Configuration descriptor for a kernel on the DRISC of a Blackhole DRAM core.
 
         The kernel's core_ranges are logical DRAM cores, CoreCoord(bank, endpoint). Needs DRAM programmable
-        cores (TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=1) and slow dispatch. Compile-time args,
-        defines and opt_level come from the KernelDescriptor; opt_level defaults to Os.
+        cores and slow dispatch. DRAM programmable cores turn on by themselves on Blackhole with firmware
+        19.12.0.0 or newer; TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=1 forces them on. Compile-time
+        args, defines and opt_level come from the KernelDescriptor; opt_level defaults to Os.
+        compiler_include_paths are not supported.
     )pbdoc")
         .def(
             nb::init<tt::tt_metal::NOC>(),

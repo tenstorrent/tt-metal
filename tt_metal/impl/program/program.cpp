@@ -641,11 +641,12 @@ void Program::populate_from_descriptor(const ProgramDescriptor& descriptor) {
                     };
                 },
                 [&](const DramConfigDescriptor& dram_descriptor) -> KernelConfig {
-                    // DramConfig has no include paths; refuse them rather than drop them.
+                    // DramConfig has no include paths; refuse them rather than drop them. A kernel given as source
+                    // code is not printed: kernel_source is then the whole kernel text.
                     TT_FATAL(
                         compiler_include_paths.empty(),
                         "A DRAM kernel descriptor does not support compiler_include_paths ({})",
-                        kernel_descriptor.kernel_source);
+                        is_file ? kernel_descriptor.kernel_source : std::string("kernel given as source code"));
                     return DramConfig{
                         .noc = dram_descriptor.noc,
                         .compile_args = std::move(compile_args),

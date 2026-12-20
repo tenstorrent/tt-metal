@@ -117,8 +117,10 @@ struct ComputeConfigDescriptor {
 };
 
 // A kernel on the DRISC of a Blackhole DRAM core. The kernel's core_ranges are logical DRAM cores {bank, endpoint}, the
-// space of MeshDevice::virtual_core_from_logical_core(core, CoreType::DRAM). Needs DRAM programmable cores
-// (TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES) and slow dispatch: fast dispatch does not reach DRAM cores.
+// space of MeshDevice::virtual_core_from_logical_core(core, CoreType::DRAM). Needs DRAM programmable cores and slow
+// dispatch: fast dispatch does not reach DRAM cores. DRAM programmable cores turn on by themselves on Blackhole with
+// firmware 19.12.0.0 or newer; TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=1 forces them on and =0 forces them
+// off. If TT_METAL_DRAM_KERNEL_SEATS is set, the cores must be seats it names.
 // Compile-time args, defines and opt_level come from the KernelDescriptor, as for the other configs; opt_level
 // defaults to DramConfig's (Os). compiler_include_paths are not supported.
 struct DramConfigDescriptor {
