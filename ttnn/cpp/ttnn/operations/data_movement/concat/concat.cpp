@@ -289,21 +289,14 @@ ttnn::Tensor concat_tiled_unaligned_in_groups(
     unsigned int groups,
     const MemoryConfig& mem_config,
     const std::optional<ttnn::CoreRangeSet>& sub_core_grids) {
-    const size_t num_inputs = input_tensors.size();
-    const size_t limit = ttnn::prim::kMaxTiledUnalignedConcatInputs;
     // At least two groups, else this is not a list the factory declined on count and the caller
     // would loop; the call site only reaches here above the limit.
-    const size_t num_groups = (num_inputs + limit - 1) / limit;
-    // Split as evenly as possible: every group holds `base` inputs and the first `extra` hold one
-    // more, so no group exceeds the limit and the last is never a single input.
-    const size_t base = num_inputs / num_groups;
-    const size_t extra = num_inputs % num_groups;
+    const auto group_sizes = ttnn::prim::tiled_unaligned_concat_group_sizes(input_tensors.size());
 
     std::vector<ttnn::Tensor> group_outputs;
-    group_outputs.reserve(num_groups);
+    group_outputs.reserve(group_sizes.size());
     size_t offset = 0;
-    for (size_t group = 0; group < num_groups; ++group) {
-        const size_t group_size = base + (group < extra ? 1 : 0);
+    for (const size_t group_size : group_sizes) {
         const auto first = input_tensors.begin() + static_cast<std::ptrdiff_t>(offset);
         group_outputs.push_back(concat_native(
             std::vector<ttnn::Tensor>(first, first + static_cast<std::ptrdiff_t>(group_size)),
@@ -313,8 +306,6 @@ ttnn::Tensor concat_tiled_unaligned_in_groups(
             sub_core_grids));
         offset += group_size;
     }
-    TT_FATAL(offset == num_inputs, "ttnn.concat: grouped {} of {} inputs", offset, num_inputs);
-
     return concat_native(group_outputs, dim, mem_config, groups, sub_core_grids);
 }
 
@@ -363,12 +354,10 @@ ttnn::Tensor concat_native(
     // on-device paths, so no input count reaches the composite pipeline below, which materializes a
     // full-size row-major intermediate per input and does orders of magnitude more work.
     //
-    // The count guard is what makes this terminate: a list at or below the limit reaches this point
-    // only when its circular buffers do not fit, which is the dynamic L1 budget failing and not
-    // something grouping can fix, so that case keeps falling through to the composite path below.
-    if (input_tensors.size() > ttnn::prim::kMaxTiledUnalignedConcatInputs &&
-        ttnn::prim::is_tiled_unaligned_concat_candidate(
-            input_tensors, static_cast<uint32_t>(dim), groups, mem_config)) {
+    // A list at or below the limit reaches this point only when its circular buffers do not fit. That,
+    // or a long list with a group that does not fit, is not something grouping can fix, so those cases
+    // keep falling through to the composite path below.
+    if (ttnn::prim::can_group_tiled_unaligned_concat(input_tensors, static_cast<uint32_t>(dim), groups, mem_config)) {
         return concat_tiled_unaligned_in_groups(input_tensors, dim, groups, mem_config, sub_core_grids);
     }
 

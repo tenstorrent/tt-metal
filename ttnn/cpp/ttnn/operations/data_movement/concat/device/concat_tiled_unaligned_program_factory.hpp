@@ -41,11 +41,14 @@ bool can_use_tiled_unaligned_concat(
     const tt::tt_metal::MemoryConfig& output_mem_config,
     bool output_already_allocated);
 
-// True when this concat is on the unaligned path apart from how many inputs it carries. A longer list
-// than kMaxTiledUnalignedConcatInputs is still served by that factory, one program per group of at
-// most kMaxTiledUnalignedConcatInputs inputs, so ttnn::concat can keep it on the on-device path
-// instead of falling back to the untilize/transpose/chunk pipeline.
-bool is_tiled_unaligned_concat_candidate(
+// Sizes of the groups that ttnn::concat splits a list longer than kMaxTiledUnalignedConcatInputs into: as even as
+// possible and none above the limit.
+std::vector<size_t> tiled_unaligned_concat_group_sizes(size_t num_inputs);
+
+// True when a list longer than kMaxTiledUnalignedConcatInputs can be served by that factory one group at a time:
+// the static conditions hold, and every group, at every stage up to the final concat of group outputs, is either
+// tile-aligned or fits in the free L1 window. Otherwise grouping would add work without avoiding the composite path.
+bool can_group_tiled_unaligned_concat(
     const std::vector<Tensor>& input_tensors,
     uint32_t normalized_dim,
     unsigned int groups,

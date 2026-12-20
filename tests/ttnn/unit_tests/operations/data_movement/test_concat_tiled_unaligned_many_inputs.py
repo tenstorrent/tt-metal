@@ -93,6 +93,8 @@ def test_concat_at_the_input_limit_is_unchanged(device, num_inputs):
 
 
 def test_concat_recursively_groups_mixed_width_tile_inputs(device):
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("Quasar keeps the composite path: the unaligned TILE factory is gated off there")
     torch.manual_seed(0)
     num_inputs = 1025
     source = [torch.rand((1, 32, 1 + i % 3), dtype=torch.bfloat16) for i in range(num_inputs)]
@@ -107,3 +109,25 @@ def test_concat_recursively_groups_mixed_width_tile_inputs(device):
     assert sum("concatdeviceoperation" in name for name in names) >= 36, names
     assert not any("untilize" in name or "transpose" in name or "concatcodegen" in name for name in names), names
     torch.testing.assert_close(ttnn.to_torch(output), torch.cat(source, dim=-1), rtol=0, atol=0)
+
+
+def test_concat_keeps_composite_path_when_groups_do_not_fit(device):
+    # One 32-row band of 17 of these inputs is larger than L1, so grouping would only add work.
+    torch.manual_seed(0)
+    source = [torch.rand((1, 32, 1025), dtype=torch.bfloat16) for _ in range(33)]
+    tensors = [ttnn.from_torch(value, layout=ttnn.TILE_LAYOUT, device=device) for value in source]
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    try:
+        output = ttnn.concat(tensors, dim=-1)
+    finally:
+        graph = ttnn.graph.end_graph_capture()
+    names = [node["params"].get("name", "").lower() for node in graph if node["node_type"] == "function_start"]
+    assert sum(name.startswith("untilize") for name in names) <= len(source), names
+    torch.testing.assert_close(ttnn.to_torch(output), torch.cat(source, dim=-1), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
+def test_concat_many_host_inputs_raise(device, layout, expect_error):
+    tensors = [ttnn.from_torch(torch.rand((1, 32, 16)), dtype=ttnn.bfloat16, layout=layout) for _ in range(33)]
+    with expect_error(RuntimeError, "device"):
+        ttnn.concat(tensors, dim=-1)
