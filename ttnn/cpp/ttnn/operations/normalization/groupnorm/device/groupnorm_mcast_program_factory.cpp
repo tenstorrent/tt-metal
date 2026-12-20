@@ -864,18 +864,23 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
         (use_welford
              ? "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/compute/welford_groupnorm_metal2.cpp"
              : "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/compute/groupnorm.cpp");
+
+    // The legacy API built a compute kernel with no explicit level at O3. On Quasar, groupnorm.cpp at O3 overflows
+    // TRISC0's 0x6000-byte code region (tenstorrent/tt-metal#70589); at O2 it fits.
+    const KernelBuildOptLevel compute_opt_level =
+        device->arch() == tt::ARCH::QUASAR ? KernelBuildOptLevel::O2 : KernelBuildOptLevel::O3;
+
     KernelSpec compute_sender_spec{
         .unique_id = COMPUTE_SENDER,
         .source = compute_kernel_path,
-        // A compute kernel with no explicit level built at O3 under the legacy API.
-        .compiler_options = {.defines = eltwise_binary_defines, .opt_level = KernelBuildOptLevel::O3},
+        .compiler_options = {.defines = eltwise_binary_defines, .opt_level = compute_opt_level},
         .compile_time_args = make_compute_compile_time_args(true),
         .hw_config = to_compute_hardware_config(compute_kernel_config),
     };
     KernelSpec compute_receiver_spec{
         .unique_id = COMPUTE_RECEIVER,
         .source = compute_kernel_path,
-        .compiler_options = {.defines = eltwise_binary_defines, .opt_level = KernelBuildOptLevel::O3},
+        .compiler_options = {.defines = eltwise_binary_defines, .opt_level = compute_opt_level},
         .compile_time_args = make_compute_compile_time_args(false),
         .hw_config = to_compute_hardware_config(compute_kernel_config),
     };
