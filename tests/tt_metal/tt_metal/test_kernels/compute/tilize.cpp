@@ -19,7 +19,8 @@ void kernel_main() {
     compute_kernel_hw_startup(dfb::in, dfb::out);
 
 #if defined(TILIZE_TO_DEST)
-    tilize_to_dest_init(dfb::in, per_core_block_tile_cnt, dfb::out);
+    tilize_to_dest_init(dfb::in, per_core_block_tile_cnt);
+    pack_init(dfb::out);
 #elif !defined(FAST_TILIZE)
     tilize_init(dfb::in, per_core_block_tile_cnt, dfb::out);
 #else

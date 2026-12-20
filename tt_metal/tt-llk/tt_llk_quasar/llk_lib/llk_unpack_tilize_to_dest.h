@@ -32,12 +32,16 @@ using namespace ckernel::trisc;
  * @ref _llk_unpack_tilize_to_dest_init_), so a run lands its tiles at consecutive DEST tile indices. The last tile's
  * instruction resets the counters instead; every run sets them explicitly first.
  *
- * @param buf_desc_id: Buffer descriptor id, the fixed per-engine BFD id (ckernel_buf_desc.h)
- * @param num_tiles: Tiles per MOP run. @ref _llk_unpack_tilize_to_dest_ rewrites it for every run.
+ * The loop length is the ckernel_template inner loop length, and @ref ckernel_template::program_bank0_sw_cntl waits for
+ * the previous MOP run before it writes the config. UNP_DEST is driven by UNPACKER0, so the descriptor is BFD_ID_UNP0.
+ *
+ * @param num_tiles: Tiles per MOP run. @ref _llk_unpack_tilize_to_dest_ sets it for every run.
  */
-inline void _llk_unpack_tilize_to_dest_mop_config_(const std::uint32_t buf_desc_id, const std::uint32_t num_tiles)
+inline void _llk_unpack_tilize_to_dest_mop_config_(const std::uint32_t num_tiles)
 {
-    LLK_ASSERT(num_tiles <= MOP_LOOP_LEN_MAX, "num_tiles exceeds the MOP loop length");
+    LLK_ASSERT(num_tiles >= 1 && num_tiles <= MOP_LOOP_LEN_MAX, "num_tiles must be 1 .. the MOP loop length limit");
+
+    constexpr std::uint32_t buf_desc_id = BFD_ID_UNP0;
 
     constexpr std::uint32_t MOP_OUTER_LOOP = 1;
     const std::uint32_t MOP_INNER_LOOP     = num_tiles;
@@ -54,19 +58,18 @@ inline void _llk_unpack_tilize_to_dest_mop_config_(const std::uint32_t buf_desc_
 /**
  * @brief Initializes the unpacker to unpack-tilize full 32x32 tiles straight into DEST.
  *
- * Programs the UNPACKER0 tilize strides and the MOP, whose loop length each @ref _llk_unpack_tilize_to_dest_ call sets.
+ * Programs the UNPACKER0 tilize strides. Each @ref _llk_unpack_tilize_to_dest_ call programs the MOP with its own loop
+ * length. The buffer descriptor is the one programmed at BFD_ID_UNP0.
  * DST_Z_STRIDE is set so each DEST Z step advances by one tile. This init leaves the DEST bank tracking unchanged, so
  * it can run inside a tile loop.
  * Call @ref _llk_unpack_dest_init_ once per program to reset the bank tracking.
  *
- * @param buf_desc_id: Buffer descriptor id, the fixed per-engine BFD id (ckernel_buf_desc.h)
  * @param full_ct_dim: Tiles in a row of the row-major input tensor
  * @param tensor_shape: Tile shape. Only 32x32 tiles are supported.
  * @note Both threads must call _llk_tile_regs_borrow_ before the runs and _llk_tile_regs_return_ afterward.
  *       The lender provides the bank base. Do not advance the unpack bank on return.
  */
-inline void _llk_unpack_tilize_to_dest_init_(
-    const std::uint32_t buf_desc_id, const std::uint32_t full_ct_dim, const TensorShape& tensor_shape)
+inline void _llk_unpack_tilize_to_dest_init_(const std::uint32_t full_ct_dim, const TensorShape& tensor_shape)
 {
     // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
@@ -83,8 +86,6 @@ inline void _llk_unpack_tilize_to_dest_init_(
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
     cfg[THCON_UNPACKER0_REG1_UNPACK_TILIZE_SRC_Z_STRIDE_ADDR32] = unpk_cfg.val[0];
     cfg[THCON_UNPACKER0_REG2_UNPACK_STRIDE_OFFSET_0_ADDR32]     = unpk_cfg.val[2];
-
-    _llk_unpack_tilize_to_dest_mop_config_(buf_desc_id, 1 /*num_tiles, set per run*/);
 }
 
 /**
@@ -125,7 +126,7 @@ inline void _llk_unpack_tilize_to_dest_set_counters_(const std::uint32_t l1_tile
  * @brief Unpack-tilizes num_tiles tiles of the current row into DEST tiles [dst_tile_idx, dst_tile_idx + num_tiles) of
  *        the current section. No synchronization: bracket with the section handshake.
  *
- * Waits for the previous MOP run, then sets the MOP loop length to num_tiles.
+ * Programs the MOP for num_tiles (see @ref _llk_unpack_tilize_to_dest_mop_config_), which first waits for the previous run.
  *
  * @param l1_tile_idx: Column index of the first tile within the row set by @ref _llk_unpack_tilize_to_dest_set_src_offset_
  * @param dst_tile_idx: DEST tile index of the first tile, relative to the section base. dst_tile_idx + num_tiles must
@@ -138,9 +139,7 @@ inline void _llk_unpack_tilize_to_dest_set_counters_(const std::uint32_t l1_tile
  */
 inline void _llk_unpack_tilize_to_dest_(const std::uint32_t l1_tile_idx, const std::uint32_t dst_tile_idx, const std::uint32_t num_tiles)
 {
-    LLK_ASSERT(num_tiles >= 1 && num_tiles <= MOP_LOOP_LEN_MAX, "num_tiles must be 1 .. the MOP loop length limit");
-    mop_sync(); // the previous run must be done with the MOP config
-    reinterpret_cast<volatile mop_config_regs_t *>(MOP_CFG_BASE)->BANK0_LOOP1_LEN = num_tiles;
+    _llk_unpack_tilize_to_dest_mop_config_(num_tiles);
     _llk_unpack_tilize_to_dest_set_counters_(l1_tile_idx, dst_tile_idx);
     ckernel_template::run_bank0_sw_cntl(instrn_buffer);
     // Clear the face index the run addressed through (see the @note above).

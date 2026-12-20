@@ -46,7 +46,8 @@ void kernel_main() {
         fast_tilize_init(dfb::in, per_core_block_tile_cnt, dfb::out);
     } else {
 #if defined(TILIZE_TO_DEST)
-        tilize_to_dest_init(dfb::in, per_core_block_tile_cnt, dfb::out);
+        tilize_to_dest_init(dfb::in, per_core_block_tile_cnt);
+        pack_init(dfb::out);
 #else
         tilize_init(dfb::in, per_core_block_tile_cnt, dfb::out);
 #endif

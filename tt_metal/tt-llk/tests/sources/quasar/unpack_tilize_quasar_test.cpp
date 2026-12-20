@@ -97,7 +97,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (unpack_to_dest)
         {
             _llk_unpack_dest_init_();
-            _llk_unpack_tilize_to_dest_init_(bfd_unpack, FULL_CT_DIM, tensor_shape);
+            _llk_unpack_tilize_to_dest_init_(FULL_CT_DIM, tensor_shape);
         }
         else
         {

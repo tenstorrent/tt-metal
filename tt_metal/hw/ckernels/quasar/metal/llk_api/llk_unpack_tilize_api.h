@@ -48,7 +48,7 @@ inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint3
 /**
  * @brief Initializes the unpacker for tilize straight into DEST on Quasar.
  *
- * 32x32 tiles only. Each llk_unpack_tilize_to_dest call sets the MOP loop length.
+ * 32x32 tiles only. Each llk_unpack_tilize_to_dest call programs the MOP for its tile count.
  *
  * @param operand       The input dataflow buffer identifier.
  * @param full_ct_dim   Number of tiles in a full row of the input tensor.
@@ -61,7 +61,7 @@ inline void llk_unpack_tilize_to_dest_init(const std::uint32_t operand, const st
     LLK_ASSERT(
         tensor_shape.total_num_faces() == NUM_FACES, "unpack-to-dest tilize supports only 32x32 tiles on Quasar");
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operand_id);
-    _llk_unpack_tilize_to_dest_init_(ckernel::trisc::BFD_ID_UNP0, full_ct_dim, tensor_shape);
+    _llk_unpack_tilize_to_dest_init_(full_ct_dim, tensor_shape);
 }
 
 /**

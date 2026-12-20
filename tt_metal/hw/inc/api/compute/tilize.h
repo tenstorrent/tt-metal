@@ -85,29 +85,17 @@ ALWI void tilize_init(uint32_t icb, uint32_t block, uint32_t ocb, uint32_t call_
 /**
  * Initializes tilize straight into DEST (unpack to dest). Quasar only, 32x32 tiles.
  *
- * The DFB icb must be an unpack-to-dest operand. Pair with tilize_to_dest_block, inside tile_regs_borrow and
- * tile_regs_return; tilize_block is the SrcA version.
+ * The DFB icb must be an unpack-to-dest operand. Unpack only: math has nothing to initialize here, and the pack
+ * init is pack_init(ocb), called by the kernel before pack_tile. Pair with tilize_to_dest_block, inside
+ * tile_regs_borrow and tile_regs_return; tilize_block is the SrcA version.
  *
  * | Param Type | Name                | Description                              | Type     | Valid Range | Required |
  * |----------- |---------------------|------------------------------------------|----------|-------------|----------|
- * | Template   | is_fp32_dest_acc_en | Dest is 32-bit (fp32 accumulation)       | bool     | true/false  | False    |
  * | Function   | icb                 | Input circular buffer identifier         | uint32_t | 0 to 31     | True     |
  * | Function   | block               | Tiles in a row of the input              | uint32_t | > 0         | True     |
- * | Function   | ocb                 | Output circular buffer identifier        | uint32_t | 0 to 31     | True     |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, bool unpack_to_dest = UnpackToDestEn>
-ALWI void tilize_to_dest_init(uint32_t icb, uint32_t block, uint32_t ocb) {
-    // Without the kernel's unpack-to-dest setting, tile_regs_borrow does nothing and the unpacker has no loan.
-    static_assert(unpack_to_dest, "tilize_to_dest_init needs an unpack-to-dest operand");
-    UNPACK((llk_unpack_tilize_to_dest_init(icb, block)));
-    MATH((llk_math_eltwise_unary_datacopy_init<
-          DataCopyType::A2D,
-          is_fp32_dest_acc_en,
-          BroadcastType::NONE,
-          true /*unpack_to_dest*/>(icb)));
-    PACK((llk_pack_init(ocb)));
-}
+ALWI void tilize_to_dest_init(uint32_t icb, uint32_t block) { UNPACK((llk_unpack_tilize_to_dest_init(icb, block))); }
 #endif  // ARCH_QUASAR
 
 #if (defined(REDUCE_OP) and defined(REDUCE_DIM)) or defined(__DOXYGEN__)
@@ -252,9 +240,7 @@ ALWI void tilize_block(
  * | Function   | num_tiles        | Tiles to unpack, within one row              | uint32_t | 1 to the DEST section    | True     |
  */
 // clang-format on
-template <bool unpack_to_dest = UnpackToDestEn>
 ALWI void tilize_to_dest_block(uint32_t icb, uint32_t block, uint32_t input_tile_index, uint32_t num_tiles) {
-    static_assert(unpack_to_dest, "tilize_to_dest_block needs an unpack-to-dest operand");
     UNPACK((llk_unpack_tilize_to_dest(icb, block, input_tile_index, num_tiles)));
 }
 #endif  // ARCH_QUASAR

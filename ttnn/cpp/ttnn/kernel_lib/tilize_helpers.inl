@@ -50,6 +50,21 @@ constexpr bool can_use_fast_tilize() {
            has_supported_fast_tilize_format<input_dfb>() && !is_fp32_output_format<output_dfb>();
 }
 
+// Quasar: true when the input is tilized straight to Dest. The rule is the one the copy and reconfig paths use
+// (operand_fits_unpack_to_dest in llk_operands.h: the operand width must match the Dest width), restricted to 32-bit
+// register formats, which must take the unpack-to-Dest path; a 16-bit operand tilizes through SrcA. The unpack format
+// table exists only on the UNPACK and MATH TRISCs. PACK gets false and runs the SrcA calls, whose pack sequence (wait
+// for math, llk_pack<true>, dest section done, per chunk) is the one the Dest loop below issues.
+template <uint32_t input_dfb>
+constexpr bool tilizes_to_dest() {
+#if defined(ARCH_QUASAR) && (defined(TRISC_UNPACK) || defined(TRISC_MATH))
+    constexpr auto format = static_cast<DataFormat>(unpack_dst_format[input_dfb]);
+    return operand_fits_unpack_to_dest(input_dfb) && (format == DataFormat::Float32 || format == DataFormat::Int32);
+#else
+    return false;
+#endif
+}
+
 // =============================================================================
 // Main Function Implementation
 // =============================================================================
@@ -138,9 +153,8 @@ ALWI void tilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks, std::optio
             }
         } else {
 #ifdef ARCH_QUASAR
-            // The kernel-wide unpack-to-dest flag selects the Quasar tilize path.
-            if constexpr (UnpackToDestEn) {
-                tilize_to_dest_init(input_dfb, block_width_tiles, output_dfb);
+            if constexpr (tilizes_to_dest<input_dfb>()) {
+                tilize_to_dest_init(input_dfb, block_width_tiles);
             } else
 #endif
             {
@@ -191,7 +205,7 @@ ALWI void tilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks, std::optio
             fast_tilize_block(input_dfb, block_width_tiles, output_dfb);
         } else {
 #ifdef ARCH_QUASAR
-            if constexpr (UnpackToDestEn) {
+            if constexpr (tilizes_to_dest<input_dfb>()) {
                 // One DEST section per chunk; the loan is explicit.
                 constexpr uint32_t chunk_tiles = ckernel::trisc::
                     get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
