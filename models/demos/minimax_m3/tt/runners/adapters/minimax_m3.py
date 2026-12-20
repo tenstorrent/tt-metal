@@ -44,6 +44,7 @@ Env the operator sets (mirrors the rest of the M3 ecosystem):
 from __future__ import annotations
 
 import os
+from math import prod
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -252,6 +253,7 @@ class MiniMaxM3PrefillAdapter(PrefillModelAdapter):
                 first_layer_idx=params.first_layer_idx,
                 is_first_rank=params.is_first_rank,
                 is_last_rank=params.is_last_rank,
+                num_devices=prod(params.mesh_shape),
             )
         )
         if cache_only:

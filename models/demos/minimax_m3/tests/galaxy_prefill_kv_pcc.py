@@ -767,7 +767,9 @@ def main():
             f"[prefill-pcc] expert_dtype={expert_dtype} (EXPERT_DTYPE={os.getenv('EXPERT_DTYPE', 'bf4')})", flush=True
         )
         force_load = os.getenv("M3_FORCE_LOAD_WEIGHTS") == "1"
-        cache_complete = weight_cache_is_complete(cache_path, hf_config, num_layers, expert_dtype)
+        cache_complete = weight_cache_is_complete(
+            cache_path, hf_config, num_layers, expert_dtype, num_devices=mesh.get_num_devices()
+        )
         cache_only = not force_load and (os.getenv("M3_WEIGHTS_FROM_CACHE") == "1" or cache_complete)
         if cache_only:
             print(
