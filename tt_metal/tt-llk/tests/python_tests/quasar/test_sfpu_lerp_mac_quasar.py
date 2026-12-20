@@ -9,11 +9,13 @@ import torch
 from helpers.format_config import DataFormat
 from helpers.golden_generators import TernarySFPUGolden, get_golden_generator
 from helpers.llk_params import (
+    ApproximationMode,
     DataCopyType,
     DestAccumulation,
     MathOperation,
     PerfRunType,
     UnpackerEngine,
+    VectorMode,
     format_dict,
 )
 from helpers.param_config import (
@@ -26,6 +28,7 @@ from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
+    APPROX_MODE,
     DATA_COPY_TYPE,
     DEST_INDEX,
     DEST_SYNC,
@@ -36,8 +39,10 @@ from helpers.test_variant_parameters import (
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
+    VECTOR_MODE,
 )
 from helpers.utils import passed_test
+from quasar.test_sfpu_ternary_quasar import SFPU_WHERE_OUT_TILE
 
 TILE_ELEMENTS = 32 * 32
 NUM_FACES_PER_TILE = 4
@@ -48,7 +53,7 @@ NUM_SECTIONS = 3
 # Scalar addcmul and addcdiv multiply src1 by, as an fp32 bit pattern (2.0f); the other ops ignore it.
 _SCALAR_VALUE_BITS = 0x40000000
 
-# Shared with perf_sfpu_lerp_mac_quasar.py, so the perf sweep is the functional one.
+# Shared with perf_sfpu_ternary_quasar.py, so the perf sweep is the functional one.
 SFPU_LERP_MAC_MATHOPS = [
     MathOperation.SfpuLerp,
     MathOperation.SfpuMac,
@@ -56,14 +61,31 @@ SFPU_LERP_MAC_MATHOPS = [
     MathOperation.SfpuAddcdiv,
     MathOperation.SfpuSnakeBeta,
 ]
-# Ops whose 16-bit Dest result is the correctly rounded golden: one multiply-add of bfloat16
-# operands, rounded to nearest even. addcdiv and snake_beta go through a Newton reciprocal and,
-# for snake_beta, a sine polynomial, so they take the format tolerance instead.
-_EXACT_16BIT_MATHOPS = (
-    MathOperation.SfpuLerp,
-    MathOperation.SfpuMac,
-    MathOperation.SfpuAddcmul,
-)
+# Step budgets against the fp32 golden, in ULPs of the output format, measured on the seeded
+# operands of _operands; a pair with no entry takes the format tolerance.
+# - Float16_b lerp, mac and addcmul are exact: on bfloat16 operands every fp32 intermediate before
+#   the last add is exact, so the result is one fp32 rounding then bfloat16 round-to-nearest-even.
+#   For addcmul that holds only because _SCALAR_VALUE_BITS is 2.0, a power of two, so value * b
+#   is exact in fp32; another scalar would round there and break the 0-ULP check.
+# - addcdiv and snake_beta divide through a Newton reciprocal, and snake_beta adds a sine
+#   polynomial (lower degree with a 16-bit Dest, as is its single Newton step). Their Float32
+#   budgets are large because the result cancels a against the quotient: the worst addcdiv lane
+#   returns 0.0032 from terms near 4.2, and its error vs a float64 golden is 387 ULP. Without
+#   the reciprocal's Newton steps every addcdiv and snake_beta row misses its budget by >29000 ULP.
+_MAX_ULP = {
+    (MathOperation.SfpuLerp, DataFormat.Float16_b, DestAccumulation.No): 0,
+    (MathOperation.SfpuLerp, DataFormat.Float16_b, DestAccumulation.Yes): 0,
+    (MathOperation.SfpuMac, DataFormat.Float16_b, DestAccumulation.No): 0,
+    (MathOperation.SfpuMac, DataFormat.Float16_b, DestAccumulation.Yes): 0,
+    (MathOperation.SfpuAddcmul, DataFormat.Float16_b, DestAccumulation.No): 0,
+    (MathOperation.SfpuAddcmul, DataFormat.Float16_b, DestAccumulation.Yes): 0,
+    (MathOperation.SfpuAddcdiv, DataFormat.Float16_b, DestAccumulation.No): 0,
+    (MathOperation.SfpuAddcdiv, DataFormat.Float16_b, DestAccumulation.Yes): 0,
+    (MathOperation.SfpuAddcdiv, DataFormat.Float32, DestAccumulation.Yes): 1280,
+    (MathOperation.SfpuSnakeBeta, DataFormat.Float16_b, DestAccumulation.No): 3,
+    (MathOperation.SfpuSnakeBeta, DataFormat.Float16_b, DestAccumulation.Yes): 1,
+    (MathOperation.SfpuSnakeBeta, DataFormat.Float32, DestAccumulation.Yes): 384,
+}
 
 # Quasar opcodes (top byte of the instruction word, ckernel_ops.h) the mac recording is made of.
 _TENSIX_MNEMONICS = {
@@ -226,6 +248,10 @@ def test_sfpu_lerp_mac_quasar(
                 UnpackerEngine.UnpDest if unpack_to_dest else UnpackerEngine.UnpA
             ),
             DEST_SYNC(),
+            # The where rows' knobs, fixed here: the perf rows share where's CSV schema.
+            APPROX_MODE(ApproximationMode.No),
+            VECTOR_MODE(VectorMode.RC),
+            SFPU_WHERE_OUT_TILE(0),
         ],
         "runtimes": [
             # Result tiles (Dest sections): perf normalizes per result tile, as on
@@ -265,16 +291,13 @@ def test_sfpu_lerp_mac_quasar(
     ), "Result tensor and golden tensor are not of the same length"
 
     res_tensor = torch.tensor(res_from_L1, dtype=format_dict[formats.output_format])
-    # A 16-bit Dest result of a single multiply-add is exact: the kernels round to nearest even,
-    # and one step off is inside the default tolerance.
-    exact = (
-        formats.output_format == DataFormat.Float16_b and mathop in _EXACT_16BIT_MATHOPS
-    )
+    # A step budget where _MAX_ULP has one: one step off a bfloat16 result, or a reciprocal
+    # without its Newton steps, is inside the default tolerance.
     assert passed_test(
         golden_tensor,
         res_tensor,
         formats.output_format,
-        max_ulp=0 if exact else None,
+        max_ulp=_MAX_ULP.get((mathop, formats.output_format, dest_acc)),
     ), "Assert against golden failed"
 
     if mathop == MathOperation.SfpuMac:

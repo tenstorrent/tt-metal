@@ -164,6 +164,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
 #endif
     LLK_ASSERT(DST_INDEX == 0, "mac's recorded body reads tiles 0, 1, 2 and writes tile 0");
+    // APPROX_MODE, VECTOR_MODE and SFPU_WHERE_OUT_TILE are where's knobs, set because these perf rows share its schema.
+    static_assert(SFPU_WHERE_OUT_TILE == 0, "PACK reads the result from tile 0 of the section");
 
     {
         START_PERF_MEASURE("INIT")
@@ -228,12 +230,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                     // Init (see the header comment), then the kernel over all four faces: operands in tiles 0, 1, 2,
                     // result over tile 0.
-                    test_utils::init_ternary_sfpu_operation_quasar<SFPU_TERNARY_OPERATION, is_fp32_dest_acc_en>();
-                    test_utils::call_ternary_sfpu_operation_quasar<SFPU_TERNARY_OPERATION, dest_sync, is_fp32_dest_acc_en>(
+                    test_utils::init_ternary_sfpu_operation_quasar<SFPU_TERNARY_OPERATION, is_fp32_dest_acc_en, APPROX_MODE>();
+                    test_utils::call_ternary_sfpu_operation_quasar<
+                        SFPU_TERNARY_OPERATION,
+                        dest_sync,
+                        is_fp32_dest_acc_en,
+                        APPROX_MODE,
+                        SFPU_ITERATIONS,
+                        ckernel::trisc::DstTileShape::Tile32x32,
+                        VECTOR_MODE>(
                         DST_INDEX + 0u /*src0_tile*/,
                         DST_INDEX + 1u /*src1_tile*/,
                         DST_INDEX + 2u /*src2_tile*/,
-                        DST_INDEX /*dst_tile*/,
+                        DST_INDEX + SFPU_WHERE_OUT_TILE /*dst_tile*/,
                         DataFormat::Float32 /*math_format*/,
                         SFPU_TERNARY_SCALAR /*value*/);
 
