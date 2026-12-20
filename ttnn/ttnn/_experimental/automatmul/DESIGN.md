@@ -14835,6 +14835,19 @@ the structural moves, `intg/gall.sh` the landing gates, `job/` the Galaxy script
   0.5 % faster (487.3): their 402 k cycles against the 1 chunk's 395 k run at a 2.4 % higher sustained clock (402 k /
   487.3 us vs 395 k / 489.9 us), the same unpriced clock difference as q27's: a close call (§2.92) the price cannot order
   until §4 NAT23-1.
+- **Landing check (NAT22's link price + this price, tree 21ffc21ab72 / 698ca4db075; Galaxy 298345 / 298346 / 298377,
+  ABBA us, new / the head's pick (RM_LINK=0 + 2D_ILREQ=0) / best tt).** rm tests 131 passed (both trees). Wins:
+  l8_down_p1k 155.0 / 200.0 / 200.1 (0.775), w32_m1024 127.5 / 142.5 / 142.9 (0.894; prep 0.895), q27_qkvg_p2k 296.6 /
+  313.0 / 490.4 (0.948; prep 0.950), l70_ff1_p2k prep 163.0 / 166.8 / 250.2 (0.977), l70_wo_p1k 48.4 / 50.1 / 70.6
+  (0.966; prep 0.970), q27_gateup_p4k 1334.5 / 1378.1 / 4671 (0.968), notra_m1024 88.6 / 89.0 / 114.4 (0.995). Same
+  plan or tie: q27_o_p512, bias_m1024 (+ prep), dt_dn_bf8_m1024, g31_up_p1k (0.998), tra_m1024, q27_gateup prep.
+  Slower: **rm_m2048 500.7 / 487.3 / 692.0 (1.027)**, wl1_m1024 88.4 / 87.4 / 111.2 (1.012), notra_m1024 prep 88.72 /
+  88.45 (1.003, one record). Every pick below tt. Not merge-ready: the link price's NoC1 -> NoC0 moves (m2048 2 chunks
+  -> 1 chunk ibw 8; notra / wl1 pc 3,7 tr 1 -> pc 4,6 tr 0) lose on device. Unmeasured: the QB2 moves (TTOP paused),
+  sub84 / sub86o (sub-device), wl1bs, l70_ff1_p2k in place (DRAM width-sharded weight), dt_dn_bf4 (the harness's bf4
+  activation failed for every variant, tt included). Offline gates (0bab2d2537b vs 21054ef0b24): 0 / 332, 0 / 498,
+  deterministic, 551 identical, krn 857 OK off / on 0 diff, kspl / kspl2 / natw clean, lint ok, collectives and f2d
+  (GCL12 harness) price-only diffs, KRN_RM 0 exposed, CBCHK 0 over; -Werror build 0 warnings.
 
 ### 2.98 sparse_matmul: the in0 multicast is not what separates int-j's wins from its losses; SPM10-1 held (SPM11, 2026-12-20)
 
