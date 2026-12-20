@@ -1,4 +1,4 @@
-Current item: time all B1 activation exchanges on five visits | started 2026-12-20 13:44:27 UTC | next: measure the unmodified sliding baseline | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
+Current item: establish an explicit-flag 32K control for attention and expert traffic | started 2026-12-20 13:46:09 UTC | next: time spare-worker sliding attention | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2925,3 +2925,7 @@ Offline design estimate .30 h plus up to 1.50 h implementation, actual .22 h. Ch
 The 24 partial-width prefill comparisons passed on 0b181a7e815, .0122 h. Slots at 513, 1,023 and 2,047 saved 69.9, 206.8 and 394.1 µs median. All 98 comparisons across the three jobs passed in .047 h. This bounds the benefit tightly at the exercised lengths and routes. A new default would require testing served gains of less than 1% and repeating the long evaluations, with over 14 hours for SWE alone. Retain the measured configuration. Begin the [B1 activation test](#b1-expert-activation-exchange) on 9062f94ffed with signed W2 and visit 0.
 
 Visit 0 folded outputs all passed on 9062f94ffed (.0047 h). A split multicast took 271 µs in the expert stage, vs 103 µs in the original. Measure the other options and repeat across five visits for the three schedules.
+
+**Activation result.** At 9062f94ffed all 95 timing cases across visits 0, 5, 18, 23 and 47 passed rank and routing checks. Two device runs totaled .028 h. Multicast contended heavily. Median folded stage 535.65 µs with four raw fragments, 167.90 µs with one expanded and 280.69 µs with two expanded, vs 102.72 µs original. Ordered 578.12 µs raw vs 121.98 µs. Ordinary 523.46 µs vs 92.78 µs. Time to the folded prefix rose from 76.48 to 506.32 µs for raw multicast. Reject. The existing compact unicast control ONE_SEND gave 85.46 µs stage and 137.21 µs total vs 102.72 and 153.84. This predicts .414 ms savings on 24 folded visits at the target, with the same arithmetic. CACHE_LINE offered .040 ms across 12 ordered visits, PUSH .063 ms on 12 ordinary visits. Concentrate on the larger folded opportunity.
+
+Run the same command for all 32K comparisons with the explicit serving variants, 1M pool and the 70c002d4a37 adapter scores. First the unmodified schedule at e387119dc87, using the 128 MiB benchmark trace reserve. The serving launcher reserves 192 MiB for additional traces.
