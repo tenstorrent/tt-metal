@@ -72,19 +72,27 @@ final_prefill at 100095d274a, 12:00Z: release defaults (SEL32 off, per-row prefi
   bench_prefill supports it (NEMO_BREAKDOWN_AT), but the job ran without it and there was no device time to
   rerun. Also not measured: 1M with SEL32 off.
 
-### 3. Served speed through vLLM (rc_final2 at 44ac37d56ea, 04:42Z; served_bench)
-- 128 in / 128 out, 1 user: TTFT 122 ms, 5.31-5.83 ms/token (171.5-188.2 tok/s/user).
-  Tier (tt-inference-server convention): ceiling 160 tok/s and TTFT 84.8 ms. Measured >100% of the decode ceiling
-  and TTFT 1.44x its ceiling: **COMPLETE**, the highest tier the convention defines (it needs >=50% and <=2x).
-  Floors: decode 3.76 ms (share 0.65-0.71), TTFT 52.8 ms (share 0.43).
-| users | prompt | TTFT | ms/token | tok/s/user |
-|---|---|---|---|---|
-| 1 | 128 | 0.12 s | 5.31 | 188.2 |
-| 1 | 4096 | 0.46 s | 5.58 | 179.3 |
-| 1 | 32768 | 4.12 s | 5.70 | 175.4 |
-| 16 | 128 | 1.70 s | 22.86 | 43.7 |
-| 16 | 4096 | 4.31 s | 48.74 | 20.5 |
-| 16 | 32768 | 36.2 s | 274.2 | 3.6 |
+### 3. Served speed through vLLM (rc_release at the release commit 93a9d6a3af0, no env flags, 12:36Z; served_bench)
+- 128 in / 128 out, 1 user: TTFT 126 ms (max 129), 5.32 ms/token (188.1 tok/s/user).
+  Tier (tt-inference-server convention): ceiling 160 tok/s and TTFT 84.8 ms. Measured 118% of the decode ceiling
+  and TTFT 1.49x its ceiling: **COMPLETE**, the highest tier the convention defines (it needs >=50% and <=2x).
+  Floors: decode 3.76 ms (share 0.71), TTFT 52.8 ms (share 0.42).
+| users | prompt | TTFT | ms/token | tok/s/user | total tok/s | before the flag flip (rc_final2, 44ac37d56ea): TTFT / ms/token |
+|---|---|---|---|---|---|---|
+| 1 | 128 | 0.126 s | 5.32 | 188.1 | 159.8 | 0.122 s / 5.31 |
+| 1 | 4096 | 0.474 s | 5.58 | 179.3 | 108.3 | 0.46 s / 5.58 |
+| 1 | 32768 | 4.44 s | 5.70 | 175.3 | 24.8 | 4.12 s / 5.70 |
+| 1 | 131072 (16 out) | 37.0 s | 11.54* | 86.7* | 0.4 | not measured |
+| 16 | 128 | 1.74 s | 22.84 | 43.8 | 441.1 | 1.70 s / 22.86 |
+| 16 | 4096 | 4.42 s | 50.93 | 19.6 | 187.6 | 4.31 s / 48.74 |
+| 16 | 32768 | 38.9 s | 293.8 | 3.4 | 26.8 | 36.2 s / 274.2 |
+  \* 16 output tokens: the mean includes the first steps after a 128K prefill; the pure decode step at 128K is
+    ~6 ms (decode table: 5.57 ms at 32K, 8.48 ms at 1M).
+  - The exact selection (SEL32) costs +3-8% TTFT at 4K-32K prompts against the bf16 selection that the long evals ran
+    with. Decode is unchanged.
+  - rc_release phases (one server, 31 min): bench, long, API (12/22, same tests, all empty `content`), GPQA-10 10/10.
+    Host-sampled decode steps: 0 of 1,615 in bench + long, 15,594 of 15,777 in the API tests (penalties and
+    logprobs take the host path by design), 0 of 70,121 in GPQA-10. L1_SMALL 14,144 B per bank.
   - At B=16 with long prompts, ms/token includes the other users' prefills: the pure decode step at 16 x 32K is
     20.6 ms.
   - Batch 16 is the largest decode bucket and runs well. Larger batches were not tried: run_spec bounds the batch at 16.
@@ -111,9 +119,13 @@ final_prefill at 100095d274a, 12:00Z: release defaults (SEL32 off, per-row prefi
   Default since 93a9d6a3af0 (after rc_cand); the long evals ran with bf16 selection. See Known limits.
 
 ### 5. Evals vs the card (all served at the release path unless noted; card setup: effort max, T 1.0, top_p 1.0, min_p 0.005)
+The long evals (GPQA-198, SWE-100, Terminal-Bench) ran before 93a9d6a3af0, so prefill used bf16 top-2048 selection
+where the release uses exact fp32 selection (KL between the two 1.17e-3). A GPQA-198 rerun at the release commit
+(1.6 h) did not fit the remaining budget; a deadline-cut partial run would favour the short (easier) questions.
 | eval | ours | 95% CI | card / reference | setup differences |
 |---|---|---|---|---|
 | GPQA Diamond (198) | 89.9% (178/198) | [84.9, 93.4] | no card score; third-party 91.9 (max) / 90.9 (high) | run at 2458279b3ff (EPB16=2, interim B=16): same decode path as release, prefill before KCHUNK/gather-pieces |
+| GPQA-10 (short regression check) | 10/10 at the release commit 93a9d6a3af0 (rc_release); 10/10 rc_cand; 9/10 at 44ac37d56ea | [72.2, 100] | - | same 10 questions each run |
 | SWE-bench Verified (100) | 79.0% (79/100), triaged (strict audit 54) | [70.0, 85.8] | no card score | mini-swe-agent; 96 tasks at ab3f596efeb (fused B=16), 4 at 245c657479b |
 | Terminal-Bench 4.1 | 0/4 finished at 44ac37d56ea; with the PoC (1/3 at 245c657479b) 1/7 = 14% | [0, 49.0]; together [2.6, 51.3] | 32.8 (AA Intelligence Index, mini-swe-agent) | seeded 24-task subset (seed 41), 4 concurrent, 6.7 h deadline: 4 trials finished and verified (0 passed), 4 cut off by the deadline (counted as not run), 16 not started. Too few tasks to compare with the card: the interval holds 32.8. Failed trials read coherently (spot-check of gsea-proteomics and foodstuff-beta-activity: gsea missed one test, EXP_B FDR 0.284 vs < 0.25 required; foodstuff passed its format tests but missed on values): no sign of garbled output |
 | Terminal-Bench 4.1, Vibe harness | not run | | 25.8 | blocked by the host firewall (tk-evals-block) |
@@ -303,7 +315,7 @@ ends inside the reasoning, or the stop string occurs inside it. None is a defect
 | 12-19 17:06 | ab3f596efeb (rc_served5) | 12/22 | same |
 | 12-19 21:13 | 245c657479b (rc_served6) | 12/22 | same |
 | 12-20 12:13 | rc_cand (25262d06128 + SEL32, FAST, AR_SEMS=rs by env = the 93a9d6a3af0 defaults) | 12/22 | same (all 10 empty `content`) |
-| 12-20 ~13:00 | rc_release (93a9d6a3af0, no env flags) | RC_RELEASE_API_PENDING | |
+| 12-20 12:40 | rc_release (93a9d6a3af0, the release commit, no env flags) | 12/22 | same (all 10 empty `content`) |
 Every failure in every row is the waived empty-`content` class below (checked case by case; 14:19 had one more
 penalties case with an empty baseline).
 
