@@ -1067,8 +1067,11 @@ static void run_quasar_tilize_untilize_test(
     std::array<std::uint32_t, 2> tile_shape_in_faces = {2, 2},
     std::uint32_t face_r_dim = tt::constants::FACE_HEIGHT,
     bool tilize_cross_tile_rows = false,
-    bool unpack_to_dest = false) {
+    bool unpack_to_dest = false,
+    bool narrow_row = false) {
     bool is_tilize = (mode == QuasarTestMode::TILIZE);
+    ASSERT_TRUE(!narrow_row || mode == QuasarTestMode::UNTILIZE_DST)
+        << "narrow_row is wired only into dst_untilize.cpp";
 
     auto& cq = mesh_device.mesh_command_queue(0);
     const NodeCoord node{0, 0};
@@ -1089,6 +1092,10 @@ static void run_quasar_tilize_untilize_test(
         input_single_tile_size = tt::datum_size(input_data_format) * num_faces * face_r_dim * face_c_dim;
         output_single_tile_size = tt::datum_size(output_data_format) * num_faces * face_r_dim * face_c_dim;
     }
+    if (narrow_row) {
+        // A narrow row keeps only the first face column of each tile, so an output DFB entry holds one face column.
+        output_single_tile_size /= tile_shape_in_faces[1];
+    }
     std::uint32_t src_dram_buffer_size = input_single_tile_size * num_tiles;
     std::uint32_t dst_dram_buffer_size = output_single_tile_size * num_tiles;
 
@@ -1105,7 +1112,9 @@ static void run_quasar_tilize_untilize_test(
 
     // tilize_across_tile_rows.cpp waits/reserves the whole block at once instead of streaming
     // per tile-row, so the DFBs must hold all tiles.
-    std::uint32_t dfb_num_entries = tilize_cross_tile_rows ? num_tiles : std::max(2u, num_tiles_c);
+    // A narrow row holds every tile row too, so each reserve starts at a new wr_entry_idx (r * num_tiles_c) and the
+    // pack's DFB-entry offset is exercised past entry 0.
+    std::uint32_t dfb_num_entries = (tilize_cross_tile_rows || narrow_row) ? num_tiles : std::max(2u, num_tiles_c);
 
     const DFBSpecName INPUT_DFB{"input_dfb"};
     const DFBSpecName OUTPUT_DFB{"output_dfb"};
@@ -1191,10 +1200,15 @@ static void run_quasar_tilize_untilize_test(
     if (unpack_to_dest) {
         compute_hw_config.unpack_modes = {{INPUT_DFB, tt::tt_metal::UnpackMode::UnpackToDest}};
     }
+    KernelSpec::CompilerOptions::Defines compute_defines;
+    if (narrow_row) {
+        compute_defines.emplace("NARROW_ROW", "1");
+    }
     KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = compute_kernel,
         .num_threads = 1,
+        .compiler_options = {.defines = compute_defines},
         .dfb_bindings =
             {{
                  .dfb_spec_name = INPUT_DFB,
@@ -1331,6 +1345,20 @@ static void run_quasar_tilize_untilize_test(
         }
     }
 
+    if (narrow_row) {
+        // Keep the first face column of every tile in each untilized row.
+        const std::size_t num_rows = static_cast<std::size_t>(num_tiles_r) * tile_shape_in_faces[0] * face_r_dim;
+        const std::size_t tile_row_words = golden.size() / (num_rows * num_tiles_c);
+        const std::size_t face_row_words = tile_row_words / tile_shape_in_faces[1];
+        std::vector<std::uint32_t> golden_narrow;
+        golden_narrow.reserve(num_rows * num_tiles_c * face_row_words);
+        for (std::size_t segment = 0; segment < num_rows * num_tiles_c; segment++) {
+            const auto first = golden.begin() + static_cast<std::ptrdiff_t>(segment * tile_row_words);
+            golden_narrow.insert(golden_narrow.end(), first, first + static_cast<std::ptrdiff_t>(face_row_words));
+        }
+        golden = std::move(golden_narrow);
+    }
+
     ASSERT_EQ(golden.size(), result_vec.size());
     for (std::size_t i = 0; i < golden.size(); i++) {
         if (golden[i] != result_vec[i]) {
@@ -1391,6 +1419,33 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDst) {
                         input_data_format,
                         fp32_dest_acc_en ? tt::DataFormat::Float32 : input_data_format);
                 }
+            }
+        }
+    }
+}
+
+// Pack Untilize Dst narrow row: only the first face column of each tile, through pack_untilize_dest_init /
+// pack_untilize_dest with narrow_row and row_num_datums = FACE_C_DIM. The output DFB holds every tile row, so the pack
+// lands at a nonzero wr_entry_idx from the second tile row on, and {2, 10} also packs column blocks past block 0.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputePackUntilizeDstNarrowRow) {
+    std::vector<vector<std::uint32_t>> test_configs = {{1, 1}, {4, 4}, {5, 3}, {2, 10}};
+    for (auto& cfg : test_configs) {
+        for (bool dst_full_sync_en : {true, false}) {
+            for (bool fp32_dest_acc_en : {true, false}) {
+                run_quasar_tilize_untilize_test(
+                    this->device(),
+                    cfg[0],
+                    cfg[1],
+                    QuasarTestMode::UNTILIZE_DST,
+                    dst_full_sync_en,
+                    fp32_dest_acc_en,
+                    tt::DataFormat::Float16_b,
+                    fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+                    /*tile_shape_in_faces=*/{2, 2},
+                    /*face_r_dim=*/tt::constants::FACE_HEIGHT,
+                    /*tilize_cross_tile_rows=*/false,
+                    /*unpack_to_dest=*/false,
+                    /*narrow_row=*/true);
             }
         }
     }
