@@ -280,9 +280,10 @@ inline bool broadcast_row_pairs_selected(const MathFidelitySchedule fidelity, co
  * @ref broadcast_column_pairs_selected, @ref broadcast_column_tiny_pairs_selected and @ref broadcast_row_pairs_selected.
  *
  * Math runs a pass phase-major over its 2 * GROUPS row groups, so a dependent phase issues 2 * GROUPS instructions behind its producer. The unpacker posts
- * each SrcB face once per face. Column broadcast passes the two faces of a face row: both posts hold the same source face, so phase 0 releases the first
- * post after the first face's row groups and the pass reads the second post from then on. Row broadcast passes the two faces of a face column (0 and 2 on
- * the first post, 1 and 3 on the second), then releases the last two posts, which repeat the first two, unread.
+ * each SrcB face once per face. Column broadcast passes the two faces of a face row: both posts hold the same source face, so a four-phase four-face pass
+ * reads the first post through phase 1 and any other column pass through its first face, then releases it and reads the second post. Row broadcast
+ * passes the two faces of a face column (0 and 2 on the first post, 1 and 3 on the second), then releases the last two posts, which repeat the first
+ * two, unread.
  *
  * @tparam ELTWISE_BINARY_TYPE: Type of eltwise binary op, ELWMUL
  * @tparam BROADCAST_TYPE: COL, or ROW with GROUPS 2
@@ -302,6 +303,10 @@ inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySch
     constexpr std::uint32_t srcb_step = ROW_PASS ? 0 : ELTWISE_MATH_ROWS;
     // The second face of a column pass switches to the second post.
     constexpr std::uint32_t SWITCH = ROW_PASS ? p_elwise::CLR_NONE : p_elwise::CLR_SRCB_VLD;
+    // A four-face column pass records a switching last instruction of phase 1. At four phases it switches there instead, so the second post has two
+    // phases to land; at three it keeps the switch above (the later one made Float32-output tiles with acc_to_dest False slower).
+    constexpr bool LATE_SLOT = !ROW_PASS && GROUPS == 2;
+    const bool late_switch   = LATE_SLOT && fidelity.phase_count > 3;
     // Back to the first row group of the pass: two's complement, val() masks the increment to the field width.
     constexpr std::uint32_t rewind = (2 * GROUPS - 1) * ELTWISE_MATH_ROWS + face_gap;
     // From the last row group of a pass to the first of the next pass.
@@ -327,14 +332,14 @@ inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySch
         .fidelity = {.incr = fidelity.phase_increment, .clr = 0}}
         .set(ADDR_MOD_3);
 
-    // 2 * GROUPS slots hold phase 0, the rest the steps of a later phase, then for a row pass the end of the tile. TTI encodings must be immediates, so the
-    // accumulate bit is a literal in each branch.
+    // 2 * GROUPS slots hold phase 0, the rest the steps of a later phase, then for a row pass the end of the tile and for a four-face column pass the
+    // switching last instruction of phase 1. TTI encodings must be immediates, so the accumulate bit is a literal in each branch.
     constexpr std::uint32_t PHASE0_LEN  = 2 * GROUPS;
-    constexpr std::uint32_t TAIL_LEN    = ROW_PASS ? 5 : 0;
+    constexpr std::uint32_t TAIL_LEN    = ROW_PASS ? 5 : (LATE_SLOT ? 1 : 0);
     constexpr std::uint32_t REPLAY_LEN  = 2 * PHASE0_LEN - 1 + TAIL_LEN;
     constexpr std::uint32_t REPLAY_BASE = broadcast_replay_base<REPLAY_LEN>();
     load_replay_buf<REPLAY_BASE, REPLAY_LEN>(
-        [acc_to_dest]
+        [acc_to_dest, late_switch]
         {
             if (acc_to_dest)
             {
@@ -342,7 +347,14 @@ inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySch
                 {
                     TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
                 }
-                TTI_ELWMUL(SWITCH, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                if (late_switch)
+                {
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                }
+                else
+                {
+                    TTI_ELWMUL(SWITCH, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                }
                 if constexpr (GROUPS == 2)
                 {
                     TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
@@ -355,7 +367,14 @@ inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySch
                 {
                     TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
                 }
-                TTI_ELWMUL(SWITCH, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                if (late_switch)
+                {
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                }
+                else
+                {
+                    TTI_ELWMUL(SWITCH, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                }
                 if constexpr (GROUPS == 2)
                 {
                     TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
@@ -380,13 +399,18 @@ inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySch
                 TTI_STALLWAIT(p_stall::STALL_MATH, 0, p_stall::MATH, p_stall::SRCB_VLD);
                 TTI_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0);
             }
+            else if constexpr (LATE_SLOT)
+            {
+                TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
+            }
         });
     ckernel_template temp(
         GROUPS /*outer loop: passes, as many as the row groups per face*/,
-        fidelity.phase_count - 1 /*inner loop: later phases*/,
+        fidelity.phase_count - (late_switch ? 2 : 1) /*inner loop: later phases*/,
         TT_OP_REPLAY(REPLAY_BASE + PHASE0_LEN /*start_idx*/, PHASE0_LEN - 1, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
         TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/));
-    temp.set_start_op(TT_OP_REPLAY(REPLAY_BASE /*start_idx*/, PHASE0_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+    temp.set_start_op(
+        TT_OP_REPLAY(REPLAY_BASE /*start_idx*/, late_switch ? REPLAY_LEN : PHASE0_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
     temp.set_last_inner_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
     if constexpr (ROW_PASS)
     {
