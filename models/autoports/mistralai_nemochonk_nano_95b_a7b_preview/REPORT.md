@@ -49,7 +49,8 @@ Where the gap is:
   MQA at B=16 is opt-in after the served hang. GDP is 2.4 ms (120 us vs 44 us per layer at B=16).
 
 ### 2. Prefill (FPU util = FPU floor / measured; served L1 reserve on)
-final_prefill at 100095d274a, 12:00Z: release defaults (SEL32 off, per-row prefill), bench_prefill, warm. FPU floor
+final_prefill at 100095d274a, 12:00Z: defaults before 93a9d6a3af0 (SEL32 off, per-row prefill; with the release's SEL32 the
+served 32K TTFT is 4.44 s vs 4.12 s, section 3), bench_prefill, warm. FPU floor
 = tile-matmuls per chip at hifi2 and 950 MHz. Weight floor = weight bytes per chip / 512 GB/s.
 
 | prompt | measured s | tok/s | FPU floor s | FPU util | chunks (8192 tokens each, s) |
@@ -115,7 +116,7 @@ final_prefill at 100095d274a, 12:00Z: release defaults (SEL32 off, per-row prefi
     teacher-forced KL mean 0.00114, max 0.0184, top-1 317/320; batched == per-row bit-identical with ROWINV;
   - long positions to 1M (bucket tests KL max 0.0065);
   - the eval scores (5).
-- SEL32 (exact fp32 top-2048 selection in prefill) vs the default bf16 selection: KL mean 1.17e-3, top-1 98.75%.
+- SEL32 (exact fp32 top-2048 selection in prefill) vs the earlier bf16 selection: KL mean 1.17e-3, top-1 98.75%.
   Default since 93a9d6a3af0 (after rc_cand); the long evals ran with bf16 selection. See Known limits.
 - Resume check at the release (resume_rel2 at 70eb7fdfeb6, 13:13Z; tests/test_model_prefill NEMO_REPEAT=47): a 3,573-token
   prompt (past the 2048-key selection), full [0,T) vs resumed [0,2501)+[2501,T) at an unaligned split: SEL32 default
