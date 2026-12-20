@@ -678,6 +678,15 @@ Mode1DProgram build_1d_program(
         if (pk) {  // PK: th-row pages stacked into 32-row tiles (mm2d_in0_sender.cpp)
             k.defines.emplace_back("AMM_IN0_PK", std::to_string(pk));
             k.defines.emplace_back("AMM_IN0_PKPB", std::to_string(hw::dt_tile_bytes(epi.idt, th)));
+            // TINY15 (DESIGN.md 2.97 TINY15): debug hook TINY_PKK: p = the prefetch with two slots (AMM_IN0_PF2), s = the
+            // bank-major stateful page issue (AMM_IN0_PKST); A / B only
+            const std::string pkk = debug::get_or("TINY_PKK", "");
+            if (pkk.find('p') != std::string::npos) {
+                k.defines.emplace_back("AMM_IN0_PF2", "1");
+            }
+            if (pkk.find('s') != std::string::npos) {
+                k.defines.emplace_back("AMM_IN0_PKST", "1");
+            }
         }
         if (ded) {  // FAB: the multicaster writes no output
             k.defines.emplace_back("AMM_DED_SEM", std::to_string(ded_sem));

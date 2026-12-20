@@ -237,6 +237,12 @@ void kernel_main() {
 #ifndef IN0_PFWAIT
 #define IN0_PFWAIT 0
 #endif
+    // TINY15 (DESIGN.md 2.97 TINY15, hook TINY_PKK=p): AMM_IN0_PF2: the prefetch of block k + 1 with two slots (PK's
+    // two-block calls): the same check as with three (the own slot of block k + 1 free: every earlier block popped by
+    // this core's compute, cb_pages_reservable_at_back of both slots), the same flush of that slot's earlier multicast
+#ifndef AMM_IN0_PF2
+#define AMM_IN0_PF2 0
+#endif
     constexpr uint32_t PFCAP = IN0_DRAM == 1 ? IN0_PFCAP : 0;
     constexpr uint32_t PFMIN = IN0_PFMIN;
     // pages of global K block g (output block g / nblocks, K block g % nblocks): rows past the tensor are not read
@@ -267,6 +273,39 @@ void kernel_main() {
         uint32_t prow = tile0 + (g / nblocks / AMM_NOBW) * bh * Kt + blk * ibw + h0 * Kt;
 #endif
         uint32_t dst = l1 + p0 * tb;
+#if defined(AMM_IN0_PK) && defined(AMM_IN0_PKST)
+        // TINY15 (DESIGN.md 2.97 TINY15, hook TINY_PKK=s): the stacked th-row pages issued bank by bank on the read
+        // command buffer's sticky state: per bank the door's NoC coordinate and the page size once (set_state), per
+        // page only the source offset, the destination and the send (noc_async_read writes the coordinate and the size
+        // on every page). The same requests (address, size, NoC, static VC, transaction id) in a bank-major order;
+        // pages of at most 1 KiB, so no AMM_RD1 split applies. Whole rows only (p0 on a row start), else the loop below
+        if constexpr (IN0_DRAM == 1 && rtb <= 1024) {
+            if (p0 % ibw == 0) {
+                const uint32_t trid = (g % 15) + 1;
+                for (uint32_t b = 0; b < NB; ++b) {
+                    const uint64_t ba = get_noc_addr_from_bank_id<true>(b, 0);
+                    noc_async_read_one_packet_set_state(ba, rtb);
+                    noc_async_read_set_trid(trid);
+                    const uint32_t blo = static_cast<uint32_t>(ba) + AMM_IN0_BASE;
+                    uint32_t pr = prow;  // row h's first page
+                    for (uint32_t h = h0; h < h1; ++h) {
+                        const uint32_t wh = (h + 1) * ibw <= p1 ? ibw : p1 - h * ibw;
+                        uint32_t w = (b + NB - pr % NB) % NB;  // the row's first column in bank b
+                        uint32_t page = pr + w;
+                        uint32_t d = l1 + ((h / AMM_IN0_PK) * ibw * AMM_IN0_PK + w * AMM_IN0_PK + h % AMM_IN0_PK) * rtb;
+                        for (; w < wh; w += NB) {
+                            noc_async_read_one_packet_with_state<true>(blo + (page / NB) * rtb, d);
+                            page += NB;
+                            d += NB * dstep;
+                        }
+                        pr += AMM_IN0_RSTRIDE;
+                    }
+                }
+                noc_async_read_set_trid(0);
+                return;
+            }
+        }
+#endif
         for (uint32_t h = h0; h < h1; ++h) {
             const uint32_t wl = h == h0 ? p0 - h0 * ibw : 0;
             const uint32_t wh = (h + 1) * ibw <= p1 ? ibw : p1 - h * ibw;
@@ -390,7 +429,7 @@ void kernel_main() {
 #if IN0_PFWAIT
         // the prefetch of block blk + 1 if the own slot is free now (and not issued yet in this iteration)
         auto try_pf = [&]() {
-            if constexpr (IN0_NSLOT > 2) {
+            if constexpr (IN0_NSLOT > 2 || AMM_IN0_PF2) {
                 if (!prefetched && blk + 1 < ntot AMM_SP_PF_OK && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {
                     noc_async_writes_flushed();  // that slot's earlier multicast has left
                     next_l1 = cb_base + ((slot + 1) % IN0_NSLOT) * block_bytes;
@@ -429,7 +468,7 @@ void kernel_main() {
         }
 #endif
 #else
-        if constexpr (IN0_NSLOT > 2) {
+        if constexpr (IN0_NSLOT > 2 || AMM_IN0_PF2) {
             // only if the next slot is already free (the sender's own compute has released block blk + 1 - IN0_NSLOT):
             // waiting for it here would hold block blk's multicast, which the whole row waits for, on this core
             if (blk + 1 < ntot AMM_SP_PF_OK && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {
