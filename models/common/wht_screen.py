@@ -25,6 +25,16 @@ release where one exists -- a quantized checkpoint has you measuring its own gri
 model -- but for a model shipped only in FP4/FP8, such as DeepSeek V4.1 Flash, the quantized
 release IS the model and there is nothing more faithful to read.
 
+Re-quantizing an E2M1 source into BFP8_b is exact, but only along the axis its scales run on.
+Each weight is k * 2^(s-1) for an integer |k| <= 12 (the E2M1 grid doubled) and a ue8m0 exponent s,
+so a BFP8_b block holds every value in it exactly when max|k| * 2^(spread of s across the block)
+fits in seven bits, i.e. <= 127. Along the scale axis the spread is 0 by construction -- a 16-wide
+block sits inside one 32-wide scale group -- so 12 <= 127 and the conversion is lossless, always.
+Across that axis the spread is whatever the data says: in DeepSeek V4.1 Flash it is <= 3 (so still
+exact) through layer 36 and reaches 5 in the last layers, where a few elements per tensor round and
+the error becomes small but nonzero (<= 0.022%). Lay the blocks along the source's scale axis and
+the question does not arise.
+
   python wht_screen.py --repo zai-org/GLM-5.3-BF16 --layers 3,20,40,60 --experts 0,1
   python wht_screen.py --repo deepseek-ai/DeepSeek-V4.1-Flash-1214 --template deepseek \
                        --layers 3,20,36 --experts 0,1 --kinds w1,w2
