@@ -16398,6 +16398,66 @@ int-v only by XAG_PACE on the 55 line-multicast cases).
   owners' misses (section 4 FIT4-1). Kernel lever looked for: none with a measured gain (the amm sender is the lockstep-free
   sender and ties on trb; ttt8's tt / amm prices are within 1-2 %, compute-bound).
 
+### 2.100 G in 4-tile super-pages: a 2D multicast packet is one write, not a 4-chunk scatter (GCL11, 2026-12-20)
+
+Branch `tcheda/automatmul-gcl11w` (from head 12d188b9596; coordinator: GCL11-1 to close with a kernel fix; 2.91 was
+taken by SPM10). GCL11-1 (§2.90): the 2D line multicast gather of a bf8 x ran 0.227 us per 4352 B packet on the busiest
+link against tt's 1-hop gather's 0.205, ~65 cycles over the link law, and the head's route (ttnn.all_gather + automatmul's
+matmul) at q_gdn_out bf8 S 4096 ran 700-750 us (bimodal) against the pick's 715. [M] = measured, [D] = from source.
+
+**The mechanism [M] (test_tt_fabric, Galaxy 297328, a09u08, one link, axis 0, 10000 packets per sender, AICLK 1337
+MHz; cycles per packet on the busiest link 6 -> 7, at 1.35 GHz):**
+
+| fabric | packet | 1 sender, 7 hops | 7 merged senders (r -> S hops 7 - r) |
+|---|---|---|---|
+| FABRIC_2D | 4352 B, one write | 243.0 | 245.7 |
+| FABRIC_2D | 4352 B, scatter 4 x 1088 B | **276.8** | **273.7** |
+| FABRIC_2D | 4096 B, one write / scatter 2 x 2048 B | 230.0 / 229.6 | 232.4 / 232.1 |
+| FABRIC_1D | 4352 B, one write / scatter 4 x 1088 B | 247.2 / 249.0 | 247.0 / 256.9 |
+| FABRIC_1D | 4096 B, one write / scatter 2 x 2048 B | 233.2 / 233.0 | 233.0 / 233.0 |
+
+Merged streams cost nothing (the "merged-stream forwarding" of §2.90 is not the mechanism). Under FABRIC_2D a 4-chunk
+scatter costs ~30 cycles per packet at every hop over one write of the same bytes (each hop's receiver issues the
+chunks' NoC writes; 1D 2-10); a 2-chunk scatter costs nothing. The bf8 x's 4-tile packets are 4-chunk scatters (their
+4 G pages sit in 4 banks), the bf16 x's 2-tile packets 2-chunk. tt's 1-hop gather never forwards.
+
+**Fix (XAG_PK4) [D].** Where automatmul owns G (no caller's gather buffer), the multicast gather of a 2D line with
+4-tile row-form packets (natural G, Ktl % 4 == 0: q_gdn_out, l70_ff2; not K 5120's kbw 10 shapes) allocates G
+interleaved with 4-tile pages (ccl_ops buf_pk4: a row-major uint32 [rows, tb] tensor, page 4 tb): G page p is tile
+p & 3 of super-page p >> 2 (bank (p >> 2) & 7, offset (p >> 5) 4 tb). A row-form packet's 4 pages p..p+3 (p % 4 = 0)
+are then one contiguous 4 tb region: the reader builds a plain unicast-write header (to_noc_unicast_write), the
+sender patches one address, the in0 senders read the packed G (xfu_in0_sender.cpp; the own slice still from X).
+gather_pk4 decides; debug hook CCL_PK4=0 (A / B). The DRAM door rule, the response-VC lock rule and the fence are
+unchanged (the same banks, doors, NoCs and posted / acked kinds; the routers' writes are one command per packet).
+Prices unchanged: the multicast link price (§2.83 / 2.89) was already a plain write's.
+
+**Offline checks (f2c47943a46; 2a072b16893 = merged with head c4706b4362f).** krn 830 off / on, cases_natw, kspl,
+kspl2 off / on identical to the head; 1D collective audit 174 identical; 2D audit 143 / 2000 programs: the 10 q_gdn_out
+/ l70_ff2 x bf8 line cases differ only by -DXAG_PK4 (rd, wr, in0), with a caller's buffer identical, doors clean under
+both tables, 0 lock exposures, fence clean; lint_rm ok; every XAG_PK4 kernel config of q_gdn_out bf8 S 4096 (72: xag_rd
+/ xag_wr / xfu_in0_sender) compiles with the JIT's flags on both RISCs; sandbox build -Werror, 0 warnings.
+
+**Device results (Galaxy 297947, a09u08, tree f2c47943a46).**
+- 100 k consumer race on the packed G, FABRIC_2D, both axes, consumers on NoC0 and NoC1, comparator check first:
+  bf8x_go (S 512) and go8_4k (q_gdn_out bf8 S 4096) on their priced plans and with the transposed plan forced
+  (CCL_TR=2): 8 records, 800 k producer calls, 0 bad words, PCC 0.999999, comparator checks 1. test_fabric_2d 30 / 30.
+- ABBA (a / CCL_PK4=0 a / CCL_F2D=0 a / tt a / tt b / CCL_F2D=0 b / CCL_PK4=0 b / b), x bf8, us; CCL_PK4=0 is the
+  head's program (§2.90's CH 32 multicast); the route at q_gdn_out S 4096 ran four rounds:
+
+  | cell | pick (packed G) | head (PK4=0) | head's route | tt best | pick / head | pick / route | pick / tt |
+  |---|---|---|---|---|---|---|---|
+  | q_gdn_out S 2048 | 320.8 | 353.6 | 370.6 | 400.4 | 0.907 | 0.866 | 0.801 |
+  | q_gdn_out S 4096 | 640.8 | 707.8 | 717.5 (703.8 / 750.8 / 709.2 / 706.2) | 751.4 | 0.905 | 0.893 (0.911 vs its fastest) | 0.853 |
+  | q_gdn_out axis 1 S 2048 | 263.6 | 271.1 | 339.8 | 384.3 | 0.972 | 0.776 | 0.686 |
+  | q_gdn_out axis 1 S 4096 | 522.5 | 532.8 | 668.0 | 750.5 | 0.981 | 0.782 | 0.696 |
+  | l70_ff2 S 2048 | 232.9 | 245.7 | 273.8 | 292.2 | 0.948 | 0.850 | 0.797 |
+  | l70_ff2 S 4096 | 371.1 | 414.1 | 501.2 | 536.8 | 0.896 | 0.740 | 0.691 |
+
+  a / b spread <= 1.1 %. Every moved pick is under the head, the head's route (all four rounds of its bimodal cell)
+  and tt. q_gdn_out bf8 S 4096: 640.8 vs §2.90's 715.1 (-10 %), 0.91 of the route's fastest round. GCL11-1 closed.
+- Not moved: the K 5120 bf8 shapes (g3l8, q_gdn_in, q_attn_qkv: kbw 10, not row form) keep the 4-chunk scatter
+  (§2.90: 0.996-0.997 of the route at S 4096); the torus ring flip (GCL11-2) is store-and-forward, unpacked.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -18204,7 +18264,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   gather + matmul (the routers serve their worker channel first, starving the far slices that every die's first K block
   needs). The paced line multicast (XAG_PACE, default under FABRIC_2D lines) brings every q_gdn_out cell under tt (296948:
   0.71-0.98) and all but one under the head's route.
-- **GCL11-1 (gcl11v2, §2.90): q_gdn_out x bf8 S 4096 on axis 0 under FABRIC_2D vs the head's route.** CH 32 on 2D
+- **GCL11-1 closed (GCL11w, §2.100):** the 2D excess was the routers' 4-chunk scatter delivery (~30 cycles per
+  4352 B packet per hop, test_tt_fabric 297328); G in 4-tile super-pages makes each packet one write: q_gdn_out bf8 S
+  4096 640.8 vs the head 707.8, its route 703.8-750.8, tt 751.4 (297947). Left: the K 5120 bf8 shapes (kbw 10, not
+  row form) keep the scatter (0.996-0.997 of the route at S 4096; a kbw-12 plan or a 2-tile packing would pack them).
+- (history) **GCL11-1 (gcl11v2, §2.90): q_gdn_out x bf8 S 4096 on axis 0 under FABRIC_2D vs the head's route.** CH 32 on 2D
   lines: 715.1 vs 748.8 (297041; every bf8 S >= 2048 line cell <= the route and tt). Open: the route's fast mode
   (700.6-701.9 in 296948 / 296991) is 2 % under the pick; the remaining 2D merged-stream forwarding cost (~65 cycles
   per 4352 B multicast packet over the link law) is not isolated.
