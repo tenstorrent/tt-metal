@@ -493,7 +493,6 @@ def test_eltwise_binary_broadcast_mixed_formats_quasar(
     loop_factor=[1],
 )
 def test_eltwise_binary_broadcast_math_tile_shape_quasar(
-    request,
     formats,
     dest_acc,
     mathop,
@@ -508,18 +507,6 @@ def test_eltwise_binary_broadcast_math_tile_shape_quasar(
     loop_factor,
 ):
     """The functional test with the math thread's tile shape built in at compile time, as the perf builds do, checked against the same golden."""
-    if (
-        broadcast_type == BroadcastType.Column
-        and math_fidelity == MathFidelity.LoFi
-        and list(tile_dimensions) == [8, 32]
-        and list(input_dimensions) in ([8, 128], [32, 32])
-    ):
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True,
-                reason="the same Column LoFi tile [8, 32] ids of the existing test fail the golden on main (de63e358) with the run-time math tile shape, and here with the compile-time one: the Dest section base is written while the MOP of the previous tile is still issuing",
-            )
-        )
     test_eltwise_binary_broadcast_quasar(
         formats,
         dest_acc,
