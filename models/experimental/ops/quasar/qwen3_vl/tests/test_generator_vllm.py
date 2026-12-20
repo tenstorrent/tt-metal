@@ -102,3 +102,31 @@ def test_decode_keeps_rope_deltas_aligned_with_compacted_batch(new_deltas):
         )
         == expected_deltas
     )
+
+
+@pytest.mark.parametrize("sampling_params, retry_deltas", [(None, [0, -3, 7, 5]), (object(), [0, 7, 5, -3])])
+def test_failed_decode_keeps_rope_deltas_in_step_with_sampling(sampling_params, retry_deltas, expect_error):
+    """A failed host-sampled decode leaves the remap pending, so the retry must start from the original deltas."""
+    adapter = generator_vllm.Qwen3VLForConditionalGeneration
+    generator = adapter.__new__(adapter)
+    rope_setup = SimpleNamespace(batch_size=4, rope_deltas=torch.tensor([0, 5, -3, 7]))
+
+    class FakeTTGenerator:
+        model = [SimpleNamespace(rope_setup=rope_setup)]
+        fail = True
+
+        def decode_forward(self, **kwargs):
+            if self.fail:
+                raise RuntimeError("readback failed")
+            return rope_setup.rope_deltas.tolist()
+
+        def __del__(self):
+            pass
+
+    generator._ttt_generator = FakeTTGenerator()
+    kwargs = dict(tokens=None, start_pos=None, sampling_params=sampling_params, slot_remap=[0, 2, 3, 1])
+    with expect_error(RuntimeError, "readback failed"):
+        generator.decode_forward(**kwargs)
+    generator._ttt_generator.fail = False
+
+    assert generator.decode_forward(**kwargs) == retry_deltas

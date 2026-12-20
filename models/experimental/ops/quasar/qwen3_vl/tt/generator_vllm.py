@@ -376,8 +376,19 @@ class Qwen3VLForConditionalGeneration(QwenVLGenerator, SupportsMultiModal):
         # Fresh deltas already use the compacted layout.
         if rope_deltas_list is not None:
             super().update_rope_deltas(rope_deltas_list)
-        elif kwargs.get("slot_remap") is not None:
-            # Leave the remap in kwargs for the shared generator's sampling state.
-            super().remap_rope_deltas(kwargs["slot_remap"])
+            return super().decode_forward(*args, **kwargs)
+        if kwargs.get("slot_remap") is None:
+            return super().decode_forward(*args, **kwargs)
 
-        return super().decode_forward(*args, **kwargs)
+        # Leave the remap in kwargs for the shared generator's sampling state.
+        rope_setup = self.model.rope_setup
+        previous_deltas = rope_setup.rope_deltas
+        super().remap_rope_deltas(kwargs["slot_remap"])
+        try:
+            return super().decode_forward(*args, **kwargs)
+        except Exception:
+            # After a failed host-sampled decode the shared generator keeps the remap pending, so a retry applies it
+            # again. Device sampling commits the remap itself.
+            if kwargs.get("sampling_params") is None:
+                rope_setup.rope_deltas = previous_deltas
+            raise
