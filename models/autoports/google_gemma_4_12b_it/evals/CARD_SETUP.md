@@ -354,3 +354,27 @@ is a good guide; `result.json` `completion_tokens`).
 Measured (release 9e3b32d36df, 12-20): **mean 19.6K tokens per reply** (median 18.5K, p90 35.3K, 7 of 138 capped at
 65,536), ~270 tok/s aggregate at 16 running: the full Mini is ~9.5-10 h, not 5. The run was cut to the first 6 of
 each task (`--mini-per-task 6`, 138 replies, 2.4 h + the first 1.2 h of the full run, whose replies it reused).
+
+## MRCR 8-needle up to 128K (`mrcr.py`, card "MRCR v2 8 needle 128k (average)" 43.4, added 2026-12-20)
+
+**What the card says.** Card "Benchmark Results", Long Context, Gemma 4 12B Unified: "| MRCR v2 8 needle 128k
+(average) | 66.4% | 44.1% | 43.4% | 25.4% | 19.1% | 13.5% |". No setup is given. MRCR v2 is Google's own
+multi-round co-reference set (Michelangelo, arXiv:2409.12640), not public.
+
+**Ours.** The public counterpart openai/mrcr @ f4c69fae (HF dataset, MIT; its README: "inspired by the MRCR eval first
+introduced by Gemini"): a long multi-turn conversation in which the same ask appears 8 times; the last user turn asks
+to "Prepend <hash> to the i-th (1 indexed) <ask>". Files 8needle/8needle_{0,1}.parquet, saved in
+`$EVALS_WORK/data/mrcr_f4c69fae/`. Bins as the dataset defines them, by o200k tokens of prompt + answer: [4096, 8192],
+(8192, 16384], (16384, 32768], (32768, 65536], (65536, 131072] (our count gives 106 / 96 / 98 / 100 / 100 rows; the
+README's own counter adds per-message overhead). "128k (average)" is read as the mean over these five bins with equal
+weight, as Google reports MRCR averages up to a length. Grader: the README's `grade` verbatim (the reply must start
+with the hash, else 0; then difflib SequenceMatcher ratio); `lenient_lstrip` strips leading whitespace first (a
+diagnostic, not the score). The conversation is sent as its own chat messages; thinking on, card sampling,
+max_tokens 32768 (the answer is one copied piece, 0.5–3K tokens), 10 samples per bin, seeded.
+
+Differences: (1) data set (openai/mrcr vs Google's MRCR v2: different haystacks, needle generator and probably
+scoring details), so the comparison is approximate; (2) 10 per bin (50) instead of 100 per bin; (3) Gemma tokens per
+sample differ from the o200k count that defines the bins (the largest sample fits our 262,144 context).
+
+    python3 evals/mrcr.py --endpoint http://127.0.0.1:8000/v1 --out DIR [--per-bin 10] [--concurrency 16]
+    python3 -m pytest -q --noconftest -c /dev/null evals/tests/test_mrcr.py
