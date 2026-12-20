@@ -17,8 +17,8 @@ The deployed revision is **70c002d4a37**. The default settings are in [configura
 
 | Outcome | Measurement | Evidence and limits |
 |---|---|---|
-| Decode | At 32,768 cached tokens B1/B16 took **15.7504/86.0277 ms**. Floors 5.9058/28.0749 ms, **37.50/32.63%**. At 4,096 the times were 14.2343/64.7767 ms. | Full-pool sweep on 70c002d4a37. [Earlier comparison](#integrated-comparison-at-778fb43be3b). |
-| Prefill | At 4,096 and 32,768, 2.31914/20.16458 s and 2.89/3.05% useful FPU. 128-row prompts took .16141 s (1.22%) in the same sweep. | [All widths](#full-pool-under-the-64-row-policy-at-78d00c654d0). 32K adapter prefill 20.282 s. |
+| Decode | At 32,768 cached tokens B1/B16 took **15.7504/86.0277 ms**. Floors 5.9058/28.0749 ms, **37.50/32.63%**. At 4,096 the times were 14.2343/64.7767 ms. | [Full sweep](PROFILE.md). Last legal row 67.9002/912.4612 ms. [Earlier comparison](#integrated-comparison-at-778fb43be3b). |
+| Prefill | At 4,096 and 32,768, 2.31914/20.16458 s and 2.89/3.05% useful FPU. 128-row prompts took .16141 s (1.22%) in the same sweep. | [1M in 2,555.61 s at 4.14%](PROFILE.md). [All widths](#full-pool-under-the-64-row-policy-at-78d00c654d0). 32K adapter prefill 20.282 s. |
 | HTTP | **72.41 tokens/s** at 128/128, TTFT .22174 s, FUNCTIONAL. B16 280.73 total tokens/s. B1 4K and 32K TTFT 2.351 and 20.498 s. | [All 1,797 decode steps](#cold-http-sweep-at-70c002d4a37) used the device sampler. [22/22 API cases passed](#api-parameter-checks). All three TTFT targets remain open. |
 | FP32 | Short, 32K and 131K reasoning top-1 was 100/97.25/98.39% over 436 matched targets. Mean KL .000353/.002988/.002244 and p95 .000350/.010572/.009349. | [Adapter comparison](#six-fixture-adapter-comparison-at-70c002d4a37). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All six resumed sessions were exact. |
 | Evaluations | [SWE-100](#swe-100-audited-at-70c002d4a37) raw 81, audited **55/100** (45.24–64.39%) vs 79.2%. One ungraded timeout retained as a failure. [SWE-short](#swe-short-at-70c002d4a37) raw 2/2, audited **0/2** (Wilson 95% 0–65.76%) vs 79.2%. Both agents used external solutions. [Terminal subset](#terminal-bench-21-subset-at-70c002d4a37) **7/9** (77.78%, Wilson 95% 45.26–93.68%) vs 71.6%. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
@@ -107,28 +107,28 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 496 completed jobs through 2026-12-20 01:25:37 UTC. Total 32.8134 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 497 completed jobs through 2026-12-20 02:55:01 UTC. Total 34.3030 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 01:38:30 UTC
+## Run cost at 2026-12-20 02:56:40 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,391.3600 API-equivalent · 2,612,915,099 tokens
+$1,392.3742 API-equivalent · 2,615,010,373 tokens
 
-34.2665 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+35.5692 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2597099410 | 2576364214 | 0 | 4830970 | 2601930380 | 1389.6661 | 139.5549 |
+| gpt-6.3-astra | 2599192394 | 2578445953 | 0 | 4833260 | 2604025654 | 1390.6803 | 140.8575 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2608022106 | 2587003339 | 0 | 4892993 | 2612915099 | 1391.3600 | 34.2665 |
+| Total (elapsed) | 2610115090 | 2589085078 | 0 | 4895283 | 2615010373 | 1392.3742 | 35.5692 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1099950319 | 1091731363 | 0 | 1855105 | 1101805424 | 576.6484 | 34.2665 |
+| main | 1102043303 | 1093813102 | 0 | 1857395 | 1103900698 | 577.6626 | 35.5692 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -138,7 +138,7 @@ $1,391.3600 API-equivalent · 2,612,915,099 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2608022106 | 2587003339 | 0 | 4892993 | 2612915099 | 1391.3600 | 34.2665 |
+| Total (elapsed) | 2610115090 | 2589085078 | 0 | 4895283 | 2615010373 | 1392.3742 | 35.5692 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -604,8 +604,9 @@ $1,391.3600 API-equivalent · 2,612,915,099 tokens
 | prepare additional card-scored text evaluations during SWE | 12392990 | 12232942 | 0 | 41894 | 12434884 | 6.8228 | 0.2757 |
 | audit SWE trial 76 onward and investigate reply flags | 1067733 | 1060577 | 0 | 2428 | 1070161 | 0.5786 | 1.7175 |
 | audit SWE trial 89 onward and investigate reply flags | 314320 | 312552 | 0 | 667 | 314987 | 0.1658 | 1.4610 |
-| measure 1M prefill and every decode bucket on real histories | 5014255 | 4838521 | 0 | 6725 | 5020980 | 3.6103 | 0.2139 |
-| Total (elapsed) | 2608022106 | 2587003339 | 0 | 4892993 | 2612915099 | 1391.3600 | 34.2665 |
+| measure 1M prefill and every decode bucket on real histories | 5385691 | 5208870 | 0 | 7564 | 5393255 | 3.8007 | 1.4925 |
+| compare 512K served adapter and resumed session with FP32 | 1721548 | 1711390 | 0 | 1451 | 1722999 | 0.8239 | 0.0241 |
+| Total (elapsed) | 2610115090 | 2589085078 | 0 | 4895283 | 2615010373 | 1392.3742 | 35.5692 |
 
 <!-- /measured-costs -->
 
@@ -2624,3 +2625,25 @@ Previously 939,049 of the long eval's 993,598 steps required extrapolation. That
 At 32K B1 the repeat on the serving revision took 15.7504 ms (37.50%). At 256K B1 and B16 took 27.6022 and 270.4655 ms (41.34 and 42.11%). The first 262,144 prompt tokens took ~268 s. A linear fit to the 2,048-row chunk times projects 2,536 s for a million tokens before the extra instrumented pass. Budget for both, including capture and per-bucket checks, remains 1.7 h.
 
 **512K accuracy start.** The complete million-token prefill and last-row checks passed. Check 524,749 positions of context with 436 scored reasoning targets against the now complete CPU reference and require cold/resumed equality. Estimate .55 h on frozen 70c002d4a37.
+
+### Full history at 70c002d4a37
+
+[Decode by step and stage, prefill by stage and by six-visit group](PROFILE.md). All five widths passed every exact shared and restored comparison. Seven fresh-page contexts, four restored last-row contexts, 513 prefill chunks including the separate 128 run. Time 5,362.79 s (1.490 h vs 1.7 h estimated), including capture, clocked replays and checks. No extrapolation past the context limit.
+
+| Cached | B1 step ms | B1 DRAM ms | Util. | B16 step ms | B16 DRAM ms | Util. |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4,096 | 14.2343 | 5.2176 | 36.66% | 64.7767 | 18.5967 | 28.71% |
+| 32,768 | 15.7504 | 5.9058 | 37.50% | 86.0277 | 28.0749 | 32.63% |
+| 1,048,448 | 68.0476 | 30.2821 | 44.50% | 909.4897 | 414.0992 | 45.53% |
+| 1,048,575 | 67.9002 | 30.2851 | 44.60% | 912.4612 | 417.1028 | 45.71% |
+
+1,048,576 cached plus one decode would exceed maximum context. At the final legal row attention and its output projection took 57.088 ms at B1 against a 25.631 ms DRAM bound, 868.546 vs 404.959 ms at B16. At B1 32K the largest gap was also attention plus projection, 5.258 vs 1.252 ms. Block mixing, gates and QKV followed at 3.786 vs 1.157 ms. Router and experts took 5.069 vs 3.041 ms. Reaching 50% would require recovering 3.939 ms of the 9.845 ms total gap.
+
+| Prefill | Actual s | FPU floor s | Util. | Largest excess vs stage floor |
+|---:|---:|---:|---:|---|
+| 128 | .161408 | .001967 | 1.22% | Experts 56.04 ms |
+| 4,096 | 2.319142 | .066972 | 2.89% | Experts 1.024 s |
+| 32,768 | 20.164585 | .614650 | 3.05% | Experts 8.207 s |
+| 1,048,576 | 2,555.607715 | 105.754759 | 4.14% | Attention 1,845.160 s |
+
+The 1M measurement was within .8% of the 256K extrapolation. Attention consumed 1,934.942 s in the clocked pass, against 89.782 s useful matmul time. The entire profile took 2,556.326 s versus 2,452.620 s within the timed stages. The last prompt chunk alone took 8.843 s. Unlike the short prompts, global attention dominates the longest case. All eight global visits retain full cache history.
