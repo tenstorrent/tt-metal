@@ -57,6 +57,7 @@ from helpers.test_variant_parameters import (
     DEST_INDEX,
     DEST_SYNC,
     ELTWISE_BCAST_HIFI_INIT,
+    ELTWISE_BCAST_HIFI_REINIT,
     LOOP_FACTOR,
     MATH_OP,
     NUM_FACES,
@@ -189,6 +190,7 @@ def _run_sfpu_binary_llk_golden(
     sfpu_bcast_dim=BroadcastType.None_,
     num_blocks=1,
     compute_api_kernels=False,
+    bcast_hifi_init=None,
 ):
     """Shared driver for the LLK-golden binary SFPU ops.
 
@@ -198,7 +200,8 @@ def _run_sfpu_binary_llk_golden(
     extra assertion (e.g. div's x/x special-case lanes). ``sfpu_bcast_dim``
     broadcasts the ``src1_idx`` tile in the golden. ``num_blocks`` runs that many independent
     operand sets, each in its own Dest section with its own result tile. ``compute_api_kernels``
-    runs float ADD through ``calculate_sfpu_binary`` instead of the op type.
+    runs float ADD through ``calculate_sfpu_binary`` instead of the op type. ``bcast_hifi_init`` runs a HiFi3
+    Float32 Elwmul broadcast init of that type between the SFPU init and the SFPU calculate, then the SFPU init again.
     """
     src0_idx, src1_idx, dst_idx = tile_indices
     input_dimensions = [(max(src0_idx, src1_idx, dst_idx) + 1) * 32, 32]
@@ -283,6 +286,12 @@ def _run_sfpu_binary_llk_golden(
         test_config_kwargs["templates"].append(
             compile_only(SFPU_COMPUTE_API_KERNELS(True))
         )
+
+    if bcast_hifi_init:
+        test_config_kwargs["templates"] += [
+            compile_only(ELTWISE_BCAST_HIFI_INIT(bcast_hifi_init)),
+            compile_only(ELTWISE_BCAST_HIFI_REINIT()),
+        ]
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
@@ -505,6 +514,36 @@ def test_eltwise_binary_sfpu_int_quasar(
         is_perf=is_perf,
         perf_report=perf_report,
         sign_magnitude=sign_magnitude,
+    )
+
+
+# gcd and lcm record replay slots 0 to 28 and 0 to 27, which the HiFi3 broadcast schedules (the row pass 19 to 30, the scalar schedule 16 to 30) overlap, so
+# a broadcast init between the SFPU init and the calculate needs the SFPU init again. The kernel runs both, in that order.
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Int32], same=True),
+    dest_acc=[DestAccumulation.Yes],
+    mathop=[MathOperation.SfpuGcd, MathOperation.SfpuLcm],
+    bcast_hifi_init=[BroadcastType.Row, BroadcastType.Scalar],
+    tile_indices=runtime([DEFAULT_SFPU_BINARY_TILE_INDICES]),
+)
+def test_eltwise_binary_sfpu_gcd_lcm_after_bcast_hifi_init_quasar(
+    formats,
+    dest_acc,
+    mathop,
+    bcast_hifi_init,
+    tile_indices,
+):
+    """gcd or lcm with a HiFi3 Elwmul broadcast init between the SFPU init and the calculate, then the SFPU init again."""
+    _run_sfpu_binary_llk_golden(
+        formats,
+        dest_acc,
+        tile_indices,
+        mathop,
+        prepare_stimuli=lambda f, dims, s0, s1, op: _prepare_int_stimuli(
+            f, dims, s0, s1, op, _INT_CLAMP.get(mathop)
+        ),
+        bcast_hifi_init=bcast_hifi_init,
     )
 
 
@@ -1966,7 +2005,7 @@ def test_eltwise_binary_sfpu_quant_quasar(
 
 # A HiFi3 Float32 Elwmul broadcast init after the SFPU init, before the SFPU calculate. The broadcast schedule records
 # its replay body at the top of bank 0 so that the quant body recorded from slot 0 upwards survives it: scalar (15 slots,
-# 16 to 30) with requant (6 to 14), row (two slots, 29 and 30) with quant (0 to 5). Dequant (15 to 18) overlaps the scalar schedule.
+# 16 to 30) with requant (6 to 14), row (the four-face row pass, 12 slots, 19 to 30) with quant (0 to 5). Dequant (15 to 18) overlaps the scalar schedule and sits directly below the row pass, which leaves no slack.
 @pytest.mark.quasar
 @parametrize(
     mathop=[MathOperation.SfpuRequant, MathOperation.SfpuQuant],

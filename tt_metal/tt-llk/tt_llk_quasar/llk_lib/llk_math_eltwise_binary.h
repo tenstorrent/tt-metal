@@ -214,7 +214,10 @@ constexpr std::uint32_t REPLAY_BANK_SWITCH_SLOT = 31;
  * quant family 0 to 18 (requant 6 to 14, dequant 15 to 18). A schedule that replays from the low slots loses them to the init of such an SFPU op that follows
  * its own init, and the op it follows loses its body to the init of the schedule. The broadcast schedules sit at the top of the bank instead, ending below the
  * bank switch slot, so a flow with one init per op and a tile loop of multiply then SFPU op keeps both. The longest one is the scalar schedule of a full tile
- * (15 slots, 16 to 30), which still overlaps dequant (15 to 18) and the long bodies of lcm and the other integer ops; those need the schedule's init after theirs.
+ * (15 slots, 16 to 30), which still overlaps dequant (15 to 18) and the long bodies of lcm and the other integer ops; those need the schedule's init after
+ * theirs. The HiFi3 and HiFi4 row pass of a four-face tile records 12 slots (19 to 30), the column pass 7 (24 to 30) or 3 (28 to 30); gcd (0 to 28) overlaps
+ * all of them and lcm (0 to 27) all but the last. The row pass starts right above dequant (15 to 18), so the slots 15 to 30 have no slack left. A flow that
+ * runs gcd or lcm and one of these multiplies with one init each loses the body of whichever recorded first: run the init of that op again before its next use.
  *
  * @tparam LEN: Slots the schedule records, at most the slots below the bank switch slot
  */
@@ -233,6 +236,10 @@ constexpr std::uint32_t FALLBACK_BROADCAST_REPLAY_LEN_MAX = 3;
 /**
  * @brief The one gate for the phase-major schedule. Init (addrmod and MOP config) and the broadcast init ask it; the plain and dest-reuse execute does not
  * ask again but reads the decision init stored in @ref eltwise_binary_issue_phase0, so they cannot disagree.
+ *
+ * The exception is the HiFi3 and HiFi4 column and row broadcast pass: the broadcast init asks @ref broadcast_face_pairs_selected (four-face tile, column or
+ * row) and then @ref broadcast_column_tiny_pairs_selected (two faces side by side, one row group each, column) first (llk_math_eltwise_binary_broadcast.h),
+ * and a tile either selects runs that two-face pass without asking this gate. Every other tile asks this gate.
  *
  * Compile time: ELWMUL with a fidelity above LoFi and no direct indexing; the face-local and broadcast paths also need a face of two row groups
  * (MAX_FACE_R_DIM == 2 * ELTWISE_MATH_ROWS), so four-row builds keep the plain MOP. Run time: more than one phase and full 16-row faces, plus
@@ -399,7 +406,8 @@ inline void _llk_math_eltwise_binary_phase_major_issue_phase0_()
  * - SCALAR: like PLAIN over 2, 4 or 8 row groups, but a non-accumulating phase 0 is replayed from GROUPS replay slots, and with three or more phases
  *   GROUPS - 1 more slots hold the step ops of a later phase. The slots sit at the top of replay bank 0 (@ref broadcast_replay_base) so SFPU bodies recorded
  *   from slot 0 upwards do not overlap them: 2 * GROUPS - 1 slots at most, from 32 - 2 * GROUPS (GROUPS 8: 16 to 30).
- * - ROW/COL: per face phase_count phases of two row groups; a non-accumulating phase 0 is replayed from two replay slots, 29 and 30.
+ * - ROW/COL: per face phase_count phases of two row groups; a non-accumulating phase 0 is replayed from two replay slots, 29 and 30. A HiFi3 or HiFi4
+ *   four-face tile with three or more phases takes the face pair pass of the broadcast init instead (@ref broadcast_face_pairs_selected).
  * The broadcast paths keep the replay buffer as main's HiFi broadcast already does: a row or column pass is a face, so issuing its phase 0 from the math thread
  * would need a MOP run per face with its own end ops, and the scalar schedule would give up the single MOP run per tile.
  *

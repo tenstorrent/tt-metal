@@ -266,6 +266,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         static_assert(unpack_to_dest, "the FPU datacopy path would share its MOP with the broadcast init");
         _llk_math_eltwise_binary_broadcast_init_<EltwiseBinaryType::ELWMUL, ELTWISE_BCAST_HIFI_INIT, MathFidelity::HiFi3>(
             DataFormat::Float32, DataFormat::Float32, ckernel::DEFAULT_TENSOR_SHAPE);
+#ifdef ELTWISE_BCAST_HIFI_REINIT
+        // The schedule records over the slots of an SFPU body that reaches them (gcd, lcm), so the SFPU init runs again after it, as the op's own init note
+        // asks.
+        test_utils::init_binary_sfpu_operation_quasar<SFPU_BINARY_OPERATION, is_fp32_dest_acc_en, SFPU_SIGN_MAGNITUDE, APPROX_MODE, BCAST_DIM>(ZERO_POINT);
+#endif
 #endif
         PROFILER_SYNC();
     }
