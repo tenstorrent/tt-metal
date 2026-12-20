@@ -6162,9 +6162,11 @@ std::optional<std::pair<double, Chunk>> plan_batched(
     // (L1SAT: on column-major cores SPLIT with the in0 RISC on NoC0 measured last of the four, 1.4-1.5x the best: QB2
     // 291402, P V 32 heads d 64 pcn 1 ibw 4: 12.59 vs 8.16 us, d 128 pcn 2 ibw 4: 16.74 vs 11.68; NoC0 brings its
     // responses down the reader's column, which column-major fills; rank 3 there)
+    // (PV2: the read-ahead pipe after TT2 on column-major cores: at the launch floor they price the same, and TT2 measured
+    // faster: Galaxy 298382, Q K^T 8 heads S 256 d 64 K interleaved, TT2 ibw 2 2.669 us vs the pipe ibw 1 2.698)
     auto vrank = [](uint32_t v) {
         if (v & BL1_COL) {
-            return (v & BL1_SPLIT) && (v & BL1_N0) ? 3 : 1;
+            return (v & BL1_SPLIT) && (v & BL1_N0) ? 3 : !(v & (BL1_TT2 | BL1_SPLIT)) ? 2 : 1;
         }
         return (v & BL1_SPLIT) && (v & BL1_N0) ? 0 : (!(v & BL1_N0) && !(v & BL1_SPLIT)) ? 1 : 2;
     };
@@ -6239,7 +6241,12 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             in1 = C::C_ISS1_BLK + lat + nreq * fw;
                             lat_first = 0.0;
                         } else if (!v_in) {
-                            in1 = std::max(C::C_ISS1_BLK + nreq * C::C_PG_L1, nreq * fw);
+                            // PV2 (DESIGN 2.101): the read-ahead pipe keeps two blocks in flight, so a block's issue,
+                            // first response and stream (TT2's per-block read) are shared by two blocks (Little's law
+                            // with two in flight): a block costs at least half of that, besides its issue and its
+                            // responses at the ejection port
+                            in1 = std::max({C::C_ISS1_BLK + nreq * C::C_PG_L1, nreq * fw,
+                                            (C::C_ISS1_BLK + lat + nreq * fw) / 2.0});
                         }
                         const double cyc = internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16, kw.mmb);
                         const double comp = double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false);
@@ -6313,7 +6320,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     // NWT-3: an L1 weight is priced per variant (BL1_*): AMM_BL1 forces one; else every variant its
                     // layout admits (INPLACE only for a batch-sharded weight on its shard cores). A DRAM weight keeps
                     // its price and variant 0 (its paths are not touched).
-                    uint32_t vs[8] = {bl1, 0, 0, 0, 0, 0, 0, 0};
+                    uint32_t vs[16] = {bl1};
                     int nv = 1;
                     if (kw.l1b && f_bl1 < 0) {
                         if (kw.l1bps && pcn == int64_t(Nt) && q == int64_t(kw.l1bps)) {
@@ -6327,11 +6334,16 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             // wormhole bound price (L1SAT, DESIGN 2.43): not a candidate then
                             continue;
                         } else {
-                            // (no read-ahead pipe for an L1 weight: two blocks in flight per core measured 1.52x slower
-                            // than one on B384, 59.2 vs 38.9 us, 286127; tt-metal's two-slot read instead)
                             vs[0] = BL1_TT2 | BL1_WFLUSH;
                             vs[1] = BL1_SPLIT | BL1_TT2 | BL1_WFLUSH;
-                            nv = 2;
+                            // PV2 (DESIGN 2.101): also the in1 read one block ahead (three slots, AMM_IN1_PIPE), on
+                            // column-major cores only (below), when its two blocks in flight stay within L1SAT-1's
+                            // per-core limit (16 weight tiles in flight, the TT2 block's limit: 2 pcn ibw <= 16; NWT-3's
+                            // B384 loss, 59.2 vs 38.9 us, 286127, was 2 x 16 tiles on row-major cores). It has no
+                            // per-block first-response gap (TT2's): Galaxy 298382 P V 32 heads d 64 V interleaved
+                            // S 4096 pcn 1 ibw 2 27.04 us vs TT2 ibw 4 28.19 (tt-metal 27.82), S 1024 8.42 vs 9.31 (8.61)
+                            vs[2] = BL1_WFLUSH;
+                            nv = 3;
                         }
                         // PV: each also with the NoCs swapped (BL1_N0), priced by its own link loads
                         for (int i = 0; i < nv; ++i) {
@@ -6349,9 +6361,25 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             const int n0v = nv;
                             for (int i = 0; i < n0v; ++i) {
                                 if (!((vs[i] & BL1_SPLIT) && (vs[i] & BL1_N0))) {
-                                    vs[nv++] = vs[i] | BL1_COL;
+                                    // PV2 (DESIGN 2.101): TT2 with the in0 RISC on NoC0 on column-major cores takes the
+                                    // activation in two slots (BL1_I0S2, tt-metal's reuse reader). With three the in0 RISC
+                                    // kept up to two blocks in flight on the NoC that brings responses down the readers'
+                                    // columns, which column-major fills: 1.13-1.15x the same variant with the NoCs the
+                                    // other way round, which the bound prices the same (an occupancy, blind to bytes in
+                                    // flight: L1SAT-1). Galaxy 298186, P V 32 heads d 64 V interleaved pcn 1 ibw 4:
+                                    // S 1024 9.36 -> 8.38 us (the other way round 8.32), S 4096 31.98 -> 27.90 (27.88)
+                                    const uint32_t i0 = ((vs[i] & BL1_TT2) && (vs[i] & BL1_N0)) ? BL1_I0S2 : 0u;
+                                    vs[nv++] = vs[i] | BL1_COL | i0;
                                 }
                             }
+                            // PV2: the pipe on column-major cores only (where it was measured); not row-major
+                            int k = 0;
+                            for (int i = 0; i < nv; ++i) {
+                                if ((vs[i] & (BL1_TT2 | BL1_SPLIT)) || (vs[i] & BL1_COL)) {
+                                    vs[k++] = vs[i];
+                                }
+                            }
+                            nv = k;
                         }
                     }
                     for (int vi = 0; vi < nv; ++vi) {
@@ -6369,6 +6397,10 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     // pcn 16 ibw 4 80.4 us vs pcn 8 ibw 1 40.1; P V d 128 pcn 2 ibw 8 1.6x ibw 2, 289046). Search
                     // limit, as pcn / ibw <= 16 above (a candidate bound, not a price)
                     if (v_tt2 && pcn * ibw > 16) {
+                        continue;
+                    }
+                    // PV2: the L1 weight's read-ahead pipe holds two blocks in flight: the same per-core limit
+                    if (kw.l1b && !v_tt2 && !v_in && 2 * pcn * ibw > 16) {
                         continue;
                     }
                     const int64_t s1 = v_in ? 0 : (v_tt2 ? std::min<int64_t>(s0, 2) : s0);
