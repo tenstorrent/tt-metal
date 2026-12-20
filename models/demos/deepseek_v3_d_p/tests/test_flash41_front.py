@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+from time import perf_counter_ns
 
 import pytest
 import torch
@@ -74,17 +75,36 @@ def test_flash_front(mesh_device):
                 assert not torch.count_nonzero(_host(t)[cap:])
         replace(0, 10 * CHUNK, len(tokens))
         ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-        assert not _read(front.lookup.status).any()
-        assert torch.equal(_read(positions).flatten(), torch.arange(10 * CHUNK, len(tokens)))
-        with safe_open(chunk / "layer_00.safetensors", framework="pt") as f:
-            x = f.get_tensor("in")
-            assert torch.equal(_host(streams), x[:, :-4])
-            assert torch.equal(_host(pre), x[:, -4:])
-        for layer, tensor in rows.items():
-            with safe_open(chunk / f"layer_{layer:02d}.safetensors", framework="pt") as f:
-                expected = ttnn.from_torch(
-                    f.get_tensor("engram_rows").float(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT
-                )
-                torch.testing.assert_close(_host(tensor), ttnn.to_torch(expected), rtol=0, atol=0)
+
+        def verify():
+            assert not _read(front.lookup.status).any()
+            assert torch.equal(_read(positions).flatten(), torch.arange(10 * CHUNK, len(tokens)))
+            with safe_open(chunk / "layer_00.safetensors", framework="pt") as f:
+                x = f.get_tensor("in")
+                assert torch.equal(_host(streams), x[:, :-4])
+                assert torch.equal(_host(pre), x[:, -4:])
+            for layer, tensor in rows.items():
+                with safe_open(chunk / f"layer_{layer:02d}.safetensors", framework="pt") as f:
+                    expected = ttnn.from_torch(
+                        f.get_tensor("engram_rows").float(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT
+                    )
+                    torch.testing.assert_close(_host(tensor), ttnn.to_torch(expected), rtol=0, atol=0)
+
+        verify()
+        # Measure fixed-buffer replay on the resident last chunk. Exclude host copies,
+        # allocation, capture and all transformer blocks. Keep the output live.
+        for _ in range(5):
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh)
+        times = []
+        for _ in range(10):
+            start_ns = perf_counter_ns()
+            for _ in range(20):
+                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh)
+            times.append((perf_counter_ns() - start_ns) / 20000)
+        print(f"[SC1] FlashFront resident replay us/chunk, 20 calls per group {times}", flush=True)
+
+        verify()
     finally:
         ttnn.release_trace(mesh, trace)
