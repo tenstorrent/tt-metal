@@ -90,7 +90,7 @@ void bind_routed_experts_combine(nb::module_& mod) {
         weight x row, snapped to multiples of combine_snap when set: bit-identical in any landing order).
 
         Args:
-            dispatched: the gathered rows [N S, Hr] bf16 row-major (the dispatch's output).
+            dispatched: PackedExpertRows returned by sparse_dispatch_2d.
             counts, regions, token_index, table, plan: the MoE head's planner outputs (per-expert counts and first
                 rows, the flat rows' token index, the L1 hand-off table, the combine's per-call plan).
             global_expert_ids, gate_up_weights, down_weights: the layer's flat expert, laid out for the flat plan
