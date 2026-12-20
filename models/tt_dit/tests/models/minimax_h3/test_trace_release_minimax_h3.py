@@ -435,3 +435,19 @@ def test_the_lcm_sampler_is_refused_where_its_step_is_not_valid(monkeypatch, exp
     vars(fake).update(model)
     sampler_noise = torch.Generator() if noise else None
     _denoise_until_metadata(fake, monkeypatch, expect_error, switch=switch, stops=stops, sampler_noise=sampler_noise)
+
+
+@pytest.mark.parametrize(("asked", "fidelity"), [(None, None), ("lofi", "LoFi"), ("HiFi2", "HiFi2")])
+def test_each_forward_runs_its_sdpa_multiplies_at_the_fidelity_the_request_key_asks_for(
+    monkeypatch, expect_error, asked, fidelity
+):
+    if asked is None:
+        monkeypatch.delenv(pm.REQUEST_SDPA_FIDELITY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(pm.REQUEST_SDPA_FIDELITY_ENV, asked)
+    transformer = MagicMock()
+    pm.MiniMaxH3Pipeline._before_step(SimpleNamespace(dynamic_length=False), transformer, 0)
+    transformer.set_sdpa_matmul_fidelity.assert_called_once_with(fidelity and getattr(pm.ttnn.MathFidelity, fidelity))
+    if asked is not None:  # dynamic length builds its SDPA configs once: the key is refused, not ignored
+        with expect_error(ValueError, "DYNAMIC_LENGTH=0"):
+            pm.MiniMaxH3Pipeline._before_step(SimpleNamespace(dynamic_length=True), transformer, 0)

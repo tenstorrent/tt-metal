@@ -792,6 +792,12 @@ def hold_first_keyframe(condition_rows: torch.Tensor, keyframe_anchors: Sequence
     return torch.cat([condition_rows[:block], condition_rows])
 
 
+#: `MINIMAX_H3_REQUEST_SDPA_FIDELITY=lofi` (or hifi2, hifi3, hifi4), read per request: the ring joint SDPA multiplies of
+#: its forwards run at that fidelity, so one warm worker serves a text job at LoFi and a start picture at HiFi2 with no
+#: reload. Each fidelity builds its programs and traces on first use. Unset: the value the blocks were built with
+#: (`MINIMAX_H3_SDPA_MM_FIDELITY`). Flash and PDD set their own per forward and do not read it. Refused with dynamic
+#: length, whose SDPA configs are built once; the exp ring path (Blackhole) takes no fidelity, as with the built key.
+REQUEST_SDPA_FIDELITY_ENV = "MINIMAX_H3_REQUEST_SDPA_FIDELITY"
 LOWRES_STEPS_ENV = "MINIMAX_H3_LOWRES_STEPS"
 #: `MINIMAX_H3_LOWRES_UPSCALER`: the learned latent upscaler's weights file (the 2D conv file). Read once, at load.
 LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
@@ -3484,7 +3490,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         low-res stage) and its number of forwards; nothing by default."""
 
     def _before_step(self, transformer: MiniMaxH3Transformer3DModel, step: int) -> None:
-        """Per-step model state a subclass swaps in ahead of forward `step`; nothing by default."""
+        """Per-step model state a subclass swaps in ahead of forward `step`: here the request's SDPA fidelity."""
+        fidelity = math_fidelity_from_env(REQUEST_SDPA_FIDELITY_ENV)
+        if fidelity is not None and self.dynamic_length:
+            raise ValueError(
+                f"{REQUEST_SDPA_FIDELITY_ENV} needs MINIMAX_H3_DYNAMIC_LENGTH=0: dynamic length keeps the built one"
+            )
+        transformer.set_sdpa_matmul_fidelity(fidelity)
 
     def _refine_schedulers(self) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler] | None:
         """The video and audio schedules of the refine pass `MINIMAX_H3_REFINE_STEPS` asks for, None without one.
