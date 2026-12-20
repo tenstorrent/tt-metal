@@ -432,7 +432,7 @@ class SFTTrainer:
             B, _, T, _ = mask_np.shape
             expected = float(B * T)
             actual = float(mask_np.sum())
-            if actual > 0.0:
+            if np.count_nonzero(mask_np):
                 self._mask_validated = True
                 # use relative tolerance to avoid BF16 precision issues
                 if abs(actual - expected) / expected > 0.01:
@@ -500,17 +500,20 @@ class SFTTrainer:
             return 1
         if isinstance(tensor, ttml.autograd.Tensor):
             return int(np.prod(ttml.Sharding.from_tensor(tensor).global_shape))
-        shape_fn = getattr(tensor, "shape", None)
-        if callable(shape_fn):
-            return int(np.prod(shape_fn()))
+        shape = getattr(tensor, "shape", None)
+        if callable(shape):
+            shape = shape()
+        if shape is not None:
+            return int(np.prod(shape))
         return 1
 
     def _eval_batch_contribution(self, batch: Batch, batch_loss: float) -> tuple[float, int]:
         """Return ``(weighted_loss_sum, token_count)`` for one eval batch.
 
         - Default masked loss with ``batch.loss_mask``: gathers the logical global mask (avoiding TP duplication and
-          local-vs-global unit mismatches), counts nonzero scored tokens, and rescales by ``mask.size / mask.sum()`` so
-          bf16 quantization of ``(B*T)/K`` cancels out.
+          local-vs-global unit mismatches), requires non-negative weights, counts nonzero scored tokens, and rescales
+          by ``mask.size / mask.sum()`` so bf16 quantization of ``(B*T)/K`` cancels out (assuming uniform per-token
+          weights within each batch, as produced by globally-normalized collates like ``sft_collate_fn``).
         - Default loss without ``batch.loss_mask`` or custom ``compute_loss_func`` (which bypasses ``batch.loss_mask``):
           weights by the global number of input positions (falling back to 1 when ``batch.input_ids`` has no shape).
         """
@@ -523,12 +526,15 @@ class SFTTrainer:
             mask = np.asarray(
                 batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer), dtype=np.float32
             )
+        if np.any(mask < 0):
+            raise ValueError(
+                "SFTTrainer default eval loss requires non-negative loss_mask weights; "
+                "pass compute_loss_func for signed weights"
+            )
         batch_tokens = int(np.count_nonzero(mask))
         if batch_tokens == 0:
             return 0.0, 0
         mask_sum = float(mask.sum(dtype=np.float64))
-        if mask_sum == 0.0:
-            return 0.0, 0
         # On the default masked-mean path, batch_loss = (1 / N) * sum_{scored}(ce_i * w), where w = mask_sum / K;
         # multiplying by (N / mask_sum) * K recovers sum_{scored}(ce_i) and cancels bf16 rounding of (B*T)/K.
         return batch_loss * (mask.size / mask_sum) * batch_tokens, batch_tokens
