@@ -11,7 +11,7 @@
 //      semaphore, counting from 0 in each launch; per slot, since a worker may send round j + 1 before another sends
 //      round j);
 //   2. send that part to the same slot and part of the forwarder f of every other TP device (fabric unicast
-//      write + atomic increment of its data semaphore, CH sticks per packet);
+//      write + atomic increment of its data semaphore of that slot, CH sticks per packet);
 //   3. wait until the other P - 1 devices' parts of this round have arrived;
 //   4. go to the present workers (their go semaphore + 1).
 // The hello and data semaphores are global semaphores (they persist over launches; a generic_op's cached program
@@ -20,7 +20,7 @@
 // next-launch hello may arrive before this launch's end (it stays counted for the next launch); a peer's next-launch
 // data cannot (it waits for this device's next hello).
 // Common args: `me` (this device's TP index). Per-core runtime args:
-// forwarder index, the hello and data semaphores' addresses, per peer (TP index order, `me` skipped) its forwarder's
+// forwarder index, the hello semaphore's address, the K data semaphores' addresses, per peer (TP index order, `me` skipped) its forwarder's
 // NoC x / y, direction (1: forward) and hops, then the forward / backward fabric connections.
 
 #include <cstdint>
@@ -56,7 +56,10 @@ void kernel_main() {
     size_t arg_idx = 0;
     const uint32_t f = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t hello_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t gsem_addr = get_arg_val<uint32_t>(arg_idx++);
+    uint32_t data_addr[K];  // one data semaphore per receive slot: a peer may send round j + 1 before another sends j
+    for (uint32_t k = 0; k < K; ++k) {
+        data_addr[k] = get_arg_val<uint32_t>(arg_idx++);
+    }
     uint32_t peer_x[P - 1], peer_y[P - 1], peer_dir[P - 1], peer_hops[P - 1];
     for (uint32_t i = 0; i < P - 1; ++i) {
         peer_x[i] = get_arg_val<uint32_t>(arg_idx++);
@@ -94,7 +97,6 @@ void kernel_main() {
     };
 
     const uint32_t recv = get_write_ptr(cb_recv);
-    volatile tt_l1_ptr uint32_t* gsem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_addr);
     const uint32_t go_addr = get_semaphore(SEM_GO);
 
     // 0. hello
@@ -113,7 +115,7 @@ void kernel_main() {
     noc_semaphore_inc(get_noc_addr(my_x[0], my_y[0], hello_addr), 0u - (P - 1));
     noc_async_atomic_barrier();
 
-    uint32_t arrived[K] = {0}, received = 0;
+    uint32_t arrived[K] = {0}, received[K] = {0};
     for (uint32_t j = 0; j < ROUNDS; ++j) {
         const uint32_t pc = present(j);
         if (pc == 0) {
@@ -130,7 +132,7 @@ void kernel_main() {
             auto& conn = peer_dir[i] ? fabric.get_forward_connection() : fabric.get_backward_connection();
             ccl_routing_utils::fabric_set_line_unicast_route(
                 hdr, ccl_routing_utils::line_unicast_route_info_t{.dst_mesh_id = 0, .dst_chip_id = (uint16_t)peer_hops[i]});
-            const uint64_t sem_noc = safe_get_noc_addr(peer_x[i], peer_y[i], gsem_addr, 0);
+            const uint64_t sem_noc = safe_get_noc_addr(peer_x[i], peer_y[i], data_addr[slot], 0);
             for (uint32_t c = 0; c < chunks; ++c) {
                 const uint32_t n = (pc - c * CH) < CH ? (pc - c * CH) : CH;
                 const uint32_t addr = src + c * CH * STICK;
@@ -141,8 +143,8 @@ void kernel_main() {
                 perform_payload_send<true, true>(conn, addr, n * STICK, hdr);
             }
         }
-        received += (P - 1) * chunks;
-        noc_semaphore_wait_min(gsem, received);
+        received[slot] += (P - 1) * chunks;
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(data_addr[slot]), received[slot]);
         noc_async_writes_flushed();  // the sent payloads have left this slot before its workers may refill it
         for (uint32_t i = 0; i < pc; ++i) {
             noc_semaphore_inc(get_noc_addr(wx[i], wy[i], go_addr), 1);
@@ -151,7 +153,11 @@ void kernel_main() {
     }
     noc_async_write_barrier();
     // this launch's data counts taken off (all of them arrived; the next launch's wait for this device's hello)
-    noc_semaphore_inc(get_noc_addr(my_x[0], my_y[0], gsem_addr), 0u - received);
+    for (uint32_t k = 0; k < K; ++k) {
+        if (received[k] != 0) {
+            noc_semaphore_inc(get_noc_addr(my_x[0], my_y[0], data_addr[k]), 0u - received[k]);
+        }
+    }
     noc_async_atomic_barrier();
     if (fabric.is_logically_connected()) {
         fabric.close_start();
