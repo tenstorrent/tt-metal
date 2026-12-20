@@ -223,15 +223,15 @@ AN_HDR_BYTES = 128
 
 
 class _AddNormState:
-    """Per mesh device and forwarder count: the forwarders' hello and data semaphores (global semaphores; each launch
-    takes its own counts off them, fwd_rf_addnorm.cpp)."""
+    """Per mesh device and forwarder count: the forwarders' hello semaphore and data semaphores, one per receive slot
+    (global semaphores; each launch takes its own counts off them, fwd_rf_addnorm.cpp)."""
 
     def __init__(self, device, cores):
         # held: while this state lives, no other mesh device can take the id it is keyed by (and _PROGRAMS' keys,
         # whose programs carry these semaphores' addresses, stay unique too)
         self.device = device
-        self.sems = [ttnn.create_global_semaphore(device, cores, 0) for _ in range(2)]
-        self.hello_addr, self.data_addr = (ttnn.get_global_semaphore_address(g) for g in self.sems)
+        self.sems = [ttnn.create_global_semaphore(device, cores, 0) for _ in range(1 + AN_SLOTS)]
+        self.hello_addr, *self.data_addrs = (ttnn.get_global_semaphore_address(g) for g in self.sems)
 
 
 _AN_STATE: dict[tuple, _AddNormState] = {}
@@ -355,7 +355,7 @@ def _add_norm_build(device, key, x, ds, wb, h, outs, d_split, o_split, wt, rt, b
 
             fwd_rt = ttnn.RuntimeArgs()
             for f, core in enumerate(fcores):
-                args = [f, st.hello_addr, st.data_addr]
+                args = [f, st.hello_addr, *st.data_addrs]
                 for t in range(tp):
                     if t != me:
                         v = _peer_core(device, at(t), core)
