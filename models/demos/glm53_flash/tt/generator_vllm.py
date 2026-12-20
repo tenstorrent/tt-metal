@@ -1776,7 +1776,12 @@ class GLM53FlashForCausalLM:
                     apc.begin(hit.row, hit.user, hit.position)
                     mark = self._apc_alloc_mark()
                     self._shield_live_rows(hit)
-                    self.model.restore_kda(state.user, hit.entry, hit.position)
+                    self.model.restore_kda(
+                        state.user,
+                        hit.entry,
+                        hit.position,
+                        row=state.row if self.geometry.rows_independent else None,
+                    )
                     self._apc_alloc_check(
                         f"the hit's restore of entry {hit.entry} at {hit.position} into user {state.user}", mark
                     )

@@ -571,9 +571,11 @@ class FunctionalDecoder(LightweightModule):
         self.set_next_start(user, T)  # the caller (GLM53MeshModel.prefill_traced) sets the prompt's real length
         return out
 
-    def set_next_start(self, user: int, position: int) -> None:
-        """Slot ``user`` holds (the same prompt) up to ``position`` on EVERY row: the sequence-parallel prefill's and
-        the traced prefill's bookkeeping (and ``GLM53MeshModel.rewind_user``)."""
+    def set_next_start(self, user: int, position: int, *, row: int | None = None) -> None:
+        """Set the row's prefill cursor, or set the shared cursor and every row cursor if row is None."""
+        if row is not None:
+            self.next_start_rows[row][user] = int(position)
+            return
         self.next_start[user] = int(position)
         for r in range(self.mesh.rows):
             self.next_start_rows[r][user] = int(position)
