@@ -1747,6 +1747,7 @@
   cmd: |
     export TT_METAL_WATCHER=15
     unset HF_HUB_OFFLINE
+    pytest --timeout 300 models/tt_dit/tests/models/sd35/test_clip_skip_sd35.py
     pytest --timeout 300 models/tt_dit/tests/models/sd35/test_vae_sd35.py
     pytest --timeout 300 models/tt_dit/tests/models/sd35/test_attention_sd35.py
     pytest --timeout 300 models/tt_dit/tests/models/sd35/test_transformer_sd35.py::test_sd35_transformer_block
