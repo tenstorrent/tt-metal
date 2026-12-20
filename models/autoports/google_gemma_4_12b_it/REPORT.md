@@ -1,4 +1,4 @@
-Status: current item: REPORT final pass (cost) | started: 2026-12-20T12:45Z | next item: none (budget ends ~14:05Z) | decode DRAM util: 94% (b1, 32K: 28.22 ms/step, floor 26.41 ms)
+Status: current item: done (final report; budget ends ~14:05Z) | started: 2026-12-20T12:45Z | next item: none | decode DRAM util: 94% (b1, 32K: 28.22 ms/step, floor 26.41 ms)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
@@ -534,11 +534,14 @@ Build note (SDPA agent, 12-18): a `ninja -n` dry run with python_env's ninja 1.1
 to repair it was denied by the permission system and was not retried. The SDPA unity translation unit was compiled
 alone and `_ttnncpp.so` relinked from the existing objects (original kept in the session scratchpad).
 
-## Hours and API-equivalent cost (bringup/run_cost.py; running total, updated at checkpoints)
-At 03:10Z on 12-20: **$424 over 49.0 h** (5621 model calls; output 5.2M tokens, cache read 1159M, input + cache
-write 16.7M; opus $418, sonnet $6). By agent ($): attention-stage subagent 129.6, main 113.5, prefill speed (windows
-1–4) 53.5, prefill (ttnn ops) 43.1, prefill tracing 25.0, vLLM stand-in 16.5, SDPA chains 14.2, KL-spike debugging
-12.9, LiveCodeBench harness 5.4, AIME/MMLU-Pro/MMMLU harness 4.0, eval harness 3.1, fp32 reference 3.0.
+## Hours and API-equivalent cost (bringup/run_cost.py)
+At 12:47Z on 12-20 (58.7 h into the 60 h budget; nothing ran after it but this note): **$438 over 58.6 h**
+(5828 model calls; output 5.4M tokens, cache read 1189M, input + cache write 17.4M; opus $432, sonnet $6).
+
+By agent ($): attention-stage subagent 129.6, main 123.9, prefill speed (windows 1–4) 53.5, prefill (ttnn ops) 43.1,
+prefill tracing 25.0, vLLM stand-in 16.5, SDPA chains 14.2, KL-spike debugging 12.9, LiveCodeBench harness 5.4,
+AIME/MMLU-Pro/MMMLU harness 4.0, BBEH harness 3.6, eval harness (GPQA, SWE, tau2) 3.1, fp32 reference 3.0.
+
 By status-line item ($ / wall h / active h): setup 25.6 / 0.6 / 0.6; fused decode layer v1 58.6 / 2.1 / 2.0; decode
 core 8.6 / 0.3 / 0.3; 48-layer decode vs goldens 4.7 / 0.2 / 0.2; accuracy spikes + b1 37.9 / 1.8 / 1.4; bf16 KV +
 served path 58.1 / 3.3 / 3.0; bf16 layers 33.1 / 1.7 / 1.6; precision choice + GPQA-198 52.1 / 5.5 / 2.9; long eval
@@ -547,8 +550,11 @@ tau2 5.8 / 4.4 / 0.5; served prefill cache misses + tau2 vs fp32 13.8 / 2.1 / 1.
 run 15.9 / 2.4 / 0.3; prefill speed window 15.5 / 2.7 / 1.1; release measurements ab8a44d1adb 3.3 / 1.3 / 0.2;
 all-bf16 GPQA subset + prefill window 3 + kernel-config ring 30.3 / 4.2 / 0.4; release measurements 35a9412f66b
 1.8 / 1.0 / 0.0; bfp8 GPQA control 11.3 / 2.3 / 0.3; prefill window 4 (row sum, fast exp) 13.2 / 1.2 / 0.7; final
-release 9e3b32d36df measurements + MMMLU/MMLU-Pro/AIME 12.5 / 6.6 / 0.3; LiveCodeBench + GPQA-198 third sample
-(running). Subagent cost lands on the item running when the subagent spends it.
+release 9e3b32d36df measurements + MMMLU/MMLU-Pro/AIME 12.5 / 6.6 / 0.3; LiveCodeBench (100) + GPQA-198 third sample
+7.2 / 4.8 / 0.2; BBEH Mini start 3.5 / 1.1 / 0.1; BBEH first 6 per task 1.2 / 2.4 / 0.1; LiveCodeBench other 31
+1.4 / 0.7 / 0.1; REPORT final pass, which also covers the first MRCR run and the fp32 thinking check (10:00–11:54Z)
+2.9 / 1.9 / 0.4; MRCR to 20 per bin 0.9 / 0.8 / 0.1. Subagent cost lands on the item running when the subagent
+spends it. Most wall time after the release commit is device time for evals (agent active time ≤ 0.4 h per item).
 
 ## Versions
 Claude Code 2.1.352, model claude-opus-5-5 (subagents: opus; one sonnet helper). tt-metal bringup-base 59554af9 +
