@@ -173,9 +173,11 @@ ALWI void transpose_tile(uint32_t icb, uint32_t itile, uint32_t idst) {
  * the transpose op group. It requires the same initialization as `transpose_tile` (`transpose_init`,
  * preceded once by `compute_kernel_hw_startup(icb, ocb)`) to have been called first, and gives the same
  * result as `ntiles` calls of `transpose_tile`. On Quasar, when the operand has a 32-bit Dest format (Float32
- * or Int32), unpacks to Dest and fits it, the block lends Dest once: it unpacks every tile into DST inside one
- * MATH-to-UNPACK Dest loan, returns the loan, then posts one dummy SrcB valid and transposes each tile in
- * place, and it makes no per-tile datacopy call. Every other case is a loop over `transpose_tile`. The DST register buffer must be in
+ * or Int32), unpacks to Dest and fits it, the block is not a loop over `transpose_tile`: it takes one
+ * MATH-to-UNPACK Dest loan for the whole block, unpacks all `ntiles` tiles into DST inside it, returns the
+ * loan once, then posts one dummy SrcB valid per tile and transposes each tile in place. It makes no per-tile
+ * datacopy call. Every other case (other formats, operands that do not unpack to Dest, other architectures) is
+ * a loop over `transpose_tile`. The DST register buffer must be in
  * acquired state via *acquire_dst* call. This call is blocking and is only available on the compute engine.
  *
  * NOTE: The `transpose_tile` loop used by the other cases is transitional. In the future this for-loop must be folded into a
