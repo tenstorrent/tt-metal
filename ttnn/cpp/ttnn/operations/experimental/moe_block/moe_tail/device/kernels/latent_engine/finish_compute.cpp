@@ -12,11 +12,13 @@
 #include "api/compute/cb_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
+#include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/output_math.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/resident_blocks.hpp"
 
 void kernel_main() {
     using namespace moe_tail_finish;
+    static_assert(dest_partner + slot_tiles <= compute_kernel_lib::DEST_AUTO_LIMIT);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_EXCHANGE_RECEIVE, CB_SHARED_EXPERT, CB_OUTPUT);
     constexpr uint32_t batches = max_steps * row_blocks * groups;
     for (uint32_t batch = 0; batch < batches; ++batch) {
