@@ -6,6 +6,14 @@ Target: chips 0,1 of one p300c card (mesh 1x2, TP=2), HF revision 43c9d014b23147
 model only. Run spec: `run_spec.json` (copy of `bringup/run_spec.json`). Served with vLLM 0.32.0 + vllm-tt-plugin
 through `tt/generator_vllm.py` (`serving/serve.sh MODEL=gemma4`).
 
+**Release = this branch's HEAD with the defaults in `serving/serve.sh` and the README switch table.** Model code is
+that of 6fe61571c90 (96b98b62468 + exact greedy ties to the lowest vocab id in the device sampler); serving defaults
+as of f083434e3f2 (SEEDED_POLICY=auto, the plugin default). Validated: served checks at 6fe61571c90 / b3a91783432 and
+c651c24e994 (API 21/22 with the one waiver below; probe 3/4 with the long-session limit below), bench at 96b98b62468
+(the tie rule costs <= 0.1 ms per step, measured A/B), long evals at 027c884b645 (same model code as 96b98b62468) and
+card-scored evals at c651c24e994 (model code = release; its seeded-host option does not touch the evals, which send
+no seeds).
+
 ## Outcomes (latest)
 
 ### 1. Decode (traced step, generator, ms per step and DRAM utilization = floor / measured)
@@ -115,7 +123,7 @@ fused norm/rope programs 6 ms, SDPA 1.8 ms, ~10 ms between ~1000 programs.
 
 
 ### 3. Served speed (vLLM, `serving/bench_served.py`, async decode, device sampling, greedy, ignore_eos)
-Latest: release build 96b98b62468 (`logs/bench_g26b.log`; model code of HEAD), served defaults (max_model_len 262144,
+Latest: build 96b98b62468 (`logs/bench_g26b.log`; release model code minus the tie rule, which measured within noise in one-session A/B: `logs/val28.out`), served defaults (max_model_len 262144,
 KV pool 14 GB per chip, scheduler step 4096 tokens). Columns: 6990f49266a (`logs/bench_g24.log`), 31a8c0ad66d
 (`logs/bench_g23.log`, max_model_len 65536).
 | point | TTFT | ms/token after first | tok/s per user | tok/s total | 6990f49266a: TTFT / ms per token / tok/s total | 31a8c0ad66d |
