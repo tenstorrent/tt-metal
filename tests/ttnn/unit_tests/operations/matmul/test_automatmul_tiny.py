@@ -213,8 +213,13 @@ def test_tiny8_1d_scope(device):
     with _debug.force(TINY_PK="0"):
         with pytest.raises(ValueError, match="no 1D config"):
             run(device, 40, 2048, 2048, 8, plan="1D", wdt="bf8", fid="HiFi2")  # (8-row tiles, block-float weight: BANDS)
-    info = run(device, 40, 2048, 2048, 8, plan="1D", wdt="bf8", fid="HiFi2")
+    with _debug.force(PK_CB="0"):
+        info = run(device, 40, 2048, 2048, 8, plan="1D", wdt="bf8", fid="HiFi2")
     assert info.get("mode") == "1D" and str(info.get("in0")) == "pk4", info
+    # TINY16 (DESIGN.md 2.97 TINY16): PK only where its compute binds; this call (M 40, bf8: its compute block under the il
+    # read of its block at every slice width) is not offered PK, so the 1D has no program for it
+    with pytest.raises(ValueError, match="no 1D config"):
+        run(device, 40, 2048, 2048, 8, plan="1D", wdt="bf8", fid="HiFi2")
 
 
 # PK (DESIGN.md 2.103): 8 / 16-row calls computed on 32-row tiles in the 1D program: the amm in0 sender stacks 32 / th
@@ -227,7 +232,7 @@ def run_pk(device, M, K, N, th, **kw):
     from ttnn._experimental.automatmul import _debug
 
     outs = []
-    with _debug.force(TINY_PK="force"):
+    with _debug.force(TINY_PK="force", PK_CB="0"):  # (TINY16: the program wherever it applies, not PK's price scope)
         for _ in range(2):
             info = run(device, M, K, N, th, plan="1D", ret=outs, **kw)
     assert info.get("mode") == "1D" and not info.get("io") and str(info.get("in0")) == f"pk{32 // th}", info

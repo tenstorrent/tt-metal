@@ -17397,8 +17397,8 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     PK_DOOR 75 overs + 164 unmeasured; PK_D8 83 + 228; PK_NBMIN=3 83 + 147; XP_KEEP 72 + 34; all four 37 + 314. No
     variant reaches the bar on the measured moves, so none is the default (§4 TINY15-1).
 - **TINY16 (2026-12-20, same branch; tools `scratchpad/tiny16`): PK narrowed to where its compute binds; PK_DOOR and PK_D8
-  default; NAT25 merged; BANDS pack overlap. NOT merge-ready: 5 measured overs, all 8-row th-row 1D picks (TINY14's), and
-  93 PK-scope moves unmeasured (below).**
+  default; NAT25 merged; BANDS pack overlap. NOT merge-ready: every move measured, 0 PK overs, but 5 overs remain, all
+  8-row th-row 1D picks (TINY14's measured four + one), see the ABBA below and section 4 TINY16-2.**
   - **Galaxy 298801 (bh-glx-110-a09u02, tree 180ef29ebe0; scratchpad/tiny16/r298801): test_automatmul_tiny 230 / 230,
     test_automatmul_1d 82 / 82; forced PK timed variants, two passes (spread <= 0.31 %).** Sustained us by pcn / ibw /
     subblock: A (M40 K4096 N16384 bf8 HiFi2 th16): p11 i1 1x1 226.0; i2 1x1 177.6; i4 1x1 170.9; i8 1x1 182.5; p12 i2 1x2 /
@@ -17429,6 +17429,15 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     cells, at the slices the call-level test now refuses); 93 moves unmeasured. Release cells measured: c_m40 K3072 p2i6
     0.763 of the head / 0.919 of tt, K1024 p8i2 0.810 / 0.809, K4096 N4096 p2i8 0.956 / 0.820, K2048 N8192 p3i8 0.927 /
     0.857. Gates: tra_m32 in place (accepted) and QB2 trb_n2k_m32 in place p3i32 -> p3i16 (NAT25 + this branch only).
+  - **ABBA of the rest, Galaxy 299207 (tree 6322d8987fb; scratchpad/tiny16/abba16c.txt): 96 cells (the 93 unmeasured
+    moves + c_m40 K1024 / K3072 + gate tra_m32), 0 over the head, 0 over tt; test_automatmul_1d 82 / 82.** All 174 grid
+    moves now measured (ev16.py): median new / old 0.841, 0 PK overs; 5 overs, all the 8-row th-row 1D (g_t8_m64 K512 /
+    2048 / 3072 / 4096 N2048 p1i8 1.054 / 1.072 / 1.007 / 1.041, g_t8_m40_k3072_n8192 p4i6 1.043); 7 moves over tt, every
+    one with the head over tt too and the move faster than the head (the N2048 bf16 8-row cells, p1i8 / p1i4: 0.832-1.054
+    of the head, 1.001-1.044 of tt). Release cells: c_m40 K3072 N4096 p2i6 59.96 us (head 78.65, tt 65.31: 0.918 of tt),
+    K1024 N16384 p8i2 85.71 (head 104.18, tt 101.01: 0.849), both with 1D_I0ISS held. The tiny suite's PK program tests
+    now force PK_CB=0 (they test the program; 299207 ran them with the scope on: 58 'no 1D config'), and the scope test
+    checks the refusal (M 40 bf8 K2048 N2048: no 1D program by default, pk4 with PK_CB=0).
   - **NAT25 merged (12767c1d38f).** Its 1 x 1 HiFi pair (max(unpack + 9, MVMUL) + call) and the DRAM output's write
     requests in the TDP activity reach cost1d; the merge counts PK's writer requests as its th-row pages (pk_mt x Nt, two
     writes each at th 8). It moves 81 of the 454 grid moves' new picks; the hooks 2D_P1X1=1, WREQ=0 reproduce the branch
@@ -17494,6 +17503,13 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
 
 
 ## 4. Open questions and known gaps
+- **TINY16-2 (2026-12-20, §2.97 TINY16): the 8-row th-row 1D's five overs (TINY14's class).** With PK refused by the
+  call-level test, these calls fall to the 8-row tt 1D: g_t8_m64 K512-4096 N2048 p1i8 (64 cores of one column) 1.007-1.072
+  of the head's BANDS, g_t8_m40_k3072_n8192 p4i6 1.043; PK at pcn 2 measured 0.85-0.95 of the head on the same cells
+  (298876), so the call-level test is strict where N is narrow (pcn0 = 1). TINY14's zones: the 8-row compute block 7.5 k
+  cycles against 6.2 k priced; the BANDS cross price over its measured time at the solved clock (the contour). No mechanism
+  condition separates them from the same class's good moves (m64 K1024 / K8192, m96 / m128: 0.83-0.98). Options: hold the
+  8-row 1D at pcn 1, or the test at pcn0 = max(1, the PK program's narrowest measured slice); both need an ABBA.
 - **TINY16-1 (2026-12-20, §2.97 TINY16): the 1D il weight read's floor at N 16384 is priced ~10-15 % fast.** Galaxy
   298801: PK 1D calls at Nt 512, pcn 10-12 (43-52 readers) run at ~405-415 GB/s of weight, flat in subblock and pcn and
   proportional to the bytes; the price's read floor (the busiest bank's tiles at CH_GBPS, the door floor, the link) is
