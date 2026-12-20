@@ -5902,7 +5902,17 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
     for (const auto& [nn, mn] : fewest) {
         const auto& [mch0, nch0] = mn;
         if (mch0.size() <= 2 && nn <= 2) {
-            for (int64_t a : parts(Mt, grid.second, m_mult)) {
+            // NAT26 (DESIGN.md 2.99.5): the splits visited larger first part first, so that of two mirrored splits
+            // (the same two chunks in either order: each chunk priced alone, the sums equal to the bit) the one
+            // running the larger chunk first is kept (the strict < above keeps the first visited). Measured: Galaxy
+            // 298868 q27_down_p4k 72 + 56 rows 707.4 us vs 56 + 72 714.7 us (cycles +0.9 % at the floor), 298458
+            // the same order effect; its mechanism is open (section 4 NAT26-1). Non-tied picks do not move (the
+            // bound is exact below the best). Debug hook 2D_SPLIT_ASC=1: the ascending walk (before NAT26, A / B)
+            std::vector<int64_t> pa = parts(Mt, grid.second, m_mult);
+            if (debug::get_or("2D_SPLIT_ASC", "") != "1") {
+                std::reverse(pa.begin(), pa.end());
+            }
+            for (const int64_t a : pa) {
                 const Part mch{{0, a}, {a, Mt - a}};
                 bool ok = true;
                 for (const auto& [x, mt] : mch) {
