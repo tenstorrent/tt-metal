@@ -95,8 +95,6 @@ class CoreMultiHeadMoE(Module):
         self.w_down_t = Parameter(total_shape=[num_heads, num_experts * d, inter], **rm)
         self.expert_compute = _compute_config(dev, ttnn.MathFidelity.HiFi2)
         self.expert_dtype = ttnn.bfloat16
-        # the SwiGLU's reciprocal without its Newton step (the low-precision configuration only)
-        self.expert_approx = False
         self._experts: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor] | None = None
         self._gate_pieces: ttnn.Tensor | None = None
         self._expert_table: ttnn.Tensor | None = None
@@ -206,7 +204,6 @@ class CoreMultiHeadMoE(Module):
     def set_low_precision(self) -> None:
         """The low-precision configuration: routed experts at LoFi with bfloat8_b weights (fp32 accumulation kept)."""
         self.expert_compute = _compute_config(self.layout.mesh_device, ttnn.MathFidelity.LoFi)
-        self.expert_approx = True
         if self.expert_dtype == ttnn.bfloat8_b:
             return
         self.expert_dtype = ttnn.bfloat8_b
@@ -283,7 +280,7 @@ class CoreMultiHeadMoE(Module):
         y = moe_ops.per_core_routed_expert_moe(
             x_a_all, offsets, counts, table, gate, up, down, r * lay.sp,
             compute_kernel_config=self.expert_compute, activation=ttnn.RoutedExpertActivation.SwiGluOai,
-            x_row_index=x_row_index, dispatched_buffer_tail=x_b_all, approx_activation=self.expert_approx,
+            x_row_index=x_row_index, dispatched_buffer_tail=x_b_all,
         )  # fmt: skip
         for t in (x_a_all, counts, offsets, x_row_index, x_b_all):
             ttnn.deallocate(t)

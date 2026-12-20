@@ -268,7 +268,6 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     // default constants
     const uint32_t activation = static_cast<uint32_t>(op.activation);
     named_args.emplace_back(kExpertActivationArgName, activation);
-    named_args.emplace_back("glu_approx", op.approx_activation ? 1u : 0u);
     for (const auto& arg : expert_activation_constant_args(default_expert_activation(activation))) {
         named_args.push_back(arg);
     }

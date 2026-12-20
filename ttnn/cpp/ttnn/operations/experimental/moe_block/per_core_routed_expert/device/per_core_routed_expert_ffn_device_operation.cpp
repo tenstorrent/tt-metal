@@ -182,8 +182,7 @@ ttnn::Tensor per_core_routed_expert_moe(
     ttnn::operations::experimental::moe_block::per_core_routed_expert::RoutedExpertActivation activation,
     tt::tt_metal::MathFidelity math_fidelity,
     const std::optional<ttnn::Tensor>& x_tail,
-    uint32_t l1_budget,
-    bool approx_activation) {
+    uint32_t l1_budget) {
     using OperationType =
         ttnn::operations::experimental::moe_block::per_core_routed_expert::PerCoreRoutedExpertFfnDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
@@ -191,8 +190,7 @@ ttnn::Tensor per_core_routed_expert_moe(
             .max_rows_per_expert = max_rows_per_expert,
             .activation = activation,
             .math_fidelity = math_fidelity,
-            .l1_budget = l1_budget,
-            .approx_activation = approx_activation},
+            .l1_budget = l1_budget},
         OperationType::tensor_args_t{
             .x = x,
             .gate_proj = gate_proj,

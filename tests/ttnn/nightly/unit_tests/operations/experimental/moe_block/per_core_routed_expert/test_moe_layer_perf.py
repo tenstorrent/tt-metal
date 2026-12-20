@@ -133,8 +133,6 @@ class Layer:
             **self.ccl.get_ag_hyperparams(rows.shape),
         )
 
-    approx = False  # the SwiGLU's reciprocal without its Newton step (approx_activation)
-
     def experts(self, x_all, index, x_tail=None):
         counts, offsets, x_row_index, _ = index
         y = ops.per_core_routed_expert_moe(
@@ -150,7 +148,6 @@ class Layer:
             compute_kernel_config=self.compute,
             activation=ttnn.RoutedExpertActivation.SwiGluOai,
             dispatched_buffer_tail=x_tail,
-            approx_activation=self.approx,
         )
         for t in (x_all, counts, offsets, x_row_index, *([x_tail] if x_tail is not None else [])):
             ttnn.deallocate(t)
@@ -285,10 +282,6 @@ def test_moe_layer_perf(mesh_device, device_params, rows, weight_dtype):
     for l1 in (False, True):
         ms = traced_ms(mesh_device, lambda: layer.fused(layer.x, l1_handover=l1))
         logger.info(f"MOE LAYER rows {rows} {weight_dtype} l1_handover={l1}: {ms:.3f} ms per layer")
-    if weight_dtype == ttnn.bfloat8_b:  # the low-precision configuration's approximate SwiGLU reciprocal
-        layer.approx = True
-        ms = traced_ms(mesh_device, lambda: layer.fused(layer.x))
-        logger.info(f"MOE LAYER rows {rows} {weight_dtype} l1_handover=True approx: {ms:.3f} ms per layer")
 
 
 @pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")

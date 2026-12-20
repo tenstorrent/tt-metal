@@ -21,8 +21,7 @@ ttnn::Tensor per_core_routed_expert_moe(
     const std::optional<const ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     RoutedExpertActivation activation,
     const std::optional<ttnn::Tensor>& dispatched_buffer_tail,
-    uint32_t l1_budget,
-    bool approx_activation) {
+    uint32_t l1_budget) {
     // The kernels keep the gate / up results in an fp32 dest for the activation and accumulate the down projection in
     // fp32: only the math fidelity is the caller's.
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi2;
@@ -45,8 +44,7 @@ ttnn::Tensor per_core_routed_expert_moe(
         activation,
         math_fidelity,
         dispatched_buffer_tail,
-        l1_budget,
-        approx_activation);
+        l1_budget);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
