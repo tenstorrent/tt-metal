@@ -16146,6 +16146,48 @@ hook-only; the gather is not what keeps tg_ff2 over tt-metal.**
   / 5.9-6.3 k. The profiler's spread is larger than 0.4 %: it does not split it.
 - Kernel binaries (mock JIT, tg_ff2's K-order program): automatmul 7.5 KB, tt-metal 9.2 KB; both one rectangle.
 
+**Round 4 (GCB9, 2026-12-20; branch `tcheda/automatmul-gcb9`): the gap is cycles, set by when the producer's
+other senders read; tt-metal's structure reproduced (no pick moves yet).**
+- **Probe (measurement only, not in the tree).** Zone stamps as two L1 stores into an L1 tensor the driver allocates on
+  every worker core (no device profiler); stamped probe copies of automatmul's consumer, tt-metal's consumer and the
+  dram_prefetcher's reader / writer (scratchpad/gcb9: zs_probe.h, tools zs*.py). Cycles per call = the device span
+  over 199 sustained calls of one replay; clock = that / the replay's host us.
+- **Cycles, not clock (Galaxy 298616, a09u08).** tg_ff2 tt 77377 cycles / 1346.7 MHz, automatmul 78283 (+1.17 %) /
+  1343.3; ring32 53274 / 1328.9 vs 53568 / 1328.2. (A first look over 15-call windows read a 2-4 % clock gap: biased
+  by the layers' period-2 alternation, retracted.)
+- **tg_ff2 automatmul variants, cycles per call:** as built 78283, PIPE_SKIPMM 78555, the null gather 78173, null +
+  SKIPMM 78043, PIPE_RING 78530, PIPE_WIN=all 78426, PIPE_FASTMM=0 78612, PIPE_HOLD=500 78560, PIPE_HOLDR=500 85477,
+  PIPE_RKO + PIPE_FASTMM=0 77479.
+- **The producer (stamps).** Only the sender of ring cores 0-2 bounds the layer. Its reads take ~0.4 k cycles a block
+  while the other seven senders are idle and ~6 k while they read. The others read their next layer as soon as their
+  layer-end barrier releases, i.e. once their receivers have consumed a layer that had already landed:
+  - tt-metal / RKO: 14-15.5 k cycles into the call, all seven within ~1.5 k (own shard first, no gather wait);
+  - K order: staggered over 24-48 k (each receiver waits for the K-order prefix of the gather).
+  The critical sender's own barrier is one block under K order (0.8 k) and (ring index + 1) blocks under RKO (2.1 k).
+  - K order gains the shorter critical tail on every cell (tg_qkv 1136 -> 498, tg_ff1 2163 -> 812, tg_ff2
+    2106 -> 822 cycles a layer).
+  - It loses by staggering the other senders' reads across the critical sender's layer (tg_ff2 ~3 %, tg_ff1 ~2 %,
+    tg_qkv ~0).
+  - The layers alternate long / short: tt 88 / 68 k, automatmul K order 34 / 121 k. That alone is not the loss:
+    tg_qkv alternates too and runs at 0.98 of tt.
+- **ABBA (Galaxy 298746, a09u14, tree c5dfe81ff4b, 8 rounds; amm / tt).** PIPE_RKO + PIPE_FASTMM=0 (tt-metal's
+  structure) reads tt-metal everywhere:
+
+  | cell | as built (the head) | RKO + matmul_block |
+  |---|---|---|
+  | tg_ff2 | 1.0139 | 1.0006 (0.9996-1.0014) |
+  | tg_ff1 | 1.0011 | 0.9997 |
+  | tg_qkv | 0.9824 | 1.0014 |
+  | o_proj_r64 | 0.9363 | 0.9994 |
+  | qkv_r64 | 0.9956 | 1.0000 |
+  | ff1_r64 | 0.9941 | 1.0004 |
+- **Open (section 4 GCB7-1).**
+  - A form that keeps both gains: each receiver consumes in availability order, i.e. ring order when its layer had
+    landed before the call and K order when it streams in. Every pre-landed receiver then releases at once, and the
+    critical one has a one-block tail.
+  - Its price needs the other senders' release spread against the critical sender's read window. plan_pipe does not
+    model the dram_prefetcher's sender contention.
+
 **Not priced: the gap between calls.** The ZACK stamps show ~32 k cycles (ff1_r64_stream) and 6-8 k (ring32) from a
 call's last ack to the next call's first landing. The DRISC refills the ring for the next request in that gap. Both
 consumers pay it, and the window choice does not move it.
