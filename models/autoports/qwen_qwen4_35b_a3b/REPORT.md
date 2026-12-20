@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: gpqa198 on the release HEAD bcf9a1605a2 (MOE_RT_STATIC default; hard stop 04:05Z) | started 2026-12-20T01:15Z | next: final REPORT update, budget ends 04:46Z | decode DRAM util @ b1/32K: 0.358 (11.53 ms, release)
+**Status:** done (budget ends 04:46Z) | last item: gpqa198 on the release HEAD, 88.9 % (176/198) vs card 86.9, finished 2026-12-20T03:32Z | next: see Not done (long-context prefill speed, Terminal-Bench 4.1 full run, decode toward 0.4) | decode DRAM util @ b1/32K: 0.358 (11.53 ms, release)
 
 (Full report is filled in as the run progresses; outcome sections below are current, running notes at the end.)
 
@@ -85,7 +85,8 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 |---|---|---|---|---|
 | gpqa10 (short) | 10 / 10 | 72–100 % | — | 553 s wall |
 | deepswe-short | **2 / 2** at 122880 (an earlier 0/2 was the 65536 context cap) | 34–100 % | — | 1768 s wall, 74 tok/s aggregate |
-| gpqa198 (long) | **87.9 % (174 / 198)** | 82.6–91.7 % | 86.9 | +1.0, inside the interval; 8185 s wall, 250 tok/s mean (≈700 at 32 running), 50 preemptions |
+| gpqa198 (long) | **87.9 % (174 / 198)** | 82.6–91.7 % | 86.9 | +1.0, inside the interval; 8185 s wall, 250 tok/s mean (≈700 at 32 running), 50 preemptions; eval root, MOE_RT_STATIC off |
+| gpqa198, release HEAD bcf9a1605a2 (MOE_RT_STATIC on) | **88.9 % (176 / 198)** | 83.8–92.5 % | 86.9 | +2.0, inside; easy ug 47/52, hard ug 59/62, hard grad 68/82; 1 answer hit the 262144 cap (varied text, no answer, scored wrong); 7686 s wall, ~255 tok/s, 26 preemptions. Both runs pooled: 88.4 % (350/396) |
 | deepswe113 (long) | **50.4 % (57 / 113)**, audited = raw | 41.4–59.5 % | 61.8 | −11.4, below the interval; 14 TimeExceeded (2 passed), 0 infra, 0 cap hits; by language go 20/34, python 18/34, typescript 17/35, javascript 1/5, rust 1/5 |
 
 **deepswe113 vs the card: the differences.**
@@ -154,6 +155,9 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 - Copy of the run spec: run_spec.json next to this file.
 
 ## Hours and cost
+- **Final, at 03:33Z on 12-20: 46.8 h of 48 used; API-equivalent cost $654** (7516 model calls; output 6.5M tokens,
+  cache read 1580M, input + cache write 39.3M; opus $652, sonnet $2). By agent: MoE/GDN $128, adapter $117, main $113,
+  QSA $106, prefill $83, LM head/sampler + harness $75, others $32.
 - At 02:12Z: 21.4 h of 48 used; API-equivalent cost **$586** (7155 model calls; output 6.3M tokens, cache read 1510M,
   input + cache write 30.5M; opus $584, sonnet $2). By agent: MoE/GDN $128, QSA $106, main $90, prefill $83, adapter
   $76, LM head/sampler + harness $73, others $30.
@@ -812,3 +816,5 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 - 01:13Z release HEAD 609810346f9 validated (SERVING_NOTES 7.19): decode table above; served L1 margin 16064 B,
   128/128 0.16 s / 11.25 ms, cold 0.745 / 2.775 s, parity 0 mismatches, burst 28×500 601.6 tok/s, 0 preemptions,
   0 bad replies, 0 host-sampled steps.
+- 03:32Z gpqa198 on the release HEAD bcf9a1605a2: 88.9 % (176/198), Wilson 83.8–92.5, card 86.9 (SERVING_NOTES 7.20);
+  pooled with the eval-root run 88.4 % (350/396). Run's end: the budget's last device job.
