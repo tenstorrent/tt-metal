@@ -22,7 +22,19 @@ from ..tt.hybrid import Inkling2ForCausalLM as Hybrid
 from .alignment import population
 from .history import History
 
-DATASETS = ("short", "long", "long131k", "long512k", "agent_first", "agent10k", "agent32k")
+DATASETS = (
+    "short",
+    "long",
+    "long131k",
+    "long512k",
+    "agent_first",
+    "agent10k",
+    "agent32k",
+    "agent_arc_cap1",
+    "agent_arc_cap2",
+    "agent_arc_wrong",
+    "agent_arc_pass",
+)
 
 
 def measure(model, kv, args, pages):

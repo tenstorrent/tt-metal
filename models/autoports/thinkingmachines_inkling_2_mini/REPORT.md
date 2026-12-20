@@ -1,4 +1,4 @@
-Current item: run all 22 API tests then both ARC text samples | started 2026-12-20 04:42:06 UTC | next: MRCR eight-needle and GraphWalks long-context scoring | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: ARC-AGI-2 and FP32 checks of capped, wrong and correct ARC replies | started 2026-12-20 06:10:48 UTC | next: MRCR and GraphWalks, followed by TT trajectory controls | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2719,3 +2719,9 @@ At 16 users with 65,408 input tokens each, 253.40 of 263.72 s (96.1%) between fi
 **Additional evaluations, first two groups.** The full HTTP job and all interleaved controls passed again (0/11,318 controls sampled on host, 62,807 new prompt positions). Job duration 1.292 h. Run four samples on the identical engine in 6fa2f94e6cf after the full TTI suite. Estimated 1.3–3 h ARC, 1.5–2.4 h MRCR and 1.4–4 h GraphWalks. No changes to the engine, stack or defaults. Predeclare scores, tasks and methods from the committed driver.
 
 The last 70c002d4a37 full interleaving test reached ten simultaneous generations and had no failed controls. TTI completed 22/22 again at 6fa2f94e6cf in 359.97 s immediately before ARC. The two revisions have no differences in model kernels, adapter, serving code or test controls. All future evaluations in this group use the same engine instance. Sampling counts start after each suite's preflight.
+
+#### ARC-AGI-1 at 6fa2f94e6cf
+
+**8/24, 33.33%** (Wilson 95% 17.97–53.29%) vs [84.5% on the card](https://thinkingmachines.ai/model-card/inkling-2-mini/). Fifteen capped responses reached 32,768 tokens during reasoning, with no visible answer. All count as failures. Nine returned a visible result, including eight exact solutions. The cap alone limits the observed score to at most 37.5%. The card omits its cap, prompt and attempt policy. The [fixed public sample](evals/README.md#arc-agi) uses one high-effort response with two guesses per input. No other reply flags and no preemptions. Additional CPU control, estimated 1.25 h overlapping other runs and .12 h on the chips, uses the last 512 generated positions of two capped requests (first two by ID), the one wrong completed response and the longest correct control. Keep all targets and count all 24 tasks exactly as run.
+
+The 24 requests ran in 1.31138 h (4,721 s). 607,499 generated, 22,537 input, 379–3,240 input tokens, 3,450–32,768 output tokens. No cache hits. Engine TTFT 3.502 s, 13.19 tokens/s per user (client 5.693 s, 13.20 tokens/s). Overall 128.68 tokens/s. Host sampling 0/65,537. Preflight excluded. Across 65,513 resident intervals step time averaged 71.755 ms, calibrated 66.251 ms. Gap 5.503 ms, including sampling and differences in routing. Prefill 17.08 s, .39% of estimated model time. No repeated prompts.
