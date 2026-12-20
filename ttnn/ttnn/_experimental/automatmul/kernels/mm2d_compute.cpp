@@ -189,6 +189,8 @@ void kernel_main() {
     // the row loop reuses the activation tile along a subblock row: subblocks at least as wide as tall only (taller ones
     // keep matmul_block, which reuses the weight tile down a column)
     constexpr bool FAST = AMM_FAST_MM && out_subblock_w >= out_subblock_h;
+    // PK (DESIGN.md 2.102): stacked 8-row pages are read by the row MOP's SrcB walk only (mm_fast.h), not matmul_block
+    static_assert(AMM_IN0_PK != 4 || FAST, "AMM_IN0_PK 4: the mm_fast.h row loop (subblocks at least as wide as tall)");
     static_assert(AMM_REM_W == 0 || (FAST && out_subblock_h == 1 && AMM_REM_W < out_subblock_w),
                   "AMM_REM_W: one-row subblocks on the mm_fast.h row loop, remainder narrower than the subblock");
     if constexpr (FAST) {

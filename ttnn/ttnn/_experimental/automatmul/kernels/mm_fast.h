@@ -12,6 +12,9 @@
 // weight tile (any format), so LoFi is at the hardware floor.
 #pragma once
 #include <cstdint>
+#ifndef AMM_IN0_PK
+#define AMM_IN0_PK 0  // PK (DESIGN.md 2.102): 4 = the in0 tiles are four stacked 8-row pages (tile_walk_addrmod)
+#endif
 #ifdef TRISC_MATH
 // lltt (the sfpi compiler's replay builtins): aa12bcf's ckernel.h included it, tt-metal main's no longer does (main's
 // own llk_lib/hal/replay.h includes it next to ckernel.h). Each tree's lltt.h matches its own sfpi compiler.
@@ -22,14 +25,22 @@ using namespace ckernel;
 // matmul_configure_addrmod sets them (same values in aa12bcf, 27250736 and main 21a3626). Written out here because
 // the LLK's signature changed (main 2026-11: a third template parameter ROW_MOP and ct / rt arguments) and the row
 // MOP below sets ADDR_MOD_3, 5, 6 itself.
+// PK (DESIGN.md 2.102), AMM_IN0_PK == 4: the in0 tile is four 8-row pages stacked (mm2d_in0_sender.cpp AMM_IN0_PK), unpacked
+// as one 32x32 tile: page a's two 8x16 faces sit at SrcB rows 16 a (K 0-15) and 16 a + 8 (K 16-31), where a 32x32 tile
+// has rows 8a.. of K face j at 32 (a / 2) + 16 j + 8 (a % 2). The walk below reads SrcB 0, 8, 0, 8, 32, 40, 32, 40, 16,
+// 24, .. (the carriage return wraps at the register's 64 rows: ADDR_MOD_4's 32 + 48 = 80 is row 16); with ADDR_MOD_0's
+// SrcB step 16 and ADDR_MOD_4's 40 it reads 0, 16, 0, 16, 32, 48, 32, 48, 8, 24, 8, 24, 40, 56, 40, 56: the same 8-row
+// chunks in the same order. SrcA and Dst are unchanged (the output is a plain 32x32 tile of the four pages' rows).
+// AMM_IN0_PK == 2 (two 16-row pages) is the 32x32 face layout already: no change.
 inline void tile_walk_addrmod() {
-    addr_mod_t{.srca = {.incr = 0, .clr = 0, .cr = 0}, .srcb = {.incr = 8, .clr = 0, .cr = 0}, .dest = {.incr = 8, .clr = 0, .cr = 0}}
+    constexpr uint32_t B0 = AMM_IN0_PK == 4 ? 16 : 8, B4 = AMM_IN0_PK == 4 ? 40 : 48;
+    addr_mod_t{.srca = {.incr = 0, .clr = 0, .cr = 0}, .srcb = {.incr = B0, .clr = 0, .cr = 0}, .dest = {.incr = 8, .clr = 0, .cr = 0}}
         .set(ADDR_MOD_0);
     addr_mod_t{.srca = {.incr = 16, .clr = 0, .cr = 0}, .srcb = {.incr = 0, .clr = 0, .cr = 1}, .dest = {.incr = 8, .clr = 0, .cr = 0}}
         .set(ADDR_MOD_1);
     addr_mod_t{.srca = {.incr = 0, .clr = 0, .cr = 1}, .srcb = {.incr = 32, .clr = 0, .cr = 1}, .dest = {.incr = 8, .clr = 0, .cr = 0}}
         .set(ADDR_MOD_2);
-    addr_mod_t{.srca = {.incr = 32, .clr = 0, .cr = 1}, .srcb = {.incr = 48, .clr = 0, .cr = 1}, .dest = {.incr = 0, .clr = 0, .cr = 1}}
+    addr_mod_t{.srca = {.incr = 32, .clr = 0, .cr = 1}, .srcb = {.incr = B4, .clr = 0, .cr = 1}, .dest = {.incr = 0, .clr = 0, .cr = 1}}
         .set(ADDR_MOD_4);
 }
 // Row MOP: one MOP run multiplies one in0 tile (SrcB, reused) by CT in1 tiles (SrcA, one per tile), all fidelity

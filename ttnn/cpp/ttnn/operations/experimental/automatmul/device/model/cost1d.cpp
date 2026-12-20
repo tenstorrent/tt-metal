@@ -563,6 +563,20 @@ double in0_l1_page_cyc(const Cfg& cfg) { return !cfg.in0_amm ? C_PG_L1_TT : C::C
 // §2.18 (MEAS_dm s4's 70 was a probe loop with two runtime divides, not the sender's)
 double in0_page_cyc(const Cfg& cfg) { return noc::c_iss(!cfg.in0_amm ? "in0_tt" : "in0_amm"); }
 
+namespace {
+// PK (DESIGN.md 2.102): the in0 sender's pages a block (Mt x ibw, or the th-row pages pk_mt x ibw), a page's bytes,
+// the rows of its page map (in0_bank_balance), and the multicast's bytes a block (the CB's 32-row tiles, the stacked
+// layout's rows past the tensor included)
+int64_t in0_rows(const Cfg& c, int64_t Mt) { return c.pk ? int64_t(c.pk_mt) : Mt; }
+int64_t in0_pages(const Cfg& c, int64_t Mt, int64_t ibw) { return in0_rows(c, Mt) * ibw; }
+int64_t in0_pb(const Cfg& c) { return c.pk ? int64_t(c.pk_pb) : int64_t(c.atbv()); }
+int64_t in0_mc_bytes(const Cfg& c, int64_t Mt, int64_t ibw) { return Mt * ibw * int64_t(c.atbv()); }
+// the output's bytes (the tensor's: th-row pages under PK)
+double out_bytes(const Cfg& c, int64_t Mt, int64_t Nt) {
+    return c.pk ? double(int64_t(c.pk_mt) * Nt * int64_t(c.pk_ob)) : double(Mt * Nt * 2048) * c.osc();
+}
+}  // namespace
+
 // The strip read's shape per K block: link = the busiest core's bytes, nreq_max = its requests, occ = the busiest
 // bank's bytes, rsz = the byte-weighted mean request size. An interleaved weight is read one tile per request, its
 // banks loaded evenly (occ = block bytes x n / 8: tt-metal's interleaved page map, DRM-16)
@@ -1065,19 +1079,27 @@ std::pair<double, double> out_writer(int64_t Mt, int64_t Nt, double st, double o
                                      const Cfg* cfg, const Segs* segs, int64_t w_tb, double f) {
     const bool paced = dout && cfg != nullptr && cfg->geo.has_value() && segs != nullptr && f != 0.0;
     if (paced) {  // a DRAM output with its geometry: issue per flushed subblock + the paced doors (CLK / N14, §2.18)
-        const auto [lp, dp] = write_link_pages(*cfg->geo, Nt, cfg->pcn, w_tb, *segs, cfg->place, cfg->corner, Mt,
-                                               out_noc1(dout) ? 1 : 0);
+        // PK (DESIGN.md 2.102): the tensor's th-row pages (pk_mt rows), each one write (th 16) or two of half a page
+        // (th 8: amm_out_r1.h AMM_OW_PK); the subblock's writes are its tiles' pages (the core's mean over its subblocks)
+        const bool pk = cfg->pk != 0;
+        const int64_t np = cfg->pk == 4 ? 2 : 1;
+        const double wb = pk ? double(cfg->pk_ob) / double(np) : 2048.0 * osc;  // bytes a write
+        const auto [lp, dp] = write_link_pages(*cfg->geo, Nt, cfg->pcn, w_tb, *segs, cfg->place, cfg->corner,
+                                               pk ? int64_t(cfg->pk_mt) : Mt, out_noc1(dout) ? 1 : 0);
         // the write phase in AICLK cycles: busiest link or door pages x the door's time per page. noc::wr_door_cyc is
         // N14's 45.8 cycles per 2 KB page scaled by page bytes (the default since DBK2), or with debug hook WRDOOR=1
         // the probe form WR_DOOR_PKT + WR_DOOR_FLIT x flits (held). DESIGN §2.18 N14, §2.33 round 16 and "DBK2"
-        const double door = double(std::max(lp, dp)) * noc::wr_door_cyc(2048.0 * osc);  // PWR (2.33 round 16)
+        const double door = double(std::max(lp, dp)) * double(np) * noc::wr_door_cyc(wb);  // PWR (2.33 round 16)
         if (out_wflush()) {
             // writer RISC cycles per flushed subblock of st pages: (st + 1) x the issue floor, one per page and one per
             // subblock. Derived: noc::C_ISS_FLOOR (32, DESIGN §2.25); the form is N14's "writer issue per flushed
             // subblock" (§2.18), the per-subblock floor's own derivation is not recorded
             // FIT-3 (3): a posted page holds the command buffer while it streams (C_ISS_FLOOR + its flits)
-            const double pg = (fit3_enabled() && out_posted()) ? posted_page_cyc(2048.0 * osc) : noc::C_ISS_FLOOR;
-            return {st * pg + noc::C_ISS_FLOOR, door};
+            const double pg = (fit3_enabled() && out_posted()) ? posted_page_cyc(wb) : noc::C_ISS_FLOOR;
+            const double wst = pk ? double(int64_t(cfg->pk_mt) * cfg->pcn * np) /
+                                        double(std::max<int64_t>(1, (Mt / cfg->sh) * (cfg->pcn / cfg->sw)))
+                                  : st;
+            return {wst * pg + noc::C_ISS_FLOOR, door};
         }
         return {c2::writer_cycles("dram", st, "max", n), door};
     }
@@ -1315,6 +1337,9 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                 subs.insert({a, b, false});
             }
         }
+        if (kw.pk) {  // PK (DESIGN.md 2.102): the mm_fast.h row MOP: subblocks at least as wide as tall
+            std::erase_if(subs, [](const auto& t) { return std::get<0>(t) > std::get<1>(t); });
+        }
         for (int64_t ibw = 1; ibw <= Kt; ++ibw) {
             if (Kt % ibw || ibw > 40) {  // ibw divides Kt, at most 40: a candidate-space choice (DESIGN §2.5)
                 continue;
@@ -1341,8 +1366,8 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                         continue;
                     }
                     const auto sl = slots(nb, in0, ns1, Mt, pcn, ibw, w_tb, budget, kw.ocb, kw.atb, 4096 * int64_t(kw.tw) / 32);
-                    if (!sl || (in0 && sl->first < 3)) {
-                        continue;  // "amm" with 2 slots is the "tt" sender's schedule
+                    if (!sl || (in0 && sl->first < 3 && !kw.pk)) {
+                        continue;  // "amm" with 2 slots is the "tt" sender's schedule (PK: the amm sender's layout)
                     }
                     if (in0 && kw.tra) {
                         continue;  // NAT-4: transpose_a swaps the tt sender's strides (automatmul's walks [M, K])
@@ -1409,6 +1434,10 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                     c.atb = kw.atb;
                                 }
                                 c.th = kw.th;  // NAT7
+                                c.pk = kw.pk;  // PK (DESIGN.md 2.102)
+                                c.pk_mt = kw.pk_mt;
+                                c.pk_pb = kw.pk_pb;
+                                c.pk_ob = kw.pk_ob;
                                 c.bias = kw.bias;
                                 // FAB: the dedicated in0 sender's variant of a blind / near corner amm config (one free die
                                 // row below the box for the sender core)
@@ -2792,9 +2821,11 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const bool has_geo = cfg.geo.has_value() && !cfg.w_interleaved;
 
     // ---- in0: one sender, Mt x ibw 2 KB pages per block, linked multicast into the bounding box (NoC1)
-    const int64_t n0 = Mt * ibw;
-    const int64_t atb = cfg.atbv();  // activation bytes per page (NAT: the input's dtype)
+    const int64_t n0 = in0_pages(cfg, Mt, ibw);  // (PK: th-row pages)
+    const int64_t atb = in0_pb(cfg);  // activation bytes per page (NAT: the input's dtype; PK: a th-row page)
     const int64_t B0 = n0 * atb;
+    const int64_t Bmc = in0_mc_bytes(cfg, Mt, ibw);  // the multicast's bytes (B0 unless PK)
+    const int64_t Mr = in0_rows(cfg, Mt);
     // KRN RD1_SPLIT; FAB: the dedicated sender (cfg.ded) reads its pages whole on NoC0
     const bool ded = cfg.ded && din;
     const double k0 = (din && rd1_split() && !rd1_in0n0() && !ded) ? double(rd1_pieces(double(atb))) : 1.0;
@@ -2803,7 +2834,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     if (din) {
         // the sender's page rate: its issue loop (one page per in0_page_cyc cycles), capped by the 8 channels at
         // CH_PG_GBPS x the block's bank balance (see C)
-        const double bal = c2::in0_bank_balance(Mt, Kt, ibw, nb);
+        const double bal = c2::in0_bank_balance(Mr, Kt, ibw, nb);
         // KRN RD1_SPLIT: the in0 sender reads on NoC1: a page in rd1_pieces(atb) <= 1 KiB commands (issue each, the
         // channel at the smaller request's efficiency)
         r0 = std::min(double(atb) * f / (in0_page_cyc(cfg) * rd1_iss(k0, in0_page_cyc(cfg))),
@@ -2825,10 +2856,10 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // packets interleave; 1.43-1.53 at full overlap, single uncontended flows 1.00): per 16 KB packet 0.5 x its 256 data
     // flit cycles x f, f = min(1, B1 / B0) (the block's strip bytes against the multicast's, both landing at one port),
     // when two or more readers share the doors' response links (n >= 2)
-    const double x2s = n >= 2 ? 0.5 * (16384.0 / C::LINK_B_CLK) * std::min(1.0, double(B1) / double(B0)) : 0.0;
+    const double x2s = n >= 2 ? 0.5 * (16384.0 / C::LINK_B_CLK) * std::min(1.0, double(B1) / double(Bmc)) : 0.0;
     // multicast into the box's nbox - 1 receivers, and the flag after it (cost2d mcast_us / flag_us: NoC link and
     // path-reservation terms, DESIGN §2.4 / §2.18)
-    const double mc0 = c2::mcast_us(double(B0), nmc, H, f, x2s);
+    const double mc0 = c2::mcast_us(double(Bmc), nmc, H, f, x2s);
     const double fl0 = c2::flag_us(H, f);
     // the receivers' credit chain: n - 1 atomic increments serialized at the sender, when the last lands, less the
     // flag's own trip (noc::credit_chain, ATOM_TGT 10.3 each; N14 stamps 1.07 k priced vs 1.15 k, DESIGN §2.18 N14)
@@ -2844,7 +2875,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // ---- in1: every core reads its own pcn columns (one request per K row per segment), barrier per block (NoC0)
     // act_b: the block's DRAM activation bytes on the busiest channel (8 channels x the bank balance; [A] even spread,
     // register _mode1d:360), which the strip read shares
-    const double act_b = din ? double(Mt * ibw * atb) / (8 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) / effr0 : 0.0;
+    const double act_b = din ? double(B0) / (8 * c2::in0_bank_balance(Mr, Kt, ibw, nb)) / effr0 : 0.0;
     std::optional<double> req1;
     // the strip request time: cost2d in1_req_us (C_REQ1_ALONE + the in0 page's mean residual service at the in0
     // stream's rate, here the lower of the read rate and the compute's consumption rate) (N2, DESIGN §2.18)
@@ -3060,7 +3091,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                 // KRN RD1_IN0N0: the in0 pages now reach every bank's NoC0 door (the busiest bank's share of Mt x Kt
                 // pages)
                 const double q0 = (din && (rd1_in0n0() || ded))  // (FAB ded: its pages at the NoC0 doors)
-                                      ? double(Mt * Kt) / (8.0 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) : 0.0;
+                                      ? double(Mr * Kt) / (8.0 * c2::in0_bank_balance(Mr, Kt, ibw, nb)) : 0.0;
                 const double q0f = q0 * double(atb / 64 + 1);
                 // the cross tile's two pieces (RD1_IL), for the measured door floor
                 const bool xh = rd1_il_split() && w_tb > int64_t(RD1_MAX) && debug::get_or("RD1_ILX", "1") != "0";
@@ -3158,12 +3189,12 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                 // the in0 read at g (as r0 / rd0 / L0 above)
                 const double r0g =
                     din ? std::min(atb_d * g / (in0_page_cyc(cfg) * rd1_iss(k0, in0_page_cyc(cfg))),
-                                   8 * C::CH_PG_GBPS * c2::in0_bank_balance(Mt, Kt, ibw, nb) * effr0)
+                                   8 * C::CH_PG_GBPS * c2::in0_bank_balance(Mr, Kt, ibw, nb) * effr0)
                         : atb_d * g / in0_l1_page_cyc(cfg);
                 const double L0g = din ? noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, g)
                                        : noc::at_clock_us(C::L_PAGE_L1, 0.0, g);
                 return il_starve(nb, nslot0, nslot1, ea, DF, D0w, din, Cw, dc, double(rq_blk), t_blk * fk,
-                                 reload * fk, cred * fk, c2::mcast_us(double(B0), nmc, H, g, x2s) * gk,
+                                 reload * fk, cred * fk, c2::mcast_us(double(Bmc), nmc, H, g, x2s) * gk,
                                  c2::flag_us(H, g) * gk, L0g * gk, double(B0) / (r0g * 1e3) * gk);
             };
             IlStv s{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
@@ -3234,7 +3265,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double land_b = C::LINK_B_CLK / 2;  // B/clk
     const double rd0_slow = std::min(1.0, land_b / (double(B0) / (rd0 * fk)));
     const double mc_fix = (noc::PKT_GAP + noc::PR_FIX + noc::PR_HOP * H) / fk;  // reservation: not a landing
-    const double mc_slow = std::min(1.0, land_b / (double(B0) / ((mc0 - mc_fix) * fk)));
+    const double mc_slow = std::min(1.0, land_b / (double(Bmc) / ((mc0 - mc_fix) * fk)));
     auto in0_read = [&](double t, double stream0_) {
         double done = l1_cont ? land_end(std::max(t + L0, stream0_), rd0, rd0_slow, w1)
                               : std::max(t + L0, stream0_) + rd0;
@@ -3672,10 +3703,10 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     {  // NTP: power per busy cycle by FPU duty, with ACT's points below the 2D range (_mode1d); FIT2c: every 1D plan
         const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
         busy = busy_1d(dtype, fid, ilq, sh, sw, n, per_core, double(c2::mv_pair_cycles(fid, cfg.th, cfg.tw) * Mt * pcn * Kt),
-                       double(atb), cfg.th);
+                       double(cfg.atbv()), cfg.th);  // (PK: the 32-row page's format)
     }
-    const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
-    const double O_b = double(Mt * Nt * 2048) * osc;
+    const int64_t A_b = Mr * Kt * atb, W_b = Kt * Nt * w_tb;
+    const double O_b = out_bytes(cfg, Mt, Nt);
     const int64_t W_dram = cfg.l1b ? 0 : W_b, W_noc = cfg.l1b ? W_b : 0;  // L1W: an L1 weight's bytes are NoC energy
     // DRAM bytes: the weight, a DRAM activation, a DRAM output. NoC-only bytes: the in0 multicast (counted once, [A]
     // register), an L1 activation's read, an L1 weight, an L1 output. CP s3 per-byte constants (C)
@@ -3930,11 +3961,12 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
     const double comp = double(nb) * blk + (nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) / fk : 0.0) +
                         (cfg.bias ? double((Mt / sh) * (pcn / sw)) * cost2d::bias_sub_cycles(double(sh * sw)) / fk
                                   : 0.0);  // NAT: the bias pass per subblock
-    const int64_t atb = cfg.atbv();
-    const int64_t B0 = Mt * ibw * atb;
+    const int64_t atb = in0_pb(cfg);  // (PK: th-row pages)
+    const int64_t B0 = in0_pages(cfg, Mt, ibw) * atb;
     double r0, L0;
     if (din) {
-        r0 = std::min(double(atb) * f / in0_page_cyc(cfg), 8 * C::CH_PG_GBPS * c2::in0_bank_balance(Mt, Kt, ibw, nb));
+        r0 = std::min(double(atb) * f / in0_page_cyc(cfg),
+                      8 * C::CH_PG_GBPS * c2::in0_bank_balance(in0_rows(cfg, Mt), Kt, ibw, nb));
         L0 = noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, f);  // PIN-1 (DESIGN.md 2.48): at the clock f
     } else {
         r0 = double(atb) * f / in0_l1_page_cyc(cfg);
@@ -3942,7 +3974,7 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
     }
     const double rd0 = double(B0) / (r0 * 1e3);
     const double H = cfg.corner ? double(span_hops(gx, gy)) : C::H_WRONG;
-    const double mc0 = c2::mcast_us(double(B0), int64_t(gx) * gy - 1, H, f, 0.0);  // no MC_2S term (a bound)
+    const double mc0 = c2::mcast_us(double(in0_mc_bytes(cfg, Mt, ibw)), int64_t(gx) * gy - 1, H, f, 0.0);  // no MC_2S term (a bound)
     // the in0 chain's bound: with the prefetch (3 slots) its reads stream (L0 + nb rd0), else each block serializes
     // read and multicast; never below nb multicasts
     double s0 = cfg.nslot0 > 2 ? L0 + double(nb) * rd0 : double(nb) * (L0 + rd0 + mc0);
@@ -3990,11 +4022,10 @@ bool lb_above(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, cons
     // busy here would give a lower clock and a bound above the estimate (INT4: il candidates pruned below thr)
     const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
     double busy;
-    const int64_t atb = cfg.atbv();
     busy = busy_1d(dt, fid, il_applies(cfg), sh, sw, n, per_core, double(c2::mv_pair_cycles(fid, cfg.th, cfg.tw) * Mt * pcn * Kt),
-                   double(atb), cfg.th);
-    const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
-    const double O_b = double(Mt * Nt * 2048) * cfg.osc();
+                   double(cfg.atbv()), cfg.th);
+    const int64_t A_b = in0_rows(cfg, Mt) * Kt * in0_pb(cfg), W_b = Kt * Nt * w_tb;  // (PK: th-row pages)
+    const double O_b = out_bytes(cfg, Mt, Nt);
     const int64_t W_dram = cfg.l1b ? 0 : W_b, W_noc = cfg.l1b ? W_b : 0;
     busy += clk::k_dram_b() * (double(W_dram + (io.din ? A_b : 0)) + (io.dout ? O_b : 0.0));
     busy += clk::k_noc_b() * (double(A_b + (io.din ? 0 : A_b) + W_noc) + (io.dout ? 0.0 : O_b));
@@ -4207,7 +4238,7 @@ bool enabled() {
 
 std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std::optional<uint32_t> cb_room,
                            uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool w_interleaved,
-                           uint32_t th, bool in_sharded) {
+                           uint32_t th, bool in_sharded, unsigned tiny) {
     const int64_t Mt = cdiv(M, th);
     // (NAT7: one row tile too where no BANDS / GATHER reads the call: tiny tiles, an L1-sharded input)
     if (!(mt_min(w, epi.tra || epi.rm || th != 32 || in_sharded) <= Mt && Mt <= MT_MAX) || w.Kt < 1) {
@@ -4279,6 +4310,19 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
         kw.in0s = {false};
         kw.ded = false;
     }
+    // PK (DESIGN.md 2.102): the same call on 32-row tiles (the amm sender stacks th-row pages, mm_fast.h's row MOP,
+    // the writer splits the output; mode1d_program.cpp): the 32-row candidates of ceil(Mt / pk) tile rows with the
+    // sender's th-row pages and the writer's th-row pages priced (Cfg::pk); compared with the th-row program's by price
+    std::optional<CandKw> kwp;
+    if (th != 32 && (tiny & 2u) && !in_sharded && !out_l1) {
+        kwp = kw;
+        kwp->pk = 32 / th;
+        kwp->pk_mt = uint32_t(Mt);
+        kwp->pk_pb = hw::dt_tile_bytes(epi.idt, th);
+        kwp->pk_ob = hw::out_tile_bytes(th, epi.odt);
+        kwp->in0s = {true};
+        kwp->ded = false;
+    }
     if (th != 32) {  // NAT7: tt-metal's tiny tiles (Planner::tiny2d_ok decides; th-row bytes, matmul_block's tiny pair)
         kw.th = th;
         kw.atb = hw::dt_tile_bytes(epi.idt, th);
@@ -4291,9 +4335,21 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
         kw.ded = false;
     }
     const uint32_t budget = cb_room ? std::min(L1_CB_BUDGET, *cb_room) : L1_CB_BUDGET;  // cb_budget2d
-    return choose(Mt, w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), Io{!in_l1, !out_l1},
-                  {w.gx, w.gy}, budget, w.tb, bound,
-                  hw::act_cyc_arg(epi.act, w.tw == 32 ? 0 : hw::act_half_t16(epi.act)), kw);  // (NAT8: faces 0-1)
+    const double acy = hw::act_cyc_arg(epi.act, w.tw == 32 ? 0 : hw::act_half_t16(epi.act));  // (NAT8: faces 0-1)
+    std::optional<Choice> best;
+    if (th == 32 || (tiny & 1u)) {
+        best = choose(Mt, w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), Io{!in_l1, !out_l1}, {w.gx, w.gy},
+                      budget, w.tb, bound, acy, kw);
+    }
+    if (kwp) {  // PK: only below the th-row program's price (a tie keeps the th-row program)
+        const auto pb = best ? std::optional<double>(bound ? std::min(*bound, best->t) : best->t) : bound;
+        auto p = choose(cdiv(Mt, kwp->pk), w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity),
+                        Io{!in_l1, !out_l1}, {w.gx, w.gy}, budget, w.tb, pb, acy, *kwp);
+        if (p && (!best || p->t < best->t)) {
+            best = std::move(p);
+        }
+    }
+    return best;
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::cost1d

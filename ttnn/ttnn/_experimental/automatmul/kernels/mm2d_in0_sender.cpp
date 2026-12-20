@@ -152,6 +152,22 @@ void kernel_main() {
 #else
     const uint32_t tb = get_tile_size(cb_in0);
 #endif
+#ifdef AMM_IN0_PK
+    // PK (DESIGN.md 2.102): an activation in th-row tiles (tt-metal's tiny tiles, th = 32 / AMM_IN0_PK) computed on
+    // 32-row tiles. The CB's tiles are 32x32 (tb); each holds AMM_IN0_PK th-row pages of one K column stacked in page
+    // order: page row h of K column w lands at 32-row tile (h / PK, w), byte (h % PK) x PB. One read per page as before
+    // (rtb = PB bytes, the DRAM page stride); the compute's row MOP reads the stacked layout (mm_fast.h AMM_IN0_PK). The
+    // host's bh (ct 5) and rows (rt 6) count th-row pages; block_tiles (ct 6) counts 32-row tiles.
+#if defined(AMM_IN0_ACC) || defined(AMM_IN0_KSPL) || defined(AMM_SPARSE) || defined(AMM_IN1_SPLIT)
+#error "AMM_IN0_PK: one dense interleaved activation (no accessor, K split, sparse or in1 split)"
+#endif
+    static_assert(AMM_IN0_PK == 2 || AMM_IN0_PK == 4, "AMM_IN0_PK: 16- or 8-row pages");
+    constexpr uint32_t rtb = AMM_IN0_PKPB;
+    constexpr uint32_t dstep = AMM_IN0_PK * AMM_IN0_PKPB;  // the next K column's 32-row tile
+#else
+    const uint32_t rtb = tb;
+    const uint32_t dstep = tb;
+#endif
 #ifdef AMM_IN0_ACC
     // NAT-13 (the batched mode): a sharded activation read in place through its TensorAccessor (args from ct 29)
     constexpr auto in0_acc_args = TensorAccessorArgs<29>();
@@ -269,17 +285,20 @@ void kernel_main() {
                 dst += tb;
             }
 #else
-            uint32_t bank = page % NB, off = AMM_IN0_BASE + (page / NB) * tb;
+#ifdef AMM_IN0_PK
+            dst = l1 + ((h / AMM_IN0_PK) * ibw * AMM_IN0_PK + wl * AMM_IN0_PK + h % AMM_IN0_PK) * rtb;  // (PK: shifts)
+#endif
+            uint32_t bank = page % NB, off = AMM_IN0_BASE + (page / NB) * rtb;
             for (uint32_t w = wl; w < wh; ++w) {
                 if constexpr (IN0_DRAM == 1) {
-                    AMM_IN0_RD(get_noc_addr_from_bank_id<true>(bank, off), dst, tb);
+                    AMM_IN0_RD(get_noc_addr_from_bank_id<true>(bank, off), dst, rtb);
                 } else {
-                    noc_async_read(get_noc_addr_from_bank_id<false>(bank, off), dst, tb);
+                    noc_async_read(get_noc_addr_from_bank_id<false>(bank, off), dst, rtb);
                 }
-                dst += tb;
+                dst += dstep;
                 if (++bank == NB) {
                     bank = 0;
-                    off += tb;
+                    off += rtb;
                 }
             }
 #endif

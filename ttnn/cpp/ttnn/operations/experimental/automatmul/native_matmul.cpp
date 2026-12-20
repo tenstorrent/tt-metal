@@ -561,7 +561,8 @@ Tensor launch(
     if (p.mode == "1D" && p.cfg1d) {
         const auto& c = *p.cfg1d;
         prim::Automatmul1DProgramConfig k;
-        k.Mt = c.Mt;
+        k.Mt = c.pk ? c.pk_mt : c.Mt;  // PK (DESIGN.md 2.102): the program's Mt counts the tensor's th-row tiles
+        k.pk = c.pk;
         k.pcn = c.pcn;
         k.ibw = c.ibw;
         k.sub_h = c.sh;
@@ -1212,7 +1213,7 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
     } else if (p.mode == "1D" && p.cfg1d) {
         const auto& c = *p.cfg1d;
         ci.tile_h = p.tile_h;  // TINY10: the 1D on tiny tiles
-        ci.in0 = c.ded ? "ded" : (c.in0_amm ? "amm" : "tt");  // (FAB: the dedicated in0 sender)
+        ci.in0 = c.ded ? "ded" : (c.pk ? "pk" + std::to_string(c.pk) : (c.in0_amm ? "amm" : "tt"));  // (FAB: the dedicated in0 sender; PK)
         ci.corner = c.corner;
         ci.place = c.place == prim::cost1d::Place::Rows ? "rows"
                                                         : (c.place == prim::cost1d::Place::Near ? "near" : "blind");

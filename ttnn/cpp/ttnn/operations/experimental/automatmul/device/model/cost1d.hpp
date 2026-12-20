@@ -135,6 +135,11 @@ struct Cfg {
     // NAT8 (DESIGN §2.73): the weight's (and output's) tile width: 32, or 16 (32x16 weight tiles: 8 MVMULs and half the
     // SrcA datums per pair, [32, 16] output / partials tiles; cost2d's mm_pair_cycles tw)
     uint32_t tw = 32;
+    // PK (DESIGN.md 2.102): a th-row call (th = 32 / pk) computed on 32-row tiles (0: off). Mt, th, atb, ocb and the
+    // subblocks are the 32-row compute's; pk_mt is the tensor's th-row tile rows, pk_pb / pk_ob an activation / output
+    // page's bytes: the amm sender reads pk_mt x ibw pages a block (in0_pages), the multicast carries the block's 32-row
+    // tiles (in0_mc_bytes), the writer writes pk_mt x pcn pages (in pieces of half a page at th 8)
+    uint32_t pk = 0, pk_mt = 0, pk_pb = 0, pk_ob = 0;
 };
 
 struct Terms {
@@ -179,6 +184,7 @@ struct CandKw {
     bool dst16 = false;  // ISR-7
     bool ded = false;    // FAB: offer the dedicated in0 sender (Cfg::ded): the fabric bit with a DRAM activation
     uint32_t tw = 32;    // NAT8: WeightLayout::tw (Cfg::tw)
+    uint32_t pk = 0, pk_mt = 0, pk_pb = 0, pk_ob = 0;  // PK (DESIGN.md 2.102): Cfg's (candidates on 32-row tiles)
 };
 
 // ---- geometry
@@ -326,6 +332,7 @@ bool enabled();
 // an L1-sharded input (the tt sender's TensorAccessor; no amm / dedicated sender)
 std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std::optional<uint32_t> cb_room,
                            uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound,
-                           bool w_interleaved = false, uint32_t th = 32, bool in_sharded = false);
+                           bool w_interleaved = false, uint32_t th = 32, bool in_sharded = false,
+                           unsigned tiny = 1);  // PK (DESIGN.md 2.102): th < 32: 1 th-row tiles, 2 on 32-row tiles
 
 }  // namespace ttnn::experimental::prim::automatmul::cost1d

@@ -378,17 +378,35 @@ bool Planner::tiny1d_ok(uint32_t th) const {
            !epi_.kspl && w_.batch == 1 && w_.tw == 32 && !w_.tr_tiles();
 }
 
+bool Planner::pk_ok(uint32_t th) const {
+    const std::string h = debug::get_or("TINY_PK", "");
+    if (!(th == 8 || th == 16) || !hw::tiny_pair_on() || h == "0") {
+        return false;  // (TINY_PAIR=0: the head before 2.97)
+    }
+    const bool idt = epi_.idt == Dt::BF16 || epi_.idt == Dt::FP32;
+    const bool odt = epi_.odt == Dt::BF16 || epi_.odt == Dt::FP32;
+    const bool pages = hw::dt_tile_bytes(epi_.idt, th) % 64 == 0 && hw::out_tile_bytes(th, epi_.odt) % 64 == 0;
+    return idt && odt && pages && !epi_.bias && !hw::is_pair(epi_.act) && !epi_.tra && !epi_.rm && !epi_.tern &&
+           !epi_.kspl && !epi_.coff && w_.batch == 1 && w_.tw == 32 && !w_.tr_tiles();
+}
+
 std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, uint32_t th) {
     const uint32_t Mt = (M + th - 1) / th;
+    // PK (DESIGN.md 2.102): which programs on th-row tiles: 1 the th-row tiles (TINY10), 2 on 32-row tiles (a DRAM
+    // output); TINY_PK=force: 2 alone where it applies
+    const bool pk = th != 32 && pk_ok(th) && !out_l1;
+    const unsigned tiny = th == 32 ? 1u
+                                   : ((tiny1d_ok(th) && !(pk && debug::get_or("TINY_PK", "") == "force") ? 1u : 0u) |
+                                      (pk ? 2u : 0u));
     // (TINY10: one th-row tile too, as NAT7's: mt_min's one-row-tile allowance)
     if (!(cost1d::mt_min(w_, epi_.tra || epi_.rm || th != 32) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 ||
-        w_.batch > 1 || (th != 32 && !tiny1d_ok(th))) {
+        w_.batch > 1 || tiny == 0) {
         return std::nullopt;
     }
     const auto key = std::make_tuple(M, in_l1, out_l1, th);
     auto it = plans1d_.find(key);
     if (it == plans1d_.end()) {
-        const auto r = cost1d::plan(w_, epi_, cb_room_, M, in_l1, out_l1, bound, false, th);
+        const auto r = cost1d::plan(w_, epi_, cb_room_, M, in_l1, out_l1, bound, false, th, false, tiny);
         if (!r && bound) {
             return std::nullopt;  // nothing under the bound (not cached)
         }
@@ -454,7 +472,7 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
         out.push_back(*p2);
     }
     // (TINY10, DESIGN.md 2.97: the 1D on th-row tiles too, tiny1d_ok)
-    if ((one_d || cost1d::enabled()) && (!th || *th == 32 || tiny1d_ok(*th))) {
+    if ((one_d || cost1d::enabled()) && (!th || *th == 32 || tiny1d_any(*th))) {
         double b1 = bound;
         for (const auto& p : out) {
             b1 = std::min(b1, p.t_us);
@@ -511,7 +529,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         throw std::invalid_argument("a row-major output needs 32-row activation tiles");
     }
     // (TINY10: a weight read tile by tile is read by the 1D on th-row tiles where tiny1d_ok)
-    if (tiles_only && th && *th != 32 && !tiny1d_ok(*th)) {
+    if (tiles_only && th && *th != 32 && !tiny1d_any(*th)) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
     }
     // GCL5 (C9, DESIGN.md 2.76): the fused addcmul is applied by the 2D program's kernels only, and the native bar
@@ -541,7 +559,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     }
     if (fs && *fs == "1D") {
         auto p = plan1d(M, in_l1, out_l1, std::nullopt, th.value_or(32));
-        if (!p || (th && *th != 32 && !tiny1d_ok(*th))) {  // (TINY10: th-row tiles where tiny1d_ok)
+        if (!p || (th && *th != 32 && !tiny1d_any(*th))) {  // (TINY10: th-row tiles where tiny1d_ok; PK: pk_ok)
             throw std::invalid_argument("no 1D config");
         }
         return {*p, {*p}};

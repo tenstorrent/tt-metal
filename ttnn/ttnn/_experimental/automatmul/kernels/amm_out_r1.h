@@ -43,6 +43,43 @@
 #define AMM_OPAGE_R1(p, nf) (p)
 #endif
 
+// PK (DESIGN.md 2.102): AMM_OW_PK = q > 0: the output is in th-row tiles (th = 32 / q, AMM_OW_PKPB bytes a page, the
+// DRAM page stride) and the CB's are 32x32 (TB): 32-row tile (R, c) holds page rows q R .. q R + q - 1 of column c, of
+// which the first AMM_OW_PKMT (the tensor's th-row rows) are written. th 16: page i is the tile's faces 2i, 2i + 1
+// (contiguous, one write); th 8: page i's two 8x16 faces are the upper or lower halves (rows (i % 2) 8) of faces
+// 2 (i / 2) and 2 (i / 2) + 1: two writes of half a page. The runtime args count 32-row subblock rows; tile0 is the
+// first page column.
+#ifndef AMM_OW_PK
+#define AMM_OW_PK 0
+#endif
+#if AMM_OW_PK
+template <uint32_t TB>
+FORCE_INLINE void amm_ow_pk_tile(uint32_t l1, uint32_t t, uint32_t r0, uint32_t addr, void* fp) {
+    constexpr uint32_t Q = AMM_OW_PK, NF = AMM_OW_NF, PB = AMM_OW_PKPB, NB = AMM_OW_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
+    constexpr uint32_t PS = AMM_OW_DRAM ? ((PB + DRAM_ALIGNMENT - 1) & ~(DRAM_ALIGNMENT - 1)) : PB;
+    constexpr uint32_t FB = TB / 4, HB = PB / 2;
+    static_assert(Q == 2 || Q == 4, "AMM_OW_PK: 16- or 8-row pages");
+    static_assert(Q != 2 || PB == 2 * FB, "AMM_OW_PK 2: a 16-row page is two faces");
+    static_assert(Q != 4 || HB == FB / 2, "AMM_OW_PK 4: an 8-row page is two half faces");
+    (void)fp;
+    for (uint32_t i = 0; i < Q && r0 + i < AMM_OW_PKMT; ++i) {
+        const uint32_t p = AMM_OPAGE_R1(t + i * NF, NF);
+        const uint32_t b = p % NB;
+        const uint64_t d = get_noc_addr_from_bank_id<AMM_OW_DRAM == 1>(b, addr + (p / NB) * PS);
+        const uint32_t vc = AMM_OW_DRAM && b >= 4 ? 3 : NOC_UNICAST_WRITE_VC;
+        constexpr uint32_t NW = Q == 2 ? 1 : 2, WB = Q == 2 ? PB : HB;
+        const uint32_t s0 = Q == 2 ? l1 + i * PB : l1 + (i / 2) * 2 * FB + (i % 2) * HB;
+        for (uint32_t j = 0; j < NW; ++j) {
+#ifdef AMM_OUT_POSTED
+            static_cast<AmmOwFence*>(fp)->write(s0 + j * FB, d + j * WB, WB, b, vc);
+#else
+            noc_async_write(s0 + j * FB, d + j * WB, WB, noc_index, vc);
+#endif
+        }
+    }
+}
+#endif
+
 inline void amm_out_r1(uint32_t rt0) {
 #if defined(PROFILE_KERNEL)
     DeviceZoneScopedN("O1_OUT");
@@ -65,6 +102,9 @@ inline void amm_out_r1(uint32_t rt0) {
     const uint32_t skip_addr = get_arg_val<uint32_t>(rt0 + 7);
     const uint32_t skip_w = get_arg_val<uint32_t>(rt0 + 8);
     uint32_t sbh_start = tile0;
+#if AMM_OW_PK
+    (void)PS, (void)NB;  // (PK: amm_ow_pk_tile's own page map)
+#endif
 #ifdef AMM_OUT_POSTED
     AmmOwFence fence;
 #endif
@@ -116,6 +156,17 @@ inline void amm_out_r1(uint32_t rt0) {
             uint32_t row = sbw_start;
             for (uint32_t h = 0; h < h_; ++h) {
                 uint32_t t = row;
+#if AMM_OW_PK
+                for (uint32_t w = 0; w < w_; ++w) {  // PK: the tile's th-row pages (rows (sbh SH + h) q ..)
+#ifdef AMM_OUT_POSTED
+                    amm_ow_pk_tile<TB>(l1, t, (sbh * SH + h) * AMM_OW_PK, addr, &fence);
+#else
+                    amm_ow_pk_tile<TB>(l1, t, (sbh * SH + h) * AMM_OW_PK, addr, nullptr);
+#endif
+                    l1 += TB;
+                    ++t;
+                }
+#else
                 for (uint32_t w = 0; w < w_; ++w) {
                     const uint32_t p = AMM_OPAGE_R1(t, NF);
 #ifdef AMM_OUT_POSTED
@@ -129,8 +180,9 @@ inline void amm_out_r1(uint32_t rt0) {
                     l1 += TB;
                     ++t;
                 }
+#endif
                 l1 += skip;
-                row += NF;
+                row += NF * (AMM_OW_PK ? AMM_OW_PK : 1);  // (PK: a 32-row tile row is q page rows)
             }
 #ifdef AMM_OUT_POSTED
 #ifdef AMM_FENCE_EARLY
@@ -158,7 +210,7 @@ inline void amm_out_r1(uint32_t rt0) {
             cb_wait_front(cb_out, skip_w);
             cb_pop_front(cb_out, skip_w);
         }
-        sbh_start += SH * NF;
+        sbh_start += SH * NF * (AMM_OW_PK ? AMM_OW_PK : 1);  // (PK: a 32-row tile row is q page rows)
     }
     if (skip_h) {
         cb_wait_front(cb_out, skip_h);

@@ -28,12 +28,12 @@ def pcc(a, b):
     return float((a @ b) / (a.norm() * b.norm()))
 
 
-def run(device, M, K, N, th, plan=None, wdt="bf16", odt="bf16", fid="HiFi2", seed=0):
+def run(device, M, K, N, th, plan=None, wdt="bf16", odt="bf16", fid="HiFi2", seed=0, idt="bf16", a_mem=None, ret=None):
     torch.manual_seed(seed)
     w_t = torch.randn(K, N) / math.sqrt(K)
     w = ttnn.from_torch(w_t, dtype=DT[wdt], layout=ttnn.TILE_LAYOUT, device=device)
-    a = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
-                        tile=ttnn.Tile((th, 32)))
+    a = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.5, dtype=DT[idt], layout=ttnn.TILE_LAYOUT, device=device,
+                        tile=ttnn.Tile((th, 32)), memory_config=a_mem)
     ref = ttnn.to_torch(a).float().reshape(M, K) @ ttnn.to_torch(w).float()
     y = amm.matmul(a, w, plan=plan, dtype=DT[odt], math_fidelity=fid)
     info = dict(amm.last_info(w) or {})
@@ -44,6 +44,8 @@ def run(device, M, K, N, th, plan=None, wdt="bf16", odt="bf16", fid="HiFi2", see
     floor = min(PCC[wdt], PCC[odt])
     assert p >= floor, f"PCC {p:.5f} < {floor} rel {rel:.4f} ({info})"
     assert str(info.get("tile_h")) == str(th), info
+    if ret is not None:
+        ret.append(got)
     ttnn.deallocate(y)
     return info
 
@@ -200,12 +202,86 @@ def test_tiny8_1d_forced(device, M, K, N, odt):
 
 
 def test_tiny8_1d_scope(device):
-    """What the 8-row 1D does not take is refused when forced (a bias, the hook TINY_1D=0) and priced as before."""
+    """What the 8-row 1D does not take is refused when forced (a bias, the hooks TINY_1D=0 and TINY_PK=0) and priced
+    as before. (PK, DESIGN.md 2.102: a block-float weight is the 32-row compute's, taken by the PK program.)"""
     from ttnn._experimental.automatmul import _debug
 
-    with _debug.force(TINY_1D="0"):
+    with _debug.force(TINY_1D="0", TINY_PK="0"):
         with pytest.raises(ValueError, match="no 1D config"):
             run(device, 40, 3072, 4096, 8, plan="1D", fid="HiFi4")
         assert run(device, 40, 3072, 4096, 8, fid="HiFi4").get("mode") == "BANDS"
-    with pytest.raises(ValueError, match="no 1D config"):
-        run(device, 40, 2048, 2048, 8, plan="1D", wdt="bf8", fid="HiFi2")  # (8-row tiles, block-float weight: BANDS)
+    with _debug.force(TINY_PK="0"):
+        with pytest.raises(ValueError, match="no 1D config"):
+            run(device, 40, 2048, 2048, 8, plan="1D", wdt="bf8", fid="HiFi2")  # (8-row tiles, block-float weight: BANDS)
+    info = run(device, 40, 2048, 2048, 8, plan="1D", wdt="bf8", fid="HiFi2")
+    assert info.get("mode") == "1D" and str(info.get("in0")) == "pk4", info
+
+
+# PK (DESIGN.md 2.102): 8 / 16-row calls computed on 32-row tiles in the 1D program: the amm in0 sender stacks 32 / th
+# pages of a K column into one 32-row tile (one read per page), the row MOP reads the stacked 8-row pages with its own SrcB
+# walk (16-row pages are the 32x32 face layout already), the writer splits each 32-row output tile back into th-row pages
+# (two half-page writes per 8-row page). TINY_PK=force takes it wherever it applies. Rows past the tensor in the last
+# 32-row tile (M not a multiple of 32) are computed on whatever the slot held and never written. Checks: accuracy against
+# torch on the device-quantized operands, th-row output tiles, the program (in0 pk4 / pk2), repeat calls bit-identical.
+def run_pk(device, M, K, N, th, **kw):
+    from ttnn._experimental.automatmul import _debug
+
+    outs = []
+    with _debug.force(TINY_PK="force"):
+        for _ in range(2):
+            info = run(device, M, K, N, th, plan="1D", ret=outs, **kw)
+    assert info.get("mode") == "1D" and not info.get("io") and str(info.get("in0")) == f"pk{32 // th}", info
+    assert torch.equal(outs[0], outs[1]), "repeated calls differ"
+    return info
+
+
+@pytest.mark.parametrize("M", [8, 16, 24, 32, 40, 56, 64, 72, 104, 128])
+@pytest.mark.parametrize("K, N", [(512, 2048), (2048, 4096), (4096, 2048)])
+def test_tiny_pk8(device, M, K, N):
+    run_pk(device, M, K, N, 8, fid="HiFi4")
+
+
+@pytest.mark.parametrize("M", [16, 32, 48, 80, 128, 256])
+@pytest.mark.parametrize("K, N", [(1024, 2048), (4096, 4096)])
+def test_tiny_pk16(device, M, K, N):
+    run_pk(device, M, K, N, 16, fid="HiFi4")
+
+
+@pytest.mark.parametrize("th, M", [(8, 40), (8, 64), (16, 48)])
+@pytest.mark.parametrize("wdt, fid, odt", [("bf8", "HiFi2", "bf16"), ("bf4", "LoFi", "bf16"), ("bf16", "HiFi4", "fp32"),
+                                           ("bf8", "HiFi4", "fp32"), ("bf16", "LoFi", "bf16")])
+def test_tiny_pk_dtypes(device, th, M, wdt, fid, odt):
+    run_pk(device, M, 3072, 4096, th, wdt=wdt, fid=fid, odt=odt)
+
+
+def test_tiny_pk_l1_input(device):
+    run_pk(device, 40, 2048, 2048, 8, fid="HiFi4", a_mem=ttnn.L1_MEMORY_CONFIG)
+
+
+def test_tiny_pk_fabric_bit(device):
+    """Under the fabric bit (NoC1 DRAM reads <= 1 KiB; amm_dram_read)."""
+    from ttnn._experimental.automatmul import _debug
+
+    with _debug.force(FABRIC_BIT="1"):
+        run_pk(device, 40, 3072, 4096, 8, fid="HiFi4")
+        run_pk(device, 48, 2048, 2048, 16, fid="HiFi4", odt="fp32")
+
+
+def test_tiny_pk_scope(device):
+    """TINY_PK=0: the th-row program as before; an L1 output keeps the th-row program (PK writes DRAM pages)."""
+    from ttnn._experimental.automatmul import _debug
+
+    with _debug.force(TINY_PK="0"):
+        info = run(device, 64, 2048, 2048, 8, plan="1D", fid="HiFi4")
+    assert info.get("mode") == "1D" and str(info.get("in0")) == "tt", info
+    with _debug.force(TINY_PK="force"):
+        torch.manual_seed(0)
+        w = ttnn.from_torch(torch.randn(2048, 2048) / 45.0, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        a = ttnn.from_torch(torch.randn(1, 1, 64, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                            tile=ttnn.Tile((8, 32)))
+        y = amm.matmul(a, w, plan="1D", memory_config=ttnn.L1_MEMORY_CONFIG, math_fidelity="HiFi4")
+        info = dict(amm.last_info(w) or {})
+        assert str(info.get("in0")) == "tt", info
+        ref = ttnn.to_torch(a).float().reshape(64, 2048) @ ttnn.to_torch(w).float()
+        assert pcc(ttnn.to_torch(y).float().reshape(64, 2048), ref) >= 0.999
+        ttnn.deallocate(y)

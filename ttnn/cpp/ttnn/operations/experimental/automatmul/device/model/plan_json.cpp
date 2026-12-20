@@ -141,7 +141,8 @@ void fields(cost1d::Geo& g, F&& fn) {
 template <class F>
 void fields(cost1d::Cfg& c, F&& fn) {
     auto& [pcn, n, bbox, ibw, sh, sw, pad, in0_amm, corner, nslot0, nslot1, Mt, Nt, place, w_interleaved, il, trb, mmb,
-           th, kt, trb8, geo, oscale, ocb, dst16, atb, bias, tra, rm, rm_wb, l1b, l1shr, l1shc, subdev, fence_early, ded, tw] = c;
+           th, kt, trb8, geo, oscale, ocb, dst16, atb, bias, tra, rm, rm_wb, l1b, l1shr, l1shc, subdev, fence_early, ded, tw,
+           pk, pk_mt, pk_pb, pk_ob] = c;
     fn("pcn", pcn);
     fn("n", n);
     fn("bbox", bbox);
@@ -179,6 +180,10 @@ void fields(cost1d::Cfg& c, F&& fn) {
     fn("fence_early", fence_early);
     fn("ded", ded);
     fn("tw", tw);  // NAT8: the weight's tile width
+    fn("pk", pk);  // PK (DESIGN.md 2.102)
+    fn("pk_mt", pk_mt);
+    fn("pk_pb", pk_pb);
+    fn("pk_ob", pk_ob);
 }
 
 template <class F>
@@ -355,8 +360,9 @@ void dec(const json& j, T& v, const std::string& at) {
         fields(v, [&j, &at](const char* n, auto& x) {
             const auto it = j.find(n);
             if (it == j.end()) {
-                // R2D5: a plan exported before BandsVariant::snd (default 0); NAT8: before Cfg::tw (32x32 tiles)
-                if (std::string_view(n) == "snd" || std::string_view(n) == "tw") {
+                // R2D5: a plan exported before BandsVariant::snd (default 0); NAT8: before Cfg::tw (32x32 tiles);
+                // PK: before Cfg::pk* (0: off)
+                if (std::string_view(n) == "snd" || std::string_view(n) == "tw" || std::string_view(n).starts_with("pk")) {
                     return;
                 }
                 bad(at + "." + n);

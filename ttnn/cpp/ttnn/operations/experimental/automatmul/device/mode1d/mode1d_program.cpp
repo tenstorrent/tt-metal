@@ -274,7 +274,10 @@ Mode1DProgram build_1d_program(
     const CallIo& io,
     const std::vector<uint32_t>& w_accessor_ct,
     const Automatmul1DProgramConfig& cfg) {
-    const uint32_t Mt = cfg.Mt, Kt = w.Kt, Nt = w.Nt, NF = w.Nt;
+    // PK (DESIGN.md 2.102): cfg.Mt counts the tensor's th-row tiles (Mtp); with cfg.pk the CBs and the compute hold
+    // ceil(Mtp / pk) 32-row tiles (Mt)
+    const uint32_t pk = cfg.pk, Mtp = cfg.Mt;
+    const uint32_t Mt = pk ? (Mtp + pk - 1) / pk : Mtp, Kt = w.Kt, Nt = w.Nt, NF = w.Nt;
     const uint32_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sub_h, sw = cfg.sub_w;
     const uint32_t nslot0 = cfg.nslot0, nslot1 = cfg.nslot1;
     TT_FATAL(!io.in_sharded && !io.out_sharded, "automatmul 1D: interleaved io only (its readers / writers walk banks)");
@@ -284,10 +287,18 @@ Mode1DProgram build_1d_program(
     // TensorAccessor; matmul_block on whole subblocks (no mm_fast.h row loop); whole 64 B pages (bf16 / fp32); no
     // SwiGLU, transpose_a, bias, row-major output (Planner::tiny1d_ok)
     const uint32_t th = io.in_tile_h;
-    TT_FATAL(th == 32 || ((th == 16 || th == 8) && !cfg.in0_amm && !cfg.ded && !hw::is_pair(epi.act) && !epi.tra &&
-                          !w.tr_tiles() && !epi.bias && !epi.rm),
-             "automatmul 1D: {}-row tiles need the tt in0 sender, no SwiGLU / transpose / bias / row-major output", th);
-    const std::optional<uint32_t> tdesc = th == 32 ? std::nullopt : std::optional<uint32_t>(th);
+    TT_FATAL(th == 32 || ((th == 16 || th == 8) && cfg.in0_amm == (pk != 0) && !cfg.ded && !hw::is_pair(epi.act) &&
+                          !epi.tra && !w.tr_tiles() && !epi.bias && !epi.rm),
+             "automatmul 1D: {}-row tiles need the tt in0 sender (PK: the amm sender), no SwiGLU / transpose / bias / "
+             "row-major output", th);
+    // PK: the amm in0 sender stacks pk th-row pages of a K column into one 32-row tile (mm2d_in0_sender.cpp
+    // AMM_IN0_PK), the compute runs the mm_fast.h row MOP on 32-row tiles (subblocks at least as wide as tall), the
+    // NoC1 writer splits each 32-row output tile back into th-row pages (amm_out_r1.h AMM_OW_PK): a DRAM output
+    TT_FATAL(pk == 0 || (th < 32 && pk == 32 / th && w.tw == 32 && sw >= sh && !io.out_l1 && !epi.ktf),
+             "automatmul 1D: PK {} needs {}-row tiles, 32x32 weight tiles, sw >= sh, a DRAM output, no column offset",
+             pk, th);
+    const std::optional<uint32_t> tdesc = (th == 32 || pk) ? std::nullopt : std::optional<uint32_t>(th);
+    const uint32_t thc = pk ? 32 : th;  // the CBs' tile rows
     // NAT8 (DESIGN §2.73): a 32x16-tile weight (w.tw 16): in1 CB pages of 32x16 tiles (DRAM-aligned, w.tb), output and
     // partials CBs in [32, 16] tiles; matmul_block (no mm_fast.h row loop); read tile by tile, no bias
     const uint32_t tw = w.tw;
@@ -295,8 +306,8 @@ Mode1DProgram build_1d_program(
     TT_FATAL(tw == 32 || (tw == 16 && th == 32 && w.il && cfg.w_interleaved && !hw::is_pair(epi.act) && !w.tr_tiles()),
              "automatmul 1D: a 32x16-tile weight is read tile by tile with 32-row activation tiles, without SwiGLU or "
              "transposed tiles");
-    const uint32_t otb = hw::out_tile_bytes(th, epi.odt, tw);
-    TT_FATAL(th == 32 || (otb % 64 == 0 && hw::dt_tile_bytes(epi.idt, th) % 64 == 0),
+    const uint32_t otb = hw::out_tile_bytes(thc, epi.odt, tw);
+    TT_FATAL(th == 32 || (hw::out_tile_bytes(th, epi.odt, tw) % 64 == 0 && hw::dt_tile_bytes(epi.idt, th) % 64 == 0),
              "automatmul 1D: {}-row tiles must be whole 64 B pages", th);
     const bool pair = hw::is_pair(epi.act);
     const uint32_t q = pair ? 2 : 1;
@@ -361,7 +372,8 @@ Mode1DProgram build_1d_program(
     const uint32_t skip_w = (sw * sh) * (pcn / sw - last_nz_sb_w) / q;
 
     // (FAB ded: n receivers, every box core a destination: the sender is outside the box)
-    std::vector<uint32_t> in0_s_ct{1, Kt, ibw, Mt * Kt, ibw, Mt, Mt * ibw, 0, 0, 0, 0, 0, nb, 1, 1, SEM_IN0_S, SEM_IN0_R,
+    // (PK: ct 5, the sender's block rows, counts th-row pages; ct 6 the CB's 32-row tiles)
+    std::vector<uint32_t> in0_s_ct{1, Kt, ibw, Mt * Kt, ibw, Mtp, Mt * ibw, 0, 0, 0, 0, 0, nb, 1, 1, SEM_IN0_S, SEM_IN0_R,
                                    ded ? n : n - 1, ded ? gx * gy : gx * gy - 1, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
     // NAT-4 transpose_a: the activation is [K, M]: tile (m, k) at page k Mt + m (the tt sender's strides swap; compute
     // transposes each tile, AMM_IN0_TR)
@@ -477,6 +489,11 @@ Mode1DProgram build_1d_program(
         if (w.out_perm && !il) {  // N14: the interleaved read comes out in natural column order
             ow_def.emplace_back("AMM_OUT_PERM_WB", std::to_string(w.out_perm));
         }
+        if (pk) {  // PK: the writer's th-row pages (amm_out_r1.h AMM_OW_PK)
+            ow_def.insert(ow_def.end(), {{"AMM_OW_PK", std::to_string(pk)},
+                                         {"AMM_OW_PKPB", std::to_string(hw::out_tile_bytes(th, epi.odt, tw))},
+                                         {"AMM_OW_PKMT", std::to_string(Mtp)}});
+        }
         if (out_posted()) {  // KRN (DESIGN.md 2.41): posted output pages, the writer's own fence (amm_ow_fence.h)
             ow_def.emplace_back("AMM_OUT_POSTED", "1");
             if (otb % 64 != 0 && debug::get_or("OW_A64", "1") != "0") {  // NAT15 (DESIGN.md 2.75): [32, 16] bf8 / bf4 pages: the fence's reads 64 B-aligned
@@ -565,7 +582,7 @@ Mode1DProgram build_1d_program(
     std::map<Core, std::vector<uint32_t>> rt_s, rt_r, rt_1;
     const auto st = noc0({gx - 1, gy - 1}), en = noc0({0, 0});
     const Core msnd = ded ? dsnd : snd;  // the multicasting core
-    rt_s[msnd] = {ded ? 0u : io.a_addr, koff, st[0], st[1], en[0], en[1], Mt, 0};
+    rt_s[msnd] = {ded ? 0u : io.a_addr, koff, st[0], st[1], en[0], en[1], Mtp, 0};  // (PK: rows in th-row pages)
     if (!ded) {
         out.io_slots.push_back({0, snd, 0, 0, 0});
     }
@@ -608,7 +625,7 @@ Mode1DProgram build_1d_program(
                                            wpad[5],     wpad[6],  wpad[7], wpad[8]};
             if (!ded && c == snd) {
                 auto& r = rt_s[c];
-                r = {io.a_addr, koff, st[0], st[1], en[0], en[1], Mt, 0};
+                r = {io.a_addr, koff, st[0], st[1], en[0], en[1], Mtp, 0};
                 r.insert(r.end(), wa.begin(), wa.end());
                 out.io_slots.push_back({0, c, 8, 2, 0});
             } else {
@@ -658,6 +675,10 @@ Mode1DProgram build_1d_program(
         }
         k.runtime_args = to_rt(rt_s);
         k.defines = {{"IN0_NSLOT", std::to_string(nslot0)}};
+        if (pk) {  // PK: th-row pages stacked into 32-row tiles (mm2d_in0_sender.cpp)
+            k.defines.emplace_back("AMM_IN0_PK", std::to_string(pk));
+            k.defines.emplace_back("AMM_IN0_PKPB", std::to_string(hw::dt_tile_bytes(epi.idt, th)));
+        }
         if (ded) {  // FAB: the multicaster writes no output
             k.defines.emplace_back("AMM_DED_SEM", std::to_string(ded_sem));
         } else {
@@ -747,8 +768,11 @@ Mode1DProgram build_1d_program(
             if (trb8) {  // BLK: the in1 block column-major and K-permuted (the reader's AMM_IN1_TRB8 placement)
                 k.defines.emplace_back("AMM_IN1_TRB8", std::to_string(trb8));
             }
-        } else if (th == 32 && tw == 32) {  // (NAT7: tiny tiles; NAT8: the row MOP is 32x32-only: matmul_block)
+        } else if (thc == 32 && tw == 32) {  // (NAT7: tiny tiles; NAT8: the row MOP is 32x32-only: matmul_block)
             k.defines.emplace_back("AMM_FAST_MM", "1");
+            if (pk == 4) {  // PK: the row MOP's SrcB walk over four stacked 8-row pages (mm_fast.h)
+                k.defines.emplace_back("AMM_IN0_PK", "4");
+            }
         }
         if (tra) {
             k.defines.emplace_back("AMM_IN0_TR", "1");  // NAT-4: the in0 transpose pass (cb 0 -> cb 10)
@@ -774,7 +798,7 @@ Mode1DProgram build_1d_program(
         pd.kernels.push_back(std::move(k));
     }
     const tt::DataFormat out_fmt = hw::dt_format(epi.odt);
-    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, th);  // the activation's dtype (NAT) and tile height (TINY10)
+    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, thc);  // the activation's dtype (NAT) and tile height (TINY10)
     pd.cbs.push_back(cb(Mt * ibw * nslot0 * in0_tb, box, 0, hw::dt_format(epi.idt), in0_tb, tdesc));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * w.tb, box, 1, weight_format(w.wdtype), w.tb, std::nullopt, tile_w));
     // (NAT19: a row-major output: CB 4 holds one subblock row, untilized into CB_RM, the block, never refilled)
@@ -784,7 +808,7 @@ Mode1DProgram build_1d_program(
     }
     // ISR-7: the partials in the Dst's format; INT: a fused bias's scratch (NAT) too (a bf16 Dst packs bf16 tiles)
     const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());
-    const uint32_t ptb = hw::part_tile_bytes(th, d32) * tw / 32;  // (NAT8: [th, tw] partials tiles)
+    const uint32_t ptb = hw::part_tile_bytes(thc, d32) * tw / 32;  // (NAT8: [th, tw] partials tiles)
     const tt::DataFormat pfmt = d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     pd.cbs.push_back(cb(Mt * pcn * ptb, box, 5, pfmt, ptb, tdesc, tile_w));
     if (tra) {  // NAT-4: the transposed in0 block

@@ -197,14 +197,17 @@ struct Automatmul1DProgramConfig {
     // FAB (DESIGN.md 2.41 item 4; planned under the fabric bit only): the dedicated in0 sender core one row below the
     // box's SE corner (in0d_rd.cpp reads the activation on NoC0, in0d_mc.cpp multicasts it on NoC1)
     bool ded = false;
+    // PK (DESIGN.md 2.102): th-row tiles (th = 32 / pk) computed on 32-row tiles: Mt counts th-row tiles (the tensor's),
+    // the CBs hold ceil(Mt / pk) 32-row tile rows; sub_h counts 32-row tiles. 0: off
+    uint32_t pk = 0;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "Mt", "pcn", "ibw", "sub_h", "sub_w", "nslot0", "nslot1", "in0_amm", "corner", "place", "east_anchor",
-        "geo_gx", "geo_gy", "phys_x", "w_interleaved", "fence_early", "ded");
+        "geo_gx", "geo_gy", "phys_x", "w_interleaved", "fence_early", "ded", "pk");
     auto attribute_values() const {
         return std::forward_as_tuple(
             Mt, pcn, ibw, sub_h, sub_w, nslot0, nslot1, in0_amm, corner, place, east_anchor, geo_gx, geo_gy, phys_x,
-            w_interleaved, fence_early, ded);
+            w_interleaved, fence_early, ded, pk);
     }
 };
 
