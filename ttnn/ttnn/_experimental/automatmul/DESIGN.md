@@ -17442,7 +17442,7 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     PK_DOOR 75 overs + 164 unmeasured; PK_D8 83 + 228; PK_NBMIN=3 83 + 147; XP_KEEP 72 + 34; all four 37 + 314. No
     variant reaches the bar on the measured moves, so none is the default (§4 TINY15-1).
 - **TINY16 (2026-12-20, same branch; tools `scratchpad/tiny16`): PK narrowed to where its compute binds; PK_DOOR and PK_D8
-  default; NAT25 merged; BANDS pack overlap. NOT merge-ready: every move measured, 0 PK overs, but 5 overs remain, all
+  default; the head's NAT25 write-request term on PK's pages; BANDS pack overlap. NOT merge-ready: every move measured, 0 PK overs, but 5 overs remain, all
   8-row th-row 1D picks (TINY14's measured four + one), see the ABBA below and section 4 TINY16-2.**
   - **Galaxy 298801 (bh-glx-110-a09u02, tree 180ef29ebe0; scratchpad/tiny16/r298801): test_automatmul_tiny 230 / 230,
     test_automatmul_1d 82 / 82; forced PK timed variants, two passes (spread <= 0.31 %).** Sustained us by pcn / ibw /
@@ -17455,7 +17455,7 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     bytes 71.3 / 33.5 MB = 2.13): the call runs at its il weight read, ~405-415 GB/s, against a price of ~455-470 GB/s
     (price / measured 0.86-0.92 there; BANDS P1c3k1 measured 451 GB/s on cell A's shape, 158.0 us). So PK's under-price in
     the N 16384 class is the 1D il read floor (not priced closer here: it is the same read in every 1D plan, §4 TINY16-1),
-    and the subblock / pair price needs no new term (NAT25's 1 x 1 HiFi form, merged below, is the pair price used).
+    and the subblock / pair price needs no new term (the head's MB-1a 1 x 1 pair: NAT25's HiFi 1 x 1 form was refuted).
   - **Rule (cost1d simulate, PK candidates; hook PK_CB=0 off, s = the sender chain only).** PK is offered only where its
     compute binds: its block t_blk >= the sender's serial chain (issue + multicast + flag; 298736: the sender-bound
     two-block cells) and >= the il read of its block (Rb / nb). PK's gain is its compute (32-row tiles); where the sender or
@@ -17483,10 +17483,13 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     K1024 N16384 p8i2 85.71 (head 104.18, tt 101.01: 0.849), both with 1D_I0ISS held. The tiny suite's PK program tests
     now force PK_CB=0 (they test the program; 299207 ran them with the scope on: 58 'no 1D config'), and the scope test
     checks the refusal (M 40 bf8 K2048 N2048: no 1D program by default, pk4 with PK_CB=0).
-  - **NAT25 merged (12767c1d38f).** Its 1 x 1 HiFi pair (max(unpack + 9, MVMUL) + call) and the DRAM output's write
-    requests in the TDP activity reach cost1d; the merge counts PK's writer requests as its th-row pages (pk_mt x Nt, two
-    writes each at th 8). It moves 81 of the 454 grid moves' new picks; the hooks 2D_P1X1=1, WREQ=0 reproduce the branch
-    before the merge bit for bit (grid 2007 picks and prices), so the ABBA times both (role pre25).
+  - **NAT25.** The head's NAT25 (15cbc2c2059: the DRAM output's write requests in the TDP activity, clk::k_wreq) counts
+    PK's writer requests as its th-row pages (pk_mt x Nt, two writes each at th 8; cost1d out_wreq_busy_1d). The branch
+    had merged NAT25's branch (12767c1d38f) before that landed, with its HiFi 1 x 1 pair (later refuted, not landed) and the
+    NAT22 / NAT23 branch content it carried; the branch was rebuilt on the head without them (history rewritten:
+    15b1837c0e4 + 15cbc2c2059 + the TINY16 commits). The ABBA trees 2c1a9497188 / 6322d8987fb carried that NAT25 pair
+    (role pre25 = hooks 2D_P1X1=1, WREQ=0: the branch without it); the final tree's moves are matched to the measured
+    configurations (pick diffs re-checked on the rebuilt tree below).
   - **BANDS: the spill window's pack overlapped (BND1's mechanism A, Galaxy 298815 zones; cost_bands C::spill_pack_win).**
     In the spill loop the pack of subblock s runs on the other Dst half while subblock s + 1's math runs: the subblock
     period is its math plus the Dst handoff C_PACK_HO 69 cycles (math -> period 348 -> 410, 1523 -> 1595, 2440 -> 2506,
