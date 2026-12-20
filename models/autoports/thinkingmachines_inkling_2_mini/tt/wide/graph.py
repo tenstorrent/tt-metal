@@ -48,6 +48,8 @@ class Workspace:
         self.byte_workspace = byte_workspace
         variant = expert_schedule(variant)
         self.w13_rows = any(key in variant and rows >= cutoff for key, cutoff in WIDE_W13_ROWS.items())
+        if "INK_SLIDING_KV" in variant:
+            variant = tuple(k for k in variant if k != "INK_SLIDING_KV")
         if "INK_KEY_GLOBAL" in variant:
             variant = tuple(k for k in variant if k != "INK_KEY_GLOBAL")
         if "INK_LOCAL_WO" in variant:

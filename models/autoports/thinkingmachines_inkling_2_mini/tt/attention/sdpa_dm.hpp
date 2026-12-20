@@ -70,7 +70,7 @@ inline void publish_partials(const Grid& grid, unsigned batch, [[maybe_unused]] 
 #ifdef INK_HEAD_SEND
     if (batch == 1) {
         // The nine metadata pages stay in the same physical slot through
-        // the final release. The writer observed them when reading V.
+        // the final release. The first partial requires this metadata.
         const auto pos = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(20).get_read_ptr());
         const bool single = split_heads(batch, full, pos);
         const unsigned split = single ? local / 3 : local;
@@ -281,6 +281,10 @@ inline void read_page_values(
 // the reader's metadata, but only unpack pops it, after consuming V.
 template <typename KV>
 inline void sdpa_values(const Grid& grid, unsigned batch, bool full, const KV& kv) {
+#ifdef INK_FUSED_SLIDING
+    // The reader publishes CB22, including the idle worker slot.
+    return;
+#endif
 #if defined(INK_PREFETCH_LOCAL) && defined(INKLING_FAST_DECODE) && !defined(INK_PAIRED_ATTN)
     if (batch == 1 && !full) {
         return;
@@ -376,8 +380,24 @@ inline void sdpa_read(
     // barrier until the first read which actually depends on that update.
     grid.await(2);
 #endif
+#ifdef INK_FUSED_SLIDING
+    DataflowBuffer sliding_k(21), sliding_v(22);
+    if (plan.count) {
+        // The first and only K/V pair on each live worker. The
+        // resident controller alias must be dead before either DMA.
+        sliding_k.reserve_back(32);
+        sliding_v.reserve_back(32);
+        constexpr unsigned route = workers + INK_FUSED_SLIDING;
+        noc_semaphore_inc(grid.remote(route, get_semaphore(0)), 1);
+        noc_semaphore_inc(grid.remote(route + 1, get_semaphore(0)), 1);
+    }
+#endif
     meta.push_back(9);
     if (!plan.count) {
+#ifdef INK_FUSED_SLIDING
+        sliding_v.reserve_back(16);
+        sliding_v.push_back(16);
+#endif
 #if defined(INK_PREFETCH_LOCAL) && defined(INKLING_FAST_DECODE) && defined(INKLING_DUAL_KV) && !defined(INK_PAIRED_ATTN)
         if (eager) {
             DataflowBuffer empty(22);
@@ -396,6 +416,31 @@ inline void sdpa_read(
         return;  // At B1, only the six dedicated workers reduce.
     }
 #endif
+#ifdef INK_FUSED_SLIDING
+    // Every local page overlaps the relative bank. Keep K and V
+    // completions on separate counters because they use different
+    // NoCs. Both are clear after the front, and reset before V
+    // release, well before the next MLP rendezvous.
+    DataflowBuffer rel(23);
+    rel.reserve_back(4);
+    for (unsigned j = 0; j < 4; ++j) {
+        int delta = static_cast<int>(pos - plan.page(0) * 128) - static_cast<int>(32 * j);
+        unsigned profile = (delta < 0 || delta > 1054) ? 1055 : delta;
+        noc_async_read(profiles.get_noc_addr(profile), rel.get_write_ptr() + j * 2048, 2048);
+    }
+    auto have_k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+    auto have_v = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    noc_semaphore_wait_min(have_k, 1);
+    noc_semaphore_set(have_k, 0);
+    sliding_k.push_back(16);
+    sliding_k.push_back(16);
+    noc_async_read_barrier();
+    rel.push_back(4);
+    noc_semaphore_wait_min(have_v, 1);
+    noc_semaphore_set(have_v, 0);
+    sliding_v.push_back(16);
+    sliding_v.push_back(16);
+#else
     auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address + 64);
     DataflowBuffer keys(21), rel(23);
     for (unsigned i = 0; i < plan.count; ++i) {
@@ -509,6 +554,7 @@ inline void sdpa_read(
         read_page_values(kv, worker, group, pos, absolute_page, p, full);
 #endif
     }
+#endif
 #ifdef INKLING_TEAM_REDUCE
     read_slices(grid, batch, full, contiguous);
 #endif

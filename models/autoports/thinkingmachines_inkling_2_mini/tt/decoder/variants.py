@@ -283,6 +283,7 @@ VARIANTS = (
     "INK_MOE_LOW_X",
     "INK_MOE_LOW_A",
     "INK_KEY_GLOBAL",
+    "INK_SLIDING_KV",
 )
 
 
@@ -347,6 +348,8 @@ ORDERED_BANKS = {"INK_ORDERED_EXPERTS_6": 6, "INK_ORDERED_EXPERTS_12": 12, "INK_
 
 def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
+    if "INK_SLIDING_KV" in variant and "INK_KEY_GLOBAL" not in variant:
+        raise ValueError("Sliding helpers extend the resident global key helper schedule")
     if "INK_KEY_GLOBAL" in variant:
         required = {
             "INK_MIXED_CACHE",

@@ -63,7 +63,11 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
     pack_reconfig_data_format(Out);
 #if defined(INK_BYTE_KV) && !defined(INK_KV_WINDOW)
     [[maybe_unused]] unsigned high = 0, low = 0;
-#ifdef INK_PIPE_BYTES
+#if defined(INK_FUSED_SLIDING)
+    // Both terms are already expanded. Retain the original UNPACK
+    // and PACK address handshakes and 32-tile ready condition.
+    constexpr bool stage_codes = false;
+#elif defined(INK_PIPE_BYTES)
 #if defined(INK_HEAD_CACHE) || defined(INK_CACHE_PLANES)
     constexpr bool stage_codes = K == 4 && !Transpose;
 #else
@@ -82,7 +86,9 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
             low -= layout.fifo_size << 4;
         }
         if constexpr (!stage_codes) {
-#ifdef INK_FUSED_KEY_HELPER
+#if defined(INK_FUSED_SLIDING)
+            static_assert(B == 21 || B == 22);
+#elif defined(INK_FUSED_KEY_HELPER)
             // CB21 arrived fully expanded. Preserve all address handshakes.
             if constexpr (B != 21) {
                 expand_page(reinterpret_cast<const uint16_t*>(high), reinterpret_cast<uint16_t*>(low));

@@ -35,6 +35,7 @@ def buffers(
     fold=False,
     expert_rows=False,
     key_scope=None,
+    sliding=False,
 ):
     if stripe:
         from ..stripe.program import buffers as front_buffers
@@ -70,6 +71,13 @@ def buffers(
     if tiny_heads:
         options.update(low_gate=True, tiny_heads=True, cache_heads=cache_heads, prefetch_heads=prefetch_heads)
     attention = attention_buffers(cores, fixed=fixed, **options)
+    if sliding:
+        if expert_rows or not (resident and key_scope is not None and float_ring and paired):
+            raise ValueError("Sliding helpers require the resident B1 value and prologue buffers")
+        # CB21 is shared below. The same addresses for CB22 and CB26
+        # let each helper write V and read the current prologue output.
+        attention[2] = buffer(key_scope, 22, ttnn.bfloat16, 32)
+        attention[5] = buffer(key_scope, 26, ttnn.bfloat16, 9)
     if expert_rows:
         # SDPA has released CB22 before the expert exchange starts.
         # Keep two 9-tile rows available while CB60 reuses CB3.
@@ -157,6 +165,9 @@ def descriptor(
     fabric, visit, weights, states, prior, positions, pages, cache, residual, output, *, chunk, stats=None, variant=()
 ):
     variant = expert_schedule(variant)
+    sliding_requested = "INK_SLIDING_KV" in variant
+    if sliding_requested:
+        variant = tuple(k for k in variant if k != "INK_SLIDING_KV")
     key_requested = "INK_KEY_GLOBAL" in variant
     if key_requested:
         variant = tuple(k for k in variant if k != "INK_KEY_GLOBAL")
@@ -432,6 +443,14 @@ def descriptor(
             None,
             extra_buffers,
         )
+    sliding = sliding_requested and not full and batch == 1 and paired and not chunk and "INK_BYTE_KV" in variant
+    if sliding:
+        from ..attention.sliding import sliding_setup
+
+        compute_flags.append(("INK_FUSED_SLIDING", str(len(read_args))))
+        key_scope, page_routes, helpers = sliding_setup(
+            fabric.mesh, cores, xy, compute_flags, positions, pages, kv, extra_buffers
+        )
     flags = compute_flags.copy()
     if stats is not None:
         flags.append(("INK_PROFILE", "1"))
@@ -446,7 +465,10 @@ def descriptor(
     def kernels(rank):
         common = [(c, [*args, *fabric.worker_args(rank, i), *xy]) for i, (c, args) in enumerate(cargs)]
         requests = [(c, [*a, *read_args]) for c, a in common]
-        if helpers:
+        if sliding:
+            for i, (_, args) in enumerate(requests):
+                args.extend(page_routes.get(i, (0, 0)))
+        elif helpers:
             for i, (_, args) in enumerate(requests):
                 args.append(helper_xy[(i // 32) * 16 + i % 16] if i < 64 else 0)
         return [
@@ -492,6 +514,7 @@ def descriptor(
             fold=fold,
             expert_rows=expert_rows,
             key_scope=key_scope,
+            sliding=sliding,
         )
         + extra_buffers,
         sem,

@@ -1,4 +1,4 @@
-Current item: verify partial prefill widths with 15-row slots | started 2026-12-20 13:43:06 UTC | next: time B1 expert activation publication | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
+Current item: stage the sliding attention probe alongside the partial row checks | started 2026-12-20 13:43:30 UTC | next: B1 activation publication and sliding measurements | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2915,3 +2915,9 @@ Each chip has 72 producers of W2 activation stripes, 72 consumers, 288 reads per
 | All four | −477.9 | −1,157.2 |
 
 The original 2,048-row median was 13.242 ms. The best result, 12.859 ms, came from avoiding a sixth triple. Its W2 interval fell from 5.045 to 4.673 ms even as nominal block count rose from 64.5 to 70. Bursts alone raised the W2 interval to 6.832 ms. Their extra wait and strided unpack hurt. The slot gain would save .144 s over 384 calls if representative, under .8% of 32K and far below the original 1.03 s estimate. Verify 513, 1,023 and 2,047 rows on both signs before concluding.
+
+### B1 sliding attention test
+
+The [32K phase estimate](#next-bounds-for-b1-at-32k) identified .580 ms in 20 compact sliding visits. A 1,024-token window covers at most nine pages per KV head. Use 18 K and 18 V helpers to read the previous rows and expand the compressed pages alongside the front end. Skip the current row and patch it from the corresponding prologue output after publication. New traffic per visit is at most 2.25 MiB of local NoC writes and 2,304 bytes of DRAM metadata. The 1.77 MB of page reads per rank already cost at least 3.46 µs at 512 GB/s. Allowing 8–14 µs of extra exposed communication and setup against the 29.02 µs opportunity gives .30–.42 ms estimated gain per step, or 38.2–38.5% at B1 32K. This is an opt-in experiment on the compact sliding path only. Global attention, other widths, prefill and serving flags stay fixed.
+
+Offline design estimate .30 h plus up to 1.50 h implementation, actual .22 h. Checked 824 unaffected descriptors, 40 normal or profiled changed descriptors and the page and row offsets through the maximum context, and linked 19 images. Allow .20 h integration plus control and trial with shared, private, restored, width and exact suffix checks. Reject any bit change against the saved 70c002d4a37 logits.
