@@ -5349,13 +5349,13 @@ def test_conv2d_replicate_pad_kernel_equals_stride(device, torch_tensor_map, ker
 
 # Kernel-stride folding pads with zeros, so forcing it with replicate padding is an error.
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
-def test_conv2d_replicate_pad_forced_folding_raises(device):
+def test_conv2d_replicate_pad_forced_folding_raises(device, expect_error):
     tt_input_tensor = ttnn.from_torch(torch.randn((1, 32, 32, 32), dtype=torch.bfloat16), ttnn.bfloat16)
     tt_weight_tensor = ttnn.from_torch(torch.randn((32, 32, 2, 2), dtype=torch.bfloat16), ttnn.bfloat16)
     conv_config = ttnn.Conv2dConfig(
         weights_dtype=ttnn.bfloat16, padding_mode=ttnn.PaddingMode.Replicate, enable_kernel_stride_folding=True
     )
-    with pytest.raises(RuntimeError, match="doesn't support padding_mode Replicate"):
+    with expect_error(RuntimeError, "doesn't support padding_mode Replicate"):
         ttnn.conv2d(
             input_tensor=tt_input_tensor,
             weight_tensor=tt_weight_tensor,
