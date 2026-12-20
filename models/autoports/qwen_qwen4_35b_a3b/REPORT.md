@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: long eval deepswe113 (conc 5, root 9374bd2b5c1, 262144, buckets 1,8,32; adapter) | started 2026-12-19T07:04Z | next: REPORT consolidation; after the evals, B=2 bucket with QSA_AOFF and further decode speed | decode DRAM util @ b1/32K: 0.361 (11.42 ms)
+**Status:** current: final validation of the release HEAD (MOE_RT_STATIC on) + REPORT consolidation | started 2026-12-20T01:05Z | next: budget ends 04:46Z | decode DRAM util @ b1/32K: 0.361 (11.42 ms)
 
 (Full report is filled in as the run progresses; outcome sections below are current, running notes at the end.)
 
@@ -56,8 +56,10 @@ was built and is off: less precise than the op chain, see notes 21:59Z / 23:45Z)
   COMPLETE). Cold TTFT 2048 → 0.75 s, 8192 → 2.77 s, 100K → 62.4 s; cached resume at 99.7K → 0.54 s.
 - During evals: gpqa10 553 s wall, 98.2 tok/s aggregate, 0 preemptions. deepswe-short 1768 s, 74 tok/s aggregate
   (conc 2). gpqa198 8185 s, 250 tok/s mean, ≈700 tok/s while 32 ran; 50 preemptions, ≈9.5 % of wall in recompute.
-  deepswe113: running.
-- Share of decode steps sampled on the host: **0** in every eval (gpqa10, deepswe-short, gpqa198); host sampling only when
+  deepswe113: 17.47 h harness wall (12 h + 5.47 h, two jobs around the API tests), conc 5, 6.35M output tokens =
+  101 tok/s; 457.2M prompt tokens, 91.0 % from the prefix cache; **prefill 41.1M new tokens in 8.76 h = 50 % of wall**
+  (~1.3K tok/s at 50–190K context); 7 preemptions, recompute negligible; 1.54M decode steps.
+- Share of decode steps sampled on the host: **0** in every eval (gpqa10, deepswe-short, gpqa198, deepswe113); host sampling only when
   a request asks for logprobs (~33 ms/step, no overlap).
 
 ## 4. Accuracy vs fp32 (CPU fp32 reference of the checkpoint; KL of next-token distributions, top-1 agreement)
@@ -82,7 +84,22 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
 | gpqa10 (short) | 10 / 10 | 72–100 % | — | 553 s wall |
 | deepswe-short | **2 / 2** at 122880 (an earlier 0/2 was the 65536 context cap) | 34–100 % | — | 1768 s wall, 74 tok/s aggregate |
 | gpqa198 (long) | **87.9 % (174 / 198)** | 82.6–91.7 % | 86.9 | +1.0, inside the interval; 8185 s wall, 250 tok/s mean (≈700 at 32 running), 50 preemptions |
-| deepswe113 (long) | running (conc 5, from 07:04Z) | | 61.8 | |
+| deepswe113 (long) | **50.4 % (57 / 113)**, audited = raw | 41.4–59.5 % | 61.8 | −11.4, below the interval; 14 TimeExceeded (2 passed), 0 infra, 0 cap hits; by language go 20/34, python 18/34, typescript 17/35, javascript 1/5, rust 1/5 |
+
+**deepswe113 vs the card: the differences.**
+- **Agent wall-time limit vs our serving speed (the main one).** 14 tasks hit the harness's per-task time limit; in
+  each, 68–100 % (median 98 %) of the agent's time was waiting on our server, contexts reached 78–172K, and the last
+  calls (11 checked) were still editing or testing, not looping. With 5 agents on one p300 card, each waits behind
+  the others' long-context prefill (half of the device time). On faster serving most of these would have finished; if
+  half of the 12 failed ones then passed at the run's rate, the score would be ≈55 %, still below 61.8.
+- Harness: the card does not state agent, turn limit or network; we used mini-swe-agent defaults (open network,
+  fetched-fix audit clean: no git fetch/pull/clone, curl or wget; 5 `git log --all`, none found the fix).
+- Context 262144 (card model: 1M native); the largest call was 188.5K, so the cap did not bind.
+- One sample per task; the card's number of attempts is not stated. Interval ±9 points.
+- MOE_RT_STATIC was off (release default now on): summation order only.
+- Accuracy vs fp32 on the served path is within bounds at 100K (section 4), and gpqa198 matches the card, so the
+  gap is not attributed to the port's numerics; an fp32 replay of failed trajectories (accuracy skill) was not run
+  (CPU hours per long trajectory; not done).
 
 ## API parameter tests: **22 / 22 pass** with the batch-invariant MoE map (MOE_RT_STATIC, default on for B > 1 since the evals)
 - tt-inference-server 024254b suite on root 9374bd2b5c1 + MOE_RT_STATIC=1 (262144, buckets 1,8,32): 22/22, and
@@ -788,3 +805,5 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   agents sharing one server, each agent waits behind the others' prefill, which is why the time-limited tasks spent
   84–100 % of their wall waiting on the server. **Prefill at long context, not decode, is the main lever on SWE wall
   time** (a 2× faster prefill ≈ −3 h of 12); listed under not done.
+- 00:58Z deepswe113 finished: 50.4 % (57/113), Wilson 41.4–59.5, card 61.8 (SERVING_NOTES 7.18). 14 TimeExceeded,
+  all mostly waiting on the server and still progressing; prefill was 50 % of the device time.
