@@ -195,6 +195,7 @@ void syncDeviceHost(
         writeTimes[i] = (TracyGetCpuTime() - writeStart);
 
         const auto deadline = std::chrono::steady_clock::now() + sample_timeout;
+        auto poll_interval = std::chrono::microseconds(100);
         uint32_t control_word;
         do {
             cluster.read_reg(&control_word, target, control_addr);
@@ -203,10 +204,15 @@ void syncDeviceHost(
             }
             TT_FATAL(
                 std::chrono::steady_clock::now() < deadline,
-                "Profiler sync timed out waiting for device {} to consume sample {}",
+                "Profiler sync timed out after {} s waiting for device {} core {} to consume sample {} (control word {})",
+                sample_timeout.count(),
                 device_id,
-                i);
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
+                core.str(),
+                i,
+                control_word);
+            std::this_thread::sleep_for(poll_interval);
+            // Back off so that a slow device is not flooded with register reads
+            poll_interval = std::min(poll_interval * 2, std::chrono::microseconds(5000));
         } while (true);
     }
     tt_metal::slow_dispatch::WaitProgramDone(*device, sync_program);
