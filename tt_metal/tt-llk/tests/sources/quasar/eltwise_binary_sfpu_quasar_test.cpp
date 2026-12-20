@@ -78,8 +78,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_passes      = LOOP_FACTOR * num_blocks;
     // Unpack-to-dest only: operands in different L1 formats come from separate buffers (runtime, for RUNTIME_FORMATS).
     const bool split_operands = formats.unpack_B_src != formats.unpack_A_src;
-    // The tile's TensorShape, which the buffer descriptor takes. The unpack and pack calls take the compile-time
-    // default for a 32x32 tile, so its loops build as before.
+    // The TensorShape of the tile, which the buffer descriptor takes. A 32x32 tile passes the compile-time default
+    // to the unpack calls, so their loop bounds stay compile-time constants.
     const ckernel::TensorShape runtime_tile_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
     const ckernel::TensorShape& tile_shape =
         SFPU_DST_TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32 ? ckernel::DEFAULT_TENSOR_SHAPE : runtime_tile_shape;
@@ -347,8 +347,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t SRC1_TILE_IDX   = params.SRC1_TILE_IDX;
 #endif
     const std::uint32_t num_blocks = dest_section_count(TILE_CNT, binary_sfpu_tiles_per_block(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX));
-    // The tile's TensorShape, which the buffer descriptor takes. The unpack and pack calls take the compile-time
-    // default for a 32x32 tile, so its loops build as before.
+    // The TensorShape of the tile, which the buffer descriptor takes. A 32x32 tile passes the compile-time default
+    // to the pack calls, so their loop bounds stay compile-time constants.
     const ckernel::TensorShape runtime_tile_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
     const ckernel::TensorShape& tile_shape =
         SFPU_DST_TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32 ? ckernel::DEFAULT_TENSOR_SHAPE : runtime_tile_shape;

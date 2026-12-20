@@ -136,6 +136,9 @@ def test_perf_eltwise_binary_sfpu_bf16_rne_quasar(
     )
 
 
+# These ids time calculate_sfpu_binary, the functor add_binary_tile and mul_binary_tile call, at the narrow tile's
+# Dest stride under VectorMode None (one SFPU face). add_binary_tile and mul_binary_tile take no tile shape, so on a
+# narrow tile they use the 32x32 stride and default to RC (four faces): the cost the 32x32 ids measure.
 _TILE_SIZE_PERF_SWEEP = {
     **_func.TILE_SIZE_SWEEP,
     "tile_dimensions": select_perf_tile_sizes(_func.TILE_SIZE_SWEEP["tile_dimensions"]),
