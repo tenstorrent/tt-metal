@@ -96,6 +96,22 @@ class ServingDefaults(unittest.TestCase):
             with self.assertRaises(ValueError):
                 visit_schedule(tuple(k for k in selected if k != required), 0)
 
+    def test_single_row_controls(self):
+        flag = "INK_FOLD_SEND_B1"
+        self.assertNotIn(flag, SERVING_VARIANT)
+        self.assertNotIn("INK_SLIDING_KV", SERVING_VARIANT)
+        with self.assertRaises(ValueError):
+            schedule((flag,), 1)
+        with self.assertRaises(ValueError):
+            schedule(("INK_SLIDING_KV",), 1)
+        for rows in BUCKETS:
+            base = schedule(SERVING_VARIANT, rows)
+            trial = schedule((*SERVING_VARIANT, flag), rows)
+            self.assertEqual(flag in trial, rows == 1)
+            self.assertEqual(tuple(k for k in trial if k != flag), base)
+            count = sum("INK_MOE_FOLD" in visit_schedule(trial, i) for i in range(VISIT_COUNT))
+            self.assertEqual(count, 24)
+
     def test_scheduled_layout(self):
         flags = SERVING_VARIANT
         self.assertEqual(len(set(flags)), len(flags))

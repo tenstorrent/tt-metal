@@ -284,6 +284,7 @@ VARIANTS = (
     "INK_MOE_LOW_A",
     "INK_KEY_GLOBAL",
     "INK_SLIDING_KV",
+    "INK_FOLD_SEND_B1",
 )
 
 
@@ -348,6 +349,11 @@ ORDERED_BANKS = {"INK_ORDERED_EXPERTS_6": 6, "INK_ORDERED_EXPERTS_12": 12, "INK_
 
 def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
+    if "INK_FOLD_SEND_B1" in variant:
+        if not {"INK_MOE_FOLD", "INK_MOE_SINGLE", "INK_MOE_GROUP", "INK_MOE_ROUTE", "INK_MOE_BLOCK"}.issubset(variant):
+            raise ValueError("Compact activation sends require single-token folded experts")
+        if rows != 1:
+            variant = tuple(k for k in variant if k != "INK_FOLD_SEND_B1")
     if "INK_SLIDING_KV" in variant and "INK_KEY_GLOBAL" not in variant:
         raise ValueError("Sliding helpers extend the resident global key helper schedule")
     if "INK_KEY_GLOBAL" in variant:

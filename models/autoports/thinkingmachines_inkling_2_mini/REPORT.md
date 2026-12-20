@@ -1,4 +1,4 @@
-Current item: establish an explicit-flag 32K control for attention and expert traffic | started 2026-12-20 13:46:09 UTC | next: time spare-worker sliding attention | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
+Current item: measure control and integrate the compact folded unicast probe | started 2026-12-20 13:46:38 UTC | next: compare sliding and expert options to the control | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2929,3 +2929,5 @@ Visit 0 folded outputs all passed on 9062f94ffed (.0047 h). A split multicast to
 **Activation result.** At 9062f94ffed all 95 timing cases across visits 0, 5, 18, 23 and 47 passed rank and routing checks. Two device runs totaled .028 h. Multicast contended heavily. Median folded stage 535.65 µs with four raw fragments, 167.90 µs with one expanded and 280.69 µs with two expanded, vs 102.72 µs original. Ordered 578.12 µs raw vs 121.98 µs. Ordinary 523.46 µs vs 92.78 µs. Time to the folded prefix rose from 76.48 to 506.32 µs for raw multicast. Reject. The existing compact unicast control ONE_SEND gave 85.46 µs stage and 137.21 µs total vs 102.72 and 153.84. This predicts .414 ms savings on 24 folded visits at the target, with the same arithmetic. CACHE_LINE offered .040 ms across 12 ordered visits, PUSH .063 ms on 12 ordinary visits. Concentrate on the larger folded opportunity.
 
 Run the same command for all 32K comparisons with the explicit serving variants, 1M pool and the 70c002d4a37 adapter scores. First the unmodified schedule at e387119dc87, using the 128 MiB benchmark trace reserve. The serving launcher reserves 192 MiB for additional traces.
+
+**Unicast integration bound.** Use the 800-byte direct publication from the isolated expert test only for folded B1, a single wave. The 24 × 17.26 µs opportunity would bring 15.750 ms to 15.336 ms or 38.51% at fixed traffic. A combined measurement with sliding attention is useful only after both individual candidates agree bit for bit. Estimated .10 h integration and .14 h device validation per change.

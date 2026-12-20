@@ -165,6 +165,9 @@ def descriptor(
     fabric, visit, weights, states, prior, positions, pages, cache, residual, output, *, chunk, stats=None, variant=()
 ):
     variant = expert_schedule(variant)
+    compact_send = "INK_FOLD_SEND_B1" in variant
+    if compact_send:
+        variant = tuple(k for k in variant if k != "INK_FOLD_SEND_B1")
     sliding_requested = "INK_SLIDING_KV" in variant
     if sliding_requested:
         variant = tuple(k for k in variant if k != "INK_SLIDING_KV")
@@ -415,7 +418,9 @@ def descriptor(
         compute_flags.append(("INK_MOE_OUTER", "1"))
     if fold:
         compute_flags.append(("INK_MOE_FOLD_PAIR", "1"))
-        if batch > 1 or "INK_MOE_ALL_ACT" in variant:
+        if compact_send and batch == 1 and not chunk:
+            compute_flags.extend((("INK_MOE_FOLD_ACT", "1"), ("INK_MOE_FOLD_ONE", "1"), ("INK_MOE_ONE_SEND", "1")))
+        elif batch > 1 or "INK_MOE_ALL_ACT" in variant:
             compute_flags.append(("INK_MOE_FOLD_ACT", "1"))
     if dual:
         compute_flags.append(("INK_MOE_WRITER_ROWS", "3"))
