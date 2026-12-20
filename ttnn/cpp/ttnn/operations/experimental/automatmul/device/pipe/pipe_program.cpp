@@ -259,7 +259,7 @@ PipePlan plan_pipe(const PipeShape& s) {
         // neighbour's poll seeing it; R - 1 steps carry every shard everywhere. Ring order: step s's shard is compute's
         // block s; K order: ring core 1 gets shard 0 (its first block) last, after R - 1 steps, and then computes the
         // layer. Hook PIPE_RING=1 (forced) / 0 (never).
-        if (s.force_ring == 1 && s.R >= 2) {
+        if ((s.force_ring == 1 || s.force_rko == 1) && s.R >= 2) {
             const double pkts_r = std::ceil(shard_b / noc::PKT_MAX);
             const double step_r = shard_b / noc::LINK_B + pkts_r + noc::lat_oneway(1.0) + noc::C_ATOM_ISS +
                                   cost::C::C_CRED_SEEN;
@@ -269,6 +269,13 @@ PipePlan plan_pipe(const PipeShape& s) {
             p.in0_pace = 0;
             in0_cyc = g_ring;
             res_cyc = s.ring_order ? std::max(rt + comp, g_ring + c_block) + pack : g_ring + comp + pack;
+            // (PIPE_RKO: K-order arrival in ring order: compute follows the ring's steps, its own block first, and the
+            // layer goes back at the end)
+            if (s.force_rko == 1 && !s.ring_order && s.ring_blocks >= s.NB && p.spill == 0) {
+                p.in1_rko = 1;
+                p.win = s.NB;
+                res_cyc = std::max(rt + comp, g_ring + c_block) + pack;
+            }
         }
     } else if (s.in0_stream) {
         // GCB4 streamed activation (M x K over L1): every worker reads all NB blocks itself, one at a time into a
