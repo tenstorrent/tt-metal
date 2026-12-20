@@ -191,6 +191,10 @@ ones this package applies (the ops' arguments):
                       every core (no per-block rotation; amm_rm.h AMM_RM_NOROT): the probe's A / B only
   RM_LINK=0           C++ (NAT22, DESIGN.md 2.99): a 2D row-major output's NoC1 writers priced without their busiest
                       link (cost2d::rm_link_cycles): the A / B against the picks priced before it
+  2D_ILREQ=0          C++ (NAT23, DESIGN.md 2.99.3): a 2D weight read tile by tile (il, natural-order natw) priced with
+                      the strip request chain (C_REQ1_ALONE per request) instead of its issue chain (A / B only)
+  2D_RMU=A:B          C++ (NAT23 probe, DESIGN.md 2.99.3): a 2D row-major output's untilize per subblock row priced as A
+                      + B cycles per tile instead of the BANDS-measured RM_U_* constants (A / B only)
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)
@@ -254,7 +258,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
                    "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_NOBLKZ", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
-                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "RM_LINK", "CCL_TR", "CCL_PLRD", "CCL_M1R"})
+                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "RM_LINK", "2D_ILREQ", "2D_RMU", "CCL_TR", "CCL_PLRD", "CCL_M1R"})
 
 
 def _check(names, where):
