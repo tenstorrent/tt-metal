@@ -63,6 +63,7 @@ from .sfpu_dispatch_constants import (
     DROPOUT_SEED,
     RELU_MAX_THRESHOLD,
 )
+from .tile_shape import construct_tile_shape
 
 
 def fp32_bits(value: float) -> int:
@@ -1604,8 +1605,7 @@ class SFPU_DST_TILE_SHAPE(TemplateParameter):
     sfpu_dst_tile_dims: tuple = (32, 32)
 
     def convert_to_cpp(self) -> str:
-        rows, cols = self.sfpu_dst_tile_dims
-        return f"constexpr auto SFPU_DST_TILE_SHAPE = ckernel::trisc::DstTileShape::Tile32x{rows * cols // 32};"
+        return f"constexpr auto SFPU_DST_TILE_SHAPE = {construct_tile_shape(self.sfpu_dst_tile_dims).dst_tile_shape};"
 
 
 @dataclass

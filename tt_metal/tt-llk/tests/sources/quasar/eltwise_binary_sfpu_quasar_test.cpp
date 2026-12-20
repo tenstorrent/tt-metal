@@ -6,7 +6,8 @@
 //   buffer_A[i] -> Dest[i]; SFPU writes the result to Dest[DST_TILE_IDX];
 //   PACK reads Dest[DST_TILE_IDX] (one tile).
 // For max/min the convention is in0=Dest[0], in1=Dest[1], out=Dest[2].
-// VECTOR_MODE picks the faces max/min cover; the faces they skip keep what Dest held. Other ops ignore it.
+// VECTOR_MODE picks the faces max/min cover; the faces they skip keep what Dest held. A tile narrower than
+// 32x32 is one SFPU face, so ADD/MUL on it need VECTOR_MODE None. Other 32x32 ops ignore it.
 //
 // With operand B in its own L1 format (unpack_to_dest only), buffer_A holds one src0 tile and
 // buffer_B one src1 tile per block, each unpacked with its own format (UInt8 bytes beside fp32 scales).
@@ -198,8 +199,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     static_assert(VECTOR_MODE == VectorMode::RC || BCAST_DIM == BroadcastType::NONE, "VECTOR_MODE other than RC is swept only without broadcast");
     static_assert(
         VECTOR_MODE == VectorMode::RC || test_utils::quasar_binary_op_is_max_min(SFPU_BINARY_OPERATION) ||
-            SFPU_DST_TILE_SHAPE != ckernel::trisc::DstTileShape::Tile32x32,
-        "VECTOR_MODE other than RC is swept only for max/min and for tiles narrower than 32x32");
+            (VECTOR_MODE == VectorMode::None && SFPU_DST_TILE_SHAPE != ckernel::trisc::DstTileShape::Tile32x32),
+        "VECTOR_MODE other than RC is swept only for max/min and as None for tiles narrower than 32x32");
+    // A narrow tile is one SFPU face: R, C or RC would walk 16-row faces past it into the neighbouring Dest tiles.
+    static_assert(
+        SFPU_DST_TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32 || VECTOR_MODE == VectorMode::None,
+        "tiles narrower than 32x32 run with VECTOR_MODE None");
     static_assert(
         SFPU_DST_TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32 || (!unpack_to_dest && BCAST_DIM == BroadcastType::NONE),
         "tiles narrower than 32x32 run on the FPU datacopy path without broadcast");
