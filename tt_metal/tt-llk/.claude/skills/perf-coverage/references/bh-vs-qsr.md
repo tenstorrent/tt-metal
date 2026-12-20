@@ -27,7 +27,7 @@ perf-only `_PERF_AXES`, and the C++ `BinaryOp` or kernel path.
 | Class | Examples | Action |
 |---|---|---|
 | Name pairing | One QSR perf versus six functional names | Split wrappers |
-| Axis packaging | `formats_dest_acc` versus `formats` + `dest_acc`; tuple `binary_op_mathop_approx` versus `mathop` + `approx_mode` | Unbundle to BH names |
+| Axis packaging | Done for SFPU: Quasar's bundled `formats_dest_acc` and tuple `binary_op_mathop_approx` are now flat `formats` + `dest_acc` + `unpack_to_dest` and `mathop` + `approx_mode` | Keep new Quasar axes on BH names; unbundle any new bundle |
 | Enum alias | QSR `SfpuElwmulInt` versus BH `SfpuMulInt32` | Sweep `SfpuMulInt32` on both; `MATH_OP` maps the Int32 members to the Quasar `BinaryOp` enumerators |
 | Real ISA | the Quasar int sweep has no shifts; BH int SUB; BH `bcast_dim` | Keep the difference |
 | Family split | BH `div`/`atan2` are separate tests; QSR lumps them into `float` | Split QSR only if the kernel exists; do not invent BH families |
