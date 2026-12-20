@@ -130,6 +130,7 @@ class PreviewAttention(Module):
         )
         self.single_k_chunk = 0  # low precision: one Q chunk per core where possible, with this K chunk
         self.kv_bf8 = False  # low precision: K / V in bfloat8_b
+        self.matmul_row_sums = False  # low precision: the softmax row sums on the math thread (score bound only)
         self._sdpa_configs: dict[int, tuple] = {}  # local rows -> (program config, ccl offset)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -185,6 +186,7 @@ class PreviewAttention(Module):
             pc.score_bound = self.score_bound
             pc.interleave_pv = fixed  # byte-identical; the exp overlaps P@V
             pc.stream_scores = fixed  # byte-identical; a few score row groups in L1 instead of the Q chunk
+            pc.matmul_row_sums = fixed and self.matmul_row_sums  # LP: frees the pack thread, which bounds LoFi
             self._sdpa_configs[rows] = (pc, offset)
         return self._sdpa_configs[rows]
 
@@ -293,10 +295,12 @@ class PreviewLayer(Module):
     Sinkhorn (mhc_mix_sk), the sublayer, and the post mix, which also makes the next sublayer's statistics.
     fuse_pre_norm: the sublayer's pre-norm inside the pre-mix op (mhc_mix_norm, the norm's exact arithmetic);
     fuse_boundary (with it): post mix to the next sublayer's normed input as one op (mhc_boundary) where the
-    statistics take the deferred path (one-modality mHC norm)."""
+    statistics take the deferred path (one-modality mHC norm), with fuse_mm_boundary also before the multi-modality
+    layers' sublayers (the projection's modality blocks selected inside it)."""
 
     fuse_pre_norm = True
     fuse_boundary = True
+    fuse_mm_boundary = True
 
     def __init__(self, layout: MeshLayout, layer_idx: int):
         super().__init__()
@@ -407,9 +411,8 @@ class PreviewLayer(Module):
               masks=None, hc: ttnn.Tensor | None = None) -> ttnn.Tensor:  # fmt: skip
         """s'_i = sum_j h_res_ij s_j + h_post_i * out; returns bf16 [1, 1, R, 12288]. Also leaves the statistics of s'
         for the next sublayer's _coefs (this layer's MLP after attention, the next layer's attention after the MLP);
-        with fuse_boundary on the deferred path the next sublayer's normed input, h_pre | h_post and h_res instead
-        (mhc_boundary + mhc_sinkhorn; `masks`: the rows' modality masks for its pre-norm; `hc`: h_res / h_post as
-        compact tiles if the previous boundary made them)."""
+        with fuse_boundary (on the deferred path, or fuse_mm_boundary) the next sublayer's normed input, h_pre | h_post
+        and h_res instead (mhc_boundary + mhc_sinkhorn; `masks`: the rows' modality masks for its pre-norm and mHC norm; `hc`: h_res / h_post as compact tiles if the previous boundary made them)."""
         n, y = MHC_STREAMS, to_bf16(out)
         layer = self if where == "attn" else (self.next_layer[0] if self.next_layer else None)
         if layer is None:
@@ -417,9 +420,10 @@ class PreviewLayer(Module):
         nxt = "mlp" if where == "attn" else "attn"
         phi = layer.mhc_phi_fused_mlp if where == "attn" else layer.mhc_phi_fused_attn
         defer = layer.mhc_norm.num_modality == 1  # the finish op inside the next coefficient pass
-        if defer and self.fuse_pre_norm and self.fuse_boundary:
-            nrm = (layer.mlp if nxt == "mlp" else layer.attention).pre_norm
+        nrm = (layer.mlp if nxt == "mlp" else layer.attention).pre_norm
+        if self.fuse_pre_norm and self.fuse_boundary and (defer or self.fuse_mm_boundary):
             nm = nrm.num_modality
+            assert defer or nm == layer.mhc_norm.num_modality, (nm, layer.mhc_norm.num_modality)
             if hc is None:
                 hc = mhc_compact(h_res, hp, post_off=n)
             codes = _row_codes(list(masks)[:nm]) if nm > 1 else None
@@ -928,8 +932,9 @@ class Magi2PreviewTransformer(Module):
     def set_low_precision(self) -> None:
         """The lossy low-precision configuration: bf16 linears' weights in bfloat8_b (HiFi2, fp32 accumulation; the
         MoE split linear on HiFi2 too); the routed experts' own configuration (CoreMultiHeadMoE.set_low_precision);
-        the pre-norms as the fused op below BIG_ROWS rows; ring attention at LoFi with bf8 K / V and one Q chunk per
-        core where possible. Router, mHC, q / k norms, RoPE and adapters stay as they are."""
+        the pre-norms as the fused op below BIG_ROWS rows; ring attention at LoFi with bf8 K / V, one Q chunk per
+        core where possible and the row sums on the math thread. Router, mHC, q / k norms, RoPE and adapters stay as
+        they are."""
         dev = self.layout.mesh_device
         self.release_trace()
         linear = ttnn.init_device_compute_kernel_config(
@@ -951,6 +956,7 @@ class Magi2PreviewTransformer(Module):
                 mod.lp_fused = True
             elif isinstance(mod, PreviewAttention):
                 mod.sdpa_compute, mod.kv_bf8, mod.single_k_chunk = sdpa, True, SDPA_K_CHUNK
+                mod.matmul_row_sums = True
                 mod._sdpa_configs = {}
         logger.info("preview DiT: low-precision configuration")
 

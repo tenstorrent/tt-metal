@@ -485,6 +485,15 @@ constexpr bool kSdpaFixedMaxInterleave = kSdpaFixedMax;
 constexpr bool kSdpaFixedMaxInterleave = false;
 #endif
 
+// SDPAProgramConfig::matmul_row_sums: each P@V row group's row sums come from P x the column of ones (cb_col_identity)
+// on the math thread, next to its P@V, instead of L1-accumulated packs of every exp tile on the pack thread.
+#ifdef SDPA_FIXED_MAX_MM_SUMS
+constexpr bool kSdpaFixedMaxMatmulSums = kSdpaFixedMax;
+#else
+constexpr bool kSdpaFixedMaxMatmulSums = false;
+#endif
+constexpr bool kSdpaFixedMaxPackSums = !kSdpaFixedMaxMatmulSums;
+
 // SDPAProgramConfig::stream_scores (with interleave_pv): the score block is a FIFO of Q@K^T rows that each P@V row
 // group pops, so cb_qkt_im holds a few row groups instead of the whole Q chunk (host-sized, a multiple of both the
 // Q@K^T row and the P@V row group).
@@ -552,21 +561,25 @@ ALWI void sdpa_fixed_max_exp_pack(
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
     configure_row_pack_width(out_cb, sbw);
     pack_contiguous_rows_nocfg(out_cb, row_base, sbh, out_num_cols, col_base, sbw);
-    configure_single_tile_pack(sum_cb);
-    dst_index = 0;
+    if constexpr (kSdpaFixedMaxPackSums) {
+        configure_single_tile_pack(sum_cb);
+        dst_index = 0;
 #pragma GCC unroll 1
-    for (uint32_t i = 0; i < sbh; i++) {
-        PACK((llk_pack_reconfig_l1_acc(col_base > 0 ? 1 : 0)));
+        for (uint32_t i = 0; i < sbh; i++) {
+            PACK((llk_pack_reconfig_l1_acc(col_base > 0 ? 1 : 0)));
 #pragma GCC unroll 1
-        for (uint32_t j = 0; j < sbw; ++j) {
-            pack_tile<true>(dst_index++, sum_cb, sum_row_base + i);
-            if (col_base == 0 && j == 0) {
-                PACK((llk_pack_reconfig_l1_acc(1)));
+            for (uint32_t j = 0; j < sbw; ++j) {
+                pack_tile<true>(dst_index++, sum_cb, sum_row_base + i);
+                if (col_base == 0 && j == 0) {
+                    PACK((llk_pack_reconfig_l1_acc(1)));
+                }
             }
         }
     }
     PACK((llk_pack_relu_config(ReluConfig::none())));
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    if constexpr (kSdpaFixedMaxPackSums) {
+        PACK((llk_pack_reconfig_l1_acc(0)));
+    }
 }
 
 template <uint32_t in1_stride, uint32_t out_num_cols>
@@ -1295,6 +1308,26 @@ static void sdpa_inner_loop_step(
         }
         if constexpr (fx_kv8) {
             reconfig_data_format(cb_qkt_im, cb_qkt_im);  // bf16 copies / normalize from here
+        }
+        if constexpr (kSdpaFixedMaxMatmulSums) {
+            // The row sums: P x the column of ones, accumulated over the K chunk in DEST, into the sum tiles at the
+            // write pointer (column 0; the other columns are zero).
+            CircularBuffer(cb_col_identity).wait_front(1);
+            sdpa_pv_mm_setup(cb_qkt_im, cb_col_identity, false, 1, fx_qktv_h, KT_stride);
+            configure_row_pack_width(cur.sum, 1);
+            blocked_matmul_and_pack<false, 0, 1>(
+                cb_qkt_im,
+                cb_col_identity,
+                cur.sum,
+                fx_stream ? 0 : g * fx_qktv_h * KT_stride,
+                0,
+                0,  // this group's sum tiles are at the write pointer
+                0,
+                1,
+                fx_qktv_h,
+                active_Sk,
+                KT_stride,
+                /*skip_pack_configure=*/true);
         }
         if (!is_first_iter) {
             PACK((llk_pack_reconfig_l1_acc(1)));

@@ -4,8 +4,13 @@
 
 // MAGI-2 mHC sublayer boundary in one op (mhc_boundary.mhc_boundary), reader. Feeds compute_mhc_boundary.cpp's
 // stages in its order, per iteration i of the group's rows (r(i) = j + i J):
-//   P(i)      the row's N + 1 compact coefficient tiles (hc pages r (N + 1) ..., mhc_compact's layout) into CB_COL,
-//             the N stream tiles and y of the chunk's columns (CB_X / CB_Y). Once: phi's chunk (CB_PHI) and the
+//   P(i)      WT > 1 (an M-modality mHC norm): the rows' modality masks as WT fp32 tiles (column 0, from the row
+//             codes; zero elsewhere) into CB_SEL for the projection's selection (mhc_coef(masks=...)).
+//             The row's N + 1 compact coefficient tiles (hc pages r (N + 1) ..., mhc_compact's layout) in CB_COL:
+//             read from DRAM once per group by core i % NQ (the row's leader) at the start of iteration i - 1 (row 0
+//             in iteration 0), into its own CB_COL slot i % COL_SLOTS and from there into every group core's same
+//             slot, then their COL semaphore of that slot + 1; here the reader waits for it. The N stream tiles and y
+//             of the chunk's columns (CB_X / CB_Y). Once: phi's chunk (CB_PHI) and the
 //             coefficient constants (CB_CC).
 //   C(i - 1)  leader: waits until the NQ chunks' partials have landed in CB_GP (sem GP), pushes them.
 //   M(i - 2)  waits for the row's compact h_pre tile from its leader (ring slot (i - 2) % 3 of CB_HPRE, sem HP),
@@ -14,7 +19,11 @@
 //   A(i - 4)  waits for the row's rs tile in its CB_RS slot (sem RS), pushes it; the row's modality flag (CB_FLAG,
 //             from the row codes of mhc_row_codes) and per column the weight tile (CB_W) as reader_norm_apply.cpp.
 // Cross-core arrivals are counted by monotonic semaphores (never reset: one launch's counts start at 0); each wait is
-// on work of an earlier iteration of every group core (compute_mhc_boundary.cpp), so the waits cannot cycle.
+// on work of an earlier iteration of every group core (compute_mhc_boundary.cpp), so the waits cannot cycle (the COL
+// sends of iteration i - 1 wait on nothing of iteration i).
+// CB_COL slot reuse: the sender of row i + 1 (iteration i) overwrites the slot of row i + 1 - COL_SLOTS = i - 3. It has
+// passed M(i - 3), whose h_pre the leader sent after summing every group core's partials of row i - 3, which each core
+// packs after unpacking its CB_COL tiles of that row: rows <= i - 3 are free on every group core. So COL_SLOTS >= 4.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -40,7 +49,9 @@ void kernel_main() {
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_y = get_compile_time_arg_val(1);
-    // compile-time args 2 and 11 unused
+    constexpr uint32_t cb_sel = get_compile_time_arg_val(2);
+    constexpr uint32_t SEM_COL = get_compile_time_arg_val(11);  // COL_SLOTS consecutive ids
+    constexpr uint32_t COL_SLOTS = 4;                            // CB_COL: COL_SLOTS rows (mhc_boundary.py)
     constexpr uint32_t cb_col = get_compile_time_arg_val(3);
     constexpr uint32_t cb_phi = get_compile_time_arg_val(4);
     constexpr uint32_t N = get_compile_time_arg_val(5);
@@ -75,7 +86,7 @@ void kernel_main() {
     constexpr auto wb_args = TensorAccessorArgs<cc_args.next_compile_time_args_offset()>();
     constexpr auto codes_args = TensorAccessorArgs<wb_args.next_compile_time_args_offset()>();
     constexpr uint32_t N_COL = N + 1;
-    constexpr uint32_t U = 1 + WT;
+    constexpr uint32_t U = 2;  // partial tiles per chunk: squares, the (selected) projection
 
     const uint32_t core_i = core_index();
     const uint32_t q = core_i / J, j = core_i - (core_i / J) * J;
@@ -94,6 +105,33 @@ void kernel_main() {
     const auto s_cc = TensorAccessor(cc_args, cc_addr);
     const auto s_wb = TensorAccessor(wb_args, wb_addr);
     const auto s_codes = TensorAccessor(codes_args, get_common_arg_val<uint32_t>(6));
+    const uint32_t col_base = get_write_ptr(cb_col);  // CB_COL's slots: identical on every core of the program
+    // NoC coordinates of the group's cores (group core g = core g J + j of the column-major order)
+    uint8_t gx[NQ], gy[NQ];
+    for (uint32_t g = 0; g < NQ; ++g) {
+        const uint32_t ci = g * J + j + MHC_CORE_OFF;
+        const coord_t v = get_virtual_coord_from_worker_logical_coord(ci / MHC_GRID_Y, ci % MHC_GRID_Y);
+        gx[g] = v.x;
+        gy[g] = v.y;
+    }
+    // the compact coefficient tiles of row m (this core its sender) from DRAM into every group core's CB_COL slot
+    auto send_col = [&](uint32_t m) {
+        const uint32_t slot = m % COL_SLOTS, addr = col_base + slot * N_COL * col_page, r = j + m * J;
+        for (uint32_t k = 0; k < N_COL; ++k) {
+            noc_async_read(s_hc.get_noc_addr(r * N_COL + k), addr + k * col_page, col_page);
+        }
+        noc_async_read_barrier();
+        for (uint32_t g = 0; g < NQ; ++g) {
+            if (g != q) {
+                noc_async_write(addr, get_noc_addr(gx[g], gy[g], addr), N_COL * col_page);
+            }
+        }
+        noc_async_write_barrier();
+        const uint32_t sem = get_semaphore(SEM_COL + slot);
+        for (uint32_t g = 0; g < NQ; ++g) {
+            noc_semaphore_inc(get_noc_addr(gx[g], gy[g], sem), 1);
+        }
+    };
 
     Noc noc;
     CircularBuffer cbx(cb_x), cby(cb_y), cbcol(cb_col), cbphi(cb_phi), cbcc(cb_cc), cbgp(cb_gp),
@@ -135,16 +173,45 @@ void kernel_main() {
     uint32_t led_c = 0, led_s = 0;  // rows led so far (C, S)
 
     uint8_t code[32] = {0};
+    static_assert(WT == 1 || (has_masks && WT == M), "the projection's selection takes the norm's row codes");
+    if constexpr (WT > 1) {
+        // the mask pages are zero but for column 0 (written per row below)
+        CircularBuffer cbs(cb_sel);
+        cbs.reserve_back(2 * WT);
+        volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sel));
+        for (uint32_t k = 0; k < 2 * WT * 1024; ++k) {
+            z[k] = 0;
+        }
+    }
     RowRuns rr;
     rr.n = 0;
     for (uint32_t i = 0; i < rows + 4; ++i) {
         DeviceZoneScopedN("MBR-IT");
+        // ---- the compact coefficient tiles of row i + 1 (and row 0) to the group
+        if (i == 0 && q == 0 && rows > 0) {
+            send_col(0);
+        }
+        if (i + 1 < rows && (i + 1) % NQ == q) {
+            send_col(i + 1);
+        }
         // ---- P(i)
         if (i < rows) {
             const uint32_t r = j + i * J;
-            cbcol.reserve_back(N_COL);
-            for (uint32_t k = 0; k < N_COL; ++k) {
-                noc.async_read(s_hc, cbcol, col_page, {.page_id = r * N_COL + k}, {.offset_bytes = k * col_page});
+            if constexpr (WT > 1) {
+                // mask m of row t = 1.0 if the row's code is m (one-hot masks: mhc_row_codes' rule)
+                noc_async_read(s_codes.get_noc_addr(r % RTM), mraw + S_MASK * FP, 128);
+                noc_async_read_barrier();
+                volatile tt_l1_ptr uint32_t* cw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mraw + S_MASK * FP);
+                CircularBuffer cbs(cb_sel);
+                cbs.reserve_back(WT);
+                volatile tt_l1_ptr uint32_t* mk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sel));
+                for (uint32_t t = 0; t < 32; ++t) {
+                    const uint32_t c = cw[t], e = (t >> 4) * 512 + (t & 15) * 16;  // face 2 (t >> 4), row t & 15
+                    for (uint32_t m = 0; m < WT; ++m) {
+                        mk[m * 1024 + e] = c == m ? 0x3F800000u : 0u;
+                    }
+                }
+                cbs.push_back(WT);
             }
             cbx.reserve_back(CC * N);
             cby.reserve_back(CC);
@@ -156,6 +223,10 @@ void kernel_main() {
                 }
                 noc.async_read(s_y, cby, y_page, {.page_id = r * CT + c}, {.offset_bytes = cl * y_page});
             }
+            cbcol.reserve_back(N_COL);  // slot i % COL_SLOTS (every core pushes N_COL per row)
+            noc_semaphore_wait_min(
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_COL + i % COL_SLOTS)),
+                i / COL_SLOTS + 1);
             noc.async_read_barrier();
             cbcol.push_back(N_COL);
             cbx.push_back(CC * N);
@@ -242,4 +313,5 @@ void kernel_main() {
             }
         }
     }
+    noc_async_atomic_barrier();
 }
