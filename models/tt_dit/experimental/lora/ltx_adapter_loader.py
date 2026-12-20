@@ -151,6 +151,9 @@ def load_ltx_adapter_into(
         B = ab["B"]
         if permute_dims is not None:
             B = _permute_qk_rows(B, *permute_dims)
+            attn = _get_attn(transformer, block_idx, container)
+            if attn.fuse_gate:
+                B = _pad_fused_gate_rows(B, attn.parallel_config.tensor_parallel.factor, attn.gate_padded_per_device)
         rank = A.shape[0]
         alpha = alphas.get(_alpha_key(block_idx, container, sub), float(rank))
         idx = target.register_lora(A, B, scale=scale * (alpha / rank), name=name)
@@ -332,12 +335,19 @@ def _register_fused(attn, qkvs, alphas, scale, name, block_idx, attn_name) -> in
         pad[:, i * r : (i + 1) * r] = B
         B_padded.append(pad)
     B_fused = _interleave_heads_rows(B_padded, num_heads, head_dim, n_dev, n_local_heads)
+    if attn.is_self and attn.fuse_gate:
+        B_fused = _pad_fused_gate_rows(B_fused, n_dev, attn.gate_padded_per_device)
 
     alpha = alphas.get(_alpha_key(block_idx, attn_name, f"to_{required[0]}"), float(r))
     eff_scale = scale * (alpha / r)
     # register_lora lives on the fused projection Linear (LoRAMixin), not the attention wrapper.
     fused_linear = attn.to_qkv if attn.is_self else attn.to_kv
     return fused_linear.register_lora(A_fused, B_fused, scale=eff_scale, name=name)
+
+
+def _pad_fused_gate_rows(B: torch.Tensor, n_dev: int, gate_width: int) -> torch.Tensor:
+    # Each device's projection rows end with a gate block in the fused weight.
+    return torch.nn.functional.pad(B.reshape(n_dev, -1, B.shape[1]), (0, 0, 0, gate_width)).flatten(0, 1)
 
 
 def _permute_qk_rows(t: torch.Tensor, num_heads: int, head_dim: int) -> torch.Tensor:
