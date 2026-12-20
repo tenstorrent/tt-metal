@@ -99,6 +99,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel;
 
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+// As production's get_operand_tensor_shape: compile-time values, and each API call builds its own copy.
+inline ckernel::TensorShape math_tile_shape()
+{
+    return tensor_shape_from_dimensions(MATH_TILE_FACE_R_DIM, MATH_TILE_FACE_C_DIM, MATH_TILE_NUM_FACES_R_DIM, MATH_TILE_NUM_FACES_C_DIM);
+}
+#endif
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -110,10 +118,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK  = params.INPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
 #endif
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+    const std::uint32_t num_faces = math_tile_shape().total_num_faces();
+#else
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
     const std::uint32_t num_faces           = tensor_shape.total_num_faces();
+#endif
     {
         START_PERF_MEASURE("INIT")
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+        const ckernel::TensorShape tensor_shape = math_tile_shape();
+#endif
         // End-to-end and math-isolate runs require FPU destination ownership.
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -175,6 +190,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #endif
 
+// The pack thread's profiler zones are named by line: keep its lines where they were.
+#line 178
 #ifdef LLK_TRISC_PACK
 
 #include "ckernel_buf_desc.h"

@@ -3,6 +3,7 @@
 
 import hashlib
 import os
+from dataclasses import dataclass
 
 import pytest
 import torch
@@ -34,6 +35,7 @@ from helpers.param_config import (
     runtime,
     select_perf_tile_sizes,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -54,6 +56,7 @@ from helpers.test_variant_parameters import (
     REUSE_DEST_TYPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
+    TemplateParameter,
     generate_input_dim,
 )
 from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
@@ -98,6 +101,27 @@ BROADCAST_TYPES = [
     BroadcastType.Row,
     BroadcastType.Scalar,
 ]
+
+
+@dataclass
+class MATH_TILE_SHAPE(TemplateParameter):
+    """``#define MATH_TILE_SHAPE_COMPILE_TIME``: the operand tile shape as compile-time values for the math thread, as the JIT build gives it to production kernels."""
+
+    math_face_r_dim: int
+    math_face_c_dim: int
+    math_num_faces_r_dim: int
+    math_num_faces_c_dim: int
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                "#define MATH_TILE_SHAPE_COMPILE_TIME",
+                f"constexpr std::uint32_t MATH_TILE_FACE_R_DIM = {self.math_face_r_dim};",
+                f"constexpr std::uint32_t MATH_TILE_FACE_C_DIM = {self.math_face_c_dim};",
+                f"constexpr std::uint32_t MATH_TILE_NUM_FACES_R_DIM = {self.math_num_faces_r_dim};",
+                f"constexpr std::uint32_t MATH_TILE_NUM_FACES_C_DIM = {self.math_num_faces_c_dim};",
+            ]
+        )
 
 
 def binary_broadcast_tile_dimensions(formats, broadcast_type, *, is_perf=False):
@@ -250,19 +274,32 @@ def test_eltwise_binary_broadcast_quasar(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
+    templates = [
+        LOOP_FACTOR(loop_factor),
+        MATH_FIDELITY(math_fidelity),
+        MATH_OP(mathop=mathop),
+        BROADCAST_TYPE(broadcast_type),
+        DEST_SYNC(dest_sync),
+        ACC_TO_DEST(acc_to_dest),
+        # Broadcast never reuses Dest; recorded so the perf CSV matches the WH/BH column.
+        REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
+    ]
+    if is_perf:
+        templates.append(
+            compile_only(
+                MATH_TILE_SHAPE(
+                    tile_shape.face_r_dim,
+                    tile_shape.face_c_dim,
+                    tile_shape.num_faces_r_dim,
+                    tile_shape.num_faces_c_dim,
+                )
+            )
+        )
+
     test_config_kwargs = {
         "test_name": "sources/quasar/eltwise_binary_broadcast_quasar_test.cpp",
         "formats": formats,
-        "templates": [
-            LOOP_FACTOR(loop_factor),
-            MATH_FIDELITY(math_fidelity),
-            MATH_OP(mathop=mathop),
-            BROADCAST_TYPE(broadcast_type),
-            DEST_SYNC(dest_sync),
-            ACC_TO_DEST(acc_to_dest),
-            # Broadcast never reuses Dest; recorded so the perf CSV matches the WH/BH column.
-            REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
-        ],
+        "templates": templates,
         "runtimes": [
             generate_input_dim(
                 input_dimensions,
