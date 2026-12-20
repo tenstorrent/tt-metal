@@ -337,6 +337,17 @@ class ELTWISE_BCAST_HIFI_INIT(TemplateParameter):
 
 
 @dataclass
+class ELTWISE_BCAST_HIFI_REINIT(TemplateParameter):
+    """``#define ELTWISE_BCAST_HIFI_REINIT``: with ``ELTWISE_BCAST_HIFI_INIT``, the binary SFPU kernel runs its SFPU init again after the broadcast init.
+
+    For an SFPU body that reaches the replay slots the broadcast schedule records (gcd, lcm): the second init re-records the body.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define ELTWISE_BCAST_HIFI_REINIT"
+
+
+@dataclass
 class REUSE_DEST_TYPE(TemplateParameter):
     reuse_dest_type: EltwiseBinaryReuseDestType
 

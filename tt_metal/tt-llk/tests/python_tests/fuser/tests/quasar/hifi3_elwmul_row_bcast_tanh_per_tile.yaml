@@ -1,6 +1,6 @@
 # One HiFi3 ROW broadcast Elwmul init and one tanh init, then for each of two tiles the multiply followed by tanh. This is functional
 # coverage of broadcast Elwmul HiFi followed by a tanh stage on the SFPU thread. The fuser runs that stage on the SFPU thread: tanh's replay
-# recording is in sfpu.elf, and math.elf holds only the broadcast schedule's own recording (replay slots 29 and 30), so the two
+# recording is in sfpu.elf, and math.elf holds only the broadcast schedule's own recording (the row pass, replay slots 19 to 30), so the two
 # never share the math thread's replay buffer and this case does not reach the replay-slot overlap. That overlap, tanh recording into slots 0
 # to 2 on the math thread while the broadcast multiply replays its non-accumulating first phase, is covered by
 # test_eltwise_binary_broadcast_sfpu_tanh_quasar[broadcast_type:Row-*] (tanh after every multiply, two tiles) and by
