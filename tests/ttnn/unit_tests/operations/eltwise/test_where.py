@@ -1489,6 +1489,25 @@ def test_ttnn_where_8bit_every_value(
     )
 
 
+@pytest.mark.parametrize("bcast_operand", [0, 1, 2], ids=["predicate", "true", "false"])
+@pytest.mark.parametrize("bcast_hw", [(1, 1), (64, 1), (1, 64)], ids=["scalar", "col", "row"])
+@pytest.mark.parametrize("ttnn_dtype, torch_dtype", [(ttnn.uint8, torch.uint8), (ttnn.int8, torch.int8)])
+def test_where_8bit_subtile_broadcast(device, ttnn_dtype, torch_dtype, bcast_hw, bcast_operand):
+    """The reader fills the broadcast tile and must store one byte per element."""
+    torch.manual_seed(0)
+    shapes = [(2, 1, 64, 64)] * 3
+    shapes[bcast_operand] = (2, 1, *bcast_hw)
+    operands = [torch.randint(0, 2, shapes[0]), *(torch.randint(1, 100, shape) for shape in shapes[1:])]
+    operands = [operand.to(torch_dtype) for operand in operands]
+    golden = torch.where(operands[0] != 0, operands[1], operands[2])
+
+    result = ttnn.where(
+        *(ttnn.from_torch(t, dtype=ttnn_dtype, layout=ttnn.TILE_LAYOUT, device=device) for t in operands)
+    )
+
+    assert torch.equal(ttnn.to_torch(result).to(torch_dtype), golden)
+
+
 @pytest.mark.parametrize("variant", ["TTS", "TST"])
 @pytest.mark.parametrize(
     "condition_layout, tensor_layout",
