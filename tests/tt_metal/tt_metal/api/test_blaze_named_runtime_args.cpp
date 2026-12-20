@@ -11,10 +11,15 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <tuple>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -32,6 +37,7 @@
 #include "device_fixture.hpp"
 #include "multi_device_fixture.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include "tt_metal/impl/experimental/blaze/named_kernel_args_impl.hpp"
 #include "tt_metal/impl/kernels/kernel.hpp"
 
 using namespace tt;
@@ -1017,4 +1023,47 @@ TEST(NamedArgsSharedNamespaces, CPU_EachContextBuildsItsOwnMaps) {
     EXPECT_NE(&torn_down_kernel->named_runtime_arg_namespaces(), &later_kernel->named_runtime_arg_namespaces());
     EXPECT_EQ(torn_down_kernel->named_ct_arg_namespaces(), later_kernel->named_ct_arg_namespaces());
     blaze_expect_runtime_namespaces(later_kernel->named_runtime_arg_namespaces());
+}
+
+namespace {
+
+// Runs `lookup` on two threads over one fresh cache. Each build waits until the other thread has built too, so both
+// lookups miss and both build before either publishes.
+template <typename Lookup>
+auto blaze_concurrent_misses(Lookup lookup) {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int built = 0;
+    experimental::blaze::NamedArgNamespaceCache cache([&] {
+        std::unique_lock lock(mutex);
+        ++built;
+        cv.notify_all();
+        EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds(30), [&] { return built == 2; }))
+            << "the other lookup did not build";
+    });
+    decltype(lookup(cache)) results[2];
+    std::thread other([&] { results[1] = lookup(cache); });
+    results[0] = lookup(cache);
+    other.join();
+    return std::pair(results[0], results[1]);
+}
+
+}  // namespace
+
+TEST(NamedArgsSharedNamespaces, CPU_ConcurrentMissesReturnTheFirstPublishedMap) {
+    const KernelDescriptor kernel = blaze_shared_namespaces_program(0, 5).kernels[0];
+
+    const auto [ct_first, ct_second] =
+        blaze_concurrent_misses([&](auto& cache) { return cache.ct_arg_namespaces(kernel); });
+    ASSERT_NE(ct_first, nullptr);
+    EXPECT_EQ(ct_first.get(), ct_second.get()) << "the second to publish must return the first one's map";
+    const NamedCTArgNamespaces expected_ct = {
+        {"", {{"top_level", 3}}}, {"legacy", {{"param", 7}}}, {"my_kernel", {{"param", 5}}}};
+    EXPECT_EQ(*ct_first, expected_ct);
+
+    const auto [rt_first, rt_second] =
+        blaze_concurrent_misses([&](auto& cache) { return cache.runtime_arg_namespaces(kernel); });
+    ASSERT_NE(rt_first, nullptr);
+    EXPECT_EQ(rt_first.get(), rt_second.get()) << "the second to publish must return the first one's map";
+    blaze_expect_runtime_namespaces(*rt_first);
 }

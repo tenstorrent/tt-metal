@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -227,7 +228,8 @@ template <typename Key, typename Map>
 class NamespaceMemo {
 public:
     template <typename Build>
-    std::shared_ptr<const Map> get(const KernelDescriptor& kernel_descriptor, Build&& build) {
+    std::shared_ptr<const Map> get(
+        const KernelDescriptor& kernel_descriptor, Build&& build, const std::function<void()>& after_build) {
         const std::size_t hash = Key::hash(kernel_descriptor);
         {
             std::lock_guard lock(mutex_);
@@ -237,6 +239,9 @@ public:
         }
         Map map = build(kernel_descriptor);
         auto built = std::make_shared<const Entry>(Key(kernel_descriptor), std::move(map));
+        if (after_build) {
+            after_build();
+        }
         std::lock_guard lock(mutex_);
         if (auto found = find(hash, kernel_descriptor)) {
             return found;
@@ -405,18 +410,19 @@ struct NamedArgNamespaceCache::Memos {
     NamespaceMemo<CtNamespacesKey, NamedCTArgNamespaces> compile_time;
 };
 
-NamedArgNamespaceCache::NamedArgNamespaceCache() : memos_(std::make_unique<Memos>()) {}
+NamedArgNamespaceCache::NamedArgNamespaceCache(std::function<void()> after_build) :
+    memos_(std::make_unique<Memos>()), after_build_(std::move(after_build)) {}
 
 NamedArgNamespaceCache::~NamedArgNamespaceCache() = default;
 
 std::shared_ptr<const NamedRuntimeArgNamespaces> NamedArgNamespaceCache::runtime_arg_namespaces(
     const KernelDescriptor& kernel_descriptor) {
-    return memos_->runtime.get(kernel_descriptor, build_runtime_arg_namespaces);
+    return memos_->runtime.get(kernel_descriptor, build_runtime_arg_namespaces, after_build_);
 }
 
 std::shared_ptr<const NamedCTArgNamespaces> NamedArgNamespaceCache::ct_arg_namespaces(
     const KernelDescriptor& kernel_descriptor) {
-    return memos_->compile_time.get(kernel_descriptor, build_ct_arg_namespaces);
+    return memos_->compile_time.get(kernel_descriptor, build_ct_arg_namespaces, after_build_);
 }
 
 void process_named_args(Program& program, const KernelDescriptor& kernel_descriptor, uint32_t kernel_handle) {

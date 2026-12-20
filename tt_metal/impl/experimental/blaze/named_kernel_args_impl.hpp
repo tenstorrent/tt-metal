@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 
 #include <tt-metalium/experimental/blaze/named_kernel_args.hpp>
@@ -20,7 +21,8 @@ void validate_cached_runtime_arg_counts(
 // kernels own the maps; the cache only finds a live one.
 class NamedArgNamespaceCache {
 public:
-    NamedArgNamespaceCache();
+    // after_build runs after a lookup builds a map and before it publishes it, so a test can line up concurrent misses.
+    explicit NamedArgNamespaceCache(std::function<void()> after_build = {});
     ~NamedArgNamespaceCache();
     NamedArgNamespaceCache(const NamedArgNamespaceCache&) = delete;
     NamedArgNamespaceCache& operator=(const NamedArgNamespaceCache&) = delete;
@@ -31,6 +33,7 @@ public:
 private:
     struct Memos;
     std::unique_ptr<Memos> memos_;
+    std::function<void()> after_build_;
 };
 
 }  // namespace tt::tt_metal::experimental::blaze
