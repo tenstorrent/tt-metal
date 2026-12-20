@@ -127,9 +127,12 @@ tt::tt_metal::ProgramDescriptor routing_index_descriptor(
 struct MoeRoutedCombineDeviceOperation {
     struct operation_attributes_t {
         tt::tt_metal::DataType output_dtype = tt::tt_metal::DataType::BFLOAT16;
+        // combine_row_index comes from moe_routing_index with each tile's pair list in its face 1: the combine reads
+        // the lists instead of scanning the index rows (same result)
+        bool pair_lists = false;
 
-        static constexpr auto attribute_names = std::forward_as_tuple("output_dtype");
-        auto attribute_values() const { return std::forward_as_tuple(output_dtype); }
+        static constexpr auto attribute_names = std::forward_as_tuple("output_dtype", "pair_lists");
+        auto attribute_values() const { return std::forward_as_tuple(output_dtype, pair_lists); }
     };
     struct tensor_args_t {
         Tensor expert_output;
@@ -192,6 +195,10 @@ struct CombineSignal {
 // The combine's program on the cores [0, grid_size.x) x [0, grid_size.y), its rows in num_batches equal batches of
 // whole tiles (written batch after batch), or in the signal's order with a signal per group. num_batches = 1 and no
 // signal: the plain combine.
+// Whether moe_routing_index writes each combine_row_index tile's pair list (whole tiles per T, top_k <= 8, expert
+// output rows < 2^24).
+bool combine_pair_lists(const Tensor& indices, uint32_t top_k, uint32_t expert_rows);
+
 tt::tt_metal::ProgramDescriptor routed_combine_descriptor(
     const MoeRoutedCombineDeviceOperation::operation_attributes_t& op,
     const MoeRoutedCombineDeviceOperation::tensor_args_t& t,
@@ -233,7 +240,8 @@ ttnn::Tensor moe_routed_combine(
     const ttnn::Tensor& expert_output,
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
-    tt::tt_metal::DataType output_dtype);
+    tt::tt_metal::DataType output_dtype,
+    bool pair_lists = false);
 
 std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads = 0);
 

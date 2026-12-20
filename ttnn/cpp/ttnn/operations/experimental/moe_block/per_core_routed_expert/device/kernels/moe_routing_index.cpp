@@ -82,6 +82,10 @@ FORCE_INLINE uint32_t ids_page(uint32_t row) {
     return ((row / IDS_T) * IDS_T_TILES + (row % IDS_T) / 32) * IDS_COLUMN_TILES;
 }
 constexpr uint32_t CRI_PAGE = get_named_compile_time_arg_val("cri_page_bytes");
+// Pair lists: each combine_row_index tile also carries, in its face 1 (columns 16-31 of rows 0-15, unused by the
+// [..., T, K] tensor), the tile's pairs on this device in row-then-choice order: word 0 their count, then per pair
+// expert output row << 8 | row in the tile << 3 | choice (moe_routed_combine's pair_lists input). Whole tiles per T only.
+constexpr bool PAIR_LISTS = get_named_compile_time_arg_val("pair_lists") != 0;
 
 constexpr uint32_t NO_SLOT = 0xFFFF;
 constexpr uint32_t SKIP = 0xFFFFFFFFu;
@@ -435,6 +439,7 @@ void kernel_main() {
         return reinterpret_cast<uint32_t*>(staging + ((e >> 16) % 32) * ROW_STRIDE) + ((e >> 12) & 15);
     };
     uint32_t p0 = 0, p1 = 0;  // the previous batch's local pairs
+    uint32_t* const list = reinterpret_cast<uint32_t*>(staging + 32 * ROW_STRIDE);  // PAIR_LISTS
     for (uint32_t b0 = 0; b0 < rows; b0 += 32) {
         const uint32_t b1 = rows - b0 < 32 ? rows : b0 + 32;
         noc_async_writes_flushed();  // the previous batch's rows have left the staging rows
@@ -442,11 +447,20 @@ void kernel_main() {
             *at(plocal[p]) = SKIP;
         }
         p0 = p1;
+        uint32_t listed = 0;
         for (; p1 < npl && (plocal[p1] >> 16) < b1; ++p1) {
             const uint32_t e = plocal[p1];
             const uint32_t v = run[e & 0xFFF];
             run[e & 0xFFF] = v == SKIP ? SKIP : v + 1;
             *at(e) = v;
+            if constexpr (PAIR_LISTS) {
+                if (v != SKIP) {
+                    list[++listed] = (v << 8) | (((e >> 16) % 32) << 3) | ((e >> 12) & 15);
+                }
+            }
+        }
+        if constexpr (PAIR_LISTS) {
+            list[0] = listed;
         }
         asm volatile("fence" ::: "memory");
         if constexpr (IDS_FACES) {
@@ -460,6 +474,14 @@ void kernel_main() {
                     1024,
                     {},
                     {.page_id = page, .offset_bytes = f * 2048});
+            }
+            if constexpr (PAIR_LISTS) {  // face 1
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(staging + 32 * ROW_STRIDE),
+                    cri_acc,
+                    ((listed + 1) * 4 + 63) & ~63u,
+                    {},
+                    {.page_id = page, .offset_bytes = 1024});
             }
         } else {
             for (uint32_t o = b0; o < b1; ++o) {

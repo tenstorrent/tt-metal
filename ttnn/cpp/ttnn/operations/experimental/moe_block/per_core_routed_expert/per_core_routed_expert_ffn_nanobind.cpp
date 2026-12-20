@@ -300,6 +300,9 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
 
         Keyword Args:
             dtype (ttnn.DataType, optional): BFLOAT16 (default) or FLOAT32.
+            pair_lists (bool, optional): combine_row_index is moe_routing_index's output, which carries each tile's
+                pairs as a list in the tile's face 1; read the lists instead of scanning the index rows (default
+                False; same result).
 
         Returns:
             ttnn.Tensor: TILE DRAM (rows of combine_row_index, d).
@@ -309,7 +312,8 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
         nb::arg("combine_row_index").noconvert(),
         nb::arg("weights").noconvert(),
         nb::kw_only(),
-        nb::arg("dtype") = nb::none());
+        nb::arg("dtype") = nb::none(),
+        nb::arg("pair_lists") = false);
 
     ttnn::bind_function<"moe_routed_combine_reduce_scatter", "ttnn.experimental.moe_block.">(
         mod,
@@ -343,6 +347,9 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
             l1_handover (bool, optional): the combine hands its rows to the reduce-scatter through an L1 staging
                 buffer (default True; about 2 / (ring_size * num_batches) of the combined rows' bytes spread over the
                 cores' L1 during the call) instead of through the combined tensor in DRAM. Same result.
+            pair_lists (bool, optional): combine_row_index is moe_routing_index's (or moe_routing_index_all_gather's)
+                output, which carries each tile's pairs as a list in the tile's face 1; the combine reads the lists
+                instead of scanning the index rows (default False; same result).
 
         Returns:
             ttnn.Tensor: TILE (num_batches, 1, T / ring, d), this device's part of the reduced rows.
@@ -359,7 +366,8 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
         nb::arg("topology") = nb::cast(ttnn::ccl::Topology::Ring),
         nb::arg("num_batches") = 1,
         nb::arg("dtype") = nb::none(),
-        nb::arg("l1_handover") = true);
+        nb::arg("l1_handover") = true,
+        nb::arg("pair_lists") = false);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
