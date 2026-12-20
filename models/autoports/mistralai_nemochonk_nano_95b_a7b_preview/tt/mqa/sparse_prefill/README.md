@@ -349,3 +349,21 @@ opt-in; the indexer is the item.
 - `kernels/idx_pass.cpp`, `kernels/sp_sfpu.h`, `kernels/attn_unit.cpp`.
 - `test_sparse_prefill.py`: card test vs fp32 (selection margin check, attention PCC / gain).
 - `sel32.py`, `kernels/sel32.cpp`, `test_sel32.py` (unit), `test_sel32_model.py` (whole model, SEL32 on vs off).
+
+### sel32_pieces1 (403baa5e143, lane b, 11:45Z): PASS
+
+STCAP_AB on the 2-chip lane, old SEL32 (FAST=0, PIECE=0) vs pieces + FAST (PIECE=8388608), NEMOCHONK_MQA_SEL32=1:
+y (chip sum), kv and idx caches bit-identical at all four shapes (differ 0), FAILS [].
+
+| shape | rows x Lb | old ms/layer | pieces+FAST | FAST alone (sel32_fast1) |
+|---|---|---|---|---|
+| 122880+8192 | 256 x 128K (piece 64 rows) | 842.4 | 998.6 | 691.7 |
+| 57344+8192 | 512 x 64K (piece 128 rows) | 404.5 | 393.7 | 327.7 |
+| 24576+8192 | 1024 x 32K (piece 256 rows) | 180.1 | 150.8 | |
+| 3037+263 | 192 x 3.5K (one piece) | 8.5 | 7.4 | |
+
+The memory bound (fp32 [rows, Lb] at most 8M elements = 4 MB per bank, half the 8 MB largest served block) costs
+speed at 128K: 64-row pieces repeat the per-pass fixed work (key reads, topk_large_indices) four times. That is
+~+307 ms per MQA layer per 8K chunk against FAST alone, which is not profiled per op (no time left). A 16M piece would be
+8 MB per bank, the same as the measured largest free block, so it is not safe. sel32_served2, l1s_rs2 and l1s_cand1 were withdrawn
+05:53Z: rc_cand (25262d06128, SEL32=1 FAST=1 AR_SEMS=rs, batched prefill opt-in) stands in for them.
