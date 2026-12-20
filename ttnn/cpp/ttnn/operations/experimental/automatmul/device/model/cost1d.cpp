@@ -561,13 +561,29 @@ double in0_l1_page_cyc(const Cfg& cfg) { return !cfg.in0_amm ? C_PG_L1_TT : C::C
 
 // in0 DRAM page issue cycles: the sender's compiled loop (noc::C_ISS in0_tt 36 / in0_amm 34). Measured: N11, DESIGN
 // §2.18 (MEAS_dm s4's 70 was a probe loop with two runtime divides, not the sender's)
-double in0_page_cyc(const Cfg& cfg) { return noc::c_iss(!cfg.in0_amm ? "in0_tt" : "in0_amm"); }
+// PK (DESIGN.md 2.102): the amm sender's stacked th-row pages, per block and per page (MEASURED: Galaxy 298531)
+constexpr double PK_ISS_BLK = 140.0, PK_ISS_PG = 36.0;
+double in0_page_cyc(const Cfg& cfg) {
+    // PK (DESIGN.md 2.102): the amm sender's stacked th-row page issue, measured (Galaxy 298531, I0_ISS zones over 11
+    // PK cells: 140 + 36 cycles per 512 B page; noc::C_ISS_FLOOR + the stacked destination's per-page arithmetic)
+    if (cfg.pk) {
+        return PK_ISS_PG;
+    }
+    return noc::c_iss(!cfg.in0_amm ? "in0_tt" : "in0_amm");
+}
 
 namespace {
 // PK (DESIGN.md 2.102): the in0 sender's pages a block (Mt x ibw, or the th-row pages pk_mt x ibw), a page's bytes,
 // the rows of its page map (in0_bank_balance), and the multicast's bytes a block (the CB's 32-row tiles, the stacked
 // layout's rows past the tensor included)
 int64_t in0_rows(const Cfg& c, int64_t Mt) { return c.pk ? int64_t(c.pk_mt) : Mt; }
+// the sender's issue per block: C_ISS0_BLK + pages x C_ISS0_PG (PK: PK_ISS_BLK + pages x PK_ISS_PG, measured)
+double in0_iss_cyc(const Cfg& c, int64_t pages, double k0) {
+    if (c.pk) {
+        return PK_ISS_BLK + double(pages) * rd1_iss(k0, PK_ISS_PG) * PK_ISS_PG;
+    }
+    return C::C_ISS0_BLK + double(pages) * rd1_iss(k0, C::C_ISS0_PG()) * C::C_ISS0_PG();
+}
 int64_t in0_pages(const Cfg& c, int64_t Mt, int64_t ibw) { return in0_rows(c, Mt) * ibw; }
 int64_t in0_pb(const Cfg& c) { return c.pk ? int64_t(c.pk_pb) : int64_t(c.atbv()); }
 int64_t in0_mc_bytes(const Cfg& c, int64_t Mt, int64_t ibw) { return Mt * ibw * int64_t(c.atbv()); }
@@ -2868,7 +2884,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // the sender RISC's issue per block: C_ISS0_BLK + pages x C_ISS0_PG (MEAS_dm s16 form 106 + 34 / page)
     // FAB (ded): RISCV_0's issue (the same per-block and per-page loop, in0d_rd.cpp); its multicasting RISCV_1 sees each
     // landed block after one poll of the landed count (C_ISS_FLOOR, in the chain below)
-    double iss0 = (C::C_ISS0_BLK + double(n0) * rd1_iss(k0, C::C_ISS0_PG()) * C::C_ISS0_PG()) / fk;
+    double iss0 = in0_iss_cyc(cfg, n0, k0) / fk;  // (PK: its measured issue)
     const double ded_h = ded ? noc::C_ISS_FLOOR / fk : 0.0;
     const bool own = C::IN0_OWNSLOT;
 
