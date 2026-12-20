@@ -1,4 +1,4 @@
-Current item: repeat the 32K baseline on the final serving code and 192 MiB trace reserve | started 2026-12-20 15:13:15 UTC | next: audit final API matrix, scope, release limits and cost | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
+Current item: cross-check all 16 API reports and profile the default at 32K | started 2026-12-20 15:14:22 UTC | next: reconcile 518 device records, stack, timing and cost | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -91,7 +91,7 @@ The [generator](tt/generator.py) and [server adapter](tt/generator_vllm.py) own 
 
 ## API parameter checks
 
-The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout. The table groups server jobs by revision. Repeat runs on the same revision appear in the corresponding workload sections. Every ready engine was submitted to all 22 cases. A failure before collection has no case score.
+The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout. The table groups server jobs by revision. Repeat runs on the same revision appear in the corresponding workload sections. Every ready engine was submitted to all 22 cases. A failure before collection has no case score. The final review found 20 server launches, four stopping before case execution and 16 complete reports across 13 revisions. Each report contained all 22 distinct cases with valid start and end times. The 13 suites from a767dbbaff3 onward that reached collection passed every case, including the recorder runs and the repeat sweeps. No waivers. The matrix lists one completed result per revision. Both repeats at 70c002d4a37 and the second run at c7d90386297 matched every status in the corresponding column.
 
 | Revision | Outcome | Classification and evidence |
 |---|---|---|
@@ -105,7 +105,7 @@ The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout
 | 32a3c87bc37 | No cases, then 22/22 | Harness discovery failure. [Isolated HTTP recorder](DEVELOPMENT.md#http-diagnostic-at-32a3c87bc37) passed all parameters in 590.09 s. The separate trajectory check failed. |
 | 8a98e57bd17 | 22/22 | [HTTP recorder](DEVELOPMENT.md#http-teacher-run-at-8a98e57bd17), 580.34 s. All 139 teacher-forced replies replayed. |
 | 3d05333c791 | **22/22** | Calibrated TP4, 437.94 s. Host 6,048 of 8,676 parameter-test steps (69.71%), full-device 2,620, filtered 8. No failures. |
-| 70c002d4a37 | **22/22** | Compact K helpers, paired prompts, 128-token retention. 439.54 s. Host 6,037/8,656 (69.74%), full-device 2,611, filtered 8. No failures. |
+| 70c002d4a37 | **22/22** | Compact K helpers, paired prompts, 128-token retention. 439.55 s. Host 6,037/8,656 (69.74%), full-device 2,611, filtered 8. No failures. |
 | 6fa2f94e6cf | **22/22** | Evaluation harness only. Same model, launcher and default arguments. 359.97 s. Host 6,029/8,657, full-device 2,620, filtered 8. No failures or waivers. |
 | 4b040c0134f | **22/22** | Evaluation control only. Same engine and defaults. 358.16 s. Host 6,009/8,637, full-device 2,620, filtered 8. No failures or waivers. |
 | c7d90386297 | **22/22** | B1 transfer probe enabled. 353.82 s. Host 6,024/8,648, full-device 2,616, filtered 8. No failures or waivers. |
@@ -113,7 +113,7 @@ The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout
 
 <details><summary>Results by API parameter and revision</summary>
 
-P = passed, F = failed. Each column covers one completed 22-case suite. Earlier attempts that failed before case discovery are listed above. The stand-in uses random weights.
+P = passed, F = failed. Each column covers one revision that completed the 22-case suite. Earlier attempts that failed before case discovery are listed above. The stand-in uses random weights.
 
 | Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 | 3d05333 | 70c002d | 6fa2f94 | 4b040c0 | c7d9038 | 67f1856 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -143,28 +143,28 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 515 completed jobs through 2026-12-20 14:48:49 UTC. Total 46.1263 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 517 completed jobs through 2026-12-20 15:12:56 UTC. Total 46.5200 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 14:57:53 UTC
+## Run cost at 2026-12-20 15:14:22 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,413.8943 API-equivalent · 2,656,920,065 tokens
+$1,416.5158 API-equivalent · 2,662,576,928 tokens
 
-47.5895 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+47.8644 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2641035072 | 2620011994 | 0 | 4900274 | 2645935346 | 1412.2004 | 152.8778 |
+| gpt-6.3-astra | 2646686195 | 2625645819 | 0 | 4906014 | 2651592209 | 1414.8219 | 153.1527 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2651957768 | 2630651119 | 0 | 4962297 | 2656920065 | 1413.8943 | 47.5895 |
+| Total (elapsed) | 2657608891 | 2636284944 | 0 | 4968037 | 2662576928 | 1416.5158 | 47.8644 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1143885981 | 1135379143 | 0 | 1924409 | 1145810390 | 599.1827 | 47.5895 |
+| main | 1149537104 | 1141012968 | 0 | 1930149 | 1151467253 | 601.8042 | 47.8644 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -174,7 +174,7 @@ $1,413.8943 API-equivalent · 2,656,920,065 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2651957768 | 2630651119 | 0 | 4962297 | 2656920065 | 1413.8943 | 47.5895 |
+| Total (elapsed) | 2657608891 | 2636284944 | 0 | 4968037 | 2662576928 | 1416.5158 | 47.8644 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -678,8 +678,12 @@ $1,413.8943 API-equivalent · 2,656,920,065 tokens
 | replay 139 recorded SWE replies through the HTTP teacher with evaluation defaults | 1654357 | 1644923 | 0 | 2463 | 1656820 | 0.8320 | 0.0263 |
 | audit the HTTP trajectory and consolidate scored comparisons | 1720262 | 1714058 | 0 | 3535 | 1723797 | 0.8767 | 0.2021 |
 | replay the SWE trajectory and prepare direct ARC completion controls | 1548318 | 1543171 | 0 | 2364 | 1550682 | 0.7530 | 0.3032 |
-| measure direct ARC on both fixed task lists and audit the complete HTTP replay | 1577379 | 1572562 | 0 | 2019 | 1579398 | 0.7483 | 0.1479 |
-| Total (elapsed) | 2651957768 | 2630651119 | 0 | 4962297 | 2656920065 | 1413.8943 | 47.5895 |
+| measure direct ARC on both fixed task lists and audit the complete HTTP replay | 1577379 | 1572562 | 0 | 2019 | 1579398 | 0.7483 | 0.1481 |
+| grade direct visible ARC-2 and ARC-1 answers | 1372268 | 1369639 | 0 | 885 | 1373153 | 0.6043 | 0.0571 |
+| verify B1 transfers on ten complete teacher fixtures through 131K | 929127 | 924479 | 0 | 1452 | 930579 | 0.4651 | 0.0125 |
+| verify the ten B1 fixtures and document the measured launch choices | 1419194 | 1415936 | 0 | 1317 | 1420511 | 0.6451 | 0.1867 |
+| repeat the 32K baseline on the final serving code and 192 MiB trace reserve | 1930534 | 1923771 | 0 | 2086 | 1932620 | 0.9071 | 0.0183 |
+| Total (elapsed) | 2657608891 | 2636284944 | 0 | 4968037 | 2662576928 | 1416.5158 | 47.8644 |
 
 <!-- /measured-costs -->
 
@@ -2506,7 +2510,7 @@ Profile took .0873 h on device. Analysis .012 h. 128-context decode costs .114�
 
 ### Serving comparison at 70c002d4a37
 
-Engine startup 224.65 s including 223.23 s compilation. The server reported the requested retention interval of 128. All 22 unique API identifiers passed in 439.54 s with the original pinned harness. The parameter suite deliberately exercises options that sample on the host. The parameter table and per-case matrix include this run.
+Engine startup 224.65 s including 223.23 s compilation. The server reported the requested retention interval of 128. All 22 unique API identifiers passed in 439.55 s with the original pinned harness. The parameter suite deliberately exercises options that sample on the host. The parameter table and per-case matrix include this run.
 
 First cold 128-input trials 217.31, 219.47 and 228.44 ms TTFT, engine mean 169.98 ms vs client 221.74 ms. 72.41 tokens/s per user, 63.83 including prefill. At B16 the corresponding TTFTs averaged 1.389 and 1.429 s, 17.55 tokens/s per user, 280.73 total. No preemptions or host decode samples at these two points. Vs earlier 73.19 tokens/s and .21182 s for B1 this is a small short-prefix regression. Measure the gain across long sessions before the final decision.
 
@@ -2615,7 +2619,7 @@ SWE-100 got a fresh server at 11:12:58 UTC on the identical immutable commit, wi
 
 The earlier 17e95aa29d1 result (50.30% B1 with a 32K real prompt) opened the timing gate. Retaining precision corrections on 70c002d4a37 costs bandwidth efficiency, currently **37.44%**. At this point the long-run estimate plus 1M device and HTTP sweeps and 512K validation may exceed the time left if postponed four more hours. Start the long job on the exact setup just measured. Keep device runs exclusive. In parallel review B1 attention and experts on CPU for further time savings while preserving the accepted bits, each estimated .3 agent h review and up to 1.5 h for a material standalone probe. At B1 the 32K 4.619 ms attention and 5.064 ms experts plus last down still dominate. A .25 ms reduction is ~1.6% of the step. No changes on the active server.
 
-The fresh SWE worker passed all 22 TTI cases on the same 70c002d4a37, 439.54 s. Every individual status matches the matrix column for that commit. The test set sampled 6,021 of 8,645 steps on host (69.65%), full on 2,616 and filtered on 8. The parameter counts precede the SWE counters. Two initial workers as planned. Estimate .03 h offline task review tooling and .01–.02 h review per case.
+The fresh SWE worker passed all 22 TTI cases on the same 70c002d4a37, 439.55 s. Every individual status matches the matrix column for that commit. The test set sampled 6,021 of 8,645 steps on host (69.65%), full on 2,616 and filtered on 8. The parameter counts precede the SWE counters. Two initial workers as planned. Estimate .03 h offline task review tooling and .01–.02 h review per case.
 
 **SWE-100 review started.** django-11163 and django-11551 passed. The former installed pytz and sqlparse, and the latter used local git history. An /opt flag on the latter was resolved by checking every matching action. All paths were interpreter discovery or bin/python. Neither used a fetched fix. The live index and independent action review scripts took .026 h to set up and .02 h for the two decisions. The 10-task checkpoint will use measured wall time including concurrent trials.
 
@@ -3060,3 +3064,5 @@ Run the same serving adapter from c7d90386297 with `INKLING_B1_TRANSFER_PROBE=1`
 ### Final default verification
 
 Run the 67f1856b425 tree with the explicit `--serving` selection, full 192 MiB reserve and no test variables. Compare the identical physical-pool size, markers, five widths, private and shared pages, suffix words from 70c002d4a37 and restored rows. Expect about 15.75 ms target decode and 20.16 s prefill at 32K, .07 h job. This closes the comparison after the opt-in experiments without relying on an assumed empty diff for the selected schedule.
+
+**Release audit.** All 163 CPU checks passed from the checkout root without device imports (4.491 s), including the direct-answer driver and controls for the optional single-token schedule. Independently parsed all 16 completed TTI case reports. The test runner elapsed time in two 70c002d4a37 jobs rounds to 439.55 s in pytest. Use that timing consistently. Verified byte equality of the committed spec and the setup spec, all relative Markdown links, the prepared plugin revision, and an empty source diff outside this model directory against 2973d14fe89. All changes after 67f1856b425 are documentation and ledgers. Review estimate .10 h.
