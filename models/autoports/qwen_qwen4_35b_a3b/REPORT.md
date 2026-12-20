@@ -10,14 +10,16 @@ touches (B=32: the measured union on real text, 124.5 per layer), LM head, KV/st
 
 | batch | context | ms/step | floor ms | DRAM util | setup |
 |---|---|---|---|---|---|
-| 1 | 4096 | 11.08 | 4.093 | 0.370 | eval root 9374bd2b5c1, job38 (ROUTES=text) |
-| 1 | 32768 | 11.42 | 4.129 | **0.361** | eval root, job38 |
+| 1 | 4096 | **11.17** | 4.093 | 0.367 | release HEAD 609810346f9, release1 (eval root job38: 11.08) |
+| 1 | 32768 | **11.53** | 4.129 | **0.358** | release HEAD, release1 (eval root: 11.42) |
 | 1 | 200000 | 12.23 | — | — | eval root served config (QSA_STREAM), final1 |
-| 32 | 4096 | 44.40 | 24.55 | 0.553 | eval root, job38 (real-route union 124.5) |
-| 32 | 32768 | 48.25 | 25.69 | 0.532 | r81 (KVSTATE, before the GDN conv-early / wo-after-xf defaults, −0.38 ms at 4K); aliased pages |
+| 32 | 4096 | **45.53** | 24.55 | 0.539 | release HEAD (MOE_RT_STATIC on, real-route union 124.5); eval root (off): 44.40 |
+| 32 | 32768 | **49.71** | 25.69 | 0.517 | release HEAD, aliased pages (32×32K KV does not fit with the served pool); r81: 48.25 |
 | 32 | 1048576 | not run | 71.4 | — | needs > 1M KV tokens per user vs a 395K-token pool |
 
-Target dram_util 0.4 at B=1 32K (≈ 10.3 ms) is **not reached** (0.361). From 12.12 ms at 23:00Z: GDN out-proj read
+Target dram_util 0.4 at B=1 32K (≈ 10.3 ms) is **not reached** (0.358 release, 0.361 eval root). The B=1 program
+is the same in both (MOE_RT_STATIC is off at B=1); the 0.1 ms is run-to-run. B=32: the batch-invariant MoE map costs
++1.1 ms at 4K (+2.5 %), within what was measured before (+1.0 ms). From 12.12 ms at 23:00Z: GDN out-proj read
 after the projection weights (−0.27 ms), GDN conv inputs early + out-proj reads after mixed x (−0.14 ms), QSA
 out-proj read late / exact select / gather unroll (−0.06 to −0.08 ms), QSA hub zero-fill late.
 
@@ -51,9 +53,9 @@ At 128 the cost is op count (~22 µs per op). Separate ttnn ops that remain and 
 was built and is off: less precise than the op chain, see notes 21:59Z / 23:45Z).
 
 ## 3. Served speed (vLLM 0.32 + plugin, fused decoder, device sampling)
-- 128 in / 128 out, 1 user (eval root, quiet host, final1/final2): **TTFT 0.16 s, 11.28 ms/token = 88.6 tok/s**
+- 128 in / 128 out, 1 user (release HEAD 609810346f9, release1; eval root final2 the same): **TTFT 0.16 s, 11.25 ms/token = 88.9 tok/s**
   (decode floor 4.13 ms → 242 tok/s ceiling; tier FUNCTIONAL: decode meets COMPLETE, TTFT needs ≤ 125 ms for
-  COMPLETE). Cold TTFT 2048 → 0.75 s, 8192 → 2.77 s, 100K → 62.4 s; cached resume at 99.7K → 0.54 s.
+  COMPLETE). Cold TTFT 2048 → 0.745 s, 8192 → 2.775 s (release); 100K → 62.4 s; cached resume at 99.7K → 0.54 s.
 - During evals: gpqa10 553 s wall, 98.2 tok/s aggregate, 0 preemptions. deepswe-short 1768 s, 74 tok/s aggregate
   (conc 2). gpqa198 8185 s, 250 tok/s mean, ≈700 tok/s while 32 ran; 50 preemptions, ≈9.5 % of wall in recompute.
   deepswe113: 17.47 h harness wall (12 h + 5.47 h, two jobs around the API tests), conc 5, 6.35M output tokens =
@@ -807,3 +809,6 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   time** (a 2× faster prefill ≈ −3 h of 12); listed under not done.
 - 00:58Z deepswe113 finished: 50.4 % (57/113), Wilson 41.4–59.5, card 61.8 (SERVING_NOTES 7.18). 14 TimeExceeded,
   all mostly waiting on the server and still progressing; prefill was 50 % of the device time.
+- 01:13Z release HEAD 609810346f9 validated (SERVING_NOTES 7.19): decode table above; served L1 margin 16064 B,
+  128/128 0.16 s / 11.25 ms, cold 0.745 / 2.775 s, parity 0 mismatches, burst 28×500 601.6 tok/s, 0 preemptions,
+  0 bad replies, 0 host-sampled steps.
