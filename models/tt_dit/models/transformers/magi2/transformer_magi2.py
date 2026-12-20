@@ -134,6 +134,7 @@ class PreviewAttention(Module):
         self.kv_bf8 = False  # low precision: K / V in bfloat8_b
         self.matmul_row_sums = False  # low precision: the softmax row sums on the math thread (score bound only)
         self.math_exp_tiles = 0  # low precision: exps per Q@K^T block on the math thread (score bound only)
+        self.accumulate_in_place = True  # score bound: each K chunk's P@V / row sums L1-accumulated onto the state
         self._sdpa_configs: dict[int, tuple] = {}  # local rows -> (program config, ccl offset)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -191,6 +192,7 @@ class PreviewAttention(Module):
             pc.stream_scores = fixed  # byte-identical; a few score row groups in L1 instead of the Q chunk
             pc.matmul_row_sums = fixed and self.matmul_row_sums  # LP: frees the pack thread, which bounds LoFi
             pc.math_exp_tiles = self.math_exp_tiles if fixed else 0  # LP: byte-identical; part of the exp off the pack
+            pc.accumulate_in_place = fixed and self.accumulate_in_place  # one add pass less per K chunk
             self._sdpa_configs[rows] = (pc, offset)
         return self._sdpa_configs[rows]
 
