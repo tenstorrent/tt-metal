@@ -6,6 +6,7 @@
 // collectives, Mm2dExtra). Argument layouts are the kernels' (tt-metal's 2D matmul kernels
 // in automatmul's own copies plus automatmul's in0 / in1 senders); cpp-op/parity checks the descriptors.
 
+#include <cstdlib>
 #include "mm2d_program.hpp"
 
 #include <algorithm>
@@ -283,6 +284,12 @@ Mm2dProgram build_batched_program(
         k.defines.emplace_back("AMM_FASTBLK", "1");
         if (q > 1) {
             k.defines.emplace_back("XRS_NPH", std::to_string(q));  // one phase per batch
+        }
+        // PV4 (DESIGN 2.104): a core's output block is one subblock (sh = Mt, sw = pcn): it stays in Dst (fp32) across
+        // the K blocks (AMM_DSTRES), no partials packed per block, no reload before the last one. The probe hook
+        // AMM_DSTRES_OFF=1 (an environment variable, measurement probes only) builds the spill path instead.
+        if (nb >= 2 && sh == pcm && nsw == 1 && !std::getenv("AMM_DSTRES_OFF")) {
+            k.defines.emplace_back("AMM_DSTRES", "1");
         }
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};

@@ -36,6 +36,10 @@
 // (amm_tern.h). In the last K block each subblock's result is packed to the scratch CB AMM_TERN_TMP (+ the bias row and
 // packed again with AMM_BIAS), then Dst = scratch x b (bcast rows / eltwise), x s (SFPU, AMM_TERN_SC = the fp32 bits),
 // + a (dest reuse: Dst -> SrcA), packed to the output; the matmul's configuration is restored for the next subblock.
+// AMM_DSTRES (PV4, host: the batched program when a core's output block is one subblock): the subblock stays in Dst
+// (fp32) across the K blocks: Dst is acquired at block 0, every block's matmul accumulates into it, and only the last
+// block commits and packs the output. No fp32 partials are packed per block and none are reloaded (the reload measured
+// 296-413 unpacker cycles at one or two tiles: srcA reconfiguration, copy and matmul inits, the copy; DESIGN 2.104).
 // AMM_RESID (X2, the fused matmul + reduce-scatter's steps 2-4): out = a @ W + R, R (bf16, cb_resid, the whole output
 // block in subblock order) packed onto the fp32 partials with L1 accumulation at the end of block nb - 2.
 #include <cstdint>
@@ -164,6 +168,16 @@ void kernel_main() {
     constexpr uint32_t out_cb = get_named_compile_time_arg_val("cb_out");
     constexpr uint32_t part_cb = get_named_compile_time_arg_val("cb_intermed0");
     constexpr bool spill = num_blocks > 1;
+#ifdef AMM_DSTRES
+    constexpr bool DSTRES = true;
+    static_assert(in0_num_subblocks == 1 && in1_num_subblocks == 1 && AMM_REM_W == 0,
+                  "AMM_DSTRES: one output subblock per core (it stays in Dst across the K blocks)");
+#if defined(AMM_RESID) || defined(AMM_IN0_TR) || !defined(FP32_DEST_ACC_EN)
+#error "AMM_DSTRES: fp32 Dst accumulation, no partials reload step (AMM_RESID) and no in0 transpose pass (AMM_IN0_TR)"
+#endif
+#else
+    constexpr bool DSTRES = false;
+#endif
 #if defined(AMM_FASTBLK) && defined(PACKER_L1_ACC)
     constexpr bool FASTBLK = true;
 #else
@@ -269,7 +283,9 @@ void kernel_main() {
                 // this subblock's width and tile count (the remainder subblock is the last of the row)
                 const uint32_t sw_ = (AMM_REM_W && sbc == in1_num_subblocks - 1) ? AMM_REM_W : out_subblock_w;
                 const uint32_t nt_ = out_subblock_h * sw_;
-                tile_regs_acquire();
+                if (!DSTRES || block == 0) {
+                    tile_regs_acquire();  // (AMM_DSTRES: once per output block, held across its K blocks)
+                }
                 if (enable_reload) {
                     reconfig_data_format_srca(in1_cb, part_cb);
                     copy_init(part_cb);
@@ -328,6 +344,13 @@ void kernel_main() {
 #endif
                 }
 #endif
+                if constexpr (DSTRES) {
+                    if (!last_out) {  // the sum stays in Dst: no commit, no partials pack
+                        part_off += nt_;
+                        in1_off += sw_;
+                        continue;
+                    }
+                }
 #if defined(AMM_MATH_ACT) && !defined(AMM_BIAS)
                 if (last_out) {  // NAT12: the activation on the final Dst tiles (with a bias: after it, below)
                     AMM_MATH_EPI(nt_);  // (its init first: amm_epi.h)
@@ -613,7 +636,8 @@ void kernel_main() {
         }
 #ifdef PACKER_L1_ACC
         // the partials stay in place (the packer adds into them); the last block reloads their sum
-        if (!FASTBLK && block < num_blocks - 2) {
+        if (DSTRES) {
+        } else if (!FASTBLK && block < num_blocks - 2) {
             for (uint32_t s = 0; s < in0_num_subblocks; ++s) {
                 for (uint32_t c = 0; c < in1_num_subblocks; ++c) {
                     const uint32_t n_ = out_subblock_h * ((AMM_REM_W && c == in1_num_subblocks - 1) ? AMM_REM_W
@@ -623,11 +647,11 @@ void kernel_main() {
                 }
             }
         }
-        if (block == num_blocks - 2) {
+        if (block == num_blocks - 2 && !DSTRES) {
             enable_reload = true;
         }
 #else
-        if constexpr (spill) {
+        if constexpr (spill && !DSTRES) {
             enable_reload = true;
         }
 #endif
