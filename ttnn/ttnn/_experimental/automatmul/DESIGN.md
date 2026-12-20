@@ -17442,7 +17442,8 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     PK_DOOR 75 overs + 164 unmeasured; PK_D8 83 + 228; PK_NBMIN=3 83 + 147; XP_KEEP 72 + 34; all four 37 + 314. No
     variant reaches the bar on the measured moves, so none is the default (§4 TINY15-1).
 - **TINY16 (2026-12-20, same branch; tools `scratchpad/tiny16`): PK narrowed to where its compute binds; PK_DOOR and PK_D8
-  default; NAT25 merged. RESULTS PENDING (Galaxy ABBA below).**
+  default; NAT25 merged; BANDS pack overlap. NOT merge-ready: 5 measured overs, all 8-row th-row 1D picks (TINY14's), and
+  93 PK-scope moves unmeasured (below).**
   - **Galaxy 298801 (bh-glx-110-a09u02, tree 180ef29ebe0; scratchpad/tiny16/r298801): test_automatmul_tiny 230 / 230,
     test_automatmul_1d 82 / 82; forced PK timed variants, two passes (spread <= 0.31 %).** Sustained us by pcn / ibw /
     subblock: A (M40 K4096 N16384 bf8 HiFi2 th16): p11 i1 1x1 226.0; i2 1x1 177.6; i4 1x1 170.9; i8 1x1 182.5; p12 i2 1x2 /
@@ -17460,8 +17461,19 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     two-block cells) and >= the il read of its block (Rb / nb). PK's gain is its compute (32-row tiles); where the sender or
     the weight read binds, PK does not speed the call up and its price there is the one that measured under (TINY13b-1), so
     the th-row 1D or BANDS keeps the call. PK_DOOR (the door share on PK's sender) and PK_D8 (d <= 8) are on by default
-    (hooks PK_DOOR=0 / PK_D8=0). Offline over the 659 moves 298614 / 298615 measured: 0 overs among those that stay; c_m40
-    K3072 N4096 falls to the 8-row tt 1D p2i6 (TINY14 measured 0.845 of tt), K1024 N16384 to the 8-row tt 1D p8i2.
+    (hooks PK_DOOR=0 / PK_D8=0). c_m40 K3072 N4096 falls to the 8-row tt 1D p2i6, K1024 N16384 to the 8-row tt 1D p8i2.
+  - **ABBA, Galaxy 298876 / 298877 (tree 2c1a9497188 = 15b1837c0e4 + NAT25; scratchpad/tiny16/abba16*.txt): the test
+    taken on the candidate's own block FAILED: 454 moves, median new / old 0.880, 83 over the head (PK 77, th-row 1D 6).**
+    tiny 230 / 230, 1d 82 / 82. PK escaped the test by wider slices (pcn 13-20 on fewer cores, longer blocks) and lost there
+    (bf4 30 / 88 over, bf8 29 / 152, bf16 18 / 158; PK price / measured 0.79-0.97 on the overs). So the test is now the
+    call's: the block at the finest slice width the grid allows (Cfg::pk_pcn0 = cdiv(Nt, cores); the pairs scale with
+    pcn), hook PK_CB=c the candidate's block. Role pre25 (the branch without NAT25, 94 cells): 12 over the head.
+    Offline over every measured configuration (TINY13b j2, 298876 / 298877 new and pre25; scratchpad/tiny16/ev16.py): 174
+    moves, 81 measured, median 0.817, 0 PK overs; 5 overs, all 8-row th-row 1D picks the PK test hands back (TINY14's
+    measured four: m64 K512-4096 N2048 p1i8 1.007-1.072, m40 K3072 N8192 p4i6 1.043; PK measured 0.85-0.95 on the same
+    cells, at the slices the call-level test now refuses); 93 moves unmeasured. Release cells measured: c_m40 K3072 p2i6
+    0.763 of the head / 0.919 of tt, K1024 p8i2 0.810 / 0.809, K4096 N4096 p2i8 0.956 / 0.820, K2048 N8192 p3i8 0.927 /
+    0.857. Gates: tra_m32 in place (accepted) and QB2 trb_n2k_m32 in place p3i32 -> p3i16 (NAT25 + this branch only).
   - **NAT25 merged (12767c1d38f).** Its 1 x 1 HiFi pair (max(unpack + 9, MVMUL) + call) and the DRAM output's write
     requests in the TDP activity reach cost1d; the merge counts PK's writer requests as its th-row pages (pk_mt x Nt, two
     writes each at th 8). It moves 81 of the 454 grid moves' new picks; the hooks 2D_P1X1=1, WREQ=0 reproduce the branch

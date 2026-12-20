@@ -92,9 +92,9 @@ ones this package applies (the ops' arguments):
   PK_D8=0             C++ (TINY16): default on: PK candidates bounded by IL_D_TINY (d = ibw x cdiv(pcn, 8) <= 8) as the
                       th-row 1D; 0 = off (A / B only)
   PK_NBMIN=N          C++ (TINY15): PK candidates with at least N K blocks only (A / B)
-  PK_CB=0|s           C++ (TINY16): default on: PK candidates only where the compute block is at least the sender's serial
-                      chain (issue + multicast + flag) and the il weight read of its block; s = the sender's chain only;
-                      0 = off (A / B only)
+  PK_CB=0|s|c         C++ (TINY16): default on: PK only where its compute block, taken at the finest slice width the grid
+                      allows, is at least the sender's serial chain (issue + multicast + flag) and the il weight read of its
+                      block; s = the sender's chain only; c = the candidate's own block; 0 = off (A / B only)
   BANDS_PO=0          C++ (TINY16, DESIGN.md 2.97 TINY16): the BANDS spill pack priced serially after the math (default: overlapped
                       with the next subblock's math, + C_PACK_HO a subblock; cross re-price on th-row tiles only; A / B only)
   XP_KEEP=1           C++ (TINY15): the chosen BANDS plan keeps its BANDS-scope price in the cross-mode comparison (no TINY12

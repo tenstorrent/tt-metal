@@ -140,6 +140,9 @@ struct Cfg {
     // page's bytes: the amm sender reads pk_mt x ibw pages a block (in0_pages), the multicast carries the block's 32-row
     // tiles (in0_mc_bytes), the writer writes pk_mt x pcn pages (in pieces of half a page at th 8)
     uint32_t pk = 0, pk_mt = 0, pk_pb = 0, pk_ob = 0;
+    // TINY16 (DESIGN.md 2.97 TINY16): the finest slice width the grid allows (cdiv(Nt, its cores)): PK's compute test is
+    // taken at that split, so a wider slice (fewer cores, longer blocks) does not make a call compute-bound
+    uint32_t pk_pcn0 = 0;
 };
 
 struct Terms {
