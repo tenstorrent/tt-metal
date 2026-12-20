@@ -2712,6 +2712,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         if (!mm_sums) {
             return cb_col_identity;
         }
+        if (const char* dev = std::getenv("TT_SDPA_DEV_FULL_ONES"); dev != nullptr && dev[0] == '1') {
+            return cb_col_identity;  // DEV ONLY: the 32x32 identity (A/B)
+        }
         const uint32_t cb_index = next_cb_index++;
         const uint32_t half_tile_size = scalar_tile_size / 2;
         desc.cbs.push_back(CBDescriptor{
