@@ -203,7 +203,7 @@ inline void _llk_math_eltwise_binary_broadcast_addrmod_(const MathFidelitySchedu
 }
 
 /**
- * @brief True when a HiFi3 or HiFi4 column broadcast tile runs @ref _llk_math_eltwise_binary_broadcast_column_pairs_: three or more fidelity phases after
+ * @brief True when a HiFi3 or HiFi4 column broadcast tile runs @ref _llk_math_eltwise_binary_broadcast_face_pairs_: three or more fidelity phases after
  * the source formats, four faces and two row groups per face.
  *
  * @tparam BROADCAST_TYPE: Sets the broadcast type, values = <COL/ROW/SCALAR>
@@ -228,7 +228,7 @@ inline bool broadcast_column_pairs_selected(const MathFidelitySchedule fidelity,
 
 /**
  * @brief True when a HiFi3 or HiFi4 column broadcast tile of two faces side by side that fit one row group each runs
- * @ref _llk_math_eltwise_binary_broadcast_column_pairs_ with one row group per face: two or more fidelity phases after the source formats.
+ * @ref _llk_math_eltwise_binary_broadcast_face_pairs_ with one row group per face: two or more fidelity phases after the source formats.
  *
  * @tparam BROADCAST_TYPE: Sets the broadcast type, values = <COL/ROW/SCALAR>
  * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity
@@ -252,35 +252,74 @@ inline bool broadcast_column_tiny_pairs_selected(const MathFidelitySchedule fide
 }
 
 /**
- * @brief Sets up addrmods and mop config for a HiFi3 or HiFi4 column broadcast multiply that runs each face row in one pass, see
- * @ref broadcast_column_pairs_selected and @ref broadcast_column_tiny_pairs_selected.
+ * @brief True when a HiFi3 or HiFi4 row broadcast tile runs @ref _llk_math_eltwise_binary_broadcast_face_pairs_ one face column per pass: three or more
+ * fidelity phases after the source formats, four faces and two row groups per face.
  *
- * The unpacker posts each SrcB face once per face, and both faces of a face row broadcast the same source face. Math runs a face row in one pass,
- * phase-major over its 2 * GROUPS row groups, so a dependent phase issues 2 * GROUPS instructions behind its producer. Phase 0 releases the first face's
- * SrcB post after its row groups and reads the second post from then on.
+ * @tparam BROADCAST_TYPE: Sets the broadcast type, values = <COL/ROW/SCALAR>
+ * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity
+ * @param fidelity: Resolved source-format phase schedule.
+ * @param tensor_shape: Face grid and face row/column dimensions for the operand tile
+ */
+template <BroadcastType BROADCAST_TYPE, ckernel::MathFidelity MATH_FIDELITY_TYPE>
+inline bool broadcast_row_pairs_selected(const MathFidelitySchedule fidelity, const TensorShape& tensor_shape)
+{
+    if constexpr (
+        BROADCAST_TYPE != BroadcastType::ROW || (MATH_FIDELITY_TYPE != ckernel::MathFidelity::HiFi3 && MATH_FIDELITY_TYPE != ckernel::MathFidelity::HiFi4) ||
+        MAX_FACE_R_DIM != 2 * ELTWISE_MATH_ROWS)
+    {
+        return false;
+    }
+    else
+    {
+        return fidelity.phase_count > 2 && tensor_shape.total_num_faces() == NUM_FACES;
+    }
+}
+
+/**
+ * @brief Sets up addrmods and mop config for a HiFi broadcast multiply that runs two faces that broadcast the same source face in one pass, see
+ * @ref broadcast_column_pairs_selected, @ref broadcast_column_tiny_pairs_selected and @ref broadcast_row_pairs_selected.
+ *
+ * Math runs a pass phase-major over its 2 * GROUPS row groups, so a dependent phase issues 2 * GROUPS instructions behind its producer. The unpacker posts
+ * each SrcB face once per face. Column broadcast passes the two faces of a face row: both posts hold the same source face, so phase 0 releases the first
+ * post after the first face's row groups and the pass reads the second post from then on. Row broadcast passes the two faces of a face column (0 and 2 on
+ * the first post, 1 and 3 on the second), then releases the last two posts, which repeat the first two, unread.
  *
  * @tparam ELTWISE_BINARY_TYPE: Type of eltwise binary op, ELWMUL
+ * @tparam BROADCAST_TYPE: COL, or ROW with GROUPS 2
  * @tparam GROUPS: Row groups per face: 2 for a four-face tile (two face rows), 1 for two faces side by side that fit one row group each (one face row)
  * @param fidelity: Resolved source-format phase schedule with phase_count > 2, or > 1 when GROUPS is 1.
  * @param acc_to_dest: When true, the first phase accumulates into dest as well.
  */
-template <EltwiseBinaryType ELTWISE_BINARY_TYPE, std::uint32_t GROUPS>
-inline void _llk_math_eltwise_binary_broadcast_column_pairs_(const MathFidelitySchedule fidelity, const bool acc_to_dest)
+template <EltwiseBinaryType ELTWISE_BINARY_TYPE, BroadcastType BROADCAST_TYPE, std::uint32_t GROUPS>
+inline void _llk_math_eltwise_binary_broadcast_face_pairs_(const MathFidelitySchedule fidelity, const bool acc_to_dest)
 {
     static_assert(GROUPS == 1 || GROUPS == 2, "A face spans one or two row groups");
-    constexpr std::uint32_t BCAST = p_elwise::SRCB_BCAST_COL;
+    static_assert(BROADCAST_TYPE == BroadcastType::COL || (BROADCAST_TYPE == BroadcastType::ROW && GROUPS == 2), "Row passes take four-face tiles");
+    constexpr bool ROW_PASS       = BROADCAST_TYPE == BroadcastType::ROW;
+    constexpr std::uint32_t BCAST = ROW_PASS ? p_elwise::SRCB_BCAST_ROW : p_elwise::SRCB_BCAST_COL;
+    // A row pass skips the face between the two faces of its face column and reads SrcB row 0 only.
+    constexpr std::uint32_t face_gap  = ROW_PASS ? MAX_FACE_R_DIM : 0;
+    constexpr std::uint32_t srcb_step = ROW_PASS ? 0 : ELTWISE_MATH_ROWS;
+    // The second face of a column pass switches to the second post.
+    constexpr std::uint32_t SWITCH = ROW_PASS ? p_elwise::CLR_NONE : p_elwise::CLR_SRCB_VLD;
     // Back to the first row group of the pass: two's complement, val() masks the increment to the field width.
-    constexpr std::uint32_t rewind = (2 * GROUPS - 1) * ELTWISE_MATH_ROWS;
+    constexpr std::uint32_t rewind = (2 * GROUPS - 1) * ELTWISE_MATH_ROWS + face_gap;
+    // From the last row group of a pass to the first of the next pass.
+    constexpr std::uint32_t pass_step = (ROW_PASS ? 1 : 2) * GROUPS * ELTWISE_MATH_ROWS - rewind;
 
-    addr_mod_t {
-        .srca = {.incr = ELTWISE_MATH_ROWS}, .srcb = {.incr = ELTWISE_MATH_ROWS}, .dest = {.incr = ELTWISE_MATH_ROWS}, .fidelity = {.incr = 0, .clr = 0}}
-        .set(ADDR_MOD_0);
+    addr_mod_t {.srca = {.incr = ELTWISE_MATH_ROWS}, .srcb = {.incr = srcb_step}, .dest = {.incr = ELTWISE_MATH_ROWS}, .fidelity = {.incr = 0, .clr = 0}}.set(
+        ADDR_MOD_0);
     // Second face of the pass: SrcB back to the start of the face.
-    addr_mod_t {.srca = {.incr = ELTWISE_MATH_ROWS}, .srcb = {.clr = 1}, .dest = {.incr = ELTWISE_MATH_ROWS}, .fidelity = {.incr = 0, .clr = 0}}.set(
-        ADDR_MOD_1);
-    // End of the pass: next face row, first fidelity phase.
-    addr_mod_t {.srca = {.incr = ELTWISE_MATH_ROWS}, .srcb = {.clr = 1}, .dest = {.incr = ELTWISE_MATH_ROWS}, .fidelity = {.incr = 0, .clr = 1}}.set(
-        ADDR_MOD_2);
+    addr_mod_t {
+        .srca = {.incr = ELTWISE_MATH_ROWS + face_gap}, .srcb = {.clr = 1}, .dest = {.incr = ELTWISE_MATH_ROWS + face_gap}, .fidelity = {.incr = 0, .clr = 0}}
+        .set(ADDR_MOD_1);
+    // End of the pass: next pass, first fidelity phase.
+    addr_mod_t {
+        .srca     = {.incr = static_cast<std::uint8_t>(pass_step)},
+        .srcb     = {.clr = 1},
+        .dest     = {.incr = static_cast<std::uint16_t>(pass_step)},
+        .fidelity = {.incr = 0, .clr = 1}}
+        .set(ADDR_MOD_2);
     addr_mod_t {
         .srca     = {.incr = static_cast<std::uint8_t>(-rewind)},
         .srcb     = {.clr = 1},
@@ -288,9 +327,11 @@ inline void _llk_math_eltwise_binary_broadcast_column_pairs_(const MathFidelityS
         .fidelity = {.incr = fidelity.phase_increment, .clr = 0}}
         .set(ADDR_MOD_3);
 
-    // 2 * GROUPS slots hold phase 0, the rest the steps of a later phase. TTI encodings must be immediates, so the accumulate bit is a literal in each branch.
+    // 2 * GROUPS slots hold phase 0, the rest the steps of a later phase, then for a row pass the end of the tile. TTI encodings must be immediates, so the
+    // accumulate bit is a literal in each branch.
     constexpr std::uint32_t PHASE0_LEN  = 2 * GROUPS;
-    constexpr std::uint32_t REPLAY_LEN  = 2 * PHASE0_LEN - 1;
+    constexpr std::uint32_t TAIL_LEN    = ROW_PASS ? 5 : 0;
+    constexpr std::uint32_t REPLAY_LEN  = 2 * PHASE0_LEN - 1 + TAIL_LEN;
     constexpr std::uint32_t REPLAY_BASE = broadcast_replay_base<REPLAY_LEN>();
     load_replay_buf<REPLAY_BASE, REPLAY_LEN>(
         [acc_to_dest]
@@ -301,7 +342,7 @@ inline void _llk_math_eltwise_binary_broadcast_column_pairs_(const MathFidelityS
                 {
                     TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
                 }
-                TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                TTI_ELWMUL(SWITCH, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
                 if constexpr (GROUPS == 2)
                 {
                     TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
@@ -314,7 +355,7 @@ inline void _llk_math_eltwise_binary_broadcast_column_pairs_(const MathFidelityS
                 {
                     TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
                 }
-                TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                TTI_ELWMUL(SWITCH, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
                 if constexpr (GROUPS == 2)
                 {
                     TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
@@ -330,15 +371,32 @@ inline void _llk_math_eltwise_binary_broadcast_column_pairs_(const MathFidelityS
             {
                 TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
             }
+            if constexpr (ROW_PASS)
+            {
+                // Last row group, then release the two unread posts, each once math is idle and the post has landed.
+                TTI_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/);
+                TTI_STALLWAIT(p_stall::STALL_MATH, 0, p_stall::MATH, p_stall::SRCB_VLD);
+                TTI_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0);
+                TTI_STALLWAIT(p_stall::STALL_MATH, 0, p_stall::MATH, p_stall::SRCB_VLD);
+                TTI_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0);
+            }
         });
     ckernel_template temp(
-        GROUPS /*outer loop: face rows, as many as the row groups per face*/,
+        GROUPS /*outer loop: passes, as many as the row groups per face*/,
         fidelity.phase_count - 1 /*inner loop: later phases*/,
         TT_OP_REPLAY(REPLAY_BASE + PHASE0_LEN /*start_idx*/, PHASE0_LEN - 1, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
         TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/));
     temp.set_start_op(TT_OP_REPLAY(REPLAY_BASE /*start_idx*/, PHASE0_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
     temp.set_last_inner_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
-    temp.set_last_outer_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
+    if constexpr (ROW_PASS)
+    {
+        temp.set_last_outer_loop_instr(
+            TT_OP_REPLAY(REPLAY_BASE + 2 * PHASE0_LEN - 1 /*start_idx*/, TAIL_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+    }
+    else
+    {
+        temp.set_last_outer_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
+    }
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
@@ -398,11 +456,15 @@ inline void _llk_math_eltwise_binary_broadcast_init_(
     const auto fidelity = math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format);
     if (broadcast_column_pairs_selected<BROADCAST_TYPE, MATH_FIDELITY_TYPE>(fidelity, tensor_shape))
     {
-        _llk_math_eltwise_binary_broadcast_column_pairs_<ELTWISE_BINARY_TYPE, 2>(fidelity, acc_to_dest);
+        _llk_math_eltwise_binary_broadcast_face_pairs_<ELTWISE_BINARY_TYPE, BroadcastType::COL, 2>(fidelity, acc_to_dest);
     }
     else if (broadcast_column_tiny_pairs_selected<BROADCAST_TYPE, MATH_FIDELITY_TYPE>(fidelity, tensor_shape))
     {
-        _llk_math_eltwise_binary_broadcast_column_pairs_<ELTWISE_BINARY_TYPE, 1>(fidelity, acc_to_dest);
+        _llk_math_eltwise_binary_broadcast_face_pairs_<ELTWISE_BINARY_TYPE, BroadcastType::COL, 1>(fidelity, acc_to_dest);
+    }
+    else if (broadcast_row_pairs_selected<BROADCAST_TYPE, MATH_FIDELITY_TYPE>(fidelity, tensor_shape))
+    {
+        _llk_math_eltwise_binary_broadcast_face_pairs_<ELTWISE_BINARY_TYPE, BroadcastType::ROW, 2>(fidelity, acc_to_dest);
     }
     else
     {
