@@ -316,14 +316,16 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["gate_up_weight_ring_blocks"] = p.gate_up_weight_ring_blocks;
     options["gate_up_block_bytes"] = p.weight_block_tiles * w_tile;
     options["gate_up_blocks_per_expert"] = p.gate_up_k_blocks;
-    // Gate/up weight reads in flight a core: 1 at 16+ experts a chip with whole-tile gate / up - a bank's cores then
-    // share it evenly (at 2, some cores of a bank got far more of it than others: GLM-5.3 4x4, 80 / 160 / 240 tokens
-    // an expert -3 to -5%) - else 2 (fewer experts a chip and the half-width units need the second read in flight: 1
-    // slowed them up to +7%).
+    // Whole-tile gate/up cores share their DRAM bank more evenly with one read at 16+ local experts.
+    // For packed single-row-tile inputs, the same NCRISC forwards x and reads gate/up weights.
+    // Limit it to one read for half-width gathers or when a weight read exceeds a whole x block.
+    // Full-width gathers with smaller reads (e.g. DeepSeek V4.1 Flash) still benefit from two.
     constexpr uint32_t kOneReadMinExperts = 16;
-    const uint32_t gu_rif =
-        E >= kOneReadMinExperts && !p.half_width_gate_up ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
-    options["gate_up_reads_in_flight"] = gu_rif;
+    const uint32_t weight_read_bytes = p.weight_block_tiles * w_tile / p.gate_up_block_pieces;
+    const bool limit_packed_reads =
+        cfg.x_packed && XR == 1 && (p.super_block_tiles < packed_expert_rows::kColumns || weight_read_bytes > x_bytes);
+    const bool one_read = p.half_width_gate_up ? limit_packed_reads : E >= kOneReadMinExperts;
+    options["gate_up_reads_in_flight"] = one_read ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
     options["gate_up_read_pieces"] = p.gate_up_block_pieces;
     options["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
     options["gate_up_mailbox_sem"] = 0;

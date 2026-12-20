@@ -25,6 +25,12 @@ on each trace replay. Both paths fence all reads before publishing the gather.
 For other configurations, full-width segments use one completion barrier per
 batch and half-width segments overlap two groups using separate NoC transaction
 IDs. The reader always waits for the group's reads before publishing its data.
+
+Each gate/up core forwards activations and reads its weights on the same NCRISC.
+For packed inputs with one activation row tile and 16-column gate/up units, the
+factory limits each core to one outstanding weight read when the gather uses
+half-width segments or a single weight read is larger than the activation block.
+Other single-row layouts with 16-column units keep two reads in flight.
 The gate/up, down and combine computations are unchanged.
 
 ## What it does
