@@ -46,9 +46,10 @@ def test_kernel_descriptor_legacy_positional_constructor():
 
 def test_dram_config_descriptor():
     """The DRAM-core kernel config and a kernel descriptor that holds it; no device."""
-    assert ttnn.DramConfigDescriptor().noc == ttnn.NOC.NOC_0
+    # ttnn.NOC has two names per value, and a value read back from C++ comes with the first one: compare values.
+    assert ttnn.DramConfigDescriptor().noc.value == ttnn.NOC.NOC_0.value
     config = ttnn.DramConfigDescriptor(noc=ttnn.NOC.NOC_1)
-    assert config.noc == ttnn.NOC.NOC_1
+    assert config.noc.value == ttnn.NOC.NOC_1.value
 
     # Logical DRAM cores: CoreCoord(bank, endpoint).
     cores = [ttnn.CoreCoord(bank, 2) for bank in range(8)]
@@ -58,7 +59,7 @@ def test_dram_config_descriptor():
         config=config,
     )
     assert isinstance(kernel.config, ttnn.DramConfigDescriptor)
-    assert kernel.config.noc == ttnn.NOC.NOC_1
+    assert kernel.config.noc.value == ttnn.NOC.NOC_1.value
 
     program = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[])
     for c in cores:
