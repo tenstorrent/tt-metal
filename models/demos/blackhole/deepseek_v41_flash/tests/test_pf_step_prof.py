@@ -51,6 +51,9 @@ SCEN = [
 ]
 LONG = int(os.environ.get("PF_LONG", "527000"))
 LONG_AT = [int(x) for x in os.environ.get("PF_LONG_AT", "0,30720,128000,522240").split(",") if x]
+F128_AT = [
+    int(x) for x in os.environ.get("PF_F128_AT", "").split(",") if x
+]  # (f128k: more profiled piece starts than the final)
 PROF = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
 REC = os.environ.get("PF_REC", "1" if PROF else "0") == "1"
 PIPE = os.environ.get("PF_PIPE", "1") == "1"
@@ -391,7 +394,7 @@ def test_pf_step_prof(mesh_device):
                     ids = s32 + _ids(extra, 40 + extra)
                     reqs[sc] = d.request(sc, 0, ids, start=32768, prof={32768, "final"})
                 elif sc == "f128k":
-                    reqs[sc] = d.request(sc, 0, s128, prof={"final"})
+                    reqs[sc] = d.request(sc, 0, s128, prof={"final"} | set(F128_AT))
                 elif sc == "hit128":
                     reqs[sc] = d.request(sc, 0, s128 + _ids(2000, 2128), start=130560, prof={130560, "final"})
                 elif sc == "long":
