@@ -441,7 +441,7 @@ def test_eltwise_binary_broadcast_math_tile_shape_quasar(
         request.applymarker(
             pytest.mark.xfail(
                 strict=True,
-                reason="fails the golden on main (de63e358) with the run-time and the compile-time math tile shape alike: the Dest section base is written while the MOP of the previous tile is still issuing, see ROOTCAUSE_lofi_tiny",
+                reason="the same Column LoFi tile [8, 32] ids of the existing test fail the golden on main (de63e358) with the run-time math tile shape, and here with the compile-time one: the Dest section base is written while the MOP of the previous tile is still issuing",
             )
         )
     test_eltwise_binary_broadcast_quasar(
