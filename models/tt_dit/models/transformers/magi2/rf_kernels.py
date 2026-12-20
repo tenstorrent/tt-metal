@@ -10,8 +10,8 @@
   sums of squares, the TP devices' sums exchanged over the fabric inside the op, then norm_apply's arithmetic on the
   kept h (bit-identical to add_sumsq, the TP all-gather and norm_apply).
 - `side_merge`: the merge of the window attention's per-device side-query partials.
-- `sum_parts`: x [1, P, R, C] summed over its P parts in order (the order norm_apply sums the norms' row statistics
-  gathered over TP in), instead of P slices and P - 1 adds.
+- `sum_parts`: x [1, P, R, C] summed over its P parts in order (the norms' row statistics gathered over TP), instead
+  of P slices and P - 1 adds.
 """
 
 from __future__ import annotations

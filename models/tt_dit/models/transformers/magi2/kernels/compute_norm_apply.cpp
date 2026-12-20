@@ -43,9 +43,6 @@ constexpr uint32_t D_ACC = 0, D_OP = 1;
 constexpr uint32_t INV_BITS = get_compile_time_arg_val(7);
 constexpr uint32_t EPS_BITS = get_compile_time_arg_val(8);
 constexpr uint32_t CB_RS = get_compile_time_arg_val(9);
-// SS_PARTS > 1: CB_RB carries that many partial sums per row-tile, summed first in their order
-// (((p0 + p1) + p2) + ..., SFPU fp32 adds as compute_rf_parts.cpp).
-constexpr uint32_t SS_PARTS = get_compile_time_arg_val(10);
 
 FORCE_INLINE void round_to_bf16() {
     constexpr uint32_t f32 = static_cast<uint32_t>(DataFormat::Float32);
@@ -87,24 +84,18 @@ void kernel_main() {
                 cbrs.pop_front(1);
                 cbf.pop_front(1);
             }
-            cbrb.wait_front(SS_PARTS);
+            cbrb.wait_front(1);
             tile_regs_acquire();
             reconfig_data_format_srca(CB_RB);
             copy_init(CB_RB);
             copy_tile(CB_RB, 0, D_ACC);
-            for (uint32_t t = 1; t < SS_PARTS; ++t) {
-                copy_init(CB_RB);
-                copy_tile(CB_RB, t, D_OP);
-                add_binary_tile_init();
-                add_binary_tile(D_ACC, D_OP, D_ACC);
-            }
             binop_with_scalar_tile_init();
             mul_unary_tile(D_ACC, INV_BITS);
             add_unary_tile(D_ACC, EPS_BITS);
             rsqrt_tile_init();
             rsqrt_tile<RsqrtMode::Default>(D_ACC);
             tile_regs_commit();
-            cbrb.pop_front(SS_PARTS);
+            cbrb.pop_front(1);
             tile_regs_wait();
             cbrs.reserve_back(1);
             pack_reconfig_data_format(CB_RS);
