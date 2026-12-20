@@ -3592,7 +3592,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_sfpu_ema_quasar": "perf_sfpu_ema_quasar"},
     },
     "perf_sfpu_ternary_quasar": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "approx_mode",
             "data_copy_type",
@@ -3615,6 +3615,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "num_faces_A",
             "num_faces_B",
             "out_tile",
+            "ternary_scalar_bits",
             "tile_cnt",
             "unpack_to_dest",
             "unpacker_engine_sel",
@@ -3625,6 +3626,8 @@ PERF_TEST_SCHEMAS_QSR = {
             "perf_sfpu_where_quasar": "perf_sfpu_ternary_quasar",
             "perf_sfpu_ternary_quasar": "perf_sfpu_ternary_quasar",
         },
+        # where ignores the scalar; v5 rows were where only.
+        "column_defaults": {"ternary_scalar_bits": 1073741824},
     },
     "perf_topk_xl_quasar": {
         "version": 2,

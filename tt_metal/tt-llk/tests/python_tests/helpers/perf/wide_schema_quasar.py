@@ -149,6 +149,7 @@ DB_SCHEMA = [
     Column("src0_tile_idx", "int64", True, "configuration"),
     Column("src1_tile_idx", "int64", True, "configuration"),
     Column("tail_elements", "int64", True, "configuration"),
+    Column("ternary_scalar_bits", "int64", True, "configuration"),
     # TopK (perf_topk_quasar): K and the matrix width drive the merge pipeline. The rest are
     # columns here because TOPK emits them for every test that uses it; the Quasar kernel reads
     # only topk_k, topk_matrix_width, topk_sort_direction and topk_stable_sort, so on Quasar the
