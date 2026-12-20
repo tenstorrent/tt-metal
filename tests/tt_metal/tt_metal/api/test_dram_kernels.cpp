@@ -462,6 +462,11 @@ TEST_F(DramKernelFixture, DramKernelFromProgramDescriptor) {
         write_data.size() * sizeof(uint32_t),
         tt_cxy_pair(mesh_device_->build_id(), tensix_virtual),
         tensix_l1_base_);
+    // DRISC L1 keeps its content between runs: clear the word the kernel writes, so that the value an earlier run of
+    // this test left there cannot pass the check below.
+    const uint32_t cleared = 0;
+    MetalContext::instance().get_cluster().write_core(
+        &cleared, sizeof(uint32_t), tt_cxy_pair(mesh_device_->build_id(), drisc_virtual), drisc_l1_noc_addr_);
 
     KernelDescriptor kernel;
     kernel.kernel_source = "tests/tt_metal/tt_metal/test_kernels/misc/drisc_l1_transfer.cpp";
