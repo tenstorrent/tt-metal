@@ -208,6 +208,51 @@ PipePlan plan_pipe(const PipeShape& s) {
                 res_cyc = gm_res;
             }
         }
+        // GCB7 (DESIGN.md 2.95, section 4 GCB7-1): the paced gather. When the weight stream bounds the layer, the gather
+        // need not run ahead of it: read shard j (one read at a time, in compute's order) only once this core's pipe
+        // has landed block j - P. Measured (Galaxy 297599, the producer probe): the direct gather's start-of-call burst
+        // (every ring core 23 shards in and out at once) slows the dram_prefetcher's writes into the same cores and
+        // its layer-end barrier, +1.1 k cycles a layer on tg_ff2, so where the stream binds the burst costs the
+        // producer. Ring order (stream_in1): the direct reads in compute's order, every step a different owner.
+        // K order: shard 0 is needed first everywhere, so the K-order read goes through GMC's sender (one read and
+        // one multicast per shard; R direct readers of one owner would queue at its port). P covers one shard's
+        // latency at the stream's period: P = ceil(lat / period), at least 1. Taken when the paced gather's resident
+        // matmul (the last shard one read after the stream's last block, or one read after the previous shard when a
+        // read outlasts a period) stays within the stream: the price is unchanged. Hook PIPE_PACE=0 (never) / N (forced, P N).
+        {
+            const bool kord_ok = !s.ring_order && s.n_rects == 1 && s.R >= 2 && s.mc_hops > 0 && s.force_gmc != 0;
+            const double H = double(s.mc_hops);
+            const double lat = s.ring_order ? rt + step
+                                            : rt + step + noc::mc_unlinked(shard_b, H, double(s.R - 1)) +
+                                                  noc::mc_packet(4.0, H, double(s.R - 1), true, false) +
+                                                  noc::lat_oneway(H);
+            const double a0p = s.ring_order ? rt + step : lat;
+            // the paced gather: shard j lands one read after block j - P lands, or one read after shard j - 1 when a
+            // read outlasts a period (one read at a time)
+            const double in0_p = lat + double(s.NB - 1) * std::max(p.period_cyc, lat);
+            const double res_p = std::max(a0p + comp, in0_p + c_block) + pack;
+            // (Galaxy 297768, 5 ABBA rounds, paced vs not: ring32_stream 1.0056 vs 1.0105 of tt-metal (10 rounds 1.0042
+            // vs 1.0091), ff1_r64_stream 0.9450 vs 0.9466; K order through GMC: tg_ff2 1.0116 vs 1.0144 but tg_ff1
+            // 1.0032 vs 1.0002. The producer probe shows the paced K-order gather equalizes the producer's writes with
+            // tt-metal's, while its reader-side staging waits grow by about as much: the K-order (GMC) pace is not
+            // a gain that holds, so it is the hook's only (PIPE_PACE=N); ring order is taken by price.)
+            bool pace = s.ring_order && res_p <= stream_from(a0p);
+            uint32_t P = uint32_t(std::clamp(std::ceil(lat / std::max(1.0, p.period_cyc)), 1.0, double(s.R - 1)));
+            if (s.force_pace == 0) {
+                pace = false;
+            } else if (s.force_pace > 0 && (s.ring_order || kord_ok)) {
+                pace = true;
+                P = uint32_t(s.force_pace);
+            }
+            if (pace) {
+                p.in0_pace = P;
+                if (!s.ring_order) {
+                    p.in0_gmc = 1;
+                }
+                in0_cyc = in0_p;
+                res_cyc = res_p;
+            }
+        }
     } else if (s.in0_stream) {
         // GCB4 streamed activation (M x K over L1): every worker reads all NB blocks itself, one at a time into a
         // two-block ring, at its NIU's rate (MODE 1: a read per tile; MODE 0: a read per (block, row, shard run));
