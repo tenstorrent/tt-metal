@@ -140,6 +140,9 @@ def test_adapter_acks(mesh_device, tmp_path):
                     ]
 
     class Sink(LayerCompletionSink):
+        def chunk_failed(self, slot_id, pos_start, pos_end):
+            pytest.fail(f"Chunk failure in slot {slot_id} [{pos_start}, {pos_end})")
+
         def layers_completed(self, layer_start, layer_end, slot_id, pos_start, pos_end):
             for layer_idx in range(layer_start, layer_end):
                 on_layer(layer_idx, (int(slot_id), int(pos_start), int(pos_end)))
