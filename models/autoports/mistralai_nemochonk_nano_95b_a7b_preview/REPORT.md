@@ -4,7 +4,72 @@ STATUS: current item: rc_final2 Terminal-Bench 4.1 seeded 24-task subset (44ac37
 
 Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.json).
 
-(sections filled as the run progresses)
+## Outcomes at the release config (44ac37d56ea and later REPORT-only commits; every default set)
+Release config: fused decode programs for every layer; MQA decode fused at B=1 and interim at B=16 (fused B=16 hung in
+serving, opt-in); MoE EPB16=2 with RED2/UPUSH/W2UP_STAGE; prefill sparse MQA with bf16 selection (SEL32 opt-in after
+a served OOM); KCHUNK above 128K keys; per-row prefill (batched prefill opt-in); device sampling with min_p; prefix
+caching with GDP snapshots; serve.sh defaults (max context 1048576, decode buckets 1 and 16, KV pool 8208 blocks).
+
+### 1. Decode (final_speed, 03:30Z; DRAM util = bytes per chip per step / 512 GB/s / step time)
+| batch | context | ms/step | tok/s/user | total tok/s | floor ms | DRAM util |
+|---|---|---|---|---|---|---|
+| 1 | 4096 | 5.456 | 183.3 | 183 | | 0.692 |
+| 1 | 32768 (dram_util_target) | 5.567 | 179.6 | 180 | 3.802 | **0.683** (target 0.40) |
+| 1 | 1048320 | 8.484 | 117.9 | 118 | 4.818 | 0.568 |
+| 16 | 4096 | 19.654 | 50.9 | 814 | | 0.818 |
+| 16 | 32768 | 20.634 | 48.5 | 775 | 16.536 | 0.801 |
+| 16 | 65470 (largest at B=16: 16 x 1M needs 131072 KV blocks, the pool holds 8208) | 21.184 | 47.2 | 755 | | 0.805 |
+Gap part by part: DECODE_PARTS_PENDING
+
+### 2. Prefill (FPU util = FPU floor / measured; served L1 reserve on)
+PREFILL_PENDING
+
+### 3. Served speed through vLLM (rc_final2 at 44ac37d56ea, 04:42Z; served_bench)
+- 128 in / 128 out, 1 user: TTFT 122 ms, 5.31-5.83 ms/token (171.5-188.2 tok/s/user).
+  Tier (tt-inference-server convention): ceiling 160 tok/s and TTFT 84.8 ms. Measured >100% of the decode ceiling
+  and TTFT 1.44x its ceiling: **COMPLETE**, the highest tier the convention defines (it needs >=50% and <=2x).
+  Floors: decode 3.76 ms (share 0.65-0.71), TTFT 52.8 ms (share 0.43).
+| users | prompt | TTFT | ms/token | tok/s/user |
+|---|---|---|---|---|
+| 1 | 128 | 0.12 s | 5.31 | 188.2 |
+| 1 | 4096 | 0.46 s | 5.58 | 179.3 |
+| 1 | 32768 | 4.12 s | 5.70 | 175.4 |
+| 16 | 128 | 1.70 s | 22.86 | 43.7 |
+| 16 | 4096 | 4.31 s | 48.74 | 20.5 |
+| 16 | 32768 | 36.2 s | 274.2 | 3.6 |
+  - At B=16 with long prompts, ms/token includes the other users' prefills: the pure decode step at 16 x 32K is
+    20.6 ms.
+  - Batch 16 is the largest decode bucket and runs well. Larger batches were not tried: run_spec bounds the batch at 16.
+  - B=16 TTFT is per-row prefill; batched prefill (opt-in) gives ~0.9 s at 16 x 128.
+- During evals (host-sampled share of decode steps in brackets):
+  - GPQA-198: 510 tok/s aggregate at 16 concurrent, wall 1.64 h [0 of 234,400].
+  - SWE-100: wall 0.72 h for the last part, mostly in the agents' tool time [0 of 104K].
+  - Terminal-Bench: TB_SERVED_PENDING.
+  - API tests: 15,687 of 15,880 steps host-sampled; penalties and logprobs take the host path by design.
+
+### 4. Accuracy on the served path
+- No model-level fp32 reference. Writing a whole-model CPU fp32 golden script was denied by the session's action
+  classifier (05:15Z, 12-18) and not retried.
+- Accuracy rests on:
+  - per-stage fp32 goldens (stage table below);
+  - TT-vs-TT checks on the served path: chunked == full prefill, prefill == decode continuation, fused vs interim
+    teacher-forced KL mean 0.00114, max 0.0184, top-1 317/320; batched == per-row bit-identical with ROWINV;
+  - long positions to 1M (bucket tests KL max 0.0065);
+  - the eval scores (5).
+- SEL32 (exact fp32 top-2048 selection in prefill) vs the default bf16 selection: KL mean 1.17e-3, top-1 98.75%.
+  Opt-in; see Known limits.
+
+### 5. Evals vs the card (all served at the release path unless noted; card setup: effort max, T 1.0, top_p 1.0, min_p 0.005)
+| eval | ours | 95% CI | card / reference | setup differences |
+|---|---|---|---|---|
+| GPQA Diamond (198) | 89.9% (178/198) | [84.9, 93.4] | no card score; third-party 91.9 (max) / 90.9 (high) | run at 2458279b3ff (EPB16=2, interim B=16): same decode path as release, prefill before KCHUNK/gather-pieces |
+| SWE-bench Verified (100) | 79.0% (79/100), triaged (strict audit 54) | [70.0, 85.8] | no card score | mini-swe-agent; 96 tasks at ab3f596efeb (fused B=16), 4 at 245c657479b |
+| Terminal-Bench 4.1 | TB_PENDING | | 32.8 (AA Intelligence Index, mini-swe-agent) | see TB notes |
+| Terminal-Bench 4.1, Vibe harness | not run | | 25.8 | blocked by the host firewall (tk-evals-block) |
+| Terminal-Bench-Science 0.1 | PoC 0/3, all at the 2 h PoC cap | | 18.1 | full set ~50 h: not run |
+| SWE-Atlas-QnA-AA, HLE, AA-Omniscience | not run | | 48.4 / 24.6 / 19.7 | need an LLM judge (no API key) |
+| CritPt | not run | | 40.0 | hidden answers |
+
 
 ## Stage status (details in tt/<stage>/README.md)
 | stage | correctness | decode (per layer, per chip) | prefill |
