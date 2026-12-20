@@ -1,4 +1,4 @@
-STATUS: current item: rc_served6 (245c657479b, interim B=16): api, swe100 resume, Terminal-Bench 4.1 + TB-Science PoC | started 2026-12-19T20:05Z (queued) | next: full tb41; gpqa198 at the final config; SEL32 default; batched prefill | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached)
+STATUS: current item: rc_served6 tbsci-poc (Terminal-Bench-Science PoC) | started 2026-12-20T00:00Z | next: rc_final (28cfccbdbc3, release config: bench, gpqa10, Terminal-Bench 4.1 seeded 24-task subset until 11:30Z), final_speed, REPORT final | decode DRAM util (b1, 32K): 0.703 at 5.584 ms/step (floor 3.925 ms; target 0.40 reached; remeasure pending)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -548,6 +548,18 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
     host path by design). 0 in swe100 (104K device steps) and so far in Terminal-Bench.
   - L1_SMALL in serving: 20224 B allocated, largest free 4352, unchanged across the run (the generator's logging).
   - Now running: tb41-poc, then tbsci-poc.
+- 00:0xZ tb41-poc done (245c657479b, before SEL32): 1/3 passed (html-js-filter; cargo-flight-dispatch and
+  pretrain-shard-corruption failed), 0 infra errors, all 3 Submitted.
+  - Per trial: mean 168K output tokens, 123 steps, 70 min of agent time. Mean prompt per call 64K / 171K / 300K tokens:
+    contexts run to several hundred K tokens (mini-swe-agent has no compaction, as in AA's setup).
+  - Wall 1.65 h at 3 concurrent. Host share 0.
+  - The full 63 tasks don't fit the budget. At 3-4 concurrent (the 1.05M-token KV pool holds ~3-5 such contexts)
+    that's ~30 min of wall per task, ~30 h. Running instead (owner's rule: as much as fits, with task counts):
+    a seeded random 24 of the remaining 60 tasks (TB_SEED 41), 4 concurrent, stopped at 11:30Z. Trials finished by then
+    are scored; the rest are reported as not run.
+  - Queued as rc_final at 28cfccbdbc3, the release config (interim B=16, SEL32, MoE defaults): bench, gpqa10
+    (regression), tb41 subset. A final_speed job (decode util per batch/context, prefill per length) is being prepared
+    by the framework agent.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
