@@ -46,8 +46,8 @@ inline void llk_math_transpose_dest(const std::uint32_t dst_index) {
 }
 
 /**
- * @brief llk_math_transpose_dest_init without the MOP and replay load, which
- * @ref llk_math_transpose_dest_load_mop runs later (after the lender posts a Dest loan).
+ * @brief llk_math_transpose_dest_init without the addr mods and the MOP and replay load, which
+ * @ref llk_math_transpose_dest_load_mop writes later (after the lender posts a Dest loan).
  *
  * @tparam transpose_of_faces Transpose faces as well.
  * @tparam EN_32BIT_DEST True if dest is in 32-bit mode.
@@ -62,7 +62,8 @@ inline void llk_math_transpose_dest_init_cfg(const std::uint32_t operand) {
 }
 
 /**
- * @brief Loads the transpose MOP and replay that @ref llk_math_transpose_dest_init_cfg left pending; no-op otherwise.
+ * @brief Writes the transpose addr mods and loads the MOP and replay that @ref llk_math_transpose_dest_init_cfg left
+ * pending; no-op otherwise.
  */
 template <bool transpose_of_faces = true, bool EN_32BIT_DEST = false>
 inline void llk_math_transpose_dest_load_mop() {
