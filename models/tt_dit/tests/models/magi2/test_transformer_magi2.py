@@ -1520,7 +1520,10 @@ def test_preview_real_bound_layers(mesh_device, low_precision):
             f"reference PCC {pcc(ref_fixed, fixed):.6f}, online vs reference {pcc(ref_online, online):.6f}, fixed vs "
             f"online {pcc(fixed, online):.6f}"
         )
-        assert_quality(ref_fixed.float(), fixed, **FLOOR)
+        if low_precision:  # LP's own floor is today's online softmax at LP: the fixed max may not be worse
+            assert pcc(ref_fixed, fixed) >= pcc(ref_online, online) - 1e-4, i
+        else:
+            assert_quality(ref_fixed.float(), fixed, **FLOOR)
         del dev_layer
 
 
