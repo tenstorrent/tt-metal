@@ -158,7 +158,7 @@ def test_refiner_pass_time(mesh_device, low_precision, text_tokens):
 
     def measure(tag):
         first, _ = cfg_pass()
-        passes = [cfg_pass() for _ in range(2)]
+        passes = [cfg_pass() for _ in range(int(os.environ.get("MAGI2_REFINER_PASSES", "2")))]
         res = {"first_s": round(first, 3), "cfg_pass_s": [round(p[0], 3) for p in passes]}
         logger.info(f"REFINER CFG PASS {tag} {json.dumps(res)}")
         assert all(torch.isfinite(o).all() for o in passes[-1][1])
