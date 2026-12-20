@@ -90,7 +90,8 @@ def _launch(io, kernels, cbs, phash, reader_addrs, writer_addrs=None):
 
 def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttnn.Tensor] | None,
                dtype=ttnn.bfloat16, *, inv_dim: float, eps: float, parts: int = 1) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
-    """x [..., R, C] bf16 or fp32, ss [..., R, 1] fp32 (row sums of squares, column 0), wb [1, 1, 32 * M, C] fp32
+    """x [..., R, C] bf16 or fp32, ss [..., R, 1] fp32 (row sums of squares, column 0; or [1, P, R, 1]: P partial sums,
+    summed here in part order as rf_kernels.sum_parts, bit-identical), wb [1, 1, 32 * M, C] fp32
     (tile row k: modality k's weight (1 + w) in all 32 rows; one row is read for one-modality row-tiles), masks: M
     fp32 [1, 1, Rm, 1] 0/1 row masks (row t of x uses mask row t mod Rm), None with M = 1 ->
     round((x * rsqrt(ss * inv_dim + eps)) * w_row) [..., R, C] in `dtype` (bf16 or fp32), x's memory config; `parts`
@@ -108,8 +109,10 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     assert (masks is None) == (M == 1) or (masks is not None and len(masks) == M), (M, masks is None)
     has_masks = masks is not None
     rows = _rows(x)
-    assert rows % TILE == 0 and _rows(rs) == rows and rs.padded_shape[-1] == TILE, (
+    ss_parts = _rows(rs) // rows
+    assert rows % TILE == 0 and _rows(rs) == rows * ss_parts and rs.padded_shape[-1] == TILE, (
         x.padded_shape, rs.padded_shape)  # fmt: skip
+    assert ss_parts == 1 or list(rs.padded_shape[:2]) == [1, ss_parts], (rs.padded_shape, ss_parts)
     mlist = list(masks) if has_masks else [rs]
     for i, m in enumerate(mlist if has_masks else []):
         _interleaved(f"mask{i}", m, ttnn.float32)
@@ -131,6 +134,7 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         dtype == ttnn.bfloat16,
         xf32,
         out_split,
+        ss_parts,
         f32_bits(inv_dim),
         f32_bits(eps),
     ) + tuple(t.memory_config().buffer_type for t in [x, rs, wb, mlist[0], out])
@@ -144,19 +148,19 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         out_page = BF16_TILE if dtype == ttnn.bfloat16 else F32_TILE
         cbs = [
             _cb(cores, NA_X, 2, x.dtype, F32_TILE if xf32 else BF16_TILE),
-            _cb(cores, NA_RB, 2, ttnn.float32, F32_TILE),
+            _cb(cores, NA_RB, 2 * ss_parts, ttnn.float32, F32_TILE),
             _cb(cores, NA_W, 2, ttnn.float32, F32_TILE),
-            _cb(cores, NA_RAW, 8, ttnn.float32, F32_TILE),
+            _cb(cores, NA_RAW, 7 + ss_parts, ttnn.float32, F32_TILE),
             _cb(cores, NA_FLAG, 2, ttnn.uint32, 32),
             _cb(cores, NA_OUT, 2, dtype, out_page),
             _cb(cores, NA_RS, 1, ttnn.float32, F32_TILE),
         ]
-        reader_ct = [NA_X, NA_RB, NA_W, NA_RAW, M, ct, rtm, int(has_masks)]
+        reader_ct = [NA_X, NA_RB, NA_W, NA_RAW, M, ct, rtm, int(has_masks), ss_parts, rows // TILE]
         for t in [x, rs, wb, *mlist]:
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct = [NA_OUT, 1, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
         compute_ct = [NA_X, NA_RB, NA_W, NA_OUT, ct, int(dtype == ttnn.bfloat16), NA_FLAG, f32_bits(inv_dim),
-                      f32_bits(eps), NA_RS]  # fmt: skip
+                      f32_bits(eps), NA_RS, ss_parts]  # fmt: skip
         nd = wd + [("NA_CB_FLAG", str(NA_FLAG))] + ([("MIX_ROW_RUNS", "1")] if has_masks else [])
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64
