@@ -44,9 +44,11 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks.units.sfpu import
     CastMod1,
     EnccMod1,
     GtMod1,
+    IaddMod1,
     MadMod1,
     Mod0,
     RoundingMode,
+    SfpuReg,
     StochRndMod1,
 )
 from helpers.llk_params import (
@@ -1514,6 +1516,83 @@ def test_lanes_follow_their_flags_once_enabled():
     vu.sfpencc(3, EnccMod1.EI | EnccMod1.RI)
     assert vu.lreg[0][0, :4].tolist() == [0, 4, 0, 4]
     assert bool(vu.lane_enabled().all())
+
+
+def test_sfpadd_adds_its_vb_and_vc():
+    """SFPADD is SFPMAD with VA 10, which holds 1.0."""
+    _, vu = _vector_unit()
+    vu.lreg[0] = 1.5
+    vu.lreg[1] = 2.0**-24
+    vu.sfpadd(10, 0, 1, 2, MadMod1(0))
+    assert _lane0(vu, 2) == 1.5
+
+
+@pytest.mark.parametrize(
+    "c, d, mod1, expected, flag",
+    [
+        (5, 7, IaddMod1.CC_NONE, 12, False),
+        (2**31 - 1, 1, IaddMod1.CC_NONE, -(2**31), False),
+        (-(2**31), -1, 0, 2**31 - 1, False),
+        (5, 7, IaddMod1.ARG_2SCOMP_LREG_DST, -2, True),
+        (5, 0xFFF, IaddMod1.ARG_IMM | IaddMod1.CC_GTE0, 4, True),
+    ],
+)
+def test_sfpiadd_wraps_and_sets_flags_on_sign(c, d, mod1, expected, flag):
+    """The sum wraps as a 32-bit integer, and the flags follow its sign
+    unless CC_NONE leaves them clear, as reset left them. An immediate is
+    signed: 0xFFF is -1."""
+    _, vu = _vector_unit()
+    vu.lreg[0] = c
+    vu.lreg[1] = d
+    vu.sfpiadd(d, 0, 1, mod1)
+    assert _lane0(vu, 1) == expected
+    assert bool(vu.lane_flags[0, 0]) == flag
+
+
+def _srcs_unit(srcs_format, slices=2):
+    """A reset Vector Unit with one pass per bank of a SrcS of `slices`."""
+    srcs = QUASAR.sfpu_srcs(slices, srcs_format)
+    return srcs, QUASAR.sfpu_vector_unit(QUASAR.sfpu_dst(), slices, srcs)
+
+
+def test_srcs_reads_back_each_slice_from_its_bank():
+    """A tile goes in slice by slice, one bank each, at the rows asked."""
+    srcs = QUASAR.sfpu_srcs(2, DataFormat.Float16_b)
+    tile = torch.arange(256, dtype=torch.bfloat16)
+    srcs.write_values(tile, 8, 8)
+    assert srcs.values[1, 8, 0].item() == 128
+    assert torch.equal(srcs.read_values(8, 8), tile)
+
+
+def test_sfpload_from_srcs_reads_each_pass_from_its_bank():
+    srcs, vu = _srcs_unit(DataFormat.Float32)
+    srcs.values[:, 4] = torch.tensor([[1.0], [2.0]])
+    vu.sfpload(0, Mod0.FP32, torch.tensor([4, 4]), SfpuReg.SRCS)
+    assert vu.lreg[0][:, 0].tolist() == [1.0, 2.0]
+
+
+def test_sfpstore_to_srcs_keeps_the_store_rule():
+    srcs, vu = _srcs_unit(DataFormat.Float16_b)
+    vu.lreg[0] = 1.0 + 2**-7 + 2**-8
+    vu.sfpstore(0, Mod0.BF16, torch.tensor([16, 16]), SfpuReg.SRCS)
+    assert srcs.values[1, 16, 0].item() == 1.0 + 2**-7
+
+
+@pytest.mark.parametrize(
+    "srcs_format, mode, addr, match",
+    [
+        (DataFormat.Float32, Mod0.FP32, 12, "past SrcS row 11"),
+        (DataFormat.Float16_b, Mod0.BF16, 24, "past SrcS row 23"),
+        (DataFormat.Float32, Mod0.INT32, 0, "from a SrcS holding"),
+    ],
+)
+def test_srcs_refuses_rows_and_formats_it_does_not_hold(srcs_format, mode, addr, match):
+    """A 32-bit SrcS holds 12 rows, and a load reads the format it holds."""
+    _, vu = _srcs_unit(srcs_format)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match=match
+    ):  # allow-pytest.raises: host-only test
+        vu.sfpload(0, mode, torch.tensor([addr, addr]), SfpuReg.SRCS)
 
 
 def test_sfpu_rounding_with_the_prng_is_refused():

@@ -42,7 +42,6 @@ class Reg(Enum):
 
     SRC_A = "srcA"
     SRC_B = "srcB"
-    SRC_S = "srcS"
 
     def __str__(self) -> str:
         return self.value
@@ -81,8 +80,19 @@ class Out:
         return "out" if self.tile == 0 else f"out_t{self.tile}"
 
 
+@dataclass(frozen=True)
+class SrcS:
+    """A slice's worth of SrcS rows, numbered as the SrcS SFPU pipeline lays
+    out a bank: its inputs in slots 0 and 1, its output in slot 2."""
+
+    slot: int = 0
+
+    def __str__(self) -> str:
+        return f"srcS{self.slot}"
+
+
 #: Anything that names a register slot.
-Slot = Union[Reg, In, Dest, Out]
+Slot = Union[Reg, In, Dest, Out, SrcS]
 
 
 class Registers:

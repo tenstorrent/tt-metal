@@ -26,6 +26,7 @@ from helpers.golden_generator.heavyweight.operations import (
     OP_SPECS,
     QUASAR,
     WORMHOLE,
+    Add,
     Chain,
     DataCopyGolden,
     DataCopySpec,
@@ -1886,6 +1887,110 @@ def test_sfpu_golden_copies_into_dest_runs_the_op_and_packs(direct):
     _typecast(torch.ones(TILE), src, dst, src, trace=trace)
     copy = ["l1_to_dest(in0)"] if direct else ["l1_to_srcA(in0)", "datacopy"]
     assert [r.name for r in trace] == copy + ["typecast(dest)", "dest_to_l1(out)"]
+
+
+def _on_srcs(op, operands, fmt, model=SfpuModel.Granular, out=None, trace=None):
+    """`operands` unpacked to SrcS as `fmt`, the op, and the pack from SrcS."""
+    golden = get_golden(SfpuSpec(op, unpack_to_srcs=True), QUASAR)
+    return golden.run(
+        operands,
+        fmt,
+        out or fmt,
+        dest_acc=fmt.is_32_bit(),
+        sfpu_model=model,
+        trace=trace,
+    ).flatten()
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_add_into_a_float16_b_srcs_truncates(model):
+    """1 + 2**-7 plus 3 * 2**-9 is above the tie, so rounding would go up. The
+    default rounding leaves the sum to the store, which keeps 1 + 2**-7."""
+    a = torch.full((TILE,), 1 + 2**-7, dtype=torch.bfloat16)
+    b = torch.full((TILE,), 3 * 2**-9, dtype=torch.bfloat16)
+    out = _on_srcs(Add(), [a, b], DataFormat.Float16_b, model)
+    assert out[0].item() == 1 + 2**-7
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_add_into_a_float16_srcs_narrows_toward_zero(model):
+    """1 + 2**-10 plus 3 * 2**-12 is above the Float16 tie, so rounding would
+    go up. The store keeps 1 + 2**-10, and -(1 + 2**-10) the same way."""
+    a = torch.tensor([1 + 2**-10, -(1 + 2**-10)] * (TILE // 2), dtype=torch.float16)
+    b = torch.tensor([3 * 2**-12, -3 * 2**-12] * (TILE // 2), dtype=torch.float16)
+    out = _on_srcs(Add(), [a, b], DataFormat.Float16, model)
+    assert out[:2].tolist() == [1 + 2**-10, -(1 + 2**-10)]
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_int32_add_on_srcs_wraps_and_has_no_most_negative(model):
+    """The sum wraps as two's complement. Cast back to sign-magnitude, -2**31
+    saturates to -(2**31 - 1)."""
+    a = _tile_repeating([2**31 - 1, 2**31 - 1, -5], torch.int32)
+    b = _tile_repeating([1, 2, 3], torch.int32)
+    out = _on_srcs(Add(), [a, b], DataFormat.Int32, model)
+    assert out[:3].tolist() == [-(2**31 - 1), -(2**31) + 1, -2]
+
+
+def test_srcs_models_agree_on_random_tiles():
+    torch.manual_seed(5)
+    for fmt in (DataFormat.Float32, DataFormat.Float16_b, DataFormat.Int32):
+        if fmt == DataFormat.Int32:
+            a, b = (
+                torch.randint(-(2**31) + 1, 2**31 - 1, (2 * TILE,), dtype=torch.int32)
+                for _ in range(2)
+            )
+            ops = (Add(),)
+        else:
+            a, b = (
+                (
+                    torch.randn(2 * TILE, dtype=torch.float64)
+                    * torch.pow(2.0, torch.randint(-70, 64, (2 * TILE,)).double())
+                ).to(format_dict[fmt])
+                for _ in range(2)
+            )
+            ops = (Add(), Square())
+        for op in ops:
+            operands = [a, b][: op.inputs]
+            granular, simplified = (
+                _on_srcs(op, operands, fmt, m).double() for m in SfpuModel
+            )
+            assert torch.equal(granular, simplified), (fmt, op)
+
+
+def test_sfpu_golden_unpacks_to_srcs_runs_the_op_and_packs_from_it():
+    trace = []
+    ones = torch.ones(TILE)
+    _on_srcs(Add(), [ones, ones], DataFormat.Float32, trace=trace)
+    assert [r.name for r in trace] == [
+        "l1_to_srcS(in0)",
+        "l1_to_srcS(in1)",
+        "add(srcS2)",
+        "srcs_to_l1(out)",
+    ]
+
+
+def test_an_mx_operand_for_srcs_is_laid_out_in_slices():
+    """Eight 144-byte slices a tile, where the tile layout is 1056 bytes."""
+    golden = get_golden(SfpuSpec(Square(), unpack_to_srcs=True), QUASAR)
+    (image,) = golden.pack_stimuli(torch.ones(TILE), DataFormat.MxFp8P)
+    assert len(image) == 8 * 144
+
+
+@pytest.mark.parametrize(
+    "op, unpack_to_srcs, match",
+    [
+        (Add(), False, "Add on Dest"),
+        (Typecast(DataFormat.Int32, DataFormat.Float32), True, "Typecast on SrcS"),
+        (Fill(1.0), True, "Fill on SrcS"),
+    ],
+    ids=["add_on_dest", "typecast_on_srcs", "fill_on_srcs"],
+)
+def test_sfpu_op_where_it_is_not_modelled_is_refused(op, unpack_to_srcs, match):
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match=match
+    ):  # allow-pytest.raises: host-only test
+        get_golden(SfpuSpec(op, unpack_to_srcs=unpack_to_srcs), QUASAR)
 
 
 @pytest.mark.parametrize("arch", [WORMHOLE, BLACKHOLE], ids=lambda a: a.name)

@@ -153,15 +153,22 @@ class ReduceSpec:
 @dataclass(frozen=True)
 class SfpuSpec:
     """``Op.Sfpu``. `op` runs on each tile in Dest, between the copy into Dest
-    and the pack. `unpack_to_dest` is the harness's flag: True unpacks straight
-    to Dest, and False goes through SrcA, as the kernel's A2D datacopy does."""
+    and the pack, or with `unpack_to_srcs` in SrcS. `unpack_to_dest` and
+    `unpack_to_srcs` are the harness's flags: for Dest, True unpacks straight
+    to it, and False goes through SrcA, as the kernel's A2D datacopy does."""
 
     op: SfpuOp
     unpack_to_dest: bool = True
+    unpack_to_srcs: bool = False
     OP: ClassVar[Op] = Op.Sfpu
 
     def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
-        return pipeline(self.op, arch=arch, unpack_to_dest=self.unpack_to_dest)
+        return pipeline(
+            self.op,
+            arch=arch,
+            unpack_to_dest=self.unpack_to_dest,
+            unpack_to_srcs=self.unpack_to_srcs,
+        )
 
 
 #: One spec per operation, naming its arguments with their types.

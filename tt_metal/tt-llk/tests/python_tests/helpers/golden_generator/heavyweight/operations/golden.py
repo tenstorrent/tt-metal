@@ -45,7 +45,18 @@ from ..data_transfer_blocks.data_transfer_blocks import (
 )
 from ..data_transfer_blocks.l1_codec import datums_per_tile, tile_bytes_for
 from ..data_transfer_blocks.storage import flush_output_subnormals
-from .chain import Chain, Dest, In, Out, Reg, Registers, Slot, StageRecord, Step
+from .chain import (
+    Chain,
+    Dest,
+    In,
+    Out,
+    Reg,
+    Registers,
+    Slot,
+    SrcS,
+    StageRecord,
+    Step,
+)
 
 if TYPE_CHECKING:
     # arch imports this module to build its table of pipelines, so the name is
@@ -359,7 +370,7 @@ class Golden:
         self,
         cfg: OpConfig,
         source: Slot = In(0),
-        into: Slot = Reg.SRC_S,
+        into: Slot = SrcS(0),
         index: int = 0,
         src_format: Optional[DataFormat] = None,
     ) -> Step:
@@ -479,6 +490,23 @@ class Golden:
             reads=tuple(sources) + (tuple(intos) if l1_acc else ()),
             writes=intos,
         )
+
+    def srcs_to_l1(
+        self,
+        cfg: OpConfig,
+        srcs_format: DataFormat,
+        into: Slot = Out(),
+        source: Slot = SrcS(2),
+    ) -> Step:
+        """Pack the SrcS slot `source`, holding `srcs_format`, out to the L1
+        buffer `into`."""
+
+        def run(regs: Registers) -> None:
+            regs[into] = self.blocks.srcs_to_l1(
+                regs[source], cfg.out_format, srcs_format, geometry=cfg.geometry
+            )
+
+        return Step(f"srcs_to_l1({into})", run, reads=(source,), writes=(into,))
 
     def broadcast(
         self, cfg: OpConfig, slot: Slot, broadcast_type: BroadcastType
@@ -661,16 +689,36 @@ class Golden:
         if isinstance(stimuli, torch.Tensor):
             stimuli = [stimuli]
         in_formats = self._expand_formats(in_formats, len(stimuli))
-        geometry = Geometry(num_faces=num_faces, face_r_dim=face_r_dim)
+        geometry = self.operand_geometry(
+            Geometry(num_faces=num_faces, face_r_dim=face_r_dim)
+        )
         return [
             bytes(self.blocks.pack_to_l1(tensor, fmt, geometry=geometry))
             for tensor, fmt in zip(stimuli, in_formats)
         ]
 
+    def operand_geometry(self, geometry: Geometry) -> Geometry:
+        """The layout of the operands' L1 buffers, which is `geometry` unless
+        the operation unpacks them somewhere that lays L1 out otherwise."""
+        return geometry
+
     @staticmethod
-    def _image_tiles(operand: int, image, fmt: DataFormat, geometry: Geometry) -> int:
+    def _tile_bytes(fmt: DataFormat, geometry: Geometry) -> int:
+        """Bytes one tile of `fmt` takes in L1 laid out as `geometry`."""
+        return tile_bytes_for(
+            fmt,
+            geometry.num_faces,
+            geometry.face_r_dim,
+            use_srcs=geometry.use_srcs,
+            dest_acc=geometry.dest_acc,
+        )
+
+    @classmethod
+    def _image_tiles(
+        cls, operand: int, image, fmt: DataFormat, geometry: Geometry
+    ) -> int:
         """Whole tiles in an operand handed over as an L1 image."""
-        tile_bytes = tile_bytes_for(fmt, geometry.num_faces, geometry.face_r_dim)
+        tile_bytes = cls._tile_bytes(fmt, geometry)
         tiles, remainder = divmod(len(image), tile_bytes)
         if remainder or not tiles:
             raise ValueError(
@@ -720,8 +768,9 @@ class Golden:
             num_faces_r_dim=num_faces_r_dim,
         )
         formats = self._expand_formats(in_formats, len(stimuli))
+        in_geometry = self.operand_geometry(geometry)
         operand_tiles = [
-            self._operand_tiles(i, values, fmt, geometry)
+            self._operand_tiles(i, values, fmt, in_geometry)
             for i, (values, fmt) in enumerate(zip(stimuli, formats))
         ]
         output_tiles = self.output_tile_count(layout, operand_tiles)
@@ -750,9 +799,9 @@ class Golden:
             image = (
                 values
                 if is_l1_image(values)
-                else self.blocks.pack_to_l1(values, fmt, geometry=geometry)
+                else self.blocks.pack_to_l1(values, fmt, geometry=in_geometry)
             )
-            tile_bytes = tile_bytes_for(fmt, geometry.num_faces, geometry.face_r_dim)
+            tile_bytes = self._tile_bytes(fmt, in_geometry)
             for tile in range(count):
                 regs[self.source(operand, tile)] = image[
                     tile * tile_bytes : (tile + 1) * tile_bytes

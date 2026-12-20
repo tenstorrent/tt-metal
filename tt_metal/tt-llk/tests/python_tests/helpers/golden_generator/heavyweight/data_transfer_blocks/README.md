@@ -35,7 +35,7 @@ overrides a transfer. See [Where an architecture plugs in](#where-an-architectur
 | `units/fidelity.py` | The multiplier's fidelity decomposition: phase tables, the mantissa split, the pre-carry denormal flush. Applied by `Fpu` and touched by no other unit. |
 | `units/pack.py` | `Pack`: Dest into L1, the pack legality table and the edge-mask polarity. |
 | `units/pack_effects.py` | ReLU, edge masking, and what stochastic rounding costs us. Applied by `Pack` and touched by no other unit. |
-| `units/sfpu.py` | `Sfpu`: Dst as the Vector Unit reaches it, its LRegs and lane flags, and the SFPU instructions the ported ops use, on values. Quasar only. |
+| `units/sfpu.py` | `Sfpu`: Dst and SrcS as the Vector Unit reaches them, its LRegs and lane flags, and the SFPU instructions the ported ops use, on values. Quasar only. |
 | `units/warn.py` | `UnmodelledHardwareWarning` and `caller_stacklevel`. Imports nothing from this package, so the three units that raise the warning need not import one another. |
 
 `units/sfpu.py` is the one optional unit. Only Quasar's SFPU is modelled, so
@@ -113,6 +113,7 @@ form two rows and fewer form one.
 | `dest_to_srcA(dest_values, dest_format, src_format)` | The feedback path. Lossy, and the table below says by how much. |
 | `dest_to_srcB(...)` | The same conversion. |
 | `dest_to_l1(dest_values, l1_format, dest_format, *, relu_type, relu_threshold, edge_mask, stoch_rnd, geometry=Geometry(), l1_acc_onto=None)` | The T2 pack, mirroring `l1_to_srcA`. With `l1_acc_onto`, the L1 already there, each packed datum is added onto it. See [L1 accumulation](#l1-accumulation). |
+| `srcs_to_l1(srcs_values, l1_format, srcs_format, *, geometry=Geometry())` | The pack from SrcS, mirroring `l1_to_srcS`. Quasar only. The packer converts from a SrcS holding `srcs_format` as from a Dest holding it, which the simulator bears out bit for bit. An MX output, whose blocks follow the SrcS slices, is refused. |
 | `pack_to_l1` and `unpack_from_l1` | L1 access, format-checked against the architecture. |
 | `supports(l1_format)` and `supported_dest_formats` | What this architecture can read, and what it can hold in Dest. |
 | `chip_architecture` | Which chip these blocks model. The operations layer passes it to the harness's `effective_dest_acc` so the promotion follows the golden's architecture rather than the one the session targets. |
@@ -590,15 +591,14 @@ accumulation on it widens instead.
   to `Float32`.
 - Otherwise a format lands as it would in SrcA.
 
-> **Integers pass through unchanged, and that is a deliberate divergence** from
-> `infer_unpack_out` in `helpers.data_format_inference`, which the float cases
-> above do follow. Its SrcS branch returns `Float32` for everything except
-> `Float16` and `Float16_b` once `dest_acc` is on, so an `Int8` input is
-> programmed as a `Float32` SrcS. That is a conversion the unpacker does not
-> perform, and one that would make a golden report `1.0` where the device holds
-> the integer `1`. The blanket widening reads as a rule written for the float
-> path, and integer SrcS with accumulation is not swept, so nothing has forced
-> the question. **Do not "fix" this by aligning with it.**
+> **Integers pass through unchanged.** `infer_unpack_out` in
+> `helpers.data_format_inference` does the same for `Int32`, `Int16`, `Int8` and
+> `UInt8` (`_SRCS_PASSTHROUGH_FORMATS`), and the SrcS add on `Int32` with
+> `dest_acc` is bit exact on the simulator. It still widens any other integer,
+> such as `UInt16`, to a `Float32` SrcS once `dest_acc` is on. That is a
+> conversion the unpacker does not perform, and one that would make a golden
+> report `1.0` where the device holds the integer `1`. Nothing sweeps it, so
+> nothing has forced the question. **Do not "fix" this by aligning with it.**
 
 The **slice layout** follows the SrcS element width, not `dest_acc`. It is
 32-bit only for `Float32`, `Int32` and `Tf32`. MX lands as `Float16_b`, so an MX
@@ -966,21 +966,24 @@ integer exactly, so one tensor serves the float and the integer instructions.
 | State | Shape | Notes |
 |---|---|---|
 | `Dst.values`, `Dst.format` | `[1024, 16]`, one `DataFormat` | Bank 0 only, every row in the format the last write or store left |
+| `SrcSBank.values`, `SrcSBank.format` | `[slices, 24, 16]`, one `DataFormat` | One bank per slice of a tile, 24 rows or 12 of a 32-bit format. The format is the record the unpacker leaves |
 | `VectorUnit.lreg` | `[17, passes, 32]` | LReg[0..7] start at zero, LReg[8..15] hold their constants and reset values |
 | `lane_flags`, `use_lane_flags` | `[passes, 32]` | `lane_enabled()` is IsLaneEnabled. LaneConfig is modelled only in its reset state |
 
 Get them from the blocks: `dst = blocks.sfpu_dst()`, then
-`vu = blocks.sfpu_vector_unit(dst, passes)`. Instruction arguments follow the
+`vu = blocks.sfpu_vector_unit(dst, passes)`, or with
+`srcs = blocks.sfpu_srcs(slices, srcs_format)` passed as its `srcs`. Instruction arguments follow the
 `TT_SFP*` macros in order, with the modifiers as enums (`Mod0`, `CastMod1`,
 `StochRndMod1`, `GtMod1` and so on). `sfploadi` takes the value the kernel
 loads, so one call stands for the pair of SFPLOADIs a 32-bit constant takes.
 
 | Instruction | Modelled |
 |---|---|
-| `sfpload`, `sfpstore` | Modes SRCB, BF16, FP32, INT32, INT8, UINT8, INT16, UINT16. 4 rows of 8 lanes, even or odd columns by address bit 1. SRCB takes the format Dest holds, and a load has to read that format. A store leaves Dest in its own format, and keeps what that format keeps (below) |
+| `sfpload`, `sfpstore` | Modes SRCB, BF16, FP32, INT32, INT8, UINT8, INT16, UINT16. 4 rows of 8 lanes, even or odd columns by address bit 1. SRCB takes the format the register holds, and a load has to read that format. A store leaves Dest in its own format, and keeps what that format keeps (below). `reg=SfpuReg.SRCS` reaches SrcS instead, bit 10 of the address in the ISA, where a store too has to keep the format SrcS holds |
 | `sfploadi`, `sfpconfig` | A constant into an LReg. SFPCONFIG of LReg[11..14], and the reset of LaneConfig |
 | `sfpencc`, `sfpgt`, `sfpmov`, `sfpabs` | Lane predication without the flag stack. SFPMOV without the special sources |
-| `sfpmad`, `sfpmul` | fp32 `a * b + c`, rounded once. Both negate modifiers, no indirect VA or VD |
+| `sfpmad`, `sfpmul`, `sfpadd` | fp32 `a * b + c`, rounded once. Both negate modifiers, no indirect VA or VD. SFPADD is SFPMAD with VA 10, which holds 1.0 |
+| `sfpiadd` | 32-bit integer add, subtract or add of a signed immediate, wrapping. Sets the lane flags on the sign unless CC_NONE |
 | `sfpcast` | Every deterministic mode |
 | `sfpstochrnd` | All three flavours, to nearest even or toward zero, except to FP16A |
 | `sfpnonlinear` | ReLU only |
@@ -1012,6 +1015,14 @@ the op that builds the unit is responsible for that.
 `read_values` reads it back in the format the last store left, refusing any
 other.
 
+**SrcS.** A tile goes through SrcS one slice at a time: 8 rows, or 4 of a
+32-bit format. Rather than run the slices one after another, `SrcSBank` keeps
+each in a bank of its own and the unit splits its passes evenly over the banks,
+so pass p reaches bank `p // (passes // slices)`. `write_values(values, row,
+slice_rows)` lays a tile across the banks from `row`, as the unpacker leaves a
+slice, and `read_values(row, slice_rows)` reads it back as the packer does. The
+same passes rule applies: each slice has to be independent of the others.
+
 `test_heavyweight_data_transfer_blocks.py` pins each rule: ties, saturation,
 wrapping stores, flushed zeros, NaN and the predicated move.
 
@@ -1028,15 +1039,15 @@ wrapping stores, flushed zeros, NaN and the predicated move.
   agrees with silicon on everything measured here. Where a conversion rule is
   subtle it is written down as a rule, not reproduced as logic.
 - **Partial-face multi-tile layout.** See the sharp edge above.
-- **Integer SrcS under `dest_acc`.** `srcs_format` carries an integer input
+- **`UInt16` SrcS under `dest_acc`.** `srcs_format` carries an integer input
   through unchanged, while `infer_unpack_out`, the rule the harness programs,
-  returns `Float32` for it once `dest_acc` is on. That `Float32` is the
-  fall-through after an fp16 carve-out, and only the carve-out is justified in
-  its comment, so this is an open question rather than a settled rule. It is not
-  cosmetic. `_is_srcs_32bit_mode_` keys on the same format, so it also selects
-  the slice layout the buffer is read at. Nothing exercises integer SrcS against
-  silicon on either side, and if the harness's version turns out to be right,
-  this method and the layout both have to change.
+  returns `Float32` for any integer outside `_SRCS_PASSTHROUGH_FORMATS` once
+  `dest_acc` is on. That `Float32` is the fall-through after an fp16 carve-out,
+  so this is an open question rather than a settled rule. It is not cosmetic.
+  `_is_srcs_32bit_mode_` keys on the same format, so it also selects the slice
+  layout the buffer is read at. Nothing exercises such a SrcS on either side,
+  and if the harness's version turns out to be right, this method and the
+  layout both have to change.
 - **The block-float datum that carries its own shared exponent.**
   `round_to_block_lattice` delegates to `helpers.bfp_format_utils`, the same
   codec the harness writes the device's stimuli with, so an input block and
