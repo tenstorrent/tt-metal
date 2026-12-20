@@ -409,6 +409,31 @@ def test_a_column_default_only_applies_to_its_own_test(tmp_path):
     assert len(result["new_points"]) == 2 and len(result["missing_points"]) == 1
 
 
+def _transpose_reinit_csv(tmp_path, name, reinits, tile_loop=_TILE_LOOP):
+    # perf_transpose_dest_quasar declares column_defaults {transpose_reinit: 0}.
+    path = tmp_path / name / "perf_transpose_dest_quasar.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    columns = {"marker": ["TILE_LOOP"] * len(reinits)}
+    if any(r is not None for r in reinits):
+        columns["transpose_reinit"] = reinits
+    columns["mean(L1_TO_L1)"] = [tile_loop] * len(reinits)
+    pd.DataFrame(columns).to_csv(path, index=False)
+    return str(path)
+
+
+def test_a_transpose_dest_baseline_without_transpose_reinit_matches_reinit_zero(
+    tmp_path,
+):
+    # A report from before the column existed ran transpose_init once, in INIT: reinit 0.
+    baseline = [_transpose_reinit_csv(tmp_path, "b", [None])]
+    current = [_transpose_reinit_csv(tmp_path, "c", [0, 1], tile_loop=_TILE_LOOP * 1.5)]
+
+    result = compare_runs(current, baseline)
+
+    assert [dict(r["config"])["transpose_reinit"] for r in result["regressions"]] == [0]
+    assert len(result["new_points"]) == 1 and not result["missing_points"]
+
+
 def test_missing_schema_catalog_stops_the_gate(tmp_path, monkeypatch):
     import regression_compare
 
