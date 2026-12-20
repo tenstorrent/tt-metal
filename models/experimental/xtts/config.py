@@ -143,6 +143,8 @@ DEFAULT_LANGUAGE = "en"
 SENTENCE_FINAL_PUNCT_RE = r"[.!?]+\s*$"
 SENTENCE_SPLIT_RE = r"(?<=[.!?])\s+"
 CLAUSE_SPLIT_RE = r"(?<=[,;:])\s+"
+CJK_SENTENCE_SPLIT_RE = r"(?<=[。！？.!?])"
+CJK_CLAUSE_SPLIT_RE = r"(?<=[、，；：,;:])"
 COQUI_CLIP_RE = r"^LJ\d{3}-\d{4}\.wav$"
 
 
