@@ -437,6 +437,25 @@ def test_reduce_quasar(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
+    tile_bank_template = (
+        REDUCE_TILE_BANK_OFF()
+        if per_face_path
+        else reduce_tile_bank(
+            dest_acc,
+            reduce_dim,
+            pool_type,
+            math_fidelity,
+            tile_shape,
+            full_tile_only=is_perf,
+        )
+    )
+    # A full tile in a tile-bank build takes the tile-bank path (the other tile shapes fall back to one bank per face)
+    on_tile_bank_path = (
+        isinstance(tile_bank_template, REDUCE_TILE_BANK_ON)
+        and tile_shape.total_num_faces() == 4
+        and tile_shape.face_r_dim == 16
+    )
+
     test_config_kwargs = {
         "test_name": "sources/quasar/reduce_quasar_test.cpp",
         "formats": formats,
@@ -446,18 +465,7 @@ def test_reduce_quasar(
             MATH_OP(mathop=mathop, pool_type=pool_type),
             UNPACKER_ENGINE_SEL(),
             DEST_SYNC(dest_sync),
-            (
-                REDUCE_TILE_BANK_OFF()
-                if per_face_path
-                else reduce_tile_bank(
-                    dest_acc,
-                    reduce_dim,
-                    pool_type,
-                    math_fidelity,
-                    tile_shape,
-                    full_tile_only=is_perf,
-                )
-            ),
+            tile_bank_template,
             (
                 REDUCE_OPERAND_FORMATS_ON()
                 if operand_formats
@@ -514,6 +522,26 @@ def test_reduce_quasar(
         assert torch.equal(
             res_tensor.to(torch.float32), golden_tensor.to(torch.float32)
         ), "Dest accumulation order differs from the one-bank-per-face walk"
+        return
+
+    if on_tile_bank_path:
+        # The tile-bank path adds the same products into Dest in the same order as the one-bank-per-face walk, so the result is the
+        # golden bit for bit: a dropped fidelity phase moves a Float32 result by thousands of steps and fails here, where the default
+        # tolerance (about 3e-3 relative) lets a HiFi2 sum pass against a HiFi3 golden. The one exception is a Float16_b result of a
+        # wider input: the packer rounds Dest to bfloat16 and the golden rounds the other way in a few lanes, one step apart.
+        narrowed = (
+            formats.output_format == DataFormat.Float16_b
+            and formats.input_format != DataFormat.Float16_b
+            and not formats.input_format.is_mx_format()
+        )
+        assert passed_test(
+            golden_tensor,
+            res_tensor,
+            formats.output_format,
+            tile_shape=tile_shape,
+            print_errors=True,
+            max_ulp=1 if narrowed else 0,
+        ), "Assert against golden failed"
         return
 
     assert passed_test(
