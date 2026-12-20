@@ -98,8 +98,9 @@ def main():
     ap.add_argument(
         "--bin",
         default="64k-128k",
-        choices=["64k-128k", "upto128k"],
-        help="64k-128k: the (64K,128K] bin only; upto128k: every bin up to 128K (cumulative average)",
+        choices=["64k-128k", "upto128k", "upto64k"],
+        help="64k-128k: the (64K,128K] bin only; upto128k: every bin up to 128K (cumulative average); upto64k: the "
+        "bins up to 64K (with a 64k-128k run: the upto128k set in two parts, merged by mrcr_merge.py)",
     )
     ap.add_argument("--n", type=int, default=None, help="seeded random subset of the selected samples")
     ap.add_argument("--seed", type=int, default=2026)
@@ -108,7 +109,7 @@ def main():
     name = a.eval_name or f"mrcr8_{a.bin.replace('-', '_')}" + (f"_n{a.n}" if a.n else "")
     dfs = frames()
     table = token_table(dfs)
-    hi = 131072
+    hi = 65536 if a.bin == "upto64k" else 131072
     lo = 65536 if a.bin == "64k-128k" else 0
     sel = [s for s in table["samples"] if s["tokens"] is not None and lo < s["tokens"] <= hi]
     if a.n is not None and a.n < len(sel):
