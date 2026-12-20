@@ -1,4 +1,4 @@
-STATUS: current item: final REPORT pass (cost/hours at the budget end) | started at: 2026-12-20T12:23Z | next item: none (budget ends 13:31Z) | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
+STATUS: current item: done (release = HEAD; budget ends 13:31Z, last ~1 h unused) | started at: 2026-12-20T12:25Z | next item: none | latest decode DRAM util @ b1/32K: 79.2% (of floor; target 40%)
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -609,7 +609,7 @@ list seed 2026), MathArena/aime_2026 rev d61f48680530, openai/mrcr rev f4c69fae7
 (50 per language, seeds 2026 and 2027), google-deepmind/bbeh commit 80d12ca916b7 (BBEH Mini, 460). fp32 reference: HF transformers on CPU from the pinned checkpoint (`reference/`).
 
 ## Hours and cost
-`python3 bringup/run_cost.py` (latest: $299 API-equivalent over 58.6 h wall at 12:10Z Dec 20 (3535 model calls; about 3 h of the wall were a usage-limit block; the card-scored evals since 06:25Z: MMMLU $3.5 / 1.1 h, BBEH runner and run $1.2 / 3.5 h, BBEH loop check $1.3 / 0.4 h, MMMLU second sample $1.1 / 1.0 h, mostly device wall); $292 over 52.4 h at 06:25Z Dec 20; $268 over 40.0 h at 17:35Z Dec 19; earlier: $242 over 29.9 h at 07:25Z; $226 over 28.1 h at 05:40Z; $159 over 17.9 h at 19:30Z; per item: before first status line $58 / 3.2 h, served checkpoint $15 / 2.7 h, fused decode attention $11 / 3.1 h, tau2 + prefill SDPA narrowing $24 / 2.4 h, served check of P2 $8 / 1.5 h, P4/P1 40 workers $9 / 1.2 h, prefill short-chunk fusion $26 / 3.0 h, decode b16/b1 + prefill L1 $9 / 0.7 h (still running)). Per attempt
+`python3 bringup/run_cost.py` (final: $300 API-equivalent over 58.9 h wall at 12:25Z Dec 20 (3551 model calls; about 3 h of the wall were a usage-limit block; the card-scored evals since 06:25Z: MMMLU $3.5 / 1.1 h, BBEH runner and run $1.2 / 3.5 h, BBEH loop check $1.3 / 0.4 h, MMMLU second sample $1.1 / 1.0 h, Yoruba fp32 check ~$1 / 0.3 h, mostly device wall). The last ~1 h of the 60 h budget is left unused: the next card-scored run (a 4th GPQA-198, ~1.15 h with server start) would not finish inside it; $299 over 58.6 h at 12:10Z; $292 over 52.4 h at 06:25Z Dec 20; $268 over 40.0 h at 17:35Z Dec 19; earlier: $242 over 29.9 h at 07:25Z; $226 over 28.1 h at 05:40Z; $159 over 17.9 h at 19:30Z; per item: before first status line $58 / 3.2 h, served checkpoint $15 / 2.7 h, fused decode attention $11 / 3.1 h, tau2 + prefill SDPA narrowing $24 / 2.4 h, served check of P2 $8 / 1.5 h, P4/P1 40 workers $9 / 1.2 h, prefill short-chunk fusion $26 / 3.0 h, decode b16/b1 + prefill L1 $9 / 0.7 h (still running)). Per attempt
 (estimated vs actual): see the log below.
 
 | attempt | est h | actual h | result |
