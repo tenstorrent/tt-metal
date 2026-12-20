@@ -130,7 +130,7 @@ def test_moreh_sgd_corner_cases(shape, provide_outputs, fp32_dest_acc_en, device
     )
 
 
-@pytest.mark.parametrize("mismatched", ["grad", "param_out"])
+@pytest.mark.parametrize("mismatched", ["grad", "momentum_buffer_in", "param_out", "momentum_buffer_out"])
 def test_moreh_sgd_rejects_shape_other_than_param(mismatched, device, expect_error):
     # The program walks param_in's tiles in every buffer, so a smaller grad is read past its end and a smaller
     # param_out is written past its end, into whatever DRAM follows it.
@@ -138,18 +138,18 @@ def test_moreh_sgd_rejects_shape_other_than_param(mismatched, device, expect_err
     tt = lambda s: ttnn.from_torch(torch.randn(s), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     param = tt(shape)
     grad = tt(small if mismatched == "grad" else shape)
-    param_out = tt(small) if mismatched == "param_out" else None
+    momentum_buffer = tt(small if mismatched == "momentum_buffer_in" else shape)
+    outputs = {name: tt(small) if name == mismatched else None for name in ("param_out", "momentum_buffer_out")}
     with expect_error(RuntimeError, f"{mismatched} shape .* must match the param shape"):
         ttnn.moreh_sgd(
             param,
             grad,
-            None,
-            param_out=param_out,
-            momentum_buffer_out=None,
+            momentum_buffer,
+            **outputs,
             lr=0.1,
-            momentum=0.0,
+            momentum=0.9,
             dampening=0.0,
             weight_decay=0.0,
             nesterov=False,
-            momentum_initialized=False,
+            momentum_initialized=True,
         )
