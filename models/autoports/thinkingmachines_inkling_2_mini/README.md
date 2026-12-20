@@ -26,6 +26,14 @@ curl --fail-with-body http://127.0.0.1:8912/v1/completions \
 
 The default maximum sequence length is 1,048,576 tokens **including output**. The server admits up to 16 active sequences sharing one KV pool. A single maximum-length input consumes most of the pool. For a cold 128-token generation, the longest one-user input is 1,048,448 tokens. For a 16-user cold test, allow up to 65,408 independent input tokens per user. The offline fork benchmark shares the earlier pages and gives each user a private final page.
 
+## Measured performance and limits
+
+The defaults are the settings used for the long evaluations. The [HTTP sweep](REPORT.md#full-http-sweep-at-70c002d4a37) measured 76.55 tokens/s and .190 s time to first token at one user, 128 tokens in and 128 out. With 16 users the same prompt size delivered 274.71 total tokens/s. Simultaneous long, cold prompts delay one another during prefill. One user at 32,768 input tokens saw 20.29 s time to first token and 63.58 tokens/s.
+
+The [release assessment](REPORT.md#release-assessment) covers the outstanding speed and accuracy targets. At 32K the matched reasoning continuation agreed with FP32 on 424 of 436 top choices. HTTP replay of 512 SWE output positions at a 33,611-token prefix agreed on 510. The long and short reasoning continuations use the same targets. The SWE comparison uses model-generated text.
+
+For the separate [B1 transfer experiment](REPORT.md#http-measurements-at-c7d90386297), prefix the launch command with `INKLING_B1_TRANSFER_PROBE=1`. This changes only the single-row decoder in the hybrid adapter. It offloads sliding attention page expansion to spare cores and sends compact activations between folded expert workers. One-user 128/128 reached 83.02 tokens/s. The 16-user burst delivered 261.26 total tokens/s. The experiment remains off by default. Leave the variable unset to reproduce the evaluation configuration.
+
 ## Architecture
 
 - [Generator](tt/generator.py) and [hybrid adapter](tt/hybrid.py) implement the model and page-table interfaces. The 24 physical weight sets support 48 visits. Layers 6 through 17 execute three times, with a separate cache history for each visit.

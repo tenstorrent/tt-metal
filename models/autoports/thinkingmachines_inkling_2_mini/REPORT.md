@@ -1,4 +1,4 @@
-Current item: verify B1 transfers on ten complete teacher fixtures through 131K | started 2026-12-20 15:01:17 UTC | next: reconcile every logit word, then verify release scope and cost | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
+Current item: verify the ten B1 fixtures and document the measured launch choices | started 2026-12-20 15:02:03 UTC | next: compare vocabulary matrices and recheck the default schedule | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -13,7 +13,7 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 ## Results for the serving configuration
 
-The long evaluations use **70c002d4a37**. The final implementation **c7d90386297** keeps that serving configuration by default. The [B1 transfer test](#http-measurements-at-c7d90386297) is opt-in. The default settings are in [configuration.py](tt/configuration.py) and [the launcher](serving/launch.py). The clock rate used for the FPU calculations is 1,350 MHz. The useful DRAM floor charges the distinct weight and KV bytes required per chip at 512 GB/s. The [initial 50.30% result](DEVELOPMENT.md#real-32k-target-reached) opened the long-evaluation window at 20:33 UTC on 18 December. The selected build spends additional time correcting numerical error. The 50% goal remains open on the selected build.
+The long evaluation and main speed sweep used **70c002d4a37**. The final implementation **c7d90386297** keeps that serving configuration by default. The [B1 transfer test](#http-measurements-at-c7d90386297) is opt-in. The default settings are in [configuration.py](tt/configuration.py) and [the launcher](serving/launch.py). The clock rate used for the FPU calculations is 1,350 MHz. The useful DRAM floor charges the distinct weight and KV bytes required per chip at 512 GB/s. The [initial 50.30% result](DEVELOPMENT.md#real-32k-target-reached) opened the long-evaluation window at 20:33 UTC on 18 December. The selected build spends additional time correcting numerical error. The 50% goal remains open on the selected build.
 
 | Outcome | Measurement | Evidence and limits |
 |---|---|---|
@@ -38,7 +38,7 @@ The [model card](https://thinkingmachines.ai/model-card/inkling-2-mini/) and [pi
 | [MRCR v2, eight conversations](#mrcr-v2-at-6fa2f94e6cf) | 13.19 | 0–38.19 | 46.4 | 1.928 | 601.429 | 27.38 | 8.40 | 0/58,256 |
 | [GraphWalks BFS, 12 tasks](#graphwalks-bfs-at-6fa2f94e6cf) | 25.00 | 0–50.00 | 69.7 | 3.037 | 255.640 | 35.86 | 25.80 | 0/282,023 |
 
-SWE counts 26 fetched solutions as failures, plus the ungraded timeout. See the [trial-level audit](SWE100.md). The four supplemental samples used the same server with evaluation-only changes. **52/68** generations hit a cap across these four samples, including one partial GraphWalks answer. Shorter reasoning under the [8K control](#low-effort-results) did not recover a capped ARC answer. On [four recorded ARC tails](#arc-1-generated-tails-at-2cacbe1033c) the selected arithmetic agreed with FP32 on 2,040/2,048 top choices. These checks cover the generated tail of each selected response. They do not establish the free-generation result of FP32 or comparability with the card's budgets.
+SWE counts 26 fetched solutions as failures, plus the ungraded timeout. See the [trial-level audit](SWE100.md). The four supplemental samples used the same server with evaluation-only changes. **52/68** generations hit a cap across these four samples, including one partial GraphWalks answer. Shorter reasoning under the [8K control](#low-effort-results) did not recover a capped ARC answer. The [direct-answer control](#direct-answer-measurements-at-67f1856b425) produced visible responses for every task but no correct solutions. On [four recorded ARC tails](#arc-1-generated-tails-at-2cacbe1033c) the selected arithmetic agreed with FP32 on 2,040/2,048 top choices. These checks cover the generated tail of each selected response. They do not establish the free-generation result of FP32 or comparability with the card's budgets.
 
 ## Release assessment
 
@@ -53,7 +53,7 @@ The [default launch](README.md#serve) is functional on this host. **Release crit
 
 The [B1 test](#served-b1-transfer-comparison) combined two data movement improvements, yielding **83.02 tokens/s** and **.18807 s TTFT** at 128/128. At 32K it reached **14.7649 ms and 40.00%** offline, **67.96 tokens/s** served, TTFT 20.290 s. All 22 API cases, every tested generated ID and the complete 32K logit matrix matched their controls. I retained this as a separate latency experiment. Its 16-user burst was 4.9% slower and only the default has the full long-evaluation and maximum-capacity coverage. Repeating SWE-100, the seven supplemental hours and the full-capacity sweeps would take over 24 device hours at measured rates. The [separate W2 sum](#w2-trial-at-a4162134089) lost accuracy. The [long prefill experiment](#folded-prefill-transfer-experiment) did not justify switching schedules. All three are disabled by default.
 
-One CPU test early in development triggered repository discovery of TTNN outside the device lock. The [incident record](#work-log) covers the independent holder check. The final measurements used separate locked runs and the CPU entry point blocks device imports.
+One CPU test early in development triggered repository discovery of TTNN outside the device lock. The [incident record](#device-protocol-incident) covers the independent holder check. The final measurements used separate locked runs and the CPU entry point blocks device imports.
 
 <details>
 <summary>Earlier speed and accuracy configurations</summary>
@@ -699,7 +699,9 @@ The fast schedule at a92f48f87c6 reached 11.0032 ms and 50.92% of the B1 32K DRA
 
 The recorded waits and lengths simulator with 12 widths gives B1/2/4/8/16 27.783/18.388/15.360/13.176/11.550 hours for 100 runs of the two calibration tasks. The p90 time at 4 users is 2660 s. At 8 users 49 exceed 3000 seconds, all 100 at 16. Keep at most 4 concurrent until a new short calibration. This measurement predates short router columns and shared W2.
 
-**Device protocol incident.** At 03:21:59 UTC the attention agent used pytest for a NumPy-only scratch check. Repository discovery imported ttnn outside the job lock. No fixture, device request or board-opening log was reported. During the subsequent 32K replay lsof at 03:22:32 showed only PID 3123590, child of our active runner 3058684. The measurement and all state comparisons completed cleanly. CPU checks now use direct Python or unittest only. Treat timings in this sweep as developmental and rerun release measurements independently.
+### Device protocol incident
+
+At 03:21:59 UTC the attention agent used pytest for a NumPy-only scratch check. Repository discovery imported ttnn outside the job lock. No fixture, device request or board-opening log was reported. During the subsequent 32K replay lsof at 03:22:32 showed only PID 3123590, child of our active runner 3058684. The measurement and all state comparisons completed cleanly. CPU checks now use direct Python or unittest only. Treat timings in this sweep as developmental and rerun release measurements independently.
 
 <details><summary>Per-part floors, elapsed time and gaps at all 30 mixed-cache points plus cold and continued prompts</summary>
 
@@ -3018,7 +3020,7 @@ Run c7d90386297 with the transfer probe off. Replay every recorded turn from the
 
 ### Direct ARC control
 
-Both high and low efforts timed out on all 24 ARC-2 prompts at their output limits. The [serving template](serving/template.py) can start directly in visible text for non-tool requests. Test that interface with the same tasks and grader, without prescribing any answer content or editing the returned text. Use the TTI direct continuation settings, temperature 1 and unrestricted sampling as before, 2,048 output tokens. This exceeds the longest compact target JSON containing both attempts (1,597 tokens). This control can distinguish inability to finish reasoning within the cap from an incorrect or malformed final grid. It is a different recipe and must stay separate from the reported card comparisons. Run ARC-2 first, then ARC-1 if the remaining time supports both predeclared samples. Estimate .05 h preparation, .15 h for startup and TTI, roughly .03 h per sample for 500 tokens per answer and up to .10 h per sample at the cap.
+Both high and low efforts reached their output limits on all 24 ARC-2 prompts. The [serving template](serving/template.py) can start directly in visible text for non-tool requests. Test that interface with the same tasks and grader, without prescribing any answer content or editing the returned text. Use the TTI direct continuation settings, temperature 1 and unrestricted sampling as before, 2,048 output tokens. This exceeds the longest compact target JSON containing both attempts (1,597 tokens). This control can distinguish inability to finish reasoning within the cap from an incorrect or malformed final grid. It is a different recipe and must stay separate from the reported card comparisons. Run ARC-2 first, then ARC-1 if the remaining time supports both predeclared samples. Estimate .05 h preparation, .15 h for startup and TTI, roughly .03 h per sample for 500 tokens per answer and up to .10 h per sample at the cap.
 
 The HTTP replay completed after 1,903.7 s (.529 h) including startup and all API checks. All 139 turns and all 58,152 positions returned. The server exited normally. Start both direct completion samples on 67f1856b425 with the unchanged evaluation defaults and full API preflight. Driver and control preparation .023 h. 163 guarded host checks passed.
 
@@ -3038,7 +3040,7 @@ Preparation, checking every causal index and scoring took .025 h including parti
 
 #### Direct answer measurements at 67f1856b425
 
-All 22 API cases passed with the transfer option off. The per-test matrix includes this additional evaluation-only revision. Scripts explicitly specify direct answers for the two control subsets. The original answer criteria, task hashes and ordinary sampling parameters remain unchanged.
+All 22 API cases passed with the transfer option off. The per-test matrix includes this additional evaluation-only revision. Scripts explicitly specify direct answers for the two control subsets. The original answer criteria, task hashes, temperature and top-p remain unchanged.
 
 Both direct samples had exactly the planned 24 task hashes and returned 24 visible answers, zero hidden reasoning and zero caps. **0/24 on ARC-2** (Wilson 95% 0–13.80%, [card 49.3%](https://thinkingmachines.ai/model-card/inkling-2-mini/)) and **0/24 on ARC-1** (0–13.80%, 84.5%). ARC-2 had one invalid JSON, five other format failures, five tasks missing a correctly sized guess and 13 with matching dimensions but incorrect grids. ARC-1 had one format failure, one size failure and 22 content errors, losing all eight originally correct. The direct recipe solved the visibility problem but made no correct predictions. Keep the primary high-effort recipe.
 
