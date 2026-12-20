@@ -2,7 +2,8 @@
 """Tiny OpenAI-compatible mock (chat completions) for dry runs. python mock_server.py [port] [mode]
 mode=gpqa: replies 'Answer: A'. mode=agent: scripted bash tool-style replies for mini-swe-agent (echo then submit).
 mode=mmlupro: 'Answer: B'. mode=aime: '\\boxed{277}' (problem 1's answer). mode=mrcr: the hash the last user turn asks to
-prepend + a short text. In mmlupro/aime/mrcr every 5th request instead returns a truncated reply with finish_reason
+prepend + a short text. mode=bbeh: cycles BBEH answer formats ('The answer is: (A)', bold list, boxed number, no prefix).
+In mmlupro/aime/mrcr/bbeh every 5th request instead returns a truncated reply with finish_reason
 'length' (exercises the cap / no-answer paths)."""
 import itertools
 import json
@@ -14,6 +15,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODE = sys.argv[2] if len(sys.argv) > 2 else "gpqa"
 COUNT = itertools.count(1)
+BBEH_I = itertools.count(0)
+BBEH = [
+    "Working through the options.\nThe answer is: (A)",
+    "The final answer is: **yes, no, yes**.\nThat is my reasoning.",
+    "Counting gives 6.\n\nThe answer is: $\\boxed{6}$",
+    "I could not reach a conclusion.",
+]
 
 
 class H(BaseHTTPRequestHandler):
@@ -43,10 +51,12 @@ class H(BaseHTTPRequestHandler):
         elif MODE == "mrcr":
             m = re.findall(r"[Pp]repend (\S+) to", body["messages"][-1]["content"])
             text = (m[-1] if m else "") + "A mock reply about the requested topic."
-        if MODE in ("mmlupro", "aime", "mrcr"):
+        elif MODE == "bbeh":
+            text = BBEH[next(BBEH_I) % len(BBEH)]
+        if MODE in ("mmlupro", "aime", "mrcr", "bbeh"):
             keys = ("temperature", "top_p", "top_k", "max_tokens", "chat_template_kwargs")
             print(json.dumps({k: body.get(k) for k in keys}), flush=True)  # the setup the runner really sends
-        if MODE in ("mmlupro", "aime", "mrcr") and next(COUNT) % 5 == 0:
+        if MODE in ("mmlupro", "aime", "mrcr", "bbeh") and next(COUNT) % 5 == 0:
             text, finish = "I am still thinking", "length"
         msg = {"role": "assistant", "content": text, "reasoning_content": "thinking..."}
         r = {
