@@ -125,6 +125,13 @@ ones this package applies (the ops' arguments):
                       (the 1D launch gap + the replay boundary's share; DESIGN.md 2.48 FIT-3b; A / B only)
   1D_DEDPUB=0         C++: the dedicated in0 sender (fabric bit) priced with each block landing at its own read, without
                       the strip block queued ahead of it at the NoC0 doors (DESIGN.md 2.48 FIT6; A / B only)
+  1D_I0ISS=0|line     C++: the tt in0 sender's DRAM page issue at noc::C_ISS in0_tt 36 (0), or TINY13's line by page bytes
+                      (line), instead of C_I0TT_PG 44.4 at every page size (DESIGN.md 2.97 TINY13 / TINY14; A / B only)
+  1D_I0BLK=N          C++: N cycles per block (0: none) for both in0 senders' per-block steps (slot reserve, credit check)
+                      instead of C_I0_BLK 15 (DESIGN.md 2.97 TINY14; TINY13's zone reading was 128 on the tt sender; A / B)
+  1D_I0DOOR=0|2       C++: the tt in0 sender's block lands at its own read (0), or after its share of the il block by the
+                      door's rounds (2: cdiv(Mt ibw, 8) / (ibw cdiv(pcn, 8))), not by p / q (DESIGN.md 2.97 TINY13 /
+                      TINY14; A / B only)
   OUT_POSTED=0        C++ (offline audit only): the acked DRAM output writes of the tree before the KRN hang fix; the
                       launch check refuses every such program, so none reaches a device (DESIGN.md 2.41)
   RD1_SPLIT=1|2       C++ (KRN pricing study, DESIGN.md 2.41 item 4): every NoC1 DRAM read <= 1 KiB per command (1);
@@ -266,7 +273,8 @@ KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
                    "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_RING", "PIPE_RPLANT", "PIPE_RKO", "PIPE_SKIPMM", "PIPE_FASTMM", "PIPE_PACEPOST", "PIPE_NOBLKZ", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
                    "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "2D_ILREQ", "2D_RMU", "CCL_TR", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K",
-                   "TINY_1D", "BANDS_LCORE", "BANDS_NOC1L", "BANDS_SWAP", "TINY_KB", "BANDS_XP", "TINY_PK"})
+                   "TINY_1D", "BANDS_LCORE", "BANDS_NOC1L", "BANDS_SWAP", "TINY_KB", "BANDS_XP", "TINY_PK", "1D_I0ISS",
+                   "1D_I0BLK", "1D_I0DOOR"})
 
 
 def _check(names, where):
