@@ -77,6 +77,8 @@ def weight_cache_is_complete(
     for dirpath, _, files in os.walk(root):
         rel_dir = Path(dirpath).relative_to(root).as_posix()
         for fn in files:
+            if not fn.endswith(".tensorbin"):
+                continue  # A killed writer leaves a .tensorbin.<pid>.<uuid>.tmp file behind.
             rels.add(fn if rel_dir == "." else f"{rel_dir}/{fn}")
 
     def has(prefix: str) -> bool:

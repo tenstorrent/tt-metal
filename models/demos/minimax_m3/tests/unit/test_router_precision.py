@@ -224,5 +224,6 @@ def test_weight_cache_requires_all_sparse_moe_weights(tmp_path, missing):
         return weight_cache_is_complete(tmp_path, cfg, 1, ttnn.bfloat4_b, is_first_rank=False, is_last_rank=False)
 
     assert complete()
-    paths[missing].unlink()
+    # A temporary file left by a killed writer does not stand in for the published one.
+    paths[missing].rename(f"{paths[missing]}.123.abc.tmp")
     assert not complete()
