@@ -16057,6 +16057,63 @@ barrier). Means per layer on the critical sender (1, 2), cycles:
   ack to the next first landing (11.5 % of the call), with a tail of 121 cycles. tt-metal has no such stamps. Over 10
   traced rounds the paced cell stays at 1.0007-1.0085 of tt-metal, so the 0.4 % is small but not noise around parity.
 
+**Round 3 (GCB8, 2026-12-20; branch `tcheda/automatmul-gcb8`): the neighbour ring and tt-metal's gathered consumer, both
+hook-only; the gather is not what keeps tg_ff2 over tt-metal.**
+- **Kernels (all A/B hooks, no pick moves).**
+  - gcb_in0 AMM_IN0_NRING (hook PIPE_RING=1): tt-metal's ring all-gather. Ring core i forwards the shard it holds at
+    step s, (i + s) % R, to ring core i - 1 into the same CB slot address (the in0 CB sits at one L1 address on every
+    ring core), flushes it, then increments that core's program semaphore 0. Step s waits for s shards from core i + 1.
+    K order: slot k = shard k, the K-order prefix pushed as shards land; ring order (AMM_IN0_ROT): slot s, pushed per
+    step. One shard in and one out per core at a time, one hop, NoC1 (the pipe consumer stays on NoC0), static VC,
+    L1 only. Race hook PIPE_RPLANT=1: forward before landing (no step waits for its count).
+  - compute AMM_RKO + pipe_in1 AMM_PIPE_RKO (hook PIPE_RKO=1): tt-metal's gathered K-order consumer
+    (reader_bmm_tile_layout_in1_prefetcher_pipe_metal2, in1_in_ring_order false). The weight arrives in K order into
+    a ring that holds the layer; compute walks it in ring order with the ring-order neighbour ring: it steps over the
+    layer's first i blocks, and after K block NB - 1 over the ring's entries past the layer; pipe_in1 publishes the
+    layer as it lands, then the ring's rest and the first i again (no wait: the same slots), and hands the whole layer
+    back once compute is done. SPILL 0 only.
+  - A/B hooks PIPE_SKIPMM=1 (no matmul: timing only), PIPE_FASTMM=0 (matmul_block, as tt-metal's compute),
+    PIPE_PACEPOST=1 (the paced gather's count after the ack, off the ack's path).
+- **Correctness (Galaxy 297983 a09u02, tree 3e4c40f34f0; 298057 a09u14, tree 6fd38f122c1).** Races of 100k calls,
+  0 bad: the ring at tg_ff2's K / N with the consumer on NoC0 and with PIPE_SWAP (NoC1), tp_ff1 (ring order, 64
+  receivers), tp_stream. test_pipe 69 / 69 with PIPE_RING=1 forced and 69 / 69 with PIPE_RKO=1 forced. Plants
+  (forward before landing): tg_ff2 3251 / 5000 bad (consumer NoC0), 4990 / 5000 (NoC1); tp_stream's single activation
+  cannot show a stale shard (not a check). A count-first plant (the count 8000 cycles ahead of the data) was not caught:
+  each step published its shard only after its own delay, by which time the data had landed.
+- **ABBA (297983, 5 rounds; amm / tt, as built vs PIPE_RING=1).**
+
+  | cell | as built | ring | | cell | as built | ring |
+  |---|---|---|---|---|---|---|
+  | wk_glx_tg_ff2 | 1.0138 | 1.0135 | | tp_ring32_stream | 1.0033 | 1.0060 |
+  | wk_glx_tg_ff1 | 1.0002 | 1.0050 | | tp_ff1_r64_stream | 0.9453 | 0.9450 |
+  | wk_glx_tg_qkv | 0.9820 | 1.0070 | | tp_o_proj_r64 / qkv_r64 / ff1_r64 | 0.9702 / 0.9982 / 0.9954 | 0.9721 / 0.9987 / 0.9949 |
+
+  K order, ring core 1 computes nothing until shard 0 has gone round (R - 1 steps): on the short layers (tg_qkv) that
+  is on the path. The ring is no pick anywhere; it stays the hook's.
+- **tg_ff2 diagnostics (297983, 5 rounds).** The null gather (a probe copy of gcb_in0: no reads at all, every block
+  published at once, results wrong) 1.0094; PIPE_WIN=all (the layer held and handed back at the end, as tt-metal)
+  1.0127; ring + WIN=all 1.0139. RKO (298057; tt-metal's own structure: ring gather, ring-order compute, whole-layer
+  hold) 1.0092 (head 1.0130 there). So the gather's traffic is ~0.45 % of tg_ff2's 1.4 %, and ~0.9 % stays with no
+  gather and with tt-metal's ack pattern and order. RKO on the other cells: tg_ff1 0.9943 (head 1.0007), tg_qkv 1.0013
+  (0.9812), o_proj_r64 0.9954 (0.9343), qkv_r64 0.9992 (0.9958), ff1_r64 0.9995 (0.9938): only tg_ff1 gains.
+- **Is it compute? (Galaxy 298187, a09u14, tree e435886c30e, 5 rounds.)** tg_ff2: as built 1.0131, PIPE_SKIPMM (no
+  matmul at all) 1.0149, PIPE_FASTMM=0 (matmul_block, as tt-metal) 1.0145; RKO + FASTMM=0 **1.0008** (rounds
+  1.0000-1.0018), RKO + SKIPMM 1.0048 (RKO alone, 298057 on the same node: 1.0092). tg_ff1: 0.9999 / SKIPMM 1.0060 /
+  FASTMM=0 1.0004. ring32_stream: 1.0014 / PACEPOST 1.0049 / SKIPMM 0.9967 / FASTMM=0 1.0024. So in K order the
+  residual does not depend on compute; under RKO the compute's form moves tg_ff2 by 0.8 % (matmul_block's tail after
+  the last landing: core i computes K blocks R - 1 and 0 .. i - 1 after it), and no compute is not the fastest: the
+  mechanism is not the compute's duration alone. RKO races (100k, tg_ff2 K / N, consumer NoC0 and NoC1, and the
+  default shape): 0 bad; RKO plant (forward before landing) 3088 / 5000 caught.
+- **The producer's layer end.** writer_pipe_metal2 closes every layer with PrefetcherPipe::barrier(): it waits until
+  each of its receivers has acked every entry of the layer, so the consumers' end of a layer is on the producer's path
+  (the reader keeps reading into staging meanwhile, which hides part of it).
+- **ring32_stream (GCB7-2).** 25 rounds (297983): 1.0040 (rounds 0.9969-1.0099; tt-metal's own repeat 0.995-1.010),
+  ring 1.0050. tt-metal's in1 consumer stamped (a probe copy of prefetcher_pipe_in1_window.hpp with automatmul's
+  PZ_LAND / PZ_ACK) against PIPE_ZACK, two runs each, cycles: landing period 1478 / 1480 (ring 1486); last landing to
+  last ack 608 (tt-metal drains its window after the loop) / 121; last ack to the next call's first landing 5.7-6.1 k
+  / 5.9-6.3 k. The profiler's spread is larger than 0.4 %: it does not split it.
+- Kernel binaries (mock JIT, tg_ff2's K-order program): automatmul 7.5 KB, tt-metal 9.2 KB; both one rectangle.
+
 **Not priced: the gap between calls.** The ZACK stamps show ~32 k cycles (ff1_r64_stream) and 6-8 k (ring32) from a
 call's last ack to the next call's first landing. The DRISC refills the ring for the next request in that gap. Both
 consumers pay it, and the window choice does not move it.
@@ -16618,6 +16675,86 @@ tree's on every cell below and the head's on the 5 it no longer moves, checked o
 - The price at S 512 is still low: l70_ff2 bf16 per K block priced 68.0, measured 82.0 (S 1024: 126.2 vs 129.7); the
   constant bubble under-counts there (GCL12-2).
 
+### 2.101 PV-1g closed: the in0 read-ahead on the column NoC, the 75 W clock, the L1 read-ahead pipe (PV2, 2026-12-20)
+
+Branch `tcheda/automatmul-pv2` (from head 17c11cee214; ec84a101e5f and 21054ef0b24 merged). PV-1g (§4): on Galaxy, P V
+32 heads d 64 with V L1 interleaved was over tt-metal's best reuse program (REL3 297217: S 1024 1.085, S 4096 1.017);
+QB2 was under (0.949 / 0.967). Scratchpad pv2/ (h/ offline driver `sdrv`, scripts/ job and harness files).
+[M] = measured on Galaxy (exabox bh_110a_sc16, die 0, one process per arm, tt-metal in the same job), cycles = us x the
+stamped AICLK. Variant flags as `AMM_BL1` (1 TT2, 2 WFLUSH, 16 N0, 32 COL, 256 I0S2; 34 = the pipe column-major).
+
+**Probe tools.** `pv_cap.py` mode c: the traced sustained time and the sustained AICLK, stamped telemetry-free (GCL's
+`clock_of`: a one-core wall-clock stamp program first in the traced loop). Zones on both RISCs (`pv_zpatch.py`, the job's
+tree only): I1_RSV / I1_RD around the TT2 read's slot reserve and read barrier, I0_READ, the compute waits.
+
+**Mechanism 1 [M]: S 1024's "tie" is the activation's read-ahead on the column NoC.** The head's S 1024 pick, TT2 with the
+NoCs swapped on column-major cores (51: in0 RISC on NoC0, weight on NoC1), and the faster 35 (the NoCs the other way round)
+price within 1 % (7.78 / 7.86 us): every core reads 4 V and 4 P tiles per block, the same flits on the same kinds of
+routes. Measured they differ by 1.13-1.15x on both platforms (QB2 292271 8.96 / 8.15, Galaxy 9.29 / 8.25; S 4096
+28.87 / 25.45, 31.78 / 27.57). Zones (298173, S 4096): the stream on NoC0 is the slow one in both (35: the V read's
+barrier 19.0 k cycles per core, I1_RD; 51: the P read's 21.4 k, I0_READ, and the compute waits on in0 18.2 k). NoC0 brings
+a response down the reader's column, and column-major placement fills a column with gy = 10 readers (a row holds ~6). In
+51 the stream on that NoC is the activation, which the in0 RISC reads with three slots (two blocks in flight); in 35 it is
+the TT2 weight read (one block in flight). The wormhole bound is an occupancy and is blind to bytes in flight (L1SAT-1).
+- **Fix (kernel, BL1_I0S2):** TT2 with the in0 RISC on NoC0 on column-major cores takes the activation in two slots
+  (read, barrier, push: tt-metal's reuse reader; `mm2d_program.cpp` IN0_NSLOT 2 and a 2-slot CB 0). 298186: 51 -> 51 +
+  I0S2: S 1024 9.36 -> 8.38 us (35: 8.32), S 4096 31.98 -> 27.90 (27.88); 35 with two slots unchanged (8.31, 27.87).
+  At tt-metal's own shape (pcn 2, ibw 8, 32 cores) the batched program now matches tt-metal: 8.59 / 27.54 vs 8.61 / 27.38
+  (head 9.49 / 30.30). Only the TT2 + N0 + COL variants take it (where measured); the bound's tie is now a measured tie.
+  The pipe with two activation slots measured slower (298382: 1:32:2 8.96 / 30.48 vs 8.28 / 27.05): not used there.
+
+**Mechanism 2 [M]: S 4096 loses on the 75 W clock, not in cycles.** Stamped AICLK (298173, a09u20): the head's 64-core
+pick 28.21 us at 1.199 GHz = 33.8 k cycles; tt-metal's 32 cores 27.79 us at 1.306 GHz = 36.3 k cycles. automatmul does the
+work in 7 % fewer cycles; the 75 W TDP limiter holds its 64 cores 8 % lower (QB2 at 125 W runs both at 1.35: 0.967 of
+tt). The batched price is at F_MAX (no clock solve, §2.47); solving it would not have moved the pick (every 32-core
+candidate priced and measured above, the clock included), so the lever is fewer cycles on the same 64 cores.
+
+**Fix (planner): the L1 weight's read-ahead pipe as a candidate.** TT2 reads a block, waits its last response, pushes:
+one block in flight, the first response's latency (~500 cycles) exposed per block. The batched program's read-ahead pipe
+(AMM_IN1_PIPE, three slots: the next block's reads issued before this block's barrier) keeps two blocks in flight and was
+not a candidate for an L1 weight (NWT-3: two blocks of 16 tiles in flight per core measured 1.52x on B384). Measured
+(298173 / 298186 / 298382, P V 32 heads d 64 S 4096, 64 cores column-major): pipe ibw 2 27.03-27.12 us at 1.195 GHz
+(32.3 k cycles), TT2 ibw 4 27.83-28.21, pipe ibw 4 30.77, pipe ibw 1 31.36; S 1024 8.17-8.42 vs 8.32-8.43.
+- Candidate: on column-major cores only (where measured), when its two blocks stay within L1SAT-1's per-core in-flight
+  limit (2 pcn ibw <= 16 weight tiles, the TT2 block's limit). Variants 34 (WFLUSH + COL) and 50 (+ N0).
+- Price (Little's law with two blocks in flight): a block's in1 read costs at least half of TT2's per-block read (issue
+  + first response + stream), besides its issue and its responses at the ejection port. Without the half-latency term the
+  pipe at ibw 1 priced below TT2 ibw 2 at the launch floor and measured 1-3 % slower (298382: Q K^T 8 heads S 256 d 64 / d
+  128 2.698 / 3.138 vs 2.669 / 3.059 us; P V 32 heads S 128 3.065 vs 3.039); with it those picks stay TT2.
+- Ties: on column-major cores the pipe ranks after TT2 (measured: Q K^T 8 heads S 256 d 64, equal prices at the launch
+  floor, TT2 2.669 vs pipe 2.698).
+- Moves (offline `sdrv` sweep, 64 attention cells x {QB2, Galaxy} + GDN B4 / B384 fp32 / bf16: GDN unchanged):
+  Galaxy P V 32 heads d 64 V interleaved S 256 / 1024 / 4096 -> the pipe ibw 2 (S 1024 50, else 34), Q K^T 8 heads S 256
+  d 64 -> TT2 + N0 + COL + I0S2 (307); QB2 P V 32 heads d 64 V interleaved S 128 / 256 / 1024 / 4096 -> the pipe ibw 2.
+  Planning unchanged (830-case set 0 moves, max 76 ms).
+
+**Not taken (measured, priced above):** pcn 2 (32 cores, no duplicated activation reads) with the pipe and N0
+column-major is the fastest measured: S 1024 7.79-7.80 us (0.905 of tt), S 4096 25.61-26.03 (0.935), at a higher clock
+(1.24-1.27 GHz: half the cores). The wormhole bound prices it 9.39 / 33.41 us: its busiest link (26.7 k flits, vs pcn 1's
+19.8 k) feeds ~3 readers per row, and the bound's M/D/1 residual (an open population) charges the 1.62x inflation it fits
+at 64 readers; a link fed by a few closed-loop readers queues at most their packets in flight (PV2-1, §4). Placement with
+shorter columns (column-major at height 5-9, offline) only raised the busiest link (up to 1.5x): not a lever.
+
+**Device [M] (final, 298421, bh-glx-110-a09u08, tree 459839327ea = head 21054ef0b24 + PV2, -Werror build, 0 warnings):**
+- `test_automatmul_io.py -k batched`: 19 passed.
+- Races (100k producer calls, consumer on NoC0 and NoC1, planted comparator check 1): PV's 7 cases + P V 32 heads d 64 V
+  interleaved S 1024 / S 4096 / DRAM out / DRAM in + Q K^T 8 heads S 256 d 64, default picks; and Q K^T 8 heads d 128, P V
+  S 1024 L1 / DRAM in / DRAM out forced 34, 50 and 307: 24 records, 0 bad words on both NoCs.
+- Moved cells, ABBA (us, a / b; head = the head's pick forced on this tree, the same program):
+
+| cell (Galaxy) | new | head | tt best | new / head | new / tt |
+|---|---|---|---|---|---|
+| P V 32 heads S 256 d 64 il | 3.613 / 3.612 | 3.757 / 3.756 | 4.110 / 4.108 (2:4) | 0.962 | 0.879 |
+| P V 32 heads S 1024 d 64 il (PV-1g) | 8.317 / 8.327 | 9.364 / 9.363 | 8.612 / 8.615 (2:8) | 0.889 | 0.966 |
+| P V 32 heads S 4096 d 64 il (PV-1g) | 27.104 / 27.117 | 27.828 / 27.838 | 27.357 / 27.365 (2:8) | 0.974 | 0.991 |
+| Q K^T 8 heads S 256 d 64 il | 2.609 / 2.608 | 2.609 / 2.609 | 3.595 / 3.595 (8:2) | 1.000 | 0.726 |
+
+- The attention sweep (62 measured cells, amm a / b against tt-metal's best of its whole config grid and REL3's best
+  config): every cell <= tt, geomean 0.805, worst 0.993 (P V 32 heads S 256 d 128 hs); PV-1g 0.967 / 0.990 (earlier
+  rounds: S 4096 0.972 at a09u20, 298382; 0.990 at a09u08, 298186). GDN B4 5.14 vs tt 6.55, B384 29.74 vs 42.39, bf16
+  16.77 vs 20.68, in DRAM 108.1 (picks unchanged).
+- QB2: not measured (TTOP QB2 paused, FailedMount). Its four moved cells are offline only (PV2-2, §4).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -16805,7 +16942,12 @@ simulator + `P gsync`; lock.py, il.py, sweep.sh), `scratchpad/door5/jt` (Galaxy 
   WIN 2 1.0013; ring32_stream 1.0195 vs 1.0064. Next: price the pusher's per-entry service and its queue in
   plan_pipe's turn, so the window pick takes WIN 1 at rpb 8 and WIN 2 at rpb 4 from the closed form.
 - **GCB7-1 (2026-12-19, §2.95): tg_ff2 1.0141 (Galaxy 297599): our gather's start-of-call burst slows tt-metal's
-  producer.** Round 2 (297768): the paced K-order gather (GMC sender, PIPE_PACE) equalizes the producer's writes with
+  producer.** GCB8 (§2.95 round 3): the gather is ~0.45 % of it (the null gather 1.0094); with tt-metal's own
+  structure (PIPE_RKO: neighbour ring, ring-order compute, the layer held to the end) 1.0092, and with matmul_block
+  besides (RKO + PIPE_FASTMM=0) 1.0008 (Galaxy 298187); no compute at all does not close it (SKIPMM 1.0149, RKO +
+  SKIPMM 1.0048). Open: the ~0.9 % that stays without any gather traffic; candidates left: the consumer's interplay
+  with the producer's per-layer pipe barrier. The ring and RKO are hooks (no pick: the ring loses on tg_ff1 / tg_qkv /
+  ring32, RKO on tg_qkv / o_proj_r64). Round 2 (297768): the paced K-order gather (GMC sender, PIPE_PACE) equalizes the producer's writes with
   tt-metal's, but the producer's reader side loses about as much. tg_ff2 goes to 1.0116 and tg_ff1 regresses to
   1.0032, so the K-order pace is hook-only. Still open: the reader-side +1.4 k cycles per layer under any of our
   gathers. Next: stamp the reader per block (read issue to landing) under the paced gather. A tt-style neighbour ring
@@ -16814,7 +16956,9 @@ simulator + `P gsync`; lock.py, il.py, sweep.sh), `scratchpad/door5/jt` (Galaxy 
   writer longer. PIPE_SWAP (the gather on the producer's NoC0) 1.19 amplifies the same coupling. Fix: a paced K-order
   gather (tt-metal's neighbour ring, or reads issued behind compute) instead of the direct burst. tg_ff1 (6 KB shards)
   1.0005, tg_qkv 0.982.
-- **GCB7-2 (2026-12-19): ring32_stream 1.0088 (297599, rounds 1.006-1.013), WIN 2 as tt-metal.** Round 2 (297768):
+- **GCB7-2 (2026-12-19): ring32_stream 1.0088 (297599, rounds 1.006-1.013), WIN 2 as tt-metal.** GCB8: 25 rounds (297983) 1.0040 (rounds 0.997-1.010, tt-metal's own repeat 0.995-1.010); the ring
+  1.0050; PACEPOST 1.0049, FASTMM=0 1.0024, SKIPMM 0.9967 (298187: as built 1.0014). Stamped tt-metal consumer vs ours:
+  landing period 1478 / 1480, the inter-call gap equal within the profiler's spread. Round 2 (297768):
   the paced gather by price brings it to 1.0042 over 10 rounds (every round 1.0007-1.0085; unpaced 1.0091). It is
   still above tt-metal by 0.4 %, consistently. The profiler's run-to-run spread (4-7 %) is too large to split it by
   consumer (§2.95). Round 1: Earlier jobs 0.9927 /
@@ -18795,8 +18939,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   (scratchpad l1sat/sim/whs.cpp) reproduces the trend and is the place to derive it. Also: SPLIT with the in0 RISC on
   NoC0 on column-major cores (1.4-1.5x) is not separated by the bound and is not a candidate.
 - **PV-1: closed on QB2 by L1SAT (§2.43 L1SAT, 291402: 0.951 / 0.968 / 0.793 / 0.761 of tt).** On Galaxy d 128 is closed (0.823 / 0.854, 291793) but d 64 is not:
-  **PV-1g (open)**: S 1024 1.081 (the default's tie on the 12 x 10 grid; BL1_COL forced 0.956), S 4096 1.016 (BL1_COL
-  forced the same). Next: price the tie (the variant the bound cannot separate) and a Galaxy d 64 probe round.
+  **PV-1g: closed by PV2 (§2.101, Galaxy 298421: S 1024 0.967, S 4096 0.990 of tt; was 1.081 / 1.016).** The tie was
+  the activation's read-ahead on the column NoC (BL1_I0S2, kernel); S 4096 lost on the 75 W clock (64 cores at 1.20 GHz
+  vs tt's 32 at 1.31) while 7 % ahead in cycles, closed by the L1 read-ahead pipe as a candidate (Little's-law price).
+- **PV2-1 (§2.101): the wormhole bound over-prices few-reader links.** P V 32 heads d 64 at pcn 2 (32 cores, the pipe,
+  N0, column-major) measured 0.905 / 0.935 of tt on Galaxy but prices 1.2-1.3x the pick: the M/D/1 residual is an open
+  population's; a link fed by a few closed-loop readers queues at most their packets in flight. Pricing it moves every
+  L1 batched price (L1SAT's 12 calibration probes to re-check): not done. Also the 75 W clock (no clock solve in
+  plan_batched, priced at F_MAX): it favours fewer cores on Galaxy.
+- **PV2-2 (§2.101): QB2 moves unmeasured.** QB2 P V 32 heads d 64 V interleaved S 128 / 256 / 1024 / 4096 move to the
+  pipe ibw 2 (offline). TTOP QB2 was paused; on Galaxy the QB2 pick of S 128 measured 1.019x the QB2 head pick (3.087 vs
+  3.028 us, 298421; still 0.85 of tt). Measure on QB2 when it returns; S 128 is the one at risk.
 - **NWT-3b: closed by PV (§2.43 PV, 2026-12-17).** The "10 B/cycle per NoC1 reader" was the shared row link of readers
   on one grid row (NoC1 routes Y then X); the batched L1 program now swaps its NoCs where that prices lower (BL1_N0), and
   RD1_L1 is gone. The original entry: the NoC1 RISC's L1 reads at ~10 B/cycle per reader (RD1_L1, Measured), half the

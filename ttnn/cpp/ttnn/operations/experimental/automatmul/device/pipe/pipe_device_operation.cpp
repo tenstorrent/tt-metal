@@ -194,7 +194,7 @@ std::vector<uint32_t> in1_rt(const PipeParams& a, uint32_t i, uint32_t o_addr, u
 
 uint32_t nsem(const PipeParams& a) {
     if (a.shape.form == PipeForm::Gather) {
-        return a.plan.in0_gmc ? 1u : 0u;  // GCB6 GMC: the landed count
+        return (a.plan.in0_gmc || a.plan.in0_ring) ? 1u : 0u;  // GCB6 GMC: the landed count; GCB8: the ring's count
     }
     return (a.shape.form == PipeForm::Mcast && a.shape.in0 == In0Src::Interleaved && !a.shape.in0_stream)
                ? (a.shape.R + 31) / 32
@@ -311,14 +311,20 @@ ProgramDescriptor build_descriptor(
     if (s.form == PipeForm::Gather) {
         k0.kernel_source = attrs.kernel_dir + "/gcb_in0.cpp";
         k0.compile_time_args = {kIn0, s.R, s.MR * s.KB * s.a_tb, s.MR * s.KB};
-        if (s.ring_order) {
+        if (s.ring_order || p.in1_rko) {  // (GCB8 RKO: the ring-order shards over a K-order weight)
             k0.defines.emplace_back("AMM_IN0_ROT", "1");
-        } else if (p.in0_gmc) {
+        }
+        if (p.in0_ring) {  // GCB8: the neighbour ring (either order)
+            k0.defines.emplace_back("AMM_IN0_NRING", "1");
+            if (debug::get("PIPE_RPLANT") == std::optional<std::string>("1")) {
+                k0.defines.emplace_back("AMM_IN0_RPLANT", "1");  // GCB8 race hook: forward before landing (must fail)
+            }
+        } else if (!s.ring_order && p.in0_gmc) {
             k0.defines.emplace_back("AMM_IN0_GMC", "1");  // GCB6: the sender's multicast of the shards (K order)
             if (debug::get("PIPE_MCPLANT") == std::optional<std::string>("1")) {
                 k0.defines.emplace_back("AMM_IN0_MCPLANT", "8000");  // GCB6 race hook (the check must fail)
             }
-        } else if (debug::get("PIPE_GKORD") == std::optional<std::string>("1")) {
+        } else if (!s.ring_order && debug::get("PIPE_GKORD") == std::optional<std::string>("1")) {
             k0.defines.emplace_back("AMM_IN0_KORD", "1");  // GCB6 A/B hook: the K-order gather reads shard 0 first
         }
         if (p.in0_pace) {  // GCB7: the paced gather (ring order direct, or GMC's sender), behind pipe_in1's landings
@@ -379,6 +385,12 @@ ProgramDescriptor build_descriptor(
     }
     if (s.form == PipeForm::Gather && p.in0_pace) {  // GCB7: the landed count for the paced gather
         k1.defines.emplace_back("AMM_IN0_PACE", std::to_string(p.in0_pace));
+        if (debug::get("PIPE_PACEPOST") == std::optional<std::string>("1")) {  // GCB8 A/B hook: the count after the ack
+            k1.defines.emplace_back("AMM_PACE_POST", "1");
+        }
+    }
+    if (p.in1_rko) {  // GCB8: the layer published in arrival order, then the ring's rest and this core's wrap
+        k1.defines.emplace_back("AMM_PIPE_RKO", std::to_string(s.ring_blocks - s.NB));
     }
     if (!s.out_sharded) {
         k1.defines.emplace_back("AMM_PIPE_OUT_IL", "1");
@@ -401,11 +413,16 @@ ProgramDescriptor build_descriptor(
     ck.core_ranges = wk;
     const uint32_t cb_recv = p.spill ? kPart : kOut;  // (ks_role 0: never used; an id the program has)
     ck.compile_time_args = {kIn0, kIn1, s.untilize ? tl_id(attrs) : kOut, kPart, s.MR, s.W, s.KB, s.NB, p.sbh, p.sbw, p.spill, 1u,
-                            (s.in0_stream || s.in0_tr) ? 0u : 1u, 0u, 0u, s.W, p.sbh, p.sbw, cb_recv};
+                            (s.in0_stream || s.in0_tr) ? 0u : 1u, 0u,
+                            // GCB8 A/B hook PIPE_SKIPMM=1: no matmul (timing only: the consumer without its compute)
+                            debug::get("PIPE_SKIPMM") == std::optional<std::string>("1") ? 1u : 0u, s.W, p.sbh, p.sbw,
+                            cb_recv};
     for (uint32_t i = 0; i < s.R; ++i) {
-        ck.runtime_args.emplace_back(attrs.workers[i], std::vector<uint32_t>{1u, 0u, 0u, 0u, s.ring_order ? i : 0u});
+        ck.runtime_args.emplace_back(attrs.workers[i],
+                                     std::vector<uint32_t>{1u, 0u, 0u, 0u, (s.ring_order || p.in1_rko) ? i : 0u});
     }
-    ck.defines = hw::fast_mm_defines(32);
+    // (GCB8 A/B hook PIPE_FASTMM=0: matmul_block instead of the row loop, as tt-metal's compute)
+    ck.defines = debug::get("PIPE_FASTMM") == std::optional<std::string>("0") ? hw::Defines{} : hw::fast_mm_defines(32);
     ck.defines.emplace_back("AMM_PIPE", "1");
     if (debug::get("PIPE_NOBLKZ") == std::optional<std::string>("1")) {  // GCB6 profiling hook: no per-block zones
         ck.defines.emplace_back("AMM_NO_BLKZONE", "1");
@@ -429,9 +446,12 @@ ProgramDescriptor build_descriptor(
         ck.defines.emplace_back("AMM_UNTILIZE", std::to_string(kOut));
         ck.defines.emplace_back("AMM_UNT_B", std::to_string(ub));
     }
+    if (p.in1_rko) {
+        ck.defines.emplace_back("AMM_RKO", std::to_string(s.ring_blocks - s.NB));
+    }
     if (s.KV < s.NB * s.KB) {
         ck.defines.emplace_back("AMM_KV", std::to_string(s.KV));
-        if (s.ring_order) {
+        if (s.ring_order || p.in1_rko) {
             ck.defines.emplace_back("AMM_KROT", "1");
         }
     }
@@ -1059,6 +1079,18 @@ Tensor pipe_matmul(
             refuse("PIPE_PACE is 0 (never) or the blocks the gather reads ahead (1 .. 64)");
         }
     }
+    if (const auto m = debug::get("PIPE_RING"); m.has_value()) {  // GCB8 A/B hook: the neighbour ring (0 never, 1 forced)
+        if (*m != "0" && *m != "1") {
+            refuse("PIPE_RING is 0 (never) or 1 (the neighbour ring forced)");
+        }
+        s.force_ring = *m == "1" ? 1 : 0;  // (gather_in0 on two or more ring cores only; the other forms ignore it)
+    }
+    if (const auto m = debug::get("PIPE_RKO"); m.has_value()) {  // GCB8 A/B hook: K order computed in ring order
+        if (*m != "0" && *m != "1") {
+            refuse("PIPE_RKO is 0 or 1 (K-order arrival computed in ring order over the neighbour ring)");
+        }
+        s.force_rko = *m == "1" ? 1 : 0;  // (gather_in0 K order over a ring that holds the layer, SPILL 0; else ignored)
+    }
     if (const auto m = debug::get("PIPE_GMC"); m.has_value()) {  // GCB6 A/B hook: gather_in0 K order's multicast
         s.force_gmc = *m == "1" ? 1 : 0;
     }
@@ -1138,7 +1170,8 @@ Tensor pipe_matmul(
                        uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows), uint64_t(s.in0_stream),
                        uint64_t(s.in0_tr), uint64_t(s.rpb), uint64_t(attrs.plan.in0_direct), uint64_t(s.n_rects), uint64_t(attrs.plan.in0_win),
                        uint64_t(attrs.plan.in0_mcg), uint64_t(s.mc_hops),
-                       uint64_t(attrs.plan.in0_gmc), uint64_t(s.snd_link_b), uint64_t(s.dram_spb), uint64_t(s.dram_nps), uint64_t(attrs.plan.in0_pace)}) {
+                       uint64_t(attrs.plan.in0_gmc), uint64_t(s.snd_link_b), uint64_t(s.dram_spb), uint64_t(s.dram_nps), uint64_t(attrs.plan.in0_pace),
+                       uint64_t(attrs.plan.in0_ring), uint64_t(attrs.plan.in1_rko)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {
