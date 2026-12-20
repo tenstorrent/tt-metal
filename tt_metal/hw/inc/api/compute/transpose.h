@@ -21,6 +21,14 @@
 
 namespace ckernel {
 
+#ifdef ARCH_QUASAR
+// Quasar: a Float32 or Int32 operand takes the unpack-to-Dest transpose route. transpose_init, transpose_tile and
+// transpose_block share this format check.
+ALWI bool transpose_dst_format_is_32bit(std::uint32_t dst_format) {
+    return (dst_format == (std::uint32_t)DataFormat::Float32) || (dst_format == (std::uint32_t)DataFormat::Int32);
+}
+#endif
+
 // clang-format off
 /**
  * Paired init function for transpose_tile. Must be preceded - exactly once, at the very top of the
@@ -71,8 +79,7 @@ ALWI void transpose_init(uint32_t icb, uint32_t call_line = __builtin_LINE()) {
         MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(icb)));
     }
 #else
-    const bool enable_unpack_to_dest =
-        (dst_format == (std::uint32_t)DataFormat::Float32) || (dst_format == (std::uint32_t)DataFormat::Int32);
+    const bool enable_unpack_to_dest = transpose_dst_format_is_32bit(dst_format);
     if (enable_unpack_to_dest) {
         // UNP_DEST cannot transpose. transpose_tile returns the unpack loan before math transposes the tile in place.
         LLK_ASSERT(UnpackToDestEn, "32-bit transpose on Quasar requires unpack-to-dest to be enabled");
@@ -136,8 +143,7 @@ ALWI void transpose_tile(uint32_t icb, uint32_t itile, uint32_t idst) {
         MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(idst, icb)));
     }
 #else
-    const bool enable_unpack_to_dest =
-        (dst_format == (std::uint32_t)DataFormat::Float32) || (dst_format == (std::uint32_t)DataFormat::Int32);
+    const bool enable_unpack_to_dest = transpose_dst_format_is_32bit(dst_format);
     if (enable_unpack_to_dest) {
         // MOVD2B needs the dummy SrcB valid flag and must wait for the unpacker to finish writing to Dest.
         LLK_ASSERT(UnpackToDestEn, "32-bit transpose on Quasar requires unpack-to-dest to be enabled");
@@ -164,12 +170,15 @@ ALWI void transpose_tile(uint32_t icb, uint32_t itile, uint32_t idst) {
 /**
  * Performs a 32x32 transpose operation *B[w,h] = A[h,w]* on `ntiles` consecutive tiles from the input
  * CB, writing each result to a consecutive DST register slot. This is the uniform block entry point for
- * the transpose op group: its body is a simple loop over `transpose_tile`, so it inherits
- * `transpose_tile`'s semantics and requires the same initialization (`transpose_init`, preceded once by
- * `compute_kernel_hw_startup(icb, ocb)`) to have been called first. The DST register buffer must be in
+ * the transpose op group. It requires the same initialization as `transpose_tile` (`transpose_init`,
+ * preceded once by `compute_kernel_hw_startup(icb, ocb)`) to have been called first, and gives the same
+ * result as `ntiles` calls of `transpose_tile`. On Quasar, when the operand has a 32-bit Dest format (Float32
+ * or Int32), unpacks to Dest and fits it, the block lends Dest once: it unpacks every tile into DST inside one
+ * MATH-to-UNPACK Dest loan, returns the loan, then posts one dummy SrcB valid and transposes each tile in
+ * place, and it makes no per-tile datacopy call. Every other case is a loop over `transpose_tile`. The DST register buffer must be in
  * acquired state via *acquire_dst* call. This call is blocking and is only available on the compute engine.
  *
- * NOTE: The loop implementation is transitional. In the future this for-loop must be folded into a
+ * NOTE: The `transpose_tile` loop used by the other cases is transitional. In the future this for-loop must be folded into a
  * hardware MOP / REPLAY buffer (as is being done for Quasar) so the whole block issues as a single
  * packed op; the blocking then lives in llk-lib without changing this signature. Tracked under the
  * Compute API Split effort (tt-metal#35739); the per-op push-down lands in tt-metal#47483.
@@ -187,18 +196,17 @@ ALWI void transpose_tile(uint32_t icb, uint32_t itile, uint32_t idst) {
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void transpose_block(uint32_t icb, uint32_t start_itile, uint32_t start_idst, uint32_t ntiles) {
 #if defined(ARCH_QUASAR) && (defined(TRISC_MATH) || defined(TRISC_UNPACK))
-    const std::uint32_t dst_format = get_operand_dst_format(icb);
-    const bool is_32bit =
-        (dst_format == (std::uint32_t)DataFormat::Float32) || (dst_format == (std::uint32_t)DataFormat::Int32);
-    if (is_32bit && UnpackToDestEn && operand_fits_unpack_to_dest<false>(get_operand_id(icb))) {
+    if (transpose_dst_format_is_32bit(get_operand_dst_format(icb)) && UnpackToDestEn &&
+        operand_fits_unpack_to_dest<false /*is_broadcast*/>(get_operand_id(icb))) {
         LLK_SAN_FUNCTION();
         // One Dest loan for the block. SrcB holds two dummy valids and math drains them only after the return,
         // so they follow it.
         tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-        for (uint32_t i = 0; i < ntiles; ++i) {
-            UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
-                icb, start_itile + i, start_idst + i)));
-        }
+        UNPACK((llk_unpack_A_block<
+                BroadcastType::NONE,
+                false /*acc_to_dest*/,
+                EltwiseBinaryReuseDestType::NONE,
+                UnpackToDestEn>(icb, start_itile, ntiles, start_idst)));
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
         for (uint32_t i = 0; i < ntiles; ++i) {
             UNPACK((llk_unpack_set_srcb_dummy_valid()));

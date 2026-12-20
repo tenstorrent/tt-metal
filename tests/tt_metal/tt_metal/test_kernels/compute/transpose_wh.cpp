@@ -34,7 +34,29 @@ void kernel_main() {
     // transpose a row-major block:
     // - assumes the tiles come in in column major order from reader
     // - uses reader_unary_transpose_wh
-    // - transpose_wh each tile
+    // - transpose_wh each tile (or each block of BLOCK_NTILES tiles through transpose_block)
+#ifdef BLOCK_NTILES
+    // transpose_block on a block of BLOCK_NTILES tiles written at DST tile BLOCK_START_IDST; NHtWt is a multiple of it.
+    constexpr uint32_t ntiles = BLOCK_NTILES;
+    constexpr uint32_t start_idst = BLOCK_START_IDST;
+    for (uint32_t n = 0; n < NHtWt; n += ntiles) {
+        dfb_in.wait_front(ntiles);
+        dfb_out.reserve_back(ntiles);
+
+        tile_regs_acquire();
+        transpose_block(dfb::in, 0, start_idst, ntiles);
+        tile_regs_commit();
+
+        tile_regs_wait();
+        for (uint32_t i = 0; i < ntiles; ++i) {
+            pack_tile(start_idst + i, dfb::out);
+        }
+        tile_regs_release();
+
+        dfb_in.pop_front(ntiles);
+        dfb_out.push_back(ntiles);
+    }
+#else
     for (uint32_t n = 0; n < NHtWt; n++) {
         dfb_in.wait_front(1);
         dfb_out.reserve_back(1);
@@ -51,3 +73,4 @@ void kernel_main() {
         dfb_out.push_back(1);
     }
 }
+#endif
