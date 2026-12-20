@@ -507,9 +507,9 @@ ProgramDescriptor build_descriptor(
         if (debug::get("PIPE_AVOPLANT") == std::optional<std::string>("a")) {
             ck.defines.emplace_back("AMM_AVO_APLANT", "1");
         }
-        if (p.in0_own) {
-            ck.defines.emplace_back("AMM_AVO_OWN", "1");
-        }
+    }
+    if (p.in0_own) {  // GCB10 PIPE_OWN: the own K block from the activation tensor in place
+        ck.defines.emplace_back("AMM_AVO_OWN", "1");
     }
     if (s.KV < s.NB * s.KB) {
         ck.defines.emplace_back("AMM_KV", std::to_string(s.KV));

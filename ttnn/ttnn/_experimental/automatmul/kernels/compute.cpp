@@ -49,7 +49,9 @@
 // the ((k - ring) mod NB)-th to land, so its wait counts that many blocks, in either order. AMM_AVO_APLANT (race hook
 // PIPE_AVOPLANT=a): every block waits for the first landing only: shards are read before they land (the check must
 // fail). AMM_AVO_OWN (host define, GCB10 PIPE_OWN): this core's own K block is read in place from the activation
-// tensor (the DFB "own", borrowed from it; gcb_in0.cpp publishes it at once) instead of from its in0 slot.
+// tensor (the DFB "own", borrowed from it; gcb_in0.cpp publishes it at once) instead of from its in0 slot; with
+// AMM_AVO the block whose K block is this core's ring index, else (ring order: stream_in1 / AMM_RKO, slot b = shard
+// (ring + b) % NB) slot 0.
 // AMM_PIPE (host define, GCB3, DESIGN.md 2.74): a Metal 2.0 program whose weight arrives over a PrefetcherPipe: in1 is
 // the pipe's relay DFB (accessor "in1"), whose TRISC-side pointers must be aligned to the pipe's durable cursor by
 // constructing it once before use (DataflowBuffer(dfb::in1)); every DFB id equals its CB index ct arg (checked).
@@ -254,11 +256,11 @@ inline void body() {
         if constexpr (FAST) {
             MATH((amm::row_mop_init<MATH_FIDELITY, true>(W)));
         }
-#ifdef AMM_AVO
 #ifdef AMM_AVO_OWN
         constexpr uint32_t cb_own = uint32_t(dfb::own);
         cb_wait_front(cb_own, ablk);
 #endif
+#ifdef AMM_AVO
         {
             constexpr uint32_t cb_ord = uint32_t(dfb::ord);
             cb_wait_front(cb_ord, 1);
@@ -287,7 +289,14 @@ inline void body() {
 #endif
 #else
             const uint32_t a_wait = A_RES ? (b + 1) * ablk : ablk;
+#ifdef AMM_AVO_OWN
+            static_assert(A_RES, "AMM_AVO_OWN: the resident activation (gather_in0)");
+            const bool own = b == 0;
+            const uint32_t cba = own ? cb_own : cb_in0;
+            const uint32_t i0 = own ? 0u : b * ablk;
+#else
             const uint32_t i0 = A_RES ? b * ablk : 0;
+#endif
 #endif
 #ifdef AMM_NO_BLKZONE  // (GCB6 profiling hook PIPE_NOBLKZ: no per-block zones, the kernels' spans comparable)
             cb_wait_front(cb_in1, W_RES ? (b + 1) * wblk : wslot);

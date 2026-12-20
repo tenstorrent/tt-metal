@@ -37,7 +37,8 @@
 // each is pushed as it lands, in this core's ring order (its own first, as AMM_IN0_ROT), so one gather serves a core
 // that computes in ring order and one that computes in K order (compute waits for shard k's landing position). No
 // AMM_IN0_ROT / GMC / PACE / KORD with it.
-// AMM_IN0_OWN (host define, GCB10 PIPE_OWN; with AMM_IN0_AVO): this core's own shard is not copied into its slot:
+// AMM_IN0_OWN (host define, GCB10 PIPE_OWN; with AMM_IN0_AVO or AMM_IN0_ROT): this core's own shard is not copied into
+// its slot:
 // compute reads it in place from the activation tensor (the DFB ct arg 4, borrowed from the tensor's L1 on this core),
 // which this kernel publishes at once (nothing moves); its slot's landing is still counted (first, as before), so the
 // other shards' positions are unchanged. The neighbour ring forwards it from the tensor as before.
@@ -54,8 +55,8 @@
 #if defined(AMM_IN0_NRING) && (defined(AMM_IN0_GMC) || defined(AMM_IN0_PACE) || defined(AMM_IN0_KORD))
 #error "gcb_in0: the neighbour ring is its own gather (no GMC, pace or K-order direct reads)"
 #endif
-#if defined(AMM_IN0_OWN) && !defined(AMM_IN0_AVO)
-#error "gcb_in0: the own shard in place is availability order's (AMM_IN0_AVO)"
+#if defined(AMM_IN0_OWN) && !(defined(AMM_IN0_AVO) || defined(AMM_IN0_ROT)) || defined(AMM_IN0_OWN) && defined(AMM_IN0_GMC)
+#error "gcb_in0: the own shard in place needs availability order or ring order (and no GMC)"
 #endif
 #if defined(AMM_IN0_AVO) && (defined(AMM_IN0_ROT) || defined(AMM_IN0_GMC) || defined(AMM_IN0_PACE) || defined(AMM_IN0_KORD))
 #error "gcb_in0: availability order keeps K-order slots pushed in ring order (no ROT, GMC, pace or K-order reads)"
