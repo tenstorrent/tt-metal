@@ -262,7 +262,7 @@ def add_norm(x: ttnn.Tensor, d: ttnn.Tensor | list[ttnn.Tensor], wb: ttnn.Tensor
     assert _ok(x, ttnn.float32) and _ok(ds[0], ttnn.bfloat16) and _ok(wb, ttnn.float32), (x.dtype, ds[0].dtype)
     c = x.padded_shape[-1]
     rows = x.padded_shape[-2]
-    assert list(x.padded_shape[:2]) == [1, 1] and x.shape[-1] == c and x.shape[-2] == rows, x.shape
+    assert list(x.padded_shape)[:2] == [1, 1] and x.shape[-1] == c and x.shape[-2] == rows, x.shape
     assert ds[0].padded_shape[-1] == c and ds[0].padded_shape[-2] * len(ds) == rows, (x.shape, ds[0].shape)
     assert list(wb.padded_shape)[-2:] == [TILE, c], wb.padded_shape
     wt, rt = c // TILE, rows // TILE

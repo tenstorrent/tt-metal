@@ -112,7 +112,7 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     ss_parts = _rows(rs) // rows
     assert rows % TILE == 0 and _rows(rs) == rows * ss_parts and rs.padded_shape[-1] == TILE, (
         x.padded_shape, rs.padded_shape)  # fmt: skip
-    assert ss_parts == 1 or list(rs.padded_shape[:2]) == [1, ss_parts], (rs.padded_shape, ss_parts)
+    assert ss_parts == 1 or list(rs.padded_shape)[:2] == [1, ss_parts], (rs.padded_shape, ss_parts)
     mlist = list(masks) if has_masks else [rs]
     for i, m in enumerate(mlist if has_masks else []):
         _interleaved(f"mask{i}", m, ttnn.float32)
