@@ -161,8 +161,8 @@ inline thread_local bool transpose_dest_replay_from_risc = false;
  *
  * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
- * @note On the 8-row arch with a 32-bit Dest and TRANSPOSE_OF_FACES false (@ref transpose_dest_replay_from_risc_mode) this only records the replay buffer and
- *       drains the MOPs in flight; it writes no MOP config, because @ref _llk_math_transpose_dest_ issues the recording from the RISC.
+ * @note On the 8-row arch with a 32-bit Dest and TRANSPOSE_OF_FACES false (@ref transpose_dest_replay_from_risc_mode) this only records the replay buffer; it
+ *       writes no MOP config and does not wait for MOPs in flight, because @ref _llk_math_transpose_dest_ issues the recording from the RISC.
  */
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 inline void _llk_math_transpose_dest_mop_config_()
@@ -211,14 +211,10 @@ inline void _llk_math_transpose_dest_mop_config_()
                 _llk_math_transpose_dest_emit_face_write_<true>(32, 0, ADDR_MOD_0);
             });
 
-        if constexpr (transpose_dest_replay_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>())
-        {
-            // _llk_math_transpose_dest_ issues this recording from the RISC, so there are no MOP config stores. The drain is kept on purpose: it orders nothing
-            // now, but without it the init runs ahead of the previous block's MOPs and two configs that pack to a 32-bit format measured slower (L1_TO_L1
-            // TILE_LOOP).
-            mop_sync();
-        }
-        else
+        // In the replay-from-RISC mode _llk_math_transpose_dest_ issues this recording itself, so no MOP config is written. There is no MOP drain either: the
+        // replay load above and the RISC REPLAYs of execute queue in order behind a running MOP, so a drain here only holds the init back until the previous
+        // block's MOPs finish.
+        if constexpr (!transpose_dest_replay_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>())
         {
             ckernel_template temp(1, 2, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0));
             temp.set_end_op(TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
@@ -277,8 +273,8 @@ inline void _llk_math_transpose_dest_mop_config_()
  * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
  * @note @ref _llk_math_transpose_dest_ runs the configured transpose with matching template args.
- * @note Most modes configure the bank0 MOP here. The 8-row 32-bit faces-No mode and the 4-row 32-bit faces-Yes mode only record the replay buffer (plus the MOP
- *       drain for the former) and set a per-Neo flag that @ref _llk_math_transpose_dest_ reads to issue the recording from the RISC.
+ * @note Most modes configure the bank0 MOP here. The 8-row 32-bit faces-No mode and the 4-row 32-bit faces-Yes mode only record the replay buffer and set a
+ * per-Neo flag that @ref _llk_math_transpose_dest_ reads to issue the recording from the RISC.
  */
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 inline void _llk_math_transpose_dest_init_()

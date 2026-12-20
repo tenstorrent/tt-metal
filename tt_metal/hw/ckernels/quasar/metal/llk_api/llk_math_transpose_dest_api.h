@@ -16,9 +16,8 @@
  * when EN_32BIT_DEST is set, then loads the bank0 replay buffer with the transpose-dest recording and, where the
  * transpose runs as a MOP, programs the MOP.
  *
- * @note On the 8-row arch with EN_32BIT_DEST and transpose_of_faces false, init only records the replay buffer (and
- * drains the MOPs in flight): no MOP is programmed, and @ref llk_math_transpose_dest issues the recording from the
- * RISC.
+ * @note On the 8-row arch with EN_32BIT_DEST and transpose_of_faces false, init only records the replay buffer: no MOP
+ * is programmed, and @ref llk_math_transpose_dest issues the recording from the RISC.
  *
  * @note Programs @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT, so a following op
  * (datacopy/matmul/reduce/binary) sees a different tracked state and reconfigures back to default.
