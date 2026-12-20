@@ -15,6 +15,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.compression import HistoryProjection
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.residual import FlashResidual, TerminalKV
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.roles import prefill_roles
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
 
@@ -49,21 +50,26 @@ def test_history_projection(mesh_device):
     positions = ttnn.to_device(position(0), mesh)
     for layer in (2, 20):
         role = prefill_roles(config)[layer]
-        op = HistoryProjection(mesh, checkpoint, role, config)
+        op = (TerminalKV if role.kv_only else HistoryProjection)(mesh, checkpoint, role, config)
         with safe_open(d / f"layer_{layer:02d}.safetensors", framework="pt") as f:
-            x = ttnn.from_torch(
-                f.get_tensor("attn_norm").bfloat16().reshape(1, 1, 5120, 5120),
-                layout=ttnn.TILE_LAYOUT,
-                mesh_mapper=mapper,
-                device=mesh,
+            inputs = (
+                f.get_tensor("in").split([20480, 4], dim=-1)
+                if role.kv_only
+                else (f.get_tensor("attn_norm").bfloat16(),)
+            )
+            args = tuple(
+                ttnn.from_torch(
+                    t.contiguous().reshape(1, 1, 5120, -1), layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper, device=mesh
+                )
+                for t in inputs
             )
             expected = f.get_tensor("compressed").split([512, 128], dim=1)
         ttnn.copy_host_to_device_tensor(position(0), positions)
         for _ in range(2):
-            op(x, angles, positions)
+            op(*args, angles, positions)
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)
         try:
-            outputs = op(x, angles, positions)
+            outputs = op(*args, angles, positions)
         finally:
             ttnn.end_trace_capture(mesh, trace, cq_id=0)
         try:
@@ -81,3 +87,77 @@ def test_history_projection(mesh_device):
                 assert pcc >= 0.97 and error <= 0.25
         finally:
             ttnn.release_trace(mesh, trace)
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [dict(trace_region_size=128 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+    indirect=True,
+)
+def test_engram_residual(mesh_device):
+    """Replay layer 1 using only the saved attention and FFN outputs as sublayer substitutes."""
+    if not os.getenv("DSV41_GOLDEN_CHUNK"):
+        pytest.skip("Requires Flash checkpoint and native last chunk")
+    root = Path(os.environ["DSV41_HF"])
+    check_flash_reference(root)
+    d = Path(os.environ["DSV41_GOLDEN_CHUNK"])
+    config = json.loads((root / "config.json").read_text())["text_config"]
+    mesh = mesh_device
+    op = FlashResidual(mesh, PrefillCheckpoint(root), prefill_roles(config)[1], config)
+
+    def put(t, dtype=ttnn.float32):
+        return ttnn.from_torch(
+            t.contiguous().reshape(1, 1, 5120, -1),
+            layout=ttnn.TILE_LAYOUT,
+            dtype=dtype,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2),
+            device=mesh,
+        )
+
+    with safe_open(d / "layer_01.safetensors", framework="pt") as f:
+        streams, pre = [put(t) for t in f.get_tensor("in").split([20480, 4], dim=-1)]
+        rows = put(f.get_tensor("engram_rows"), ttnn.bfloat8_b)
+        attn = put(f.get_tensor("attn_out"))
+        mlp = put(f.get_tensor("mlp_out"))
+        expected = [f.get_tensor(name) for name in ("attn_in", "ffn_in")]
+        expected.extend(f.get_tensor("out").split([20480, 4], dim=-1))
+
+    def forward():
+        observed = []
+
+        def attention(x):
+            observed.append(x)
+            return attn
+
+        def ffn(x):
+            observed.append(x)
+            return mlp
+
+        result = op(streams, pre, rows=rows, attention=attention, ffn=ffn)
+        return [*observed, *result]
+
+    for _ in range(2):
+        forward()
+    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        outputs = forward()
+    finally:
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    try:
+        prior = []
+        for iteration in range(2):
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            for i, (tensor, target) in enumerate(zip(outputs, expected, strict=True)):
+                got = torch.cat(
+                    [ttnn.to_torch(t).reshape(160, -1) for t in ttnn.get_device_tensors(ttnn.from_device(tensor))]
+                ).float()
+                if iteration:
+                    assert torch.equal(prior[i], got)
+                    continue
+                prior.append(got)
+                relative = (got - target).norm() / target.norm()
+                print(f"[SC1] layer 1 residual output {i}, relative L2 {relative.item()}", flush=True)
+                assert relative <= 0.05
+    finally:
+        ttnn.release_trace(mesh, trace)

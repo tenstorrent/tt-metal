@@ -147,6 +147,14 @@ def _mix(streams, coeffs):
     return y
 
 
+def mhc_collapse(x: ttnn.Tensor, pre: ttnn.Tensor) -> ttnn.Tensor:
+    """Collapse packed residuals with carried coefficients, without projecting a new mix."""
+    n = pre.shape[-1]
+    if not n or tuple(pre.shape) != (1, 1, x.shape[-2], n) or x.shape[-1] % n:
+        raise ValueError("Expected a matching coefficient per token and residual stream")
+    return _mix(_streams(x, n), _cols(pre, n))
+
+
 def _project(x, fn_T, norm_eps, ckc, tp_sum=None, tp_factor=1):
     """[1,1,T,n*C] -> [1,1,T,K] = RMSNorm(x) @ fn_T.
 
