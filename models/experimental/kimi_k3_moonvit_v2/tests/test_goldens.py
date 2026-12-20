@@ -9,11 +9,13 @@ inputs: `encoder_steps` is the reference encoder with every block's output kept,
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 import torch
 
 from models.experimental.kimi_k3_moonvit_v2.reference.modeling_kimi_k3 import eager_attention
+from models.experimental.kimi_k3_moonvit_v2.tests import goldens
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     SYNTHETIC,
     random_patches,
@@ -108,3 +110,38 @@ def test_sampled_attention_matches_eager(config, reference):
     torch.testing.assert_close(attention[rows], expected_attention[rows], rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(actual[rows], expected[rows], rtol=1e-5, atol=1e-5)
     assert not torch.allclose(attention[others], expected_attention[others])
+
+
+@pytest.fixture
+def saved_golden(monkeypatch, tmp_path):
+    """A saved output folder with a stand-in checkpoint, and a function that rewrites its `norm_eps`."""
+    monkeypatch.setattr(goldens, "checkpoint_path", lambda: tmp_path)
+    monkeypatch.setattr(goldens, "golden_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        goldens, "checkpoint_fingerprint", lambda _: {k: "same" for k in goldens.FINGERPRINT_KEYS if "sha256" in k}
+    )
+    folder = goldens.case_dir(8, 12, 0)
+    folder.mkdir()
+    torch.save(torch.ones(2), folder / "patch_embed.pt")
+
+    def write(**norm_eps):
+        meta = {"grid": [1, 8, 12], "seed": 0, **goldens.fingerprint(tmp_path), "seconds": {}}
+        del meta["norm_eps"]
+        (folder / "meta.json").write_text(json.dumps({**meta, **norm_eps}))
+
+    return write
+
+
+def test_load_accepts_goldens_made_with_the_same_norm_eps(saved_golden):
+    saved_golden(norm_eps=NORM_EPS)
+    assert torch.equal(goldens.load(8, 12, 0, "patch_embed"), torch.ones(2))
+
+
+@pytest.mark.parametrize("norm_eps", [{}, {"norm_eps": 2.0**-7}], ids=["missing", "old"])
+def test_goldens_made_with_another_norm_eps_are_refused(saved_golden, monkeypatch, expect_error, norm_eps):
+    saved_golden(**norm_eps)
+    monkeypatch.setattr(torch, "load", lambda *_: pytest.fail("read a stale output"))
+    with expect_error(RuntimeError, "different norm_eps"):
+        goldens.load(8, 12, 0, "patch_embed")
+    with expect_error(SystemExit, "different inputs"):
+        goldens.generate(8, 12, 0, None)
