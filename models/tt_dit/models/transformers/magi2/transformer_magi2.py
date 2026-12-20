@@ -69,6 +69,8 @@ SINKHORN_CORES = 29  # cores of the pre-mix op that run the Sinkhorn normalisati
 MIX_NORM_SK_CORES = 29  # the same in the pre mix + norm op (mhc_mix_norm)
 SDPA_K_CHUNK = 512
 SDPA_SCORE_BOUND_LIMIT = 40.0  # the ring SDPA's largest score_bound; layers past it keep the online softmax
+# Low precision (LoFi): tiles of each 8-tile Q@K^T block whose exp the math thread runs (the pack thread bounds LoFi)
+SDPA_MATH_EXP_TILES = 3
 TIME_CHANNELS = 64  # data proxy `time_channel_dim`: per-token sinusoidal time written over the first 64 channels
 # The row-split residual's MoE layers run on fixed chunks of this many rows per SP device (MultiHeadMoELayer.
 # forward_chunks): their working buffers (the experts' output is sized for every route) stay the same at any length.
@@ -131,6 +133,7 @@ class PreviewAttention(Module):
         self.single_k_chunk = 0  # low precision: one Q chunk per core where possible, with this K chunk
         self.kv_bf8 = False  # low precision: K / V in bfloat8_b
         self.matmul_row_sums = False  # low precision: the softmax row sums on the math thread (score bound only)
+        self.math_exp_tiles = 0  # low precision: exps per Q@K^T block on the math thread (score bound only)
         self._sdpa_configs: dict[int, tuple] = {}  # local rows -> (program config, ccl offset)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -187,6 +190,7 @@ class PreviewAttention(Module):
             pc.interleave_pv = fixed  # byte-identical; the exp overlaps P@V
             pc.stream_scores = fixed  # byte-identical; a few score row groups in L1 instead of the Q chunk
             pc.matmul_row_sums = fixed and self.matmul_row_sums  # LP: frees the pack thread, which bounds LoFi
+            pc.math_exp_tiles = self.math_exp_tiles if fixed else 0  # LP: byte-identical; part of the exp off the pack
             self._sdpa_configs[rows] = (pc, offset)
         return self._sdpa_configs[rows]
 
@@ -957,6 +961,7 @@ class Magi2PreviewTransformer(Module):
             elif isinstance(mod, PreviewAttention):
                 mod.sdpa_compute, mod.kv_bf8, mod.single_k_chunk = sdpa, True, SDPA_K_CHUNK
                 mod.matmul_row_sums = True
+                mod.math_exp_tiles = SDPA_MATH_EXP_TILES
                 mod._sdpa_configs = {}
         logger.info("preview DiT: low-precision configuration")
 
