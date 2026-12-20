@@ -28,24 +28,42 @@ BLK = 64
 
 
 class Pool:
-    """vLLM-like block allocation for one request in slot 0: per group, absolute block index -> pool block
-    (sliding groups keep every block here; the window is applied by the model)."""
+    """vLLM-like block allocation for one request in slot 0: per group, absolute block index -> pool block. Below
+    SA_RING_FROM tokens of max_len, sliding groups keep every block (the window is applied by the model); above it
+    (long replays that would not fit DRAM) each sliding group cycles through a ring of RING blocks, which covers
+    the window plus a prefill chunk, as vLLM's sliding-window manager recycles blocks."""
 
-    def __init__(self, M, cfg, nb):
+    RING = 96
+
+    def __init__(self, M, cfg, nb, ring=False):
         self.groups = kvc.vllm_layer_groups(cfg)
         self.W = M.W
         self.nb = nb
         self.cfg = cfg
+        self.ring = ring
+        self.gglob = next(self.groups[i][0] for i in range(cfg.n_layers) if cfg.is_global(i))
+
+    @staticmethod
+    def blocks_needed(cfg, max_len, ring):
+        if not ring:
+            return 6 * (max_len // BLK) + 8
+        return 5 * Pool.RING + max_len // BLK + 8
 
     def tables(self, n_tokens):
         per_group = {}
         need = -(-n_tokens // BLK)
         assert need <= self.W, (need, self.W)
-        assert 6 * need + 1 <= self.nb, (need, self.nb)
+        nxt = 1
         for g in range(6):
             t = torch.zeros(1, self.W, dtype=torch.int32)
-            t[0, :need] = torch.arange(1 + g * need, 1 + (g + 1) * need)
+            if self.ring and g != self.gglob:
+                t[0, :need] = nxt + torch.arange(need) % self.RING
+                nxt += self.RING
+            else:
+                t[0, :need] = torch.arange(nxt, nxt + need)
+                nxt += need
             per_group[g] = t
+        assert nxt <= self.nb, (nxt, self.nb)
         return [per_group[self.groups[i][0]] for i in range(self.cfg.n_layers)]
 
 
@@ -98,7 +116,8 @@ def main():
     try:
         M = Gemma4ForCausalLM.initialize_vllm_model(None, mesh, 1, max_len)
         cfg = M.cfg
-        nb = 6 * (max_len // BLK) + 8
+        ring = max_len > int(os.environ.get("SA_RING_FROM", "65536"))
+        nb = Pool.blocks_needed(cfg, max_len, ring)
         groups = kvc.vllm_layer_groups(cfg)
         specs = [
             (((nb, 1, 256, 512) if cfg.is_global(i) else (nb, 4, 64, 256)), torch.bfloat16, groups[i][1])
@@ -109,7 +128,7 @@ def main():
         M.warmup_model_decode(cache, enable_trace=False)
         M.warmup_model_prefill(cache, enable_trace=True)
         M.warmup_model_decode(cache, enable_trace=True)
-        pool = Pool(M, cfg, nb)
+        pool = Pool(M, cfg, nb, ring)
         for name in short:
             f = safe_open(f"{GOLD}/{name}.safetensors", "pt")
             ids, ref = f.get_tensor("ids"), f.get_tensor("logits")
