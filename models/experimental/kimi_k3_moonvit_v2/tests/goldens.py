@@ -15,10 +15,9 @@ are saved instead of recomputed. One folder per case under `$MOONVIT_GOLDEN_DIR`
 
 The outputs are fp32 (folder `<grid>-seed<seed>-fp32`): the reference model cast to fp32, with
 attention computed `CHUNK_SIZE` query rows at a time (`chunked_attention`). Upstream's eager attention
-holds several 12 x L x L tensors at once, more than the host has. The norms keep the bf16 model's eps
-(2^-7): upstream `nn.RMSNorm(eps=None)` takes eps from the input dtype, so fp32 would otherwise change
-the model, not only the precision. The bf16 reference is not used: its own rounding (bf16 attention
-probabilities and residual stream) is larger than the device's error in deeper layers.
+holds several 12 x L x L tensors at once, more than the host has. The encoder norms use float32 machine
+epsilon, matching PyTorch's default for both bf16 and fp32 inputs. Rounding in the bf16 attention
+probabilities and residual stream exceeds the device's error in deeper layers.
 
 Pixels are `random_patches(config, grid, seed)`. The loop is `MoonViT3dEncoder.forward` with every
 block's output kept: each block gets the arguments `forward` gives it (`reference_rope`).
@@ -26,7 +25,7 @@ block's output kept: each block gets the arguments `forward` gives it (`referenc
 against upstream `eager_attention`, on small inputs. A run resumes from the last saved block (a
 finished folder only redoes the final norm and the model output). `meta.json` records hashes of the
 checkpoint index, the checkpoint's `config.json`, the vision and projector shards, the reference code
-and `chunked_attention`; `load` refuses a folder made from different ones.
+and `chunked_attention`, along with the encoder norm epsilon. `load` checks these before reading a saved output.
 
     python -m models.experimental.kimi_k3_moonvit_v2.tests.goldens --grid 256x256 [--blocks 1]
 """
@@ -72,8 +71,7 @@ REFERENCE_FILES = (
 CHUNK_SIZE = 2048
 # Query rows per chunk in `use_sampled_attention`: it runs against every key of a full-size image, so smaller chunks.
 SAMPLED_CHUNK_SIZE = 256
-# The bf16 model's RMSNorm eps (`nn.RMSNorm(eps=None)` on bf16 input), kept when running in fp32. The
-# device uses the same value (`MoonViTConfig.norm_eps`).
+# Match the device's encoder norm epsilon.
 NORM_EPS = MoonViTConfig().norm_eps
 
 
@@ -159,8 +157,7 @@ def use_sampled_attention(query_rows: torch.Tensor):
 
 
 def to_fp32(reference):
-    """The reference in fp32 with the bf16 model's RMSNorm eps. Only the norms built with `eps=None`
-    (the encoder's) take it from the dtype; the projector's `post_norm` sets its own (1e-5) and keeps it."""
+    """Cast the reference to fp32 and set the default encoder norms to the device epsilon."""
     reference = reference.float()
     for module in reference.modules():
         if isinstance(module, torch.nn.RMSNorm) and module.eps is None:
@@ -184,6 +181,7 @@ def fingerprint(checkpoint: Path) -> dict:
         "attention": "chunked " + hashlib.sha256(inspect.getsource(chunked_attention).encode()).hexdigest(),
         **checkpoint_fingerprint(checkpoint),
         "reference_sha256": sha256([REFERENCE_DIR / name for name in REFERENCE_FILES]),
+        "norm_eps": NORM_EPS,
         "torch": torch.__version__,
     }
 
@@ -195,6 +193,7 @@ FINGERPRINT_KEYS = (
     "checkpoint_config_sha256",
     "vision_weights_sha256",
     "reference_sha256",
+    "norm_eps",
 )
 IDENTITY = ("grid", "seed", *FINGERPRINT_KEYS)
 
@@ -226,7 +225,7 @@ def encoder_steps(reference, x: torch.Tensor, grid_thws: torch.Tensor, start: in
 
 def load(h: int, w: int, seed: int, name: str) -> torch.Tensor:
     """A saved output (`patch_embed`, `block_00`, ..., `final_layernorm`, `mm_projector`), checked
-    against the current checkpoint (index, config, vision weights), reference code and `chunked_attention`."""
+    against the current checkpoint, reference code, `chunked_attention` and encoder norm epsilon."""
     folder = case_dir(h, w, seed)
     meta = json.loads((folder / "meta.json").read_text())
     current = fingerprint(checkpoint_path())

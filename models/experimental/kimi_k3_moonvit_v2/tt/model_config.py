@@ -88,8 +88,8 @@ class MoonViTConfig:
     # (a video chunk) can have.
     pos_emb_time: int = 4
     rope_theta: float = 10000.0
-    # Upstream norms use nn.RMSNorm(eps=None), i.e. finfo(bf16).eps for bf16 activations.
-    norm_eps: float = 2.0**-7
+    # PyTorch RMSNorm uses float32 machine epsilon for bf16 and fp32 inputs.
+    norm_eps: float = 2.0**-23
     # Processor (`preprocessor_config.json`): `patch_limit_on_one_side` (also the RoPE table size) and
     # `in_patch_limit`, which only sets the resize (`image_prep.resize_plan`).
     max_side_patches: int = 512
