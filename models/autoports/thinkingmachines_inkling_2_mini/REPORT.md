@@ -1,4 +1,4 @@
-Current item: score the ARC tails and verify each 128-position bucket | started 2026-12-20 12:38:52 UTC | next: paired lower effort comparison on the original tasks | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: measure ARC completion at low effort and 8192 output tokens | started 2026-12-20 12:43:52 UTC | next: test the separate W2 expert sums against FP32 | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2793,3 +2793,39 @@ All four card samples completed, end-to-end worker 7.93 h with clean exit at 12:
 ### ARC-1 generated tails at 2cacbe1033c
 
 Add the original four recorded windows to the offline report validator. Estimate .03 h. Use original input plus completion length minus 513 as the first absolute logit index. The final target is the final generated token. The test compares the whole vocabulary even at the capped positions and gives no credit in the task grader.
+
+The device job completed in 327.1 s (.091 h). All four exact independent and restored checks passed. Log validation .012 h with 161 host tests passing. Total top-1 matches **2,040/2,048**. The two capped controls (256b0a75 and 42a15761) missed 4 and 3 positions. The completed wrong answer (e7639916) had zero misses and the completed pass (e9c9d9a1) missed one. All eight disagreements had FP32 top-two margins below .094 logits. None of the 1,884 positions with margins above .25 differed. These samples show no broad logit corruption at the cap. They cannot exclude an earlier divergent routing decision or establish that FP32 free generation would also hit the cap.
+
+| Fixture | Population | Positions | Count | Mean KL | p95 KL | Top-1 |
+|---|---|---|---:|---:|---:|---:|
+| agent_arc_cap1 | generated | all | 512 | 0.0002734407 | 0.0008873465 | 99.22% |
+| agent_arc_cap2 | generated | all | 512 | 0.0001576352 | 0.0007211914 | 99.41% |
+| agent_arc_wrong | generated | all | 512 | 6.114112e-05 | 0.0003031 | 100.00% |
+| agent_arc_pass | generated | all | 512 | 9.459888e-05 | 0.000426628 | 99.80% |
+
+| Fixture | Population | Positions | Count | Mean KL | p95 KL | Top-1 |
+|---|---|---|---:|---:|---:|---:|
+| agent_arc_cap1 | generated | 33920-34047 | 102 | 0.0001553529 | 0.0007169929 | 99.02% |
+| agent_arc_cap1 | generated | 34048-34175 | 128 | 0.0001153128 | 0.0005620799 | 99.22% |
+| agent_arc_cap1 | generated | 34176-34303 | 128 | 0.0002404421 | 0.0008015364 | 99.22% |
+| agent_arc_cap1 | generated | 34304-34431 | 128 | 0.0005145433 | 0.001292938 | 100.00% |
+| agent_arc_cap1 | generated | 34432-34559 | 26 | 0.0004906716 | 0.001725362 | 96.15% |
+| agent_arc_cap2 | generated | 32768-32895 | 4 | 1.834335e-07 | 3.388942e-07 | 100.00% |
+| agent_arc_cap2 | generated | 32896-33023 | 128 | 1.509251e-05 | 5.319177e-05 | 99.22% |
+| agent_arc_cap2 | generated | 33024-33151 | 128 | 0.0001774975 | 0.0008052026 | 99.22% |
+| agent_arc_cap2 | generated | 33152-33279 | 128 | 0.0002046097 | 0.0007610012 | 100.00% |
+| agent_arc_cap2 | generated | 33280-33407 | 124 | 0.0002408622 | 0.0009373233 | 99.19% |
+| agent_arc_wrong | generated | 28160-28287 | 127 | 5.610113e-05 | 0.0003605507 | 100.00% |
+| agent_arc_wrong | generated | 28288-28415 | 128 | 0.0001107798 | 0.0005258999 | 100.00% |
+| agent_arc_wrong | generated | 28416-28543 | 128 | 7.717606e-05 | 8.9863e-05 | 100.00% |
+| agent_arc_wrong | generated | 28544-28671 | 128 | 9.458072e-07 | 2.011149e-07 | 100.00% |
+| agent_arc_wrong | generated | 28672-28799 | 1 | 3.306282e-12 | 3.306282e-12 | 100.00% |
+| agent_arc_pass | generated | 17408-17535 | 64 | 0.0002164108 | 0.001257677 | 100.00% |
+| agent_arc_pass | generated | 17536-17663 | 128 | 0.0002244638 | 0.0008078148 | 99.22% |
+| agent_arc_pass | generated | 17664-17791 | 128 | 4.572599e-05 | 0.0002123965 | 100.00% |
+| agent_arc_pass | generated | 17792-17919 | 128 | 1.161936e-10 | 4.422079e-10 | 100.00% |
+| agent_arc_pass | generated | 17920-18047 | 64 | 4.108475e-10 | 2.523921e-09 | 100.00% |
+
+### ARC completion diagnostic at 4b040c0134f
+
+Run all 22 API cases followed by the paired low-effort samples. This is the original engine with the additional test recipe. The checkpoint template maps high and low to .9 and .2. Each task gets a fresh generation with no output forced.
