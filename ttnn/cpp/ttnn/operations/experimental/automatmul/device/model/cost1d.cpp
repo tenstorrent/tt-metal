@@ -1537,6 +1537,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 }
                                 c.th = kw.th;  // NAT7
                                 c.pk = kw.pk;  // PK (DESIGN.md 2.103)
+                                c.pk_pcn0 = kw.pk ? uint32_t(cdiv(Nt, ncores)) : 0u;  // TINY16
                                 c.pk_mt = kw.pk_mt;
                                 c.pk_pb = kw.pk_pb;
                                 c.pk_ob = kw.pk_ob;
@@ -3852,9 +3853,14 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // pcn and proportional to the weight's bytes, so not the 1 x 1 compute term TINY15 suspected), the call is bound
     // by a resource PK does not speed up, and PK's price there is under its measured time (TINY13b-1). Debug hook
     // PK_CB=0: off; PK_CB=s: the sender's chain only (A / B only)
+    // The test is the call's, not the candidate's: the block's compute at the finest slice width the grid allows
+    // (pk_pcn0; the block's pairs scale with pcn), so a wider slice on fewer cores, slower overall, cannot pass it where
+    // the finest cannot (ABBA 298876 / 298877: with the candidate's own block, PK moved to pcn 13-20 and lost there).
+    // PK_CB=c: the candidate's own block (A / B only)
     if (cfg.pk) {
         const std::string cb = debug::get_or("PK_CB", "1");
-        if (cb != "0" && (t_blk < iss0 + mc0 + fl0 || (cb != "s" && t_blk < il_blk))) {
+        const double tb0 = (cb == "c" || cfg.pk_pcn0 == 0) ? t_blk : t_blk * double(cfg.pk_pcn0) / double(pcn);
+        if (cb != "0" && (tb0 < iss0 + mc0 + fl0 || (cb != "s" && tb0 < il_blk))) {
             return {std::numeric_limits<double>::infinity(), tm};
         }
     }
