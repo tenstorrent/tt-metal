@@ -1,4 +1,4 @@
-Current item: grade direct visible ARC-2 and ARC-1 answers | started 2026-12-20 14:57:53 UTC | next: test the opt-in B1 traces against saved full-vocabulary controls | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
+Current item: verify B1 transfers on ten complete teacher fixtures through 131K | started 2026-12-20 15:01:17 UTC | next: reconcile every logit word, then verify release scope and cost | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -3039,3 +3039,16 @@ Preparation, checking every causal index and scoring took .025 h including parti
 #### Direct answer measurements at 67f1856b425
 
 All 22 API cases passed with the transfer option off. The per-test matrix includes this additional evaluation-only revision. Scripts explicitly specify direct answers for the two control subsets. The original answer criteria, task hashes and ordinary sampling parameters remain unchanged.
+
+Both direct samples had exactly the planned 24 task hashes and returned 24 visible answers, zero hidden reasoning and zero caps. **0/24 on ARC-2** (Wilson 95% 0–13.80%, [card 49.3%](https://thinkingmachines.ai/model-card/inkling-2-mini/)) and **0/24 on ARC-1** (0–13.80%, 84.5%). ARC-2 had one invalid JSON, five other format failures, five tasks missing a correctly sized guess and 13 with matching dimensions but incorrect grids. ARC-1 had one format failure, one size failure and 22 content errors, losing all eight originally correct. The direct recipe solved the visibility problem but made no correct predictions. Keep the primary high-effort recipe.
+
+| Direct control | Hours | Prompt / generated | Engine TTFT s | Client TTFT s | Active tokens/s | Wall tokens/s | Host steps | Prefill s | Resident / calibrated ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ARC-2 | .03630 | 34,102 / 16,669 | 3.935 | 3.938 | 14.47 | 127.55 | 0/2,263 | 24.47 | 46.043 / 46.118 |
+| ARC-1 | .01667 | 22,537 / 6,315 | 3.097 | 3.100 | 12.47 | 105.25 | 0/911 | 17.91 | 44.507 / 45.105 |
+
+The service reported zero preemptions, no cached prompts, matching usage and no reply warnings. Total job 719.3 s (.200 h) including preflight.
+
+### Extended B1 transfer exactness
+
+Run the same serving adapter from c7d90386297 with `INKLING_B1_TRANSFER_PROBE=1` on all ten available fixtures up to 131K. Compare the FP32 scores, cold and resumed replies and every saved vocabulary word to the baseline outputs. This covers all four ARC tails in addition to the three reasoning and three SWE fixtures. Estimate .20–.24 h on device using the recorded 131K and ARC timings.
