@@ -20,9 +20,6 @@
 #endif
 #include "amm_sparse.h"
 #endif
-#if defined(AMM_SP_CRED) && (!defined(AMM_SPARSE) || defined(AMM_SP_RES) || defined(SKIP_MCAST))
-#error "AMM_SP_CRED: the sparse multicast of a non-resident activation only"
-#endif
 #ifdef AMM_SP_ROLE
 // SPM10 (DESIGN 2.93): sparse_matmul's multicast receivers run this kernel too (rt 9 = 1), so the sparse program has one
 // kernel group. tt-metal dispatches every kernel group's binaries once per core range of the group (dispatch.cpp,
@@ -55,10 +52,6 @@ static void amm_sp_in0_receiver() {
     const uint32_t sem_r_addr = get_semaphore(sem_r_id);
     volatile tt_l1_ptr uint32_t* sem_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_r_addr);
     const uint64_t snd_sem = get_noc_addr(snd_x, snd_y, get_semaphore(sem_s_id));
-#ifdef AMM_SP_CRED
-    amm_sp::in0_recv_cred<cb_in0, block_tiles>(ntot, sem_r, snd_sem);  // SPM11: credits ahead of the flags
-    return;
-#endif
 #ifdef AMM_SP_RES
     // the sender's replay rule (AMM_SP_RES below): item j replays when its in0 batch is item j - 1's
     uint32_t j = 0, kb = 0;
@@ -409,11 +402,7 @@ void kernel_main() {
             // noc_semaphore_wait(sem_s, ndests), polling the own slot meanwhile (the link is not open yet)
             while (true) {
                 invalidate_l1_cache();
-#ifdef AMM_SP_CRED
-                if (*sem_s >= ndests * (blk + 1)) {  // SPM11: the receivers' credits only grow
-#else
                 if (*sem_s == ndests) {
-#endif
                     break;
                 }
                 try_pf();
@@ -441,28 +430,17 @@ void kernel_main() {
         // every receiver has reserved its slot
         {
             DeviceZoneScopedN("I0_RECV");
-#ifdef AMM_SP_CRED
-            noc_semaphore_wait_min(sem_s, ndests * (blk + 1));  // SPM11: the receivers' credits only grow
-#else
             noc_semaphore_wait(sem_s, ndests);
-#endif
         }
 #endif
 #endif
 #ifndef SKIP_MCAST
-#ifndef AMM_SP_CRED
         noc_semaphore_set(sem_s, 0);
-#endif
         {
             DeviceZoneScopedN("I0_MCAST");
             noc_async_write_multicast(l1, get_noc_multicast_addr(x0, y0, x1, y1, l1), block_bytes, ncores, true);
             noc_async_writes_flushed();  // BH: the data must leave before the flag is multicast
         }
-#ifdef AMM_SP_CRED
-        // SPM11: the flag carries the block count (the receivers wait for >= blk + 1); the previous flag has left (the
-        // flush above covers every earlier write), so its source word is free
-        *sem_r = blk + 1;
-#endif
         noc_semaphore_set_multicast(sem_r_addr, mc_flag, ncores);
 #endif
         if constexpr (PFCAP > 0) {
