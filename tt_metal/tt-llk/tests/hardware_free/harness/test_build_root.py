@@ -59,6 +59,25 @@ def test_the_default_root_is_private(default_root):
     assert stat.S_IMODE(default_root.stat().st_mode) == PRIVATE_DIR_MODE
 
 
+def test_the_default_root_is_private_after_setup_mode_removes_it(
+    session_paths, default_root, tmp_path, monkeypatch
+):
+    """setup_mode removes the build root; create_build_directories must make it private again."""
+    monkeypatch.setattr(TestConfig, "_BUILD_DIRS_CREATED", False)
+    monkeypatch.setattr(TestConfig, "_PENDING_WORKER_INDEX", None)
+    TestConfig.setup_paths(tmp_path)
+    TestConfig.setup_mode("master", compile_consumer=False, compile_producer=False)
+    assert not default_root.exists()
+
+    umask = os.umask(0o022)
+    try:
+        TestConfig.create_build_directories()
+    finally:
+        os.umask(umask)
+
+    assert stat.S_IMODE(default_root.stat().st_mode) == PRIVATE_DIR_MODE
+
+
 def test_an_open_default_root_is_made_private(default_root):
     default_root.mkdir(mode=0o777)
     default_root.chmod(0o777)
