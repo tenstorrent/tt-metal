@@ -1,0 +1,240 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""Flash SC1 regression and in-process producer timing. Requires a prepared Galaxy cache."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from time import perf_counter_ns
+
+import pytest
+import torch
+from safetensors import safe_open
+
+import ttnn
+from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
+from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.common.prefill.runners.layer_completion_ring_writer import LayerCompletionSink
+from models.demos.common.prefill.runners.migration import serialize_device_map
+from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
+from models.demos.deepseek_v3_d_p.tests.test_flash41_input import _request
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import CHUNK, RECORDS
+
+pytestmark = [
+    pytest.mark.skipif(
+        not (os.getenv("SC1_CACHE") or os.getenv("FLASH_SC1_REQUIRED")), reason="Requires a prepared Flash SC1 cache"
+    ),
+    pytest.mark.timeout(2400),
+    pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True),
+    pytest.mark.parametrize(
+        "device_params",
+        [dict(l1_small_size=24576, trace_region_size=512 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+        indirect=True,
+    ),
+    pytest.mark.parametrize("trace", [False, True], ids=["eager", "trace"]),
+]
+
+
+def _memory(mesh, phase):
+    view = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
+    print(
+        f"[SC1] {phase} allocated_B_per_chip={view.total_bytes_allocated_per_bank*view.num_banks} "
+        f"free_B_per_bank={view.total_bytes_free_per_bank} "
+        f"contiguous_B_per_bank={view.largest_contiguous_bytes_free_per_bank}",
+        flush=True,
+    )
+
+
+def _prepare(mesh, trace, monkeypatch):
+    root = Path(os.environ["DSV41_HF"])
+    check_flash_reference(root)
+    monkeypatch.setenv("PREFILL_HF_MODEL", str(root))
+    chunk = Path(os.environ["DSV41_GOLDEN_CHUNK"])
+    assert chunk.name == "chunk_10"
+    golden = chunk.parent
+    ids = torch.tensor(json.loads((golden / "metadata.json").read_text())["token_ids"])
+    assert len(ids) == 56320
+    adapter = get_adapter("deepseek_v41_flash_d_p")
+    config = adapter.load_hf_config()
+    params = PrefillRunParams(
+        mesh_shape=(8, 4),
+        num_layers=40,
+        first_layer_idx=0,
+        is_first_rank=True,
+        is_last_rank=True,
+        max_seq_len=61440,
+        chunk_size=CHUNK,
+        num_users=2,
+        capacity_factor=1,
+        num_links=2,
+        gate_mode_name="DEVICE_FP32",
+        kv_only_last_layer=False,
+        weight_cache_path=adapter.weight_cache_path((8, 4)),
+        use_trace=trace,
+    )
+    for i in range(20):
+        for part in ("gate_up", "down"):
+            assert (params.weight_cache_path / f"experts_{i:02d}" / part).is_file()
+    runtime = adapter.build_runtime(mesh_device=mesh, hf_config=config, params=params)
+    kv = adapter.allocate_kv_cache(mesh_device=mesh, hf_config=config, params=params)
+    _memory(mesh, "storage")
+    runtime.compile(kv)
+    _memory(mesh, "warm")
+    if trace:
+        runtime.capture_trace(kv)
+        _memory(mesh, "captured")
+    return runtime, kv, ids, golden
+
+
+class _Sink(LayerCompletionSink):
+    def __init__(self):
+        self.events = []
+
+    def chunk_failed(self, slot_id, pos_start, pos_end):
+        pytest.fail(f"Slot {slot_id} failed at [{pos_start},{pos_end})")
+
+    def layers_completed(self, layer_start, layer_end, slot_id, pos_start, pos_end):
+        self.events.append((perf_counter_ns(), layer_start, layer_end, slot_id, pos_start, pos_end))
+
+
+def _payload(mesh, prompt, slot, start, end):
+    c = PrefillChunk(slot, start, end)
+    ids, meta, _ = _request(mesh, c, 0, prompt=prompt, capacity=61440)
+    return c, ids, meta
+
+
+def _send(runtime, cache, sink, request, payload):
+    c, ids, meta = payload
+    sink.events.clear()
+    submit = perf_counter_ns()
+    runtime.prefill_chunk(
+        ttnn.to_device(ids, runtime.mesh_device),
+        cache,
+        slot_id=c.slot_id,
+        actual_start=c.actual_start,
+        actual_end=c.actual_end,
+        request_id=request,
+        metadata_msg=ttnn.to_device(meta, runtime.mesh_device),
+    )
+    assert [r[1:] for r in sink.events] == [(i, i + 1, c.slot_id, c.actual_start, c.actual_end) for i in range(40)]
+    return submit, sink.events[0][0], sink.events[-1][0]
+
+
+def _decode(raw, index):
+    data = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+    if not index:
+        return data.view(torch.bfloat16).float().reshape(-1, 512)
+    rows = data.reshape(-1, 192)
+    assert not rows[:, 132:].count_nonzero()
+    scales = rows[:, 128:132].contiguous().view(torch.float32)
+    assert torch.isfinite(scales).all() and (scales > 0).all()
+    return rows[:, :128].view(torch.float8_e4m3fn).float() * scales
+
+
+def _check(golden, drift, layer, kind, got, start, end):
+    # Match the host comparison's s56320 calibration (multiplier 2) and
+    # the prefill server floor. Check rotary and non-rotary channels separately.
+    d = drift[f"state_{kind}_L{layer:02d}"]
+    residual = 1.0 if d.get("zero_target") or d.get("rel_res", 0) > 1 else d["pcc_res"]
+    limit = max(0.93, 1 - 4 * max(1 - d["pcc"], 1 - residual))
+    suffix = "_at_51200" if kind == "window_kv" and end == 51200 else ""
+    with safe_open(golden / "kv_cache" / f"layer_{layer}{suffix}.safetensors", framework="pt") as f:
+        target = f.get_slice(f"{kind}_cache_layer_{layer}")
+        want = target[:] if kind == "window_kv" else target[start:end]
+    assert want.shape == got.shape
+    for interval in (slice(None, -64), slice(-64, None)):
+        x, y = got[:, interval].flatten(), want[:, interval].float().flatten()
+        score = torch.corrcoef(torch.stack((x, y)))[0, 1].item()
+        if not score >= limit:
+            yield f"{kind} layer {layer} rows {start}-{end} {interval} PCC {score} below {limit}"
+
+
+class _Reader:
+    def __init__(self, kv, tmp):
+        self.table = kv.address_table()
+        path = tmp / "devices.json"
+        serialize_device_map(kv.mesh, str(path))
+        self.devices = json.loads(path.read_text())
+
+    def read(self, cid, layer, slot, lo, hi):
+        for pos in range(lo, hi, 32):
+            loc = self.table.lookup(layer, pos, slot, cid)
+            nodes = self.table.get_device_group(loc.device_group_index).fabric_node_ids
+            first = None
+            for node in nodes:
+                device = self.devices[f"{int(node.mesh_id)}:{int(node.chip_id)}"]
+                data = bytes(ttnn.experimental.disaggregation.read_dram_umd(device, loc.noc_addr, loc.size_bytes))
+                if first is None:
+                    first = data
+                elif first != data:
+                    pytest.fail(f"Replica mismatch at {cid}, layer {layer}, slot {slot}, position {pos}")
+            assert first is not None
+            yield first
+
+
+def test_stage_regression(mesh_device, trace, monkeypatch, tmp_path):
+    runtime, cache, ids, golden = _prepare(mesh_device, trace, monkeypatch)
+    try:
+        reader = _Reader(cache, tmp_path)
+        drift = json.loads((golden / "drift-s56320.json").read_text())
+        sink = _Sink()
+        runtime.set_layer_completion_sink(sink)
+        natural = [(0, a, a + CHUNK) for a in range(0, len(ids), CHUNK)]
+        interleaved = [natural[0], (1, 0, 2536), natural[1], (1, 2496, 6072), *natural[2:], (1, 0, 31)]
+        prior = {}
+        issues = []
+        for req, (slot, start, end) in enumerate(interleaved + natural):
+            payload = _payload(mesh_device, ids.flip(0) if slot else ids, slot, start, end)
+            _send(runtime, cache, sink, req, payload)
+            repeat = req >= len(interleaved)
+            for cid, r in enumerate(RECORDS):
+                for layer in r.layers:
+                    if r.snapshot and layer >= 20:
+                        continue
+                    lo, hi = (0, 128) if r.snapshot else (start, end // 64 * 64)
+                    if lo >= hi:
+                        continue
+                    raw = b"".join(reader.read(cid, layer, slot, lo, hi))
+                    if slot:
+                        continue
+                    key = (cid, layer, start)
+                    digest = hashlib.sha256(raw).digest()
+                    if repeat:
+                        if prior[key] != digest:
+                            issues.append(f"Replay changed {key}")
+                        continue
+                    prior[key] = digest
+                    if r.snapshot and end not in (51200, 56320):
+                        continue
+                    kind = "window_kv" if r.snapshot else "index_k" if r.row_bytes == 192 else "compress_kv"
+                    got = _decode(raw, kind == "index_k")
+                    issues.extend(_check(golden, drift, layer, kind, got, start // r.ratio, end // r.ratio))
+            print(f"[SC1] request {req} slot {slot} [{start},{end}) 40 acks issues {len(issues)}", flush=True)
+        if issues:
+            pytest.fail("\n".join(issues[:30]))
+    finally:
+        runtime.release_trace()
+
+
+def test_stage_timing(mesh_device, trace, monkeypatch):
+    runtime, cache, ids, _ = _prepare(mesh_device, trace, monkeypatch)
+    try:
+        sink = _Sink()
+        runtime.set_layer_completion_sink(sink)
+        prompts = [_payload(mesh_device, ids, 0, a, a + CHUNK) for a in range(0, len(ids), CHUNK)]
+        for run in range(7):
+            times = [_send(runtime, cache, sink, run, payload) for payload in prompts]
+            submit, first, done = times[0]
+            last = times[-1][-1]
+            print(
+                f"[SC1] {'trace' if trace else 'eager'} {'warmup' if run<2 else 'sample'} {run} "
+                f"TTFS_ms={(done-submit)/1e6:.3f} first_chunk_ack_span_ms={(done-first)/1e6:.3f} "
+                f"prompt_tokens_per_s={len(ids)*1e9/(last-submit):.2f} "
+                f"steady_tokens_per_s={(len(ids)-CHUNK)*1e9/(last-done):.2f} "
+                f"chunk_ms={[round((c-a)/1e6,3) for a,_,c in times]}",
+                flush=True,
+            )
+    finally:
+        runtime.release_trace()

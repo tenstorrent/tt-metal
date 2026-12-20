@@ -117,3 +117,39 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error):
     for bad in (dict(num_layers=21), dict(forward_chunks=2), dict(chunk_size=4096), dict(mesh_shape=(32, 1))):
         with expect_error(ValueError, "Flash SC1"):
             adapter.build_runtime(mesh_device=None, hf_config=None, params=replace(params, **bad))
+
+
+def test_native_cache_comparison():
+    import json
+    import os
+    from pathlib import Path
+
+    import torch
+    from safetensors import safe_open
+
+    from models.demos.deepseek_v3_d_p.tests.test_flash41_sc1 import _check, _decode
+
+    if not os.getenv("DSV41_GOLDEN_CHUNK"):
+        pytest.skip("Requires s56320 reference")
+    root = Path(os.environ["DSV41_GOLDEN_CHUNK"]).parent
+    drift = json.loads((root / "drift-s56320.json").read_text())
+    for layer in range(21):
+        with safe_open(root / "kv_cache" / f"layer_{layer}.safetensors", framework="pt") as f:
+            for kind in ("window_kv", "compress_kv", "index_k"):
+                key = f"{kind}_cache_layer_{layer}"
+                if key not in f.keys() or (layer == 20 and kind == "window_kv"):
+                    continue
+                n = 128 if kind == "window_kv" else 2560 if layer < 20 else 5120
+                target = f.get_slice(key)[:n].float()
+                end = 56320 if kind == "window_kv" else n
+                if kind == "index_k":
+                    scale = target.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448
+                    fp8 = (target / scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+                    raw = torch.zeros(n, 192, dtype=torch.uint8)
+                    raw[:, :128] = fp8.view(torch.uint8)
+                    raw[:, 128:132] = scale.view(torch.uint8)
+                else:
+                    raw = target.bfloat16().view(torch.uint8)
+                got = _decode(raw.numpy().tobytes(), kind == "index_k")
+                assert not list(_check(root, drift, layer, kind, got, 0, end))
+                assert len(list(_check(root, drift, layer, kind, -got, 0, end))) == 2
