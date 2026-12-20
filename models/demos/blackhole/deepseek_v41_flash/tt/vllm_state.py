@@ -138,7 +138,7 @@ class SlotTable:
         j = self.phys.index(phys)
         self.phys[j], self.phys[logical] = cur, phys
 
-    def claim_balanced(self, logical: int, load: dict, users_per_row: int, avoid=(), full_rows=()) -> int:
+    def claim_balanced(self, logical: int, load: dict, users_per_row: int, avoid=(), full_rows=(), ukey=None) -> int:
         """Prefill of a NEW request into logical slot ``logical`` with few prefill slots per mesh row (``DSV41_PREFILL_UP``): swap its model user with that of the free
         logical slot whose mesh row has the fewest users in prefill (``load`` {mesh row: users in prefill}; counted and updated here), so that concurrent prompts spread
         over the mesh rows. Free logical slots hold no state, so the swap is invisible to the plugin. Returns the physical user.
@@ -155,7 +155,9 @@ class SlotTable:
             free,
             key=lambda j: (
                 self.phys[j] // users_per_row in full_rows,
+                ukey(self.phys[j]) if ukey is not None else 0,
                 load.get(self.phys[j] // users_per_row, 0),
+                self.phys[j] % users_per_row if ukey is not None else 0,
                 j != logical,
                 j,
             ),
@@ -253,6 +255,7 @@ class SlotTable:
         fit: bool = False,
         row_free: dict | None = None,
         hold_users=(),
+        ukey=None,
     ) -> int:
         """Prefill of a NEW request (pone, DSV41_PONE_PLACEMENT=ctx; audit-base's PLACEMENT rule 12-03): the free model user of the mesh row with the SMALLEST
         total live context (``ctx`` {physical user: tokens it holds or will hold}; a decode round runs at the busiest row: every row's users scan their whole
@@ -264,7 +267,9 @@ class SlotTable:
         the fewer live users, then the lower row. ``hold_users`` (coordinator 12-04 (c), apc's "ctxhome"): users whose request finished a few seconds
         ago (that conversation's next turn hits only on their row without a cross-row copy): a new request without a hit takes one of them
         only when no other free user is left. The new user enters ``ctx`` with ``new_len`` (a later new prompt of the same call sees it).
-        Free logical slots hold no state: the swap is invisible to the plugin. Returns the physical user.
+        Free logical slots hold no state: the swap is invisible to the plugin. ``ukey`` (physical user -> sort key, after the held users): the
+        decode bucket the admission leaves (``bucket_after``), so that a smaller load-based trace keeps covering the live users; with it, a row's lower
+        in-row index wins over the logical slot's own user (a straggler at a high index would pin the bigger trace later). Returns the physical user.
         """
         if not 0 <= logical < self.n_logical:
             raise ValueError(f"empty slot {logical} outside 0..{self.n_logical - 1}")
@@ -288,7 +293,19 @@ class SlotTable:
             r = self.phys[j] // U
             lead = (after(r), -row_ctx.get(r, 0)) if fit else (row_ctx.get(r, 0),)
             free_ = -int(row_free.get(r, 0)) if row_free else 0
-            return (r in full_rows, self.phys[j] in hold_users, *lead, free_, live_row.get(r, 0), r, j != logical, self.phys[j])
+            uk, ui = (ukey(self.phys[j]), self.phys[j] % U) if ukey is not None else (0, 0)
+            return (
+                r in full_rows,
+                self.phys[j] in hold_users,
+                uk,
+                *lead,
+                free_,
+                live_row.get(r, 0),
+                r,
+                ui,
+                j != logical,
+                self.phys[j],
+            )
 
         best = min(free, key=key)
         if best != logical:
@@ -297,6 +314,12 @@ class SlotTable:
         self.live.add(p)
         ctx[p] = int(new_len)
         return p
+
+    def bucket_after(self, users_per_row: int, buckets, extra=()):
+        """physical user -> the decode bucket (users per mesh row, ``pick_bucket`` over ``buckets``) the live set needs once that user is
+        admitted too: the placement key of the load-based traces (DSV41_QW292_PLACE)."""
+        need = self.users_needed(users_per_row, extra)
+        return lambda p: pick_bucket(max(need, p % users_per_row + 1), buckets)
 
     def users_needed(self, users_per_row: int, extra=()) -> int:
         """1 + the highest in-row index of the live users (and ``extra`` physical users, e.g. parked ones): the decode bucket must cover them. 1 when nothing is live."""

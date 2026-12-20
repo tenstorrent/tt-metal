@@ -131,3 +131,99 @@ def test_choose_in_a_bucket_offers_only_its_ks_and_mixed_users_pin_the_bucket():
     # without a bucket (full trace, or a straggler pinned the full width) both k's are candidates
     ad.btimes = {}
     assert AdaptiveVerify.candidates(ad) == [3, 5]
+
+
+def _arrive_least_context(order_ctx, U, rows=4, bucket_key=True, finish=()):
+    """new requests claimed one by one with the ctx placement (claim_least_context), with (True) or without the bucket key of DSV41_QW292_PLACE;
+    ``finish`` = physical users released after the arrivals of the same index (a request ends between two arrivals)"""
+    st = VS.SlotTable(rows * U, rows * U)
+    buckets = [b for b in (1, 2) if b < U] + [U]
+    ctx = {}
+    for i, n in enumerate(order_ctx):
+        uk = st.bucket_after(U, buckets) if bucket_key else None
+        st.claim_least_context(i, ctx, U, new_len=n, ukey=uk)
+        for p in [p for (j, p) in finish if j == i]:
+            st.live.discard(p)
+            ctx.pop(p, None)
+    return st, buckets
+
+
+def test_bucket_key_spreads_one_user_per_row_b8():
+    """B=8 (U=2): four arrivals land on u0 of four rows (the Ub=1 trace covers them) with or without the key"""
+    for key in (True, False):
+        st, b = _arrive_least_context([1000, 2000, 3000, 4000], 2, bucket_key=key)
+        assert VS.pick_bucket(st.users_needed(2), b) == 1, (key, sorted(st.live))
+
+
+def test_bucket_key_prefers_a_low_user_over_the_logical_slots_own_user():
+    """B=16 (U=4): logical slot i maps to user i at start; without the key the 5th..8th arrivals go to the least-context row's free user that the
+    logical slot already maps to (in-row index 0..3 by slot order), with the key to u1 of the rows (the Ub=2 trace keeps covering them)
+    """
+    st, b = _arrive_least_context([5000] * 4 + [10, 20, 30, 40], 4, bucket_key=True)
+    assert max(p % 4 for p in st.live) == 1 and VS.pick_bucket(st.users_needed(4), b) == 2, sorted(st.live)
+
+
+def test_bucket_key_never_raises_the_bucket_when_a_lower_user_is_free():
+    """B=8: rows 0..2 hold a decoder on u0, row 3 is empty; logical slot 1 maps to u1 of row 0 (the least-context row): the key sends the new
+    request to u0 of row 3 instead (the Ub=1 trace keeps covering the live set)"""
+    st = VS.SlotTable(8, 8)
+    st.live.update({0, 2, 4})
+    ctx = {0: 10, 2: 900000, 4: 900000}
+    p = st.claim_least_context(1, dict(ctx), 2, new_len=100, ukey=st.bucket_after(2, [1, 2]))
+    assert p == 6, p
+    q = VS.SlotTable(8, 8)
+    q.live.update({0, 2, 4})
+    assert q.claim_least_context(1, dict(ctx), 2, new_len=100) == 6  # (row 3 has no context: ctx picks it too)
+    r = VS.SlotTable(8, 8)
+    r.live.update({0, 2, 4, 6})
+    ctx[6] = 900000
+    # every row holds a decoder on u0: the bucket is full either way; the least-context row 0 takes it
+    assert r.claim_least_context(1, dict(ctx), 2, new_len=100, ukey=r.bucket_after(2, [1, 2])) == 1
+
+
+def test_bucket_key_puts_a_full_bucket_arrival_on_the_lowest_free_index():
+    """B=16: user 6 (row 1, u2) live pins the B=16 trace; a new request on the least-context row 2 takes u0 of that row, not the u3 its logical
+    slot maps to (a straggler at u3 would pin the full trace after user 6 finishes)"""
+    st = VS.SlotTable(16, 16)
+    st.live.update({0, 6, 12})
+    ctx = {0: 50000, 6: 50000, 12: 50000}
+    p = st.claim_least_context(11, dict(ctx), 4, new_len=100, ukey=st.bucket_after(4, [1, 2, 4]))
+    assert p == 8, p
+
+
+def test_bucket_key_off_is_the_shipped_rule():
+    """ukey=None: the key tuple only gains a constant (the shipped choice is unchanged)"""
+    import random
+
+    rnd = random.Random(5)
+    for _ in range(200):
+        U = rnd.choice([2, 4])
+        a, b = VS.SlotTable(4 * U, 4 * U), VS.SlotTable(4 * U, 4 * U)
+        for s in rnd.sample(range(4 * U), rnd.randint(0, 4 * U - 1)):
+            a.live.add(s)
+            b.live.add(s)
+        ctx = {p: rnd.randint(0, 10**6) for p in a.live}
+        free = [j for j in range(4 * U) if a.phys[j] not in a.live]
+        j = rnd.choice(free)
+        pa = a.claim_least_context(j, dict(ctx), U, new_len=5)
+        pb = b.claim_least_context(j, dict(ctx), U, new_len=5, ukey=None)
+        assert pa == pb
+        load = {}
+        a2, b2 = VS.SlotTable(4 * U, 4 * U), VS.SlotTable(4 * U, 4 * U)
+        a2.live.update(a.live - {pa})
+        b2.live.update(a.live - {pa})
+        assert a2.claim_balanced(j, dict(load), U) == b2.claim_balanced(j, dict(load), U, ukey=None)
+
+
+def test_balanced_with_bucket_key_keeps_b8_rows_at_u0():
+    """B=8 count placement (claim_balanced, one prefill slot per row): decoders on u0 of rows 0 and 1 (no prompt in flight) and the logical slot of
+    the new request mapped to u1 of row 0; without the key the slot's own user (u1, full trace) wins the tie, with the key u0 of row 2
+    """
+    st = VS.SlotTable(8, 8)
+    st.live.update({0, 2})
+    j = 1  # logical slot 1 -> user 1 = row 0, u1
+    k = VS.SlotTable(8, 8)
+    k.live.update({0, 2})
+    assert st.claim_balanced(j, {}, 2) == 1
+    p = k.claim_balanced(j, {}, 2, ukey=k.bucket_after(2, [1, 2]))
+    assert p % 2 == 0 and p // 2 in (2, 3), p
