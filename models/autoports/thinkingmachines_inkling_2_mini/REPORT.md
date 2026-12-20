@@ -1,4 +1,4 @@
-Current item: replay the SWE trajectory and prepare direct ARC completion controls | started 2026-12-20 14:30:48 UTC | next: verify the complete replay then test direct answers | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
+Current item: measure direct ARC on both fixed task lists and audit the complete HTTP replay | started 2026-12-20 14:48:58 UTC | next: check the best B1 transfers on the FP32 adapter fixtures | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -3015,3 +3015,5 @@ Run c7d90386297 with the transfer probe off. Replay every recorded turn from the
 ### Direct ARC control
 
 Both high and low efforts timed out on all 24 ARC-2 prompts at their output limits. The [serving template](serving/template.py) can start directly in visible text for non-tool requests. Test that interface with the same tasks and grader, without prescribing any answer content or editing the returned text. Use the TTI direct continuation settings, temperature 1 and unrestricted sampling as before, 2,048 output tokens. This exceeds the longest compact target JSON containing both attempts (1,597 tokens). This control can distinguish inability to finish reasoning within the cap from an incorrect or malformed final grid. It is a different recipe and must stay separate from the reported card comparisons. Run ARC-2 first, then ARC-1 if the remaining time supports both predeclared samples. Estimate .05 h preparation, .15 h for startup and TTI, roughly .03 h per sample for 500 tokens per answer and up to .10 h per sample at the cap.
+
+The HTTP replay completed after 1,903.7 s (.529 h) including startup and all API checks. All 139 turns and all 58,152 positions returned. The server exited normally. Start both direct completion samples on 67f1856b425 with the unchanged evaluation defaults and full API preflight. Driver and control preparation .023 h. 163 guarded host checks passed.
