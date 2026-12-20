@@ -17136,7 +17136,63 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     tile): computing 8-row calls on 32-row tiles in the kernel (the in0 sender placing four 8-row pages' faces in one
     32-row tile, the writer splitting the output back) is the larger lever at Mt >= 4, open.
 
+### 2.102 PK: 8 / 16-row calls computed on 32-row tiles in the 1D program (TINY13b, 2026-12-20)
+
+Branch `tcheda/automatmul-tiny13b` (from TINY12's 6389805b367; tools `scratchpad/tiny13b`). TINY12 measured the same M64 K4096
+N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block on an 8-row in0 tile is the LLK's 16x32 class
+(46 HiFi4 cycles a pair against 64 for a 32-row pair, §2.97), so 32-row compute does 4x the rows for 1.4x the cycles.
+- **Mechanism (no extra reads, no layout op).** The amm in0 sender (mm2d_in0_sender.cpp, AMM_IN0_PK = 32 / th) reads each
+  th-row page as before (one read of AMM_IN0_PKPB bytes, the DRAM page stride) but lands the pages of one K column stacked
+  in a 32-row CB tile: page row h of column w at tile (h / pk, w), byte (h % pk) x PB. A 32x32 tile unpacks to SrcB rows
+  0-63 in L1 order, so 8-row page a's faces (K 0-15, K 16-31) sit at SrcB rows 16 a and 16 a + 8, where a 32x32 tile has
+  rows 8a.. of K face j at 32 (a / 2) + 16 j + 8 (a % 2). mm_fast.h's row MOP (AMM_IN0_PK = 4) walks SrcB with ADDR_MOD_0's
+  step 16 and ADDR_MOD_4's carriage-return step 40 (the register wraps at 64 rows, as the LLK's own 32 + 48 = 16) in place
+  of 8 / 48: 0, 16, 0, 16, 32, 48, 32, 48, 8, 24, .. reads the same 8-row chunks in the same order as 0, 8, 0, 8, 32, 40, ..
+  does for a 32x32 tile; SrcA and Dst are untouched, so the output is a plain 32x32 tile of the four pages' rows. Two stacked
+  16-row pages are the 32x32 face layout already (no walk change). The NoC1 writer (amm_out_r1.h AMM_OW_PK) writes each
+  32-row output tile as its th-row pages: a 16-row page is faces 2i, 2i + 1 (one write); an 8-row page is the upper or lower
+  half of faces 2 (i / 2) and 2 (i / 2) + 1 (two writes of half a page). Rows past the tensor in the last 32-row tile (Mt % pk)
+  are computed on whatever the slot held and never written (the amm sender's rule for a 32-row M tail). The handshakes are
+  the 32-row 1D's (no new synchronisation).
+- **Scope (Planner::pk_ok).** 8 / 16-row bf16 / fp32 activation and output in whole 64 B pages, a 32x32-tile weight of any
+  dtype (the compute is the 32-row one), a DRAM output, no bias / SwiGLU / transpose_a / row-major output / fused addcmul /
+  two-tensor input / column offset / batched weight; subblocks at least as wide as tall (the row MOP). Offered beside the
+  th-row program, priced, the cheaper taken (a tie keeps the th-row one); 16-row tiles too (the 16-row th-row 1D stays hook
+  only, §4 TINY10-2). Debug hook TINY_PK: 0 = not offered (the head's picks with TINY12's hooks), force = PK alone where it
+  applies. last_info in0 "pk4" / "pk2".
+- **Price (cost1d Cfg::pk).** The 32-row candidates of ceil(Mt / pk) tile rows (compute, partials, multicast bytes, CB room:
+  the 32-row 1D's) with the sender's th-row pages (pk_mt x ibw a block, in0_pages / in0_pb) and the writer's th-row pages
+  (out_writer: pk_mt x pcn pages, two writes each at 8 rows). The sender's issue measured (Galaxy 298531, I0_ISS zones over
+  11 cells): ~140 + 36 cycles per 512 B page (PK_ISS_BLK / PK_ISS_PG; the 32-row amm sender's 106 + 34).
+- **Device (Galaxy 298531, bh-glx-110-a09u08, tree 7e2ac3c4803; scratchpad/tiny13b/r298531).** test_automatmul_tiny 230 /
+  230 (60 PK tests: M 8-256 incl. partial last tiles, th 8 / 16, bf8 / bf4 weights, fp32 output, L1 input, FABRIC_BIT=1,
+  repeat calls bit-identical, the scope), test_automatmul_1d 82 / 82. Sustained us, PK / the 8-row tt 1D: M40 K1024 N2048
+  13.7 / 15.6; M64 K4096 N2048 48.4 / 60.3 (32-row 1D 39.9); c_m40 K3072 N4096 57.2 / 62.0 (tt 65.5: 0.87); c_m40 K1024
+  N16384 80.1 / 84.7 (tt 101.2: 0.79); M128 K1024 N4096 38.2 / 53.9 (32-row 29.5); M96 K2048 N2048 34.8 / 42.7; M64 K512
+  N2048 10.4 / 12.5; M40 K8192 N2048 76.7 / 89.0; PCC >= 0.99999. Zones: at Mt <= 8 PK is bound by the sender (issue +
+  the multicast, 0.6-1.2 k cycles a block, on one RISC) or the weight read, at Mt >= 12 by compute. Price / measured
+  0.82-1.06: under at few-block cells (M64 K512: 2 blocks) and small ibw (the sender's per-row loop: 48 cycles a page at ibw 2).
+- **ABBA of every Galaxy move (Galaxy 298614 a09u20 / 298615 a09u08, tree 2476ce5f8fa = head f20396a9fc8 + PK; new (+ tt)
+  / old (the head's picks by the head hooks TINY_PAIR=0, TINY_1D=0, BANDS_LCORE=0, BANDS_NOC1L=0: bit-identical offline over
+  grid 2007 incl. prices) / old / new; scratchpad/tiny13b/abba_j2.txt).** 659 moves (grid 2007 + the c_m covers; all the
+  head's BANDS -> PK, M >= 40): median new / old 0.849 (8-row 0.780, 16-row 0.882), p10 0.650, p90 1.054. Release cells:
+  c_m40 K3072 N4096 57.5 us (head 78.7, tt 73.9: 0.777 of tt), K1024 N16384 81.9 (head 104.3, tt 103.6: 0.791); every c_m40-128
+  cover 0.59-0.89 of the head and 0.64-0.87 of tt. NOT merge-ready: 116 moves over the head (> 1.005; 8-row 37 / 307, 16-row
+  79 / 352; worst g_t16_m64_k512_n4096_bf8 1.317, g_t16_m40_k512_n4096_bf8 1.294, g_t16_m96_k8192_n8192_bf4 1.269,
+  g_t8_m64_k8192_n16384_bf4 1.205, g_t8_m40_k512_n2048_bf4 / bf8 1.19); 4 over tt, each with the head over tt too (K512,
+  N <= 1024). Price / measured of the moved picks: PK median 0.93 (0.88-0.90 where over the head), the head's BANDS 0.98
+  (1.10 at the 8-row overs): PK is under-priced by 5-12 % broadly, most at Mt32 = 2 (M 40 / 64), ibw <= 4, pcn >= 5 and
+  N 16384 (§4 TINY13b-1). Not the deep-block il read alone: d = ibw x ceil(pcn / 8) <= 8 holds 83 of the 116.
+
+
 ## 4. Open questions and known gaps
+- **TINY13b-1 (2026-12-20, §2.102): PK is under-priced by 5-12 % where it loses to the head's BANDS.** Galaxy 298614 / 298615:
+  116 of 659 moves over the head, 16-row M 40-96 the main class (79), the 8-row ones (37) mostly block-float weights or
+  N 16384 with pcn >= 5. Measured so far (298531 zones): the sender's issue 140 + 36 per page (priced since 2476ce5f8fa), 48
+  per page at ibw 2 (its per-row loop), the compute per block at ibw 1 (r1: 3.2 k measured against 2.2 k priced), few-block
+  fill / tail (M64 K512: 0.82). Next: zones on the worst over-head cells (one per class), price the measured per-block terms
+  (PK candidates only), re-run gpick, ABBA the remaining moves. A faster sender (issue split over two RISCs; the stateful
+  read at 28 cycles a page) is the kernel lever where the sender binds (Mt <= 8).
 - **TINY10-2 (2026-12-19, §2.97): the 1D on 16-row tiles is ported but not offered (hook TINY_1D=16).** Offered, it
   moves ~250 Galaxy grid picks (16-row bf16 / bf8 / bf4, mostly ibw 4-8) with no device record of the 1D price on
   16-row tiles; the next step is a Galaxy / QB2 ABBA of those moves (tiny10 grid, `cls.py`), then the default.
