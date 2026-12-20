@@ -1279,6 +1279,7 @@ void bind_automatmul(nb::module_& mod) {
             d["dram_nps"] = info.shape.dram_nps;  // its round (one block per receiver) and WIN 1's blocks per round
             d["drisc_round_cyc"] = info.plan.drisc_round_cyc;
             d["drisc_b1"] = info.plan.drisc_b1;
+            d["in0_pace"] = info.plan.in0_pace;  // GCB7: the paced gather's lookahead (0: the burst)
             d["t_a0_us"] = info.plan.t_a0_cyc / (info.plan.f_ghz * 1e3);
             d["n_rects"] = info.shape.n_rects;
             d["t_disp_us"] = info.plan.t_disp_us;

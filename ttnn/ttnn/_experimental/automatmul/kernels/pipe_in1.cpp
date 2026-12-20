@@ -31,6 +31,7 @@
 // tiles of this core (the out DFB's wait), 4 the in1 relay's DFB id, 5 the out DFB's id, 6 OUT_DRAM, 7 the output's
 // row pitch in tiles (Nt), 8 output tile bytes, 9 W (the block's row width in tiles), 10 the bias DFB's id, 11 BIAS_DRAM,
 // 12 bias tile bytes (6-12 used under AMM_PIPE_OUT_IL / AMM_PIPE_BIAS only).
+// AMM_IN0_PACE (host define, GCB7): block b's landing sets the paced gather's semaphore "pace" to b + 1.
 // Runtime varargs: 0 1 = a receiver of the pipes (0: a core outside them, which returns at once), 1 the first output
 // column tile of this core, 2 its real columns (<= W), 3 the output's address, 4 the first page of row 0, 5 the bias's
 // address.
@@ -42,6 +43,9 @@
 #include "api/debug/kernel_profiler.hpp"
 #ifdef AMM_PIPE_OUT_IL
 #include "amm_ow_fence.h"
+#endif
+#ifdef AMM_IN0_PACE
+#include "api/semaphore.h"
 #endif
 
 void kernel_main() {
@@ -81,9 +85,18 @@ void kernel_main() {
     experimental::PrefetcherPipe pipe(pipe::in1);
     auto relay = pipe.bind_relay();
     uint32_t acked = 0;
+#ifdef AMM_IN0_PACE
+    // GCB7 (DESIGN.md 2.95): the paced gather (gcb_in0.cpp, RISCV_1 of this core) reads its next shard behind this
+    // core's landed blocks: the count of landed entries in a program semaphore of this core (0 at every launch), a
+    // local L1 store, no NoC
+    Semaphore<> pace(sem::pace);
+#endif
     for (uint32_t b = 0; b < NB; ++b) {
         relay.reserve_back(static_cast<uint16_t>(wblk));
         pipe.wait_front(b + 1 - acked);  // cumulative from the oldest unacked entry
+#ifdef AMM_IN0_PACE
+        pace.set(b + 1);
+#endif
 #ifdef AMM_PIPE_ZACK  // (GCB6 probe hook PIPE_ZACK: block b landed, timestamped)
         DeviceTimestampedData("PZ_LAND", b);
 #endif
