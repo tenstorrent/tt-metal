@@ -150,7 +150,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             const std::uint32_t y        = section * BLOCK_RT_DIM + block_rt;
             const std::uint32_t dest_idx = block_rt * BLOCK_CT_DIM;
-            _llk_pack_untilize_(dest_idx, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
+            _llk_pack_untilize_<is_fp32_dest_acc_en>(dest_idx, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
         }
         _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
     }

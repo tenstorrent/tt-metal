@@ -180,6 +180,7 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
 /**
  * @brief Packs out tiles and untilizes them; always uses Packer 0 for untilize.
  *
+ * @tparam is_fp32_dest_acc_en: Dest holds 32-bit data (the DST_ACCUM_MODE of the kernel).
  * @param dest_idx: Index into the DEST register for a tile.
  * @param l1_tile_idx: L1 offset of the first tile of the block, in tile widths: for tile row y and tile column x,
  *        y * num_faces_r_dim * face_r_dim * FULL_CT_DIM + x.
@@ -193,6 +194,7 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
  *       not document this; tests/python_tests/quasar/test_pack_untilize_semaphore_sync_quasar.py establishes it for
  *       1x32, 2x32 and 8x32 tiles.
  */
+template <bool is_fp32_dest_acc_en>
 inline void _llk_pack_untilize_(const std::uint32_t dest_idx, const std::uint32_t l1_tile_idx, const TensorShape& tensor_shape)
 {
     if (!_llk_pack_untilize_is_strided_(tensor_shape))
@@ -207,8 +209,12 @@ inline void _llk_pack_untilize_(const std::uint32_t dest_idx, const std::uint32_
 
         // The dst Z counter only walks tiles within the row; the L1 position goes through the dst address offset register,
         // because SET_DST_TILE_FACE_ROW_IDX under FACE_SEL passes only 11 bits to the counter.
+        // The counter is already 0 here: init zeroes it and the last PACR of every MOP run resets it.
         _llk_pack_untilize_set_dst_offset_(tensor_shape, l1_tile_idx);
-        TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_pacr::PACK0, 0);
+        if constexpr (is_fp32_dest_acc_en)
+        {
+            TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_pacr::PACK0, 0);
+        }
         ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
         return;
     }

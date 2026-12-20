@@ -66,8 +66,9 @@ class PackUntilize(Packer):
         tile_row = f"({block.tile_id_out}) / {full_ct_dim}"
         tile_col = f"({block.tile_id_out}) % {full_ct_dim}"
         l1_row_idx = f"{row_stride} * ({tile_row}) + ({tile_col})"
+        dest_acc = config.dest_acc.cpp_enum_value
 
         return (
-            f"_llk_pack_untilize_"
+            f"_llk_pack_untilize_<{dest_acc}>"
             f"({block.tile_id_dest}, {l1_row_idx}, {tensor_shape});\n"
         )

@@ -369,7 +369,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     // Each tile row is produced in alternating banks (SyncHalf).
                     // Read from dest_idx 0; section done zeroes the current bank
                     // and switches the packer to the other bank.
-                    _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
+                    _llk_pack_untilize_<is_fp32_dest_acc_en>(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
                     // Stands in for the idle math's post, so the section done's SEMGET never underflows.
                     ckernel::trisc::t6_semaphore_post(ckernel::trisc::semaphore::MATH_PACK);
                     _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
@@ -383,7 +383,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y++)
                 {
                     _llk_packer_wait_for_math_done_();
-                    _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
+                    _llk_pack_untilize_<is_fp32_dest_acc_en>(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
                     _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
                 }
             }
