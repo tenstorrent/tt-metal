@@ -43,6 +43,10 @@ constexpr uint32_t W_COLUMN_TILES = (3 * K + 31) / 32;
 constexpr uint32_t I_T = get_named_compile_time_arg_val("index_rows");
 constexpr uint32_t I_T_TILES = (I_T + 31) / 32;
 constexpr bool I_FACES = I_T % 32 == 0;
+// combine_row_index carries each tile's pair list in its face 1 (moe_routing_index.cpp, PAIR_LISTS): read that instead
+// of the index rows
+constexpr bool PAIR_LISTS = get_named_compile_time_arg_val("pair_lists") != 0;
+static_assert(!PAIR_LISTS || (I_FACES && K <= 8));
 // scratch layout (bytes)
 constexpr uint32_t O_INDEX = get_named_compile_time_arg_val("o_index");    // 32 combine_row_index rows
 constexpr uint32_t O_WEIGHT = get_named_compile_time_arg_val("o_weight");  // the routing tiles
@@ -139,7 +143,11 @@ void kernel_main() {
             }
             w_slot[i] = slots - 1;
         }
-        if constexpr (I_FACES) {
+        if constexpr (PAIR_LISTS) {
+            const uint32_t page = (t0 / I_T) * I_T_TILES + (t0 % I_T) / 32;
+            noc.async_read(
+                index_acc, CoreLocalMem<uint32_t>(base + O_INDEX), 1024, {.page_id = page, .offset_bytes = 1024}, {});
+        } else if constexpr (I_FACES) {
             static_assert(ROW_STRIDE == 64);
             const uint32_t page = (t0 / I_T) * I_T_TILES + (t0 % I_T) / 32;
             for (uint32_t h = 0; h < 2; ++h) {
@@ -174,7 +182,27 @@ void kernel_main() {
             w_tiles[pair_at[p]] = 0;
         }
         uint32_t npairs = 0;
-        for (uint32_t i = 0; i < tokens; ++i) {
+        if constexpr (PAIR_LISTS) {
+            const uint32_t* list = reinterpret_cast<const uint32_t*>(base + O_INDEX);
+            const uint32_t n = list[0];
+            for (uint32_t p = 0; p < n; ++p) {
+                const uint32_t e = list[1 + p];
+                const uint32_t i = (e >> 3) & 31, j = e & 7;
+                const uint32_t r = (t0 + i) % W_T % 32;
+                const uint16_t* tile =
+                    reinterpret_cast<const uint16_t*>(base + O_WEIGHT + w_slot[i] * W_COLUMN_TILES * 2048);
+                const auto half = [&](uint32_t c) -> uint32_t {
+                    return tile[(c / 32) * 1024 + ((r >> 4) * 2 + ((c % 32) >> 4)) * 256 + (r & 15) * 16 + (c & 15)];
+                };
+                const uint32_t c = p % 32;
+                const uint32_t at = (p / 32) * 1024 + ((i >> 4) * 2 + (c >> 4)) * 256 + (i & 15) * 16 + (c & 15);
+                w_tiles[at] = (half(K + j) << 16) | half(2 * K + j);
+                pair_row[p] = e >> 8;
+                pair_at[p] = at;
+            }
+            npairs = n;
+        }
+        for (uint32_t i = 0; i < (PAIR_LISTS ? 0 : tokens); ++i) {
             const uint32_t* index = reinterpret_cast<const uint32_t*>(base + O_INDEX + i * ROW_STRIDE);
             const uint32_t r = (t0 + i) % W_T % 32;
             const uint32_t slot = w_slot[i] * W_COLUMN_TILES;

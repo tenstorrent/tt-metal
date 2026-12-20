@@ -153,7 +153,7 @@ class Layer:
             ttnn.deallocate(t)
         return y
 
-    def fused(self, x, l1_handover=True):
+    def fused(self, x, l1_handover=True, pair_lists=True):
         """MAGI-2's forward: a third of x gathered with the router scores, the rest with the routing index; the
         combine and the reduce-scatter in one program (l1_handover: the combine's rows to the reduce-scatter through
         L1, else through DRAM)."""
@@ -188,6 +188,7 @@ class Layer:
             num_batches=HEADS_PER_DEVICE,
             dtype=ttnn.bfloat16,
             l1_handover=l1_handover,
+            pair_lists=pair_lists,
         )
         for t in (y, index[3], routing_all):
             ttnn.deallocate(t)
@@ -313,10 +314,10 @@ def test_moe_back_perf(mesh_device, device_params, rows):
     cri = index[3]
     y = layer.experts(x_a_all, index, x_tail=x_b_all)
 
-    def combine():
-        return ops.moe_routed_combine(y, cri, routing_all, dtype=ttnn.bfloat16)
+    def combine(pair_lists=False):
+        return ops.moe_routed_combine(y, cri, routing_all, dtype=ttnn.bfloat16, pair_lists=pair_lists)
 
-    def back(l1_handover=True):
+    def back(l1_handover=True, pair_lists=False):
         return ops.moe_routed_combine_reduce_scatter(
             y,
             cri,
@@ -329,6 +330,7 @@ def test_moe_back_perf(mesh_device, device_params, rows):
             num_batches=HEADS_PER_DEVICE,
             dtype=ttnn.bfloat16,
             l1_handover=l1_handover,
+            pair_lists=pair_lists,
         )
 
     def digest(t):
@@ -340,13 +342,18 @@ def test_moe_back_perf(mesh_device, device_params, rows):
             fn()
             ttnn.synchronize_device(mesh_device)
         return
-    sums = {"combine": digest(combine()), "back": digest(back(False)), "back_l1": digest(back(True))}
+    sums = {"combine": digest(combine()), "combine_lists": digest(combine(True)), "back": digest(back(False)),
+            "back_l1": digest(back(True)), "back_lists": digest(back(True, True))}  # fmt: skip
     ms_c = traced_ms(mesh_device, combine)
+    ms_c_lists = traced_ms(mesh_device, lambda: combine(True))
     ms_b = traced_ms(mesh_device, lambda: back(False))
     ms_l1 = traced_ms(mesh_device, lambda: back(True))
+    ms_lists = traced_ms(mesh_device, lambda: back(True, True))
+    ms_lists_dram = traced_ms(mesh_device, lambda: back(False, True))
     logger.info(
-        f"MOE STAGE rows {rows}: combine {ms_c:.3f} ms, combine+RS {ms_b:.3f} ms (DRAM hand-over), "
-        f"{ms_l1:.3f} ms (L1 hand-over); checksums combine {sums['combine']} back {sums['back']} "
-        f"back_l1 {sums['back_l1']}"
+        f"MOE STAGE rows {rows}: combine {ms_c:.3f} ms ({ms_c_lists:.3f} ms with pair lists), combine+RS {ms_b:.3f} ms (DRAM hand-over), "
+        f"{ms_l1:.3f} ms (L1 hand-over), {ms_lists:.3f} ms (L1, pair lists), {ms_lists_dram:.3f} ms (DRAM, pair "
+        f"lists); checksums combine {sums['combine']} back {sums['back']} back_l1 {sums['back_l1']} back_lists "
+        f"{sums['back_lists']}"
     )
-    assert sums["back"] == sums["back_l1"]
+    assert sums["combine"] == sums["combine_lists"] and sums["back"] == sums["back_l1"] == sums["back_lists"]

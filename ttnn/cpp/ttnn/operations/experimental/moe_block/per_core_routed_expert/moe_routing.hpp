@@ -127,7 +127,8 @@ ttnn::Tensor moe_routed_combine(
     const ttnn::Tensor& expert_output,
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
-    const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt);
+    const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
+    bool pair_lists = false);
 
 // moe_routed_combine and a reduce-scatter of its output in one program (Blackhole): the combine writes num_batches
 // batches ([B, 1, T, d]) and the reduce-scatter reduces each along T while the next is combined. Returns
@@ -145,6 +146,7 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     ttnn::ccl::Topology topology = ttnn::ccl::Topology::Ring,
     uint32_t num_batches = 1,
     const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
-    bool l1_handover = true);
+    bool l1_handover = true,
+    bool pair_lists = false);
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

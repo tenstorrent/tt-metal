@@ -73,6 +73,8 @@ class CoreMultiHeadMoE(Module):
     keep_routing = False  # debug: keep each call's routing in last_routing (tests; a copy per MoE layer)
     # the combine hands its rows to the reduce-scatter through L1 (False: through DRAM; same result)
     l1_handover = True
+    # the combine reads the routing index's per-tile pair lists (False: scans the index rows; same result)
+    pair_lists = True
 
     def __init__(self, layout: MeshLayout):
         super().__init__()
@@ -288,7 +290,7 @@ class CoreMultiHeadMoE(Module):
         out = moe_ops.moe_routed_combine_reduce_scatter(
             y, combine_row_index, routing_all, sa, *self._fused_semaphores(), num_links=ccl.num_links,
             topology=ccl.reduce_scatter_topology, num_batches=hl, dtype=ttnn.bfloat16,
-            l1_handover=self.l1_handover,
+            l1_handover=self.l1_handover, pair_lists=self.pair_lists,
         )  # fmt: skip
         out = ttnn.reshape(out, [1, hl, r, d])
         for t in (y, combine_row_index, routing_all):
