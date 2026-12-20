@@ -1010,6 +1010,19 @@ AgPrice price_ag(
         }
         const uint32_t rows0 = (chunks.size() > 1 && chunks[0].nt0 == 0 && chunks[0].mt0 == 0) ? chunks[0].Mt : Mt;
         const uint32_t nkb = Ktl / kbw;
+        if (sk == 0) {
+            // GCL12 (DESIGN.md 2.100): per K block only where a K block's forwarded half is visible before the K block
+            // ends: the forward worker forwards the upstream's first half of each K block's packets, which an arrival
+            // increment (every XAG_CH packets) shows before the K block's last packet only if ceil(half / CH) CH <
+            // the packets per link per K block; else every forwarded share waits for the whole upstream K block and
+            // its flushed increment (298332: 8 packets per K block lose 4-6 %, 12 / 16 / 32 win 3-15 %)
+            const int64_t ppkb = int64_t(rows0) * kbw / (int64_t(tpp_f) * ring->L);
+            const int64_t ch = int64_t(XAG_CH), half = (ppkb + 1) / 2;
+            if (!(((half + ch - 1) / ch) * ch < ppkb)) {
+                o.fused = INF;
+                return;
+            }
+        }
         // GCL multicast: a source's packet also waits for the busiest link of its path, which carries every stream
         // crossing it (ring: n / 2 - 1 full slices and a half per link; line: up to n - 1), each packet a 4 KB wire time
         const double spl = !mc ? 0.0 : (ring->ring ? double(ring->n) / 2.0 - 0.5 : double(ring->n - 1));
