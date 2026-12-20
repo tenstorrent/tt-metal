@@ -161,6 +161,36 @@ def test_repeat_interleave_size_one_dim(device, dtype, shape, dim, layout, repea
     assert_equal(expected, ttnn.to_torch(output))
 
 
+@pytest.mark.parametrize("dim", [0, 1])
+def test_repeat_interleave_custom_tile(device, dim):
+    """Tiles other than 32x32 must not reach ttnn.repeat's TILE path, which counts 32x32 pages."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 3, 32, 64], dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile((16, 32)))
+
+    output = _force_native(input_tensor, 2, dim)
+
+    assert_equal(torch.repeat_interleave(torch_input, 2, dim=dim), ttnn.to_torch(output))
+
+
+def test_repeat_interleave_l1_input_with_dram_output(device):
+    """The expanded tensor is larger than all of L1, so only the input and not the result may live there."""
+    grid = device.compute_with_storage_grid_size()
+    rows = 64
+    l1_size = grid.x * grid.y * 1536 * 1024
+    repeats = l1_size // (rows * 2048 * 2) + 1
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, rows, 2048], dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+
+    output = _force_native(input_tensor, repeats, 2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    assert output.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+    assert_equal(torch.repeat_interleave(torch_input, repeats, dim=2), ttnn.to_torch(output))
+
+
 @pytest.mark.skip(reason="ttnn.repeat_interleave only supports `repeats` as int")
 def test_repeat_interleave_with_repeat_tensor(device):
     torch_input_tensor = torch.rand(1, 2, 32, 32, dtype=torch.bfloat16)

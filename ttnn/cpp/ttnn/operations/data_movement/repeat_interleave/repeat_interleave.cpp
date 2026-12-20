@@ -125,7 +125,10 @@ Tensor repeat_interleave_native(
     uint32_t normalized_dim = input_a_shape.get_normalized_index(dim);
 
     const bool typecast = is_block_float(input_a.dtype()) || input_a.dtype() == DataType::UINT8;
-    if (input_a_shape[normalized_dim] == 1) {
+    // ttnn::repeat's TILE path counts 32x32 pages, so other tile shapes go through ROW_MAJOR below.
+    const bool default_pages =
+        input_a.layout() != Layout::TILE || input_a.tensor_spec().tile() == tt::tt_metal::Tile();
+    if (input_a_shape[normalized_dim] == 1 && default_pages) {
         ttsl::SmallVector<uint32_t> repetition_vector(input_rank, 1);
         repetition_vector[normalized_dim] = repeat;
         if (typecast) {
@@ -173,7 +176,8 @@ Tensor repeat_interleave_native(
     auto unsqueezed_tensor = ttnn::unsqueeze(rm_input, normalized_dim + 1);
     ttsl::SmallVector<uint32_t> repetition_vector(input_rank + 1, 1);
     repetition_vector[normalized_dim + 1] = repeat;
-    auto repeated_tensor = ttnn::repeat(unsqueezed_tensor, repetition_vector);
+    // The expanded intermediate stays in DRAM: it may not fit in the L1 of an L1 input.
+    auto repeated_tensor = ttnn::repeat(unsqueezed_tensor, repetition_vector, ttnn::DRAM_MEMORY_CONFIG);
     auto reshaped_tensor = ttnn::reshape(repeated_tensor, ttnn::Shape(final_shape));
     auto original_layout = ttnn::to_layout(reshaped_tensor, input_a.layout());
     return typecast ? ttnn::typecast(original_layout, input_a.dtype(), mem_config)
