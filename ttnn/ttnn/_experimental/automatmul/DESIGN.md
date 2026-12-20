@@ -15996,6 +15996,47 @@ barrier). Means per layer on the critical sender (1, 2), cycles:
   paced K-order gather that does not burst at layer start (tt-metal's neighbour ring all-gather, or reads issued behind
   compute's progress). It is a kernel project and is not in this round (section 4 GCB7-1).
 
+**The paced gather (round 2, GCB7-1 / GCB7-2; gcb_in0.cpp AMM_IN0_PACE, pipe_in1.cpp, plan_pipe in0_pace).**
+- **Kernel.** One shard read at a time, in compute's order. Read j is issued only once this core's pipe has landed
+  block j - P. pipe_in1 sets a program semaphore "pace" (bound to both data-movement kernels; a local L1 store, 0 at
+  every launch) to the landed count after each wait_front. Reads 0 .. P go at once.
+  - Ring order (stream_in1): the direct reads. Every step reads from a different owner.
+  - K order: through GMC's sender (one read and one multicast plus the count per shard). R direct readers of one owner
+    would queue at its port.
+  - Every shard before j is pushed before read j waits. So a landing that needs compute to drain an earlier block (a
+    3-entry ring) never waits on the gather. No new NoC traffic, no DRAM access, same NoCs as before (K1).
+- **Price.** P = ceil(one shard's latency / period), at least 1. Shard j lands one read after block j - P, or one read
+  after shard j - 1 when a read outlasts a period. Taken when that resident matmul stays within the stream, so the
+  price does not move. Hook PIPE_PACE=0 (never) / N (forced, P = N; K order through GMC).
+- **Device, Galaxy 297768** (a09u02, tree a6875efb710, the K-order pace still by price there):
+  - test_pipe 69 / 69 as built and 69 / 69 with PIPE_PACE=2 forced; test_gcb 27 / 27; io 631 passed / 1 skipped.
+  - Races of 100k calls, 0 bad: tp_ff1 (ring order, paced), tp_stream (paced), wk_gather at tg_ff2's K / N (GMC
+    paced), wk_gather PIPE_PACE=2, and the same with PIPE_SWAP. Plants caught: PIPE_PLANT on tp_ff1 1016 / 5000 (PCC
+    0.005); PIPE_MCPLANT on the paced GMC 4979 / 5000 (PCC 0.03).
+  - ABBA, median of 5 rounds (amm / tt):
+
+    | cell | paced | PIPE_PACE=0 (the head's gather) |
+    |---|---|---|
+    | tp_ring32_stream | 1.0056 (10 rounds: 1.0042, every round 1.0007-1.0085) | 1.0105 (10 rounds: 1.0091) |
+    | tp_ff1_r64_stream (WIN 1) | 0.9450 | 0.9466 |
+    | wk_glx_tg_ff2 (K order, GMC paced) | 1.0116 | 1.0144 |
+    | wk_glx_tg_ff1 (K order, GMC paced) | 1.0032 | 1.0002 |
+    | wk_glx_tg_qkv / wk_mcast_r2 / tp_mcast_pcn2 (not paced) | 0.980 / 0.9937 / 0.678 | |
+
+  - The producer probe on tg_ff2 with the K-order pace: the writer's writes now match tt-metal's (critical sender
+    27.9 k cycles per layer, the same per quarter). The probe's prediction holds, but the writer's staging waits grew by
+    ~1.4 k (49.0-49.3 k vs 47.6-47.9 k): the reader side lost what the writes gained. Its read-barrier waits are
+    +0.3-0.4 k; the rest is not attributed.
+- **Decision.** Ring order paces by price: ring32_stream gains 0.5 % and ff1_r64_stream 0.2 %. The K-order (GMC) pace
+  is the hook's only. It does not close tg_ff2 (1.0116), and it moves tg_ff1 above the head (1.0032 vs 1.0002). The
+  merge-ready tree differs from 297768's only in that by-price rule: the K-order cells run the head's gather, measured
+  as the PIPE_PACE=0 arms.
+- **ring32_stream by consumer (GCB7-2).** Profiled (20 calls, NOBLKZ) call periods: tt-metal 52.7 / 56.1 k cycles,
+  automatmul paced 54.2 / 51.9 k, unpaced 53.2 / 52.3 k. The spread between runs of the same arm (4-7 %) is larger than
+  the gap, so the profiler cannot split it by consumer. The ZACK stamps (paced) give 6.1 k cycles from a call's last
+  ack to the next first landing (11.5 % of the call), with a tail of 121 cycles. tt-metal has no such stamps. Over 10
+  traced rounds the paced cell stays at 1.0007-1.0085 of tt-metal, so the 0.4 % is small but not noise around parity.
+
 **Not priced: the gap between calls.** The ZACK stamps show ~32 k cycles (ff1_r64_stream) and 6-8 k (ring32) from a
 call's last ack to the next call's first landing. The DRISC refills the ring for the next request in that gap. Both
 consumers pay it, and the window choice does not move it.
@@ -16544,12 +16585,19 @@ simulator + `P gsync`; lock.py, il.py, sweep.sh), `scratchpad/door5/jt` (Galaxy 
   WIN 2 1.0013; ring32_stream 1.0195 vs 1.0064. Next: price the pusher's per-entry service and its queue in
   plan_pipe's turn, so the window pick takes WIN 1 at rpb 8 and WIN 2 at rpb 4 from the closed form.
 - **GCB7-1 (2026-12-19, §2.95): tg_ff2 1.0141 (Galaxy 297599): our gather's start-of-call burst slows tt-metal's
-  producer.** Probe: the dram_prefetcher's DRAM reads are unchanged; its writes into the ring cores are +0.8 k cycles a
+  producer.** Round 2 (297768): the paced K-order gather (GMC sender, PIPE_PACE) equalizes the producer's writes with
+  tt-metal's, but the producer's reader side loses about as much. tg_ff2 goes to 1.0116 and tg_ff1 regresses to
+  1.0032, so the K-order pace is hook-only. Still open: the reader-side +1.4 k cycles per layer under any of our
+  gathers. Next: stamp the reader per block (read issue to landing) under the paced gather. A tt-style neighbour ring
+  (ring-order compute over the whole-layer ring) is the remaining kernel option. Round 1: Probe: the dram_prefetcher's DRAM reads are unchanged; its writes into the ring cores are +0.8 k cycles a
   layer (half in the first quarter, during the gather), and the layer-end barrier is +0.7-1 k. The reader waits for the
   writer longer. PIPE_SWAP (the gather on the producer's NoC0) 1.19 amplifies the same coupling. Fix: a paced K-order
   gather (tt-metal's neighbour ring, or reads issued behind compute) instead of the direct burst. tg_ff1 (6 KB shards)
   1.0005, tg_qkv 0.982.
-- **GCB7-2 (2026-12-19): ring32_stream 1.0088 (297599, rounds 1.006-1.013), WIN 2 as tt-metal.** Earlier jobs 0.9927 /
+- **GCB7-2 (2026-12-19): ring32_stream 1.0088 (297599, rounds 1.006-1.013), WIN 2 as tt-metal.** Round 2 (297768):
+  the paced gather by price brings it to 1.0042 over 10 rounds (every round 1.0007-1.0085; unpaced 1.0091). It is
+  still above tt-metal by 0.4 %, consistently. The profiler's run-to-run spread (4-7 %) is too large to split it by
+  consumer (§2.95). Round 1: Earlier jobs 0.9927 /
   0.9948 / 1.0079 / 1.0064. DRISC-bound (period T(1)); WIN 1 gains nothing at B1 1. Unattributed. The ZACK stamps put
   6-8 k cycles between calls (the DRISC refills the next request's ring), which is not split between the consumers yet.
 - **GCB7-3: one DRISC per bank (the K-row path, tensor_prefetcher.cpp's other loop) keeps §2.74's channel floor.** Its
