@@ -244,69 +244,73 @@ inline bool broadcast_column_pairs_selected(const MathFidelitySchedule fidelity,
  *
  * Only ELWMUL has a fidelity above LoFi (init static_asserts it), so the gate that reaches this function is false for ELWADD and ELWSUB.
  *
+ * @tparam FPU_ROWS: Rows one FPU instruction covers; the pass is built for the 8-row FPU and does nothing for another value (it is never taken there)
  * @param fidelity: Resolved source-format phase schedule with phase_count > 2.
  * @param acc_to_dest: When true, the first phase accumulates into dest as well.
  */
+template <std::uint32_t FPU_ROWS = ELTWISE_MATH_ROWS>
 inline void _llk_math_eltwise_binary_broadcast_column_pairs_(const MathFidelitySchedule fidelity, const bool acc_to_dest)
 {
-    constexpr std::uint32_t BCAST = p_elwise::SRCB_BCAST_COL;
-    constexpr std::uint32_t PASS_GROUPS = 2 * (MAX_FACE_R_DIM / ELTWISE_MATH_ROWS);
-    static_assert(PASS_GROUPS == 4, "the pass is unrolled by hand for four row groups");
-    // Back to the first row group of the pass: two's complement, val() masks the increment to the field width.
-    constexpr std::uint32_t rewind = (PASS_GROUPS - 1) * ELTWISE_MATH_ROWS;
+    // The pass spans the two row groups of a face of the 8-row FPU. A four-row build never takes it (broadcast_column_pairs_selected is false at compile
+    // time there) but still compiles this function, so its instantiation is empty; the static_assert holds for every build that runs the pass.
+    if constexpr (MAX_FACE_R_DIM == 2 * FPU_ROWS)
+    {
+        constexpr std::uint32_t BCAST       = p_elwise::SRCB_BCAST_COL;
+        constexpr std::uint32_t PASS_GROUPS = 2 * (MAX_FACE_R_DIM / FPU_ROWS);
+        static_assert(PASS_GROUPS == 4, "the pass is unrolled by hand for four row groups");
+        // Back to the first row group of the pass: two's complement, val() masks the increment to the field width.
+        constexpr std::uint32_t rewind = (PASS_GROUPS - 1) * FPU_ROWS;
 
-    addr_mod_t {
-        .srca = {.incr = ELTWISE_MATH_ROWS}, .srcb = {.incr = ELTWISE_MATH_ROWS}, .dest = {.incr = ELTWISE_MATH_ROWS}, .fidelity = {.incr = 0, .clr = 0}}
-        .set(ADDR_MOD_0);
-    // Second face of the pass: SrcB back to the start of the face.
-    addr_mod_t {.srca = {.incr = ELTWISE_MATH_ROWS}, .srcb = {.clr = 1}, .dest = {.incr = ELTWISE_MATH_ROWS}, .fidelity = {.incr = 0, .clr = 0}}.set(
-        ADDR_MOD_1);
-    // End of the pass: next face row, first fidelity phase.
-    addr_mod_t {.srca = {.incr = ELTWISE_MATH_ROWS}, .srcb = {.clr = 1}, .dest = {.incr = ELTWISE_MATH_ROWS}, .fidelity = {.incr = 0, .clr = 1}}.set(
-        ADDR_MOD_2);
-    addr_mod_t {
-        .srca     = {.incr = static_cast<std::uint8_t>(-rewind)},
-        .srcb     = {.clr = 1},
-        .dest     = {.incr = static_cast<std::uint16_t>(-rewind)},
-        .fidelity = {.incr = fidelity.phase_increment, .clr = 0}}
-        .set(ADDR_MOD_3);
+        addr_mod_t {.srca = {.incr = FPU_ROWS}, .srcb = {.incr = FPU_ROWS}, .dest = {.incr = FPU_ROWS}, .fidelity = {.incr = 0, .clr = 0}}.set(ADDR_MOD_0);
+        // Second face of the pass: SrcB back to the start of the face.
+        addr_mod_t {.srca = {.incr = FPU_ROWS}, .srcb = {.clr = 1}, .dest = {.incr = FPU_ROWS}, .fidelity = {.incr = 0, .clr = 0}}.set(ADDR_MOD_1);
+        // End of the pass: next face row, first fidelity phase.
+        addr_mod_t {.srca = {.incr = FPU_ROWS}, .srcb = {.clr = 1}, .dest = {.incr = FPU_ROWS}, .fidelity = {.incr = 0, .clr = 1}}.set(ADDR_MOD_2);
+        addr_mod_t {
+            .srca     = {.incr = static_cast<std::uint8_t>(-rewind)},
+            .srcb     = {.clr = 1},
+            .dest     = {.incr = static_cast<std::uint16_t>(-rewind)},
+            .fidelity = {.incr = fidelity.phase_increment, .clr = 0}}
+            .set(ADDR_MOD_3);
 
-    // Four slots hold phase 0, three the steps of a later phase. TTI encodings must be immediates, so the accumulate bit is a literal in each branch.
-    constexpr std::uint32_t PHASE0_SLOTS      = PASS_GROUPS;
-    constexpr std::uint32_t LATER_PHASE_SLOTS = PASS_GROUPS - 1;
-    constexpr std::uint32_t REPLAY_LEN        = PHASE0_SLOTS + LATER_PHASE_SLOTS;
-    constexpr std::uint32_t REPLAY_BASE       = broadcast_replay_base<REPLAY_LEN>();
-    load_replay_buf<REPLAY_BASE, REPLAY_LEN>(
-        [acc_to_dest]
-        {
-            if (acc_to_dest)
+        // Four slots hold phase 0, three the steps of a later phase. TTI encodings must be immediates, so the accumulate bit is a literal in each branch.
+        constexpr std::uint32_t PHASE0_SLOTS      = PASS_GROUPS;
+        constexpr std::uint32_t LATER_PHASE_SLOTS = PASS_GROUPS - 1;
+        constexpr std::uint32_t REPLAY_LEN        = PHASE0_SLOTS + LATER_PHASE_SLOTS;
+        constexpr std::uint32_t REPLAY_BASE       = broadcast_replay_base<REPLAY_LEN>();
+        load_replay_buf<REPLAY_BASE, REPLAY_LEN>(
+            [acc_to_dest]
             {
+                if (acc_to_dest)
+                {
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+                    TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
+                }
+                else
+                {
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+                    TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
+                }
                 TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
-                TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
                 TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
-                TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
-            }
-            else
-            {
-                TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
-                TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
-                TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
-                TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
-            }
-            TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
-            TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
-            TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
-        });
-    ckernel_template temp(
-        2 /*outer loop: face rows*/,
-        fidelity.phase_count - 1 /*inner loop: later phases*/,
-        TT_OP_REPLAY(
-            REPLAY_BASE + PHASE0_SLOTS /*start_idx*/, LATER_PHASE_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
-        TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/));
-    temp.set_start_op(TT_OP_REPLAY(REPLAY_BASE /*start_idx*/, PHASE0_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
-    temp.set_last_inner_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
-    temp.set_last_outer_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
-    temp.program_bank0_sw_cntl(instrn_buffer);
+            });
+        ckernel_template temp(
+            2 /*outer loop: face rows*/,
+            fidelity.phase_count - 1 /*inner loop: later phases*/,
+            TT_OP_REPLAY(
+                REPLAY_BASE + PHASE0_SLOTS /*start_idx*/, LATER_PHASE_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
+            TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/));
+        temp.set_start_op(
+            TT_OP_REPLAY(REPLAY_BASE /*start_idx*/, PHASE0_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+        temp.set_last_inner_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
+        temp.set_last_outer_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
+        temp.program_bank0_sw_cntl(instrn_buffer);
+    }
 }
 
 /**
