@@ -268,6 +268,27 @@ inline void _llk_math_transpose_dest_mop_config_()
 }
 
 /**
+ * @brief Writes the per-Neo flags that @ref _llk_math_transpose_dest_ reads: which of the two issue-from-RISC modes the recording of this init selects.
+ *
+ * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
+ * @note Every transpose init path on this arch calls this, so no init leaves the flags of an earlier init set. A path that records the replay buffer without
+ *       calling it can send @ref _llk_math_transpose_dest_ down the issue-from-RISC mode of the init before it.
+ */
+template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
+inline __attribute__((always_inline)) void _llk_math_transpose_dest_set_issue_mode_()
+{
+    if constexpr (ELTWISE_MATH_ROWS == 4)
+    {
+        transpose_dest_issue_from_risc = transpose_dest_issue_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
+    }
+    else
+    {
+        transpose_dest_replay_from_risc = transpose_dest_replay_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
+    }
+}
+
+/**
  * @brief Initializes a 32x32 in place transpose operation on a tile in the destination register.
  *
  * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
@@ -281,14 +302,7 @@ inline void _llk_math_transpose_dest_init_()
 {
     _llk_math_transpose_dest_addrmod_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
     _llk_math_transpose_dest_mop_config_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
-    if constexpr (ELTWISE_MATH_ROWS == 4)
-    {
-        transpose_dest_issue_from_risc = transpose_dest_issue_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
-    }
-    else
-    {
-        transpose_dest_replay_from_risc = transpose_dest_replay_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
-    }
+    _llk_math_transpose_dest_set_issue_mode_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
 
     // Reset all counters
     _reset_counters_<p_setrwc::SET_ABD_F>();
