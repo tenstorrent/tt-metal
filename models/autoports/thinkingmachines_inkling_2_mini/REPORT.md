@@ -1,4 +1,4 @@
-Current item: replay 139 recorded SWE replies through the HTTP teacher with evaluation defaults | started 2026-12-20 14:17:04 UTC | next: compare captured logits to the original FP32 prefixes | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
+Current item: audit the HTTP trajectory and consolidate scored comparisons | started 2026-12-20 14:18:40 UTC | next: check the recorded FP32 logits and remaining release criteria | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -13,7 +13,7 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 ## Results for the serving configuration
 
-The deployed revision is **70c002d4a37**. The default settings are in [configuration.py](tt/configuration.py) and [the launcher](serving/launch.py). The clock rate used for the FPU calculations is 1,350 MHz. The useful DRAM floor charges the distinct weight and KV bytes required per chip at 512 GB/s. The [initial 50.30% result](DEVELOPMENT.md#real-32k-target-reached) opened the long-evaluation window at 20:33 UTC on 18 December. The selected build spends additional time correcting numerical error. The 50% goal remains open on the selected build.
+The long evaluations use **70c002d4a37**. The final implementation **c7d90386297** keeps that serving configuration by default. The [B1 transfer test](#http-measurements-at-c7d90386297) is opt-in. The default settings are in [configuration.py](tt/configuration.py) and [the launcher](serving/launch.py). The clock rate used for the FPU calculations is 1,350 MHz. The useful DRAM floor charges the distinct weight and KV bytes required per chip at 512 GB/s. The [initial 50.30% result](DEVELOPMENT.md#real-32k-target-reached) opened the long-evaluation window at 20:33 UTC on 18 December. The selected build spends additional time correcting numerical error. The 50% goal remains open on the selected build.
 
 | Outcome | Measurement | Evidence and limits |
 |---|---|---|
@@ -23,6 +23,23 @@ The deployed revision is **70c002d4a37**. The default settings are in [configura
 | FP32 | Short, 32K, 131K and [512K](#served-adapter-at-512k) reasoning top-1 was 100/97.25/98.39/98.62% over 436 matched targets. Mean KL .000353/.002988/.002244/.002112 and p95 .000350/.010572/.009349/.010145. | [Adapter comparison](#six-fixture-adapter-comparison-at-70c002d4a37). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All seven resumed sessions were exact. |
 | Evaluations | [SWE-100](#swe-100-audited-at-70c002d4a37) raw 81, audited **55/100** (45.24–64.39%) vs 79.2%. One ungraded timeout retained as a failure. [SWE-short](#swe-short-at-70c002d4a37) raw 2/2, audited **0/2** (Wilson 95% 0–65.76%) vs 79.2%. Both agents used external solutions. [Terminal subset](#terminal-bench-21-subset-at-70c002d4a37) **7/9** (77.78%, Wilson 95% 45.26–93.68%) vs 71.6%. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
 
+## Evaluation summary
+
+The [model card](https://thinkingmachines.ai/model-card/inkling-2-mini/) and [pinned checkpoint card](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/README.md) give the comparison scores. Binary scores use Wilson 95% intervals. MRCR and GraphWalks are mean scores with percentile bootstrap intervals. The intervals describe the sampled tasks, without adjustments for recipe differences or random generation. User rate is the engine rate between tokens. Wall rate includes any tool, queue and prefill time. All host fractions below count decode steps only. First-token sampling uses host logits.
+
+| Evaluation | Score % | 95% interval | Card % | Hours | Mean TTFT s | User tokens/s | Wall tokens/s | Host steps |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [SWE short, audited](#swe-short-at-70c002d4a37) | 0.00 | 0–65.76 | 79.2 | .472 | .953 | 58.16 | 37.39 | 0/63,471 |
+| [SWE 100, audited](#swe-100-audited-at-70c002d4a37) | 55.00 | 45.24–64.39 | 79.2 | 14.014 | 1.019 | 18.96 | 60.11 | 0/993,598 |
+| [Terminal-Bench 2.1, nine tasks](#terminal-bench-21-subset-at-70c002d4a37) | 77.78 | 45.26–93.85 | 71.6 | 1.287 | .696 | 62.52 | 51.36 | 0/237,904 |
+| GPQA Diamond, 10 and 198 | unavailable | — | 86.6 | — | — | — | — | — |
+| [ARC-AGI-1, 24 tasks](#arc-agi-1-at-6fa2f94e6cf) | 33.33 | 17.97–53.29 | 84.5 | 1.311 | 3.502 | 13.19 | 128.68 | 0/65,537 |
+| [ARC-AGI-2, 24 tasks](#arc-agi-2-at-6fa2f94e6cf) | 0.00 | 0–13.80 | 49.3 | 1.507 | 6.802 | 12.11 | 144.94 | 0/65,540 |
+| [MRCR v2, eight conversations](#mrcr-v2-at-6fa2f94e6cf) | 13.19 | 0–38.19 | 46.4 | 1.928 | 601.429 | 27.38 | 8.40 | 0/58,256 |
+| [GraphWalks BFS, 12 tasks](#graphwalks-bfs-at-6fa2f94e6cf) | 25.00 | 0–50.00 | 69.7 | 3.037 | 255.640 | 35.86 | 25.80 | 0/282,023 |
+
+SWE counts 26 fetched solutions as failures, plus the ungraded timeout. See the [trial-level audit](SWE100.md). The four supplemental samples used the same server with evaluation-only changes. **52/68** generations hit a cap across these four samples, including one partial GraphWalks answer. Shorter reasoning under the [8K control](#low-effort-results) did not recover a capped ARC answer. On [four recorded ARC tails](#arc-1-generated-tails-at-2cacbe1033c) the selected arithmetic agreed with FP32 on 2,040/2,048 top choices. These checks cover the generated tail of each selected response. They do not establish the free-generation result of FP32 or comparability with the card's budgets.
+
 ## Release assessment
 
 The [default launch](README.md#serve) is functional on this host. **Release criteria remain open** for 32K accuracy, bandwidth efficiency and time to first token. Use the selected precision corrections. The faster earlier schedule lost more agreement with FP32. The [short and long controls](#six-fixture-adapter-comparison-at-70c002d4a37), [full profile](PROFILE.md), [HTTP measurements](#full-http-sweep-at-70c002d4a37) and [SWE trial audit](SWE100.md) separate these issues from serving stability.
@@ -31,6 +48,12 @@ The [default launch](README.md#serve) is functional on this host. **Release crit
 - The one-user HTTP targets require saving 90 ms, 1.83 s and 16.29 s at 128, 4K and 32K. The corresponding engine times through first token were .156, 2.330 and 20.271 s. Even eliminating the client overhead would miss all three goals. At 32K the calibrated forward alone takes 20.165 s.
 - B16 with 128-token inputs delivered 17.17 tokens/s per user. At 4K the cold 16-request burst gave 5.41, dropping to .78 at 32K. Use B1 for latency-sensitive long prompts. Four concurrent 4K prompts still delivered 16.52 per user. Sixteen independent 65,408-token inputs plus 128 outputs each fit the memory limit but stalled one another during prefill. One full 1,048,576-token prompt fits offline. A subsequent query would exceed the model limit. The last legal decode query has 1,048,575 preceding tokens. The sixteen-row test at that position shares earlier pages.
 - The API checks establish the tested parameter behavior. They cannot guarantee benchmark completion within a reasoning cap. The anonymous GPQA dataset request returned HTTP 401. No second attempt, no synthetic score. With dataset access, 15K generated tokens per question at 145 total tokens/s would cost roughly .29 h for ten and 5.69 h for 198 before startup and batch drain. The full 89-task Terminal set includes tasks outside execution scope. The measured nine-task pace projects 12.72 h serial for 89, with substantial composition uncertainty. The specified subset is scored. The [evaluation guide](evals/README.md) records these protocol limits.
+
+### Additional measurements and decisions
+
+The [B1 test](#served-b1-transfer-comparison) combined two data movement improvements, yielding **83.02 tokens/s** and **.18807 s TTFT** at 128/128. At 32K it reached **14.7649 ms and 40.00%** offline, **67.96 tokens/s** served, TTFT 20.290 s. All 22 API cases, every tested generated ID and the complete 32K logit matrix matched their controls. I retained this as a separate latency experiment. Its 16-user burst was 4.9% slower and only the default has the full long-evaluation and maximum-capacity coverage. Repeating SWE-100, the seven supplemental hours and the full-capacity sweeps would take over 24 device hours at measured rates. The [separate W2 sum](#w2-trial-at-a4162134089) lost accuracy. The [long prefill experiment](#folded-prefill-transfer-experiment) did not justify switching schedules. All three are disabled by default.
+
+One CPU test early in development triggered repository discovery of TTNN outside the device lock. The [incident record](#work-log) covers the independent holder check. The final measurements used separate locked runs and the CPU entry point blocks device imports.
 
 <details>
 <summary>Earlier speed and accuracy configurations</summary>
@@ -119,28 +142,28 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 513 completed jobs through 2026-12-20 14:01:41 UTC. Total 45.3503 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 514 completed jobs through 2026-12-20 14:16:48 UTC. Total 45.5975 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 14:11:39 UTC
+## Run cost at 2026-12-20 14:18:40 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,410.3988 API-equivalent · 2,649,803,295 tokens
+$1,411.5163 API-equivalent · 2,652,066,188 tokens
 
-46.8190 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+46.9360 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2633929440 | 2612933694 | 0 | 4889136 | 2638818576 | 1408.7049 | 152.1073 |
+| gpt-6.3-astra | 2636189113 | 2615182203 | 0 | 4892356 | 2641081469 | 1409.8224 | 152.2244 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2644852136 | 2623572819 | 0 | 4951159 | 2649803295 | 1410.3988 | 46.8190 |
+| Total (elapsed) | 2647111809 | 2625821328 | 0 | 4954379 | 2652066188 | 1411.5163 | 46.9360 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1136780349 | 1128300843 | 0 | 1913271 | 1138693620 | 595.6872 | 46.8190 |
+| main | 1139040022 | 1130549352 | 0 | 1916491 | 1140956513 | 596.8047 | 46.9360 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -150,7 +173,7 @@ $1,410.3988 API-equivalent · 2,649,803,295 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2644852136 | 2623572819 | 0 | 4951159 | 2649803295 | 1410.3988 | 46.8190 |
+| Total (elapsed) | 2647111809 | 2625821328 | 0 | 4954379 | 2652066188 | 1411.5163 | 46.9360 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -649,8 +672,10 @@ $1,410.3988 API-equivalent · 2,649,803,295 tokens
 | measure compact B1 unicast alone across all five widths | 1678560 | 1668979 | 0 | 2286 | 1680846 | 0.8357 | 0.0652 |
 | verify combined sliding and folded unicast in the 32K decoder | 382785 | 381344 | 0 | 541 | 383326 | 0.1857 | 0.0078 |
 | verify paired B1 transfers and prepare an opt-in HTTP comparison | 968972 | 965966 | 0 | 1085 | 970057 | 0.4538 | 0.0593 |
-| serve both B1 changes with API, speed, concurrency and cache checks | 1187476 | 1181379 | 0 | 2391 | 1189867 | 0.6170 | 0.1611 |
-| Total (elapsed) | 2644852136 | 2623572819 | 0 | 4951159 | 2649803295 | 1410.3988 | 46.8190 |
+| serve both B1 changes with API, speed, concurrency and cache checks | 1187476 | 1181379 | 0 | 2391 | 1189867 | 0.6170 | 0.1613 |
+| confirm concurrent outputs against the accepted serving sessions | 605316 | 603586 | 0 | 757 | 606073 | 0.2856 | 0.0907 |
+| replay 139 recorded SWE replies through the HTTP teacher with evaluation defaults | 1654357 | 1644923 | 0 | 2463 | 1656820 | 0.8320 | 0.0261 |
+| Total (elapsed) | 2647111809 | 2625821328 | 0 | 4954379 | 2652066188 | 1411.5163 | 46.9360 |
 
 <!-- /measured-costs -->
 
