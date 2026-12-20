@@ -46,7 +46,7 @@ from .layers_magi2 import (
     to_f32,
 )
 from .reference_magi2 import RefinerWindowGeometry
-from .rf_kernels import add_sumsq, sum_parts
+from .rf_kernels import add_sumsq
 from .transformer_magi2 import Magi2PreviewTransformer, PostAdapter, PreAdapter, _safetensors_weight_map, get_coords
 from .window_attention_magi2 import BLOCK, RefinerWindowLayout, refiner_window_attention, window_k_chunk
 
@@ -92,13 +92,12 @@ def _cols_axes(layout) -> list:
     return [None, None, layout.sp_axis, layout.tp_axis]
 
 
-def _tp_sum(layout: MeshLayout, ss: ttnn.Tensor) -> ttnn.Tensor:
-    """ss [1, 1, R, 1] fp32 summed over TP (the same order on every device); ss deallocated."""
+def _tp_parts(layout: MeshLayout, ss: ttnn.Tensor) -> ttnn.Tensor:
+    """ss [1, 1, R, 1] fp32 gathered over TP: [1, tp, R, 1] (norm_apply sums the parts in order, the same on every
+    device); ss deallocated."""
     g = layout.ccl_manager.all_gather(ss, dim=1, mesh_axis=layout.tp_axis, use_hyperparams=False)
     ttnn.deallocate(ss)
-    out = sum_parts(g)
-    ttnn.deallocate(g)
-    return out
+    return g
 
 
 def _norm(norm: MultiModalityRMSNorm, x: ttnn.Tensor, ss: ttnn.Tensor | None, masks, layout,
@@ -108,7 +107,7 @@ def _norm(norm: MultiModalityRMSNorm, x: ttnn.Tensor, ss: ttnn.Tensor | None, ma
     here), else computed. `parts` 2: as its two row parts (a list)."""
     if ss is None:
         ss = row_sumsq(x)
-    ss = _tp_sum(layout, ss)
+    ss = _tp_parts(layout, ss)
 
     def make(w):
         nm = norm.num_modality
