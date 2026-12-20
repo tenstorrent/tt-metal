@@ -3,6 +3,7 @@
 """Persistent traced TP4 text graph behind the vLLM adapter."""
 
 import logging
+import os
 from pathlib import Path
 
 import torch
@@ -80,8 +81,13 @@ class Generator:
             self.model, self.cache, self.context, variant=schedule(SERVING_VARIANT, 16), hybrid=hybrid, widths=widths
         )
         for batch in BUCKETS:
+            variant = SERVING_VARIANT
+            if hybrid and batch == 1 and os.environ.get("INKLING_B1_TRANSFER_PROBE") == "1":
+                # The measured comparison changes data movement on this bucket only.
+                logger.info("B1 transfer probe enabled for sliding attention and folded expert sends")
+                variant = (*variant, "INK_SLIDING_KV", "INK_FOLD_SEND_B1")
             self.decode_plans[batch] = Plan(
-                self.model, self.cache, batch, self.context, variant=schedule(SERVING_VARIANT, batch), hybrid=hybrid
+                self.model, self.cache, batch, self.context, variant=schedule(variant, batch), hybrid=hybrid
             )
             if batch >= self.max_batch_size:
                 break

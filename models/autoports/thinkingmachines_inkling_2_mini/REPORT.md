@@ -1,4 +1,4 @@
-Current item: verify combined sliding and folded unicast in the 32K decoder | started 2026-12-20 13:57:55 UTC | next: 22 API parameters, cold HTTP speed and concurrent replay | latest B1 32768 DRAM utilization: 38.55% unicast at 0571feef093, 37.50% served at 70c002d4a37
+Current item: verify paired B1 transfers and prepare an opt-in HTTP comparison | started 2026-12-20 13:58:24 UTC | next: 22 API cases and full accepted sessions | latest B1 32768 DRAM utilization: 38.55% unicast at 0571feef093, 37.50% served at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2937,3 +2937,7 @@ The e387119dc87 control passed all five widths, restored rows and every suffix w
 **Sliding result.** B1 32K fell 15.7563 → 15.1864 ms (38.89%) with attention plus output 5.223 → 4.674 ms. The measured .570 ms gain exceeds the .30–.42 ms estimate. B1 128 fell 13.4440 → 12.8098 ms. B16 32K 86.0246 → 86.0030 ms. Prefill 20.156 → 20.163 s. All 462 full vocabulary comparisons and all three pages exact. No additional math differences. The trial took .0617 h on device, the control and trial .1214 h. Begin the standalone folded unicast test on 0571feef093.
 
 **B1 compact unicast.** 0571feef093 matched the 70c002d4a37 adapter on all 462×200,058 words, page replays and all five decode buckets including restored rows. 32K B1 15.3182 ms (38.55%), gain .438 ms vs .414 expected. Routing and experts fell 5.063 → 4.653 ms. 128 B1 13.0205 ms. B16 32K 86.0223 ms. 32K prefill 20.1604 s. Elapsed .0607 h. The sum of the separately measured savings predicts 14.748 ms at B1 32K, 40.04% DRAM, and 12.386 ms at 128. Test both together now.
+
+### Served B1 transfer comparison
+
+The public evaluation runs and primary sweep use the unchanged serving schedule. For a paired performance test enable the two transfer changes only on the one-row decoder bucket with `INKLING_B1_TRANSFER_PROBE=1`. Leave the launch defaults, multirow traces, prefill and all numeric choices unchanged. The observed 1.01 ms device opportunity predicts about 83 tokens/s at 128 and 68 at 32K if the host gap stays constant. No TTFT benefit expected. Estimated .05 h integration and .28 h to repeat the full TTI suite, 128/128, one-user cold lengths and the accepted sessions. Compare every output in the concurrency suite to the passing 70c002d4a37 generator and HTTP results. The full evaluation recipe and 1M measurements remain tied to the original default.
