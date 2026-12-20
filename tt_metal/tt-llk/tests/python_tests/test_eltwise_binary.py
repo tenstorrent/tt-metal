@@ -3,6 +3,7 @@
 
 import pytest
 import torch
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import (
     get_valid_dest_accumulation_modes,
     get_valid_math_fidelities,
@@ -113,7 +114,7 @@ PER_TILE_RECONFIG_FORMATS = MIXED_INPUT_FORMATS[:2]
 
 
 def fp32_mul_max_ulp(output_format, acc_to_dest, math_fidelity):
-    """ULP budget for a Float16_b x Float32 or Float32 x Float32 multiply.
+    """ULP budget for a Float16_b x Float32 multiply, and a Float32 x Float32 one on Blackhole.
 
     The golden masks each source's mantissa (bf16 or TF32-truncated) per fidelity phase and sums
     the phases in fp32 as Dest does, so one tile's product packed as Float32 is bit-exact. That
@@ -157,6 +158,35 @@ def get_mixed_math_fidelities(formats, mathop):
         get_valid_math_fidelities(formats_B, mathop)
     )
     return [fidelity for fidelity in ALL_MATH_FIDELITIES if fidelity in wanted]
+
+
+# Float32 multiply at LoFi/HiFi2 on Wormhole/Blackhole doubles the Float32 multiply cells of the
+# base and broadcast sweeps, which pushes the PR smoke past its time limit. Those cells run in the
+# nightly-marked twins; the smoke keeps HiFi3/HiFi4.
+FP32_MUL_NIGHTLY_FIDELITIES = (MathFidelity.LoFi, MathFidelity.HiFi2)
+
+
+def get_eltwise_binary_math_fidelities(formats, mathop, *, nightly=False):
+    """The smoke's fidelities, or with nightly=True only the Float32 multiply ones it leaves out."""
+    return [
+        fidelity
+        for fidelity in get_valid_math_fidelities(formats, mathop)
+        if (
+            formats.input_format == DataFormat.Float32
+            and mathop == MathOperation.Elwmul
+            and fidelity in FP32_MUL_NIGHTLY_FIDELITIES
+        )
+        == nightly
+    ]
+
+
+def get_fp32_input_formats(dest_acc):
+    """The base sweep's pairs with a Float32 SrcA, for the nightly Float32 multiply twins."""
+    return [
+        formats
+        for formats in _get_valid_formats(dest_acc)
+        if formats.input_format == DataFormat.Float32
+    ]
 
 
 def get_per_tile_reconfig(formats, math_fidelity):
@@ -427,8 +457,12 @@ def _run_eltwise_binary_test(
     )
     mixed_formats = formats.input_format_B != formats.input_format
     mixed_fp32_srcb = mixed_formats and formats.input_format_B == DataFormat.Float32
+    # Blackhole only for now. Wormhole keeps the default tolerance for Float32 x Float32 until a
+    # Wormhole run across fidelities, acc_to_dest, transpose and broadcast (HiFi4 repeated, for
+    # the HiFi4 + fp32 Dest issue #38306) confirms these budgets there.
     fp32_operands = (
-        formats.input_format == DataFormat.Float32
+        get_chip_architecture() == ChipArchitecture.BLACKHOLE
+        and formats.input_format == DataFormat.Float32
         and formats.input_format_B == DataFormat.Float32
         and formats.output_format in (DataFormat.Float32, DataFormat.Float16_b)
     )
@@ -669,7 +703,9 @@ def _run_eltwise_binary_test(
     unpack_to_dest=[False],
     formats=lambda dest_acc: _get_valid_formats(dest_acc),
     mathop=lambda formats: get_eltwise_binary_math_ops(formats),
-    math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
+    math_fidelity=lambda formats, mathop: get_eltwise_binary_math_fidelities(
+        formats, mathop
+    ),
     transpose_srca=get_eltwise_binary_transpose,
     tile_dimensions=lambda transpose_srca: get_eltwise_binary_tile_dimensions(
         transpose_srca, BroadcastType.None_
@@ -684,6 +720,57 @@ def _run_eltwise_binary_test(
     acc_to_dest=get_eltwise_binary_acc_to_dest,
 )
 def test_eltwise_binary(
+    dest_acc,
+    dest_sync,
+    unpack_to_dest,
+    formats,
+    mathop,
+    math_fidelity,
+    transpose_srca,
+    input_dimensions,
+    tile_dimensions,
+    acc_to_dest,
+):
+    _run_eltwise_binary_test(
+        dest_acc,
+        dest_sync,
+        unpack_to_dest,
+        formats,
+        BroadcastType.None_,
+        mathop,
+        math_fidelity,
+        transpose_srca,
+        input_dimensions,
+        tile_dimensions,
+        acc_to_dest,
+    )
+
+
+# Float32 multiply at LoFi/HiFi2 runs nightly; see FP32_MUL_NIGHTLY_FIDELITIES.
+@pytest.mark.nightly
+@parametrize(
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    dest_sync=[DestSync.Half],
+    unpack_to_dest=[False],
+    formats=get_fp32_input_formats,
+    mathop=[MathOperation.Elwmul],
+    math_fidelity=lambda formats, mathop: get_eltwise_binary_math_fidelities(
+        formats, mathop, nightly=True
+    ),
+    transpose_srca=get_eltwise_binary_transpose,
+    tile_dimensions=lambda transpose_srca: get_eltwise_binary_tile_dimensions(
+        transpose_srca, BroadcastType.None_
+    ),
+    input_dimensions=lambda dest_acc, dest_sync, formats, tile_dimensions: get_eltwise_binary_input_dimensions(
+        dest_acc,
+        dest_sync,
+        formats,
+        tile_dimensions,
+        existing_dimensions=[[256, 32]],
+    ),
+    acc_to_dest=get_eltwise_binary_acc_to_dest,
+)
+def test_eltwise_binary_fp32_mul_low_fidelity(
     dest_acc,
     dest_sync,
     unpack_to_dest,
