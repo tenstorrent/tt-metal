@@ -80,8 +80,10 @@ def all_reduce(t, mem=ttnn.DRAM_MEMORY_CONFIG):
     region: the served decode build threw the static-CB clash on them after the prefill warm-up (compile_all2,
     l1dump), and without the warm-up they land there after the decode build, unchecked. Same two ops, so the
     result is the same; semaphores in L1_SMALL. NEMOCHONK_ALLREDUCE_STOCK=1 restores ttnn.all_reduce."""
+    if _ROWINV and not _AR_STOCK and t.layout == ttnn.TILE_LAYOUT:
+        return _all_reduce_ordered(t, mem)
     if not _AR_STOCK and t.layout == ttnn.TILE_LAYOUT and t.padded_shape[-1] % (32 * 4) == 0 and \
-            (_ROWINV or _ring_rs(t)):
+            _ring_rs(t):
         if AR_SEMS:
             return _all_reduce_sems(t, mem)
         rs = ttnn.reduce_scatter(t, 3, cluster_axis=1, memory_config=mem, topology=ttnn.Topology.Ring,
@@ -90,6 +92,41 @@ def all_reduce(t, mem=ttnn.DRAM_MEMORY_CONFIG):
         ttnn.deallocate(rs)
         return out
     return ttnn.all_reduce(t, cluster_axis=1, memory_config=mem, topology=ttnn.Topology.Ring)
+
+
+def _all_reduce_ordered(t, mem):
+    """Row-invariant all-reduce (NEMOCHONK_PREFILL_ROWINV): every chip gathers the 4 partials (a pure copy) and sums
+    them in chip order 0+1+2+3 in fp32, elementwise, so each element's sum does not depend on T or on where its row
+    sits in the call. The ring reduce-scatter's per-tile reduction order depends on the tile's index in the whole
+    tensor: pbatch_diag6 found block 0's all-reduce output differing (max|d| 0.0625) for bit-identical inputs on
+    every chip, the first batched-vs-per-row divergence. Costs a 4x all-gather instead of reduce-scatter +
+    all-gather (prefill only; decode reduces inside its fused programs)."""
+    D = t.shape[-1]
+    n = _mesh_cols(t)
+    g = ttnn.all_gather(t, 3, cluster_axis=1, memory_config=mem)
+    acc = None
+    for i in range(n):
+        part = ttnn.slice(g, [0, 0, 0, i * D], [t.shape[0], t.shape[1], t.shape[2], (i + 1) * D], memory_config=mem)
+        p32 = ttnn.typecast(part, ttnn.float32) if part.dtype != ttnn.float32 else part
+        if p32 is not part:
+            ttnn.deallocate(part)
+        if acc is None:
+            acc = p32
+        else:
+            nxt = ttnn.add(acc, p32, memory_config=mem)
+            ttnn.deallocate(acc)
+            ttnn.deallocate(p32)
+            acc = nxt
+    ttnn.deallocate(g)
+    if t.dtype != ttnn.float32:
+        out = ttnn.typecast(acc, t.dtype, memory_config=mem)
+        ttnn.deallocate(acc)
+        return out
+    return acc
+
+
+def _mesh_cols(t):
+    return t.device().shape[1]
 
 
 _AR_STOCK = os.environ.get("NEMOCHONK_ALLREDUCE_STOCK", "0") == "1"
@@ -140,8 +177,8 @@ def _all_reduce_sems(t, mem):
     ttnn.deallocate(rs)
     return out
 # NEMOCHONK_PREFILL_ROWINV=1 (opt-in): prefill results per token independent of how many tokens share the call (batched
-# rows == rows one by one): the ring reduce-scatter at every size (the direct one-shot program below 512 KB per chip
-# sums the chips in another order), and the token-wise matmuls on configs whose K blocking does not depend on T
+# rows == rows one by one): the all-reduce as gather + fixed-order fp32 sum (_all_reduce_ordered; the ring
+# reduce-scatter at every size was not enough, pbatch_diag6), and the token-wise matmuls on configs whose K blocking does not depend on T
 # (glue.pinned_linear). prefill_batch_diag: without it block 0's FFN input already differs by bf16 rounding (from the
 # all-reduce), which MoE routing then amplifies (KL up to 6.7e-3, a greedy flip).
 _ROWINV = os.environ.get("NEMOCHONK_PREFILL_ROWINV", "0") != "0"
