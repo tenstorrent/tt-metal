@@ -225,8 +225,7 @@ def test_in_memory_dataloader_epoch_property():
     assert loader.epoch == 0
     next(it)
     assert loader.epoch == 0  # still epoch 0 on the last batch before exhaustion
-    with pytest.raises(StopIteration):
-        next(it)
+    assert next(it, None) is None
     assert loader.epoch == 1
 
     restored = InMemoryDataloader(_sft_examples(4), lambda x: x, batch_size=2, shuffle=False)

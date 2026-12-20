@@ -78,12 +78,7 @@ class _FakeTensor:
 
 
 class _StubModel(AbstractModuleBase):
-    def __init__(self) -> None:
-        super().__init__()
-        self.modes_seen: list[RunMode] = []
-
     def forward(self, input_ids, attention_mask):
-        self.modes_seen.append(self.get_run_mode())
         return input_ids
 
 
@@ -294,7 +289,9 @@ def test_progress_bar_report_runs_strictly_before_on_eval_end(tmp_path, monkeypa
     assert order == [("postfix", "4.5000"), ("on_eval_end", 2)]
 
 
-def test_eval_loss_weighting_custom_loss_bf16_mask_cancellation_and_edge_cases(tmp_path, monkeypatch, caplog):
+def test_eval_loss_weighting_custom_loss_bf16_mask_cancellation_and_edge_cases(
+    tmp_path, monkeypatch, caplog, expect_error
+):
     # 1) Custom compute_loss_func bypasses batch.loss_mask: variable-length padded causal-LM batches (whose unused
     #    loss_mask has different nonzero counts) are weighted by input_ids positions, unused zero masks are NOT dropped,
     #    and Batch(input_ids=None, loss_mask=None) does not crash.
@@ -337,9 +334,6 @@ def test_eval_loss_weighting_custom_loss_bf16_mask_cancellation_and_edge_cases(t
             m[0, 0, :scored, 0] = w
         return m
 
-    class _DefaultLossStubTrainer(SFTTrainer):
-        """Exercises _eval / _eval_batch_contribution and _compute_loss mask check without device kernels."""
-
     def _run_default_eval(eval_batches, losses_by_idx, *, train_batches=None, max_steps=0, **cfg_flags):
         monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *a, **k: None)
         monkeypatch.setattr(ttml, "sync_gradients", lambda *a, **k: None)
@@ -362,7 +356,7 @@ def test_eval_loss_weighting_custom_loss_bf16_mask_cancellation_and_edge_cases(t
         monkeypatch.setattr(
             _FakeTensor, "__mul__", lambda self, other: self.to_numpy() * other.to_numpy(), raising=False
         )
-        trainer = _DefaultLossStubTrainer(
+        trainer = SFTTrainer(
             model,
             train_batches or [_stub_batch(seq=4, mask=np.ones((1, 1, 4, 1), dtype=np.float32))],
             eval_batches,
@@ -393,32 +387,104 @@ def test_eval_loss_weighting_custom_loss_bf16_mask_cancellation_and_edge_cases(t
     )
     assert val[0] == pytest.approx((29 * 1.0 + 3 * 5.0) / 32, rel=1e-6)
 
-    # 2b) Empty and all-masked eval dataloaders return NaN.
+    # 2b) Empty and all-masked eval dataloaders return NaN; negative / mixed-sign masks raise ValueError.
     assert math.isnan(_run_default_eval([], [], eval_on_end=True)[0])
     assert math.isnan(_run_default_eval([b1], [np.zeros((1, 1, 32, 1), dtype=np.float32)], eval_on_end=True)[0])
+    signed_mask = np.array([1.0, -2.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 4, 1)
+    with expect_error(ValueError, "non-negative loss_mask"):
+        _run_default_eval(
+            [_stub_batch(seq=4, mask=signed_mask)],
+            [np.array([10.0, 1.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 4, 1)],
+            eval_on_end=True,
+        )
 
-    # 2c) loss_mask=None weights by np.prod(input_ids.shape()).
+    # 2c) loss_mask=None weights by np.prod(input_ids.shape()), and non-callable .shape (e.g. np.ndarray) works too.
     no_mask_eval = [_stub_batch(seq=8, batch_size=2), _stub_batch(seq=8, batch_size=1)]
     val = _run_default_eval(
         no_mask_eval,
         [np.full((2, 1, 8, 1), 1.0, dtype=np.float32), np.full((1, 1, 8, 1), 4.0, dtype=np.float32)],
         eval_on_end=True,
     )
-    # _FakeTensor.__mul__ isn't invoked when loss_mask is None; verify _eval_batch_contribution directly as well.
     assert val[0] == pytest.approx((16 * 1.0 + 8 * 4.0) / 24, rel=1e-6)
+    assert SFTTrainer._tensor_num_elements(np.zeros((2, 1, 1, 32), dtype=np.uint32)) == 64
 
-    # 2d) eval_on_start with all-masked eval batch does NOT warn on eval, and still warns on broken train batch.
-    bad_train = [_stub_batch(seq=4, mask=np.full((1, 1, 4, 1), 0.25, dtype=np.float32))]
+    # 2d) eval_on_start with all-masked eval batch does NOT warn on eval, an all-zero training batch leaves
+    #     _mask_validated unset so the next nonzero broken training batch warns once, and a negative-sum training
+    #     batch warns once and latches _mask_validated so step 2 does not re-sync.
+    all_zero_train = _stub_batch(seq=4, mask=np.zeros((1, 1, 4, 1), dtype=np.float32))
+    bad_train = _stub_batch(seq=4, mask=np.full((1, 1, 4, 1), 0.25, dtype=np.float32))
+    caplog.clear()
     with caplog.at_level(logging.WARNING, logger="ttml.trainers.sft_trainer"):
         _run_default_eval(
             [b1],
-            [np.zeros((1, 1, 32, 1), dtype=np.float32), np.ones((1, 1, 4, 1), dtype=np.float32)],
-            train_batches=bad_train,
-            max_steps=1,
+            [
+                np.zeros((1, 1, 32, 1), dtype=np.float32),
+                np.ones((1, 1, 4, 1), dtype=np.float32),
+                np.ones((1, 1, 4, 1), dtype=np.float32),
+            ],
+            train_batches=[all_zero_train, bad_train],
+            max_steps=2,
             eval_on_start=True,
         )
     mask_warns = [r.getMessage() for r in caplog.records if "loss_mask sum" in r.getMessage()]
     assert len(mask_warns) == 1 and "1.00" in mask_warns[0]
+
+    neg_calls = []
+
+    class _CountingMask(_FakeTensor):
+        def to_numpy(self, dtype=None, composer=None) -> np.ndarray:
+            neg_calls.append(1)
+            return super().to_numpy(dtype, composer)
+
+    neg_train = Batch(
+        input_ids=_FakeTensor(np.ones((1, 1, 1, 4), dtype=np.float32)),
+        labels=_FakeTensor(np.zeros((1, 4), dtype=np.float32)),
+        loss_mask=_CountingMask(np.full((1, 1, 4, 1), -1.0, dtype=np.float32)),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="ttml.trainers.sft_trainer"):
+        _run_default_eval(
+            [],
+            [np.ones((1, 1, 4, 1), dtype=np.float32), np.ones((1, 1, 4, 1), dtype=np.float32)],
+            train_batches=[neg_train, neg_train],
+            max_steps=2,
+        )
+    neg_warns = [r.getMessage() for r in caplog.records if "loss_mask sum" in r.getMessage()]
+    assert len(neg_warns) == 1 and "-4.00" in neg_warns[0]
+    # 1 validation call on step 1 + 2 __mul__ calls (one per step), NOT 2 validation calls.
+    assert len(neg_calls) == 3
+
+    # 2e) Multi-device Sharding.from_tensor branch: uses global_shape (DDP) and gather() (no TP duplication).
+    class _FakeAutogradTensor:
+        def __init__(self, global_shape: tuple[int, ...], gathered: np.ndarray) -> None:
+            self._global_shape = global_shape
+            self._gathered = gathered
+
+    class _FakeSharding:
+        @staticmethod
+        def from_tensor(t: _FakeAutogradTensor):
+            return type(
+                "_S",
+                (),
+                {"global_shape": t._global_shape, "gather": staticmethod(lambda x: x._gathered)},
+            )()
+
+    monkeypatch.setattr(ttml.autograd, "Tensor", _FakeAutogradTensor)
+    monkeypatch.setattr(ttml, "Sharding", _FakeSharding)
+    stub = object.__new__(SFTTrainer)
+    stub._compute_loss_override = None
+    stub._loss_composer = None
+    gathered_mask = _bf16_sft_mask(32, 29)  # logical global mask (TP replicas dropped by Sharding.gather)
+    sharded_batch = Batch(
+        input_ids=_FakeAutogradTensor((4, 1, 1, 32), np.zeros((4, 1, 1, 32))),
+        labels=None,
+        loss_mask=_FakeAutogradTensor((1, 1, 32, 1), gathered_mask),
+    )
+    assert SFTTrainer._tensor_num_elements(sharded_batch.input_ids) == 128
+    # batch_loss on default path with bf16 weight w=1.1015625 and true CE=2.0: (29 * 2.0 * 1.1015625) / 32
+    raw_batch_loss = float((29 * 2.0 * gathered_mask[0, 0, 0, 0]) / 32)
+    weighted_sum, n_tok = stub._eval_batch_contribution(sharded_batch, raw_batch_loss)
+    assert n_tok == 29 and weighted_sum == pytest.approx(29 * 2.0, rel=1e-6)
 
 
 def test_failed_eval_restores_train_mode_resets_graph_and_preserves_eval_dataloader_state(
@@ -636,10 +702,11 @@ def test_device_validation_loss_is_the_mean_over_scored_tokens_however_batched(t
     low, high = validate([learned], 1), validate([unseen], 1)
     by_token, by_example = (29 * low + 3 * high) / 32, (low + high) / 2
     assert by_example - by_token > 0.1 * by_token, "premise: the two examples weigh differently"
-    # Same batch_size=1 runs identical BF16 kernels per example -> exact float64 combination.
+    # Same batch_size=1 runs identical BF16 kernels per example -> exact float64 combination (whereas unweighted
+    # batch averaging gives by_example, >400% off: ~3.24 vs ~0.61).
     assert validate([learned, unseen], 1) == pytest.approx(by_token, rel=1e-6), "two batches of one"
-    # Batching B=1 vs B=2 changes BF16 matmul/softmax tiling & reduction order (~0.5–1.5% on BF16 logits),
-    # while unweighted batch mean differs by >400% (3.24 vs 0.61); rel=2e-2 bounds BF16 batching drift.
+    # Batching B=1 vs B=2 changes BF16 matmul/softmax tiling and 64-vs-32 unary.mean reduction order (~0.5–1.5%
+    # drift); rel=2e-2 bounds BF16 batching drift (for short_last below, unweighted batch mean is ~218% off).
     assert validate([learned, unseen], 2) == pytest.approx(by_token, rel=2e-2), "one batch of two"
     short_last = (29 * low + 6 * high) / 35
     assert validate([unseen, learned, unseen], 2) == pytest.approx(short_last, rel=2e-2), "a short last batch"
