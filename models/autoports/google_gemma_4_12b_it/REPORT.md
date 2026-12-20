@@ -1,4 +1,4 @@
-Status: current item: REPORT final pass (cost, versions, summary) | started: 2026-12-20T11:00Z | next item: none (budget ends ~14:05Z) | decode DRAM util: 94% (b1, 32K: 28.22 ms/step, floor 26.41 ms)
+Status: current item: MRCR to 20 per bin (100; resuming the 50) on release commit 9e3b32d36df | started: 2026-12-20T11:54Z | next item: REPORT final pass (cost) before the budget ends ~14:05Z | decode DRAM util: 94% (b1, 32K: 28.22 ms/step, floor 26.41 ms)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
