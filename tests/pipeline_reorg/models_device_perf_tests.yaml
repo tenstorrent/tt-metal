@@ -1,45 +1,16 @@
-- name: LLK util BH QB2 round 2 Qwen3.6-35B
+- name: LLK util WH Galaxy ttt_compat
   cmd: |
-    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000 ARM_TIMEOUT=2400 HF_HOME=/mnt/MLPerf/huggingface 
-    MESH_DEVICE=P150x4 QWEN36_CAPACITY_TEST_BMAX=1 QWEN36_CAPACITY_TEST_TRIALS=1 QWEN36_CAPACITY_TEST_ITERS=1 QWEN36_CAPACITY_TEST_WARMUP=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 HF_MODEL=Qwen/Qwen3.6-35B-A3B TT_CACHE_PATH=$PWD/generated/ttcache/Qwen3.6-35B-A3B ./llk_util_run.sh bh-qb2-qwen36-35b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 2300 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py::test_decode_capacity_width1_traced"
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000 ARM_TIMEOUT=2400 HF_HOME=/mnt/MLPerf/huggingface
+    MESH_DEVICE=TG HF_MODEL=meta-llama/Llama-3.1-8B-Instruct TT_CACHE_PATH=$PWD/generated/ttcache/Llama-3.1-8B-Instruct ./llk_util_run.sh wh-galaxy-llama31-8b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-llama3_8b-2-131072-2-10-1-1-False"
+    MESH_DEVICE=TG HF_MODEL=Qwen/Qwen3-32B TT_CACHE_PATH=$PWD/generated/ttcache/Qwen3-32B ./llk_util_run.sh wh-galaxy-qwen3-32b-ttt -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-qwen3_32b-2-32768-2-10-1-1-False"
+    MESH_DEVICE=TG HF_MODEL=Qwen/QwQ-32B TT_CACHE_PATH=$PWD/generated/ttcache/QwQ-32B ./llk_util_run.sh wh-galaxy-qwq-32b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-qwen3_32b-2-32768-2-10-1-1-False"
+    MESH_DEVICE=TG HF_MODEL=Qwen/Qwen2.5-72B-Instruct TT_CACHE_PATH=$PWD/generated/ttcache/Qwen2.5-72B-Instruct ./llk_util_run.sh wh-galaxy-qwen25-72b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-qwen3_32b-2-32768-2-10-1-1-False"
+    MESH_DEVICE=TG HF_MODEL=Qwen/Qwen2.5-VL-7B-Instruct TT_CACHE_PATH=$PWD/generated/ttcache/Qwen2.5-VL-7B-Instruct ./llk_util_run.sh wh-galaxy-qwen25vl-7b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-llama3_8b-2-32768-2-10-1-1-False"
     ls -R generated/test_reports/llk_util | head -100
   model: llk-util
   skus:
-    bh_quietbox_2:
-      timeout: 150
-  owner_id: U08GELBB1AP
-  team: models
-  budget_type: device_perf
-
-- name: LLK util BH QB2 round 2 tt-transformers demos
-  cmd: |
-    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000 ARM_TIMEOUT=2400 HF_HOME=/mnt/MLPerf/huggingface 
-    export MESH_DEVICE=P300x2 TT_MESH_GRAPH_DESC_PATH=$PWD/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto EXTRA_MODELS_DIR=$PWD/models/demos TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0
-    uv pip install --no-deps -r models/demos/muse_glimmer_30b_qb2/requirements.txt > /dev/null 2>&1 || pip install --no-deps -r models/demos/muse_glimmer_30b_qb2/requirements.txt > /dev/null 2>&1 || true
-    ./llk_util_run.sh bh-qb2-muse-glimmer-30b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 2300 models/demos/muse_glimmer_30b_qb2/tests/test_vllm_adapter.py::test_adapter_resident_decode_matches_reload"
-    uv pip install --no-deps -r models/demos/k2_horizon_7b_qb2/requirements.txt > /dev/null 2>&1 || true
-    python -m models.demos.k2_horizon_7b_qb2.tt.accurate_attention.build > /dev/null 2>&1 || true
-    ./llk_util_run.sh bh-qb2-k2-horizon-7b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 2300 models/demos/k2_horizon_7b_qb2/tests/test_decoder.py -k 256-optimized_full_model"
-    uv pip install --no-deps -r models/autoports/aleph_alpha_kolibri_1_bf16/requirements.txt > /dev/null 2>&1 || true
-    ./llk_util_run.sh bh-qb2-kolibri-1 -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 2300 models/autoports/aleph_alpha_kolibri_1_bf16/tests/test_vllm_adapter.py::test_adapter_resident_decode_matches_reload"
-    ls -R generated/test_reports/llk_util | head -100
-  model: llk-util
-  skus:
-    bh_quietbox_2:
-      timeout: 150
-  owner_id: U08GELBB1AP
-  team: models
-  budget_type: device_perf
-
-- name: LLK util WH N150 round 2 Mistral
-  cmd: |
-    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000 ARM_TIMEOUT=2400 HF_HOME=/mnt/MLPerf/huggingface 
-    CI=false HF_MODEL=mistralai/Mistral-7B-Instruct-v0.3 TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/mistralai/Mistral-7B-Instruct-v0.3 ./llk_util_run.sh wh-single-mistral-7b -- "pytest --timeout 1300 models/ttt_compat/tests/test_device_perf.py -k decode-llama3_8b-2-32768-2-10-1-1-False"
-    ls -R generated/test_reports/llk_util | head -100
-  model: llk-util
-  skus:
-    wh_n150:
-      timeout: 90
+    wh_galaxy_perf:
+      timeout: 240
   owner_id: U08GELBB1AP
   team: models
   budget_type: device_perf
