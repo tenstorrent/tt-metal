@@ -146,6 +146,18 @@ void kernel_main() {
         pace.set(b + 1);  // (GCB8 A/B hook PIPE_PACEPOST: the paced gather's count behind the ack, off its path)
 #endif
     }
+#ifdef AMM_PIPE_HOLD
+    // (GCB9 A/B hook PIPE_HOLD=h / PIPE_HOLDR=h: the layer's last ack held h cycles per ring position (ring index, or
+    // R - 1 - it): the producer's layer-end barriers released in ring order, timing only)
+    {
+        const uint32_t ri = get_arg_val<uint32_t>(1) / get_compile_time_arg_val(9);
+#ifdef AMM_PIPE_HOLD_REV
+        riscv_wait((AMM_PIPE_HOLD_REV - 1 - ri) * AMM_PIPE_HOLD);
+#else
+        riscv_wait(ri * AMM_PIPE_HOLD);
+#endif
+    }
+#endif
     if (acked < NB) {
         pipe.pop_front(NB - acked, noc);
     }
