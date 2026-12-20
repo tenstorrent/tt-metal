@@ -163,14 +163,19 @@ Projection workers alternate between two four-tile FP32 DEST halves. They split
 the matmul at the existing partner boundary, retaining the full weight row stride.
 Between groups, PACK normalizes the previous step's output one tile at a time.
 Each half holds both row sums in one tile, two partials and the shared output.
-The second matmul can start while PACK finishes the last tile. The workers
-publish both projection groups together, so the exchange still sees a single step.
-Dedicated output workers use full DEST.
+The second matmul can start while PACK finishes the last tile. Normally the worker
+publishes the partner's partials after both groups finish. On the last step of the last
+block, each partner projects the columns needed by its peer first. The reader can then
+exchange those partials while compute finishes the previous output and projects the
+local columns. Each dot product still accumulates in the same K order.
+Dedicated output workers use full DEST and retain their usual column order.
 
 Each pair exchanges partials through two alternating receive slots. Before sending step
 `g`, the reader has received step `g-1` from its partner. The partner consumed `g-2`
-before publishing `g-1`, so its slot for `g` is free. The writer signals the reader
-when the sum is ready. Only the reader sends partials and publishes received tiles.
+before publishing `g-1`, so its slot for `g` is free. Only the final exchange may
+publish before consuming the previous output, since no future exchange needs that
+slot. The writer signals the reader when the sum is ready. Only the reader sends
+partials and publishes received tiles.
 
 Only the folded two-block ring uses dedicated output workers. The first worker row hosts
 four ports and five output workers. Each output worker finishes column zero and the
