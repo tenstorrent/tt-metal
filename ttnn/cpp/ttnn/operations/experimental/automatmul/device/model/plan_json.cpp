@@ -193,7 +193,8 @@ void fields(BandsVariant& v, F&& fn) {
 
 template <class F>
 void fields(PlanC& p, F&& fn) {
-    auto& [mode, t_us, tile_h, Mt, blocks, P, cs, ks, variant, chunks, cfg1d, terms] = p;
+    auto& [mode, t_us, t_bands, tile_h, Mt, blocks, P, cs, ks, variant, chunks, cfg1d, terms] = p;
+    (void)t_bands;  // TINY12: planning only (the BANDS-vs-BANDS price), not part of a stored plan
     fn("mode", mode);
     fn("t_us", t_us);
     fn("tile_h", tile_h);
