@@ -107,6 +107,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE))
                     {
                         // transpose_tile: one DEST loan per tile, holding that tile's unpack and dummy SrcB valid.
+                        if constexpr (TRANSPOSE_REINIT != 0)
+                        {
+                            // transpose_init per DEST section (convert_to_hwc.cpp): its unpack half.
+                            ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_A, l1_addr_16B, formats.unpack_A_src);
+                            _llk_unpack_unary_operand_to_dest_init_(bfd_unpack);
+                        }
                         for (std::uint32_t i = 0; i < tiles_in_block; ++i)
                         {
                             _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
@@ -169,6 +175,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel;
 
+static_assert(TRANSPOSE_REINIT <= 2 && (TRANSPOSE_REINIT == 0 || (unpack_to_dest && MATH_TRANSPOSE_FACES && !TRANSPOSE_BLOCK)), "TRANSPOSE_REINIT models transpose_tile on 32-bit Dest");
+
 template <bool sync_dest>
 inline void run_datacopy_transpose_loop(
     const DataFormat math_format,
@@ -210,6 +218,21 @@ inline void run_datacopy_transpose_loop(
             if constexpr (!(unpack_to_dest && MATH_TRANSPOSE_FACES))
             {
                 // Int32/Float32 transpose dest requires non-default SrcA/SrcB format settings
+                _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, is_fp32_dest_acc_en>(math_format, math_format);
+                _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
+            }
+            else if constexpr (TRANSPOSE_REINIT != 0)
+            {
+                // transpose_init per DEST section (convert_to_hwc.cpp); mode 2 first runs another op's ALU init on odd sections.
+                if constexpr (TRANSPOSE_REINIT == 2)
+                {
+                    if (block & 1)
+                    {
+                        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
+                    }
+                }
+                // The unpack-to-dest datacopy init of transpose_init.
+                _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
                 _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, is_fp32_dest_acc_en>(math_format, math_format);
                 _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
             }

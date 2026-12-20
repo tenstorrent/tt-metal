@@ -70,6 +70,16 @@ class TRANSPOSE_BLOCK(TemplateParameter):
         return f"constexpr bool TRANSPOSE_BLOCK = {str(self.transpose_block).lower()};"
 
 
+@dataclass
+class TRANSPOSE_REINIT(TemplateParameter):
+    """transpose_init per DEST section (1), or with another op's ALU init before it on odd sections (2)."""
+
+    transpose_reinit: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint32_t TRANSPOSE_REINIT = {self.transpose_reinit};"
+
+
 def generate_qsr_transpose_dest_combinations(
     formats_list: List[FormatConfig],
     *,
@@ -242,6 +252,7 @@ def run_transpose_dest(
     is_perf=False,
     perf_report=None,
     transpose_block=False,
+    transpose_reinit=0,
 ):
     data_copy_type = DataCopyType.A2D
     tile_rows, tile_cols = TILE_DIMENSIONS
@@ -348,6 +359,7 @@ def run_transpose_dest(
             DEST_SYNC(dest_sync),
             MATH_TRANSPOSE_FACES(math_transpose_faces),
             TRANSPOSE_BLOCK(transpose_block),
+            TRANSPOSE_REINIT(transpose_reinit),
         ],
         "runtimes": [
             generate_input_dim(input_dimensions, input_dimensions),
@@ -535,4 +547,76 @@ def test_transpose_dest_block_int_quasar(
         run_types,
         loop_factor,
         transpose_block=True,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        TRANSPOSE_DEST_FLAT_NAMES,
+        [
+            combo
+            for combo in ALL_TRANSPOSE_DEST_BLOCK_COMBINATIONS
+            if not combo[0].input_format.is_integer()
+        ],
+    ),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+    transpose_reinit=[1, 2],
+)
+def test_transpose_dest_reinit_float_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+    transpose_reinit,
+):
+    run_transpose_dest(
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+        transpose_reinit=transpose_reinit,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        TRANSPOSE_DEST_FLAT_NAMES,
+        [
+            combo
+            for combo in ALL_TRANSPOSE_DEST_BLOCK_COMBINATIONS
+            if combo[0].input_format.is_integer()
+        ],
+    ),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+    transpose_reinit=[1, 2],
+)
+def test_transpose_dest_reinit_int_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+    transpose_reinit,
+):
+    run_transpose_dest(
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+        transpose_reinit=transpose_reinit,
     )

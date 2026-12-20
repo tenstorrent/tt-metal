@@ -3668,7 +3668,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_topk_xl_quasar": "perf_topk_xl_quasar"},
     },
     "perf_transpose_dest_quasar": {
-        "version": 7,
+        "version": 8,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -3705,6 +3705,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "output_num_tiles_in_block",
             "tile_cnt",
             "transpose_block",
+            "transpose_reinit",
             "unpack_to_dest",
             "unpacker_engine_sel",
         ],

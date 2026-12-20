@@ -36,6 +36,7 @@ def _run_perf_transpose_dest(
     loop_factor,
     is_perf,
     transpose_block=False,
+    transpose_reinit=0,
 ):
     run_transpose_dest(
         formats,
@@ -48,6 +49,7 @@ def _run_perf_transpose_dest(
         is_perf=is_perf,
         perf_report=perf_report,
         transpose_block=transpose_block,
+        transpose_reinit=transpose_reinit,
     )
 
 
@@ -192,4 +194,84 @@ def test_perf_transpose_dest_block_int_quasar(
         loop_factor,
         is_perf,
         transpose_block=True,
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        TRANSPOSE_DEST_FLAT_NAMES,
+        [
+            combo
+            for combo in PERF_TRANSPOSE_DEST_BLOCK_COMBINATIONS
+            if not combo[0].input_format.is_integer()
+        ],
+    ),
+    run_types=PERF_RUN_TYPES_QUASAR,
+    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
+    is_perf=[True],
+)
+def test_perf_transpose_dest_reinit_float_quasar(
+    perf_report,
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _run_perf_transpose_dest(
+        perf_report,
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+        is_perf,
+        transpose_reinit=1,
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        TRANSPOSE_DEST_FLAT_NAMES,
+        [
+            combo
+            for combo in PERF_TRANSPOSE_DEST_BLOCK_COMBINATIONS
+            if combo[0].input_format.is_integer()
+        ],
+    ),
+    run_types=PERF_RUN_TYPES_QUASAR,
+    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
+    is_perf=[True],
+)
+def test_perf_transpose_dest_reinit_int_quasar(
+    perf_report,
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _run_perf_transpose_dest(
+        perf_report,
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+        is_perf,
+        transpose_reinit=1,
     )
