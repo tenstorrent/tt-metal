@@ -281,6 +281,42 @@ def _check_accuracy(case, device, layout=None):
     op.close()
 
 
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+def test_flat_expert_narrow_arena(device):
+    """An eight-tile BF16 segment needs only the standalone row buffer, even with BFP8 compute tiles."""
+    _skip_unless_supported(device)
+    budget = 500_000
+    plan = weights_py.moe_block_utils.flat_routed_expert_plan(
+        device, 1280, 2048, 8, 64, 256, pin=1, layout=weights_py.flat_layout(arena_bytes=budget)
+    )
+    assert plan.as_dict()["arena_bytes"] <= budget
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+def test_flat_expert_indexed_stripes(device):
+    """One super-block per row group. Exercise zero, one and two active helpers on the same program."""
+    _skip_unless_supported(device)
+    H, I, NG = 1024, 2048, 64
+    weights = cases.weight_sets(H, I)
+    op = weights_py.FlatRoutedExpert(device, [weights], m=256, H=H, I=I, gids=[list(range(len(weights)))], n_global=NG)
+    x = torch.randn(64, H, generator=torch.Generator().manual_seed(7))
+    regions = torch.zeros(1, NG, dtype=torch.int32)
+    regions[0, 1] = 32
+    offsets = _rm(regions, ttnn.uint32, device)
+    striped = _rm(x.flip(0).reshape(-1, H // 2), ttnn.bfloat16, device)
+    index = _rm(torch.arange(63, -1, -1, dtype=torch.int32).reshape(1, -1), ttnn.uint32, device)
+    counts = torch.zeros(1, NG, dtype=torch.int32)
+    for active in range(3):
+        counts[0, :active] = 1
+        routing = _rm(counts, ttnn.uint32, device)
+        actual = ttnn.to_torch(op(striped, routing, offsets, token_index=index, x_pages_per_row=2))
+        if active:
+            expected = ttnn.to_torch(op(_rm(x, ttnn.bfloat16, device), routing, offsets))
+            # Only the first row of each active expert is defined.
+            assert torch.equal(actual[::32][:active], expected[::32][:active])
+
+
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
 def test_flat_expert_short_x_ring(device):
