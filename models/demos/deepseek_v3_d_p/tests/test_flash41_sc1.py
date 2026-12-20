@@ -455,3 +455,93 @@ def test_stage_probes(mesh_device, trace, monkeypatch):
         _memory(mesh_device, "probes")
     finally:
         runtime.release_trace()
+
+
+def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error):
+    """Check both slots after each call, including decoder-owned pages on every chip."""
+    from dataclasses import replace
+
+    if not trace:
+        pytest.skip("This check runs both modes on one loaded stage, starting with trace")
+    runtime, cache, ids, _ = _prepare(mesh_device, trace, monkeypatch)
+    reader = _Reader(cache, tmp_path)
+    sink = _Sink()
+    runtime.set_layer_completion_sink(sink)
+
+    def decoder():
+        # Unpublished decoder pages need not be initialized or agree across chips.
+        # Compare each location to its own initial contents.
+        h = hashlib.sha256()
+        for slot in range(2):
+            for layer in range(20, 40):
+                for pos in range(0, 128, 32):
+                    loc = reader.table.lookup(layer, pos, slot, 0)
+                    nodes = reader.table.get_device_group(loc.device_group_index).fabric_node_ids
+                    assert len(nodes) == 32
+                    for node in nodes:
+                        device = reader.devices[f"{int(node.mesh_id)}:{int(node.chip_id)}"]
+                        h.update(
+                            bytes(ttnn.experimental.disaggregation.read_dram_umd(device, loc.noc_addr, loc.size_bytes))
+                        )
+        return h.digest()
+
+    def published(slot, end):
+        h = hashlib.sha256()
+        for cid, records in enumerate(RECORDS):
+            for layer in records.layers:
+                if records.snapshot and layer >= 20:
+                    continue
+                for page in reader.read(cid, layer, slot, 0, 128 if records.snapshot else end):
+                    h.update(page)
+        return h.digest()
+
+    calls = [
+        (0, 0, 32),
+        (1, 0, 5120),
+        (0, 32, 79),
+        (1, 5120, 5121),
+        (0, 32, 80),
+        (1, 0, 640),
+        (0, 64, 705),
+        (1, 640, 1280),
+    ]
+    prompts = [ids, ids.flip(0)]
+    reference = []
+    try:
+        protected = decoder()
+        for mode in ("trace", "eager"):
+            ends = {}
+            previous = {}
+            for i, (slot, a, b) in enumerate(calls):
+                payload = _payload(mesh_device, prompts[slot], slot, a, b)
+                _send(runtime, cache, sink, i, payload)
+                ends[slot] = b // 64 * 64
+                actual = {s: published(s, end) for s, end in ends.items()}
+                assert decoder() == protected, f"Decoder snapshot changed at {mode} request {i}"
+                for s in previous:
+                    if s != slot:
+                        assert previous[s] == actual[s], f"Inactive slot {s} changed at {mode} request {i}"
+                if mode == "trace":
+                    reference.append(actual)
+                else:
+                    assert reference[i] == actual, f"Mode mismatch at request {i}"
+                previous = actual
+                print(f"[SC1] {mode} isolation request {i} slot {slot} [{a},{b}) matched", flush=True)
+            sink.events.clear()
+            for bad_slot, start, stop, reason in (
+                (2, 0, 64, "slot out of range"),
+                (0, 1, 33, "start must be a multiple"),
+                (0, 32, 32, "non-empty chunk"),
+                (0, 0, 5121, "more than one"),
+                (0, 56352, 56384, "exceeds the per-user cache"),
+            ):
+                with expect_error(ValueError, reason):
+                    runtime.prefill_chunk(payload[1], cache, slot_id=bad_slot, actual_start=start, actual_end=stop)
+            assert not sink.events and cache.state.ends == [ends[0], ends[1]]
+            assert decoder() == protected and previous == {s: published(s, end) for s, end in ends.items()}
+            print(f"[SC1] {mode} refused five bad requests without changes", flush=True)
+            if mode == "trace":
+                runtime.release_trace()
+                runtime.config = replace(runtime.config, use_trace=False)
+    finally:
+        runtime.release_trace()
