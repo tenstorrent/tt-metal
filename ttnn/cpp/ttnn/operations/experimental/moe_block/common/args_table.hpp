@@ -55,6 +55,7 @@
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/workload/program.hpp>
@@ -154,9 +155,9 @@ struct ProgramAddresses {
         uint32_t source = 0;
         uint32_t offset = 0;
     };
-    // a CB on the arena: its index in the descriptor (= in the program's circular_buffers()), its offset there
+    // The handle belongs to this cached program. Only the arena base can change between launches.
     struct ArenaCb {
-        uint32_t index = 0;
+        tt::tt_metal::CBHandle handle = 0;
         uint32_t offset = 0;
     };
     std::shared_ptr<const void> tables;  // the DRAM tables, kept as long as the cached program
@@ -176,7 +177,9 @@ std::vector<ProgramAddresses::TableKernel> table_kernels(
 // Every CB of desc backed by a buffer: TT_FATAL unless that buffer is `arena` (nullptr: no CB may have a buffer), and
 // TT_FATAL if a kernel still has buffer bindings (nothing would rewrite them).
 std::vector<ProgramAddresses::ArenaCb> arena_backed_cbs(
-    const tt::tt_metal::ProgramDescriptor& desc, const tt::tt_metal::Buffer* arena);
+    const tt::tt_metal::Program& program,
+    const tt::tt_metal::ProgramDescriptor& desc,
+    const tt::tt_metal::Buffer* arena);
 
 // A cache hit (or the first launch of a program whose descriptor holds offsets): writes this call's source addresses
 // and block addresses into every table kernel's common args, every AddressArg, and re-points every arena CB.
