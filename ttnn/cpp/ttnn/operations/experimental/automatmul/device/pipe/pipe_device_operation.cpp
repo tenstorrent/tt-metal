@@ -392,6 +392,15 @@ ProgramDescriptor build_descriptor(
     if (p.in1_rko) {  // GCB8: the layer published in arrival order, then the ring's rest and this core's wrap
         k1.defines.emplace_back("AMM_PIPE_RKO", std::to_string(s.ring_blocks - s.NB));
     }
+    if (s.form == PipeForm::Gather && !s.ring_order && !p.in1_rko) {
+        // GCB9 A/B hooks PIPE_HOLD=h / PIPE_HOLDR=h (timing only): the layer's last ack held h cycles per ring position
+        if (const auto hd = debug::get("PIPE_HOLD"); hd.has_value()) {
+            k1.defines.emplace_back("AMM_PIPE_HOLD", *hd);
+        } else if (const auto hr = debug::get("PIPE_HOLDR"); hr.has_value()) {
+            k1.defines.emplace_back("AMM_PIPE_HOLD", *hr);
+            k1.defines.emplace_back("AMM_PIPE_HOLD_REV", std::to_string(s.R));
+        }
+    }
     if (!s.out_sharded) {
         k1.defines.emplace_back("AMM_PIPE_OUT_IL", "1");
         if (s.untilize) {
