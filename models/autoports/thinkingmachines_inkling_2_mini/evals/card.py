@@ -95,6 +95,9 @@ def main(argv):
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=SUITES)
+    parser.add_argument(
+        "--arc-low", action="store_true", help="Run the ARC completion control with low effort and an 8,192-token cap."
+    )
     parser.add_argument("--dataset-path", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--upstream", required=True)
@@ -104,11 +107,16 @@ def main(argv):
     parser.set_defaults(docker_storage=None, timeout_s=5400)
     args = parser.parse_args(argv)
     module, count, percent, cap, concurrency, binary = SUITES[args.suite]
+    if args.arc_low and module != "arc":
+        parser.error("--arc-low requires an ARC suite")
     benchmark = importlib.import_module(module)
     tasks = [task for task in benchmark.prepare(args.dataset_path) if task["suite"] == args.suite]
     if len(tasks) != count or len({t["id"] for t in tasks}) != count:
         raise ValueError("Unexpected task set")
     sampling = read_json(HERE / "recipe.json")["sampling"]
+    if args.arc_low:
+        sampling = {**sampling, "reasoning_effort": "low"}
+        cap = 8192
     plan = {
         "suite": args.suite,
         "tasks": [dict(id=t["id"], sha256=digest(t)) for t in tasks],

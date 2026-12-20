@@ -61,6 +61,12 @@ class TestCard(unittest.TestCase):
                 card.grade(tasks, invalid, judge)
 
     def test_served_driver(self):
+        self.check_driver("mock_suite", "high", 100, [])
+
+    def test_arc_control(self):
+        self.check_driver("arc", "low", 8192, ["--arc-low"])
+
+    def check_driver(self, name, effort, limit, extra):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             config = base / "config.json"
@@ -126,17 +132,23 @@ class TestCard(unittest.TestCase):
                         str(counts),
                         "--server-config",
                         str(config),
+                        *extra,
                     ]
                     with (
                         patch.object(sys, "argv", argv),
-                        patch.dict(card.SUITES, fixture=("mock_suite", 1, 50, 100, 1, True)),
-                        patch.dict(sys.modules, mock_suite=module),
+                        patch.dict(card.SUITES, fixture=(name, 1, 50, 100, 1, True)),
+                        patch.dict(sys.modules, {name: module}),
                     ):
                         main()
                 finally:
                     server.shutdown()
                     thread.join()
             self.assertEqual(len(requests), 2)
+            plan = read_json(out / "plan.json")
+            self.assertEqual(plan["sampling"]["reasoning_effort"], effort)
+            self.assertEqual(plan["max_new_tokens"], limit)
+            self.assertEqual(requests[1]["reasoning_effort"], effort)
+            self.assertEqual(requests[1]["max_tokens"], limit)
             self.assertEqual(requests[1]["messages"], task["messages"])
             self.assertNotIn("complete", json.dumps(requests))
             summary = read_json(out / "summary.json")

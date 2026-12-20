@@ -94,6 +94,8 @@ Use `python -c 'from arc import arc_fetch; from pathlib import Path; arc_fetch(P
 
 Present each grid as digit rows. Accept an ordered JSON array with two complete attempts per test input, bare or in a single JSON code block. Each output row must be a digit string. An exact match requires size and colors. Allow two attempts for each test input in a single answer, although the original ARC-1 description permits three. The card could use a different split or protocol. Treat this as a text reasoning measurement.
 
+For a separate completion diagnostic, append `"--arc-low"` to the argument list and choose a fresh output directory. This runs the same ARC tasks and grader with low reasoning effort and an 8,192-token response limit. Compare the task hashes and completion counts across runs. Keep the default high-effort score separate.
+
 ### GraphWalks
 
 Download the [pinned 256K–1M Parquet file](https://huggingface.co/datasets/openai/graphwalks/resolve/f338bb265735a56a79f4b0f5def722c9c3268ead/graphwalks_256k_to_1mil.parquet) to a local path. Verify its publisher digest and prepare a subset with `python prepare_graphwalks.py /path/to/graphwalks_256k_to_1mil.parquet /data/graph`. This step uses pyarrow. Run `python validate_graphwalks.py /data/graph` to independently recompute the BFS answers.
