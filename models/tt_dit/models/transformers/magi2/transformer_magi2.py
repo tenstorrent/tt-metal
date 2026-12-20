@@ -68,7 +68,13 @@ MOE_LAYERS = range(2, 38)
 SINKHORN_CORES = 29  # cores of the pre-mix op that run the Sinkhorn normalisation beside the mix
 MIX_NORM_SK_CORES = 29  # the same in the pre mix + norm op (mhc_mix_norm)
 SDPA_K_CHUNK = 512
-SDPA_SCORE_BOUND_LIMIT = 40.0  # the ring SDPA's largest score_bound; layers past it keep the online softmax
+# The ring SDPA's score_bound: always up to SDPA_SCORE_BOUND_LIMIT (no exp input underflows); past it, up to the op's
+# SDPA_SCORE_BOUND_MAX, when every head's sink logit is at least B - SDPA_SINK_MARGIN, which bounds what the exp's
+# underflow below B - 88 can lose (N e^-(88 - margin) of the sink's weight, N the key count: < 4e-8 at 58k keys).
+# Layers past both keep the online softmax.
+SDPA_SCORE_BOUND_LIMIT = 40.0
+SDPA_SCORE_BOUND_MAX = 80.0
+SDPA_SINK_MARGIN = 60.0
 TIME_CHANNELS = 64  # data proxy `time_channel_dim`: per-token sinusoidal time written over the first 64 channels
 # The row-split residual's MoE layers run on fixed chunks of this many rows per SP device (MultiHeadMoELayer.
 # forward_chunks): their working buffers (the experts' output is sized for every route) stay the same at any length.
@@ -141,11 +147,17 @@ class PreviewAttention(Module):
         self.sink = sink_tensor(sinks.float().view(-1), self.scale, self.layout.mesh_device, self.layout.tp_axis)
         qw, kw = state.get("q_norm.weight"), state.get("k_norm.weight")  # still here for the children
         if qw is not None and kw is not None:
-            self._set_score_bound(sdpa_score_bound(qw, kw, HEAD_DIM))
+            self._set_score_bound(sdpa_score_bound(qw, kw, HEAD_DIM), self._sink_min())
 
-    def _set_score_bound(self, bound: float) -> None:
+    def _sink_min(self) -> float:
+        """The smallest sink logit over every head, as the kernel sees it (the bf16 sink / scale times scale). A host
+        read of every device's shard: call outside a trace."""
+        return min(ttnn.to_torch(t).float().min().item() for t in ttnn.get_device_tensors(self.sink)) * self.scale
+
+    def _set_score_bound(self, bound: float, sink_min: float) -> None:
         b = sdpa_rounded_bound(bound)
-        self.score_bound = b if b <= SDPA_SCORE_BOUND_LIMIT else None
+        ok = b <= SDPA_SCORE_BOUND_LIMIT or b <= min(SDPA_SCORE_BOUND_MAX, sink_min + SDPA_SINK_MARGIN)
+        self.score_bound = b if ok else None
         self._bound_known = True
         self._sdpa_configs = {}
 
@@ -157,7 +169,9 @@ class PreviewAttention(Module):
             def host(p):
                 return ttnn.to_torch(ttnn.get_device_tensors(p.data)[0]).float().reshape(-1) - 1.0
 
-            self._set_score_bound(sdpa_score_bound(host(self.q_norm.weight), host(self.k_norm.weight), HEAD_DIM))
+            self._set_score_bound(
+                sdpa_score_bound(host(self.q_norm.weight), host(self.k_norm.weight), HEAD_DIM), self._sink_min()
+            )
         return self.score_bound
 
     def _sdpa_config(self, rows: int):
