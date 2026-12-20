@@ -14816,6 +14816,36 @@ nat19_cmp.py STAMP=1 + `stamp.cpp`, `tele_sampler.py`; `tools/ana1.py` per arm, 
   l8_down 0.776, w32 0.894 / 0.895, l70_wo 0.974 / 0.987, trb_m1024 0.979; held for its wl1 / m2048 losses (cycles,
   §4 NAT25-1). rm tests 131 passed (12767c1d38f).
 
+#### 2.99.5 The link price alone, the split order, the HiFi 1x1 and the bias pass (NAT26, 2026-12-21; in progress)
+
+Branch `tcheda/automatmul-nat26` (head 15cbc2c2059, merged 70add251c28). Tools: `scratchpad/nat26/` (`h/` pharn probes:
+`mkr.sh`, `one.sh`, `pf.sh`, `tab.sh` the measured forced arms priced; `tools/lk.py` the link-load replica; `intg/` the gates).
+- **NAT22's link price alone** (4fcca43133f: `rm_link_cycles`, NAT21's bank term removed; hook RM_LINK=0 = the head). The
+  298868 losses attributed to it were NAT25's refuted 2D_P1X1 change: the device bias cell (amm.linear: untilize_out is
+  ignored, as tt-metal's linear) and the tra cell run the tiled route (device t_us = pharn rm=0 exactly), trb / trb_n2k do
+  not move under the link price; trb_m1024's 0.979 was P1X1's. Its pick moves split in two: removing the bank term moves
+  l8_down, w32, sub86o, q27_gateup (its wins l8_down 0.776, w32 0.894); the link term moves l70_ff1, l70_wo, q27_qkvg (wins)
+  and, with the bank term gone, wl1 / wl1bs / notra / dt_dn_bf4_bf16 / dt_dn_bf8_bf16 (tr 1 pc 3,7 1x1 -> tr 0 pc 4,6 1x3,
+  measured 1.003-1.014 slower) and m2048. The link term prices the tr 1 tail right (wl1 head: rm minus tiled 9.17 us
+  priced, 9.61 measured, 298775 stamps); the head's 1x1 compute is over-priced by MB-1a's HiFi extra (tiled 1x1 66.4 k
+  priced vs 61.2 k measured), which the bank term used to cancel on the tr 0 competitor: the link price lands after the
+  HiFi 1x1 price (below).
+- **Split order** (23b20226393; hook 2D_SPLIT_ASC=1 = before). Each chunk is its own program priced alone, so a two-part M
+  split and its mirror price equal to the bit; the walk kept the one it met first (the smaller part first). Measured
+  Galaxy 298868 q27_down_p4k row-major 72 + 56 rows 707.4 us vs 56 + 72 714.7 us (+0.9 % cycles at the floor; 298458 the
+  same order effect). The chosen split's parts are reordered larger first (not for the fused collectives, kw.amm_only:
+  ccl_model prices a chunked plan's order against the gather). Its mechanism is open (section 4 NAT26-1); tiled moves are
+  the mirror flips (Galaxy l70_ff2 prep, q27_down, q27_gateup; QB2 q27_down, q27_qkvg), measured in 299331.
+- **HiFi 1x1 (WIP, 853da00e158, hook HIFI1X1=0)**: a 2D 1x1 subblock at HiFi2 / HiFi4 is max(weight unpack + the
+  activation's re-unpack, MVMUL) + the call; re-unpack 9 for 16-bit / block-float activations (hidden), 24 for fp32
+  (Galaxy 298869: 1x1 - 1x4 = +7.7..9.6 cycles a pair). The activation's tile bytes reach pair_cycles thread-local
+  (AtbScope); the 1D price keeps MB-1a's table (unmeasured at HiFi; trb_n2k). **Bias pass serial (hook BIAS_SER=0)**:
+  mm2d_compute's AMM_BIAS pass (pack to scratch, wait, unpack + add on the math thread, repack, matmul re-init) runs before
+  the next subblock's matmul; priced as an overlapped pack-thread pass before (298869 bias 1x1 vs 1x4 +8.7 k / +12.6 k
+  cycles = 27 extra passes). Not landed: 16-bit 1x1 vs 1x4 picks are near ties the form still loses (bs_rm +3-4 %, trb
+  prep +1.3 %, dt_up_bf8 prep +1.2 %) and the 1x1's re-unpack power lowers the clock above the floor (tra_m128 -1 %,
+  g_tra -6 %): section 4 NAT26-2.
+
 ### 2.98 sparse_matmul: the in0 multicast is not what separates int-j's wins from its losses; SPM10-1 held (SPM11, 2026-12-20)
 
 Branch `tcheda/automatmul-spm11` (on head 215521bde4f): no code change lands (two kernel probes reverted); this section and
@@ -19724,6 +19754,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   MB-1a's HiFi 1x1 extra (its removal loses on fp32 activations / bias / bs_rm, Galaxy 298869). Open with it: the
   row-major tail and the 1x4-rem subblock's cost (wl1 tiled 1x1 61.17 k vs 1x4 rem 3 62.84 k cycles, priced 66.4 k / 64.5
   k). The link price stays held; its wins (q27_qkvg, l70_ff1, l8_down, w32, l70_wo, trb) re-measured in 298868.
+- **NAT26-1 (2026-12-21, §2.99.5): the order of a two-part M split matters on the device (q27_down 1 %) though each chunk
+  is priced alone.** Larger first is kept (measured); the mechanism (positional: the chunk's rows' DRAM offsets, or the
+  programs' start-up) is open.
+- **NAT26-2 (2026-12-21, §2.99.5): the HiFi 1x1 for 16-bit activations** - cycles within -2.6..+1.3 % of the 1x4 (298869;
+  L1 weights favour the 1x1, DRAM weights not), bs_rm's ibw 8 in0 path (bs_rm and bs_cm priced alike, measured 3-6 %
+  apart), and the re-unpack's TDP activity (busy per extra re-unpack 3.3 from tra_m128, >= 8.1 from g_tra at the floor).
 - **NAT25-2 (2026-12-20, §2.99.4): BANDS / ROWS DRAM write requests are not in their TDP activity** (clk::k_wreq is 2D
   and 1D only; BANDS ran at F_MAX on Galaxy in the measured case); DRAM read requests unresolved.
 - **NAT23-2 (2026-12-20): the 2D untilize is priced at BANDS' constants** (RM_U_*: 1014 + 48 + 152 a tile, 3190 at W
