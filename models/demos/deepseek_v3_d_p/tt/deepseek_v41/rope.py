@@ -1,0 +1,89 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Local DeepSeek V4.1 prefill rotations."""
+
+from collections.abc import Mapping
+
+import torch
+
+import ttnn
+from models.demos.deepseek_v3.reference.modeling_deepseek import yarn_find_correction_range, yarn_linear_ramp_mask
+from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat
+
+_ROTARY_DIM = 64
+
+
+class FlashAngles:
+    """Share one set of absolute positions across local query, KV and output heads.
+
+    Pass rope_theta without scaling for sliding-only layers. All rotations in a
+    compression layer use compress_rope_theta and the text config's rope_scaling.
+    Positions are token offsets, including for rows sampled at a compression stride.
+    """
+
+    def __init__(
+        self,
+        device: ttnn.MeshDevice,
+        capacity: int,
+        *,
+        theta: float,
+        scaling: Mapping[str, float | str] | None = None,
+    ) -> None:
+        self.capacity = capacity
+        freq = 1.0 / (theta ** (torch.arange(0, _ROTARY_DIM, 2, dtype=torch.float32) / _ROTARY_DIM))
+        if scaling is not None:
+            if scaling["rope_type"] != "yarn":
+                raise ValueError("V4.1 compression requires YaRN scaling")
+            low, high = yarn_find_correction_range(
+                scaling["beta_fast"],
+                scaling["beta_slow"],
+                _ROTARY_DIM,
+                theta,
+                scaling["original_max_position_embeddings"],
+            )
+            smooth = 1 - yarn_linear_ramp_mask(low, high, _ROTARY_DIM // 2)
+            freq = freq / scaling["factor"] * (1 - smooth) + freq * smooth
+
+        # Row-major position table. A single gather fetches both halves,
+        # and clamping keeps the UINT32_MAX padding sentinel in range.
+        angles = torch.outer(torch.arange(capacity, dtype=torch.float32), freq).repeat_interleave(2, dim=-1)
+        self.table = ttnn.from_torch(
+            torch.cat([angles.cos(), angles.sin()], dim=-1),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+        )
+        self.transform = ttnn.from_torch(
+            get_rot_transformation_mat(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+        )
+
+    def __call__(self, positions):
+        ids = ttnn.minimum(positions, self.capacity - 1)
+        trig = ttnn.unsqueeze_to_4D(ttnn.embedding(ids, self.table, layout=ttnn.TILE_LAYOUT))
+        return TtV41RoPE(trig, self.transform)
+
+
+class TtV41RoPE:
+    def __init__(self, trig, transform):
+        self._rows = trig.shape[-2]
+        self._cos = trig[..., :64]
+        self._sin = trig[..., 64:]
+        self._transform = transform
+
+    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """Rotate adjacent pairs in the last 64 channels of [1, heads, tokens, 128 or 512]."""
+        return self._rotate(x, self._sin)
+
+    def inverse(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """Undo the rotation before the output projection."""
+        return self._rotate(x, ttnn.neg(self._sin))
+
+    def _rotate(self, x: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
+        batch, heads, rows, width = x.shape
+        if batch != 1 or rows != self._rows or width not in (128, 512):
+            raise ValueError(f"Expected [1, heads, {self._rows}, 128 or 512], got {x.shape}")
+        split = width - _ROTARY_DIM
+        prefix = ttnn.slice(x, [0, 0, 0, 0], [batch, heads, rows, split])
+        tail = ttnn.slice(x, [0, 0, 0, split], [batch, heads, rows, width])
+        rotated = ttnn.experimental.rotary_embedding_llama(tail, self._cos, sin, self._transform, is_decode_mode=False)
+        return ttnn.concat([prefix, rotated], dim=-1)
