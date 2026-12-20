@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
@@ -2582,6 +2583,10 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             args.program_config->math_exp_tiles);
         defines["SDPA_FIXED_MAX_MATH_EXP"] = std::to_string(
             std::min<uint32_t>(args.program_config->math_exp_tiles, qk_out_subblock_h * qk_out_subblock_w));
+    }
+    // DEV ONLY (ablation): matmul-only commits wait for the FPU only (sdpa_mm_tile_regs_commit).
+    if (const char* dev = std::getenv("TT_SDPA_DEV_COMMIT_MATH_ONLY"); dev != nullptr && dev[0] == '1') {
+        defines["SDPA_DEV_COMMIT_MATH_ONLY"] = "1";
     }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {

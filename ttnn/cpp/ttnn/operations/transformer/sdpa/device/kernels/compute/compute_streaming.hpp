@@ -169,6 +169,27 @@ ALWI void sdpa_maybe_reconfig_data_format(uint32_t runtime_srca_old_cb, uint32_t
  * noinline on Wormhole: keeps sdpa_inner_loop_step's frame off the TR0 stack to stay within budget
  * for the ring cases (it would otherwise overflow). WH-only to avoid the call overhead elsewhere.
  */
+// DEV ONLY (ablation, TT_SDPA_DEV_COMMIT_MATH_ONLY=1): the commit after a block of matmuls only (no SFPU work on
+// the math thread since tile_regs_acquire) waits for the FPU, not for the whole SFPU: tile_regs_commit's
+// set_math_semaphores and dest_section_flip also wait on WAIT_SFPU, which the pack thread's exp keeps busy.
+ALWI void sdpa_mm_tile_regs_commit() {
+#if defined(SDPA_DEV_COMMIT_MATH_ONLY) && defined(ARCH_BLACKHOLE)
+    MATH(({
+        using namespace ckernel;
+        using namespace ckernel::math;
+        t6_semaphore_post<p_stall::MATH>(semaphore::MATH_PACK);
+        static_assert(DST_SYNC_MODE == DstSync::SyncHalf, "DEV commit: half sync only");
+        math_sync_tile_dst_index = 0;
+        update_dest_offset_id();
+        const std::uint32_t base_addr = get_dest_buffer_base();
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+        TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, base_addr);
+    }));
+#else
+    tile_regs_commit();
+#endif
+}
+
 template <bool transpose, uint32_t in1_stride, uint32_t out_num_cols>
 #if defined(ARCH_WORMHOLE)
 __attribute__((noinline))
@@ -196,7 +217,7 @@ void blocked_matmul_and_pack(
         in0_index++;
         in1_index += in1_stride;
     }
-    tile_regs_commit();
+    sdpa_mm_tile_regs_commit();
 
     tile_regs_wait();
     if (!skip_pack_configure) {
@@ -692,8 +713,10 @@ void sdpa_fixed_max_qk_block(
     if constexpr (kSdpaSharedSfpu) {
         math_tiles = kSdpaFixedMaxMathExpTiles < sbh * sbw ? kSdpaFixedMaxMathExpTiles : sbh * sbw;
         sdpa_fixed_max_math_exp(math_tiles);
+        tile_regs_commit();
+    } else {
+        sdpa_mm_tile_regs_commit();
     }
-    tile_regs_commit();
     tile_regs_wait();
     sdpa_fixed_max_exp_pack(
         out_cb, sum_cb, row_subblock_idx * sbh, sum_row_base, out_num_cols, col_base, sbh, sbw, math_tiles);

@@ -10,7 +10,8 @@ One CFG sequence (SDPX_TOKENS, default 57,612 tokens), 24 heads x 128, SP 8 x TP
 the checkpoint's sinks. SDPX_PRECS "lossless,lp"; SDPX_TILES the math_exp_tiles values per precision (default
 "0,1,2,3,4,8"; the first is the reference). Per value: traced ms per call (SDPX_TRACE_N calls per trace, min of 3
 replays) and whether the output is byte-identical to the first value's. SDPX_SOAK > 0: that many traced back-to-back
-calls of each value (replayed SDPX_SOAK_REPLAYS times), every output compared with the reference."""
+calls of each value (replayed SDPX_SOAK_REPLAYS times), every output compared with the reference. SDPX_ENVS: "name:VAR=VAL,VAR=VAL;name2:..."
+variants of the op's build-time environment (DEV ablations), each over SDPX_TILES."""
 
 import json
 import math
@@ -51,6 +52,12 @@ def test_ring_sdpa_math_exp(mesh_device):
     soak = int(os.environ.get("SDPX_SOAK", "0"))
     soak_replays = int(os.environ.get("SDPX_SOAK_REPLAYS", "5"))
     tiles_list = [int(t) for t in os.environ.get("SDPX_TILES", "0,1,2,3,4,8").split(",") if t]
+    # SDPX_ENVS: ";"-separated variants of environment assignments the op reads at program build ("" = as is), each
+    # run over SDPX_TILES with the program cache cleared, e.g. "base;TT_SDPA_DEV_COMMIT_MATH_ONLY=1"
+    envs = []
+    for item in os.environ.get("SDPX_ENVS", "base").split(";"):
+        name, _, assigns = item.partition(":")
+        envs.append((name, dict(a.split("=", 1) for a in assigns.split(",") if a)))
     axes = [None, TP_AXIS, SP_AXIS, None]
     g = mesh_device.compute_with_storage_grid_size()
     ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
@@ -98,7 +105,10 @@ def test_ring_sdpa_math_exp(mesh_device):
     for prec in [p for p in os.environ.get("SDPX_PRECS", "lossless,lp").split(",") if p]:
         kk, vv = (k8, v8) if prec == "lp" else (k16, v16)
         ref = None
-        for tiles in tiles_list:
+        for (env_name, env), tiles in [(e, t) for e in envs for t in tiles_list]:
+            old_env = {key: os.environ.get(key) for key in env}
+            os.environ.update(env)
+            mesh_device.clear_program_cache()
             pc, compute, offset, desc = config(prec, tiles)
 
             def call():
@@ -107,7 +117,7 @@ def test_ring_sdpa_math_exp(mesh_device):
                                                     compute_kernel_config=compute,
                                                     ccl_core_grid_offset=offset)  # fmt: skip
 
-            key = f"{prec}/k{tiles}"
+            key = f"{prec}/{env_name}/k{tiles}"
             entry = {"config": desc}
             try:
                 y = call()  # compile
@@ -158,6 +168,11 @@ def test_ring_sdpa_math_exp(mesh_device):
                 entry["err"] = f"{type(e).__name__}: {str(e)[:300]}"
             res[key] = entry
             logger.info(f"SDPX {key}: {entry}")
+            for k_, v_ in old_env.items():
+                if v_ is None:
+                    os.environ.pop(k_, None)
+                else:
+                    os.environ[k_] = v_
         mesh_device.clear_program_cache()
     logger.info(f"SDPX SUMMARY {json.dumps(res)}")
     out_dir = os.environ.get("MAGI2_OUTPUT")
