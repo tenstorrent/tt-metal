@@ -29,7 +29,7 @@ from helpers.utils import passed_test
 # fp32 only (the Compute API contract of the scalar broadcast), staged with unpack_to_dest into Dest tiles 0..3.
 _FORMS_CPP_SOURCE = "sources/quasar/sfpu_binary_bcast_forms_quasar_test.cpp"
 _FORMS_TILE_CNT = 4
-# Dest tiles of the operand roles T0..T3 (see the C++ header): identity, and a permutation that
+# Dest tiles of the operand roles T0..T2 and the filler tile (see the C++ header): identity, and a permutation that
 # puts a data tile above the scalar tile.
 _FORMS_TILE_LAYOUTS = [(0, 1, 2, 3), (2, 0, 3, 1)]
 _FORMS_SPECIALS = (float("inf"), float("-inf"), float("nan"))

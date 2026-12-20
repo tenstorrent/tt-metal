@@ -12,9 +12,10 @@
 // vConstFloatPrgm2); DEST tiles are then multiplied by it in place, as many as the caller likes. The parked value
 // lives until something programs LREG12..14 (exp_tile_init, log_init and the like).
 //
-// Quasar has no lane-id register, so the load keeps SFPU column 0 with the column broadcast's bit mask (the other
-// columns become bit zero) and spreads it over the 8 columns by rotate-and-OR, as the column broadcast does: -0.0
-// and NaN payloads survive. SFPCONFIG then writes LREG14 from row 0 of LREG0, per column, into all four rows.
+// The load reuses the column broadcast's path rather than a lane-id predicate: it keeps SFPU column 0 with the bit
+// mask (the other columns become bit zero) and spreads it over the 8 columns by rotate-and-OR, which moves bits, not
+// values, so -0.0 and NaN payloads survive. SFPCONFIG then writes LREG14 from row 0 of LREG0, per column, into all
+// four rows.
 //
 // The multiply is the column broadcast's instruction, SFPMUL by the broadcast register with a zero addend, in
 // groups of up to four DEST vectors (SFPLOADs into LREG0..3, SFPMULs, SFPSTOREs). DEST addresses are in the units

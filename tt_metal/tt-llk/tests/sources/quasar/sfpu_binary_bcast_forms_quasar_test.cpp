@@ -7,9 +7,9 @@
 // are covered by sfpu_binary_bcast_quasar_test.cpp.
 //
 // Buffer layout: the TILE_CNT tiles of buffer_A are unpacked to Dest[0 .. TILE_CNT - 1] (unpack_to_dest, fp32
-// Dest). Operand tiles T0..T3 (SFPU_BCAST_T0..3): data = T0 and T2 (in place; the scalar is parked once and the
-// common SFPU init runs between the two multiplies), scalar tile = T1, T3 unused. PACK writes T0 to result tile 0
-// and T2 to result tile 1.
+// Dest). Operand tiles T0..T2 (SFPU_BCAST_T0..2): data = T0 and T2 (in place; the scalar is parked once and the
+// common SFPU init runs between the two multiplies), scalar tile = T1; the fourth staged tile is filler. PACK writes
+// T0 to result tile 0 and T2 to result tile 1.
 
 #include <cstdint>
 
