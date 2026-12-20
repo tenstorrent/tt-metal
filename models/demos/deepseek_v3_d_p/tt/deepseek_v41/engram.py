@@ -248,11 +248,11 @@ class EngramLookup:
 
         self.links = 2
         self.ports = _ports(mesh)
-        self.rpp = max(1, min(16, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // STAGE))
+        # Keep the tested Engram layout when another op requests a larger fabric payload.
+        self.rpp = 13
         self.pkt = self.rpp * STAGE
-
-        if self.rpp != 13:
-            raise ValueError("Galaxy Engram requires 13 rows per packet")
+        if self.pkt > int(ttnn.get_tt_fabric_max_payload_size_bytes()):
+            raise ValueError(f"Galaxy Engram needs at least {self.pkt} bytes per packet")
         self._plan = RequestPlan(self)
         self.meta_p = self._plan.groups
         self.region = self._plan.region
