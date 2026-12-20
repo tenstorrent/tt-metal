@@ -393,6 +393,38 @@ DOMAIN_STIMULI_OPS = [
     MathOperation.TanhDerivative,
 ]
 
+# Largest Float32 ULP error measured for the accurate kernels on their Float32 -> Float32 rows, plus
+# a small margin; 0 is bit-exact. The per-format tolerance passes a result rounded to Float16_b,
+# which is about 32700 ULP off. Hardsigmoid and xielu peak where the output nears 0. Left out: the
+# approximate i1, polygamma and rdiv (73535 to 142342 ULP) and gelu_tanh, gelu_derivative, lgamma
+# and tanh_derivative (63231 ULP and up) are already further off than a bf16 rounding, so a budget
+# cannot tell the two apart.
+DOMAIN_STIMULI_FP32_MAX_ULP = {
+    MathOperation.Add1: 0,
+    MathOperation.Identity: 0,
+    MathOperation.Prelu: 0,
+    MathOperation.Hardtanh: 0,
+    MathOperation.Softshrink: 0,
+    MathOperation.Hardshrink: 0,
+    MathOperation.Fmod: 0,
+    MathOperation.Remainder: 0,
+    MathOperation.Exp2: 2,
+    MathOperation.Expm1: 2,
+    MathOperation.Log1p: 2,
+    MathOperation.Cosh: 2,
+    MathOperation.Rpow: 2,
+    MathOperation.Rdiv: 2,
+    MathOperation.Sinh: 3,
+    MathOperation.Cbrt: 3,
+    MathOperation.Celu: 3,
+    MathOperation.Elu: 3,
+    MathOperation.Selu: 3,
+    MathOperation.Polygamma: 4,
+    MathOperation.I1: 6,
+    MathOperation.Hardsigmoid: 192,
+    MathOperation.Xielu: 704,
+}
+
 # Int32 only: Quasar has no UInt32 format, so the uint32 variants are not registered.
 UNARY_MAX_MIN_FLOAT_OPS = [MathOperation.UnaryMax, MathOperation.UnaryMin]
 UNARY_MAX_MIN_INT32_OPS = [MathOperation.UnaryMaxInt32, MathOperation.UnaryMinInt32]
@@ -2819,6 +2851,21 @@ def run_eltwise_unary_sfpu_quasar(
         assert (
             worst <= budget
         ), f"cumprod is {worst} ULP from the golden (budget {budget})"
+
+    if (
+        mathop in DOMAIN_STIMULI_FP32_MAX_ULP
+        and formats.output_format == DataFormat.Float32
+        and approx_mode == ApproximationMode.No
+    ):
+        worst = int(
+            ulp_distance(
+                golden_tensor.to(torch.float32), res_tensor.to(torch.float32)
+            ).max()
+        )
+        budget = DOMAIN_STIMULI_FP32_MAX_ULP[mathop]
+        assert (
+            worst <= budget
+        ), f"{mathop.name} is {worst} Float32 ULP from the golden (budget {budget})"
 
     if mathop == MathOperation.Softplus and softplus_params is None:
         # atol 0.05 lets a flush to 0 through. Require t < -5 to stay positive
