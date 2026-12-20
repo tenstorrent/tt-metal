@@ -1,4 +1,4 @@
-STATUS: current item: device queue: sel32_pieces1, final_parts, final_prefill, then rc_cand (long, api, gpqa10; hard end 14:05Z) | started 2026-12-20T11:50Z | next: REPORT final (budget ends 14:20Z) | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
+STATUS: current item: rc_cand served check of SEL32 pieces + FAST + AR_SEMS=rs (25262d06128; long, api, gpqa10; hard end 14:05Z) | started 2026-12-20T12:03Z | next: flag decision, REPORT final, hours/cost refresh (budget ends 14:20Z) | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -171,6 +171,15 @@ final_prefill at 100095d274a, 12:00Z: release defaults (SEL32 off, per-row prefi
   asserted in DecodeStep and in the prefill kernels' tests (reserve_decode_l1).
 - **Inactive decode rows** write their GDP update into a dummy state slot (max_slots), chosen per step on device
   from pos < 0, so paused sequences keep their state (framework agent's option (a): one extra slot, one tiny op).
+- **Endgame (12-20)**: the release keeps the path every long eval ran on (44ac37d56ea defaults). Fixes that passed
+  their own checks but no long eval (batched prefill, SEL32 pieces + FAST, AR_SEMS=rs, fused B=16 MQA) stay opt-in.
+  The exceptions are those rc_cand clears in serving (32K/128K prompts, 22 API tests, GPQA-10). Why: an unserved
+  default change late in the run is how rc_final died (02:53Z, SEL32 OOM at 32K).
+- **Terminal-Bench as a seeded subset** (24 tasks, seed 41, 4 concurrent, hard deadline) rather than the first N
+  tasks: the subset is unbiased and the deadline keeps budget for the final measurements. It yielded only 4
+  finished trials (mean 192 agent minutes each), too few to compare with the card; reported with task counts.
+- **final_prefill before rc_cand** (12:00Z): the prefill outcome is required for the report; the flag flips are not.
+  bench was dropped from rc_cand for time (its numbers are rc_final2's at the release config).
 
 ## Measured: DRAM per chip after load (05:50Z, job model_prep)
 Total 31.46 GiB free at open; all 40 blocks + embedding + LM head loaded: 25.56 GiB/chip, 5.90 GiB left for KV,
