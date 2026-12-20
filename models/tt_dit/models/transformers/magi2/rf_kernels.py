@@ -228,6 +228,9 @@ class _AddNormState:
     next launch waits for counts past them)."""
 
     def __init__(self, device, cores, nf: int):
+        # held: while this state lives, no other mesh device can take the id it is keyed by (and _PROGRAMS' keys,
+        # whose programs carry these semaphores' addresses, stay unique too)
+        self.device = device
         self.sems = [ttnn.create_global_semaphore(device, cores, 0) for _ in range(2)]
         self.hello_addr, self.data_addr = (ttnn.get_global_semaphore_address(g) for g in self.sems)
         self.hello = [0] * nf
@@ -283,7 +286,7 @@ def add_norm(x: ttnn.Tensor, d: ttnn.Tensor | list[ttnn.Tensor], wb: ttnn.Tensor
                               ttnn.CoreRange(ttnn.CoreCoord(grid.x - 1, 0), ttnn.CoreCoord(grid.x - 1, grid.y - nf - 1))])  # fmt: skip
     allset = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
     st = _AN_STATE.get((id(device), nf))
-    if st is None:
+    if st is None or st.device is not device:
         st = _AN_STATE[(id(device), nf)] = _AddNormState(device, fset, nf)
 
     h = ttnn.allocate_tensor_on_device(x.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, x.memory_config())
