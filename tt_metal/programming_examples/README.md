@@ -10,7 +10,7 @@ Each example runs on one device of any arch, except these:
 | `distributed/4_distributed_trace_and_events` | 2x4 mesh (8 devices, for example a T3K) |
 | `profiler/test_streaming_profiler_zones` | Wormhole or Blackhole (the streaming profiler isn't supported on Quasar) |
 
-On other hardware the `distributed/` examples print one line saying what they need and exit with code 77, which the T3K
-CI script (`tests/scripts/t3000/run_t3000_unit_tests.sh`) counts as skipped. To mark a new example, call
+On other hardware the `distributed/` examples print one line saying what they need and exit with code 77. The T3K CI
+script (`tests/scripts/t3000/run_t3000_unit_tests.sh`) treats 77 as a failure, since a T3K should always be a 2x4 mesh. To mark a new example, call
 `examples::require_hardware(...)` from `common/hardware_requirements.hpp` before opening the mesh (and after any fabric
 setup), link `ProgrammingExamples::Common`, and add a row here.

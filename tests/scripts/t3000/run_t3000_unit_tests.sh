@@ -9,13 +9,14 @@ if [ -z "${ARCH_NAME}" ]; then
   exit 1
 fi
 
-# Runs a programming example. Exit code 77 means this machine can't run it: count it as skipped.
+# Runs a programming example. Exit code 77 means the example found the wrong hardware. A T3K is always a 2x4 mesh,
+# so on this runner that is a failure (a missing chip), not a skip.
 run_programming_example() {
   local rc=0
   "$@" || rc=$?
   if [[ $rc -eq 77 ]]; then
-    echo "LOG_METAL: SKIPPED $1"
-    return 0
+    echo "LOG_METAL: FAILED $1: it skipped for missing hardware, but a T3K should be a 2x4 mesh" >&2
+    return 1
   fi
   return $rc
 }
