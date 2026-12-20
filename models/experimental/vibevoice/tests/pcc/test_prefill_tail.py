@@ -4,7 +4,20 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
+import pytest
+
 from models.experimental.vibevoice.tt import ttnn_vibevoice_lm as lm_module
+
+
+# This test runs on mocks, so it must not wait for the downloads in conftest.py.
+@pytest.fixture(scope="session", autouse=True)
+def vibevoice_demo_resources():
+    pass
+
+
+@pytest.fixture(scope="session", autouse=True)
+def vibevoice_model_weights():
+    pass
 
 
 def test_one_token_prefill_tail_uses_full_prefix(monkeypatch):
