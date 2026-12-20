@@ -12,6 +12,7 @@
 #include "ckernel_ops.h"
 #include "cunpack_common.h" // constants and types only (p_gpr_unpack, ...)
 #include "hal/cfg.h"
+#include "hal/misc.h"
 #include "hal/mop.h"
 #include "hal/nop.h"
 #include "hal/replay.h"
@@ -122,6 +123,59 @@ static_assert(
     "llk_matmul_forms.h restates TILE_R_DIM, TILE_C_DIM and DEST_NUM_TILES_FP16 of ckernel_defs.h: update both");
 // Reuse direction (ct_dim >= rt_dim) the unpack MOP was programmed for; written and read only under LLK asserts.
 inline bool unpack_matmul_init_reuse_a = true;
+
+// A kernel whose matmul calls run the ttsync unpack calls _llk_unpack_AB_matmul_ttsync_enable_ before it runs and
+// _llk_unpack_AB_matmul_ttsync_restore_ after it (the compute API does, through LLK_KERNEL_ENTER and LLK_KERNEL_EXIT), so a matmul init does nothing for it.
+#define LLK_UNPACK_AB_MATMUL_TTSYNC_RESTORE 1
+
+// RESOURCEDECL(linger_time, resources, op_class) of the MOP and REPLAY op classes: the default declaration (all resources) is restored after the kernel; while
+// the row GPR stores are tracked the declaration omits the GPR resources, since the unpack MOP and replay never read the address GPRs
+constexpr std::uint32_t ttsync_linger_time           = 1;
+constexpr std::uint32_t ttsync_resources_default     = 0x1FF;
+constexpr std::uint32_t ttsync_resources_without_gpr = 0x19F;
+constexpr std::uint32_t ttsync_op_class_mop          = 13;
+constexpr std::uint32_t ttsync_op_class_replay       = 14;
+
+/**
+ * @brief Turn Auto TTSync on for the row address stores of the matmul unpack (auto_ttsync != 0).
+ *
+ * Declares the MOP and REPLAY op classes without the GPR resources, enables TTSync tracking of the GPRs and the Tensix instructions, and drains so that the
+ * enable takes effect.
+ * @note Call it once before the kernel runs (the TRISC wrapper does) and pair it with @ref _llk_unpack_AB_matmul_ttsync_restore_ after the kernel.
+ */
+inline void _llk_unpack_AB_matmul_ttsync_enable_()
+{
+#if !defined(TT_METAL_TTSIM) // RESOURCEDECL and Auto TTSync setup; where it is compiled out, the matmul unpack polls
+    hal::misc::run<hal::misc::ResourceDeclaration {.instruction_class = ttsync_op_class_mop, .resources = ttsync_resources_without_gpr, .linger_time = ttsync_linger_time}>();
+    hal::misc::run<hal::misc::ResourceDeclaration {.instruction_class = ttsync_op_class_replay, .resources = ttsync_resources_without_gpr, .linger_time = ttsync_linger_time}>();
+    namespace cfg = hal::cfg;
+    cfg::write<cfg::Access::TensixCfgUnit>(
+        cfg::set<cfg::TensixTriscSync::TrackGlobalCfg, cfg::Sec::S0, 0>(),
+        cfg::set<cfg::TensixTriscSync::EnSubdividedCfgForUnpacr, cfg::Sec::S0, 0>(),
+        cfg::set<cfg::TensixTriscSync::TrackGPR, cfg::Sec::S0, 1>(),
+        cfg::set<cfg::TensixTriscSync::TrackTDMARegs, cfg::Sec::S0, 0>(),
+        cfg::set<cfg::TensixTriscSync::TrackTensixInstructions, cfg::Sec::S0, 1>());
+    // the enable takes effect only after a drain
+    hal::sync::wait::stall<hal::sync::StallTarget::All, hal::sync::StallCondition::RiscvAccessProcessed>();
+    hal::nop::thread();
+    hal::sync::wait::thread_idle();
+#endif
+}
+
+/**
+ * @brief Turn Auto TTSync off and restore the default MOP and REPLAY declarations.
+ *
+ * @note The counterpart of @ref _llk_unpack_AB_matmul_ttsync_enable_: a kernel that enabled it must call this after the kernel, so the next kernel on the
+ *       core starts with the default state.
+ */
+inline void _llk_unpack_AB_matmul_ttsync_restore_()
+{
+#if !defined(TT_METAL_TTSIM)
+    hal::misc::run<hal::misc::ResourceDeclaration {.instruction_class = ttsync_op_class_mop, .resources = ttsync_resources_default, .linger_time = ttsync_linger_time}>();
+    hal::misc::run<hal::misc::ResourceDeclaration {.instruction_class = ttsync_op_class_replay, .resources = ttsync_resources_default, .linger_time = ttsync_linger_time}>();
+    hal_lib::disable_unpack_auto_ttsync(); // all tracking off, then a drain
+#endif
+}
 
 /**
  * @brief Set the SrcA address step used to stream matmul in1 columns.
@@ -431,7 +485,10 @@ inline void _llk_unpack_AB_matmul_mop_config_(
  *
  * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled).
  * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled).
- * @tparam auto_ttsync: Reserved: only checked by the static asserts; the metal init passes 0. Pass the same value to the execute.
+ * @tparam auto_ttsync: 0 polls for a free context before each row (main's unpack). Non-zero keeps the poll (except 2) but writes each row's base addresses
+ *                 through two GPRs and WRCFG under Auto TTSync instead of the config stores and the unpack stall, which needs @ref _llk_unpack_AB_matmul_ttsync_enable_
+ *                 to be active (the compute API brackets the kernel with it and @ref _llk_unpack_AB_matmul_ttsync_restore_; the tt-llk harness does the same). 2 also skips the UNPACK_SYNC
+ *                 post and the SEMGET, which holds only when every unpack call of the kernel is a ttsync row. Pass the same value to the execute.
  * @tparam stream_narrow: The value of @ref _llk_unpack_AB_matmul_stream_narrow_; true advances the streamed operand's
  *                        address with one CFGSHIFTMASK.
  * @tparam stream_z: As in @ref _llk_unpack_AB_matmul_mop_config_; pass the same value to the execute.
@@ -446,6 +503,8 @@ inline void _llk_unpack_AB_matmul_mop_config_(
  * @param held_a: The operand a reuse_dir 3 block holds, 0 in1 (SrcA) or 1 in0 (SrcB); read only with reuse_dir 3. It is kept for this
  *        thread's calls (matmul_runtime_reuse_a), and the math thread's init must be given the same value.
  * @note Call @ref _llk_unpack_AB_matmul_uninit_ to restore the modified datum-count state.
+ * @note With auto_ttsync, run a new init after any unpack config write, and while the form is on let no RISC store target a
+ *       GPR that a MOP or replay uses.
  * @ref _llk_unpack_AB_matmul_ is the matching execute call.
  * @ref _llk_math_matmul_init_ is the matching init on the math thread (consumes SrcA/SrcB).
  */
@@ -481,6 +540,13 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
     LLK_ASSERT(unpB_num_faces == 1 || unpB_num_faces == 2 || unpB_num_faces == 4, "unpB_num_faces must be 1, 2, or 4");
     // 16x16 matmul not supported - no dedicated math path; falls to 32x32 default which is incorrect for < 4 faces
     LLK_ASSERT(!(unpA_num_faces == 1 && unpB_num_faces == 1), "16x16 by 16x16 matmul is not supported");
+
+    if constexpr (auto_ttsync)
+    {
+        // the polling unpack's per row STALLWAIT(STALL_UNPACK, TRISC_CFG) also ordered the RISC cfg[] stores of the unpack configuration
+        // (hw_configure) before the first UNPACR; the ttsync rows have no such stall, so the init orders them once
+        hal::sync::wait::stall<hal::sync::StallTarget::Unpack, hal::sync::StallCondition::RiscvAccessProcessed>();
+    }
 
     // also turn on within_face_16x16_transpose if it was turned off by datacopy at runtime
     // on WH, the unpacker performs both transpose of faces as well as transpose each face.
@@ -572,6 +638,7 @@ constexpr bool unpack_AB_matmul_hoist_rows()
  *
  * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled).
  * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled).
+ * @tparam auto_ttsync: The value passed to @ref _llk_unpack_AB_matmul_init_.
  * @tparam dest_max_tiles: The 32x32 tiles DEST holds in the kernel's sync and accumulation mode (get_dest_max_tiles), which
  *                         bounds the tiles of a row.
  * @tparam max_row_tiles: The most tiles a row of the call can have; 8 or fewer needs only the low byte of the context 1 zmask.
@@ -586,7 +653,7 @@ constexpr bool unpack_AB_matmul_hoist_rows()
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
  * @param kt_dim: Number of tiles along the contraction (K) dimension.
- * @tparam auto_ttsync, hoist_rows, one_tile_calls: Reserved, not read by any kernel in this change.
+ * @tparam hoist_rows, one_tile_calls: Reserved, not read by any kernel in this change.
  * @tparam stream_z: The value passed to @ref _llk_unpack_AB_matmul_init_.
  * @tparam reuse_dir: The value passed to @ref _llk_unpack_AB_matmul_init_; the call's held operand follows it (matmul_call_reuse_a).
  * @param held_a: The held operand of a reuse_dir 3 call: 1 holds in0, 0 holds in1, matmul_held_a_init the one the init
@@ -625,6 +692,27 @@ inline void _llk_unpack_AB_matmul_(
     // In1/InB -> srcA
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_", in0_tensor_shape);
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_", in1_tensor_shape);
+#if defined(TT_METAL_TTSIM)
+    // without Auto TTSync a row's GPR stores would overtake the previous row's WRCFGs: run the polling unpack
+    if constexpr (auto_ttsync != 0)
+    {
+        _llk_unpack_AB_matmul_<kernel_broadcast_a, kernel_broadcast_b, 0, dest_max_tiles, hoist_rows, max_row_tiles, stream_z, reuse_dir, one_tile_calls>(
+            base_address_a,
+            base_address_b,
+            tile_index_a,
+            tile_index_b,
+            tile_size_a,
+            tile_size_b,
+            in0_tensor_shape,
+            in1_tensor_shape,
+            ct_dim,
+            rt_dim,
+            kt_dim,
+            held_a);
+        return;
+    }
+#endif
+
 
     static_assert(
         reuse_dir == 0 || reuse_dir == matmul_reuse_dir_per_call || (!auto_ttsync && stream_z == 0),
@@ -739,17 +827,68 @@ inline void _llk_unpack_AB_matmul_(
 
         std::uint32_t address_a = base_address_a + offset_address_a;
         std::uint32_t address_b = base_address_b + offset_address_b;
+        if constexpr (auto_ttsync)
+        {
+            LLK_ASSERT(is_valid_L1_address(address_a), "L1 address_a must be in valid L1 memory region");
+            LLK_ASSERT(is_valid_L1_address(address_b), "L1 address_b must be in valid L1 memory region");
+            // Counted for the context poll of the kernel's other unpack calls; the SEMGET below releases it. The poll before the post stays,
+            // as in the polling rows: without it the TRISC queues rows ahead of the unpack thread without bound, and the next unpack of
+            // another op in the kernel (a reload of partials after a ttsync row: reconfig_data_format, copy_init, copy_block) then spins in
+            // wait_for_next_context with UNPACK_SYNC at 2 and the unpack thread idle (ttnn test_sd_matmul bfp8 1x2x4096x320 @ 320x1280).
+            // The ttsync row saves the config stores and the STALLWAIT(STALL_UNPACK, TRISC_CFG); the poll is the same one load as main's.
+            if constexpr (auto_ttsync != 2)
+            {
+                hal_lib::wait_for_next_context(2);
+                sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
+            }
+            // Auto TTSync holds these stores until the previous row's WRCFGs have read the GPRs
+            hal::scalar::set<hal::scalar::Access::MMIO>(hal::gpr<p_gpr_unpack::MATMUL_ROW_ADDR_B>(), address_b);
+            hal::scalar::set<hal::scalar::Access::MMIO>(hal::gpr<p_gpr_unpack::MATMUL_ROW_ADDR_A>(), address_a);
+            if (unp_cfg_context == 0)
+            {
+                hal::cfg::write<
+                    hal::cfg::Access::TensixCfgUnit,
+                    hal::cfg::Unpacker[0].Cntx[0].Base,
+                    hal::cfg::Sec::S0,
+                    hal::cfg::GprTransferSize::Bits32,
+                    hal::cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::MATMUL_ROW_ADDR_B>());
+                hal::cfg::write<
+                    hal::cfg::Access::TensixCfgUnit,
+                    hal::cfg::Unpacker[1].Cntx[0].Base,
+                    hal::cfg::Sec::S0,
+                    hal::cfg::GprTransferSize::Bits32,
+                    hal::cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::MATMUL_ROW_ADDR_A>());
+            }
+            else
+            {
+                hal::cfg::write<
+                    hal::cfg::Access::TensixCfgUnit,
+                    hal::cfg::Unpacker[0].Cntx[1].Base,
+                    hal::cfg::Sec::S0,
+                    hal::cfg::GprTransferSize::Bits32,
+                    hal::cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::MATMUL_ROW_ADDR_B>());
+                hal::cfg::write<
+                    hal::cfg::Access::TensixCfgUnit,
+                    hal::cfg::Unpacker[1].Cntx[1].Base,
+                    hal::cfg::Sec::S0,
+                    hal::cfg::GprTransferSize::Bits32,
+                    hal::cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::MATMUL_ROW_ADDR_A>());
+            }
+            hal::nop::thread();
+        }
+        else
+        {
+            // Wait for free context
+            hal_lib::wait_for_next_context(2);
 
-        // Wait for free context
-        hal_lib::wait_for_next_context(2);
+            // Validate and configure addresses (note: address_b goes to SEC0, address_a to SEC1 for matmul)
+            _llk_unpack_configure_addresses_(address_b, address_a, bank);
 
-        // Validate and configure addresses (note: address_b goes to SEC0, address_a to SEC1 for matmul)
-        _llk_unpack_configure_addresses_(address_b, address_a, bank);
+            sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>(); // Trisc::SEMPOST for context acquire
 
-        sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>(); // Trisc::SEMPOST for context acquire
-
-        // Stall unpacker until pending CFG writes from Trisc have completed
-        sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
+            // Stall unpacker until pending CFG writes from Trisc have completed
+            sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
+        }
 
         if (reuse_a)
         {
@@ -788,7 +927,10 @@ inline void _llk_unpack_AB_matmul_(
         }
 
         // T6::SEMGET for context release
-        sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
+        if constexpr (auto_ttsync != 2)
+        {
+            sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
+        }
 
         // Switch unpacker config context
         hal_lib::switch_config_context(unp_cfg_context);

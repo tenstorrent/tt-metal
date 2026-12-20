@@ -81,6 +81,7 @@ from helpers.test_variant_parameters import (
     MATMUL_ROW_MOP,
     MATMUL_STREAM_NARROW,
     MATMUL_TINY_ROWS,
+    MATMUL_UNPACK_TTSYNC,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
@@ -166,6 +167,7 @@ def test_matmul(
     source="sources/matmul_test.cpp",
     llk_row=False,
     end_fold=False,
+    unpack_ttsync=False,
     reuse_dir=0,
 ):
     torch_format = format_dict[formats.output_format]
@@ -228,6 +230,7 @@ def test_matmul(
             *([MATMUL_ROW_MOP()] if row_mop else []),
             *([MATMUL_LLK_ROW()] if llk_row else []),
             *([MATMUL_END_FOLD()] if end_fold else []),
+            *([MATMUL_UNPACK_TTSYNC()] if unpack_ttsync else []),
             *MATMUL_STREAM_NARROW.for_block(
                 formats,
                 dest_acc,
@@ -419,6 +422,28 @@ def _run_matmul_full_sync(math_fidelity, formats, dims, dest_acc):
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+# The matmul unpack with its row base addresses written through the GPRs and WRCFG under Auto TTSync (auto_ttsync 1 of matmul_test.cpp, which
+# enables Auto TTSync before the kernel and restores it after, as the TRISC wrapper does), over the sweep of test_matmul against the golden.
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    math_fidelity=ALL_MATH_FIDELITIES,
+    **flat_axes(MATMUL_AXIS_NAMES, ALL_MATMUL_COMBINATIONS),
+)
+def test_matmul_unpack_ttsync_all_combinations(
+    math_fidelity, formats, dest_acc, ct_dim, rt_dim, kt_dim
+):
+    test_matmul(
+        math_fidelity,
+        formats,
+        dest_acc,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        unpack_ttsync=True,
+    )
 
 
 # A dynamic throttle change between k steps (matmul_dyn_switch_test.cpp: even steps run the form of the init, odd ones the

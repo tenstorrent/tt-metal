@@ -9,12 +9,13 @@
 #ifdef ARCH_BLACKHOLE
 
 // Compile-time marks a kernel's source sets as it is parsed: completing set<N> makes used(tag<N>) callable, so
-// is_used<N>(0) reads true from that point on. tag 0: a plain matmul call runs the ttsync unpack; tag 3: the kernel
-// names a fast tilize init; tag 4: a plain matmul call polls; tag 5: a plain call of constant block keys runs the
-// ttsync unpack on its cell in a kernel the class rule keeps polling; tags 7 and 8: a plain matmul call whose ct and rt
-// are (8) or are not (7) constant expressions; tag 13: a call or init of a constant one-tile block (14 unread); tag 15:
-// a math init or call of constant kt 1 (16 unread); tag 17: an unpack call of a constant one-tile block of constant kt
-// 1, 18 any other unpack call.
+// is_used<N>(0) reads true from that point on. tag 0: a plain matmul call runs the ttsync unpack, read by the kernel
+// hooks of the compute API (matmul.h) at the end of the unit; tag 3: the kernel names a fast tilize init; tag 4: a
+// plain matmul call polls; tag 5: a plain call of constant block keys runs the ttsync unpack on its cell in a kernel
+// the class rule keeps polling; tags 7 and 8: a plain matmul call whose ct and rt are (8) or are not (7) constant
+// expressions; tag 13: a call or init of a constant one-tile block (14 unread); tag 15: a math init or call of constant
+// kt 1 (16 unread); tag 17: an unpack call of a constant one-tile block of constant kt 1, 18 any other unpack call; tag
+// 23: a matmul_block_init or matmul_block whose unpack runs ttsync rows (explicit or plain).
 namespace ckernel::matmul_fe_mark {
 // Tags 1 and 2 are the self-test's below; 3 is set by the fast tilize inits (tilize.h)
 inline constexpr int tag_self_test_direct = 1;
@@ -25,10 +26,13 @@ inline constexpr int tag_fast_tilize = 3;
 inline constexpr int tag_matmul_block_runtime = 7;
 inline constexpr int tag_matmul_block_constant = 8;
 inline constexpr int tag_lofi_fp32_flip_cell = 21;
+// Set by a matmul_block_init or matmul_block whose unpack runs ttsync rows; the kernel hooks of matmul.h enable
+// Auto TTSync for the kernel when it is set
+inline constexpr int tag_unpack_ttsync_rows = 23;
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wnon-template-friend"
 // tag 21: a matmul_block call in a LoFi fp32 half-sync bmm cell that keeps the post-first section end (22 unread).
-// The next free tag is 23.
+// The next free tag is 24.
 template <int>
 struct tag {
     friend auto used(tag);

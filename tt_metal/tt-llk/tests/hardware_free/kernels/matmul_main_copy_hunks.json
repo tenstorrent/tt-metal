@@ -16,9 +16,9 @@
     {
      "original_first_line": "#include \"ckernel.h\"",
      "copy_first_line": "#include \"llk_unpack_AB_matmul.h\"",
-     "original_lines": 18,
+     "original_lines": 19,
      "copy_lines": 1,
-     "sha256": "b787c56019a1fbb9",
+     "sha256": "793506bbff4c50a3",
      "reason": "includes: the copy includes llk_unpack_AB_matmul.h (which carries the original's includes and the hal_lib unpack helpers) instead of repeating its own includes"
     },
     {
@@ -32,10 +32,10 @@
     {
      "original_first_line": "",
      "copy_first_line": "",
-     "original_lines": 93,
+     "original_lines": 146,
      "copy_lines": 0,
-     "sha256": "68575551ee4cb5b2",
-     "reason": "the original's hal_lib unpack helpers, LLK_UNPACK_AUTO_TTSYNC_OFF and the static_assert on the constants of llk_matmul_forms.h are not repeated: the copy includes the original; the original also keeps the reuse direction its init programmed (unpack_matmul_init_reuse_a), which only its asserts read"
+     "sha256": "12a50ee5e52a784b",
+     "reason": "the original's hal_lib unpack helpers, LLK_UNPACK_AUTO_TTSYNC_OFF and the static_assert on the constants of llk_matmul_forms.h are not repeated: the copy includes the original; the original also keeps the reuse direction its init programmed (unpack_matmul_init_reuse_a), which only its asserts read. [LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
     },
     {
      "original_first_line": " * Whether a source data format is one the 8-bit stream body serves: the block float formats of 8 bits per datum or less that the tests run",
@@ -86,12 +86,12 @@
      "reason": "[LLK][BH][MATMUL] 8-bit streamed operand at the 8-bit rate: stream_narrow (a template argument of _llk_unpack_AB_matmul_init_) streams an operand of 8 bits per datum or less with one tile body per config context and one CFGSHIFTMASK per tile for the address advance (_llk_unpack_AB_matmul_narrow_mop_config_). _llk_unpack_AB_matmul_stream_narrow_ picks it: a full-sync 16-bit DEST only, not for a single HiFi4 tile or a LoFi column of tiles, and not where the default body already runs the math thread at its floor (tiles of 8 rows, or of 4 rows or fewer in rows of under 8 tiles)."
     },
     {
-     "original_first_line": " * @tparam auto_ttsync: Reserved: only checked by the static asserts; the metal init passes 0. Pass the same value to the execute.",
+     "original_first_line": " * @tparam auto_ttsync: 0 polls for a free context before each row (main's unpack). Non-zero keeps the poll (except 2) but writes each row's base addresses",
      "copy_first_line": "",
-     "original_lines": 6,
+     "original_lines": 9,
      "copy_lines": 0,
-     "sha256": "82d8b8255f4ded34",
-     "reason": "[LLK][BH][MATMUL] 8-bit streamed operand at the 8-bit rate: stream_narrow (a template argument of _llk_unpack_AB_matmul_init_) streams an operand of 8 bits per datum or less with one tile body per config context and one CFGSHIFTMASK per tile for the address advance (_llk_unpack_AB_matmul_narrow_mop_config_). _llk_unpack_AB_matmul_stream_narrow_ picks it: a full-sync 16-bit DEST only, not for a single HiFi4 tile or a LoFi column of tiles, and not where the default body already runs the math thread at its floor (tiles of 8 rows, or of 4 rows or fewer in rows of under 8 tiles)."
+     "sha256": "614fdefa2e58ba92",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
     },
     {
      "original_first_line": " * @param held_a: The operand a reuse_dir 3 block holds, 0 in1 (SrcA) or 1 in0 (SrcB); read only with reuse_dir 3. It is kept for this",
@@ -100,6 +100,14 @@
      "copy_lines": 0,
      "sha256": "5f37f1b471e0062b",
      "reason": "the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+    },
+    {
+     "original_first_line": " * @note With auto_ttsync, run a new init after any unpack config write, and while the form is on let no RISC store target a",
+     "copy_first_line": "",
+     "original_lines": 2,
+     "copy_lines": 0,
+     "sha256": "d77afae56bcb47cd",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
     },
     {
      "original_first_line": "template <",
@@ -126,6 +134,14 @@
      "reason": "the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
     },
     {
+     "original_first_line": "",
+     "copy_first_line": "",
+     "original_lines": 7,
+     "copy_lines": 0,
+     "sha256": "38b05394128d619e",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
+    },
+    {
      "original_first_line": "    static_assert(",
      "copy_first_line": "    _llk_unpack_AB_matmul_mop_config_<kernel_broadcast_a, kernel_broadcast_b>(ct_dim, rt_dim, in0_tensor_shape, in1_tensor_shape);",
      "original_lines": 13,
@@ -142,20 +158,20 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
     },
     {
-     "original_first_line": " * @tparam dest_max_tiles: The 32x32 tiles DEST holds in the kernel's sync and accumulation mode (get_dest_max_tiles), which",
+     "original_first_line": " * @tparam auto_ttsync: The value passed to @ref _llk_unpack_AB_matmul_init_.",
      "copy_first_line": "",
-     "original_lines": 3,
+     "original_lines": 4,
      "copy_lines": 0,
-     "sha256": "c9bddc2eff8baab8",
-     "reason": "[LLK][BH][MATMUL] Context 1 unpack covers 16 tiles: in config context 1 the unpack MOP runs with the full 16-bit zmask where DEST holds 16 tiles (max_row_tiles up to the DEST capacity, 16 at most). A row above max_row_tiles asserts. With main's 0xff, a full-sync block that streams 9 to 16 tiles unpacked every tile past the eighth from the wrong address on every other call (every 1x16 and 16x1 block). The call asserts that a row fits DEST."
+     "sha256": "6a7a4bbc52c72621",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
     },
     {
-     "original_first_line": " * @tparam auto_ttsync, hoist_rows, one_tile_calls: Reserved, not read by any kernel in this change.",
+     "original_first_line": " * @tparam hoist_rows, one_tile_calls: Reserved, not read by any kernel in this change.",
      "copy_first_line": "",
      "original_lines": 7,
      "copy_lines": 0,
-     "sha256": "a2205aebd4242c3c",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+     "sha256": "0afc3d421dc42355",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
     },
     {
      "original_first_line": "template <",
@@ -174,12 +190,12 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
     },
     {
-     "original_first_line": "    static_assert(",
+     "original_first_line": "#if defined(TT_METAL_TTSIM)",
      "copy_first_line": "",
-     "original_lines": 4,
+     "original_lines": 25,
      "copy_lines": 0,
-     "sha256": "609d643c1d3be21a",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+     "sha256": "9715d0d778a6e32d",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
     },
     {
      "original_first_line": "    const bool reuse_a             = matmul_call_reuse_a<reuse_dir>(ct_dim, rt_dim, held_a);",
@@ -214,12 +230,52 @@
      "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row unpack: two held tiles go to the two banks of their source, then the streamed tiles are unpacked once for both; an odd held dimension ends on one held tile. The in0 face-by-face flag (unpB_partial_face) is read by the two-row assert that requires whole faces."
     },
     {
+     "original_first_line": "        if constexpr (auto_ttsync)",
+     "copy_first_line": "",
+     "original_lines": 53,
+     "copy_lines": 0,
+     "sha256": "c7b928e878f5be7d",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
+    },
+    {
+     "original_first_line": "            // Validate and configure addresses (note: address_b goes to SEC0, address_a to SEC1 for matmul)",
+     "copy_first_line": "        // Wait for free context",
+     "original_lines": 2,
+     "copy_lines": 2,
+     "sha256": "1e2b6a68b14da8ac",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
+    },
+    {
+     "original_first_line": "            sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>(); // Trisc::SEMPOST for context acquire",
+     "copy_first_line": "        // Validate and configure addresses (note: address_b goes to SEC0, address_a to SEC1 for matmul)",
+     "original_lines": 1,
+     "copy_lines": 2,
+     "sha256": "9a116891c28d76e8",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
+    },
+    {
+     "original_first_line": "            // Stall unpacker until pending CFG writes from Trisc have completed",
+     "copy_first_line": "        sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>(); // Trisc::SEMPOST for context acquire",
+     "original_lines": 3,
+     "copy_lines": 4,
+     "sha256": "d1b27a43561360b3",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
+    },
+    {
      "original_first_line": "        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : context_1_zmask);",
      "copy_first_line": "        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : 0xff);",
      "original_lines": 9,
      "copy_lines": 1,
      "sha256": "f0f1ca6c606242ca",
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+    },
+    {
+     "original_first_line": "        if constexpr (auto_ttsync != 2)",
+     "copy_first_line": "        sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();",
+     "original_lines": 4,
+     "copy_lines": 1,
+     "sha256": "fea3083a84c65da9",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the matmul unpack can take Auto TTSync for its row address stores (auto_ttsync): the stores wait in hardware for the previous row's WRCFGs instead of behind the per row unpack stall, and the context poll stays (auto_ttsync 2 has none). _llk_unpack_AB_matmul_ttsync_enable_ and _restore_ bracket a kernel that runs it."
     },
     {
      "original_first_line": "",
@@ -276,20 +332,20 @@
      "reason": "the copy opens namespace mm_main"
     },
     {
-     "original_first_line": "// matmul_kernel_ttsync of the kernel's JIT inputs",
+     "original_first_line": "// Whether the kernel may run the Auto TTSync unpack rows (class rule and cell picks). Each condition comes from kernels that hung under the",
      "copy_first_line": "// Unified cores of the CB-id API below. The LLKOperand API (experimental/2_0/) calls the global versions in",
-     "original_lines": 20,
+     "original_lines": 53,
      "copy_lines": 4,
-     "sha256": "d5fa25a5e4a0c6cb",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+     "sha256": "45e2b0f2b753b52f",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the init and the call pass auto_ttsync on; static_asserts allow it only in a kernel the firmware restores. llk_unpack_AB_matmul_kernel_ttsync keeps the polling unpack in the chunk gated delta kernels (32 or 33 configured CBs at HiFi4 with a 32-bit DEST), as it does for a LoFi kernel bound by the kernel config buffer. llk_unpack_AB_matmul_kernel_ttsync_allowed keeps it in a kernel with a 16-bit DEST or with a narrow or short tile CB (kernels of both kinds hung under the ttsync rows)."
     },
     {
      "original_first_line": "    const ckernel::TensorShape in1_tensor_shape,",
      "copy_first_line": "    const ckernel::TensorShape in1_tensor_shape) {",
-     "original_lines": 8,
+     "original_lines": 15,
      "copy_lines": 2,
-     "sha256": "0704b0fbf7b29585",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync.; the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+     "sha256": "e5e2327a5867de15",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the init and the call pass auto_ttsync on; static_asserts allow it only in a kernel the firmware restores. llk_unpack_AB_matmul_kernel_ttsync keeps the polling unpack in the chunk gated delta kernels (32 or 33 configured CBs at HiFi4 with a 32-bit DEST), as it does for a LoFi kernel bound by the kernel config buffer.; the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
     },
     {
      "original_first_line": "// kt_per_section, out_format, unkeyed_hoist, one_tile_key and unhoist: reserved, not read by any kernel in this change.",
@@ -302,18 +358,18 @@
     {
      "original_first_line": "    const std::uint32_t kt_dim,",
      "copy_first_line": "    const std::uint32_t kt_dim) {",
-     "original_lines": 2,
+     "original_lines": 11,
      "copy_lines": 1,
-     "sha256": "e03a18b518b2bba8",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+     "sha256": "3b1b9b2732e693aa",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the init and the call pass auto_ttsync on; static_asserts allow it only in a kernel the firmware restores. llk_unpack_AB_matmul_kernel_ttsync keeps the polling unpack in the chunk gated delta kernels (32 or 33 configured CBs at HiFi4 with a 32-bit DEST), as it does for a LoFi kernel bound by the kernel config buffer."
     },
     {
      "original_first_line": "    _llk_unpack_AB_matmul_<",
      "copy_first_line": "    _llk_unpack_AB_matmul_(",
      "original_lines": 11,
      "copy_lines": 1,
-     "sha256": "539bb967643e70fa",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
+     "sha256": "b3a06db8224253ad",
+     "reason": "[LLK][BH][MATMUL] Matmul unpack TTSync per measured cell: the init and the call pass auto_ttsync on; static_asserts allow it only in a kernel the firmware restores. llk_unpack_AB_matmul_kernel_ttsync keeps the polling unpack in the chunk gated delta kernels (32 or 33 configured CBs at HiFi4 with a 32-bit DEST), as it does for a LoFi kernel bound by the kernel config buffer."
     },
     {
      "original_first_line": "        kt_dim,",

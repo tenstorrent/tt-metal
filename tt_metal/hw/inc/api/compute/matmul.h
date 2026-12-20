@@ -372,6 +372,15 @@ constexpr bool matmul_fe_hifi3_f32_bfp8_block() {
 #endif
 }
 
+// The cut of the TRISC wrapper's ttsync enable. D makes the probes dependent, so the read happens where the template is
+// instantiated (the end of the unit), where tag 8 of a call inside a function template exists: the same point and the
+// same marks as matmul_fe_unpack_ttsync.
+template <typename D>
+constexpr bool matmul_fe_ttsync_cut() {
+    return (matmul_fe_hifi3_wide() && !matmul_fe_mark::is_used_d<8, D>(0)) || matmul_fe_one_tile_kt1_cut<D>() ||
+           matmul_fe_hifi3_f32_bfp8_block();
+}
+
 #ifdef TRISC_MATH
 // A compile-time arg the kernel names (minimal_matmul: M_block_tiles, M_blocks_per_core), else 0
 #ifdef KERNEL_COMPILE_TIME_ARG_MAP
@@ -503,6 +512,20 @@ constexpr bool llk_matmul_row_mop_off() {
     return false;
 }
 
+// Whether a call of this kernel can pick the ttsync rows on its cell (matmul_fe_cell_mark, value 3 or 4): only where
+// the class rule (llk_unpack_AB_matmul_kernel_ttsync) polls, since a class that serves takes them anyway, and not in a
+// kernel bound by the kernel config buffer (LLK_SIZE_MODE), whose calls keep the polling unpack, so its init orders
+// nothing for ttsync rows. A constexpr of the kernel's fidelity, sync mode and CB formats, so it reads the same
+// wherever the compiler instantiates the init.
+constexpr bool llk_matmul_kernel_cell_picks_possible() {
+#if defined(UCK_CHLKC_UNPACK)
+    return !LLK_SIZE_MODE && llk_unpack_AB_matmul_kernel_ttsync_allowed() &&
+           !matmul_kernel_ttsync(MATH_FIDELITY, DST_SYNC_MODE == DstSync::SyncFull, DST_ACCUM_MODE, unpack_src_format);
+#else
+    return false;
+#endif
+}
+
 // The unpack_auto_ttsync the unpack calls run: the caller's, except on a block (keys given) that is a main form cell or
 // where the ttsync unpack measured slower than the default unpack (matmul_unpack_ttsync_cell). Decided at compile time,
 // so the unpack code of every other block is unchanged.
@@ -598,6 +621,40 @@ constexpr bool matmul_fe_unkeyed_hoist() {
     }
 #endif
 }
+
+}  // namespace ckernel
+#if defined(ARCH_BLACKHOLE) && defined(UCK_CHLKC_UNPACK) && defined(LLK_UNPACK_AB_MATMUL_TTSYNC_RESTORE)
+// Whether the kernel runs the ttsync matmul unpack. Function templates over D: a mark a kernel sets inside a function
+// template (a matmul call in a template body) exists only when that template is instantiated, at the end of the unit,
+// so the probes are read there (is_used_d), as the unpack side does.
+template <typename D>
+constexpr bool unpack_matmul_ttsync_wanted() {
+    return (llk_unpack_AB_matmul_kernel_ttsync() && ckernel::matmul_fe_mark::is_used_d<0, D>(0) &&
+            !ckernel::matmul_fe_ttsync_cut<D>()) ||
+           ckernel::matmul_fe_mark::is_used_d<5, D>(0) ||
+           // a matmul_block_init or matmul_block with explicit template arguments sets no plain mark; one whose unpack runs ttsync rows
+           // sets this one, so the kernel enables Auto TTSync for it
+           ckernel::matmul_fe_mark::is_used_d<ckernel::matmul_fe_mark::tag_unpack_ttsync_rows, D>(0);
+}
+template <typename D>
+[[gnu::always_inline]] inline void unpack_matmul_ttsync_enable() {
+    // once per kernel that names a plain matmul_block_init, so a matmul re-init costs nothing for it
+    if constexpr (unpack_matmul_ttsync_wanted<D>()) {
+        _llk_unpack_AB_matmul_ttsync_enable_();
+    }
+}
+template <typename D>
+[[gnu::always_inline]] inline void unpack_matmul_ttsync_restore() {
+    // the next kernel on the core starts with Auto TTSync off and the default MOP and REPLAY declarations
+    if constexpr (unpack_matmul_ttsync_wanted<D>()) {
+        _llk_unpack_AB_matmul_ttsync_restore_();
+    }
+}
+// the hooks trisck.cc calls around run_kernel(): Auto TTSync is enabled before the kernel and restored after it
+#define LLK_KERNEL_ENTER() unpack_matmul_ttsync_enable<std::integral_constant<int, 0>>()
+#define LLK_KERNEL_EXIT() unpack_matmul_ttsync_restore<std::integral_constant<int, 0>>()
+#endif
+namespace ckernel {
 
 #ifdef TRISC_MATH
 // llk_math_matmul_tile_mop, and the row form at HiFi2 half sync with a 32-bit DEST in a kernel with a constant block
@@ -695,6 +752,16 @@ constexpr std::uint32_t matmul_fe_rowform_min_kt() {
 }
 #endif
 
+// The Auto TTSync mode the last matmul init gave the unpack thread. The init orders the unpack config stores once for the ttsync rows
+// (STALLWAIT in _llk_unpack_AB_matmul_init_), so a call that takes them needs an init that was given a non-zero mode; matmul_block_llk asserts it.
+// Only written through LLK_ASSERT_BLOCK and read inside LLK_ASSERT: without ENABLE_LLK_ASSERT it is declared and never defined, so any other use
+// fails to link.
+#ifdef ENABLE_LLK_ASSERT
+inline std::uint32_t matmul_unpack_init_ttsync = 0;
+#else
+extern std::uint32_t matmul_unpack_init_ttsync;
+#endif
+
 // The unpack and math inits of matmul_block_init for the reuse direction the LLK runs
 template <
     std::uint32_t llk_dir,
@@ -724,6 +791,9 @@ ALWI void matmul_block_init_llk(
         "matmul_block_init: a call with main's keys takes the stream Z step or the unhoisted unpack of a block cell");
     UNPACK((llk_unpack_AB_matmul_init<unpack_ttsync, stream_z, llk_dir>(
         in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim, held_a)));
+#if defined(UCK_CHLKC_UNPACK)
+    LLK_ASSERT_BLOCK(matmul_unpack_init_ttsync = unpack_ttsync);
+#endif
 #ifdef TRISC_MATH
     if constexpr (matmul_fe_main_math<llk_dir, row_mop_on, kt_key, form_out, in1_order, row_end_fold, in0_format, in1_format, out_format, block_rt, block_ct>()) {
         if constexpr (matmul_fe_rowform_min_kt<llk_dir, row_mop_on, kt_key>() != 0) {
@@ -838,6 +908,11 @@ ALWI void matmul_block_llk(
     static_assert(
         matmul_fe_main_keys_take_main_unpack<llk_dir, row_mop_on, kt_key, form_out, in1_order, row_end_fold, in0_format, in1_format, out_format, block_rt, block_ct, block_kt, stream_z>(),
         "matmul_block: a call with main's keys takes the stream Z step or the unhoisted unpack of a block cell");
+#if defined(UCK_CHLKC_UNPACK)
+    LLK_ASSERT(
+        unpack_ttsync == 0 || matmul_unpack_init_ttsync != 0,
+        "matmul_block takes the ttsync unpack rows but the last matmul init was given no Auto TTSync mode, so it did not order the unpack config stores");
+#endif
     constexpr bool one_tile_key = block_rt == 1 && block_ct == 1;
     UNPACK((llk_unpack_AB_matmul<
             unpack_ttsync,
@@ -1140,8 +1215,13 @@ ALWI void matmul_block_main_row_mop(
  * rt_dim. It sets the math ADDR_MOD_3 and 5; matmul_block writes ADDR_MOD_6 for the call and restores the SFPU invariants (ADDR_MOD_6 dest += 2,
  * ADDR_MOD_7 {0,0,0}) before it returns, so SFPU ops may run between this init and matmul_block.
  *
- * Template parameter unpack_auto_ttsync (ignored outside Blackhole): reserved, not read by any kernel in this change (the init runs the polling unpack).
- * The same value in matmul_block.
+ * Template parameter unpack_auto_ttsync (ignored outside Blackhole): row base addresses under Auto TTSync instead of polling
+ * for a free context, the same value in matmul_block. The plain matmul_block_init and matmul_block macros decide it per kernel and per cell and
+ * leave marks; from those marks the compute API enables Auto TTSync before the kernel runs and restores it after the kernel (LLK_KERNEL_ENTER and
+ * LLK_KERNEL_EXIT, which trisck.cc calls around run_kernel()). A call with explicit template arguments (matmul_block_init<...>) leaves no plain
+ * mark; a non-zero value there sets the mark of the ttsync rows, which enables Auto TTSync for the kernel as well. Nothing turns Auto TTSync off on
+ * _uninit_ or before a non-matmul unpack of the same kernel: those unpacks run with its holds (TRACK_GPR and TRACK_TENSIX_INSTRUCTIONS) until
+ * the kernel ends. The value 2 of the LLK is not available through the compute API.
  *
  * Template parameters kt_per_section and out_format (ignored outside Blackhole): the matmul_block calls per DEST section
  * and the packed output format, which pick the unpack and math forms (matmul_default_form); 0 and Invalid keep the
@@ -1219,10 +1299,27 @@ ALWI void matmul_block_init(
         !llk_matmul_row_mop_off<block_rt, block_ct, block_kt, in0_format, in1_format, out_format>();
     constexpr std::uint32_t unpack_ttsync =
         keyed ? llk_matmul_unpack_ttsync<unpack_auto_ttsync, block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() : 0;
+    // The Auto TTSync value the init gives the unpack. A block the cell rule cuts to the polling unpack still takes what a call whose block the
+    // front end cannot see (a run-time width or height) runs: that call is never cut, so the kernel's calls may take the ttsync rows after this
+    // init. In a kernel whose class rule polls, a call of constant block keys may also pick the ttsync rows on its cell (value 3,
+    // matmul_fe_cell_mark); the init cannot read the marks of calls the compiler instantiates after it, so every such kernel's init takes 3.
+    // The init orders the unpack config stores once for those rows (_llk_unpack_AB_matmul_init_), which they rely on; a keyed call that polls
+    // after it is unaffected. Only constexpr facts of the init's own arguments and of the kernel decide, never a mark set by a call.
+    constexpr std::uint32_t unpack_ttsync_unseen =
+        llk_matmul_unpack_ttsync<unpack_auto_ttsync, 0, 0, 0, DataFormat::Invalid, DataFormat::Invalid, DataFormat::Invalid>();
+    constexpr std::uint32_t unpack_ttsync_init =
+        (keyed && dir == 0 && unpack_ttsync == 0)
+            ? (unpack_ttsync_unseen != 0 ? unpack_ttsync_unseen : (llk_matmul_kernel_cell_picks_possible() ? 3 : 0))
+            : unpack_ttsync;
     constexpr std::uint32_t stream_z_on = keyed ? stream_z : 0;
     constexpr DataFormat form_out = row_mop_form != 0 ? matmul_forced_form_key(row_mop_form)
                                     : keyed ? (out_format != DataFormat::Invalid ? out_format : form_out_key)
                                             : DataFormat::Invalid;
+#if defined(UCK_CHLKC_UNPACK)
+    if constexpr (unpack_ttsync != 0) {
+        (void)sizeof(matmul_fe_mark::set<matmul_fe_mark::tag_unpack_ttsync_rows + 0 * unpack_ttsync>);
+    }
+#endif
 #endif
     LLK_SAN_FUNCTION();
     state_configure(in1_cb_id, in0_cb_id, call_line);
@@ -1231,7 +1328,7 @@ ALWI void matmul_block_init(
     if constexpr (dir == 3) {
         matmul_block_init_llk_runtime<unpack_ttsync, stream_z_on, row_mop_on, kt_key, form_out, in1_order, row_end_fold, in0_format, in1_format, out_format, block_rt, block_ct, block_kt>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim);
     } else {
-        matmul_block_init_llk<dir, unpack_ttsync, stream_z_on, row_mop_on, kt_key, form_out, in1_order, row_end_fold, in0_format, in1_format, out_format, block_rt, block_ct, block_kt>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim);
+        matmul_block_init_llk<dir, unpack_ttsync_init, stream_z_on, row_mop_on, kt_key, form_out, in1_order, row_end_fold, in0_format, in1_format, out_format, block_rt, block_ct, block_kt>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim);
     }
     // Dynamic throttling is only available on Blackhole architecture
     MATH((throttled_mop_status = 0));
@@ -1351,6 +1448,11 @@ ALWI void matmul_block(
     constexpr DataFormat form_out = row_mop_form != 0 ? matmul_forced_form_key(row_mop_form)
                                     : keyed ? (out_format != DataFormat::Invalid ? out_format : form_out_key)
                                             : DataFormat::Invalid;
+#if defined(UCK_CHLKC_UNPACK)
+    if constexpr (unpack_ttsync != 0) {
+        (void)sizeof(matmul_fe_mark::set<matmul_fe_mark::tag_unpack_ttsync_rows + 0 * unpack_ttsync>);
+    }
+#endif
 #endif
     LLK_SAN_FUNCTION();
     state_configure(in1_cb_id, in0_cb_id, call_line);
@@ -1539,13 +1641,15 @@ constexpr std::uint32_t matmul_fe_key(const std::uint32_t dim) {
 }
 
 // Whether a plain call of constant cbs and block (ct, rt, kt) runs the ttsync unpack in a kernel whose class rule polls
-// (llk_matmul_forms.h matmul_kernel_ttsync_block); a run-time key (0xFF) keeps the class rule
+// (llk_matmul_forms.h matmul_kernel_ttsync_block); a run-time key (0xFF) keeps the class rule. Not in a kernel bound by
+// the kernel config buffer (LLK_SIZE_MODE): its calls keep the polling unpack, as its inits order nothing for ttsync
+// rows (llk_matmul_kernel_cell_picks_possible).
 template <std::uint32_t in0_cb, std::uint32_t in1_cb, std::uint32_t ct, std::uint32_t rt, std::uint32_t kt>
 constexpr bool matmul_fe_ttsync_cell() {
 #if defined(UCK_CHLKC_UNPACK)
     if constexpr (
-        in0_cb < sizeof(unpack_src_format) && in1_cb < sizeof(unpack_src_format) && ct != MATMUL_ARG_RUNTIME &&
-        rt != MATMUL_ARG_RUNTIME && kt != MATMUL_ARG_RUNTIME) {
+        !LLK_SIZE_MODE && llk_unpack_AB_matmul_kernel_ttsync_allowed() && in0_cb < sizeof(unpack_src_format) &&
+        in1_cb < sizeof(unpack_src_format) && ct != MATMUL_ARG_RUNTIME && rt != MATMUL_ARG_RUNTIME && kt != MATMUL_ARG_RUNTIME) {
 #ifdef PACKER_L1_ACC
         constexpr bool l1_acc = true;
 #else
@@ -1603,7 +1707,8 @@ template <std::uint32_t in0_cb, std::uint32_t in1_cb, std::uint32_t kt>
 constexpr std::uint32_t matmul_fe_rt_ttsync_kt() {
 #if defined(UCK_CHLKC_UNPACK)
     if constexpr (
-        !LLK_SIZE_MODE && in0_cb < sizeof(unpack_src_format) && in1_cb < sizeof(unpack_src_format) &&
+        !LLK_SIZE_MODE && llk_unpack_AB_matmul_kernel_ttsync_allowed() && in0_cb < sizeof(unpack_src_format) &&
+        in1_cb < sizeof(unpack_src_format) &&
         (MATH_FIDELITY != MathFidelity::LoFi ||
          (DST_SYNC_MODE == DstSync::SyncHalf ? !matmul_kernel_lofi_mix(unpack_src_format, MM_THROTTLE != 0)
                                              : !llk_matmul_kernel_mixes_32bit<MM_THROTTLE != 0>()))) {
@@ -2070,12 +2175,24 @@ ALWI void matmul_block_k_fe(const Loop loop) {
 #define MATMUL_FE_PACK_SHAPE(ct, rt) 0
 #define MATMUL_FE_PACK_KT1(kt) 0
 #endif
+#define MATMUL_FE_UCELL(a, b, ct, rt, kt)                                                                      \
+    matmul_block_init_fe<                                                                                      \
+        MATMUL_FE_C(a),                                                                                        \
+        MATMUL_FE_C(b),                                                                                        \
+        0xFFu,                                                                                                 \
+        0xFFu,                                                                                                 \
+        MATMUL_FE_CELL_MARK(a, b, ct, rt, kt) + MATMUL_FE_SHAPE(ct, rt) + MATMUL_FE_PACK_SHAPE(ct, rt) +       \
+            MATMUL_FE_PACK_KT1(kt),                                                                            \
+        MATMUL_FE_KDEC(                                                                                        \
+            a,                                                                                                 \
+            (::ckernel::matmul_fe_keyable<MATMUL_FE_C(a), MATMUL_FE_C(b), MATMUL_FE_CK(ct), MATMUL_FE_CK(rt)>( \
+                MATMUL_FE_CK(kt))))>
 #define MATMUL_FE_UINIT_2(a, b) MATMUL_FE_UINIT(a, b, 1, 1)(__builtin_LINE(), a, b)
 #define MATMUL_FE_UINIT_3(a, b, tr) MATMUL_FE_UINIT(a, b, 1, 1)(__builtin_LINE(), a, b, tr)
 #define MATMUL_FE_UINIT_4(a, b, tr, ct) MATMUL_FE_UINIT(a, b, ct, 1)(__builtin_LINE(), a, b, tr, ct)
 #define MATMUL_FE_UINIT_5(a, b, tr, ct, rt) MATMUL_FE_UINIT(a, b, ct, rt)(__builtin_LINE(), a, b, tr, ct, rt)
-#define MATMUL_FE_UINIT_6(a, b, tr, ct, rt, kt) MATMUL_FE_UINIT(a, b, ct, rt)(__builtin_LINE(), a, b, tr, ct, rt, kt)
-#define MATMUL_FE_UINIT_7(a, b, tr, ct, rt, kt, line) MATMUL_FE_UINIT(a, b, ct, rt)(line, a, b, tr, ct, rt, kt)
+#define MATMUL_FE_UINIT_6(a, b, tr, ct, rt, kt) MATMUL_FE_UCELL(a, b, ct, rt, kt)(__builtin_LINE(), a, b, tr, ct, rt, kt)
+#define MATMUL_FE_UINIT_7(a, b, tr, ct, rt, kt, line) MATMUL_FE_UCELL(a, b, ct, rt, kt)(line, a, b, tr, ct, rt, kt)
 #define matmul_block(...) MATMUL_FE_CAT(MATMUL_FE_UBLOCK_, MATMUL_FE_NARG(__VA_ARGS__))(__VA_ARGS__)
 #define MATMUL_FE_UBCELL(a, b, ct, rt, kt)                                                         \
     matmul_block_fe<                                                                               \

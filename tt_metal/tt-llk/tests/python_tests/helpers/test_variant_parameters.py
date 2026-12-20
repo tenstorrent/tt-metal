@@ -548,6 +548,36 @@ class PACK_UNTILIZE_BENCHMARK(TemplateParameter):
         )
 
 
+@dataclass(init=False, repr=False, eq=False)
+class MATMUL_UNPACK_TTSYNC(TemplateParameter):
+    """Blackhole matmul unpack with the row base addresses written through GPRs and WRCFG under Auto TTSync.
+
+    block (rt, ct, kt, in1, in0, out): the keys of a sweep that forces the opt-in on every cell; the kernel then runs it only where the LLK keeps it
+    (llk_matmul_forms.h matmul_unpack_ttsync_cell), as the compute API does for a caller that gives its block keys. Not a report column; the repr
+    holds it, as the variant hash reads it."""
+
+    def __init__(self, block=None):
+        self.block = block
+
+    def __repr__(self):
+        return (
+            "MATMUL_UNPACK_TTSYNC()"
+            if self.block is None
+            else f"MATMUL_UNPACK_TTSYNC(block={self.block})"
+        )
+
+    def convert_to_cpp(self) -> str:
+        if self.block is None:
+            return "#define MATMUL_UNPACK_TTSYNC"
+        rt, ct, kt, in1, in0, out = self.block
+        return (
+            "#define MATMUL_UNPACK_TTSYNC\n"
+            "#define MATMUL_TTSYNC_BLOCK\n"
+            f"constexpr std::uint32_t MATMUL_TTSYNC_RT = {rt}, MATMUL_TTSYNC_CT = {ct}, MATMUL_TTSYNC_KT = {kt};\n"
+            f"constexpr DataFormat MATMUL_TTSYNC_IN1 = DataFormat::{in1.name}, MATMUL_TTSYNC_IN0 = DataFormat::{in0.name}, MATMUL_TTSYNC_OUT = DataFormat::{out.name};"
+        )
+
+
 @dataclass
 class CONFIGURE_REMAP(TemplateParameter):
     """Blackhole fast untilize / fast tilize: False selects the skip-remap math init (Dest remap already configured)."""

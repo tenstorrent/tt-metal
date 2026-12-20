@@ -17,6 +17,7 @@ set(UNIT_TESTS_LLK_SRC
     test_golden_impls.cpp
     test_hadamard_compute.cpp
     test_matmul_phase_class_assert.cpp
+    test_matmul_ttsync_gate.cpp
     test_mul_reduce_scalar.cpp
     test_mxfp4_typecast.cpp
     test_mxfp6_typecast.cpp
