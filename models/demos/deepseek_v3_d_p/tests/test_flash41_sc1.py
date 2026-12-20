@@ -39,6 +39,8 @@ pytestmark = [
 
 
 def _memory(mesh, phase):
+    grid = mesh.compute_with_storage_grid_size()
+    print(f"[SC1] worker_grid={grid.x}x{grid.y} workers_per_chip={grid.x*grid.y}", flush=True)
     view = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
     print(
         f"[SC1] {phase} allocated_B_per_chip={view.total_bytes_allocated_per_bank*view.num_banks} "

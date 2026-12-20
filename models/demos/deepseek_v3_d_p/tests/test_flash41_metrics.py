@@ -44,3 +44,27 @@ def test_reject_incomplete(expect_error):
         measure(rows, False)
     with expect_error(ValueError, "five measured"):
         report([], None, False)
+
+
+def test_grouped_expert_work(expect_error):
+    import torch
+
+    from models.demos.deepseek_v3_d_p.tests.flash41.expert_work import WEIGHT_BYTES, analyze, counts
+
+    scores = torch.zeros((5120, 384))
+    scores[:, :6] = 0.25
+    peak = counts(scores)
+    assert peak["groups"] == peak["serial_batch_max_groups"] == 960
+    assert peak["unique_experts"] == 6
+    model = analyze([peak], 120, 1350)
+    assert model["issued_over_useful"] == 1
+    assert model["busiest_chip_streamed_weight_B"] == 960 * WEIGHT_BYTES
+    # Six disjoint choices per token. Every 32-token row group fires 192 experts.
+    scores.zero_()
+    scores.view(160, 32, 384)[:, :, :192].copy_(torch.eye(32).repeat_interleave(6, dim=1))
+    worst = counts(scores)
+    assert worst["groups"] == 32 * 960
+    assert analyze([worst], 120, 1350)["issued_over_useful"] == 32
+    scores[0, 0] = 0
+    with expect_error(ValueError, "exactly six"):
+        counts(scores)
