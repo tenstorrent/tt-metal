@@ -27,7 +27,8 @@ using namespace ckernel;
  * @param num_tiles: Number of tiles to unpack at a time for SrcA; SrcB will only have its first face unpacked.
  * @param clear_data_src: Clear the data source bank before every face, values = <true/false>
  * @tparam TILE_BANK: REDUCE_ROW SUM/AVG of a full 4-face tile: one UNPACR writes the whole tile into one SrcB bank and sets one data valid
- *         (the math side must run @ref _llk_math_reduce_init_ with the same TILE_BANK); ignored for any other shape or clear_data_src.
+ *         (the math side must run @ref _llk_math_reduce_init_ with the same TILE_BANK); take it from @ref reduce_row_tile_bank, which
+ *         is false on the 4-row FPU. Any other shape, or clear_data_src, keeps one bank per face (@ref reduce_row_tile_bank_tile).
  */
 template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION, bool TILE_BANK = false>
 inline void _llk_unpack_reduce_mop_config_(
@@ -43,10 +44,11 @@ inline void _llk_unpack_reduce_mop_config_(
 
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
 
-    if constexpr (swap_operands && TILE_BANK)
+    static_assert(!TILE_BANK || (swap_operands && FACE_R_DIM == 2 * MATH_ROWS), "TILE_BANK is for Row SUM/AVG on the 8-row FPU, see reduce_row_tile_bank");
+    if constexpr (TILE_BANK)
     {
-        // Same shape rule as _reduce_row_sum_tile_bank_ on the math thread (the 4-row FPU stays per face)
-        if (!clear_data_src && num_faces == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM && FACE_R_DIM == 2 * MATH_ROWS)
+        // The shape rule the math thread applies in _llk_math_reduce_init_; clear_data_src is set for exactly the MxFp4_2x data
+        if (reduce_row_tile_bank_tile(tensor_shape, clear_data_src))
         {
             // One UNPACR writes all four faces into one SrcB bank and sets its data valid once
             const std::uint32_t unpack_data_tile = TT_OP_UNPACR1_TILE_INC(0, 1 /*Src Tile Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/);
