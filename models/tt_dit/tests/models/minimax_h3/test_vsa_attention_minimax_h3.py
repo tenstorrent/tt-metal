@@ -81,7 +81,6 @@ from .common import (
     _ring_8k,
     format_host_times,
     grid_position_ids,
-    pcc as _pcc,
     randomize_norm_weights,
     upload_rope,
 )
@@ -131,6 +130,11 @@ def _fitting_rung(rung: int, segments: tuple[Segment, ...], sp: int, tile_size: 
     if rung >= need:
         return rung
     return min(r for r in (*MINIMAX_H3_BUCKET_LADDER_4X8, *MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8) if r >= need)
+
+
+def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
+    a, b = a.flatten().double(), b.flatten().double()
+    return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
 
 
 def mask_to_kept(mask: torch.Tensor, geometry, nt_pad: int) -> torch.Tensor:
