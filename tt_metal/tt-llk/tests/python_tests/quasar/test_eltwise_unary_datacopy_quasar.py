@@ -36,6 +36,7 @@ from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
+    COPY_BLOCK,
     DATA_COPY_TYPE,
     DEST_INDEX,
     DEST_SYNC,
@@ -111,7 +112,7 @@ def generate_eltwise_unary_datacopy_combinations(
                         tile_shape = construct_tile_shape(tile_dims)
                         dimensions_list = (
                             generate_perf_input_dimensions(
-                                dest_acc, dest_sync, tile_shape
+                                sizing_dest_acc, dest_sync, tile_shape
                             )
                             if is_perf
                             else (dimensions_fn or generate_reduced_input_dimensions)(
@@ -164,13 +165,19 @@ def generate_eltwise_unary_datacopy_combinations(
     return combinations
 
 
+# Float32 reaches the copied source register (SrcA for A2D, SrcB for B2D) as Tf32 (32-bit Dest)
+# or Float16_b (16-bit Dest). Quasar has no Bfp8_b.
 DATACOPY_FORMATS = (
     input_output_formats(
         [
             DataFormat.Float16_b,
         ]
     )
-    + [InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32)]
+    + [
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+    ]
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 )
 # Column names of the tuples ``generate_eltwise_unary_datacopy_combinations`` returns.
@@ -192,15 +199,6 @@ PERF_DATACOPY_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
     shared_dimensions=True,
 )
 
-# Float32 reaches SrcA as Tf32 (32-bit Dest) or Float16_b (16-bit Dest).
-DATACOPY_FLOAT32_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
-    [
-        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
-        InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
-    ],
-    tile_sizes=[(32, 32)],
-)
-
 # Identity integer datacopy through SrcA/SrcB. Int32 does not fit the 19-bit source registers, so
 # it can only unpack straight to Dest; test_unpack_unary_operand_quasar covers it on UnpDest.
 DATACOPY_INT_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
@@ -216,6 +214,33 @@ DATACOPY_DEST_DEPTH_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
     tile_sizes=[(32, 32)],
     dimensions_fn=generate_dest_depth_input_dimensions,
 )
+
+
+def generate_block_input_dimensions(dest_acc, dest_sync, tile_shape):
+    """Reduced sizes plus the multi-section Dest-depth sizes, so one block and several blocks both run."""
+    reduced = generate_reduced_input_dimensions(dest_acc, dest_sync, tile_shape)
+    return reduced + [
+        dims
+        for dims in generate_dest_depth_input_dimensions(
+            dest_acc, dest_sync, tile_shape
+        )
+        if dims not in reduced
+    ]
+
+
+# Production copy_block is A2D only, so the block node has no B2D ids.
+DATACOPY_BLOCK_COMBINATIONS = [
+    combination
+    for combination in generate_eltwise_unary_datacopy_combinations(
+        [
+            InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+            InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+        ],
+        tile_sizes=[(32, 32)],
+        dimensions_fn=generate_block_input_dimensions,
+    )
+    if combination[DATACOPY_FLAT_NAMES.index("data_copy_type")] == DataCopyType.A2D
+]
 
 
 @pytest.mark.quasar
@@ -237,6 +262,7 @@ def test_eltwise_unary_datacopy_quasar(
     *,
     is_perf=False,
     perf_report=None,
+    copy_block=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
 
@@ -278,6 +304,7 @@ def test_eltwise_unary_datacopy_quasar(
         "test_name": "sources/quasar/eltwise_unary_datacopy_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             DATA_COPY_TYPE(data_copy_type),
             UNPACKER_ENGINE_SEL(
                 UnpackerEngine.UnpB
@@ -285,6 +312,7 @@ def test_eltwise_unary_datacopy_quasar(
                 else UnpackerEngine.UnpA
             ),
             DEST_SYNC(dest_sync),
+            COPY_BLOCK(copy_block),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -295,7 +323,6 @@ def test_eltwise_unary_datacopy_quasar(
             DEST_INDEX(dest_index),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             generate_input_dim(
                 input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
             ),
@@ -314,6 +341,8 @@ def test_eltwise_unary_datacopy_quasar(
             tile_dimensions=tile_dimensions,
             use_dense_tile_dimensions=True,
         ),
+        # The kernel always unpacks into SrcA (A2D) or SrcB (B2D) and copies with the FPU, so even
+        # a 32-bit input at dest_acc=Yes (where unpacks_to_dest() says Dest) goes through SrcA/SrcB.
         "unpack_to_dest": False,
         "dest_acc": dest_acc,
     }
@@ -336,32 +365,6 @@ def test_eltwise_unary_datacopy_quasar(
         res_tensor,
         formats.output_format,
     ), "Assert against golden failed"
-
-
-@pytest.mark.quasar
-@parametrize(
-    **flat_axes(DATACOPY_FLAT_NAMES, DATACOPY_FLOAT32_COMBINATIONS),
-)
-def test_eltwise_unary_datacopy_float32_quasar(
-    formats,
-    dest_acc,
-    data_copy_type,
-    input_dimensions,
-    dest_sync,
-    dest_index,
-    tile_dimensions,
-):
-    test_eltwise_unary_datacopy_quasar(
-        formats,
-        dest_acc,
-        data_copy_type,
-        input_dimensions,
-        dest_sync,
-        dest_index,
-        tile_dimensions,
-        [PerfRunType.L1_TO_L1],
-        1,
-    )
 
 
 @pytest.mark.quasar
@@ -413,4 +416,31 @@ def test_eltwise_unary_datacopy_dest_depth_quasar(
         tile_dimensions,
         [PerfRunType.L1_TO_L1],
         1,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(DATACOPY_FLAT_NAMES, DATACOPY_BLOCK_COMBINATIONS),
+)
+def test_eltwise_unary_datacopy_block_quasar(
+    formats,
+    dest_acc,
+    data_copy_type,
+    input_dimensions,
+    dest_sync,
+    dest_index,
+    tile_dimensions,
+):
+    test_eltwise_unary_datacopy_quasar(
+        formats,
+        dest_acc,
+        data_copy_type,
+        input_dimensions,
+        dest_sync,
+        dest_index,
+        tile_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        copy_block=True,
     )

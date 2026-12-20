@@ -174,8 +174,8 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
  *
  * @tparam block_ct_dim: Number of input tiles per block.
  * @tparam full_ct_dim: Total number of input tiles across all blocks (must be divisible by block_ct_dim).
- * @tparam narrow_row: True when packing fewer than TILE_C_DIM datums per row.
- * @tparam row_num_datums: Number of datums per output row when narrow_row is set.
+ * @tparam narrow_row: True when packing narrow rows of 1 to FACE_C_DIM datums (row_num_datums).
+ * @tparam row_num_datums: Number of datums per output row; 1 to FACE_C_DIM when narrow_row is set.
  * @tparam dense: True to pack two tiles into one dest region; requires num_faces == 2 and even block_ct_dim.
  * @param pack_src_format: Source (dest register) data format.
  * @param pack_dst_format: Destination (L1) data format.
@@ -202,8 +202,8 @@ inline void _llk_pack_untilize_init_(
 
     if constexpr (narrow_row)
     {
-        // Changed to check against TILE_C_DIM instead of FACE_C_DIM until tt-metal#24095 is investigated.
-        static_assert(row_num_datums < TILE_C_DIM, "row_num_datums must be set to less than TILE_C_DIM for narrow_row packing");
+        // Each narrow row is read from one face of the dest register, so it holds at most FACE_C_DIM datums.
+        static_assert(row_num_datums >= 1 && row_num_datums <= FACE_C_DIM, "row_num_datums must be 1 to FACE_C_DIM for narrow_row packing");
     }
 
     _llk_pack_untilize_configure_addrmod_();
@@ -257,7 +257,7 @@ inline void _llk_pack_untilize_init_(
  *
  * @tparam block_ct_dim: Number of input tiles per block.
  * @tparam full_ct_dim: Total number of input tiles across all blocks.
- * @tparam narrow_row: True when packing fewer than TILE_C_DIM datums per row.
+ * @tparam narrow_row: True when packing narrow rows of 1 to FACE_C_DIM datums (row_num_datums).
  * @tparam tile_dst_ct_offset: Compile-time column-tile offset into the destination register.
  * @tparam dense: True to pack two tiles into one dest region; requires num_faces == 2 and even block_ct_dim.
  * @param address: L1 destination base address for the block.

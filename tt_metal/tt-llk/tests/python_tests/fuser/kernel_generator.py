@@ -21,12 +21,33 @@ from .sfpu_node import SfpuNode
 FUSED_TESTS_DIR = Path("sources/fused_tests")
 
 
-@lru_cache(maxsize=512)
-def format_cpp(source: str, source_dir: Path, cache_dir: Path) -> str:
-    if not shutil.which("clang-format"):
-        return source
+@lru_cache(maxsize=4)
+def _clang_format_version(binary: str) -> str:
+    return subprocess.check_output([binary, "--version"], text=True).strip()
 
-    key = sha256(f"{source_dir}\0{source}".encode()).hexdigest()
+
+def format_state() -> str:
+    # Generated sources must not depend on the host's tools, so they stay unformatted unless LLK_FUSER_FORMAT=1
+    # asks for clang-format (for a human reading the source). The formatted state carries the clang-format version.
+    if os.environ.get("LLK_FUSER_FORMAT") != "1":
+        return "off"
+    binary = shutil.which("clang-format")
+    if not binary:
+        raise RuntimeError("LLK_FUSER_FORMAT=1 needs clang-format on PATH")
+    return f"on:{_clang_format_version(binary)}"
+
+
+def format_cpp(source: str, source_dir: Path, cache_dir: Path) -> str:
+    state = format_state()
+    if state == "off":
+        return source
+    return _format_cpp(source, source_dir, cache_dir, state)
+
+
+@lru_cache(maxsize=512)
+def _format_cpp(source: str, source_dir: Path, cache_dir: Path, state: str) -> str:
+
+    key = sha256(f"{state}\0{source_dir}\0{source}".encode()).hexdigest()
     cached = cache_dir / f"{key}.cpp"
     cache_dir.mkdir(parents=True, exist_ok=True)
     with FileLock(cached.with_suffix(".lock")):

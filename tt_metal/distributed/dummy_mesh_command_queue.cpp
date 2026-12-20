@@ -32,7 +32,8 @@ bool DummyMeshCommandQueue::write_shard_to_device(
     const std::optional<BufferRegion>& /*region*/,
     ttsl::Span<const SubDeviceId> /*sub_device_ids*/,
     std::shared_ptr<experimental::PinnedMemory> /*pinned_memory*/,
-    const tt::tt_metal::CoreRangeSet* /*logical_core_filter*/) {
+    const tt::tt_metal::CoreRangeSet* /*logical_core_filter*/,
+    uint64_t /*host_page_stride*/) {
     // No-op for inactive rank; no pinned memory used
     return false;
 }

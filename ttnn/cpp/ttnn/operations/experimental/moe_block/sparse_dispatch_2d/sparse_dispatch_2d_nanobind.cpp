@@ -16,46 +16,46 @@
 namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d {
 
 void bind_sparse_dispatch_2d(nb::module_& mod) {
+    nb::class_<PackedExpertRows>(mod, "PackedExpertRows", "BFP8 dispatch result for routed_experts_combine.")
+        .def_ro("storage", &PackedExpertRows::storage, "Packed uint32 pages, overwritten by the next dispatch.");
     ttnn::bind_function<"sparse_dispatch_2d", "ttnn.experimental.moe_block.">(
         mod,
         R"doc(
             The MoE block's sparse 2D dispatch: every chip's own rows to the chips that hold one of their experts.
 
-            Each chip (r, c) of the R x C mesh owns S rows, already in place in ``xbuf`` at slots
-            ``(r * C + c) * S + t``; ``route`` holds a route word per own row (1 word up to 16 chips: destination mask
+            Each chip (r, c) of the R x C mesh supplies S local rows in ``xbuf``. Global row
+            ``(r * C + c) * S + t`` comes from local row t. ``route`` holds a route word per own row (1 word up to 16 chips: destination mask
             | order << 16 | link << 17; 2 words beyond: the mask, then order | link << 1). Each row travels a
             dimension-ordered tree (X then Y, or Y then X by its order bit) one fabric hop at a time through port cores
             (one per direction and link, next to its Ethernet core), and lands in the same slot of every destination's
-            ``xbuf``. Neighbours fence each call, and END markers make the op a barrier: when it returns on a chip,
+            packed storage. Neighbours fence each call, and END markers make the op a barrier: when it returns on a chip,
             every row sent to that chip has landed. Port placement, links and torus wrap come from ``resources``.
 
             Args:
-                xbuf: [1, 1, N * S, W] ROW_MAJOR, DRAM interleaved; filled in place and returned.
+                xbuf: [1, 1, S, W] ROW_MAJOR, DRAM interleaved BF16 owner rows.
                 route: [1, 1, 1, RW * S] uint32 ROW_MAJOR, DRAM interleaved: the own rows' route words.
                 resources: the block's MoEBlockResources (port cores, semaphore words, plan key).
 
-            Rows a reader-to-sender hand-off: the block's L1 plan's (moe_block_plan), else 8; rows a fabric packet: 2
-            when two rows fit the fabric payload, else 1; manifest entries a stream sends at once: 16.
-
             Keyword Args:
-                arena: the block's L1 arena of the call (height-sharded over the worker grid): the dispatch's CBs go
-                    in its first bytes on every port core (manifest first, then rows, meta, plan, stage) instead of
-                    being static CBs. Default: static CBs.
+                arena: the block's L1 arena, height-sharded over the worker grid.
 
             Returns:
-                xbuf.
+                PackedExpertRows for routed_experts_combine. Only routed and owner slots are valid.
+                Storage is reused across calls on the same resources.
         )doc",
         &sparse_dispatch_2d,
         nb::arg("xbuf").noconvert(),
         nb::arg("route").noconvert(),
         nb::arg("resources"),
         nb::kw_only(),
-        nb::arg("arena") = nb::none());
+        nb::arg("arena").noconvert());
 
     mod.def(
         "sparse_dispatch_2d_wiring",
         [](uint32_t R, uint32_t C, bool torus_x, bool torus_y, uint32_t num_links) {
-            const auto plan = mesh_plan_uniform(MeshTopology::of(R, C, torus_x, torus_y), num_links);
+            const auto topo = MeshTopology::of(R, C, torus_x, torus_y);
+            validate_dispatch_axes(topo);
+            const auto plan = mesh_plan_uniform(topo, num_links);
             nb::dict out;
             for (const auto& [chip, ports] : plan.chips) {
                 nb::dict per;
@@ -83,15 +83,6 @@ void bind_sparse_dispatch_2d(nb::module_& mod) {
             Host-only: each port's wiring on mesh_plan_uniform, {(r, c): {dir: (ring_mask, [(on, target, ring)] x 3)}}
             (see PortWiring).
         )doc");
-
-    mod.def(
-        "sparse_dispatch_2d_defaults",
-        [](uint32_t row_bytes, size_t max_payload_bytes) {
-            return nb::make_tuple(kGroups.back(), default_pack(row_bytes, max_payload_bytes));
-        },
-        nb::arg("row_bytes"),
-        nb::arg("max_payload_bytes"),
-        "Host-only: (group, pack) the op picks on its own (no block L1 plan) for rows of `row_bytes` a page.");
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d
