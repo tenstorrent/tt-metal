@@ -545,7 +545,7 @@ size_t select_dram_endpoint_table(
 
 void metal_SocDescriptor::load_dram_metadata_from_device_descriptor(
     const std::optional<uint32_t>& mrisc_noc2axi_ports, std::optional<uint64_t> dram_view_size_limit) {
-    YAML::Node device_descriptor_yaml = YAML::LoadFile(this->device_descriptor_file_path);
+    YAML::Node device_descriptor_yaml = YAML::LoadFile(this->dram_metadata_yaml_path_);
     this->dram_view_size = device_descriptor_yaml["dram_view_size"].as<uint64_t>();
     if (dram_view_size_limit.has_value()) {
         this->dram_view_size = std::min(this->dram_view_size, *dram_view_size_limit);
@@ -577,12 +577,12 @@ void metal_SocDescriptor::load_dram_metadata_from_device_descriptor(
     if (this->arch == tt::ARCH::BLACKHOLE && mrisc_noc2axi_ports.has_value()) {
         tables.push_back({"relocated", "relocated_eth_endpoint", "relocated_worker_endpoint", tables.front().views});
         auto harvested_views =
-            harvested_dram_views_in_translated_order(*this, device_descriptor_yaml, this->device_descriptor_file_path);
+            harvested_dram_views_in_translated_order(*this, device_descriptor_yaml, this->dram_metadata_yaml_path_);
         if (!harvested_views.empty()) {
             tables.push_back({"harvested", "eth_endpoint", "worker_endpoint", std::move(harvested_views)});
         }
         selected_table = select_dram_endpoint_table(
-            tables, device_descriptor_yaml, mrisc_noc2axi_ports.value(), this->device_descriptor_file_path);
+            tables, device_descriptor_yaml, mrisc_noc2axi_ports.value(), this->dram_metadata_yaml_path_);
     }
 
     const DramEndpointTable& table = tables[selected_table];
@@ -603,7 +603,7 @@ void metal_SocDescriptor::add_dram_view(
         channel,
         eth_endpoint_key,
         worker_endpoint_key,
-        this->device_descriptor_file_path);
+        this->dram_metadata_yaml_path_);
 
     const auto eth_endpoint_ids = dram_view[eth_endpoint_key].as<std::vector<int>>();
     std::vector<tt::tt_metal::CoreCoord> eth_dram_cores;
@@ -724,8 +724,10 @@ metal_SocDescriptor::metal_SocDescriptor(
     const SocDescriptor& other,
     const tt::BoardType& /*board_type*/,
     std::optional<uint32_t> mrisc_noc2axi_ports,
+    std::optional<std::string> dram_metadata_yaml_path,
     std::optional<uint64_t> dram_view_size_limit) :
-    SocDescriptor(other) {
+    SocDescriptor(other),
+    dram_metadata_yaml_path_(std::move(dram_metadata_yaml_path).value_or(other.get_device_descriptor_file_path())) {
     this->load_dram_metadata_from_device_descriptor(mrisc_noc2axi_ports, dram_view_size_limit);
     this->generate_logical_eth_coords_mapping();
     this->generate_physical_routing_to_profiler_flat_id();
