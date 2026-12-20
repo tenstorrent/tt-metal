@@ -130,9 +130,11 @@ struct MoeRoutedCombineDeviceOperation {
         // combine_row_index comes from moe_routing_index with each tile's pair list in its face 1: the combine reads
         // the lists instead of scanning the index rows (same result)
         bool pair_lists = false;
+        // grid rows the standalone combine runs on (0: the whole compute grid)
+        uint32_t grid_rows = 0;
 
-        static constexpr auto attribute_names = std::forward_as_tuple("output_dtype", "pair_lists");
-        auto attribute_values() const { return std::forward_as_tuple(output_dtype, pair_lists); }
+        static constexpr auto attribute_names = std::forward_as_tuple("output_dtype", "pair_lists", "grid_rows");
+        auto attribute_values() const { return std::forward_as_tuple(output_dtype, pair_lists, grid_rows); }
     };
     struct tensor_args_t {
         Tensor expert_output;
@@ -241,7 +243,8 @@ ttnn::Tensor moe_routed_combine(
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
     tt::tt_metal::DataType output_dtype,
-    bool pair_lists = false);
+    bool pair_lists = false,
+    uint32_t grid_rows = 0);
 
 std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads = 0);
 
