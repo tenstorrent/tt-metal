@@ -715,11 +715,12 @@ struct GenArr {
 // mc: the multicast gather (xag_common.h XAG_MC): every source's own packets counted on their own counter (a source's
 // count at the event, not a forwarding sequence); seq = one slice's link packets
 GenArr gate_arrivals_gen(const RingGeo& g, uint32_t r, uint32_t Ktl, uint32_t kbw, uint32_t rows0, uint32_t Mt,
-                         uint32_t L, bool mc = false, uint32_t tpp = 2) {
+                         uint32_t L, bool mc = false, uint32_t tpp = 2, std::optional<uint32_t> segk_ = std::nullopt) {
     const int64_t LL = L, TP = tpp;  // GCL3: packets of tpp tiles
     auto lc = [&](int64_t b) -> int64_t { return b > 0 ? floordiv(b + LL - 1, LL) : 0; };
     const int64_t nkb = Ktl / kbw;
-    const uint32_t segk = int64_t(rows0) * kbw / (TP * LL) >= SEGK_MIN_PKTS ? 0 : 1;
+    const uint32_t segk =
+        segk_.has_value() ? *segk_ : (int64_t(rows0) * kbw / (TP * LL) >= SEGK_MIN_PKTS ? 0 : 1);  // (GCL12: priced)
     const auto bt = block_table(g, r);
     const WorkerSeg ws[2] = {worker_seg(g, r, 0), worker_seg(g, r, 1)};
     GenArr out;
@@ -968,7 +969,9 @@ AgPrice price_ag(
     }
     out.planned = true;
     out.amm_full = t_full;
-    auto fused_of = [&](const Plan2D& pl, AgPrice& o, bool mc) {
+    // GCL12 (DESIGN.md 2.100): sk -1 = the forwarding granularity by Spec's packet-count rule; 0 = per K block with
+    // the forwarding bubble FWD_BUBBLE_US per forwarded segment start (priced beside the rule's on a 2D torus ring)
+    auto fused_of = [&](const Plan2D& pl, AgPrice& o, bool mc, int sk) {
         const auto& chunks = pl.chunks;
         std::vector<uint32_t> ends;
         uint32_t at = 0;
@@ -1007,6 +1010,19 @@ AgPrice price_ag(
         }
         const uint32_t rows0 = (chunks.size() > 1 && chunks[0].nt0 == 0 && chunks[0].mt0 == 0) ? chunks[0].Mt : Mt;
         const uint32_t nkb = Ktl / kbw;
+        if (sk == 0) {
+            // GCL12 (DESIGN.md 2.100): per K block only where a K block's forwarded half is visible before the K block
+            // ends: the forward worker forwards the upstream's first half of each K block's packets, which an arrival
+            // increment (every XAG_CH packets) shows before the K block's last packet only if ceil(half / CH) CH <
+            // the packets per link per K block; else every forwarded share waits for the whole upstream K block and
+            // its flushed increment (298332: 8 packets per K block lose 4-6 %, 12 / 16 / 32 win 3-15 %)
+            const int64_t ppkb = int64_t(rows0) * kbw / (int64_t(tpp_f) * ring->L);
+            const int64_t ch = int64_t(XAG_CH), half = (ppkb + 1) / 2;
+            if (!(((half + ch - 1) / ch) * ch < ppkb)) {
+                o.fused = INF;
+                return;
+            }
+        }
         // GCL multicast: a source's packet also waits for the busiest link of its path, which carries every stream
         // crossing it (ring: n / 2 - 1 full slices and a half per link; line: up to n - 1), each packet a 4 KB wire time
         const double spl = !mc ? 0.0 : (ring->ring ? double(ring->n) / 2.0 - 0.5 : double(ring->n - 1));
@@ -1031,22 +1047,37 @@ AgPrice price_ag(
             // us per counted packet at f; GCL7: a multicast source's packet at the slower of its worker's loops and
             // the busiest link's spl packets (each the slower of the hop's forwarding and the link's bytes, at f)
             const double tpe = mc ? pmax(tp * sc, spl * mc_link_us(pkt_b, f, ring->hdr_b)) : tp * sc;
+            // GCL12 (DESIGN.md 2.100): forwarding per K block (sk 0): every forwarded segment of a K block starts a
+            // bubble after its upstream segment; an event of K block kb from segment seg waits kb (nss - 1) + seg
+            // bubbles, the whole gather nkb (nss - 1)
+            const std::optional<uint32_t> skv = sk < 0 ? std::nullopt : std::optional<uint32_t>(uint32_t(sk));
+            const double bub = sk == 0 ? FWD_BUBBLE_US * sc : 0.0;
+            uint32_t nfw = 1;  // forwarded segments per sub-block (the 4-die ring: 1)
             if (gn) {  // GCL: the slowest die's gates; the K loop runs n slices of nkb gather K blocks
                 for (uint32_t r = 0; r < ring->n; ++r) {
-                    const auto arr = gate_arrivals_gen(*ring, r, Ktl, kbw, rows0, Mt, ring->L, mc, tpp_f).arr;
+                    const auto arr = gate_arrivals_gen(*ring, r, Ktl, kbw, rows0, Mt, ring->L, mc, tpp_f, skv).arr;
+                    const auto bt = block_table(*ring, r);
+                    const uint32_t nss = std::max(worker_seg(*ring, r, 0).nss, worker_seg(*ring, r, 1).nss);
+                    nfw = std::max(nfw, nss > 0 ? nss - 1 : 0u);
+                    const size_t nfr = nss > 0 ? nss - 1 : 0;
                     for (size_t j = 0; j < arr.size(); ++j) {
-                        const double v = T0_US * sc + arr[j] * tpe - t0 * double(nkb + j) / double(ring->n * nkb);
+                        const double nb =
+                            bub > 0.0 && !bt.empty() ? double((j / bt.size()) * nfr + bt[j % bt.size()].seg) : 0.0;
+                        const double v =
+                            T0_US * sc + arr[j] * tpe + nb * bub - t0 * double(nkb + j) / double(ring->n * nkb);
                         stall = pmax(stall, v);
                     }
                 }
             } else {
-                const auto arr = gate_arrivals(Ktl, kbw, ilv, rows0, 2, std::nullopt, tpp_f);
+                const auto arr = gate_arrivals(Ktl, kbw, ilv, rows0, 2, skv, tpp_f);
                 for (size_t j = 0; j < arr.size(); ++j) {
-                    const double v = (T0_US + arr[j] * tp) * sc - t0 * double(nkb + j) / double(4 * nkb);
+                    // (ILV 2 events per K block: slice 1, slice 2 (own segments), slice 3 (forwarded))
+                    const double nb = bub > 0.0 ? double(j / 3 + (j % 3 == 2 ? 1 : 0)) : 0.0;
+                    const double v = (T0_US + arr[j] * tp) * sc + nb * bub - t0 * double(nkb + j) / double(4 * nkb);
                     stall = pmax(stall, v);
                 }
             }
-            const double g = gn ? T0_US * sc + npk_f * tpe : (T0_US + npk_f * tp) * sc;
+            const double g = (gn ? T0_US * sc + npk_f * tpe : (T0_US + npk_f * tp) * sc) + double(nkb * nfw) * bub;
             const double tot = pmax(t0 + stall, g) + (t_red - t0);
             // GCL3 (DESIGN.md 2.55): the TDP contour's clock at the matmul's busy core-cycles over the whole fused span
             // (a gather-bound call's matmul cores wait at their gates: the call's average activity, not the matmul's)
@@ -1061,6 +1092,7 @@ AgPrice price_ag(
         o.tpp = tpp_f;
         o.plan = pl;
         o.mc = mc;
+        o.segk = sk;
     };
     // GCL7 (DESIGN.md 2.83) with GCL8 (DESIGN.md 2.80): each allowed gather (store-and-forward, then multicast) on each
     // candidate plan; the cheapest fused price (on a tie the earlier: store-and-forward first, then the candidates'
@@ -1080,6 +1112,23 @@ AgPrice price_ag(
             mcs.push_back(mc);
         }
     }
+    // GCL12 (DESIGN.md 2.100): on a 2D torus ring the store-and-forward gather's forwarding granularity is priced: per
+    // chunk (the packet-count rule's choice below SEGK_MIN_PKTS) puts the forwarded slice behind the whole own slice,
+    // which the full interleave's K order needs from its first K block (the matmul stalls at slice 3's first block);
+    // per K block pays a bubble per forwarded segment. The cheaper fused price wins (the rule's on a tie). 298182
+    // (l70_ff2, ring of 4, S 512 / 1024 bf16, 1024 bf8): per K block 82.0 / 130.0 / 116.1 vs per chunk 85.1 / 153.3 /
+    // 121.2 us. Debug hook CCL_SEGK (the kernels' granularity forced) leaves the price at the rule's
+    const bool seg_priced = ring != nullptr && ring->f2d && ring->ring && ilv == 2 && !debug::get("CCL_SEGK");
+    auto fused_best = [&](const Plan2D& pl, AgPrice& o, bool mc) {
+        fused_of(pl, o, mc, -1);
+        if (seg_priced && !mc && o.fused < INF) {
+            AgPrice o2 = o;
+            fused_of(pl, o2, mc, 0);
+            if (o2.fused < o.fused) {
+                o = o2;
+            }
+        }
+    };
     const AgPrice base = out;
     std::vector<Plan2DArgs> redo;
     bool first = true;
@@ -1089,7 +1138,7 @@ AgPrice price_ag(
                 continue;
             }
             AgPrice o1 = base;
-            fused_of(*c.p, o1, mc);
+            fused_best(*c.p, o1, mc);
             if (first || o1.fused < out.fused) {
                 out = o1;
             }
@@ -1129,7 +1178,7 @@ AgPrice price_ag(
             for (const auto& q : pn) {
                 if (q) {
                     AgPrice o1 = base;
-                    fused_of(*q, o1, mc);
+                    fused_best(*q, o1, mc);
                     if (o1.fused < out.fused) {
                         out = o1;
                     }

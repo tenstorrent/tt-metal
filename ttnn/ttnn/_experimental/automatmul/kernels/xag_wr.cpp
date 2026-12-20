@@ -373,6 +373,15 @@ void kernel_main() {
                 const uint64_t a = pk_page_noc(g_addr, lc[LC_DST], FAB_NOC);  // X7: NoC1 doors
                 na[0] = static_cast<uint32_t>(a);
                 na[1] = static_cast<uint32_t>(a >> 32);
+#elif defined(XAG_PK2)
+                // GCL12 (DESIGN.md 2.100): G in 2-tile pages: the two pairs' addresses (pages LC_DST and LC_DST + 2,
+                // each even, its pair's next page consecutive: xag_common.h XAG_PK2)
+                const uint64_t a = pk_page_noc(g_addr, lc[LC_DST], FAB_NOC);  // X7: NoC1 doors
+                const uint64_t b = pk_page_noc(g_addr, lc[LC_DST + 2], FAB_NOC);
+                na[0] = static_cast<uint32_t>(a);
+                na[1] = static_cast<uint32_t>(a >> 32);
+                na[2] = static_cast<uint32_t>(b);
+                na[3] = static_cast<uint32_t>(b >> 32);
 #else
                 for (uint32_t t = 0; t < TPP; ++t) {
                     const uint64_t a = fab_page_noc(g_addr, lc[LC_DST + t]);  // X7: NoC1 doors
@@ -401,10 +410,10 @@ void kernel_main() {
             if constexpr (LOCAL_COPY) {
                 if (lc[0] != 0xffffffffu) {
                     for (uint32_t t = 0; t < TPP; ++t) {
-#if defined(XAG_PK4) && defined(AMM_OUT_POSTED)
+#if (defined(XAG_PK4) || defined(XAG_PK2)) && defined(AMM_OUT_POSTED)
                         amm_fence.write(slot + POFF + t * TB, pk_page_noc(g_addr, lc[t], noc_index), TB, pk_bank(lc[t]),
-                                        NOC_UNICAST_WRITE_VC);  // GCL11: packed G
-#elif defined(XAG_PK4)
+                                        NOC_UNICAST_WRITE_VC);  // GCL11 / GCL12: packed G
+#elif defined(XAG_PK4) || defined(XAG_PK2)
                         noc_async_write(slot + POFF + t * TB, pk_page_noc(g_addr, lc[t], noc_index), TB);
 #elif defined(AMM_OUT_POSTED)
                         amm_fence.write(slot + POFF + t * TB, page_noc(g_addr, lc[t], noc_index), TB, lc[t] & 7u,
