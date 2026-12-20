@@ -95,6 +95,54 @@ inline uint8_t get_router_direction(uint32_t eth_channel) {
 // The packet carries widened action-byte maps instead of a hop program plus branch offsets:
 // route_buffer[0..Y) holds the Y map, route_buffer[Y..Y+X) the X map.
 
+// A unicast route map encoded once and copied into many packet headers, for a sender that sends to one destination many
+// times. It holds only route_buffer, for a chip in this mesh: the caller writes each packet's dst_start_node_id, and
+// for another mesh asks for the exit chip's map, as fabric_set_unicast_route does. Valid while the routing table is.
+struct PreparedUnicastMap {
+    static constexpr uint32_t WORDS = sizeof(HybridMeshPacketHeader::route_buffer) / sizeof(uint32_t);
+    static_assert(WORDS * sizeof(uint32_t) == sizeof(HybridMeshPacketHeader::route_buffer));
+    uint32_t words[WORDS];
+
+    // Prepares a header to take maps: no multicast, default routing fields and an empty route_buffer.
+    static void init_header(volatile tt_l1_ptr HybridMeshPacketHeader* header) {
+        header->mcast_params_64 = 0;
+        header->routing_fields.value = 0;
+        auto* route_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(header->route_buffer);
+        for (uint32_t i = 0; i < WORDS; ++i) {
+            route_words[i] = 0;
+        }
+    }
+
+    // Encodes the map to `chip`, through a scratch header in this core's private memory.
+    void prepare(uint16_t chip, const tt_l1_ptr routing_l1_info_t* routing_table) {
+        HybridMeshPacketHeader scratch{};
+        widen_2d_route_to_chip(
+            reinterpret_cast<volatile tt_l1_ptr HybridMeshPacketHeader*>(&scratch),
+            routing_table->route_table_2d.action_vectors,
+            chip,
+            routing_table->mesh_y_size,
+            routing_table->mesh_x_size);
+        const auto* route_words = reinterpret_cast<const volatile uint32_t*>(scratch.route_buffer);
+        for (uint32_t i = 0; i < WORDS; ++i) {
+            words[i] = route_words[i];
+        }
+    }
+
+    // The words a map of this routing table's mesh occupies.
+    static FORCE_INLINE uint32_t active_words(const tt_l1_ptr routing_l1_info_t* routing_table) {
+        return (routing_table->mesh_y_size + routing_table->mesh_x_size + sizeof(uint32_t) - 1) / sizeof(uint32_t);
+    }
+
+    // Copies the first `count` words (active_words) into the header's route_buffer. The decoder ignores the padding.
+    FORCE_INLINE void install(volatile tt_l1_ptr HybridMeshPacketHeader* header, uint32_t count) const {
+        ASSERT(count > 0 && count <= WORDS);
+        auto* route_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(header->route_buffer);
+        for (uint32_t i = 0; i < count; ++i) {
+            route_words[i] = words[i];
+        }
+    }
+};
+
 // Unicast setup retains the final destination in packet metadata, then expands one destination-major
 // table entry into the packet's [Y | X] map. A remote destination temporarily expands the local exit
 // chip instead; the destination-mesh landing later rebuilds the final map.

@@ -466,6 +466,17 @@ public:
             result.src_ch_id = static_cast<uint8_t>(raw >> 24);
             return result;
         }
+
+        // Writes the word in one store. A sender's src_ch_id is never read: the sending router overwrites it, and a
+        // Tensix-mux receiver ignores it.
+        static void store(volatile Derived* hdr, uint16_t payload_size_bytes, NocSendType send_type) {
+            constexpr size_t word_offset = offsetof(PacketHeaderBase, payload_size_bytes);
+            static_assert(word_offset % 4 == 0);
+            static_assert(offsetof(PacketHeaderBase, noc_send_type) == word_offset + 2);
+            static_assert(offsetof(PacketHeaderBase, src_ch_id) == word_offset + 3);
+            const uint32_t raw = static_cast<uint32_t>(payload_size_bytes) | (static_cast<uint32_t>(send_type) << 16);
+            *reinterpret_cast<volatile uint32_t*>(reinterpret_cast<uintptr_t>(hdr) + word_offset) = raw;
+        }
     };
 
     // Returns size of payload in bytes - TODO: convert to words (4B)
@@ -930,6 +941,47 @@ public:
         this->command_fields.mcast_seminc.size_y = noc_multicast_atomic_inc_command_header.size_y;
         this->command_fields.mcast_seminc.val = noc_multicast_atomic_inc_command_header.val;
         this->payload_size_bytes = payload_size_bytes;
+        return static_cast<volatile Derived*>(this);
+    }
+
+    // A NoC address as the header's command fields hold it, encoded for the receiving router's local NoC
+    // (edm_to_local_chip_noc), so a sender that writes many packets to one destination encodes it once instead of on
+    // every packet.
+    struct HeaderNocAddr {
+        uint32_t lo;
+        uint32_t hi;
+
+#if defined(KERNEL_BUILD) || defined(FW_BUILD)
+        // `core`: the destination core's NOC_XY_ENCODING on that NoC.
+        static HeaderNocAddr from_core(uint32_t core, uint32_t addr) {
+            return {addr, core << (NOC_ADDR_COORD_SHIFT - 32)};
+        }
+#endif
+    };
+
+    // to_noc_unicast_write with a destination encoded beforehand.
+    volatile Derived* to_noc_unicast_write(HeaderNocAddr dst, uint16_t payload_size_bytes) volatile {
+        auto* dst_words = reinterpret_cast<volatile uint32_t*>(&this->command_fields.unicast_write.noc_address);
+        dst_words[0] = dst.lo;
+        dst_words[1] = dst.hi;
+        PackedPayloadAndSendType::store(static_cast<volatile Derived*>(this), payload_size_bytes, NOC_UNICAST_WRITE);
+        return static_cast<volatile Derived*>(this);
+    }
+
+    // to_noc_fused_unicast_write_atomic_inc with a destination and semaphore encoded beforehand.
+    volatile Derived* to_noc_fused_unicast_write_atomic_inc(
+        HeaderNocAddr dst, HeaderNocAddr semaphore, uint32_t val, bool flush, uint16_t payload_size_bytes) volatile {
+        auto& cmd = this->command_fields.unicast_seminc_fused;
+        auto* dst_words = reinterpret_cast<volatile uint32_t*>(&cmd.noc_address);
+        dst_words[0] = dst.lo;
+        dst_words[1] = dst.hi;
+        auto* semaphore_words = reinterpret_cast<volatile uint32_t*>(&cmd.semaphore_noc_address);
+        semaphore_words[0] = semaphore.lo;
+        semaphore_words[1] = semaphore.hi;
+        cmd.val = val;
+        cmd.flush = flush;
+        PackedPayloadAndSendType::store(
+            static_cast<volatile Derived*>(this), payload_size_bytes, NOC_FUSED_UNICAST_ATOMIC_INC);
         return static_cast<volatile Derived*>(this);
     }
 

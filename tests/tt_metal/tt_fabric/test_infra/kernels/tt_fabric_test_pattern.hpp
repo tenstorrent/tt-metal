@@ -22,9 +22,9 @@ namespace tt::tt_fabric::fabric_tests {
 //   (2768 B frame on a Blackhole Galaxy).
 // An overflow can build fine and overwrite firmware data at runtime, so re-measure when SenderHotState, the connection
 // array or the hot loop grows: build the sender at a few config counts and read kernel_main's frame from the
-// `addi sp,sp,-N` lines of `objdump -d brisc.elf` (a frame over 2 KB takes two). A core with more configs sends from
-// its L1 state instead (the slower path). The host splits senders to stay within this (split_senders_to_fit_core_limits
-// in tt_fabric_test_allocator.hpp).
+// `addi sp,sp,-N` lines of `objdump -d brisc.elf` (a frame over 2 KB takes two). A core with more configs keeps its
+// configs in L1 (the slower path) and only copies the connection array. The host splits senders to stay within this
+// (split_senders_to_fit_core_limits in tt_fabric_test_allocator.hpp).
 inline constexpr uint32_t HOT_STATE_MAX_CONFIGS_WORMHOLE = 20;
 inline constexpr uint32_t HOT_STATE_MAX_CONFIGS_BLACKHOLE = 39;
 

@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <array>
+#include <type_traits>
 
 namespace tt::tt_fabric {
 
@@ -43,7 +44,14 @@ constexpr uint32_t target_rta_word(FabricConnectionBindingToken token, uint32_t 
 }
 }  // namespace fabric_connection_binding
 
-template <bool I_USE_STREAM_REG_FOR_CREDIT_RECEIVE, uint8_t EDM_NUM_BUFFER_SLOTS = 0, uint8_t VC_ID = 0>
+// DATA_CMD_BUF / SYNC_CMD_BUF: the command buffers for payloads and credits, fixed at compile time for a sender that
+// owns them (0xFF: chosen at init()).
+template <
+    bool I_USE_STREAM_REG_FOR_CREDIT_RECEIVE,
+    uint8_t EDM_NUM_BUFFER_SLOTS = 0,
+    uint8_t VC_ID = 0,
+    uint8_t DATA_CMD_BUF = 0xFF,
+    uint8_t SYNC_CMD_BUF = 0xFF>
 struct WorkerToFabricEdmSenderBase;
 
 // VC0/VC1: connection info read from L1 conn table populated by device-init.
@@ -60,10 +68,10 @@ using WorkerToFabricEdmSenderVC2Impl =
 
 using WorkerToFabricEdmSenderVC2 = WorkerToFabricEdmSenderVC2Impl<false, 0>;
 
-namespace fabric_detail{
-    template <bool STATEFUL_NOC>
-    void update_credits_and_slots(WorkerToFabricEdmSender*);
-    }
+namespace fabric_detail {
+template <bool STATEFUL_NOC>
+void update_credits_and_slots(WorkerToFabricEdmSender*);
+}
 /*
  * The WorkerToFabricEdmSenderImpl acts as an adapter between the worker and the EDM, it hides details
  * of the communication between worker and EDM to provide flexibility for the implementation to change
@@ -82,9 +90,20 @@ namespace fabric_detail{
  * As the adapter writes into the EDM, it updates the local wrptr. As the EDM reads from its local L1 channel buffer,
  * it will notify the worker/adapter (here) by updating the worker remote_rdptr to carry the value of the EDM rdptr.
  */
-template <bool I_USE_STREAM_REG_FOR_CREDIT_RECEIVE, uint8_t EDM_NUM_BUFFER_SLOTS, uint8_t VC_ID>
+template <
+    bool I_USE_STREAM_REG_FOR_CREDIT_RECEIVE,
+    uint8_t EDM_NUM_BUFFER_SLOTS,
+    uint8_t VC_ID,
+    uint8_t DATA_CMD_BUF,
+    uint8_t SYNC_CMD_BUF>
 struct WorkerToFabricEdmSenderBase {
     static_assert(VC_ID == 0 || VC_ID == 2, "Only VC_ID 0 and 2 are supported");
+    static constexpr bool KEEPS_ROUTER_COORDINATE = DATA_CMD_BUF != 0xFF && SYNC_CMD_BUF != 0xFF;
+#if defined(ARCH_BLACKHOLE)
+    static constexpr bool SEND_CAN_SKIP_NOC_COUNTERS = noc_mode == DM_DEDICATED_NOC;
+#else
+    static constexpr bool SEND_CAN_SKIP_NOC_COUNTERS = false;
+#endif
     // VC0 reads the pinned sender-channel-0 free-slots stream from connection_interface (its value
     // is the single authority); VC2 reads the aliased VC2 stream.
     static constexpr uint32_t STREAM_ID =
@@ -226,16 +245,16 @@ struct WorkerToFabricEdmSenderBase {
         std::size_t edm_worker_location_info_addr,  // The EDM's location for `EDMChannelWorkerLocationInfo`
         uint16_t buffer_size_bytes,
         size_t edm_buffer_index_id,
-        volatile uint32_t* const
-            from_remote_buffer_free_slots_ptr,  // For worker to locally track downstream EDM's read counter. Only used
-                                                // by Worker. Downstream EDM increments over noc when a slot is freed.
+        volatile uint32_t* const from_remote_buffer_free_slots_ptr,  // For worker to locally track downstream EDM's
+                                                                     // read counter. Only used by Worker. Downstream
+                                                                     // EDM increments over noc when a slot is freed.
         volatile uint32_t* const worker_teardown_addr,
         uint32_t local_buffer_index_addr,
-        uint32_t sender_channel_credits_stream_id,  // To update the downstream EDM's free slots. Sending worker or edm
-                                                    // decrements over noc.
-        StreamId
-            worker_credits_stream_id,  // To locally track downstream EDM's free slots. Only used by EDM. Sending EDM
-                                       // decrements locally. Downstream EDM increments over noc when a slot is freed.
+        uint32_t sender_channel_credits_stream_id,  // To update the downstream EDM's free slots. Sending worker or
+                                                    // edm decrements over noc.
+        StreamId worker_credits_stream_id,          // To locally track downstream EDM's free slots. Only used by EDM.
+                                            // Sending EDM decrements locally. Downstream EDM increments over noc
+                                            // when a slot is freed.
         uint8_t data_noc_cmd_buf = write_reg_cmd_buf,
         uint8_t sync_noc_cmd_buf = write_at_cmd_buf) {
         this->edm_buffer_addr = edm_buffer_base_addr;
@@ -252,10 +271,9 @@ struct WorkerToFabricEdmSenderBase {
                 ? reinterpret_cast<volatile tt_reg_ptr uint32_t*>(from_remote_buffer_free_slots_ptr)
                 : reinterpret_cast<volatile tt_reg_ptr uint32_t*>(
                       get_stream_reg_write_addr(this->worker_credits_stream_id));
-        this->edm_connection_handshake_l1_addr =
-            connected_to_persistent_fabric
-                ? edm_connection_handshake_l1_id
-                : get_semaphore<my_core_type>(edm_connection_handshake_l1_id);
+        this->edm_connection_handshake_l1_addr = connected_to_persistent_fabric
+                                                     ? edm_connection_handshake_l1_id
+                                                     : get_semaphore<my_core_type>(edm_connection_handshake_l1_id);
         ASSERT(is_l1_address(edm_connection_handshake_l1_addr));  // must be a L1 address
         this->edm_worker_location_info_addr = edm_worker_location_info_addr;
         ASSERT(is_l1_address(edm_worker_location_info_addr));  // must be a L1 address
@@ -274,6 +292,15 @@ struct WorkerToFabricEdmSenderBase {
         this->num_buffers_per_channel = num_buffers_per_channel;
         this->edm_noc_x = edm_worker_x;
         this->edm_noc_y = edm_worker_y;
+        if constexpr (KEEPS_ROUTER_COORDINATE) {
+            this->router_coordinate.value = noc_coordinate(edm_worker_x, edm_worker_y, get_fabric_worker_noc());
+        }
+        if constexpr (DATA_CMD_BUF != 0xFF) {
+            ASSERT(data_noc_cmd_buf == DATA_CMD_BUF);
+        }
+        if constexpr (SYNC_CMD_BUF != 0xFF) {
+            ASSERT(sync_noc_cmd_buf == SYNC_CMD_BUF);
+        }
         this->data_noc_cmd_buf = data_noc_cmd_buf;
         this->sync_noc_cmd_buf = sync_noc_cmd_buf;
 
@@ -410,8 +437,8 @@ struct WorkerToFabricEdmSenderBase {
     template <bool posted = false>
     FORCE_INLINE void setup_stateful_send_cmd_bufs(uint8_t noc = get_fabric_worker_noc()) const {
         // In DM_DYNAMIC_NOC, write and write_reg traffic on a worker RISC alias to the same physical cmd buf.
-        // Program the state only after generic worker-side NOC setup is complete, and avoid unrelated writes on this
-        // RISC while the stateful send loop is active.
+        // Program the state only after generic worker-side NOC setup is complete, and avoid unrelated writes on
+        // this RISC while the stateful send loop is active.
         const uint64_t edm_core_noc_addr = get_noc_addr(this->edm_noc_x, this->edm_noc_y, 0, noc);
         ncrisc_noc_write_set_state</*posted=*/posted, /*one_packet=*/false>(
             noc, this->data_noc_cmd_buf, edm_core_noc_addr, 0, NOC_UNICAST_WRITE_VC);
@@ -470,12 +497,98 @@ struct WorkerToFabricEdmSenderBase {
             slot_l1_addr,
             packet_size_bytes,
             trid,
-            this->data_noc_cmd_buf,
+            this->get_stateful_send_data_noc_cmd_buf(),
             noc);
         this->post_send_payload_increment_pointers</*stateful_api=*/true>(noc);
     }
 
-    FORCE_INLINE uint8_t get_stateful_send_data_noc_cmd_buf() const { return this->data_noc_cmd_buf; }
+    // Whether each send command buffer was ready for a command, as the caller last saw them (noc_cmd_buf_ready).
+    struct SendCmdBufsStatus {
+        bool data_ready;
+        bool credit_ready;
+    };
+
+    // Aims the send command buffers at this connection's router, then sends as
+    // send_current_slot_stateful_non_blocking_from_address_with_trid does. A sender connected to several routers can so
+    // use one pair of buffers for all of them, set up once on any connection (setup_stateful_send_cmd_bufs). Needs
+    // DATA_CMD_BUF and SYNC_CMD_BUF.
+    //
+    // `status` must have been read with nothing issued on the buffers since; a buffer it found busy is waited for. A
+    // NoC register load takes several cycles and loads that overlap share them, so the caller can read it next to its
+    // own NoC status.
+    //
+    // update_counter = false (Blackhole with a dedicated NoC only) leaves the NoC's software counters to the caller,
+    // who adds each send before any write barrier: one write for the packet, posted if `posted`, and one non-posted
+    // write for the credit.
+    template <bool posted = false, bool update_counter = true>
+    FORCE_INLINE void retarget_and_send_current_slot(
+        uintptr_t packet_source_l1_addr,
+        uint32_t packet_size_bytes,
+        uint32_t trid,
+        SendCmdBufsStatus status,
+        uint8_t noc = get_fabric_worker_noc()) {
+        static_assert(KEEPS_ROUTER_COORDINATE, "Fix the send command buffers with DATA_CMD_BUF and SYNC_CMD_BUF");
+#if defined(ARCH_BLACKHOLE)
+        if constexpr (noc_mode == DM_DEDICATED_NOC) {
+            ASSERT(packet_size_bytes <= this->buffer_size_bytes);
+            ASSERT(tt::tt_fabric::is_valid(*const_cast<PACKET_HEADER_TYPE*>(
+                reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_source_l1_addr))));
+            const uint32_t router = this->router_coordinate.value;
+            ASSERT(router == noc_coordinate(this->edm_noc_x, this->edm_noc_y, noc));
+            const uint8_t data_cmd_buf = this->get_stateful_send_data_noc_cmd_buf();
+            const uint8_t credit_cmd_buf = this->get_stateful_send_sync_noc_cmd_buf();
+            const uint32_t slot_l1_addr = this->current_buffer_slot_l1_addr();
+            // Each buffer is checked once: only this send issues on them.
+            if (!status.data_ready) {
+                while (!noc_cmd_buf_ready(noc, data_cmd_buf)) {
+                }
+            }
+            noc_cmd_buf_set_ret_addr_coordinate(noc, data_cmd_buf, router);
+            ncrisc_noc_set_transaction_id</*skip_cmdbuf_chk=*/true>(noc, data_cmd_buf, trid);
+            ncrisc_noc_write_with_state<
+                noc_mode,
+                /*posted=*/posted,
+                /*update_counter=*/update_counter,
+                /*one_packet=*/false,
+                /*skip_cmdbuf_chk=*/true>(
+                noc, data_cmd_buf, to_noc_local_l1_addr(packet_source_l1_addr), slot_l1_addr, packet_size_bytes);
+            this->advance_buffer_slot_write_index();
+            // Only now: the credit buffer stays busy until the data ahead of its last credit has left, and waiting for
+            // it before the write above would keep that write from queueing behind the data.
+            if (!status.credit_ready) {
+                while (!noc_cmd_buf_ready(noc, credit_cmd_buf)) {
+                }
+            }
+            noc_fast_write_dw_inline_with_state<
+                noc_mode,
+                /*update_addr_lo=*/true,
+                /*update_addr_hi=*/true,
+                /*update_val=*/false,
+                /*posted=*/false,
+                /*update_counter=*/update_counter,
+                InlineWriteDst::REG,
+                /*skip_cmdbuf_chk=*/true>(
+                noc, credit_cmd_buf, 0, this->edm_buffer_remote_free_slots_update_addr, router);
+            if constexpr (I_USE_STREAM_REG_FOR_CREDIT_RECEIVE) {
+                increment_local_update_ptr_val(worker_credits_stream_id, -1);
+            }
+            return;
+        }
+#endif
+        static_assert(
+            update_counter || SEND_CAN_SKIP_NOC_COUNTERS, "Only Blackhole with a dedicated NoC can skip the counters");
+        this->setup_stateful_send_cmd_bufs<posted>(noc);
+        this->send_current_slot_stateful_non_blocking_from_address_with_trid<posted>(
+            packet_source_l1_addr, packet_size_bytes, trid, noc);
+    }
+
+    FORCE_INLINE uint8_t get_stateful_send_data_noc_cmd_buf() const {
+        if constexpr (DATA_CMD_BUF != 0xFF) {
+            return DATA_CMD_BUF;
+        } else {
+            return this->data_noc_cmd_buf;
+        }
+    }
 
     static constexpr size_t edm_sender_channel_field_stride_bytes = 16;
 
@@ -683,8 +796,8 @@ struct WorkerToFabricEdmSenderBase {
     size_t edm_buffer_remote_free_slots_update_addr;
     size_t edm_connection_handshake_l1_addr;
     size_t edm_worker_location_info_addr;
-    // Note that for persistent (fabric to fabric connections), this only gets read once and actually points to the free
-    // slots addr
+    // Note that for persistent (fabric to fabric connections), this only gets read once and actually points to the
+    // free slots addr
     size_t edm_copy_of_wr_counter_addr;
     // Worker-local landing zone for the SenderChannelProducerCursor block fetched in open_start().
     uint32_t local_producer_cursor_addr;
@@ -703,6 +816,14 @@ struct WorkerToFabricEdmSenderBase {
     // noc location of the edm we are connected to (where packets are sent to)
     uint8_t edm_noc_x;
     uint8_t edm_noc_y;
+    // The same location as a command buffer's coordinate register holds it, for retarget_and_send_current_slot. Other
+    // senders do not carry it.
+    struct RouterCoordinate {
+        uint32_t value;
+    };
+    struct NoRouterCoordinate {};
+    [[no_unique_address]] std::conditional_t<KEEPS_ROUTER_COORDINATE, RouterCoordinate, NoRouterCoordinate>
+        router_coordinate;
 
     // the cmd buffer is used for edm-edm path
     uint8_t data_noc_cmd_buf;
@@ -711,6 +832,18 @@ struct WorkerToFabricEdmSenderBase {
 private:
     template <bool STATEFUL_NOC>
     friend void fabric_detail::update_credits_and_slots(WorkerToFabricEdmSender*);
+
+    static FORCE_INLINE uint32_t noc_coordinate(uint32_t x, uint32_t y, uint8_t noc) {
+        return static_cast<uint32_t>(get_noc_addr(x, y, 0, noc) >> NOC_ADDR_COORD_SHIFT);
+    }
+
+    FORCE_INLINE uint8_t get_stateful_send_sync_noc_cmd_buf() const {
+        if constexpr (SYNC_CMD_BUF != 0xFF) {
+            return SYNC_CMD_BUF;
+        } else {
+            return this->sync_noc_cmd_buf;
+        }
+    }
 
     template <bool stateful_api = false, bool enable_deadlock_avoidance = false>
     FORCE_INLINE void update_edm_buffer_free_slots(uint8_t noc = get_fabric_worker_noc()) {
@@ -752,14 +885,16 @@ private:
         } else {
             if (!I_USE_STREAM_REG_FOR_CREDIT_RECEIVE) {
                 buffer_slot_write_counter.counter++;
-                this->buffer_slot_index =
-                    BufferIndex{wrap_increment(this->buffer_slot_index.get(), this->num_buffers_per_channel)};
-                this->edm_buffer_addr =
-                    this->edm_buffer_base_addr + (this->get_buffer_slot_index() * this->buffer_size_bytes);
+            }
+            // init and open keep the slot address at base + index * size, so the next slot is one stride on, or the
+            // base after the last.
+            const uint32_t next_index = static_cast<uint32_t>(this->buffer_slot_index.get()) + 1;
+            if (next_index == this->num_buffers_per_channel) {
+                this->buffer_slot_index = BufferIndex{0};
+                this->edm_buffer_addr = this->edm_buffer_base_addr;
             } else {
-                this->buffer_slot_index = BufferIndex{wrap_increment(this->buffer_slot_index.get(), this->num_buffers_per_channel)};
-                this->edm_buffer_addr =
-                    this->edm_buffer_base_addr + (this->get_buffer_slot_index() * this->buffer_size_bytes);
+                this->buffer_slot_index = BufferIndex{static_cast<uint8_t>(next_index)};
+                this->edm_buffer_addr += this->buffer_size_bytes;
             }
         }
     }
