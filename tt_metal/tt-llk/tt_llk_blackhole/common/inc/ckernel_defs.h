@@ -51,6 +51,10 @@ struct p_srcs
     constexpr static std::uint32_t SrcC = 2;
 };
 
+// Backward-compatible unqualified spellings used by existing LLK kernels.
+constexpr static std::uint32_t SrcA = p_srcs::SrcA;
+constexpr static std::uint32_t SrcB = p_srcs::SrcB;
+
 enum class Unpackers
 {
     Unp0   = 0,
