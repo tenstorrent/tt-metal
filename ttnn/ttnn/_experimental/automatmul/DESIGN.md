@@ -16991,6 +16991,48 @@ lines vs the head (the 11-12 BUILD_FAIL runs are the head's own: QB2-ring fused 
 buffer in the harness). The audit sees programs, not compute defines: AMM_DSTRES is a compute-kernel change with no NoC
 traffic. -Werror sandbox build of fb4b484f0a2: OK, 0 warnings.
 
+### 2.106 PV2-1's few-reader over-price: a first-principles L1-stream price fits the old probes and fails on the device; not landed (PV5, 2026-12-20)
+
+Branch `tcheda/automatmul-pv5` (from head 52c5a5fe843, merged 15cbc2c2059). The price below lives in the branch history
+(493fa865d59, 7d49165cd21) and is **reverted**: this landing is documentation only (no pick, price or kernel change).
+Scratchpad pv5/ (h/ the `sdrv` driver, sweeps and move lists; a/ `db.json` (68 measured batched-L1 points, QB2 L1SAT
+probes + Galaxy PV3/PV4 jobs), `db_pv5.json` (this round's 86 points), `cmp.py` / `rank.py` / `abba5.py`; sim/; scripts/).
+
+**The candidate price (four mechanisms, no fitted constant).**
+1. `l1_wormhole`: a link's packets wait only for the OTHER input ports' packets at the next routers (rho_o / (1 - rho) x
+   mean packet / 2), over the routers the worm still covers (ceil(F / 16) hops; 16 flits per VC buffer, ttsim / P16).
+   L1SAT's form charged every busiest link the next link's M/D/1 over its own through traffic: a near-constant 1.7x.
+2. The batched readers' block read from hop pieces (2 (L_INJ + L_EJ) + L_HOP x 29 + T_SVC_L1 = 321 cycles, + C_ISS0_BLK, +
+   max(n C_ISS_FLOOR, response flits)) instead of the 2D sender's C_ISS1_BLK + L_PAGE_L1 (770); the in0 slots by Little.
+3. Loaded waits along the responses' route in the core term (a fixed point in T).
+4. The read phase at the reads' wormhole occupancy, with a round trip per batch where TT2 / SPLIT restart.
+Offline it fit the existing data far better: price / measured 0.55-1.29 -> 0.89-1.21, rms(log) 0.150 -> 0.074 over the 68
+points; misordered measured pairs 31 -> 19 of 125; PV2-1's pcn 2 0.72 -> 0.94 (pcn 1 0.91 -> 1.04). Planning stayed within
+budget after aggregating the route walk (attention max 33 ms, GDN B384 94 ms, local sdrv). Gates clean (332 / 498 0
+changes, determinism, 551 accuracy, krn 857 / PV attention audit GRD / rvl / fence clean; -Werror build 7d49165cd21 OK).
+It moved 43 attention cells (22 Galaxy, 21 QB2) and 6 GDN cells; the 6 moves measured in earlier jobs were 5 faster, 1 tie.
+
+**Device [M]: it does not hold.** 299225 (bh-glx-110-a09u02) / 299226 (a09u08), tree 7d49165cd21 (kernels = head), every
+move forced new vs head pick, ABBA, sustained us (P V / Q K^T stamped clock, GDN mode t); `-k batched` 19 passed.
+- Galaxy moves: 16 of 25 slower, geomean 1.032, worst 1.135. Slower: Q K^T 32 heads S 4096 d 64 8:4:2 39 -> 23 1.135,
+  S 1024 d 64 8:16:2 39 -> 23 1.118, Q K^T 8 heads S 4096 d 64 1.059, P V 32 heads S 128 d 128 2:32:2 23 -> 2:32:1 39
+  1.111, S 256 d 64 34 -> 35 1.095, S 4096 d 128 hs 4:32:8 -> 4:32:16 1.113, Q K^T 32 heads S 1024 d 128 4:8:2 -> 16:32:1
+  1.086, S 4096 d 128 1.075, P V 32 heads S 256 / 1024 / 4096 d 128 il 23 -> 3 1.044 / 1.028 / 1.026. Faster: GDN B384
+  fp32 7 -> 23 0.932, bf16 0.965, B32 23 -> 39 0.968, P V 8 heads S 4096 d 128 1:8:4 -> 1:8:8 0.936, P V 32 heads S 1024
+  d 64 50 -> 34 0.981; 4 within 0.5 %.
+- QB2 moves on a Galaxy die: 19 of 24 slower, geomean 1.048, worst GDN B384 bf16 39 -> 50 1.382.
+- On this round's measured pairs the head's price orders 46 of 54 right, this price 8 (a/rank5.py).
+Why the offline fit misled: the 68 points were mostly link-bound large cells; the moves went to configurations it never
+covered (smaller K blocks, variant swaps 39 <-> 23 / 34 -> 35, INPLACE ibw 16). Mechanism 2 makes small TT2 blocks and
+the pipe cheap, and the loaded and occupancy terms rank COL SPLIT (39) under row-major SPLIT (23); both measure the
+other way. PV2-1 stays open (§4) with the evidence: the next attempt must hold on these 86 points as well as the 68.
+GDN's Galaxy moves (0.93-0.97) are real wins the head misses: open (PV5-1, §4).
+
+**PV4-1 (reload at 0 under AMM_DSTRES).** Not taken here either: on top of this price it moves 23 more cells; of the 7
+measured, 4 slower (P V / Q K^T 32 heads S 128 d 128 hs 4:32:4 -> 4:32:1 1.029, P V 8 heads S 256 d 128 hs 1.019, Q K^T
+8 heads S 1024 d 64 4:8:2 -> 4:8:1 1.139). The reload price stands in for the per-K-block cost under DSTRES (37-108 cycles
+per extra block measured), which no term prices.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -19209,6 +19251,15 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   12 of them 1.02-1.45x slower than the unmoved pick on the same kernel: the unmoved pick is bound by the wormhole bound's
   few-reader over-price (PV2-1; P V 32 heads S 4096 hs: 19.2 k priced vs 15.7 k cycles measured). Price it at 0 when
   PV2-1 is priced; then the measured wins come with it (P V 32 heads S 1024 d 128 hs 4:32:4, 0.934 of the pick).
+  **PV5 (§2.106): still open.** With a first-principles L1-stream price (other-input waits over the worm, hop-piece round
+  trips, loaded waits) reload 0 moves 23 more cells, 4 of 7 measured slower (to 1.139): the per-K-block cost under DSTRES
+  (37-108 cycles per extra block) is unpriced and the reload stands in for it.
+- **PV2-1, PV5 (§2.106): the candidate first-principles price failed on the device** (16 of 25 Galaxy moves slower, to
+  1.135; the head orders 46 of 54 new measured pairs right, the candidate 8). Next: test any price against
+  scratchpad pv5/a/db.json (68 points) AND db_pv5.json (86 points); the misses are small TT2 blocks / pipe ibw 1 priced
+  cheap (hop-piece round trip) and COL SPLIT 39 vs 23 on Q K^T.
+- **PV5-1 (§2.106): GDN on Galaxy has faster configurations than the head's pick.** Forced, a09u02: B384 fp32 4:96:1
+  bl1 23 vs the pick 7 0.932, bf16 0.965, B32 2:32:1 39 vs 23 0.968 (mode t). Not priced: find the mechanism.
 - **NWT-3b: closed by PV (§2.43 PV, 2026-12-17).** The "10 B/cycle per NoC1 reader" was the shared row link of readers
   on one grid row (NoC1 routes Y then X); the batched L1 program now swaps its NoCs where that prices lower (BL1_N0), and
   RD1_L1 is gone. The original entry: the NoC1 RISC's L1 reads at ~10 B/cycle per reader (RD1_L1, Measured), half the
