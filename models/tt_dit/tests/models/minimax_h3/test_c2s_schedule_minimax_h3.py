@@ -319,17 +319,17 @@ def test_alignment_matches_the_speed_example():
 
 def test_formula_argument_checks(expect_error):
     for bad in (0.0, 1.0, -0.1, 1.5):
-        with expect_error(ValueError, ""):
+        with expect_error(ValueError, None):
             c2s.cutoff_frequency(0.5, 100.0, 2.0, bad)
-        with expect_error(ValueError, ""):
+        with expect_error(ValueError, None):
             c2s.resolved_frequency(0.5, 100.0, 2.0, bad)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         c2s.noise_to_signal(1.1)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         c2s.power_law(0.0, 1.0, 1.0)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         PowerLaw(-1.0, 2.0)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         c2s.shifted_sigmas(1, 12.0)
 
 
@@ -450,11 +450,11 @@ def test_kept_fractions():
 def test_build_plan_argument_checks(expect_error):
     ok = C2SConfig(spatial=WAN_SPATIAL, delta=0.005, grids=H3_GRIDS)
     for bad_sigmas in ([1.0], [1.0, 1.0, 0.0], [0.5, 0.6, 0.0], [1.2, 0.0], [0.5, -0.1]):
-        with expect_error(ValueError, ""):
+        with expect_error(ValueError, None):
             build_plan(bad_sigmas, H3_FULL, ok)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         build_plan([1.0, 0.0], (107, 24), ok)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         build_plan([1.0, 0.0], (107, 0, 42), ok)
     bad_configs = [
         C2SConfig(spatial=WAN_SPATIAL, delta=1.0, grids=H3_GRIDS),
@@ -468,7 +468,7 @@ def test_build_plan_argument_checks(expect_error):
         C2SConfig(spatial=WAN_SPATIAL, temporal=WAN_TEMPORAL, delta=0.005, min_frames=200),
     ]
     for config in bad_configs:
-        with expect_error(ValueError, ""):
+        with expect_error(ValueError, None):
             build_plan([1.0, 0.0], H3_FULL, config)
 
 
@@ -757,7 +757,7 @@ def test_predict_with_windows_a_custom_model_and_overrides(expect_error):
     swapped = plan.predict(prefix_rows=prefix, kept_fractions=override)
     assert swapped.per_forward_ms[-1] == (pytest.approx(1670.5 + 2975.0 * 0.2),) * 2
     assert swapped.per_forward_ms[:-1] == prediction.per_forward_ms[:-1]
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         plan.predict(kept_fractions=[0.1])
 
 
@@ -801,8 +801,8 @@ def test_command_line_json_and_options(capsys, expect_error):
     assert "49 forwards, 1 stage(s)" in capsys.readouterr().out
     assert c2s.main(["--A", "1392.95", "--beta", "2.4977", "--delta", "0.005", "--min-short", "12"]) == 0
     assert "range from short side 12" in capsys.readouterr().out
-    with expect_error(SystemExit, ""):
+    with expect_error(SystemExit, None):
         c2s.main(["--A", "1392.95", "--beta", "2.4977", "--grids", "12x21", "--min-short", "12"])
-    with expect_error(SystemExit, ""):
+    with expect_error(SystemExit, None):
         c2s.main(["--A", "1392.95", "--beta", "2.4977", "--tA", "9.9"])
     capsys.readouterr()

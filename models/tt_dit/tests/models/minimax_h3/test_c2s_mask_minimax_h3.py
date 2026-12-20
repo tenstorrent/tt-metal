@@ -277,11 +277,11 @@ def test_axis_window_follows_the_window_rule(expect_error):
                 assert lo <= c_lo <= x <= c_hi <= hi  # the cut window never reaches past the shifted one
     assert axis_window(0, 10, 4) == (0, 3) and axis_window(9, 10, 4) == (6, 9) and axis_window(5, 10, 4) == (3, 6)
     assert axis_window(5, 10, 3) == (4, 6) and axis_window(0, 10, 3, "clip") == (0, 1)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         axis_window(0, 4, 0)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         axis_window(4, 4, 2)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         axis_window(0, 4, 2, "wrap")
 
 
@@ -305,7 +305,7 @@ def test_token_reference_follows_the_rule_on_a_tiny_grid(expect_error):
             assert allowed[q, k] == want, (q, k)
     # every video row attends exactly window-many video rows plus the prefix
     assert (allowed[prefix:, prefix:].sum(axis=1) == 2 * 3 * 3).all()
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         window_token_pairs(0, 30, 24, 42, None)
 
 
@@ -437,7 +437,7 @@ def test_uploaded_tensor_read_as_the_reader_kernel_reads_it(expect_error):
                 for ring_id in range(layout.sp):
                     piece = row[ring_id * nb_pad : (ring_id + 1) * nb_pad]
                     assert np.array_equal(piece.numpy() != 0, mask[chip, qb, ring_id * nb_pad : (ring_id + 1) * nb_pad])
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         expand_block_mask(mask[0], heads)
 
 
@@ -472,9 +472,9 @@ def test_bad_layouts_are_refused(expect_error):
         ((70, 0, 10, 13, 1280, (2, 10, 13)), good),
         ((70, 9, 10, 13, 8 * 2112, (2, 10, 13)), good),  # 33 blocks per shard do not fit nb_pad 32
     ]:
-        with expect_error(ValueError, ""):
+        with expect_error(ValueError, None):
             build_window_block_mask(*bad, **kwargs)
-        with expect_error(ValueError, ""):
+        with expect_error(ValueError, None):
             predict_window_kept(*bad, **kwargs)
     assert nb_pad_for_rows(15040) == 256 and nb_pad_for_rows(13664) == 224 and nb_pad_for_rows(32) == 32
     assert clip_window((200, 30, 50), (107, 24, 42)) == (107, 24, 42)
@@ -623,11 +623,11 @@ def test_quantiser_ladders_and_edges(expect_error):
     )
     assert quantise_windows([], grid, 3) == []
     assert quantise_windows([None, None], grid, 0) == [None, None]
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         quantise_windows(windows, grid, -1)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         quantise_windows(windows, grid, 3, ladders=([8], [12]))
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         quantise_windows([(0, 1, 1)], grid, 3)
 
 
@@ -812,7 +812,7 @@ def test_sparse_layout_takes_nb_pad_from_the_capacity(expect_error):
         packed, grid=(107, 24, 42), padded_rows=109312, sp_factor=8, max_sequence_length=120320, heads=14
     )
     assert same == layout
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         C2SSparseLayout.for_packed_sequence(
             SimpleNamespace(sequence_length=110109, num_condition_video_rows=1008, num_condition_audio_rows=0),
             grid=(107, 24, 42),
@@ -821,7 +821,7 @@ def test_sparse_layout_takes_nb_pad_from_the_capacity(expect_error):
             max_sequence_length=120320,
             heads=14,
         )
-    with expect_error(ValueError, ""):  # more video rows than the sequence holds
+    with expect_error(ValueError, None):  # more video rows than the sequence holds
         C2SSparseLayout.for_packed_sequence(
             packed, grid=(109, 24, 42), padded_rows=110336, sp_factor=8, max_sequence_length=120320, heads=14
         )
@@ -849,7 +849,7 @@ def test_mask_cache_uploads_once_per_layout_and_window(expect_error):
     size = cache.size()
     assert size["entries"] == 3 and size["bytes_per_chip"] == 3 * 14 * 32 * 256 * 4
     assert size["windows"] == [[2, 10, 13], [3, 5, 13], [2, 10, 13]] and size["misses"] == 3
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         cache.routing(layout, (9, 10, 13))  # the whole grid is dense attention, not a mask
     # release frees the device tensors
     assert cache.release(other) == 1 and device.freed == [third["block_mask"]]
@@ -867,7 +867,7 @@ def test_mask_cache_evicts_the_least_recently_used(expect_error):
     c = cache.routing(layout, (3, 10, 13))
     assert device.freed == [b["block_mask"]] and cache.evictions == 1 and len(cache) == 2
     assert (layout, (1, 10, 13)) in cache and (layout, (3, 10, 13)) in cache and c["block_mask"] not in device.freed
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         C2SWindowMaskCache("mesh", 1, max_entries=0)
 
 
@@ -889,7 +889,7 @@ def test_bind_window_binds_a_mask_or_dense(expect_error):
     assert routing_record(None) == {"window": None, "kept_fraction": 1.0}
     # the same window on a later forward: the cached mask
     assert bind_window(transformer, layout, (2, 10, 13), cache=cache) is routing and len(device.uploaded) == 1
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         bind_window(transformer, layout, (0, 10, 13), cache=cache)
     # without a cache argument the cache lives on the transformer
     own = window_mask_cache(transformer)
@@ -927,11 +927,11 @@ def test_attention_setter_checks_and_binds(expect_error):
     # the token refiner's attention is local: it cannot take a routing (and None is always fine)
     local = bare_attention(use_ring=False)
     local.set_static_block_routing(None)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         local.set_static_block_routing(routing)
     # off the dynamic-length path only block_counts can hide the pad tail
     bucketed = bare_attention(dynamic_length=False)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         bucketed.set_static_block_routing(routing)
     bucketed.set_static_block_routing({**routing, "block_counts": "counts"})
     assert bucketed.static_block_routing["block_counts"] == "counts"
@@ -1348,7 +1348,7 @@ def test_device_cases_keep_going_after_a_case_raises(small_device_cases, monkeyp
         def dense(self, q, k, v, length):
             raise RuntimeError("TT_FATAL stand-in")
 
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         monkeypatch.setenv("C2S_SPARSE_CASES", "correctness,nonsense")
         device_test.selected_cases()
     monkeypatch.setenv("C2S_SPARSE_CASES", "whole_clip,upload")

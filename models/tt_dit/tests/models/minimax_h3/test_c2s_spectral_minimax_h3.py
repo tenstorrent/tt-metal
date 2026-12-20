@@ -302,13 +302,13 @@ def test_expand_shapes_dtypes_and_argument_checks(expect_error):
     out, _ = spectral_expand(x[0, 0, 0], (12, 22), 0.9, _gen(0))  # one slice, one more column
     assert out.shape == (12, 22)
     for bad_hw in ((12, 21), (11, 42), (24, 20)):
-        with expect_error(ValueError, ""):
+        with expect_error(ValueError, None):
             spectral_expand(x, bad_hw, 0.9, _gen(0))
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand(x, (24, 42), 0.9)  # neither a generator nor the noise
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand(x, (24, 42), 1.5, _gen(0))
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand(x, (24, 42), 0.9, noise=torch.zeros(1, 2, 3, 24, 41, dtype=F64))
 
 
@@ -455,15 +455,15 @@ def test_gain_noise_is_seeded_and_arguments_are_checked(expect_error):
     drawn = torch.randn((1, 2, 3, 24, 42), generator=_gen(20029), dtype=F64)  # ONE call of the carried block's shape
     explicit, _ = spectral_expand(x, (32, 56), 0.9, noise=noise, gain=gain, gain_noise=drawn)
     assert torch.equal(a, explicit)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand(x, (32, 56), 0.9, noise=noise, gain=gain)  # no generator for the added noise
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand(x, (32, 56), 0.9, noise=noise, gain=torch.ones(32, 56), gain_generator=_gen(0))  # wrong block
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand(x, (32, 56), 0.9, noise=noise, gain=1.2 * torch.ones(24, 42), gain_generator=_gen(0))
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand(x, (32, 56), 0.9, noise=noise, gain=-0.1 * torch.ones(24, 42), gain_generator=_gen(0))
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand(x, (32, 56), 0.9, noise=noise, gain=gain, gain_noise=torch.zeros(24, 42))
 
 
@@ -503,9 +503,9 @@ def test_taper_gain_rolls_off_between_rho_and_the_nyquist_limit(expect_error):
     assert float(half[18, 0]) == pytest.approx(0.5)  # w = 9: halfway between 6 and 12, cos^2(pi / 4)
     hard = taper_gain(24, 42, 1.0)
     assert set(hard.unique().tolist()) == {0.0, 1.0} and float(hard[23, 0]) == 1.0 and float(hard[23, 41]) == 0.0
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         taper_gain(24, 42, 0.0)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         taper_gain(24, 42, 1.1)
 
 
@@ -534,11 +534,11 @@ def test_equal_gain_follows_the_measured_ratio(expect_error):
     for frequency in range(4, 12):
         carried = float(gain[2 * frequency, 0]) ** 2 * float(premise[frequency - 1] * excess[frequency - 1])
         assert carried * area_ratio == pytest.approx(float(target[frequency - 1]), rel=1e-12)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         equal_gain(24, 42, premise, target[:8], area_ratio)  # the target must cover the source's bins
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         equal_gain(24, 42, -premise, target, area_ratio)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         equal_gain(24, 42, premise, target, 0.0)
 
 
@@ -554,9 +554,9 @@ def test_handover_gain_kinds(expect_error):
     assert float(equal[4, 0]) == pytest.approx(math.sqrt(4.0 / 3.0 / (16 / 9)), rel=1e-12)  # 0.866
     both = handover_gain("equal+taper", (24, 42), (32, 56), rho=0.5, source_power=source, target_power=target)
     assert torch.equal(both, equal * taper)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         handover_gain("equal", (24, 42), (32, 56))  # no spectra
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         handover_gain("sharpen", (24, 42), (32, 56))
 
 
@@ -643,7 +643,7 @@ def test_band_catchup_all_rebuilds_the_state_from_the_aim_and_the_known_noise(ex
         )
         < 1e-12
     )
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         band_catchup(before, after, small, aligned, sigma_next, unit, band="low")
     # band "all_x0": the carried block is rebuilt from the forward's x0 prediction, the new coefficients from the aim
     x0_mode = dct2(band_catchup(before, after, small, aligned, sigma_next, unit, band="all_x0"))
@@ -661,15 +661,15 @@ def test_band_catchup_all_rebuilds_the_state_from_the_aim_and_the_known_noise(ex
 def test_band_catchup_argument_checks(expect_error):
     x = _randn((1, 2, 2, 32, 56), 33)
     unit = _randn((1, 2, 2, 32, 56), 34)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         band_catchup(x, x[..., :30, :], (24, 42), 0.9, 0.8, unit)  # shapes differ
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         band_catchup(x, x, (32, 56), 0.9, 0.8, unit)  # the carried block is the whole grid: nothing is new
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         band_catchup(x, x, (24, 42), 0.8, 0.9, unit)  # sigma must go down
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         band_catchup(x, x, (24, 42), 0.9, 0.8, unit, strength=1.5)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         band_catchup(x, x, (24, 42), 0.9, 0.8, unit[..., :24, :42])
 
 
@@ -698,7 +698,7 @@ def test_resize_keeps_a_constant_and_round_trips(expect_error):
     assert float((spectral_resize(spectral_resize(down, (24, 42)), (12, 21)) - down).abs().max()) < 1e-12
     assert float(down.pow(2).mean()) < float(x.pow(2).mean())
     assert spectral_resize(x.float(), (12, 21)).dtype == torch.float32
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_resize(x, (0, 21))
 
 
@@ -783,9 +783,9 @@ def test_spectrum_scaling_centring_and_chunking(expect_error):
     assert torch.allclose(temporal_power_spectrum(3.0 * x + 4.0)[1], 9.0 * power_t, rtol=1e-9)
     assert torch.allclose(temporal_power_spectrum(x, chunk=1)[1], power_t, rtol=1e-12)
     assert torch.allclose(temporal_power_spectrum(x.transpose(2, 4), time_dim=4)[1], power_t, rtol=1e-12)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         temporal_power_spectrum(x, time_dim=0)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spatial_power_spectrum(torch.zeros(4, 1, 1))
 
 
@@ -874,11 +874,11 @@ def test_fit_power_law_is_exact_on_a_power_law(expect_error):
     assert cut.A == pytest.approx(100.0, rel=1e-12) and cut.beta == pytest.approx(2.0, rel=1e-12)
     power[9] *= 5.0
     assert fit_power_law(listed, power, w_min=2, w_max=9).beta == pytest.approx(2.0, rel=1e-12)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         fit_power_law([1, 2, 3], [1.0, 0.5])
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         fit_power_law([1, 2, 3], [1.0, 0.5, 0.2], w_min=3)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         fit_power_law([2, 2], [1.0, 0.5])
 
 
@@ -1059,31 +1059,31 @@ def test_clean_expand_drops_or_moves_the_top_lines():
 def test_clean_expand_argument_checks(expect_error):
     x = _randn((1, 2, 3, 24, 42), 61).to(torch.float32)
     field = _randn((1, 2, 3, 32, 56), 62)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand_clean(x, (32, 56), 0.9, None, field[..., :24, :42])  # the block is not the new grid's
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand_clean(x, (32, 56), 0.9, torch.zeros(24, 42), field)  # z_old is not x's shape
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand_clean(x, (32, 56), 0.9, None, field, -0.1 * torch.ones(24, 42))  # negative gain
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand_clean(x, (32, 56), 0.9, None, field, torch.ones(32, 56))  # not the carried block
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand_clean(x, (32, 56), 0.9, None, field, torch.ones(3, 24, 42))  # 3 channels, the state has 2
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand_clean(x, (32, 56), 0.9, None, field, torch.full((24, 42), float("nan")))
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand_clean(x, (24, 42), 0.9, None, field[..., :24, :42])  # nothing grows
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand_clean(x, (32, 56), 1.2, None, field)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand_clean(x, (32, 56), 0.9, None, field, move=TopMove(0, 0))
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand_clean(x, (32, 56), 0.9, None, field, move=TopMove(9, 0))  # rows 23..31 would overlap the block
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         spectral_expand_clean(x, (32, 56), 0.9, None, field, move=TopMove(1, 1, torch.ones(2, 41)))  # wrong line size
     out, _ = spectral_expand_clean(x, (32, 56), 0.9, None, field, 1.7 * torch.ones(24, 42))  # above 1: fine
     assert out.dtype == torch.float32 and out.shape == (1, 2, 3, 32, 56)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         drop_top(torch.ones(24, 42), 24, 0)
 
 
@@ -1120,9 +1120,9 @@ def test_band_catchup_with_a_mask_of_carried_coefficients(expect_error):
     on_path = sigma_next * unit + (1 - sigma_next) * dct2(aim)
     assert float((got[..., ~mask] - on_path[..., ~mask]).abs().max()) < 1e-10  # the rest: on the straight path
     assert float((got[..., 23, :42] - euler[..., 23, :42]).abs().max()) > 1e-3
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         band_catchup(before, after, small, aligned, sigma_next, unit, carried=torch.ones(big))  # not bool
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         band_catchup(before, after, small, aligned, sigma_next, unit, carried=torch.ones((24, 42), dtype=torch.bool))
 
 
@@ -1147,9 +1147,9 @@ def test_token_features_are_an_orthonormal_transform(expect_error):
     f = token_features(noise).movedim(-3, 0).reshape(4, -1)
     covariance = f @ f.T / f.shape[1]
     assert float((covariance - torch.eye(4, dtype=F64)).abs().max()) < 0.01
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         token_features(torch.zeros(3, 5, 8))
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         token_features_inverse(torch.zeros(3, 5, 8))
     assert token_features(torch.zeros(1, 2, 4, 6, dtype=torch.float32)).dtype == F64
 
@@ -1210,9 +1210,9 @@ def test_token_lift_keeps_a_constant_and_what_is_locked_to_the_token(expect_erro
         )
         < 1e-12
     )
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         token_lift(torch.zeros(24, 42), (47, 84))
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         token_lift(torch.zeros(24, 42), (22, 84))
 
 
@@ -1246,9 +1246,9 @@ def test_token_lift_is_an_isometry_and_white_noise_stays_white(expect_error):
     assert abs(neighbours) < 0.01 and abs(below) < 0.01  # no correlation between neighbouring cells
     again, _ = token_expand(sigma * x, big, sigma, _gen(75))
     assert torch.equal(pure, again)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         token_expand(x, big, sigma)  # no generator
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         token_expand(x, big, sigma, noise=torch.zeros(*lead, *big))
 
 
@@ -1286,11 +1286,11 @@ def test_token_expand_clean_gains_act_on_the_features_of_the_clean_part(expect_e
     got = dct2(token_features((out - aligned * idct2(field)) / kappa))
     assert float((got[..., :12, :21] - full.unsqueeze(1) * want).abs().max()) < 1e-12
     assert float(got[..., 12:, :].abs().max()) < 1e-12 and float(got[..., :, 21:].abs().max()) < 1e-12
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         token_expand_clean(x, big, sigma, None, field, torch.ones(3, 4, 24, 42))
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         token_expand_clean(x, big, sigma, None, field, -torch.ones(4, 1, 1))
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         token_expand_clean(x, big, sigma, None, field[..., :24, :42])
     out32, _ = token_expand_clean(x.float(), big, sigma, None, field)
     assert out32.dtype == torch.float32 and float((out32.double() - plain).abs().max()) < 1e-5
@@ -1327,7 +1327,7 @@ def test_token_band_catchup_puts_the_new_feature_coefficients_on_the_straight_pa
     )
     out32 = token_band_catchup(before.float(), after.float(), small, aligned, sigma_next, field)
     assert out32.dtype == torch.float32
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         token_band_catchup(before, after, small, aligned, sigma_next, field[..., :24, :42])
 
 
@@ -1363,9 +1363,9 @@ def test_dct_power_map_radial_spectrum_and_slopes(expect_error):
     fitted, r2 = fit_channel_slopes(maps)
     assert float((fitted - slopes).abs().max()) < 1e-9 and float((r2 - 1).abs().max()) < 1e-9
     assert float((fit_channel_slopes(maps, 4.0, 20.0)[0] - slopes).abs().max()) < 1e-9
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         fit_channel_slopes(maps[0])
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         dct_power_map(noise, channel_dim=-1)
 
 
@@ -1395,7 +1395,7 @@ def test_frequency_ramp_and_plane_smoothing(expect_error):
     assert ramp.tolist()[:3] == [0.0, 0.0, 0.0] and ramp.tolist()[-2:] == [1.0, 1.0]
     assert float(ramp[4]) == pytest.approx(0.5, abs=1e-15) and bool((ramp[1:] >= ramp[:-1]).all())
     assert float(ramp[3] + ramp[5]) == pytest.approx(1.0, abs=1e-15)  # a half cosine: symmetric about the middle
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         frequency_ramp(w, 4.0, 2.0)
     values = _randn((3, 24, 42), 92)
     assert torch.equal(smooth_dct_plane(values, 0), values)
@@ -1459,11 +1459,11 @@ def test_channel_match_gain_is_the_power_ratio_at_the_same_coefficient(expect_er
     mid = torch.ones((3, 32, 56), dtype=F64)
     mid[:, :24, :42] = (16.0 / 9.0) * g * g * source
     assert float((channel_match_gain(source, mid)[:, 1:, 1:] - g).abs().max()) < 1e-13
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         channel_match_gain(target, source)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         channel_match_gain(source, target[:2])
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         channel_match_gain(source - 1.0, target)
 
 
@@ -1504,7 +1504,7 @@ def test_slope_law_is_the_power_match_of_a_self_similar_channel(expect_error):
     )
     chain = chain * channel_slope_gain(40, 70, 48 / 40, slopes)[:, 20, 5]
     assert float((chain - channel_slope_gain(24, 42, 2.0, slopes)[:, 20, 5]).abs().max()) < 1e-13
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         channel_slope_gain(24, 42, 0.0, slopes)
 
 
@@ -1562,7 +1562,7 @@ def test_top_move_gain_gives_the_moved_lines_the_power_of_the_target_grid(expect
     assert float((two.row_gain - torch.sqrt(target[:, 46:, :42] / (4.0 * source[:, 22:, :]))).abs().max()) < 1e-13
     # the moved state has the target's power on its last row: gain^2 * r^2 * P_source = P_target
     assert float((move.row_gain[:, 0] ** 2 * 4.0 * source[:, 23, :41] - target[:, 47, :41]).abs().max()) < 1e-12
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         top_move_gain(source, target, 0, 0)
 
 
@@ -1595,5 +1595,5 @@ def test_token_match_gain(expect_error):
     assert float((ramped[:, 0][:, w <= 2.0] - 1).abs().max()) < 1e-13  # the mean feature fades in
     assert float((ramped[:, 1:] - raw[:, 1:]).abs().max()) < 1e-13  # the details do not
     assert float((token_match_gain(source, target, mean_gain=0.5)[:, 0] - 0.5).abs().max()) == 0.0
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         token_match_gain(source[:, :3], target[:, :3])

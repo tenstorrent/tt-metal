@@ -186,9 +186,9 @@ def test_spec_defaults_keys_and_refusals(tables_file, expect_error):
         ["match"],
     ]
     for value in bad:
-        with expect_error(ValueError, ""):
+        with expect_error(ValueError, None):
             ChannelHandoverSpec.from_any(value)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         ChannelHandover(None)
 
 
@@ -214,9 +214,9 @@ def test_tables_are_the_clip_mean_and_clips_can_be_left_out(tables_file, expect_
         float((without.dct[(24, 42)] / tables.dct[(24, 42)] - 0.9 / (3.1 / 3)).abs().max()) < 1e-12
     )  # levels 1, 1.3, 0.8
     assert float((without.slopes - tables.slopes).abs().max()) < 1e-9  # the same shape, refitted
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         ChannelTables(tables_file, exclude=["clip_x"])
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         ChannelTables(tables_file, exclude=list(CLIPS))
 
 
@@ -269,7 +269,7 @@ def test_per_cell_law_for_a_grid_that_was_not_measured(tables_file, expect_error
     below = tables.dct_map((20, 35))
     assert float((below / resample_per_cell(tables.dct[(24, 42)], (20, 35)) - 1).abs().max()) < 1e-12
     assert tables.token_map((36, 62)).shape == (4, 4, 18, 31)
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         tables.token_map((35, 62))
 
 
@@ -347,9 +347,9 @@ def test_operators_of_the_dct_kinds_are_the_library_gains_on_the_clip_mean_maps(
         "clip_a",
         "clip_c",
     ]
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         handover.operator((48, 84), (24, 42))
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         ChannelHandover({"kind": "none"}).tables
 
 
@@ -536,9 +536,9 @@ def test_coupled_expand_clean_with_kind_none_is_the_coupled_expansion_bit_for_bi
         assert torch.equal(info["noise"], field[..., : dst[0], : dst[1]])
         assert expand.last_gain["kind"] == "none" and expand.last_gain["handover"] == "clean part"
         latents = got
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         _regrid(expand, latents[..., :24, :42], (50, 84), 0.9)  # larger than the field
-    with expect_error(ValueError, ""):
+    with expect_error(ValueError, None):
         _regrid(expand, latents[:, :2, :, :24, :42], (32, 56), 0.9)  # other channels than the field
 
 
@@ -621,7 +621,7 @@ def test_restart_sigma_is_the_same_clean_part_at_a_higher_sigma(tables_file, exp
     )
     assert float((pictures[1] - (1 - 0.95) / (1 - aligned) * (plain - aligned * idct2(other))).abs().max()) < 1e-11
     for bad in (0.0, 1.0, 1.5):
-        with expect_error(ValueError, ""):
+        with expect_error(ValueError, None):
             make_coupled_expand_clean(field, {"kind": "none"}, restart_sigma=bad)
 
 
@@ -642,7 +642,7 @@ def test_clean_catchup_for_every_kind_of_hand_over(tables_file, expect_error):
     ]
     for spec, domain in cases:
         expand = make_coupled_expand_clean(field, spec)
-        with expect_error(RuntimeError, ""):
+        with expect_error(RuntimeError, None):
             make_clean_catchup(expand)(state, src_grid=dst, dst_grid=dst, sigma_from=sigma_next)  # nothing expanded yet
         before, aligned = _regrid(expand, state, dst, sigma)
         info = expand.last_expand
@@ -705,7 +705,7 @@ def test_clean_catchup_for_every_kind_of_hand_over(tables_file, expect_error):
             difference = (dct2(got) - dct2(on_path))[~carried.broadcast_to(got.shape)]
             assert difference.numel() > 0
         assert float(difference.abs().max()) < 0.05, spec  # bfloat16 rounding of the state, divided by the step
-        with expect_error(ValueError, ""):
+        with expect_error(ValueError, None):
             make_clean_catchup(expand)(
                 after, src_grid=src, dst_grid=dst, sigma_from=sigma_next
             )  # a catch-up changes no grid
