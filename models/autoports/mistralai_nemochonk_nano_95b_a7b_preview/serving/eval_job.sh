@@ -1,6 +1,6 @@
 #!/bin/bash
 # One device job for evals: start the real server, put the reply-log proxy (evals/logproxy.py) in front of it, run the
-# named evals (or 'api': the 22 API tests, 'bench': served speed points) one after another through evals/run_evals.sh (card setup), and record per eval: the server's
+# named evals (or 'api': the 22 API tests, 'bench': served speed points, 'long': one 32K and one 128K prompt) one after another through evals/run_evals.sh (card setup), and record per eval: the server's
 # sampling/trace stats before and after (host share of decode steps), vLLM /metrics before and after, wall time.
 #   LANE=all MAX_NUM_SEQS=16 bash tools/snapjob.sh evals 36000 3600 -- bash serving/eval_job.sh gpqa10 swe-short
 set -u -o pipefail
@@ -41,6 +41,9 @@ for ev in "$@"; do
              point128 2>&1 | tail -15
            python $M/tools/served_bench.py --url http://127.0.0.1:$PORT --model $MODEL --json-out $TAGDIR/sweep.json \
              sweep --batch 1,16 --prompt 128,4096,32768 --out 128 --repeats 1 2>&1 | tail -15 ;;
+    # long prompts through the server: one request each of 32K and 128K random tokens, 16 out (TTFT; no OOM / hang)
+    long) python $M/tools/served_bench.py --url http://127.0.0.1:$PORT --model $MODEL --json-out $TAGDIR/long.json \
+             sweep --batch 1 --prompt 32768,131072 --out 16 --repeats 1 --warmup 0 2>&1 | tail -8 ;;
     *) BASE_URL=http://127.0.0.1:$PPORT/v1 MODEL=$MODEL TAG=served bash $M/evals/run_evals.sh $ev 2>&1 | tail -25 ;;
   esac
   curl -s http://127.0.0.1:$PORT/metrics > $TAGDIR/metrics_after_$ev.txt

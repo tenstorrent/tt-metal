@@ -693,6 +693,15 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
     22.9 / 48.7 / 274.2 ms/token, TTFT 1.70 / 4.31 / 36.2 s.
   - gpqa10: 9/10 (90%, CI [59.6, 98.2]).
   - tb41 subset running since 05:04Z (deadline 11:30Z).
+- 06:1xZ MQA agent results:
+  - ar_sems3 PASS: AR_SEMS=rs (reduce_scatter on fixed semaphores) is bit-equal on 29 ring cases. Prefill cost
+    +0.16-0.3% (within noise / 0.5%). L1_SMALL over the sweep 3712 B vs 11136 B now.
+  - sel32_fast1 PASS, bit-equal (keep masks, y, caches, per-chip partials): -8.9 ms per pass at 128K, -40% of SEL32's
+    extra. The tau32 scan rewrite (S2) gave ~0: the kernel is bound by its 64 B NoC reads, not the loop.
+  - Pending before rc_cand: sel32_pieces1 (the OOM fix's identity), sel32_served2 (32K + 128K in the served DRAM
+    state), l1s_rs2, and l1s_cand1 (L1_SMALL with the full rc_cand set). l1s_rs1 timed out while compiling (28 min of
+    cold p0 warm-up), not hung.
+  - Note: with ROWINV=1, common.all_reduce takes the ROWINV path, so AR_SEMS has no effect there.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
