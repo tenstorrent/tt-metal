@@ -57,9 +57,14 @@ class FlashAngles:
             get_rot_transformation_mat(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
 
-    def __call__(self, positions):
+    def __call__(self, positions, *, stride=1):
         ids = ttnn.minimum(positions, self.capacity - 1)
         trig = ttnn.unsqueeze_to_4D(ttnn.embedding(ids, self.table, layout=ttnn.TILE_LAYOUT))
+        if stride == 2:
+            # A pair shares the absolute position of its first token.
+            trig = ttnn.reshape(trig, (1, 1, trig.shape[-2] // 2, 256))[..., :128]
+        elif stride != 1:
+            raise ValueError("Expected a Flash compression stride of one or two")
         return TtV41RoPE(trig, self.transform)
 
 

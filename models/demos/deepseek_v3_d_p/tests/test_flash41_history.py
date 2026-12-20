@@ -1,0 +1,83 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""Local Flash compressed KV and index outputs at both compression ratios."""
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+import torch
+from safetensors import safe_open
+
+import ttnn
+from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.compression import HistoryProjection
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.roles import prefill_roles
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [dict(trace_region_size=64 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+    indirect=True,
+)
+def test_history_projection(mesh_device):
+    """Screen unencoded outputs against the quantized reference for both compression ratios."""
+    if not os.getenv("DSV41_GOLDEN_CHUNK"):
+        pytest.skip("Requires Flash checkpoint and native last chunk")
+    root = Path(os.environ["DSV41_HF"])
+    check_flash_reference(root)
+    d = Path(os.environ["DSV41_GOLDEN_CHUNK"])
+    assert d.name == "chunk_10"
+    config = json.loads((root / "config.json").read_text())["text_config"]
+    mesh = mesh_device
+    checkpoint = PrefillCheckpoint(root)
+    angles = FlashAngles(mesh, 56320, theta=config["compress_rope_theta"], scaling=config["rope_scaling"])
+    mapper = ttnn.ShardTensorToMesh(mesh, dim=2)
+
+    def position(start):
+        return ttnn.from_torch(
+            torch.arange(start, start + 5120).reshape(1, 5120),
+            dtype=ttnn.uint32,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1),
+        )
+
+    positions = ttnn.to_device(position(0), mesh)
+    for layer in (2, 20):
+        role = prefill_roles(config)[layer]
+        op = HistoryProjection(mesh, checkpoint, role, config)
+        with safe_open(d / f"layer_{layer:02d}.safetensors", framework="pt") as f:
+            x = ttnn.from_torch(
+                f.get_tensor("attn_norm").bfloat16().reshape(1, 1, 5120, 5120),
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=mapper,
+                device=mesh,
+            )
+            expected = f.get_tensor("compressed").split([512, 128], dim=1)
+        ttnn.copy_host_to_device_tensor(position(0), positions)
+        for _ in range(2):
+            op(x, angles, positions)
+        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+        try:
+            outputs = op(x, angles, positions)
+        finally:
+            ttnn.end_trace_capture(mesh, trace, cq_id=0)
+        try:
+            ttnn.copy_host_to_device_tensor(position(51200), positions)
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            for tensor, target in zip(outputs, expected, strict=True):
+                width = target.shape[-1]
+                got = torch.cat(
+                    [ttnn.to_torch(t).reshape(-1, width) for t in ttnn.get_device_tensors(ttnn.from_device(tensor))]
+                ).float()
+                assert got.shape == target.shape
+                pcc = torch.corrcoef(torch.stack((got.flatten(), target.flatten())))[0, 1]
+                error = (got - target).norm() / target.norm()
+                print(f"[SC1] layer {layer} width {width} PCC {pcc.item()} relative L2 {error.item()}", flush=True)
+                assert pcc >= 0.97 and error <= 0.25
+        finally:
+            ttnn.release_trace(mesh, trace)
