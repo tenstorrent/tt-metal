@@ -249,6 +249,9 @@ std::vector<ProgramDescriptor> die_programs(
                 if (gather_row4(s.tpp, s.kbw)) {  // GCL3: a packet's 4 tiles are consecutive pages (xag_rd.cpp)
                     rd.back().defines.emplace_back("XAG_ROW4", "1");
                 }
+                if (s.pk4) {  // GCL11 (DESIGN.md 2.100): G in 4-tile super-pages
+                    rd.back().defines.emplace_back("XAG_PK4", "1");
+                }
                 std::vector<uint32_t> a{xa, ga, arr, s.delay, rdy, opp.first, opp.second};
                 a.insert(a.end(), gate_flat.begin(), gate_flat.end());
                 if (f2d) {  // GCL9: xag_wr.cpp reads them ahead of the fabric connection
@@ -287,6 +290,9 @@ std::vector<ProgramDescriptor> die_programs(
                     }
                     if (pace > 0) {  // GCL11 (DESIGN.md 2.90)
                         v.back().defines.emplace_back("XAG_PACE", std::to_string(pace));
+                    }
+                    if (s.pk4) {  // GCL11 (DESIGN.md 2.100)
+                        v.back().defines.emplace_back("XAG_PK4", "1");
                     }
                 }
             }
@@ -765,6 +771,11 @@ RsPlan plan_fused_rsd(const WeightLayout& w, uint32_t Nb, uint32_t S, const Ring
 }
 
 // ------------------------------------------------------------------------------------------------ FusedAG
+bool gather_pk4(const AgPlan& plan, const RingGeo& g, const AgIo& io, uint32_t Ktl, uint32_t kbw) {
+    return io.g_internal && io.nat && plan.mc && g.f2d && !g.ring && plan.tpp == 4 && gather_row4(plan.tpp, kbw) &&
+           Ktl % 4 == 0 && debug::get_or("CCL_PK4", "1") != "0";
+}
+
 std::vector<CclLaunch> build_fused_ag(
     const WeightLayout& w, const Epilogue& epi, uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t S,
     const AgPlan& plan, const CclEnv& env, const AgIo& io) {
@@ -805,6 +816,10 @@ std::vector<CclLaunch> build_fused_ag(
                          {"XAG_SEM_BASE", std::to_string(GATE_BASE)},
                          {"XAG_ILV", std::to_string(ilv)},
                          {"XAG_KBW", std::to_string(kbw)}});
+        const bool pk4 = gather_pk4(plan, env.ring, io, Ktl, kbw);
+        if (pk4) {  // GCL11 (DESIGN.md 2.100): every chunk's in0 sender reads the packed G
+            add_defines(k0, {{"XAG_PK4", "1"}});
+        }
         // the in0 senders, one per M block: column 0 (core (0, y)), or row 0 of a transposed plan (core (y, 0); GCL6,
         // DESIGN.md 2.80). Each is a gate core of the gather (its gate semaphores; the workers' increments by NoC xy)
         const uint32_t nby = pp.p.nby;
@@ -833,6 +848,7 @@ std::vector<CclLaunch> build_fused_ag(
             spec.nat = io.nat;  // GCL2: natural G (store-and-forward only)
             // GCL7 (DESIGN.md 2.83): the multicast gather where price_ag picked it (natural G: XAG_NAT + XAG_MC)
             spec.mc = plan.mc;
+            spec.pk4 = pk4;  // GCL11 (DESIGN.md 2.100)
             spec.set_tb(io.tb, plan.tpp);  // GCL2: the activation's pages; GCL3: the plan's (priced) packet size
             // GCL11 (DESIGN.md 2.90): on a 2D fabric's line the multicast gather increments every GAG_CH_2D packets
             // (each increment is a flushed atomic forwarded by every router of the range; a 4-tile packet's is its own

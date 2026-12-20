@@ -58,10 +58,15 @@ void kernel_main() {
 #else
         h0->to_chip_unicast(1);
 #endif
+#ifdef XAG_PK4
+        // GCL11 (DESIGN.md 2.100): packed G: the packet's 4 pages are one contiguous 4 TB region, a plain write
+        h0->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{0}, PKT);
+#else
         h0->to_noc_unicast_scatter_write(
             tt::tt_fabric::NocUnicastScatterCommandHeader(
                 {0, 0, 0, 0}, {static_cast<uint16_t>(TB), static_cast<uint16_t>(TB), static_cast<uint16_t>(TB)}),
             PKT);
+#endif
     }
 #endif
 #ifdef XAG_F2D

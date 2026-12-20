@@ -89,6 +89,7 @@ struct Spec {
     uint32_t n = N;
     bool gen = false;
     bool mc = false;  // GCL: the multicast gather (XAG_MC: FusedAG on a general group)
+    bool pk4 = false;  // GCL11 (DESIGN.md 2.100): G in 4-tile super-pages (XAG_PK4)
     // GCL2: G in natural K order (XAG_NAT: a weight read in place in its natural K order), the store-and-forward gather
     bool nat = false;
     // GCL3 (DESIGN.md 2.55): tiles per packet (xag_common.h TPP; 4 = XAG_TPP, else the kernels' default 2)
@@ -157,7 +158,14 @@ struct AgIo {
     // GCL5 (C9): the fused addcmul's a / b (Epilogue::tern): addresses (patched per call: io kIoTern / + 1) and accessors
     uint32_t tern_a = 0, tern_b = 0;
     std::vector<uint32_t> tern_a_ct, tern_b_ct;
+    // GCL11 (DESIGN.md 2.100): G is automatmul's own buffer (no caller's persistent gather buffer), so its layout is
+    // automatmul's: gather_pk4 may pack it in 4-tile super-pages
+    bool g_internal = false;
 };
+// GCL11 (DESIGN.md 2.100): G in 4-tile super-pages (xag_common.h XAG_PK4: every 4-tile packet one contiguous write)
+// for the multicast gather on a 2D fabric's line with 4-tile row-form packets, natural G, G automatmul's own; debug hook
+// CCL_PK4=0 (A / B)
+bool gather_pk4(const AgPlan& plan, const RingGeo& g, const AgIo& io, uint32_t Ktl, uint32_t kbw);
 std::vector<CclLaunch> build_fused_ag(
     const WeightLayout& w, const Epilogue& epi, uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t S,
     const AgPlan& plan, const CclEnv& env, const AgIo& io);
