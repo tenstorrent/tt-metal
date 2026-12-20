@@ -65,4 +65,30 @@ inline void select_pairs(Scores scores, Output output, Histogram bins, uint32_t 
         }
     }
 }
+
+template <typename Scores, typename Output, typename Histogram>
+inline void attention_indices(
+    Scores scores,
+    Output ids,
+    Histogram bins,
+    uint32_t visible,
+    uint32_t offset,
+    uint32_t slot,
+    uint32_t start,
+    uint32_t pos,
+    uint32_t end) {
+    // sparse_sdpa requires one contiguous sentinel tail. A short
+    // window must be followed immediately by the selected pairs.
+    constexpr uint32_t depth = 5120 + 128;
+    const uint32_t count = pos < end ? (pos < 128 ? pos + 1 : 128) : 1;
+    const uint32_t begin = pos < end ? pos + 1 - count : start;
+    for (uint32_t i = 0; i < count; ++i) {
+        ids[i] = slot * depth + (begin + i) % depth;
+    }
+    flash_history::select_pairs(scores, ids + count, bins, visible, offset);
+    for (uint32_t i = count + 512; i < 640; ++i) {
+        ids[i] = flash_history::invalid;
+    }
+}
+
 }  // namespace flash_history

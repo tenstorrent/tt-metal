@@ -31,18 +31,7 @@ void kernel_main() {
             noc_async_read(score.get_noc_addr(row), buf, ((visible + 31) & ~31u) * 2);
             noc_async_read_barrier();
         }
-        // sparse_sdpa requires one contiguous sentinel tail. A short
-        // window must be followed immediately by the selected pairs.
-        constexpr uint32_t depth = 5120 + 128;
-        const uint32_t count = pos < end ? (pos < 128 ? pos + 1 : 128) : 1;
-        const uint32_t begin = pos < end ? pos + 1 - count : start;
-        for (uint32_t i = 0; i < count; ++i) {
-            ids[i] = slot * depth + (begin + i) % depth;
-        }
-        flash_history::select_pairs(scores, ids + count, bins, visible, offset);
-        for (uint32_t i = count + 512; i < 640; ++i) {
-            ids[i] = flash_history::invalid;
-        }
+        flash_history::attention_indices(scores, ids, bins, visible, offset, slot, start, pos, end);
         noc_async_write(dest, output.get_noc_addr(row), 640 * 4);
         noc_async_write_barrier();
     }

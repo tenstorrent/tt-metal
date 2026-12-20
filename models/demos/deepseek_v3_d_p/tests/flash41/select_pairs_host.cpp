@@ -42,5 +42,37 @@ int main() {
             }
         }
     }
+    std::array<uint32_t, 640> merged{};
+    std::vector<uint16_t> ties(30720, 0x8000);
+    for (uint32_t slot = 0; slot < 2; ++slot) {
+        for (uint32_t start : {0u, 32u, 2496u, 5120u, 5248u, 51200u}) {
+            for (uint32_t length : {31u, 63u, 128u, 2536u, 5120u}) {
+                const uint32_t end = (start + length) / 64 * 64;
+                for (uint32_t pos = start; pos < start + 5120; pos += 13) {
+                    const uint32_t visible = pos < end ? (pos + 1) / 2 : 0;
+                    flash_history::attention_indices(
+                        ties.data(), merged.data(), counts.data(), visible, base, slot, start, pos, end);
+                    std::vector<uint32_t> want;
+                    if (pos >= end) {
+                        want.push_back(slot * 5248 + start % 5248);
+                    } else {
+                        for (uint32_t i = std::max(128u, pos + 1) - 128; i <= pos; ++i) {
+                            want.push_back(slot * 5248 + i % 5248);
+                        }
+                        for (uint32_t i = 0; i < std::min(512u, visible); ++i) {
+                            want.push_back(base + i);
+                        }
+                    }
+                    want.resize(640, 0xffffffffu);
+                    if (!std::equal(want.begin(), want.end(), merged.begin())) {
+                        std::cerr << "Mismatch at " << slot << " start " << start << " query " << pos << " end " << end
+                                  << "\n";
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "Window and pair merge passed across two slots and 60 ranges\n";
     std::cout << "256 prefix and tie cases passed\n";
 }

@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""Trace Flash pair writes, slot selection and causal attention indices on Galaxy."""
+
+import pytest
+import torch
+
+import ttnn
+from models.demos.deepseek_v3_d_p.tests.test_flash41_input import _read
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH, run_workers
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [dict(trace_region_size=64 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+    indirect=True,
+)
+def test_pair_history(mesh_device):
+    mesh = mesh_device
+    cache = History(mesh, 2, 10240, 2)
+
+    def record(slot, start, end):
+        return ttnn.from_torch(
+            torch.tensor([slot, start, end]).reshape(1, 1, 1, 3),
+            dtype=ttnn.uint32,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+
+    meta = ttnn.to_device(record(0, 0, 5120), mesh)
+
+    def payload(seed):
+        x = torch.randn(1, 1, 2560, 512, generator=torch.Generator().manual_seed(seed)).bfloat16()
+        return x, ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2))
+
+    _, host = payload(0)
+    x = ttnn.to_device(host, mesh)
+    scores = ttnn.zeros((1, 1, 160, 10240), device=mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    indices = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 160, 640]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+
+    def run():
+        cache.write(x, x[..., :128], meta)
+        run_workers("select_pairs.cpp", [meta, scores, indices], [5120, 2 * DEPTH], 2 * 5120 + 3648)
+
+    for _ in range(2):
+        run()
+    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        run()
+    finally:
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    try:
+        expected = torch.zeros((2, 5120, 512), dtype=torch.bfloat16)
+        plan = ((0, 0, 5120), (1, 0, 2536), (1, 2496, 6072), (0, 5120, 10240), (1, 0, 31))
+        for seed, (slot, start, end) in enumerate(plan):
+            values, host = payload(seed + 1)
+            ttnn.copy_host_to_device_tensor(host, x)
+            ttnn.copy_host_to_device_tensor(record(slot, start, end), meta)
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            cap = end // 64 * 64
+            n = max(0, (cap - start) // 2)
+            expected[slot, start // 2 : start // 2 + n] = values[0, 0, :n]
+            for dst, w in ((cache.kv, 512), (cache.keys, 128)):
+                for chip in ttnn.get_device_tensors(ttnn.from_device(dst)):
+                    assert torch.equal(ttnn.to_torch(chip).reshape(2, 5120, w), expected[:, :, :w])
+            got = _read(indices).reshape(5120, 640)
+            p = torch.arange(start, start + 5120)[:, None]
+            col = torch.arange(640)
+            count = (p + 1).clamp(max=128)
+            pair = col - count
+            window = slot * DEPTH + (p + 1 - count + col) % DEPTH
+            valid = pair < ((p + 1) // 2).clamp(max=512)
+            live = torch.where(pair < 0, window, torch.where(valid, 2 * DEPTH + pair, 2**32 - 1))
+            pad = torch.where(col == 0, slot * DEPTH + start % DEPTH, 2**32 - 1)
+            assert torch.equal(got, torch.where(p < cap, live, pad))
+    finally:
+        ttnn.release_trace(mesh, trace)
