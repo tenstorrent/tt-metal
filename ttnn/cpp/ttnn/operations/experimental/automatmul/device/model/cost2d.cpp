@@ -5902,17 +5902,7 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
     for (const auto& [nn, mn] : fewest) {
         const auto& [mch0, nch0] = mn;
         if (mch0.size() <= 2 && nn <= 2) {
-            // NAT26 (DESIGN.md 2.99.5): the splits visited larger first part first, so that of two mirrored splits
-            // (the same two chunks in either order: each chunk priced alone, the sums equal to the bit) the one
-            // running the larger chunk first is kept (the strict < above keeps the first visited). Measured: Galaxy
-            // 298868 q27_down_p4k 72 + 56 rows 707.4 us vs 56 + 72 714.7 us (cycles +0.9 % at the floor), 298458
-            // the same order effect; its mechanism is open (section 4 NAT26-1). Non-tied picks do not move (the
-            // bound is exact below the best). Debug hook 2D_SPLIT_ASC=1: the ascending walk (before NAT26, A / B)
-            std::vector<int64_t> pa = parts(Mt, grid.second, m_mult);
-            if (debug::get_or("2D_SPLIT_ASC", "") != "1") {
-                std::reverse(pa.begin(), pa.end());
-            }
-            for (const int64_t a : pa) {
+            for (int64_t a : parts(Mt, grid.second, m_mult)) {
                 const Part mch{{0, a}, {a, Mt - a}};
                 bool ok = true;
                 for (const auto& [x, mt] : mch) {
@@ -5951,6 +5941,40 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan(
                 best = r;
             }
         }
+    }
+    // NAT26 (DESIGN.md 2.99.5): the M parts run larger first. Each chunk is its own program priced alone (pick() does not
+    // see its offset), so a split and its mirror price equal to the bit and the walk kept whichever it met first (the
+    // smaller part first). Measured: Galaxy 298868 q27_down_p4k row-major 72 + 56 rows 707.4 us vs 56 + 72 714.7 us
+    // (cycles +0.9 % at the floor; 298458 the same); the order's mechanism is open (section 4 NAT26-1). The parts keep
+    // their chunks and prices; only their order and offsets change. Debug hook 2D_SPLIT_ASC=1: the walk's order (before)
+    if (best && best->second.size() > 1 && debug::get_or("2D_SPLIT_ASC", "") != "1") {
+        auto& ch = best->second;
+        std::vector<std::pair<uint32_t, size_t>> grp;  // (the part's Mt, its index), in the walk's order
+        std::vector<size_t> gi(ch.size());
+        for (size_t i = 0; i < ch.size(); ++i) {
+            if (i == 0 || ch[i].mt0 != ch[i - 1].mt0) {
+                grp.emplace_back(ch[i].Mt, grp.size());
+            }
+            gi[i] = grp.size() - 1;
+        }
+        std::vector<size_t> ord(grp.size());
+        for (size_t g = 0; g < ord.size(); ++g) {
+            ord[g] = g;
+        }
+        std::stable_sort(ord.begin(), ord.end(), [&](size_t x, size_t y) { return grp[x].first > grp[y].first; });
+        std::vector<Chunk> out;
+        uint32_t m0 = 0;
+        for (const size_t g : ord) {
+            for (size_t i = 0; i < ch.size(); ++i) {
+                if (gi[i] == g) {
+                    Chunk c = ch[i];
+                    c.mt0 = m0;
+                    out.push_back(std::move(c));
+                }
+            }
+            m0 += grp[g].first;
+        }
+        ch = std::move(out);
     }
     return best;
 }
