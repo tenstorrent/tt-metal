@@ -16730,6 +16730,69 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     0.776 on the head, but 1.06 (p90 1.12) where the solved clock is TDP-limited: the tiny duty table (TINY4, measured on the
     2D probe) still states the BANDS loop's power per busy cycle high (with duty_k instead: 1.20).
 
+- **TINY11 (2026-12-20, branch `tcheda/automatmul-tiny11`, merged with the head c4706b4362f; tools `scratchpad/tiny11`:
+  pw/ the power job, jt/ the ABBA job, h/ the harness with the gtab print).**
+  - **The power job (Galaxy 297924, bh-glx-110-a09u02 chip 0, 75 W, fw 19.17.1; tree a10b79fcefa).** 201 forced BANDS
+    configurations on 8 / 16-row tiles (every BANDS configuration TINY10 measured below 1.3 GHz priced, the grid's
+    TDP-limited BANDS picks of each precision / th, the TINY10-1 cell's strips) and 34 of the 8-row 1D picks, two passes
+    (forward / reversed), each a traced back-to-back loop (1 s warm, 3 s timed). The clock the limiter settles at read from
+    sysfs (tt_aiclk / hwmon power1_input every 50 ms, read only); the die's own contour (the stock probe, start and end,
+    write / merge / install off; 32 / 55 cores 1.175 / 0.894 GHz at the start, 1.168 / 0.883 at the end). Chip 0 sat at
+    74-75 W in every TDP-limited window; the telemetry clock agrees with the probe's cycle clock where both are steady.
+  - **Mechanism (the over-pricing of TDP-limited BANDS, §2.97 (a): price / measured 1.06, p90 1.12).** At the telemetry
+    clock the BANDS cycle model prices the TDP-limited 8-row bf16 configurations at 1.00-1.01 of measured (median; AMM_FIXF
+    = the telemetry clock): the whole miss is the solved clock. Priced 0.86-0.99 GHz, measured 0.94-1.20. The tiny
+    compute's power per busy cycle that the clock solve needs, k = (G_die(f) T - the other activity) / the tiny compute's
+    cycles, is 0.43 at the FPU duty d 0.59 rising to 0.58 at 0.69 for 8-row bf16 HiFi4 (the 2D probe's duty_k_th: 0.546
+    at every d), 0.59-0.70 for 16-row bf16 (0.848), 0.38-0.50 8-row bf8 (0.558), 0.56-0.84 16-row bf8 (0.818), ~0.39 8-row
+    bf4 (0.416), ~0.55 16-row bf4 (0.635). The BANDS loop's busy cycles include its waits for the next weight block and its
+    pack / spill window, so its power per busy cycle sits below the 2D probe's at the same d and follows d.
+  - **Landed (34b1a8781f3).** `clk::duty_k_bands` (clock.cpp): those points (TDP-limited, f < 1.25 GHz, and priced right in
+    cycles at the measured clock, |price at f / measured - 1| <= 0.04, binned by d; `pw/mk_ktab.py`), linear between them,
+    the end point's k beyond; a precision / th without points reads duty_k_th. `cost_bands_sim` tiny_busy uses it (BANDS
+    only; the 1D / 2D tiny pair keeps duty_k_th). Hook TINY_KB=0 = TINY10's pricing. Price / measured over the job's
+    configurations (BANDS, TDP-limited, median / p90): 8-row bf16 1.075 / 1.142 -> 1.040 / 1.062, 8-row bf8 1.087 -> 1.049,
+    8-row bf4 1.120 -> 1.082, 16-row bf16 1.126 / 1.204 -> 1.047 / 1.089, 16-row bf8 1.067 -> 1.025, 16-row bf4 1.114 ->
+    1.072; jt/repr.py on r297643's 141 8-row bf16 configurations: clk < 1.2 1.062 -> 1.035, all 1.046 -> 1.031. The
+    remaining ~4 % is the contour, not k: this die's contour reads 7-11 % more activity than the planner's Galaxy default
+    (glx75) at the same clock (G_die / G_def at 0.89 / 1.17 GHz: 48.7 / 43.6, 37.2 / 33.9), so every mode's clock solves low
+    here by the same ratio (k is measured against the die's own contour, as TINY4's 1D / 2D points). Not changed (a
+    per-die contour would make planning die-dependent; the 2026-12-17 decision keeps it harvest-independent).
+  - Also landed (8cafae1e98f): TINY6's per-core launch term (launch_cores_us, hook BANDS_LCORE=0) and TINY4's NoC1 weight
+    link load (BANDS_NOC1L=0), the BANDS_SWAP A / B hook, the terms tiny_cyc / tiny_kcyc / tiny_mv (reported). The NoC1
+    link term binds nowhere in the grid (0 picks move with it alone); the swap variant's loss (t8_m1_k5120_n512_bf4 1.147,
+    §2.97) is not its link: its price has t_link 4.27 < t_bank 4.94 us and compute binding. The launch term moves 102 grid
+    picks and one gate pick (glx dt_up_bf16_bf4_m32 inplace P1c2k1 -> c1k1).
+  - **What the telemetry shows besides k.**
+    - **TINY10-1 is not TDP: the one-column K8192 N2048 BANDS plans run at 1.32-1.35 GHz** (priced 1.15-1.16): c_m40 P1c2k1
+      93.5 us at 1.343 GHz, priced at that clock 72.6 (0.776); c_m56 / c_m64 c2k1 0.72 / 0.77, c1k2 0.81-0.87, c1k1 (32
+      readers of 2-column strips) 1.02-1.03. The cores starve on the weight read (low power, the clock at the ceiling); the
+      time still grows with M (M32 85.7, M40 93.5, M56 115.5, M64 125.1 us) as compute + a ~25-30 us read deficit. One
+      mechanism (64 readers of single-bank column strips, 8 per bank; c1k2's 64 readers too) but no closed form of the
+      door rate: recorded (§4 TINY10-1, updated), not priced.
+    - **The 8-row 1D is under-priced in cycles and over-stated in power, which cancel where it is TDP-limited.** At the
+      telemetry clock the 8-row 1D prices 0.83-0.99 of measured (median 0.91): the excess is 0.2-0.5 us per K block,
+      present at Mt 5-8 (M 40 / 64) and ~0.1-0.2 at Mt 12-16, plus ~1.2 us at start; its solved clock is low by a similar
+      ratio, so its total price reads 0.95-1.10 where it is TDP-limited and 0.84-0.89 where it is not (K 512 N 2048 M 64 /
+      96). Not priced (no mechanism closed: §4 TINY11-1). This, not BANDS's k, keeps the (b) class over the head: M 40 N >=
+      8192 K >= 3072 and M 64 N 2048 still pick the 1D (priced 0.95-0.96 of measured) over BANDS (now 1.00-1.04).
+  - **Device: Galaxy ABBA 298035 (bh-glx-110-a09u08, tree 34b1a8781f3 = 3e540538db3's dense pricing; scratchpad/tiny11/
+    r298035).** Cover: every Galaxy pick that moves from the head (c4706b4362f; 6d919e921ff and ec84a101e5f price the same
+    over grid 2007 + 332 + 498) over the tiny grid, the TINY covers, the c_m cells and the gate cells, variant-only moves
+    every second (jt/mkcover.py): 398 cells, new (+ tt) / old (the head's picks by hooks TINY_PAIR=0, TINY_1D=0,
+    BANDS_LCORE=0, BANDS_NOC1L=0, bit-identical offline) / old / new. Release cells: c_m40 K3072 62.0 us (head 78.7, tt
+    73.7: 0.841 of tt), K1024 84.6 (head 104.2, tt 104.0: 0.813).
+    - NOT merge-ready: 97 of 397 measured moves over the head (ABBA means, > 1.005): BANDS P / cs / ks moves 53 / 200 (median
+      0.986, worst 1.148), variant-only moves 36 / 96 (median 1.000, geo-mean 1.019, worst 1.270: g_t16_m16_k512_n2048_bf8),
+      BANDS -> 1D 8 / 101 (median 0.856, worst 1.231: g_t8_m40_k1024_n2048, the 8-row 1D at Mt <= 8, TINY11-1). New over tt
+      where the head was not: 4 (<= 1.030); 29 more are over tt with the head over it too.
+    - The worst classes are small shapes (K 512-1024, N 1024-2048, M <= 16, bf4 / bf8): the tiny pair (TINY10 (a)) and the
+      launch term change the BANDS-internal order (k-split / strip / variant) where terms other than compute decide (the
+      K-split tail, the swapped NoC1 read, the one-column read: §4 TINY10-1, §2.97 (a) classes), unvalidated at 8 / 16 rows.
+    - Fallback: no SHA with the 8-row 1D or the tiny pair has every measured move <= the head; the release cells need both
+      (K3072 needs the pair's compute price, K1024 the 1D). Best measured state = the head for the bar; 3e540538db3 for the
+      release cells (0.84 / 0.81 of tt), with the classes above open.
+
 ## 4. Open questions and known gaps
 - **TINY10-2 (2026-12-19, §2.97): the 1D on 16-row tiles is ported but not offered (hook TINY_1D=16).** Offered, it
   moves ~250 Galaxy grid picks (16-row bf16 / bf8 / bf4, mostly ibw 4-8) with no device record of the 1D price on
@@ -16747,6 +16810,13 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
   44.9 GB/s per bank against the 64 GB/s channel the price reads (K4096 cs2 50.5, K2048 cs3 48.0, K1024 cs3 40.3, all
   under-priced the same way before the pair term). Open: the per-bank door rate of 8 one-column readers with 2 KB rows
   (each strip row one 2 KB request, row stride 16 KB). The pick is under tt (101.4), so no release cell depends on it.
+  TINY11 (Galaxy 297924, §2.97): not TDP and not compute: these plans run at 1.32-1.35 GHz by telemetry (priced
+  1.15) and price 0.72-0.87 of measured at that clock (c2k1 and c1k2, 64 readers; c1k1's 32 readers 1.02-1.03); the
+  deficit is the read (~25-30 us at K8192). It moves g_t8_m32_k8192_n2048 c1k1 -> c2k1 (1.106 of the head, measured).
+- **TINY11-1 (2026-12-20, §2.97): the 8-row 1D's cycles are under-priced by 0.2-0.5 us per K block at Mt <= 8.** Measured
+  at the telemetry clock (Galaxy 297924, 34 picks): price at f / measured 0.83-0.99; its solved clock is low by a similar
+  ratio (its duty_k_th is the 2D probe's), so the totals matched TINY7's device checks. Open: the per-block term's
+  mechanism (the in0 sender's block chain on 512 B pages is the candidate) and then the 1D's own k (as duty_k_bands).
 - **GCB6-R (2026-12-19, §2.88): where the GCB5-R cells stand after GCB6** (Galaxy 295567 / 295893; QB2 295568 pending).
   GCB7 (297599, 5 rounds): wk_mcast_r2 0.9934, ff1_r64_stream 0.9467 (WIN 1 by price), ring32_stream 1.0088 (GCB7-2),
   tg_ff2 1.0141 (GCB7-1: mechanism found, fix not built).
