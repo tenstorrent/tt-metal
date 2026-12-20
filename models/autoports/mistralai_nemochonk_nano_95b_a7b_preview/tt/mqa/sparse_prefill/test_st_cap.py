@@ -9,8 +9,9 @@ owns it only, and ownership is row // R within a pass, so it moves with R: stcap
 and failed on exactly the moved rows, 2 x 3072 elements per moved row). Also checked: each chip's partial equals the
 uncapped one on the rows it owns in both. Prints R / passes / Lb per call, the warm times and the peaks.
 Caps: env STCAP_CAPS (comma list of NEMOCHONK_MQA_ST_ELEMS values; default 8388608,33554432).
-A/B instead of caps: STCAP_AB=VAR=a,b (e.g. NEMOCHONK_SEL32_FAST=0,1): every run at the default cap, VAR=a the
-reference; the same identity checks (y, caches, per-chip partials) against it.
+A/B instead of caps: STCAP_AB="V1=a,V2=b;V1=c,V2=d" (settings separated by ';', each a comma list of VAR=value):
+every run at the default cap, the first setting the reference; the same identity checks (y, caches, per-chip
+partials) against it.
 Run: python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa.sparse_prefill.test_st_cap [cases]
 """
 import os
@@ -35,8 +36,11 @@ AB = os.environ.get("STCAP_AB")
 
 def runs():
     if AB:
-        var, vals = AB.split("=", 1)
-        return [(f"{var}={v}", {var: v, "NEMOCHONK_MQA_ST_ELEMS": str(32 << 20)}) for v in vals.split(",")]
+        out = []
+        for st in AB.split(";"):
+            env = dict(kv.split("=", 1) for kv in st.split(","))
+            out.append((st, {**env, "NEMOCHONK_MQA_ST_ELEMS": str(32 << 20)}))
+        return out
     return [("uncapped", {"NEMOCHONK_MQA_ST_ELEMS": "0"})] + [(f"cap {c}", {"NEMOCHONK_MQA_ST_ELEMS": c}) for c in CAPS]
 
 
@@ -139,7 +143,9 @@ def main():
     finally:
         os.environ["NEMOCHONK_MQA_ST_ELEMS"] = "0"
         if AB:
-            os.environ.pop(AB.split("=", 1)[0], None)
+            for st in AB.split(";"):
+                for kv in st.split(","):
+                    os.environ.pop(kv.split("=", 1)[0], None)
         CM.close_mesh(mesh)
     print("FAILS", fails, flush=True)
     return 1 if fails else 0

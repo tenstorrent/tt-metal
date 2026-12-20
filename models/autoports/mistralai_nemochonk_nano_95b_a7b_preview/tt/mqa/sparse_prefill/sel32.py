@@ -67,19 +67,22 @@ def _colidx(mesh, L):
     return _CONST[key]
 
 
-def _rowoff(mesh, R):
-    """Per-chip fp32 [1, 1, R, 1]: chip c row i -> c R + i (its offset in the nd R-row sub-chunk)."""
+def _rowoff(mesh, R, stride=None):
+    """Per-chip fp32 [1, 1, R, 1]: chip c row i -> c stride + i (stride R: its offset in the nd R-row sub-chunk; a
+    row piece of a sub-chunk passes the sub-chunk's R)."""
     nd = mesh.shape[1]
-    key = ("row", id(mesh), R)
+    stride = R if stride is None else stride
+    key = ("row", id(mesh), R, stride)
     if key not in _CONST:
-        t = torch.arange(nd * R, dtype=torch.float32).reshape(nd, 1, R, 1)
+        t = (torch.arange(nd, dtype=torch.float32).reshape(nd, 1, 1, 1) * stride
+             + torch.arange(R, dtype=torch.float32).reshape(1, 1, R, 1))
         _CONST[key] = ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
                                       memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                       mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
     return _CONST[key]
 
 
-def scores32(qI, kI, wI32, first_pos: int):
+def scores32(qI, kI, wI32, first_pos: int, row_stride=None):
     """qI [1,4,R,128] bf16 (e4m3 values), kI [1,1,L,128] bf16 (e4m3 values), wI32 [1,1,R,>=4] fp32 (scaled head
     weights) -> fp32 [1,1,R,L] scores, -inf on keys past the row (chip c row i is position first_pos + c R + i)."""
     mesh = qI.device()
@@ -102,7 +105,7 @@ def scores32(qI, kI, wI32, first_pos: int):
             ttnn.deallocate(acc)
             ttnn.deallocate(s)
             acc = acc2
-    thr = ttnn.add(_rowoff(mesh, R), float(first_pos))  # row positions [1,1,R,1]
+    thr = ttnn.add(_rowoff(mesh, R, row_stride), float(first_pos))  # row positions [1,1,R,1]
     future = ttnn.gt(_colidx(mesh, L), thr)  # [1,1,R,L]
     sc = ttnn.where(future, float("-inf"), acc)
     ttnn.deallocate(acc)

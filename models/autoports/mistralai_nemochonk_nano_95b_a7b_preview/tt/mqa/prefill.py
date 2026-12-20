@@ -238,20 +238,47 @@ def _sel32() -> bool:
     return False if v is None else v != "0"
 
 
+def _sel32_piece_rows(R, L) -> int:
+    """NEMOCHONK_SEL32_PIECE (elements, default 8M; 0 = the whole sub-chunk): rows per SEL32 piece. rc_final (02:53Z)
+    died in select() on a 128 MB fp32 [R, Lb] buffer (32K prompt, R 1024 x Lb 32K at the 32M row cap): as served the
+    KV pool sits at its floor, ~1.0 GiB per chip is left after the decode traces, and the largest free block was 8 MB
+    per bank (64 MB per chip). Pieces of <= 8M elements keep every fp32 temporary at <= 32 MB (4 MB per bank)."""
+    el = int(os.environ.get("NEMOCHONK_SEL32_PIECE", str(8 << 20)))
+    if el <= 0:
+        return R
+    return min(R, max(32, el // L // 32 * 32))
+
+
 def _sel32_keep(w, hq, qI, kI, first_pos):
-    """NEMOCHONK_MQA_SEL32 (default with the fp8 indexer): the exact fp32 top-2048 of the sub-chunk rows (sel32.py)."""
+    """NEMOCHONK_MQA_SEL32: the exact fp32 top-2048 of the sub-chunk rows (sel32.py), in row pieces
+    (_sel32_piece_rows); returns the keep mask in bf16 (1 / 0; the bf16 path's dtype: the mask built from it is the
+    same bf16 0 / -inf, without the fp32 [R, Lb] keep and where output of the unpieced path)."""
     from .sparse_prefill import sel32 as SEL
 
     assert C.IDX_FP8, "NEMOCHONK_MQA_SEL32 needs NEMOCHONK_MQA_FP8IDX=1 (e4m3-valued qI / kI)"
+    R, L = int(qI.shape[2]), int(kI.shape[2])
     wI32 = ttnn.linear(hq, w["i_ww_raw"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.float32)  # [1,1,R,32]
     wI32 = ttnn.multiply(wI32, G.W_SCALE)
-    sc32 = SEL.scores32(qI, kI, wI32, first_pos)
-    if int(kI.shape[2]) <= TOPK:
-        finite = ttnn.gt(sc32, -1e30)
-        ttnn.deallocate(sc32)
-        return finite
-    keep = SEL.select(sc32)  # (FAST: no finite mask; else select computes it)
-    ttnn.deallocate(sc32)
+    r = _sel32_piece_rows(R, L)
+    keeps = []
+    for a in range(0, R, r):
+        b = min(R, a + r)
+        qp = qI if (a == 0 and b == R) else ttnn.slice(qI, [0, 0, a, 0], [1, int(qI.shape[1]), b, int(qI.shape[3])])
+        wp = wI32 if (a == 0 and b == R) else ttnn.slice(wI32, [0, 0, a, 0], [1, 1, b, int(wI32.shape[3])])
+        sc32 = SEL.scores32(qp, kI, wp, first_pos + a, row_stride=R)  # chip c row i: first_pos + c R + a + i
+        if qp is not qI:
+            _free(qp, wp)
+        k = ttnn.gt(sc32, -1e30) if L <= TOPK else SEL.select(sc32)
+        _free(sc32)
+        kb = ttnn.typecast(k, ttnn.bfloat16) if k.dtype != ttnn.bfloat16 else k
+        if kb is not k:
+            _free(k)
+        keeps.append(kb)
+    _free(wI32)
+    if len(keeps) == 1:
+        return keeps[0]
+    keep = ttnn.concat(keeps, dim=2)
+    _free(*keeps)
     return keep
 
 
