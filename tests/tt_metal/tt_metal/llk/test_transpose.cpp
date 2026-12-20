@@ -438,9 +438,10 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeWHDestFloat32) {
     }
 }
 
-// transpose_block from the compute API on a 32-bit Dest operand that unpacks to Dest: one Dest loan for the block, 3
-// tiles (more than the two dummy SrcB valids SrcB holds) written at DST tile 1. The shape has 6 tiles, two blocks.
-// The result must equal the per-tile transpose_tile results.
+// transpose_block from the compute API on a 32-bit Dest operand that unpacks to Dest: windows of 4 tiles, the first
+// tile through transpose_tile at DST tile 0, then one transpose_block of 3 tiles (more than the two dummy SrcB valids
+// SrcB holds) from input tile 1 to DST tile 1. The shape has 8 tiles, so two windows run in successive Dest sections
+// (SyncHalf swaps sections, SyncFull reuses one). The result must equal the per-tile transpose_tile results.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeBlock32BitDest) {
     for (const tt::DataFormat data_format : {tt::DataFormat::Float32, tt::DataFormat::Int32}) {
         for (const bool dst_full_sync_en : {false, true}) {
@@ -451,7 +452,7 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeBlock32BitDest) {
                 .short_init = false,
                 .transpose_dest = false,
                 .single_tile_size = constants::TILE_HW * sizeof(std::uint32_t),
-                .shape = {1, 1, 64, 96},
+                .shape = {1, 1, 64, 128},
                 .transpose_type = unit_tests::compute::transpose::TransposeType::WH,
                 .data_format = data_format,
                 .dst_full_sync_en = dst_full_sync_en,

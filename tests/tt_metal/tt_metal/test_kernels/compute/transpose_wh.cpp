@@ -36,25 +36,32 @@ void kernel_main() {
     // - uses reader_unary_transpose_wh
     // - transpose_wh each tile (or each block of BLOCK_NTILES tiles through transpose_block)
 #ifdef BLOCK_NTILES
-    // transpose_block on a block of BLOCK_NTILES tiles written at DST tile BLOCK_START_IDST; NHtWt is a multiple of it.
+    // Windows of BLOCK_START_IDST + BLOCK_NTILES tiles; NHtWt is a multiple of that. In each window the first
+    // BLOCK_START_IDST tiles go through transpose_tile at DST tile i, then transpose_block takes the next BLOCK_NTILES
+    // tiles from input tile BLOCK_START_IDST (a nonzero input start) to DST tile BLOCK_START_IDST (a nonzero Dest
+    // start).
     constexpr uint32_t ntiles = BLOCK_NTILES;
     constexpr uint32_t start_idst = BLOCK_START_IDST;
-    for (uint32_t n = 0; n < NHtWt; n += ntiles) {
-        dfb_in.wait_front(ntiles);
-        dfb_out.reserve_back(ntiles);
+    constexpr uint32_t window = start_idst + ntiles;
+    for (uint32_t n = 0; n < NHtWt; n += window) {
+        dfb_in.wait_front(window);
+        dfb_out.reserve_back(window);
 
         tile_regs_acquire();
-        transpose_block(dfb::in, 0, start_idst, ntiles);
+        for (uint32_t i = 0; i < start_idst; ++i) {
+            transpose_tile(dfb::in, i, i);
+        }
+        transpose_block(dfb::in, start_idst, start_idst, ntiles);
         tile_regs_commit();
 
         tile_regs_wait();
-        for (uint32_t i = 0; i < ntiles; ++i) {
-            pack_tile(start_idst + i, dfb::out);
+        for (uint32_t i = 0; i < window; ++i) {
+            pack_tile(i, dfb::out);
         }
         tile_regs_release();
 
-        dfb_in.pop_front(ntiles);
-        dfb_out.push_back(ntiles);
+        dfb_in.pop_front(window);
+        dfb_out.push_back(window);
     }
 #else
     for (uint32_t n = 0; n < NHtWt; n++) {
