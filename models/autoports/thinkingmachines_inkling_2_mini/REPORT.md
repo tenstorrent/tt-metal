@@ -1,4 +1,4 @@
-Current item: cross-check all 16 API reports and profile the default at 32K | started 2026-12-20 15:14:22 UTC | next: reconcile 518 device records, stack, timing and cost | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
+Current item: measure ranks and score errors for 32K disagreements on saved adapter logits | started 2026-12-20 15:16:20 UTC | next: reconcile final decode and 518 device records | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -31,7 +31,7 @@ The [model card](https://thinkingmachines.ai/model-card/inkling-2-mini/) and [pi
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | [SWE short, audited](#swe-short-at-70c002d4a37) | 0.00 | 0–65.76 | 79.2 | .472 | .953 | 58.16 | 37.39 | 0/63,471 |
 | [SWE 100, audited](#swe-100-audited-at-70c002d4a37) | 55.00 | 45.24–64.39 | 79.2 | 14.014 | 1.019 | 18.96 | 60.11 | 0/993,598 |
-| [Terminal-Bench 2.1, nine tasks](#terminal-bench-21-subset-at-70c002d4a37) | 77.78 | 45.26–93.85 | 71.6 | 1.287 | .696 | 62.52 | 51.36 | 0/237,904 |
+| [Terminal-Bench 2.1, nine tasks](#terminal-bench-21-subset-at-70c002d4a37) | 77.78 | 45.26–93.68 | 71.6 | 1.287 | .696 | 62.52 | 51.36 | 0/237,904 |
 | GPQA Diamond, 10 and 198 | unavailable | — | 86.6 | — | — | — | — | — |
 | [ARC-AGI-1, 24 tasks](#arc-agi-1-at-6fa2f94e6cf) | 33.33 | 17.97–53.29 | 84.5 | 1.311 | 3.502 | 13.19 | 128.68 | 0/65,537 |
 | [ARC-AGI-2, 24 tasks](#arc-agi-2-at-6fa2f94e6cf) | 0.00 | 0–13.80 | 49.3 | 1.507 | 6.802 | 12.11 | 144.94 | 0/65,540 |
@@ -147,24 +147,24 @@ P = passed, F = failed. Each column covers one revision that completed the 22-ca
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 15:14:22 UTC
+## Run cost at 2026-12-20 15:16:20 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,416.5158 API-equivalent · 2,662,576,928 tokens
+$1,417.0964 API-equivalent · 2,663,185,868 tokens
 
-47.8644 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+47.8972 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2646686195 | 2625645819 | 0 | 4906014 | 2651592209 | 1414.8219 | 153.1527 |
+| gpt-6.3-astra | 2647293090 | 2626219030 | 0 | 4908059 | 2652201149 | 1415.4025 | 153.1855 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2657608891 | 2636284944 | 0 | 4968037 | 2662576928 | 1416.5158 | 47.8644 |
+| Total (elapsed) | 2658215786 | 2636858155 | 0 | 4970082 | 2663185868 | 1417.0964 | 47.8972 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1149537104 | 1141012968 | 0 | 1930149 | 1151467253 | 601.8042 | 47.8644 |
+| main | 1150143999 | 1141586179 | 0 | 1932194 | 1152076193 | 602.3848 | 47.8972 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -174,7 +174,7 @@ $1,416.5158 API-equivalent · 2,662,576,928 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2657608891 | 2636284944 | 0 | 4968037 | 2662576928 | 1416.5158 | 47.8644 |
+| Total (elapsed) | 2658215786 | 2636858155 | 0 | 4970082 | 2663185868 | 1417.0964 | 47.8972 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -682,8 +682,9 @@ $1,416.5158 API-equivalent · 2,662,576,928 tokens
 | grade direct visible ARC-2 and ARC-1 answers | 1372268 | 1369639 | 0 | 885 | 1373153 | 0.6043 | 0.0571 |
 | verify B1 transfers on ten complete teacher fixtures through 131K | 929127 | 924479 | 0 | 1452 | 930579 | 0.4651 | 0.0125 |
 | verify the ten B1 fixtures and document the measured launch choices | 1419194 | 1415936 | 0 | 1317 | 1420511 | 0.6451 | 0.1867 |
-| repeat the 32K baseline on the final serving code and 192 MiB trace reserve | 1930534 | 1923771 | 0 | 2086 | 1932620 | 0.9071 | 0.0183 |
-| Total (elapsed) | 2657608891 | 2636284944 | 0 | 4968037 | 2662576928 | 1416.5158 | 47.8644 |
+| repeat the 32K baseline on the final serving code and 192 MiB trace reserve | 1930534 | 1923771 | 0 | 2086 | 1932620 | 0.9071 | 0.0185 |
+| cross-check all 16 API reports and profile the default at 32K | 606895 | 573211 | 0 | 2045 | 608940 | 0.5806 | 0.0325 |
+| Total (elapsed) | 2658215786 | 2636858155 | 0 | 4970082 | 2663185868 | 1417.0964 | 47.8972 |
 
 <!-- /measured-costs -->
 
@@ -3066,3 +3067,5 @@ Run the same serving adapter from c7d90386297 with `INKLING_B1_TRANSFER_PROBE=1`
 Run the 67f1856b425 tree with the explicit `--serving` selection, full 192 MiB reserve and no test variables. Compare the identical physical-pool size, markers, five widths, private and shared pages, suffix words from 70c002d4a37 and restored rows. Expect about 15.75 ms target decode and 20.16 s prefill at 32K, .07 h job. This closes the comparison after the opt-in experiments without relying on an assumed empty diff for the selected schedule.
 
 **Release audit.** All 163 CPU checks passed from the checkout root without device imports (4.491 s), including the direct-answer driver and controls for the optional single-token schedule. Independently parsed all 16 completed TTI case reports. The test runner elapsed time in two 70c002d4a37 jobs rounds to 439.55 s in pytest. Use that timing consistently. Verified byte equality of the committed spec and the setup spec, all relative Markdown links, the prepared plugin revision, and an empty source diff outside this model directory against 2973d14fe89. All changes after 67f1856b425 are documentation and ledgers. Review estimate .10 h.
+
+Recomputed the Wilson limits from the integer outcomes and the 97.5th percentile of a standard normal variable. Corrected the Terminal summary upper endpoint to 93.68%, as in the nine-task analysis. The 93.85% endpoint belongs to the two successes on three hard tasks. Release audit work through this calculation .04 h. For the 32K defect use the saved, unmodified FP32 and serving logits to measure how far the top choice moves, whether misses share the same suffix positions across lengths and how much of the KL comes from those misses. Estimate .04 h. This is a diagnostic only. All existing criteria and masks remain in force.
