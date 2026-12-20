@@ -317,7 +317,7 @@ ProgramDescriptor build_descriptor(
         if (p.in0_ring) {  // GCB8: the neighbour ring (either order)
             k0.defines.emplace_back("AMM_IN0_NRING", "1");
             if (debug::get("PIPE_RPLANT") == std::optional<std::string>("1")) {
-                k0.defines.emplace_back("AMM_IN0_RPLANT", "8000");  // GCB8 race hook (the check must fail)
+                k0.defines.emplace_back("AMM_IN0_RPLANT", "1");  // GCB8 race hook: forward before landing (must fail)
             }
         } else if (!s.ring_order && p.in0_gmc) {
             k0.defines.emplace_back("AMM_IN0_GMC", "1");  // GCB6: the sender's multicast of the shards (K order)

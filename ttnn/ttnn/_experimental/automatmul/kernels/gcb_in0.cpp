@@ -30,7 +30,8 @@
 // i starts once shard 0 is in, R - i steps in); with AMM_IN0_ROT (ring order) slot s = shard (i + s) % R, pushed per
 // step (compute's order). The data then its count on this kernel's NoC and VC (static), the data flushed first (same
 // route and VC: in order); L1 only, nothing read but this core's own shard. AMM_IN0_RPLANT (race hook PIPE_RPLANT=1):
-// the count before the data (the check must fail).
+// forward before landing: no step waits for its count, so shards are forwarded and published before they land (the
+// check must fail).
 // Compile-time args: 0 cb_in0, 1 R, 2 shard bytes, 3 tiles per shard (MR x KB).
 // Runtime args: 0 the activation's L1 address (the same on every shard core), 1 this core's ring index i,
 //               2 .. 2 + 2R: NoC x, y of ring core k (k = 0 .. R - 1), the NoC coordinates of this kernel's NoC
@@ -84,6 +85,9 @@ void kernel_main() {
         uint32_t prefix = 0;
         for (uint32_t s = 0; s < R; ++s) {
             const uint32_t k = (ring + s) % R;
+#ifdef AMM_IN0_RPLANT
+            (void)cnt_p;
+#else
             if (s > 0) {
                 while (true) {
                     invalidate_l1_cache();
@@ -92,19 +96,13 @@ void kernel_main() {
                     }
                 }
             }
+#endif
             if (s + 1 < R) {  // the next core holds shard k at its step s + 1
                 const uint32_t src = s == 0 ? a_addr : base + slot(s, k) * shard_bytes;
                 const uint64_t dst = get_noc_addr(nx, ny, base + slot(s + 1, k) * shard_bytes);
-#ifdef AMM_IN0_RPLANT
-                noc_semaphore_inc(n_cnt, 1);
-                riscv_wait(AMM_IN0_RPLANT);
-                noc_async_write(src, dst, shard_bytes);
-                noc_async_writes_flushed();
-#else
                 noc_async_write(src, dst, shard_bytes);
                 noc_async_writes_flushed();  // the shard leaves L1 ahead of its count (same NoC, route and VC)
                 noc_semaphore_inc(n_cnt, 1);
-#endif
             }
             if (s == 0) {
                 noc_async_read_barrier();
