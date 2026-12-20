@@ -21,6 +21,18 @@ namespace tt::tt_metal {
 class Device;
 class Allocator;
 
+namespace {
+
+void safe_sub(std::atomic<uint64_t>& counter, uint64_t size) {
+    uint64_t current = counter.load(std::memory_order_relaxed);
+    uint64_t new_value;
+    do {
+        new_value = current >= size ? current - size : 0;
+    } while (!counter.compare_exchange_weak(current, new_value, std::memory_order_relaxed));
+}
+
+}  // namespace
+
 // Implementation of SharedMemoryStatsProvider
 
 SharedMemoryStatsProvider::SharedMemoryStatsProvider(
@@ -32,7 +44,8 @@ SharedMemoryStatsProvider::SharedMemoryStatsProvider(
     // MetalContext's rtoptions) -- it's a process-wide debug toggle, no need to look it up
     // again per allocation.
     per_pid_tracking_enabled_(!tracking_disabled),
-    verbose_enabled_(verbose) {
+    verbose_enabled_(verbose),
+    owner_pid_(getpid()) {
     // Format: /tt_device_<chip_unique_id>_memory
     // chip_unique_id from UMD is globally unique and never changes
     std::string shm_name = "/tt_device_" + std::to_string(asic_id) + "_memory";
@@ -128,6 +141,25 @@ SharedMemoryStatsProvider::SharedMemoryStatsProvider(
 SharedMemoryStatsProvider::~SharedMemoryStatsProvider() {
     if (region_ != nullptr && region_ != MAP_FAILED) {
         pid_t my_pid = getpid();
+
+        if (per_pid_tracking_enabled_ && my_pid == owner_pid_) {
+            // Each chip can hold a different share of this provider's allocations.
+            for (size_t i = 0; i < MAX_CHIPS_PER_DEVICE; ++i) {
+                auto& chip = region_->chip_stats[i];
+                const auto& allocations = process_chip_allocations_[i];
+                auto remove = [&](std::atomic<uint64_t>& counter, ShmBufferType type) {
+                    const auto size = allocations[static_cast<size_t>(type)].load(std::memory_order_relaxed);
+                    if (size != 0) {
+                        safe_sub(counter, size);
+                    }
+                };
+                remove(chip.dram_allocated, ShmBufferType::DRAM);
+                remove(chip.l1_allocated, ShmBufferType::L1);
+                remove(chip.l1_small_allocated, ShmBufferType::L1_SMALL);
+                remove(chip.trace_allocated, ShmBufferType::TRACE);
+                remove(chip.cb_allocated, ShmBufferType::CB);
+            }
+        }
 
         // Remove our PID entry if per-PID tracking was enabled
         if (per_pid_tracking_enabled_) {
@@ -359,6 +391,11 @@ void SharedMemoryStatsProvider::record_allocation(pid_t pid, uint64_t size, ShmB
                 case ShmBufferType::CB: pid_entry->cb_allocated.fetch_add(size, std::memory_order_relaxed); break;
                 default: break;
             }
+            auto type_idx = static_cast<size_t>(type);
+            if (pid == owner_pid_ && chip_entry && type_idx < buffer_type_count) {
+                auto& counter = process_chip_allocations_[chip_entry - region_->chip_stats][type_idx];
+                counter.fetch_add(size, std::memory_order_relaxed);
+            }
             pid_entry->last_update_timestamp.store(current_timestamp_ns(), std::memory_order_relaxed);
         }
     }
@@ -396,20 +433,6 @@ void SharedMemoryStatsProvider::record_deallocation(pid_t pid, uint64_t size, Sh
 
     // Update aggregated counters with underflow protection
     // Note: We use compare-and-swap loop to prevent underflow
-    auto safe_sub = [](std::atomic<uint64_t>& counter, uint64_t size) {
-        uint64_t current = counter.load(std::memory_order_relaxed);
-        uint64_t new_val;
-        do {
-            if (current < size) {
-                // Underflow would occur - clamp to 0
-                new_val = 0;
-            } else {
-                new_val = current - size;
-            }
-        } while (
-            !counter.compare_exchange_weak(current, new_val, std::memory_order_relaxed, std::memory_order_relaxed));
-    };
-
     switch (type) {
         case ShmBufferType::DRAM: safe_sub(region_->total_dram_allocated, size); break;
         case ShmBufferType::L1: safe_sub(region_->total_l1_allocated, size); break;
@@ -455,6 +478,11 @@ void SharedMemoryStatsProvider::record_deallocation(pid_t pid, uint64_t size, Sh
                 case ShmBufferType::TRACE: safe_atomic_sub(pid_entry->trace_allocated, size); break;
                 case ShmBufferType::CB: safe_atomic_sub(pid_entry->cb_allocated, size); break;
                 default: break;
+            }
+            auto type_idx = static_cast<size_t>(type);
+            if (pid == owner_pid_ && chip_entry && type_idx < buffer_type_count) {
+                auto& counter = process_chip_allocations_[chip_entry - region_->chip_stats][type_idx];
+                safe_sub(counter, size);
             }
             pid_entry->last_update_timestamp.store(current_timestamp_ns(), std::memory_order_relaxed);
         }

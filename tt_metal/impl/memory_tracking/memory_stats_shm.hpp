@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -193,6 +194,11 @@ private:
     bool per_pid_tracking_enabled_;  // Enable detailed per-PID tracking
     bool verbose_enabled_;           // Cached TT_METAL_SHM_VERBOSE flag (process-wide)
     bool is_creator_ = false;        // True if this process created the shared memory
+
+    pid_t owner_pid_;
+    // Indexed by shared chip slot and ShmBufferType.
+    static constexpr size_t buffer_type_count = static_cast<size_t>(ShmBufferType::CB) + 1;
+    std::array<std::array<std::atomic<uint64_t>, buffer_type_count>, MAX_CHIPS_PER_DEVICE> process_chip_allocations_{};
 
     // Helper: Initialize shared memory region (first process only)
     void initialize_region();
