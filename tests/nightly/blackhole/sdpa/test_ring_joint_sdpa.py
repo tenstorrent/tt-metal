@@ -8804,10 +8804,9 @@ def test_ring_joint_attention_score_bound_math_exp_tiles(
 def test_ring_joint_attention_score_bound_accumulate_in_place(
     fidelity, kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size, expect_error
 ):
-    """accumulate_in_place: each K chunk's P@V and row sums L1-accumulated onto the running state instead of a
-    second buffer plus an add pass. With matmul_row_sums the packer adds the same two values (byte-identical); with
-    the pack-thread row sums the first exp column block now accumulates onto the running sums too, which reorders
-    the sums' bf16 additions (PCC); two calls each (the program cache)."""
+    """accumulate_in_place: each K chunk's P@V (and with matmul_row_sums its row sums) L1-accumulated onto the
+    running state instead of a second buffer plus an add pass. The packer adds the same two values either way:
+    outputs byte-identical, two calls each (the program cache)."""
     nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
     torch.manual_seed(1234)
     inputs = tuple(torch.randn(1, nh, sq, 128) for _ in range(3))
@@ -8839,12 +8838,7 @@ def test_ring_joint_attention_score_bound_accumulate_in_place(
                 out, _ = run_ring_joint_non_causal(
                     runtime, MESH_CONFIG, program_config_kwargs={**base, "accumulate_in_place": True}, **case
                 )
-                same = torch.equal(out, ref)
-                logger.info(f"accumulate_in_place {extra}: byte-identical {same}")
-                if extra.get("matmul_row_sums"):
-                    assert same, f"accumulate_in_place {extra}: not byte-identical"
-                else:
-                    assert_pcc_rmse(ref, out, 0.99999, None, f"accumulate_in_place {extra} vs the add pass")
+                assert torch.equal(out, ref), f"accumulate_in_place {extra}: not byte-identical"
         with expect_error(RuntimeError, "accumulate_in_place needs score_bound"):
             run_ring_joint_non_causal(
                 runtime, MESH_CONFIG, program_config_kwargs={"accumulate_in_place": True}, **case

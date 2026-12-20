@@ -67,9 +67,9 @@ struct SDPAProgramConfig {
     // Byte-identical outputs: the same SFPU sequence runs on either thread.
     uint32_t math_exp_tiles = 0;
     // Ring joint SDPA with score_bound only (single Q chunk per core; the multi-chunk paths ignore it): each K chunk's
-    // softmax @ V and row sums are L1-accumulated straight onto the running output and sums instead of into a second
-    // buffer that a separate pass then adds the previous one to. Faster (one copy and pack pass less per K chunk) and
-    // frees that second buffer's work; the packer adds the same two values either way.
+    // softmax @ V (and with matmul_row_sums its row sums) is L1-accumulated straight onto the running output instead
+    // of into a second buffer that a separate pass then adds the previous one to: one copy and pack pass less per K
+    // chunk. Byte-identical outputs: the packer adds the same two values either way.
     bool accumulate_in_place = false;
 };
 

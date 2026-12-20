@@ -531,10 +531,13 @@ constexpr bool kSdpaFixedMaxStream = kSdpaFixedMaxInterleave;
 constexpr bool kSdpaFixedMaxStream = false;
 #endif
 
-// SDPAProgramConfig::accumulate_in_place: with a fixed max the rescale is exactly 1, so each K chunk's P@V and row
-// sums are L1-accumulated by the packer straight onto the running output and sums (one CB each, packed at the same
-// write-pointer-relative tiles every K chunk) instead of into the other ping-pong half followed by a SALAD pass that
-// copies the previous half into DEST and L1-accumulates it. The caller aliases cur.out / cur.sum to prev's.
+// SDPAProgramConfig::accumulate_in_place: with a fixed max the rescale is exactly 1, so each K chunk's P@V (and, with
+// matmul_row_sums, its row sums) is L1-accumulated by the packer straight onto the running output (and sums): one CB
+// for the Q chunk, packed at the same write-pointer-relative tiles every K chunk, instead of the other ping-pong half
+// plus a SALAD pass that copies the previous half into DEST and L1-accumulates it. The packer adds the same two
+// values either way. The pack-thread row sums (L1-accumulated over the exp column blocks) keep their ping-pong and a
+// sums-only add: accumulating them onto the running sums would reorder their bf16 additions. The caller aliases
+// cur.out (and with matmul_row_sums cur.sum) to prev's.
 #ifdef SDPA_FIXED_MAX_IN_PLACE
 constexpr bool kSdpaFixedMaxInPlace = kSdpaFixedMax;
 #else
@@ -675,8 +678,7 @@ ALWI void sdpa_fixed_max_exp_pack(
     uint32_t col_base,
     uint32_t sbh,
     uint32_t sbw,
-    [[maybe_unused]] uint32_t math_tiles = 0,
-    [[maybe_unused]] bool sum_onto_l1 = false) {
+    [[maybe_unused]] uint32_t math_tiles = 0) {
     // ReLU: the approximate exp without input clamping returns negative values below -88.
     PACK((llk_pack_relu_config(ReluConfig::zero())));
     // math_exp_tiles: DEST tiles [0, math_tiles) already hold the math thread's exp.
@@ -698,8 +700,7 @@ ALWI void sdpa_fixed_max_exp_pack(
         dst_index = 0;
 #pragma GCC unroll 1
         for (uint32_t i = 0; i < sbh; i++) {
-            // accumulate_in_place: the first column block accumulates onto the running sums too.
-            PACK((llk_pack_reconfig_l1_acc((col_base > 0 || sum_onto_l1) ? 1 : 0)));
+            PACK((llk_pack_reconfig_l1_acc(col_base > 0 ? 1 : 0)));
 #pragma GCC unroll 1
             for (uint32_t j = 0; j < sbw; ++j) {
                 pack_tile<true>(dst_index++, sum_cb, sum_row_base + i);
@@ -728,8 +729,7 @@ void sdpa_fixed_max_qk_block(
     uint32_t col_base,
     uint32_t sbw,
     uint32_t sbh,
-    uint32_t inner_dim,
-    bool sum_onto_l1 = false) {
+    uint32_t inner_dim) {
     tile_regs_acquire();
     uint32_t in0_index = in0_index_start;
     uint32_t in1_index = in1_index_start;
@@ -748,7 +748,7 @@ void sdpa_fixed_max_qk_block(
     }
     tile_regs_wait();
     sdpa_fixed_max_exp_pack(
-        out_cb, sum_cb, row_subblock_idx * sbh, sum_row_base, out_num_cols, col_base, sbh, sbw, math_tiles, sum_onto_l1);
+        out_cb, sum_cb, row_subblock_idx * sbh, sum_row_base, out_num_cols, col_base, sbh, sbw, math_tiles);
     tile_regs_release();
 }
 
@@ -762,8 +762,7 @@ ALWI void sdpa_fixed_max_exp_inplace(
     uint32_t sum_row_base,
     uint32_t col_base,
     uint32_t sbh,
-    uint32_t sbw,
-    bool sum_onto_l1 = false) {
+    uint32_t sbw) {
     // row_base counts from inout_cb's read pointer (the unpack side), pack_row_base from its write pointer.
     tile_regs_acquire();
     uint32_t dst_index = 0;
@@ -777,7 +776,7 @@ ALWI void sdpa_fixed_max_exp_inplace(
     }
     tile_regs_commit();
     tile_regs_wait();
-    sdpa_fixed_max_exp_pack(inout_cb, sum_cb, pack_row_base, sum_row_base, cols_in_row, col_base, sbh, sbw, 0, sum_onto_l1);
+    sdpa_fixed_max_exp_pack(inout_cb, sum_cb, pack_row_base, sum_row_base, cols_in_row, col_base, sbh, sbw);
     tile_regs_release();
 }
 
@@ -841,6 +840,26 @@ void sdpa_fixed_max_salad_add(
         }
         tile_regs_release();
     }
+}
+
+// The SALAD's row-sum half alone (accumulate_in_place with the pack-thread row sums): the previous sums of row group
+// sum_q_subblock L1-accumulated onto this K chunk's at the write pointer. Pack L1 accumulation must be on.
+template <uint32_t sbh_t>
+void sdpa_fixed_max_sum_add(uint32_t sum_in_cb, uint32_t sum_out_cb, uint32_t sum_q_subblock) {
+    const uint32_t sum_row_base = sum_q_subblock * sbh_t;
+    copy_init(sum_in_cb);
+    CircularBuffer(sum_in_cb).wait_front((sum_q_subblock + 1) * sbh_t);
+    tile_regs_acquire();
+    for (uint32_t i = 0; i < sbh_t; i++) {
+        copy_tile(sum_in_cb, sum_row_base + i, i);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    configure_single_tile_pack(sum_out_cb);
+    for (uint32_t i = 0; i < sbh_t; i++) {
+        sdpa_pack_tile_ooo(i, sum_out_cb, i);
+    }
+    tile_regs_release();
 }
 
 // ===================== Streaming SDPA Core Functions =====================
@@ -1390,8 +1409,11 @@ static void sdpa_inner_loop_step(
     // accumulate_in_place (the caller aliased cur.out / cur.sum to prev's): every K chunk after the first packs onto
     // the running state where it stands, so nothing is reserved, pushed or popped for it.
     [[maybe_unused]] const bool fx_in_place = kSdpaFixedMaxInPlace && fixed_max && !is_first_iter &&
-                                              cur.out == prev.out && cur.sum == prev.sum && save_out_cb == INVALID_CB;
-    if (!fx_in_place) {
+                                              cur.out == prev.out && save_out_cb == INVALID_CB &&
+                                              (cur.sum == prev.sum) == kSdpaFixedMaxMatmulSums;
+    // The row sums in place too (matmul_row_sums only).
+    [[maybe_unused]] const bool fx_sum_in_place = fx_in_place && kSdpaFixedMaxMatmulSums;
+    if (!fx_sum_in_place) {
         CircularBuffer(cur.sum).reserve_back(Sq_chunk_t);
     }
     if (save_max_cb != INVALID_CB) {
@@ -1495,6 +1517,10 @@ static void sdpa_inner_loop_step(
                 /*skip_pack_configure=*/true);
         }
         if (fx_in_place) {
+            if constexpr (kSdpaFixedMaxPackSums) {
+                // The output is in place; the pack-thread row sums still add the previous half's (the SALAD's sums).
+                sdpa_fixed_max_sum_add<fx_qktv_h>(prev.sum, cur.sum, g);
+            }
             PACK((llk_pack_reconfig_l1_acc(0)));
         } else if (!is_first_iter) {
             if constexpr (!(kSdpaDevAbl & 8)) {
@@ -1509,8 +1535,10 @@ static void sdpa_inner_loop_step(
         if constexpr (fx_stream) {
             CircularBuffer(cb_qkt_im).pop_front(fx_qktv_h * KT_stride);
         }
-        if (!fx_in_place) {
+        if (!fx_sum_in_place) {
             CircularBuffer(cur.sum).push_back(fx_qktv_h);
+        }
+        if (!fx_in_place) {
             CircularBuffer(fx_out_cb).push_back(fx_qktv_h * vDHt);
         }
         if (is_last_iter && !fx_stream) {
@@ -1628,13 +1656,11 @@ static void sdpa_inner_loop_step(
                         q_index_offset,
                         kt_index_offset,
                         qk_row,
-                        // Sum rows count from the write pointer: past the pushed row groups, or all rows in place.
-                        q_subblock * qkt_subblock_h - (fx_in_place ? 0 : fx_next_group * fx_qktv_h),
+                        q_subblock * qkt_subblock_h - fx_next_group * fx_qktv_h,
                         kt_subblock * actual_sbw,
                         actual_sbw,
                         qkt_subblock_h,
-                        in0_block_w,
-                        fx_in_place);
+                        in0_block_w);
                 }
                 kt_index_offset += actual_sbw;
             }
@@ -1687,11 +1713,10 @@ static void sdpa_inner_loop_step(
                             KT_stride,
                             qk_rows_ahead,
                             qk_row * qkt_subblock_h,
-                            q_subblock * qkt_subblock_h - (fx_in_place ? 0 : fx_next_group * fx_qktv_h),
+                            q_subblock * qkt_subblock_h - fx_next_group * fx_qktv_h,
                             kt_subblock * actual_sbw,
                             qkt_subblock_h,
-                            actual_sbw,
-                            fx_in_place);
+                            actual_sbw);
                     }
                     // In-place writes of an already pushed row: rendezvous before any later UNPACK read of it.
                     PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
@@ -3102,7 +3127,9 @@ void sdpa_ring_v2(
         if constexpr (kSdpaFixedMaxInPlace && !use_l1_state_fifo) {
             if (q_per_core == 1) {
                 q_cur.out = q_prev.out;
-                q_cur.sum = q_prev.sum;
+                if constexpr (kSdpaFixedMaxMatmulSums) {
+                    q_cur.sum = q_prev.sum;
+                }
             }
         }
 
