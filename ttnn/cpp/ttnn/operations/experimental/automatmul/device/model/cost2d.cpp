@@ -1637,6 +1637,10 @@ double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f) {
 double rm_door_seg_cycles(double seg_bytes, int64_t regions, double f) {
     return noc::wr_door_cyc(seg_bytes) + door_loc_cyc(seg_bytes, regions, true, f);
 }
+// NAT22 (DESIGN.md 2.99): debug hook RM_LINK=0 prices the row writes as the head before NAT22 did (NAT21's busiest-GDDR-bank
+// term, no link term): the A / B against those picks only. GDDR1's probe refutes the bank term's premise (DESIGN 2.96)
+namespace {
+bool rm_link_on() { return debug::get_or("RM_LINK", "") != "0"; }
 double rm_bank_conflict_ns(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, bool perm) {
     // (memo: the planner prices the same output geometry at every candidate's clock)
     using Key = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, bool>;
@@ -1689,9 +1693,10 @@ double rm_bank_conflict_ns(int64_t rows, int64_t Nt, int64_t pcn, double ob, int
     memo.emplace(key, v);
     return v;
 }
+}  // namespace
 double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f, bool perm) {
-    // NAT21: each request's door time is at least its share of the busiest GDDR bank's row cycles (rm_bank_conflict_ns)
-    const double gd = rm_bank_conflict_ns(rows, Nt, pcn, ob, regions, perm) * f;
+    // (RM_LINK=0: each request at least its share of the busiest GDDR bank's row cycles, NAT21's held form)
+    const double gd = rm_link_on() ? 0.0 : rm_bank_conflict_ns(rows, Nt, pcn, ob, regions, perm) * f;
     if (perm) {
         return double(internal::cdiv(rows, int64_t(8))) * double(Nt) *
                std::max(rm_door_seg_cycles(32.0 * ob, regions, f), gd);
@@ -1700,6 +1705,48 @@ double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int
     const double per_row = double(nbx - 1) * std::max(rm_door_seg_cycles(double(pcn * 32) * ob, regions, f), gd) +
                            std::max(rm_door_seg_cycles(double(wl * 32) * ob, regions, f), gd);
     return double(internal::cdiv(rows, int64_t(8))) * per_row;
+}
+double rm_link_cycles(int64_t Mt, int64_t Nt, int64_t pcm, int64_t pcn, bool tr, double ob, bool perm,
+                      const std::vector<int>& px) {
+    // (memo: the planner prices the same output geometry at every candidate's clock)
+    using Key = std::tuple<int64_t, int64_t, int64_t, int64_t, bool, int64_t, bool, std::vector<int>>;
+    static thread_local std::map<Key, double> memo;
+    Key key{Mt, Nt, pcm, pcn, tr, int64_t(ob * 64.0), perm, px};
+    if (const auto it = memo.find(key); it != memo.end()) {
+        return it->second;
+    }
+    constexpr int GX = noc::GX, GY = noc::GY;
+    const int64_t nby = internal::cdiv(Mt, pcm), nbx = internal::cdiv(Nt, pcn);
+    double v = 0.0;
+    // the writers' grid on the die (mm2d_program P(x, y): transposed, block column x on die row x + 2 and block row y
+    // on logical column y); a grid the die's columns or rows do not hold is not priced here
+    if (int64_t(px.size()) >= (tr ? nby : nbx) && (tr ? nbx : nby) <= GY - 2) {
+        // flits a hop link carries: [(y GX + x) 2 + 0] the x hop out of (x, y), [.. + 1] the y hop out of (x, y)
+        std::vector<double> lk(size_t(GX * GY * 2), 0.0);
+        const double rq = noc::flits(32.0 * ob);  // perm: one tile's 32 datums a request
+        for (int64_t by = 0; by < nby; ++by) {
+            const int64_t rows_t = std::min(pcm, Mt - by * pcm);
+            for (int64_t bx = 0; bx < nbx; ++bx) {
+                const int64_t W = std::min(pcn, Nt - bx * pcn);
+                // a datum row's flits: perm W one-tile requests, else one request of the W tiles' datums; every block
+                // writes its 32 rows_t rows evenly over the eight banks (row d in bank d % 8): 4 rows_t rows a door
+                const double fl = double(4 * rows_t) * (perm ? double(W) * rq : double(noc::flits(double(W * 32) * ob)));
+                const noc::XY s = tr ? noc::XY{px[size_t(by)], int(bx) + 2} : noc::XY{px[size_t(bx)], int(by) + 2};
+                for (const auto& d : noc::EP_NOC1) {  // NoC1: -y (north) on the writer's column, then -x (west) on the door's row
+                    int X = s.first, Y = s.second;
+                    for (; Y != d.second; Y = (Y - 1 + GY) % GY) {
+                        lk[size_t((Y * GX + X) * 2 + 1)] += fl;
+                    }
+                    for (; X != d.first; X = (X - 1 + GX) % GX) {
+                        lk[size_t((Y * GX + X) * 2)] += fl;
+                    }
+                }
+            }
+        }
+        v = *std::max_element(lk.begin(), lk.end()) * double(noc::FLIT) / noc::LINK_B;
+    }
+    memo.emplace(std::move(key), v);
+    return v;
 }
 
 // NAT-4: transpose_a's pass (tt-metal's transpose_tile_block, 4 tiles per Dst acquire): per tile the packer's tile pack
@@ -1755,7 +1802,7 @@ struct Blk {
     double tern_pg = 0, tern_core_pg = 0, tern_cyc = 0, tern_bytes = 0;
     // NAT20 (DESIGN.md 2.82 "Price"): a row-major output: the last block's units are its rm_nsr subblock rows, each
     // followed by its untilize (rm_u, us at f); w is then the writer's issue per subblock row and out_door the row
-    // segments' busiest door (rm_door_rows_cycles)
+    // segments' busiest door (rm_door_rows_cycles) or, NoC1 writers, their busiest link (rm_link_cycles, NAT22)
     bool rm = false;
     int64_t rm_nsr = 0;
     uint32_t rm_wb = 0;
@@ -1772,6 +1819,7 @@ struct BlkPre {
     double tb_c = 0, blk_cyc = 0, wc = 0, odc = 0, resc = 0, pgc = 0, fencec = 0, k0 = 1, effr = 1;
     double tra_cyc = 0;  // FIT4: transpose_a's pass (cycles)
     double rm_uc = 0;  // NAT20: one subblock row's untilize (cycles)
+    double rm_lkc = 0;  // NAT22: the NoC1 row writers' busiest link (cycles; 0: NoC0 writers or an L1 output)
     double bias_x = 0, bias_xb = 0;  // PLN: the bias read's split per K block (cycles; channel bytes-equivalent)
     double i0l0 = 0, i0l = 0;  // R2D2 (R2D-1): the tt in0 senders' shard reads' busiest link, block 0 / later (cycles)
     double bias_rdc = -1, bias_mcc = 0, bias_nrd = 1;  // PLN2 (PLN-2): the bias read's issue and multicast (cycles)
@@ -2006,6 +2054,14 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
         b.rm_wb = cfg.rm_wb;
         p.wc = double(sh) * rm_row_issue_cycles(rm_runs(pcn, cfg.rm_wb));
         p.odc = 0.0;  // (blk_at: the row segments' door at f)
+        // NAT22 (DESIGN.md 2.99): the writers' NoC (mm2d_program: n_in1s / n_in1r = tr ? NoC1 : NoC0); NoC1 writers
+        // are paced by their busiest link into the door columns, NoC0 writers by the doors and their own issue
+        // (debug hook RM_LINK=0: none, rm_door_rows_cycles NAT21's bank term instead)
+        if (dout && tr && rm_link_on()) {
+            static const std::vector<int> px_rm = noc::Die().phys_x;
+            p.rm_lkc = rm_link_cycles(Mt, Nt, pcm, pcn, true, 2.0 * b.osc, cfg.rm_wb > 1,
+                                      cfg.out_px.empty() ? px_rm : cfg.out_px);
+        }
     }
     p.resc = C::MC_PR_CYC() + C::MC_PR_HOP * b.h0;  // the in0 multicast's first packet with its reservation
     // MC_RESP_PG (N1): each in0 page landing on the row links during the multicast costs its flits (33 for 2 KB),
@@ -2110,7 +2166,9 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     b.fence = p.fencec / fk;
     if (b.rm) {  // NAT20: the untilize and the row segments' busiest door (DRAM output; L1 rows have no door)
         b.rm_u = p.rm_uc / fk;
-        b.out_door = b.dout ? rm_door_rows_cycles(b.Mt * 32, b.Nt, b.pcn, 2.0 * b.osc, b.nby, f, b.rm_wb > 1) / fk : 0.0;
+        b.out_door = b.dout ? std::max(rm_door_rows_cycles(b.Mt * 32, b.Nt, b.pcn, 2.0 * b.osc, b.nby, f, b.rm_wb > 1),
+                                       p.rm_lkc) / fk
+                            : 0.0;
     }
     // res: the multicast's first packet; pages landing after it slow the rest (mc_pend in simple_span)
     b.res = b.nbx > 1 ? std::min(b.mc0, p.resc / fk) : 0.0;

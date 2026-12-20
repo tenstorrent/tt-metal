@@ -14719,7 +14719,9 @@ kernel start / end spread), `zstart.py` (per-core start map), `job/spm10c_inner.
 - **Offline gates (vs 4b59d084872).** Dense 0 / 332, 0 / 498, deterministic, 551 identical, krn 0 / 830 off and on, sparse
   audit 0 / 72 exposed off and on and 0 diffs, kspl / kspl2 / natw / KRN_RM clean, lint ok; -Werror build 0 warnings.
 
-### 2.99 A row-major 2D chunk's L1 budget counts CB 4's subblock row (NAT22-2, 2026-12-20)
+### 2.99 NAT22: a row-major 2D chunk's L1 budget (NAT22-2); the row writes priced by the writer's NoC (NAT21-1) (NAT22 / NAT23, 2026-12-20)
+
+#### 2.99.1 A row-major 2D chunk's L1 budget counts CB 4's subblock row (NAT22-2)
 
 - **The fault.** Galaxy 297926: the head's row-major q27_gateup_p4k pick (2 chunks; chunk 0 pc 5,28 ibw 10) threw at
   launch: "static circular buffer region ends at 1557440", an L1 buffer at 1556480 (all cores). Its CBs were 1444864 B
@@ -14738,6 +14740,61 @@ kernel start / end spread), `zstart.py` (per-core start map), `job/spm10c_inner.
 - **Galaxy 298036 (b255c31d150).** rm tests 131 passed. q27_gateup_p4k row-major (us, ABBA): in place 1381.1 (PCC
   0.99999; the head's pick threw), the tiled route + to_layout 1568.4, tt_default + to_layout 4996.2 (tt 2D configs
   exceed L1); prep 1334.5, tiled route 1666.6, tt 4996.9.
+
+#### 2.99.2 The row writes priced by the writer's NoC (NAT21-1): measured, two moved picks slower; to_layout's two modes are not its addresses (NAT22, 2026-12-20)
+
+Branch `tcheda/automatmul-nat22` (4b931f093b5 on 12d188b9596, merged with c4706b4362f). Tools: `scratchpad/nat22/`
+(`h/` pharn with the route marker, `rmr.sh`, `cat.py` the move categories; `intg/` INT's gates; `job/` the Galaxy
+scripts; `lk.py` a replica of the link term; `tail.py` the writer tail per run; `flit_door.patch` below).
+- **Change.** cost2d::rm_door_rows_cycles drops NAT21's busiest-GDDR-bank term (§2.96: GDDR1 296529 refutes its premise);
+  `rm_link_cycles` prices a 2D grid's NoC1 row writers (mm2d_program: n_in1s / n_in1r = tr ? NoC1 : NoC0) by their
+  busiest hop link: each writer (block (bx, by) at px[bx], die row by + 2; transposed px[by], bx + 2) sends its
+  4 rows_t rows a door to the eight EP_NOC1 doors, -y then -x on the torus, noc::flits per request (perm: 64 B; natw:
+  the block's W tiles of the row), one flit a cycle a link; blk_at takes max(doors, link). NoC0 writers: the doors only
+  (wr_door_cyc). 1D keeps its door (one region: the bank term was ~0 there, il_head 683.27 -> 683.26). Debug hook
+  RM_LINK=0 restores NAT21's price exactly (pharn rm=1 over the 332 / dd sets: 0 changes against 12d188b9596 and
+  c4706b4362f), the A / B side of every probe below.
+- **Against the measured rates.** dt_up perm (296287, 110 NoC1 writers): link 3.12 cycles a request a door (link.py on the
+  die's cores 3.09), measured 3.26 saturated. dt_up natw (296897): the writer tail after compute 13.9-15.7 k cycles,
+  priced 14.6 k (NAT21: 11.2 k). m1000 natw: tail 4.1-4.5 k, priced 7.9 k (NAT21 7.1 k: both high, not this term).
+- **rmr (both routes priced, Galaxy; new / NAT21):** m2048 native 506.08 / 503.40 (pick 2 chunks -> 1 chunk tr 0 natw pc
+  7,12 ibw 8, tt sender), m1000 52.33 / 51.71, dt_up 191.96 / 187.73; m32, m256, q27_qkvg_p128, notra_m32, il_head (prep)
+  unchanged. Every native / tiled route order of Galaxy 296897 kept (q27_qkvg_p128 priced 1.005 on both: the route,
+  measured 0.997, a close call that predates this).
+- **Picks moved (pharn rm=1, every call row-major; the gate sets have no row-major call: 0 / 332, 0 / 498).** 64 of 332
+  and 105 of 498, two mechanisms only: NoC1 plans priced up (tr 1 -> 0 grids, chunks re-split, natw <-> strips) and
+  NoC0 strips priced down (the bank term gone: three tiled -> native route flips, q27_o_p512 natw -> strips). KRN_RM door
+  audit (rm=1, fabric off / on): 805 / 799 native programs OK, 0 failures, rvl / fence clean (tiled route 58 / 65, was
+  64 / 77).
+- **Galaxy 297926 (a09u08, ABBA new / new_hd = RM_LINK=0 = the head's pick / tt best; us).** rm_m2048 500.7 / 488.2 /
+  690.0 (1.026: slower); q27_o_p512 64.1 / 58.6 / 85.4 (1.094: slower); l8_down_p1k 155.7 / 200.1 / 200.1 (0.778);
+  w32_m1024 132.3 / 139.7 / 140.1 (0.947); q27_qkvg_p2k 297.8 / 313.1 / 483.7 (0.951); l70_ff1_p2k prep 163.4 / 166.8 /
+  250.1 (0.980); notra_m1024 88.4 / 88.9 / 111.2 (0.994); dt_dn_bf8 164.2 / 164.2 (no move on device: a bf8 input keeps
+  to_layout); q27_gateup_p4k new 1334.5, the head's pick **throws** (static CBs end at 1557440, an L1 buffer at 1556480:
+  §4 NAT22-2), tt_default 4670 (tt 2D configs exceed L1). Every new pick <= tt.
+- **Why two moves are slower: the bank term was hiding other misses.** q27_o_p512: strips (64 B, NoC0) priced 76.4 under
+  NAT21 (its bank term, out_tail 45.4), now 63.6 against 64.1 measured; the natw plan priced 69.0 against 58.6 measured
+  (+18 %, in its fill / in1 exposure, not the writes): the natw il read's over-price (§4 NAT22-1). rm_m2048: the 1-chunk
+  ibw 8 tt-sender plan's zones (297926: compute ends 379.6 k, writes end 407.6 k; priced tail 25.9 k, measured 28 k) price
+  its writes right; the 2-chunk head plan (187.6 k + 216.0 k) wins by 1.2 % in ticks / 2.6 % ABBA: a close call between
+  the tiled parts (the ibw 8 tt-sender vs ibw 16 amm choice, §2.92's close calls).
+- **The saturated NoC0 point (NAT21's open probe).** No 64 B NoC0 plan can saturate its doors (the writers' issue,
+  29 cycles a request, bounds them: 2.57-2.73 measured unsaturated, 296670 / 297321). The large-segment natw writes do:
+  296897 m2048 NoC0 natw (768 B, 13 flits): 11.9-12.7 cycles a request a door in the write bursts, every writer held back
+  (O_RMR 105 cycles a request against ~41 of its own issue); 296670's NoC0 chunk 12.6-13.5: the door takes a flit a
+  cycle. The held door (wr_door_cyc, 45.8 per 2 KB) prices 17.2 there. A one-flit-a-cycle 2D door (flit_door.patch, not
+  committed) does not fix either slower move (q27_o_p512 natw 67.0 vs strips 63.6; m2048 same pick at 501.5) and moves
+  more picks: held.
+- **NAT21-2, to_layout's two modes (297926, tlp_*: the tiled call, a k x 2 KB-per-bank DRAM filler, ttnn.to_layout;
+  planner clock pinned AMM_AICLK_MHZ=800; ABBA over k = 0..15).** m2048: 500.8 or 555.0 us, and the same k gives both
+  modes in its A and B processes (tl1 500.8 / 555.2, tl0 555.1 / 500.8, tl7 554.9 / 554.8, tl10 500.8 / 500.8); dt_up:
+  200.1 with 209-234 outliers in no k order. The to_layout output's bank-local offset against its input (0-30 KB) is not
+  the mechanism: the mode is set per process / capture. Not priced (no mechanism); the remaining candidate is the
+  device clock per run (the pin is the planner's only; no device clock change was made).
+- **Status: not merge-ready** (two measured moves slower than the head's picks). Options for the coordinator: (a) land it
+  after the natw il over-price is fixed (q27_o_p512) and with m2048 taken as a close call, or (b) hold it; the head's
+  q27_gateup_p4k row-major throw (§4 NAT22-2) needs a fix either way.
+
 
 ### 2.98 sparse_matmul: the in0 multicast is not what separates int-j's wins from its losses; SPM10-1 held (SPM11, 2026-12-20)
 
@@ -14820,14 +14877,16 @@ against 3.26 / 3.52) plus the parking-lot shares; on NoC0 the writers' issue bin
 tiled route, so it has no NoC0 saturation point.) The replacement price (open, NAT21-1): rm_door_rows_cycles = the
 writer NoC's term (NoC1: noc::route's busiest door-column link, two flits a 64 B request; NoC0: none beyond
 wr_door_cyc), rm_bank_conflict_ns removed; it moves no measured order (natw, landed in §2.82 "Landing (b)", writes
-pcn-wide segments where both terms are below the bursts). Until then the priced term stays.
+pcn-wide segments where both terms are below the bursts). Until then the priced term stays. (NAT22, §2.99: done on tcheda/automatmul-nat22, measured; two moved picks slower,
+not landed.)
 
 **NAT21-2, to_layout's two modes.** The tiled route's ttnn.to_layout after our op measured 62.6 or 117.9 us on m2048
 inside one run (ABBA records 556.1 / 500.8 for the chain) and 27.4 or 62.2 us on dt_up across runs; to_layout alone and
 our own calls are stable to 0.1 %. Candidates: the relative bank-local placement of the tiled input and the row-major
 output (the allocator gives each trace capture its own addresses), or the clock (the chain's to_layout runs at the
 matmul's DVFS point). The probe: the chain with a filler allocation of k x 2 KB before the to_layout output (k = 0..15)
-and the clock pinned (§1 pinned-clock API), one ABBA per k. Not priced (the planner has no addresses).
+and the clock pinned (§1 pinned-clock API), one ABBA per k. Not priced (the planner has no addresses). (NAT22, §2.99: run on
+Galaxy 297926: the modes do not follow k; addresses refuted.)
 
 ### 2.91 sparse_matmul's plan: the head's law, the door law past the door's queue; the door cap and per-call cost measured, not priced (SPM10, 2026-12-19)
 
@@ -19095,7 +19154,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
   the banks, twice the bytes each). Mechanism to add: the page -> bank map from the buffer's distribution spec in
   cost1d il_col_reads / the 2D il read and plan_batched's bank count.
-- **NAT21-1 (2026-12-19, §2.82 "Price"): the row writes' busiest-bank term is 8 % under the measured rate** (3.68 / 4.05
+- **NAT21-1 (2026-12-19, §2.82 "Price"; NAT22 §2.99: replaced by the writer-NoC term on tcheda/automatmul-nat22, not
+  landed): the row writes' busiest-bank term is 8 % under the measured rate** (3.68 / 4.05
   ns priced, 4.02 / 4.35 measured). Candidates: WL above JESD250's 4 tCK lower bound (the BH MRISC value is not
   documented), or the request-side link into a door column (busiest link 3.09 / 3.17 cycles a request on NoC1). The
   term is applied only through rm_door_rows_cycles (1D / 2D); BANDS / ROWS keep rm_door_seg_cycles (ROWS: one region
@@ -19104,7 +19164,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   nat19) hangs on the chunked rm_m2048 plan** (Galaxy 296517 / 296592 / 296670, every attempt; one-chunk plans run),
   is slower where it runs, and its free-side plant (RM_GPLANT=2) is not caught by the race harness. Not landed; the
   cause (chunk 1's row offset 896 against the owner map d % nbx, or the semaphore count across chunks) is open.
-- **NAT21-2 (2026-12-19): the tiled route's ttnn.to_layout is bimodal across trace captures** (m2048 62.6 / 117.9 us in
+- **NAT22-1 (2026-12-20, §2.99): the natw (R2D il read) row-major plan is over-priced** (q27_o_p512 69.0 priced, 58.6
+  measured, in its fill and in1 exposure); NAT21's bank term hid it by over-pricing the strips. Blocks NAT22's landing.
+- **NAT22-2 (2026-12-20, §2.99): the head's row-major q27_gateup_p4k (Galaxy, 2 chunks tr 1 pc 5,28 / 6,28) throws** on
+  device: static circular buffers end at 1557440, an L1 buffer is at 1556480 (program 2). The L1 budget of a row-major
+  2D chunk misses about 1 KB. tcheda/automatmul-nat22 picks another plan there (1334.5 us).
+- **NAT21-2 (2026-12-19; NAT22 §2.99: not the addresses, the mode is per process): the tiled route's ttnn.to_layout is bimodal across trace captures** (m2048 62.6 / 117.9 us in
   one run; dt_up 27.4 / 62.2 across runs), while ttnn's to_layout alone and our calls are stable. Likely its input /
   output addresses against each other (GDDR bank conflicts between its reads and writes); not priced (the planner has
   no addresses). q27's to_layout is priced 2.1 us high (6.55 / 4.44).

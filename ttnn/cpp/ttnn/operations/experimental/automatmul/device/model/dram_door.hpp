@@ -97,7 +97,7 @@ std::vector<DoorStream> il_door_streams(uint32_t page_bytes, int Nt, int bank, i
 // BG0 pairs) with the next 128 KB row set after each round. Cycles at f GHz.
 double rows_locality_cycles(uint32_t bytes, int n_rows, bool write, double f_ghz);
 // NAT21: one request's words on the channel (ns) and the ACT -> ACT of one bank across two conflicting requests (ns),
-// the T_conf above (exported for the row-major writes' busiest-bank term, cost2d::rm_bank_conflict_ns)
+// the T_conf above (exported for NAT21's row-major busiest-bank term, replaced by NAT22's link term: DESIGN 2.99)
 double t_bus_ns(uint32_t bytes);
 double t_conf_ns(uint32_t bytes, bool write);
 // Read <-> write turnaround when a fraction mix of a door's consecutive services change direction, ns per request:
