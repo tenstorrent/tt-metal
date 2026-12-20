@@ -57,7 +57,13 @@ F128_AT = [
 PROF = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
 REC = os.environ.get("PF_REC", "1" if PROF else "0") == "1"
 PIPE = os.environ.get("PF_PIPE", "1") == "1"
-CPROF = os.environ.get("PF_CPROF", "0") == "1"  # (a cProfile of every piece's host call: OUT/cprof/<tag>.pstats)
+CPROF = os.environ.get("PF_CPROF", "0") in (
+    "1",
+    "logits",
+)  # ("logits": only the exactness runs of PF_AB, so the timed runs stay unperturbed)
+CPROF_ONLY_LOGITS = (
+    os.environ.get("PF_CPROF", "0") == "logits"
+)  # (a cProfile of every piece's host call: OUT/cprof/<tag>.pstats)
 # PF_AB=<env var>[,<env var>...] (live switches the model reads per call, flipped together): every request runs PF_AB_REPS times with the switch 0 then 1, each with device
 # sampling (the served path: timing) and then with host logits (the first token's logits hashed: the exactness check)
 AB = os.environ.get("PF_AB", "")
@@ -254,7 +260,7 @@ class Driver:
         i0 = ORM.dev_id()
         nrep0, nkey0, nxt0 = len(BOOK.replays), len(BOOK.keys), len(BOOK.xt)
         cp = None
-        if CPROF:
+        if CPROF and (LOGITS[0] or not CPROF_ONLY_LOGITS):
             import cProfile
 
             cp = cProfile.Profile()
