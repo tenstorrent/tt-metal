@@ -175,16 +175,7 @@ class Qwen3(AbstractModuleBase):
 
         out = tok_emb_out
         if padded_seq_len != actual_seq_len:
-            slice_start = [0, 0, 0, 0]
-            slice_end = [
-                tok_emb_out.shape()[0],
-                tok_emb_out.shape()[1],
-                actual_seq_len,
-                tok_emb_out.shape()[3],
-            ]
-            step = [1, 1, 1, 1]
-            out_val = ttnn.slice(tok_emb_out.get_value(), slice_start, slice_end, step)
-            out = ttml.autograd.create_tensor(out_val)
+            out = ttml.ops.reshape.slice(tok_emb_out, 2, 0, actual_seq_len)
 
         out = self._snapshot(out, "AFTER_EMBEDDING_FWD", "AFTER_EMBEDDING_BWD")
 
