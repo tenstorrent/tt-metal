@@ -266,6 +266,39 @@ inline void _llk_math_reduce_row_max_addrmod_(const TensorShape& tensor_shape)
  */
 inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape)
 {
+    if (tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM)
+    {
+        // Full tile: the first face-row's moves run while face 3 waits for SrcA; Dest offsets keep the counter at face-row 0.
+        constexpr std::uint32_t face_row1_dst = 2 * FACE_R_DIM;
+        load_replay_buf<0, 7 + REDUCE_ROW_GROUPS>(
+            []
+            {
+                TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, 0 /*dst*/);
+                TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, 0 /*dst*/);
+                TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, face_row1_dst);
+                TTI_MOVD2B(0 /*dest_32b_lo*/, p_movd2b::SRC_ROW32_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 1 /*transpose*/, 0 /*dst*/);
+                TTI_MOVD2B(0 /*dest_32b_lo*/, p_movd2b::SRC_ROW32_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 0 /*transpose*/, 0 /*dst*/);
+                TTI_GMPOOL(p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, face_row1_dst);
+                TTI_ZEROSRC(0 /*packed_fmt*/, 0 /*int_fmt*/, 0 /*exp_bias*/, 0 /*zero_val*/, p_zerosrc::READ_BANK, p_zerosrc::CURR_BANK, p_zerosrc::CLR_A);
+#pragma GCC unroll 4
+                for (std::uint32_t row_group = 1; row_group < REDUCE_ROW_GROUPS; row_group++)
+                {
+                    TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_4, 0 /*dst*/);
+                }
+                TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_5, 0 /*dst*/);
+            });
+
+        // The second face-row replays the move pair (slots 3-4) and the copy-back (slots 7..) of the first.
+        const std::uint32_t move_pair = TT_OP_REPLAY(3 /*start_idx*/, 2, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        const std::uint32_t copy_back =
+            TT_OP_REPLAY(7 /*start_idx*/, REDUCE_ROW_GROUPS, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        ckernel_template temp(1 /*outer loop*/, 1 /*inner loop*/, move_pair, copy_back);
+        temp.set_start_op(TT_OP_REPLAY(0 /*start_idx*/, 7 + REDUCE_ROW_GROUPS, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+        temp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F));
+        temp.program_bank0_sw_cntl(instrn_buffer);
+        return;
+    }
+
     load_replay_buf<0, 7 + REDUCE_ROW_GROUPS>(
         []
         {
