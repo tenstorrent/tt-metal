@@ -73,8 +73,14 @@ ALWI void reduce_init(
     } else {
         state_configure(icb, icb_scaler, ocb, call_line);
     }
+#ifdef ARCH_QUASAR
+    // Column SUM/AVG may take one SrcA bank per tile: both inits must agree, so only this pairing asks for it
+    UNPACK((llk_unpack_AB_reduce_init<reduce_type, reduce_dim, true>(icb, icb_scaler)));
+    MATH((llk_math_reduce_init<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY, true>(icb, icb_scaler)));
+#else
     UNPACK((llk_unpack_AB_reduce_init<reduce_type, reduce_dim>(icb, icb_scaler)));
     MATH((llk_math_reduce_init<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(icb, icb_scaler)));
+#endif
     PACK((llk_pack_reduce_mask_config<reduce_dim, PackMode::Default>(ocb)));
 }
 

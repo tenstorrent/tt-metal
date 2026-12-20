@@ -35,12 +35,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_B                      = params.buffer_B;
 #endif
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
-    // Row SUM/AVG with HiFi3/HiFi4 and 32-bit Dest takes the data tile in one SrcB bank with one data valid, as the llk_api does;
+    // Row or Column SUM/AVG with HiFi3/HiFi4 and 32-bit Dest takes the data tile in one source bank with one data valid, as the llk_api does;
     // REDUCE_TILE_BANK is false for a build that serves partial tiles only, which then compiles no tile-bank code
-    constexpr bool tile_bank = REDUCE_TILE_BANK && reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>() && is_fp32_dest_acc_en &&
-                               (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4) && MATH_ROWS == 8;
+    constexpr bool tile_bank =
+        REDUCE_TILE_BANK && (reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>() || (REDUCE_DIM == ReduceDim::REDUCE_COL && POOL_TYPE != PoolType::MAX)) &&
+        is_fp32_dest_acc_en && (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4) && MATH_ROWS == 8;
+    // Column takes the tile bank only with more than one fidelity phase, as _reduce_col_tile_bank_ does for the same formats
+    [[maybe_unused]] const bool col_multi_phase =
+        !tile_bank || REDUCE_DIM != ReduceDim::REDUCE_COL ||
+        ckernel::math::math_fidelity_schedule<MATH_FIDELITY>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math)).phase_count > 1;
     // Isolate mocks: one data valid per data tile on that path (full 4-face tile, no MxFp4_2x data)
-    [[maybe_unused]] const std::uint32_t data_valids = static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_A &&
+    [[maybe_unused]] const std::uint32_t data_valids = col_multi_phase && static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_A &&
                                                                static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_B &&
                                                                tensor_shape_A.total_num_faces() == 4 && tensor_shape_A.face_r_dim == 16
                                                            ? 1
@@ -60,7 +65,24 @@ void run_kernel(RUNTIME_PARAMETERS params)
         const auto scaler_format    = static_cast<DataFormat>(formats.unpack_B_dst);
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(data_in_srcb ? scaler_format : data_format, data_in_srcb ? data_format : scaler_format);
         const bool data_2x = data_format == DataFormat::MxFp4_2x_A || data_format == DataFormat::MxFp4_2x_B;
-        _llk_unpack_reduce_init_<POOL_TYPE, REDUCE_DIM, tile_bank>(bfd_a, bfd_b, tensor_shape_A, INPUT_NUM_TILES_IN_BLOCK, data_2x /*clear_data_src*/);
+        if constexpr (tile_bank && REDUCE_DIM == ReduceDim::REDUCE_COL)
+        {
+            // The full-tile test of llk_unpack_AB_reduce_init
+            const bool full_tile = tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_A.face_r_dim == FACE_R_DIM && FACE_R_DIM == 2 * MATH_ROWS;
+            if (full_tile && col_multi_phase)
+            {
+                _llk_unpack_reduce_init_<POOL_TYPE, REDUCE_DIM, tile_bank>(bfd_a, bfd_b, tensor_shape_A, INPUT_NUM_TILES_IN_BLOCK, data_2x /*clear_data_src*/);
+            }
+            else
+            {
+                _llk_unpack_reduce_init_<POOL_TYPE, REDUCE_DIM>(bfd_a, bfd_b, tensor_shape_A, INPUT_NUM_TILES_IN_BLOCK, data_2x /*clear_data_src*/);
+            }
+        }
+        else
+        {
+            _llk_unpack_reduce_init_<POOL_TYPE, REDUCE_DIM, tile_bank>(bfd_a, bfd_b, tensor_shape_A, INPUT_NUM_TILES_IN_BLOCK, data_2x /*clear_data_src*/);
+        }
+#line 52
         PROFILER_SYNC();
     }
     {
@@ -119,12 +141,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr std::uint32_t max_tiles_dest    = is_fp32_dest_acc_en ? 4 : 8;
     // Reduce-to-one folds every tile into DEST index 0 inside one section, the production REDUCE_ROW shape.
     const std::uint32_t tiles_per_section = IS_REDUCE_TO_ONE ? TILE_CNT : max_tiles_dest;
-    // Row SUM/AVG with HiFi3/HiFi4 and 32-bit Dest takes the data tile in one SrcB bank with one data valid, as the llk_api does;
+    // Row or Column SUM/AVG with HiFi3/HiFi4 and 32-bit Dest takes the data tile in one source bank with one data valid, as the llk_api does;
     // REDUCE_TILE_BANK is false for a build that serves partial tiles only, which then compiles no tile-bank code
-    constexpr bool tile_bank = REDUCE_TILE_BANK && reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>() && is_fp32_dest_acc_en &&
-                               (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4) && MATH_ROWS == 8;
+    constexpr bool tile_bank =
+        REDUCE_TILE_BANK && (reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>() || (REDUCE_DIM == ReduceDim::REDUCE_COL && POOL_TYPE != PoolType::MAX)) &&
+        is_fp32_dest_acc_en && (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4) && MATH_ROWS == 8;
+    // Column takes the tile bank only with more than one fidelity phase, as _reduce_col_tile_bank_ does for the same formats
+    [[maybe_unused]] const bool col_multi_phase =
+        !tile_bank || REDUCE_DIM != ReduceDim::REDUCE_COL ||
+        ckernel::math::math_fidelity_schedule<MATH_FIDELITY>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math)).phase_count > 1;
     // Isolate mocks: one data valid per data tile on that path (full 4-face tile, no MxFp4_2x data)
-    [[maybe_unused]] const std::uint32_t data_valids = static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_A &&
+    [[maybe_unused]] const std::uint32_t data_valids = col_multi_phase && static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_A &&
                                                                static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_B &&
                                                                tensor_shape_A.total_num_faces() == 4 && tensor_shape_A.face_r_dim == 16
                                                            ? 1

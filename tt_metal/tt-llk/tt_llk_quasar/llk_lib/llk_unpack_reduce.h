@@ -26,7 +26,8 @@ using namespace ckernel;
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc.
  * @param num_tiles: Number of tiles to unpack at a time for SrcA; SrcB will only have its first face unpacked.
  * @param clear_data_src: Clear the data source bank before every face, values = <true/false>
- * @tparam TILE_BANK: REDUCE_ROW SUM/AVG of a full 4-face tile: one UNPACR writes the whole tile into one SrcB bank and sets one data valid
+ * @tparam TILE_BANK: REDUCE_ROW or REDUCE_COL SUM/AVG of a full 4-face tile: one UNPACR writes the whole data tile into one source bank (SrcB for
+ *         REDUCE_ROW, SrcA for REDUCE_COL) and sets one data valid
  *         (the math side must run @ref _llk_math_reduce_init_ with the same TILE_BANK); ignored for any other shape or clear_data_src.
  */
 template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION, bool TILE_BANK = false>
@@ -52,6 +53,19 @@ inline void _llk_unpack_reduce_mop_config_(
             const std::uint32_t unpack_data_tile = TT_OP_UNPACR1_TILE_INC(0, 1 /*Src Tile Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/);
             ckernel_template temp(num_tiles, 1, unpack_data_tile);
             temp.set_start_op(TT_OP_UNPACR0_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/));
+            temp.program_bank0_sw_cntl(instrn_buffer);
+            return;
+        }
+    }
+    if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_COL && POOL_TYPE != PoolType::MAX && TILE_BANK)
+    {
+        // Same shape rule as _reduce_col_tile_bank_ on the math thread
+        if (!clear_data_src && num_faces == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM && FACE_R_DIM == 2 * MATH_ROWS)
+        {
+            // One UNPACR writes all four faces into one SrcA bank and sets its data valid once
+            const std::uint32_t unpack_data_tile = TT_OP_UNPACR0_TILE_INC(0, 1 /*Src Tile Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/);
+            ckernel_template temp(num_tiles, 1, unpack_data_tile);
+            temp.set_start_op(TT_OP_UNPACR1_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/));
             temp.program_bank0_sw_cntl(instrn_buffer);
             return;
         }

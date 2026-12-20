@@ -15,6 +15,7 @@ from helpers.constraints import (
     get_valid_dest_accumulation_modes,
     get_valid_math_fidelities,
 )
+from helpers.data_format_inference import data_formats
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     ReduceGapoolGolden,
@@ -77,7 +78,7 @@ POOL_TYPES = [ReducePool.Max, ReducePool.Sum, ReducePool.Average]
 
 @dataclass
 class REDUCE_TILE_BANK_ON(TemplateParameter):
-    """Compile-time opt-in to the LLK's tile-bank Row SUM/AVG path (32-bit Dest, HiFi3/HiFi4), as the llk_api inits take it.
+    """Compile-time opt-in to the LLK's tile-bank Row and Column SUM/AVG path (32-bit Dest, HiFi3/HiFi4), as the llk_api inits take it.
     Fieldless, so it adds no perf CSV column."""
 
     def convert_to_cpp(self) -> str:
@@ -92,18 +93,52 @@ class REDUCE_TILE_BANK_OFF(TemplateParameter):
         return "constexpr bool REDUCE_TILE_BANK = false;"
 
 
+LOW_MANTISSA_FORMATS = (DataFormat.Float16, DataFormat.Tf32, DataFormat.Float32)
+
+
+def kernel_table_has_low_mantissa(formats, dest_acc):
+    """The Column gate of the llk_api inits: a low-mantissa format anywhere in the kernel's descriptor table (data, scaler and
+    output buffer), here the formats the harness infers for the data, scaler and output.
+    """
+    config = data_formats(
+        input_format=formats.input_format,
+        input_format_B=formats.input_format_B,
+        output_format=formats.output_format,
+        is_fp32_dest_acc_en=dest_acc,
+        num_iterations=1,
+        unpacking_to_dest=False,
+        register_format_hint=getattr(formats, "register_format_hint", None),
+    )[0]
+    return any(
+        fmt in LOW_MANTISSA_FORMATS
+        for fmt in (config.unpack_A_dst, config.unpack_B_dst, config.pack_dst)
+    )
+
+
 def reduce_tile_bank(
-    dest_acc, reduce_dim, pool_type, math_fidelity, tile_shape, *, full_tile_only
+    dest_acc,
+    reduce_dim,
+    pool_type,
+    math_fidelity,
+    tile_shape,
+    formats,
+    *,
+    full_tile_only,
 ):
-    """The opt-in of one build. With the tile dimensions a compile axis (perf ids) only a full 32x32 tile takes it, so a partial-tile
-    build is the per-face build; with the tile dimensions a runtime axis (functional ids) the build serves every tile shape and
-    the LLK falls back to one bank per face at run time."""
+    """The opt-in of one build, the compile-time tile_bank of the llk_api inits (the harness kernels read their formats at run time,
+    so the table gate is decided here). Row: with the tile dimensions a compile axis (perf ids) only a full 32x32 tile takes it, with
+    them a runtime axis (functional ids) the LLK falls back to one bank per face at run time. Column: every tile shape, if the table has a low-mantissa format.
+    """
     eligible = (
         dest_acc == DestAccumulation.Yes
-        and reduce_dim == ReduceDimension.Row
+        and reduce_dim in (ReduceDimension.Row, ReduceDimension.Column)
         and pool_type in (ReducePool.Sum, ReducePool.Average)
         and math_fidelity in (MathFidelity.HiFi3, MathFidelity.HiFi4)
     )
+    if eligible and reduce_dim == ReduceDimension.Column:
+        if kernel_table_has_low_mantissa(formats, dest_acc):
+            return REDUCE_TILE_BANK_ON()
+        return REDUCE_TILE_BANK_OFF()
     full_tile = tile_shape.total_num_faces() == 4 and tile_shape.face_r_dim == 16
     if eligible and (full_tile or not full_tile_only):
         return REDUCE_TILE_BANK_ON()
@@ -314,6 +349,7 @@ def test_reduce_quasar(
                 pool_type,
                 math_fidelity,
                 tile_shape,
+                formats,
                 full_tile_only=is_perf,
             ),
         ],
@@ -576,6 +612,7 @@ def test_reduce_mxfp4_2x_gapool_quasar(
                 pool_type,
                 math_fidelity,
                 tile_shape,
+                formats,
                 full_tile_only=is_perf,
             ),
         ],

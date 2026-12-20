@@ -63,6 +63,19 @@ inline bool _reduce_row_sum_tile_bank_(const TensorShape& tensor_shape, const Da
 }
 
 /**
+ * @brief Whether a REDUCE_COL SUM/AVG with TILE_BANK set takes the tile-bank path: a full 4-face tile of 16-row faces on the 8-row FPU.
+ *
+ * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
+ * @param src_a_format: SrcA register format of the data; MxFp4_2x data keeps one bank per face, as the unpacker does for clear_data_src.
+ * @param fidelity: Resolved source-format phase schedule; one phase keeps the face-major path: the pool order would not change, only the data valid count.
+ */
+inline bool _reduce_col_tile_bank_(const TensorShape& tensor_shape, const DataFormat src_a_format, const MathFidelitySchedule fidelity)
+{
+    return FACE_R_DIM == 2 * ELTWISE_MATH_ROWS && tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM &&
+           src_a_format != DataFormat::MxFp4_2x_A && src_a_format != DataFormat::MxFp4_2x_B && fidelity.phase_count > 1;
+}
+
+/**
  * @brief Sets up addrmods for REDUCE_ROW SUM/AVG.
  *
  * @tparam TILE_BANK: The data tile is in one SrcB bank (see @ref _llk_math_reduce_init_); false is the one-bank-per-face walk.
@@ -294,11 +307,25 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
 /**
  * @brief Sets up addrmods for REDUCE_COL.
  *
+ * @tparam TILE_BANK: The data tile is in one SrcA bank (see @ref _llk_math_reduce_init_); false is the one-bank-per-face walk.
  * @param fidelity: Resolved source-format phase schedule.
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
+template <bool TILE_BANK = false>
 inline void _llk_math_reduce_col_addrmod_(const MathFidelitySchedule fidelity, const TensorShape& tensor_shape)
 {
+    if constexpr (TILE_BANK)
+    {
+        // Face k sits at SrcA row 16k of one bank; the SrcA carriage return holds the face pair's first face (0, then 32)
+        addr_mod_t {.srca = {.incr = FACE_R_DIM}, .srcb = {.incr = 0}, .dest = {.incr = FACE_R_DIM}, .fidelity = {.incr = 0}}.set(ADDR_MOD_0);
+        addr_mod_t {.srca = {.incr = 0, .cr = 1}, .srcb = {.incr = 0}, .dest = {.incr = 0, .clr = 1}, .fidelity = {.incr = fidelity.phase_increment}}.set(
+            ADDR_MOD_1);
+        addr_mod_t {.srca = {.incr = 2 * FACE_R_DIM, .cr = 1}, .srcb = {.incr = 0}, .dest = {.incr = 0, .clr = 1}, .fidelity = {.incr = 0, .clr = 1}}.set(
+            ADDR_MOD_2);
+        addr_mod_t {.srca = {.clr = 1}, .srcb = {.incr = 0}, .dest = {.incr = 0, .clr = 1}, .fidelity = {.incr = 0, .clr = 1}}.set(ADDR_MOD_3);
+        return;
+    }
+
     // For face_r_dim < 8, dest will be sparse with faces placed every 8 rows.
     // For face_r_dim >= 8, dest in a dense manner faces placed every tensor_shape.face_r_dim rows
     const std::uint16_t dest_face_incr = static_cast<std::uint16_t>((tensor_shape.face_r_dim < (FACE_R_DIM >> 1)) ? MAX_FPU_ROWS : tensor_shape.face_r_dim);
@@ -321,12 +348,55 @@ inline void _llk_math_reduce_col_addrmod_(const MathFidelitySchedule fidelity, c
  * together.
  *
  * @tparam POOL_TYPE: Type of reduce pool op, values = <MAX/SUM/AVG>
+ * @tparam TILE_BANK: The data tile is in one SrcA bank (see @ref _llk_math_reduce_init_); false is the one-bank-per-face walk.
  * @param fidelity: Resolved source-format phase schedule.
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
-template <PoolType POOL_TYPE>
+template <PoolType POOL_TYPE, bool TILE_BANK = false>
 inline void _llk_math_reduce_col_mop_config_(const MathFidelitySchedule fidelity, const TensorShape& tensor_shape)
 {
+    if constexpr (TILE_BANK)
+    {
+        // Each phase pools both faces of a face pair (f0 then f1, later f2 then f3), so two pools into the same Dest rows are two
+        // GAPOOLs apart (face-major had one); only the tile's last pool releases SrcA.
+        const std::uint32_t phase_count = fidelity.phase_count;
+        load_replay_buf(
+            0,
+            4 * phase_count,
+            false,
+            0,
+            0,
+            [phase_count]
+            {
+                for (std::uint32_t pair = 0; pair < 2; pair++)
+                {
+                    for (std::uint32_t phase = 1; phase <= phase_count; phase++)
+                    {
+                        tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, 0x0>();
+                        if (phase < phase_count)
+                        {
+                            tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0x0>();
+                        }
+                        else if (pair == 0)
+                        {
+                            tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_2, p_gpool::INDEX_DIS, 0x0>();
+                        }
+                        else
+                        {
+                            tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_3, p_gpool::INDEX_DIS, 0x0>();
+                        }
+                    }
+                }
+            });
+        const std::uint32_t pool_tile =
+            TT_OP_REPLAY(0 /*start_idx*/, 4 * phase_count, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        ckernel_template temp(1 /*outer loop*/, 1 /*inner loop*/, pool_tile);
+        temp.set_last_inner_loop_instr(pool_tile);
+        temp.set_last_outer_loop_instr(pool_tile);
+        temp.program_bank0_sw_cntl(instrn_buffer);
+        return;
+    }
+
     // So Face 0 reduce, dest counter += 16, Face 1 reduce, dest counter reset to 0
     // then Face 2 reduce (which includes Face 0 reduce result in dest), dest counter += 16, Face 3 reduce(which includes Face 1 reduce result in dest at index
     // 16)
@@ -494,8 +564,9 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
  * @tparam REDUCE_DIMENSION: Sets the reduce dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
  * @tparam EN_32BIT_DEST: Set to true when destination registers use 32-bit addressing.
  * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity for SUM/AVG; MAX always runs LoFi, values = <LoFi/HiFi2/HiFi3/HiFi4>
- * @tparam TILE_BANK: REDUCE_ROW SUM/AVG takes a full 4-face data tile in one SrcB bank with one data valid and issues the phases
- *         phase-major (see @ref _reduce_row_sum_tile_bank_ for the shapes); pass the same value to @ref _llk_unpack_reduce_init_.
+ * @tparam TILE_BANK: REDUCE_ROW or REDUCE_COL SUM/AVG takes a full 4-face data tile in one source bank (SrcB for REDUCE_ROW, SrcA for
+ *         REDUCE_COL) with one data valid and issues the phases phase-major (see @ref _reduce_row_sum_tile_bank_ and
+ *         @ref _reduce_col_tile_bank_ for the shapes); pass the same value to @ref _llk_unpack_reduce_init_.
  * @param src_a_format: Effective SrcA register format for the data operand (scaler for REDUCE_ROW SUM/AVG).
  * @param src_b_format: Effective SrcB register format for the scaler operand (data for REDUCE_ROW SUM/AVG).
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
@@ -553,8 +624,24 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
     }
     else if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_COL)
     {
-        _llk_math_reduce_col_addrmod_(fidelity, tensor_shape);
-        _llk_math_reduce_col_mop_config_<POOL_TYPE>(fidelity, tensor_shape);
+        if constexpr (TILE_BANK && POOL_TYPE != PoolType::MAX)
+        {
+            if (_reduce_col_tile_bank_(tensor_shape, src_a_format, fidelity))
+            {
+                _llk_math_reduce_col_addrmod_<true>(fidelity, tensor_shape);
+                _llk_math_reduce_col_mop_config_<POOL_TYPE, true>(fidelity, tensor_shape);
+            }
+            else
+            {
+                _llk_math_reduce_col_addrmod_(fidelity, tensor_shape);
+                _llk_math_reduce_col_mop_config_<POOL_TYPE>(fidelity, tensor_shape);
+            }
+        }
+        else
+        {
+            _llk_math_reduce_col_addrmod_(fidelity, tensor_shape);
+            _llk_math_reduce_col_mop_config_<POOL_TYPE>(fidelity, tensor_shape);
+        }
     }
     else if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_SCALAR)
     {

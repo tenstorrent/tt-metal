@@ -32,9 +32,10 @@
  *
  * @note On base Quasar a column SUM/AVG with both operands MxFp4 unpacks them as MxFp4_2x_B; undo it with
  * @ref llk_unpack_AB_reduce_uninit.
+ * @tparam col_tile_bank: True only from reduce_init, which passes the same value to llk_math_reduce_init
  *
  */
-template <PoolType pool_type, ReduceDim reduce_dim>
+template <PoolType pool_type, ReduceDim reduce_dim, bool col_tile_bank = false>
 inline void llk_unpack_AB_reduce_init(const std::uint32_t operandA, const std::uint32_t operandB) {
     const std::uint32_t operandA_id = get_operand_id(operandA);
     const std::uint32_t operandB_id = get_operand_id(operandB);
@@ -55,12 +56,49 @@ inline void llk_unpack_AB_reduce_init(const std::uint32_t operandA, const std::u
                         get_operand_src_format(operandA_id) == static_cast<std::uint32_t>(DataFormat::MxFp4) &&
                         get_operand_src_format(operandB_id) == static_cast<std::uint32_t>(DataFormat::MxFp4);
 
+    static constexpr auto low_mantissa = [](const std::uint32_t format) {
+        return format == static_cast<std::uint32_t>(DataFormat::Float16) ||
+               format == static_cast<std::uint32_t>(DataFormat::Tf32) ||
+               format == static_cast<std::uint32_t>(DataFormat::Float32);
+    };
+    // Column needs a low-mantissa format to run more than one phase; a kernel without one keeps the base init code
+    constexpr bool col_low_mantissa = [] {
+        for (std::uint32_t i = 0; i < sizeof(unpack_dst_format) / sizeof(unpack_dst_format[0]); i++) {
+            if (low_mantissa(unpack_dst_format[i])) {
+                return true;
+            }
+        }
+        return false;
+    }();
     // Must equal the tile_bank of llk_math_reduce_init: both threads read the same kernel-wide descriptors
     constexpr bool tile_bank =
-        reduce_swaps_operands<pool_type, reduce_dim>() && DST_ACCUM_MODE &&
+        (reduce_swaps_operands<pool_type, reduce_dim>() ||
+         (col_tile_bank && reduce_dim == ReduceDim::REDUCE_COL && pool_type != PoolType::MAX && col_low_mantissa)) &&
+        DST_ACCUM_MODE &&
         (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4);
-    _llk_unpack_reduce_init_<pool_type, reduce_dim, tile_bank>(
-        bfd_a, bfd_b, tensor_shape, ckernel::trisc::NUM_TILES, src_2x /*clear_data_src*/);
+    if constexpr (tile_bank) {
+        if constexpr (reduce_dim == ReduceDim::REDUCE_COL) {
+            // Same rule as _reduce_col_tile_bank_: full tile first, then a low-mantissa source format,
+            // in the form that constant-folds on the unpack thread
+            const bool full_tile = tensor_shape.total_num_faces() == NUM_FACES &&
+                                   tensor_shape.face_r_dim == FACE_R_DIM && FACE_R_DIM == 2 * MATH_ROWS;
+            const bool col_bank = full_tile && (low_mantissa(unpack_dst_format[operandA_id]) ||
+                                                low_mantissa(unpack_dst_format[operandB_id]));
+            if (col_bank) {
+                _llk_unpack_reduce_init_<pool_type, reduce_dim, tile_bank>(
+                    bfd_a, bfd_b, tensor_shape, ckernel::trisc::NUM_TILES, src_2x /*clear_data_src*/);
+            } else {
+                _llk_unpack_reduce_init_<pool_type, reduce_dim>(
+                    bfd_a, bfd_b, tensor_shape, ckernel::trisc::NUM_TILES, src_2x /*clear_data_src*/);
+            }
+        } else {
+            _llk_unpack_reduce_init_<pool_type, reduce_dim, tile_bank>(
+                bfd_a, bfd_b, tensor_shape, ckernel::trisc::NUM_TILES, src_2x /*clear_data_src*/);
+        }
+    } else {
+        _llk_unpack_reduce_init_<pool_type, reduce_dim, tile_bank>(
+            bfd_a, bfd_b, tensor_shape, ckernel::trisc::NUM_TILES, src_2x /*clear_data_src*/);
+    }
 
     if (src_2x) {
         _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false /*EN_32BIT_DEST*/>(
