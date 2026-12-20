@@ -4,9 +4,21 @@
 import math
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from models.experimental.vibevoice.tt import ttnn_diffusion_head
+
+
+# This test runs on the CPU, so it must not wait for the downloads in conftest.py.
+@pytest.fixture(scope="session", autouse=True)
+def vibevoice_demo_resources():
+    pass
+
+
+@pytest.fixture(scope="session", autouse=True)
+def vibevoice_model_weights():
+    pass
 
 
 def test_diffusion_timestep_embedding_precision(monkeypatch):
