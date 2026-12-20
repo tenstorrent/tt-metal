@@ -323,6 +323,7 @@ from ttnn.types import (
     WriterConfigDescriptor,
     DataMovementConfigDescriptor,
     ComputeConfigDescriptor,
+    DramConfigDescriptor,
     KernelDescriptor,
     RuntimeArgs,
     RuntimeArgsColProxy,

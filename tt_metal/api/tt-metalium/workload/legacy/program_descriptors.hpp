@@ -116,6 +116,17 @@ struct ComputeConfigDescriptor {
     bool enable_trisc2_rvv = false;
 };
 
+// A kernel on the DRISC of a Blackhole DRAM core. The kernel's core_ranges are logical DRAM cores {bank, endpoint}, the
+// space of MeshDevice::virtual_core_from_logical_core(core, CoreType::DRAM). Needs DRAM programmable cores
+// (TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES) and slow dispatch: fast dispatch does not reach DRAM cores.
+// Compile-time args, defines and opt_level come from the KernelDescriptor, as for the other configs; opt_level
+// defaults to DramConfig's (Os). compiler_include_paths are not supported.
+struct DramConfigDescriptor {
+    // The NOC the kernel initiates transactions on. NOC_0 works on every DRAM core; NOC_1 only on a core that is no
+    // DRAM view's NOC_1 endpoint (see DramConfig in tt_metal/impl/kernels/kernel.hpp).
+    NOC noc = NOC::NOC_0;
+};
+
 // Declares that a specific per-core runtime arg position holds a buffer base address
 // that changes on every dispatch.  Populated via KernelDescriptor::emplace_runtime_args().
 // The framework resolves these to RuntimeArgsData* pointers on cache miss and
@@ -145,8 +156,13 @@ struct KernelDescriptor {
     using CommonRuntimeArgs = CoreRuntimeArgs;
     using BufferBindings = ttsl::SmallVector<BufferBinding, 4>;
     using CommonBufferBindings = ttsl::SmallVector<CommonBufferBinding, 2>;
-    using ConfigDescriptor = std::
-        variant<ReaderConfigDescriptor, WriterConfigDescriptor, DataMovementConfigDescriptor, ComputeConfigDescriptor>;
+    // DramConfigDescriptor is last, so the other alternatives keep their index.
+    using ConfigDescriptor = std::variant<
+        ReaderConfigDescriptor,
+        WriterConfigDescriptor,
+        DataMovementConfigDescriptor,
+        ComputeConfigDescriptor,
+        DramConfigDescriptor>;
     enum class SourceType { FILE_PATH, SOURCE_CODE };
 
     std::string kernel_source;

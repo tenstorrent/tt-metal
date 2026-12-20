@@ -592,9 +592,11 @@ void Program::populate_from_descriptor(const ProgramDescriptor& descriptor) {
         std::vector<std::filesystem::path> compiler_include_paths(
             kernel_descriptor.compiler_include_paths.begin(), kernel_descriptor.compiler_include_paths.end());
 
+        // A DRAM kernel runs on the DRISC of a DRAM core; its core_ranges are logical DRAM cores {bank, endpoint}.
+        using KernelConfig = std::variant<DataMovementConfig, ComputeConfig, DramConfig>;
         auto config = std::visit(
             ttsl::overloaded{
-                [&](const ReaderConfigDescriptor&) -> std::variant<DataMovementConfig, ComputeConfig> {
+                [&](const ReaderConfigDescriptor&) -> KernelConfig {
                     return ReaderDataMovementConfig{
                         std::move(compile_args),
                         std::move(defines),
@@ -602,7 +604,7 @@ void Program::populate_from_descriptor(const ProgramDescriptor& descriptor) {
                         kernel_descriptor.opt_level.value_or(KernelBuildOptLevel::O2),
                         std::move(compiler_include_paths)};
                 },
-                [&](const WriterConfigDescriptor&) -> std::variant<DataMovementConfig, ComputeConfig> {
+                [&](const WriterConfigDescriptor&) -> KernelConfig {
                     return WriterDataMovementConfig{
                         std::move(compile_args),
                         std::move(defines),
@@ -610,8 +612,7 @@ void Program::populate_from_descriptor(const ProgramDescriptor& descriptor) {
                         kernel_descriptor.opt_level.value_or(KernelBuildOptLevel::O2),
                         std::move(compiler_include_paths)};
                 },
-                [&](const DataMovementConfigDescriptor& dm_descriptor)
-                    -> std::variant<DataMovementConfig, ComputeConfig> {
+                [&](const DataMovementConfigDescriptor& dm_descriptor) -> KernelConfig {
                     return DataMovementConfig{
                         .processor = dm_descriptor.processor,
                         .noc = dm_descriptor.noc,
@@ -623,8 +624,7 @@ void Program::populate_from_descriptor(const ProgramDescriptor& descriptor) {
                         .compiler_include_paths = std::move(compiler_include_paths),
                     };
                 },
-                [&](const ComputeConfigDescriptor& compute_descriptor)
-                    -> std::variant<DataMovementConfig, ComputeConfig> {
+                [&](const ComputeConfigDescriptor& compute_descriptor) -> KernelConfig {
                     return ComputeConfig{
                         .math_fidelity = compute_descriptor.math_fidelity,
                         .fp32_dest_acc_en = compute_descriptor.fp32_dest_acc_en,
@@ -640,13 +640,39 @@ void Program::populate_from_descriptor(const ProgramDescriptor& descriptor) {
                         .compiler_include_paths = std::move(compiler_include_paths),
                     };
                 },
+                [&](const DramConfigDescriptor& dram_descriptor) -> KernelConfig {
+                    // DramConfig has no include paths; refuse them rather than drop them.
+                    TT_FATAL(
+                        compiler_include_paths.empty(),
+                        "A DRAM kernel descriptor does not support compiler_include_paths ({})",
+                        kernel_descriptor.kernel_source);
+                    return DramConfig{
+                        .noc = dram_descriptor.noc,
+                        .compile_args = std::move(compile_args),
+                        .defines = std::move(defines),
+                        .named_compile_args = std::move(named_compile_args),
+                        .opt_level = kernel_descriptor.opt_level.value_or(DramConfig{}.opt_level),
+                    };
+                },
             },
             kernel_descriptor.config);
 
-        auto kernel_handle =
-            is_file
-                ? CreateKernel(*this, kernel_descriptor.kernel_source, kernel_descriptor.core_ranges, config)
-                : CreateKernelFromString(*this, kernel_descriptor.kernel_source, kernel_descriptor.core_ranges, config);
+        // Each alternative picks its own CreateKernel overload: DramConfig has one of its own, the other two share
+        // the std::variant<DataMovementConfig, ComputeConfig> one.
+        auto kernel_handle = std::visit(
+            [&](const auto& kernel_config) {
+                return is_file ? CreateKernel(
+                                     *this,
+                                     kernel_descriptor.kernel_source,
+                                     kernel_descriptor.core_ranges,
+                                     kernel_config)
+                               : CreateKernelFromString(
+                                     *this,
+                                     kernel_descriptor.kernel_source,
+                                     kernel_descriptor.core_ranges,
+                                     kernel_config);
+            },
+            config);
 
         ////////////////////////////////////////////////////////////
         // Blaze-only experimental named args
