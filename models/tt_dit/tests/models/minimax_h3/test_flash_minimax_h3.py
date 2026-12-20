@@ -24,6 +24,7 @@ from ....pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
 from ....pipelines.minimax_h3 import policy
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
+    FLASH_LOWRES_6_ENV,
     FLASH_SIGMA_GRIDS,
     FLASH_STEPS_JOB_ENV,
     FLOOR_EVERY_CANVAS_FLAG,
@@ -579,20 +580,29 @@ _PICTURE = Image.new("RGB", (64, 64))
 
 
 @pytest.mark.parametrize(
-    "job, pictures, stage",
+    "job, six, pictures, stage",
     [
-        ("4", {}, (1, 64, 112)),  # the fast setting's text job: its first forward at 2/3 of 96x168
-        ("4", {"image": _PICTURE}, None),
-        ("4", {"image": _PICTURE, "last_image": _PICTURE}, None),
-        ("4", {"references": [pm.MiniMaxH3Reference(image=_PICTURE)]}, None),
-        ("6", {}, None),
+        ("4", None, {}, (1, 64, 112)),  # the fast setting's text job: its first forward at 2/3 of 96x168
+        ("4", None, {"image": _PICTURE}, None),
+        ("4", None, {"image": _PICTURE, "last_image": _PICTURE}, None),
+        ("4", None, {"references": [pm.MiniMaxH3Reference(image=_PICTURE)]}, None),
+        ("6", None, {}, None),
+        ("6", "1", {}, (1, 64, 112)),  # the 6-forward text job under its own key
+        ("6", "1", {"image": _PICTURE}, None),
+        ("6", "1", {"image": _PICTURE, "last_image": _PICTURE}, None),
     ],
 )
-def test_only_a_text_job_of_4_forwards_takes_a_lowres_first_stage(tmp_path, monkeypatch, job, pictures, stage):
+def test_a_text_job_of_4_forwards_or_6_under_its_key_takes_a_lowres_first_stage(
+    tmp_path, monkeypatch, job, six, pictures, stage
+):
     pipeline = _built_base_pipeline()
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
     pipeline.transformer_config = FL2VA_CONFIG
     monkeypatch.setenv(FLASH_STEPS_JOB_ENV, job)
+    if six:
+        monkeypatch.setenv(FLASH_LOWRES_6_ENV, six)
+    else:
+        monkeypatch.delenv(FLASH_LOWRES_6_ENV, raising=False)
 
     def first_stage(self, prompt, *, num_inference_steps, **kwargs):
         """The base call, cut down to the low-res first stage it asks for a 10 s 1344x768 job."""

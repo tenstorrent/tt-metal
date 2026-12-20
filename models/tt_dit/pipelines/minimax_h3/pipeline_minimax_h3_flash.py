@@ -109,6 +109,9 @@ FLASH_STEPS_JOB_ENV = "MINIMAX_H3_FLASH_STEPS_JOB"
 # A request of this many forwards runs each of them dense, as `H3_SOL_DENSE_JOB=1` does, whatever sparse forwards the
 # worker's or the job's keys name: with forwards 2-4 sparse, still text flickered 11.7-15.7x the 6-forward dense clip.
 FLASH_DENSE_FORWARDS = 4
+# `MINIMAX_H3_FLASH_LOWRES_6=1`: a text job of 6 forwards also takes the low-res first stage that
+# `MINIMAX_H3_LOWRES_STEPS` and `MINIMAX_H3_LOWRES_SCALE` ask for. Unset: only a text job of 4 forwards does.
+FLASH_LOWRES_6_ENV = "MINIMAX_H3_FLASH_LOWRES_6"
 
 _FLASH_CONFIG_KEYS = ("hyperflow_gate", "dropped_blocks", "lowrank_ranks", "quantization", "auto_map")
 _BLOCK_KEY = re.compile(r"^transformer_blocks\.(\d+)\.(.*)$")
@@ -728,8 +731,10 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             # Mode full's late local attention follows its coarse stage only: with no coarse grid every forward is dense.
             self._c2s_late = self._c2s == "full" and size is not None
             return (C2S_COARSE_FORWARDS, *size) if size else f"{C2S_ENV} has no coarse grid for this latent"
-        # Only a text job of 4 forwards: with first + last pictures the smaller first forward made sign edges swim.
-        return super()._lowres_stage(*request) if self._all_dense and self._text_job else None
+        # Only a text job: with first + last pictures the smaller first forward made sign edges swim. Of 4 forwards,
+        # or of 6 under its own key.
+        six = request[0] == FLASH_DEFAULT_FORWARDS and os.environ.get(FLASH_LOWRES_6_ENV) == "1"
+        return super()._lowres_stage(*request) if (self._all_dense or six) and self._text_job else None
 
     def _lowres_keyed(self) -> bool:
         return self._c2s != "off" or super()._lowres_keyed()
