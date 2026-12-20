@@ -52,6 +52,14 @@ _BUILDER_LOCK = threading.Lock()  # (not _RESIDENT_LOCK: a build holds that for 
 # functions bound here at import, and the counter keeps counting what the layer calls do themselves.
 _COPY_TO_DEVICE = ttnn.copy_host_to_device_tensor
 _FROM_TORCH = ttnn.from_torch
+# DSV41_PFINT_EPAR (tt/model.py): the engram layers' jobs run on one worker each; their uploads still go one at a time, so CQ 0 sees
+# at most one worker's write next to the main thread's ops, as with the single worker
+_UPLOAD_LOCK = threading.Lock()
+
+
+def _upload(host, dev) -> None:
+    with _UPLOAD_LOCK:
+        _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
 
 
 def _host_impl():
@@ -614,7 +622,7 @@ class TtEngramRows:
         host, new_tail = self.host_tensor(tokens, tail, valid, times, threads=threads, fast=fast)
         assert want_tail is None or torch.equal(new_tail.long(), want_tail.long()), (self.layer, new_tail, want_tail)
         t0 = time.perf_counter()
-        _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
+        _upload(host, dev)
         times["upload"] = (time.perf_counter() - t0) * 1e3
         return times
 
@@ -683,7 +691,7 @@ class TtEngramRows:
             )
             times.update(build_wait=(t0b - t0) * 1e3, **t)
             t0 = time.perf_counter()
-            _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
+            _upload(host, dev)
             times["upload"] = (time.perf_counter() - t0) * 1e3
             return times
         if self._packed is not None and settings.get("ENGRAM_HOST_IMPL") == "cpp":
@@ -701,7 +709,7 @@ class TtEngramRows:
             )
             times.update(build_wait=(t0b - t0) * 1e3, **t)
             t0 = time.perf_counter()
-            _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
+            _upload(host, dev)
             times["upload"] = (time.perf_counter() - t0) * 1e3
             return times
         pre, self._pre = self._pre, None
@@ -721,14 +729,14 @@ class TtEngramRows:
                     want_tail,
                 )
                 t0 = time.perf_counter()
-                _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
+                _upload(host, dev)
                 times["upload"] = (time.perf_counter() - t0) * 1e3
                 return times
             times["prepack_miss"] = 1.0
         host, new_tail = self._host_tp(tokens, tail, valid, threads, times, t0)
         assert want_tail is None or torch.equal(new_tail.long(), want_tail.long()), (self.layer, new_tail, want_tail)
         t0 = time.perf_counter()
-        _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
+        _upload(host, dev)
         times["upload"] = (time.perf_counter() - t0) * 1e3
         return times
 

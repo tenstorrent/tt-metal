@@ -85,6 +85,13 @@ def start_class_on(chunk: int | None = None) -> bool:
     return not sizes or chunk is None or int(chunk) in sizes
 
 
+def cut_trace_on() -> bool:
+    """DSV41_PFINT_CUTTRACE=1 (default off, read per chunk; trace B): a partial chunk that is not in the zone (the piece the tail's split
+    cuts in front of the zone, PONE_TAIL_STAIR=split) gets a key ("cont_p" / "cold_p"), so it replays instead of running eager. Its pad
+    rows are handled as a partial zone chunk's (the chunk's real end is a chunk-scalar word, trace B)."""
+    return os.environ.get("DSV41_PFINT_CUTTRACE", "0") == "1"
+
+
 def key_of(start: int, end: int, chunk: int, n_chips: int, bsel: bool, last: bool | None = False) -> TraceKey | None:
     """the trace key of a chunk, or None (eager): a full chunk at 0 or at a multiple of the chunk, not the request's last
     (trace A: the decode-skip body); with ``trace_b_on`` also a zone / final chunk at 0 or a multiple of the chunk ending inside it
@@ -97,7 +104,9 @@ def key_of(start: int, end: int, chunk: int, n_chips: int, bsel: bool, last: boo
     tag = f"@{cls}" if cls else ""
     if last is False:
         if end != start + chunk:
-            return None
+            if not (cut_trace_on() and trace_b_on() and start < end < start + chunk):
+                return None
+            return TraceKey(chunk, ("cold_p" if start == 0 else "cont_p") + tag, bool(bsel), ring)
         return TraceKey(chunk, ("cold" if start == 0 else "cont") + tag, bool(bsel), ring)
     if not trace_b_on() or not start < end <= start + chunk:
         return None

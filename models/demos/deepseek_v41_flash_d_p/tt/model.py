@@ -52,6 +52,7 @@ What the assembled model shares between steps (no host work per chunk; agent rul
 from __future__ import annotations
 
 import importlib
+import os
 import time
 
 import torch
@@ -1232,6 +1233,8 @@ class TtDS41Model:
             from concurrent.futures import ThreadPoolExecutor
 
             self._engram_pool = ThreadPoolExecutor(1, thread_name_prefix="engram-async")
+        # DSV41_PFINT_EPAR (_epar): one worker per engram layer, made on first use
+        self._epar_pools = {}
         self.engram_times = {}
         # per layer the SUM of every chunk's engram times (ms; "n" chunks, "prepacked" / "prepack_miss" counts): the pone Engram
         # sharing A/B's stage split (hash / lookup / pack / upload / wait, pre_* for the prepacked jobs)
@@ -1941,12 +1944,28 @@ class TtDS41Model:
         if t is not None and id(t) not in ccl._KEEP:
             _free(t)
 
+    def _epar(self) -> dict:
+        """DSV41_PFINT_EPAR=1 (default off, read per chunk; HOST_HIDE): {engram layer: its own worker}, every layer's job submitted at
+        begin_chunk. A traced chunk waits for all of its engram rows before its replay (runners/adapter._ptrace_chunk), so HOST_HIDE's
+        deferral of the later layers only serializes the jobs there. Per layer the jobs stay in order (that layer's own FIFO), the
+        uploads one at a time (engram._upload), the bytes the same. {} = off."""
+        if os.environ.get("DSV41_PFINT_EPAR", "0") != "1" or self._engram_pool is None or not self._host_hide:
+            return {}
+        if not self._epar_pools:
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._epar_pools = {
+                int(i): ThreadPoolExecutor(1, thread_name_prefix=f"engram-L{int(i)}") for i in self.engram
+            }
+        return self._epar_pools
+
     def _begin_engram_async(self, tokens: torch.Tensor, start: int) -> None:
         """ENGRAM_ASYNC=on: on this thread only the new tails (3 ids a layer) and the device rows' allocation (the
         order the off path allocates in); the hash, lookup, pack and upload go to the worker, layer order."""
         st = self.state
         ids = tokens.reshape(-1).clone()  # (the caller may reuse its tensor while the worker reads it)
         first = None
+        epar = self._epar()
         for i, rows in self.engram.items():
             tail = rows.new_tail() if start == 0 or st is None else st.tail[i]
             tail = tail.long().clone()
@@ -1962,7 +1981,7 @@ class TtDS41Model:
                 self._engram_jobs[i] = self._engram_pool.submit(rows.fill, dev, ids, tail, None, new_tail)
                 continue
             # HOST_HIDE=on (P.78): the first engram layer's job now (numba / C++ hash, HOST_HIDE_THREADS), the later ones
-            # (likewise) once the main thread leads the device (_submit_pending)
+            # (likewise) once the main thread leads the device (_submit_pending); DSV41_PFINT_EPAR: all of them now, below
             th = self._hide_threads
             if i in self._engram_full:  # (the TP-sharded rows, gathered in take_engram_rows)
                 dev = self._engram_share.get(i) if ids.numel() == self.chunk else None  # (PONE_P_TRACE=1: load-time)
@@ -1972,11 +1991,21 @@ class TtDS41Model:
                 dev = rows.allocate(ids.numel())
                 job = (rows.fill, dev, ids, tail, None, new_tail, th, True)
             self._engram_dev[i] = dev
+            if epar:
+                self._engram_pending[i] = job
+                continue
             if first is None:
                 first = i
                 self._engram_jobs[i] = self._engram_pool.submit(*job)
             else:
                 self._engram_pending[i] = job
+        if epar and self._engram_pending:
+            # (after every layer's tails: the main thread's next_tail work does not share the GIL with a running job)
+            for i in sorted(self._engram_pending):
+                fn, *args = self._engram_pending.pop(i)
+                self._engram_jobs[i] = epar[int(i)].submit(fn, *args)
+            self._hide_trigger = None
+            return
         self._hide_trigger = None if first is None else first + self._hide_defer
 
     def engram_prepack(self, tokens: torch.Tensor, start: int) -> int:
@@ -2001,7 +2030,7 @@ class TtDS41Model:
             if i not in self._engram_full or rows._packed is not None:
                 continue
             tail = rows.new_tail() if start == 0 else engram_tail(st.history, start, rows, st.tail_src, False, i)
-            rows.prepack_submit(self._engram_pool, tokens, tail, self._hide_threads)
+            rows.prepack_submit(self._epar().get(int(i), self._engram_pool), tokens, tail, self._hide_threads)
             n += 1
         return n
 

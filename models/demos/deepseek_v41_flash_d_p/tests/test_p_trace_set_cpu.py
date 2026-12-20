@@ -348,6 +348,24 @@ def test_trace_b_zone_keys(monkeypatch):
     assert a == b  # (one trace for every end of the class)
 
 
+def test_cut_piece_keys(monkeypatch):
+    """DSV41_PFINT_CUTTRACE=1 (trace B): the partial chunk in front of the zone gets "cont_p" / "cold_p" (one key for every end of its
+    class); off, or without trace B, it stays eager; full and zone chunks keep their keys"""
+    from models.demos.deepseek_v41_flash_d_p.tt import p_trace_set as PT
+
+    monkeypatch.setenv("PONE_P_TRACE_B", "1")
+    monkeypatch.delenv("DSV41_PFINT_CUTTRACE", raising=False)
+    assert PT.key_of(25600, 29696, 5120, 32, False, last=False) is None
+    monkeypatch.setenv("DSV41_PFINT_CUTTRACE", "1")
+    a = PT.key_of(25600, 29696, 5120, 32, False, last=False)
+    assert a.kind == "cont_p" and a == PT.key_of(15360, 15872, 5120, 32, False, last=False)
+    assert PT.key_of(0, 3584, 5120, 32, False, last=False).kind == "cold_p"
+    assert PT.key_of(5120, 10240, 5120, 32, False, last=False).kind == "cont"
+    assert PT.key_of(5120, 8520, 5120, 32, False, last=None).kind == "zone_p"
+    monkeypatch.setenv("PONE_P_TRACE_B", "0")
+    assert PT.key_of(25600, 29696, 5120, 32, False, last=False) is None
+
+
 class _Ring:
     def __init__(self):
         self.planned = {}

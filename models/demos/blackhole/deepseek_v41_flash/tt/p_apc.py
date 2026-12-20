@@ -1569,6 +1569,11 @@ class ApcBackend:
     ``drop`` forgets the host plan; the APC references go back through the pool release (Model.release_user), once.
     """
 
+    def epre_first(self, user, tokens, lo, hi, size):
+        """DSV41_PFINT_EEARLY (pone_driver.PPrefill.run): the inner backend's first-chunk Engram prepack, if it has one"""
+        f = getattr(self.inner, "epre_first", None)
+        return f(user, tokens, lo, hi, size) if f is not None else 0
+
     def __init__(self, inner, apc, sizes=(1024, 2048, 3072, 4096, 5120), log=print):
         self.inner, self.apc, self.sizes, self.log = inner, apc, tuple(sorted(sizes)), log
         self.lag = {}  # user -> (h, start): a lost hit to compute before the driver's first chunk

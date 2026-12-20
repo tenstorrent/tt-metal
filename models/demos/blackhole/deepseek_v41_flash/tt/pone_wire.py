@@ -1285,6 +1285,40 @@ class PoneBackend:
             self.done[u] = self._final(u, r, bool(want_logits))
         return ev
 
+    def epre_first(self, user, tokens, lo, hi, size) -> int:
+        """DSV41_PFINT_EEARLY=1 (pone_driver.PPrefill.run, right after a new request's bind): its first chunk [lo, hi) at ``size`` handed to
+        P's engram prepack now, so the hash / gather / pack run on the engram workers while the host binds, restores and builds the chunk.
+        The tail is the compressed ids of the request's own tokens [lo - 3, lo), what its history holds there once bound; the chunk's
+        fill_tp uses the bytes only for exactly these ids and tail (else recomputes). -> engram layers queued (0: not applicable)
+        """
+        from models.demos.deepseek_v41_flash_d_p.tt.engram import tail_from_history
+        from models.demos.deepseek_v41_flash_d_p.tt.settings import settings as SETTINGS
+        from pf_two_node.ids_from_request import natural_ids
+
+        r = self.req.get(int(user))
+        if r is None or r.chunks or int(lo) != r.pos:
+            return 0
+        pm = self._model_of(int(size))
+        if (
+            SETTINGS.get("ENGRAM_PREPACK") != "on"
+            or getattr(pm, "_engram_pool", None) is None
+            or not getattr(pm, "_host_hide", False)
+            or not getattr(pm, "engram", None)
+        ):
+            return 0
+        ids = self._ids(r, tokens)
+        toks = torch.from_numpy(natural_ids(ids, int(lo), int(hi), int(size)))
+        hist = torch.from_numpy(ids[: int(lo)])
+        epar = pm._epar() if hasattr(pm, "_epar") else {}
+        n = 0
+        for i, rows in pm.engram.items():
+            if i not in pm._engram_full or rows._packed is not None:
+                continue
+            tail = tail_from_history(hist, int(lo), rows.new_tail(), rows.hasher.token_map)
+            rows.prepack_submit(epar.get(int(i), pm._engram_pool), toks, tail, pm._hide_threads)
+            n += 1
+        return n
+
     def _prepack_next(self, r, ids, hi) -> int:
         """DSV41_PONE_ENGRAM_PREPACK=1: the request's next piece as the plugin cuts it (tail's piece_end on P's grid) handed to P's
         engram_prepack in P's host-id form (natural order, pad past its end: ids_from_request.natural_ids). A different next chunk (a
@@ -2065,6 +2099,10 @@ class PoneBackend:
         m = self.m
         built = [int(L) for L in self.p.runtime.layer_ids]
         part_b = [L for L in built if L in set(part_layers()["B"])] if self.decoder else []
+        # DSV41_PFINT_HIT_NOB_SUFFIX (comma list, default empty): hit requests with these suffixes restore part A only, as a served hit
+        # whose APC record has no part B: its zone then starts at n - R, not at h, and its chunk replays the key with the decoder layers'
+        # windows masked, which the part-B junk requests never capture
+        nob = {int(v) for v in os.environ.get("DSV41_PFINT_HIT_NOB_SUFFIX", "").split(",") if v.strip()}
         mib0 = self._trace_mib()
         ran = 0
         for k, (h, n) in enumerate(hits):
@@ -2094,8 +2132,16 @@ class PoneBackend:
                 )
             self.seed_history(user, ids, h)
             self.carry_restored(user, "A", h, self._part_a())
-            if part_b:
+            if part_b and (n - h) not in nob:
                 self.carry_restored(user, "B", h, part_b)  # (a lane hit's zone starts at h: zone_flag needs carry_from)
+            elif part_b:
+                # (a served hit without part B binds a slot whose decoder windows never computed [h - 128, h): their carry is masked at h.
+                #  This junk request's own prefix just computed those rows, so mark them skipped, as the served state has them)
+                wins = self._windows_of(user)
+                for L in sorted(set(getattr(self.p.model, "decoder", None) or part_b)):
+                    w = wins.get(int(L))
+                    if w is not None and hasattr(w, "skip"):
+                        w.skip(0, h)
             self._warm_pieces(user, ids, h, n, k % 2 == 1, halos)
             self.first([user], False)
             m.release_user(user)
