@@ -1463,6 +1463,68 @@ def test_preview_real_weights(mesh_device, ref_hw):
 
 
 @GALAXY
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize("low_precision", [False, True], ids=["lossless", "low_precision"])
+def test_preview_real_bound_layers(mesh_device, low_precision):
+    """Layers whose score bound is past 40 and that run on the fixed max under the sink rule (4, 14, 37: bounds 40.1,
+    49.3, 54.4) with the checkpoint, each fed the embedding's output: the layer with its bound and with the online
+    softmax (the 40 limit), both vs the reference. low_precision: the attention's LP settings (LoFi, bf8 K / V, one
+    Q chunk per core, matmul row sums); the rest of the layer as lossless."""
+    real = _RealModel(mesh_device)
+    model, P = real.model, real.P
+    gen = torch.Generator().manual_seed(90)
+    seq = model.sequence(PREVIEW_VIDEO, PREVIEW_AUDIO, PREVIEW_TEXT)
+    rs = RefSequence(P, PREVIEW_VIDEO, PREVIEW_AUDIO, PREVIEW_TEXT)
+    video, audio = torch.randn(seq.n_video, 48, generator=gen), torch.randn(PREVIEW_AUDIO, 64, generator=gen)
+    text = torch.randn(PREVIEW_TEXT, 5120, generator=gen)
+    h_ref, rope_ref = rs.embed(real.ref_pre, video, audio, text, 999.0)
+    s_ref = h_ref.bfloat16()
+    sdpa_lp = ttnn.init_device_compute_kernel_config(
+        mesh_device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False, fp32_dest_acc_en=False,
+        packer_l1_acc=False)  # fmt: skip
+
+    def pcc(a, b):
+        return torch.corrcoef(torch.stack([a.double().flatten(), b.double().flatten()]))[0, 1].item()
+
+    for i in (4, 14, 37):
+        dev_layer, ref_layer = real.layer(i)
+        att = dev_layer.attention
+        if low_precision:
+            att.sdpa_compute, att.kv_bf8, att.single_k_chunk, att.matmul_row_sums = sdpa_lp, True, tm.SDPA_K_CHUNK, True
+            att._sdpa_configs = {}
+        bound = att.prepare_score_bound()
+        assert bound is not None and bound > tm.SDPA_SCORE_BOUND_LIMIT, (i, bound)
+
+        def run():
+            return seq.to_host(dev_layer(seq.rows(s_ref, dtype=ttnn.bfloat16), seq.rope, seq.masks, seq.n))
+
+        moe = i in tm.MOE_LAYERS
+        fixed = run()
+        topk_fixed = device_topk(dev_layer.mlp.moe_mlp, seq.n)[:, rs.perm] if moe else None
+        att.score_bound, att._sdpa_configs = None, {}
+        online = run()
+        topk_online = device_topk(dev_layer.mlp.moe_mlp, seq.n)[:, rs.perm] if moe else None
+        ref_run = lambda: rs.layer(ref_layer, s_ref, rope_ref)  # noqa: E731
+
+        def reference(topk):
+            if not moe:
+                return ref_run()
+            core = ref_layer.mlp.moe_mlp  # fed the device run's expert choice
+            out, _ = run_with_routing(core, ref_run, topk)
+            P._magi2_moe_registry.pop(core._moe_key, None)
+            return out
+
+        ref_fixed, ref_online = reference(topk_fixed), reference(topk_online)
+        logger.info(
+            f"BOUND LAYER {i} ({'low_precision' if low_precision else 'lossless'}, bound {bound}): fixed max vs "
+            f"reference PCC {pcc(ref_fixed, fixed):.6f}, online vs reference {pcc(ref_online, online):.6f}, fixed vs "
+            f"online {pcc(fixed, online):.6f}"
+        )
+        assert_quality(ref_fixed.float(), fixed, **FLOOR)
+        del dev_layer
+
+
+@GALAXY
 @FULL_SIZE
 @pytest.mark.timeout(7200)
 def test_preview_real_step(mesh_device):
