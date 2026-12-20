@@ -192,8 +192,10 @@ class SFPU_REDUCE_DISPATCH(TemplateParameter):
         )
 
 
-# The single tile and the Dest-full blocks that the perf sweep times (the Quasar perf sweep times the
-# same blocks), where the functional validity check accepts them.
+# The single tile and the 4-tile tall, wide and square blocks that the perf sweep times, where the functional
+# validity check accepts them. The tall and wide blocks fill a 32-bit Dest half; with a 16-bit Dest (Float16_b at
+# dest_acc No) they fill only half of it, while Quasar sizes those rows to 8 tiles, so at 16-bit only [32, 32]
+# and [64, 64] line up with Quasar.
 SFPU_REDUCE_PERF_DIMENSIONS = [[32, 32], [128, 32], [32, 128], [64, 64]]
 
 # Every stage is timed, so one loop factor: 50, the value the multi-tile shapes already published.
@@ -509,7 +511,8 @@ def is_valid_reduce_dimension(mathop, dest_acc, formats, dim):
 
 
 def sfpu_reduce_perf_input_dimensions(mathop, dest_acc, formats):
-    """The single tile plus the Dest-full perf blocks the reduce accepts with this dest_acc."""
+    """The single tile plus the multi-tile perf blocks the reduce accepts with this dest_acc (Dest-full only
+    with a 32-bit Dest)."""
     single_tile, *multi_tile = SFPU_REDUCE_PERF_DIMENSIONS
     return [single_tile] + [
         dim
