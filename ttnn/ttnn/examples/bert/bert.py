@@ -64,7 +64,7 @@ def main():
     device = ttnn.open_device(device_id=device_id)
 
     parameters = preprocess_model(
-        model_name=model_name,
+        model_name=f"{model_name}-ttnn-example-{config.num_hidden_layers}-layer",
         initialize_model=lambda: model,
         run_model=lambda model: model(inputs),
         reader_patterns_cache={},
