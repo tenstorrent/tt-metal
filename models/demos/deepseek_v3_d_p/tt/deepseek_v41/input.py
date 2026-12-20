@@ -19,6 +19,8 @@ _LOCAL = 160
 class FlashInput:
     """Persistent buffers for a serial stream of validated, single-chunk forwards.
 
+    Serving mode stops at the last complete 64-token block. It never modifies
+    the original completion record, even for a request with no complete block.
     The runner owns the packed [slot, start, end] record and the 8 groups of
     640 IDs. All replicas of the short ID history are updated independently.
     A resumed slot must already contain its prefix. The three preceding IDs
@@ -26,7 +28,7 @@ class FlashInput:
     UINT32_MAX. Word 3 holds the local live token count. Output buffers are reused on the next call.
     """
 
-    def __init__(self, mesh: ttnn.MeshDevice, num_users: int, max_seq_len: int):
+    def __init__(self, mesh: ttnn.MeshDevice, num_users: int, max_seq_len: int, *, serving: bool = False):
         if tuple(mesh.shape) != _MESH:
             raise ValueError("Flash input requires an 8 x 4 Galaxy")
         if num_users < 1 or max_seq_len < _CHUNK or max_seq_len % CHUNK_START_ALIGN:
@@ -34,6 +36,7 @@ class FlashInput:
         self.mesh = mesh
         self.num_users = num_users
         self.capacity = max_seq_len
+        self.serving = serving
 
         def allocate(*shape):
             return ttnn.from_torch(
@@ -65,7 +68,7 @@ class FlashInput:
             core_ranges=cores,
             format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, 49152)],
         )
-        args = [self.num_users, self.capacity]
+        args = [self.num_users, self.capacity, int(self.serving)]
         for tensor in tensors:
             args.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
         program = ttnn.MeshProgramDescriptor()

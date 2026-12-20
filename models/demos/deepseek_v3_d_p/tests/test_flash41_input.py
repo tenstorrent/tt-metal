@@ -16,10 +16,12 @@ CAPACITY = 3 * CHUNK
 PAD = 2**32 - 1
 
 
-def _request(mesh, chunk, seed, vocab=129280):
-    validate_chunks([chunk], chunk_size=CHUNK, forward_chunks=1, num_users=2, max_seq_len=CAPACITY)
+def _request(mesh, chunk, seed, vocab=129280, *, prompt=None, capacity=CAPACITY):
+    validate_chunks([chunk], chunk_size=CHUNK, forward_chunks=1, num_users=2, max_seq_len=capacity)
     valid = chunk.actual_end - chunk.actual_start
     tokens = torch.randint(0, vocab, (valid,), generator=torch.Generator().manual_seed(seed))
+    if prompt is not None:
+        tokens = prompt[chunk.actual_start : chunk.actual_end]
     padded = tokens.tolist() + [PAD] * (CHUNK - valid)
     ordered = rotate_chunk_tokens(padded, chunk.actual_start, 8)
     ids = ttnn.from_torch(

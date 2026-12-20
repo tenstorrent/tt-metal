@@ -7,7 +7,8 @@
 namespace {
 constexpr uint32_t users = get_compile_time_arg_val(0);
 constexpr uint32_t capacity = get_compile_time_arg_val(1);
-constexpr auto ids_args = TensorAccessorArgs<2>();
+constexpr bool serving = get_compile_time_arg_val(2);
+constexpr auto ids_args = TensorAccessorArgs<3>();
 constexpr auto meta_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset()>();
 constexpr auto history_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
 constexpr auto tokens_args = TensorAccessorArgs<history_args.next_compile_time_args_offset()>();
@@ -52,7 +53,9 @@ void kernel_main() {
     if (slot >= users || start > capacity - chunk || start % page || end <= start || end - start > chunk) {
         return;
     }
-    const uint32_t valid = end - start;
+    // Keep the acknowledgement range intact. Decode replays the incomplete block.
+    const uint32_t cap = serving ? end / 64 * 64 : end;
+    const uint32_t valid = cap > start ? cap - start : 0;
     const uint32_t first = slot * (capacity / page) + start / page;
     if (start && chip == 0) {
         noc_async_read(history.get_noc_addr(first - 1), previous, page * 4);

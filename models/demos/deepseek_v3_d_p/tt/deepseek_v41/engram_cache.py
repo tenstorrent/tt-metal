@@ -1,0 +1,159 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""Engram rows as bfloat8_b TILE bytes straight from the table's 8-bit bytes: integer operations only, no float.
+
+A table value is an e4m3 byte times its group's e8m0 power of two (32 values a scale). bfloat8_b (tt-metal
+blockfloat_common.cpp convert_u32_to_bfp, round to nearest even) keeps, per 16 consecutive values of a row, the
+largest fp32 exponent and per value a sign + 7-bit magnitude: the value's 24-bit significand shifted down by its
+exponent's gap to the shared one, rounded to 7 bits, capped at 127. An e4m3 value has a 4-bit significand q (8..15
+after normalizing), so its magnitude is RNE(q * 2^(3 - gap)): a lookup on (byte, gap). The output bytes equal
+ttnn's packing of the same values as floats (tests/test_engram_bfp8.py), so the device sees what
+from_torch(dtype=bfloat8_b) would give it.
+
+TILE bytes per 32 x 32 tile: 64 exponent bytes (face 0..3, 16 rows each) then 1024 sign-magnitude bytes (face 0..3,
+row-major 16 x 16); tiles row-major over the tensor's [rows / 32, cols / 32].
+Each packed row contains 16 exponents followed by 256 sign-magnitude bytes.
+Build once on the CPU, outside the device lock. Keep caches separate for each checkpoint.
+"""
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+from safetensors import safe_open
+
+_GAPS = 32  # a gap past 10 already rounds every e4m3 significand to 0
+
+
+def _tables():
+    b = torch.arange(256)
+    sign = (b >> 7) & 1
+    e = (b >> 3) & 0xF
+    m = b & 7
+    # normal: value = (8 + m) / 8 * 2^(e - 7); subnormal (e = 0): m / 8 * 2^-6 -> normalize m into 8..15
+    q = torch.where(e > 0, 8 + m, m)
+    exp = torch.where(e > 0, e - 7, torch.full_like(e, -6))  # exponent of q / 8 (before normalizing subnormals)
+    for _ in range(3):
+        small = (e == 0) & (q > 0) & (q < 8)
+        q = torch.where(small, q << 1, q)
+        exp = torch.where(small, exp - 1, exp)
+    zero = q == 0  # +-0 (e4m3fn has no inf; 0x7f / 0xff are NaN and never stored)
+    # magnitude for a gap g: RNE(q * 2^(3 - g)), capped at 127
+    g = torch.arange(_GAPS).view(1, -1)
+    qq = q.view(-1, 1)
+    sh = (g - 3).clamp(min=0)
+    num = qq << (3 - g).clamp(min=0)
+    half = torch.where(sh > 0, 1 << (sh - 1).clamp(min=0), torch.zeros_like(sh))
+    rem = qq & ((1 << sh) - 1)
+    mag = num >> sh
+    up = (sh > 0) & ((rem > half) | ((rem == half) & ((mag & 1) == 1)))
+    mag = (mag + up.long()).clamp(max=127)
+    mag = torch.where(zero.view(-1, 1), torch.zeros_like(mag), mag)
+    byte = torch.where(mag > 0, (sign.view(-1, 1) << 7) | mag, torch.zeros_like(mag)).to(torch.uint8)
+    return exp.to(torch.int16), zero, byte  # exp: fp32 exponent minus 127 minus the e8m0 bias, before the scale
+
+
+_EXP, _ZERO, _BYTE = _tables()
+
+
+def _run(threads, kernel, *args):
+    """A numba parallel kernel with torch's intra-op thread count kept (FIX.10, DS41-133): numba's omp threading layer
+    sets the OpenMP max-threads ICV to NUMBA_NUM_THREADS (every logical CPU: 64 on the Galaxy host) at its first
+    launch, and torch reads its pool size from the same ICV (32 -> 64). Every torch op after it then ran 5-20x slower
+    on the host (the fused head's per-layer weight layout ~112 s a layer instead of ~6 s; tt/perf_engram_host.py
+    test_numba_keeps_torch_threads)."""
+    import numba
+
+    n = torch.get_num_threads()
+    try:
+        if threads:  # (set_num_threads launches the pool too)
+            numba.set_num_threads(min(threads, numba.config.NUMBA_NUM_THREADS))
+        return kernel(*args)
+    finally:
+        if torch.get_num_threads() != n:
+            torch.set_num_threads(n)
+
+
+def _numba_kernel():
+    import numba
+    import numpy as np
+
+    @numba.njit(parallel=True, cache=True, nogil=True)  # (nogil: the background build, FIX.10)
+    def pack(w, s, exps, mags, exp_t, zero_t, byte_t):
+        n, d = w.shape
+        per_scale = d // s.shape[1]
+        for r in numba.prange(n):
+            for k in range(d // 16):
+                sc = np.int32(s[r, (k * 16) // per_scale])
+                mx = 0
+                for j in range(16):
+                    b = w[r, k * 16 + j]
+                    if not zero_t[b]:
+                        mx = max(mx, exp_t[b] + sc)
+                exps[r, k] = mx
+                for j in range(16):
+                    b = w[r, k * 16 + j]
+                    mags[r, k * 16 + j] = 0 if zero_t[b] else byte_t[b, min(mx - (exp_t[b] + sc), _GAPS - 1)]
+
+    return pack
+
+
+_KERNEL = None
+
+
+def pack_into(w: torch.Tensor, s: torch.Tensor, out, threads: int | None = None):
+    """pack_rows of w [N, 256], s [N, 8] written into packed rows out [N, 272] (numpy uint8: exponents then
+    magnitudes)."""
+    global _KERNEL
+
+    if _KERNEL is None:
+        _KERNEL = _numba_kernel()
+    g = w.shape[1] // 16
+    _run(
+        threads, _KERNEL, w.numpy(), s.numpy(), out[:, :g], out[:, g:], _EXP.int().numpy(), _ZERO.numpy(), _BYTE.numpy()
+    )
+
+
+def prepare(root: Path, cache: Path, layer: int, threads: int = 12) -> Path:
+    """Resume only whole blocks. Publish a single file once all rows are converted."""
+    index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    name = f"layers.{layer}.engram.embed"
+    weight, scale = (name + suffix for suffix in (".weight", ".scale"))
+    cache.mkdir(parents=True, exist_ok=True)
+    target = cache / f"{name}.bfp8"
+    partial = target.with_suffix(".partial")
+    with safe_open(root / index[weight], framework="pt") as f, safe_open(root / index[scale], framework="pt") as g:
+        w = f.get_slice(weight)
+        s = g.get_slice(scale)
+        count, width = w.get_shape()
+        if width != 256 or s.get_shape() != [count, 8]:
+            raise ValueError("Expected 256 bytes and eight scales per row")
+        if target.exists():
+            if target.stat().st_size != count * 272:
+                raise ValueError(f"Wrong table length for {target}")
+            return target
+        block = 1 << 20
+        with partial.open("ab") as out:
+            restart = (out.tell() // (272 * block)) * block
+            out.truncate(restart * 272)
+            for lo in range(restart, count, block):
+                hi = min(count, lo + block)
+                packed = np.empty((hi - lo, 272), np.uint8)
+                pack_into(w[lo:hi].view(torch.uint8), s[lo:hi].view(torch.uint8), packed, threads)
+                packed.tofile(out)
+                if lo % (16 * block) == 0 or hi == count:
+                    print(f"Layer {layer} packed {hi}/{count} rows", flush=True)
+    partial.replace(target)
+    return target
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("cache", type=Path)
+    args = parser.parse_args()
+    for layer_id in (1, 14):
+        print(prepare(args.checkpoint, args.cache, layer_id))

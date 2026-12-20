@@ -22,6 +22,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 
 import ttnn
@@ -79,16 +80,30 @@ class DeviceTable:
         )
         self.load_s = None
 
+    @classmethod
+    def from_cache(cls, mesh, cache: Path, layer: int, num_rows: int):
+        """Load one prepared table, with no numerical conversion inside the device lock."""
+        path = cache / f"layers.{layer}.engram.embed.bfp8"
+        if path.stat().st_size != num_rows * ROW:
+            raise ValueError(f"Incorrect packed table size for {path}")
+        packed = np.memmap(path, mode="r", dtype=np.uint8, shape=(num_rows, ROW))
+        table = cls(mesh, num_rows, layer)
+
+        def fill(lo, hi, out):
+            np.copyto(out, packed[lo:hi])
+
+        table.load(fill)
+        return table
+
     def rows_of(self, q: int) -> tuple[int, int]:
         lo = q * self.nc
         return lo, min(lo + self.nc, self.num_rows)
 
-    def load(self, source, threads: int = 32) -> float:
+    def load(self, source) -> float:
         """Every chip's rows from ``source(lo, hi, out)`` (packed rows [hi - lo, 272] uint8 written into ``out``),
         uploaded a block of BLOCK_ROWS rows a chip at a time -> seconds."""
         t0 = time.time()
         n = chips(self.mesh)
-        R, C = tuple(self.mesh.shape)
         block_pages = BLOCK_ROWS // ROWS_PER_PAGE
         host = torch.zeros(n, min(self.pages, block_pages) * PAGE, dtype=torch.uint8)
         copier = _Copy(self.mesh)
@@ -108,7 +123,9 @@ class DeviceTable:
             tmp = ttnn.to_device(ttnn.from_host_shards(shards, self.mesh.shape), self.mesh, ttnn.DRAM_MEMORY_CONFIG)
             copier(tmp, self.tensor, pages, b * block_pages)
             ttnn.deallocate(tmp)
-        ttnn.synchronize_device(self.mesh)
+            # Each host shard borrows storage that the next block will overwrite.
+            ttnn.synchronize_device(self.mesh)
+        # Upload is complete when the last block fence returns.
         self.load_s = time.time() - t0
         return self.load_s
 
@@ -197,6 +214,13 @@ class EngramLookup:
     Bind a single FlashInput and reuse its stable buffers across replay.
     Invoke the input stage first, then the lookup on the same command queue.
     """
+
+    @classmethod
+    def from_cache(cls, stage: FlashInput, hasher, cache: Path):
+        tables = {}
+        for i, layer in enumerate(hasher.layer_ids):
+            tables[layer] = DeviceTable.from_cache(stage.mesh, cache, layer, int(hasher.primes[i].sum()))
+        return cls(stage, hasher, tables)
 
     def __init__(self, stage: FlashInput, hasher, tables: dict):
         mesh = stage.mesh
