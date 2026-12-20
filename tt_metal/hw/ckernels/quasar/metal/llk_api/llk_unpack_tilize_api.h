@@ -48,7 +48,7 @@ inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint3
 /**
  * @brief Initializes the unpacker for tilize straight into DEST on Quasar.
  *
- * 32x32 tiles only. Each llk_unpack_tilize_to_dest call programs the MOP for its tile count.
+ * 32x32 tiles only.
  *
  * @param operand       The input dataflow buffer identifier.
  * @param full_ct_dim   Number of tiles in a full row of the input tensor.
@@ -108,7 +108,7 @@ inline void llk_unpack_tilize_block(
 /**
  * @brief Tilizes num_tiles tiles of a row from L1 row-major layout straight into DEST tiles 0 .. num_tiles - 1.
  *
- * Does not borrow: the caller wraps it in tile_regs_borrow / tile_regs_return.
+ * The caller wraps it in tile_regs_borrow / tile_regs_return.
  *
  * @param operand          The input dataflow buffer identifier.
  * @param block_c_tiles    Number of tiles in one block row. Must equal the init's full_ct_dim.

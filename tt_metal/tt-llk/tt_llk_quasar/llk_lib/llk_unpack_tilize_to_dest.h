@@ -32,10 +32,10 @@ using namespace ckernel::trisc;
  * @ref _llk_unpack_tilize_to_dest_init_), so a run lands its tiles at consecutive DEST tile indices. The last tile's
  * instruction resets the counters instead; every run sets them explicitly first.
  *
- * The loop length is the ckernel_template inner loop length, and @ref ckernel_template::program_bank0_sw_cntl waits for
- * the previous MOP run before it writes the config. UNP_DEST is driven by UNPACKER0, so the descriptor is BFD_ID_UNP0.
+ * The loop length is the ckernel_template inner loop length; @ref ckernel_template::program_bank0_sw_cntl waits for the
+ * previous MOP run before it writes the config. UNP_DEST is driven by UNPACKER0, so the descriptor is BFD_ID_UNP0.
  *
- * @param num_tiles: Tiles per MOP run. @ref _llk_unpack_tilize_to_dest_ sets it for every run.
+ * @param num_tiles: Tiles per MOP run
  */
 inline void _llk_unpack_tilize_to_dest_mop_config_(const std::uint32_t num_tiles)
 {
@@ -58,8 +58,7 @@ inline void _llk_unpack_tilize_to_dest_mop_config_(const std::uint32_t num_tiles
 /**
  * @brief Initializes the unpacker to unpack-tilize full 32x32 tiles straight into DEST.
  *
- * Programs the UNPACKER0 tilize strides. Each @ref _llk_unpack_tilize_to_dest_ call programs the MOP with its own loop
- * length. The buffer descriptor is the one programmed at BFD_ID_UNP0.
+ * Programs the UNPACKER0 tilize strides; each @ref _llk_unpack_tilize_to_dest_ call programs its own MOP.
  * DST_Z_STRIDE is set so each DEST Z step advances by one tile. This init leaves the DEST bank tracking unchanged, so
  * it can run inside a tile loop.
  * Call @ref _llk_unpack_dest_init_ once per program to reset the bank tracking.
@@ -125,8 +124,6 @@ inline void _llk_unpack_tilize_to_dest_set_counters_(const std::uint32_t l1_tile
 /**
  * @brief Unpack-tilizes num_tiles tiles of the current row into DEST tiles [dst_tile_idx, dst_tile_idx + num_tiles) of
  *        the current section. No synchronization: bracket with the section handshake.
- *
- * Programs the MOP for num_tiles (see @ref _llk_unpack_tilize_to_dest_mop_config_), which first waits for the previous run.
  *
  * @param l1_tile_idx: Column index of the first tile within the row set by @ref _llk_unpack_tilize_to_dest_set_src_offset_
  * @param dst_tile_idx: DEST tile index of the first tile, relative to the section base. dst_tile_idx + num_tiles must

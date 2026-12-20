@@ -145,7 +145,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y++)
                     {
                         _llk_unpack_tilize_to_dest_set_src_offset_(tensor_shape, y * y_stride_external);
-                        // Runs of BLOCK_CT_DIM tiles; a row that BLOCK_CT_DIM does not divide ends with a shorter run.
                         for (std::uint32_t x = 0; x < FULL_CT_DIM; x += BLOCK_CT_DIM)
                         {
                             const std::uint32_t run_tiles = std::min(BLOCK_CT_DIM, FULL_CT_DIM - x);

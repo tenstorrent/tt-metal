@@ -66,8 +66,7 @@ ALWI void tilize_init(uint32_t icb, uint32_t block, uint32_t ocb, uint32_t call_
     PACK((llk_pack_init<PackMode::Default>(ocb)));
 #endif
 #else
-    // Quasar tilizes the whole row of `block` tiles in one MOP run per tilize_block call (#42757); math and pack
-    // take one DEST section per chunk of tiles in tilize_block (one per tile on BH/WH).
+    // Quasar tilizes the whole row of `block` tiles in one MOP run per tilize_block call (#42757).
     UNPACK((llk_unpack_tilize_init(icb, block)));
     MATH((llk_math_eltwise_unary_datacopy_init<
           DataCopyType::A2D,
@@ -85,9 +84,8 @@ ALWI void tilize_init(uint32_t icb, uint32_t block, uint32_t ocb, uint32_t call_
 /**
  * Initializes tilize straight into DEST (unpack to dest). Quasar only, 32x32 tiles.
  *
- * The DFB icb must be an unpack-to-dest operand. Unpack only: math has nothing to initialize here, and the pack
- * init is pack_init(ocb), called by the kernel before pack_tile. Pair with tilize_to_dest_block, inside
- * tile_regs_borrow and tile_regs_return; tilize_block is the SrcA version.
+ * The DFB icb must be an unpack-to-dest operand. Unpack only: the kernel calls pack_init(ocb) itself. Pair with
+ * tilize_to_dest_block.
  *
  * | Param Type | Name                | Description                              | Type     | Valid Range | Required |
  * |----------- |---------------------|------------------------------------------|----------|-------------|----------|
@@ -169,29 +167,26 @@ ALWI void tilize_init_short_with_dt(uint32_t old_icb, uint32_t new_icb, uint32_t
  *
  * Return value: None
  *
- * | Param Type | Name                | Description                              | Type     | Valid Range | Required |
- * |----------- |---------------------|------------------------------------------|----------|-------------|----------|
- * | Template   | is_fp32_dest_acc_en | Dest is 32-bit (fp32 accumulation)       | bool     | true/false  | False    |
- * | Function   | icb                 | Input circular buffer identifier         | uint32_t | 0 to 31     | True     |
- * | Function   | block               | Size of tile block to work on            | uint32_t | > 0         | True     |
- * | Function   | ocb                 | Output circular buffer identifier        | uint32_t | 0 to 31     | True     |
- * | Function   | input_tile_index    | Index of the input tile in the icb       | uint32_t | >= 0        | False    |
- * | Function   | output_tile_index   | Index of the output tile in the ocb      | uint32_t | >= 0        | False    |
+ * | Param Type | Name             | Description                              | Type     | Valid Range | Required |
+ * |----------- |------------------|------------------------------------------|----------|-------------|----------|
+ * | Function   | icb              | Input circular buffer identifier         | uint32_t | 0 to 31     | True     |
+ * | Function   | block            | Size of tile block to work on            | uint32_t | > 0         | True     |
+ * | Function   | ocb              | Output circular buffer identifier        | uint32_t | 0 to 31     | True     |
+ * | Function   | input_tile_index | Index of the input tile in the icb       | uint32_t | >= 0        | False    |
+ * | Function   | output_tile_index| Index of the output tile in the ocb      | uint32_t | >= 0        | False    |
  *
- * Quasar: is_fp32_dest_acc_en must equal DST_ACCUM_MODE. Math and pack take one DEST section per chunk of tiles.
+ * Quasar: math and pack take one DEST section per chunk of tiles.
  */
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tilize_block(
     uint32_t icb, uint32_t block, uint32_t ocb, uint32_t input_tile_index = 0, uint32_t output_tile_index = 0) {
 #ifdef ARCH_QUASAR
-    // The Dest width cannot change inside a Quasar kernel, so the template argument must be the built one.
     static_assert(
         is_fp32_dest_acc_en == DST_ACCUM_MODE,
         "tilize_block on Quasar: is_fp32_dest_acc_en must equal DST_ACCUM_MODE (the kernel's Dest width)");
-    // A DEST section holds this many 32x32 tiles, the most of any tile shape.
     constexpr uint32_t chunk_tiles = get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>();
-    constexpr bool datacopy_to_dest = false;  // SrcA tilize; tilize_to_dest_block is the unpack-to-dest one
+    constexpr bool datacopy_to_dest = false;
 #else
     constexpr uint32_t chunk_tiles = 1;
     constexpr bool datacopy_to_dest = UnpackToDestEn;
@@ -229,8 +224,8 @@ ALWI void tilize_block(
 /**
  * Tilizes num_tiles tiles of a row straight into DEST tiles 0 .. num_tiles - 1. Quasar only.
  *
- * Unpack only. Call it between tile_regs_borrow and tile_regs_return, after tile_regs_acquire, then
- * tile_regs_commit, tile_regs_wait, pack_tile<true>, tile_regs_release. One chunk per DEST section.
+ * Unpack only. Call it between tile_regs_borrow and tile_regs_return, after tile_regs_acquire; then
+ * tile_regs_commit, tile_regs_wait, pack_tile<true>, tile_regs_release.
  *
  * | Param Type | Name             | Description                                  | Type     | Valid Range              | Required |
  * |----------- |------------------|----------------------------------------------|----------|--------------------------|----------|

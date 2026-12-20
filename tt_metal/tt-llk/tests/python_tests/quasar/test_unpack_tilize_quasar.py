@@ -64,9 +64,8 @@ UNPACK_TILIZE_TILE_SIZES = [
 # first starts at a nonzero l1_tile_idx.
 MULTI_RUN_BLOCK_CT_DIM = {2: 1, 4: 2, 8: 4, 16: 8}
 
-# Unpack-to-dest rows whose last run is shorter than the others (block_ct_dim does not divide the row), per sync
-# mode, as (tile rows, tiles per row, block_ct_dim): a 32-bit Dest holds 4 tiles per Half section and 8 per Full
-# section, and all tiles of the input stay in the section. The last run has 1 to 3 tiles here.
+# Unpack-to-dest rows whose last run is shorter than the others, per sync mode, as (tile rows, tiles per row,
+# block_ct_dim). All tiles of the input fit in one section (4 in Half, 8 in Full with a 32-bit Dest).
 UNPACK_TO_DEST_REMAINDER_RUNS = {
     DestSync.Half: [(1, 3, 2), (1, 4, 3)],
     DestSync.Full: [(1, 5, 4), (1, 6, 4), (1, 7, 4), (1, 7, 5), (1, 8, 3), (2, 3, 2)],
@@ -190,8 +189,7 @@ def generate_unpack_tilize_combinations(
                                         )
                                     )
 
-    # Unpack-to-dest rows that end with a shorter run (Float32 for perf, every 32-bit format otherwise), for the sync
-    # modes of the sweep, so perf gets the Half rows only.
+    # Unpack-to-dest rows that end with a shorter run (Float32 only for perf).
     tile_dims = (32, 32)
     tile_shape = construct_tile_shape(tile_dims)
     for fmt in formats_list:

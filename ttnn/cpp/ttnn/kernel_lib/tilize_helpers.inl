@@ -50,11 +50,9 @@ constexpr bool can_use_fast_tilize() {
            has_supported_fast_tilize_format<input_dfb>() && !is_fp32_output_format<output_dfb>();
 }
 
-// Quasar: true when the input is tilized straight to Dest. The rule is the one the copy and reconfig paths use
-// (operand_fits_unpack_to_dest in llk_operands.h: the operand width must match the Dest width), restricted to 32-bit
-// register formats, which must take the unpack-to-Dest path; a 16-bit operand tilizes through SrcA. The unpack format
-// table exists only on the UNPACK and MATH TRISCs. PACK gets false and runs the SrcA calls, whose pack sequence (wait
-// for math, llk_pack<true>, dest section done, per chunk) is the one the Dest loop below issues.
+// Quasar: true when the input is tilized straight to Dest: a 32-bit format (Float32, Int32) whose width matches the
+// Dest width (operand_fits_unpack_to_dest). A 16-bit operand tilizes through SrcA. The format table exists only on the
+// UNPACK and MATH TRISCs; PACK gets false and runs the SrcA calls, which issue the pack sequence of the Dest loop below.
 template <uint32_t input_dfb>
 constexpr bool tilizes_to_dest() {
 #if defined(ARCH_QUASAR) && (defined(TRISC_UNPACK) || defined(TRISC_MATH))
@@ -206,7 +204,6 @@ ALWI void tilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks, std::optio
         } else {
 #ifdef ARCH_QUASAR
             if constexpr (tilizes_to_dest<input_dfb>()) {
-                // One DEST section per chunk; the loan is explicit.
                 constexpr uint32_t chunk_tiles = ckernel::trisc::
                     get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
                 for (uint32_t t = 0; t < block_width_tiles; t += chunk_tiles) {
