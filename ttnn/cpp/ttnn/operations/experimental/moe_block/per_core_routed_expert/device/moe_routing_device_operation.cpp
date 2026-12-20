@@ -905,8 +905,8 @@ ProgramDescriptor routed_combine_descriptor(
     const uint32_t route_bytes = TILE_DIM * ROW_STRIDE + routing_tiles * routing_column_tiles * BF16_TILE;
     const uint32_t o_index = region(2 * route_bytes);
     const uint32_t o_weight = o_index + TILE_DIM * ROW_STRIDE;
-    // per pair of a tile: its row, its W entry per W half (uint32 each) and its token / choice (uint16)
-    const uint32_t o_pairs = region(TILE_DIM * top_k * (3 * 4 + 2));
+    // per pair of a tile: its row, its W entry per W set (3; uint32 each) and its token / choice (uint16)
+    const uint32_t o_pairs = region(TILE_DIM * top_k * (4 * 4 + 2));
     const uint32_t o_zero = region(ZERO_BYTES);
     const uint32_t scratch_bytes = bytes;
 
@@ -925,7 +925,7 @@ ProgramDescriptor routed_combine_descriptor(
                      uint64_t{signal->staging->buffer()->aligned_page_size()}
                : 0;
     const auto footprint = [&](uint64_t block_tiles) -> uint64_t {
-        return (2ull * row_chunks + top_k) * block_tiles * BF16_TILE + 2ull * top_k * FP32_TILE +
+        return (2ull * row_chunks + top_k) * block_tiles * BF16_TILE + 3ull * top_k * FP32_TILE +
                2ull * block_tiles * out_tile_bytes + scratch_bytes + progress_bytes + 128;
     };
     uint32_t block_tiles = MAX_BLOCK_TILES;
@@ -937,7 +937,7 @@ ProgramDescriptor routed_combine_descriptor(
 
     enum : uint32_t { CB_ROWS, CB_WEIGHTS, CB_META, CB_SCRATCH, CB_Y, CB_PROGRESS, CB_OUT = 16 };
     add_cb(desc, grid.cores, CB_ROWS, 2 * row_chunks * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
-    add_cb(desc, grid.cores, CB_WEIGHTS, 2 * top_k, tt::DataFormat::Float32, FP32_TILE);
+    add_cb(desc, grid.cores, CB_WEIGHTS, 3 * top_k, tt::DataFormat::Float32, FP32_TILE);  // the reader's W_BUFS
     add_cb(desc, grid.cores, CB_META, 2, tt::DataFormat::UInt32, 64);
     add_cb(desc, grid.cores, CB_SCRATCH, 1, tt::DataFormat::UInt32, scratch_bytes);
     add_cb(desc, grid.cores, CB_Y, top_k * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
