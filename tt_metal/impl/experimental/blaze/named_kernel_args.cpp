@@ -25,6 +25,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>  // ttsl::hash for hash_named_args_schema
 
+#include "impl/context/metal_context.hpp"
 #include "impl/experimental/blaze/named_kernel_args_impl.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
@@ -217,10 +218,11 @@ NamedCTArgNamespaces build_ct_arg_namespaces(const KernelDescriptor& kernel_desc
 
 // The namespace maps are a pure function of a kernel's names (and CT values and RT slot layout), and a program built
 // per device repeats the same kernels on every device: share one live map per distinct input, read-only, between the
-// kernels that need it. An input is matched by full comparison, so equal inputs share a map that is equal to the one
-// each would have built, and an input that fails validation is never recorded (it fails every time). The key and the
-// map live in one entry that the kernels hold; the table holds it weakly, so both go with the last kernel using them.
-// Two concurrent misses on one input may both build; the second lookup keeps the first one published.
+// kernels of one MetalContext that need it (NamedArgNamespaceCache). An input is matched by full comparison, so equal
+// inputs share a map that is equal to the one each would have built, and an input that fails validation is never
+// recorded (it fails every time). The key and the map live in one entry that the kernels hold; the table holds it
+// weakly, so both go with the last kernel using them. Two concurrent misses on one input may both build; the second
+// lookup keeps the first one published.
 template <typename Key, typename Map>
 class NamespaceMemo {
 public:
@@ -396,17 +398,26 @@ struct RtNamespacesKey {
     }
 };
 
-std::shared_ptr<const NamedRuntimeArgNamespaces> runtime_arg_namespaces(const KernelDescriptor& kernel_descriptor) {
-    static NamespaceMemo<RtNamespacesKey, NamedRuntimeArgNamespaces> memo;
-    return memo.get(kernel_descriptor, build_runtime_arg_namespaces);
-}
-
-std::shared_ptr<const NamedCTArgNamespaces> ct_arg_namespaces(const KernelDescriptor& kernel_descriptor) {
-    static NamespaceMemo<CtNamespacesKey, NamedCTArgNamespaces> memo;
-    return memo.get(kernel_descriptor, build_ct_arg_namespaces);
-}
-
 }  // namespace
+
+struct NamedArgNamespaceCache::Memos {
+    NamespaceMemo<RtNamespacesKey, NamedRuntimeArgNamespaces> runtime;
+    NamespaceMemo<CtNamespacesKey, NamedCTArgNamespaces> compile_time;
+};
+
+NamedArgNamespaceCache::NamedArgNamespaceCache() : memos_(std::make_unique<Memos>()) {}
+
+NamedArgNamespaceCache::~NamedArgNamespaceCache() = default;
+
+std::shared_ptr<const NamedRuntimeArgNamespaces> NamedArgNamespaceCache::runtime_arg_namespaces(
+    const KernelDescriptor& kernel_descriptor) {
+    return memos_->runtime.get(kernel_descriptor, build_runtime_arg_namespaces);
+}
+
+std::shared_ptr<const NamedCTArgNamespaces> NamedArgNamespaceCache::ct_arg_namespaces(
+    const KernelDescriptor& kernel_descriptor) {
+    return memos_->compile_time.get(kernel_descriptor, build_ct_arg_namespaces);
+}
 
 void process_named_args(Program& program, const KernelDescriptor& kernel_descriptor, uint32_t kernel_handle) {
     const auto& named_args = kernel_descriptor.blaze_named_args;
@@ -431,11 +442,12 @@ void process_named_args(Program& program, const KernelDescriptor& kernel_descrip
     }
 
     auto kernel = program.impl().get_kernel(kernel_handle);
+    auto& cache = MetalContext::instance(program.impl().get_context_id()).named_arg_namespace_cache();
     if (has_named_runtime_args(named_args)) {
-        kernel->set_named_runtime_arg_namespaces(runtime_arg_namespaces(kernel_descriptor));
+        kernel->set_named_runtime_arg_namespaces(cache.runtime_arg_namespaces(kernel_descriptor));
     }
     if (!named_args.named_compile_time_args.empty() || !kernel_descriptor.named_compile_time_args.empty()) {
-        kernel->set_named_ct_arg_namespaces(ct_arg_namespaces(kernel_descriptor));
+        kernel->set_named_ct_arg_namespaces(cache.ct_arg_namespaces(kernel_descriptor));
     }
 }
 

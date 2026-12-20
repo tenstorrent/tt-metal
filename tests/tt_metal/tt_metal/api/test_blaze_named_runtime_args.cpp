@@ -991,3 +991,30 @@ TEST(NamedArgsSharedNamespaces, CPU_InvalidNamedArgsFailEveryTime) {
             << "attempt " << attempt;
     }
 }
+
+TEST(NamedArgsSharedNamespaces, CPU_EachContextBuildsItsOwnMaps) {
+    // Two live contexts each build their own maps. A context created after one is torn down (it may reuse the
+    // context id) does not find the old context's maps either, even while a kernel from it still holds them.
+    std::shared_ptr<Kernel> torn_down_kernel;
+    {
+        MockMesh first;
+        MockMesh second;
+        Program in_first{*first.device, blaze_shared_namespaces_program(0, 5)};
+        Program in_second{*second.device, blaze_shared_namespaces_program(0, 5)};
+        ASSERT_NE(in_first.impl().get_context_id().get(), in_second.impl().get_context_id().get());
+        const auto first_kernel = in_first.impl().get_kernel(0);
+        const auto second_kernel = in_second.impl().get_kernel(0);
+        EXPECT_NE(&first_kernel->named_ct_arg_namespaces(), &second_kernel->named_ct_arg_namespaces());
+        EXPECT_NE(&first_kernel->named_runtime_arg_namespaces(), &second_kernel->named_runtime_arg_namespaces());
+        EXPECT_EQ(first_kernel->named_ct_arg_namespaces(), second_kernel->named_ct_arg_namespaces());
+        blaze_expect_runtime_namespaces(second_kernel->named_runtime_arg_namespaces());
+        torn_down_kernel = first_kernel;
+    }
+    MockMesh later;
+    Program in_later{*later.device, blaze_shared_namespaces_program(0, 5)};
+    const auto later_kernel = in_later.impl().get_kernel(0);
+    EXPECT_NE(&torn_down_kernel->named_ct_arg_namespaces(), &later_kernel->named_ct_arg_namespaces());
+    EXPECT_NE(&torn_down_kernel->named_runtime_arg_namespaces(), &later_kernel->named_runtime_arg_namespaces());
+    EXPECT_EQ(torn_down_kernel->named_ct_arg_namespaces(), later_kernel->named_ct_arg_namespaces());
+    blaze_expect_runtime_namespaces(later_kernel->named_runtime_arg_namespaces());
+}
