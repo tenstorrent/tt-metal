@@ -176,10 +176,17 @@ are mantissas. The [packer](https://github.com/tenstorrent/tt-isa-documentation/
 clears the sign of a zero magnitude, so a valid mantissa cannot equal `0x80`.
 Once all four words have changed, the piece is ready because
 [Blackhole orders each stream](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/NoC/Ordering.md).
-Ports can forward from L1 while workers write packed rows to DRAM. The last increment on each link
-requests a fabric flush. Before reusing any pages, workers wait for every incoming
-link to flush and every local port reader to finish its forwarding reads and clear
-its manifest counters. Workers then scan once more and fence their DRAM writes.
+Ports can forward from L1 while workers write packed rows to DRAM.
+
+Program semaphore addresses can differ between hosts in the same mesh. Opposite
+ports exchange start and completion signals through their persistent READY words,
+which have the same L1 address on both chips. Each exchange consumes one increment.
+The completion signal flushes the preceding writes on that link. After receiving it,
+the port increments its own chip's completion counter over the local NoC.
+
+Before reusing any pages, workers wait for every incoming link to flush and every
+local port reader to finish its forwarding reads and clear its manifest counters.
+Workers then scan once more and fence their DRAM writes.
 Once all workers have reset the page markers, ports exchange readiness with their
 neighbors and can send the next pass. Readiness and completion use separate
 cumulative counters so a late reader cannot be mistaken for a ready worker.

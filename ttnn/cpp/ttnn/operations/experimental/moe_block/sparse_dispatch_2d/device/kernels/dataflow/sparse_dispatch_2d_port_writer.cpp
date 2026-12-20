@@ -8,22 +8,20 @@
 //  - consumes rows and entries from the reader.
 //  - sends pieces to the peer's L1, then publishes the row's forwarding entries.
 //  - fabric fused write + atomic inc: entry batches into the neighbour ports' manifest rings and ring counters
-//  - start fence: atomic inc on the neighbour's opposite port's READY word, waits for its own READY from it
+//  - start and completion fences on the opposite ports' persistent READY words
 //
 // One fabric connection (its link): the fence with the neighbour, then every row one hop into the same slot of the
 // neighbour's output, and for each the entries the neighbour's ports need (continue / turn + / turn -), batched per
 // stream. A flushed fused write + increment vouches for the rows sent before it on the link.
 //
 // The kernel's order:
-//  1. Start fence: tell the neighbour's opposite port this chip has started the op, wait for the same from it, and take
-//     the word back to zero. The neighbour's earlier ops are then done with the L1 and the xbuf (and the manifest
-//     rings and counters) this sender is about to write.
+//  1. Start fence: exchange one READY signal with the opposite port after the workers initialise their pages.
 //  2. Per group from the reader (cb_wait_front on both CBs): send each row as a fabric write, and after every sent row
 //  `follow` what the neighbour does with it, which `stage`s entries
 //     for its ports; an END entry is staged on every stream that carries it. A staged batch is sent by `send` when it
 //     is full. After the group: wait for the writes to leave the L1 (noc_async_writes_flushed) and pop it.
 //  3. Before blocking on the reader for the next group, send every partial staged batch (`flush_all`).
-//  4. Flush the last group before fencing this link at the peer.
+//  4. Flush the last group and exchange completion fences before signalling local workers.
 //
 // Why:
 //  - Staged entries must not sit while this sender waits for the reader: the neighbour's reader sees an entry only
@@ -204,7 +202,8 @@ void send(const SenderArgs& args, CONN& conn) {
     (void)fabric_set_unicast_route(mhdr, args.dst_chip_id, args.dst_mesh_id);
     cb_reserve_back(cb_stage, 1);
     const uint32_t stage_l1 = get_write_ptr(cb_stage);  // 3 streams x manifest_batch entries
-    // READY is additive. A peer can finish before we consume its start signal.
+    // Consume one signal per fence. A fast peer can send its completion
+    // before we consume its start signal.
     const auto fence = [&]() {
         hdrs[0]->to_noc_unicast_atomic_inc(
             NocUnicastAtomicIncCommandHeader{get_noc_addr(args.ready_x, args.ready_y, ready_addr), 1, true});
@@ -282,11 +281,11 @@ void send(const SenderArgs& args, CONN& conn) {
             cb_pop_front(cb_meta, group);
         }
         stager.flush_all();
-        // One flushed increment per incoming link. The peer opened this connection
-        // only after all its workers initialised their pages and reported readiness.
-        hdrs[0]->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{relay_counter(), 1, true});
-        fabric_mesh::fabric_unicast_noc_unicast_atomic_inc_with_state(&conn, hdrs[0]);
-        noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
+        // Program semaphore addresses can differ between hosts. Fence through
+        // the peer's symmetric READY word, then count its flush on this chip.
+        fence();
+        noc_semaphore_inc(relay_counter(), 1);
+        noc_async_atomic_barrier();
     }
 }
 
