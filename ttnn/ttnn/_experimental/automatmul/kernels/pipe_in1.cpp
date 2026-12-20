@@ -32,6 +32,12 @@
 // row pitch in tiles (Nt), 8 output tile bytes, 9 W (the block's row width in tiles), 10 the bias DFB's id, 11 BIAS_DRAM,
 // 12 bias tile bytes (6-12 used under AMM_PIPE_OUT_IL / AMM_PIPE_BIAS only).
 // AMM_IN0_PACE (host define, GCB7): block b's landing sets the paced gather's semaphore "pace" to b + 1.
+// AMM_PIPE_RKO (host define = the ring's entries past the layer, GCB8, DESIGN.md 2.95 round 3; gather_in0 K order,
+// a ring that holds the layer): tt-metal's gathered K-order consumer (reader_bmm_tile_layout_in1_prefetcher_pipe_metal2,
+// in1_in_ring_order false). Compute walks the layer in ring order (compute.cpp AMM_RKO), so the entries are not
+// consumed in arrival order: every block is published as it lands, then (ring core i > 0) the AMM_PIPE_RKO entries
+// past the layer and the layer's first i again (published without waiting: they are the same ring slots, which
+// compute reaches by coming back round), and the whole layer is handed back once compute is done with it.
 // Runtime varargs: 0 1 = a receiver of the pipes (0: a core outside them, which returns at once), 1 the first output
 // column tile of this core, 2 its real columns (<= W), 3 the output's address, 4 the first page of row 0, 5 the bias's
 // address.
@@ -91,10 +97,38 @@ void kernel_main() {
     // local L1 store, no NoC
     Semaphore<> pace(sem::pace);
 #endif
+#ifdef AMM_PIPE_RKO
+    {
+        const uint32_t ring = get_arg_val<uint32_t>(1) / get_compile_time_arg_val(9);  // (first column / W)
+        for (uint32_t b = 0; b < NB; ++b) {
+            relay.reserve_back(static_cast<uint16_t>(wblk));
+            pipe.wait_front(b + 1);
+#ifdef AMM_PIPE_ZACK
+            DeviceTimestampedData("PZ_LAND", b);
+#endif
+            relay.push_back(static_cast<uint16_t>(wblk));
+        }
+        if (ring > 0) {
+            for (uint32_t b = 0; b < uint32_t(AMM_PIPE_RKO) + ring; ++b) {
+                relay.reserve_back(static_cast<uint16_t>(wblk));
+                relay.push_back(static_cast<uint16_t>(wblk));
+            }
+        }
+        DataflowBuffer out(dfb::out);
+        out.wait_front(out_tiles);
+        pipe.pop_front(NB, noc);  // compute has read the whole layer: hand it back
+#ifdef AMM_PIPE_ZACK
+        DeviceTimestampedData("PZ_ACK", NB - 1);
+#endif
+        (void)acked;
+        noc.async_atomic_barrier();
+        return;
+    }
+#endif
     for (uint32_t b = 0; b < NB; ++b) {
         relay.reserve_back(static_cast<uint16_t>(wblk));
         pipe.wait_front(b + 1 - acked);  // cumulative from the oldest unacked entry
-#ifdef AMM_IN0_PACE
+#if defined(AMM_IN0_PACE) && !defined(AMM_PACE_POST)
         pace.set(b + 1);
 #endif
 #ifdef AMM_PIPE_ZACK  // (GCB6 probe hook PIPE_ZACK: block b landed, timestamped)
@@ -108,6 +142,9 @@ void kernel_main() {
 #endif
             ++acked;
         }
+#if defined(AMM_IN0_PACE) && defined(AMM_PACE_POST)
+        pace.set(b + 1);  // (GCB8 A/B hook PIPE_PACEPOST: the paced gather's count behind the ack, off its path)
+#endif
     }
     if (acked < NB) {
         pipe.pop_front(NB - acked, noc);

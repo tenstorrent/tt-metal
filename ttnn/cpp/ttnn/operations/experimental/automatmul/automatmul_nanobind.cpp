@@ -1273,6 +1273,8 @@ void bind_automatmul(nb::module_& mod) {
             d["mc_hops"] = info.shape.mc_hops;
             d["in0_mcg"] = info.plan.in0_mcg;
             d["in0_gmc"] = info.plan.in0_gmc;
+            d["in0_ring"] = info.plan.in0_ring;
+            d["in1_rko"] = info.plan.in1_rko;
             d["g_link_kb"] = info.shape.g_link_b / 1024.0;
             d["snd_link_kb"] = info.shape.snd_link_b / 1024.0;
             d["dram_spb"] = info.shape.dram_spb;  // GCB7: DRISC senders per bank, receivers of the busiest DRISC,

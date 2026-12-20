@@ -20,6 +20,18 @@
 // stream through the layer instead of loading every ring core at the call's start, when the producer's writes into
 // the same cores restart (§4 GCB7-1). Every shard before j is pushed before read j waits, so a landing that needs
 // compute to drain an earlier block (a short ring) never waits on this kernel.
+// AMM_IN0_NRING (host define, GCB8, DESIGN.md 2.95 round 3): the neighbour ring (tt-metal's ring all-gather,
+// reader_bmm_tile_layout_in0_ring_all_gather). Ring core i holds shard i; at step s (0 .. R - 2) it forwards the shard
+// it holds at that step, (i + s) % R, to ring core i - 1 (one hop for row neighbours, NoC coordinates from the common
+// args) into the same CB slot address there (the in0 CB sits at one L1 address on every ring core), then counts it into
+// that core's semaphore 0 (a program semaphore, 0 at every launch). Step s waits until this core holds s shards from
+// core i + 1. Every core sends one shard at a time and receives one at a time, one hop, in place of R (R - 1) reads
+// across the grid at the call's start. K order: slot k = shard k, the K-order prefix pushed as shards land (ring core
+// i starts once shard 0 is in, R - i steps in); with AMM_IN0_ROT (ring order) slot s = shard (i + s) % R, pushed per
+// step (compute's order). The data then its count on this kernel's NoC and VC (static), the data flushed first (same
+// route and VC: in order); L1 only, nothing read but this core's own shard. AMM_IN0_RPLANT (race hook PIPE_RPLANT=1):
+// forward before landing: no step waits for its count, so shards are forwarded and published before they land (the
+// check must fail).
 // Compile-time args: 0 cb_in0, 1 R, 2 shard bytes, 3 tiles per shard (MR x KB).
 // Runtime args: 0 the activation's L1 address (the same on every shard core), 1 this core's ring index i,
 //               2 .. 2 + 2R: NoC x, y of ring core k (k = 0 .. R - 1), the NoC coordinates of this kernel's NoC
@@ -29,6 +41,9 @@
 #include "api/debug/kernel_profiler.hpp"
 #if defined(AMM_IN0_GMC) || defined(AMM_IN0_PACE)
 #include "api/semaphore.h"
+#endif
+#if defined(AMM_IN0_NRING) && (defined(AMM_IN0_GMC) || defined(AMM_IN0_PACE) || defined(AMM_IN0_KORD))
+#error "gcb_in0: the neighbour ring is its own gather (no GMC, pace or K-order direct reads)"
 #endif
 
 #ifndef IN0_WIN
@@ -51,6 +66,67 @@ void kernel_main() {
     for (uint32_t k = 0; k < R; ++k) {
         landed[k] = false;
     }
+#ifdef AMM_IN0_NRING
+    {
+        static_assert(R >= 2, "gcb_in0: the neighbour ring needs two ring cores");
+        const uint32_t cnt_addr = get_semaphore(0);
+        volatile tt_l1_ptr uint32_t* cnt_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_addr);
+        const uint32_t nb = ring == 0 ? R - 1 : ring - 1;  // the ring core this one forwards to
+        const uint32_t nx = get_common_vararg(2 * nb), ny = get_common_vararg(2 * nb + 1);
+        const uint64_t n_cnt = get_noc_addr(nx, ny, cnt_addr);
+#ifdef AMM_IN0_ROT
+        auto slot = [](uint32_t s, uint32_t) { return s; };
+#else
+        auto slot = [](uint32_t, uint32_t k) { return k; };
+#endif
+        // this core's own shard into its slot (a read of its own L1); it is forwarded from the activation itself
+        noc_async_read(get_noc_addr(get_common_vararg(2 * ring), get_common_vararg(2 * ring + 1), a_addr),
+                       base + slot(0, ring) * shard_bytes, shard_bytes);
+        uint32_t prefix = 0;
+        for (uint32_t s = 0; s < R; ++s) {
+            const uint32_t k = (ring + s) % R;
+#ifdef AMM_IN0_RPLANT
+            (void)cnt_p;
+#else
+            if (s > 0) {
+                while (true) {
+                    invalidate_l1_cache();
+                    if (*cnt_p >= s) {
+                        break;
+                    }
+                }
+            }
+#endif
+            if (s + 1 < R) {  // the next core holds shard k at its step s + 1
+                const uint32_t src = s == 0 ? a_addr : base + slot(s, k) * shard_bytes;
+                const uint64_t dst = get_noc_addr(nx, ny, base + slot(s + 1, k) * shard_bytes);
+                noc_async_write(src, dst, shard_bytes);
+                noc_async_writes_flushed();  // the shard leaves L1 ahead of its count (same NoC, route and VC)
+                noc_semaphore_inc(n_cnt, 1);
+            }
+            if (s == 0) {
+                noc_async_read_barrier();
+            }
+#ifdef AMM_IN0_ROT
+            cb_push_back(cb_in0, shard_tiles);
+#else
+            landed[k] = true;
+            uint32_t p = prefix;
+            while (p < R && landed[p]) {
+                ++p;
+            }
+            if (p > prefix) {
+                cb_push_back(cb_in0, (p - prefix) * shard_tiles);
+                prefix = p;
+            }
+#endif
+        }
+        (void)prefix;
+        noc_async_write_barrier();
+        noc_async_atomic_barrier();
+        return;
+    }
+#endif
 #ifdef AMM_IN0_PACE
     static_assert(AMM_IN0_PACE >= 1, "gcb_in0: the paced gather reads at least one shard ahead");
     Semaphore<> pace(sem::pace);
