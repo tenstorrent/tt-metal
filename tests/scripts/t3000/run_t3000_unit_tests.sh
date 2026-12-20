@@ -9,6 +9,17 @@ if [ -z "${ARCH_NAME}" ]; then
   exit 1
 fi
 
+# Runs a programming example. Exit code 77 means this machine can't run it: count it as skipped.
+run_programming_example() {
+  local rc=0
+  "$@" || rc=$?
+  if [[ $rc -eq 77 ]]; then
+    echo "LOG_METAL: SKIPPED $1"
+    return 0
+  fi
+  return $rc
+}
+
 run_t3000_ttmetal_tests() {
   # Record the start time
   fail=0
@@ -32,10 +43,10 @@ run_t3000_ttmetal_tests() {
   ./build/test/tt_metal/unit_tests_debug_tools --gtest_filter="DPrintMeshFixture.*:MeshWatcherFixture.*-MeshWatcherFixture.TensixTestWatcherSanitizeMulticastSemaphoreInc:DPrintMeshFixture.TensixTestPrintPrependDeviceCoreRisc:DPrintMeshFixture.TensixTestDprintMeshCoordsAllDevicesMapping:DPrintMeshFixture.ActiveEthTestPrint:DPrintMeshFixture.TensixTestPrintMuting:DPrintMeshFixture.TensixTestPrintBuffering" ; fail+=$?
 
   # Programming examples
-  ./build/programming_examples/distributed/distributed_program_dispatch
-  ./build/programming_examples/distributed/distributed_buffer_rw
-  ./build/programming_examples/distributed/distributed_eltwise_add
-  ./build/programming_examples/distributed/distributed_trace_and_events
+  run_programming_example ./build/programming_examples/distributed/distributed_program_dispatch
+  run_programming_example ./build/programming_examples/distributed/distributed_buffer_rw
+  run_programming_example ./build/programming_examples/distributed/distributed_eltwise_add
+  run_programming_example ./build/programming_examples/distributed/distributed_trace_and_events
 
   # Record the end time
   end_time=$(date +%s)
