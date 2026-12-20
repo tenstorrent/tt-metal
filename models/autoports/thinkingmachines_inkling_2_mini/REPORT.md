@@ -1,4 +1,4 @@
-Current item: confirm concurrent outputs against the accepted serving sessions | started 2026-12-20 14:11:39 UTC | next: replay all 139 recorded HTTP turns on the evaluation defaults | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
+Current item: replay 139 recorded SWE replies through the HTTP teacher with evaluation defaults | started 2026-12-20 14:17:04 UTC | next: compare captured logits to the original FP32 prefixes | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2978,3 +2978,9 @@ With `INKLING_B1_TRANSFER_PROBE=1`, the 128/128 rate rose from 76.55 to 83.02 to
 Host sampling covered 0/1016 steps (0.000%).
 
 **FUNCTIONAL** at 128/128. Decode 40.03% of 207.41 t/s, TTFT 7.98× 23.571 ms. FUNCTIONAL needs ≥20.74 t/s and ≤235.71 ms. COMPLETE needs ≥103.70 t/s and ≤47.14 ms. At 512 GB/s the 12.045 ms step reaches 41.63% of the bandwidth bound (5.015 ms). The first-token floor of 54.796 ms is 29.14% of observed TTFT.
+
+The enabled probe passed the full accepted-session comparison. Peak ten requests generating, zero mismatches against the generator, repeats, solo, reused, cold, and 70c002d4a37 HTTP results. Host sampling 0/11,318 control decode steps, 62,807 new prefill positions. Job .247 h including startup, API and speed, integration and guarded host tests .013 h. The primary reported setup retains the schedule used for the long evaluations. The B1 comparison is separate, with a faster single stream, no relief on TTFT and no demonstrated gain at sixteen users.
+
+### HTTP teacher replay with evaluation defaults
+
+Run c7d90386297 with the transfer probe off. Replay every recorded turn from the two original SWE sessions through the dedicated [HTTP teacher](tests/SERVED.md#http-teacher-forcing). Estimate .82 h plus .05 h analysis. Verify the prompt and output IDs, lengths, all 58,152 generated positions and prefix accounting. The accepted baseline at 8a98e57bd17 has different arithmetic. Its divergences are diagnostic. Use the actual CPU references for FP32 agreement. The teacher requires the host sampler to capture the entire vocabulary and feed each fixed next ID. Its throughput is excluded from the speed sweep.
