@@ -84,9 +84,15 @@ void kernel_main() {
     for (uint32_t b = 0; b < NB; ++b) {
         relay.reserve_back(static_cast<uint16_t>(wblk));
         pipe.wait_front(b + 1 - acked);  // cumulative from the oldest unacked entry
+#ifdef AMM_PIPE_ZACK  // (GCB6 probe hook PIPE_ZACK: block b landed, timestamped)
+        DeviceTimestampedData("PZ_LAND", b);
+#endif
         relay.push_back(static_cast<uint16_t>(wblk));
         if (b + 1 - acked >= WIN) {
             pipe.pop_front(1, noc);  // waits for compute to drain it
+#ifdef AMM_PIPE_ZACK  // (block `acked` handed back to the sender, timestamped)
+            DeviceTimestampedData("PZ_ACK", acked);
+#endif
             ++acked;
         }
     }

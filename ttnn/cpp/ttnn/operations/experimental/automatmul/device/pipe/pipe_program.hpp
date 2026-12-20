@@ -56,6 +56,11 @@ struct PipeShape {
     // GCB6 (GCB5-1): worker-sender pipes: the busiest NoC0 link's bytes per K block of the senders' writes (every
     // sender writes one entry to each of its receivers per block, routed on the column model), 0 when not computed
     double snd_link_b = 0;
+    // GCB7 (DESIGN.md 2.95): DRAM-sender pipes: the DRISC sender cores per bank (2: the tensor prefetcher's
+    // receiver-contiguous split, a bank's receivers halved over its two DRISCs; 1: one sender per bank) and the
+    // receivers of the busiest DRISC (it serves them one after another in each round)
+    uint32_t dram_spb = 1;
+    uint32_t dram_nps = 0;
     int32_t force_gmc = -1;
     int32_t force_in0 = -1;
     bool ring_order = false;   // gather_in0 + stream_in1: block b of worker i is K block (i + b) % NB
@@ -96,6 +101,10 @@ struct PipePlan {
     // GCB5: the producer's credit loop per block (ack to the sender, its writes, the credit back), the stream's period
     // per block with the chosen window, cycles at the price clock
     double turn_cyc = 0, period_cyc = 0;
+    // GCB7: DRAM senders split over two DRISCs per bank: one DRISC round of one block per receiver (cycles), and the
+    // blocks per receiver its rounds carry under WIN 1 (as many as its receivers have acked when a round starts)
+    double drisc_round_cyc = 0;
+    uint32_t drisc_b1 = 0;
     double f_ghz = 1.35;
     // us at the price clock: the activation resident on the slowest worker, compute (every block's tile pairs + the
     // final pack and epilogue), the matmul with the weight already in the ring, the consumer's share of the stream
