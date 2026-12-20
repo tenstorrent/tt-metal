@@ -29,14 +29,18 @@ inline void routed_expert_glu_init_constants() {
 // Registers: L0 gate -> gate * y -> out; L1 a -> f, then up; L2 round(a) -> j << 23, then |up|, y; L3 j -> r -> den ->
 // t.
 constexpr uint32_t GLU_REPLAY_START = 0;
-constexpr uint32_t GLU_REPLAY_LEN = 26;
+// APPROX: the reciprocal is SFPARECIP's estimate without the Newton step (2 instructions fewer; a lower-precision
+// option, changes the outputs)
+template <bool APPROX>
+constexpr uint32_t GLU_REPLAY_LEN = APPROX ? 24 : 26;
 
+template <bool APPROX>
 inline void routed_expert_glu_record_slice(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
     constexpr uint dst_tile_size = 64;  // Dst rows per tile (fp32)
     const uint gate_addr = gate_tile_idx * dst_tile_size;
     const uint up_addr = up_tile_idx * dst_tile_size;
     const uint out_addr = out_tile_idx * dst_tile_size;
-    load_replay_buf(GLU_REPLAY_START, GLU_REPLAY_LEN, [gate_addr, up_addr, out_addr] {
+    load_replay_buf(GLU_REPLAY_START, GLU_REPLAY_LEN<APPROX>, [gate_addr, up_addr, out_addr] {
         // g = clamp(gate, -50, 7)
         TT_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, gate_addr);
         TTI_SFPSWAP(0, p_sfpu::LREG12, p_sfpu::LREG0, 9);  // L0 = max(L0, -50)
@@ -64,8 +68,10 @@ inline void routed_expert_glu_record_slice(const uint gate_tile_idx, const uint 
         // y = 1 / den: SFPARECIP's estimate, one Newton step (t = den y - 2, y = -t y)
         TTI_SFPARECIP(0, p_sfpu::LREG3, p_sfpu::LREG2, sfpi::SFPARECIP_MOD1_RECIP);
         TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);  // up + 1
-        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG2, p_sfpu::LREG4, p_sfpu::LREG3, 2);
-        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG2, 1);
+        if constexpr (!APPROX) {
+            TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG2, p_sfpu::LREG4, p_sfpu::LREG3, 2);
+            TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG2, 1);
+        }
         // out = up * (g * y)
         TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
         TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
@@ -103,16 +109,17 @@ inline void routed_expert_glu_init() {
 
 // gate <- act(gate, up) on whole tiles in dest. The C4 wait orders the pack thread's SETC16 of the dest offset before
 // the first SFPLOAD; without it the first loads can read the other half of dest.
+template <bool APPROX = false>
 inline void routed_expert_glu_tile(uint32_t gate, uint32_t up) {
     sfpu::routed_expert_glu_load_constants();
-    sfpu::routed_expert_glu_record_slice(gate, up, gate);
+    sfpu::routed_expert_glu_record_slice<APPROX>(gate, up, gate);
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
     TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
 #pragma GCC unroll 0
     for (int f = 0; f < 4; f++) {
 #pragma GCC unroll 8
         for (int d = 0; d < 8; d++) {
-            TTI_REPLAY(sfpu::GLU_REPLAY_START, sfpu::GLU_REPLAY_LEN, 0, 0);
+            TTI_REPLAY(sfpu::GLU_REPLAY_START, sfpu::GLU_REPLAY_LEN<APPROX>, 0, 0);
         }
         math::inc_dst_addr<8>();
         math::inc_dst_addr<8>();

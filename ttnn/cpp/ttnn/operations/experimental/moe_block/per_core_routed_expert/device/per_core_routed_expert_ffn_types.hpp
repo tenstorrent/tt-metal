@@ -25,11 +25,14 @@ struct PerCoreRoutedExpertFfnParams {
     // allocator's base less L1_RESERVE); at most the pinned budget. It sets the unit size, so the program; checked
     // against the L1 free at every launch. The allocator's live state never enters the plan.
     uint32_t l1_budget = 0;
+    // SwiGluOai only: the activation's reciprocal without its Newton step (the SFPU estimate as is), a lower-precision
+    // option for low-precision configurations; changes the outputs.
+    bool approx_activation = false;
 
     static constexpr auto attribute_names =
-        std::forward_as_tuple("max_rows_per_expert", "activation", "math_fidelity", "l1_budget");
+        std::forward_as_tuple("max_rows_per_expert", "activation", "math_fidelity", "l1_budget", "approx_activation");
     auto attribute_values() const {
-        return std::forward_as_tuple(max_rows_per_expert, activation, math_fidelity, l1_budget);
+        return std::forward_as_tuple(max_rows_per_expert, activation, math_fidelity, l1_budget, approx_activation);
     }
 };
 

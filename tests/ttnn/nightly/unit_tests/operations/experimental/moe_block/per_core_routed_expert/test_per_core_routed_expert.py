@@ -103,6 +103,7 @@ def run_case(
     x_scale=1.0,
     seed=0,
     l1_budget=0,
+    approx_activation=False,
 ):
     """Local expert e is global expert e * global_stride. dense_regions: expert regions packed back to back in
     reverse expert order (offsets from the counts) instead of fixed capacity-sized regions. block: the gate / up block
@@ -151,6 +152,7 @@ def run_case(
         ),
         activation=activation,
         l1_budget=l1_budget,
+        approx_activation=approx_activation,
     )
     y = ttnn.to_torch(y_tt).float().reshape(out_rows, d)
 
@@ -318,3 +320,16 @@ def test_per_core_routed_expert_tail(mesh_device, device_params):
     for e in range(experts):
         valid[e * cap : e * cap + counts[e]] = True
     assert torch.equal(ttnn.to_torch(whole)[valid], ttnn.to_torch(split)[valid])
+
+
+@pytest.mark.parametrize("case", ci_subset(list(CASES), {"uneven_empty", "clamps"}))
+@pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
+def test_per_core_routed_expert_approx(mesh_device, device_params, case):
+    """SwiGLU-OAI with approx_activation (the reciprocal without its Newton step), against the same reference."""
+    experts, d, hidden, tokens, top_k, zipf, extra = CASES[case]
+    kw = dict(experts=experts, d=d, hidden=hidden, tokens=tokens, top_k=top_k, zipf=zipf, activation=ACT.SwiGluOai)
+    exact = run_case(mesh_device, **kw, **extra)
+    approx = run_case(mesh_device, **kw, **extra, approx_activation=True)
+    logger.info(f"{case}: exact PCC {exact[0]:.6f} RMSE/std {exact[1]:.4%}; approx PCC {approx[0]:.6f} RMSE/std {approx[1]:.4%}")
+    assert approx[0] >= PCC_BAR, f"PCC {approx[0]} < {PCC_BAR}"
+    assert approx[1] <= 2 * RMSE_BAR, f"RMSE / std {approx[1]} > {2 * RMSE_BAR}"

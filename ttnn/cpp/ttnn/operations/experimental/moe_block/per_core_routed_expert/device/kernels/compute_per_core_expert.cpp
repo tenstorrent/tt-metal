@@ -43,6 +43,7 @@ constexpr uint32_t NB = get_named_compile_time_arg_val("block_tiles");
 constexpr uint32_t MT = get_named_compile_time_arg_val("unit_tiles");
 constexpr uint32_t DN_CT = get_named_compile_time_arg_val("down_pack_tiles");  // down output tiles per dest acquire
 constexpr auto ACT = static_cast<expert_activation::Kind>(get_named_compile_time_arg_val("expert_activation"));
+constexpr bool GLU_APPROX = get_named_compile_time_arg_val("glu_approx") != 0;  // SwiGluOai: no Newton step
 
 constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("hidden_tiles") / NB;
 constexpr uint32_t GU_WIDTH = 2 * NB;
@@ -55,7 +56,7 @@ constexpr uint32_t P_MAX = MT * DT;
 // dest gate <- act(gate, up), up at gate + 1
 FORCE_INLINE void glu(uint32_t gate) {
     if constexpr (ACT == expert_activation::Kind::SwigluOai) {
-        PACK((ckernel::routed_expert_glu_tile(gate, gate + 1)));
+        PACK((ckernel::routed_expert_glu_tile<GLU_APPROX>(gate, gate + 1)));
     } else {
         expert_activation::tile_pair<ACT>(gate);
     }

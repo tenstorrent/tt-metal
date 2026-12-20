@@ -346,6 +346,11 @@ def test_moe_layer(mesh_device):
         device_topk(moe.moe_mlp, tok.n), dev_idx
     ), "the routing must not depend on the experts' precision"
     check("moe_layer_lp_experts", out_lp, given, pcc=0.999, rmse=0.05, tokens=tok.n)
+    # the low-precision experts with the SwiGLU's exact reciprocal (as before the approximate one), for comparison
+    moe.moe_mlp.expert_approx = False
+    out_lp_exact = tok.to_host(moe(xn, tok.masks))
+    check("moe_layer_lp_experts_exact_recip", out_lp_exact, given, pcc=0.999, rmse=0.05, tokens=tok.n, asserted=False)
+    moe.moe_mlp.expert_approx = True
 
 
 @GALAXY

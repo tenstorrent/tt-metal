@@ -62,6 +62,8 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
             l1_budget (int, optional): L1 bytes per core its circular buffers may take (0: the pinned budget, the L1
                 above the allocator's base less a reserve; at most that). It sets the program; a launch where they do
                 not fit below the live L1 buffers fails. A caller keeping L1 tensors across the call passes less.
+            approx_activation (bool, optional): SwiGluOai only: the activation's reciprocal without its Newton step,
+                for low-precision configurations (default False; changes the outputs).
 
         Returns:
             ttnn.Tensor: ROW_MAJOR bf16 (x_row_index entries, d).
@@ -80,7 +82,8 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("activation") = RoutedExpertActivation::Silu,
         nb::arg("dispatched_buffer_tail") = nb::none(),
-        nb::arg("l1_budget") = 0);
+        nb::arg("l1_budget") = 0,
+        nb::arg("approx_activation") = false);
 
     ttnn::bind_function<"moe_pack_rows", "ttnn.experimental.moe_block.">(
         mod,

@@ -37,6 +37,7 @@ ttnn::Tensor per_core_routed_expert_moe(
     const std::optional<const ttnn::DeviceComputeKernelConfig>& compute_kernel_config = std::nullopt,
     RoutedExpertActivation activation = RoutedExpertActivation::Silu,
     const std::optional<ttnn::Tensor>& dispatched_buffer_tail = std::nullopt,
-    uint32_t l1_budget = 0);
+    uint32_t l1_budget = 0,
+    bool approx_activation = false);
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
