@@ -349,8 +349,7 @@ def calculate_pcc(golden, input):
     if golden_constant:
         return 1.0
 
-    # NaN/Inf lanes are already zeroed, so a plain corrcoef matches a masked one and is
-    # much faster. float64 keeps it as accurate as numpy's.
+    # NaN/Inf lanes are zeroed above; float64 keeps the sums accurate.
     stacked = torch.stack([golden.flatten(), input.flatten()]).to(torch.float64)
     corr = torch.corrcoef(stacked)
     # NaN only if a side's float64 variance is 0 (int64 lanes past 2**53 lose it) or
