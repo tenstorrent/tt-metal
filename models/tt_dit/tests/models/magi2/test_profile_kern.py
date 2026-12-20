@@ -266,3 +266,15 @@ def test_sdpa_bound_step_pcc(mesh_device, low_precision):
         f"SDPA BOUND STEP PCC {tag}: new vs old {pcc(new_a, old):.6f} (max |diff| {(new_a - old).abs().max():.4g}), "
         f"new run-to-run {pcc(new_a, new_b):.6f} (bit-identical {bool(torch.equal(new_a, new_b))})"
     )
+    # each precision's outputs saved; the low-precision run (after the lossless one) compares both of its own with the
+    # lossless new / old (the lossless step as a reference for the low-precision change)
+    out_dir = os.environ.get("MAGI2_OUTPUT", ".")
+    torch.save({"new": new_a, "old": old}, os.path.join(out_dir, f"bound_step_{tag}.pt"))
+    ref_path = os.path.join(out_dir, "bound_step_lossless.pt")
+    if low_precision and os.path.exists(ref_path):
+        ref = torch.load(ref_path)
+        for rk in ("new", "old"):
+            logger.info(
+                f"SDPA BOUND STEP PCC vs lossless {rk}: low_precision new {pcc(new_a, ref[rk]):.6f}, "
+                f"low_precision old {pcc(old, ref[rk]):.6f}"
+            )
