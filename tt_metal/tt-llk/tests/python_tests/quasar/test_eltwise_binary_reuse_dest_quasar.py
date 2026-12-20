@@ -75,10 +75,19 @@ REUSE_DEST_FORMATS = input_output_formats(
 ) + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 
 #: Input formats whose one-step LoFi gate has a measurement behind it, taken on
-#: the emulator with a 16-bit Dest rather than a card and never re-taken by CI.
-#: Treat a failure here as a question for silicon, and widen the set or the Dest
-#: width only after a hardware run.
+#: the emulator rather than a card and never re-taken by CI. Treat a failure
+#: here as a question for silicon, and widen the set only after a hardware run.
 ULP_GATED_INPUT_FORMATS = frozenset({DataFormat.Float16, DataFormat.Float16_b})
+
+#: The (op, reuse type) pairs whose one-step LoFi gate was also measured on a 32-bit
+#: Dest, by test_eltwise_binary_reuse_dest_wide_dest_add_sub_quasar. Any other pair
+#: on a 32-bit Dest keeps the tolerance until a hardware run measures it.
+ULP_GATED_32BIT_DEST_OPS = frozenset(
+    {
+        (MathOperation.Elwadd, EltwiseBinaryReuseDestType.DEST_TO_SRCA),
+        (MathOperation.Elwsub, EltwiseBinaryReuseDestType.DEST_TO_SRCA),
+    }
+)
 
 # 32x32 is the pre-existing shape and the no-regression guard.
 BASELINE_TILE_DIMENSIONS = (32, 32)
@@ -413,14 +422,16 @@ def test_eltwise_binary_reuse_dest_quasar(
     # LoFi runs bit exact here, and the 5% tolerance it replaces would pass a
     # device that zeroed every datum below 0.05. HiFi keeps the tolerance,
     # since its fidelity phases drift tens of steps. A 32-bit Dest feeds the
-    # reused operand back as Tf32, a rounding path the 16-bit Dest budget never
-    # measured, so it keeps the tolerance until a hardware run (see
-    # ULP_GATED_INPUT_FORMATS).
+    # reused operand back as Tf32, so there the gate covers only the pairs
+    # measured that way (see ULP_GATED_32BIT_DEST_OPS).
     max_ulp = (
         1
         if math_fidelity == MathFidelity.LoFi
         and formats.input_format in ULP_GATED_INPUT_FORMATS
-        and dest_acc == DestAccumulation.No
+        and (
+            dest_acc == DestAccumulation.No
+            or (mathop, reuse_dest_type) in ULP_GATED_32BIT_DEST_OPS
+        )
         else None
     )
     if unnarrowed_tensor is not None:
