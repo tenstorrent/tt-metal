@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import dataclass
 from typing import List
 
 import pytest
@@ -50,12 +51,23 @@ from helpers.test_variant_parameters import (
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
+    TemplateParameter,
     generate_input_dim,
 )
 from helpers.tile_constants import FACE_C_DIM, get_tile_params
 from helpers.utils import passed_test, result_tensor
 
 TILE_DIMENSIONS = [32, 32]
+
+
+@dataclass
+class TRANSPOSE_BLOCK(TemplateParameter):
+    """One transpose_block call per DEST section instead of transpose_tile per tile."""
+
+    transpose_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool TRANSPOSE_BLOCK = {str(self.transpose_block).lower()};"
 
 
 def generate_qsr_transpose_dest_combinations(
@@ -204,6 +216,20 @@ ALL_TRANSPOSE_DEST_COMBINATIONS = generate_qsr_transpose_dest_combinations(
 )
 
 
+def _is_block_combination(combo):
+    """transpose_block differs from a transpose_tile loop only on 32-bit Dest (faces on)."""
+    faces = combo[TRANSPOSE_DEST_FLAT_NAMES.index("math_transpose_faces")]
+    return combo[0].input_format.is_32_bit() and faces == Transpose.Yes
+
+
+PERF_TRANSPOSE_DEST_BLOCK_COMBINATIONS = [
+    combo for combo in PERF_TRANSPOSE_DEST_COMBINATIONS if _is_block_combination(combo)
+]
+ALL_TRANSPOSE_DEST_BLOCK_COMBINATIONS = [
+    combo for combo in ALL_TRANSPOSE_DEST_COMBINATIONS if _is_block_combination(combo)
+]
+
+
 def run_transpose_dest(
     formats,
     dest_acc,
@@ -215,6 +241,7 @@ def run_transpose_dest(
     *,
     is_perf=False,
     perf_report=None,
+    transpose_block=False,
 ):
     data_copy_type = DataCopyType.A2D
     tile_rows, tile_cols = TILE_DIMENSIONS
@@ -320,6 +347,7 @@ def run_transpose_dest(
             ),
             DEST_SYNC(dest_sync),
             MATH_TRANSPOSE_FACES(math_transpose_faces),
+            TRANSPOSE_BLOCK(transpose_block),
         ],
         "runtimes": [
             generate_input_dim(input_dimensions, input_dimensions),
@@ -439,4 +467,72 @@ def test_transpose_dest_int_quasar(
         input_dimensions,
         run_types,
         loop_factor,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        TRANSPOSE_DEST_FLAT_NAMES,
+        [
+            combo
+            for combo in ALL_TRANSPOSE_DEST_BLOCK_COMBINATIONS
+            if not combo[0].input_format.is_integer()
+        ],
+    ),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_transpose_dest_block_float_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+):
+    run_transpose_dest(
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+        transpose_block=True,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        TRANSPOSE_DEST_FLAT_NAMES,
+        [
+            combo
+            for combo in ALL_TRANSPOSE_DEST_BLOCK_COMBINATIONS
+            if combo[0].input_format.is_integer()
+        ],
+    ),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_transpose_dest_block_int_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+):
+    run_transpose_dest(
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+        transpose_block=True,
     )
