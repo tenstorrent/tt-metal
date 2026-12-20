@@ -339,6 +339,7 @@ Commands:
     $EVALS_WORK/venvs/swe/bin/python -I evals/prep_data.py --only bbeh       # once: fetch, verify (git blob sha1), convert (~10 s)
     python3 evals/run_eval.py bbeh --endpoint http://127.0.0.1:8000/v1       # 460 (20 per task) [--per-task N] [--concurrency 16]
     python3 evals/run_eval.py bbeh-mini --endpoint ...                        # the official BBEH Mini (460)
+    python3 evals/bbeh.py --mini --mini-per-task 6 --endpoint ... --out DIR  # first 6 of each task of the Mini (138)
     python3 evals/run_eval.py bbeh-full --endpoint ...                        # all 4520 (~2 days; not planned)
     bash evals/tests/run_qa_mock_tests.sh                                     # includes BBEH unit + mock end-to-end
 
@@ -349,3 +350,7 @@ with short judgement tasks (NYCC, causal understanding, hyperbaton); assume **~1
 tokens = **4.8 h ideal at 290 tok/s aggregate (3.5-7 h), about 5-5.5 h wall** with the tail. `--per-task 10` (230):
 about half. Replace the estimate with the measured `completion_tokens` (the running mean after the first ~50 replies
 is a good guide; `result.json` `completion_tokens`).
+
+Measured (release 9e3b32d36df, 12-20): **mean 19.6K tokens per reply** (median 18.5K, p90 35.3K, 7 of 138 capped at
+65,536), ~270 tok/s aggregate at 16 running: the full Mini is ~9.5-10 h, not 5. The run was cut to the first 6 of
+each task (`--mini-per-task 6`, 138 replies, 2.4 h + the first 1.2 h of the full run, whose replies it reused).
