@@ -27,5 +27,5 @@ void kernel_main() {
     constexpr auto out =
         output(cb_encoded, ReservePolicy::PerBlockSize, PushPolicy::PerBlockSize, DataFormatReconfig::Disabled);
     compute_kernel_lib::copy<in, out>(
-        IterationShape::tiles(waves * pieces * piece_tiles).block_size(piece_tiles), src, dst);
+        IterationShape::tiles(total_waves * pieces * piece_tiles).block_size(piece_tiles), src, dst);
 }

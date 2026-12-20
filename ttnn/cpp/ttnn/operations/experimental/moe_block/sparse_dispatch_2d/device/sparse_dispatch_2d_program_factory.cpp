@@ -133,7 +133,7 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
     const uint32_t row_bytes = input_buf->aligned_page_size();
     const uint32_t packed_bytes = out_buf->aligned_page_size();
     const uint32_t plan_bytes = plan_buf->aligned_page_size();
-    const auto rows = wire::rows_per_pass(N, S - args.row_offset);
+    const auto rows = wire::rows_per_pass(N, S);
     const auto ml = manifest_layout(topo.R, topo.C, topo.wrap_x, topo.wrap_y, rows);
     const uint32_t ring_offs = lay::pack_ring_offsets(ml.ring1_offset, ml.ring2_offset);
     const auto virt = [&](const CoreCoord& c) { return mesh->worker_core_from_logical_core(c); };
@@ -207,7 +207,6 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
         {names::kMeshRows, topo.R},
         {names::kMeshColumns, topo.C},
         {names::kRowsPerChip, S},
-        {names::kRowOffset, args.row_offset},
         {names::kRowBytes, row_bytes},
         {names::kPayloadBytes, static_cast<uint32_t>(payload)},
         {names::kWorkerX, static_cast<uint32_t>(origin.x)},

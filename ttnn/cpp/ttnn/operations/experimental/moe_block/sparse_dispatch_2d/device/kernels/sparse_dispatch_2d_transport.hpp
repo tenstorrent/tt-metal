@@ -21,8 +21,9 @@ namespace codec = lay::codec;
 constexpr auto packet = codec::packet_plan(
     get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowBytes),
     get_named_compile_time_arg_val(sparse_dispatch_2d_names::kPayloadBytes));
-constexpr uint32_t row_offset = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowOffset);
-constexpr uint32_t pass_rows = codec::rows_per_pass(R * C, S - row_offset);
+constexpr uint32_t pass_rows = codec::rows_per_pass(R * C, S);
+constexpr uint32_t passes = (S + pass_rows - 1) / pass_rows;
+constexpr uint32_t total_waves = (S + relay::kWorkers - 1) / relay::kWorkers;
 constexpr auto geometry = codec::plan(R * C, pass_rows, packet);
 constexpr uint32_t waves = geometry.waves;
 constexpr uint32_t pieces = geometry.pieces;

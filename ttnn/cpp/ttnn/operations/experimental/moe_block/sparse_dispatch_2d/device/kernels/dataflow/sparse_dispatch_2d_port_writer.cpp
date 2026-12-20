@@ -202,10 +202,8 @@ void send(const SenderArgs& args, CONN& conn) {
     }
     volatile tt_l1_ptr PACKET_HEADER_TYPE* mhdr = PacketHeaderPool::allocate_header();
     (void)fabric_set_unicast_route(mhdr, args.dst_chip_id, args.dst_mesh_id);
-    // Delay the peer handshake until all receive slots have been initialised.
-    do {
-        noc_async_read(relay_counter(), get_semaphore(relay_read_sem), sizeof(uint32_t));
-    } while (poll_counter() < relay::kWorkers);
+    cb_reserve_back(cb_stage, 1);
+    const uint32_t stage_l1 = get_write_ptr(cb_stage);  // 3 streams x manifest_batch entries
     // READY is additive. A peer can finish before we consume its start signal.
     const auto fence = [&]() {
         hdrs[0]->to_noc_unicast_atomic_inc(
@@ -216,76 +214,80 @@ void send(const SenderArgs& args, CONN& conn) {
         noc_semaphore_inc(get_noc_addr(ready_addr), 0u - 1u);
         noc_async_atomic_barrier();
     };
-    fence();
-    conn.setup_stateful_send_cmd_bufs();
-    cb_reserve_back(cb_stage, 1);
-    const uint32_t stage_l1 = get_write_ptr(cb_stage);  // 3 streams x manifest_batch entries
-    ManifestStager<CONN, manifest_batch> stager{conn, mhdr, args, stage_l1};
-    const Neighbour neighbour{axis_x, args.neighbour_row, args.neighbour_col};
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+        // Delay the peer handshake until all receive slots have been initialised.
+        do {
+            noc_async_read(ready_counter(), get_semaphore(relay_read_sem), sizeof(uint32_t));
+        } while (poll_counter() < (pass + 1) * relay::kWorkers);
+        fence();
+        conn.setup_stateful_send_cmd_bufs();
+        ManifestStager<CONN, manifest_batch> stager{conn, mhdr, args, stage_l1};
+        const Neighbour neighbour{axis_x, args.neighbour_row, args.neighbour_col};
 
-    bool done = false;
-    while (!done) {
-        if (!cb_pages_available_at_front(cb_meta, group)) {
-            stager.flush_all();  // about to wait: nothing may sit staged
-        }
-        cb_wait_front(cb_meta, group);
-        cb_wait_front(cb_rows, group);
-        invalidate_l1_cache();
-        volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_meta));
-        const uint32_t rows_l1 = get_read_ptr(cb_rows);
-        uint32_t used = 0;  // (headers of this group's packets, one or two packets per row)
-        for (uint32_t i = 0; i < group; ++i) {
-            const uint32_t w0 = meta[i * META_WORDS];
-            const uint32_t m = meta[i * META_WORDS + 1];
-            if (w0 & END) {
-                const uint32_t phase = lay::kPhase.get(w0);
-                if (phase == lay::final_phase(hops)) {
-                    done = true;
+        bool done = false;
+        while (!done) {
+            if (!cb_pages_available_at_front(cb_meta, group)) {
+                stager.flush_all();  // about to wait: nothing may sit staged
+            }
+            cb_wait_front(cb_meta, group);
+            cb_wait_front(cb_rows, group);
+            invalidate_l1_cache();
+            volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_meta));
+            const uint32_t rows_l1 = get_read_ptr(cb_rows);
+            uint32_t used = 0;  // (headers of this group's packets, one or two packets per row)
+            for (uint32_t i = 0; i < group; ++i) {
+                const uint32_t w0 = meta[i * META_WORDS];
+                const uint32_t m = meta[i * META_WORDS + 1];
+                if (w0 & END) {
+                    const uint32_t phase = lay::kPhase.get(w0);
+                    if (phase == lay::final_phase(hops)) {
+                        done = true;
+                        continue;
+                    }
+                    // Flush each marker immediately, even if the next group is ready.
+                    const bool turn = phase == lay::turn_phase(hops);
+                    for (uint32_t stream = turn ? lay::kTurnPlus : lay::kStraight;
+                         stream < (turn ? lay::kStreamCount : lay::kTurnPlus);
+                         ++stream) {
+                        if (args.stream_on[stream]) {
+                            stager.stage(stream, w0, 0);
+                            stager.send(stream);
+                        }
+                    }
                     continue;
                 }
-                // Flush each marker immediately, even if the next group is ready.
-                const bool turn = phase == lay::turn_phase(hops);
-                for (uint32_t stream = turn ? lay::kTurnPlus : lay::kStraight;
-                     stream < (turn ? lay::kStreamCount : lay::kTurnPlus);
-                     ++stream) {
-                    if (args.stream_on[stream]) {
-                        stager.stage(stream, w0, 0);
-                        stager.send(stream);
-                    }
+                if (w0 & SKIP) {
+                    continue;
                 }
-                continue;
-            }
-            if (w0 & SKIP) {
-                continue;
-            }
-            volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[i];
-            const uint32_t slot = lay::kSlot.get(w0);
-            const uint32_t src = rows_l1 + i * packed_bytes;
-            for (uint32_t p = 0; p < pieces; ++p) {
-                if constexpr (pieces > 1) {
-                    if (used == group) {
-                        noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
-                        used = 0;
+                volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[i];
+                const uint32_t slot = lay::kSlot.get(w0);
+                const uint32_t src = rows_l1 + i * packed_bytes;
+                for (uint32_t p = 0; p < pieces; ++p) {
+                    if constexpr (pieces > 1) {
+                        if (used == group) {
+                            noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
+                            used = 0;
+                        }
+                        hdr = hdrs[used++];
                     }
-                    hdr = hdrs[used++];
+                    const uint64_t dst = packet_address(args.man_addr, slot, false, p, pass * pass_rows);
+                    hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, wire);
+                    conn.wait_for_empty_write_slot();
+                    conn.send_current_slot_stateful_non_blocking(src + p * wire, wire, reinterpret_cast<uint32_t>(hdr));
                 }
-                const uint64_t dst = packet_address(args.man_addr, slot, false, p);
-                hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, wire);
-                conn.wait_for_empty_write_slot();
-                conn.send_current_slot_stateful_non_blocking(src + p * wire, wire, reinterpret_cast<uint32_t>(hdr));
+                follow(stager, neighbour, w0, m);
             }
-            follow(stager, neighbour, w0, m);
+            noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
+            cb_pop_front(cb_rows, group);
+            cb_pop_front(cb_meta, group);
         }
+        stager.flush_all();
+        // One flushed increment per incoming link. The peer opened this connection
+        // only after all its workers initialised their pages and reported readiness.
+        hdrs[0]->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{relay_counter(), 1, true});
+        fabric_mesh::fabric_unicast_noc_unicast_atomic_inc_with_state(&conn, hdrs[0]);
         noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
-        cb_pop_front(cb_rows, group);
-        cb_pop_front(cb_meta, group);
     }
-    stager.flush_all();
-    // One flushed increment per incoming link. The peer opened this connection
-    // only after all its workers initialised their pages and reported readiness.
-    hdrs[0]->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{relay_counter(), 1, true});
-    fabric_mesh::fabric_unicast_noc_unicast_atomic_inc_with_state(&conn, hdrs[0]);
-    noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
 }
 
 }  // namespace sparse_dispatch

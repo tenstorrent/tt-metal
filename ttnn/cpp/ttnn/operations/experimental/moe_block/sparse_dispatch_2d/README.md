@@ -157,12 +157,13 @@ The host checks the worker grid, virtual coordinates and arena capacity. Each wa
 covers up to 64 owner rows. All 64 workers publish readiness, including idle workers in
 the last wave. Every port waits for that wave's counter before reading its packed pages.
 
-Each worker tracks one landing page per source chip per wave. A launch can use at most
-16 wave counters and 160 landing pages per worker. On 8×4 this allows five waves, or
-320 rows per chip. A 20,480-token GLM forward has 640 rows per chip, so dispatch runs
-twice. The first launch drains its writes before the second reuses the same L1 pages.
-Both launches use the original route indices and write to disjoint slots of one packed
-DRAM tensor. Only the L1 page indices and wave counters start over.
+Dispatch runs in one device launch. Each worker can track 16 wave counters and
+160 landing pages, with one page per source chip per wave. On 8×4, 32 source chips
+leave room for five waves of 64 rows each. A 20,480-token GLM forward has 640 rows
+per chip. The kernels process rows 0–319, then reuse the same L1 pages for rows
+320–639. The fabric connections stay open and the route plan is read once.
+Both passes use the original route indices and write to disjoint slots of one
+packed DRAM tensor. A short final pass encodes only the waves it needs.
 
 Only the packed pages need to stay live for forwarding. Each worker reuses up to two
 BF16 input pieces, so it can read the next piece while the packer converts the current one.
@@ -176,8 +177,12 @@ clears the sign of a zero magnitude, so a valid mantissa cannot equal `0x80`.
 Once all four words have changed, the piece is ready because
 [Blackhole orders each stream](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/NoC/Ordering.md).
 Ports can forward from L1 while workers write packed rows to DRAM. The last increment on each link
-requests a fabric flush. After all links and workers signal, workers scan once more, drain
-the queue and fence their DRAM writes.
+requests a fabric flush. Before reusing any pages, workers wait for every incoming
+link to flush and every local port reader to finish its forwarding reads and clear
+its manifest counters. Workers then scan once more and fence their DRAM writes.
+Once all workers have reset the page markers, ports exchange readiness with their
+neighbors and can send the next pass. Readiness and completion use separate
+cumulative counters so a late reader cannot be mistaken for a ready worker.
 
 ### State and caching
 

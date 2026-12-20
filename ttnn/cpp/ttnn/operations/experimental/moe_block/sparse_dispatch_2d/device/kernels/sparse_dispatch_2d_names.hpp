@@ -11,7 +11,6 @@ namespace sparse_dispatch_2d_names {
 inline constexpr const char* kMeshRows = "mesh_rows";
 inline constexpr const char* kMeshColumns = "mesh_columns";
 inline constexpr const char* kRowsPerChip = "rows_per_chip";
-inline constexpr const char* kRowOffset = "row_offset";
 inline constexpr const char* kPayloadBytes = "payload_bytes";
 inline constexpr const char* kWorkerX = "worker_x";
 inline constexpr const char* kWorkerY = "worker_y";

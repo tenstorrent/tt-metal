@@ -132,7 +132,7 @@ constexpr bool valid_packet_boundaries() {
 static_assert(valid_packet_boundaries());
 
 // Each wave needs one landing page per source chip on every worker.
-// Reuse the arena across launches without changing global slot numbers.
+// Reuse the arena across passes without changing global slot numbers.
 constexpr uint32_t rows_per_pass(uint32_t chips, uint32_t remaining) {
     const uint32_t waves = kMaxPages / chips;
     const uint32_t capacity = (waves < kMaxWaves ? waves : kMaxWaves) * relay::kWorkers;
