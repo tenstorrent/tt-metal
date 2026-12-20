@@ -1172,6 +1172,7 @@ class Conv1dViaConv3d(Module):
         # Channel-TP: gather C_in to full, then column-parallel emits this chip's C_out slice.
         x_BTC = gather_channel_to_full(self.ccl_manager, x_BTC, self.parallel_config)
         weight, weight_lo, bias, conv_config, out_channels = self._conv_args()
+        padding = self.internal_padding
 
         if self.parallel_config is not None and self.parallel_config.factor > 1:
             x_BTC = _t_neighbor_pad(
@@ -1191,6 +1192,9 @@ class Conv1dViaConv3d(Module):
                 device=self.mesh_device,
             )
             x_BTC = ttnn.concat([zero_pad, x_BTC], dim=1)
+        elif self.halo_padding_mode == "replicate" and padding[0] > 0:
+            x_BTC = _replicate_pad_t(x_BTC, padding[0], padding[0], self.mesh_device)
+            padding = (0, 0, 0)
 
         x_5d = ttnn.reshape(x_BTC, (x_BTC.shape[0], x_BTC.shape[1], 1, 1, x_BTC.shape[2]))
 
@@ -1204,7 +1208,7 @@ class Conv1dViaConv3d(Module):
             output_channels=out_channels,
             kernel_size=self.kernel_size,
             stride=self.stride,
-            padding=self.internal_padding,
+            padding=padding,
             dilation=(self.dilation, 1, 1),
             padding_mode="zeros",
             dtype=self.dtype,

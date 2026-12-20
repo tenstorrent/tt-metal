@@ -1,14 +1,25 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""CPU checks: the packed conv matches the unpacked op."""
+"""CPU checks for packed convolutions and resampling."""
 
 import math
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from models.tt_dit.layers.audio_pack import conv1d_same, downsample2x_ref, kaiser_taps, packed_weight, upsample2x_ref
+import ttnn
+from models.tt_dit.layers import audio_ops
+from models.tt_dit.layers.audio_pack import (
+    PackedResample,
+    conv1d_same,
+    downsample2x_ref,
+    kaiser_taps,
+    packed_weight,
+    upsample2x_ref,
+)
+from models.tt_dit.parallel.config import ParallelFactor
 
 BANDS = [(8, 4), (16, 2)]
 
@@ -83,6 +94,33 @@ def test_packed_downsample_matches_interior(channels, pack):
     assert out.shape == ref.shape
     edge = pack * (wp.shape[-1] // 2 + 1)
     assert torch.allclose(out[..., edge:-edge], ref[..., edge:-edge], atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize(("k_in", "k_out", "up"), [(4, 8, True), (8, 4, False)])
+def test_unsharded_packed_resample_replicates_edge_rows(monkeypatch, k_in, k_out, up):
+    monkeypatch.setattr(audio_ops, "get_conv3d_config", Mock())
+    monkeypatch.setattr(audio_ops.Conv1dViaConv3d, "_alloc_weight_bias", Mock())
+    conv_args = Mock(return_value=(None, None, None, None, 8 * k_out))
+    monkeypatch.setattr(audio_ops.Conv1dViaConv3d, "_conv_args", conv_args)
+    monkeypatch.setattr(ttnn, "init_device_compute_kernel_config", Mock())
+    monkeypatch.setattr(ttnn, "ROW_MAJOR_LAYOUT", torch.strided)
+    monkeypatch.setattr(ttnn, "reshape", torch.reshape)
+    monkeypatch.setattr(ttnn, "concat", torch.cat)
+    monkeypatch.setattr(ttnn, "slice", lambda x, starts, ends: x[:, starts[1] : ends[1], :])
+    conv = Mock(side_effect=lambda **kwargs: kwargs["input_tensor"])
+    monkeypatch.setattr(audio_ops, "conv3d_maybe_split", conv)
+
+    resample = PackedResample(
+        8, k_in=k_in, k_out=k_out, up=up, mesh_device=Mock(), parallel_config=ParallelFactor(1, 0)
+    )
+    x = torch.arange(8 * k_in * 5, dtype=torch.float32).reshape(1, 5, 8 * k_in)
+    resample(x)
+
+    args = conv.call_args.kwargs
+    assert args["padding"] == (0, 0, 0)
+    pad = resample.q_half
+    expected = F.pad(x.transpose(1, 2), (pad, pad), mode="replicate").transpose(1, 2)
+    torch.testing.assert_close(args["input_tensor"][:, :, 0, 0, :], expected)
 
 
 @pytest.mark.parametrize(("channels", "pack"), BANDS)
