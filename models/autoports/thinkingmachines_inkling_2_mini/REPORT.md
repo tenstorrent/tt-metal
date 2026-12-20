@@ -1,4 +1,4 @@
-Current item: GraphWalks depths four through ten and release checks | started 2026-12-20 10:25:52 UTC | next: check the four ARC tails against FP32 | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: finish GraphWalks depths eight through ten | started 2026-12-20 11:37:20 UTC | next: compare captured ARC tails to FP32 then run the lower effort control | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -121,24 +121,24 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 10:25:52 UTC
+## Run cost at 2026-12-20 11:37:20 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,401.3048 API-equivalent · 2,631,938,410 tokens
+$1,401.6001 API-equivalent · 2,632,427,634 tokens
 
-43.0560 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+44.2471 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2616092305 | 2595208286 | 0 | 4861386 | 2620953691 | 1399.6109 | 148.3443 |
+| gpt-6.3-astra | 2616579946 | 2595691079 | 0 | 4862969 | 2621442915 | 1399.9061 | 149.5354 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2627015001 | 2605847411 | 0 | 4923409 | 2631938410 | 1401.3048 | 43.0560 |
+| Total (elapsed) | 2627502642 | 2606330204 | 0 | 4924992 | 2632427634 | 1401.6001 | 44.2471 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1118943214 | 1110575435 | 0 | 1885521 | 1120828735 | 586.5932 | 43.0560 |
+| main | 1119430855 | 1111058228 | 0 | 1887104 | 1121317959 | 586.8885 | 44.2471 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -148,7 +148,7 @@ $1,401.3048 API-equivalent · 2,631,938,410 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2627015001 | 2605847411 | 0 | 4923409 | 2631938410 | 1401.3048 | 43.0560 |
+| Total (elapsed) | 2627502642 | 2606330204 | 0 | 4924992 | 2632427634 | 1401.6001 | 44.2471 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -623,8 +623,9 @@ $1,401.3048 API-equivalent · 2,631,938,410 tokens
 | measure MRCR and stage an isolated W2 accumulation probe | 1052748 | 1039017 | 0 | 3512 | 1056260 | 0.6659 | 0.6983 |
 | triage MRCR v2 source occurrences and measure the last four histories | 269824 | 268582 | 0 | 503 | 270327 | 0.1375 | 1.1645 |
 | measure the twelve GraphWalks BFS requests | 596289 | 582870 | 0 | 1959 | 598248 | 0.4189 | 0.0174 |
-| measure GraphWalks and make all CPU validation reproducible | 1038033 | 1024657 | 0 | 2708 | 1040741 | 0.6252 | 0.8116 |
-| Total (elapsed) | 2627015001 | 2605847411 | 0 | 4923409 | 2631938410 | 1401.3048 | 43.0560 |
+| measure GraphWalks and make all CPU validation reproducible | 1038033 | 1024657 | 0 | 2708 | 1040741 | 0.6252 | 0.8118 |
+| GraphWalks depths four through ten and release checks | 487641 | 482793 | 0 | 1583 | 489224 | 0.2952 | 1.1909 |
+| Total (elapsed) | 2627502642 | 2606330204 | 0 | 4924992 | 2632427634 | 1401.6001 | 44.2471 |
 
 <!-- /measured-costs -->
 
@@ -2776,3 +2777,9 @@ Elapsed 1.92756 h vs 1.5–2.4 h estimated. Serial requests, 3,488,884 input tok
 Expose the same guarded host validation used throughout development, including free functions and the mock streaming evaluator. Estimate .05 h. Restrict documentation to actual entry points, remove superseded pre-run statements in the evaluation guide and check relative Markdown references.
 
 The guarded CPU entry point passed all 160 tests in 3.311 s, .02 h including preparation and commit. Local Markdown path and section checks passed. Four of twelve GraphWalks requests complete. The two shallowest answers were exact. The depth-three reply stopped with the final marker and a partial list, the first depth-four reply stopped before any answer. Zero credit in both cases. Estimate .08 h release review, including scope, serving recommendations and unresolved criteria.
+
+Release review and link checks .04 agent h. The launch guide now uses the single guarded CPU suite command. The pre-run comparison of checkout and plugin revisions found no port changes elsewhere.
+
+#### GraphWalks BFS at 6fa2f94e6cf
+
+Eight of twelve requests complete. At row 101 the visible final line ended after 99 commas, with an opening bracket and no closing bracket. No salvage or normalization. At row 150 the answer had the expected marker and list syntax but only one predicted node and zero matching nodes out of 783. Of the other six, rows 124 and 152 returned both expected sets exactly and four returned no visible answer.
