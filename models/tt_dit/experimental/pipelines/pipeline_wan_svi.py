@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Literal, Optional, Union
+from weakref import ref
 
 import torch
 from diffusers.schedulers import FlowMatchEulerDiscreteScheduler, UniPCMultistepScheduler
@@ -74,8 +75,7 @@ class WanPipelineSVI(WanPipelineI2VLora):
         self._regime: Regime = regime
         self._num_motion_latent = int(num_motion_latent)
         self._num_overlap_frame = int(num_overlap_frame)
-        # Lives for the duration of one generate_long_video call; cleared in
-        # that method's finally block.
+        # Cleared when generate_long_video finishes.
         self._anchor_latents_cache: Optional[tuple] = None
 
         lora_high, lora_low, scheduler = self._configure_regime(
@@ -193,10 +193,10 @@ class WanPipelineSVI(WanPipelineI2VLora):
         # Cache the encoded anchor + mask across clips; the encoder is the
         # dominant non-DiT cost per clip (~3-8s on BH 2x4) and the result is
         # invariant under (anchor, H, W, T, dtype).
-        cache_key = (id(anchor_pil), height, width, num_frames, num_channels_latents, dtype)
+        cache_key = (height, width, num_frames, num_channels_latents, dtype)
         cached = self._anchor_latents_cache
-        if cached is not None and cached[0] == cache_key:
-            tt_y_template = cached[1]
+        if cached is not None and cached[0]() is anchor_pil and cached[1] == cache_key:
+            tt_y_template = cached[2]
             latents, _ = WanPipeline.prepare_latents(
                 self,
                 batch_size=batch_size,
@@ -220,7 +220,7 @@ class WanPipelineSVI(WanPipelineI2VLora):
                 device=device,
             )
             # Cloned because the motion-latent splice below mutates tt_y in place.
-            self._anchor_latents_cache = (cache_key, tt_y.clone())
+            self._anchor_latents_cache = (ref(anchor_pil), cache_key, tt_y.clone())
 
         # tt_y layout: (B, 4 mask channels + 16 image-latent channels, T_lat, H_lat, W_lat).
         t_lat = tt_y.shape[2]
