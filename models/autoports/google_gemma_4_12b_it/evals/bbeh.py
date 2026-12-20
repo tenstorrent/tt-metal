@@ -100,6 +100,17 @@ def select(rows: list[dict], per_task: int, seed: int) -> list[dict]:
     return out
 
 
+def first_per_task(rows: list[dict], n: int) -> list[dict]:
+    """The first n rows of every task, in the given order (a stratified cut of the Mini that a time budget allows)."""
+    seen = defaultdict(int)
+    out = []
+    for r in rows:
+        seen[r["task"]] += 1
+        if seen[r["task"]] <= n:
+            out.append(r)
+    return out
+
+
 # --------------------------------------------------------------------------------------------- official grader
 # Verbatim port of google-deepmind/bbeh @ 80d12ca9 bbeh/evaluate.py (2-space indent -> 4; the syntax tree of each
 # function equals the official one: tests/test_bbeh.py). The module-level example prints are the unit tests' cases.
@@ -310,6 +321,9 @@ def main(argv=None):
     qa_runner.add_common_args(ap)
     ap.add_argument("--per-task", type=int, default=20, help="examples per task (0 = all 4520); default 20 = 460")
     ap.add_argument("--mini", action="store_true", help="the official BBEH Mini (460) instead of a seeded subset")
+    ap.add_argument(
+        "--mini-per-task", type=int, default=0, help="with --mini: only the first N of each task (Mini order, by idx)"
+    )
     ap.add_argument("--seed", type=int, default=20261219)
     ap.add_argument("--bootstrap", type=int, default=2000, help="resamples for the harmonic-mean interval")
     ap.add_argument("--data-dir", default=str(DATA_DIR))
@@ -318,6 +332,8 @@ def main(argv=None):
         rows = load("mini", Path(args.data_dir))
         order = {t: i for i, t in enumerate(TASKS)}
         rows = sorted(rows, key=lambda r: (order[r["task"]], r["idx"]))
+        if args.mini_per_task > 0:
+            rows = first_per_task(rows, args.mini_per_task)
     else:
         rows = select(load("bbeh", Path(args.data_dir)), args.per_task, args.seed)
     if args.limit:
@@ -340,7 +356,7 @@ def main(argv=None):
     res["dataset"] = {"repo": "https://github.com/google-deepmind/bbeh", "revision": REVISION}
     res["subset"] = {
         "mini": args.mini,
-        "per_task": None if args.mini else args.per_task,
+        "per_task": (args.mini_per_task or None) if args.mini else args.per_task,
         "seed": args.seed,
         "ids": [it["id"] for it in items],
     }

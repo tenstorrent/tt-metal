@@ -183,3 +183,9 @@ def test_scan_bbeh_no_prefix(tmp_path):
     rows = {r["id"]: r["flags"] for r in scan.scan_gpqa(tmp_path, "bbeh")}
     assert rows["a#0"] == [] and rows["b#0"] == ["no_answer_prefix"] and "capped" in rows["c#0"]
     assert "no_answer_prefix" not in rows["c#0"]
+
+
+def test_first_per_task_keeps_order_and_caps_each_task():
+    rows = [{"task": t, "idx": i} for t in ("a", "b") for i in range(5)] + [{"task": "c", "idx": 0}]
+    out = bbeh.first_per_task(rows, 2)
+    assert [(r["task"], r["idx"]) for r in out] == [("a", 0), ("a", 1), ("b", 0), ("b", 1), ("c", 0)]
