@@ -1015,3 +1015,40 @@ Setup: root 8aff7cec027, `QWEN4_DECODE_BUCKETS=1,32`, concurrency 2. Run dir: ev
   B=1 headline KL 0.0379 vs 0.0423, p95 0.115 vs 0.124, top-1 95.1% vs 94.4%; B=32 pooled (39,360 positions) KL 0.0275 vs
   0.0285, p95 0.0743 vs 0.0749, top-1 95.95% vs 95.94%; no slot out of bounds. STATIC=1 is not worse.
 - The long evals (gpqa198, deepswe113 incl. its resume) ran / run with MOE_RT_STATIC=0 (one setup for all 113 tasks).
+
+### 7.18 deepswe113 on 9374bd2b5c1 (ds113 + ds113b resume)
+- Root / env / buckets as 7.15 (MOE_RT_STATIC=0, frozen snapshot), concurrency 5, card sampling, harness defaults (as
+  deepswe-short), runs/deepswe113_9374bd2b5c1. Job 1 07:05:02-19:05:02Z (12 h timeout, 80 done, 5 cut mid-flight and rerun from
+  scratch, their containers removed); gap 25.5 min (API job, 7.17); job 2 (resume) 19:30:31Z-00:58:26Z (5.47 h, 33 tasks).
+  Harness wall 17.47 h, end to end 17.89 h. Each job ran its own pre-checks (L1 margin 15.7 KB, 128/128, parity 0).
+- **Resolved 50.4% (57/113), 95% Wilson 41.4-59.5** (card 61.8, setup differences in evals/README). By language: go 20/34,
+  python 18/34, typescript 17/35, javascript 1/5, rust 1/5. Exits: 99 Submitted, 14 TimeExceeded (2 of them pass), 0 infra,
+  0 context-cap rejections (max context of any call 188,502 < 262,144).
+- Fetched-fix audit (all 57 passed trajectories): no git fetch/pull/clone, curl or wget; github.com hits are Go import paths and
+  module cache paths; `pip install ruff` (tool) and `pip install -e . --no-deps` (the task's own /app) are local. Five tasks ran
+  `git log --all`; numba's image carries remote refs, its agent searched origin/main for the feature and found nothing (rc 1) and
+  wrote its own fix. **Audited score = raw score, 57/113.** scan_replies "loop" flags (3 replies: clack, katex, testem) are long
+  planning replies with coherent endings, not loops.
+- Serving, both jobs: 6.35M output tokens (101 tok/s over the harness wall); prompt 457.2M tokens, 416.2M (91.0%) from the prefix
+  cache; prefill 41.1M new tokens in 31,522 s (8.76 h, 50% of the wall, 1,305 tok/s); 7 preemptions, recompute negligible
+  (vLLM uncached prompt tokens = adapter prefill tokens within 0.1M); decode 1,537,278 steps, host-sampled 0.
+- TimeExceeded (90-min agent limit), all cut while still editing / testing (last calls checked for the first 11): server wait /
+  agent wall 68-100% (median 98%), max context 78-172K, 46-98K output tokens each. These reflect serving speed at concurrency 5
+  (shared batch at 80-170K context plus prefill of the other agents), not loops: a difference vs the card's setup.
+
+| task | calls | output tok | max ctx | server share | result |
+|---|---|---|---|---|---|
+| effect-sse-httpapi-streaming | 146 | 90,407 | 155,263 | 94% | fail |
+| eicrud-keyset-pagination-cursor | 128 | 51,833 | 103,429 | 68% | fail |
+| ink-grid-box-layout | 71 | 81,546 | 112,401 | 92% | fail |
+| katex-multicolumn-array-spans | 54 | 89,123 | 132,761 | 100% | fail |
+| kcp-go-multiplexed-kcp-streams | 59 | 56,816 | 77,795 | 84% | fail |
+| kea-atomic-signal-selectors | 51 | 76,328 | 108,557 | 96% | pass |
+| koota-pair-relation-tracking | 77 | 76,323 | 124,448 | 100% | fail |
+| koota-query-predicates | 50 | 71,012 | 107,793 | 100% | fail |
+| opa-template-string-reconstruction | 129 | 69,482 | 115,851 | 99% | fail |
+| optique-conditional-option-dependencies | 87 | 70,792 | 121,748 | 99% | fail |
+| oxvg-structural-selector-preservation | 114 | 69,078 | 126,147 | 98% | fail |
+| scriggo-method-declarations | 115 | 98,328 | 171,812 | 100% | fail |
+| skrub-duration-encoding | 63 | 46,210 | 85,414 | 77% | fail |
+| sqlfmt-create-table-ddl-formatting | 62 | 88,096 | 126,259 | 99% | pass |
