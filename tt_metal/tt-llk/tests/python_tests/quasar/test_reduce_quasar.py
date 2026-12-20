@@ -46,7 +46,7 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.reduce_perf_matrix import reduce_to_one_modes
 from helpers.stimuli_config import StimuliConfig
-from helpers.stimuli_generator import generate_stimuli
+from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_variant_parameters import (
     DENSE_TILES,
     DEST_SYNC,
@@ -82,6 +82,11 @@ POOL_TYPES = [ReducePool.Max, ReducePool.Sum, ReducePool.Average]
 
 # Per-tile SrcA scales: distinct magnitudes make a re-read SrcA tile miss the golden
 DISTINCT_TILE_SCALES = torch.tensor([1.0, 1.25, 1.5, 1.75])
+
+# The MxFp8P default stimuli are signed with std ~22, so Sum lanes cancel to small totals from
+# large face partials, and the partials' bf16 rounding (golden vs Dest) exceeds the tolerance.
+# MX inputs take the positive range the other float rows get by default.
+MX_REDUCE_SPEC = StimuliSpec.uniform(low=0.1, high=1.1)
 
 # Int8 data accumulates in an Int32 Dest. An Int8 output only holds a max without overflow.
 INT_REDUCE_FORMATS = [
@@ -232,6 +237,7 @@ def test_reduce_quasar(
         input_dimensions_A=input_dimensions,
         stimuli_format_B=formats.input_format,
         input_dimensions_B=tile_dimensions,
+        spec_A=MX_REDUCE_SPEC if formats.input_format.is_mx_format() else None,
         tile_dimensions=tile_dimensions,
     )
     assert (

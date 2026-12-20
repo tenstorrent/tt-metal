@@ -535,7 +535,8 @@ def quasar_mx_smoke(
     MxFp8P is the other exception, in the matmul, eltwise binary and reduce families
     only (@ref quasar_bfp8_analog). It is the Quasar porting analog of Bfp8_b, the
     operand format production models run these ops on, so those sweeps carry it as a
-    regular row that pairs with the WH/BH Bfp8_b rows.
+    regular row covering the same workload as the WH/BH Bfp8_b rows. The formats differ,
+    so compare_test_and_perf.py does not pair the rows.
 
     Parameters:
     input_format (DataFormat): MX format to feed from L1, or the L1 input paired with
@@ -553,7 +554,8 @@ def quasar_bfp8_analog() -> List[InputOutputFormat]:
     The MxFp8P -> Float16_b row of a Quasar matmul, eltwise binary or reduce sweep.
 
     Quasar has no Bfp8_b. MxFp8P is its porting analog, so this row stands in for the
-    production Bfp8_b math rows and pairs with the WH/BH Bfp8_b rows of the same op.
+    production Bfp8_b math rows and covers the same workload as the WH/BH Bfp8_b rows of
+    the same op.
     It sits beside the @ref quasar_mx_smoke pair, not in place of it.
 
     Returns:
