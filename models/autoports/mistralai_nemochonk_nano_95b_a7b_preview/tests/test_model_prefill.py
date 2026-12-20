@@ -50,7 +50,9 @@ def main():
         m.allocate_caches(num_kv_blocks=64, block_size=128)
         print(f"DRAM free/chip after caches {dram_free_bytes(mesh) / 2**30:.2f} GiB", flush=True)
         t = tok()
-        ids = torch.tensor(t.encode(TEXT, bos=True, eos=False))
+        # NEMO_REPEAT=n: the text n times (n=28 gives ~3.6K tokens: past the 2048-key top-k, so the prefill selection runs;
+        # the slot holds 32 pages of 128 = 4096 tokens)
+        ids = torch.tensor(t.encode(TEXT * int(os.environ.get("NEMO_REPEAT", "1")), bos=True, eos=False))[:4000]
         T = len(ids)
         pt = torch.arange(32, dtype=torch.int32)
         pt1 = torch.arange(32, 64, dtype=torch.int32)
