@@ -56,7 +56,7 @@ class FlashInput:
                 raise ValueError(f"Expected uint32 row-major input of width {width}")
             if tensor.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
                 raise ValueError("Flash input requires interleaved DRAM buffers")
-        groups = ttnn.all_gather(ids, dim=0, cluster_axis=0, topology=ttnn.Topology.Ring, num_links=1)
+        groups = ttnn.all_gather(ids, dim=0, cluster_axis=0)
         tensors = [groups, metadata, self.history, self.tokens, self.positions, self.preceding]
         core = ttnn.CoreCoord(0, 0)
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
