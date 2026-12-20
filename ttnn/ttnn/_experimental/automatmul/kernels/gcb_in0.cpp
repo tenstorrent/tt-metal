@@ -32,6 +32,11 @@
 // route and VC: in order); L1 only, nothing read but this core's own shard. AMM_IN0_RPLANT (race hook PIPE_RPLANT=1):
 // forward before landing: no step waits for its count, so shards are forwarded and published before they land (the
 // check must fail).
+// AMM_IN0_AVO (host define, GCB10, DESIGN.md 2.95 round 5; K order, with the neighbour ring or the direct reads):
+// availability order's activation (compute.cpp AMM_AVO): the shards sit in K order (slot k = shard k, as K order) and
+// each is pushed as it lands, in this core's ring order (its own first, as AMM_IN0_ROT), so one gather serves a core
+// that computes in ring order and one that computes in K order (compute waits for shard k's landing position). No
+// AMM_IN0_ROT / GMC / PACE / KORD with it.
 // Compile-time args: 0 cb_in0, 1 R, 2 shard bytes, 3 tiles per shard (MR x KB).
 // Runtime args: 0 the activation's L1 address (the same on every shard core), 1 this core's ring index i,
 //               2 .. 2 + 2R: NoC x, y of ring core k (k = 0 .. R - 1), the NoC coordinates of this kernel's NoC
@@ -44,6 +49,13 @@
 #endif
 #if defined(AMM_IN0_NRING) && (defined(AMM_IN0_GMC) || defined(AMM_IN0_PACE) || defined(AMM_IN0_KORD))
 #error "gcb_in0: the neighbour ring is its own gather (no GMC, pace or K-order direct reads)"
+#endif
+#if defined(AMM_IN0_AVO) && (defined(AMM_IN0_ROT) || defined(AMM_IN0_GMC) || defined(AMM_IN0_PACE) || defined(AMM_IN0_KORD))
+#error "gcb_in0: availability order keeps K-order slots pushed in ring order (no ROT, GMC, pace or K-order reads)"
+#endif
+// AMM_IN0_AVO: K-order slots (as K order) pushed per landing (as ring order)
+#if defined(AMM_IN0_ROT) || defined(AMM_IN0_AVO)
+#define AMM_IN0_PUSH_EACH 1
 #endif
 
 #ifndef IN0_WIN
@@ -74,7 +86,7 @@ void kernel_main() {
         const uint32_t nb = ring == 0 ? R - 1 : ring - 1;  // the ring core this one forwards to
         const uint32_t nx = get_common_vararg(2 * nb), ny = get_common_vararg(2 * nb + 1);
         const uint64_t n_cnt = get_noc_addr(nx, ny, cnt_addr);
-#ifdef AMM_IN0_ROT
+#if defined(AMM_IN0_ROT)
         auto slot = [](uint32_t s, uint32_t) { return s; };
 #else
         auto slot = [](uint32_t, uint32_t k) { return k; };
@@ -107,7 +119,7 @@ void kernel_main() {
             if (s == 0) {
                 noc_async_read_barrier();
             }
-#ifdef AMM_IN0_ROT
+#ifdef AMM_IN0_PUSH_EACH
             cb_push_back(cb_in0, shard_tiles);
 #else
             landed[k] = true;
@@ -254,7 +266,7 @@ void kernel_main() {
     uint32_t prefix = 0;  // blocks pushed (K order)
     for (uint32_t j = 0; j < R; ++j) {
         noc_async_read_barrier_with_trid((j % WIN) + 1);
-#ifdef AMM_IN0_ROT
+#ifdef AMM_IN0_PUSH_EACH
         if (j + WIN < R) {
             issue(j + WIN);
         }

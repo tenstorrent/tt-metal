@@ -277,6 +277,37 @@ PipePlan plan_pipe(const PipeShape& s) {
                 res_cyc = std::max(rt + comp, g_ring + c_block) + pack;
             }
         }
+        // GCB10 (DESIGN.md 2.95 round 5): availability order (gather_in0 K order over a ring that holds the layer, an
+        // unspilled output block, no padded K). The producer delivers a layer either before the call (its sender's
+        // layer-end barrier released early in the previous call and it read and wrote the next layer meanwhile) or
+        // during it (the critical sender: its barrier released at the previous call's end, so this layer streams). Each
+        // core looks once at its pipe when it starts: a landed layer is consumed in ring order (its own shard first: no
+        // gather wait, so every such core finishes, and releases its sender's barrier, one resident matmul after the
+        // start), a streaming one in K order (after the last landing one block of compute, where ring order would
+        // compute ring index + 1 blocks). Per core it is the earlier of the two orders' ends for the layer it gets, so
+        // it is taken wherever it applies; its resident term (a landed layer, ring order) is priced here, the stream
+        // term is K order's (stream_from, unchanged). The gather: the shards land in ring order into K-order slots,
+        // either by the direct reads (rd: ring order's resident, the R reads at once) or by the neighbour ring (ring
+        // order's resident behind R - 1 one-hop steps); the earlier resident matmul, ties to the direct reads.
+        // Not priced: when the released senders read their next layer against the critical sender's reads (the
+        // dram_prefetcher's sender contention, Galaxy 298616: section 4 GCB10-1).
+        if (!s.ring_order && s.R >= 2 && s.ring_blocks >= s.NB && p.spill == 0 && s.KV == s.NB * s.KB &&
+            p.in1_rko == 0 && s.force_avo != 0 && s.force_ring != 1 && s.force_gmc != 1 && s.force_pace <= 0) {
+            const double pkts_r = std::ceil(shard_b / noc::PKT_MAX);
+            const double step_r = shard_b / noc::LINK_B + pkts_r + noc::lat_oneway(1.0) + noc::C_ATOM_ISS +
+                                  cost::C::C_CRED_SEEN;
+            const double g_ring = rt + double(s.R - 1) * step_r;
+            const double res_ring = std::max(rt + comp, g_ring + c_block) + pack;
+            const double res_dir = rt + std::max(step + comp, g_all + c_block) + pack;
+            const bool ring = s.force_avog >= 0 ? s.force_avog == 1 : res_ring < res_dir;
+            p.in1_avo = 1;
+            p.avo_mode = s.force_avo >= 2 ? uint32_t(s.force_avo - 1) : 0u;
+            p.in0_ring = ring ? 1u : 0u;
+            p.in0_gmc = 0;
+            p.in0_pace = 0;
+            in0_cyc = ring ? g_ring : rt + g_all;
+            res_cyc = ring ? res_ring : res_dir;
+        }
     } else if (s.in0_stream) {
         // GCB4 streamed activation (M x K over L1): every worker reads all NB blocks itself, one at a time into a
         // two-block ring, at its NIU's rate (MODE 1: a read per tile; MODE 0: a read per (block, row, shard run));

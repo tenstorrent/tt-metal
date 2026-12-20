@@ -41,6 +41,14 @@
 // ring-order shards): it steps over the layer's first `ring` blocks (waits for and pops them unread), and after K block
 // NB - 1 over the AMM_RKO entries past the layer, which brings the relay back round to K block 0 (pipe_in1.cpp
 // AMM_PIPE_RKO publishes both spans again). As tt-metal's bmm_large_block_zm_fused_bias_activation_gathered.
+// AMM_AVO (host define = the pipe ring's entries past the layer, GCB10, DESIGN.md 2.95 round 5; pipe programs, SPILL 0,
+// no AMM_KV): availability order. pipe_in1.cpp AMM_PIPE_AVO picks this core's order at its start and passes it in the
+// 1-entry DFB "ord" (1 ring order, 2 K order), read once on the unpacker and handed to math / pack (read_tile_value's
+// mailboxes). Ring order walks the relay as AMM_RKO; K order as the default loop. The activation shards sit in K order
+// (slot k = shard k) and land in ring order from this core's own (gcb_in0.cpp AMM_IN0_AVO, either gather): K block k is
+// the ((k - ring) mod NB)-th to land, so its wait counts that many blocks, in either order. AMM_AVO_APLANT (race hook
+// PIPE_AVOPLANT=a): the wait counts K block k's K-order position instead (k + 1 blocks): a shard that lands later in
+// ring order is read before it lands (the check must fail).
 // AMM_PIPE (host define, GCB3, DESIGN.md 2.74): a Metal 2.0 program whose weight arrives over a PrefetcherPipe: in1 is
 // the pipe's relay DFB (accessor "in1"), whose TRISC-side pointers must be aligned to the pipe's durable cursor by
 // constructing it once before use (DataflowBuffer(dfb::in1)); every DFB id equals its CB index ct arg (checked).
@@ -204,9 +212,20 @@ inline void body() {
 #else
     constexpr uint32_t wslot = wblk;
 #endif
-#ifdef AMM_RKO
-    static_assert(SPILL == 0 && !W_RES, "AMM_RKO: an unspilled output block over the pipe's relay");
+#if defined(AMM_RKO) || defined(AMM_AVO)
+    static_assert(SPILL == 0 && !W_RES, "AMM_RKO / AMM_AVO: an unspilled output block over the pipe's relay");
+#ifdef AMM_AVO
+#if defined(AMM_RKO) || defined(AMM_KV)
+#error "AMM_AVO: no AMM_RKO (it is the ring order's own form) and no padded K"
+#endif
+    static_assert(A_RES, "AMM_AVO: the resident activation (gather_in0)");
+    constexpr uint32_t RKO_PAST = AMM_AVO;
+    const uint32_t ring_i = get_arg_val<uint32_t>(4);
+    uint32_t rko_ring = 0;  // (this core's order: set from the "ord" word after the startup)
+#else
+    constexpr uint32_t RKO_PAST = AMM_RKO;
     const uint32_t rko_ring = get_arg_val<uint32_t>(4);
+#endif
     auto rko_skip = [&](uint32_t n) {  // step over n published blocks (pops them unread)
         for (uint32_t j = 0; j < n; ++j) {
             cb_wait_front(cb_in1, wslot);
@@ -234,14 +253,34 @@ inline void body() {
         if constexpr (FAST) {
             MATH((amm::row_mop_init<MATH_FIDELITY, true>(W)));
         }
+#ifdef AMM_AVO
+        {
+            constexpr uint32_t cb_ord = uint32_t(dfb::ord);
+            cb_wait_front(cb_ord, 1);
+            rko_ring = read_tile_value(cb_ord, 0, 0) == 1u ? ring_i : 0u;  // (every thread: the unpacker's mailboxes)
+            cb_pop_front(cb_ord, 1);
+        }
+#endif
         tile_regs_acquire();
-#ifdef AMM_RKO
+#if defined(AMM_RKO) || defined(AMM_AVO)
         rko_skip(rko_ring);  // to this core's own K block
 #endif
         for (uint32_t b = 0; b < NB; ++b) {
+#ifdef AMM_AVO
+            const uint32_t kb = (b + rko_ring) % NB;  // the K block (ring order: this core's own first)
+#ifdef AMM_AVO_APLANT
+            const uint32_t a_wait = (kb + 1) * ablk;
+#else
+            const uint32_t a_wait = (((kb + NB - ring_i) % NB) + 1) * ablk;  // it lands after this many (ring order)
+#endif
+            const uint32_t i0 = kb * ablk;
+#else
+            const uint32_t a_wait = A_RES ? (b + 1) * ablk : ablk;
+            const uint32_t i0 = A_RES ? b * ablk : 0;
+#endif
 #ifdef AMM_NO_BLKZONE  // (GCB6 profiling hook PIPE_NOBLKZ: no per-block zones, the kernels' spans comparable)
             cb_wait_front(cb_in1, W_RES ? (b + 1) * wblk : wslot);
-            cb_wait_front(cb_in0, A_RES ? (b + 1) * ablk : ablk);
+            cb_wait_front(cb_in0, a_wait);
 #else
             {
                 DeviceZoneScopedN("C_W1");
@@ -249,10 +288,9 @@ inline void body() {
             }
             {
                 DeviceZoneScopedN("C_W0");
-                cb_wait_front(cb_in0, A_RES ? (b + 1) * ablk : ablk);
+                cb_wait_front(cb_in0, a_wait);
             }
 #endif
-            const uint32_t i0 = A_RES ? b * ablk : 0;
             const uint32_t i1 = W_RES ? b * wblk : 0;
             const uint32_t nk = nk_of(b);
 #ifdef AMM_PIPE_PLANT
@@ -298,9 +336,9 @@ inline void body() {
             if constexpr (!A_RES) {
                 cb_pop_front(cb_in0, ablk);
             }
-#ifdef AMM_RKO
+#if defined(AMM_RKO) || defined(AMM_AVO)
             if (rko_ring > 0 && (b + rko_ring) % NB == NB - 1) {
-                rko_skip(AMM_RKO);  // past the ring's entries beyond the layer, back round to K block 0
+                rko_skip(RKO_PAST);  // past the ring's entries beyond the layer, back round to K block 0
             }
 #endif
         }

@@ -65,6 +65,10 @@ struct PipeShape {
     int32_t force_pace = -1;  // GCB7: the A/B hook PIPE_PACE (-1 by price, 0 never, N > 0 forced with P = N)
     int32_t force_ring = -1;  // GCB8: the A/B hook PIPE_RING (-1 by price, 0 never, 1 the neighbour ring forced)
     int32_t force_rko = -1;   // GCB8: the A/B hook PIPE_RKO (1: K-order arrival computed in ring order, over the ring)
+    // GCB10: the A/B hooks PIPE_AVO (-1 by price, 0 never: the head's K order, 1 forced where it applies, 2 / 3 forced with
+    // every core in ring / K order) and PIPE_AVOG (-1 by price, 0 the direct reads, 1 the neighbour ring)
+    int32_t force_avo = -1;
+    int32_t force_avog = -1;
     int32_t force_in0 = -1;
     bool ring_order = false;   // gather_in0 + stream_in1: block b of worker i is K block (i + b) % NB
     bool dram_sender = false;  // the pipes' senders are DRAM cores (the tensor prefetcher)
@@ -108,6 +112,12 @@ struct PipePlan {
     // consumer: compute steps over the blocks it does not need yet, the layer is handed back at the end; compute.cpp
     // AMM_RKO, pipe_in1.cpp AMM_PIPE_RKO), with the ring-order neighbour ring
     uint32_t in1_rko = 0;
+    // GCB10 (DESIGN.md 2.95 round 5): gather_in0 K order over a ring that holds the layer, availability order: each core
+    // looks once at its pipe when it starts and consumes in ring order if the layer has already landed (its own block
+    // first, the layer handed back at the end: as in1_rko), else in K order (one block of tail after the last landing);
+    // the activation in K-order slots, landing in ring order (either gather: in0_ring); avo_mode 0 by availability,
+    // 1 / 2 every core in ring / K order (the A/B hook)
+    uint32_t in1_avo = 0, avo_mode = 0;
     // GCB6: activation block 0 on every worker (cycles from the kernels' start): it gates compute's first block and so
     // the pipe's first ack (the stream starts at the later of it and the first entry)
     double t_a0_cyc = 0;

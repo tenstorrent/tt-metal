@@ -116,6 +116,10 @@ uint32_t tl_id(const PipeParams& a) {
 // GCB4 transpose_a: the raw (as-stored) activation DFB, declared last
 uint32_t raw_id(const PipeParams& a) { return tl_id(a) + (a.shape.untilize ? 1u : 0u); }
 
+// GCB10 availability order: pipe_in1's one-word choice of order for compute (a 1-entry DFB), declared after the others
+uint32_t ord_id(const PipeParams& a) { return raw_id(a) + (a.shape.in0_tr ? 1u : 0u); }
+constexpr uint32_t kOrdBytes = 16;  // one L1-aligned word slot
+
 uint32_t relay_tiles(const PipeParams& a) {
     const uint32_t entry = a.shape.KB * a.shape.W * a.shape.w_tb;
     const uint32_t ring = a.prefetcher_pipes.front()->ring_size();
@@ -294,6 +298,13 @@ ProgramDescriptor build_descriptor(
         d.format_descriptors.push_back(cbfmt(raw_id(attrs), a_fmt, s.a_tb));
         pd.cbs.push_back(std::move(d));
     }
+    if (p.in1_avo) {  // GCB10: the order word (pipe_in1 -> compute)
+        CBDescriptor d;
+        d.total_size = kOrdBytes;
+        d.core_ranges = wk;
+        d.format_descriptors.push_back(cbfmt(ord_id(attrs), tt::DataFormat::UInt32, kOrdBytes));
+        pd.cbs.push_back(std::move(d));
+    }
     // race / A-B hooks: PIPE_SWAP=1 puts the activation reads on NoC0 and the pipe consumer on NoC1 (each RISC on its
     // own NoC); PIPE_PLANT=1 plants the race the relay handshake prevents (compute.cpp AMM_PIPE_PLANT: each block handed
     // back before the unpacker reads it)
@@ -314,6 +325,9 @@ ProgramDescriptor build_descriptor(
         if (s.ring_order || p.in1_rko) {  // (GCB8 RKO: the ring-order shards over a K-order weight)
             k0.defines.emplace_back("AMM_IN0_ROT", "1");
         }
+        if (p.in1_avo) {  // GCB10: K-order slots, each shard pushed as it lands (ring order)
+            k0.defines.emplace_back("AMM_IN0_AVO", "1");
+        }
         if (p.in0_ring) {  // GCB8: the neighbour ring (either order)
             k0.defines.emplace_back("AMM_IN0_NRING", "1");
             if (debug::get("PIPE_RPLANT") == std::optional<std::string>("1")) {
@@ -324,7 +338,7 @@ ProgramDescriptor build_descriptor(
             if (debug::get("PIPE_MCPLANT") == std::optional<std::string>("1")) {
                 k0.defines.emplace_back("AMM_IN0_MCPLANT", "8000");  // GCB6 race hook (the check must fail)
             }
-        } else if (!s.ring_order && debug::get("PIPE_GKORD") == std::optional<std::string>("1")) {
+        } else if (!s.ring_order && !p.in1_avo && debug::get("PIPE_GKORD") == std::optional<std::string>("1")) {
             k0.defines.emplace_back("AMM_IN0_KORD", "1");  // GCB6 A/B hook: the K-order gather reads shard 0 first
         }
         if (p.in0_pace) {  // GCB7: the paced gather (ring order direct, or GMC's sender), behind pipe_in1's landings
@@ -392,7 +406,25 @@ ProgramDescriptor build_descriptor(
     if (p.in1_rko) {  // GCB8: the layer published in arrival order, then the ring's rest and this core's wrap
         k1.defines.emplace_back("AMM_PIPE_RKO", std::to_string(s.ring_blocks - s.NB));
     }
-    if (s.form == PipeForm::Gather && !s.ring_order && !p.in1_rko) {
+    if (p.in1_avo) {  // GCB10: availability order (the ring's entries past the layer; the A/B hook's forced order)
+        k1.defines.emplace_back("AMM_PIPE_AVO", std::to_string(s.ring_blocks - s.NB));
+        if (p.avo_mode != 0) {
+            k1.defines.emplace_back("AMM_AVO_MODE", std::to_string(p.avo_mode));
+        }
+        // GCB10 race hooks PIPE_AVOPLANT=w (every core in ring order, each block published before its landing) / a (the
+        // activation's waits at K-order positions): the race check must fail with either
+        if (const auto pl = debug::get("PIPE_AVOPLANT"); pl.has_value()) {
+            if (*pl == "w") {
+                if (p.avo_mode != 1) {
+                    refuse("PIPE_AVOPLANT=w needs PIPE_AVO=ring");
+                }
+                k1.defines.emplace_back("AMM_AVO_WPLANT", "1");
+            } else if (*pl != "a") {
+                refuse("PIPE_AVOPLANT is w or a");
+            }
+        }
+    }
+    if (s.form == PipeForm::Gather && !s.ring_order && !p.in1_rko && !p.in1_avo) {
         // GCB9 A/B hooks PIPE_HOLD=h / PIPE_HOLDR=h (timing only): the layer's last ack held h cycles per ring position
         if (const auto hd = debug::get("PIPE_HOLD"); hd.has_value()) {
             k1.defines.emplace_back("AMM_PIPE_HOLD", *hd);
@@ -428,7 +460,7 @@ ProgramDescriptor build_descriptor(
                             cb_recv};
     for (uint32_t i = 0; i < s.R; ++i) {
         ck.runtime_args.emplace_back(attrs.workers[i],
-                                     std::vector<uint32_t>{1u, 0u, 0u, 0u, (s.ring_order || p.in1_rko) ? i : 0u});
+                                     std::vector<uint32_t>{1u, 0u, 0u, 0u, (s.ring_order || p.in1_rko || p.in1_avo) ? i : 0u});
     }
     // (GCB8 A/B hook PIPE_FASTMM=0: matmul_block instead of the row loop, as tt-metal's compute)
     ck.defines = debug::get("PIPE_FASTMM") == std::optional<std::string>("0") ? hw::Defines{} : hw::fast_mm_defines(32);
@@ -457,6 +489,12 @@ ProgramDescriptor build_descriptor(
     }
     if (p.in1_rko) {
         ck.defines.emplace_back("AMM_RKO", std::to_string(s.ring_blocks - s.NB));
+    }
+    if (p.in1_avo) {
+        ck.defines.emplace_back("AMM_AVO", std::to_string(s.ring_blocks - s.NB));
+        if (debug::get("PIPE_AVOPLANT") == std::optional<std::string>("a")) {
+            ck.defines.emplace_back("AMM_AVO_APLANT", "1");
+        }
     }
     if (s.KV < s.NB * s.KB) {
         ck.defines.emplace_back("AMM_KV", std::to_string(s.KV));
@@ -564,9 +602,10 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
         const auto& f = c.format_descriptors.front();
         const uint32_t id = f.buffer_index;
         DataflowBufferSpec d{
-            .unique_id = DFBSpecName{(s.untilize && id == tl_id(attrs))  ? "tl"
-                                     : (s.in0_tr && id == raw_id(attrs)) ? "in0r"
-                                                                         : kDfbName[id]},
+            .unique_id = DFBSpecName{(attrs.plan.in1_avo && id == ord_id(attrs)) ? "ord"
+                                     : (s.untilize && id == tl_id(attrs))        ? "tl"
+                                     : (s.in0_tr && id == raw_id(attrs))         ? "in0r"
+                                                                                 : kDfbName[id]},
             .entry_size = f.page_size,
             .num_entries = c.total_size / f.page_size,
             .data_format_metadata = f.data_format,
@@ -630,6 +669,10 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
                 ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"bias"}, .accessor_name = "bias",
                                                      .endpoint_type = DFBEndpointType::PRODUCER});
             }
+            if (attrs.plan.in1_avo) {
+                ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"ord"}, .accessor_name = "ord",
+                                                     .endpoint_type = DFBEndpointType::PRODUCER});
+            }
         } else {
             const auto& cc = std::get<ComputeConfigDescriptor>(k.config);
             ComputeHardwareConfig hwc;
@@ -658,6 +701,10 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
                                           .endpoint_type = DFBEndpointType::PRODUCER}};
             if (s.bias) {
                 ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"bias"}, .accessor_name = "bias",
+                                                     .endpoint_type = DFBEndpointType::CONSUMER});
+            }
+            if (attrs.plan.in1_avo) {
+                ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"ord"}, .accessor_name = "ord",
                                                      .endpoint_type = DFBEndpointType::CONSUMER});
             }
             if (s.in0_tr) {  // GCB4 transpose_a: compute reads the raw blocks and produces / consumes the in0 ring
@@ -1100,6 +1147,18 @@ Tensor pipe_matmul(
         }
         s.force_rko = *m == "1" ? 1 : 0;  // (gather_in0 K order over a ring that holds the layer, SPILL 0; else ignored)
     }
+    if (const auto m = debug::get("PIPE_AVO"); m.has_value()) {  // GCB10 A/B hook: availability order
+        s.force_avo = *m == "0" ? 0 : *m == "1" ? 1 : *m == "ring" ? 2 : *m == "k" ? 3 : -2;
+        if (s.force_avo == -2) {
+            refuse("PIPE_AVO is 0 (never), 1 (where it applies), ring or k (every core in that order)");
+        }
+    }
+    if (const auto m = debug::get("PIPE_AVOG"); m.has_value()) {  // GCB10 A/B hook: availability order's gather
+        if (*m != "0" && *m != "1") {
+            refuse("PIPE_AVOG is 0 (the direct reads) or 1 (the neighbour ring)");
+        }
+        s.force_avog = *m == "1" ? 1 : 0;
+    }
     if (const auto m = debug::get("PIPE_GMC"); m.has_value()) {  // GCB6 A/B hook: gather_in0 K order's multicast
         s.force_gmc = *m == "1" ? 1 : 0;
     }
@@ -1180,7 +1239,8 @@ Tensor pipe_matmul(
                        uint64_t(s.in0_tr), uint64_t(s.rpb), uint64_t(attrs.plan.in0_direct), uint64_t(s.n_rects), uint64_t(attrs.plan.in0_win),
                        uint64_t(attrs.plan.in0_mcg), uint64_t(s.mc_hops),
                        uint64_t(attrs.plan.in0_gmc), uint64_t(s.snd_link_b), uint64_t(s.dram_spb), uint64_t(s.dram_nps), uint64_t(attrs.plan.in0_pace),
-                       uint64_t(attrs.plan.in0_ring), uint64_t(attrs.plan.in1_rko)}) {
+                       uint64_t(attrs.plan.in0_ring), uint64_t(attrs.plan.in1_rko), uint64_t(attrs.plan.in1_avo),
+                       uint64_t(attrs.plan.avo_mode)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {

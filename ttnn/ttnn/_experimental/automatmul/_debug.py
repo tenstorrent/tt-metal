@@ -233,6 +233,13 @@ ones this package applies (the ops' arguments):
                       DRAM sender's turn; profiling only)
   PIPE_NOBLKZ=1       C++ (GCB6): the pipe programs' compute without its per-block profiler zones (C_W0 / C_W1), so a
                       profiled run's kernel spans compare with tt-metal's (profiling only)
+  PIPE_AVO=0|1|ring|k C++ (GCB10, DESIGN.md 2.95 round 5): gather_in0 K order's availability order: 0 never (K order, the
+                      head's form), 1 where it applies, ring / k every core in that order (the A/B; default by price)
+  PIPE_AVOG=0|1       C++ (GCB10): availability order's activation gather: 0 the direct reads, 1 the neighbour ring
+                      (default by price)
+  PIPE_AVOPLANT=w|a   C++ (GCB10): availability order's planted races (the race test must fail with them; never for use):
+                      w (with PIPE_AVO=ring) each weight block published before it lands; a the activation's waits at
+                      K-order positions
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)
@@ -255,7 +262,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
-                   "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_RING", "PIPE_RPLANT", "PIPE_RKO", "PIPE_SKIPMM", "PIPE_FASTMM", "PIPE_PACEPOST", "PIPE_NOBLKZ", "PIPE_HOLD", "PIPE_HOLDR", "PIPE_OWN", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
+                   "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_RING", "PIPE_RPLANT", "PIPE_RKO", "PIPE_SKIPMM", "PIPE_FASTMM", "PIPE_PACEPOST", "PIPE_NOBLKZ", "PIPE_HOLD", "PIPE_HOLDR", "PIPE_OWN", "PIPE_AVO", "PIPE_AVOG", "PIPE_AVOPLANT", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
                    "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "2D_ILREQ", "2D_RMU", "CCL_TR", "CCL_PLRD", "CCL_M1R"})
 
 

@@ -38,6 +38,15 @@
 // consumed in arrival order: every block is published as it lands, then (ring core i > 0) the AMM_PIPE_RKO entries
 // past the layer and the layer's first i again (published without waiting: they are the same ring slots, which
 // compute reaches by coming back round), and the whole layer is handed back once compute is done with it.
+// AMM_PIPE_AVO (host define = the ring's entries past the layer, GCB10, DESIGN.md 2.95 round 5; gather_in0 K order, a
+// ring that holds the layer): availability order. At the start this core looks once at its pipe (amm_pipe_peek.h): if
+// the whole layer has already landed it consumes in ring order (as AMM_PIPE_RKO: its own K block first, no gather wait,
+// the layer handed back at once when compute is done), else in K order (the loop below: one block of tail after the
+// last landing). The choice goes to compute as one word in the 1-entry DFB "ord" (1 ring order, 2 K order), written
+// before anything is published. AMM_AVO_MODE (A/B hook PIPE_AVO=ring / k) forces one order on every core.
+// AMM_AVO_WPLANT (race hook PIPE_AVOPLANT=w, with every core in ring order): each block is published before its landing
+// is waited for (then waited for before any ack, so the credits stay whole): compute may read a block that has not
+// landed (the check must fail).
 // Runtime varargs: 0 1 = a receiver of the pipes (0: a core outside them, which returns at once), 1 the first output
 // column tile of this core, 2 its real columns (<= W), 3 the output's address, 4 the first page of row 0, 5 the bias's
 // address.
@@ -52,6 +61,12 @@
 #endif
 #ifdef AMM_IN0_PACE
 #include "api/semaphore.h"
+#endif
+#ifdef AMM_PIPE_AVO
+#include "amm_pipe_peek.h"
+#endif
+#if defined(AMM_PIPE_AVO) && defined(AMM_PIPE_RKO)
+#error "pipe_in1: availability order chooses ring order per core (no AMM_PIPE_RKO with it)"
 #endif
 
 void kernel_main() {
@@ -97,19 +112,41 @@ void kernel_main() {
     // local L1 store, no NoC
     Semaphore<> pace(sem::pace);
 #endif
-#ifdef AMM_PIPE_RKO
+#if defined(AMM_PIPE_RKO) || defined(AMM_PIPE_AVO)
+#ifdef AMM_PIPE_AVO
+    constexpr uint32_t past = AMM_PIPE_AVO;  // the ring's entries past the layer
+#if defined(AMM_AVO_MODE)
+    const bool ro = AMM_AVO_MODE == 1;
+#else
+    const bool ro = amm_pipe_landed(pipe::in1, NB);  // the layer landed before this call: ring order
+#endif
     {
+        DataflowBuffer ord(dfb::ord);
+        ord.reserve_back(1);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ord.get_write_ptr()) = ro ? 1u : 2u;
+        ord.push_back(1);
+    }
+    if (ro) {
+#else
+    constexpr uint32_t past = AMM_PIPE_RKO;
+    {
+#endif
         const uint32_t ring = get_arg_val<uint32_t>(1) / get_compile_time_arg_val(9);  // (first column / W)
         for (uint32_t b = 0; b < NB; ++b) {
             relay.reserve_back(static_cast<uint16_t>(wblk));
+#ifdef AMM_AVO_WPLANT
+            relay.push_back(static_cast<uint16_t>(wblk));
+            pipe.wait_front(b + 1);
+#else
             pipe.wait_front(b + 1);
 #ifdef AMM_PIPE_ZACK
             DeviceTimestampedData("PZ_LAND", b);
 #endif
             relay.push_back(static_cast<uint16_t>(wblk));
+#endif
         }
         if (ring > 0) {
-            for (uint32_t b = 0; b < uint32_t(AMM_PIPE_RKO) + ring; ++b) {
+            for (uint32_t b = 0; b < past + ring; ++b) {
                 relay.reserve_back(static_cast<uint16_t>(wblk));
                 relay.push_back(static_cast<uint16_t>(wblk));
             }
