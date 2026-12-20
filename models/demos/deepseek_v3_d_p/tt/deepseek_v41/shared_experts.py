@@ -12,7 +12,8 @@ from .norm import TtLocalRmsNorm
 class FlashMoEDims:
     EMB_SIZE = HIDDEN
     MOE_BLOCK_SPLIT_ROWS = 1
-    FABRIC_PAYLOAD_SIZE = 4352
+    # Five whole packed BFP8 tiles cannot split evenly. Match the Galaxy GLM-5.3 payload.
+    FABRIC_PAYLOAD_SIZE = 6208
     NUM_ROUTED_EXPERTS = EXPERTS
     NUM_EXPERTS_PER_TOKEN = 6
     NUM_SHARED_EXPERTS = 1
