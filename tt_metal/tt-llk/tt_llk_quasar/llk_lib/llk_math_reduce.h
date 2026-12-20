@@ -114,7 +114,7 @@ inline void _llk_math_reduce_row_sum_mop_config_(const MathFidelitySchedule fide
         constexpr std::uint32_t mvmuls_per_phase = 2 * REDUCE_ROW_GROUPS;
         static_assert(!TILE_BANK || mvmuls_per_phase == 4, "The replay bodies below issue four MVMULs per phase");
         // One SrcB bank holds the whole tile. Two passes, f0/f2 and then f1/f3, each walking every fidelity phase of its two faces
-        // (f0 then f2 within a phase). The faces of one pass write different Dest rows (f0 and f1 rows 0-15, f2 and f3 rows 16-31), so
+        // (f0 then f2 within a phase). The faces of one pass write different Dest rows (f0 and f1 rows 0-15, f2 and f3 rows 32-47), so
         // two writes of the same Dest rows are four MVMULs apart (face-major had two), and every Dest lane still accumulates all
         // phases of its first face and then all phases of its second, the order of the one-bank-per-face walk. Only the tile's last
         // MVMUL releases the bank.
