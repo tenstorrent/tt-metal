@@ -630,6 +630,25 @@ void py_module_types(nb::module_& mod) {
         .def_rw("noc", &tt::tt_metal::DataMovementConfigDescriptor::noc, "Network-on-chip to use")
         .def_rw("noc_mode", &tt::tt_metal::DataMovementConfigDescriptor::noc_mode, "NOC mode for data movement");
 
+    nb::class_<tt::tt_metal::DramConfigDescriptor>(mod, "DramConfigDescriptor", R"pbdoc(
+        Configuration descriptor for a kernel on the DRISC of a Blackhole DRAM core.
+
+        The kernel's core_ranges are logical DRAM cores, CoreCoord(bank, endpoint). Needs DRAM programmable
+        cores (TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=1) and slow dispatch. Compile-time args,
+        defines and opt_level come from the KernelDescriptor; opt_level defaults to Os.
+    )pbdoc")
+        .def(
+            nb::init<tt::tt_metal::NOC>(),
+            nb::arg("noc") = tt::tt_metal::NOC::NOC_0,
+            R"pbdoc(
+                Constructor for DramConfigDescriptor.
+
+                Args:
+                    noc: NOC the kernel initiates transactions on (default: NOC_0). NOC_1 only works on a
+                        DRAM core that is no DRAM view's NOC_1 endpoint.
+            )pbdoc")
+        .def_rw("noc", &tt::tt_metal::DramConfigDescriptor::noc, "NOC the kernel initiates transactions on");
+
     export_enum<tt::tt_metal::UnpackToDestMode>(mod, "UnpackToDestMode");
 
     // nanobind bind_vector docs:
