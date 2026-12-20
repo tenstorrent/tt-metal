@@ -1,4 +1,4 @@
-Current item: audit SWE trial 89 onward and investigate reply flags | started 2026-12-19 23:58:00 UTC | next: verify the next batch of solves and failed tests | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
+Current item: measure 1M prefill and every decode bucket on real histories | started 2026-12-20 01:25:37 UTC | next: finish SWE-100 reconciliation, then 512K accuracy and full HTTP sweeps | latest B1 32768 DRAM utilization: 37.44% integrated at 778fb43be3b, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2585,3 +2585,5 @@ Offline estimates .3 h for the shared driver, .3–1 h ARC, .3–1 h MRCR and .2
 **Review through trial 75.** 58 raw solves, 42 clean after excluding 16 fetched fixes. 11 agent timeouts, counted by verifier outcome. All 156 CPU tests passed after formatting on 6fa2f94e6cf. Validated 68 task loads and zero credit for blank replies, maximum encoded request size 2,612,487 bytes before proxy fields. Compared with 70c002d4a37, only evaluations and documentation differ.
 
 **Review through trial 88.** 69 raw solves, 49 clean after excluding 20 fetched fixes. 14 agent timeouts, counted by verifier outcome. scikit-learn-14710 exceeded both its agent and verifier time limits, 6,018 s total. No report or valid grade. Count it as unsolved and retain the harness failure status. Eleven incomplete streams and one capped response after 6,428 requests.
+
+**Full physical history.** All 100 SWE trials returned results. Start the 1,048,576-token prefill and decode sweep on frozen 70c002d4a37 as soon as its server exits. Estimated 1.7 h including the second instrumented pass and all-bucket checks. Measure absolute times and useful operations per chip at each actual position. Reconcile the remaining SWE trials while it runs.
