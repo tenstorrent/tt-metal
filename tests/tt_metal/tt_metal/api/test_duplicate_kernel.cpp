@@ -19,6 +19,9 @@
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include "mesh_dispatch_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
+#include <tt-metalium/experimental/mock_device/mock_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "gtest/gtest.h"
 #include <tt-metalium/workload/program.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
@@ -159,6 +162,40 @@ TEST_F(MeshDispatchFixture, TensixPassOnMixedOverlapKernelCreation) {
                     .opt_level = KernelBuildOptLevel::O3});
         });
     }
+}
+
+// A data movement processor runs one kernel per core: a kernel that would share a processor with an earlier kernel on
+// any of its cores is refused, and the other processor of each core stays free.
+TEST(DataMovementKernelPlacement, CPU_EachProcessorRunsOneKernelPerCore) {
+    MetalEnv env{{.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 1)}};
+    auto device =
+        distributed::MeshDevice::open_mesh_device(env, distributed::MeshDeviceConfig(distributed::MeshShape(1)));
+    const CoreCoord core0{0, 0};
+    const CoreCoord core1{1, 0};
+    auto create_error = [](Program& program, const CoreRange& cores, DataMovementProcessor processor, NOC noc) {
+        try {
+            CreateKernel(
+                program,
+                "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_copy.cpp",
+                cores,
+                DataMovementConfig{.processor = processor, .noc = noc});
+        } catch (const std::exception& e) {
+            return std::string(e.what());
+        }
+        return std::string();
+    };
+
+    Program program = CreateProgram(*device);
+    EXPECT_EQ(create_error(program, CoreRange(core0), DataMovementProcessor::RISCV_0, NOC::RISCV_0_default), "");
+    EXPECT_EQ(create_error(program, CoreRange(core1), DataMovementProcessor::RISCV_1, NOC::RISCV_1_default), "");
+    // DM1 across both cores would share core1's DM1.
+    EXPECT_NE(
+        create_error(program, CoreRange(core0, core1), DataMovementProcessor::RISCV_1, NOC::RISCV_1_default)
+            .find("Core Overlap"),
+        std::string::npos);
+    // DM1 is free on core0, DM0 on core1.
+    EXPECT_EQ(create_error(program, CoreRange(core0), DataMovementProcessor::RISCV_1, NOC::RISCV_1_default), "");
+    EXPECT_EQ(create_error(program, CoreRange(core1), DataMovementProcessor::RISCV_0, NOC::RISCV_0_default), "");
 }
 
 }  // namespace tt::tt_metal
