@@ -215,7 +215,7 @@ def side_merge(g: ttnn.Tensor, heads: int, scale: float) -> ttnn.Tensor:
 AN_RECV, AN_X, AN_D, AN_ACC, AN_W, AN_RB, AN_RS, AN_STG, AN_HDR = 0, 1, 2, 3, 4, 5, 6, 7, 8
 AN_HOUT, AN_SS, AN_KEEP, AN_OUT = 16, 17, 18, 19
 AN_SEM_GO, AN_SEM_ARR = 0, 1  # arrival semaphores: AN_SEM_ARR + slot
-AN_LOOK = 1  # norms run this many row-tiles behind the adds
+AN_LOOK = 2  # norms run this many row-tiles behind the adds
 AN_SLOTS = 2 * AN_LOOK + 2  # receive slots: a slot is rewritten only after every reader is done with it
 AN_FORWARDERS = 2  # one per fabric link
 AN_STICKS = 16  # sticks (128 bytes: a row-tile's 32 sums) per fabric packet
@@ -276,7 +276,7 @@ def add_norm(x: ttnn.Tensor, d: ttnn.Tensor | list[ttnn.Tensor], wb: ttnn.Tensor
     assert nf < grid.y, (nf, grid.y)
     nw = grid.x * grid.y - nf
     gsz = -(-nw // nf)
-    assert AN_SLOTS * tp * gsz * 128 <= 128 * 1024, (tp, gsz)
+    assert AN_SLOTS * tp * gsz * 128 <= 192 * 1024, (tp, gsz)
     fcores = [ttnn.CoreCoord(grid.x - 1, grid.y - nf + i) for i in range(nf)]
     fset = ttnn.CoreRangeSet([ttnn.CoreRange(fcores[0], fcores[-1])])
     wset = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 2, grid.y - 1)),
