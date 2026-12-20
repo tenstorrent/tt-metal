@@ -178,10 +178,6 @@ inline constexpr double REQ_DOOR_ACC = 6.5;
 // REQ_VC_BUF: request buffer per (link, VC, dateline) in requests (Measured: N10 probe P16, exabox 234689, plateau 16
 // requests x 348 cycles; ttsim 16 flits per VC). DESIGN §2.18 N10, §2.25 ISR-6.
 inline constexpr int N_REQ_VC = 4, REQ_VC_BUF = 16;
-// PV5 (DESIGN §2.106): a router input's buffer per VC, in flits (the same 16: ttsim noc_perf.h 16 flits per VC; P16's
-// plateau of 16 one-flit requests). A packet of F flits whose head waits at a router holds the links of the
-// ceil(F / VC_BUF_FLITS) routers behind its head (its worm): cost2d's l1_wormhole span.
-inline constexpr int VC_BUF_FLITS = REQ_VC_BUF;
 // ISR-6: ttsim-private noc_perf.h (BH router, fitted to the RTL): a link with NOC_LOW credits in use sends on a VC only
 // once all of its credits are back; a credit is back NOC_CREDIT cycles after its flit left the next router
 // (Spec: ttsim-private src/noc_perf.h NOC_LOW_THROUGHPUT / NOC_CREDIT, as ttsim models the RTL; NOC_LOW = 3 x
