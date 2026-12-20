@@ -268,10 +268,13 @@ def test_conv_dram(
 
 
 # The DRAM path folds the input before the weights are prepared; host weights must be folded with the stride from
-# before folding, not (1, 1). kernel == stride is a control: it takes the matmul path.
+# before folding, not (1, 1). kernel == stride takes the matmul path; with auto sharding it is a control.
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
-@pytest.mark.parametrize("kernel, stride, num_slices", [(4, 2, None), (3, 2, None), (4, 2, 2), (2, 2, None)])
-def test_conv_dram_kernel_stride_folding_host_weights(device, kernel, stride, num_slices):
+@pytest.mark.parametrize(
+    "kernel, stride, num_slices, shard_layout",
+    [(4, 2, None, None), (3, 2, None, None), (4, 2, 2, None), (2, 2, None, None), (2, 2, None, HS)],
+)
+def test_conv_dram_kernel_stride_folding_host_weights(device, kernel, stride, num_slices, shard_layout):
     torch.manual_seed(0)
     x = torch.randn(1, 16, 16, 16).to(torch.bfloat16)
     w = torch.randn(32, 16, kernel, kernel).to(torch.bfloat16)
@@ -296,7 +299,9 @@ def test_conv_dram_kernel_stride_folding_host_weights(device, kernel, stride, nu
         stride=(stride, stride),
         padding=(0, 0),
         dilation=(1, 1),
-        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat16, enable_kernel_stride_folding=True),
+        conv_config=ttnn.Conv2dConfig(
+            weights_dtype=ttnn.bfloat16, enable_kernel_stride_folding=True, shard_layout=shard_layout
+        ),
         slice_config=ttnn.Conv2dSliceConfig(slice_type=SliceHeight, num_slices=num_slices) if num_slices else None,
         return_output_dim=True,
     )
