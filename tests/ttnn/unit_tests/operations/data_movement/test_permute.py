@@ -104,7 +104,16 @@ def test_permute_on_4D_tensor_with_smaller_tuple_size(device, h, w, dtype, expec
 
 @pytest.mark.parametrize(
     "perm",
-    [(0, 0, 2, 3), (0, 1, 1, 3), (3, 2, 1, 3), (0, 0, 0, 0), (1, 1, 1, 1), (0, 1, 3, 3), (2, 2, 3, 3)],
+    [
+        (0, 0, 2, 3),
+        (0, 1, 1, 3),
+        (3, 2, 1, 3),
+        (0, 0, 0, 0),
+        (1, 1, 1, 1),
+        (0, 1, 3, 3),
+        (2, 2, 3, 3),
+        (0, 1, -3, 3),
+    ],
 )
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.int32])
 def test_permute_rejects_a_repeated_dim(device, perm, dtype, expect_error):
