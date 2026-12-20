@@ -521,7 +521,8 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
   write is slower there): ~2 h.
 - A 16 GB KV pool (3 GB per chip more): needs the short-chunk path off the separate gate / up weights (above).
 - Accuracy: a bf16-weight TT run to size the bfp8 weight cost directly (~1-1.5 h; bf16 weights fit for a test, not
-  next to the served KV pool); decode accuracy against fp32 beyond 32K positions (CPU reference ~6-10 h per long text).
+  next to the served KV pool); free-text (not copy) decode accuracy against fp32 beyond 32K positions (done at 119K
+  on a copy task only, outcome 4; a free-text 119K reference is ~3 h of CPU and a 256-token decode tail more).
 - SWE-100 (replaced by tau2, per the owner); multimodal (vision) inputs.
 
 ## Changes outside the model folder
@@ -563,7 +564,7 @@ tt-metal bringup-base 4a2feaa9efa + this branch; vllm-tt-plugin de09c17; vLLM 0.
 tt-inference-server test suite 560d03fc50f8.
 
 ## Hours and cost
-`python3 bringup/run_cost.py` (latest: $268 API-equivalent over 40.0 h wall at 17:35Z Dec 19; earlier: $242 over 29.9 h at 07:25Z; $226 over 28.1 h at 05:40Z; $159 over 17.9 h at 19:30Z; per item: before first status line $58 / 3.2 h, served checkpoint $15 / 2.7 h, fused decode attention $11 / 3.1 h, tau2 + prefill SDPA narrowing $24 / 2.4 h, served check of P2 $8 / 1.5 h, P4/P1 40 workers $9 / 1.2 h, prefill short-chunk fusion $26 / 3.0 h, decode b16/b1 + prefill L1 $9 / 0.7 h (still running)). Per attempt
+`python3 bringup/run_cost.py` (latest: $292 API-equivalent over 52.4 h wall at 06:25Z Dec 20 (3401 model calls; about 3 h of the wall were a usage-limit block); $268 over 40.0 h at 17:35Z Dec 19; earlier: $242 over 29.9 h at 07:25Z; $226 over 28.1 h at 05:40Z; $159 over 17.9 h at 19:30Z; per item: before first status line $58 / 3.2 h, served checkpoint $15 / 2.7 h, fused decode attention $11 / 3.1 h, tau2 + prefill SDPA narrowing $24 / 2.4 h, served check of P2 $8 / 1.5 h, P4/P1 40 workers $9 / 1.2 h, prefill short-chunk fusion $26 / 3.0 h, decode b16/b1 + prefill L1 $9 / 0.7 h (still running)). Per attempt
 (estimated vs actual): see the log below.
 
 | attempt | est h | actual h | result |
@@ -640,3 +641,7 @@ tt-inference-server test suite 560d03fc50f8.
 | P2 -> P4 weight preload at B=8/16 (`GEMMA4_PRE2_MAXB=16`; K 12 at 14 or 40 µs, K 6; `logs/pre2_*.log`) | 0.3 | 0.4 | dropped: b16/4K 21.12 -> 21.57-22.03 ms, b8/4K 18.28 -> 18.69-19.08, b16/32K 29.68 -> 30.01-30.47 (P2's workers must avoid P4's 24 cores, and at B >= 4 that costs P2 more than the preload saves) |
 | P2 at B=16/4K: bound and sweeps (`tests/test_attn.py`, `logs/at16.log`, `logs/p2sweep.log`, `logs/p2lofi.log`) | 0.4 | 0.5 | bound only: sliding 104.8 µs (DRAM floor 69.6), global 197.9 (139); reads per barrier 2-16, splits 2/8, chunk 8, K and V on one RISC: 103.6-184 µs, none better than 1%; LoFi (accuracy off) 100.9 / 189.0: the FPU is not the bound, the remaining ~35 / 59 µs is in data movement and synchronization; a profile-driven rewrite is left (Not done) |
 | P2 with fewer readers at B=16 (32 instead of 64 workers; the platform probe's best DRAM rate came from ~24-33 readers; `logs/p2nw*.log`) | 0.3 | 0.3 | dropped: global B=16 4K 199.6 -> 288.5 µs, 32K 1237.8 -> 1276.4 µs. At 32K global P2 already reads at 0.90 of its DRAM floor (1114 µs for 570 MB); at 4K the ~60 µs over the floor is a fixed cost per call (merge rounds, launch), not the read rate |
+| seeded requests on vLLM's host sampler (`SEEDED_POLICY=host`) to pass the repetition-penalty API test | 0.5 | 0.6 | not kept: same failure (both sides of every seed pair on the host sampler), seeded requests 3x slower; waiver written (Served checks) |
+| card-scored evals: MMLU-Pro, AIME 2026, MRCR runners (subagent) and runs | 1.0 + 5 run | 1.2 + 5.7 run | MMLU-Pro 79.75 vs 77.2, AIME 80.0 vs 77.5 (card inside both intervals); MRCR 33.9 vs 43.4 (different data) |
+| MRCR long-context anomaly (29 stops inside thinking at 64K-128K): copy check by length, stop probability via the server, fp32 copy golden at 119K (CPU 2.7 h) and TT replay | 1.5 + 3 CPU | 1.3 + 2.7 CPU | not a port defect: TT vs fp32 at 119K KL 0.0001, top-1 1.000, stop probability 1.2e-4 vs fp32 8.4e-5 |
+| MMMLU runner (14 languages x 50) | 0.5 | 0.3 | run below |
