@@ -134,12 +134,10 @@ void kernel_main() {
                     tile_regs_commit();
                     tile_regs_wait();
                     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-                    // tile 0's pack runs on the packer while the SFPU computes tile 2's activation
                     glu(0);
-                    PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-                    pack_tile<true>(0, cb_hidden, m * NB + 2 * s);
                     glu(2);
                     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+                    pack_tile<true>(0, cb_hidden, m * NB + 2 * s);
                     pack_tile<true>(2, cb_hidden, m * NB + 2 * s + 1);
                     tile_regs_release();
                 }
