@@ -26,12 +26,13 @@ struct SparseDispatch2dParams {
     // payload): it determines `ports`.
     ttsl::hash::hash_t plan_key = 0;
     uint32_t group = kGroups.back();  // L1 ceiling for a reader -> sender hand-off
+    uint32_t row_offset = 0;          // First local row processed by this launch.
     // Derived from the hashed fields above; not hashed itself.
     std::shared_ptr<const SparseDispatch2dPorts> ports;
 
     // (reflection / logging: the structural fields; `ports` follows from them)
-    static constexpr auto attribute_names = std::forward_as_tuple("plan_key", "group");
-    auto attribute_values() const { return std::forward_as_tuple(plan_key, group); }
+    static constexpr auto attribute_names = std::forward_as_tuple("plan_key", "group", "row_offset");
+    auto attribute_values() const { return std::forward_as_tuple(plan_key, group, row_offset); }
 };
 
 struct SparseDispatch2dInputs {

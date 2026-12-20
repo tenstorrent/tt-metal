@@ -199,7 +199,7 @@ void read(const ReaderArgs& args) {
     const int32_t peer_turn = static_cast<int32_t>(axis_x ? y_hops : x_hops) - 1;
     const int32_t last = lay::final_phase(hops);
     // Issue the local rows before draining relays. The input rings can hold their entire streams.
-    for (uint32_t own_t = 0; own_t < S; ++own_t) {
+    for (uint32_t own_t = 0; own_t < pass_rows; ++own_t) {
         uint32_t m = 0, order = 0;
         // All ports wait once per wave, including ports with no sends in it.
         if (own_t % relay::kWorkers == 0) {
@@ -209,9 +209,9 @@ void read(const ReaderArgs& args) {
                 invalidate_l1_cache();
             } while (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(wave_read_sem)) < relay::kWorkers);
         }
-        const uint32_t h = own.hops(own_t, m, order);
+        const uint32_t h = own.hops(row_offset + own_t, m, order);
         if (h) {
-            const uint32_t slot = me * S + own_t;
+            const uint32_t slot = me * S + row_offset + own_t;
             batch.put(slot, lay::entry_word0(slot, h, order), m, true);
         }
     }

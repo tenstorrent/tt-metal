@@ -52,12 +52,20 @@ PackedExpertRows sparse_dispatch_2d(
     ZoneScopedN("sparse_dispatch_2d: entry");
     using namespace sparse_dispatch_2d_detail;
     const State& state = state_of(resources);
-    const SparseDispatch2dParams params{
+    SparseDispatch2dParams params{
         .plan_key = resources.plan_key(),
         .group = dispatch_group(resources),
         .ports = state.ports,
     };
-    return {ttnn::prim::moe_block_sparse_dispatch_2d(xbuf, route, state.sems, state.packed, params, arena)};
+    const auto chips = state.ports->plan.topo.num_chips();
+    const uint32_t rows = resources.config().split_tokens() / chips;
+    // Each launch drains its relays before the next one reuses the same L1 pages.
+    // All passes populate disjoint rows of the same resource-owned DRAM tensor.
+    do {
+        ttnn::prim::moe_block_sparse_dispatch_2d(xbuf, route, state.sems, state.packed, params, arena);
+        params.row_offset += sparse_dispatch_2d_layout::codec::rows_per_pass(chips, rows - params.row_offset);
+    } while (params.row_offset < rows);
+    return {state.packed};
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d

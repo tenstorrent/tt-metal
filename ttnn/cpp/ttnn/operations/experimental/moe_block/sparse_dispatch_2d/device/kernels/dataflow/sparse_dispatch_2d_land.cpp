@@ -52,8 +52,9 @@ void kernel_main() {
         const uint32_t row = first + relay::kWorkers * i;
         for (uint32_t part = 0; part < pieces; ++part) {
             cb_reserve_back(cb_input, piece_tiles);
-            if (row < S) {
-                noc_async_read(input.get_noc_addr(row, part * piece_size), get_write_ptr(cb_input), piece_size);
+            if (row < pass_rows) {
+                noc_async_read(
+                    input.get_noc_addr(row_offset + row, part * piece_size), get_write_ptr(cb_input), piece_size);
             }
             if (i != 0 && part == 0) {
                 publish(i - 1);
@@ -67,12 +68,13 @@ void kernel_main() {
 
     auto store = [&](uint32_t addr, uint32_t slot) {
         for (uint32_t part = 0; part < pieces; ++part) {
-            noc_async_write(addr + part * landing_stride, out.get_noc_addr(slot, part * wire, dir), wire, dir);
+            noc_async_write(
+                addr + part * landing_stride, out.get_noc_addr(row_offset + slot, part * wire, dir), wire, dir);
         }
     };
     for (uint32_t wave = 0; wave < waves; ++wave) {
         const uint32_t row = first + relay::kWorkers * wave;
-        if (row < S) {
+        if (row < pass_rows) {
             store(get_read_ptr(cb_encoded) + wave * pieces * landing_stride, home * S + row);
         }
     }

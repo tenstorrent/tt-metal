@@ -96,6 +96,7 @@ def test_completion(case, mesh_device, device_params):
         bench.BlockCase("kimi_k3_1", "xy4", 5120, chunks=((0, 0, 2560), (1, 2560, 5120))),
         bench.BlockCase("glm53", "8x4", 2560),
         bench.BlockCase("glm53", "8x4", 5120),
+        bench.BlockCase("glm53", "8x4", 20480, chunks=tuple((i, i * 5120, (i + 1) * 5120) for i in range(4))),
     ]
 )
 def test_model_codec(case, mesh_device, device_params):
@@ -123,11 +124,15 @@ def test_model_codec(case, mesh_device, device_params):
     # Negative zero and tiny negatives must pack to zero, never the 0x80 sentinel.
     groups[:, 12::2] = -0.0
     groups[:, 13::2] = -(2**-16)
+    expected = torch.stack((expected, -expected))
     expected.view(-1, 16)[:, 12:] = 0
-    x = ttnn.from_torch(row.repeat(1, 1, slots // chips, 1), device=mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT)
+    # Distinguish the first and last rows even when dispatch reuses its landing pages.
+    rows = row.repeat(1, 1, slots // chips, 1)
+    rows[0, 0, -1].neg_()
+    x = ttnn.from_torch(rows, device=mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT)
     packed = ttnn.experimental.moe_block.sparse_dispatch_2d(x, route, block.resources, arena=arena)
     # The source and destination must both hold the same packed representation.
     for shard in ttnn.get_device_tensors(packed.storage)[:2]:
         received = ttnn.to_torch(shard).view(torch.int32).reshape(slots, -1)
         decoded = inputs.unpack_rows(received[[0, slots // chips - 1]], width)
-        assert torch.equal(decoded.view(torch.int16), expected.expand_as(decoded).view(torch.int16))
+        assert torch.equal(decoded.view(torch.int16), expected.view(torch.int16))

@@ -33,6 +33,7 @@ ttsl::hash::hash_t SparseDispatch2dDeviceOperation::compute_program_hash(
     return tt::tt_metal::operation::hash_operation<SparseDispatch2dDeviceOperation>(
         args.plan_key,
         args.group,
+        args.row_offset,
         t.xbuf.tensor_spec(),
         t.packed.tensor_spec(),
         t.route.tensor_spec(),

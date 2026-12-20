@@ -45,7 +45,8 @@ FORCE_INLINE uint64_t wave_counter(uint32_t wave) {
 // Encoder and destination use the same worker permutation. Each worker holds only
 // complete waves, one landing page per (source chip, wave, piece).
 FORCE_INLINE uint64_t packet_address(uint32_t base, uint32_t slot, bool local, uint32_t piece) {
-    const uint32_t t = slot % S;
+    // Manifest slots retain the full chip stride. Only L1 pages are pass-relative.
+    const uint32_t t = slot % S - row_offset;
     const uint32_t worker = t % relay::kWorkers;
     const uint32_t x = relay::x(worker);
     const uint32_t wave = t / relay::kWorkers;

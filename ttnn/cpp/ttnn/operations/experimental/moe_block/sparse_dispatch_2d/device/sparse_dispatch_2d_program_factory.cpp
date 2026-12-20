@@ -133,7 +133,8 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
     const uint32_t row_bytes = input_buf->aligned_page_size();
     const uint32_t packed_bytes = out_buf->aligned_page_size();
     const uint32_t plan_bytes = plan_buf->aligned_page_size();
-    const auto ml = manifest_layout(topo.R, topo.C, topo.wrap_x, topo.wrap_y, S);
+    const auto rows = wire::rows_per_pass(N, S - args.row_offset);
+    const auto ml = manifest_layout(topo.R, topo.C, topo.wrap_x, topo.wrap_y, rows);
     const uint32_t ring_offs = lay::pack_ring_offsets(ml.ring1_offset, ml.ring2_offset);
     const auto virt = [&](const CoreCoord& c) { return mesh->worker_core_from_logical_core(c); };
     // Port kernels run idle on cells used only by another chip. Exclude the entire union from staging.
@@ -145,8 +146,8 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
     TT_FATAL(mesh->arch() == tt::ARCH::BLACKHOLE, "Packed dispatch requires Blackhole");
     const auto encoded = wire::packet_plan(row_bytes, payload);
     const uint32_t space = arena_buf->aligned_size_per_bank();
-    auto batch = select_batches(args, S, encoded, payload);
-    const auto geometry = wire::plan(N, S, encoded);
+    auto batch = select_batches(args, rows, encoded, payload);
+    const auto geometry = wire::plan(N, rows, encoded);
 
     validate_worker_grid(t.arena, workers, port_set);
     TT_FATAL(
@@ -206,6 +207,7 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
         {names::kMeshRows, topo.R},
         {names::kMeshColumns, topo.C},
         {names::kRowsPerChip, S},
+        {names::kRowOffset, args.row_offset},
         {names::kRowBytes, row_bytes},
         {names::kPayloadBytes, static_cast<uint32_t>(payload)},
         {names::kWorkerX, static_cast<uint32_t>(origin.x)},
