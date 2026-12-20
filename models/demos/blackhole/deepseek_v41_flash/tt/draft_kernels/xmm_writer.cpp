@@ -42,6 +42,11 @@ void kernel_main() {
     cbx.reserve_back(KT);
     const uint32_t xbase = cbx.get_write_ptr();
     if (sender) {
+#ifdef FZ_WAIT
+        // tt/fzd.py chain: x is the output of the producer program part on other cores of this program; each of its
+        // FZ_WAIT_N active cores counts here after its tiles are readable (written, then read back on its NoC)
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FZ_WAIT_SEM)), FZ_WAIT_N);
+#endif
         const auto x_acc = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0), XTB);
         for (uint32_t p = p0; p < p0 + np; ++p) {
             noc_async_read(x_acc.get_noc_addr(p), xbase + p * XTB, XTB);
@@ -86,5 +91,23 @@ void kernel_main() {
         }
     }
     noc_async_write_barrier();
+#ifdef FZ_SIG
+    // tt/fzd.py chain: count this core's tiles on the consumer's sender cores. A write barrier alone does not make the
+    // DRAM writes visible to readers on the other NoC; reading them back on this NoC does (the same bytes into the same
+    // L1).
+    static_assert(!OUT_RM, "chain producers write tiles");
+    for (uint32_t j = 0; j < nvalid; ++j) {
+        noc_async_read(o_acc.get_noc_addr(n0 + j), ob + j * OTB, OTB);
+    }
+    noc_async_read_barrier();
+    {
+        const uint32_t nsig = get_arg_val<uint32_t>(9);
+        for (uint32_t i = 0; i < nsig; ++i) {
+            const uint32_t tx = get_arg_val<uint32_t>(10 + 2 * i), ty = get_arg_val<uint32_t>(11 + 2 * i);
+            noc_semaphore_inc(get_noc_addr(tx, ty, get_semaphore(FZ_SIG_SEM)), 1);
+        }
+        noc_async_atomic_barrier();
+    }
+#endif
     cbo.pop_front(NT);
 }

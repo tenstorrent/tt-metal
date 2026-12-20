@@ -36,11 +36,19 @@ void kernel_main() {
     experimental::CB cb(cb_id);
     cb.reserve_back(1);
     const uint32_t base = cb.get_write_ptr();
+#ifdef S4_ROWS
+    // tt/fzd.py (DSV41_FZD_EMB): the "table" is the looked-up rows themselves (row-major [T, 1, 1, 5120], page t = row
+    // t)
+    noc.async_write_zeros(cb, nc * TB, {.offset_bytes = 0});
+    const uint32_t tok = t;
+    (void)idx_addr;
+#else
     const auto idx_acc = TensorAccessor(idx_args, idx_addr, IDX_PB);
     noc.async_read(idx_acc, cb, IDX_PB, {.page_id = t / IDX_EPP, .offset_bytes = 0}, {.offset_bytes = B_IDX});
     noc.async_write_zeros(cb, nc * TB, {.offset_bytes = 0});
     noc.async_read_barrier();
     const uint32_t tok = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + B_IDX)[t % IDX_EPP];
+#endif
     const auto tab_acc = TensorAccessor(tab_args, tab_addr, ROW_B);
     noc.async_read(tab_acc, cb, nc * 64, {.page_id = tok, .offset_bytes = c0 * 64}, {.offset_bytes = B_ROW});
     noc.write_zeros_l1_barrier();

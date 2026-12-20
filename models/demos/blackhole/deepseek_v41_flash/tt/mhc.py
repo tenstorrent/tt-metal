@@ -80,6 +80,12 @@ def _fused_cn_ok(T):
     return (T <= 8 and _taware()) or T in (4, 16, 32)
 
 
+def _fzd_on(name):
+    from models.demos.blackhole.deepseek_v41_flash.tt import fzd
+
+    return fzd.on(name)
+
+
 def _odd_t(T):
     """T = 5..7 token rows (B=4 spec drafter: 5 rows per user) run on the T=8 kernels: the partial 4-token group of the collapse / expand kernels is not exact there."""
     if _taware():
@@ -296,9 +302,16 @@ class DSV41MHC:
         -> (x_new, (pre, post, comb), h, h_tok) or None when the fused program does not apply (switch off, no pool, T > 16, y not bf16 token rows):
         the caller then runs expand + mixes_collapse as before. Bit-identical to those two calls."""
         T = int(residual.shape[0])
+        if getattr(self, "fzd_lane", False) and _fzd_on("LANE"):
+            from models.demos.blackhole.deepseek_v41_flash.tt import fzd
+
+            fzd.note(
+                f"LANE T={T} lanepar={_flag('DSV41_MHC_LANEPAR')} pool={pool is not None} pre_fused_ok={self.pre_fused_ok(T)} "
+                f"v2={_flag('DSV41_MHC_EXPAND_V2', '1')} y={getattr(y, 'shape', None)} {getattr(y, 'dtype', None)}"
+            )
         if not (
             _flag("DSV41_MHC_LANEPAR")
-            and _flag("DSV41_MHC_LANEFUSE")
+            and (_flag("DSV41_MHC_LANEFUSE") or (getattr(self, "fzd_lane", False) and _fzd_on("LANE")))
             and pool is not None
             and T <= 16
             and self.pre_fused_ok(T)
@@ -309,6 +322,10 @@ class DSV41MHC:
         tg = 4 if Ti >= 8 and os.environ.get("DSV41_MHC_MIXES_T4", "1") == "1" else 8
         plan = proj_plan(Ti, self.dim, self.device, tg, T, shared=Ti > 8)
         if not lane_ok(T, plan, y):
+            if getattr(self, "fzd_lane", False):
+                from models.demos.blackhole.deepseek_v41_flash.tt import fzd
+
+                fzd.note(f"LANE not applied: T={T} plan.TG={plan.TG} y {tuple(y.shape)} {y.dtype} {y.layout}")
             self.lane_skipped = (
                 T,
                 str(y.dtype),

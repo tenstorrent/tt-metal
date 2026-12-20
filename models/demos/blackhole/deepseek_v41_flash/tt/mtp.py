@@ -24,6 +24,7 @@ import torch
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
 from models.demos.blackhole.deepseek_v41_flash.tt import draftf as _DFF
+from models.demos.blackhole.deepseek_v41_flash.tt import fzd as _FZD
 from models.demos.blackhole.deepseek_v41_flash.tt.attention import HEAD_DIM, NH, PAD_HEADS, WINDOW, DSV41Attention
 from models.demos.blackhole.deepseek_v41_flash.tt.ckpt_stamp import ensure_stamp
 from models.demos.blackhole.deepseek_v41_flash.tt.device_head import embed_lookup as _embed_lookup
@@ -391,7 +392,8 @@ class DraftMoEBlock:
         return _DF.flag("DSV41_FUSE_TAIL_DRAFT_T")
 
     def forward(self, tt_x_gate, tt_x_tokens, forced_routing=None, fold=None, ft_defer=False):
-        w, idx = self.gate.forward(tt_x_gate)
+        pre = self.__dict__.pop("_fzd_wi", None)  # (DSV41_FZD_FFN: the router already ran beside the shared expert)
+        w, idx = pre if pre is not None else self.gate.forward(tt_x_gate)
         if idx.dtype != ttnn.uint16:
             idx = ttnn.typecast(idx, ttnn.uint16)
         if idx.layout != ttnn.ROW_MAJOR_LAYOUT:
@@ -428,6 +430,18 @@ def _ucfg_rows(T):
 class DraftLayer(DSV41Layer):
     """One DSpark stage: ``DSV41Layer.forward`` (mHC, attention, MoE, shared expert) with the draft attention and the 128-expert MoE."""
 
+    def forward(self, *args, **kwargs):
+        with _FZD.stage():
+            return super().forward(*args, **kwargs)
+
+    def fzd_ffn_front(self, h):
+        """DSV41_FZD_FFN: the shared-expert partial, with the router's (w, idx) left for this stage's MoE forward; None = stock path"""
+        r = _FZD.ffn_front(self.shared_tp, self.moe, h)
+        if r is None:
+            return None
+        part, self.moe._fzd_wi = r
+        return part
+
     def view_users(self, attention_view, moe_view, T_d):
         """The same stage (weights, mHC, shared expert) for T_d = 5 Ub draft rows: its own attention view and MoE view (batch T_d)."""
         v = copy.copy(self)
@@ -443,6 +457,9 @@ class DraftLayer(DSV41Layer):
         _l1v(md, "  layer: start")
         self.mhc_attn = DSV41MHC(md, *mhc_params["attn"])
         self.mhc_ffn = DSV41MHC(md, *mhc_params["ffn"])
+        self.mhc_ffn.fzd_lane = (
+            True  # DSV41_FZD_LANE: the attention-side expand fused into this front (mhc_lane, bit-identical)
+        )
         _l1v(md, "  layer: after mhc x2")
         # drafter-scoped mHC switches (the global DSV41_MHC_PRE16 / DSV41_MHC_X2LITE also change the verify layers): fused mixes+collapse+norm front at T_d = 9..16, lite x2 write
         pre_max = int(
@@ -595,7 +612,9 @@ class DraftAttention(_PagedMixin, DSV41Attention):
         T = self.T
         c = _DF.post_concat_tiles(o, st["Ch"], st["nSh"], T, NH)
         ttnn.deallocate(o)
-        part = self._lin(self._lin(c, self.wo_a, "OA"), self.wo_b, "OB")
+        part = _FZD.wo_pair(self, c)
+        if part is None:
+            part = self._lin(self._lin(c, self.wo_a, "OA"), self.wo_b, "OB")
         if getattr(
             self, "_ft_defer", False
         ):  # the layer fuses the all-reduce with the mHC post (DSV41_FUSE_TAIL_DRAFT_T=1)
@@ -1132,6 +1151,19 @@ class DSparkDrafter:
         kvs = None
         if norms and _DF.row_norm_ok(kvc, T):
             kvs = _DF.row_norm(kvc, self._kv_gamma(), T, [(16 * s, 16, 4) for s in range(len(self.attn))])
+        if kvs is not None and _FZD.on("WM") and _DF.wm_rows_fused(T) and _DF.flag("DSV41_DRAFT_KVW"):
+            # DSV41_FZD_WM: the stages' qk_heads side by side in one program, then their cache-row writes in one (same kernels and jobs)
+            rows = _FZD.qk_heads_many(list(kvs), self._zero_q(T), st_v["Ch"], st_v["Sh"], T)
+            for kv in kvs:
+                ttnn.deallocate(kv)
+            _FZD.kv_rows_write_many(
+                [
+                    (a.cache, r, st_v["ring_j"], a.pt_v, [[u * a.n + j for j in range(a.n)] for u in range(a.U)])
+                    for a, r in zip(self.attn, rows)
+                ]
+            )
+            _l1v(self.md, "write_main stages done (fzd)")
+            return
         for s, a in enumerate(self.attn):
             if kvs is not None:
                 kv = kvs[s]
@@ -1200,20 +1232,27 @@ class DSparkDrafter:
         Tp = self.Tp
         if Tp:  # padded stream: embedding rows of the Tp token ids (pad rows = noise ids)
             tok8 = ttnn.concat([tok_rows, self.tok_pad], dim=0)
-            if (
+            if _FZD.on("EMB") and _DF.stream4_ok(self.embed_w, tok8):
+                x = _DF.stream4(self.embed_w, tok8)  # (DSV41_FZD_EMB: lookup + concat + tilize as one program)
+            elif (
                 os.environ.get("DSV41_DRAFT_X_RM", "1") == "1"
             ):  # 4 streams = 4 copies of the row, built in row-major (copy) and tilized once as fp32
                 e = ttnn.reshape(
                     _embed_lookup(self.embed_w, tok8, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16),
                     [Tp, 1, 1, 5120],
                 )
-                x = ttnn.to_layout(ttnn.concat([e, e, e, e], dim=2), ttnn.TILE_LAYOUT, dtype=ttnn.float32)
+                if _FZD.on("EMB"):  # (concat + tilize as one program over the looked-up rows)
+                    x = _DF.stream4_rows(e)
+                else:
+                    x = ttnn.to_layout(ttnn.concat([e, e, e, e], dim=2), ttnn.TILE_LAYOUT, dtype=ttnn.float32)
             else:
                 emb = _embed_lookup(self.embed_w, tok8, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)  # [Tp,1,5120]
                 x = ttnn.repeat(ttnn.typecast(ttnn.reshape(emb, [Tp, 1, 1, 5120]), ttnn.float32), [1, 1, 4, 1])
             pre = self.pre0p
         elif _DF.flag("DSV41_DRAFT_STREAM4") and _DF.stream4_ok(self.embed_w, tok_rows):
-            x = _DF.stream4(self.embed_w, tok_rows)
+            g = _FZD.take_guest(self.md, "emb") if getattr(self, "_emb_guest", False) else None
+            self._emb_guest = False
+            x = g if g is not None else _DF.stream4(self.embed_w, tok_rows)
             pre = self.pre0
         elif os.environ.get("DSV41_DRAFT_X_RM2", "0") == "1":
             # bit-identical to the branch below: the 4 stream copies are built in row-major (bf16 table rows are exact in fp32) and tilized once as fp32 (the typecast + 3 repeats of the tile path are ~130 us)
@@ -1221,7 +1260,10 @@ class DSparkDrafter:
                 _embed_lookup(self.embed_w, tok_rows, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16),
                 [T, 1, 1, 5120],
             )
-            x = ttnn.to_layout(ttnn.concat([e, e, e, e], dim=2), ttnn.TILE_LAYOUT, dtype=ttnn.float32)
+            if _FZD.on("EMB"):  # DSV41_FZD_EMB: concat + tilize of the looked-up rows as one program (stream4's kernel)
+                x = _DF.stream4_rows(e)
+            else:
+                x = ttnn.to_layout(ttnn.concat([e, e, e, e], dim=2), ttnn.TILE_LAYOUT, dtype=ttnn.float32)
             pre = self.pre0
         else:
             emb = _embed_lookup(self.embed_w, tok_rows, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)  # [T,1,5120]
@@ -1308,15 +1350,18 @@ class DSparkDrafter:
         drafts, me_all = _DF.mchain_alloc(self.md, U, R)
         src = tok_rows
         trid = os.environ.get("DSV41_DRAFT_MCHAIN_TRID", "1") == "1"
+        cx, cm = self._conf_bf()
+        guest = _FZD.conf_guest(self.md, xb, cx, self.ckc)
         for i in range(BLOCK):
             st = _DFF.fstep(
                 i, src, lrm, self.head_m, self.embed_m, self.head.shard, self.cols, U, T, drafts, me_all, s2b, trid=trid
             )
             src = self.mesh_config.allgather(st, self.ccl, axis=1, dim=3, **kw)
         _DFF.ffinal(src, self.embed_m, self.head.shard, self.cols, U, T, drafts, s2b)
-        cx, cm = self._conf_bf()
         conf = ttnn.add(
-            ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
+            _FZD.take_guest(self.md, "conf")
+            if guest
+            else ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
             ttnn.matmul(me_all, cm, compute_kernel_config=self.ckc, dtype=ttnn.float32),
         )
         return {"tokens": _DraftRows(drafts, U), "logits": [], "conf": conf, "drafts": drafts, "lrm": lrm}
@@ -1360,15 +1405,18 @@ class DSparkDrafter:
             drafts, me_all = _DF.mchain_alloc(self.md, U, R)
             src = tok_rows
             trid = os.environ.get("DSV41_DRAFT_MCHAIN_TRID", "1") == "1"
+            cx, cm = self._conf_bf()
+            guest = _FZD.conf_guest(self.md, xb, cx, self.ckc)
             for i in range(BLOCK):
                 pair = _DF.markov_step(
                     i, src, lrm, self.head_m, self.embed_m, self.head.shard, self.cols, U, T, drafts, me_all, trid=trid
                 )
                 src = self.mesh_config.allgather(pair, self.ccl, axis=1, dim=3, **kw)
             _DF.markov_final(src, self.embed_m, self.head.shard, self.cols, U, T, drafts)
-            cx, cm = self._conf_bf()
             conf = ttnn.add(
-                ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
+                _FZD.take_guest(self.md, "conf")
+                if guest
+                else ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
                 ttnn.matmul(me_all, cm, compute_kernel_config=self.ckc, dtype=ttnn.float32),
             )
             return {"tokens": _DraftRows(drafts, U), "logits": [], "conf": conf, "drafts": drafts, "lrm": lrm}
@@ -1487,22 +1535,39 @@ class DSparkDrafter:
     def _f_rows(self, f_next):
         return ttnn.reshape(ttnn.concat([f_next] * BLOCK, dim=0), [BLOCK * self.U])
 
-    def draft_full(self, t_next, f_next):
-        """t_next [U,1] uint32 RM (the bonus token of every user), f_next [U,1] int32 RM (frontier position) -> (dict, drafts [5U,1] uint32 block-index-major)."""
-        U = self.U
+    def pre_stream(self, t_next):
+        """DSV41_FZD_EMBG (split tail, before write_main_full): the draft rows' token ids and their stream4 embedding posted as a guest of
+        draft_state (fzd.emb_guest); draft_full / draft reuse them"""
+        self._pre_tok = None
+        if not _FZD.on("EMBG") or self.Tp or not _DF.flag("DSV41_DRAFT_STREAM4"):
+            return
+        tok_rows = ttnn.concat([t_next, self._noise_rows()], dim=0)
+        if _FZD.emb_guest(self.md, self.embed_w, tok_rows):
+            self._pre_tok = (t_next, tok_rows)
+
+    def _noise_rows(self):
         if getattr(self, "_noise", None) is None:
             self._noise = ttnn.from_torch(
-                torch.full((4 * U, 1), NOISE_ID, dtype=torch.int32),
+                torch.full((4 * self.U, 1), NOISE_ID, dtype=torch.int32),
                 device=self.md,
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
             )
-        tok_rows = ttnn.concat([t_next, self._noise], dim=0)
-        f_rows = self._f_rows(f_next)
+        return self._noise
+
+    def draft_full(self, t_next, f_next):
+        """t_next [U,1] uint32 RM (the bonus token of every user), f_next [U,1] int32 RM (frontier position) -> (dict, drafts [5U,1] uint32 block-index-major)."""
+        U = self.U
+        pre, self._pre_tok = getattr(self, "_pre_tok", None), None
+        self._emb_guest = pre is not None and pre[0] is t_next
+        tok_rows = pre[1] if self._emb_guest else ttnn.concat([t_next, self._noise_rows()], dim=0)
         pend, self._pending_d = getattr(self, "_pending_d", None), None
-        d = self.draft(tok_rows, f_rows, st=pend[1] if pend is not None and pend[0] is f_next else None)
+        st = pend[1] if pend is not None and pend[0] is f_next else None
+        # (DSV41_FZD_GLUE: f_rows is read only when no draft state is pending)
+        f_rows = None if (st is not None and _FZD.on("GLUE")) else self._f_rows(f_next)
+        d = self.draft(tok_rows, f_rows, st=st)
         self.conf_q = self._conf_quant(d["conf"])
         if d.get("conf_st") is not None:  # (spec2 Stage B: greedy users keep the stock tail's confidences)
             from models.demos.blackhole.deepseek_v41_flash.tt import spec2_dev as S2D

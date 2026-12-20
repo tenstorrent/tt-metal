@@ -117,6 +117,26 @@ def qk_heads(kvn, q, ch, sh, users):
     """attn_pre without cache write, restructured for DRAM friendliness (tt/attn_kernels/qkh_*.cpp): one core per (tile column n, UPC users) reads the 9
     whole source tiles of its column.  kvn [1,1,T,512], q [1,1,T,4096] bf16 TILE, ch/sh [1,T,1,512] -> q_rot [1,T,9,512] bf16 TILE DRAM
     (row 0 = RoPE'd kv, rows 1..8 = RoPE'd q heads, rest zero)."""
+    io, prog, out = qk_heads_desc(kvn, q, ch, sh, users)
+    ttnn.generic_op(io, prog)
+    return out
+
+
+def qk_heads_ncores(users):
+    """cores of one qk_heads_desc program at ``users`` rows"""
+    import os
+
+    T = users
+    upc = max(1, min(T, int(os.environ.get("DSV41_QKH_UPC", "8"))))
+    upr = max(1, min(T, int(os.environ.get("DSV41_QKH_UPR", "4"))))
+    if os.environ.get("DSV41_L4_QKH", "0") == "1":
+        upc, upr = max(1, upc // 2), max(1, upr // 2)
+    return 14 * (-(-T // upc)) + 2 * (-(-T // upr))
+
+
+def qk_heads_desc(kvn, q, ch, sh, users, core_base=0):
+    """qk_heads as (io tensors, ProgramDescriptor, q_rot) without running it; ``core_base``: index of its first core in the row-major
+    grid (tt/fzd.py places several of them side by side in one program)."""
     import os
 
     T = users
@@ -137,7 +157,7 @@ def qk_heads(kvn, q, ch, sh, users):
         else ttnn.DRAM_MEMORY_CONFIG,
     )
     grid = mesh.compute_with_storage_grid_size()
-    allc = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)]
+    allc = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)][core_base:]
     jobs_a = [(n, t0, min(upc, T - t0)) for n in range(14) for t0 in range(0, T, upc)]
     jobs_b = [(n, t0, min(upr, T - t0)) for n in (14, 15) for t0 in range(0, T, upr)]
     assert len(jobs_a) + len(jobs_b) <= len(allc)
@@ -181,6 +201,13 @@ def qk_heads(kvn, q, ch, sh, users):
         [],
     )
     prog = ttnn.ProgramDescriptor(kernels=[rdA, rdB, wrB, cpB], semaphores=[], cbs=cbs_a + cbs_b)
-    prog.custom_program_hash = _hash(0xA73, T, upc, upr, tuple(accs), *(("l4r",) if l4_ranges else ()))
-    ttnn.generic_op([kvn, q, ch, sh, out], prog)
-    return out
+    prog.custom_program_hash = _hash(
+        0xA73,
+        T,
+        upc,
+        upr,
+        tuple(accs),
+        *(("l4r",) if l4_ranges else ()),
+        *((("base", core_base),) if core_base else ()),
+    )
+    return [kvn, q, ch, sh, out], prog, out

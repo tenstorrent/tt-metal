@@ -18,6 +18,13 @@ def _bits(v):
 def router_select(rank, score, k, eps, scale):
     """rank, score: fp32 TILE [1,1,T,E] (E % 32 == 0, T % 32 == 0 or T <= 32; rank = score + bias).
     Returns (weights bf16 RM [T,1,1,k], indices uint16 RM [T,1,1,k]) in DRAM."""
+    io, prog, out = router_select_desc(rank, score, k, eps, scale)
+    ttnn.generic_op(io, prog)
+    return out
+
+
+def router_select_desc(rank, score, k, eps, scale, core_base=0):
+    """router_select as (io tensors, ProgramDescriptor, (w, idx)) without running it; ``core_base``: index of its first core."""
     _, _, T, E = (int(v) for v in rank.shape)
     assert (T <= 32 or T % 32 == 0) and E % 32 == 0 and rank.dtype == ttnn.float32 and score.dtype == ttnn.float32
     mesh = rank.device()
@@ -26,7 +33,7 @@ def router_select(rank, score, k, eps, scale):
     )
     w, idx = mk(ttnn.bfloat16), mk(ttnn.uint16)
     grid = mesh.compute_with_storage_grid_size()
-    cores = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)][: min(T, grid.x * grid.y)]
+    cores = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)][core_base:][: min(T, grid.x * grid.y)]
     nc = len(cores)
     cnt = [
         len(range(i, T, nc)) for i in range(nc)
@@ -59,6 +66,6 @@ def router_select(rank, score, k, eps, scale):
         tuple(_acc(score)),
         tuple(_acc(w)),
         tuple(_acc(idx)),
+        *((("base", core_base),) if core_base else ()),
     )
-    ttnn.generic_op([rank, score, w, idx], prog)
-    return w, idx
+    return [rank, score, w, idx], prog, (w, idx)
