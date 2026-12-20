@@ -158,12 +158,27 @@ void kernel_main() {
                                 addr + rows::kBfpExponents + half, mantissas + r * rows::kMantissas, values);
                         };
                         if constexpr (publish_per_gather) {
-                            constexpr uint32_t rows_per_burst = 12;
-                            for (uint32_t r = 0; r < live; ++r) {
-                                if (pace_reads && r != 0 && r % rows_per_burst == 0) {
-                                    noc_async_read_barrier();
+                            if (!pace_reads) {
+                                for (uint32_t r = 0; r < live; ++r) {
+                                    fetch(r, xg.get_noc_addr(indices[r], at));
                                 }
-                                fetch(r, xg.get_noc_addr(indices[r], at));
+                            } else {
+                                // Alternate IDs 2 and 3. Only wait for the older four rows before
+                                // reusing their ID. publish() drains both IDs, including a short tail.
+                                constexpr uint32_t group_rows = 4;
+                                uint32_t trid = 2;
+                                for (uint32_t begin = 0; begin < live; begin += group_rows) {
+                                    if (begin >= 2 * group_rows) {
+                                        noc_async_read_barrier_with_trid(trid);
+                                    }
+                                    noc_async_read_set_trid(trid);
+                                    const uint32_t end = begin + group_rows < live ? begin + group_rows : live;
+                                    for (uint32_t r = begin; r < end; ++r) {
+                                        fetch(r, xg.get_noc_addr(indices[r], at));
+                                    }
+                                    trid ^= 1;
+                                }
+                                noc_async_read_set_trid(0);
                             }
                         } else {
                             // Hide address-generation latency across four independent tokens.

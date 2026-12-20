@@ -14,11 +14,13 @@ then produces the same BFP8 compute tiles as the standalone expert's BF16 reader
 
 The activation and gate/up weight readers share DRAM. With multiple activation row
 tiles and multiple gate/up weight reads in flight, the activation reader publishes
-each 32-row gather separately to the tilizer. For balanced loads it waits after
-every 12 live rows to limit contention. If the busiest expert on a chip has more
-than twice the mean token count across that chip's experts, the reader skips the
-intermediate waits for that chip. It uses counts already in the device schedule,
-so the decision follows routing changes on each trace replay.
+each 32-row gather separately to the tilizer. On balanced chips, it alternates
+between two NoC transaction IDs every four live rows. Before reusing an ID it
+waits for that group's reads, leaving the newer group in flight. This bounds
+the window at eight rows (16 packets). If an expert receives more than twice
+the mean token count across the chip's experts, the reader issues up to 32
+rows without intermediate waits. The device schedule supplies the token counts
+on each trace replay. Both paths fence all reads before publishing the gather.
 
 For other configurations, full-width segments use one completion barrier per
 batch and half-width segments overlap two groups using separate NoC transaction
