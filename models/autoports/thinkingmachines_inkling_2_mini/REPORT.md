@@ -1,4 +1,4 @@
-Current item: triage MRCR v2 source occurrences and measure the last four histories | started 2026-12-20 08:26:15 UTC | next: GraphWalks then ARC numerical controls | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: measure the twelve GraphWalks BFS requests | started 2026-12-20 09:36:07 UTC | next: ARC numerical checks and the paired low-effort comparison | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -112,24 +112,24 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 08:26:15 UTC
+## Run cost at 2026-12-20 09:36:07 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,400.1233 API-equivalent · 2,630,029,094 tokens
+$1,400.2608 API-equivalent · 2,630,299,421 tokens
 
-41.0625 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+42.2269 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2614188159 | 2593332177 | 0 | 4856216 | 2619044375 | 1398.4294 | 146.3508 |
+| gpt-6.3-astra | 2614457983 | 2593600759 | 0 | 4856719 | 2619314702 | 1398.5669 | 147.5152 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2625110855 | 2603971302 | 0 | 4918239 | 2630029094 | 1400.1233 | 41.0625 |
+| Total (elapsed) | 2625380679 | 2604239884 | 0 | 4918742 | 2630299421 | 1400.2608 | 42.2269 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1117039068 | 1108699326 | 0 | 1880351 | 1118919419 | 585.4117 | 41.0625 |
+| main | 1117308892 | 1108967908 | 0 | 1880854 | 1119189746 | 585.5492 | 42.2269 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -139,7 +139,7 @@ $1,400.1233 API-equivalent · 2,630,029,094 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2625110855 | 2603971302 | 0 | 4918239 | 2630029094 | 1400.1233 | 41.0625 |
+| Total (elapsed) | 2625380679 | 2604239884 | 0 | 4918742 | 2630299421 | 1400.2608 | 42.2269 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -612,7 +612,8 @@ $1,400.1233 API-equivalent · 2,630,029,094 tokens
 | ARC-AGI-2 and FP32 checks of capped, wrong and correct ARC replies | 3356022 | 3347713 | 0 | 3930 | 3359952 | 1.5628 | 1.5006 |
 | measure eight MRCR v2 histories and prepare the ARC effort comparison | 915330 | 867569 | 0 | 3457 | 918787 | 0.8674 | 0.0588 |
 | measure MRCR and stage an isolated W2 accumulation probe | 1052748 | 1039017 | 0 | 3512 | 1056260 | 0.6659 | 0.6983 |
-| Total (elapsed) | 2625110855 | 2603971302 | 0 | 4918239 | 2630029094 | 1400.1233 | 41.0625 |
+| triage MRCR v2 source occurrences and measure the last four histories | 269824 | 268582 | 0 | 503 | 270327 | 0.1375 | 1.1643 |
+| Total (elapsed) | 2625380679 | 2604239884 | 0 | 4918742 | 2630299421 | 1400.2608 | 42.2269 |
 
 <!-- /measured-costs -->
 
@@ -2752,3 +2753,9 @@ W2 integration .022 h through 07:45:21 UTC. 160 guarded host checks passed, incl
 #### MRCR v2 at 6fa2f94e6cf
 
 Interim triage at four of eight. The first, third and fourth runs stopped with empty final answers at the cap. The second had a correct marker, with a 2,192-character continuation that exactly reproduces the eighth occurrence's response, although the request asked for the sixth. Compared against the eight messages following identical user queries, the match was at zero-based message index 1470, expected 1254. This is an occurrence-selection error.
+
+**Final MRCR result.** Mean **13.19%**, task bootstrap 95% 0–38.19%, versus [46.4%](https://thinkingmachines.ai/model-card/inkling-2-mini/) for eight needles at 256K–512K. Six capped during reasoning with no visible answer, zero each. Both completed answers had the right marker at the initial character. The second request scored .0555, as investigated above. The eighth request reproduced the exact 2,792-character answer including marker at the longest Inkling prompt, 572,682 tokens. Verified it matches the requested fourth occurrence among eight, response message 1046. No other scan flags or preemptions. Small stratified sample and six censored outcomes limit inference. The public grader uses all eight. The interval resamples tasks with replacement, without estimating uncertainty from sampling another generation on the same task.
+
+Elapsed 1.92756 h vs 1.5–2.4 h estimated. Serial requests, 3,488,884 input tokens (315,883–572,682, no reuse), 58,262 generated. TTFT 601.429 s engine, 601.613 s client. Inter-token rate 27.38 tokens/s for the active user, client 27.40. Total 8.40 tokens/s over wall time. Host sampling 0/58,256 steps. 1,708 prefill calls took 4,799.65 s, 69.28% of calibrated model time. 58,248 resident intervals averaged 36.510 ms vs 36.531 ms calibrated. The −.020 ms difference is within calibration uncertainty. Counts agree with server metrics.
+
+[Protocol](evals/README.md#mrcr-v2) uses the corrected public MRCR set, one item per source-length octile with each target ordinal represented once. The benchmark bin uses o200k_base prompt plus answer. The model uses the checkpoint tokenizer and template, an 8,192-token generation limit including high effort reasoning and one sample with temperature and top-p 1. Card row selection, effort, budget, sample averaging, exact template and sampling equivalence are unconfirmed. The omissions affect this score substantially. No credit assigned for partial reasoning.
