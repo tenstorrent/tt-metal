@@ -334,6 +334,8 @@ class SD35Transformer2DModel(Module):
         ccl_manager=None,
         parallel_config=None,
         padding_config=None,
+        *,
+        latent_size: tuple[int, int] | None = None,
     ):
         super().__init__()
 
@@ -357,9 +359,10 @@ class SD35Transformer2DModel(Module):
         self.inner_dim = num_attention_heads * attention_head_dim
 
         # Components
+        latent_height, latent_width = (sample_size, sample_size) if latent_size is None else latent_size
         self.pos_embed = PatchEmbed(
-            height=sample_size,
-            width=sample_size,
+            height=latent_height,
+            width=latent_width,
             patch_size=patch_size,
             in_channels=in_channels,
             embed_dim=self.inner_dim,
@@ -532,6 +535,7 @@ class SD35Checkpoint:
         *,
         ccl_manager: CCLManager,
         parallel_config: DiTParallelConfig,
+        latent_size: tuple[int, int] | None = None,
     ) -> SD35Transformer2DModel:
         """Construct an ``SD35Transformer2DModel`` for this checkpoint and load its weights."""
         device = ccl_manager.mesh_device
@@ -563,12 +567,17 @@ class SD35Checkpoint:
             ccl_manager=ccl_manager,
             parallel_config=parallel_config,
             padding_config=padding_config,
+            latent_size=latent_size,
         )
+        subfolder = "transformer"
+        if latent_size is not None and latent_size != (c.sample_size, c.sample_size):
+            # The cached positional embeddings are cropped to this grid.
+            subfolder = f"transformer_{latent_size[0]}x{latent_size[1]}"
         cache.load_model(
             tt_model=model,
             get_torch_state_dict=lambda: self._state_dict,
             model_name=os.path.basename(self._name),
-            subfolder="transformer",
+            subfolder=subfolder,
             parallel_config=parallel_config,
             mesh_shape=tuple(device.shape),
             mesh_device=device,
