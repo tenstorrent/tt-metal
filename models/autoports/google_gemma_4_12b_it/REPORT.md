@@ -1,4 +1,4 @@
-Status: current item: final measurements on release commit 9e3b32d36df (row-sum SDPA, prefill chunk 4096), then card-scored evals MMMLU / MMLU-Pro / AIME 2026 | started: 2026-12-19T18:23Z | next item: REPORT final pass with the eval results | decode DRAM util: 94% (b1, 32K: 28.21 ms/step, floor 26.41 ms)
+Status: current item: card-scored evals on release commit 9e3b32d36df: LiveCodeBench v6 (100 of 131), then GPQA-198 third sample | started: 2026-12-20T00:57Z | next item: REPORT final pass (cost, versions, eval summary) | decode DRAM util: 94% (b1, 32K: 28.22 ms/step, floor 26.41 ms)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
