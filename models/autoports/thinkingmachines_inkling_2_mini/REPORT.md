@@ -1,4 +1,4 @@
-Current item: compare 32K errors across arithmetic variants and reconcile device records | started 2026-12-20 15:17:29 UTC | next: finalize the scope, performance and cost audit | latest B1 32768 DRAM utilization: 37.45% default repeat at 67f1856b425, 37.50% full sweep, 40.00% optional B1
+Current item: make the long-context rank and KL audit reproducible and test it | started 2026-12-20 15:18:24 UTC | next: verify scope, device ledger, measured floors and final cost | latest B1 32768 DRAM utilization: 37.45% default repeat at 67f1856b425, 37.50% full sweep, 40.00% optional B1
 
 # Inkling 2 Mini on QB2
 
@@ -147,24 +147,24 @@ P = passed, F = failed. Each column covers one revision that completed the 22-ca
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 15:17:29 UTC
+## Run cost at 2026-12-20 15:18:24 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,417.4239 API-equivalent · 2,663,637,155 tokens
+$1,417.7269 API-equivalent · 2,664,018,671 tokens
 
-47.9164 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+47.9316 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2647742422 | 2626659205 | 0 | 4910014 | 2652652436 | 1415.7300 | 153.2047 |
+| gpt-6.3-astra | 2648121833 | 2627029803 | 0 | 4912119 | 2653033952 | 1416.0329 | 153.2199 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2658665118 | 2637298330 | 0 | 4972037 | 2663637155 | 1417.4239 | 47.9164 |
+| Total (elapsed) | 2659044529 | 2637668928 | 0 | 4974142 | 2664018671 | 1417.7269 | 47.9316 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1150593331 | 1142026354 | 0 | 1934149 | 1152527480 | 602.7123 | 47.9164 |
+| main | 1150972742 | 1142396952 | 0 | 1936254 | 1152908996 | 603.0153 | 47.9316 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -174,7 +174,7 @@ $1,417.4239 API-equivalent · 2,663,637,155 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2658665118 | 2637298330 | 0 | 4972037 | 2663637155 | 1417.4239 | 47.9164 |
+| Total (elapsed) | 2659044529 | 2637668928 | 0 | 4974142 | 2664018671 | 1417.7269 | 47.9316 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -684,8 +684,9 @@ $1,417.4239 API-equivalent · 2,663,637,155 tokens
 | verify the ten B1 fixtures and document the measured launch choices | 1419194 | 1415936 | 0 | 1317 | 1420511 | 0.6451 | 0.1867 |
 | repeat the 32K baseline on the final serving code and 192 MiB trace reserve | 1930534 | 1923771 | 0 | 2086 | 1932620 | 0.9071 | 0.0185 |
 | cross-check all 16 API reports and profile the default at 32K | 606895 | 573211 | 0 | 2045 | 608940 | 0.5806 | 0.0328 |
-| measure ranks and score errors for 32K disagreements on saved adapter logits | 449332 | 440175 | 0 | 1955 | 451287 | 0.3275 | 0.0190 |
-| Total (elapsed) | 2658665118 | 2637298330 | 0 | 4972037 | 2663637155 | 1417.4239 | 47.9164 |
+| measure ranks and score errors for 32K disagreements on saved adapter logits | 449332 | 440175 | 0 | 1955 | 451287 | 0.3275 | 0.0192 |
+| compare 32K errors across arithmetic variants and reconcile device records | 379411 | 370598 | 0 | 2105 | 381516 | 0.3029 | 0.0150 |
+| Total (elapsed) | 2659044529 | 2637668928 | 0 | 4974142 | 2664018671 | 1417.7269 | 47.9316 |
 
 <!-- /measured-costs -->
 
@@ -3073,7 +3074,7 @@ Recomputed the Wilson limits from the integer outcomes and the 97.5th percentile
 
 #### Default repeat at 67f1856b425
 
-Job 518 took 220.8 s (.0613 h). With the serving selection and 192 MiB reserved for traces, the same 425,335,808 bytes per rank remained after capture. All five widths passed, including the last row and private continuation checks. **B1 15.7676 ms, 37.45%** at 32,768 cached tokens. B16 86.0222 ms, 32.64%. Relative to the full sweep these are +.0172 ms and −.0055 ms. The 32K B1 step consists of 3.788 ms front end, 5.288 ms attention and output projection, .878 ms residual and convolution, 5.060 ms experts including routing, .753 ms tail. The first three uninstrumented prompt controls took .161363, 2.319517 and 20.173669 s for 128, 4,096 and 32,768 respectively, 1.219%, 2.887% and 3.047% useful FPU. The repeat of the original adapter logits was bit exact on **92,426,796/92,426,796** FP32 words, including all unscored rows, with each of three replayed page ends matching too. All times here are device harness measurements. Keep the paired evaluation and speed sweep for the primary results.
+Job 518 took 220.8 s (.0613 h). With the serving selection and 192 MiB reserved for traces, the same 425,335,808 bytes per rank remained after capture. All five widths passed, including the last row and private continuation checks. **B1 15.7676 ms, 37.45%** at 32,768 cached tokens. B16 86.0222 ms, 32.64%. Relative to the full sweep these are +.0172 ms and −.0055 ms. The 32K B1 step consists of 3.788 ms block mixing, gates and QKV, 5.288 ms attention and output projection, .878 ms TP sums and convolution, 5.060 ms experts including routing, .753 ms tail. The uninstrumented prompt controls took .161363, 2.319517 and 20.173669 s for 128, 4,096 and 32,768 respectively, 1.219%, 2.887% and 3.047% useful FPU. The repeat of the original adapter logits was bit exact on **92,426,796/92,426,796** FP32 words, including all unscored rows, with each of three replayed page ends matching too. All times here are device harness measurements. Keep the paired evaluation and speed sweep for the primary results.
 
 #### Rank changes at long positions
 
@@ -3086,3 +3087,5 @@ On the stored 70c002d4a37 adapter results, compare each chosen token to the refe
 | 524,288 | 6 | 4 | 9.52% | 58.53% | .001937 |
 
 Only N+2 and N+30 disagreed at all three lengths. At 32K the choice at N+2 ranked **fifth** in FP32, 1.868515 logits below its leader. The adapter placed the reference leader second by .177740. A small gap between the two highest reference logits does not in itself bound the distance to the chosen token. Even on the 424 agreements the mean KL was more than six times the matched short mean. The accuracy issue extends beyond changes to the greedy choice.
+
+On the same 436 targets, the earlier 4def4a1d25f build missed 14 of the first full 128 versus 9 on 70c002d4a37. Mean KL on this bucket fell from .050203 to .007318. The [W2 change](#w2-trial-at-a4162134089) fixed both recurring offsets at 32K and cut KL at N+2 from .259726 to .061750. But it fixed only six positions overall and broke fourteen, raising first-bucket KL to .018462 and total misses to 20. Five offsets were wrong across all three variants (7, 20, 33, 40 and 53). The W2 change remains rejected. Comparison and ledger review .012 h. Allow .04 h for a reproducible offline report and regression tests of rank, position and KL accounting. No runtime changes.
