@@ -1,4 +1,4 @@
-Status: current item: card-scored evals on release commit 9e3b32d36df: LiveCodeBench v6 (100 of 131), then GPQA-198 third sample | started: 2026-12-20T00:57Z | next item: REPORT final pass (cost, versions, eval summary) | decode DRAM util: 94% (b1, 32K: 28.22 ms/step, floor 26.41 ms)
+Status: current item: BBEH Mini (460, card 53.0 micro avg) on release commit 9e3b32d36df | started: 2026-12-20T05:35Z | next item: REPORT final pass (cost, versions, summary) before the budget ends ~14:05Z | decode DRAM util: 94% (b1, 32K: 28.22 ms/step, floor 26.41 ms)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
@@ -293,7 +293,8 @@ request; 95% intervals; full rows, setups and every difference in the table belo
 Four of six card evals land on or above the card value; GPQA is below the interval by 2 points and Tau2 is below
 because of the user simulator (no external model may be used here). The GPQA gap is not the bfp8 weights (paired
 control) and the served path is no different on AIME, MMLU-Pro, MMMLU and LiveCodeBench, which match or beat the card;
-the remaining candidates are the prompt/answer format and the card's own sampling (unpublished).
+the remaining candidates are the prompt/answer format and the card's own sampling (unpublished). Answer extraction loses
+nothing: in all three runs the only replies without a parsed answer are the ones capped at 65,536 tokens (1 / 1 / 5).
 
 **All runs:**
 | eval | commit / setup | score (95% Wilson) | card | wall | served speed during it | host-sampled share |
