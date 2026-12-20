@@ -19,10 +19,15 @@ Two tests, in the order that matters:
      end even though every summary number improved. Test 1 said "go" on gpt-oss-120b and was wrong;
      this test said "stop" and was right.
 
-Weights only: bf16 or f32 tensors. An FP8 or MXFP4 repo measures its own quantization grid as much
-as the model, so point this at the bf16 release.
+Reads bf16 and f32 directly, and dequantizes natively-quantized checkpoints: FP8 E4M3, and E2M1
+FP4 packed two per byte, both with a companion `.scale` tensor of any block shape. Prefer a bf16
+release where one exists -- a quantized checkpoint has you measuring its own grid as much as the
+model -- but for a model shipped only in FP4/FP8, such as DeepSeek V4.1 Flash, the quantized
+release IS the model and there is nothing more faithful to read.
 
   python wht_screen.py --repo zai-org/GLM-5.3-BF16 --layers 3,20,40,60 --experts 0,1
+  python wht_screen.py --repo deepseek-ai/DeepSeek-V4.1-Flash-1214 --template deepseek \
+                       --layers 3,20,36 --experts 0,1 --kinds w1,w2
   python wht_screen.py --repo zai-org/GLM-5.3-BF16 --list-only
 """
 
@@ -40,6 +45,48 @@ import requests
 HF = "https://huggingface.co/{repo}/resolve/{rev}/{path}"
 UA = {"User-Agent": "safetensors-range-reader/1.0"}  # generic on purpose: no identity goes upstream
 DTYPES = {"BF16": 2, "F32": 4}
+PACKED = {"F8_E4M3", "I8"}  # need a companion scale; I8 holds two E2M1 nibbles per byte
+
+# E2M1: the 4-bit grid shared by MXFP4 and DeepSeek's expert format. Log-spaced, max 6.
+E2M1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], dtype=np.float32)
+
+
+def _e4m3_table():
+    """Every FP8 E4M3 byte as a float32. The 'fn' variant: no infinities, 0x7F/0xFF are NaN."""
+    b = np.arange(256, dtype=np.uint32)
+    sign = np.where(b >> 7 == 1, -1.0, 1.0)
+    exp = (b >> 3) & 0xF
+    mant = (b & 0x7).astype(np.float32)
+    val = np.where(exp == 0, mant * 2.0**-9, (1.0 + mant / 8.0) * 2.0 ** (exp.astype(np.float32) - 7))
+    out = (sign * val).astype(np.float32)
+    out[(b & 0x7F) == 0x7F] = np.nan
+    return out
+
+
+E4M3 = _e4m3_table()
+
+
+def dequantize(payload, dtype, scale, logical_shape):
+    """Raw bytes plus a scale tensor -> float32 of `logical_shape`.
+
+    The scale's shape against the weight's gives the block shape per axis, so this covers a 1x32
+    group along the reduction axis and a 32x32 two-dimensional block alike."""
+    if dtype == "I8":  # two E2M1 nibbles per byte, low nibble first, packed along the last axis
+        lo, hi = payload & 0x0F, payload >> 4
+        v = np.stack([E2M1[lo], E2M1[hi]], axis=-1).reshape(*payload.shape[:-1], -1)
+    elif dtype == "F8_E4M3":
+        v = E4M3[payload]
+    else:
+        raise ValueError(dtype)
+    if v.shape != tuple(logical_shape):
+        raise ValueError(f"unpacked to {v.shape}, expected {tuple(logical_shape)}")
+    if scale is None:
+        return v
+    if scale.ndim != v.ndim or any(v.shape[i] % scale.shape[i] for i in range(v.ndim)):
+        raise ValueError(f"scale {scale.shape} does not tile weight {v.shape}")
+    for ax in range(v.ndim):  # expand each axis by its own block size
+        scale = np.repeat(scale, v.shape[ax] // scale.shape[ax], axis=ax)
+    return (v * scale).astype(np.float32)
 
 
 # ---------------------------------------------------------------- remote reads
@@ -90,26 +137,66 @@ def header(repo, rev, shard, cache):
         return json.load(f)
 
 
-def tensor(repo, rev, shard, hdr, name):
-    """One tensor, fetched as a byte range and decoded to float32."""
-    meta = hdr[name]
-    dt = meta["dtype"]
-    if dt not in DTYPES:
-        raise ValueError(
-            f"{name} is {dt}; this screen reads bf16/f32 only. Use the bf16 release -- a quantized "
-            f"checkpoint would have you measuring its own grid as much as the model."
-        )
+def _bytes(repo, rev, shard, meta):
     lo, hi = meta["data_offsets"]
     base = header_bytes(repo, rev, shard)  # data_offsets are relative to the end of the header
-    buf = _get(
-        HF.format(repo=repo, rev=rev, path=shard),
-        {"Range": f"bytes={base + lo}-{base + hi - 1}"},
-    )
-    if dt == "BF16":
-        w = (np.frombuffer(buf, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+    return _get(HF.format(repo=repo, rev=rev, path=shard), {"Range": f"bytes={base + lo}-{base + hi - 1}"})
+
+
+def logical_shape(meta):
+    """What the tensor means, as against how it is stored: I8 holds two FP4 values per byte."""
+    s = list(meta["shape"])
+    if meta["dtype"] == "I8":
+        s[-1] *= 2
+    return s
+
+
+def tensor(repo, rev, shard, hdr, name, wm=None, cache=None):
+    """One tensor, fetched as a byte range and decoded to float32.
+
+    bf16/f32 come back as they are. A quantized payload is dequantized with its companion
+    `<stem>.scale`, fetched the same way -- possibly from another shard, which is why `wm` and
+    `cache` are needed for those."""
+    meta = hdr[name]
+    dt = meta["dtype"]
+    if dt in DTYPES:
+        buf = _bytes(repo, rev, shard, meta)
+        if dt == "BF16":
+            w = (np.frombuffer(buf, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+        else:
+            w = np.frombuffer(buf, dtype=np.float32)
+        return w.reshape(meta["shape"])
+
+    if dt not in PACKED:
+        raise ValueError(f"{name} is {dt}; this screen reads bf16, f32, F8_E4M3 and I8-packed E2M1")
+
+    stem = name[: -len(".weight")] if name.endswith(".weight") else name
+    sname = next((c for c in (stem + ".scale", stem + ".weight_scale_inv", name + "_scale_inv")
+                  if wm and c in wm), None)
+    scale = None
+    if sname:
+        sshard = wm[sname]
+        shdr = hdr if sshard == shard else header(repo, rev, sshard, cache)
+        smeta = shdr[sname]
+        sbuf = _bytes(repo, rev, sshard, smeta)
+        if smeta["dtype"] == "F8_E8M0":  # unsigned power-of-two scale; 255 is NaN
+            raw = np.frombuffer(sbuf, dtype=np.uint8).astype(np.float32)
+            scale = np.where(raw == 255, np.nan, np.exp2(raw - 127.0))
+        elif smeta["dtype"] == "F8_E4M3":
+            scale = E4M3[np.frombuffer(sbuf, dtype=np.uint8)]
+        elif smeta["dtype"] in DTYPES:
+            scale = (np.frombuffer(sbuf, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32) \
+                if smeta["dtype"] == "BF16" else np.frombuffer(sbuf, dtype=np.float32)
+        else:
+            raise ValueError(f"{sname} is {smeta['dtype']}; unhandled scale type")
+        scale = scale.reshape(smeta["shape"]).astype(np.float32)
+    elif dt == "F8_E4M3":
+        pass  # an unscaled fp8 tensor is self-describing
     else:
-        w = np.frombuffer(buf, dtype=np.float32)
-    return w.reshape(meta["shape"])
+        raise ValueError(f"{name} is {dt} but no companion scale was found")
+
+    payload = np.frombuffer(_bytes(repo, rev, shard, meta), dtype=np.uint8).reshape(meta["shape"])
+    return dequantize(payload, dt, scale, logical_shape(meta))
 
 
 _HDR_LEN = {}
@@ -244,16 +331,21 @@ def screen(name, w, block, rot_block, rng):
 # ---------------------------------------------------------------- selection
 
 
-def select(weight_map, layers, experts, kinds):
+TEMPLATES = {  # naming differs by family; {L} is the layer, {E} the expert, {K} the projection
+    "hf": "model.layers.{L}.mlp.experts.{E}.{K}.weight",
+    "hf-dense": "model.layers.{L}.mlp.{K}.weight",
+    "deepseek": "layers.{L}.ffn.experts.{E}.{K}.weight",
+}
+
+
+def select(weight_map, template, layers, experts, kinds):
     """Tensor names to measure, in a stable order."""
+    tpl = TEMPLATES.get(template, template)
     want = []
     for L in layers:
         for kind in kinds:
-            if experts:
-                for e in experts:
-                    want.append(f"model.layers.{L}.mlp.experts.{e}.{kind}.weight")
-            else:
-                want.append(f"model.layers.{L}.mlp.{kind}.weight")
+            for e in experts or [None]:
+                want.append(tpl.format(L=L, E=e, K=kind))
     return [n for n in want if n in weight_map]
 
 
@@ -265,6 +357,9 @@ def main():
     ap.add_argument("--experts", default="0", help="comma-separated expert indices, or '' for dense MLP")
     ap.add_argument("--kinds", default="down_proj,gate_proj",
                     help="comma-separated projection names, e.g. down_proj,gate_proj,up_proj")
+    ap.add_argument("--template", default="hf",
+                    help="tensor naming: 'hf', 'hf-dense', 'deepseek', or a format string using "
+                         "{L} (layer), {E} (expert) and {K} (projection)")
     ap.add_argument("--block", type=int, default=16, help="block-float block size (BFP4_b uses 16)")
     ap.add_argument("--rot-block", type=int, default=32, help="Hadamard block size")
     ap.add_argument("--transpose", action="store_true", default=True,
@@ -283,7 +378,7 @@ def main():
     wm = idx["weight_map"]
     print(f"{a.repo}: {len(wm)} tensors, {idx['metadata']['total_size'] / 1e12:.2f} TB on disk")
 
-    names = select(wm, layers, experts, kinds)
+    names = select(wm, a.template, layers, experts, kinds)
     if not names:
         print("no tensor matched. Names look like:", file=sys.stderr)
         for n in list(wm)[:8]:
@@ -306,9 +401,11 @@ def main():
                 continue
             lo, hi = meta["data_offsets"]
             if a.list_only:
-                print(f"    {n}  {tuple(meta['shape'])}  {meta['dtype']}  {(hi - lo) / 1e6:.1f} MB")
+                shape = tuple(logical_shape(meta))
+                packed = "" if shape == tuple(meta["shape"]) else f" (stored {tuple(meta['shape'])})"
+                print(f"    {n}  {shape}{packed}  {meta['dtype']}  {(hi - lo) / 1e6:.1f} MB")
                 continue
-            w = tensor(a.repo, a.rev, shard, hdr, n)
+            w = tensor(a.repo, a.rev, shard, hdr, n, wm, a.cache)
             fetched += hi - lo
             if a.transpose and w.ndim == 2:
                 w = w.T
@@ -331,7 +428,8 @@ def main():
               f"-- no outliers for a rotation to flatten")
         if flat:
             gain = max(r["frob_plain"] - r["frob_rot"] for r in flat)
-            print(f"      best Frobenius gain among them: {gain:+.2f} pts")
+            print(f"      best Frobenius gain among them: {gain:+.2f} pts"
+                  + ("" if gain > 0 else "  -- the rotation improved none of them"))
         print(f"  {len(hurt)}/{len(out)} tensors have the rotation making their loudest 1% of channels worse")
 
         if not out:
