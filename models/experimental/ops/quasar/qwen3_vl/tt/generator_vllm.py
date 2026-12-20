@@ -134,9 +134,12 @@ class TT_Qwen3VLProcessingInfo(Qwen3VLProcessingInfo):
     Qwen3VLMultiModalProcessor, info=TT_Qwen3VLProcessingInfo, dummy_inputs=Qwen3VLDummyInputsBuilder
 )
 class Qwen3VLForConditionalGeneration(QwenVLGenerator, SupportsMultiModal):
+    decode_input_update_contract = 1
+
     model_capabilities = {
         "supports_prefix_caching": False,
-        "supports_async_decode": True,
+        # Sampling output must be restaged as the next traced input.
+        "supports_async_decode": False,
     }
 
     def __init__(self, *args, **kwargs):
@@ -370,7 +373,11 @@ class Qwen3VLForConditionalGeneration(QwenVLGenerator, SupportsMultiModal):
         rope_deltas_list: list = kwargs.pop(
             "rope_deltas_all_users", None
         )  # [INFO] update the cos/sin matrices for the current users in the batch
+        # Fresh deltas already use the compacted layout.
         if rope_deltas_list is not None:
             super().update_rope_deltas(rope_deltas_list)
+        elif kwargs.get("slot_remap") is not None:
+            # Leave the remap in kwargs for the shared generator's sampling state.
+            super().remap_rope_deltas(kwargs["slot_remap"])
 
         return super().decode_forward(*args, **kwargs)
