@@ -124,9 +124,11 @@ ones this package applies (the ops' arguments):
                       the strip block queued ahead of it at the NoC0 doors (DESIGN.md 2.48 FIT6; A / B only)
   1D_I0ISS=0          C++: the tt in0 sender's DRAM page issue at noc::C_ISS in0_tt 36 for every page size, not by page bytes
                       (DESIGN.md 2.97 TINY13; A / B only)
-  1D_I0BLK=0          C++: no per-block steps (slot reserve, credit checks) on the tt in0 sender's chain (2.97 TINY13; A / B)
-  1D_I0DOOR=0         C++: the tt in0 sender's block lands at its own read, not after its share of the il block at the doors
-                      (DESIGN.md 2.97 TINY13; A / B only)
+  1D_I0BLK=N          C++: N cycles per block (0: none) for both in0 senders' per-block steps (slot reserve, credit check)
+                      instead of C_I0_BLK 15 (DESIGN.md 2.97 TINY14; TINY13's zone reading was 128 on the tt sender; A / B)
+  1D_I0DOOR=0|2       C++: the tt in0 sender's block lands at its own read (0), or after its share of the il block by the
+                      door's rounds (2: cdiv(Mt ibw, 8) / (ibw cdiv(pcn, 8))), not by p / q (DESIGN.md 2.97 TINY13 /
+                      TINY14; A / B only)
   OUT_POSTED=0        C++ (offline audit only): the acked DRAM output writes of the tree before the KRN hang fix; the
                       launch check refuses every such program, so none reaches a device (DESIGN.md 2.41)
   RD1_SPLIT=1|2       C++ (KRN pricing study, DESIGN.md 2.41 item 4): every NoC1 DRAM read <= 1 KiB per command (1);
