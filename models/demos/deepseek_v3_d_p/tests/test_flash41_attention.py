@@ -92,3 +92,106 @@ def test_layer_zero_attention(mesh_device):
             assert pcc >= 0.99 and relative <= 0.15
     finally:
         ttnn.release_trace(mesh, trace)
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [dict(l1_small_size=24576, trace_region_size=256 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+    indirect=True,
+)
+def test_sparse_owner_and_consumer(mesh_device):
+    """Use the saved prefix only. Layer 3 must read the current layer 2 selection and pair history."""
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import PairSource
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.roles import prefill_roles
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.serving import ServedCache
+
+    if not os.environ.get("DSV41_GOLDEN_CHUNK"):
+        pytest.skip("Requires Flash checkpoint and final chunk at 51200")
+    root = Path(os.environ["DSV41_HF"])
+    check_flash_reference(root)
+    d = Path(os.environ["DSV41_GOLDEN_CHUNK"])
+    config = json.loads((root / "config.json").read_text())["text_config"]
+    start, end = 51200, 56320
+    assert d.name == "chunk_10"
+    roles = prefill_roles(config)
+    assert roles[3].topk_source == 2
+    mesh = mesh_device
+    weights = PrefillCheckpoint(root)
+    served = ServedCache(mesh, 2, end)
+    source = PairSource(mesh, weights, roles[2], config, served)
+    angles = FlashAngles(mesh, end, theta=config["compress_rope_theta"], scaling=config["rope_scaling"])
+    pos = torch.arange(start, end).reshape(1, -1)
+    positions = ttnn.from_torch(pos, dtype=ttnn.uint32, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
+    meta = ttnn.from_torch(
+        torch.tensor([0, start, end]).reshape(1, 1, 1, 3),
+        dtype=ttnn.uint32,
+        device=mesh,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+    def seed(destination, indices, prefix):
+        host = torch.zeros(tuple(destination.shape), dtype=torch.bfloat16)
+        host[0, 0, indices] = prefix.bfloat16()
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(host, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), destination
+        )
+
+    cache = d.parent / "kv_cache"
+    prefix = slice(0, start // 2)
+    with safe_open(cache / "layer_2.safetensors", framework="pt") as f:
+        seed(source.history.kv, prefix, f.get_slice("compress_kv_cache_layer_2")[prefix])
+        seed(source.history.keys, prefix, f.get_slice("index_k_cache_layer_2")[prefix])
+
+    calls = []
+    for layer in (2, 3):
+        op = FlashAttention(mesh, weights, layer, 2, pairs=source, owner=layer == 2)
+        with safe_open(cache / f"layer_{layer}_at_51200.safetensors", framework="pt") as f:
+            seed(
+                op.window.cache,
+                torch.arange(start - 128, start) % DEPTH,
+                f.get_tensor(f"window_kv_cache_layer_{layer}"),
+            )
+        with safe_open(d / f"layer_{layer:02}.safetensors", framework="pt") as f:
+            x = ttnn.from_torch(
+                f.get_tensor("attn_in").reshape(1, 1, 5120, -1),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2),
+            )
+            calls.append((op, x, f.get_tensor("attn_out").float()))
+            if layer == 2:
+                gold = f.get_tensor("topk").long().sort(dim=-1).values
+
+    def forward():
+        rope = angles(positions)
+        return [op(x, rope, meta, angles=angles, positions=positions) for op, x, _ in calls]
+
+    for _ in range(2):
+        forward()
+    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        outputs = forward()
+    finally:
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    try:
+        ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+        ids = _read(source.selected).reshape(5120, 640)[:, 128:].contiguous() - 2 * DEPTH
+        assert (ids >= 0).all() and (ids < ((pos.T + 1) // 2)).all()
+        assert (ids.sort(dim=-1).values.diff(dim=-1) > 0).all()
+        ranks = torch.searchsorted(gold, ids).clamp_max(511)
+        overlap = (gold.gather(1, ranks) == ids).float().mean()
+        print(f"[SC1] layer 2 selected pair overlap {overlap.item()}", flush=True)
+        # Gate the attention output. Two close candidates can exchange ranks at the cutoff.
+        actual = [_host(y).float() for y in outputs]
+        for i, (got, (_, _, want)) in enumerate(zip(actual, calls, strict=True)):
+            error = (got - want).norm() / want.norm()
+            pcc = torch.corrcoef(torch.stack((got.flatten(), want.flatten())))[0, 1]
+            print(f"[SC1] layer {i+2} sparse attention PCC {pcc.item()} relative L2 {error.item()}", flush=True)
+            assert pcc >= 0.99 and error <= 0.15
+        ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+        for got, y in zip(actual, outputs, strict=True):
+            assert torch.equal(got, _host(y).float())
+    finally:
+        ttnn.release_trace(mesh, trace)

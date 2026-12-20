@@ -96,7 +96,16 @@ def test_flash_expert_layer(mesh_device):
         ttnn.end_trace_capture(mesh, trace, cq_id=0)
     try:
         ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-        _routing_metrics(_host(weights).float(), router)
+        scores = _host(weights).float()
+        _routing_metrics(scores, router)
+        matched = ((scores > 0) == (router > 0)).all(dim=-1)
+        assert matched.any()
+        weight_error = (scores[matched] - router[matched]).norm() / router[matched].norm()
+        print(
+            f"[SC1] identical expert sets {matched.sum().item()}/5120 weight relative L2 {weight_error.item()}",
+            flush=True,
+        )
+        assert weight_error <= 0.05
         got = _host(out).float()
         pcc = torch.corrcoef(torch.stack((got.flatten(), target.flatten())))[0, 1]
         error = (got - target).norm() / target.norm()
@@ -106,3 +115,20 @@ def test_flash_expert_layer(mesh_device):
         assert torch.equal(_host(out).float(), got)
     finally:
         ttnn.release_trace(mesh, trace)
+
+    # Repeat a real token across the mesh so every token selects the same six experts.
+    # Every output must agree with that token under the original routing distribution.
+    repeated = _host(x)[:1].expand(5120, -1).contiguous().view(1, 1, 5120, -1)
+    skew = ttnn.from_torch(
+        repeated,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2),
+    )
+    skew_scores = op.route(skew, positions)
+    assert torch.equal(_host(skew_scores).float(), scores[:1].expand_as(scores))
+    skew_output = _host(op.combine(skew, skew_scores)).float()
+    error = (skew_output - got[:1]).norm(dim=1) / got[0].norm()
+    print(f"[SC1] all 5120 tokens on six experts, maximum row relative L2 {error.max().item()}", flush=True)
+    assert error.max() <= 0.01
