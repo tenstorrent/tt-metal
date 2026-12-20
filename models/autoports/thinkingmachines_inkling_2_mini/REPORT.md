@@ -1,4 +1,4 @@
-Current item: check FP32 agreement at the tail of all four selected ARC requests | started 2026-12-20 12:38:06 UTC | next: paired lower effort comparison on 48 ARC tasks | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: score the ARC tails and verify each 128-position bucket | started 2026-12-20 12:38:52 UTC | next: paired lower effort comparison on the original tasks | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2785,3 +2785,11 @@ Release review and link checks .04 agent h. The launch guide now uses the single
 Eight of twelve requests complete. At row 101 the visible final line ended after 99 commas, with an opening bracket and no closing bracket. No salvage or normalization. At row 150 the answer had the expected marker and list syntax but only one predicted node and zero matching nodes out of 783. Of the other six, rows 124 and 152 returned both expected sets exactly and four returned no visible answer.
 
 All four card samples completed, end-to-end worker 7.93 h with clean exit at 12:37:54 UTC. GraphWalks mean set F1 .25. Run the preselected four FP32 tail checks on 2cacbe1033c with serving defaults. Expected .12 h including warmup, 2,048 scored rows plus exact independent and shared-cache checks.
+
+**Final GraphWalks result.** Mean set F1 **25.00%** (task bootstrap 95% 0–50.00%) vs [69.7%](https://thinkingmachines.ai/model-card/inkling-2-mini/). Three exact sets including row 140 at depth nine. Two wrong sets, rows 150 and 103, both singletons with no overlap against targets of size 783 and 1,750. Six capped before any visible answer and one in the middle of its final list, all zero. No other scanner flags or preemptions. There was no final-line whitespace issue. This is 12 stratified BFS requests only. The [sampling method](evals/README.md#graphwalks) balances depth and answer size and admits the empty target. Each prompt is original and unabridged. The exact card rows, depth mix, template, grading statistic, sampling, effort and limits are unspecified. One high-effort sample per prompt, 32,768 generated-token cap, no retries. The bootstrap resamples these twelve equally, with no adjustment for stratification or generation variance.
+
+3.03667 h elapsed vs 1.4–4 h estimated. Serial, 3,030,043 prompt tokens (252,291–252,761, zero cached), 282,030 generated. Engine TTFT 255.640 s, 35.86 tokens/s active user. Client 255.744 s, 35.87 tokens/s. Total 25.80 tokens/s wall. Host 0/282,023 steps, all full-device. 1,488 prefill calls occupied 3,059.37 s, 28.00% of calibrated model time. Resident 282,011 intervals, 27.883 ms observed vs 27.889 ms calibrated. The −.006 ms difference is below measurement precision. Usage matched engine timing counters for all four suites.
+
+### ARC-1 generated tails at 2cacbe1033c
+
+Add the original four recorded windows to the offline report validator. Estimate .03 h. Use original input plus completion length minus 513 as the first absolute logit index. The final target is the final generated token. The test compares the whole vocabulary even at the capped positions and gives no credit in the task grader.

@@ -23,6 +23,15 @@ class AdapterReport(unittest.TestCase):
     def test_accept(self):
         self.assertIn("| generated | all | 67 |", report(read(sample(), ["agent_first"])))
 
+    def test_arc_tails(self):
+        for case, start in (("cap1", 33946), ("cap2", 32892), ("wrong", 28161), ("pass", 17472)):
+            left, full, chosen = POPULATIONS["agent_arc_" + case]
+            self.assertEqual(full, chosen)
+            self.assertEqual(sum(full), 512)
+            self.assertEqual(left % 128, 0)
+            self.assertEqual(left + 128 - full[0], start)
+            self.assertEqual(left + 128 * (len(full) - 1) + full[-1], start + 512)
+
     def test_invalid(self):
         a, b, c = sample()
         for lines in (
