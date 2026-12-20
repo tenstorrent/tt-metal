@@ -9,6 +9,8 @@ owns it only, and ownership is row // R within a pass, so it moves with R: stcap
 and failed on exactly the moved rows, 2 x 3072 elements per moved row). Also checked: each chip's partial equals the
 uncapped one on the rows it owns in both. Prints R / passes / Lb per call, the warm times and the peaks.
 Caps: env STCAP_CAPS (comma list of NEMOCHONK_MQA_ST_ELEMS values; default 8388608,33554432).
+A/B instead of caps: STCAP_AB=VAR=a,b (e.g. NEMOCHONK_SEL32_FAST=0,1): every run at the default cap, VAR=a the
+reference; the same identity checks (y, caches, per-chip partials) against it.
 Run: python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa.sparse_prefill.test_st_cap [cases]
 """
 import os
@@ -28,6 +30,14 @@ from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import gol
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import prefill as P
 
 CAPS = os.environ.get("STCAP_CAPS", f"{8 << 20},{32 << 20}").split(",")
+AB = os.environ.get("STCAP_AB")
+
+
+def runs():
+    if AB:
+        var, vals = AB.split("=", 1)
+        return [(f"{var}={v}", {var: v, "NEMOCHONK_MQA_ST_ELEMS": str(32 << 20)}) for v in vals.split(",")]
+    return [("uncapped", {"NEMOCHONK_MQA_ST_ELEMS": "0"})] + [(f"cap {c}", {"NEMOCHONK_MQA_ST_ELEMS": c}) for c in CAPS]
 
 
 def t0_bucket(n):
@@ -93,8 +103,8 @@ def main():
             a = p0 % 32
             T0 = t0_bucket(n)
             T = T0 if (a == 0 or a + n <= T0) else T0 + 32
-            for tag, cap in [("uncapped", "0")] + [(f"cap {c}", c) for c in CAPS]:
-                os.environ["NEMOCHONK_MQA_ST_ELEMS"] = cap
+            for tag, env in runs():
+                os.environ.update(env)
                 R, Tp, Lb = P.stable_plan(T, nd, p0 - a, B)
                 call(caches, pt_row, p0, n)  # compile
                 ys, dt = call(caches, pt_row, p0, n)
@@ -105,7 +115,7 @@ def main():
                 res[tag] = (ys, kv, ki, own)
                 print(f"RUN {p0}+{n} {tag}: R {R} passes {Tp // (nd * R)} Lb {Lb} R*Lb {R * Lb / 2**20:.1f}M; "
                       f"warm {dt:.1f} ms per layer", flush=True)
-            y0, kv0, ki0, own0 = res["uncapped"]
+            y0, kv0, ki0, own0 = res[runs()[0][0]]
             s0 = y0.float().sum(0)
             for tag in list(res)[1:]:
                 y1, kv1, ki1, own1 = res[tag]
@@ -128,6 +138,8 @@ def main():
             ttnn.deallocate(caches.idx)
     finally:
         os.environ["NEMOCHONK_MQA_ST_ELEMS"] = "0"
+        if AB:
+            os.environ.pop(AB.split("=", 1)[0], None)
         CM.close_mesh(mesh)
     print("FAILS", fails, flush=True)
     return 1 if fails else 0

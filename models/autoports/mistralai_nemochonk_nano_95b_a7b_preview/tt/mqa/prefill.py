@@ -243,10 +243,11 @@ def _sel32_keep(w, hq, qI, kI, first_pos):
     wI32 = ttnn.linear(hq, w["i_ww_raw"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.float32)  # [1,1,R,32]
     wI32 = ttnn.multiply(wI32, G.W_SCALE)
     sc32 = SEL.scores32(qI, kI, wI32, first_pos)
-    finite = ttnn.gt(sc32, -1e30)
     if int(kI.shape[2]) <= TOPK:
+        finite = ttnn.gt(sc32, -1e30)
+        ttnn.deallocate(sc32)
         return finite
-    keep = SEL.select(sc32, finite)
+    keep = SEL.select(sc32)  # (FAST: no finite mask; else select computes it)
     ttnn.deallocate(sc32)
     return keep
 

@@ -12,6 +12,11 @@ bf16-rounded scores (a known defect, README "bf16 selection"). Here:
     select on the 32-bit order keys; exact, with a rescan when the candidates overflow CAP);
   * keep = finite & (sc32 >= tau32): ties at tau32 are kept (the bf16 path's rule; the golden's torch.topk keeps
     exactly 2048), counted in STATS.
+NEMOCHONK_SEL32_FAST=1 (opt-in until its device check; sel32_prof1): the same results with fewer passes over the
+fp32 [R, L] scores: relu fused into the head-weight multiply, the kernel reads tau_b itself (sc_b at the top-k's last
+index; ttnn.gather took 5.5 ms per pass) and scans with plain unrolled loads, keep = sc32 >= max(tau32, -1e30)
+(equals finite & (sc32 >= tau32): a finite tau32 implies finite; a -inf tau32, a row with < 2048 causal keys, keeps
+exactly the finite keys). sel32_prof1 measured bit-equality of the stock-op parts; FAST=0 is the reference.
 STATS (tests): a dict -> per call counters read from the device (synchronizes): rows, tie rows (keep > 2048), tie
 extra keys, candidate overflows (rescans), max candidates, errors (need outside the candidates; must stay 0).
 """
@@ -30,6 +35,10 @@ TOPK = 2048
 CAP = 4096  # candidate keys per row kept in L1 (more: two rescans of the row)
 HALF = 13312 + 4 * CAP  # scratch per RISC (kernels/sel32.cpp)
 STATS = None
+
+
+def fast() -> bool:
+    return os.environ.get("NEMOCHONK_SEL32_FAST", "0") != "0"
 
 
 def enabled() -> bool:
@@ -80,7 +89,12 @@ def scores32(qI, kI, wI32, first_pos: int):
         qh = ttnn.slice(qI, [0, h, 0, 0], [1, h + 1, R, 128])
         s = ttnn.matmul(qh, kI, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=_cfg())  # [1,1,R,L]
         wh = ttnn.slice(wI32, [0, 0, 0, h], [1, 1, R, h + 1])
-        s = ttnn.multiply(ttnn.relu(s), wh)
+        if fast():
+            s2 = ttnn.multiply(s, wh, input_tensor_a_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)])
+            ttnn.deallocate(s)
+            s = s2
+        else:
+            s = ttnn.multiply(ttnn.relu(s), wh)
         if acc is None:
             acc = s
         else:
@@ -101,12 +115,14 @@ def _cores(mesh):
     return [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
 
 
-def tau32(sc32, tau_b, out=None):
+def tau32(sc32, tau_b, out=None, sc_b=None):
     """sc32 fp32 [1,1,R,L] TILE, tau_b bf16 [1,1,R,1] TILE -> out uint32 [1,1,R,32] TILE (sel32.cpp: col 0 tau32 bits;
     cols 1..5: keep count, candidates, flags, above, need; 6..8 debug)."""
     mesh = sc32.device()
     R, L = int(sc32.shape[2]), int(sc32.shape[3])
-    assert R % 32 == 0 and L % 32 == 0 and sc32.dtype == ttnn.float32 and tau_b.dtype == ttnn.bfloat16
+    fst = sc_b is not None  # FAST: tau_b is the uint32 [R, 1] TILE top-k index, sc_b the bf16 scores
+    assert R % 32 == 0 and L % 32 == 0 and sc32.dtype == ttnn.float32
+    assert (tau_b.dtype == ttnn.uint32) if fst else (tau_b.dtype == ttnn.bfloat16)
     cores = _cores(mesh)
     per = -(-R // len(cores))
     rows = {(c.x, c.y): [min(R, i * per), max(0, min(R, (i + 1) * per) - min(R, i * per))]
@@ -116,12 +132,13 @@ def tau32(sc32, tau_b, out=None):
                                              ttnn.DRAM_MEMORY_CONFIG)
     P = FusedProgram(mesh, "sel32")
     cb = dict(cb_bs=P.cb("bs", cores, ttnn.uint32, 1, page=2 * HALF))
-    named = dict(CAP=CAP, **cb)
-    common = [sc32.buffer_address(), tau_b.buffer_address(), out.buffer_address(), L]
+    named = dict(CAP=CAP, FAST=int(fst), **cb)
+    common = [sc32.buffer_address(), tau_b.buffer_address(), out.buffer_address(), L,
+              sc_b.buffer_address() if fst else 0]
     pc = lambda chip, c: rows[(c.x, c.y)]  # noqa: E731
     P.add_role(Role(name="sel32", source=f"{KDIR}/sel32.cpp", named=named, variants=[Variant(cores)],
                     common={"brisc": common, "ncrisc": common}, per_core={"brisc": pc, "ncrisc": pc}))
-    P.run(extra_tensors=[sc32, tau_b, out])
+    P.run(extra_tensors=[sc32, tau_b, out] + ([sc_b] if fst else []))
     return out
 
 
@@ -142,25 +159,33 @@ def select(sc32, finite=None):
     """sc32 fp32 [1,1,R,L] (L > 2048) -> keep (bool-like [1,1,R,L]): the exact fp32 top-2048 (ties kept)."""
     R, L = int(sc32.shape[2]), int(sc32.shape[3])
     assert L > TOPK
-    finite = finite if finite is not None else ttnn.gt(sc32, -1e30)
     sc_b = ttnn.typecast(sc32, ttnn.bfloat16)
     idx = ttnn.experimental.topk_large_indices(ttnn.to_layout(sc_b, ttnn.ROW_MAJOR_LAYOUT), k=TOPK)
     last = ttnn.slice(idx, [0, 0, 0, TOPK - 1], [1, 1, R, TOPK])
     last = ttnn.typecast(ttnn.to_layout(last, ttnn.TILE_LAYOUT), ttnn.float32)
     last = ttnn.typecast(ttnn.minimum(last, float(L - 1)), ttnn.uint32)  # sentinel -> a future key (-inf)
-    tau_b = ttnn.gather(sc_b, -1, last)
+    fst = fast()
+    tau_b = last if fst else ttnn.gather(sc_b, -1, last)
     # the kernel writes raw 32-bit words: into an fp32 tensor, so col 0 is tau32 with no conversion. ttnn.bitcast of
     # the uint32 output truncated tau32 to tf32 (sel32_t32: 48 / 128 rows bit-equal, 0xbeffbc3a -> 0xbeffa000), and
     # the keep mask then differed from the selected count (sel32_t4 / sel32_keep1).
     out = tau32(sc32, tau_b, out=ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, R, 32]), ttnn.float32,
                                                                  ttnn.TILE_LAYOUT, sc32.device(),
-                                                                 ttnn.DRAM_MEMORY_CONFIG))
+                                                                 ttnn.DRAM_MEMORY_CONFIG), sc_b=sc_b if fst else None)
     if STATS is not None:  # counters are small integers (fp32 denormals would read back as 0): a uint32 rerun
-        ou = tau32(sc32, tau_b)
+        ou = tau32(sc32, tau_b, sc_b=sc_b if fst else None)
         _stats(ou, R)
         ttnn.deallocate(ou)
     t32 = ttnn.slice(out, [0, 0, 0, 0], [1, 1, R, 1])  # fp32 data movement: bit-exact (sel32_t32 J)
-    keep = ttnn.logical_and(finite, ttnn.ge(sc32, t32))
-    for t in (sc_b, idx, tau_b, out, t32):
+    if fst:
+        t32c = ttnn.maximum(t32, -1e30)
+        keep = ttnn.ge(sc32, t32c)
+        ttnn.deallocate(t32c)
+        if finite is not None:
+            ttnn.deallocate(finite)
+    else:
+        finite = finite if finite is not None else ttnn.gt(sc32, -1e30)
+        keep = ttnn.logical_and(finite, ttnn.ge(sc32, t32))
+    for t in (sc_b, idx, out, t32) + (() if fst else (tau_b,)):
         ttnn.deallocate(t)
     return keep
