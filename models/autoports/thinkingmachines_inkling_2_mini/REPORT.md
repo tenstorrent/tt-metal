@@ -1,4 +1,4 @@
-Current item: finish GraphWalks depths eight through ten | started 2026-12-20 11:37:20 UTC | next: compare captured ARC tails to FP32 then run the lower effort control | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
+Current item: check FP32 agreement at the tail of all four selected ARC requests | started 2026-12-20 12:38:06 UTC | next: paired lower effort comparison on 48 ARC tasks | latest B1 32768 DRAM utilization: 37.50% served schedule at 70c002d4a37, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2783,3 +2783,5 @@ Release review and link checks .04 agent h. The launch guide now uses the single
 #### GraphWalks BFS at 6fa2f94e6cf
 
 Eight of twelve requests complete. At row 101 the visible final line ended after 99 commas, with an opening bracket and no closing bracket. No salvage or normalization. At row 150 the answer had the expected marker and list syntax but only one predicted node and zero matching nodes out of 783. Of the other six, rows 124 and 152 returned both expected sets exactly and four returned no visible answer.
+
+All four card samples completed, end-to-end worker 7.93 h with clean exit at 12:37:54 UTC. GraphWalks mean set F1 .25. Run the preselected four FP32 tail checks on 2cacbe1033c with serving defaults. Expected .12 h including warmup, 2,048 scored rows plus exact independent and shared-cache checks.
