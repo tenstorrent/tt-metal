@@ -168,6 +168,7 @@ DB_SCHEMA = [
     Column("topk_xl_move_segment", "bool", True, "configuration"),
     Column("topk_xl_presorted", "bool", True, "configuration"),
     Column("transpose_block", "bool", True, "configuration"),
+    Column("transpose_reinit", "int64", True, "configuration"),
     Column("unpack_transpose_faces", "string", True, "configuration"),
     Column("unpack_transpose_within_face", "string", True, "configuration"),
     Column("unpacker_engine_sel", "string", True, "configuration"),
