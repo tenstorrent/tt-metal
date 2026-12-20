@@ -560,6 +560,10 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   - Queued as rc_final at 28cfccbdbc3, the release config (interim B=16, SEL32, MoE defaults): bench, gpqa10
     (regression), tb41 subset. A final_speed job (decode util per batch/context, prefill per length) is being prepared
     by the framework agent.
+- 02:11Z rc_served6 done (rc=0, 5 h, no hang at interim B=16). tbsci-poc: 0/3. All three trials hit the PoC's 2 h agent
+  cap (AgentTimeoutError, 0.25 x the tasks' own 8 h) while still working: 150-206K output tokens and 165-264 steps
+  each. Not a score; it does not compare with the card's 18.1. At ~2+ h per trial, the full 70 tasks (~50 h at 3-4
+  concurrent) don't fit the budget. TB-Science is recorded as not run, and the time goes to TB 4.1.
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
