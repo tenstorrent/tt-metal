@@ -282,6 +282,30 @@ keys plus binary remainders (<= 5 sizes per kind for every key bucket to 1M), co
   431.2 ms at 122880+8192 (stkc_t1: 242.6), +65-78 % on the MQA layer past 64K. Model prefill at 32K is unchanged
   (sel32_model1). Default since this check (with FP8IDX, its prerequisite; NEMOCHONK_MQA_SEL32=0 off).
 
+## SEL32 cost: floor, profile, faster version (lead, after the default flip)
+Served long-context prefill (rc_served5 rows at 118-198K) pays the SEL32 extra on every prefix-hit chunk: +188 ms per
+MQA layer per 8192-row chunk at Lb 128K (431 vs 243 ms, sel32_t5 / stkc_t1), +83 ms at 64K.
+- sel32_prof1 (f7cc4e4940d, test_sel32_prof, per stable pass of R 256 x Lb 131072 = 33.6M scores per chip, each op
+  synchronized): bf16 selection 10.6 ms, SEL32 33.1 ms, extra 22.5 ms per pass (x 8 passes = 180 ms, the measured
+  +188). Extra by op: fp32 score chain 14.1 ms (4 matmuls 3.7, relu 2.8, head-weight multiply 2.8, adds 2.8, causal
+  gt + where 1.7; the bf16 indexer_score_dsa + to_layout: 2.4), sel32.cpp 9.2 ms, fp32 finite / ge / and 2.4 (bf16:
+  1.2), typecast 0.5. In both paths, ttnn.gather of one value per row: 5.5 ms per pass. R 512 x Lb 65536: extra
+  19.5 ms per pass (kernel 6.1).
+- Floor of the extra (per pass at 128K, per chip): fp32 scores written once (128 MB, 0.6 ms at ~220 GB/s writes) and
+  read by the select (0.3 ms at ~420 GB/s) and by the compare (0.3 ms); the matmul FPU work, 4 x 8 x 4096 x 4 =
+  524K tile products at HiFi4 (64 cycles, 110 cores, 0.95 GHz), is 0.3 ms per pass. About 1-2 ms per pass if fused, against 22.5 measured. sel32.cpp's own floor
+  is one read of the scores (0.3 ms). It measured 9.2 ms, about 45 cycles per value on the scalar RISC-V (volatile
+  loads, branchy key compare).
+- Faster version (approved: S1 + S2, only if bit-equal; NEMOCHONK_SEL32_FAST, d1ab5858f8b):
+  S1, stock ops, bit-equal in sel32_prof1: relu fused into the multiply (input_tensor_a_activations) -2.5 ms; keep =
+  ge(sc32, max(t32, -1e30)) without finite / logical_and -1.6 ms; tau_b read by the kernel from sc_b at the top-k's
+  last index instead of ttnn.gather -5.4 ms. S2: the kernel's scan with plain unrolled loads (estimated 2-3x on 9.2 ms).
+  Bound: -14 to -15.5 ms per pass, about 65 % of the extra (115-125 ms per 8192-row chunk at ~120K). Check sel32_fast1.
+- NOT DONE: a fused fp32 indexer-score kernel (4 matmul heads, relu, head weights, sum, causal mask in one program;
+  scores written once as fp32 and bf16). With S1 + S2 it would bring the extra to about 2-3 ms per pass, about 90 %
+  of it. Estimate 4 h or more (FPU accumulation trap above: needs the same packer_l1_acc fp32 path, re-validation of
+  the overlap). Bound recorded; not built.
+
 ## Speed vs dense (sp_bench2, hifi4, per layer, under the decode L1 reservation)
 Fresh 8K: sparse 132 ms, dense 26.3 ms. 32K as 4 x 8K chunks: sparse 138 / 183 / 318 / 215 ms (indexer 96-220 ms a
 chunk, attention 24-91, combine 9.6), dense 26 / 49 / 81 / 104. 32K in one call: sparse 530, dense 258. Sparse stays
