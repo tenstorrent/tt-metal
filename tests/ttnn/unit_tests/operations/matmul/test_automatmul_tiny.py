@@ -222,6 +222,21 @@ def test_tiny8_1d_scope(device):
         run(device, 40, 2048, 2048, 8, plan="1D", wdt="bf8", fid="HiFi2")
 
 
+def test_tiny_pk_rep(device):
+    """TINY17 (DESIGN.md 2.97 TINY17): where the 1D on 8-row tiles takes the call (M 64 K 2048 N 2048 bf16: below BANDS'
+    price), PK replaces it without the compute test (the terms they share: the sender's pages, the il read, the writer's
+    pages; PK's compute the shorter); PK_REP=0: TINY16's test, which refuses PK here (its block under the il read of its
+    block at one slice per core), so the th-row program keeps the call."""
+    from ttnn._experimental.automatmul import _debug
+
+    info = run(device, 64, 2048, 2048, 8, fid="HiFi4")
+    assert info.get("mode") == "1D" and str(info.get("in0")) == "pk4", info
+    with _debug.force(PK_REP="0"):
+        info0 = run(device, 64, 2048, 2048, 8, fid="HiFi4")
+    assert info0.get("mode") == "1D" and str(info0.get("in0")) == "tt", info0
+    assert float(info["t_us"]) < float(info0["t_us"]), (info, info0)
+
+
 # PK (DESIGN.md 2.103): 8 / 16-row calls computed on 32-row tiles in the 1D program: the amm in0 sender stacks 32 / th
 # pages of a K column into one 32-row tile (one read per page), the row MOP reads the stacked 8-row pages with its own SrcB
 # walk (16-row pages are the 32x32 face layout already), the writer splits each 32-row output tile back into th-row pages
