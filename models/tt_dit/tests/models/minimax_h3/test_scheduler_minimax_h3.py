@@ -7,6 +7,7 @@ x0 = x_t + sigma*v (a plus), and a sigma grid whose terminal 0 counts toward the
 Golden digests come from a run verified bit-exact against the minimax-h3 diffusers branch."""
 
 import hashlib
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -174,6 +175,48 @@ def test_lcm_step_matches_comfy_sample_lcm(shift):
     for i in range(scheduler.num_inference_steps):
         sample = scheduler.lcm_step(i, sample, -comfy_model(sample, scheduler.sigmas[i]), noise)
     assert torch.equal(sample, reference)
+
+
+def _comfy_sample_res_multistep(model, x, sigmas):
+    """ComfyUI's `sample_res_multistep` (comfy/k_diffusion/sampling.py, `res_multistep` at eta 0, cfg_pp off) with
+    the flow model's `CONST` sampling, typed out. `model` returns ComfyUI's output, noise minus clean."""
+    old_denoised = None
+    for i in range(len(sigmas) - 1):
+        sigma, sigma_next = float(sigmas[i]), float(sigmas[i + 1])
+        denoised = x - model(x, sigmas[i]) * sigma
+        if sigma_next == 0 or old_denoised is None:
+            x = x + (x - denoised) / sigma * (sigma_next - sigma)
+        else:
+            t, t_next, t_prev = -math.log(sigma), -math.log(sigma_next), -math.log(float(sigmas[i - 1]))
+            h = t_next - t
+            c2 = (t_prev - t) / h
+            phi1 = math.expm1(-h) / -h
+            phi2 = (phi1 - 1) / -h
+            x = math.exp(-h) * x + h * ((phi1 - phi2 / c2) * denoised + phi2 / c2 * old_denoised)
+        old_denoised = denoised
+    return x
+
+
+@pytest.mark.parametrize("shift", [VIDEO_SHIFT, AUDIO_SHIFT])
+@pytest.mark.parametrize("forwards", [6, 8])
+def test_res_multistep_step_matches_comfy_sample_res_multistep(shift, forwards):
+    scheduler = MiniMaxH3Scheduler(shift=shift)
+    scheduler.set_timesteps(forwards + 1)
+
+    def comfy_model(x, sigma):
+        return torch.tanh(x) * sigma + 0.25 * x.flip(-1)
+
+    start = torch.randn(3, 128, generator=torch.Generator().manual_seed(11))
+    reference = _comfy_sample_res_multistep(comfy_model, start, scheduler.sigmas)
+
+    sample, clean = start, None
+    for i in range(scheduler.num_inference_steps):
+        velocity = -comfy_model(sample, scheduler.sigmas[i])
+        stepped, clean = scheduler.res_multistep_step(i, sample, velocity, clean)
+        if i == 0:  # the first step is the Euler step
+            assert torch.allclose(stepped, sample + scheduler.step_coefficient(0) * velocity, rtol=0, atol=1e-6)
+        sample = stepped
+    assert torch.allclose(sample, reference, rtol=0, atol=1e-5)
 
 
 def test_lcm_last_step_is_the_clean_latent_and_draws_no_noise():

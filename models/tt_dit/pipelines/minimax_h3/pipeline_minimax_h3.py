@@ -5345,12 +5345,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         attention = None
         if not (first_stage or after_lowres or _step_cache_threshold(step_cache_default)):
             attention = "dense" if self._sol_schedule is None or all(sol_dense_steps) else "sol"
-        lcm = sampler(os.environ, self._lowres_weights(), (job_kind, len(timesteps)), attention) == "lcm"
+        chosen = sampler(os.environ, self._lowres_weights(), (job_kind, len(timesteps)), attention)
+        lcm, multistep = chosen == "lcm", chosen == "res_multistep"
+        lcm_on_device = lcm_on_device and lcm
         # Refused here, before the denoise holds anything on the devices. A PDD head is fused to the mean velocity
         # over its step's interval, exact for an Euler step only: `sample + sigma * v` is not the clean latent.
-        if lcm and (endpoints is not None or self._pdd is not None):
+        if (lcm or multistep) and (endpoints is not None or self._pdd is not None):
             raise ValueError(
-                "the LCM step has no form for a model that takes step endpoints or has PDD heads: "
+                f"the {chosen} step has no form for a model that takes step endpoints or has PDD heads: "
                 "use the Euler sampler"
             )
         if lcm and sampler_noise is None:
@@ -5617,10 +5619,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             else nullcontext()
         )
         step_cache, valid_rows = self._step_cache(transformer, rung, layout.sequence_length, step_cache_default)
-        lcm_rows = None
-        if lcm:
+        lcm_rows = None  # the host's fp32 rows a sampler other than Euler steps, video then audio
+        cleans = [None, None]  # res_multistep: the previous step's clean latents, video then audio
+        if lcm or multistep:
             lcm_rows = (video_rows[num_cond:].float().clone(), audio_rows[num_cond_audio:].float().clone())
-            self._log(f"sampler: lcm, {len(timesteps)} steps" + (", stepped on the device" if lcm_on_device else ""))
+            self._log(
+                f"sampler: {chosen}, {len(timesteps)} steps" + (", stepped on the device" if lcm_on_device else "")
+            )
 
         def forward(**inputs):
             if step_cache is None:
@@ -5711,15 +5716,32 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                         # The step's noise needs no model output: drawn here, video then audio as the step
                         # draws them, it costs no clip time while the device still computes the forward.
                         drawn = (
-                            scheduler.lcm_noise(i, lcm_rows[0], sampler_noise),
-                            audio_scheduler.lcm_noise(i, lcm_rows[1], sampler_noise),
+                            (
+                                scheduler.lcm_noise(i, lcm_rows[0], sampler_noise),
+                                audio_scheduler.lcm_noise(i, lcm_rows[1], sampler_noise),
+                            )
+                            if lcm
+                            else (None, None)
                         )
-                        for rows, velocity, schedule, noise, held, capacity in (
-                            (lcm_rows[0], video_velocity, scheduler, drawn[0], self._tt_video, caps.video_rows),
-                            (lcm_rows[1], audio_velocity, audio_scheduler, drawn[1], self._tt_audio, caps.audio_rows),
+                        for m, rows, velocity, schedule, noise, held, capacity in (
+                            (0, lcm_rows[0], video_velocity, scheduler, drawn[0], self._tt_video, caps.video_rows),
+                            (
+                                1,
+                                lcm_rows[1],
+                                audio_velocity,
+                                audio_scheduler,
+                                drawn[1],
+                                self._tt_audio,
+                                caps.audio_rows,
+                            ),
                         ):
                             output = local_device_to_torch(velocity).float().reshape(-1, rows.shape[-1])
-                            rows.copy_(schedule.lcm_step(i, rows, output[: rows.shape[0]], sampler_noise, noise))
+                            output = output[: rows.shape[0]]
+                            if lcm:
+                                rows.copy_(schedule.lcm_step(i, rows, output, sampler_noise, noise))
+                            else:
+                                stepped, cleans[m] = schedule.res_multistep_step(i, rows, output, cleans[m])
+                                rows.copy_(stepped)
                             if i + 1 < len(timesteps):
                                 held.update(
                                     self._pad_host_rows(rows, capacity).reshape(1, 1, capacity, -1),

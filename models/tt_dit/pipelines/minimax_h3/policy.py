@@ -477,7 +477,8 @@ def step_cache_default(
     return table.get(weights, {}).get(num_latent_frames, "")
 
 
-#: `MINIMAX_H3_SAMPLER=euler` or `=lcm` sets the sampler of every job of the process. Unset, `sampler` picks per job.
+#: `MINIMAX_H3_SAMPLER=euler`, `=lcm` or `=res_multistep` (ComfyUI's, eta 0, stepped on the host as LCM is) sets the
+#: sampler of every job of the process. Unset, `sampler` picks per job.
 SAMPLER_ENV = "MINIMAX_H3_SAMPLER"
 
 #: Jobs that step with LCM (the 10Eros-Max card's sampler, ComfyUI's `sample_lcm`) when `MINIMAX_H3_SAMPLER` is
@@ -488,13 +489,13 @@ SAMPLER_LCM_DEFAULT: Mapping[str, Mapping[tuple[str, int], tuple[str, ...]]] = {
 
 
 def sampler(env: Mapping[str, str], weights: str | None, job: tuple[str, int], attention: str | None) -> str:
-    """The sampler of one job, `euler` or `lcm`: what `MINIMAX_H3_SAMPLER` says, else LCM where
+    """The sampler of one job, `euler`, `lcm` or `res_multistep`: what `MINIMAX_H3_SAMPLER` says, else LCM where
     `SAMPLER_LCM_DEFAULT` lists the job `(kind, forwards)` of the transformer file whose header digest is `weights`
     under `attention` (`dense`, `sol`, or None for a job with a low-res first stage or the step cache)."""
     forced = env.get(SAMPLER_ENV)
     if forced is not None:
-        if forced not in ("euler", "lcm"):
-            raise ValueError(f"{SAMPLER_ENV} is 'euler' or 'lcm', got {forced!r}")
+        if forced not in ("euler", "lcm", "res_multistep"):
+            raise ValueError(f"{SAMPLER_ENV} is 'euler', 'lcm' or 'res_multistep', got {forced!r}")
         return forced
     return "lcm" if attention in SAMPLER_LCM_DEFAULT.get(weights, {}).get(job, ()) else "euler"
 

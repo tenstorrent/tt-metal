@@ -906,6 +906,7 @@ def test_sampler_is_euler_unless_the_switch_or_a_listed_job_says_lcm(monkeypatch
 
     assert policy.sampler({policy.SAMPLER_ENV: "euler"}, "w", ("text", 8), "dense") == "euler"
     assert policy.sampler({policy.SAMPLER_ENV: "lcm"}, None, ("image", 4), None) == "lcm"
+    assert policy.sampler({policy.SAMPLER_ENV: "res_multistep"}, "w", ("text", 8), "dense") == "res_multistep"
     with expect_error(ValueError, "MINIMAX_H3_SAMPLER"):
         policy.sampler({policy.SAMPLER_ENV: "LCM"}, "w", ("text", 8), "dense")
 

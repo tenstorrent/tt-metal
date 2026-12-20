@@ -21,6 +21,8 @@ no ancestral noise term. A request runs two of these, one per modality:
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 
@@ -218,6 +220,26 @@ class MiniMaxH3Scheduler:
         """
         sigma, sigma_next = float(self.sigmas[i]), max(float(self.sigmas[i + 1]), 0.0)
         return 1.0 - sigma_next, sigma * (1.0 - sigma_next), sigma_next
+
+    def res_multistep_step(
+        self, i: int, sample: torch.Tensor, model_output: torch.Tensor, previous_clean: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Step ``i`` of res_multistep, ComfyUI's ``sample_res_multistep`` at ``eta = 0`` on this flow model, and
+        this step's clean latent ``sample + sigma * model_output`` for the next step's ``previous_clean``. With no
+        ``previous_clean`` (the first step) or a step that lands on sigma 0 it is the Euler step; else the
+        second-order exponential step on ``t = -log(sigma)`` from this clean latent and the previous one.
+        """
+        sigma, sigma_next = float(self.sigmas[i]), float(self.sigmas[i + 1])
+        clean = sample + sigma * model_output
+        if previous_clean is None or sigma_next <= 0.0:
+            return sample + (sigma - sigma_next) * model_output, clean
+        t, t_next, t_prev = -math.log(sigma), -math.log(sigma_next), -math.log(float(self.sigmas[i - 1]))
+        h = t_next - t
+        c2 = (t_prev - t) / h
+        phi1 = math.expm1(-h) / -h
+        phi2 = (phi1 - 1.0) / -h
+        b1, b2 = phi1 - phi2 / c2, phi2 / c2
+        return math.exp(-h) * sample + h * (b1 * clean + b2 * previous_clean), clean
 
     @staticmethod
     def lcm_noise_generator(seed: int) -> torch.Generator:

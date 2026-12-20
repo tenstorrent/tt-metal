@@ -425,8 +425,19 @@ _USE_EULER = (ValueError, "use the Euler sampler")
         ("LCM", {}, True, (ValueError, "MINIMAX_H3_SAMPLER")),
         ("lcm", {}, True, _REACHED_METADATA),
         (None, {**_STEP_ENDPOINTS, "_pdd": {"heads": {}}}, False, _REACHED_METADATA),
+        ("res_multistep", _STEP_ENDPOINTS, False, _USE_EULER),
+        ("res_multistep", {}, False, _REACHED_METADATA),  # it draws no noise
     ],
-    ids=["step endpoints", "PDD heads", "no noise generator", "bad switch value", "lcm runs", "euler runs"],
+    ids=[
+        "step endpoints",
+        "PDD heads",
+        "no noise generator",
+        "bad switch value",
+        "lcm runs",
+        "euler runs",
+        "res_multistep with step endpoints",
+        "res_multistep runs",
+    ],
 )
 def test_the_lcm_sampler_is_refused_where_its_step_is_not_valid(monkeypatch, expect_error, switch, model, noise, stops):
     """An LCM step takes the forward's output for the velocity to the clean latent, which a model with step endpoints
