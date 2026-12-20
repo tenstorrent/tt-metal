@@ -221,3 +221,48 @@ def test_profile_refiner_pass(mesh_device, low_precision, text_tokens):
     ttnn.ReadDeviceProfiler(mesh_device)
     logger.info(f"PROFILE refiner {tag} profiled pass {dt:.3f} s (synchronized per layer)")
     _write(f"refiner_{tag}", labels, start, end, {"warm_s": warm, "profiled_s": dt, "tokens": [s.n for s in seqs]})
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("low_precision", [False, True], ids=["lossless", "low_precision"])
+def test_sdpa_bound_step_pcc(mesh_device, low_precision):
+    """Temporary (stage 9 kern-sdpx): one full-size preview CFG step's outputs with the sink-anchored score bounds
+    (layers past 40 on the fixed max) vs the same step with those layers back on the online softmax (40 limit),
+    and the run-to-run reference (the same configuration twice)."""
+    from models.tt_dit.models.transformers.magi2.transformer_magi2 import SDPA_SCORE_BOUND_LIMIT, PreviewAttention
+
+    tag = "low_precision" if low_precision else "lossless"
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), low_precision=low_precision)
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, cfg = pipe.transformer, pipe.config
+    model.trace = False
+    (t_len, h, w), n_audio = pipe.latent_shape(cfg.seconds, cfg.width, cfg.height)
+    gen = torch.Generator().manual_seed(SEED)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in TEXT_TOKENS]
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    seqs = model.cfg_sequences((t_len, h, w), n_audio, list(TEXT_TOKENS), equal_layouts=True)
+    pair = PreviewSequencePair(*seqs, release_parts=True)
+    pair_rows = model.prepare_run_text(pair, texts)
+
+    def step():
+        outs = model.forward_cfg(pair, pair_rows, tv, ta, 500.0)
+        return torch.cat([t.float().flatten() for o in outs for t in o])
+
+    def pcc(a, b):
+        return torch.corrcoef(torch.stack([a.double(), b.double()]))[0, 1].item()
+
+    atts = [m for m in model._all_modules() if isinstance(m, PreviewAttention)]
+    for m in atts:
+        m.prepare_score_bound()
+    moved = [i for i, m in enumerate(atts) if m.score_bound is not None and m.score_bound > SDPA_SCORE_BOUND_LIMIT]
+    logger.info(f"SDPA BOUNDS {tag}: {[m.score_bound for m in atts]}; past 40 on the fixed max: {moved}")
+    new_a, new_b = step(), step()
+    for i in moved:
+        atts[i].score_bound, atts[i]._sdpa_configs = None, {}
+    old = step()
+    logger.info(
+        f"SDPA BOUND STEP PCC {tag}: new vs old {pcc(new_a, old):.6f} (max |diff| {(new_a - old).abs().max():.4g}), "
+        f"new run-to-run {pcc(new_a, new_b):.6f} (bit-identical {bool(torch.equal(new_a, new_b))})"
+    )
