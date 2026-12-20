@@ -1499,12 +1499,14 @@ static void sdpa_inner_loop_step(
         if constexpr (kSdpaFixedMaxMatmulSums && !(kSdpaDevAbl & 4)) {
             // The row sums: P x the column of ones, accumulated over the K chunk in DEST, into the sum tiles at the
             // write pointer (column 0; the other columns are zero).
-            CircularBuffer(cb_col_identity).wait_front(1);
-            sdpa_pv_mm_setup(cb_qkt_im, cb_col_identity, false, 1, fx_qktv_h, KT_stride);
+            // The ones are a 32x16 tile (cb_mm_sums_ones): half the MVMULs of a 32x32 identity, same products.
+            constexpr uint32_t cb_ones = get_named_compile_time_arg_val("cb_mm_sums_ones");
+            CircularBuffer(cb_ones).wait_front(1);
+            sdpa_pv_mm_setup(cb_qkt_im, cb_ones, false, 1, fx_qktv_h, KT_stride);
             configure_row_pack_width(cur.sum, 1);
             blocked_matmul_and_pack<false, 0, 1>(
                 cb_qkt_im,
-                cb_col_identity,
+                cb_ones,
                 cur.sum,
                 fx_stream ? 0 : g * fx_qktv_h * KT_stride,
                 0,

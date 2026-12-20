@@ -837,6 +837,24 @@ void kernel_main() {
     }
 #endif
     generate_bcast_col_scalar(CircularBuffer(cb_col_identity), identity_scalar_packed);
+#ifdef SDPA_FIXED_MAX_MM_SUMS
+    // The matmul row sums' column of ones: a 32x16 tile (two 16x16 faces, rows 0-15 and 16-31), column 0 = 1.
+    {
+        constexpr uint32_t cb_mm_sums_ones = get_named_compile_time_arg_val("cb_mm_sums_ones");
+        CircularBuffer ones(cb_mm_sums_ones);
+        ones.reserve_back(1);
+        volatile tt_l1_ptr uint16_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ones.get_write_ptr());
+        for (uint32_t i = 0; i < get_tile_size(cb_mm_sums_ones) / sizeof(uint16_t); ++i) {
+            ptr[i] = 0;
+        }
+        for (uint32_t face = 0; face < 2; ++face) {
+            for (uint32_t row = 0; row < 16; ++row) {
+                ptr[face * 256 + row * 16] = static_cast<uint16_t>(identity_scalar_packed >> 16);
+            }
+        }
+        ones.push_back(1);
+    }
+#endif
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         cb_identity_scale_in,
         ckernel::PoolType::MAX,

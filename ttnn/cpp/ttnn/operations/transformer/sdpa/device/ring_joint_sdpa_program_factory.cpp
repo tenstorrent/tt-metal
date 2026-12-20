@@ -2704,6 +2704,28 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const uint32_t cb_scale_in = allocate_tile_cb(scale_tiles, scalar_tile_size, scalar_df);
     const uint32_t cb_identity_scale_in = allocate_tile_cb(scale_tiles, scalar_tile_size, scalar_df);
     const uint32_t cb_col_identity = allocate_tile_cb(scale_tiles, scalar_tile_size, scalar_df);
+    // matmul_row_sums: the column of ones as a 32x16 tile, so P x ones takes half the matmul of a 32x32 identity
+    // (columns 16..31 of the product are zero either way; DEST is cleared between blocks).
+    const bool mm_sums = args.program_config.has_value() && args.program_config->score_bound.has_value() &&
+                         args.program_config->matmul_row_sums;
+    const uint32_t cb_mm_sums_ones = [&]() {
+        if (!mm_sums) {
+            return cb_col_identity;
+        }
+        const uint32_t cb_index = next_cb_index++;
+        const uint32_t half_tile_size = scalar_tile_size / 2;
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = half_tile_size,
+            .core_ranges = core_grid_set,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_index),
+                .data_format = scalar_df,
+                .page_size = half_tile_size,
+                .tile = TileDescriptor(tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH / 2, false),
+            }}},
+        });
+        return cb_index;
+    }();
 
     const uint32_t cb_qk_im = allocate_tile_cb(qk_tiles, qk_im_tile_size, qk_im_df);
     const uint32_t cb_out_im_A = allocate_tile_cb(out_im_tiles, im_tile_size, im_df);
@@ -3496,6 +3518,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         kernel->named_compile_time_args = ksplit_named_args;
         kernel->named_compile_time_args.emplace_back("dynamic_local_n", dynamic_local_n ? 1u : 0u);
     }
+    writer_kernel.named_compile_time_args.emplace_back("cb_mm_sums_ones", cb_mm_sums_ones);
+    compute_kernel.named_compile_time_args.emplace_back("cb_mm_sums_ones", cb_mm_sums_ones);
     if (dynamic_local_n) {
         compute_kernel.emplace_common_runtime_args({q_local_padded_Nt});
     }
