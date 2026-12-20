@@ -126,8 +126,9 @@ Mm2dProgram build_batched_program(
     // flight per core on the die's NoC, which the L1-to-L1 stream saturates)
     const uint32_t dbuf = batched_slots(nb, q);
     const uint32_t dbuf1 = tt2 ? std::min<uint32_t>(dbuf, 2) : dbuf;
-    // PV2 (DESIGN 2.101, BL1_I0S2): the activation in two slots too (read, barrier, push), as tt-metal's reuse reader
-    const uint32_t dbuf0 = (tt2 && (c.bl1 & BL1_I0S2)) ? std::min<uint32_t>(dbuf, 2) : dbuf;
+    // PV2 (DESIGN 2.101, BL1_I0S2): the activation in two slots (read, barrier, push), as tt-metal's reuse reader: one
+    // activation block in flight per core (an L1 weight's TT2 / SPLIT / read-ahead pipe)
+    const uint32_t dbuf0 = (w_l1 && !inplace && (c.bl1 & BL1_I0S2)) ? std::min<uint32_t>(dbuf, 2) : dbuf;
     const bool l1acc_en = c.l1acc && nb > 2;
     const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32), out_tb = hw::out_tile_bytes(32, epi.odt), in1_tb = w.tb;
     const uint32_t nsw = pcn / sw;
