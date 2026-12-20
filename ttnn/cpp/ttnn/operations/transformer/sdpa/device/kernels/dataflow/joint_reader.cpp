@@ -30,7 +30,10 @@ void kernel_main() {
     constexpr uint32_t receiver_semaphore_id = get_compile_time_arg_val(13);
     constexpr uint32_t valid_semaphore_id = get_compile_time_arg_val(14);
     constexpr bool kv_chain = get_compile_time_arg_val(15) == 1;
-    constexpr auto q_args = TensorAccessorArgs<16>();
+    // Unpadded lengths of the two sequences in tokens; the K rows past each are padding.
+    constexpr uint32_t valid_N = get_compile_time_arg_val(16);
+    constexpr uint32_t valid_L = get_compile_time_arg_val(17);
+    constexpr auto q_args = TensorAccessorArgs<18>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
     constexpr auto joint_q_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
@@ -76,6 +79,13 @@ void kernel_main() {
     CircularBuffer cb_k(cb_k_in);
     CircularBuffer cb_v(cb_v_in);
 
+    // Zeroes the K padding rows of a K chunk in L1 (see zero_k_rows_from): past N in the first sequence, and past
+    // L in the joint one, which starts at tile row padded_Nkt.
+    auto zero_k_padding = [](uint32_t addr, uint32_t first_tile_row) {
+        zero_k_rows_from<k_tile_bytes, DHt>(addr, Sk_chunk_t, first_tile_row, valid_N);
+        zero_k_rows_from<k_tile_bytes, DHt>(addr, Sk_chunk_t, first_tile_row, padded_Nkt * 32 + valid_L);
+    };
+
     // The forward goes to the same CB address on the next core, which signals the sender once that slot is reserved.
     auto chained_read = [&](CircularBuffer& cb,
                             uint32_t cb_id,
@@ -85,7 +95,8 @@ void kernel_main() {
                             uint32_t tile_bytes,
                             bool transpose,
                             bool should_receive,
-                            bool should_forward) {
+                            bool should_forward,
+                            bool is_k) {
         uint32_t addr = 0;
         if (should_receive) {
             cb.reserve_back(kv_chunk_tiles);
@@ -95,12 +106,16 @@ void kernel_main() {
             Semaphore<>(sender_semaphore_id).up(noc, prev_x, prev_y, 1);
             receiver_sem.wait(VALID);
             cb.push_back(kv_chunk_tiles);
-        } else if (should_forward) {
+        } else {
             cb.reserve_back(kv_chunk_tiles);
             addr = cb.get_write_ptr();
             fetch_block(generator, slice, end_tile, cb_id, addr, tile_bytes, transpose);
-        } else {
-            read_block(generator, slice, end_tile, cb_id, tile_bytes, transpose);
+            if (is_k) {
+                zero_k_padding(addr, slice.d2_start);
+            }
+            if (!should_forward) {
+                cb.push_back(kv_chunk_tiles);
+            }
         }
         if (should_forward) {
             Semaphore<> sender_sem(sender_semaphore_id);
@@ -164,7 +179,8 @@ void kernel_main() {
                             k_tile_bytes,
                             true,
                             should_receive,
-                            should_forward);
+                            should_forward,
+                            true);
                         chained_read(
                             cb_v,
                             cb_v_in,
@@ -174,11 +190,22 @@ void kernel_main() {
                             v_tile_bytes,
                             false,
                             should_receive,
-                            should_forward);
+                            should_forward,
+                            false);
                     } else {
-                        read_block(
-                            cat_k_generator, kv_slice, kv_row_end_tile, cb_k_in, k_tile_bytes, true /*transpose*/
+                        cb_k.reserve_back(kv_chunk_tiles);
+                        const uint32_t k_addr_l1 = cb_k.get_write_ptr();
+                        fetch_block(
+                            cat_k_generator,
+                            kv_slice,
+                            kv_row_end_tile,
+                            cb_k_in,
+                            k_addr_l1,
+                            k_tile_bytes,
+                            true /*transpose*/
                         );
+                        zero_k_padding(k_addr_l1, kv_row_start_tile);
+                        cb_k.push_back(kv_chunk_tiles);
 
                         read_block(
                             cat_v_generator, kv_slice, kv_row_end_tile, cb_v_in, v_tile_bytes, false /*transpose*/

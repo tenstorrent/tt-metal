@@ -1216,3 +1216,43 @@ def test_sdpa_nonfinite_kv_tile_padding(device, s, is_causal):
         assert torch.equal(
             out, clean
         ), f"K/V padding = {padding}: max abs diff {diff.nan_to_num(0).max():.3g}, {diff.isnan().sum()} NaN"
+
+
+@pytest.mark.parametrize("n, l", [(33, 20), (70, 50)], ids=["n33_l20", "n70_l50"])
+@pytest.mark.parametrize("k_chunk_size", [64, 128], ids=["k64", "k128"])
+def test_joint_sdpa_nonfinite_kv_tile_padding(device, n, l, k_chunk_size):
+    """NaN or inf in the tile padding of K, V, joint K and joint V must not change either output: the padded
+    positions are masked by adding -inf, and NaN + -inf is NaN."""
+    torch.manual_seed(0)
+    nh, d = 2, 64
+    q, k, v = (torch.randn(1, nh, n, d) for _ in range(3))
+    jq, jk, jv = (torch.randn(1, nh, l, d) for _ in range(3))
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        q_chunk_size=32,
+        k_chunk_size=k_chunk_size,
+    )
+    tt_q, tt_jq = (ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device) for x in (q, jq))
+
+    def run(padding):
+        tt_k, tt_v, tt_jk, tt_jv = (
+            ttnn.fill_implicit_tile_padding(
+                ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device), padding
+            )
+            for x in (k, v, jk, jv)
+        )
+        out, joint_out = ttnn.transformer.joint_scaled_dot_product_attention(
+            tt_q, tt_k, tt_v, tt_jq, tt_jk, tt_jv, joint_strategy="rear", program_config=program_config
+        )
+        return torch.cat([ttnn.to_torch(out), ttnn.to_torch(joint_out)], dim=2).float()
+
+    clean = run(0.0)
+    cat = [torch.cat(pair, dim=2) for pair in ((q, jq), (k, jk), (v, jv))]
+    passing, pcc = comp_pcc(torch.nn.functional.scaled_dot_product_attention(*cat), clean, 0.99)
+    assert passing, pcc
+    for padding in (float("nan"), float("inf")):
+        out = run(padding)
+        diff = (out - clean).abs()
+        assert torch.equal(
+            out, clean
+        ), f"K/V padding = {padding}: max abs diff {diff.nan_to_num(0).max():.3g}, {diff.isnan().sum()} NaN"
