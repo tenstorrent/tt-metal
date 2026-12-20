@@ -332,7 +332,10 @@ class Qwen38ForCausalLM:
             if grammar:
                 if not self.device_grammar_enabled:
                     raise RuntimeError("A grammar mask requires enable_device_grammar")
-                if sampling_params.enable_log_probs is not None and any(sampling_params.enable_log_probs):
+                enable_log_probs = sampling_params.enable_log_probs
+                if isinstance(enable_log_probs, bool):
+                    enable_log_probs = (enable_log_probs,)
+                if enable_log_probs is not None and any(enable_log_probs):
                     raise ValueError("Device grammar sampling does not return logprobs")
                 self.generator.sampler.validate_grammar_bitmask(grammar_bitmask)
             self._sampling(sampling_params, reset=payload.reset, output_positions=payload.output_positions)
