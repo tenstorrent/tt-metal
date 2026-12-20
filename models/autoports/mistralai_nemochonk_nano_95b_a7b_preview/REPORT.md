@@ -1,4 +1,4 @@
-STATUS: current item: rc_release served check of the release commit 93a9d6a3af0 with no env flags (bench, long, api, gpqa10; hard end 14:05Z) | started 2026-12-20T12:32Z | next: served table at the release commit, hours/cost, REPORT final (budget ends 14:20Z) | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
+STATUS: current item: resume check at the release (full vs chunked prefill past the 2048-key selection, SEL32 default vs off; resume_rel at 8443b7ab31e) | started 2026-12-20T13:05Z | next: REPORT final (budget ends 14:20Z) | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
