@@ -284,7 +284,12 @@ ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb,
         MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
         PACK((llk_packer_wait_for_math_done()));
         PACK((llk_pack_untilize<block_ct_dim, full_ct_dim>(1 /*num_blocks*/, ocb, block_c_index)));
+#ifndef ARCH_QUASAR
         PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+#else
+        // Up to two tiles per section only: on wider sections the earlier PACRs meet the unpacker's next reads.
+        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en, (block_ct_dim <= 2)>()));
+#endif
     }
 }
 

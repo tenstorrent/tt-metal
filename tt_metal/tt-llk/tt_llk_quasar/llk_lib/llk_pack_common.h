@@ -291,10 +291,11 @@ inline void _llk_packer_set_math_semaphore_()
  * @tparam PACK_SEL: Packer to configure, values = <p_pacr::PACK0/PACK1>
  * @tparam DST: Destination register buffering mode, values = <DstSync::SyncHalf/DstSync::SyncFull>
  * @tparam EN_32BIT_DEST: True if the math destination register is set to 32-bit mode, values = <true/false>
+ * @tparam ONE_BYTE_BANK_SWITCH: True to switch the SyncHalf bank of PACK0 with one config byte write, values = <true/false>
  * @note Call @ref _llk_tile_regs_return_ first if this section is on loan.
  * @note Kept noinline to save TRISC2 .text space.
  */
-template <std::uint32_t PACK_SEL, DstSync DST, bool EN_32BIT_DEST>
+template <std::uint32_t PACK_SEL, DstSync DST, bool EN_32BIT_DEST, bool ONE_BYTE_BANK_SWITCH = false>
 NOINLINE void _llk_pack_dest_semaphore_section_done_()
 {
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::NOTHING, p_stall::PACK); // wait for pack to finish
@@ -316,7 +317,17 @@ NOINLINE void _llk_pack_dest_semaphore_section_done_()
     if constexpr (DST == DstSync::SyncHalf)
     {
         _update_dest_register_offset_<EN_32BIT_DEST>();
-        _set_packer_dest_registers_<PACK_SEL, DST>();
+        if constexpr (ONE_BYTE_BANK_SWITCH)
+        {
+            // Bank bases differ only in byte 1; _llk_pack_dest_init_ wrote the full field, so bytes 0 and 2 stay zero.
+            constexpr std::uint32_t bank_bases = ckernel::trisc::DEST_REGISTER_HALF_SIZE | (ckernel::trisc::DEST_REGISTER_HALF_SIZE >> 1);
+            static_assert(PACK_SEL == p_pacr::PACK0 && THCON_PACKER0_REG0_SRC_ADDR_OFFSET_SHAMT == 0 && (bank_bases & ~0xff00u) == 0);
+            TT_RMWCIB1(THCON_PACKER0_REG0_SRC_ADDR_OFFSET_ADDR32, 0xff, dest_register_offset >> 8);
+        }
+        else
+        {
+            _set_packer_dest_registers_<PACK_SEL, DST>();
+        }
     }
 }
 
