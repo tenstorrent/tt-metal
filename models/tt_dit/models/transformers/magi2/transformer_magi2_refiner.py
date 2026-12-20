@@ -130,17 +130,28 @@ def _video_bcast(norm: MultiModalityRMSNorm) -> ttnn.Tensor:
         dtype=ttnn.float32))  # fmt: skip
 
 
-def _text_part(x: ttnn.Tensor, seq: RefinerSequence) -> ttnn.Tensor:
-    """The rows of x [1, H, R, C] in the text blocks' row ranges (`seq.text_rows`), concatenated in their order."""
-    parts = [ttnn.slice(x, [0, 0, a, 0], [1, x.shape[1], b, x.shape[-1]]) for a, b in seq.text_rows]
+def _text_ranges(x: ttnn.Tensor | list[ttnn.Tensor], seq: RefinerSequence) -> list[tuple[ttnn.Tensor, int, int]]:
+    """(tensor, first row, end row) of each text block (`seq.text_rows`) in x or in its row parts."""
+    parts = x if isinstance(x, list) else [x]
+    n = parts[0].shape[-2]
+    assert all(t.shape[-2] == n for t in parts) and all((b - 1) // n == a // n for a, b in seq.text_rows), n
+    return [(parts[a // n], a % n, a % n + b - a) for a, b in seq.text_rows]
+
+
+def _text_part(x: ttnn.Tensor | list[ttnn.Tensor], seq: RefinerSequence) -> ttnn.Tensor:
+    """The rows of x [1, H, R, C] (or of its row parts) in the text blocks' row ranges (`seq.text_rows`),
+    concatenated in their order."""
+    parts = [ttnn.slice(t, [0, 0, a, 0], [1, t.shape[1], b, t.shape[-1]]) for t, a, b in _text_ranges(x, seq)]
     out = ttnn.concat(parts, dim=2)
     for t in parts:
         ttnn.deallocate(t)
     return out
 
 
-def _text_input(lay: MeshLayout, x: ttnn.Tensor, seq: RefinerSequence, *, gather: bool) -> ttnn.Tensor:
-    """x's text-block rows (`_text_part`), all 4096 columns gathered over TP with `gather`, masked to the text rows."""
+def _text_input(lay: MeshLayout, x: ttnn.Tensor | list[ttnn.Tensor], seq: RefinerSequence, *,
+                gather: bool) -> ttnn.Tensor:  # fmt: skip
+    """x's (or its row parts') text-block rows (`_text_part`), all 4096 columns gathered over TP with `gather`, masked
+    to the text rows."""
     xt = _text_part(x, seq)
     if gather:
         g = lay.ccl_manager.all_gather(xt, dim=3, mesh_axis=lay.tp_axis, use_hyperparams=True)
@@ -151,10 +162,12 @@ def _text_input(lay: MeshLayout, x: ttnn.Tensor, seq: RefinerSequence, *, gather
     return out
 
 
-def _patch_text(y: ttnn.Tensor, yt: ttnn.Tensor, seq: RefinerSequence) -> None:
-    """In place, y's text-block rows = their video rows of y plus yt (the text rows' text-weight result, zero on
-    other rows): each row's one nonzero term (exact); rows of no modality there give zeros. yt is deallocated."""
-    yv = ttnn.multiply(_text_part(y, seq), seq.text_masks[VIDEO], dtype=y.dtype)
+def _patch_text(y: ttnn.Tensor | list[ttnn.Tensor], yt: ttnn.Tensor, seq: RefinerSequence) -> None:
+    """In place, y's (or its row parts') text-block rows = their video rows of y plus yt (the text rows' text-weight
+    result, zero on other rows): each row's one nonzero term (exact); rows of no modality there give zeros. yt is
+    deallocated."""
+    y0 = y[0] if isinstance(y, list) else y
+    yv = ttnn.multiply(_text_part(y, seq), seq.text_masks[VIDEO], dtype=y0.dtype)
     comb = ttnn.add(yv, yt)
     for t in (yv, yt):
         ttnn.deallocate(t)
@@ -171,7 +184,8 @@ def _patch_text_heads(y: ttnn.Tensor, yt: ttnn.Tensor, seq: RefinerSequence) -> 
     ttnn.deallocate(yt)
 
 
-def _col_text(lin: MagiLinear, y: ttnn.Tensor, xt: ttnn.Tensor, seq: RefinerSequence, *, glu: bool = False) -> None:
+def _col_text(lin: MagiLinear, y: ttnn.Tensor | list[ttnn.Tensor], xt: ttnn.Tensor, seq: RefinerSequence, *,
+              glu: bool = False) -> None:  # fmt: skip
     """A multi-modality column-parallel linear's text rows written into y (x @ W_video on every row, `glu`: after
     swiglu7): xt (`_text_input`, gathered) @ W_text."""
     yt = matmul(xt, lin.modality_weight(TEXT), compute=lin.compute, dtype=ttnn.bfloat16)
@@ -223,14 +237,19 @@ def _mmrs_rows(lay: MeshLayout, x: ttnn.Tensor, w: ttnn.Tensor, compute) -> ttnn
     return _cat_rows(outs)
 
 
-def _row_parallel(lin: MagiLinear, x: ttnn.Tensor, seq: RefinerSequence) -> ttnn.Tensor:
-    """The residual's columns [1, 1, R, 4096 / tp] bf16 of a row-parallel linear of x [1, 1, R, K / tp]: the fused
-    matmul + reduce-scatter (the video weight block on every row in multi-modality layers, then the text rows by the
-    text block, reduce-scattered on their own)."""
+def _row_parallel(lin: MagiLinear, x: ttnn.Tensor | list[ttnn.Tensor],
+                  seq: RefinerSequence) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
+    """The residual's columns [1, 1, R, 4096 / tp] bf16 of a row-parallel linear of x [1, 1, R, K / tp] (or of its
+    row parts: then as row parts): the fused matmul + reduce-scatter (the video weight block on every row in
+    multi-modality layers, then the text rows by the text block, reduce-scattered on their own)."""
     lay = lin.layout
+    w = lin.weight.data if lin.num_modality == 1 else lin.modality_weight(VIDEO)
+    if isinstance(x, list):
+        out = [lay.matmul_reduce_scatter(t, w, lin.compute) for t in x]
+    else:
+        out = _mmrs_rows(lay, x, w, lin.compute)
     if lin.num_modality == 1:
-        return _mmrs_rows(lay, x, lin.weight.data, lin.compute)
-    out = _mmrs_rows(lay, x, lin.modality_weight(VIDEO), lin.compute)
+        return out
     xt = _text_input(lay, x, seq, gather=False)
     yt = matmul(xt, lin.modality_weight(TEXT), compute=lin.compute, dtype=ttnn.bfloat16)
     ttnn.deallocate(xt)
@@ -271,12 +290,11 @@ class RefinerAttention(Module):
                                                                    g.modality_weight(VIDEO)], dim=-1))  # fmt: skip
 
     def forward(self, qkv: ttnn.Tensor | list[ttnn.Tensor], seq: RefinerSequence) -> ttnn.Tensor:
-        """qkv [1, 1, R, (hq + 2 hkv) D] bf16 (the raw projections of this device's heads, its shard's rows; one-modality
-        layers: or its row parts) -> attention [1, hq, R, D] bf16: the heads split with q / k norm + RoPE in one op,
+        """qkv [1, 1, R, (hq + 2 hkv) D] bf16 (the raw projections of this device's heads, its shard's rows; or its row
+        parts) -> attention [1, hq, R, D] bf16: the heads split with q / k norm + RoPE in one op,
         window attention."""
         rope = seq.rope
         rows = sum(t.shape[-2] for t in qkv) if isinstance(qkv, list) else qkv.shape[-2]
-        assert self.num_modality == 1 or not isinstance(qkv, list)
         q, k, v = qkv_heads_norm_rope(qkv, self.hq, rows, _video_bcast(self.q_norm), _video_bcast(self.k_norm),
                                       rope.cos, rope.sin_s, eps=self.q_norm.eps, half=rope.half,
                                       kv_heads=self.hkv)  # fmt: skip
@@ -348,9 +366,10 @@ class RefinerMLP(Module):
             return lin.derived_weight("swiglu pairs", swiglu_pairs)
         return lin.derived_weight("swiglu pairs", lambda w: swiglu_pairs(lin.modality_weight(VIDEO)))
 
-    def forward(self, h: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence) -> ttnn.Tensor | list[ttnn.Tensor]:
-        """h [1, 1, R, 4096 / tp] fp32 (this device's columns) -> bf16, the same columns (one-modality layers: as
-        ROW_CHUNKS row parts)."""
+    def forward(self, h: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence, *,
+                row_parts: bool = True) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
+        """h [1, 1, R, 4096 / tp] fp32 (this device's columns) -> bf16, the same columns as ROW_CHUNKS row parts
+        (multi-modality layers without `row_parts`: one tensor, through row slices and concatenations)."""
         lay, lin = self.layout, self.up_gate_proj
         glu = ttnn.experimental.SwigluMode.Oai
         if self.num_modality == 1:  # each row part through both linears
@@ -361,19 +380,28 @@ class RefinerMLP(Module):
                 outs.append(lay.matmul_reduce_scatter(sc, self.down_proj.weight.data, self.down_proj.compute))
                 ttnn.deallocate(sc)
             return outs
-        xn = _norm(self.pre_norm, h, ss, seq.head_masks, lay)
-        s = _ag_matmul_rows(lay, xn, self.swiglu_weight(), lin.compute, swiglu_mode=glu)
+        if row_parts:
+            xn = _norm(self.pre_norm, h, ss, seq.head_masks, lay, parts=ROW_CHUNKS)
+            s = [lay.ag_matmul(xs, self.swiglu_weight(), lin.compute, AG_MUX_BUFFERS, swiglu_mode=glu) for xs in xn]
+        else:
+            xn = _norm(self.pre_norm, h, ss, seq.head_masks, lay)
+            s = _ag_matmul_rows(lay, xn, self.swiglu_weight(), lin.compute, swiglu_mode=glu)
         xt = _text_input(lay, xn, seq, gather=True)
         _col_text(lin, s, xt, seq, glu=True)
         ttnn.deallocate(xt)
-        ttnn.deallocate(xn)
+        _free(xn)
         out = _row_parallel(self.down_proj, s, seq)
-        ttnn.deallocate(s)
+        _free(s)
         return out
 
 
 class RefinerLayer(Module):
-    """`TransformerLayer` (no post norms): h += attention(h); h += mlp(h), on the residual's columns."""
+    """`TransformerLayer` (no post norms): h += attention(h); h += mlp(h), on the residual's columns.
+
+    mm_row_parts: multi-modality layers on row parts as one-modality layers (no row slices or concatenations around
+    the linears; the text rows read from and patched into the parts); off: whole tensors (bit-identical)."""
+
+    mm_row_parts = True
 
     def __init__(self, layout: MeshLayout, layer_idx: int):
         super().__init__()
@@ -384,33 +412,47 @@ class RefinerLayer(Module):
     def attention_out(self, x: ttnn.Tensor, ss: ttnn.Tensor | None,
                       seq: RefinerSequence) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
         """attention(x) bf16 for x [1, 1, R, 4096 / tp] (this device's columns; `ss`: see `_norm`), the same
-        columns (one-modality layers: as ROW_CHUNKS row parts)."""
+        columns as ROW_CHUNKS row parts (multi-modality layers without `mm_row_parts`: one tensor)."""
         att = self.attention
         lay, lq, lg = att.layout, att.linear_qkv, att.linear_g
-        if att.num_modality == 1:  # row parts from the norm to the projection
-            qkv, g = [], []
-            for xs in _norm(att.pre_norm, x, ss, seq.head_masks, lay, parts=ROW_CHUNKS):
-                q_, g_ = lay.ag_matmul(xs, att.qkv_gate_weight(), lq.compute, AG_MUX_BUFFERS,
-                                       chunk_sizes=[lq.local_out, lg.local_out])  # fmt: skip
+        mm = att.num_modality > 1
+        if mm and not self.mm_row_parts:
+            return self._attention_out_whole(x, ss, seq)
+        qkv, g = [], []
+        xn = _norm(att.pre_norm, x, ss, seq.head_masks, lay, parts=ROW_CHUNKS)
+        for xs in xn:  # row parts from the norm to the projection
+            q_, g_ = lay.ag_matmul(xs, att.qkv_gate_weight(), lq.compute, AG_MUX_BUFFERS,
+                                   chunk_sizes=[lq.local_out, lg.local_out])  # fmt: skip
+            if not mm:
                 ttnn.deallocate(xs)
-                qkv.append(q_)
-                g.append(g_)
-            o_h = att(qkv, seq)
-            _free(qkv)
-            gated = gate_mul_gseg([o_h], g, HEAD_DIM // TILE, parts=ROW_CHUNKS)
-            _free(g)
-            ttnn.deallocate(o_h)
-            lp = att.linear_proj
-            outs = [lay.matmul_reduce_scatter(t, lp.weight.data, lp.compute) for t in gated]
-            _free(gated)
-            return outs
-        xn = _norm(att.pre_norm, x, ss, seq.head_masks, lay)
-        qkv, g = _ag_matmul_rows(lay, xn, att.qkv_gate_weight(), lq.compute, chunk_sizes=[lq.local_out, lg.local_out])
-        if att.num_modality > 1:
+            qkv.append(q_)
+            g.append(g_)
+        if mm:
             xt = _text_input(lay, xn, seq, gather=True)
+            _free(xn)
             _col_text(lq, qkv, xt, seq)
             _col_text(lg, g, xt, seq)
             ttnn.deallocate(xt)
+        o_h = att(qkv, seq)
+        _free(qkv)
+        gated = gate_mul_gseg([o_h], g, HEAD_DIM // TILE, parts=ROW_CHUNKS)
+        _free(g)
+        ttnn.deallocate(o_h)
+        out = _row_parallel(att.linear_proj, gated, seq)
+        _free(gated)
+        return out
+
+    def _attention_out_whole(self, x: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence) -> ttnn.Tensor:
+        """A multi-modality layer's attention_out on whole tensors (row slices and concatenations around the
+        linears): the reference for the row parts."""
+        att = self.attention
+        lay, lq, lg = att.layout, att.linear_qkv, att.linear_g
+        xn = _norm(att.pre_norm, x, ss, seq.head_masks, lay)
+        qkv, g = _ag_matmul_rows(lay, xn, att.qkv_gate_weight(), lq.compute, chunk_sizes=[lq.local_out, lg.local_out])
+        xt = _text_input(lay, xn, seq, gather=True)
+        _col_text(lq, qkv, xt, seq)
+        _col_text(lg, g, xt, seq)
+        ttnn.deallocate(xt)
         ttnn.deallocate(xn)
         o_h = att(qkv, seq)
         ttnn.deallocate(qkv)
@@ -424,7 +466,7 @@ class RefinerLayer(Module):
 
     def mlp_out(self, h: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence) -> ttnn.Tensor:
         """mlp(h) bf16 for h [1, 1, R, 4096 / tp] fp32, this device's columns (`ss`: see `_norm`)."""
-        return self.mlp(h, ss, seq)
+        return self.mlp(h, ss, seq, row_parts=self.mm_row_parts)
 
     def forward(self, x: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence):
         """x [1, 1, R, 4096 / tp], this device's columns (bf16 for layer 0, else fp32), ss: x's row sums of squares

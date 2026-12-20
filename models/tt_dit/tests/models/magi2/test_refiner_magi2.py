@@ -340,6 +340,27 @@ def test_row_parts(mesh_device):
 
 
 @GALAXY
+@pytest.mark.timeout(900)
+def test_mm_row_parts(mesh_device):
+    """A multi-modality layer on row parts (RefinerLayer.mm_row_parts) vs on whole tensors: bit-identical sublayer
+    outputs and layer output (with its row sums of squares)."""
+    _, layer, rf, gen = _layers(mesh_device, 1, 91)
+    x = structured_hidden(rf.n, tr.HIDDEN, gen)
+    outs = {}
+    try:
+        for parts in (False, True):
+            layer.mm_row_parts = parts
+            xd = rf.seq.upload(x)
+            a = layer.attention_out(xd, None, rf.seq)
+            assert isinstance(a, list) == parts
+            m = layer.mlp_out(xd, None, rf.seq)
+            outs[parts] = (_whole(a), _whole(m), *layer(xd, None, rf.seq))
+    finally:
+        layer.mm_row_parts = tr.RefinerLayer.mm_row_parts
+    _bitwise(outs[True], outs[False])
+
+
+@GALAXY
 @pytest.mark.timeout(600)
 def test_sum_parts(mesh_device):
     """sum_parts vs the slices and ttnn.add chain it replaces: bit-identical."""
