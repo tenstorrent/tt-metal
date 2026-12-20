@@ -643,7 +643,7 @@ def test_qpool_unit_cases(device):
     _run_cases(device, UNIT_CASES)
 
 
-def test_qpool_expect_fail_reporting(monkeypatch):
+def test_qpool_expect_fail_reporting(monkeypatch, expect_error):
     # Every case runs; only the expected failure is tolerated, and only on Quasar.
     ran = []
 
@@ -657,8 +657,8 @@ def test_qpool_expect_fail_reporting(monkeypatch):
     _run_cases(None, [("ok", dict()), ("known", dict(result="ERROR: known bug", expect_fail="known bug"))])
     assert ran == ["PASS", "ERROR: known bug"]
     for result in ("PASS", "MISMATCH"):
-        with pytest.raises(AssertionError, match="known"):
+        with expect_error(AssertionError, "known"):
             _run_cases(None, [("known", dict(result=result, expect_fail="known bug"))])
     monkeypatch.setattr(f"{__name__}.is_quasar", lambda: False)
-    with pytest.raises(AssertionError, match="known"):
+    with expect_error(AssertionError, "known"):
         _run_cases(None, [("known", dict(result="ERROR: known bug", expect_fail="known bug"))])
