@@ -1270,7 +1270,14 @@ class SpecRunner:
             self.set_bucket(P)
             t = {"tid_a": None, "tid_b": None, "tid_s": None, "tid_sm": None, "pack_mono": None, "pack_b": None}
             s2_on = self.s2 is not None and S2.sampled_on()
-            if os.environ.get("DSV41_SPEC_PRECAPTURE_WARM", "1") == "1":
+            from models.demos.blackhole.deepseek_v41_flash.tt import ovl_pf as _OVL_PF
+
+            # DSV41_OVL_PFHOST builds its hosted-layout programs from a layer's 2nd forward per row count (tt/ovl_pf.py warm): when the
+            # compile pass of the server ran a layer once, the hosted programs would first be built inside the capture ("Cannot load new
+            # binaries during trace capture"), so the eager warm below runs twice (the second call is hosted)
+            for _warm_i in range(2 if _OVL_PF.enabled() else 1):
+                if os.environ.get("DSV41_SPEC_PRECAPTURE_WARM", "1") != "1":
+                    break
                 # one eager step of every traced function right before its capture (programs that were missing from the program cache at a 1M context after the prefill / decode
                 # captures: "Cannot load new binaries during trace capture"); state restored after each
                 dec.forward()
