@@ -908,6 +908,12 @@ ProgramDescriptor routed_combine_descriptor(
     // per pair of a tile: its row, its W entry per W set (3; uint32 each) and its token / choice (uint16)
     const uint32_t o_pairs = region(TILE_DIM * top_k * (4 * 4 + 2));
     const uint32_t o_zero = region(ZERO_BYTES);
+    // pair lists: the writer builds the weight matrices (kernels/combine_weights.hpp): two buffers of a pair list and
+    // the routing tiles, and per W set its pairs' W entries
+    constexpr uint32_t W_BUFS = 3;
+    const uint32_t wroute_bytes = 1024 + routing_tiles * routing_column_tiles * BF16_TILE;
+    const uint32_t o_wroute = op.pair_lists ? region(2 * wroute_bytes) : 0;
+    const uint32_t o_wpairs = op.pair_lists ? region(W_BUFS * TILE_DIM * top_k * 4) : 0;
     const uint32_t scratch_bytes = bytes;
 
     // Output tiles per column block: up to 8, fewer if the K tiles' rows do not fit. The weight matrices: per pair
@@ -937,8 +943,8 @@ ProgramDescriptor routed_combine_descriptor(
 
     enum : uint32_t { CB_ROWS, CB_WEIGHTS, CB_META, CB_SCRATCH, CB_Y, CB_PROGRESS, CB_OUT = 16 };
     add_cb(desc, grid.cores, CB_ROWS, 2 * row_chunks * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
-    add_cb(desc, grid.cores, CB_WEIGHTS, 3 * top_k, tt::DataFormat::Float32, FP32_TILE);  // the reader's W_BUFS
-    add_cb(desc, grid.cores, CB_META, 2, tt::DataFormat::UInt32, 64);
+    add_cb(desc, grid.cores, CB_WEIGHTS, W_BUFS * top_k, tt::DataFormat::Float32, FP32_TILE);
+    add_cb(desc, grid.cores, CB_META, 4, tt::DataFormat::UInt32, 64);
     add_cb(desc, grid.cores, CB_SCRATCH, 1, tt::DataFormat::UInt32, scratch_bytes);
     add_cb(desc, grid.cores, CB_Y, top_k * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
     add_cb(desc, grid.cores, CB_OUT, 2 * block_tiles, out_format, out_tile_bytes);
@@ -1002,9 +1008,17 @@ ProgramDescriptor routed_combine_descriptor(
         {"staging_progress_page", staged ? signal->staging_progress_page : 0u},
         {"num_readers", staged ? signal->num_readers : 0u},
         {"row_slots", 2 * row_chunks},
+        {"o_wroute", o_wroute},
+        {"wroute_bytes", wroute_bytes},
+        {"o_wpairs", o_wpairs},
+        {"w_bufs", W_BUFS},
     };
 
-    auto reader = kernel("reader_moe_routed_combine.cpp", grid, named, ReaderConfigDescriptor{});
+    auto reader = kernel(
+        op.pair_lists ? "reader_moe_routed_combine_lists.cpp" : "reader_moe_routed_combine.cpp",
+        grid,
+        named,
+        ReaderConfigDescriptor{});
     for (auto* b : {t.combine_row_index.buffer(), t.weights.buffer(), y.buffer()}) {
         TensorAccessorArgs(b).append_to(reader.compile_time_args);
     }
@@ -1013,8 +1027,12 @@ ProgramDescriptor routed_combine_descriptor(
     auto writer = kernel("writer_moe_routed_combine.cpp", grid, named, WriterConfigDescriptor{});
     Buffer* const destination = staged ? signal->staging->buffer() : out.buffer();
     TensorAccessorArgs(destination).append_to(writer.compile_time_args);
+    TensorAccessorArgs(t.combine_row_index.buffer()).append_to(writer.compile_time_args);
+    TensorAccessorArgs(t.weights.buffer()).append_to(writer.compile_time_args);
     KernelDescriptor::RTArgList writer_args;
     writer_args.push_back(destination);
+    writer_args.push_back(t.combine_row_index.buffer());
+    writer_args.push_back(t.weights.buffer());
     if (signal.has_value()) {
         const auto noc_xy = [](CoreCoord c) { return static_cast<uint32_t>(c.x | (c.y << 16)); };
         writer_args.push_back(noc_xy(t.combine_row_index.device()->worker_core_from_logical_core(CoreCoord(0, 0))));
