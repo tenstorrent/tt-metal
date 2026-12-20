@@ -552,6 +552,11 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
         if start.audio is None:
             return new_video_rows, audio_rows
         audio = torch.from_numpy(np.load(start.audio, allow_pickle=False)).to(torch.float32)
+        expected_audio = (audio_rows.shape[0] // num_audio_latents, audio_rows.shape[1], num_audio_latents)
+        if tuple(audio.shape) != expected_audio:
+            raise ValueError(
+                f"start audio state {start.audio} has shape {tuple(audio.shape)}, expected {expected_audio}"
+            )
         new_audio_rows = audio_rows_from_latents(audio)
         if tuple(new_audio_rows.shape) != tuple(audio_rows.shape):
             raise ValueError(
