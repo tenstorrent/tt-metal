@@ -60,6 +60,11 @@ struct SDPAProgramConfig {
     // math thread, next to softmax @ V, instead of packs of every exp tile on the pack thread. Faster where the pack
     // thread limits the op (low math fidelity); the sums round differently (the matmul's DEST accumulation).
     bool matmul_row_sums = false;
+    // Ring joint SDPA with score_bound only (single Q chunk per core; the multi-chunk paths ignore it): each K chunk's
+    // softmax @ V (and with matmul_row_sums its row sums) is L1-accumulated straight onto the running output instead
+    // of into a second buffer that a separate pass then adds the previous one to: one copy and pack pass less per K
+    // chunk. Byte-identical outputs: the packer adds the same two values either way.
+    bool accumulate_in_place = false;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

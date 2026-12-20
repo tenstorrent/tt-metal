@@ -503,6 +503,19 @@ constexpr bool kSdpaFixedMaxStream = kSdpaFixedMaxInterleave;
 constexpr bool kSdpaFixedMaxStream = false;
 #endif
 
+// SDPAProgramConfig::accumulate_in_place: with a fixed max the rescale is exactly 1, so each K chunk's P@V (and, with
+// matmul_row_sums, its row sums) is L1-accumulated by the packer straight onto the running output (and sums): one CB
+// for the Q chunk, packed at the same write-pointer-relative tiles every K chunk, instead of the other ping-pong half
+// plus a SALAD pass that copies the previous half into DEST and L1-accumulates it. The packer adds the same two
+// values either way. The pack-thread row sums (L1-accumulated over the exp column blocks) keep their ping-pong and a
+// sums-only add: accumulating them onto the running sums would reorder their bf16 additions. The caller aliases
+// cur.out (and with matmul_row_sums cur.sum) to prev's.
+#ifdef SDPA_FIXED_MAX_IN_PLACE
+constexpr bool kSdpaFixedMaxInPlace = kSdpaFixedMax;
+#else
+constexpr bool kSdpaFixedMaxInPlace = false;
+#endif
+
 // Tile index `idx` past a CB's read pointer, wrapped at the end of its FIFO (unpack thread; others unchanged): a row
 // of a streamed score FIFO can lie past the FIFO end when older rows are still unread.
 ALWI uint32_t sdpa_cb_front_index_wrapped([[maybe_unused]] uint32_t cb, uint32_t idx) {
@@ -698,6 +711,26 @@ void sdpa_fixed_max_salad_add(
         }
         tile_regs_release();
     }
+}
+
+// The SALAD's row-sum half alone (accumulate_in_place with the pack-thread row sums): the previous sums of row group
+// sum_q_subblock L1-accumulated onto this K chunk's at the write pointer. Pack L1 accumulation must be on.
+template <uint32_t sbh_t>
+void sdpa_fixed_max_sum_add(uint32_t sum_in_cb, uint32_t sum_out_cb, uint32_t sum_q_subblock) {
+    const uint32_t sum_row_base = sum_q_subblock * sbh_t;
+    copy_init(sum_in_cb);
+    CircularBuffer(sum_in_cb).wait_front((sum_q_subblock + 1) * sbh_t);
+    tile_regs_acquire();
+    for (uint32_t i = 0; i < sbh_t; i++) {
+        copy_tile(sum_in_cb, sum_row_base + i, i);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    configure_single_tile_pack(sum_out_cb);
+    for (uint32_t i = 0; i < sbh_t; i++) {
+        sdpa_pack_tile_ooo(i, sum_out_cb, i);
+    }
+    tile_regs_release();
 }
 
 // ===================== Streaming SDPA Core Functions =====================
@@ -1240,7 +1273,16 @@ static void sdpa_inner_loop_step(
         CircularBuffer(cb_qkt_im).reserve_back(Sq_chunk_t * KT_stride);
     }
 
-    CircularBuffer(cur.sum).reserve_back(Sq_chunk_t);
+    // accumulate_in_place (the caller aliased cur.out, and with matmul_row_sums cur.sum, to prev's): every K chunk
+    // after the first packs onto the running state where it stands, so nothing is reserved, pushed or popped for it.
+    [[maybe_unused]] const bool fx_in_place = kSdpaFixedMaxInPlace && fixed_max && !is_first_iter &&
+                                              cur.out == prev.out && save_out_cb == INVALID_CB &&
+                                              (cur.sum == prev.sum) == kSdpaFixedMaxMatmulSums;
+    // The row sums in place too (matmul_row_sums only).
+    [[maybe_unused]] const bool fx_sum_in_place = fx_in_place && kSdpaFixedMaxMatmulSums;
+    if (!fx_sum_in_place) {
+        CircularBuffer(cur.sum).reserve_back(Sq_chunk_t);
+    }
     if (save_max_cb != INVALID_CB) {
         CircularBuffer(save_max_cb).reserve_back(Sq_chunk_t);
     }
@@ -1253,7 +1295,9 @@ static void sdpa_inner_loop_step(
                                              sdpa_unpack_format_changed<cb_qkt_im, cb_kt_in>();
     [[maybe_unused]] const uint32_t fx_out_cb = (save_out_cb != INVALID_CB) ? save_out_cb : cur.out;
     if constexpr (fixed_max) {
-        CircularBuffer(fx_out_cb).reserve_back(Sq_chunk_t * vDHt);
+        if (!fx_in_place) {
+            CircularBuffer(fx_out_cb).reserve_back(Sq_chunk_t * vDHt);
+        }
     }
     // Fixed-max P@V of row group g: P@V into the output row group at the write pointer, then (not the first K chunk)
     // the previous output and row sums L1-accumulated onto it (correction factor exactly 1), then push / normalize.
@@ -1291,6 +1335,9 @@ static void sdpa_inner_loop_step(
         }
         sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, fx_qktv_h, KT_stride);
         configure_row_pack_width(fx_out_cb, qktv_subblock_w);
+        if (fx_in_place) {
+            PACK((llk_pack_reconfig_l1_acc(1)));
+        }
         for (uint32_t v_subblock = 0; v_subblock < v_num_subblocks; ++v_subblock) {
             blocked_matmul_and_pack<false, vDHt, vDHt>(
                 cb_qkt_im,
@@ -1298,7 +1345,9 @@ static void sdpa_inner_loop_step(
                 fx_out_cb,
                 fx_stream ? 0 : g * fx_qktv_h * KT_stride,
                 v_subblock * qktv_subblock_w,
-                0,  // the previous row groups are pushed: this group is at the write pointer
+                // The previous row groups are pushed: this group is at the write pointer. In place nothing is
+                // pushed and the full CB's write pointer is its read pointer: the group is g row groups on.
+                fx_in_place ? g : 0,
                 v_subblock * qktv_subblock_w,
                 qktv_subblock_w,
                 fx_qktv_h,
@@ -1321,7 +1370,7 @@ static void sdpa_inner_loop_step(
                 cur.sum,
                 fx_stream ? 0 : g * fx_qktv_h * KT_stride,
                 0,
-                0,  // this group's sum tiles are at the write pointer
+                fx_in_place ? g : 0,  // this group's sum tiles (at the write pointer unless in place)
                 0,
                 1,
                 fx_qktv_h,
@@ -1329,7 +1378,13 @@ static void sdpa_inner_loop_step(
                 KT_stride,
                 /*skip_pack_configure=*/true);
         }
-        if (!is_first_iter) {
+        if (fx_in_place) {
+            if constexpr (kSdpaFixedMaxPackSums) {
+                // The output is in place; the pack-thread row sums still add the previous half's (the SALAD's sums).
+                sdpa_fixed_max_sum_add<fx_qktv_h>(prev.sum, cur.sum, g);
+            }
+            PACK((llk_pack_reconfig_l1_acc(0)));
+        } else if (!is_first_iter) {
             PACK((llk_pack_reconfig_l1_acc(1)));
             sdpa_fixed_max_salad_add<fx_qktv_h, vDHt, dst_size>(prev.out, prev.sum, fx_out_cb, cur.sum, g);
             PACK((llk_pack_reconfig_l1_acc(0)));
@@ -1338,9 +1393,19 @@ static void sdpa_inner_loop_step(
         if constexpr (fx_stream) {
             CircularBuffer(cb_qkt_im).pop_front(fx_qktv_h * KT_stride);
         }
-        CircularBuffer(cur.sum).push_back(fx_qktv_h);
-        CircularBuffer(fx_out_cb).push_back(fx_qktv_h * vDHt);
+        if (!fx_sum_in_place) {
+            CircularBuffer(cur.sum).push_back(fx_qktv_h);
+        }
+        if (!fx_in_place) {
+            CircularBuffer(fx_out_cb).push_back(fx_qktv_h * vDHt);
+        }
         if (is_last_iter && !fx_stream) {
+            if (fx_in_place) {
+                // Nothing was pushed: order the packer's L1 accumulation before the normalize unpacks it.
+                PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+                UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+            }
             fx_normalize_group(g);
         }
     };
@@ -1731,6 +1796,12 @@ static void sdpa_inner_loop_step(
         }
         if constexpr (fx_stream) {
             if (is_last_iter) {
+                if (fx_in_place) {
+                    // Nothing was pushed: one token after every group's L1 accumulation, before the normalize.
+                    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                    UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+                    UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+                }
                 for (uint32_t g = 0; g < fx_groups; ++g) {
                     fx_normalize_group(g);
                 }
@@ -2907,6 +2978,16 @@ void sdpa_ring_v2(
         if (restore_from_staging || fifo_entry) {
             q_prev = {cb_sum_in, cb_max_in, cb_prev_out};
         }
+        // accumulate_in_place: one running output CB (half A; with matmul_row_sums one sum CB too) for the whole Q
+        // chunk; the max still alternates. Single Q chunk per core only (the staging / FIFO paths keep the ping-pong).
+        if constexpr (kSdpaFixedMaxInPlace && !use_l1_state_fifo) {
+            if (q_per_core == 1) {
+                q_cur.out = q_prev.out;
+                if constexpr (kSdpaFixedMaxMatmulSums) {
+                    q_cur.sum = q_prev.sum;
+                }
+            }
+        }
 
         uint32_t KV_chunks_processed = 0;
 
@@ -3243,7 +3324,9 @@ void sdpa_ring_v2(
             // prev.out and cb_exp_max_diff are already popped row-by-row inside salad_correct_row.
             if (!is_first) {
                 sdpa_cb_pop_front_out_of_line(q_prev.max, Sq_chunk_t);
-                sdpa_cb_pop_front_out_of_line(q_prev.sum, Sq_chunk_t);
+                if (q_prev.sum != q_cur.sum) {  // accumulate_in_place: one sum CB, consumed by the normalize
+                    sdpa_cb_pop_front_out_of_line(q_prev.sum, Sq_chunk_t);
+                }
             }
 
             if (is_last_k_of_last_ring_iter) {
