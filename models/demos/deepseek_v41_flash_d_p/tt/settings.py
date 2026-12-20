@@ -532,6 +532,9 @@ TABLE = {
         "position's bf16 sum depends on the chunk's start (1 ulp on whole tiles). Same volume either way",
     ),
     # ---- engram host path (2x2 session, bringup/ENGRAM_HOST_PATH.md; ENGRAM_TABLE / _GATHER_THREADS: rows bit-identical)
+    "SC1_TABLE_CACHE": Setting(
+        "", None, "Directory of two preconverted 272-byte row tables. Empty retains the host reference path."
+    ),
     "ENGRAM_TABLE": Setting(
         "resident",
         ("mmap", "resident"),

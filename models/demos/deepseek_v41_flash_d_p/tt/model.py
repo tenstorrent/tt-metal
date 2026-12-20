@@ -569,7 +569,7 @@ class TtDS41Block:
         # engram
         self.engram_kv = self.engram_add = None
         if cfg.is_engram(i):
-            self.engram_kv = build_engram_kv(mesh, ck, cfg, i, own_rows=True)
+            self.engram_kv = build_engram_kv(mesh, ck, cfg, i, own_rows=True, local=bool(model.direct_cache))
             self.engram_add = build_engram_add(mesh, ck, cfg, i, rows=model.rows, own_rows=True)
         # MoE
         self.moe_block = None
@@ -1070,8 +1070,19 @@ class TtDS41Model:
         self._rope, self._crope, self._sparse = {}, {}, None
         self.state = None
         # engram (host input): hasher + memory-mapped tables, rows sent in begin_chunk
+        self.direct_cache = settings.get("SC1_TABLE_CACHE")
         self.engram = {}
-        if any(cfg.is_engram(i) for i in self.layers):
+        if self.direct_cache:
+            if (
+                self.chunk != 5120
+                or tuple(mesh.shape) != (8, 4)
+                or self.layers != list(range(40))
+                or serving_load() != "prefill"
+            ):
+                raise ValueError("Direct Flash requires the full SC1 prefill schedule on an 8x4 Galaxy")
+            if settings.get("PACKED") != "off":
+                raise ValueError("Direct Flash accepts one user per forward")
+        elif any(cfg.is_engram(i) for i in self.layers):
             hasher = hasher or engram_hasher(self.path, cfg)
             self.engram = {
                 i: TtEngramRows(mesh, hasher, EngramTable(ck, i), i) for i in self.layers if cfg.is_engram(i)
@@ -1141,7 +1152,9 @@ class TtDS41Model:
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=mesh,
                 memory_config=DRAM,
-                mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(None, 1)),
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
+                if self.direct_cache
+                else ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(None, 1)),
             )
             del emb
         # layer 0's pending pre: one-hot on stream 0 (reference first_block_input), [S/SP, 4] fp32, cloned per chunk
@@ -2136,6 +2149,8 @@ class TtDS41Model:
                 self.prefetch_history()
             if self._kpf_start is not None:  # P.76: likewise the served index keys' history
                 self.prefetch_index_keys()
+        if self.direct_cache:
+            return self._engram_dev.pop(layer)
         # GS.1: a single chunk's engine walks beside the wait (the device idles for the host's rows, P.73)
         single_gather.idle(lambda: self._wait_job(layer))  # ENGRAM_ASYNC=on: layer 1 waits for its own job only
         t = self._engram_dev.pop(layer, None)
@@ -2162,6 +2177,11 @@ class TtDS41Model:
         and never reach a cache) -> layer 0's input: the embedding on all 4 streams, the pending pre one-hot.
         ``dev_ids`` (POS_DYNAMIC=on, MB.2): those ids already on the device ([1, W] uint32 a chip, ``reorder_ids``;
         consumed): no upload."""
+        if self.direct_cache:
+            e = ttnn.embedding(dev_ids, self.embed_w, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
+            e4 = ttnn.reshape(e, [1, 1, self.rows, self.cfg.dim])
+            streams = ttnn.concat([e4] * HC, dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
+            return DevH(streams, ttnn.clone(self.pre0, memory_config=DRAM))
         if isinstance(dev_ids, ServerIds):  # NC.9 (NATIVE_FUSIONS=on): the reorder is the embedding's reader
             e = self._ids_reorder.embed(
                 dev_ids.inp,

@@ -203,6 +203,25 @@ class DS41PrefillRuntime:
 
         self.gap_feed = gap_feed(self.layer_ids, m, c)  # the bring-up's gapped subset only (F102); None when served
         self._ttnn = ttnn
+        self.direct = None
+        if self.model.direct_cache:
+            import torch
+
+            from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram import EngramLookup
+            from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
+
+            from .. import ccl
+            from ..engram import engram_hasher
+
+            self.front = FlashInput(mesh_device, params.num_users, m, serving=True)
+            self.record = ttnn.from_torch(
+                torch.zeros(1, 1, 1, 3, dtype=torch.int32), dtype=ttnn.uint32, device=mesh_device
+            )
+            self.direct = EngramLookup.from_cache(
+                self.front, engram_hasher(self.model.path, self.model.cfg), Path(self.model.direct_cache)
+            )
+            for tensor in self.direct.out.values():
+                ccl.pin(mesh_device, tensor)
         self._sink = None
         self._d2h = None
         self._states = {}  # (id of the KvCaches, slot) -> DS41DeviceState bound to the slot's slabs
@@ -328,43 +347,59 @@ class DS41PrefillRuntime:
             return
         if model.skip_mode == "decode":  # P.51: the decoder never runs in prefill (decode runs [P, N) itself)
             last = False
-        # The engram tails for this chunk: the engine's ids before it (prefill_token_window, the served path: no id
-        # history kept per slot), else (an engine sending none) from this slot's own history of what it was fed.
-        # HS.3 (IDS_READ_ASYNC=on): the read enqueued, no wait; the slot's id history, the engram tails and the first
-        # engram layer's rows are made by the C++ chain once the ids landed (the previous chunk's jobs, which write
-        # this slot's tails and history, are done first)
-        async_ids = self._ids_async()
-        if async_ids:
-            model.wait_engram()
-        # HS.4 (HOST_SETUP_CPP=on): the tails (window or history), the history note, the un-shuffle map and the chain
-        # in one C++ call at begin_chunk's top (model._setup_plan); the PendingIds is made without its map
-        from ..ids_read import host_setup_on
+        if self.direct is not None:
+            import torch
 
-        cpp = async_ids and host_setup_on()
-        if prev_token_ids is not None and not cpp:
-            st.take_engram_tail(prev_token_ids)
-        notes = setup = None
-        if cpp:
-            from ..ids_read import PendingIds
-
-            ids = PendingIds(self.mesh_device, inp, None, PAD_ID, self.geo.w, chunk=self.geo.chunk)
-            setup = {"valid": run_end - start, "prev": prev_token_ids}
-        elif async_ids:
-            ids = self._pending_ids(inp, start, run_end)
-            if prev_token_ids is None:
-                st.note_tail(start)  # (the history before start: no id of this chunk)
-                notes = [(st, 0, run_end - start, start)]
+            if prev_token_ids is not None:
+                raise ValueError("Direct SC1 uses resident slot history")
+            host = ttnn.from_torch(
+                torch.tensor([slot, start, end]).view(1, 1, 1, 3),
+                dtype=ttnn.uint32,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+            )
+            ttnn.copy_host_to_device_tensor(host, self.record)
+            ids = None
+            model.begin_chunk(ids, start, last=last, write_start=write_start)
+            dev_ids, _, _ = self.front(inp, self.record)
+            model._engram_dev = dict(self.direct())
         else:
-            ids = self._host_ids(inp, start, run_end)
-            if prev_token_ids is None:
-                st.note_tokens(ids, start, run_end)
-        # (P.30 / P.31: False skips the decoder; None = not told, every layer. P.51: write_start = global_write_start)
-        model.begin_chunk(ids, start, last=last, write_start=write_start, ids_notes=notes, setup=setup)
-        # POS_DYNAMIC=on (MB.2): the embedding's natural-order ids made on the device from the engine's input (no second
-        # upload; the readback above stays for the engram hash and the slot's id history)
-        dev_ids = None
-        if pos_dynamic() and self.layer_ids and self.layer_ids[0] == 0:
-            dev_ids = model.reorder_ids(inp, start, run_end - start)
+            # The engram tails for this chunk: the engine's ids before it (prefill_token_window, the served path: no id
+            # history kept per slot), else (an engine sending none) from this slot's own history of what it was fed.
+            # HS.3 (IDS_READ_ASYNC=on): the read enqueued, no wait; the slot's id history, the engram tails and the first
+            # engram layer's rows are made by the C++ chain once the ids landed (the previous chunk's jobs, which write
+            # this slot's tails and history, are done first)
+            async_ids = self._ids_async()
+            if async_ids:
+                model.wait_engram()
+            # HS.4 (HOST_SETUP_CPP=on): the tails (window or history), the history note, the un-shuffle map and the chain
+            # in one C++ call at begin_chunk's top (model._setup_plan); the PendingIds is made without its map
+            from ..ids_read import host_setup_on
+
+            cpp = async_ids and host_setup_on()
+            if prev_token_ids is not None and not cpp:
+                st.take_engram_tail(prev_token_ids)
+            notes = setup = None
+            if cpp:
+                from ..ids_read import PendingIds
+
+                ids = PendingIds(self.mesh_device, inp, None, PAD_ID, self.geo.w, chunk=self.geo.chunk)
+                setup = {"valid": run_end - start, "prev": prev_token_ids}
+            elif async_ids:
+                ids = self._pending_ids(inp, start, run_end)
+                if prev_token_ids is None:
+                    st.note_tail(start)  # (the history before start: no id of this chunk)
+                    notes = [(st, 0, run_end - start, start)]
+            else:
+                ids = self._host_ids(inp, start, run_end)
+                if prev_token_ids is None:
+                    st.note_tokens(ids, start, run_end)
+            # (P.30 / P.31: False skips the decoder; None = not told, every layer. P.51: write_start = global_write_start)
+            model.begin_chunk(ids, start, last=last, write_start=write_start, ids_notes=notes, setup=setup)
+            # POS_DYNAMIC=on (MB.2): the embedding's natural-order ids made on the device from the engine's input (no second
+            # upload; the readback above stays for the engram hash and the slot's id history)
+            dev_ids = None
+            if pos_dynamic() and self.layer_ids and self.layer_ids[0] == 0:
+                dev_ids = model.reorder_ids(inp, start, run_end - start)
         h = None
         for k, i in enumerate(self.layer_ids):
             if k == 0 or (self.gap_feed is not None and i in self.gap_feed.starts):
