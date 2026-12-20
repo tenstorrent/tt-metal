@@ -63,6 +63,10 @@ DB_SCHEMA = [
     Column("unpack_to_dest", "string", True, "flags"),
     # key
     Column("loop_factor", "int64", True, "key"),
+    # tile_cnt counts tiles, not calls. perf_pack_quasar (pack_quasar_test.cpp) packs and unpacks a block per
+    # _llk_pack_ / _llk_unpack_unary_operand_ call, while WH/BH perf_pack and the other Quasar perf kernels issue
+    # one call per tile, so per-call overhead is spread over a block in perf_pack_quasar rows. Stored cycles are
+    # raw loop totals; the per-tile divisor is loop_factor * tile_cnt.
     Column("tile_cnt", "int64", True, "key"),
     # configuration — Quasar test parameters + pipeline-injected dims
     Column("acc_to_dest", "bool", True, "configuration"),
