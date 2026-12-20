@@ -228,9 +228,14 @@ inline void _llk_unpack_unary_operand_transpose_mop_config_(const std::uint32_t 
 
 /**
  * @brief MOP configuration for unpack when reuse_dest is active for eltwise binary operations.
- * @details A four-face tile takes one dummy dvalid NOP for the MOVD-filled source register and one UNPACR_TILE_INC of the whole tile with one dvalid.
- * Smaller tiles take one NOP and one UNPACR_TILE_INC per face, each face being a tile in hardware.
- * For DEST_TO_SRCA: SrcA is filled by MOVD2A (gets dummy dvalid NOP), SrcB is unpacked from CB.
+ * @details A four-face tile takes one dummy dvalid NOP for the source register the math thread fills and one UNPACR_TILE_INC of the whole tile with one dvalid,
+ * so the math thread consumes one move batch (or, move-free, no move) per tile. Smaller tiles take one NOP and one UNPACR_TILE_INC per face, each face being
+ * a tile in hardware.
+ * For DEST_TO_SRCA: SrcA is zeroed with its dvalid set (the zero-clear NOP of the unused unpacker engine) and SrcB is unpacked from CB, whatever the Dest
+ * width. The math thread chooses what happens next from its own ALU config: a move-free ELWADD/ELWSUB (16-bit Dest, no acc_to_dest, no direct indexing, see
+ * _llk_math_eltwise_binary_reuse_dest_move_free_selected_) accumulates SrcB into Dest on that zero SrcA with no move, and every other DEST_TO_SRCA op
+ * (ELWMUL, a 32-bit Dest, acc_to_dest) overwrites the zeros with MOVD2A. The clear adds no ordering the move does not already have, so one unpack serves
+ * both math paths and the unpack needs no Dest width.
  * For DEST_TO_SRCB: SrcB is filled by MOVD2B (gets dummy dvalid NOP), SrcA is unpacked from CB.
  * @tparam UNP_SEL: The original unpack selector (not used directly for reuse_dest dispatch)
  * @tparam reuse_dest: Which source register is reused from dest (DEST_TO_SRCA or DEST_TO_SRCB)
@@ -248,9 +253,13 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
     constexpr std::uint32_t CB_UNP    = (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? p_unpacr::UNP_B : p_unpacr::UNP_A;
     constexpr std::uint32_t DUMMY_UNP = (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? p_unpacr::UNP_A : p_unpacr::UNP_B;
 
-    // Dummy dvalid NOP for the source register filled by MOVD2A/B
+    // Dummy dvalid NOP for the source register filled by MOVD2B (DEST_TO_SRCB).
+    // DEST_TO_SRCA zeroes SrcA instead, whatever the Dest width: a move-free ELWADD/ELWSUB (16-bit Dest, chosen by the math thread, see
+    // _llk_math_eltwise_binary_reuse_dest_move_free_selected_) accumulates SrcB into Dest on the zeros, and every other DEST_TO_SRCA op overwrites them with MOVD2A.
     const std::uint32_t nop_op =
-        TT_OP_UNPACR_NOP(DUMMY_UNP, 0 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, 0 /*Src_ClrVal_Ctrl*/, p_unpacr::UNP_SET_DVALID);
+        (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA)
+            ? nop_insn_for_unused_unpacker_engine<CB_UNP>()
+            : TT_OP_UNPACR_NOP(DUMMY_UNP, 0 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, 0 /*Src_ClrVal_Ctrl*/, p_unpacr::UNP_SET_DVALID);
 
     // A four-face tile is one whole-tile unpack with one dvalid, paired with one batch of MOVD2A/B on the math thread.
     if (tensor_shape.total_num_faces() == NUM_FACES) // Using regular tile dimensions
@@ -282,15 +291,18 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
  * @tparam UNP_SEL: Selects which unpacker resource to use, values = <p_unpacr::UNP_A/UNP_B>
  * @tparam TRANSPOSE_EN: Enables transpose of a tile, supported for SrcA and SrcB, values = <true/false>
  * @tparam EN_32BIT_DEST: Enables using the math destination register in 32-bit mode, values = <true/false>
- * @tparam reuse_dest: When not NONE, configures the unpack with a dummy dvalid for the source register math fills, one per tile for four-face tiles and one
- *         per face otherwise, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
+ * @tparam reuse_dest: When not NONE, configures the unpack that leaves the other source register to the math thread (a zero-clear NOP for DEST_TO_SRCA, a
+ *         dvalid-only NOP for DEST_TO_SRCB), one NOP and one dvalid per tile for four-face tiles and one per face otherwise,
+ *         values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>. EN_32BIT_DEST does not change this MOP.
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table; the fixed per-engine BFD id (ckernel_buf_desc.h)
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  * @param num_tiles: Number of tiles to unpack at a time for a single operand.
  * @note On the math thread (T1): for the plain datacopy path pair with @ref _llk_math_eltwise_unary_datacopy_init_; for reuse_dest != NONE this is the
- *       unpack half of an eltwise binary op, so pair with @ref _llk_math_eltwise_binary_init_ (the dummy-dvalid NOP here feeds the source register that math
- *       fills with MOVD2A/B from dest).
+ *       unpack half of an eltwise binary op, so pair with @ref _llk_math_eltwise_binary_init_. For DEST_TO_SRCB the NOP here only sets the dvalid of
+ *       the source register that math fills with MOVD2B from dest. For DEST_TO_SRCA it zeroes SrcA and sets its dvalid, whatever the Dest width; math either
+ *       overwrites the zeros with MOVD2A or, for a move-free ELWADD/ELWSUB (16-bit Dest), adds SrcB into Dest on them, which is why this unpack must zero SrcA
+ *       whenever math may go move-free.
  * @note @ref _llk_unpack_unary_operand_ is the matching execute call on this thread.
  * @note To unpack straight into DEST, use @ref _llk_unpack_unary_operand_to_dest_init_ (llk_unpack_unary_operand_to_dest.h) instead.
  */
@@ -360,7 +372,7 @@ inline void _llk_unpack_unary_operand_(const std::uint32_t l1_tile_idx, const Te
     if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
     {
         // For reuse_dest, set source counter for the unpacker that reads from the Circular Buffer.
-        // The other source register is filled by MOVD2A/B on the math side.
+        // The other source register is zeroed (DEST_TO_SRCA, whatever the Dest width) or gets a dvalid-only NOP and is filled by MOVD2B (DEST_TO_SRCB).
         // For tiny-tiles, each face is considered a separate tile in HW. We need to multiply the tile idx by num_faces to get the correct SW defined tile
         // offset.
         constexpr std::uint32_t CB_UNP = (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? p_unpacr::UNP_B : p_unpacr::UNP_A;
