@@ -16478,6 +16478,146 @@ both tables, 0 lock exposures, fence clean; lint_rm ok; every XAG_PK4 kernel con
 - Not moved: the K 5120 bf8 shapes (g3l8, q_gdn_in, q_attn_qkv: kbw 10, not row form) keep the 4-chunk scatter
   (§2.90: 0.996-0.997 of the route at S 4096); the torus ring flip (GCL11-2) is store-and-forward, unpacked.
 
+#### 2.100 (GCL12) G in 2-tile pages where a 4-tile packet is not row form; the caller's G; the torus ring flip (GCL12, 2026-12-20)
+
+Branch `tcheda/automatmul-gcl12` (from head 6d919e921ff). [M] = measured, [D] = from source.
+
+**The mechanism, applied by geometry [D].** §2.100's 297328 table: under FABRIC_2D a hop delivers a packet's scatter
+chunks one NoC write each; 4 chunks of 1088 B cost ~30 cycles per packet per hop over one write, 2 chunks of 2048 B
+cost nothing (229.6 / 232.1 vs 230.0 / 232.4). So a packet needs at most 2 contiguous chunks, not one. The K 5120 bf8
+lines (g3l8, q_gdn_in, q_attn_qkv; Ktl 20 on axis 0 / 40 on axis 1, K block 10) have 4-tile packets that wrap rows
+(columns 8, 9 | 0, 1), so no page size makes them one region. But the K block, the slice width (Ktl) and G's row width
+are even and every K block starts at an even tile of the slice's tile order, so every packet starts at an even column
+and its tiles are two pairs (0, 1), (2, 3), each inside one row at an even page.
+
+**Fix (XAG_PK2) [D].** gather_pk (was gather_pk4) returns the tiles per G page: 4 where §2.100's row form holds (one
+write), else 2 where K block and Ktl are even (G interleaved with 2-tile pages: page p is tile p & 1 of page p >> 1,
+bank (p >> 1) & 7, offset (p >> 4) 2 TB), else 0. Same scope as PK4 (automatmul's own G, natural G, 2D line multicast,
+4-tile packets). xag_rd builds a 2-chunk scatter header (chunk 2 TB), xag_wr patches the two pair addresses (pages
+LC_DST and LC_DST + 2), the local copy and the in0 senders use the page size as a constant (PG / PSH). Debug hook
+CCL_PK4=0 turns both off (A / B = the head's programs). Prices unchanged (the multicast link law is a plain write's).
+
+**Offline checks (8ed4a4c9327 vs head 6d919e921ff).** INT gates.sh (g12h / g12n): 332 / 498 picks 0 changed, determinism
+0 / 0, 551 accuracy identical, krn 830 off / on 0 diffs (857 programs, doors OK, 0 exposed), kspl 129 / kspl2 156 and
+natw 22 / 21 OK (GRD / rvl / fence 0 bad), lint_rm ok. ccl_int2.sh: 365 collective cases off / on / 2D_I1VC=2 identical
+but timing lines (PLANTIME), cov 62 identical, picks 0 lines differ, VCMAP 0. 2D audit (c_f2d, grd=1 kd=1, 143 cases /
+2000 programs): 14 cases differ (g3l8 / q_gdn_in / q_attn_qkv x bf8 lines S 512-4096, g3_gag_l8_bf8) and only by
+-DXAG_PK2; doors, response-VC locks, fence and GRD clean on both. JIT compile (riscv-tt-elf-g++, the JIT's flags, both
+RISCs): 144 distinct PK2 configs (xag_rd / xag_wr / xfu_in0_sender of q_gdn_in bf8 S 4096 and g3l8 bf8 S 512), 0
+errors, no new warnings (in0: get_tile_size stubbed offline; its one warning, cur_ph, is the head's). Sandbox build
+-Werror, 0 warnings.
+
+**A caller's G (persistent_output_buffer) [D].** Its layout is tt-metal's: tile pages, one per bank in turn (page p in
+bank p mod 8 at offset (p div 8) TB). Tiles at consecutive offsets of one bank are pages 8 apart, i.e. K columns
+k, k + 8, ... of one row: a 4-tile run spans 25 columns (more than a slice row on axis 0, Ktl 20, and three of the
+plan's 10-wide gather K blocks); a 2-tile run (k, k + 8) crosses a K block for k mod 10 >= 2. The gather's K-block order
+(the gates) therefore admits no 4-tile packet of <= 2 chunks in the caller's layout; the only way to drop the 4-chunk
+scatter there is 2-tile packets (2 chunks, twice the packets: CCL_TPP=2). Measured below.
+
+**Device results, PK2 (Galaxy 298182, a09u20, tree 8ed4a4c9327).**
+- 100 k consumer race on G in 2-tile pages, FABRIC_2D, both axes, consumers on NoC0 and NoC1, comparator check first:
+  bf8x_fused (S 1024, K 5120) and gi8_4k (q_gdn_in's per-die shape, S 4096) on their priced plans and with the
+  transposed plan forced (CCL_TR=2): 8 records, 800 k producer calls, 0 bad words, PCC 0.999999, comparator checks 1.
+  test_fabric_2d 30 / 30.
+- ABBA (a / CCL_PK4=0 a / CCL_F2D=0 a / tt a / tt b / CCL_F2D=0 b / CCL_PK4=0 b / b), x bf8, lines of 8 (axis 0), us;
+  CCL_PK4=0 = the head's programs (4-chunk scatter), CCL_F2D=0 = the head's route (ttnn.all_gather + automatmul):
+
+  | cell | pick (2-tile pages) | head | head's route | tt best | pick / head | pick / route | pick / tt |
+  |---|---|---|---|---|---|---|---|
+  | g3l8 S 512 | 88.5 | 94.6 | 110.9 | 121.5 | 0.936 | 0.798 | 0.728 |
+  | g3l8 S 1024 | 166.9 | 179.3 | 200.3 | 210.7 | 0.931 | 0.833 | 0.792 |
+  | g3l8 S 2048 | 295.7 | 327.9 | 386.9 | 406.7 | 0.902 | 0.764 | 0.727 |
+  | g3l8 S 4096 | 589.6 | 667.8 | 713.1 | 754.7 | 0.883 | 0.827 | 0.781 |
+  | q_gdn_in S 512 | 134.6 | 139.9 | 158.3 | 200.2 | 0.962 | 0.851 | 0.672 |
+  | q_gdn_in S 1024 | 250.4 | 260.7 | 291.9 | 334.3 | 0.960 | 0.858 | 0.749 |
+  | q_gdn_in S 2048 | 465.8 | 498.4 | 529.6 | 725.6 | 0.934 | 0.879 | 0.642 |
+  | q_gdn_in S 4096 | 879.7 | 1000.5 | 1004.2 | 1334.9 | 0.879 | 0.876 | 0.659 |
+  | q_attn_qkv S 512 | 129.5 | 134.7 | 155.1 | 167.7 | 0.962 | 0.835 | 0.772 |
+  | q_attn_qkv S 1024 | 250.3 | 260.4 | 302.8 | 318.2 | 0.961 | 0.826 | 0.787 |
+  | q_attn_qkv S 2048 | 463.2 | 500.0 | 536.0 | 616.1 | 0.926 | 0.864 | 0.752 |
+  | q_attn_qkv S 4096 | 904.8 | 1000.0 | 1001.8 | 1118.3 | 0.905 | 0.903 | 0.809 |
+
+  a / b spread <= 1.1 %. Every moved cell is under the head, the head's route and tt; at S 4096 the K 5120 shapes
+  drop from 0.996-0.997 of the route (§2.90) to 0.83-0.90.
+- A caller's G (BENCH_POB=1, x bf8, a / CCL_TPP=2 a / CCL_TPP=2 b / b): 4-tile packets with the 4-chunk scatter
+  (the head's form, still the program there) vs 2-tile packets: q_gdn_in S 1024 / 4096 257.6 / 1000.7 vs 277.2 /
+  1090.5, g3l8 179.2 / 667.2 vs 207.0 / 817.9. Twice the packets cost more than the scatter's chunks (0.82-0.93): the
+  caller's G keeps 4-tile packets, and the 4-chunk scatter stays there (no geometry admits <= 2 chunks without a
+  reshard, above). Automatmul's own G is 0.88 of a caller's at S 4096 (q_gdn_in 879.7 vs 1000.7, g3l8 589.6 vs 667.2).
+
+**GCL11-2: the mechanism [M].** On a 2D torus ring (store-and-forward, the full interleave ILV 2) the gather forwards
+per K block only from SEGK_MIN_PKTS (48) packets per link per K block (§2.17's QB2 1D bubble rule); l70_ff2 at S 1024
+has 32 (S 512: 16), so it forwards per chunk: each worker sends its whole own slice, then its half of the forwarded
+slice (r + 2 on a ring of 4). The matmul's K order is [own | s1 b0, s2 b0, s3 b0, s1 b1, ...]: it needs slice 3's
+first K block third, which lands only after the whole own slice, so the in0 senders wait at that gate (price: every
+slice-3 gate at the end of the sequence). Galaxy 298182 (a09u20, FABRIC_2D_TORUS_X, rings of 4 on axis 1, x / weight as
+l70_ff2, us; a / CCL_SEGK=0 a / CCL_TR=0 a / AG_PATH=split a / tt a / tt b / split b / tr0 b / segk0 b / b):
+
+| cell | pick (per chunk) | per K block (CCL_SEGK=0) | CCL_TR=0 | split | tt best | pick / split | per K block / split |
+|---|---|---|---|---|---|---|---|
+| bf16 S 512 | 85.1 | 82.0 | 85.0 | 83.8 | 95.9 | 1.015 | 0.979 |
+| bf16 S 1024 | 153.3 | 130.0 | 149.6 (split) | 149.9 | 174.0 | 1.022 | 0.867 |
+| bf8 S 1024 | 121.2 | 116.1 | 121.6 | 129.3 | 146.3 | 0.937 | 0.898 |
+
+Zone stamps (l70_ff2 bf16 S 1024, the profiled third eager call, cycles at 1330 MHz): per chunk the longest gather
+worker sends for 83.9 us and then waits 21.8 for its last arrivals (105.7: the price's gather 105.5), the in0 senders
+wait at their gates 67.3 us (median; max 91.8); per K block the longest worker sends for 112.1 us with no tail, the in0
+senders wait 36.6 (max 71.3). So per K block costs 6.4 us of gather over 7 K blocks (0.9 us per forwarded segment start:
+the flushed increment, a hop and the first read) and saves ~30 us of gate waits. Also 298182 shows the flip at S 512
+(1.015 over the split), not only S 1024.
+
+**Fix: the granularity priced [D].** price_ag prices both granularities on a 2D torus ring (store-and-forward, ILV 2)
+and keeps the cheaper, the rule's on a tie: per K block with FWD_BUBBLE_US = 0.9 per forwarded segment start (an event
+of K block kb from segment seg waits kb (NSS - 1) + seg bubbles, the gather nkb (NSS - 1)); AgPlan carries the choice
+into the gather's Spec (ct arg SEGK) and the general in0 senders' XAG_SEGK1. Per K block is offered only where a K block's forwarded half is
+visible before the K block ends: the forward worker forwards the upstream's first half of each K block's packets,
+which an arrival increment (every XAG_CH = 8 packets) shows early only if ceil(half / CH) CH < the packets per link
+per K block; else every forwarded share waits for the whole upstream K block and its flushed increment (298332: 8
+packets per K block lost 4-6 %, 12 / 16 / 32 won 3-18 %). No kernel change: per-K-block forwarding is the kernels' own
+path at larger S. Offline (2D audit, grd=1, 143 cases / 2000 programs): 32 torus ring cases move (the
+gather's SEGK and the general in0 senders' XAG_SEGK1; on 6 of them, l70_ff2 bf8 S 1024 and q_attn_qkv bf16 S 512 /
+bf8 S 1024 with both header sizes, the cheaper fused price also picks the other orientation's plan), doors, locks, fence
+and GRD clean; lines, 1D and QB2 programs identical; INT gates, ccl_int2 identical to the head (ec84a101e5f) but timing
+lines; torus price_ag times unchanged (<= 93 ms, 8 in parallel). Debug hook CCL_SEGK=1 / 0 forces the kernels and leaves the price at the rule
+(CCL_SEGK=1 = the head's programs on every moved cell). Lines, 1D rings and QB2 are unchanged (the rule's 48-packet
+threshold, measured there, stays).
+
+**Device results, the priced granularity (Galaxy 298332, a09u08, tree 7356aba5809; the final rule's programs are that
+tree's on every cell below and the head's on the 5 it no longer moves, checked offline).**
+- FABRIC_2D_TORUS_Y runs on this Galaxy too (rings of 8 on axis 0; GCL-8: X and Y both closed).
+- 100 k consumer race, consumers on NoC0 and NoC1, comparator check first: torus X ff2_1k (x bf16) and ff2_8_1k (x
+  bf8) at S 1024, both axes, priced and CCL_TR=2; torus Y gi8_1k (q_gdn_in's shape, bf8, S 1024), both axes: 10
+  records, 1 M producer calls, 0 bad words, PCC >= 0.999994, comparator checks 1. test_fabric_2d 30 / 30.
+- ABBA (a / CCL_SEGK=1 a / CCL_F2D=0 a / tt a / tt b / CCL_F2D=0 b / CCL_SEGK=1 b / b), us; CCL_SEGK=1 = the head's
+  programs, CCL_F2D=0 = the head's route (not served for a prepared weight under a 2D fabric: n.a.):
+
+  | torus | cell | pick (per K block) | head | head's route | tt best | pick / head | pick / route | pick / tt |
+  |---|---|---|---|---|---|---|---|---|
+  | X | l70_ff2 bf16 S 512 | 82.0 | 84.9 | 92.1 | 96.1 | 0.965 | 0.890 | 0.853 |
+  | X | l70_ff2 bf16 S 1024 | 129.5 | 152.1 | 166.8 | 173.4 | 0.852 | 0.776 | 0.747 |
+  | X | l70_ff2 bf8 S 1024 | 117.3 | 121.0 | 119.8 | 148.9 | 0.970 | 0.979 | 0.788 |
+  | X | l70_ff2 bf8 S 2048 | 200.2 | 228.8 | 224.3 | 281.3 | 0.875 | 0.893 | 0.712 |
+  | X | prepared K 6144 N 1280 bf16 S 128 | 47.0 | 50.5 | n.a. | 93.5 | 0.931 | - | 0.503 |
+  | Y | q_attn_qkv bf16 S 128 | 53.8 | 54.0 | 63.6 | 103.0 | 0.996 | 0.846 | 0.522 |
+  | Y | q_attn_qkv bf16 S 512 | 137.0 | 145.4 | 166.8 | 171.4 | 0.942 | 0.821 | 0.799 |
+  | Y | q_gdn_in bf16 S 512 | 140.0 | 153.0 | 168.0 | 200.3 | 0.915 | 0.834 | 0.699 |
+  | Y | q_gdn_out bf16 S 128 | 40.4 | 42.4 | 56.4 | 54.8 | 0.953 | 0.717 | 0.738 |
+  | Y | q_attn_qkv bf8 S 512 | 114.2 | 130.2 | 137.7 | 160.8 | 0.877 | 0.829 | 0.710 |
+  | Y | q_attn_qkv bf8 S 1024 | 205.0 | 250.2 | 269.2 | 296.2 | 0.819 | 0.761 | 0.692 |
+  | Y | q_gdn_in bf8 S 512 | 116.0 | 134.5 | 143.0 | 187.6 | 0.863 | 0.812 | 0.619 |
+  | Y | q_gdn_in bf8 S 1024 | 207.2 | 250.2 | 252.1 | 321.7 | 0.828 | 0.822 | 0.644 |
+  | Y | q_gdn_out bf8 S 512 | 75.0 | 83.4 | 91.1 | 91.1 | 0.900 | 0.823 | 0.823 |
+  | Y | g3l8 fp32 x S 256 | 78.6 | 89.7 | 102.5 | 117.7 (a only) | 0.876 | 0.767 | 0.668 |
+  | Y | prepared K 6144 N 1280 bf16 S 128 | 47.0 | 50.4 | n.a. | 93.9 | 0.933 | - | 0.501 |
+
+  a / b spread <= 1.2 %. Every moved cell is under the head and tt (and the head's route where served). GCL11-2's cell
+  (l70_ff2 bf16 S 1024): 129.5 vs the split 149.9 (298182), 0.864. Measured and dropped by the visibility rule (8
+  packets per link per K block): l70_ff2 bf8 S 512 74.3 vs 71.2, g2r4 bf8 S 512 63.0 vs 59.4 (rings of 4), q_gdn_out bf8
+  S 128 41.0 vs 41.0 (ring of 8): the head's programs there. tt's fp32 g3l8 b round failed at mesh open ("timed out
+  while waiting for active ethernet core"; the next process opened clean).
+- The price at S 512 is still low: l70_ff2 bf16 per K block priced 68.0, measured 82.0 (S 1024: 126.2 vs 129.7); the
+  constant bubble under-counts there (GCL12-2).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -18471,10 +18611,24 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   ~18 % (bf16 S 4096: 6.5 %). Open: the 2D router under merged streams (a 2D line all-to-all with explicit senders under
   topology Mesh, not measured), zone stamps of the paced gates; pacing 1D lines (CCL_PACE=32 under FABRIC_1D) is not
   measured. On int-v's transposed plan (296991): 744.6 vs 701.9, 1.061; under tt (751.3).
-- **GCL11-2: the ring-of-4 split -> fused flip of int-v (l70_ff2 / ff2 x bf16 S 1024 under a 2D torus) measured
-  slower than CCL_TR=0's split (296991, FABRIC_2D_TORUS_X, a09u02: 153.7 vs 151.7 us, 1.013, one CCL_TR=0 round;
-  priced 145.9 vs 158.4).** The transposed ring fused price is ~5 % low there; not GCL11's code (ring: store-and-
-  forward, unpaced).
+- **GCL11-2 closed (GCL12, §2.100 GCL12): the ring-of-4 split -> fused flip on the 2D torus.** Mechanism: below 48
+  packets per link per K block the store-and-forward gather forwards per chunk, so the forwarded slice lands after the
+  whole own slice while the full interleave's K order needs it third (in0 gate waits 67 vs 37 us median, zone stamps
+  298182). price_ag now prices per K block (a 0.9 us bubble per forwarded segment start) on 2D torus rings where a K
+  block's forwarded half is visible early; l70_ff2 bf16 S 1024 129.5 vs the head 152.1, the split 149.9, tt 173.4;
+  every moved torus cell (X and Y, 16) under the head and tt (298332). Also K 5120 bf8 lines now in 2-tile G pages
+  (12 cells 0.88-0.96 of the head, 298182); the history entry GCL11-2 as first logged: 296991, 153.7 vs 151.7 (1.013).
+- **GCL12-1: on the 2D torus X ring of 4, x bf8 at S 512 (8 packets per link per K block), the head's programs are
+  over the head's route** (298332: l70_ff2 71.2 vs 67.9, g2r4 59.4 vs 55.9 us; under tt 87.0 / 67.0). Neither
+  granularity wins there (per K block 74.3 / 63.0). Not moved by GCL12; open: the fused path's small-S ring-of-4
+  gather (e.g. one-hop pacing, CH 4 increments so the forwarded half is visible earlier, or the multicast gather on a
+  2D torus ring, which needs two route maps per worker: §2.89).
+- **GCL12-2: the forwarding bubble is a constant (FWD_BUBBLE_US 0.9) fitted at S 1024; at S 512 the per-K-block price
+  is low** (l70_ff2 bf16 68.0 priced vs 82.0 measured; it still wins there). The 48-packet rule for 1D rings and QB2 is
+  unchanged (measured there in §2.17; per-K-block forwarding on 1D rings at small S is not re-measured; QB2 paused).
+- **GCL12-3: a caller's gather buffer keeps the 4-chunk scatter.** Its tile pages admit no <= 2-chunk 4-tile packet in
+  the gather's K-block order, and 2-tile packets measured slower (0.82-0.93 of them, 298182); only a reshard (barred:
+  native I/O) or a K-block order of 32-column spans would pack it.
 - **GCL-7: the tt-metal side of the Galaxy comparison is the models' configs, not a tuner sweep.** Per point: the Qwen
   port's AGMM (default and its tuned table), all_gather + linear / minimal_matmul (default configs), linear /
   minimal_matmul + reduce_scatter_minimal_async, the fused MMRS with the H3 FF2 Galaxy config. A §0.1-item-3 sweep of
