@@ -178,6 +178,9 @@ def plugin_capabilities(alignment, cap=None):
     }
 
 
+PIECE_GRID = (
+    512  # the grid a piece may start / a non-final piece must end on (p_store's column-sharded key slab; p_apc.GRID)
+)
 ZONE_GRID = 512  # the tail's cut grid (p_tail.piece_end: floor512, the APC records' grid)
 
 
@@ -585,6 +588,8 @@ class PPrefill:
             "early_returns": 0,
             "max_step_tokens": 0,
             "max_step_chunks": 0,
+            "grid_cuts": 0,
+            "unaligned_starts": 0,
         }
         # (P-slot watchdog, log only: consecutive prefill steps that enqueued no chunk because P's slot was busy; the
         # line names the holder from the last PBusy. DSV41_PONE_SLOT_WATCH steps, 0 = off)
@@ -705,6 +710,17 @@ class PPrefill:
                     self.lc.rebase(u, h)
                     self.stats["lost_starts"] = self.stats.get("lost_starts", 0) + 1
                     st = h
+            if st % PIECE_GRID:
+                # a piece start off the grid cannot be stored (p_store's key slab takes chunk starts at multiples of 512): it would assert inside the engine loop and stop the
+                # server. ``_prefill_forward`` cuts every non-final piece end to the grid, so this is a bug upstream; the request is handed back for a restart from 0 (always
+                # exact) instead of killing the engine, loudly
+                self.stats["unaligned_starts"] += 1
+                self.log(
+                    f"pone: piece [{st}, {e}) of request {rid} (user {u}) starts off the {PIECE_GRID} grid (its P position {None if life is None else life.pos}): restarted from position 0"
+                )
+                self._restart_from_zero(u, rid, st)
+                out[u] = (0, None)
+                continue
             if not final:
                 self._check_zone_cut(u, rid, st, e, total)
             busy = False
@@ -812,13 +828,13 @@ class PPrefill:
         self.abort(u)
         if self.restart is None or rid is None:
             raise ValueError(
-                f"pone: image request {rid} on user {u} lost its prefix hit at {st}; it needs a restart from 0 and there is no restart hook / request id"
+                f"pone: request {rid} on user {u} at {st} needs a restart from 0 and there is no restart hook / request id"
             )
         self.restart(rid)
         self.restarted.add(u)
         self.stats["restarts"] = self.stats.get("restarts", 0) + 1
         self.log(
-            f"pone: image request {rid} (user {u}) lost its prefix hit at {st}: restarted from position 0 with every image"
+            f"pone: request {rid} (user {u}) at {st}: restarted from position 0 (a lost prefix hit of an image request, or a piece start off the grid)"
         )
 
     def _chunk_vis(self, seq, lo, n):
@@ -1493,6 +1509,25 @@ def _prefill_forward(
         vis_map.update({p: q for p, q in seqs.items() if p in phys})
         # the binding of an image request: nocommit unless image keys (rel7's DSV41_APC_IMG_KEYS, the vision track's bind_policy)
         noc_users = {phys[i] for i in img_rows if PV.bind_policy(spans[i], rows_mm[i][0])["nocommit"]}
+    # a piece that does not end its prompt must end on the resume grid, whatever cut it: vLLM rolls a piece back to the FIRST token of an image whose encoder output is not cached
+    # (an arbitrary offset that is not "inside" the span, so the span cut above leaves it), P would stop there and the request's next piece would start off the grid (the customer's
+    # 362,775-token image request: the next chunk's first key-slab entry 58653 was not a multiple of 256, an assertion that stopped the engine). The piece is cut to the grid below
+    # its end; vLLM's next piece (at its own end) resumes at P's position (``reported``); a piece with nothing to compute below its end is skipped like an image cut.
+    for i, it in enumerate(items):
+        if i in skipped or i in restart:
+            continue
+        if it.end >= total_map[it.user] or it.end % PIECE_GRID == 0:
+            continue
+        c = it.end // PIECE_GRID * PIECE_GRID
+        gen.pp.stats["grid_cuts"] += 1
+        gen_log(
+            f"pone: piece [{it.start}, {it.end}) of user {it.user} does not end on the {PIECE_GRID} grid: "
+            f"{'nothing to compute below it' if c <= it.start else f'shortened to [{it.start}, {c})'}"
+        )
+        if c <= it.start:
+            skipped.add(i)
+        else:
+            items[i] = PItem(it.user, it.tokens, it.start, c, it.reported if it.reported is not None else ends[i])
     final_map = {
         it.user: (finals[i] if finals is not None else it.end >= total_map[it.user]) and it.end >= total_map[it.user]
         for i, it in enumerate(items)
