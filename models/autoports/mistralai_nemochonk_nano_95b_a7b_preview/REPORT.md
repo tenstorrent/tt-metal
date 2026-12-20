@@ -1,4 +1,4 @@
-STATUS: current item: rc_final2 (44ac37d56ea, release config: interim B=16, SEL32 opt-in after a served OOM): bench, gpqa10, Terminal-Bench 4.1 seeded 24-task subset until 11:30Z | started 2026-12-20T03:00Z (queued) | next: final_speed, REPORT final | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
+STATUS: current item: rc_final2 Terminal-Bench 4.1 seeded 24-task subset (44ac37d56ea, release config) | started 2026-12-20T05:04Z | next: rc_cand served check of opt-in fixes (~11:35Z), REPORT final | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -602,6 +602,12 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
     (rc_cand) after rc_final2, with every change that passed its own checks on (batched prefill + ROWINV, SEL32 pieces,
     AR_SEMS); api, bench, gpqa10, 32K and ~128K prompts. The changes that pass become defaults; the long evals are then
     marked as run without them.
+- 04:3x-05:4xZ The session and its agents were blocked by an API usage limit, lifted ~05:45Z by a login to another
+  account. The device kept working: rc_final2 (44ac37d56ea) started 04:42Z.
+  - bench: B=1 128/128 TTFT 122 ms, 5.31-5.83 ms/token; B=1 4K / 32K TTFT 0.46 / 4.12 s; B=16 128 / 4K / 32K
+    22.9 / 48.7 / 274.2 ms/token, TTFT 1.70 / 4.31 / 36.2 s.
+  - gpqa10: 9/10 (90%, CI [59.6, 98.2]).
+  - tb41 subset running since 05:04Z (deadline 11:30Z).
 - 06:4xZ Possible RC blocker: mqa_sel24m (whole model, teacher-forced, 200 steps) shows 15 short B=16 users
   (2800-7000 tokens) diverging between its two halves: KL mean 0.120, max 14, top-1 95.3% (B=1 long user 7e-4,
   100%). Correction: both halves ran snapshot c466286be3f (interim B=16 MQA); the ledger's commit column was the
