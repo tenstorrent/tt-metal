@@ -126,6 +126,8 @@ Mm2dProgram build_batched_program(
     // flight per core on the die's NoC, which the L1-to-L1 stream saturates)
     const uint32_t dbuf = batched_slots(nb, q);
     const uint32_t dbuf1 = tt2 ? std::min<uint32_t>(dbuf, 2) : dbuf;
+    // PV2 (DESIGN 2.101, BL1_I0S2): the activation in two slots too (read, barrier, push), as tt-metal's reuse reader
+    const uint32_t dbuf0 = (tt2 && (c.bl1 & BL1_I0S2)) ? std::min<uint32_t>(dbuf, 2) : dbuf;
     const bool l1acc_en = c.l1acc && nb > 2;
     const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32), out_tb = hw::out_tile_bytes(32, epi.odt), in1_tb = w.tb;
     const uint32_t nsw = pcn / sw;
@@ -203,7 +205,7 @@ Mm2dProgram build_batched_program(
         k.core_ranges = all;
         k.compile_time_args = in0_ct;
         k.runtime_args = to_rt(rt0);
-        k.defines = {{"SKIP_MCAST", "1"}, {"IN0_NSLOT", std::to_string(dbuf)}, {"IN0_PFCAP", "32"}, {"IN0_PFMIN", "48"}};
+        k.defines = {{"SKIP_MCAST", "1"}, {"IN0_NSLOT", std::to_string(dbuf0)}, {"IN0_PFCAP", "32"}, {"IN0_PFMIN", "48"}};
         if (q > 1) {
             k.defines.emplace_back("AMM_NOB", std::to_string(q));  // one M block per batch
             k.defines.emplace_back("AMM_NOBW", "1");
@@ -286,7 +288,7 @@ Mm2dProgram build_batched_program(
         k.config = cc;
         pd.kernels.push_back(std::move(k));
     }
-    pd.cbs.push_back(cb(pcm * ibw * dbuf * in0_tb, all, 0, hw::dt_format(epi.idt), in0_tb));
+    pd.cbs.push_back(cb(pcm * ibw * dbuf0 * in0_tb, all, 0, hw::dt_format(epi.idt), in0_tb));
     if (inplace) {  // NWT-3: the shard itself (every batch of the core), its address patched per call (native_override)
         auto d = cb(q * Kt * NF * in1_tb, all, 1, weight_format(w.wdtype), in1_tb);
         d.buffer = io.w_buffer;

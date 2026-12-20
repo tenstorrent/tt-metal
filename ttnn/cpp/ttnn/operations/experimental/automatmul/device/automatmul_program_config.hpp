@@ -103,6 +103,9 @@ inline constexpr uint32_t BL1_COL = 32;
 // gy / ceil(n / gx) for n cores, so a column's readers sit st rows apart (NoC0 brings responses down the reader's
 // column) and a row's readers spread over the columns (NoC1 along the reader's row). Not with INPLACE.
 inline constexpr uint32_t BL1_STRIDE = 64;
+// PV2 (DESIGN 2.101): with TT2 / SPLIT, the in0 RISC's activation in two slots (read, barrier, push: tt-metal's reuse
+// reader) instead of three (one block read ahead). Probe only (AMM_BL1) until measured.
+inline constexpr uint32_t BL1_I0S2 = 256;
 
 // One program of a 2D multicast call (_mm2d.program_2d; tt-metal's MatmulMultiCoreReuseMultiCastProgramConfig program
 // reading the weight from the strip layout). A call runs its chunks as consecutive programs into one output.
