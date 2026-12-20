@@ -119,6 +119,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
 #endif
 #ifdef MATH_TILE_SHAPE_COMPILE_TIME
+    // Unpack and pack read the shape from the test parameters, math from MATH_TILE_*; the test fills both from one tile shape, and the shapes must agree
+    // (a num_faces mismatch hangs on the unpack dvalid count, a face_r_dim mismatch skews the numbers).
+#ifdef SPEED_OF_LIGHT
+    static_assert(
+        MATH_TILE_FACE_R_DIM == TEST_FACE_R_DIM && MATH_TILE_FACE_C_DIM == TEST_FACE_C_DIM && MATH_TILE_NUM_FACES_R_DIM == num_faces_r_dim_A &&
+            MATH_TILE_NUM_FACES_C_DIM == num_faces_c_dim_A,
+        "the math tile shape must equal the tile shape the unpack and pack threads read");
+#else
+    LLK_ASSERT(math_tile_shape() == TENSOR_SHAPE_FROM_PARAMS(params), "the math tile shape must equal the tile shape the unpack and pack threads read");
+#endif
     const std::uint32_t num_faces = math_tile_shape().total_num_faces();
 #else
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
@@ -190,8 +200,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #endif
 
-// The pack thread's profiler zones are named by line: keep its lines where they were.
-#line 178
 #ifdef LLK_TRISC_PACK
 
 #include "ckernel_buf_desc.h"
