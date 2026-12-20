@@ -10,6 +10,7 @@ import ttnn
 from ttnn.operations.nano_residual import (
     HIDDEN,
     NanoResidualPrograms,
+    mix_program,
     prepare_read_factors,
     prepare_write_factors,
     read,
@@ -238,3 +239,48 @@ def test_nano_residual_tp4_correctness_and_benchmark(mesh_device):
     case = _make_case(mesh_device)
     _check_correctness(mesh_device, case)
     _benchmark(mesh_device, case)
+
+
+def test_programs_fit_reported_resident_l1_frontier(device):
+    """Mix and write fit below the full-model 288512-byte L1 allocation.
+
+    The old mix retained 96 BF16 tiles in CB7 and ended its static CB region at
+    309248 bytes, overlapping this resident buffer. Streaming those tiles
+    directly to the output removes that 196608-byte allocation.
+    """
+    resident_address = 288512
+    info = ttnn._ttnn.reports.get_device_info(device)
+    headroom = resident_address - info.address_at_first_l1_cb_buffer
+    resident_pages_per_bank = (info.cb_limit - headroom) // 64
+    resident = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([resident_pages_per_bank * info.l1_num_banks, 32]),
+        ttnn.bfloat16,
+        ttnn.ROW_MAJOR_LAYOUT,
+        device,
+        ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.L1),
+    )
+    assert resident.buffer_address() == resident_address
+
+    case = _make_case(device, seed=91)
+    program = mix_program(case["streams"], case["read_factors"], case["output"])
+    ttnn.generic_op([case["streams"], case["output"]], program)
+    write(case["streams"], case["update"], case["write_factors"], case["retention"])
+    ttnn.synchronize_device(device)
+
+    mix_expected = (torch.sigmoid(case["read_logits"])[:, None] * case["streams_torch"].float()).sum(0)
+    _, write_expected = _host_reference(
+        case["streams_torch"],
+        case["update_torch"],
+        case["norm_torch"],
+        case["read_logits"],
+        case["write_logits"],
+        case["retention_logits"],
+    )
+    mix_actual = ttnn.to_torch(_first_device_tensor(case["output"])).reshape(HIDDEN)
+    write_actual = ttnn.to_torch(_first_device_tensor(case["streams"])).reshape(3, HIDDEN)
+    mix_pcc = _pcc(mix_expected, mix_actual)
+    write_pcc = _pcc(write_expected, write_actual)
+    print(f"NANO_RESIDUAL_L1 resident={resident.buffer_address()} " f"mix_pcc={mix_pcc:.9f} write_pcc={write_pcc:.9f}")
+    assert mix_pcc > 0.999
+    assert write_pcc > 0.999
+    ttnn.deallocate(resident)

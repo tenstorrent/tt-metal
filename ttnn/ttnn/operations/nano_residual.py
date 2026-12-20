@@ -100,74 +100,6 @@ def _validate_tensor(tensor, logical_rows: int, name: str) -> None:
         raise ValueError(f"{name} must be BF16 TILE layout")
 
 
-def read_program(streams, norm_weight, read_factors: Sequence[float], output) -> ttnn.ProgramDescriptor:
-    """Build one single-core fused mix + RMSNorm program.
-
-    A [3, 3072] tile row contains the three streams in rows 0, 1 and 2. The
-    reader generates a tile with the three read factors in those rows. Compute
-    scales that tile, column-reduces the three rows, then performs RMSNorm over
-    all 96 resulting tiles without spilling the mixed activation to DRAM.
-    """
-    _validate_tensor(streams, 3, "streams")
-    _validate_tensor(norm_weight, 1, "norm_weight")
-    _validate_tensor(output, 1, "output")
-    if len(read_factors) != 3:
-        raise ValueError("read_factors must contain three prepared factors")
-
-    cores = _single_core()
-    cbs = [
-        _cb(0, 2, cores),  # stream tiles
-        _cb(1, 2, cores),  # norm weights
-        _cb(2, 1, cores),  # per-row read factors
-        _cb(3, 1, cores),  # REDUCE_COL scaler
-        _cb(4, 1, cores),  # reserved RMS scaler tile
-        _cb(5, 1, cores),  # epsilon
-        _cb(6, 2, cores),  # scaled stream tile
-        _cb(7, WIDTH_TILES, cores),  # retained mixed tiles
-        _cb(8, WIDTH_TILES, cores),  # squared mixed tiles
-        _cb(9, 1, cores),  # mean square
-        _cb(10, 1, cores),  # inverse RMS
-        _cb(16, 2, cores),  # output
-    ]
-    reader_rt = ttnn.RuntimeArgs()
-    reader_rt[0][0] = [
-        streams.buffer_address(),
-        norm_weight.buffer_address(),
-        *(_bf16_bits(x) for x in read_factors),
-        _bf16_bits(1e-5),
-    ]
-    writer_rt = ttnn.RuntimeArgs()
-    writer_rt[0][0] = [output.buffer_address(), WIDTH_TILES, 0]
-    compute_rt = ttnn.RuntimeArgs()
-    compute_rt[0][0] = [_float_bits(1.0 / HIDDEN)]
-    kernels = [
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/reader_read.cpp",
-            core_ranges=cores,
-            compile_time_args=[WIDTH_TILES] + _accessor_args(streams, norm_weight),
-            runtime_args=reader_rt,
-            config=ttnn.ReaderConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/writer.cpp",
-            core_ranges=cores,
-            compile_time_args=[16] + _accessor_args(output),
-            runtime_args=writer_rt,
-            config=ttnn.WriterConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/compute_read.cpp",
-            core_ranges=cores,
-            compile_time_args=[WIDTH_TILES],
-            runtime_args=compute_rt,
-            config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True
-            ),
-        ),
-    ]
-    return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[])
-
-
 def mix_program(streams, read_factors: Sequence[float], output) -> ttnn.ProgramDescriptor:
     """Build the fused three-stream mix used by the hybrid RMSNorm path."""
     _validate_tensor(streams, 3, "streams")
@@ -180,7 +112,6 @@ def mix_program(streams, read_factors: Sequence[float], output) -> ttnn.ProgramD
         _cb(2, 1, cores),
         _cb(3, 1, cores),
         _cb(6, 2, cores),
-        _cb(7, WIDTH_TILES, cores),
         _cb(16, 2, cores),
     ]
     reader_rt = ttnn.RuntimeArgs()
@@ -216,9 +147,12 @@ def mix_program(streams, read_factors: Sequence[float], output) -> ttnn.ProgramD
 
 
 def read(streams, norm_weight, read_factors: Sequence[float], output):
-    """Fused read into a caller-owned fixed-address ``output`` tensor."""
-    program = read_program(streams, norm_weight, read_factors, output)
-    ttnn.generic_op([streams, norm_weight, output], program)
+    """Fused mix plus TTNN RMSNorm into a fixed-address ``output`` tensor."""
+    program = mix_program(streams, read_factors, output)
+    ttnn.generic_op([streams, output], program)
+    normed = ttnn.rms_norm(output, weight=norm_weight, epsilon=1e-5)
+    ttnn.copy(normed, output)
+    ttnn.deallocate(normed)
     return output
 
 
