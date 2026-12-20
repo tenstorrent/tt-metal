@@ -80,7 +80,7 @@ def test_ring_sdpa_math_exp(mesh_device):
         ccl_cores = 2 * NUM_LINKS
         extra = max(g.x - ccl_cores, 0)
         q_chunk, width, use_extra = sdpa_auto_chunks_extra(rows_local, hl, g.x, g.y - 1, extra)
-        k_chunk = SDPA_K_CHUNK
+        k_chunk = int(os.environ.get("SDPX_K", SDPA_K_CHUNK))
         if use_extra:  # the score bound: one Q chunk per core where it does not add busiest-core work
             cores = g.x * (g.y - 1) + extra
             per_core = math.ceil(hl * math.ceil(rows_local / tile / (q_chunk // tile)) / cores)
@@ -101,7 +101,11 @@ def test_ring_sdpa_math_exp(mesh_device):
         pc.math_exp_tiles = tiles
         return pc, compute, offset, f"{prec} q{q_chunk} k{k_chunk} w{width} extra{use_extra} bound{bound}"
 
-    res = {}
+    # Under the device profiler (TT_METAL_PROFILER_MID_RUN_DUMP=1): SDPX_REPS untraced calls per variant, no trace /
+    # soak, the op order in sdpx_ops.json for ksdpa_prof.py (its first call per variant is the compile, dropped).
+    profiling = os.environ.get("TT_METAL_PROFILER_MID_RUN_DUMP") == "1"
+    reps = int(os.environ.get("SDPX_REPS", "3"))
+    res, op_order = {}, []
     for prec in [p for p in os.environ.get("SDPX_PRECS", "lossless,lp").split(",") if p]:
         kk, vv = (k8, v8) if prec == "lp" else (k16, v16)
         ref = None
@@ -127,6 +131,20 @@ def test_ring_sdpa_math_exp(mesh_device):
                 if ref is None:
                     ref = out
                 entry["bit_identical"] = bool(torch.equal(out, ref))
+                if profiling:
+                    for _ in range(reps):
+                        ttnn.deallocate(call())
+                    ttnn.synchronize_device(mesh_device)
+                    op_order.append([key, 1 + reps])
+                    ttnn.ReadDeviceProfiler(mesh_device)
+                    res[key] = entry
+                    logger.info(f"SDPX {key}: {entry}")
+                    for k_, v_ in old_env.items():
+                        if v_ is None:
+                            os.environ.pop(k_, None)
+                        else:
+                            os.environ[k_] = v_
+                    continue
                 tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
                 ys = [call() for _ in range(trace_n)]
                 ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
@@ -180,6 +198,10 @@ def test_ring_sdpa_math_exp(mesh_device):
         os.makedirs(out_dir, exist_ok=True)
         with open(os.path.join(out_dir, "sdpx.json"), "w") as f:
             json.dump(res, f, indent=1)
-    bad = [k for k, e in res.items() if "err" in e or not e.get("bit_identical") or not e.get("trace_identical")
-           or e.get("soak_mismatches", 0)]  # fmt: skip
+        with open(os.path.join(out_dir, "sdpx_ops.json"), "w") as f:
+            json.dump(op_order, f)
+    # SDPX_WRONG_OK: variant names (comma-separated) whose outputs may differ (DEV timing ablations)
+    wrong_ok = set(os.environ.get("SDPX_WRONG_OK", "").split(","))
+    bad = [k for k, e in res.items() if "err" in e or (k.split("/")[1] not in wrong_ok and (
+           not e.get("bit_identical") or not e.get("trace_identical", profiling) or e.get("soak_mismatches", 0)))]  # fmt: skip
     assert not bad, f"variants failed: {bad}"

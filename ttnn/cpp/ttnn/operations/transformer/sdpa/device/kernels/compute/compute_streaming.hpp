@@ -542,6 +542,14 @@ constexpr uint32_t kSdpaFixedMaxMathExpTiles = 0;
 #endif
 constexpr bool kSdpaSharedSfpu = kSdpaFixedMaxMathExpTiles > 0;
 
+// DEV ONLY (timing ablation, outputs wrong): TT_SDPA_DEV_ABL bit mask for the fixed-max interleaved step. 1: the
+// Q@K^T row's reconfig / matmul init / pack width only on the step's first row; 2: no P@V setup (reconfigs, matmul
+// setup, pack width); 4: no row-sum matmul (nor its setup); 8: no SALAD add of the previous output.
+#ifndef SDPA_DEV_ABL
+#define SDPA_DEV_ABL 0
+#endif
+constexpr uint32_t kSdpaDevAbl = SDPA_DEV_ABL;
+
 // Issue on the thread that takes the SFPU (inside MATH() / PACK()).
 ALWI void sdpa_sfpu_acquire() { ckernel::t6_mutex_acquire(ckernel::mutex::SFPU); }
 ALWI void sdpa_sfpu_release() {
@@ -1410,11 +1418,13 @@ static void sdpa_inner_loop_step(
         }
         // Streamed: this group is at the FIFO front; otherwise the whole score block stays until the step's end.
         CircularBuffer(cb_qkt_im).wait_front((fx_stream ? 1 : g + 1) * fx_qktv_h * KT_stride);
+        if constexpr (!(kSdpaDevAbl & 2)) {
         if constexpr (fx_kv8) {
             reconfig_data_format(cb_v_in, cb_qkt_im);  // srcA V, srcB P
         }
         sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, fx_qktv_h, KT_stride);
         configure_row_pack_width(fx_out_cb, qktv_subblock_w);
+        }
         for (uint32_t v_subblock = 0; v_subblock < v_num_subblocks; ++v_subblock) {
             blocked_matmul_and_pack<false, vDHt, vDHt>(
                 cb_qkt_im,
@@ -1430,10 +1440,10 @@ static void sdpa_inner_loop_step(
                 KT_stride,
                 /*skip_pack_configure=*/true);
         }
-        if constexpr (fx_kv8) {
+        if constexpr (fx_kv8 && !(kSdpaDevAbl & 2)) {
             reconfig_data_format(cb_qkt_im, cb_qkt_im);  // bf16 copies / normalize from here
         }
-        if constexpr (kSdpaFixedMaxMatmulSums) {
+        if constexpr (kSdpaFixedMaxMatmulSums && !(kSdpaDevAbl & 4)) {
             // The row sums: P x the column of ones, accumulated over the K chunk in DEST, into the sum tiles at the
             // write pointer (column 0; the other columns are zero).
             CircularBuffer(cb_col_identity).wait_front(1);
@@ -1454,9 +1464,13 @@ static void sdpa_inner_loop_step(
                 /*skip_pack_configure=*/true);
         }
         if (!is_first_iter) {
+            if constexpr (!(kSdpaDevAbl & 8)) {
             PACK((llk_pack_reconfig_l1_acc(1)));
             sdpa_fixed_max_salad_add<fx_qktv_h, vDHt, dst_size>(prev.out, prev.sum, fx_out_cb, cur.sum, g);
             PACK((llk_pack_reconfig_l1_acc(0)));
+            } else {
+                CircularBuffer(prev.out).wait_front(fx_qktv_h * vDHt);
+            }
             CircularBuffer(prev.out).pop_front(fx_qktv_h * vDHt);
         }
         if constexpr (fx_stream) {
@@ -1479,9 +1493,11 @@ static void sdpa_inner_loop_step(
         CircularBuffer(cb_q_in).wait_front(q_wait_tiles);
         kt_index_offset = 0;
 
+        if (!(kSdpaDevAbl & 1) || q_subblock == 0) {
         sdpa_maybe_pack_reconfig_data_format<cb_normalized_out, cb_qkt_im>();
         sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_identity_scale_in, cb_q_in>();
         sdpa_mm_init(cb_q_in, cb_kt_in, true, actual_sbw, qkt_subblock_h, in0_block_w);
+        }
         // Configure pack once before the kt loop for cb_qkt_im. Both sub_exp
         // and blocked_matmul_and_pack skip their internal configure (same cb+width).
         // sub_exp's configure_single_tile_pack(reduce_cb) clobbers the global to 1,

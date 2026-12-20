@@ -2584,6 +2584,10 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         defines["SDPA_FIXED_MAX_MATH_EXP"] = std::to_string(
             std::min<uint32_t>(args.program_config->math_exp_tiles, qk_out_subblock_h * qk_out_subblock_w));
     }
+    // DEV ONLY (timing ablation, outputs wrong): kSdpaDevAbl in compute_streaming.hpp.
+    if (const char* abl = std::getenv("TT_SDPA_DEV_ABL"); abl != nullptr && *abl != '\0') {
+        defines["SDPA_DEV_ABL"] = std::to_string(std::strtoul(abl, nullptr, 0));
+    }
     // DEV ONLY (ablation): matmul-only commits wait for the FPU only (sdpa_mm_tile_regs_commit).
     if (const char* dev = std::getenv("TT_SDPA_DEV_COMMIT_MATH_ONLY"); dev != nullptr && (dev[0] == '1' || dev[0] == '2')) {
         defines["SDPA_DEV_COMMIT_MATH_ONLY"] = std::string(1, dev[0]);  // 2: plus a timing-only positive control
