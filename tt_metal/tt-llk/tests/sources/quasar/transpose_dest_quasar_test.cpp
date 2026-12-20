@@ -231,8 +231,8 @@ inline void run_datacopy_transpose_loop(
                         _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
                     }
                 }
-                // The unpack-to-dest datacopy init of transpose_init.
-                _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
+                // transpose_init runs no datacopy init for an operand that fits unpack-to-dest:
+                // transpose_dest_init sets the ALU config.
                 _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, is_fp32_dest_acc_en>(math_format, math_format);
                 _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
             }
@@ -291,7 +291,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
         if constexpr (unpack_to_dest)
         {
-            // The unpack-to-dest datacopy init of transpose_init / copy_init.
+            // copy_init's datacopy ALU config; transpose_init skips it, and after srcAB_hw_configure it is a no-op here.
             _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
             if constexpr (MATH_TRANSPOSE_FACES)
             {

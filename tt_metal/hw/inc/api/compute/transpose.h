@@ -78,11 +78,16 @@ ALWI void transpose_init(uint32_t icb, uint32_t call_line = __builtin_LINE()) {
         LLK_ASSERT(UnpackToDestEn, "32-bit transpose on Quasar requires unpack-to-dest to be enabled");
         UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
             false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
-        MATH((llk_math_eltwise_unary_datacopy_init<
-              ckernel::DataCopyType::A2D,
-              is_fp32_dest_acc_en,
-              BroadcastType::NONE,
-              UnpackToDestEn>(icb)));
+#ifdef TRISC_MATH
+        // On the unpack-to-dest route the datacopy init only sets the ALU config, which transpose_dest_init replaces.
+        if (!(UnpackToDestEn && operand_fits_unpack_to_dest<false>(get_operand_id(icb)))) {
+            llk_math_eltwise_unary_datacopy_init<
+                ckernel::DataCopyType::A2D,
+                is_fp32_dest_acc_en,
+                BroadcastType::NONE,
+                UnpackToDestEn>(icb);
+        }
+#endif
         MATH((llk_math_transpose_dest_init<true /*transpose_of_faces*/, is_fp32_dest_acc_en>(icb)));
     } else {
         UNPACK((llk_unpack_A_init<
