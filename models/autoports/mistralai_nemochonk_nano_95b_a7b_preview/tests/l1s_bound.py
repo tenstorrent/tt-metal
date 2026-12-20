@@ -7,6 +7,7 @@ prefixes reach), then a repeat of the T-bucket sweep at other starts (cached: + 
 post-op hook (slow runtime mode) attributes every L1_SMALL increase to the op and input shape that caused it, so the
 families are listed with their bytes.
 FAIL if the total after everything exceeds 16 KB per bank (2/3 of the region) or the final repeat sweep grows it.
+L1S_ATTRIB=0: no attribution (fast runtime mode; the slow-mode hook made the warm-up 20 min instead of ~1).
 Run (snapjob, lane all): python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.l1s_bound
 """
 import os
@@ -44,6 +45,9 @@ class Attrib:
             self.last = a
 
     def __enter__(self):
+        if os.environ.get("L1S_ATTRIB", "1") == "0":  # no per-op attribution: fast runtime mode (20 -> ~1 min warm-up)
+            self._cm = None
+            return self
         self.last = l1s(self.mesh)[0]
         self._fast = ttnn.CONFIG.enable_fast_runtime_mode
         ttnn.CONFIG.enable_fast_runtime_mode = False
@@ -52,6 +56,8 @@ class Attrib:
         return self
 
     def __exit__(self, *exc):
+        if self._cm is None:
+            return False
         self._cm.__exit__(*exc)
         ttnn.CONFIG.enable_fast_runtime_mode = self._fast
         return False
