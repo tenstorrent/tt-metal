@@ -1,4 +1,4 @@
-Current item: check sliding attention timing and exact restored rows | started 2026-12-20 13:49:59 UTC | next: check compact unicast against the same baseline | latest B1 32768 DRAM utilization: 37.48% explicit control at e387119dc87, 37.50% served at 70c002d4a37
+Current item: measure compact B1 unicast alone across all five widths | started 2026-12-20 13:54:00 UTC | next: test both exact changes together | latest B1 32768 DRAM utilization: 38.89% sliding at e387119dc87, 37.50% served at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2933,3 +2933,5 @@ Run the same command for all 32K comparisons with the explicit serving variants,
 **Unicast integration bound.** Use the 800-byte direct publication from the isolated expert test only for folded B1, a single wave. The 24 × 17.26 µs opportunity would bring 15.750 ms to 15.336 ms or 38.51% at fixed traffic. A combined measurement with sliding attention is useful only after both individual candidates agree bit for bit. Estimated .10 h integration and .14 h device validation per change.
 
 The e387119dc87 control passed all five widths, restored rows and every suffix word. Elapsed .060 h. B1 decode at 128/32K took 13.4440/15.7563 ms. B16 at 32K took 86.0246 ms. B1 attention and output at 32K were 5.223 ms, routing and experts 5.063 ms. 32K prefill 20.1562 s. Use this baseline for the individual trials. 162 CPU tests passed after the unicast integration on 0571feef093.
+
+**Sliding result.** B1 32K fell 15.7563 → 15.1864 ms (38.89%) with attention plus output 5.223 → 4.674 ms. The measured .570 ms gain exceeds the .30–.42 ms estimate. B1 128 fell 13.4440 → 12.8098 ms. B16 32K 86.0246 → 86.0030 ms. Prefill 20.156 → 20.163 s. All 462 full vocabulary comparisons and all three pages exact. No additional math differences. The trial took .0617 h on device, the control and trial .1214 h. Begin the standalone folded unicast test on 0571feef093.
