@@ -13,6 +13,7 @@
 
 using namespace tt::tt_metal;
 
+using ttnn::operations::data_movement::typecast_keeping_padded_shape;
 using ttnn::operations::data_movement::uint16_output_dtype_needs_typecast;
 
 namespace ttnn {
@@ -33,6 +34,9 @@ Tensor assign(
     std::optional<const DataType> output_dtype,
     const std::optional<Tensor>& optional_output_tensor) {
     if (output_dtype.has_value() && uint16_output_dtype_needs_typecast(input.dtype(), output_dtype.value())) {
+        if (!optional_output_tensor.has_value()) {
+            return typecast_keeping_padded_shape(input, output_dtype.value(), output_mem_config);
+        }
         return ttnn::typecast(input, output_dtype.value(), output_mem_config, optional_output_tensor);
     }
     return ttnn::prim::copy(input, output_mem_config, output_dtype.value_or(input.dtype()), optional_output_tensor);

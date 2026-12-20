@@ -73,19 +73,29 @@ ttnn::Tensor tilize(
         return create_device_tensor(spec, input_tensor.device());
     }
 
-    // Tilize at the source dtype (an exact copy: matching unpack/pack CB formats) and convert by value
-    // on the tiled result. Converting the row-major input first is not an option -- a row-major tensor
-    // is not the input typecast is tested against, and the requested dtype belongs to the tiled output.
     if (uint16_output_dtype_needs_typecast(input_tensor.dtype(), output_dtype.value_or(input_tensor.dtype()))) {
-        ttnn::Tensor tiled = tilize(
-            input_tensor,
-            memory_config,
-            /*output_dtype=*/std::nullopt,
-            use_multicore,
-            use_low_perf,
-            tile,
-            sub_core_grids);
-        return ttnn::typecast(tiled, output_dtype.value(), memory_config.value_or(tiled.memory_config()));
+        if (tile == tt::tt_metal::Tile()) {
+            // Tilize at the source dtype (an exact copy: matching unpack/pack CB formats) and convert by value
+            // on the tiled result.
+            const ttnn::Tensor tiled = tilize(
+                input_tensor,
+                memory_config,
+                /*output_dtype=*/std::nullopt,
+                use_multicore,
+                use_low_perf,
+                tile,
+                sub_core_grids);
+            return operations::data_movement::typecast_keeping_padded_shape(
+                tiled, output_dtype.value(), tiled.memory_config(), sub_core_grids);
+        }
+        // typecast counts 32x32 tiles, so for other tile shapes the row-major input is converted instead. The device op
+        // rejects block float with those tiles.
+        if (!is_block_float(output_dtype.value())) {
+            const ttnn::Tensor converted = ttnn::typecast(
+                input_tensor, output_dtype.value(), input_tensor.memory_config(), std::nullopt, sub_core_grids);
+            return tilize(
+                converted, memory_config, output_dtype, use_multicore, use_low_perf, tile, sub_core_grids);
+        }
     }
 
     tt::DataFormat input_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());

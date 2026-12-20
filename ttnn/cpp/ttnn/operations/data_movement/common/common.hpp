@@ -61,6 +61,14 @@ constexpr bool uint16_output_dtype_needs_typecast(
     return input_dtype == tt::tt_metal::DataType::UINT16 && output_dtype != tt::tt_metal::DataType::UINT16;
 }
 
+// Converts by value like ttnn::typecast, but keeps the source's padded shape. typecast derives its output from the
+// logical shape, which drops padding beyond the last tile while its program still walks every source page.
+ttnn::Tensor typecast_keeping_padded_shape(
+    const ttnn::Tensor& input,
+    tt::tt_metal::DataType output_dtype,
+    const tt::tt_metal::MemoryConfig& memory_config,
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
+
 // Datacopy ops (clone/copy/sharding/tilize) convert dtype via the unpack/pack format conversion,
 // which reinterprets integer<->float bits instead of converting the value. Only pairs listed here
 // preserve values; others must go through ttnn.typecast's SFPU kernel.

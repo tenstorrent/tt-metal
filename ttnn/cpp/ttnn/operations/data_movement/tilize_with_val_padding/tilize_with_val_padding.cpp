@@ -152,7 +152,8 @@ ttnn::Tensor tilize_with_val_padding(
             /*output_dtype=*/std::nullopt,
             use_multicore,
             sub_core_grids);
-        return ttnn::typecast(tiled, output_dtype.value(), memory_config.value_or(tiled.memory_config()));
+        return operations::data_movement::typecast_keeping_padded_shape(
+            tiled, output_dtype.value(), tiled.memory_config(), sub_core_grids);
     }
 
     tt::DataFormat input_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());

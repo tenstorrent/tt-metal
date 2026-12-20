@@ -9,6 +9,7 @@
 #include <optional>
 #include <tuple>
 #include <utility>
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
@@ -25,11 +26,42 @@
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 
 namespace ttnn::operations::data_movement {
+
+ttnn::Tensor typecast_keeping_padded_shape(
+    const ttnn::Tensor& input,
+    tt::tt_metal::DataType output_dtype,
+    const tt::tt_metal::MemoryConfig& memory_config,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    if (input.layout() != Layout::TILE) {
+        return ttnn::typecast(input, output_dtype, memory_config, std::nullopt, sub_core_grids);
+    }
+    TT_FATAL(
+        input.tensor_spec().tile() == tt::tt_metal::Tile(),
+        "Converting {} to {} supports only 32x32 tiles, got {}",
+        input.dtype(),
+        output_dtype,
+        input.tensor_spec());
+    const tt::tt_metal::TensorSpec output_spec(
+        input.logical_shape(),
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
+            output_dtype,
+            tt::tt_metal::PageConfig(Layout::TILE),
+            memory_config,
+            input.logical_shape(),
+            input.padded_shape()));
+    return ttnn::typecast(
+        input,
+        output_dtype,
+        memory_config,
+        create_device_tensor(output_spec, input.device()),
+        sub_core_grids);
+}
 
 bool is_nd_sharded_memory_config(const tt::tt_metal::MemoryConfig& mem_config) {
     return mem_config.memory_layout() == tt::tt_metal::TensorMemoryLayout::ND_SHARDED ||

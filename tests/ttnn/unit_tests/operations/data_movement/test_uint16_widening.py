@@ -160,3 +160,45 @@ def test_uint8_widening_stays_exact(device, entry):
     output = _run_entry_point(entry, tiled, tiled_input, rm_input, device, ttnn.int32)
     assert output.dtype == ttnn.int32
     _assert_values(output, tiled, ttnn.int32)
+
+
+@pytest.mark.parametrize("output_dtype", [ttnn.int32, ttnn.bfloat16])
+def test_uint16_widening_tilize_custom_tile(device, output_dtype):
+    """tilize converts by value for tiles other than 32x32 and keeps the requested tile."""
+    values = torch.arange(TILE_ELEMS, dtype=torch.int32).remainder(64).reshape(TILE_SHAPE)
+    _, rm_input = _inputs(values, ttnn.uint16, device)
+    output = ttnn.tilize(rm_input, dtype=output_dtype, tile=ttnn.Tile((16, 32)))
+    assert list(output.tile.tile_shape) == [16, 32]
+    assert torch.equal(ttnn.to_torch(output).to(torch.int32), values)
+
+
+@pytest.mark.parametrize("entry", ["tilize_with_val_padding", "assign"])
+def test_uint16_widening_keeps_extra_tile_padding(device, entry):
+    """Padding beyond the last tile of the logical shape survives the conversion."""
+    pad_value = 40000
+    values = _tiled(UINT16_VALUES)[..., :32]
+    padded_shape = [1, 1, 64, 64]
+    rm_input = _to_device(values, ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, device)
+
+    if entry == "tilize_with_val_padding":
+        output = ttnn.tilize_with_val_padding(rm_input, padded_shape, pad_value, dtype=ttnn.int32)
+    else:
+        padded = ttnn.tilize_with_val_padding(rm_input, padded_shape, pad_value)
+        output = ttnn.assign(padded, memory_config=ttnn.DRAM_MEMORY_CONFIG, dtype=ttnn.int32)
+
+    assert list(output.padded_shape) == padded_shape
+    expected = torch.full(padded_shape, pad_value, dtype=torch.int32)
+    expected[..., :32, :32] = values
+    assert torch.equal(output.cpu().to_torch_with_padded_shape().to(torch.int32), expected)
+
+
+@pytest.mark.parametrize("entry", ["tilize", "tilize_with_val_padding"])
+def test_uint16_widening_with_sub_core_grids(device, entry):
+    values = _tiled(UINT16_VALUES)
+    _, rm_input = _inputs(values, ttnn.uint16, device)
+    kwargs = {"dtype": ttnn.int32, "sub_core_grids": SHARD_GRID}
+    if entry == "tilize":
+        output = ttnn.tilize(rm_input, **kwargs)
+    else:
+        output = ttnn.tilize_with_val_padding(rm_input, list(TILE_SHAPE), 0, **kwargs)
+    _assert_values(output, values, ttnn.int32)
