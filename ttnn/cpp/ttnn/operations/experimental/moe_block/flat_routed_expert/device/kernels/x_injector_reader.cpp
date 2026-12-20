@@ -157,45 +157,42 @@ void kernel_main() {
                             noc_async_read_one_packet(
                                 addr + rows::kBfpExponents + half, mantissas + r * rows::kMantissas, values);
                         };
-                        if constexpr (publish_per_gather) {
-                            if (!pace_reads) {
-                                for (uint32_t r = 0; r < live; ++r) {
-                                    fetch(r, xg.get_noc_addr(indices[r], at));
-                                }
-                            } else {
-                                // Alternate IDs 2 and 3. Only wait for the older four rows before
-                                // reusing their ID. publish() drains both IDs, including a short tail.
-                                constexpr uint32_t group_rows = 4;
-                                uint32_t trid = 2;
-                                for (uint32_t begin = 0; begin < live; begin += group_rows) {
-                                    if (begin >= 2 * group_rows) {
-                                        noc_async_read_barrier_with_trid(trid);
-                                    }
-                                    noc_async_read_set_trid(trid);
-                                    const uint32_t end = begin + group_rows < live ? begin + group_rows : live;
-                                    for (uint32_t r = begin; r < end; ++r) {
-                                        fetch(r, xg.get_noc_addr(indices[r], at));
-                                    }
-                                    trid ^= 1;
-                                }
-                                noc_async_read_set_trid(0);
-                            }
-                        } else {
-                            // Hide address-generation latency across four independent tokens.
+                        if (!pace_reads) {
                             uint32_t r = 0;
-                            for (; r + 4 <= live; r += 4) {
-                                const auto a = xg.get_noc_addr(indices[r], at);
-                                const auto b = xg.get_noc_addr(indices[r + 1], at);
-                                const auto c = xg.get_noc_addr(indices[r + 2], at);
-                                const auto d = xg.get_noc_addr(indices[r + 3], at);
-                                fetch(r, a);
-                                fetch(r + 1, b);
-                                fetch(r + 2, c);
-                                fetch(r + 3, d);
+                            if constexpr (!publish_per_gather) {
+                                // Overlap address generation for batched reads. Unrolling the
+                                // per-gather reader slows it down even when it skips pacing.
+                                for (; r + 4 <= live; r += 4) {
+                                    const auto a = xg.get_noc_addr(indices[r], at);
+                                    const auto b = xg.get_noc_addr(indices[r + 1], at);
+                                    const auto c = xg.get_noc_addr(indices[r + 2], at);
+                                    const auto d = xg.get_noc_addr(indices[r + 3], at);
+                                    fetch(r, a);
+                                    fetch(r + 1, b);
+                                    fetch(r + 2, c);
+                                    fetch(r + 3, d);
+                                }
                             }
                             for (; r < live; ++r) {
                                 fetch(r, xg.get_noc_addr(indices[r], at));
                             }
+                        } else {
+                            // Alternate IDs 2 and 3. Only wait for the older four rows before
+                            // reusing their ID. publish() drains both IDs, including a short tail.
+                            constexpr uint32_t group_rows = 4;
+                            uint32_t trid = 2;
+                            for (uint32_t begin = 0; begin < live; begin += group_rows) {
+                                if (begin >= 2 * group_rows) {
+                                    noc_async_read_barrier_with_trid(trid);
+                                }
+                                noc_async_read_set_trid(trid);
+                                const uint32_t end = begin + group_rows < live ? begin + group_rows : live;
+                                for (uint32_t r = begin; r < end; ++r) {
+                                    fetch(r, xg.get_noc_addr(indices[r], at));
+                                }
+                                trid ^= 1;
+                            }
+                            noc_async_read_set_trid(0);
                         }
                     } else {
                         constexpr uint32_t pages =
