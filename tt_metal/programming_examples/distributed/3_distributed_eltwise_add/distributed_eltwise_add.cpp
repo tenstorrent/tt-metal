@@ -192,7 +192,7 @@ int main() {
     std::vector<uint32_t> a_local;
     result_data.reserve(a_data.size());
     a_local.reserve(a_data.size());
-    size_t num_layout_failures = 0;
+    size_t num_marker_failures = 0;
     offset = 0;
     for (const auto& coord : device_range) {
         std::vector<uint32_t> c_shard;
@@ -203,7 +203,7 @@ int main() {
             // in bfloat16, so the value is compared exactly.
             const std::vector<bfloat16> c_tiled = unpack_uint32_vec_into_bfloat16_vec(c_shard);
             if (static_cast<float>(c_tiled[256]) != tiled_check_value + val_to_add) {
-                num_layout_failures++;
+                num_marker_failures++;
             }
             c_shard = untilize_tile(c_shard);
             result_data.insert(result_data.end(), c_shard.begin(), c_shard.end());
@@ -233,10 +233,11 @@ int main() {
     std::cout << "Total values: " << total_values << "\n";
     std::cout << "Distributed elementwise add verification: " << (total_values - num_failures) << " / " << total_values
               << " passed\n";
-    std::cout << "Tiled result check: " << (num_layout_failures == 0 ? "passed" : "failed") << "\n";
-    if (num_failures > 0 || num_layout_failures > 0) {
+    std::cout << "Tiled result check: " << (num_marker_failures == 0 ? "passed" : "failed") << "\n";
+    if (num_failures > 0 || num_marker_failures > 0) {
         std::cout << "Distributed elementwise add verification failed with " << num_failures << " failures, and "
-                  << num_layout_failures << " result tiles not in the tiled layout\n";
+                  << num_marker_failures << " result tiles whose tiled value at row 0, column 16 isn't "
+                  << (tiled_check_value + val_to_add) << "\n";
         throw std::runtime_error("Distributed elementwise add verification failed");
     }
 
