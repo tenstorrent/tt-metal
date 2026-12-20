@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import logging
 import math
-import pickle
 from functools import partial
 
 import ml_dtypes
@@ -134,6 +133,10 @@ def _stub_loader(n: int = 8, batch_size: int = 2) -> InMemoryDataloader:
     )
 
 
+def _noop_saver(trainer, path):
+    return None
+
+
 def _stub_trainer(
     tmp_path,
     monkeypatch,
@@ -148,6 +151,7 @@ def _stub_trainer(
     callbacks=(),
     gradient_accumulation_steps: int = 1,
     disable_progress_bar: bool = True,
+    checkpoint_saver=_noop_saver,
     **flags,
 ):
     monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *a, **k: None)
@@ -179,7 +183,7 @@ def _stub_trainer(
         compute_loss_func=loss_fn,
         loss_composer=object(),
         callbacks=[record, *callbacks],
-        checkpoint_saver=lambda trainer, path: None,
+        checkpoint_saver=checkpoint_saver,
         checkpoint_loader=(lambda trainer, path: resume_at) if resume_at is not None else None,
     )
     if resume_at is not None:
@@ -249,12 +253,12 @@ def test_max_steps_zero_and_resume_boundary_conditions(tmp_path, monkeypatch):
     resumed_zero.train()
     assert record.events == [("begin",), ("step", 1), ("eval", 1), ("save", 1), ("end",)]
 
-    # Default pickle load_checkpoint also records _saved_step so save_on_end does not re-save that step.
-    ckpt_path = tmp_path / "step_3.pkl"
-    with open(ckpt_path, "wb") as f:
-        pickle.dump({"step": 3, "model_state": {}}, f)
+    # Default load_checkpoint also records _saved_step so save_on_end does not re-save that step.
+    writer, _ = _stub_trainer(tmp_path, monkeypatch, max_steps=3, checkpoint_saver=None)
+    writer.step = 3
+    ckpt_path = writer._save_checkpoint()
     default_loader_trainer, record = _stub_trainer(tmp_path, monkeypatch, max_steps=3, **ON_START_AND_END)
-    assert default_loader_trainer.load_checkpoint(str(ckpt_path)) == 3
+    assert default_loader_trainer.load_checkpoint(ckpt_path) == 3
     default_loader_trainer.train()
     assert record.events == [("begin",), ("eval", 3), ("end",)]
 
