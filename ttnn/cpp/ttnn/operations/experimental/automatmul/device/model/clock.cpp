@@ -600,7 +600,22 @@ double duty_k_th(const std::string& dtype, const std::string& fid, double d, uin
 namespace {
 // TINY11 (DESIGN.md 2.97): BANDS-loop points (d, k) by (dtype, fid, th) (filled from the power job; see the DESIGN)
 const std::vector<Point>* bands_tab(const std::string& dtype, const std::string& fid, uint32_t th) {
-    static const std::map<std::tuple<std::string, std::string, uint32_t>, std::vector<Point>> tab{};
+    // TINY11 power job (Galaxy 297924, bh-glx-110-a09u02 chip 0, 75 W, fw 19.17.1): 201 forced BANDS configurations on
+    // 8 / 16-row tiles x 2 passes, each a traced back-to-back loop (1 s warm, 3 s timed) with the clock the TDP limiter
+    // settles at read from sysfs tt_aiclk (every 50 ms; telemetry only). k = (G_die(f) T 1e3 - the other activity) /
+    // the tiny compute's cycles, G_die the die's own contour (the stock probe in the same job, start and end:
+    // clock.cpp contour_from_mb1a's G = n f duty_k): TINY4's protocol on the BANDS loop itself. Points: TDP-limited
+    // (f < 1.25 GHz) and priced right in cycles at that clock (|price at f / measured - 1| <= 0.04), binned by d
+    // (scratchpad tiny11/pw/mk_ktab.py). The 2D probe's duty_k_th stated the BANDS loop 6-20 % high (8-row bf16
+    // 0.546 against 0.43-0.58 by d).
+    static const std::map<std::tuple<std::string, std::string, uint32_t>, std::vector<Point>> tab{
+            {{"bf16", "HiFi4", 8}, {{0.593, 0.425}, {0.619, 0.465}, {0.648, 0.491}, {0.673, 0.528}, {0.687, 0.575}}},
+            {{"bf16", "HiFi4", 16}, {{0.475, 0.589}, {0.563, 0.663}, {0.601, 0.701}}},
+            {{"bf4", "LoFi", 8}, {{0.388, 0.397}, {0.423, 0.379}}},
+            {{"bf4", "LoFi", 16}, {{0.371, 0.545}, {0.400, 0.556}}},
+            {{"bf8", "HiFi2", 8}, {{0.468, 0.382}, {0.648, 0.500}}},
+            {{"bf8", "HiFi2", 16}, {{0.398, 0.564}, {0.500, 0.630}, {0.563, 0.757}, {0.582, 0.835}}},
+    };
     const auto it = tab.find({dtype, fid, th <= 8 ? 8u : 16u});
     return it == tab.end() || it->second.empty() ? nullptr : &it->second;
 }
