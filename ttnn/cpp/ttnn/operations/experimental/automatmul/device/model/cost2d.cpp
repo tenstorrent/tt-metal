@@ -5919,8 +5919,7 @@ static double batched_period(double span_cyc, double fk, uint32_t cores, uint32_
 
 struct L1Links {
     double rd = 0.0, wr = 0.0, all = 0.0;  // the busiest link: the reads alone, the output writes alone, both
-    double wh = -1.0;  // L1SAT: the wormhole occupancy bound of every stream together (cycles; l1_wormhole), lazily
-    double wh_rd = -1.0, wh_wr = -1.0;  // PV5: the same bound of the reads alone and of the output writes alone, lazily
+    double wh = -1.0;  // L1SAT, PV5: the wormhole occupancy bound of the read streams (cycles; l1_wormhole), lazily
     std::shared_ptr<const struct L1Net> net;  // PV5: the flows on their routes (l1_net), with wh
     struct Flow {
         int noc, sx, sy, dx, dy, fl;
@@ -5937,7 +5936,11 @@ struct L1Net {
     std::vector<double> load, npk, inl;  // per link: flits, packets; per (link, input kind): flits
     // per link l: the (link, input kind) pairs at the routers within reach of the worms that cross l (the next
     // ceil(F / VC_BUF_FLITS) routes' links after l), each with the packets that wait there while holding l; and l's own
-    // flits (load). occ_l = load_l + sum over the list of packets x l1_wait(link, kind).
+    // flits (load). occ_l = load_l + sum over the pairs of packets x l1_wait(link, kind). The pairs straight on along
+    // l's own line (link i on, arriving from the same direction) as dense counts srun[(i - 1) NL + l]; the rest (past a
+    // turn or the ejection, or after an injection) as a list.
+    int smax = 0;
+    std::vector<double> srun;
     std::vector<uint32_t> ho;                       // per link: its first entry in hl
     std::vector<std::pair<uint32_t, double>> hl;    // (link 4 + input kind, packets)
     // per (NoC, destination node): the (link, input kind) pairs its responses pass after their injection, each with their
@@ -5946,23 +5949,33 @@ struct L1Net {
     std::vector<std::pair<uint32_t, double>> rl;
     std::vector<double> rc;
 };
-static int l1_kind(int l) { return (l / (noc::GY * noc::GX)) % 4; }
+// the (link, input kind) i links on along link l's own line (an x or y link), arriving from l's direction
+static uint32_t l1_ahead(size_t l, int i) {
+    constexpr int NX = noc::GX, NY = noc::GY;
+    const int x = int(l % NX), y = int((l / NX) % NY), kind = int((l / NX / NY) % 4), nc = int(l / NX / NY / 4);
+    const int s = nc == 0 ? i : -i;
+    const int xa = kind == 0 ? ((x + s) % NX + NX) % NX : x, ya = kind == 1 ? ((y + s) % NY + NY) % NY : y;
+    return uint32_t(size_t(((nc * 4 + kind) * NY + ya) * NX + xa) * 4 + size_t(kind));
+}
 static L1Net l1_net(const std::vector<L1Links::Flow>& flows) {
     constexpr int NX = noc::GX, NY = noc::GY, NXY = NX * NY;
-    auto lid = [](int nc, int kind, int x, int y) { return ((nc * 4 + kind) * NY + y) * NX + x; };
+    auto lid = [](int nc, int kind, int x, int y) { return size_t(((nc * 4 + kind) * NY + y) * NX + x); };
     const size_t NL = size_t(2 * 4 * NX * NY);
     L1Net n;
     n.load.assign(NL, 0.0);
     n.npk.assign(NL, 0.0);
     n.inl.assign(NL * 4, 0.0);
     n.rc.assign(size_t(2 * NXY), 0.0);
-    // the hold pairs (link l, the pair (l', k') a worm crossing l waits at): an open-addressing table keyed by both, emitted
-    // per link in key order below
+    for (const auto& fw : flows) {
+        n.smax = std::max(n.smax, (fw.fl + noc::VC_BUF_FLITS - 1) / noc::VC_BUF_FLITS);
+    }
+    n.srun.assign(size_t(n.smax) * NL, 0.0);
+    // the hold pairs past a turn, the ejection or an injection: an open-addressing table keyed by (link, pair)
     struct HoldE {
         uint64_t key = ~uint64_t(0);
         double c = 0.0;
     };
-    std::vector<HoldE> ht(size_t(1) << 16);
+    std::vector<HoldE> ht(size_t(1) << 12);
     size_t hn = 0;
     auto add = [&](size_t l, uint32_t lk, double c) {
         if (2 * (hn + 1) > ht.size()) {  // (grow: rehash at half load)
@@ -5989,51 +6002,147 @@ static L1Net l1_net(const std::vector<L1Links::Flow>& flows) {
         }
         ht[h].c += c;
     };
-    // the routes by destination: the flows in (NoC, destination) order, each destination's pairs merged in a dense
-    // scratch row (one entry per (link, input kind)) and emitted in key order
-    std::vector<size_t> ord(flows.size());
+    // Dimension-order routes: a flow from s to d first runs along its A line (NoC0: x east on s's row; NoC1: y north on
+    // s's column) to the turn node, then along the B line (NoC0: y south on d's column; NoC1: x west on d's row) to d.
+    // The flows of one (NoC, destination, A line, flits) share the turn and the whole B run; they differ only in where
+    // they join the A line. So each group's links are walked once with the packets that pass them (a running sum from
+    // the farthest source in), not once per flow: the same loads, input-port loads, holds and route pairs.
+    // the flows by group key (destination, A line, flits), ties in their given order (the key and the index: a total
+    // order, so the sums below run in a fixed order)
+    std::vector<std::pair<int64_t, size_t>> ord(flows.size());
     for (size_t i = 0; i < ord.size(); ++i) {
-        ord[i] = i;
+        const auto& f = flows[i];
+        const int64_t dk = f.noc * NXY + f.dy * NX + f.dx;
+        ord[i] = {(dk << 40) | (int64_t(f.noc == 0 ? f.sy : f.sx) << 24) | int64_t(f.fl), i};
     }
-    auto dkey = [&](size_t i) { return flows[i].noc * NXY + flows[i].dy * NX + flows[i].dx; };
-    std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return dkey(a) < dkey(b); });
+    std::sort(ord.begin(), ord.end());
+    auto dkey = [&](size_t oi) { return int(ord[oi].first >> 40); };
     std::vector<double> row(NL * 4, 0.0);
     std::vector<uint32_t> used;
+    auto radd = [&](size_t l, int k, double c) {  // a route pair of the current destination
+        const uint32_t lk = uint32_t(l * 4 + size_t(k));
+        if (row[lk] == 0.0) {
+            used.push_back(lk);
+        }
+        row[lk] += c;
+    };
     n.ro.assign(size_t(2 * NXY) + 1, 0);
-    std::vector<int> pl;
+    std::vector<double> csrc(size_t(std::max(NX, NY)), 0.0), cum(size_t(std::max(NX, NY)), 0.0);
+    std::vector<std::pair<uint32_t, int>> tail;  // the links after a group's A run: (link, its kind)
+    std::vector<int> ds;
     size_t oi = 0;
     for (int d = 0; d < 2 * NXY; ++d) {
-        for (; oi < ord.size() && dkey(ord[oi]) == d; ++oi) {
-            const auto& fw = flows[ord[oi]];
-            const int nc = fw.noc, dx = fw.dx, dy = fw.dy;
-            int x = fw.sx, y = fw.sy;
-            pl.clear();
-            pl.push_back(lid(nc, 2, x, y));
-            if (nc == 0) {
-                while (x != dx) { pl.push_back(lid(0, 0, x, y)); x = (x + 1) % NX; }
-                while (y != dy) { pl.push_back(lid(0, 1, x, y)); y = (y + 1) % NY; }
-            } else {
-                while (y != dy) { pl.push_back(lid(1, 1, x, y)); y = (y + NY - 1) % NY; }
-                while (x != dx) { pl.push_back(lid(1, 0, x, y)); x = (x + NX - 1) % NX; }
+        while (oi < ord.size() && dkey(oi) == d) {
+            const int64_t g = ord[oi].first;
+            const auto& f0 = flows[ord[oi].second];
+            const int nc = f0.noc, dx = f0.dx, dy = f0.dy, fl = f0.fl;
+            const double flf = double(fl);
+            const size_t span = size_t((fl + noc::VC_BUF_FLITS - 1) / noc::VC_BUF_FLITS);
+            // the A line: its length NA, its kind, the turn's coordinate on it; the B run from the turn node to d
+            const int ak = nc == 0 ? 0 : 1, bk = 1 - ak, NA = nc == 0 ? NX : NY;
+            const int line = nc == 0 ? f0.sy : f0.sx, ta = nc == 0 ? dx : dy;
+            const int tx = nc == 0 ? dx : f0.sx, ty = nc == 0 ? f0.sy : dy;  // the turn node
+            auto a_link = [&](int a) { return nc == 0 ? lid(0, 0, a, line) : lid(1, 1, line, a); };
+            auto a_dist = [&](int a) { return nc == 0 ? ((ta - a) % NA + NA) % NA : ((a - ta) % NA + NA) % NA; };
+            // per source position on the A line: its packets (csrc[distance to the turn]; ds the distances present)
+            double cg = 0.0;
+            int rmax = 0;
+            ds.clear();
+            for (; oi < ord.size() && ord[oi].first == g; ++oi) {
+                const auto& f = flows[ord[oi].second];
+                const int r = a_dist(nc == 0 ? f.sx : f.sy);
+                if (csrc[size_t(r)] == 0.0) {
+                    ds.push_back(r);
+                }
+                csrc[size_t(r)] += f.c;
+                cg += f.c;
+                rmax = std::max(rmax, r);
             }
-            pl.push_back(lid(nc, 3, x, y));
-            const size_t span = size_t((fw.fl + noc::VC_BUF_FLITS - 1) / noc::VC_BUF_FLITS);
-            n.rc[size_t(d)] += fw.c;
-            for (size_t j = 0; j < pl.size(); ++j) {
-                const size_t l = size_t(pl[j]);
-                n.load[l] += fw.c * fw.fl;
-                n.npk[l] += fw.c;
-                if (j > 0) {
-                    const uint32_t lk = uint32_t(l * 4 + size_t(l1_kind(pl[j - 1])));
-                    n.inl[lk] += fw.c * fw.fl;
-                    if (row[lk] == 0.0) {
-                        used.push_back(lk);
+            // the B run (turn node to d) and the ejection: tail[j] = the (j + 1)-th link after the A run
+            tail.clear();
+            {
+                int x = tx, y = ty;
+                if (nc == 0) {
+                    while (y != dy) { tail.push_back({uint32_t(lid(0, 1, x, y)), 1}); y = (y + 1) % NY; }
+                } else {
+                    while (x != dx) { tail.push_back({uint32_t(lid(1, 0, x, y)), 0}); x = (x + NX - 1) % NX; }
+                }
+                tail.push_back({uint32_t(lid(nc, 3, x, y)), 3});
+            }
+            const size_t LB = tail.size() - 1;  // B links (the last entry is the ejection)
+            // the A run, from the farthest source in: the link at distance r from the turn carries every source at
+            // distance >= r (cum), csrc[r] of them injected there
+            double run = 0.0;
+            for (int r = rmax; r >= 1; --r) {
+                run += csrc[size_t(r)];
+                cum[size_t(r)] = run;
+            }
+            for (int r = rmax; r >= 1; --r) {
+                const double c = cum[size_t(r)];
+                const int a = nc == 0 ? ((ta - r) % NA + NA) % NA : (ta + r) % NA;
+                const size_t l = a_link(a);
+                n.load[l] += c * flf;
+                n.npk[l] += c;
+                n.inl[l * 4 + size_t(ak)] += (c - csrc[size_t(r)]) * flf;
+                n.inl[l * 4 + 2] += csrc[size_t(r)] * flf;
+                radd(l, ak, c - csrc[size_t(r)]);
+                radd(l, 2, csrc[size_t(r)]);
+                for (size_t i = 1; i <= span; ++i) {
+                    if (i < size_t(r)) {
+                        n.srun[(i - 1) * NL + l] += c;  // straight on along the A line
+                    } else if (i - size_t(r) <= LB) {
+                        const size_t j = i - size_t(r);  // tail[j], entered from the A run (j = 0) or from the B run
+                        add(l, uint32_t(size_t(tail[j].first) * 4 + size_t(j == 0 ? ak : bk)), c);
                     }
-                    row[lk] += fw.c;
                 }
-                for (size_t i = 1; i <= span && j + i < pl.size(); ++i) {
-                    add(l, uint32_t(size_t(pl[j + i]) * 4 + size_t(l1_kind(pl[j + i - 1]))), fw.c);
+            }
+            // the injections: per source position, its first links (the A run, then the tail)
+            std::sort(ds.begin(), ds.end());  // (a fixed order of the adds: deterministic sums)
+            for (const int r : ds) {
+                const double c = csrc[size_t(r)];
+                const int a = nc == 0 ? ((ta - r) % NA + NA) % NA : (ta + r) % NA;
+                const int sx = nc == 0 ? a : line, sy = nc == 0 ? line : a;
+                const size_t li = lid(nc, 2, sx, sy);
+                n.load[li] += c * flf;
+                n.npk[li] += c;
+                for (size_t i = 1; i <= span; ++i) {
+                    if (i <= size_t(r)) {  // the A link i - 1 on from the source, entered from the injection or along A
+                        const int ai = nc == 0 ? (a + int(i) - 1) % NA : ((a - int(i) + 1) % NA + NA) % NA;
+                        add(li, uint32_t(a_link(ai) * 4 + size_t(i == 1 ? 2 : ak)), c);
+                    } else if (i - size_t(r) - 1 <= LB) {
+                        const size_t j = i - size_t(r) - 1;
+                        const int kin = (i == 1) ? 2 : (j == 0 ? ak : bk);
+                        add(li, uint32_t(size_t(tail[j].first) * 4 + size_t(kin)), c);
+                    }
                 }
+            }
+            // the tail: every packet of the group; the first tail link is entered from the A run, or from the injection
+            // by the sources on the turn node (r = 0)
+            const double c0 = csrc[0];
+            for (size_t j = 0; j < tail.size(); ++j) {
+                const size_t l = tail[j].first;
+                n.load[l] += cg * flf;
+                n.npk[l] += cg;
+                if (j == 0) {
+                    n.inl[l * 4 + size_t(ak)] += (cg - c0) * flf;
+                    n.inl[l * 4 + 2] += c0 * flf;
+                    radd(l, ak, cg - c0);
+                    radd(l, 2, c0);
+                } else {
+                    n.inl[l * 4 + size_t(bk)] += cg * flf;
+                    radd(l, bk, cg);
+                }
+                for (size_t i = 1; i <= span && j + i < tail.size(); ++i) {
+                    if (j + i < LB) {
+                        n.srun[(i - 1) * NL + l] += cg;  // straight on along the B line
+                    } else {
+                        add(l, uint32_t(size_t(tail[j + i].first) * 4 + size_t(bk)), cg);
+                    }
+                }
+            }
+            n.rc[size_t(d)] += cg;
+            for (const int r : ds) {
+                csrc[size_t(r)] = 0.0;
             }
         }
         std::sort(used.begin(), used.end());
@@ -6098,6 +6207,12 @@ static double l1_wormhole(const L1Net& n) {
                 continue;
             }
             double o = n.load[l];
+            for (int i = 1; i <= n.smax; ++i) {
+                const double c = n.srun[size_t(i - 1) * n.load.size() + l];
+                if (c > 0.0) {
+                    o += c * l1_wait(n, l1_ahead(l, i), T);
+                }
+            }
             for (uint32_t e = n.ho[l]; e < n.ho[l + 1]; ++e) {
                 o += n.hl[e].second * l1_wait(n, n.hl[e].first, T);
             }
@@ -6313,14 +6428,20 @@ std::optional<std::pair<double, Chunk>> plan_batched(
         return (v & BL1_SPLIT) && (v & BL1_N0) ? 0 : (!(v & BL1_N0) && !(v & BL1_SPLIT)) ? 1 : 2;
     };
     int best_rank = 4;
-    for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
+    for (int64_t pci = 1; pci <= int64_t(Nt); ++pci) {
+        const int64_t pcn = kw.l1b ? int64_t(Nt) + 1 - pci : pci;  // (PV5: an L1 weight's from the top, as G below)
         // (PV: the in-place batch-sharded weight needs pcn = N, also above 16: Q K^T with K^T sharded, N = S)
         const bool pcn_inplace = kw.l1b && kw.l1bps && pcn == int64_t(Nt);
         if (Nt % pcn || (pcn > 16 && !pcn_inplace) || (f_pcn && pcn != f_pcn) || (inplace && pcn != int64_t(Nt))) {  // (pcn, ibw <= 16: search limits, PROVENANCE UNKNOWN)
             continue;
         }
         const int64_t s = Nt / pcn;
-        for (int64_t G = 1; G <= int64_t(B); ++G) {
+        for (int64_t Gi = 1; Gi <= int64_t(B); ++Gi) {
+            // PV5 (DESIGN 2.106): an L1 weight's candidates most cores first (pcn and G from the top), so the best price
+            // falls early and the route terms are built for fewer link patterns (planning time). The pick is the same
+            // (strict wins are order-free; a tie goes to more cores, then the variant's rank, in either order; the 64
+            // attention cells and GDN on both platforms: identical picks)
+            const int64_t G = kw.l1b ? int64_t(B) + 1 - Gi : Gi;
             if (B % G || s * G > ncores || (f_G && G != f_G) || (inplace && int64_t(B) / G != int64_t(kw.l1bps))) {
                 continue;
             }
@@ -6485,29 +6606,31 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             // PV5 (DESIGN 2.106): the routes' terms below only raise the price, so a candidate whose
                             // plain-load floor is already above the best by more than TIE (it can neither win nor tie)
                             // skips them; any other computes them once per link pattern
-                            const double floor_t = std::max(tc, rt + lk.all + comp);
+                            const double rs = (v_tt2 || v_split) ? double(q) * rt : rt;
+                            const double floor_t = std::max({tc, rt + lk.all + comp,
+                                                             rs + double(q) * (std::max(lk.rd / double(q), double(nb - 1) * comp) +
+                                                                               comp + rl + lk.wr / double(q))});
                             if (best && batched_period(floor_t, fk, uint32_t(cores), 4) > best->first * (1 + TIE)) {
                                 return batched_period(floor_t, fk, uint32_t(cores), 4);
                             }
                             if (lk.wh < 0.0) {
-                                // (the reads' and the writes' flows apart: the phases below; the reads' routes also give
-                                // the cores' loaded waits, and their occupancy the bound of the streams together, as the
-                                // writes are a phase of their own after them)
-                                std::vector<L1Links::Flow> frd, fwr;
+                                // (the reads' flows: their routes give the cores' loaded waits, their occupancy the read
+                                // phase and the streams' bound; the output writes are a phase of their own after the
+                                // reads, a few pages per core, at their plain link load as before)
+                                std::vector<L1Links::Flow> frd;
                                 for (const auto& x : lk.flows) {
-                                    (x.cls == 2 ? fwr : frd).push_back(x);
+                                    if (x.cls != 2) {
+                                        frd.push_back(x);
+                                    }
                                 }
                                 lk.net = std::make_shared<const L1Net>(l1_net(frd));
-                                lk.wh_rd = frd.empty() ? 0.0 : l1_wormhole(*lk.net);
-                                lk.wh_wr = fwr.empty() ? 0.0 : l1_wormhole(l1_net(fwr));
-                                lk.wh = lk.wh_rd;
+                                lk.wh = frd.empty() ? 0.0 : l1_wormhole(*lk.net);
                             }
-                            // PV5 (DESIGN 2.106): the read and write phases above at their own streams' wormhole
-                            // occupancy (not the plain link load), each batch's first read a round trip of its own where
-                            // the in1 RISC writes the batch before it reads the next (TT2 / SPLIT)
-                            const double rs = (v_tt2 || v_split) ? double(q) * rt : rt;
-                            tc = std::max(tc, rs + double(q) * (std::max(std::max(lk.wh_rd, lk.rd) / double(q), double(nb - 1) * comp) +
-                                                                comp + rl + std::max(lk.wh_wr, lk.wr) / double(q)));
+                            // PV5 (DESIGN 2.106): the read phase above at the reads' wormhole occupancy (not their plain
+                            // link load), each batch's first read a round trip of its own where the in1 RISC writes the
+                            // batch before it reads the next (TT2 / SPLIT)
+                            tc = std::max(tc, rs + double(q) * (std::max(std::max(lk.wh, lk.rd) / double(q), double(nb - 1) * comp) +
+                                                                comp + rl + lk.wr / double(q)));
                             // L1SAT: the streams' wormhole occupancy (l1_wormhole), the first read's round trip ahead of
                             // it and the last block's compute after it (it replaces the fitted L1_SAT stream rate)
                             tc = std::max(tc, rt + std::max(lk.wh, lk.all) + comp);
