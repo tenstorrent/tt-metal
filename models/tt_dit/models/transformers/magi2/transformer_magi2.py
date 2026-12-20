@@ -70,7 +70,7 @@ MIX_NORM_SK_CORES = 29  # the same in the pre mix + norm op (mhc_mix_norm)
 SDPA_K_CHUNK = 512
 SDPA_SCORE_BOUND_LIMIT = 40.0  # the ring SDPA's largest score_bound; layers past it keep the online softmax
 # Low precision (LoFi): tiles of each 8-tile Q@K^T block whose exp the math thread runs (the pack thread bounds LoFi)
-SDPA_MATH_EXP_TILES = 3
+SDPA_MATH_EXP_TILES = 0  # the sweep (jobs 298339, 298385): no gain
 TIME_CHANNELS = 64  # data proxy `time_channel_dim`: per-token sinusoidal time written over the first 64 channels
 # The row-split residual's MoE layers run on fixed chunks of this many rows per SP device (MultiHeadMoELayer.
 # forward_chunks): their working buffers (the experts' output is sized for every route) stay the same at any length.
