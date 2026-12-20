@@ -835,6 +835,39 @@ def test_head_rebuild_rule(fk, monkeypatch):
     _all_refs_zero(pa)
 
 
+def test_head_defer_runs_after_the_chunk_with_the_same_rebuilds(fk, monkeypatch):
+    """DSV41_PF2_HEAD_DEFER=1: a hit's k_head rebuilds run after its first chunk is enqueued (nothing in the chunk reads k_head), the same
+    rebuilds as eagerly"""
+    m, pa, p, be = _mk(fk)
+    t1 = _toks(7, 1500)
+    _request(be, m, 0, "h1", t1, 0)
+    _abort(be, m, 0)
+    t2 = np.concatenate([t1, _toks(8, 300)])
+    seen = {}
+    for flag in ("0", "1"):
+        monkeypatch.setenv("DSV41_PF2_HEAD_DEFER", flag)
+        hit, _ = pa.hook.plan_hit("d" + flag, t2, len(t2))
+        fk.heads.clear()
+        user = pa.idx.reservation("d" + flag).user
+        orig = be.inner.chunk
+        at_chunk = []
+
+        def spy(*a, _o=orig, **k):
+            at_chunk.append(len(fk.heads))
+            return _o(*a, **k)
+
+        monkeypatch.setattr(be.inner, "chunk", spy)
+        _request(be, m, user, "d" + flag, t2, hit)
+        monkeypatch.setattr(be.inner, "chunk", orig)
+        want = sorted([(r, {user % U: [user // U]}, hit // r) for r in (2, 2, 2, 1)], key=str)
+        seen[flag] = (sorted(fk.heads, key=str) == want, at_chunk[0])
+        _abort(be, m, user)
+    assert seen["0"][0] and seen["1"][0]
+    assert seen["0"][1] == 4 and seen["1"][1] == 0
+    assert not be.head_pending
+    _all_refs_zero(pa)
+
+
 # ==================================================================================================== abort / preempt in every state
 @pytest.mark.parametrize("stop", [0, 1, 2, 3])
 @pytest.mark.parametrize("hit", [False, True])

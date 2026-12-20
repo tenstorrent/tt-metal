@@ -51,10 +51,19 @@ SCEN = [
 ]
 LONG = int(os.environ.get("PF_LONG", "527000"))
 LONG_AT = [int(x) for x in os.environ.get("PF_LONG_AT", "0,30720,128000,522240").split(",") if x]
+F128_AT = [
+    int(x) for x in os.environ.get("PF_F128_AT", "").split(",") if x
+]  # (f128k: more profiled piece starts than the final)
 PROF = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
 REC = os.environ.get("PF_REC", "1" if PROF else "0") == "1"
 PIPE = os.environ.get("PF_PIPE", "1") == "1"
-CPROF = os.environ.get("PF_CPROF", "0") == "1"  # (a cProfile of every piece's host call: OUT/cprof/<tag>.pstats)
+CPROF = os.environ.get("PF_CPROF", "0") in (
+    "1",
+    "logits",
+)  # ("logits": only the exactness runs of PF_AB, so the timed runs stay unperturbed)
+CPROF_ONLY_LOGITS = (
+    os.environ.get("PF_CPROF", "0") == "logits"
+)  # (a cProfile of every piece's host call: OUT/cprof/<tag>.pstats)
 # PF_AB=<env var>[,<env var>...] (live switches the model reads per call, flipped together): every request runs PF_AB_REPS times with the switch 0 then 1, each with device
 # sampling (the served path: timing) and then with host logits (the first token's logits hashed: the exactness check)
 AB = os.environ.get("PF_AB", "")
@@ -91,6 +100,7 @@ class Book:
         self.rec = None
         self.depth = 0
         self.keys = []  # (step tag, P chunk trace key or None, captured)
+        self.xt = []  # (perf_counter of every execute_trace call: a piece's host timeline relative to its call start)
         self.keylog = []  # (PF_KEYLOG) every key decision / tap arm / carry-ids refusal
 
     def install(self):
@@ -111,6 +121,7 @@ class Book:
             t = int(tid)
             book.count[t] = book.count.get(t, 0) + 1
             book.replays.append((book.tag, t, book.count[t], ORM.dev_id()))
+            book.xt.append(time.perf_counter())
             return orig(md, tid, *a, **k)
 
         ttnn.execute_trace = xt
@@ -247,9 +258,9 @@ class Driver:
         why0 = self._why()
         BOOK.tag = tag
         i0 = ORM.dev_id()
-        nrep0, nkey0 = len(BOOK.replays), len(BOOK.keys)
+        nrep0, nkey0, nxt0 = len(BOOK.replays), len(BOOK.keys), len(BOOK.xt)
         cp = None
-        if CPROF:
+        if CPROF and (LOGITS[0] or not CPROF_ONLY_LOGITS):
             import cProfile
 
             cp = cProfile.Profile()
@@ -294,6 +305,7 @@ class Driver:
             i0=i0,
             i1=i1,
             replays=[(t, o) for _tag, t, o, _ in BOOK.replays[nrep0:]],
+            xt_ms=[round(1e3 * (x - t0), 1) for x in BOOK.xt[nxt0:]],
             keys=[(k_, c_) for _t, k_, c_ in BOOK.keys[nkey0:]],
             eager_why={k: v - why0.get(k, 0) for k, v in self._why().items() if v != why0.get(k, 0)},
             prof=prof,
@@ -356,6 +368,51 @@ class Driver:
         return out, wall
 
 
+def _mb_a2a(md):
+    """microbench (scenario mb_a2a): the attention SP->TP reshard's all_to_all at the P step's shapes, num_links 1..4; the outputs must be equal"""
+    import statistics
+
+    from models.demos.deepseek_v41_flash_d_p.tt.common import DRAM
+
+    cases = [
+        ("q [1,8,1280,512] bf16 in1 out2", (1, 8, 1280, 512), ttnn.bfloat16, 1, 2),
+        ("o [1,8,160,4096] bfp8 in2 out1", (1, 8, 160, 4096), ttnn.bfloat8_b, 2, 1),
+    ]
+    for name, shp, dt, idim, odim in cases:
+        x = ttnn.from_torch(
+            torch.randn(*shp).bfloat16(),
+            device=md,
+            layout=ttnn.TILE_LAYOUT,
+            dtype=dt,
+            memory_config=DRAM,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+        )
+        ref = None
+        for nl in (1, 2, 3, 4):
+            try:
+                ts = []
+                for i in range(12):
+                    ttnn.synchronize_device(md)
+                    t = time.perf_counter()
+                    y = ttnn.experimental.all_to_all_async_generic(
+                        x, in_dim=idim, out_dim=odim, num_links=nl, memory_config=DRAM, cluster_axis=1
+                    )
+                    ttnn.synchronize_device(md)
+                    ts.append(1e3 * (time.perf_counter() - t))
+                    if i < 11:
+                        ttnn.deallocate(y)
+                h = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0))
+                same = ref is None or bool(torch.equal(h, ref))
+                ref = h if ref is None else ref
+                _log(
+                    f"PF_MB_A2A {name} num_links {nl}: median {statistics.median(ts[2:]):.3f} ms min {min(ts[2:]):.3f} equal_to_first {same}"
+                )
+                ttnn.deallocate(y)
+            except Exception as e:  # noqa: BLE001
+                _log(f"PF_MB_A2A {name} num_links {nl}: {type(e).__name__}: {str(e)[:200]}")
+        ttnn.deallocate(x)
+
+
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize("device_params", [pytest.param(_params(), id="served")], indirect=True)
 @pytest.mark.timeout(10800)
@@ -391,7 +448,20 @@ def test_pf_step_prof(mesh_device):
                     ids = s32 + _ids(extra, 40 + extra)
                     reqs[sc] = d.request(sc, 0, ids, start=32768, prof={32768, "final"})
                 elif sc == "f128k":
-                    reqs[sc] = d.request(sc, 0, s128, prof={"final"})
+                    reqs[sc] = d.request(sc, 0, s128, prof={"final"} | set(F128_AT))
+                elif sc in (
+                    "cold_s",
+                    "hit_lane_s",
+                    "hit_main_s",
+                ):  # (short-context hits: the prompt 2,000 tokens, its APC tip at 1,536)
+                    s2 = _ids(2000, 22)
+                    if sc == "cold_s":
+                        reqs[sc] = d.request(sc, 0, s2, prof={"final"})
+                    else:
+                        extra = 500 if sc == "hit_lane_s" else 2000
+                        reqs[sc] = d.request(sc, 0, s2 + _ids(extra, 60 + extra), start=1536, prof={1536, "final"})
+                elif sc == "mb_a2a":
+                    _mb_a2a(md)
                 elif sc == "hit128":
                     reqs[sc] = d.request(sc, 0, s128 + _ids(2000, 2128), start=130560, prof={130560, "final"})
                 elif sc == "long":

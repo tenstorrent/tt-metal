@@ -277,6 +277,12 @@ def ring_select_ids(ring, n: int, chips: int):
     if n > 0 and not ring.holds(a, n):
         blocks = [(j, ring.pos[j], ring.vend[j], ring.own[j]) for j in range(len(ring.pos))]
         raise ValueError(f"select_carry: the ring does not hold positions [{a}, {n}) (blocks {blocks})")
+    from .pf2_flags import on as pf2_on
+
+    if pf2_on("DSV41_PF2_CARRY_IDS"):
+        from .attention import _carry_rows_vec
+
+        return _carry_rows_vec(ring, n, 0, chips, 0)
     out = torch.zeros(WINDOW, dtype=torch.long)
     nb = len(ring.pos)
     for i in range(WINDOW):
