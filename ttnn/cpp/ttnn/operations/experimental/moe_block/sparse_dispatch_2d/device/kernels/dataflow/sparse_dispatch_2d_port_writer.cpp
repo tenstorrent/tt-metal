@@ -8,22 +8,20 @@
 //  - consumes rows and entries from the reader.
 //  - sends pieces to the peer's L1, then publishes the row's forwarding entries.
 //  - fabric fused write + atomic inc: entry batches into the neighbour ports' manifest rings and ring counters
-//  - start fence: atomic inc on the neighbour's opposite port's READY word, waits for its own READY from it
+//  - start and completion fences on the opposite ports' persistent READY words
 //
 // One fabric connection (its link): the fence with the neighbour, then every row one hop into the same slot of the
 // neighbour's output, and for each the entries the neighbour's ports need (continue / turn + / turn -), batched per
 // stream. A flushed fused write + increment vouches for the rows sent before it on the link.
 //
 // The kernel's order:
-//  1. Start fence: tell the neighbour's opposite port this chip has started the op, wait for the same from it, and take
-//     the word back to zero. The neighbour's earlier ops are then done with the L1 and the xbuf (and the manifest
-//     rings and counters) this sender is about to write.
+//  1. Start fence: exchange one READY signal with the opposite port after the workers initialise their pages.
 //  2. Per group from the reader (cb_wait_front on both CBs): send each row as a fabric write, and after every sent row
 //  `follow` what the neighbour does with it, which `stage`s entries
 //     for its ports; an END entry is staged on every stream that carries it. A staged batch is sent by `send` when it
 //     is full. After the group: wait for the writes to leave the L1 (noc_async_writes_flushed) and pop it.
 //  3. Before blocking on the reader for the next group, send every partial staged batch (`flush_all`).
-//  4. Flush the last group before fencing this link at the peer.
+//  4. Flush the last group and exchange completion fences before signalling local workers.
 //
 // Why:
 //  - Staged entries must not sit while this sender waits for the reader: the neighbour's reader sees an entry only
@@ -202,11 +200,10 @@ void send(const SenderArgs& args, CONN& conn) {
     }
     volatile tt_l1_ptr PACKET_HEADER_TYPE* mhdr = PacketHeaderPool::allocate_header();
     (void)fabric_set_unicast_route(mhdr, args.dst_chip_id, args.dst_mesh_id);
-    // Delay the peer handshake until all receive slots have been initialised.
-    do {
-        noc_async_read(relay_counter(), get_semaphore(relay_read_sem), sizeof(uint32_t));
-    } while (poll_counter() < relay::kWorkers);
-    // READY is additive. A peer can finish before we consume its start signal.
+    cb_reserve_back(cb_stage, 1);
+    const uint32_t stage_l1 = get_write_ptr(cb_stage);  // 3 streams x manifest_batch entries
+    // Consume one signal per fence. A fast peer can send its completion
+    // before we consume its start signal.
     const auto fence = [&]() {
         hdrs[0]->to_noc_unicast_atomic_inc(
             NocUnicastAtomicIncCommandHeader{get_noc_addr(args.ready_x, args.ready_y, ready_addr), 1, true});
@@ -216,76 +213,80 @@ void send(const SenderArgs& args, CONN& conn) {
         noc_semaphore_inc(get_noc_addr(ready_addr), 0u - 1u);
         noc_async_atomic_barrier();
     };
-    fence();
-    conn.setup_stateful_send_cmd_bufs();
-    cb_reserve_back(cb_stage, 1);
-    const uint32_t stage_l1 = get_write_ptr(cb_stage);  // 3 streams x manifest_batch entries
-    ManifestStager<CONN, manifest_batch> stager{conn, mhdr, args, stage_l1};
-    const Neighbour neighbour{axis_x, args.neighbour_row, args.neighbour_col};
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+        // Delay the peer handshake until all receive slots have been initialised.
+        do {
+            noc_async_read(ready_counter(), get_semaphore(relay_read_sem), sizeof(uint32_t));
+        } while (poll_counter() < (pass + 1) * relay::kWorkers);
+        fence();
+        conn.setup_stateful_send_cmd_bufs();
+        ManifestStager<CONN, manifest_batch> stager{conn, mhdr, args, stage_l1};
+        const Neighbour neighbour{axis_x, args.neighbour_row, args.neighbour_col};
 
-    bool done = false;
-    while (!done) {
-        if (!cb_pages_available_at_front(cb_meta, group)) {
-            stager.flush_all();  // about to wait: nothing may sit staged
-        }
-        cb_wait_front(cb_meta, group);
-        cb_wait_front(cb_rows, group);
-        invalidate_l1_cache();
-        volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_meta));
-        const uint32_t rows_l1 = get_read_ptr(cb_rows);
-        uint32_t used = 0;  // (headers of this group's packets, one or two packets per row)
-        for (uint32_t i = 0; i < group; ++i) {
-            const uint32_t w0 = meta[i * META_WORDS];
-            const uint32_t m = meta[i * META_WORDS + 1];
-            if (w0 & END) {
-                const uint32_t phase = lay::kPhase.get(w0);
-                if (phase == lay::final_phase(hops)) {
-                    done = true;
+        bool done = false;
+        while (!done) {
+            if (!cb_pages_available_at_front(cb_meta, group)) {
+                stager.flush_all();  // about to wait: nothing may sit staged
+            }
+            cb_wait_front(cb_meta, group);
+            cb_wait_front(cb_rows, group);
+            invalidate_l1_cache();
+            volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_meta));
+            const uint32_t rows_l1 = get_read_ptr(cb_rows);
+            uint32_t used = 0;  // (headers of this group's packets, one or two packets per row)
+            for (uint32_t i = 0; i < group; ++i) {
+                const uint32_t w0 = meta[i * META_WORDS];
+                const uint32_t m = meta[i * META_WORDS + 1];
+                if (w0 & END) {
+                    const uint32_t phase = lay::kPhase.get(w0);
+                    if (phase == lay::final_phase(hops)) {
+                        done = true;
+                        continue;
+                    }
+                    // Flush each marker immediately, even if the next group is ready.
+                    const bool turn = phase == lay::turn_phase(hops);
+                    for (uint32_t stream = turn ? lay::kTurnPlus : lay::kStraight;
+                         stream < (turn ? lay::kStreamCount : lay::kTurnPlus);
+                         ++stream) {
+                        if (args.stream_on[stream]) {
+                            stager.stage(stream, w0, 0);
+                            stager.send(stream);
+                        }
+                    }
                     continue;
                 }
-                // Flush each marker immediately, even if the next group is ready.
-                const bool turn = phase == lay::turn_phase(hops);
-                for (uint32_t stream = turn ? lay::kTurnPlus : lay::kStraight;
-                     stream < (turn ? lay::kStreamCount : lay::kTurnPlus);
-                     ++stream) {
-                    if (args.stream_on[stream]) {
-                        stager.stage(stream, w0, 0);
-                        stager.send(stream);
-                    }
+                if (w0 & SKIP) {
+                    continue;
                 }
-                continue;
-            }
-            if (w0 & SKIP) {
-                continue;
-            }
-            volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[i];
-            const uint32_t slot = lay::kSlot.get(w0);
-            const uint32_t src = rows_l1 + i * packed_bytes;
-            for (uint32_t p = 0; p < pieces; ++p) {
-                if constexpr (pieces > 1) {
-                    if (used == group) {
-                        noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
-                        used = 0;
+                volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[i];
+                const uint32_t slot = lay::kSlot.get(w0);
+                const uint32_t src = rows_l1 + i * packed_bytes;
+                for (uint32_t p = 0; p < pieces; ++p) {
+                    if constexpr (pieces > 1) {
+                        if (used == group) {
+                            noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
+                            used = 0;
+                        }
+                        hdr = hdrs[used++];
                     }
-                    hdr = hdrs[used++];
+                    const uint64_t dst = packet_address(args.man_addr, slot, false, p, pass * pass_rows);
+                    hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, wire);
+                    conn.wait_for_empty_write_slot();
+                    conn.send_current_slot_stateful_non_blocking(src + p * wire, wire, reinterpret_cast<uint32_t>(hdr));
                 }
-                const uint64_t dst = packet_address(args.man_addr, slot, false, p);
-                hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, wire);
-                conn.wait_for_empty_write_slot();
-                conn.send_current_slot_stateful_non_blocking(src + p * wire, wire, reinterpret_cast<uint32_t>(hdr));
+                follow(stager, neighbour, w0, m);
             }
-            follow(stager, neighbour, w0, m);
+            noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
+            cb_pop_front(cb_rows, group);
+            cb_pop_front(cb_meta, group);
         }
-        noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
-        cb_pop_front(cb_rows, group);
-        cb_pop_front(cb_meta, group);
+        stager.flush_all();
+        // Program semaphore addresses can differ between hosts. Fence through
+        // the peer's symmetric READY word, then count its flush on this chip.
+        fence();
+        noc_semaphore_inc(relay_counter(), 1);
+        noc_async_atomic_barrier();
     }
-    stager.flush_all();
-    // One flushed increment per incoming link. The peer opened this connection
-    // only after all its workers initialised their pages and reported readiness.
-    hdrs[0]->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{relay_counter(), 1, true});
-    fabric_mesh::fabric_unicast_noc_unicast_atomic_inc_with_state(&conn, hdrs[0]);
-    noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
 }
 
 }  // namespace sparse_dispatch
