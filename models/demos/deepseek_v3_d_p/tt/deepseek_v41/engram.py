@@ -125,6 +125,8 @@ class DeviceTable:
             ttnn.deallocate(tmp)
             # Each host shard borrows storage that the next block will overwrite.
             ttnn.synchronize_device(self.mesh)
+            if b % 4 == 0:
+                print(f"Engram layer {self.layer} uploaded block {b + 1}/{-(-self.nc // BLOCK_ROWS)}", flush=True)
         # Upload is complete when the last block fence returns.
         self.load_s = time.time() - t0
         return self.load_s

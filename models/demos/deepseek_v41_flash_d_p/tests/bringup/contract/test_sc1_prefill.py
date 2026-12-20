@@ -53,6 +53,7 @@ def test_sc1_prefill(mesh_device, tmp_path, monkeypatch):
     # Ratio-two compression over 32 owners requires a multiple of 2048 tokens.
     # Reserve one extra chunk to give each owner whole 32-row tiles.
     monkeypatch.setattr(R, "MAX_SEQ", 61440)
+    monkeypatch.setattr(R, "GOLDEN_RUNG", "s56320")
     _, kvc, _ = R.harness()
     threshold = R.state_threshold()
     layers = C.served_prefix()
