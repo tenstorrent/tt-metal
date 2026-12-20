@@ -114,6 +114,11 @@ def reference(plan, x, pools, shared, logits=None):
 def test_layer(mesh_device, method, bits, expect_error):
     torch.set_num_threads(4)
     plan = MoE(mesh_device, 728, method, bits)
+    if bits == 4 and method in ("EP4WS8", "EP8WS4"):
+        sch = plan.table["sch"]
+        for pos, order in sch["order"].items():
+            for slot in range(4):
+                assert sch["held"][pos, slot] == order[slot::4]
     pools, shared = make_case(plan, bits)
     assert plan.w13.dtype == plan.w2.dtype == plan.cfg.w_dt
     assert plan.scfg.fidelity == plan.cfg.math_fidelity

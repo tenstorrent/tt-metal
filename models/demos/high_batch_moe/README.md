@@ -72,6 +72,11 @@ plan because the mapping to devices and the packet layout depend on the method a
 The two hybrid methods overlap dispatch with the shared expert and list building. A sub-device
 manager switch separates that work from the preceding router and following expert/combine
 trace. All methods use the same four 25-core groups for routed experts.
+
+EP4WS8 and EP8WS4 automatically rotate BFP4 weights through all four L1 slots in expert
+compute order. This gives each slot more time to become free when a hot expert takes longer
+to finish. The weight layout and expert order stay the same. BFP8 uses two weight slots.
+
 Routed and shared experts use the same precision. BFP4 uses LoFi with BFP8 X/H multicast.
 BFP8 uses HiFi2 with BF16 X/H multicast. Partial return rows are BF16. The final sum accumulates in
 FP32 before packing to BF16.

@@ -301,12 +301,14 @@ def schedule(N, E, cfg: GroupConfig, sc: StreamConfig):
     kw = dict(P=P, GU=GU, C=sc.sched_c, keep=sc.keep, types=slot_types(sc.slots), oneway=sc.oneway)
     sch = lane_sched(N, E, **kw)
     sch["ovl"] = overlap_plan(N, E, sch, **kw)
-    if sc.striped and sc.oneway and N == 32 and len(kw["types"]) == 4:
+    # EP4WS8 and EP8WS4 use the same one-way slot protocol as striped WS.
+    rotate = (sc.striped and N == 32) or (sc.subcycles and (N, E) in ((8, 40), (4, 20)))
+    if rotate and sc.oneway and len(kw["types"]) == 4:
         # Use all four weight slots for incoming experts. Keep the original
         # expert order, ownership and cross-expert overlap decisions.
         sch["held"] = {(x, j): order[j::4] for x, order in sch["order"].items() for j in range(4)}
         if not replay(N, E, sch, **kw)[0]:
-            raise RuntimeError("Striped slot rotation blocked in schedule replay")
+            raise RuntimeError("One-way slot rotation blocked in schedule replay")
     return sch
 
 
