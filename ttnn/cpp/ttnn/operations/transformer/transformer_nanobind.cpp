@@ -45,7 +45,8 @@ void py_module(nb::module_& mod) {
                 bool,
                 bool,
                 bool,
-                uint32_t>(),
+                uint32_t,
+                bool>(),
             nb::kw_only(),
             nb::arg("compute_with_storage_grid_size"),
             nb::arg("sub_core_grids") = nb::none(),
@@ -63,7 +64,8 @@ void py_module(nb::module_& mod) {
             nb::arg("interleave_pv") = false,
             nb::arg("stream_scores") = false,
             nb::arg("matmul_row_sums") = false,
-            nb::arg("math_exp_tiles") = 0)
+            nb::arg("math_exp_tiles") = 0,
+            nb::arg("accumulate_in_place") = false)
         .def_rw("compute_with_storage_grid_size", &SDPAProgramConfig::compute_with_storage_grid_size)
         .def_rw("sub_core_grids", &SDPAProgramConfig::sub_core_grids)
         .def_rw("q_chunk_size", &SDPAProgramConfig::q_chunk_size)
@@ -117,13 +119,21 @@ void py_module(nb::module_& mod) {
             and the math thread has room (e.g. LoFi); 0 keeps every exp on the pack thread. Outputs are
             byte-identical.
             )doc")
+        .def_rw(
+            "accumulate_in_place",
+            &SDPAProgramConfig::accumulate_in_place,
+            R"doc(
+            Ring joint SDPA with score_bound only (single Q chunk per core): each K chunk's softmax @ V and row sums
+            are L1-accumulated straight onto the running output and sums, without a separate pass adding the previous
+            chunk's state.
+            )doc")
         .def("__repr__", [](const SDPAProgramConfig& config) {
             return fmt::format(
                 "SDPAProgramConfig(compute_with_storage_grid_size={}, sub_core_grids={}, q_chunk_size={}, "
                 "k_chunk_size={}, exp_approx_mode={}, max_cores_per_head_batch={}, k_splits={}, "
                 "matmul_math_fidelity={}, segmented_accumulation={}, min_blocked_pack_tiles={}, "
                 "streaming_fp32_dest={}, ccl_row_sdpa_start_x={}, score_bound={}, interleave_pv={}, "
-                "stream_scores={}, matmul_row_sums={}, math_exp_tiles={})",
+                "stream_scores={}, matmul_row_sums={}, math_exp_tiles={}, accumulate_in_place={})",
                 config.compute_with_storage_grid_size,
                 config.sub_core_grids,
                 config.q_chunk_size,
@@ -140,7 +150,8 @@ void py_module(nb::module_& mod) {
                 config.interleave_pv,
                 config.stream_scores,
                 config.matmul_row_sums,
-                config.math_exp_tiles);
+                config.math_exp_tiles,
+                config.accumulate_in_place);
         });
 
     nb::class_<PagedCacheGeometryOverride>(mod, "PagedCacheGeometryOverride")

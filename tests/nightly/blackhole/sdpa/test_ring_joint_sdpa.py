@@ -8789,6 +8789,70 @@ def test_ring_joint_attention_score_bound_math_exp_tiles(
         close_ring_joint_sdpa_runtime(runtime)
 
 
+@pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.LoFi], ids=["hifi2", "lofi"])
+@pytest.mark.parametrize(
+    "kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [
+            {"bf16": (ttnn.bfloat16, False), "bf8_kv_sink": (ttnn.bfloat8_b, True)},
+            # q384: one Q chunk per core (the in-place path); aligned / padded: several per core (ignored there)
+            {**NON_CAUSAL_SHAPE_AXIS, "q384": (1536, 0, 384, 256), "q384_padded": (1536, 45, 384, 256)},
+        ],
+        {"bf16-padded", "bf8_kv_sink-q384"},
+    ),
+)
+def test_ring_joint_attention_score_bound_accumulate_in_place(
+    fidelity, kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size, expect_error
+):
+    """accumulate_in_place: each K chunk's P@V and row sums L1-accumulated onto the running state instead of a
+    second buffer plus an add pass. With matmul_row_sums the packer adds the same two values (byte-identical); with
+    the pack-thread row sums the first exp column block now accumulates onto the running sums too, which reorders
+    the sums' bf16 additions (PCC); two calls each (the program cache)."""
+    nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
+    torch.manual_seed(1234)
+    inputs = tuple(torch.randn(1, nh, sq, 128) for _ in range(3))
+    bound = float(math.ceil(score_bound(*inputs[:2])))
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        case = dict(
+            heads_per_chip=4,
+            local_seq=local_seq,
+            pad_rows=pad_rows,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            kv_dtype=kv_dtype,
+            use_attention_sink=use_attention_sink,
+            inputs=inputs,
+            compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                runtime.mesh_device.arch(), math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=False
+            ),
+        )
+        for extra in (
+            {},
+            {"interleave_pv": True, "stream_scores": True},
+            {"interleave_pv": True, "stream_scores": True, "matmul_row_sums": True},
+            {"matmul_row_sums": True},
+        ):
+            base = {"score_bound": bound, **extra}
+            ref, _ = run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs=base, **case)
+            for _ in range(2):
+                out, _ = run_ring_joint_non_causal(
+                    runtime, MESH_CONFIG, program_config_kwargs={**base, "accumulate_in_place": True}, **case
+                )
+                same = torch.equal(out, ref)
+                logger.info(f"accumulate_in_place {extra}: byte-identical {same}")
+                if extra.get("matmul_row_sums"):
+                    assert same, f"accumulate_in_place {extra}: not byte-identical"
+                else:
+                    assert_pcc_rmse(ref, out, 0.99999, None, f"accumulate_in_place {extra} vs the add pass")
+        with expect_error(RuntimeError, "accumulate_in_place needs score_bound"):
+            run_ring_joint_non_causal(
+                runtime, MESH_CONFIG, program_config_kwargs={"accumulate_in_place": True}, **case
+            )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
 @pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
 @pytest.mark.parametrize(
     "heads_per_chip, local_seq, pad_rows, q_chunk_size, k_chunk_size",

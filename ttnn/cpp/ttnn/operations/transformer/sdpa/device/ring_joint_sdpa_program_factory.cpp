@@ -2574,6 +2574,10 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         TT_FATAL(args.program_config->score_bound.has_value(), "matmul_row_sums needs score_bound");
         defines["SDPA_FIXED_MAX_MM_SUMS"] = "1";
     }
+    if (args.program_config.has_value() && args.program_config->accumulate_in_place) {
+        TT_FATAL(args.program_config->score_bound.has_value(), "accumulate_in_place needs score_bound");
+        defines["SDPA_FIXED_MAX_IN_PLACE"] = "1";
+    }
     if (args.program_config.has_value() && args.program_config->math_exp_tiles > 0) {
         TT_FATAL(args.program_config->score_bound.has_value(), "math_exp_tiles needs score_bound");
         // At most a DEST half of bf16 tiles; past a block's own tile count the math thread takes the whole block.
