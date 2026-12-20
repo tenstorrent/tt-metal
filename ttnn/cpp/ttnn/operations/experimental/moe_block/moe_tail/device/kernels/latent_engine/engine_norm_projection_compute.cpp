@@ -20,6 +20,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tilize.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/output_math.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/resident_blocks.hpp"
 
@@ -30,7 +31,8 @@ constexpr uint32_t ring_slots = get_named_compile_time_arg_val(moe_tail_named_ar
 constexpr uint32_t reduction_column = get_named_compile_time_arg_val(moe_tail_named_args::kReductionColumn);
 // Each FP32 half has four slots. PACK can finish one half as MATH fills the other.
 static_assert(DST_SYNC_MODE == DstSync::SyncHalf);
-constexpr uint32_t dest_tiles = 4;
+constexpr uint32_t dest_tiles = compute_kernel_lib::DEST_AUTO_LIMIT;
+static_assert(dest_tiles == 4);
 
 // A BF16 square fits exactly in FP32. Accumulate in the original K order,
 // keeping one vector in registers instead of writing each intermediate to DEST.
