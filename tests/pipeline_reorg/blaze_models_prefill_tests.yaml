@@ -1484,7 +1484,7 @@
 
 # ===== DeepSeek-V4.1-Flash, one Galaxy ================================================================
 # Manual selection until the calibrated reference and SC1 caches are staged.
-# "flash41_sc1" selects both jobs. The launcher checks prerequisites before taking the device.
+# "flash41_sc1" selects regression, short timing and both full-context probe jobs. The launcher checks prerequisites before taking the device.
 
 - name: "(DeepSeek-V4.1-Flash) prefill accuracy + determinism 55k@5k, eager, SC1"
   fabric_profile: torus_xy
@@ -1505,7 +1505,7 @@
   test_group: flash41_sc1
   skus:
     bh_sc1:
-      timeout: 20
+      timeout: 25
       tier: 3
       release_ready: false
   owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
@@ -1533,7 +1533,59 @@
   test_group: flash41_sc1
   skus:
     bh_sc1:
-      timeout: 20
+      timeout: 25
+      tier: 3
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(DeepSeek-V4.1-Flash) prefill GLM-5.3 probes 1020k@5k, trace, SC1"
+  fabric_profile: torus_xy
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "$TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "$TT_METAL_HOME/"
+    fi
+    cd "$TT_METAL_HOME"
+    export DSV41_HF="${DSV41_HF:-/mnt/models/blaze/deepseek-ai/DeepSeek-V4.1-Flash}"
+    root=/mnt/models/blaze/deepseek-ai/blaze-dsv41flash-cache/sc1/52544481
+    export DSV41_GOLDEN_CHUNK="${DSV41_GOLDEN_CHUNK:-$root/s56320_c5120/chunk_10}"
+    export SC1_CACHE="${SC1_CACHE:-$root}"
+    exec bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh probes trace "$(mktemp -d)/results"
+  test_type: flash41_sc1_probes_trace
+  test_group: flash41_sc1
+  skus:
+    bh_sc1:
+      timeout: 25
+      tier: 3
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(DeepSeek-V4.1-Flash) prefill GLM-5.3 probes 1020k@5k, eager, SC1"
+  fabric_profile: torus_xy
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "$TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "$TT_METAL_HOME/"
+    fi
+    cd "$TT_METAL_HOME"
+    export DSV41_HF="${DSV41_HF:-/mnt/models/blaze/deepseek-ai/DeepSeek-V4.1-Flash}"
+    root=/mnt/models/blaze/deepseek-ai/blaze-dsv41flash-cache/sc1/52544481
+    export DSV41_GOLDEN_CHUNK="${DSV41_GOLDEN_CHUNK:-$root/s56320_c5120/chunk_10}"
+    export SC1_CACHE="${SC1_CACHE:-$root}"
+    exec bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh probes eager "$(mktemp -d)/results"
+  test_type: flash41_sc1_probes_eager
+  test_group: flash41_sc1
+  skus:
+    bh_sc1:
+      timeout: 25
       tier: 3
       release_ready: false
   owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic

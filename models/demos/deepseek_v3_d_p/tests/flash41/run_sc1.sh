@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Run one SC1 item from the root of the integration checkout. Never reuse results.
 set -euo pipefail
-if [[ $# != 3 || ! $1 =~ ^(regression|timing|workload)$ || ! $2 =~ ^(eager|trace)$ ]]; then
-    echo "Usage: $0 regression|timing|workload eager|trace NEW_RESULT_DIR" >&2
+if [[ $# != 3 || ! $1 =~ ^(regression|timing|probes|workload)$ || ! $2 =~ ^(eager|trace)$ ]]; then
+    echo "Usage: $0 regression|timing|probes|workload eager|trace NEW_RESULT_DIR" >&2
     exit 2
 fi
 : "${DSV41_HF:?set Flash checkpoint}" "${SC1_CACHE:?set prepared cache}" "${DSV41_GOLDEN_CHUNK:?set reference chunk_10}"
@@ -23,6 +23,10 @@ if [[ $1 == workload ]]; then
     test -r "$DSV41_GOLDEN_CHUNK/../../s524288_c2048_o0/metadata.json"
 fi
 tests=models/demos/deepseek_v3_d_p/tests
+if [[ $1 == probes ]]; then
+    export FLASH_SC1_PROBE_IDS="${FLASH_SC1_PROBE_IDS:-/mnt/models/agentic-prefill-goldens/deepseek-ai/DeepSeek-V4.1-Flash/wikitext-2-raw-v1-train.tokens.safetensors}"
+    printf '%s  %s\n' 8dc397f07678eaa1e530718d09fcd6653e7fc0c2d0ca227e245870c5dda194e7 "$FLASH_SC1_PROBE_IDS" | sha256sum --check
+fi
 case_name=$1
 if [[ $1 == workload && ${FLASH_SC1_WORKLOAD:-} == capacity ]]; then
     case_name=capacity
@@ -56,7 +60,7 @@ PY
 if [[ $1 == workload ]]; then
     test -s "$out/workload.json"
 fi
-if [[ $1 == timing ]]; then
+if [[ $1 == timing || $1 == probes ]]; then
     python3 models/demos/common/prefill/runners/ci/perf_gate.py "$out/$2.json" --require 1
 fi
 date -u

@@ -12,8 +12,8 @@ from models.demos.common.prefill.runners.ci import perf_gate
 from models.demos.deepseek_v3_d_p.tests.flash41.metrics import measure, report
 
 
-def _rows(ms):
-    return [(i * ms * 10**6, [(i * ms + ms - 39 + j) * 10**6 for j in range(40)]) for i in range(11)]
+def _rows(ms, n=11):
+    return [(i * ms * 10**6, [(i * ms + ms - 39 + j) * 10**6 for j in range(40)]) for i in range(n)]
 
 
 @pytest.mark.parametrize("trace", [True, False])
@@ -22,13 +22,14 @@ def test_retirement(trace, tmp_path, monkeypatch):
     rec = report(samples, tmp_path, trace)
     assert rec["selected_sample"] == 1
     assert rec["steady_tokens_per_s"] == pytest.approx(5120 / 0.15)
-    assert rec["throughput_tok_s"]["@55k"] == pytest.approx(5120 / 0.15)
+    assert rec["throughput_tok_s"]["@50k"] == pytest.approx(5120 / 0.15)
+    assert rec["chunk_index"] == {"@5k": 0, "@50k": 9}
     assert rec["ttfs_ms"] == 150
     if trace:
         assert not rec["ttft_s"] and not rec["chunk_time_ms"]
     else:
-        assert rec["ttft_s"]["@55k"] == pytest.approx(1.539)
-        assert rec["chunk_time_ms"]["@55k"] == pytest.approx(40)
+        assert rec["ttft_s"]["@50k"] == pytest.approx(1.389)
+        assert rec["chunk_time_ms"]["@50k"] == pytest.approx(40)
     path = tmp_path / ("trace.json" if trace else "eager.json")
     assert len(json.loads(path.read_text())["samples"]) == 5
     monkeypatch.setattr(sys, "argv", ["perf_gate.py", str(path), "--require", "1"])
@@ -68,3 +69,23 @@ def test_grouped_expert_work(expect_error):
     scores[0, 0] = 0
     with expect_error(ValueError, "exactly six"):
         counts(scores)
+
+
+@pytest.mark.parametrize("trace", [False, True])
+def test_glm53_probe_windows(trace, expect_error):
+    rows = _rows(200, 204)
+    # Slow only the last retirement by 100 ms. The tail covers four retire intervals.
+    rows[-1][1][:] = [t + 100000000 for t in rows[-1][1]]
+    rec = measure(rows, trace, probes=True)
+    rates = rec["throughput_tok_s"]
+    assert list(rates) == ["@5k", "@50k", "@100k", "@255k", "@510k", "@1020k"]
+    assert rec["max_seq"] == 1044480
+    assert rates["@510k"] == pytest.approx(5120 / 0.2)
+    assert rates["@1020k"] == pytest.approx(4 * 5120 / 0.9)
+    if trace:
+        assert not rec["ttft_s"] and not rec["chunk_time_ms"]
+    else:
+        assert rec["ttft_s"]["@1020k"] == pytest.approx(40.739)
+        assert rec["chunk_time_ms"]["@1020k"] == pytest.approx(40)
+    with expect_error(ValueError, "Incomplete"):
+        measure(rows[:-1], trace, probes=True)

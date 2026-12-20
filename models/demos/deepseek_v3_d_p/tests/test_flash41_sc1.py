@@ -420,3 +420,38 @@ def test_stage_capacity(mesh_device, trace, monkeypatch, tmp_path):
         (out / "workload.json").write_text(json.dumps(result, allow_nan=False) + "\n")
     finally:
         runtime.release_trace()
+
+
+@pytest.mark.skipif(not os.getenv("FLASH_SC1_PROBE_IDS"), reason="Select the dedicated SC1 performance run")
+def test_stage_probes(mesh_device, trace, monkeypatch):
+    """GLM-5.3 SC1 probe schedule on 204 full chunks of continuous Flash-tokenized text."""
+    from models.demos.deepseek_v3_d_p.tests.flash41.metrics import PROBE_COUNT, WARMUP_CHUNKS
+
+    count = PROBE_COUNT * CHUNK
+    with safe_open(os.environ["FLASH_SC1_PROBE_IDS"], framework="pt") as fixture:
+        ids = fixture.get_slice("token_ids")[:count]
+    assert ids.shape == (count,) and ids.min() >= 0 and ids.max() < 129280
+    capacity = 1049600
+    runtime, cache, _, _ = _prepare(mesh_device, trace, monkeypatch, capacity)
+    try:
+        sink = _Sink()
+        runtime.set_layer_completion_sink(sink)
+        payloads = [_payload(mesh_device, ids, 0, a, a + CHUNK, capacity) for a in range(0, count, CHUNK)]
+        for i in range(WARMUP_CHUNKS):
+            _send(runtime, cache, sink, i, payloads[i])
+        print(f"[SC1] Excluding {WARMUP_CHUNKS} complete warmup chunks", flush=True)
+        times = []
+        for i, payload in enumerate(payloads):
+            times.append(_send(runtime, cache, sink, WARMUP_CHUNKS + i, payload))
+            if (i + 1) % 32 == 0:
+                print(f"[SC1] probes {i+1}/{PROBE_COUNT}", flush=True)
+        rec = measure(times, trace, probes=True)
+        rec.update(warmup_chunks=WARMUP_CHUNKS, source=Path(os.environ["FLASH_SC1_PROBE_IDS"]).name)
+        mode = "trace" if trace else "eager"
+        dest = Path(os.environ["FLASH_SC1_METRICS_DIR"]) / f"{mode}.json"
+        dest.write_text(json.dumps(rec, allow_nan=False) + "\n")
+        for key in ("throughput_tok_s", "chunk_time_ms", "ttft_s", "ttfs_ms"):
+            print(f"[SC1] {mode} {key} {rec[key]}", flush=True)
+        _memory(mesh_device, "probes")
+    finally:
+        runtime.release_trace()
