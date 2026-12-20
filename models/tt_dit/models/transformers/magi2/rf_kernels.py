@@ -7,8 +7,8 @@
 - `add_sumsq`: the residual add h = x + d (x fp32, d bf16 widened exactly) and the next norm's row sums of squares
   of h (eltwise_kernel.row_sumsq's order) in one pass, instead of typecast + add + row_sumsq reading h back.
 - `side_merge`: the merge of the window attention's per-device side-query partials.
-- `sum_parts`: x [1, P, R, C] summed over its P parts in order (the norms' row statistics gathered over TP), instead
-  of P slices and P - 1 adds.
+- `sum_parts`: x [1, P, R, C] summed over its P parts in order (the order norm_apply sums the norms' row statistics
+  gathered over TP in), instead of P slices and P - 1 adds.
 """
 
 from __future__ import annotations
