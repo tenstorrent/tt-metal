@@ -277,7 +277,23 @@ Host-sampled share over the whole real3 server run: 32% of decode steps (6473 of
 penalty / logprobs requests, which the device sampler does not cover (plugin falls back to host sampling); the probes
 with card sampling (temperature/top_p/top_k 64, seeds) ran 100% on device.
 
-### 5. Evals (checkpoints so far)
+### 5. Evals against the model card
+**Summary** (served path, thinking on, card sampling temperature 1.0 / top_p 0.95 / top_k 64, max_tokens 65536 per
+request; 95% intervals; full rows, setups and every difference in the table below and in evals/CARD_SETUP.md):
+
+| eval | ours | card | within our interval? | main setup differences (card states only "thinking mode") |
+|---|---|---|---|---|
+| MMMLU (280 of 196K, 20 per language) | **85.0% [80.3, 88.7]** | 83.4 | yes | subset; simple-evals prompt; card's language set and averaging unknown |
+| MMLU-Pro (420 of 12,032, 30 per category) | **79.8% [75.7, 83.3]** (full-set weighted 80.1) | 77.2 | yes | subset; 0-shot (official 5-shot); sampled not greedy |
+| AIME 2026 (30 × 4 samples) | **83.3% [72.0, 94.7]** | 77.5 | yes | prompt and extraction (MathArena's); newer dataset revision |
+| LiveCodeBench v6 (100 of 131, 2025-02..05) | **72.0% [63.2, 80.8]** | 72.0 | yes | window assumed (card gives none); 1 sample; our sandboxed port of the grader |
+| GPQA Diamond (198 × 2 samples, pooled) | **72.5% [67.0, 77.9]** | 78.8 | no (0.9 pt above the upper end) | prompt and extraction; 1 sample per run; weight precision ruled out (bf16 vs bfp8 control: −1.5 [−8.6, +5.1]); third sample on the final release running |
+| Tau2 (airline + retail + telecom, 1 trial) | **48.1%** (60.0 / 57.9 / 26.3) | 69.0 (75.0 / 77.6 / 54.4) | no | user simulator: ours is the same 12B (thinking off), the card's is not stated (tau2 default gpt-4.1); served path matches fp32 on the failed conversations (section 4) |
+
+Four of six card evals land on or above the card value; GPQA is just below the interval and Tau2 is below because
+of the user simulator (no external model may be used here).
+
+**All runs:**
 | eval | commit / setup | score (95% Wilson) | card | wall | served speed during it | host-sampled share |
 |---|---|---|---|---|---|---|
 | GPQA-10 (checkpoint 1) | e0f78535f0c-era tree (attention 3111396516b, KV bfp8, carry on), thinking on, card sampling, max_tokens 65536, concurrency 16 | 7/10 = 70% [39.7, 89.2] | 78.8 (GPQA Diamond) | 904 s | ~23 tok/s per user at 10 concurrent; mean 12.8K output tokens per question (3.0K–24.7K), none capped | 0% |
