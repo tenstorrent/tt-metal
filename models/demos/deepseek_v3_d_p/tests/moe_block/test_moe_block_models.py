@@ -421,7 +421,8 @@ BLOCK_US = {
     # GLM-5.3 and Kimi K3 8x4 5k dispatch medians are from Blaze prefill CI run 49167290917.
     # Other GLM-5.3 8x4 5k timings are the mean of two runs on a 14 kW Galaxy.
     "glm53-8x4-5120": (189.8, 165.7, 689.3, 68.3),
-    "glm53-8x4-5120-correlated": (248.5, 184.9, 805.7, 69.8),
+    # Correlated input on a 14 kW Galaxy, mean of three runs of 101 replays each.
+    "glm53-8x4-5120-correlated": (248.4, 188.3, 774.6, 66.5),
     "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (730.2, 446.4, 1382.6, 154.2),
     "glm53-xy4-2560": (199.2, 135.3, 871.6, 52.2),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (357.1, 241.7, 970.1, 84.4),
