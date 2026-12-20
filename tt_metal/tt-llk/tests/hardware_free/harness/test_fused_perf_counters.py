@@ -262,20 +262,24 @@ def test_functional_build_has_no_counter_scopes(sandbox):
         assert "ZONE_SCOPED" not in source
 
 
-def test_other_architectures_open_no_counter_scope():
+def test_other_architectures_open_no_counter_scope(sandbox, monkeypatch):
     from fuser.l1_operation import L1Operation
 
+    monkeypatch.setattr(TestConfig, "ENABLE_PERF_COUNTERS", True)
     for architecture in (ChipArchitecture.WORMHOLE, ChipArchitecture.BLACKHOLE):
-        config = SimpleNamespace(
-            profiler_enabled=True,
-            counters_enabled=True,
-            architecture=architecture,
-            counted_stage=1,
-            loop_factor=4,
+        config = load_case("conv_two_stage")
+        config.global_config.architecture = architecture
+        Device(config, monkeypatch)
+        config.run_perf_test(PerfRunType.L1_TO_L1, 1, session_id=SESSION)
+        global_config = config.global_config
+        assert global_config.counters_enabled is False
+        global_config.counted_stage = 1
+        global_config.loop_factor = 4
+        init = L1Operation._zone(
+            SimpleNamespace(stage_id=1), global_config, "INIT", "b();\n"
         )
-        init = L1Operation._zone(SimpleNamespace(stage_id=1), config, "INIT", "b();\n")
         loop = L1Operation._zone_loop(
-            SimpleNamespace(stage_id=1), config, "TILE_LOOP", "b();\n"
+            SimpleNamespace(stage_id=1), global_config, "TILE_LOOP", "b();\n"
         )
         assert init == '{\nZONE_SCOPED("INIT")\nb();\nPROFILER_SYNC();\n}\n'
         assert "perf_counter" not in loop and "MEASURE_PERF_COUNTERS" not in loop

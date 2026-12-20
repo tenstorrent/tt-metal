@@ -6,13 +6,13 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
-from helpers.chip_architecture import ChipArchitecture
 from helpers.llk_params import (
     DestSync,
     GoldenType,
     ReduceDimension,
     Tilize,
 )
+from helpers.perf.core import INIT_MARKER, TILE_LOOP_MARKER
 from helpers.tile_shape import TileShape
 
 from .arch_common import fpu_common, pack_common, sfpu_common, unpack_common
@@ -27,9 +27,6 @@ from .sfpu_node import SfpuNode
 if TYPE_CHECKING:
     from .fuser_config import GlobalConfig
 
-# The zones that open a counter scope (counters.h fixes INIT=0 and TILE_LOOP=1).
-COUNTER_SCOPE_ZONE_NAMES = ("INIT", "TILE_LOOP")
-
 
 def counter_scope(config: "GlobalConfig", stage_id: int, name: str) -> str:
     if stage_id == config.counted_stage:
@@ -39,11 +36,9 @@ def counter_scope(config: "GlobalConfig", stage_id: int, name: str) -> str:
 
 def _opens_counter_scope(config: "GlobalConfig", name: str) -> bool:
     # Counters-off kernels keep main's zones, with no scope and so no rendezvous barrier between the operations.
-    return (
-        config.architecture == ChipArchitecture.QUASAR
-        and config.counters_enabled
-        and name in COUNTER_SCOPE_ZONE_NAMES
-    )
+    # counters_enabled is only set on Quasar (GlobalConfig.counters_enabled in fuser_config.py).
+    # The zones that open a scope are INIT and TILE_LOOP (counters.h fixes INIT=0 and TILE_LOOP=1).
+    return config.counters_enabled and name in (INIT_MARKER, TILE_LOOP_MARKER)
 
 
 @dataclass
