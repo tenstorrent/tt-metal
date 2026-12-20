@@ -449,6 +449,17 @@ def test_pf_step_prof(mesh_device):
                     reqs[sc] = d.request(sc, 0, ids, start=32768, prof={32768, "final"})
                 elif sc == "f128k":
                     reqs[sc] = d.request(sc, 0, s128, prof={"final"} | set(F128_AT))
+                elif sc in (
+                    "cold_s",
+                    "hit_lane_s",
+                    "hit_main_s",
+                ):  # (short-context hits: the prompt 2,000 tokens, its APC tip at 1,536)
+                    s2 = _ids(2000, 22)
+                    if sc == "cold_s":
+                        reqs[sc] = d.request(sc, 0, s2, prof={"final"})
+                    else:
+                        extra = 500 if sc == "hit_lane_s" else 2000
+                        reqs[sc] = d.request(sc, 0, s2 + _ids(extra, 60 + extra), start=1536, prof={1536, "final"})
                 elif sc == "mb_a2a":
                     _mb_a2a(md)
                 elif sc == "hit128":
