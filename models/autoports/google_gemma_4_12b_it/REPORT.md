@@ -545,6 +545,11 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
   the prompt-token KL; free-text (not copy) decode accuracy against fp32 beyond 32K positions (done at 119K
   on a copy task only, outcome 4; a free-text 119K reference is ~3 h of CPU and a 256-token decode tail more).
 - SWE-100 (replaced by tau2, per the owner); multimodal (vision) inputs.
+- Card evals not run: LiveCodeBench v6 (72.0; needs a sandboxed test-execution harness and the card's problem
+  window: ~1.5 h runner + ~3 h device for ~175 problems at the eval tok/s above), HLE (5.2; 2500 questions, graded
+  by an external LLM judge, which this run does not use: ~1 h runner + ~10 h device), MRCR at the card's own data
+  and settings (unpublished; the openai/mrcr run above is the nearest). Card-scored evals run instead: GPQA-198,
+  tau2, MMLU-Pro (800), AIME 2026, MRCR (openai/mrcr), MMMLU, BBEH Mini.
 
 ## Changes outside the model folder
 `git diff 705a5d04518 HEAD -- . ':!models/autoports/google_gemma_4_12b_it'` (705a5d04518 is the run setup's own commit):
