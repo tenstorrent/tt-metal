@@ -11,6 +11,8 @@ from .norm import TtLocalRmsNorm
 
 class FlashMoEDims:
     EMB_SIZE = HIDDEN
+    MOE_BLOCK_SPLIT_ROWS = 1
+    FABRIC_PAYLOAD_SIZE = 4352
     NUM_ROUTED_EXPERTS = EXPERTS
     NUM_EXPERTS_PER_TOKEN = 6
     NUM_SHARED_EXPERTS = 1

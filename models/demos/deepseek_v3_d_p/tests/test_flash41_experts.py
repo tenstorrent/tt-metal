@@ -17,6 +17,8 @@ from models.demos.deepseek_v3_d_p.tests.test_flash41_front import _host
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import INNER, load_experts
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.experts import FlashExperts
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.shared_experts import FlashMoEDims
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
 
 
 def _source():
@@ -138,7 +140,13 @@ def test_flash_expert_layer(mesh_device):
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
 @pytest.mark.parametrize(
     "device_params",
-    [dict(l1_small_size=24576, trace_region_size=128 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+    [
+        moe_block_device_params(
+            FlashMoEDims,
+            dict(l1_small_size=24576, trace_region_size=128 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY),
+            moe_impl="block",
+        )
+    ],
     indirect=True,
 )
 def test_shared_flash_experts(mesh_device):
