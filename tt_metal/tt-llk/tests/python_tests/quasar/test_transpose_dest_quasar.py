@@ -70,14 +70,29 @@ class TRANSPOSE_BLOCK(TemplateParameter):
         return f"constexpr bool TRANSPOSE_BLOCK = {str(self.transpose_block).lower()};"
 
 
+# transpose_init per DEST section, as the 32-bit transpose_tile callers re-run it between other ops.
+TRANSPOSE_REINIT_NONE = 0  # transpose_init once, in INIT
+TRANSPOSE_REINIT_PER_SECTION = 1  # transpose_init before every DEST section
+TRANSPOSE_REINIT_AFTER_FOREIGN_INIT = (
+    2  # on odd sections another op's math and unpack init runs first
+)
+
+
 @dataclass
 class TRANSPOSE_REINIT(TemplateParameter):
-    """transpose_init per DEST section (1), or with another op's ALU init before it on odd sections (2)."""
+    """How often transpose_init runs: one of the TRANSPOSE_REINIT_* modes (the C++ side has the same names)."""
 
-    transpose_reinit: int = 0
+    transpose_reinit: int = TRANSPOSE_REINIT_NONE
 
     def convert_to_cpp(self) -> str:
-        return f"constexpr std::uint32_t TRANSPOSE_REINIT = {self.transpose_reinit};"
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t TRANSPOSE_REINIT_NONE = {TRANSPOSE_REINIT_NONE};",
+                f"constexpr std::uint32_t TRANSPOSE_REINIT_PER_SECTION = {TRANSPOSE_REINIT_PER_SECTION};",
+                f"constexpr std::uint32_t TRANSPOSE_REINIT_AFTER_FOREIGN_INIT = {TRANSPOSE_REINIT_AFTER_FOREIGN_INIT};",
+                f"constexpr std::uint32_t TRANSPOSE_REINIT = {self.transpose_reinit};",
+            ]
+        )
 
 
 def generate_qsr_transpose_dest_combinations(
@@ -252,7 +267,7 @@ def run_transpose_dest(
     is_perf=False,
     perf_report=None,
     transpose_block=False,
-    transpose_reinit=0,
+    transpose_reinit=TRANSPOSE_REINIT_NONE,
 ):
     data_copy_type = DataCopyType.A2D
     tile_rows, tile_cols = TILE_DIMENSIONS
@@ -561,8 +576,12 @@ def test_transpose_dest_block_int_quasar(
         ],
     ),
     run_types=[[PerfRunType.L1_TO_L1]],
-    loop_factor=[1],
-    transpose_reinit=[1, 2],
+    # loop_factor 2 gives the one-section dimension sets a second section to re-init before.
+    loop_factor=[1, 2],
+    transpose_reinit=[
+        TRANSPOSE_REINIT_PER_SECTION,
+        TRANSPOSE_REINIT_AFTER_FOREIGN_INIT,
+    ],
 )
 def test_transpose_dest_reinit_float_quasar(
     formats,
@@ -597,8 +616,12 @@ def test_transpose_dest_reinit_float_quasar(
         ],
     ),
     run_types=[[PerfRunType.L1_TO_L1]],
-    loop_factor=[1],
-    transpose_reinit=[1, 2],
+    # loop_factor 2 gives the one-section dimension sets a second section to re-init before.
+    loop_factor=[1, 2],
+    transpose_reinit=[
+        TRANSPOSE_REINIT_PER_SECTION,
+        TRANSPOSE_REINIT_AFTER_FOREIGN_INIT,
+    ],
 )
 def test_transpose_dest_reinit_int_quasar(
     formats,

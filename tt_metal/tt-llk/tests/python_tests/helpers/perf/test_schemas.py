@@ -3713,6 +3713,8 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {
             "perf_transpose_dest_quasar": "perf_transpose_dest_quasar"
         },
+        # A baseline without the column ran transpose_init once, in INIT.
+        "column_defaults": {"transpose_reinit": 0},
     },
     "perf_unary_broadcast_quasar": {
         "version": 5,
