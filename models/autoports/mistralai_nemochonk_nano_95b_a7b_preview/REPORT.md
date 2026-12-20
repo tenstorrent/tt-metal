@@ -1,8 +1,18 @@
-STATUS: current item: none (release final; budget ends 14:20Z) | started 2026-12-20T13:15Z | next: none: everything left is listed under Not done | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
+STATUS: FINAL (budget reached 2026-12-20T14:20Z): release = branch bringup HEAD; model code identical to 93a9d6a3af0 (later commits: REPORT, reference helpers, a test option) | current item: none | next: none (see Not done) | decode DRAM util (b1, 32K): 0.683 at 5.567 ms/step (floor 3.802 ms, KV sequence-sharded; final_speed 03:30Z; target 0.40)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
 Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.json).
+
+**Release version and where each number comes from.** The branch `bringup` (local, never pushed) is the release; its
+model code is identical to 93a9d6a3af0. That commit passed the served check with no env flags (rc_release: bench, 32K and
+128K prompts, 22 API tests 12/22 with the waived class only, GPQA-10 10/10) and the resume check (resume_rel2). Its
+accuracy is within the bounds. No unfinished work is on the branch: everything not done is opt-in by env or listed under
+Not done, so no separate branch was needed. Eval scores by version: GPQA-198 at 2458279b3ff; SWE-100 at ab3f596efeb (96)
+and 245c657479b (4); Terminal-Bench 4.1 at 44ac37d56ea (plus the PoC at 245c657479b); GPQA-10 at 93a9d6a3af0. Decode
+speed at 851c355ae5e and 4b59035cdcf (same decode code as the release). Prefill at 100095d274a (bf16 selection). The
+served table is at 93a9d6a3af0. All the long evals predate the SEL32 / AR_SEMS default flip (prefill-only;
+see section 4 and Known limits).
 
 ## Outcomes at the release config (93a9d6a3af0 and later REPORT-only commits; every default set)
 Release config: fused decode programs for every layer; MQA decode fused at B=1 and interim at B=16 (fused B=16 hung in
