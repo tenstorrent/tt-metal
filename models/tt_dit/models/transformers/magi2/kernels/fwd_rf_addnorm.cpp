@@ -80,7 +80,7 @@ void kernel_main() {
     const uint32_t gn = g0 + G <= W ? G : W - g0;
     uint8_t wx[G], wy[G];
     for (uint32_t i = 0; i < gn; ++i) {
-        const coord_t v = get_virtual_coord_from_worker_logical_coord((g0 + i) / GRID_Y, (g0 + i) % GRID_Y);
+        const auto v = get_virtual_coord_from_worker_logical_coord((g0 + i) / GRID_Y, (g0 + i) % GRID_Y);
         wx[i] = v.x;
         wy[i] = v.y;
     }
