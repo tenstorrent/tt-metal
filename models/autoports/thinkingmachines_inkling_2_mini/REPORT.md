@@ -1,4 +1,4 @@
-Current item: serve both B1 changes with API, speed, concurrency and cache checks | started 2026-12-20 14:01:57 UTC | next: HTTP teacher comparison on the evaluation configuration | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
+Current item: confirm concurrent outputs against the accepted serving sessions | started 2026-12-20 14:11:39 UTC | next: replay all 139 recorded HTTP turns on the evaluation defaults | latest B1 32768 DRAM utilization: 40.00% combined B1 at 0571feef093, 37.50% evaluation default at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -85,61 +85,62 @@ The TTI parameter suite uses 024254b3abed6b4e428c56d08ef9e5f17a483182 throughout
 | 70c002d4a37 | **22/22** | Compact K helpers, paired prompts, 128-token retention. 439.54 s. Host 6,037/8,656 (69.74%), full-device 2,611, filtered 8. No failures. |
 | 6fa2f94e6cf | **22/22** | Evaluation harness only. Same model, launcher and default arguments. 359.97 s. Host 6,029/8,657, full-device 2,620, filtered 8. No failures or waivers. |
 | 4b040c0134f | **22/22** | Evaluation control only. Same engine and defaults. 358.16 s. Host 6,009/8,637, full-device 2,620, filtered 8. No failures or waivers. |
+| c7d90386297 | **22/22** | B1 transfer probe enabled. 353.82 s. Host 6,024/8,648, full-device 2,616, filtered 8. No failures or waivers. |
 
 <details><summary>Results by API parameter and revision</summary>
 
 P = passed, F = failed. Each column covers one completed 22-case suite. Earlier attempts that failed before case discovery are listed above. The stand-in uses random weights.
 
-| Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 | 3d05333 | 70c002d | 6fa2f94 | 4b040c0 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `n[2]` | P | P | P | P | P | P | P | P | P | P | P |
-| `n[3]` | P | P | P | P | P | P | P | P | P | P | P |
-| `max_tokens[5]` | P | P | P | P | P | P | P | P | P | P | P |
-| `max_tokens[10]` | P | P | P | P | P | P | P | P | P | P | P |
-| `stop[stop_seq0]` | P | F | P | P | P | P | P | P | P | P | P |
-| `stop[stop_seq1]` | P | P | P | P | P | P | P | P | P | P | P |
-| `seed_reproducibility` | P | P | P | P | P | P | P | P | P | P | P |
-| `coherence_verbatim_echo` | F | F | P | P | P | P | P | P | P | P | P |
-| `non_uniform_seeding` | P | F | P | P | P | P | P | P | P | P | P |
-| `logprobs` | P | P | P | P | P | P | P | P | P | P | P |
-| `determinism_parameters[temperature-0.0]` | P | P | P | P | P | P | P | P | P | P | P |
-| `determinism_parameters[top_k-1]` | P | P | F | P | P | P | P | P | P | P | P |
-| `determinism_parameters[top_p-0.01]` | P | P | F | P | P | P | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-repeat_trap-messages0]` | P | P | F | P | P | P | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P | P |
-| `penalties[presence_penalty-1.2-semantic_repetition-messages2]` | P | P | F | P | P | P | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-repeat_trap-messages0]` | P | F | F | P | P | P | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P | P |
-| `penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | P | F | F | P | P | P | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-repeat_trap-messages0]` | F | F | F | P | P | P | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-natural_repetition-messages1]` | F | F | F | P | P | P | P | P | P | P | P |
-| `penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | F | F | F | P | P | P | P | P | P | P | P |
-| Passed | 18 | 14 | 11 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 |
+| Parameter | 9c0042d | 31fee0b | c80afc8 | a767dbb | 4b7a2a1 | 32a3c87 | 8a98e57 | 3d05333 | 70c002d | 6fa2f94 | 4b040c0 | c7d9038 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `n[2]` | P | P | P | P | P | P | P | P | P | P | P | P |
+| `n[3]` | P | P | P | P | P | P | P | P | P | P | P | P |
+| `max_tokens[5]` | P | P | P | P | P | P | P | P | P | P | P | P |
+| `max_tokens[10]` | P | P | P | P | P | P | P | P | P | P | P | P |
+| `stop[stop_seq0]` | P | F | P | P | P | P | P | P | P | P | P | P |
+| `stop[stop_seq1]` | P | P | P | P | P | P | P | P | P | P | P | P |
+| `seed_reproducibility` | P | P | P | P | P | P | P | P | P | P | P | P |
+| `coherence_verbatim_echo` | F | F | P | P | P | P | P | P | P | P | P | P |
+| `non_uniform_seeding` | P | F | P | P | P | P | P | P | P | P | P | P |
+| `logprobs` | P | P | P | P | P | P | P | P | P | P | P | P |
+| `determinism_parameters[temperature-0.0]` | P | P | P | P | P | P | P | P | P | P | P | P |
+| `determinism_parameters[top_k-1]` | P | P | F | P | P | P | P | P | P | P | P | P |
+| `determinism_parameters[top_p-0.01]` | P | P | F | P | P | P | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-repeat_trap-messages0]` | P | P | F | P | P | P | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P | P | P |
+| `penalties[presence_penalty-1.2-semantic_repetition-messages2]` | P | P | F | P | P | P | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-repeat_trap-messages0]` | P | F | F | P | P | P | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-natural_repetition-messages1]` | P | P | F | P | P | P | P | P | P | P | P | P |
+| `penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | P | F | F | P | P | P | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-repeat_trap-messages0]` | F | F | F | P | P | P | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-natural_repetition-messages1]` | F | F | F | P | P | P | P | P | P | P | P | P |
+| `penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | F | F | F | P | P | P | P | P | P | P | P | P |
+| Passed | 18 | 14 | 11 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 |
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 501 completed jobs through 2026-12-20 12:43:34 UTC. Total 44.0995 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 513 completed jobs through 2026-12-20 14:01:41 UTC. Total 45.3503 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 13:11:50 UTC
+## Run cost at 2026-12-20 14:11:39 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,403.4720 API-equivalent · 2,635,836,414 tokens
+$1,410.3988 API-equivalent · 2,649,803,295 tokens
 
-45.8220 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+46.8190 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2619981904 | 2599061682 | 0 | 4869791 | 2624851695 | 1401.7781 | 151.1103 |
+| gpt-6.3-astra | 2633929440 | 2612933694 | 0 | 4889136 | 2638818576 | 1408.7049 | 152.1073 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2630904600 | 2609700807 | 0 | 4931814 | 2635836414 | 1403.4720 | 45.8220 |
+| Total (elapsed) | 2644852136 | 2623572819 | 0 | 4951159 | 2649803295 | 1410.3988 | 46.8190 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1122832813 | 1114428831 | 0 | 1893926 | 1124726739 | 588.7604 | 45.8220 |
+| main | 1136780349 | 1128300843 | 0 | 1913271 | 1138693620 | 595.6872 | 46.8190 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -149,7 +150,7 @@ $1,403.4720 API-equivalent · 2,635,836,414 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2630904600 | 2609700807 | 0 | 4931814 | 2635836414 | 1403.4720 | 45.8220 |
+| Total (elapsed) | 2644852136 | 2623572819 | 0 | 4951159 | 2649803295 | 1410.3988 | 46.8190 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -631,8 +632,25 @@ $1,403.4720 API-equivalent · 2,635,836,414 tokens
 | score the ARC tails and verify each 128-position bucket | 656755 | 651963 | 0 | 1885 | 658640 | 0.3745 | 0.0839 |
 | measure ARC completion at low effort and 8192 output tokens | 817139 | 805325 | 0 | 1377 | 818516 | 0.4717 | 0.0135 |
 | run ARC low effort and stage the 2048-row expert transfer benchmark | 500630 | 497524 | 0 | 1349 | 501979 | 0.2778 | 0.1330 |
-| measure ARC completion and compare identical task manifests | 508048 | 506060 | 0 | 1052 | 509100 | 0.2604 | 0.3187 |
-| Total (elapsed) | 2630904600 | 2609700807 | 0 | 4931814 | 2635836414 | 1403.4720 | 45.8220 |
+| measure ARC completion and compare identical task manifests | 508048 | 506060 | 0 | 1052 | 509100 | 0.2604 | 0.3189 |
+| finish the paired ARC-2 comparison | 388076 | 386075 | 0 | 696 | 388772 | 0.1983 | 0.3360 |
+| compare separate W2 expert sums with FP32 on short, 32K and SWE | 526609 | 523547 | 0 | 914 | 527523 | 0.2705 | 0.0755 |
+| measure W2 timing and exactness across every decode width | 537056 | 534445 | 0 | 828 | 537884 | 0.2678 | 0.0671 |
+| time folded 2048-row gate and down transfers with the narrow control | 547952 | 545065 | 0 | 788 | 548740 | 0.2726 | 0.0087 |
+| measure all folded controls at 1024 and 2048 rows with both signs | 845396 | 838484 | 0 | 1294 | 846690 | 0.4424 | 0.0128 |
+| finish folded prompt controls and prepare B1 expert publication | 1354544 | 1344836 | 0 | 1450 | 1355994 | 0.6736 | 0.0216 |
+| verify partial prefill widths with 15-row slots | 310971 | 308898 | 0 | 643 | 311614 | 0.1659 | 0.0061 |
+| stage the sliding attention probe alongside the partial row checks | 630284 | 628000 | 0 | 814 | 631098 | 0.3020 | 0.0102 |
+| verify the single-token folded activation multicast | 477372 | 475187 | 0 | 451 | 477823 | 0.2256 | 0.0063 |
+| time all B1 activation exchanges on five visits | 1649484 | 1639991 | 0 | 1693 | 1651177 | 0.7997 | 0.0281 |
+| establish an explicit-flag 32K control for attention and expert traffic | 340889 | 339221 | 0 | 684 | 341573 | 0.1764 | 0.0078 |
+| measure control and integrate the compact folded unicast probe | 871344 | 866820 | 0 | 1395 | 872739 | 0.4387 | 0.0562 |
+| check sliding attention timing and exact restored rows | 1249766 | 1243775 | 0 | 1392 | 1251158 | 0.6011 | 0.0671 |
+| measure compact B1 unicast alone across all five widths | 1678560 | 1668979 | 0 | 2286 | 1680846 | 0.8357 | 0.0652 |
+| verify combined sliding and folded unicast in the 32K decoder | 382785 | 381344 | 0 | 541 | 383326 | 0.1857 | 0.0078 |
+| verify paired B1 transfers and prepare an opt-in HTTP comparison | 968972 | 965966 | 0 | 1085 | 970057 | 0.4538 | 0.0593 |
+| serve both B1 changes with API, speed, concurrency and cache checks | 1187476 | 1181379 | 0 | 2391 | 1189867 | 0.6170 | 0.1611 |
+| Total (elapsed) | 2644852136 | 2623572819 | 0 | 4951159 | 2649803295 | 1410.3988 | 46.8190 |
 
 <!-- /measured-costs -->
 
@@ -2943,3 +2961,20 @@ The e387119dc87 control passed all five widths, restored rows and every suffix w
 The public evaluation runs and primary sweep use the unchanged serving schedule. For a paired performance test enable the two transfer changes only on the one-row decoder bucket with `INKLING_B1_TRANSFER_PROBE=1`. Leave the launch defaults, multirow traces, prefill and all numeric choices unchanged. The observed 1.01 ms device opportunity predicts about 83 tokens/s at 128 and 68 at 32K if the host gap stays constant. No TTFT benefit expected. Estimated .05 h integration and .28 h to repeat the full TTI suite, 128/128, one-user cold lengths and the accepted sessions. Compare every output in the concurrency suite to the passing 70c002d4a37 generator and HTTP results. The full evaluation recipe and 1M measurements remain tied to the original default.
 
 **Combined device test.** 0571feef093. 14.7649 ms, 40.00% at B1 with 32K. Gain .9914 ms against 1.008 expected. Attention plus output fell to 4.651 ms and routing plus experts to 4.637 ms. At B1 with 128 cached, 12.3937 ms vs 12.386 predicted. Unchanged B16 32K within .04 ms at 85.9911 ms. 32K prefill 20.15654 s. All normal, restored, shared, complete-page and teacher-suffix word comparisons passed. Device time .0625 h. Additional HTTP switch prepared on c7d90386297, 162 host tests passed. Run the scheduled check with the probe enabled and the original 70c002d4a37 control directory.
+
+#### HTTP measurements at c7d90386297
+
+With `INKLING_B1_TRANSFER_PROBE=1`, the 128/128 rate rose from 76.55 to 83.02 tokens/s (+8.45%). The 32K rate rose from 63.58 to 67.96 (+6.89%). Expected 83 and 68. Both TTFT differences were within 2.1 ms. The 16-user rate fell 274.71 to 261.26 total (−4.90%) in this single burst. The multirow programs have the same schedule. Timing alone does not attribute the change. Compare subsequent controls against the selected evaluation build. No host decode fallback during these speed points.
+
+| Users | Input | TTFT s | Floor ms | Floor / TTFT | User t/s | Decode t/s | End-to-end t/s | Engine TTFT s | Engine ITL ms | Host steps | Preemptions |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 0.18807 | 54.796 | 29.14% | 83.02 | 83.02 | 73.44 | 0.15686 | 12.474 | 0/381 | 0.0 |
+| 16 | 128 | 1.23083 | — | — | 16.33 | 261.26 | 226.83 | 1.20787 | 61.492 | 0/127 | 0.0 |
+| 1 | 4096 | 2.33100 | 72.190 | 3.10% | 75.20 | 75.20 | 31.84 | 2.32713 | 13.317 | 0/127 | 0.0 |
+| 1 | 2048 | 1.16787 | 54.949 | 4.71% | 77.60 | 77.60 | 45.43 | 1.15561 | 13.077 | 0/127 | 0.0 |
+| 1 | 8192 | 4.72381 | 142.393 | 3.01% | 74.03 | 74.03 | 19.88 | 4.71671 | 13.551 | 0/127 | 0.0 |
+| 1 | 32768 | 20.29043 | 620.556 | 3.06% | 67.96 | 67.96 | 5.78 | 20.26885 | 14.843 | 0/127 | 0.0 |
+
+Host sampling covered 0/1016 steps (0.000%).
+
+**FUNCTIONAL** at 128/128. Decode 40.03% of 207.41 t/s, TTFT 7.98× 23.571 ms. FUNCTIONAL needs ≥20.74 t/s and ≤235.71 ms. COMPLETE needs ≥103.70 t/s and ≤47.14 ms. At 512 GB/s the 12.045 ms step reaches 41.63% of the bandwidth bound (5.015 ms). The first-token floor of 54.796 ms is 29.14% of observed TTFT.
