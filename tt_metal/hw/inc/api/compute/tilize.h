@@ -73,12 +73,42 @@ ALWI void tilize_init(uint32_t icb, uint32_t block, uint32_t ocb, uint32_t call_
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
           BroadcastType::NONE,
-          UnpackToDestEn>(icb)));
+          false /*unpack_to_dest*/>(icb)));
     // Quasar llk_pack packs through the buffer descriptor programmed by the last llk_pack_init, so
     // re-point the packer at ocb here; otherwise tilize_block writes into the previous output DFB.
     PACK((llk_pack_init(ocb)));
 #endif
 }
+
+#ifdef ARCH_QUASAR
+// clang-format off
+/**
+ * Initializes tilize straight into DEST (unpack to dest). Quasar only, 32x32 tiles.
+ *
+ * The DFB icb must be an unpack-to-dest operand. Pair with tilize_to_dest_block, inside tile_regs_borrow and
+ * tile_regs_return; tilize_block is the SrcA version.
+ *
+ * | Param Type | Name                | Description                              | Type     | Valid Range | Required |
+ * |----------- |---------------------|------------------------------------------|----------|-------------|----------|
+ * | Template   | is_fp32_dest_acc_en | Dest is 32-bit (fp32 accumulation)       | bool     | true/false  | False    |
+ * | Function   | icb                 | Input circular buffer identifier         | uint32_t | 0 to 31     | True     |
+ * | Function   | block               | Tiles in a row of the input              | uint32_t | > 0         | True     |
+ * | Function   | ocb                 | Output circular buffer identifier        | uint32_t | 0 to 31     | True     |
+ */
+// clang-format on
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, bool unpack_to_dest = UnpackToDestEn>
+ALWI void tilize_to_dest_init(uint32_t icb, uint32_t block, uint32_t ocb) {
+    // Without the kernel's unpack-to-dest setting, tile_regs_borrow does nothing and the unpacker has no loan.
+    static_assert(unpack_to_dest, "tilize_to_dest_init needs an unpack-to-dest operand");
+    UNPACK((llk_unpack_tilize_to_dest_init(icb, block)));
+    MATH((llk_math_eltwise_unary_datacopy_init<
+          DataCopyType::A2D,
+          is_fp32_dest_acc_en,
+          BroadcastType::NONE,
+          true /*unpack_to_dest*/>(icb)));
+    PACK((llk_pack_init(ocb)));
+}
+#endif  // ARCH_QUASAR
 
 #if (defined(REDUCE_OP) and defined(REDUCE_DIM)) or defined(__DOXYGEN__)
 // clang-format off
@@ -160,35 +190,25 @@ ALWI void tilize_init_short_with_dt(uint32_t old_icb, uint32_t new_icb, uint32_t
  * | Function   | input_tile_index    | Index of the input tile in the icb       | uint32_t | >= 0        | False    |
  * | Function   | output_tile_index   | Index of the output tile in the ocb      | uint32_t | >= 0        | False    |
  *
- * Quasar: is_fp32_dest_acc_en must equal DST_ACCUM_MODE, the Dest width the kernel is built with (a static_assert
- * fails the build otherwise). DEST is taken in chunks of tiles, up to the section capacity, instead of one tile per
- * section; the output order does not depend on the chunking.
+ * Quasar: is_fp32_dest_acc_en must equal DST_ACCUM_MODE. Math and pack take one DEST section per chunk of tiles.
  */
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tilize_block(
     uint32_t icb, uint32_t block, uint32_t ocb, uint32_t input_tile_index = 0, uint32_t output_tile_index = 0) {
 #ifdef ARCH_QUASAR
-    // One DEST section per chunk of tiles, up to the section capacity, not one per tile. Math and pack walk the chunk
-    // at DEST tiles 0 .. chunk - 1, and pack writes tile i of the chunk to output tile t + i + output_tile_index, so
-    // the output order does not depend on the chunking. The capacity is that of 32x32 tiles, which no other tile
-    // shape exceeds. The unpacker takes the same chunks (one Dest loan per chunk under UnpackToDestEn; a full
-    // chunk is one unpack MOP run, a shorter last chunk issues its tiles directly), so the three threads pair section
-    // for section. The capacity follows the Dest width the kernel is built with (DST_ACCUM_MODE), not the template
-    // argument. Quasar cannot change the Dest width inside a kernel (set_fp32_dest_acc is not available), so the
-    // argument must be the width the kernel was built with: the section offset in math and pack follows the argument,
-    // the tile addressing follows the programmed width.
+    // The Dest width cannot change inside a Quasar kernel, so the template argument must be the built one.
     static_assert(
         is_fp32_dest_acc_en == DST_ACCUM_MODE,
         "tilize_block on Quasar: is_fp32_dest_acc_en must equal DST_ACCUM_MODE (the kernel's Dest width)");
+    // A DEST section holds this many 32x32 tiles, the most of any tile shape.
     constexpr uint32_t chunk_tiles = get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>();
-    if constexpr (!UnpackToDestEn) {
-        UNPACK((llk_unpack_tilize_block(icb, block, input_tile_index)));
-    }
+    constexpr bool datacopy_to_dest = false;  // SrcA tilize; tilize_to_dest_block is the unpack-to-dest one
 #else
     constexpr uint32_t chunk_tiles = 1;
-    UNPACK((llk_unpack_tilize_block(icb, block, input_tile_index)));
+    constexpr bool datacopy_to_dest = UnpackToDestEn;
 #endif
+    UNPACK((llk_unpack_tilize_block(icb, block, input_tile_index)));
 
     for (uint32_t t = 0; t < block; t += chunk_tiles) {
         const uint32_t chunk = (block - t < chunk_tiles) ? block - t : chunk_tiles;
@@ -197,25 +217,12 @@ ALWI void tilize_block(
         MATH((llk_math_wait_for_dest_available()));
         PACK((llk_packer_wait_for_math_done()));
 
-#ifdef ARCH_QUASAR
-        // Unpack-to-dest: MATH lends the section and the unpacker tilizes the chunk straight into it: one MOP run for a
-        // full chunk, directly issued tiles for a shorter last chunk.
-        if constexpr (UnpackToDestEn) {
-            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-            UNPACK((llk_unpack_tilize_block(icb, block, input_tile_index, chunk, t /*chunk_first_tile*/)));
-            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-        }
-#else
-        MATH((tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>()));
-        MATH((tile_regs_return<DstClient::MATH, DstClient::UNPACK>()));
-#endif
-
         for (uint32_t i = 0; i < chunk; i++) {
             MATH((llk_math_eltwise_unary_datacopy<
                   DataCopyType::A2D,
                   is_fp32_dest_acc_en,
                   BroadcastType::NONE,
-                  UnpackToDestEn>(i /*dst index*/, icb)));
+                  datacopy_to_dest>(i /*dst index*/, icb)));
 #ifndef ARCH_QUASAR
             PACK((llk_pack<is_fp32_dest_acc_en, true, PackMode::Default>(
                 i /*tile index*/, ocb, t + i + output_tile_index)));
@@ -228,6 +235,29 @@ ALWI void tilize_block(
         PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
     }
 }
+
+#ifdef ARCH_QUASAR
+// clang-format off
+/**
+ * Tilizes num_tiles tiles of a row straight into DEST tiles 0 .. num_tiles - 1. Quasar only.
+ *
+ * Unpack only. Call it between tile_regs_borrow and tile_regs_return, after tile_regs_acquire, then
+ * tile_regs_commit, tile_regs_wait, pack_tile<true>, tile_regs_release. One chunk per DEST section.
+ *
+ * | Param Type | Name             | Description                                  | Type     | Valid Range              | Required |
+ * |----------- |------------------|----------------------------------------------|----------|--------------------------|----------|
+ * | Function   | icb              | Input circular buffer identifier             | uint32_t | 0 to 31                  | True     |
+ * | Function   | block            | Tiles in a row; the one given to the init    | uint32_t | > 0                      | True     |
+ * | Function   | input_tile_index | First tile to unpack                         | uint32_t | >= 0                     | True     |
+ * | Function   | num_tiles        | Tiles to unpack, within one row              | uint32_t | 1 to the DEST section    | True     |
+ */
+// clang-format on
+template <bool unpack_to_dest = UnpackToDestEn>
+ALWI void tilize_to_dest_block(uint32_t icb, uint32_t block, uint32_t input_tile_index, uint32_t num_tiles) {
+    static_assert(unpack_to_dest, "tilize_to_dest_block needs an unpack-to-dest operand");
+    UNPACK((llk_unpack_tilize_to_dest(icb, block, input_tile_index, num_tiles)));
+}
+#endif  // ARCH_QUASAR
 
 // clang-format off
 /**

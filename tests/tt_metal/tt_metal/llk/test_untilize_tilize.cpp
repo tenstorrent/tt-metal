@@ -1221,13 +1221,17 @@ static void run_quasar_tilize_untilize_test(
         .enable_32_bit_dest = fp32_dest_acc_en,
         .double_buffer_dest = !dst_full_sync_en,
     };
+    // The tilize kernels call tilize_to_dest_* instead of tilize_* when this is defined.
+    KernelSpec::CompilerOptions::Defines compute_defines;
     if (unpack_to_dest) {
         compute_hw_config.unpack_modes = {{INPUT_DFB, tt::tt_metal::UnpackMode::UnpackToDest}};
+        compute_defines.emplace("TILIZE_TO_DEST", "1");
     }
     KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = compute_kernel,
         .num_threads = 1,
+        .compiler_options = {.defines = compute_defines},
         .dfb_bindings =
             {{
                  .dfb_spec_name = INPUT_DFB,

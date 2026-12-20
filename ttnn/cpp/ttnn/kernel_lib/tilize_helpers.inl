@@ -137,7 +137,15 @@ ALWI void tilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks, std::optio
                 fast_tilize_init(input_dfb, block_width_tiles, output_dfb);
             }
         } else {
-            tilize_init(input_dfb, block_width_tiles, output_dfb);
+#ifdef ARCH_QUASAR
+            // The kernel-wide unpack-to-dest flag selects the Quasar tilize path.
+            if constexpr (UnpackToDestEn) {
+                tilize_to_dest_init(input_dfb, block_width_tiles, output_dfb);
+            } else
+#endif
+            {
+                tilize_init(input_dfb, block_width_tiles, output_dfb);
+            }
         }
     }
 
@@ -182,7 +190,29 @@ ALWI void tilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks, std::optio
         if constexpr (use_fast) {
             fast_tilize_block(input_dfb, block_width_tiles, output_dfb);
         } else {
-            tilize_block(input_dfb, block_width_tiles, output_dfb);
+#ifdef ARCH_QUASAR
+            if constexpr (UnpackToDestEn) {
+                // One DEST section per chunk; the loan is explicit.
+                constexpr uint32_t chunk_tiles = ckernel::trisc::
+                    get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
+                for (uint32_t t = 0; t < block_width_tiles; t += chunk_tiles) {
+                    const uint32_t chunk = (block_width_tiles - t < chunk_tiles) ? block_width_tiles - t : chunk_tiles;
+                    tile_regs_acquire();
+                    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+                    tilize_to_dest_block(input_dfb, block_width_tiles, t, chunk);
+                    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < chunk; i++) {
+                        pack_tile<true>(i, output_dfb, t + i);
+                    }
+                    tile_regs_release();
+                }
+            } else
+#endif
+            {
+                tilize_block(input_dfb, block_width_tiles, output_dfb);
+            }
         }
 
         out_dfb.push_back(block_width_tiles);
