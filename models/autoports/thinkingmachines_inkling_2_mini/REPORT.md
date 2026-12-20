@@ -20,7 +20,7 @@ The long evaluations use **70c002d4a37**. The final implementation **c7d90386297
 | Decode | At 32,768 cached tokens B1/B16 took **15.7504/86.0277 ms**. Floors 5.9058/28.0749 ms, **37.50/32.63%**. At 4,096 the times were 14.2343/64.7767 ms. | [Full sweep](PROFILE.md). Last legal row 67.9002/912.4612 ms. [Earlier comparison](#integrated-comparison-at-778fb43be3b). |
 | Prefill | At 4,096 and 32,768, 2.31914/20.16458 s and 2.89/3.05% useful FPU. 128-row prompts took .16141 s (1.22%) in the same sweep. | [1M in 2,555.61 s at 4.14%](PROFILE.md). [All widths](#full-pool-under-the-64-row-policy-at-78d00c654d0). 32K adapter prefill 20.282 s. |
 | HTTP | **76.55 tokens/s** at 128/128, TTFT .18992 s, FUNCTIONAL. B16 274.71 total tokens/s. B1 4K and 32K TTFT 2.334 and 20.288 s. | [All 2,291 steps](#full-http-sweep-at-70c002d4a37) used device sampling. [22/22 API cases passed](#api-parameter-checks). All three TTFT targets remain open. |
-| FP32 | Short, 32K, 131K and [512K](#served-adapter-at-512k) reasoning top-1 was 100/97.25/98.39/98.62% over 436 matched targets. Mean KL .000353/.002988/.002244/.002112 and p95 .000350/.010572/.009349/.010145. | [Adapter comparison](#six-fixture-adapter-comparison-at-70c002d4a37). **32K missed 98% agreement by four positions**. Long KL remains above short. SWE written top-1 at 10K and 32K was 99.80/99.61%. All seven resumed sessions were exact. |
+| FP32 | Short, 32K, 131K and [512K](#served-adapter-at-512k) reasoning top-1 was 100/97.25/98.39/98.62% over 436 matched targets. Mean KL .000353/.002988/.002244/.002112 and p95 .000350/.010572/.009349/.010145. | [Adapter comparison](#six-fixture-adapter-comparison-at-70c002d4a37). **32K missed 98% agreement by four positions**. Long KL remains above short. [HTTP SWE written top-1](#complete-http-accuracy-result) at 10K and 32K was 99.80/99.61%. All seven resumed sessions were exact. |
 | Evaluations | [SWE-100](#swe-100-audited-at-70c002d4a37) raw 81, audited **55/100** (45.24–64.39%) vs 79.2%. One ungraded timeout retained as a failure. [SWE-short](#swe-short-at-70c002d4a37) raw 2/2, audited **0/2** (Wilson 95% 0–65.76%) vs 79.2%. Both agents used external solutions. [Terminal subset](#terminal-bench-21-subset-at-70c002d4a37) **7/9** (77.78%, Wilson 95% 45.26–93.68%) vs 71.6%. | GPQA anonymous dataset access denied (401). No retry. The full Terminal set includes restricted tasks. |
 
 ## Evaluation summary
@@ -142,28 +142,28 @@ P = passed, F = failed. Each column covers one completed 22-case suite. Earlier 
 
 </details>
 
-[Device job ledger](DEVICE_RUNS.md) · 514 completed jobs through 2026-12-20 14:16:48 UTC. Total 45.5975 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 515 completed jobs through 2026-12-20 14:48:49 UTC. Total 46.1263 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 14:18:40 UTC
+## Run cost at 2026-12-20 14:49:27 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,411.5163 API-equivalent · 2,652,066,188 tokens
+$1,413.3470 API-equivalent · 2,655,787,779 tokens
 
-46.9360 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+47.4491 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2636189113 | 2615182203 | 0 | 4892356 | 2641081469 | 1409.8224 | 152.2244 |
+| gpt-6.3-astra | 2639904461 | 2618885070 | 0 | 4898599 | 2644803060 | 1411.6531 | 152.7375 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2647111809 | 2625821328 | 0 | 4954379 | 2652066188 | 1411.5163 | 46.9360 |
+| Total (elapsed) | 2650827157 | 2629524195 | 0 | 4960622 | 2655787779 | 1413.3470 | 47.4491 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1139040022 | 1130549352 | 0 | 1916491 | 1140956513 | 596.8047 | 46.9360 |
+| main | 1142755370 | 1134252219 | 0 | 1922734 | 1144678104 | 598.6355 | 47.4491 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -173,7 +173,7 @@ $1,411.5163 API-equivalent · 2,652,066,188 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2647111809 | 2625821328 | 0 | 4954379 | 2652066188 | 1411.5163 | 46.9360 |
+| Total (elapsed) | 2650827157 | 2629524195 | 0 | 4960622 | 2655787779 | 1413.3470 | 47.4491 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -674,8 +674,11 @@ $1,411.5163 API-equivalent · 2,652,066,188 tokens
 | verify paired B1 transfers and prepare an opt-in HTTP comparison | 968972 | 965966 | 0 | 1085 | 970057 | 0.4538 | 0.0593 |
 | serve both B1 changes with API, speed, concurrency and cache checks | 1187476 | 1181379 | 0 | 2391 | 1189867 | 0.6170 | 0.1613 |
 | confirm concurrent outputs against the accepted serving sessions | 605316 | 603586 | 0 | 757 | 606073 | 0.2856 | 0.0907 |
-| replay 139 recorded SWE replies through the HTTP teacher with evaluation defaults | 1654357 | 1644923 | 0 | 2463 | 1656820 | 0.8320 | 0.0261 |
-| Total (elapsed) | 2647111809 | 2625821328 | 0 | 4954379 | 2652066188 | 1411.5163 | 46.9360 |
+| replay 139 recorded SWE replies through the HTTP teacher with evaluation defaults | 1654357 | 1644923 | 0 | 2463 | 1656820 | 0.8320 | 0.0263 |
+| audit the HTTP trajectory and consolidate scored comparisons | 1720262 | 1714058 | 0 | 3535 | 1723797 | 0.8767 | 0.2021 |
+| replay the SWE trajectory and prepare direct ARC completion controls | 1548318 | 1543171 | 0 | 2364 | 1550682 | 0.7530 | 0.3032 |
+| measure direct ARC on both fixed task lists and audit the complete HTTP replay | 446768 | 445638 | 0 | 344 | 447112 | 0.2011 | 0.0075 |
+| Total (elapsed) | 2650827157 | 2629524195 | 0 | 4960622 | 2655787779 | 1413.3470 | 47.4491 |
 
 <!-- /measured-costs -->
 
@@ -3017,3 +3020,17 @@ Run c7d90386297 with the transfer probe off. Replay every recorded turn from the
 Both high and low efforts timed out on all 24 ARC-2 prompts at their output limits. The [serving template](serving/template.py) can start directly in visible text for non-tool requests. Test that interface with the same tasks and grader, without prescribing any answer content or editing the returned text. Use the TTI direct continuation settings, temperature 1 and unrestricted sampling as before, 2,048 output tokens. This exceeds the longest compact target JSON containing both attempts (1,597 tokens). This control can distinguish inability to finish reasoning within the cap from an incorrect or malformed final grid. It is a different recipe and must stay separate from the reported card comparisons. Run ARC-2 first, then ARC-1 if the remaining time supports both predeclared samples. Estimate .05 h preparation, .15 h for startup and TTI, roughly .03 h per sample for 500 tokens per answer and up to .10 h per sample at the cap.
 
 The HTTP replay completed after 1,903.7 s (.529 h) including startup and all API checks. All 139 turns and all 58,152 positions returned. The server exited normally. Start both direct completion samples on 67f1856b425 with the unchanged evaluation defaults and full API preflight. Driver and control preparation .023 h. 163 guarded host checks passed.
+
+#### Complete HTTP accuracy result
+
+[Replay](tests/http_replay.py) on c7d90386297, default B1. In the diagnostic server a custom processor records full-vocabulary scores and supplies the recorded continuation. All 58,013/58,013 decode steps were host sampled by design, plus 139 first tokens. The 6,482,810 prompt positions split into 6,368,512 cached and 114,298 computed. Cache reuse rose by 56,192 positions over 8a98e57bd17, cutting computed positions 32.96%. All reply token sequences, lengths and positions were verified, including the last input of length 68,856. The [case matrix](#api-parameter-checks) matches both independent TTI reports on this commit. The added processor changes sampling behavior and therefore this replay is excluded from production throughput.
+
+Against the **earlier TT server** at 8a98e57bd17, top-1 57,623/58,152 (99.09%), mean KL .001301, p95 .006445. This comparison measures the effect of changed arithmetic over identical prefixes. The dedicated [CPU comparison](tests/http_accuracy.py) covers 1,091 model-written positions with the established FP32 goldens. No difference in any of the 218,263,278 FP32 words between recorded HTTP and offline adapter logits. [All per-position buckets](#six-fixture-adapter-comparison-at-70c002d4a37) match.
+
+| HTTP prompt tokens | Model-written top-1 vs FP32 | Mean KL | p95 KL |
+|---:|---:|---:|---:|
+| 1,000 | 67/67 (100%) | .0000010113 | .0000031183 |
+| 10,371 | 511/512 (99.80%) | .000101284 | .000393613 |
+| 33,611 | 510/512 (99.61%) | .000282769 | .001266720 |
+
+Preparation, checking every causal index and scoring took .025 h including partial triage. Independent tests check the corresponding full synthetic 32K continuation. These SWE results do not replace that failing reasoning-text comparison.
