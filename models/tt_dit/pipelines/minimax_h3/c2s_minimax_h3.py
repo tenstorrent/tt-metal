@@ -5,7 +5,7 @@
 """C2S for HyperFlow-Flash (`MINIMAX_H3_FLASH_C2S`): the first forwards run on a spatially coarse latent grid,
 then the latent returns to the full grid with the high band of the start noise restored.
 
-The coarse grid holds the low spatial frequencies of the full one in an orthonormal real Fourier basis, so the
+The coarse grid holds the low spatial frequencies of the full one in an orthonormal cosine (DCT-II) basis, so the
 start noise is unit-variance noise there and a clean latent comes out `ratio` times larger (`ratio` is the full
 height over the coarse height). A full-grid state at sigma `s` then reads on the coarse grid as a state at sigma
 `s / (ratio - (ratio - 1) * s)` times a gain: the coarse forwards run on those sigmas at both ends of each step,
@@ -77,29 +77,36 @@ def coarse_window(scheduler: MiniMaxH3Scheduler, steps: int, ratio: float) -> Mi
     return part
 
 
-def fourier_resize(latents: torch.Tensor, height: int, width: int) -> torch.Tensor:
-    """`latents` on a `height` x `width` grid (last two axes; even sizes): its orthonormal real Fourier
-    coordinates cropped or zero-extended, one axis at a time. The cosine at the smaller grid's highest frequency
-    is kept, scaled so that white unit-variance noise stays white and unit-variance when cropped."""
+def _cosine_basis(size: int) -> torch.Tensor:
+    """The orthonormal DCT-II basis of a `size`-point axis, `[frequency, point]`, sampled at the point centres."""
+    frequency = torch.arange(size, dtype=torch.float64)[:, None]
+    point = torch.arange(size, dtype=torch.float64)[None, :] + 0.5
+    basis = torch.cos(math.pi * frequency * point / size) * math.sqrt(2.0 / size)
+    basis[0] /= math.sqrt(2.0)
+    return basis
+
+
+def cosine_resize(latents: torch.Tensor, height: int, width: int) -> torch.Tensor:
+    """`latents` on a `height` x `width` grid (last two axes): its orthonormal cosine coordinates cropped or
+    zero-extended, one axis at a time. White unit-variance noise stays white and unit-variance when cropped.
+
+    A cosine grid puts both grids' samples at the pixel centres, as the coarse pictures are resized, and mirrors at the
+    edges: a real Fourier grid lines its samples up at the left and top edges and wraps the right edge onto the left,
+    which moved the right edge of a C2S clip by 2 px in its first frames.
+    """
     out = latents.to(torch.float64)
     for dim, target in ((-2, height), (-1, width)):
         source = out.shape[dim]
-        if target == source:
-            continue
-        if min(source, target) <= 0 or source % 2 or target % 2:
-            raise ValueError(f"fourier_resize takes even sizes, got {source} to {target}")
-        spectrum = torch.fft.rfft(out, dim=dim, norm="ortho").movedim(dim, -1)
-        edge = min(source, target) // 2
-        resized = spectrum.new_zeros((*spectrum.shape[:-1], target // 2 + 1))
-        resized[..., :edge] = spectrum[..., :edge]
-        resized[..., edge] = spectrum[..., edge].real * (2.0 if target < source else 0.5) ** 0.5
-        out = torch.fft.irfft(resized.movedim(-1, dim), n=target, dim=dim, norm="ortho")
+        if target != source:
+            keep = min(source, target)
+            resize = _cosine_basis(target)[:keep].T @ _cosine_basis(source)[:keep]
+            out = (out.movedim(dim, -1) @ resize.T).movedim(-1, dim)
     return out.to(latents.dtype)
 
 
 def _resize_rows(rows, num_latent_frames, source, target, channels, patch_size) -> torch.Tensor:
     latents = unpatchify_video_tokens(rows, num_latent_frames, *source, channels, patch_size)
-    return patchify_video_latents(fourier_resize(latents, *target), patch_size)
+    return patchify_video_latents(cosine_resize(latents, *target), patch_size)
 
 
 def c2s_noise_rows(

@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only gate for C2S on HyperFlow-Flash (`MINIMAX_H3_FLASH_C2S`): the key, the coarse grid and its sigmas,
-the Fourier resize, the return to the full grid, what the coarse stage and the full-grid stage of a Flash request
+the cosine resize, the return to the full grid, what the coarse stage and the full-grid stage of a Flash request
 are given, and which requests run it."""
 
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -26,7 +27,7 @@ from ....pipelines.minimax_h3.c2s_minimax_h3 import (
     coarse_sigmas,
     coarse_size,
     coarse_window,
-    fourier_resize,
+    cosine_resize,
     local_block_mask,
     local_device_tensors,
     local_mask_key,
@@ -64,7 +65,7 @@ def _noise(shape, seed, dtype=torch.float64):
 
 def _high_band(latents, full=(HEIGHT, WIDTH), low=LOW):
     """What of `latents` on the `full` grid the `low` grid does not hold."""
-    return latents - fourier_resize(fourier_resize(latents, *low), *full)
+    return latents - cosine_resize(cosine_resize(latents, *low), *full)
 
 
 def _video_scheduler():
@@ -81,7 +82,7 @@ def _video_scheduler():
         ((HEIGHT, WIDTH), LOW),
         ((46, 84), None),  # a side that is no multiple of 3
         ((48, 82), None),
-        ((6, 9), None),  # an odd side: the resize takes even grids
+        ((6, 9), None),  # an odd side: a full grid holds whole 2 x 2 patches
         ((9, 12), None),
     ],
 )
@@ -100,23 +101,36 @@ def test_coarse_sigmas_are_the_full_grids_states_as_the_coarse_grid_holds_them()
     assert torch.allclose(RATIO * low / (1.0 + (RATIO - 1.0) * low), sigmas, rtol=0.0, atol=1e-12)
 
 
-def test_the_resize_keeps_noise_white_and_splits_it_into_two_bands(expect_error):
+def test_the_resize_keeps_noise_white_and_splits_it_into_two_bands():
     noise = _noise((256, 48, 84), 543)
-    coarse = fourier_resize(noise, 32, 56)
-    projected = fourier_resize(coarse, 48, 84)
+    coarse = cosine_resize(noise, 32, 56)
+    projected = cosine_resize(coarse, 48, 84)
     high = noise - projected
 
     # Unit-variance noise on the coarse grid, and nothing lost on the way up and down again.
     assert coarse.shape == (256, 32, 56) and abs(float(coarse.var()) - 1.0) < 0.01
-    assert torch.allclose(fourier_resize(projected, 32, 56), coarse, rtol=0.0, atol=1e-10)
+    assert torch.allclose(cosine_resize(projected, 32, 56), coarse, rtol=0.0, atol=1e-10)
     # What the coarse grid does not hold is at right angles to what it holds, and has the rest of the variance.
     assert abs(float((projected * high).sum())) < 1e-6
     assert abs(float(high.var()) - (1.0 - 4.0 / 9.0)) < 0.01
 
-    assert torch.equal(fourier_resize(noise, 48, 84), noise)
-    assert fourier_resize(noise.float(), 32, 56).dtype == torch.float32
-    with expect_error(ValueError, "even"):
-        fourier_resize(noise, 31, 56)
+    assert torch.equal(cosine_resize(noise, 48, 84), noise)
+    assert cosine_resize(noise.float(), 32, 56).dtype == torch.float32
+
+
+def test_a_picture_sampled_at_pixel_centres_comes_back_in_place_on_the_full_grid():
+    """The coarse pictures are resized centre to centre, so the coarse grid's samples sit at the full grid's
+    `1.5 j + 0.25`: the resize must bring them back there, both edges included (a Fourier grid, aligned at 0 and
+    wrapping the right edge onto the left, moved the right edge of a C2S clip by 2 px)."""
+
+    def picture(height, width):
+        y = (torch.arange(height, dtype=torch.float64)[:, None] + 0.5) / height
+        x = (torch.arange(width, dtype=torch.float64)[None, :] + 0.5) / width
+        return 1.0 + x + torch.cos(math.pi * y) * torch.cos(3.0 * math.pi * x)
+
+    # Smooth but not a cosine of the grid: what the coarse grid misses is its high band only, near zero.
+    up = RATIO * cosine_resize(picture(32, 56), 48, 84)
+    assert (up - picture(48, 84)).abs().max() < 0.01
 
 
 def test_the_coarse_noise_rows_are_the_requests_noise_resized():
@@ -127,7 +141,7 @@ def test_the_coarse_noise_rows_are_the_requests_noise_resized():
     assert torch.equal(c2s_noise_rows(rows, FRAMES, HEIGHT, WIDTH, CHANNELS, PATCH, HEIGHT, WIDTH), rows)
     low = c2s_noise_rows(rows, *SHAPE)
     assert low.dtype == rows.dtype and low.shape == (FRAMES * (LOW[0] // 2) * (LOW[1] // 2), CHANNELS * 4)
-    assert torch.equal(low, patchify_video_latents(fourier_resize(noise, *LOW), PATCH))
+    assert torch.equal(low, patchify_video_latents(cosine_resize(noise, *LOW), PATCH))
     assert torch.equal(rows, kept)
 
 
@@ -137,7 +151,7 @@ def test_the_return_puts_the_coarse_clean_part_under_the_requests_noise_in_every
     noise = _noise((1, CHANNELS, FRAMES, HEIGHT, WIDTH), 5)
     clean = _noise((1, CHANNELS, FRAMES, *LOW), 6)
     # What the coarse forwards leave: a coarse-grid state at the coarse sigma, under the request's noise there.
-    low = (1.0 - low_sigma) * clean + low_sigma * fourier_resize(noise, *LOW)
+    low = (1.0 - low_sigma) * clean + low_sigma * cosine_resize(noise, *LOW)
     low_rows, noise_rows = patchify_video_latents(low, PATCH), patchify_video_latents(noise, PATCH)
     kept = low_rows.clone(), noise_rows.clone()
 
@@ -146,13 +160,13 @@ def test_the_return_puts_the_coarse_clean_part_under_the_requests_noise_in_every
 
     assert torch.equal(low_rows, kept[0]) and torch.equal(noise_rows, kept[1])
     # A full-grid state at `sigma`: the clean part at the full grid's scale, under the request's own noise.
-    expected = (1.0 - sigma) * RATIO * fourier_resize(clean, HEIGHT, WIDTH) + sigma * noise
+    expected = (1.0 - sigma) * RATIO * cosine_resize(clean, HEIGHT, WIDTH) + sigma * noise
     assert rows.dtype == torch.float64 and torch.allclose(out, expected, rtol=0.0, atol=1e-10)
     # Above the coarse grid's band it is the start noise alone; on the coarse grid, the state the forwards left.
     assert float(_high_band(noise).abs().max()) > 0.1
     assert torch.allclose(_high_band(out), sigma * _high_band(noise), rtol=0.0, atol=1e-10)
     gain = RATIO - (RATIO - 1.0) * sigma
-    assert torch.allclose(fourier_resize(out, *LOW), gain * low, rtol=0.0, atol=1e-10)
+    assert torch.allclose(cosine_resize(out, *LOW), gain * low, rtol=0.0, atol=1e-10)
 
     assert c2s_restore_rows(low_rows, noise_rows.float(), sigma, *SHAPE).dtype == torch.float32
 
