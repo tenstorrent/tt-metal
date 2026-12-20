@@ -1,4 +1,4 @@
-Current item: make the long-context rank and KL audit reproducible and test it | started 2026-12-20 15:18:24 UTC | next: verify scope, device ledger, measured floors and final cost | latest B1 32768 DRAM utilization: 37.45% default repeat at 67f1856b425, 37.50% full sweep, 40.00% optional B1
+Current item: verify the final tables, floor arithmetic, branch limits and costs | started 2026-12-20 15:19:48 UTC | next: close the 48 hour run | latest B1 32768 DRAM utilization: 37.45% default repeat at 67f1856b425, 37.50% full sweep, 40.00% optional B1
 
 # Inkling 2 Mini on QB2
 
@@ -13,7 +13,7 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 ## Results for the serving configuration
 
-The long evaluation and main speed sweep used **70c002d4a37**. The final implementation **c7d90386297** keeps that serving configuration by default. The [B1 transfer test](#http-measurements-at-c7d90386297) is opt-in. The default settings are in [configuration.py](tt/configuration.py) and [the launcher](serving/launch.py). The clock rate used for the FPU calculations is 1,350 MHz. The useful DRAM floor charges the distinct weight and KV bytes required per chip at 512 GB/s. The [initial 50.30% result](DEVELOPMENT.md#real-32k-target-reached) opened the long-evaluation window at 20:33 UTC on 18 December. The selected build spends additional time correcting numerical error. The 50% goal remains open on the selected build.
+The long evaluation and main speed sweep used **70c002d4a37**. The final implementation **c7d90386297** keeps that serving configuration by default. The [B1 transfer test](#http-measurements-at-c7d90386297) is opt-in. The default settings are in [configuration.py](tt/configuration.py) and [the launcher](serving/launch.py). The clock rate used for the FPU calculations is 1,350 MHz. The useful DRAM floor charges the distinct weight and KV bytes required per chip at 512 GB/s. The [initial 50.30% result](DEVELOPMENT.md#real-32k-target-reached) opened the long-evaluation window at 20:33 UTC on 18 December. The selected build spends additional time correcting numerical error. The 50% goal remains open on the selected build. The [final repeat](#default-repeat-at-67f1856b425) reproduced the evaluated 32K logits exactly at 37.45% utilization. See the [rank and KL audit](#rank-changes-at-long-positions) for where this path still differs from FP32.
 
 | Outcome | Measurement | Evidence and limits |
 |---|---|---|
@@ -147,24 +147,24 @@ P = passed, F = failed. Each column covers one revision that completed the 22-ca
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-20 15:18:24 UTC
+## Run cost at 2026-12-20 15:19:48 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$1,417.7269 API-equivalent · 2,664,018,671 tokens
+$1,418.0601 API-equivalent · 2,664,453,337 tokens
 
-47.9316 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+47.9549 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2648121833 | 2627029803 | 0 | 4912119 | 2653033952 | 1416.0329 | 153.2199 |
+| gpt-6.3-astra | 2648553558 | 2627455876 | 0 | 4915060 | 2653468618 | 1416.3662 | 153.2432 |
 | gpt-6.2-sol | 7801327 | 7589914 | 0 | 46673 | 7848000 | 1.6485 | 0.5996 |
 | gpt-6-luna | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
-| Total (elapsed) | 2659044529 | 2637668928 | 0 | 4974142 | 2664018671 | 1417.7269 | 47.9316 |
+| Total (elapsed) | 2659476254 | 2638095001 | 0 | 4977083 | 2664453337 | 1418.0601 | 47.9549 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1150972742 | 1142396952 | 0 | 1936254 | 1152908996 | 603.0153 | 47.9316 |
+| main | 1151404467 | 1142823025 | 0 | 1939195 | 1153343662 | 603.3485 | 47.9549 |
 | 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 548334456 | 543591040 | 0 | 1074417 | 549408873 | 298.3604 | 30.6351 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
@@ -174,7 +174,7 @@ $1,417.7269 API-equivalent · 2,664,018,671 tokens
 | 01a28d2d-f70f-7491-add0-5cf56e95cae9 | 3121369 | 3049211 | 0 | 15350 | 3136719 | 0.0454 | 5.1051 |
 | 01a2904f-ef0a-7843-b631-40760f4da536 | 1517461 | 1448621 | 0 | 10366 | 1527827 | 0.3862 | 0.0691 |
 | 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 30.6804 |
-| Total (elapsed) | 2659044529 | 2637668928 | 0 | 4974142 | 2664018671 | 1417.7269 | 47.9316 |
+| Total (elapsed) | 2659476254 | 2638095001 | 0 | 4977083 | 2664453337 | 1418.0601 | 47.9549 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -685,8 +685,9 @@ $1,417.7269 API-equivalent · 2,664,018,671 tokens
 | repeat the 32K baseline on the final serving code and 192 MiB trace reserve | 1930534 | 1923771 | 0 | 2086 | 1932620 | 0.9071 | 0.0185 |
 | cross-check all 16 API reports and profile the default at 32K | 606895 | 573211 | 0 | 2045 | 608940 | 0.5806 | 0.0328 |
 | measure ranks and score errors for 32K disagreements on saved adapter logits | 449332 | 440175 | 0 | 1955 | 451287 | 0.3275 | 0.0192 |
-| compare 32K errors across arithmetic variants and reconcile device records | 379411 | 370598 | 0 | 2105 | 381516 | 0.3029 | 0.0150 |
-| Total (elapsed) | 2659044529 | 2637668928 | 0 | 4974142 | 2664018671 | 1417.7269 | 47.9316 |
+| compare 32K errors across arithmetic variants and reconcile device records | 379411 | 370598 | 0 | 2105 | 381516 | 0.3029 | 0.0152 |
+| make the long-context rank and KL audit reproducible and test it | 431725 | 426073 | 0 | 2941 | 434666 | 0.3333 | 0.0231 |
+| Total (elapsed) | 2659476254 | 2638095001 | 0 | 4977083 | 2664453337 | 1418.0601 | 47.9549 |
 
 <!-- /measured-costs -->
 
@@ -3068,7 +3069,7 @@ Run the same serving adapter from c7d90386297 with `INKLING_B1_TRANSFER_PROBE=1`
 
 Run the 67f1856b425 tree with the explicit `--serving` selection, full 192 MiB reserve and no test variables. Compare the identical physical-pool size, markers, five widths, private and shared pages, suffix words from 70c002d4a37 and restored rows. Expect about 15.75 ms target decode and 20.16 s prefill at 32K, .07 h job. This closes the comparison after the opt-in experiments without relying on an assumed empty diff for the selected schedule.
 
-**Release audit.** All 163 CPU checks passed from the checkout root without device imports (4.491 s), including the direct-answer driver and controls for the optional single-token schedule. Independently parsed all 16 completed TTI case reports. The test runner elapsed time in two 70c002d4a37 jobs rounds to 439.55 s in pytest. Use that timing consistently. Verified byte equality of the committed spec and the setup spec, all relative Markdown links, the prepared plugin revision, and an empty source diff outside this model directory against 2973d14fe89. All changes after 67f1856b425 are documentation and ledgers. Review estimate .10 h.
+**Release audit.** All 163 CPU checks passed from the checkout root without device imports (4.491 s), including the direct-answer driver and controls for the optional single-token schedule. Independently parsed all 16 completed TTI case reports. The test runner elapsed time in two 70c002d4a37 jobs rounds to 439.55 s in pytest. Use that timing consistently. Verified byte equality of the committed spec and the setup spec, all relative Markdown links, the prepared plugin revision, and an empty source diff outside this model directory against 2973d14fe89. Changes after 67f1856b425 are documentation, ledgers and an offline analysis tool with CPU tests. Review estimate .10 h.
 
 Recomputed the Wilson limits from the integer outcomes and the 97.5th percentile of a standard normal variable. Corrected the Terminal summary upper endpoint to 93.68%, as in the nine-task analysis. The 93.85% endpoint belongs to the two successes on three hard tasks. Release audit work through this calculation .04 h. For the 32K defect use the saved, unmodified FP32 and serving logits to measure how far the top choice moves, whether misses share the same suffix positions across lengths and how much of the KL comes from those misses. Estimate .04 h. This is a diagnostic only. All existing criteria and masks remain in force.
 
@@ -3089,3 +3090,17 @@ On the stored 70c002d4a37 adapter results, compare each chosen token to the refe
 Only N+2 and N+30 disagreed at all three lengths. At 32K the choice at N+2 ranked **fifth** in FP32, 1.868515 logits below its leader. The adapter placed the reference leader second by .177740. A small gap between the two highest reference logits does not in itself bound the distance to the chosen token. Even on the 424 agreements the mean KL was more than six times the matched short mean. The accuracy issue extends beyond changes to the greedy choice.
 
 On the same 436 targets, the earlier 4def4a1d25f build missed 14 of the first full 128 versus 9 on 70c002d4a37. Mean KL on this bucket fell from .050203 to .007318. The [W2 change](#w2-trial-at-a4162134089) fixed both recurring offsets at 32K and cut KL at N+2 from .259726 to .061750. But it fixed only six positions overall and broke fourteen, raising first-bucket KL to .018462 and total misses to 20. Five offsets were wrong across all three variants (7, 20, 33, 40 and 53). The W2 change remains rejected. Comparison and ledger review .012 h. Allow .04 h for a reproducible offline report and regression tests of rank, position and KL accounting. No runtime changes.
+
+The [offline rank report](tools/long_errors.py) at 2a35766d9e5 checks continuation identity against the short fixture and uses the existing masks. With the [reference fixtures](reference/README.md) and saved adapter tensors in the model directory, reproduce from the checkout root in the existing Python environment.
+
+```bash
+m=models/autoports/thinkingmachines_inkling_2_mini
+python -m models.autoports.thinkingmachines_inkling_2_mini.tools.long_errors \
+  "$m/reference/artifacts" "$m/.local/scores" 70c002d4a37 long long131k long512k
+```
+
+The three counts and mean KL values reproduced to within 1e−9. All 165 guarded host checks passed in 3.680 s including [the two new tests](tests/test_long_errors.py). Tool, test and review time .021 h. No serving changes.
+
+### Device log reconciliation
+
+The [ledger](DEVICE_RUNS.md) covers 518 nonoverlapping jobs on 390 distinct local revisions, all in the branch history. All 518 local logs are present. Command time was 46.5814 h. Exit 0 accounts for 398 jobs (29.9006 h), exit 1 for 105 (16.0638 h), exit 2 for two (.0018 h) and signal 9 for 13 (.6152 h). In particular [SWE-100](#swe-100-audited-at-70c002d4a37) alone used 14.2109 h of the exit 1 group. Its server exited cleanly. The evaluation runner flagged the ungraded trial. The ledger preserves that status. Remaining estimates for final cross-checks and cost capture are .05 h.
