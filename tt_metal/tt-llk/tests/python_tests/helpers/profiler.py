@@ -233,7 +233,11 @@ def _unpaired_zone_span(
     measure, so there may be no unpack start or pack end to pair. None when none of the threads has it.
     """
     starts, ends = [], []
-    for _, zones in group[group["thread"].isin(threads)].groupby("thread"):
+    # thread is categorical: observed=True skips the empty categories, which would
+    # otherwise count as threads with zero entries.
+    for _, zones in group[group["thread"].isin(threads)].groupby(
+        "thread", observed=True
+    ):
         starts.append(zones[zones["type"] == "ZONE_START"]["timestamp"].to_numpy())
         ends.append(zones[zones["type"] == "ZONE_END"]["timestamp"].to_numpy())
     if not starts:
