@@ -14739,6 +14739,38 @@ kernel start / end spread), `zstart.py` (per-core start map), `job/spm10c_inner.
   0.99999; the head's pick threw), the tiled route + to_layout 1568.4, tt_default + to_layout 4996.2 (tt 2D configs
   exceed L1); prep 1334.5, tiled route 1666.6, tt 4996.9.
 
+#### 2.99.3 The natural-order weight read priced by its issue chain (NAT22-1, alone: no link price) (NAT23 / NAT24, 2026-12-20)
+
+Branch `tcheda/automatmul-nat23il` (NAT23's 21ffc21ab72 + 097888eefcc + the zone stamps 70caccc8376 on 21054ef0b24, merged
+with 744f198b0c8; NAT22's row-write link price, §4 NAT23-2, is not in it). Tools: `scratchpad/nat24/` (`job/` the Galaxy
+scripts: nat19_cmp.py cell_sub = a call on a loaded sub-device, `h/pk.sh` / `h/pf.sh` the pharn probes, `tools/` the zone
+timelines). Galaxy jobs 298458 / 298495 / 298520 / 298529.
+- **Mechanism (Galaxy 298223, NAT23).** A 2D weight read tile by tile in natural order (il / natw) is the in1 sender's
+  stock TensorAccessor loop: q27_o_p512 natw ibw 16 issues its 224 tile reads in 8.67-9.13 k cycles a block (37.9 a read
+  past C_ISS1_BLK), ibw 8 112 reads in 4.28-4.47 k; the barrier after the last read is one latency (0.38-0.74 k). The price
+  charged each read the strip-row request's in-situ time (C_REQ1_ALONE 52.8 + the in0 share): 12.6 k a block, +40 %.
+  sub84_m1024 (298495, sub-device 8 x 4, block 0): 128 reads in 4.9 k (priced 4.88 k), multicast 2.85 k (2.77 k).
+- **Price.** In1Pre::chain_us / iss_cyc for that loop only (In1Pre::il_iss: il, not the [N, K] column walk AMM_IN1_COLREAD,
+  not the fabric bit's AMM_RD1 pieces: their own loops, unmeasured): C_ISS1_BLK + requests x noc::c_iss("in0_tt") (36).
+  Debug hook 2D_ILREQ=0 = the head's price exactly (pharn rm=1 332 / dd: 0 moves). Hook 2D_RMU=A:B (probe): the 2D
+  untilize at A + B a tile (A / B only, §4 NAT23-2).
+- **Moves (pharn rm=1; the gate sets have no row-major call: 0 / 332, 0 / 498).** Galaxy g31_up_p1k (in1 sender amm ->
+  tt), q27_down_p4k (the two chunks' senders swapped), q27_gateup_p4k (2 chunks pc 5,28 / 6,28 -> 4 chunks pc 8,12 / 4,14
+  ibw 16), sub84_m1024 (ibw 4 -> 8); QB2 dt_dn_fp32_bf16_m1024, l8_qkv_p1k, q27_gateup_p4k, q27_qkvg_p2k, sub84_m1024,
+  sub86o_m1024 (unmeasured: TTOP paused). The prepared-weight calls do not move.
+- **Galaxy ABBA (us, new / the head's pick (2D_ILREQ=0) / tt's best; one process per variant, A B B A).** g31_up_p1k 248.86
+  / 249.72 / 333.6 (0.9965); q27_down_p4k 707.05 / 714.43 / 999.3 (0.9897); q27_gateup_p4k 1333.8 / 1376.3 / 4915 (0.969;
+  tt's 2D configs exceed L1); prep cells same plan (1.0000 / 0.9999); sub84_m1024 on its sub-device, per host: a09u20
+  137.06 / 135.99 (1.0078), a09u14 135.24 / 135.93 (0.9949), a09u02 135.91 / 136.85 (0.9933, 3 rounds), tree 225bd48e493 (298529, a09u02) 136.16 / 137.12 (0.9919; there g31 0.9984,
+  q27_down 0.9936, q27_gateup 0.9662); tt-metal's 2D
+  matmul on the 8 x 4 rectangle (tiled output alone, a lower bound for its row-major route) 145.2. Within a job the ABBA
+  spread is <= 0.3 %; sub84's ibw 4 / 8 order changes with the host (zones a09u14: ibw 8 163.1 k cycles vs 161.6 k, yet
+  faster in time: the sustained clock, §4 NAT23-1). rm tests 131 passed (6f3e3313247, 225bd48e493).
+- **What the il fix uncovers (sub84).** The old strip chain over-priced block 0's in1 read by 1-1.8 us, which covered the
+  block compute's kdepth amortisation: priced 0.42 k cycles saved per halved pair of K blocks (c_blk 80 + C_NOCW 100 +
+  the MB-1a kdepth pair cost), measured ~0.1 k (block 0's compute 7.6 k cycles at ibw 4, 15.1 k at ibw 8). A close call
+  (priced 145.38 vs 145.18); not changed here (the compute model's own round).
+
 ### 2.98 sparse_matmul: the in0 multicast is not what separates int-j's wins from its losses; SPM10-1 held (SPM11, 2026-12-20)
 
 Branch `tcheda/automatmul-spm11` (on head 215521bde4f): no code change lands (two kernel probes reverted); this section and
@@ -19639,6 +19671,21 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
   the banks, twice the bytes each). Mechanism to add: the page -> bank map from the buffer's distribution spec in
   cost1d il_col_reads / the 2D il read and plan_batched's bank count.
+- **NAT22-1 (2026-12-20; closed by §2.99.3): a natural-order 2D weight read (il / natw) was priced by the strip request
+  chain** (C_REQ1_ALONE 52.8 + in0 share a read) against its measured issue loop (37.9 a read).
+- **NAT23-1 (2026-12-20, §2.99.3): the sustained clock differs between plans the activity model prices alike.** Galaxy
+  298223: q27_o_p512 natw 64.7 k cycles at 59.6 us (1.085 GHz) vs strips 64.9 k at 62.0 us; m2048 2 chunks 402 k cycles
+  at 487.3 us vs 1 chunk ibw 16 395 k at 489.9 us. 298461: wl1_m1024 pc 3,7 tr 1 / pc 4,6 ibw 8 / pc 4,6 ibw 16 end their
+  writes at 72.4 / 72.4 / 72.8 k cycles (spans 73.6 / 73.4 / 75.0 k) but run 87.4 / 88.6 / 91.4 us. 298495: sub84 ibw 8
+  +0.9 % cycles, -0.5 % time. Probe: the power telemetry per plan (read only).
+- **NAT23-2 (2026-12-20): the 2D untilize is priced at BANDS' constants** (RM_U_*: 1014 + 48 + 152 a tile, 3190 at W
+  14). mm2d_compute's C_RMR zones (Galaxy 298461, sh 1, T0 / T1 / T2): bf16 W 2 / 4 / 8 / 12 / 16: T1 897 / 1500 / 1580 /
+  1741 / 1907 (34 a tile past W 4); fp32 (copy path) W 4 / 8 / 12: 1672 / 1833 / 2196 (66 a tile); earlier q27_o W 14 sw 2
+  1303, l70_wo W 6 1235, notra / wl1 W 6 sw 3 2015, m1000 W 4 2484. T1 binds; its intercept follows the last subblock's
+  pack (T1 unpacks cb_out only after it), not W. BANDS' 152 a tile includes its two-row ring's writer back-pressure.
+  The untilize fit alone moves notra / wl1 to pc 4,6 ibw 16, measured 1.026-1.067 of the head's (298461): it needs the
+  NAT23-1 clock and the 2D fill / kdepth terms first. NAT22's link price (tcheda/automatmul-nat23 d3df143941a) is held:
+  m2048 1.027, wl1 1.014, notra prep 1.003; its wins l8_down 0.775, w32 0.894, q27_qkvg 0.948.
 - **NAT21-1 (2026-12-19, §2.82 "Price"): the row writes' busiest-bank term is 8 % under the measured rate** (3.68 / 4.05
   ns priced, 4.02 / 4.35 measured). Candidates: WL above JESD250's 4 tCK lower bound (the BH MRISC value is not
   documented), or the request-side link into a door column (busiest link 3.09 / 3.17 cycles a request on NoC1). The
