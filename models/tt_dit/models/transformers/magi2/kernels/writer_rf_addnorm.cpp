@@ -6,7 +6,7 @@
 // per step j of this core (add of row-tile j, then norm of row-tile j - LOOK):
 //   add:  the WT h tiles to DRAM; the row's ss tile (column 0) as a 128-byte stick into this core's position of its
 //         forwarder's receive slot j % K, part `me` (this device's TP index); then the forwarder's arrival
-//         semaphore + 1.
+//         semaphore of that slot + 1 (one per slot: a worker's stick of round j + 1 must not count for round j).
 //   norm: wait for the forwarder's go (all P parts of that round received); read this core's P sticks from the
 //         forwarder's slot and broadcast each over the columns into CB_RB (device order); the WT bf16 out tiles to
 //         DRAM (OUT_SPLIT: two row parts).
@@ -69,7 +69,6 @@ void kernel_main() {
     const uint32_t fi = MHC_NCORES + f;
     const coord_t fc = get_virtual_coord_from_worker_logical_coord(fi / MHC_GRID_Y, fi % MHC_GRID_Y);
     const uint32_t recv = get_write_ptr(cb_recv);  // the same address on the forwarder
-    const uint64_t arr_noc = get_noc_addr(fc.x, fc.y, get_semaphore(SEM_ARR));
     volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GO));
 
     CircularBuffer cbh(cb_h), cbs(cb_ss), cbrb(cb_rb), cbo(cb_out), cbstg(cb_stg);
@@ -99,7 +98,7 @@ void kernel_main() {
             const uint32_t dst = recv + ((slot * P + me) * G + pos) * STICK;
             noc_async_write(stg, get_noc_addr(fc.x, fc.y, dst), STICK);
             noc_async_write_barrier();
-            noc_semaphore_inc(arr_noc, 1);
+            noc_semaphore_inc(get_noc_addr(fc.x, fc.y, get_semaphore(SEM_ARR + slot)), 1);
             noc_async_atomic_barrier();
         }
         if (j >= LOOK) {

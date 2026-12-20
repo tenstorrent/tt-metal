@@ -7,8 +7,9 @@
 //   0. hello: an increment of every other TP device's forwarder f hello semaphore, then wait for theirs. A device
 //      writes into a peer's receive slots only once the peer runs this launch (its L1 then holds this program).
 // Per round j (row-tile j of each group worker; a prefix of the group is present in the last round):
-//   1. wait until the present workers' sticks are in this core's receive slot j % K, part `me` (arrival semaphore,
-//      counts from 0 in each launch);
+//   1. wait until the present workers' sticks are in this core's receive slot j % K, part `me` (that slot's arrival
+//      semaphore, counting from 0 in each launch; per slot, since a worker may send round j + 1 before another sends
+//      round j);
 //   2. send that part to the same slot and part of the forwarder f of every other TP device (fabric unicast
 //      write + atomic increment of its data semaphore, CH sticks per packet);
 //   3. wait until the other P - 1 devices' parts of this round have arrived;
@@ -93,7 +94,6 @@ void kernel_main() {
     };
 
     const uint32_t recv = get_write_ptr(cb_recv);
-    volatile tt_l1_ptr uint32_t* arr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_ARR));
     volatile tt_l1_ptr uint32_t* gsem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_addr);
     const uint32_t go_addr = get_semaphore(SEM_GO);
 
@@ -110,15 +110,16 @@ void kernel_main() {
     }
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hello_addr), hello_base + (P - 1));
 
-    uint32_t arrived = 0, received = 0;
+    uint32_t arrived[K] = {0}, received = 0;
     for (uint32_t j = 0; j < ROUNDS; ++j) {
         const uint32_t pc = present(j);
         if (pc == 0) {
             continue;  // the same on every device: nothing sent, nothing awaited
         }
-        arrived += pc;
-        noc_semaphore_wait_min(arr, arrived);
         const uint32_t slot = j % K;
+        arrived[slot] += pc;
+        noc_semaphore_wait_min(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_ARR + slot)), arrived[slot]);
         const uint32_t src = recv + (slot * P + me) * G * STICK;
         const uint32_t chunks = (pc + CH - 1) / CH;
         for (uint32_t i = 0; i < P - 1; ++i) {
