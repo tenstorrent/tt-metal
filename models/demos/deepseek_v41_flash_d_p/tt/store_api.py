@@ -33,7 +33,6 @@ Nothing here imports ttnn: the store objects are built by the process that owns 
 from __future__ import annotations
 
 import contextlib
-import os
 
 from .settings import settings
 
@@ -278,7 +277,9 @@ def ring_select_ids(ring, n: int, chips: int):
     if n > 0 and not ring.holds(a, n):
         blocks = [(j, ring.pos[j], ring.vend[j], ring.own[j]) for j in range(len(ring.pos))]
         raise ValueError(f"select_carry: the ring does not hold positions [{a}, {n}) (blocks {blocks})")
-    if os.environ.get("DSV41_PF2_CARRY_IDS", "0") == "1":
+    from .pf2_flags import on as pf2_on
+
+    if pf2_on("DSV41_PF2_CARRY_IDS"):
         from .attention import _carry_rows_vec
 
         return _carry_rows_vec(ring, n, 0, chips, 0)

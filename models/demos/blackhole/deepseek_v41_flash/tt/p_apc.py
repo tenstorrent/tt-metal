@@ -50,6 +50,7 @@ import torch
 from models.demos.blackhole.deepseek_v41_flash.tt import apc_paged as AP
 from models.demos.blackhole.deepseek_v41_flash.tt import apc_paged_model as APM
 from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+from models.demos.deepseek_v41_flash_d_p.tt.pf2_flags import on as pf2_on
 
 GRID = 512
 WINDOW = 128
@@ -1630,7 +1631,7 @@ class ApcBackend:
         dk = 0.0
         if plan is not None:
             tk = time.perf_counter()
-            if os.environ.get("DSV41_PF2_HEAD_DEFER", "0") == "1":
+            if pf2_on("DSV41_PF2_HEAD_DEFER"):
                 self.head_pending[u] = []
                 self.apc.restore_keys(u, plan, total, defer=self.head_pending[u])
             else:

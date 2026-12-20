@@ -91,6 +91,7 @@ from .common import (
     sum_cols,
 )
 from .cores import from_torch, max_grid, sub_cores, sub_cores_tiled, to_rm
+from .pf2_flags import on as pf2_on
 from .rope import RopeTable, deinterleave_perm, deinterleave_tail, glue, rope_chain, rope_chains, rope_heads, rope_stock
 from .served import CacheSlab, DeviceScalars, alloc_served
 from .settings import settings
@@ -635,7 +636,7 @@ def ring_carry_ids(ring, start: int, lo: int, chips: int) -> torch.Tensor:
     ([chips x RING + 32, width], chip-linear) holding p: owner x RING + p % RING (a block every chip holds, owner None: chip 0's copy, as
     _ring_carry's owner runs take it), the first zero row chips x RING for p < max(0, lo) (the old path's leading zeros).
     """
-    if os.environ.get("DSV41_PF2_CARRY_IDS", "0") == "1":
+    if pf2_on("DSV41_PF2_CARRY_IDS"):
         return _carry_rows_vec(ring, int(start), int(lo), int(chips), int(chips) * RING)
     out = torch.full((WINDOW,), int(chips) * RING, dtype=torch.long)
     lo = max(0, int(lo))

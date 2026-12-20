@@ -80,3 +80,19 @@ def test_bad_owner_still_asserts(monkeypatch):
     except AssertionError:
         return
     raise RuntimeError("a bad owner was not refused")
+
+
+def test_live_dir_wins_over_the_environment(monkeypatch, tmp_path):
+    from models.demos.deepseek_v41_flash_d_p.tt import pf2_flags
+
+    monkeypatch.delenv("DSV41_PF2_LIVE_DIR", raising=False)
+    monkeypatch.setenv("DSV41_PF2_X", "0")
+    assert not pf2_flags.on("DSV41_PF2_X")
+    monkeypatch.setenv("DSV41_PF2_X", "1")
+    assert pf2_flags.on("DSV41_PF2_X")
+    monkeypatch.setenv("DSV41_PF2_LIVE_DIR", str(tmp_path))
+    assert pf2_flags.on("DSV41_PF2_X")  # (no file: the environment)
+    (tmp_path / "DSV41_PF2_X").write_text("0")
+    assert not pf2_flags.on("DSV41_PF2_X")
+    (tmp_path / "DSV41_PF2_X").write_text("1")
+    assert pf2_flags.on("DSV41_PF2_X")
