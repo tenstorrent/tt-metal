@@ -362,26 +362,33 @@ def patch_rows(dst: ttnn.Tensor, src: ttnn.Tensor, n0: int, d0: int, d1: int) ->
     return _patch(dst, src, (n0, d0, d1), [])
 
 
-def patch_row_blocks(dst: ttnn.Tensor, src: ttnn.Tensor, starts: list[int], block: int) -> ttnn.Tensor:
+def patch_row_blocks(dst: ttnn.Tensor | list[ttnn.Tensor], src: ttnn.Tensor, starts: list[int],
+                     block: int) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
     """In place, src's row-tile blocks of `block` row-tiles (block i: row-tiles i * block ...) over dst's row-tiles
     starts[i] ... (row-tiles counted over all leading dims, e.g. head h's row-tile r of [1, H, R, C] is h * R / 32 +
-    r; same dtype and C, tiled, interleaved; len(starts) * block = src's row-tiles). Returns dst."""
+    r; same dtype and C, tiled, interleaved; len(starts) * block = src's row-tiles). dst may be two row parts
+    (`split_pages`; starts count over both). Returns dst."""
     assert len(starts) * block * TILE * src.padded_shape[-1] == math.prod(src.padded_shape), (starts, block, src.shape)
     return _patch(dst, src, (0, 0, 0), [("ROW_BLOCK_TILES", str(block)),
                                          ("ROW_BLOCK_STARTS", ",".join(str(s) for s in starts))])  # fmt: skip
 
 
-def _patch(dst: ttnn.Tensor, src: ttnn.Tensor, ranges: tuple[int, int, int], defines: list) -> ttnn.Tensor:
-    assert src.dtype == dst.dtype and src.layout == ttnn.TILE_LAYOUT and dst.layout == ttnn.TILE_LAYOUT
-    assert not src.memory_config().is_sharded() and not dst.memory_config().is_sharded()
-    C = dst.padded_shape[-1]
+def _patch(dst: ttnn.Tensor | list[ttnn.Tensor], src: ttnn.Tensor, ranges: tuple[int, int, int],
+           defines: list) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
+    dsts, d_split = split_pages(dst)
+    if d_split:
+        defines = defines + [("D_SPLIT", str(d_split))]
+    dst0 = dsts[0]
+    assert src.dtype == dst0.dtype and src.layout == ttnn.TILE_LAYOUT and dst0.layout == ttnn.TILE_LAYOUT
+    assert not src.memory_config().is_sharded() and not dst0.memory_config().is_sharded()
+    C = dst0.padded_shape[-1]
     assert src.padded_shape[-1] == C
     ct, rts = C // TILE, math.prod(src.padded_shape) // (C * TILE)  # row-tiles over all leading dims
-    page = {ttnn.bfloat16: BF16_TILE, ttnn.float32: F32_TILE}[dst.dtype]
-    device = dst.device()
+    page = {ttnn.bfloat16: BF16_TILE, ttnn.float32: F32_TILE}[dst0.dtype]
+    device = dst0.device()
     batch = 8
-    key = ("patch_rows", id(device), ct, rts, *ranges, str(dst.dtype), tuple(defines)) + tuple(
-        t.memory_config().buffer_type for t in [src, dst]
+    key = ("patch_rows", id(device), ct, rts, *ranges, str(dst0.dtype), tuple(defines)) + tuple(
+        t.memory_config().buffer_type for t in [src, dst0]
     )
     hit = _PROGRAMS.get(key)
     if hit is None:
@@ -389,19 +396,21 @@ def _patch(dst: ttnn.Tensor, src: ttnn.Tensor, ranges: tuple[int, int, int], def
         total = rts * ct
         _, cores = _plan(total, grid)
         wd = _work_defines(total, grid) + defines
-        cbs = [_cb(cores, KC_RAW, batch, dst.dtype, page)]
+        cbs = [_cb(cores, KC_RAW, batch, dst0.dtype, page)]
         ct_args = [KC_RAW, ct, *ranges, batch]
-        for t in (src, dst):
+        for t in (src, dst0):
             ct_args += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "patch_rows.cpp"), core_ranges=cores,
                                   compile_time_args=ct_args, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * (1 + len(dsts)), config=ttnn.ReaderConfigDescriptor(),
+                                  defines=wd),
         ]  # fmt: skip
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686346 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    return _launch([src, dst], kernels, cbs, phash, [src, dst])
+    _launch([src, *dsts], kernels, cbs, phash, [src, *dsts])
+    return dst
 
 
 SQ_X, SQ_OUT = 0, 16
