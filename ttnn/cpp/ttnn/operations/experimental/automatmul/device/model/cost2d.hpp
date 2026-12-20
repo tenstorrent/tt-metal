@@ -88,6 +88,8 @@ struct Cfg {
     uint32_t tern = 0, ta_tb = 2048, tbb = 2048;
     bool tern_s1 = true;
     // the operands' CB bytes (a's block, b's block or row, the scratch unless the bias pass has one)
+    // NAT22-2 (DESIGN.md 2.99): a row-major output's CB 4 subblock row (sh x the sw-padded pcn tiles) beside CB_RM
+    double rm_cb() const { return rm ? double(sh * ((pcn + sw - 1) / sw) * sw) * double(ocbv()) : 0.0; }
     double tern_cb() const {
         return tern ? double(pcm * pcn) * ta_tb + double(tern == 2 ? pcn : pcm * pcn) * tbb + (bias ? 0.0 : double(sh * sw) * 4096)
                     : 0.0;

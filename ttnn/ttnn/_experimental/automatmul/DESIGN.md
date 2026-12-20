@@ -14719,6 +14719,26 @@ kernel start / end spread), `zstart.py` (per-core start map), `job/spm10c_inner.
 - **Offline gates (vs 4b59d084872).** Dense 0 / 332, 0 / 498, deterministic, 551 identical, krn 0 / 830 off and on, sparse
   audit 0 / 72 exposed off and on and 0 diffs, kspl / kspl2 / natw / KRN_RM clean, lint ok; -Werror build 0 warnings.
 
+### 2.99 A row-major 2D chunk's L1 budget counts CB 4's subblock row (NAT22-2, 2026-12-20)
+
+- **The fault.** Galaxy 297926: the head's row-major q27_gateup_p4k pick (2 chunks; chunk 0 pc 5,28 ibw 10) threw at
+  launch: "static circular buffer region ends at 1557440", an L1 buffer at 1556480 (all cores). Its CBs were 1444864 B
+  against the planner's 1433600 B budget (L1_CB_BUDGET_2D); the device's real room there was 960 B less than the CBs.
+- **Mechanism.** A row-major output (NAT19, §2.82) keeps CB 4 at one subblock row (sh x the sw-padded pcn tiles) and
+  untilizes into CB_RM (the pcm x pcn_o block). The 2D budget counted the tiled output CB (pcm x pcn, plus its padded
+  slots), which covers CB_RM, and left out CB 4's row: 1 x 28 x 2048 = 57344 B at pc 5,28. Fixed where the budget is
+  written: the candidate filter (cost2d grid_cfgs), the in0 slot rule (blk_pre, lb_cfg: Cfg::rm_cb) and the program's own
+  slot rule (mm2d_program). No margin.
+- **Class audit (offline; scratchpad/nat22/intg/krn/krn_audit_rm_cb.cpp: every built 2D chunk's CB bytes against its
+  budget, CBCHK).** rm=1 over the 830 audit cases (fabric off / on), the tiled cases, the natw cases: the head has 2
+  chunks over budget (glx q27_gateup_p4k in place / prep), the fix 0; no pick within 8 KB of its budget. Picks that move:
+  only those two (in place: chunk 0 ibw 10 -> 8; prep: 4 chunks pc 8,12 / 4,14). Gates (vs 6d919e921ff): 0 / 332,
+  0 / 498, deterministic, 551 identical, krn 857 OK off / on, 0 diff, kspl / natw clean, lint ok; -Werror build 0
+  warnings.
+- **Galaxy 298036 (b255c31d150).** rm tests 131 passed. q27_gateup_p4k row-major (us, ABBA): in place 1381.1 (PCC
+  0.99999; the head's pick threw), the tiled route + to_layout 1568.4, tt_default + to_layout 4996.2 (tt 2D configs
+  exceed L1); prep 1334.5, tiled route 1666.6, tt 4996.9.
+
 ### 2.98 sparse_matmul: the in0 multicast is not what separates int-j's wins from its losses; SPM10-1 held (SPM11, 2026-12-20)
 
 Branch `tcheda/automatmul-spm11` (on head 215521bde4f): no code change lands (two kernel probes reverted); this section and

@@ -1818,7 +1818,8 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
     if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv(), cfg.tw) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
-                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) + cfg.tern_cb() >
+                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) + cfg.tern_cb() +
+                             cfg.rm_cb() >
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
@@ -4218,7 +4219,8 @@ LbCfg lb_cfg(LbGrid& G, const Cfg& cfg) {
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
     if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * G.w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv(), cfg.tw) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
-                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) + cfg.tern_cb() >
+                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) + cfg.tern_cb() +
+                             cfg.rm_cb() >
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
@@ -4554,8 +4556,11 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
                                                          double(kw.tern == 2 ? pcn : pcm * pcn) * kw.tbb +
                                                          (kw.bias ? 0.0 : double(sh_ * sw_ * 4096))
                                                    : 0.0);
+                    // NAT22-2 (DESIGN.md 2.99): a row-major output keeps CB 4's one subblock row (sh x pcn_o tiles) beside the
+                    // block's row-major CB (CB_RM, the pcm x pcn_o tiles counted as the tiled output CB here)
+                    const double rm_b = kw.rm ? double(sh_ * pcn_o * kw.ocb) : 0.0;
                     if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb, kw.tw) +
-                            double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b >
+                            double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b + rm_b >
                         double(budget)) {
                         continue;
                     }

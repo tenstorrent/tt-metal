@@ -305,18 +305,24 @@ def test_automatmul_uneven_dram_sharded_weight(device, M, in_l1ws):
     assert amm.prepare_weight(device, t, math_fidelity="HiFi2").layout_kind == "dram_sharded"  # in place, no copy
 
 
-def test_automatmul_uneven_dram_sharded_weight_refused(device):
+def test_automatmul_uneven_dram_sharded_weight_three_widths(device):
     """an uneven DRAM-sharded weight whose cut last shard leaves strips of three widths (N = 3400 as 8 x 480: 2 of 15
-    tiles in bank 7) is not read in place: ValueError naming prepare_weight, which converts it (host)."""
+    tiles in bank 7). Refused before NAT6; since NAT6 F15 / F16 (DESIGN.md, SUPPORT_MATRIX "native") read in place tile
+    by tile through its TensorAccessor, no conversion (REL3 2026-12-19: Galaxy 297213 found the old refusal test stale).
+    prepare_weight keeps it in place too (layout_kind "dram_sharded", as test_automatmul_uneven_dram_sharded_weight)."""
     amm = ttnn.experimental.automatmul
     K, N = 1024, 3400
     w_t, t = _uneven_dram_ws(device, K, N, 480)
     a_t = torch.randn(1, 1, 32, K) * 0.5
     a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    with pytest.raises(ValueError, match="prepare_weight"):
-        amm.linear(a, t)
+    y = amm.linear(a, t)
+    assert list(y.shape) == [1, 1, 32, N]
+    info = amm._raw_weight(t, None).last_info or {}  # (as test_automatmul_uneven_dram_sharded_weight)
+    assert [s for s in (info.get("io") or []) if not s.startswith("route:")] == [], info.get("io")
+    p = pcc(ttnn.to_torch(y).float(), a_t @ w_t)
+    assert p >= PCC["bf8"], f"PCC {p:.5f} ({info})"
     w = amm.prepare_weight(device, t, math_fidelity="HiFi2")
-    assert w.layout_kind == "strips"
+    assert w.layout_kind == "dram_sharded"  # in place, no copy (Galaxy 297901)
     assert pcc(ttnn.to_torch(amm.linear(a, w)).float(), a_t @ w_t) >= PCC["bf8"]
 
 

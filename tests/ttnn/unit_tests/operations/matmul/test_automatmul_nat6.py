@@ -203,8 +203,11 @@ def test_nat6_untilize_out_io(device):
     pc = types.SimpleNamespace(untilize_out=True, compute_with_storage_grid_size=(g.x, g.y))
     y = amm.matmul(a, w, program_config=pc)
     assert y.layout == ttnn.ROW_MAJOR_LAYOUT
-    io = info(w).get("io", [])
-    assert any("untilize_out" in s for s in io), io
+    io = info(w).get("io", []) or []
+    # NAT6 P3 recorded the to_layout after the call; since NAT12b / NAT21 (row-major output written by the programs) the
+    # row-major output is native, and a to_layout route is taken only when it prices cheaper and is then recorded
+    # (test_rm_untilize_out's rule; REL3 2026-12-19: Galaxy 297213 found the old "untilize_out in io" assertion stale)
+    assert all("to_layout" not in s or "priced cheaper" in s for s in io), io
     check("untilize_out", y, a_q @ w_t)
 
 
