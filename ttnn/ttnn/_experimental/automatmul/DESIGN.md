@@ -16818,7 +16818,7 @@ With BL1_N0 it does not hold: S 256 d 64 the pipe 1:32:4 (bl1 50) 4.156 / 4.157 
 (0.968): TT2 on NoC0 column-major takes the activation in two slots (BL1_I0S2, §2.101), the pipe in three, so the in0
 reads differ; the N0 pipe stays a candidate. Moves (offline `sdrv`, 64 attention cells x {QB2, Galaxy} + GDN B32 / B384
 fp32 / bf16): only QB2 P V 32 heads S 128 d 64 il, back to the head's TT2 1:32:4. PV2's Galaxy moves keep their picks.
-The krn audit harness (its own bank map) moves 20 of its 156 attention cases off the pipe (to TT2 or SPLIT): every
+The krn audit harness (its own bank map) moves 16 of its 156 attention cases off the pipe (to TT2 or SPLIT): every
 program audits clean (doors, rvl, fence, GRD, off / on). The forced debug hook (AMM_BL1 = 34 at q = 1, nb <= 2) now
 finds no feasible plan.
 
