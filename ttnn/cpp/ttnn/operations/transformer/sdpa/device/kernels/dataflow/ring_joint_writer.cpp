@@ -839,8 +839,8 @@ void kernel_main() {
     generate_bcast_col_scalar(CircularBuffer(cb_col_identity), identity_scalar_packed);
 #ifdef SDPA_FIXED_MAX_MM_SUMS
     // The matmul row sums' column of ones: a 32x16 tile (two 16x16 faces, rows 0-15 and 16-31), column 0 = 1.
-    {
-        constexpr uint32_t cb_mm_sums_ones = get_named_compile_time_arg_val("cb_mm_sums_ones");
+    if constexpr (constexpr uint32_t cb_mm_sums_ones = get_named_compile_time_arg_val("cb_mm_sums_ones");
+                  cb_mm_sums_ones != cb_col_identity) {
         CircularBuffer ones(cb_mm_sums_ones);
         ones.reserve_back(1);
         volatile tt_l1_ptr uint16_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ones.get_write_ptr());
