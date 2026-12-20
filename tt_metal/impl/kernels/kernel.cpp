@@ -453,6 +453,16 @@ void Kernel::process_tensor_binding_sequences(
 ////////////////////////////////////////////////////////////
 // Blaze-only experimental named args
 // Removal is tracked by issue #50953
+const NamedRuntimeArgNamespaces& Kernel::named_runtime_arg_namespaces() const {
+    static const NamedRuntimeArgNamespaces none;
+    return named_runtime_arg_namespaces_ ? *named_runtime_arg_namespaces_ : none;
+}
+
+const NamedCTArgNamespaces& Kernel::named_ct_arg_namespaces() const {
+    static const NamedCTArgNamespaces none;
+    return named_ct_arg_namespaces_ ? *named_ct_arg_namespaces_ : none;
+}
+
 void Kernel::process_named_runtime_args(const std::function<void(const NamedRuntimeArgNamespaces&)> callback) const {
     callback(this->named_runtime_arg_namespaces());
 }
@@ -910,8 +920,8 @@ uint64_t Kernel::compute_hash() const {
     //    RT VALUES are runtime data (written per enqueue) and are NOT part of the build.
     //  - CT namespaces: ns/field/value (emitted as `constexpr uint32_t field = value`).
     // std::map iterates in sorted key order; sizes are hashed first to avoid ["a","b"] vs ["ab"].
-    hasher.update(static_cast<uint64_t>(this->named_runtime_arg_namespaces_.size()));
-    for (const auto& [ns, entries] : this->named_runtime_arg_namespaces_) {
+    hasher.update(static_cast<uint64_t>(this->named_runtime_arg_namespaces().size()));
+    for (const auto& [ns, entries] : this->named_runtime_arg_namespaces()) {
         hasher.update(ns);
         hasher.update(static_cast<uint64_t>(entries.size()));
         for (const auto& entry : entries) {
@@ -921,8 +931,8 @@ uint64_t Kernel::compute_hash() const {
             hasher.update(static_cast<uint64_t>(entry.dispatch));
         }
     }
-    hasher.update(static_cast<uint64_t>(this->named_ct_arg_namespaces_.size()));
-    for (const auto& [ns, entries] : this->named_ct_arg_namespaces_) {
+    hasher.update(static_cast<uint64_t>(this->named_ct_arg_namespaces().size()));
+    for (const auto& [ns, entries] : this->named_ct_arg_namespaces()) {
         hasher.update(ns);
         hasher.update(static_cast<uint64_t>(entries.size()));
         for (const auto& [field, value] : entries) {
