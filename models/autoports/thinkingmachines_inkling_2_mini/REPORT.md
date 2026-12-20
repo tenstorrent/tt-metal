@@ -1,4 +1,4 @@
-Current item: time folded 2048-row gate and down transfers with the narrow control | started 2026-12-20 13:40:31 UTC | next: separate the prefill costs and verify partial widths | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
+Current item: measure all folded controls at 1024 and 2048 rows with both signs | started 2026-12-20 13:41:03 UTC | next: test the best schedule at the boundary widths | latest B1 32768 DRAM utilization: 37.33% W2 trial at a4162134089, 37.50% served at 70c002d4a37
 
 # Inkling 2 Mini on QB2
 
@@ -2894,3 +2894,5 @@ Every width and shared/private check passed on a4162134089. A separate profile m
 ### Folded probe on 0b181a7e815
 
 Start with visit 0, 2,048 rows, the original schedule and the combined four changes. Require all existing replay, route and narrow comparisons before measuring additional widths and signs.
+
+The first two isolated cases passed, 19.0 s (.0053 h). Combined latency regressed 13.25776 to 14.32965 ms instead of improving by 2.68 ms. Blocks per row rose 63 to 72. Time after the W13 fence through result rose 5.063 to 6.117 ms. Isolate each change across visits 0 and 5, 1024 and 2048 rows, both signs and nine schedule choices before attributing the regression. For completeness the rejected W2 arithmetic trial's 32K prompt was 20.16111 s vs 20.16458 s, under .02% difference.
