@@ -16618,6 +16618,86 @@ tree's on every cell below and the head's on the 5 it no longer moves, checked o
 - The price at S 512 is still low: l70_ff2 bf16 per K block priced 68.0, measured 82.0 (S 1024: 126.2 vs 129.7); the
   constant bubble under-counts there (GCL12-2).
 
+### 2.101 PV-1g closed: the in0 read-ahead on the column NoC, the 75 W clock, the L1 read-ahead pipe (PV2, 2026-12-20)
+
+Branch `tcheda/automatmul-pv2` (from head 17c11cee214; ec84a101e5f and 21054ef0b24 merged). PV-1g (§4): on Galaxy, P V
+32 heads d 64 with V L1 interleaved was over tt-metal's best reuse program (REL3 297217: S 1024 1.085, S 4096 1.017);
+QB2 was under (0.949 / 0.967). Scratchpad pv2/ (h/ offline driver `sdrv`, scripts/ job and harness files).
+[M] = measured on Galaxy (exabox bh_110a_sc16, die 0, one process per arm, tt-metal in the same job), cycles = us x the
+stamped AICLK. Variant flags as `AMM_BL1` (1 TT2, 2 WFLUSH, 16 N0, 32 COL, 256 I0S2; 34 = the pipe column-major).
+
+**Probe tools.** `pv_cap.py` mode c: the traced sustained time and the sustained AICLK, stamped telemetry-free (GCL's
+`clock_of`: a one-core wall-clock stamp program first in the traced loop). Zones on both RISCs (`pv_zpatch.py`, the job's
+tree only): I1_RSV / I1_RD around the TT2 read's slot reserve and read barrier, I0_READ, the compute waits.
+
+**Mechanism 1 [M]: S 1024's "tie" is the activation's read-ahead on the column NoC.** The head's S 1024 pick, TT2 with the
+NoCs swapped on column-major cores (51: in0 RISC on NoC0, weight on NoC1), and the faster 35 (the NoCs the other way round)
+price within 1 % (7.78 / 7.86 us): every core reads 4 V and 4 P tiles per block, the same flits on the same kinds of
+routes. Measured they differ by 1.13-1.15x on both platforms (QB2 292271 8.96 / 8.15, Galaxy 9.29 / 8.25; S 4096
+28.87 / 25.45, 31.78 / 27.57). Zones (298173, S 4096): the stream on NoC0 is the slow one in both (35: the V read's
+barrier 19.0 k cycles per core, I1_RD; 51: the P read's 21.4 k, I0_READ, and the compute waits on in0 18.2 k). NoC0 brings
+a response down the reader's column, and column-major placement fills a column with gy = 10 readers (a row holds ~6). In
+51 the stream on that NoC is the activation, which the in0 RISC reads with three slots (two blocks in flight); in 35 it is
+the TT2 weight read (one block in flight). The wormhole bound is an occupancy and is blind to bytes in flight (L1SAT-1).
+- **Fix (kernel, BL1_I0S2):** TT2 with the in0 RISC on NoC0 on column-major cores takes the activation in two slots
+  (read, barrier, push: tt-metal's reuse reader; `mm2d_program.cpp` IN0_NSLOT 2 and a 2-slot CB 0). 298186: 51 -> 51 +
+  I0S2: S 1024 9.36 -> 8.38 us (35: 8.32), S 4096 31.98 -> 27.90 (27.88); 35 with two slots unchanged (8.31, 27.87).
+  At tt-metal's own shape (pcn 2, ibw 8, 32 cores) the batched program now matches tt-metal: 8.59 / 27.54 vs 8.61 / 27.38
+  (head 9.49 / 30.30). Only the TT2 + N0 + COL variants take it (where measured); the bound's tie is now a measured tie.
+  The pipe with two activation slots measured slower (298382: 1:32:2 8.96 / 30.48 vs 8.28 / 27.05): not used there.
+
+**Mechanism 2 [M]: S 4096 loses on the 75 W clock, not in cycles.** Stamped AICLK (298173, a09u20): the head's 64-core
+pick 28.21 us at 1.199 GHz = 33.8 k cycles; tt-metal's 32 cores 27.79 us at 1.306 GHz = 36.3 k cycles. automatmul does the
+work in 7 % fewer cycles; the 75 W TDP limiter holds its 64 cores 8 % lower (QB2 at 125 W runs both at 1.35: 0.967 of
+tt). The batched price is at F_MAX (no clock solve, §2.47); solving it would not have moved the pick (every 32-core
+candidate priced and measured above, the clock included), so the lever is fewer cycles on the same 64 cores.
+
+**Fix (planner): the L1 weight's read-ahead pipe as a candidate.** TT2 reads a block, waits its last response, pushes:
+one block in flight, the first response's latency (~500 cycles) exposed per block. The batched program's read-ahead pipe
+(AMM_IN1_PIPE, three slots: the next block's reads issued before this block's barrier) keeps two blocks in flight and was
+not a candidate for an L1 weight (NWT-3: two blocks of 16 tiles in flight per core measured 1.52x on B384). Measured
+(298173 / 298186 / 298382, P V 32 heads d 64 S 4096, 64 cores column-major): pipe ibw 2 27.03-27.12 us at 1.195 GHz
+(32.3 k cycles), TT2 ibw 4 27.83-28.21, pipe ibw 4 30.77, pipe ibw 1 31.36; S 1024 8.17-8.42 vs 8.32-8.43.
+- Candidate: on column-major cores only (where measured), when its two blocks stay within L1SAT-1's per-core in-flight
+  limit (2 pcn ibw <= 16 weight tiles, the TT2 block's limit). Variants 34 (WFLUSH + COL) and 50 (+ N0).
+- Price (Little's law with two blocks in flight): a block's in1 read costs at least half of TT2's per-block read (issue
+  + first response + stream), besides its issue and its responses at the ejection port. Without the half-latency term the
+  pipe at ibw 1 priced below TT2 ibw 2 at the launch floor and measured 1-3 % slower (298382: Q K^T 8 heads S 256 d 64 / d
+  128 2.698 / 3.138 vs 2.669 / 3.059 us; P V 32 heads S 128 3.065 vs 3.039); with it those picks stay TT2.
+- Ties: on column-major cores the pipe ranks after TT2 (measured: Q K^T 8 heads S 256 d 64, equal prices at the launch
+  floor, TT2 2.669 vs pipe 2.698).
+- Moves (offline `sdrv` sweep, 64 attention cells x {QB2, Galaxy} + GDN B4 / B384 fp32 / bf16: GDN unchanged):
+  Galaxy P V 32 heads d 64 V interleaved S 256 / 1024 / 4096 -> the pipe ibw 2 (S 1024 50, else 34), Q K^T 8 heads S 256
+  d 64 -> TT2 + N0 + COL + I0S2 (307); QB2 P V 32 heads d 64 V interleaved S 128 / 256 / 1024 / 4096 -> the pipe ibw 2.
+  Planning unchanged (830-case set 0 moves, max 76 ms).
+
+**Not taken (measured, priced above):** pcn 2 (32 cores, no duplicated activation reads) with the pipe and N0
+column-major is the fastest measured: S 1024 7.79-7.80 us (0.905 of tt), S 4096 25.61-26.03 (0.935), at a higher clock
+(1.24-1.27 GHz: half the cores). The wormhole bound prices it 9.39 / 33.41 us: its busiest link (26.7 k flits, vs pcn 1's
+19.8 k) feeds ~3 readers per row, and the bound's M/D/1 residual (an open population) charges the 1.62x inflation it fits
+at 64 readers; a link fed by a few closed-loop readers queues at most their packets in flight (PV2-1, §4). Placement with
+shorter columns (column-major at height 5-9, offline) only raised the busiest link (up to 1.5x): not a lever.
+
+**Device [M] (final, 298421, bh-glx-110-a09u08, tree 459839327ea = head 21054ef0b24 + PV2, -Werror build, 0 warnings):**
+- `test_automatmul_io.py -k batched`: 19 passed.
+- Races (100k producer calls, consumer on NoC0 and NoC1, planted comparator check 1): PV's 7 cases + P V 32 heads d 64 V
+  interleaved S 1024 / S 4096 / DRAM out / DRAM in + Q K^T 8 heads S 256 d 64, default picks; and Q K^T 8 heads d 128, P V
+  S 1024 L1 / DRAM in / DRAM out forced 34, 50 and 307: 24 records, 0 bad words on both NoCs.
+- Moved cells, ABBA (us, a / b; head = the head's pick forced on this tree, the same program):
+
+| cell (Galaxy) | new | head | tt best | new / head | new / tt |
+|---|---|---|---|---|---|
+| P V 32 heads S 256 d 64 il | 3.613 / 3.612 | 3.757 / 3.756 | 4.110 / 4.108 (2:4) | 0.962 | 0.879 |
+| P V 32 heads S 1024 d 64 il (PV-1g) | 8.317 / 8.327 | 9.364 / 9.363 | 8.612 / 8.615 (2:8) | 0.889 | 0.966 |
+| P V 32 heads S 4096 d 64 il (PV-1g) | 27.104 / 27.117 | 27.828 / 27.838 | 27.357 / 27.365 (2:8) | 0.974 | 0.991 |
+| Q K^T 8 heads S 256 d 64 il | 2.609 / 2.608 | 2.609 / 2.609 | 3.595 / 3.595 (8:2) | 1.000 | 0.726 |
+
+- The attention sweep (62 measured cells, amm a / b against tt-metal's best of its whole config grid and REL3's best
+  config): every cell <= tt, geomean 0.805, worst 0.993 (P V 32 heads S 256 d 128 hs); PV-1g 0.967 / 0.990 (earlier
+  rounds: S 4096 0.972 at a09u20, 298382; 0.990 at a09u08, 298186). GDN B4 5.14 vs tt 6.55, B384 29.74 vs 42.39, bf16
+  16.77 vs 20.68, in DRAM 108.1 (picks unchanged).
+- QB2: not measured (TTOP QB2 paused, FailedMount). Its four moved cells are offline only (PV2-2, §4).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -18795,8 +18875,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   (scratchpad l1sat/sim/whs.cpp) reproduces the trend and is the place to derive it. Also: SPLIT with the in0 RISC on
   NoC0 on column-major cores (1.4-1.5x) is not separated by the bound and is not a candidate.
 - **PV-1: closed on QB2 by L1SAT (§2.43 L1SAT, 291402: 0.951 / 0.968 / 0.793 / 0.761 of tt).** On Galaxy d 128 is closed (0.823 / 0.854, 291793) but d 64 is not:
-  **PV-1g (open)**: S 1024 1.081 (the default's tie on the 12 x 10 grid; BL1_COL forced 0.956), S 4096 1.016 (BL1_COL
-  forced the same). Next: price the tie (the variant the bound cannot separate) and a Galaxy d 64 probe round.
+  **PV-1g: closed by PV2 (§2.101, Galaxy 298421: S 1024 0.967, S 4096 0.990 of tt; was 1.081 / 1.016).** The tie was
+  the activation's read-ahead on the column NoC (BL1_I0S2, kernel); S 4096 lost on the 75 W clock (64 cores at 1.20 GHz
+  vs tt's 32 at 1.31) while 7 % ahead in cycles, closed by the L1 read-ahead pipe as a candidate (Little's-law price).
+- **PV2-1 (§2.101): the wormhole bound over-prices few-reader links.** P V 32 heads d 64 at pcn 2 (32 cores, the pipe,
+  N0, column-major) measured 0.905 / 0.935 of tt on Galaxy but prices 1.2-1.3x the pick: the M/D/1 residual is an open
+  population's; a link fed by a few closed-loop readers queues at most their packets in flight. Pricing it moves every
+  L1 batched price (L1SAT's 12 calibration probes to re-check): not done. Also the 75 W clock (no clock solve in
+  plan_batched, priced at F_MAX): it favours fewer cores on Galaxy.
+- **PV2-2 (§2.101): QB2 moves unmeasured.** QB2 P V 32 heads d 64 V interleaved S 128 / 256 / 1024 / 4096 move to the
+  pipe ibw 2 (offline). TTOP QB2 was paused; on Galaxy the QB2 pick of S 128 measured 1.019x the QB2 head pick (3.087 vs
+  3.028 us, 298421; still 0.85 of tt). Measure on QB2 when it returns; S 128 is the one at risk.
 - **NWT-3b: closed by PV (§2.43 PV, 2026-12-17).** The "10 B/cycle per NoC1 reader" was the shared row link of readers
   on one grid row (NoC1 routes Y then X); the batched L1 program now swaps its NoCs where that prices lower (BL1_N0), and
   RD1_L1 is gone. The original entry: the NoC1 RISC's L1 reads at ~10 B/cycle per reader (RD1_L1, Measured), half the
