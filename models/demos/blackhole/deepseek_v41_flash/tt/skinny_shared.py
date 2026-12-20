@@ -111,14 +111,14 @@ class SkinnyShared:
         BP.generic_op(md, *CD.host(md, [h, self.w01, self.w2, out], lambda cores: self._program(cores, h, MT, out)))
         return out
 
-    def _program(self, cores, h, MT, out, wait=None):
+    def _program(self, cores, h, MT, out, wait=None, rect=None, cb_ids=None):
         """``wait`` = (semaphore id, count): the weight readers start once that semaphore of their core reached count (tt/router_shared.py:
         the router's weight reads land first); the semaphore is added to the program."""
         md = self.md
         xc = h.layout == ttnn.ROW_MAJOR_LAYOUT
         vcs = SK._vcs(cores)
         phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(c.x, c.y)) for c in cores]
-        rect = BP.rect_enabled()
+        rect = BP.rect_enabled() if rect is None else rect
         core_set, idle = (
             BP.spans(cores) if rect else (_core_set(cores), [])
         )  # DSV41_DENSE_RECT: kernels on column spans
@@ -143,7 +143,9 @@ class SkinnyShared:
             CB_ZERO16,
             CB_TMP,
             CB_TMP16,
-        ) = range(19)
+        ) = (
+            range(19) if cb_ids is None else cb_ids
+        )  # (cb_ids: 19 ids, for a guest inside another op's program, tt/ovl_shmoe.py)
         cbs = [
             SK._tiny_cb(core_set, CB_X, self.KT * MT),
             SK._ring_cb(core_set, CB_W, ring, self.tb, self.wdt),
@@ -303,6 +305,7 @@ class SkinnyShared:
             0x5B1,
             self.tb,
             int(rect),
+            *(() if cb_ids is None else (tuple(cb_ids),)),
             tuple(wait or ()),
             MT,
             xc,

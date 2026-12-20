@@ -623,7 +623,8 @@ class FuseTailAR:
         if pf:
             from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
 
-            pf = [dict(j, buf=kft_fpf.new_buffer(self.md, j)) for j in pf]
+            # (a job that already has a buffer was partly read by an earlier host program, tt/ovl_pf.py: this call_post reads the rest)
+            pf = [j if j.get("buf") is not None else dict(j, buf=kft_fpf.new_buffer(self.md, j)) for j in pf]
         fio = [t for j in pf for t in (j["src"], j["buf"])]
         if tail is not None:
             # DSV41_KF_TAIL_TAILAR: ``part`` is written by the MoE tail inside this program (tail = the moe_tail inputs, see FusedTail)

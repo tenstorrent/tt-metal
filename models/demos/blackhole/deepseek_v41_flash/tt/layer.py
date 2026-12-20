@@ -26,6 +26,7 @@ from models.demos.blackhole.deepseek_v41_flash.tt import dram_levers as _DL
 from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as _FT
 from models.demos.blackhole.deepseek_v41_flash.tt import mhc_collapse as _MC
 from models.demos.blackhole.deepseek_v41_flash.tt import mhc_stream_pool
+from models.demos.blackhole.deepseek_v41_flash.tt import ovl_pf as _OVL
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc import DSV41MHC, _flag, _odd_t, _pad_rows, _slice_rows
 from models.demos.blackhole.deepseek_v41_flash.tt.moe_block import DSV41MoEBlock
 from models.demos.blackhole.deepseek_v41_flash.tt.shared_expert_v2 import (
@@ -345,9 +346,25 @@ class DSV41Layer:
         )
         if _ft_on:
             self.attention._ft_defer = True
+        _ovl = None
+        if _ft_on and fuse_pre and _OVL.enabled() and _OVL.warm((id(self), T)):
+            # DSV41_OVL_PFHOST: the attention-side call_post's prefetch jobs go to the attention front's idle cores (tt/ovl_pf.py);
+            # the FFN front's L1 outputs first, above the buffers the front allocates (as for the call_post below)
+            _ovl = [_kft_front_job(self.mhc_ffn, xp), self._kft_router_job(T, forced_routing)]
+            if any(j is not None for j in _ovl):
+                from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import front_l1_outputs
+
+                _ffn_outs = front_l1_outputs(self.mesh_device, int(xp.shape[0]), int(xp.shape[3]), True)
+                _OVL.post(self.mesh_device, _ovl)
+            else:
+                _ovl = None
         a = self.attention.forward(h, st)  # [1,1,T,D] bf16, replicated (a FusedPartial with DSV41_FUSE_TAIL)
         _CD.flush(self.mesh_device)  # attn_comb complete (a no-op when attn_front took the deferred Sinkhorn)
         mark("attention")
+        if _ovl is not None and not isinstance(a, _FT.FusedPartial):
+            # no call_post follows: a partly read buffer is freed, a fully read one stays armed
+            _OVL.drop(self.mesh_device)
+            _ovl = None
         _MC.WANT = (
             getattr(self, "skin_sh", None) is not None
             and os.environ.get("DSV41_SKINNY_SHARED") == "1"
@@ -359,14 +376,20 @@ class DSV41Layer:
         ):  # DSV41_FUSE_TAIL: all-reduce + attention-side mHC post in ONE program (tt/fuse_tail_ar.py)
             self.attention._ft_defer = False
             _buf = mhc_stream_pool.get(self.mesh_device, T, int(xp.shape[3]), self.mhc_pool_tag, "attn")
-            _pf = [_kft_front_job(self.mhc_ffn if fuse_pre else None, xp), self._kft_router_job(T, forced_routing)]
-            if fuse_pre and any(j is not None for j in _pf):
+            _pf = (
+                _OVL.collect(self.mesh_device, _ovl)
+                if _ovl is not None
+                else [_kft_front_job(self.mhc_ffn if fuse_pre else None, xp), self._kft_router_job(T, forced_routing)]
+            )
+            if fuse_pre and _ovl is None and any(j is not None for j in _pf):
                 # DSV41_KF_TAIL_FPF / _RPF: the FFN front's L1 outputs first, above the transient prefetch buffers the call_post allocates;
                 # allocated under them they would push the moe_compute output shard down by the buffers' size (mhc_pre.front_l1_outputs)
                 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import front_l1_outputs
 
                 _ffn_outs = front_l1_outputs(self.mesh_device, int(xp.shape[0]), int(xp.shape[3]), True)
             x2 = _FT.shared(self.mesh_device).call_post(a.part, xp, attn_comb, attn_post, _buf, pf=_pf)
+            if _ovl is not None:
+                _OVL.settle(self.mesh_device, _pf)
             ttnn.deallocate(a.part)
             fused = None
             if not fuse_pre:
@@ -431,11 +454,26 @@ class DSV41Layer:
                     _MC.LAST_COMPACT
                 )  # compact copy of h written by the collapse+norm program (DSV41_SKINNY_HC=1), freed right after this consumer
                 rs = None
+                shmoe = False
                 if hcm is None and forced_routing is None and os.environ.get("DSV41_ROUTER_SHARED", "0") == "1":
+                    from models.demos.blackhole.deepseek_v41_flash.tt import ovl_shmoe as _SHM
                     from models.demos.blackhole.deepseek_v41_flash.tt import router_shared as _RS
 
-                    rs = _RS.run(getattr(self.moe, "gate", None), self.skin_sh, h, int(h.shape[2]))
-                if rs is not None:
+                    shmoe = _SHM.enabled(
+                        int(h.shape[2])
+                    )  # DSV41_OVL_SHMOE: the router alone; the shared expert inside moe_compute
+                    rs = _RS.run(getattr(self.moe, "gate", None), self.skin_sh, h, int(h.shape[2]), shared=not shmoe)
+                if rs is not None and shmoe:
+                    forced_routing = rs[1]
+                    part = ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([1, 1, 32, 5120]),
+                        ttnn.bfloat16,
+                        ttnn.TILE_LAYOUT,
+                        self.mesh_device,
+                        ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    _SHM.post(self.mesh_device, self.skin_sh, h, int(h.shape[2]), part)
+                elif rs is not None:
                     part, forced_routing = rs
                 else:
                     part = self.skin_sh(hcm if hcm is not None else h, int(h.shape[2]))

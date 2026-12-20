@@ -973,6 +973,33 @@ AllToAllDispatchMetadataDeviceOperation::AllToAllDispatchMetadataSparse::create_
     return workload_descriptor;
 }
 
+tt::tt_metal::experimental::MeshProgramDescriptor all_to_all_dispatch_metadata_mesh_descriptor(
+    const AllToAllDispatchMetadataDeviceOperation::operation_attributes_t& operation_attributes,
+    const AllToAllDispatchMetadataDeviceOperation::tensor_args_t& tensor_args) {
+    TT_FATAL(
+        operation_attributes.cross_device_semaphore.has_value() && tensor_args.optional_output_tensors.has_value(),
+        "all_to_all_dispatch_metadata_descriptor: persistent mode only (output tensors and cross_device_semaphore)");
+    AllToAllDispatchMetadataDeviceOperation::validate_on_program_cache_miss(operation_attributes, tensor_args);
+    auto* mesh_device = tensor_args.input_tensor.device();
+    auto outputs = tensor_args.optional_output_tensors.value();
+    const ttnn::MeshCoordinateRangeSet coords(ttnn::MeshCoordinateRange(mesh_device->shape()));
+    tt::tt_metal::experimental::MeshProgramDescriptor mesh_desc;
+    for (const auto& coord : coords.coords()) {
+        mesh_desc.mesh_programs.emplace_back(
+            ttnn::MeshCoordinateRange(coord),
+            build_all_to_all_dispatch_metadata_program_descriptor(
+                operation_attributes,
+                tensor_args,
+                outputs,
+                coord,
+                coords,
+                std::nullopt,
+                operation_attributes.cross_device_semaphore.value(),
+                true));
+    }
+    return mesh_desc;
+}
+
 void AllToAllDispatchMetadataDeviceOperation::AllToAllDispatchMetadataSparse::override_runtime_arguments(
     tt::tt_metal::Program& program,
     const operation_attributes_t& operation_attributes,
