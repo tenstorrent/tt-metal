@@ -10,7 +10,7 @@
 #include "tt_metal/fabric/fabric_builder.hpp"
 #include "tt_metal/fabric/fabric_init.hpp"
 #include "tt_metal/fabric/mcast_reverse_tree.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/context/context_types.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/dispatch/dispatch_core_common.hpp"
@@ -108,6 +108,9 @@ void exchange_fabric_router_channel_layouts(tt::tt_metal::MetalEnvImpl& env_impl
 std::unique_ptr<tt::tt_metal::Program> compile_fabric_program(
     tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::IDevice* device, FabricDeviceBuild build) {
     build.builder->create_kernels();
+    if (env_impl.get_control_plane().get_fabric_context().get_rtoptions().get_generate_fabric_manifest()) {
+        build.builder->publish_manifest_chip();
+    }
     build.program->impl().compile(
         device, env_impl.get_control_plane().get_fabric_context().get_rtoptions().get_fast_dispatch());
     return std::move(build.program);
@@ -201,7 +204,7 @@ void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::
             sender_bookkeeping_zeros,
             CoreType::ETH);
         if (router_config.inter_domain_ctrl_address != 0) {
-            std::vector<uint32_t> ctrl_zeros(sizeof(InterDomainRouterControl) / sizeof(uint32_t), 0);
+            std::vector<uint32_t> ctrl_zeros(router_config.inter_domain_ctrl_size / sizeof(uint32_t), 0);
             tt::tt_metal::detail::WriteToDeviceL1(
                 device, router_logical_core, router_config.inter_domain_ctrl_address, ctrl_zeros, CoreType::ETH);
         }

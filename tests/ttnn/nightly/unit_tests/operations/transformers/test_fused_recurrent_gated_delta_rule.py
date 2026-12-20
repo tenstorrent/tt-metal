@@ -31,12 +31,14 @@ from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import 
     P150_CORES,
     PCC_MIN,
     SHAPES,
+    STATE_MODES,
     V,
     accuracy_cases,
     assert_accuracy,
     assert_compatibility_golden,
     assert_decode_matches_golden,
     assert_multi_token_equals_chained,
+    assert_slices_equal_whole_head,
     case_id,
     golden_case_id,
     golden_cases,
@@ -223,6 +225,31 @@ def test_ring_mode_matches_golden(device, shape, B, T, dtype, norm):
     x_b = make_inputs(B, T, sh.num_key_heads, HV, K, V, seed=seed + 1, normalize_qk=not norm)
     call_and_check(x_b, idx, ring_a[idx].reshape(B, HV, K, V), "second call")
     assert device.num_program_cache_entries() == entries, "the second call compiled a new program"
+
+
+def slice_cases():
+    """(shape, B, T, mode): every served shape at B 1 in every state mode, and the 27B TP 4 head count at B 2, where
+    four slices per head fill 96 cores. T is 1 for the modes that leave one state and 3 for the per-token ones."""
+    for name, sh in SHAPES.items():
+        if not sh.supported_today:
+            continue
+        for mode in STATE_MODES:
+            yield name, 1, (3 if mode in ("per_token", "ring") else 1), mode
+    for mode in STATE_MODES:
+        yield "qwen27b_tp4", 2, 4, mode
+
+
+@pytest.mark.parametrize(
+    "dtype, norm", [pytest.param(ttnn.float32, False, id="fp32"), pytest.param(ttnn.bfloat16, True, id="bf16-norm")]
+)
+@pytest.mark.parametrize(
+    "shape, B, T, mode", [pytest.param(*c, id=f"{c[0]}-B{c[1]}-T{c[2]}-{c[3]}") for c in slice_cases()]
+)
+def test_slices_equal_whole_head(device, shape, B, T, mode, dtype, norm):
+    """A head split into 2 and into 4 V-slices, one core per slice, gives the bits of the whole head on one core: o and
+    the state the mode leaves (the final state, from a given state and from zeros; the per-token states; the caller's
+    state in place, with its extra row; the ring)."""
+    assert_slices_equal_whole_head(device, shape, B, T, mode, dtype=dtype, norm=norm)
 
 
 @pytest.mark.parametrize("B", [1, 8])

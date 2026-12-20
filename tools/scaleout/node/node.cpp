@@ -302,7 +302,7 @@ NodeType get_bh_glx_rev_from_system() {
             return *cached;
         }
         auto device = tt::umd::TTDevice::create(pci_devices[0]);
-        device->init_tt_device();
+        device->init_device();
         board_id = device->get_board_id();
     } catch (const std::exception& e) {
         log_warning(

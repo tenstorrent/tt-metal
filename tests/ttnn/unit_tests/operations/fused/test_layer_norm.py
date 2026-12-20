@@ -24,34 +24,28 @@ class AllCloseThresholds:
 PAD_VALUE = -42
 
 
-@pytest.mark.parametrize("sharded", [False, True])
-@pytest.mark.parametrize("legacy_reduction", [False, True])
-@pytest.mark.parametrize("use_welford", [False, True])
-@pytest.mark.parametrize("legacy_rsqrt", [False, True])
-def test_layer_norm_deprecated_legacy_rsqrt(sharded, legacy_reduction, use_welford, legacy_rsqrt):
-    config_type = ttnn.LayerNormDefaultProgramConfig
+def _layer_norm_config_kwargs(sharded, legacy_reduction, use_welford):
     kwargs = {"legacy_reduction": legacy_reduction, "use_welford": use_welford}
-    if sharded:
-        config_type = ttnn.LayerNormShardedMultiCoreProgramConfig
-        kwargs.update(
-            compute_with_storage_grid_size=ttnn.CoreCoord(1, 1),
-            subblock_w=1,
-            block_h=1,
-            block_w=1,
-            inplace=False,
-        )
-    expected = config_type(**kwargs)
-    config = config_type(**kwargs, legacy_rsqrt=legacy_rsqrt)
-    assert config.legacy_rsqrt is False
-    assert config.legacy_reduction is legacy_reduction
-    assert config.use_welford is use_welford
-    assert repr(config) == repr(expected)
-    config.legacy_rsqrt = True
-    assert config.legacy_rsqrt is False
-    assert repr(config) == repr(expected)
-    config.legacy_rsqrt = False
-    assert repr(config) == repr(expected)
-    assert "deprecated" in config_type.__init__.__doc__.lower()
+    if not sharded:
+        return ttnn.LayerNormDefaultProgramConfig, kwargs
+    kwargs.update(
+        compute_with_storage_grid_size=ttnn.CoreCoord(1, 1),
+        subblock_w=1,
+        block_h=1,
+        block_w=1,
+        inplace=False,
+    )
+    return ttnn.LayerNormShardedMultiCoreProgramConfig, kwargs
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_layer_norm_legacy_rsqrt_removed(sharded, expect_error):
+    """legacy_rsqrt is removed (#56336): neither constructor accepts it and neither config has the attribute."""
+    config_type, kwargs = _layer_norm_config_kwargs(sharded, False, False)
+    with expect_error(TypeError, "incompatible function arguments"):
+        config_type(**kwargs, legacy_rsqrt=False)
+    assert not hasattr(config_type(**kwargs), "legacy_rsqrt")
+    assert ".. versionchanged:: 0.85" in config_type.__init__.__doc__
 
 
 def assert_output_accuracy(torch_output, ttnn_output, use_welford=False):
@@ -612,6 +606,53 @@ def test_large_layer_norm_wide_rows_with_weight_and_bias(device, h, w):
     assert output_tensor.count_nonzero() > 0
 
     assert_output_accuracy(torch_output_tensor, output_tensor)
+
+
+# Rows too wide for L1 select the large-tensor kernel; fp32 without a residual builds it with WELFORD_FP32_ALIAS.
+# That kernel takes TILE gamma/beta only.
+@pytest.mark.parametrize(
+    "dtype, w, has_affine, atol, frobenius_threshold, pcc_threshold",
+    [
+        (torch.float32, 32768, False, 0.02, 0.02, 0.999),
+        (torch.float32, 32768, True, 0.02, 0.02, 0.999),
+        (torch.bfloat16, 8192, True, 0.3, 0.12, 0.995),
+    ],
+    ids=["fp32", "fp32_affine", "bf16_affine"],
+)
+def test_large_layer_norm_welford_wide_rows(device, dtype, w, has_affine, atol, frobenius_threshold, pcc_threshold):
+    torch.manual_seed(0)
+    h = 32
+    torch_input_tensor = (torch.rand((h, w)) + 100).to(dtype)
+    torch_weight = torch.rand((w,), dtype=dtype) if has_affine else None
+    torch_bias = torch.rand((w,), dtype=dtype) if has_affine else None
+    torch_output_tensor = torch.nn.functional.layer_norm(
+        torch_input_tensor.double(),
+        normalized_shape=[w],
+        weight=torch_weight.double() if has_affine else None,
+        bias=torch_bias.double() if has_affine else None,
+    )
+
+    input_tensor = ttnn.from_torch(torch_input_tensor, layout=ttnn.TILE_LAYOUT, device=device)
+    weight = ttnn.from_torch(torch_weight, layout=ttnn.TILE_LAYOUT, device=device) if has_affine else None
+    bias = ttnn.from_torch(torch_bias, layout=ttnn.TILE_LAYOUT, device=device) if has_affine else None
+    output_tensor = ttnn.layer_norm(
+        input_tensor,
+        weight=weight,
+        bias=bias,
+        program_config=ttnn.LayerNormDefaultProgramConfig(use_welford=True),
+        recip_tensor=create_recip_tensor(device, w, use_welford=True),
+    )
+    output_tensor = ttnn.to_torch(output_tensor)
+
+    assert torch.isfinite(output_tensor).all()
+    assert_numeric_metrics(
+        torch_output_tensor,
+        output_tensor,
+        rtol=0,
+        atol=atol,
+        frobenius_threshold=frobenius_threshold,
+        pcc_threshold=pcc_threshold,
+    )
 
 
 @pytest.mark.parametrize("h, w", [(24, 42), (2048, 2048)])

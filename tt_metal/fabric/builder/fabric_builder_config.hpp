@@ -10,6 +10,7 @@
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "tt_metal/hostdevcommon/api/hostdevcommon/fabric_common.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_channel_progress_log_types.hpp"
 #include <tt-umd/types/arch.hpp>
 #include <vector>
 #include <algorithm>
@@ -40,7 +41,6 @@ struct FabricEriscDatamoverOptions {
     eth_chan_directions direction = eth_chan_directions::EAST;  // only used by 2D to get the correct router direction
     tt::ARCH arch = tt::ARCH::Invalid;                          // selects the per-arch buffer slot tables
     bool vc2_forwards = false;                                  // VC2's senders forward, none is a worker
-    bool inter_domain = false;                                  // VC1 rides the domain torus
 };
 
 namespace builder_config {
@@ -60,6 +60,11 @@ static constexpr std::size_t num_sender_channels_2d_mesh = 4;
 // Wider family counts are derived from the wiring rules. Express and Z-boundary families both
 // reach 5 VC0 / 4 VC1 senders through different wiring.
 
+// An inter-domain router's relay sender (VC0), which takes what a same-side router whose link is down relays: past
+// the widest VC0 (the worker and four directions), so an inter-domain fabric's VC0 is one wider.
+static constexpr std::size_t inter_domain_relay_sender_channel = 5;
+static constexpr std::size_t num_sender_channels_2d_vc0_inter_domain = inter_domain_relay_sender_channel + 1;
+
 // VC2: 1 sender channel (worker-type, neighbour exchange) + 1 receiver (non-Z only)
 static constexpr std::size_t num_sender_channels_vc2 = 1;
 static constexpr std::size_t num_receiver_channels_vc2 = 1;
@@ -78,8 +83,11 @@ static constexpr std::size_t num_max_sender_channels_without_vc2_forwarding =
     std::max({num_sender_channels_1d, num_sender_channels_2d_with_vc2});
 // A forwarding VC2's senders: one per other direction it turns from, Z included (inter-domain fabrics).
 static constexpr std::size_t num_sender_channels_vc2_forwarding = 4;
-// Absolute maximum -- used for host-side array sizing.
-static constexpr std::size_t num_max_sender_channels = num_sender_channels_2d + num_sender_channels_vc2_forwarding;
+// Absolute maximum -- used for host-side array sizing: the widest 2D family with an inter-domain router's relay sender
+// (VC0), and a forwarding VC2's senders.
+static constexpr std::size_t num_max_sender_channels =
+    num_sender_channels_2d + (num_sender_channels_2d_vc0_inter_domain - inter_domain_relay_sender_channel) +
+    num_sender_channels_vc2_forwarding;
 static constexpr std::size_t num_receiver_channels_1d = 1;
 // Without VC2 -- VC2 receiver is added dynamically.
 static constexpr std::size_t num_receiver_channels_2d = 2;  // VC0(1) + VC1(1)
@@ -103,9 +111,13 @@ static constexpr std::size_t num_downstream_edms_2d_vc1_wide =
 static constexpr std::size_t num_downstream_edms_1d = num_downstream_edms_vc0;
 static constexpr std::size_t num_downstream_edms_2d = num_downstream_edms_2d_vc0 + num_downstream_edms_2d_vc1;
 static constexpr std::size_t max_downstream_edms_without_vc2_forwarding = 8;
-// VC0 and VC1 four each (3 mesh + Z: an inter-domain Z perimeter router is a boundary router), and a forwarding VC2's
-// four domain directions
-static constexpr std::size_t max_downstream_edms = 12;
+// The router packs its teardown semaphores densely across VCs (VC1's after VC0's, VC2's after VC1's), so the table
+// must hold every VC's widest fanout at once: an express/wide intermesh router (or an inter-domain Z perimeter router,
+// a boundary router) forwards VC0 and VC1 four ways each and VC2 up to four more.
+static constexpr std::size_t max_downstream_edms =
+    num_downstream_edms_2d_vc0_express + num_downstream_edms_2d_vc1_wide + num_sender_channels_vc2_forwarding;
+// The router reads MAX_NUM_SENDER_CHANNELS teardown semaphores.
+static_assert(max_downstream_edms <= num_max_sender_channels);
 
 // 2D mesh directions (N, E, S, W)
 static constexpr uint32_t num_mesh_directions_2d = 4;
@@ -146,10 +158,10 @@ constexpr uint32_t bubble_flow_control_injection_min_free_slots(uint32_t far_rec
     return std::max(arch_floor, beyond_cap);
 }
 
-// VC0, plus VC1 where it rides a domain torus. Injection flags and the protected-slot check share this.
-// Other fabrics leave VC1 unguarded (#68432).
-constexpr bool bubble_flow_control_enabled_on_vc(uint32_t vc, bool inter_domain) {
-    return vc == 0 || (inter_domain && vc == 1);
+// The VCs that route over ring/torus wraps: VC0, and VC1, which carries landed inter-mesh traffic around the destination
+// mesh. Injection flags, the protected-slot check and first-level ACKs share this.
+constexpr bool bubble_flow_control_enabled_on_vc(uint32_t vc, Topology topology) {
+    return is_ring_or_torus(topology) && vc <= 1;
 }
 
 uint32_t get_sender_channel_count(bool is_2D_routing);
@@ -172,6 +184,13 @@ uint32_t get_vc0_downstream_edm_count(bool is_2D_routing, bool express_routing_e
 uint32_t get_vc1_downstream_edm_count(bool is_2D_routing, bool express_routing_enabled = false);
 
 }  // namespace builder_config
+
+// The channel progress log has a record for every channel and VC any router can have.
+static_assert(
+    k_channel_progress_log_sender_channels == builder_config::num_max_sender_channels &&
+        k_channel_progress_log_receiver_channels == builder_config::num_max_receiver_channels &&
+        k_channel_progress_log_vcs == builder_config::MAX_NUM_VCS,
+    "RouterChannelProgressLog's channel counts are the builder's maximums");
 
 /**
  * Structure to hold all parameters needed for allocator construction.

@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <sys/mman.h>
 #include <thread>
 #include <tuple>
@@ -22,6 +23,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd/system_memory/sysmem_buffer.hpp>
+#include <tt-umd/system_memory/system_memory_allocator.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <tt-umd/driver_atomics.hpp>
 #include <tt-umd/io_window/io_window.hpp>
@@ -148,10 +150,10 @@ uint64_t pin_host_pages(ExitWrite& exit_write, void* va, size_t size) {
 
 std::unique_ptr<tt::umd::SysmemBuffer> allocate_host_buffer(
     tt::umd::Cluster& cluster, ChipId chip, size_t size, uint64_t& device_addr) {
-    auto* sysmem = cluster.get_chip(chip)->get_sysmem_manager();
-    TT_FATAL(sysmem != nullptr, "drisc_service: chip {} has no sysmem manager", chip);
-    // Never mapped to the NoC: KMD hands out iATU regions from address 0 up, and tt-metal requires its own at 0.
-    auto buffer = sysmem->allocate_sysmem_buffer(size, false);
+    auto* allocator = cluster.get_chip(chip)->get_system_memory_allocator();
+    TT_FATAL(allocator != nullptr, "drisc_service: chip {} has no system memory allocator", chip);
+    // Never bound to the NoC: KMD hands out iATU regions from address 0 up, and tt-metal requires its own at 0.
+    auto buffer = allocator->allocate_buffer(size, /*bind_to_noc=*/false);
     TT_FATAL(
         below_pcie_direct_window_end(buffer->get_iova(), size),
         "drisc_service: host buffer on chip {} got IOVA {:#x}, past the {:#x} its PCIe tile passes through. KMD 2.9 "
@@ -241,11 +243,15 @@ const tt::llrt::RunTimeOptions& runtime_options() {
 }
 
 metal_SocDescriptor soc_descriptor(tt::umd::Cluster& cluster, ChipId chip) {
-    tt::umd::SocDescriptor soc = cluster.get_soc_descriptor(chip);
+    const tt::umd::SocDescriptor& soc = cluster.get_soc_descriptor(chip);
     TT_FATAL(soc.arch == tt::ARCH::BLACKHOLE, "drisc_service: chip {} is not Blackhole", chip);
-    soc.device_descriptor_file_path =
+    std::string dram_metadata_yaml_path =
         get_soc_description_file(tt::ARCH::BLACKHOLE, tt::TargetDevice::Silicon, runtime_options());
-    return metal_SocDescriptor(soc, tt::BoardType::UNKNOWN, read_mrisc_noc2axi_ports(cluster.get_tt_device(chip)));
+    return metal_SocDescriptor(
+        soc,
+        tt::BoardType::UNKNOWN,
+        read_mrisc_noc2axi_ports(cluster.get_tt_device(chip)),
+        std::move(dram_metadata_yaml_path));
 }
 
 SeatClientImpl::SeatClientImpl(

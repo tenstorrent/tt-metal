@@ -21,9 +21,9 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4.modeling_deepseek_v4 import DeepseekV4CSACompressor
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
+from models.demos.deepseek_v3_d_p.reference.attention_ops import DeepseekV4CSACompressor
 from models.demos.deepseek_v3_d_p.tests.op_unit_tests.test_csa_compressor import _torch_csa_compressor
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import V4_MESH_CONFIGS
 from models.demos.deepseek_v3_d_p.tests.pcc.v4_test_utils import V4_SEED, v4_reference_config
 from models.demos.deepseek_v3_d_p.tt.mla.compressor import CSA_STATE_ROWS, TtCSACompressor
@@ -68,7 +68,7 @@ def _golden_state(
 def test_csa_compressor_mesh(mesh_device, device_params, topology, local_seq_len, tail):
     torch.manual_seed(V4_SEED)
 
-    config = v4_reference_config(DeepSeekV4FlashConfig)
+    config = v4_reference_config(FlashShape)
     reference = DeepseekV4CSACompressor(config).eval()
     with torch.no_grad():
         reference.position_bias.normal_(0.0, 0.02)

@@ -3,16 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // tensix_sync() on its own must wait for a MOP that is still expanding. Each TRISC runs a MOP whose
-// only instruction increments a GPR, with or without a tensix_sync() behind it, and reads the GPR
-// back from the RISC: a read short of the programmed increments means the sync returned early.
+// only instruction increments a GPR, then tensix_sync(), and reads the GPR back from the RISC: a read
+// short of the programmed increments means the sync returned early.
 //
 // Result words per thread, at word offset 256 * thread (0 unpack, 1 math, 2 pack):
 //   0     magic
 //   1     increments programmed into the long MOP
-//   2, 3  long MOP: counter read with no sync, with tensix_sync
-//   4, 5  short MOP: runs whose read missed an increment, with no sync, with tensix_sync
-//   6     short MOP runs per arm
-//   7     increments per short MOP run
+//   2     long MOP: counter read after tensix_sync
+//   3     short MOP: runs whose read after tensix_sync missed an increment
+//   4     short MOP runs
+//   5     increments per short MOP run
 
 #include <cstdint>
 
@@ -35,12 +35,13 @@ constexpr std::uint32_t RESULT_MAGIC          = 0x4D4F5053;
 constexpr std::uint32_t WORDS_PER_THREAD      = 256;
 constexpr std::uint32_t LONG_INCREMENTS_WORD  = 1;
 constexpr std::uint32_t LONG_COUNT_WORD       = 2;
-constexpr std::uint32_t SHORT_MISS_WORD       = 4;
-constexpr std::uint32_t SHORT_TRIALS_WORD     = 6;
-constexpr std::uint32_t SHORT_INCREMENTS_WORD = 7;
+constexpr std::uint32_t SHORT_MISS_WORD       = 3;
+constexpr std::uint32_t SHORT_TRIALS_WORD     = 4;
+constexpr std::uint32_t SHORT_INCREMENTS_WORD = 5;
 
 // No LLK runs on any thread in this test, so every GPR is free.
 constexpr std::uint32_t COUNTER_GPR = 62;
+constexpr std::uint32_t ONE_GPR     = 61;
 
 // Loop lengths are 10-bit fields in the MOP configuration.
 constexpr std::uint32_t LONG_MOP_OUTER       = 1000;
@@ -51,27 +52,17 @@ constexpr std::uint32_t SHORT_MOP_INNER      = 64;
 constexpr std::uint32_t SHORT_MOP_INCREMENTS = SHORT_MOP_OUTER * SHORT_MOP_INNER;
 constexpr std::uint32_t SHORT_MOP_TRIALS     = 4096;
 
-constexpr std::uint32_t NO_SYNC     = 0;
-constexpr std::uint32_t TENSIX_SYNC = 1;
-constexpr std::uint32_t NUM_ARMS    = 2;
-
-// counter = counter + 1 on the scalar unit: operand B is the immediate 1, not a register.
-constexpr std::uint32_t OP_INCREMENT_COUNTER = TT_OP_ADDDMAREG(1 /*OpBisConst*/, COUNTER_GPR, 1 /*OpBRegIndex, the immediate*/, COUNTER_GPR);
-
-inline void sync_for_arm(const std::uint32_t arm)
-{
-    if (arm == TENSIX_SYNC)
-    {
-        tensix_sync();
-    }
-}
+// counter = counter + one on the scalar unit, with both operands in GPRs.
+constexpr std::uint32_t OP_INCREMENT_COUNTER = TT_OP_ADDDMAREG(0 /*OpBisConst*/, COUNTER_GPR, ONE_GPR, COUNTER_GPR);
 
 inline void reset_counter()
 {
-    // Drain the previous arm, zero the counter, and let the zero land before the next MOP is pushed.
+    // Drain the previous MOP, zero the counter, set the increment, and let both land before the next MOP is pushed.
     tensix_sync();
     TTI_SETDMAREG(0 /*Payload_SigSelSize*/, 0 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, LO_16(COUNTER_GPR));
     TTI_SETDMAREG(0 /*Payload_SigSelSize*/, 0 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, HI_16(COUNTER_GPR));
+    TTI_SETDMAREG(0 /*Payload_SigSelSize*/, 1 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, LO_16(ONE_GPR));
+    TTI_SETDMAREG(0 /*Payload_SigSelSize*/, 0 /*Payload_SigSel*/, 0 /*SetSignalsMode*/, HI_16(ONE_GPR));
     tensix_sync();
 }
 
@@ -93,33 +84,25 @@ inline void run_probe(volatile std::uint32_t* out)
 
     ckernel_template long_mop(LONG_MOP_OUTER, LONG_MOP_INNER, OP_INCREMENT_COUNTER);
     long_mop.program();
-    for (std::uint32_t arm = NO_SYNC; arm < NUM_ARMS; arm++)
-    {
-        reset_counter();
-        long_mop.run();
-        sync_for_arm(arm);
-        out[LONG_COUNT_WORD + arm] = read_counter();
-    }
-
+    reset_counter();
+    long_mop.run();
     tensix_sync();
+    out[LONG_COUNT_WORD] = read_counter();
+
     ckernel_template short_mop(SHORT_MOP_OUTER, SHORT_MOP_INNER, OP_INCREMENT_COUNTER);
     short_mop.program();
-    for (std::uint32_t arm = NO_SYNC; arm < NUM_ARMS; arm++)
+    reset_counter();
+    std::uint32_t misses = 0;
+    for (std::uint32_t trial = 1; trial <= SHORT_MOP_TRIALS; trial++)
     {
-        reset_counter();
-        std::uint32_t misses = 0;
-        for (std::uint32_t trial = 1; trial <= SHORT_MOP_TRIALS; trial++)
+        short_mop.run();
+        tensix_sync();
+        if (read_counter() != trial * SHORT_MOP_INCREMENTS)
         {
-            short_mop.run();
-            sync_for_arm(arm);
-            if (read_counter() != trial * SHORT_MOP_INCREMENTS)
-            {
-                misses++;
-            }
+            misses++;
         }
-        out[SHORT_MISS_WORD + arm] = misses;
     }
-    tensix_sync();
+    out[SHORT_MISS_WORD] = misses;
 }
 
 } // namespace

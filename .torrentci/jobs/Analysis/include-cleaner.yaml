@@ -27,16 +27,11 @@ jobs:
             memory: 24Gi
             ephemeral-storage: 50Gi
     env:
-      - name: CMAKE_BUILD_PARALLEL_LEVEL
-        value: '8'
-      - name: CCACHE_COMPILERCHECK
-        value: content
-      - name: CCACHE_BASEDIR
-        value: /workspace
-      - name: CPM_SOURCE_CACHE
-        value: /workspace/.cpmcache
-      - name: GIT_CEILING_DIRECTORIES
-        value: /workspace/.cpmcache
+      CMAKE_BUILD_PARALLEL_LEVEL: '8'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
     # No keyed CPM cache (interim until the source mirror retires it, tenstorrent/torrentci#2990):
     # a restore only ever found a stale main entry, and a save was never read back (#5428).
     steps:

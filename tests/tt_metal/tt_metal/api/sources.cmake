@@ -4,11 +4,13 @@
 set(UNIT_TESTS_API_SOURCES
     allocator/test_address_ranges.cpp
     allocator/test_allocation_request.cpp
+    allocator/test_bank_layout.cpp
     allocator/test_free_list_opt_allocator.cpp
     allocator/test_l1_banking_allocator.cpp
     allocator/test_overlapped_bank_manager.cpp
     allocator/test_per_core_bank_manager.cpp
     allocator/test_size_class_index.cpp
+    allocator/test_trace_region.cpp
     circular_buffer/test_CircularBuffer_allocation.cpp
     circular_buffer/test_CircularBuffer_creation.cpp
     circular_buffer/test_CircularBuffer_non_blocking.cpp
@@ -48,6 +50,7 @@ set(UNIT_TESTS_API_SOURCES
     test_filesystem_utils.cpp
     test_simulator_target_devices.cpp
     test_tt_memory.cpp
+    test_elf_host_shared_object.cpp
     test_graph_tracking.cpp
     test_cb_statistics.cpp
     test_buffer_region.cpp
@@ -68,6 +71,7 @@ set(UNIT_TESTS_API_SOURCES
     test_host_buffer.cpp
     test_host_write_dma.cpp
     test_kernel_compile_cache.cpp
+    test_kernel_cores.cpp
     test_kernel_creation.cpp
     test_offline_kernel_compile.cpp
     test_memory_pin.cpp

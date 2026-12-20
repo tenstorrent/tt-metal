@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <tt_stl/reflection.hpp>
 #include "common/device_fixture.hpp"
 
 #include <chrono>
@@ -31,12 +32,12 @@
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "hostdevcommon/kernel_structs.h"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt_stl/span.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
@@ -51,7 +52,8 @@ using std::vector;
 using namespace tt;
 using namespace tt::tt_metal;
 
-namespace {
+// Named (not anonymous) so helper names cannot collide with other tests in the unity build.
+namespace test_generic_binary_reader_matmul_large_block_ns {
 
 // Transpose 2D matrix of tiles so that its column major of tiles instead of row major.
 // this is usually used for activation so that blocks data is contiguous in memory
@@ -72,6 +74,26 @@ std::vector<std::uint32_t> transpose_tiles(
         }
     }
     return result;
+}
+
+// Wormhole/Blackhole pick the processor/noc through config_1xx; Quasar ignores it and runs the DFBs with explicit
+// sync (the kernels do their own reserve/push/wait/pop).
+DataMovementHardwareConfig make_dm_config(tt::ARCH arch, DataMovementProcessor processor, NOC noc) {
+    if (arch == tt::ARCH::QUASAR) {
+        return DataMovementHardwareConfig{
+            .config_2xx =
+                DataMovementHardwareConfig::DataMovement2XXConfig{
+                    .disable_dfb_implicit_sync_for_all = true,
+                },
+        };
+    }
+    return DataMovementHardwareConfig{
+        .config_1xx =
+            DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = processor,
+                .noc = noc,
+            },
+    };
 }
 
 [[maybe_unused]] void print_faces(std::vector<bfloat16> data, const std::string& name) {
@@ -97,15 +119,13 @@ std::vector<std::uint32_t> transpose_tiles(
     std::cout << std::endl;
 }
 
-}  // namespace
-
 TEST_F(UnitMeshFixture, GenericBinaryReaderMatmulLargeBlock) {
     bool pass = true;
 
     try {
-        tt_metal::Program program = tt_metal::CreateProgram(this->device());
-
+        const auto arch = this->device().arch();
         CoreCoord core = {0, 0};
+        const NodeCoord node = core;
         uint32_t M = 2;
         uint32_t K = 18;
         uint32_t N = K;
@@ -138,31 +158,54 @@ TEST_F(UnitMeshFixture, GenericBinaryReaderMatmulLargeBlock) {
             {.page_size = dram_buffer_size_out, .buffer_type = BufferType::DRAM},
             &this->device());
 
-        uint32_t src0_cb_index = 0;
+        const DFBSpecName IN0_DFB{"in0_dfb"};
+        const DFBSpecName IN1_DFB{"in1_dfb"};
+        const DFBSpecName OUT_DFB{"out_dfb"};
+        const DFBSpecName INTERM_DFB{"interm_dfb"};
+        const KernelSpecName READER{"reader"};
+        const KernelSpecName WRITER{"writer"};
+        const KernelSpecName COMPUTE{"compute"};
+        constexpr auto PRODUCER = DFBEndpointType::PRODUCER;
+        constexpr auto CONSUMER = DFBEndpointType::CONSUMER;
+        constexpr auto STRIDED = DFBAccessPattern::STRIDED;
+
         uint32_t cb0_tiles = M * in0_block_w * 2;
-        tt_metal::CircularBufferConfig cb_src0_config =
-            tt_metal::CircularBufferConfig(cb0_tiles * single_tile_size, {{src0_cb_index, tt::DataFormat::Float16_b}})
-                .set_page_size(src0_cb_index, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_src0_config);
+        DataflowBufferSpec in0_dfb_spec{
+            .unique_id = IN0_DFB,
+            .entry_size = single_tile_size,
+            .num_entries = cb0_tiles,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+        };
 
-        uint32_t src1_cb_index = 1;
         uint32_t cb1_tiles = N * in0_block_w * 2;
-        tt_metal::CircularBufferConfig cb_src1_config =
-            tt_metal::CircularBufferConfig(cb1_tiles * single_tile_size, {{src1_cb_index, tt::DataFormat::Float16_b}})
-                .set_page_size(src1_cb_index, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_src1_config);
+        DataflowBufferSpec in1_dfb_spec{
+            .unique_id = IN1_DFB,
+            .entry_size = single_tile_size,
+            .num_entries = cb1_tiles,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+        };
 
-        uint32_t ouput_cb_index = tt::CBIndex::c_16;
-        uint32_t interm0_cb_index = 24;
+        // The output buffer and the partial-result (interm) buffer are the same size. On Wormhole/Blackhole they
+        // share one L1 allocation (DFB aliasing), as the single two-index CircularBuffer of the Gen 1 test did. On
+        // Quasar they are separate allocations: the interm buffer is an intra-Tensix (packer -> unpacker) DFB there,
+        // and sharing its memory with the packer -> writer output DFB is not needed for what the test checks.
         uint32_t num_output_tiles = M * N;
-        CoreRangeSet cores(std::set<CoreRange>{CoreRange(core, core)});
-        std::map<uint8_t, tt::DataFormat> data_format_spec = {
-            {ouput_cb_index, tt::DataFormat::Float16_b}, {interm0_cb_index, tt::DataFormat::Float16_b}};
-        tt_metal::CircularBufferConfig cb_output_config =
-            tt_metal::CircularBufferConfig(num_output_tiles * single_tile_size, data_format_spec)
-                .set_page_size(ouput_cb_index, single_tile_size)
-                .set_page_size(interm0_cb_index, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_output_config);
+        DataflowBufferSpec out_dfb_spec{
+            .unique_id = OUT_DFB,
+            .entry_size = single_tile_size,
+            .num_entries = num_output_tiles,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+        };
+        DataflowBufferSpec interm_dfb_spec{
+            .unique_id = INTERM_DFB,
+            .entry_size = single_tile_size,
+            .num_entries = num_output_tiles,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+        };
+        if (arch != tt::ARCH::QUASAR) {
+            out_dfb_spec.advanced_options.alias_with = {INTERM_DFB};
+            interm_dfb_spec.advanced_options.alias_with = {OUT_DFB};
+        }
 
         // create source addresses
         uint32_t face_width = 16;
@@ -191,46 +234,53 @@ TEST_F(UnitMeshFixture, GenericBinaryReaderMatmulLargeBlock) {
             &this->device());
         auto source_addresses_in_l1_addr = source_addresses_in_l1->address();
 
-        const std::array generic_binary_reader_args{
-            (uint32_t)src0_dram_buffer->address(),
-            (uint32_t)0,
-            (uint32_t)src1_dram_buffer->address(),
-            (uint32_t)0,
-            (uint32_t)source_addresses.size(),
-            (uint32_t)source_addresses_in_l1_addr,
-            (uint32_t)num_blocks,
-            src0_num_reads_per_block,
-            dram_read_size_bytes,
-            src1_num_bytes_per_block,
-            src0_num_tiles_per_block,
-            src1_num_tiles_per_block};
+        KernelSpec reader_spec{
+            .unique_id = READER,
+            .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/generic_binary_reader_blocked.cpp",
+            .num_threads = 1,
+            .dfb_bindings =
+                {{.dfb_spec_name = IN0_DFB,
+                  .accessor_name = "in0",
+                  .endpoint_type = PRODUCER,
+                  .access_pattern = STRIDED},
+                 {.dfb_spec_name = IN1_DFB,
+                  .accessor_name = "in1",
+                  .endpoint_type = PRODUCER,
+                  .access_pattern = STRIDED}},
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"src0_addr",
+                      "src0_bank_id",
+                      "src1_addr",
+                      "src1_bank_id",
+                      "address_map_l1_addr",
+                      "num_blocks",
+                      "src0_num_reads_per_block",
+                      "src0_dram_read_size_bytes",
+                      "src1_num_bytes_per_block",
+                      "src0_num_tiles_per_block",
+                      "src1_num_tiles_per_block"}},
+            .hw_config = make_dm_config(arch, tt_metal::DataMovementProcessor::RISCV_1, tt_metal::NOC::RISCV_1_default),
+        };
 
-        auto generic_binary_reader_kernel = tt_metal::CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/generic_binary_reader_blocked.cpp",
-            core,
-            tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default});
-
-        const std::array writer_rt_args{
-            (std::uint32_t)dst_dram_buffer->address(),
-            (std::uint32_t)0,
-            (std::uint32_t)out_subblock_h,      // num tiles per sub block m
-            (std::uint32_t)out_subblock_w,      // num tiles per sub block n
-            (std::uint32_t)M / out_subblock_h,  // num sub blocks m
-            (std::uint32_t)N / out_subblock_w,  // num sub blocks n
-            (std::uint32_t)out_subblock_w * single_tile_size *
-                (N / out_subblock_w),  // bytes offset to next row within sub-block
-            (std::uint32_t)out_subblock_h * out_subblock_w * single_tile_size *
-                (N / out_subblock_w),                           // bytes offset to next row of sub-blocks
-            (std::uint32_t)out_subblock_w * single_tile_size};  // bytes offset to next sub-block
-
-        auto unary_writer_kernel = tt_metal::CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unswizzle.cpp",
-            core,
-            tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
+        KernelSpec writer_spec{
+            .unique_id = WRITER,
+            .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unswizzle_2_0.cpp",
+            .num_threads = 1,
+            .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"dst_addr",
+                      "dst_bank_id",
+                      "inner_r",
+                      "inner_c",
+                      "num_sub_blocks_m",
+                      "num_sub_blocks_n",
+                      "stride_r",
+                      "stride_subblock_r",
+                      "stride_subblock_c"}},
+            .hw_config = make_dm_config(arch, tt_metal::DataMovementProcessor::RISCV_0, tt_metal::NOC::RISCV_0_default),
+        };
 
         int in0_num_subblocks = (M / out_subblock_h);
         int in0_block_num_tiles = out_subblock_h * in0_block_w * in0_num_subblocks;
@@ -242,27 +292,59 @@ TEST_F(UnitMeshFixture, GenericBinaryReaderMatmulLargeBlock) {
 
         int out_subblock_num_tiles = out_subblock_h * out_subblock_w;
 
-        vector<uint32_t> compute_kernel_args = {
-            uint(in0_block_w),
-            uint(in0_num_subblocks),
-            uint(in0_block_num_tiles),
-            uint(in0_subblock_num_tiles),
+        // The compute kernel both fills and drains the interm buffer (a self-loop): it is bound as producer and as
+        // consumer, under distinct accessor names.
+        KernelSpec compute_spec{
+            .unique_id = COMPUTE,
+            .source = "tests/tt_metal/tt_metal/test_kernels/compute/matmul_large_block_zm_2_0.cpp",
+            .num_threads = 1,
+            .dfb_bindings =
+                {{.dfb_spec_name = IN0_DFB,
+                  .accessor_name = "in0",
+                  .endpoint_type = CONSUMER,
+                  .access_pattern = STRIDED},
+                 {.dfb_spec_name = IN1_DFB,
+                  .accessor_name = "in1",
+                  .endpoint_type = CONSUMER,
+                  .access_pattern = STRIDED},
+                 {.dfb_spec_name = OUT_DFB,
+                  .accessor_name = "out",
+                  .endpoint_type = PRODUCER,
+                  .access_pattern = STRIDED},
+                 {.dfb_spec_name = INTERM_DFB,
+                  .accessor_name = "interm",
+                  .endpoint_type = PRODUCER,
+                  .access_pattern = STRIDED},
+                 {.dfb_spec_name = INTERM_DFB,
+                  .accessor_name = "interm_in",
+                  .endpoint_type = CONSUMER,
+                  .access_pattern = STRIDED}},
+            .compile_time_args =
+                {{"in0_block_w", uint(in0_block_w)},
+                 {"in0_num_subblocks", uint(in0_num_subblocks)},
+                 {"in0_block_num_tiles", uint(in0_block_num_tiles)},
+                 {"in0_subblock_num_tiles", uint(in0_subblock_num_tiles)},
 
-            uint(in1_num_subblocks),
-            uint(in1_block_num_tiles),
-            uint(in1_per_core_w),
+                 {"in1_num_subblocks", uint(in1_num_subblocks)},
+                 {"in1_block_num_tiles", uint(in1_block_num_tiles)},
+                 {"in1_per_core_w", uint(in1_per_core_w)},
 
-            uint(num_blocks),
+                 {"num_blocks", uint(num_blocks)},
 
-            uint(out_subblock_h),
-            uint(out_subblock_w),
-            uint(out_subblock_num_tiles)};
+                 {"out_subblock_h", uint(out_subblock_h)},
+                 {"out_subblock_w", uint(out_subblock_w)},
+                 {"out_subblock_num_tiles", uint(out_subblock_num_tiles)}},
+            .hw_config = ComputeHardwareConfig{},
+        };
 
-        tt_metal::CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/test_kernels/compute/matmul_large_block_zm.cpp",
-            core,
-            tt_metal::ComputeConfig{.compile_args = compute_kernel_args});
+        WorkUnitSpec wu{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = node};
+        ProgramSpec spec{
+            .name = "generic_binary_reader_matmul_large_block",
+            .kernels = {reader_spec, writer_spec, compute_spec},
+            .dataflow_buffers = {in0_dfb_spec, in1_dfb_spec, out_dfb_spec, interm_dfb_spec},
+            .work_units = {wu},
+        };
+        tt_metal::Program program = Program(this->device(), spec);
 
         ////////////////////////////////////////////////////////////////////////////
         //                      Compile Application
@@ -293,9 +375,49 @@ TEST_F(UnitMeshFixture, GenericBinaryReaderMatmulLargeBlock) {
         slow_dispatch::WriteToBuffer(*src1_dram_buffer, weights);
         slow_dispatch::WriteToL1(this->device(), core, source_addresses_in_l1_addr, source_addresses);
 
-        tt_metal::SetRuntimeArgs(program, generic_binary_reader_kernel, core, generic_binary_reader_args);
-
-        tt_metal::SetRuntimeArgs(program, unary_writer_kernel, core, writer_rt_args);
+        ProgramRunArgs params;
+        params.kernel_run_args = {
+            ProgramRunArgs::KernelRunArgs{
+                .kernel = READER,
+                .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                    node,
+                    {{"src0_addr", (uint32_t)src0_dram_buffer->address()},
+                     {"src0_bank_id", (uint32_t)0},
+                     {"src1_addr", (uint32_t)src1_dram_buffer->address()},
+                     {"src1_bank_id", (uint32_t)0},
+                     {"address_map_l1_addr", (uint32_t)source_addresses_in_l1_addr},
+                     {"num_blocks", (uint32_t)num_blocks},
+                     {"src0_num_reads_per_block", src0_num_reads_per_block},
+                     {"src0_dram_read_size_bytes", dram_read_size_bytes},
+                     {"src1_num_bytes_per_block", src1_num_bytes_per_block},
+                     {"src0_num_tiles_per_block", src0_num_tiles_per_block},
+                     {"src1_num_tiles_per_block", src1_num_tiles_per_block}}),
+            },
+            ProgramRunArgs::KernelRunArgs{
+                .kernel = WRITER,
+                .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                    node,
+                    {{"dst_addr", (std::uint32_t)dst_dram_buffer->address()},
+                     {"dst_bank_id", (std::uint32_t)0},
+                     // num tiles per sub block m
+                     {"inner_r", (std::uint32_t)out_subblock_h},
+                     // num tiles per sub block n
+                     {"inner_c", (std::uint32_t)out_subblock_w},
+                     // num sub blocks m
+                     {"num_sub_blocks_m", (std::uint32_t)M / out_subblock_h},
+                     // num sub blocks n
+                     {"num_sub_blocks_n", (std::uint32_t)N / out_subblock_w},
+                     // bytes offset to next row within sub-block
+                     {"stride_r", (std::uint32_t)out_subblock_w * single_tile_size * (N / out_subblock_w)},
+                     // bytes offset to next row of sub-blocks
+                     {"stride_subblock_r",
+                      (std::uint32_t)out_subblock_h * out_subblock_w * single_tile_size * (N / out_subblock_w)},
+                     // bytes offset to next sub-block
+                     {"stride_subblock_c", (std::uint32_t)out_subblock_w * single_tile_size}}),
+            },
+            ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
+        };
+        program.set_program_run_args(params);
 
         LaunchProgram(this->device(), std::move(program));
 
@@ -329,3 +451,5 @@ TEST_F(UnitMeshFixture, GenericBinaryReaderMatmulLargeBlock) {
 
     ASSERT_TRUE(pass);
 }
+
+}  // namespace test_generic_binary_reader_matmul_large_block_ns

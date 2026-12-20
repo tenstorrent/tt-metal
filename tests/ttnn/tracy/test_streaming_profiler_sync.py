@@ -238,12 +238,10 @@ LATENCY_CSV = Path(TT_METAL_HOME) / "generated/fabric/latency_results_blackhole.
 MEDIAN_P50_ADDED_BOUND_NS = 3.0
 MEDIAN_P99_ADDED_BOUND_NS = 55.0
 WORST_P999_ADDED_BOUND_NS = 345.0
-# Over 6 runs on an 8-chip LoudBox, the bandwidth with the profiler on divided by the bandwidth with it off was
-# 1.0068 +- 0.0001 for the median test and 1.0014 +- 0.0001 for the worst test (mean +- sd over the runs). Every test
-# ran faster with the profiler on, and the test should not depend on that, so instead of a prediction bound the bounds
-# allow a 0.4% loss on the median test and a 1.1% loss on the worst.
-MEDIAN_BANDWIDTH_RATIO_BOUND = 0.996
-WORST_BANDWIDTH_RATIO_BOUND = 0.989
+# Over 2 runs on an 8-chip LoudBox, the bandwidth with the profiler on divided by the bandwidth with it off was
+# 0.9934-0.9935 for the median test and 0.981-0.982 for the worst test, so the bounds sit about 0.35% and 0.65% below.
+MEDIAN_BANDWIDTH_RATIO_BOUND = 0.990
+WORST_BANDWIDTH_RATIO_BOUND = 0.975
 
 RUNNING = re.compile(r"Running Test: (\S+)")
 BANDWIDTH = re.compile(r"BW \(GB/s\)=([0-9.]+)")

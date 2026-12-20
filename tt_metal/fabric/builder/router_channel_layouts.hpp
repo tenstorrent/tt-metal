@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <hostdevcommon/fabric_common.h>  // chan_id_t
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
@@ -33,6 +35,9 @@ struct RouterChannelLayout {
     };
     std::array<std::vector<Channel>, builder_config::MAX_NUM_VCS> senders;
     std::array<std::vector<Channel>, builder_config::MAX_NUM_VCS> receivers;
+    // The router's host_rdma sender channel (its VC0 index), if it has one. Local only: the exchange between hosts
+    // carries receivers.
+    std::optional<uint32_t> host_rdma_sender;
 };
 
 // No router across a link in this launch: the far chip isn't part of the fabric build (only some of the cluster's chips

@@ -11,7 +11,6 @@
 #include "ttnn/operations/full/device/full_device_operation.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 
-#include "ttnn/operations/data_movement/pad/device/pad_rm_reader_writer_multi_core_program_factory.hpp"
 #include "ttnn/operations/data_movement/pad/device/pad_rm_reader_writer_multi_core_default_program_factory.hpp"
 #include "ttnn/operations/data_movement/pad/device/pad_rm_reader_writer_program_factory.hpp"
 #include "ttnn/operations/data_movement/pad/device/pad_rm_sharded_height_only_program_factory.hpp"
@@ -36,6 +35,11 @@ bool can_use_sharded_optimized_factory(const PadParams& operation_attributes, co
         return false;
     }
     if (!operation_attributes.output_mem_config.is_sharded()) {
+        return false;
+    }
+    // Both sharded factories place dataflow buffers on the output buffer as well as the input, so the output
+    // must be in L1 too.
+    if (!operation_attributes.output_mem_config.is_l1()) {
         return false;
     }
     if (operation_attributes.output_mem_config.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {

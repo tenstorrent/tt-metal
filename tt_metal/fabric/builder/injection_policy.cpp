@@ -7,12 +7,13 @@
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 
+#include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 
 namespace tt::tt_fabric {
 
-NonExpressInjectionPolicy::NonExpressInjectionPolicy(Topology topology, eth_chan_directions facing, bool inter_domain) :
-    topology_(topology), facing_(facing), inter_domain_(inter_domain) {
+NonExpressInjectionPolicy::NonExpressInjectionPolicy(Topology topology, eth_chan_directions facing) :
+    topology_(topology), facing_(facing) {
     const bool is_ew = builder::is_east_or_west(facing);
     const bool is_ns = builder::is_north_or_south(facing);
     const bool is_z = facing == eth_chan_directions::Z;
@@ -23,8 +24,7 @@ NonExpressInjectionPolicy::NonExpressInjectionPolicy(Topology topology, eth_chan
 }
 
 bool NonExpressInjectionPolicy::participates(uint32_t vc) const {
-    // VC1 carries no guard outside inter-domain fabrics; Linear/Mesh mark no injection channels at all.
-    return (vc != 1 || inter_domain_) && topology_ != Topology::Linear && topology_ != Topology::Mesh;
+    return builder_config::bubble_flow_control_enabled_on_vc(vc, topology_);
 }
 
 bool NonExpressInjectionPolicy::worker_is_injection(uint32_t /*vc*/) const {
@@ -51,12 +51,14 @@ ExpressInjectionPolicy::ExpressInjectionPolicy(
     const PerDirectionCapabilities& capabilities,
     ZPortRole chip_z_role,
     RoutingDirection egress,
-    EdgeCapability egress_capability) :
+    EdgeCapability egress_capability,
+    bool intermesh_vc_disabled) :
     queries_(queries),
     capabilities_(capabilities),
     chip_z_role_(chip_z_role),
     egress_(egress),
-    egress_capability_(egress_capability) {}
+    egress_capability_(egress_capability),
+    intermesh_vc_disabled_(intermesh_vc_disabled) {}
 
 bool ExpressInjectionPolicy::participates(uint32_t vc) const {
     // VC2 stays out of the derivation: the optional existing VC2 behavior is separate from the
@@ -82,8 +84,18 @@ bool ExpressInjectionPolicy::producer_is_injection(uint32_t vc, eth_chan_directi
     // and nothing is wired into a Z egress on a chip with no Z port), so a DOR-forbidden turn that
     // still reaches classify_producer_effect genuinely signals map/derivation disagreement, not a
     // correctly unwired slot.
-    if (!wires_into(
-            ingress, *ingress_capability, egress_, egress_capability_, chip_z_role_, queries_.express_axis, vc)) {
+    if (is_z_boundary_router(ingress, *ingress_capability)) {
+        if (target_vc_from_z_boundary(egress_, intermesh_vc_disabled_) != vc) {
+            return false;
+        }
+    } else if (!wires_into(
+                   ingress,
+                   *ingress_capability,
+                   egress_,
+                   egress_capability_,
+                   chip_z_role_,
+                   queries_.express_axis,
+                   vc)) {
         return false;
     }
     return is_injection_effect(

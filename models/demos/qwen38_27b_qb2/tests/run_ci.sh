@@ -55,6 +55,7 @@ MODEL_WEIGHTS_DIR=$(python -c 'from models.demos.qwen38_27b_qb2.tt.model import 
 python -m pytest "$model_dir/tests/unit" "$model_dir/tests/vllm" "$model_dir/tests/test_benchmark.py" \
     --timeout 300 --junitxml "$results/host.xml"
 python -m pytest "$model_dir/tests/test_decode_conv.py" "$model_dir/tests/test_cache_initialization.py" \
+    "$model_dir/tests/test_grammar_sampling.py" \
     --timeout 300 --junitxml "$results/device.xml"
 
 export QWEN_DECODE_BUCKETS=1 QWEN_COMPACT_DECODE_RESIDUAL=1 QWEN_COMPACT_DECODE_MLP=1

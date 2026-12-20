@@ -172,7 +172,7 @@ def test_line_ring_refused(mesh_device, direction, expect_error):
         args = (case.attn_tt, case.w_tt)
         kw = dict(cluster_axis=cvs.CLUSTER_AXIS, in_dim=2, out_dim=1)
     with expect_error(ValueError, "no wrap link"):
-        ttnn.experimental.all_to_all_matmul_resources(*args, topology=ttnn.Topology.Ring, **kw)
+        fwd.a2amm(*args, topology=ttnn.Topology.Ring, **kw)
 
 
 @_blackhole
