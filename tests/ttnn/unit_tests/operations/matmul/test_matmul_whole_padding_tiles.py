@@ -151,16 +151,18 @@ def test_matmul_sharded_a_and_b_with_matching_whole_padding_k_tiles(device):
     torch.manual_seed(0)
     torch_a = torch.randn([1, 1, 64, 96]).bfloat16()
     torch_b = torch.randn([96, 64]).bfloat16()
-    padded_a = ttnn.tilize_with_val_padding(
-        ttnn.from_torch(torch_a, layout=ttnn.ROW_MAJOR_LAYOUT, device=device), ttnn.Shape([1, 1, 64, 128]), 0.0
-    )
     sharded = ttnn.create_sharded_memory_config(
         shape=(32, 128),
         core_grid=ttnn.CoreGrid(y=2, x=1),
         strategy=ttnn.ShardStrategy.HEIGHT,
         use_height_and_width_as_shard_shape=True,
     )
-    a = ttnn.to_memory_config(padded_a, sharded)
+    a = ttnn.tilize_with_val_padding(
+        ttnn.from_torch(torch_a, layout=ttnn.ROW_MAJOR_LAYOUT, device=device),
+        ttnn.Shape([1, 1, 64, 128]),
+        0.0,
+        memory_config=sharded,
+    )
     b = ttnn.tilize_with_val_padding(
         ttnn.from_torch(torch_b, layout=ttnn.ROW_MAJOR_LAYOUT, device=device), ttnn.Shape([128, 64]), 0.0
     )
