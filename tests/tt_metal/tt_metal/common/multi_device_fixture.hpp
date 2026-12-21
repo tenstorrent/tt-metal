@@ -216,6 +216,20 @@ protected:
     Config config_;
 };
 
+class SlowDispatchMeshDeviceFixture : public MeshDeviceFixtureBase {
+protected:
+    explicit SlowDispatchMeshDeviceFixture(const Config& fixture_config) : MeshDeviceFixtureBase(fixture_config) {
+        config_.allow_slow_dispatch = true;
+    }
+
+    void SetUp() override {
+        if (getenv("TT_METAL_SLOW_DISPATCH_MODE") == nullptr) {
+            GTEST_SKIP() << "This suite can only be run with TT_METAL_SLOW_DISPATCH_MODE set";
+        }
+        MeshDeviceFixtureBase::SetUp();
+    }
+};
+
 class MeshDeviceFixture4x8DispatchAgnostic : public MeshDeviceFixtureBase {
 protected:
     MeshDeviceFixture4x8DispatchAgnostic() : MeshDeviceFixtureBase(Config{.mesh_shape = MeshShape{4, 8}}) {}

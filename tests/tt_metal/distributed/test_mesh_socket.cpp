@@ -45,20 +45,11 @@ using MeshSocketTest1DFabric = MeshDevice2x4Fabric1DFixture;
 using MeshSocketTest2DFabric = MeshDevice2x4Fabric2DFixture;
 
 // Idle Ethernet cores run kernels only under slow dispatch.
-class IdleEthernetMeshSocketTest : public MeshDeviceFixtureBase {
+class IdleEthernetMeshSocketTest : public SlowDispatchMeshDeviceFixture {
 protected:
     IdleEthernetMeshSocketTest() :
-        MeshDeviceFixtureBase(Config{
-            .mesh_shape = MeshShape{2, 4},
-            .fabric_config = tt_fabric::FabricConfig::FABRIC_2D,
-            .allow_slow_dispatch = true}) {}
-
-    void SetUp() override {
-        if (getenv("TT_METAL_SLOW_DISPATCH_MODE") == nullptr) {
-            GTEST_SKIP() << "Idle Ethernet cores run kernels only under slow dispatch";
-        }
-        MeshDeviceFixtureBase::SetUp();
-    }
+        SlowDispatchMeshDeviceFixture(
+            Config{.mesh_shape = MeshShape{2, 4}, .fabric_config = tt_fabric::FabricConfig::FABRIC_2D}) {}
 };
 
 struct SocketCoreMapping {
