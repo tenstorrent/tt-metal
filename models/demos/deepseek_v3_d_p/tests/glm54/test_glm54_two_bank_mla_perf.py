@@ -52,13 +52,13 @@ from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_pro
 
 CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in (*ROLES, "full")}
 # Midpoints between the two-run local baseline and CI run 49600765254 on a 14 kW Galaxy.
-# Traced shared_last for warm and L42-max 512k uses the readings from CI run 49773298944.
 # Traced full L42-max 512k averages CI runs 49773298944 and 49980542065.
+# Traced shared_last uses CI run 50085819330 for warm and 49773298944 for L42-max 512k.
 # Each row lists (untraced, traced) ms for warm/long or 64k/512k.
 _TARGETS_MS = {
     "Galaxy": {
         CASE["first_full"]: (5.606, 1.858, 5.673, 1.942),
-        CASE["shared_last"]: (2.172, 1.169, 2.183, 1.103),
+        CASE["shared_last"]: (2.172, 1.125, 2.183, 1.103),
     },
 }
 # Skip the untraced L42 shared_last target at 512k because earlier runs differed by 10.7%.
