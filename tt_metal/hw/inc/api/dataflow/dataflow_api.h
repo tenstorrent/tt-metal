@@ -2895,7 +2895,7 @@ void noc_async_write_flushed_with_trid(uint32_t trid, uint8_t noc = noc_index) {
  * | Argument | Description                               | Type     | Valid Range      | Required |
  * |----------|-------------------------------------------|----------|------------------|----------|
  * | id_mask  | Transaction id mask for the transaction   | uint32_t | 0x0 - 0xFFFFFFFF | False    |
- * | noc      | Which NOC to use for the transaction      | uint8_t  | 0 to NUM_NOCS - 1 | False    |
+ * | noc      | Which NOC to use for the transaction      | uint32_t | 0 to NUM_NOCS - 1 | False    |
  */
 // clang-format on
 FORCE_INLINE
