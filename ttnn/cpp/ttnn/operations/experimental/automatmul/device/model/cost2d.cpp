@@ -6425,10 +6425,22 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                                 }
                             }
                             // PV2: the pipe on column-major cores only (where it was measured); not row-major
+                            // PV6 (DESIGN 2.107): on row-major cores SPLIT's NoC-swap twins (the same reads on the
+                            // other NoCs, BL1_N0) are decided by the measured order, not by the bound: the in0 RISC's
+                            // half (the activation and the odd tiles, the heavier) binds SPLIT's block and runs faster
+                            // on NoC0, so 23 over 7. Every measured pair goes that way (GDN B384 Galaxy, stamped: 23 /
+                            // 7 0.914 fp32, 0.957 bf16, 299379; P V, QB2 L1SAT probes 0.50 / 0.77), while the bound
+                            // priced GDN's 7 2.0 % under 23: it puts the same flows on swapped NoCs and separates them
+                            // only to within its own accuracy. Zones (299379, fp32, per core): the in1 RISC waits for
+                            // the in0 RISC's half 6554 cycles with it on NoC1, 3910 on NoC0; its barrier 12686 vs
+                            // 10152; the even half the same on either NoC. (TT2's twins 3 / 19 stay priced: QB2 Q K^T 8
+                            // heads S 256 d 64 without 19 measured 1.019 on a Galaxy die, 299474.)
                             int k = 0;
                             for (int i = 0; i < nv; ++i) {
-                                if ((vs[i] & (BL1_TT2 | BL1_SPLIT)) || (vs[i] & BL1_COL)) {
-                                    vs[k++] = vs[i];
+                                const uint32_t w = vs[i];
+                                const bool twin_out = !(w & BL1_COL) && (w & BL1_SPLIT) && !(w & BL1_N0);
+                                if (!twin_out && ((w & (BL1_TT2 | BL1_SPLIT)) || (w & BL1_COL))) {
+                                    vs[k++] = w;
                                 }
                             }
                             nv = k;

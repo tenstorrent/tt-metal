@@ -17033,6 +17033,89 @@ measured, 4 slower (P V / Q K^T 32 heads S 128 d 128 hs 4:32:4 -> 4:32:1 1.029, 
 8 heads S 1024 d 64 4:8:2 -> 4:8:1 1.139). The reload price stands in for the per-K-block cost under DSTRES (37-108 cycles
 per extra block measured), which no term prices.
 
+### 2.107 PV5-1 / PV4-1 by zone stamps: SPLIT's row-major NoC-swap twins by the measured order (PV6, 2026-12-21)
+
+Branch `tcheda/automatmul-pv6` (head 70add251c28, merged 4be26a4f0b1). Scratchpad pv6/ (h/ the `sdrv` driver, snap_dbg's
+term prints (h/dbg6.diff); a/ `rank6.py` (both measured sets, `--twin`), `abba6.py`, o299379/ (cap.jsonl, zsum.jsonl);
+scripts/ (pv_cap.py + op `gdn`, pv_zpatch.py + zones I0_SPGO / I1_SPW, gen_arms6.py)). [M] = Galaxy (exabox
+bh_110a_sc16, die 0, one process per arm), sustained time and the stamped AICLK (pv_cap mode c), cycles = us x clock;
+zones = 4 profiled calls (TT_METAL_DEVICE_PROFILER), summed per core, median over the cores.
+
+**Evidence [M]** (299379, bh-glx-110-a09u02, tree 70add251c28 = head kernels; forced; a / b ABBA where two values):
+| cell | configuration (pcn:G:ibw bl1) | cycles | vs the first |
+|---|---|---|---|
+| GDN B384 fp32 | 4:96:1 7 (head pick) | 38070 (28.64 us at 1.33 GHz) | 1 |
+| | 4:96:1 23 / 39 / 7+I0S2 263 / 23+I0S2 279 | 34807 / 34694 / 37173 / 34997 | 0.914 / 0.911 / 0.976 / 0.919 |
+| | 4:96:1 3 / 19 (TT2 twins) | 55617 / 57217 | 1.461 / 1.503 |
+| GDN B384 bf16 | 4:96:1 7 / 23 | 20546 / 19666 | 1 / 0.957 |
+| GDN B32 fp32 | 2:32:1 23 (head) / 39 / 23+I0S2 / 39+I0S2 | 6658 / 6438 / 6439 / 6385 | 1 / 0.967 / 0.967 / 0.959 |
+| P V 8 heads S 4096 d 128 il, 23 | 1:8:2 / 1:8:4 (head) / 1:8:8 / 1:8:16 | 36988 / 24664 / 22996 / 32351 | 1.500 / 1 / 0.932 / 1.312 |
+| P V 8 heads S 1024 d 128 il, 23 | 1:8:2 / 1:8:4 / 1:8:8 / 1:8:16 | 11162 / 8358 / 7929 / 13350 | |
+| P V 32 heads S 1024 d 64 il | 1:32:2 50 (head) / 34 / 50+I0S2 306 | 10596 / 10359 / 11870 | 1 / 0.978 / 1.120 |
+| P V 32 heads S 4096 d 64 il | 1:32:2 50 / 306 / 34 (head) | 32577 / 38925 / 32289 | |
+| P V 32 heads S 4096 d 64 hs (DSTRES) | 2:32:1 / 2:32:2 / 2:32:4 (head) / 2:32:8 | 34409 / 21150 / 15799 / 16678 | |
+| Q K^T 32 heads S 1024 d 128 il, 23 | 4:8:1 / 4:8:2 (head) | 17600 / 16211 | 1 / 0.921 |
+| P V 32 heads S 128 d 128 hs | 4:32:1 / 4:32:4 (head) | 3903 / 3799 | 1 / 0.973 |
+`test_automatmul_io.py -k batched` 19 passed. Every head price of the five PV5-1 pairs is the wormhole term
+(lat + wh + comp); the head orders 97 of 125 db.json pairs and 44 of 54 db_pv5.json pairs right (a/rank6.py).
+
+**PV5-1 (a), GDN B384 Galaxy 7 vs 23: SPLIT's NoC-swap twins.** 7 and 23 are the same SPLIT reads with the NoCs swapped.
+Zones (fp32, per core, 16 blocks): the in1 RISC waits for the in0 RISC's half (the activation + the odd tiles, the
+heavier) 6554 cycles with that half on NoC1 (7), 3910 on NoC0 (23); the in0 RISC's own barrier 12686 vs 10152; the in1
+RISC's even tiles take the same on either NoC (13328 / 13639). So the heavier half binds SPLIT's block and it is faster
+on NoC0 (on row-major cores NoC1's last leg runs along the reader's row, 12 readers per row link, NoC0's down its
+column, 8; NWT-3b). The bound sees the same flows on swapped NoCs and priced 7 2.0 % under 23 (bf16 1.96 %), inside its
+own accuracy; every measured SPLIT twin pair goes 23's way (also the QB2 L1SAT probes, 0.50 / 0.77). **Change
+(cost2d.cpp plan_batched's variant list):** on row-major cores SPLIT without BL1_N0 (7) is not a candidate; vrank already
+put 23 first. No constant, no price change.
+Not extended to TT2's twins (3 / 19) although they measure the same way where both were measured (GDN B384 3 / 19 0.972,
+L1SAT probes 0.41-0.76): without 19, QB2 Q K^T 8 heads S 256 d 64 moves 19 -> 307 (COL), measured 1.019 slower on a
+Galaxy die (299474, a09u14: 2.677 vs 2.626 us), since 3 is not the next pick there.
+
+**Not landed: the lazy link terms and the tie band (PV6-2, §4).** plan_batched computes the busiest-link and wormhole
+terms only for a candidate below best x (1 - TIE), but takes one within best x (1 + TIE) on more cores or a better rank:
+such a candidate is taken at its floor price. QB2 Q K^T 8 heads S 256 d 128 takes TT2 COL 35 at 2.252 us (2.279 in full).
+Admitting the band moves that cell to 19 (row-major TT2 N0, 2.252 in full), measured 1.022 slower (299519, two ABBA
+rounds: 2.928 vs 2.866 us, 3952 vs 3870 cycles): the order-dependence picks the faster one by accident there; reverted.
+
+**Device [M] (the moves, every one ABBA, new forced vs head forced on the same tree; tt-metal's best of its grid):**
+| cell | head pick | new pick | new / head | new / tt |
+|---|---|---|---|---|
+| Galaxy GDN B384 fp32 (4:96:1) | 7: 28.513 / 28.525 us | 23: 26.747 / 26.777 | 0.938 | 0.623 (tt 4:1 42.95) |
+| Galaxy GDN B384 bf16 (4:96:1) | 7: 15.309 / 15.293 | 23: 14.785 / 14.754 | 0.965 | 0.713 (tt 20.72) |
+| QB2 Q K^T 32 heads S 1024 d 128 il (8:16:2, on a Galaxy die) | 7: 14.445 / 14.443 | 23: 13.562 / 13.529 | 0.938 | 0.640 (tt 32:2 21.17) |
+299474 (bh-glx-110-a09u14, tree 140baf9de00 = these kernels); stamped cycles: 37880 -> 34899, 20453 -> 19701, 19400 ->
+18088; also 299379 (fp32 0.914 cycles, bf16 0.957) and PV5's 299225 (0.932 / 0.965). `-k batched` 19 passed (299379,
+299474). The QB2 cell moves on the QB2 audit grid (krn_audit_pv, 12 columns); the sdrv QB2 harness picks 39 there.
+No new kernel path (23 is an existing variant): no race run.
+
+**Offline gates** (be3e08ba0d1 vs 4be26a4f0b1): both measured sets order the same pairs as the head (db.json 97 of 125,
+db_pv5.json 44 of 54, the same sets; the SPLIT twin pairs by the rule, all right); 332 / 498 picks 0 changes,
+determinism 0, 551 accuracy unchanged, krn audit 857 programs off / on 0 diff, kspl / natw clean; PV attention audit
+(72 runs): 1 pick moved (above), GRD / rvl / fence clean, otherwise 0 non-timing lines differ; planning max 72 ms (pharn),
+GDN B384 87 -> 74 ms (sdrv, fewer variants). -Werror sandbox build OK, 0 warnings.
+
+**PV5-1 not closed (§4 PV6-1):** (b)-(e) below; (a) closed above.
+- (b) GDN B32 Galaxy 23 vs 39 (0.967): not twins (row- vs column-major); the bound prices 39 7.8 % above 23 (wh 4436 vs
+  3993). Zones: the spans 6204 / 5744 split over the in1 barrier (1862 / 1776) and the core start; open.
+- (c) P V 8 heads S 4096 d 128 1:8:4 vs 1:8:8 (0.932): both priced by the wormhole term, which differs only by the last
+  block's compute. The ibw sweep gives the mechanism: per block 578 / 771 / 1437 / 4044 cycles at 2 / 4 / 8 / 16 weight
+  tiles per core: a latency floor (~580, the SPLIT block's round trip under load: zones, the in1 barrier 369 cycles for two
+  tiles, not C_ISS1_BLK + L_PAGE_L1 = 770) below a link-limited stream (166-180 cycles per tile, the bound prices 211),
+  plus ~105 cycles per block at the knee (S 4096 and S 1024 alike), then the 16-tile burst (L1SAT-1). A per-block term in
+  the wormhole price ((q nb - 1) x g, TT2 / SPLIT or all, g 50-150) orders fewer measured pairs (95 / 30 .. 87 / 38,
+  44 -> 35-42): the bound's own error (over at 8 tiles, under at 2) is larger than the term; not taken.
+- (d) P V 32 heads S 1024 d 64 50 vs 34 (0.978, a 1 % price gap): the kernel lever tried, the activation in two slots on
+  the pipe with the in0 RISC on NoC0 (306, as TT2's I0S2), is 1.12-1.20x slower; no kernel change.
+- (e) GDN B384 7 + I0S2 (263) 0.976: the two-slot activation is not the twin mechanism.
+
+**PV4-1 (reload at 0 under DSTRES): not taken.** Alone it breaks 5 measured pairs the head orders right (db.json 97 -> 94),
+all of one kind: the larger-ibw configuration bound by the wormhole term, which over-prices it, against the
+smaller-ibw one's core term (P V 32 heads S 4096 d 64 hs 2:32:4 15799 cycles measured vs 18357 priced (wh), 2:32:2 21150
+vs 18276 (core); S 1024 the same; Q K^T 32 heads S 1024 d 128 4:8:2 vs 4:8:1). The per-K-block cost under DSTRES is
+real (~105 cycles per block at the TT2 knee, the slope at S 4096 vs S 1024 for INPLACE: 288 / 406 cycles per block
+at ibw 2 / 4 = the priced compute 274 / 402), but where it binds the wormhole term's error dominates: PV2-1 first.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -19748,12 +19831,30 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   **PV5 (§2.106): still open.** With a first-principles L1-stream price (other-input waits over the worm, hop-piece round
   trips, loaded waits) reload 0 moves 23 more cells, 4 of 7 measured slower (to 1.139): the per-K-block cost under DSTRES
   (37-108 cycles per extra block) is unpriced and the reload stands in for it.
+  **PV6 (§2.107): still open.** Reload 0 alone breaks 5 measured pairs the head orders right, all the wormhole term
+  over-pricing the larger-ibw configuration against the smaller one's core term (P V 32 heads S 4096 d 64 hs 2:32:4
+  15799 cycles measured vs 18357 priced, 2:32:2 21150 vs 18276); the per-block cost is ~105 cycles at the TT2 knee and
+  the INPLACE slope matches the priced compute (288 / 406 vs 274 / 402 per block at ibw 2 / 4): PV2-1 first.
 - **PV2-1, PV5 (§2.106): the candidate first-principles price failed on the device** (16 of 25 Galaxy moves slower, to
   1.135; the head orders 46 of 54 new measured pairs right, the candidate 8). Next: test any price against
   scratchpad pv5/a/db.json (68 points) AND db_pv5.json (86 points); the misses are small TT2 blocks / pipe ibw 1 priced
   cheap (hop-piece round trip) and COL SPLIT 39 vs 23 on Q K^T.
 - **PV5-1 (§2.106): GDN on Galaxy has faster configurations than the head's pick.** Forced, a09u02: B384 fp32 4:96:1
   bl1 23 vs the pick 7 0.932, bf16 0.965, B32 2:32:1 39 vs 23 0.968 (mode t). Not priced: find the mechanism.
+  **PV6 (§2.107): B384 closed (SPLIT's row-major twins by the measured order: 7 -> 23, 0.938 / 0.965 measured; zones:
+  the in0 RISC's half binds the block and is slower on NoC1).** Open as PV6-1: B32 39 vs 23 (not twins), P V 8 heads
+  S 4096 d 128 1:8:8 vs 1:8:4, P V 32 heads S 1024 d 64 34 vs 50.
+- **PV6-1 (§2.107): the rest of PV5-1.** (b) GDN B32 Galaxy 39 / 23 0.967: the bound prices 39 7.8 % over 23; zones split
+  the span difference between the in1 barrier and the core start. (c) P V 8 heads S 4096 d 128 1:8:8 / 1:8:4 0.932: per
+  block 578 / 771 / 1437 / 4044 cycles at 2 / 4 / 8 / 16 tiles: a ~580-cycle round-trip floor under load (the in1
+  barrier 369 cycles for two tiles; the price's C_ISS1_BLK + L_PAGE_L1 = 770), a stream of 166-180 cycles per tile (the
+  bound: 211), ~105 cycles per block at the knee; a per-block term in the wormhole price orders fewer measured pairs
+  (the bound's own error is larger). (d) P V 32 heads S 1024 d 64 34 / 50 0.978: the kernel lever (I0S2 on the pipe N0,
+  306) is 1.12x slower. Data: scratchpad pv6/a/o299379 (abba6.py, zsum.jsonl).
+- **PV6-2 (§2.107): plan_batched's lazy link terms skip the tie band.** A candidate within best x (1 + TIE) can be taken
+  (more cores / better rank) at its floor price, before its busiest-link and wormhole terms (QB2 Q K^T 8 heads S 256 d 128
+  35 at 2.252 us, 2.279 in full). Admitting the band picks 19 there, measured 1.022 slower (299519): fix it together with
+  the 3 / 19 twin order (TT2's heavy reader on NoC1 measures slower wherever both were measured).
 - **NWT-3b: closed by PV (§2.43 PV, 2026-12-17).** The "10 B/cycle per NoC1 reader" was the shared row link of readers
   on one grid row (NoC1 routes Y then X); the batched L1 program now swaps its NoCs where that prices lower (BL1_N0), and
   RD1_L1 is gone. The original entry: the NoC1 RISC's L1 reads at ~10 B/cycle per reader (RD1_L1, Measured), half the
