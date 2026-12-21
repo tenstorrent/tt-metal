@@ -231,6 +231,19 @@ def test_native_cache_comparison(expect_error):
                 got = decode_record(raw.numpy().tobytes(), kind == "index_k")
                 assert not list(comparison_errors(root, drift, layer, kind, got, 0, end))
                 assert len(list(comparison_errors(root, drift, layer, kind, -got, 0, end))) == 2
+                scaled = list(comparison_errors(root, drift, layer, kind, 2 * got, 0, end))
+                assert len(scaled) == 2 and all("NRMSE" in error for error in scaled)
+                if kind == "compress_kv" and layer == 2:
+                    # One doubled row still passes group PCC and NRMSE in both channel ranges.
+                    damaged = got.clone()
+                    damaged[64] *= 2
+                    errors = list(comparison_errors(root, drift, layer, kind, damaged, 0, end))
+                    assert len(errors) == 2 and all("row 64 NRMSE" in error for error in errors)
+                if kind == "compress_kv" and layer == 20:
+                    damaged = got.clone()
+                    damaged[64].zero_()
+                    errors = list(comparison_errors(root, drift, layer, kind, damaged, 0, end))
+                    assert len(errors) == 2 and all("zeroed row 64" in error for error in errors)
                 # Corrupt only the last row in each physical output format.
                 if kind == "index_k":
                     raw[-1, 0] = 0x7F  # E4M3 NaN

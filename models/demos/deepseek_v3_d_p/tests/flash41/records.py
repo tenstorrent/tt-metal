@@ -27,6 +27,29 @@ def decode_record(raw, index):
     return rows[:, :128].view(torch.float8_e4m3fn).float() * scales
 
 
+# s56320, in (whole group, worst row) NRMSE order for non-rotary then rotary
+# channels. Window error rises sharply from block 9. Compressed records
+# have four distinct projections, with the final one at full token rate.
+_NRMSE = {
+    "window_kv": {
+        0: ((0.14, 0.45), (0.07, 0.30)),
+        9: ((0.30, 1.60), (0.19, 1.35)),
+    },
+    "compress_kv": {
+        2: ((0.14, 0.24), (0.13, 0.23)),
+        8: ((0.18, 1.02), (0.18, 0.54)),
+        14: ((0.28, 1.76), (0.21, 2.12)),
+        20: ((0.26, 4.60), (0.22, 2.62)),
+    },
+    "index_k": {
+        2: ((0.04, 0.11), (0.035, 0.12)),
+        8: ((0.08, 0.90), (0.067, 0.52)),
+        14: ((0.19, 1.61), (0.17, 1.90)),
+        20: ((0.18, 2.06), (0.17, 2.64)),
+    },
+}
+
+
 def comparison_errors(golden, drift, layer, kind, got, start, end):
     # Match the host comparison's s56320 calibration (multiplier 2) and
     # the prefill server floor. Check rotary and non-rotary channels separately.
@@ -38,18 +61,26 @@ def comparison_errors(golden, drift, layer, kind, got, start, end):
         target = f.get_slice(f"{kind}_cache_layer_{layer}")
         want = target[:] if kind == "window_kv" else target[start:end]
     assert want.shape == got.shape
-    for channels, interval in (("nonrotary", slice(None, -64)), ("rotary", slice(-64, None))):
+    band = (0 if layer < 9 else 9) if kind == "window_kv" else layer
+    limits = _NRMSE[kind][band]
+    for channels, interval, (group_limit, row_limit) in (
+        ("nonrotary", slice(None, -64), limits[0]),
+        ("rotary", slice(-64, None), limits[1]),
+    ):
         name = f"{kind} layer {layer} rows {start}-{end} {channels}"
         expected, actual = want[:, interval].float(), got[:, interval]
-        result = measure_accuracy(expected, actual, name=name, pcc_threshold=limit, nrmse_threshold=None)
+        result = measure_accuracy(expected, actual, name=name, pcc_threshold=limit, nrmse_threshold=group_limit)
         if result.failures:
             yield "; ".join(result.failures)
             continue
-        rows = nrmse(expected, actual, slice_dim=0)
-        print(
-            f"[SC1 calibration] {name} group={result.nrmse:.8f} worst={rows.max().item():.8f} row={rows.argmax().item()}",
-            flush=True,
-        )
+        # A zeroed row scores 1, inside some deep-layer error envelopes.
+        missing = (expected != 0).any(dim=1) & (actual == 0).all(dim=1)
+        if missing.any():
+            yield f"{name} zeroed row {missing.nonzero()[0].item()}"
+            continue
+        worst, row = nrmse(expected, actual, slice_dim=0).max(dim=0)
+        if not worst <= row_limit:
+            yield f"{name} row {row.item()} NRMSE {worst.item():.6f} exceeds {row_limit}"
 
 
 def final_digest(raw: bytes, index: bool, label: str) -> bytes:
