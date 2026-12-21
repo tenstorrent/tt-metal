@@ -86,7 +86,6 @@ void GlobalSemaphoreImpl::reset_semaphore_value(uint32_t reset_value, distribute
     // each physical device before the next program runs.
     // This is to ensure that cross-chip writes to the Global Semaphore are not
     // lost due to device skew.
-    std::vector<uint32_t> host_buffer(cores_.num_cores(), reset_value);
     auto& mesh_device = device();
     TT_FATAL(mesh_cq.device() == &mesh_device, "MeshCommandQueue belongs to a different MeshDevice");
     if (idle_eth_l1_) {
@@ -99,6 +98,7 @@ void GlobalSemaphoreImpl::reset_semaphore_value(uint32_t reset_value, distribute
         }
         return;
     }
+    std::vector<uint32_t> host_buffer(cores_.num_cores(), reset_value);
     const auto& rtoptions = mesh_device.impl().metal_env().get_rtoptions();
     bool using_fast_dispatch = rtoptions.get_fast_dispatch();
     bool using_simulator = rtoptions.get_simulator_enabled();
