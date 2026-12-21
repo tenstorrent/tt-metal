@@ -1038,10 +1038,18 @@ class TtReindexer(TtIndexer):
         assert 32 % self.block == 0, self.block  # kv_len (a multiple of 32) holds whole blocks
         self.src = _upload(mesh, torch.zeros(1, 1, self.sq, self.ctopk), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
         self._neg = {}  # capacity T -> the -inf block row [1, 1, Sq, ceil16(T / block)] bf16 ROW_MAJOR
+        self._cbias = {}  # DSV41_RFP2_IDX_BIAS: capacity T -> cand_bias.CandBias
 
     def setup(self, cache) -> None:
         super().setup(cache)
         t = self._capacity(cache)
+        if self.glue and os.environ.get("DSV41_RFP2_IDX_BIAS", "0") == "1":
+            # (rf-pstep2: the bias by tt/cand_bias.CandBias's two programs, its own persistent TILE bias instead of the -inf row)
+            if t not in self._cbias:
+                from .cand_bias import CandBias
+
+                self._cbias[t] = CandBias(self.mesh, self.sq, -(-(t // self.block) // 32) * 32, self.ctopk)
+            return
         if t not in self._neg:
             # 32-byte ROW_MAJOR pages; INDEXER_GLUE=on: 64-byte (the score op reads the bias in DRAM-aligned windows)
             al = 32 if self.glue else 16
@@ -1074,15 +1082,20 @@ class TtReindexer(TtIndexer):
         [1, 1, Sq, 2048] uint32 ROW_MAJOR (read, not consumed) -> top-k [1, 1, W, 512] uint32, gathered over TP."""
         t = self._capacity(cache)
         if self.glue:  # INDEXER_GLUE=on (P.16): the score op applies the block bias itself (fork block epilogue)
-            brm = ttnn.scatter(
-                self._neg[t], -1, cands, self.src, memory_config=DRAM, sub_core_grids=sub_cores()
-            )  # [1, 1, Sq, NB]: 0 / -inf
-            bias = ttnn.to_layout(
-                brm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(brm)
-            )  # the op reads it by tiles
-            dealloc(brm)
+            cb = self._cbias.get(t)
+            if cb is not None:  # (DSV41_RFP2_IDX_BIAS: the same tensor by two small programs; persistent, not freed)
+                bias = cb(cands)
+            else:
+                brm = ttnn.scatter(
+                    self._neg[t], -1, cands, self.src, memory_config=DRAM, sub_core_grids=sub_cores()
+                )  # [1, 1, Sq, NB]: 0 / -inf
+                bias = ttnn.to_layout(
+                    brm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(brm)
+                )  # the op reads it by tiles
+                dealloc(brm)
             logits, kv_len = self.scores(x, qr, start, cache, block_keys=self.block, block_bias=bias)
-            dealloc(bias)
+            if cb is None:
+                dealloc(bias)
             out = self.topk_of(logits, kv_len)
             dealloc(logits)
             return out
