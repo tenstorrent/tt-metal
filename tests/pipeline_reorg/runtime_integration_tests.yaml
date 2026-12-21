@@ -65,6 +65,18 @@
   team: runtime
   budget_type: integration
 
+# --- Galaxy: sockets and semaphores on idle Ethernet cores (slow dispatch only) ---
+- name: galaxy_idle_eth_sockets
+  cmd: |
+    TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/distributed/distributed_unit_tests --gtest_filter='IdleEthernet*'
+    TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/unit_tests_api --gtest_filter='MeshDispatchFixture.IdleEthernetGlobalSemaphores'
+  skus:
+    bh_galaxy:
+      timeout: 1
+  owner_id: U099A7FMKL2 # Manish Sudumbrekar
+  team: runtime
+  budget_type: integration
+
 # =============================================================================
 # FD Python API Tests (eager ops + sweep)
 # =============================================================================
