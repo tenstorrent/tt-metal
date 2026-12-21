@@ -88,7 +88,48 @@ PACK_API_SWEEP = dict(
 )
 
 
-@pytest.mark.nightly  # every format and sync; the smoke run takes the _smoke slice
+# The slice that runs without the nightly mark and in the perf job: 2 and 4 tile blocks, both syncs, a 16 bit and a 32 bit DEST format,
+# the form tables (0) and main's per-tile loop (M).
+PACK_API_SLICE = dict(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    ],
+    dest_acc=get_valid_dest_accumulation_modes,
+    input_dimensions=[[128, 64]],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_index=[0],
+    block_tiles=[2, 4],
+    api_arm=["0", "M"],
+)
+
+
+@blackhole_only
+@parametrize(**PACK_API_SLICE)
+def test_pack_api_smoke(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+    block_tiles,
+    api_arm,
+):
+    run_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        block_tiles=block_tiles,
+        make_config=pack_api_config(api_arm, input_dimensions, dest_sync),
+    )
+
+
+@pytest.mark.nightly  # every format and sync; the smoke run takes test_pack_api_smoke
 @blackhole_only
 @parametrize(**PACK_API_SWEEP)
 def test_pack_api(
