@@ -79,3 +79,15 @@ def test_pair_history(mesh_device):
             assert torch.equal(got, torch.where(p < cap, live, pad))
     finally:
         ttnn.release_trace(mesh, trace)
+
+    # Reuse the compiled selector with new buffers and signed scores. For
+    # query 5119 exactly 2560 pairs are visible. Ties must prefer earlier rows.
+    row = (torch.arange(10240) % 11 - 5).bfloat16()
+    fresh_scores = ttnn.from_torch(row.expand(1, 1, 160, -1).contiguous(), device=mesh)
+    fresh_indices = ttnn.zeros((1, 1, 160, 640), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    fresh_meta = ttnn.to_device(record(1, 0, 5120), mesh)
+    ttnn.experimental.deepseek_prefill.select_flash_pairs(fresh_meta, fresh_scores, fresh_indices, 2)
+    selected = read_shards(fresh_indices).reshape(5120, 640)[-1]
+    expected = row[:2560].argsort(descending=True, stable=True)[:512].sort().values
+    assert selected[0] == DEPTH + 5120 - 128
+    assert torch.equal(selected[128:], 2 * DEPTH + expected)

@@ -43,7 +43,9 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("active").noconvert());
     ttnn::bind_function<"select_flash_pairs", "ttnn.experimental.deepseek_prefill.">(
         mod,
-        "Write local attention indices in window order then pair-position order.",
+        "Write local attention indices in window order then pair-position order. "
+        "Before dispatch or replay, validate the device record [slot, start, end] against score capacity and "
+        "the allocated window count slots (0 <= slot < slots). The slot is used directly as an offset.",
         &select_flash_pairs,
         nb::arg("record").noconvert(),
         nb::arg("scores").noconvert(),

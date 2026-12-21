@@ -33,6 +33,8 @@ Tensor update_flash_window(const Tensor& record, const Tensor& values, const Ten
 Tensor stage_flash_history(const Tensor& record, const Tensor& values, const Tensor& storage, const Tensor& active);
 
 // Write local attention indices in window order then pair-position order.
+// Before dispatch or replay validate record against the allocated window slots
+// (slot < slots) and score capacity. The kernel uses the slot directly as an offset.
 Tensor select_flash_pairs(const Tensor& record, const Tensor& scores, const Tensor& indices, uint32_t slots);
 
 // Write decoder snapshots or striped KV and FP8 index records to caller-owned pages.
