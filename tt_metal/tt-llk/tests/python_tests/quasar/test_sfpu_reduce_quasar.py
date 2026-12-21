@@ -32,6 +32,12 @@ from helpers.param_config import (
     runtime,
 )
 from helpers.perf.core import create_test_or_perf_config
+from helpers.reduce_prod import (
+    PROD_DIMENSIONS,
+    PROD_STIMULI,
+    check_prod_result,
+    generate_prod_stimuli,
+)
 from helpers.sfpu_domains import specials_safe
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
@@ -292,7 +298,8 @@ def _reduce_test_config_kwargs(
     dest_acc,
     loop_factor=1,
 ):
-    """Kernel configuration shared by the sweep and, through _run_reduce_block, every edge guard.
+    """Kernel configuration shared by the sweep, the scalar PROD test and, through _run_reduce_block, every
+    edge guard.
 
     The caller applies get_reduce_variant(...).apply_formats to the configuration it builds.
     """
@@ -731,3 +738,49 @@ def test_float_reduce_specials(mathop, pool_type, edge_class, formats):
     assert passed_test(
         golden_slice, res_slice, formats.output_format, custom_atol=0, custom_rtol=0
     ), f"{pool_type} {mathop} on the '{edge_class}' class disagreed with the golden"
+
+
+# Scalar PROD (REDUCE_SCALAR) multiplies each tile's 1024 values onto its element [0][0]. Floats only.
+PROD_FORMATS = [
+    InputOutputFormat(fmt, fmt)
+    for fmt in (DataFormat.Float32, DataFormat.Float16_b, DataFormat.Float16)
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=PROD_FORMATS,
+    stimulus=runtime(PROD_STIMULI),
+    dimension_combinations=PROD_DIMENSIONS,
+)
+def test_sfpu_reduce_prod_quasar(formats, stimulus, dimension_combinations):
+    """Scalar PROD on Quasar: each tile's product lands in its element [0][0] (see prod_result_bounds)."""
+    dest_acc = dest_acc_for(formats.input_format)
+    variant = get_reduce_variant(formats, dest_acc)
+    input_dimensions = dimension_combinations
+    tile_cnt = input_dimensions[0] * input_dimensions[1] // ELEMENTS_PER_TILE
+
+    src_A = generate_prod_stimuli(stimulus, tile_cnt).to(
+        format_dict[formats.input_format]
+    )
+    src_B = torch.zeros_like(src_A)
+
+    configuration = create_test_or_perf_config(
+        is_perf=False,
+        run_types=(PerfRunType.L1_TO_L1,),
+        test_config_kwargs=_reduce_test_config_kwargs(
+            formats,
+            MathOperation.ReduceScalar,
+            ReducePool.Prod,
+            input_dimensions,
+            tile_cnt,
+            src_A,
+            src_B,
+            dest_acc,
+        ),
+    )
+    variant.apply_formats(configuration.formats_config)
+    res_from_L1 = configuration.run().result
+    check_prod_result(
+        res_from_L1, srca_operand(src_A, variant), tile_cnt, stimulus, formats, dest_acc
+    )

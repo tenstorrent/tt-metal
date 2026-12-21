@@ -76,6 +76,38 @@ constexpr std::uint32_t NUM_WORDS_TILE_CNT      = 8;
 constexpr bool HAS_MXFP4_2X_SRC_FORMAT = MATH_ROWS == 8;
 constexpr bool HAS_INT8_2X_SRC_FORMAT  = MATH_ROWS == 4;
 
+/**
+ * @brief Compile-time TILE_BANK decision of a REDUCE_ROW SUM/AVG, the one both the unpack and the math thread read.
+ *
+ * True when the reduce swaps its operands (Row SUM/AVG), Dest is 32-bit, the fidelity is HiFi3 or HiFi4, and a 16-row face is two
+ * row groups of the FPU (8-row part). A 4-row part gets false, so it instantiates no tile-bank code.
+ *
+ * @tparam POOL_TYPE: Type of reduce pool op, values = <MAX/SUM/AVG>
+ * @tparam REDUCE_DIMENSION: Reduction dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
+ * @tparam EN_32BIT_DEST: Dest is in 32-bit mode.
+ * @tparam MATH_FIDELITY_TYPE: Requested fidelity, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ */
+template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION, bool EN_32BIT_DEST, ckernel::MathFidelity MATH_FIDELITY_TYPE>
+constexpr bool reduce_row_tile_bank()
+{
+    return reduce_swaps_operands<POOL_TYPE, REDUCE_DIMENSION>() && EN_32BIT_DEST &&
+           (MATH_FIDELITY_TYPE == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY_TYPE == ckernel::MathFidelity::HiFi4) && FACE_R_DIM == 2 * MATH_ROWS;
+}
+
+/**
+ * @brief Run-time shape part of the TILE_BANK decision, shared by the unpack and the math thread: whether this tile takes the
+ *        tile-bank path once @ref reduce_row_tile_bank holds.
+ *
+ * A full 4-face tile of 16-row faces whose data is not MxFp4_2x (that data keeps one SrcB bank per face).
+ *
+ * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
+ * @param data_is_2x: The data operand is unpacked as MxFp4_2x_A/B; the unpack thread passes its clear_data_src, which is set for exactly that data.
+ */
+inline bool reduce_row_tile_bank_tile(const ckernel::TensorShape& tensor_shape, const bool data_is_2x)
+{
+    return tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM && !data_is_2x;
+}
+
 struct tile_counter_t
 {
     std::uint32_t reserved0                    : 32;
