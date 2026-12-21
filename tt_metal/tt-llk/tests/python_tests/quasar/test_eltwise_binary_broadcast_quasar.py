@@ -141,6 +141,13 @@ class MATH_TILE_SHAPE(TemplateParameter):
         )
 
 
+# The fidelity one phase short of each fidelity the Float32 phase check compares against.
+_FIDELITY_ONE_PHASE_FEWER = {
+    MathFidelity.HiFi3: MathFidelity.HiFi2,
+    MathFidelity.HiFi4: MathFidelity.HiFi3,
+}
+
+
 def binary_broadcast_tile_dimensions(formats, broadcast_type, *, is_perf=False):
     tile_sizes = (
         select_perf_tile_sizes(SUPPORTED_TILE_SIZES)
@@ -278,19 +285,23 @@ def test_eltwise_binary_broadcast_quasar(
         if formats.input_format.is_mx_format()
         else formats.input_format_B
     )
-    golden_tensor = generate_golden(
-        mathop,
-        src_A,
-        bcast_src_B_tensor,
-        formats.output_format,
-        math_fidelity,
-        input_format=input_format,
-        input_format_B=input_format_B,
-        acc_to_dest=acc_to_dest,
-        tile_shape=tile_shape,
-        num_tiles_per_accumulation=num_tiles_per_accumulation,
-        dest_acc=dest_acc,
-    )
+
+    def golden_at(fidelity):
+        return generate_golden(
+            mathop,
+            src_A,
+            bcast_src_B_tensor,
+            formats.output_format,
+            fidelity,
+            input_format=input_format,
+            input_format_B=input_format_B,
+            acc_to_dest=acc_to_dest,
+            tile_shape=tile_shape,
+            num_tiles_per_accumulation=num_tiles_per_accumulation,
+            dest_acc=dest_acc,
+        )
+
+    golden_tensor = golden_at(math_fidelity)
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -406,6 +417,28 @@ def test_eltwise_binary_broadcast_quasar(
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+    # The Float32 gate above (rtol and atol 0.05) accepts a column multiply that dropped one fidelity phase: that moves a result by
+    # less than the gate. For the column HiFi3 and HiFi4 Float32 multiplies the result must also sit no farther from the golden of its own
+    # fidelity than from the golden with one phase fewer (equal when the data gives the last phase no effect).
+    one_phase_fewer = _FIDELITY_ONE_PHASE_FEWER.get(math_fidelity)
+    if (
+        mathop == MathOperation.Elwmul
+        and broadcast_type == BroadcastType.Column
+        and one_phase_fewer is not None
+        and formats.input_format == DataFormat.Float32
+        and formats.input_format_B == DataFormat.Float32
+        and formats.output_format == DataFormat.Float32
+    ):
+        result = res_tensor.to(torch.float64)
+        error = (result - golden_tensor.to(torch.float64)).abs().sum()
+        error_phase_short = (
+            (result - golden_at(one_phase_fewer).to(torch.float64)).abs().sum()
+        )
+        assert error <= error_phase_short, (
+            f"Result is farther from the {math_fidelity.name} golden ({error.item():.6g}) "
+            f"than from the {one_phase_fewer.name} golden ({error_phase_short.item():.6g}): a fidelity phase is missing"
+        )
 
 
 @pytest.mark.quasar

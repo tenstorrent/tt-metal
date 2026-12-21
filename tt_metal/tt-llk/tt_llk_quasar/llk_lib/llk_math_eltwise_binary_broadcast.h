@@ -275,8 +275,7 @@ inline bool broadcast_column_tiny_pairs_selected(const MathFidelitySchedule fide
  * is a template argument.
  *
  * With two row groups per face (GROUPS 2) the second row group releases the SrcB post of the first face, and the rest of the pass reads the second post.
- * With one row group per face (GROUPS 1) both faces of phase 0 read the first post and the last instruction of phase 0 releases it: a release after the
- * first instruction left the last rows of 4-row and 8-row faces wrong from the second tile on.
+ * With one row group per face (GROUPS 1) both faces of phase 0 read the first post and the last instruction of phase 0 releases it.
  *
  * @tparam GROUPS: Row groups per face, 1 or 2
  * @tparam ACC: The accumulate bit of phase 0 (1 with acc_to_dest)
