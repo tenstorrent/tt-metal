@@ -244,10 +244,12 @@ bool single_core_compute_kernel_sentinel_quasar(const std::shared_ptr<distribute
 
     // kMaxChecks in the kernel. Checks past it are counted but not recorded.
     constexpr std::uint32_t max_recorded_checks = 64;
+    // One per CHECK in compute_kernel_sentinel_2_0.cpp, so a dropped check fails the test.
+    constexpr std::uint32_t expected_checks = 31;
     const std::uint32_t num_checks = status.at(0);
-    bool pass = num_checks > 0 && num_checks <= max_recorded_checks;
-    if (num_checks > max_recorded_checks) {
-        log_error(tt::LogTest, "{} checks ran, more than the {} the kernel records", num_checks, max_recorded_checks);
+    bool pass = num_checks == expected_checks;
+    if (!pass) {
+        log_error(tt::LogTest, "{} checks ran, expected {}", num_checks, expected_checks);
     }
     for (std::uint32_t i = 0; i < num_checks && i < max_recorded_checks; ++i) {
         const std::uint32_t expected = (status[1 + i] >> 8) & 0xFF;

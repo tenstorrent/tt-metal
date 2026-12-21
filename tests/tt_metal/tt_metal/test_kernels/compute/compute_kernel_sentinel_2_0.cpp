@@ -109,7 +109,7 @@ void kernel_main() {
     binary_tiles_init<false, EltwiseBinaryType::ELWADD>(cb_in2, cb_in2);
     CHECK(RECONFIG_CHANGED_SRCA | RECONFIG_CHANGED_SRCB);
 
-    pack_untilize_dest_init<1>(cb_out0);
+    pack_untilize_dest_init<1 /* block_ct_dim */>(cb_out0);
     CHECK(RECONFIG_CHANGED_PACK);
 
     pack_untilize_init(cb_in0, cb_out1);
@@ -122,21 +122,18 @@ void kernel_main() {
     CHECK(RECONFIG_CHANGED_SRCB | RECONFIG_CHANGED_PACK);
     reduce_uninit();
 
-    tilize_init(cb_in0, 1, cb_out1);
+    tilize_init(cb_in0, 1 /* block */, cb_out1);
     CHECK(RECONFIG_CHANGED_PACK);
 
-    fast_tilize_init(cb_in2, 1, cb_out0);
+    fast_tilize_init(cb_in2, 1 /* full_dim */, cb_out0);
     CHECK(RECONFIG_CHANGED_SRCA | RECONFIG_CHANGED_PACK);
-    // fast_tilize_init reprograms the SrcB tile descriptor's num_faces field. Balance it with its uninit so
-    // that field is restored before a later A/B op (tilizeA_B_reduce_init below) validates the unpacker state.
-    fast_tilize_uninit(cb_in2, cb_out0, 1);
+    // Kept to mirror the WH/BH sequence. On Quasar the uninit restores no unpacker state.
+    fast_tilize_uninit(cb_in2, cb_out0, 1 /* full_dim */);
 
     transpose_init(cb_in1);
     CHECK(RECONFIG_CHANGED_SRCA);
 
-    // Migrated off unary_op_init_common (a now-removed compute_kernel_hw_startup + copy_init
-    // forwarder, which was unsafe mid-kernel). The equivalent mid-kernel reconfig sequence produces
-    // the same SrcA/Pack diff the sentinel asserts: SrcA only here (pack already cb_out0).
+    // Only SrcA changes here. The packer is already on cb_out0.
     reconfig_data_format_srca(cb_in0);
     copy_init(cb_in0);
     CHECK(RECONFIG_CHANGED_SRCA);
@@ -156,7 +153,7 @@ void kernel_main() {
     copy_init(cb_in2);
     CHECK(RECONFIG_CHANGED_SRCA);
 
-    tilizeA_B_reduce_init<false, true>(cb_in0, cb_in1, 1);
+    tilizeA_B_reduce_init<false /* neginf_srcA */, true /* zero_srcA_reduce */>(cb_in0, cb_in1, 1 /* block */);
     CHECK(RECONFIG_CHANGED_SRCA);
 
     // Report: word 0 is the number of checks, then one word per check. The checks leave the packer configured for
@@ -172,6 +169,8 @@ void kernel_main() {
     for (uint32_t i = 0; i < kMaxChecks; ++i) {
         status[1 + i] = results[i];
     }
+    // Make the stores land in L1 before push_back hands the entry to the writer.
+    asm volatile("fence" ::: "memory");
 #endif
     dfb_status.push_back(1);
 }
