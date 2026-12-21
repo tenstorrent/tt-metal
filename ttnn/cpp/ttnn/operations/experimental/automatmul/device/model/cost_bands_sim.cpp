@@ -57,9 +57,52 @@
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
+// TINY16 (DESIGN.md 2.97 TINY16, C::spill_pack_win): the spill window's pack overlapped with the next subblock's math,
+// in the cross re-price on th-row tiles only (not in the BANDS walk's head scope; off with TINY_PAIR=0); hook BANDS_PO=0
+bool C::pack_overlap(uint32_t th) {
+    return !hw::bands_head_scope() && hw::bands_xreprice(th) && hw::tiny_pair_on() && debug::get_or("BANDS_PO", "1") != "0";
+}
+
 
 
 namespace {
+// NAT14 (DESIGN.md 2.79): a tiny-tile (th 8 / 16) compute's TDP activity, as cost2d's kernel_busy: its cycles x
+// clk::duty_k at the FPU duty d = MVMUL cycles (hw::mvmul_pair_cycles: 8 x phases per pair) / those cycles. A tiny pair
+// runs ~24 cycles at HiFi2 (TINY2, QB2 292943) of which 16 are MVMULs: counting every cycle at the contour kernel's
+// duty over-stated the activity and solved the clock low. 32-row tiles: the cycles as before.
+// TINY4 (DESIGN.md 2.78 (b)): at the th-row pair's own measured power per busy cycle (clk::duty_k_th: by its FPU duty
+// and subblock class), not the 32-row table extrapolated below its lowest duty. sub: clk::sub_class of the compute's
+// subblock (bands_subblock).
+double tiny_busy(const WeightLayout& w, uint32_t th, double cyc, double pairs, int sub) {
+    if (th >= 32 || cyc <= 0.0 || !hw::tiny_pair_on()) {  // (TINY10 hook TINY_PAIR=0: every cycle at duty_k, as before)
+        return cyc;
+    }
+    const double d = pairs * double(hw::mvmul_pair_cycles(th, w.fidelity)) / cyc;
+    return cyc * clk::duty_k_bands(dtype_name(w), fid_name(w.fidelity), d, th, sub);  // (TINY11: the BANDS loop's own)
+}
+// The compute's subblock of a member m_r x wd (DESIGN §2.3 Subblock): with spill sbw = the largest divisor of the width
+// <= 8, sbh <= sbw with sbh x sbw <= 8 (8 tiles = the full-sync fp32 Dst); without spill one subblock covers it
+std::pair<uint32_t, uint32_t> bands_subblock(uint32_t m_r, uint32_t wd, bool spill) {
+    if (!spill) {
+        return {m_r, wd};
+    }
+    uint32_t sbw = 1, sbh = 1;
+    for (auto d : hw::divisors(wd)) {
+        if (d <= 8) {
+            sbw = std::max(sbw, d);
+        }
+    }
+    for (auto d : hw::divisors(m_r)) {
+        if (d * sbw <= 8 && d <= sbw) {
+            sbh = std::max(sbh, d);
+        }
+    }
+    return {sbh, sbw};
+}
+int bands_sub_class(uint32_t m_r, uint32_t wd, bool spill) {
+    const auto [h, w] = bands_subblock(m_r, wd, spill);
+    return clk::sub_class(h, w);
+}
 
 using namespace detail_api;
 using opt = std::optional<double>;
@@ -384,6 +427,7 @@ struct Sim {
     std::map<std::pair<bool, double>, std::map<Core, std::array<double, 3>>> pg_terms_x;  // PLN2: page_terms_at
     double mc_bytes = 0;
     double busy = 0;
+    double tiny_cyc = 0, tiny_kcyc = 0, tiny_mv = 0;  // TINY11: reported only (Detail)
 
     Sim(const WeightLayout& w_, const CostEpi& e_, Plan& pl_, double f_) :
         w(w_), epi(e_), pl(pl_), die(geometry_ref(w_)), f(f_), fk(f_ * 1e3) {}
@@ -1308,7 +1352,10 @@ void Sim::closed() {
             blk_c[wd] =
                 double(int64_t(kb) * m_r * wd) * hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)) +
                 C::C_BLK_NOC;
-            pack_c[wd] = spill ? double(int64_t(m_r) * wd) * C::C_PACK_ACC : 0.0;
+            pack_c[wd] = spill ? C::spill_pack_win(th, m_r, wd, sbh, sbw,
+                                                   double(int64_t(step) * kb * sbh * sbw) *
+                                                       hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)))
+                               : 0.0;  // (TINY16: the pack overlapped)
         }
     }
     // ---- weight chains, one per reader class
@@ -1877,7 +1924,15 @@ void Sim::closed() {
         comp_end[m] = ce_at(m, nw - 1);
         // busy cycles for the TDP activity: every block's compute and every window's pack, times the class's member
         // count
-        busy += (double(NB) * blk_c.at(wd) + double(nw) * pack_c.at(wd)) * mult.at(m);
+        const double cyc = double(NB) * blk_c.at(wd) + double(nw) * pack_c.at(wd);
+        const double tb = tiny_busy(w, th, cyc, double(int64_t(NB) * kb * m_r * wd), bands_sub_class(m_r, wd, spill)) *
+                          mult.at(m);  // (NAT14: tiny tiles at their FPU duty)
+        busy += tb;
+        if (th < 32) {  // TINY11: reported (terms tiny_cyc / tiny_kcyc / tiny_mv)
+            tiny_cyc += cyc * mult.at(m);
+            tiny_kcyc += tb;
+            tiny_mv += double(int64_t(NB) * kb * m_r * wd) * double(hw::mvmul_pair_cycles(th, w.fidelity)) * mult.at(m);
+        }
     }
     for (int gi = 0; gi < int(groups.size()); ++gi) {
         groups[size_t(gi)].chunk_arr[nchunk - 1] = A(gi, nchunk - 1);
@@ -1939,6 +1994,7 @@ std::tuple<double, double, Detail> Sim::run() {
     }
     const double stretch = t_bank > 0 ? std::max(1.0, t_link / t_bank) : 1.0;
     std::map<uint32_t, double> cyc_pair;
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> sub_hw;  // (TINY16: the subblock of a width)
     auto pair_cyc = [&](uint32_t wd) {
         auto it = cyc_pair.find(wd);
         if (it != cyc_pair.end()) {
@@ -1962,6 +2018,7 @@ std::tuple<double, double, Detail> Sim::run() {
             sbh = m_r;
             sbw = wd;
         }
+        sub_hw[wd] = {sbh, sbw};
         return cyc_pair[wd] = hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w));
     };
     all_members = pl.member_order;
@@ -2126,7 +2183,9 @@ std::tuple<double, double, Detail> Sim::run() {
     for (const auto& [m, wd] : pl.member_w) {
         if (!blk_cyc.contains(wd)) {
             blk_cyc[wd] = double(int64_t(kb) * m_r * wd) * pair_cyc(wd) + C::C_BLK_NOC;
-            pack[wd] = spill ? double(int64_t(m_r) * wd) * C::C_PACK_ACC : 0.0;
+            const auto [sbh, sbw] = sub_hw.at(wd);
+            pack[wd] = spill ? C::spill_pack_win(th, m_r, wd, sbh, sbw, double(int64_t(step) * kb * sbh * sbw) * pair_cyc(wd))
+                             : 0.0;  // (TINY16: the pack overlapped)
         }
     }
     for (uint32_t b0 = 0; b0 < NB; b0 += step) {
@@ -2166,7 +2225,16 @@ std::tuple<double, double, Detail> Sim::run() {
                 t0 = ce;
             }
             const double cyc = double(b1 - b0) * blk_cyc.at(wd) + pack.at(wd);
-            busy += cyc * mult.at(m);
+            {
+                const double tb = tiny_busy(w, th, cyc, double(int64_t(b1 - b0) * kb * m_r * wd), bands_sub_class(m_r, wd, spill)) *
+                                  mult.at(m);  // (NAT14; TINY4: the subblock's class)
+                busy += tb;
+                if (th < 32) {  // TINY11: the tiny compute's cycles and their TDP activity, reported (terms tiny_cyc / tiny_kcyc / tiny_mv)
+                    tiny_cyc += cyc * mult.at(m);
+                    tiny_kcyc += tb;
+                    tiny_mv += double(int64_t(b1 - b0) * kb * m_r * wd) * double(hw::mvmul_pair_cycles(th, w.fidelity)) * mult.at(m);
+                }
+            }
             ce = comp_end[m] = t0 + cyc / fk;
             for (uint32_t bb = b0; bb < b1; ++bb) {
                 pop.at(m)[bb] = ce;
@@ -2456,6 +2524,9 @@ std::tuple<double, double, Detail> Sim::run() {
     det.end = end;
     det.wr_delay = wr_delay;
     det.busy_cyc = busy * in0_k_of(epi);  // CAL2 (DESIGN §2.72): the activation format's FPU power
+    det.tiny_cyc = tiny_cyc;
+    det.tiny_kcyc = tiny_kcyc;
+    det.tiny_mv = tiny_mv;
     det.cores = pl.bbox.size();
     // TDP activity bytes: weight + activation DRAM reads, DRAM output writes; NoC bytes: the multicasts
     det.dram_bytes = sbe + (pl.out_l1 ? 0.0 : tot_out);
@@ -2516,9 +2587,12 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
         double cyc = double(int64_t(NB) * kb * m_r * wd) *
                          hw::mm_pair_cycles(pl.th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)) +
                      NB * C::C_BLK_NOC;
-        cyc += double(nwin * m_r * wd) * C::C_PACK_ACC;
+        // (TINY16: the pack overlapped; full KCB windows: a lower bound for a shorter last window)
+        cyc += double(nwin) * C::spill_pack_win(pl.th, m_r, wd, sbh, sbw,
+                                                double(int64_t(KCB) * kb * sbh * sbw) *
+                                                    hw::mm_pair_cycles(pl.th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)));
         comp_max = std::max(comp_max, cyc);
-        busy += cyc;
+        busy += tiny_busy(w, pl.th, cyc, double(int64_t(NB) * kb * m_r * wd), clk::sub_class(sbh, sbw));  // (NAT14: as the estimate's)
         const auto bi = pl.member_of.at(m).second;
         if (!(ks > 1 && bi > 0)) {
             if (epi.bias) {  // NAT (as the output stage above)
@@ -2650,15 +2724,41 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
 
 // The empty program's traced period with the plan's cores and CBs (BSM fit, constants in cost_bands_internal.hpp), less
 // the replay share that DISP_E includes; a call is never priced below it.
-double launch_floor(const Plan& pl, double f, std::optional<uint32_t> ncb_) {
-    const double n = double(pl.bbox.size());
-    const uint32_t ncb = ncb_.value_or(4 + (pl.ks > 1 ? 1 : 0));  // cb_in0, cb_in1, cb_out, cb_part (+ cb_recv)
+namespace {
+// the empty program's traced period (us at 1.35 GHz) with n cores and ncb CBs, the replay share excluded
+double empty_period_us(double n, uint32_t ncb) {
     // PRV-8 (DESIGN §2.42): through the measured points (1 / 32 / 110 cores), linear between, the last segment beyond
     auto pw = [&](const std::array<double, 3>& y) {
         return n <= C::DISP_N[1] ? y[0] + (y[1] - y[0]) * (n - C::DISP_N[0]) / (C::DISP_N[1] - C::DISP_N[0])
                                  : y[1] + (y[2] - y[1]) * (n - C::DISP_N[1]) / (C::DISP_N[2] - C::DISP_N[1]);
     };
-    return noc::at_clock_us(pw(C::DISP_E) + double(ncb) * pw(C::DISP_CB) - C::REPLAY_US / 10.0, 0.0, f);
+    return pw(C::DISP_E) + double(ncb) * pw(C::DISP_CB) - C::REPLAY_US / 10.0;
+}
+uint32_t plan_ncb(const Plan& pl, std::optional<uint32_t> ncb_) {
+    return ncb_.value_or(4 + (pl.ks > 1 ? 1 : 0));  // cb_in0, cb_in1, cb_out, cb_part (+ cb_recv)
+}
+}  // namespace
+
+double launch_floor(const Plan& pl, double f, std::optional<uint32_t> ncb_) {
+    return noc::at_clock_us(empty_period_us(double(pl.bbox.size()), plan_ncb(pl, ncb_)), 0.0, f);
+}
+
+// TINY6 (DESIGN.md 2.78 (c); ported by TINY11, §2.97): the launch's per-core work on the call's critical path. The empty
+// program's traced period grows with its cores and CBs (BSM's measured points: the per-core CB / semaphore / launch
+// configuration and the per-core completion), and in a trace that growth is not hidden behind the previous program: it
+// adds to a working program's span as it does to the empty one's (the 1D / 2D periods' per-core overhead OVH_B is the
+// same mechanism). The n-independent part (the dispatcher's own commands) overlaps the previous program, as before.
+// Measured (Galaxy 295372, a09u14, traced, unprofiled; kernels equal in cycles under the profiler, TINY5): per call
+// at 10 / 100 calls per trace, 8-row M 33 K 256 N 256 P1c1k1 (8 cores) 5.25 / 4.98 us vs P1c1k2 (90 cores, 5 CBs) 5.47
+// / 5.18; M 9 K 512 N 256 bf8 P1c1k1 3.95 / 3.72 vs P1c1k4 (80 cores) 4.25 / 3.97. This term: the plan's empty
+// period less the same CBs' on one core (>= 0), at the clock f. No new constant. Debug hook BANDS_LCORE=0: without it
+double launch_cores_us(const Plan& pl, double f, std::optional<uint32_t> ncb_) {
+    if (hw::bands_head_scope() || debug::get_or("BANDS_LCORE", "") == "0") {  // (TINY12: not in the BANDS walk)
+        return 0.0;
+    }
+    const uint32_t ncb = plan_ncb(pl, ncb_);
+    const double d = empty_period_us(double(pl.bbox.size()), ncb) - empty_period_us(1.0, ncb);
+    return d > 0.0 ? noc::at_clock_us(d, 0.0, f) : 0.0;
 }
 
 dispatch::Terms dispatch_terms_bands(const Plan& pl, double f, int64_t calls) {
@@ -2682,6 +2782,7 @@ std::pair<double, Detail> estimate_plan(const WeightLayout& w, const CostEpi& ep
     // f = clock(activity(T(f))): regula falsi from F_MAX, tolerance 1e-3 GHz (DESIGN §2.0 Clock); each run is one pass
     auto r = clk::solve_clock<Detail>(run, act, C::F_MAX, 1e-3);
     const double disp = launch_floor(pl, r.f);
+    const double lcore = launch_cores_us(pl, r.f);  // TINY6 (c): the launch's per-core work, on the critical path
     r.state.clk = r.f;
     r.state.Da = pl.Da;
     r.state.NB = pl.NB;
@@ -2691,7 +2792,7 @@ std::pair<double, Detail> estimate_plan(const WeightLayout& w, const CostEpi& ep
     for (const auto& g : pl.agroups) {
         r.state.S.push_back(g.S);
     }
-    return {std::max(r.T, disp), r.state};
+    return {std::max(r.T + lcore, disp), r.state};
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::cost

@@ -76,7 +76,7 @@ PlanC from_bands(const BandsCand& c) {
     p.terms = {{"clk", d.clk},          {"t_bank", d.t_bank},     {"t_link", d.t_link},         {"act_end", d.act_end},
                {"w_end", d.w_end},      {"comp_end", d.comp_end}, {"t_w", d.t_w},               {"wr_delay", d.wr_delay},
                {"end", d.end},          {"busy_cyc", d.busy_cyc}, {"cores", double(d.cores)},   {"dram_bytes", d.dram_bytes},
-               {"noc_bytes", d.noc_bytes}, {"replay10", d.replay10}};
+               {"noc_bytes", d.noc_bytes}, {"replay10", d.replay10}, {"tiny_cyc", d.tiny_cyc}, {"tiny_kcyc", d.tiny_kcyc}, {"tiny_mv", d.tiny_mv}};
     return p;
 }
 
@@ -90,6 +90,33 @@ bool same_plan(const PlanC& a, const PlanC& b) {
         }
     }
     return true;
+}
+
+// TINY12 (DESIGN.md 2.97): a BANDS plan chosen in the BANDS scope (its price there kept as t_bands) re-priced outside it
+// for the comparison against the other modes, where hw::bands_xreprice(its tile height) (th-row tiles): the same plan
+// (P, cs, ks, variant) built afresh, its price and terms replaced. th: the call's (as the walk's builds)
+// TINY15 (DESIGN.md 2.97 TINY15): debug hook XP_KEEP=1: no re-price (the BANDS-scope price crosses), A / B only
+void cross_price(PlanC& c, BandsPlanner& bp, uint32_t M, std::optional<uint32_t> th, bool in_l1, bool out_l1) {
+    c.t_bands = c.t_us;
+    if (!hw::bands_scoped() || !hw::bands_xreprice(c.tile_h) || !c.variant || debug::get_or("XP_KEEP", "0") == "1") {
+        return;
+    }
+    const auto r = bp.reprice5(M, c.P, th, c.cs, c.ks, in_l1, out_l1, *c.variant);
+    if (!r) {
+        return;  // (not reached: the plan built in the scope)
+    }
+    BandsCand b;
+    b.t_us = r->first;
+    b.det = r->second;
+    b.v = *c.variant;
+    b.th = c.tile_h;
+    b.Mt = c.Mt;
+    b.P = c.P;
+    b.cs = c.cs;
+    b.ks = c.ks;
+    const double tb = c.t_bands;
+    c = from_bands(b);
+    c.t_bands = tb;
 }
 }  // namespace
 
@@ -339,15 +366,49 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
     }
 }
 
-std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound) {
-    const uint32_t Mt = (M + 31) / 32;
-    if (!(cost1d::mt_min(w_, epi_.tra || epi_.rm) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 || w_.batch > 1) {
+bool Planner::tiny1d_ok(uint32_t th) const {
+    // 8-row tiles only: the 1D's price on th-row tiles is shown right on device at 8 rows (Galaxy 295372 / 295720, M 40-56,
+    // d <= 8), not yet at 16 (§4 TINY10-2); debug hook TINY_1D=16 offers 16-row tiles too (A / B only)
+    const std::string h = debug::get_or("TINY_1D", "");
+    if (!(th == 8 || (th == 16 && h == "16")) || !hw::tiny_pair_on() || h == "0") {
+        return false;  // (TINY_PAIR=0: the head before 2.97, which had no tiny 1D)
+    }
+    const bool idt = epi_.idt == Dt::BF16 || epi_.idt == Dt::FP32;
+    const bool pages = hw::dt_tile_bytes(epi_.idt, th) % 64 == 0 && hw::out_tile_bytes(th, epi_.odt) % 64 == 0;
+    const bool wdt = th == 16 || w_.wdtype == WeightDtype::BF16 || w_.wdtype == WeightDtype::FP32;
+    return idt && pages && wdt && !epi_.bias && !hw::is_pair(epi_.act) && !epi_.tra && !epi_.rm && !epi_.tern &&
+           !epi_.kspl && w_.batch == 1 && w_.tw == 32 && !w_.tr_tiles();
+}
+
+bool Planner::pk_ok(uint32_t th) const {
+    const std::string h = debug::get_or("TINY_PK", "");
+    if (!(th == 8 || th == 16) || !hw::tiny_pair_on() || h == "0") {
+        return false;  // (TINY_PAIR=0: the head before 2.97)
+    }
+    const bool idt = epi_.idt == Dt::BF16 || epi_.idt == Dt::FP32;
+    const bool odt = epi_.odt == Dt::BF16 || epi_.odt == Dt::FP32;
+    const bool pages = hw::dt_tile_bytes(epi_.idt, th) % 64 == 0 && hw::out_tile_bytes(th, epi_.odt) % 64 == 0;
+    return idt && odt && pages && !epi_.bias && !hw::is_pair(epi_.act) && !epi_.tra && !epi_.rm && !epi_.tern &&
+           !epi_.kspl && !epi_.coff && w_.batch == 1 && w_.tw == 32 && !w_.tr_tiles();
+}
+
+std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, uint32_t th) {
+    const uint32_t Mt = (M + th - 1) / th;
+    // PK (DESIGN.md 2.103): which programs on th-row tiles: 1 the th-row tiles (TINY10), 2 on 32-row tiles (a DRAM
+    // output); TINY_PK=force: 2 alone where it applies
+    const bool pk = th != 32 && pk_ok(th) && !out_l1;
+    const unsigned tiny = th == 32 ? 1u
+                                   : ((tiny1d_ok(th) && !(pk && debug::get_or("TINY_PK", "") == "force") ? 1u : 0u) |
+                                      (pk ? 2u : 0u));
+    // (TINY10: one th-row tile too, as NAT7's: mt_min's one-row-tile allowance)
+    if (!(cost1d::mt_min(w_, epi_.tra || epi_.rm || th != 32) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 ||
+        w_.batch > 1 || tiny == 0) {
         return std::nullopt;
     }
-    const auto key = std::make_tuple(M, in_l1, out_l1);
+    const auto key = std::make_tuple(M, in_l1, out_l1, th);
     auto it = plans1d_.find(key);
     if (it == plans1d_.end()) {
-        const auto r = cost1d::plan(w_, epi_, cb_room_, M, in_l1, out_l1, bound);
+        const auto r = cost1d::plan(w_, epi_, cb_room_, M, in_l1, out_l1, bound, false, th, false, tiny);
         if (!r && bound) {
             return std::nullopt;  // nothing under the bound (not cached)
         }
@@ -356,7 +417,7 @@ std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::o
             PlanC q;
             q.mode = "1D";
             q.t_us = r->t;
-            q.tile_h = 32;
+            q.tile_h = th;  // TINY10
             q.Mt = Mt;
             q.blocks = 1;
             q.P = 0;
@@ -412,13 +473,14 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
     if (p2) {
         out.push_back(*p2);
     }
-    if ((one_d || cost1d::enabled()) && (!th || *th == 32)) {
+    // (TINY10, DESIGN.md 2.97: the 1D on th-row tiles too, tiny1d_ok)
+    if ((one_d || cost1d::enabled()) && (!th || *th == 32 || tiny1d_any(*th))) {
         double b1 = bound;
         for (const auto& p : out) {
             b1 = std::min(b1, p.t_us);
         }
         const std::optional<double> bb = b1 < INF ? std::optional<double>(b1) : std::nullopt;
-        auto p1 = one_d ? one_d(M, in_l1, out_l1, bb) : plan1d(M, in_l1, out_l1, bb);
+        auto p1 = one_d ? one_d(M, in_l1, out_l1, bb) : plan1d(M, in_l1, out_l1, bb, th.value_or(32));
         if (p1) {
             out.push_back(*p1);
         }
@@ -470,7 +532,8 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     if (epi_.rm && th && *th != 32) {  // NAT17: the row-major pass and row writers take 32-row tiles (matmul_io)
         throw std::invalid_argument("a row-major output needs 32-row activation tiles");
     }
-    if (tiles_only && th && *th != 32) {
+    // (TINY10: a weight read tile by tile is read by the 1D on th-row tiles where tiny1d_ok)
+    if (tiles_only && th && *th != 32 && !tiny1d_any(*th)) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
     }
     // GCL5 (C9, DESIGN.md 2.76): the fused addcmul is applied by the 2D program's kernels only, and the native bar
@@ -499,8 +562,8 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         return {*p, {*p}};
     }
     if (fs && *fs == "1D") {
-        auto p = plan1d(M, in_l1, out_l1, std::nullopt);
-        if (!p || (th && *th != 32)) {
+        auto p = plan1d(M, in_l1, out_l1, std::nullopt, th.value_or(32));
+        if (!p || (th && *th != 32 && !tiny1d_any(*th))) {  // (TINY10: th-row tiles where tiny1d_ok; PK: pk_ok)
             throw std::invalid_argument("no 1D config");
         }
         return {*p, {*p}};
@@ -535,7 +598,9 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         if (!p || (th && p->th != *th)) {  // (TINY: the input's tile height, as the unforced walk below)
             throw std::invalid_argument("no such BANDS plan");
         }
-        return {from_bands(*p), {from_bands(*p)}};
+        PlanC c = from_bands(*p);
+        cross_price(c, bp_, M, th, in_l1, out_l1);  // TINY12
+        return {c, {c}};
     }
     const uint32_t Mt32 = (M + 31) / 32;
     const bool others0 = fnone && M > 32;
@@ -556,6 +621,14 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     e.bias = epi_.bias;
     e.bdt = epi_.bdt;
     e.rm = epi_.rm;  // NAT17: the row-major CB in the shapes' L1
+    // TINY12 (DESIGN.md 2.97): the BANDS jobs are bounded, priced and ordered in the BANDS scope (the BANDS-vs-BANDS order
+    // as before 2.97); the 2D / 1D / ROWS candidates are priced after the walk, outside it, against the chosen BANDS
+    // plan's cross-mode price (cross_price). BANDS_XP=0: no scope, plan_others inside the walk as before
+    const bool scoped = hw::bands_scoped();
+    std::optional<hw::BandsHeadScope> walk_scope;
+    if (scoped) {
+        walk_scope.emplace(true);
+    }
     if ((!fnone || M <= BANDS_MAX_M) && !tiles_only) {
         const auto G = w_.live();
         for (uint32_t P = 1; P <= w_.gy; ++P) {
@@ -624,7 +697,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::tuple<double, Detail, BandsVariant, bands::Shape5>> st;
     for (size_t i = 0; i < jobs.size(); ++i) {
         auto& j = jobs[i];
-        if (i == 1 && others) {
+        if (i == 1 && others && !scoped) {
             auto o = plan_others(M, th, in_l1, out_l1, best);
             cands.insert(cands.end(), o.begin(), o.end());
             for (const auto& p : cands) {
@@ -651,6 +724,8 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         }
         best = std::min(best, t);
     }
+    walk_scope.reset();
+    const size_t nb0 = cands.size();  // (BANDS_XP=0: plan_others' candidates may come first)
     for (const auto& key : order) {
         const auto& [t, det, v, sh] = st.at(key);
         BandsCand c;
@@ -662,6 +737,22 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         std::tie(c.P, c.cs, c.ks) = key;
         cands.push_back(from_bands(c));
     }
+    // TINY12: the BANDS plan the walk chose (its first cheapest, as the pick below would take it), re-priced for the
+    // cross-mode comparison; the other BANDS candidates keep their walk prices and take no part in it
+    std::optional<size_t> bw;
+    if (scoped && cands.size() > nb0) {
+        bw = nb0;
+        for (size_t i = nb0 + 1; i < cands.size(); ++i) {
+            if (cands[i].t_us < cands[*bw].t_us) {
+                bw = i;
+            }
+        }
+        for (size_t i = nb0; i < cands.size(); ++i) {
+            cands[i].t_bands = cands[i].t_us;
+        }
+        cross_price(cands[*bw], bp_, M, th, in_l1, out_l1);
+        best = std::min(bound0.value_or(INF), cands[*bw].t_us);
+    }
     if (others) {
         auto o = plan_others(M, th, in_l1, out_l1, best);
         cands.insert(cands.end(), o.begin(), o.end());
@@ -669,9 +760,13 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     if (cands.empty()) {
         throw std::invalid_argument("no feasible plan");
     }
+    auto in_pick = [&](size_t i) { return !bw || i == *bw || cands[i].mode != "BANDS"; };
     size_t pk = 0;
-    for (size_t i = 1; i < cands.size(); ++i) {
-        if (cands[i].t_us < cands[pk].t_us) {
+    while (!in_pick(pk)) {
+        ++pk;
+    }
+    for (size_t i = pk + 1; i < cands.size(); ++i) {
+        if (in_pick(i) && cands[i].t_us < cands[pk].t_us) {
             pk = i;
         }
     }

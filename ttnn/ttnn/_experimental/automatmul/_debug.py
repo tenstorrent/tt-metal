@@ -78,6 +78,33 @@ ones this package applies (the ops' arguments):
   TINY_SPILL=16|refuse  C++ (TINY, DESIGN.md 2.71): BANDS shapes of 8-row input tiles that spill or split K: 16 builds
                       the old 16-row program over the 8-row pages (the wrong-result reproduction), refuse drops them;
                       default: the input's own 8-row tiles (A / B only)
+  TINY_PAIR=0         C++ (TINY10, DESIGN.md 2.97): the 8 / 16-row tile pair, pack and TDP duty priced as before 2.97
+                      (max(unpack, th / 8 x 4 x phases) per pair, the 32-row pack, every cycle at duty_k; A / B only)
+  TINY_1D=0|16        C++ (TINY10, DESIGN.md 2.97): 0 = no 1D plan on 8-row activation tiles (BANDS only, as before);
+                      16 = the 1D on 16-row tiles offered too (default: 8-row only; A / B only)
+  TINY_PK=0|force     C++ (PK, DESIGN.md 2.103): 0 = no 1D on 8 / 16-row activation tiles computed on 32-row tiles (the
+                      th-row program only, as before); force = that program alone where it applies (device checks);
+                      default: both priced, the cheaper taken
+  TINY_PKK=p|s|ps      C++ (TINY15, DESIGN.md 2.97 TINY15): PK's in0 sender: p = the next block's prefetch with two slots
+                      (AMM_IN0_PF2), s = the bank-major stateful page issue (AMM_IN0_PKST); A / B only
+  PK_DOOR=0           C++ (TINY15 / TINY16, DESIGN.md 2.97 TINY16): default on: PK's (amm) sender priced with TINY13's door
+                      share (its block lands no earlier than its share of the busiest door's il block); 0 = off (A / B only)
+  PK_D8=0             C++ (TINY16): default on: PK candidates bounded by IL_D_TINY (d = ibw x cdiv(pcn, 8) <= 8) as the
+                      th-row 1D; 0 = off (A / B only)
+  PK_NBMIN=N          C++ (TINY15): PK candidates with at least N K blocks only (A / B)
+  PK_CB=0|s|c         C++ (TINY16): default on: PK only where its compute block, taken at the finest slice width the grid
+                      allows, is at least the sender's serial chain (issue + multicast + flag) and the il weight read of its
+                      block; s = the sender's chain only; c = the candidate's own block; 0 = off (A / B only)
+  PK_REP=0            C++ (TINY17, DESIGN.md 2.97 TINY17): default on: where the 1D on th-row tiles takes the call (it beats
+                      the other modes' price), PK replaces it below its price without PK_CB's test (the terms they share:
+                      sender pages, il read, writer pages); 0 = PK_CB's test always (TINY16; A / B only)
+  TH_P1=0             C++ (TINY17): the 1D on th-row tiles not offered at one slice per core (pcn 1; rule B; A / B only)
+  BANDS_PO=0          C++ (TINY16, DESIGN.md 2.97 TINY16): the BANDS spill pack priced serially after the math (default: overlapped
+                      with the next subblock's math, + C_PACK_HO a subblock; cross re-price on th-row tiles only; A / B only)
+  XP_KEEP=1           C++ (TINY15): the chosen BANDS plan keeps its BANDS-scope price in the cross-mode comparison (no TINY12
+                      re-price; A / B only)
+  TINY_K=0            C++ (TINY10 from TINY4, DESIGN.md 2.97): the tiny pair's power per busy cycle read from duty_k
+                      instead of its measured duty_k_th points (A / B only)
   1D_TRB8=0           C++: an in-place [N, K] weight (transpose_b) read tile by tile in 1D (the earlier program and price)
                       instead of BLK's K strips (8 reads of ibw / 8 tiles per column and block; DESIGN.md 2.46)
   1D_ILSTV=0          C++: an in-place [N, K] weight's (trb) 1D read priced with DBK-1's barrier tail instead of
@@ -116,6 +143,13 @@ ones this package applies (the ops' arguments):
                       (the 1D launch gap + the replay boundary's share; DESIGN.md 2.48 FIT-3b; A / B only)
   1D_DEDPUB=0         C++: the dedicated in0 sender (fabric bit) priced with each block landing at its own read, without
                       the strip block queued ahead of it at the NoC0 doors (DESIGN.md 2.48 FIT6; A / B only)
+  1D_I0ISS=1|line     C++: the tt in0 sender's DRAM page issue at C_I0TT_PG 44.4 at every page size (1, TINY14), or TINY13's
+                      line by page bytes (line), instead of noc::C_ISS in0_tt 36 (default, held: DESIGN.md 2.97 TINY15)
+  1D_I0BLK=N          C++: N cycles per block (0: none) for both in0 senders' per-block steps (slot reserve, credit check)
+                      instead of C_I0_BLK 15 (DESIGN.md 2.97 TINY14; TINY13's zone reading was 128 on the tt sender; A / B)
+  1D_I0DOOR=0|2       C++: the tt in0 sender's block lands at its own read (0), or after its share of the il block by the
+                      door's rounds (2: cdiv(Mt ibw, 8) / (ibw cdiv(pcn, 8))), not by p / q (DESIGN.md 2.97 TINY13 /
+                      TINY14; A / B only)
   OUT_POSTED=0        C++ (offline audit only): the acked DRAM output writes of the tree before the KRN hang fix; the
                       launch check refuses every such program, so none reaches a device (DESIGN.md 2.41)
   RD1_SPLIT=1|2       C++ (KRN pricing study, DESIGN.md 2.41 item 4): every NoC1 DRAM read <= 1 KiB per command (1);
@@ -266,7 +300,9 @@ KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
                    "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_RING", "PIPE_RPLANT", "PIPE_RKO", "PIPE_SKIPMM", "PIPE_FASTMM", "PIPE_PACEPOST", "PIPE_NOBLKZ", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
-                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "RM_LINK", "2D_SPLIT_ASC", "HIFI1X1", "BIAS_SER", "WREQ", "2D_ILREQ", "2D_RMU", "CCL_TR", "CCL_PLRD", "CCL_M1R"})
+                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "RM_LINK", "2D_SPLIT_ASC", "HIFI1X1", "BIAS_SER", "WREQ", "2D_ILREQ", "2D_RMU", "CCL_TR", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K",
+                   "TINY_1D", "BANDS_LCORE", "BANDS_NOC1L", "BANDS_SWAP", "TINY_KB", "BANDS_XP", "TINY_PK", "TINY_PKK", "PK_DOOR", "PK_D8", "PK_NBMIN", "PK_CB", "PK_REP", "TH_P1", "BANDS_PO", "XP_KEEP", "1D_I0ISS",
+                   "1D_I0BLK", "1D_I0DOOR"})
 
 
 def _check(names, where):

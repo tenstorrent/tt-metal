@@ -182,6 +182,9 @@ struct Plan {
 // E(n) + ncb CB(n) - REPLAY_US / 10, through the measured points DISP_N / DISP_E / DISP_CB (cost_bands_internal.hpp)
 // PIN-1 (DESIGN.md 2.48): at the clock f (the dispatcher's RISC work, AICLK; measured at 1.35 GHz)
 double launch_floor(const Plan& pl, double f, std::optional<uint32_t> ncb = std::nullopt);
+// TINY6 (DESIGN.md 2.78 (c), §2.97): the per-core part of that period (the plan's cores less one core, same CBs), at f:
+// the launch's per-core work, added to the call's span (cost_bands_sim.cpp)
+double launch_cores_us(const Plan& pl, double f, std::optional<uint32_t> ncb = std::nullopt);
 // per-call time outside the simulated timeline at AICLK f (us): the launch gap and the kernel's preamble (fixed_us)
 double fixed_us(double f, std::optional<double> pre = std::nullopt);
 // TRC: a BANDS launch's dispatch terms (every config destination is a kernel-group rectangle of the bbox); not in t_us
@@ -207,6 +210,7 @@ struct BuildArgs {
 std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const BuildArgs& a);
 // R2D5 (DESIGN.md 2.66): debug hook BANDS_GPROG ("1": GATHER priced as program_gather runs it; default off)
 bool gather_prog_enabled();
+int bands_swap_force();  // TINY4: debug hook BANDS_SWAP (-1: both variants)
 
 struct Detail {
     double t_bank = 0, t_link = 0, act_end = 0, w_end = 0, comp_end = 0, t_w = 0, end = 0, wr_delay = 0, busy_cyc = 0;
@@ -215,6 +219,9 @@ struct Detail {
     // TRC's replay boundary share at the solved clock (dispatch_terms_bands: reset wait + the dispatch with binaries over
     // the protocol's calls a trace), us: reported only (the scorer's term, FIT-3b), not in the price
     double replay10 = 0;
+    // TINY11 (§2.97): the th < 32 compute's cycles (busy core-cycles before its power per busy cycle) and their TDP
+    // activity (the part of busy_cyc they make, before in0_k), and its MVMUL cycles (FPU duty = tiny_mv / tiny_cyc); reported only
+    double tiny_cyc = 0, tiny_kcyc = 0, tiny_mv = 0;
     // estimate_plan's det.update: the plan's shape (wr_tie reads them)
     uint32_t Da = 0, NB = 0, nchunk = 0, Ga = 0;
     std::vector<uint32_t> S;

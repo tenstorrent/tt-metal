@@ -81,6 +81,28 @@ tt::DataFormat dt_format(Dt d);  // Float16_b / Float32 / Bfp8_b / Bfp4_b
 // the row MOP, per pair. K (stamped): mm_fast.h's one-core probe (HiFi2 34.3-34.9 vs 32.1-32.6, HiFi4 66.3 vs 64.1);
 // CMO's 2 x 1 / 4 x 1 matmul_block subblocks 2.25-2.5 per pair.
 inline constexpr double C_SUB_CALL = 16.0, C_MMB_PAIR = 2.2;
+// TINY2 (DESIGN.md 2.78): matmul_block on 8 / 16-row activation tiles, AICLK cycles per (activation tile x 32x32
+// weight tile) pair. K (stamped): one-core probe QB2 292943 (qb2-120-p01t01, scratchpad/tiny2/probe tp_mm.cpp: the BANDS
+// spill loop's matmul_block calls over resident operands, wall-clock stamps per TRISC, the per-call slope from KB 4 and
+// 16 K tiles per Dst acquire, every subblock 1x1..8x1, bf16 / bf8 / bf4 weights, bf16 / fp32 activations):
+// - C_TINY_PH8 / PH16: per pair per fidelity phase (math-bound; HiFi2 22.1 / 24.1 at every subblock of >= 2 pairs,
+//   HiFi4 46.1 / 48.1, i.e. 11.5 / 12.0 per phase; bf16 / bf8 weights and fp32 / bf16 activations alike)
+// - C_TINY_UW + C_TINY_UA_ROW / sw: a wide subblock's unpack (bf4 LoFi 1x2..1x8: 19.1, 17.7, 17.2, 16.5, 16.1; 2x2..2x4
+//   19.5, 17.7, 17.1); C_TINY_UA_COL + C_TINY_UW_REUSE / sh: a tall one's (2x1, 4x1, 8x1: 22.1, 21.4, 20.7; 3x2 / 4x2:
+//   21.2 / 20.9); ua + C_TINY_U11: 1x1 (LoFi 27.0, both tile heights). The 32-row tiles are unchanged (the probe's
+//   32-row matmul_block pair, 34.1-35.0 at HiFi2, is the existing form's 34.2).
+inline constexpr double C_TINY_PH8 = 11.05, C_TINY_PH16 = 12.05;
+// TINY4 (DESIGN.md 2.78 (a)): the 1D / 2D programs' matmul_block call on th-row activation tiles (one call per K tile
+// per subblock; half-sync Dst): cycles per call, spread over the call's sh x sw pairs (cost2d pair_cycles below 32 rows).
+// K (stamped): Galaxy 294411's calibrate role probe (the 2D program, ibw 8, pcm 4 x pcn 8; scratchpad/tiny2/data/j294411):
+// cycles per pair 1x1 against 1x4 / 2x2 / 4x1 differ by 0.75 call: th 8 bf16 HiFi4 54.95 vs 49.57 (7.2), th 8 bf8 HiFi2
+// 36.70 vs 25.51 (the 1x1 unpack-bound at ua + C_TINY_U11: 7.1), th 16 bf16 HiFi4 56.10 vs 51.71 (5.9, taken as the
+// same term: one measured value per height would be finer); in situ, 1D M 64-128 x 8-row tiles (x_cmp variants):
+// 1x1 / 4x1 at 1.13-1.17 at ibw 4 and 8 alike (a per-call cost, not per Dst acquire: no ibw dependence). The BANDS
+// loop (full-sync Dst, TINY2's probe QB2 292943) shows <= 1 cycle per call: not added there (hw::mm_pair_cycles).
+inline constexpr double C_TINY_MMB_CALL = 7.2;
+inline constexpr double C_TINY_UW = 15.1, C_TINY_UA_ROW = 8.0, C_TINY_UA_COL = 20.35, C_TINY_UW_REUSE = 2.8,
+                        C_TINY_U11 = 11.0;
 
 // Compute cycles per (activation tile x 32x32 weight tile) step (_hw.mm_pair_cycles); fast: nullopt = fast_mm(th) and
 // sw >= sh.
@@ -89,6 +111,37 @@ double mm_pair_cycles(
     uint32_t th, uint32_t sh, uint32_t sw, Fidelity fid, uint32_t w_tile_bytes, uint32_t kdepth = 16,
     std::optional<bool> fast = std::nullopt);
 uint32_t mvmul_phases(Fidelity fid);
+// TINY10 (DESIGN.md 2.97): the measured tiny-tile pair / pack / TDP duty in the price (default); debug hook TINY_PAIR=0:
+// the head's pricing before 2.97 (the 32-row pair's max(unpack, MVMUL), the 32-row pack, every cycle at duty_k), A / B only
+bool tiny_pair_on();
+// TINY12 (DESIGN.md 2.97): the BANDS planner's own pricing scope. BANDS chooses among its own plans (P / cs / ks,
+// variant, and every BANDS-vs-BANDS comparison: the K-split tweak, the half-tile view, the fused MLP's chain) with the
+// pricing before 2.97 (no tiny pair / pack / BANDS duty_k, no per-core launch term, no NoC1 weight link term); only the
+// plan it chooses is re-priced with them for the comparison against the other modes (1D / 2D / ROWS), and only on th-row
+// tiles (th < 32, where those terms were measured). A thread-local scope (as the fabric bit) set by the planner around
+// its BANDS walks. Debug hook BANDS_XP: "0" no scope and no re-price (2.97's TINY11 pricing everywhere, A / B only),
+// "all" the re-price on 32-row tiles too (offline study only); default: th < 32.
+namespace scope_detail {
+inline thread_local bool t_bands_head = false;
+}  // namespace scope_detail
+inline bool bands_head_scope() { return scope_detail::t_bands_head; }
+struct BandsHeadScope {
+    bool old;
+    explicit BandsHeadScope(bool on) : old(scope_detail::t_bands_head) { scope_detail::t_bands_head = on; }
+    ~BandsHeadScope() { scope_detail::t_bands_head = old; }
+    BandsHeadScope(const BandsHeadScope&) = delete;
+    BandsHeadScope& operator=(const BandsHeadScope&) = delete;
+};
+// BANDS_XP: 0 off (no scope, no re-price), 1 th < 32 (default), 2 every tile height
+int bands_xp_mode();
+// the scope's on / off for a BANDS walk
+inline bool bands_scoped() { return bands_xp_mode() != 0; }
+// whether a BANDS plan on th-row tiles chosen in the scope is re-priced for the cross-mode comparison
+inline bool bands_xreprice(uint32_t th) { return bands_xp_mode() == 2 || (bands_xp_mode() == 1 && th < 32); }
+// NAT14 (DESIGN.md 2.79): the FPU's MVMUL cycles of one tile pair, the TDP duty's numerator: 16 per fidelity phase on a
+// 32-row in0 tile (4 face pairs x 4 cycles, 8-row groups); 8 per phase on an in0 tile of <= 16 rows, both th 8 and th 16
+// (Spec: llk_math_matmul.h's 16x32 in0 class; TINY2's one-core probe QB2 292943: 11.05 / 12.05 cycles per pair per phase)
+inline uint32_t mvmul_pair_cycles(uint32_t th, Fidelity fid) { return (th < 32 ? 8u : 16u) * mvmul_phases(fid); }
 // Pack-thread cycles per output tile of the epilogue (_hw.act_cycles); half: act_half's rows (0: whole tiles)
 // (SFPU cycles are not counted as TDP activity: SFPU power is far below FPU power. DESIGN §1.7.)
 double act_cycles(const std::optional<ActKey>& key, uint32_t half);

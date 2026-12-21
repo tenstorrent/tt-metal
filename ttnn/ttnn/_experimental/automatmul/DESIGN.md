@@ -17227,7 +17227,501 @@ simulator + `P gsync`; lock.py, il.py, sweep.sh), `scratchpad/door5/jt` (Galaxy 
   services rotate banks, and found nothing; a probe that settles F: F's pattern against the same streams 64 KB apart
   (other banks), same sources and depth.
 
+### 2.97 The tiny tiles' matmul priced as measured; the c_m40 cells (TINY10, 2026-12-19)
+
+Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpad/tiny10` (h: the offline harness with
+`T10_TERMS` / `T10_STRIPS` prints; grid: the tiny-tile grid, `cls.py` / `gain.py` move tables; gates_*.log).
+- **The miss (c_m40, Galaxy 297357).** Every c_m40 cell (M 40 in 8x32 tiles, bf16 HiFi4) picks BANDS P1 ks1 and runs
+  0.74-0.92 of its price: K3072 N4096 cs1 58.6 priced, 78.7 measured (tt 73.3); K1024 N16384 cs3 90.9 / 104.2 (tt
+  103.2); K4096 cs2 76.5 / 83.2; K2048 cs3 80.5 / 87.5; K8192 N2048 cs2 70.9 / 93.5.
+- **Mechanism: the 8 / 16-row pair.** `hw::mm_pair_cycles` priced a th < 32 pair as the 32-row form cut by rows,
+  max(unpack 17, th / 8 x 4 x phases): an 8-row HiFi4 pair 17 cycles. matmul_block on an in0 tile of <= 16 rows is
+  llk_math_matmul.h's 16x32 in0 class: 8 MVMULs per fidelity phase for both heights, plus the partial-face MOP's
+  turnaround; TINY2's one-core probe (QB2 292943, held branch tcheda/automatmul-tiny2) measured 22.1 / 24.1 cycles per
+  pair at HiFi2 and 46.1 / 48.1 at HiFi4 (8 / 16 rows), C_TINY_PH8 / PH16 = 11.05 / 12.05 per phase (K, stamped), and
+  the unpack bound by subblock shape (C_TINY_UW / UA_ROW / UA_COL / UW_REUSE / U11, binding at LoFi and 1 x 1).
+  K3072 cs1 runs 32 compute cores (4 readers per bank, 4-column strips) x 1920 pairs: at 46 + the call that is
+  ~105 k cycles, compute-bound; the head priced ~53 k and so the read.
+- **What landed (the BANDS-only subset of TINY2 / NAT14 / TINY4; no 1D / 2D tiny program, no launch term).**
+  - `hw::mm_pair_cycles` th < 32: max(unpack by subblock, C_TINY_PH[th] x phases) + the per-subblock call (amm_hw).
+  - `C::pack_acc_cycles(th)`: the spill window's accumulating pack of an 8 / 16-row partial, 18.8 / 26.1 cycles (K,
+    the same probe's pack ablation) instead of the 32-row 43.3.
+  - The TDP activity of a tiny pair (`tiny_busy`, cost_bands_sim): its cycles at its own FPU duty d = 8 x phases
+    MVMUL cycles per pair / the pair's cycles (NAT14: Spec llk), and the power per busy cycle of that duty measured by
+    the calibrate role probe mm:<th>:<sh>x<sw> (clk::duty_k_th, TINY4 / TINY5: Galaxy 294411 + QB2 294927, M; an 8-row
+    pair draws about half the contour kernel's power per busy cycle, a 16-row one three quarters). Without it the
+    tripled busy cycles would count at the contour kernel's duty and solve the clock low.
+  - Debug hooks: TINY_PAIR=0 = the head's pricing exactly (bit-identical over 4014 grid runs + 332 + 498, offline), for
+    A / B on device; TINY_K=0 = duty_k for the tiny pair.
+- **Offline (Galaxy column model, us).** c_m40 new picks / prices: K3072 cs2 69.3 (its cs1 re-priced 85.5 against
+  78.7 measured); K4096 cs2 86.7 (83.2 measured); K2048 cs3 91.3 (87.5); K8192 cs2 75.6 (93.5: still under-priced, a
+  read miss, §4 TINY10-1); K1024 cs3 110.5 (104.2): every BANDS plan of K1024 is compute-bound on <= 96 cores at the
+  corrected pair, so none reaches tt's 103.2 (closed by the 1D on 8-row tiles, below).
+- **Gates (gates_t10a.log, vs the head 4ffb2b09c74).** 2 / 332 picks move (Galaxy th16_bf8_m32 inplace / prep:
+  onerect -> aside, the same P1c1k1), 0 / 498; deterministic; planning <= 0.075 s; 551 accuracy unchanged in rms
+  (scorer stamped +0.002 -> +0.003 / 0.065); krn audit identical off / on (no kernel change). The tiny grid (th 8 / 16,
+  M 1-256, K 512-8192, N 256-16384, bf16 HiFi4 / bf8 HiFi2 / bf4 LoFi, + the TINY covers; 2007 cells x 2 platforms):
+  591 of 4008 picks move (Galaxy 311), predicted gain (the head's P / cs / ks re-priced) median 1.008, 199 above
+  1.02, 216 tie flips (variant / l1b twins within TIE) at 1.000.
+- **Device: Galaxy ABBA (new / TINY_PAIR=0 / tt) on 76 cells** (every Galaxy move of the TINY covers, the five c_m40,
+  the gate move, every grid move predicted > 5 % and 16 sampled others): pending, results below.
+- **(b) The 1D program on 8-row tiles (NAT7's 1D, ported alone; not tiny2's 2D, sharded, transposed or bias paths).**
+  tt-metal's default for the c_m40 calls is its 1D mcast_in0 on the 8x32 tiles (tt_default = tt_1d_ibw2, PCC 1.0), so
+  this is a native configuration tt accepts. Ported: mode1d_program's th-row CBs (activation, output, partials;
+  matmul_block, no row MOP), the tt in0 sender on th-row pages, the output spec in th x 32 tiles (automatmul_1d),
+  cost1d / cost2d's th plumbing (Mt in th-row tiles, th-row bytes, the tiny pair + TINY4's matmul_block call
+  C_TINY_MMB_CALL 7.2 per call, the TDP duty at 8 x phases MVMUL cycles per pair with duty_k_th), Planner::plan1d(th),
+  plan_others / forced "1D" / a weight read tile by tile on th-row tiles, last_info tile_h. The 2D's duty for 32 rows is
+  the head's (TINY3's 2D_DUTY change not taken).
+  - Scope (Planner::tiny1d_ok): 8-row tiles; bf16 / fp32 activation and output (whole 64 B pages); a bf16 / fp32 weight
+    (tt-metal's 8-row 1D); no bias, SwiGLU, transpose_a, row-major output, fused addcmul, two-tensor input, batched or
+    32x16 weight. 16-row tiles: hook TINY_1D=16 only (§4 TINY10-2). TINY_1D=0: none (= (a)).
+  - **The ibw choice by the part of the model shown right on device.** The il read's price at a block depth of d reads
+    per reader per bank: Galaxy 295720 (TINY7, M 40 th 8, forced pPiI) price / measured 0.99-1.01 at d 8 (K3072 p2i8
+    60.2 / 60.7, K4096 p2i8 78.9 / 78.3, K8192 p1i8 88.0 / 88.1), 1.08 at d 4 (over-priced: not picked), 0.83-0.88 at
+    d 16-32 (K3072 p2i16 61.1 / 69.7, K4096 p2i16 78.1 / 88.9, K8192 p1i32 79.3 / 95.3). The deep blocks' loss is the
+    start-up starvation TINY9 measured (295973: the laggard's block 0 served behind the others' first two blocks under
+    the doors' unequal round-robin shares, carried to the end; the excess grows with d), not priced (§4 DBK-1). So the
+    1D on 8-row tiles is offered only at d = ibw x ceil(pcn / 8) <= IL_D_TINY = 8 (cost1d candidates; 32-row 1D
+    unchanged). Not a price term: a candidate-space bound at the measured edge of the price's validity.
+  - Picks (Galaxy column model, us; measured = TINY6 / TINY7 a09u14 on the same configuration where taken): K3072
+    p2i8 59.4 (60.7; tt 65.4 there, 73.3 on a09u02), K1024 p8i2 83.2 (85.7; tt 101.0), K4096 p2i8 78.0 (78.3; tt 85.4),
+    K2048 p4i4 78.2 (81.5; tt 94.4), K8192 stays BANDS cs2 (75.6 priced, 93.5 measured; its p1i8 88.0 / 88.1: the BANDS
+    read miss of §4 TINY10-1 keeps it; both under tt 101.4).
+  - Gates (gates_t10e.log): 332 / 498 / 551 / krn as (a) (no 8-row bf16 call above M 32 there); deterministic;
+    planning <= 0.073 s. Grid: 224 picks move from (a) to (b) (Galaxy 109, all to the 8-row 1D; predicted gain median
+    1.146, min 1.002). krn audit of every moved pick and its forced 1D (448 programs), fabric off and on: doors OK,
+    reloc OK, rvl SAFE, fence OK, 0 exposed.
+  - Device: Galaxy ABBA (new / TINY_PAIR=0 / tt) on every moved Galaxy pick (88 cells), tests (tiny incl.
+    test_tiny8_1d_*, io, 1d; plain and FABRIC_BIT=1), races tiny8_1d_k3072 / k1024 / k2048 / m128 at 100k producer
+    calls, both consumer NoCs, plain and FAB.
+- **Device results (Galaxy bh-glx-110-a09u02, tree dcf32205d85; scratchpad/tiny10/r297642, r297643; jt/abba.py, pvm.py).**
+  - 297643 (b): races tiny8_1d_k3072 / k1024 / k2048 / m128, 100 k producer calls, both consumer NoCs, plain and FAB: 0 bad,
+    comparator check 1, PCC >= 0.99998. Tests tiny 170 / 170, tiny8_1d under FABRIC_BIT=1 12 / 12, io 631 passed 1
+    skipped, 1d 82 / 82. 297642: tiny 158 / 158 (TINY_1D=0).
+  - c_m cells (b) vs the head vs tt (ABBA means, us): c_m40 K3072 61.9 / 78.7 / 73.0 (0.847 of tt), K1024 84.2 / 104.2 /
+    103.1 (0.817), K4096 80.1 / 83.3 / 96.2, K2048 82.0 / 87.5 / 99.9, K8192 93.6 (unchanged) / 101.5; every c_m40-128 cover
+    cell <= the head (0.71-1.00) and <= tt (0.78-0.98).
+  - NOT merge-ready by the bar (every measured moved pick <= the head within 1.005 and <= tt):
+    - (b) 88 Galaxy moves measured (every Galaxy (a) -> (b) move): 9 over the head, worst 1.084 (grid M 40 K 3072 N 16384:
+      1D 240.1 vs BANDS cs2 221.6); all are the 1D replacing a BANDS plan that is compute-bound at a TDP-limited clock
+      (price clk < 1.2 GHz) and over-priced by (a) 5-11 % (p / m 1.05-1.11; the 1D 0.95-1.03): grid M 40 N >= 8192 at K >= 3072,
+      M 64 N 2048. 4 more over tt where the head was further over (M 96-128 N 2048, <= 1.050).
+    - (a) 74 of 311 Galaxy moves measured: 10 over the head, worst 1.147 (t8_m1_k5120_n512_bf4, the swap variant: TINY4's
+      unported NoC1 link term); classes: K-split growth at small shapes (t8_m33_k256 1.051, t16 M 128 K 1024 N 256 1.125:
+      TINY6's unported per-core launch term), BANDS variant flips (aside / swap / l1b, 1.008-1.147), cs1 -> cs2 on one-column
+      N 2048 strips (1.106: §4 TINY10-1's read miss), cs2 -> cs3 at 16-row M 128 (1.033).
+  - The re-priced BANDS 8-row HiFi4 plans (141 measured configurations): price / measured median 0.978 with (a) against
+    0.776 on the head, but 1.06 (p90 1.12) where the solved clock is TDP-limited: the tiny duty table (TINY4, measured on the
+    2D probe) still states the BANDS loop's power per busy cycle high (with duty_k instead: 1.20).
+
+- **TINY11 (2026-12-20, branch `tcheda/automatmul-tiny11`, merged with the head c4706b4362f; tools `scratchpad/tiny11`:
+  pw/ the power job, jt/ the ABBA job, h/ the harness with the gtab print).**
+  - **The power job (Galaxy 297924, bh-glx-110-a09u02 chip 0, 75 W, fw 19.17.1; tree a10b79fcefa).** 201 forced BANDS
+    configurations on 8 / 16-row tiles (every BANDS configuration TINY10 measured below 1.3 GHz priced, the grid's
+    TDP-limited BANDS picks of each precision / th, the TINY10-1 cell's strips) and 34 of the 8-row 1D picks, two passes
+    (forward / reversed), each a traced back-to-back loop (1 s warm, 3 s timed). The clock the limiter settles at read from
+    sysfs (tt_aiclk / hwmon power1_input every 50 ms, read only); the die's own contour (the stock probe, start and end,
+    write / merge / install off; 32 / 55 cores 1.175 / 0.894 GHz at the start, 1.168 / 0.883 at the end). Chip 0 sat at
+    74-75 W in every TDP-limited window; the telemetry clock agrees with the probe's cycle clock where both are steady.
+  - **Mechanism (the over-pricing of TDP-limited BANDS, §2.97 (a): price / measured 1.06, p90 1.12).** At the telemetry
+    clock the BANDS cycle model prices the TDP-limited 8-row bf16 configurations at 1.00-1.01 of measured (median; AMM_FIXF
+    = the telemetry clock): the whole miss is the solved clock. Priced 0.86-0.99 GHz, measured 0.94-1.20. The tiny
+    compute's power per busy cycle that the clock solve needs, k = (G_die(f) T - the other activity) / the tiny compute's
+    cycles, is 0.43 at the FPU duty d 0.59 rising to 0.58 at 0.69 for 8-row bf16 HiFi4 (the 2D probe's duty_k_th: 0.546
+    at every d), 0.59-0.70 for 16-row bf16 (0.848), 0.38-0.50 8-row bf8 (0.558), 0.56-0.84 16-row bf8 (0.818), ~0.39 8-row
+    bf4 (0.416), ~0.55 16-row bf4 (0.635). The BANDS loop's busy cycles include its waits for the next weight block and its
+    pack / spill window, so its power per busy cycle sits below the 2D probe's at the same d and follows d.
+  - **Landed (34b1a8781f3).** `clk::duty_k_bands` (clock.cpp): those points (TDP-limited, f < 1.25 GHz, and priced right in
+    cycles at the measured clock, |price at f / measured - 1| <= 0.04, binned by d; `pw/mk_ktab.py`), linear between them,
+    the end point's k beyond; a precision / th without points reads duty_k_th. `cost_bands_sim` tiny_busy uses it (BANDS
+    only; the 1D / 2D tiny pair keeps duty_k_th). Hook TINY_KB=0 = TINY10's pricing. Price / measured over the job's
+    configurations (BANDS, TDP-limited, median / p90): 8-row bf16 1.075 / 1.142 -> 1.040 / 1.062, 8-row bf8 1.087 -> 1.049,
+    8-row bf4 1.120 -> 1.082, 16-row bf16 1.126 / 1.204 -> 1.047 / 1.089, 16-row bf8 1.067 -> 1.025, 16-row bf4 1.114 ->
+    1.072; jt/repr.py on r297643's 141 8-row bf16 configurations: clk < 1.2 1.062 -> 1.035, all 1.046 -> 1.031. The
+    remaining ~4 % is the contour, not k: this die's contour reads 7-11 % more activity than the planner's Galaxy default
+    (glx75) at the same clock (G_die / G_def at 0.89 / 1.17 GHz: 48.7 / 43.6, 37.2 / 33.9), so every mode's clock solves low
+    here by the same ratio (k is measured against the die's own contour, as TINY4's 1D / 2D points). Not changed (a
+    per-die contour would make planning die-dependent; the 2026-12-17 decision keeps it harvest-independent).
+  - Also landed (8cafae1e98f): TINY6's per-core launch term (launch_cores_us, hook BANDS_LCORE=0) and TINY4's NoC1 weight
+    link load (BANDS_NOC1L=0), the BANDS_SWAP A / B hook, the terms tiny_cyc / tiny_kcyc / tiny_mv (reported). The NoC1
+    link term binds nowhere in the grid (0 picks move with it alone); the swap variant's loss (t8_m1_k5120_n512_bf4 1.147,
+    §2.97) is not its link: its price has t_link 4.27 < t_bank 4.94 us and compute binding. The launch term moves 102 grid
+    picks and one gate pick (glx dt_up_bf16_bf4_m32 inplace P1c2k1 -> c1k1).
+  - **What the telemetry shows besides k.**
+    - **TINY10-1 is not TDP: the one-column K8192 N2048 BANDS plans run at 1.32-1.35 GHz** (priced 1.15-1.16): c_m40 P1c2k1
+      93.5 us at 1.343 GHz, priced at that clock 72.6 (0.776); c_m56 / c_m64 c2k1 0.72 / 0.77, c1k2 0.81-0.87, c1k1 (32
+      readers of 2-column strips) 1.02-1.03. The cores starve on the weight read (low power, the clock at the ceiling); the
+      time still grows with M (M32 85.7, M40 93.5, M56 115.5, M64 125.1 us) as compute + a ~25-30 us read deficit. One
+      mechanism (64 readers of single-bank column strips, 8 per bank; c1k2's 64 readers too) but no closed form of the
+      door rate: recorded (§4 TINY10-1, updated), not priced.
+    - **The 8-row 1D is under-priced in cycles and over-stated in power, which cancel where it is TDP-limited.** At the
+      telemetry clock the 8-row 1D prices 0.83-0.99 of measured (median 0.91): the excess is 0.2-0.5 us per K block,
+      present at Mt 5-8 (M 40 / 64) and ~0.1-0.2 at Mt 12-16, plus ~1.2 us at start; its solved clock is low by a similar
+      ratio, so its total price reads 0.95-1.10 where it is TDP-limited and 0.84-0.89 where it is not (K 512 N 2048 M 64 /
+      96). Not priced (no mechanism closed: §4 TINY11-1). This, not BANDS's k, keeps the (b) class over the head: M 40 N >=
+      8192 K >= 3072 and M 64 N 2048 still pick the 1D (priced 0.95-0.96 of measured) over BANDS (now 1.00-1.04).
+  - **Device: Galaxy ABBA 298035 (bh-glx-110-a09u08, tree 34b1a8781f3 = 3e540538db3's dense pricing; scratchpad/tiny11/
+    r298035).** Cover: every Galaxy pick that moves from the head (c4706b4362f; 6d919e921ff and ec84a101e5f price the same
+    over grid 2007 + 332 + 498) over the tiny grid, the TINY covers, the c_m cells and the gate cells, variant-only moves
+    every second (jt/mkcover.py): 398 cells, new (+ tt) / old (the head's picks by hooks TINY_PAIR=0, TINY_1D=0,
+    BANDS_LCORE=0, BANDS_NOC1L=0, bit-identical offline) / old / new. Release cells: c_m40 K3072 62.0 us (head 78.7, tt
+    73.7: 0.841 of tt), K1024 84.6 (head 104.2, tt 104.0: 0.813).
+    - NOT merge-ready: 97 of 397 measured moves over the head (ABBA means, > 1.005): BANDS P / cs / ks moves 53 / 200 (median
+      0.986, worst 1.148), variant-only moves 36 / 96 (median 1.000, geo-mean 1.019, worst 1.270: g_t16_m16_k512_n2048_bf8),
+      BANDS -> 1D 8 / 101 (median 0.856, worst 1.231: g_t8_m40_k1024_n2048, the 8-row 1D at Mt <= 8, TINY11-1). New over tt
+      where the head was not: 4 (<= 1.030); 29 more are over tt with the head over it too.
+    - The worst classes are small shapes (K 512-1024, N 1024-2048, M <= 16, bf4 / bf8): the tiny pair (TINY10 (a)) and the
+      launch term change the BANDS-internal order (k-split / strip / variant) where terms other than compute decide (the
+      K-split tail, the swapped NoC1 read, the one-column read: §4 TINY10-1, §2.97 (a) classes), unvalidated at 8 / 16 rows.
+    - Fallback: no SHA with the 8-row 1D or the tiny pair has every measured move <= the head; the release cells need both
+      (K3072 needs the pair's compute price, K1024 the 1D). Best measured state = the head for the bar; 3e540538db3 for the
+      release cells (0.84 / 0.81 of tt), with the classes above open.
+
+- **TINY12 (2026-12-20, branch `tcheda/automatmul-tiny12`; tools `scratchpad/tiny12`): the BANDS scope.**
+  - **Change (234255959df, acda4c78d99; merged with the head 21054ef0b24 as e28e3e84d55).** BANDS chooses among its own plans
+    with the pricing before 2.97: a thread-local scope (`hw::BandsHeadScope`, as the fabric bit) in which `tiny_pair_on()`
+    is false (the 32-row pair, pack and duty_k) and the per-core launch and NoC1 weight link terms are 0. `Planner::plan`
+    walks the BANDS jobs in the scope (plan_others after the walk, bounded by the chosen plan's cross-mode price);
+    `estimate5` / `plan_bands` price in it. The plan the walk chooses is re-priced outside the scope (`cross_price`: the
+    same P / cs / ks / variant built afresh) on th-row tiles only (th < 32, where 2.97's terms were measured), and that
+    price is the one compared with the 1D / 2D / ROWS. `PlanC::t_bands` keeps the scope's price for the BANDS-vs-BANDS
+    comparisons outside the planner (the half-tile view, the l1s K-split tweak, the fused MLP's split). Hook BANDS_XP: 0 =
+    TINY11's pricing everywhere (picks identical to 37602c2e1ed over grid 2007), all = the re-price on 32-row tiles too.
+  - **Offline.** Grid 2007 (Galaxy): 118 moves from the head, all BANDS -> 1D (0 BANDS-internal moves; TINY11 had 200 P / cs
+    / ks and 191 variant moves). The head hooks on the branch are the head bit-identical, prices included. Gates vs
+    21054ef0b24: 0 / 332 and 0 / 498 picks move (prices only, on the tiny cells), deterministic, planning <= 0.072 s, 551
+    scorer +0.002 -> +0.004 / 0.066, krn 857 identical; collectives, cov, f2d (krn_audit_tern_f2d12), kspl / natw and the
+    tiny-1D audit (448) clean, picks identical to the head's.
+  - **Device: Galaxy ABBA 298366 (bh-glx-110-a09u14, tree acda4c78d99; every move: new (+ tt) / old (head hooks) / old /
+    new; scratchpad/tiny12/r298366).** Release cells: c_m40 K3072 60.8 us (head 78.7, tt 65.5: 0.929 of tt), K1024 85.7
+    (head 104.2, tt 101.2: 0.847). Moves: median new / old 0.883, 11 of 118 over the head (> 1.005; the passes agree to
+    0.12 % median, 0.6 % p90): the 8-row 1D at Mt 5-8 against the head's BANDS P1c2k1 / c1k1 (worst g_t8_m40_k1024_n2048
+    1.223, m40 k512 n2048 1.178, m40 k2048 n1024 1.139, m40 k3072 n16384 1.111, m64 k2048 n2048 1.072, m64 k512 n2048
+    1.053, m40 k8192 n8192 1.047, m40 k3072 n8192 1.042, m64 k4096 n2048 1.039, m40 k8192 n4096 1.010, m64 k3072 n2048
+    1.006). Not merge-ready: §4 TINY11-1 (below) is the whole remainder. tiny suite 170 / 170 on the tree.
+  - **TINY11-1 mechanism (zones, same job: z_patch.py on the JIT kernels, never --collect-noc-traces; 11 cells).** At Mt <=
+    8 the 8-row 1D runs at its in0 sender's period, not its compute's: per block the tt sender issues Mt x ibw 512 B
+    pages at 40-51 cycles each (priced in0_tt 36), waits for the last response (bar 430-900 cycles; 2.9-3.0 k where the
+    weight stream loads the doors: pcn >= 2, M 40 N 4096-8192), then multicasts (~0.8-1.0 k); the compute waits for in0
+    1.2-2.7 k cycles every block (C_WAIT0; in1 ~0.1 k). M40 K1024 N2048: sender 3.6 k cycles per block against 2.2 k of
+    compute; M64 K4096 N2048: 4.6 k against 3.3 k; M128 K1024 N4096 (Mt 16): compute 12.3 k binds, wait0 0.04 k. Offline,
+    the page issue at 50 cycles (th < 32) alone takes back 7 of the 11 overs (the pcn1 ones, N 1024-2048); the M40 pcn >= 2
+    ones need the in0 read's tail behind the weight stream. Also measured: the same M64 K4096 N2048 call on 32-row tiles
+    (1D pcn1 i8) runs 40.1 us against 60.2 on 8-row tiles (HiFi4 pair 46 cycles per 8-row tile against 64 per 32-row
+    tile): computing 8-row calls on 32-row tiles in the kernel (the in0 sender placing four 8-row pages' faces in one
+    32-row tile, the writer splitting the output back) is the larger lever at Mt >= 4, open.
+
+- **TINY13 (2026-12-20, branch `tcheda/automatmul-tiny13`; tools `scratchpad/tiny13`): the tt in0 sender's period priced
+  from TINY12's zones (option (a)). NOT merge-ready (offline bar not met; no device job).**
+  - **Change (cost1d.cpp, tt sender only, DRAM in0; hooks 1D_I0ISS / 1D_I0BLK / 1D_I0DOOR = 0: the head's pricing).**
+    (1) The page issue by page bytes, `in0_tt_page_cyc` = 38.975 + 0.009564 x bytes (43.9 cycles at 512 B, 58.6 at 2 KiB:
+    the least-squares line through the 9 zone cells' issue zones and z128t32). (2) Per block besides the pages, the slot
+    reserve, barrier -> credit check and credit check, 128 cycles (C_I0TT_BLK: 50 + 32 + 45 in every cell's steady
+    blocks). (3) The barrier's tail from the door load: the block lands no earlier than min(1, p / q) of the busiest
+    door's il block (ILCF2's Rb / nb) after its issue start, p / q = the sender's pages over the widest il reader's reads
+    per block (a door serves its queue in turns across the requesting cores; the il block is issued with the in0 block:
+    the readers' issue starts 0.1-0.2 k cycles after the sender's in every sender-bound zone cell). Block 0 the same.
+    The block time is the closed form's max over the chains as before (the in0 chain = max(issue + L0, door share) +
+    C_I0TT_BLK + the multicast).
+  - **Mechanism evidence.** Zones (per block, cycles): z40b issue 2024 / bar 676 / mc 793 / period 3604 (priced 3.8 k,
+    head 2.8 k); z64c 2644 / 898 / 990 / 4671 (4.3 k, head 3.8 k); zr3 1752 / 2923 / 817 / 5618 (in0 lands with the il
+    block: 4.6 k from its start; priced 5.6-5.9 k, head 2.7 k, compute-bound 4.3 k). The tt sender's first reserve is
+    635-653 cycles after its kernel start in all 9 cells (the reader's 155-180; not priced: it moves 32-row amm / tt
+    ties). Power job 297924 (34 8-row 1D configurations, price at the telemetry clock / measured): median 0.928 -> 1.013
+    (p10 0.880 -> 0.926, p90 0.990 -> 1.085); at the solved clock 1.002 -> 1.075 (the 8-row 1D's power is over-stated,
+    TINY11: its cycles now priced, the clock solve reads it).
+  - **Offline (grid 2007 vs the head 21054ef0b24 / r298366).** 99 moves (TINY12: 118); 8 of the 11 overs flip back to
+    BANDS. Left: g_t8_m40_k3072_n16384 (1.111: pcn 8 ibw 3, not sender-bound, its 1D price unchanged; 1D priced 0.94 of
+    measured, BANDS cross 1.05), m64 k512 n2048 (1.053) and m64 k3072 n2048 (1.006): the BANDS P1c2k1 cross price is
+    7-11 % over its measured time there (its solved clock 1.17-1.21 GHz against 1.27-1.31 by telemetry, 297924), so
+    the 1D would need pricing above its own measured time to lose. c_m40 K1024 stays p8i2 (83.2); K3072 moves p2i8 ->
+    p2i6 (65.8, unmeasured). Gates: 13 / 332 and 21 / 498 picks move (tt -> amm sender ties at an identical price at
+    M 32 / Mt 1: sub84 / sub86o / il_head / il_q27_inproj; tra_m32 inplace p1i16 -> p2i16); with 1D_I0BLK=0: 3 / 6
+    (tra_m32, the il_q27_inproj_m128 prep tie) and 6 overs left. 551: 1D-il +0.013 / 0.109 -> +0.053 / 0.126, 1D-strip
+    -0.052 / 0.088 -> -0.009 / 0.086.
+
+- **TINY14 (2026-12-20, branch `tcheda/automatmul-tiny14`; tools `scratchpad/tiny14`): TINY13's sender terms re-measured.
+  NOT merge-ready (4 measured overs, below).**
+  - **(1) The per-block steps net of the profiler (C_I0_BLK 15, both senders; hook 1D_I0BLK=N).** TINY13's 128 (I0S_RSV 50
+    + I0S_BAR end -> I0S_SEM 32 + I0S_SEM 45) is mostly the zones' own cost: a zone around a statement that does not wait
+    reads 38-43 cycles (§2.97 BANDS zone probe, 288194), and the 32-cycle gap between two back-to-back zones is their own
+    code. Net: reserve 10 + credit check 5 = 15. The amm sender runs the same calls (DataflowBuffer::reserve_back is
+    cb_reserve_back on Blackhole; noc_semaphore_wait): z64t32 (298366, amm 32-row) I0_READ end -> I0_RECV 34, I0_RECV 44 at
+    ready receivers. Priced on both senders' landing chain (R0). Gate effect: the M 32 amm / tt ties (sub84 / sub86o /
+    il_head / il_q27_inproj_m32) stay ties with the fabric bit off (TINY13: 13 / 21 moves).
+  - **(2) The page issue is flat, 44.4 cycles per page at any page size (C_I0TT_PG; hook 1D_I0ISS=line: TINY13's line).**
+    Galaxy 298541 zones on 2 KiB pages (tt sender forced, z_patch.py): notra_m128_k4096 pcn 1 ibw 32, 128 pages per block,
+    issue 5669-5685 cycles = 44.4 per page; il_q27_inproj_m128 pcn 2 ibw 16, 64 pages, 2837-2857 = 44.5; every block to
+    +-0.4 %. The 512 B cells read 40.1-50.5 (median 44). TINY13's 58.6 at 2 KiB was one cell (z128t32, 16 pages). The
+    line priced notra_m128_k4096 p1i32 at 1.185 of measured (45.18 / 38.13 us); il_q27_inproj_m128 p2i16 tt with the door
+    term (3) prices 84.20 / 84.1 measured (1.001; its barrier 3.2-3.5 k cycles per block behind the il block). Grid 2007
+    picks identical to the line's; tra_m32 prep (QB2) no longer moves.
+  - **(3) The door share (hook 1D_I0DOOR=0|1|2) stays TINY13's p / q (1).** Mode 2 (the share by the door's rounds,
+    cdiv(Mt ibw, 8) / (ibw cdiv(pcn, 8))) measured worse: 7 overs (the M 40 pcn >= 2 cells 1.011-1.045 return).
+  - **Device: Galaxy 298541 (bh-glx-110-a09u02, tree 7ff6fa8ab7d; scratchpad/tiny14/r298541).** ABBA new / old (head hooks
+    TINY_PAIR=0, TINY_1D=0, BANDS_LCORE=0, BANDS_NOC1L=0, 1D_I0ISS=0, 1D_I0BLK=0, 1D_I0DOOR=0: bit-identical to the head
+    744f198b0c8 over grid 2007 + 332 incl. prices) + alt roles d2 / i0 / d2i0 on their own picks / old / new, tt in pass 1;
+    118 cells (every Galaxy move of any variant, incl. gate tra_m32 with transpose_a). Pass spread median 0.06 %, p90
+    0.33 %, max 3.0 %; band 1.005. tiny suite 170 / 170. Release cells: c_m40 K3072 p2i6 61.9 us (head 78.7, tt this run
+    73.3: 0.845; 298366's tt 65.5: 0.945), K1024 p8i2 84.2 (head 104.2, tt 103.5: 0.813); gate tra_m32 inplace p1i16 ->
+    p2i16 0.983 of the head. Moves 104: 4 over the head (> 1.005): g_t8_m40_k3072_n16384 pcn8 i3 1.088, m64_k512_n2048
+    pcn1 i8 1.055 (and 1.008 of tt), m40_k3072_n8192 pcn4 i6 1.045, m64_k3072_n2048 pcn1 i8 1.013. Variants: d2 7 overs,
+    i0 6, d2i0 11. Over tt where moved (the head over tt too): m64_k1024_n2048 1.024, m96_k512_n2048 1.043 (head 1.198),
+    m96_k1024_n2048 1.013, m64_k3072 1.018.
+  - **The overs, by mechanism (power phase of 298541: TINY11's protocol, 75 W, telemetry clock; prices at f_tel).** BANDS
+    P1c2k1's cross price at the telemetry clock is 1.016-1.039 of measured; at its solved clock 1.045-1.115 (solved 1.16-1.31
+    GHz against 1.23-1.35): k_cur 0.575 = k_die 0.62 at d 0.695 (m64 N2048), so duty_k_bands holds and the solve's miss is
+    the contour (the die's G above glx75's, TINY11), largest near the ceiling. The 8-row 1D at f_tel: m40_k3072_n16384
+    0.863, m40_k3072_n8192 0.963, m64_k3072 0.995, m64_k512 0.914 (cycles under-priced). Step 4 (z40n16, pcn 8 ibw 3): the
+    compute's own block is 7.5 k cycles (median, C_WAIT0 start to start, waits ~20; p10 6.1 k) against 6.2 k priced, and the
+    sender's barrier swings 0.6-6.9 k behind the il block (credit waits up to 11 k): not closed.
+  - **Gates (h744 / hf20 vs the branch): 3 / 332, 6 / 498 moves:** tra_m32 inplace p1i16 -> p2i16 (Galaxy measured 0.983),
+    QB2 il_q27_inproj_m128 prep tt -> amm (unmeasured; QB2 paused; 289411 measured tt 4.8 % faster there, 298541's Galaxy
+    in-place twin amm 0.89 of tt). Fabric bit on (krn audit): sub84 / sub86o m32 inplace tt -> amm (unmeasured; the RD1
+    split doubles the tt sender's commands). 551: 1D-il +0.013 -> +0.037, 1D-strip -0.052 -> -0.026.
+
+- **TINY15 (2026-12-20, branch `tcheda/automatmul-tiny15`; tools `scratchpad/tiny15`): PK (§2.103) and TINY14 integrated;
+  the over-head classes measured. NOT merge-ready (the picks are PK's: 116 measured moves over the head, below).**
+  - **Integration.** The branch holds the head (b479253b20a, PV3), PK and TINY14's sender terms (C_I0_BLK 15 on both
+    senders, the door share on the tt sender). TINY14's flat tt page issue (C_I0TT_PG 44.4) is HELD: hook 1D_I0ISS=1|line,
+    default the head's in0_tt 36. With PK no grid pick depends on it (grid 2007 identical either way: PK replaces every
+    8-row tt 1D pick, TINY14's four overs among them), and the only picks it moved are 32-row 2 KiB tt / amm sender ties
+    that are unmeasured or contradicted (QB2 il_q27_inproj_m128 prep tt -> amm: QB2 289411 measured tt 4.8 % faster;
+    fabric bit on, sub84 / sub86o m32). Gates vs the head: 2 / 332, 3 / 498 moves, all tra_m32 in place p1i16 -> p2i16
+    from C_I0_BLK (Galaxy measured 0.983 by TINY14; QB2 unmeasured); grid: the 659 BANDS -> PK moves of §2.103, unchanged.
+  - **Galaxy 298736 (bh-glx-110-a09u02, tree 2291757e042; scratchpad/tiny15/r298736): the worst over-head cell per class,
+    the pick (pr) and the head's pick (hd, the head hooks) timed back to back (pass spread <= 0.33 %), zones on the pick.**
+    pr / hd: g_t16_m64_k512_n4096_bf8 p3i8 1.317, g_t8_m40_k512_n2048_bf4 p1i8 1.196, g_t16_m40_k512_n2048_bf16 p1i8 1.186,
+    g_t16_m64_k1024_n8192_bf4 p7i4 1.168, g_t8_m40_k1024_n16384_bf4 p10i4 1.107, g_t16_m40_k4096_n16384_bf8 p11i2 1.125,
+    g_t16_m96_k8192_n8192_bf4 p6i16 1.213, g_t8_m64_k8192_n16384_bf4 p14i4 1.190; c_m40 K3072 0.736, K1024 0.784 (both
+    as 298614 / 298615). Mechanisms seen in the zones (cycles per block): (1) at two K blocks the PK sender is serial
+    (two slots, no prefetch) and its read lands behind the il block at the doors: the read barrier after the issue waits
+    2160 (m64 k512 16-row), 1154 (m40 k512 16-row), 330 (bf4) cycles; TINY13's door share is priced on the tt sender only
+    (hook PK_DOOR=1 prices it on PK's). (2) The 32-row compute with 1 x 1 subblocks at ibw 1-2 (pcn 11, Mt32 2: 22
+    subblocks a block) runs ~130 cycles a subblock against ~101 priced (m40 k4096 n16384 bf8 p11i2, m40 k1024 n16384 bf16
+    p11i1: compute-bound, the sender waits for credits 1.6-1.8 k, compute for in0 ~0.1 k). (3) Deep il blocks (d 16,
+    m96 k8192 n8192 p6i16): the cores' block starts spread 15-20 k cycles (DBK-1's start-up starvation), the receivers'
+    credits gate the sender 3.7 k a block; the th-row 1D's d <= 8 bound does not apply to PK (hook PK_D8=1 applies it).
+    (4) The head's BANDS price is far over its measured time in the bf4 / large-N overs (m64 k8192 n16384 bf4 c3k1 455.6
+    priced, 215.9 measured; m96 k8192 n8192 bf4 174.4 / 124.5; m40 k1024 n16384 bf4 44.2 / 35.5): 37 of the 116 overs
+    have the head's BANDS priced > 1.10 of its measured time (25 bf4), 62 have PK priced < 0.90 of its own.
+  - **Kernel levers (hook TINY_PKK; tiny suite 230 / 230 with both on).** p (AMM_IN0_PF2: the next block's prefetch with
+    two slots) 0.937 / 0.961 / 0.970 of the pick on the three two-block cells, 1.000 elsewhere; s (AMM_IN0_PKST: the pages
+    issued bank by bank on the command buffer's sticky state) 0.920 (m64 k512 16-row) but 1.096 (m40 k512 8-row bf4), ps
+    0.997 / 1.161: not adopted. Neither closes a class (the overs are 1.11-1.32).
+  - **Offline variants (ev.py over the 659 measured moves; unmeasured = a PK configuration 298614 / 298615 did not run):**
+    PK_DOOR 75 overs + 164 unmeasured; PK_D8 83 + 228; PK_NBMIN=3 83 + 147; XP_KEEP 72 + 34; all four 37 + 314. No
+    variant reaches the bar on the measured moves, so none is the default (§4 TINY15-1).
+- **TINY16 (2026-12-20, same branch; tools `scratchpad/tiny16`): PK narrowed to where its compute binds; PK_DOOR and PK_D8
+  default; the head's NAT25 write-request term on PK's pages; BANDS pack overlap. NOT merge-ready: every move measured, 0 PK overs, but 5 overs remain, all
+  8-row th-row 1D picks (TINY14's measured four + one), see the ABBA below and section 4 TINY16-2.**
+  - **Galaxy 298801 (bh-glx-110-a09u02, tree 180ef29ebe0; scratchpad/tiny16/r298801): test_automatmul_tiny 230 / 230,
+    test_automatmul_1d 82 / 82; forced PK timed variants, two passes (spread <= 0.31 %).** Sustained us by pcn / ibw /
+    subblock: A (M40 K4096 N16384 bf8 HiFi2 th16): p11 i1 1x1 226.0; i2 1x1 177.6; i4 1x1 170.9; i8 1x1 182.5; p12 i2 1x2 /
+    1x3 / 1x4 177.2 / 177.2 / 177.0; p12 i4 1x4 169.3; p10 i2 1x2 / 1x5 173.9 / 173.7. B (M40 K1024 N16384 bf16 HiFi4 th8):
+    p11 i1 / i2 / i4 1x1 81.9 / 81.3 / 85.1; p12 i1 1x2 / 1x4 80.6 / 80.6; p12 i2 1x4 82.2. C (M64 K4096 N8192 bf4 LoFi
+    th16, pcn 6): i2 / i4 / i8 1x1 72.3 / 69.0 / 68.1; i4 1x2 / 1x3 68.1 / 68.2; i8 1x3 67.4. **The 1 x 1 compute term
+    TINY15 suspected (mechanism (2)) is refuted:** at ibw >= 2 the time is flat in the subblock shape (1 x 1 = 1 x 4 within
+    0.3 %, priced 26 % apart in compute) and in pcn 10-12, and A / B scale with the weight's bytes (time ratio 2.10-2.18,
+    bytes 71.3 / 33.5 MB = 2.13): the call runs at its il weight read, ~405-415 GB/s, against a price of ~455-470 GB/s
+    (price / measured 0.86-0.92 there; BANDS P1c3k1 measured 451 GB/s on cell A's shape, 158.0 us). So PK's under-price in
+    the N 16384 class is the 1D il read floor (not priced closer here: it is the same read in every 1D plan, §4 TINY16-1),
+    and the subblock / pair price needs no new term (the head's MB-1a 1 x 1 pair: NAT25's HiFi 1 x 1 form was refuted).
+  - **Rule (cost1d simulate, PK candidates; hook PK_CB=0 off, s = the sender chain only).** PK is offered only where its
+    compute binds: its block t_blk >= the sender's serial chain (issue + multicast + flag; 298736: the sender-bound
+    two-block cells) and >= the il read of its block (Rb / nb). PK's gain is its compute (32-row tiles); where the sender or
+    the weight read binds, PK does not speed the call up and its price there is the one that measured under (TINY13b-1), so
+    the th-row 1D or BANDS keeps the call. PK_DOOR (the door share on PK's sender) and PK_D8 (d <= 8) are on by default
+    (hooks PK_DOOR=0 / PK_D8=0). c_m40 K3072 N4096 falls to the 8-row tt 1D p2i6, K1024 N16384 to the 8-row tt 1D p8i2.
+  - **ABBA, Galaxy 298876 / 298877 (tree 2c1a9497188 = 15b1837c0e4 + NAT25; scratchpad/tiny16/abba16*.txt): the test
+    taken on the candidate's own block FAILED: 454 moves, median new / old 0.880, 83 over the head (PK 77, th-row 1D 6).**
+    tiny 230 / 230, 1d 82 / 82. PK escaped the test by wider slices (pcn 13-20 on fewer cores, longer blocks) and lost there
+    (bf4 30 / 88 over, bf8 29 / 152, bf16 18 / 158; PK price / measured 0.79-0.97 on the overs). So the test is now the
+    call's: the block at the finest slice width the grid allows (Cfg::pk_pcn0 = cdiv(Nt, cores); the pairs scale with
+    pcn), hook PK_CB=c the candidate's block. Role pre25 (the branch without NAT25, 94 cells): 12 over the head.
+    Offline over every measured configuration (TINY13b j2, 298876 / 298877 new and pre25; scratchpad/tiny16/ev16.py): 174
+    moves, 81 measured, median 0.817, 0 PK overs; 5 overs, all 8-row th-row 1D picks the PK test hands back (TINY14's
+    measured four: m64 K512-4096 N2048 p1i8 1.007-1.072, m40 K3072 N8192 p4i6 1.043; PK measured 0.85-0.95 on the same
+    cells, at the slices the call-level test now refuses); 93 moves unmeasured. Release cells measured: c_m40 K3072 p2i6
+    0.763 of the head / 0.919 of tt, K1024 p8i2 0.810 / 0.809, K4096 N4096 p2i8 0.956 / 0.820, K2048 N8192 p3i8 0.927 /
+    0.857. Gates: tra_m32 in place (accepted) and QB2 trb_n2k_m32 in place p3i32 -> p3i16 (NAT25 + this branch only).
+  - **ABBA of the rest, Galaxy 299207 (tree 6322d8987fb; scratchpad/tiny16/abba16c.txt): 96 cells (the 93 unmeasured
+    moves + c_m40 K1024 / K3072 + gate tra_m32), 0 over the head, 0 over tt; test_automatmul_1d 82 / 82.** All 174 grid
+    moves now measured (ev16.py): median new / old 0.841, 0 PK overs; 5 overs, all the 8-row th-row 1D (g_t8_m64 K512 /
+    2048 / 3072 / 4096 N2048 p1i8 1.054 / 1.072 / 1.007 / 1.041, g_t8_m40_k3072_n8192 p4i6 1.043); 7 moves over tt, every
+    one with the head over tt too and the move faster than the head (the N2048 bf16 8-row cells, p1i8 / p1i4: 0.832-1.054
+    of the head, 1.001-1.044 of tt). Release cells: c_m40 K3072 N4096 p2i6 59.96 us (head 78.65, tt 65.31: 0.918 of tt),
+    K1024 N16384 p8i2 85.71 (head 104.18, tt 101.01: 0.849), both with 1D_I0ISS held. The tiny suite's PK program tests
+    now force PK_CB=0 (they test the program; 299207 ran them with the scope on: 58 'no 1D config'), and the scope test
+    checks the refusal (M 40 bf8 K2048 N2048: no 1D program by default, pk4 with PK_CB=0).
+  - **NAT25.** The head's NAT25 (15cbc2c2059: the DRAM output's write requests in the TDP activity, clk::k_wreq) counts
+    PK's writer requests as its th-row pages (pk_mt x Nt, two writes each at th 8; cost1d out_wreq_busy_1d). The branch
+    had merged NAT25's branch (12767c1d38f) before that landed, with its HiFi 1 x 1 pair (later refuted, not landed) and the
+    NAT22 / NAT23 branch content it carried; the branch was rebuilt on the head without them (history rewritten:
+    15b1837c0e4 + 15cbc2c2059 + the TINY16 commits). The ABBA trees 2c1a9497188 / 6322d8987fb carried that NAT25 pair
+    (role pre25 = hooks 2D_P1X1=1, WREQ=0: the branch without it); the final tree's moves are matched to the measured
+    configurations (pick diffs re-checked on the rebuilt tree below).
+  - **BANDS: the spill window's pack overlapped (BND1's mechanism A, Galaxy 298815 zones; cost_bands C::spill_pack_win).**
+    In the spill loop the pack of subblock s runs on the other Dst half while subblock s + 1's math runs: the subblock
+    period is its math plus the Dst handoff C_PACK_HO 69 cycles (math -> period 348 -> 410, 1523 -> 1595, 2440 -> 2506,
+    1691 -> 1767: 62 / 72 / 66 / 76; bf4 / bf8 / bf16, 8 / 16-row, 1 x 6 - 1 x 8 subblocks) plus whatever of the pack the
+    math does not cover; the head and TINY15 priced the pack serially after the math. In closed(), the BANDS_SIM loop and
+    lower_bound, only in the cross re-price on th-row tiles (TINY12's scope; the BANDS walk keeps its head pricing);
+    hook BANDS_PO=0: serial. BANDS re-price / measured over the 659 j2 cells (head BANDS plans): median 1.046 -> 1.041, p10
+    0.974 -> 0.966, p90 1.105 -> 1.098, max 1.269 -> 1.194. Grid: 9 picks move (7 back to the head's BANDS pick, 2 new
+    BANDS -> PK moves: g_t8_m40_k512_n4096_bf4, g_t16_m64_k4096_n16384_bf8). BND1's mechanism B (bf4 LoFi 8-row math per
+    subblock ~226 + ~5 a pair against 16 + 16.4 priced; b6 an exception) is not priced (it binds none of these moves).
+- **TINY17 (2026-12-21, branch `tcheda/automatmul-tiny17`: TINY16's linear rebuild 84deeb47a3d + head 70add251c28; tools
+  `scratchpad/tiny17`): PK replaces the th-row 1D wherever the th-row 1D takes the call, without TINY16's compute test
+  (Cfg::pk_rep). Every Galaxy grid move measured: 174, median 0.706 of the head, 0 over the head, 0 over tt (TINY16: 5 /
+  7). Release cells c_m40 K3072 N4096 0.742 of the head / 0.798 of tt, K1024 N16384 0.795 / 0.799.**
+  - **Why TINY16's test failed the five overs (§4 TINY16-2).** The test asked whether PK's own compute binds (its block at
+    the finest slice >= the sender's serial chain and the il read of its block), on the premise that elsewhere PK's price is
+    under its measured time. On the five cells it is not: PK at pcn 1 (TINY13b j2: g_t8_m64 K2048 / K3072 / K4096 N2048
+    p1i8) prices 0.995-0.996 of its measured time; the il read binds it there (compute 1.06-1.09 us a block, il read
+    2.95-3.02), so the test refused it and the call fell to the th-row 1D p1i8, whose own 8-row compute binds (TINY14's
+    zones: 7.5 k cycles a block against 6.2 k priced; price / measured 0.96) and which priced under the BANDS cross price
+    (BANDS priced 1.03-1.11 of its measured time there). Neither candidate's pcn (1 or 2) nor its block is the mechanism:
+    the test guarded PK against displacing BANDS on terms both 1D programs share, then let the th-row 1D displace BANDS on
+    those same terms.
+  - **Mechanism: PK and the th-row 1D share every term but the compute.** Both read the same th-row activation pages
+    (pk_mt x ibw a block), the same il weight tiles and write the same th-row output pages; PK computes the block on
+    32-row tiles (Mt32 x pcn x ibw pairs at the 32-row pair against Mt8 x pcn x ibw pairs at the 8-row pair: 4 rows for 1.4x
+    the cycles) and multicasts the 32-row tiles; its sender is the amm one (140 + 36 cycles a page against the tt sender's
+    36 + its per-block steps). Measured (every cell with both programs measured: TINY13b j2, TINY16 298876 / 298877 /
+    299207; 113 cells, scratchpad/tiny17/ds.py): PK's best <= the th-row 1D's best in every cell, 0.62-1.015 (median 0.81;
+    the three at 1.000-1.015 are M 40 N 16384, read-bound in both programs). So where the th-row 1D takes the call, PK in
+    its place is a compute-only change: TINY16's test (a guard on PK displacing BANDS) does not apply, and PK is taken
+    below the th-row 1D's price. Where the th-row 1D does not take the call (it loses to BANDS, or is not offered: block-float
+    8-row weights, 16-row tiles), PK keeps TINY16's test.
+  - **Rule (cost1d::plan, Cfg::pk_rep; hook PK_REP=0: TINY16's test always, grid bit-identical to 40cb74bf789 incl.
+    prices).** When the th-row candidate exists under the bound (the other modes' best, the BANDS cross price), PK's
+    candidates are chosen without the test (pk_rep, carried in the plan JSON, skips it in simulate) below the th-row
+    candidate's price (a tie keeps the th-row program). A forced 1D (no bound) takes the same rule. The PK price / measured
+    stays 1.06 (median) against the th-row 1D's 0.96 on those 113 cells: PK's compute gain (0.81) is the larger term, and
+    the ABBA below measured every move.
+  - **Rule B, measured beside it (A / B hook TH_P1=0 with PK_REP=0: no th-row 1D at pcn 1).** Grid: 153 moves, 1 over
+    (g_t8_m40_k3072_n8192 p4i6, pcn 4: 1.046 in 299371); it holds the four N 2048 overs back at the head's BANDS (1.000)
+    instead of moving them to PK (0.805-0.886). Not adopted.
+  - **Galaxy 299371 (bh-glx-110-a09u02, tree b1413220505; scratchpad/tiny17/x17/r299371, abba17*.txt): roles new (+ tt) /
+    old (HEAD hooks: grid bit-identical to the head incl. prices) / ruleb on its 36 cells, ABBA, 70 cells (the 30 moves no
+    earlier job measured at their configuration, the five TINY16 overs, c_m40 K1024-4096, the 20 measured moves closest to
+    the head, 12 more at random, gate tra_m32).** new over the head 0 / 70, over tt 0; ruleb over the head 1 / 36. tiny
+    suite 231 / 231 (incl. test_tiny_pk_rep), test_automatmul_1d 82 / 82. The five: g_t8_m64 K512 / 2048 / 3072 / 4096
+    N2048 PK p1i8 0.886 / 0.852 / 0.805 / 0.841 of the head (0.848 / 0.782 / 0.782 / 0.812 of tt), g_t8_m40_k3072_n8192 PK
+    p6i2 0.995 / 0.778. The seven N 2048 bf16 8-row cells TINY16 left over tt (head over tt too: 1.001-1.044) are all PK
+    now, under tt (the th-row compute was their cause, not the il read floor of §4 TINY16-1). With the earlier jobs (ev17.py):
+    174 / 174 moves measured, median 0.706, max 0.995 (g_t8_m40_k3072_n8192), 0 over tt; all 174 are BANDS -> PK.
+  - **Gates (head 15cbc2c2059 vs b1413220505; scratchpad/tiny17/gates_t17g.log, audits_t17g.log).** 332 / 498 pick
+    moves: tra_m32 in place only (glx + qb2 d0-d3, accepted since TINY15), determinism 0 / 0, planning <= 0.074 s, 551
+    scorer +0.008 / 0.067 (head +0.002 / 0.065; TINY16 the same), krn 857 OK fabric off / on, krn diff = the 5 tra_m32
+    files, ccl / cov / f2d / kspl / natw clean (ccl diffs are PLANTIME lines only), t1d 448 / 448 OK off / on (the 8-row
+    tt sender programs now amm PK programs: doors OK, rvl SAFE, fence OK, nothing exposed). QB2 grid: 181 moves vs the
+    head, 114 of them th-row 1D -> PK against TINY16 (scratchpad/tiny17/qb2_moves17.txt; not measured on QB2).
+
+### 2.103 PK: 8 / 16-row calls computed on 32-row tiles in the 1D program (TINY13b, 2026-12-20)
+
+Branch `tcheda/automatmul-tiny13b` (from TINY12's 6389805b367; tools `scratchpad/tiny13b`). TINY12 measured the same M64 K4096
+N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block on an 8-row in0 tile is the LLK's 16x32 class
+(46 HiFi4 cycles a pair against 64 for a 32-row pair, §2.97), so 32-row compute does 4x the rows for 1.4x the cycles.
+- **Mechanism (no extra reads, no layout op).** The amm in0 sender (mm2d_in0_sender.cpp, AMM_IN0_PK = 32 / th) reads each
+  th-row page as before (one read of AMM_IN0_PKPB bytes, the DRAM page stride) but lands the pages of one K column stacked
+  in a 32-row CB tile: page row h of column w at tile (h / pk, w), byte (h % pk) x PB. A 32x32 tile unpacks to SrcB rows
+  0-63 in L1 order, so 8-row page a's faces (K 0-15, K 16-31) sit at SrcB rows 16 a and 16 a + 8, where a 32x32 tile has
+  rows 8a.. of K face j at 32 (a / 2) + 16 j + 8 (a % 2). mm_fast.h's row MOP (AMM_IN0_PK = 4) walks SrcB with ADDR_MOD_0's
+  step 16 and ADDR_MOD_4's carriage-return step 40 (the register wraps at 64 rows, as the LLK's own 32 + 48 = 16) in place
+  of 8 / 48: 0, 16, 0, 16, 32, 48, 32, 48, 8, 24, .. reads the same 8-row chunks in the same order as 0, 8, 0, 8, 32, 40, ..
+  does for a 32x32 tile; SrcA and Dst are untouched, so the output is a plain 32x32 tile of the four pages' rows. Two stacked
+  16-row pages are the 32x32 face layout already (no walk change). The NoC1 writer (amm_out_r1.h AMM_OW_PK) writes each
+  32-row output tile as its th-row pages: a 16-row page is faces 2i, 2i + 1 (one write); an 8-row page is the upper or lower
+  half of faces 2 (i / 2) and 2 (i / 2) + 1 (two writes of half a page). Rows past the tensor in the last 32-row tile (Mt % pk)
+  are computed on whatever the slot held and never written (the amm sender's rule for a 32-row M tail). The handshakes are
+  the 32-row 1D's (no new synchronisation).
+- **Scope (Planner::pk_ok).** 8 / 16-row bf16 / fp32 activation and output in whole 64 B pages, a 32x32-tile weight of any
+  dtype (the compute is the 32-row one), a DRAM output, no bias / SwiGLU / transpose_a / row-major output / fused addcmul /
+  two-tensor input / column offset / batched weight; subblocks at least as wide as tall (the row MOP). Offered beside the
+  th-row program, priced, the cheaper taken (a tie keeps the th-row one); 16-row tiles too (the 16-row th-row 1D stays hook
+  only, §4 TINY10-2). Debug hook TINY_PK: 0 = not offered (the head's picks with TINY12's hooks), force = PK alone where it
+  applies. last_info in0 "pk4" / "pk2".
+- **Price (cost1d Cfg::pk).** The 32-row candidates of ceil(Mt / pk) tile rows (compute, partials, multicast bytes, CB room:
+  the 32-row 1D's) with the sender's th-row pages (pk_mt x ibw a block, in0_pages / in0_pb) and the writer's th-row pages
+  (out_writer: pk_mt x pcn pages, two writes each at 8 rows). The sender's issue measured (Galaxy 298531, I0_ISS zones over
+  11 cells): ~140 + 36 cycles per 512 B page (PK_ISS_BLK / PK_ISS_PG; the 32-row amm sender's 106 + 34).
+- **Device (Galaxy 298531, bh-glx-110-a09u08, tree 7e2ac3c4803; scratchpad/tiny13b/r298531).** test_automatmul_tiny 230 /
+  230 (60 PK tests: M 8-256 incl. partial last tiles, th 8 / 16, bf8 / bf4 weights, fp32 output, L1 input, FABRIC_BIT=1,
+  repeat calls bit-identical, the scope), test_automatmul_1d 82 / 82. Sustained us, PK / the 8-row tt 1D: M40 K1024 N2048
+  13.7 / 15.6; M64 K4096 N2048 48.4 / 60.3 (32-row 1D 39.9); c_m40 K3072 N4096 57.2 / 62.0 (tt 65.5: 0.87); c_m40 K1024
+  N16384 80.1 / 84.7 (tt 101.2: 0.79); M128 K1024 N4096 38.2 / 53.9 (32-row 29.5); M96 K2048 N2048 34.8 / 42.7; M64 K512
+  N2048 10.4 / 12.5; M40 K8192 N2048 76.7 / 89.0; PCC >= 0.99999. Zones: at Mt <= 8 PK is bound by the sender (issue +
+  the multicast, 0.6-1.2 k cycles a block, on one RISC) or the weight read, at Mt >= 12 by compute. Price / measured
+  0.82-1.06: under at few-block cells (M64 K512: 2 blocks) and small ibw (the sender's per-row loop: 48 cycles a page at ibw 2).
+- **ABBA of every Galaxy move (Galaxy 298614 a09u20 / 298615 a09u08, tree 2476ce5f8fa = head f20396a9fc8 + PK; new (+ tt)
+  / old (the head's picks by the head hooks TINY_PAIR=0, TINY_1D=0, BANDS_LCORE=0, BANDS_NOC1L=0: bit-identical offline over
+  grid 2007 incl. prices) / old / new; scratchpad/tiny13b/abba_j2.txt).** 659 moves (grid 2007 + the c_m covers; all the
+  head's BANDS -> PK, M >= 40): median new / old 0.849 (8-row 0.780, 16-row 0.882), p10 0.650, p90 1.054. Release cells:
+  c_m40 K3072 N4096 57.5 us (head 78.7, tt 73.9: 0.777 of tt), K1024 N16384 81.9 (head 104.3, tt 103.6: 0.791); every c_m40-128
+  cover 0.59-0.89 of the head and 0.64-0.87 of tt. NOT merge-ready: 116 moves over the head (> 1.005; 8-row 37 / 307, 16-row
+  79 / 352; worst g_t16_m64_k512_n4096_bf8 1.317, g_t16_m40_k512_n4096_bf8 1.294, g_t16_m96_k8192_n8192_bf4 1.269,
+  g_t8_m64_k8192_n16384_bf4 1.205, g_t8_m40_k512_n2048_bf4 / bf8 1.19); 4 over tt, each with the head over tt too (K512,
+  N <= 1024). Price / measured of the moved picks: PK median 0.93 (0.88-0.90 where over the head), the head's BANDS 0.98
+  (1.10 at the 8-row overs): PK is under-priced by 5-12 % broadly, most at Mt32 = 2 (M 40 / 64), ibw <= 4, pcn >= 5 and
+  N 16384 (§4 TINY13b-1). Not the deep-block il read alone: d = ibw x ceil(pcn / 8) <= 8 holds 83 of the 116.
+
+
 ## 4. Open questions and known gaps
+- **TINY16-2 (2026-12-20, §2.97 TINY16): the 8-row th-row 1D's five overs (TINY14's class).** With PK refused by the
+  call-level test, these calls fall to the 8-row tt 1D: g_t8_m64 K512-4096 N2048 p1i8 (64 cores of one column) 1.007-1.072
+  of the head's BANDS, g_t8_m40_k3072_n8192 p4i6 1.043; PK at pcn 2 measured 0.85-0.95 of the head on the same cells
+  (298876), so the call-level test is strict where N is narrow (pcn0 = 1). TINY14's zones: the 8-row compute block 7.5 k
+  cycles against 6.2 k priced; the BANDS cross price over its measured time at the solved clock (the contour). No mechanism
+  condition separates them from the same class's good moves (m64 K1024 / K8192, m96 / m128: 0.83-0.98). Options: hold the
+  8-row 1D at pcn 1, or the test at pcn0 = max(1, the PK program's narrowest measured slice); both need an ABBA.
+  **Closed by TINY17 (§2.97 TINY17):** PK replaces the th-row 1D wherever that program takes the call (Cfg::pk_rep):
+  the five measure 0.805-0.995 of the head; the pcn 1 hold (rule B) left g_t8_m40_k3072_n8192 (pcn 4) at 1.046.
+- **TINY16-1 (2026-12-20, §2.97 TINY16): the 1D il weight read's floor at N 16384 is priced ~10-15 % fast.** Galaxy
+  298801: PK 1D calls at Nt 512, pcn 10-12 (43-52 readers) run at ~405-415 GB/s of weight, flat in subblock and pcn and
+  proportional to the bytes; the price's read floor (the busiest bank's tiles at CH_GBPS, the door floor, the link) is
+  ~455-506 GB/s there; BANDS on the same shape measured 451. PK is now offered only where its compute binds above that read
+  (§2.97 TINY16), so no PK pick depends on it; the th-row and 32-row 1D at this read floor are priced by the same term.
+  Next: a zone / probe of the 1D il read at N 16384 (per-door rate on NoC0 alone vs BANDS' doors).
+  TINY17: still no pick depends on it (PK in place of the th-row 1D shares the read, §2.97 TINY17); the N 2048 cells
+  over tt were the th-row compute, not this read.
+- **TINY15-1 (2026-12-20, §2.97 TINY15): PK vs BANDS is mispriced on both sides.** PK: the door share on its read
+  (hook PK_DOOR), the 1 x 1 subblock at ibw 1-2 (~30 cycles a subblock unpriced, 32-row compute), deep il blocks
+  (PK_D8); BANDS (head price): bf4 / large-N c3k1 plans priced 1.2-2.1x their measured time. Next: a zone or probe of
+  the 32-row 1 x 1 subblock period at small ibw (pack with L1 accumulation against D32's 86), the BANDS bf4 read price
+  at N 8192-16384, then PK_DOOR + PK_D8 + the compute term priced and the new moves ABBA'd (mkcover14.py / t13b_abba).
+- **TINY13b-1 (2026-12-20, §2.103): PK is under-priced by 5-12 % where it loses to the head's BANDS.** Galaxy 298614 / 298615:
+  116 of 659 moves over the head, 16-row M 40-96 the main class (79), the 8-row ones (37) mostly block-float weights or
+  N 16384 with pcn >= 5. Measured so far (298531 zones): the sender's issue 140 + 36 per page (priced since 2476ce5f8fa), 48
+  per page at ibw 2 (its per-row loop), the compute per block at ibw 1 (r1: 3.2 k measured against 2.2 k priced), few-block
+  fill / tail (M64 K512: 0.82). Next: zones on the worst over-head cells (one per class), price the measured per-block terms
+  (PK candidates only), re-run gpick, ABBA the remaining moves. A faster sender (issue split over two RISCs; the stateful
+  read at 28 cycles a page) is the kernel lever where the sender binds (Mt <= 8).
+- **TINY10-2 (2026-12-19, §2.97): the 1D on 16-row tiles is ported but not offered (hook TINY_1D=16).** Offered, it
+  moves ~250 Galaxy grid picks (16-row bf16 / bf8 / bf4, mostly ibw 4-8) with no device record of the 1D price on
+  16-row tiles; the next step is a Galaxy / QB2 ABBA of those moves (tiny10 grid, `cls.py`), then the default.
+- **DBK-1 / TINY (2026-12-19, TINY10, §2.97): the deep-block loss stays unpriced; the 8-row 1D is bounded instead.**
+  TINY10 made no new measurement of the mechanism. On record: DOOR5 (297357) ruled out the NoC shared-buffer threshold
+  (a 16-read cap gains 1-2 %), GDDR1 (296529) the GDDR row locality; TINY9 (295973) measured the start-up starvation
+  (the laggard's block 0 lands 1.9 block door times late at p1i32, carried to the end, final excess 20.3 k cycles =
+  ~640 per read of the deepest reader's block). That is consistent with the excess growing with d, but no closed form
+  of the laggard's share under the two-block window was derived, so DBK-1's fitted tail stays on the 32-row il read
+  and the 8-row 1D takes only blocks of d <= 8, where the price (DBK-1's tail is 0 there) measured right.
+- **TINY10-1 (2026-12-19, §2.97): BANDS c_m40 K8192 N2048 reads under-priced.** P1c2k1 (64 one-column strips, 8 per
+  bank) measures 93.5 us (Galaxy 297357 / 295372 / 295720) against 70.9 priced on the head and 75.6 with the tiny pair
+  of §2.97; it is not compute-bound (~42 us of compute per core), so the miss is the weight read: 33.5 MB in 93.5 us is
+  44.9 GB/s per bank against the 64 GB/s channel the price reads (K4096 cs2 50.5, K2048 cs3 48.0, K1024 cs3 40.3, all
+  under-priced the same way before the pair term). Open: the per-bank door rate of 8 one-column readers with 2 KB rows
+  (each strip row one 2 KB request, row stride 16 KB). The pick is under tt (101.4), so no release cell depends on it.
+  TINY11 (Galaxy 297924, §2.97): not TDP and not compute: these plans run at 1.32-1.35 GHz by telemetry (priced
+  1.15) and price 0.72-0.87 of measured at that clock (c2k1 and c1k2, 64 readers; c1k1's 32 readers 1.02-1.03); the
+  deficit is the read (~25-30 us at K8192). It moves g_t8_m32_k8192_n2048 c1k1 -> c2k1 (1.106 of the head, measured).
+- **TINY11-1 (2026-12-20, §2.97): the 8-row 1D's cycles are under-priced by 0.2-0.5 us per K block at Mt <= 8.** Measured
+  at the telemetry clock (Galaxy 297924, 34 picks): price at f / measured 0.83-0.99; its solved clock is low by a similar
+  ratio (its duty_k_th is the 2D probe's), so the totals matched TINY7's device checks. Open: the per-block term's
+  mechanism (the in0 sender's block chain on 512 B pages is the candidate) and then the 1D's own k (as duty_k_bands).
 - **GCB6-R (2026-12-19, §2.88): where the GCB5-R cells stand after GCB6** (Galaxy 295567 / 295893; QB2 295568 pending).
   GCB7 (297599, 5 rounds): wk_mcast_r2 0.9934, ff1_r64_stream 0.9467 (WIN 1 by price), ring32_stream 1.0088 (GCB7-2),
   tg_ff2 1.0141 (GCB7-1: mechanism found, fix not built).
