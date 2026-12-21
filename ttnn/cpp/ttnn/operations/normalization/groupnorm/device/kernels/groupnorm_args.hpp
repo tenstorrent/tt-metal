@@ -56,9 +56,6 @@ constexpr DFBBindingToken<> input_f32{GN_UNBOUND};  // input ring, Float32 input
 constexpr DFBBindingToken<> output_tiles{
     GN_UNBOUND};  // interleaved: the writer's output share; sharded TILE: the output shard
 #endif
-#ifndef GN_DFB_NEG_ONE
-constexpr DFBBindingToken<> neg_one{GN_UNBOUND};  // constant -1 (bf16)
-#endif
 #ifndef GN_DFB_SUM_ACC
 constexpr DFBBindingToken<> sum_acc{GN_UNBOUND};  // alias group E
 #endif
