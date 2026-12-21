@@ -76,7 +76,7 @@ inline void _llk_math_compressed_custom_mm_init_()
         rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::B}>();
     }
 
-    hal_lib::reset_counters_abd_f(); // math::reset_counters(p_setrwc::SET_ABD_F)
+    hal_lib::reset_counters_abd_f();
 }
 
 /**

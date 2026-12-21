@@ -52,7 +52,7 @@ constexpr hal::pack::Transfer face_row(const hal::AddressModifier addr_mod, cons
     };
 }
 
-// One face: three PACRs with ADDR_MOD_0, then the boundary PACR (production's EMIT_FACE_PACRS).
+// One face: three PACRs with ADDR_MOD_0, then the boundary PACR.
 template <hal::AddressModifier boundary_am, bool last>
 inline __attribute__((always_inline)) void emit_face_pacrs()
 {
@@ -133,7 +133,7 @@ inline void _llk_pack_fast_tilize_mop_config_(const std::uint32_t unit_dim)
     // With innerloop=1: every inner iter is "last inner".
     // Tiles 0..N-2: last_inner fires (advance W).
     // Tile N-1: last_outer fires (advance W — same op, no PACR_FLUSH).
-    // Both last-iteration ops default to the inner loop's last op, ADVANCE_W, which is what production sets them to.
+    // Both last-iteration ops default to the inner loop's last op, ADVANCE_W.
     // end_ops: L1 address advance via replay (runs per outer iteration = per tile), then NOP.
     mop::program(mop::loop(
         unit_dim,

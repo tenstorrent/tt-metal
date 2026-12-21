@@ -61,7 +61,7 @@ inline void configure(const ckernel::TensorShape tensor_shape)
 
     // REDUCE_ROW requires transpose itself; additionally, within_face_16x16_transpose flag could require transpose;
     // if we have the flag set with REDUCE_ROW, we don't need to do anything
-    // cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(1)
+    // Enable within-face transpose.
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg2].Haloize_mode, cfg::Sec::S0, 1>();
 
     // Unpack a single face of a scaler
@@ -129,7 +129,7 @@ inline __attribute__((always_inline)) void end()
     switch_config_context(unp_cfg_context);
 }
 
-// t6_semaphore_wait_on_zero<STALL_UNPACK>(S)
+// Stall the unpacker while semaphore S is zero.
 template <hal::sync::Semaphore S>
 inline __attribute__((always_inline)) void wait_while_zero()
 {
@@ -259,7 +259,7 @@ inline void _llk_unpack_AB_reduce_block_max_row_uninit_()
 
     if constexpr (respect_trigger)
     {
-        // t6_semaphore_get(semaphore::FPU_SFPU)
+        // Consume one FPU_SFPU post.
         hal::sync::semaphore::get<hal_lib::reduce_block_max::FPU_SFPU_SEM>();
     }
 }

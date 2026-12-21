@@ -433,7 +433,7 @@ inline void _llk_math_matmul_init_no_mop_(
     {
         matmul_configure_mop_custom<math_fidelity>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
     }
-    hal_lib::reset_counters_abd_f(); // math::reset_counters(p_setrwc::SET_ABD_F)
+    hal_lib::reset_counters_abd_f();
 
     // A preceding datacopy, transpose_dest or reduce may leave the Src zero flag set (keep), and a same-format
     // reconfig doesn't clear it. Reset it so MVMUL reads exponent-0 Src data as zero.

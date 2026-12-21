@@ -139,7 +139,7 @@ inline void _llk_unpack_AB_reduce_block_max_row_uninit_runtime_(bool respect_tri
 
     if (respect_trigger)
     {
-        // t6_semaphore_get(semaphore::FPU_SFPU)
+        // Consume one FPU_SFPU post.
         hal::sync::semaphore::get<reduce_block_max::FPU_SFPU_SEM>();
         if (overlap_first_half)
         {

@@ -44,7 +44,7 @@ inline void _llk_unpack_A_top32_rm_init_(
     namespace cfg = hal::cfg;
     namespace adc = hal::counters::adc;
 
-    // cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(within_face_16x16_transpose)
+    // Within-face transpose as within_face_16x16_transpose selects.
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg2].Haloize_mode, cfg::Sec::S0>(within_face_16x16_transpose);
 
     // X start on channel 0, X end on channel 1
@@ -54,11 +54,11 @@ inline void _llk_unpack_A_top32_rm_init_(
     const DataFormat dst_format       = static_cast<DataFormat>(unpack_dst_format & 0x3);
     const std::uint32_t unpA_x_stride = dst_format == DataFormat::Float32 ? 4 : dst_format == DataFormat::Float16 ? 2 : 1;
 
-    // cfg_reg_rmw_tensix<THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32, 0, 0xffffffff>(16 | (16 << 16)): both halves of the word
+    // Tile x dim of 16 datums for both contexts, the two halves of one word.
     constexpr auto R5 = cfg::Thcon[cfg::Reg5];
     cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<R5.Tile_x_dim_cntx0, cfg::Sec::S0, 16>(), cfg::set<R5.Tile_x_dim_cntx1, cfg::Sec::S0, 16>());
 
-    // cfg_reg_rmw_tensix<UNP0_ADDR_CTRL_XY_REG_1_Ystride_RMW>(16 * 16 * unpA_x_stride)
+    // SrcA Y stride: one 16x16 face of unpA_x_stride-byte datums.
     constexpr auto Unp0Ch1 = cfg::Unpacker[0].AddrCtrl[cfg::UnpackerReg::Reg1];
     cfg::write<cfg::Access::TensixCfgUnit, Unp0Ch1.Ystride, cfg::Sec::S0>(16 * 16 * unpA_x_stride);
 }

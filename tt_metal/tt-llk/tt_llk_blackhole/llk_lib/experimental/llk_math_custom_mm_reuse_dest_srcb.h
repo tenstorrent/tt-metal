@@ -162,7 +162,7 @@ inline void _llk_math_custom_mm_reuse_dest_srcb_(
     for (std::uint32_t i = 0; i < kt_dim; i++)
     {
         hal_lib::custom_mm_reuse_set_dest_offset(src_index + i * src_tile_stride + dest_buffer_base);
-        hal_lib::reset_counters_abd_f(); // math::reset_counters(p_setrwc::SET_ABD_F)
+        hal_lib::reset_counters_abd_f();
 
         // DEST -> SrcB.  MVMULs 1/2 read SrcB rows 0..7 (K cols 0..15) and
         // MVMULs 3/4 read rows 8..15 (K cols 16..31), so source face0 lands at
