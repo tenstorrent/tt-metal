@@ -8976,8 +8976,8 @@ def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stac
 
     The root conftest's device fixture sets device.cache_entries_counter = CacheEntriesCounter(device), a reference
     cycle, so the closed device's program cache is freed only by a later collection, which can run while a capture is
-    active. ttnn.add's program has circular buffers, so freeing it tracks their deallocation on a device the capture
-    hasn't seen, and the capture used to read that closed device's allocator and segfault.
+    active. Freeing ttnn.add's program tracks the release of its program-scope L1 on a device the capture hasn't seen,
+    and the capture used to read that closed device's allocator and segfault.
 
     Under pytest the session keeps the device's MetalContext, so the per-chip Device objects outlive the close and the
     capture reads a closed device, not a freed one.

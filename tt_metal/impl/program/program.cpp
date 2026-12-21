@@ -2718,9 +2718,9 @@ std::map<CoreCoord, std::vector<std::pair<uint64_t, uint64_t>>> detail::ProgramI
 }
 
 void detail::ProgramImpl::deallocate_circular_buffers() {
-    // Deallocate all circular buffers for this program on ALL devices
-    // This notifies the GraphTracker to report deallocations
-    if (!this->cb_devices_.empty() && !this->circular_buffers_.empty()) {
+    // Deallocate this program's program-scope L1 (circular buffers, dataflow buffers, scratchpads) on ALL devices.
+    // Every program registers in allocate_circular_buffers, with or without circular buffers.
+    if (!this->cb_devices_.empty()) {
         for (const IDevice* idevice : this->cb_devices_) {
             tt::tt_metal::GraphTracker::instance().track_deallocate_cb(idevice);
         }
