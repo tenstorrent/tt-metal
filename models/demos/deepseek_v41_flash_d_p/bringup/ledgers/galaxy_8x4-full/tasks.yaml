@@ -4802,8 +4802,8 @@ tasks:
       ladder_lanes*_tok_s_p*: '> 0'
       ladder_lanes*_resumed_b2b_wall_ms_p*: '> 0'
 - id: SR.2
-  title: 'OWNER 2026-12-21: 4-bit vs 16-bit served KV, measured north and south: interleaved repeated runs at 4x2k / single / 8x1k, 131k and 1M, per-op statistics
-    and the gather engine drain timeline; fix only what the numbers show'
+  title: 'OWNER 2026-12-21: forensic breakdown of the 4-bit served KV change vs the 16-bit path: every op the change touches, measured north and south, with its cost,
+    cores, bytes and timing; fix only what the numbers show'
   step: fix
   role: fix
   device: true
@@ -4841,7 +4841,25 @@ tasks:
       say so with the table and change nothing.
 
       Write results/SR.2_report.md: the tables, the timelines, the conclusion. RULES: do not touch the MoE; never tt-smi -r; rule 25; no fork suites on the 8x4; stop
-      the resident runner when done.'
+      the resident runner when done.
+
+      FORENSIC INVENTORY (owner: "I need a forensic breakdown of everything related to this change, how long it takes"; the owner has lost trust in hand-waved agent
+      explanations: every claim in the report is a measured number or a quoted line of code):
+
+      1. List every code path the 4-bit served KV change touched (RG.1, PW.1, SR.1; `git log -p` of those commits): for each changed function, file:line, what it
+      did before and after, and on which path it runs (single / packed, steady / resumed, which layers, which history lengths).
+
+      2. For every device op on those paths, both formats, per cell: calls a chunk, ms a call and a chunk (median, spread), cores it runs on, bytes read and written
+      a chunk a chip (from the shapes), the achieved bandwidth, and whether it overlaps with other work (from the device timestamps) or sits on the critical path.
+
+      3. Host side: launches a chunk and host ms for the same ops, both formats.
+
+      4. A per-chunk ledger that adds up: 16-bit total -> each op''s difference -> 4-bit total, so the measured total difference is fully accounted for (state any
+      unaccounted remainder as a number).
+
+      5. Every place where data is copied, converted or moved twice: list it with its cost, and say whether it is needed and why (quote the code that needs it).
+
+      Raw data (profiler csv / json per run) kept under /scratch/dnijemcevic/sr2/ so the overseer can recompute every number.'
     prior_work: SR.1 (results/SR.1_report.md, tests/perf/test_sr1_served_profile.py), KC.1 A/B off side, IX.7
   gate:
     cmd: test -s models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SR.2_report.md && scripts/run_safe_pytest.sh --run-all --no-precompile
