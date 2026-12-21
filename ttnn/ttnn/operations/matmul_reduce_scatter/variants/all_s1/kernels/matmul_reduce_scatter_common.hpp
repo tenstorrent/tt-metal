@@ -1,0 +1,92 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// matmul_reduce_scatter — the host-built piece table, decoded the same way by every matmul-core kernel.
+//
+// Common runtime args, from a kernel-specific base T0:
+//   T0 + 2p     piece p word 0: owner | chunk_m << 8 | chunk_n << 16 | act << 24 | fill << 26 | rot << 27
+//                 act: 0 = send East, 1 = send West, 2 = store (owner piece); fill = first piece of its
+//                 shared-operand region (the resident K-prefix is multicast there, re-credited later); rot
+//                 (balanced_blocks) = the core column that takes the piece's first +1 column (column remainder
+//                 rotated over the call: core i_c takes part (i_c - rot) mod n_col of the piece's balanced split)
+//   T0 + 2p + 1 piece p word 1: n_arr | stream0 << 2 | stream1 << 3 | thr0 << 8 | thr1 << 20
+//                 (arrival i lands once sem_landed[stream_i][link] >= thr_i)
+//   T0 + 2 NP   chunk rows: chunks_m words (block-relative r0 | nr << 16), then chunk cols (c0 | nc << 16)
+
+#pragma once
+
+#include <cstdint>
+
+namespace mrs {
+
+constexpr uint32_t ACT_STORE = 2;
+
+struct Piece {
+    uint32_t o, cm, cn, act, fill, n_arr, d0, d1, thr0, thr1, rot;
+};
+
+struct Range {
+    uint32_t off, n;
+};
+
+inline Piece read_piece(uint32_t t0, uint32_t p) {
+    const uint32_t w0 = get_common_arg_val<uint32_t>(t0 + 2 * p);
+    const uint32_t w1 = get_common_arg_val<uint32_t>(t0 + 2 * p + 1);
+    return Piece{
+        w0 & 0xFF,
+        (w0 >> 8) & 0xFF,
+        (w0 >> 16) & 0xFF,
+        (w0 >> 24) & 0x3,
+        (w0 >> 26) & 0x1,
+        w1 & 0x3,
+        (w1 >> 2) & 0x1,
+        (w1 >> 3) & 0x1,
+        (w1 >> 8) & 0xFFF,
+        (w1 >> 20) & 0xFFF,
+        (w0 >> 27) & 0x1F};
+}
+
+// part i of n tiles cut into k balanced parts
+inline Range split(uint32_t n, uint32_t k, uint32_t i) {
+    const uint32_t base = n / k, rem = n % k;
+    return Range{i * base + (i < rem ? i : rem), base + (i < rem ? 1u : 0u)};
+}
+
+inline Range chunk_entry(uint32_t idx) {
+    const uint32_t w = get_common_arg_val<uint32_t>(idx);
+    return Range{w & 0xFFFF, w >> 16};
+}
+
+// This core's sub-block of piece pc (block-relative rows / cols, valid extents).
+struct CoreBlock {
+    uint32_t row0, vm, col0, vn;
+};
+
+inline CoreBlock core_block(
+    uint32_t t0,
+    uint32_t np,
+    uint32_t chunks_m,
+    const Piece& pc,
+    uint32_t n_row,
+    uint32_t n_col,
+    uint32_t i_r,
+    uint32_t i_c) {
+    const Range cr = chunk_entry(t0 + 2 * np + pc.cm);
+    const Range cc = chunk_entry(t0 + 2 * np + chunks_m + pc.cn);
+    const Range sr = split(cr.n, n_row, i_r);
+    // balanced_blocks: the column remainder starts at core column pc.rot (a permutation of the balanced parts)
+    const uint32_t v = i_c + n_col - pc.rot;
+    const Range sc = split(cc.n, n_col, v >= n_col ? v - n_col : v);
+    return CoreBlock{cr.off + sr.off, sr.n, cc.off + sc.off, sc.n};
+}
+
+// Whether K-block b of the shared operand is one of its nkb_res resident blocks. Prefix (spread false): the first
+// nkb_res. Spread (packed4_feed): the nkb_res resident blocks spaced evenly over the nkb (b resident when
+// floor((b + 1) r / n) > floor(b r / n)), so the streamed (re-read + multicast) windows of a piece are spread over the
+// whole K loop instead of crowding its tail: the row sender then has nkb / (nkb - nkb_res) matmul windows of time per
+// streamed window. The K order of the matmul is unchanged (bit-identical); only where each K-block's bytes live moves.
+constexpr bool res_block(uint32_t b, uint32_t nkb, uint32_t nkb_res, bool spread) {
+    return spread ? ((b + 1) * nkb_res / nkb != b * nkb_res / nkb) : b < nkb_res;
+}
+
+}  // namespace mrs
