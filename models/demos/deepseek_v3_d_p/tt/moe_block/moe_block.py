@@ -342,7 +342,10 @@ class MoEBlock:
         # (the dispatch's CBs in the call's arena - between the head's use of it and the combine's)
         with _zone("MoEBlock sparse_dispatch_2d"):
             dispatched = ttnn.experimental.moe_block.sparse_dispatch_2d(
-                head.dispatch_buffer, head.route_words, self.resources, arena=arena
+                head.dispatch_buffer,
+                head.route_words,
+                self.resources,
+                arena=arena,
             )
         with _zone("MoEBlock routed_experts_combine"):
             y_own = ttnn.experimental.moe_block.routed_experts_combine(

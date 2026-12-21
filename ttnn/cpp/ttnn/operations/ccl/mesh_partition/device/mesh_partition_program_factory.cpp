@@ -116,7 +116,8 @@ auto compute_slice_parameters(
 
 }  // anonymous namespace
 
-ttnn::device_operation::MeshWorkloadArtifacts MeshPartitionDeviceOperation::MeshPartition::create_mesh_workload_artifacts(
+ttnn::device_operation::MeshWorkloadArtifacts
+MeshPartitionDeviceOperation::MeshPartition::create_mesh_workload_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value,

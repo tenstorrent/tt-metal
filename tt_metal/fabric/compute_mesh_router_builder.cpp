@@ -392,7 +392,8 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
             chip_facts.per_direction_capabilities,
             chip_z_role,
             location.direction,
-            edge_capability);
+            edge_capability,
+            intermesh_config.intermesh_vc_disabled);
         const InjectionPolicy& injection_policy = express_enabled
                                                       ? static_cast<const InjectionPolicy&>(express_policy)
                                                       : static_cast<const InjectionPolicy&>(non_express_policy);
@@ -586,7 +587,8 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         actual_receiver_channels_per_vc,
         channel_trimming_overrides_for_router,
         local_vc0_fast_path_info,
-        graph_inputs ? &*graph_inputs : nullptr));
+        graph_inputs ? &*graph_inputs : nullptr,
+        vc_shape.host_rdma_channel));
 
     if (cluster.arch() == tt::ARCH::BLACKHOLE && fabric_context.get_rtoptions().get_enable_2_erisc_mode()) {
         // Enable updates at a fixed interval for link stability and link status updates

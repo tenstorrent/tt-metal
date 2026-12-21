@@ -585,6 +585,9 @@ public:
         uint32_t ring_size = 0;
         uint32_t num_credit_lanes = 1;
         bool operator==(const PrefetcherPipeBindingKey&) const = default;
+        // Equal but for config_address and buffer_address: a program bound to a pipe with one key runs a pipe with
+        // the other once those two addresses are rewritten in its commands.
+        bool same_geometry(const PrefetcherPipeBindingKey& other) const;
     };
     static PrefetcherPipeBindingKey prefetcher_pipe_binding_key(
         const experimental::PrefetcherPipeImpl& prefetcher_pipe);
@@ -1094,6 +1097,8 @@ private:
     // Set data format and tile metadata in `build_options` for every circular buffer
     // intersecting `crs`.
     void set_cb_data_fmt_and_tile(const std::vector<CoreRange>& crs, JitBuildOptions& build_options) const;
+
+    void set_dfb_page_order_define(const std::shared_ptr<Kernel>& kernel) const;
 
     void update_kernel_groups(uint32_t programmable_core_type_index);
 
