@@ -118,7 +118,7 @@ inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const cker
         LLK_ASSERT(num_faces_c_dim >= num_faces_r_dim, "BroadcastType::COL does not support a 32x16 SrcA tile");
         LLK_ASSERT(tensor_shape_b.num_faces_r_dim >= num_faces_r_dim, "BroadcastType::COL needs a SrcB face for every row of SrcA faces");
         // After each row of A faces, move B to its next row of faces.
-        // The HAL encodes it as SETADC, which sets the same counter as production's SETADCZW.
+        // One SETADC: unpacker 1's Ch0.Z = num_faces_c_dim, the first face of B's next row.
         const std::uint32_t srcb_next_row = hal::counters::adc::AddrCounter {.channel0 = {.z = tensor_shape_b.num_faces_c_dim}}
                                                 .for_clients<hal::counters::adc::Client::Unpacker1>()
                                                 .operation();
@@ -257,7 +257,7 @@ inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape, const 
 }
 
 /**
- * @brief Teardown after AB (two-operand) unpacking. Nothing to restore, as in production.
+ * @brief Teardown after AB (two-operand) unpacking. Nothing to restore.
  *
  * The SrcA/SrcB unpacker x-start/x-end (datum-count) state is transient and reprogrammed by each
  * operation's init (see tt-llk#1036).
@@ -272,7 +272,7 @@ inline void _llk_unpack_AB_uninit_()
  * @brief Unpack two tiles from L1 memory into SrcA and SrcB registers
  *
  * Performs the actual unpacking operation by programming base addresses and running
- * the configured MOP, alternating the two unpack config contexts with the UNPACK_SYNC handshake, as production.
+ * the configured MOP, alternating the two unpack config contexts with the UNPACK_SYNC handshake.
  *
  * @tparam BType: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
  * @param address_a: L1 memory address of source A tile

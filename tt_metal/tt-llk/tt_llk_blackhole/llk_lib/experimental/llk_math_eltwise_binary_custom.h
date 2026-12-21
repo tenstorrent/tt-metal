@@ -22,7 +22,7 @@ namespace hal_lib::eltwise_binary_custom
 {
 namespace rwc = hal::counters::rwc;
 
-// TT_OP_ELW{MUL,SUB}(CLR_NONE, dest_accum, SRCB_BCAST_COL, addr_mod, 0)
+// Column-broadcast ELWMUL or ELWSUB at Dest row offset 0; the sources are not released.
 template <EltwiseBinaryType eltwise_binary_type, hal::AddressModifier addr_mod, hal::fpu::DestWriteMode dest_write = hal::fpu::DestWriteMode::Overwrite>
 inline constexpr hal::fpu::Eltwise bcast_col_op {
     .operation        = eltwise_binary_type == EltwiseBinaryType::ELWMUL ? hal::fpu::EltwiseOperation::Multiply : hal::fpu::EltwiseOperation::Subtract,
