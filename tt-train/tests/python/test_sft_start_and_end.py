@@ -2,25 +2,25 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""``SFTConfig.eval_on_start``, ``eval_on_end`` and ``save_on_end``; token-weighted validation loss; exception cleanup;
-and ``SFTTrainer.epoch``.
+"""``SFTConfig.eval_on_start``, ``eval_on_end`` and ``save_on_end``; validation exception cleanup; and
+``SFTTrainer.epoch``.
 
-Pure-Python control-flow, loss-weighting, error-recovery, and epoch tests run device-free; two focused
-``requires_device`` tests pin the real ``Llama`` + ``sft_collate_fn`` + ``ttml.autograd.Tensor`` path end to end.
+Pure-Python control-flow, error-recovery, mask-validation, and epoch tests run device-free; one focused
+``requires_device`` test pins the real ``Llama`` start/end eval+save and exception-recovery path end to end.
 """
 
 from __future__ import annotations
 
 import logging
 import math
+import pickle
 from functools import partial
 
-import ml_dtypes
 import numpy as np
 import pytest
 
 import ttml
-from ttml.datasets import Batch, InMemoryDataloader, causal_lm_collate_fn, sft_collate_fn
+from ttml.datasets import Batch, InMemoryDataloader, causal_lm_collate_fn
 from ttml.models.llama import Llama, LlamaConfig
 from ttml.modules import AbstractModuleBase, RunMode
 from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
@@ -57,7 +57,7 @@ class _Events(TrainerCallback):
         return [event[1] for event in self.events if event[0] == kind]
 
 
-# ── Device-free: control flow, loss weighting, error recovery, epoch ──
+# ── Device-free: control flow, error recovery, mask validation, epoch ──
 
 
 class _FakeTensor:
@@ -128,10 +128,6 @@ def _stub_loader(n: int = 8, batch_size: int = 2) -> InMemoryDataloader:
     )
 
 
-def _noop_saver(trainer, path):
-    return None
-
-
 def _stub_trainer(
     tmp_path,
     monkeypatch,
@@ -146,7 +142,6 @@ def _stub_trainer(
     callbacks=(),
     gradient_accumulation_steps: int = 1,
     disable_progress_bar: bool = True,
-    checkpoint_saver=_noop_saver,
     **flags,
 ):
     monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *a, **k: None)
@@ -178,7 +173,7 @@ def _stub_trainer(
         compute_loss_func=loss_fn,
         loss_composer=object(),
         callbacks=[record, *callbacks],
-        checkpoint_saver=checkpoint_saver,
+        checkpoint_saver=lambda trainer, path: None,
         checkpoint_loader=(lambda trainer, path: resume_at) if resume_at is not None else None,
     )
     if resume_at is not None:
@@ -249,11 +244,11 @@ def test_max_steps_zero_and_resume_boundary_conditions(tmp_path, monkeypatch):
     assert record.events == [("begin",), ("step", 1), ("eval", 1), ("save", 1), ("end",)]
 
     # Default load_checkpoint also records _saved_step so save_on_end does not re-save that step.
-    writer, _ = _stub_trainer(tmp_path, monkeypatch, max_steps=3, checkpoint_saver=None)
-    writer.step = 3
-    ckpt_path = writer._save_checkpoint()
+    ckpt_path = tmp_path / "step_3.pkl"
+    with open(ckpt_path, "wb") as f:
+        pickle.dump({"step": 3, "model_state": {}}, f)
     default_loader_trainer, record = _stub_trainer(tmp_path, monkeypatch, max_steps=3, **ON_START_AND_END)
-    assert default_loader_trainer.load_checkpoint(ckpt_path) == 3
+    assert default_loader_trainer.load_checkpoint(str(ckpt_path)) == 3
     default_loader_trainer.train()
     assert record.events == [("begin",), ("eval", 3), ("end",)]
 
@@ -289,56 +284,18 @@ def test_progress_bar_report_runs_strictly_before_on_eval_end(tmp_path, monkeypa
     assert order == [("postfix", "4.5000"), ("on_eval_end", 2)]
 
 
-def test_eval_loss_weighting_custom_loss_bf16_mask_cancellation_and_edge_cases(
-    tmp_path, monkeypatch, caplog, expect_error
-):
-    # 1) Custom compute_loss_func bypasses batch.loss_mask: variable-length padded causal-LM batches (whose unused
-    #    loss_mask has different nonzero counts) are weighted by input_ids positions, unused zero masks are NOT dropped,
-    #    and Batch(input_ids=None, loss_mask=None) does not crash.
-    padded_eval = [
-        _stub_batch(9.0, seq=32, mask=np.array([1.0] * 4 + [0.0] * 28, dtype=np.float32).reshape(1, 1, 32, 1)),
-        _stub_batch(1.0, seq=32, mask=np.ones((1, 1, 32, 1), dtype=np.float32)),
-    ]
-    trainer, record = _stub_trainer(
-        tmp_path, monkeypatch, max_steps=0, loaders=(_stub_loader(), padded_eval), eval_on_end=True
-    )
+def test_empty_eval_loss_mask_none_and_train_mask_validation_isolation(tmp_path, monkeypatch, caplog):
+    # Empty eval dataloader returns NaN rather than raising or warning on np.mean([]).
+    trainer, record = _stub_trainer(tmp_path, monkeypatch, max_steps=0, loaders=(_stub_loader(), []), eval_on_end=True)
     trainer.train()
-    assert record.val_losses[0] == pytest.approx(5.0, rel=1e-12)
+    assert math.isnan(record.val_losses[0])
 
-    zero_mask_custom = [
-        _stub_batch(2.5, seq=8, mask=np.zeros((1, 1, 8, 1), dtype=np.float32)),
-        Batch(input_ids=None, labels=None, loss_mask=None),
-    ]
-    trainer, record = _stub_trainer(
-        tmp_path,
-        monkeypatch,
-        max_steps=0,
-        loaders=(_stub_loader(), zero_mask_custom),
-        compute_loss=lambda logits, batch: _FakeTensor(2.5 if logits is not None else 4.5),
-        eval_on_end=True,
-    )
-    trainer.train()
-    # Batch 0 has 8 input positions (loss 2.5); Batch 1 has input_ids=None -> fallback weight 1 (loss 4.5).
-    assert record.val_losses[0] == pytest.approx((8 * 2.5 + 1 * 4.5) / 9, rel=1e-12)
-
-    # 2) Default masked-mean path (compute_loss_func=None):
-    #    - Cancels bf16 loss_mask scale quantization ((B*T)/K rounded to bf16) to fp64 precision.
-    #    - Skips 0-token batches even if their batch loss is NaN.
-    #    - Weights loss_mask=None batches by np.prod(input_ids.shape()).
-    #    - Returns NaN for empty or all-masked eval dataloaders.
-    #    - eval_on_start with an all-masked batch neither emits a false normalization warning nor disables step-1 check.
-    def _bf16_sft_mask(seq: int, scored: int) -> np.ndarray:
-        m = np.zeros((1, 1, seq, 1), dtype=np.float32)
-        if scored > 0:
-            w = float(np.asarray(seq / scored, dtype=ml_dtypes.bfloat16))
-            m[0, 0, :scored, 0] = w
-        return m
-
-    def _run_default_eval(eval_batches, losses_by_idx, *, train_batches=None, max_steps=0, **cfg_flags):
+    # Default _compute_loss path: loss_mask=None works, eval_on_start does not consume/trigger training mask checks,
+    # an all-zero training batch leaves _mask_validated unset, and negative/NaN training masks warn once.
+    def _run_default(eval_batches, losses_by_idx, *, train_batches=None, max_steps=0, **cfg_flags):
         monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *a, **k: None)
         monkeypatch.setattr(ttml, "sync_gradients", lambda *a, **k: None)
         idx = {"i": 0}
-        model = _StubModel()
         record = _Events()
 
         def _fake_ce(logits, labels, reduce_type):
@@ -352,12 +309,11 @@ def test_eval_loss_weighting_custom_loss_bf16_mask_cancellation_and_edge_cases(
             "mean",
             lambda x: _FakeTensor(float(np.mean(x.to_numpy() if isinstance(x, _FakeTensor) else x))),
         )
-        # Stub multiplication on _FakeTensor for `loss * batch.loss_mask`.
         monkeypatch.setattr(
             _FakeTensor, "__mul__", lambda self, other: self.to_numpy() * other.to_numpy(), raising=False
         )
-        trainer = SFTTrainer(
-            model,
+        t = SFTTrainer(
+            _StubModel(),
             train_batches or [_stub_batch(seq=4, mask=np.ones((1, 1, 4, 1), dtype=np.float32))],
             eval_batches,
             SFTConfig(max_steps=max_steps, eval_interval=0, save_interval=0, disable_progress_bar=True, **cfg_flags),
@@ -366,73 +322,33 @@ def test_eval_loss_weighting_custom_loss_bf16_mask_cancellation_and_edge_cases(
             loss_composer=object(),
             callbacks=[record],
         )
-        trainer.train()
+        t.train()
         return record.val_losses
 
-    # 2a) bf16 scale cancellation + 0-token NaN batch skipped:
-    #     Batch 0: 29 tokens with true CE 1.0 (bf16 weight 32/29 -> 1.1015625, -0.171% raw bias)
-    #     Batch 1: 0 scored tokens with NaN CE -> skipped cleanly
-    #     Batch 2: 3 tokens with true CE 5.0 (bf16 weight 32/3 -> 10.6875, +0.195% raw bias)
-    b0 = _stub_batch(seq=32, mask=_bf16_sft_mask(32, 29))
-    b1 = _stub_batch(seq=32, mask=_bf16_sft_mask(32, 0))
-    b2 = _stub_batch(seq=32, mask=_bf16_sft_mask(32, 3))
-    val = _run_default_eval(
-        [b0, b1, b2],
-        [
-            np.full((1, 1, 32, 1), 1.0, dtype=np.float32),
-            np.full((1, 1, 32, 1), np.nan, dtype=np.float32),
-            np.full((1, 1, 32, 1), 5.0, dtype=np.float32),
-        ],
+    # loss_mask=None works on default _compute_loss without TypeError.
+    val = _run_default(
+        [_stub_batch(seq=4), _stub_batch(seq=4)],
+        [np.full((1, 1, 4, 1), 1.0, dtype=np.float32), np.full((1, 1, 4, 1), 3.0, dtype=np.float32)],
         eval_on_end=True,
     )
-    assert val[0] == pytest.approx((29 * 1.0 + 3 * 5.0) / 32, rel=1e-6)
+    assert val[0] == pytest.approx(2.0, rel=1e-12)
 
-    # 2b) Empty and all-masked eval dataloaders return NaN; negative / mixed-sign / non-finite masks raise ValueError.
-    assert math.isnan(_run_default_eval([], [], eval_on_end=True)[0])
-    assert math.isnan(_run_default_eval([b1], [np.zeros((1, 1, 32, 1), dtype=np.float32)], eval_on_end=True)[0])
-    for bad_mask in (
-        np.array([1.0, -2.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 4, 1),
-        np.array([np.inf, 1.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 4, 1),
-        np.array([np.nan, 0.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 4, 1),
-    ):
-        with expect_error(ValueError, "non-negative loss_mask"):
-            _run_default_eval(
-                [_stub_batch(seq=4, mask=bad_mask)],
-                [np.array([10.0, 1.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 4, 1)],
-                eval_on_end=True,
-            )
-
-    # 2c) loss_mask=None weights by np.prod(input_ids.shape()), and non-callable .shape (e.g. np.ndarray) works too.
-    no_mask_eval = [_stub_batch(seq=8, batch_size=2), _stub_batch(seq=8, batch_size=1)]
-    val = _run_default_eval(
-        no_mask_eval,
-        [np.full((2, 1, 8, 1), 1.0, dtype=np.float32), np.full((1, 1, 8, 1), 4.0, dtype=np.float32)],
-        eval_on_end=True,
-    )
-    assert val[0] == pytest.approx((16 * 1.0 + 8 * 4.0) / 24, rel=1e-6)
-    assert SFTTrainer._tensor_num_elements(np.zeros((2, 1, 1, 32), dtype=np.uint32)) == 64
-
-    # 2d) eval_on_start with all-masked eval batch does NOT warn on eval, an all-zero training batch leaves
-    #     _mask_validated unset so the next nonzero broken training batch warns once, and a negative-sum training
-    #     batch warns once and latches _mask_validated so step 2 does not re-sync.
-    all_zero_train = _stub_batch(seq=4, mask=np.zeros((1, 1, 4, 1), dtype=np.float32))
+    # eval_on_start with all-masked eval batch + all-zero step-1 train batch still warns on step-2 broken train batch.
+    zero_batch = _stub_batch(seq=4, mask=np.zeros((1, 1, 4, 1), dtype=np.float32))
     bad_train = _stub_batch(seq=4, mask=np.full((1, 1, 4, 1), 0.25, dtype=np.float32))
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="ttml.trainers.sft_trainer"):
-        _run_default_eval(
-            [b1],
-            [
-                np.zeros((1, 1, 32, 1), dtype=np.float32),
-                np.ones((1, 1, 4, 1), dtype=np.float32),
-                np.ones((1, 1, 4, 1), dtype=np.float32),
-            ],
-            train_batches=[all_zero_train, bad_train],
+        _run_default(
+            [zero_batch],
+            [np.ones((1, 1, 4, 1), dtype=np.float32)] * 3,
+            train_batches=[zero_batch, bad_train],
             max_steps=2,
             eval_on_start=True,
         )
-    mask_warns = [r.getMessage() for r in caplog.records if "loss_mask sum" in r.getMessage()]
-    assert len(mask_warns) == 1 and "1.00" in mask_warns[0]
+    warns = [r.getMessage() for r in caplog.records if "loss_mask sum" in r.getMessage()]
+    assert len(warns) == 1 and "1.00" in warns[0]
 
+    # Negative-sum and NaN training masks warn once and latch _mask_validated so later steps do not re-sync.
     neg_calls = []
 
     class _CountingMask(_FakeTensor):
@@ -447,61 +363,19 @@ def test_eval_loss_weighting_custom_loss_bf16_mask_cancellation_and_edge_cases(
     )
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="ttml.trainers.sft_trainer"):
-        _run_default_eval(
-            [],
-            [np.ones((1, 1, 4, 1), dtype=np.float32), np.ones((1, 1, 4, 1), dtype=np.float32)],
-            train_batches=[neg_train, neg_train],
-            max_steps=2,
+        _run_default(
+            [], [np.ones((1, 1, 4, 1), dtype=np.float32)] * 2, train_batches=[neg_train, neg_train], max_steps=2
         )
     neg_warns = [r.getMessage() for r in caplog.records if "loss_mask sum" in r.getMessage()]
     assert len(neg_warns) == 1 and "-4.00" in neg_warns[0]
-    # 1 validation call on step 1 + 2 __mul__ calls (one per step), NOT 2 validation calls.
-    assert len(neg_calls) == 3
+    assert len(neg_calls) == 3  # 1 validation check on step 1 + 2 __mul__ calls, NOT 2 validation checks
 
-    # A NaN training mask must still emit the normalization warning once instead of silently skipping it.
     nan_train = _stub_batch(seq=4, mask=np.full((1, 1, 4, 1), np.nan, dtype=np.float32))
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="ttml.trainers.sft_trainer"):
-        _run_default_eval(
-            [],
-            [np.ones((1, 1, 4, 1), dtype=np.float32)],
-            train_batches=[nan_train],
-            max_steps=1,
-        )
+        _run_default([], [np.ones((1, 1, 4, 1), dtype=np.float32)], train_batches=[nan_train], max_steps=1)
     nan_warns = [r.getMessage() for r in caplog.records if "loss_mask sum" in r.getMessage()]
     assert len(nan_warns) == 1 and "nan" in nan_warns[0]
-
-    # 2e) Multi-device Sharding.from_tensor branch: uses global_shape (DDP) and gather() (no TP duplication).
-    class _FakeAutogradTensor:
-        def __init__(self, global_shape: tuple[int, ...], gathered: np.ndarray) -> None:
-            self._global_shape = global_shape
-            self._gathered = gathered
-
-    class _FakeSharding:
-        @staticmethod
-        def from_tensor(t: _FakeAutogradTensor):
-            return type(
-                "_S",
-                (),
-                {"global_shape": t._global_shape, "gather": staticmethod(lambda x: x._gathered)},
-            )()
-
-    monkeypatch.setattr(ttml.autograd, "Tensor", _FakeAutogradTensor)
-    monkeypatch.setattr(ttml, "Sharding", _FakeSharding)
-    stub = object.__new__(SFTTrainer)
-    stub._compute_loss_override = None
-    stub._loss_composer = None
-    gathered_mask = _bf16_sft_mask(32, 29)  # logical global mask (TP replicas dropped by Sharding.gather)
-    sharded_batch = Batch(
-        input_ids=_FakeAutogradTensor((4, 1, 1, 32), np.zeros((4, 1, 1, 32))),
-        labels=None,
-        loss_mask=_FakeAutogradTensor((1, 1, 32, 1), gathered_mask),
-    )
-    assert SFTTrainer._tensor_num_elements(sharded_batch.input_ids) == 128
-    # batch_loss on default path with bf16 weight w=1.1015625 and true CE=2.0: (29 * 2.0 * 1.1015625) / 32
-    raw_batch_loss = float((29 * 2.0 * gathered_mask[0, 0, 0, 0]) / 32)
-    weighted_sum, n_tok = stub._eval_batch_contribution(sharded_batch, raw_batch_loss)
-    assert n_tok == 29 and weighted_sum == pytest.approx(29 * 2.0, rel=1e-6)
 
 
 def test_failed_eval_restores_train_mode_resets_graph_and_preserves_eval_dataloader_state(
@@ -547,8 +421,8 @@ def test_failed_eval_restores_train_mode_resets_graph_and_preserves_eval_dataloa
     with expect_error(RuntimeError, "boom on batch 0"):
         trainer.train()
 
-    # Non-vacuous: proves _eval actually entered EVAL mode before raising, restored TRAIN, reset graph, did not fire
-    # on_eval_end, and restored eval_loader._position to 0 so a subsequent eval sees all 3 batches.
+    # Non-vacuous: proves _eval entered EVAL mode before raising, restored TRAIN, reset graph, did not fire
+    # on_eval_end, and restored eval_loader._position to 0 so a retry sees all 3 batches.
     assert seen_mode_at_fail == [RunMode.EVAL]
     assert trainer.model.get_run_mode() == RunMode.TRAIN
     assert len(reset_calls) >= 1
@@ -556,8 +430,7 @@ def test_failed_eval_restores_train_mode_resets_graph_and_preserves_eval_dataloa
     assert eval_loader.get_state_dict()["position"] == 0
 
     should_fail["flag"] = False
-    val_loss = trainer._eval()
-    assert val_loss == pytest.approx(3.5, rel=1e-12)
+    assert trainer._eval() == pytest.approx(3.5, rel=1e-12)
 
 
 def test_trainer_epoch_tracks_dataloader_across_accumulation_and_no_epochs(tmp_path, monkeypatch):
@@ -599,7 +472,7 @@ def test_trainer_epoch_tracks_dataloader_across_accumulation_and_no_epochs(tmp_p
     assert (epochs.at_begin, epochs.by_step) == (None, [None])
 
 
-# ── Device: real Llama + sft_collate_fn + ttml.autograd.Tensor end to end ──
+# ── Device: real Llama start/end eval+save and exception recovery ──
 
 
 def _device_llama() -> Llama:
@@ -615,17 +488,6 @@ def _device_llama() -> Llama:
             max_position_embeddings=SEQ,
         )
     )
-
-
-def _scored(rng, prompt: int) -> dict:
-    """An SFT example of SEQ positions; the loss scores the last ``SEQ + 1 - prompt`` tokens."""
-    ids = rng.integers(1, VOCAB, SEQ + 1).tolist()
-    return {"input_ids": ids[:-1], "labels": [-100] * (prompt - 1) + ids[prompt:]}
-
-
-def _sft_loader(examples, batch_size) -> InMemoryDataloader:
-    collate = partial(sft_collate_fn, max_seq_len=SEQ, pad_token_id=0)
-    return InMemoryDataloader(examples, collate, batch_size=batch_size, shuffle=False, drop_last=False)
 
 
 def _causal_loader(seed: int, n: int = 8) -> InMemoryDataloader:
@@ -675,7 +537,11 @@ def test_device_eval_and_save_on_start_and_end_and_error_recovery(tmp_path, expe
         _causal_loader(seed=0),
         _causal_loader(seed=1),
         SFTConfig(
-            max_steps=1, eval_interval=0, checkpoint_dir=str(tmp_path), disable_progress_bar=True, eval_on_start=True
+            max_steps=1,
+            eval_interval=0,
+            checkpoint_dir=str(tmp_path),
+            disable_progress_bar=True,
+            eval_on_start=True,
         ),
         optimizer={"type": "AdamW", "lr": 1e-2},
         compute_loss_func=_fails,
@@ -686,44 +552,3 @@ def test_device_eval_and_save_on_start_and_end_and_error_recovery(tmp_path, expe
     assert seen_mode == [RunMode.EVAL]
     assert failing.model.get_run_mode() == RunMode.TRAIN
     assert fail_record.events == [("begin",)]
-
-
-@pytest.mark.requires_device
-def test_device_validation_loss_is_the_mean_over_scored_tokens_however_batched(tmp_path):
-    rng = np.random.default_rng(3)
-    learned, unseen = _scored(rng, prompt=4), _scored(rng, prompt=30)  # 29 and 3 scored tokens
-    record = _Events()
-    trainer = SFTTrainer(
-        _device_llama(),
-        _sft_loader([learned], 1),
-        None,
-        SFTConfig(
-            max_steps=30,
-            eval_interval=0,
-            save_interval=0,
-            checkpoint_dir=str(tmp_path),
-            disable_progress_bar=True,
-            eval_on_end=True,
-        ),
-        optimizer={"type": "AdamW", "lr": 1e-2},
-        compute_loss_func=None,
-        callbacks=[record],
-    )
-    trainer.train()  # learns `learned`, whose tokens then score far lower than `unseen`'s
-
-    def validate(examples, batch_size):
-        trainer.eval_dataloader = _sft_loader(examples, batch_size)
-        trainer.train()  # already at max_steps=30: only post-loop eval_on_end runs
-        return record.val_losses[30]
-
-    low, high = validate([learned], 1), validate([unseen], 1)
-    by_token, by_example = (29 * low + 3 * high) / 32, (low + high) / 2
-    assert by_example - by_token > 0.1 * by_token, "premise: the two examples weigh differently"
-    # Same batch_size=1 runs identical BF16 kernels per example -> exact float64 combination (whereas unweighted
-    # batch averaging gives by_example, >400% off: ~3.24 vs ~0.61).
-    assert validate([learned, unseen], 1) == pytest.approx(by_token, rel=1e-6), "two batches of one"
-    # Batching B=1 vs B=2 changes BF16 matmul/softmax tiling and 64-vs-32 unary.mean reduction order (~0.5–1.5%
-    # drift); rel=2e-2 bounds BF16 batching drift (for short_last below, unweighted batch mean is ~218% off).
-    assert validate([learned, unseen], 2) == pytest.approx(by_token, rel=2e-2), "one batch of two"
-    short_last = (29 * low + 6 * high) / 35
-    assert validate([unseen, learned, unseen], 2) == pytest.approx(short_last, rel=2e-2), "a short last batch"

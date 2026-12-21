@@ -450,14 +450,11 @@ class SFTTrainer:
         return ttml.ops.unary.mean(loss)
 
     def _eval(self, report: Optional[Callable[[float], None]] = None) -> float:
-        """Run one pass over the eval dataloader, fire ``on_eval_end(step, loss)`` and return the loss.
+        """Run one pass over the eval dataloader, fire ``on_eval_end(step, loss)`` and return the mean batch loss.
 
-        With the default masked cross-entropy loss, the validation loss is the mean over every scored token across the
-        eval dataloader (canceling bf16 ``loss_mask`` scale quantization and ignoring 0-token batches). With a custom
-        ``compute_loss_func`` (which bypasses ``batch.loss_mask``), each batch is weighted by its global input-token
-        count (or 1 when ``batch.input_ids`` has no shape). ``report(loss)``, when given, runs before ``on_eval_end``;
-        the loop shows the loss on its progress bar. On exception, the autograd graph is reset, a stateful
-        ``eval_dataloader`` is restored to its pre-eval position, and the model returns to train mode.
+        Returns ``float("nan")`` when *eval_dataloader* yields no batches. ``report(loss)``, when given, runs before
+        ``on_eval_end``; the loop shows the loss on its progress bar. On exception, the autograd graph is reset, a
+        stateful ``eval_dataloader`` is restored to its pre-eval position, and the model returns to train mode.
         """
         stateful_eval = (
             self.eval_dataloader
@@ -467,17 +464,13 @@ class SFTTrainer:
         saved_eval_state = stateful_eval.get_state_dict() if stateful_eval is not None else None
         self.model.eval()
         self._in_eval = True
-        total, tokens = 0.0, 0
+        losses = []
         try:
             with no_grad():
                 for batch in self.eval_dataloader:
                     loss = self._compute_loss(batch)
-                    batch_loss = float(loss.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer).mean())
-                    batch_sum, batch_tokens = self._eval_batch_contribution(batch, batch_loss)
+                    losses.append(float(loss.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer).mean()))
                     ttml.autograd.AutoContext.get_instance().reset_graph()
-                    if batch_tokens:  # a batch with nothing to score adds nothing, not even a NaN
-                        total += batch_sum
-                        tokens += batch_tokens
         except BaseException:
             if stateful_eval is not None and saved_eval_state is not None:
                 stateful_eval.set_state_dict(saved_eval_state)
@@ -486,58 +479,12 @@ class SFTTrainer:
             self._in_eval = False
             ttml.autograd.AutoContext.get_instance().reset_graph()
             self.model.train()
-        val_loss = total / tokens if tokens else float("nan")
+        val_loss = float(np.mean(losses)) if losses else float("nan")
         if report is not None:
             report(val_loss)
         for cb in list(self._callbacks):
             cb.on_eval_end(self, self.step, val_loss)
         return val_loss
-
-    @staticmethod
-    def _tensor_num_elements(tensor: Any) -> int:
-        """Global element count of *tensor*, or 1 when *tensor* carries no shape (e.g. a stub batch)."""
-        if tensor is None:
-            return 1
-        if isinstance(tensor, ttml.autograd.Tensor):
-            return int(np.prod(ttml.Sharding.from_tensor(tensor).global_shape))
-        shape = getattr(tensor, "shape", None)
-        if callable(shape):
-            shape = shape()
-        if shape is not None:
-            return int(np.prod(shape))
-        return 1
-
-    def _eval_batch_contribution(self, batch: Batch, batch_loss: float) -> tuple[float, int]:
-        """Return ``(weighted_loss_sum, token_count)`` for one eval batch.
-
-        - Default masked loss with ``batch.loss_mask``: gathers the logical global mask (avoiding TP duplication and
-          local-vs-global unit mismatches), requires non-negative weights, counts nonzero scored tokens, and rescales
-          by ``mask.size / mask.sum()`` so bf16 quantization of ``(B*T)/K`` cancels out (assuming uniform per-token
-          weights within each batch, as produced by globally-normalized collates like ``sft_collate_fn``).
-        - Default loss without ``batch.loss_mask`` or custom ``compute_loss_func`` (which bypasses ``batch.loss_mask``):
-          weights by the global number of input positions (falling back to 1 when ``batch.input_ids`` has no shape).
-        """
-        if self._compute_loss_override is not None or batch.loss_mask is None:
-            n = self._tensor_num_elements(batch.input_ids)
-            return batch_loss * n, n
-        if isinstance(batch.loss_mask, ttml.autograd.Tensor):
-            mask = np.asarray(ttml.Sharding.from_tensor(batch.loss_mask).gather(batch.loss_mask), dtype=np.float32)
-        else:
-            mask = np.asarray(
-                batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer), dtype=np.float32
-            )
-        if not np.all(np.isfinite(mask)) or np.any(mask < 0):
-            raise ValueError(
-                "SFTTrainer default eval loss requires finite, non-negative loss_mask weights; "
-                "pass compute_loss_func for signed or custom weights"
-            )
-        batch_tokens = int(np.count_nonzero(mask))
-        if batch_tokens == 0:
-            return 0.0, 0
-        mask_sum = float(mask.sum(dtype=np.float64))
-        # On the default masked-mean path, batch_loss = (1 / N) * sum_{scored}(ce_i * w), where w = mask_sum / K;
-        # multiplying by (N / mask_sum) * K recovers sum_{scored}(ce_i) and cancels bf16 rounding of (B*T)/K.
-        return batch_loss * (mask.size / mask_sum) * batch_tokens, batch_tokens
 
     def _save(self) -> None:
         """Save the current step through :meth:`_save_checkpoint` and fire ``on_save(step, path)``."""
