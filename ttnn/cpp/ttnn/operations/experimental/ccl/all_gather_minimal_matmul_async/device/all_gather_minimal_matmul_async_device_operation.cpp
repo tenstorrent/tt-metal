@@ -631,6 +631,7 @@ AllGatherMinimalMatmulAsyncOp::spec_return_value_t AllGatherMinimalMatmulAsyncOp
     // Create specs for output tensors
     // Layout: [activation_gather_intermediate, (optional: weight_gather_intermediate), chunks...]
     std::vector<tt::tt_metal::TensorSpec> output_specs;
+    TT_FATAL(chunks >= 1, "minimal_matmul requires chunks >= 1, got chunks={}", chunks);
     output_specs.reserve(chunks + 1 + (fsdp_fused ? 1 : 0));
 
     output_specs.push_back(tt::tt_metal::TensorSpec(
@@ -661,7 +662,6 @@ AllGatherMinimalMatmulAsyncOp::spec_return_value_t AllGatherMinimalMatmulAsyncOp
     }
 
     // Per-chunk widths: explicit when given, else the uniform N/chunks split.
-    TT_FATAL(attributes.chunks >= 1, "minimal_matmul requires chunks >= 1, got chunks={}", attributes.chunks);
     const auto chunk_sizes = resolve_chunk_sizes(attributes, N);
     for (uint32_t c = 0; c < chunk_sizes.size(); ++c) {
         const bool swiglu = attributes.swiglu_last_chunk && c + 1 == chunk_sizes.size();
