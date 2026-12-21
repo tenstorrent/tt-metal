@@ -441,7 +441,7 @@ void kernel_main() {
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_const, cb_const, cb_egr);
 
-    cb_wait_front(cb_const, NCONST);
+    cb_wait_front(cb_const, NCONST_EARLY);
     cb_wait_front(cb_colones, 1);
 
     // =====================================================================
@@ -585,6 +585,7 @@ void kernel_main() {
     // =====================================================================
     // Stage G — gradient assembly.  V-reduced terms accumulate in L1.
     // =====================================================================
+    cb_wait_front(cb_const, NCONST);  // NSTRICT and UT
     for (uint32_t p = 0; p < num_items; ++p) {
         constexpr uint32_t I_TINV = 0;
         constexpr uint32_t I_G = CtCt;

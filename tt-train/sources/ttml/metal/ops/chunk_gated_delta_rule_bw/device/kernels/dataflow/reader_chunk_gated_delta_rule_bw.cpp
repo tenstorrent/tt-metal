@@ -21,31 +21,28 @@
 // loops are NoC-issue bound, not instruction bound.
 #pragma GCC optimize("Os")
 
-// Five [C,C] mask blocks, a scale tile and a zero tile (the last tile), built once per core, then the column-of-ones
-// tile.  build_cc zero-fills each mask block over the NoC; the scale and zero tiles get the same fill here, then only
-// the non-zero lanes are written.
-void build_constant_tiles(uint32_t scale_bits) {
+// Each mask's ones in row r, as the column range [lo, hi).
+constexpr auto lower_ones = [](uint32_t r, uint32_t, uint32_t& lo, uint32_t& hi) { lo = 0, hi = r + 1; };     // c <= r
+constexpr auto strict_ones = [](uint32_t r, uint32_t, uint32_t& lo, uint32_t& hi) { lo = 0, hi = r; };        // c < r
+constexpr auto upper_ones = [](uint32_t r, uint32_t n, uint32_t& lo, uint32_t& hi) { lo = r, hi = n; };       // c >= r
+constexpr auto supper_ones = [](uint32_t r, uint32_t n, uint32_t& lo, uint32_t& hi) { lo = r + 1, hi = n; };  // c > r
+
+// The first cb_const block (the masks of stages P and S, then the scale and zero tiles), then the column-of-ones
+// tile.  build_cc zero-fills each mask block over the NoC; the single tiles get the same fill here, then only the
+// non-zero lanes are written.
+void build_early_constants(uint32_t scale_bits) {
     using chunk_gated_delta_rule_common::build_cc;
     constexpr uint32_t f32_tile = 32 * 32 * 4;
-    constexpr uint32_t nconst = NCONST;
-    static_assert(CST_SCALE + 1 == CST_ZERO && CST_ZERO + 1 == nconst, "scale then zero are the last cb_const tiles");
+    static_assert(CST_ZERO + 1 == NCONST_EARLY, "the zero tile ends the first cb_const block");
 
-    cb_reserve_back(cb_const, nconst);
+    cb_reserve_back(cb_const, NCONST_EARLY);
     const uint32_t cbase = get_write_ptr(cb_const);
-    fill_tile_zeros(cbase + CST_SCALE * f32_tile, 2 * f32_tile);
+    fill_tile_zeros(cbase + CST_SCALE * f32_tile, (NCONST_EARLY - CST_SCALE) * f32_tile);
     noc_async_read_barrier();
 
-    // Each mask's ones in row r, as the column range [lo, hi).
-    const auto lower = [](uint32_t r, uint32_t, uint32_t& lo, uint32_t& hi) { lo = 0, hi = r + 1; };     // c <= r
-    const auto strict = [](uint32_t r, uint32_t, uint32_t& lo, uint32_t& hi) { lo = 0, hi = r; };        // c < r
-    const auto upper = [](uint32_t r, uint32_t n, uint32_t& lo, uint32_t& hi) { lo = r, hi = n; };       // c >= r
-    const auto supper = [](uint32_t r, uint32_t n, uint32_t& lo, uint32_t& hi) { lo = r + 1, hi = n; };  // c > r
-    build_cc(cb_const, CST_LT, Ct, lower);
-    // NSTRICT carries -1 so both consumers of the strict mask (A and dA) come out already negated.
-    build_cc(cb_const, CST_NSTRICT, Ct, strict, FP32_NEG_ONE_BITS);
-    build_cc(cb_const, CST_UT, Ct, upper);
-    build_cc(cb_const, CST_SLT, Ct, strict);
-    build_cc(cb_const, CST_SUT, Ct, supper);
+    build_cc(cb_const, CST_LT, Ct, lower_ones);
+    build_cc(cb_const, CST_SLT, Ct, strict_ones);
+    build_cc(cb_const, CST_SUT, Ct, supper_ones);
 
     // Scale tile: column 0 only, consumed as a stride-0 COL-broadcast vector so the compute kernel
     // instantiates a single broadcast flavour.
@@ -55,10 +52,20 @@ void build_constant_tiles(uint32_t scale_bits) {
             p[get_tilized_idx(r, 0)] = scale_bits;
         }
     }
-    cb_push_back(cb_const, nconst);
+    cb_push_back(cb_const, NCONST_EARLY);
 
     // The row-sum matmul operand (X @ colones == rowsum); the compute kernel reads it for every k.
     generate_matmul_row_reduce_tile(cb_colones);
+}
+
+// The second cb_const block: the two masks only stage G reads.
+void build_late_constants() {
+    using chunk_gated_delta_rule_common::build_cc;
+    cb_reserve_back(cb_const, NCONST - NCONST_EARLY);
+    // NSTRICT carries -1 so both consumers of the strict mask (A and dA) come out already negated.
+    build_cc(cb_const, CST_NSTRICT - NCONST_EARLY, Ct, strict_ones, FP32_NEG_ONE_BITS);
+    build_cc(cb_const, CST_UT - NCONST_EARLY, Ct, upper_ones);
+    cb_push_back(cb_const, NCONST - NCONST_EARLY);
 }
 
 // Column gather for the [B,1,T,HV] gate tensors: head h is COLUMN h of page (b, t/32).  One
@@ -185,7 +192,7 @@ void kernel_main() {
     const auto vn_acc = TensorAccessor(vna, vn_addr, f32_tile);
     const auto a_acc = TensorAccessor(aa, a_addr, f32_tile);
 
-    build_constant_tiles(scale_bits);
+    build_early_constants(scale_bits);
 
     // ------------------------------------------------------------------
     // Stage P: one (bh, chunk) item per iteration.
@@ -220,6 +227,8 @@ void kernel_main() {
             read_do_block(do_acc, bh, b, tt0, h, vb);
         }
     }
+
+    build_late_constants();
 
     // ------------------------------------------------------------------
     // Barrier 1: per-(bh) group fan-in.  Every core issues ALL of its prep before ANY wait, which

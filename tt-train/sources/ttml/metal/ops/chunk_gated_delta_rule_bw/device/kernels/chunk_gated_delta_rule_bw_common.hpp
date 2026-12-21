@@ -99,15 +99,17 @@ constexpr uint32_t SC_DVNEW = kScratch.dvnew;
 constexpr uint32_t cb_dqk = DQK_F32 ? cb_egr : cb_gegr;
 constexpr uint32_t DQK_BLK = DQK_F32 ? MAXBLK : MAXBLK_G;
 
-// cb_const block offsets (tiles): kNumConstMasks [C,C] mask blocks, then the scale and zero tiles.
-constexpr uint32_t CST_LT = 0;          // lower-triangular ones, diagonal included
-constexpr uint32_t CST_NSTRICT = CtCt;  // -1 on the strictly-lower triangle
-constexpr uint32_t CST_UT = 2 * CtCt;   // upper-triangular ones, diagonal included
-constexpr uint32_t CST_SLT = 3 * CtCt;  // strictly-lower ones (the decay-span operand of L)
-constexpr uint32_t CST_SUT = 4 * CtCt;  // strictly-upper ones (exclusive reverse cumsum)
-static_assert(kNumConstMasks == 5, "cb_const mask layout above assumes five [C,C] mask blocks");
-constexpr uint32_t CST_SCALE = kNumConstMasks * CtCt;     // column 0 == scale (stride-0 COL vector)
-constexpr uint32_t CST_ZERO = kNumConstMasks * CtCt + 1;  // all zeros
+// cb_const block offsets (tiles).  The reader pushes two blocks: first the masks of stages P and S and the single
+// tiles, then the two masks only stage G reads, built after the reader has issued its stage-P loads.
+constexpr uint32_t CST_LT = 0;                // lower-triangular ones, diagonal included
+constexpr uint32_t CST_SLT = CtCt;            // strictly-lower ones (the decay-span operand of L)
+constexpr uint32_t CST_SUT = 2 * CtCt;        // strictly-upper ones (exclusive reverse cumsum)
+constexpr uint32_t CST_SCALE = 3 * CtCt;      // column 0 == scale (stride-0 COL vector)
+constexpr uint32_t CST_ZERO = CST_SCALE + 1;  // all zeros
+constexpr uint32_t NCONST_EARLY = CST_ZERO + 1;
+constexpr uint32_t CST_NSTRICT = NCONST_EARLY;    // -1 on the strictly-lower triangle
+constexpr uint32_t CST_UT = NCONST_EARLY + CtCt;  // upper-triangular ones, diagonal included
+static_assert(kNumConstMasks == 5 && CST_UT + CtCt == NCONST, "cb_const layout above assumes five [C,C] masks");
 
 // cb_veca: the per-item decay column list.  Exactly kNumVecASlots single-block pushes per item, all
 // popped at the end, so the fifo cycles back to its base and no block straddles the wrap point.
