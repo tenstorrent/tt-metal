@@ -53,6 +53,7 @@ Data Movement APIs
   noc_semaphore_set_multicast
   noc_semaphore_set_multicast_loopback_src
   noc_semaphore_inc
+  noc_semaphore_inc_multicast
   noc_semaphore_wait
   noc_semaphore_wait_min
 

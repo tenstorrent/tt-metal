@@ -2529,6 +2529,7 @@ FORCE_INLINE void noc_semaphore_inc(
  * | incr                       | The value to increment by                                                | uint32_t | Any uint32_t value                         | True     |
  * | num_dests                  | Number of destinations that the multicast source is targeting            | uint32_t | 0..(number of cores - 1)                   | True     |
  * | noc_id                     | Which NOC to use for the transaction                                     | uint8_t  | 0 to NUM_NOCS - 1                          | False    |
+ * | vc                         | Which VC to use for the transaction                                      | uint8_t  | Architecture-dependent (default NOC_MULTICAST_WRITE_VC)| False    |
  * | posted (template argument) | Whether the call is posted or nonposted (i.e. needs to be acked)         | bool     | true or false                              | False    |
  */
 // clang-format on
