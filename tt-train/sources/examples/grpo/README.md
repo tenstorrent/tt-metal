@@ -166,11 +166,14 @@ python3 eval_calc_gsm8k.py --models Qwen/Qwen3-1.7B-Base=base ichovpanTT/qwen3-1
 
 All runs start from the same 40-step SFT checkpoint. pass@1 on all 1,319 questions of each dataset, 16 samples per
 question, T 1.0, at most 1,024 tokens and 16 turns per sample. A sample is correct if the gold answer is the number in
-`<answer>`, or the last number of the text. The TT sampler uses top-k 32; the GPU reference (vLLM) uses no top-k.
+the last `<answer>`, or the last number outside the `<think>` blocks (tool calls and tool responses included). This is
+the method of the GSM8K eval without tools: the last-number fallback gives credit to a correct number in a wrong
+format, so the eval measures numeric accuracy, not the format. The training reward is stricter: it reads only the
+`<answer>` of the final turn. The TT sampler uses top-k 32; the GPU reference (vLLM) uses no top-k.
 
 ![pass@1 per checkpoint](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300/resolve/main/assets/pass1_vs_step.png)
 
-| Checkpoint | Calc-gsm8k test: TT, decoupled TIS | GPU reference | TT, PPO-IS seed 42 | TT, PPO-IS seed 43 | gsm-hard: TT, decoupled TIS | GPU reference | TT, PPO-IS seed 42 | TT, PPO-IS seed 43 |
+| Checkpoint | Calc-gsm8k test: TT, decoupled TIS | GPU reference | TT, PPO-IS seed 42 | TT, PPO-IS seed 43 | gsm-hard: TT, decoupled TIS\* | GPU reference | TT, PPO-IS seed 42\* | TT, PPO-IS seed 43\* |
 |---|---|---|---|---|---|---|---|---|
 | SFT | 39.6% | 39.6% | 39.4% | 39.4% | 22.5% | 22.8% | 22.6% | 22.6% |
 | GRPO step 50 | 57.9% | 51.3% | 48.6% | 49.0% | 36.2% | 30.7% | 27.4% | 28.6% |
@@ -179,6 +182,11 @@ question, T 1.0, at most 1,024 tokens and 16 turns per sample. A sample is corre
 | GRPO step 200 | 75.5% | 74.6% | 62.0% | 70.4% | 47.9% | 48.2% | 35.5% | 42.0% |
 | GRPO step 250 | 78.4% | 76.7% | 64.4% | 69.8% | 48.9% | 49.5% | 36.3% | 41.0% |
 | GRPO step 300 | **78.6%** | 76.7% | 68.5% | 69.0% | **48.6%** | 49.4% | 40.3% | 39.7% |
+
+\* The eval that made the TT gsm-hard numbers had a bug in the gold compare: it compared the answer and the gold as
+text, so 26 of the 1,319 golds (for example small numbers such as 0.000002) could never match. These numbers are not
+rerun.
+`eval_calc_gsm8k.py` now writes each answer in the 6-decimal form of the gold before it compares them.
 
 - TT, decoupled TIS: the async config with `importance_sampling: "decoupled-tis"`, seed 100, on 2 Blackhole p150b
   chips (1 trainer + 1 rollout). The step-300 checkpoint is
