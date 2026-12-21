@@ -505,9 +505,15 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
         std::vector<std::uint32_t> result_fp32;
         distributed::ReadShard(cq, result_fp32, dst_dram_buffer, zero_coord);
         ASSERT_EQ(result_fp32.size(), golden_fp32.size());
+        // The FPU multiplies the Tf32 source registers (10 explicit mantissa bits), so each operand loses below 2^-10
+        // of its value and the product below 2^-9, at every fidelity. HiFi3 also drops the phase that multiplies the
+        // two low 3-bit mantissa fields, below 2^-14 more; HiFi4 keeps it. A result held in a 16-bit Dest (7 explicit
+        // mantissa bits) misses these bounds, so the bfloat16 k_broadcast_rtol and the default atol are not used here.
+        const float fp32_rtol = 0x1p-9f + (test_config.math_fidelity == MathFidelity::HiFi3 ? 0x1p-14f : 0.0f);
+        constexpr float k_fp32_atol = 1e-10f;
         std::uint32_t mismatches = 0;
         for (std::size_t i = 0; i < golden_fp32.size(); i++) {
-            if (!is_close(std::bit_cast<float>(result_fp32[i]), golden_fp32[i], k_broadcast_rtol)) {
+            if (!is_close(std::bit_cast<float>(result_fp32[i]), golden_fp32[i], fp32_rtol, k_fp32_atol)) {
                 mismatches++;
             }
         }
