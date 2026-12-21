@@ -781,9 +781,10 @@ def test_resume_alignment_and_mixin_prefill_block_sizes_with_pair_shard(monkeypa
         pass
 
     dummy = _Dummy()
-    # Two layers: layer 0 sliding (128-token pages), layer 1 global pair-sharded (128-token device pages -> 256 logical).
-    attn0 = SimpleNamespace(n_local_kv_heads=1, config=SimpleNamespace(head_dim=256, num_key_value_heads=4))
-    attn1 = SimpleNamespace(n_local_kv_heads=1, config=SimpleNamespace(head_dim=512, num_key_value_heads=2))
+    # Two layers at TP=4: layer 0 sliding (128-token pages), layer 1 global pair-sharded (128-token device pages -> 256 logical).
+    mc = SimpleNamespace(tp=4)
+    attn0 = SimpleNamespace(mesh_config=mc, config=SimpleNamespace(head_dim=256, num_key_value_heads=4))
+    attn1 = SimpleNamespace(mesh_config=mc, config=SimpleNamespace(head_dim=512, num_key_value_heads=2))
     dummy.model = [
         SimpleNamespace(
             layers=[SimpleNamespace(self_attn=attn0), SimpleNamespace(self_attn=attn1)],

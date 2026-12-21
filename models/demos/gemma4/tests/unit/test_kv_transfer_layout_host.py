@@ -325,7 +325,11 @@ def test_modality_soft_tokens_restores_wrapped_boi_image_span():
 
     adapter = _make_adapter()
     cached_soft = torch.ones((256, 8), dtype=torch.bfloat16)
-    adapter._g4_mm_remember("img-hash-1", cached_soft)
+    hit_identity = (torch.tensor([1, 2, 3, 4, 5], dtype=torch.int32), 128)
+    miss_identity = (torch.tensor([9, 10, 11, 12, 13], dtype=torch.int32), 128)
+    hit_key = adapter._g4_mm_item_key(img, 31, 258, hit_identity)
+    assert hit_key is not None
+    adapter._g4_mm_remember(hit_key, cached_soft)
 
     # 1. Payload stripped (prefix hit), wrapped span crosses aligned_start=0 -> restores cached soft tokens.
     restored = adapter._g4_modality_soft_tokens(
@@ -339,7 +343,7 @@ def test_modality_soft_tokens_restores_wrapped_boi_image_span():
         window_end=400,
         aligned_start=0,
         computed=300,
-        identity=lambda _i, _off, _length: "img-hash-1",
+        identity=hit_identity,
         encode=lambda *_a: (_ for _ in ()).throw(AssertionError("should restore from cache, not encode")),
         companion_required=False,
     )
@@ -358,7 +362,7 @@ def test_modality_soft_tokens_restores_wrapped_boi_image_span():
             window_end=400,
             aligned_start=0,
             computed=300,
-            identity=lambda _i, _off, _length: "missing-hash",
+            identity=miss_identity,
             encode=lambda *_a: cached_soft,
             companion_required=False,
         )
@@ -375,7 +379,7 @@ def test_modality_soft_tokens_restores_wrapped_boi_image_span():
         window_end=400,
         aligned_start=0,
         computed=300,
-        identity=lambda _i, _off, _length: "missing-hash",
+        identity=miss_identity,
         encode=lambda *_a: cached_soft,
         companion_required=False,
     )
