@@ -18,7 +18,7 @@ from models.tt_dit.pipelines.minimax_h3.hyperflow_minimax_h3 import MARKER_KEY, 
 from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_turbo import (
     HYPERFLOW_HOST_PREFIXES,
-    LIGHTX2V_NUM_GRID_POINTS,
+    LIGHTX2V_NUM_FORWARDS,
     MiniMaxH3TurboPipeline,
 )
 from models.tt_dit.pipelines.minimax_h3.scheduler import shift_sigmas
@@ -87,9 +87,10 @@ def test_a_pipeline_at_other_shifts_is_refused(expect_error):
 def test_only_the_adapters_own_step_count_is_honoured(expect_error):
     contract = _contract()
     contract.assert_forwards(None)
-    contract.assert_forwards(9)
-    with expect_error(ValueError, "cannot be honoured"):
-        contract.assert_forwards(50)
+    contract.assert_forwards(8)
+    for steps in (9, 50):
+        with expect_error(ValueError, "cannot be honoured"):
+            contract.assert_forwards(steps)
 
 
 def test_task_and_partition_gates(expect_error):
@@ -123,7 +124,7 @@ def _pipeline(*, warming: bool, contract: MiniMaxH3HyperFlow | None) -> MiniMaxH
 
 def test_a_request_runs_the_adapters_grid_on_both_modalities():
     contract = _contract()
-    video, audio = _pipeline(warming=False, contract=contract)._build_schedulers(9)
+    video, audio = _pipeline(warming=False, contract=contract)._build_schedulers(8)
     assert torch.equal(video.sigmas, contract.modality_sigmas(VIDEO_SHIFT))
     assert torch.equal(audio.sigmas, contract.modality_sigmas(AUDIO_SHIFT))
     assert video.num_inference_steps == audio.num_inference_steps == 8
@@ -135,7 +136,7 @@ def test_a_request_at_another_step_count_is_refused(expect_error):
 
 
 def test_warmup_keeps_its_short_schedule():
-    video, _ = _pipeline(warming=True, contract=_contract())._build_schedulers(3)
+    video, _ = _pipeline(warming=True, contract=_contract())._build_schedulers(2)
     assert video.num_inference_steps == 2
 
 
@@ -144,7 +145,7 @@ def test_the_endpoint_of_a_step_is_the_next_steps_timestep(warming):
     """`r_i = 1 - sigma_{i+1}`, so the last step aims at a clean sample. Warmup gets endpoints too,
     so it compiles the same forward a request runs."""
     pipeline = _pipeline(warming=warming, contract=_contract())
-    video, audio = pipeline._build_schedulers(3 if warming else 9)
+    video, audio = pipeline._build_schedulers(2 if warming else 8)
     endpoints = pipeline._step_endpoints(video, audio)
     assert endpoints is not None
     for scheduler, endpoint in zip((video, audio), endpoints):
@@ -156,11 +157,11 @@ def test_the_endpoint_of_a_step_is_the_next_steps_timestep(warming):
 @pytest.mark.parametrize(
     ("contract", "passed", "forwarded"),
     [
-        (_contract(), None, len(GRID_8STEP)),
-        (_contract(), len(GRID_8STEP), len(GRID_8STEP)),
+        (_contract(), None, len(GRID_8STEP) - 1),
+        (_contract(), len(GRID_8STEP) - 1, len(GRID_8STEP) - 1),
         (_contract(), 50, 50),
-        (None, None, LIGHTX2V_NUM_GRID_POINTS),
-        (None, 9, 9),
+        (None, None, LIGHTX2V_NUM_FORWARDS),
+        (None, 8, 8),
     ],
     ids=["hyperflow-omitted", "hyperflow-own-grid", "hyperflow-other", "turbo-omitted", "turbo-explicit"],
 )
@@ -177,7 +178,7 @@ def test_an_omitted_step_count_defers_to_the_adapter(monkeypatch, contract, pass
 
 def test_a_turbo_adapter_stays_single_time():
     pipeline = _pipeline(warming=False, contract=None)
-    video, audio = pipeline._build_schedulers(5)
+    video, audio = pipeline._build_schedulers(4)
     assert video.num_inference_steps == 4
     assert pipeline._step_endpoints(video, audio) is None
 

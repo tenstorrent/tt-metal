@@ -10,9 +10,10 @@ silent-wrong-output bug if missed:
 1. ``t = 1 - sigma`` in ``[0, 1]``, and ``t = 1`` means *clean* -- the opposite
    direction from schedulers that expose ``timesteps = sigma * num_train_timesteps``.
 2. The velocity is data-ward, so ``x0 = x_t + sigma * v``. Note the ``+``.
-3. The sigma grid is ``linspace(1, 0, num_inference_steps)`` pushed through the
+3. The sigma grid is ``linspace(1, 0, num_inference_steps + 1)`` pushed through the
    exponential shift, terminal ``0`` included. So ``num_inference_steps`` counts
-   grid points and drives ``num_inference_steps - 1`` model evaluations.
+   forwards (model evaluations), as in sglang; the diffusers reference builds
+   ``num_inference_steps`` grid points and runs one fewer.
 
 ``eta = 0``, so despite the reference file being named "euler_ancestral" there is
 no ancestral noise term. A request runs two of these, one per modality:
@@ -22,6 +23,7 @@ no ancestral noise term. A request runs two of these, one per modality:
 from __future__ import annotations
 
 import torch
+from loguru import logger
 
 
 def shift_sigmas(sigmas: torch.Tensor, shift: float) -> torch.Tensor:
@@ -74,15 +76,17 @@ class MiniMaxH3Scheduler:
 
         An explicit ``sigmas`` is used verbatim -- no shift, no deduplication.
         """
+        requested = None
         if sigmas is None:
-            if num_inference_steps is None or num_inference_steps < 2:
+            if num_inference_steps is None or num_inference_steps < 1:
                 raise ValueError(
                     "set_timesteps requires either an explicit sigmas schedule or "
-                    f"num_inference_steps >= 2, got {num_inference_steps}"
+                    f"num_inference_steps >= 1, got {num_inference_steps}"
                 )
             # The rectified-flow sigma range is fixed at [1.0, 0.0], and the shift
             # maps 0 to exactly 0 so the terminal point survives it.
-            base = torch.linspace(1.0, 0.0, int(num_inference_steps), dtype=torch.float32)
+            requested = int(num_inference_steps)
+            base = torch.linspace(1.0, 0.0, requested + 1, dtype=torch.float32)
             # The shift compresses the grid near sigma = 1; collapse the float32
             # collisions that creates rather than stepping with ratio == 1.
             sigmas = torch.unique_consecutive(shift_sigmas(base, self._shift))
@@ -94,6 +98,11 @@ class MiniMaxH3Scheduler:
         self.sigmas = sigmas.to(device=device)
         self.timesteps = (1.0 - sigmas[:-1]).to(device=device)
         self.num_inference_steps = int(self.timesteps.numel())
+        if requested is not None and self.num_inference_steps != requested:
+            logger.warning(
+                f"MiniMaxH3Scheduler: requested {requested} steps, but shift {self._shift} collapsed "
+                f"the grid to {self.num_inference_steps} forwards"
+            )
         self._step_index = None
         self._begin_index = None
 

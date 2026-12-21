@@ -85,7 +85,7 @@ def test_pdd_ref2va_end_to_end(attention, num_frames, height, width, mesh_device
         task="ref2va",
         pdd_export_dir=export,
     )
-    steps = pipeline.pdd.num_forwards + 1
+    steps = pipeline.pdd.num_forwards
     kwargs = dict(references=[_reference()], num_frames=num_frames, height=height, width=width, seed=SEED)
 
     # The schedule is fixed by the export, so the compile pass runs the real step count.

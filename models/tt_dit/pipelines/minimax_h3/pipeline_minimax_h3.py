@@ -3044,12 +3044,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self._force_bucket = rung
         else:
             self._force_pad_to = rung
-        # Two points are one forward. DBCache computes the forwards that fill its forecaster and caches one more, as
-        # `_dbcache_request_config` forces; a grid has one more point than forwards.
+        # One forward compiles the denoise programs. DBCache computes the forwards that fill its forecaster and caches
+        # one more, as `_dbcache_request_config` forces.
         if self.dbcache_config is None:
-            num_inference_steps = 2
+            num_inference_steps = 1
         else:
-            num_inference_steps = ResidualForecaster.steps_to_fill(self.dbcache_config.taylorseer_order) + 2
+            num_inference_steps = ResidualForecaster.steps_to_fill(self.dbcache_config.taylorseer_order) + 1
         try:
             self(prompt, num_inference_steps=num_inference_steps, **generation_kwargs)
         finally:

@@ -226,9 +226,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
 
     def contract(self, num_forwards: int) -> MiniMaxH3HyperFlow:
         if num_forwards not in FLASH_SIGMA_GRIDS:
-            raise ValueError(
-                f"num_inference_steps must be one of {[n + 1 for n in sorted(FLASH_SIGMA_GRIDS)]}, got {num_forwards + 1}"
-            )
+            raise ValueError(f"num_inference_steps must be one of {sorted(FLASH_SIGMA_GRIDS)}, got {num_forwards}")
         return MiniMaxH3HyperFlow(
             version="flash",
             gate=self.flash_layout.gate,
@@ -239,7 +237,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
 
     def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
         if num_inference_steps is None:
-            num_inference_steps = FLASH_DEFAULT_FORWARDS + 1
+            num_inference_steps = FLASH_DEFAULT_FORWARDS
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     def _read_config(self, subfolder: str) -> dict:
@@ -288,7 +286,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
         if self._warming:
             return super()._build_schedulers(num_inference_steps)
-        contract = self.contract(int(num_inference_steps) - 1)
+        contract = self.contract(int(num_inference_steps))
         scheduler = MiniMaxH3Scheduler(shift=self.video_shift)
         audio_scheduler = MiniMaxH3Scheduler(shift=self.audio_shift)
         scheduler.set_timesteps(sigmas=contract.modality_sigmas(self.video_shift))

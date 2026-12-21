@@ -103,7 +103,7 @@ def test_t2va_performance(mesh_device, reset_seeds, aspect_ratio, duration_s):
     expected_frames = align_num_frames(NUM_FRAMES)
     assert_generation_ok(output, expected_frames)
 
-    num_forwards = NUM_INFERENCE_STEPS - 1
+    num_forwards = NUM_INFERENCE_STEPS
     log_pipeline_perf(
         benchmark_profiler,
         label="t2va",
@@ -146,8 +146,9 @@ REF2VA_DURATION_S = REF2VA_DURATIONS_S[0]  # the REPL's default duration
 # - The Wormhole preset is non-coresident, so the pipeline drops tracing anyway.
 # - Bucketing binds the whole ladder up front; the largest bucket OOMs on Wormhole's 12 GB chips. TODO: Fix
 # The dynamic-length path (MINIMAX_H3_DYNAMIC_LENGTH=1) takes neither flag.
+# MINIMAX_H3_TRACE_DENOISE=0 keeps the buckets but denoises eagerly (DBCache needs an eager denoise).
 REF2VA_SERVING_FLAGS = (
-    dict(trace_denoise=True, bucket_denoise=True)
+    dict(trace_denoise=os.environ.get("MINIMAX_H3_TRACE_DENOISE") != "0", bucket_denoise=True)
     if is_blackhole() and os.environ.get("MINIMAX_H3_DYNAMIC_LENGTH") != "1"
     else {}
 )
@@ -268,7 +269,7 @@ def test_ref2va_performance(mesh_device, reset_seeds, duration_s, ref_set):
     expected_frames = align_num_frames(NUM_FRAMES)
     assert_generation_ok(output, expected_frames)
 
-    num_forwards = NUM_INFERENCE_STEPS - 1
+    num_forwards = NUM_INFERENCE_STEPS
     log_pipeline_perf(
         benchmark_profiler,
         label="ref2va",

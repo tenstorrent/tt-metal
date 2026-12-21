@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only gate for the MiniMax-H3 rectified-flow Euler scheduler: t = 1 - sigma (1 is clean),
-x0 = x_t + sigma*v (a plus), and a sigma grid whose terminal 0 counts toward the step count.
-Golden digests come from a run verified bit-exact against the minimax-h3 diffusers branch."""
+x0 = x_t + sigma*v (a plus), and N requested steps run N forwards over N + 1 sigmas, as in sglang.
+Golden digests pin the N + 1 sigma grid that `test_requested_steps_are_forwards_as_in_sglang` checks
+against sglang's formula; when the minimax-h3 diffusers branch is installed, `test_matches_diffusers_reference`
+also compares it to diffusers at 51 grid points (diffusers counts grid points, one more than forwards)."""
 
 import hashlib
 from types import SimpleNamespace
@@ -23,10 +25,10 @@ from ....pipelines.minimax_h3.weights_minimax_h3 import (
     resolve_vsa_config,
 )
 
-# shift -> (num sigmas, model evaluations, sha256[:16] of sigmas) at 50 grid points
+# shift -> (num sigmas, model evaluations, sha256[:16] of sigmas) at 50 steps
 GOLDEN = {
-    12.0: (50, 49, "a7deafcaa754cc05"),
-    3.0: (50, 49, "2e303820aa08a609"),
+    12.0: (51, 50, "9f5aed90908ca157"),
+    3.0: (51, 50, "acef7cee872f06e6"),
 }
 
 VIDEO_SHIFT = 12.0
@@ -61,6 +63,23 @@ def test_sigma_grid_conventions(shift):
     assert torch.equal(scheduler.timesteps, 1.0 - sigmas[:-1])
     assert bool((scheduler.timesteps[1:] > scheduler.timesteps[:-1]).all())
     assert scheduler.timesteps[0].item() == 0.0
+
+
+def _sglang_time_shift_sigmas(num_steps: int, shift: float) -> torch.Tensor:
+    """sglang's `minimax_h3_time_shift_sigmas` (`time_request.py`): N + 1 endpoints for N forwards."""
+    sigmas = torch.linspace(1.0, 0.0, num_steps + 1, dtype=torch.float32)
+    return shift * sigmas / (1 + (shift - 1) * sigmas)
+
+
+@pytest.mark.parametrize("shift", [VIDEO_SHIFT, AUDIO_SHIFT])
+@pytest.mark.parametrize("num_steps", [1, 2, 10, 50])
+def test_requested_steps_are_forwards_as_in_sglang(shift, num_steps):
+    scheduler = MiniMaxH3Scheduler(shift=shift)
+    scheduler.set_timesteps(num_steps)
+
+    assert scheduler.timesteps.numel() == num_steps
+    assert scheduler.num_inference_steps == num_steps
+    assert torch.equal(scheduler.sigmas, _sglang_time_shift_sigmas(num_steps, shift))
 
 
 def test_video_and_audio_schedules_differ():
@@ -121,7 +140,8 @@ def test_matches_diffusers_reference():
         ours = MiniMaxH3Scheduler(shift=shift)
         theirs = reference.MiniMaxH3Scheduler(shift=shift)
         ours.set_timesteps(50)
-        theirs.set_timesteps(50)
+        # diffusers counts grid points: 51 points are our 50 forwards.
+        theirs.set_timesteps(51)
         assert torch.equal(ours.sigmas, theirs.sigmas)
         assert torch.equal(ours.timesteps, theirs.timesteps)
 
@@ -138,7 +158,7 @@ def test_matches_diffusers_reference():
 def test_fasth3_grid_is_the_shifted_dmd_ladder():
     """FastVideo's [999, 749, 500, 250] / 1000 plus the terminal 0, shifted per modality."""
     stub = SimpleNamespace(_warming=False, video_shift=VIDEO_SHIFT, audio_shift=AUDIO_SHIFT)
-    video, audio = MiniMaxH3FastPipeline._build_schedulers(stub, 5)
+    video, audio = MiniMaxH3FastPipeline._build_schedulers(stub, 4)
 
     expected_video = torch.tensor([11.988 / 11.989, 8.988 / 9.239, 12 / 13, 0.8, 0.0])
     torch.testing.assert_close(video.sigmas, expected_video, rtol=0, atol=1e-6)

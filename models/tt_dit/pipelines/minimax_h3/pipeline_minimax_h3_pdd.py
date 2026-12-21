@@ -87,9 +87,9 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
         return ("text_encoder", "vae", "audio_vae")
 
     def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
-        """`num_inference_steps` counts sigma grid points and defaults to the export's forwards + 1."""
+        """`num_inference_steps` counts forwards and defaults to the export's."""
         if num_inference_steps is None:
-            num_inference_steps = self.pdd.num_forwards + 1
+            num_inference_steps = self.pdd.num_forwards
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     # ------------------------------------------------------------------ weights
@@ -152,10 +152,9 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
         if self._warming:
             return super()._build_schedulers(num_inference_steps)
-        if num_inference_steps != self.pdd.num_forwards + 1:
+        if num_inference_steps != self.pdd.num_forwards:
             raise ValueError(
-                f"the export samples {self.pdd.num_forwards} forwards (num_inference_steps "
-                f"{self.pdd.num_forwards + 1}), got num_inference_steps {num_inference_steps}"
+                f"the export samples {self.pdd.num_forwards} forwards, got num_inference_steps {num_inference_steps}"
             )
         scheduler = MiniMaxH3Scheduler(shift=self.video_shift)
         audio_scheduler = MiniMaxH3Scheduler(shift=self.audio_shift)

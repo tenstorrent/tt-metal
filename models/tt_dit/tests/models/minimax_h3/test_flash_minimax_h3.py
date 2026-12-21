@@ -196,7 +196,7 @@ def _flash_namespace():
 @pytest.mark.parametrize("num_forwards", sorted(FLASH_SIGMA_GRIDS))
 def test_flash_schedule_matches_reference(num_forwards):
     ns = _flash_namespace()
-    scheduler, audio_scheduler = MiniMaxH3FlashPipeline._build_schedulers(ns, num_forwards + 1)
+    scheduler, audio_scheduler = MiniMaxH3FlashPipeline._build_schedulers(ns, num_forwards)
     grid = torch.tensor(FLASH_SIGMA_GRIDS[num_forwards], dtype=torch.float32)
     for sched, shift in ((scheduler, VIDEO_SHIFT), (audio_scheduler, AUDIO_SHIFT)):
         expected = shift * grid / (1.0 + (shift - 1.0) * grid)
@@ -212,7 +212,7 @@ def test_flash_schedule_matches_reference(num_forwards):
 
 def test_flash_refuses_other_step_counts(expect_error):
     ns = _flash_namespace()
-    with expect_error(ValueError, r"num_inference_steps must be one of \[7\], got 51"):
+    with expect_error(ValueError, r"num_inference_steps must be one of \[6\], got 51"):
         MiniMaxH3FlashPipeline._build_schedulers(ns, 51)
 
 

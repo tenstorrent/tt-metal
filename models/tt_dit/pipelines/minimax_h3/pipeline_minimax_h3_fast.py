@@ -25,13 +25,13 @@ from .scheduler import MiniMaxH3Scheduler, shift_sigmas
 from .weights_minimax_h3 import resolve_vsa_config
 
 FASTH3_BASE_LADDER = (0.999, 0.749, 0.5, 0.25, 0.0)
-FASTH3_NUM_GRID_POINTS = len(FASTH3_BASE_LADDER)
+FASTH3_NUM_FORWARDS = len(FASTH3_BASE_LADDER) - 1
 #: The VSA sparsity the student was trained at.
 FASTH3_VSA_SPARSITY = 0.9
 
 
 class MiniMaxH3FastPipeline(MiniMaxH3TurboPipeline):
-    """`MiniMaxH3TurboPipeline` on the FastH3 sigma ladder; `num_inference_steps` is fixed at 5."""
+    """`MiniMaxH3TurboPipeline` on the FastH3 sigma ladder; `num_inference_steps` is fixed at 4."""
 
     def __init__(self, *, vsa_config: MiniMaxH3VSAConfig | None = None, **kwargs) -> None:
         if vsa_config is None:
@@ -53,11 +53,11 @@ class MiniMaxH3FastPipeline(MiniMaxH3TurboPipeline):
         if (kwargs.get("image") is not None or kwargs.get("last_image") is not None) and not self._warming:
             raise ValueError("FastH3 was distilled for text-to-video+audio only; it takes no image or last_image")
         if num_inference_steps is None:
-            num_inference_steps = FASTH3_NUM_GRID_POINTS
-        # Warmup's forced generations run 2 grid points on the base grid; they only compile.
-        if num_inference_steps != FASTH3_NUM_GRID_POINTS and not self._warming:
+            num_inference_steps = FASTH3_NUM_FORWARDS
+        # Warmup's forced generations run their own short base grid; they only compile.
+        if num_inference_steps != FASTH3_NUM_FORWARDS and not self._warming:
             raise ValueError(
-                f"FastH3 was distilled for {FASTH3_NUM_GRID_POINTS} grid points, got num_inference_steps={num_inference_steps}"
+                f"FastH3 was distilled for {FASTH3_NUM_FORWARDS} forwards, got num_inference_steps={num_inference_steps}"
             )
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
@@ -72,4 +72,4 @@ class MiniMaxH3FastPipeline(MiniMaxH3TurboPipeline):
         return scheduler, audio_scheduler
 
 
-__all__ = ["FASTH3_BASE_LADDER", "FASTH3_NUM_GRID_POINTS", "FASTH3_VSA_SPARSITY", "MiniMaxH3FastPipeline"]
+__all__ = ["FASTH3_BASE_LADDER", "FASTH3_NUM_FORWARDS", "FASTH3_VSA_SPARSITY", "MiniMaxH3FastPipeline"]

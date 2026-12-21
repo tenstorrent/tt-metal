@@ -128,10 +128,10 @@ class MiniMaxH3HyperFlow:
 
     def assert_forwards(self, num_inference_steps: int | None) -> None:
         """Refuse a caller-supplied step count that is not the adapter's own; ``None`` defers to it."""
-        if num_inference_steps is not None and int(num_inference_steps) != self.num_grid_points:
+        if num_inference_steps is not None and int(num_inference_steps) != self.num_forwards:
             msg = (
-                f"this adapter samples a fixed {self.num_grid_points}-point grid "
-                f"({self.num_forwards} forwards); num_inference_steps={num_inference_steps} cannot be honoured"
+                f"this adapter runs a fixed {self.num_forwards} forwards ({self.num_grid_points}-point grid); "
+                f"num_inference_steps={num_inference_steps} cannot be honoured"
             )
             raise ValueError(msg)
 

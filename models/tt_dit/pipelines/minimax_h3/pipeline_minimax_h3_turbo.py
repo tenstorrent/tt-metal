@@ -11,8 +11,8 @@ Those three travel together here rather than as switches on the base class.
 The adapter is merged on host in float32 and rounded to bfloat16 stochastically: its deltas are mostly
 below half a bfloat16 ulp of the weights, so a round-to-nearest merge would drop them.
 
-A Turbo file publishes no sampling contract in its header. `num_inference_steps` counts sigma grid
-points and defaults to 5, the published 4-forward adapters; an 8-forward one runs at 9. The shifts
+A Turbo file publishes no sampling contract in its header. `num_inference_steps` counts forwards and
+defaults to 4, the published 4-forward adapters; an 8-forward one runs at 8. The shifts
 default by task to the published 768p working points (`LIGHTX2V_SHIFTS`): video 6 for t2va/fl2va, the
 checkpoint's 12 for ref2va, audio 3. A wrong shift is a valid schedule over the wrong grid, so an adapter
 distilled elsewhere (the 544p FL2VA file, at video shift 12) needs `video_shift` or
@@ -46,10 +46,10 @@ from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .scheduler import MiniMaxH3Scheduler
 from .weights_minimax_h3 import LORA_PATH_ENV, resolve_adapter_settings
 
-#: Forward counts the published adapters were distilled for; `num_inference_steps` is one more.
+#: Forward counts the published adapters were distilled for.
 TURBO_NUM_FORWARDS = (4, 8)
-#: The published lightx2v adapters' grid: 4 forwards plus the terminal sigma.
-LIGHTX2V_NUM_GRID_POINTS = 5
+#: The published lightx2v adapters' forward count.
+LIGHTX2V_NUM_FORWARDS = 4
 #: (video, audio) shift per task of the published 768p lightx2v adapters.
 LIGHTX2V_SHIFTS = {"t2va": (6.0, 3.0), "ref2va": (VIDEO_SHIFT, AUDIO_SHIFT)}
 
@@ -164,10 +164,10 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         )
 
     def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
-        """`num_inference_steps=None` takes a HyperFlow adapter's own grid; a plain Turbo adapter
-        publishes none, so it runs the published adapters' `LIGHTX2V_NUM_GRID_POINTS`."""
+        """`num_inference_steps` counts forwards. `None` takes a HyperFlow adapter's own count; a plain Turbo
+        adapter publishes none, so it runs the published adapters' `LIGHTX2V_NUM_FORWARDS`."""
         if num_inference_steps is None:
-            num_inference_steps = LIGHTX2V_NUM_GRID_POINTS if self.hyperflow is None else self.hyperflow.num_grid_points
+            num_inference_steps = LIGHTX2V_NUM_FORWARDS if self.hyperflow is None else self.hyperflow.num_forwards
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     def _dit_weight_mode(self) -> str:
@@ -320,7 +320,7 @@ class MiniMaxH3HyperFlowPipeline(MiniMaxH3TurboPipeline):
 
 __all__ = [
     "HYPERFLOW_HOST_PREFIXES",
-    "LIGHTX2V_NUM_GRID_POINTS",
+    "LIGHTX2V_NUM_FORWARDS",
     "LIGHTX2V_SHIFTS",
     "TURBO_NUM_FORWARDS",
     "MiniMaxH3HyperFlowPipeline",

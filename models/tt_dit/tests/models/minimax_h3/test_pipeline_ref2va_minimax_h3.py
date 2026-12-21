@@ -211,7 +211,7 @@ def test_ref2va_end_to_end(case, mesh_device, reset_seeds):
     # Artifacts before the checks, so a failing check still leaves frames to inspect.
     paths = _write(output, f"ref2va_{case}")
 
-    num_forwards = STEPS - 1
+    num_forwards = STEPS
     log_pipeline_perf(
         benchmark_profiler,
         label=f"ref2va[{case}]",

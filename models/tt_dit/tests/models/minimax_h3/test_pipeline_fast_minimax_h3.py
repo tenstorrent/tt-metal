@@ -29,7 +29,7 @@ from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS, resolve_canvas_size
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT
 from ....pipelines.minimax_h3.pipeline_minimax_h3_fast import (
     FASTH3_BASE_LADDER,
-    FASTH3_NUM_GRID_POINTS,
+    FASTH3_NUM_FORWARDS,
     MiniMaxH3FastPipeline,
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3_pdd import MiniMaxH3PDDPipeline
@@ -122,13 +122,13 @@ def test_fast_end_to_end(mesh_device, reset_seeds, duration_s, dynamic_length):
             FASTH3_GATES,
         )
 
-    video_scheduler, audio_scheduler = pipeline._build_schedulers(FASTH3_NUM_GRID_POINTS)
+    video_scheduler, audio_scheduler = pipeline._build_schedulers(FASTH3_NUM_FORWARDS)
     ladder = torch.tensor(FASTH3_BASE_LADDER, dtype=torch.float32)
     assert torch.equal(video_scheduler.sigmas, shift_sigmas(ladder, VIDEO_SHIFT))
     assert torch.equal(audio_scheduler.sigmas, shift_sigmas(ladder, AUDIO_SHIFT))
 
     # Construction warms only the 5 s rung; warm this duration so compiles stay out of the measurement.
-    # `run_warm_generation` is not used: its compile pass runs 3 grid points, which FastH3 refuses.
+    # `run_warm_generation` is not used: its compile pass runs 3 steps, which FastH3 refuses.
     with pipeline.quiet():
         pipeline(PROMPT, **request)
 
@@ -143,12 +143,12 @@ def test_fast_end_to_end(mesh_device, reset_seeds, duration_s, dynamic_length):
         profiler,
         label="t2va-fasth3-vsa",
         pipeline=pipeline,
-        num_forwards=FASTH3_NUM_GRID_POINTS - 1,
+        num_forwards=FASTH3_NUM_FORWARDS,
         width=WIDTH,
         height=HEIGHT,
         num_frames=num_frames,
         fps=MINIMAX_H3_FPS,
-        num_inference_steps=FASTH3_NUM_GRID_POINTS,
+        num_inference_steps=FASTH3_NUM_FORWARDS,
         extra_lines=(f"adapter {Path(lora_path).name}", f"VSA sparsity {pipeline.vsa_config.sparsity}"),
     )
     # After the perf report, which reads the pipeline's last request.
@@ -178,7 +178,7 @@ def test_fast_end_to_end(mesh_device, reset_seeds, duration_s, dynamic_length):
         pipeline,
         default_aspect_ratio=(16, 9),
         default_duration_s=duration_s,
-        num_inference_steps=FASTH3_NUM_GRID_POINTS,
+        num_inference_steps=FASTH3_NUM_FORWARDS,
         seed=SEED,
         default_prompt=PROMPT,
     )
@@ -207,7 +207,7 @@ def test_fast_omni_end_to_end(mesh_device, reset_seeds, duration_s, ref_set, dyn
         pdd_export_dir=export,
         dynamic_length=dynamic_length,
     )
-    steps = pipeline.pdd.num_forwards + 1
+    steps = pipeline.pdd.num_forwards
     request = dict(references=references, num_frames=num_frames, height=height, width=width, seed=SEED)
 
     with pipeline.quiet():

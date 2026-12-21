@@ -227,7 +227,7 @@ Set `HF_TOKEN` for higher rate limits and faster downloads, and `HF_HOME` to mov
 ## Running `t2va` end to end
 
 One command, prompt in and an mp4 with a soundtrack out, at the production working point
-(1344x768, 124 frames @ 24 fps, 50 scheduler steps -> 49 forwards):
+(1344x768, 124 frames @ 24 fps, 50 steps = 50 forwards):
 
 ```bash
 export MINIMAX_H3_MODEL_PATH=/path/to/MiniMax-H3-diffusers   # or TT_DIT_ALLOW_HF_DOWNLOAD=1
@@ -589,14 +589,15 @@ conditioner fidelity rather than output quality.
 
 ## Distilled adapters
 
-Each adapter pipeline defaults what its student was distilled at, so a caller passes only the adapter:
+Each adapter pipeline defaults what its student was distilled at, so a caller passes only the adapter.
+`num_inference_steps` counts forwards, as in the base pipeline:
 
 | pipeline | adapter | steps (`num_inference_steps=None`) | shifts (video / audio) | attention |
 |---|---|---|---|---|
-| `MiniMaxH3TurboPipeline` | lightx2v Turbo | 5 (4 forwards) | 6 / 3 for t2va and fl2va, 12 / 3 for ref2va | dense |
-| `MiniMaxH3HyperFlowPipeline` | HyperFlow (refuses a file without its header) | the header's grid | 12 / 3, asserted by the header | dense |
-| `MiniMaxH3FastPipeline` | FastH3, t2va only | 5 (the DMD ladder) | 12 / 3 | VSA at 0.9 |
-| `MiniMaxH3PDDPipeline` | FastH3-Omni PDD export, ref2va only | the export's forwards + 1 | the export's | VSA at the export's sparsity |
+| `MiniMaxH3TurboPipeline` | lightx2v Turbo | 4 | 6 / 3 for t2va and fl2va, 12 / 3 for ref2va | dense |
+| `MiniMaxH3HyperFlowPipeline` | HyperFlow (refuses a file without its header) | the header's grid (its forwards) | 12 / 3, asserted by the header | dense |
+| `MiniMaxH3FastPipeline` | FastH3, t2va only | 4 (the DMD ladder) | 12 / 3 | VSA at 0.9 |
+| `MiniMaxH3PDDPipeline` | FastH3-Omni PDD export, ref2va only | the export's forwards | the export's | VSA at the export's sparsity |
 
 | env | effect |
 |---|---|

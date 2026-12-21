@@ -69,11 +69,11 @@ DURATIONS_S = (5, 10, 15)
 SEED = 0
 PROMPT = CALIBRATED_FOX_PROMPT
 
-# `num_inference_steps` counts grid points (NFE + terminal sigma). Only 4 and 8 were distilled.
+# `num_inference_steps` counts forwards. Only 4 and 8 were distilled.
 NUM_FORWARDS = int(os.environ.get("MINIMAX_H3_TURBO_NFE", 4))
 if NUM_FORWARDS not in TURBO_NUM_FORWARDS:
     raise ValueError(f"MINIMAX_H3_TURBO_NFE must be one of {TURBO_NUM_FORWARDS}, got {NUM_FORWARDS}")
-NUM_INFERENCE_STEPS = NUM_FORWARDS + 1
+NUM_INFERENCE_STEPS = NUM_FORWARDS
 
 # ref2va loads `transformer_ref/`; only an adapter that lists it (HyperFlow) may bind there.
 TASK = os.environ.get("MINIMAX_H3_TURBO_TASK", "fl2va")

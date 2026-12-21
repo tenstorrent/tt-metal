@@ -176,7 +176,7 @@ def test_fl2va_end_to_end(mesh_device, reset_seeds):
         benchmark_profiler,
         label="fl2va",
         pipeline=pipeline,
-        num_forwards=NUM_INFERENCE_STEPS - 1,
+        num_forwards=NUM_INFERENCE_STEPS,
         width=WIDTH,
         height=HEIGHT,
         num_frames=expected_frames,

@@ -539,12 +539,12 @@ def test_t2va_dynamic_length_dbcache(mesh_device, reset_seeds):
     pipeline.dbcache_config = DEFAULT_DBCACHE.replace(residual_diff_threshold=1.0, max_warmup_steps=filled)
     pipeline._warming = True
     try:
-        # As `_run_forced` runs it: `filled` computed forwards and one cached, one grid point more than forwards.
-        pipeline(PROMPT, num_inference_steps=filled + 2, **request)
+        # As `_run_forced` runs it: `filled` computed forwards and one cached.
+        pipeline(PROMPT, num_inference_steps=filled + 1, **request)
     finally:
         pipeline._warming = False
     assert pipeline.last_cached_steps == [filled]
-    output = pipeline(PROMPT, num_inference_steps=filled + 3, **request)
+    output = pipeline(PROMPT, num_inference_steps=filled + 2, **request)
     logger.info(f"cached steps {pipeline.last_cached_steps}")
     assert pipeline.last_cached_steps, "no step was cached"
     assert_generation_ok(output, align_num_frames(request["num_frames"]))
