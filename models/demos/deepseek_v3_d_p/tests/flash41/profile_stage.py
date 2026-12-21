@@ -121,7 +121,7 @@ class Timeline:
         hook(ttnn.experimental, "topk_large_indices", "topk")
         for op in ("stage_flash_history", "compose_flash_indices", "mhc_pre_mix", "mhc_post_mix", "mhc_split_sinkhorn"):
             hook(ttnn.experimental.deepseek_prefill, op, op)
-        hook(residual.TtMHCWrap, "project", "mix projection")
+        hook(residual.TtMHCWrap, "hc_mixes", "mix projection")
         hook(shared_experts, "_exchange", "exchange")
         hook(serving.ServedCache, "window", "snapshot")
         hook(serving.ServedCache, "history", "publish")
