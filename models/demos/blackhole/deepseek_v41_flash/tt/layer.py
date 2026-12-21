@@ -373,6 +373,18 @@ class DSV41Layer:
                 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import front_l1_outputs
 
                 _ffn_outs = front_l1_outputs(self.mesh_device, int(xp.shape[0]), int(xp.shape[3]), True)
+                if (
+                    os.environ.get("DSV41_RFL_OVLRPFS", "0") == "1"
+                    and _ovl[1] is not None
+                    and _ovl[1].get("standalone")
+                ):
+                    # DSV41_RFL_OVLRPFS (default off): the standalone router (DSV41_FZTAIL_RPFS, T 9..16) takes its prefetched
+                    # weights only with outputs allocated ahead (as the non-OVL branch below does); without them the hosted
+                    # router job was released unread and the router read DRAM (t5_b16k3: _dspo 26.4 -> 34.2 us)
+                    from models.demos.blackhole.deepseek_v41_flash.tt import router_mm as _RM
+
+                    _g = self.moe.gate
+                    _g._fzt_outs = _RM.router_outputs(self.mesh_device, T, _g.k)
                 _OVL.post(self.mesh_device, _ovl)
             else:
                 _ovl = None
