@@ -95,7 +95,7 @@ After the run completes, three artifacts are available for analysis:
 
 A failing ``LLK_ASSERT`` executes ``ebreak`` on a TRISC, which silently hangs that core. The host
 keeps waiting on a command-queue completion that will never arrive. The script wires up
-five environment variables that turn this otherwise-mysterious hang into a precise,
+five environment variables (it also exports ``TT_METAL_DEVICE_PRINT=1``, which nothing reads) that turn this otherwise-mysterious hang into a precise,
 self-triaged failure:
 
 .. list-table::
