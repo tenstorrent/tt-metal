@@ -19,6 +19,12 @@ Download the Panoptic-DeepLab CityScapes weights file:
 
 Place the downloaded `model_final_bd324a.pkl` file in `models/experimental/panoptic_deeplab/weights/`
 
+### Add Input Images
+
+The demo needs at least one image in `models/experimental/panoptic_deeplab/images/`, which is not in the
+repository. Copy in any street-scene images (the model is trained on Cityscapes, at 1024x512). CI downloads its
+images from the `vision-models/panoptic_deeplab/images` model cache instead.
+
 ## How to Run
 
 The model supports both optimized 20-core (5x4 grid) and all-core (11x10 grid) configurations:
