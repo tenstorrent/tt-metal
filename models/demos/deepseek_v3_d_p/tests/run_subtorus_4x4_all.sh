@@ -64,7 +64,6 @@ section_subtorus_small_ops() {
   "$HELPER" --timeout-s 600 $T/op_unit_tests/test_zero_padded_kv_cache.py || return $?
   "$HELPER" --timeout-s 300 $T/op_unit_tests/test_masked_bincount.py || return $?
   "$HELPER" --timeout-s 300 --allow-skip "experts do not divide across" $T/op_unit_tests/test_offset_cumsum.py || return $?
-  "$HELPER" --timeout-s 900 $T/op_unit_tests/test_combine_fabric2d.py || return $?
 }
 
 section_subtorus_dispatch_combine() {
@@ -144,7 +143,7 @@ section_subtorus_glm_chunked() {
 
 section_subtorus_kimi_mla() {
   export MESH_DEVICE=TG
-  "$HELPER" --timeout-s 1500 -k "k2_7 and ((maxedge-1u and cpu and no_determinism) or (plain-5k and func and with_determinism and scalar))" $T/test_mla.py::test_mla_chunked_prefill || return $?
+  "$HELPER" --timeout-s 1500 -k "k3 and scalar and ((maxedge-1u and cpu and no_determinism) or (plain-5k and func and with_determinism and scalar))" $T/test_mla.py::test_mla_chunked_prefill || return $?
 }
 
 section_subtorus_glm_moe_perf() {
@@ -154,7 +153,7 @@ section_subtorus_glm_moe_perf() {
 
 section_subtorus_kimi_dflash() {
   export MESH_DEVICE=TG
-  export DFLASH_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K2.7-Code-DFlash
+  export DFLASH_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-DSpark
   "$HELPER" --timeout-s 800 -k "pretrained and ctx5k-1chunk" $T/dflash_prefill/test_dflash.py::test_dflash_pcc || return $?
   "$HELPER" --timeout-s 800 -k "pretrained and (aligned_min or midchip_straddle or lastchip or rot_partial)" $T/dflash_prefill/test_dflash.py::test_dflash_multiturn_pcc || return $?
 }

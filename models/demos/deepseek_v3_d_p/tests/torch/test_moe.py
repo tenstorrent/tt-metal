@@ -200,6 +200,9 @@ def test_moe(
         routed_expert_weights=routed_expert_weights,
         shared_expert_weights=shared_expert_weights,
         gate_weights=gate_weights_dict,
+        route_scale=DeepSeekV3Config.ROUTE_SCALE,
+        n_expert_groups=DeepSeekV3Config.NUM_EXPERT_GROUPS,
+        n_limited_groups=DeepSeekV3Config.NUM_LIMITED_GROUPS,
         routed_emb_dim=routed_emb_dim,
         shared_hidden_dim=shared_hidden_dim,
         latent_weights=latent_weights,
@@ -322,7 +325,7 @@ def _minimal_moe_kwargs(num_routed_experts, emb_dim, topk_method="noaux_tc"):
     )
 
 
-# A caller with no correction bias (Mistral's gpt_softmax router) must get exactly the same gate
+# A caller with no correction bias must get exactly the same gate
 # as one that explicitly zeroes it -- a missing/None key is not allowed to silently keep DeepSeek's
 # random bias instead of zero.
 @pytest.mark.parametrize("topk_method", ["noaux_tc", "gpt_softmax"])
