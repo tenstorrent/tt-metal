@@ -8,6 +8,7 @@
 #include <exception>
 #include <functional>
 #include <random>
+#include <string>
 #include <string_view>
 
 #include "gtest/gtest.h"
@@ -188,15 +189,21 @@ protected:
 
 // Requires run() to miss the program cache. It runs with misses forbidden, so the op that misses throws before its
 // program is built; ops that run() calls before it still run. Call run() again afterwards to build the program and
-// check its output.
+// check its output. With a non-empty op_name (e.g. "UnaryDeviceOperation"), the miss must come from that op, not from
+// a helper op inside run().
 template <typename Run>
-void expect_program_cache_miss(MeshDevice& device, Run&& run) {
+void expect_program_cache_miss(MeshDevice& device, Run&& run, std::string_view op_name = {}) {
     try {
         const auto forbid = forbid_program_cache_misses(device);
         run();
     } catch (const std::exception& e) {
-        if (std::string_view(e.what()).find("cache misses are forbidden") == std::string_view::npos) {
+        const std::string_view what = e.what();
+        if (what.find("cache misses are forbidden") == std::string_view::npos) {
             throw;
+        }
+        if (!op_name.empty() &&
+            what.find("Device operation \"" + std::string(op_name) + "\"") == std::string_view::npos) {
+            ADD_FAILURE() << "expected " << op_name << " to miss the program cache, but another op did: " << what;
         }
         return;
     }

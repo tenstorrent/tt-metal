@@ -1125,15 +1125,18 @@ def program_cache_misses_forbidden(device):
             device.set_program_cache_misses_allowed(True)
 
 
-def assert_program_cache_miss(device, run):
+def assert_program_cache_miss(device, run, op_name=None):
     """Require run() to miss the program cache. It runs with misses forbidden, so the op that misses throws
     before its program is built; ops that run() calls before it still run. Call run() again afterwards to
-    build the program and check its output."""
+    build the program and check its output. With `op_name` (e.g. "UnaryDeviceOperation"), the miss must come
+    from that op, not from a helper op inside run()."""
     try:
         with program_cache_misses_forbidden(device):
             run()
     except RuntimeError as e:
         if "cache misses are forbidden" in str(e):
+            if op_name is not None and f'Device operation "{op_name}"' not in str(e):
+                raise AssertionError(f"expected {op_name} to miss the program cache, but another op did: {e}") from e
             return
         raise
     raise AssertionError("expected a program cache miss, but every op hit the cache")

@@ -1317,7 +1317,9 @@ def test_reshape_rm_padded_shape_is_new_program(device, padded_widths):
     expected = torch_input.reshape(1, 1, 32, 30)
     for padded_width in padded_widths:
         padded_shape = ttnn.Shape([1, 1, 32, padded_width])
-        assert_program_cache_miss(device, lambda: ttnn.reshape(tt_input, logical_shape, padded_shape))
+        assert_program_cache_miss(
+            device, lambda: ttnn.reshape(tt_input, logical_shape, padded_shape), op_name="ReshapeViewDeviceOperation"
+        )
         tt_out = ttnn.reshape(tt_input, logical_shape, padded_shape)
         assert list(tt_out.padded_shape) == [1, 1, 32, padded_width]
         assert_equal(expected, ttnn.to_torch(tt_out))
@@ -1361,7 +1363,7 @@ def test_reshape_rm_nonclean_dest_slots_track_l1_pressure(device):
     )
     try:
         # Only ~3 slots fit now: a different program, not a hit on the 8-slot one.
-        assert_program_cache_miss(device, run)
+        assert_program_cache_miss(device, run, op_name="ReshapeViewDeviceOperation")
         run()
     finally:
         ttnn.deallocate(hog)
@@ -1424,7 +1426,7 @@ def test_quasar_reshape_rm_nonclean_dest_slots_track_l1_pressure(device):
     )
     try:
         # Only ~3 slots fit now: a different program, not a hit on the 8-slot one.
-        assert_program_cache_miss(device, run)
+        assert_program_cache_miss(device, run, op_name="ReshapeViewDeviceOperation")
         run()
     finally:
         ttnn.deallocate(hog)

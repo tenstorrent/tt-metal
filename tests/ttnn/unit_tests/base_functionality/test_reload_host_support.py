@@ -211,7 +211,9 @@ def test_reload_table_address_is_part_of_the_program_cache_key(mesh_device):
     # A reload table address is a different program.
     tabled = _marker_program(scratch)
     tabled.reload_table_addr = 0x1000
-    assert_program_cache_miss(mesh_device, lambda: ttnn.generic_op([other, scratch], tabled))
+    assert_program_cache_miss(
+        mesh_device, lambda: ttnn.generic_op([other, scratch], tabled), op_name="GenericOpDeviceOperation"
+    )
     ttnn.generic_op([other, scratch], tabled)
     ttnn.deallocate(scratch)
     ttnn.deallocate(other)

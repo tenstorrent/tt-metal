@@ -273,8 +273,8 @@ def test_deallocate_buffers_clears_program_cache(device):
 
     ttnn.device.DeallocateBuffers(device)
     input_tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
-    assert_program_cache_miss(device, lambda: ttnn.relu(input_tensor))
-    assert_program_cache_miss(device, lambda: ttnn.sqrt(input_tensor))
+    assert_program_cache_miss(device, lambda: ttnn.relu(input_tensor), op_name="UnaryDeviceOperation")
+    assert_program_cache_miss(device, lambda: ttnn.sqrt(input_tensor), op_name="UnaryDeviceOperation")
 
     run(ttnn.sqrt)
     relu_after = run(ttnn.relu)

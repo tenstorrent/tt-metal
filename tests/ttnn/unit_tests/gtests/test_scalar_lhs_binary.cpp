@@ -160,7 +160,7 @@ TEST_F(ScalarLhsBinaryFixture, OmittedFastApproximateModeMatchesTensorFirstDefau
             {},
             /*fast_and_approximate_mode=*/false);
     };
-    expect_program_cache_miss(device, subtract_explicit_false);
+    expect_program_cache_miss(device, subtract_explicit_false, "BinaryNgDeviceOperation");
     subtract_explicit_false();
 }
 

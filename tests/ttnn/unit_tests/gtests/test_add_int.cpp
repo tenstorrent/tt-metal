@@ -231,13 +231,13 @@ TEST_F(AddUnaryScalarCacheFixture, FloatTensorSharesProgramAcrossScalarTypes) {
         ttnn::add_sfpu(input_tensor, 128);
         ttnn::add_sfpu(input_tensor, 128u);
     }
-    expect_program_cache_miss(device, [&] { ttnn::sub_sfpu(input_tensor, 128.0f); });
+    expect_program_cache_miss(device, [&] { ttnn::sub_sfpu(input_tensor, 128.0f); }, "UnaryDeviceOperation");
     ttnn::sub_sfpu(input_tensor, 128.0f);
     {
         const auto forbid = forbid_program_cache_misses(device);
         ttnn::sub_sfpu(input_tensor, 128);
     }
-    expect_program_cache_miss(device, [&] { ttnn::sub_sfpu(128.0f, input_tensor); });
+    expect_program_cache_miss(device, [&] { ttnn::sub_sfpu(128.0f, input_tensor); }, "UnaryDeviceOperation");
     ttnn::sub_sfpu(128.0f, input_tensor);
     std::vector<bfloat16> output;
     {

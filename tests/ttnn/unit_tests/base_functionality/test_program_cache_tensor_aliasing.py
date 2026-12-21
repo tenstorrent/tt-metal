@@ -197,7 +197,7 @@ def test_program_cache_aliased_out_of_order_tensor_params_sampling(device):
             with program_cache_misses_forbidden(device):
                 out = sample()
         else:
-            assert_program_cache_miss(device, sample)
+            assert_program_cache_miss(device, sample, op_name="SamplingDeviceOperation")
             out = sample()
         actual = ttnn.to_torch(out).reshape(-1).to(torch.int64)
         assert actual.numel() == 32, f"{name}: expected 32 labels, got {actual.numel()}"
