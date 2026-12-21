@@ -610,7 +610,7 @@ def test_a_trace_replay_reports_the_dispatch_of_its_capture(monkeypatch, log_lin
 
 
 def test_c2s_full_keeps_one_buffer_pair_and_one_trace_key_per_rung(monkeypatch, small_geometry):
-    from ....pipelines.minimax_h3 import pipeline_minimax_h3_flash as flash_module
+    from ....pipelines.minimax_h3 import c2s_tiles as tiles
 
     class State:
         value = None
@@ -618,8 +618,8 @@ def test_c2s_full_keeps_one_buffer_pair_and_one_trace_key_per_rung(monkeypatch, 
         def update(self, value, traced):
             self.value = value
 
-    monkeypatch.setattr(flash_module, "StateTensor", State)
-    monkeypatch.setattr(flash_module, "from_torch", lambda host, **_kwargs: host)
+    monkeypatch.setattr(tiles, "StateTensor", State)
+    monkeypatch.setattr(tiles, "from_torch", lambda host, **_kwargs: host)
     bound, lines = [], []
     transformer = SimpleNamespace(set_local_routing=lambda routing, key=None: bound.append((key, routing)))
     stage = SimpleNamespace(
@@ -639,7 +639,7 @@ def test_c2s_full_keeps_one_buffer_pair_and_one_trace_key_per_rung(monkeypatch, 
     longer = build_vsa_geometry(
         (_SMALL_SEGMENTS[0] + 40,), _SMALL_GRID, sp_factor=_SMALL_SP, padded_len=small_geometry.padded_len
     )
-    radius = flash_module.local_radius(_SMALL_GRID)
+    radius = tiles.local_radius(_SMALL_GRID)
     assert local_mask_key(longer, radius) != local_mask_key(small_geometry, radius)
     for geometry in (small_geometry, small_geometry, longer):
         MiniMaxH3FlashPipeline._tile_stage(stage, transformer, geometry, True)
