@@ -17440,6 +17440,57 @@ convert and native_create). Hook-off builds are identical to the head (830 + col
   accuracy identical; krn audit 830 fabric off / on identical (0 exposed); the kspl, natw, ccl (off / on / vi2), f2d and
   torus audits identical with prices masked; planning max 68 ms; LINT_RM ok; -Werror sandbox build OK, 0 warnings.
 
+### 2.110 Item 76's QB2 overs: the NoC0 row writers' door without the busiest-bank term; sub84 = FIT4-1 (NAT27, 2026-12-21)
+
+Branch `tcheda/automatmul-nat27` (from head 1128c01761e). REL4Q (exabox 300121, QB2 p04t04, fw 19.17) measured two of
+item 76's (§2.99.3) QB2 row-major moves slower than the pick before it, in both ABBA passes: sub86o_m1024 (sub-device
+2:2:9:7) pc 4,11 ibw 16 amm tr 1 x 1 94.70 us vs pc 6,8 ibw 8 tt 91.64 (1.033; every tt sub2d config TT_FATALs at
+program.cpp:3279 on this rectangle: tt-metal's 2D program config starts at core (0, 0)), and sub84_m1024 (0:0:7:3)
+ibw 8 121.51 vs ibw 4 120.34 (1.0097; tt 0.941). Item 76's in1 il issue chain is not the miss: it is priced right on
+both cells (sub84 ibw 8 block 0: 128 tile reads issued in 4.9 k cycles, 270 + 128 x 36 priced; multicast 2.74 k vs
+2.77 k). It removed over-priced fill that had covered two other misses. Tools: scratchpad/nat27 (h/q.sh, tools/zper.py,
+ztl.py, zlast.py; job/s2/mm2d_compute.zl.cpp: the compute kernel without per-subblock zones and with last-block markers,
+run through AMM_KERNEL_DIR). [M] = measured, [D] = from source.
+
+**sub86o: the door term of NoC0 row writes [M, TTOP t20261221T115108 / t20261221T120951, QB2 single die, one profiled
+call each; cycles].** Spans: new (pc 4,11) 127.9 k, old (pc 6,8) 121.9 k: a cycle loss (+4.9 %), not the clock.
+Phases: compute starts at 12.7 k / 6.7 k (in1 block 0 of 176 / 64 tiles a reader); a middle K block is 44 x 528 (1 x 1,
+kd 16: 33.0 a pair) = 23.2 k / 12 x 1033 (1 x 4, kd 8: 32.3 a pair) = 12.5 k; the last block 38.1 k / 24.5 k (4 / 6
+subblock rows of 10.1 k / 4.26 k); the writers end 7.4 k / 3.4 k after compute. Against the price at 1.346 GHz the
+middle blocks of the 1 x 1 plan are 6.2 k over (MB-1a's 1 x 1 extra, 3.46 a pair, priced in every block) and old's last
+block and tail 12.8 k over: its span was bound by the row-major door path (last_start + per_sub + rm_door_tail: 20.8 us
+of door work from the first row) 3.2 us above its writer path. The door work is NAT21's busiest-GDDR-bank term
+(rm_bank_conflict_ns): 27.4 cycles a 512 B request a door at 1.346 GHz (the plain door 11.5). Measured, old's six rows
+leave compute every 4.26 k, each row's writes issue in 2.08 k (no back-pressure in O_RMR), and the last row's 699 KB are
+fenced 3.2 k after its first write: <= 18.7 cycles a request a door. With NAT21-1's NoC0 probes (Galaxy 296670 /
+297321: the writers' own issue binds, the bank term +24 %; its premise refuted by GDDR1 296529) this closes the NoC0
+case. **Change (default on):** rm_door_rows_cycles leaves out the bank term for NoC0 row writers (untransposed 2D
+plans: mm2d_program puts the in1 sender / receiver-writers on NoC0 unless transposed) writing pcn-wide segments; NoC1
+writers and the 64 B column-map writes (rm_wb > 1, where the term was fitted) keep it until NAT21-1's busiest
+door-column link term lands. Debug hook RM_GD0=0 = before (head-exact on the rm 332 / 498 sets: 0 picks, 0 prices).
+QB2 sub86o then picks pc 6,8 ibw 8 tt (the pre-item-76 plan; priced 105.37 vs 106.62).
+
+**The 2D row-major last block, measured (held, debug hook 2D_RMBLK=1).** Markers per subblock (job s2's overlay):
+the unpack thread's subblock period in the last block is R(t) + pairs x pair: the reload of the subblock's fp32
+partials (copy_block, two source reconfigurations, the matmul re-init) shares the Dst acquire with its matmul, so it is
+serial. R = 130 + 197 t (1 tile 327; 4 tiles 716-725), the 1 x 1 plan's 44 reloads 14.4 k (reload_cycles(44) prices
+7.2 k). The fast untilize and the re-init after it add 420 + 43 W to a row (W 8 / 11 / 16: 763 / 901 / 1106-1119;
+RM_U_* prices 2278 / 2734 / 3494). Five row periods (4261, 10130, 7324, 8079, 6022 cycles) within 0.5 %. Held: alone it
+moves 48 of the 332 set's row-major picks (all unmeasured), and with smaller per-row costs the over-priced NoC1 door
+term binds more plans (sub84 ibw 4: 125.85 vs ibw 8 122.07 priced at 1.346 GHz). MB-1a's 1 x 1 extra (3.46 a pair at
+bf8 HiFi2) is, by these zones, mostly this reload (44 subblocks x ~190 more than a 1 x 4 reload a tile, spread over
+every pair) plus 0.6-0.8 a pair in the block (33.0 vs 32.3-32.4): it lands with the reload term (NAT26-2's owner).
+
+**sub84: FIT4-1, not fixed here [M].** Cycles: ibw 8 163.1-163.9 k vs ibw 4 161.6-162.4 k (+0.9 %) on QB2 (exabox
+stamp 300121 at 1.346-1.349 GHz for both: 32 cores run at the AICLK cap) and on Galaxy (NAT24 a09u14 zones), where ibw 8
+still measures 0.992-0.995 of ibw 4 on three of four hosts through a higher sustained clock (NAT23-1). Decomposition
+(QB2 zones): fill +3.64 k for ibw 8 (priced +3.46 k), subblock calls -2.0 k (priced right: 526 / 1037.5 cycles a 1 x 4
+subblock at kd 4 / 8), the per-block fixed work c_blk + C_NOCW 175 a block priced, ~10-20 measured (the block boundary
+on the unpack thread hides in its slack while the math binds: FIT4 piece 2, §2.48). So the price credits ibw 8 with 8 x
+175 = 1.4 k it does not save. 2D_BLKMAX=1 orders sub84 right on both platforms but moves 39 tiled + 46 row-major picks
+(FIT4-1, held for its other owners' misses); with this branch's change the two plans price 124.369 / 124.372 us (a
+tie). Not changed here; see section 4 NAT27-1.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -20677,6 +20728,16 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   k). The link price stays held; its wins (q27_qkvg, l70_ff1, l8_down, w32, l70_wo, trb) re-measured in 298868.
 - **NAT25-2 (2026-12-20, §2.99.4): BANDS / ROWS DRAM write requests are not in their TDP activity** (clk::k_wreq is 2D
   and 1D only; BANDS ran at F_MAX on Galaxy in the measured case); DRAM read requests unresolved.
+- **NAT27-1 (2026-12-21, §2.110): sub84_m1024 on QB2, ibw 8 (item 76) 1.0097 of ibw 4.** The per-block fixed work
+  (c_blk + C_NOCW, 175 cycles priced, ~10-20 measured where the math binds) credits larger ibw; Galaxy's sustained
+  clock favours ibw 8 (0.992-0.995) while QB2 at the AICLK cap does not. Fix candidates: FIT4-1's joint landing
+  (2D_BLKMAX with the sender-chain per-block terms), or a kernel lever on block 0's fill (in1 sender: multicast the
+  first half of block 0 while reading the second; a faster il issue loop than 36 cycles a tile).
+- **NAT27-2 (2026-12-21, §2.110): NoC1 row writers keep the busiest-bank door term.** sub84 (tr, NoC1, 1 KB segments):
+  the last row's 1 MB is written in 6.3 k cycles (<= 24.6 a request a door) where the term prices 46.4; with the
+  measured last block (2D_RMBLK=1) it binds ibw 4's span. Replacement: NAT21-1's busiest door-column link term.
+- **NAT27-3 (2026-12-21, §2.110): the measured 2D last block (2D_RMBLK=1, held)** and MB-1a's 1 x 1 extra as its
+  reload: land together after NAT27-2, with ABBA of the moved picks.
 - **NAT23-2 (2026-12-20): the 2D untilize is priced at BANDS' constants** (RM_U_*: 1014 + 48 + 152 a tile, 3190 at W
   14). mm2d_compute's C_RMR zones (Galaxy 298461, sh 1, T0 / T1 / T2): bf16 W 2 / 4 / 8 / 12 / 16: T1 897 / 1500 / 1580 /
   1741 / 1907 (34 a tile past W 4); fp32 (copy path) W 4 / 8 / 12: 1672 / 1833 / 2196 (66 a tile); earlier q27_o W 14 sw 2
