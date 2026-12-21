@@ -157,8 +157,7 @@ so the weight also corrects the staleness.
   better than PPO-IS in its tests, most when the gap was large (FP8 and INT8 rollouts). With dropout, the cost is
   one forward pass with no gradient for each generation batch.
 
-`"decoupled-tis"` needs a rollout backend whose sampler is not the trainer's model (`ttt_remote_sync`,
-`ttt_remote_async`). Both methods differ from verl in three points:
+Both methods differ from verl in three points:
 - There is no dual-clip (verl `clip_ratio_c`).
 - `loss_type` sets the token aggregation. verl uses a token mean.
 - The PPO ratio has no ±20 clamp on the log-ratio. verl has this clamp in its code, with no config key. The weight

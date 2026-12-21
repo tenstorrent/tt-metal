@@ -277,9 +277,8 @@ def test_grpo_trainer_one_step_smoke(
         rollout_backend="ttml_in_process_sync",
         lr_scheduler_type=lr_scheduler_type,
         use_clip_grad_norm=use_clip_grad_norm,
+        importance_sampling=importance_sampling,
     )
-    # GRPOConfig rejects decoupled-tis for the in-process backend; set it after the check to run the real recompute.
-    grpo_cfg.importance_sampling = importance_sampling
 
     tokenizer = AutoTokenizer.from_pretrained(HF_MODEL_ID)
     user_prompts = ["What is 1+1?", "Name a color.", "Name a fruit.", "What is 2+2?"]
@@ -1309,12 +1308,15 @@ def test_apply_gradients_clips_after_the_gradient_sync(monkeypatch, layout, sync
         ({"loss_type": "dapo"}, "'loss_type' must be one of"),
         ({"max_completion_length": 0}, "'max_completion_length' must be > 0"),
         ({"importance_sampling": "tis"}, "'importance_sampling' must be one of"),
-        ({"importance_sampling": "decoupled-tis"}, "needs a rollout_backend whose sampler is not the trainer's model"),
     ],
 )
 def test_grpo_config_rejects_invalid_loss_settings(expect_error, override, message):
     with expect_error(ValueError, message):
         GRPOConfig(**{**_HOST_GRPO_CONFIG, **override})
+
+
+def test_grpo_config_accepts_decoupled_tis_in_process():
+    assert GRPOConfig(**_HOST_GRPO_CONFIG, importance_sampling="decoupled-tis").importance_sampling == "decoupled-tis"
 
 
 def test_grpo_config_rejects_weight_sync_every_for_in_process(expect_error):

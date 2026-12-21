@@ -111,24 +111,14 @@ class RolloutBackend:
     sampler: str
     in_process: bool
     weight_push_before_training: bool
-    # The sampler's log-probs differ from the trainer's at the same weights (another engine).
-    trainer_inference_mismatch: bool
     num_command_queues: int = 1
 
 
 ROLLOUT_BACKENDS = {
-    "ttml_in_process_sync": RolloutBackend(
-        sampler="ttml", in_process=True, weight_push_before_training=False, trainer_inference_mismatch=False
-    ),
-    "ttt_remote_sync": RolloutBackend(
-        sampler="ttt", in_process=False, weight_push_before_training=True, trainer_inference_mismatch=True
-    ),
+    "ttml_in_process_sync": RolloutBackend(sampler="ttml", in_process=True, weight_push_before_training=False),
+    "ttt_remote_sync": RolloutBackend(sampler="ttt", in_process=False, weight_push_before_training=True),
     "ttt_remote_async": RolloutBackend(
-        sampler="ttt",
-        in_process=False,
-        weight_push_before_training=True,
-        trainer_inference_mismatch=True,
-        num_command_queues=2,
+        sampler="ttt", in_process=False, weight_push_before_training=True, num_command_queues=2
     ),
 }
 
@@ -390,14 +380,8 @@ class GRPOConfig:
                 "grpo_config: 'importance_sampling' must be one of ['decoupled-tis', 'ppo-is'] "
                 f"(got {self.importance_sampling!r})."
             )
-        if self.importance_sampling == "decoupled-tis":
-            if not self.backend.trainer_inference_mismatch:
-                raise ValueError(
-                    f"grpo_config: importance_sampling='decoupled-tis' needs a rollout_backend whose sampler is not "
-                    f"the trainer's model (got {self.rollout_backend!r})."
-                )
-            if not (math.isfinite(self.tis_cap) and self.tis_cap > 0.0):
-                raise ValueError(f"grpo_config: 'tis_cap' must be a finite number > 0 (got {self.tis_cap}).")
+        if self.importance_sampling == "decoupled-tis" and not (math.isfinite(self.tis_cap) and self.tis_cap > 0.0):
+            raise ValueError(f"grpo_config: 'tis_cap' must be a finite number > 0 (got {self.tis_cap}).")
         if self.weight_sync_every < 1:
             raise ValueError(f"grpo_config: 'weight_sync_every' must be >= 1 (got {self.weight_sync_every}).")
         if self.backend.in_process and self.weight_sync_every != 1:
