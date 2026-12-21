@@ -15,10 +15,18 @@ import numpy as np
 import pytest
 
 import ttml
+from ttml.distributed_checkpointing import _coordinator
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+
+
+@pytest.fixture(autouse=True)
+def _no_failed_exchange_left(monkeypatch):
+    """A test that makes an exchange fail records it for the process, which refuses every later save and load: each
+    test starts without the record a test before it left."""
+    monkeypatch.setattr(_coordinator, "_FATAL", None)
 
 
 @pytest.fixture(autouse=True)
