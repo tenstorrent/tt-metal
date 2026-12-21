@@ -97,7 +97,7 @@ void kernel_main() {
             uint32_t ask_u = 0, ask_k = 1;    // slot `asked` is K tile ask_k of group ask_u
             uint32_t need_u = 0, need_k = 0;  // and the slot behind the next one to mark
             // Rows [first, first + kHalf) of the bias tiles of group u, into the room tile of `slot`: of each tile the
-            // first row of its two top faces. The first read sets the read buffer for the others.
+            // first row of its two top faces: one run of reads from the bank.
             auto ask_rows = [&](uint32_t u, uint32_t slot, uint32_t first) __attribute__((always_inline)) {
                 const uint64_t tiles = bias_src + lanes::bias_bank_tile(u) * lanes::tile_bytes;
                 const uint32_t rows = store + lanes::rows_at(stream, slot);
@@ -107,9 +107,8 @@ void kernel_main() {
                 };
                 auto dst_of = [&](uint32_t row)
                                   __attribute__((always_inline)) { return rows + row * lanes::face_row_bytes; };
-                lanes::read(src_of(first), dst_of(first), lanes::face_row_bytes);
-                lanes::read_more(
-                    kHalf - 1,
+                lanes::read_run(
+                    kHalf,
                     lanes::face_row_bytes,
                     [&](uint32_t i) __attribute__((always_inline)) { return src_of(first + i); },
                     [&](uint32_t i) __attribute__((always_inline)) { return dst_of(first + i); });

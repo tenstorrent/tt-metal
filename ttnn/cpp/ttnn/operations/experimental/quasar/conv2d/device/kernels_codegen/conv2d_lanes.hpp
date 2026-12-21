@@ -411,28 +411,15 @@ inline void read(uint64_t src, uint32_t dst, uint32_t bytes) {
     ncrisc_noc_fast_read<noc_mode>(noc_index, read_cmd_buf, src, dst, bytes);
 }
 
-// `more` more reads like the hart's last one, of as many bytes from the same NoC endpoint: read i (1 .. more) from
-// `src_of(i)` there into `dst_of(i)` here. Only the two places are written for each; the read buffer keeps the rest
-// of the last read.
-// Runtime direct: no kernel API issues a read that keeps the command buffer's endpoint, length and channels.
+// A run of `count` reads of `bytes` each, one packet at most, from one NoC endpoint: read i (0 .. count - 1) from
+// `src_of(i)` there into `dst_of(i)` here. The endpoint and the length go into the read buffer once for the run, and
+// each read writes only its two places. The reads go on the channel of the hart's last read.
 template <typename SrcOf, typename DstOf>
-inline void read_more(uint32_t more, [[maybe_unused]] uint32_t bytes, SrcOf&& src_of, DstOf&& dst_of) {
-#if defined(NOC_API_V1) || defined(NOC_API_V3)
-    for (uint32_t i = 1; i <= more; ++i) {
-        read(src_of(i), dst_of(i), bytes);
+inline void read_run(uint32_t count, uint32_t bytes, SrcOf&& src_of, DstOf&& dst_of) {
+    noc_async_read_one_packet_set_state(src_of(0), bytes);
+    for (uint32_t i = 0; i < count; ++i) {
+        noc_async_read_one_packet_with_state(static_cast<uint32_t>(src_of(i)), dst_of(i));
     }
-#else
-    for (uint32_t i = 1; i <= more; ++i) {
-        __builtin_riscv_ttrocc_cmdbuf_wr_reg(
-            read_cmd_buf,
-            TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_ADDR_REG_OFFSET / 8,
-            static_cast<uint32_t>(src_of(i)));
-        __builtin_riscv_ttrocc_cmdbuf_wr_reg(
-            read_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8, dst_of(i));
-        __builtin_riscv_ttrocc_cmdbuf_issue_trans(read_cmd_buf);
-    }
-    noc_reads_num_issued[noc_index] += more;  // (a read of at most a packet each, as the full call counts it)
-#endif
 }
 
 // The NoC coordinates a kernel gets as one argument: x << 16 | y.
