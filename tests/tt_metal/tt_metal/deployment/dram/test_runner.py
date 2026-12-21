@@ -3,40 +3,55 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from typing import Optional, AsyncIterator, Iterator, TextIO
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from argparse import ArgumentParser
-from asyncio import StreamReader
 from enum import Enum, auto
 from sys import stdout
-import fileinput
 import asyncio
-import pprint
 import json
-import re
 import os
+import re
 
-timeregex = "\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+"
-teststart = re.compile("\[\s+RUN\s+\] (.*)")
-testend = re.compile("\[\s+([^ ]*)\s+\] (.*) \(.*\)")
-testbdf = re.compile(f"({timeregex}).*Test \| \[bdf=(.*)\]\[device_id=(.*)\].*")
+timeregex = r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+"
+logprefix = rf"{timeregex} [ \t]*\|[ \t]*(?:trace|debug|info|warning|error|critical)[ \t]*\|[ \t]*Test[ \t]*\| "
+logsuffix = r" \([^()\r\n]+:[0-9]+\)"
+logline = re.compile(logprefix + r"(\|[^()\r\n]*\|)" + logsuffix)
+bdf_pattern = r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]"
+ansi_escape = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+teststart = re.compile(r"^\[[ \t]*RUN[ \t]*\][ \t]+([^\s]+)$")
+testend = re.compile(r"^\[[ \t]*(OK|FAILED|SKIPPED)[ \t]*\][ \t]+([^\s]+)[ \t]+\([^()\r\n]*\)$")
+testbdf = re.compile(
+    logprefix + rf"(?:Starting chip [0-9]+/[0-9]+ )?\[?bdf=({bdf_pattern})(?:\]\[| )device_id=([0-9]+)\]?(?: [^\r\n]*)?"
+)
 testbankerror = re.compile(
-    f"({timeregex}).*Test \| bdf=(.*) device_id=(.*) bank_id=(.*) checked_bytes=(.*) write_err=(.*) read_err=(.*) .*"
+    logprefix + rf"bdf=({bdf_pattern}) device_id=([0-9]+) bank_id=([0-9]+) checked_bytes=([0-9]+) "
+    r"write_err=([0-9]+) read_err=([0-9]+)" + logsuffix
 )
 testmismatch = re.compile(
-    f"({timeregex}).*Test \| \[bdf=(.*)\]\[device_id=(.*)\]"
-    + " Mismatch on dram_controller=(.*) core (.*) pattern=(.*) repeat=(.*)"
-    + " pass=(.*): failures=(.*), first_fail_classified_as=(.*),"
-    + " write_failures=(.*), read_failures=(.*), words_checked=(.*) .*"
+    logprefix + rf"\[bdf=({bdf_pattern})\]\[device_id=([0-9]+)\]"
+    r" Mismatch on dram_controller=([0-9]+) core ([0-9]+-[0-9]+|\([^()\r\n]*\)) pattern=([^\s]+) repeat=([0-9]+)"
+    r" pass=([0-9]+): failures=([0-9]+), first_fail_classified_as=([a-zA-Z_]+),"
+    r" write_failures=([0-9]+), read_failures=([0-9]+)(?:, words_checked=([0-9]+))?" + logsuffix
 )
+
+
+def strip_ansi(text: str) -> str:
+    return ansi_escape.sub("", text)
+
+
+def is_bdf(text: str) -> bool:
+    return re.fullmatch(bdf_pattern, text) is not None
+
 
 print_logs = True
 
 
 @dataclass
 class TestedBank:
-    checked_bytes: int
-    write_errors: int
-    read_errors: int
+    checked_bytes: Optional[int]
+    write_errors: Optional[int]
+    read_errors: Optional[int]
+    passed: Optional[bool] = None
 
     def to_dict(self):
         return self.__dict__
@@ -85,6 +100,7 @@ class EventType(Enum):
     MISMATCH = auto()
     BDF = auto()
     BANKERROR = auto()
+    BANKTABLE = auto()
 
 
 @dataclass
@@ -97,7 +113,7 @@ class Event:
 
 
 def parse_teststart(l: str) -> Optional[Event]:
-    m = teststart.match(l)
+    m = teststart.fullmatch(l)
     if m is None:
         return None
 
@@ -108,7 +124,7 @@ def parse_teststart(l: str) -> Optional[Event]:
 
 
 def parse_testend(l: str) -> Optional[Event]:
-    m = testend.match(l)
+    m = testend.fullmatch(l)
     if m is None:
         return None
 
@@ -120,23 +136,23 @@ def parse_testend(l: str) -> Optional[Event]:
 
 
 def parse_mismatch(l: str) -> Optional[Event]:
-    m = testmismatch.match(l)
+    m = testmismatch.fullmatch(l)
     if m is None:
         return None
 
     extra = {
-        "bdf": m.group(2),
-        "dev_id": m.group(3),
-        "bank": int(m.group(4)),
-        "core": m.group(5),
-        "pattern": m.group(6),
-        "repeat": int(m.group(7)),
-        "pass": int(m.group(8)),
-        "failures": int(m.group(9)),
-        "first_fail_classified_as": m.group(10),
-        "write_failures": int(m.group(11)),
-        "read_failures": int(m.group(12)),
-        "words_checked": int(m.group(13)),
+        "bdf": m.group(1),
+        "dev_id": m.group(2),
+        "bank": int(m.group(3)),
+        "core": m.group(4),
+        "pattern": m.group(5),
+        "repeat": int(m.group(6)),
+        "pass": int(m.group(7)),
+        "failures": int(m.group(8)),
+        "first_fail_classified_as": m.group(9),
+        "write_failures": int(m.group(10)),
+        "read_failures": int(m.group(11)),
+        "words_checked": int(m.group(12)) if m.group(12) is not None else None,
     }
     # print(f"\tMISMATCH '{extra}'")
 
@@ -144,13 +160,13 @@ def parse_mismatch(l: str) -> Optional[Event]:
 
 
 def parse_bdf(l: str) -> Optional[Event]:
-    m = testbdf.match(l)
+    m = testbdf.fullmatch(l)
     if m is None:
         return None
 
     extra = {
-        "bdf": m.group(2),
-        "dev_id": m.group(3),
+        "bdf": m.group(1),
+        "dev_id": m.group(2),
     }
     # print(f"\tBDF '{extra}'")
 
@@ -158,21 +174,37 @@ def parse_bdf(l: str) -> Optional[Event]:
 
 
 def parse_bankerror(l: str) -> Optional[Event]:
-    m = testbankerror.match(l)
+    m = testbankerror.fullmatch(l)
     if m is None:
         return None
 
     extra = {
-        "bdf": m.group(2),
-        "dev_id": m.group(3),
-        "bank": int(m.group(4)),
-        "checked_bytes": int(m.group(5)),
-        "write_err": int(m.group(6)),
-        "read_err": int(m.group(7)),
+        "bdf": m.group(1),
+        "dev_id": m.group(2),
+        "bank": int(m.group(3)),
+        "checked_bytes": int(m.group(4)),
+        "write_err": int(m.group(5)),
+        "read_err": int(m.group(6)),
     }
     # print(f"\tBANKERROR '{extra}'")
 
     return Event(EventType.BANKERROR, extra)
+
+
+def parse_banktable(l: str) -> Optional[Event]:
+    m = logline.fullmatch(l)
+    if m is None:
+        return None
+    message = m.group(1)
+    if not message.startswith("|") or not message.endswith("|"):
+        return None
+    cells = [cell.strip() for cell in message.split("|")]
+    if len(cells) < 6 or not is_bdf(cells[1]):
+        return None
+    banks = cells[4:-1]
+    if not banks or any(status not in {"OK", "NO", "--"} for status in banks):
+        return None
+    return Event(EventType.BANKTABLE, {"bdf": cells[1], "banks": banks})
 
 
 def parse_line(l: str, outf: Optional[TextIO]) -> Optional[Event]:
@@ -182,7 +214,9 @@ def parse_line(l: str, outf: Optional[TextIO]) -> Optional[Event]:
     if outf:
         print(f"l: {l}", file=outf)
 
+    l = strip_ansi(l).removeprefix("l: ")
     parsers = [
+        parse_banktable,
         parse_teststart,
         parse_bankerror,
         parse_mismatch,
@@ -222,10 +256,6 @@ def parse_evs(evs: list[Event], bdfs: dict[str, str]) -> Iterator[TestRun]:
     errors: list[dict] = []
     chips: dict[str, TestedChips] = {}
 
-    stresstest = "MeshDispatchFixture.TensixDeploymentEthernet05StressTest"
-    drambidir = "MeshDispatchFixture.TensixDeploymentEthernet04DataIntegrityDramBidir"
-    noprocs = [drambidir]
-
     def ensure_chip(extra: dict):
         chipid = extra["dev_id"]
         if chipid not in chips:
@@ -236,19 +266,39 @@ def parse_evs(evs: list[Event], bdfs: dict[str, str]) -> Iterator[TestRun]:
         if e.typ == EventType.TESTSTART:
             test = e.extra["name"]
             errors = []
+            chips = {}
         elif e.typ == EventType.TESTEND:
             runs.append(TestRun(test, errors, chips, e.extra["status"]))
             errors = []
             chips = {}
         elif e.typ == EventType.MISMATCH:
             errors.append(e.extra)
+            ensure_chip(e.extra)
+            bank = chips[e.extra["dev_id"]].banks.setdefault(e.extra["bank"], TestedBank(None, 0, 0))
+            bank.write_errors = (bank.write_errors or 0) + 4 * e.extra["write_failures"]
+            bank.read_errors = (bank.read_errors or 0) + 4 * e.extra["read_failures"]
+            bank.passed = False
+            bdfs[e.extra["dev_id"]] = e.extra["bdf"]
         elif e.typ == EventType.BDF:
             bdfs[e.extra["dev_id"]] = e.extra["bdf"]
         elif e.typ == EventType.BANKERROR:
             ensure_chip(e.extra)
             b = TestedBank(e.extra["checked_bytes"], e.extra["write_err"], e.extra["read_err"])
             chips[e.extra["dev_id"]].banks[e.extra["bank"]] = b
+            b.passed = b.write_errors == 0 and b.read_errors == 0
             # print(chips)
+        elif e.typ == EventType.BANKTABLE:
+            chipid = next((dev_id for dev_id, bdf in bdfs.items() if bdf == e.extra["bdf"]), None)
+            if chipid is None:
+                continue
+            ensure_chip({"dev_id": chipid, "bdf": e.extra["bdf"]})
+            for bank_id, status in enumerate(e.extra["banks"]):
+                if status == "--":
+                    continue
+                bank = chips[chipid].banks.setdefault(bank_id, TestedBank(None, None, None))
+                bank.passed = status == "OK" and bank.passed is not False
+                if bank.passed:
+                    bank.write_errors = bank.read_errors = 0
 
     yield from runs
 
@@ -293,21 +343,14 @@ def print_summary(runs: list[TestRun], outf: TextIO = stdout):
 
 
 def print_test_summary(r: TestRun, bdfs: dict[str, str], outf: TextIO = stdout):
-    passes = [[True for i in range(8)] for i in range(32)]
-    for e in r.errors:
-        passes[int(e["dev_id"])][int(e["bank"])] = False
-
-    header = ["chip id", "bdf"]
-    for i in range(8):
-        header.append(f"D{i}")
-
+    bank_ids = sorted({int(bank) for chip in r.chips.values() for bank in chip.banks})
+    header = ["chip id", "bdf"] + [f"D{i}" for i in bank_ids]
     rows = []
-    for d in range(len(passes)):
-        if not str(d) in bdfs:
-            continue
-        row = [d, bdfs[str(d)]]
-        for i in range(len(passes[d])):
-            row.append("PASS" if passes[d][i] else "FAIL")
+    for chipid, chip in r.chips.items():
+        row = [chipid, chip.bdf]
+        for bank_id in bank_ids:
+            bank = chip.banks.get(bank_id)
+            row.append("--" if bank is None or bank.passed is None else "PASS" if bank.passed else "FAIL")
         rows.append(row)
 
     rows.sort(key=lambda x: x[1])
@@ -325,27 +368,14 @@ def print_results(runs: list[TestRun], bdfs: dict[str, str], outf: TextIO = stdo
     print_summary(runs, outf)
 
 
-async def file_to_streamreader(path: str, chunk_size: int = 8192) -> StreamReader:
-    loop = asyncio.get_running_loop()
-    reader = StreamReader()
-
-    def feed_blocking():
-        with open(path, "rb") as f:
-            while True:
-                chunk = f.read(chunk_size)
-                if not chunk:
-                    break
-                data = chunk
-                loop.call_soon_threadsafe(reader.feed_data, data)
-        loop.call_soon_threadsafe(reader.feed_eof)
-
-    loop.run_in_executor(None, feed_blocking)
-    return reader
-
-
 async def parse_file(file: str, outf: Optional[TextIO]) -> list[Event]:
-    sr = await file_to_streamreader(file)
-    return await parse_logs(sr, outf)
+    events = []
+    with open(file, encoding="utf-8") as stream:
+        for line in stream:
+            event = parse_line(line.strip(), outf)
+            if event is not None:
+                events.append(event)
+    return events
 
 
 def parse_filter(input: str, parser: ArgumentParser) -> str:
@@ -393,7 +423,7 @@ async def main():
         print(f"Writing logs to '{logpath}'")
 
     if opts.i:
-        evs = await parse_file(opts.i)
+        evs = await parse_file(opts.i, logf)
     else:
         program = "build/test/tt_metal/unit_tests_deployment"
         args = [f"--gtest_filter={filter}"]
