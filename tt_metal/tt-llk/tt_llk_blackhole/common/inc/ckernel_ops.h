@@ -55,16 +55,10 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
      (unsigned(PUSHCC) << TT_IP_FLAGS_PUSHCC_SHIFT) | (unsigned(POPCC) << TT_IP_FLAGS_POPCC_SHIFT) | (unsigned(LV) << TT_IP_FLAGS_LV_SHIFT))
 #define TT_IP_FLAGS_UNKNOWN(OP, ANY_SETCC) \
     ((unsigned(OP) << TT_IP_FLAGS_OP_SHIFT) | (unsigned(ANY_SETCC) << TT_IP_FLAGS_SETCC_SHIFT) | (1u << TT_IP_FLAGS_MOD_UNKNOWN_SHIFT))
-#define TT_IP_FLAGS_MAYBE(OP, MOD, SETCC, PUSHCC, POPCC, LV, ANY_SETCC)                         \
-    ({                                                                                          \
-        unsigned tt_ip_flags_ = TT_IP_FLAGS(OP, MOD, SETCC, PUSHCC, POPCC, LV);                 \
-        __builtin_constant_p(tt_ip_flags_) ? tt_ip_flags_ : TT_IP_FLAGS_UNKNOWN(OP, ANY_SETCC); \
-    })
-#define TT_IP_REGS_MAYBE(REG_MASK)                                                 \
-    ({                                                                             \
-        unsigned tt_ip_regs_ = (REG_MASK);                                         \
-        __builtin_constant_p(tt_ip_regs_) ? tt_ip_regs_ : TT_IP_REGS_UNKNOWN_MASK; \
-    })
+#define TT_IP_CONSTANT_MAYBE(MAYBE_CST, FALLBACK) (__builtin_constant_p(MAYBE_CST) ? (MAYBE_CST) : (FALLBACK))
+#define TT_IP_FLAGS_MAYBE(OP, MOD, SETCC, PUSHCC, POPCC, LV, ANY_SETCC) \
+    TT_IP_CONSTANT_MAYBE(TT_IP_FLAGS(OP, MOD, SETCC, PUSHCC, POPCC, LV), TT_IP_FLAGS_UNKNOWN(OP, ANY_SETCC))
+#define TT_IP_REGS_MAYBE(REG_MASK) TT_IP_CONSTANT_MAYBE(REG_MASK, TT_IP_REGS_UNKNOWN_MASK)
 
 // True if bit MOD is set in SYNDROME, i.e. if the MOD value is one of those selected by SYNDROME.
 #define TT_IP_IF(MOD, SYNDROME) bool((1u << unsigned(MOD)) & (SYNDROME))
