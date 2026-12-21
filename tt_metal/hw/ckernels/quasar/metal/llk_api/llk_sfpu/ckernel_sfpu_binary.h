@@ -113,8 +113,8 @@ inline void calculate_sfpu_binary(
         "NearestEven rounding parameter is currently supported for ADD, SUB and RSUB only");
     // ADD/SUB/RSUB narrow to bf16 only under NearestEven on a 16-bit Dest; MUL never does
     // (no narrowing), DIV always does on a 16-bit Dest and is excluded by use_two_row_binary.
-    constexpr bool round_to_bf16_rne = !is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::NearestEven;
-    if constexpr (BINOP == BinaryOp::ADD && !round_to_bf16_rne) {
+    constexpr bool round_to_bf16_rne = !is_fp32_dest_acc_en && (dst_rounding_mode == DstRoundingMode::NearestEven);
+    if constexpr ((BINOP == BinaryOp::ADD) && !round_to_bf16_rne) {
         // Through the op type, with the implied (Default) format; it walks two rows per iteration itself.
         SfpuDestOp<AddFloatMath<>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::calculate(
             dst_index_in0, dst_index_in1, dst_index_out);
@@ -125,7 +125,7 @@ inline void calculate_sfpu_binary(
         return;
     }
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-    constexpr bool round_div_to_bf16 = BINOP == BinaryOp::DIV && !is_fp32_dest_acc_en;
+    constexpr bool round_div_to_bf16 = (BINOP == BinaryOp::DIV) && !is_fp32_dest_acc_en;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
@@ -165,7 +165,7 @@ inline void calculate_sfpu_binary(
         }
 
         if constexpr (
-            (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB) && round_to_bf16_rne) {
+            ((BINOP == BinaryOp::ADD) || (BINOP == BinaryOp::SUB) || (BINOP == BinaryOp::RSUB)) && round_to_bf16_rne) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
@@ -198,7 +198,7 @@ inline void calculate_binary_comp_fp32(
         "calculate_binary_comp_fp32 supports eq, ne, lt, gt, le and ge");
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     // gt/ge are lt/le with the operands swapped.
-    constexpr bool swap_operands = OP == SfpuType::gt || OP == SfpuType::ge;
+    constexpr bool swap_operands = (OP == SfpuType::gt) || (OP == SfpuType::ge);
     const std::uint32_t idx_a = (swap_operands ? dst_index_in1 : dst_index_in0) * dst_tile_size_sfpi;
     const std::uint32_t idx_b = (swap_operands ? dst_index_in0 : dst_index_in1) * dst_tile_size_sfpi;
     const std::uint32_t idx_out = dst_index_out * dst_tile_size_sfpi;
@@ -212,10 +212,10 @@ inline void calculate_binary_comp_fp32(
         const sfpi::vInt mag_b = sfpi::as<sfpi::vInt>(b) & kAbsMask;
         // Flat v_ifs: the sfpi predication pass does not survive || nested around && in one condition.
         sfpi::vFloat result = 0.0f;
-        if constexpr (OP == SfpuType::eq || OP == SfpuType::ne) {
+        if constexpr ((OP == SfpuType::eq) || (OP == SfpuType::ne)) {
             v_if(a == b) { result = 1.0f; }
             v_endif;
-        } else if constexpr (OP == SfpuType::lt || OP == SfpuType::gt) {
+        } else if constexpr ((OP == SfpuType::lt) || (OP == SfpuType::gt)) {
             v_if(a < b) { result = 1.0f; }
             v_endif;
         } else {
@@ -223,8 +223,8 @@ inline void calculate_binary_comp_fp32(
             v_endif;
         }
         // -0 and +0 are equal: not ordered strictly, equal for eq / le / ge.
-        constexpr float both_zero_result = (OP == SfpuType::lt || OP == SfpuType::gt) ? 0.0f : 1.0f;
-        v_if(mag_a == 0 && mag_b == 0) { result = both_zero_result; }
+        constexpr float both_zero_result = ((OP == SfpuType::lt) || (OP == SfpuType::gt)) ? 0.0f : 1.0f;
+        v_if((mag_a == 0) && (mag_b == 0)) { result = both_zero_result; }
         v_endif;
         // A NaN operand is neither ordered nor equal; ne inverts after the guard.
         v_if(mag_a > kInfBits) { result = 0.0f; }

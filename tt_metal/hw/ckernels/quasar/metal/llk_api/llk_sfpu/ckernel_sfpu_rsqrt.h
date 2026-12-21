@@ -39,7 +39,7 @@ sfpi_inline sfpi::vFloat _sfpu_rsqrt_body_(const sfpi::vFloat x) {
     sfpi::vFloat infinity = sfpi::sFloat16b(std::numeric_limits<float>::infinity());
     sfpi::vInt infinity_bits = sfpi::as<sfpi::vInt>(infinity);
 
-    y = y * (sfpi::vConstFloatPrgm1 + c * (sfpi::vConstFloatPrgm2 + c));
+    y = y * (sfpi::vConstFloatPrgm1 + (c * (sfpi::vConstFloatPrgm2 + c)));
     xy = x * y;
     negative_y = -y;
     sfpi::vFloat one_minus_xyy = 1.0f + (negative_y * xy);
@@ -48,7 +48,7 @@ sfpi_inline sfpi::vFloat _sfpu_rsqrt_body_(const sfpi::vFloat x) {
     sfpi::vInt infinity_minus_x_bits = infinity_bits - x_bits;
 
     // If x != inf and x != 0, refine with one Newton-Raphson step.
-    v_if(infinity_minus_x_bits != 0 && x_bits != 0) { y = one_minus_xyy * half_y + y; }
+    v_if((infinity_minus_x_bits != 0) && (x_bits != 0)) { y = (one_minus_xyy * half_y) + y; }
     // Otherwise, if x = 0 then y = inf; if x = inf then y = 0.
     v_else { y = sfpi::as<sfpi::vFloat>(infinity_minus_x_bits); }
     v_endif;

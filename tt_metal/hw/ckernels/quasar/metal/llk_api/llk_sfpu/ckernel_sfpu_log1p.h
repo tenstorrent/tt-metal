@@ -93,31 +93,31 @@ sfpi_inline sfpi::vFloat calculate_log1p_fp32(sfpi::vFloat a) {
 
             m = m + t;
             r = -0x1.92cp-5f;
-            r = r * m + 0x1.b84p-4f;
-            r = r * m + -0x1.0c4p-3f;
-            r = r * m + 0x1.274p-3f;
-            r = r * m + -0x1.55p-3f;
-            r = r * m + 0x1.998p-3f;
+            r = (r * m) + 0x1.b84p-4f;
+            r = (r * m) + -0x1.0c4p-3f;
+            r = (r * m) + 0x1.274p-3f;
+            r = (r * m) + -0x1.55p-3f;
+            r = (r * m) + 0x1.998p-3f;
             e_float = sfpi::convert<sfpi::vFloat>(abs_e, sfpi::RoundMode::Nearest);
-            r = r * m + sfpi::vConstFloatPrgm1;
+            r = (r * m) + sfpi::vConstFloatPrgm1;
             s = m * m;
-            r = r * m + sfpi::vConstFloatPrgm2;
-            r = r * m + -0.5f;
+            r = (r * m) + sfpi::vConstFloatPrgm2;
+            r = (r * m) + -0.5f;
         } else {
             // log1p(x) = x + x*x * (-0x1.008p-1 + x * (0x1.744p-2 + x * (-0x1p-2)))
 
             m = m + t;
             e_float = sfpi::convert<sfpi::vFloat>(abs_e, sfpi::RoundMode::Nearest);
-            r = neg_quarter * m + sfpi::vConstFloatPrgm1;
+            r = (neg_quarter * m) + sfpi::vConstFloatPrgm1;
             s = m * m;
-            r = r * m + sfpi::vConstFloatPrgm2;
+            r = (r * m) + sfpi::vConstFloatPrgm2;
         }
         // convert<vFloat> returns |e| as a real number in exponent-bit units;
         // restore sign and multiply by log(2) * 2^(-23) to recover k * log(2).
         e_float = sfpi::copysgn(e_float, sfpi::as<sfpi::vFloat>(e));
-        r = r * s + m;
+        r = (r * s) + m;
         sfpi::vFloat infinity = std::numeric_limits<float>::infinity();
-        r = e_float * sfpi::vConstFloatPrgm0 + r;
+        r = (e_float * sfpi::vConstFloatPrgm0) + r;
 
         // since u>=0, safely checks for u == NaN or u == inf
         v_if(sfpi::as<sfpi::vInt>(u) >= sfpi::as<sfpi::vInt>(infinity)) { r = u; }

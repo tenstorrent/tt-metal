@@ -32,10 +32,10 @@ sfpi_inline sfpi::vFloat unsigned_remainder_recip_scheduled(const sfpi::vMag& b,
 
     sfpi::vFloat inv_b_f = sfpi::approx_recip(b_f);
     // One NR step: inv_b = inv_b * (2 - b * inv_b)
-    sfpi::vFloat e = -inv_b_f * b_f + 1.0f;
+    sfpi::vFloat e = (-inv_b_f * b_f) + 1.0f;
     // Fill the refinement MAD's dependency slot with numerator magnitude preparation.
     prepare_numerator();
-    return e * inv_b_f + inv_b_f;
+    return (e * inv_b_f) + inv_b_f;
 }
 
 // Scalar callers hoist the reciprocal and have no per-row numerator to prepare here.
@@ -57,7 +57,7 @@ template <bool numerator_can_be_int_min = true>
 sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(
     sfpi::vMag a, sfpi::vFloat a_f, sfpi::vMag b, const sfpi::vFloat& inv_b_f) {
     // Initial quotient approximation: q = a * (1/b)
-    sfpi::vFloat q_f = a_f * inv_b_f + sfpi::vConstFloatPrgm0;
+    sfpi::vFloat q_f = (a_f * inv_b_f) + sfpi::vConstFloatPrgm0;
     sfpi::vUInt q = sfpi::exman(q_f);
 
     sfpi::vInt qb = sfpi::fractional_mul(q, b);
@@ -92,7 +92,7 @@ sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(
     // When q is zero, qb is also zero, so r=INT_MIN is the positive magnitude
     // 2**31. A negative residual with nonzero q instead needs a negative correction.
     if constexpr (numerator_can_be_int_min) {
-        v_if(r < 0 && q != 0) { tmp = -tmp; }
+        v_if((r < 0) && (q != 0)) { tmp = -tmp; }
         v_endif;
     } else {
         // A range-reduced unsigned numerator cannot produce the positive 2**31 residue.
@@ -161,7 +161,7 @@ sfpi_inline void calculate_remainder_int32_body(
     sfpi::vInt sign = a_signed ^ b_signed;
     v_if(a_signed < 0) { r = -r; }
     v_endif;
-    v_if(r != 0 && sign < 0) { r += b_signed; }
+    v_if((r != 0) && (sign < 0)) { r += b_signed; }
     v_endif;
 
     sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = r;
@@ -205,7 +205,7 @@ sfpi_inline void calculate_remainder_uint32_body(
     v_endif;
     // The above compare only tests sign(x - b), matching x >=u b except when b >= 2^31 and x < 2^31
     // Then x < b, remainder = x
-    v_if(b < 0 && a >= 0) { r = a; }
+    v_if((b < 0) && (a >= 0)) { r = a; }
     v_endif;
 
     sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = r;
@@ -225,7 +225,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat in0, sfpi::vFloat 
     sfpi::vFloat floor_div = _floor_body_(div_result);
 
     // Compute remainder = a - floor(a/b) * b
-    sfpi::vFloat result = a - floor_div * b;
+    sfpi::vFloat result = a - (floor_div * b);
 
     // Sign correction: remainder must match the sign of b (or be zero).
     // XOR of the float bit-patterns detects sign mismatch via the MSB,

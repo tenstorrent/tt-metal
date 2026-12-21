@@ -79,13 +79,13 @@ inline constexpr bool reduce_is_int_format() {
 /** @brief Whether @p FORMAT occupies a full 32-bit Dest word. */
 template <DataFormat FORMAT>
 inline constexpr bool reduce_is_32_bit_format() {
-    return FORMAT == DataFormat::Float32 || FORMAT == DataFormat::Int32;
+    return (FORMAT == DataFormat::Float32) || (FORMAT == DataFormat::Int32);
 }
 
 /** @brief Formats this kernel implements. */
 constexpr bool is_supported_reduce_format(DataFormat format) {
-    return format == DataFormat::Float32 || format == DataFormat::Float16_b || format == DataFormat::Float16 ||
-           format == DataFormat::Int32;
+    return (format == DataFormat::Float32) || (format == DataFormat::Float16_b) || (format == DataFormat::Float16) ||
+           (format == DataFormat::Int32);
 }
 
 // ============================================================================
@@ -114,7 +114,7 @@ inline void reduce_combine() {
     static_assert(DST <= p_sfpu::LREG7 && SRC <= p_sfpu::LREG7, "reduce may only write LREG0-7");
     static_assert(DST != SRC, "reduce_combine needs two distinct registers");
 
-    if constexpr (POOL_TYPE == PoolType::MAX || POOL_TYPE == PoolType::MIN) {
+    if constexpr ((POOL_TYPE == PoolType::MAX) || (POOL_TYPE == PoolType::MIN)) {
         constexpr std::uint32_t SWAP_IMM12 = IS_INT ? REDUCE_SWAP_IMM12_INT32 : REDUCE_SWAP_IMM12_FP32;
 
         if constexpr (POOL_TYPE == PoolType::MAX) {

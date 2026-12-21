@@ -66,7 +66,7 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat 
 
     // De-normalize to original range
     const sfpi::vFloat vConst1Ln2 = sfpi::vConstFloatPrgm0;           // vConst1Ln2 = 1.4426950408889634f;
-    sfpi::vFloat log2_result = exp_f32 + series_result * vConst1Ln2;  // exp correction: ln(1+x) + exp*ln(2)
+    sfpi::vFloat log2_result = exp_f32 + (series_result * vConst1Ln2);  // exp correction: ln(1+x) + exp*ln(2)
 
     // Step 2: Compute base**pow = 2**(pow * log2(base))
     // If (base, exponent) => (0, +inf) or (base, exponent) => (N, -inf) then output should be 0
@@ -140,7 +140,7 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat 
     // fires on -0 and would replace the 0 result with NaN for non-integer p.
     // pow == 0 falls through the guard and keeps 1.
     if constexpr (IS_POSITIVE_EXPONENT) {
-        v_if(abs_base == 0.f && pow > 0.f) { y = 0.0f; }
+        v_if((abs_base == 0.f) && (pow > 0.f)) { y = 0.0f; }
         v_endif;
     } else {
         v_if(abs_base == 0.f) {
@@ -171,8 +171,8 @@ sfpi_inline sfpi::vFloat _sfpu_pow2_f32_accurate_(sfpi::vFloat z) {
     constexpr float LN2_LO = -3.19461832987e-05f;
 
     sfpi::vFloat val = z * LN2;
-    sfpi::vFloat r_hi = k * LN2_HI + val;
-    sfpi::vFloat r = k * LN2_LO + r_hi;
+    sfpi::vFloat r_hi = (k * LN2_HI) + val;
+    sfpi::vFloat r = (k * LN2_LO) + r_hi;
 
     // Quasar: plain Horner as on Blackhole; the even/odd split needs more LRegs than this path has.
     sfpi::vFloat p = PolynomialEvaluator::eval<PolynomialEvaluator::NoSplit>(
@@ -215,7 +215,7 @@ sfpi_inline sfpi::vFloat _sfpu_pow2_f32_accurate_hilo_(sfpi::vFloat z_hi, sfpi::
     // fractional tail that a single-fp32 (z_hi+z_lo) would have discarded.
     sfpi::vFloat f = (s - k) + e;
 
-    sfpi::vFloat r = f * LN2_HI + f * LN2_LO;
+    sfpi::vFloat r = (f * LN2_HI) + (f * LN2_LO);
 
     // Quasar: plain Horner as on Blackhole; the even/odd split needs more LRegs than this path has.
     sfpi::vFloat p = PolynomialEvaluator::eval<PolynomialEvaluator::NoSplit>(
@@ -252,13 +252,13 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_61f_updated_(const sfpi::vFloat& base
     // Transform to z = (m - 1) / (m + 1)
     sfpi::vFloat m_plus_1 = m + 1.0f;  // t in [1.707, 2.414] since m in [sqrt(2)/2, sqrt(2)]
     // 1/t: initial guess 1.003f - 0.244f*t (linear interp on [1.7,2.4]), then Newton-Raphson y = y*(2 - t*y).
-    sfpi::vFloat recip = 1.003f - 0.244f * m_plus_1;
-    recip = recip * (2.0f - m_plus_1 * recip);  // 1st NR
-    recip = recip * (2.0f - m_plus_1 * recip);  // 2nd NR
+    sfpi::vFloat recip = 1.003f - (0.244f * m_plus_1);
+    recip = recip * (2.0f - (m_plus_1 * recip));  // 1st NR
+    recip = recip * (2.0f - (m_plus_1 * recip));  // 2nd NR
     // 3rd NR: two NR iterations leave a ~2 ULP reciprocal residual that, after the
     // atanh(z) log series and pow*log2 multiply, is the floor keeping 2.5 at 4 ULP.
     // One more quadratically-convergent step drives 1/(m+1) to full fp32 precision.
-    recip = recip * (2.0f - m_plus_1 * recip);  // 3rd NR for float32
+    recip = recip * (2.0f - (m_plus_1 * recip));  // 3rd NR for float32
     // z = (m-1)*recip. The subtract is kept separate rather than folded into a multiply-add:
     // the range reduction above leaves m in [sqrt(2)/2, sqrt(2)], which is inside [0.5, 2], so
     // Sterbenz's lemma makes m - 1 exact for every representable m and the only rounding left is
@@ -302,7 +302,7 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_61f_updated_(const sfpi::vFloat& base
     sfpi::vFloat pow_lo = pow - pow_hi;
 
     sfpi::vFloat z_hi = pow_hi * exp_f32;
-    sfpi::vFloat z_lo = pow_lo * exp_f32 + pow * (ln_m * vConst1Ln2);
+    sfpi::vFloat z_lo = (pow_lo * exp_f32) + (pow * (ln_m * vConst1Ln2));
     sfpi::vFloat y = _sfpu_pow2_f32_accurate_hilo_(z_hi, z_lo);
 
     v_if(base < 0.0f) {  // negative base
@@ -330,7 +330,7 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_61f_updated_(const sfpi::vFloat& base
     // fires on -0 and would replace the 0 result with NaN for non-integer p.
     // pow == 0 falls through the guard and keeps 1.
     if constexpr (IS_POSITIVE_EXPONENT) {
-        v_if(abs_base == 0.f && pow > 0.f) { y = 0.0f; }
+        v_if((abs_base == 0.f) && (pow > 0.f)) { y = 0.0f; }
         v_endif;
     } else {
         v_if(abs_base == 0.f) {

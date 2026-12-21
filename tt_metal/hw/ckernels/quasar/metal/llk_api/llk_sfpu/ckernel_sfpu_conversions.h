@@ -41,7 +41,7 @@ sfpi_inline sfpi::vInt _float_to_int32_positive_(sfpi::vFloat in) {
 // Rounds an fp32 result to bf16 for a Float16_b Dest; a 32-bit or Float16 Dest is left to the store.
 template <bool is_fp32_dest_acc_en, DataFormat DEST_16BIT_FORMAT>
 sfpi_inline sfpi::vFloat round_to_dest(sfpi::vFloat result) {
-    if constexpr (is_fp32_dest_acc_en || DEST_16BIT_FORMAT != DataFormat::Float16_b) {
+    if constexpr (is_fp32_dest_acc_en || (DEST_16BIT_FORMAT != DataFormat::Float16_b)) {
         return result;
     } else {
         return sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);

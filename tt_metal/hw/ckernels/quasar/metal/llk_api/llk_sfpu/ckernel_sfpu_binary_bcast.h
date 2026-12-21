@@ -332,7 +332,7 @@ inline void calculate_binary_bcast(
     if constexpr (DIM == BroadcastType::COL) {
         for (std::uint32_t face_pair = 0; face_pair < BCAST_FACE_PAIRS; face_pair++) {
             for (std::uint32_t band = 0; band < BCAST_BANDS_PER_FACE_PAIR; band++) {
-                const std::uint32_t offset = face_pair * BCAST_FACE_PAIR_STRIDE + band * BCAST_ROW_BAND_STRIDE;
+                const std::uint32_t offset = (face_pair * BCAST_FACE_PAIR_STRIDE) + (band * BCAST_ROW_BAND_STRIDE);
                 binary_bcast_col_band_(
                     bcast_base + offset /*bcast_addr*/,
                     data_base + offset /*data_addr*/,
@@ -344,7 +344,7 @@ inline void calculate_binary_bcast(
 
         for (std::uint32_t face_pair = 0; face_pair < BCAST_FACE_PAIRS; face_pair++) {
             for (std::uint32_t band = 0; band < BCAST_BANDS_PER_FACE_PAIR; band++) {
-                const std::uint32_t offset = face_pair * BCAST_FACE_PAIR_STRIDE + band * BCAST_ROW_BAND_STRIDE;
+                const std::uint32_t offset = (face_pair * BCAST_FACE_PAIR_STRIDE) + (band * BCAST_ROW_BAND_STRIDE);
                 binary_bcast_row_band_(data_base + offset /*data_addr*/, out_base + offset /*out_addr*/);
             }
         }
@@ -417,9 +417,9 @@ inline void _calculate_sfpu_binary_bcast_col_band_(
     const std::uint32_t data_offset = data_band * BCAST_ROW_BAND_STRIDE;
 
     binary_bcast_col_band_(
-        dst_index_bcast * BCAST_DEST_TILE_STRIDE + bcast_band * BCAST_ROW_BAND_STRIDE /*bcast_addr*/,
-        dst_index_data * BCAST_DEST_TILE_STRIDE + data_offset /*data_addr*/,
-        dst_index_out * BCAST_DEST_TILE_STRIDE + data_offset /*out_addr*/);
+        (dst_index_bcast * BCAST_DEST_TILE_STRIDE) + (bcast_band * BCAST_ROW_BAND_STRIDE) /*bcast_addr*/,
+        (dst_index_data * BCAST_DEST_TILE_STRIDE) + data_offset /*data_addr*/,
+        (dst_index_out * BCAST_DEST_TILE_STRIDE) + data_offset /*out_addr*/);
 }
 
 // ============================================================================
@@ -518,7 +518,7 @@ inline void _calculate_sfpu_normalize_bcast_col_full_tile_(
 
     for (std::uint32_t face_pair = 0; face_pair < BCAST_FACE_PAIRS; face_pair++) {
         for (std::uint32_t band = 0; band < BCAST_BANDS_PER_FACE_PAIR; band++) {
-            const std::uint32_t offset = face_pair * BCAST_FACE_PAIR_STRIDE + band * BCAST_ROW_BAND_STRIDE;
+            const std::uint32_t offset = (face_pair * BCAST_FACE_PAIR_STRIDE) + (band * BCAST_ROW_BAND_STRIDE);
 
             normalize_bcast_col_mean_<true /*PREFETCH_DATA*/>(mean_base + offset, data_base + offset);
             normalize_bcast_col_centre_and_scale_(inv_std_base + offset, out_base + offset);
@@ -557,7 +557,7 @@ inline void _calculate_sfpu_normalize_bcast_col_two_tiles_(
 
     for (std::uint32_t face_pair = 0; face_pair < BCAST_FACE_PAIRS; face_pair++) {
         for (std::uint32_t band = 0; band < BCAST_BANDS_PER_FACE_PAIR; band++) {
-            const std::uint32_t offset = face_pair * BCAST_FACE_PAIR_STRIDE + band * BCAST_ROW_BAND_STRIDE;
+            const std::uint32_t offset = (face_pair * BCAST_FACE_PAIR_STRIDE) + (band * BCAST_ROW_BAND_STRIDE);
 
             normalize_bcast_col_mean_<true /*PREFETCH_DATA*/>(mean_base + offset, first_base + offset);
             normalize_bcast_col_centre_and_scale_(inv_std_base + offset, first_base + offset);
@@ -607,7 +607,7 @@ inline void _calculate_sfpu_residual_normalize_bcast_col_full_tile_(
 
     for (std::uint32_t face_pair = 0; face_pair < BCAST_FACE_PAIRS; face_pair++) {
         for (std::uint32_t band = 0; band < BCAST_BANDS_PER_FACE_PAIR; band++) {
-            const std::uint32_t offset = face_pair * BCAST_FACE_PAIR_STRIDE + band * BCAST_ROW_BAND_STRIDE;
+            const std::uint32_t offset = (face_pair * BCAST_FACE_PAIR_STRIDE) + (band * BCAST_ROW_BAND_STRIDE);
             const std::uint32_t residual_addr = residual_base + offset;
 
             binary_bcast_col_load_band_(data_base + offset);
@@ -750,7 +750,7 @@ inline void _calculate_sfpu_normalize_bcast_scalar_full_tile_(
 
     for (std::uint32_t face_pair = 0; face_pair < BCAST_FACE_PAIRS; face_pair++) {
         for (std::uint32_t band = 0; band < BCAST_BANDS_PER_FACE_PAIR; band++) {
-            const std::uint32_t offset = face_pair * BCAST_FACE_PAIR_STRIDE + band * BCAST_ROW_BAND_STRIDE;
+            const std::uint32_t offset = (face_pair * BCAST_FACE_PAIR_STRIDE) + (band * BCAST_ROW_BAND_STRIDE);
             normalize_bcast_scalar_band_(data_base + offset /*data_addr*/, out_base + offset /*out_addr*/);
         }
     }
