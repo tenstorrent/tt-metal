@@ -30,6 +30,14 @@ constexpr std::uint32_t matmul_reuse_dir_k = 0;
 #include "llk_unpack_AB_matmul.h"
 #include "llk_unpack_common.h"
 
+// the DEST capacity of the sync and accumulation mode, which picks the context 1 zmask of Blackhole's unpack as the compute API's unpack does
+static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>();
+#ifdef ARCH_BLACKHOLE
+#define MATMUL_UNPACK_DEST_ARGS 0, 0, LLK_UNPACK_AUTO_TTSYNC_OFF, MAX_TILES_DEST
+#else
+#define MATMUL_UNPACK_DEST_ARGS
+#endif
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -93,7 +101,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     // does; the unpack MOP strides A by KT_DIM per output row and B by 1 per output column from there.
                     for (std::uint32_t j = 0; j < KT_DIM; j++)
                     {
-                        _llk_unpack_AB_matmul_<>(
+                        // the DEST capacity of the sync and accumulation mode picks the context 1 zmask, as the compute API's unpack does
+                        _llk_unpack_AB_matmul_<MATMUL_UNPACK_DEST_ARGS>(
                             addr_a,
                             addr_b,
                             j /*tile_index_a*/,
