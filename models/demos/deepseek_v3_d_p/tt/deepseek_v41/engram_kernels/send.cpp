@@ -57,7 +57,7 @@ void kernel_main() {
         conn.open();
     }
     const uint32_t done = get_semaphore(done_sem);
-    const bool ok = wait_min(done, count_hash * 2);
+    wait_min(done, count_hash * 2);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done), 0);
     const auto IB = TensorAccessor(ib_args, inbox, PKT);
     const uint32_t meta = buf;  // four lists for one owner
@@ -107,7 +107,7 @@ void kernel_main() {
             const uint32_t which = (g ^ first) & 1u;
             // One fixed-stride request per owner. Unused groups must have a zero count.
             mv[g * REQUEST_WORDS] = 0;
-            if (ok && which < (record & 3u)) {
+            if (which < (record & 3u)) {
                 const uint32_t slot = (record >> (2 + 5 * which)) & 31u;
                 const uint32_t xy = get_arg_val<uint32_t>(hash_xy + slot);
                 const uint32_t addr = items_base + (l * 3 + d % 3) * REQUEST_BYTES;

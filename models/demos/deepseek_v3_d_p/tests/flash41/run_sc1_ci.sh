@@ -24,7 +24,12 @@ case "$1" in
         # Stage tests need their own mode, prompt and results directory.
         files=()
         for file in "$tests"/test_flash41_*.py; do
-            [[ $file == "$tests/test_flash41_sc1.py" ]] || files+=("$file")
+            case "${file##*/}" in
+                test_flash41_sc1.py|test_flash41_schedule.py|test_flash41_metrics.py|test_flash41_scenarios.py) ;;
+                test_flash41_roles.py) files+=("$file::test_checkpoint_schedule") ;;
+                test_flash41_runtime.py) files+=("$file::test_native_cache_comparison") ;;
+                *) files+=("$file") ;;
+            esac
         done
         scripts/run_safe_pytest.sh --run-all "${files[@]}" \
             "$tests/pcc/test_mhc.py::test_v41_pre_handoff" "$tests/pcc/test_mhc.py::test_v41_checkpoint_handoff" -vv

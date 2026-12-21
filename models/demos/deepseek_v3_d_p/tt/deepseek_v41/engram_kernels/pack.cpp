@@ -39,20 +39,15 @@ void kernel_main() {
     const uint32_t tiles = rows + 32 * STAGE_BYTES;  // 8 tiles
     const uint32_t ptrs = tiles + 8 * 1088;          // the unit's 32 pointers
     const uint32_t go = get_semaphore(go_sem + LANE);
-    const bool ok = wait_min(go, 1);
     // Keep both increments if the second arrives before the converter starts.
-    if (!ok) {
-        return;
-    }
+    wait_min(go, 1);
     constexpr uint32_t TR = Q / 32;
     for (uint32_t u = u0; u < u1; ++u) {
         const uint32_t l = u / (TR * SLOTS);
         const uint32_t tr = u % TR;
         const uint32_t slot = (u / TR) % SLOTS;
         if (tr * 32 == PREFIX_TOKENS) {
-            if (!wait_min(go, 2)) {
-                return;
-            }
+            wait_min(go, 2);
             noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
         }
         // Both processors consume both wakeups, then pack disjoint tile rows.

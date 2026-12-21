@@ -37,7 +37,6 @@ PAGE_WORDS = PAGE // 4
 STAGE = 320  # staging row stride (64 B aligned DRAM pages)
 BLOCK_ROWS = 1 << 19  # upload block a chip
 TMAP_PAGE = 16  # token map entries a 64 B page
-TIMEOUT = 1 << 22
 
 
 _KERNELS = Path(__file__).with_name("engram_kernels")
@@ -259,14 +258,13 @@ class EngramLookup:
         self.region = self._plan.region
         self.inbox = alloc([1, 1, self.n * self.region, self.pkt // 4], ttnn.int32)
         self.out = {i: alloc([1, 1, self.Q, self.width], ttnn.bfloat8_b, ttnn.TILE_LAYOUT) for i in self.layers}
-        self.status = alloc([1, 1, 1, 16], ttnn.uint32)
         hub = ttnn.CoreCoord(0, 0)
         hcrs = _crs([hub])
         self.rows_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
 
         self.req_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
         self.early_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
-        self.io = [stage.tokens, stage.preceding, *self.out.values(), self.status]
+        self.io = [stage.tokens, stage.preceding, *self.out.values()]
         self.program = self._plan.build(self, self.io)
 
     def __call__(self):
@@ -354,7 +352,6 @@ class RequestPlan:
                 ROW_PAGE=PAGE,
                 STAGE_BYTES=STAGE,
                 TMAP_PAGE=TMAP_PAGE,
-                POLL_LIMIT=TIMEOUT,
                 PREFIX_TOKENS=_PREFIX_TOKENS,
                 PREFIX_ROWS=prefix_rows,
                 RESPONSE_ROWS=response_rows,
@@ -426,7 +423,6 @@ class RequestPlan:
             # one pair while the sender drains the other. Buffer 3 is filled once.
             prog.cbs = [
                 _buffer(0, workers, _PLAN_OFFSET + _LAYERS * op.Q * 4),
-                _buffer(1, [hub], 128),
                 _buffer(1, planners, 2 * 12288),
                 _buffer(1, packers, 2 * (32 * STAGE + 8 * 1088 + 128) + 64),
                 _buffer(1, senders, self.groups * self.request_bytes + 64),
@@ -439,7 +435,7 @@ class RequestPlan:
         return md
 
     def _kernels(self, op, io, prog, q, nodes, hub, planners, packers, senders, groups):
-        ids, tail, out0, out1, status = io
+        ids, tail, out0, out1 = io
         chip = divmod(q, op.C)
 
         def address(tensor: ttnn.Tensor) -> int:
@@ -454,7 +450,6 @@ class RequestPlan:
         send_xy = [_xy(op.mesh, c) for c in senders]
         rt = ttnn.RuntimeArgs()
         rt[hub.x][hub.y] = [
-            address(status),
             semaphore(op.rows_sem),
             0,
             len(plan_xy),
@@ -466,7 +461,7 @@ class RequestPlan:
             *send_xy,
             semaphore(op.early_sem),
         ]
-        kernels = [self._kernel("coordinator", [hub], [op.n] + _accessors(status), rt)]
+        kernels = [self._kernel("coordinator", [hub], [op.n], rt)]
         # Each planner publishes only to senders that consume its slot. Both
         # lanes signal the union of consumers even if one layer has no requests.
         needed = [set().union(*(self.owner_slots[d] for d in peers)) for peers in groups.values()]

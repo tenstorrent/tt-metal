@@ -13,13 +13,9 @@ from safetensors import safe_open
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
-from models.demos.deepseek_v3_d_p.tests.test_flash41_input import CHUNK, _read, _request
+from models.demos.deepseek_v3_d_p.tests.flash41.payload import CHUNK, build_payload, gather_rows, read_shards
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.front import FlashFront
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.identity import FlashCheckpoint
-
-
-def _host(tensor):
-    return torch.cat([ttnn.to_torch(x).reshape(160, -1) for x in ttnn.get_device_tensors(ttnn.from_device(tensor))])
 
 
 @pytest.mark.timeout(1800)
@@ -40,7 +36,7 @@ def test_flash_front(mesh_device):
     front = FlashFront(mesh, FlashCheckpoint(root), Path(os.environ["SC1_CACHE"]), num_users=2, max_seq_len=len(tokens))
 
     def request(slot, start, end):
-        return _request(mesh, PrefillChunk(slot, start, end), 0, prompt=tokens, capacity=len(tokens))[:2]
+        return build_payload(mesh, PrefillChunk(slot, start, end), 0, prompt=tokens, capacity=len(tokens))[:2]
 
     first = request(0, 0, CHUNK)
     ids, meta = [ttnn.to_device(t, mesh) for t in first]
@@ -66,25 +62,24 @@ def test_flash_front(mesh_device):
             replace(1, 0, end)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
             cap = end // 64 * 64
-            assert (_read(positions) != 2**32 - 1).sum() == cap
+            assert (read_shards(positions) != 2**32 - 1).sum() == cap
             for t in rows.values():
-                assert not torch.count_nonzero(_host(t)[cap:])
+                assert not torch.count_nonzero(gather_rows(t)[cap:])
         replace(0, 10 * CHUNK, len(tokens))
         ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
 
         def verify():
-            assert not _read(front.lookup.status).any()
-            assert torch.equal(_read(positions).flatten(), torch.arange(10 * CHUNK, len(tokens)))
+            assert torch.equal(read_shards(positions).flatten(), torch.arange(10 * CHUNK, len(tokens)))
             with safe_open(chunk / "layer_00.safetensors", framework="pt") as f:
                 x = f.get_tensor("in")
-                assert torch.equal(_host(streams), x[:, :-4])
-                assert torch.equal(_host(pre), x[:, -4:])
+                assert torch.equal(gather_rows(streams), x[:, :-4])
+                assert torch.equal(gather_rows(pre), x[:, -4:])
             for layer, tensor in rows.items():
                 with safe_open(chunk / f"layer_{layer:02d}.safetensors", framework="pt") as f:
                     expected = ttnn.from_torch(
                         f.get_tensor("engram_rows").float(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT
                     )
-                    torch.testing.assert_close(_host(tensor), ttnn.to_torch(expected), rtol=0, atol=0)
+                    torch.testing.assert_close(gather_rows(tensor), ttnn.to_torch(expected), rtol=0, atol=0)
 
         verify()
         # Check the same buffers again after back-to-back asynchronous replays.

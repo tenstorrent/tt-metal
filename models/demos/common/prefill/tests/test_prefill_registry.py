@@ -14,6 +14,7 @@ import pytest
 from models.demos.common.prefill.adapter import ADAPTER_PATHS, get_adapter, selected_adapter, validate_manifest_model
 
 SUPPORTED = {
+    "deepseek_v41_flash_d_p",
     "glm_5_3",
     "glm_5_4",
     "kimi_k3",
