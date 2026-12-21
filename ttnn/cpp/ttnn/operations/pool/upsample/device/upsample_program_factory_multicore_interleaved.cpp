@@ -22,6 +22,120 @@ namespace ttnn::prim {
 using namespace tt::tt_metal;
 namespace metal2 = tt::tt_metal;
 
+namespace {
+
+// Returns run args that set only the input and output tensors.
+metal2::ProgramRunArgs tensor_run_args(const Tensor& input, const Tensor& output) {
+    metal2::ProgramRunArgs run_args;
+    run_args.tensor_args = {
+        {metal2::TensorParamName{"input"}, metal2::TensorArgument{input.mesh_tensor()}},
+        {metal2::TensorParamName{"output"}, metal2::TensorArgument{output.mesh_tensor()}},
+    };
+    return run_args;
+}
+
+// The split of the input's blocks over the cores, used by both the program and
+// its run args. A block is one row of tiles for tiled input and one row of
+// elements for row-major input. Counting cores down each column, the first
+// num_cores_group_1 take work_per_core_group_1 blocks each, and the rest take
+// one fewer.
+struct InterleavedWorkSplit {
+    std::uint32_t pages_per_block = 1;
+    std::uint32_t num_cores = 0;
+    std::uint32_t num_cores_group_1 = 0;
+    CoreRangeSet all_cores;
+    std::uint32_t work_per_core_group_1 = 0;
+    std::uint32_t work_per_core_group_2 = 0;
+};
+
+InterleavedWorkSplit interleaved_work_split(const Tensor& input, const CoreCoord& grid) {
+    std::uint32_t pages_per_block = 1;
+    std::uint32_t num_blocks = input.physical_volume() / input.padded_shape()[-1];
+    if (input.layout() == Layout::TILE) {
+        const auto& tile_shape = input.tensor_spec().tile().get_tile_shape();
+        pages_per_block = input.padded_shape()[-1] / tile_shape[1];
+        num_blocks /= tile_shape[0];
+    }
+    const auto [num_cores, all_cores, core_group_1, core_group_2, work_per_core_group_1, work_per_core_group_2] =
+        split_work_to_cores(grid, num_blocks);
+    return InterleavedWorkSplit{
+        .pages_per_block = pages_per_block,
+        .num_cores = num_cores,
+        .num_cores_group_1 = core_group_1.num_cores(),
+        .all_cores = all_cores,
+        .work_per_core_group_1 = work_per_core_group_1,
+        .work_per_core_group_2 = work_per_core_group_2,
+    };
+}
+
+// Returns the run args of every core: its block range and, for tiled input,
+// its block count.
+metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& output) {
+    const metal2::KernelSpecName READER{"reader"};
+    const metal2::KernelSpecName WRITER{"writer"};
+    const metal2::KernelSpecName COMPUTE{"compute"};
+
+    const bool is_tiled_layout = input.layout() == Layout::TILE;
+    const auto& output_shape = output.padded_shape();
+    const auto grid = output.device()->compute_with_storage_grid_size();
+    const InterleavedWorkSplit split = interleaved_work_split(input, grid);
+
+    metal2::KernelRunArgs reader_run_args{.kernel = READER};
+    metal2::KernelRunArgs writer_run_args{.kernel = WRITER};
+    metal2::KernelRunArgs compute_run_args{.kernel = COMPUTE};
+    for (std::uint32_t i = 0, blocks_processed = 0; i < split.num_cores; i++) {
+        const CoreCoord core = {i / grid.y, i % grid.y};
+        const std::uint32_t blocks_per_core =
+            i < split.num_cores_group_1 ? split.work_per_core_group_1 : split.work_per_core_group_2;
+        const std::uint32_t reader_units = blocks_per_core * split.pages_per_block;
+        const std::uint32_t reader_start = blocks_processed * split.pages_per_block;
+
+        metal2::AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values, core, {{"num_pages", reader_units}, {"start_page_id", reader_start}});
+        metal2::AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"num_blocks_to_read", blocks_per_core},
+             {"start_block_id", blocks_processed},
+             {"height", output_shape[1]},
+             {"width", output_shape[2]}});
+        if (is_tiled_layout) {
+            metal2::AddRuntimeArgsForNode(
+                compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", blocks_per_core}});
+        }
+
+        blocks_processed += blocks_per_core;
+    }
+    metal2::ProgramRunArgs run_args = tensor_run_args(input, output);
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    if (is_tiled_layout) {
+        run_args.kernel_run_args.push_back(std::move(compute_run_args));
+    }
+    return run_args;
+}
+
+}  // namespace
+
+bool upsample_interleaved_is_shape_free(const UpsampleParams& operation_attributes, const Tensor& input_tensor) {
+    // The writer steps through logical rows, so the rows split over the cores
+    // must not include padding.
+    return operation_attributes.runtime_shape && input_tensor.layout() == Layout::ROW_MAJOR &&
+           !input_tensor.is_sharded() && !operation_attributes.output_mem_config.is_sharded() &&
+           input_tensor.logical_volume() != 0 && input_tensor.padded_shape() == input_tensor.logical_shape();
+}
+
+metal2::ProgramRunArgs UpsampleMultiCoreInterleavedProgramFactory::override_runtime_arguments(
+    const UpsampleParams& operation_attributes,
+    const Tensor& input_tensor,
+    Tensor& output_tensor,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    if (!upsample_interleaved_is_shape_free(operation_attributes, input_tensor)) {
+        // The hash holds the full shapes, so only the tensors change.
+        return tensor_run_args(input_tensor, output_tensor);
+    }
+    return interleaved_run_args(input_tensor, output_tensor);
+}
+
 ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFactory::create_program_artifacts(
     const UpsampleParams& operation_attributes, const Tensor& input_tensor, Tensor& output_tensor) {
     const metal2::KernelSpecName READER{"reader"};
@@ -55,17 +169,9 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
     const tt::DataFormat input_cb_data_format = datatype_to_dataformat_converter(input.dtype());
     const tt::DataFormat output_cb_data_format = datatype_to_dataformat_converter(output.dtype());
 
-    const auto& output_shape = output.padded_shape();
-    MeshDevice* const device = output.device();
-
-    const auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
-    const std::uint32_t num_cores_y = compute_with_storage_grid_size.y;
-
     // Declare variables that will be set based on layout
     std::uint32_t input_unit_size;
     std::uint32_t output_unit_size;
-    std::uint32_t input_cb_required_pages;
-    std::uint32_t work_units_to_split;
     std::uint32_t aligned_input_unit_size;  // Size used for CB creation
 
     if (is_tiled_layout) {
@@ -73,44 +179,21 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
         input_unit_size = tt::tile_size(input_cb_data_format);
         output_unit_size = tt::tile_size(output_cb_data_format);
         aligned_input_unit_size = input_unit_size;
-
-        const std::uint32_t input_tensor_width = input.padded_shape()[-1];
-        const std::uint32_t input_tensor_height = input.physical_volume() / input_tensor_width;
-
-        const auto& tile_shape = input.tensor_spec().tile().get_tile_shape();
-        const std::uint32_t tile_height = tile_shape[0];
-        const std::uint32_t tile_width = tile_shape[1];
-
-        const std::uint32_t num_input_tiles_in_row = input_tensor_width / tile_width;
-        const std::uint32_t num_input_tiles_in_col = input_tensor_height / tile_height;
-
-        /*
-        For tiled layout, a unit of work (input wise) is a row of tiles
-        */
-
-        input_cb_required_pages = num_input_tiles_in_row;  // for CB sizing
-        work_units_to_split = num_input_tiles_in_col;      // for work splitting
     } else {
         // Row-major layout specific calculations
         input_unit_size = input.padded_shape()[-1] * input.element_size();
         output_unit_size = output.padded_shape()[-1] * output.element_size();
-        aligned_input_unit_size =
-            tt::round_up(input_unit_size, tt::tt_metal::experimental::get_device_properties(*device).dram_alignment());
-
-        /*
-        For Row-major layout, a unit of work is one row (stick) of the input tensor
-        */
-
-        input_cb_required_pages = 1;                                               // One input unit is required in CB
-        work_units_to_split = input.physical_volume() / input.padded_shape()[-1];  // N*H*W unit split
+        aligned_input_unit_size = tt::round_up(
+            input_unit_size, tt::tt_metal::experimental::get_device_properties(*output.device()).dram_alignment());
     }
 
-    const auto [num_cores, all_cores, core_group_1, core_group_2, work_per_core_group_1, work_per_core_group_2] =
-        split_work_to_cores(compute_with_storage_grid_size, work_units_to_split);
+    const InterleavedWorkSplit split =
+        interleaved_work_split(input, output.device()->compute_with_storage_grid_size());
+    const CoreRangeSet& all_cores = split.all_cores;
 
     // Create dataflow buffers
-    std::uint32_t num_pages_in_input_cb = input_cb_required_pages;
-    if (work_per_core_group_1 != 1) {
+    std::uint32_t num_pages_in_input_cb = split.pages_per_block;
+    if (split.work_per_core_group_1 != 1) {
         // Double buffer if the core is processing 2+ blocks
         num_pages_in_input_cb *= 2;
     }
@@ -193,14 +276,19 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
+    // The row width, and so the page size, stays in the key.
+    metal2::TensorSpecRelaxations relaxations;
+    relaxations.dynamic_tensor_shape = upsample_interleaved_is_shape_free(operation_attributes, input_tensor);
+    relaxations.match_page_size = relaxations.dynamic_tensor_shape;
+
     metal2::ProgramSpec spec{
         .name = "upsample_multicore_interleaved",
         .kernels = {reader, writer},
         .dataflow_buffers = {src0_dfb},
         .tensor_parameters =
             {
-                {.unique_id = INPUT, .spec = input_mesh.tensor_spec()},
-                {.unique_id = OUTPUT, .spec = output_mesh.tensor_spec()},
+                {.unique_id = INPUT, .spec = input_mesh.tensor_spec(), .relaxations = relaxations},
+                {.unique_id = OUTPUT, .spec = output_mesh.tensor_spec(), .relaxations = relaxations},
             },
     };
     if (out_dfb) {
@@ -240,55 +328,8 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
     }
 
     // Per-core runtime args
-    /*
-    For tiled input, a block refers to a row of input tiles
-    For row-major input, a block refers to a single input row (stick)
-    */
-    metal2::ProgramRunArgs run_args;
-    metal2::KernelRunArgs reader_run_args{.kernel = READER};
-    metal2::KernelRunArgs writer_run_args{.kernel = WRITER};
-    metal2::KernelRunArgs compute_run_args{.kernel = COMPUTE};
-
-    for (std::uint32_t i = 0, blocks_processed = 0; i < num_cores; i++) {
-        const CoreCoord core = {i / num_cores_y, i % num_cores_y};
-        std::uint32_t blocks_per_core = 0;
-        if (core_group_1.contains(core)) {
-            blocks_per_core = work_per_core_group_1;
-        } else if (core_group_2.contains(core)) {
-            blocks_per_core = work_per_core_group_2;
-        } else {
-            TT_ASSERT(false, "Core not in specified core ranges");
-        }
-
-        const std::uint32_t reader_units = blocks_per_core * input_cb_required_pages;
-        const std::uint32_t reader_start = blocks_processed * input_cb_required_pages;
-
-        metal2::AddRuntimeArgsForNode(
-            reader_run_args.runtime_arg_values, core, {{"num_pages", reader_units}, {"start_page_id", reader_start}});
-        metal2::AddRuntimeArgsForNode(
-            writer_run_args.runtime_arg_values,
-            core,
-            {{"num_blocks_to_read", blocks_per_core},
-             {"start_block_id", blocks_processed},
-             {"height", output_shape[1]},
-             {"width", output_shape[2]}});
-        if (is_tiled_layout) {
-            metal2::AddRuntimeArgsForNode(
-                compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", blocks_per_core}});
-        }
-
-        blocks_processed += blocks_per_core;
-    }
-    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
-    if (is_tiled_layout) {
-        run_args.kernel_run_args.push_back(std::move(compute_run_args));
-    }
-    run_args.tensor_args = {
-        {INPUT, metal2::TensorArgument{input_mesh}},
-        {OUTPUT, metal2::TensorArgument{output_mesh}},
-    };
-
-    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec), .run_params = interleaved_run_args(input, output)};
 }
 
 }  // namespace ttnn::prim
