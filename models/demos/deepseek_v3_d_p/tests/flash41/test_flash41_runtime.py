@@ -503,6 +503,20 @@ def test_engram_retry_before_first_block(tmp_path, monkeypatch, engram_checkpoin
     assert tables.engram_artifact(ck, tmp_path, 1).verify() == path
 
 
+def test_engram_rejects_shared_partial(tmp_path, engram_checkpoint, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables
+
+    target = tables.engram_artifact(engram_checkpoint, tmp_path, 1).path
+    partial = target.with_suffix(".partial")
+    unrelated = tmp_path / "unrelated"
+    unrelated.touch()
+    partial.hardlink_to(unrelated)
+    with expect_error(ValueError, "Invalid incomplete table"):
+        tables.prepare(engram_checkpoint, tmp_path, 1)
+    assert unrelated.read_bytes() == b""
+    assert partial.samefile(unrelated) and not target.exists()
+
+
 @pytest.mark.parametrize("damage", [None, "replace", "overwrite"])
 def test_engram_retry_publication(tmp_path, monkeypatch, engram_checkpoint, expect_error, damage):
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables

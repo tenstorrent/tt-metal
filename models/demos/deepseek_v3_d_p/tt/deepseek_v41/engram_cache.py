@@ -18,6 +18,7 @@ Build once on the CPU, outside the device lock. Keep caches separate for each ch
 """
 
 import json
+import stat
 from pathlib import Path
 
 import numpy as np
@@ -181,15 +182,19 @@ def prepare(
         else:
             block = BLOCK_ROWS
             restart = 0
-            if partial.is_symlink() or (progress.manifest.exists() and not partial.exists()):
-                raise ValueError(f"Invalid incomplete table {partial}")
-            if partial.exists():
-                size = partial.stat().st_size
-                restart = size // 272
+            try:
+                info = partial.lstat()
+            except FileNotFoundError:
+                if progress.manifest.exists():
+                    raise ValueError(f"Invalid incomplete table {partial}") from None
+            else:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError(f"Invalid incomplete table {partial}")
+                restart = info.st_size // 272
                 if restart > count or (restart != count and restart % block):
                     raise ValueError(f"Invalid incomplete table {partial}")
                 # The first pack may have failed just after opening an empty file.
-                if size or progress.manifest.exists():
+                if info.st_size or progress.manifest.exists():
                     replace(progress, shape=(restart, 272)).verify()
             with partial.open("ab") as out:
                 for lo in range(restart, count, block):
