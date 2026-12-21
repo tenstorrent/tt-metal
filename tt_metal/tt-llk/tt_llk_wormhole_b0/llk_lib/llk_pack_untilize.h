@@ -22,18 +22,21 @@ using namespace ckernel::packer;
  * @brief Whether an untilize waits for the packers to drain before moving their L1 destination.
  *
  * An untilized row is one output stream over the block's PACRs, and its tail is still being written after the closing
- * PACR issues. REG2FLOP does not wait for it, so a row of more than 512 B (more than 4 Float32 tiles, or more than 8
- * 16-bit ones) can still be in flight when the next row's or the next call's destination is written, and some of its
- * datums come out wrong. Only those rows pay for the stall, which costs about as much as their pack.
+ * PACR issues. REG2FLOP does not wait for it. A 32-bit output row of more than 512 B (more than 4 tiles) packed from a
+ * 16-bit Dest, while math writes the other Dest half, can still be in flight when the next row's or the next call's
+ * destination is written, and some of its datums come out wrong. 16-bit output rows of up to 16 tiles and 32-bit ones
+ * from a full-sync Dest drain in time, but the Dest width is not known here, so every 32-bit output row of more than
+ * 4 tiles pays for the stall, which costs about as much as its pack.
  *
  * @param pack_dst_format: Output data format.
  * @param block_ct_dim: Tiles per block row.
- * @return True when a block row is more than 512 B.
+ * @return True for a 32-bit output block row of more than 512 B.
  */
 inline bool _llk_pack_untilize_syncs_row_address_(const std::uint32_t pack_dst_format, const std::uint32_t block_ct_dim)
 {
     constexpr std::uint32_t max_unsynced_row_bytes = 512;
-    return SCALE_DATUM_SIZE(pack_dst_format, block_ct_dim * TILE_C_DIM) > max_unsynced_row_bytes;
+    const bool is_32_bit_output                    = SCALE_DATUM_SIZE(pack_dst_format, 1) == sizeof(std::uint32_t);
+    return is_32_bit_output && SCALE_DATUM_SIZE(pack_dst_format, block_ct_dim * TILE_C_DIM) > max_unsynced_row_bytes;
 }
 
 /**

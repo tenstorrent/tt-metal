@@ -340,57 +340,20 @@ def test_pack_untilize(
 
 
 # (input, output, Dest accumulation, Dest sync, tiles per row, tiles per block) around the
-# 512 B block row past which Wormhole waits for each row to drain before moving the packers'
-# L1 destination: 4- and 8-tile rows of 512 B run unsynced, wider ones synced.
+# 512 B block row past which Wormhole waits for a 32-bit output row to drain before moving the
+# packers' L1 destination. A 5-tile Float32 row from a 16-bit half-sync Dest fails without the
+# wait; 4-tile Float32 rows and 16-bit rows of up to 16 tiles run without it.
+_BF16, _FP32 = DataFormat.Float16_b, DataFormat.Float32
+_NO, _YES = DestAccumulation.No, DestAccumulation.Yes
+_HALF, _FULL = DestSync.Half, DestSync.Full
 PACK_UNTILIZE_ROW_SYNC_CASES = [
-    (
-        DataFormat.Float16_b,
-        DataFormat.Float32,
-        DestAccumulation.No,
-        DestSync.Half,
-        8,
-        4,
-    ),
-    (
-        DataFormat.Float16_b,
-        DataFormat.Float32,
-        DestAccumulation.No,
-        DestSync.Half,
-        16,
-        4,
-    ),
-    (
-        DataFormat.Float16_b,
-        DataFormat.Float32,
-        DestAccumulation.No,
-        DestSync.Half,
-        10,
-        5,
-    ),
-    (
-        DataFormat.Float16_b,
-        DataFormat.Float16_b,
-        DestAccumulation.No,
-        DestSync.Full,
-        16,
-        8,
-    ),
-    (
-        DataFormat.Float16_b,
-        DataFormat.Float32,
-        DestAccumulation.No,
-        DestSync.Full,
-        16,
-        8,
-    ),
-    (
-        DataFormat.Float32,
-        DataFormat.Float32,
-        DestAccumulation.Yes,
-        DestSync.Full,
-        16,
-        8,
-    ),
+    (_BF16, _FP32, _NO, _HALF, 8, 4),
+    (_BF16, _FP32, _NO, _HALF, 16, 4),
+    (_BF16, _FP32, _NO, _HALF, 10, 5),
+    (_BF16, _BF16, _NO, _FULL, 16, 8),
+    (_BF16, _BF16, _NO, _FULL, 32, 16),
+    (_BF16, _FP32, _NO, _FULL, 16, 8),
+    (_FP32, _FP32, _YES, _FULL, 16, 8),
 ]
 
 
