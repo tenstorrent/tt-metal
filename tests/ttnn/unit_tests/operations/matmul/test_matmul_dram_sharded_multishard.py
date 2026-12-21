@@ -7,7 +7,8 @@
 in0_block_w may be a multiple of the activation shard width; the sender gathers the shards over the
 NoC before the multicast. These cases cover shards_per_block 1, 2, 4 and 8, the three weight dtypes
 (bfloat4_b makes the factory fall back to one shard per block on a narrow N), a K that is not a tile
-multiple (the last block's sender pads the last K tile), and the fp32 / bf16 accumulation formats.
+multiple (the last block's sender pads the last K tile), the fp32 / bf16 accumulation formats, and a
+one-core placement, where the in0 multicast group is the sender alone.
 """
 
 import math
@@ -19,20 +20,14 @@ import ttnn
 from tt_py_test_utils_common.utility_functions import comp_pcc
 
 
-def _dram_bank0_worker(device):
-    # Quasar has no bank-to-worker assignment in the runtime; the op gives bank 0 the first compute core.
-    if device.arch() == ttnn.device.Arch.QUASAR:
-        return ttnn.CoreCoord(0, 0)
-    return device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)[0]
-
-
 def _dram_sharded_matmul(device, k, n, in1_dtype, num_storage_cores, in0_block_w, fp32_acc, k_logical=None):
     k_logical = k_logical or k
     dram_x = device.dram_grid_size().x
     if num_storage_cores == 1:
         # A single storage core sits on the worker core of DRAM bank 0. When only that bank holds
         # in1 data, the op then runs on one core, and the in0 multicast group is the sender alone.
-        core = _dram_bank0_worker(device)
+        # The core must be the one that the DRAM-sharded matmul program factory assigns to bank 0.
+        core = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)[0]
         grid = ttnn.CoreRangeSet({ttnn.CoreRange(core, core)})
     else:
         grid = (

@@ -20,7 +20,7 @@
 
 // A K block within one activation shard is strided in M. Multicast its row slices
 // directly, avoiding a staging copy. Whole shards and gathered blocks are contiguous. The block lands dst_offset
-// bytes past dst's write pointer.
+// bytes past dst's write pointer. A group of one core gets a unicast copy in place of the multicast.
 template <bool IncludeSource, typename DFB>
 FORCE_INLINE void multicast_block(const Noc& noc, uint32_t src, const DFB& dst, uint32_t dst_offset) {
     constexpr uint32_t tile_bytes = get_tile_size(dfb::in0);
@@ -37,15 +37,12 @@ FORCE_INLINE void multicast_block(const Noc& noc, uint32_t src, const DFB& dst, 
             // The multicast group is this core alone, so the block only moves between two buffers of this
             // core. A multicast whose rectangle holds only the sender never completes with path reservation
             // on, so the copy is a unicast write to this core's own NoC address.
-            UnicastEndpoint self;
             noc.async_write(
                 CoreLocalMem<uint32_t>(src + row * source_stride),
-                self,
+                CoreLocalMem<uint32_t>(dst.get_write_ptr() + dst_offset + row * row_bytes),
                 bytes,
                 {},
-                {.noc_x = get_arg(args::in0_mcast_dest_noc_start_x),
-                 .noc_y = get_arg(args::in0_mcast_dest_noc_start_y),
-                 .addr = dst.get_write_ptr() + dst_offset + row * row_bytes});
+                {});
         } else if constexpr (IncludeSource) {
             noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
                 CoreLocalMem<uint32_t>(src + row * source_stride),
