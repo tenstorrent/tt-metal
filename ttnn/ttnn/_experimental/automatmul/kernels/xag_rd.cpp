@@ -74,6 +74,25 @@ void kernel_main() {
 #endif
     }
 #endif
+#ifdef XAG_ROW2
+    // GCL13 (DESIGN.md 2.109): the 2-tile row form. Every plain data packet has the same header (1 hop, a 2-chunk scatter
+    // of PKT bytes; the sender patches the 2 destination addresses): built once per ring slot here. A packet that carries
+    // the arrival increment rewrites its slot's header to the fused form and marks the slot (fmask), and the next plain
+    // packet in that slot restores the plain form
+    static_assert(TPP == 2 && !RS && !PROBE, "XAG_ROW2: the store-and-forward 2-tile gather");
+    static_assert(W % 2 == 0, "XAG_ROW2: a packet's 2 tiles are columns c, c + 1 (c even) of one K-block row");
+    static_assert(NSLOT <= 32, "XAG_ROW2: one mask bit per slot");
+#if defined(XAG_MC) || defined(XAG_F2D)
+#error "XAG_ROW2: the 1D store-and-forward gather only"
+#endif
+    for (uint32_t k = 0; k < NSLOT; ++k) {
+        volatile PACKET_HEADER_TYPE* h0 = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(ring + k * SLOT + POFF - HSZ);
+        h0->to_chip_unicast(1);
+        h0->to_noc_unicast_scatter_write(
+            tt::tt_fabric::NocUnicastScatterCommandHeader({0, 0}, {static_cast<uint16_t>(TB)}), PKT);
+    }
+    uint32_t fmask = 0, sbit = 1;  // slots whose header is the fused-increment form; the current slot's bit
+#endif
 #ifdef XAG_F2D
     // GCL9 (DESIGN.md 2.89): every slot's header gets this worker's 2D route once (runtime args 5 / 6: the neighbour's
     // fabric chip and mesh ids); the loop below writes only the NoC command fields
@@ -281,6 +300,55 @@ void kernel_main() {
                     lc[LC_INC] = 0;
                 }
             }
+#elif defined(XAG_ROW2)
+            // GCL13 (DESIGN.md 2.109): the 2-tile row form: the packet's tiles are columns c, c + 1 (c even) of one
+            // K-block row, consecutive pages in X and in G (every Cur page form is linear in c): the first page's bank and
+            // offset once, the second tile the next bank (the next bank row past bank 7); the destination pages likewise
+            {
+#ifdef XAG_NAT
+                const uint32_t dg0 = cur.gn(nat_slice(sk));  // GCL2: natural G (RS is never natural)
+                const uint32_t pg0 = fromx ? cur.xp() : dg0;  // (a forwarded tile sits at the same pages here)
+                (void)phoff;
+#else
+                const uint32_t pg0 = (fromx ? cur.xp() : cur.gp(g.src)) + phoff;
+                const uint32_t dg0 = cur.gp(g.dst) + phoff;
+#endif
+                const uint32_t b0 = pg0 & 7u;
+                const uint32_t a0 = base + (pg0 >> 3) * TB;
+                noc_async_read_set_trid(itrid);
+                amm_dram_read(get_noc_addr_from_bank_id<true>(b0, a0, noc_index), slot + POFF, TB);
+                amm_dram_read(get_noc_addr_from_bank_id<true>(b0 == 7u ? 0u : b0 + 1u, b0 == 7u ? a0 + TB : a0, noc_index),
+                              slot + POFF + TB, TB);
+                noc_async_read_set_trid(0);
+                itrid = itrid == 15 ? 1 : itrid + 1;
+                volatile tt_l1_ptr uint32_t* lc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot);
+                lc[2] = dg0;
+                lc[3] = dg0 + 1;
+                if ((j + 1 - last_inc) >= CH || j + 1 == seg_end) {
+                    reinterpret_cast<volatile PACKET_HEADER_TYPE*>(slot + POFF - HSZ)
+                        ->to_noc_fused_unicast_scatter_write_atomic_inc(
+                            tt::tt_fabric::NocUnicastScatterAtomicIncFusedCommandHeader(
+                                {0, 0}, arr_noc, {static_cast<uint16_t>(TB)}, static_cast<uint16_t>(j + 1 - last_inc), true),
+                            PKT);
+                    last_inc = j + 1;
+                    fmask |= sbit;
+                } else if (fmask & sbit) {
+                    reinterpret_cast<volatile PACKET_HEADER_TYPE*>(slot + POFF - HSZ)
+                        ->to_noc_unicast_scatter_write(
+                            tt::tt_fabric::NocUnicastScatterCommandHeader({0, 0}, {static_cast<uint16_t>(TB)}), PKT);
+                    fmask &= ~sbit;
+                }
+                if constexpr (LOCAL_COPY) {  // standalone gather: the forward worker also copies its own tiles to block 0
+#ifdef XAG_NAT
+                    const uint32_t l0 = cur.gn(NAT_RANK);
+#else
+                    const uint32_t l0 = cur.gp(0);
+#endif
+                    lc[0] = lcopy ? l0 : 0xffffffffu;
+                    lc[1] = l0 + 1;
+                }
+            }
+            sbit = sbit == (1u << (NSLOT - 1)) ? 1u : sbit << 1;
 #else
             Cur c1 = cur;
             c1.adv(1);

@@ -249,6 +249,10 @@ std::vector<ProgramDescriptor> die_programs(
                 if (gather_row4(s.tpp, s.kbw)) {  // GCL3: a packet's 4 tiles are consecutive pages (xag_rd.cpp)
                     rd.back().defines.emplace_back("XAG_ROW4", "1");
                 }
+                // GCL13 (DESIGN.md 2.109): the fused gather's 2-tile reader in its row form on QB2's ring (xag_rd.cpp)
+                if ((s.mode & 2) && !(s.mode & (4 | 4096)) && gather_row2(&g, s.tpp, s.mc)) {
+                    rd.back().defines.emplace_back("XAG_ROW2", "1");
+                }
                 if (s.pk == 4) {  // GCL11 (DESIGN.md 2.100): G in 4-tile super-pages
                     rd.back().defines.emplace_back("XAG_PK4", "1");
                 } else if (s.pk == 2) {  // GCL12 (DESIGN.md 2.100): G in 2-tile pages
@@ -521,7 +525,7 @@ void Spec::set_tb(uint32_t tb_, std::optional<uint32_t> tpp_) {
 
 void Spec::set_group(const RingGeo& g) {
     n = g.n;
-    gen = ccl::gen(g);
+    gen = ccl::gen_of(g, mc);  // GCL13 (DESIGN.md 2.109): the 4-die ring's multicast gather is the general one
     if (gen && (ilv != 2 || (mode & (4 | 4096)))) {
         throw std::invalid_argument("automatmul CCL: the general gather (Galaxy groups) runs the full interleave only");
     }
@@ -646,6 +650,7 @@ AgPlan plan_fused_ag(
     out.tpp = pr.tpp;  // GCL3: the gather's packet size for these row chunks (price_ag's)
     out.mc = pr.mc;    // GCL7: the gather kind price_ag picked
     out.segk = pr.segk;  // GCL12 (DESIGN.md 2.100): the forwarding granularity price_ag picked
+    out.kbw = pr.kbw ? pr.kbw : kbw;  // GCL13 (DESIGN.md 2.109): the gather K block width price_ag priced
     return out;
 }
 
@@ -857,10 +862,11 @@ std::vector<CclLaunch> build_fused_ag(
             }
             Spec spec(S / 32, Ktl, L, 8, 12, 2, plan.cores, vxy, std::nullopt, WORKER_SEM_BASE, kbw, ilv,
                       plan.row_chunks);
-            spec.set_group(env.ring);
-            spec.nat = io.nat;  // GCL2: natural G (store-and-forward only)
-            // GCL7 (DESIGN.md 2.83): the multicast gather where price_ag picked it (natural G: XAG_NAT + XAG_MC)
+            // GCL7 (DESIGN.md 2.83): the multicast gather where price_ag picked it (natural G: XAG_NAT + XAG_MC); GCL13
+            // (DESIGN.md 2.109): set before set_group (the 4-die ring's multicast gather runs the general kernels)
             spec.mc = plan.mc;
+            spec.set_group(env.ring);
+            spec.nat = io.nat;  // GCL2: natural G (GCL7: either gather)
             spec.pk = pk;  // GCL11 (DESIGN.md 2.100), GCL12 (DESIGN.md 2.100)
             spec.set_tb(io.tb, plan.tpp);  // GCL2: the activation's pages; GCL3: the plan's (priced) packet size
             // GCL12 (DESIGN.md 2.100): the forwarding granularity price_ag chose (a 2D torus ring), unless forced by
@@ -875,6 +881,14 @@ std::vector<CclLaunch> build_fused_ag(
                 spec.ch = GAG_CH_2D;
             }
             spec.swap = plan.noc == 0;  // X9: sender on NoC0 = xag_wr on NCRISC, xag_rd on BRISC
+            // GCL13 debug hooks CCL_RDLY / CCL_SDLY = n (A / B only, not priced): the slack probes, n RISC cycles added
+            // per packet to the reader / the sender (xag_rd.cpp runtime arg 3, xag_wr.cpp runtime arg 3)
+            if (const auto h = debug::get("CCL_RDLY")) {
+                spec.rd_delay = uint32_t(std::stoul(*h));
+            }
+            if (const auto h = debug::get("CCL_SDLY")) {
+                spec.delay = uint32_t(std::stoul(*h));
+            }
             const Other o{ks, prog.cbs, sems_};
             const RingGeo& g = env.ring;
             const uint32_t segk = spec.segk;

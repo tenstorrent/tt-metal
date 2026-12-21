@@ -276,6 +276,16 @@ MeshRing& ring_of(MeshDevice* mesh, uint32_t axis, bool force_line = false) {
     }
     r_->geo.groups = r_->groups;
     r_->geo.galaxy = galaxy();
+    // GCL13 (DESIGN.md 2.109): bubble flow control on the fabric's rings (tt-metal: a ring / torus topology)
+    {
+        tt::tt_fabric::FabricConfig c{};
+        if constexpr (requires { tt::tt_fabric::GetFabricConfig(*mesh); }) {
+            c = tt::tt_fabric::GetFabricConfig(*mesh);
+        } else {
+            c = tt::tt_fabric::GetFabricConfig();
+        }
+        r_->geo.bfc = c == tt::tt_fabric::FabricConfig::FABRIC_1D_RING;
+    }
     p = std::move(r_);
     return *p;
 }
@@ -838,7 +848,7 @@ std::vector<std::pair<std::string, double>> ccl_prices(
         auto& ring = ring_of(w.mesh, w.axis, w.force_line);
         const auto geo = cost::geometry(L);
         const auto p = ccl::price_ag(L, epi, w.Ktl, w.kbw, w.ilv, S, [&](uint32_t M) { return amm_plan(L, epi, M); },
-                                     &ring.geo, &geo);
+                                     &ring.geo, &geo, false, w.natural);
         if (!p.planned) {
             return {{"fused", p.fused}, {"split", p.split}, {"gather", p.gather}};
         }
@@ -847,7 +857,7 @@ std::vector<std::pair<std::string, double>> ccl_prices(
         const bool tr = p.plan && !p.plan->chunks.empty() && p.plan->chunks[0].cfg.tr;
         return {{"fused", p.fused},       {"split", p.split},       {"gather", p.gather}, {"stall", p.stall},
                 {"amm_full", p.amm_full}, {"amm_grid", p.amm_grid}, {"clk", p.clk},       {"tr", tr ? 1.0 : 0.0},
-                {"mc", p.mc ? 1.0 : 0.0}};
+                {"mc", p.mc ? 1.0 : 0.0}, {"kbw", double(p.kbw)}};
     }
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);
     const auto geo = cost::geometry(L);
@@ -1263,7 +1273,7 @@ Tensor all_gather_matmul(
         } else if (kind.empty()) {
             const auto geo = cost::geometry(L);
             priced = ccl::price_ag(L, epi, w.Ktl, w.kbw, w.ilv, S, [&](uint32_t M) { return amm_plan(L, epi, M); },
-                                   &ring.geo, &geo, out_l1);
+                                   &ring.geo, &geo, out_l1, w.natural);
             kind = ccl::choose_ag(*priced);
         }
         ent->path = kind;
@@ -1324,7 +1334,10 @@ Tensor all_gather_matmul(
         ccl::AgIo pk_io;
         pk_io.g_internal = !o.gather_buffer.has_value();
         pk_io.nat = w.natural;
-        const uint32_t pk = ccl::gather_pk(*ent->ag, ring.geo, pk_io, w.Ktl, w.kbw);
+        // GCL13 (DESIGN.md 2.109): the gather K block width the plan was priced at (a natural weight's may differ from
+        // w.kbw on QB2's ring)
+        const uint32_t kbw_c = ent->ag->kbw ? ent->ag->kbw : w.kbw;
+        const uint32_t pk = ccl::gather_pk(*ent->ag, ring.geo, pk_io, w.Ktl, kbw_c);
         const uint32_t g_tb = prim::hw::dt_tile_bytes(idt, 32);
         const Tensor G = o.gather_buffer ? *o.gather_buffer
                          : pk          ? buf_pk(mesh, "G/" + std::to_string(int(x.dtype())), pk, (S / 32) * (gw / 32) / pk, g_tb)
@@ -1379,7 +1392,7 @@ Tensor all_gather_matmul(
             }
             const auto ls = per_group(
                 mesh, ring, kernel_dir, G, out, W,
-                [&](const ccl::CclEnv& env) { return ccl::build_fused_ag(L, e, w.Ktl, w.kbw, w.ilv, S, *ent->ag, env, io); },
+                [&](const ccl::CclEnv& env) { return ccl::build_fused_ag(L, e, w.Ktl, kbw_c, w.ilv, S, *ent->ag, env, io); },
                 o.bias);
             for (const auto& ln : ls) {
                 ent->launches.push_back(convert(mesh, ln, addrs, kernel_dir));
@@ -1837,7 +1850,8 @@ std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std:
     if (w.kind == "ag") {
         const auto epi = ccl::ccl_epi(activation);
         return ccl::choose_ag(ccl::price_ag(L, epi, w.Ktl, w.kbw, w.ilv, S,
-                                            [&](uint32_t M) { return amm_plan(L, epi, M); }, &ring.geo, &geo));
+                                            [&](uint32_t M) { return amm_plan(L, epi, M); }, &ring.geo, &geo, false,
+                                            w.natural));
     }
     const auto epi = ccl::ccl_epi(std::nullopt);
     return ccl::choose_rs(ccl::rs_prices(L, w.Nb, S, ring.geo, geo, [&](uint32_t M) { return amm_plan(L, epi, M); }));

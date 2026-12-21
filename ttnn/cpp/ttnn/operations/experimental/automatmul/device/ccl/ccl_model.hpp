@@ -88,6 +88,15 @@ inline constexpr double XAG4_INC_INS = 93, XAG_CH = 8;
 // GCL3: the 4-tile reader's row form (XAG_ROW4): 199 counted instructions with one command per tile, + 14.75 per further
 // NoC1 command per tile (258 for bf8 on NoC1)
 inline constexpr double XAG_RD_INS4R = 199, XAG_RD_CMD_INS4R = 14.75;
+// GCL13 (DESIGN.md 2.109): the 2-tile reader's row form (XAG_ROW2: the packet's tiles are columns c, c + 1 of one K-block
+// row, one bank and offset per packet; the plain header built once per slot), counted as above (riscv-tt-elf-g++ -O2 of
+// xag_rd with QB2 flux_o S 8192's CT args, the typical path walked: no wrap, no increment, the retire taken; scratchpad
+// gcl13/dis walk.py): per-tile cursor form 154 / 161 (own / forwarded packet) on NoC0, 189 / 197 on NoC1; row form 124 /
+// 125 on NoC0, 159 / 161 on NoC1. The row form is priced as the stamped loop times the counted ratio on NoC0 (a forward
+// worker's 2 own : 1 forwarded packets: 124.3 / 156.3 of 163 = 130), and each further NoC1 command per tile as before
+// (the two forms count the same 35 per packet for the 2 extra commands)
+inline constexpr double XAG_RD_INS2R = 130, XAG_RD_CMD_INS2R = 25;
+
 // the gather's tiles per packet: 4 where 4 x-tiles fit the payload (bf8_b, bf4_b), every sub-block's tile count is a
 // multiple of 4 (each row chunk's rows x kbw) and the gather is store-and-forward (the multicast gather keeps 2: its
 // increments ride the fused 2-chunk header); else 2. Debug hook CCL_TPP=2 forces 2 (A / B).
@@ -96,7 +105,7 @@ uint32_t gather_tpp(uint32_t tb, uint32_t Ktl, uint32_t kbw, const std::vector<u
 // CCL_ROW4=0 keeps the per-tile cursor form
 bool gather_row4(uint32_t tpp, uint32_t kbw);
 // GCL3: the gather reader's per-packet time (us at F_LOOP_GHZ) at tpp tiles of tb bytes on NoC rd_noc (counted)
-double gather_rd_us(uint32_t tpp, uint32_t tb, int rd_noc, bool row4 = false);
+double gather_rd_us(uint32_t tpp, uint32_t tb, int rd_noc, bool row4 = false, bool row2 = false);
 // the NoC flits of one gather packet (header + tpp tiles of tb bytes)
 int gather_pkt_flits(uint32_t tpp, uint32_t tb);
 // X9: the worker / fabric constants are cycles timed at F_LOOP_GHZ: at AICLK f each takes us x F_LOOP_GHZ / f; the call's
@@ -139,12 +148,25 @@ struct RingGeo {
     // gather kernels route their packets with the 2D header (XAG_F2D); the reduce-scatter stays tt-metal's (as before)
     bool f2d = false;
     uint32_t hdr_b = 0;  // GCL9: the 2D fabric's packet header bytes (0: the 1D header, FAB_HDR_B)
+    // GCL13 (DESIGN.md 2.109): the fabric runs bubble flow control on its rings (a ring / torus fabric config: tt-metal's
+    // FabricContext bubble_flow_control_enabled_), so a packet the routers forward around a ring cannot deadlock. QB2
+    // under FABRIC_1D runs its 4-die ring over the folded wrap links without it: only 1-hop packets there
+    bool bfc = false;
 };
 
 std::vector<uint32_t> ring_order(uint32_t r);
 
 // GCL: every group but the 4-die ring runs the general gather kernels (XAG_GEN; QB2's programs stay as they were)
 bool gen(const RingGeo& g);
+// GCL13 (DESIGN.md 2.109): the 4-die ring's multicast gather runs the general gather kernels too (XAG_GEN + XAG_MC with
+// n = 4); its store-and-forward gather keeps X2's programs. gen_of: whether a gather of kind mc on g is the general one
+bool gen_of(const RingGeo& g, bool mc);
+// GCL13 (DESIGN.md 2.109): a 4-die 1D ring (QB2's; a Galaxy axis-1 ring only under the debug hook CCL_MC=1)
+bool ring4(const RingGeo& g);
+// GCL13 (DESIGN.md 2.109): the fused store-and-forward gather's 2-tile reader runs the row form on QB2's 4-die ring
+// (XAG_ROW2; not the RS / probe / split gathers, not a 2D fabric, not the multicast gather, not a Galaxy group); debug
+// hook CCL_ROW2=0 keeps the per-tile cursor form (A / B)
+bool gather_row2(const RingGeo* ring, uint32_t tpp, bool mc);
 // the neighbour of rank r in direction d (0 forward r + 1, 1 backward r - 1), none past a line's end
 std::optional<uint32_t> nbr(const RingGeo& g, uint32_t r, uint32_t d);
 // G block b = 1..n-1 of rank r: delivered by the direction(s) in dirs (bit 0 forward workers, bit 1 backward) in their
@@ -179,7 +201,10 @@ McWorker mc_worker(const RingGeo& g, uint32_t r, uint32_t d);
 // multicast}. Multicast on a general group's line (a ring keeps store-and-forward: GCL-1, the multicast gather measured
 // slower on the Galaxy ring's compute-bound shapes and not re-measured), 2- or 4-tile packets (an fp32 x's 1-tile
 // packets: store-and-forward). price_ag prices both where both may run and FusedAG runs the cheaper. Debug hook CCL_MC
-// (A / B only): 0 store-and-forward only, 1 multicast wherever the general gather runs (rings too)
+// (A / B only): 0 store-and-forward only, 1 multicast wherever the general gather runs (rings too).
+// GCL13 (DESIGN.md 2.109): QB2's 4-die ring offers both too (priced; the multicast gather's packets cross a link once
+// per hop with no worker re-read, the store-and-forward forwards half a slice per worker from DRAM); CCL_MC=1 also forces
+// it on a Galaxy ring of 4
 struct GatherKinds {
     bool sf = true, mc = false;
 };
@@ -309,11 +334,19 @@ struct AgPrice {
     // GCL12 (DESIGN.md 2.100): the store-and-forward gather's forwarding granularity where price_ag chose it (0: per K
     // block, 1: per chunk); -1: Spec's packet-count rule (SEGK_MIN_PKTS)
     int segk = -1;
+    // GCL13 (DESIGN.md 2.109): the gather K block width the fused price was taken at (price_ag's kbw, or its choice
+    // under kbw_free)
+    uint32_t kbw = 0;
 };
-// ring nullptr: offline (T_PKT_US); else the FusedAG placement's packet time (choose_workers with the XAG_* loops)
+// ring nullptr: offline (T_PKT_US); else the FusedAG placement's packet time (choose_workers with the XAG_* loops).
+// GCL13 (DESIGN.md 2.109): kbw_free (a weight read in place in its natural K order, whose layout does not depend on the
+// gather's K blocks; on QB2's 4-die ring): the fused path's gather K block width is priced too, every even divisor of
+// Ktl that the plan's in0 K block divides (the plan searched over every divisor of Ktl), the cheapest fused price (on
+// a tie kbw)
 AgPrice price_ag(
     const WeightLayout& w, const cost::CostEpi& epi, uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t S,
-    const AmmPlan& amm, const RingGeo* ring = nullptr, const cost::Geometry* geo = nullptr, bool out_l1 = false);
+    const AmmPlan& amm, const RingGeo* ring = nullptr, const cost::Geometry* geo = nullptr, bool out_l1 = false,
+    bool kbw_free = false);
 std::string choose_ag(const AgPrice& p);
 
 struct RsPhase {
