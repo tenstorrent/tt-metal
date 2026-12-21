@@ -293,7 +293,7 @@ inline void _llk_packer_set_math_semaphore_()
 template <std::uint32_t PACK_SEL, bool EN_32BIT_DEST, bool BANK1>
 TT_ALWAYS_INLINE void _llk_pack_dest_semaphore_half_done_()
 {
-    TTI_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0, ADDR_MOD_0, BANK1);
+    TTI_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0 /*clear_zero_flags*/, ADDR_MOD_0, BANK1);
     _llk_packer_set_math_semaphore_();
     _update_dest_register_offset_<EN_32BIT_DEST>();
     _set_packer_dest_registers_<PACK_SEL, DstSync::SyncHalf>();
@@ -318,7 +318,7 @@ NOINLINE void _llk_pack_dest_semaphore_section_done_()
     // ZEROACC with CLR_ALL or CLR_HALF ignores addr_mod so ADDR_MOD_0 is just a placeholder
     if constexpr (DST == DstSync::SyncFull)
     {
-        TTI_ZEROACC(p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0, ADDR_MOD_0, 0);
+        TTI_ZEROACC(p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0 /*clear_zero_flags*/, ADDR_MOD_0, 0 /*where*/);
         // Tell math that it can write again
         _llk_packer_set_math_semaphore_();
     }
