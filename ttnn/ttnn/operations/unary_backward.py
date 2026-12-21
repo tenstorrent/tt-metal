@@ -913,12 +913,12 @@ def _golden_function(grad_tensor, input_tensor, n, *args, **kwargs):
 ttnn.attach_golden_function(ttnn.polygamma_bw, golden_function=_golden_function)
 
 
-def _golden_function(grad_tensor, input_tensor, sizes, *args, **kwargs):
+def _golden_function(grad_tensor, input_tensor, shape, *args, **kwargs):
     import torch
 
     input_tensor.retain_grad()
 
-    pyt_y = input_tensor.repeat(sizes)
+    pyt_y = input_tensor.repeat(shape)
     pyt_y.backward(gradient=grad_tensor)
 
     return [input_tensor.grad]
