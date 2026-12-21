@@ -48,16 +48,6 @@ HS = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
 BS = ttnn.TensorMemoryLayout.BLOCK_SHARDED
 
 
-@pytest.fixture(autouse=True)
-def _enable_split_program(monkeypatch):
-    # Scoped split-path routing: the model runs every layer conv through the two-program split
-    # (Program A tilize + Program B matmul::linear), which is the path proven green on BOTH WH and
-    # Quasar. Set it here so the file is self-contained (no need for TT_METAL_QSR_CONV_SPLIT_PROGRAM=1
-    # on the command line) and so the HEIGHT_SHARDED 3x3 conv2 cases take the split, like the model.
-    # Harmless for the 1x1 (mm_conv) cases, which don't consult it.
-    monkeypatch.setenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", "1")
-
-
 def _run_conv2d_l1(
     mesh_device,
     *,
@@ -241,8 +231,8 @@ def test_quasar_conv2d_layer_conv_1x1(mesh_device, cfg):
 
 # ---------------------------------------------------------------------------------------------------------
 # [#48552] layer3/4 forced to HEIGHT_SHARDED instead of the model's default BLOCK_SHARDED. On the 2-core
-# emulator block-sharding buys nothing and routes these convs to the fused conv_bmm_tilize (ERROR_TRISC1
-# 0x0119, the "0x19 rabbit hole"); HEIGHT_SHARDED routes them onto the proven split/L1 path that layer1/2 use.
+# emulator block-sharding buys nothing and hits the block-sharded fused conv's ERROR_TRISC1 0x0119;
+# HEIGHT_SHARDED runs them like layer1/2.
 # Earlier this hit the uint16 weights-DFB ring limit -> main commit 6079b5f widened ring_size to uint32, so
 # they should now fit. If these PASS, gate the model's height_sharding=True for layer3/4 on Quasar.
 # Run just these:  -k as_hs

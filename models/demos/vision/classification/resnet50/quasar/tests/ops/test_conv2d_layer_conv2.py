@@ -7,27 +7,18 @@ Standalone tests for the FOUR resnet50 layer conv2 ops (the 3x3 bottleneck convs
 
 WHY THESE FOUR
 --------------
-Every layer's 3x3 conv2 routes to the Quasar fused conv_bmm_tilize kernel, which hits a DEST-handshake
-ERROR_TRISC1 0x19 (tilize<->matmul share DEST inside one program; the matmul's 2nd subblock faults). The
-fix is the SPLIT path: Program A (tilize-only) + Program B (matmul::linear) run as SEPARATE device programs,
-so each starts clean (its own compute_kernel_hw_startup) and there is no shared-DEST corruption. The
-standalone matmul (Program B) is already proven (the stem split passes).
+Every layer's 3x3 conv2 runs the Quasar fused conv_bmm_tilize kernel (gather + tilize + matmul in one program).
 
-Sharding per layer (matches what the model uses with the split routing):
-  layer1: 64->64,   56x56, K=18  -> HEIGHT_SHARDED  (weights 72 KB fit; height-sharded split works today)
+Sharding per layer (matches the model):
+  layer1: 64->64,   56x56, K=18  -> HEIGHT_SHARDED  (weights 72 KB fit)
   layer2: 128->128, 28x28, K=36  -> HEIGHT_SHARDED  (288 KB fit)
   layer3: 256->256, 14x14, K=72  -> BLOCK_SHARDED   (1.15 MB overflows height-sharded single-K-block ->
                                                      needs Program B as the 2D mcast matmul)
   layer4: 512->512, 7x7,   K=144 -> BLOCK_SHARDED   (4.6 MB -> block)
 (module2+ shape: stride 1, pad 1. RELU + folded-BN bias mirrors the model's conv2.)
 
-STATUS: layer1/layer2 use the (validated) height-sharded SPLIT path (Program A tilize-only + Program B
-matmul) and PASS. layer3/layer4 are BLOCK_SHARDED, which fundamentally splits K across grid columns and
-reduces across them (in0_num_blocks_w>1) -> incompatible with the single-K-block split -> they run the
-ORIGINAL fused conv_bmm_tilize kernel and hit the Quasar DEST-handshake ERROR_TRISC1 0x19 (the tilize<->
-matmul shared-DEST fault localized to the matmul's 2nd subblock). layer3/layer4 are the LLK-team repro of
-that fused-conv 0x19; layer1/layer2 are the working reference. (SPLIT_PROGRAM is set ONLY for the
-height-sharded split cases; the block cases run the pristine original block conv.)
+STATUS: layer1/layer2 (height-sharded) PASS. layer3/layer4 are BLOCK_SHARDED (K split across grid columns,
+in0_num_blocks_w>1) and have a known ERROR_TRISC1 0x19 on the emulator.
 
 RUN one layer (emulator, forced JIT):
   TT_METAL_QSR_TC_ISOLATE=1 TT_METAL_FORCE_JIT_COMPILE=1 \
@@ -54,9 +45,9 @@ LAYER_CONV2 = [
 @pytest.mark.parametrize(
     "layer, in_ch, out_ch, spatial, shard_layout, tid", LAYER_CONV2, ids=[c[-1] for c in LAYER_CONV2]
 )
-def test_quasar_layer_conv2(mesh_device, layer, in_ch, out_ch, spatial, shard_layout, tid, monkeypatch):
-    """One resnet50 layer's 3x3 conv2. layer1/2 (height-sharded) take the split path and must PCC ~1.0;
-    layer3/4 (block-sharded) run the original fused conv_bmm_tilize and are the LLK 0x19 repro."""
+def test_quasar_layer_conv2(mesh_device, layer, in_ch, out_ch, spatial, shard_layout, tid):
+    """One resnet50 layer's 3x3 conv2 on the fused conv_bmm_tilize kernel. layer1/2 (height-sharded) must
+    PCC ~1.0; layer3/4 (block-sharded) are the emulator 0x19 repro."""
     device = mesh_device
     torch.manual_seed(0)
 
@@ -102,16 +93,6 @@ def test_quasar_layer_conv2(mesh_device, layer, in_ch, out_ch, spatial, shard_la
     compute_config = ttnn.init_device_compute_kernel_config(
         device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, packer_l1_acc=True
     )
-
-    # Height-sharded (layer1/2): engage the split path (Program A tilize-only + Program B matmul). Block-sharded
-    # (layer3/4): run the ORIGINAL fused block conv (conv_bmm_tilize) -- block-sharding needs cross-column
-    # K-reduction, incompatible with the single-K-block split -- so DO NOT set SPLIT_PROGRAM (this is the
-    # fused-conv 0x19 repro for the LLK team).
-    # monkeypatch auto-restores both branches after the test (no cross-test env leakage).
-    if shard_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
-        monkeypatch.setenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", "1")
-    else:
-        monkeypatch.delenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", raising=False)
 
     out, [oh, ow], _wb = ttnn.experimental.quasar.conv2d(
         input_tensor=tt_input,

@@ -8,13 +8,12 @@ Layers-1-3 end-to-end on the 2-core Quasar emulator (#48552).
 The full resnet50 e2e cannot complete on the 2-core emulator: layer4 conv2 + the layer3_module1 downsample have
 no working path there (fused conv_bmm bank-reuse 0x0119, and the DRAM-weight K-spill matmul TILE_COUNTERS fault --
 both deep LLK/sim bugs, tracked via test_conv2d_block_sharded.py and test_matmul_dram_weights_kspill.py). But the
-whole front of the network -- stem (host-folded conv1) + host maxpool + layers 1-3 (HEIGHT_SHARDED on the split
-path) -- IS validated op-by-op. This test runs the real model end-to-end THROUGH layer3 and checks the layer3
+whole front of the network -- stem (host-folded conv1) + host maxpool + layers 1-3 (HEIGHT_SHARDED, fused
+conv) -- IS validated op-by-op. This test runs the real model end-to-end THROUGH layer3 and checks the layer3
 output against the torch golden, so the working portion is guarded as one on-device run.
 
 Mechanism: TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3=1 makes the model return the layer3 output and skip
-layer4/avgpool/fc; TT_METAL_QSR_CONV_SPLIT_PROGRAM=1 routes the HS conv2 off the fused conv_bmm 0x19 to the split
-(tilize + matmul::linear) path. RESNET_PCC_LOG=1 additionally prints per-op [GOLDENPCC] lines (stem, maxpool,
+layer4/avgpool/fc. RESNET_PCC_LOG=1 additionally prints per-op [GOLDENPCC] lines (stem, maxpool,
 every layer1-3 module .add) so the FIRST diverging op is visible if the PCC assert fails.
 
 Run (craq-sim / emulator):
@@ -45,10 +44,9 @@ def test_resnet50_layers_1_3(device, use_pretrained_weight, model_location_gener
 
     saved = {
         k: os.environ.get(k)
-        for k in ("TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3", "TT_METAL_QSR_CONV_SPLIT_PROGRAM", "RESNET_PCC_LOG")
+        for k in ("TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3", "RESNET_PCC_LOG")
     }
     os.environ["TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3"] = "1"  # return the layer3 output; skip layer4/avgpool/fc
-    os.environ["TT_METAL_QSR_CONV_SPLIT_PROGRAM"] = "1"  # HS conv2 -> split path (off the fused conv_bmm 0x19)
     os.environ["RESNET_PCC_LOG"] = "1"  # print per-op [GOLDENPCC] so the first diverging op is visible on failure
     # [#48552] Host-fallback the STEM and the DOWNSAMPLE (existing bypass, same mechanism as maxpool). Neither
     # has a working 2-core device path here:
@@ -57,7 +55,7 @@ def test_resnet50_layers_1_3(device, use_pretrained_weight, model_location_gener
     #   * projection 1x1 s2 downsamples: layer3_module1's 512->1024 s2 is block-sharded -> fused conv_bmm 0x19;
     #     the s2 downsamples also N-halve in HS.
     # Computing both on host lets the layers-1-3 e2e complete while the conv1/conv2/conv3 of every layer1-3 module
-    # still run ON DEVICE (the split-path HS convs we validated). Restore after.
+    # still run ON DEVICE (the HS convs we validated). Restore after.
     _saved_cod = dict(_rn._CONV_ON_DEVICE)
     _rn._CONV_ON_DEVICE["stem"] = False
     _rn._CONV_ON_DEVICE["downsample"] = False
