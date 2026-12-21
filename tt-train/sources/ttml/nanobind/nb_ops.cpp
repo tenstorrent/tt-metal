@@ -22,8 +22,11 @@
 #include "metal/ops/moe_ungroup/moe_ungroup.hpp"
 #include "metal/ops/rmsnorm_bw/rmsnorm_bw.hpp"
 #include "metal/ops/rmsnorm_fw/rmsnorm_fw.hpp"
+#include "metal/ops/softmax_backward/softmax_backward.hpp"
+#include "metal/ops/swiglu_elemwise_bw/swiglu_elemwise_bw.hpp"
 #include "metal/ops/swiglu_packed_bw/swiglu_packed_bw.hpp"
 #include "metal/ops/swiglu_packed_fw/swiglu_packed_fw.hpp"
+#include "metal/ops/swigluoai_elemwise_fw/swigluoai_elemwise_fw.hpp"
 #include "nb_export_enum.hpp"
 #include "nb_fwd.hpp"
 #include "ops/binary_ops.hpp"
@@ -827,7 +830,6 @@ void py_module(nb::module_& m) {
         //              nb::arg("tensor"));
         py_unary.def("broadcast_batch", &ttml::ops::broadcast_batch, nb::arg("tensor"), nb::arg("new_batch_dim"));
         py_unary.def("log_softmax", &ttml::ops::log_softmax, nb::arg("tensor"), nb::arg("dim"));
-        py_unary.def("log_softmax_moreh", &ttml::ops::log_softmax_moreh, nb::arg("tensor"), nb::arg("dim"));
     }
 
     {
@@ -882,6 +884,36 @@ void py_module(nb::module_& m) {
             "Backward of swiglu_packed_fw: (packed [gate|up], dL_dh [.., R, I]) -> "
             "dL/dpacked [.., R, 2*I] = [dgate|dup].");
         py_metal.def(
+            "swigluoai_elemwise_fw",
+            &ttml::metal::swigluoai_elemwise_fw,
+            nb::arg("gate"),
+            nb::arg("up"),
+            nb::arg("alpha") = ttml::metal::kSwigluOaiDefaultAlpha,
+            nb::arg("limit") = ttml::metal::kSwigluOaiDefaultLimit,
+            nb::arg("preallocated_output") = nb::none(),
+            "swigluoai activation of two tensors of one shape: h = (clamp(up, -limit, limit) + 1) * g * "
+            "sigmoid(alpha * g), g = min(gate, limit).");
+        py_metal.def(
+            "swiglu_elemwise_bw",
+            [](const ttnn::Tensor& gate,
+               const ttnn::Tensor& up,
+               const ttnn::Tensor& dL_dh,
+               const std::string& activation,
+               const float alpha,
+               const float limit) {
+                const auto result = ttml::metal::swiglu_elemwise_bw(
+                    gate, up, dL_dh, ttml::metal::glu_activation_from_name(activation, alpha, limit));
+                return std::vector<ttnn::Tensor>{result.dL_dlinear1, result.dL_dgate};
+            },
+            nb::arg("gate"),
+            nb::arg("up"),
+            nb::arg("dL_dh"),
+            nb::arg("activation") = "silu",
+            nb::arg("alpha") = ttml::metal::kSwigluOaiDefaultAlpha,
+            nb::arg("limit") = ttml::metal::kSwigluOaiDefaultLimit,
+            "Gradients of h = act(gate, up) for the upstream gradient dL_dh -> [dL/dgate, dL/dup], for act \"silu\" "
+            "or \"swigluoai\". alpha and limit are read for \"swigluoai\" only.");
+        py_metal.def(
             "rmsnorm_fw",
             &ttml::metal::rmsnorm_fw,
             nb::arg("input"),
@@ -911,6 +943,15 @@ void py_module(nb::module_& m) {
             nb::arg("gate") = nb::none(),
             nb::arg("compute_da") = true,
             "Backward of rmsnorm_fw -> [dL/dinput or None, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
+        py_metal.def(
+            "softmax_backward",
+            [](const ttnn::Tensor& softmax_output, const ttnn::Tensor& grad, int32_t dim) {
+                return ttml::metal::softmax_backward(softmax_output, grad, dim);
+            },
+            nb::arg("softmax_output"),
+            nb::arg("grad"),
+            nb::arg("dim"),
+            "Softmax backward on the last dim: softmax_output * (grad - sum(softmax_output * grad, dim)).");
     }
 }
 
