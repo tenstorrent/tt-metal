@@ -978,6 +978,10 @@ inline void noc_async_write_multicast(
  *
  * The destination node can be either a DRAM bank, a Tensix core or a PCIe controller.
  *
+ * If dst_noc_addr is PCIe-routed, call \a noc_async_write_clear_pcie_state after the last write of the batch. On
+ * architectures that encode PCIe routing in the NOC address, NOC_RET_ADDR_MID stays set otherwise, and would
+ * misroute the next ordinary write on write_cmd_buf.
+ *
  * Return value: None
  *
  * | Argument                       | Description                                            | Data type | Valid range                      | required |
