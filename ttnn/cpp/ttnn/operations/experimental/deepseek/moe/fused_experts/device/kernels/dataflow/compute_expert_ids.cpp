@@ -813,11 +813,11 @@ void kernel_main() {
             // entry (its own, until the ring comes round), multicast to the grid's header word.
             {
                 const uint32_t hits_l1 = hdr_l1 + kFeHdrHits * 4u;
-                // At least one per group: a union smaller than the 6 groups (a top-3 drafter block of alike rows)
+                // At least one per group: a union smaller than the group count (a top-3 drafter block of alike rows)
                 // runs its padding slots -- expert 0 at a zero weight, exact zeros in the fold -- rather than
                 // leaving a group without an expert, which the grid's loops do not expect.
                 const uint32_t union_hits = n < num_active ? n : num_active;
-                constexpr uint32_t kMinHits = num_active < 6u ? num_active : 6u;
+                constexpr uint32_t kMinHits = num_active < num_expert_groups ? num_active : num_expert_groups;
                 *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hits_l1) =
                     ((iter + 1u) << 8) | (union_hits > kMinHits ? union_hits : kMinHits);
                 fe_store_fence();

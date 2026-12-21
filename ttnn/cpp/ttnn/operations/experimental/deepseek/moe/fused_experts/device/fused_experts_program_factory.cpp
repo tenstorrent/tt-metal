@@ -193,7 +193,11 @@ ProgramDescriptor build_program_descriptor(
     const uint32_t num_routed = operation_attributes.num_experts;
     const uint32_t num_weight_shards =
         static_cast<uint32_t>(input_tensor.logical_shape()[-1]) / (kOutTilesPerCore * tt::constants::TILE_WIDTH);
-    constexpr uint32_t kParallelGridX = kParallelExperts * 2u;
+    // The parallel path's expert groups, one 2-column group each: kParallelExperts (6) on a grid at least 12 wide
+    // (Blackhole), else as many as the grid holds (4 on Wormhole's 8-wide grid). A one-row request runs one expert per
+    // group when top_k equals the group count; several experts per group are the persistent op's (kMaxGroupExperts).
+    const uint32_t kParallelGroups = fused_experts_parallel_groups(grid.x);
+    const uint32_t kParallelGridX = kParallelGroups * 2u;
     // Serial path: S adjacent down shards per core when the one-shard grid (H/512 columns) is wider than the device
     // (see fused_experts_serial_shards_per_core); S == 1 reproduces the original one-shard-per-core grid.
     const uint32_t serial_shards = fused_experts_serial_shards_per_core(num_weight_shards, grid.x);
@@ -206,10 +210,10 @@ ProgramDescriptor build_program_descriptor(
         expert_i_tiles % kDownCoresPerExpert != 0 && expert_i_tiles % kTallGateUpCoresPerExpert == 0 ? kGridY + 1u
                                                                                                      : kGridY;
     // The persistent op's several-row requests run the union of the rows' selections, up to rows * top_k experts,
-    // over the same 6 groups (kMaxGroupExperts): num_active is that bound, a multiple of 6.
+    // over the same groups (kMaxGroupExperts): num_active is that bound, a multiple of the group count.
     const bool want_parallel =
-        num_routed == kParallelExperts || (persistent != nullptr && num_routed % kParallelExperts == 0 &&
-                                           num_routed / kParallelExperts <= kMaxGroupExperts);
+        num_routed == kParallelGroups || (persistent != nullptr && num_routed % kParallelGroups == 0 &&
+                                          num_routed / kParallelGroups <= kMaxGroupExperts);
     const bool have_parallel_grid = grid.x >= kParallelGridX && grid.y >= parallel_grid_y;
     if (want_parallel && !have_parallel_grid) {
         log_warning(
@@ -236,9 +240,9 @@ ProgramDescriptor build_program_descriptor(
     // Serial: shards_per_core (below) is then the serial S -- core c's down block is shards [c*S, c*S + S), output
     // tiles [c*2S, c*2S + 2S).
     const uint32_t down_cores_per_expert = parallel_experts ? kDownCoresPerExpert : serial_cores;
-    const uint32_t num_expert_groups = parallel_experts ? kParallelExperts : 1u;
+    const uint32_t num_expert_groups = parallel_experts ? kParallelGroups : 1u;
     // The most experts a group runs in an iteration (FE_GROUP_EXPERTS): 1 but for several-row persistent requests.
-    const uint32_t group_experts = parallel_experts ? num_active / kParallelExperts : 1u;
+    const uint32_t group_experts = parallel_experts ? num_active / kParallelGroups : 1u;
     // Down/H shards per core: H is 64-column sharded, so 16 cores cover 4 shards each at H == 4096
     // and 5 at H == 5120.
     TT_FATAL(
@@ -365,13 +369,13 @@ ProgramDescriptor build_program_descriptor(
              operation_attributes.shared_swiglu_limit == operation_attributes.swiglu_limit),
         "fused_experts: off the {}-expert path the shared expert runs as one more expert, so its weights must match "
         "the routed experts' specs and its swiglu limit theirs",
-        kParallelExperts);
+        kParallelGroups);
     TT_FATAL(
         !has_shared || parallel_experts,
         "fused_experts: the fused shared expert needs the {}-expert path (num_experts == {} on a {}x{} or larger "
         "grid), got num_experts {} on a {}x{} grid",
-        kParallelExperts,
-        kParallelExperts,
+        kParallelGroups,
+        kParallelGroups,
         kParallelGridX,
         parallel_grid_y,
         num_active,
@@ -441,10 +445,23 @@ ProgramDescriptor build_program_descriptor(
     const bool router_gate_in_dram =
         run_router && router_weight_buffer->buffer_type() == tt::tt_metal::BufferType::DRAM;
     const uint32_t router_piece_tiles = router_gate_in_dram && k_tiles % 8u == 0 ? k_tiles / 4u : k_tiles;
+    // The persistent op's router is sharded by expert over its chips (router_partial.cpp, router_reduce.cpp):
+    // chip m scores the gate's tile column m, K-split over router_parts partial cores of the router row, summed
+    // and top-k'd on the reducer core next to them; the route merge, the next core, merges every chip's
+    // candidates. num_router_cores is then the candidate slot count, one per chip, and the router row takes
+    // router_parts + 2 cores whatever the chip count: kRouterParts parts on a grid wide enough for them (Blackhole),
+    // else 4 (Wormhole's 8 columns: the parts, the reducer and the merge on x 0-5, the control core and one link
+    // sender after them).
+    const bool sharded_router = run_router && persistent != nullptr;
+    const uint32_t router_parts = sharded_router ? (grid.x >= kRouterParts + 2u ? kRouterParts : 4u) : 0u;
+    const uint32_t router_row_cores = sharded_router ? router_parts + 2u : num_router_cores;
+    // GLM-style sigmoid routers rank on score + a large correction bias (~35, its 8th and 9th rankings ~2e-4
+    // apart): the sharded router then keeps fp32 from the partials (HiFi4, fp32 DEST) through the top-k.
+    const bool sharded_precise = sharded_router && operation_attributes.router_sigmoid;
     CoreRangeSet router_cores;
     if (run_router) {
         TT_FATAL(
-            grid.y > GRID_Y && grid.x >= num_router_cores,
+            grid.y > GRID_Y && grid.x >= router_row_cores,
             "fused_experts: router_weight needs a free grid row below its {}x{} grid for {} router cores, got "
             "num_experts {} on a {}x{} grid",
             GRID_X,
@@ -469,7 +486,7 @@ ProgramDescriptor build_program_descriptor(
             "tile, got K {} tiles and a {}x32 tile",
             k_tiles,
             input_tile.get_height());
-        router_cores = CoreRangeSet{CoreRange{{0, GRID_Y}, {num_router_cores - 1u, GRID_Y}}};
+        router_cores = CoreRangeSet{CoreRange{{0, GRID_Y}, {router_row_cores - 1u, GRID_Y}}};
         if (persistent == nullptr) {
             const auto& nd = tensor_args.router_weight->memory_config().nd_shard_spec().value();
             TT_FATAL(
@@ -481,24 +498,18 @@ ProgramDescriptor build_program_descriptor(
                 nd.grid.str());
         }
     }
-    // The persistent op's router is sharded by expert over its chips (router_partial.cpp, router_reduce.cpp):
-    // chip m scores the gate's tile column m, K-split over kRouterParts partial cores of the router row, summed
-    // and top-k'd on the reducer core next to them; the route merge, the row's last core, merges every chip's
-    // candidates. num_router_cores is then the candidate slot count, one per chip.
-    const bool sharded_router = run_router && persistent != nullptr;
-    const uint32_t router_k_slice = sharded_router ? k_tiles / kRouterParts : 0u;
+    const uint32_t router_k_slice = sharded_router ? k_tiles / router_parts : 0u;
     const CoreRangeSet router_part_cores =
-        sharded_router ? CoreRangeSet{CoreRange{{0, GRID_Y}, {kRouterParts - 1u, GRID_Y}}} : CoreRangeSet{};
-    const CoreCoord router_reducer{kRouterParts, GRID_Y};
+        sharded_router ? CoreRangeSet{CoreRange{{0, GRID_Y}, {router_parts - 1u, GRID_Y}}} : CoreRangeSet{};
+    const CoreCoord router_reducer{router_parts, GRID_Y};
     if (sharded_router) {
         TT_FATAL(
-            num_router_cores == kRouterParts + 2u && k_tiles % kRouterParts == 0 && router_k_slice % 2u == 0,
-            "fused_experts: the sharded router takes {} partial cores, a reducer and the route merge on a {}-core "
-            "router row, with an even K slice of {} K tiles each; got {} router cores and {} K tiles",
-            kRouterParts,
-            kRouterParts + 2u,
-            kRouterParts,
-            num_router_cores,
+            router_tiles == num_router_cores && k_tiles % router_parts == 0 && router_k_slice % 2u == 0,
+            "fused_experts: the sharded router takes {} partial cores, each an even K slice, and one candidate slot "
+            "per chip (32 experts each, at most {}); got {} gate tile columns and {} K tiles",
+            router_parts,
+            kRouterCores,
+            router_tiles,
             k_tiles);
     }
     // Without a replica the router cores take the {1,0} broadcast too, as one multicast rectangle down to
@@ -719,6 +730,10 @@ ProgramDescriptor build_program_descriptor(
     // tile-shaped CBs' one-row aliases) unless DEEPSEEK_V41_MOE_NATIVE_ONE_ROW=0 (the padded mode: a one-row request
     // rides row 0 of a block). See kernels/persistent.h kFeOneRowCbOffset.
     const bool native_one_row = persistent != nullptr && batch > 1u && persistent_moe_native_one_row();
+    TT_FATAL(
+        !(native_one_row && sharded_precise),
+        "fused_experts: the fp32 sigmoid router runs one-row requests in the block's tiles; set "
+        "DEEPSEEK_V41_MOE_NATIVE_ONE_ROW=0");
     constexpr uint32_t kOneRowCbOffset = 32;
     TT_FATAL(
         !native_one_row || (expert_custom_mm && act_df == tt::DataFormat::Float16_b && input_df == act_df),
@@ -857,14 +872,11 @@ ProgramDescriptor build_program_descriptor(
     // Allocated on every core so L1 addresses match; unused on non-root groups.
     // Several experts per group: a slice's folder (group s's core of a down slot folds its H-slice s) takes every
     // group's block for it, its own included.
-    const uint32_t reduce_cb_bytes = !parallel_experts    ? std::max(32u, out_tile_bytes)
-                                     : group_experts > 1u ? num_expert_groups * slice_block_tiles * out_tile_bytes
-                                                          : (num_expert_groups - 1u) * acc_tiles * out_tile_bytes;
-    TT_FATAL(
-        group_experts == 1u || shards_per_core <= num_expert_groups,
-        "fused_experts: several-row requests fold each of a down slot's {} H-slices on its own group, of {}",
-        shards_per_core,
-        num_expert_groups);
+    const uint32_t reduce_cb_bytes = !parallel_experts ? std::max(32u, out_tile_bytes)
+                                     : group_experts > 1u
+                                         ? fused_experts_fold_slices(shards_per_core, num_expert_groups) *
+                                               num_expert_groups * slice_block_tiles * out_tile_bytes
+                                         : (num_expert_groups - 1u) * acc_tiles * out_tile_bytes;
 
     // Each fetch pulls a whole slice in one contiguous NoC read into the CB's write pointer, so
     // the weight CB must be a whole number of slices for BOTH phases -- otherwise a read
@@ -1014,7 +1026,7 @@ ProgramDescriptor build_program_descriptor(
     const CoreRangeSet input_sender_set{CoreRange{input_sender, input_sender}};
     // The persistent op runs the route merge a row ahead of the grid, on the last router core's free DM
     // processor (see compute_expert_ids.cpp, FE_ROUTE_STAGE); {0,0} is then a plain receiver and hub0.
-    const CoreCoord route_merge{num_router_cores - 1u, GRID_Y};
+    const CoreCoord route_merge{router_row_cores - 1u, GRID_Y};
     const CoreRangeSet sender_set{CoreRange{sender, sender}};
     const CoreRangeSet route_merge_set{CoreRange{route_merge, route_merge}};
     const CoreRangeSet ids_cores = persistent != nullptr ? all_cores.merge(route_merge_set) : all_cores;
@@ -1441,6 +1453,9 @@ ProgramDescriptor build_program_descriptor(
     constexpr uint32_t cb_rout = CBIndex::c_18;
     const uint32_t router_bias_tile_bytes = input_tile.get_tile_size(tt::DataFormat::Float16_b);
     const uint32_t router_score_tile_bytes = input_tile.get_tile_size(tt::DataFormat::Float16_b);
+    // The sharded router's partial and [score, ranking] tiles: fp32 when sharded_precise.
+    const uint32_t router_part_tile_bytes =
+        sharded_precise ? input_tile.get_tile_size(tt::DataFormat::Float32) : router_score_tile_bytes;
     // The sharded router's (persistent): a partial core's cb_rin (as above), cb_rw (its K slice of the chip's
     // gate column) and cb_part (its 1x32 partial); the reducer's cb_parts (every partial core's, in part order,
     // declared on the partial cores too so they write it at the same address), cb_rbias and cb_rout.
@@ -1448,14 +1463,16 @@ ProgramDescriptor build_program_descriptor(
     constexpr uint32_t cb_rparts = CBIndex::c_23;
     if (sharded_router) {
         const CoreRangeSet reducer_set{CoreRange(router_reducer, router_reducer)};
-        auto tiny_cb = [&](uint32_t index, uint32_t tiles, const CoreRangeSet& cores) {
+        // sharded_precise: the partials and the [score, ranking] tiles are fp32 (the bias stays bf16).
+        auto tiny_cb = [&](uint32_t index, uint32_t tiles, const CoreRangeSet& cores, bool fp32 = false) {
+            const uint32_t bytes = fp32 ? router_part_tile_bytes : router_score_tile_bytes;
             desc.cbs.push_back(CBDescriptor{
-                .total_size = tiles * router_score_tile_bytes,
+                .total_size = tiles * bytes,
                 .core_ranges = cores,
                 .format_descriptors = {{CBFormatDescriptor{
                     .buffer_index = index,
-                    .data_format = tt::DataFormat::Float16_b,
-                    .page_size = router_score_tile_bytes,
+                    .data_format = fp32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+                    .page_size = bytes,
                     .tile = input_tile_desc,
                 }}},
             });
@@ -1480,10 +1497,10 @@ ProgramDescriptor build_program_descriptor(
                 .page_size = router_tile_bytes,
             }}},
         });
-        tiny_cb(cb_rpart, 1, router_part_cores);
-        tiny_cb(cb_rparts, kRouterParts, router_part_cores.merge(reducer_set));
+        tiny_cb(cb_rpart, 1, router_part_cores, sharded_precise);
+        tiny_cb(cb_rparts, router_parts, router_part_cores.merge(reducer_set), sharded_precise);
         tiny_cb(cb_rbias, router_tiles, reducer_set);
-        tiny_cb(cb_rout, 2, reducer_set);
+        tiny_cb(cb_rout, 2, reducer_set, sharded_precise);
     } else if (run_router) {
         if (!router_bcast_input) {
             desc.cbs.push_back(CBDescriptor{
@@ -2125,7 +2142,7 @@ ProgramDescriptor build_program_descriptor(
             }
         }
         if (run_router) {
-            for (uint32_t x = 0; x < num_router_cores && ar_senders.size() < all_reduce->num_links; ++x) {
+            for (uint32_t x = 0; x < router_row_cores && ar_senders.size() < all_reduce->num_links; ++x) {
                 ar_senders.push_back(CoreCoord{x, GRID_Y});
             }
         }
@@ -2384,8 +2401,9 @@ ProgramDescriptor build_program_descriptor(
                 // slot (same row, the group's same column).
                 if (group_experts > 1u) {
                     for (uint32_t sl = 0; sl < shards_per_core; ++sl) {
-                        const auto fold_noc =
-                            device->worker_core_from_logical_core(CoreCoord{2u * sl + core.x % 2u, core.y});
+                        // slice sl's folder: group sl % groups (with more slices than groups, a group folds several)
+                        const auto fold_noc = device->worker_core_from_logical_core(
+                            CoreCoord{2u * (sl % num_expert_groups) + core.x % 2u, core.y});
                         writer_args.push_back(static_cast<uint32_t>(fold_noc.x));
                         writer_args.push_back(static_cast<uint32_t>(fold_noc.y));
                     }
@@ -2442,7 +2460,7 @@ ProgramDescriptor build_program_descriptor(
             router_tile_bytes,
             cb_rpart,
             cb_rparts,
-            router_score_tile_bytes,
+            router_part_tile_bytes,
         };
         TensorAccessorArgs(*router_weight_buffer).append_to(part_reader_ct_args);
         KernelDescriptor part_reader;
@@ -2457,9 +2475,12 @@ ProgramDescriptor build_program_descriptor(
         part_compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
         part_compute.core_ranges = router_part_cores;
         part_compute.compile_time_args = {cb_rin, k_tiles, cb_rw, cb_rpart, router_k_slice};
-        // custom_mm, as in matmul_decode: LoFi only, and its split_acc finalization assumes a 16-bit DEST.
-        part_compute.config = ComputeConfigDescriptor{.math_fidelity = MathFidelity::LoFi, .fp32_dest_acc_en = false};
-        for (uint32_t p = 0; p < kRouterParts; ++p) {
+        // custom_mm, as in matmul_decode: LoFi and a 16-bit DEST; sharded_precise: HiFi4 and an fp32 DEST, as the
+        // unsharded router_precise (Wormhole's custom_mm at ct_dim 1), its partial packed fp32.
+        part_compute.config = ComputeConfigDescriptor{
+            .math_fidelity = sharded_precise ? MathFidelity::HiFi4 : MathFidelity::LoFi,
+            .fp32_dest_acc_en = sharded_precise};
+        for (uint32_t p = 0; p < router_parts; ++p) {
             const CoreCoord core{p, GRID_Y};
             part_reader.emplace_runtime_args(
                 core,
@@ -2475,7 +2496,7 @@ ProgramDescriptor build_program_descriptor(
 
         std::vector<uint32_t> reducer_reader_ct_args = {
             cb_rparts,
-            kRouterParts,
+            router_parts,
             cb_rbias,
             cb_rout,
             top_k,
@@ -2510,10 +2531,25 @@ ProgramDescriptor build_program_descriptor(
         reducer_compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
         reducer_compute.core_ranges = CoreRangeSet(CoreRange(router_reducer, router_reducer));
         reducer_compute.compile_time_args = {
-            cb_rparts, kRouterParts, cb_rbias, cb_rout, router_tiles, all_reduce->device_index, batch};
+            cb_rparts, router_parts, cb_rbias, cb_rout, router_tiles, all_reduce->device_index, batch};
         // fp32 DEST, so the partials add without a 16-bit rounding per step.
-        reducer_compute.config =
-            ComputeConfigDescriptor{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true};
+        ComputeConfigDescriptor reducer_config{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true};
+        if (sharded_precise) {
+            // fp32 partials unpacked straight to DEST and added on the SFPU (exact), sigmoid scores, and fp32
+            // [score, ranking] tiles for the reader's top-k.
+            reducer_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+            for (uint32_t cb : {cb_rparts, cb_rparts + kOneRowCbOffset}) {
+                if (cb < NUM_CIRCULAR_BUFFERS) {
+                    reducer_config.unpack_to_dest_mode[cb] = UnpackToDestMode::UnpackToDestFp32;
+                }
+            }
+        }
+        reducer_compute.config = reducer_config;
+        if (sharded_precise) {
+            reducer_compute.defines.emplace_back("FE_ROUTER_SIGMOID", "1");
+            reducer_compute.defines.emplace_back("FE_ROUTER_FP32_OUT", "1");
+            reducer_reader.defines.emplace_back("FE_ROUTER_FP32_OUT", "1");
+        }
         // Several rows: the reducer's RISCV_1 (FE_TOPK_HELPER) takes the second half of the rows' top-k, handed
         // over through four semaphores of the reducer core. 11-13 are the control core's elsewhere; 14 is the route
         // merge's expert-go, unused on the reducer. The slot semaphore is the address the reader will copy, so the
@@ -2883,18 +2919,23 @@ ProgramDescriptor build_program_descriptor(
         // ---- Persistent op: the control core's socket kernels, and every kernel's protocol defines. ----
         if (persistent != nullptr) {
             const auto& params = *operation_attributes.persistent;
-            // The header, the go words and the row are multicast over the worker grid and the router row.
-            const CoreRange ctrl_rect({0, 0}, {GRID_X - 1, GRID_Y});
+            // The header, the go words and the row are multicast over the worker grid and the router row's
+            // router_row_cores (two rectangles; on Wormhole's 8-wide grid the control core and a link sender sit on
+            // the router row past them).
+            const CoreRangeSet ctrl_rect =
+                CoreRangeSet(CoreRange({0, 0}, {GRID_X - 1, GRID_Y - 1})).merge(router_cores);
             const auto& in_grid = input_tensor.memory_config().shard_spec().value().grid;
             TT_FATAL(
-                in_grid.contains(CoreRangeSet(ctrl_rect)),
+                in_grid.contains(ctrl_rect),
                 "fused_experts: the persistent op multicasts each row over {}, which the input replica's grid {} must "
                 "cover",
                 ctrl_rect.str(),
                 in_grid.str());
             TT_FATAL(
-                !ctrl_rect.contains(ctrl_core) && grid.x > ctrl_core.x && grid.y > ctrl_core.y,
-                "fused_experts: the socket core {} must be a worker core outside {}",
+                !ctrl_rect.contains(CoreRangeSet(CoreRange(ctrl_core, ctrl_core))) &&
+                    !ar_sender_set.contains(CoreRangeSet(CoreRange(ctrl_core, ctrl_core))) && grid.x > ctrl_core.x &&
+                    grid.y > ctrl_core.y,
+                "fused_experts: the socket core {} must be a worker core outside {} and the reduce senders",
                 ctrl_core.str(),
                 ctrl_rect.str());
             TT_FATAL(
@@ -2999,7 +3040,7 @@ ProgramDescriptor build_program_descriptor(
             });
 
             const auto rect = mcast_rect(0, 0, GRID_X - 1, GRID_Y - 1);
-            const auto route_rect = mcast_rect(0, GRID_Y, num_router_cores - 1u, GRID_Y);
+            const auto route_rect = mcast_rect(0, GRID_Y, router_row_cores - 1u, GRID_Y);
             TT_FATAL(
                 !router_cores.intersects(ar_sender_set),
                 "fused_experts: the persistent op's reduce senders {} must not take a router core {}, which is in "
@@ -3032,7 +3073,7 @@ ProgramDescriptor build_program_descriptor(
                 route_rect[4] + 1u,
                 // The router stage's ready reports: the partial cores' and the reducer's (the route merge reports
                 // none: it runs on its own count, see fe_ctrl.cpp).
-                kRouterParts + 1u,
+                router_parts + 1u,
                 sem_route_ready_id,
                 static_cast<uint32_t>(route_merge_noc.x),
                 static_cast<uint32_t>(route_merge_noc.y),

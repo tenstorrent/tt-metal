@@ -72,10 +72,20 @@ void kernel_main() {
     auto topk_rows = [&](uint32_t words_l1, uint32_t slot_l1, uint32_t r0, uint32_t r1, uint32_t tile_rows) {
         // A (tile_rows x 32) bf16 tile: two faces of tile_rows x 16, so a tile is 32 * tile_rows half-words.
         const uint32_t tile_halves = 32u * tile_rows;
+        (void)tile_halves;
         auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(words_l1);
         auto* cand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
         for (uint32_t r = r0; r < r1; ++r) {
             uint32_t key[32];
+#if defined(FE_ROUTER_FP32_OUT)
+            // fp32 tiles (sharded_precise): a value per word, expert i of row r at face i / 16, face row r, so a tile
+            // is 32 * tile_rows words; the ranking tile follows the score tile.
+            const uint32_t tile_words = 32u * tile_rows;
+            auto word_at = [&](uint32_t i) { return ((i >> 4) * tile_rows + r) * 16u + (i & 15u); };
+            for (uint32_t i = 0; i < 32u; ++i) {
+                key[i] = f32_order_key(words[tile_words + word_at(i)]);
+            }
+#else
             for (uint32_t f = 0; f < 2u; ++f) {
                 for (uint32_t w = 0; w < 8u; ++w) {
                     const uint32_t pair = words[tile_halves / 2u + (f * tile_rows + r) * 8u + w];
@@ -83,6 +93,7 @@ void kernel_main() {
                     key[f * 16u + 2u * w + 1u] = f32_order_key(pair & 0xFFFF0000u);
                 }
             }
+#endif
             // One pass keeping the best top_k sorted: an expert goes after every held one of an equal or bigger key,
             // so equal keys keep the lower expert first -- what picking the first maximum top_k times gives.
             uint32_t best_key[top_k];
@@ -104,11 +115,15 @@ void kernel_main() {
             }
             for (uint32_t j = 0; j < top_k; ++j) {
                 const uint32_t best = best_at[j];
-                const uint32_t pair = words[((best >> 4) * tile_rows + r) * 8u + ((best & 15u) >> 1)];
                 const uint32_t at = 3u * (r * top_k + j);
                 cand[at] = best_key[j];
                 cand[at + 1u] = my_chip * 32u + best;
+#if defined(FE_ROUTER_FP32_OUT)
+                cand[at + 2u] = words[word_at(best)];
+#else
+                const uint32_t pair = words[((best >> 4) * tile_rows + r) * 8u + ((best & 15u) >> 1)];
                 cand[at + 2u] = (best & 1u) != 0u ? (pair & 0xFFFF0000u) : (pair << 16);
+#endif
             }
         }
     };

@@ -861,9 +861,13 @@ inline void run_reader_loop(
 #if FE_GROUP_EXPERTS > 1
         // Several rows: H-slice s of every group's down core d is summed on group s's core d (the slice's folder),
         // from every group's per-expert slices (see the compute kernel), its own included.
+        // With more H-slices than groups a folder takes slices expert_group, + groups, ...: every group's block for
+        // each of them.
         const bool is_root = down_core && expert_group < shards_per_core;
-        const uint32_t reduce_tiles = num_expert_groups * (1u + FE_GROUP_EXPERTS) * kOutTilesPerCore;
-        const uint32_t reduce_writers = num_expert_groups;
+        const uint32_t folds =
+            is_root ? (shards_per_core - expert_group + num_expert_groups - 1u) / num_expert_groups : 0u;
+        const uint32_t reduce_tiles = folds * num_expert_groups * (1u + FE_GROUP_EXPERTS) * kOutTilesPerCore;
+        const uint32_t reduce_writers = folds * num_expert_groups;
 #else
         const bool is_root = expert_group == 0 && down_core;
         const uint32_t out_tiles = shards_per_core * kOutTilesPerCore;
