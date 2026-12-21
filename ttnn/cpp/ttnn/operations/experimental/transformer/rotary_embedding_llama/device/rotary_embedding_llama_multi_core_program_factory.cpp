@@ -110,7 +110,9 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
     uint32_t num_cos_sin_tiles =
         2 * head_dim_t * std::max<uint32_t>(1, std::min(num_sin_cos_rows_per_core, rotary_seq_len_t));
 
-    uint32_t input_cb_num_tiles = num_sin_cos_rows_per_core * num_input_tiles;
+    // Quasar keeps cos/sin resident for long sequences (below), so its input ring covers only the rotated rows.
+    uint32_t input_cb_num_tiles =
+        device->arch() == tt::ARCH::QUASAR ? num_cos_sin_tiles : num_sin_cos_rows_per_core * num_input_tiles;
 
     // Reload implementation is used if sequence length is larger than some heuristic threshold where
     // the buffer size will be too large or if sin/cos are not broadcasted across heads.
