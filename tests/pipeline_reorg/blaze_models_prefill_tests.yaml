@@ -1484,41 +1484,7 @@
 
 
 # ===== DeepSeek-V4.1-Flash, one Galaxy ================================================================
-# Opt in until the 752 GB weight cache and calibrated reference are staged on the CI pool.
-# Opt-in until calibrated references and packed weights are staged on the CI pool.
-- name: "(DeepSeek-V4.1-Flash) prefill accuracy + determinism 55k@5k, eager, SC1"
-  fabric_profile: torus_xy
-  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh regression eager
-  test_type: flash41_sc1_regression
-  test_group: flash41_sc1
-  opt_in: true
-  skus:
-    bh_sc1:
-      timeout: 25
-      tier: 3
-      release_ready: false
-  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
-  team: models
-  budget_type: demo
-  sp_config: sc1
-
-
-- name: "(DeepSeek-V4.1-Flash) prefill perf 55k@5k, trace, SC1"
-  fabric_profile: torus_xy
-  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh timing trace
-  test_type: flash41_sc1_timing
-  test_group: flash41_sc1
-  opt_in: true
-  skus:
-    bh_sc1:
-      timeout: 25
-      tier: 3
-      release_ready: false
-  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
-  team: models
-  budget_type: demo
-  sp_config: sc1
-
+# Opt in until calibrated references and packed weights are staged on the CI pool.
 - name: "(DeepSeek-V4.1-Flash) prefill GLM-5.3 probes 1020k@5k, trace, SC1"
   fabric_profile: torus_xy
   cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh probes trace
@@ -1568,23 +1534,6 @@
   sp_config: sc1
 
 
-- name: "(DeepSeek-V4.1-Flash) prefill two-slot isolation, SC1"
-  fabric_profile: torus_xy
-  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh isolation
-  test_type: flash41_sc1_isolation
-  test_group: flash41_sc1
-  opt_in: true
-  skus:
-    bh_sc1:
-      timeout: 25
-      tier: 3
-      release_ready: false
-  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
-  team: models
-  budget_type: demo
-  sp_config: sc1
-
-
 - name: "(DeepSeek-V4.1-Flash) prefill packed two-slot trace accuracy, SC1"
   fabric_profile: torus_xy
   cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh packed trace
@@ -1602,7 +1551,7 @@
   sp_config: sc1
 
 
-- name: "(DeepSeek-V4.1-Flash) prefill trace and eager equivalence, SC1"
+- name: "(DeepSeek-V4.1-Flash) prefill isolation, accuracy, determinism and timing 55k@5k, trace and eager, SC1"
   fabric_profile: torus_xy
   cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh comparison
   test_type: flash41_sc1_comparison
@@ -1610,7 +1559,7 @@
   opt_in: true
   skus:
     bh_sc1:
-      timeout: 50
+      timeout: 65
       tier: 3
       release_ready: false
   owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
@@ -1627,7 +1576,7 @@
   opt_in: true
   skus:
     bh_sc1:
-      timeout: 45
+      timeout: 30
       tier: 3
       release_ready: false
   owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
@@ -1644,7 +1593,7 @@
   opt_in: true
   skus:
     bh_sc1:
-      timeout: 45
+      timeout: 30
       tier: 3
       release_ready: false
   owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic

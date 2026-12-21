@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from time import perf_counter_ns
+from time import perf_counter, perf_counter_ns
 
 import pytest
 import torch
@@ -187,7 +187,7 @@ def _short_turns(runtime, cache, ids, reader, sink):
     print("[SC1] short turns matched 9 requests, 360 acknowledgements, both slots", flush=True)
 
 
-def _regression(runtime, cache, ids, golden, tmp_path):
+def _regression(runtime, cache, ids, golden, tmp_path, *, isolation=None):
     mesh_device = runtime.mesh_device
     reader = RecordReader(cache, tmp_path)
     drift = json.loads((golden / "drift-s56320.json").read_text())
@@ -231,9 +231,15 @@ def _regression(runtime, cache, ids, golden, tmp_path):
         pytest.fail("\n".join(issues[:30]))
     # Compare separate processes and execution modes without exporting model data.
     manifest = {f"{cid}/{layer}/{start}": digest.hex() for (cid, layer, start), digest in sorted(prior.items())}
+    if isolation is not None:
+        assert len(isolation) == 15
+        manifest.update(isolation)
     data = json.dumps(manifest, sort_keys=True).encode()
     fingerprint = hashlib.sha256(data).hexdigest()
-    print(f"[SC1] {repeats} identical repeats of {len(manifest)} groups, fingerprint={fingerprint}", flush=True)
+    print(
+        f"[SC1] {repeats} identical repeats of {len(prior)} groups, {len(manifest)} total digests, fingerprint={fingerprint}",
+        flush=True,
+    )
     if directory := os.getenv("FLASH_SC1_METRICS_DIR"):
         (Path(directory) / "records.json").write_bytes(data)
     if baseline := os.getenv("FLASH_SC1_COMPARE"):
@@ -251,12 +257,15 @@ def test_stage_regression(mesh_device, trace, monkeypatch, tmp_path):
         runtime.release_trace()
 
 
-def test_stage_timing(mesh_device, trace, monkeypatch, tmp_path):
-    runtime, cache, ids, golden = _prepare(mesh_device, trace, monkeypatch)
+def test_stage_timing(mesh_device, trace, monkeypatch, tmp_path, expect_error):
+    precheck = os.environ.get("FLASH_SC1_PRECHECK") == "1"
+    runtime, cache, ids, golden = _prepare(mesh_device, trace, monkeypatch, defer_capture=precheck)
     try:
-        # Optional same-instance validation before both warm-up prompts.
-        if os.environ.get("FLASH_SC1_PRECHECK") == "1":
-            _regression(runtime, cache, ids, golden, tmp_path)
+        if precheck:
+            # Isolation owns the first H2D drain and both captures. Start the
+            # regression from zero with different tokens so stale writes fail.
+            isolation = _isolation(runtime, cache, ids.roll(1), tmp_path, expect_error)
+            _regression(runtime, cache, ids, golden, tmp_path, isolation=isolation)
         sink = _Sink()
         runtime.set_layer_completion_sink(sink)
         prompts = [_payload(mesh_device, ids, 0, a, a + CHUNK) for a in range(0, len(ids), CHUNK)]
@@ -422,7 +431,7 @@ def test_stage_probes(mesh_device, trace, monkeypatch, tmp_path):
         runtime.release_trace()
 
 
-def _record_digests(reader):
+def _record_digests(reader, *, canary=None):
     def decoder():
         # Unpublished decoder pages need not be initialized or agree across chips.
         # Compare each location to its own initial contents.
@@ -435,9 +444,12 @@ def _record_digests(reader):
                     assert len(nodes) == 32
                     for node in nodes:
                         device = reader.devices[f"{int(node.mesh_id)}:{int(node.chip_id)}"]
-                        h.update(
-                            bytes(ttnn.experimental.disaggregation.read_dram_umd(device, loc.noc_addr, loc.size_bytes))
+                        page = bytes(
+                            ttnn.experimental.disaggregation.read_dram_umd(device, loc.noc_addr, loc.size_bytes)
                         )
+                        if canary is not None:
+                            assert page == canary, (slot, layer, pos, device)
+                        h.update(page)
         return h.digest()
 
     def published(slot, end):
@@ -453,13 +465,11 @@ def _record_digests(reader):
     return decoder, published
 
 
-def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error):
-    """Check both slots after each call, including decoder-owned pages on every chip."""
-    from dataclasses import replace
-
-    if not trace:
-        pytest.skip("This check runs both modes on one loaded stage, starting with trace")
-    runtime, cache, ids, _ = _prepare(mesh_device, trace, monkeypatch, defer_capture=True)
+def _isolation(runtime, cache, ids, tmp_path, expect_error):
+    """Record each slot after each call for the cross-process trace/eager comparison."""
+    mesh_device = runtime.mesh_device
+    trace = runtime.config.use_trace
+    mode = "trace" if trace else "eager"
     reader = RecordReader(cache, tmp_path)
     sink = _Sink()
     runtime.set_layer_completion_sink(sink)
@@ -476,9 +486,9 @@ def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error
         (1, 640, 1280),
     ]
     prompts = [ids, ids.flip(0)]
-    reference = []
-    try:
-        protected = decoder()
+    manifest = {}
+    protected = decoder()
+    if trace:
         # Swap slots for the runner pass so a skipped write in the direct
         # comparison cannot inherit the same bytes at the same positions.
         shared = [(1 - slot, start, end) for slot, start, end in calls[:3]]
@@ -486,52 +496,45 @@ def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error
         assert cache.state.ends == [5120, 64] and cache.state.retained == [5120, 64]
         assert decoder() == protected
         runner_records = {1 - slot: published(slot, end) for slot, end in enumerate(cache.state.ends)}
-        for mode in ("trace", "eager"):
-            ends = {}
-            previous = {}
-            for i, (slot, a, b) in enumerate(calls):
-                payload = _payload(mesh_device, prompts[slot], slot, a, b)
-                _send(runtime, cache, sink, i, payload)
-                ends[slot] = b // 64 * 64
-                actual = {s: published(s, end) for s, end in ends.items()}
-                assert decoder() == protected, f"Decoder snapshot changed at {mode} request {i}"
-                for s in previous:
-                    if s != slot:
-                        assert previous[s] == actual[s], f"Inactive slot {s} changed at {mode} request {i}"
-                if i == len(shared) - 1:
-                    assert actual == runner_records, f"Shared runner differs from direct {mode}"
-                if mode == "trace":
-                    reference.append(actual)
-                else:
-                    assert reference[i] == actual, f"Mode mismatch at request {i}"
-                previous = actual
-                print(f"[SC1] {mode} isolation request {i} slot {slot} [{a},{b}) matched", flush=True)
-            sink.events.clear()
-            for bad_slot, start, stop, reason in (
-                (2, 0, 64, "slot out of range"),
-                (0, 1, 33, "start must be a multiple"),
-                (0, 32, 32, "non-empty chunk"),
-                (0, 0, 5121, "more than one"),
-                (0, 56352, 56384, "exceeds the per-user cache"),
-            ):
-                with expect_error(ValueError, reason):
-                    runtime.prefill_chunk(payload[1], cache, slot_id=bad_slot, actual_start=start, actual_end=stop)
-            # A valid slot-0 rewrite with changed tokens must never reach the
-            # device if any one of the admitted fields disagrees with it.
-            _, tokens, metadata = _payload(mesh_device, prompts[1], 0, 64, 640)
-            for slot, start, stop in ((1, 64, 640), (0, 32, 640), (0, 64, 576)):
-                with expect_error(ValueError, "metadata does not match"):
-                    runtime.prefill_chunk(
-                        tokens, cache, slot_id=slot, actual_start=start, actual_end=stop, metadata_msg=metadata
-                    )
-            assert not sink.events and cache.state.ends == [ends[0], ends[1]]
-            assert decoder() == protected and previous == {s: published(s, end) for s, end in ends.items()}
-            print(f"[SC1] {mode} refused eight bad requests without changes", flush=True)
-            if mode == "trace":
-                runtime.release_trace()
-                runtime.config = replace(runtime.config, use_trace=False)
-    finally:
-        runtime.release_trace()
+    ends = {}
+    previous = {}
+    for i, (slot, a, b) in enumerate(calls):
+        payload = _payload(mesh_device, prompts[slot], slot, a, b)
+        _send(runtime, cache, sink, i, payload)
+        ends[slot] = b // 64 * 64
+        actual = {s: published(s, end) for s, end in ends.items()}
+        assert decoder() == protected, f"Decoder snapshot changed at {mode} request {i}"
+        for s in previous:
+            if s != slot:
+                assert previous[s] == actual[s], f"Inactive slot {s} changed at {mode} request {i}"
+        if trace and i == len(shared) - 1:
+            assert actual == runner_records, f"Shared runner differs from direct {mode}"
+        for s, digest in actual.items():
+            manifest[f"isolation/{i}/{s}"] = digest.hex()
+        previous = actual
+        print(f"[SC1] {mode} isolation request {i} slot {slot} [{a},{b}) matched", flush=True)
+    sink.events.clear()
+    for bad_slot, start, stop, reason in (
+        (2, 0, 64, "slot out of range"),
+        (0, 1, 33, "start must be a multiple"),
+        (0, 32, 32, "non-empty chunk"),
+        (0, 0, 5121, "more than one"),
+        (0, 56352, 56384, "exceeds the per-user cache"),
+    ):
+        with expect_error(ValueError, reason):
+            runtime.prefill_chunk(payload[1], cache, slot_id=bad_slot, actual_start=start, actual_end=stop)
+    # A valid slot-0 rewrite with changed tokens must never reach the
+    # device if any one of the admitted fields disagrees with it.
+    _, tokens, metadata = _payload(mesh_device, prompts[1], 0, 64, 640)
+    for slot, start, stop in ((1, 64, 640), (0, 32, 640), (0, 64, 576)):
+        with expect_error(ValueError, "metadata does not match"):
+            runtime.prefill_chunk(
+                tokens, cache, slot_id=slot, actual_start=start, actual_end=stop, metadata_msg=metadata
+            )
+    assert not sink.events and cache.state.ends == [ends[0], ends[1]]
+    assert decoder() == protected and previous == {s: published(s, end) for s, end in ends.items()}
+    print(f"[SC1] {mode} refused eight bad requests without changes", flush=True)
+    return manifest
 
 
 def test_stage_packed(mesh_device, trace, monkeypatch, tmp_path):
@@ -541,8 +544,35 @@ def test_stage_packed(mesh_device, trace, monkeypatch, tmp_path):
     if not trace:
         pytest.skip("The traced test also runs the independent eager reference")
     capacity = 1049600
+    start_time = perf_counter()
     runtime, cache, ids, _ = _prepare(mesh_device, trace, monkeypatch, capacity, defer_capture=True, forward_chunks=2)
-    decoder, published = _record_digests(RecordReader(cache, tmp_path))
+    print(f"[SC1] packed model preparation_s={perf_counter()-start_time:.3f}", flush=True)
+    # Seed the replicated snapshot before capture. Only the encoder half may change.
+    window = cache.buffers[0]
+    seed = torch.full(tuple(window.shape), 0xA5, dtype=torch.uint8)
+    host = ttnn.from_torch(seed, dtype=ttnn.uint8, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))
+    ttnn.copy_host_to_device_tensor(host, window)
+    ttnn.synchronize_device(mesh_device)
+    read_decoder, read_published = _record_digests(
+        RecordReader(cache, tmp_path), canary=b"\xa5" * RECORDS[0].page_bytes
+    )
+    decoder_s = published_s = 0.0
+
+    def decoder():
+        nonlocal decoder_s
+        begin = perf_counter()
+        value = read_decoder()
+        decoder_s += perf_counter() - begin
+        return value
+
+    def published(slot, end):
+        nonlocal published_s
+        begin = perf_counter()
+        value = read_published(slot, end)
+        published_s += perf_counter() - begin
+        return value
+
+    begin = perf_counter()
     protected = decoder()
     sink = _Sink()
     runtime.set_layer_completion_sink(sink)
@@ -574,10 +604,16 @@ def test_stage_packed(mesh_device, trace, monkeypatch, tmp_path):
         _memory(mesh_device, f"packed forward {index+1}")
 
     try:
-        assert run_shared(runtime, cache, sink, prompts, forwards, observe=observe) == {0: 5664, 1: 5664}
+        assert run_shared(runtime, cache, sink, prompts, forwards, observe=observe, poison=True) == {0: 5664, 1: 5664}
     finally:
         runtime.release_trace()
 
+    print(
+        f"[SC1] packed runner including verification_s={perf_counter()-begin:.3f} decoder_s={decoder_s:.3f} published_s={published_s:.3f}",
+        flush=True,
+    )
+    decoder_s = published_s = 0.0
+    begin = perf_counter()
     # Reuse the loaded weights. Start each direct stream at zero in the
     # opposite slot so omitted writes cannot inherit the expected prompt.
     runtime.config = replace(runtime.config, use_trace=False, forward_chunks=1)
@@ -592,3 +628,7 @@ def test_stage_packed(mesh_device, trace, monkeypatch, tmp_path):
             assert observed[index][slot] == published(other, cache.state.ends[other]), (index, slot)
             assert decoder() == protected
         print(f"[SC1] packed slot {slot} matched independent eager records after all forwards", flush=True)
+    print(
+        f"[SC1] direct reference including verification_s={perf_counter()-begin:.3f} decoder_s={decoder_s:.3f} published_s={published_s:.3f}",
+        flush=True,
+    )

@@ -5,6 +5,7 @@ import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import projection_compute_config, upload_projection
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
 
 
@@ -26,14 +27,9 @@ class TtV41Output(LightweightModule):
         self.groups = o_groups
         self.heads = o_groups * (wo_a.shape[1] // 512)
 
-        def upload(weight: torch.Tensor) -> ttnn.Tensor:
-            return ttnn.from_torch(weight.mT.contiguous(), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
-
-        self.wo_a = upload(wo_a.unflatten(0, (o_groups, -1))[None])
-        self.wo_b = upload(wo_b)
-        self.compute = ttnn.types.BlackholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
-        )
+        self.wo_a = upload_projection(device, wo_a.unflatten(0, (o_groups, -1))[None])
+        self.wo_b = upload_projection(device, wo_b)
+        self.compute = projection_compute_config()
 
     def forward(self, x: ttnn.Tensor, rope: TtV41RoPE) -> ttnn.Tensor:
         """Project [1, heads, tokens, 512] SDPA output to [1, 1, tokens, hidden]."""
