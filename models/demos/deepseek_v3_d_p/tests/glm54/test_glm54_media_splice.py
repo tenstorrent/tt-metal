@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """GLM-5.4 media splice on device: the first rank's runtime (layer 0 of the tier-1 reduced stack, random weights) takes
-a chunk with one image of random bf16 rows, stored as the media module stores them (glm53_flash/multimodal/format.py;
-the module's encode against the tower is test_glm54_media.py's). The hidden state its layers get must equal the host
-embedding with the image rows written over the image positions (HF's masked_scatter), bit for bit. The chunk is the
-request's second, so the refs' absolute positions differ from the chunk's rows, and the image straddles the two SP
-chips' halves of it."""
+the request's second and third chunks, with two images of random bf16 rows stored as the media module stores them
+(glm53_flash/multimodal/format.py; the module's encode against the tower is test_glm54_media.py's). One image straddles
+the two SP chips' halves of the second chunk, the other crosses into the third, so two forwards splice it. The hidden
+state the layers get must equal the host embedding with the image rows written over the image positions (HF's
+masked_scatter), bit for bit, and serving must compile no program that compile() did not."""
 
 import numpy as np
 import pytest
@@ -37,7 +37,7 @@ SP = 2
 CHUNK = PREFILL_CHUNK_TOKENS_PER_CHIP * SP
 SEQ = 32 * CHUNK  # a multiple of the chunk and of 8192 (KV slots start on DRAM bank 0)
 FORMAT = MlaKvCacheFormat.SCALED_FP8
-KEY = bytes(range(32))
+KEYS = (bytes([1]) * 32, bytes([2]) * 32)
 N = 256  # image tokens: a 448x448 image's
 
 
@@ -121,20 +121,28 @@ def _runtime(mesh_device, device_params, config, state_dict, reader):
 def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch):
     if not is_blackhole():
         pytest.skip("GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
-    value = memoryview(bytearray(media_format.stored_nbytes(N, 6144)))
-    media_format.Header(media_format.MediaKind.IMAGE).write(value)
-    rows = torch.randn(N, 6144, generator=torch.Generator().manual_seed(1)).to(torch.bfloat16)
-    media_format.embeddings(value, 6144)[:] = rows.view(torch.int16).numpy().view(np.uint16)
-
     config = glm54_reduced_config(SEQ)
-    state_dict = glm_random_transformer_state_dict(config, GLM54ReducedConfig, 1, seed=0)
-    rt, caches = _runtime(mesh_device, device_params, config, state_dict, _Store({KEY: value}))
+    hidden = config.hidden_size
+    values, rows = {}, {}
+    for seed, key in enumerate(KEYS, 1):
+        rows[key] = torch.randn(N, hidden, generator=torch.Generator().manual_seed(seed)).to(torch.bfloat16)
+        values[key] = memoryview(bytearray(media_format.stored_nbytes(N, hidden)))
+        media_format.Header(media_format.MediaKind.IMAGE).write(values[key])
+        media_format.embeddings(values[key], hidden)[:] = rows[key].view(torch.int16).numpy().view(np.uint16)
 
-    start = CHUNK // SP - N // 2  # across the SP boundary
-    ids = torch.randint(0, IMAGE_TOKEN_ID, (CHUNK,), generator=torch.Generator().manual_seed(0))
-    ids[start : start + N] = IMAGE_TOKEN_ID
+    state_dict = glm_random_transformer_state_dict(config, GLM54ReducedConfig, 1, seed=0)
+    rt, caches = _runtime(mesh_device, device_params, config, state_dict, _Store(values))
+    programs = mesh_device.num_program_cache_entries()
+
+    refs = [
+        MediaRef(0, CHUNK + CHUNK // SP - N // 2, CHUNK + CHUNK // SP + N // 2, KEYS[0]),
+        MediaRef(0, 2 * CHUNK - N // 2, 2 * CHUNK + N // 2, KEYS[1]),
+    ]
+    ids = torch.randint(0, IMAGE_TOKEN_ID, (3 * CHUNK,), generator=torch.Generator().manual_seed(0))
     want = state_dict["embed_weight"][ids].float()
-    want[ids == IMAGE_TOKEN_ID] = rows.float()  # HF: inputs_embeds.masked_scatter(image_mask, image_embeds)
+    for ref in refs:
+        ids[ref.start_pos : ref.end_pos] = IMAGE_TOKEN_ID
+        want[ref.start_pos : ref.end_pos] = rows[ref.media_key].float()  # HF: masked_scatter(image_mask, image_embeds)
 
     got = []
     forward = TtPrefillTransformer.forward
@@ -147,10 +155,16 @@ def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch):
         return forward(self, token_ids, *args, input_is_embedded=input_is_embedded, **kwargs)
 
     monkeypatch.setattr(TtPrefillTransformer, "forward", tap)
-    ref = MediaRef(0, CHUNK + start, CHUNK + start + N, KEY)
-    rt.prefill_chunk(rt.make_chunk_input(ids.tolist()), caches, 0, CHUNK, 2 * CHUNK, media_refs=[ref])
+    for start in (CHUNK, 2 * CHUNK):
+        end = start + CHUNK
+        chunk_refs = [r for r in refs if r.start_pos < end and r.end_pos > start]
+        rt.prefill_chunk(rt.make_chunk_input(ids[start:end].tolist()), caches, 0, start, end, media_refs=chunk_refs)
     ttnn.synchronize_device(mesh_device)
+    served = mesh_device.num_program_cache_entries()
     rt.release_trace()
     rt.model.release_sub_device_managers()
 
-    assert len(got) == 1 and torch.equal(got[0], want)
+    assert len(got) == 2
+    assert torch.equal(got[0], want[CHUNK : 2 * CHUNK]), "first forward: both images, the second's head"
+    assert torch.equal(got[1], want[2 * CHUNK :]), "second forward: the second image's tail"
+    assert served == programs, "serving compiled a program that compile() did not"
