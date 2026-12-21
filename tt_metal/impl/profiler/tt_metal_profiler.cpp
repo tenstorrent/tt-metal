@@ -1268,14 +1268,12 @@ void ReadMeshDeviceProfilerResults(
         detail::ReadDeviceProfilerResults(ctx, &mesh_device, device, virtual_cores, state, metadata);
     }
 
-    for (auto* device : mesh_device.impl().get_devices()) {
-        mesh_device.enqueue_to_thread_pool([&ctx, device, state, &metadata]() {
-            const std::vector<CoreCoord> virtual_cores = detail::getVirtualCoresForProfiling(ctx, device, state);
-            detail::ProcessDeviceProfilerResults(ctx, device, virtual_cores, state, metadata);
-        });
-    }
-
-    mesh_device.wait_for_thread_pool();
+    // Call i runs near device i: parallel_for_on_thread_pool maps calls to get_devices() in order.
+    const std::vector<Device*> devices = mesh_device.impl().get_devices();
+    mesh_device.impl().parallel_for_on_thread_pool(devices.size(), [&ctx, &devices, state, &metadata](size_t i) {
+        const std::vector<CoreCoord> virtual_cores = detail::getVirtualCoresForProfiling(ctx, devices[i], state);
+        detail::ProcessDeviceProfilerResults(ctx, devices[i], virtual_cores, state, metadata);
+    });
 #endif
 }
 
