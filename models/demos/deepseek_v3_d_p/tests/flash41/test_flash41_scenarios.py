@@ -5,7 +5,7 @@
 
 import pytest
 
-from models.demos.deepseek_v3_d_p.tests.flash41.scenarios import account, plan, summarize
+from models.demos.deepseek_v3_d_p.tests.flash41.scenarios import CAPACITY, SCENARIOS, account, summarize
 
 
 @pytest.mark.parametrize(
@@ -19,8 +19,7 @@ from models.demos.deepseek_v3_d_p.tests.flash41.scenarios import account, plan, 
     ],
 )
 def test_workload(name, expected, repeated):
-    capacity, requests = plan(name)
-    rows = list(account(capacity, requests))
+    rows = list(account(CAPACITY, SCENARIOS[name]))
     assert sum(x["new_tokens"] for x in rows) == expected
     assert sum(x["recomputed_tokens"] for x in rows) == repeated
     for r in rows:

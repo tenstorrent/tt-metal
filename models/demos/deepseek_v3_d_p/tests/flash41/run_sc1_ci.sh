@@ -45,8 +45,8 @@ case "$1" in
         cmp "$out/trace/records.json" "$out/eager/records.json"
         ;;
     scenarios)
-        FLASH_SC1_WORKLOAD=capacity bash "$run" workload "$2" "$out/capacity"
-        for workload in turns resumed limit; do
+        bash "$run" capacity "$2" "$out/capacity"
+        for workload in fresh turns resumed sustained limit; do
             test -s "$out/capacity/$workload-probe.json"
         done
         ;;

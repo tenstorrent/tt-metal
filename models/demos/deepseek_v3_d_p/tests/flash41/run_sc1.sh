@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Run one SC1 item from the root of the integration checkout. Never reuse results.
 set -euo pipefail
-if [[ $# != 3 || ! $1 =~ ^(regression|timing|probes|direct|workload|packed)$ || ! $2 =~ ^(eager|trace)$ ]]; then
-    echo "Usage: $0 regression|timing|probes|direct|workload|packed eager|trace NEW_RESULT_DIR" >&2
+if [[ $# != 3 || ! $1 =~ ^(timing|probes|direct|capacity|packed)$ || ! $2 =~ ^(eager|trace)$ ]]; then
+    echo "Usage: $0 timing|probes|direct|capacity|packed eager|trace NEW_RESULT_DIR" >&2
     exit 2
 fi
 if [[ $1 == packed && $2 != trace ]]; then
@@ -19,11 +19,7 @@ if [[ -n ${TT_METAL_MOCK_CLUSTER_DESC_PATH:-} ]]; then
 fi
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" TT_METAL_HOME="$PWD" HF_HUB_OFFLINE=1
 export FLASH_SC1_REQUIRED=1 PYTHONUNBUFFERED=1 TT_METAL_TRACE_ALLOC_TRACKING=1
-if [[ $1 == workload ]]; then
-    case ${FLASH_SC1_WORKLOAD:-} in
-        fresh|turns|resumed|sustained|limit|capacity) ;;
-        *) echo "Set FLASH_SC1_WORKLOAD to fresh, turns, resumed, sustained, limit or capacity" >&2; exit 2 ;;
-    esac
+if [[ $1 == capacity ]]; then
     test -r "$DSV41_GOLDEN_CHUNK/../../s524288_c2048_o0/metadata.json"
 fi
 tests=models/demos/deepseek_v3_d_p/tests
@@ -36,9 +32,6 @@ case_name=$1
 if [[ $1 == direct ]]; then
     export FLASH_SC1_DIRECT_DIAGNOSTIC=1
     case_name=probes
-fi
-if [[ $1 == workload && ${FLASH_SC1_WORKLOAD:-} == capacity ]]; then
-    case_name=capacity
 fi
 item="$tests/flash41/test_flash41_sc1.py::test_stage_${case_name}[blackhole-mesh_device0-device_params0-${2}]"
 mkdir -- "$3"
@@ -69,7 +62,7 @@ cases = ElementTree.parse(sys.argv[1]).findall(".//testcase")
 if len(cases) != 1 or any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
     raise SystemExit("Expected exactly one passing Flash SC1 item")
 PY
-if [[ $1 == workload ]]; then
+if [[ $1 == capacity ]]; then
     test -s "$out/workload.json"
 fi
 if [[ $1 == timing || $case_name == probes ]]; then

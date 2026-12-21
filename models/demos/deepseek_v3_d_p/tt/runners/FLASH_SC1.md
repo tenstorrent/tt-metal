@@ -70,10 +70,21 @@ layer callback. The 65-minute budget allows for two cold regressions
 (about 24 minutes each), isolation and timing. Only the separate long probes
 exercise the external producer and acknowledgement router.
 
-Both 30-minute capacity jobs run the five interleaved turns, resumed prompt
-and context limit on one allocation, with final record replay checks.
-Use `FLASH_SC1_WORKLOAD=turns` with `run_sc1.sh workload` for repeated
-timing of the five turns in isolation.
+Both 30-minute capacity jobs use one allocation of 1,049,600 tokens per slot.
+Run either mode from the repository root in a prepared environment.
+
+```bash
+bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh capacity trace NEW_RESULT_DIR
+```
+
+Use `eager` for the other mode. Five interleaved turns populate both slots.
+A fresh chunk, a resumed prompt, 30 consecutive chunks and the 1,048,576-token
+limit then exercise slot zero while preserving slot one. Each scenario runs
+two warmups and five samples with prebuilt payloads. The final replay and
+record comparisons run outside the timed samples. The per-scenario JSON files
+and `workload.json` report committed throughput, excluding recomputation,
+padding and incomplete blocks. These diagnostic measurements use the same
+maximum allocation throughout. The separate serving jobs own the GLM probes.
 
 ## Two chunks per forward
 
