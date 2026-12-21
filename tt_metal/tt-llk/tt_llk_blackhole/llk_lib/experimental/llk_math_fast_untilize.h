@@ -96,7 +96,7 @@ inline void _llk_math_fast_untilize_init_()
     }
 
     hal_lib::enable_src_dvalid_clear();
-    hal_lib::reset_counters_abd_f(); // math::reset_counters(p_setrwc::SET_ABD_F)
+    hal_lib::reset_counters_abd_f();
     _llk_math_fast_untilize_configure_addrmod_();
 }
 

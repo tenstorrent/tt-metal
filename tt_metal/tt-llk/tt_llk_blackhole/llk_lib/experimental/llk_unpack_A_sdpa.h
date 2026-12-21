@@ -70,7 +70,7 @@ inline void _llk_unpack_A_sdpa_init_(
     namespace cfg = hal::cfg;
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
 
-    // Set transpose register to prevent state pollution: cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>
+    // Set transpose register to prevent state pollution
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg2].Haloize_mode, cfg::Sec::S0>(within_face_16x16_transpose);
 
     // TODO NC: Find out why we need to disable src zero flags for uint16 dst format #960

@@ -40,12 +40,12 @@ inline void _llk_pack_custom_mm_init_(const std::uint32_t pack_src_format)
     const std::uint32_t row_bytes = custom_mm_pack_row_bytes(pack_src_format);
     if constexpr (custom_mm_tile_rows(layout) == 32)
     {
-        // cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Wstride_RMW>
+        // Tiles 32 rows apart.
         cfg::write<cfg::Access::TensixCfgUnit, Ch0.Wstride, cfg::Sec::S0>(2 * FACE_R_DIM * row_bytes);
     }
     if constexpr (layout == CustomMmDestLayout::Compact)
     {
-        // cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Zstride_RMW>, then <..._Wstride_RMW>
+        // Face 1 at row 8, tiles 16 rows apart.
         cfg::write<cfg::Access::TensixCfgUnit, Ch0.Zstride, cfg::Sec::S0>((FACE_R_DIM / 2) * row_bytes);
         cfg::write<cfg::Access::TensixCfgUnit, Ch0.Wstride, cfg::Sec::S0>(FACE_R_DIM * row_bytes);
     }
@@ -69,12 +69,12 @@ inline void _llk_pack_custom_mm_uninit_(const std::uint32_t pack_src_format)
     const std::uint32_t row_bytes = custom_mm_pack_row_bytes(pack_src_format);
     if constexpr (layout == CustomMmDestLayout::Compact)
     {
-        // cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Zstride_RMW>
+        // Back to 16-row faces.
         cfg::write<cfg::Access::TensixCfgUnit, Ch0.Zstride, cfg::Sec::S0>(FACE_R_DIM * row_bytes);
     }
     if constexpr (custom_mm_tile_rows(layout) != 64)
     {
-        // cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Wstride_RMW>
+        // Back to 64-row tiles.
         cfg::write<cfg::Access::TensixCfgUnit, Ch0.Wstride, cfg::Sec::S0>(TILE_NUM_FACES * FACE_R_DIM * row_bytes);
     }
 }

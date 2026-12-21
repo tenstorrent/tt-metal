@@ -54,9 +54,9 @@ inline constexpr auto TileDsc = cfg::Thcon[cfg::Reg0].TileDescriptor;
 inline void _llk_unpack_fast_tilize_mop_config_()
 {
     // addr_mode: CH0_Z+=1 (next L1 row), CH1_Z+=1 (next SrcA dest with gap)
-    // ckernel_unpack_template(unpackB = false, unpackHalo = false, A0 = read without dvalid, A1-3 = NOP,
-    // skipA = read with dvalid, B/skipB = NOP). The HAL leaves the unused InsnA1-3/InsnB/SkipB words unwritten
-    // (the expander does not read them without unpackB/unpackHalo).
+    // Unpack template without SrcB or halo: a clear zmask bit issues a read without dvalid, a set bit a read with
+    // dvalid. The unused InsnA1-3/InsnB/SkipB words stay unwritten; the expander does not read them without
+    // unpackB/unpackHalo.
     constexpr std::uint32_t read          = hal_lib::fast_tilize::unpack_read(hal::unpack::SrcHandoff::Keep);                // A0: read, no dvalid
     constexpr std::uint32_t read_and_pass = hal_lib::fast_tilize::unpack_read(hal::unpack::SrcHandoff::FlipAndSetDataValid); // skipA: read WITH dvalid
     hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(read), hal::mop::otherwise(read_and_pass)));

@@ -123,7 +123,7 @@ inline void _llk_math_hadamard_h128_(std::uint32_t dst_index)
     // Position dst and zero the rwc (incl. the fidelity phase — SET_ABD_F
     // covers F) so the body addresses dst starting at phase 0.
     hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
-    hal_lib::reset_counters_abd_f(); // math::reset_counters(p_setrwc::SET_ABD_F)
+    hal_lib::reset_counters_abd_f();
 
     // MM1: dst.face1[0..7] = srcB * srcA = H_16 * X_pad = (H_16 X_pad)[0..7].
     // HiFi adds phase 1 (see _configure_addrmod_). The final MVMUL carries

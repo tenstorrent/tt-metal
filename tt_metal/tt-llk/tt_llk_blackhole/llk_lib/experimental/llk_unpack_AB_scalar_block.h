@@ -26,7 +26,7 @@ inline void _llk_unpack_AB_scalar_block_init_(const ckernel::TensorShape& tensor
     namespace cfg = hal::cfg;
     namespace adc = hal::counters::adc;
 
-    // cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(0)
+    // No within-face transpose.
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg2].Haloize_mode, cfg::Sec::S0, 0>();
     adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = tensor_shape_a.total_tensor_size() - 1u}}.for_clients<adc::Client::Unpacker0>());
     adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = tensor_shape_b.total_tensor_size() - 1u}}.for_clients<adc::Client::Unpacker1>());

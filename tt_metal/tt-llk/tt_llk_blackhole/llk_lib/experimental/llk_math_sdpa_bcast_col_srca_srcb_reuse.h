@@ -63,7 +63,7 @@ inline void sdpa_bcast_col_srca_srcb_reuse_configure_mop(const std::uint32_t num
     constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
 
     // Scalar broadcast should not Clear B within a mop.  This is controlled outside of MOP.
-    // load_replay_buf<NoExec>(replay_buf_offset, 2, ...): record only.
+    // Record the Dest -> SrcA move for the MOP to replay; it does not execute while recording.
     hal::replay::record<hal_lib::sdpa_bcast_col_srca_d2a_replay>([] { hal_lib::sdpa_bcast_col_srca_d2a(); });
 
     constexpr std::uint32_t d2a_instr        = hal::replay::get_operation<hal_lib::sdpa_bcast_col_srca_d2a_replay>();
@@ -206,6 +206,5 @@ inline void _llk_math_sdpa_bcast_col_srca_srcb_reuse_init_(const std::uint32_t n
 
     hal_lib::enable_src_dvalid_clear();
 
-    // math::reset_counters(p_setrwc::SET_ABD_F)
     hal_lib::reset_counters_abd_f();
 }

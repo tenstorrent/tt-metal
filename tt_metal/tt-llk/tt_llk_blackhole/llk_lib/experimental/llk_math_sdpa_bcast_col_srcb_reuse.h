@@ -286,6 +286,5 @@ inline void _llk_math_sdpa_bcast_col_srcb_reuse_init_(const std::uint32_t num_fa
 
     hal_lib::enable_src_dvalid_clear();
 
-    // math::reset_counters(p_setrwc::SET_ABD_F)
     hal_lib::reset_counters_abd_f();
 }

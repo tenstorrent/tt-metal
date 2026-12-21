@@ -79,7 +79,7 @@ inline void sdpa_custom_mm_reuse_dest_srcb_configure_mop(
     // m=8: 4 instructions (4 MVMULs), m=1/4: 10 instructions (4 MVMULs + 4 MOVs + 2 ELWADDs)
     // sdpa_custom_mm_reuse_dest_srcb::finalization_len = (in0_tile_r_dim == 8) ? 4 : 10;
 
-    // load_replay_buf(replay_buf_offset, 4, ...): record only.
+    // Record the four MVMULs of one K step for the MOP to replay; they do not execute while recording.
     hal::replay::record<hal_lib::sdpa_custom_mm_reuse_dest_srcb_replay>(
         []
         {
@@ -135,11 +135,10 @@ inline void _llk_math_sdpa_custom_mm_reuse_dest_srcb_(
     for (std::uint32_t i = 0; i < kt_dim; i++)
     {
         cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(src_index + i * 8 * 2 + dest_buffer_base);
-        // math::reset_counters(p_setrwc::SET_ABD_F)
         hal_lib::reset_counters_abd_f();
         if (i % input_granularity == 0)
         {
-            // t6_semaphore_wait_on_zero<p_stall::STALL_MATH>(SFPU_FPU)
+            // Wait until the SFPU posts SFPU_FPU before moving its Dest rows into SrcB.
             sync::wait::semaphore<sync::StallTarget::Math, sync::SemaphoreCondition::WhileZero, SFPU_FPU>();
         }
         hal::fpu::MatrixUnit.transfer<hal_lib::sdpa_reuse_d2b<0>>();
@@ -148,7 +147,7 @@ inline void _llk_math_sdpa_custom_mm_reuse_dest_srcb_(
         hal::fpu::MatrixUnit.transfer<hal_lib::sdpa_reuse_d2b<12>>();
         if (i % input_granularity == input_granularity - 1 || i == kt_dim - 1)
         {
-            // t6_semaphore_get<p_stall::MATH>(SFPU_FPU)
+            // Consume the SFPU_FPU post once the Matrix Unit is idle, after the last K step of the group.
             sync::wait::stall<sync::StallTarget::Sync, sync::StallCondition::MathIdle>();
             sync::semaphore::get<SFPU_FPU>();
         }
