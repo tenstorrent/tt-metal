@@ -381,8 +381,8 @@ void kernel_main() {
     };
     auto consumed = [&](uint32_t k, uint32_t n) {
         if constexpr (early > 0) {
-            // want has already been decremented by n. Only the prefix
-            // before the last prepaid rows needs a new credit.
+            // want[k] is the remaining row count after this batch. The initial grants already
+            // cover the final lead rows. Return credits only for the part of this batch before them.
             const uint32_t lead = rdep[k] < early ? rdep[k] : early;
             if (want[k] + n <= lead) {
                 return;

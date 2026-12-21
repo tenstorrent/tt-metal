@@ -35,9 +35,8 @@ using Core = tt::tt_metal::CoreCoord;
 
 // ---- Tuned values: chosen by measurement on the Galaxy loads (the numbers where they were recorded; the rest were set
 // with the op, #64988, without a per-value measurement in the history)
-// Row tiles a gate/up sub-block at most (128 rows): the plan tries them first and halves them only when nothing fits
-// (make_flat_routed_expert_plan: GLM-5.3 128 rows + 2 h buffers 531.5 / 540.2 us uniform / hot, 64 rows + 3 532.0 /
-// 563.2).
+// Upper bound of four 32-row tiles per gate/up sub-block. The planner can lower this for
+// half-sync row passes, limited destination space or the L1 arena budget.
 constexpr uint32_t MT_MAX = 4;
 // default number of h chains for down cores (flat us at Galaxy loads: GLM-5.3 4 / 7 / 10 chains 533.2 / 532.0 / 531.2,
 // K3 3 / 4 / 7 1294.1 / 1294.1 / 1294.3, V4.1-Flash 4 / 7 634.6 / 639.0)

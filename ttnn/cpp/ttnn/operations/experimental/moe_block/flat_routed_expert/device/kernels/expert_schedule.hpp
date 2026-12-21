@@ -42,9 +42,9 @@
 //
 // A list of entries; an entry is a run of sub-blocks (rows_per_sub_block token rows each, an expert's last one short)
 // of one local expert. An entry's gate/up weights come from a load: one expert's gate/up weights, streamed into one
-// region of the gate/up cores' weight ring and freed after the load's last use. Without pinning every expert with
-// tokens is one entry and one load, most sub-blocks first (ties: local expert order): the call's tail is the last
-// expert's compute once its weights have landed, so the expert with the fewest sub-blocks goes last. The example:
+// region of the gate/up cores' weight ring and freed after the load's last use. The initial order has one entry
+// and one load per active expert, sorted by decreasing sub-block count with ties in local expert order.
+// The shortest run goes last to minimize compute after the last weight load. For the example above:
 //
 //   entry | expert | first row | tokens | sub-blocks | load | load's last use
 //   ------+--------+-----------+--------+------------+------+----------------
@@ -56,18 +56,19 @@
 //
 // ---- Pinning (pin_chunk_sub_blocks != 0) ----
 //
-// With a skewed routing one hot expert holds most of the tokens and the others a few each. An expert of a few rows is
-// bound by its weight stream: it has little compute to hide its weight reads behind, while the hot expert's compute
-// leaves the weight stream idle. Pinning slices the hot expert into chunks and interleaves the cold experts between
-// them, so each cold expert's weights stream in while a hot chunk computes:
+// A short run has little compute to hide its own weight reads. Interleave short runs with chunks of a
+// long run so the short runs' weights arrive while the long run computes. Here H is one sub-block of
+// the hot expert, and c1..c3 are short runs on three other experts.
 //
 //   plain:   H H H H H H | c1 | c2 | c3      (c1..c3 each wait for their weights, nothing to overlap them with)
 //   pinned:  H H | c1 | H H | c2 | H H | c3  (c1's weights stream in while the first H chunk computes, and so on)
 //
-// The hot expert's gate/up weights are one load that stays in its ring region over all its chunks (pinned there);
-// other loads cycle through the remaining region. When down weights also stay resident, a second long run can
-// use some of the short loads after the first run retires. Otherwise down rereads weights per chunk. Compare
-// the hot expert to the others' mean in sub-blocks. Drop pinning if ring assignment fails.
+// Keep the hot expert's gate/up weights in one region across all its chunks. Short runs reuse the other
+// region. If down weights also stay resident, a second long run can take over that region after the last
+// short load of the first run. Otherwise, down rereads its weights for each chunk.
+//
+// On eligible layouts, a schedule with no splits can still alternate long and short loads. It keeps
+// the shortest run last and needs no pinned weights.
 //
 // ---- Ring regions ----
 //

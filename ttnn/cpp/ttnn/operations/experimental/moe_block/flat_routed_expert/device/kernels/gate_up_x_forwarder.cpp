@@ -2,31 +2,20 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// gate_up_x_forwarder: forwards x along the gate/up snake and reads this core's gate/up weights
-// Runs on: gate/up cores (p.gu), RISCV_1 (NCRISC), NoC 0
-// Responsibilities:
-//  - reads its gate/up weight chunks from DRAM over NoC 0 into the landing slots gate_up_core_reader grants
-//    (gate_up_weight_read.hpp), bumping DATA as chunks land
-//  - unicasts each arrived x piece (XARR) into the successor's x ring (transaction ids, DEPTH in flight) once its
-//    slot is free (SFREE), then bumps the successor's XARR
-//  - reports min(consumed, forwarded) blocks upstream: predecessor's SFREE or, on a snake head, each feeder's
-//    credit semaphore (x_injector_writer). Stops on the final XEND count.
-
-// Gate/up x forwarder (NCRISC) on a gate/up core, also its weight reads (gate_up_weight_read.hpp): x travels the
-// gate/up cores by unicast (no multicast: the NOC0 wedge of a multicast into the gate/up rectangle beside the weight
-// and DRAM traffic). The receiver (gate_up_core_reader.cpp, BRISC) only consumes x; this kernel forwards
-// each piece as soon as it has arrived (XARR here, in pieces) into the successor's x ring, once the successor has freed
-// the block's slot (SFREE here), then bumps the successor's XARR after the write is acknowledged; and reports
-// min(consumed (XCONS, published by gate_up_core_reader), forwarded) blocks upstream - the predecessor's SFREE, or on a
-// chain head each feeder's credit semaphore. It ends once gate_up_core_reader has published its last count (XEND =
-// blocks + 1) and every block is forwarded and reported. Named CT args: x_forward_depth (DEPTH: pieces in flight at
-// most), x_forward_depth_shallow, x_forward_deep_row_tiles (below); flat_options: X_SLOTS = x_ring_xblocks, X_BYTES =
-// XR x x_block_k_tiles x x_tile_bytes, X_PIECES = x_chain_pieces, XARR_SEM = x_arrived_sem, SFREE_SEM =
-// x_slot_free_sem, XCONS_SEM = x_consumed_sem, XEND_SEM = x_end_sem, NB (x blocks a sub-block) =
-// super_blocks_per_sub_block x super_block_tiles / x_block_k_tiles, XR = x_row_tiles (an x block's row tiles) RT: 0 x
-// ring address, 1 predecessor xy (0: chain head), 2 sem id of this core's free word on the predecessor,
-//     3 successor xy (0: chain tail), 4 snake index, 5.. the
-//     gate_up_weight_read.hpp args
+// Each gate/up core uses its NCRISC on NoC 0 for both X forwarding and gate/up weight reads.
+// The BRISC consumes X locally and grants landing slots for the weights.
+//
+// A snake head merges the four feeders' super-block counts in round-robin order. It publishes
+// only the contiguous prefix as a piece count (XARR). Other cores get XARR from their predecessor.
+// Forward each piece by unicast when the successor has space (SFREE). Advance its XARR only
+// after the write is acknowledged. Multicast can stall alongside weight reads on NoC 0.
+//
+// Return a block only after local consumption (XCONS) and forwarding both finish. A snake head
+// reports the same freed block count to all four feeders, which share its ring. Other cores
+// report to their predecessor. XEND gives the final block count plus one.
+//
+// Runtime args: 0 X ring address, 1 predecessor xy (0 at head), 2 predecessor's free semaphore ID,
+// 3 successor xy (0 at tail), 4 snake index, 5 onward gate_up_weight_read.hpp arguments.
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -123,7 +112,7 @@ void kernel_main() {
         invalidate_l1_cache();
         if (pxy == 0) {
             bool advanced = false;
-            // Consume arrivals in super-block order, even if a later feeder ran ahead.
+            // For super-block i, wait until feeder i % 4 has published at least i / 4 + 1 super-blocks.
             while (*feeder_arrivals[contiguous_super_blocks & 3u] >= (contiguous_super_blocks >> 2u) + 1u) {
                 ++contiguous_super_blocks;
                 advanced = true;

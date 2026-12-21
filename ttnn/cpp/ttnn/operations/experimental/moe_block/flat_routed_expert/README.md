@@ -1,8 +1,8 @@
 # flat_routed_expert
 
-Flat spatially pipelined routed experts on Blackhole: every local expert's GLU FFN of one chip in **one program**,
-each expert's weights streamed once through a spatial pipeline. Per-expert token counts and region rows are read on
-device, so one cached program serves every routing.
+One Blackhole program runs the GLU FFNs for all local experts on a chip. It streams each active
+expert's gate/up weights once. The device reads token counts and region
+offsets on every call so the same cached program can serve different routings.
 
     y_e = act(x_e @ Wg_e, x_e @ Wu_e) @ Wd_e      for every local expert e
 
@@ -66,9 +66,9 @@ and an average of at least three per load. Short replays can keep the ordinary o
 * The gate/up weight ring holds two experts' slices where they fit (with `pin`: the pinned expert's and a cycling one), else
   the largest of 1.75 / 1.5 / 1.25 / 1 (`kGateUpRingExperts`). A ring that is not whole experts is a stream ring: block b
   of the call's stream sits in slot b % ring (a load can wrap around the ring's end; `gate_up_weight_read.hpp` lands it
-  there, `gate_up_compute.cpp` reads it there), and the schedule stays in plain order - `plan.pin` is 0 below two whole
-  experts. One expert alone serialises the weight read and the compute (the next expert's blocks wait for the last row
-  tile); 1.75 hides most of it (Mistral Large 4 -19% at 8K tokens, M4 -18% at 16K).
+  there, `gate_up_compute.cpp` reads it there). A ring smaller than two experts disables pinning.
+  With space for just one expert, the next expert's weights wait for the current expert's last row
+  tile. A 1.75-expert ring hides most of that wait (Mistral Large 4 -19% at 8K tokens, M4 -18% at 16K).
 * 16-column units wider than 4 tiles (Mistral Large 4's 6, MiniMax-M4's 5) would run a full-sync DST, whose matmul costs ~30%
   more per tile. With one row tile a sub-block and an x ring of the whole K row they run in half-sync column passes (up to 4
   units: 4+2 for 6, 2+3/3+2 for 5) (`plan.gate_up_col_pass_units`): each pass runs every K block over its columns, and the x blocks
@@ -115,13 +115,15 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
 
 * The gate/up cores read their own weights; even splits (gate/up: the 2 It weight tiles of a K row over <= 64 cores, pairs where possible, else
   16-column units; down: the H tile columns over <= 32 cores). An intermediate size without an even split fails.
-* x read once by the 4 symmetric direct feeders (round-robin super-blocks) and injected directly into both
-  snake heads, then forwarded along one unicast snake per gate/up rectangle (both rectangles full).
+* Four feeders split X super-blocks round-robin. Feeder `i % 4` sends super-block `i` directly to both
+  snake heads. Each head publishes consecutive super-blocks in order. Along the snake, each core forwards
+  pieces of a K block to its successor by unicast. It returns credit for a whole block once both local
+  consumption and forwarding have finished.
 * With streaming combine, Y writers take turns preparing row trailers. For each granted range a writer
   jumps to its first owned row and advances by the writer count. Every writer still sends its data
   slice for every row in the range.
-* Sub-blocks up to 128 rows, the arena under its L1 budget
-  (`arena_bytes`, default the L1 bank) fits three down-core H buffers if possible, then two, then fewer rows.
+* The planner starts with up to 128 rows per sub-block. Within the L1 budget (`arena_bytes`), it tries
+  three H buffers per down core, then two, before reducing the row count.
   Half-sync row passes use at most 64 rows when streaming Y to combine or running 16 or more experts per
   chip. Standalone calls with fewer experts can use 128 rows to amortize the H handoff on long runs.
   With 16 or more experts, one gate/up pair per core and 32 down cores, the 64-row path uses eight shorter
