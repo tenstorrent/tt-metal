@@ -154,11 +154,19 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
     const DFBSpecName MAX{"max"};
     const DFBSpecName X{"x"};
     const DFBSpecName MASK_PADDED{"mask_padded"};
+    const DFBSpecName PAD_KEEP{"pad_keep"};
 
     // FP32 runs on the SFPU because the FPU reads FP32 through TF32 source registers. Quasar lacks the SFPU helpers.
     const bool fp32_sfpu_pre_exp =
         fp32_dest_acc_en && in0_cb_data_format == tt::DataFormat::Float32 && arch != tt::ARCH::QUASAR;
     const bool fp32_sfpu_post_exp = fp32_sfpu_pre_exp && !attributes.fast_and_approximate_mode;
+
+    // NaN or inf in the padding would turn the -inf padding mask into NaN, so the padding columns of each row's last
+    // tile are zeroed first. Block-float tiles can't hold inf or NaN; Quasar keeps the compute posting the whole shard
+    // up front and is not covered.
+    const bool pad_needs_zeroing = mask_padded_data && arch != tt::ARCH::QUASAR &&
+                                   (in0_cb_data_format == tt::DataFormat::Float32 ||
+                                    in0_cb_data_format == tt::DataFormat::Float16_b);
 
     constexpr std::uint32_t rows_per_pass_budget_bytes = 300 * 1024;
     const std::uint32_t rows_per_pass = [&]() -> std::uint32_t {
@@ -169,7 +177,8 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
         const std::uint64_t shard_tiles = std::uint64_t{program_config.block_w} * program_config.block_h;
         const std::uint64_t fixed_bytes =
             (shard_tiles * in0_tile_size) + (attributes.inplace ? 0 : shard_tiles * out0_tile_size) +
-            max_scaler_tile_size + sum_scaler_tile_size + tt::tile_size(tt::DataFormat::Float16_b);
+            max_scaler_tile_size + sum_scaler_tile_size +
+            (pad_needs_zeroing ? 2 : 1) * tt::tile_size(tt::DataFormat::Float16_b);  // mask_padded (+ pad_keep)
         const std::uint64_t l1_bytes = device->allocator()->get_bank_size(BufferType::L1);
         for (std::uint32_t d = program_config.block_h; d >= 2; --d) {
             const std::uint64_t pass_bytes = std::uint64_t{program_config.block_w + 3} * d * im_tile_size;
@@ -180,6 +189,13 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
         }
         return 1u;
     }();
+
+    // A second data-movement kernel zeroes them in the shard and hands the rows to the compute one at a time. The op
+    // requires inplace for this program config, so the shard is also the output and no caller sees its padding change.
+    const bool zero_padding = pad_needs_zeroing && rows_per_pass == 1;
+    // With ROWS_PER_PASS the compute would wait for every row of a pass from that kernel, so there it zeroes the
+    // padding of a copy of each last tile itself, with mask_tile and a tile from the reader that is 0 on the padding.
+    const bool zero_padding_in_compute = pad_needs_zeroing && rows_per_pass > 1;
 
     // ---- DataflowBuffers (mirrors legacy CB allocation; borrowed-memory DFBs for the sharded I/O) ----
     Group<DataflowBufferSpec> dfbs;
@@ -244,6 +260,13 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
             .num_entries = 1,
             .data_format_metadata = tt::DataFormat::Float16_b});
     }
+    if (zero_padding_in_compute) {
+        dfbs.push_back(DataflowBufferSpec{
+            .unique_id = PAD_KEEP,
+            .entry_size = tt::tile_size(tt::DataFormat::Float16_b),
+            .num_entries = 1,
+            .data_format_metadata = tt::DataFormat::Float16_b});
+    }
     if (attributes.numeric_stable) {
         dfbs.push_back(DataflowBufferSpec{
             .unique_id = MAX,
@@ -283,14 +306,12 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
         compute_defines["ROWS_PER_PASS"] = std::to_string(rows_per_pass);
     }
     compute_defines["ENABLE_FP32_DEST_ACC"] = fp32_dest_acc_en ? "1" : "0";
-    // NaN or inf in the padding would turn the -inf padding mask into NaN, so a second data-movement kernel zeroes
-    // the padding columns of each row's last tile and hands the rows to the compute one at a time. Block-float tiles
-    // can't hold inf or NaN; Quasar keeps the compute posting the whole shard up front.
-    const bool zero_padding = mask_padded_data && arch != tt::ARCH::QUASAR &&
-                              (in0_cb_data_format == tt::DataFormat::Float32 ||
-                               in0_cb_data_format == tt::DataFormat::Float16_b);
     if (zero_padding) {
         compute_defines["IN0_FROM_DM"] = "1";
+    }
+    if (zero_padding_in_compute) {
+        reader_defines["PAD_KEEP"] = "1";
+        compute_defines["PAD_KEEP"] = "1";
     }
     if (fp32_sfpu_pre_exp) {
         compute_defines["FP32_SFPU_PRE_EXP"] = "1";
@@ -326,6 +347,10 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
             .dfb_spec_name = MASK_PADDED, .accessor_name = "mask_padded", .endpoint_type = DFBEndpointType::PRODUCER});
         reader_cta.insert({"num_datum_padded", num_datum_padded});
         reader_cta.insert({"tile_hw", tile_hw});
+    }
+    if (zero_padding_in_compute) {
+        reader_bindings.push_back(DFBBinding{
+            .dfb_spec_name = PAD_KEEP, .accessor_name = "pad_keep", .endpoint_type = DFBEndpointType::PRODUCER});
     }
     if (has_mask) {
         reader_bindings.push_back(DFBBinding{
@@ -410,6 +435,10 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
     if (mask_padded_data) {
         compute_bindings.push_back(DFBBinding{
             .dfb_spec_name = MASK_PADDED, .accessor_name = "mask_padded", .endpoint_type = DFBEndpointType::CONSUMER});
+    }
+    if (zero_padding_in_compute) {
+        compute_bindings.push_back(DFBBinding{
+            .dfb_spec_name = PAD_KEEP, .accessor_name = "pad_keep", .endpoint_type = DFBEndpointType::CONSUMER});
     }
     if (attributes.numeric_stable) {
         add_self_loop(MAX, "max");

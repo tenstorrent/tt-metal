@@ -10,7 +10,8 @@
 #include "mask_padded_tile.hpp"
 
 // Hands the input shard to the compute one row at a time, after zeroing the padding columns of the row's last tile
-// (see zero_padded_columns). The shard is the input tensor, so this rewrites its padding, never its values.
+// (see zero_padded_columns). Used only in place, so the shard is also the output, whose padding the compute
+// overwrites anyway.
 void kernel_main() {
     constexpr std::uint32_t block_h = get_arg(args::block_h);
     constexpr std::uint32_t block_w = get_arg(args::block_w);
