@@ -40,14 +40,62 @@ ring_params_4k_req_exact_devices = {**ring_params_4k, "require_exact_physical_nu
 ring_params_8k_req_exact_devices = {**ring_params_8k, "require_exact_physical_num_devices": True}
 REQ_EXACT = {"require_exact_physical_num_devices": True}
 
+# Marks for rows that run on one chip type only.
+BH_ONLY = pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="Blackhole-only mesh configuration")
+WH_ONLY = pytest.mark.skipif(ttnn.device.is_blackhole(), reason="Wormhole-only mesh configuration")
 
-def preset_row(pipeline, mesh_shape, *, device=None, config=None, extra=(), id=None, marks=()):
+
+def mesh_id(mesh_shape, pipeline_config, fields=("sp", "tp"), prefix=""):
+    """The test id main gives a mesh row, from its resolved pipeline config.
+
+    "<prefix><rows>x<cols>", then for each name in `fields`, in order:
+    "cfg" -> cfg<axis>, "sp" -> sp<axis>, "tp" -> tp<axis>, "num_links" -> nl<n>,
+    "line" -> _line or _ring, "linear" -> _linear or _ring (the topology), "is_fsdp" -> _is_fsdp<0 or 1>.
+    Every field must be in the config (the topology for "line" / "linear"); a model whose table carries a key on
+    some shapes only names those rows with an explicit id.
+    Example: fields ("sp", "tp", "num_links", "line", "is_fsdp") on a 4x8 row with sequence parallel on axis 1, tensor
+    parallel on axis 0, four links, Ring and FSDP gives "4x8sp1tp0nl4_ring_is_fsdp1".
+    """
+    rows, cols = mesh_shape
+    name = f"{prefix}{rows}x{cols}"
+    for field in fields:
+        if field in ("cfg", "sp", "tp"):
+            name += f"{field}{pipeline_config[field][1]}"
+        elif field == "num_links":
+            name += f"nl{pipeline_config['num_links']}"
+        elif field in ("line", "linear"):
+            name += f"_{field}" if pipeline_config["topology"] == ttnn.Topology.Linear else "_ring"
+        elif field == "is_fsdp":
+            name += f"_is_fsdp{int(pipeline_config['is_fsdp'])}"
+        else:
+            raise ValueError(f"mesh_id has no field {field!r}")
+    return name
+
+
+def preset_row(
+    pipeline,
+    mesh_shape,
+    *,
+    device=None,
+    config=None,
+    extra=(),
+    id=None,
+    id_fields=("sp", "tp"),
+    id_prefix="",
+    device_id=None,
+    marks=(),
+):
     """A test row `(mesh_shape, device params, pipeline config, *extra)` from the pipeline's presets.
 
     `config` holds the `get_pipeline_config` overrides and `device` those of `get_device_params`; the device params are
-    built from that same config, so the fabric matches its topology. `extra` holds further columns of the row; `id` and
-    `marks` (one mark or several) are the row's pytest id and marks. On a chip type with no preset for the shape, the
-    row is skipped, so the test module still collects.
+    built from that same config, so the fabric matches its topology. `extra` holds further columns of the row and
+    `marks` (one mark or several) the row's marks. The row's id is `id` if given, else `mesh_id` of the resolved config
+    with `id_fields` and `id_prefix`, so each chip type gets main's name for what it runs; `device_id`, if given, is
+    appended to either ("<id>-<device_id>": main's device-params segment); where main put that segment before the
+    mesh part, it goes in `id_prefix` ("device_params0-"). The row's id wins over a parametrize `ids=` list, so give
+    main's special names with `id=` or `id_prefix`. On a chip type with no preset for the shape, the row is skipped,
+    so the test module still collects; its id comes from `config` if that holds every id field, else it is
+    "<id_prefix><rows>x<cols>" (plus `device_id` either way).
     """
     marks = [marks] if isinstance(marks, (pytest.MarkDecorator, pytest.Mark)) else list(marks)
     try:
@@ -55,7 +103,16 @@ def preset_row(pipeline, mesh_shape, *, device=None, config=None, extra=(), id=N
         device_params = pipeline.get_device_params(mesh_shape, pipeline_config, **(device or {}))
     except MissingPresetError as error:
         skip = pytest.mark.skip(reason=str(error))
+        if id is None:
+            try:
+                id = mesh_id(mesh_shape, config or {}, fields=id_fields, prefix=id_prefix)
+            except KeyError:
+                id = mesh_id(mesh_shape, {}, fields=(), prefix=id_prefix)
+        id = id if device_id is None else f"{id}-{device_id}"
         return pytest.param(mesh_shape, None, None, *extra, id=id, marks=[*marks, skip])
+    if id is None:
+        id = mesh_id(mesh_shape, pipeline_config, fields=id_fields, prefix=id_prefix)
+    id = id if device_id is None else f"{id}-{device_id}"
     return pytest.param(mesh_shape, device_params, pipeline_config, *extra, id=id, marks=marks)
 
 

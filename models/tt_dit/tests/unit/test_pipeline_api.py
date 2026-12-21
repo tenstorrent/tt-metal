@@ -13,7 +13,7 @@ from models.tt_dit.pipelines.pipeline_api import (
     build_device_params,
     build_pipeline_config,
 )
-from models.tt_dit.utils.test import preset_row
+from models.tt_dit.utils.test import mesh_id, preset_row
 
 _LINEAR = {"sp": (1, 0), "tp": (4, 1), "topology": ttnn.Topology.Linear}
 _PRESETS_WH = {(2, 4): {**_LINEAR, "num_links": 1}}
@@ -109,3 +109,36 @@ def test_preset_row_takes_one_mark_or_several(shapes):
     assert [m.name for m in preset_row(_Pipeline, here, marks=mark).marks] == ["skipif"]
     assert [m.name for m in preset_row(_Pipeline, other, marks=mark).marks] == ["skipif", "skip"]
     assert [m.name for m in preset_row(_Pipeline, other, marks=[mark]).marks] == ["skipif", "skip"]
+
+
+def test_mesh_id_names_rows_like_main(expect_error):
+    ring_fsdp = {"sp": (8, 1), "tp": (4, 0), "num_links": 4, "topology": ttnn.Topology.Ring, "is_fsdp": True}
+    line = {
+        "cfg": (2, 1),
+        "sp": (2, 0),
+        "tp": (2, 1),
+        "num_links": 2,
+        "topology": ttnn.Topology.Linear,
+        "is_fsdp": False,
+    }
+    assert mesh_id((4, 8), ring_fsdp) == "4x8sp1tp0"
+    assert mesh_id((4, 8), ring_fsdp, ("sp", "tp", "num_links", "line", "is_fsdp")) == "4x8sp1tp0nl4_ring_is_fsdp1"
+    assert mesh_id((2, 4), line, ("sp", "tp", "num_links", "linear", "is_fsdp")) == "2x4sp0tp1nl2_linear_is_fsdp0"
+    assert mesh_id((2, 4), line, ("cfg", "sp", "tp"), prefix="bh_") == "bh_2x4cfg1sp0tp1"
+    with expect_error(ValueError, "mesh_id has no field 'axes'"):
+        mesh_id((2, 4), line, ("axes",))
+
+
+def test_preset_row_names_the_row_from_its_resolved_config(shapes):
+    here, other = shapes
+    rows, cols = here
+    assert preset_row(_Pipeline, here).id == f"{rows}x{cols}sp0tp1"
+    assert preset_row(_Pipeline, here, config={"num_links": 3}, id_fields=("num_links",)).id == f"{rows}x{cols}nl3"
+    assert preset_row(_Pipeline, here, id_prefix="wh_").id == f"wh_{rows}x{cols}sp0tp1"
+    assert preset_row(_Pipeline, here, id="custom").id == "custom"
+    assert preset_row(_Pipeline, other, id_prefix="bh_").id == f"bh_{other[0]}x{other[1]}"
+    assert preset_row(_Pipeline, here, device_id="line").id == f"{rows}x{cols}sp0tp1-line"
+    assert preset_row(_Pipeline, here, id="custom", device_id="device_params0").id == "custom-device_params0"
+    assert preset_row(_Pipeline, other, device_id="line").id == f"{other[0]}x{other[1]}-line"
+    skipped = preset_row(_Pipeline, other, config={"sp": (2, 1), "tp": (4, 0)})
+    assert skipped.id == f"{other[0]}x{other[1]}sp1tp0"

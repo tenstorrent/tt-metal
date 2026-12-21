@@ -29,19 +29,19 @@ PERF_TEST_IMAGE_PARAMS = [
     (1024, 1024, 3.5, 28),
 ]
 
+# Main's device-params segment comes before the mesh in these ids: "device_params0-<mesh>".
 PERF_TEST_MESH_PARAMS = [
-    preset_row(Flux1Pipeline, (1, 2), device=REQ_EXACT),
-    preset_row(Flux1Pipeline, (2, 2), device=REQ_EXACT),
+    preset_row(Flux1Pipeline, (1, 2), device=REQ_EXACT, id_prefix="device_params0-"),
+    preset_row(Flux1Pipeline, (2, 2), device=REQ_EXACT, id_prefix="device_params0-"),
     # One link on both chip types (the Wormhole preset; the Blackhole preset has two).
-    preset_row(Flux1Pipeline, (2, 4), device=REQ_EXACT, config={"num_links": 1}),
+    preset_row(Flux1Pipeline, (2, 4), device=REQ_EXACT, config={"num_links": 1}, id_prefix="device_params0-wh_"),
     # Two links on both chip types (the Blackhole preset; the Wormhole preset has one).
-    preset_row(Flux1Pipeline, (2, 4), device=REQ_EXACT, config={"num_links": 2}),
+    preset_row(Flux1Pipeline, (2, 4), device=REQ_EXACT, config={"num_links": 2}, id_prefix="device_params0-bh_"),
     # Four links on both chip types (the Wormhole preset; the Blackhole preset has two).
-    preset_row(Flux1Pipeline, (4, 8), device=REQ_EXACT, config={"num_links": 4}),
+    preset_row(Flux1Pipeline, (4, 8), device=REQ_EXACT, config={"num_links": 4}, id_prefix="device_params0-wh_"),
     # Two links on both chip types (the Blackhole preset; the Wormhole preset has four).
-    preset_row(Flux1Pipeline, (4, 8), device=REQ_EXACT, config={"num_links": 2}),
+    preset_row(Flux1Pipeline, (4, 8), device=REQ_EXACT, config={"num_links": 2}, id_prefix="device_params0-bh_"),
 ]
-PERF_TEST_MESH_IDS = ["1x2sp0tp1", "2x2sp0tp1", "wh_2x4sp0tp1", "bh_2x4sp0tp1", "wh_4x8sp0tp1", "bh_4x8sp0tp1"]
 
 PERF_TEST_MODEL_VARIANTS = [
     pytest.param("schnell", id="flux_schnell"),
@@ -60,7 +60,6 @@ PERF_TEST_MODEL_VARIANTS = [
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_config",
     PERF_TEST_MESH_PARAMS,
-    ids=PERF_TEST_MESH_IDS,
     indirect=["mesh_device", "device_params"],
 )
 def test_flux1_pipeline_performance_speed(
@@ -368,7 +367,6 @@ def test_flux1_pipeline_performance_speed(
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_config",
     PERF_TEST_MESH_PARAMS,
-    ids=PERF_TEST_MESH_IDS,
     indirect=["mesh_device", "device_params"],
 )
 def test_flux1_pipeline_performance_accuracy(
@@ -433,7 +431,6 @@ def test_flux1_pipeline_performance_accuracy(
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_config",
     PERF_TEST_MESH_PARAMS,
-    ids=PERF_TEST_MESH_IDS,
     indirect=["mesh_device", "device_params"],
 )
 def test_flux1_pipeline_performance_determinism(
