@@ -144,7 +144,7 @@ void kernel_main() {
 #endif
 #ifdef TRISC_MATH
     _llk_math_matmul_reuse_init_<MATH_FIDELITY>(format, format);
-    _llk_math_matmul_reuse_bcast_row_init_<DST_ACCUM_MODE>();
+    mm_tilize_in0_bcast_row_init();
 #endif
 #ifdef TRISC_PACK
     // Every pack from here on is an output tile into the staging: tile indices from the store's start.
@@ -181,9 +181,7 @@ void kernel_main() {
                 _llk_unpack_matmul_tilize_in0_load_bcast_row_<DST_ACCUM_MODE>(
                     ckernel::trisc::BFD_ID_UNP1_ALT, lanes::tile_at(stream, lanes::bias_slot(u), d));
 #endif
-#ifdef TRISC_MATH
-                _llk_math_matmul_reuse_bcast_row_<DST_ACCUM_MODE>(d, lanes_walk::kCols, rows);
-#endif
+                mm_tilize_in0_bcast_row(d, lanes_walk::kCols, rows);
             }
 #ifdef TRISC_UNPACK
             mm_tilize_in0_bcast_row_end();

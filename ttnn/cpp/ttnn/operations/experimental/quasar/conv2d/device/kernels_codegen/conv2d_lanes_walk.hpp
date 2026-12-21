@@ -42,8 +42,6 @@ namespace lanes_walk {
 
 constexpr uint32_t kCols = 2;      // an engine's channel tiles
 constexpr uint32_t kMostRows = 4;  // rows x kCols accumulators are half of DEST at most
-// SETRWC's clear masks: the source register(s) a product releases for the next one's load.
-constexpr uint32_t kReleaseWeight = 1, kReleaseInput = 2, kReleaseBoth = 3;
 
 // A PATH is the order in which a walk takes an engine's accumulators: its `cells`, cell j the accumulator
 // (row(j), col(j)); `holds` says which accumulators the engine has, and `input_first` which unpacker loads first
@@ -149,13 +147,6 @@ ALWI void load_weight(uint32_t tile) {
 #endif
 }
 
-// DEST tile `idst` += SrcB . SrcA, then the register(s) in `release` are freed for the next load.
-ALWI void product(uint32_t idst, uint32_t release) {
-#ifdef TRISC_MATH
-    _llk_math_matmul_reuse_tile_(idst, release);
-#endif
-}
-
 // The products of one K tile along a path: the input tiles from `in`, the weight tiles w0 + d (channel tile d).
 template <typename Path, typename In>
 ALWI void walk(const In& in, uint32_t w0) {
@@ -172,13 +163,13 @@ ALWI void walk(const In& in, uint32_t w0) {
     for (uint32_t j = 0; j < P; ++j) {
         const uint32_t i = Path::row(j), d = Path::col(j);
         if (j + 1 == P) {
-            product(i * kCols + d, kReleaseBoth);
+            mm_tilize_in0_math(i * kCols + d, MatmulRelease::Both);
         } else if (Path::row(j + 1) != i) {
             in.load(Path::row(j + 1));
-            product(i * kCols + d, kReleaseInput);
+            mm_tilize_in0_math(i * kCols + d, MatmulRelease::In0);
         } else {
             load_weight(w0 + Path::col(j + 1));
-            product(i * kCols + d, kReleaseWeight);
+            mm_tilize_in0_math(i * kCols + d, MatmulRelease::In1);
         }
     }
 }
