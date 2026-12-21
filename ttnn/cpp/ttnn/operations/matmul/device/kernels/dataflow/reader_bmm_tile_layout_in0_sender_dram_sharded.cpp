@@ -20,7 +20,7 @@
 
 // A K block within one activation shard is strided in M. Multicast its row slices
 // directly, avoiding a staging copy. Whole shards and gathered blocks are contiguous. The block lands dst_offset
-// bytes past dst's write pointer. A group of one core gets a unicast copy in place of the multicast.
+// bytes past dst's write pointer. For a group of one core, the block is sent with a unicast write.
 template <bool IncludeSource, typename DFB>
 FORCE_INLINE void multicast_block(const Noc& noc, uint32_t src, const DFB& dst, uint32_t dst_offset) {
     constexpr uint32_t tile_bytes = get_tile_size(dfb::in0);
@@ -34,9 +34,10 @@ FORCE_INLINE void multicast_block(const Noc& noc, uint32_t src, const DFB& dst, 
     constexpr uint32_t cores = get_arg(args::in0_mcast_num_cores);
     for (uint32_t row = 0; row < transfers; ++row) {
         if constexpr (IncludeSource && cores == 1) {
-            // The multicast group is this core alone, so the block only moves between two buffers of this
-            // core. A multicast whose rectangle holds only the sender never completes with path reservation
-            // on, so the copy is a unicast write to this core's own NoC address.
+            // The target is this core alone. A multicast to a rectangle that holds only the sender
+            // is not supported (see https://github.com/tenstorrent/tt-metal/issues/69018).
+            // Instead, the block moves between two buffers of this core, as a NoC write from this
+            // core to itself.
             noc.async_write(
                 CoreLocalMem<uint32_t>(src + row * source_stride),
                 CoreLocalMem<uint32_t>(dst.get_write_ptr() + dst_offset + row * row_bytes),
