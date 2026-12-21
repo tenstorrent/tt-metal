@@ -5,7 +5,6 @@
 import pytest
 import torch
 import ttnn
-from tt_py_test_utils_common.utility_functions import is_blackhole
 
 TML = ttnn.TensorMemoryLayout
 LAYOUTS = {"HS": TML.HEIGHT_SHARDED, "WS": TML.WIDTH_SHARDED, "BS": TML.BLOCK_SHARDED}
@@ -141,26 +140,79 @@ def test_row_major_nd_sharded_output(device, op):
     assert_close(expected, ttnn.to_torch(out))
 
 
+@pytest.mark.parametrize("op", ["add", "relu"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bf16", "fp32"])
 @pytest.mark.parametrize("dst", ["height_wider", "dram"])
-def test_row_major_height_shards_wider_than_row(device, dst):
-    # TODO(#69720): a shard wider than the row needs a separate NoC row-alignment fix; on
-    # Blackhole the unaligned read is fatal, so only the WH recursion guard and DRAM control run.
-    if dst == "height_wider" and is_blackhole():
-        pytest.skip("height shard wider than row needs the NoC row-alignment fix (#69720)")
+def test_row_major_height_shards_wider_than_row(device, dst, dtype, op):
+    torch.manual_seed(0)
+    torch_dtype = torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    shape = (1, 1, 33, 65)
+    a = torch.randn(shape).to(torch_dtype)
+    b = torch.randn(shape).to(torch_dtype)
+    a_t = ttnn.from_torch(a, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    b_t = ttnn.from_torch(b, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    if dst == "dram":
+        out_config = ttnn.DRAM_MEMORY_CONFIG
+    else:
+        out_config = _hs_wider_config()
+    if op == "add":
+        out, expected = ttnn.add(a_t, b_t, memory_config=out_config), a.double() + b.double()
+    else:
+        out, expected = ttnn.relu(a_t, memory_config=out_config), torch.relu(a.double())
+    assert_close(expected, ttnn.to_torch(out))
+
+
+def _hs_wider_config(h=11, w=80):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))})
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, (h, w), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+
+
+def test_row_major_height_wider_scalar(device):
+    torch.manual_seed(0)
+    a = torch.randn((1, 1, 33, 65), dtype=torch.bfloat16)
+    a_t = ttnn.from_torch(a, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    out = ttnn.add(a_t, 1.5, memory_config=_hs_wider_config())
+    assert_close(a.double() + 1.5, ttnn.to_torch(out))
+
+
+def test_row_major_height_wider_relu_preallocated(device):
     torch.manual_seed(0)
     shape = (1, 1, 33, 65)
+    a = torch.randn(shape, dtype=torch.bfloat16)
+    a_t = ttnn.from_torch(a, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    out = ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=_hs_wider_config(),
+    )
+    ttnn.relu(a_t, output_tensor=out)
+    assert_close(torch.relu(a.double()), ttnn.to_torch(out))
+
+
+def test_row_major_height_shard_equals_row_stays_direct(device):
+    # shard width == row width (both 64, 64 B-aligned on BH): the > boundary keeps the direct path.
+    torch.manual_seed(0)
+    shape = (1, 1, 33, 64)
     a = torch.randn(shape, dtype=torch.bfloat16)
     b = torch.randn(shape, dtype=torch.bfloat16)
     a_t = ttnn.from_torch(a, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     b_t = ttnn.from_torch(b, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-    if dst == "dram":
-        out_config = ttnn.DRAM_MEMORY_CONFIG
-    else:
-        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))})
-        out_config = ttnn.MemoryConfig(
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.BufferType.L1,
-            ttnn.ShardSpec(grid, (11, 80), ttnn.ShardOrientation.ROW_MAJOR),
-        )
-    out = ttnn.add(a_t, b_t, memory_config=out_config)
-    assert_close(ttnn.to_torch(a_t).double() + ttnn.to_torch(b_t).double(), ttnn.to_torch(out))
+    out = ttnn.add(a_t, b_t, memory_config=_hs_wider_config(h=11, w=64))
+    assert_close(a.double() + b.double(), ttnn.to_torch(out))
+
+
+def test_row_major_height_wider_width_broadcast(device):
+    # Output width (65) differs from a's width (1): exercises compute_broadcasted_output(...)[-1].
+    torch.manual_seed(0)
+    a = torch.randn((1, 1, 33, 1), dtype=torch.bfloat16)
+    b = torch.randn((1, 1, 33, 65), dtype=torch.bfloat16)
+    a_t = ttnn.from_torch(a, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    b_t = ttnn.from_torch(b, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    out = ttnn.add(a_t, b_t, memory_config=_hs_wider_config())
+    assert_close(a.double() + b.double(), ttnn.to_torch(out))

@@ -8,6 +8,7 @@
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_dtype_policy.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
 #include "binary_ng_utils.hpp"
@@ -781,9 +782,11 @@ bool needs_rm_interleaved_detour(
         return false;
     }
     // Detour only helps when a sharded operand or a sub-row-paged output can be moved; an unaligned
-    // full-row case with interleaved operands would re-enter here, so leave it to the direct path.
+    // full-row case with interleaved operands would re-enter here, so leave it to the direct path. A
+    // HEIGHT_SHARDED output wider than the row is sub-row-paged, so it must detour (#69720).
     const bool output_pages_by_row =
-        !mem_config.is_sharded() || mem_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
+        (!mem_config.is_sharded() || mem_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) &&
+        !operations::data_movement::height_shard_wider_than_row(mem_config, output_shape[-1]);
     const bool any_operand_sharded =
         a.memory_config().is_sharded() || (b != nullptr && b->memory_config().is_sharded());
     if (output_pages_by_row && !any_operand_sharded) {
@@ -804,8 +807,10 @@ Tensor to_interleaved(const Tensor& t) {
                           : t;
 }
 
-bool pages_by_row(const MemoryConfig& mem_config) {
-    return !mem_config.is_sharded() || mem_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
+// A HEIGHT_SHARDED output wider than the row is sub-row-paged, so it reshards rather than writing direct (#69720).
+bool pages_by_row(const MemoryConfig& mem_config, uint32_t row_width) {
+    return (!mem_config.is_sharded() || mem_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) &&
+           !operations::data_movement::height_shard_wider_than_row(mem_config, row_width);
 }
 
 Tensor reshard_into(
@@ -985,7 +990,10 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
                 input_tensor_a.logical_shape(), input_tensor_b.logical_shape()),
             output_tensor.has_value() ? output_tensor->dtype() : output_dtype.value_or(input_tensor_a.dtype()),
             output_tensor)) {
-        const bool direct = pages_by_row(mem_config_actual);
+        const bool direct = pages_by_row(
+            mem_config_actual,
+            operations::binary_ng::compute_broadcasted_output(
+                input_tensor_a.logical_shape(), input_tensor_b.logical_shape())[-1]);
         auto interleaved = binary_ng(
             to_interleaved(input_tensor_a),
             to_interleaved(input_tensor_b),
@@ -1143,7 +1151,8 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
                 input_tensor_a.logical_shape(),
                 output_tensor.has_value() ? output_tensor->dtype() : output_dtype.value_or(dtype_a),
                 output_tensor)) {
-            const bool direct = pages_by_row(sharded_mem_config);
+            // Scalar operand: the output row width is operand a's logical width.
+            const bool direct = pages_by_row(sharded_mem_config, input_tensor_a.logical_shape()[-1]);
             auto interleaved = binary_ng(
                 to_interleaved(input_tensor_a),
                 scalar,

@@ -1152,6 +1152,22 @@ bool needs_interleaved_row_staging(
     return has_subaligned_split_row(device, spec) || has_folded_split_row(spec);
 }
 
+bool height_shard_wider_than_row(const tt::tt_metal::MemoryConfig& memory_config, uint32_t row_width) {
+    if (!memory_config.is_sharded() ||
+        memory_config.memory_layout() != tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED) {
+        return false;
+    }
+    uint32_t shard_width = 0;
+    if (memory_config.shard_spec().has_value()) {
+        shard_width = memory_config.shard_spec()->shape[1];
+    } else if (memory_config.nd_shard_spec().has_value()) {
+        shard_width = memory_config.nd_shard_spec()->shard_shape[-1];
+    } else {
+        return false;
+    }
+    return shard_width > row_width;
+}
+
 namespace detail {
 
 Tensor launch_through_interleaved(
