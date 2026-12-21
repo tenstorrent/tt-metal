@@ -11,7 +11,6 @@ start/end eval+save path end to end.
 from __future__ import annotations
 
 import math
-import pickle
 from functools import partial
 
 import numpy as np
@@ -55,18 +54,14 @@ class _Events(TrainerCallback):
         return [event[1] for event in self.events if event[0] == kind]
 
 
-# ── Device-free: control flow, error recovery, mask validation, epoch ──
+# ── Device-free: control flow and epoch ──
 
 
 class _FakeTensor:
-    """Minimal tensor stub supporting scalar/array ``to_numpy``, ``shape``, and ``backward``."""
+    """Minimal tensor stub supporting scalar/array ``to_numpy`` and ``backward``."""
 
-    def __init__(self, value, shape: tuple[int, ...] | None = None) -> None:
+    def __init__(self, value) -> None:
         self._arr = np.asarray(value, dtype=np.float32)
-        self._shape = shape if shape is not None else self._arr.shape
-
-    def shape(self) -> list[int]:
-        return list(self._shape)
 
     def to_numpy(self, dtype=None, composer=None) -> np.ndarray:
         return self._arr
@@ -108,11 +103,15 @@ class _NoEpochs:
         return iter(self.loader)
 
 
-def _stub_batch(val: float = 1.0, *, seq: int = 4, batch_size: int = 1, mask: np.ndarray | None = None) -> Batch:
+def _noop_saver(trainer, path):
+    return None
+
+
+def _stub_batch(val: float = 1.0, *, seq: int = 4, batch_size: int = 1) -> Batch:
     return Batch(
         input_ids=_FakeTensor(np.full((batch_size, 1, 1, seq), val, dtype=np.float32)),
         labels=_FakeTensor(np.zeros((batch_size, seq), dtype=np.float32)),
-        loss_mask=_FakeTensor(mask) if mask is not None else None,
+        loss_mask=None,
     )
 
 
@@ -135,11 +134,11 @@ def _stub_trainer(
     save_interval: int = 0,
     eval_data: bool = True,
     loaders=None,
-    compute_loss=None,
     resume_at: int | None = None,
     callbacks=(),
     gradient_accumulation_steps: int = 1,
     disable_progress_bar: bool = True,
+    checkpoint_saver=_noop_saver,
     **flags,
 ):
     monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *a, **k: None)
@@ -150,9 +149,6 @@ def _stub_trainer(
         )
     model = _StubModel()
     train_loader, eval_loader = loaders or (_stub_loader(), _stub_loader() if eval_data else None)
-    loss_fn = (
-        (lambda logits, batch: _FakeTensor(float(logits.to_numpy().mean()))) if compute_loss is None else compute_loss
-    )
     record = _Events()
     trainer = SFTTrainer(
         model,
@@ -168,10 +164,10 @@ def _stub_trainer(
             **flags,
         ),
         optimizer=_MockOptimizer(),
-        compute_loss_func=loss_fn,
+        compute_loss_func=lambda logits, batch: _FakeTensor(float(logits.to_numpy().mean())),
         loss_composer=object(),
         callbacks=[record, *callbacks],
-        checkpoint_saver=lambda trainer, path: None,
+        checkpoint_saver=checkpoint_saver,
         checkpoint_loader=(lambda trainer, path: resume_at) if resume_at is not None else None,
     )
     if resume_at is not None:
@@ -242,11 +238,11 @@ def test_max_steps_zero_and_resume_boundary_conditions(tmp_path, monkeypatch):
     assert record.events == [("begin",), ("step", 1), ("eval", 1), ("save", 1), ("end",)]
 
     # Default load_checkpoint also records _saved_step so save_on_end does not re-save that step.
-    ckpt_path = tmp_path / "step_3.pkl"
-    with open(ckpt_path, "wb") as f:
-        pickle.dump({"step": 3, "model_state": {}}, f)
+    writer, _ = _stub_trainer(tmp_path, monkeypatch, max_steps=3, checkpoint_saver=None)
+    writer.step = 3
+    ckpt_path = writer._save_checkpoint()
     default_loader_trainer, record = _stub_trainer(tmp_path, monkeypatch, max_steps=3, **ON_START_AND_END)
-    assert default_loader_trainer.load_checkpoint(str(ckpt_path)) == 3
+    assert default_loader_trainer.load_checkpoint(ckpt_path) == 3
     default_loader_trainer.train()
     assert record.events == [("begin",), ("eval", 3), ("end",)]
 
@@ -359,7 +355,7 @@ def test_trainer_epoch_tracks_dataloader_across_accumulation_and_no_epochs(tmp_p
     assert (epochs.at_begin, epochs.by_step) == (None, [None])
 
 
-# ── Device: real Llama start/end eval+save and exception recovery ──
+# ── Device: real Llama start/end eval and save ──
 
 
 def _device_llama() -> Llama:
