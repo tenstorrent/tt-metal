@@ -65,7 +65,7 @@ struct PushIssue {
         // read it back from the register the address generator pushed it into. issue_write does a similar readback.
         const uint64_t pushed_addr = __builtin_riscv_ttrocc_cmdbuf_rd_reg(
             read_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_ADDR_REG_OFFSET / 8);
-        overlay::rocc_nop();  // reg read must not be in flight with the next value-returning RoCC (AIHWE-6506)
+        overlay::rocc_nop();  // AIHWE-6506: the compiler places none after a command buffer read
         if constexpr (trace) {
             RECORD_NOC_EVENT_WITH_ADDR(NocEventType::READ, dst_local_l1_addr, pushed_addr, size, -1, false, noc_id);
         }
@@ -98,7 +98,7 @@ struct PushIssue {
         // See issue_read
         const uint64_t pushed_addr = __builtin_riscv_ttrocc_cmdbuf_rd_reg(
             write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8);
-        overlay::rocc_nop();  // a register read must not be in flight with the next value-returning RoCC (AIHWE-6506)
+        overlay::rocc_nop();  // AIHWE-6506: see issue_read
 #if defined(PROFILE_NOC_EVENTS)
         constexpr auto event_type = use_trid ? KernelProfilerNocEventMetadata::NocEventType::WRITE_WITH_TRID
                                              : KernelProfilerNocEventMetadata::NocEventType::WRITE_;
