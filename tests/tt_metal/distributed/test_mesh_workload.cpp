@@ -267,6 +267,109 @@ TEST_F(MeshWorkloadTestSuite, ProgramPreparationRejectsReuseOnAnotherMeshDevice)
     EXPECT_NO_THROW(experimental::program_preparation::prepare(*submeshes[0], workload));
 }
 
+// program_preparation::compile prepares each program of a slow-dispatch workload on its first local device, those of
+// different programs in parallel on the mesh's thread pool. Mesh fixtures run in fast dispatch only, so this opens the
+// whole system mesh itself when TT_METAL_SLOW_DISPATCH_MODE is set.
+class ProgramPreparationSlowDispatchTest : public ::testing::Test {
+protected:
+    static constexpr const char* kKernel = "tests/tt_metal/tt_metal/test_kernels/misc/runtime_args_kernel.cpp";
+    static constexpr uint32_t kNumArgs = 4;
+    static constexpr CoreCoord kCore{0, 0};
+
+    void SetUp() override {
+        if (getenv("TT_METAL_SLOW_DISPATCH_MODE") == nullptr) {
+            GTEST_SKIP() << "Slow dispatch only (set TT_METAL_SLOW_DISPATCH_MODE)";
+        }
+        const MeshShape shape = MetalContext::instance().get_system_mesh().shape();
+        if (shape.mesh_size() < 2) {
+            GTEST_SKIP() << "Needs at least two devices";
+        }
+        mesh_device_ = MeshDevice::create(MeshDeviceConfig(shape));
+    }
+    void TearDown() override {
+        if (mesh_device_) {
+            mesh_device_->close();
+            mesh_device_.reset();
+        }
+    }
+
+    uint32_t results_addr() const { return mesh_device_->allocator()->get_base_allocator_addr(HalMemType::L1); }
+
+    // One program per device, each writing its own runtime args to L1; `broken_index` names a program whose kernel
+    // does not compile.
+    MeshWorkload one_program_per_device(std::optional<uint32_t> broken_index = std::nullopt) {
+        MeshWorkload workload;
+        uint32_t index = 0;
+        for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+            std::map<std::string, std::string> defines{{"RESULTS_ADDR", std::to_string(results_addr())}};
+            if (broken_index != index) {
+                defines.emplace("NUM_RUNTIME_ARGS", std::to_string(kNumArgs));
+            }
+            Program program = CreateProgram(*mesh_device_);
+            const auto kernel = CreateKernel(
+                program,
+                kKernel,
+                kCore,
+                DataMovementConfig{
+                    .processor = DataMovementProcessor::RISCV_0,
+                    .noc = NOC::RISCV_0_default,
+                    .defines = defines});
+            SetRuntimeArgs(program, kernel, kCore, args_of(index));
+            workload.add_program(MeshCoordinateRange(coord, coord), std::move(program));
+            index++;
+        }
+        return workload;
+    }
+
+    static std::vector<uint32_t> args_of(uint32_t index) {
+        std::vector<uint32_t> args(kNumArgs);
+        for (uint32_t i = 0; i < kNumArgs; i++) {
+            args[i] = (1000 * (index + 1)) + i;
+        }
+        return args;
+    }
+
+    std::shared_ptr<MeshDevice> mesh_device_;
+};
+
+TEST_F(ProgramPreparationSlowDispatchTest, CompilePreparesEveryProgramForItsDevice) {
+    MeshWorkload workload = one_program_per_device();
+    for (auto& [range, program] : workload.get_programs()) {
+        ASSERT_FALSE(program.impl().is_compiled()) << range;
+    }
+
+    experimental::program_preparation::compile(*mesh_device_, workload);
+    for (auto& [range, program] : workload.get_programs()) {
+        EXPECT_TRUE(program.impl().is_compiled()) << range;
+        EXPECT_TRUE(program.impl().is_finalized()) << range;
+    }
+
+    // Each prepared program runs on its own device, with its own args.
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    EnqueueMeshWorkload(cq, workload, /*blocking=*/true);
+    Finish(cq);
+    uint32_t index = 0;
+    for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+        std::vector<uint32_t> results;
+        ::tt::tt_metal::detail::ReadFromDeviceL1(
+            mesh_device_->impl().get_device(coord), kCore, results_addr(), kNumArgs * sizeof(uint32_t), results);
+        EXPECT_EQ(results, args_of(index)) << coord;
+        index++;
+    }
+}
+
+// A program that does not compile makes compile throw, after the other programs have been prepared.
+TEST_F(ProgramPreparationSlowDispatchTest, CompileThrowsWhenAProgramDoesNotCompile) {
+    MeshWorkload workload = one_program_per_device(/*broken_index=*/0);
+    EXPECT_ANY_THROW(experimental::program_preparation::compile(*mesh_device_, workload));
+    const MeshCoordinate broken = *MeshCoordinateRange(mesh_device_->shape()).begin();
+    for (auto& [range, program] : workload.get_programs()) {
+        if (!range.contains(broken)) {
+            EXPECT_TRUE(program.impl().is_compiled()) << range;
+        }
+    }
+}
+
 // A worker still reading its kernel config must not have that config overwritten, including on devices left out of the
 // workloads that follow. The host holds one device's worker while other devices run enough workloads to wrap the
 // mesh-wide config ring back onto the held worker's region.

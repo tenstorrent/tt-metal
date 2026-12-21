@@ -775,9 +775,8 @@ void MeshWorkloadImpl::compile(MeshDevice* mesh_device) {
         for (const auto& [device_range, _] : programs_) {
             device_ranges.push_back(&device_range);
         }
-        mesh_device->impl().parallel_for_on_thread_pool(device_ranges.size(), [&](size_t i) {
-            this->compile_program(*device_ranges[i], mesh_device);
-        });
+        mesh_device->impl().parallel_for_on_thread_pool(
+            device_ranges.size(), [&](size_t i) { this->compile_program(*device_ranges[i], mesh_device); });
     }
     if (uses_fd_program_configs(mesh_device->impl().metal_env())) {
         finalize_offsets(mesh_device);

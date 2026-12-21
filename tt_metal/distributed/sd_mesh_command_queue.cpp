@@ -535,11 +535,7 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
         }
         launch_thread_pool_->parallel_for(device_ids, [&](size_t i) {
             dispatch_program(
-                *launches[i].coord_range,
-                *launches[i].program,
-                blocking,
-                launches[i].per_device,
-                kernel_config_buffer);
+                *launches[i].coord_range, *launches[i].program, blocking, launches[i].per_device, kernel_config_buffer);
         });
     } else {
         // Single device: sequential launch
