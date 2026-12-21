@@ -31,6 +31,7 @@
     "tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_permute_rm_ragged_nd_shards_prim_path[h_ragged_full_width-dims=(1, 0, 3, 2)-default-dtype=DataType.BFLOAT16]"
     "tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_transpose_rm_padded_width_height_sharded[b2_h64-output_shard-op=transpose-dtype=DataType.BFLOAT16]"
     tests/ttnn/unit_tests/operations/data_movement/test_slice.py::test_slice_usecase1
+    tests/ttnn/unit_tests/operations/data_movement/test_slice_write.py::test_slice_write_tiled_interleaved_cache_hit_across_offsets
     tests/ttnn/unit_tests/operations/data_movement/test_repeat.py::test_pc_with_different_shapes_in_sequence
     tests/ttnn/unit_tests/operations/data_movement/test_embedding.py::test_base_case
     tests/ttnn/unit_tests/operations/data_movement/test_backward_embedding.py::test_embedding_bw_with_program_cache
@@ -271,7 +272,8 @@
     bh_p100:
       timeout: 15
     bh_p150b_civ2:
-      timeout: 15
+      # LLK asserts took 846s on Ubuntu 24.04 and hit 900s on 22.04 in Sanity Debug #1082.
+      timeout: 20
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
