@@ -137,10 +137,10 @@ tt::tt_metal::ProgramDescriptor describe_program(
     const auto& gate = tensor_args.gate;
     /*
     Shape note:
-    Q: B x qNH x S x qE
-    K: B x kNH x S x kE
-    V: B x vNH x S x vE
-    attn_mask: 1 x 1 x S x S
+    Q: B x qNH x Sq x qE
+    K: B x kNH x Sk x kE
+    V: B x vNH x Sk x vE
+    attn_mask: 1 x 1 x Sq x Sk
     */
 
     auto* device = query.device();
@@ -361,12 +361,13 @@ tt::tt_metal::ProgramDescriptor describe_program(
     std::vector<uint32_t> reader_compile_args = {
         shape.qWt,        // num tile in inner dim in query/key (d_qk/TILE_W)
         shape.vWt,        // num tile in inner dim in value (d_v/TILE_W)
-        shape.St,         // num tile in seq len dim (S/TILE_H)
+        shape.St,         // num tile in query seq len dim (Sq/TILE_H)
         shape.q_heads,    // number of heads in query
         heads_per_group,  // number of heads per group
         Sk_chunk_t,       // K/V tiles per inner-loop step
         Sq_chunk_t,       // query tile-rows per Q chunk
         heads_per_item,   // Q heads stacked in one item
+        shape.Kt,         // num tile in key/value seq len dim (Sk/TILE_H)
     };
     reader_compile_args.insert(reader_compile_args.end(), semaphore_ids.begin(), semaphore_ids.end());
     tt::tt_metal::TensorAccessorArgs(query_buffer).append_to(reader_compile_args);
@@ -382,7 +383,7 @@ tt::tt_metal::ProgramDescriptor describe_program(
 
     std::vector<uint32_t> writer_compile_args = {
         shape.vWt,       // num tile in inner dim in output/value (d_v/TILE_W)
-        shape.St,        // num tile in seq len dim (S/TILE_H)
+        shape.St,        // num tile in query seq len dim (Sq/TILE_H)
         shape.q_heads,   // number of heads in query
         Sq_chunk_t,      // query tile-rows per Q chunk
         heads_per_item,  // Q heads stacked in one item
@@ -412,7 +413,7 @@ tt::tt_metal::ProgramDescriptor describe_program(
         block_size,      // output tiles per DST pass in the element-wise loops
         shape.qWt,       // num tile in inner dim in query/key (d_qk/TILE_W)
         shape.vWt,       // num tile in inner dim in value (d_v/TILE_W)
-        shape.St,        // num_seq_len / TILE_H
+        shape.St,        // query seq len / TILE_H
         scaler,          // 1/sqrt(d) softmax scale, fp32 bits
         scaler_bf16,     // BF16 (RNE) scale for the WH fused scale+exp path
         minus_one,       // used to transform mask from 1/0 to 0/-1
@@ -425,6 +426,7 @@ tt::tt_metal::ProgramDescriptor describe_program(
         pv_block_w,      // V feature tiles per PV matmul_block call
         sm_block_size,   // score tiles per DST pass in the exp step
         heads_per_item,  // Q heads stacked in one item
+        shape.Kt,        // key/value seq len / TILE_H
     };
     desc.kernels.push_back(make_compute_kernel_descriptor(
         all_cores,

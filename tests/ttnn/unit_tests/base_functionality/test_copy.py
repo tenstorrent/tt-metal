@@ -19,7 +19,7 @@ from tests.ttnn.utils_for_testing import (
     make_full_dram_core_range_set,
     resolve_dram_grid,
 )
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_blackhole_dtype_layout_params,
     docstring_chip_dtype_layout_params,

@@ -83,9 +83,6 @@ class PrefillBlockThresholds:
     kvpe_pe: float = 0.999
 
 
-DSV3_THRESHOLDS = PrefillBlockThresholds()
-KIMI_THRESHOLDS = PrefillBlockThresholds(moe_gate_host=0.950)
-
 # Determinism: every iteration must be bit-identical to the iter-0 baseline (strict).
 DETERMINISM_PCC_THRESHOLD = 1.0
 
@@ -118,11 +115,7 @@ def run_model(
     # The routing family this row drives must match the one the adapter declares; crossing
     # families applies a different affinity function with no error (see the assert).
     assert_gate_mode_matches_adapter(variant, gate_fallback_mode)
-    # Kimi parametrizes no `balanced` entry (only non_balanced); applying this skip would zero
-    # out its CI coverage. Mistral moved to test_prefill_block_chunked.py. Remove once the
-    # variant gains a balanced row: RotarySetup asserts indexed rope is incompatible with
-    # is_balanced (rope.py).
-    if (is_ci_env or is_ci_v2_env) and not is_balanced and variant.name != "kimi_k2_7":
+    if (is_ci_env or is_ci_v2_env) and not is_balanced:
         pytest.skip("Skip non_balanced variant in CI — runnable locally for non_balanced-mode validation")
 
     # host_gate_all is a local testing aid for sub-256-expert configs (e.g. the 4x4 sub-torus,

@@ -18,17 +18,37 @@
 //   3. plan every core's unit table and release it to the SDPA cores;
 //   4. signal the SDPA cores once the imports arrive, have the writers send outputs home, and wait for this device's.
 // Fabric counters are consumed by an atomic decrement, never reset, so an early increment of the next call is kept.
+// SPARSE_BALANCE_DYNAMIC (dynamic_local_n): the unit, Q block and swappable counts below are bounds that size the
+// buffers; the call's own are common args [balanced, Q blocks per head, swappable, busiest core's Q blocks]. A call
+// that is not balanced (more Q blocks than the bounds) runs on the static split: only the gather writers' exchange
+// is stepped through.
 void kernel_main() {
-    constexpr uint32_t units = get_named_compile_time_arg_val("balance_units");
+    constexpr uint32_t units_max = get_named_compile_time_arg_val("balance_units");
     constexpr uint32_t cores = get_named_compile_time_arg_val("balance_cores");
-    constexpr uint32_t q_blocks = get_named_compile_time_arg_val("balance_q_blocks");
-    constexpr uint32_t heads = units / q_blocks;
-    constexpr uint32_t passes = get_named_compile_time_arg_val("num_q_passes");
-    constexpr uint32_t cap = get_named_compile_time_arg_val("balance_cap");
+    constexpr uint32_t q_blocks_max = get_named_compile_time_arg_val("balance_q_blocks");
+    constexpr uint32_t heads = units_max / q_blocks_max;
     constexpr uint32_t cost_words = get_named_compile_time_arg_val("balance_cost_words");
     constexpr bool remote = get_named_compile_time_arg_val("balance_remote") == 1;
     constexpr uint32_t devices = remote ? get_named_compile_time_arg_val("balance_devices") : 1;
-    constexpr uint32_t swappable = get_named_compile_time_arg_val("balance_swappable");
+    constexpr uint32_t swappable_max = get_named_compile_time_arg_val("balance_swappable");
+#ifdef SPARSE_BALANCE_DYNAMIC
+    constexpr bool dynamic = true;
+    constexpr uint32_t max_bins = get_named_compile_time_arg_val("balance_max_bins");
+    constexpr uint32_t slots = get_named_compile_time_arg_val("resident_slots");
+    const uint32_t passes = (get_common_arg_val<uint32_t>(3) + slots - 1) / slots;
+    const uint32_t cap =
+        passes * slots < sparse_balance::kMaxCoreUnits ? passes * slots : sparse_balance::kMaxCoreUnits;
+#else
+    constexpr bool dynamic = false;
+    constexpr uint32_t max_bins = sparse_balance::StaticSplit{units_max, cores, q_blocks_max}.max_bins();
+    constexpr uint32_t passes = get_named_compile_time_arg_val("num_q_passes");
+    constexpr uint32_t cap = get_named_compile_time_arg_val("balance_cap");
+    static_assert(cap <= sparse_balance::kMaxCoreUnits, "a core's units fit its table");
+#endif
+    const bool balanced = !dynamic || get_common_arg_val<uint32_t>(0) != 0;
+    const uint32_t q_blocks = dynamic ? get_common_arg_val<uint32_t>(1) : q_blocks_max;
+    const uint32_t swappable = dynamic ? get_common_arg_val<uint32_t>(2) : swappable_max;
+    const uint32_t units = heads * q_blocks;
     constexpr uint32_t grid_x = get_named_compile_time_arg_val("balance_grid_x");
     constexpr uint32_t sem_costs = get_named_compile_time_arg_val("balance_sem_costs");
     constexpr uint32_t sem_outputs = get_named_compile_time_arg_val("balance_sem_outputs");
@@ -37,19 +57,19 @@ void kernel_main() {
     constexpr uint32_t writer_flag_sem = get_named_compile_time_arg_val("balance_writer_flag");
     constexpr uint32_t cb_scratch = get_named_compile_time_arg_val("balance_cb");
     constexpr uint32_t cb_table = get_named_compile_time_arg_val("cb_balance");
-    static_assert(units % q_blocks == 0 && q_blocks <= sparse_balance::kMaxUnitsPerHead, "whole heads, <= 1024 units");
-    static_assert(cap <= sparse_balance::kMaxCoreUnits, "a core's units fit its table");
-    constexpr uint32_t active = units < cores ? units : cores;
-    constexpr uint32_t row_offset = cores * cost_words;
-    constexpr uint32_t page_words = sparse_balance::table_page_words(cores, cost_words, q_blocks);
-    constexpr uint32_t q_blocks_pad = (q_blocks + 15) / 16 * 16;
-    constexpr sparse_balance::StaticSplit split{units, cores, q_blocks};
-    constexpr uint32_t max_bins = split.max_bins();
-    static_assert(max_bins <= sparse_balance::kMaxBins, "a head's bins fit a byte");
-    using Local = sparse_balance::LocalScratch<q_blocks, max_bins>;
     static_assert(
-        sizeof(Local) <= sparse_balance::local_scratch_bytes(q_blocks, max_bins) &&
-            sparse_balance::local_scratch_bytes(q_blocks, max_bins) <= sparse_balance::kMaxLocalScratchBytes,
+        units_max % q_blocks_max == 0 && q_blocks_max <= sparse_balance::kMaxUnitsPerHead,
+        "whole heads, <= 1024 units");
+    const uint32_t active = units < cores ? units : cores;
+    constexpr uint32_t row_offset = cores * cost_words;
+    constexpr uint32_t page_words = sparse_balance::table_page_words(cores, cost_words, q_blocks_max);
+    constexpr uint32_t q_blocks_pad = (q_blocks_max + 15) / 16 * 16;
+    const sparse_balance::StaticSplit split{units, cores, q_blocks};
+    static_assert(max_bins <= sparse_balance::kMaxBins, "a head's bins fit a byte");
+    using Local = sparse_balance::LocalScratch<q_blocks_max, max_bins>;
+    static_assert(
+        sizeof(Local) <= sparse_balance::local_scratch_bytes(q_blocks_max, max_bins) &&
+            sparse_balance::local_scratch_bytes(q_blocks_max, max_bins) <= sparse_balance::kMaxLocalScratchBytes,
         "the local scratch fits its budget");
 #if !defined(ARCH_WORMHOLE)
     static Local local;
@@ -74,7 +94,7 @@ void kernel_main() {
 
     Noc noc;
     const auto table = TensorAccessor(table_args, table_addr);
-    const sparse_balance::Scratch layout(devices, cores, cost_words, q_blocks, swappable, units);
+    const sparse_balance::Scratch layout(devices, cores, cost_words, q_blocks_max, swappable_max, units_max);
     CircularBuffer cb(cb_scratch);
     cb.reserve_back(1);
     // The factory sizes the CB 64 bytes above the layout for this alignment.
@@ -110,6 +130,17 @@ void kernel_main() {
         noc_async_atomic_barrier();
     };
 
+    if (!balanced) {
+        if constexpr (remote) {
+            // Flags 1-3 as below; the writers send their cost pages and no row blocks.
+            signal_writers();
+            take_global(tables_arrived, devices - 1);
+            signal_writers();
+            signal_writers();
+            take_global(tables_read, devices - 1);
+        }
+        return;
+    }
     Semaphore<>(sem_costs).wait_min(active);
 
     const uint32_t mine = remote ? me : 0u;

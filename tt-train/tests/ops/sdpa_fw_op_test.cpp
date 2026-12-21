@@ -1692,6 +1692,7 @@ host_shape_and_chunks(const SDPATestConfig& config) {
         .q_heads = config.num_query_heads,
         .kv_heads = config.num_key_heads,
         .St = config.sequence_length / 32U,
+        .Kt = config.sequence_length / 32U,
         .qWt = config.key_value_dim / config.num_key_heads / 32U,
         .vWt = value_dim / config.num_key_heads / 32U,
         .mask_type = config.mask_type,
@@ -2362,6 +2363,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_DefaultPick) {
             .q_heads = 32U,
             .kv_heads = 4U,
             .St = 64U,
+            .Kt = 64U,
             .qWt = 2U,
             .vWt = 2U,
             .mask_type = ttml::metal::AttentionMaskType::Causal,
@@ -2411,6 +2413,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_DefaultPick) {
         llama70b_tp8.q_heads = 8U;
         llama70b_tp8.kv_heads = 1U;
         llama70b_tp8.St = 256U;
+        llama70b_tp8.Kt = 256U;
         llama70b_tp8.qWt = 4U;
         llama70b_tp8.vWt = 4U;
         SDPAForwardShape qwen38_tp4 = llama70b_tp8;
@@ -2450,6 +2453,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_DefaultPick) {
         masked_short.q_heads = 8U;
         masked_short.kv_heads = 2U;
         masked_short.St = 8U;
+        masked_short.Kt = 8U;
         const auto picked_short = resolve_chunks({}, masked_short, kBudget, kCores);
         EXPECT_EQ(picked_short.heads_per_item, 1U);
         EXPECT_EQ(picked_short.Sq_chunk_t, 1U);
@@ -2459,6 +2463,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_DefaultPick) {
         // Balancing can remove the stacking even when the K/V group has eight query heads.
         masked_short.kv_heads = 1U;
         masked_short.St = 16U;
+        masked_short.Kt = 16U;
         const auto unstacked = resolve_chunks({}, masked_short, kBudget, kCores);
         EXPECT_EQ(unstacked.heads_per_item, 1U);
         EXPECT_EQ(unstacked.Sq_chunk_t, 1U);
@@ -2466,6 +2471,26 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_DefaultPick) {
         const auto pinned_k = resolve_chunks({.k_chunk_size = 256U}, masked_short, kBudget, kCores);
         EXPECT_EQ(pinned_k.heads_per_item, 1U);
         EXPECT_EQ(pinned_k.Sk_chunk_t, 8U) << "balancing must preserve the user's K/V step";
+
+        // Unequal lengths under a mask tensor: the Q chunk divides the query length and the K/V step the key length,
+        // each on its own. 32 query rows against 4096 keys keep the four-tile step (a step that had to divide both
+        // lengths would drop to one tile), and a pinned k_chunk_size longer than the queries is valid.
+        SDPAForwardShape cross = masked;
+        cross.St = 1U;
+        cross.Kt = 128U;
+        const auto picked_cross = resolve_chunks({}, cross, kBudget, kCores);
+        EXPECT_EQ(picked_cross.Sq_chunk_t, 1U);
+        EXPECT_EQ(picked_cross.Sk_chunk_t, 4U);
+        const auto pinned_cross = resolve_chunks({.k_chunk_size = 256U}, cross, kBudget, kCores);
+        EXPECT_EQ(pinned_cross.Sk_chunk_t, 8U);
+        EXPECT_THROW(static_cast<void>(resolve_chunks({.q_chunk_size = 64U}, cross, kBudget, kCores)), std::exception)
+            << "q_chunk_size must divide the query length";
+        // Odd tile counts on both axes (Sq=96, Sk=160): both chunks drop to one tile.
+        cross.St = 3U;
+        cross.Kt = 5U;
+        const auto picked_odd_cross = resolve_chunks({}, cross, kBudget, kCores);
+        EXPECT_EQ(picked_odd_cross.Sq_chunk_t, 1U);
+        EXPECT_EQ(picked_odd_cross.Sk_chunk_t, 1U);
     }
 }
 
@@ -2664,6 +2689,7 @@ SDPAForwardShape causal_shape(uint32_t batch, uint32_t q_heads, uint32_t kv_head
         .q_heads = q_heads,
         .kv_heads = kv_heads,
         .St = St,
+        .Kt = St,
         .qWt = Wt,
         .vWt = Wt,
         .mask_type = ttml::metal::AttentionMaskType::Causal,
@@ -3001,6 +3027,7 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_DefaultPairedOnDevice
         .q_heads = H,
         .kv_heads = H,
         .St = S / 32U,
+        .Kt = S / 32U,
         .qWt = D / 32U,
         .vWt = D / 32U,
         .mask_type = ttml::metal::AttentionMaskType::Causal,
@@ -3159,8 +3186,10 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_Rejected) {
         too_many.q_heads = 32U;
         too_many.kv_heads = 32U;
         too_many.St = 32768U;  // 32 * 32768 = 2^20 items fit
+        too_many.Kt = 32768U;
         EXPECT_NO_THROW(check_chunks({}, too_many, budget, kGridCores));
         too_many.St = 32769U;
+        too_many.Kt = 32769U;
         EXPECT_THAT(
             [&] { check_chunks({}, too_many, budget, kGridCores); },
             ThrowsMessage<std::exception>(HasSubstr("exceeds the work list's item range")));
@@ -3579,6 +3608,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_ScheduleFuzz) {
             .q_heads = q_heads,
             .kv_heads = kv_heads,
             .St = St,
+            .Kt = St,
             .qWt = qWt,
             .vWt = vWt,
             .mask_type = mask_pick == 0   ? ttml::metal::AttentionMaskType::Causal
@@ -3722,6 +3752,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_PickFuzz) {
             .q_heads = kv_heads * group,
             .kv_heads = kv_heads,
             .St = St,
+            .Kt = St,
             .qWt = qWt,
             .vWt = vWt,
             .mask_type = mask_pick == 0   ? ttml::metal::AttentionMaskType::Causal

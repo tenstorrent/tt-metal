@@ -438,21 +438,6 @@ void kernel_main() {
     bool skip_compute = (bool)get_arg(args::skip_compute);
 #endif
 
-    // WH fast_tilize RACE-GUARD (DPRINT-independent; do NOT remove without the LLK fix). The WH fast_tilize
-    // dest/semaphore handshake has a timing-sensitive race that deadlocks the tilize on the PACK thread
-    // here) and HANGS once they were removed — NO other WH-path change — and that it only passes when DPRINT
-    // compute_kernel_hw_startup. Replicate that latency WITHOUT DPRINT: on the PACK thread, read the same CB
-    // interface registers into a volatile sink and spin briefly. `kRaceGuardSpin` is a TUNABLE delay — if WH
-    // still hangs, raise it. Real fix = the fast_tilize LLK handshake race (TEN-4746 class).
-#ifndef ARCH_QUASAR
-    PACK({
-        constexpr uint32_t kRaceGuardSpin = 512;  // TUNABLE — raise if WH still hangs
-        for (uint32_t g = 0; g < kRaceGuardSpin; ++g) {
-            asm volatile("nop");  // volatile asm: cannot be optimized away
-        }
-    });
-#endif
-
     compute_kernel_hw_startup<SrcOrder::Reverse>(mm_in0_cb_id, in1_cb_id, out_cb_id);
     matmul_block_init(mm_in0_cb_id, in1_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
 #ifdef SFPU_OP_INIT_ACTIVATION
