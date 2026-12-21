@@ -21,6 +21,10 @@ namespace ttml::core {
 // every program writes the L1 of its own cores (circular buffers, semaphores, kernel configs), so addresses within L1
 // wouldn't tell programs apart.
 //
+// The fabric is kept as one resource. Each fabric router takes one worker connection at a time, and two programs
+// connected to the same router at once can hang. Collectives on one mesh axis use the same routers. Collectives on
+// different axes don't, but this doesn't tell them apart.
+//
 // The split updates these on every launch, so L1 is a short list of core ranges that may overlap, not a merged
 // CoreRangeSet.
 class DeviceResources {

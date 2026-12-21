@@ -51,8 +51,10 @@ with ttml.core.sub_device(1):
 ```
 
 `ttml.core.sub_device` takes a number or the `ttnn.SubDeviceId` that `current_sub_device` returns. Scopes nest, the
-innermost one wins, and they close innermost first. Closing one while a scope opened after it is still open raises,
-unless an exception is already leaving the scope, and the split then refuses work and new scopes until it is unloaded.
+innermost one wins, and they close innermost first. Closing one while a scope opened after it is still open fails the
+split: it then refuses work and new scopes until it is unloaded. In Python, leaving the `with` block then raises,
+unless an exception is already leaving it. In C++, `close()` throws and the destructor logs the error.
+
 A scope affects only work issued while it is open, so a backward pass runs entirely on the sub-device that is current
 when `backward()` is called, even if its forward pass used several. To run it where the forward pass ran, open the same
 scope around `backward()`.
@@ -69,9 +71,8 @@ Tell them where the current sub-device is with these functions, in `ttml.core` (
 | `current_grid_size(device)` | ops that take a grid size, such as matmul's `core_grid` | the device's compute grid |
 
 `current_grid_size` works only if the current sub-device is a rectangle starting at core (0, 0), so ops that take only a
-grid size can't run on other sub-devices. The three read the
-innermost scope, so call them where an op is launched, not in its program factory: the program cache doesn't know the
-scope.
+grid size can't run on other sub-devices. The three read the innermost scope, so call them where an op is launched,
+not in its program factory: the program cache doesn't know the scope.
 
 ttml's own modules and ops don't pass them yet, so a split refuses some of them.
 
@@ -113,8 +114,8 @@ The split knows what the programs of these TTNN ops touch:
 
 - binary ops such as `ttnn.add` and `ttnn.multiply`;
 - `ttnn.matmul`, unless it is given a global circular buffer or prefetcher pipes;
-- `ttnn.all_gather`. When its gather dimension is padded to tiles, it runs as several other ops instead, which take no
-  cores, so the split refuses them.
+- `ttnn.all_gather`. When its gather dimension is padded to tiles, it runs as several other ops instead, and the split
+  refuses the first of them that takes no cores, after the gather's broadcast across devices has run.
 
 Any other op may touch anything, so it waits for all work on the other sub-devices, and their next work waits for it.
 
@@ -131,13 +132,11 @@ These keep overlap down:
 - **A program's first run** waits for every sub-device, because Metal uploads its binaries with a host transfer.
   Loading clears the program cache, so run a step once before timing one.
 - **Tensors in interleaved L1** span every core, so ops that use them wait for the other sub-devices.
-- **Collectives take turns,** since they would share the fabric.
+- **Collectives take turns.** A fabric router serves one program at a time, and collectives on one mesh axis use the
+  same routers. Collectives on different axes don't, but the split doesn't tell them apart.
 
-Work that depends both ways gets almost no overlap on one queue: for example, FSDP gathering the next block's
-weights into memory the block before last read. A later version gives each sub-device its own command queue for
-that, so it will need the device opened with `num_command_queues=2`.
-
-The checks add host time: on Blackhole, about 8 µs per add and 17 µs per matmul on 10x10 cores.
+The checks add host time: on Blackhole, 2 to 4 µs per add or matmul, and about 1 µs per `ttnn.all_gather` on a 1x2
+mesh.
 
 ## What a split refuses
 

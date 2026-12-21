@@ -2,8 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The sub-device split from Python. The tests split off the last two Tensix columns as sub-device 1; sub-device 0 has
-the rest."""
+"""What the Python bindings of the sub-device split add: scopes as context managers, and the current sub-device's cores
+reaching ttnn ops. tests/core/sub_devices_test.cpp tests the split itself. The tests split off the last two Tensix
+columns as sub-device 1; sub-device 0 has the rest."""
 
 from __future__ import annotations
 
@@ -21,9 +22,8 @@ LAST_COLUMNS = 2
 
 
 @pytest.fixture(scope="module")
-def device(fresh_device_mesh):
-    with fresh_device_mesh((1, 1), what="a single device"):
-        yield ttml.autograd.AutoContext.get_instance().get_device()
+def device():
+    return ttml.autograd.AutoContext.get_instance().get_device()
 
 
 def _split_off_last_columns(device):
@@ -112,23 +112,13 @@ def test_a_scope_takes_the_sub_device_current_sub_device_gives(device):
             assert ttml.core.current_sub_device(device) == ttnn.SubDeviceId(1)
 
 
-def test_a_scope_needs_a_split_and_holds_it(device, expect_error):
-    with expect_error(RuntimeError, "needs a loaded split"):
-        with ttml.core.sub_device(1):
-            pass
-    with _split(device):
-        with ttml.core.sub_device(1):
-            with expect_error(RuntimeError, "scopes that are still open"):
-                ttml.autograd.AutoContext.get_instance().unload_sub_devices()
-
-
-def test_ttnn_ops_from_python_need_the_cores(device, expect_error):
-    # With more tiles than sub-device 0 has cores, a typecast given no cores spreads over the whole grid.
+def test_the_current_cores_reach_ttnn_ops(device):
+    # With more tiles than sub-device 0 has cores, a typecast given no cores would spread over the whole grid.
     x = ttml.autograd.Tensor.from_numpy(
         np.ones((1, 1, 1024, 1024), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
     ).get_value()
     with _split(device):
-        with expect_error(RuntimeError, "outside sub-device 0"):
-            ttnn.typecast(x, ttnn.DataType.FLOAT32)
-        y = ttnn.typecast(x, ttnn.DataType.FLOAT32, sub_core_grids=ttml.core.current_cores(device))
-    assert y.dtype == ttnn.DataType.FLOAT32
+        for sub_device in (0, 1):
+            with ttml.core.sub_device(sub_device):
+                y = ttnn.typecast(x, ttnn.DataType.FLOAT32, sub_core_grids=ttml.core.current_cores(device))
+            assert y.dtype == ttnn.DataType.FLOAT32

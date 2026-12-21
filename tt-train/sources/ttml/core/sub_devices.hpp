@@ -78,7 +78,6 @@ public:
 
     [[nodiscard]] tt::tt_metal::distributed::MeshDevice& device() const;
     [[nodiscard]] const tt::tt_metal::CoreRangeSet& cores(tt::tt_metal::SubDeviceId sub_device) const;
-    [[nodiscard]] std::size_t open_scopes() const;
     // The device's Tensix grid, which interleaved L1 buffers span.
     [[nodiscard]] const tt::tt_metal::CoreRangeSet& grid() const;
     // How many times the split has made the queue wait for other sub-devices.

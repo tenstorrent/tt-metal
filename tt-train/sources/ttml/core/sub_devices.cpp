@@ -109,6 +109,10 @@ thread_local std::vector<Frame> t_frames;
 // An op whose programs touch only its tensors, the buffers allocated while it launches, the L1 of its own sub-device
 // and, for collectives, the fabric. TTNN lists an op's tensors in tensor_args order, inputs first and absent ones left
 // out, so the first `reads` are only read and the rest may be written.
+//
+// A collective also writes the other devices' copies of its outputs, which the split orders only on their own devices.
+// So it must hold those writes until each device has launched its program for the op, and so passed the same waits.
+// Before that it may only signal semaphores kept for collectives.
 struct KnownOp {
     std::size_t reads = 0;
     bool fabric = false;
@@ -484,10 +488,6 @@ const CoreRangeSet& SubDeviceSplit::cores(SubDeviceId sub_device) const {
         *sub_device,
         m_cores.size() - 1);
     return m_cores[*sub_device];
-}
-
-std::size_t SubDeviceSplit::open_scopes() const {
-    return m_scopes.size();
 }
 
 const CoreRangeSet& SubDeviceSplit::grid() const {
