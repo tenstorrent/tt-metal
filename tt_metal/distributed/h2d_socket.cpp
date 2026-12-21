@@ -198,6 +198,7 @@ void H2DSocketImpl::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_d
 
     config_buffer_ =
         MeshBuffer::create(config_mesh_buffer_specs, config_buffer_specs, mesh_device.get(), preallocated_addr);
+    config_buffer_address_ = config_buffer_->address();
 }
 
 void H2DSocketImpl::init_data_buffer(const std::shared_ptr<MeshDevice>& mesh_device, uint32_t pcie_alignment) {
@@ -436,9 +437,6 @@ H2DSocketImpl::H2DSocketImpl(
     // Preserve collective L1 allocation order on all co-owners before owner-local PCIe setup.
     init_config_buffer(mesh_device);
     init_data_buffer(mesh_device, pcie_alignment);
-    if (config_buffer_) {
-        config_buffer_address_ = config_buffer_->address();
-    }
     if (!rank_owns_endpoint_) {
         return;
     }
