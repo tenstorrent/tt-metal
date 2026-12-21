@@ -63,6 +63,7 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
         "vae_h_axis": 0,
         "num_links": 1,
         "topology": ttnn.Topology.Linear,
+        "is_fsdp": False,
         "dynamic_load": True,
     },
     # SP4/TP2 denoised Klein 1% faster than SP2/TP4 at 1024². TP2 + H4 decoded faster than H2xW4 or H4xW2
@@ -75,6 +76,8 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
         "vae_h_axis": 1,
         "num_links": 1,
         "topology": ttnn.Topology.Linear,
+        "is_fsdp": False,
+        "dynamic_load": False,
     },
     (4, 8): {
         "sp": (4, 0),
@@ -84,6 +87,8 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
         "vae_h_axis": 1,
         "num_links": 2,
         "topology": ttnn.Topology.Linear,
+        "is_fsdp": False,
+        "dynamic_load": False,
     },
 }
 
@@ -108,6 +113,7 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "vae_h_axis": 0,
         "num_links": 1,
         "topology": ttnn.Topology.Linear,
+        "is_fsdp": False,
         "dynamic_load": True,
     },
     (2, 4): {
@@ -118,6 +124,8 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "vae_h_axis": 0,
         "num_links": 2,
         "topology": ttnn.Topology.Linear,
+        "is_fsdp": False,
+        "dynamic_load": False,
     },
     (4, 8): {
         "sp": (4, 0),
@@ -127,6 +135,8 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "vae_h_axis": 1,
         "num_links": 2,
         "topology": ttnn.Topology.Linear,
+        "is_fsdp": False,
+        "dynamic_load": False,
     },
 }
 
