@@ -75,19 +75,21 @@ class FlashAttention:
         latent, q = self.query(norm, rope)
         kv = self.kv(norm, rope)
         table, indices = self.window(kv, metadata)
-        if self.pairs is not None:
-            if self.owner:
-                self.pairs.update(norm, latent, rope, metadata, angles, positions)
-            table, indices = self.pairs.extend(table)
-        result = ttnn.transformer.sparse_sdpa(
-            ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT),
-            table,
-            indices,
-            512,
+        if self.owner:
+            self.pairs.update(norm, latent, rope, metadata, angles, positions)
+        q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
+        options = dict(
             kv_format=ttnn.transformer.SparseKVFormat.BF16,
             scale=self.scale,
             k_chunk_size=128,
             attention_sink=self.sink,
             compute_kernel_config=self.query.compute,
         )
+        if self.pairs is None:
+            result = ttnn.transformer.sparse_sdpa(q, table, indices, 512, **options)
+        else:
+            # Selected history IDs start after all slots of the window ring.
+            result = ttnn.transformer.sparse_sdpa_two_source(
+                q, table, self.pairs.history.active_kv, self.pairs.selected, 512, **options
+            )
         return self.output(ttnn.to_layout(result, ttnn.TILE_LAYOUT), rope)
