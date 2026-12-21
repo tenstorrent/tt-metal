@@ -7,7 +7,7 @@ the table changed. Builds are compared by what the card loads, the ELFs' allocat
 sections: debug info names the build directory.
 
 ``--ulp-variants=PATH`` makes the sweep record each cell it builds. Then, from
-``python_tests``, with BASE and HEAD the two artefacts directories (``tt-llk-build``)::
+``python_tests``, with BASE and HEAD the two artifacts directories (``tt-llk-build``)::
 
     python -m helpers.ulp_affected --records PATH --base BASE --head HEAD \\
         --base-table T --nodes OUT [--all]
@@ -49,7 +49,7 @@ SHT_NOBITS = 8  # has no bytes in the file
 @dataclass(frozen=True)
 class Built:
     """One sweep cell: its pytest node, the op and key it is judged under, and its build
-    directory under the artefacts root. Cells of one variant share a build."""
+    directory under the artifacts root. Cells of one variant share a build."""
 
     node: str
     op: MathOperation

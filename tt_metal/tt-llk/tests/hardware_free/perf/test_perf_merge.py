@@ -57,7 +57,7 @@ def _shard(
 
 
 def _sharded_nightly(root, run="42", *, commit_sha="deadbeef"):
-    """One nightly's artefacts: SPLIT_GROUPS shards on each of two architectures.
+    """One nightly's artifacts: SPLIT_GROUPS shards on each of two architectures.
 
     Write times are staggered because every shard stamps its own, minutes
     apart.
@@ -117,7 +117,7 @@ def test_merge_keeps_every_row(tmp_path):
 
 
 def test_merge_refuses_shards_from_two_commits(tmp_path):
-    # Two workflows' artefacts in one directory is a mistake worth failing on:
+    # Two workflows' artifacts in one directory is a mistake worth failing on:
     # merging them would publish one run_id over two different SHAs.
     runs = tmp_path / "runs"
     _shard(

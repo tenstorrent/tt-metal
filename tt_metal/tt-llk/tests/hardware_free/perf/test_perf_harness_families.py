@@ -160,7 +160,7 @@ def test_defines_and_artefact_suffix(families_off, monkeypatch):
     assert TestConfig.perf_tile_counter_flags() == (
         "-DLLK_PERF_NOC_GROUPS=0x5 -DLLK_PERF_ROUTER_OPTION=0x10001 "
     )
-    # a family changes the compiled code, so its artefacts must not mix with another selection's
+    # a family changes the compiled code, so its artifacts must not mix with another selection's
     suffix = TestConfig._perf_counters_suffix()
     assert suffix.startswith(base) and suffix != base
     assert "riscv10-a0000000" in suffix and "noc5" in suffix and "router10001" in suffix
