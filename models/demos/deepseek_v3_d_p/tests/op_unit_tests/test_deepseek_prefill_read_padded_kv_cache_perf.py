@@ -6,8 +6,8 @@
 
 The read is the G1 side of the loop handoff (``LoopHandoffSender.collect`` in tt/loop_handoff.py): on an 8x4 stage with
 SP on mesh axis 0 and the cache TP-deduped on axis 1, each chip reads the 160 rows it stored for a 5120-token chunk
-from each of the 28 loop layers of a scaled-FP8 cache, returned as their bytes. With fabric open, as on a production
-stage, the op runs its whole-mesh chip-table program.
+from each of the 28 loop layers of a scaled-FP8 cache, returned as their bytes. The stage runs one program with
+a per-device rank in common runtime argument zero.
 
 Gated: the median over ``_ITERATIONS`` reads of the slowest chip's real-time-profiler window for the op's program, in a
 two-sided band around a reference measured for the host's power class, so a regression and an unrecorded speed-up both

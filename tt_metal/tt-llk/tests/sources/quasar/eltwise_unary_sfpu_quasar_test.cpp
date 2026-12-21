@@ -25,6 +25,7 @@ constexpr std::uint32_t OUT_TILE_OFFSET = EMA_LAYOUT ? 1 : 0;
 
 #include "cfg_defines.h"
 #include "ckernel_buf_desc.h"
+#include "llk_dest_borrow.h"
 #include "llk_math_common.h"
 #include "llk_unpack_common.h"
 #include "llk_unpack_unary_operand.h"
@@ -45,7 +46,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT * DST_TILE_STRIDE) / DST_TILE_STRIDE;
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
     const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
-    constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
@@ -55,8 +55,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
         if constexpr (unpack_to_dest)
         {
-            // The to-dest placers carry no synchronization: the dest-dvalid handshake brackets them, and the DEST
-            // bank offset reset to 0 keeps every section at DEST tile 0.
+            // The to-dest placers carry no synchronization: in L1_TO_L1 a Dest loan from math brackets them and
+            // sets the section base, so every section starts at DEST tile 0.
             _llk_unpack_dest_init_();
         }
     }
@@ -74,26 +74,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape, 1 /*num_tiles*/);
         }
 
-        // Program dest-dvalid CFG after HW configure so wait masks are the last
-        // writes before TILE_LOOP. UNPACK is only a dest client on UNP_DEST.
-        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-        {
-            if constexpr (unpack_to_dest && sfpu_pass)
-            {
-                set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
-            }
-            else if constexpr (unpack_to_dest)
-            {
-                set_up_unpack_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
-            }
-            else
-            {
-                // SrcA unpack is not a dest-dvalid client; do not inherit an
-                // UNP_DEST wait mask from a prior kernel on this device.
-                set_up_zero_dest_dvalid_handshake_for_unpack();
-            }
-        }
-        else
+        if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
         {
             // CFG wait masks persist across run types on the same device.
             // Isolated/congested UNPACK must not inherit the L1_TO_L1 chain.
@@ -119,6 +100,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t section = 0; section < num_sections; ++section)
                 {
                     const std::uint32_t l1_tile_idx = section * section_tiles;
+                    if constexpr (unpack_to_dest && PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    {
+                        _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                    }
                     // copy_tile unpacks one tile per call.
                     for (std::uint32_t tile = 0; tile < section_tiles; ++tile)
                     {
@@ -133,7 +118,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     if constexpr (unpack_to_dest && PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
-                        _llk_unpack_dest_dvalid_section_done_<dest_sync>();
+                        _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
                     }
                 }
             }
@@ -148,6 +133,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #include "cfg_defines.h"
 #include "cmath_common.h"
+#include "llk_dest_borrow.h"
 #include "llk_math_common.h"
 #include "llk_math_eltwise_unary_datacopy.h"
 #include "llk_math_eltwise_unary_sfpu.h"
@@ -178,6 +164,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const DataFormat src_format     = static_cast<DataFormat>(formats.math);
     const DataFormat sfpu_in_format = static_cast<DataFormat>(formats.sfpu_src);
 
+    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
+    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+    {
+        _llk_math_pack_sync_init_<dest_sync>();
+    }
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
@@ -205,33 +196,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             test_utils::init_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, is_fp32_dest_acc_en, APPROX_MODE, OUT_TILE_OFFSET>();
         }
 
-        // Program dest-dvalid CFG after HW configure so wait masks are the last
-        // writes before TILE_LOOP.
-        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-        {
-            // The dvalid chain must match UNPACK exactly. On the FPU path T1 is
-            // both the datacopy producer and the SFPU producer.
-            if constexpr (!sfpu_pass)
-            {
-                // A CLEARDVALID last pulse does not wait on the client's dvalid condition, so an SFPU stage with no
-                // SFPU dest access would run ahead of its producer and deadlock the chain.
-                set_up_zero_dest_dvalid_handshake_for_sfpu();
-                if constexpr (!unpack_to_dest)
-                {
-                    set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
-                }
-            }
-            else if constexpr (unpack_to_dest)
-            {
-                set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::SFPU>();
-            }
-            else
-            {
-                set_up_fpu_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
-                set_up_fpu_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::SFPU>();
-            }
-        }
-        else
+        if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
         {
             // CFG wait masks persist across run types. MATH_ISOLATE runs without
             // a pack consumer; UNPACK_ISOLATE only mocks Src
@@ -254,16 +219,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t pass = 0; pass < LOOP_FACTOR * num_sections; ++pass)
             {
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                {
+                    _llk_math_wait_for_dest_available_();
+                }
                 if constexpr (!unpack_to_dest)
                 {
                     for (std::uint32_t i = 0; i < section_tiles; ++i)
                     {
                         _llk_math_eltwise_unary_datacopy_(DST_INDEX + DST_TILE_STRIDE * i);
                     }
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                    {
-                        _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
-                    }
+                }
+                else if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                {
+                    _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                    _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
                 }
                 if constexpr (sfpu_pass)
                 {
@@ -295,9 +265,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         }
                     }
                 }
-                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && sfpu_pass)
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
-                    _llk_math_set_dvalid_<p_cleardvalid::SFPU, dest_sync>();
+                    _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }
             // Drain every execution unit driven by T1 before PACK takes over.
@@ -333,9 +303,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT * DST_TILE_STRIDE) / DST_TILE_STRIDE;
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
-    constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
     constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
+    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
+    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+    {
+        _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+    }
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
@@ -347,29 +321,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
 
-        // Program dest-dvalid CFG after HW configure so wait masks are the last
-        // writes before TILE_LOOP.
-        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-        {
-            // Declare the same dvalid client chain that UNPACK and MATH use.
-            if constexpr (unpack_to_dest && sfpu_pass)
-            {
-                set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
-            }
-            else if constexpr (unpack_to_dest)
-            {
-                set_up_unpack_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
-            }
-            else if constexpr (sfpu_pass)
-            {
-                set_up_fpu_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
-            }
-            else
-            {
-                set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
-            }
-        }
-        else
+        if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
         {
             // PACK_ISOLATE packs independently. UNPACK_ISOLATE /
             // MATH_ISOLATE do not pack. None may inherit the L1_TO_L1 wait mask.
@@ -383,6 +335,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t pass = 0; pass < LOOP_FACTOR * num_sections; ++pass)
             {
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                {
+                    _llk_packer_wait_for_math_done_();
+                }
                 if constexpr (EMA_LAYOUT)
                 {
                     // Outputs sit between the inputs in Dest, so one tile per pack.
@@ -398,7 +354,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
-                    _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
                 }
             }
         }
