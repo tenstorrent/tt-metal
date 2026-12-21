@@ -1786,15 +1786,18 @@ def _resolve_attention1d_config(config: Attention1DConfig) -> Attention1DConfig:
 
         @lru_cache
         def sdpa_prg_config(seq_len: int, chunk_start_idx: int | None):
-            q_chunk = 256 if seq_len >= (1024 if quasar else 2048) else 128 if quasar else 64
-            k_chunk = 256 if seq_len >= (1024 if quasar else 2048) else 128 if quasar else 64
+            grid = (8, 8)
+            # Quasar: 256-row chunks once their causal Q-chunk pairs, n_local_heads * seq_len / 512, fill the grid
+            big = seq_len >= 2048 or (quasar and n_local_heads * seq_len >= 512 * grid[0] * grid[1])
+            q_chunk = 256 if big else 128 if quasar else 64
+            k_chunk = 256 if big else 128 if quasar else 64
 
             if chunk_start_idx is not None and chunk_start_idx != 0:
                 q_chunk = min(q_chunk, chunk_start_idx & -chunk_start_idx)
                 k_chunk = min(k_chunk, chunk_start_idx & -chunk_start_idx)
 
             return ttnn.SDPAProgramConfig(
-                compute_with_storage_grid_size=(8, 8),
+                compute_with_storage_grid_size=grid,
                 exp_approx_mode=False,
                 q_chunk_size=q_chunk,
                 k_chunk_size=k_chunk,
