@@ -3,9 +3,9 @@
 """Adapt whole Flash rows to the common MoE block's 8 x 4 boundary."""
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
 
-from ..runners.adapters.deepseek_v41_flash import FlashMoEDims
 from .expert_cache import EXPERTS, HIDDEN, INNER, load_experts
 from .norm import TtLocalRmsNorm
 
@@ -56,13 +56,21 @@ class SharedFlashExperts:
                 "swiglu_limit",
                 "routed_scaling_factor",
             )
-        ) != (HIDDEN, EXPERTS, 6, INNER, 1, 10, 1.5):
+        ) != (
+            HIDDEN,
+            EXPERTS,
+            FlashConfig.NUM_EXPERTS_PER_TOKEN,
+            INNER,
+            FlashConfig.NUM_SHARED_EXPERTS,
+            FlashConfig.SWIGLU_LIMIT,
+            FlashConfig.ROUTE_SCALE,
+        ):
             raise ValueError("Expected Flash 1017 expert dimensions on an 8 by 4 Galaxy")
         name = f"layers.{layer}.ffn_norm.weight"
         self.norm = TtLocalRmsNorm(mesh, weight=weights.load(name)[name].bfloat16(), norm_eps=config["rms_norm_eps"])
         self.ffn = TtMoEBlockFfn(
             mesh,
-            FlashMoEDims,
+            FlashConfig,
             layer,
             state_dict=_state(weights, layer, cache),
             options=MoEBlockFfnOptions(combine_snap=2.0**-15),

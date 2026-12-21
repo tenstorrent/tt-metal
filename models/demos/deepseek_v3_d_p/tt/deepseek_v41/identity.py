@@ -13,12 +13,14 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
+
 from .checkpoint import PrefillCheckpoint
 from .schedule import ENGRAM_LAYERS, INDEX_ALIASES, KV_HEAD, PAIR_LAYERS
 
-EXPERTS = 384
-HIDDEN = 5120
-INNER = 2304
+EXPERTS = FlashConfig.NUM_ROUTED_EXPERTS
+HIDDEN = FlashConfig.EMB_SIZE
+INNER = FlashConfig.MOE_INTERMEDIATE_SIZE
 REVISION = "5254448103b6254fc646dacbca1cbbf20e9216c1"
 # Small content sentinels from the calibration checkpoint. These distinguish
 # the known revision collision, but do not authenticate the complete model.
