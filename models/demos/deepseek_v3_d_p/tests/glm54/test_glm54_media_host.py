@@ -18,6 +18,7 @@ from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.glm54 import runtime as glm54_runtime
+from models.demos.deepseek_v3_d_p.tt.glm54 import transformer as glm54_transformer
 from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import glm_5_4
@@ -174,19 +175,22 @@ def test_transformer_refuses_media_refs_before_any_device_work(expect_error, att
     assert model.media_refs_hook is None
 
 
-def test_a_chunk_whose_rows_cannot_be_served_fails_alone():
+def test_a_chunk_whose_rows_cannot_be_served_fails_alone(monkeypatch):
     hidden = 8
-    sink = Mock()
+    sink, planned = Mock(), []
+    monkeypatch.setattr(glm54_transformer, "plan_media_splice", lambda refs, *args, **kwargs: planned.append(refs))
+    monkeypatch.setattr(glm54_transformer, "splice_media", lambda emb, buffers: emb)
     model = _transformer(
         embed=SimpleNamespace(emb_dim=hidden),
         media_embedding_reader=StubEmbeddingReader(media_format, hidden),
         chunk_failure_sink=sink,
         media_failures=Counter(),
+        mesh_device=SimpleNamespace(shape=(2, 4)),
+        sp_axis=0,
+        _media_buffers=Mock(),
     )
-    model._media_splice = Mock()
     chunks = [PrefillChunk(0, 0, 32), PrefillChunk(1, 0, 32)]
     bad = MediaRef(1, 4, 7, stub_media_key(2, 1))  # the ref names 3 tokens; the stored value has 2
-    model._splice_media("emb", chunks, [REF, bad])
-    _, _, refs = model._media_splice.apply.call_args.args
-    assert refs == [REF]
+    model._splice_media(SimpleNamespace(shape=(1, 1, 32, hidden)), chunks, [REF, bad])
+    assert planned == [[REF]]
     sink.chunk_failed.assert_called_once_with(1, 0, 32)
