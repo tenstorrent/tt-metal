@@ -38,7 +38,7 @@ that runs them.
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
-| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill` and `Square` on Dest, and `Square` and `Add` on SrcS |
+| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on Dest, and `Square` and `Add` on SrcS |
 
 Layering, each knowing strictly less about the hardware than the one below:
 
@@ -776,6 +776,23 @@ Dest. The product rounds once to fp32, a denormal input and a result below
 the normal range are zero, which for a square is any input below 2**-63, and a
 Float16_b Dest keeps the top 16 bits. `Simplified` computes the same in torch
 straight on the tile.
+
+`BinopWithScalar(mathop, value_bits)` runs `calculate_binop_with_scalar`, or
+`calculate_add_int32` and `calculate_sub_int32`, with `mathop` one of
+`MathOperation.ScalarAdd`, `ScalarSub`, `ScalarMul`, `ScalarDiv`, `ScalarRsub`,
+`AddInt32` and `SubInt32`. `value_bits` is the 32-bit argument the kernel
+takes, so DIV is given 1 / divisor and multiplies. The test kernel takes it as
+a template argument, and the compiler folds it into an immediate:
+
+| Op | Instructions |
+|---|---|
+| ADD, SUB | SFPLOAD in mode SRCB, SFPADDI of the BF16 scalar (SUB adds -s), SFPSTORE in mode SRCB |
+| MUL, DIV | The same with SFPMULI |
+| RSUB | SFPMOV negating, SFPADDI, and into a Float16_b Dest an SFPSTOCHRND to FP16B to nearest even before the store |
+| Int32 | SFPLOAD in mode INT32, SFPIADD of a 12-bit immediate (SUB adds -s), SFPSTORE in mode INT32 |
+
+`Granular` refuses a scalar that is not a BF16 or a 12-bit immediate, since the
+kernel would then load it into an LReg, and `Simplified` takes any.
 
 ### On SrcS
 
