@@ -855,3 +855,185 @@ def test_bf16_range_blocks_handles_extremes_non_finite_and_strided(expect_error,
     strided_bad[4, 6] = ml_dtypes.bfloat16(np.nan)
     with expect_error(CheckpointError, "non-finite"):
         canonical_module._check_assign_dtype("w", strided_bad[::2, ::2], "BF16")
+
+
+def test_yield_aliases_releases_array_reference_before_next_yield():
+    import weakref
+
+    arr = np.zeros((4, 2), dtype=np.float32)
+    ref = weakref.ref(arr)
+    gen = canonical_module._yield_aliases(["only"], arr)
+    del arr
+    name, yielded = next(gen)
+    assert name == "only"
+    del yielded
+    # Generator is still suspended right after yielding, yet holds no reference to the array.
+    assert ref() is None
+
+
+def test_iter_canonical_default_order_is_sorted_and_preserve_order_is_opt_in(tmp_path, monkeypatch, expect_error):
+    """Public ``iter_canonical`` keeps deterministic sorted key order even when ``names`` is a set or reversed list;
+    ``preserve_order=True`` streams in ``names`` order, rejects unordered sets, and releases each array before the next.
+    """
+    import weakref
+
+    a = arange((1, 1, 32, 32))
+    b = arange((1, 1, 32, 32)) + 100
+    c = arange((1, 1, 32, 32)) + 200
+    path = _write(
+        tmp_path,
+        {
+            "model/blocks/10/w": (c, TP2_ROWS, Identity(), c.shape),
+            "model/blocks/2/w": (b, TP2_ROWS, Identity(), b.shape),
+            "model/tok_emb": (a, TP2_ROWS, Identity(), a.shape),
+        },
+    )
+    requested = ["tok_emb", "blocks/2/w", "blocks/10/w"]
+
+    # Public iter_canonical yields in sorted key order regardless of names order (including sets).
+    assert [name for name, _ in dcp.iter_canonical(path, names=requested)] == ["blocks/10/w", "blocks/2/w", "tok_emb"]
+    assert [name for name, _ in dcp.iter_canonical(path, names=set(requested))] == [
+        "blocks/10/w",
+        "blocks/2/w",
+        "tok_emb",
+    ]
+    with expect_error(TypeError, "ordered iterable"):
+        dcp.iter_canonical(path, names=set(requested), preserve_order=True)
+
+    # Public iter_canonical(..., preserve_order=True, index=...) preserves names order and releases each array promptly.
+    index = dcp.read_index(path)
+    refs: dict[str, weakref.ref] = {}
+    orig_read_chunks = canonical_module._read_chunks
+
+    def tracking_read_chunks(ckpt_dir, idx, entry, files):
+        arr = orig_read_chunks(ckpt_dir, idx, entry, files)
+        refs[entry.key] = weakref.ref(arr)
+        return arr
+
+    monkeypatch.setattr(canonical_module, "_read_chunks", tracking_read_chunks)
+    gen = dcp.iter_canonical(path, role="param", names=requested, preserve_order=True, index=index)
+    got_names: list[str] = []
+    for name, arr in gen:
+        got_names.append(name)
+        del arr
+        assert refs[f"model/{name}"]() is None
+    assert got_names == requested
+
+    # Public canonical_parameters and inspect_model respect roles and preserve_order.
+    buf_info = dcp.TensorInfo(
+        key="model/buf",
+        role="buffer",
+        dtype="F32",
+        layout="TILE",
+        label=TP2_ROWS,
+        local_shape=(1, 1, 16, 32),
+        transform=Identity(),
+        live_keys=("model/buf",),
+        tp_split=(1, 1, 2, 1),
+    )
+    live_items = [
+        LiveTensor(
+            key="model/blocks/10/w",
+            tensor=None,
+            info=info("model/blocks/10/w", TP2_ROWS, c.shape, Identity()),
+            fused_name=False,
+        ),
+        LiveTensor(
+            key="model/blocks/2/w",
+            tensor=None,
+            info=info("model/blocks/2/w", TP2_ROWS, b.shape, Identity()),
+            fused_name=False,
+        ),
+        LiveTensor(
+            key="model/tok_emb",
+            tensor=None,
+            info=info("model/tok_emb", TP2_ROWS, a.shape, Identity()),
+            fused_name=False,
+        ),
+        LiveTensor(key="model/buf", tensor=None, info=buf_info, fused_name=False),
+    ]
+    by_key = {"model/blocks/10/w": c, "model/blocks/2/w": b, "model/tok_emb": a, "model/buf": a}
+    monkeypatch.setattr(canonical_module, "check_fsdp_resharded", lambda m: None)
+    monkeypatch.setattr(canonical_module, "collect_model", lambda m: live_items)
+    monkeypatch.setattr(canonical_module, "local_coords", lambda: [(0, 0), (0, 1)])
+    monkeypatch.setattr(canonical_module, "_read_live", lambda live, chunks: by_key[live.key].copy())
+
+    assert sorted(dcp.inspect_model(object())) == ["blocks/10/w", "blocks/2/w", "tok_emb"]
+    assert sorted(dcp.inspect_model(object(), roles=("param", "buffer"))) == [
+        "blocks/10/w",
+        "blocks/2/w",
+        "buf",
+        "tok_emb",
+    ]
+    assert sorted(dcp.inspect_model(object(), roles=None)) == ["blocks/10/w", "blocks/2/w", "buf", "tok_emb"]
+    with expect_error(TypeError, "iterable of role names"):
+        dcp.inspect_model(object(), roles="param")
+    with expect_error(ValueError, "roles elements"):
+        dcp.inspect_model(object(), roles=("bogus",))
+    with expect_error(ValueError, "non-empty"):
+        dcp.inspect_model(object(), roles=())
+
+    def _raise_gathered(m):
+        raise dcp.CheckpointError("FSDP module is gathered")
+
+    monkeypatch.setattr(canonical_module, "check_fsdp_resharded", _raise_gathered)
+    with expect_error(dcp.CheckpointError, "gathered"):
+        dcp.inspect_model(object())
+    monkeypatch.setattr(canonical_module, "check_fsdp_resharded", lambda m: None)
+
+    default_order = [name for name, _ in dcp.canonical_parameters(object(), names=requested)]
+    assert default_order == ["blocks/10/w", "blocks/2/w", "tok_emb"]
+
+    preserved_order = [name for name, _ in dcp.canonical_parameters(object(), names=requested, preserve_order=True)]
+    assert preserved_order == requested
+
+    with_buf = [
+        name
+        for name, _ in dcp.canonical_parameters(
+            object(), names=["buf", "tok_emb"], roles=("param", "buffer"), preserve_order=True
+        )
+    ]
+    assert with_buf == ["buf", "tok_emb"]
+
+    with expect_error(TypeError, "ordered iterable"):
+        dcp.canonical_parameters(object(), names=set(requested), preserve_order=True)
+    # Ordered dict.keys() is accepted with preserve_order=True, while Mapping roles and non-Index index are rejected.
+    from_keys = [
+        name
+        for name, _ in dcp.canonical_parameters(object(), names=dict.fromkeys(requested).keys(), preserve_order=True)
+    ]
+    assert from_keys == requested
+    with expect_error(TypeError, "iterable of role names"):
+        dcp.inspect_model(object(), roles={"param": 1})
+    with expect_error(ValueError, "roles elements must be in"):
+        dcp.inspect_model(object(), roles=("optimizer_state",))
+    with expect_error(ValueError, "roles elements must be in"):
+        dcp.canonical_parameters(object(), roles=("optimizer_state",))
+    with expect_error(TypeError, "Index or None"):
+        dcp.iter_canonical("unused", index="bad")
+
+    # preserve_order=True groups non-adjacent aliases of one tied parameter at the first alias's position (single read).
+    tied_info = info("model/tok_emb", TP2_ROWS, a.shape, Identity())
+    tied_info = dataclasses.replace(tied_info, live_keys=("model/tok_emb", "model/head"))
+    tied_live = [
+        LiveTensor(key="model/tok_emb", tensor=None, info=tied_info, fused_name=False),
+        LiveTensor(
+            key="model/blocks/2/w",
+            tensor=None,
+            info=info("model/blocks/2/w", TP2_ROWS, b.shape, Identity()),
+            fused_name=False,
+        ),
+    ]
+    read_keys: list[str] = []
+    monkeypatch.setattr(canonical_module, "collect_model", lambda m: tied_live)
+    monkeypatch.setattr(
+        canonical_module,
+        "_read_live",
+        lambda live, chunks: (read_keys.append(live.key), by_key[live.key].copy())[1],
+    )
+    grouped = [
+        name
+        for name, _ in dcp.canonical_parameters(object(), names=["head", "blocks/2/w", "tok_emb"], preserve_order=True)
+    ]
+    assert grouped == ["head", "tok_emb", "blocks/2/w"]
+    assert read_keys == ["model/tok_emb", "model/blocks/2/w"]
