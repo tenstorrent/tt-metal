@@ -16,12 +16,23 @@ OP_PROFILE_MAX_REPLAYS=<k>
     same programs, so k replays are a complete profile of that phase. The test then fails with
     OpProfileStop. Teardown closes the device as usual and the profiler writes its report.
 
-Both are off unless set. Nothing here changes what an op computes.
+OP_PROFILE_COLLECT=<label>
+    After each test, copy every per-op report found under generated/profiler/ to
+    generated/op_profile/<label>/<test id>/. A test that profiles itself (run_device_perf) clears the
+    profiler folder on its next run, so without this only the last report of a leg survives. Only the
+    outermost pytest process collects; the profiled child process inherits the setting and ignores it.
+
+All are off unless set. Nothing here changes what an op computes.
 """
+import glob
 import os
+import re
+import shutil
 
 FLUSH_EVERY = int(os.environ.get("OP_PROFILE_FLUSH_EVERY", "0") or 0)
 MAX_REPLAYS = int(os.environ.get("OP_PROFILE_MAX_REPLAYS", "0") or 0)
+COLLECT = os.environ.get("OP_PROFILE_COLLECT", "")
+_collected = set()
 
 
 class OpProfileStop(RuntimeError):
@@ -121,7 +132,38 @@ def _install(ttnn):
         decorators.FastOperation.__call__ = counted_call
 
 
+def _collect(nodeid):
+    root = os.environ.get("TT_METAL_HOME") or os.getcwd()
+    test = re.sub(r"[^A-Za-z0-9._-]+", "_", nodeid.split("::", 1)[-1])[:120]
+    for path in sorted(
+        glob.glob(os.path.join(root, "generated", "profiler", "**", "ops_perf_results_*.csv"), recursive=True)
+    ):
+        try:
+            stat = os.stat(path)
+        except OSError:
+            continue
+        key = (path, stat.st_mtime_ns, stat.st_size)
+        if key in _collected:
+            continue
+        _collected.add(key)
+        sub = os.path.relpath(os.path.dirname(path), os.path.join(root, "generated", "profiler")).split(os.sep)[0]
+        dst = os.path.join(root, "generated", "op_profile", COLLECT, test)
+        os.makedirs(dst, exist_ok=True)
+        shutil.copy2(path, os.path.join(dst, f"{sub}__{os.path.basename(path)}"))
+        print(f"[op-profile] kept {os.path.relpath(path, root)} for {test}", flush=True)
+
+
+def pytest_runtest_teardown(item, nextitem):
+    if COLLECT and os.environ.get("OP_PROFILE_COLLECT_OWNER") == str(os.getpid()):
+        try:
+            _collect(item.nodeid)
+        except Exception as exc:  # noqa: BLE001  collecting must not change the test's outcome
+            print(f"[op-profile] could not keep the report: {exc}", flush=True)
+
+
 def pytest_configure(config):
+    if COLLECT and "OP_PROFILE_COLLECT_OWNER" not in os.environ:
+        os.environ["OP_PROFILE_COLLECT_OWNER"] = str(os.getpid())
     if not (FLUSH_EVERY or MAX_REPLAYS):
         return
     import ttnn
