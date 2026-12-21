@@ -20,7 +20,7 @@ _PRESETS_WH = {(2, 4): {**_LINEAR, "num_links": 1}}
 _PRESETS_BH = {(4, 8): {**_LINEAR, "num_links": 2}}
 
 
-def _consumer(*, sp, tp, num_links, topology):
+def _consumer(*, sp, tp, num_links, topology, width=1024):
     pass
 
 
@@ -52,11 +52,22 @@ def test_get_pipeline_config_reads_this_chip_types_presets_only(shapes, expect_e
         _Pipeline.get_pipeline_config(other)
 
 
-def test_get_pipeline_config_refuses_a_key_the_config_does_not_take(shapes, expect_error):
+def test_get_pipeline_config_overrides_only_keys_the_presets_set(shapes, expect_error):
     here, _ = shapes
     assert _Pipeline.get_pipeline_config(here, num_links=3)["num_links"] == 3
-    with expect_error(TypeError, "takes no cfg"):
-        _Pipeline.get_pipeline_config(here, cfg=(2, 1))
+    with expect_error(TypeError, "_Pipeline.get_pipeline_config: width is not a key of the"):
+        _Pipeline.get_pipeline_config(here, width=512)
+    presets = {(1, 2): {"sp": (1, 0)}, (2, 4): {"sp": (2, 0), "tp": (4, 1)}}
+    config = build_pipeline_config(
+        (1, 2), {"tp": (2, 1)}, wh=presets, bh=presets, pipeline=_Pipeline, consumer=_consumer
+    )
+    assert config == {"sp": (1, 0), "tp": (2, 1)}
+
+
+def test_get_pipeline_config_refuses_a_preset_key_the_config_does_not_take(expect_error):
+    presets = {(2, 4): {"cfg": (2, 1)}}
+    with expect_error(TypeError, "_consumer takes no cfg"):
+        build_pipeline_config((2, 4), {}, wh=presets, bh=presets, pipeline=_Pipeline, consumer=_consumer)
 
 
 def test_device_params_follow_the_topology(shapes, expect_error):
