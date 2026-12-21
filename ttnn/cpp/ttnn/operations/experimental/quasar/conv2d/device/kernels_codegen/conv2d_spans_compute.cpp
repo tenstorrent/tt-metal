@@ -25,9 +25,9 @@
 // SrcB at once.
 //
 // LLK direct, each for the lack of a compute-API call:
-//   - the formats and buffer descriptors of the unpackers and the packer, the product's set-up, the bias broadcast,
+//   - the formats and buffer descriptors of the unpackers and the packer, the product's set-up, the bias rows' load,
 //     the weight's load, the packs: the compute API's calls for them (compute_kernel_hw_startup, mm_tilize_in0_init,
-//     mm_tilize_in0_bcast_row*, mm_tilize_in0_unpack_in1, pack_init, pack_tile) take dataflow buffers, and this
+//     mm_tilize_in0_bcast_rows, mm_tilize_in0_unpack_in1, pack_init, pack_tile) take dataflow buffers, and this
 //     program has none: its operands are regions of L1;
 //   - the window's load: mm_tilize_in0_unpack_in0 takes a dataflow buffer and a position in rows of 32 values from its
 //     front. Missing: a load that takes a buffer descriptor and a position in sticks (a row of an odd number of
@@ -250,7 +250,7 @@ void kernel_main() {
     _configure_alu_cfg_<AluCfgType::DEFAULT, DST_ACCUM_MODE>(format, format);
     _llk_math_matmul_reuse_init_<MATH_FIDELITY>(format, format);
     mm_tilize_in0_block_init();
-    _llk_math_matmul_reuse_bcast_rows_init_<DST_ACCUM_MODE>();
+    mm_tilize_in0_bcast_rows_init();
 #endif
 #ifdef TRISC_PACK
     const LocalTensorAccessor<uint32_t> output_tensor(tensor::output);
@@ -273,7 +273,7 @@ void kernel_main() {
 #ifdef TRISC_UNPACK
         _llk_unpack_matmul_tilize_in0_load_bcast_rows_<DST_ACCUM_MODE>(
             ckernel::trisc::BFD_ID_UNP0, sp::bias_tile(0), sp::bias_tile(1));
-        _llk_unpack_matmul_tilize_in0_bcast_row_done_();
+        mm_tilize_in0_bcast_row_end();
         const Pass& pass = passes[first / kMostRows];
         if (pass.tail && !tail_staged) {
             // The NEO has come to the tail rows: the second descriptor moves to them, once.

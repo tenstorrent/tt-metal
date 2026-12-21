@@ -411,11 +411,11 @@ void kernel_main() {
 #ifdef CONV2D_PADGRID_BLOCKS
         // The bias rows' buffer on its own descriptor, as mm_tilize_in0_bcast_row_init gives it one, and the sweep's
         // set-up on the math thread: the modifier that closes a block's last product, and the two rows' copies.
-        // LLK direct, missing: mm_tilize_in0_bcast_row_init for a broadcast of two rows from one load into Dest
-        // tiles that follow one another (conv2d_sweep.hpp).
+        // LLK direct: the unpack thread's half of mm_tilize_in0_bcast_row_init, by its LLK-API name. That call also
+        // sets the one-row broadcast up on the math thread, and mm_tilize_in0_bcast_rows_init takes no buffer.
         UNPACK((llk_unpack_matmul_tilize_in0_bcast_row_init(dfb::cb_bias)));
         mm_tilize_in0_block_init();
-        MATH((_llk_math_matmul_reuse_bcast_rows_init_<DST_ACCUM_MODE>()));
+        mm_tilize_in0_bcast_rows_init();
 #elif defined(CONV2D_HAS_BIAS)
         mm_tilize_in0_bcast_row_init(dfb::cb_band, dfb::cb_weight, dfb::cb_bias);
 #endif
@@ -645,9 +645,7 @@ void kernel_main() {
         // The bias rows of the strip's two channel tiles in one load of SrcB, the first channel tile's in row 0: the
         // sweep's math half copies each down the 32 rows of its accumulators, an exact copy onto which the products
         // add. The window's unpacker reads the bias in between, and the product's set-up stays as it is.
-        // LLK direct, missing: mm_tilize_in0_bcast_row for two rows of two tiles in one load.
-        UNPACK((llk_unpack_matmul_tilize_in0_load_bcast_rows(
-            dfb::cb_bias, strip * conv2d_sweep::kCols, strip * conv2d_sweep::kCols + 1)));
+        mm_tilize_in0_bcast_rows(dfb::cb_bias, strip * conv2d_sweep::kCols, strip * conv2d_sweep::kCols + 1);
         mm_tilize_in0_bcast_row_end(dfb::cb_band);
         // The pass's rows of the band: the unpacker's instruction stream waits for them (this thread reads nothing of
         // the band itself), so the bias rows are loaded while they land.
@@ -688,8 +686,8 @@ void kernel_main() {
         }
 #endif
 #ifdef TRISC_MATH
-        // LLK direct, missing: mm_tilize_in0_math for a product at the Dest tile the one before it left the address
-        // at, and mm_tilize_in0_bcast_row for the rows of one load (conv2d_sweep.hpp).
+        // LLK direct (conv2d_sweep.hpp): the sweep's products take the data format given here, where
+        // mm_tilize_in0_math_next takes it from dataflow buffers.
         conv2d_sweep::pass<block_rows>(
             pass.rows, K_t, static_cast<DataFormat>(unpack_dst_format[static_cast<uint32_t>(dfb::cb_weight)]));
 #endif

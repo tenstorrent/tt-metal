@@ -33,6 +33,7 @@
 #include <cstdint>
 
 #include "api/compute/common.h"
+#include "api/compute/experimental/matmul_tilize_in0.h"
 #include "api/compute/experimental/wait_drained.h"
 #include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
@@ -244,7 +245,7 @@ void kernel_main() {
 #endif
             }
 #ifdef TRISC_UNPACK
-            _llk_unpack_matmul_tilize_in0_bcast_row_done_();
+            mm_tilize_in0_bcast_row_end();
             if constexpr (columns::stride == 1) {
                 // The band, whole: every stick the window tiles read.
                 columns::wait_band(store, nonce);

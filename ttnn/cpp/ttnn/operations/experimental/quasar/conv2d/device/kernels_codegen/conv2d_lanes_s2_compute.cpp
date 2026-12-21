@@ -181,7 +181,7 @@ void kernel_main() {
 #ifdef TRISC_MATH
     _llk_math_matmul_reuse_init_<MATH_FIDELITY>(format, format);
     mm_tilize_in0_block_init();
-    _llk_math_matmul_reuse_bcast_rows_init_<DST_ACCUM_MODE>();
+    mm_tilize_in0_bcast_rows_init();
 #endif
 #ifdef TRISC_PACK
     const LocalTensorAccessor<uint32_t> output_tensor(tensor::output);
@@ -258,7 +258,7 @@ void kernel_main() {
             ckernel::trisc::BFD_ID_UNP1_ALT,
             lanes::tile_at(stream, lanes::bias_slot(pass_u), j0 + kLead),
             lanes::tile_at(stream, lanes::bias_slot(pass_u), j0 + (kLead ^ 1)));
-        _llk_unpack_matmul_tilize_in0_bcast_row_done_();
+        mm_tilize_in0_bcast_row_end();
         // Tile-row i's first tile column, in tile widths from the band's start.
         uint32_t at[lanes_walk::kMostRows];
         for (uint32_t i = 0; i < pass_rows; ++i) {

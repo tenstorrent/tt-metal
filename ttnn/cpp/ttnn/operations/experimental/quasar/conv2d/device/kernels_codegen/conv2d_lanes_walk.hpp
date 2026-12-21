@@ -348,26 +348,26 @@ static_assert(
 // lead, other, other, lead, ..., and a pass's tiles are the first of them.
 ALWI void sweep_bias_tiles(uint32_t products) {
     static_assert(kCols == 2 && kMostRows == 4 && kHalfRows == 3, "the tiles' rows are written out for these shapes");
-    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 0>();
-    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 1>();
+    mm_tilize_in0_bcast_rows_tile<0>();
+    mm_tilize_in0_bcast_rows_tile<1>();
     if (products == 1 * kCols) {
         return;
     }
-    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 1>();
-    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 0>();
+    mm_tilize_in0_bcast_rows_tile<1>();
+    mm_tilize_in0_bcast_rows_tile<0>();
     if (products == 2 * kCols) {
         return;
     }
-    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 0>();
-    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 1>();
+    mm_tilize_in0_bcast_rows_tile<0>();
+    mm_tilize_in0_bcast_rows_tile<1>();
     if (products == kHalfRows * kCols) {
         return;
     }
-    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 1>();
+    mm_tilize_in0_bcast_rows_tile<1>();
     if (products == kHalfRows * kCols + 1) {
         return;
     }
-    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 0>();
+    mm_tilize_in0_bcast_rows_tile<0>();
 }
 
 // The products of a sweep of `rows` tile-rows (and with `one` the one accumulator of the tile-row after them): a

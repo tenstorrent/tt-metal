@@ -32,6 +32,7 @@
 #include <cstdint>
 
 #include "api/compute/common.h"
+#include "api/compute/experimental/matmul_tilize_in0.h"
 #ifdef TRISC_MATH
 #include "experimental/llk_math_matmul_reuse.h"
 #endif
@@ -288,21 +289,21 @@ ALWI void loads(
 // tiles. Then of every K tile one product for each accumulator, in the same order: a tile-row's first product
 // releases the weight (the math thread goes on to the other bank's tile), its second the input; the K tile's last
 // releases both and takes the Dest address back to the first accumulator.
-// LLK direct: no compute-API call copies a row into the Dest tile the one before it left the address at, or runs a
-// product there.
+// LLK direct: the products take the data format that the kernel holds, where mm_tilize_in0_math_next takes it from
+// dataflow buffers.
 template <uint32_t products>
 ALWI void pass_of(uint32_t k_tiles, DataFormat format) {
     static_assert(products >= 1 && products <= kMostRows * kCols, "a sweep's accumulators: half of DEST at most");
-    _llk_math_matmul_reuse_bcast_rows_start_<DST_ACCUM_MODE>();
+    mm_tilize_in0_bcast_rows_start();
 #pragma GCC unroll 8
     for (uint32_t q = 0; q < products; ++q) {
         if (channel_of(q) == 0) {
-            _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 0>();
+            mm_tilize_in0_bcast_rows_tile<0>();
         } else {
-            _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 1>();
+            mm_tilize_in0_bcast_rows_tile<1>();
         }
     }
-    _llk_math_matmul_reuse_bcast_rows_done_<DST_ACCUM_MODE>();
+    mm_tilize_in0_bcast_rows_done();
     for (uint32_t k = 0; k < k_tiles; ++k) {
 #pragma GCC unroll 8
         for (uint32_t q = 0; q < products; ++q) {

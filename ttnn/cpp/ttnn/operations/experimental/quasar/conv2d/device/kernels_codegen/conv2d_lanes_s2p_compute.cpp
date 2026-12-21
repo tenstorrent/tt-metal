@@ -403,7 +403,7 @@ void kernel_main() {
 #ifdef TRISC_MATH
         _llk_math_matmul_reuse_init_<MATH_FIDELITY>(format, format);
         mm_tilize_in0_block_init();
-        _llk_math_matmul_reuse_bcast_rows_init_<DST_ACCUM_MODE>();
+        mm_tilize_in0_bcast_rows_init();
 #endif
 #ifdef TRISC_PACK
         // The packer on the staging: a DEST tile at a time, untilized at its tile column.
@@ -444,7 +444,7 @@ void kernel_main() {
                         ckernel::trisc::BFD_ID_UNP1_ALT,
                         lanes::tile_at(stream, lanes::bias_slot(u), j0 + lead),
                         lanes::tile_at(stream, lanes::bias_slot(u), j0 + (lead ^ 1)));
-                    _llk_unpack_matmul_tilize_in0_bcast_row_done_();
+                    mm_tilize_in0_bcast_row_end();
                     {
                         const auto await_weights = [&](uint32_t k) __attribute__((always_inline)) {
                             await(lanes::part_slot(u, k));

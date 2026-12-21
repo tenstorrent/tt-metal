@@ -56,11 +56,11 @@
 // chain, from the rows that the math thread copies out of SrcB: nothing is being summed or packed then.
 //
 // LLK direct, each for the lack of a compute-API call that works on a region of L1 without a dataflow buffer: the
-// formats and buffer descriptors of both unpackers and the packer, the product's set-up, the bias broadcast, the
-// loads, the packs. (compute_kernel_hw_startup, mm_tilize_in0_init, mm_tilize_in0_bcast_row*, pack_init and pack_tile
-// take dataflow buffers.) And with the tile chain: its hand-overs (tile_regs_acquire, tile_regs_commit,
-// tile_regs_wait and tile_regs_release hand a section over) and the fourth thread's row broadcast (the compute API
-// has no call for that thread but SfpuOp's, on dataflow buffers).
+// formats and buffer descriptors of both unpackers and the packer, the product's set-up, the loads of the bias rows
+// and of the products' tiles, the packs. (compute_kernel_hw_startup, mm_tilize_in0_init, mm_tilize_in0_bcast_rows,
+// pack_init and pack_tile take dataflow buffers.) And with the tile chain: its hand-overs (tile_regs_acquire,
+// tile_regs_commit, tile_regs_wait and tile_regs_release hand a section over) and the fourth thread's row broadcast
+// (the compute API has no call for that thread but SfpuOp's, on dataflow buffers).
 
 #include <cstdint>
 
@@ -270,7 +270,7 @@ void kernel_main() {
         (group_rows + (group_rows == 0 || 2 * tall_groups >= row_groups ? 1 : 0)) * lanes_walk::kCols +
         (spread && half != 0 ? 1 : 0);
     mm_tilize_in0_block_rel_init(block_tiles);
-    _llk_math_matmul_reuse_bcast_rows_init_<DST_ACCUM_MODE>();
+    mm_tilize_in0_bcast_rows_init();
 #endif
 #ifdef TRISC_PACK
     const LocalTensorAccessor<uint32_t> output_tensor(tensor::output);
@@ -389,7 +389,7 @@ void kernel_main() {
                 if (lanes::bias_rows && u != 0) {
                     // The bias rows (conv2d_lanes.hpp): a later group's rows lie packed in the room tile of the slot
                     // before its first K tile, a channel tile's two half rows one behind the other.
-                    // LLK direct: mm_tilize_in0_bcast_row loads a whole tile's first row out of a dataflow buffer.
+                    // LLK direct: mm_tilize_in0_bcast_rows loads the first rows of two tiles of a dataflow buffer.
                     await(lanes::rows_slot(u));
                     _llk_unpack_matmul_tilize_in0_load_packed_bcast_rows_<DST_ACCUM_MODE>(
                         ckernel::trisc::BFD_ID_UNP1_ALT,
@@ -404,7 +404,7 @@ void kernel_main() {
                         lanes::tile_at(stream, lanes::bias_slot(u), j0 + lead),
                         lanes::tile_at(stream, lanes::bias_slot(u), j0 + (lead ^ 1)));
                 }
-                _llk_unpack_matmul_tilize_in0_bcast_row_done_();
+                mm_tilize_in0_bcast_row_end();
             }
 #endif
 #ifdef TRISC_ISOLATE_SFPU
@@ -525,9 +525,9 @@ void kernel_main() {
         if (!tile_chain || pass == 0) {
             // (the bias rows out of SrcB, as the sweep's products copy them, into the block where it lies: every
             // pass's without the tile chain, the first pass's with it)
-            _llk_math_matmul_reuse_bcast_rows_wait_<DST_ACCUM_MODE>();
+            mm_tilize_in0_bcast_rows_wait();
             lanes_walk::sweep_bias_tiles(products);
-            _llk_math_matmul_reuse_bcast_rows_done_at_<DST_ACCUM_MODE>(dest_row);
+            mm_tilize_in0_bcast_rows_done_at(dest_row);
         }
         // The accumulators handed over as their last products are issued: those of every tile-row but the pass's
         // last two; the others are owed at the pass's end.
