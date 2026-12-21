@@ -241,6 +241,19 @@ def attend(d, pool, lat, pos, page_table, ids, kvs, *, scale, split, ckc, sink, 
             sem_q=lay["sem_q"],
             sem_pool=lay["sem_pool"],
             nqsig=NQSIG,
+            # DSV41_RFL_S2IDX=1 (call time; default off): the SDPA cores build their index entries (s2_reader.cpp S2_SIDX)
+            sidx=dict(
+                ratio=ratio,
+                src_off=int(kvs["src_off"]),
+                page_tok=P.PAGE_TOKENS,
+                page_rows=P.PAGE_ROWS,
+                maxp=int(page_table.shape[-1]),
+                ring_base=int(kvs["ring_base"]),
+                pt=page_table,
+                ids=ids if ids is not None else pos,
+            )
+            if os.environ.get("DSV41_RFL_S2IDX", "0") == "1"
+            else None,
         ),
         kc=kc,
     )

@@ -31,6 +31,9 @@ POST = os.environ.get("KFA_QKS_POST", "served")
 N = int(os.environ.get("KFA_N", "20"))
 REPS = int(os.environ.get("KFA_REPS", "7"))
 TIME = os.environ.get("KFA_QKS_TIME", "1") == "1"
+SIDX = (
+    os.environ.get("KFA_QKS_SIDX", "0") == "1"
+)  # rf-lat: a third arm 'sidx' = fused with DSV41_RFL_S2IDX=1 (bits vs stock, time)
 NQ = {4: 4, 6: 6, 8: 4, 12: 6, 16: 4, 24: 6}  # rows per user = k + 1 (B = 4 / 8 / 16, k = 3 / 5)
 KIND = {"w": (0, False), "c2": (2, False), "c1": (1, False), "o2": (2, True), "o1": (1, True)}
 SRC = {0: 0, 2: 128, 1: 192}  # paged_ops.SRC_OFF of the layer 14 (ratio 2) / 20 (ratio 1) sources
@@ -242,8 +245,17 @@ def test_kfa_qks_one():
                             case["cb_bytes"] = KQS.cb_bytes(lay, T, topk, MAXP, post)
                         else:
                             case["layout"] = f"stock ({why})"
+
+                        def sidx(pool):
+                            os.environ["DSV41_RFL_S2IDX"] = "1"
+                            try:
+                                return fused(pool)
+                            finally:
+                                os.environ["DSV41_RFL_S2IDX"] = "0"
+
                         outs = {}
-                        for arm, fn in (("stock", stock), ("fused", fused)):
+                        arms = (("stock", stock), ("fused", fused)) + ((("sidx", sidx),) if SIDX else ())
+                        for arm, fn in arms:
                             pool = up(base_pool.float(), ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT)
                             with _Prefill():
                                 r = fn(pool)
@@ -266,13 +278,22 @@ def test_kfa_qks_one():
                             case["bits"] = ("IDENTICAL" if not bad else f"DIFF {bad}") + (
                                 "" if moved else " (pool unchanged?)"
                             )
+                            if "sidx" in outs:
+                                bad = [
+                                    n
+                                    for n, a, b in zip(("q_rot", "idx", "pool", "out"), outs["stock"], outs["sidx"])
+                                    if not torch.equal(a, b)
+                                ]
+                                case["sidx_bits"] = "IDENTICAL" if not bad else f"DIFF {bad}"
                         if TIME and which == POSS[0] and case["bits"] != "NOT COVERED":
                             pool = up(base_pool.float(), ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT)
                             case["stock_us"] = traced_us(md, lambda: stock(pool))
                             case["fused_us"] = traced_us(md, lambda: fused(pool))
+                            if SIDX:
+                                case["sidx_us"] = traced_us(md, lambda: sidx(pool))
                         res["cases"].append(case)
                         _log(
-                            f"KFA_QKS {tag} bits={case['bits']} stock_us={case.get('stock_us')} fused_us={case.get('fused_us')} layout={json.dumps(case['layout'])}"
+                            f"KFA_QKS {tag} bits={case['bits']} sidx_bits={case.get('sidx_bits')} stock_us={case.get('stock_us')} fused_us={case.get('fused_us')} sidx_us={case.get('sidx_us')} layout={json.dumps(case['layout'])}"
                         )
         _log("KFA_QKS_DONE")
     finally:

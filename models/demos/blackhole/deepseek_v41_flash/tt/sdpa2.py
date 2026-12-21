@@ -286,6 +286,30 @@ def sparse_sdpa_v2(
         ]
         reader_ct = reader_ct + _acc(qks["pos"])
         reader_common = reader_common + [qks["pos"].buffer_address()]
+        sx = qks.get("sidx")
+        if sx is not None:  # DSV41_RFL_S2IDX: the reader builds its index entries (s2_reader.cpp S2_SIDX)
+            qks_def += [
+                ("S2_SIDX", "1"),
+                ("SIDX_RATIO", str(int(sx["ratio"]))),
+                ("SIDX_SRC_OFF", str(int(sx["src_off"]))),
+                ("SIDX_PAGE_TOK", str(int(sx["page_tok"]))),
+                ("SIDX_PAGE_ROWS", str(int(sx["page_rows"]))),
+                ("SIDX_MAXP", str(int(sx["maxp"]))),
+                ("SIDX_PT_B", str(int(sx.get("pt_b", 16384)))),
+                ("SIDX_RB_ADDR", str(len(reader_common))),
+                ("SIDX_PT_CTA", str(len(reader_ct))),
+                ("SIDX_PT_ADDR", str(len(reader_common) + 1)),
+                ("SIDX_PT_CRTA", str(len(reader_common) + 2)),
+            ]
+            reader_ct = reader_ct + _acc(sx["pt"])
+            reader_common = reader_common + [int(sx["ring_base"]), sx["pt"].buffer_address()]
+            qks_def += [
+                ("SIDX_IDS_CTA", str(len(reader_ct))),
+                ("SIDX_IDS_ADDR", str(len(reader_common))),
+                ("SIDX_IDS_CRTA", str(len(reader_common) + 1)),
+            ]
+            reader_ct = reader_ct + _acc(sx["ids"])
+            reader_common = reader_common + [sx["ids"].buffer_address()]
     kc_def, kch_def = [], []
     KCH_SEM0 = G + 4  # (0..G merge, G+1..G+3 qks)
     if kch:
@@ -368,7 +392,11 @@ def sparse_sdpa_v2(
             out=out,
             cores=cores,
             G=G,
-            key=key + (tuple(qks_def), tuple(_acc(qks["pos"]))),
+            key=key
+            + (tuple(qks_def), tuple(_acc(qks["pos"])))
+            + (
+                (tuple(_acc(qks["sidx"]["pt"])), tuple(_acc(qks["sidx"]["ids"]))) if qks.get("sidx") is not None else ()
+            ),
         )
     prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
     prog.custom_program_hash = (0x5C3 << 40) | (hash(key) & ((1 << 40) - 1))

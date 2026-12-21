@@ -114,10 +114,153 @@ void kernel_main() {
     {
         const auto pos_acc = TensorAccessor(pos_args, get_common_arg_val<uint32_t>(QKS_POS_ADDR), QKS_ROWS * 4);
         noc.async_read(pos_acc, pos_cb, QKS_ROWS * 4, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = 0});
+#ifndef S2_SIDX
         DeviceZoneScopedN("S2_QKS_WIDX");
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(QKS_SEM_IDX)), QKS_KVSPLIT);
+#endif
     }
 #endif
+#ifdef S2_SIDX
+    // DSV41_RFL_S2IDX (with S2_QKS): this core builds the entries of the index row it reads (its chunks, and chunk 0
+    // for a KCH helper) from the closed form of the KV step (paged_kv_step_split.cpp section 3: o < nr ring row; else
+    // the compressed entry o - nr through the page table; else the sentinel) instead of waiting for the KV cores' row.
+    // nv is the stock binary search over the same closed form, sentinel = "o >= nr and (o - nr >= cnt or id >= N)":
+    // equal to the stock row's search whenever no selected entry has an unmapped page (the stock reader's own
+    // precondition: sentinels are a contiguous tail). Every core of a row gets the same nv (from pos / ids only). A
+    // core whose page-table span exceeds SIDX_PT_B waits for the stock row instead (entries only; same values).
+    bool sidx_ok = false;
+    uint32_t nv_s = 1;
+    {
+        DeviceZoneScopedN("S2_SIDX");
+        noc.async_read_barrier();  // (pos)
+        constexpr uint32_t NCOMP = topk - QKS_WIN;
+        volatile tt_l1_ptr int32_t* pb = reinterpret_cast<volatile tt_l1_ptr int32_t*>(pos_cb.get_write_ptr());
+        const uint32_t p = pb[tok] >= 0 ? (uint32_t)pb[tok] : 0u;
+        const uint32_t nr = (p + 1 < QKS_WIN) ? (p + 1) : QKS_WIN;
+        uint32_t N = 0, cnt = 0;
+        // scratch: the Q CB (16 x 2048 B, first written by issue_q below on this RISC; K_RM can take remote KCH writes)
+        const uint32_t scr = q_in_cb.get_write_ptr();
+        volatile tt_l1_ptr uint32_t* ids_l1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr);
+        volatile tt_l1_ptr int32_t* pt_l1 = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr + 2048);
+        if constexpr (SIDX_RATIO > 0) {
+            N = (p + 1) / SIDX_RATIO;
+            cnt = N > NCOMP ? NCOMP : N;
+            if (N > NCOMP) {
+                constexpr auto ids_args = TensorAccessorArgs<SIDX_IDS_CTA, SIDX_IDS_CRTA>();
+                const auto ids_acc = TensorAccessor(ids_args, get_common_arg_val<uint32_t>(SIDX_IDS_ADDR), 2048);
+                noc_async_read(ids_acc.get_noc_addr(tok, 0), scr, 2048);
+                noc_async_read_barrier();
+            }
+        }
+        auto ent = [&](uint32_t i) -> uint32_t { return N > NCOMP ? ids_l1[i] : i; };
+        auto sent = [&](uint32_t o) -> bool {
+            if (o < nr) {
+                return false;
+            }
+            if constexpr (SIDX_RATIO == 0) {
+                return true;
+            }
+            const uint32_t i = o - nr;
+            return i >= cnt || ent(i) >= N;
+        };
+        {
+            uint32_t lo = 0, hi = topk;
+            while (lo < hi) {
+                const uint32_t mid = (lo + hi) >> 1;
+                if (sent(mid)) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            nv_s = lo == 0 ? 1 : lo;
+        }
+        // the entry ranges this core reads: its chunks (same split as below) and, for a KCH helper, chunk 0
+        const uint32_t na = (nv_s + k_chunk - 1) / k_chunk;
+        const uint32_t cb_ = na / NSPLIT, ce_ = na % NSPLIT;
+        const uint32_t mc_ = cb_ + (split_g < ce_ ? 1u : 0u);
+        const uint32_t c0_ = split_g * cb_ + (split_g < ce_ ? split_g : ce_);
+        uint32_t ra0 = c0_ * k_chunk, ra1 = (c0_ + mc_) * k_chunk;
+        ra1 = ra1 < topk ? ra1 : topk;
+        uint32_t rb1 = 0;
+#ifdef S2_KCH
+        if (split_g >= 1 && split_g <= Skt) {
+            rb1 = k_chunk < topk ? k_chunk : topk;
+        }
+#endif
+        // page-table span of the compressed entries in those ranges
+        uint32_t pg_lo = 0xFFFFFFFFu, pg_hi = 0;
+        if constexpr (SIDX_RATIO > 0) {
+            for (uint32_t r = 0; r < 2; ++r) {
+                const uint32_t a0 = r == 0 ? ra0 : 0, a1 = r == 0 ? ra1 : rb1;
+                for (uint32_t o = (a0 > nr ? a0 : nr); o < a1; ++o) {
+                    const uint32_t i = o - nr;
+                    if (i >= cnt) {
+                        break;
+                    }
+                    const uint32_t e = ent(i);
+                    if (e < N) {
+                        const uint32_t pg = (e * SIDX_RATIO) / SIDX_PAGE_TOK;
+                        pg_lo = pg < pg_lo ? pg : pg_lo;
+                        pg_hi = pg > pg_hi ? pg : pg_hi;
+                    }
+                }
+            }
+        }
+        uint32_t b0 = 0;
+        bool fits = true;
+        if (pg_lo <= pg_hi) {
+            b0 = (pg_lo * 4) & ~63u;
+            uint32_t b1 = ((pg_hi + 1) * 4 + 63) & ~63u;
+            b1 = b1 < SIDX_MAXP * 4 ? b1 : SIDX_MAXP * 4;
+            fits = b1 - b0 <= SIDX_PT_B;
+            if (fits) {
+                constexpr auto pt_args = TensorAccessorArgs<SIDX_PT_CTA, SIDX_PT_CRTA>();
+                const auto pt_acc = TensorAccessor(pt_args, get_common_arg_val<uint32_t>(SIDX_PT_ADDR), SIDX_MAXP * 4);
+                const uint32_t user = tok / QKS_NQ;
+                noc_async_read(pt_acc.get_noc_addr(user, b0), scr + 2048, b1 - b0);
+                noc_async_read_barrier();
+            }
+        }
+        if (fits) {
+            const uint32_t ring_user = get_common_arg_val<uint32_t>(SIDX_RB_ADDR) + (tok / QKS_NQ) * QKS_RING;
+            for (uint32_t r = 0; r < 2; ++r) {
+                const uint32_t a0 = r == 0 ? ra0 : 0, a1 = r == 0 ? ra1 : rb1;
+                for (uint32_t o = a0; o < a1; ++o) {
+                    uint32_t v = sentinel;
+                    if (o < nr) {
+                        const uint32_t q = p - (nr - 1) + o;
+                        v = ring_user + (q % QKS_RING);
+                    } else if constexpr (SIDX_RATIO > 0) {
+                        const uint32_t i = o - nr;
+                        if (i < cnt) {
+                            const uint32_t e = ent(i);
+                            if (e < N) {
+                                const uint32_t tk = e * SIDX_RATIO;
+                                const int32_t page = pt_l1[(tk / SIDX_PAGE_TOK) - b0 / 4];
+                                if (page >= 0) {
+                                    v = (uint32_t)page * SIDX_PAGE_ROWS + SIDX_SRC_OFF +
+                                        (tk % SIDX_PAGE_TOK) / SIDX_RATIO;
+                                }
+                            }
+                        }
+                    }
+                    idx_ptr[o] = v;
+                }
+            }
+            sidx_ok = true;
+        }
+    }
+    if (!sidx_ok) {
+        {
+            DeviceZoneScopedN("S2_QKS_WIDX");
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(QKS_SEM_IDX)), QKS_KVSPLIT);
+        }
+        noc.async_read(idx, idx_cb, idx_row_bytes, {.page_id = tok}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+    }
+    const uint32_t nv = nv_s;
+#else
     {
         DeviceZoneScopedN("S2_RIDX2");
         noc.async_read(idx, idx_cb, idx_row_bytes, {.page_id = tok}, {.offset_bytes = 0});
@@ -137,6 +280,7 @@ void kernel_main() {
         }
         nv = lo == 0 ? 1 : lo;
     }
+#endif
 #ifdef S2_QKS
     // entries that may be rows written by this program: ring entries [hz_lo, hz_nr) (the ring rows of this user's
     // active rows that fall in the window; other users' rings are disjoint), and every page entry o >= hz_nr when any
