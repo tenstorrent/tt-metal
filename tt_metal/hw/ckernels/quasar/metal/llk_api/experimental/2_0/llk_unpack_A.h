@@ -132,3 +132,13 @@ inline void llk_unpack_A_to_dest(const std::uint32_t l1_tile, const std::uint32_
         "copy: Dest tile exceeds the Dest section");
     _llk_unpack_unary_operand_to_dest_tile_(l1_tile, dst_index);
 }
+
+/**
+ * @brief No-op unpack: one UNPACR_NOP after SrcA is clear. Reads nothing from L1 and writes no Src register or Dest.
+ * It is the unpacker TDMA op Quasar needs between a wait_front and a pop_front on a buffer whose data is not read
+ * (TEN-4746). `bd_base` is that buffer's ring base (debug guard only).
+ */
+inline void llk_unpack_nop(const std::uint32_t bd_base) {
+    _llk_unpack_nop_();
+    ckernel::experimental::llk_detail::tdma_guard_note_base(bd_base);
+}
