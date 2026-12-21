@@ -40,7 +40,11 @@ planner::Formats formats(DataType in_dtype) {
     f.aff_tile = false;
     f.in_bfp8 = in_dtype == DataType::BFLOAT8_B;
     f.in_tile = tt::tt_metal::tile_size(in_dtype);
-    f.in_elem = f32 ? 4 : (f.in_bfp8 ? 0 : 2);
+    if (f32) {
+        f.in_elem = 4;
+    } else {
+        f.in_elem = f.in_bfp8 ? 0 : 2;
+    }
     f.amap_dtype = DataType::BFLOAT16;
     f.amap_tile = planner::BF16_TILE_BYTES;
     f.aff_elem = 2;
