@@ -1119,6 +1119,32 @@
  "ND.1": {
   "determinism_max_abs_diff": 0.0
  },
+ "NP.1": {
+  "kvc_native_cache_growth_r1_1024_full": 0,
+  "kvc_native_cache_growth_r1_1024_partial": 0,
+  "kvc_native_cache_growth_r1_640_full": 0,
+  "kvc_native_cache_growth_r1_640_partial": 0,
+  "kvc_native_cache_growth_r2_1024_full": 0,
+  "kvc_native_cache_growth_r2_1024_partial": 0,
+  "kvc_native_cache_growth_r2_640_full": 0,
+  "kvc_native_cache_growth_r2_640_partial": 0,
+  "kvc_native_mismatch_r1_1024_full": 0.0,
+  "kvc_native_mismatch_r1_1024_partial": 0.0,
+  "kvc_native_mismatch_r1_640_full": 0.0,
+  "kvc_native_mismatch_r1_640_partial": 0.0,
+  "kvc_native_mismatch_r2_1024_full": 0.0,
+  "kvc_native_mismatch_r2_1024_partial": 0.0,
+  "kvc_native_mismatch_r2_640_full": 0.0,
+  "kvc_native_mismatch_r2_640_partial": 0.0,
+  "kvc_native_repeat_r1_1024_full": 0.0,
+  "kvc_native_repeat_r1_1024_partial": 0.0,
+  "kvc_native_repeat_r1_640_full": 0.0,
+  "kvc_native_repeat_r1_640_partial": 0.0,
+  "kvc_native_repeat_r2_1024_full": 0.0,
+  "kvc_native_repeat_r2_1024_partial": 0.0,
+  "kvc_native_repeat_r2_640_full": 0.0,
+  "kvc_native_repeat_r2_640_partial": 0.0
+ },
  "RG.1": {
   "determinism_max_abs_diff": 0.0
  }

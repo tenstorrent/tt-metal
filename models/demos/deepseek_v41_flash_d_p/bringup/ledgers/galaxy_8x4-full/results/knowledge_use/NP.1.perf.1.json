@@ -1,0 +1,98 @@
+{
+ "used": [
+  {
+   "id": "DS41-399",
+   "how": "after bring-in, kept the acceptance suite on the native route in tree (pre_migration/conftest.py defaults TT_PRE_MIGRATION_MODE=native) and put the deleted generic route back test-only (generic/)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-398",
+   "how": "native vs generic host-us comparison and the estimate of the host saving per call in BREADCRUMBS",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "how to give a short-lived worktree a python_env native_migrate accepts (copy this checkout's venv, repoint ttnn-custom.pth / the editable finder / bin shebangs, add py-spy and an apt clang-tidy-20)",
+  "TTPOOL_DEFAULT_SELECTOR=auto makes every run_safe_pytest.sh call of native_migrate a single-card job (the tool passes no --device)",
+  "native_migrate deletes the Python generic route and its in-tree acceptance defaults to source mode: a gate that runs that suite without env needs the native default"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "nothing padded or inflated: the port runs the op's own shapes and kernels (results/NP.1_layer.md, device us equal per case)"
+  }
+ ],
+ "cited_only": [
+  "DS41-595"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "NP.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T13:02:15",
+  "head": "b1b3053db7d",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NP.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NP.1_layer.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/NP.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/kvc/__init__.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/kvc/test_kvc_native_layer.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/conftest.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/ds41_kvc_reference.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/pre_migration/conftest.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/pre_migration/ds41_kv_compressor_generic.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/pre_migration/pm_kvc_reference.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/pre_migration/test_acceptance.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/pre_migration/test_ds41_kv_compressor_host_perf.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/pre_migration/test_ds41_kv_compressor_output_tensor.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/pre_migration/test_golden_cut.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor_perf.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor_precision_baseline.py",
+   "ttnn/cpp/ttnn-nanobind/__init__.cpp",
+   "ttnn/cpp/ttnn/operations/CMakeLists.txt",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/CMakeLists.txt",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/device/ds41_kv_compressor_device_operation.cpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/device/ds41_kv_compressor_device_operation.hpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/device/ds41_kv_compressor_device_operation_types.hpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/device/ds41_kv_compressor_program_factory.cpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/device/ds41_kv_compressor_program_factory.hpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/device/kernels/ds41_gather.hpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/device/kernels/ds41_kv_compressor_args.hpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/device/kernels/ds41_kv_compressor_compute.cpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/device/kernels/ds41_kv_compressor_reader.cpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/device/kernels/ds41_kv_compressor_writer.cpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/device/kernels/ds41_records.hpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/ds41_kv_compressor.cpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/ds41_kv_compressor.hpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/ds41_kv_compressor_nanobind.cpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/ds41_kv_compressor_nanobind.hpp",
+   "ttnn/cpp/ttnn/operations/ds41_kv_compressor/sources.cmake",
+   "ttnn/ttnn/operations/ds41_kv_compressor/__init__.py",
+   "ttnn/ttnn/operations/ds41_kv_compressor/changelog.md",
+   "ttnn/ttnn/operations/ds41_kv_compressor/ds41_kv_compressor.py",
+   "ttnn/ttnn/operations/ds41_kv_compressor/generic/__init__.py",
+   "ttnn/ttnn/operations/ds41_kv_compressor/generic/ds41_kv_compressor_generic.py",
+   "ttnn/ttnn/operations/ds41_kv_compressor/generic/ds41_kv_compressor_program_descriptor.py",
+   "ttnn/ttnn/operations/ds41_kv_compressor/generic/kernels/ds41_gather.hpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/generic/kernels/ds41_kv_compressor_compute.cpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/generic/kernels/ds41_kv_compressor_reader.cpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/generic/kernels/ds41_kv_compressor_writer.cpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/generic/kernels/ds41_records.hpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/golden/FUSED_COMPRESSOR_SPEC.md",
+   "ttnn/ttnn/operations/ds41_kv_compressor/golden/ds41_kv_compressor.txt",
+   "ttnn/ttnn/operations/ds41_kv_compressor/op_design.md"
+  ]
+ }
+}

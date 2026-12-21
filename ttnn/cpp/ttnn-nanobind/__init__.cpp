@@ -92,6 +92,7 @@
 #include "ttnn/operations/block_gather/block_gather_nanobind.hpp"
 #include "ttnn/operations/block_keys/block_keys_nanobind.hpp"
 #include "ttnn/operations/block_max_bf16/block_max_bf16_nanobind.hpp"
+#include "ttnn/operations/ds41_kv_compressor/ds41_kv_compressor_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -260,6 +261,9 @@ void py_module(nb::module_& mod) {
 
     auto m_block_max_bf16 = mod.def_submodule("block_max_bf16", "block_max_bf16 operation");
     block_max_bf16::bind_block_max_bf16_operation(m_block_max_bf16);
+
+    auto m_ds41_kv_compressor = mod.def_submodule("ds41_kv_compressor", "ds41_kv_compressor operation");
+    ds41_kv_compressor::bind_ds41_kv_compressor_operation(m_ds41_kv_compressor);
 }
 }  // namespace ttnn::operations
 

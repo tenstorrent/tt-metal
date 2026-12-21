@@ -1,0 +1,261 @@
+{
+ "metrics": {
+  "kvc_native_cache_growth_r1_1024_full": {
+   "t": "2026-12-21T12:57:00",
+   "value": 0
+  },
+  "kvc_native_cache_growth_r1_1024_partial": {
+   "t": "2026-12-21T12:57:03",
+   "value": 0
+  },
+  "kvc_native_cache_growth_r1_640_full": {
+   "t": "2026-12-21T12:56:45",
+   "value": 0
+  },
+  "kvc_native_cache_growth_r1_640_partial": {
+   "t": "2026-12-21T12:56:47",
+   "value": 0
+  },
+  "kvc_native_cache_growth_r2_1024_full": {
+   "t": "2026-12-21T12:56:52",
+   "value": 0
+  },
+  "kvc_native_cache_growth_r2_1024_partial": {
+   "t": "2026-12-21T12:56:57",
+   "value": 0
+  },
+  "kvc_native_cache_growth_r2_640_full": {
+   "t": "2026-12-21T12:56:37",
+   "value": 0
+  },
+  "kvc_native_cache_growth_r2_640_partial": {
+   "t": "2026-12-21T12:56:40",
+   "value": 0
+  },
+  "kvc_native_device_us_generic_r1_1024_full": {
+   "t": "2026-12-21T12:57:00",
+   "value": 22.94
+  },
+  "kvc_native_device_us_generic_r1_1024_partial": {
+   "t": "2026-12-21T12:57:03",
+   "value": 22.95
+  },
+  "kvc_native_device_us_generic_r1_640_full": {
+   "t": "2026-12-21T12:56:45",
+   "value": 13.99
+  },
+  "kvc_native_device_us_generic_r1_640_partial": {
+   "t": "2026-12-21T12:56:47",
+   "value": 14.01
+  },
+  "kvc_native_device_us_generic_r2_1024_full": {
+   "t": "2026-12-21T12:56:52",
+   "value": 30.31
+  },
+  "kvc_native_device_us_generic_r2_1024_partial": {
+   "t": "2026-12-21T12:56:57",
+   "value": 30.29
+  },
+  "kvc_native_device_us_generic_r2_640_full": {
+   "t": "2026-12-21T12:56:37",
+   "value": 17.79
+  },
+  "kvc_native_device_us_generic_r2_640_partial": {
+   "t": "2026-12-21T12:56:40",
+   "value": 17.63
+  },
+  "kvc_native_device_us_native_r1_1024_full": {
+   "t": "2026-12-21T12:57:00",
+   "value": 22.94
+  },
+  "kvc_native_device_us_native_r1_1024_partial": {
+   "t": "2026-12-21T12:57:03",
+   "value": 22.91
+  },
+  "kvc_native_device_us_native_r1_640_full": {
+   "t": "2026-12-21T12:56:45",
+   "value": 13.99
+  },
+  "kvc_native_device_us_native_r1_640_partial": {
+   "t": "2026-12-21T12:56:47",
+   "value": 13.99
+  },
+  "kvc_native_device_us_native_r2_1024_full": {
+   "t": "2026-12-21T12:56:52",
+   "value": 30.37
+  },
+  "kvc_native_device_us_native_r2_1024_partial": {
+   "t": "2026-12-21T12:56:57",
+   "value": 30.22
+  },
+  "kvc_native_device_us_native_r2_640_full": {
+   "t": "2026-12-21T12:56:37",
+   "value": 17.7
+  },
+  "kvc_native_device_us_native_r2_640_partial": {
+   "t": "2026-12-21T12:56:40",
+   "value": 17.63
+  },
+  "kvc_native_host_us_generic_r1_1024_full": {
+   "t": "2026-12-21T12:57:00",
+   "value": 2136.6
+  },
+  "kvc_native_host_us_generic_r1_1024_partial": {
+   "t": "2026-12-21T12:57:03",
+   "value": 2233.2
+  },
+  "kvc_native_host_us_generic_r1_640_full": {
+   "t": "2026-12-21T12:56:45",
+   "value": 1511.7
+  },
+  "kvc_native_host_us_generic_r1_640_partial": {
+   "t": "2026-12-21T12:56:47",
+   "value": 1476.9
+  },
+  "kvc_native_host_us_generic_r2_1024_full": {
+   "t": "2026-12-21T12:56:52",
+   "value": 2184.6
+  },
+  "kvc_native_host_us_generic_r2_1024_partial": {
+   "t": "2026-12-21T12:56:57",
+   "value": 2146.8
+  },
+  "kvc_native_host_us_generic_r2_640_full": {
+   "t": "2026-12-21T12:56:37",
+   "value": 1467.5
+  },
+  "kvc_native_host_us_generic_r2_640_partial": {
+   "t": "2026-12-21T12:56:40",
+   "value": 1452.8
+  },
+  "kvc_native_host_us_native_direct_r1_1024_full": {
+   "t": "2026-12-21T12:57:00",
+   "value": 30.6
+  },
+  "kvc_native_host_us_native_direct_r1_1024_partial": {
+   "t": "2026-12-21T12:57:03",
+   "value": 30.8
+  },
+  "kvc_native_host_us_native_direct_r1_640_full": {
+   "t": "2026-12-21T12:56:45",
+   "value": 30.8
+  },
+  "kvc_native_host_us_native_direct_r1_640_partial": {
+   "t": "2026-12-21T12:56:47",
+   "value": 30.7
+  },
+  "kvc_native_host_us_native_direct_r2_1024_full": {
+   "t": "2026-12-21T12:56:52",
+   "value": 30.7
+  },
+  "kvc_native_host_us_native_direct_r2_1024_partial": {
+   "t": "2026-12-21T12:56:57",
+   "value": 30.7
+  },
+  "kvc_native_host_us_native_direct_r2_640_full": {
+   "t": "2026-12-21T12:56:37",
+   "value": 30.3
+  },
+  "kvc_native_host_us_native_direct_r2_640_partial": {
+   "t": "2026-12-21T12:56:40",
+   "value": 30.4
+  },
+  "kvc_native_host_us_native_r1_1024_full": {
+   "t": "2026-12-21T12:57:00",
+   "value": 32.3
+  },
+  "kvc_native_host_us_native_r1_1024_partial": {
+   "t": "2026-12-21T12:57:03",
+   "value": 32.5
+  },
+  "kvc_native_host_us_native_r1_640_full": {
+   "t": "2026-12-21T12:56:45",
+   "value": 31.8
+  },
+  "kvc_native_host_us_native_r1_640_partial": {
+   "t": "2026-12-21T12:56:47",
+   "value": 31.9
+  },
+  "kvc_native_host_us_native_r2_1024_full": {
+   "t": "2026-12-21T12:56:52",
+   "value": 32.1
+  },
+  "kvc_native_host_us_native_r2_1024_partial": {
+   "t": "2026-12-21T12:56:57",
+   "value": 32.4
+  },
+  "kvc_native_host_us_native_r2_640_full": {
+   "t": "2026-12-21T12:56:37",
+   "value": 32.0
+  },
+  "kvc_native_host_us_native_r2_640_partial": {
+   "t": "2026-12-21T12:56:40",
+   "value": 31.6
+  },
+  "kvc_native_mismatch_r1_1024_full": {
+   "t": "2026-12-21T12:57:00",
+   "value": 0.0
+  },
+  "kvc_native_mismatch_r1_1024_partial": {
+   "t": "2026-12-21T12:57:03",
+   "value": 0.0
+  },
+  "kvc_native_mismatch_r1_640_full": {
+   "t": "2026-12-21T12:56:45",
+   "value": 0.0
+  },
+  "kvc_native_mismatch_r1_640_partial": {
+   "t": "2026-12-21T12:56:47",
+   "value": 0.0
+  },
+  "kvc_native_mismatch_r2_1024_full": {
+   "t": "2026-12-21T12:56:52",
+   "value": 0.0
+  },
+  "kvc_native_mismatch_r2_1024_partial": {
+   "t": "2026-12-21T12:56:57",
+   "value": 0.0
+  },
+  "kvc_native_mismatch_r2_640_full": {
+   "t": "2026-12-21T12:56:37",
+   "value": 0.0
+  },
+  "kvc_native_mismatch_r2_640_partial": {
+   "t": "2026-12-21T12:56:40",
+   "value": 0.0
+  },
+  "kvc_native_repeat_r1_1024_full": {
+   "t": "2026-12-21T12:57:00",
+   "value": 0.0
+  },
+  "kvc_native_repeat_r1_1024_partial": {
+   "t": "2026-12-21T12:57:03",
+   "value": 0.0
+  },
+  "kvc_native_repeat_r1_640_full": {
+   "t": "2026-12-21T12:56:45",
+   "value": 0.0
+  },
+  "kvc_native_repeat_r1_640_partial": {
+   "t": "2026-12-21T12:56:47",
+   "value": 0.0
+  },
+  "kvc_native_repeat_r2_1024_full": {
+   "t": "2026-12-21T12:56:52",
+   "value": 0.0
+  },
+  "kvc_native_repeat_r2_1024_partial": {
+   "t": "2026-12-21T12:56:57",
+   "value": 0.0
+  },
+  "kvc_native_repeat_r2_640_full": {
+   "t": "2026-12-21T12:56:37",
+   "value": 0.0
+  },
+  "kvc_native_repeat_r2_640_partial": {
+   "t": "2026-12-21T12:56:40",
+   "value": 0.0
+  }
+ },
+ "task": "NP.1"
+}

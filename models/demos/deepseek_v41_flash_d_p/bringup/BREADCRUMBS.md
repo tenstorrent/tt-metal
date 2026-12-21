@@ -1278,3 +1278,49 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
 - Probe test_kc1_model_probe.py: KC1_EXPECT_ENGINE asserts that the engine ran and, under bfp4_rows, that records were
   copied. Measured: all 5 cells run, deterministic, 0 builds; 4x2k@1M: engine 4, copies 96 (results/RG.1_report.md).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate RG.1 --spec $BRINGUP_SPEC --check`.
+
+## NP.1 (perf, attempt 1, 2026-12-21): the fused KV compressor op (f5bc86643e3) ported to a native C++ TTNN op
+- Expected saving (written before the port; perf_guide section 3, DS41-398 / NC.5-NC.7): device 0 (the same three
+  kernels, the same cores and runtime args). Host: the Python route validates, allocates two outputs and builds a
+  ProgramDescriptor (6 CBs, 3 kernels, per-core args over up to 128 cores) every call, then generic_op hashes it;
+  estimate ~150-400 us a warm call -> ~30-60 us native, i.e. ~0.1-0.35 ms a call x 4 sources a chunk (layers 2 / 8 /
+  14 / 20 under DECODER_SKIP=decode, one call a source on each chip's rows) = ~0.4-1.4 ms host a chunk once KC.1
+  integrates the op. Today 0 a chunk: no model code calls the op yet.
+- Source: `git checkout f5bc86643e3 -- <its 17 files, _op_contract.py already identical here>` in a throwaway worktree
+  /scratch/dnijemcevic/native/kvc/tt-metal (branch native/kvc_port at HEAD b1b3053db7d + one commit of the op files;
+  python_env copied from this checkout with its .pth / editable finder repointed; submodules via
+  `git -c protocol.file.allow=always submodule update --init --recursive`). Worktree, its branches and venv removed
+  at the end.
+- Port: `native-migrate init --op ds41_kv_compressor --checkout <wt>` (golden = the op's unit test folder; no
+  --unit-test-dir) + `run`, env TTPOOL_DEFAULT_SELECTOR=auto (every device run of the tool is a single-card
+  `run_safe_pytest.sh` job, owner's yes; resident was stopped), BRINGUP_SPEC exported. Run 1: 5 rounds, not_ported on
+  clang-tidy only: the pip clang-tidy wheel (20.1.0; PyPI has no 20.1.8) cannot read the build's PCH (DS41-595).
+  Fixed with the apt clang-tidy-20 20.1.8 (`apt-get download` + `dpkg -x`) in the venv; resumed with
+  `--budget repair_rounds=7`: round 6 green, final perf + golden pass, ported (30.3 min, $19.76 in all).
+  Golden device time port/source 0.994-1.004; tool host steady 780 -> 52 us (r2_1024, one card).
+- Brought in: `git diff --binary b1b3053db7d <port head> | git apply` (36 files, no conflicts) +
+  `cmake --build build --target install`. On top: (1) ttnn/ttnn/operations/ds41_kv_compressor/generic/: the pre-port
+  program descriptor and kernels byte for byte + the pre-port entry body as `ds41_kv_compressor_generic` (test only);
+  (2) pre_migration/ds41_kv_compressor_generic.py: the host-perf test's frozen route, pointing at generic/;
+  (3) pre_migration/conftest.py defaults TT_PRE_MIGRATION_MODE=native, ENTRY=ttnn:ds41_kv_compressor (the gate's
+  acceptance ran mode=source on the C++ op: 9 fail, "one generic_op dispatch per call, got 0", DS41-595, DS41-399).
+- Kernels: the port changed them (no compute change): named compile-time / runtime arg indices
+  (device/kernels/ds41_kv_compressor_args.hpp) and the values every core shares (buffer addresses, valid, eps) read as
+  common runtime args, so a program-cache hit rewrites them once (dispatch rtargs 7680 -> 2444 B a call at r2_1024).
+- Entry: ttnn.operations.ds41_kv_compressor.ds41_kv_compressor IS ttnn.ds41_kv_compressor (the C++ op; same args, returns
+  (latent, records); new optional `output_tensors=[latent, records]` for KC.1's preallocated buffers).
+- No Setting: the allowed paths exclude tt/settings.py (as NC.1-NC.7) and no model code calls the op yet; the Python
+  route stays reachable for tests only (generic/). No probe record: NP.1 is `ab_mode: none` (F304: not a perf pick;
+  the gate's op test measures on / off).
+- Gate test tests/kvc/test_kvc_native_layer.py (BATCH_SHARED, BATCH_LAYERS none; held 8x4, 0 model loads, 58 s):
+  8 cases (ratio 2 / 1, rows 640 / 1024, valid full / partial, then another valid), every chip its own data.
+  mismatch / repeat / cache growth 0 everywhere. Host a warm call native 31.6-32.5 us vs generic 1453-2233 us (the
+  Python descriptor over 32 chips); native_direct 30.3-30.8. Device equal (r2_640 17.7, r1_640 14.0, r2_1024 30.3,
+  r1_1024 22.9 us). Saving at 4 calls a chunk once KC.1 integrates: ~5.7 ms (5120) / ~8.5 ms (8192) host a chunk,
+  device 0 (expected 0.4-1.4 ms: the Python route was 5-7x costlier on the mesh than estimated). results/NP.1_layer.md.
+- Cores (rule 18): unchanged, no matmul: one unit (8 tokens) a core over the device's compute grid, as the Python
+  descriptor (640 rows: 80 cores; 1024 rows: 120 cores, 8 with two units).
+- Rule 20, per-chunk values: valid (and eps) are common runtime args rewritten on a cache hit (0 growth with a new
+  valid in the test); addresses likewise. The program key is (ratio, rows, specs, fidelity). Nothing on the host.
+- Not run: orchestrator measure (ab_mode none), any model load, fork regression suites (owner: op level only).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate NP.1 --spec $BRINGUP_SPEC --check`.
