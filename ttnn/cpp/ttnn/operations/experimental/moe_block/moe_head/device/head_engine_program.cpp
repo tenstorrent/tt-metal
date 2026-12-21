@@ -386,15 +386,13 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     append_accessor(w_accessor_args, buffers[SOURCE_W]);
     append_accessor(y_accessor_args, buffers[SOURCE_Y]);
     const auto shard_order = shard_order_args();
-    // the gather's ports (NoC) to tell once my own-shard x is loaded, their counter, my X-loaded semaphore id, the
-    // "router done" word
+    // The gather ports, their X-loaded counter and the router-done word.
     const Arg router_done = sizing.router_overlay ? zone_free + kRouterDoneWord : Arg(0u);
     Args tail = {u32(model.chip(coord).ports.size()), x_loaded};
     for (const auto& [direction, link, port] : model.chip(coord).ports) {
         tail.push_back(u32(model.virtual_core(port).x));
         tail.push_back(u32(model.virtual_core(port).y));
     }
-    tail.push_back(kXLoadedSemaphore);
     tail.push_back(router_done);
     const auto family_table = sizing.family_table();
     const auto logits_destinations = engine_destinations();
@@ -569,6 +567,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kRouterDoneCredit, sizing.router_overlay},
         {names::kRouterOutDeferred, sizing.router_out_deferred},
         {names::kRouterXSentFlagId, kRouterXSentFlag},
+        {names::kXLoadedFlagId, kXLoadedFlag},
         {names::kRouterKChunkTiles, sizing.router_k_chunk_tiles},
         {names::kXReadLocalFlagId, kXReadLocalFlag},
         {names::kRouterAccessorOffset, router_accessor_offset},
