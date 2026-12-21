@@ -28,7 +28,7 @@ sfpi_inline sfpi::vInt sfpu_binary_magnitude_bits(const sfpi::vFloat x) {
  *
  * @note DIV special cases (IEEE 754 for NaN and inf; zero results are always +0):
  *   - ±0 / ±0, ±inf / ±inf and any NaN operand -> NaN
- *   - x / ±0 -> ±inf, sign of x XOR sign of the divisor
+ *   - x / ±0 and ±inf / x -> ±inf, sign of x XOR sign of the divisor
  *   - x / x -> 1.0 for finite nonzero x (forced exact, regardless of reciprocal rounding)
  *   - x / ±inf and ±0 / x -> +0, as in0 * recip(in1) gives (IEEE gives -0 for opposite signs)
  *
@@ -85,7 +85,9 @@ inline void calculate_sfpu_binary(
                 const sfpi::vInt mag0 = sfpu_binary_magnitude_bits(in0);
                 const sfpi::vInt mag1 = sfpu_binary_magnitude_bits(in1);
 
-                v_if(mag1 == 0) {
+                // The reciprocal flushes to ±0 for |in1| >= 2**126, so route an inf dividend here
+                // rather than let inf * recip(in1) become NaN.
+                v_if(mag1 == 0 || mag0 == inf_bits) {
                     const sfpi::vInt sign = sfpi::as<sfpi::vInt>(in0) ^ sfpi::as<sfpi::vInt>(in1);
                     result = sfpi::copysgn(
                         sfpi::vFloat(std::numeric_limits<float>::infinity()), sfpi::as<sfpi::vFloat>(sign));

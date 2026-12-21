@@ -361,6 +361,8 @@ def test_eltwise_binary_sfpu_int_quasar(
 # Crafted lanes in face 0 exercising the div special-case branches.
 _INF = float("inf")
 _NAN = float("nan")
+# Past the 2**126 where the reciprocal flushes to zero; clamped to the Float16 maximum.
+_HUGE = 2.0**127
 _DIV_SPECIAL_CASE_LANES = [
     (0, 0.0, 0.0, "nan"),
     (1, 1.5, 0.0, "pos_inf"),
@@ -380,12 +382,20 @@ _DIV_SPECIAL_CASE_LANES = [
     (15, -1.5, -0.0, "pos_inf"),
     (16, 1.5, _INF, "zero"),
     (17, -1.5, -_INF, "zero"),
-    # Only these lanes reach the inf-dividend term of the inf/inf check, and the sign-set
-    # NaN relies on the magnitude mask; bit-identical NaN takes the x/x shortcut first.
+    # An inf dividend with a finite or zero divisor must not trip (mag0 & mag1) >= inf_bits.
     (18, _INF, 1.5, "pos_inf"),
     (19, _INF, 0.0, "pos_inf"),
+    # A sign-set or bit-identical NaN must still end up NaN after the shortcuts.
     (20, math.copysign(_NAN, -1.0), 0.0, "nan"),
     (21, _NAN, _NAN, "nan"),
+    # An inf dividend over a divisor whose reciprocal flushes to zero must not become inf * 0.
+    (22, _INF, _HUGE, "pos_inf"),
+    (23, -_INF, _HUGE, "neg_inf"),
+    # Opposite-sign zero quotients, where IEEE gives -0.
+    (24, -1.5, _INF, "zero"),
+    (25, 1.5, -_INF, "zero"),
+    (26, 0.0, -1.5, "zero"),
+    (27, -0.0, 1.5, "zero"),
 ]
 
 
@@ -414,6 +424,8 @@ def _prepare_float_inputs(src_A, data_format, src0_idx, src1_idx, mathop):
         scaled = (sign * abs_scaled).to(torch_format)
         flat = scaled.flatten()
         for lane, dividend, divisor, _ in _DIV_SPECIAL_CASE_LANES:
+            if divisor == _HUGE:
+                divisor = min(divisor, torch.finfo(torch_format).max)
             flat[src0_idx * MAX_TILE_ELEMENTS + lane] = dividend
             flat[src1_idx * MAX_TILE_ELEMENTS + lane] = divisor
         return flat.reshape(scaled.shape)
@@ -445,7 +457,7 @@ _DIV_SPECIAL_CASE_CHECKS = {
     "nan": lambda v: v != v,
     "pos_inf": lambda v: v == _INF,
     "neg_inf": lambda v: v == -_INF,
-    # The zero lanes are +0 under IEEE as well, so the sign is checked too.
+    # Every zero quotient is +0, IEEE's -0 for opposite signs included: SFPMUL adds +0.0.
     "zero": lambda v: v == 0.0 and math.copysign(1.0, v) > 0,
     # The x/x branch forces an exact 1.0 regardless of reciprocal rounding.
     "one": lambda v: v == 1.0,
@@ -453,7 +465,7 @@ _DIV_SPECIAL_CASE_CHECKS = {
 
 
 def _check_div_special_cases(res_tensor):
-    """Check each IEEE special-case lane exactly."""
+    """Check each special-case lane exactly, including the sign of a zero."""
     for lane, dividend, divisor, kind in _DIV_SPECIAL_CASE_LANES:
         actual = res_tensor[lane].item()
         assert _DIV_SPECIAL_CASE_CHECKS[kind](
