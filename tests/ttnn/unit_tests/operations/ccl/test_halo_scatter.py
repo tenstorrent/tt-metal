@@ -77,3 +77,21 @@ def test_halo_scatter(device, input_shape, pH, pW, dtype, torch_dtype, border_on
             cache_entries = device.num_program_cache_entries()
         else:
             assert device.num_program_cache_entries() == cache_entries
+
+
+def test_halo_scatter_compact_buffer_moves_to_l1(device):
+    # The program is specialized to the compact buffer's memory, so moving it from DRAM to L1 must not hit the cache.
+    torch.manual_seed(0)
+    input_shape, pH, pW = [1, 2, 4, 6, 32], 1, 1
+    B, T, H, W, C = input_shape
+    total_sticks = B * T * (2 * pH * W + 2 * pW * (H + 2 * pH))
+    for memory_config in (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG):
+        x = torch.rand(input_shape).to(torch.bfloat16)
+        compact = torch.rand(total_sticks, C).to(torch.bfloat16)
+        compact_tt = ttnn.from_torch(
+            compact, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, memory_config=memory_config
+        )
+        out_tt = ttnn.experimental.halo_scatter(
+            compact_tt, to_device(x, device, ttnn.bfloat16), np_padding_h=pH, np_padding_w=pW
+        )
+        assert torch.equal(ttnn.to_torch(out_tt), golden_padded(compact, x, pH, pW))
