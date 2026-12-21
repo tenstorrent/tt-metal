@@ -58,6 +58,10 @@ int main() {
         ttnn::global_semaphore::create_global_semaphore(mesh_device.get(), ttnn::CoreRange({0, 0}, {0, 0}), 5);
 
     try {
+        // When test_triage.py starts this app on a simulator, it reads the device only after this line; in attach
+        // mode, whoever started the app waits for it. Until device init is done the Tensix tile is held in reset, and
+        // on the Quasar emulator a read of its debug registers never completes.
+        std::cout << "[hang-app] launching the workload that hangs." << std::endl;
         ttnn::Tensor result = triage_hang_apps::add_integers_hang(
             a, b, static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(incremented_semaphore)));
         // Force the dispatch to actually complete (which it won't — the kernel hangs).
