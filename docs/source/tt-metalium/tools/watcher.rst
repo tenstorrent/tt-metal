@@ -30,7 +30,7 @@ Enable the Watcher by setting the following environment variables:
    export TT_METAL_WATCHER=120        # the number of seconds between Watcher updates (longer is less invasive)
    export TT_METAL_WATCHER_APPEND=1   # optional: append to the end of the existing log file (vs creating a new file)
    export TT_METAL_WATCHER_DUMP_ALL=1 # optional: dump all state including unsafe state
-   export TT_METAL_WATCHER_TEXT_START=1   # optional: add each core's per-RISC kernel text start address to the log
+   export TT_METAL_WATCHER_TEXT_START=1   # optional: add each worker core's per-RISC kernel text start address to the log (not Ethernet or DRAM cores)
    export TT_METAL_WATCHER_SKIP_LOGGING=1 # optional: write the log to /dev/null instead of the log file
 
 A ``TT_METAL_WATCHER`` value that contains ``ms`` (for example ``TT_METAL_WATCHER=500ms``) is in milliseconds; any
