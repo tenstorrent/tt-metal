@@ -843,7 +843,7 @@ void noc_async_read_inc_num_issued(std::uint32_t num_issued_reads_inc, uint8_t n
  * | dst_noc_addr                           | Encoding of the destination NOC location (x,y)+address | uint64_t | Results of \a get_noc_addr calls | True     |
  * | size                                   | Size of data transfer in bytes                         | uint32_t | 0..1MB                           | True     |
  * | noc                                    | Which NOC to use for the transaction                   | uint8_t  | 0 or 1                           | False    |
- * | vc                                     | Which VC to use for the transaction                    | uint8_t  | 0-3 (Unicast VCs)                | False    |
+ * | vc                                     | Which VC to use for the transaction                    | uint32_t | 0-3 (Unicast VCs)                | False    |
  * | enable_noc_tracing (template argument) | NOC tracing enable                                     | bool     | true or false                    | False    |
  * | posted (template argument)             | Whether the write is posted (i.e. no ack required)     | bool     | true or false                    | False    |
  */
