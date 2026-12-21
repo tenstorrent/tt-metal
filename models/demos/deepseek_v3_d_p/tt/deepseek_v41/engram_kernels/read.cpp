@@ -5,7 +5,7 @@
 #include "common.hpp"
 
 // The second data mover owns table reads and the request cache. One entry
-// per (wave, requester, group), even on empty lists or a request timeout.
+// per (wave, requester, group), even on empty lists.
 constexpr uint32_t PKT = get_compile_time_arg_val(0);
 constexpr uint32_t REGION = get_compile_time_arg_val(1);
 constexpr auto t0_args = TensorAccessorArgs<2>();
@@ -24,7 +24,7 @@ void kernel_main() {
         bases[1][b] = T1.get_noc_addr(b);
     }
     const uint32_t ready = get_semaphore(0);
-    const bool received = wait_min(ready, 1);
+    wait_min(ready, 1);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready), 0);
     for (uint32_t m = 0; m < n; ++m) {
         const uint32_t d = get_arg_val<uint32_t>(4 + m);
@@ -35,7 +35,7 @@ void kernel_main() {
         for (uint32_t m = 0; m < n; ++m) {
             for (uint32_t g = 0; g < 4; ++g) {
                 const auto list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta + (4 * m + g) * REQUEST_BYTES);
-                const uint32_t total = received && list[0] <= TOKEN_COUNT ? list[0] : 0;
+                const uint32_t total = list[0] <= TOKEN_COUNT ? list[0] : 0;
                 const uint32_t prefix = total ? list[PREFIX_COUNT] : 0;
                 const uint32_t count = wave ? total - prefix : prefix;
                 // Two groups per read fence. Each pair starts on an even slot, so it cannot wrap.

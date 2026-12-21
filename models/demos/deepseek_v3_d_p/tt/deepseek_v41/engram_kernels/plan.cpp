@@ -71,13 +71,13 @@ void kernel_main() {
         it[g * REQUEST_WORDS + PREFIX_COUNT] = 0;
     }
     const uint32_t go = get_semaphore(go_sem + LANE);
-    bool ok = wait_min(go, 1);
+    wait_min(go, 1);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
     noc_async_read_barrier();
     auto* prefix = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     auto* comp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(comp_l1);
     const uint32_t end = prefix[3];
-    if (ok && end && end <= Q) {
+    if (end && end <= Q) {
         for (uint32_t i = 0; i < 3; ++i) {
             comp[i] = prefix[i];
         }
