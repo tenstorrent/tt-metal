@@ -88,7 +88,7 @@ The consumer combines per-worker files into
 `perf_data/runs/<tag>/<module>/<module>.csv`, `<module>.post.csv` and, for
 counter runs, `<module>.counters.csv`; `perf_data/latest` points at the
 newest run. After an aborted run, partial per-worker files are in
-`/tmp/tt-llk-build/temp_perf_data/`. No report at all usually means the
+`/tmp/tt-llk-build-<uid>/temp_perf_data/`. No report at all usually means the
 consumer never reached session finish, or every selected test was skipped
 (`RUN_LLK_TESTS_PERF_REPORT === none`). Details:
 [perf-facts](../perf-test/references/perf-facts.md), "Where reports land".
