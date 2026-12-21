@@ -30,9 +30,12 @@ from gevent.os import make_nonblocking, nb_write
 from typed_configparser import ConfigParser
 
 from result_parser import process_logs
-from testenums import TestCase, DistTestCase, prepare_filter, ALLTESTS
+from testenums import TestCase, DistTestCase, DramTestCase, prepare_filter, ALLTESTS
 
 from exceptiongroup import ExceptionGroup
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from dram import result_parser as dram_result_parser
 
 
 def eprint(*args, **kwargs):
@@ -40,6 +43,7 @@ def eprint(*args, **kwargs):
 
 
 result_parser.print_logs = False
+dram_result_parser.print_logs = False
 
 Buffer: TypeAlias = bytes | bytearray | memoryview
 
@@ -147,6 +151,25 @@ CREATE TABLE IF NOT EXISTS eth_test_results(
 """
 
 
+dram_tableschema = """
+CREATE TABLE IF NOT EXISTS dram_test_results(
+    testrun_id,
+    merge_id,
+    host,
+    testname,
+    timestamp_ms,
+    device_id,
+    bdf,
+    bank_id,
+    checked_bytes,
+    write_errors,
+    read_errors,
+    passed,
+    patterns
+)
+"""
+
+
 def getlinks(db: sqlite3.Connection, h1: str, h2: str) -> list[str]:
     cur = db.cursor()
 
@@ -245,7 +268,7 @@ def run_many(
 def test_one(
     db: sqlite3.Connection,
     host: HostSettings,
-    test: TestCase,
+    test: TestCase | DramTestCase,
     links: Optional[str],
     precompile=False,
     wfd: Optional[int] = None,
@@ -261,7 +284,9 @@ def test_one(
     env: dict[str, str | int] = {
         "TT_METAL_SLOW_DISPATCH_MODE": 1,
     }
-    if links:
+    if test in DramTestCase:
+        env.update({key: value for key, value in os.environ.items() if key.startswith("DRAM_")})
+    elif links:
         env["ETH_TEST_ENDPOINTS"] = links
 
     if precompile:
@@ -329,13 +354,21 @@ def pairs(hosts: list[HostSettings]) -> Iterator[tuple[HostSettings, HostSetting
 
 
 def test_single(
-    db: sqlite3.Connection, tests: list[TestCase], hosts: list[HostSettings], links: Optional[str], wfd: Optional[int]
+    db: sqlite3.Connection,
+    tests: list[TestCase | DramTestCase],
+    hosts: list[HostSettings],
+    links: Optional[str],
+    dbpath: str,
+    mergeid: str,
+    runid: str,
 ) -> bool:
     test_pass = True
     for h in hosts:
         for t in tests:
             print(f"Testing {t} on {h.hostname}")
-            test_pass = test_pass and test_one(db, h, t, links, wfd=wfd)  # TODO: In parallel
+            # TODO: Decide whether to continue with other hosts/tests after an early error.
+            with prepare_test_runner(dbpath, mergeid, runid, t, h.host) as wfd:
+                test_pass = test_pass and test_one(db, h, t, links, wfd=wfd)  # TODO: In parallel
 
     return test_pass
 
@@ -425,9 +458,56 @@ def batch_worker(db: sqlite3.Connection, mergeid: str, runid: str, q: Queue[dict
             sleep(0.1)
 
 
+def dram_batch_worker(db: sqlite3.Connection, mergeid: str, runid: str, host: str, q: Queue[dict | str]) -> None:
+    db.execute(dram_tableschema)
+
+    done = False
+    while not done:
+        batch = []
+        while not q.empty():
+            data = q.get_nowait()
+            if data == "DONE":
+                done = True
+                break
+            batch.append(data)
+        if batch:
+            now = int(time() * 1000)
+            with db:
+                db.executemany(
+                    """
+                    INSERT INTO dram_test_results(
+                        testrun_id, merge_id, host, testname, timestamp_ms,
+                        device_id, bdf, bank_id, checked_bytes, write_errors, read_errors, passed, patterns
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        (
+                            runid,
+                            mergeid,
+                            host,
+                            d["test"],
+                            now,
+                            d["dev_id"],
+                            d["bdf"],
+                            d["bank"],
+                            d["checked_bytes"],
+                            d["write_errors"],
+                            d["read_errors"],
+                            d["passed"],
+                            json.dumps(d.get("patterns", {})),
+                        )
+                        for d in batch
+                    ),
+                )
+        else:
+            sleep(0.1)
+
+
 # Returns the write side of the pipe for the test output to be written to
 @contextmanager
-def prepare_test_runner(dbpath: str, mergeid: str, runid: str) -> Iterator[int]:
+def prepare_test_runner(
+    dbpath: str, mergeid: str, runid: str, test: TestCase | DramTestCase, host: str
+) -> Iterator[int]:
     rfd, wfd = os.pipe()
     make_nonblocking(wfd)
 
@@ -444,7 +524,12 @@ def prepare_test_runner(dbpath: str, mergeid: str, runid: str) -> Iterator[int]:
         transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: protocol, pipe)
 
         try:
-            runs = await process_logs(reader, None, q)
+            if test not in DramTestCase:
+                runs = await process_logs(reader, None, q)
+            else:
+                runs = await dram_result_parser.process_logs(
+                    dram_result_parser.parse_logs_stream(reader, None), {}, q, False
+                )
         except Exception as e:
             with lock:
                 errors.append(e)
@@ -455,7 +540,10 @@ def prepare_test_runner(dbpath: str, mergeid: str, runid: str) -> Iterator[int]:
     def dbcontext():
         with closing(sqlite3.connect(f"file:{dbpath}?mode=rw", uri=True)) as conn:
             try:
-                batch_worker(conn, mergeid, runid, q)
+                if test not in DramTestCase:
+                    batch_worker(conn, mergeid, runid, q)
+                else:
+                    dram_batch_worker(conn, mergeid, runid, host, q)
             except Exception as e:
                 with lock:
                     errors.append(e)
@@ -657,7 +745,7 @@ def main() -> int:
     parser.add_argument("-s", type=str, help="Merged Snapshot ID")
     parser.add_argument("-c", type=str, help="INI host config file")
     parser.add_argument("-l", type=str, help="List of links to test")
-    parser.add_argument("-t", type=str, help="Test to run")
+    parser.add_argument("-t", type=str, help="Test to run: " + ", ".join(t.value for t in ALLTESTS))
     parser.add_argument("-e", type=str, help="Command to execute instead of tests")
     parser.add_argument("-m", type=str, help="Host or comma separated list of hosts to run the tests on")
     parser.add_argument("-g", type=str, help="Collect hardware snapshot from the system in -m and output to argument")
@@ -697,9 +785,9 @@ def main() -> int:
     testname = opts.t
     validate_test_arg(testname)
 
-    if testname in [t.value for t in TestCase]:
-        with prepare_test_runner(dbpath, mergeid, runid) as wfd:
-            test_pass = test_pass and test_single(db, [TestCase(opts.t)], hs, links, wfd)
+    if testname in [t.value for t in (*TestCase, *DramTestCase)]:
+        test = next(t for t in (*TestCase, *DramTestCase) if t.value == testname)
+        test_pass = test_pass and test_single(db, [test], hs, links, dbpath, mergeid, runid)
 
     if testname in [t.value for t in DistTestCase]:
         with prepare_dist_test_runner(dbpath, mergeid, runid, links) as wfds:

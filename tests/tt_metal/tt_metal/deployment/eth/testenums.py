@@ -17,6 +17,13 @@ class TestCase(str, Enum):
     STRESS_TEST = "StressTest"
 
 
+# TODO: Use DramTestCase in dram/test_runner.py
+class DramTestCase(str, Enum):
+    OPTIMAL_WORKERS = "PersistentOptimalWorkersAllDramBanks"
+    SEQUENTIAL_SWEEP = "PersistentAllWorkersSingleDramSequentialSweep"
+    PARTITIONED_WORKERS = "PersistentPartitionedWorkersAllDramBanks"
+
+
 class DistTestCase(str, Enum):
     LINK_UP = "LinkUpDist"
     BANDWIDTH = "BandwidthDist"
@@ -39,8 +46,11 @@ class DistTestCase(str, Enum):
 #     DistTestCase.LINK_UP: TestInfo(tests_per_link=2),
 # }
 
-ALLTESTS = [t for t in chain(TestCase, DistTestCase)]
+ALLTESTS = [t for t in chain(TestCase, DistTestCase, DramTestCase)]
 
 
-def prepare_filter(tests: list[TestCase | DistTestCase]) -> str:
-    return ":".join(f"*TensixDeploymentEthernet*{test.value}" for test in tests)
+def prepare_filter(tests: list[TestCase | DistTestCase | DramTestCase]) -> str:
+    return ":".join(
+        f"*DramDeployment_{test.value}" if test in DramTestCase else f"*TensixDeploymentEthernet*{test.value}"
+        for test in tests
+    )
