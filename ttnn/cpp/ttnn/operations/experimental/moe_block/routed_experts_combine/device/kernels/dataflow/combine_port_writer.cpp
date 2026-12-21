@@ -295,7 +295,7 @@ void kernel_main() {
     // rows and popped tracks the space reclaimed after the write flush.
     // Keep the CB allocation and skip-ahead order, with no cross-RISC
     // notification. A separate producer still uses the hardware CB.
-    constexpr bool local_ring = accumulators_on_ports && row_pieces == 2 && row_bytes == 12288 && N == 16;
+    constexpr bool local_ring = accumulators_on_ports;
     uint32_t front = 0;
     if constexpr (local_ring) {
         front = get_read_ptr(cb_inj);
