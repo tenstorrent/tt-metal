@@ -18,6 +18,7 @@
 #include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 #include "ttnn/operations/experimental/moe_block/common/moe_block_resources.hpp"
 
+#include "device/head_model.hpp"
 #include "device/moe_head_device_operation.hpp"
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
@@ -58,6 +59,8 @@ HeadShape head_shape_of(
     shape.splits = config.splits();
     shape.row_tokens = config.chunk_tokens / topology.R;  // (the caller's SP row: its real rows' closed form)
     shape.forward_chunks = std::max<uint32_t>(1, config.forward_chunks);
+    shape.chunk_aligned =
+        config.chunk_aligned && !config.pad_tokens && row_blocks * shape.splits == shape.forward_chunks;
     shape.hidden_dim = dims.emb_dim;
     shape.shared_expert_dim = dims.shared_expert_hidden_dim.value_or(0) / topology.C;
     shape.tp_size = topology.C;
@@ -109,9 +112,9 @@ int64_t cb_floor_of(const MoEBlockResources& resources, std::optional<int64_t> c
 }
 
 // The row-block counts a call's rows allow: whole tile rows a block, and (more than one block) whole pages of every
-// DRAM bank a block for x and the shared expert's output, which the kernels step a block's stride a bank. The test-only
-// MoEBlockConfig.force_head_row_blocks: that count alone.
-std::vector<uint32_t> row_block_counts(MoEBlockResources& resources) {
+// DRAM bank a block for x and the shared expert's output, which the kernels step a block's stride a bank.
+// MoEBlockConfig.force_head_row_blocks restricts the search to that count.
+std::vector<uint32_t> row_block_counts(MoEBlockResources& resources, bool align_chunks) {
     const auto& config = resources.config();
     if (config.force_head_row_blocks) {
         return {config.force_head_row_blocks};
@@ -136,6 +139,12 @@ std::vector<uint32_t> row_block_counts(MoEBlockResources& resources) {
             if (x_pages % banks != 0 || y_pages % banks != 0) {
                 continue;
             }
+        }
+        // A split owns consecutive chunks. Restrict the search only if a whole
+        // chunk fits the head's tile, TP ownership and DRAM bank boundaries.
+        if (align_chunks && !config.pad_tokens && k * config.splits() == config.forward_chunks &&
+            block_rows % (tp_size * tile) == 0) {
+            return {k};
         }
         out.push_back(k);
     }
@@ -164,19 +173,20 @@ int64_t moe_head_l1_free(MoEBlockResources& resources, std::optional<int64_t> l1
         "moe_head/l1_free", [&] { return moe_head_l1_detail::measured_free_l1(resources.mesh_device()); });
 }
 
-const HeadFit& plan_moe_head(
+static const HeadFit& plan_head(
     MoEBlockResources& resources,
     const MoEDtypes& dtypes,
     uint32_t accumulators,
     std::optional<int64_t> l1_free,
-    std::optional<int64_t> cb_floor) {
+    std::optional<int64_t> cb_floor,
+    bool align_chunks) {
     TT_FATAL(
         !resources.config().sp_traffic_only,
         "moe_head: MoEBlockConfig.sp_traffic_only - the head gathers x over the TP axis, which then has no ports");
     const int64_t free_l1 = moe_head_l1_free(resources, l1_free);
     const int64_t floor = moe_head_l1_detail::cb_floor_of(resources, cb_floor);
-    const std::string name =
-        "moe_head/plan/" + moe_head_entry_detail::key_of(accumulators, free_l1, floor, dtypes.shared_weights);
+    const std::string name = (align_chunks ? "moe_head/aligned_plan/" : "moe_head/plan/") +
+                             moe_head_entry_detail::key_of(accumulators, free_l1, floor, dtypes.shared_weights);
     const HeadFit& planned = resources.plan<HeadFit>(name, [&] {
         HeadFit refusal;
         refusal.reason = moe_head_plan_detail::model_checks(resources.dims(), dtypes);
@@ -201,7 +211,7 @@ const HeadFit& plan_moe_head(
         std::optional<HeadFit> first, pick, preferred;
         double pick_us = 0, preferred_us = 0;
         bool preferred_moved = false;  // (its layout not its count's least predicted: its L1 note is another's)
-        for (const uint32_t k : moe_head_l1_detail::row_block_counts(resources)) {
+        for (const uint32_t k : moe_head_l1_detail::row_block_counts(resources, align_chunks)) {
             const HeadShape shape =
                 moe_head_plan_detail::head_shape_of(resources, accumulators, dtypes.shared_weights, k);
             HeadFit fit = head_plan_fit(shape, options);
@@ -257,6 +267,15 @@ const HeadFit& plan_moe_head(
         return *first;
     });
     return planned;
+}
+
+const HeadFit& plan_moe_head(
+    MoEBlockResources& resources,
+    const MoEDtypes& dtypes,
+    uint32_t accumulators,
+    std::optional<int64_t> l1_free,
+    std::optional<int64_t> cb_floor) {
+    return plan_head(resources, dtypes, accumulators, l1_free, cb_floor, resources.config().chunk_aligned);
 }
 
 namespace moe_head_entry_detail {
@@ -322,8 +341,8 @@ Tensor default_arena(MoEBlockResources& resources, const MoEHeadSetup& setup) {
     if (arena.has_value()) {
         return *arena;
     }
-    const auto cores = head_arena_cores(*setup.model);
-    const uint32_t words = head_tensor_shapes(*setup.model).arena_bytes / 4;
+    const auto cores = head_arena_cores(*setup.primary.model);
+    const uint32_t words = setup.arena_bytes / 4;
     const MemoryConfig memory_config{
         TensorMemoryLayout::HEIGHT_SHARDED,
         BufferType::L1,
@@ -333,6 +352,48 @@ Tensor default_arena(MoEBlockResources& resources, const MoEHeadSetup& setup) {
         tt::tt_metal::TensorLayout(DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), memory_config));
     setup.arena = resources.persistent_tensor("moe_head/arena", spec);
     return *setup.arena;
+}
+
+// Bind the same persistent words by name in both schedules. An iterated
+// router also needs the iteration barrier (rit).
+void bind_words(MoEBlockResources& resources, const std::string& key, HeadSchedule& schedule) {
+    for (const auto& spec : head_words(*schedule.model)) {
+        const auto& tensor =
+            resources.persistent_words("moe_head/" + key + "/" + spec.name, spec.cores, spec.words, spec.align);
+        schedule.words.push_back(static_cast<uint32_t>(tensor.buffer()->address()));
+    }
+}
+
+// Group adjacent chunks only when the automatic schedule can use the same
+// packed weights, routing buffers and persistent handshakes as the prefix loop.
+std::optional<HeadSchedule> full_schedule(
+    MoEBlockResources& resources, const HeadSchedule& primary, const HeadFit& fit) {
+    if (!fit.ok || fit.planned.empty() || fit.row_blocks >= primary.config.shape.row_blocks) {
+        return std::nullopt;
+    }
+    const auto& single = primary.config.layout;
+    const auto& grouped = fit.planned.front().layout;
+    if (grouped.engine_columns != single.engine_columns || grouped.engine_rows != single.engine_rows ||
+        grouped.row_tiles_per_core != single.row_tiles_per_core || grouped.k_step_tiles != single.k_step_tiles ||
+        grouped.row_chunks <= 1 ||
+        grouped.row_chunks * single.router_iterations != single.row_chunks * grouped.router_iterations) {
+        return std::nullopt;
+    }
+    HeadSchedule full;
+    full.config = primary.config;
+    full.config.shape = moe_head_plan_detail::head_shape_of(
+        resources, primary.config.shape.accumulators, primary.config.w_dtype, fit.row_blocks);
+    full.config.layout = grouped;
+    full.model = make_head_model(resources.mesh_device(), full.config, resources.port_luts());
+    if (full.model->planner_instances != primary.model->planner_instances ||
+        full.model->planner_cores != primary.model->planner_cores ||
+        full.model->router_cores != primary.model->router_cores ||
+        full.model->mailbox_words != primary.model->mailbox_words ||
+        full.model->routing_slot_capacity_bytes != primary.model->routing_slot_capacity_bytes ||
+        head_arena_cores(*primary.model) != head_arena_cores(*full.model)) {
+        return std::nullopt;
+    }
+    return full;
 }
 
 }  // namespace moe_head_entry_detail
@@ -351,7 +412,7 @@ const MoEHeadSetup& setup_moe_head(
         const auto& block_config = resources.config();
         auto& mesh = resources.mesh_device();
         MoEHeadSetup setup;
-        HeadProgramConfig& program_config = setup.config;
+        HeadProgramConfig& program_config = setup.primary.config;
         program_config.shape =
             moe_head_plan_detail::head_shape_of(resources, accumulators, dtypes.shared_weights, fit.row_blocks);
         program_config.layout = fit.planned[0].layout;
@@ -363,13 +424,18 @@ const MoEHeadSetup& setup_moe_head(
         program_config.handoff_bytes = block_config.handoff_bytes();
         program_config.l1_free = free_l1;
         program_config.cb_floor = floor;
-        setup.model = make_head_model(mesh, program_config, resources.port_luts());
-        for (const auto& spec : head_words(*setup.model)) {
-            const auto& words_tensor =
-                resources.persistent_words("moe_head/" + key + "/" + spec.name, spec.cores, spec.words, spec.align);
-            setup.words.push_back(static_cast<uint32_t>(words_tensor.buffer()->address()));
+        setup.primary.model = make_head_model(mesh, program_config, resources.port_luts());
+        bind_words(resources, key, setup.primary);
+        setup.inputs = persistent_inputs(resources, *setup.primary.model, fit.row_blocks);
+        setup.arena_bytes = head_tensor_shapes(*setup.primary.model).arena_bytes;
+        if (program_config.shape.chunk_aligned && dims.latent_dim) {
+            const auto& automatic = plan_head(resources, dtypes, accumulators, free_l1, floor, false);
+            setup.full = full_schedule(resources, setup.primary, automatic);
+            if (setup.full) {
+                bind_words(resources, key, *setup.full);
+                setup.arena_bytes = std::max(setup.arena_bytes, head_tensor_shapes(*setup.full->model).arena_bytes);
+            }
         }
-        setup.inputs = persistent_inputs(resources, *setup.model, fit.row_blocks);
         return setup;
     });
 }
@@ -388,7 +454,7 @@ MoEHeadWeights prepare_moe_head_weights(
     using namespace moe_head_entry_detail;
     const auto& setup = setup_moe_head(resources, dtypes, accumulators, l1_free);
     auto device_weights = prepare_head_weights(
-        *setup.model,
+        *setup.primary.model,
         to_floats(gate, "moe_head"),
         to_floats(up, "moe_head"),
         to_floats(down, "moe_head"),
@@ -413,7 +479,8 @@ MoEHeadOutputs moe_head(
     const std::optional<Tensor>& actual_start,
     const std::optional<Tensor>& actual_end,
     uint32_t split,
-    const std::optional<Tensor>& metadata) {
+    const std::optional<Tensor>& metadata,
+    uint32_t active_chunks) {
     ZoneScopedN("moe_head: entry");
     using namespace moe_head_entry_detail;
     TT_FATAL(
@@ -421,13 +488,21 @@ MoEHeadOutputs moe_head(
         "moe_head: a chunk with padding rows (MoEBlockConfig.pad_tokens) takes actual_start / actual_end");
     TT_FATAL(split < resources.config().splits(), "moe_head: split {} of {}", split, resources.config().splits());
     const auto& setup = setup_moe_head(resources, dtypes, accumulators, l1_free);
+    const auto& config = resources.config();
+    const HeadSchedule& schedule = !active_chunks && setup.full ? *setup.full : setup.primary;
+    const uint32_t blocks = schedule.config.shape.row_blocks;
+    TT_FATAL(
+        !active_chunks || (metadata && !config.pad_tokens && blocks * config.splits() == config.forward_chunks &&
+                           active_chunks <= blocks),
+        "moe_head: active_chunks requires a packed prefix with one row block per chunk");
     MoEHeadParams params{
-        .config = setup.config,
+        .config = schedule.config,
         .plan_key = resources.plan_key(),
-        .model = setup.model,
-        .words = setup.words,
+        .model = schedule.model,
+        .words = schedule.words,
         .arena = arena ? *arena : default_arena(resources, setup),
-        .split = split};
+        .split = split,
+        .active_blocks = active_chunks ? active_chunks : blocks};
     auto inputs = call_inputs(setup, x, weights);
     inputs.actual_start = actual_start;
     inputs.metadata = metadata;
@@ -442,7 +517,7 @@ MoEHeadOutputs moe_head(
         .token_index = inputs.token_index,
         .table = inputs.table,
         .plan = inputs.plan,
-        .row_blocks = setup.config.shape.row_blocks};
+        .row_blocks = blocks};
     ttnn::prim::moe_block_head(params, inputs);
     return out;
 }

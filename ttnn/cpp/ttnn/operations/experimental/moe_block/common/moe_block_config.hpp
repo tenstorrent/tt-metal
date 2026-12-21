@@ -121,6 +121,8 @@ struct MoEBlockConfig {
     // back to back, each chunk in main's rotated layout with its own actual_start / actual_end (the forward's metadata
     // words).
     uint32_t forward_chunks = 1;
+    // Prefer one whole packed chunk per row block so a launch can omit the empty suffix.
+    bool chunk_aligned = false;
     uint32_t splits() const { return chunk_splits == 0 ? 1u : chunk_splits; }
     // the tokens the ops run: the chunk and its padding rows
     uint32_t plan_tokens() const { return chunk_tokens + pad_tokens; }

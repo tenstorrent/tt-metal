@@ -503,12 +503,12 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
             if (deferred) {
                 deferred_next = args.handoffs - deferred;
                 deferred_end = args.handoffs;
-            } else if constexpr (row_chunks > 1 || row_block::BLOCKS > 1) {
+            } else if constexpr (row_chunks > 1 || row_block::CAPACITY > 1) {
                 pop_handoffs(args.handoffs);
             }
         }
     }
-    if constexpr (latent_enabled && row_block::BLOCKS > 1) {
+    if constexpr (latent_enabled && row_block::CAPACITY > 1) {
         // (row blocks: the latent's whole region popped - the compute pads the skipped chunks - so the next block's
         // packs start at its start, where the ports read them)
         cb_wait_front(latent_cb, row_chunks * latent_pages);

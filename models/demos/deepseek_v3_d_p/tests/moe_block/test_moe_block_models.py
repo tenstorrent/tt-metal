@@ -280,6 +280,7 @@ def _setup(
     combine_snap: Optional[float] = None,
     landing: Optional[str] = TEST_LANDING,
     sd: Optional[dict] = None,
+    chunk_aligned: bool = False,
 ) -> _Run:
     """The block for the case (weights loaded on its first call) and its input on the device. combine_snap: the
     combine's snap q (None: production's, 2^-14); landing: the combine's landing (None: the planner's); sd: the model's
@@ -287,7 +288,7 @@ def _setup(
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
 
-    opts = MoEBlockFfnOptions(combine_snap=combine_snap, combine_landing=landing)
+    opts = MoEBlockFfnOptions(combine_snap=combine_snap, combine_landing=landing, chunk_aligned=chunk_aligned)
 
     m = MODELS[case.model]
     R, C = tuple(mesh_device.shape)
@@ -1122,7 +1123,7 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
             opts = mbf.MoEBlockFfnOptions(combine_snap=COMBINE_SNAP)
             probe = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, state_dict=sd, options=opts)
             keys[chunk] = probe._packing(probe._block(chunk))
-            logger.info(f"SWITCH {model} {mesh} {chunk}: head (GX, GY, MT, KB, dtype) {keys[chunk][0]}")
+            logger.info(f"SWITCH {model} {mesh} {chunk}: head (GX, GY, MT, KB, dtype, mixed latent) {keys[chunk][0]}")
             _release_blocks(mesh_device)
         pairs = [(a, b) for i, a in enumerate(chunks) for b in chunks[i + 1 :]]
         pick = next((p for p in pairs if keys[p[0]][0] != keys[p[1]][0]), None)
@@ -1154,4 +1155,75 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
         assert not bad, f"{model} {mesh}: one adapter at chunks {a} / {b} differs from fresh adapters: {bad}"
     finally:
         gc.collect()
+        _release_blocks(mesh_device)
+
+
+@_parametrize([BlockCase("kimi_k3_1", "xy4", 8 * 2560)])
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(1200)
+def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
+    """At the metadata limit a pack currently needs two splits. Skip whole idle splits as well as idle blocks."""
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
+
+    chunk = 2560
+    capacity = case.chunk // chunk
+    sp = mesh_device.shape[0]
+    run = _setup(case, mesh_device, chunk_aligned=True)
+    block = run.ffn._block(case.chunk, capacity)
+    calls = []
+    forward = block._forward
+
+    def count(x, weights, span, split=0):
+        calls.append((split, span.get("active_chunks", block.row_blocks)))
+        return forward(x, weights, span, split=split)
+
+    def host(out):
+        value = _to_host(out, mesh_device, case.chunk, MODELS[case.model].cfg.EMB_SIZE)
+        ttnn.deallocate(out)
+        return value.reshape(sp, capacity, chunk // sp, -1)
+
+    monkeypatch.setattr(block, "_forward", count)
+    try:
+        assert block.splits <= 2 and block.row_blocks * block.splits == capacity
+        for n in range(capacity, 0, -1):
+            chunks = [(i, 0, chunk) for i in range(n)] + [(0, 0, 0)] * (capacity - n)
+            if 1 < n < capacity:
+                chunks[0] = (0, 0, 705)
+            # Force the one-chunk layout for the reference, even for a full pack.
+            ref = host(block(run.x_tt, run.ffn._weights(block), chunks=chunks, active_chunks=capacity))
+            calls.clear()
+            y = host(run.ffn(run.x_tt, chunks=chunks, forward_chunks=capacity, active_chunks=n))
+            assert calls == [
+                (i // block.row_blocks, min(n - i, block.row_blocks)) for i in range(0, n, block.row_blocks)
+            ]
+            assert torch.isfinite(y).all()
+            if n == capacity:
+                # Grouping chunks changes the BF16 accumulation order.
+                result = measure_accuracy(
+                    ref, y, name="grouped vs chunk-aligned MoE", pcc_threshold=0.999, nrmse_threshold=0.01
+                )
+                assert result.ok, "\n".join(result.failures)
+            else:
+                assert torch.equal(ref[:, :n], y[:, :n])
+            assert not torch.count_nonzero(y[:, n:])
+
+            # Capture on both sides of the split boundary with device metadata.
+            if n in (capacity // 2 - 1, capacity // 2 + 1):
+                meta = block._meta_tensor(forward_words(chunks, capacity))
+
+                def issue():
+                    return run.ffn(run.x_tt, forward_metadata=meta, forward_chunks=capacity, active_chunks=n)
+
+                ttnn.deallocate(issue())
+                tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+                out = issue()
+                ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+                try:
+                    for _ in range(4):
+                        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+                    assert torch.equal(host(out), y)
+                finally:
+                    ttnn.release_trace(mesh_device, tid)
+                    ttnn.deallocate(meta)
+    finally:
         _release_blocks(mesh_device)

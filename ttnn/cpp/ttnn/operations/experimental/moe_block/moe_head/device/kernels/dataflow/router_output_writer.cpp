@@ -319,6 +319,26 @@ void process_row_block(const OutputWriterArgs& args, uint32_t block) {
         }
     }
     write_route_words(router_iterations - 1);  // (the last iteration's after the planner: off the routing chain)
+    // Dispatch scans the capacity-sized route table. Clear this core's skipped tiles
+    // on the last live block so a shorter replay cannot resend the previous pack.
+    if constexpr (row_block::BLOCKS < row_block::CAPACITY) {
+        if (row_block::is_last()) {
+            constexpr uint32_t bytes = tt::constants::TILE_HEIGHT * sizeof(uint32_t) * route_words_per_token;
+            static_assert(bytes <= MEM_ZEROS_SIZE);
+            for (uint32_t b = row_block::BLOCKS; b < row_block::CAPACITY; ++b) {
+                const auto routes = TensorAccessor(
+                    route_words_accessor_args,
+                    args.route_words_address + b * row_block::kRouteWordsStride,
+                    route_page_bytes);
+                for (uint32_t i = 0; i < router_iterations; ++i) {
+                    const auto dest =
+                        routes.get_noc_addr(0) + iteration_first_token(i) * sizeof(uint32_t) * route_words_per_token;
+                    noc_async_write(MEM_ZEROS_BASE, dest, bytes);
+                }
+            }
+            noc_async_write_barrier();
+        }
+    }
 }
 
 void kernel_main() {

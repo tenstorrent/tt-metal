@@ -72,8 +72,7 @@ class TtKimiK3Block(LightweightModule):
     ):
         super().__init__()
         # Packed forward (forward_packed): `forward_chunks` chunks of `seq_len` tokens back to back. The
-        # attention runs per chunk at the per-chunk size; the FFN (ffn_norm, MoE / dense FFN) runs once over
-        # all forward_chunks * seq_len tokens, so the MoE is sized for them.
+        # attention runs per live chunk. One FFN call retains the full packed shape even when MoE skips an empty tail.
         assert forward_chunks >= 1, f"forward_chunks must be positive, got {forward_chunks}"
         self.forward_chunks = forward_chunks
         self.mesh_device = mesh_device
@@ -127,6 +126,9 @@ class TtKimiK3Block(LightweightModule):
         )
 
         self.moe_block = self.is_moe and moe_block_enabled(model_cfg, moe_impl)
+        self.chunk_aligned_moe = (
+            self.moe_block and forward_chunks > 1 and getattr(model_cfg, "CHUNK_ALIGNED_MOE", False)
+        )
         if self.moe_block:
             # (the MoE block's C++ ops: router, shared expert, latent and routed experts in one call -
             # tt/moe_block/moe_block_ffn.py)
@@ -138,7 +140,7 @@ class TtKimiK3Block(LightweightModule):
                 model_cfg,
                 layer_idx,
                 cache_path=weight_cache_path,
-                options=MoEBlockFfnOptions(sp_axis=sp_axis),
+                options=MoEBlockFfnOptions(sp_axis=sp_axis, chunk_aligned=self.chunk_aligned_moe),
             )
         elif self.is_moe:
             # Kimi-K3 runs the device FP32 gate: one expert group, so there is no grouped-topk
@@ -311,8 +313,8 @@ class TtKimiK3Block(LightweightModule):
         writes its index keys to its slot of ``ctx.index_kv_cache`` and runs its own top-k over that slot's prefix
         (TtK3MlaAttention.forward, as in forward()), so nothing indexer-related crosses chunks. An empty chunk
         contributes zeros, so its rows pass through the residual unchanged. The FFN (ffn_norm, MoE or dense FFN)
-        then runs ONCE over all rows, the MoE skipping each chunk's pad rows (``packed_padding_config``, the
-        shared MoEBlockPacking). AttnRes reduces over the hidden dimension only, so
+        runs once. FFN norm sees the full pack. MoE can skip whole trailing chunks and uses ``packed_padding_config``
+        to exclude individual pad rows from routing. AttnRes reduces over the hidden dimension only, so
         one walk serves every chunk's rows.
 
         on_layer_complete: ``(global layer index, k)`` once per non-empty chunk k, after its attention (and, on an
@@ -415,6 +417,7 @@ class TtKimiK3Block(LightweightModule):
             padding_side="right",
             ctx=None,
             packed=True,
+            active_chunks=empty.count(False) if self.chunk_aligned_moe else None,
             packed_padding_config=packed_padding_config,
         )
         ttnn.deallocate(ffn_norm_out)
@@ -429,6 +432,7 @@ class TtKimiK3Block(LightweightModule):
         padding_side,
         ctx,
         packed: bool = False,
+        active_chunks: Optional[int] = None,
         packed_padding_config=None,
     ) -> ttnn.Tensor:
         """`ctx` is None for a packed forward (``packed``), which passes its MoE padding as ``packed_padding_config``
@@ -436,7 +440,12 @@ class TtKimiK3Block(LightweightModule):
         if self.moe_block:  # ([1, 1, rows/SP, H/TP] in and out; pad rows skipped by the block's own planner)
             if packed:
                 assert packed_padding_config is not None, "MoE block: a packed forward takes its MoEBlockPacking"
-                return self.ffn(ffn_norm_out, forward_chunks=self.forward_chunks, **packed_padding_config.ffn_kwargs())
+                return self.ffn(
+                    ffn_norm_out,
+                    forward_chunks=self.forward_chunks,
+                    active_chunks=active_chunks,
+                    **packed_padding_config.ffn_kwargs(),
+                )
             return self.ffn(
                 ffn_norm_out,
                 actual_isl=actual_isl,

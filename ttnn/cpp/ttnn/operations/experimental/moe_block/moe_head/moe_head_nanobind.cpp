@@ -148,6 +148,8 @@ void bind_moe_head(nb::module_& mod) {
                 computed by the routed experts, not combined (their combined rows are zero). None: every row is real.
             split: this call's piece of the chunk when MoEBlock runs it as MoEBlockConfig.chunk_splits pieces (x:
                 the piece's rows of every chip; a padded chunk's real rows offset by it).
+            active_chunks: positive for a prefix of the chunk-aligned split, with empty trailing records.
+                Zero runs the full split with compatible automatic grouping.
             metadata: a padded forward as the forward's metadata words (common/prefill/prefill_chunk.py: at
                 MoEBlockConfig.forward_chunks 1 (slot, start, end), above {num_chunks, 0} then forward_chunks
                 (slot, start, end) records, unused ones (INVALID, 0, 0)), one uint32 DRAM tensor of one page,
@@ -178,7 +180,8 @@ void bind_moe_head(nb::module_& mod) {
         nb::arg("actual_start") = nb::none(),
         nb::arg("actual_end") = nb::none(),
         nb::arg("split") = 0,
-        nb::arg("metadata") = nb::none());
+        nb::arg("metadata") = nb::none(),
+        nb::arg("active_chunks") = 0);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::moe_head

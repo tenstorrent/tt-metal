@@ -1255,7 +1255,8 @@ class TtPrefillRuntime:
     def _compile_packed(self, kv_caches: MlaKvCaches) -> None:
         """Warm the programs a packed forward can run, as MiniMax-M3 does: (i) chunks filling slots 0, 1, ...
         from position 0 (first-chunk and cache-read attention), (ii) one cache-read chunk then empties,
-        (iii) one ragged chunk then empties (the MoE padding-config variant). Writes slots the real run
+        (iii) one ragged chunk then empties (the MoE padding-config variant), plus any intermediate counts
+        the model needs for specialized loop bounds. Writes slots the real run
         overwrites. Completions go to a no-op sink so zero_pad_and_ack's programs compile here too (see
         compile())."""
         cfg = self.config
@@ -1273,6 +1274,8 @@ class TtPrefillRuntime:
             [PrefillChunk(0, cache_read_start, cache_read_start + chunk)] + [empty] * (n - 1),
             [PrefillChunk(0, cache_read_start, cache_read_start + chunk // 2)] + [empty] * (n - 1),
         ]
+        for count in getattr(self.model, "extra_packed_warmup_counts", ()):
+            plan.append([fill(k) for k in range(count)] + [empty] * (n - count))
         start = self._full_layers_from
         if start is not None:
             # A forward at the full-layer dispatch cutoff: the dispatching programs.
@@ -2295,7 +2298,7 @@ class TtPrefillRuntime:
     ) -> Optional[ttnn.Tensor]:
         """Prefill ONE packed forward of ``forward_chunks`` ``chunks`` (PrefillChunk) into the engine-owned
         ``kv_caches``. Each layer runs attention once per non-empty chunk against its slot_id at its
-        actual_start, then ffn_norm + MoE once over every chunk's rows (TtPrefillTransformer.forward_packed).
+        actual_start, then ffn_norm + MoE once for the packed forward.
 
         Chunk rules are MiniMax-M3's (validate_chunks): a slot's chunks are one run of consecutive chunks,
         only the run's last may be partial, empties only at the tail.

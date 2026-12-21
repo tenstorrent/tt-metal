@@ -15,6 +15,7 @@
 #include "ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.hpp"
 #include "ttnn/operations/experimental/moe_block/moe_head/device/head_sizing.hpp"
 #include "ttnn/operations/experimental/moe_block/moe_head/moe_head.hpp"
+#include "ttnn/operations/experimental/moe_block/moe_tail/moe_tail.hpp"
 #include "ttnn/operations/experimental/moe_block/routed_experts_combine/routed_experts_combine.hpp"
 #include "ttnn/operations/experimental/moe_block/sparse_dispatch_2d/device/sparse_dispatch_2d_plan.hpp"
 
@@ -145,14 +146,18 @@ tt::tt_metal::TensorSpec moe_block_arena_spec(
         bp.accumulators,
         accumulators);
     const auto& head = moe_head::setup_moe_head(resources, dtypes, accumulators, l1_free);
-    const uint32_t head_bytes = moe_head::head_tensor_shapes(*head.model).arena_bytes;
+    if (head.full) {
+        // Check the larger tail iteration while the block can still choose more splits.
+        moe_tail::plan_moe_tail(resources, head.full->config.shape.row_blocks);
+    }
+    const uint32_t head_bytes = head.arena_bytes;
     const uint32_t rows_cap = head.inputs.table.logical_shape()[-2] * 32;
     auto spec = routed_experts_combine::routed_experts_combine_arena_spec(
         resources, rows_cap, max_tokens_per_expert, layout, combine, head_bytes);
     // (moe_head's own checks on the arena: L1, its cores, its bytes a core)
     const auto& shard = *spec.memory_config().shard_spec();
     TT_FATAL(
-        shard.grid.contains(moe_head::head_arena_cores(*head.model)),
+        shard.grid.contains(moe_head::head_arena_cores(*head.primary.model)),
         "moe_block: the combine's arena cores do not cover the MoE head's");
     TT_FATAL(
         uint64_t(shard.shape[0]) * shard.shape[1] * 2 >= head_bytes,

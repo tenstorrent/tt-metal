@@ -88,24 +88,31 @@ Tensor moe_tail(
     const std::optional<Tensor>& actual_start,
     const std::optional<Tensor>& actual_end,
     const std::optional<Tensor>& metadata,
-    uint32_t split) {
+    uint32_t split,
+    uint32_t active_chunks) {
     ZoneScopedN("moe_tail: entry");
     const auto& dims = resources.dims();
     TT_FATAL(row_blocks >= 1, "moe_tail: row_blocks {} (the head's MoEHeadOutputs.row_blocks)", row_blocks);
     TT_FATAL(y_own.logical_shape()[-2] % row_blocks == 0, "moe_tail: y_own's rows over {} row blocks", row_blocks);
+    const auto& config = resources.config();
+    TT_FATAL(
+        !active_chunks || (metadata && dims.latent_dim && !config.pad_tokens &&
+                           row_blocks * config.splits() == config.forward_chunks && active_chunks <= row_blocks),
+        "moe_tail: active_chunks requires a latent packed prefix with one row block per chunk");
     MoETailParams params{
         .plan_key = resources.plan_key(),
         .math_fidelity = math_fidelity,
         .row_blocks = row_blocks,
+        .active_blocks = active_chunks ? active_chunks : row_blocks,
         .output_memory_config = output.has_value() ? output->memory_config() : ttnn::DRAM_MEMORY_CONFIG,
     };
     MoETailInputs inputs{.y_own = y_own, .shared_expert = shared_expert, .w_up = w_up, .output = output};
-    // (a padded forward - moe_head's span: the all-to-all skips its padding row tiles; the engine computes every row)
+    // (a padded forward - moe_head's span: the all-to-all skips its padding row tiles; the engine runs whole active
+    // blocks)
     TT_FATAL(
         !metadata.has_value() || (!actual_start.has_value() && !actual_end.has_value()),
         "moe_tail: metadata or actual_start / actual_end");
     TT_FATAL(actual_start.has_value() == actual_end.has_value(), "moe_tail: actual_start and actual_end together");
-    const auto& config = resources.config();
     TT_FATAL(split < config.splits(), "moe_tail: split {} of {}", split, config.splits());
     if (!dims.latent_dim.has_value() && (actual_start.has_value() || metadata.has_value())) {
         TT_FATAL(

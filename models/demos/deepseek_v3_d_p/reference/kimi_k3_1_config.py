@@ -16,6 +16,9 @@ from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config, 
 class KimiK31Config(KimiK3Config):
     """Kimi K3.1 dimensions: K3 plus the DSA indexer."""
 
+    # Packed prefill can skip the MoE head and tail for trailing empty chunks.
+    CHUNK_ALIGNED_MOE = True
+
     # Indexer / sparse attention (text_config.dsa_config)
     INDEX_TOPK = 2048
     INDEX_HEAD_DIM = 128

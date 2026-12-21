@@ -101,6 +101,7 @@ class MoEBlockFfnOptions:
     combine_snap: Optional[float] = None
     combine_landing: Optional[str] = None
     sp_axis: int = 0
+    chunk_aligned: bool = False  # one head and tail row block per packed chunk
 
 
 @dataclass
@@ -264,6 +265,7 @@ class TtMoEBlockFfn:
             )
             cfg.sp_axis = opts.sp_axis
             cfg.forward_chunks = int(forward_chunks)
+            cfg.chunk_aligned = opts.chunk_aligned and forward_chunks > 1 and self.dims.latent_dim is not None
             if opts.combine_snap is not None:  # (else the config's default snap)
                 cfg.combine_snap = opts.combine_snap
             # (the model's slab, the one its mesh opened L1_SMALL for: moe_impl.moe_block_words_slab)
@@ -324,7 +326,8 @@ class TtMoEBlockFfn:
         the block's plans, so two blocks may need differently packed weights:
         * the head's (prepare_moe_head_weights): its planned layout's GX x GY matmul cores (the regions, GY K blocks
           dealt round-robin over a column's cores), MT (the gate / up and down pass widths) and K step KB (the blocks'
-          K rows), and the shared expert's weight dtype - not NCH or NIT (row chunks / router iterations);
+          K rows), the shared expert's weight dtype and whether head_sizing.cpp can mix latent tiles
+          into the gate / up passes. A chunk-aligned head keeps the multi-chunk order even at one row chunk.
         * the routed experts' (flat_gather): the flat plan's _ROUTED_PACKING fields.
         The tail's W' (prepare_moe_tail_weights) is laid out by the engine's columns and K ranges, from the grid and
         the model's dims - the same at every chunk."""
@@ -337,6 +340,7 @@ class TtMoEBlockFfn:
             lay.row_tiles_per_core,
             lay.k_step_tiles,
             str(block.dtypes.shared_weights),
+            self.dims.latent_dim is not None and (lay.row_chunks > 1 or block.chunk_aligned),
         )
         return head, self._routed_key(self._routed_layout(block))
 
@@ -561,6 +565,7 @@ class TtMoEBlockFfn:
         forward_metadata=None,
         chunks=None,
         forward_chunks: Optional[int] = None,
+        active_chunks: Optional[int] = None,
     ):
         """x: ffn_norm's [1, 1, S/SP, H/TP]. The padding as TtMoe takes it (main's one-chunk contract): actual_isl None
         - every row real; else the chunk's real tokens, from actual_start (None: 0) - eager, host-written words - or,
@@ -569,7 +574,9 @@ class TtMoEBlockFfn:
         prefill_chunk.py: forward_chunks chunks back to back on each SP chip): forward_metadata = the forward's metadata
         words as one uint32 device tensor (traceable), or chunks = its PrefillChunks (eager); forward_chunks defaults to
         len(chunks), else 1. Padding tokens are not routed, dispatched or computed by the routed experts; the shared
-        expert and the tail skip the row tiles holding none (MoEBlock.__call__)."""
+        expert and tail can skip trailing empty chunks. active_chunks bounds the live prefix in a chunk-aligned
+        latent plan. Full packs use automatic grouping when compatible with the same weights and buffers.
+        Plans without whole chunks per row block retain their ordinary loop and padding metadata."""
         R = sp_tp(self.mesh.shape, self.options.sp_axis)[0]  # (SP: the token shards)
         F = int(forward_chunks) if forward_chunks is not None else (len(chunks) if chunks is not None else 1)
         block = self._block(int(x.shape[-2]) * R, F)
@@ -589,6 +596,10 @@ class TtMoEBlockFfn:
             else:
                 start = int(actual_start or 0)
                 span = dict(actual_start=start, actual_end=start + int(actual_isl))
+        if active_chunks is not None:
+            assert 1 <= active_chunks <= F and self.options.chunk_aligned
+            if active_chunks < F and block.chunk_aligned:
+                span["active_chunks"] = active_chunks
         y = block(x, weights, **span)
         if not getattr(block, "_logged_l1_small", False):  # (the block's persistent words, all made)
             from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import l1_small_bytes
