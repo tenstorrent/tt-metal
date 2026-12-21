@@ -21,6 +21,7 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "converse_planner.hpp"
+#include "kernels/all_to_all_matmul_args.hpp"
 #include "kernels/converse_args.hpp"
 
 namespace ttnn::operations::experimental::all_to_all_matmul {
@@ -72,6 +73,8 @@ std::vector<ConverseCb> converse_cbs(const ConverseMeshPlan& plan) {
          DataType::BFLOAT8_B,
          geom.out_tile_bytes,
          converse::kTxBuffers * converse::kTxBatch * geom.tiles_per_packet},
+        // the tx writer's done counter (this call's; a peer bumps it at the same address on this chip)
+        {cv::cb::SYNC, DataType::UINT32, ::all_to_all_matmul::kSyncSlotBytes, 1},
     };
 }
 
@@ -122,7 +125,6 @@ ProgramDescriptor build_converse_chip_program(
     const AllToAllMatmulInputs& tensor_args,
     Tensor& output,
     const ConverseMeshPlan& mesh_plan,
-    const ConverseSemaphoreAddrs& sems,
     const ttnn::MeshCoordinate& coord) {
     const Tensor& input = tensor_args.input;
     const Tensor& weight = tensor_args.weight;
@@ -134,7 +136,6 @@ ProgramDescriptor build_converse_chip_program(
     const uint32_t n = geom.n;
     const CoreCoord grid = core_plan.grid;
     const uint32_t heads_per_core = core_plan.heads_per_core;
-    const std::vector<uint32_t> counter_addrs(sems.counter_addrs.begin(), sems.counter_addrs.begin() + heads_per_core);
 
     const converse::ChipPlan chip = converse::plan_chip(*mesh_device, coord, axis, geom, ring_plan, core_plan);
     const uint32_t r = chip.r;
@@ -162,6 +163,16 @@ ProgramDescriptor build_converse_chip_program(
             desc.semaphores.push_back(SemaphoreDescriptor{
                 .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = program_set, .initial_value = 0});
         }
+    }
+    // One block counter per worker head slot (bumped by the worker writer, polled by the fabric_tx reader): program
+    // semaphores of the worker cores, set to 0 by dispatch before any core of the program starts.
+    std::vector<uint32_t> counter_sems(heads_per_core, 0u);
+    for (auto& id : counter_sems) {
+        const auto free_id = desc.find_available_semaphore_id(core_plan.worker_cores.at(0), tt::CoreType::WORKER);
+        TT_FATAL(free_id.has_value(), "all_to_all_matmul (converse): no free semaphore id for a block counter");
+        id = *free_id;
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = core_plan.worker_set, .initial_value = 0});
     }
 
     // ---------------- worker tables ----------------
@@ -275,7 +286,7 @@ ProgramDescriptor build_converse_chip_program(
         common.push_back(r);                                             // cv::writer_common::MY_POS
         common.push_back(static_cast<uint32_t>(grid.x));                 // cv::writer_common::GRID_X
         common.push_back(cv::writer_common::COUNTERS + heads_per_core);  // cv::writer_common::TABLE_BASE
-        common.append(counter_addrs);                                    // cv::writer_common::COUNTERS
+        common.append(counter_sems);                                     // cv::writer_common::COUNTERS
         common.append(writer_table);
         TT_FATAL(
             cv::writer_common::COUNTERS + heads_per_core + writer_table.size() <= converse::kMaxCommonRuntimeArgs,
@@ -349,14 +360,14 @@ ProgramDescriptor build_converse_chip_program(
     tx_writer.compile_time_args[cv::tx_writer_ct::MAX_DESTS] = ring_plan.max_dests_per_tx;
     tx_writer.compile_time_args[cv::tx_writer_ct::HEAD_STRIDE] = head_stride;
     tx_writer.compile_time_args[cv::tx_writer_ct::ROW_STRIDE] = row_stride;
+    tx_writer.compile_time_args[cv::tx_writer_ct::CB_SYNC] = cv::cb::SYNC;
     TensorAccessorArgs(output.mesh_tensor()).append_to(tx_writer.compile_time_args);
     {
         static_assert(
             cv::tx_writer_common::OUT_ADDR == 0 && cv::tx_writer_common::MY_POS == 1 &&
-                cv::tx_writer_common::SEM_READY_ADDR == 2 && cv::tx_writer_common::SEM_DONE_ADDR == 3 &&
-                cv::tx_writer_common::COUNT == 4,
+                cv::tx_writer_common::READY_ADDR == 2 && cv::tx_writer_common::COUNT == 3,
             "all_to_all_matmul (converse): tx writer common args out of sync with the args header");
-        tx_writer.emplace_common_runtime_args({output.mesh_tensor(), r, sems.ready_addr, sems.done_addr});
+        tx_writer.emplace_common_runtime_args({output.mesh_tensor(), r, attrs.ready_semaphore_address});
     }
     for (const auto& [name, value] :
          tt::tt_metal::internal::get_fabric_kernel_defines(*mesh_device, tt::tt_fabric::FabricApiType::Linear)) {
@@ -405,6 +416,7 @@ ProgramDescriptor build_converse_chip_program(
             dw[cv::tx_writer_dest::DST_CHIP_ID] = static_cast<uint32_t>(dst_node.chip_id);
             dw[cv::tx_writer_dest::PEER_NOC_X] = static_cast<uint32_t>(peer_virt.x);
             dw[cv::tx_writer_dest::PEER_NOC_Y] = static_cast<uint32_t>(peer_virt.y);
+            dw[cv::tx_writer_dest::DST_POS] = sub.dst;
             dest_words.insert(dest_words.end(), dw.begin(), dw.end());
             for (uint32_t h : sub.heads) {
                 const auto& [wcore, hi] = chip.head_owner.at((sub.dst * geom.hpc) + h);
@@ -413,7 +425,7 @@ ProgramDescriptor build_converse_chip_program(
                 reader_args[base + cv::tx_reader_head::WORKER_NOC_X] = static_cast<uint32_t>(wv.x);
                 reader_args[base + cv::tx_reader_head::WORKER_NOC_Y] = static_cast<uint32_t>(wv.y);
                 reader_args[base + cv::tx_reader_head::HEAD_IDX] = hi;
-                reader_args[base + cv::tx_reader_head::COUNTER_ADDR] = counter_addrs.at(hi);
+                reader_args[base + cv::tx_reader_head::COUNTER_SEM] = counter_sems.at(hi);
                 TT_FATAL(h <= cv::head_word::H_LOCAL_MASK, "all_to_all_matmul (converse): head index does not fit");
                 head_words.push_back(h | (di << cv::head_word::DEST_SHIFT));
                 ++j;
@@ -445,24 +457,6 @@ ProgramDescriptor build_converse_chip_program(
 }
 
 }  // namespace
-
-tt::tt_metal::CoreRangeSet converse_semaphore_cores(tt::tt_metal::distributed::MeshDevice* mesh_device) {
-    const auto sub_device = mesh_device->get_sub_device_ids().at(0);
-    return mesh_device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device);
-}
-
-ConverseSemaphoreAddrs converse_semaphore_addrs(const std::vector<uint32_t>& addresses, uint32_t heads_per_core) {
-    TT_FATAL(
-        addresses.size() == 2u + heads_per_core,
-        "all_to_all_matmul (converse): {} semaphore addresses for ready, done and {} block counters",
-        addresses.size(),
-        heads_per_core);
-    return ConverseSemaphoreAddrs{
-        .ready_addr = addresses[0],
-        .done_addr = addresses[1],
-        .counter_addrs = std::vector<uint32_t>(addresses.begin() + 2, addresses.end()),
-    };
-}
 
 ConverseMeshPlan plan_converse(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
@@ -511,15 +505,13 @@ WorkloadDescriptor AllToAllMatmulConverseProgramFactory::create_workload_descrip
         tensor_args.weight,
         attrs.topology == tt::tt_fabric::Topology::Linear,
         attrs.row_blocks);
-    const ConverseSemaphoreAddrs sems =
-        converse_semaphore_addrs(attrs.semaphore_addresses, mesh_plan.core_plan.heads_per_core);
 
     WorkloadDescriptor workload;
     workload.programs.reserve(tensor_coords.coords().size());
     for (const auto& coord : tensor_coords.coords()) {
         workload.programs.push_back(
             {ttnn::MeshCoordinateRange(coord),
-             build_converse_chip_program(attrs, tensor_args, outputs.at(0), mesh_plan, sems, coord)});
+             build_converse_chip_program(attrs, tensor_args, outputs.at(0), mesh_plan, coord)});
     }
     return workload;
 }
