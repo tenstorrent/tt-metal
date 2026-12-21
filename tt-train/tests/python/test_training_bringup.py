@@ -18,7 +18,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 
-from ttml.models import HfArchitecture, hf_architecture, register_hf_model
+from ttml.models import Llama
 from ttml.training import register_preset
 from ttml.training.bringup import check_bringup, main
 
@@ -53,16 +53,13 @@ def fp32_dir(hf_dir, tmp_path_factory):
 
 @pytest.fixture
 def registries():
-    """The model types and presets as the test found them, afterwards."""
-    architectures = importlib.import_module("ttml.models.from_hf")._ARCHITECTURES
+    """The presets as the test found them, afterwards."""
     presets = importlib.import_module("ttml.training.presets")
     presets._load_builtins()
-    saved = dict(architectures), dict(presets._PRESETS)
+    saved = dict(presets._PRESETS)
     yield
-    architectures.clear()
-    architectures.update(saved[0])
     presets._PRESETS.clear()
-    presets._PRESETS.update(saved[1])
+    presets._PRESETS.update(saved)
 
 
 def _by_name(checks) -> dict:
@@ -70,20 +67,23 @@ def _by_name(checks) -> dict:
 
 
 @pytest.fixture
-def no_norm(registries):
-    """A bring-up's Llama whose spec leaves the final norm out."""
+def no_norm(monkeypatch):
+    """Patch Llama.hf_spec to leave the final norm out."""
     from dataclasses import replace
 
-    llama = hf_architecture("llama")
+    full_spec = Llama.hf_spec
 
-    def spec_without_norm(config, names=None):
-        full = llama.spec(config, names)
+    @classmethod
+    def spec_without_norm(cls, config, parameter_names=None, root=None):
+        full = full_spec(config, parameter_names, root=root)
         return replace(
-            full, rules=tuple(r for r in full.rules if "Llama/ln_fc/gamma" not in {t.name for t in r.ttml.tensors})
+            full,
+            rules=tuple(r for r in full.rules if "Llama/ln_fc/gamma" not in {t.name for t in r.ttml.tensors}),
+            prepare_load=None,
         )
 
-    register_hf_model("llama_no_norm", HfArchitecture(config=llama.config, model=llama.model, spec=spec_without_norm))
-    return "llama_no_norm"
+    monkeypatch.setattr(Llama, "hf_spec", spec_without_norm)
+    return "llama"
 
 
 def test_a_checkpoint_the_package_builds_passes_the_checks_that_need_no_device(hf_dir):
@@ -165,9 +165,23 @@ def test_a_presets_hf_config_must_be_the_checkpoints(hf_dir, registries):
     assert check.ok is False and f"its config.json has hidden_size {hidden}, not {2 * hidden}" in check.detail
 
 
-def test_the_command_line_reports_and_fails_on_a_failed_check(hf_dir, no_norm, capsys):
+def test_the_command_line_reports_and_fails_on_a_failed_check(hf_dir, monkeypatch, capsys):
+    from dataclasses import replace
+
     assert main([str(hf_dir), "--logits-tolerance", "0.05"]) == 0
-    assert main([str(hf_dir), "--model-type", no_norm]) == 1
+    full_spec = Llama.hf_spec
+
+    @classmethod
+    def spec_without_norm(cls, config, parameter_names=None, root=None):
+        full = full_spec(config, parameter_names, root=root)
+        return replace(
+            full,
+            rules=tuple(r for r in full.rules if "Llama/ln_fc/gamma" not in {t.name for t in r.ttml.tensors}),
+            prepare_load=None,
+        )
+
+    monkeypatch.setattr(Llama, "hf_spec", spec_without_norm)
+    assert main([str(hf_dir)]) == 1
     assert "FAIL  the layout reads every tensor" in capsys.readouterr().out
 
 

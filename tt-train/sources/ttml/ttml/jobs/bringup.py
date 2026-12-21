@@ -106,7 +106,8 @@ def check_bringup(
     cover (by default *hf_dir*, which a preset covers by its ``hf_config``). Returns every check; ``ok`` is False for a
     failed one, None for one that didn't apply. ``on_device`` adds the checks that build the model on a one-device
     mesh."""
-    from ttml.models import HfLora, check_hf, hf_architecture
+    from ttml.models import HfLora, check_hf
+    from ttml.parallel import TPStrategy
 
     from .presets import apply_preset, presets
 
@@ -146,11 +147,14 @@ def check_bringup(
         )
         if not sizes:
             raise _NotApplicable("no preset of the model uses tensor parallel")
-        architecture = hf_architecture(spec.model_type)
-        if architecture.check_tensor_parallel is None:
-            raise AssertionError(f"presets split the model over {sizes} devices, and it has no tensor parallel")
         for size in sizes:
-            architecture.check_tensor_parallel(spec.config, size)
+            check_hf(
+                hf_dir,
+                max_sequence_length=max_sequence_length,
+                tp_strategy=TPStrategy.TENSOR,
+                tp_size=size,
+                model_type=model_type,
+            )
         return f"splits over {sizes} devices"
 
     _run(checks, "the presets' tensor-parallel splits", tensor_parallel)
