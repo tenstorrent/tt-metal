@@ -37,11 +37,12 @@ def _qwen3(directory, tied=False):
 
 
 def test_models_import_stays_decoupled_from_formats_and_does_not_shadow():
-    # Importing ttml.models must keep ttml.formats lazy (module lives at _from_hf so function from_hf never shadows it).
-    import ttml.models._from_hf as from_hf_mod
+    # Importing ttml.models keeps ttml.formats lazy and exposes builder alongside from_hf without shadowing.
+    import ttml.models.builder as builder_mod
 
-    assert callable(ttml.models.from_hf) and from_hf_mod.from_hf is ttml.models.from_hf
-    assert hasattr(from_hf_mod, "read_hf_config")
+    assert callable(ttml.models.from_hf) and builder_mod.from_hf is ttml.models.from_hf
+    assert ttml.models.builder is builder_mod
+    assert hasattr(builder_mod, "read_hf_config")
 
 
 def test_check_hf_reads_a_llama_and_its_lora_targets(tmp_path):

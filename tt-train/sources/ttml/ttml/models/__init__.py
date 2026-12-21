@@ -88,7 +88,7 @@ from .nanogpt import NanoGPT, NanoGPTConfig, create_nanogpt
 from .llama import Llama, LlamaConfig
 from .deepseek import DeepSeek, DeepSeekConfig
 from .qwen3 import Qwen3, Qwen3Config
-from ._from_hf import (
+from .builder import (
     HfLora,
     HfModel,
     HfModelSpec,
