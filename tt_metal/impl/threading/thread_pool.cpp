@@ -425,7 +425,7 @@ public:
         tail_.store(tail + 1, std::memory_order_seq_cst);
     }
 
-    // Tasks pushed so far; any thread may read it.
+    // Tasks pushed so far; any thread may read it, but only the producer is sure to see the latest count.
     uint64_t pushed() const { return tail_.load(std::memory_order_relaxed); }
 
     // Consumer.
