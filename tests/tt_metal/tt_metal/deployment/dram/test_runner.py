@@ -2,11 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Optional, AsyncIterator, Iterator, TextIO
+from typing import Optional, AsyncIterator, TextIO
 from dataclasses import dataclass
 from argparse import ArgumentParser
 from enum import Enum, auto
 from sys import stdout
+from queue import Queue, Empty
+from threading import Thread
+import requests
 import asyncio
 import json
 import os
@@ -268,15 +271,58 @@ async def parse_logs_stream(inf: asyncio.StreamReader, outf: Optional[TextIO]) -
             yield r
 
 
-async def parse_logs(inf: asyncio.StreamReader, outf: Optional[TextIO]) -> list[Event]:
-    evs = []
-    async for e in parse_logs_stream(inf, outf):
-        evs.append(e)
+def batch_worker(q: Queue, http_post_url: str):
+    with requests.Session() as session:
+        done = False
+        while not done:
+            data = q.get()
+            batch = []
+            while True:
+                if data == "DONE":
+                    done = True
+                    break
+                batch.append(data)
+                try:
+                    data = q.get_nowait()
+                except Empty:
+                    break
+            if batch:
+                try:
+                    session.post(http_post_url, json=batch, timeout=5).raise_for_status()
+                except requests.RequestException as error:
+                    print(f"Batch request failed: {error}")
 
-    return evs
+
+def publish_bank(
+    test: str, chipid: str, bank_id: int, chips: dict, errors: list[dict], q: Optional[Queue], detailed: bool
+):
+    if q is None:
+        return
+    chip = chips[chipid]
+    bank_errors = [error for error in errors if error["dev_id"] == chipid and error["bank"] == bank_id]
+    run = TestRun(test, bank_errors, {chipid: TestedChips(chip.bdf, {bank_id: chip.banks[bank_id]})}, "")
+    report = run.to_dict(detailed=detailed)
+    payload = {
+        "test": test,
+        "dev_id": chipid,
+        "bdf": chip.bdf,
+        "bank": bank_id,
+        **report["chips"][chipid]["banks"][bank_id],
+    }
+    if detailed:
+        payload["errors"] = report["errors"]
+    q.put(payload)
 
 
-def parse_evs(evs: list[Event], bdfs: dict[str, str]) -> Iterator[TestRun]:
+async def process_logs(
+    events: AsyncIterator[Event], bdfs: dict[str, str], q: Optional[Queue], detailed: bool
+) -> list[TestRun]:
+    return [run async for run in parse_evs(events, bdfs, q, detailed)]
+
+
+async def parse_evs(
+    evs: AsyncIterator[Event], bdfs: dict[str, str], q: Optional[Queue], detailed: bool
+) -> AsyncIterator[TestRun]:
     test: str = ""
     runs: list[TestRun] = []
     errors: list[dict] = []
@@ -287,8 +333,7 @@ def parse_evs(evs: list[Event], bdfs: dict[str, str]) -> Iterator[TestRun]:
         if chipid not in chips:
             chips[chipid] = TestedChips(extra["bdf"], {})
 
-    it = iter(evs)
-    for e in it:
+    async for e in evs:
         if e.typ == EventType.TESTSTART:
             test = e.extra["name"]
             errors = []
@@ -297,6 +342,7 @@ def parse_evs(evs: list[Event], bdfs: dict[str, str]) -> Iterator[TestRun]:
             runs.append(TestRun(test, errors, chips, e.extra["status"]))
             errors = []
             chips = {}
+            test = ""
         elif e.typ == EventType.MISMATCH:
             errors.append(e.extra)
             ensure_chip(e.extra)
@@ -313,6 +359,7 @@ def parse_evs(evs: list[Event], bdfs: dict[str, str]) -> Iterator[TestRun]:
             chips[e.extra["dev_id"]].banks[e.extra["bank"]] = b
             b.passed = b.write_errors == 0 and b.read_errors == 0
             # print(chips)
+            publish_bank(test, e.extra["dev_id"], e.extra["bank"], chips, errors, q, detailed)
         elif e.typ == EventType.BANKTABLE:
             chipid = next((dev_id for dev_id, bdf in bdfs.items() if bdf == e.extra["bdf"]), None)
             if chipid is None:
@@ -325,8 +372,10 @@ def parse_evs(evs: list[Event], bdfs: dict[str, str]) -> Iterator[TestRun]:
                 bank.passed = status == "OK" and bank.passed is not False
                 if bank.passed:
                     bank.write_errors = bank.read_errors = 0
+                publish_bank(test, chipid, bank_id, chips, errors, q, detailed)
 
-    yield from runs
+    for run in runs:
+        yield run
 
 
 def table(title: str, headers: list[str], rows: list[list], *, color_status: bool = False) -> str:
@@ -394,14 +443,12 @@ def print_results(runs: list[TestRun], bdfs: dict[str, str], outf: TextIO = stdo
     print_summary(runs, outf)
 
 
-async def parse_file(file: str, outf: Optional[TextIO]) -> list[Event]:
-    events = []
+async def parse_file(file: str, outf: Optional[TextIO]) -> AsyncIterator[Event]:
     with open(file, encoding="utf-8") as stream:
         for line in stream:
             event = parse_line(line.strip(), outf)
             if event is not None:
-                events.append(event)
-    return events
+                yield event
 
 
 def parse_filter(input: str, parser: ArgumentParser) -> str:
@@ -432,6 +479,7 @@ async def main():
     parser.add_argument("-o", type=str, help="Output path for the json file")
     parser.add_argument("-l", type=str, help="File path to output logs to")
     parser.add_argument("-d", action="store_true", help="Include individual mismatch records")
+    parser.add_argument("-u", type=str, help="Optional HTTP URL to post completed bank results to")
     opts = parser.parse_args()
 
     filter = parse_filter(opts.t, parser) if opts.t is not None else "*DramDeployment_*"
@@ -449,23 +497,37 @@ async def main():
     if logf:
         print(f"Writing logs to '{logpath}'")
 
-    if opts.i:
-        evs = await parse_file(opts.i, logf)
-    else:
-        program = "build/test/tt_metal/unit_tests_deployment"
-        args = [f"--gtest_filter={filter}"]
+    bdfs = {}
+    q = Queue() if opts.u else None
+    worker = None
+    if opts.u:
+        print("Sending data to:", opts.u)
+        worker = Thread(target=batch_worker, daemon=True, args=(q, opts.u))
+        worker.start()
 
-        env = os.environ
-        if not opts.v:
-            env["TT_LOGGER_TYPES"] = "Test"
+    try:
+        if opts.i:
+            runs = await process_logs(parse_file(opts.i, logf), bdfs, q, opts.d)
+        else:
+            program = "build/test/tt_metal/unit_tests_deployment"
+            args = [f"--gtest_filter={filter}"]
 
-        proc = await asyncio.create_subprocess_exec(program, *args, stdout=asyncio.subprocess.PIPE, env=env)
+            env = os.environ
+            if not opts.v:
+                env["TT_LOGGER_TYPES"] = "Test"
 
-        exit_status, evs = await asyncio.gather(proc.wait(), parse_logs(proc.stdout, logf))
+            proc = await asyncio.create_subprocess_exec(program, *args, stdout=asyncio.subprocess.PIPE, env=env)
+
+            exit_status, runs = await asyncio.gather(
+                proc.wait(), process_logs(parse_logs_stream(proc.stdout, logf), bdfs, q, opts.d)
+            )
+
+    finally:
+        if worker is not None:
+            q.put("DONE")
+            worker.join()
 
     # pprint.pp(evs)
-    bdfs = {}
-    runs = list(parse_evs(evs, bdfs))
     # pprint.pp(runs)
     # pprint.pp(bdfs)
     # print(runs_to_json(runs, sort_keys=True, indent=4))
