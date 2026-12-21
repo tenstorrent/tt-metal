@@ -50,8 +50,11 @@ fi
 date -u
 echo "$item"
 free -h
-TT_METAL_MOCK_CLUSTER_DESC_PATH="$PWD/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml" \
-    python3 "$tests/flash41/prepare.py"
+(
+    export TT_METAL_MOCK_CLUSTER_DESC_PATH="$PWD/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml"
+    PREFILL_HF_MODEL="$DSV41_HF" python3 -m models.demos.deepseek_v3_d_p.tt.deepseek_v41.prepare_cache
+    python3 "$tests/flash41/check_reference.py"
+)
 scripts/run_safe_pytest.sh --run-all "$item" -vv -s --durations=0 --junitxml="$out/result.xml"
 python3 - "$out/result.xml" <<'PY'
 import sys

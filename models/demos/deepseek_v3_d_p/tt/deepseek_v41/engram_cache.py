@@ -181,15 +181,3 @@ def prepare(
             replace(artifact, path=partial).manifest.unlink()
     artifact.publish()
     return target
-
-
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("cache", type=Path)
-    args = parser.parse_args()
-    checkpoint = FlashCheckpoint(args.checkpoint)
-    for layer_id in checkpoint.text["engram_layer_ids"]:
-        print(prepare(checkpoint, args.cache, layer_id))
