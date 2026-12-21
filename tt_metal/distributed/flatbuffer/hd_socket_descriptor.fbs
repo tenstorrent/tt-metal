@@ -1,3 +1,5 @@
+include "socket_peer_descriptor.fbs";
+
 namespace tt.tt_metal.distributed.flatbuffer;
 
 table HDSocketDescriptor {
@@ -45,6 +47,9 @@ table HDSocketDescriptor {
     // Appended last so old readers that don't know about this field still
     // parse the descriptor correctly.
     mesh_coord: [uint32];
+
+    // Endpoint core type; old descriptors read Worker.
+    core_type: SocketCoreType;
 }
 
 root_type HDSocketDescriptor;

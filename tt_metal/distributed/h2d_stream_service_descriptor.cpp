@@ -6,6 +6,7 @@
 
 #include "h2d_stream_service_descriptor_generated.h"
 #include "hd_socket_descriptor_generated.h"
+#include "tt_metal/distributed/mesh_socket_serialization.hpp"
 
 #include <tt_stl/assert.hpp>
 
@@ -47,7 +48,8 @@ flatbuffers::Offset<flatbuffer::HDSocketDescriptor> build_socket_descriptor_offs
         src.pcie_alignment,
         src.bytes_acked_device_offset,
         src.connector_state_offset,
-        fb_mesh_coord);
+        fb_mesh_coord,
+        to_socket_core_type(src.core_type));
 }
 
 // Like HDSocketDescriptor::read_from_file but decodes an embedded sub-table rather than a root table.
@@ -66,6 +68,7 @@ HDSocketDescriptor decode_socket_descriptor(const flatbuffer::HDSocketDescriptor
     desc.device_id = fb.device_id();
     desc.core_x = fb.core_x();
     desc.core_y = fb.core_y();
+    desc.core_type = from_socket_core_type(fb.core_type());
     desc.virtual_core_x = fb.virtual_core_x();
     desc.virtual_core_y = fb.virtual_core_y();
     desc.pcie_alignment = fb.pcie_alignment();

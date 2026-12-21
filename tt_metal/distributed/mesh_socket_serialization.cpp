@@ -7,6 +7,24 @@
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
 namespace tt::tt_metal::distributed {
+
+flatbuffer::SocketCoreType to_socket_core_type(CoreType core_type) {
+    switch (core_type) {
+        case CoreType::WORKER: return flatbuffer::SocketCoreType::Worker;
+        case CoreType::ETH: return flatbuffer::SocketCoreType::Eth;
+        default:
+            TT_THROW("A socket core is a worker or an Ethernet core, not core type {}", static_cast<int>(core_type));
+    }
+}
+
+CoreType from_socket_core_type(flatbuffer::SocketCoreType core_type) {
+    switch (core_type) {
+        case flatbuffer::SocketCoreType::Worker: return CoreType::WORKER;
+        case flatbuffer::SocketCoreType::Eth: return CoreType::ETH;
+    }
+    TT_THROW("Unknown socket core type {} in a socket descriptor", static_cast<uint32_t>(core_type));
+}
+
 namespace {
 
 flatbuffers::Offset<distributed::flatbuffer::CoreCoord> to_flatbuffer(
@@ -20,21 +38,12 @@ flatbuffers::Offset<distributed::flatbuffer::MeshCoordinate> to_flatbuffer(
     return distributed::flatbuffer::CreateMeshCoordinate(builder, values_vector);
 }
 
-distributed::flatbuffer::SocketCoreType to_flatbuffer(CoreType core_type) {
-    switch (core_type) {
-        case CoreType::WORKER: return distributed::flatbuffer::SocketCoreType::Worker;
-        case CoreType::ETH: return distributed::flatbuffer::SocketCoreType::Eth;
-        default:
-            TT_THROW("A socket core is a worker or an Ethernet core, not core type {}", static_cast<int>(core_type));
-    }
-}
-
 flatbuffers::Offset<distributed::flatbuffer::MeshCoreCoord> to_flatbuffer(
     flatbuffers::FlatBufferBuilder& builder, const MeshCoreCoord& mesh_core_coord) {
     auto device_coord = to_flatbuffer(builder, mesh_core_coord.device_coord);
     auto core_coord = to_flatbuffer(builder, mesh_core_coord.core_coord);
     return distributed::flatbuffer::CreateMeshCoreCoord(
-        builder, device_coord, core_coord, to_flatbuffer(mesh_core_coord.core_type));
+        builder, device_coord, core_coord, to_socket_core_type(mesh_core_coord.core_type));
 }
 
 flatbuffers::Offset<distributed::flatbuffer::SocketConnection> to_flatbuffer(
@@ -84,14 +93,6 @@ MeshCoordinate from_flatbuffer(const distributed::flatbuffer::MeshCoordinate* fb
     return MeshCoordinate(ttsl::Span<const uint32_t>{flat_buf->data(), flat_buf->size()});
 }
 
-CoreType from_flatbuffer(distributed::flatbuffer::SocketCoreType core_type) {
-    switch (core_type) {
-        case distributed::flatbuffer::SocketCoreType::Worker: return CoreType::WORKER;
-        case distributed::flatbuffer::SocketCoreType::Eth: return CoreType::ETH;
-    }
-    TT_THROW("Unknown socket core type {} in a socket peer descriptor", static_cast<uint32_t>(core_type));
-}
-
 MeshCoreCoord from_flatbuffer(const distributed::flatbuffer::MeshCoreCoord* fb_mesh_core_coord) {
     TT_FATAL(
         fb_mesh_core_coord->device_coord(),
@@ -103,7 +104,7 @@ MeshCoreCoord from_flatbuffer(const distributed::flatbuffer::MeshCoreCoord* fb_m
     return MeshCoreCoord{
         from_flatbuffer(fb_mesh_core_coord->device_coord()),
         from_flatbuffer(fb_mesh_core_coord->core_coord()),
-        from_flatbuffer(fb_mesh_core_coord->core_type())};
+        from_socket_core_type(fb_mesh_core_coord->core_type())};
 }
 
 SocketConnection from_flatbuffer(const distributed::flatbuffer::SocketConnection* fb_socket_connection) {
