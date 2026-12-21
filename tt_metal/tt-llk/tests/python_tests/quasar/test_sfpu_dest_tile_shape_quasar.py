@@ -4,11 +4,18 @@
 """
 SFPU ops that name no tile shape must address Dest the way the copy that filled it did.
 
-A Dest section takes two tiles of the swept shape at indices 0 and 1. The kernel negates each
-in place and adds them into index 0 or 1, through the macros the Compute API uses, then packs
-that index. On a tile shorter than 32x32 the result is only right when the SFPU ops size a Dest
-index by the stride the last math init recorded (tt-metal #68137).
+A Dest section takes three tiles of the swept shape at indices 0, 1 and 2. The kernel runs
+one SFPU chain on them through the macros the Compute API uses, then packs all three:
+
+* negate and add: negate tiles 0 and 1 in place and add them into index 0 or 1;
+* where: select between tiles 1 and 2 by tile 0, into index 0 or 1.
+
+On a tile shorter than 32x32 the result is only right when the SFPU ops size a Dest index by
+the stride the last math init recorded (tt-metal #68137), and the tiles and faces a call does
+not name only keep their data when its vector mode stays inside the tile.
 """
+
+from dataclasses import dataclass
 
 import pytest
 import torch
@@ -18,6 +25,7 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     UnpackerEngine,
+    VectorMode,
     format_dict,
 )
 from helpers.param_config import input_output_formats, parametrize, runtime
@@ -35,32 +43,81 @@ from helpers.test_variant_parameters import (
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
+    RuntimeParameter,
+    TemplateParameter,
 )
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
-TILES_PER_BLOCK = 2
+TILES_PER_BLOCK = 3
 # Three Dest sections walk bank 0 -> 1 -> 0 under SyncHalf.
 NUM_SECTIONS = 3
 
-# (format, Dest width, unpack to Dest): both ways of filling a 16-bit Dest, and the 32-bit Dest.
+# (format, Dest width, unpack to Dest): both ways of filling a 16-bit Dest and a 32-bit Dest.
+# The FPU datacopy into a 32-bit Dest is the copy_tile route of a bfloat16 operand.
 DEST_FILL_VARIANTS = [
     (DataFormat.Float16_b, DestAccumulation.No, False),
     (DataFormat.Float16_b, DestAccumulation.No, True),
+    (DataFormat.Float16_b, DestAccumulation.Yes, False),
     (DataFormat.Float32, DestAccumulation.Yes, True),
 ]
 
 # 64-, 32- and 16-row Dest slots: four faces, two faces side by side or stacked, one face.
 TILE_DIMENSIONS = [[32, 32], [16, 32], [32, 16], [16, 16]]
 
+FACE_ELEMENTS = 16 * 16
+FACES_OF_32X32_TILE = 4
+# R and C select faces of a 32x32 tile only; a smaller tile is walked whole.
+SELECTED_FACES_OF_32X32_TILE = {VectorMode.R: (0, 1), VectorMode.C: (0, 2)}
+
+
+@dataclass
+class SFPU_DEST_WHERE(TemplateParameter):
+    """Compile-time SFPU chain: where through the replayed face walk, or negate and add."""
+
+    sfpu_dest_where: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool SFPU_DEST_WHERE = {str(self.sfpu_dest_where).lower()};"
+
+
+@dataclass
+class SFPU_VECTOR_MODE(RuntimeParameter):
+    """Vector mode of every SFPU call of the chain, as the ckernel::VectorMode value."""
+
+    sfpu_vector_mode: VectorMode = VectorMode.RC
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr std::uint32_t SFPU_VECTOR_MODE = {self.sfpu_vector_mode.value};"
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t SFPU_VECTOR_MODE;", "I"
+
+
+def _processed_mask(vector_mode: VectorMode, num_faces: int) -> torch.Tensor:
+    """1-D bool mask of the datums of a flat tile that an SFPU call in `vector_mode` works on."""
+    faces = range(num_faces)
+    if num_faces == FACES_OF_32X32_TILE:
+        faces = SELECTED_FACES_OF_32X32_TILE.get(vector_mode, faces)
+    mask = torch.zeros(num_faces * FACE_ELEMENTS, dtype=torch.bool)
+    for face in faces:
+        mask[face * FACE_ELEMENTS : (face + 1) * FACE_ELEMENTS] = True
+    return mask
+
 
 @pytest.mark.quasar
 @parametrize(
     dest_fill=DEST_FILL_VARIANTS,
+    where=[False, True],
     tile_dimensions=runtime(TILE_DIMENSIONS),
     dst_tile_idx=runtime([0, 1]),
+    vector_mode=runtime([VectorMode.RC, VectorMode.R, VectorMode.C]),
 )
-def test_sfpu_dest_tile_shape_quasar(dest_fill, tile_dimensions, dst_tile_idx):
+def test_sfpu_dest_tile_shape_quasar(
+    dest_fill, where, tile_dimensions, dst_tile_idx, vector_mode
+):
     data_format, dest_acc, unpack_to_dest = dest_fill
     formats = input_output_formats([data_format], same=True)[0]
     tile_shape = construct_tile_shape(tile_dimensions)
@@ -78,13 +135,30 @@ def test_sfpu_dest_tile_shape_quasar(dest_fill, tile_dimensions, dst_tile_idx):
     )
     assert tile_cnt_A == tile_cnt
 
-    # The ops are elementwise, so the order of the datums inside a tile does not matter.
-    tiles = src_A.to(torch.float32).reshape(tile_cnt, -1)
-    golden_tensor = (
-        (-(tiles[0::TILES_PER_BLOCK] + tiles[1::TILES_PER_BLOCK]))
-        .flatten()
-        .to(format_dict[formats.output_format])
-    )
+    # Tiles are stored face by face, so a face is a run of FACE_ELEMENTS datums of a flat tile.
+    tiles = src_A.reshape(tile_cnt, -1).clone()
+    if where:
+        # Every other datum of the condition tile selects the false operand.
+        tiles[0::TILES_PER_BLOCK, 0::2] = 0
+        src_A = tiles.flatten()
+    tiles = tiles.to(torch.float32)
+
+    tile_0, tile_1, tile_2 = (tiles[i::TILES_PER_BLOCK] for i in range(TILES_PER_BLOCK))
+    if where:
+        processed = {dst_tile_idx: torch.where(tile_0 != 0, tile_1, tile_2)}
+    else:
+        processed = {0: -tile_0, 1: -tile_1, dst_tile_idx: -(tile_0 + tile_1)}
+
+    # A datum outside the processed faces, or of a tile the chain does not write, keeps its input.
+    mask = _processed_mask(vector_mode, num_faces)
+    golden_tiles = tiles.clone()
+    for tile_idx, result in processed.items():
+        golden_tiles[tile_idx::TILES_PER_BLOCK, mask] = result[:, mask]
+    untouched = torch.ones_like(golden_tiles, dtype=torch.bool)
+    for tile_idx in processed:
+        untouched[tile_idx::TILES_PER_BLOCK, mask] = False
+
+    golden_tensor = golden_tiles.flatten().to(format_dict[formats.output_format])
 
     configuration = TestConfig(
         "sources/quasar/sfpu_dest_tile_shape_quasar_test.cpp",
@@ -95,6 +169,7 @@ def test_sfpu_dest_tile_shape_quasar(dest_fill, tile_dimensions, dst_tile_idx):
                 UnpackerEngine.UnpDest if unpack_to_dest else UnpackerEngine.UnpA
             ),
             DEST_SYNC(DestSync.Half),
+            SFPU_DEST_WHERE(where),
         ],
         runtimes=[
             TILE_COUNT(tile_cnt),
@@ -106,6 +181,7 @@ def test_sfpu_dest_tile_shape_quasar(dest_fill, tile_dimensions, dst_tile_idx):
             SFPU_TILE_INDICES(
                 src0_tile_idx=0, src1_tile_idx=1, dst_tile_idx=dst_tile_idx
             ),
+            SFPU_VECTOR_MODE(vector_mode),
         ],
         variant_stimuli=StimuliConfig(
             src_A,
@@ -115,7 +191,7 @@ def test_sfpu_dest_tile_shape_quasar(dest_fill, tile_dimensions, dst_tile_idx):
             formats.output_format,
             tile_count_A=tile_cnt,
             tile_count_B=tile_cnt,
-            tile_count_res=NUM_SECTIONS,
+            tile_count_res=tile_cnt,
             num_faces=num_faces,
             face_r_dim=tile_shape.face_r_dim,
             tile_dimensions=tile_dimensions,
@@ -127,6 +203,12 @@ def test_sfpu_dest_tile_shape_quasar(dest_fill, tile_dimensions, dst_tile_idx):
 
     res_from_L1 = configuration.run().result
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
+
+    # Copy and pack are exact for these formats, so data the chain must not write reads back bit for bit.
+    untouched = untouched.flatten()
+    assert torch.equal(
+        res_tensor[untouched], golden_tensor[untouched]
+    ), "The SFPU chain wrote outside the tiles and faces it names"
 
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format

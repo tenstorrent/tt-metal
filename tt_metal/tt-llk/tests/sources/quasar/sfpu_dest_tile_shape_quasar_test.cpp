@@ -2,12 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Each Dest section takes two input tiles of the swept tile shape: buffer_A[2 * block] -> Dest[0] and
-// buffer_A[2 * block + 1] -> Dest[1]. SFPU negates both tiles in place and adds them into Dest[DST_TILE_IDX],
-// which PACK reads: buffer_Res[block] = -(Dest[0] + Dest[1]).
+// Each Dest section takes three input tiles of the swept tile shape, buffer_A[3 * block + i] -> Dest[i], runs one SFPU
+// chain on them and packs all three back, buffer_Res[3 * block + i] = Dest[i]:
+//   * SFPU_DEST_WHERE=false: negate Dest[0] and Dest[1] in place, then add them into Dest[DST_TILE_IDX]
+//   * SFPU_DEST_WHERE=true:  where(Dest[0], Dest[1], Dest[2]) into Dest[DST_TILE_IDX], through the replayed face walk
 //
 // The SFPU calls name no tile shape, as the Compute API's do, so every Dest index has to land on the tile the copy
-// put there and RC has to stay inside it. Two ways of filling Dest, selected by `unpack_to_dest`:
+// put there and the vector mode has to stay inside it: Python checks the tiles the chain must leave alone too. Two
+// ways of filling Dest, selected by `unpack_to_dest`:
 //   * unpack_to_dest=false: UNPACK -> SrcA -> FPU datacopy -> Dest
 //   * unpack_to_dest=true:  UNPACK writes Dest directly
 
@@ -19,7 +21,9 @@
 #include "quasar_test_common.h"
 #include "sfpu_stub.h"
 
-constexpr std::uint32_t TILES_PER_BLOCK = 2;
+constexpr std::uint32_t TILES_PER_BLOCK = 3;
+// The third tile of a section: the false operand of where, and the tile the negate and add chain must not reach.
+constexpr std::uint32_t SFPU_DEST_GUARD_TILE_IDX = 2;
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -99,9 +103,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "cfg_defines.h"
 #include "ckernel_sfpu_binary.h"
 #include "ckernel_sfpu_negative.h"
+#include "ckernel_sfpu_where.h"
 #include "cmath_common.h"
 #include "llk_math_common.h"
 #include "llk_math_eltwise_binary_sfpu_macros.h"
+#include "llk_math_eltwise_ternary_sfpu_macros.h"
 #include "llk_math_eltwise_unary_datacopy.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #include "llk_sfpu_common.h"
@@ -117,12 +123,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t NUM_BLOCKS    = params.NUM_BLOCKS;
-    const std::uint32_t SRC0_TILE_IDX = params.SRC0_TILE_IDX;
-    const std::uint32_t SRC1_TILE_IDX = params.SRC1_TILE_IDX;
-    const std::uint32_t DST_TILE_IDX  = params.DST_TILE_IDX;
+    const std::uint32_t NUM_BLOCKS       = params.NUM_BLOCKS;
+    const std::uint32_t SRC0_TILE_IDX    = params.SRC0_TILE_IDX;
+    const std::uint32_t SRC1_TILE_IDX    = params.SRC1_TILE_IDX;
+    const std::uint32_t DST_TILE_IDX     = params.DST_TILE_IDX;
+    const std::uint32_t SFPU_VECTOR_MODE = params.SFPU_VECTOR_MODE;
 #endif
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
+    const VectorMode vector_mode            = static_cast<VectorMode>(SFPU_VECTOR_MODE);
 
     if constexpr (unpack_to_dest)
     {
@@ -148,7 +156,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(
             tensor_shape.total_num_faces() * tensor_shape.face_r_dim /*num_rows_per_matrix*/, 1 /*num_matrices*/);
     }
-    _llk_math_eltwise_sfpu_init_();
+    if constexpr (SFPU_DEST_WHERE)
+    {
+        _llk_math_eltwise_ternary_sfpu_init_<SfpuType::where>();
+    }
+    else
+    {
+        _llk_math_eltwise_sfpu_init_();
+    }
 
     for (std::uint32_t block = 0; block < static_cast<std::uint32_t>(NUM_BLOCKS); block++)
     {
@@ -161,18 +176,35 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
         }
 
-        // Negating tile 0 over RC must leave tile 1 alone, and negating tile 1 must find it.
-        SFPU_UNARY_CALL(dest_sync, is_fp32_dest_acc_en, _calculate_negative_, (false /*APPROXIMATION_MODE*/, SFPU_ITERATIONS), SRC0_TILE_IDX, VectorMode::RC);
-        SFPU_UNARY_CALL(dest_sync, is_fp32_dest_acc_en, _calculate_negative_, (false /*APPROXIMATION_MODE*/, SFPU_ITERATIONS), SRC1_TILE_IDX, VectorMode::RC);
-        SFPU_BINARY_CALL(
-            dest_sync,
-            is_fp32_dest_acc_en,
-            calculate_sfpu_binary,
-            (false /*APPROXIMATION_MODE*/, BinaryOp::ADD, SFPU_ITERATIONS, is_fp32_dest_acc_en),
-            SRC0_TILE_IDX,
-            SRC1_TILE_IDX,
-            DST_TILE_IDX,
-            VectorMode::RC);
+        if constexpr (SFPU_DEST_WHERE)
+        {
+            // The sfpmem mode of Float32 is DEFAULT, which loads and stores the float tiles of either Dest width.
+            SFPU_TERNARY_CALL(
+                dest_sync,
+                is_fp32_dest_acc_en,
+                calculate_where,
+                (DataFormat::Float32, false /*APPROXIMATION_MODE*/),
+                SRC0_TILE_IDX,
+                SRC1_TILE_IDX,
+                SFPU_DEST_GUARD_TILE_IDX,
+                DST_TILE_IDX,
+                vector_mode);
+        }
+        else
+        {
+            // Negating tile 0 must leave tile 1 alone, and negating tile 1 must find it and leave tile 2 alone.
+            SFPU_UNARY_CALL(dest_sync, is_fp32_dest_acc_en, _calculate_negative_, (false /*APPROXIMATION_MODE*/, SFPU_ITERATIONS), SRC0_TILE_IDX, vector_mode);
+            SFPU_UNARY_CALL(dest_sync, is_fp32_dest_acc_en, _calculate_negative_, (false /*APPROXIMATION_MODE*/, SFPU_ITERATIONS), SRC1_TILE_IDX, vector_mode);
+            SFPU_BINARY_CALL(
+                dest_sync,
+                is_fp32_dest_acc_en,
+                calculate_sfpu_binary,
+                (false /*APPROXIMATION_MODE*/, BinaryOp::ADD, SFPU_ITERATIONS, is_fp32_dest_acc_en),
+                SRC0_TILE_IDX,
+                SRC1_TILE_IDX,
+                DST_TILE_IDX,
+                vector_mode);
+        }
         _llk_math_set_dvalid_<p_cleardvalid::SFPU, dest_sync>();
     }
 
@@ -197,9 +229,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t NUM_BLOCKS   = params.NUM_BLOCKS;
-    const std::uint32_t DST_TILE_IDX = params.DST_TILE_IDX;
-    const Operand& buffer_Res        = params.buffer_Res;
+    const std::uint32_t NUM_BLOCKS = params.NUM_BLOCKS;
+    const Operand& buffer_Res      = params.buffer_Res;
 #endif
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
 
@@ -220,7 +251,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     for (std::uint32_t block = 0; block < static_cast<std::uint32_t>(NUM_BLOCKS); block++)
     {
-        _llk_pack_(DST_TILE_IDX, block /*start_l1_tile_idx*/, tensor_shape);
+        for (std::uint32_t tile = 0; tile < TILES_PER_BLOCK; tile++)
+        {
+            _llk_pack_(tile, block * TILES_PER_BLOCK + tile /*start_l1_tile_idx*/, tensor_shape);
+        }
         _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
     }
 }
