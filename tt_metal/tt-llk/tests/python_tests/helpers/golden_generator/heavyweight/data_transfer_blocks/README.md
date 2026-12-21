@@ -973,7 +973,9 @@ integer exactly, so one tensor serves the float and the integer instructions.
 | `Dst.values`, `Dst.format` | `[1024, 16]`, one `DataFormat` | Bank 0 only, every row in the format the last write or store left |
 | `SrcSBank.values`, `SrcSBank.format` | `[slices, 24, 16]`, one `DataFormat` | One bank per slice of a tile, 24 rows or 12 of a 32-bit format. The format is the record the unpacker leaves |
 | `VectorUnit.lreg` | `[17, passes, 32]` | LReg[0..7] start at zero, LReg[8..15] hold their constants and reset values |
-| `lane_flags`, `use_lane_flags` | `[passes, 32]` | `lane_enabled()` is IsLaneEnabled. LaneConfig is modelled only in its reset state |
+| `lane_flags`, `use_lane_flags` | `[passes, 32]` | `lane_enabled()` is IsLaneEnabled |
+| `lane_config` | `[passes, 32]` | LaneConfig, of which only ENABLE_DEST_INDEX is modelled |
+| `dest_bits` | `[8, passes, 32]` | The lanes of LReg[0..7] holding a float Dest's bits from an opaque load |
 
 Get them from the blocks: `dst = blocks.sfpu_dst()`, then
 `vu = blocks.sfpu_vector_unit(dst, passes)`, or with
@@ -984,8 +986,8 @@ loads, so one call stands for the pair of SFPLOADIs a 32-bit constant takes.
 
 | Instruction | Modelled |
 |---|---|
-| `sfpload`, `sfpstore` | Modes SRCB, BF16, FP32, INT32, INT8, UINT8, INT16, UINT16. 4 rows of 8 lanes, even or odd columns by address bit 1. SRCB takes the format the register holds, and a load has to read that format. A store leaves Dest in its own format, and keeps what that format keeps (below). `reg=SfpuReg.SRCS` reaches SrcS instead, bit 10 of the address in the ISA, where a store too has to keep the format SrcS holds |
-| `sfploadi`, `sfpconfig` | A constant into an LReg. SFPCONFIG of LReg[11..14], and the reset of LaneConfig |
+| `sfpload`, `sfpstore` | Modes SRCB, BF16, FP32, INT32, INT8, UINT8, INT16, UINT16. 4 rows of 8 lanes, even or odd columns by address bit 1. SRCB takes the format the register holds, and a load has to read that format. A store leaves Dest in its own format, and keeps what that format keeps (below). The exception is INT32 on a Float32 Dest and UINT16 on a Float16_b one, which move the datum's bits opaquely: the load takes them as they are, the 16 bits zero extended, and a store of bits so loaded puts them back with no flush and leaves Dest's format alone. Only SFPSWAP and SFPTRANSP carry those bits from one LReg to another, so a store of anything else in those modes retypes Dest as before. `reg=SfpuReg.SRCS` reaches SrcS instead, bit 10 of the address in the ISA, where a store too has to keep the format SrcS holds |
+| `sfploadi`, `sfpconfig` | A constant into an LReg. SFPCONFIG of LReg[11..14], and of LaneConfig from the immediate or LReg[0], set or ORed, ANDed or XORed in |
 | `sfpencc`, `sfpgt`, `sfpmov`, `sfpabs` | Lane predication without the flag stack. SFPMOV without the special sources |
 | `sfpsetcc` | Quasar's form. The lane flags from LReg[VC] compared with 0 as a 32-bit word, so -0.0 is not zero unless bit 11 of the immediate says so |
 | `sfpmad`, `sfpmul`, `sfpadd` | fp32 `a * b + c`, rounded once. Both negate modifiers, no indirect VA or VD. SFPADD is SFPMAD with VA 10, which holds 1.0 |
@@ -993,7 +995,7 @@ loads, so one call stands for the pair of SFPLOADIs a 32-bit constant takes.
 | `sfpiadd` | 32-bit integer add, subtract or add of a signed immediate, wrapping. Sets the lane flags on the sign unless CC_NONE |
 | `sfpand`, `sfpor`, `sfpxor` | Quasar's form, LReg[VD] op= LReg[VC], on the 32-bit two's complement words |
 | `sfpshft` | The word of LReg[VD] shifted by LReg[VC] or a signed immediate, left for a positive amount and right for a negative one, logical or arithmetic. 32 places or more leave 0, or -1 for an arithmetic shift of a negative. Not the immediate shift of LReg[VC] |
-| `sfpswap` | Modes SWAP and VEC_MIN_MAX, which leaves the larger in VC. A NaN is unordered, so it never moves, and -0 equals +0. On values, the fp32 and the two's complement compare are the same |
+| `sfpswap` | Modes SWAP and VEC_MIN_MAX, which leaves the larger in VC. A NaN is unordered, so it never moves, and -0 equals +0. On values, the fp32 and the two's complement compare are the same. With ENABLE_DEST_INDEX, LReg[4 + (VC & 3)] and LReg[4 + (VD & 3)] swap with the values, carrying an index beside each, and VC or VD past LReg[3] is not written |
 | `sfptransp` | In LReg[0..3] and LReg[4..7], row i of register j trades places with row j of register i |
 | `sfpshft2` | Mode SUBVEC_SHFLROR1 only: each row of 8 lanes rotated one lane right |
 | `sfpcast` | Every deterministic mode |
@@ -1013,7 +1015,8 @@ The precision rules:
 | SFPMAD | A denormal input is zero, a product beyond the fp32 range is infinite before the add, and a result below the normal range is a zero of its sign |
 
 Anything else raises: stochastic rounding (it needs the PRNG), the flag stack,
-LoadMacro, LaneConfig other than its reset, and the other load and store modes.
+LoadMacro, the LaneConfig fields other than ENABLE_DEST_INDEX, and the other
+load and store modes.
 
 **Passes.** A kernel's SFPU loop runs its body once per pass, each 2 rows
 further into Dest. Every tensor carries a leading `passes` dimension, and each

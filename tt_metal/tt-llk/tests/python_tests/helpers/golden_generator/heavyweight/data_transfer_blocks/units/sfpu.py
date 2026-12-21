@@ -187,6 +187,12 @@ class SwapMod1(IntEnum):
     VEC_MIN_MAX = 1
 
 
+class LaneConfig(IntFlag):
+    """The LaneConfig fields modelled, written by SFPCONFIG of VD=15."""
+
+    ENABLE_DEST_INDEX = 4
+
+
 class Shft2Mod1(IntEnum):
     """SFPSHFT2's modes. Only the rotate within each row of 8 lanes is
     modelled."""
@@ -207,6 +213,13 @@ _MODE_FORMAT = {
     Mod0.UINT8: DataFormat.UInt8,
 }
 _32_BIT_FORMATS = frozenset({DataFormat.Float32, DataFormat.Int32})
+#: The modes that move a float Dest's datums as opaque bits: INT32 on a
+#: 32-bit Dest keeps all 32 with no flush, and UINT16 on a 16-bit one loads
+#: the 16 bits zero extended and stores the low 16.
+_OPAQUE_MODES = {
+    (Mod0.INT32, DataFormat.Float32),
+    (Mod0.UINT16, DataFormat.Float16_b),
+}
 
 
 def _fp32(bits: int) -> float:
@@ -317,6 +330,19 @@ def _to_bf16(values: torch.Tensor, nearest: bool) -> torch.Tensor:
     if nearest:
         return values.to(torch.float32).to(torch.bfloat16).to(torch.float64)
     return truncate_mantissa(values, _BF16_MANTISSA_BITS).to(torch.float64)
+
+
+def _bf16_bits(values: torch.Tensor) -> torch.Tensor:
+    """The 16 bits of Float16_b values, as integers."""
+    word = values.to(torch.float32).view(torch.int32).to(torch.int64)
+    return ((word >> 16) & 0xFFFF).to(torch.float64)
+
+
+def _from_bf16_bits(bits: torch.Tensor) -> torch.Tensor:
+    """The Float16_b values the low 16 bits of `bits` encode."""
+    word = (bits.to(torch.int64) & 0xFFFF) << 16
+    word = torch.where(word >= 2**31, word - 2**32, word).to(torch.int32)
+    return word.view(torch.float32).to(torch.float64)
 
 
 def _to_int(
@@ -477,14 +503,15 @@ class SrcSBank:
 class VectorUnit:
     """The Vector Unit's state, with its instructions as methods.
 
-    The state is LReg[17][32] and the per-lane flags. LaneConfig is modelled
-    only in its reset state, and the flag stack, the PRNG and LoadMacroConfig
-    not at all, so an instruction that would need them raises.
+    The state is LReg[17][32], the per-lane flags and LaneConfig, of which
+    only the fields in `LaneConfig` are modelled. The flag stack, the PRNG and
+    LoadMacroConfig are not modelled at all, so an instruction that would need
+    them raises.
 
     Every tensor has a leading dimension of `passes`: pass p is the unit as
     the kernel's loop finds it on its p-th trip, with its own Dst address. That
     is exact only for a loop body that carries nothing from one trip to the
-    next and whose trips touch disjoint Dst rows, which the op that builds the
+    next and whose trips touch disjoint Dst cells, which the op that builds the
     unit has to ensure. On `srcs`, the passes split evenly over its banks, in
     order.
 
@@ -508,19 +535,31 @@ class VectorUnit:
         self.lreg[15] = (_LANE * 2).to(torch.float64)
         self.lane_flags = torch.zeros(shape, dtype=torch.bool)
         self.use_lane_flags = torch.zeros(shape, dtype=torch.bool)
+        self.lane_config = torch.zeros(shape, dtype=torch.int64)
+        # The lanes of LReg[0] to LReg[7] holding a float Dest's bits, which
+        # only an opaque load leaves and only SFPSWAP and SFPTRANSP move.
+        self.dest_bits = torch.zeros((8,) + shape, dtype=torch.bool)
 
     def lane_enabled(self) -> torch.Tensor:
         """IsLaneEnabled, for every pass and lane."""
         return ~self.use_lane_flags | self.lane_flags
 
-    def _write(self, vd: int, value: torch.Tensor, lanes: torch.Tensor) -> None:
-        """LReg[VD] = `value` in `lanes`. LReg[8] to LReg[11] are read-only."""
+    def _write(
+        self,
+        vd: int,
+        value: torch.Tensor,
+        lanes: torch.Tensor,
+        dest_bits: Union[bool, torch.Tensor] = False,
+    ) -> None:
+        """LReg[VD] = `value` in `lanes`, which hold a float Dest's bits where
+        `dest_bits` says. LReg[8] to LReg[11] are read-only."""
         if vd >= 12:
             raise ValueError(
                 f"a write to LReg[{vd}] goes to LoadMacroConfig, which is not modelled"
             )
         if vd < 8:
             self.lreg[vd] = torch.where(lanes, value, self.lreg[vd])
+            self.dest_bits[vd] = torch.where(lanes, dest_bits, self.dest_bits[vd])
 
     # ------------------------------------------------------------------
     # Dst and SrcS access
@@ -583,9 +622,16 @@ class VectorUnit:
 
         `addr` is the whole address, the immediate plus the RWC and the base
         offsets, which the op works out. The mode has to read the format the
-        register holds, as reading one format as another is not modelled.
+        register holds, as reading one format as another is not modelled,
+        except in the modes that move a float Dest's bits opaquely.
         """
         values, fmt, cells = self._cells(mod0, addr, reg, "SFPLOAD")
+        if self._opaque(mod0, reg):
+            value = values[cells]
+            if self.dst.format == DataFormat.Float16_b:
+                value = _bf16_bits(value)
+            self._write(vd, value, self.lane_enabled(), dest_bits=True)
+            return
         if reg == SfpuReg.DST and fmt != self.dst.format:
             raise ValueError(
                 f"SFPLOAD of {fmt} from a Dest holding {self.dst.format} "
@@ -593,15 +639,39 @@ class VectorUnit:
             )
         self._write(vd, values[cells], self.lane_enabled())
 
+    def _opaque(self, mod0: Mod0, reg: SfpuReg) -> bool:
+        """Whether `mod0` moves the bits of the float Dest opaquely."""
+        return reg == SfpuReg.DST and (Mod0(mod0), self.dst.format) in _OPAQUE_MODES
+
+    def _holds_dest_bits(self, vd: int, lanes: torch.Tensor) -> bool:
+        """Whether LReg[VD] holds a float Dest's bits in all of `lanes`, or in
+        none of them."""
+        if vd >= 8:
+            return False
+        held = self.dest_bits[vd][lanes]
+        if bool(held.any()) and not bool(held.all()):
+            raise ValueError(
+                f"LReg[{vd}] holds Dest bits in some lanes and values in others"
+            )
+        return bool(held.any())
+
     def sfpstore(
         self, vd: int, mod0: Mod0, addr: torch.Tensor, reg: SfpuReg = SfpuReg.DST
     ) -> None:
         """SFPSTORE to Dst or SrcS, each pass at its own address. Dest then
-        holds the format of the mode."""
+        holds the format of the mode, except when the mode moves a float Dest's
+        bits opaquely and the LReg holds bits an opaque load took from it,
+        which go back as they came and leave Dest's format as it was."""
         values, fmt, cells = self._cells(mod0, addr, reg, "SFPSTORE")
         if fmt is None:
             raise ValueError("SFPSTORE in mode SRCB of a Dest holding no format")
         lanes = self.lane_enabled()
+        if self._opaque(mod0, reg) and self._holds_dest_bits(vd, lanes):
+            value = self.lreg[vd]
+            if self.dst.format == DataFormat.Float16_b:
+                value = _from_bf16_bits(value)
+            values[tuple(cell[lanes] for cell in cells)] = value[lanes]
+            return
         value = _store_rule(self.lreg[vd], fmt)
         values[tuple(cell[lanes] for cell in cells)] = value[lanes]
         if reg == SfpuReg.DST:
@@ -617,27 +687,50 @@ class VectorUnit:
         self._write(vd, torch.full_like(self.lreg[0], value), self.lane_enabled())
 
     def sfpconfig(self, imm16: int, vd: int, mod1: ConfigMod1) -> None:
-        """SFPCONFIG of LReg[11] to LReg[14], or the reset of LaneConfig.
+        """SFPCONFIG of LReg[11] to LReg[14], or of LaneConfig.
 
         Lane i takes lane ``i & 7`` of LReg[0] and the flags of lane ``i & 7``,
         so every group of 8 lanes is written alike.
         """
         mod1 = ConfigMod1(mod1)
+        source = _LANE & 7
+        lanes = ~(self.use_lane_flags[:, source] & ~self.lane_flags[:, source])
         if vd == 15:
-            if imm16 != 0 or mod1 != ConfigMod1.IMM16_IS_VALUE:
-                raise ValueError(
-                    "SFPCONFIG of LaneConfig other than its reset to 0 is not modelled"
-                )
+            self._config_lanes(imm16, mod1, source, lanes)
             return
         if not 11 <= vd <= 14 or mod1 not in (0, ConfigMod1.IMM16_IS_VALUE):
             raise ValueError(f"SFPCONFIG of VD={vd} with mod1={mod1!r} is not modelled")
-        source = _LANE & 7
-        lanes = ~(self.use_lane_flags[:, source] & ~self.lane_flags[:, source])
         if mod1 & ConfigMod1.IMM16_IS_VALUE:
             value = torch.full_like(self.lreg[vd], _CONFIG_DEFAULTS[vd])
         else:
             value = self.lreg[0][:, source]
         self.lreg[vd] = torch.where(lanes, value, self.lreg[vd])
+
+    def _config_lanes(
+        self, imm16: int, mod1: ConfigMod1, source: torch.Tensor, lanes: torch.Tensor
+    ) -> None:
+        """SFPCONFIG of LaneConfig: set it, or OR, AND or XOR into it, from
+        `imm16` or from LReg[0]."""
+        if mod1 & ConfigMod1.IMM16_IS_LANE_MASK:
+            raise ValueError("SFPCONFIG with IMM16_IS_LANE_MASK is not modelled")
+        if mod1 & ConfigMod1.IMM16_IS_VALUE:
+            value = torch.full_like(self.lane_config, imm16)
+        else:
+            value = self.lreg[0][:, source].to(torch.int64)
+        logic = mod1 & (ConfigMod1.BITWISE_OR | ConfigMod1.BITWISE_AND)
+        if logic == ConfigMod1.BITWISE_OR:
+            value = self.lane_config | value
+        elif logic == ConfigMod1.BITWISE_AND:
+            value = self.lane_config & value
+        elif logic:
+            value = self.lane_config ^ value
+        value = torch.where(lanes, value, self.lane_config)
+        known = int(LaneConfig.ENABLE_DEST_INDEX)
+        if bool((value & ~known).any()):
+            raise ValueError(
+                "LaneConfig fields other than ENABLE_DEST_INDEX are not modelled"
+            )
+        self.lane_config = value
 
     def sfpencc(self, imm12: int, mod1: EnccMod1) -> None:
         """SFPENCC, in Quasar's two-operand form: set or flip whether lanes
@@ -818,24 +911,46 @@ class VectorUnit:
         """SFPSWAP: swap LReg[VC] and LReg[VD], or with VEC_MIN_MAX leave the
         larger in VC and the smaller in VD. Bit 0 of `imm12` compares as fp32
         rather than as two's complement, which on values is the same
-        comparison: a NaN is unordered, so it never moves, and -0 equals +0."""
+        comparison: a NaN is unordered, so it never moves, and -0 equals +0.
+
+        In a lane with LaneConfig's ENABLE_DEST_INDEX set, the swap moves
+        LReg[4 + (VC & 3)] and LReg[4 + (VD & 3)] with the values, which
+        carries an index beside each value, and writes VC or VD only if it is
+        one of LReg[0] to LReg[3]."""
         mode = SwapMod1(mod1)
         c, d = self.lreg[vc].clone(), self.lreg[vd].clone()
         lanes = self.lane_enabled()
         if mode == SwapMod1.VEC_MIN_MAX:
             lanes = lanes & (c < d)
-        self._write(vc, d, lanes)
-        self._write(vd, c, lanes)
+        tracked = (self.lane_config & LaneConfig.ENABLE_DEST_INDEX) != 0
+        index_c, index_d = 4 + (vc & 3), 4 + (vd & 3)
+        moved_c, moved_d = self.lreg[index_c].clone(), self.lreg[index_d].clone()
+        bits = self.dest_bits.clone()
+        self._write(vc, d, lanes & (~tracked | (vc < 4)), self._bits(bits, vd))
+        self._write(vd, c, lanes & (~tracked | (vd < 4)), self._bits(bits, vc))
+        self._write(index_c, moved_d, lanes & tracked, bits[index_d])
+        if vd < 8:
+            self._write(index_d, moved_c, lanes & tracked, bits[index_c])
+
+    @staticmethod
+    def _bits(bits: torch.Tensor, vd: int) -> Union[bool, torch.Tensor]:
+        """The Dest-bits lanes of LReg[VD], none past LReg[7]."""
+        return bits[vd] if vd < 8 else False
 
     def sfptransp(self) -> None:
         """SFPTRANSP: in LReg[0..3] and in LReg[4..7], row i of register j
         trades places with row j of register i, column by column."""
         lanes = self.lane_enabled()
+
+        def transposed(regs: torch.Tensor) -> torch.Tensor:
+            block = regs.clone().reshape(4, self.passes, 4, 8)
+            return block.transpose(0, 2).reshape(4, self.passes, LANES)
+
         for base in (0, 4):
-            block = self.lreg[base : base + 4].clone().reshape(4, self.passes, 4, 8)
-            moved = block.transpose(0, 2).reshape(4, self.passes, LANES)
+            moved = transposed(self.lreg[base : base + 4])
+            bits = transposed(self.dest_bits[base : base + 4])
             for i in range(4):
-                self._write(base + i, moved[i], lanes)
+                self._write(base + i, moved[i], lanes, bits[i])
 
     def sfpshft2(self, imm12: int, vc: int, vd: int, mod1: Shft2Mod1) -> None:
         """SFPSHFT2: LReg[VD] = LReg[VC] with each row of 8 lanes rotated one
