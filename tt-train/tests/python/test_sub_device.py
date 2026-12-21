@@ -2,9 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""What the Python bindings of the sub-device split add: scopes as context managers, and the current sub-device's cores
-reaching ttnn ops. tests/core/sub_devices_test.cpp tests the split itself. The tests split off the last two Tensix
-columns as sub-device 1; sub-device 0 has the rest."""
+"""What the Python bindings of the sub-device split add: scopes as context managers, the current sub-device's cores
+reaching ttnn ops, and explicit ordering. tests/core/sub_devices_test.cpp tests the split itself, including that waits
+order work. The tests split off the last two Tensix columns as sub-device 1; sub-device 0 has the rest."""
 
 from __future__ import annotations
 
@@ -34,9 +34,9 @@ def _split_off_last_columns(device):
 
 
 @contextlib.contextmanager
-def _split(device):
+def _split(device, **options):
     ctx = ttml.autograd.AutoContext.get_instance()
-    ctx.load_sub_devices(_split_off_last_columns(device))
+    ctx.load_sub_devices(_split_off_last_columns(device), **options)
     try:
         yield
     finally:
@@ -122,3 +122,24 @@ def test_the_current_cores_reach_ttnn_ops(device):
             with ttml.core.sub_device(sub_device):
                 y = ttnn.typecast(x, ttnn.DataType.FLOAT32, sub_core_grids=ttml.core.current_cores(device))
             assert y.dtype == ttnn.DataType.FLOAT32
+
+
+def test_explicit_ordering_and_its_waits_reach_python(device):
+    values = (np.arange(64 * 64, dtype=np.float32) % 8).reshape(1, 1, 64, 64)
+    x = ttml.autograd.Tensor.from_numpy(values, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16).get_value()
+    with _split(device, ordering=ttml.core.SubDeviceOrdering.EXPLICIT):
+        with ttml.core.sub_device(1):
+            doubled = ttnn.add(x, x, sub_core_grids=ttml.core.current_cores(device))
+        ttml.core.wait_for_sub_device(device, ttnn.SubDeviceId(1))
+        tripled = ttnn.add(doubled, x, sub_core_grids=ttml.core.current_cores(device))
+        result = ttml.autograd.create_tensor(tripled, False).to_numpy()
+    np.testing.assert_array_equal(result, 3 * values)
+
+
+def test_a_wait_needs_a_sub_device_of_the_split(device, expect_error):
+    ttml.core.wait_for_sub_device(device, 1)  # Does nothing without a split.
+    with _split(device, ordering=ttml.core.SubDeviceOrdering.EXPLICIT):
+        with expect_error(RuntimeError, "The split has no sub-device 2"):
+            ttml.core.wait_for_sub_device(device, 2)
+    with _split(device, ordering=ttml.core.SubDeviceOrdering.IN_ORDER):
+        ttml.core.wait_for_sub_device(device, 1)  # Every switch waits, so this does nothing.

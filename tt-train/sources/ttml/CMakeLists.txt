@@ -9,7 +9,6 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/core/clip_grad_norm.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/core/compute_kernel_config.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/core/device.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/core/device_footprint.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/core/distributed/distributed.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/core/distributed/ccl_resources.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/core/distributed/socket_manager.cpp

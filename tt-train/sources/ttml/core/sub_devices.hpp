@@ -15,8 +15,6 @@
 #include <utility>
 #include <vector>
 
-#include "core/device_footprint.hpp"
-
 namespace tt::tt_metal {
 class IDevice;
 class Program;
@@ -38,6 +36,20 @@ namespace detail {
 class LaunchGuard;
 }  // namespace detail
 
+// How a split orders work on different sub-devices. Metal runs programs on different sub-devices at the same time and
+// doesn't order them.
+enum class SubDeviceOrdering {
+    // At every switch of sub-device, the queue waits for the work issued before the switch. The results are those of
+    // running every op in order, and nothing overlaps.
+    InOrder,
+    // The split adds no waits, and the caller orders work with wait_for_sub_device. Ops on different sub-devices need a
+    // wait between them when one writes memory the other reads or writes; when one frees memory the other is given,
+    // including temporaries an op frees as it returns; when one uses an L1 tensor on the other's cores (interleaved L1
+    // spans every core); and when both use the fabric, as collectives do, since its routers take one program at a
+    // time. Work left unordered may overlap, and a missing wait corrupts data or hangs the device without an error.
+    Explicit,
+};
+
 // Splits ttml's device into Metal sub-devices, each a set of Tensix cores, so that work on one can overlap work on
 // another. AutoContext owns the split: load_sub_devices makes it, and unload_sub_devices or close_device ends it.
 //
@@ -48,16 +60,11 @@ class LaunchGuard;
 //  - Its kernels must run on the current sub-device's Tensix cores. Otherwise it is refused.
 //  - A program on another device that shares the split's chips, such as a submesh, is refused: Metal hands the chips'
 //    command queues between the two only when they quiesce, which it refuses while sub-devices are loaded.
-//  - Metal doesn't order programs on different sub-devices, so the split makes the queue wait for another sub-device's
-//    work when the program conflicts with it: one writes memory the other reads or writes, or both use the fabric.
-//    See DeviceFootprint.
+// Then the split orders it as its SubDeviceOrdering says.
 //
-// The split knows what the programs of a few TTNN ops touch. Any other op waits for all work on the other sub-devices,
-// and their later work waits for it.
-//
-// With more than one sub-device, the split refuses work that would escape its waits:
-//  - programs on a command queue other than the one it was loaded on, since the waits hold back only that queue;
-//  - captures into a trace or command list, since a replay runs its programs without the split seeing them;
+// With more than one sub-device, the split refuses work that would escape its order:
+//  - programs and waits on a command queue other than the one it was loaded on, since waits hold back only that queue;
+//  - programs and waits captured into a trace or command list, since a replay runs without the split seeing it;
 //  - programs issued while the stall group leaves out a sub-device, since host transfers wait for a sub-device's work
 //    only through the stall group. The split sees only programs, so it can't catch a transfer issued in between.
 //
@@ -72,15 +79,18 @@ public:
     SubDeviceSplit(SubDeviceSplit&&) = delete;
     SubDeviceSplit& operator=(SubDeviceSplit&&) = delete;
 
-    // Waits for the device to finish and forgets what its work touched, so later work doesn't wait for it. Only the
-    // loading thread can call it.
+    // Waits for the device to finish. Only the loading thread can call it.
     void synchronize();
+
+    // Makes later work on the queue wait until the work issued so far on `sub_device` is done; the host doesn't wait.
+    // In order, every switch of sub-device already waits, so this does nothing. Only the loading thread can call it,
+    // and with more than one sub-device, not on another command queue or during a capture.
+    void wait_for(tt::tt_metal::SubDeviceId sub_device);
 
     [[nodiscard]] tt::tt_metal::distributed::MeshDevice& device() const;
     [[nodiscard]] const tt::tt_metal::CoreRangeSet& cores(tt::tt_metal::SubDeviceId sub_device) const;
-    // The device's Tensix grid, which interleaved L1 buffers span.
-    [[nodiscard]] const tt::tt_metal::CoreRangeSet& grid() const;
-    // How many times the split has made the queue wait for other sub-devices.
+    // How many times the queue has waited for a sub-device's work: at switches in order, and at each wait_for in
+    // explicit order.
     [[nodiscard]] std::size_t waits() const;
 
     // Whether the calling thread loaded the split, and the split is still loaded.
@@ -100,7 +110,10 @@ private:
     // every Tensix core. Only one split can be loaded at a time, only over the default sub-device manager, and only
     // while the device holds no traces or command lists: loading clears the program cache, which frees the kernels a
     // trace replays, and Metal counts command lists with traces.
-    SubDeviceSplit(tt::tt_metal::distributed::MeshDevice& device, std::vector<tt::tt_metal::CoreRangeSet> cores);
+    SubDeviceSplit(
+        tt::tt_metal::distributed::MeshDevice& device,
+        std::vector<tt::tt_metal::CoreRangeSet> cores,
+        SubDeviceOrdering ordering);
 
     // Waits for the device to finish, then gives it back its whole grid. Does nothing once the split is unloaded.
     // Throws only if the split stays loaded, as when Metal refuses to change sub-device managers.
@@ -108,18 +121,21 @@ private:
     // Throws if scopes are still open, unless the split failed: no work can run on a failed split anyway.
     void check_unloadable() const;
 
-    // Called just before `program`, launched by `operation`, is enqueued. `footprint` is what it touches beyond its
-    // own sub-device's L1. Throws if the program breaks a rule above. Otherwise makes the queue wait for the
-    // sub-devices it conflicts with. `dispatched` is false when the program won't reach the device (e.g. in a graph
-    // capture without dispatch), so only its placement is checked.
-    void admit(
-        const tt::tt_metal::Program& program, std::string_view operation, DeviceFootprint footprint, bool dispatched);
+    // Called just before `program`, launched by `operation`, is enqueued. Throws if the program breaks a rule above.
+    // Otherwise orders it. `dispatched` is false when the program won't reach the device (e.g. in a graph capture
+    // without dispatch), so only its placement is checked.
+    void admit(const tt::tt_metal::Program& program, std::string_view operation, bool dispatched);
     // Called just before a program of `operation` is enqueued on `device`, another device than the split's. Throws if
     // the two share chips.
     void admit_elsewhere(const tt::tt_metal::IDevice& device, std::string_view operation) const;
 
     // Throws unless the split is loaded, the calling thread loaded it, and Metal still has its sub-devices loaded.
     void check_thread() const;
+    // Throws if `what` would put a command on a queue other than the split's, or into a trace or command list, which
+    // the split's waits can't reach.
+    void check_orderable(std::string_view what) const;
+    // Makes the queue wait for the work issued so far on `sub_device`.
+    void wait(tt::tt_metal::SubDeviceId sub_device);
     // Why the split refuses work, if it failed.
     [[nodiscard]] std::optional<std::string> failure() const;
     // Throws if the split failed.
@@ -136,15 +152,15 @@ private:
 
     tt::tt_metal::distributed::MeshDevice* m_device = nullptr;
     std::vector<tt::tt_metal::CoreRangeSet> m_cores;
-    tt::tt_metal::CoreRangeSet m_grid;
     std::vector<tt::tt_metal::SubDeviceId> m_sub_devices;
+    SubDeviceOrdering m_ordering = SubDeviceOrdering::InOrder;
     // The chips of the split's device, sorted.
     std::vector<int> m_chips;
     tt::tt_metal::SubDeviceManagerId m_manager{0};
     ttnn::QueueId m_queue{0};
-    // What the work issued on each sub-device has touched since the queue last waited for it. Freed memory stays in,
-    // since the allocator may hand it out while that work still uses it.
-    std::vector<DeviceFootprint> m_pending;
+    // In order: the sub-device the queue last issued work to, unless it has waited for that work since. Every switch
+    // waits, so no other sub-device can have work the queue hasn't waited for.
+    std::optional<tt::tt_metal::SubDeviceId> m_unwaited;
     std::size_t m_waits = 0;
     // Open scopes and their sub-devices, innermost last. Only the loading thread opens them.
     std::vector<std::pair<const SubDeviceScope*, tt::tt_metal::SubDeviceId>> m_scopes;
@@ -200,5 +216,9 @@ private:
 // The grid size for ops that take one, such as matmul's core_grid: the current sub-device's, which must be a rectangle
 // starting at core (0, 0), or the device's compute grid if it isn't split.
 [[nodiscard]] tt::tt_metal::CoreCoord current_grid_size(const tt::tt_metal::distributed::MeshDevice& device);
+
+// Makes later work on `device` wait until the work issued so far on `sub_device` is done; see SubDeviceSplit::wait_for.
+// Does nothing if `device` isn't split. On a split device, only the loading thread may call it.
+void wait_for_sub_device(const tt::tt_metal::distributed::MeshDevice& device, tt::tt_metal::SubDeviceId sub_device);
 
 }  // namespace ttml::core

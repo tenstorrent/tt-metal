@@ -4,9 +4,10 @@ A split divides the device's Tensix cores into sub-devices, so that work on one 
 as collectives on a few columns beside compute on the rest. The thread that loads the split picks each op's sub-device
 with scopes.
 
-Metal runs programs on different sub-devices at the same time and doesn't order them. The split keeps the results the
-same as if they ran in order. Before each program, it makes the queue wait for another sub-device's work only if the
-two could conflict: one writes memory the other reads or writes, or both use the fabric. Everything else overlaps.
+Metal runs programs on different sub-devices at the same time and doesn't order them. By default, the split makes the
+queue wait at every switch of sub-device, so the results are those of running in order and nothing overlaps. Loaded
+with explicit ordering, it adds no waits, and the code places them where work depends on other work (see
+[Ordering work](#ordering-work)).
 
 ## Loading a split
 
@@ -24,11 +25,11 @@ ctx.unload_sub_devices()
 ```
 
 `load_sub_devices` takes one `CoreRangeSet` per sub-device. The sets must not overlap, and with more than one they must
-cover every Tensix core: programs can keep circular buffers and semaphores on cores without kernels, and the split
-couldn't tell which programs share them. Loading waits for the device to finish its work. Only one split can be loaded
-at a time, and it lasts until `unload_sub_devices` or `close_device`. The device must not have another sub-device
-manager loaded, nor hold traces or command lists (see [Unloading](#unloading)). In C++, the same calls are on
-`autograd::ctx()`, which alone makes and ends splits.
+cover every Tensix core: programs can keep circular buffers and semaphores on cores without kernels, and on a core
+outside every sub-device, programs on different sub-devices could share them. Loading waits for the device to finish its
+work. Only one split can be loaded at a time, and it lasts until `unload_sub_devices` or `close_device`. The device must
+not have another sub-device manager loaded, nor hold traces or command lists (see [Unloading](#unloading)). In C++, the
+same calls are on `autograd::ctx()`, which alone makes and ends splits.
 
 The sets can have any shape. The example runs compute on sub-device 0 because it starts at core (0, 0): ops that take a
 grid size instead of cores, such as matmul's `core_grid`, can run only on such a rectangle (see `current_grid_size`
@@ -74,11 +75,42 @@ Tell them where the current sub-device is with these functions, in `ttml.core` (
 grid size can't run on other sub-devices. The three read the innermost scope, so call them where an op is launched,
 not in its program factory: the program cache doesn't know the scope.
 
-ttml's own modules and ops don't pass them yet, so a split refuses some of them.
+ttml's own modules and ops don't pass them, so a split refuses some of them.
+
+## Ordering work
+
+A split orders work on different sub-devices as `load_sub_devices`'s `ordering` says:
+
+```python
+ctx.load_sub_devices(cores, ordering=ttml.core.SubDeviceOrdering.EXPLICIT)
+```
+
+- **In order** (`IN_ORDER`, the default): at every switch of sub-device, the queue waits for the work issued before the
+  switch. The results are those of running every op in order, and work on different sub-devices doesn't overlap.
+- **Explicit** (`EXPLICIT`): the split adds no waits. `ttml.core.wait_for_sub_device(device, i)` makes later work on the
+  queue wait until the work issued so far on sub-device `i` is done; the host doesn't wait. Work left unordered may
+  overlap.
+
+In order, `wait_for_sub_device` does nothing, so the same code runs both ways. In C++, the ordering is
+`ttml::core::SubDeviceOrdering` and the wait `ttml::core::wait_for_sub_device`.
+
+With explicit ordering, ops on different sub-devices need a wait between them when:
+
+- one writes memory the other reads or writes;
+- one frees memory the other is then given. The allocator hands freed memory out again at once, while work on the other
+  sub-device may still use it. Memory is also freed out of sight: ops free their temporaries as they return, and
+  Python and autograd drop tensors nothing refers to. Keep tensors alive until a wait covers the work that uses them,
+  and after an op that may free temporaries, wait for its sub-device before ops on the other one run;
+- one uses an L1 tensor on the other sub-device's cores. Interleaved L1 spans every core;
+- both use the fabric, as collectives do. A fabric router serves one program at a time, and collectives on one mesh
+  axis use the same routers.
+
+A missing wait corrupts data, or hangs the device, without an error. Running the same code in order shows whether the
+results change, but only if the race happens in that run, so matching results don't prove the waits are complete.
 
 ## What overlaps
 
-Gathers on the last two columns beside matmuls on the rest:
+With explicit ordering, gathers on the last two columns beside matmuls on the rest:
 
 ```python
 grid_size = ttml.core.current_grid_size(device)
@@ -98,46 +130,29 @@ for _ in range(8):
         products.append(ttnn.matmul(a, b, core_grid=ttnn.CoreGrid(x=grid_size.x, y=grid_size.y)))
 ```
 
-The gathers and the matmuls touch different tensors, so the queue never waits. On a Blackhole 1x2 mesh, with `x` of
+The gathers and the matmuls touch different tensors, so they need no waits. On a Blackhole 1x2 mesh, with `x` of
 [1, 1, 2048, 2048] on each device, `a` of [1, 1, 1024, 2048] and `b` of [1, 1, 2048, 2048]:
 
 | | 8 gathers beside 16 matmuls | 16 matmuls in a chain, each output gathered as it appears |
 | --- | --- | --- |
-| No split, every op on the whole grid | 2.10 ms | 2.19 ms |
-| Split, a wait at each switch of sub-device | 2.33 ms | 2.66 ms |
-| Split, waits only on conflicts | 1.39 ms | 1.87 ms |
+| No split, every op on the whole grid | 2.12 ms | 2.18 ms |
+| Split in order | 2.33 ms | 2.64 ms |
+| Split, ordered explicitly | 1.37 ms | 1.85 ms |
 
-In the chain, each gather reads what the matmul before it wrote, so the queue waits for that matmul, but the next
-matmul runs while the gather does.
-
-The split knows what the programs of these TTNN ops touch:
-
-- binary ops such as `ttnn.add` and `ttnn.multiply`;
-- `ttnn.matmul`, unless it is given a global circular buffer or prefetcher pipes;
-- `ttnn.all_gather`. When its gather dimension is padded to tiles, it runs as several other ops instead, and the split
-  refuses the first of them that takes no cores, after the gather's broadcast across devices has run.
-
-Any other op may touch anything, so it waits for all work on the other sub-devices, and their next work waits for it.
+In the chain, each gather reads what the matmul before it wrote, so a wait for sub-device 0 comes before it, but the
+next matmul runs while the gather does.
 
 These keep overlap down:
 
-- **A wait covers all the work issued on the other sub-device so far,** not only the program the conflict is with. Work
-  that flows one way, like the chain above, overlaps well. Work that flows both ways overlaps less.
-- **A wait also holds back the commands behind it on the queue,** including those for the waiting program's own
-  sub-device.
-- **Freed memory.** The allocator can hand out memory that another sub-device's work still uses, and the program that
-  gets it waits for that work. To avoid the wait, keep such tensors alive until the queue waits for that sub-device
-  anyway. The split forgets what a sub-device's work touched only when the queue waits for it, or at
-  `SubDeviceSplit::synchronize` in C++, which waits for the whole device.
+- **A wait covers all the work issued on the sub-device so far,** not only the op the next one depends on. Work that
+  flows one way, like the chain above, overlaps well. Work that flows both ways overlaps less.
+- **A wait also holds back every command behind it on the queue,** whichever sub-device it is for.
 - **A program's first run** waits for every sub-device, because Metal uploads its binaries with a host transfer.
   Loading clears the program cache, so run a step once before timing one.
-- **Tensors in interleaved L1** span every core, so ops that use them wait for the other sub-devices.
-- **Collectives take turns.** A fabric router serves one program at a time, and collectives on one mesh axis use the
-  same routers. Collectives on different axes don't, but the split doesn't tell them apart.
 
-The checks add host time per program, mostly in Metal's `GetKernelCores`. On a Blackhole 1x2 mesh with a Ryzen 7 9700X
-host, at the overlap tests' sizes, a split adds about 3.5 µs per add, 7 µs per matmul and 10 µs per `ttnn.all_gather`,
-which runs a program per device.
+The split checks where each program runs, which adds host time per program, mostly in Metal's `GetKernelCores`. On a
+Blackhole 1x2 mesh with a Ryzen 7 9700X host, at the overlap tests' sizes, a split adds about 3.5 µs per add,
+7 µs per matmul and 10 µs per `ttnn.all_gather`, which runs a program per device.
 
 ## What a split refuses
 
@@ -152,20 +167,22 @@ program:
 It also throws if Metal has another sub-device manager loaded over the split's, since the split's sub-devices then name
 the other manager's.
 
-With more than one sub-device, the split also refuses work that would escape its waits:
+With more than one sub-device, the split also refuses work that would escape its order:
 
-- programs on a command queue other than the one the split was loaded on, since the waits hold back only that queue;
-- programs captured into a trace or a command list, since a replay runs its programs without the split seeing them;
+- programs and waits on a command queue other than the one the split was loaded on, since waits hold back only that
+  queue;
+- programs and waits captured into a trace or a command list, since a replay runs its programs without the split
+  seeing them;
 - programs issued while the stall group leaves out a sub-device. Host transfers wait for a sub-device's work only
   through the stall group, and the split sees only programs, so it can't catch a transfer issued in between: keep the
   default stall group while a split is loaded. `reset_sub_device_stall_group` restores it.
 
 ## Threads
 
-The split belongs to the thread that loaded it: only that thread can open and close scopes or ask where its work runs.
-Closing a scope on another thread fails the split, as closing one out of order does. Work from other threads or outside
-TTNN ops (such as socket services and command-list replays) isn't checked or ordered, and can race the loading thread's
-work.
+The split belongs to the thread that loaded it: only that thread can open and close scopes, wait for sub-devices, or ask
+where its work runs. Closing a scope on another thread fails the split, as closing one out of order does. Work from
+other threads or outside TTNN ops (such as socket services and command-list replays) isn't checked or ordered, and can
+race the loading thread's work.
 
 Another thread may unload the split or close the device, but only while the loading thread makes no ttml or TTNN
 calls.

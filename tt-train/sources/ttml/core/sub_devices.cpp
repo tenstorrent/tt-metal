@@ -16,7 +16,6 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
-#include <reflect>
 #include <span>
 #include <string>
 #include <string_view>
@@ -31,12 +30,8 @@
 #include <ttnn/core.hpp>
 #include <ttnn/device_operation.hpp>
 #include <ttnn/device_operation_detail.hpp>
-#include <ttnn/operations/ccl/all_gather/device/all_gather_device_operation.hpp>
-#include <ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.hpp>
-#include <ttnn/operations/matmul/device/matmul_device_operation.hpp>
-#include <ttnn/tensor/tensor.hpp>
-#include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace ttml::core {
 
@@ -81,24 +76,20 @@ SubDeviceSplit* checked_split_serving_this_thread() {
 }
 
 // The split of `device`, or null. Throws on threads that didn't load it.
-const SubDeviceSplit* split_of(const tt::tt_metal::distributed::MeshDevice& device) {
+SubDeviceSplit* split_of(const tt::tt_metal::distributed::MeshDevice& device) {
     if (g_split_device.load() != &device) {
         return nullptr;
     }
-    const auto* split = checked_split_serving_this_thread();
+    auto* split = checked_split_serving_this_thread();
     TT_FATAL(split != nullptr, "Only the thread that loaded the sub-device split can use it.");
     return split;
 }
 
-// A TTNN function running on this thread. Every function gets a frame, so each end pops the right one, but frames are
-// filled in only while a split serves this thread.
+// A TTNN function running on this thread. Every function gets a frame, so each end pops the right one, but names are
+// kept only while a split serves this thread.
 struct Frame {
     // For error messages.
     std::string name;
-    bool device_operation = false;
-    // Set for ops known_op recognizes: their tensors, the fabric if they use it, and the buffers allocated while they
-    // launch.
-    std::optional<DeviceFootprint> footprint;
 };
 
 // The TTNN functions running on this thread, innermost last. When a program launches, the innermost is its device
@@ -106,118 +97,12 @@ struct Frame {
 // launch reads only the innermost frame.
 thread_local std::vector<Frame> t_frames;
 
-// An op whose programs touch only its tensors, the buffers allocated while it launches, the L1 of its own sub-device
-// and, for collectives, the fabric. TTNN lists an op's tensors in tensor_args order, inputs first and absent ones left
-// out, so the first `reads` are only read and the rest may be written.
-//
-// A collective also writes the other devices' copies of its outputs, which the split orders only on their own devices.
-// So it must hold those writes until each device has launched its program for the op, and so passed the same waits.
-// Before that it may only signal semaphores kept for collectives.
-struct KnownOp {
-    std::size_t reads = 0;
-    bool fabric = false;
-};
-
-using BinaryNgOperation = ttnn::operations::binary_ng::BinaryNgDeviceOperation;
-using MatmulOperation = ttnn::prim::MatmulDeviceOperation;
-using AllGatherOperation = ttnn::operations::ccl::AllGatherDeviceOperation;
-
-// The attributes of the launching operation if it is a `DeviceOperation`. The name tells it apart from operations
-// that share its attributes type.
-template <typename DeviceOperation>
-const typename DeviceOperation::operation_attributes_t* attributes_of(
-    std::string_view operation, const std::any& attributes) {
-    using Attributes = typename DeviceOperation::operation_attributes_t;
-    const auto* found = std::any_cast<std::reference_wrapper<const Attributes>>(&attributes);
-    return found == nullptr || operation != ttsl::get_type_name<DeviceOperation>() ? nullptr : &found->get();
-}
-
-std::optional<KnownOp> known_op(std::string_view operation, const std::any& attributes) {
-    if (const auto* op = attributes_of<BinaryNgOperation>(operation, attributes)) {
-        // [a, b, output]: b is absent when the op takes a scalar instead, except for where, which takes both.
-        using BinaryOpType = decltype(op->binary_op_type);
-        const bool has_b = !op->scalar.has_value() || op->binary_op_type == BinaryOpType::WHERE_TST ||
-                           op->binary_op_type == BinaryOpType::WHERE_TTS;
-        return KnownOp{.reads = has_b ? 2U : 1U};
-    }
-    if (const auto* op = attributes_of<MatmulOperation>(operation, attributes)) {
-        // [a, b, bias, output]. The bias counts as written, since it can't be told from an output. A global circular
-        // buffer or prefetcher pipes feed b from buffers outside the tensors.
-        if (op->global_cb.has_value() || !op->prefetcher_pipes.empty()) {
-            return std::nullopt;
-        }
-        return KnownOp{.reads = 2U};
-    }
-    if (attributes_of<AllGatherOperation>(operation, attributes) != nullptr) {
-        // [input, output]. Its global semaphores are in its own sub-device's L1. It writes to another device only once
-        // that device's gather has started, so after that device's queue has passed the same waits.
-        return KnownOp{.reads = 1U, .fabric = true};
-    }
-    return std::nullopt;
-}
-
-// known_op counts tensors by their place in these structs, so the build stops here if TTNN changes their fields.
-// remove_cvref lets a `const Tensor&` field match Tensor.
-template <typename TensorArgs, typename... Fields, std::size_t... I>
-consteval bool has_fields(std::index_sequence<I...>) {
-    return reflect::size<TensorArgs>() == sizeof...(Fields) &&
-           (std::is_same_v<std::remove_cvref_t<reflect::member_type<I, TensorArgs>>, Fields> && ...);
-}
-template <typename TensorArgs, typename... Fields>
-constexpr bool has_fields_v = has_fields<TensorArgs, Fields...>(std::index_sequence_for<Fields...>{});
-
-static_assert(has_fields_v<
-              BinaryNgOperation::tensor_args_t,
-              ttnn::Tensor,
-              std::optional<ttnn::Tensor>,
-              std::optional<ttnn::Tensor>>);
-static_assert(has_fields_v<
-              MatmulOperation::tensor_args_t,
-              std::vector<ttnn::Tensor>,
-              std::vector<std::optional<const ttnn::Tensor>>,
-              std::vector<std::optional<ttnn::Tensor>>>);
-static_assert(has_fields_v<AllGatherOperation::tensor_args_t, ttnn::Tensor, std::optional<ttnn::Tensor>>);
-
-using Tensors = std::vector<std::reference_wrapper<const ttnn::Tensor>>;
-
-// A device operation's tensors: TTNN tracks its attributes, then its tensors. Null for any other function.
-const Tensors* device_operation_tensors(std::span<tt::tt_metal::TrackedArgument> arguments) {
-    if (arguments.size() != 2U) {
-        return nullptr;
-    }
-    const auto* tensors = std::any_cast<std::reference_wrapper<Tensors>>(&arguments[1].value);
-    return tensors == nullptr ? nullptr : &tensors->get();
-}
-
-// What a known op touches through its tensors. A tensor on another device counts as everything: it may share the
-// split's chips (a submesh does) and have no buffer here to read. That happens only when an op is misused.
-DeviceFootprint tensors_footprint(const Tensors& all, const KnownOp& op, const SubDeviceSplit& split) {
-    DeviceFootprint footprint;
-    for (std::size_t i = 0; i < all.size(); ++i) {
-        const ttnn::Tensor& tensor = all[i].get();
-        const auto* device = tensor.device();
-        if (device == nullptr) {  // On the host, or not allocated yet.
-            continue;
-        }
-        DeviceResources& touched = i < op.reads ? footprint.reads : footprint.writes;
-        if (device != &split.device()) {
-            touched.add(DeviceResources::everything());
-        } else {
-            touched.add_buffer(*tensor.buffer(), split.grid());
-        }
-    }
-    if (op.fabric) {
-        footprint.writes.add_fabric();
-    }
-    return footprint;
-}
-
 }  // namespace
 
 namespace detail {
 
-// Sees each program TTNN launches just before it is enqueued, and what its device operation touches. Passes the split
-// the programs for its device from the thread that loaded it.
+// Sees each program TTNN launches just before it is enqueued, and the TTNN function launching it. Passes the split the
+// programs for its device from the thread that loaded it.
 class LaunchGuard final : public tt::tt_metal::IGraphProcessor {
 public:
     bool is_capture_processor() const override {
@@ -225,36 +110,10 @@ public:
     }
 
     void track_function_start(
-        std::string_view function_name, std::span<tt::tt_metal::TrackedArgument> arguments) override {
+        std::string_view function_name, std::span<tt::tt_metal::TrackedArgument> /*arguments*/) override {
         Frame& frame = t_frames.emplace_back();
-        const auto* split = split_serving_this_thread();
-        if (split == nullptr) {
-            return;
-        }
-        frame.name = function_name;
-        const Tensors* tensors = device_operation_tensors(arguments);
-        frame.device_operation = tensors != nullptr;
-        if (const auto op = tensors == nullptr ? std::nullopt : known_op(function_name, arguments[0].value)) {
-            // This must not throw, or the processors before this one would see a start without an end. Without a
-            // footprint, the op's programs wait for everything.
-            try {
-                frame.footprint = tensors_footprint(*tensors, *op, *split);
-            } catch (const std::exception& error) {
-                log_debug(
-                    tt::LogAlways, "The sub-device split can't tell what {} touches: {}", function_name, error.what());
-            }
-        }
-    }
-
-    // A buffer allocated while a device operation launches, such as its output, belongs to the innermost one.
-    void track_allocate(const tt::tt_metal::Buffer* buffer) override {
-        const auto operation =
-            std::find_if(t_frames.rbegin(), t_frames.rend(), [](const Frame& frame) { return frame.device_operation; });
-        if (buffer == nullptr || operation == t_frames.rend() || !operation->footprint.has_value()) {
-            return;
-        }
-        if (const auto* split = split_serving_this_thread()) {
-            operation->footprint->writes.add_buffer(*buffer, split->grid());
+        if (split_serving_this_thread() != nullptr) {
+            frame.name = function_name;
         }
     }
 
@@ -289,11 +148,7 @@ public:
             }
             return;
         }
-        split->admit(
-            *program,
-            operation,
-            frame != nullptr && frame->footprint.has_value() ? *frame->footprint : DeviceFootprint::everything(),
-            dispatched);
+        split->admit(*program, operation, dispatched);
     }
 };
 
@@ -350,8 +205,12 @@ CoreCoord origin_grid(const CoreRangeSet& cores) {
 
 }  // namespace
 
-SubDeviceSplit::SubDeviceSplit(tt::tt_metal::distributed::MeshDevice& device, std::vector<CoreRangeSet> cores) :
-    m_device(&device), m_cores(std::move(cores)), m_queue(ttnn::get_current_command_queue_id_for_thread()) {
+SubDeviceSplit::SubDeviceSplit(
+    tt::tt_metal::distributed::MeshDevice& device, std::vector<CoreRangeSet> cores, SubDeviceOrdering ordering) :
+    m_device(&device),
+    m_cores(std::move(cores)),
+    m_ordering(ordering),
+    m_queue(ttnn::get_current_command_queue_id_for_thread()) {
     const std::lock_guard lock(g_load_mutex);
     TT_FATAL(g_split.load() == nullptr, "A sub-device split is already loaded.");
     TT_FATAL(
@@ -376,20 +235,19 @@ SubDeviceSplit::SubDeviceSplit(tt::tt_metal::distributed::MeshDevice& device, st
     for (const auto& tensix_cores : m_cores) {
         sub_devices.emplace_back(std::array{tensix_cores});
     }
-    const CoreCoord grid = device.compute_with_storage_grid_size();
-    m_grid = CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
     if (m_cores.size() > 1U) {
+        const CoreCoord size = device.compute_with_storage_grid_size();
+        const CoreRangeSet grid(CoreRange({0, 0}, {size.x - 1, size.y - 1}));
         CoreRangeSet covered;
         for (const auto& tensix_cores : m_cores) {
             covered = covered.merge(tensix_cores);
         }
         TT_FATAL(
-            covered.contains(m_grid),
-            "The sub-devices of a split must cover every Tensix core, but cores {} are in none of them. The split "
-            "can't order programs that keep circular buffers or semaphores there.",
-            m_grid.subtract(covered).str());
+            covered.contains(grid),
+            "The sub-devices of a split must cover every Tensix core, but cores {} are in none of them. Programs on "
+            "different sub-devices could share circular buffers or semaphores there.",
+            grid.subtract(covered).str());
     }
-    m_pending.assign(m_cores.size(), DeviceFootprint());
     for (std::size_t i = 0; i < m_cores.size(); ++i) {
         m_sub_devices.emplace_back(static_cast<uint8_t>(i));
     }
@@ -472,9 +330,34 @@ void SubDeviceSplit::check_unloadable() const {
 void SubDeviceSplit::synchronize() {
     check_thread();
     tt::tt_metal::distributed::Synchronize(*m_device, std::nullopt, m_sub_devices);
-    for (auto& pending : m_pending) {
-        pending = DeviceFootprint();
+    m_unwaited.reset();
+}
+
+void SubDeviceSplit::wait_for(SubDeviceId sub_device) {
+    check_thread();
+    check_not_failed();
+    (void)cores(sub_device);  // Throws if there is no such sub-device.
+    // Metal orders a single sub-device's work itself.
+    if (m_cores.size() == 1U) {
+        return;
     }
+    // Refused in both orderings, so code that runs both ways fails the same way.
+    check_orderable(fmt::format("A wait for sub-device {}", *sub_device));
+    // In order, every switch already waits.
+    if (m_ordering == SubDeviceOrdering::Explicit) {
+        wait(sub_device);
+    }
+}
+
+void SubDeviceSplit::wait(SubDeviceId sub_device) {
+    // An event on the sub-device holds every later command on the queue until its work so far is done. The host doesn't
+    // wait.
+    (void)ttnn::core::current_mesh_command_queue(*m_device, m_queue)
+        .enqueue_record_event(std::array<SubDeviceId, 1>{sub_device});
+    if (m_unwaited == sub_device) {
+        m_unwaited.reset();
+    }
+    ++m_waits;
 }
 
 tt::tt_metal::distributed::MeshDevice& SubDeviceSplit::device() const {
@@ -488,10 +371,6 @@ const CoreRangeSet& SubDeviceSplit::cores(SubDeviceId sub_device) const {
         *sub_device,
         m_cores.size() - 1);
     return m_cores[*sub_device];
-}
-
-const CoreRangeSet& SubDeviceSplit::grid() const {
-    return m_grid;
 }
 
 std::size_t SubDeviceSplit::waits() const {
@@ -569,8 +448,23 @@ SubDeviceId SubDeviceSplit::current_sub_device() const {
     return m_scopes.empty() ? SubDeviceId{0} : m_scopes.back().second;
 }
 
-void SubDeviceSplit::admit(
-    const tt::tt_metal::Program& program, std::string_view operation, DeviceFootprint footprint, bool dispatched) {
+void SubDeviceSplit::check_orderable(std::string_view what) const {
+    const ttnn::QueueId queue = ttnn::get_current_command_queue_id_for_thread();
+    TT_FATAL(
+        queue == m_queue,
+        "{} runs on command queue {}, but the sub-device split orders only queue {}, where it was loaded.",
+        what,
+        *queue,
+        *m_queue);
+    TT_FATAL(
+        !ttnn::device_operation::detail::is_recording_command_list() &&
+            !ttnn::core::current_mesh_command_queue(*m_device, queue).trace_id().has_value(),
+        "{} is being captured into a trace or command list. The sub-device split can't order replays, so captures "
+        "need a split with one sub-device, or none.",
+        what);
+}
+
+void SubDeviceSplit::admit(const tt::tt_metal::Program& program, std::string_view operation, bool dispatched) {
     check_not_failed();
     const SubDeviceId current = current_sub_device();
     const CoreRangeSet& allowed = m_cores[*current];
@@ -592,19 +486,7 @@ void SubDeviceSplit::admit(
     if (m_cores.size() == 1U || !dispatched) {
         return;
     }
-    const ttnn::QueueId queue = ttnn::get_current_command_queue_id_for_thread();
-    TT_FATAL(
-        queue == m_queue,
-        "{} runs on command queue {}, but the sub-device split orders only queue {}, where it was loaded.",
-        operation,
-        *queue,
-        *m_queue);
-    TT_FATAL(
-        !ttnn::device_operation::detail::is_recording_command_list() &&
-            !ttnn::core::current_mesh_command_queue(*m_device, queue).trace_id().has_value(),
-        "{} is being captured into a trace or command list. The sub-device split can't order replays, so captures "
-        "need a split with one sub-device, or none.",
-        operation);
+    check_orderable(operation);
     const auto& stall_group = m_device->get_sub_device_stall_group();
     TT_FATAL(
         std::all_of(
@@ -614,27 +496,14 @@ void SubDeviceSplit::admit(
         "The device's stall group leaves out some of the split's sub-devices, so host transfers wouldn't wait for "
         "work on them. Restore the default with reset_sub_device_stall_group.");
     // A program refused above changes nothing, though earlier programs of its workload may have added waits. If Metal
-    // refuses it after this point (e.g. for a circular buffer on another sub-device), its footprint stays pending. That
-    // costs extra waits, never order.
-
-    // Every program writes the L1 of its own sub-device: circular buffers, semaphores and kernel configs.
-    footprint.writes.add_l1(allowed);
-    std::vector<SubDeviceId> conflicting;
-    for (std::size_t i = 0; i < m_pending.size(); ++i) {
-        if (i != *current && footprint.conflicts_with(m_pending[i])) {
-            conflicting.emplace_back(static_cast<uint8_t>(i));
+    // refuses it after this point (e.g. for a circular buffer on another sub-device), it still counts as issued. That
+    // costs an extra wait, never order.
+    if (m_ordering == SubDeviceOrdering::InOrder) {
+        if (m_unwaited.has_value() && *m_unwaited != current) {
+            wait(*m_unwaited);
         }
+        m_unwaited = current;
     }
-    if (!conflicting.empty()) {
-        // An event on these sub-devices holds every later command until their work so far is done. The host doesn't
-        // wait.
-        (void)ttnn::core::current_mesh_command_queue(*m_device, queue).enqueue_record_event(conflicting);
-        for (const auto id : conflicting) {
-            m_pending[*id] = DeviceFootprint();
-        }
-        ++m_waits;
-    }
-    m_pending[*current].add(footprint);
 }
 
 void SubDeviceSplit::admit_elsewhere(const tt::tt_metal::IDevice& device, std::string_view operation) const {
@@ -711,6 +580,12 @@ CoreCoord current_grid_size(const tt::tt_metal::distributed::MeshDevice& device)
         return device.compute_with_storage_grid_size();
     }
     return origin_grid(split->cores(split->current_sub_device()));
+}
+
+void wait_for_sub_device(const tt::tt_metal::distributed::MeshDevice& device, SubDeviceId sub_device) {
+    if (auto* split = split_of(device)) {
+        split->wait_for(sub_device);
+    }
 }
 
 }  // namespace ttml::core

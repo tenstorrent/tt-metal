@@ -188,9 +188,12 @@ public:
     void set_gradient_reduce_dtype(std::optional<ttnn::DataType> dtype);
     [[nodiscard]] std::optional<ttnn::DataType> get_gradient_reduce_dtype() const;
 
-    // Splits the open device into one sub-device per set of Tensix cores; see core::SubDeviceSplit. The split serves
-    // the calling thread on its current command queue, and lasts until unload_sub_devices or close_device.
-    void load_sub_devices(std::vector<tt::tt_metal::CoreRangeSet> cores);
+    // Splits the open device into one sub-device per set of Tensix cores, ordered as `ordering` says; see
+    // core::SubDeviceSplit. The split serves the calling thread on its current command queue, and lasts until
+    // unload_sub_devices or close_device.
+    void load_sub_devices(
+        std::vector<tt::tt_metal::CoreRangeSet> cores,
+        core::SubDeviceOrdering ordering = core::SubDeviceOrdering::InOrder);
     // Gives the device back its whole grid. Throws if sub-device scopes are still open, unless the split failed. If
     // Metal refuses to unload the split, it stays loaded and the call can be retried. Does nothing without a split.
     void unload_sub_devices();

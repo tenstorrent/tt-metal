@@ -111,6 +111,17 @@ void py_module_types(nb::module_& m) {
     // TTProfiler binding
     nb::class_<ttml::core::TTProfiler>(m, "TTProfiler");
 
+    nb::enum_<ttml::core::SubDeviceOrdering>(
+        m, "SubDeviceOrdering", "How a sub-device split orders work on different sub-devices.")
+        .value(
+            "IN_ORDER",
+            ttml::core::SubDeviceOrdering::InOrder,
+            "Every switch of sub-device waits for the work issued on the others, so nothing overlaps.")
+        .value(
+            "EXPLICIT",
+            ttml::core::SubDeviceOrdering::Explicit,
+            "The split adds no waits: wait_for_sub_device orders the work, and work left unordered may overlap.");
+
     nb::class_<SubDeviceScopeContext>(m, "SubDeviceScope")
         .def(
             "__enter__",
@@ -247,6 +258,24 @@ void py_module(nb::module_& m) {
     m.def(
         "sub_device",
         [](uint8_t sub_device) { return SubDeviceScopeContext(tt::tt_metal::SubDeviceId{sub_device}); },
+        nb::arg("sub_device"));
+    m.def(
+        "wait_for_sub_device",
+        &ttml::core::wait_for_sub_device,
+        nb::arg("device"),
+        nb::arg("sub_device"),
+        "Make later work on `device` wait until the work issued so far on `sub_device` is done; the host doesn't "
+        "wait. Takes a ttnn.SubDeviceId or a number. Needed only with SubDeviceOrdering.EXPLICIT, between ops on "
+        "different sub-devices when one writes memory the other reads or writes; when one frees memory the other is "
+        "given, including temporaries an op frees as it returns; when one uses an L1 tensor on the other's cores; and "
+        "when both use the fabric, as collectives do. See tt-train/docs/SUB_DEVICES.md. Does nothing if `device` "
+        "isn't split.");
+    m.def(
+        "wait_for_sub_device",
+        [](const tt::tt_metal::distributed::MeshDevice& device, uint8_t sub_device) {
+            ttml::core::wait_for_sub_device(device, tt::tt_metal::SubDeviceId{sub_device});
+        },
+        nb::arg("device"),
         nb::arg("sub_device"));
     m.def(
         "current_cores",
