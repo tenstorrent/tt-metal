@@ -585,8 +585,9 @@ public:
     void wait_for_thread_pool();
     // Calls fn(i) for each i in [0, count) on the dispatch thread pool and returns once all calls have finished, as
     // ThreadPool::parallel_for: calls run on the workers or on this thread, which runs those no worker has started.
-    // Call i goes to the worker of local device i % get_devices().size(), so with one call per device each runs near
-    // its device. Prefer it to enqueue + wait, whose join only waits, even on the CPU of a worker it waits for.
+    // Call i is keyed to the worker of local device i % get_devices().size(), so with at most one call per local
+    // device each call gets its own worker. Prefer it to enqueue + wait, whose join only waits, even when the caller
+    // holds the CPU of a worker it waits on.
     void parallel_for_on_thread_pool(size_t count, ttsl::move_only_function<void(size_t)>&& fn);
     static std::shared_ptr<MeshDevice> create(
         const MeshDeviceConfig& config,
