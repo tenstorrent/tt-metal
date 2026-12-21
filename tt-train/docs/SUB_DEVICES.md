@@ -135,8 +135,9 @@ These keep overlap down:
 - **Collectives take turns.** A fabric router serves one program at a time, and collectives on one mesh axis use the
   same routers. Collectives on different axes don't, but the split doesn't tell them apart.
 
-The checks add host time: on Blackhole, 2 to 4 µs per add or matmul, and about 1 µs per `ttnn.all_gather` on a 1x2
-mesh.
+The checks add host time per program, mostly in Metal's `GetKernelCores`. On a Blackhole 1x2 mesh with a Ryzen 7 9700X
+host, at the overlap tests' sizes, a split adds about 3.5 µs per add, 7 µs per matmul and 10 µs per `ttnn.all_gather`,
+which runs a program per device.
 
 ## What a split refuses
 
