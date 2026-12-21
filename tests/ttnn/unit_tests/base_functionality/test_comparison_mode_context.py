@@ -289,6 +289,20 @@ def test_accumulation_golden_keeps_int32_without_dtype(operation, torch_operatio
     assert torch.equal(actual, expected)
 
 
+@pytest.mark.parametrize(
+    "reverse_order, expected",
+    [(False, [2**31 + 1, 2, 6]), (True, [6, 6, 3])],
+    ids=["forward", "reverse"],
+)
+def test_cumprod_golden_keeps_uint32_without_dtype(reverse_order, expected):
+    torch_input = torch.tensor([2**31 + 1, 2, 3], dtype=torch.uint32)
+    golden_function = ttnn.get_golden_function(ttnn.cumprod)
+    actual = golden_function(torch_input, 0, reverse_order=reverse_order)
+
+    assert actual.dtype == torch.uint32
+    assert actual.tolist() == expected
+
+
 @pytest.mark.requires_fast_runtime_mode_off
 def test_selu_with_non_default_parameters_in_comparison_mode(device):
     torch_input = torch.full((1, 1, 32, 32), -1.0, dtype=torch.bfloat16)
