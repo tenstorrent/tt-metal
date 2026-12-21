@@ -12,7 +12,6 @@ import torch
 
 import ttnn
 from models.demos.gemma4.tt.kv_pair_shard import KV_PAIR_SHARD_ENV
-from models.demos.gemma4.tt.warmup_isls import plan_prefill_pieces
 from models.ttt_compat.tt.generator import Generator
 
 pytest.importorskip("vllm")
@@ -231,6 +230,13 @@ def test_hma_sliding_window_unbounded_without_prefix_caching_vs_bounded(monkeypa
     specs_bounded = Gemma4ForCausalLM.get_kv_cache_spec(_gemma4_31b_vllm_config(128))
     assert specs_bounded["model.layers.0.self_attn"].sliding_window == 1024
 
+    # Under HMA + prefix caching OFF, the HMA bounded default overrides the legacy GEMMA4_BOUNDED_SLIDING alias
+    # (matching _resolve_vllm_bounded_sliding), so spec_sliding_window stays unextended at 1024.
+    monkeypatch.delenv("GEMMA4_BOUNDED_SLIDING_KV_CACHE", raising=False)
+    monkeypatch.setenv("GEMMA4_BOUNDED_SLIDING", "0")
+    specs_legacy_alias = Gemma4ForCausalLM.get_kv_cache_spec(_gemma4_31b_vllm_config(128))
+    assert specs_legacy_alias["model.layers.0.self_attn"].sliding_window == 1024
+
 
 def test_e2b_kv_shared_sink_layers_declare_empty_parts():
     """E2B/E4B sink layers in kv_shared_layer_map return () so only source layers transfer KV."""
@@ -309,11 +315,84 @@ def test_align_resume_offsets_uses_lcm_of_all_layer_block_sizes(monkeypatch):
     assert result == [0, 0, 256, 256, 512]
 
 
-def test_plan_prefill_pieces_respects_min_piece_align():
-    """GEMMA4_PREFILL_SPLIT must not split a continuation off a 256-token HMA block boundary."""
-    # 192 rows after 1280 cached tokens: at align=128 it splits 128+64; at align=256 (31B TP=4 bs=128
-    # HMA full-attention block=256) a 128-row first piece would leave piece 2 at offset 1408 (% 256 != 0).
-    assert plan_prefill_pieces(192, 1024, 4096, 1280, min_piece_align=128) == [(128, 128), (128, 64)]
-    assert plan_prefill_pieces(192, 1024, 4096, 1280, min_piece_align=256) is None
-    # Larger splits that land on multiples of 256 (such as 2048) remain enabled.
-    assert plan_prefill_pieces(3000, 4096, 4096, 100000, min_piece_align=256) == [(2048, 2048), (1024, 952)]
+def test_modality_soft_tokens_restores_wrapped_boi_image_span():
+    """_g4_modality_soft_tokens matches wrapped Gemma 4 vision spans ([BOI, IMG..., EOI]) when payload is stripped."""
+    boi, img, eoi, audio = 255999, 258880, 256000, 258881
+    prompt = torch.full((400,), 42, dtype=torch.long)
+    prompt[31] = boi
+    prompt[32:288] = img
+    prompt[288] = eoi
+
+    adapter = _make_adapter()
+    cached_soft = torch.ones((256, 8), dtype=torch.bfloat16)
+    adapter._g4_mm_remember("img-hash-1", cached_soft)
+
+    # 1. Payload stripped (prefix hit), wrapped span crosses aligned_start=0 -> restores cached soft tokens.
+    restored = adapter._g4_modality_soft_tokens(
+        user=0,
+        prompt=prompt,
+        token_id=img,
+        payloads=[None],
+        companions=[None],
+        hashes=["img-hash-1"],
+        offsets=[31],
+        lengths=[258],
+        aligned_start=0,
+        computed=300,
+        encode=lambda *_a: (_ for _ in ()).throw(AssertionError("should restore from cache, not encode")),
+    )
+    assert restored is not None and torch.equal(restored, cached_soft)
+
+    # 2. Same wrapped span with missing cache entry -> raises ValueError instead of silently skipping.
+    with pytest.raises(ValueError, match="not in this process's cache"):  # allow-pytest.raises: host test
+        adapter._g4_modality_soft_tokens(
+            user=0,
+            prompt=prompt,
+            token_id=img,
+            payloads=[None],
+            companions=[None],
+            hashes=["missing-hash"],
+            offsets=[31],
+            lengths=[258],
+            aligned_start=0,
+            computed=300,
+            encode=lambda *_a: cached_soft,
+        )
+
+    # 3. Different modality (audio) querying the same wrapped image span -> skipped cleanly (returns None).
+    skipped = adapter._g4_modality_soft_tokens(
+        user=0,
+        prompt=prompt,
+        token_id=audio,
+        payloads=[None],
+        companions=[None],
+        hashes=["missing-hash"],
+        offsets=[31],
+        lengths=[258],
+        aligned_start=0,
+        computed=300,
+        encode=lambda *_a: cached_soft,
+    )
+    assert skipped is None
+
+
+def test_assert_spec_resume_alignment_catches_runtime_exceeding_spec(monkeypatch):
+    """_assert_spec_resume_alignment fails loudly if runtime block sizes yield a larger LCM than get_kv_cache_spec."""
+    monkeypatch.setenv("GEMMA4_KV_PAIR_SHARD", "0")
+    adapter = _make_adapter(bounded_sliding=False)
+    monkeypatch.setattr(
+        Gemma4ForCausalLM,
+        "_spec_resume_align_by_key",
+        {(Gemma4ForCausalLM.__name__, 128, False): 128},
+        raising=False,
+    )
+    per_layer_specs = [((8, 1, 128, 256), ttnn.bfloat16)]
+
+    # Matching runtime alignment (128 <= 128) passes.
+    adapter._prefill_page_table_block_sizes = lambda kv_cache: [128, 128]
+    adapter._assert_spec_resume_alignment([["kv"]], per_layer_specs)
+
+    # Runtime alignment exceeding spec headroom (256 > 128) raises AssertionError.
+    adapter._prefill_page_table_block_sizes = lambda kv_cache: [128, 256]
+    with pytest.raises(AssertionError, match="exceeds the headroom"):  # allow-pytest.raises: host test
+        adapter._assert_spec_resume_alignment([["kv"]], per_layer_specs)

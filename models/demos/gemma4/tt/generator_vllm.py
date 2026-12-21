@@ -43,6 +43,7 @@ from models.demos.gemma4.tt.generator import (
     max_batched_prefill_users,
     merge_soft_tokens,
     resolve_batched_prefill_chunk_users,
+    resume_alignment,
     vision_state_dict_for,
 )
 from models.demos.gemma4.tt.generator_trace import (
@@ -213,12 +214,15 @@ def _gemma4_prefill_trace_unsafe(model, bounded_sliding_kv_cache) -> bool:
     return False
 
 
-def _resolve_vllm_bounded_sliding(max_seq_len, mesh_device, model_path, *, hybrid_groups_enabled: bool) -> bool:
-    """Mirror demo: auto policy + ``GEMMA4_BOUNDED_SLIDING_KV_CACHE`` / legacy env."""
-    # Hybrid groups default bounded ON, except under prefix caching, whose
-    # hybrid substrate is vLLM-managed window blocks (rings OFF).
-    _prefix_caching = os.environ.get("GEMMA4_PREFIX_CACHING", "0") != "0"
-    _bounded_default = "1" if hybrid_groups_enabled and not _prefix_caching else None
+def _resolve_vllm_bounded_sliding_env(*, hybrid_groups_enabled: bool, prefix_caching: bool) -> bool | None:
+    """Resolve bounded sliding KV from env vars and the HMA default policy.
+
+    Returns ``True`` or ``False`` when explicitly configured or defaulted by HMA
+    (hybrid groups default bounded ON unless prefix caching is enabled; that
+    default takes precedence over the legacy ``GEMMA4_BOUNDED_SLIDING`` alias),
+    or ``None`` when the caller should fall through to auto-enable heuristics.
+    """
+    _bounded_default = "1" if hybrid_groups_enabled and not prefix_caching else None
     _bs_env = os.environ.get("GEMMA4_BOUNDED_SLIDING_KV_CACHE")
     if _bs_env is None and _bounded_default is not None:
         _bs_env = _bounded_default
@@ -226,8 +230,22 @@ def _resolve_vllm_bounded_sliding(max_seq_len, mesh_device, model_path, *, hybri
         # Also accept GEMMA4_BOUNDED_SLIDING (demo alias) when unset.
         _bs_env = os.environ.get("GEMMA4_BOUNDED_SLIDING")
     if _bs_env is None:
-        return should_auto_enable_bounded_sliding(max_seq_len, mesh_device, model_path)
+        return None
     return _bs_env.lower() in ("1", "true", "yes")
+
+
+def _resolve_vllm_bounded_sliding(max_seq_len, mesh_device, model_path, *, hybrid_groups_enabled: bool) -> bool:
+    """Mirror demo: auto policy + ``GEMMA4_BOUNDED_SLIDING_KV_CACHE`` / legacy env."""
+    # Hybrid groups default bounded ON, except under prefix caching, whose
+    # hybrid substrate is vLLM-managed window blocks (rings OFF).
+    _prefix_caching = os.environ.get("GEMMA4_PREFIX_CACHING", "0") != "0"
+    resolved = _resolve_vllm_bounded_sliding_env(
+        hybrid_groups_enabled=hybrid_groups_enabled,
+        prefix_caching=_prefix_caching,
+    )
+    if resolved is None:
+        return should_auto_enable_bounded_sliding(max_seq_len, mesh_device, model_path)
+    return resolved
 
 
 def _assert_within_native_context(max_seq_len: int, model_args) -> None:
@@ -485,12 +503,9 @@ def _span_contains_any_token(prompt, off: int, end: int, token_ids: set[int]) ->
     if off < 0 or off >= prompt_len or end <= off:
         return False
     limit = min(end, prompt_len)
-    if int(prompt[off]) in token_ids:
-        return True
-    if off + 1 < limit and int(prompt[off + 1]) in token_ids:
-        return True
     span = prompt[off:limit]
-    return any(int(t) in token_ids for t in span.tolist())
+    ids = torch.tensor(list(token_ids), dtype=span.dtype, device=span.device)
+    return bool(torch.isin(span, ids).any().item())
 
 
 def gemma4_mm_restart_outside_vision_items(
@@ -1939,11 +1954,13 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         block_size = cache_config.block_size
 
         spec_sliding_window = sliding_window
-        bounded_env = os.environ.get("GEMMA4_BOUNDED_SLIDING_KV_CACHE", os.environ.get("GEMMA4_BOUNDED_SLIDING"))
+        prefix_caching = bool(cls.model_capabilities.get("supports_prefix_caching"))
+        bounded_from_env = _resolve_vllm_bounded_sliding_env(
+            hybrid_groups_enabled=cls._HYBRID_KV_CACHE_GROUPS_ENABLED,
+            prefix_caching=prefix_caching,
+        )
         unbounded_sliding = (
-            bool(cls.model_capabilities.get("supports_prefix_caching"))
-            or getattr(vllm_config, "kv_transfer_config", None) is not None
-            or (bounded_env is not None and bounded_env.lower() not in ("1", "true", "yes"))
+            prefix_caching or getattr(vllm_config, "kv_transfer_config", None) is not None or bounded_from_env is False
         )
         if cls._HYBRID_KV_CACHE_GROUPS_ENABLED and sliding_window is not None and unbounded_sliding:
             # A resumed prefill (prefix hit, unaligned chunked prefill, or NIXL decode tail)
@@ -1957,8 +1974,13 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
             target_page = math.lcm(sliding_page, full_page)
             sliding_unified_bs = block_size * (target_page // sliding_page)
             full_unified_bs = block_size * (target_page // full_page)
-            resume_align = math.lcm(SDPA_CHUNK_ALIGN, sliding_unified_bs, full_unified_bs)
+            resume_align = resume_alignment((sliding_unified_bs, full_unified_bs))
             spec_sliding_window = sliding_window + resume_align
+            spec_map = getattr(cls, "_spec_resume_align_by_key", None)
+            if spec_map is None:
+                spec_map = {}
+                cls._spec_resume_align_by_key = spec_map
+            spec_map[(cls.__name__, int(block_size), bool(kv_pair_shard_enabled()))] = resume_align
 
         spec_per_layer = {}
         for i, lt in enumerate(layer_types):
@@ -2651,43 +2673,6 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
                 out[q] = sub_out[pos]
         return out
 
-    def _prefill_page_table_block_sizes(self, kv_cache):
-        """Per-layer tokens per page-table column, from the per-block invariant the attention's paged ops use
-        (the declared block size when the layer's view matches its buffer, the effective one for an HMA-shared
-        buffer or a cache with a different per-chip head count)."""
-        from models.demos.gemma4.tt.generator import layer_paged_block_size
-        from models.tt_transformers.tt.common import get_block_size
-
-        layers = getattr(self.model[0], "layers", [])
-        # The plugin passes ``kv_caches`` nested per submesh ([dp][layer][k, v]);
-        # the generator-level callers pass one submesh's per-layer list.
-        if (
-            kv_cache
-            and len(kv_cache) != len(layers)
-            and isinstance(kv_cache[0], (list, tuple))
-            and len(kv_cache[0]) == len(layers)
-        ):
-            kv_cache = kv_cache[0]
-        try:
-            default = int(get_block_size(kv_cache))
-        except Exception:
-            return []
-        sizes = []
-        for i, layer in enumerate(layers):
-            bs = default
-            attn = getattr(layer, "self_attn", None)
-            cfg = getattr(attn, "config", None)
-            if cfg is not None and i < len(kv_cache) and kv_cache[i] is not None:
-                try:
-                    bs = int(layer_paged_block_size(attn, cfg, kv_cache[i][0]))
-                except (AttributeError, TypeError):  # a cache object without a shape: keep the declared size
-                    bs = default
-                # a ValueError (a view the paged ops cannot address) propagates, as on the demo path
-            if kv_pair_shard_enabled() and i in self.model[0]._kv_pair_shard_layers:
-                bs *= KV_PAIR  # GEMMA4_KV_PAIR_SHARD: a column is a logical block (PAIR device pages)
-            sizes.append(bs)
-        return sizes
-
     def _mask_stale_prefill_page_tables(self, full_page_tables, kwargs):
         """Zero page-table columns past each request's allocation (they hold earlier occupants'
         block ids) in the per-layer tables and the legacy ``page_table``.
@@ -2815,7 +2800,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
             layer_block_sizes = (
                 self._prefill_page_table_block_sizes(kv_cache_for_align) if kv_cache_for_align is not None else []
             )
-            resume_align = math.lcm(SDPA_CHUNK_ALIGN, *layer_block_sizes) if layer_block_sizes else SDPA_CHUNK_ALIGN
+            resume_align = resume_alignment(layer_block_sizes)
             aligned = [(int(n) // resume_align) * resume_align if int(n) > 0 else 0 for n in num_computed]
             if self.is_multimodal:
                 # The plugin forwards every item's placeholder range next to the payloads (None for the items a
@@ -3499,10 +3484,48 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
             for layer_idx, source_idx in kv_shared_map.items():
                 submesh_kv[layer_idx] = submesh_kv[source_idx]
         self._attach_sdpa_splitfree_scratch(kv_cache)
+        self._assert_spec_resume_alignment(kv_cache, per_layer_specs)
         return kv_cache
+
+    def _assert_spec_resume_alignment(self, kv_cache, per_layer_specs):
+        """Assert that runtime resume alignment does not exceed the headroom declared by ``get_kv_cache_spec``."""
+        if getattr(self, "_bounded_sliding_kv_cache", False):
+            return
+        spec_map = getattr(type(self), "_spec_resume_align_by_key", None)
+        if not spec_map:
+            return
+        spec_block_sizes = [
+            int(spec[0][2])
+            for spec in per_layer_specs
+            if spec is not None and spec[0] is not None and len(spec[0]) >= 3 and int(spec[0][2]) > 0
+        ]
+        if not spec_block_sizes:
+            return
+        key = (type(self).__name__, min(spec_block_sizes), bool(kv_pair_shard_enabled()))
+        spec_align = spec_map.get(key)
+        if spec_align is None:
+            return
+        runtime_sizes = self._prefill_page_table_block_sizes(kv_cache)
+        if not runtime_sizes:
+            return
+        runtime_align = resume_alignment(runtime_sizes)
+        if runtime_align > spec_align:
+            raise AssertionError(
+                f"{type(self).__name__} runtime resume alignment ({runtime_align}, from layer block sizes "
+                f"{sorted(set(runtime_sizes))}) exceeds the headroom declared by get_kv_cache_spec ({spec_align}); "
+                "update get_kv_cache_spec so SlidingWindowSpec retains enough blocks across prefill rewind."
+            )
 
     _KV_TRANSFER_TILE = 32
     _KV_TRANSFER_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+    # Standard 32x32 TT tile layout dtypes supported for direct-DRAM KV transfer
+    # (fallback bytes per 32x32 tile when ttnn.tile_size is unavailable in stubs).
+    _KV_TRANSFER_TILE_BYTES_32X32 = {
+        ttnn.bfloat16: 2048,
+        ttnn.float32: 4096,
+        ttnn.bfloat8_b: 1088,
+        ttnn.bfloat4_b: 576,
+    }
 
     def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
         """Declare paged DRAM KV tensors for vLLM KV connectors (direct-DRAM NIXL P/D).
@@ -3530,12 +3553,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
             raise ValueError(f"Gemma4 KV transfer requires a single DP submesh; got {found}.")
 
         per_layer = kv_caches[0]
-        tile_bytes_by_dtype = {
-            ttnn.bfloat16: 2048,
-            ttnn.float32: 4096,
-            ttnn.bfloat8_b: 1088,
-            ttnn.bfloat4_b: 576,
-        }
+        tile_size_fn = getattr(ttnn, "tile_size", None)
         kv_shared_map = getattr(self.model[0], "kv_shared_layer_map", None) or {}
         expected_blocks = int(kv_cache_config.num_blocks)
 
@@ -3564,7 +3582,11 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
                         raise ValueError(
                             f"Layer {name}: KV tensor has num_blocks={blocks}, expected {expected_blocks}."
                         )
-                    tile_bytes = tile_bytes_by_dtype.get(cache.dtype)
+                    tile_bytes = (
+                        int(tile_size_fn(cache.dtype))
+                        if tile_size_fn is not None and cache.dtype in self._KV_TRANSFER_TILE_BYTES_32X32
+                        else self._KV_TRANSFER_TILE_BYTES_32X32.get(cache.dtype)
+                    )
                     if (
                         tile_bytes is None
                         or cache.layout != ttnn.TILE_LAYOUT
@@ -3603,7 +3625,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         sizes = self._prefill_page_table_block_sizes(kv_cache)
         if not sizes:
             return aligned
-        lcm_align = math.lcm(SDPA_CHUNK_ALIGN, *sizes)
+        lcm_align = resume_alignment(sizes)
         return [(int(pos) // lcm_align) * lcm_align if int(pos) > 0 else 0 for pos in aligned]
 
     def _ensure_page_tables_per_layer(self, page_tables_per_layer, page_table):
