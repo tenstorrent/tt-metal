@@ -97,6 +97,9 @@ class HaloSend:
         self.epoch = None
         self.used = set()
         self.stats = dict(rfp2_halo_send=0, rfp2_halo_stock=0, rfp2_halo_reuse=0, rfp2_halo_same=0, rfp2_halo_diff=0)
+        self._ml = None
+        if mode() in ("2", "check2"):  # (its global semaphores and table at boot, before rel7's captures)
+            self._ml_send()
 
     def _out(self):
         import ttnn
@@ -179,7 +182,7 @@ class HaloSend:
         return out
 
     def _ml_send(self):
-        if getattr(self, "_ml", None) is None:
+        if self._ml is None:
             from models.demos.deepseek_v41_flash_d_p.tt.snapshot_send_ml import SnapshotSendML
 
             self._ml = SnapshotSendML(self.md, len(self.k))
