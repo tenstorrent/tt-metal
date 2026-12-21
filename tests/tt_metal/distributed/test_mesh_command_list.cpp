@@ -42,6 +42,7 @@
 #include "tests/tt_metal/tt_metal/api/metal2_host_api/test_helpers.hpp"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/context/metal_env_impl.hpp"
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
 #include "tt_metal/distributed/mesh_workload_impl.hpp"
 #include "tt_metal/distributed/replay_memory_hazards.hpp"
@@ -1285,8 +1286,13 @@ void kernel_main() {
         EXPECT_NE(per_device, nullptr);
         return per_device != nullptr ? per_device->device_images.rebuilds : 0;
     };
+    // With TT_METAL_WORKLOAD_FAN_OUT=1 the workers patch each device's command and build no images, so only the
+    // values are checked.
+    const bool images = !mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out();
     const uint64_t before = rebuilds();
-    ASSERT_GT(before, 0u) << "the per-device command images must exist for this test to mean anything";
+    if (images) {
+        ASSERT_GT(before, 0u) << "the per-device command images must exist for this test to mean anything";
+    }
 
     for (uint32_t round = 0; round < 3; ++round) {
         const uint32_t other = 900 + round;
@@ -1304,7 +1310,9 @@ void kernel_main() {
             EXPECT_EQ(read_l1(mesh_device_, coord, kAddressA + sizeof(uint32_t)), other)
                 << "Device coordinate: " << coord << ", round " << round;
         }
-        EXPECT_EQ(rebuilds(), before) << "round " << round;
+        if (images) {
+            EXPECT_EQ(rebuilds(), before) << "round " << round;
+        }
     }
 }
 
