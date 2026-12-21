@@ -92,6 +92,8 @@ constexpr uint32_t NOC1 = 1u << 2;
 constexpr uint32_t TRANSFER_MODE_SHIFT = 3;
 constexpr uint32_t TRANSFER_MODE_MASK = 3u << TRANSFER_MODE_SHIFT;
 constexpr TransferMode transfer_mode(uint32_t flags);
+// Chain relays and rotating hardware-multicast Flag senders send from a SIGNAL_SOURCE cell.
+constexpr bool uses_signal_source(uint32_t flags, bool rotating);
 
 // Resource roles, not serialized CT positions (which depend on the control word).
 enum SemaphoreRole : uint32_t { DATA_READY, CONSUMER_READY, SIGNAL_SOURCE };

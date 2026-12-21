@@ -48,6 +48,10 @@ new Quasar operation normally needs `functional-test`,
 4. Read values that tools cannot infer. `compare_test_and_perf.py` sees
    `@parametrize` axes, but not values fixed in function bodies, runtimes,
    `PerfConfig` calls, skips, or kernel literals.
+5. Search before adding a helper, parameter class, or shape builder: look in
+   `tests/python_tests/helpers/` (`test_variant_parameters.py`, `tile_shape.py`)
+   and `tests/helpers/include`, reuse what exists, and put a new parameter class
+   in `test_variant_parameters.py`. A duplicate helper is a review finding.
 
 ## 3. Record the functional/perf outcome
 

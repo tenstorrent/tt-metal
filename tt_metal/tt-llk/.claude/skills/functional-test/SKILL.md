@@ -91,6 +91,10 @@ CMake entry to add. Name every collected callable `test_*`.
 7. Use existing `TemplateParameter`, `RuntimeParameter`, constraint, golden,
    and result helpers before adding new ones. Template/runtime struct order
    must match the generated C++ fields exactly.
+8. Search `helpers/` (`test_variant_parameters.py`, `tile_shape.py`, and
+   neighbours) before adding a helper or parameter class, and reuse a match.
+   A parameter class that must be new goes in
+   `helpers/test_variant_parameters.py`, not in the test module.
 
 ### C++
 
@@ -111,6 +115,10 @@ CMake entry to add. Name every collected callable `test_*`.
 6. Preserve the operation's real synchronization and release each Dest block
    at the block boundary. Follow `quasar-test-coverage` for Quasar bank-switch
    coverage.
+7. Build a `ckernel::TensorShape` with the existing helpers
+   (`TENSOR_SHAPE_FROM_PARAMS`, `TEST_TENSOR_SHAPE`, `ckernel::make_tensor_shape`,
+   `ckernel::tensor_shape_from_tile_dims`). Search `tests/helpers/include` and
+   `tt_llk_*/common` before adding another helper.
 
 ## 3. Add a case or function
 
@@ -208,6 +216,7 @@ named and record the rationale.
 - [ ] One runner and C++ source per functional/perf pair
 - [ ] Any phase microbenchmark is separately named `_phases` and documented
 - [ ] Shared sweep/generator; canonical axis names
+- [ ] No duplicated helper or parameter class: `helpers/` and `tests/helpers/include` searched first, new parameter classes in `test_variant_parameters.py`
 - [ ] New function has a normalized perf peer or an explicit functional-only reason
 - [ ] Same skips, parameters, buffers, and `L1_TO_L1` loop in both modes
 - [ ] Quasar shape, MX, fidelity, Dest blocking, and mandatory SFPU stub/real-stage profiler rendezvous checked
