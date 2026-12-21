@@ -1979,6 +1979,17 @@ def _sharded_softmax_case(device, case):
         pc = _sharded_softmax_config(shard, end)
         return torch.softmax(x_host, dim=-1), lambda: ttnn.softmax_in_place(x, program_config=pc)
 
+    if case in ("causal_mask_taller_than_shard", "causal_mask_per_shard"):
+        # A [64, 64] causal mask over two heads: two 32-row shards per head, or one 64-row shard per head.
+        x_host = ((torch.arange(8192).reshape(1, 2, 64, 64) * 7 + 3) % 33 - 16) / 8
+        shard = [32, 64] if case == "causal_mask_taller_than_shard" else [64, 64]
+        end = (128 // shard[0] - 1, 0)
+        x = put(x_host, _sharded_softmax_memory(HS, shard, (0, 0), end))
+        mask = put(causal, ttnn.DRAM_MEMORY_CONFIG)
+        pc = _sharded_softmax_config(shard, end)
+        expected = torch.softmax(x_host + causal, dim=-1)
+        return expected, lambda: ttnn.scale_mask_softmax_in_place(x, 1.0, mask, program_config=pc, is_causal_mask=True)
+
     if case in ("height_sharded_causal_mask", "width_sharded_causal_mask"):
         x_host = torch.zeros((1, 1, 64, 64))
         x = put(x_host, _sharded_softmax_memory(HS, [32, 64], (0, 0), (1, 0)))
@@ -2007,6 +2018,7 @@ def _sharded_softmax_case(device, case):
 @pytest.mark.parametrize(
     "case, error",
     [
+        ("causal_mask_taller_than_shard", "needs block_h to be a multiple of it"),
         ("row_major_causal_mask", "A causal mask needs TILE layout"),
         ("batches_per_shard", "each input shard must lie within one batch"),
         ("width_shards", "every shard must hold whole rows"),
@@ -2031,6 +2043,7 @@ def test_sharded_softmax_rejects_unsupported_geometry(device, expect_error, case
         "height_shards",
         "full_width_shard",
         "height_sharded_causal_mask",
+        "causal_mask_per_shard",
     ],
 )
 def test_sharded_softmax_supported_geometry(device, case):
