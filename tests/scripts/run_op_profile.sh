@@ -22,7 +22,8 @@
 #
 # The command is not run with --check-exit-code: a test that fails an assertion under the profiler
 # (it runs slower) still yields a usable report. The pytest verdict is recorded in the manifest and
-# this script exits non-zero only if the profiler itself fails or no report was written.
+# this script exits non-zero only if the profiler itself fails, no report was written, or the report
+# has no timed device op.
 set -uo pipefail
 
 if [ "$#" -ne 3 ]; then
@@ -102,7 +103,10 @@ manifest = {
 }
 json.dump(manifest, open(os.path.join(out, "manifest.json"), "w"), indent=1)
 print("=== op profile manifest:", json.dumps(manifest))
+# a report without a single timed device op is no profile: the test stopped before it ran the model
+sys.exit(3 if reports and not any(r["device_op_rows_with_kernel_time"] for r in reports) else 0)
 EOF
+empty=$?
 
 if [ "$rc" -ne 0 ]; then
     echo "::error::op profile '$label': the profiler exited with code $rc"
@@ -110,6 +114,10 @@ if [ "$rc" -ne 0 ]; then
 fi
 if ! ls "$out"/ops_perf_results_*.csv >/dev/null 2>&1; then
     echo "::error::op profile '$label': no ops_perf_results CSV was written"
+    exit 1
+fi
+if [ "$empty" -eq 3 ]; then
+    echo "::error::op profile '$label': the report has no device op with a kernel time; the test stopped before it ran the model"
     exit 1
 fi
 if grep -q "markers were dropped" "$out/profiler.log"; then

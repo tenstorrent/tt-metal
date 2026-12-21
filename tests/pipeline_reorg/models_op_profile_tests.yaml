@@ -276,7 +276,13 @@
 # One CI case of the Whisper demo (distil-large-v3, greedy), batch 1 and 2: about 16k programs.
 - name: "Op profile s1 Whisper"
   cmd: |
-    export HF_HUB_OFFLINE=0 HF_HOME=/mnt/MLPerf/huggingface HF_HUB_CACHE=/mnt/MLPerf/huggingface/hub HF_DATASETS_CACHE=/tmp/huggingface/datasets
+    # The hub cache on these runners is read-only and its distil-large-v3 ref is stale: online, the hub tries to
+    # rewrite refs/main and the test dies with a read-only error before it runs the model (the e2e leg's distil
+    # cases fail the same way, run 50712010376). So this leg works on a private, writable copy of that one model.
+    export HF_HOME=/mnt/MLPerf/huggingface HF_DATASETS_CACHE=/tmp/huggingface/datasets
+    mkdir -p /tmp/op_profile_hf_hub
+    cp -a /mnt/MLPerf/huggingface/hub/models--distil-whisper--distil-large-v3 /tmp/op_profile_hf_hub/ || echo "no cached copy of the model: the hub will download it"
+    export HF_HUB_OFFLINE=0 HF_HUB_CACHE=/tmp/op_profile_hf_hub
     unset CI
     bash tests/scripts/run_op_profile.sh whisper 20000 "pytest --timeout=600 models/demos/audio/whisper/demo/demo.py --input-path=models/demos/audio/whisper/demo/dataset/conditional_generation -k 'test_demo_for_conditional_generation and not conditional_generation_dataset and distil-large-v3-1-2 and True-False-None-False-0.0-None-None-None-False'"
   model: stage1/whisper
@@ -521,8 +527,8 @@
 # full-model decode profile test, which reads the profiler itself. About 100 minutes on a Galaxy.
 - name: "Op profile s2 GLM-5.3-Flash mesh model decode"
   cmd: |
-    export HF_MODEL=zai-org/GLM-5.3-Flash HF_HOME=/mnt/models/huggingface HF_HUB_CACHE=/mnt/models/huggingface/hub
-    export TT_CACHE_PATH=/mnt/models/huggingface/tt_cache/zai-org/GLM-5.3-Flash
+    # bh_galaxy mounts /mnt/MLPerf (the /mnt/models store belongs to the bh_sc1 pools); paths as in the bh_galaxy sweep leg
+    export HF_MODEL=zai-org/GLM-5.3-Flash TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/zai-org/GLM-5.3-Flash
     export GLM53_MESH_CACHE=$TT_CACHE_PATH/glm53_mesh GLM53_MESH_SHAPE=8,4 GLM53_MODEL_B=4 GLM53_FULL_POS=64 GLM53_FULL_MAX_SEQ_LEN=1024
     bash tests/scripts/run_op_profile.sh glm-5.3-flash-mesh 20000 "pytest --timeout 7200 -s models/demos/glm53_flash/tests/test_perf_full_mesh.py::test_full_model_decode_profile"
   model: stage2/glm53-flash
@@ -617,7 +623,7 @@
       "diffusers @ git+https://github.com/huggingface/diffusers@abc5e9bf71fd38f53cd471bc3acaa84bc5ecbfdc" || exit 1
     export PYTHONPATH="$H3_DIFFUSERS${PYTHONPATH:+:$PYTHONPATH}"
     mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
-      bash tests/scripts/run_op_profile.sh minimax-h3 4000 "pytest --timeout 1800 models/tt_dit/tests/models/minimax_h3/test_transformer_minimax_h3.py -k '4x8sp1tp0nl2_ring_is_fsdp0 and small_s2048 and test_minimax_h3_transformer and not int32 and not prompt_cap'"
+      bash tests/scripts/run_op_profile.sh minimax-h3 4000 "pytest --timeout 1800 models/tt_dit/tests/models/minimax_h3/test_transformer_minimax_h3.py::test_minimax_h3_transformer -k '4x8sp1tp0nl2_ring_is_fsdp0 and small_s2048 and not int32 and not prompt_cap'"
   model: stage3/minimax-h3
   skus:
     bh_sc1:
