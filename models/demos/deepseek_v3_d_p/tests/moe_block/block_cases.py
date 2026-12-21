@@ -13,6 +13,7 @@ from typing import Callable
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 from models.demos.deepseek_v3_d_p.reference.glm_5_3.moe import glm_moe_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
@@ -35,20 +36,10 @@ moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
 
 # ---------------------------------------------------------------------------------------------------- model configs
-class DeepSeekV41FlashConfig:
-    """DeepSeek V4.1-Flash's MoE as the block runs it (the old block matrix's dsv41_flash): DeepSeek V4's router and
-    activation - sqrtsoftplus scores, top-6 over all experts, x 1.5; clamped SwiGLU (limit 10) - confirm against the V4.1
-    checkpoint. Hash-routed layers are out of scope. Synthetic weights only."""
+class FlashBlockConfig(FlashConfig):
+    """Preserve the synthetic block benchmark's whole-row fabric payload."""
 
-    NUM_ROUTED_EXPERTS = 384
-    NUM_EXPERTS_PER_TOKEN = 6
-    EMB_SIZE = 5120
-    MOE_INTERMEDIATE_SIZE = 2304
-    SHARED_EXPERT_INTERMEDIATE_SIZE = 2304
-    ROUTE_SCALE = 1.5
-    SWIGLU_LIMIT = 10.0
-    SCORE_FUNC = "sqrtsoftplus"
-    ROUTED_EXPERT_ACTIVATION = "clamped_silu"
+    MOE_BLOCK_SPLIT_ROWS = 0
 
 
 class MiniMaxM3BlockConfig(MiniMaxM3Config):
@@ -193,7 +184,7 @@ def _k3_reference(x, sd):
 
 
 def _dsv41_weights(chips):
-    K = DeepSeekV41FlashConfig
+    K = FlashBlockConfig
     g = torch.Generator().manual_seed(11)
     gate = _bf16_gate(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, g)
     routed = _bf16_experts(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, g)
@@ -205,7 +196,7 @@ def _dsv41_reference(x, sd):
     """DeepSeek V4's MoE in fp32 (reference/deepseek_v4/modeling_deepseek_v4.py DeepseekV4TopKRouter, Experts): scores
     sqrt(softplus(logits)), top-6 of scores + bias, the scores renormalized x 1.5; experts down(silu(min(gate, L)) *
     clamp(up, -L, L)); the shared expert the same."""
-    K = DeepSeekV41FlashConfig
+    K = FlashBlockConfig
     L = K.SWIGLU_LIMIT
     glu = lambda g, u: torch.nn.functional.silu(g.clamp(max=L)) * u.clamp(-L, L)  # noqa: E731
     gate, routed, shared = sd["gate_weights"], sd["routed_expert_weights"], sd["shared_expert_weights"]
@@ -422,7 +413,7 @@ MODELS = {
     "kimi_k3": BlockModel("kimi_k3", KimiK3Config, _k3_weights, _k3_reference, pcc=0.965, weka=True),
     # K3.1: K3's MoE through K3.1's adapter, with K3.1's L1_SMALL_SIZE
     "kimi_k3_1": BlockModel("kimi_k3_1", KimiK31Config, _k3_weights, _k3_reference, pcc=0.965),
-    "dsv41_flash": BlockModel("dsv41_flash", DeepSeekV41FlashConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
+    "dsv41_flash": BlockModel("dsv41_flash", FlashBlockConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
     # The whole-row, 8x4 block benchmark and the 4x4 prefill stage have different fabric payloads and seeded weights.
     "mistral_large_4": BlockModel("mistral_large_4", MistralLarge4BlockConfig, _ml4_weights, _ml4_reference, pcc=0.98),

@@ -15,6 +15,43 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import stage as S
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import SlotState
 
 
+def test_flash_moe_config(monkeypatch):
+    from models.demos.common.prefill.adapter import get_adapter
+    from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
+    from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MODELS
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import shared_experts
+    from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_dims, moe_block_fabric_payload_size
+
+    # Construct the real shared block, stopping before weights or a mesh are needed.
+    config = dict(
+        hidden_size=5120,
+        n_routed_experts=384,
+        num_experts_per_tok=6,
+        moe_intermediate_size=2304,
+        n_shared_experts=1,
+        swiglu_limit=10,
+        routed_scaling_factor=1.5,
+        rms_norm_eps=1e-20,
+    )
+    weights = SimpleNamespace(load=lambda name: {name: torch.ones(5120)})
+    monkeypatch.setattr(shared_experts, "TtLocalRmsNorm", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shared_experts, "_state", lambda *args: {"routed_expert_weights": []})
+    block = shared_experts.SharedFlashExperts(SimpleNamespace(shape=(8, 4)), weights, 0, config, None).ffn
+    adapter = get_adapter("deepseek_v41_flash_d_p")
+    assert adapter.model_config is FlashConfig
+    assert block.adapter is adapter
+
+    monkeypatch.delenv("MOE_BLOCK_SPLIT_ROWS", raising=False)
+    assert moe_block_fabric_payload_size(FlashConfig, 0, "block") == adapter.fabric_payload_size() == 6208
+    case = MODELS["dsv41_flash"]
+    assert issubclass(case.cfg, FlashConfig)
+    assert case.mesh_params()["fabric_payload_size"] == 10304
+    dims, activation = moe_block_dims(case.cfg)
+    assert activation == block.act == "clamped_silu"
+    for field in ("emb_dim", "num_experts", "top_k", "routed_expert_hidden_dim", "shared_expert_hidden_dim"):
+        assert getattr(dims, field) == getattr(block.dims, field)
+
+
 def test_stage_order(monkeypatch):
     events = []
     stage = S.FlashStage.__new__(S.FlashStage)

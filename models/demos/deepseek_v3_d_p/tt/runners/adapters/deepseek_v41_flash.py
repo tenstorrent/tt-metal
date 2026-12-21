@@ -7,32 +7,9 @@ import os
 from pathlib import Path
 
 from models.demos.common.prefill.adapter import PrefillModelAdapter
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 
-from ...deepseek_v41.identity import EXPERTS, HIDDEN, INNER, FlashCheckpoint
-
-
-class FlashMoEDims:
-    EMB_SIZE = HIDDEN
-    MOE_BLOCK_SPLIT_ROWS = 1
-    # Five packed BFP8 tiles cannot split evenly. Use the GLM-5.3 payload.
-    FABRIC_PAYLOAD_SIZE = 6208
-    NUM_ROUTED_EXPERTS = EXPERTS
-    NUM_EXPERTS_PER_TOKEN = 6
-    NUM_SHARED_EXPERTS = 1
-    MOE_INTERMEDIATE_SIZE = INNER
-    SWIGLU_LIMIT = 10.0
-    SCORE_FUNC = "sqrtsoftplus"
-    ROUTE_SCALE = 1.5
-    ROUTED_EXPERT_ACTIVATION = "clamped_silu"
-
-
-class FlashConfig(FlashMoEDims):
-    NUM_LAYERS = 40
-    HEAD_DIM = 512
-    INDEX_HEAD_DIM = 128
-    HC_MULT = 4
-    VOCAB_SIZE = 129280
-    HF_ID = "deepseek-ai/DeepSeek-V4.1-Flash"
+from ...deepseek_v41.identity import FlashCheckpoint
 
 
 class FlashAdapter(PrefillModelAdapter):
@@ -70,7 +47,7 @@ class FlashAdapter(PrefillModelAdapter):
             or not params.is_first_rank
             or not params.is_last_rank
             or params.first_layer_idx != 0
-            or params.num_layers != 40
+            or params.num_layers != FlashConfig.NUM_LAYERS
             or params.chunk_size != 5120
             or params.forward_chunks not in (1, 2)
             or params.media_max_refs
