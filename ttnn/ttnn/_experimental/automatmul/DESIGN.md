@@ -18107,6 +18107,14 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     the run-to-run spread of the m256 bf4 16-row class, the size of ABBA #1's free-slice over (1.008).
     Power-sampler lock check (QB2 sustained periods can lock to k x 250.2 us): no arm of the probe or either ABBA (354
     values >= 150 us) nor REL4Q's two cells lies within 0.4 sqrt(k) us of a multiple, so the sustained times compare.
+  - **QB2 lock-band protocol (round 7 / isr7 lockcmp: 6 fresh processes per side, ABAB; each run classed as a lock band
+    p/q x 1000.8 us, q <= 12, 0.08 %, or unlocked; medians compared within a shared band; TTOP qb2-120-p04t01,
+    t20261221T144435_TINY18, tree b984041ef41; scratchpad/tiny18/x18/lock.txt, lb18.py): 36 moves x new / old (+ tt in
+    every new process, bands on the two cells), 65 comparisons, 0 above 1.000.** Of 420+ runs, 4 sit in a band (9/10, 5/11,
+    5/6), none on both sides of a comparison: every comparison is over unlocked runs. new / old max 1.000
+    (g_t16_m256_k2048_n16384_bf16 p5i8 249.11 against p5i4 249.14), geomean 0.879. Cell A: new p5i4 median 310.6 us,
+    tt's best 349.8 (0.888), the head's p5i2 367.7 (0.845), BANDS 391.9 (0.793). Cell B: new p5i4 35.92, BANDS 42.00
+    (0.855), the head's p5i1 44.98 (0.799).
   - **Galaxy ABBA 300739 (b984041ef41, 32 moves) and the exabox fw 19.17 two-cell run 300831: pending (scratchpad/tiny18/HANDOFF.md).**
   - **Gates (head 1128c01761e vs b984041ef41; scratchpad/tiny18/gates_t18d.log, audits_t18d.log).** 332 / 498: 0 moves,
     determinism 0 / 0, planning <= 0.074 s warm / 0.0725 s cold single-thread (head 0.0708; machine load ~20), the moved
