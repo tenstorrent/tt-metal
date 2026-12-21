@@ -48,9 +48,11 @@ class LlamaRopeScalingConfig:
 class LlamaConfig:
     """Llama model hyper-parameters.
 
-    When ``tp_strategy`` enables tensor parallelism the mesh must already be open and the
-    ``"tp"`` axis size must evenly divide ``num_attention_heads``, ``num_key_value_heads``,
-    and ``intermediate_size`` — this is validated in ``__post_init__``.  The vocab does
+    When ``tp_strategy`` enables tensor parallelism, the open mesh's ``"tp"`` axis size must
+    evenly divide ``num_attention_heads``, ``num_key_value_heads``, and ``intermediate_size``
+    with tile-aligned per-device MLP width (validated device-free at ``tp_size=1`` in
+    ``__post_init__`` and against the live mesh in ``Llama.__init__`` via
+    :meth:`check_tensor_parallel`).  The vocab does
     *not* need to be TP-divisible: the embedding and LM-head weights are padded internally
     to a multiple of ``32 * tp_size``, exposed as ``Llama.padded_vocab_size``. Under TP,
     the logits keep the padded columns, masked to -1e4.
@@ -117,6 +119,17 @@ class LlamaConfig:
                 "Number of attention heads must be divisible by the number of key/value heads. "
                 f"Provided num_attention_heads={self.num_attention_heads}, num_key_value_heads={self.num_key_value_heads}"
             )
+        if self.intermediate_size is not None:
+            if self.intermediate_size <= 0:
+                raise ValueError(
+                    "Intermediate size must be a positive integer. "
+                    f"Provided intermediate_size={self.intermediate_size}"
+                )
+            if self.intermediate_size % ttnn.TILE_SIZE != 0:
+                raise ValueError(
+                    f"Intermediate size ({self.intermediate_size}) must be a multiple of {ttnn.TILE_SIZE} "
+                    "so the packed gate|up halves stay tile-aligned"
+                )
         if self.tp_strategy.tensor_parallel:
             self.check_tensor_parallel(1)
 
