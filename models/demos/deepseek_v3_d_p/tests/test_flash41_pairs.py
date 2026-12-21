@@ -86,7 +86,9 @@ def test_pair_history(mesh_device):
     fresh_scores = ttnn.from_torch(row.expand(1, 1, 160, -1).contiguous(), device=mesh)
     fresh_indices = ttnn.zeros((1, 1, 160, 640), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
     fresh_meta = ttnn.to_device(record(1, 0, 5120), mesh)
+    entries = mesh.num_program_cache_entries()
     ttnn.experimental.deepseek_prefill.select_flash_pairs(fresh_meta, fresh_scores, fresh_indices, 2)
+    assert entries > 0 and mesh.num_program_cache_entries() == entries
     selected = read_shards(fresh_indices).reshape(5120, 640)[-1]
     expected = row[:2560].argsort(descending=True, stable=True)[:512].sort().values
     assert selected[0] == DEPTH + 5120 - 128

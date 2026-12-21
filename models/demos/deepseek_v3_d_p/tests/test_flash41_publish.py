@@ -86,7 +86,9 @@ def test_flash_publication(mesh_device, tmp_path, expect_error):
     _, first, check_first = make_case(1)
     meta, second, check_second = make_case(-1)
     first()
+    entries = mesh.num_program_cache_entries()
     second()
+    assert entries > 0 and mesh.num_program_cache_entries() == entries
     ttnn.synchronize_device(mesh)
     check_first(0, 0, 64)
     check_second(0, 0, 64)
