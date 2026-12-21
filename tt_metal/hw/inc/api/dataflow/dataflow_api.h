@@ -2556,9 +2556,10 @@ inline void RISC_POST_HEARTBEAT(uint32_t& heartbeat) {
  * | src_base_addr                       | Base address of source location                | uint32_t  | 0..1MB        | True     |
  * | src_addr                            | Address in local L1 memory on source core      | uint32_t  | 0..1MB        | True     |
  * | dest_addr                           | Address in local L1 memory on destination core | uint32_t  | 0..1MB        | True     |
- * | trid                                | Transaction id for the transaction             | uint32_t  | 0x0 - 0xF     | False    |
+ * | trid                                | Transaction id whose outstanding reads this call waits on before it issues the read; the read itself uses the id set by \a noc_async_read_set_trid | uint32_t | 0x0 - 0xF | False |
  * | noc                                 | Which NOC to use for the transaction           | uint8_t   | 0 or 1        | False    |
  * | skip_ptr_update (template argument) | Whether to skip updating counters              | bool      | true or false | False    |
+ * | skip_cmdbuf_chk (template argument) | Skip waiting for read_cmd_buf to be ready (only when the caller knows it is ready) | bool | true or false | False |
  */
 // clang-format on
 template <bool skip_ptr_update = false, bool skip_cmdbuf_chk = false>
