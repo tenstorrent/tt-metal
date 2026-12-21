@@ -264,8 +264,10 @@ def sparse_matmul(input_a, input_b, **kwargs):
         caller_config = kwargs.pop("program_config")
         program_config = _sparse_program_config(caller_config, weight)
         _ensure_started(device)
-        pipes = _ensure_pipes(device, _sparse_ring_bytes(program_config, weight.dtype))
         session = _sessions[id(device)]
+        if session.pipes is None:
+            _reserve_ring(device, _expert_ring_bytes(weight))
+        pipes = _ensure_pipes(device, _sparse_ring_bytes(program_config, weight.dtype))
         sparsity = kwargs.pop("sparsity")
         groups = 1
         for i in range(len(input_a.shape) - 2):
@@ -702,7 +704,7 @@ def _ring_blocks_target() -> tuple[int, int]:
     blocks = int(raw)
     if blocks < 2:
         raise ValueError(f"{_RING_BLOCKS_ENV} must be >= 2, got {blocks}")
-    return blocks, _RING_BUDGET
+    return blocks, min(_RING_BUDGET, _MAX_DFB_BYTES)
 
 
 def _ring_bytes_for_block(block_bytes: int) -> int:

@@ -280,6 +280,10 @@ def test_prefetch_ring_expansion_default_cap_and_override(monkeypatch, expect_er
 
     monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "64")
     assert prefetch._ring_bytes_for_block(6528) == 64 * 6528  # 417,792 B
+    # Override expansion stays within _MAX_DFB_BYTES (1,048,560 B) so BF16 [1024, 512] on 2 nodes
+    # (16,384 B/block) caps at 62 blocks (1,015,808 B) instead of 64 (1,048,576 B > _MAX_DFB_BYTES).
+    assert prefetch._ring_bytes_for_block(16384) == 62 * 16384
+    assert prefetch._ring_bytes_for_block(16384) <= prefetch._MAX_DFB_BYTES
 
     # Odd target rounds down to an even block count so pusher half_ring is exact.
     monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "9")
