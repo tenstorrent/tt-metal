@@ -16,7 +16,9 @@ row-major 16 x 16); tiles row-major over the tensor's [rows / 32, cols / 32].
 Each packed row contains 16 exponents followed by 256 sign-magnitude bytes.
 Build once on the CPU, outside the device lock. Keep caches separate for each checkpoint.
 """
+
 import json
+import stat
 from pathlib import Path
 
 import numpy as np
@@ -137,13 +139,19 @@ def prepare(
     root = checkpoint.root
     artifact = engram_artifact(checkpoint, cache, layer)
     target = artifact.path
-    if target.exists():
+    partial = target.with_suffix(".partial")
+    progress = replace(artifact, path=partial)
+    if artifact.manifest.exists() or artifact.manifest.is_symlink() or target.is_symlink():
         return artifact.verify()
+    renamed = target.exists()
+    if renamed:
+        if partial.exists() or not progress.manifest.is_file():
+            raise ValueError(f"Missing or incompatible Flash cache manifest for {target}")
+        artifact.check_rename(progress.manifest)
     index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
     name = f"layers.{layer}.engram.embed"
     weight, scale = (name + suffix for suffix in (".weight", ".scale"))
     cache.mkdir(parents=True, exist_ok=True)
-    partial = target.with_suffix(".partial")
     with safe_open(root / index[weight], framework="pt") as f, safe_open(root / index[scale], framework="pt") as g:
         w = f.get_slice(weight)
         s = g.get_slice(scale)
@@ -156,7 +164,15 @@ def prepare(
             pack_into(w[lo:hi].view(torch.uint8), s[lo:hi].view(torch.uint8), out, threads)
             return out
 
-        if adopt is not None:
+        if renamed:
+            # A rename changes ctime. Only a byte-for-byte comparison against
+            # the original checkpoint can certify this unpublished generation.
+            data = np.memmap(target, mode="r", dtype=np.uint8, shape=artifact.shape)
+            for lo in range(0, count, BLOCK_ROWS):
+                hi = min(count, lo + BLOCK_ROWS)
+                if not np.array_equal(data[lo:hi], packed(lo, hi)):
+                    raise ValueError(f"Missing or incompatible Flash cache data for {target}")
+        elif adopt is not None:
             source = (adopt / target.name).resolve(strict=True)
             data = np.memmap(source, mode="r", dtype=np.uint8, shape=artifact.shape)
             for lo in (0, count // 2, count - 32):
@@ -166,20 +182,30 @@ def prepare(
         else:
             block = BLOCK_ROWS
             restart = 0
-            if partial.exists():
-                restart = partial.stat().st_size // 272
-                if partial.is_symlink() or restart > count or (restart != count and restart % block):
+            try:
+                info = partial.lstat()
+            except FileNotFoundError:
+                if progress.manifest.exists():
+                    raise ValueError(f"Invalid incomplete table {partial}") from None
+            else:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ValueError(f"Invalid incomplete table {partial}")
-                replace(artifact, path=partial, shape=(restart, 272)).verify()
+                restart = info.st_size // 272
+                if restart > count or (restart != count and restart % block):
+                    raise ValueError(f"Invalid incomplete table {partial}")
+                # The first pack may have failed just after opening an empty file.
+                if info.st_size or progress.manifest.exists():
+                    replace(progress, shape=(restart, 272)).verify()
             with partial.open("ab") as out:
                 for lo in range(restart, count, block):
                     hi = min(count, lo + block)
                     packed(lo, hi).tofile(out)
                     out.flush()
-                    replace(artifact, path=partial, shape=(hi, 272)).publish()
+                    replace(progress, shape=(hi, 272)).publish()
                     if lo % (16 * block) == 0 or hi == count:
                         print(f"Layer {layer} packed {hi}/{count} rows", flush=True)
             partial.replace(target)
-            replace(artifact, path=partial).manifest.unlink()
     artifact.publish()
+    if renamed or adopt is None:
+        progress.manifest.unlink()
     return target
