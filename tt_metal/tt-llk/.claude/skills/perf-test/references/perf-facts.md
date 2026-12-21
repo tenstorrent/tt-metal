@@ -181,7 +181,7 @@ Differences that matter when comparing architectures:
 ## Where reports land
 
 - Workers write `<module>.<worker>.csv` and `.post.csv` into
-  `/tmp/tt-llk-build/temp_perf_data/` (`$RUNNER_TEMP/tt-llk-build/...` under
+  `/tmp/tt-llk-build-<uid>/temp_perf_data/` (`$RUNNER_TEMP/tt-llk-build/...` under
   GitHub Actions). The worker is `gw0`, `gw1`, … under `-n`, else `master`.
 - At session finish they are combined into
   `tt_metal/tt-llk/perf_data/runs/<tag>/<module>/` and `perf_data/latest`

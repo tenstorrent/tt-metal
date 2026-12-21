@@ -359,6 +359,16 @@ class PER_OPERAND_SRC_FORMATS(TemplateParameter):
 
 
 @dataclass
+class PER_TILE_RECONFIG(TemplateParameter):
+    """Reconfigure the SrcA/SrcB unpack and math formats before every tile, as op-to-op reconfig_data_format does."""
+
+    per_tile_reconfig: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "#define PER_TILE_RECONFIG" if self.per_tile_reconfig else ""
+
+
+@dataclass
 class INP_FLOAT32(TemplateParameter):
     """ttnn's float32-input tag: kernels that branch on it (erf, gelu, ...) build their float32 arm."""
 
@@ -988,6 +998,17 @@ class SRCS_FORCED_AHEAD_NOPS(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"#define SRCS_FORCED_AHEAD_NOPS {self.nops}"
+
+
+@dataclass
+class SRCS_TTI_THREE_PAIRS(TemplateParameter):
+    """Emit a #define: the forced-ahead SrcS add runs the raw TTI add with the three-pair unpack order, whatever
+    impl the add takes by default."""
+
+    tti_three_pairs: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return "#define SRCS_TTI_THREE_PAIRS" if self.tti_three_pairs else ""
 
 
 @dataclass
@@ -1867,6 +1888,19 @@ class TOPK_XL(TemplateParameter):
         if self.blaze_compat:
             lines.append("#define TOPK_XL_BLAZE_COMPAT 1")
         return "\n".join(lines)
+
+
+@dataclass
+class TOPK_XL_COPY(TemplateParameter):
+    """``topk_xl_test.cpp`` mode knob: ``copy_only`` runs only the topk_xl copy pair
+    (``_llk_unpack_topk_xl_copy_`` + ``_llk_math_topk_xl_copy_``) and packs every copied
+    chunk, so the copy is measured apart from the sort it feeds. Emitted as a define, so the
+    other configs that build that kernel need not carry the knob."""
+
+    copy_only: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "#define TOPK_XL_COPY_ONLY 1" if self.copy_only else ""
 
 
 @dataclass
@@ -2960,7 +2994,9 @@ class WELFORDS(TemplateParameter):
 class TWO_PASS_STATS(TemplateParameter):
     """Compile-time schedule of sfpu_welfords_two_pass_quasar_test.cpp.
 
-    two_pass_mode: 0 STREAM, 1 COMBINE, 2 SWITCH; two_pass_finalize: 0 row, 1 raw, 2 split, 3 combined, 4 row w/o mean.
+    two_pass_mode: 0 STREAM, 1 COMBINE, 2 SWITCH, 3 WIDTH_SHARD; two_pass_finalize: 0 row, 1 raw,
+    2 split, 3 combined, 4 row w/o mean. WIDTH_SHARD takes its shard count and per-shard tile
+    counts from two_pass_shard_tiles; two_pass_num_rows then shortens the last shard's last tile.
     """
 
     two_pass_mode: int = 0
@@ -2977,6 +3013,8 @@ class TWO_PASS_STATS(TemplateParameter):
     two_pass_partial_last_tile: bool = False
     two_pass_start_row: int = 0
     two_pass_num_rows: int = 32
+    # WIDTH_SHARD only: tiles each shard folds, in Dest order.
+    two_pass_shard_tiles: tuple[int, ...] = (1,)
 
     def convert_to_cpp(self) -> str:
         def b(value: bool) -> str:
@@ -2997,6 +3035,9 @@ class TWO_PASS_STATS(TemplateParameter):
             f"constexpr bool TWO_PASS_PARTIAL_LAST_TILE = {b(self.two_pass_partial_last_tile)};",
             f"constexpr std::uint32_t TWO_PASS_START_ROW = {self.two_pass_start_row};",
             f"constexpr std::uint32_t TWO_PASS_NUM_ROWS = {self.two_pass_num_rows};",
+            "constexpr std::uint32_t TWO_PASS_SHARD_TILES[] = {"
+            + ", ".join(str(tiles) for tiles in self.two_pass_shard_tiles)
+            + "};",
         ]
         return "\n".join(lines)
 
@@ -3259,3 +3300,13 @@ class BCAST_COL_REINIT_PER_BLOCK(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool REINIT_PER_BLOCK = {str(self.bcast_reinit_per_block).lower()};"
+
+
+@dataclass
+class TILIZEA_REDUCE_REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack and math re-run their reduce inits before every block row, as the pool kernels do per block."""
+
+    reduce_reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_BLOCK = {str(self.reduce_reinit_per_block).lower()};"

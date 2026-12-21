@@ -803,6 +803,7 @@ def test_runner_mesh_teardown(monkeypatch, tmp_path, expect_error, rdma_enabled,
 
 
 def test_ranks_with_different_host_rdma_seats_stop_before_launch(monkeypatch, expect_error):
+    monkeypatch.setattr(runner, "ADAPTER", SimpleNamespace(name="minimax_m3", default_sparse_kv_cache_format=None))
     monkeypatch.setenv("TT_METAL_HOST_RDMA_MAP_DIR", "/rank0")
     monkeypatch.delenv("TT_METAL_DRAM_KERNEL_SEATS", raising=False)
     rank0 = []

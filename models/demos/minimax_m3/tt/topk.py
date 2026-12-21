@@ -196,7 +196,7 @@ class TopKRouter:
 
         NOTE this ends in a ttnn.from_torch, i.e. a host->device write. Fine untraced — it is memoized,
         so it costs one tiny [sp, 2] write per distinct count — but a traced runtime must derive the
-        row on-device instead (the moe_padding_config op). Port that alongside any trace work.
+        row on-device instead.
         """
         tokens_per_chip = self.num_tokens
         sp_axis = self.mesh_config.sp_axis if self.mesh_config is not None else 0
