@@ -75,7 +75,14 @@ void kernel_main() {
 #endif
 
     bool read_indices = true;
-    for (uint32_t i = 0; i < num_rows; ++i) {
+#ifdef INDEX_STRIDE
+    // PW.1 index stride r: id positions [r first row, r (first row + num_rows)); output row i reads weight row
+    // idx[r i] / r, the other r - 1 positions are skipped
+    constexpr uint32_t stride = INDEX_STRIDE;
+#else
+    constexpr uint32_t stride = 1;
+#endif
+    for (uint32_t i = 0; i < num_rows * stride; ++i) {
         if (read_indices) {
             noc.async_read(
                 input, index_scratch, input_block_size_bytes, {.page_id = curr_row, .offset_bytes = offset}, {});
@@ -90,8 +97,12 @@ void kernel_main() {
             auto index_lock = index_scratch.scoped_lock(index, 1);
             token = index_scratch[index];
         }
+        const bool emit = stride == 1 || (i % stride) == 0;  // (PW.1: one output row a stride of ids)
+        if constexpr (stride > 1) {
+            token = token / stride;
+        }
 
-        for (uint32_t chunk = 0; chunk < num_chunks; ++chunk) {
+        for (uint32_t chunk = 0; emit && chunk < num_chunks; ++chunk) {
 #ifdef OUTPUT_SHARDED
             const CoreLocalMem<uint8_t> l1_write_mem = out_shard.local_mem() + out_offset;
 #else

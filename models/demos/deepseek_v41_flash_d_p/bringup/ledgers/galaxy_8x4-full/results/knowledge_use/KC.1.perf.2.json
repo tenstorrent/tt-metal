@@ -1,0 +1,29 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "KC.1",
+  "role": "perf",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T13:24:18",
+  "head": "0ae6d1297b4",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/KC.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_op_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_history_bfp4.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/compressor.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

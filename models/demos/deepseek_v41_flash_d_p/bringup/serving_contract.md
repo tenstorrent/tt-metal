@@ -70,9 +70,9 @@ Build these served caches, in this table order (a config is present when a serve
 | config | tensor type | layers (full model) | rows per 32-token record | width | positions served | content (checkpoint inference/model.py) |
 |---|---|---|---|---|---|---|
 | 0_window_kv | snapshot | every layer, 0-39 | 32 | 512 (1024 B a row) | 0, 32, 64, 96 (4 records of 32,768 B) | window KV snapshot at cap: row p % 128 = position p, p in [cap - 128, cap) (`Attention._window_kv`: kv_norm(wkv x), RoPE, fp8 q-dq) |
-| 1_compress_kv_r2 | KV | 2, 8, 14 | 16 | 512 | decode pulls [0, cap) | latent per 2-token group, RoPE at the group's first token, fp4 q-dq (`_compress_kv`) |
+| 1_compress_kv_r2 | KV | 2, 8, 14 | 16 | 320 B (bfloat4_b row record; bf16 512 by switch) | decode pulls [0, cap) | latent per 2-token group, RoPE at the group's first token, fp4 q-dq (`_compress_kv`) |
 | 2_index_k_r2 | KV | 2, 8, 14 | 16 | 192 B (fp8 row) | decode pulls [0, cap) | index key per group: k_norm(wk latent), RoPE (`Indexer`); Blaze decode's scaled e4m3 row (below) |
-| 3_compress_kv_r1 | KV | 20 | 32 | 512 | decode pulls [0, cap) | as above, ratio 1 |
+| 3_compress_kv_r1 | KV | 20 | 32 | 320 B (bfloat4_b row record; bf16 512 by switch) | decode pulls [0, cap) | as above, ratio 1 |
 | 4_index_k_r1 | KV | 20, 24, 28, 32, 36 | 32 | 192 B (fp8 row) | decode pulls [0, cap) | as above, ratio 1; the entries of the re-index layers 24-36 are ALIASES of layer 20's records |
 
 **P.42 (OWNER-AUTHORIZED CONTRACT CHANGE 2026-11-07, decode's review, Brian Liu, #blaze-deepseek-v4 2026-11-06;
@@ -277,7 +277,14 @@ Rules:
   `ShardDistributionStrategy.ROUND_ROBIN_1D` over all DRAM banks, as DeepSeek's `init_kvpe_cache`
   (deepseek_v3_d_p/utils/kv_cache_utils.py:986-1080). Never DRAM interleaved (a page per row spreads a record over
   banks).
-- **One format: bf16, ROW_MAJOR** (index keys: the fp8 rows above, P.39). The owner's rule is a bf16 KV cache. A
+- **Compressed KV: 320-byte bfloat4_b row records (OWNER DECISION 2026-12-21, PW.1: `COMPRESS_KV_SERVED=bfp4_rows`,
+  the default; decode moves to 4-bit with prefill).** A row of 512 values is one record `[32 exponents | the same 32 |
+  256 nibble bytes]` (uint8 ROW_MAJOR, records 16 x 320 / 32 x 320 B), the record decode's split BFP4 cache stores
+  byte for byte and the bytes prefill's attention history reads. Each chip encodes its own compressor rows once; every
+  served write (aligned, follow-up, encoder replay, packed lanes) moves those records as rows. `COMPRESS_KV_SERVED=bf16`
+  keeps the bf16 rows of 512 below (a switch value).
+- **Other caches: bf16, ROW_MAJOR** (index keys: the fp8 rows above, P.39; the compressed KV under
+  `COMPRESS_KV_SERVED=bf16`). The owner's rule was a bf16 KV cache. A
   16-row record cannot be a 32-row tile, and kv_dump_compare reads bf16 row-major records (kv_dump_compare.py:90-93;
   not the fp8 index rows: our tests decode them). bf16 holds the reference values exactly (fp8 e4m3 / fp4 e2m1 times
   power-of-two or e4m3 scales), so the cache adds no error. The ladder, the contract and serving all run on these
@@ -287,8 +294,10 @@ Rules:
   (g / (W * SP)) * W + g % W. A compressed row j (tokens [j r, j r + r)) sits on the row of token j r, local row =
   that token's local row / r. TP: replicate (the table's device group lists every chip holding the same bytes) or
   dedup (single-chip groups). That choice is the plan's.
-- **Memory per chip per slot (bf16).** Deploy at 1M: window_kv 40 x 262,144 rows x 1 KiB = 10 GiB when replicated
-  over TP (2.5 GiB deduped). compress r2 3 x 131,072 x 1 KiB = 384 MiB, index r2 96 MiB, compress r1 256 MiB,
+- **Memory per chip per slot (bf16 compressed KV; the 320 B records take 0.31 of it).** Deploy at 1M: window_kv 40 x
+  262,144 rows x 1 KiB = 10 GiB when replicated
+  over TP (2.5 GiB deduped). compress r2 3 x 131,072 x 1 KiB = 384 MiB (records: 120 MiB), index r2 96 MiB, compress r1
+  256 MiB (records: 80 MiB),
   index r1 64 MiB. Total ~10.8 GiB per slot (~2.7 GiB deduped). This run (56,320, layers 0-3,14,20,21,24): ~0.3 GiB
   per slot.
 - **Interfaces.** `KvCaches.by_config = {config name: ttnn.Tensor}` in table order. On the device model,
@@ -447,14 +456,15 @@ Tests:
 ## Questions for the owner
 
 1. **Decode-side cache format.** (Stale since P.39 / P.42: Blaze decode exists, tt-blaze's DeepSeek-V4.1 ring.) Served
-   today: the five config names and order above, bf16 rows for the compressed KV, Blaze's 192-byte fp8 index rows,
+   today: the five config names and order above, 320-byte bfloat4_b row records for the compressed KV (bf16 rows by
+   switch), Blaze's 192-byte fp8 index rows,
    the 128-row window snapshot. **dsv4-disag** declares its own test table with other names and sizes
    (engine/tests/integration/dsv4_tables.py:26-31: global_m2 [2, 8, 14] 1024 B, global [20] 2048 B, swa snapshot
    0-39 128 rows 2048 B): an integration-test layout, not a contract with this model; names, ids and record sizes
-   must still match decode's real table (kv_chunk_table_loader.cpp). DG.1 ported, OFF by default: the compressed KV
-   as 320-byte bfloat4_b row records (`COMPRESS_KV_SERVED=bfp4_rows`, the record decode's split BFP4 cache stores:
-   records 16 x 320 / 32 x 320 B) and the compressed-KV reuse layers as aliases of their source
-   (`COMPRESS_KV_SERVE=alias`, migration_configs open point 8). Decode's choice decides which to switch on.
+   must still match decode's real table (kv_chunk_table_loader.cpp). Answered 2026-12-21 (owner, PW.1): the
+   compressed KV is served as 320-byte bfloat4_b row records by default (`COMPRESS_KV_SERVED=bfp4_rows`, the record
+   decode's split BFP4 cache stores: records 16 x 320 / 32 x 320 B; `bf16` a switch value). OFF by default: the
+   compressed-KV reuse layers as aliases of their source (`COMPRESS_KV_SERVE=alias`, migration_configs open point 8).
 2. **Window KV memory at 1M.** 10 GiB per chip per slot on galaxy_4x4 when replicated over TP. Default: TP-dedup
    (2.5 GiB). The alternative, fp8 rows, is lossless for this fp8 data but not yet in the server's tools.
 3. **Slots.** Default max_slots 1 at 1M on galaxy_4x4 (the window KV above per slot, on top of the weights);

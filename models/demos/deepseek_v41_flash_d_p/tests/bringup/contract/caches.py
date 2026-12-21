@@ -95,8 +95,9 @@ def index_k_fp8() -> bool:
 
 
 def compress_kv_bfp4() -> bool:
-    """COMPRESS_KV_SERVED=bfp4_rows: the compressed-KV configs hold 320-byte bfloat4_b row records (the model's
-    setting; tt/compressor.compress_kv_served_bfp4)."""
+    """COMPRESS_KV_SERVED=bfp4_rows (the default since PW.1, OWNER 2026-12-21): the compressed-KV configs hold 320-byte
+    bfloat4_b row records, which the decode side reads and decodes; COMPRESS_KV_SERVED=bf16 (a switch value): bf16 rows
+    (the model's setting; tt/compressor.compress_kv_served_bfp4)."""
     from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
     return settings.get("COMPRESS_KV_SERVED") == "bfp4_rows"

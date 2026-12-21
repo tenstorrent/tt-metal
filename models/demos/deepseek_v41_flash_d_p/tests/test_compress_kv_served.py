@@ -13,6 +13,17 @@ the history gather (HISTORY_FORMAT=bfp4) of S moves those records into the same 
 produces. A host load (``load_host``, a migrated prefix) stores the same records. A reused slot: a fresh cache on S's
 engine slab reads S's records.
 
+PW.1 (OWNER 2026-12-21, COMPRESS_KV_SERVED=bfp4_rows the default): the compressor encodes each chip's own rows into
+records ONCE and every served write moves those records as rows (no encode inside the write). For every write path,
+aligned single, unaligned follow-up (TtCompressor.write), encoder replay with a nonzero rotation
+(TtCompressor._write_from) and packed lanes of 4 segments with different starts / ends / a replay
+(packed_glued.GluedCall._compress: write_lanes multi / per_segment, and the per-segment writes), the served records of
+every cache equal byte for byte, on every chip, the host packer's records of the server-order bf16 rows today's path
+encodes (the chunk's rows of complete groups, the rest of the last record the masked rows), every other position keeps
+its sentinel (a host load before the writes: isolation), the encode count of a write is 0 (the one encode a chunk is
+the compressor's) and record moves > 0; packed lanes take record caches (lanes_ok). COMPRESS_KV_SERVED=bf16: the same
+writes give the bf16 rows of the host's server-order model exactly (HEAD's bytes: the bf16 path is unchanged).
+
 RG.1 (OWNER 2026-12-21): the packed chunk's owned history gather (history_gather.owned_prepare + owned_range +
 owned_tails_prepare + owned_tails_send, several segments at different histories, each to its own chips) and the
 single chunk's gather engine (single_gather.SingleEngine: its pack into the record buffer the engine walks, then the
@@ -34,8 +45,15 @@ from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
 WIDTH = 512
 BATCH_SHARED = True  # (mesh only: runs on the resident runner's open mesh, no model of its own)
-# F339 / OV-160: the owned / engine cases check that each segment's buffer rows hold only its own history
-ISOLATION_TEST = ("test_owned_gather_served", "test_engine_gather_served")
+# F339 / OV-160: the owned / engine cases check that each segment's buffer rows hold only its own history; PW.1's
+# write cases that each write touches only its own positions of its own segment's cache (the rest keep a sentinel)
+ISOLATION_TEST = (
+    "test_owned_gather_served",
+    "test_engine_gather_served",
+    "test_records_single_writes",
+    "test_records_replay_write",
+    "test_records_packed_lanes",
+)
 
 
 def _set(monkeypatch, **kw):
@@ -342,3 +360,362 @@ def test_engine_gather_served(mesh_device, monkeypatch):
         s.free()
         u.free()
         history_gather.new_chunk()
+
+
+# ---------------------------------------------------------------------------------------------- PW.1: record writes
+def _own(mesh, nat: torch.Tensor, width: int = WIDTH) -> ttnn.Tensor:
+    """Natural chunk rows [S / r, width] -> each chip its SP row's block [1, 1, W / r, width] bf16 TILE (the
+    compressor's output layout: row-split over SP, TP-replicated)."""
+    sp = mesh.shape[0]
+    t = nat.to(torch.bfloat16).reshape(sp, 1, -1, width)
+    return C._upload(mesh, t, ttnn.bfloat16, ttnn.TILE_LAYOUT, (0, None) if sp > 1 else None)
+
+
+class _Sink:
+    """An index-key cache stand-in for TtCompressor.write's second cache (the index keys' path is not PW.1's)."""
+
+    table, bfp4_served, k8 = None, False, None
+
+    def write(self, *a, **k):
+        pass
+
+
+class _Caches:
+    def __init__(self, ckv, index_k=None):
+        self.ckv, self.index_k = ckv, index_k if index_k is not None else _Sink()
+
+
+def _comp(mesh, tables, ratio):
+    """A TtCompressor with what its write paths read (mesh, ratio, tables, the own-row iota): no weights."""
+    c = C.TtCompressor.__new__(C.TtCompressor)
+    c.mesh, c.ratio, c.tables = mesh, ratio, tables
+    C.own_iota(mesh, tables, ratio)
+    return c
+
+
+def _cache(mesh, tables, max_seq, ratio, fmt, monkeypatch, width=WIDTH, dedup=True):
+    _set(monkeypatch, COMPRESS_KV_SERVED=fmt)
+    bfp4 = fmt == "bfp4_rows" and width == WIDTH
+    c = C.TtServedRows(mesh, tables, max_seq, width, ratio, dedup=dedup, bfp4_served=bfp4)
+    assert c.bfp4_served == bfp4 and c.table is None
+    return c
+
+
+class _Host:
+    """Host model of a served cache: natural compressed rows [max_seq / r, 512] (float, bf16 values)."""
+
+    def __init__(self, cache, gen):
+        self.c, r = cache, cache.ratio
+        self.rows = (torch.randn(cache.max_seq // r, WIDTH, generator=gen) * 2.0).to(torch.bfloat16)
+        cache.load_host(self.rows.float(), 0)  # (the sentinel every position keeps unless a write is its own)
+
+    def put(self, start: int, lo: int, end: int, src: torch.Tensor) -> None:
+        """Positions [lo, ...) <- src (their compressed rows in order, already masked; zero rows past it):
+        update_padded_kv_cache writes the compressed rows [lo / r, ceil32(end) / r rounded up to 32 page rows (its
+        valid clamp)), within the written chunk."""
+        r = self.c.ratio
+        a = lo // r
+        b = min(-(-(-(-end // 32) * 32 // r) // 32) * 32, (lo + self.c.geo.chunk) // r)
+        if src.shape[0] < b - a:
+            src = torch.cat([src, torch.zeros(b - a - src.shape[0], src.shape[1], dtype=src.dtype)])
+        self.rows[a:b] = src[: b - a]
+
+    def check(self, what: str) -> None:
+        """Every position's served row == the model's (records: the host packer's bytes; bf16: the bits). A row the
+        mask zeroed is compared by value (the device's 0 x negative may keep the sign; the byte identity of those
+        rows is the HEAD comparison's)."""
+        n = self.c.max_seq
+        zero = (self.rows == 0).all(dim=-1)
+        if self.c.bfp4_served:
+            got = self.c.served_bytes(n).to(torch.uint8)
+            want = encode_rows(self.rows.float()).to(torch.uint8)
+            assert got.shape == want.shape, (what, got.shape, want.shape)
+            vals = (C.bfp4_rows_decode(got) != 0).any(dim=-1)
+        else:
+            got = self.c.to_host(n).to(torch.bfloat16)
+            vals = (got != 0).any(dim=-1)
+            got, want = got.view(torch.int16), self.rows.view(torch.int16)
+            assert got.shape == want.shape, (what, got.shape, want.shape)
+        diff = (got != want).any(dim=-1)
+        bad = torch.where(zero, vals, diff).nonzero().flatten()
+        r = self.c.ratio
+        assert not bad.numel(), (
+            f"{what}: {bad.numel()} of {want.shape[0]} served rows differ from the host model (positions "
+            f"{[int(x) * r for x in bad[:6]]})"
+        )
+
+
+def _same_slab(what: str, cache, ref) -> None:
+    """Byte identity with HEAD's path: every chip's whole slab (every slot row: nothing else touched either)."""
+    for chip, (a, b) in enumerate(zip(cache.slab.host_rows(), ref.slab.host_rows())):
+        bad = (a != b).any(dim=-1).nonzero().flatten()
+        assert not bad.numel(), f"{what}: chip {chip}: {bad.numel()} local rows differ from HEAD's path, {bad[:6]}"
+
+
+def _masked(nat: torch.Tensor, valid: int) -> torch.Tensor:
+    """The device's mask (bf16 multiply by a 0 / 1 keep) of natural rows at or past ``valid``."""
+    keep = (torch.arange(nat.shape[0]) < valid).to(torch.bfloat16).unsqueeze(-1)
+    return nat.to(torch.bfloat16) * keep
+
+
+def _delta(before: dict) -> dict:
+    return {k: C.STATS[k] - before[k] for k in C.STATS}
+
+
+def _pw1_common(mesh_device, monkeypatch):
+    if mesh_device is None:
+        pytest.skip("device test")
+    if settings.get("STATIC_TABLES") != "off" or settings.get("HISTORY_GATHER") != "rows":
+        pytest.skip("needs STATIC_TABLES=off HISTORY_GATHER=rows (load-time)")
+    from models.demos.deepseek_v41_flash_d_p.tt import cores
+    from models.demos.deepseek_v41_flash_d_p.tt.attention import WindowTables
+
+    cores.init_caps(mesh_device)
+    _set(monkeypatch, HISTORY_FORMAT="bfp4", HISTORY_GATHER_HIDE="off")
+    chunk = int(spec().get("target.chunk"))
+    return chunk, WindowTables(mesh_device, chunk)
+
+
+@mesh_parametrize
+def test_records_single_writes(mesh_device, monkeypatch):
+    """Aligned and unaligned single-request writes (TtCompressor.write, and write_records on the compressor's
+    records), both ratios, both formats, vs the host model; every other position keeps its sentinel."""
+    chunk, tables = _pw1_common(mesh_device, monkeypatch)
+    mesh = mesh_device
+    writes = [
+        (0, chunk - 500),  # aligned, the last record partly pad
+        (chunk, 2 * chunk),  # aligned, whole
+        (2 * chunk + 1312, 3 * chunk + 1312 - 200),  # follow-up at 32 mod 64 (ratio 2: 16 rows off a tile)
+        (3 * chunk + 2944, 4 * chunk + 2944),  # follow-up, a whole chunk across W blocks
+        (5 * chunk + 1312, 6 * chunk),  # the last W block
+    ]
+    gen = torch.Generator().manual_seed(101)
+    for ratio in (2, 1):
+        comp = _comp(mesh, tables, ratio)
+        for fmt in ("bfp4_rows", "bf16"):
+            cache = _cache(mesh, tables, 6 * chunk, ratio, fmt, monkeypatch)
+            ref = _cache(mesh, tables, 6 * chunk, ratio, fmt, monkeypatch)
+            try:
+                model = _Host(cache, gen)
+                ref.load_host(model.rows.float(), 0)
+                for w, (start, end) in enumerate(writes):
+                    nat = (torch.randn(chunk // ratio, WIDTH, generator=gen) * 3.0).to(torch.bfloat16)
+                    valid = end // ratio - start // ratio
+                    t = _own(mesh, nat)
+                    s0 = dict(C.STATS)
+                    if fmt == "bfp4_rows" and w % 2:  # the compressor's records, then the write alone
+                        rec = comp.records(t, valid)
+                        assert _delta(s0)["encodes"] == 1
+                        s1 = dict(C.STATS)
+                        cache.write_records(rec, start, end)
+                        d = _delta(s1)
+                        assert d["encodes"] == 0 and d["row_moves"] > 0, ("the write encodes / moves", d)
+                        ttnn.deallocate(rec)
+                    else:
+                        comp.write(t, t, start, end, _Caches(cache))
+                        d = _delta(s0)
+                        if fmt == "bfp4_rows":
+                            assert d["encodes"] == 1 and d["row_moves"] > 0, ("one encode a chunk, then moves", d)
+                        else:
+                            assert d["encodes"] == 0 and d["row_moves"] == 0, ("bf16: no records", d)
+                    rm = comp._gathered(t, valid)  # HEAD's write (TtCompressor.write's gathered path)
+                    ref.write(rm, start, end)  # (a records cache encodes the server-order bf16 rows here: today's)
+                    ttnn.deallocate(rm)
+                    ttnn.deallocate(t)
+                    model.put(start, start, end, _masked(nat, valid))
+                    what = f"{fmt} ratio {ratio} write [{start}, {end})"
+                    model.check(what)
+                    _same_slab(what, cache, ref)
+                    print(f"[compress_kv_served] PW.1 single {what}: == HEAD's path on every chip, the rest untouched")
+            finally:
+                cache.free()
+                ref.free()
+
+
+def _old_write_from(comp, t, start, lo, end, cache):
+    """HEAD's TtCompressor._write_from for a table-less cache (test reference): the gathered bf16 rows masked,
+    rotated by (lo - start) / r, masked again, written as bf16 rows at lo (a records cache encodes them in the
+    write)."""
+    from models.demos.deepseek_v41_flash_d_p.tt.cores import to_rm
+
+    r = comp.ratio
+    g = comp._gathered_tile(t, end // r - start // r)
+    rm = to_rm(g, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    rot = comp._rotate(rm, (lo - start) // r)
+    tile = ttnn.to_layout(rot, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    masked = comp._mask_rows(tile, end // r - lo // r)
+    shifted = to_rm(masked, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    cache.write(shifted, lo, end, table=False)
+
+
+@mesh_parametrize
+def test_records_replay_write(mesh_device, monkeypatch):
+    """DECODER_SKIP=decode's encoder replay (TtCompressor._write_from, global_write_start inside the chunk: a
+    nonzero rotation): records moved and rotated as records == the host model == HEAD's bf16 path's records."""
+    chunk, tables = _pw1_common(mesh_device, monkeypatch)
+    mesh = mesh_device
+    cases = [(chunk, chunk + 128, 2 * chunk - 300), (2 * chunk + 1312, 2 * chunk + 1312 + 640, 3 * chunk + 1312)]
+    gen = torch.Generator().manual_seed(103)
+    for ratio in (2, 1):
+        comp = _comp(mesh, tables, ratio)
+        for fmt in ("bfp4_rows", "bf16"):
+            cache = _cache(mesh, tables, 4 * chunk, ratio, fmt, monkeypatch)
+            ref = _cache(mesh, tables, 4 * chunk, ratio, fmt, monkeypatch)
+            try:
+                model = _Host(cache, gen)
+                ref.load_host(model.rows.float(), 0)
+                for start, lo, end in cases:
+                    nat = (torch.randn(chunk // ratio, WIDTH, generator=gen) * 3.0).to(torch.bfloat16)
+                    t = _own(mesh, nat)
+                    s0 = dict(C.STATS)
+                    comp._write_from(t, start, lo, end, cache)
+                    d = _delta(s0)
+                    if fmt == "bfp4_rows":
+                        assert d["encodes"] == 1 and d["row_moves"] > 0, ("one encode a chunk, then moves", d)
+                    _old_write_from(comp, t, start, lo, end, ref)  # (HEAD's path; a records cache encodes here)
+                    ttnn.deallocate(t)
+                    valid = end // ratio - start // ratio
+                    model.put(start, lo, end, _masked(nat, valid)[(lo - start) // ratio :])
+                    what = f"{fmt} ratio {ratio} replay [{start}, {end}) from {lo}"
+                    model.check(what)
+                    _same_slab(what, cache, ref)
+                    print(f"[compress_kv_served] PW.1 {what}: exact, == HEAD's path on every chip, the rest untouched")
+            finally:
+                cache.free()
+                ref.free()
+
+
+class _NS:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+class _Pk:
+    """The packed chunk the glued compressor reads: its segments and the current one (enter / leave)."""
+
+    def __init__(self, segs):
+        self.segs, self.cur = segs, None
+
+    def enter(self, r):
+        self.cur = r
+
+    def leave(self, r):
+        self.cur = None
+
+
+class _Comp:
+    """The compressor of a glued call: returns fresh copies of the chunk's rows (the call frees them)."""
+
+    def __init__(self, mesh, tables, nat, knat):
+        self.mesh, self.tables, self.nat, self.knat = mesh, tables, nat, knat
+
+    def __call__(self, x, starts):
+        return _own(self.mesh, self.nat), _own(self.mesh, self.knat, 128)
+
+
+@mesh_parametrize
+def test_records_packed_lanes(mesh_device, monkeypatch):
+    """A packed chunk of 4 segments (lanes of S / 4 tokens; starts 0, 1 chunk + 1312, 3 chunks, 2 chunks + 64 with a
+    replay from + 128; ends 17, 0, 300 and 40 rows short of their lane) through packed_glued.GluedCall._compress:
+    write_lanes (PACKED_SEG_WRITES multi / per_segment) and the per-segment writes (PACKED_HOST_FAST off), both ratios,
+    both formats. Each segment's cache == the host model (its lane's rows, masked by the per-segment keep, at its own
+    positions; everything else its sentinel); under bfp4_rows one encode a chunk and lanes_ok on record caches."""
+    chunk, tables = _pw1_common(mesh_device, monkeypatch)
+    from models.demos.deepseek_v41_flash_d_p.tt import ccl
+    from models.demos.deepseek_v41_flash_d_p.tt import packed_glued as PG
+    from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS
+    from models.demos.deepseek_v41_flash_d_p.tt.cores import to_rm
+
+    mesh = mesh_device
+    lane = chunk // 4
+    if lane % 32:
+        pytest.skip(f"chunk {chunk}: 4 lanes of whole records")
+    starts = [0, chunk + 1312, 3 * chunk, 2 * chunk + 64]
+    used = [lane - 17, lane, lane - 300, lane - 40]
+    gws = [0, 0, 0, 2 * chunk + 64 + 128]  # (segment 3: an encoder replay from global_write_start)
+    off = [j * lane for j in range(4)]
+    max_seq = 5 * chunk
+    layer = 2
+    gen = torch.Generator().manual_seed(107)
+    for ratio in (2, 1):
+        n = chunk // ratio
+        for mode in ("multi", "per_segment", "slow"):
+            for fmt in ("bfp4_rows", "bf16"):
+                _set(monkeypatch, PACKED_SEG_WRITES="multi" if mode == "slow" else mode)
+                caches, models, segs, refs = [], [], [], []
+                try:
+                    for j in range(4):
+                        ckv = _cache(mesh, tables, max_seq, ratio, fmt, monkeypatch)
+                        ik = _cache(mesh, tables, max_seq, ratio, fmt, monkeypatch, width=128, dedup=False)
+                        caches.append(_Caches(ckv, ik))
+                        models.append(_Host(ckv, gen))
+                        refs.append(_cache(mesh, tables, max_seq, ratio, fmt, monkeypatch))
+                        refs[-1].load_host(models[-1].rows.float(), 0)
+                        seg = _NS(start=starts[j], gws=gws[j])
+                        segs.append(
+                            _NS(
+                                start=starts[j],
+                                run_end=starts[j] + used[j],
+                                seg=seg,
+                                lane=j,
+                                state=_NS(compress={layer: caches[j]}),
+                            )
+                        )
+                    if fmt == "bfp4_rows":
+                        assert caches[0].ckv.lanes_ok(caches[1].ckv), "PW.1: lanes_ok on record caches"
+                    nat = (torch.randn(n, WIDTH, generator=gen) * 3.0).to(torch.bfloat16)
+                    knat = (torch.randn(n, 128, generator=gen)).to(torch.bfloat16)
+                    pk = _Pk(segs)
+                    key = ("pw1", ratio, mode, fmt, tuple(starts))
+                    geo = _NS(
+                        segs=segs,
+                        off=off,
+                        rows=used,
+                        chunk=chunk,
+                        mesh=mesh,
+                        sp=mesh.shape[SP_AXIS],
+                        key=lambda key=key: key,
+                    )
+                    call = PG.GluedCall.__new__(PG.GluedCall)
+                    call.pk, call.geo, call.starts, call.dv, call.memo = pk, geo, None, None, {}
+                    call.fast = mode != "slow"
+                    call.model = _NS(mesh=mesh, write_from=lambda s, pk=pk: max(int(s), int(pk.cur.seg.gws)))
+                    block = _NS(compressor=_Comp(mesh, tables, nat, knat), layer=layer)
+                    s0 = dict(C.STATS)
+                    call._compress(block, None)
+                    d = _delta(s0)
+                    if fmt == "bfp4_rows":
+                        assert d["encodes"] == 1 and d["row_moves"] > 0, ("one encode a chunk, then moves", d)
+                        lanes = d["lane_record_writes"]
+                        assert lanes == (1 if call.fast else 0), ("write_lanes calls on records", lanes)
+                    else:
+                        assert d["encodes"] == 0 and d["row_moves"] == 0, ("bf16: no records", d)
+                    # HEAD's packed write (every segment's own write of the masked gathered bf16 rows through its
+                    # lane's index row; a records cache encodes them in the write: today's bfp4_rows path)
+                    own = _own(mesh, nat)
+                    gth = ccl.all_gather(own, 2, SP_AXIS) if mesh.shape[SP_AXIS] > 1 else own
+                    mm_ = ttnn.multiply(gth, call._ckeep(n), dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    rm = to_rm(mm_, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    for j in range(4):
+                        refs[j].write(rm, max(starts[j], gws[j]), starts[j] + used[j], idx=call._srv(tables.geo, j))
+                    for x in (own, gth, mm_, rm):
+                        if x.is_allocated():
+                            ttnn.deallocate(x)
+                    keep = torch.zeros(n)
+                    for o, k in zip(off, used):
+                        keep[o * n // chunk : (o + k) * n // chunk] = 1.0
+                    masked = nat * keep.to(torch.bfloat16).unsqueeze(-1)
+                    what = f"{fmt} ratio {ratio} {mode}"
+                    for j in range(4):
+                        lo = max(starts[j], gws[j])
+                        a = off[j] // ratio + (lo - starts[j]) // ratio
+                        models[j].put(starts[j], lo, starts[j] + used[j], masked[a:])
+                        models[j].check(f"{what} segment {j} [{lo}, {starts[j] + used[j]})")
+                        _same_slab(f"{what} segment {j}", caches[j].ckv, refs[j])
+                    print(f"[compress_kv_served] PW.1 packed {what}: 4 segments exact, each only its own positions")
+                finally:
+                    for c in caches:
+                        c.ckv.free()
+                        c.index_k.free()
+                    for c in refs:
+                        c.free()

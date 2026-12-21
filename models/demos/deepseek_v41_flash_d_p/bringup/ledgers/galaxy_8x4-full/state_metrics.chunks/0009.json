@@ -1145,6 +1145,9 @@
   "kvc_native_repeat_r2_640_full": 0.0,
   "kvc_native_repeat_r2_640_partial": 0.0
  },
+ "PW.1": {
+  "determinism_max_abs_diff": 0.0
+ },
  "RG.1": {
   "determinism_max_abs_diff": 0.0
  }

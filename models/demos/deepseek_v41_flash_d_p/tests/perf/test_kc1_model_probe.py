@@ -34,6 +34,7 @@ import importlib
 import json
 import os
 import random
+import sys
 import time
 from contextlib import ExitStack
 
@@ -43,10 +44,16 @@ from models.demos.common.bringup.core import metrics
 from models.demos.common.bringup.testing import batch
 from models.demos.common.bringup.testing.harness import spec
 from models.demos.common.bringup.testing.profile import PositionGolden, cache_entries, warm_up
-from models.demos.deepseek_v41_flash_d_p.tests.packed import packed_common as _pc
 from models.demos.deepseek_v41_flash_d_p.tests.perf import test_hs3_ids_chain_probe as P
 
-_pc = importlib.reload(_pc)
+
+# (the chunk from this run's env; a resident runner's model reload may have dropped the module from sys.modules while
+# its package still holds the old one: reload what is loaded, import what is not, DS41-596)
+def _fresh(name: str):
+    return importlib.reload(sys.modules[name]) if name in sys.modules else importlib.import_module(name)
+
+
+_pc = _fresh("models.demos.deepseek_v41_flash_d_p.tests.packed.packed_common")
 CHUNK, packed = _pc.CHUNK, _pc.packed
 
 S = spec()
@@ -133,7 +140,7 @@ def test_kc1_model_probe(mesh_device, monkeypatch):
     choices = settings.table[KEY].choices if KEY in settings.table else ("off",)
     sides = tuple(x.strip() for x in os.environ.get("KC1_SIDES", "off,on").split(",") if x.strip() in choices)
     assert sides and sides[0] == "off", sides
-    importlib.reload(L)
+    L = _fresh("models.demos.deepseek_v41_flash_d_p.tests.packed.ladder_common")
     assert int(S.data["target"]["chunk"]) == CHUNK, "run with BRINGUP_CHUNK=8192"
     assert (
         settings.get("COMPRESS_KV_SERVED") == "bfp4_rows"
@@ -206,6 +213,7 @@ def test_kc1_model_probe(mesh_device, monkeypatch):
                         P._timed(cell, ws, "sync", st=sr)
                 dig, last, reach = {}, {}, {}
                 g0 = eng_count()
+                w0 = dict(getattr(CMP, "STATS", {}))  # PW.1: served-record encodes / moves over the determinism runs
                 for side in sides:
                     with _pc.switch(KEY, side):
                         a0 = dict(CMP.FUSED_STATS) if hasattr(CMP, "FUSED_STATS") else {}
@@ -219,6 +227,10 @@ def test_kc1_model_probe(mesh_device, monkeypatch):
                         report.setdefault(name, {})[f"nondet_{side}"] = nd
                 g1 = eng_count()
                 report.setdefault(name, {}).update(engine_chunks=g1[0] - g0[0], record_copies=g1[1] - g0[1])
+                pw1 = {k: v - w0.get(k, 0) for k, v in getattr(CMP, "STATS", {}).items()}
+                report[name]["pw1"] = pw1
+                if CMP.compress_kv_served_bfp4() and not pw1.get("row_moves"):
+                    no_engine.append(f"{name} (PW.1: no served-record moves under bfp4_rows)")
                 if name in expect_engine and g1[0] == g0[0]:
                     no_engine.append(name)
                 if name in expect_engine and CMP.compress_kv_served_bfp4() and g1[1] == g0[1]:
@@ -255,7 +267,8 @@ def test_kc1_model_probe(mesh_device, monkeypatch):
                         f"layers differing on vs off {diff}/{len(dig['off'])}, last layer rel {rel:.3e}; "
                         f"reach on {reach['on']}"
                     )
-                line += f"; nondeterministic layers {report[name]}; builds {nb}"
+                line += f"; nondeterministic layers {report[name].get('nondet_off')}; builds {nb}"
+                line += f"; PW.1 record encodes / moves {report[name].get('pw1')}"
                 report[name].update(row)
                 print(line, flush=True)
                 dump()

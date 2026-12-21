@@ -26,7 +26,8 @@ ttnn::Tensor embedding(
     std::optional<tt::tt_metal::CoreCoord> max_grid,
     std::optional<uint32_t> server_start,
     std::optional<uint32_t> server_valid,
-    std::optional<uint32_t> clamp_max) {
+    std::optional<uint32_t> clamp_max,
+    uint32_t index_stride) {
     // NC.9 server order: all three or none
     const bool server_order = server_start.has_value();
     TT_FATAL(
@@ -86,7 +87,9 @@ ttnn::Tensor embedding(
         max_grid,
         clamp_max,
         server_start.value_or(0),
-        server_valid.value_or(0));
+        server_valid.value_or(0),
+        index_stride);
+    sentence_size /= index_stride;  // (PW.1 index stride: one output row a stride of ids)
     // Don't include batch_size if there was none
     if (original_input_rank == 1) {
         embeddings = ttnn::reshape(embeddings, Shape({sentence_size, hidden_embedding_dim}));

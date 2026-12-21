@@ -8,9 +8,12 @@ The adapter allocates the served layers' caches (caches.served_prefix: the whole
 this partial one) for 2 slots at chunk 2048 / max_seq 4096 and exports the table the way the runner's migration path
 does (kv_migration_stages -> allgather_kv_stage_layouts -> build_kv_chunk_table(..., first_layer_idx, num_my_layers,
 stage_layouts)). No chunk runs. Pass:
-  - every served cache (KvCaches.by_config, one tensor per table config): bf16 ROW_MAJOR in DRAM, ND-sharded with
+  - every served cache (KvCaches.by_config, one tensor per table config): ROW_MAJOR in DRAM, ND-sharded with
     shard [1, 1, rows, width] (32 token positions per shard: 32 rows, 16 for a ratio-2 compressed cache),
-    ROUND_ROBIN_1D over every DRAM bank: one record = one shard = one address and size in one bank
+    ROUND_ROBIN_1D over every DRAM bank: one record = one shard = one address and size in one bank. Row formats: the
+    window KV bf16 x 512; the compressed KV (1_compress_kv_r2 / 3_compress_kv_r1) 320-byte bfloat4_b row records,
+    uint8 x 320 (COMPRESS_KV_SERVED=bfp4_rows, the default since PW.1, OWNER 2026-12-21; bf16 x 512 under the
+    switch value bf16); the index keys 192-byte fp8 rows (below)
   - the table (caches.table_rules): the launch harness's tables.read_table accepts it; the configs are the served ones
     in order, each covering exactly its layers, every (slot, layer, position) record present with the config's record
     size; every record's offset 64-byte aligned and inside its bank's allocation of that cache; no two records overlap
@@ -31,6 +34,11 @@ stage_layouts)). No chunk runs. Pass:
     INDEX_K_SERVED_FROM=bf16 (P.44, owner-authorized test change 2026-11-10): the served rows are encoded from the
     chunk's bf16 keys again, so the reference input is the golden's keys unrounded (P.39's byte-exact check); under
     INDEX_K_SERVED_FROM=bfp8 it stays the bfp8-rounded keys above.
+  - PW.1 (COMPRESS_KV_SERVED=bfp4_rows): the compressed KV's records, byte for byte. Slot 0's compressed-KV cache of
+    every KV source is loaded (state.load_host) with the golden's rows of [0, MAX_SEQ - 40) as bf16, and every record
+    is read through the table: the rows of complete groups equal the host packer's records of the same bf16 rows
+    (ds41/bfp_pack/tests/reference.encode_rows: tt-metal's bfloat4_b rule, the record decode's split BFP4 cache
+    stores), every byte, and the pad rows equal the packer's records of zero rows; a config's record is rows x 320 B
   - P.42 (owner-authorized contract change 2026-11-07): WINDOW_KV_KEEP=snapshot128 makes 0_window_kv a Snapshot
     config, [slots x layers, 1, 128, 512] (4 records a (slot, layer), every chip the same bytes: the table's device
     group is the whole mesh, no record past position 128); REINDEX_SERVE=alias gives the re-index layers no slab of
@@ -73,6 +81,8 @@ def test_kv_layout(mesh_device, tmp_path):
     fails += [f"table: {x}" for x in C.table_rules(path, layers, N_SLOTS, limits)]
     if any(c.get("fp8") for c in C.served_configs(layers)):
         fails += _encoding_failures(mesh_device, runtime, kv, path, tmp_path, layers)
+    if any(c.get("bfp4") for c in C.served_configs(layers)):
+        fails += _records_failures(mesh_device, runtime, kv, path, tmp_path, layers)
     print(f"[kv layout] layers {layers}, {N_SLOTS} slots, {banks} DRAM banks: {len(fails)} failures")
     assert not fails, "\n".join(fails[:40])
 
@@ -195,4 +205,63 @@ def _encoding_failures(mesh, runtime, kv, path, tmp_path, layers) -> list[str]:
     print(f"[kv layout] fp8 index-key encoding checked byte for byte (config, layer, rows, pad rows): {checked}")
     if not checked:
         fails.append("encoding: no fp8 index-key cache checked")
+    return fails
+
+
+def _encode_rows():
+    """ds41/bfp_pack/tests/reference.encode_rows, loaded by path (DS41-474: importing a fork's tests folder as a package
+    shadows the op)."""
+    import importlib.util
+    import pathlib
+
+    import ttnn
+
+    ref = pathlib.Path(ttnn.__file__).parent / "bringup" / "ds41" / "bfp_pack" / "tests" / "reference.py"
+    spec_ = importlib.util.spec_from_file_location("_ds41_bfp_pack_reference", ref)
+    mod = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(mod)
+    return mod.encode_rows
+
+
+def _records_failures(mesh, runtime, kv, path, tmp_path, layers) -> list[str]:
+    """PW.1: slot 0's served compressed KV (320 B bfloat4_b records), loaded from the golden's rows, vs the host
+    packer's records of the same bf16 rows, byte for byte, through the table."""
+    import numpy as np
+    import torch
+
+    import ttnn
+
+    encode_rows = _encode_rows()
+    gk = C.GoldenKV()
+    reader = C.TableReader(path, C.device_map(mesh, str(tmp_path / "device_map_rec.json")))
+    st = runtime.state(kv, 0)
+    n_tok = R.MAX_SEQ - 40  # (a last record with pad rows)
+    fails, checked = [], []
+    for cfg in C.served_configs(layers):
+        if not cfg.get("bfp4"):
+            continue
+        r = cfg["ratio"]
+        if cfg["record_bytes"] != cfg["rows"] * C.BFP4_ROW_BYTES:
+            fails.append(f"records: {cfg['name']}: record {cfg['record_bytes']} B, expected {cfg['rows']} x 320")
+        for src in cfg["layers"]:
+            rows = gk.g.state(src)["compress_kv"][: n_tok // r].float().to(torch.bfloat16).float()
+            st.compress[src].ckv.load_host(rows, 0)
+            ttnn.synchronize_device(mesh)
+            want = encode_rows(rows).to(torch.uint8).numpy()
+            recs = reader.records(cfg["name"], 0, [src], 0, n_tok)
+            got, pad = C.valid_and_pad(recs, cfg, src, 0, n_tok, raw_rows=True)
+            what = f"records: {cfg['name']} layer {src} ({got.shape[0]} rows)"
+            if got.shape != want.shape:
+                fails.append(f"{what}: shape {got.shape} vs the packer's {want.shape}")
+                continue
+            bad = np.nonzero((got != want).any(axis=1))[0]
+            if bad.size:
+                fails.append(f"{what}: {bad.size} records differ from the host packer, first row {int(bad[0])}")
+            zero = encode_rows(torch.zeros(max(1, pad.shape[0]), C.BFP4_ROW_VALUES)).to(torch.uint8).numpy()
+            if pad.shape[0] and not np.array_equal(pad, zero[: pad.shape[0]]):
+                fails.append(f"{what}: {pad.shape[0]} pad rows are not the records of zero rows")
+            checked.append((cfg["name"], src, int(got.shape[0]), int(pad.shape[0])))
+    print(f"[kv layout] bfp4 compressed-KV records checked byte for byte (config, layer, rows, pad rows): {checked}")
+    if not checked:
+        fails.append("records: no bfp4 compressed-KV cache checked")
     return fails

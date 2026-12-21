@@ -1324,3 +1324,46 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   valid in the test); addresses likewise. The program key is (ratio, rows, specs, fidelity). Nothing on the host.
 - Not run: orchestrator measure (ab_mode none), any model load, fork regression suites (owner: op level only).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate NP.1 --spec $BRINGUP_SPEC --check`.
+
+## PW.1 (fix, attempt 2, 2026-12-21): 4-bit served compressed KV by default; every served write moves records
+- OWNER 2026-12-21: COMPRESS_KV_SERVED default `bfp4_rows` (tt/settings.py; `bf16` stays a switch value, its path
+  unchanged). Attempt 1 left no edits in the tree (it was stopped while reading); the overseer cut the gate to
+  test_compress_kv_served + test_kv_layout (+ determinism); the packed model units run in KC.1's gate.
+- Encode once: TtCompressor.records(t, valid[, first]) masks the chip's OWN compressor rows (tables.mask_local: the
+  same bf16 multiply by the same 0 / 1 keep the gathered path applied; `first` > 0 also zeroes the replay's rotated
+  rows) and encodes them (compressor.own_records: ttnn.bringup.ds41.ckv_bfp4 on the TILE rows, 320 B records). KC.1's
+  fused op hands its records in at this point.
+- Moves only, no encode in a write (compressor.STATS encodes / row_moves / lane_record_writes count it):
+  - aligned single (start % S == 0): TtServedRows.write_records puts the own block as it is (srv_row(0) is the own
+    block), no gather;
+  - unaligned / follow-up: all_gather of the records over SP (320 B a row instead of 1024 B), then
+    compressor.record_rows: ttnn.bringup.ds41.embedding with the new `index_stride` = r over uint8 [rows, 320]
+    (output row i = records[idx[r i] / r]: the same token-order srv / lane index rows, no second table), then
+    update_padded_kv_cache;
+  - replay (TtCompressor._write_from): records gathered, rotated by page copies (TtCompressor._rotate, the offset a
+    runtime value), written at lo;
+  - packed (packed_glued.GluedCall._compress): own rows x the SP row's part of the per-segment ckeep
+    (ttnn.mesh_partition of the [1, 1, n, 1] keep: no host value), one encode, one gather; write_lanes (multi /
+    window / basic) and the per-segment write take the records (TtServedRows._lane_rows); lanes_ok now asks one
+    format per call instead of refusing record caches. Index keys: unchanged.
+- Fork (rule 6 / 24): ds41/embedding `index_stride` (default 1: every existing call the same program) + UINT8 weights
+  on the ROW_MAJOR path. Diff vs main: embedding_device_operation_types.hpp (+field, hashed), _operation.cpp
+  (validation, output rows W / r), rm_program_factory.cpp (reader start position r x row, define INDEX_STRIDE),
+  kernels/dataflow/embeddings.cpp (walk r id positions a row, emit every r-th, id / r), entry + binding (+arg). No
+  fork suite run (owner: no fork suites on the 8x4); the model test covers every call shape. Core map: unchanged
+  (data movement only, dm_grid(), no matmul). Build: `cmake --build build --target install`.
+- Stock ttnn.mesh_partition instead of a fork: no INDEX entry covers it.
+- Gotchas: DS41-596 (the resident keeps test modules: yield after a test edit; probe helper modules reloaded
+  robustly in test_kc1_model_probe._fresh), DS41-597 (update_padded_kv_cache writes up to a 32-page-row boundary
+  past ceil32(end): the replay's rotated rows must be zeroed before the encode, as HEAD's second mask did).
+- Rule 20, per-chunk values this change touches: the write's start / end / slot (DeviceScalars picks or the targets
+  op's runtime args, as before); the server-order / lane index rows (srv_row page copy / glued_derive srv, as before);
+  the replay rotation offset (page_copy_many runtime values); the masks' valid / first (unary scalar args of ttnn.lt /
+  ttnn.ge, as the gathered path's); index_stride = the cache ratio (a constant of the site). Nothing derived on the
+  host per chunk.
+- Test: tests/test_compress_kv_served.py PW.1 cases (mesh only, ISOLATION_TEST): single (aligned, follow-ups, last
+  block), replay (rotation 128 / 640 tokens), packed 4 segments (multi / per_segment / slow; a replay segment), both
+  ratios, both formats: == HEAD's device path byte for byte on every chip's whole slab, == the host model (packer
+  records of the server-order rows, sentinel elsewhere); encodes 1 a chunk, 0 in a write. test_kv_layout: 320 B
+  records read through the table == the host packer's.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate PW.1 --spec $BRINGUP_SPEC --check`.

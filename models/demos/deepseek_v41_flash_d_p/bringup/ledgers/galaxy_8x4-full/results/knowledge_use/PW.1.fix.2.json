@@ -1,0 +1,107 @@
+{
+ "used": [
+  {
+   "id": "DS41-594",
+   "how": "the records slab path RG.1 built (history_gather._copy_records) is what the 4-bit default relies on; PW.1 closes the write side it left (lanes_ok, encode in the write)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-474",
+   "how": "test_kv_layout loads ds41/bfp_pack/tests/reference.py by path (_encode_rows), not as a package",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-487",
+   "how": "kept every per-chunk value out of the program keys: index_stride is the site's ratio, the replay offset and the masks' bounds are runtime values",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "K-1",
+   "how": "record_rows / write_lanes free a reshape's input only when the reshape is not a view (buffer_address check)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-596",
+   "how": "new: yielded the resident after test edits; test_kc1_model_probe._fresh imports helpers robustly",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-597",
+   "how": "new: TtCompressor.records(first=) zeroes the replay's rotated rows before the encode, as HEAD's second mask did",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "update_padded_kv_cache rounds its valid end up to 32 page rows (absolute), so a write touches rows past ceil32(end) (now DS41-597)",
+  "the resident runner never reloads a test module (now DS41-596)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or duplicated work: the uint8 row gather is a fork option (index_stride), records are moved at their size; the packed mask is mesh_partition of the existing keep"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "no packed ladder, A/B or ladder table in this step (the packed model units moved to KC.1's gate, OV-166); the hand check ran the cells the brief / OV-166 name"
+  },
+  {
+   "id": "OV-115",
+   "answer": "n/a",
+   "evidence": "no perf ladder / A/B here; the KC.1 probe measures steady only and the report says so (results/PW.1_report.md); resumed walls come with KC.1's gate"
+  },
+  {
+   "id": "OV-166",
+   "answer": "done",
+   "evidence": "gate units test_compress_kv_served + test_kv_layout (+ determinism); hand check KC1_SIDES=off at single|131072, 4x2k|1024000, single|1024000: all run, 0 nondeterministic layers, 0 builds (resident log 20261221-140816.run0.log)"
+  }
+ ],
+ "non_model_changes": "none (fork change only in the model's own ttnn/ttnn/bringup/ds41/embedding)",
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "PW.1",
+  "role": "fix",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T14:35:55",
+  "head": "a7aa6395816",
+  "touched": [
+   "DEEPSEEK41_README.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PW.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PW.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/PW.1.fix.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/serving_contract.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/caches.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_kv_layout.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/compressor.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/kv_contract.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/embedding/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/embedding/README.md",
+   "ttnn/ttnn/bringup/ds41/embedding/device/embedding_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/embedding/device/embedding_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/embedding/device/embedding_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/embedding/device/embeddings_rm_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/embedding/device/kernels/dataflow/embeddings.cpp",
+   "ttnn/ttnn/bringup/ds41/embedding/embedding.cpp",
+   "ttnn/ttnn/bringup/ds41/embedding/embedding.hpp",
+   "ttnn/ttnn/bringup/ds41/embedding/embedding_nanobind.cpp"
+  ]
+ }
+}

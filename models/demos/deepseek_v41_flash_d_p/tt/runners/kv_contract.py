@@ -10,9 +10,9 @@ table config, in table order (the names sort in it: ``KvChunkAddressTable``'s na
 configs in sorted name order, DS41-6):
 
     0_window_kv       every served layer               32 rows / record  x 512   TP-dedup
-    1_compress_kv_r2  served KV sources of ratio 2     16                x 512   TP-dedup
+    1_compress_kv_r2  served KV sources of ratio 2     16                x 320 B TP-dedup
     2_index_k_r2      the same layers                  16                x 128   TP-replicated
-    3_compress_kv_r1  served KV sources of ratio 1     32                x 512   TP-dedup
+    3_compress_kv_r1  served KV sources of ratio 1     32                x 320 B TP-dedup
     4_index_k_r1      the same layers                  32                x 128   TP-replicated
 
 INDEX_K_SERVED=fp8_row192 (P.39, the default; owner 2026-11-06): the index configs hold Blaze decode's 192-byte rows
@@ -20,7 +20,11 @@ INDEX_K_SERVED=fp8_row192 (P.39, the default; owner 2026-11-06): the index confi
 re-index layers that read the source's keys (4_index_k_r1: 20, 24, 28, 32, 36; every one the same rows, written
 with the source's: tt/compressor.reindex_layers). INDEX_K_SERVED=bf16: bf16 rows of 128, KV sources only.
 
-Each tensor: [slots x Lc, 1, local rows, width] bf16 ROW_MAJOR, DRAM ND-sharded [1, 1, 32 / r, width] ROUND_ROBIN_1D
+COMPRESS_KV_SERVED=bfp4_rows (OWNER DECISION 2026-12-21, PW.1, the default): the compressed-KV configs hold 320-byte
+bfloat4_b row records (uint8 [.., rows, 320]: 32 exponents | the same 32 | 256 nibble bytes; records 16 x 320 /
+32 x 320 B), what decode's split BFP4 cache stores; COMPRESS_KV_SERVED=bf16 (a switch value): bf16 rows of 512.
+
+Each tensor: [slots x Lc, 1, local rows, width] bf16 (fp8 / bfp4 rows: uint8) ROW_MAJOR, DRAM ND-sharded [1, 1, 32 / r, width] ROUND_ROBIN_1D
 over every DRAM bank (tt/served.alloc_served); batch row b = slot x Lc + the layer's row among the config's Lc
 layers. Placement (the window path, tt/attention.py; the plan): token g on mesh row (g / W) % SP (W = chunk / SP),
 TP-dedup: column (g mod W) / stripe (stripe = W / TP), local token row (g / chunk) stripe + g mod stripe;

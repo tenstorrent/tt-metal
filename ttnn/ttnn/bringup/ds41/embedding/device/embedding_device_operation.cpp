@@ -37,7 +37,25 @@ void EmbeddingsDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         weights.layout() == Layout::ROW_MAJOR, "Weights tensor layout must be ROW_MAJOR but got {}", weights.layout());
     TT_FATAL(a.dtype() == DataType::UINT32 or a.dtype() == DataType::BFLOAT16, "Input must be UINT32 or BFLOAT16");
-    TT_FATAL(weights.dtype() == DataType::BFLOAT16, "Weights tensor must have BFLOAT16 dtype");
+    // PW.1: UINT8 rows (deepseek_v41_flash_d_p's 320 B bfloat4_b row records) on the ROW_MAJOR path: a byte copy
+    TT_FATAL(
+        weights.dtype() == DataType::BFLOAT16 || (weights.dtype() == DataType::UINT8 && !operation_attributes.tilized),
+        "Weights tensor must have BFLOAT16 dtype (UINT8 only with a ROW_MAJOR output)");
+    const uint32_t stride = operation_attributes.index_stride;
+    TT_FATAL(stride >= 1, "embedding: index_stride must be >= 1");
+    if (stride > 1) {  // PW.1 index stride
+        TT_FATAL(
+            !operation_attributes.tilized && !operation_attributes.clamp_max.has_value() &&
+                operation_attributes.embeddings_type == EmbeddingsType::GENERIC && a.layout() == Layout::ROW_MAJOR &&
+                a.dtype() == DataType::UINT32 && a.padded_shape()[0] == 1 &&
+                !is_sharded(operation_attributes.output_mem_config.memory_layout()),
+            "embedding index_stride: uint32 ROW_MAJOR ids of one batch, a GENERIC interleaved ROW_MAJOR output");
+        TT_FATAL(
+            a.padded_shape()[-1] % stride == 0,
+            "embedding index_stride {}: the ids ({}) must be a multiple of it",
+            stride,
+            a.padded_shape()[-1]);
+    }
     TT_FATAL(
         a.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
         "Embedding does not currently support sharded inputs");
@@ -146,7 +164,7 @@ tt::tt_metal::TensorSpec EmbeddingsDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     const auto& input_tensor = tensor_args.input_tensor_arg;
     const auto& weight_tensor = tensor_args.weight_arg;
-    auto num_output_embeddings = input_tensor.logical_shape()[-1];
+    auto num_output_embeddings = input_tensor.logical_shape()[-1] / operation_attributes.index_stride;
     // (NC.9 server order: every mesh row's ids in, the chip's own rows out)
     auto batch_num = operation_attributes.clamp_max.has_value() ? 1 : input_tensor.logical_shape()[0];
     auto num_embedding_dims = weight_tensor.logical_shape()[-1];
@@ -182,7 +200,8 @@ Tensor embedding(
     std::optional<tt::tt_metal::CoreCoord> max_grid,
     std::optional<uint32_t> clamp_max,
     uint32_t server_start,
-    uint32_t server_valid) {
+    uint32_t server_valid,
+    uint32_t index_stride) {
     using OperationType = EmbeddingsDeviceOperation;
     auto memory_config = output_mem_config.value_or(input_tensor_arg.memory_config());
     auto operation_attributes = OperationType::operation_attributes_t{
@@ -194,6 +213,7 @@ Tensor embedding(
         .clamp_max = clamp_max,
         .server_start = server_start,
         .server_valid = server_valid,
+        .index_stride = index_stride,
     };
     auto tensor_args = OperationType::tensor_args_t{
         .input_tensor_arg = input_tensor_arg,

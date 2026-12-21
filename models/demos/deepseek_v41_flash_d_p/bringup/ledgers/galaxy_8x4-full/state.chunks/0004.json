@@ -2621,31 +2621,6 @@
   "waiting": null
  },
  "KC.1": {
-  "ab_pending": [
-   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
-   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
-   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1_report.md",
-   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md",
-   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/KC.1.perf.1.json",
-   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py",
-   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/conftest.py",
-   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/ds41_kvc_reference.py",
-   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor.py",
-   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor_perf.py",
-   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor_precision_baseline.py",
-   "ttnn/ttnn/operations/ds41_kv_compressor/__init__.py",
-   "ttnn/ttnn/operations/ds41_kv_compressor/changelog.md",
-   "ttnn/ttnn/operations/ds41_kv_compressor/ds41_kv_compressor.py",
-   "ttnn/ttnn/operations/ds41_kv_compressor/ds41_kv_compressor_program_descriptor.py",
-   "ttnn/ttnn/operations/ds41_kv_compressor/golden/FUSED_COMPRESSOR_SPEC.md",
-   "ttnn/ttnn/operations/ds41_kv_compressor/golden/ds41_kv_compressor.txt",
-   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_gather.hpp",
-   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_kv_compressor_compute.cpp",
-   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_kv_compressor_reader.cpp",
-   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_kv_compressor_writer.cpp",
-   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_records.hpp",
-   "ttnn/ttnn/operations/ds41_kv_compressor/op_design.md"
-  ],
   "agent": {
    "defs": {
     "models/demos/common/bringup/agents/bringup-engineer.md": {
@@ -2662,9 +2637,10 @@
     }
    },
    "model": "claude-opus-5-5",
-   "session_id": "daa032f5-a996-41ee-a0d6-0daef03cd81e"
+   "session_id": "5a430d03-731f-4666-ac5b-47e55a6ee74c"
   },
-  "attempt": 1,
+  "attempt": 2,
+  "attempts": 0,
   "history": [
    {
     "attempt": 1,
@@ -2672,11 +2648,23 @@
     "role": "perf",
     "status": "RESUMED",
     "t": "2026-12-21T11:24:36"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-12-21T13:24:16",
+    "why": "Overseer: your probe (pays) is recorded and goes to the owner. Stopped before the gate while the owner decides whether packed served writes take the op's 4-bit records first (a task before your gate; it would change the 4x2k path you measured). Keep every edit in the tree; do not run the gate until the next attempt's brief says so."
+   },
+   {
+    "attempt": 2,
+    "from": "RUNNING",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-21T13:29:01"
    }
   ],
   "role": "perf",
   "status": "TODO",
-  "waiting": "no A/B: no probe record (/home/dnijemcevic/repos/tt-metal/models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/KC.1.json). probe first (owner 2026-12-05, F340): time the changed op / section on and off at the model's real shapes (one load, the call-time switch), then 2-3 ladder cells' steady wall and device time on and off (one load), and record it: `python -m models.demos.common.bringup.core.probe write --task KC.1 --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --verdict pays|no_gain --evidence ... --op ... --cell ...`. Accuracy runs, gate --check and the A/B start only after a probe with verdict pays; no_gain ends the pick (the change reverted, REJECTED, no A/B); then resume"
+  "waiting": null
  },
  "LC.1": {
   "agent": {
@@ -4346,6 +4334,71 @@
   "units": {
    "PT.1": "PASS",
    "PT.1#test_determinism": "PASS"
+  },
+  "waiting": null
+ },
+ "PW.1": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "d1c542c477ef07a93fa29d59fb5e95118de926bc",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "88294930a4c9b185d33b2985676c534e16c49d6a",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "7be3a898-d803-45fc-9b76-a88a4073f997"
+  },
+  "attempt": 2,
+  "attempts": 0,
+  "duration_s": 6.9,
+  "history": [
+   {
+    "status": "ABORTED",
+    "t": "2026-12-21T13:35:01",
+    "why": "Overseer (owner 2026-12-21: no separate full gate for this): your gate is cut to the mesh byte-identity test (test_compress_kv_served.py) and test_kv_layout.py; the packed model units move into KC.1's gate (which runs right after you with the same default). Keep the hand model check (KC.1 probe, KC1_SIDES=off) as your smoke: it must run 4x2k|1024000, single|131072, single|1024000. Continue where you were; your edits are kept."
+   },
+   {
+    "reused": [
+     "PW.1#test_determinism",
+     "PW.1#test_compress_kv_served",
+     "PW.1#test_kv_layout"
+    ],
+    "s": 6.9,
+    "status": "PASS",
+    "t": "2026-12-21T14:36:32"
+   }
+  ],
+  "last_run": "2026-12-21T14:36:29",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/PW.1.log",
+  "rc": 0,
+  "reason": [],
+  "role": "fix",
+  "stamp": {
+   "reused": [
+    "PW.1#test_determinism",
+    "PW.1#test_compress_kv_served",
+    "PW.1#test_kv_layout"
+   ],
+   "units": {
+    "PW.1#test_compress_kv_served": "bfc0e163967704d3",
+    "PW.1#test_determinism": "1d098972ac2f1df9",
+    "PW.1#test_kv_layout": "9b8ebc2902bc968d"
+   }
+  },
+  "started": "2026-12-21T14:36:21",
+  "status": "PASS",
+  "units": {
+   "PW.1#test_compress_kv_served": "PASS",
+   "PW.1#test_determinism": "PASS",
+   "PW.1#test_kv_layout": "PASS"
   },
   "waiting": null
  },

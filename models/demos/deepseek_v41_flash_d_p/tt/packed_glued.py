@@ -769,12 +769,37 @@ class GluedCall(OneCall):
         if not need:
             return
         ckv, k = comp(x, self.starts)
-        gc, gk = self._gather_sp(ckv), self._gather_sp(k)
+        # PW.1 (OWNER 2026-12-21, COMPRESS_KV_SERVED=bfp4_rows): a records cache gets the chip's own rows masked by its
+        # SP row's part of the per-segment keep (the same multiply the gathered rows got), encoded ONCE into records
+        # (compressor.own_records), gathered over SP (320 B a row); every segment's write then moves those records
+        # (write_lanes / write: record_rows, no encode)
+        fmts = {r.state.compress[i].ckv.bfp4_served for r in need}
+        assert len(fmts) == 1, "PW.1: one served compressed-KV format a chunk"
+        records = fmts.pop()
+        gk = self._gather_sp(k)
         geo = comp.tables.geo
-        n = int(gc.shape[-2])
+        n = int(gk.shape[-2])
         keep = self._ckeep(n)
         rms = []
-        for g in (gc, gk):
+        if records:
+            sp = int(self.model.mesh.shape[SP_AXIS])
+            own_keep = (
+                ttnn.mesh_partition(keep, dim=2, cluster_axis=SP_AXIS, memory_config=DRAM) if sp > 1 else keep
+            )  # [1, 1, n / SP, 1]: the SP row's natural rows of the keep
+            mk = ttnn.multiply(ckv, own_keep, dtype=ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores(ckv))
+            if own_keep is not keep:
+                dealloc(own_keep)
+            from .compressor import own_records
+
+            rec = own_records(mk)
+            dealloc(mk)
+            gc = self._gather_sp(rec)  # [1, 1, n, 320] natural order, every chip
+            if gc is not rec:
+                dealloc(rec)
+            rms.append(gc)
+        else:
+            gc = self._gather_sp(ckv)
+        for g in (gk,) if records else (gc, gk):
             mm_ = ttnn.multiply(g, keep, dtype=ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores(g))
             rm = to_rm(mm_, memory_config=DRAM)
             if rm is not mm_:

@@ -31,11 +31,16 @@ struct EmbeddingParams {
     std::optional<uint32_t> clamp_max = std::nullopt;
     uint32_t server_start = 0;
     uint32_t server_valid = 0;
+    // Bring-up option index stride (deepseek_v41_flash_d_p PW.1; default 1 = the source op). r > 1: output row i is
+    // weight row idx[r i] / r (ROW_MAJOR, one batch, GENERIC): a token-order index row picks whole r-token rows, e.g.
+    // a ratio-2 cache's server order applied to its 320 B uint8 records. Part of the program hash.
+    uint32_t index_stride = 1;
 
-    static constexpr auto attribute_names =
-        std::forward_as_tuple("output_mem_config", "tilized", "embeddings_type", "pad_token", "max_grid", "clamp_max");
+    static constexpr auto attribute_names = std::forward_as_tuple(
+        "output_mem_config", "tilized", "embeddings_type", "pad_token", "max_grid", "clamp_max", "index_stride");
     auto attribute_values() const {
-        return std::forward_as_tuple(output_mem_config, tilized, embeddings_type, pad_token, max_grid, clamp_max);
+        return std::forward_as_tuple(
+            output_mem_config, tilized, embeddings_type, pad_token, max_grid, clamp_max, index_stride);
     }
 };
 

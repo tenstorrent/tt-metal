@@ -193,17 +193,21 @@ TABLE = {
         "/ 94.9 ms (within noise)",
     ),
     "COMPRESS_KV_SERVED": Setting(
-        "bf16",
+        "bfp4_rows",
         ("bf16", "bfp4_rows"),
         "The served compress_kv caches 1_compress_kv_r2 / 3_compress_kv_r1 (the rows decode reads, tt/runners/"
-        "kv_contract.py). bf16 = bf16 rows (the path before: under HISTORY_FORMAT=bfp4 every chunk packs them into "
-        "records for its gather, so the served rows are a second, 16-bit copy of what attention reads). bfp4_rows = "
-        "the 320 B bfloat4_b row records themselves (ttnn.bringup.ds41.ckv_bfp4 at the write, the layout of the attention "
-        "table / history records: [32 exponents | the same 32 | 256 nibble bytes]), uint8 [.., rows / r, 320] "
-        "ROW_MAJOR, the record a decoder's split BFP4 cache stores byte for byte (tt-blaze DSV41_BFP4_KV=1; the KV "
-        "chunk table then moves 16 x 320 / 32 x 320 B records); the history gather moves the served records as they "
-        "are (no pack a chunk), a host load encodes the rows once, a host read decodes them. Needs HISTORY_FORMAT=bfp4 "
-        "(STATIC_TABLES=off) or CKV_FORMAT=bfp4_rows (STATIC_TABLES=on): attention reads records either way",
+        "kv_contract.py). OWNER DECISION 2026-12-21 (PW.1): 4-bit by default, decode moves to 4-bit with prefill. "
+        "bfp4_rows = the 320 B bfloat4_b row records (the layout of the attention table / history records: [32 "
+        "exponents | the same 32 | 256 nibble bytes]), uint8 [.., rows / r, 320] ROW_MAJOR, the record a decoder's "
+        "split BFP4 cache stores byte for byte (tt-blaze DSV41_BFP4_KV=1; the KV chunk table then moves 16 x 320 / "
+        "32 x 320 B records): each chip encodes its own compressor rows once (ttnn.bringup.ds41.ckv_bfp4, "
+        "tt/compressor.own_records) and every served write (aligned, follow-up, replay rotation, packed lanes) moves "
+        "those records as rows (ttnn.bringup.ds41.embedding index_stride over uint8 rows, no encode in the write); the "
+        "history gather moves the served records as they are (no pack a chunk), a host load encodes the rows once, a "
+        "host read decodes them. bf16 = bf16 rows (the path before: under HISTORY_FORMAT=bfp4 every chunk packs them "
+        "into records for its gather, so the served rows are a second, 16-bit copy of what attention reads; a "
+        "decoder that reads bf16). bfp4_rows needs HISTORY_FORMAT=bfp4 (STATIC_TABLES=off) or CKV_FORMAT=bfp4_rows "
+        "(STATIC_TABLES=on): attention reads records either way",
     ),
     "HISTORY_FORMAT": Setting(
         "bfp4",
@@ -215,9 +219,9 @@ TABLE = {
         "record buffer BEFORE the gather (P.11's pack-before-gather), every chunk from the served rows (no private "
         "copy: right whoever wrote the slot); the whole-mesh high_bw_all_gather moves the records (320 instead of 1024 B "
         "a row) into the persistent history buffers (3.2x smaller), read by the sdpa fork's ROW_BFP4 + kv_window (the "
-        "bf16 window region). The chunk's own rows (P.75's tail) packed the same way before their tail gather. The "
-        "served compress_kv cache stays bf16 (decode reads it; owner). bf16 = the P.74 / P.75 bf16 history (BF16 + "
-        "kv_window)",
+        "bf16 window region). The chunk's own rows (P.75's tail) packed the same way before their tail gather. Under "
+        "COMPRESS_KV_SERVED=bfp4_rows (the default since PW.1) the served cache holds those records and the gather "
+        "moves them as they are (no pack). bf16 = the P.74 / P.75 bf16 history (BF16 + kv_window)",
     ),
     # ---- routed experts (tt/experts.py)
     "EXPERTS_IMPL": Setting(

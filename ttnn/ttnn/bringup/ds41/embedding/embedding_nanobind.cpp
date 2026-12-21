@@ -42,6 +42,9 @@ void bind_embedding(nb::module_& mod) {
                 embeds its natural-order rows [r W, (r + 1) W) of the chunk at server_start (mesh row r), positions
                 >= server_valid and ids > clamp_max read as clamp_max (tt/page_copy.IdsReorder's ids, read by the
                 embedding's reader). server_start / server_valid are runtime values (no program per value).
+            index_stride (int): bring-up option (deepseek_v41_flash_d_p PW.1), default 1 (the source op). r > 1: output
+                row i is weight row ids[r i] / r (uint32 ROW_MAJOR ids of one batch, a ROW_MAJOR output): a token-order
+                index row picks whole r-token rows. The weight may then be UINT8 (as with any ROW_MAJOR output).
 
         Returns:
             ttnn.Tensor: the output tensor of layout == layout or layout of the weights tensor.
@@ -63,7 +66,8 @@ void bind_embedding(nb::module_& mod) {
         nb::arg("max_grid") = nb::none(),
         nb::arg("server_start") = nb::none(),
         nb::arg("server_valid") = nb::none(),
-        nb::arg("clamp_max") = nb::none());
+        nb::arg("clamp_max") = nb::none(),
+        nb::arg("index_stride") = 1);
 }
 
 }  // namespace ttnn::operations::bringup::ds41::embedding

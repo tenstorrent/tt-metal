@@ -43,3 +43,15 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Why: OWNER 2026-12-14 (agent rule 24): every fork of a main op is latest main + a thin diff.
 - Needed by: deepseek_v41_flash_d_p FK.1
 - Files: none
+
+### index_stride option and UINT8 rows on the ROW_MAJOR path (PW.1)
+- What: new argument `index_stride` (int, default 1 = the op as before, the same program and hash value for every
+  existing call). r > 1: output row i is weight row ids[r i] / r (uint32 ROW_MAJOR ids of one batch, a GENERIC
+  interleaved ROW_MAJOR output; the reader walks r id positions an output row, compile-time define INDEX_STRIDE).
+  The weight may be UINT8 on the ROW_MAJOR (non-tilized) path (a byte copy of whole rows; BFLOAT16 otherwise, as before).
+- Why: OWNER 2026-12-21: the served compressed KV is 4-bit records and every served write moves them as they are. The
+  model's server-order / lane index rows are token offsets (two a ratio-2 compressed row); with index_stride r the same
+  index rows pick whole 320 B records of a [rows, 320] uint8 tensor, no second index table and no bf16 detour.
+- Needed by: deepseek_v41_flash_d_p PW.1 (tt/compressor.record_rows)
+- Files: embedding.{hpp,cpp}, embedding_nanobind.cpp, device/embedding_device_operation{.cpp,.hpp,_types.hpp},
+  device/embeddings_rm_program_factory.cpp, device/kernels/dataflow/embeddings.cpp

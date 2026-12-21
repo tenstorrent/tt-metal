@@ -21,6 +21,7 @@ ttnn::Tensor embedding(
     std::optional<tt::tt_metal::CoreCoord> max_grid = std::nullopt,
     std::optional<uint32_t> server_start = std::nullopt,
     std::optional<uint32_t> server_valid = std::nullopt,
-    std::optional<uint32_t> clamp_max = std::nullopt);
+    std::optional<uint32_t> clamp_max = std::nullopt,
+    uint32_t index_stride = 1);
 
 }  // namespace ttnn::bringup::ds41

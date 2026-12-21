@@ -53,7 +53,9 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
     // weights shape is [1, 1, num_embeddings, num_dim]
 
     uint32_t batch_size = a.padded_shape()[0];
-    uint32_t num_output_rows_per_batch = a.padded_shape()[-1];
+    // PW.1 index stride r: output row i reads id position r i (one batch, validated)
+    const uint32_t stride = operation_attributes.index_stride;
+    uint32_t num_output_rows_per_batch = a.padded_shape()[-1] / stride;
     uint32_t num_output_rows = num_output_rows_per_batch * batch_size;
     auto alignment = a.mesh_buffer().alignment();
     uint32_t block_height = (alignment / input_element_size_bytes);
@@ -256,6 +258,9 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
         // Selects the reader's output-shard path; it shares the condition of the out_shard binding.
         embedding_defines.insert({"OUTPUT_SHARDED", "1"});
     }
+    if (stride > 1) {  // PW.1: the reader walks r id positions an output row
+        embedding_defines.insert({"INDEX_STRIDE", std::to_string(stride)});
+    }
 
     Group<std::string> reader_rta_names = {"batch_offset", "weights_offset", "num_rows", "index_idx"};
     if (embeddings_type == EmbeddingsType::PADDED) {
@@ -359,16 +364,17 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
 
         uint32_t local_num_blocks = i < g1_numcores ? num_blocks_per_core_group_1 : num_blocks_per_core_group_2;
 
-        // Reader
+        // Reader (PW.1: its first id position is r x its first output row; one batch when r > 1)
         {
+            const uint32_t pos = input_offset * stride;
+            const uint32_t per_batch = num_blocks_per_batch * stride;
             AddRuntimeArgsForNode(
                 reader_run_args.runtime_arg_values,
                 core,
-                {{"batch_offset", input_offset / num_blocks_per_batch},
-                 {"weights_offset",
-                  tt::round_down(input_offset % num_blocks_per_batch, block_height) * input_element_size_bytes},
+                {{"batch_offset", pos / per_batch},
+                 {"weights_offset", tt::round_down(pos % per_batch, block_height) * input_element_size_bytes},
                  {"num_rows", local_num_blocks},
-                 {"index_idx", input_offset % num_blocks_per_batch % block_height}});
+                 {"index_idx", pos % per_batch % block_height}});
             if (embeddings_type == EmbeddingsType::PADDED) {
                 AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"pad_token", pad_token.value()}});
             }
