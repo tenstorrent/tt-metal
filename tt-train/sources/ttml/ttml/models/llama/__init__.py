@@ -125,6 +125,8 @@ class LlamaConfig:
         needs the vocab-parallel embedding, and *tp_size* must divide ``num_attention_heads``,
         ``num_key_value_heads`` and ``intermediate_size``. Needs no device: ``__post_init__`` runs it with the open
         mesh's ``"tp"`` size when tensor parallel is on, and ``ttml.models.check_hf`` before a device opens."""
+        if isinstance(tp_size, bool) or not isinstance(tp_size, int) or tp_size < 1:
+            raise ValueError(f"tp_size must be a positive int, got {tp_size!r}")
         if (
             self.weight_tying == WeightTyingType.Enabled
             and self.embedding_placement != EmbeddingPlacement.VocabParallel
