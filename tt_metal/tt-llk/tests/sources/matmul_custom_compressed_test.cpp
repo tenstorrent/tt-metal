@@ -118,7 +118,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 const std::uint32_t in0_tile_words = 4 * in0_face_r_dim;
                 for (std::uint32_t call = 0; call < num_calls; call++)
                 {
-                    _llk_unpack_AB_compressed_custom_mm_(
+                    _llk_unpack_AB_compressed_custom_mm_walks_(
                         L1_ADDRESS(buffer_B[0]) + call * b_words_per_call,
                         L1_ADDRESS(buffer_A[0]) + call * kt_per_call * in0_tile_words,
                         buffer_C[0] + call * meta_bytes_per_call,

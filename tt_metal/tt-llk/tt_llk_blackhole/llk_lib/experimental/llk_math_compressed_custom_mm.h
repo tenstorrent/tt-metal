@@ -87,7 +87,8 @@ inline void _llk_math_compressed_custom_mm_init_()
  *                16 Dense or 8 Default tiles in a 16-bit SyncHalf DEST, twice that in SyncFull, half with fp32.
  * @note Call @ref _llk_math_compressed_custom_mm_init_ first.
  * @note Callers that know the DEST sync mode should also assert @ref custom_mm_fits_dest.
- * @note On the unpack thread, pair with @ref _llk_unpack_AB_compressed_custom_mm_.
+ * @note On the unpack thread, pair with @ref _llk_unpack_AB_compressed_custom_mm_ or
+ *       @ref _llk_unpack_AB_compressed_custom_mm_walks_.
  */
 template <CustomMmDestLayout layout = CustomMmDestLayout::Default>
 inline void _llk_math_compressed_custom_mm_(

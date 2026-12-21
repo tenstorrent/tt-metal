@@ -92,7 +92,7 @@ CUSTOM_MM_MAX_KT_PER_WALK = 255
 
 def face_walk_starts(kt):
     """First k-tile of each SrcB face walk, split as _llk_unpack_AB_custom_mm_run_ and
-    _llk_unpack_AB_compressed_custom_mm_ split kt."""
+    _llk_unpack_AB_compressed_custom_mm_walks_ split kt."""
     num_walks = -(-kt // CUSTOM_MM_MAX_KT_PER_WALK)
     base_kt, long_walks = divmod(kt, num_walks)
     starts, start = [], 0

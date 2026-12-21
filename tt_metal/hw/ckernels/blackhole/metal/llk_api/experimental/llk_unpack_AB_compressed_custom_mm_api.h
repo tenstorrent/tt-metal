@@ -46,6 +46,18 @@ inline void llk_unpack_AB_compressed_custom_mm_init(const std::uint32_t operand0
 }
 
 /**
+ * @brief Get the L1 stride between the activation k-tiles of a compressed custom_mm block, in 16-byte words.
+ *
+ * It is two in0 faces, the stride the SrcB counters step, whatever the CB page size.
+ *
+ * @param in0_id: Operand id of the activations, as get_operand_id() returns it.
+ * @return The stride @ref _llk_unpack_AB_compressed_custom_mm_walks_ takes as tile_size_b.
+ */
+inline std::uint32_t llk_unpack_AB_compressed_custom_mm_in0_tile_size(const std::uint32_t in0_id) {
+    return SCALE_DATUM_SIZE(unpack_src_format[in0_id], 2 * get_operand_face_r_dim(in0_id) * FACE_C_DIM) >> 4;
+}
+
+/**
  * @brief Unpack a kt_dim x ct_dim block of compressed weight tiles into SrcA and activation tiles into SrcB.
  *
  * @param operand0: CB of the activations; its read pointer is the SrcB base. Its k-tiles must be packed back to
@@ -70,10 +82,8 @@ inline void llk_unpack_AB_compressed_custom_mm(
     const std::uint32_t operandB_id = get_operand_id(operand0);
     const std::uint32_t base_address_A = get_local_cb_interface(operandA_id).fifo_rd_ptr - 1;
     const std::uint32_t base_address_B = get_local_cb_interface(operandB_id).fifo_rd_ptr - 1;
-    // The stride the SrcB counters step, two in0 faces; the unpacker places its walks above 255 k-tiles with it
-    const std::uint32_t tile_size_B =
-        SCALE_DATUM_SIZE(unpack_src_format[operandB_id], 2 * get_operand_face_r_dim(operandB_id) * FACE_C_DIM) >> 4;
+    const std::uint32_t tile_size_B = llk_unpack_AB_compressed_custom_mm_in0_tile_size(operandB_id);
 
-    _llk_unpack_AB_compressed_custom_mm_(
+    _llk_unpack_AB_compressed_custom_mm_walks_(
         base_address_A, base_address_B, base_address_meta, tile_size_B, kt_dim, ct_dim);
 }
