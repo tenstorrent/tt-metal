@@ -29,7 +29,7 @@ Tensor prepare_flash_input(
 Tensor update_flash_window(
     const Tensor& record, const Tensor& values, const Tensor& ring, std::optional<Tensor> indices);
 
-// Update the requested slot and stage its BF16 KV or index prefix.
+// Stage paired BF16 KV or index history from 2560 rows and update the selected slot.
 Tensor stage_flash_history(const Tensor& record, const Tensor& values, const Tensor& storage, const Tensor& active);
 
 // Write local attention indices in window order then pair-position order.

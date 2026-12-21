@@ -34,7 +34,7 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("indices").noconvert() = nb::none());
     ttnn::bind_function<"stage_flash_history", "ttnn.experimental.deepseek_prefill.">(
         mod,
-        "Update the requested slot and stage its BF16 KV or index prefix.",
+        "Stage paired BF16 KV or index history from 2560 rows and update the selected slot.",
         &stage_flash_history,
         nb::arg("record").noconvert(),
         nb::arg("values").noconvert(),
