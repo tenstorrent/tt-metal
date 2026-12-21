@@ -25,10 +25,14 @@ And the padded dimensions match the actual dimensions. The tensor of this shape 
 
 Printing the shape would show the actual shape:
 
+.. begin-shape-repr-example
+
 .. code-block:: python
 
     >>> print(ttnn.Shape([16, 32]))
     Shape([16, 32])
+
+.. end-shape-repr-example
 
 .. _ttnn.Layout:
 
