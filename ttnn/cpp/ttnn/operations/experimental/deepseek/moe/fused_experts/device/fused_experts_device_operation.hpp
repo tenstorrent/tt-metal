@@ -56,6 +56,17 @@ inline constexpr uint32_t kDownCoresPerExpert = 2 * kGridY;
 // many experts in a row, every one's gate_up before one gather, then every one's down chained in DEST.
 inline constexpr uint32_t kMaxGroupExperts = 8;
 
+// The parallel path's group count on a grid `grid_x` wide: kParallelExperts 2-column groups when they fit (Blackhole's
+// 12 of 13 columns), else as many as do (Wormhole's 8 columns: 4).
+inline uint32_t fused_experts_parallel_groups(uint32_t grid_x) {
+    return grid_x >= 2u * kParallelExperts ? kParallelExperts : grid_x / 2u;
+}
+
+// Several-row requests fold each down slot's H-slice s on group s % groups: the most slices one folder takes.
+inline uint32_t fused_experts_fold_slices(uint32_t shards_per_core, uint32_t groups) {
+    return (shards_per_core + groups - 1u) / groups;
+}
+
 // ROW_MAJOR + L1 + HEIGHT_SHARDED with a shard spec: the replicated activation row that
 // `all_gather_for_matmul` multicasts onto every matmul core and that `matmul_decode` consumes in
 // place as its "replicated-A" input. Each core of the shard grid holds a full [rows, H] row, so the

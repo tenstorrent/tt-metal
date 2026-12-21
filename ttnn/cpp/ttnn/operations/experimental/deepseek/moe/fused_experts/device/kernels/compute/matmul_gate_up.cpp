@@ -931,42 +931,45 @@ void kernel_main() {
                 // ids) -- so a row's sum is its own shared terms and then its own experts in ascending id, every other
                 // term an exact zero: the same bits whatever the other rows route to.
                 const uint32_t hits = fe_wait_hits(fe_iter);
-                reduce_cb.wait_front(num_expert_groups * kSliceBlock);
-                acc_cb.reserve_back(kOutTilesPerCore);
-                reconfig_full_operand(cb_reduce_id, cb_reduce_id);
-                pack_reconfig_data_format(cb_acc_id);
-                for (uint32_t n = 0; n < kOutTilesPerCore; ++n) {
-                    bool first = true;
-                    auto take = [&](uint32_t tile) {
-                        if (first) {
-                            copy_init(cb_reduce_id);
-                            copy_tile(cb_reduce_id, tile, 0);
-                            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_reduce_id);
-                            first = false;
-                        } else {
-                            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_reduce_id, tile, 0);
-                        }
-                    };
-                    tile_regs_acquire();
-                    for (uint32_t g = 0; g < num_expert_groups; ++g) {
-                        if (g < shared_i_tiles) {
-                            take(g * kSliceBlock + n);
-                        }
-                    }
-                    for (uint32_t j = 0; j < FE_GROUP_EXPERTS; ++j) {
+                // more H-slices than groups: this core folds slices expert_group, + groups, ..., one after another
+                for (uint32_t sl = expert_group; sl < shards_per_core; sl += num_expert_groups) {
+                    reduce_cb.wait_front(num_expert_groups * kSliceBlock);
+                    acc_cb.reserve_back(kOutTilesPerCore);
+                    reconfig_full_operand(cb_reduce_id, cb_reduce_id);
+                    pack_reconfig_data_format(cb_acc_id);
+                    for (uint32_t n = 0; n < kOutTilesPerCore; ++n) {
+                        bool first = true;
+                        auto take = [&](uint32_t tile) {
+                            if (first) {
+                                copy_init(cb_reduce_id);
+                                copy_tile(cb_reduce_id, tile, 0);
+                                add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_reduce_id);
+                                first = false;
+                            } else {
+                                add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_reduce_id, tile, 0);
+                            }
+                        };
+                        tile_regs_acquire();
                         for (uint32_t g = 0; g < num_expert_groups; ++g) {
-                            if (j < fe_group_hits(hits, g, num_expert_groups)) {
-                                take(g * kSliceBlock + (1u + j) * kOutTilesPerCore + n);
+                            if (g < shared_i_tiles) {
+                                take(g * kSliceBlock + n);
                             }
                         }
+                        for (uint32_t j = 0; j < FE_GROUP_EXPERTS; ++j) {
+                            for (uint32_t g = 0; g < num_expert_groups; ++g) {
+                                if (j < fe_group_hits(hits, g, num_expert_groups)) {
+                                    take(g * kSliceBlock + (1u + j) * kOutTilesPerCore + n);
+                                }
+                            }
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_tile(0, cb_acc_id);
+                        tile_regs_release();
                     }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_tile(0, cb_acc_id);
-                    tile_regs_release();
+                    acc_cb.push_back(kOutTilesPerCore);
+                    reduce_cb.pop_front(num_expert_groups * kSliceBlock);
                 }
-                acc_cb.push_back(kOutTilesPerCore);
-                reduce_cb.pop_front(num_expert_groups * kSliceBlock);
             }
 #else
             if (is_root) {

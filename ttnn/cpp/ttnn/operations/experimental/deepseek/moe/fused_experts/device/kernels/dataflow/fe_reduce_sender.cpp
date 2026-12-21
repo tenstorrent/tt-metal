@@ -72,8 +72,12 @@ constexpr uint32_t block_rows = get_compile_time_arg_val(11);
 constexpr uint32_t row_chunk_bytes = 32;
 constexpr uint32_t one_row_sub_bytes = sub_bytes / block_rows;
 constexpr uint32_t kMaxExchangeRoutes = 4;
-// The partials' header ring: with the exchange's kMaxExchangeRoutes, within a RISC's 12 pool headers.
-constexpr uint32_t kSendHeaders = 6;
+// The partials' header ring: with the exchange's kMaxExchangeRoutes, within a RISC's pool headers (12 on Blackhole,
+// 8 on Wormhole: 6 and 4).
+constexpr uint32_t kPoolHeadersPerRisc = NUM_PACKET_HEADERS / MaxDMProcessorsPerCoreType;
+static_assert(kPoolHeadersPerRisc > kMaxExchangeRoutes, "no packet headers left for the partials' sends");
+constexpr uint32_t kSendHeaders =
+    kPoolHeadersPerRisc - kMaxExchangeRoutes < 6u ? kPoolHeadersPerRisc - kMaxExchangeRoutes : 6u;
 constexpr uint32_t kStopBit = 0x80000000u;
 
 void kernel_main() {

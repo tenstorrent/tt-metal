@@ -550,7 +550,9 @@ void kernel_main() {
                         {.offset_bytes = s * kSliceBytes},
                         {.noc_x = get_arg_val<uint32_t>(kAggArg + 4u + 2u * s),
                          .noc_y = get_arg_val<uint32_t>(kAggArg + 5u + 2u * s),
-                         .addr = reduce_base + expert_group * kSliceBytes});
+                         // slice s's folder (group s % groups) holds a block per group for each slice it folds
+                         .addr =
+                             reduce_base + ((s / num_expert_groups) * num_expert_groups + expert_group) * kSliceBytes});
                 }
                 noc.async_write_barrier();
                 for (uint32_t s = 0; s < shards_per_core; ++s) {
@@ -562,10 +564,11 @@ void kernel_main() {
                 }
                 cb_down_out.pop_front(shards_per_core * kSliceBlock);
             }
-            if (expert_group < shards_per_core) {
-                // This core folds H-slice expert_group of its down slot: the sum goes to its columns of the slot's
-                // place in the link sender's staging. The halves stay a block's apart; a one-row partial's slots are
-                // one-row ones from the half's start (what the senders send, fe_reduce_sender.cpp).
+            // This core folds H-slices expert_group, expert_group + groups, ... of its down slot (more slices than
+            // groups: several): each sum goes to its columns of the slot's place in the link sender's staging. The
+            // halves stay a block's apart; a one-row partial's slots are one-row ones from the half's start (what the
+            // senders send, fe_reduce_sender.cpp).
+            for (uint32_t s = expert_group; s < shards_per_core; s += num_expert_groups) {
                 const uint32_t core_bytes = shards_per_core * kOutTiles * out_tile_bytes;
                 constexpr uint32_t half_bytes = ar_staging_slots * shards_per_core * kOutTiles * out_tile_bytes_ct;
                 CircularBuffer cb_fold(cb_acc_id);
@@ -578,7 +581,7 @@ void kernel_main() {
                     {.noc_x = ar_sender_noc_x,
                      .noc_y = ar_sender_noc_y,
                      .addr = ar_scratch_addr + (iter & 1u) * half_bytes + ar_staging_slot * core_bytes +
-                             expert_group * kOutTiles * out_tile_bytes});
+                             s * kOutTiles * out_tile_bytes});
                 noc.async_write_barrier();
                 Semaphore<>(sem_ar_ready_id).up(noc, ar_sender_noc_x, ar_sender_noc_y, 1);
                 cb_fold.pop_front(kOutTiles);

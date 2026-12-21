@@ -660,13 +660,16 @@ void FusedExpertsDeviceOperation::validate_on_program_cache_miss(
                 mem.shard_spec()->shape == ar_shard_shape,
             "fused_experts: all_reduce needs the L1 WIDTH_SHARDED [1, H/16] output on (0,0)-(1,7), COL_MAJOR, got {}",
             mem);
-        // The 6-expert path (num_experts == 6 on a >= 12-wide grid) is the only one with that output.
+        // The parallel path (one expert per 2-column group, or several for the persistent op's rows) is the only one
+        // with that output: 6 groups on a >= 12-wide grid, 4 on Wormhole's 8.
+        const uint32_t groups = fused_experts_parallel_groups(grid.x);
         TT_FATAL(
-            (attributes.num_experts == kParallelExperts ||
-             (attributes.persistent.has_value() && attributes.num_experts == kParallelExperts * batch)) &&
-                grid.x >= 12,
-            "fused_experts: all_reduce needs the 6-expert path (num_experts {} on a {}-wide grid)",
+            groups >= 2u && (attributes.num_experts == groups ||
+                             (attributes.persistent.has_value() && attributes.num_experts % groups == 0 &&
+                              attributes.num_experts / groups <= kMaxGroupExperts)),
+            "fused_experts: all_reduce needs the parallel path (num_experts {} over the {} groups of a {}-wide grid)",
             attributes.num_experts,
+            groups,
             grid.x);
     }
 

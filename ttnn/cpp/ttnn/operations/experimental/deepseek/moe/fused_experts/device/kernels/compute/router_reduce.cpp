@@ -45,8 +45,13 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_parts_id, cb_rbias_id, cb_rout_id);
 
     // score = sqrt(softplus(logit)) in DEST 0, then ranking = score + bias in DEST 1, over `iterations` face rows.
+    // FE_ROUTER_SIGMOID: score = sigmoid(logit), the whole tile (the rows past the request's are never read).
     auto scores = [&](auto iterations) {
         constexpr int kIterations = decltype(iterations)::value;
+#if defined(FE_ROUTER_SIGMOID)
+        sigmoid_tile_init();
+        sigmoid_tile(0);
+#else
         softplus_tile_init();
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
@@ -66,6 +71,7 @@ void kernel_main() {
             (APPROX, kIterations, DST_ACCUM_MODE, false),
             0,
             VectorMode::R));
+#endif
         add_binary_tile_init();
         MATH((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
@@ -99,14 +105,31 @@ void kernel_main() {
         // The parts (SrcA for the copy, SrcB for the adds) and the bias change tile shape with the request's rows.
         reconfig_full_operand(cb_parts, cb_parts);
 #endif
+#if defined(FE_ROUTER_FP32_OUT)
+        // fp32 partials, unpacked straight to DEST (UnpackToDestFp32) and added on the SFPU: exact fp32 sums (the
+        // FPU's adds would take them through SrcA/SrcB as tf32). SrcA last unpacked the bf16 bias: reconfigure.
+        reconfig_data_format_srca(cb_parts);
+        copy_init(cb_parts);
+        copy_tile(cb_parts, 0, 0);
+        for (uint32_t p = 1; p < num_parts; ++p) {
+            copy_init(cb_parts);
+            copy_tile(cb_parts, p, 1);
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 0);
+        }
+#else
         copy_init(cb_parts);
         copy_tile(cb_parts, 0, 0);
         add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_parts);
         for (uint32_t p = 1; p < num_parts; ++p) {
             add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_parts, p, 0);
         }
+#endif
 #if defined(FE_NATIVE_ONE_ROW)
         reconfig_full_operand_srca(cb_rbias);
+#elif defined(FE_ROUTER_FP32_OUT)
+        // The bias is bf16, the partials before it fp32.
+        reconfig_data_format_srca(cb_rbias);
 #endif
         copy_init(cb_rbias);
         // Several rows: the reader built this chip's bias tile at 0 (every row the same biases); one row's bias row is
