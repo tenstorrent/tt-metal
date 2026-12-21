@@ -191,7 +191,7 @@ class Checkpoints:
         """The trainer's ``checkpoint_saver``: write ``<output_dir>/ckpt-step-<N>`` for its current step; returns it."""
         from ttml.formats import hf
         from ttml.formats.peft import export_peft
-        from ttml.trainers.dcp_checkpointing import tt_metal_version
+        from ttml.trainers.utils.dcp_checkpointing import tt_metal_version
 
         settings, built = self.settings, self.built
         step = int(trainer.step)
