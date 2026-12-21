@@ -12,7 +12,7 @@ from models.common.utility_functions import is_blackhole
 from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 
 from ....pipelines.events import profiler_event_callback
-from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline, Flux1PipelineConfig
+from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline
 from ....utils.test import REQ_EXACT, preset_row
 from ...dataset_eval.clip_encoder import CLIPEncoder
 
@@ -99,13 +99,13 @@ def test_flux1_pipeline_performance_speed(
     logger.info(f"  Guidance scale: {guidance_scale}")
     logger.info(f"  Inference steps: {num_inference_steps}")
 
-    config = Flux1PipelineConfig.default(
-        **pipeline_config,
+    pipeline = Flux1Pipeline.create_pipeline(
+        mesh_device=mesh_device,
         width=image_w,
         height=image_h,
         checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
+        pipeline_config=pipeline_config,
     )
-    pipeline = Flux1Pipeline(device=mesh_device, config=config)
 
     # Warmup runs
     for i in range(2):
@@ -172,12 +172,12 @@ def test_flux1_pipeline_performance_speed(
             all_denoising_steps.append(benchmark_profiler.get_duration(f"denoising_step_{j}", i))
 
     # Report results
-    sp_factor = config.dit_parallel_config.sequence_parallel.factor
-    tp_factor = config.dit_parallel_config.tensor_parallel.factor
-    encoder_tp_factor = config.encoder_parallel_config.tensor_parallel.factor
-    vae_tp_factor = config.vae_parallel_config.tensor_parallel.factor
-    topology = config.topology
-    num_links = config.num_links
+    sp_factor = pipeline_config["sp"][0]
+    tp_factor = pipeline_config["tp"][0]
+    encoder_tp_factor = pipeline_config["encoder_tp"][0]
+    vae_tp_factor = pipeline_config["vae_tp"][0]
+    topology = pipeline_config["topology"]
+    num_links = pipeline_config["num_links"]
 
     print("\n" + "=" * 80)
     print(f"FLUX.1 {model_variant.upper()} PIPELINE PERFORMANCE RESULTS")
@@ -384,14 +384,12 @@ def test_flux1_pipeline_performance_accuracy(
     is_ci_env,
     galaxy_type,
 ) -> None:
-    pipeline = Flux1Pipeline(
-        device=mesh_device,
-        config=Flux1PipelineConfig.default(
-            **pipeline_config,
-            width=image_w,
-            height=image_h,
-            checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
-        ),
+    pipeline = Flux1Pipeline.create_pipeline(
+        mesh_device=mesh_device,
+        width=image_w,
+        height=image_h,
+        checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
+        pipeline_config=pipeline_config,
     )
 
     # Warmup runs
@@ -451,14 +449,12 @@ def test_flux1_pipeline_performance_determinism(
     is_ci_env,
     galaxy_type,
 ) -> None:
-    pipeline = Flux1Pipeline(
-        device=mesh_device,
-        config=Flux1PipelineConfig.default(
-            **pipeline_config,
-            width=image_w,
-            height=image_h,
-            checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
-        ),
+    pipeline = Flux1Pipeline.create_pipeline(
+        mesh_device=mesh_device,
+        width=image_w,
+        height=image_h,
+        checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
+        pipeline_config=pipeline_config,
     )
 
     import numpy as np

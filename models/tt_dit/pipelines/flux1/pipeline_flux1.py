@@ -155,6 +155,9 @@ class Flux1Pipeline(PipelineAPIMixin):
         cls,
         *,
         mesh_device: ttnn.MeshDevice,
+        enable_t5_text_encoder: bool = True,
+        use_torch_t5_text_encoder: bool = False,
+        use_torch_clip_text_encoder: bool = False,
         width: int = 1024,
         height: int = 1024,
         cfg_enabled: bool = False,
@@ -165,6 +168,9 @@ class Flux1Pipeline(PipelineAPIMixin):
             pipeline_config = cls.get_pipeline_config(mesh_device.shape)
         config = Flux1PipelineConfig.default(
             **pipeline_config,
+            enable_t5_text_encoder=enable_t5_text_encoder,
+            use_torch_t5_text_encoder=use_torch_t5_text_encoder,
+            use_torch_clip_text_encoder=use_torch_clip_text_encoder,
             width=width,
             height=height,
             cfg_enabled=cfg_enabled,
