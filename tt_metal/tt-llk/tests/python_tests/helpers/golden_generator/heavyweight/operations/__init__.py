@@ -47,6 +47,7 @@ from .pipelines.sfpu import (
     SfpuOp,
     Square,
     Typecast,
+    Where,
 )
 from .specs import (
     OP_SPECS,
@@ -105,5 +106,6 @@ __all__ = [
     "StageRecord",
     "Step",
     "Typecast",
+    "Where",
     "get_golden",
 ]

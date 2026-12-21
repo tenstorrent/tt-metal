@@ -48,6 +48,7 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks.units.sfpu import
     MadMod1,
     Mod0,
     RoundingMode,
+    SetccMod1,
     SfpuReg,
     StochRndMod1,
 )
@@ -1538,6 +1539,43 @@ def test_sfpaddi_and_sfpmuli_take_a_bf16_immediate():
     vu.lreg[1] = -0.5
     vu.sfpmuli(0x0000, 1)
     assert torch.signbit(vu.lreg[1][0, 0])
+
+
+@pytest.mark.parametrize(
+    "imm12, mod1, expected",
+    [
+        (0, SetccMod1.LREG_NE0, [False, True, True, True]),
+        (0x800, SetccMod1.LREG_NE0, [False, False, True, True]),
+        (0, SetccMod1.LREG_EQ0, [True, False, False, False]),
+        (0, SetccMod1.LREG_LT0, [False, True, True, False]),
+        (0, SetccMod1.LREG_GTE0, [True, False, False, True]),
+        (1, SetccMod1.IMM_BIT0, [True, True, True, True]),
+        (0, SetccMod1.CLEAR, [False, False, False, False]),
+    ],
+)
+def test_sfpsetcc_compares_the_32_bit_word_with_zero(imm12, mod1, expected):
+    """0.0, -0.0, -2**31 and 3. The word of -0.0 is not zero unless bit 11 of
+    the immediate says so, and its sign bit is set."""
+    _, vu = _vector_unit(passes=4)
+    vu.sfpencc(3, EnccMod1.EI | EnccMod1.RI)
+    vu.lreg[0] = torch.tensor([0.0, -0.0, -(2.0**31), 3.0]).reshape(4, 1)
+    vu.sfpsetcc(imm12, 0, mod1)
+    assert vu.lane_flags[:, 0].tolist() == expected
+
+
+def test_sfpsetcc_clears_the_flags_of_lanes_that_ignore_them():
+    _, vu = _vector_unit()
+    vu.lreg[0] = 3.0
+    vu.sfpsetcc(0, 0, SetccMod1.LREG_NE0)
+    assert not vu.lane_flags.any()
+
+
+def test_dst_reads_and_writes_a_tile_at_a_row():
+    dst = QUASAR.sfpu_dst()
+    tile = torch.arange(64, dtype=torch.float32)
+    dst.write_values(tile, DataFormat.Float32, row=8)
+    assert not dst.values[:8].any()
+    assert torch.equal(dst.read_values(DataFormat.Float32, 64, row=8), tile)
 
 
 @pytest.mark.parametrize(

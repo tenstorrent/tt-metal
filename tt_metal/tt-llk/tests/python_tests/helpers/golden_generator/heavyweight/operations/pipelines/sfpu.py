@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Callable, ClassVar, Optional, Sequence, Tuple,
 
 import torch
 from helpers.format_config import DataFormat
-from helpers.llk_params import MathOperation, format_dict
+from helpers.llk_params import MathOperation, VectorMode, format_dict
 from helpers.tile_constants import MAX_FACE_R_DIM
 
 from ...data_transfer_blocks.data_transfer_blocks import (
@@ -39,6 +39,7 @@ from ...data_transfer_blocks.units.sfpu import (
     MovMod1,
     NonlinearMod1,
     RoundingMode,
+    SetccMod1,
     SfpuReg,
     SrcSBank,
     StochRndMod1,
@@ -799,12 +800,114 @@ class Add:
         return _simplified_store(total, srcs_format)
 
 
-#: An op `SfpuGolden` runs on each tile in Dest.
-SfpuOp = Union[Typecast, Fill, Square, BinopWithScalar, Add]
+#: The faces each vector mode has ``_llk_math_eltwise_sfpu_replay_faces_`` walk.
+_VECTOR_MODE_FACES = {
+    VectorMode.None_: (0,),
+    VectorMode.R: (0, 1),
+    VectorMode.C: (0, 2),
+    VectorMode.RC: (0, 1, 2, 3),
+}
 
-#: The ops `SfpuGolden` runs on SrcS, and the ones it runs on Dest.
+# Dest rows between tiles, by get_dest_tile_size_log2 of a 32x32 tile.
+_DEST_TILE_ROWS = 64
+
+
+@dataclass(frozen=True)
+class Where:
+    """``calculate_where``: out = in1 where in0 is not zero, else in2, over
+    the faces `vector_mode` selects.
+
+    The operands sit in Dest tiles 0, 1 and 2, and the result goes to
+    `out_tile`. Faces outside `vector_mode` keep what that tile held, an
+    operand or, past them, the zeros of a cleared Dest. The condition is
+    tested as a 32-bit integer, so a -0.0 takes in1.
+    """
+
+    vector_mode: VectorMode = VectorMode.RC
+    out_tile: int = 0
+
+    inputs: ClassVar[int] = 3
+
+    def __post_init__(self) -> None:
+        if self.vector_mode not in _VECTOR_MODE_FACES:
+            raise ValueError(f"where in {self.vector_mode} is not modelled")
+        if self.out_tile < 0:
+            raise ValueError(f"out_tile must not be negative, got {self.out_tile}")
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        operands: Sequence[torch.Tensor],
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """The out tile, once where has run on Dest tiles holding `operands`
+        in `dest_format`."""
+        if dest_format not in _FLOAT_FORMATS | {DataFormat.Int32}:
+            raise ValueError(f"where on a {dest_format} Dest is not modelled")
+        if geometry.face_r_dim != MAX_FACE_R_DIM or geometry.num_faces != 4:
+            raise ValueError(
+                f"where is modelled on 32x32 tiles, got {geometry.num_faces} faces "
+                f"of {geometry.face_r_dim} rows"
+            )
+        if model == SfpuModel.Simplified:
+            return self._simplified(operands, dest_format)
+        dst = blocks.sfpu_dst()
+        for tile, values in enumerate(operands):
+            dst.write_values(values, dest_format, row=tile * _DEST_TILE_ROWS)
+        faces = _VECTOR_MODE_FACES[self.vector_mode]
+        step = torch.arange(_PASSES_PER_FACE) * _SFP_ROWS
+        rows = torch.cat([face * MAX_FACE_R_DIM + step for face in faces])
+        vu = blocks.sfpu_vector_unit(dst, rows.numel())
+        harness_boot(vu)
+
+        def addr(tile: int) -> torch.Tensor:
+            return tile * _DEST_TILE_ROWS + rows
+
+        mode = Mod0.INT32 if dest_format == DataFormat.Int32 else Mod0.SRCB
+        # The false operand loads first, as SFPLOAD follows the lane flags.
+        vu.sfpload(_L1, mode, addr(2))
+        vu.sfpload(_L0, mode, addr(0))
+        vu.sfpsetcc(0, _L0, SetccMod1.LREG_NE0)
+        vu.sfpload(_L1, mode, addr(1))
+        vu.sfpencc(0, EnccMod1(0))
+        vu.sfpstore(_L1, mode, addr(self.out_tile))
+        return dst.read_values(
+            dest_format, operands[0].numel(), row=self.out_tile * _DEST_TILE_ROWS
+        )
+
+    def _simplified(
+        self, operands: Sequence[torch.Tensor], dest_format: DataFormat
+    ) -> torch.Tensor:
+        """The select in torch, with a float below the normal range stored as
+        a zero of its sign."""
+        cond, true_val, false_val = (x.to(torch.float64) for x in operands)
+        taken = (cond != 0) | torch.signbit(cond)
+        selected = torch.where(taken, true_val, false_val)
+        if dest_format != DataFormat.Int32:
+            selected = torch.where(selected.abs() < 2.0**-126, selected * 0.0, selected)
+        if self.out_tile < len(operands):
+            out = operands[self.out_tile].to(torch.float64)
+        else:
+            out = torch.zeros_like(cond)
+        face = torch.arange(cond.numel()) // (MAX_FACE_R_DIM * MAX_FACE_R_DIM)
+        processed = torch.isin(face, torch.tensor(_VECTOR_MODE_FACES[self.vector_mode]))
+        result = torch.where(processed, selected, out)
+        if dest_format == DataFormat.Int32:
+            # Every datum is one Dest already held, -2**31 included.
+            return result.to(torch.int32)
+        return _simplified_store(result, dest_format)
+
+
+#: An op `SfpuGolden` runs on each tile in Dest.
+SfpuOp = Union[Typecast, Fill, Square, BinopWithScalar, Where, Add]
+
+#: The ops `SfpuGolden` runs on SrcS, the ones it runs on one Dest tile, and
+#: the ones that read several Dest tiles.
 _SRCS_OPS = (Square, Add)
 _DEST_OPS = (Typecast, Fill, Square, BinopWithScalar)
+_MULTI_DEST_OPS = (Where,)
 
 
 class SfpuGolden(Golden):
@@ -830,7 +933,7 @@ class SfpuGolden(Golden):
         and which False reaches through SrcA and a MOV, as the kernel's A2D
         datacopy does."""
         super().__init__(arch, blocks)
-        modelled = _SRCS_OPS if unpack_to_srcs else _DEST_OPS
+        modelled = _SRCS_OPS if unpack_to_srcs else _DEST_OPS + _MULTI_DEST_OPS
         if not isinstance(op, modelled):
             where = "SrcS" if unpack_to_srcs else "Dest"
             raise ValueError(f"{type(op).__name__} on {where} is not modelled")
@@ -859,26 +962,61 @@ class SfpuGolden(Golden):
     def build_chain(self, cfg: OpConfig) -> Chain:
         if self.unpack_to_srcs:
             return self._srcs_chain(cfg)
+        if isinstance(self.op, _MULTI_DEST_OPS):
+            return self._multi_dest_chain(cfg)
         # The packer reads what the op leaves in Dest.
         pack_cfg = replace(cfg, dest_format=self.op.dest_format_after(cfg.dest_format))
         chain = Chain()
         for tile in range(cfg.output_tiles):
-            if self.unpack_to_dest:
-                chain.then(self.l1_to_dest(cfg, source=In(0, tile), into=Dest(tile)))
-            else:
-                chain.then(self.l1_to_srcA(cfg, source=In(0, tile)))
-                chain.then(
-                    self.src_to_dest(
-                        cfg,
-                        lambda regs: regs[Reg.SRC_A],
-                        into=Dest(tile),
-                        mov=True,
-                        name="datacopy",
-                    )
-                )
+            self._copy_to_dest(chain, cfg, In(0, tile), Dest(tile))
             if self.op.runs_on_sfpu:
                 chain.then(self.sfpu_on_dest(cfg, Dest(tile)))
             chain.then(self.dest_to_l1(pack_cfg, into=Out(tile), source=Dest(tile)))
+        return chain
+
+    def _copy_to_dest(
+        self, chain: Chain, cfg: OpConfig, source: In, into: Dest
+    ) -> None:
+        """The tile `source` into Dest, unpacked straight to it, or through
+        SrcA and the A2D datacopy."""
+        if self.unpack_to_dest:
+            chain.then(
+                self.l1_to_dest(cfg, source=source, into=into, index=source.operand)
+            )
+            return
+        chain.then(self.l1_to_srcA(cfg, source=source, index=source.operand))
+        chain.then(
+            self.src_to_dest(
+                cfg,
+                lambda regs: regs[Reg.SRC_A],
+                into=into,
+                mov=True,
+                name="datacopy",
+            )
+        )
+
+    def _multi_dest_chain(self, cfg: OpConfig) -> Chain:
+        """Per output tile, operand k copied to Dest tile k, the op, and the
+        pack of its out tile."""
+        operands = tuple(Dest(k) for k in range(self.op.inputs))
+        out = Dest(self.op.out_tile)
+
+        def run(regs: Registers) -> None:
+            regs[out] = self.op.apply(
+                self.blocks,
+                [regs[slot] for slot in operands],
+                cfg.dest_format,
+                cfg.geometry,
+                cfg.sfpu_model,
+            )
+
+        name = f"{type(self.op).__name__.lower()}({out})"
+        chain = Chain()
+        for tile in range(cfg.output_tiles):
+            for k, slot in enumerate(operands):
+                self._copy_to_dest(chain, cfg, In(k, tile), slot)
+            chain.then(Step(name, run, reads=operands, writes=(out,)))
+            chain.then(self.dest_to_l1(cfg, into=Out(tile), source=out))
         return chain
 
     def sfpu_on_dest(self, cfg: OpConfig, slot: Slot) -> Step:
@@ -946,5 +1084,6 @@ __all__ = [
     "SfpuOp",
     "Square",
     "Typecast",
+    "Where",
     "harness_boot",
 ]

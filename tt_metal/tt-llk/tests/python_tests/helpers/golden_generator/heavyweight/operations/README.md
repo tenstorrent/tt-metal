@@ -38,7 +38,7 @@ that runs them.
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
-| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on Dest, and `Square` and `Add` on SrcS |
+| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Where` on three, and `Square` and `Add` on SrcS |
 
 Layering, each knowing strictly less about the hardware than the one below:
 
@@ -320,6 +320,8 @@ otherwise, as SrcS lays an MX buffer out in slices.
 | `layout` | An instance of the op's `LAYOUT`, for example `MatmulLayout(rt_dim=2, kt_dim=4)`. Defaults to `LAYOUT()`. Another op's layout class is a `TypeError`. |
 | `pack` | A `PackEffects`. Defaults to none. |
 | `l1_acc_onto` | What the output buffer holds before the run, staged into the `Out` slots for `PackEffects(l1_acc=Yes)`. Given without it, or missing with it, is a `ValueError`. A kernel that packs several blocks onto the same tiles is one run per block, each onto the last one's result. |
+| `sfpu_model` | How an SFPU op runs. See `SfpuGolden`. |
+| `twos_complement` | Integers sit in L1 as two's complement words, as `StimuliConfig(twos_complement=True)` stages them, rather than as sign-magnitude. An integer that lands in a Dest of its own format is then a raw word, -2³¹ included. |
 
 > Do **not** pre-quantize stimuli to the output lattice. The stimuli and the
 > golden go through the same packer, so they land on the same lattice by
@@ -793,6 +795,27 @@ a template argument, and the compiler folds it into an immediate:
 
 `Granular` refuses a scalar that is not a BF16 or a 12-bit immediate, since the
 kernel would then load it into an LReg, and `Simplified` takes any.
+
+`Where(vector_mode, out_tile)` runs `calculate_where`, which reads three Dest
+tiles. Per output tile, operand k is copied into Dest tile k (the condition,
+the true and the false value), the op writes Dest tile `out_tile`, and that
+tile is packed. For each pair of rows of the faces `vector_mode` selects:
+
+| Step | Instruction |
+|---|---|
+| 1 | SFPLOAD of the false value into LReg[1] |
+| 2 | SFPLOAD of the condition into LReg[0] |
+| 3 | SFPSETCC, so lanes whose condition is not zero stay enabled |
+| 4 | SFPLOAD of the true value into LReg[1], in the enabled lanes only |
+| 5 | SFPENCC, which enables every lane again |
+| 6 | SFPSTORE of LReg[1] into the out tile |
+
+The loads and stores use mode SRCB, or INT32 for an Int32 Dest. The condition
+is a 32-bit word, so a -0.0 takes the true value, and so does -2³¹. Faces
+outside `vector_mode` keep what the out tile held: the operand it overwrites,
+or, past the operands, the zeros of a cleared Dest. Only 32x32 tiles are
+modelled, as the kernel's Dest tile stride is fixed. Run the Int32 test with
+`twos_complement=True`, as it stages raw words.
 
 ### On SrcS
 

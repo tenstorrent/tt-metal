@@ -115,6 +115,17 @@ class GtMod1(IntFlag):
     SET_VD = 8
 
 
+class SetccMod1(IntEnum):
+    """The comparison an SFPSETCC writes to the lane flags."""
+
+    LREG_LT0 = 0
+    IMM_BIT0 = 1
+    LREG_NE0 = 2
+    LREG_GTE0 = 4
+    LREG_EQ0 = 6
+    CLEAR = 8
+
+
 class MovMod1(IntFlag):
     """SFPMOV's modifiers."""
 
@@ -317,19 +328,23 @@ class Dst:
             )
         return torch.arange(count // cls.COLUMNS)
 
-    def write_values(self, values: torch.Tensor, dest_format: DataFormat) -> None:
-        """Lay a tile of Dest values holding `dest_format` from row 0."""
+    def write_values(
+        self, values: torch.Tensor, dest_format: DataFormat, row: int = 0
+    ) -> None:
+        """Lay a tile of Dest values holding `dest_format` from `row`."""
         flat = values.reshape(-1)
-        rows = self._rows(flat.numel())
+        rows = row + self._rows(flat.numel())
         self.values[rows] = flat.to(torch.float64).reshape(-1, self.COLUMNS)
         self.format = dest_format
 
-    def read_values(self, dest_format: DataFormat, count: int) -> torch.Tensor:
-        """The first `count` datums from row 0, as Dest values of `dest_format`,
-        which has to be the format the last store left."""
+    def read_values(
+        self, dest_format: DataFormat, count: int, row: int = 0
+    ) -> torch.Tensor:
+        """`count` datums from `row`, as Dest values of `dest_format`, which
+        has to be the format the last store left."""
         if dest_format != self.format:
             raise ValueError(f"Dest holds {self.format}, not {dest_format}")
-        flat = self.values[self._rows(count)].reshape(-1)
+        flat = self.values[row + self._rows(count)].reshape(-1)
         return _as_format(flat, dest_format)
 
 
@@ -586,6 +601,30 @@ class VectorUnit:
         if mod1 == MovMod1.ALL_LANES_ENABLED:
             lanes = torch.ones_like(lanes)
         self._write(vd, value, lanes)
+
+    def sfpsetcc(self, imm12: int, vc: int, mod1: SetccMod1) -> None:
+        """SFPSETCC, in Quasar's form: the lane flags from LReg[VC] compared
+        with 0 as a 32-bit integer, so a -0.0 is not zero unless bit 11 of
+        `imm12` says so. Lanes that do not follow their flags clear them."""
+        mod1 = SetccMod1(mod1)
+        c = self.lreg[vc]
+        negative = torch.signbit(c)
+        is_zero = c == 0
+        if not imm12 & 0x800:
+            is_zero = is_zero & ~negative
+        if mod1 == SetccMod1.CLEAR:
+            flags = torch.zeros_like(is_zero)
+        elif mod1 == SetccMod1.IMM_BIT0:
+            flags = torch.full_like(is_zero, bool(imm12 & 1))
+        else:
+            flags = {
+                SetccMod1.LREG_LT0: negative,
+                SetccMod1.LREG_NE0: ~is_zero,
+                SetccMod1.LREG_GTE0: ~negative,
+                SetccMod1.LREG_EQ0: is_zero,
+            }[mod1]
+        flags = flags & self.use_lane_flags
+        self.lane_flags = torch.where(self.lane_enabled(), flags, self.lane_flags)
 
     def sfpabs(self, vc: int, vd: int, mod1: AbsMod1) -> None:
         """SFPABS. The integer form saturates -2**31 to 2**31 - 1."""
