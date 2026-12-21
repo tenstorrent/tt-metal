@@ -319,7 +319,15 @@ static_assert(L1CommandBlockLayout::base_addr % NOC_ALIGNMENT == 0);
 // Kernel -> host channel in host memory, one per attached client. The kernel writes both words together, so the host
 // reads them without a PCIe round trip.
 struct ControlPage {
-    alignas(NOC_ALIGNMENT) uint32_t done_count;  // bumped per completed command
+    // Commands completed (a batch counts once). A command counts when:
+    // - CMD_SINGLE, CMD_BATCH: every write has acked, so its data is visible at the destination. A CMD_LOCAL entry:
+    //   the DMA engine reports its writes complete.
+    // - CMD_STREAM with blocks: every write has left the NIU and every credit atomic has acked. Each receiver's credit
+    //   follows its data on the same static VC, so its data is visible.
+    // - CMD_STREAM with no blocks: its credit atomics have acked. DRAIN: every receiver has acked all it was sent.
+    //   WAIT_SIG: the signal word reached the wait value and its forward write was issued.
+    // A detaching client's writes are dropped; its commands still count.
+    alignas(NOC_ALIGNMENT) uint32_t done_count;
     uint32_t heartbeat;  // ServiceHeader::heartbeat, at least every CONTROL_PAGE_HEARTBEAT_TICKS
 };
 static_assert(offsetof(ControlPage, heartbeat) == offsetof(ControlPage, done_count) + sizeof(uint32_t));

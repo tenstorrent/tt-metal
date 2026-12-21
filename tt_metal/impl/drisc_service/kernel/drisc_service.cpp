@@ -1509,9 +1509,8 @@ __attribute__((noinline, optimize("Os"))) static bool issue_stream_write_noc1(Tr
 }
 
 // Issues writes for reading transactions in ring order up to the first whose read has not landed, then publishes the
-// done_count of each client in done_changed. A done_count is published after its retired writes acked, so a visible
-// done_count implies visible data. A detaching client's NoC writes are dropped: its host memory may already be
-// unpinned.
+// done_count of each client in done_changed (what a done_count guarantees: abi::ControlPage). A detaching client's NoC
+// writes are dropped: its host memory may already be unpinned.
 FORCE_INLINE void issue_writes(
     TransactionRing& txn_ring, const BounceArena& bounce_arena, DmaInFlight& dma, uint32_t done_changed) {
     uint32_t hw_dma_reads = ~0u;

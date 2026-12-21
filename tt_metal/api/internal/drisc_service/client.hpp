@@ -153,7 +153,7 @@ public:
     uint32_t in_flight() const;
 
     // Commands the kernel has completed (a batch counts once), from the control page in host memory. 32-bit, so it
-    // wraps.
+    // wraps. When a command counts as completed: abi::ControlPage::done_count.
     uint32_t done_count() const;
 
     // Commands completed so far (a batch counts once). 64-bit, so it does not wrap.
