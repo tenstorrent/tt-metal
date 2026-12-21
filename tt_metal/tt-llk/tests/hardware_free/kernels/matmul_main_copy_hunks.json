@@ -190,6 +190,14 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the same for the unpack init (MOP config with reuse_dir and stream_z, which records the direction) and call (held_a). The compute API's unpack call keeps per-row addresses and no Auto TTSync."
     },
     {
+     "original_first_line": "    }",
+     "copy_first_line": "",
+     "original_lines": 72,
+     "copy_lines": 0,
+     "sha256": "e7c847b2bbdb65af",
+     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row unpack: two held tiles go to the two banks of their source, then the streamed tiles are unpacked once for both; an odd held dimension ends on one held tile. The in0 face-by-face flag (unpB_partial_face) is read by the two-row assert that requires whole faces."
+    },
+    {
      "original_first_line": "        TT_MOP(0, (reuse_a ? ct_dim : rt_dim) - 1, unp_cfg_context == 0 ? 0 : context_1_zmask); // Run the MOP",
      "copy_first_line": "        TT_MOP(0, (reuse_a ? ct_dim : rt_dim) - 1, unp_cfg_context == 0 ? 0 : 0xff); // Run the MOP",
      "original_lines": 9,
@@ -313,7 +321,7 @@
      "original_lines": 2,
      "copy_lines": 1,
      "sha256": "2bb24aa471d6c72f",
-     "reason": "the original's init takes the held operand of a reuse_dir 3 block as held_a (matmul_held_a_arg<reuse_dir>, required for reuse_dir 3); the copy has no reuse_dir"
+     "reason": "the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
     },
     {
      "original_first_line": "    llk_unpack_AB_matmul_init_impl<auto_ttsync, false, stream_z, reuse_dir>(",

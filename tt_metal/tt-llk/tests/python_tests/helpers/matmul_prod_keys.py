@@ -222,6 +222,23 @@ def forced_form(
     return ""
 
 
+def lofi_row8_row_mop_off(
+    fidelity, half_sync, fp32_dest, in1, out, rt, ct, kb, throttle=0
+) -> bool:
+    """llk_matmul_forms.h matmul_lofi_row8_row_mop_off."""
+    return (
+        fidelity.name == "LoFi"
+        and half_sync
+        and not fp32_dest
+        and throttle == 0
+        and kb == 1
+        and rt == 1
+        and ct == 8
+        and in1 in (DataFormat.Bfp8, DataFormat.Bfp8_b, DataFormat.Bfp4_b)
+        and out in (DataFormat.Bfp8, DataFormat.Bfp8_b, DataFormat.Float16_b)
+    )
+
+
 def custom_main_unpack(fidelity, half_sync, in0, in1, out) -> bool:
     """The cells of the custom matmul test that run main's unpack (the test passes it as the unpack of the call): LoFi half sync with Float16_b in0 and in1 and a Bfp8_b output."""
     return (
@@ -233,8 +250,44 @@ def custom_main_unpack(fidelity, half_sync, in0, in1, out) -> bool:
     )
 
 
+def hifi4_tile_k4_row_mop_off(
+    fidelity, half_sync, fp32_dest, in1, in0, out, rt, ct, kb, throttle=0
+) -> bool:
+    """llk_matmul_forms.h matmul_hifi4_tile_k4_row_mop_off."""
+    return (
+        fidelity.name == "HiFi4"
+        and half_sync
+        and fp32_dest
+        and throttle == 0
+        and kb == 4
+        and rt == 1
+        and ct == 1
+        and out == DataFormat.Float32
+        and in0 == in1
+        and in1 in (DataFormat.Float16_b, DataFormat.Bfp8_b)
+    )
+
+
 # matmul_row_mop_off_cells of llk_matmul_forms.h, parsed from it: (fidelity, half sync, 32-bit DEST, in1, in0, output, rt, ct)
 _ROW_MOP_OFF_CELLS = set(_header_table("matmul_row_mop_off_cells", False))
+
+
+def row_mop_off(
+    fidelity, half_sync, fp32_dest, in1, in0, out, rt, ct, kb, throttle=0
+) -> bool:
+    """llk_matmul_forms.h matmul_row_mop_off."""
+    if lofi_row8_row_mop_off(
+        fidelity, half_sync, fp32_dest, in1, out, rt, ct, kb, throttle
+    ) or hifi4_tile_k4_row_mop_off(
+        fidelity, half_sync, fp32_dest, in1, in0, out, rt, ct, kb, throttle
+    ):
+        return True
+    return (
+        throttle == 0
+        and kb == 1
+        and (fidelity.name, bool(half_sync), bool(fp32_dest), in1, in0, out, rt, ct)
+        in _ROW_MOP_OFF_CELLS
+    )
 
 
 def row_mop_form(
