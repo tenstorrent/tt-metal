@@ -7,6 +7,7 @@
 #include <tt-umd/types/core_coordinates.hpp>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,11 +15,11 @@
 #include <utility>
 #include <vector>
 
-#include "api/tt-metalium/workload/legacy/kernel_types.hpp"
-#include "api/tt-metalium/workload/legacy/runtime_args_data.hpp"
-#include "api/tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/legacy/runtime_args_data.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "impl/host_api/temp_quasar_api.hpp"
-#include "api/tt-metalium/experimental/offline_kernel_compile.hpp"
+#include <tt-metalium/experimental/offline_kernel_compile.hpp>
 #include <tt-metalium/workload/specification/scratchpad_spec.hpp>
 #include "impl/context/metal_context.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -218,6 +219,14 @@ struct GlobalSemaphoreBindingHandle {
     uint32_t addr_crta_word = 0;                  // word index of the address slot within the kernel's CRTA buffer
 };
 
+// Metal 2.0: per-kernel resolved MeshSocket binding. The config address is a run argument:
+// Program::set_program_run_args writes the bound MeshSocket's config buffer address into the word at addr_crta_word.
+struct MeshSocketBindingHandle {
+    std::string accessor_name;               // user-facing identifier (kernel symbol in `mesh_socket::`)
+    std::string mesh_socket_parameter_name;  // refers back to the program-level MeshSocketParameter
+    uint32_t addr_crta_word = 0;             // word index of the address slot within the kernel's CRTA buffer
+};
+
 // Metal 2.0: the words of a fabric connection binding on each device of the MeshDevice that the Program was built on,
 // in mesh order: for each node in the spec's links, the words of that node.
 using FabricConnectionWordsByDevice =
@@ -329,18 +338,22 @@ public:
     // block for easy removal. Accessor/override methods are public; the
     // backing members follow under `protected:`, and the enclosing `public:`
     // access is restored after the closing fence.
-    const NamedRuntimeArgNamespaces& named_runtime_arg_namespaces() const { return named_runtime_arg_namespaces_; }
-    void set_named_runtime_arg_namespaces(const NamedRuntimeArgNamespaces& namespaces) {
-        named_runtime_arg_namespaces_ = namespaces;
+    // The maps are shared, read-only, by the kernels built from the same named args (process_named_args).
+    const NamedRuntimeArgNamespaces& named_runtime_arg_namespaces() const;
+    void set_named_runtime_arg_namespaces(std::shared_ptr<const NamedRuntimeArgNamespaces> namespaces) {
+        named_runtime_arg_namespaces_ = std::move(namespaces);
     }
-    const NamedCTArgNamespaces& named_ct_arg_namespaces() const { return named_ct_arg_namespaces_; }
-    void set_named_ct_arg_namespaces(const NamedCTArgNamespaces& namespaces) { named_ct_arg_namespaces_ = namespaces; }
+    const NamedCTArgNamespaces& named_ct_arg_namespaces() const;
+    void set_named_ct_arg_namespaces(std::shared_ptr<const NamedCTArgNamespaces> namespaces) {
+        named_ct_arg_namespaces_ = std::move(namespaces);
+    }
     void process_named_runtime_args(std::function<void(const NamedRuntimeArgNamespaces&)>) const override;
     void process_named_ct_arg_namespaces(std::function<void(const NamedCTArgNamespaces&)>) const override;
 
 protected:
-    NamedRuntimeArgNamespaces named_runtime_arg_namespaces_;
-    NamedCTArgNamespaces named_ct_arg_namespaces_;
+    // Null means none.
+    std::shared_ptr<const NamedRuntimeArgNamespaces> named_runtime_arg_namespaces_;
+    std::shared_ptr<const NamedCTArgNamespaces> named_ct_arg_namespaces_;
 
 public:
     ////////////////////////////////////////////////////////////
@@ -428,6 +441,16 @@ public:
     }
     void set_global_semaphore_binding_handles(std::vector<GlobalSemaphoreBindingHandle> handles) {
         global_semaphore_binding_handles_ = std::move(handles);
+    }
+    // MeshSocket binding handles are set post-construction (before compile: they are part of
+    // the kernel cache key and of kernel_bindings_generated.h).
+    void process_mesh_socket_binding_handles(
+        std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)>) const override;
+    const std::vector<MeshSocketBindingHandle>& mesh_socket_binding_handles() const {
+        return mesh_socket_binding_handles_;
+    }
+    void set_mesh_socket_binding_handles(std::vector<MeshSocketBindingHandle> handles) {
+        mesh_socket_binding_handles_ = std::move(handles);
     }
     // Fabric connection binding handles are set post-construction (before compile: they are part of
     // the kernel cache key and of kernel_bindings_generated.h).
@@ -586,6 +609,8 @@ protected:
     std::vector<TensorBindingSequenceHandle> tensor_binding_sequences_;
     // Metal 2.0: GlobalSemaphore bindings (set post-construction, like scratchpads).
     std::vector<GlobalSemaphoreBindingHandle> global_semaphore_binding_handles_;
+    // Metal 2.0: MeshSocket bindings (set post-construction, like GlobalSemaphores).
+    std::vector<MeshSocketBindingHandle> mesh_socket_binding_handles_;
     // Metal 2.0: fabric connection bindings (set post-construction; immutable per-node words).
     std::vector<FabricConnectionBindingHandle> fabric_connection_binding_handles_;
     // Metal 2.0: PrefetcherPipe accessors -> program slot (set post-construction, like scratchpads).

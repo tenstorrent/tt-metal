@@ -60,7 +60,7 @@ def resolve_batch_layout() -> BatchLayout:
     if fsdp_enabled:
         grad_sync_world_size = math.prod(axis_size(name) for name in fsdp_sync_axes)
     elif ddp_context_enabled:
-        # synchronize_gradients also divides by the CP size; CP cannot be enabled from Python.
+        # synchronize_gradients also divides by the CP size, which is 1 here: GRPO rejects CP.
         grad_sync_world_size = autograd_ctx.get_parallelism_context().get_ddp_size()
     else:
         grad_sync_world_size = axis_size("dp")

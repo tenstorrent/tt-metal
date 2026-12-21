@@ -230,7 +230,7 @@ void wait_for_go_message() {
 #if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
 FORCE_INLINE
 void zero_semaphore_regions() {
-    // Discard before zeroing: a dirty line at boot could otherwise write back over the zeros.
+    // Invalidate first: a dirty line left from before boot is written back ahead of the zeros, not over them.
     invalidate_l2_cache_range(MEM_SEM_REGIONS_BASE, MEM_SEM_REGIONS_SIZE);
     volatile uint32_t* sem_words = reinterpret_cast<volatile uint32_t*>(MEM_L1_UNCACHED_BASE + MEM_SEM_REGIONS_BASE);
     for (uint32_t w = 0; w < MEM_SEM_REGIONS_SIZE / sizeof(uint32_t); w++) {
@@ -340,6 +340,24 @@ inline __attribute__((always_inline)) void configure_gathering() {
         li   t1, 0x2
         csrrc zero, 0x7c0, t1
         fence
+        .option pop
+         )ASM" ::
+            : "t1");
+#endif
+}
+
+// Turns the TRISC instruction cache off for the kernel about to run. Call at kernel entry: the cache is on out of
+// reset, and an earlier kernel can leave it on. No effect when ENABLE_GATHERING is defined.
+inline __attribute__((always_inline)) void disable_trisc_instrn_cache() {
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_TRISC) && !defined(ENABLE_GATHERING)
+    // AIHWE-8776: the TRISC instruction cache can store a stale bundle after a dropped write and then gives Tensix
+    // the wrong instruction. CSR_CFG bit 18 (cfgDisTriscCache) turns the cache off.
+    asm(R"ASM(
+        .option push
+        fence
+        li   t1, 0x1
+        slli t1, t1, 18
+        csrrs zero, 0x7c0, t1
         .option pop
          )ASM" ::
             : "t1");

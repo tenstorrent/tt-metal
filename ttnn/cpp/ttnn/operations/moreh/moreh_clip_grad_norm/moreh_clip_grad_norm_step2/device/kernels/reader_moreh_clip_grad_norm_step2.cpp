@@ -6,28 +6,22 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    int i{0};
-    const auto input_addr = get_arg_val<uint32_t>(i++);
-    const auto num_tiles = get_arg_val<uint32_t>(i++);
-    const auto decimal = get_arg_val<uint32_t>(i++);
+    const auto num_tiles = get_arg(args::num_tiles);
+    const auto decimal = get_arg(args::decimal);
 
-    uint32_t cb_id{0};
-    const auto cb_id_input = cb_id++;
-    const auto cb_id_decimal = cb_id++;
+    const auto s = TensorAccessor(tensor::input);
 
-    constexpr auto input_args = TensorAccessorArgs<0>();
-    const auto s = TensorAccessor(input_args, input_addr);
-
-    DataflowBuffer dfb_decimal(cb_id_decimal);
+    DataflowBuffer dfb_decimal(dfb::decimal);
     fill_cb_with_value(dfb_decimal, decimal);
 
     constexpr uint32_t onetile = 1;
 
     Noc noc;
-    DataflowBuffer dfb_input(cb_id_input);
-    const auto input_tile_bytes = get_tile_size(cb_id_input);
+    DataflowBuffer dfb_input(dfb::input);
+    const auto input_tile_bytes = dfb_input.get_tile_size();
 
     for (uint32_t tile_idx = 0; tile_idx < num_tiles; ++tile_idx) {
         dfb_input.reserve_back(onetile);

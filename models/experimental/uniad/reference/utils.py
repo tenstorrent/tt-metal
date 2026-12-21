@@ -50,17 +50,8 @@ def multi_scale_deformable_attn_pytorch(
         value_list.append(value_l)
         start += len_l
 
-    # Normalize sampling locations to [-1, 1]
-    sampling_grids = []
-    for lvl in range(num_levels):
-        h_l, w_l = value_spatial_shapes[lvl]
-        h_l = int(h_l.item())
-        w_l = int(w_l.item())
-        grid = sampling_locations[:, :, :, lvl, :, :]
-        grid = grid.clone()
-        grid[..., 0] = grid[..., 0] / w_l * 2 - 1
-        grid[..., 1] = grid[..., 1] / h_l * 2 - 1
-        sampling_grids.append(grid)
+    # Callers pass sampling locations normalized to [0, 1]; grid_sample wants [-1, 1].
+    sampling_grids = [2 * sampling_locations[:, :, :, lvl, :, :] - 1 for lvl in range(num_levels)]
 
     # Perform sampling and attention
     output = torch.zeros(bs, num_queries, num_heads, head_dim, device=value.device)

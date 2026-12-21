@@ -3,22 +3,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "topk_large_indices_program_factory.hpp"
-#include "kernels/topk_large_indices_runtime_args.hpp"
 
-#include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/specification/tensor_spec_relaxations.hpp>
 
-#include <array>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+
 #include <optional>
 #include <tuple>
 #include <vector>
 
 namespace ttnn::operations::experimental::quasar::topk_large_indices::program {
+
+using namespace tt::tt_metal;
 
 namespace {
 
@@ -59,16 +59,6 @@ RuntimeShapeArgs get_runtime_shape_args(const Tensor& input, std::optional<uint3
         .input_row_bytes = n * input.element_size()};
 }
 
-// Appends `tensor`'s accessor compile-time args. The page size goes to a runtime arg (RuntimePageSize), keeping it out
-// of the kernel binary, so one build serves every row width. That runtime arg is never set: the kernels pass page
-// sizes to their accessors explicitly and never read it.
-void append_accessor_args(std::vector<uint32_t>& compile_time_args, const Tensor& tensor) {
-    const auto args =
-        tt::tt_metal::TensorAccessorArgs(tensor.mesh_tensor(), tensor_accessor::ArgConfig::RuntimePageSize)
-            .get_compile_time_args();
-    compile_time_args.insert(compile_time_args.end(), args.begin(), args.end());
-}
-
 uint32_t rows_for_core(
     const CoreCoord& core,
     const CoreRangeSet& core_group_1,
@@ -84,47 +74,13 @@ uint32_t rows_for_core(
     return 0;
 }
 
-// Kernel handles in the built program follow create_descriptor's push_back order into desc.kernels.
-constexpr tt::tt_metal::KernelHandle reader_kernel_index = 0;
-constexpr tt::tt_metal::KernelHandle compute_kernel_index = 1;
-constexpr tt::tt_metal::KernelHandle writer_kernel_index = 2;
-
-// Single source of the per-core argument layout (topk_core_args), shared by create_descriptor and the cache-hit
-// refresh so the two cannot drift. fn receives (core, reader args, compute args, writer args) for every core in
-// the grid, including cores with no rows. The args are spans over stack storage, so the cache-hit refresh writes
-// them straight into the program without allocating; the spans are only valid during the call.
-template <typename Fn>
-void for_each_core_args(
-    const Tensor& input, const std::vector<CoreRowAssignment>& assignments, bool row_split, Fn&& fn) {
-    using Args = ttsl::Span<const uint32_t>;
-    const auto* device = input.device();
-    for (const auto& assignment : assignments) {
-        if (!row_split) {
-            const std::array<uint32_t, 2> reader{assignment.start_row, assignment.num_rows};
-            const std::array<uint32_t, 1> compute{assignment.num_rows};
-            const std::array<uint32_t, 2> writer{assignment.start_row, assignment.num_rows};
-            fn(assignment.core, Args(reader), Args(compute), Args(writer));
-            continue;
-        }
-        const uint32_t has_split = assignment.has_split ? 1u : 0u;
-        const uint32_t second_half = assignment.second_half ? 1u : 0u;
-        const auto partner = assignment.has_split
-                                 ? device->worker_core_from_logical_core(assignments[assignment.partner_index].core)
-                                 : CoreCoord{0, 0};
-        const std::array<uint32_t, 5> reader{
-            assignment.start_row, assignment.num_rows, assignment.split_row, has_split, second_half};
-        const std::array<uint32_t, 3> compute{assignment.num_rows, has_split, second_half};
-        const std::array<uint32_t, 7> writer{
-            assignment.start_row,
-            assignment.num_rows,
-            has_split,
-            second_half,
-            static_cast<uint32_t>(partner.x),
-            static_cast<uint32_t>(partner.y),
-            assignment.split_row};
-        fn(assignment.core, Args(reader), Args(compute), Args(writer));
-    }
-}
+const KernelSpecName READER{"reader"};
+const KernelSpecName COMPUTE{"compute"};
+const KernelSpecName WRITER{"writer"};
+const TensorParamName INPUT{"input"};
+const TensorParamName INDICES{"indices"};
+const TensorParamName VALID_LENGTH{"valid_length"};
+const TensorParamName VALID_END{"valid_end"};
 
 // Whether the compiled program halves the leftover rows across core pairs. Every input is in the program hash.
 bool program_row_split(const operation_attributes_t& attrs, const Tensor& input) {
@@ -136,28 +92,73 @@ bool program_row_split(const operation_attributes_t& attrs, const Tensor& input)
         static_cast<uint32_t>(attrs.resolved_worker_core_grid.num_cores()));
 }
 
-// Re-derives the per-core row assignment for a cache hit whose row count or searched chunk count moved.
-void rewrite_core_args(
-    tt::tt_metal::Program& program,
-    const operation_attributes_t& operation_attributes,
-    const Tensor& input,
-    uint32_t num_rows,
-    uint32_t num_chunks) {
+// The run args of the cache miss and of every cache hit: the tensors, the search length and row width, and the
+// row assignment of every core in the grid, zero-row cores included. One source, so the two cannot drift.
+ProgramRunArgs make_run_args(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args, const Tensor& indices) {
+    const auto& input = tensor_args.input_tensor;
+    const auto* device = input.device();
+    const uint32_t llk_k = to_uint32(snap_to_llk_target_k(operation_attributes.k));
+    const auto shape_args = get_runtime_shape_args(input, operation_attributes.valid_length);
     const bool row_split_on = program_row_split(operation_attributes, input);
-    const auto assignments =
-        derive_core_row_assignments(operation_attributes.resolved_worker_core_grid, num_rows, num_chunks, row_split_on);
-    for_each_core_args(
-        input,
-        assignments,
-        row_split_on,
-        [&](const CoreCoord& core,
-            ttsl::Span<const uint32_t> core_reader_args,
-            ttsl::Span<const uint32_t> core_compute_args,
-            ttsl::Span<const uint32_t> core_writer_args) {
-            tt::tt_metal::SetRuntimeArgs(program, reader_kernel_index, core, core_reader_args);
-            tt::tt_metal::SetRuntimeArgs(program, compute_kernel_index, core, core_compute_args);
-            tt::tt_metal::SetRuntimeArgs(program, writer_kernel_index, core, core_writer_args);
-        });
+    const auto assignments = derive_core_row_assignments(
+        operation_attributes.resolved_worker_core_grid,
+        shape_args.num_rows,
+        tt::div_up(shape_args.search_len, llk_k),
+        row_split_on);
+
+    KernelRunArgs reader_run_args{
+        .kernel = READER,
+        .common_runtime_arg_values = {
+            {"search_length", shape_args.search_len}, {"input_row_bytes", shape_args.input_row_bytes}}};
+    KernelRunArgs compute_run_args{
+        .kernel = COMPUTE, .common_runtime_arg_values = {{"search_length", shape_args.search_len}}};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    for (const auto& assignment : assignments) {
+        const CoreCoord& core = assignment.core;
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {{"start_row", assignment.start_row}, {"num_rows", assignment.num_rows}});
+        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"num_rows", assignment.num_rows}});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"start_row", assignment.start_row}, {"num_rows", assignment.num_rows}});
+        if (!row_split_on) {
+            continue;
+        }
+        const uint32_t has_split = assignment.has_split ? 1u : 0u;
+        const uint32_t second_half = assignment.second_half ? 1u : 0u;
+        const auto partner = assignment.has_split
+                                 ? device->worker_core_from_logical_core(assignments[assignment.partner_index].core)
+                                 : CoreCoord{0, 0};
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {{"split_row", assignment.split_row}, {"has_split", has_split}, {"second_half", second_half}});
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values, core, {{"has_split", has_split}, {"second_half", second_half}});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"has_split", has_split},
+             {"second_half", second_half},
+             {"partner_noc_x", static_cast<uint32_t>(partner.x)},
+             {"partner_noc_y", static_cast<uint32_t>(partner.y)},
+             {"split_row", assignment.split_row}});
+    }
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(compute_run_args), std::move(writer_run_args)};
+    run_args.tensor_args = {{INPUT, input.mesh_tensor()}, {INDICES, indices.mesh_tensor()}};
+    if (tensor_args.has_valid_length_metadata()) {
+        run_args.tensor_args.emplace(VALID_LENGTH, tensor_args.valid_length_tensor->mesh_tensor());
+    }
+    if (tensor_args.has_valid_end_metadata()) {
+        run_args.tensor_args.emplace(VALID_END, tensor_args.valid_end_tensor->mesh_tensor());
+    }
+    return run_args;
 }
 
 }  // namespace
@@ -277,12 +278,10 @@ std::vector<CoreRowAssignment> derive_core_row_assignments(
     return assignments;
 }
 
-tt::tt_metal::ProgramDescriptor TopkLargeIndicesProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts TopkLargeIndicesProgramFactory::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value) {
-    tt::tt_metal::ProgramDescriptor desc;
-
     const auto& input = tensor_args.input_tensor;
     auto& indices = tensor_return_value;
 
@@ -291,20 +290,9 @@ tt::tt_metal::ProgramDescriptor TopkLargeIndicesProgramFactory::create_descripto
     const uint32_t llk_k = to_uint32(llk_target_k);
     const uint32_t tiles_per_sequence = (llk_k + tt::constants::TILE_HW - 1) / tt::constants::TILE_HW;
 
+    // The caller-selected structural core grid is fixed in the hash, so cache hits can change shape without ever
+    // placing kernels or DFBs on cores owned by another subdevice.
     const auto& all_cores = operation_attributes.resolved_worker_core_grid;
-    // Runtime row counts are intentionally patched through runtime args instead of the program hash. The
-    // caller-selected structural core grid is fixed in the hash, so cache hits can change shape without ever
-    // creating kernels or CBs on cores owned by another subdevice.
-
-    constexpr uint32_t cb_in = tt::CBIndex::c_0;
-    constexpr uint32_t cb_indices = tt::CBIndex::c_1;
-    constexpr uint32_t cb_indices_scratch = tt::CBIndex::c_2;
-    // Reader-to-compute mailbox for the derived chunk count and tail length. It also receives the metadata read.
-    constexpr uint32_t cb_meta = tt::CBIndex::c_3;
-    // Row split: a partner's survivor lands in cb_landing (one slot, same address on every core).
-    constexpr uint32_t cb_landing = tt::CBIndex::c_4;
-    constexpr uint32_t cb_send = tt::CBIndex::c_5;
-    constexpr uint32_t cb_acc = tt::CBIndex::c_6;
 
     const uint32_t input_chunk_bytes = llk_k * input.element_size();
     const uint32_t input_tile_bytes = tt::constants::TILE_HW * input.element_size();
@@ -313,100 +301,16 @@ tt::tt_metal::ProgramDescriptor TopkLargeIndicesProgramFactory::create_descripto
     const uint32_t output_slices_per_row = k / row_slice_elements;
     const uint32_t indices_slice_bytes = row_slice_elements * indices.element_size();
     const uint32_t indices_row_bytes = k * indices.element_size();
-    const uint32_t indices_cb_row_bytes = llk_k * indices.element_size();
+    const uint32_t indices_dfb_row_bytes = llk_k * indices.element_size();
     constexpr uint32_t survivor_tile_bytes = tt::constants::TILE_HW * sizeof(uint32_t);
     const uint32_t survivor_tiles = 2 * tiles_per_sequence;
     const uint32_t survivor_bytes = survivor_tiles * survivor_tile_bytes;
 
-    const auto add_cb = [&](uint32_t cb,
-                            uint32_t total_size,
-                            tt::DataFormat data_format,
-                            uint32_t page_size,
-                            std::optional<tt::tt_metal::FaceGeometry> face_geometry = std::nullopt) {
-        desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-            .total_size = total_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb),
-                .data_format = data_format,
-                .page_size = page_size,
-                .face_geometry = face_geometry,
-            }}},
-        });
-    };
-
-    const uint32_t cb_depth = 2;
-    add_cb(cb_in, cb_depth * tiles_per_sequence * input_tile_bytes, tt::DataFormat::Float16_b, input_tile_bytes);
-
-    add_cb(
-        cb_indices,
-        cb_depth * indices_cb_row_bytes,
-        tt::DataFormat::Float32,
-        indices_cb_row_bytes,
-        llk_target_k == LlkTargetK::K512 ? std::optional<tt::tt_metal::FaceGeometry>(tt::tt_metal::FaceGeometry{
-                                               .face_r_dim = tt::constants::FACE_HEIGHT, .num_faces = 2})
-                                         : std::nullopt);
-
-    if (llk_target_k != LlkTargetK::K512) {
-        add_cb(cb_indices_scratch, indices_row_bytes, tt::DataFormat::Float32, indices_row_bytes);
-    }
-
     const bool has_meta = tensor_args.has_valid_length_metadata();
-    if (has_meta) {
-        add_cb(cb_meta, 64, tt::DataFormat::UInt32, 64);
-    }
-
+    const bool has_vend = tensor_args.has_valid_end_metadata();
     // A row of one chunk cannot be halved, so its program carries no transfer code (multi_chunk_rows and
     // row_split_possible are both in the program hash).
     const bool row_split_on = program_row_split(operation_attributes, input);
-    const uint32_t row_split = row_split_on ? 1u : 0u;
-    // Semaphore ids are assigned explicitly here; CreateSemaphore handed out the same 0 and 1 in creation order.
-    constexpr uint32_t credit_semaphore_id = 0;
-    constexpr uint32_t data_semaphore_id = 1;
-    if (row_split_on) {
-        // Raw 32 bit words: the index tiles are integers and must not pass through the float packer.
-        add_cb(cb_landing, survivor_bytes, tt::DataFormat::UInt32, survivor_tile_bytes);
-        add_cb(cb_send, survivor_bytes, tt::DataFormat::UInt32, survivor_tile_bytes);
-        for (const uint32_t semaphore_id : {credit_semaphore_id, data_semaphore_id}) {
-            desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
-                .id = semaphore_id,
-                .core_type = tt::CoreType::WORKER,
-                .core_ranges = all_cores,
-                .initial_value = 0,
-            });
-        }
-    }
-
-    std::vector<uint32_t> reader_compile_args = {cb_in, input_chunk_bytes, input_tile_bytes, tiles_per_sequence};
-    append_accessor_args(reader_compile_args, input);
-    // Keep this block fixed-width so the kernel can use direct compile-argument offsets. The scalar path's
-    // placeholders and duplicate input accessor are compiled out.
-    reader_compile_args.push_back(has_meta ? 1u : 0u);
-    reader_compile_args.push_back(has_meta ? cb_meta : 0u);
-    reader_compile_args.push_back(has_meta ? operation_attributes.valid_length_offset : 0u);
-    append_accessor_args(reader_compile_args, has_meta ? *tensor_args.valid_length_tensor : input);
-    // Real-token-end block: accessor only (placeholder when absent). No presence flag -- metadata mode is
-    // one flag now, and the kernel reads presence from the common arg's VALUE (0 = uncapped).
-    const bool has_vend = tensor_args.has_valid_end_metadata();
-    append_accessor_args(reader_compile_args, has_vend ? *tensor_args.valid_end_tensor : input);
-
-    // The reader streams the input rows from DRAM, the heavy traffic; the writer emits k indices per row and
-    // the row-split survivor hand-off, so it takes whichever NoC the reader leaves free.
-    const auto reader_noc = operation_attributes.dram_read_noc;
-    const auto writer_noc =
-        reader_noc == tt::tt_metal::NOC::NOC_0 ? tt::tt_metal::NOC::NOC_1 : tt::tt_metal::NOC::NOC_0;
-
-    tt::tt_metal::KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/quasar/topk_large_indices/device/kernels/reader.cpp";
-    reader_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_compile_args);
-    reader_desc.named_compile_time_args = {{"row_split", row_split}};
-    reader_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
-        .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
-        .noc = reader_noc,
-    };
 
     const uint32_t input_last_dim = input.logical_shape()[-1];
     const uint32_t num_cores = static_cast<uint32_t>(all_cores.num_cores());
@@ -417,153 +321,227 @@ tt::tt_metal::ProgramDescriptor TopkLargeIndicesProgramFactory::create_descripto
     const bool rows_are_long = long_rows(k, input_last_dim);
     // The K' 2048 segmented body holds its unfused accumulator in L1 while a later segment is split across the
     // threads: two sequences of raw 32-bit words, packed out of Dst and unpacked back. Whole rows and
-    // block-aligned halves both take it, but only past one segment -- a shorter row never touches the CB.
+    // block-aligned halves both take it, but only past one segment -- a shorter row never touches the DFB.
     const bool has_acc = llk_k == to_uint32(LlkTargetK::K2048) && whole_rows_split && rows_are_long;
+    // K' 512 writes the packed row as it is; wider rows reorder it through a scratch row first.
+    const bool has_indices_scratch = llk_target_k != LlkTargetK::K512;
+
+    const DFBSpecName INPUT_DFB{"input"};
+    const DFBSpecName INDICES_DFB{"indices"};
+    const DFBSpecName INDICES_SCRATCH_DFB{"indices_scratch"};
+    // Reader-to-compute mailbox for the derived chunk count and tail length. It also receives the metadata read.
+    const DFBSpecName META_DFB{"meta"};
+    // Row split: a partner's survivor lands in the landing DFB (one survivor, same address on every core).
+    const DFBSpecName LANDING_DFB{"landing"};
+    const DFBSpecName SEND_DFB{"send"};
+    const DFBSpecName ACC_DFB{"acc"};
+    const SemaphoreSpecName CREDIT_SEM{"credit"};
+    const SemaphoreSpecName DATA_SEM{"data"};
+
+    ProgramSpec spec{.name = "topk_large_indices"};
+
+    constexpr uint32_t dfb_depth = 2;
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = INPUT_DFB,
+        .entry_size = input_tile_bytes,
+        .num_entries = dfb_depth * tiles_per_sequence,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    });
+    // K' 512 packs half-height (16 x 32) index tiles.
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = INDICES_DFB,
+        .entry_size = indices_dfb_row_bytes,
+        .num_entries = dfb_depth,
+        .data_format_metadata = tt::DataFormat::Float32,
+        .tile_format_metadata = llk_target_k == LlkTargetK::K512
+                                    ? std::optional<Tile>(Tile({tt::constants::FACE_HEIGHT, tt::constants::TILE_WIDTH}))
+                                    : std::nullopt,
+    });
+    if (has_indices_scratch) {
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = INDICES_SCRATCH_DFB,
+            .entry_size = indices_row_bytes,
+            .num_entries = 1,
+            .data_format_metadata = tt::DataFormat::Float32,
+        });
+    }
+    if (has_meta) {
+        constexpr uint32_t meta_entry_bytes = 64;
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = META_DFB,
+            .entry_size = meta_entry_bytes,
+            .num_entries = 1,
+            .data_format_metadata = tt::DataFormat::UInt32,
+        });
+    }
+    // Raw 32 bit words: the index tiles are integers and must not pass through the float packer.
+    const DataflowBufferSpec survivor_dfb{
+        .entry_size = survivor_tile_bytes,
+        .num_entries = survivor_tiles,
+        .data_format_metadata = tt::DataFormat::UInt32};
+    if (row_split_on) {
+        auto landing_dfb = survivor_dfb;
+        landing_dfb.unique_id = LANDING_DFB;
+        auto send_dfb = survivor_dfb;
+        send_dfb.unique_id = SEND_DFB;
+        spec.dataflow_buffers.push_back(std::move(landing_dfb));
+        spec.dataflow_buffers.push_back(std::move(send_dfb));
+        spec.semaphores.push_back(SemaphoreSpec{.unique_id = CREDIT_SEM, .target_nodes = all_cores});
+        spec.semaphores.push_back(SemaphoreSpec{.unique_id = DATA_SEM, .target_nodes = all_cores});
+    }
     if (has_acc) {
         // Same shape as a survivor: two sequences of raw 32-bit words.
-        add_cb(cb_acc, survivor_bytes, tt::DataFormat::UInt32, survivor_tile_bytes);
+        auto acc_dfb = survivor_dfb;
+        acc_dfb.unique_id = ACC_DFB;
+        spec.dataflow_buffers.push_back(std::move(acc_dfb));
     }
 
-    std::vector<uint32_t> compute_compile_args = {cb_in, cb_indices, llk_k, static_cast<uint32_t>(body_mode)};
-    compute_compile_args.push_back(has_meta ? 1u : 0u);
-    compute_compile_args.push_back(has_meta ? cb_meta : 0u);
-    compute_compile_args.push_back(cb_landing);
-    compute_compile_args.push_back(cb_send);
-    compute_compile_args.push_back(rows_are_multi_chunk ? 1u : 0u);
-    compute_compile_args.push_back(cb_acc);
-    // cb_in is CB 0, so the accumulator's presence cannot be inferred from its id being zero.
-    compute_compile_args.push_back(has_acc ? 1u : 0u);
+    // The row count and width vary across cache hits of one program; every kernel quantity that depends on them
+    // is a runtime arg, and the input's page stride follows the bound tensor. The output's page is k indices.
+    spec.tensor_parameters.push_back(TensorParameter{
+        .unique_id = INPUT,
+        .spec = input.tensor_spec(),
+        .relaxations = {.dynamic_tensor_shape = true, .relax_logical_rank = true}});
+    spec.tensor_parameters.push_back(TensorParameter{
+        .unique_id = INDICES,
+        .spec = indices.tensor_spec(),
+        .relaxations = {.dynamic_tensor_shape = true, .relax_logical_rank = true, .match_page_size = true}});
+    if (has_meta) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = VALID_LENGTH, .spec = tensor_args.valid_length_tensor->tensor_spec()});
+    }
+    if (has_vend) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = VALID_END, .spec = tensor_args.valid_end_tensor->tensor_spec()});
+    }
 
-    tt::tt_metal::KernelDescriptor compute_desc;
-    compute_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/quasar/topk_large_indices/device/kernels/compute.cpp";
-    compute_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = all_cores;
-    compute_desc.compile_time_args = std::move(compute_compile_args);
-    compute_desc.named_compile_time_args = {
-        {"row_split", row_split},
-        {"split_whole_rows", whole_rows_split ? 1u : 0u},
-        {"long_rows", rows_are_long ? 1u : 0u}};
-    compute_desc.config = tt::tt_metal::ComputeConfigDescriptor{
+    const KernelSpec::CompilerOptions::Defines row_split_define{{"ROW_SPLIT", row_split_on ? "1" : "0"}};
+
+    // The reader streams the input rows from DRAM, the heavy traffic; the writer emits k indices per row and
+    // the row-split survivor hand-off, so it takes whichever NoC the reader leaves free.
+    const auto reader_noc = operation_attributes.dram_read_noc;
+    const auto writer_noc = reader_noc == NOC::NOC_0 ? NOC::NOC_1 : NOC::NOC_0;
+
+    KernelSpec reader{
+        .unique_id = READER,
+        .source = "ttnn/cpp/ttnn/operations/experimental/quasar/topk_large_indices/device/kernels/reader.cpp",
+        .compiler_options = {.defines = row_split_define},
+        .dfb_bindings = {ProducerOf(INPUT_DFB, "input")},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"}},
+        .compile_time_args =
+            {{"chunk_bytes", input_chunk_bytes},
+             {"tile_bytes", input_tile_bytes},
+             {"tiles_per_chunk", tiles_per_sequence},
+             {"metadata_mode", has_meta ? 1u : 0u},
+             {"meta_offset", has_meta ? operation_attributes.valid_length_offset : 0u}},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"start_row", "num_rows"},
+             .common_runtime_arg_names = {"search_length", "input_row_bytes"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
+    std::get<DataMovementHardwareConfig>(reader.hw_config).config_1xx->noc = reader_noc;
+    if (has_meta) {
+        reader.dfb_bindings.push_back(ProducerOf(META_DFB, "meta"));
+        reader.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = VALID_LENGTH, .accessor_name = "meta"});
+    }
+    if (has_vend) {
+        reader.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = VALID_END, .accessor_name = "valid_end"});
+    }
+
+    // The 32-bit DFBs the compute consumes unpack to SrcA/B (the default), which a 32-bit Dest must name explicitly.
+    ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
+    KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source = "ttnn/cpp/ttnn/operations/experimental/quasar/topk_large_indices/device/kernels/compute.cpp",
+        .compiler_options = {.defines = row_split_define, .opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = {ConsumerOf(INPUT_DFB, "input"), ProducerOf(INDICES_DFB, "indices")},
+        .compile_time_args =
+            {{"llk_k", llk_k},
+             {"body_mode", static_cast<uint32_t>(body_mode)},
+             {"valid_length_from_metadata", has_meta ? 1u : 0u},
+             {"multi_chunk_rows", rows_are_multi_chunk ? 1u : 0u},
+             {"has_acc", has_acc ? 1u : 0u},
+             {"split_whole_rows", whole_rows_split ? 1u : 0u},
+             {"long_rows", rows_are_long ? 1u : 0u}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_rows"}, .common_runtime_arg_names = {"search_length"}},
+    };
+    if (has_meta) {
+        compute.dfb_bindings.push_back(ConsumerOf(META_DFB, "meta"));
+        unpack_modes.emplace(META_DFB, UnpackMode::UnpackToSrc);
+    }
+    if (row_split_on) {
+        compute.dfb_bindings.push_back(ConsumerOf(LANDING_DFB, "landing"));
+        compute.dfb_bindings.push_back(ProducerOf(SEND_DFB, "send"));
+        unpack_modes.emplace(LANDING_DFB, UnpackMode::UnpackToSrc);
+    }
+    if (has_acc) {
+        compute.dfb_bindings.push_back(ProducerOf(ACC_DFB, "acc"));
+        compute.dfb_bindings.push_back(ConsumerOf(ACC_DFB, "acc"));
+        unpack_modes.emplace(ACC_DFB, UnpackMode::UnpackToSrc);
+    }
+    compute.hw_config = ComputeHardwareConfig{
+        .fpu_math_fidelity = MathFidelity::HiFi4,
+        .sfpu_precision_mode = Precision::Precise,
         // TopK XL stores fused BF16-value/u16-index words and unfused UINT32 indices in 32-bit DEST lanes.
-        .fp32_dest_acc_en = true,
+        .enable_32_bit_dest = true,
         // K=2048 multi-chunk merge uses DEST slots 0..7; FP32 half-sync mode exposes only 4 tiles.
-        .dst_full_sync_en = true,
+        .double_buffer_dest = false,
+        .unpack_modes = std::move(unpack_modes),
     };
 
-    std::vector<uint32_t> writer_compile_args = {
-        cb_indices,
-        cb_indices_scratch,
-        indices_row_bytes,
-        source_slices_per_row,
-        output_slices_per_row,
-        indices_slice_bytes};
-    append_accessor_args(writer_compile_args, indices);
-    writer_compile_args.push_back(cb_landing);
-    writer_compile_args.push_back(cb_send);
-    writer_compile_args.push_back(row_split_on ? credit_semaphore_id : 0u);
-    writer_compile_args.push_back(row_split_on ? data_semaphore_id : 0u);
-    writer_compile_args.push_back(survivor_tiles);
-    writer_compile_args.push_back(survivor_bytes);
-
-    tt::tt_metal::KernelDescriptor writer_desc;
-    writer_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/quasar/topk_large_indices/device/kernels/writer.cpp";
-    writer_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_compile_args);
-    writer_desc.named_compile_time_args = {{"row_split", row_split}};
-    writer_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
-        .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
-        .noc = writer_noc,
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source = "ttnn/cpp/ttnn/operations/experimental/quasar/topk_large_indices/device/kernels/writer.cpp",
+        .compiler_options = {.defines = row_split_define},
+        .dfb_bindings = {ConsumerOf(INDICES_DFB, "indices")},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = INDICES, .accessor_name = "indices"}},
+        .compile_time_args =
+            {{"indices_row_bytes", indices_row_bytes},
+             {"source_slices_per_row", source_slices_per_row},
+             {"output_slices_per_row", output_slices_per_row},
+             {"indices_slice_bytes", indices_slice_bytes},
+             {"survivor_tiles", survivor_tiles},
+             {"survivor_bytes", survivor_bytes}},
+        .runtime_arg_schema = {.runtime_arg_names = {"start_row", "num_rows"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
     };
+    std::get<DataMovementHardwareConfig>(writer.hw_config).config_1xx->noc = writer_noc;
+    if (has_indices_scratch) {
+        writer.dfb_bindings.push_back(ProducerOf(INDICES_SCRATCH_DFB, "indices_scratch"));
+        writer.dfb_bindings.push_back(ConsumerOf(INDICES_SCRATCH_DFB, "indices_scratch"));
+    }
+    if (row_split_on) {
+        writer.dfb_bindings.push_back(ProducerOf(LANDING_DFB, "landing"));
+        writer.dfb_bindings.push_back(ConsumerOf(SEND_DFB, "send"));
+        writer.semaphore_bindings = {
+            SemaphoreBinding{.semaphore_spec_name = CREDIT_SEM, .accessor_name = "credit"},
+            SemaphoreBinding{.semaphore_spec_name = DATA_SEM, .accessor_name = "data"}};
+        for (const char* name : {"split_row", "has_split", "second_half"}) {
+            reader.runtime_arg_schema.runtime_arg_names.push_back(name);
+        }
+        for (const char* name : {"has_split", "second_half"}) {
+            compute.runtime_arg_schema.runtime_arg_names.push_back(name);
+        }
+        for (const char* name : {"has_split", "second_half", "partner_noc_x", "partner_noc_y", "split_row"}) {
+            writer.runtime_arg_schema.runtime_arg_names.push_back(name);
+        }
+    }
 
-    // Common args. Buffers go in as Buffer* so they are recorded as bindings; an absent optional tensor passes a
-    // null Buffer*, which emits 0 (the kernels' "not present" value) and registers no binding.
-    const auto shape_args = get_runtime_shape_args(input, operation_attributes.valid_length);
-    tt::tt_metal::Buffer* meta_buffer = has_meta ? tensor_args.valid_length_tensor->buffer() : nullptr;
-    tt::tt_metal::Buffer* valid_end_buffer = has_vend ? tensor_args.valid_end_tensor->buffer() : nullptr;
-    reader_desc.emplace_common_runtime_args(
-        {input.buffer(),
-         meta_buffer,
-         shape_args.search_len,
-         shape_args.input_row_bytes,
-         valid_end_buffer,
-         shape_args.num_rows});
-    TT_FATAL(
-        reader_desc.common_runtime_args.size() == topk_common_args::reader_common_arg_count,
-        "topk_large_indices reader common args out of sync with topk_common_args::Reader");
-    compute_desc.common_runtime_args = {shape_args.search_len};
-    writer_desc.emplace_common_runtime_args({indices.buffer()});
-    TT_FATAL(
-        compute_desc.common_runtime_args.size() == topk_common_args::compute_common_arg_count &&
-            writer_desc.common_runtime_args.size() == topk_common_args::writer_common_arg_count,
-        "topk_large_indices compute/writer common args out of sync with topk_common_args");
+    spec.kernels = {std::move(reader), std::move(compute), std::move(writer)};
+    spec.work_units = {
+        WorkUnitSpec{.name = "topk_large_indices", .kernels = {READER, COMPUTE, WRITER}, .target_nodes = all_cores}};
 
-    // Per-core args for every core in the grid, zero-row cores included.
-    const auto assignments = derive_core_row_assignments(
-        all_cores, shape_args.num_rows, tt::div_up(shape_args.search_len, llk_k), row_split_on);
-    for_each_core_args(
-        input,
-        assignments,
-        row_split_on,
-        [&](const CoreCoord& core,
-            ttsl::Span<const uint32_t> reader_args,
-            ttsl::Span<const uint32_t> compute_args,
-            ttsl::Span<const uint32_t> writer_args) {
-            reader_desc.runtime_args.emplace_back(core, std::vector<uint32_t>(reader_args.begin(), reader_args.end()));
-            compute_desc.runtime_args.emplace_back(
-                core, std::vector<uint32_t>(compute_args.begin(), compute_args.end()));
-            writer_desc.runtime_args.emplace_back(core, std::vector<uint32_t>(writer_args.begin(), writer_args.end()));
-        });
-
-    // Order fixes the kernel handles the override relies on (reader_kernel_index, compute_kernel_index, ...).
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(compute_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    return desc;
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec), .run_params = make_run_args(operation_attributes, tensor_args, indices)};
 }
 
-void TopkLargeIndicesProgramFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
+ProgramRunArgs TopkLargeIndicesProgramFactory::override_runtime_arguments(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    const auto& input = tensor_args.input_tensor;
-    auto& reader_args = tt::tt_metal::GetCommonRuntimeArgs(program, reader_kernel_index);
-    auto& compute_args = tt::tt_metal::GetCommonRuntimeArgs(program, compute_kernel_index);
-    auto& writer_args = tt::tt_metal::GetCommonRuntimeArgs(program, writer_kernel_index);
-
-    // Buffer addresses unconditionally: nothing else refreshes them once this hook exists.
-    reader_args[topk_common_args::input_address] = input.mesh_buffer().address();
-    reader_args[topk_common_args::metadata_address] =
-        tensor_args.has_valid_length_metadata() ? tensor_args.valid_length_tensor->mesh_buffer().address() : 0u;
-    // Refreshed alongside metadata_address: the bound lives in a device tensor whose buffer can move
-    // between dispatches, and a stale address here would silently clamp the search to garbage.
-    reader_args[topk_common_args::valid_end_address] =
-        tensor_args.has_valid_end_metadata() ? tensor_args.valid_end_tensor->mesh_buffer().address() : 0u;
-    writer_args[topk_common_args::output_address] = tensor_return_value.mesh_buffer().address();
-
-    // The cache key fixes k, dtype, grid and compute body mode. Shape and valid_length are runtime controls: the
-    // search length and row stride are rewritten on every hit (three stores), and the per-core row assignment is
-    // re-derived only when the row count or the searched chunk count moved. The values the program was last built
-    // or patched for are read back from its own common args, so no state lives outside the program.
-    const uint32_t llk_k = to_uint32(snap_to_llk_target_k(operation_attributes.k));
-    const auto shape_args = get_runtime_shape_args(input, operation_attributes.valid_length);
-    const uint32_t num_chunks = tt::div_up(shape_args.search_len, llk_k);
-    const uint32_t prev_num_rows = reader_args[topk_common_args::assigned_rows];
-    const uint32_t prev_num_chunks = tt::div_up(reader_args[topk_common_args::search_length], llk_k);
-
-    // The per-core rewrite runs before search_length and assigned_rows are updated: those two words record what the
-    // assignment was built for, so if the rewrite throws part-way they still mark it stale and the next hit retries.
-    if (prev_num_rows != shape_args.num_rows || prev_num_chunks != num_chunks) {
-        rewrite_core_args(program, operation_attributes, input, shape_args.num_rows, num_chunks);
-    }
-    reader_args[topk_common_args::search_length] = shape_args.search_len;
-    reader_args[topk_common_args::input_row_bytes] = shape_args.input_row_bytes;
-    reader_args[topk_common_args::assigned_rows] = shape_args.num_rows;
-    compute_args[topk_common_args::compute_search_length] = shape_args.search_len;
+    return make_run_args(operation_attributes, tensor_args, tensor_return_value);
 }
 
 }  // namespace ttnn::operations::experimental::quasar::topk_large_indices::program

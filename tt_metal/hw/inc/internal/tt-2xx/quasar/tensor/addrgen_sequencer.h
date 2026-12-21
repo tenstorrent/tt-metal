@@ -818,8 +818,6 @@ TT_TA_SEEK_NOINLINE inline bool serve_on_side_slow(
         const uint32_t prev_gap = s.last_hit ? s.stride : s.last_gap;  // the previous request's gap
         const uint32_t step = gap == prev_gap ? gap : 1;
         (void)pop_side<S>(i - s.next);
-        // The skip's pop result is unused: keep it from being in flight with the next one (AIHWE-6506).
-        overlay::rocc_nop();
         s.last_gap = gap;
         s.stride = step;
         s.last = i;
