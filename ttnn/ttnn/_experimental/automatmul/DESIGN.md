@@ -17395,12 +17395,16 @@ convert and native_create). Hook-off builds are identical to the head (830 + col
     thousand launches. A clock-ratio effect would explain the difference: the NoC runs at AICLK 0.8 GHz there, the GDDR does
     not, so replies drain relatively faster. That is not shown. The Galaxy does lock in X9-4's B arm (fabric acked writes
     + ours).
-  - What would confirm PF-7 on device: pf3m vs pf3w (or today's P2 vs P1) alternating on a QB2 die that hangs (p05t03 was;
-    QB2 unavailable now).
+  - **Confirmed on QB2 (exabox 299717, qb2-120-p01t07 die 0, tree 97781dd8448):** PF-7's exact 2026-11-26 plan (ff1_8b
+    M 4096 with 2D_NOB=2:1:2: three transposed N chunks, nob 2, 11 x 10, pcm 6). P2 (acked writers) stalled in its first
+    process, inside the traced soak; killed, reset, health OK. P1 (today's posted writers + fence) ran 30 processes,
+    6.05e5 calls, 0 stalls, PCC 0.999883. The posted-nob race on QB2 (q27_gateup_p4k inplace nob, pcn 25) ran 100 k
+    producer calls with 0 bad words on both NoCs, planted check 1. The 11-26 wedge was the response-VC lock, and the KRN
+    writers remove it.
   - The record stands on: PF3's write-placement bisection (writes inside vs after the K loop: 6 / 14 vs 0 / 30), the
     lock's conditions present only in the hanging form, and the current writers removing condition (2) by construction
     (launch check `guard::dram` refuses any acked-write program).
-- **nob back on (separate commit, after the device checks the coordinator asked for):** the planner offers NOB_MAX 2 /
+- **nob back on: proposed, not landed (NOB1):** the planner offers NOB_MAX 2 /
   NOBW_MAX 3 again (`Planner::cand_kw`; sparse keeps 1; the collectives' 2D programs already build nob 1). Hook `2D_NOB=1`
   restores the old planner.
   - Offline: 10 / 332 release and 15 / 498 per-die picks move, priced -2 .. -11 %.
@@ -17410,8 +17414,10 @@ convert and native_create). Hook-off builds are identical to the head (830 + col
   - Race of the nob path (p_race soak = q27_gateup_p4k inplace, transposed nob): 100 k producer calls, consumers on NoC0
     and NoC1, 0 bad words, planted check 1.
   - The 1.65e6 posted-nob soak calls above: 0 stalls.
-  - Not measured: the QB2 moves (q27_down / gateup_p4k, qkvg_p2k inplace on QB2; the 15 per-die moves). QB2 is
-    unavailable (§4 HANG2-1).
+  - QB2 moves not measured validly: 299717's QB2 periods are quantized (§4 HANG2-1 (c)).
+  - Not landed: the default commit failed two landing gates. Planning went to 205 ms max: cost2d::plan runs plan_one a
+    second time with nob. Fused-bias plans hit the builder's TT_FATAL (nob with a bias); fixed in b44e161cacf, not
+    re-gated. Both commits were reverted on tcheda/automatmul-hang2 (194607e8242, b44e161cacf, kept in history for NOB1).
 - **GLX-11 (one 1D hang in ~1e9 launches, 2026-11-27): covered by construction and by a soak.**
   - The hung program (bf8 LoFi M 128 K 2560 N 4160: 1D pcn 2, K block 20, amm in0 sender, near; rebuilt offline with the
     AMM_1D_* switches) had acked NoC1 output writes (AMM_OUT_R1) and 2 KiB NoC1 in0 reads: statically lock-exposed.
@@ -18656,10 +18662,10 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
   back on the NoC0 door (completes if the hypothesis holds), or the readers' reads on VC 2 / 3. OPEN, not to be
   reproduced for now (coordinator, 2026-11-27: the stall wedged p04t03 past `tt-smi -r all` and the pool is short);
   free row + NoC0 stays excluded from the automatic choice.
-- **HANG2-1: QB2 confirmations not run (QB2 unavailable, 2026-12-21).** (a) PF-7 on a QB2 die: acked nob (`2D_NOB=2:3,
-  OUT_POSTED=0,DRAMCHK=0`) vs posted alternating, under the hang rules (a Galaxy die did not lock in 7.3e5 calls); (b) X9-4's
-  arm B vs A on a QB2 ring; (c) the nob commit's QB2 pick moves (q27_down / gateup_p4k, qkvg_p2k inplace, 15 per-die)
-  ABBA new <= old <= tt. Scripts scratchpad/hang2/scripts (hang2x_inner.sh, hang2p_inner.sh; KIND=qb2 needs the mesh (1, 4)).
+- **HANG2-1: QB2 confirmations.** (a) DONE (exabox 299717, §2.108): PF-7's acked nob stalls on a QB2 die (1st process);
+  the posted writers ran 6.05e5 calls clean. (b) Not run: X9-4's arm B vs A on a QB2 ring (B reproduced on a Galaxy).
+  (c) Open, with nob's default (NOB1): the QB2 nob ABBA of 299717 is not usable, because every sustained period on p01t07
+  snaps to multiples of ~250.2 us (new, old and tt alike; burst numbers are not snapped). Re-run on another QB2 node. Scripts scratchpad/hang2/scripts (hang2x_inner.sh, hang2p_inner.sh; KIND=qb2 needs the mesh (1, 4)).
 - **X7-2: aa12bcf cannot run the fused collectives** (`ttnn.get_forwarding_link_indices` / `setup_fabric_connection`
   take no mesh argument there). A shim in `_ccl.Ring` / `eth_channels` / `die_programs` would be small; the kernels'
   fabric API (scatter + fused increment headers, `send_payload_*`) exists in aa12bcf but is untested there.
