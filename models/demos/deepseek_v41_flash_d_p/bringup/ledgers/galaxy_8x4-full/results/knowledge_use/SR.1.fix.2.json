@@ -1,0 +1,19 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "SR.1",
+  "role": "fix",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T16:30:35",
+  "head": "21f08a299fd",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml"
+  ]
+ }
+}

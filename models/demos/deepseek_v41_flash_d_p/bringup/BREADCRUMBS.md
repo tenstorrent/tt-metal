@@ -1367,3 +1367,65 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   records of the server-order rows, sentinel elsewhere); encodes 1 a chunk, 0 in a write. test_kv_layout: 320 B
   records read through the table == the host packer's.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate PW.1 --spec $BRINGUP_SPEC --check`.
+
+## SR.1 (fix, attempt 4, 2026-12-21): why 4-bit served KV was slower than 16-bit at 4x2k / 1M
+- STEP 1 measured first (OV-173). tests/perf/test_sr1_served_profile.py is test_pk82_seg_profile's harness, both
+  COMPRESS_KV_SERVED sides in one load (each side allocates its KV cache and states inside its switch: the format is
+  read at allocation and state build). The real-time profiler, per (section, op).
+- Cause: RG.1's `_copy_records` (page_copy_many, chunk_program PAGE_MULTI) ran on page_copy's 4 cores: 3 calls, 3.99
+  ms a 4x2k chunk at 1M, against the 16-bit pack's (ckv_bfp4_rows_targets on the DM grid) 1.43 ms. The gather engine's
+  drain grew 0.58 -> 2.28 ms because its walk starts after the pack / copy (DS41-598). OV-174's premise holds: the
+  copy was slow only because of its cores.
+- Tried the owner's direction first: the owned send and the engine read the records straight from the ND-sharded slab.
+  - Kernels `read_run`; the derive adds each segment's slot rows from launch values, so the template holds no slot.
+  - Byte-identical on 32 chips, but slower: drain 5.9 / 7.0 ms, wall 112-119 vs 101-102. Each row goes to G-1 = 7
+    chips one at a time, and a destination bank run is one 320 B read a row of the 16-row-shard slab.
+  - Reverted; kept as /scratch/dnijemcevic/sr1/sr1_inplace_read.patch (OV-174: disagree, evidence in
+    results/SR.1_report.md).
+- Shipped: `page_copy_many(segs, grid=...)` (tt/page_copy.py). `_copy_records` passes `dm_grid()` (whole compute grid;
+  a gather-hide region's compute sub-device inside one): the cores the 16-bit pack used, data movement only.
+  - Fork ds41/chunk_program PAGE_MULTI: optional plan consts (grid x, grid y), and with them the segments' args as
+    common runtime args (page_multi.cpp ct COMMON).
+  - Per-core args on ~120 cores cost ~1.9 ms of host at 4x2k @ 131072.
+  - Copy 0.82 ms / 3 calls. Every cell's wall <= bf16 (4x2k @1M 102.3 -> 101.3, @131k 88.4 -> 85.4; 1x8k @1M 99.4 ->
+    98.2). Device within noise at 4x2k @1M (+0.33 / -0.34 in two runs), lower elsewhere.
+- The owned send and gather engine kernels are unchanged (OV-174: their 4-core collectives stay as they are).
+- Diff vs main: none (ds41/chunk_program is DS41's own op, no main counterpart). The delta in its factory: the
+  optional grid consts and common args for PAGE_MULTI (page_multi.cpp: COMMON ct flag at index 4, the accessors from
+  5). Every 4-const plan builds the program it built before, with flag 0.
+- Rule 20, per-chunk values: the copy's source row (slab.batch R + a), destination row and count are common runtime
+  args (patched a call, not in the key). The key holds the geometry, segment count and grid.
+- Rule 18, core map: copy = data movement on every dm_grid core; no matmul.
+- Gotcha: the resident reloads model Python in place while a queued run waits. Do not edit tt/ code while a
+  measurement of HEAD is queued (attempt 4's first profile nearly ran half-applied kernels; stash first).
+- Tests: test_compress_kv_served owned / engine cases. The S caches now sit at slots 2 / 0 / 1 (engine: 1) and layer
+  row 1 of one engine-style slab, with decoys in the other (slot, layer)s. Buffers == the bf16 pack's, isolated.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate SR.1 --spec $BRINGUP_SPEC --check`. Profile:
+  `BRINGUP_CHUNK=8192 <the gate's packed env> SR1_POS=131072,1024000 SR1_CASES=4x2k,1x8k scripts/run_safe_pytest.sh
+  --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_sr1_served_profile.py` (resident submit).
+
+## SR.1 (fix, attempt 5, 2026-12-21): page_copy_many test, one copy program for every layout
+- OV-175: test_compress_kv_served.py::test_page_copy_many_grids (mesh, no model). It calls page_copy_many against a
+  torch copy, with grid=None (the window carry's and the compressor rotation's path), the whole compute grid (12 x 10)
+  and a gather-hide region's dm_grid (11 x 10). Segments: 1, 7 and 33 rows in one segment and split over two, and 3
+  segments of 1 / 31 / 100 rows from two sources. Every chip holds its own random bytes. Passed on 32 chips.
+- test_no_rebuild (attempt 4's check) failed: lanes6mix 2 builds, lanes8mix 1 build, all `chunk_program` @
+  page_copy.py `_many` (the plan hash). Cause: PAGE_MULTI's plan holds the segment count. A record copy has one
+  segment a segment of the owned group, and a single-entry copy now takes `_many` too (before it took page_copy).
+  A fresh layout's count therefore built a program (DS41-599).
+  - Fix: `page_copy_many(grid=...)` always passes MAX_SEGS = 32 segment slots. The unused slots are (src0, dst0, 0, 0,
+    0), which copy nothing; ckv_bfp4_rows_targets' MAX_TARGETS slots work the same way.
+  - Result: one program a (geometry, grid), whatever the layout.
+  - grid=None callers (2 segments each) are unchanged.
+- Per-chunk values the change touches: each slot's source row, destination row and count are PAGE_MULTI common
+  runtime args (values), patched every call. The buffers are io bindings. Nothing goes into the key except the
+  geometry and the grid.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate SR.1 --spec $BRINGUP_SPEC --check`.
+
+## SR.1 (fix, attempt 6, 2026-12-21): finish (OV-176)
+- Deleted tests/perf/test_sr1_ladder_ops.py (attempt 5's perf test; OV-176: measurement is SR.2's). The profile test
+  tests/perf/test_sr1_served_profile.py (step 1's per-op profile) stays.
+- DS41-598's detail link resolves (knowledge.check prints no error for it; the section is in known_issues_detail.md).
+- Gate unit SR.1#test_compress_kv_served: PASS (9 tests, test_page_copy_many_grids on 32 chips). No code change
+  in this attempt; no per-chunk value touched beyond attempt 5's list.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate SR.1 --spec $BRINGUP_SPEC --check`.

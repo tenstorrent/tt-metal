@@ -29,7 +29,9 @@ owned_tails_prepare + owned_tails_send, several segments at different histories,
 single chunk's gather engine (single_gather.SingleEngine: its pack into the record buffer the engine walks, then the
 drain) move S's served records as they are (no pack): every chip's rows of the history buffer equal byte for byte
 the ones U's packs produce, and each chip holds only its own segment's history (isolation: the owners' records of
-that segment's cache, nothing of another segment's).
+that segment's cache, nothing of another segment's). SR.1: the record copy runs on the data-movement grid; S's caches
+sit at different slots and a nonzero layer row of one engine-style slab [slots x layers, 1, R, 320] (a wrong source
+row copies another segment's records or an empty row), and the engine's record buffer equals U's pack on every chip.
 """
 
 import pytest
@@ -188,11 +190,12 @@ def test_compress_kv_served(mesh_device, monkeypatch):
 RATIO = 2
 
 
-def _pair(mesh, tables, max_seq, monkeypatch, layer_s: int, layer_u: int):
+def _pair(mesh, tables, max_seq, monkeypatch, layer_s: int, layer_u: int, slab=None):
     """A served-records cache S and a bf16 cache U of one geometry, each holding its source's history buffer (P.75's
-    key (rows, layer): S and U each their own buffer, so nothing either leaves behind can satisfy the other's check)."""
+    key (rows, layer): S and U each their own buffer, so nothing either leaves behind can satisfy the other's check).
+    ``slab`` (SR.1): S's (slot, layer) of an engine-style slab (``_slab``), else its own."""
     _set(monkeypatch, COMPRESS_KV_SERVED="bfp4_rows")
-    s = C.TtServedRows(mesh, tables, max_seq, WIDTH, RATIO, dedup=True, attn_table=True, bfp4_served=True)
+    s = C.TtServedRows(mesh, tables, max_seq, WIDTH, RATIO, dedup=True, attn_table=True, bfp4_served=True, slab=slab)
     _set(monkeypatch, COMPRESS_KV_SERVED="bf16")
     u = C.TtServedRows(mesh, tables, max_seq, WIDTH, RATIO, dedup=True, attn_table=True)
     assert s.bfp4_served and not u.bfp4_served
@@ -224,6 +227,18 @@ def _common(mesh_device, monkeypatch):
     _set(monkeypatch, HISTORY_FORMAT="bfp4", HISTORY_GATHER_HIDE="on")
     chunk = int(spec().get("target.chunk"))
     return chunk, WindowTables(mesh_device, chunk)
+
+
+def _slab(mesh, tables, max_seq, monkeypatch, slots: int, layers: int):
+    """SR.1: an engine-style served records tensor [slots x layers, 1, crows, 320] uint8 (tt/served.alloc_served, the
+    shard of one 32-token record), zeroed: S caches bind (slot, layer row)s of it (CacheSlab)."""
+    from models.demos.deepseek_v41_flash_d_p.tt.served import alloc_served
+
+    _set(monkeypatch, COMPRESS_KV_SERVED="bfp4_rows")
+    probe = C.TtServedRows(mesh, tables, max_seq, WIDTH, RATIO, dedup=True, bfp4_served=True)
+    crows = int(probe.crows)
+    probe.free()
+    return alloc_served(mesh, history_gather.REC, crows, 32 // RATIO, slots * layers, dedup=True, dtype=ttnn.uint8)
 
 
 def _zero(buf) -> None:
@@ -270,9 +285,11 @@ def test_owned_gather_served(mesh_device, monkeypatch):
     max_seq = 5 * chunk
     gen = torch.Generator().manual_seed(91)
     S, U, locs = [], [], []
+    slots, layers, row = [2, 0, 1], 2, 1  # (SR.1: every segment its own slot of one slab, a nonzero layer row)
+    big = _slab(mesh, tables, max_seq, monkeypatch, len(starts), layers)
     try:
-        for st in starts:
-            s, u = _pair(mesh, tables, max_seq, monkeypatch, 2, 8)
+        for st, sl in zip(starts, slots):
+            s, u = _pair(mesh, tables, max_seq, monkeypatch, 2, 8, slab=CacheSlab(big, slot=sl, row=row, layers=layers))
             S.append(s)
             U.append(u)
             _fill(mesh, s, u, chunk, st + chunk, gen)  # (the history and the chunk's own write)
@@ -305,6 +322,7 @@ def test_owned_gather_served(mesh_device, monkeypatch):
             b.free()
         for c in S + U:
             c.free()
+        ttnn.deallocate(big)
         history_gather.new_chunk()
 
 
@@ -327,8 +345,29 @@ def test_engine_gather_served(mesh_device, monkeypatch):
     n = mesh.shape[0] * mesh.shape[1]
     start = 3 * chunk
     gen = torch.Generator().manual_seed(93)
-    s, u = _pair(mesh, tables, 5 * chunk, monkeypatch, 2, 8)
+    # SR.1: S at slot 1, layer row 1 of a 2 x 2 slab; the other (slot, layer)s hold other records (a wrong source row
+    # copies them)
+    big = _slab(mesh, tables, 5 * chunk, monkeypatch, 2, 2)
+    s, u = _pair(mesh, tables, 5 * chunk, monkeypatch, 2, 8, slab=CacheSlab(big, slot=1, row=1, layers=2))
+    decoys = []
     try:
+        for sl, rw in ((0, 1), (1, 0), (0, 0)):
+            _set(monkeypatch, COMPRESS_KV_SERVED="bfp4_rows")
+            d = C.TtServedRows(
+                mesh,
+                tables,
+                5 * chunk,
+                WIDTH,
+                RATIO,
+                dedup=True,
+                bfp4_served=True,
+                slab=CacheSlab(big, slot=sl, row=rw, layers=2),
+            )
+            decoys.append(d)
+            for a in range(0, start + chunk, chunk):
+                t = _rows(mesh, (torch.randn(chunk // RATIO, WIDTH, generator=gen) * 3.0).to(torch.bfloat16).float())
+                d.write(t, a, a + chunk)
+                ttnn.deallocate(t)
         _fill(mesh, s, u, chunk, start + chunk, gen)
         R = int(s.slab.rows)
         h = (start // chunk) * (s.stripe // RATIO)
@@ -359,7 +398,70 @@ def test_engine_gather_served(mesh_device, monkeypatch):
         single_gather.finish()
         s.free()
         u.free()
+        for d in decoys:
+            d.free()
+        ttnn.deallocate(big)
         history_gather.new_chunk()
+
+
+@mesh_parametrize
+def test_page_copy_many_grids(mesh_device, monkeypatch):
+    """SR.1 (OV-175): ``page_copy_many`` against a torch copy of the same pages, for grid=None (page_copy's NCORES row:
+    the attention window carry, the compressor rotation) and the record copy's grids (the whole compute grid, 12 x 10
+    on the Galaxy, and a gather-hide region's dm_grid): one segment of 1 / 7 / 33 rows, the same totals split over two
+    segments (fewer rows than cores: most cores copy nothing), and 3 segments of 1, 31 and 100 rows from two sources.
+    Every chip holds its own source bytes; its destination must equal the torch copy byte for byte (rows outside the
+    segments keep their sentinel)."""
+    if mesh_device is None:
+        pytest.skip("device test")
+    from models.demos.deepseek_v41_flash_d_p.tt import cores
+    from models.demos.deepseek_v41_flash_d_p.tt.page_copy import page_copy_many
+
+    mesh = mesh_device
+    REC = history_gather.REC
+    cores.init_caps(mesh)
+    full = mesh.compute_with_storage_grid_size()
+    with cores.nonmm_on_mm_grid():
+        region = cores.dm_grid(mesh)
+    grids = [None, full] + ([region] if region is not None and (region.x, region.y) != (full.x, full.y) else [])
+    gen = torch.Generator().manual_seed(175)
+    shp = tuple(mesh.shape)
+
+    def up(rows):
+        t = torch.randint(0, 256, (shp[0], shp[1], rows, REC), generator=gen, dtype=torch.uint8)
+        return C._upload(mesh, t, ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, (0, 1))
+
+    A, B = up(300), up(200)
+    host = {"A": _chips(A, REC), "B": _chips(B, REC)}
+    srcs = {"A": A, "B": B}
+    cases = [  # (source, s0, d0, n) a segment
+        [("A", 5, 9, 1)],
+        [("B", 3, 0, 7)],
+        [("B", 17, 50, 33)],
+        [("A", 40, 100, 3), ("B", 0, 10, 4)],
+        [("A", 0, 0, 1), ("B", 160, 300, 32)],
+        [("A", 2, 1, 1), ("B", 50, 2, 31), ("A", 199, 33, 100)],
+    ]
+    try:
+        for g in grids:
+            for case in cases:
+                D = up(400)  # (a fresh destination: its random rows are the sentinel)
+                try:
+                    sentinel = _chips(D, REC)
+                    page_copy_many([(srcs[k], D, s0, d0, n) for k, s0, d0, n in case], grid=g)
+                    got = _chips(D, REC)
+                finally:
+                    ttnn.deallocate(D)
+                tag = f"grid {None if g is None else (g.x, g.y)}, segments {case}"
+                for chip, out in enumerate(got):
+                    want = sentinel[chip].clone()
+                    for k, s0, d0, n in case:
+                        want[d0 : d0 + n] = host[k][chip][s0 : s0 + n]
+                    bad = (out != want).any(dim=-1).nonzero().flatten()
+                    assert not bad.numel(), f"{tag}: chip {chip}: {bad.numel()} rows differ, first {bad[:4].tolist()}"
+    finally:
+        ttnn.deallocate(A)
+        ttnn.deallocate(B)
 
 
 # ---------------------------------------------------------------------------------------------- PW.1: record writes

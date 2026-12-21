@@ -1,0 +1,27 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [],
+ "cited_only": [
+  "DS41-596"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "SR.1",
+  "role": "fix",
+  "attempt": 5,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T19:20:46",
+  "head": "d8fff5d58fb",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SR.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_sr1_ladder_ops.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/page_copy.py"
+  ]
+ }
+}

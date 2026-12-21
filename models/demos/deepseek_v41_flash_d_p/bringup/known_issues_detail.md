@@ -1996,3 +1996,17 @@ First cut of the transpose used transpose_tile (fp32: unpack to DEST + a 32-bit 
 same bytes, slower; the unpacker's transpose into srcA (the bf16 path) gives the untilize's conversions and costs ~80
 unpacker cycles a tile. The reader's first row-gate expansion (per-element index math) made compute wait +270 cycles a
 tile at 131072 (QWait 594 vs 327); the word-pair form is below IL.0's (288).
+
+## RG.1's served-record copy on page_copy's 4 cores made 4-bit served KV slower than 16-bit; reading the slab in place is slower still
+- Per-op profile, real-time profiler, 4x2k @ 1024000, one load, both formats (results/SR.1_report.md):
+  - HEAD's bfp4_rows: `chunk_program` PAGE_MULTI (RG.1's `_copy_records`), 3 calls, 3.991 ms (1.33 a call, 4 cores).
+  - bf16: `ckv_bfp4_rows_targets` (DM grid), 3 calls, 1.425 ms.
+  - The gather engine's drain: 2.284 vs 0.580 ms.
+- Reading the slab in place: the owned send / engine address the ND slab as an interleaved buffer of 2^s rows a page
+  (ROUND_ROBIN_1D over every bank: shard j in bank j % banks, tensor_accessor.h). The bytes were right (32 chips, nonzero
+  slots / layer rows). Drain 5.94 ms (one read a row), 7.03 ms (stateful reads, one address a shard); wall 112-119 vs
+  101-102 ms. Each source row is sent once per destination chip, and a destination bank run is one read a row of the
+  slab. Patch: /scratch/dnijemcevic/sr1/sr1_inplace_read.patch.
+- Shipped: page_copy_many(grid=dm_grid) (chunk_program PAGE_MULTI consts + (x, y)), the segments' args as common
+  runtime args. Copy 0.817 ms / 3 calls. 4x2k @ 1M wall 102.3 -> 101.3, device 91.72 -> 92.05 (other run 92.95 ->
+  92.61). Per-core args on ~120 cores cost ~1.9 ms of host at 4x2k @ 131072.

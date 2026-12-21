@@ -1,0 +1,63 @@
+{
+ "used": [
+  {
+   "id": "DS41-599",
+   "how": "the no_rebuild cause behind page_copy_many's fixed MAX_SEGS slots, which test_page_copy_many_grids covers (1..3 segments on one program per grid)",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work; attempt 6 only finishes the test and docs"
+  },
+  {
+   "id": "OV-172",
+   "answer": "done",
+   "evidence": "page_copy_many(grid=dm_grid) on the DM grid, no core-count rule (attempt 4/5 code, unchanged)"
+  },
+  {
+   "id": "OV-173",
+   "answer": "done",
+   "evidence": "per-op profile in results/SR.1_report.md attributed the +3 ms to the 4-core copy (3.99 vs 1.43 ms) and engine drain"
+  },
+  {
+   "id": "OV-174",
+   "answer": "disagree",
+   "evidence": "in-place read of the ND-sharded slab measured slower (drain 5.9-7.0 ms, wall 112-119 vs 101-102 ms; DS41-598, known_issues_detail.md); shipped the copy on the DM grid instead; gather engine's 4-core collectives unchanged"
+  },
+  {
+   "id": "OV-175",
+   "answer": "done",
+   "evidence": "tests/test_compress_kv_served.py::test_page_copy_many_grids: grid None / full 12x10 / dm_grid, totals 1/7/33, 1/31/100 segments; PASS on 32 chips (SR.1 units log)"
+  },
+  {
+   "id": "OV-176",
+   "answer": "done",
+   "evidence": "ran only SR.1#test_compress_kv_served (PASS); deleted tests/perf/test_sr1_ladder_ops.py; DS41-598 detail link resolves per knowledge.check"
+  }
+ ],
+ "cited_only": [
+  "DS41-283",
+  "DS41-598"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "SR.1",
+  "role": "fix",
+  "attempt": 6,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T19:24:21",
+  "head": "d8fff5d58fb",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SR.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/SR.1.fix.6.json"
+  ]
+ }
+}

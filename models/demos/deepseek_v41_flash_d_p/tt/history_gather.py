@@ -449,7 +449,16 @@ def _copy_records(entries: list) -> ttnn.Tensor:
         b = min(-(-hi // 32) * 32, R)
         assert 0 <= a < b <= R, (lo, hi, a, b, R)
         segs.append((slab.tensor, loc.tensor, slab.batch * R + a, a, b - a))
-    page_copy_many(segs)
+    # SR.1 (OWNER 2026-12-21): on the data-movement grid the pack it replaces ran on (dm_grid: the whole grid, a
+    # gather-hide region's compute sub-device inside one), not page_copy's 4 cores: at 4x2k / 1M the 4-core copy cost
+    # 3.99 ms device a chunk (3 calls) against the 16-bit pack's 1.43 ms, and delayed the gather engine's walk (its
+    # drain 0.58 -> 2.28 ms). Data movement only (no matmul, agent rule 18). Reading the slab in place instead (the
+    # owned send and the engine addressing the ND-sharded slab) measured slower: one 320 B read a row a destination
+    # (results/SR.1_report.md).
+    g = dm_grid(segs[0][0].device())
+    if g is None:
+        g = segs[0][0].device().compute_with_storage_grid_size()
+    page_copy_many(segs, grid=g)
     for ckv, lo, hi, loc in entries:
         loc.tensor.update_tensor_topology(_topology(ckv))  # (host metadata, as _pack)
     STATS["record_copies"] = STATS.get("record_copies", 0) + len(entries)

@@ -158,19 +158,37 @@ def page_copy(
 
 
 _MANY: dict = {}  # (id(mesh), segments, source geometry, destination geometry) -> (mesh, plan)
+MAX_SEGS = (
+    32  # (SR.1: page_copy_many(grid=...)'s segment slots: a packed chunk's segments, at most one a chip of the 8x4)
+)
 
 
-def page_copy_many(segs: list) -> None:
+def page_copy_many(segs: list, grid=None) -> None:
     """NC.9: ``page_copy(src, dst, s0, d0, n)`` of every segment (src, dst, s0, d0, n), in ONE ttnn.chunk_program
     (PAGE_MULTI: one page size; every source one accessor geometry, every destination one; destinations disjoint, no
-    source a destination). The same bytes as the page copies one after the other; NATIVE_FUSIONS=off: those calls."""
+    source a destination). The same bytes as the page copies one after the other; NATIVE_FUSIONS=off: those calls.
+    ``grid`` (SR.1; a CoreCoord-like x, y): the program's cores, the rectangle from (0, 0) (a bulk copy: the pages
+    split over every core of the data-movement grid, tt/cores.dm_grid), else page_copy's NCORES row."""
     segs = [s for s in segs if int(s[4]) > 0]
     if not segs:
+        return
+    if grid is not None:  # (SR.1: one program on the grid, also for one segment)
+        # SR.1 (no_rebuild): the segment count is not in the program: MAX_SEGS argument slots, the unused ones
+        # (src0, dst0, 0, 0, 0) copy nothing (as ckv_bfp4_rows_targets' MAX_TARGETS slots): one program a (geometry,
+        # grid) for every layout, rule 20
+        assert len(segs) <= MAX_SEGS, (len(segs), MAX_SEGS)
+        pad = (segs[0][0], segs[0][1], 0, 0, 0)
+        _many(segs + [pad] * (MAX_SEGS - len(segs)), (int(grid.x), int(grid.y)))
         return
     if len(segs) == 1 or not fused():
         for src, dst, s0, d0, n in segs:
             page_copy(src, dst, s0, d0, n)
         return
+    _many(segs, None)
+
+
+def _many(segs: list, grid) -> None:
+    """``page_copy_many``'s one program (``grid`` (x, y): its cores' rectangle, else NCORES in a row)."""
     src0, dst0 = segs[0][0], segs[0][1]
     mesh = src0.device()
     gs, gd = _geo(src0), _geo(dst0)
@@ -178,13 +196,15 @@ def page_copy_many(segs: list) -> None:
         for src, dst, s0, d0, n in segs:
             page_copy(src, dst, s0, d0, n)
         return
-    key = (id(mesh), len(segs), gs, gd)
+    key = (id(mesh), len(segs), gs, gd, grid)
     hit = _MANY.get(key)
     if hit is None or hit[0] is not mesh:
         page = _page_bytes(src0)
         assert page == _page_bytes(dst0), (src0.shape, dst0.shape, src0.dtype, dst0.dtype)
         batch = max(1, BATCH_BYTES // (-(-page // 64) * 64))
-        hit = _MANY[key] = (mesh, native_plan(mesh, K_PAGE_MULTI, [page, batch, NCORES, len(segs)]))
+        cores = [NCORES] if grid is None else [grid[0] * grid[1]]
+        extra = [] if grid is None else [grid[0], grid[1]]
+        hit = _MANY[key] = (mesh, native_plan(mesh, K_PAGE_MULTI, [page, batch] + cores + [len(segs)] + extra))
     io, vals = [], []
     for src, dst, s0, d0, n in segs:
         io += [src, dst]

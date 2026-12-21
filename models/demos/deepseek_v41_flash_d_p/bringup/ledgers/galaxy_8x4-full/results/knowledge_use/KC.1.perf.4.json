@@ -1,0 +1,110 @@
+{
+ "used": [
+  {
+   "id": "DS41-596",
+   "how": "yielded the resident runner after editing test files (and again after a model edit a test imports through its package) so the units ran the new code",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-597",
+   "how": "the replay p mask keeps first*r <= t < valid*r like TtCompressor.records, so the rows rotated past ceil32(end) are zero records as in HEAD",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-594",
+   "how": "relied on RG.1's fix (the owned / engine gathers move the served records), so STEP 0 was not repeated (OV-159)",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-596",
+   "evidence": "its Fix says 'model / framework edits reload in place', but after a tt/packed_glued.py edit the resident logged 'reloaded' while tests/test_compress_kv_served.py::test_records_packed_lanes (which does `from ...tt import packed_glued as PG`) ran the old code (traceback '???' at the old line 783; run1/logs/KC.1.units.log, request 20261221-152019-8d16f2); a yield fixed it. New entry DS41-599",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "the native ds41_kv_compressor's single mesh-wide valid and how to serve its records where chips keep different rows (DS41-598)",
+  "on the resident runner the outermost test_*.py frame is test_resident.py / test_batch.py, not the unit's test"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding: the op's row set is enforced at build (_fused_check raises; galaxy_4x4 / loudbox / quietbox run off); the per-chip keep is a mask of p, not padding"
+  },
+  {
+   "id": "OV-159",
+   "answer": "done",
+   "evidence": "STEP 0 answered by RG.1/PW.1; host enqueue timed in the op probe (sync ms a call ~1 ms, the op ~32 us); KC.1_report.md lists which writes take the op's records: all of them"
+  },
+  {
+   "id": "OV-161",
+   "answer": "done",
+   "evidence": "the native op is used as in the tree; it has no per-chip valid, so per-chip keeps are applied to p before the op (one program, valid n always); no Python route"
+  },
+  {
+   "id": "OV-163",
+   "answer": "n/a",
+   "evidence": "superseded by OV-165 (PW.1 changed A): A and B measured interleaved in one load"
+  },
+  {
+   "id": "OV-164",
+   "answer": "n/a",
+   "evidence": "attempt 2 stop; attempt-2 edits re-applied on PW.1 per OV-165"
+  },
+  {
+   "id": "OV-165",
+   "answer": "done",
+   "evidence": "the op's records enter at PW.1's encode point on every write path incl. 4x2k (reach 4x2k: 8 calls, 8 served, 0 encodes of ckv); env read removed from compressor.py (settings_lint 0 violations); A/B re-probed interleaved: 4x2k@1024000 -0.13 wall / -0.14 device ms, single@131072 / @1024000 in results/probes/KC.1.json"
+  },
+  {
+   "id": "OV-168",
+   "answer": "done",
+   "evidence": "16-bit path not re-measured; KC.1_report.md puts LD.2 / IX.7 rows for the packed_walls cells next to B (B's ladder cells not run: gate refused by F283)"
+  },
+  {
+   "id": "OV-169",
+   "answer": "done",
+   "evidence": "continued from the tree's edits; gate gains test_long_golden_packed_l02"
+  },
+  {
+   "id": "OV-170",
+   "answer": "done",
+   "evidence": "tests/packed/test_long_golden_packed_l02.py: why += no packed call took the block top-k / a due call was not packed (asserted via lgp_paths_on); limits untouched; not run (gate refused: F283, 2 loads 5120 + 8192, present since a7aa6395816)"
+  }
+ ],
+ "cited_only": [
+  "DS41-598",
+  "DS41-599"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "KC.1",
+  "role": "perf",
+  "attempt": 4,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T15:27:23",
+  "head": "545fa76abd7",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/KC.1.perf.4.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/KC.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_packed_l02.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_op_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/compressor.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

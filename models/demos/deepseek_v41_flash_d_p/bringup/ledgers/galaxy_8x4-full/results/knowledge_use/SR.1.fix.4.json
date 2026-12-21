@@ -1,0 +1,94 @@
+{
+ "used": [
+  {
+   "id": "DS41-594",
+   "how": "RG.1's _copy_records is the change STEP 1 measured; the record buffer route it set up is kept, the copy moved to the DM grid",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "K-83",
+   "how": "read section deltas (attention +1.54 vs device -0.34; drain +0.6 / -0.06) as sub-device booking jitter; judged by walls, per-op rows and device totals over two runs",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-596",
+   "how": "yielded the resident runner after test edits and C++ builds so units ran the edited test in a fresh process",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-487",
+   "how": "per-chunk copy values kept out of the program key; moved PAGE_MULTI's segment args to common runtime args like ckv_bfp4_rows_targets' common-arg slots",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-452",
+   "how": "used test_pk82_seg_profile's per-(section, op) real-time profile harness as the base of tests/perf/test_sr1_served_profile.py",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "ND-sharded ROUND_ROBIN_1D DRAM tensors over every bank lie exactly like an interleaved buffer whose page is one shard (tensor_accessor.h round_robin_mapping, DRAM bank_x = interleaved bank id): usable to read a served slab with an interleaved accessor",
+  "the owned send / gather engine send each source row once per destination chip: any per-row source read multiplies by G-1, so their sources must be bank-run contiguous",
+  "the resident runner reloads model Python in place, also into a queued request: a HEAD measurement queued behind another job runs whatever is in the tree when it starts"
+ ],
+ "cited_only": [],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or inflated work: the copy moves exactly the entries' rows [lo//32*32, ceil32(hi)) as RG.1 did, on more cores"
+  },
+  {
+   "id": "OV-172",
+   "answer": "done",
+   "evidence": "speed measured against the 16-bit path in one load (4x2k and 1x8k at 131072 / 1024000): walls 101.3 vs 102.3, 85.4 vs 88.4, 98.2 vs 99.4, 83.9 vs 85.8; no core-count rule added (results/SR.1_report.md)"
+  },
+  {
+   "id": "OV-173",
+   "answer": "done",
+   "evidence": "STEP 1 per-op profile before any change: the +3 ms = chunk_program copy 3.99 ms (vs pack 1.43) + gather_engine drain +1.70 (resident/logs/20261221-163413.run0.log)"
+  },
+  {
+   "id": "OV-174",
+   "answer": "disagree",
+   "evidence": "premise confirmed (the copy was slow only because it ran on 4 cores: on the DM grid 0.82 ms vs the pack's 1.42). 'No copy, read in place' was built and is byte-identical, but measured slower: engine drain 5.94 / 7.03 ms vs 0.6-1.1, 4x2k@1M wall 118.6 / 112.0 vs 101-102 (logs 20261221-170343, 20261221-171047), because the owned send and engine read each row once per destination (G-1=7) and the 16-row-shard slab turns a bank run into one 320 B read a row. Shipped the DM-grid copy; in-place patch kept at /scratch/dnijemcevic/sr1/sr1_inplace_read.patch. The engine's 4-core collectives are unchanged."
+  }
+ ],
+ "notes": [
+  "The stale KC.1 A/B 'new' request (20261221-161651, queued by an earlier task) was revived when this attempt started the resident runner. It ran ~10 minutes while this attempt's in-place edits were briefly in the tree; its packed runs failed on the owned-send value-count TT_FATAL. Its results under run1/ab/KC.1/new are not valid measurements of KC.1.",
+  "NON-MODEL CHANGE: none"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "SR.1",
+  "role": "fix",
+  "attempt": 4,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T17:49:50",
+  "head": "2e8976f1f6b",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SR.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SR.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/SR.1.fix.4.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_sr1_served_profile.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/history_gather.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/page_copy.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/chunk_program/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/chunk_program/README.md",
+   "ttnn/ttnn/bringup/ds41/chunk_program/device/chunk_program_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/chunk_program/device/kernels/page_multi.cpp"
+  ]
+ }
+}

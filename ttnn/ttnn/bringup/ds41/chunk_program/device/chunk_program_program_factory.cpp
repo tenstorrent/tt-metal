@@ -164,27 +164,32 @@ ProgramDescriptor page_copy(
 }
 
 // ------------------------------------------------------------------------------------------------ page copy, many
-// NC.9 consts: [page, batch, cores, segments]; io (src, dst) x segments; values (s0, d0, n) x segments: dst's pages
-// [d0, d0 + n) <- src's pages [s0, s0 + n) of every segment, in ONE program (the bytes of the segments' page copies
-// one after the other, on page_copy's cores; the segments' destinations do not overlap and no source is a
-// destination: the model's calls, tt/page_copy.page_copy_many)
+// NC.9 consts: [page, batch, cores, segments(, grid x, grid y)]; io (src, dst) x segments; values (s0, d0, n) x
+// segments: dst's pages [d0, d0 + n) <- src's pages [s0, s0 + n) of every segment, in ONE program (the bytes of the
+// segments' page copies one after the other, on page_copy's cores; the segments' destinations do not overlap and no
+// source is a destination: the model's calls, tt/page_copy.page_copy_many). SR.1: with (grid x, grid y), cores =
+// x y on the rectangle from (0, 0), core c at (c % x, c / x) (the same split of the pages over c); without, a row of
+// `cores` from (0, 0) as before.
 ProgramDescriptor page_multi(
     const ChunkPlan& p,
     const std::vector<Tensor>& io,
     const std::vector<uint32_t>& values,
     std::vector<SlotRef>& slots) {
     const uint32_t page = p.consts.at(0), batch = p.consts.at(1), nc = p.consts.at(2), nseg = p.consts.at(3);
-    const CoreRangeSet crs = rect(0, 0, nc - 1, 0);
+    const bool grid = p.consts.size() >= 6;
+    const uint32_t gx = grid ? p.consts.at(4) : nc, gy = grid ? p.consts.at(5) : 1;
+    TT_FATAL(gx >= 1 && gy >= 1 && gx * gy == nc, "chunk_program page_multi: grid {} x {} != {} cores", gx, gy, nc);
+    const CoreRangeSet crs = rect(0, 0, gx - 1, gy - 1);
     ProgramDescriptor prog;
     prog.cbs.push_back(byte_cb(64 + (batch * align64(page)), crs));
-    std::vector<uint32_t> ct{page, batch, nc, nseg};
+    std::vector<uint32_t> ct{page, batch, nc, nseg, grid ? 1u : 0u};
     append_accessor(ct, io.at(0));
     append_accessor(ct, io.at(1));
     KernelDescriptor k = dm_kernel("page_multi.cpp", crs, ct);
     for (uint32_t c = 0; c < nc; ++c) {
-        Args a{.kernel = 0, .core = CoreCoord{c, 0}, .io = io, .values = values, .slots = slots, .a = {}};
+        Args a{.kernel = 0, .core = CoreCoord{c % gx, c / gx}, .io = io, .values = values, .slots = slots, .a = {}};
         a.u(c);
-        for (uint32_t s = 0; s < nseg; ++s) {
+        for (uint32_t s = 0; s < nseg && !grid; ++s) {
             a.io_addr(2 * s);
             a.io_addr((2 * s) + 1);
             for (uint32_t j = 0; j < 3; ++j) {
@@ -192,6 +197,24 @@ ProgramDescriptor page_multi(
             }
         }
         a.emit(k);
+    }
+    if (grid) {  // SR.1: the segments' args once for every core (common runtime args, patched once a call)
+        KernelDescriptor::RTArgList common;
+        common.reserve(5 * nseg);
+        uint32_t idx = 0;
+        for (uint32_t s = 0; s < nseg; ++s) {
+            for (uint32_t j = 0; j < 2; ++j) {  // (src, dst: buffer bindings, as Args::io_addr)
+                const uint32_t i = (2 * s) + j;
+                slots.push_back(SlotRef{.kernel = 0, .core = {}, .index = idx++, .src = i, .common = true});
+                common.push_back(io.at(i).buffer());
+            }
+            for (uint32_t j = 0; j < 3; ++j) {  // (s0, d0, n: the call's values)
+                slots.push_back(
+                    SlotRef{.kernel = 0, .core = {}, .index = idx++, .src = kValue + (3 * s) + j, .common = true});
+                common.push_back(values.at((3 * s) + j));
+            }
+        }
+        k.emplace_common_runtime_args(common);
     }
     prog.kernels.push_back(std::move(k));
     return prog;
