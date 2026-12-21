@@ -52,9 +52,9 @@ void bind_untilize_with_unpadding(nb::module_& mod) {
             - Interleaved: DRAM and L1
             - Sharded input: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1, with an interleaved output or an L1 output of the same memory layout
             - Sharded output from an interleaved input: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; HEIGHT_SHARDED and WIDTH_SHARDED in DRAM
-            - A BLOCK_SHARDED input must hold one matrix: every dimension before the last two has size 1
-            - A WIDTH_SHARDED input keeps every dimension before the last two. With an interleaved output it must hold one matrix, and its padded width minus the output width must be less than its shard width. With a WIDTH_SHARDED output, the output width must equal the input's padded width or need every input shard: ``ceil(output_width / shard_width)`` equals the number of input cores
-            - A HEIGHT_SHARDED output from a HEIGHT_SHARDED input that holds more than one matrix keeps every row
+            - A BLOCK_SHARDED input must have size 1 in every dimension before the last two
+            - A HEIGHT_SHARDED or WIDTH_SHARDED input keeps every dimension before the last two. A WIDTH_SHARDED input with an interleaved output must have size 1 in every dimension before the last two, and its padded width minus the output width must be less than its shard width. With a WIDTH_SHARDED output, the output width must equal the input's padded width or need every input shard: ``ceil(output_width / shard_width)`` equals the number of input cores
+            - A HEIGHT_SHARDED output from a HEIGHT_SHARDED input with a dimension larger than 1 before the last two keeps every row
             - ND sharded: L1 and DRAM input with ROUND_ROBIN_1D shard distribution (the default), with an interleaved or sharded output; an ND sharded output needs an ND sharded input
             - A sharded output from an ND sharded input needs a shard width, in bytes, that is a multiple of the output buffer's alignment
     )doc";

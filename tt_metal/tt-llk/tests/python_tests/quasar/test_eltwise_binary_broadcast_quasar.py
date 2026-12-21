@@ -46,9 +46,11 @@ from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
     DEST_SYNC,
+    IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
+    MATH_TILE_SHAPE_COMPILE_TIME,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_FACES_C_DIM,
@@ -120,25 +122,11 @@ class MATH_SRC_FORMATS(TemplateParameter):
         return f"#define MATH_SRC_A_FORMAT {a}\n#define MATH_SRC_B_FORMAT {b}"
 
 
-@dataclass
-class MATH_TILE_SHAPE(TemplateParameter):
-    """``#define MATH_TILE_SHAPE_COMPILE_TIME``: the operand tile shape as compile-time values for the math thread, as the JIT build gives it to production kernels."""
-
-    math_face_r_dim: int
-    math_face_c_dim: int
-    math_num_faces_r_dim: int
-    math_num_faces_c_dim: int
-
-    def convert_to_cpp(self) -> str:
-        return "\n".join(
-            [
-                "#define MATH_TILE_SHAPE_COMPILE_TIME",
-                f"constexpr std::uint32_t MATH_TILE_FACE_R_DIM = {self.math_face_r_dim};",
-                f"constexpr std::uint32_t MATH_TILE_FACE_C_DIM = {self.math_face_c_dim};",
-                f"constexpr std::uint32_t MATH_TILE_NUM_FACES_R_DIM = {self.math_num_faces_r_dim};",
-                f"constexpr std::uint32_t MATH_TILE_NUM_FACES_C_DIM = {self.math_num_faces_c_dim};",
-            ]
-        )
+# The fidelity one phase short of each fidelity the Float32 phase check compares against.
+_FIDELITY_ONE_PHASE_FEWER = {
+    MathFidelity.HiFi3: MathFidelity.HiFi2,
+    MathFidelity.HiFi4: MathFidelity.HiFi3,
+}
 
 
 def binary_broadcast_tile_dimensions(formats, broadcast_type, *, is_perf=False):
@@ -278,19 +266,23 @@ def test_eltwise_binary_broadcast_quasar(
         if formats.input_format.is_mx_format()
         else formats.input_format_B
     )
-    golden_tensor = generate_golden(
-        mathop,
-        src_A,
-        bcast_src_B_tensor,
-        formats.output_format,
-        math_fidelity,
-        input_format=input_format,
-        input_format_B=input_format_B,
-        acc_to_dest=acc_to_dest,
-        tile_shape=tile_shape,
-        num_tiles_per_accumulation=num_tiles_per_accumulation,
-        dest_acc=dest_acc,
-    )
+
+    def golden_at(fidelity):
+        return generate_golden(
+            mathop,
+            src_A,
+            bcast_src_B_tensor,
+            formats.output_format,
+            fidelity,
+            input_format=input_format,
+            input_format_B=input_format_B,
+            acc_to_dest=acc_to_dest,
+            tile_shape=tile_shape,
+            num_tiles_per_accumulation=num_tiles_per_accumulation,
+            dest_acc=dest_acc,
+        )
+
+    golden_tensor = golden_at(math_fidelity)
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -309,16 +301,11 @@ def test_eltwise_binary_broadcast_quasar(
         compile_only(MATH_SRC_FORMATS(formats.input_format_B != formats.input_format))
     )
     if compile_time_math_shape:
-        templates.append(
-            compile_only(
-                MATH_TILE_SHAPE(
-                    tile_shape.face_r_dim,
-                    tile_shape.face_c_dim,
-                    tile_shape.num_faces_r_dim,
-                    tile_shape.num_faces_c_dim,
-                )
-            )
-        )
+        tile_rows, tile_cols = tile_shape.tile_dims
+        templates += [
+            compile_only(MATH_TILE_SHAPE_COMPILE_TIME()),
+            compile_only(IN_TILE_DIMS(tile_rows, tile_cols, tile_rows, tile_cols)),
+        ]
 
     test_config_kwargs = {
         "test_name": "sources/quasar/eltwise_binary_broadcast_quasar_test.cpp",
@@ -407,6 +394,28 @@ def test_eltwise_binary_broadcast_quasar(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
 
+    # The Float32 gate above (rtol and atol 0.05) accepts a column multiply that dropped one fidelity phase: that moves a result by
+    # less than the gate. For the column HiFi3 and HiFi4 Float32 multiplies the result must also sit no farther from the golden of its own
+    # fidelity than from the golden with one phase fewer (equal when the data gives the last phase no effect).
+    one_phase_fewer = _FIDELITY_ONE_PHASE_FEWER.get(math_fidelity)
+    if (
+        mathop == MathOperation.Elwmul
+        and broadcast_type == BroadcastType.Column
+        and one_phase_fewer is not None
+        and formats.input_format == DataFormat.Float32
+        and formats.input_format_B == DataFormat.Float32
+        and formats.output_format == DataFormat.Float32
+    ):
+        result = res_tensor.to(torch.float64)
+        error = (result - golden_tensor.to(torch.float64)).abs().sum()
+        error_phase_short = (
+            (result - golden_at(one_phase_fewer).to(torch.float64)).abs().sum()
+        )
+        assert error <= error_phase_short, (
+            f"Result is farther from the {math_fidelity.name} golden ({error.item():.6g}) "
+            f"than from the {one_phase_fewer.name} golden ({error_phase_short.item():.6g}): a fidelity phase is missing"
+        )
+
 
 @pytest.mark.quasar
 @parametrize(
@@ -465,6 +474,10 @@ def test_eltwise_binary_broadcast_mixed_formats_quasar(
     )
 
 
+# The compile-time build changes the tile shape, not the input size, so the first input dimensions of each tile shape are enough.
+MATH_TILE_SHAPE_INPUT_DIMS = 3
+
+
 @pytest.mark.quasar
 @parametrize(
     formats=[InputOutputFormat(DataFormat.Float32, DataFormat.Float32)],
@@ -476,21 +489,17 @@ def test_eltwise_binary_broadcast_mixed_formats_quasar(
         for fidelity in binary_broadcast_math_fidelities(formats, mathop)
         if fidelity in (MathFidelity.LoFi, MathFidelity.HiFi3)
     ],
-    dest_sync=[DestSync.Half],
-    unpack_to_dest=[False],
     tile_dimensions=lambda formats, broadcast_type: binary_broadcast_tile_dimensions(
         formats, broadcast_type, is_perf=False
     ),
     input_dimensions=runtime(
-        lambda dest_acc, dest_sync, tile_dimensions: binary_broadcast_input_dimensions(
-            dest_acc, dest_sync, tile_dimensions, is_perf=False
-        )[:3]
+        lambda dest_acc, tile_dimensions: binary_broadcast_input_dimensions(
+            dest_acc, DestSync.Half, tile_dimensions, is_perf=False
+        )[:MATH_TILE_SHAPE_INPUT_DIMS]
     ),
     acc_to_dest=lambda input_dimensions, tile_dimensions: binary_broadcast_acc_to_dest_modes(
         input_dimensions, tile_dimensions
     ),
-    run_types=[[PerfRunType.L1_TO_L1]],
-    loop_factor=[1],
 )
 def test_eltwise_binary_broadcast_math_tile_shape_quasar(
     formats,
@@ -498,13 +507,9 @@ def test_eltwise_binary_broadcast_math_tile_shape_quasar(
     mathop,
     broadcast_type,
     math_fidelity,
-    dest_sync,
-    unpack_to_dest,
     tile_dimensions,
     input_dimensions,
     acc_to_dest,
-    run_types,
-    loop_factor,
 ):
     """The functional test with the math thread's tile shape built in at compile time, as the perf builds do, checked against the same golden."""
     test_eltwise_binary_broadcast_quasar(
@@ -513,13 +518,13 @@ def test_eltwise_binary_broadcast_math_tile_shape_quasar(
         mathop,
         broadcast_type,
         math_fidelity,
-        dest_sync,
-        unpack_to_dest,
-        tile_dimensions,
-        input_dimensions,
-        acc_to_dest,
-        run_types,
-        loop_factor,
+        dest_sync=DestSync.Half,
+        unpack_to_dest=False,
+        tile_dimensions=tile_dimensions,
+        input_dimensions=input_dimensions,
+        acc_to_dest=acc_to_dest,
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
         compile_time_math_shape=True,
     )
 
