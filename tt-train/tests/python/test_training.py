@@ -499,11 +499,20 @@ def test_epochs_run_as_train_py_counts_them_and_the_epoch_comes_from_the_data(hf
 
 @pytest.mark.requires_device
 def test_the_validation_batch_size_batches_validation_alone(hf_dir):
-    """The validation before the first step scores the same tokens however they are batched."""
+    """``validation_batch_size`` rebatches validation without changing the training loader or the scored loss."""
+    rng = np.random.default_rng(1)
+    # 6 equal-length validation examples divide evenly by both batch_size=2 (3 batches) and batch_size=3 (2 batches).
+    val = []
+    for _ in range(6):
+        ids = rng.integers(1, 128, SEQ + 1).tolist()
+        val.append({"input_ids": ids[:-1], "labels": [-100] * 7 + ids[8:]})
+    provider = InMemoryProvider(_examples(8, seed=0), val)
+
     by_two, by_three = Record(), Record()
-    _run(Training([by_two], dataset=_provider()), _config(hf_dir, max_steps=1, eval_on_end=False))
-    config = _config(hf_dir, max_steps=1, eval_on_end=False, validation_batch_size=3)
-    _run(Training([by_three], dataset=_provider()), config)
+    t2 = Training([by_two], dataset=provider)
+    _run(t2, _config(hf_dir, max_steps=1, eval_on_end=False))
+    t3 = Training([by_three], dataset=provider)
+    _run(t3, _config(hf_dir, max_steps=1, eval_on_end=False, validation_batch_size=3))
     assert by_three.of("eval")[0][1] == pytest.approx(by_two.of("eval")[0][1], rel=2e-2)
 
 
