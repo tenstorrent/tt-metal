@@ -923,4 +923,46 @@ TEST_F(McastHostFixture, ChainSignalSourceAllocationAndWire) {
     EXPECT_EQ(compile_args(dense).size(), 4u);
 }
 
+TEST_F(McastHostFixture, RotatingFlagAllocatesDistinctSignalSource) {
+    const GroupInput rotating(grid({0, 0}, {3, 0}), {{0, 0}, {1, 0}});
+    auto flag = make_mcast(device_, {rotating});
+    const auto ct = compile_args(flag);
+    EXPECT_EQ(allocated_semaphores(flag).size(), 3u);
+    const std::set<uint32_t> roles{
+        emitted_semaphore(ct, wire::DATA_READY),
+        emitted_semaphore(ct, wire::CONSUMER_READY),
+        emitted_semaphore(ct, wire::SIGNAL_SOURCE)};
+    EXPECT_EQ(roles, (std::set<uint32_t>{0, 1, 2}));
+    EXPECT_EQ(wire::CompileTimeLayout(ct.front()).semaphore(wire::SIGNAL_SOURCE), 3u);
+
+    // Counter senders and fixed Flag senders use two semaphores.
+    auto counter = make_mcast(device_, {rotating}, {.data_ready = dataflow_kernel_lib::DataReadySignal::Counter});
+    EXPECT_EQ(allocated_semaphores(counter).size(), 2u);
+    EXPECT_EQ(emitted_semaphore(compile_args(counter), wire::SIGNAL_SOURCE), UNUSED_SEM_ID);
+    auto fixed = make_mcast(device_, {GroupInput(grid({0, 0}, {3, 0}), {{0, 0}})});
+    EXPECT_EQ(allocated_semaphores(fixed).size(), 2u);
+    EXPECT_EQ(emitted_semaphore(compile_args(fixed), wire::SIGNAL_SOURCE), UNUSED_SEM_ID);
+}
+
+TEST_F(McastHostFixture, DescriptorAttachmentRejectsSemaphoreExhaustionBeforeMutation) {
+    using namespace tt::tt_metal;
+    const auto line = grid({0, 0}, {3, 0});
+    const GroupInput rotating(line, {{0, 0}, {1, 0}, {2, 0}, {3, 0}});
+    ProgramDescriptor desc;
+    KernelDescriptor kernel;
+    kernel.core_ranges = line;
+    kernel.config = ReaderConfigDescriptor{};
+    desc.kernels.push_back(kernel);
+    const std::array targets{std::ref(desc.kernels[0])};
+
+    auto overflow = make_mcast(device_, {rotating});
+    EXPECT_ANY_THROW(overflow.attach(desc, "overflow", targets, 14));
+    EXPECT_TRUE(desc.semaphores.empty());
+    EXPECT_TRUE(desc.kernels[0].compile_time_args.empty());
+    auto exact = make_mcast(device_, {rotating});
+    exact.attach(desc, "exact", targets, 13);
+    EXPECT_EQ(exact.next_semaphore_id(), 16u);
+    EXPECT_EQ(desc.semaphores.size(), 3u);
+}
+
 }  // namespace ttnn::kernel_lib::host::test
