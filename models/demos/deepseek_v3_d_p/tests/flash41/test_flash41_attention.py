@@ -13,9 +13,8 @@ from safetensors import safe_open
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
-from models.demos.deepseek_v3_d_p.reference.deepseek_v41.checkpoint import PrefillCheckpoint
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import build_payload, gather_rows, read_shards
-from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH, FlashAttention
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.output import TtV41Output
@@ -46,13 +45,12 @@ def test_output_projection_weights():
 def test_layer_zero_attention(mesh_device):
     if not os.getenv("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Requires Flash checkpoint and native last chunk")
-    root = Path(os.environ["DSV41_HF"])
-    check_flash_reference(root)
+    weights = FlashCheckpoint(Path(os.environ["DSV41_HF"]))
+    weights.verify_revision()
     d = Path(os.environ["DSV41_GOLDEN_CHUNK"])
     tokens = torch.tensor(json.loads((d.parent / "metadata.json").read_text())["token_ids"])
     assert len(tokens) == 56320 and d.name == "chunk_10"
     mesh = mesh_device
-    weights = PrefillCheckpoint(root)
     stage = FlashInput(mesh, 2, len(tokens), serving=True)
     embedding = ttnn.from_torch(
         weights.load("embed.weight")["embed.weight"], device=mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
@@ -117,22 +115,20 @@ def test_layer_zero_attention(mesh_device):
 )
 def test_sparse_owner_and_consumer(mesh_device):
     """Use the saved prefix only. Layer 3 must read the current layer 2 selection and pair history."""
-    from models.demos.deepseek_v3_d_p.reference.deepseek_v41.roles import prefill_roles
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import PairSource
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.serving import ServedCache
 
     if not os.environ.get("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Requires Flash checkpoint and final chunk at 51200")
-    root = Path(os.environ["DSV41_HF"])
-    check_flash_reference(root)
+    weights = FlashCheckpoint(Path(os.environ["DSV41_HF"]))
+    weights.verify_revision()
     d = Path(os.environ["DSV41_GOLDEN_CHUNK"])
-    config = json.loads((root / "config.json").read_text())["text_config"]
+    config = weights.text
     start, end = 51200, 56320
     assert d.name == "chunk_10"
-    roles = prefill_roles(config)
+    roles = weights.roles
     assert roles[3].topk_source == 2
     mesh = mesh_device
-    weights = PrefillCheckpoint(root)
     served = ServedCache(mesh, 2, end)
     source = PairSource(mesh, weights, roles[2], config, served)
     angles = FlashAngles(mesh, end, theta=config["compress_rope_theta"], scaling=config["rope_scaling"])

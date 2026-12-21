@@ -17,7 +17,6 @@ aggressive a_res=1.0, isolating the projection-matmul variable from the mHC math
 Sinkhorn's own robustness to large logits is covered by the op's nightly test.
 """
 
-import json
 import os
 from pathlib import Path
 
@@ -30,6 +29,7 @@ from safetensors import safe_open
 import ttnn
 from models.common.utility_functions import comp_pcc
 from models.demos.deepseek_v3.utils.test_utils import load_state_dict
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import (
     MHCConfig,
     MHCHead,
@@ -39,7 +39,6 @@ from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import (
     sinkhorn_knopp,
 )
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
-from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
@@ -470,8 +469,9 @@ def test_v41_checkpoint_handoff(device):
     if not os.getenv("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Set DSV41_GOLDEN_CHUNK to a native chunk directory and DSV41_HF to the checkpoint")
     hf = Path(os.environ["DSV41_HF"])
-    check_flash_reference(hf)
-    text = json.loads((hf / "config.json").read_text())["text_config"]
+    checkpoint = FlashCheckpoint(hf)
+    checkpoint.verify_revision()
+    text = checkpoint.text
     cfg = MHCConfig(
         dim=text["hidden_size"],
         n=text["hc_mult"],

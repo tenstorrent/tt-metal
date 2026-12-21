@@ -17,13 +17,13 @@ import ttnn
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.common.prefill.runners.layer_completion_ring_writer import LayerCompletionSink
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tests.flash41.metrics import measure, report
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import build_payload
 from models.demos.deepseek_v3_d_p.tests.flash41.records import RecordReader, comparison_errors, decode_record
 from models.demos.deepseek_v3_d_p.tests.flash41.runner import run_shared
-from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import expert_cache
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.records import RECORDS
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
@@ -71,7 +71,7 @@ def _memory(mesh, phase):
 
 def _prepare(mesh, trace, monkeypatch, capacity=61440, *, defer_capture=False, forward_chunks=1):
     root = Path(os.environ["DSV41_HF"])
-    check_flash_reference(root)
+    FlashCheckpoint(root).verify_revision()
     monkeypatch.setenv("PREFILL_HF_MODEL", str(root))
     chunk = Path(os.environ["DSV41_GOLDEN_CHUNK"])
     assert chunk.name == "chunk_10"
