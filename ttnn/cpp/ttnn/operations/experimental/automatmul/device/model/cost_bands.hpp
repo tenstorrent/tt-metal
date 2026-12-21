@@ -243,6 +243,11 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl);
 // turns it on for Blackhole Galaxy chips (AMM_GLX_WLAT=0: off), as _clockcal.install does. Process-wide.
 bool wlat_start();
 void set_wlat_start(bool on);
+// TINY18 (DESIGN.md 2.97 TINY18, section 4 TINY18-1): the process plans for a Blackhole Galaxy (the die contour sets it
+// for every Galaxy die, whatever AMM_GLX_WLAT; set_wlat_start(true), which only a Galaxy setup calls, sets it too, so the
+// offline harnesses' Galaxy cases see it). Process-wide, set once at device open (one cluster type per process)
+bool galaxy();
+void set_galaxy(bool on);
 // (t_us, detail): AICLK at the TDP fixed point
 std::pair<double, Detail> estimate_plan(const WeightLayout& w, const CostEpi& epi, Plan& pl);
 

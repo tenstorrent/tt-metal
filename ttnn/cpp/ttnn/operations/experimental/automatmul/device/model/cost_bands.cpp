@@ -1416,8 +1416,16 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
 
 namespace {
 std::atomic<bool> g_wlat_start{false};
+std::atomic<bool> g_galaxy{false};  // TINY18
 }  // namespace
 bool wlat_start() { return g_wlat_start.load(std::memory_order_relaxed); }
-void set_wlat_start(bool on) { g_wlat_start.store(on, std::memory_order_relaxed); }
+void set_wlat_start(bool on) {
+    g_wlat_start.store(on, std::memory_order_relaxed);
+    if (on) {
+        g_galaxy.store(true, std::memory_order_relaxed);  // TINY18: only a Galaxy setup turns WLAT_START on
+    }
+}
+bool galaxy() { return g_galaxy.load(std::memory_order_relaxed); }
+void set_galaxy(bool on) { g_galaxy.store(on, std::memory_order_relaxed); }
 
 }  // namespace ttnn::experimental::prim::automatmul::cost
