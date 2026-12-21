@@ -171,11 +171,11 @@ def _pack_reference_moe_state_dict(moe, gate_weights, routed_expert_weights, sha
         "shared_experts.up_proj.weight": shared_expert_weights["up_proj"],
         "shared_experts.down_proj.weight": shared_expert_weights["down_proj"],
     }
-    # Softmax-router models (Mistral) have no correction bias; a strict load rejects the extra key.
+    # Softmax-router models have no correction bias; a strict load rejects the extra key.
     if hasattr(getattr(moe, "gate", None), "e_score_correction_bias"):
         sd["gate.e_score_correction_bias"] = gate_weights["e_score_correction_bias"]
     if hasattr(moe.experts, "gate_up_proj"):
-        # Stacked experts (Mistral): one [n_experts, 2 * moe_intermediate, hidden] tensor with gate
+        # Stacked experts: one [n_experts, 2 * moe_intermediate, hidden] tensor with gate
         # in the first half and up in the second, plus [n_experts, hidden, moe_intermediate] down.
         sd["experts.gate_up_proj"] = torch.stack(
             [torch.cat([w["gate_proj"], w["up_proj"]], dim=0) for w in routed_expert_weights]
