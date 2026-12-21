@@ -111,6 +111,15 @@ def test_mtp_after_a_shortened_trunk(monkeypatch):
     assert coverage.is_complete(count)
 
 
+def test_shortened_final_rank_keeps_global_ids():
+    # The first three ranks cover positions 0–4. Skip the last coda position (6).
+    split = [*SPLIT[:-1], (5, 1)]
+    last = layer_completion_layout(split, 3, extra_layers=2, pass_schedule=SCHEDULE)
+    assert (last.rank_first_record, last.rank_record_count) == (5, 3)
+    assert last.rank_layer_ids == [5, 7, 8]
+    assert last.completions_per_chunk == 8
+
+
 def test_a_looped_layout_acks_every_position(expect_error):
     with expect_error(AssertionError, "a looped model acks every pass position"):
         layer_completion_layout(SPLIT, 0, kv_slot_layer_ids=[0, 1], pass_schedule=SCHEDULE)

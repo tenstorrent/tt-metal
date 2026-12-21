@@ -113,7 +113,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
             if loop_count(config)
             else tuple((i, 0) for i in range(config.num_hidden_layers))
         )
-        self._positions = {step: pos for pos, step in enumerate(schedule)}
+        self._ack_positions = {step: pos for pos, step in enumerate(schedule)}
         self._loop_count = loop_count(config)
         # The loop's pass-1 top-k sets (A5), one persistent set per full loop layer in layer order, numbered by the
         # model's own indexer map (pass1_index_set). Pass 1 fills them as each full layer makes its top-k (its output
@@ -133,7 +133,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
 
     def _mtp_ack_base(self) -> int:
         # MTP follows all logical passes even though its local cache follows the physical layers.
-        return len(self._positions)
+        return len(self._ack_positions)
 
     def _layer_mla_cls(self, layer_idx: int) -> type:
         return TtGlm54LoopMLA if layer_idx in self._pass2_layers else super()._layer_mla_cls(layer_idx)
@@ -288,7 +288,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
                     cache_layer_idx=i,
                     indexer_indices=self.loop_index_sets[index_set],
                     attention=functools.partial(layer.mla.pass2_attention, index_set=index_set),
-                    ack_layer_idx=self._positions[step.layer, step.loop_pass],
+                    ack_layer_idx=self._ack_positions[step.layer, step.loop_pass],
                     next_step=PresendStep(layer_offset=1) if self._pass2_presends_next(k) else None,
                     **{key: value for key, value in kw.items() if key != "index_kv_cache"},
                 )
@@ -299,7 +299,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
                     rope_tensors,
                     kvpe_cache,
                     cache_layer_idx=i,
-                    ack_layer_idx=self._positions[step.layer, step.loop_pass],
+                    ack_layer_idx=self._ack_positions[step.layer, step.loop_pass],
                     indexer_indices=indexer_indices if (reuse and mode == "shared") else None,
                     return_indexer_indices=reuse,
                     **kw,

@@ -591,18 +591,16 @@ def test_a_looped_rank_without_ack_ids_has_no_stage_split(tmp_path):
 
 
 def _looped_logs(path, work_ms, ranks, ack_ids, tail_ms=()):
-    """A looped pipeline's logs: _pipeline_logs' stages (work_ms[k] over the passes of ranks[k]), with each rank's
-    line as a looped runner prints it and every ack renumbered by ack_ids (position -> id; past the positions, the
-    tail's ids follow the model's layers). ranks: [(passes lo, hi, loop passes, layers lo, hi, acks text)]."""
-    layers = [hi - lo for lo, hi, *_ in ranks]
+    """Use the runner's layer fields for current logs and explicit strings for legacy logs."""
+    layers = [count for count, _ in ranks]
     logs = _pipeline_logs(path, _uniform(work_ms, layers), tail_ms=tail_ms)
     log = logs / "log"
     n = len(ranks)
     head = [
-        f"[1,{r}]<stdout>: [pp rank {r}/{n}] stage={r}/{n} host_rank=0 mesh=(8, 4) passes=[{plo}, {phi}) "
-        f"loop_passes={loop} layers=[{llo}, {lhi}) acks={acks} is_first={r == 0} is_last={r == n - 1} "
+        f"[1,{r}]<stdout>: [pp rank {r}/{n}] stage={r}/{n} host_rank=0 mesh=(8, 4) "
+        f"{fields} is_first={r == 0} is_last={r == n - 1} "
         "chunk_size=2560 forward_chunks=1 max_seq_len=1064960 num_users=32 sp=8 tp=4 sp_axis=0 traced=1\n"
-        for r, (plo, phi, loop, llo, lhi, acks) in enumerate(ranks)
+        for r, (_, fields) in enumerate(ranks)
     ]
     body = [
         re.sub(r"(\d+)-(\d+)@", lambda m: f"{ack_ids(int(m[1]))}-{ack_ids(int(m[2]) - 1) + 1}@", line)
@@ -620,12 +618,19 @@ def _looped_logs(path, work_ms, ranks, ack_ids, tail_ms=()):
 def test_a_looped_model_is_timed_per_stage_by_its_ack_ids(tmp_path, legacy):
     from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics, _spans_from_logs, _stage_ranges
 
-    ranks = [
-        (0, 2, "()", 0, 2, "[0, 2)"),
-        (2, 4, "(1,)", 2, 4, "[2, 4)"),
-        (4, 6, "(2,)", 2, 4, "[8, 10)" if legacy else "[4, 6)"),
-        (6, 8, "()", 4, 6, "[4, 6)" if legacy else "[6, 8)"),
-    ]
+    if legacy:
+        ranks = [
+            (2, "passes=[0, 2) loop_passes=() layers=[0, 2) acks=[0, 2)"),
+            (2, "passes=[2, 4) loop_passes=(1,) layers=[2, 4) acks=[2, 4)"),
+            (2, "passes=[4, 6) loop_passes=(2,) layers=[2, 4) acks=[8, 10)"),
+            (2, "passes=[6, 8) loop_passes=() layers=[4, 6) acks=[4, 6)"),
+        ]
+    else:
+        from models.demos.common.prefill.runners.pass_schedule import PassSchedule
+        from models.demos.common.prefill.runners.prefill_runner import _rank_layer_fields
+
+        schedule = PassSchedule(((0, 0), (1, 0), (2, 1), (3, 1), (2, 2), (3, 2), (4, 0), (5, 0)), num_layers=6)
+        ranks = [(2, _rank_layer_fields(start, 2, schedule.rank_slice(start, 2))) for start in (0, 2, 4, 6)]
     position_ack = [0, 1, 2, 3, 8, 9, 4, 5, 6] if legacy else range(9)  # positions 0-7, then the MTP tail
     logs = _looped_logs(tmp_path / "logs", [100.0, 120.0, 110.0, 90.0], ranks, position_ack.__getitem__, (5.0,))
     stages = _stage_ranges(logs)
@@ -644,7 +649,7 @@ def test_a_looped_model_is_timed_per_stage_by_its_ack_ids(tmp_path, legacy):
 # Legacy GLM-5.4 SC1 in small: one rank runs every pass and its ack ids have a gap (pass 2 jumps past the layers and the
 # coda comes back): one stage, timed from its first run's first ack to its last run's last.
 def test_one_looped_rank_over_every_pass_is_one_stage(tmp_path):
-    ranks = [(0, 8, "(1, 2)", 0, 6, "[0, 4)+[8, 10)+[4, 6)")]
+    ranks = [(8, "passes=[0, 8) loop_passes=(1, 2) layers=[0, 6) acks=[0, 4)+[8, 10)+[4, 6)")]
     logs = _looped_logs(tmp_path / "logs", [400.0], ranks, [0, 1, 2, 3, 8, 9, 4, 5].__getitem__)
     from models.demos.common.prefill.runners.ci.summarize_ci_run import _stage_ranges
 

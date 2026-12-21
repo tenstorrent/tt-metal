@@ -180,15 +180,18 @@ def test_transformer_runs_each_stage_and_its_gate(monkeypatch):
 
 
 @pytest.mark.parametrize("traced", [False, True])
-def test_mtp_completion_follows_all_passes(schedule, traced):
+@pytest.mark.parametrize("last_pos", [105, 101], ids=["full", "shortened"])
+def test_mtp_completion_follows_all_passes(schedule, traced, last_pos):
     from types import SimpleNamespace
 
     from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 
     model = TtGlm54Transformer.__new__(TtGlm54Transformer)
-    model.first_layer_idx, model.num_layers = 54, 24
-    model._positions = {step: i for i, step in enumerate(schedule.passes)}
-    model.mtp_predictor = SimpleNamespace(first_cache_slot=24)
+    # The final stage starts at pass 82. Ending at 101 skips four coda layers but keeps MTP at 106.
+    stage = schedule.rank_slice(82, last_pos - 82 + 1)
+    model.first_layer_idx, model.num_layers = stage.first_layer, stage.num_layers
+    model._ack_positions = {step: i for i, step in enumerate(schedule.passes)}
+    model.mtp_predictor = SimpleNamespace(first_cache_slot=stage.num_layers)
     model.num_mtp_levels = 1
     model.is_first_rank, model.is_last_rank = False, True
     model.is_chunked, model.indexed_rope = True, object()
