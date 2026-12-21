@@ -81,9 +81,22 @@ def position_pccs(name: str, reference: torch.Tensor, output: torch.Tensor) -> t
 
 
 class Prefill:
-    """Mesh-wide prefill state: CCL manager, indexed RoPE, chunk metadata and a ``cache_layers``-layer KV cache."""
+    """Mesh-wide prefill state: CCL manager, indexed RoPE, chunk metadata and a ``cache_layers``-layer KV cache.
+    ``bounded`` keeps the local layers in circular slabs, as the runner does; ``pool_slots`` then pages the global
+    layers over that many backing slots, and ``block_rows`` (one block table row per slot) say where."""
 
-    def __init__(self, mesh_device, config, n_tokens, cache_layers, chunk_size=CHUNK_SIZE, num_users=1):
+    def __init__(
+        self,
+        mesh_device,
+        config,
+        n_tokens,
+        cache_layers,
+        chunk_size=CHUNK_SIZE,
+        num_users=1,
+        bounded=False,
+        pool_slots=0,
+        block_rows=None,
+    ):
         self.mesh_device = mesh_device
         self.config = config
         self.rows, self.cols = tuple(mesh_device.shape)
@@ -99,13 +112,27 @@ class Prefill:
             max_seq_len=self.max_seq_len,
             chunk_size=chunk_size,
         )
+        bounded_kwargs = (
+            dict(
+                layer_types=config.layer_types[:cache_layers],
+                bounded_sliding_kv_cache=True,
+                chunk_sizes=[chunk_size],
+                sliding_window=config.sliding_window,
+                bank_aligned=True,
+                pool_slots=pool_slots,
+            )
+            if bounded
+            else {}
+        )
         self.kv = allocate_kv_cache(
             mesh_device,
             num_layers=cache_layers,
             max_seq_len=self.max_seq_len,
             num_users=num_users,
             head_dim=config.head_dim,
+            **bounded_kwargs,
         )
+        self.block_rows = block_rows
         self.metadata = allocate_chunk_metadata(mesh_device)
         self.slot_start = (0, 0)
         self.tokens = ttnn.to_device(
@@ -117,8 +144,10 @@ class Prefill:
         return [(a, min(a + self.chunk_size, n_tokens)) for a in range(0, n_tokens, self.chunk_size)]
 
     def write_metadata(self, start: int, end: int, slot: int = 0) -> None:
-        """Point the chunk metadata at real tokens ``[start, end)`` of KV slot ``slot``."""
+        """Point the chunk metadata at real tokens ``[start, end)`` of KV slot ``slot`` (and its block, if paged)."""
         self.slot_start = (slot, start)
+        if self.kv.paged:
+            self.kv.bind_block(slot, start, self.block_rows[slot])
         write_chunk_metadata(
             self.metadata,
             (slot, start, end),

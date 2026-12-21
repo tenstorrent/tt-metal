@@ -14,6 +14,10 @@ MediaRef records of ``REF_BYTES``: ``chunk_index``, ``start_pos``, ``end_pos`` (
 ``media_key``. Records past ``n_refs`` are zero; a sentinel fills these words too. ``max_refs`` = 0 keeps the bytes
 above unchanged.
 
+With paged KV (``table_words`` > 0, one chunk per forward) the H2D metadata ends with the slot's block table row:
+``table_words`` int32 device block ids, logical block b of the slot in word b, ``UNMAPPED_BLOCK`` past the blocks
+it holds. A sentinel fills these words too; ``table_words`` = 0 keeps the bytes above unchanged.
+
 Pure Python: the runner and host tests import it without a device.
 """
 
@@ -32,6 +36,8 @@ MEDIA_KEY_BYTES = 32
 _REF_COUNT = struct.Struct("<I")
 _MEDIA_REF = struct.Struct(f"<III{MEDIA_KEY_BYTES}s")
 REF_BYTES = _MEDIA_REF.size
+# Block table entry of a logical block the slot does not hold; the device reads its trash block.
+UNMAPPED_BLOCK = -1
 
 
 @dataclass(frozen=True)
@@ -79,13 +85,33 @@ def media_refs_capacity(forward_chunks: int, page_bytes: int) -> int:
     return max(0, (page_bytes - metadata_size_bytes(forward_chunks) - _REF_COUNT.size) // REF_BYTES)
 
 
-def metadata_size_bytes(forward_chunks: int, max_refs: int = 0) -> int:
+def metadata_size_bytes(forward_chunks: int, max_refs: int = 0, table_words: int = 0) -> int:
     if forward_chunks < 1:
         raise ValueError(
             f"a forward of {forward_chunks} chunks; PREFILL_FORWARD_TOKENS_BUDGET must be >= the chunk size"
         )
+    if table_words and forward_chunks != 1:
+        raise ValueError(f"a block table row needs one chunk per forward, got {forward_chunks}")
     text = CHUNK_BYTES if forward_chunks == 1 else 4 * (HEADER_WORDS + CHUNK_WORDS * forward_chunks)
-    return text + media_refs_size_bytes(max_refs)
+    return text + media_refs_size_bytes(max_refs) + 4 * table_words
+
+
+def pack_block_table(row, table_words: int) -> bytes:
+    """The slot's device block ids, ``UNMAPPED_BLOCK`` past them, as ``table_words`` int32 words."""
+    row = [int(b) for b in row]
+    if len(row) > table_words:
+        raise ValueError(f"a block table row of {len(row)} blocks, the metadata holds {table_words}")
+    if any(b < 0 for b in row):
+        raise ValueError(f"block table row holds negative block ids: {row}")
+    return _pack_words(row + [UNMAPPED_BLOCK] * (table_words - len(row)))
+
+
+def decode_block_table(raw: bytes, forward_chunks: int, max_refs: int, table_words: int) -> list:
+    """The block table row of a forward's metadata bytes; not for a sentinel."""
+    offset = metadata_size_bytes(forward_chunks, max_refs)
+    if len(raw) < offset + 4 * table_words:
+        raise ValueError(f"metadata of {len(raw)} B, a {table_words}-word block table needs {offset + 4 * table_words}")
+    return list(struct.unpack_from(f"<{table_words}i", raw, offset))
 
 
 def pad_chunks(chunks, forward_chunks: int) -> list:
@@ -136,20 +162,28 @@ def pack_media_refs(refs, max_refs: int) -> bytes:
     return bytes(out)
 
 
-def pack_forward_metadata(chunks, forward_chunks: int, media_refs=(), max_media_refs: int = 0) -> bytes:
+def pack_forward_metadata(
+    chunks, forward_chunks: int, media_refs=(), max_media_refs: int = 0, block_table_row=(), table_words: int = 0
+) -> bytes:
     if chunks and chunks[0].is_sentinel:
-        if media_refs:
-            raise ValueError("a sentinel carries no media refs")
-        return sentinel_metadata(chunks[0].slot_id, forward_chunks, max_media_refs)
-    return _pack_words(forward_metadata_words(chunks, forward_chunks)) + pack_media_refs(media_refs, max_media_refs)
+        if media_refs or block_table_row:
+            raise ValueError("a sentinel carries no media refs and no block table")
+        return sentinel_metadata(chunks[0].slot_id, forward_chunks, max_media_refs, table_words)
+    if table_words and forward_chunks != 1:
+        raise ValueError(f"a block table row needs one chunk per forward, got {forward_chunks}")
+    return (
+        _pack_words(forward_metadata_words(chunks, forward_chunks))
+        + pack_media_refs(media_refs, max_media_refs)
+        + (pack_block_table(block_table_row, table_words) if table_words else b"")
+    )
 
 
-def sentinel_words(word: int, forward_chunks: int, max_refs: int = 0) -> list:
-    return [word] * (metadata_size_bytes(forward_chunks, max_refs) // 4)
+def sentinel_words(word: int, forward_chunks: int, max_refs: int = 0, table_words: int = 0) -> list:
+    return [word] * (metadata_size_bytes(forward_chunks, max_refs, table_words) // 4)
 
 
-def sentinel_metadata(word: int, forward_chunks: int, max_refs: int = 0) -> bytes:
-    return _pack_words(sentinel_words(word, forward_chunks, max_refs))
+def sentinel_metadata(word: int, forward_chunks: int, max_refs: int = 0, table_words: int = 0) -> bytes:
+    return _pack_words(sentinel_words(word, forward_chunks, max_refs, table_words))
 
 
 def decode_forward_metadata(words, forward_chunks: int) -> list:

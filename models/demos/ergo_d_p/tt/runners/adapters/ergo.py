@@ -50,6 +50,7 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
     ttnn_cache_default = "/mnt/weka/model-cache/scratch/ergo-prefill"
     prefill_trace_default = "/mnt/weka/model-cache/scratch/ergo-prefill-ref/trace-218/producer"
     verify_layer_completions = True
+    supports_paged_kv = True
 
     def load_hf_config(self):
         from models.demos.ergo_d_p.tt.config import ErgoConfig
@@ -63,7 +64,8 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
         return Path(os.environ.get("PREFILL_TTNN_CACHE", self.ttnn_cache_default))
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams) -> KvCaches:
-        """Global layers at full depth, local layers in two-chunk circular slabs, plus their decode-format rings."""
+        """Global layers at full depth (a block pool of ``kv_pool_slots`` backing slots when set), local layers in
+        two-chunk circular slabs, plus their decode-format rings."""
         from models.demos.ergo_d_p.tt.kv_migration import allocate_window_rings
         from models.demos.gpt_oss_d_p.tt.attention import allocate_kv_cache
 
@@ -80,6 +82,7 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
             chunk_sizes=[params.chunk_size],
             sliding_window=hf_config.sliding_window,
             bank_aligned=True,
+            pool_slots=params.kv_pool_slots,
         )
         return ErgoKvCaches([kv], allocate_window_rings(mesh_device, kv, hf_config.sliding_window))
 

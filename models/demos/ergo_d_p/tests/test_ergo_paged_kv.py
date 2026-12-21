@@ -10,7 +10,13 @@ same Q and metadata, and the paged output must match the unpaged one. The global
 which do not divide a block, so its reads cross block edges; two slots with interleaved blocks check that a slot
 reads only its own. The traced case replays one capture after rewriting the page table, so the replay must read
 the table's new rows.
+
+The full-model case prefills a 100K-token document twice through the production bounded cache, unpaged and then with
+the global layers paged over shuffled blocks of one backing slot (``GptOssKVCache.bind_block`` per chunk, as the
+runtime does), and the last position's logits must agree: same top-1 token, logits PCC at least ``PAGED_PCC``.
 """
+
+import json
 
 import pytest
 import torch
@@ -18,9 +24,22 @@ from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mla.rope import write_chunk_metadata
-from models.demos.ergo_d_p.tests.common import CHUNK_SIZE, DEVICE_PARAMS, MESH_SHAPE, TOPOLOGY, TRACE_REGION_SIZE, pcc
+from models.demos.ergo_d_p.tests.common import (
+    CACHE_ROOT,
+    CHUNK_SIZE,
+    DEVICE_PARAMS,
+    MESH_SHAPE,
+    MODEL_DIR,
+    TOPOLOGY,
+    TRACE_REGION_SIZE,
+    TTFT_DOC,
+    Prefill,
+    pcc,
+)
 from models.demos.ergo_d_p.tt.attention import sdpa_program_config
-from models.demos.ergo_d_p.tt.model import allocate_chunk_metadata
+from models.demos.ergo_d_p.tt.checkpoint import ErgoCheckpoint
+from models.demos.ergo_d_p.tt.config import ErgoConfig
+from models.demos.ergo_d_p.tt.model import ErgoModel, allocate_chunk_metadata
 from models.demos.gpt_oss_d_p.tt.attention import allocate_kv_cache, write_kv_chunk
 from models.demos.gpt_oss_d_p.tt.attention.dense_sp import dense_sp_attention
 from models.demos.gpt_oss_d_p.tt.ccl import CCLManager
@@ -34,6 +53,7 @@ LAYERS = 2
 CHUNKS = 4
 # Exact equality is expected: both reads see the same bytes in the same order.
 PAGED_PCC = 0.99999
+DOCUMENT_TOKENS = 100_000
 
 
 def _table(kind: str) -> torch.Tensor:
@@ -197,3 +217,45 @@ def test_ring_joint_paged_trace_replay(mesh_device, device_params):
         unpaged = ring.gather(ring.attend(q, layer, paged=False))
         _check(f"replay slot{slot} reads slot{SLOTS - 1 - slot}", unpaged, paged)
     ttnn.release_trace(mesh_device, tid)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@pytest.mark.timeout(3000)
+def test_full_model_paged_matches_unpaged_100k(mesh_device, device_params):
+    """A 100K-token document through all layers: paged global layers give the unpaged last-position logits."""
+    config = ErgoConfig.from_model_dir(MODEL_DIR)
+    ids = torch.tensor(json.loads(TTFT_DOC.read_text())["ids"][:DOCUMENT_TOKENS])
+    assert ids.numel() == DOCUMENT_TOKENS, f"document has only {ids.numel()} tokens"
+    layers = config.num_hidden_layers
+    unpaged = Prefill(mesh_device, config, DOCUMENT_TOKENS, cache_layers=layers, bounded=True)
+    model = ErgoModel(mesh_device, config, ErgoCheckpoint(MODEL_DIR), unpaged.ccl, unpaged.chunk_size, CACHE_ROOT)
+    width = unpaged.max_seq_len // unpaged.chunk_size
+    row = torch.randperm(width, generator=torch.Generator().manual_seed(11)).tolist()
+    paged = Prefill(
+        mesh_device, config, DOCUMENT_TOKENS, cache_layers=layers, bounded=True, pool_slots=1, block_rows=[row]
+    )
+
+    def last_logits(prefill):
+        chunks = prefill.chunks(DOCUMENT_TOKENS)
+        for i, (start, end) in enumerate(chunks):
+            prefill.write_metadata(start, end)
+            last_chunk = i == len(chunks) - 1
+            out = model.prefill_forward(
+                model.embed(prefill.shard_tokens(ids, start)),
+                prefill.rope,
+                prefill.kv,
+                prefill.metadata,
+                prefill.slot_start,
+                skip_lm_head=not last_chunk,
+            )
+            if not last_chunk:
+                out.deallocate(True)
+        logits = prefill.gather_rows(out, tp_sharded=True)[DOCUMENT_TOKENS - 1 - chunks[-1][0], : config.vocab_size]
+        out.deallocate(True)
+        return logits
+
+    reference = last_logits(unpaged)
+    result = last_logits(paged)
+    _check("full model 100k last position", reference, result)
+    assert int(result.argmax()) == int(reference.argmax()), "paged top-1 differs from unpaged"

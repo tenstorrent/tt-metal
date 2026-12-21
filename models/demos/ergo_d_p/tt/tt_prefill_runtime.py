@@ -129,8 +129,10 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         d2h_service=None,
         metadata_msg=None,
         record_dev=None,
+        block_table_row=None,
     ) -> Optional[ttnn.Tensor]:
-        """Prefill one chunk of ``slot_id`` covering real tokens ``[actual_start, actual_end)``; see the base."""
+        """Prefill one chunk of ``slot_id`` covering real tokens ``[actual_start, actual_end)``; see the base. With a
+        paged pool, ``block_table_row`` is the engine's row for the slot (``GptOssKVCache.bind_block``)."""
         assert d2h_service is None, "Ergo prefill acks layers through the host callback (PREFILL_LAYER_ACK_D2H=0)"
         chunk_size = chunk_size or self.config.default_chunk_size
         assert chunk_size == self.max_chunk_size, f"chunk_size {chunk_size} != the runtime's {self.max_chunk_size}"
@@ -153,6 +155,10 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
                 import_window_rings(
                     self.mesh_device, kv, rings, ccl, slot=slot_id, end=actual_start, chunk_size=chunk_size
                 )
+        if kv.paged:
+            kv.bind_block(slot_id, actual_start, block_table_row)
+        else:
+            assert block_table_row is None, "a block table row needs a paged KV pool"
         write_chunk_metadata(
             self.metadata,
             (slot_id, actual_start, actual_end),

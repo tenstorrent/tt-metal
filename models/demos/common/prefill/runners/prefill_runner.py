@@ -24,6 +24,7 @@ from models.demos.common.prefill.prefill_chunk import SHUTDOWN_WORD as SHUTDOWN_
 from models.demos.common.prefill.prefill_chunk import WARMUP_WORD as WARMUP_METADATA_WORD
 from models.demos.common.prefill.prefill_chunk import (
     check_packed_forward_support,
+    decode_block_table,
     decode_forward_metadata,
     decode_media_refs,
     forward_metadata_words,
@@ -271,7 +272,12 @@ CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS)
 # metadata grows: D2D records, D2H acks and the indices channel keep their sizes.
 MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
 assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
-H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS)
+# Paged KV: the pool holds this many backing slots of MAX_SEQ_LEN tokens, and the first rank's H2D metadata ends with
+# the slot's block table row, one word per CHUNK_SIZE block of MAX_SEQ_LEN; the engine must use the same values.
+KV_POOL_SLOTS = int(os.environ.get("PREFILL_KV_POOL_SLOTS", 0))
+assert KV_POOL_SLOTS >= 0, f"PREFILL_KV_POOL_SLOTS={KV_POOL_SLOTS} must be >= 0"
+KV_BLOCK_TABLE_WORDS = MAX_SEQ_LEN // CHUNK_SIZE if KV_POOL_SLOTS else 0
+H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS, KV_BLOCK_TABLE_WORDS)
 
 # With MTP the D2D record carries one provided-levels word per chunk after the chunk metadata.
 MTP_LEVEL_WORDS = FORWARD_CHUNKS if MTP_LEVELS else 0
@@ -323,6 +329,17 @@ assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not s
 _H2D_PAGE_BYTES = (
     int(make_h2d_spec(GLOBAL_MESH_SHAPE, FORWARD_TOKENS_BUDGET, MTP_LEVELS, SP_AXIS, FORWARD_CHUNKS).shape[-1])
     * TOKEN_ID_BYTES
+)
+assert (
+    not KV_POOL_SLOTS or ADAPTER.supports_paged_kv
+), f"PREFILL_KV_POOL_SLOTS={KV_POOL_SLOTS}: model {ADAPTER.name!r} does not page its KV"
+assert not KV_POOL_SLOTS or (FORWARD_CHUNKS == 1 and MAX_SEQ_LEN % CHUNK_SIZE == 0), (
+    f"PREFILL_KV_POOL_SLOTS={KV_POOL_SLOTS} needs one chunk per forward and PREFILL_MAX_SEQ_LEN={MAX_SEQ_LEN} a "
+    f"multiple of the {CHUNK_SIZE}-token chunk"
+)
+assert H2D_METADATA_SIZE_BYTES <= _H2D_PAGE_BYTES, (
+    f"the {H2D_METADATA_SIZE_BYTES} B H2D metadata ({KV_BLOCK_TABLE_WORDS} block table words) must fit one "
+    f"{_H2D_PAGE_BYTES} B socket page"
 )
 assert MEDIA_MAX_REFS <= media_refs_capacity(FORWARD_CHUNKS, _H2D_PAGE_BYTES), (
     f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: the H2D metadata must fit one {_H2D_PAGE_BYTES} B socket page, "
@@ -392,17 +409,26 @@ def _no_provided_levels():
     return provided_levels_from_words([0] * max(MTP_LEVEL_WORDS, 1))
 
 
-def _decode_metadata(metadata_msg: ttnn.Tensor, with_provided_levels: bool = False, with_media: bool = False) -> dict:
+def _decode_metadata(
+    metadata_msg: ttnn.Tensor,
+    with_provided_levels: bool = False,
+    with_media: bool = False,
+    with_block_table: bool = False,
+) -> dict:
     """The forward's metadata from one D2H read: the words after the chunk metadata are MTP provided_levels (one per
-    chunk) on D2D, the media refs on H2D. A malformed ref is a protocol error and stops the runner. A missing or
-    wrong-size embedding stops it too, until the runner fails only that request with a failed-chunk layer
-    completion (#66192)."""
+    chunk) on D2D, the media refs and the block table row on H2D. A malformed ref is a protocol error and stops the
+    runner. A missing or wrong-size embedding stops it too, until the runner fails only that request with a
+    failed-chunk layer completion (#66192)."""
     m = _first_local_shard(metadata_msg).view(torch.int32).flatten()
     n = CHUNK_METADATA_SIZE_BYTES // 4
     meta = _meta_from_words(m[:n].tolist())
     if with_media and not meta["chunks"][0].is_sentinel:
         meta["media_refs"] = decode_media_refs(m.numpy().tobytes(), FORWARD_CHUNKS, MEDIA_MAX_REFS)
         validate_media_refs(meta["media_refs"], meta["chunks"])
+    if with_block_table and not meta["chunks"][0].is_sentinel:
+        meta["block_table_row"] = decode_block_table(
+            m.numpy().tobytes(), FORWARD_CHUNKS, MEDIA_MAX_REFS, KV_BLOCK_TABLE_WORDS
+        )
     # Mirror _metadata_record_words: those words exist only when MTP is on.
     if with_provided_levels and m.numel() >= n + MTP_LEVEL_WORDS > n:
         meta["provided_levels"] = provided_levels_from_words(m[n : n + MTP_LEVEL_WORDS].tolist())
@@ -536,11 +562,15 @@ def _socket_next(h2d_service, sockets, n_mtp: int = 0, stage_metadata=None) -> t
         sockets.drain_trace.replay()
         if stage_metadata is not None:
             stage_metadata(sockets.metadata)
-        return sockets.tokens, sockets.overhang, _decode_metadata(sockets.metadata, with_media=bool(MEDIA_MAX_REFS))
-    outs = _h2d_drain_op(h2d_service, sockets, n_mtp)
-    tokens, overhang = (outs[0], outs[1]) if n_mtp else (outs[0], None)
-    sockets.metadata = outs[-1]
-    return tokens, overhang, _decode_metadata(sockets.metadata, with_media=bool(MEDIA_MAX_REFS))
+        tokens, overhang = sockets.tokens, sockets.overhang
+    else:
+        outs = _h2d_drain_op(h2d_service, sockets, n_mtp)
+        tokens, overhang = (outs[0], outs[1]) if n_mtp else (outs[0], None)
+        sockets.metadata = outs[-1]
+    meta = _decode_metadata(
+        sockets.metadata, with_media=bool(MEDIA_MAX_REFS), with_block_table=bool(KV_BLOCK_TABLE_WORDS)
+    )
+    return tokens, overhang, meta
 
 
 # Fabric lease groups (D2DStreamConfig::fabric_link_group). Services in one group take turns on the
@@ -1144,7 +1174,9 @@ def _compute_and_send(
         f"provided={meta.get('provided_levels')}{_chunks_str(meta)}"
     )
 
-    media_kwargs = {"media_refs": meta["media_refs"]} if meta.get("media_refs") else {}
+    request_kwargs = {"media_refs": meta["media_refs"]} if meta.get("media_refs") else {}
+    if "block_table_row" in meta:
+        request_kwargs["block_table_row"] = meta["block_table_row"]
     with _with_hang_timeout(runtime.mesh_device):
         if PER_CHUNK_FORWARDS:
             out = _prefill_chunks(
@@ -1178,7 +1210,7 @@ def _compute_and_send(
                 d2h_service=d2h_service,
                 metadata_msg=_ack_metadata(runtime, sockets, meta, d2h_service),
                 **mtp_kwargs,
-                **media_kwargs,
+                **request_kwargs,
                 **({"indexer_indices": indices} if indices is not None else {}),
             )
         else:
@@ -1201,7 +1233,7 @@ def _compute_and_send(
                 d2h_service=d2h_service,
                 metadata_msg=_ack_metadata(runtime, sockets, meta, d2h_service),
                 **mtp_kwargs,
-                **media_kwargs,
+                **request_kwargs,
                 **({"indexer_indices": indices} if indices is not None else {}),
             )
     forward_md = None
@@ -1423,6 +1455,7 @@ def _print_config() -> None:
             f"adapter.supports_packed_forward={ADAPTER.supports_packed_forward})",
         ),
         ("PREFILL_MAX_SEQ_LEN", str(MAX_SEQ_LEN)),
+        ("PREFILL_KV_POOL_SLOTS", f"{KV_POOL_SLOTS} ({KV_BLOCK_TABLE_WORDS} block table words)"),
         ("PREFILL_NUM_USERS", str(NUM_USERS)),
         ("PREFILL_CAPACITY_FACTOR", str(CAPACITY_FACTOR)),
         ("PREFILL_GATE_FALLBACK_MODE", _gate_mode_name),
@@ -1573,6 +1606,7 @@ def main() -> None:
         mtp_levels=MTP_LEVELS,
         mtp_decode_levels=MTP_DECODE_LEVELS,
         forward_chunks=FORWARD_CHUNKS,
+        kv_pool_slots=KV_POOL_SLOTS,
         weight_cache_path=ADAPTER.weight_cache_path(GLOBAL_MESH_SHAPE, sp_axis=SP_AXIS),
         tp_shard_kv=TP_SHARD_KV,
         sp_axis=SP_AXIS,

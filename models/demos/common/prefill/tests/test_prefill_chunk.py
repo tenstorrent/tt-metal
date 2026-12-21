@@ -14,9 +14,11 @@ from models.demos.common.prefill.prefill_chunk import (
     EMPTY_CHUNK,
     INVALID_SLOT,
     SHUTDOWN_WORD,
+    UNMAPPED_BLOCK,
     WARMUP_WORD,
     MediaRef,
     PrefillChunk,
+    decode_block_table,
     decode_forward_metadata,
     decode_media_refs,
     forward_metadata_words,
@@ -396,3 +398,37 @@ def test_glm_adapter_packs_on_a_pipeline():
     assert GLM53Adapter.passes_indexer_indices
     caps = packed_forward_capabilities(GLM53Adapter)
     assert packed_forward_refusals(4, use_trace=True, d2h_acks=True, indexer_indices=True, **caps) == []
+
+
+def test_block_table_row_ends_the_metadata():
+    ref = MediaRef(0, 100, 676, KEY)
+    raw = pack_forward_metadata([PrefillChunk(3, C, 2 * C)], 1, [ref], 2, block_table_row=[7, 2], table_words=4)
+    assert len(raw) == metadata_size_bytes(1, max_refs=2, table_words=4) == 104 + 16
+    assert raw[104:] == struct.pack("<4i", 7, 2, UNMAPPED_BLOCK, UNMAPPED_BLOCK)
+    assert decode_forward_metadata(as_int32_words(raw), 1) == [PrefillChunk(3, C, 2 * C)]
+    assert decode_media_refs(raw, 1, 2) == [ref]
+    assert decode_block_table(raw, 1, 2, 4) == [7, 2, UNMAPPED_BLOCK, UNMAPPED_BLOCK]
+    assert pack_forward_metadata([PrefillChunk(3, 0, C)], 1, table_words=0) == pack_forward_metadata(
+        [PrefillChunk(3, 0, C)], 1
+    )
+
+
+def test_block_table_sentinel_fills_every_word():
+    raw = sentinel_metadata(SHUTDOWN_WORD, 1, max_refs=1, table_words=5)
+    assert as_int32_words(raw) == [SHUTDOWN_WORD] * (metadata_size_bytes(1, max_refs=1, table_words=5) // 4)
+
+
+def test_block_table_rejects_bad_rows(expect_error):
+    chunk = [PrefillChunk(0, 0, C)]
+    with expect_error(ValueError, "3 blocks, the metadata holds 2"):
+        pack_forward_metadata(chunk, 1, block_table_row=[0, 1, 2], table_words=2)
+    with expect_error(ValueError, "negative block ids"):
+        pack_forward_metadata(chunk, 1, block_table_row=[0, -1], table_words=2)
+    with expect_error(ValueError, "one chunk per forward"):
+        pack_forward_metadata([PrefillChunk(0, 0, C), EMPTY], 2, block_table_row=[0], table_words=2)
+    with expect_error(ValueError, "one chunk per forward"):
+        metadata_size_bytes(2, table_words=2)
+    with expect_error(ValueError, "no media refs and no block table"):
+        pack_forward_metadata([PrefillChunk(SHUTDOWN_WORD, SHUTDOWN_WORD, SHUTDOWN_WORD)], 1, block_table_row=[0])
+    with expect_error(ValueError, "a 3-word block table needs"):
+        decode_block_table(pack_forward_metadata(chunk, 1), 1, 0, 3)

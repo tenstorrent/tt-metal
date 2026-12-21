@@ -11,7 +11,9 @@ SP cache, and every chunk attends through the cache-backed ring SDPA, which carr
 chips and chunks. The chunk's cache slot and start position are device scalars (``ChunkMetadata``) that RoPE,
 the cache write and the ring SDPA read on device, so one captured trace replays every chunk of every slot. With the
 bounded cache the local layers keep only two chunks in circular slabs, which the ring SDPA reads through the host's
-slot and start, so that cache runs eager.
+slot and start, so that cache runs eager. With a paged pool (``GptOssKVCache.paged``) a global layer writes the
+chunk whole into the block the runtime bound (device scalars ``block_id`` / ``block_start``) and the ring SDPA reads
+the slot's blocks through the device page table, both trace-safe.
 
 The input arrives TP-sharded on hidden. Its TP all-gather runs inside the QKV matmul
 (``all_gather_minimal_matmul_async``, as DeepSeek V3's dense FFN gathers into gate|up), so the matmul starts on the
@@ -208,6 +210,8 @@ class ErgoAttention:
             q, k = q_rot, k_rot
 
         circular = kv_cache.bounded_sliding and not self.is_global
+        # Paged global layers write the chunk whole into its block and read through the page table.
+        paged = kv_cache.paged and self.is_global
         if kv_cache.bounded_sliding:
             _, layer, num_layers = kv_cache.layer_map[cache_layer]
         else:
@@ -219,8 +223,8 @@ class ErgoAttention:
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
                 cache,
                 cache_chunk,
-                slot_idx=metadata.slot_id,
-                kv_actual_global=metadata.actual_start,
+                slot_idx=kv_cache.block_id if paged else metadata.slot_id,
+                kv_actual_global=kv_cache.block_start if paged else metadata.actual_start,
                 layer_idx=layer,
                 num_layers=num_layers,
                 cluster_axis=axis,
@@ -248,6 +252,7 @@ class ErgoAttention:
                 slot_idx=metadata.slot_id,
                 layer_idx=layer,
                 num_layers=num_layers,
+                page_table=kv_cache.page_table if paged else None,
             )
         out = dense_sp_attention(
             q,

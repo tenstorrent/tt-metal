@@ -25,9 +25,18 @@ modulo on ``kv_actual`` (see :func:`write_kv_chunk`); the on-device cache-READ o
 wraps the same slab addressing inside the ring op (``circular_kv_cache`` on
 ``ring_joint_scaled_dot_product_attention``, threaded by prefill.py from :meth:`layer_view`). Flag
 off => byte-identical to the legacy single packed cache.
+
+**Paged full layers (``pool_slots`` > 0, bounded split only)**: the full layers' K/V become a pool of blocks of one
+chunk (the largest served chunk size), ``[(pool_blocks + 1) * n_full, 1, block_local, head_dim]`` with
+``pool_blocks = pool_slots * max_seq_len / block``: one batch entry per (block, full layer), so one block id covers
+every full layer, and the last block is the trash block unmapped table entries read and write. Slot s's logical block
+b lives in pool block ``page_table[s][b]`` (int32 ``[num_users, max_seq_len / block]`` on device, all trash until
+:meth:`GptOssKVCache.bind_block` installs the engine's row). A chunk is written whole into its block
+(``update_padded_kv_cache`` at slot = the block, start 0: the device scalars ``block_id`` / ``block_start``), and the
+ring SDPA reads a slot's blocks through the table, so a chunk must start on the block grid.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 import torch
@@ -41,6 +50,9 @@ from models.demos.common.prefill.runners.kv_bank_alignment import (
 )
 from models.demos.common.prefill.runners.migration import get_num_dram_banks
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
+
+# Tokens per reported KV slot unit: a pool of N blocks holds N * block / this many request-sized slots.
+KV_SLOT_UNIT_TOKENS = 524_288
 
 
 def build_layer_map(layer_types) -> List[Tuple[bool, int, int]]:
@@ -146,6 +158,49 @@ class GptOssKVCache(KvCaches):
     sliding_capacity: Optional[int] = None  # global tokens per sliding slot (whole chunk slabs)
     layer_map: Optional[List[Tuple[bool, int, int]]] = None  # per-layer (is_sliding, ordinal, n_type)
     bounded_sliding: bool = False
+    # --- paged full layers; None when pool_slots is 0 ---
+    pool_blocks: Optional[int] = None  # mapped blocks; block pool_blocks is the trash block
+    block_tokens: Optional[int] = None  # global tokens per block (one chunk)
+    page_table: Optional[ttnn.Tensor] = None  # int32 [num_users, max_seq_len / block_tokens]
+    block_id: Optional[ttnn.Tensor] = None  # uint32 scalar: the block the current chunk writes
+    block_start: Optional[ttnn.Tensor] = None  # uint32 scalar 0: a chunk fills its block from row 0
+    table_rows: Optional[torch.Tensor] = field(default=None, repr=False)  # host copy of page_table
+
+    @property
+    def paged(self) -> bool:
+        return self.page_table is not None
+
+    @property
+    def pool_slot_units(self) -> float:
+        """Pool tokens in units of ``KV_SLOT_UNIT_TOKENS``."""
+        return self.pool_blocks * self.block_tokens / KV_SLOT_UNIT_TOKENS
+
+    def bind_block(self, slot: int, start: int, row=None) -> int:
+        """Point the paged writes at the block holding ``start`` of ``slot``. ``row`` (the engine's block table row:
+        device block ids, negative past the blocks the slot holds) first replaces the slot's table row; then that
+        block must be mapped. Without a row (warm-up) an unmapped block writes the trash block. Returns the block."""
+        assert start % self.block_tokens == 0, f"paged chunk start {start} is off the {self.block_tokens}-token grid"
+        if row is not None:
+            width = self.table_rows.shape[1]
+            ids = torch.tensor(list(row), dtype=torch.int64)
+            assert ids.numel() == width, f"block table row of {ids.numel()} entries, the table is {width} wide"
+            assert int(ids.max()) < self.pool_blocks, f"block table row names blocks past the pool: {ids.tolist()}"
+            new = torch.where(ids >= 0, ids, self.pool_blocks).to(torch.int32)
+            if not torch.equal(new, self.table_rows[slot]):
+                self.table_rows[slot] = new
+                ttnn.copy_host_to_device_tensor(self._host(self.table_rows, ttnn.int32), self.page_table)
+        block = int(self.table_rows[slot, start // self.block_tokens])
+        assert row is None or block < self.pool_blocks, f"slot {slot} has no block at {start}: {row}"
+        ttnn.copy_host_to_device_tensor(self._host(torch.tensor([[[[block]]]]), ttnn.uint32), self.block_id)
+        return block
+
+    def _host(self, values: torch.Tensor, dtype) -> ttnn.Tensor:
+        return ttnn.from_torch(
+            values,
+            dtype=dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.page_table.device()),
+        )
 
     def layer_view(self, user_id, layer_idx):
         """Single source of truth for where a (user, layer) lives.
@@ -162,6 +217,7 @@ class GptOssKVCache(KvCaches):
         batch_idx = user_id * n_type + ordinal
         if is_sliding:
             return self.k_sliding, self.v_sliding, batch_idx, self.sliding_capacity, True
+        assert not self.paged, "paged full layers live in blocks; address them through page_table"
         return self.k, self.v, batch_idx, self.max_seq_len, False
 
 
@@ -179,6 +235,7 @@ def allocate_kv_cache(
     chunk_sizes=None,
     sliding_window=128,
     bank_aligned=False,
+    pool_slots=0,
 ) -> GptOssKVCache:
     """Allocate the two external prefill KV caches (K, V). See :class:`GptOssKVCache`.
 
@@ -202,6 +259,8 @@ def allocate_kv_cache(
         sliding_window: the sliding layers' window size (``hf_config.sliding_window``, 128 for gpt-oss).
         chunk_sizes: every prefill chunk size (tokens) this cache will be written with (required when
             bounded — the largest sizes the circular slabs, all must divide the capacity).
+        pool_slots: page the full layers over a pool of this many ``max_seq_len`` backing slots, in blocks of
+            the largest chunk size (bounded only). 0 => one full-length slot per user.
     """
     sp = mesh_device.shape[sp_axis]
     # seq_local must be tile-aligned: the cache is TILE_LAYOUT and the DRAM NdShard is 32-token; also
@@ -238,6 +297,7 @@ def allocate_kv_cache(
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )
 
+    assert not pool_slots or bounded_sliding_kv_cache, "pool_slots needs bounded_sliding_kv_cache"
     if not bounded_sliding_kv_cache:
         # Legacy layout: ONE packed all-layers cache pair. layer_types / chunk_sizes / sliding_window
         # are deliberately ignored so the flag-off allocation stays byte-identical to before.
@@ -271,9 +331,43 @@ def allocate_kv_cache(
         f"layers @ {capacity} tok (window {sliding_window}, "
         f"{capacity // max(chunk_sizes) if capacity else 0} slabs of {max(chunk_sizes)}); num_users={num_users}"
     )
+    paged = {}
+    full_batch, full_seq_local = num_users * n_full, seq_local
+    if pool_slots:
+        block_tokens = max(chunk_sizes)
+        assert n_full > 0, "pool_slots pages the full layers; this rank has none"
+        assert max_seq_len % block_tokens == 0, f"max_seq_len ({max_seq_len}) must be whole {block_tokens}-token blocks"
+        width = max_seq_len // block_tokens
+        pool_blocks = pool_slots * width
+        full_batch, full_seq_local = (pool_blocks + 1) * n_full, block_tokens // sp
+        rows = torch.full((num_users, width), pool_blocks, dtype=torch.int32)
+
+        def device(values, dtype):
+            return ttnn.from_torch(
+                values,
+                dtype=dtype,
+                device=mesh_device,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+
+        paged = dict(
+            pool_blocks=pool_blocks,
+            block_tokens=block_tokens,
+            page_table=device(rows, ttnn.int32),
+            block_id=device(torch.full((1, 1, 1, 1), pool_blocks, dtype=torch.int32), ttnn.uint32),
+            block_start=device(torch.zeros(1, 1, 1, 1, dtype=torch.int32), ttnn.uint32),
+            table_rows=rows,
+        )
+        logger.info(
+            f"paged full layers: {pool_blocks} blocks of {block_tokens} tok + 1 trash block "
+            f"({pool_slots} backing slots, {pool_blocks * block_tokens / KV_SLOT_UNIT_TOKENS:.2f} slots of "
+            f"{KV_SLOT_UNIT_TOKENS} tok)"
+        )
     return GptOssKVCache(
-        k=_alloc(num_users * n_full, seq_local) if n_full > 0 else None,
-        v=_alloc(num_users * n_full, seq_local) if n_full > 0 else None,
+        k=_alloc(full_batch, full_seq_local) if n_full > 0 else None,
+        v=_alloc(full_batch, full_seq_local) if n_full > 0 else None,
         num_users=num_users,
         num_layers=num_layers,
         max_seq_len=max_seq_len,
@@ -283,6 +377,7 @@ def allocate_kv_cache(
         sliding_capacity=capacity,
         layer_map=layer_map,
         bounded_sliding=True,
+        **paged,
     )
 
 
