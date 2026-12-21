@@ -139,8 +139,10 @@ def _first_frame(path: Path) -> Image.Image:
 
 
 @pytest.mark.timeout(10800)
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESHES, indirect=["mesh_device", "device_params"])
-def test_fl2va_end_to_end(mesh_device, reset_seeds):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_fl2va_end_to_end(mesh_device, pipeline_config, reset_seeds):
     """The `first_and_last` case: both preparation paths and a two-run vision scatter; perf + quality."""
     case = "first_and_last"
     keyframe = _gated_keyframe()
@@ -148,7 +150,7 @@ def test_fl2va_end_to_end(mesh_device, reset_seeds):
     last_image = keyframe
 
     pipeline = MiniMaxH3Pipeline.create_pipeline(
-        mesh_device=mesh_device, weights_dir=weights_dir(), vae_output_type="float"
+        mesh_device=mesh_device, pipeline_config=pipeline_config, weights_dir=weights_dir(), vae_output_type="float"
     )
 
     # Warmup must be fl2va-shaped (keyframes included): programs are keyed on padded length; the helper asserts it.
@@ -260,12 +262,14 @@ def test_lone_last_keyframe_is_stretched_not_cover_cropped():
 
 
 @pytest.mark.timeout(7200)
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESHES, indirect=["mesh_device", "device_params"])
-def test_fl2va_follows_the_keyframe(mesh_device, reset_seeds):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_fl2va_follows_the_keyframe(mesh_device, pipeline_config, reset_seeds):
     """Discriminating gate: a fractal keyframe the model would never produce must drive frame 0."""
     fractal = create_fractal_image(WIDTH, HEIGHT)
     pipeline = MiniMaxH3Pipeline.create_pipeline(
-        mesh_device=mesh_device, weights_dir=weights_dir(), vae_output_type="float"
+        mesh_device=mesh_device, pipeline_config=pipeline_config, weights_dir=weights_dir(), vae_output_type="float"
     )
     output = pipeline(
         PROMPT,

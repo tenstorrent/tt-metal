@@ -231,6 +231,33 @@ def test_resolve_denoise_path_quad_and_wormhole(monkeypatch, expect_error):
     assert _denoise_path(wormhole) == dynamic
 
 
+def test_pipeline_config_explicit_trace_with_dynamic_length(monkeypatch, expect_error):
+    """As on main: a trace asked for explicitly (override or MINIMAX_H3_TRACE_DENOISE) beside a dynamic-length request
+    raises, even where it equals the quad's preset; the quad's own trace yields to a dynamic request."""
+    from ....pipelines.minimax_h3 import pipeline_minimax_h3
+
+    monkeypatch.setattr(pipeline_minimax_h3, "is_blackhole", lambda: True)
+    for name in ("MINIMAX_H3_TRACE_DENOISE", _DYNAMIC_LENGTH_ENV, "MINIMAX_H3_TOPOLOGY"):
+        monkeypatch.delenv(name, raising=False)
+    with expect_error(ValueError, "eager-only"):
+        MiniMaxH3Pipeline.get_pipeline_config((4, 32), trace_denoise=True, dynamic_length=True)
+    monkeypatch.setenv("MINIMAX_H3_TRACE_DENOISE", "1")
+    monkeypatch.setenv(_DYNAMIC_LENGTH_ENV, "1")
+    with expect_error(ValueError, "eager-only"):
+        MiniMaxH3Pipeline.get_pipeline_config((4, 32))
+    monkeypatch.delenv("MINIMAX_H3_TRACE_DENOISE")
+    # No explicit trace: the quad's preset trace yields to the dynamic request, as on main.
+    config = MiniMaxH3Pipeline.get_pipeline_config((4, 32))
+    assert config["trace_denoise"] is True
+    assert _denoise_path(config) == (False, False, True)
+    # Wormhole 4x8 ref2va does not keep its stages resident, so it captures no trace and runs eager, as on main.
+    monkeypatch.setattr(pipeline_minimax_h3, "is_blackhole", lambda: False)
+    monkeypatch.setattr(pipeline_minimax_h3, "is_wormhole_b0", lambda: True)
+    monkeypatch.setenv("MINIMAX_H3_TRACE_DENOISE", "1")
+    config = MiniMaxH3Pipeline.get_pipeline_config((4, 8), task="ref2va")
+    assert _denoise_path(config, coresident=False, trace_denoise=True) == (False, False, True)
+
+
 def test_resolve_dit_fsdp(monkeypatch, expect_error):
     monkeypatch.delenv(_DIT_FSDP_ENV, raising=False)
     bh, quad, wormhole = _PRESETS_BH[(4, 8)], _PRESETS_BH[(4, 32)], _PRESETS_WH[(4, 8)]
@@ -341,16 +368,17 @@ def _assert_no_denoise_misses(pipeline, warm_s: int, measured_s: int) -> None:
 @pytest.mark.skipif(os.environ.get(DYNAMIC_GATE_ENV) != "1", reason=f"set {DYNAMIC_GATE_ENV}=1 to run")
 @pytest.mark.timeout(5400)
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"),
+    ("mesh_device", "device_params", "pipeline_config"),
     [MESH_4X8_RING, MESH_4X8_LINE, MESH_4X32_RING],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("encoder_dynamic_length", [None, False], ids=["encoder_default", "encoder_per_length"])
-def test_prompt_encoder_warm_walk_leaves_no_program(mesh_device, reset_seeds, encoder_dynamic_length):
+def test_prompt_encoder_warm_walk_leaves_no_program(mesh_device, pipeline_config, reset_seeds, encoder_dynamic_length):
     """The reduced prompt-encoder warm-up compiles everything the full layout x length product does, with the
     `dynamic_length` encoder and with one program set per length."""
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
         vae_output_type="yuv420",
         dynamic_length=True,
@@ -370,11 +398,11 @@ def test_prompt_encoder_warm_walk_leaves_no_program(mesh_device, reset_seeds, en
 @pytest.mark.skipif(os.environ.get(DYNAMIC_GATE_ENV) == "0", reason=f"{DYNAMIC_GATE_ENV}=0 opts out of the gate")
 @pytest.mark.timeout(5400)
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"),
+    ("mesh_device", "device_params", "pipeline_config"),
     [MESH_4X8_RING, MESH_4X8_LINE, MESH_4X32_RING],
     indirect=["mesh_device", "device_params"],
 )
-def test_t2va_dynamic_length_zero_misses(mesh_device, reset_seeds):
+def test_t2va_dynamic_length_zero_misses(mesh_device, pipeline_config, reset_seeds):
     """Per length class: one quiet request, then a measured one at a new padded length in the same class, which
     must add no denoise program. No init warm-up, so the class's first request is its only compile; audio is
     untraced because the tracer captures on its first call."""
@@ -382,6 +410,7 @@ def test_t2va_dynamic_length_zero_misses(mesh_device, reset_seeds):
     height, width = resolve_canvas_size(16, 9)
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         weights_dir=weights,
         vae_output_type="yuv420",
         dynamic_length=True,
@@ -416,15 +445,21 @@ def test_t2va_dynamic_length_zero_misses(mesh_device, reset_seeds):
 )
 @pytest.mark.timeout(7200)
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params"), [MESH_4X8_RING, MESH_4X8_LINE], indirect=["mesh_device", "device_params"]
+    ("mesh_device", "device_params", "pipeline_config"),
+    [MESH_4X8_RING, MESH_4X8_LINE],
+    indirect=["mesh_device", "device_params"],
 )
-def test_t2va_dynamic_length_zero_misses_full_warm(mesh_device, reset_seeds):
+def test_t2va_dynamic_length_zero_misses_full_warm(mesh_device, pipeline_config, reset_seeds):
     """The served configuration: the init warm-up, a quiet 5 s request, then a measured 10 s one across the class
     boundary, which must add no denoise program."""
     weights = weights_dir("transformer", "text_encoder", "vae", "audio_vae")
     height, width = resolve_canvas_size(16, 9)
     pipeline = MiniMaxH3Pipeline.create_pipeline(
-        mesh_device=mesh_device, weights_dir=weights, vae_output_type="yuv420", dynamic_length=True
+        mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
+        weights_dir=weights,
+        vae_output_type="yuv420",
+        dynamic_length=True,
     )
     assert pipeline.dynamic_length and not pipeline.bucket_denoise
     with pipeline.quiet():
@@ -439,8 +474,10 @@ def test_t2va_dynamic_length_zero_misses_full_warm(mesh_device, reset_seeds):
 
 @pytest.mark.timeout(7200)
 @pytest.mark.parametrize(("aspect_ratio", "duration_s"), SWEEP)
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
-def test_t2va_end_to_end(mesh_device, reset_seeds, aspect_ratio, duration_s):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), GALAXY_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_t2va_end_to_end(mesh_device, pipeline_config, reset_seeds, aspect_ratio, duration_s):
     weights = weights_dir("transformer", "text_encoder", "vae", "audio_vae")
     artifacts = artifact_dir("h3_t2va_artifacts")
     prompt = PROMPT
@@ -464,6 +501,7 @@ def test_t2va_end_to_end(mesh_device, reset_seeds, aspect_ratio, duration_s):
 
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         weights_dir=weights,
         vae_output_type="float",
     )

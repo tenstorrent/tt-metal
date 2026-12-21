@@ -157,8 +157,10 @@ def mux_mp4(paths: dict[str, Path], directory: Path) -> Path | None:
 
 
 @pytest.mark.timeout(14400)
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
-def test_t2va_e2e_wall(mesh_device, reset_seeds):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), GALAXY_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_t2va_e2e_wall(mesh_device, pipeline_config, reset_seeds):
     weights = weights_dir("transformer", "text_encoder", "vae", "audio_vae")
     prompt = os.environ.get("H3_E2E_PROMPT", CALIBRATED_FOX_PROMPT)
     runs = int(os.environ.get("H3_E2E_RUNS", 2))
@@ -174,7 +176,11 @@ def test_t2va_e2e_wall(mesh_device, reset_seeds):
     t_create = time.perf_counter()
     init_warmup = os.environ.get("H3_E2E_INIT_WARMUP", "1") == "1"
     pipeline = MiniMaxH3Pipeline.create_pipeline(
-        mesh_device=mesh_device, weights_dir=weights, vae_output_type="yuv420", warmup=init_warmup
+        mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
+        weights_dir=weights,
+        vae_output_type="yuv420",
+        warmup=init_warmup,
     )
     create_s = time.perf_counter() - t_create
 

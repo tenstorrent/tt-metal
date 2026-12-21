@@ -20,7 +20,7 @@ from models.perf.benchmarking_utils import BenchmarkProfiler
 from ....pipelines.minimax_h3.packing import padded_sequence_length
 from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference, reference_from_video_file
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline, select_bucket
-from .common import GALAXY_MESHES, create_fractal_image
+from .common import REF2VA_GALAXY_MESHES, create_fractal_image
 from .common_av import (
     artifact_dir,
     check_audio_sanity,
@@ -54,14 +54,8 @@ REF2VA_VBENCH_THRESHOLDS = {
 # 16384, not the other gates' 65536: the video VAE's taps=3 encoder (only ref2va reaches it) clashes with L1 above it.
 _L1_SMALL = 16384
 
-# Ring collectives require FABRIC_1D_RING; only `l1_small_size` differs from the other gates.
-# The shared shapes, but this suite runs a smaller L1_SMALL pool than they carry and reports it in
-# the measurement line, so the size is overridden rather than inherited.
-MESHES = [
-    pytest.param(shape, {**params, "l1_small_size": _L1_SMALL}, id=param.id, marks=param.marks)
-    for param in GALAXY_MESHES
-    for shape, params in [param.values]
-]
+# The shared shapes with ref2va's smaller L1_SMALL pool, which the measurement line reports.
+MESHES = REF2VA_GALAXY_MESHES
 
 
 REFERENCE_MEDIA = Path.home() / "h3_fl2va_artifacts" / "fl2va_first.mp4"
@@ -149,13 +143,13 @@ def _record_quality(frames: np.ndarray, paths: dict, case: str) -> None:
     gate_vbench(paths, PROMPT, REF2VA_VBENCH_THRESHOLDS, f"QUALITY ref2va[{case}]", skip_without_mp4=True)
 
 
-def _pipeline(mesh_device) -> MiniMaxH3Pipeline:
+def _pipeline(mesh_device, pipeline_config) -> MiniMaxH3Pipeline:
     """Pipeline bound to the `transformer_ref` partition (62 GB, fixed at construction)."""
     return MiniMaxH3Pipeline.create_pipeline(
         vae_output_type="float",
         mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         weights_dir=weights_dir("transformer_ref"),
-        task="ref2va",
     )
 
 
@@ -169,12 +163,14 @@ _EXPECTED_LOGICAL_LEN = {"one_image": 39655, "video_with_sound": 75474, "mixed":
 
 @pytest.mark.timeout(10800)
 @pytest.mark.parametrize("case", list(_EXPECTED_LOGICAL_LEN), ids=list(_EXPECTED_LOGICAL_LEN))
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESHES, indirect=["mesh_device", "device_params"])
-def test_ref2va_end_to_end(case, mesh_device, reset_seeds):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_ref2va_end_to_end(case, mesh_device, pipeline_config, reset_seeds):
     """Full ref2va generation per reference case (one_image / video_with_sound / mixed): geometry
     agreement across every reference path, plus warm latency."""
     references = ref2va_references(case)
-    pipeline = _pipeline(mesh_device)
+    pipeline = _pipeline(mesh_device, pipeline_config)
 
     # Warmup must use the SAME references: `padded_len` depends on them, and the helper asserts agreement.
     benchmark_profiler = BenchmarkProfiler()
@@ -237,11 +233,13 @@ def test_ref2va_end_to_end(case, mesh_device, reset_seeds):
 
 
 @pytest.mark.timeout(9000)
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESHES, indirect=["mesh_device", "device_params"])
-def test_ref2va_conditioning_is_not_a_no_op(mesh_device, reset_seeds):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_ref2va_conditioning_is_not_a_no_op(mesh_device, pipeline_config, reset_seeds):
     """Discriminator: a same-size inverted reference keeps the noise bit-identical, so any output
     divergence above the measured run-to-run floor is attributable to reference content alone."""
-    pipeline = _pipeline(mesh_device)
+    pipeline = _pipeline(mesh_device, pipeline_config)
     normal = _real_frame_image()
     inverted = _inverted(normal)
 

@@ -724,8 +724,8 @@ def test_encode_references_matches_reference(mesh_device, case, reset_seeds):
 
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
+        pipeline_config=MiniMaxH3Pipeline.get_pipeline_config(tuple(mesh_device.shape), task="ref2va"),
         weights_dir=weights,
-        task="ref2va",
         vae_output_type="float",
     )
     needs_video = any(reference.kind == "video" for reference in ours)

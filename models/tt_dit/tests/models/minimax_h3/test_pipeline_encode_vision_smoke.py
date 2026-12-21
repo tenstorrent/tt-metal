@@ -29,10 +29,14 @@ def _noise_image(seed: int) -> Image.Image:
 
 
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), GALAXY_MESHES, indirect=["mesh_device", "device_params"]
+)
 @pytest.mark.parametrize("num_keyframes", [1, 2], ids=["one_keyframe", "two_keyframes"])
-def test_encode_prompt_vision_sp_tower(mesh_device, num_keyframes):
-    pipeline = MiniMaxH3Pipeline.create_pipeline(mesh_device=mesh_device, weights_dir=weights_dir(), warmup=False)
+def test_encode_prompt_vision_sp_tower(mesh_device, pipeline_config, num_keyframes):
+    pipeline = MiniMaxH3Pipeline.create_pipeline(
+        mesh_device=mesh_device, pipeline_config=pipeline_config, weights_dir=weights_dir(), warmup=False
+    )
     assert pipeline.sp_factor > 1, "this smoke exists to exercise the SP tower; the mesh has no SP axis"
 
     keyframes = [_noise_image(seed) for seed in range(num_keyframes)]
@@ -51,11 +55,15 @@ def test_encode_prompt_vision_sp_tower(mesh_device, num_keyframes):
 
 
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
-def test_encode_prompt_vision_ring_shares_kv_pair(mesh_device):
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params", "pipeline_config"), GALAXY_MESHES, indirect=["mesh_device", "device_params"]
+)
+def test_encode_prompt_vision_ring_shares_kv_pair(mesh_device, pipeline_config):
     """Two single-keyframe canvases with distinct SP-aligned patch counts both take the tower's ring SDPA and
     share one K/V ping-pong pair while they encode; `encode_prompt` then leaves no pair behind."""
-    pipeline = MiniMaxH3Pipeline.create_pipeline(mesh_device=mesh_device, weights_dir=weights_dir(), warmup=False)
+    pipeline = MiniMaxH3Pipeline.create_pipeline(
+        mesh_device=mesh_device, pipeline_config=pipeline_config, weights_dir=weights_dir(), warmup=False
+    )
     assert pipeline.sp_factor > 1, "this smoke exists to exercise the SP tower; the mesh has no SP axis"
 
     alignment = pipeline.sp_factor * 32

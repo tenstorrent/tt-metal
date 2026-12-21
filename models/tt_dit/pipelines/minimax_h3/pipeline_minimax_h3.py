@@ -97,7 +97,7 @@ from ...utils.conv3d import conv3d_blocking_hash
 from ...utils.tensor import bf16_tensor, from_torch, local_device_to_torch, pad_single
 from ...utils.tracing import StateTensor
 from ..events import DenoiseStep, PipelineEventCallback, event_section, null_callback
-from ..pipeline_api import PipelineAPIMixin
+from ..pipeline_api import PipelineAPIMixin, fabric_params, with_device_overrides
 from ..residency import Shard
 from .conditioning import MINIMAX_H3_PIXEL_MEAN as _MINIMAX_H3_PIXEL_MEAN
 from .conditioning import MINIMAX_H3_PIXEL_STD as _MINIMAX_H3_PIXEL_STD
@@ -289,6 +289,19 @@ def _resolve_denoise_path(
 _DIT_FSDP_ENV = "MINIMAX_H3_DIT_FSDP"
 
 
+def _env_bool(name: str) -> bool | None:
+    """1/true or 0/false; None when unset."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    key = raw.strip().lower()
+    if key in ("1", "true"):
+        return True
+    if key in ("0", "false"):
+        return False
+    raise ValueError(f"{name}={raw!r} must be 1/true or 0/false")
+
+
 def _resolve_dit_fsdp(preset: Mapping, *, dit_fsdp: bool | None, task: str, dynamic_length: bool) -> tuple[bool, str]:
     """MINIMAX_H3_DIT_FSDP=0|1 > kwarg > preset; else on for dynamic-length ref2va only, whose cap-sized gather
     pair does not fit beside unsharded weights on a 4x8. Returns (dit_fsdp, source) for the construction log."""
@@ -474,49 +487,49 @@ def _check_vae_residency_mode(mode: str) -> None:
 # inter-host hop. TP=4 also fits the shapes -- 56 // 4 = 14 heads, 5376 % (32 * 4) == 0 for the norms.
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
     # One Blackhole Galaxy: the working point MiniMaxH3.md documents.
-    (4, 8): {
-        "tp_axis": 0,
-        "sp_axis": 1,
-        "num_links": 2,
-        "topology": ttnn.Topology.Ring,
+    (4, 8): dict(
+        tp_axis=0,
+        sp_axis=1,
+        num_links=2,
+        topology=ttnn.Topology.Ring,
         # Dynamic length by default; the ladder and `bucket_denoise` stay as the backup path (any bucketed
         # kwarg or MINIMAX_H3_DYNAMIC_LENGTH=0 selects it) and the top rung is the default admission cap.
-        "dynamic_length": True,
+        dynamic_length=True,
         # With `dynamic_length` the prompt encoder takes its row count at run time too (t2va and fl2va).
-        "encoder_dynamic_length": True,
-        "bucket_denoise": True,
-        "bucket_ladder": {"t2va": MINIMAX_H3_BUCKET_LADDER_4X8, "ref2va": MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8},
-        "use_persistent_ccl_buffers": False,
-        "trace_audio": True,
-    },
+        encoder_dynamic_length=True,
+        bucket_denoise=True,
+        bucket_ladder={"t2va": MINIMAX_H3_BUCKET_LADDER_4X8, "ref2va": MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8},
+        use_persistent_ccl_buffers=False,
+        trace_audio=True,
+    ),
     # Quad Blackhole Galaxy, 4 MPI hosts x 32 chips. Same axes, links and topology; SP goes 8 -> 32,
     # which moves the SP alignment to 32 * TILE_SIZE = 1024 and re-keys every packed length.
     #
     # `trace_denoise` is quad-only, mirroring Wan's `traced = mesh_shape == (4, 32)`: at SP=32 a step
     # is dispatch-bound, so the trace is what makes the extra devices pay. 4x8 has enough work per
     # chip to not need it and serves the length dynamically; the quad buckets, since a trace freezes it.
-    (4, 32): {
-        "tp_axis": 0,
-        "sp_axis": 1,
-        "num_links": 2,
-        "topology": ttnn.Topology.Ring,
+    (4, 32): dict(
+        tp_axis=0,
+        sp_axis=1,
+        num_links=2,
+        topology=ttnn.Topology.Ring,
         # Every stage stays resident: evicting the transformer drops the per-request buffers it caches
         # (the padded-sequence zero rows), and rebuilding those inside a trace capture is a fatal write.
-        "residency": MiniMaxH3Residency(),
-        "trace_denoise": True,
+        residency=MiniMaxH3Residency(),
+        trace_denoise=True,
         # Follows `dynamic_length`, which is opt-in here.
-        "encoder_dynamic_length": True,
-        "use_persistent_ccl_buffers": True,
+        encoder_dynamic_length=True,
+        use_persistent_ccl_buffers=True,
         # Unsharded on both paths, as the bucketed quad has always run: the dynamic-ref2va FSDP default is a 4x8
         # rule and a 32-way weight all-gather is unmeasured. Dynamic ref2va on the quad is unmeasured too: its
         # cap-sized K/V gather pair is the 4x8's 2.34 GB per device (it is sized on the global packed length, not
         # per device), so it may not fit beside unsharded weights; MINIMAX_H3_DIT_FSDP=1 opts into the sharding.
-        "dit_fsdp": False,
-        "bucket_ladder": {"t2va": MINIMAX_H3_BUCKET_LADDER, "ref2va": MINIMAX_H3_REF2VA_BUCKET_LADDER},
-        "audio_t_shard": True,
-        "audio_t_factor": 32,
-        "trace_audio": True,
-    },
+        dit_fsdp=False,
+        bucket_ladder={"t2va": MINIMAX_H3_BUCKET_LADDER, "ref2va": MINIMAX_H3_REF2VA_BUCKET_LADDER},
+        audio_t_shard=True,
+        audio_t_factor=32,
+        trace_audio=True,
+    ),
 }
 
 # Wormhole Galaxy. Same axes as Blackhole -- the shape arguments for TP=4 are architectural, not
@@ -530,23 +543,23 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
 #
 # There is no (4, 32) entry: the quad is a Blackhole configuration.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
-    (4, 8): {
-        "tp_axis": 0,
-        "sp_axis": 1,
-        "num_links": 4,
-        "topology": ttnn.Topology.Ring,
-        "residency": MiniMaxH3Residency(coresident_tasks=("t2va",), vae_residency_mode="shard_decoder"),
-        "dit_fsdp": True,
+    (4, 8): dict(
+        tp_axis=0,
+        sp_axis=1,
+        num_links=4,
+        topology=ttnn.Topology.Ring,
+        residency=MiniMaxH3Residency(coresident_tasks=("t2va",), vae_residency_mode="shard_decoder"),
+        dit_fsdp=True,
         # Dynamic length by default, as on the Blackhole 4x8; the bucket ladder stays as the backup path and the
         # admission cap.
-        "dynamic_length": True,
+        dynamic_length=True,
         # Allocated per request: kept resident, it leaves no room for ref2va's token refiner at the 61440-token
         # prompt cap on a 12 GB chip.
-        "resident_kv_gather_pair": False,
-        "bucket_denoise": True,
-        "use_persistent_ccl_buffers": False,
-        "bucket_ladder": {"t2va": MINIMAX_H3_BUCKET_LADDER_4X8, "ref2va": MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8},
-    },
+        resident_kv_gather_pair=False,
+        bucket_denoise=True,
+        use_persistent_ccl_buffers=False,
+        bucket_ladder={"t2va": MINIMAX_H3_BUCKET_LADDER_4X8, "ref2va": MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8},
+    ),
 }
 
 
@@ -875,19 +888,15 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         *,
         mesh_device: ttnn.MeshDevice,
         weights_dir: str | os.PathLike,
-        tp_axis: int | None = None,
-        sp_axis: int | None = None,
-        num_links: int | None = None,
-        topology: ttnn.Topology | None = None,
+        pipeline_config: dict,
+        trace_denoise: bool | None = None,
         coresident: bool | None = None,
-        task: str = "t2va",
         video_shift: float | None = None,
         audio_shift: float | None = None,
         audio_split_mode: str | None = None,
         audio_t_factor: int | None = None,
         trace_audio: bool | None = None,
         dit_fsdp: bool | None = None,
-        trace_denoise: bool | None = None,
         bucket_denoise: bool | None = None,
         use_persistent_ccl_buffers: bool | None = None,
         vae_residency_mode: str | None = None,
@@ -928,15 +937,19 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self.weights_dir = Path(weights_dir)
         self.video_shift = VIDEO_SHIFT if video_shift is None else float(video_shift)
         self.audio_shift = AUDIO_SHIFT if audio_shift is None else float(audio_shift)
-        supplied = (tp_axis, sp_axis, num_links, topology)
-        preset = resolve_mesh_preset(tuple(mesh_device.shape), required=any(v is None for v in supplied))
-        tp_axis = preset["tp_axis"] if tp_axis is None else tp_axis
-        sp_axis = preset["sp_axis"] if sp_axis is None else sp_axis
-        num_links = preset["num_links"] if num_links is None else num_links
-        if topology is None:
-            # A ring collective on a 1D line fabric aborts, so the open fabric wins over the preset.
-            fabric_is_line = ttnn.get_fabric_config(mesh_device) == ttnn.FabricConfig.FABRIC_1D
-            topology = ttnn.Topology.Linear if fabric_is_line else preset["topology"]
+        preset = pipeline_config
+        task = preset.get("task", "t2va")
+        tp_axis, sp_axis, num_links = preset["tp_axis"], preset["sp_axis"], preset["num_links"]
+        # A value the shape's preset row does not hold is the caller's (env or override).
+        row = resolve_mesh_preset(tuple(mesh_device.shape), required=False)
+        # A ring collective on a 1D line fabric aborts, so the open fabric wins over the preset's topology; a caller's
+        # topology goes to CCLManager as given.
+        topology = preset["topology"]
+        if topology == row.get("topology") and ttnn.get_fabric_config(mesh_device) == ttnn.FabricConfig.FABRIC_1D:
+            topology = ttnn.Topology.Linear
+        # main's `trace_denoise` keyword pins the trace; without it, a config value the row does not hold does.
+        if trace_denoise is None and preset.get("trace_denoise") != row.get("trace_denoise"):
+            trace_denoise = preset.get("trace_denoise")
         residency_preset = preset.get("residency", MiniMaxH3Residency())
         coresident = task in residency_preset.coresident_tasks if coresident is None else coresident
         env_audio_t_shard = os.environ.get("MINIMAX_H3_AUDIO_T_SHARD")
@@ -1202,6 +1215,44 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     # ------------------------------------------------------------------ construction
 
     @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The shape's preset (`resolve_mesh_preset`, with `MINIMAX_H3_TOPOLOGY`), `MINIMAX_H3_TRACE_DENOISE` over its
+        `trace_denoise`, and `overrides` on top. `task` defaults to `"t2va"`."""
+        config = dict(resolve_mesh_preset(mesh_shape))
+        trace_denoise = _env_bool("MINIMAX_H3_TRACE_DENOISE")
+        if trace_denoise is not None:
+            config["trace_denoise"] = trace_denoise
+        config = {**config, **overrides}
+        # As on main, a trace the caller (or the env) asks for explicitly contradicts a dynamic-length request, even
+        # where it equals the preset's, for a task that keeps its stages resident (only those capture a trace).
+        explicit = overrides["trace_denoise"] if "trace_denoise" in overrides else trace_denoise
+        coresident = config.get("task", "t2va") in config.get("residency", MiniMaxH3Residency()).coresident_tasks
+        if explicit and coresident and _requested_dynamic_length(overrides.get("dynamic_length"), False)[0]:
+            raise ValueError("dynamic_length is eager-only: a captured denoise trace cannot take a new length")
+        return config
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        # The env switches get_pipeline_config applies apply here too (MINIMAX_H3_TOPOLOGY through resolve_mesh_preset,
+        # MINIMAX_H3_TRACE_DENOISE over the preset's trace_denoise), so the mesh and the pipeline agree. L1 small is
+        # mandatory (a bare open fails as "bank size is 0 B"); ref2va's taps=3 video VAE encoder clashes with a pool
+        # larger than 16 KB, so its callers pass l1_small_size=16384. The trace region is only reserved, so a config
+        # that does not trace pays only address space.
+        preset = resolve_mesh_preset(mesh_shape)
+        trace_denoise = _env_bool("MINIMAX_H3_TRACE_DENOISE")
+        if trace_denoise is None:
+            trace_denoise = preset.get("trace_denoise", False)
+        params = {
+            **fabric_params(mesh_shape, preset["topology"]),
+            "l1_small_size": 65536 if is_blackhole() else 32768,
+            "fabric_router_config": ttnn.FabricRouterConfig(),
+        }
+        params["fabric_router_config"].max_packet_payload_size_bytes = 8192 if is_blackhole() else 4096
+        if trace_denoise:
+            params["trace_region_size"] = 1_175_000_000
+        return with_device_overrides(params, overrides)
+
+    @classmethod
     def _base_partitions(cls, task: str) -> tuple[str, ...]:
         transformer = "transformer_ref" if task == "ref2va" else "transformer"
         return (transformer, "text_encoder", "vae", "audio_vae")
@@ -1212,18 +1263,15 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         *,
         mesh_device: ttnn.MeshDevice,
         weights_dir: str | os.PathLike | None = None,
-        tp_axis: int | None = None,
-        sp_axis: int | None = None,
-        num_links: int | None = None,
-        topology: ttnn.Topology | None = None,
-        task: str = "t2va",
+        pipeline_config: dict | None = None,
+        task: str | None = None,
+        trace_denoise: bool | None = None,
         video_shift: float | None = None,
         audio_shift: float | None = None,
         audio_split_mode: str | None = None,
         audio_t_factor: int | None = None,
         trace_audio: bool | None = None,
         dit_fsdp: bool | None = None,
-        trace_denoise: bool | None = None,
         bucket_denoise: bool | None = None,
         use_persistent_ccl_buffers: bool | None = None,
         vae_residency_mode: str | None = None,
@@ -1241,12 +1289,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         ff1_output_dtype: ttnn.DataType | None = None,
         **subclass_kwargs,
     ) -> "MiniMaxH3Pipeline":
-        """`task="t2va"` serves both t2va and fl2va; `task="ref2va"` loads `transformer_ref/`.
+        """`pipeline_config` (default: `get_pipeline_config` for the mesh shape) gives the layout, the `task`
+        (`"t2va"`, the default, serves both t2va and fl2va; `"ref2va"` loads `transformer_ref/`) and `trace_denoise`;
+        main's `task` / `trace_denoise` keywords, which callers such as the server still pass, override it when given.
 
-        The parallel configuration defaults to this mesh shape's entry in `_PRESETS_BH` / `_PRESETS_WH`; pass any of
-        `tp_axis`/`sp_axis`/`num_links`/`topology` to override it.
-
-        `trace_denoise`, `bucket_denoise`, `use_persistent_ccl_buffers`, `vae_residency_mode` and `bucket_ladder`
+        `bucket_denoise`, `use_persistent_ccl_buffers`, `vae_residency_mode` and `bucket_ladder`
         default to the mesh preset;
         `arena_caps` and `adaln_slot_roles` default to the task's envelope. `dynamic_length` (the 4x8
         presets' default; kwarg > MINIMAX_H3_DYNAMIC_LENGTH=0|1 > preset) replaces the bucket ladder by the live
@@ -1257,22 +1304,25 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         denoise instead of once a step; `trace_denoise` configs always project once a step. `ff1_output_dtype`: see
         `__init__`.
         """
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(tuple(mesh_device.shape))
+        if task is not None:
+            pipeline_config = {**pipeline_config, "task": task}
+        if trace_denoise is not None:
+            pipeline_config = {**pipeline_config, "trace_denoise": trace_denoise}
+        task = pipeline_config.get("task", "t2va")
         weights_dir = resolve_weights_dir(*cls._base_partitions(task), weights_dir=weights_dir)
         return cls(
             mesh_device=mesh_device,
             weights_dir=weights_dir,
-            tp_axis=tp_axis,
-            sp_axis=sp_axis,
-            num_links=num_links,
-            topology=topology,
-            task=task,
+            pipeline_config=pipeline_config,
+            trace_denoise=trace_denoise,
             video_shift=video_shift,
             audio_shift=audio_shift,
             audio_split_mode=audio_split_mode,
             trace_audio=trace_audio,
             audio_t_factor=audio_t_factor,
             dit_fsdp=dit_fsdp,
-            trace_denoise=trace_denoise,
             bucket_denoise=bucket_denoise,
             use_persistent_ccl_buffers=use_persistent_ccl_buffers,
             vae_residency_mode=vae_residency_mode,
