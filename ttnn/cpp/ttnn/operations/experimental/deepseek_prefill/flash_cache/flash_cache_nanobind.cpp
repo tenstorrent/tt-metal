@@ -42,7 +42,8 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("active").noconvert());
     ttnn::bind_function<"compose_flash_indices", "ttnn.experimental.deepseek_prefill.">(
         mod,
-        "Compose the window and 512 pairs from 1024 ranked indices returned by topk_large_indices over finite scores. "
+        "Compose the window and 512 pairs from 1024 or 2048 ranked indices returned by topk_large_indices over finite "
+        "scores. "
         "Before dispatch or replay, validate the device record [slot, start, end] against score capacity and "
         "the allocated window count slots (0 <= slot < slots). The slot is used directly as an offset.",
         &compose_flash_indices,
