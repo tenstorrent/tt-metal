@@ -195,7 +195,10 @@ class Placement:
 
     mesh: tuple
     chunk: int
-    ubb_layout: str  # "col": a UBB tray is one mesh column (8 chips on 8x4); "rowpair": mesh rows 2u, 2u+1
+    # "tray" (measured, the default): a UBB tray is a 4-row x 2-column block of the mesh; 8x4 has 4 of them,
+    # u = (row // 4) + 2 * (col // 2), and a 4x4 tray half has 2, u = col // 2. See README.md, UBB map.
+    # "col" (old assumption): one mesh column. "rowpair" (old assumption): mesh rows 2u, 2u+1.
+    ubb_layout: str
 
     def __post_init__(self):
         R, C = self.mesh
@@ -214,7 +217,11 @@ class Placement:
         dev = torch.arange(experts) // self.epc
         row, col = dev % R, dev // R
         assert torch.equal(self.chip_of, row * C + col)
-        if self.ubb_layout == "col":
+        if self.ubb_layout == "tray":
+            assert R % 4 == 0 and C % 2 == 0, self.mesh
+            d = torch.arange(self.chips)
+            self.ubb_of_chip = (d // C) // 4 + (R // 4) * ((d % C) // 2)
+        elif self.ubb_layout == "col":
             self.ubb_of_chip = torch.arange(self.chips) % C  # mesh column
         elif self.ubb_layout == "rowpair":
             self.ubb_of_chip = (torch.arange(self.chips) // C) // 2

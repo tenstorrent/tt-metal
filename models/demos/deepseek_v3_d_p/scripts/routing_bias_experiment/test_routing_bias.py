@@ -39,7 +39,7 @@ def scores_for(model, kind, T, seed_index=0):
 
 def placement(stage, model):
     mesh, chunk = STAGES[stage]
-    return rb.Placement(mesh, chunk, "col").bind(model.experts)
+    return rb.Placement(mesh, chunk, "tray").bind(model.experts)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -96,8 +96,8 @@ def test_avg_roughly_even(model, stage, seed_index):
     normal input: per-chip token-expert pairs within mean + 5 sigma (Poisson sigma = sqrt(mean); 5 sigma over <= 32
     chips is a < 1e-5 false-alarm bound) - "even" up to sampling noise.
     rmsnorm input (outlier channels): the random gate rows meet a few x20 channels, so some experts are structurally
-    preferred (chi-square rejects uniform); bound max/mean per chip <= 1.5 and per UBB <= 1.15 (measured <= ~1.33 /
-    ~1.08 over 5 seeds). No expert above capacity in either."""
+    preferred (chi-square rejects uniform); bound max/mean per chip <= 1.5 and per UBB <= 1.15 (measured <= ~1.48 /
+    ~1.07 over 5 seeds). No expert above capacity in either."""
     pl = placement(stage, model)
     for kind in ("normal", "rmsnorm"):
         s = scores_for(model, kind, pl.chunk, seed_index)
@@ -138,10 +138,21 @@ def test_hot_chip(model, stage, d):
                         assert st["max_rows_on_a_chip"] == T * model.top_k  # every pick lands on chip d
 
 
-@pytest.mark.parametrize("stage,u", [("8x4", 0), ("8x4", 3), ("4x4", 0), ("4x4", 3)])
+def test_tray_layout_matches_measured_map():
+    """The "tray" UBB layout is the map measured on 4 galaxies (README.md, UBB map): each tray is a 4-row x 2-column
+    block. GLM-5.3 on 8x4 (epc 8): UBB 0 holds experts 0-31 and 64-95; K3.1 on 4x4 (epc 56): UBB 1 holds 448-895."""
+    glm = rb.Placement((8, 4), 5120, "tray").bind(256)
+    assert glm.ubbs == 4
+    assert glm.ubb_experts(0).tolist() == list(range(0, 32)) + list(range(64, 96))
+    assert glm.ubb_experts(3).tolist() == list(range(160, 192)) + list(range(224, 256))
+    k31 = rb.Placement((4, 4), 2560, "tray").bind(896)
+    assert k31.ubbs == 2 and k31.ubb_experts(1).tolist() == list(range(448, 896))
+
+
+@pytest.mark.parametrize("stage,u", [("8x4", 0), ("8x4", 3), ("4x4", 0), ("4x4", 1)])
 def test_hot_ubb(model, stage, u):
-    """3: a bias on one UBB's experts (UBB = one mesh column, an ASSUMPTION; 4x4: the column's 4 chips) keeps every
-    pick inside it at 2x the exact minimum, in every mode."""
+    """3: a bias on one UBB's experts (UBB = a 4-row x 2-column mesh block, measured; 8 chips on both stages) keeps
+    every pick inside it at 2x the exact minimum, in every mode."""
     pl = placement(stage, model)
     hot = pl.ubb_experts(u)
     for kind in ("normal", "rmsnorm"):

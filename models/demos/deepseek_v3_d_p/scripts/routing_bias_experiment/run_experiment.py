@@ -128,7 +128,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "results.json"))
     ap.add_argument("--quick", action="store_true", help="1 seed, chunk tokens only")
-    ap.add_argument("--ubb-layout", default="col", choices=("col", "rowpair"))
+    ap.add_argument("--ubb-layout", default="tray", choices=("tray", "col", "rowpair"))
     ap.add_argument("--models", default=",".join(rb.MODELS))
     args = ap.parse_args()
     torch.set_num_threads(min(32, os.cpu_count() or 1))
@@ -199,7 +199,7 @@ def main():
                     scores_cache,
                 )
                 print(f"[{time.time()-t0:6.0f}s] {key} {mk} hot-chip{d} done", flush=True)
-            for u in (0, 3):
+            for u in (0, pl.ubbs - 1):
                 hot = pl.ubb_experts(u)
                 o = run_case(model, pl, gate0, None, hot, f"hot-ubb{u}", tokens_list, mr["hot_ubb"], scores_cache)
                 # per-chip spread inside the UBB at B_used (device mode, chunk tokens, normal)

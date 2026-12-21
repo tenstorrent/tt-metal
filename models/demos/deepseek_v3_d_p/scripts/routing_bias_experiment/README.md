@@ -49,14 +49,17 @@ The venv needs torch (CPU), numpy, scipy, pytest, loguru and `transformers==4.56
 `runner_utils.py:149-152`). The MoE block permutes the gate rows and bias to match (`moe_block_ffn.py:140-176`). Chip `d`
 in the tables is the row-major mesh index `row * C + col`.
 
-**UBB map: an assumption, not verified.** tt-metal does not fix the mesh-coordinate to tray map; the placement solver
-picks it.
+**UBB map: measured.** The topology solver places the mesh at runtime; the descriptors pin only chip 0 to tray 1,
+ASIC 1 (`single_bh_galaxy_torus_xy_graph_descriptor.textproto`). Measured with `get_device_ids()` and the UMD bus id on
+4 galaxies (8x4, FABRIC_2D_TORUS_XY and FABRIC_2D give the same map):
 
-- **Assumed:** UBB `u` = mesh column `u`, so 8 chips on 8x4.
-- **Basis:** the X-axis ring runs through ASICs 3, 4, 7 and 8 of trays 1-4
-  (`experimental_descriptors/single_bh_galaxy_subtorus_x4_graph_descriptor.textproto:11`), so the X axis crosses trays.
-- **On 4x4,** a "UBB" here is one column, which is 4 chips (a tray half).
-- **To switch layouts,** pass `--ubb-layout rowpair` to `run_experiment.py`.
+- **8x4:** each UBB tray is a 4-row x 2-column block. Rows 0-3 and 4-7, columns 0-1 and 2-3.
+  - Tray 1 is always rows 0-3, columns 0-1.
+  - Which of trays 2 and 3 is top-right or bottom-left changes per galaxy. Read the tray from the galaxy when it matters.
+- **4x4 tray half** (`run_4x4_stage_tests.sh`): two UBBs, columns 0-1 and 2-3.
+- **Layout here:** `--ubb-layout tray` (default), `u = (row // 4) + (R // 4) * (col // 2)`. UBB 0 is the 8x4's
+  rows 0-3, columns 0-1.
+- **Old assumptions,** kept for comparison: `col` (one mesh column) and `rowpair` (mesh rows 2u, 2u+1). Both are wrong.
 
 **Seeded weights.**
 
@@ -86,9 +89,9 @@ picks it.
 |---|---|
 | GLM 8x4 hot-chip (8 experts = top-8, so every hot expert must beat every cold one) | 0.95-0.97 |
 | GLM 4x4 hot-chip | 0.67-0.70 |
-| K3.1 8x4 hot-chip | 0.69-0.72 |
-| K3.1 4x4 hot-chip | 0.46-0.52 |
-| hot-UBB | 0.23-0.35 |
+| K3.1 8x4 hot-chip | 0.69-0.71 |
+| K3.1 4x4 hot-chip | 0.48-0.50 |
+| hot-UBB (8 chips) | 0.16-0.33 |
 
 ### Weights
 
@@ -104,7 +107,7 @@ picks it.
 | GLM 4x4 hot-chip | 1.04-1.09 |
 | K3.1 hot-chip, 16 of 28 experts (8x4) | 1.02-1.03 |
 | K3.1 hot-chip, 16 of 56 experts (4x4) | 1.05-1.09 |
-| hot-UBB, per chip | 1.00-1.03 |
+| hot-UBB, per chip | 1.01-1.05 |
 
 **The bias size matters for which experts get picked inside the hot set.** The device key drops 10 low mantissa bits
 for K3.1, and bf16 drops more. A large B pushes the hot scores up to where those dropped bits are the differences
@@ -129,7 +132,7 @@ token at most once (`moe_block.py:115-117`), so the load is at most the chunk si
 | GLM 8x4 hot-chip | exactly 5120 / 5120 | 40960 (5120 x 8) |
 | K3.1 8x4 hot-chip | about 3000 / 5120 | 81920 (5120 x 16) |
 | K3.1 4x4 hot-chip | about 800 / 2560 | 40960 |
-| hot-UBB | under 700 per expert | about 5.2k (GLM) or 10.4k (K3.1) per chip |
+| hot-UBB | at most 704 per expert | 8x4: about 5.2k (GLM) or 10.4k (K3.1) per chip; 4x4: about 2.7k or 5.2k |
 
 top-k stays within `DISPATCH_FABRIC2D_MAX_TOPK = 16` (`init_helpers.py:125`). That limit is TtMoe's dispatch; the MoE
 block has its own planner.
@@ -144,10 +147,10 @@ A zero bias with a seeded random router, max/mean per chip, worst of 5 seeds at 
 
 | Input | Per chip | Per UBB | Chi-square vs uniform |
 |---|---|---|---|
-| normal | 1.04-1.07 | at most 1.04 | p = 0.07-0.8 |
-| rmsnorm with x20 outlier channels | 1.18-1.36 | at most 1.08 | rejects uniform: some experts are structurally preferred, from the random gate rows times the outlier channels |
+| normal | 1.05-1.08 | at most 1.02 | p = 0.07-0.8 |
+| rmsnorm with x20 outlier channels | 1.13-1.48 | at most 1.07 | rejects uniform: some experts are structurally preferred, from the random gate rows times the outlier channels |
 
-So "roughly even" holds per UBB and for well-behaved inputs. Per chip, it is up to about 1.36x with outlier-heavy
+So "roughly even" holds per UBB and for well-behaved inputs. Per chip, it is up to about 1.48x with outlier-heavy
 activations. The per-expert maximum is far below capacity in every case.
 
 ### Where the claim breaks
@@ -167,7 +170,7 @@ chip A's experts and `-u` on chip B's, with tokens carrying `+-u`. Not built.
 | Shape | Recipe |
 |---|---|
 | hot-chip d | `bias[e] = 2.0` for the experts with `chip_of[e] == d`, else 0. Change only `e_score_correction_bias`; keep the gate weight. |
-| hot-UBB u | `bias[e] = 2.0` on the UBB's experts. Under the column assumption these are the contiguous checkpoint experts `[u*R*epc, (u+1)*R*epc)`. |
+| hot-UBB u | `bias[e] = 2.0` on the UBB's experts: two runs of `4*epc` checkpoint experts. 8x4 UBB 0: GLM-5.3 `0-31, 64-95`; K3.1 `0-111, 224-335`. |
 | avg | zero bias with the seeded `create_gate_weights` router |
 
 - **Why 2.0:** it is a power of two, so it is exact in bf16 and fp32. It is at least 1, so it works by construction.
@@ -175,7 +178,7 @@ chip A's experts and `-u` on chip B's, with tokens carrying `+-u`. Not built.
 
 ## Unverified
 
-- **UBB map:** the mesh-coordinate to UBB tray map (see the UBB map section).
+- **UBB map per galaxy:** the block shape is measured; which tray (2 or 3) sits in which block is not fixed.
 - **Device buffers:** whether the device planners and buffers accept all rows landing on one chip (see Capacity).
 - **Cache and trace:** that a bias patched in the checkpoint reaches the device unchanged. The MoE block reads the bias
   through the adapter or the TTNN weight cache, so a cached run needs its router-bias entry rebuilt. Replay under trace
