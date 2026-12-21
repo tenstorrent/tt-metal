@@ -46,10 +46,37 @@ class History:
         return current_keys
 
 
-def select_pairs(metadata, scores, positions, indices, slots):
-    # Top-k ranks the same absolute positions consumed by RoPE. Keep extra
-    # candidates to resolve ties at rank 512 in increasing position order.
-    ranked = ttnn.experimental.topk_large_indices(scores, k=1024, query_positions=positions, key_compression_ratio=2)
+def rank_pairs(
+    scores,
+    positions,
+    *,
+    block_max=None,
+    two_level_cutover=0,
+    subdevice_id=None,
+    sub_core_grids=None,
+    dram_read_noc=None,
+):
+    """Rank causal pairs, optionally beside a KV gather on another subdevice.
+
+    The cutover counts compressed keys. The two-level path selects 2048 blocks
+    and ranks 2048 candidates. Both paths supply at least 1024 sorted ranks
+    for the same 512-way position-stable selection.
+    """
+    return ttnn.experimental.topk_large_indices(
+        scores,
+        k=1024 if block_max is None else 2048,
+        query_positions=positions,
+        key_compression_ratio=2,
+        block_max_tensor=block_max,
+        two_level_cutover=two_level_cutover,
+        subdevice_id=subdevice_id,
+        sub_core_grids=sub_core_grids,
+        dram_read_noc=dram_read_noc,
+    )
+
+
+def select_pairs(metadata, scores, positions, indices, slots, *, block_max=None, two_level_cutover=0):
+    ranked = rank_pairs(scores, positions, block_max=block_max, two_level_cutover=two_level_cutover)
     return ttnn.experimental.deepseek_prefill.compose_flash_indices(metadata, scores, ranked, indices, slots)
 
 

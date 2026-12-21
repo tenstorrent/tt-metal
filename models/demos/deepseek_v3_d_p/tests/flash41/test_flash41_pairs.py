@@ -106,3 +106,70 @@ def test_pair_history(mesh_device):
     expected = row[:2560].argsort(descending=True, stable=True)[:512].sort().values
     assert selected[0] == DEPTH + 5120 - 128
     assert torch.equal(selected[128:], 2 * DEPTH + expected)
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [dict(trace_region_size=64 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+    indirect=True,
+)
+def test_two_level_pair_ids(mesh_device):
+    """Compare complete Flash lists across a traced cutover, including partial blocks and padding."""
+    mesh = mesh_device
+    width = 133120
+    values = torch.randn(1, 1, 160, width, generator=torch.Generator().manual_seed(41)).bfloat16()
+    values[0, 0, 0].fill_(-5)  # The tie is clipped by both candidate counts.
+    values[0, 0, 1] = (torch.arange(width) % 11 - 5).bfloat16()
+    values[0, 0, 2] = torch.tensor([0, -32768, 1, -32767], dtype=torch.int16).view(torch.bfloat16).repeat(width // 4)
+    # For chip zero at start 131072, row 3 sees 65538 pairs. The next key is stale.
+    values[0, 0, 3, 65537:65539] = torch.tensor([100, 200])
+    scores = ttnn.from_torch(values, device=mesh)
+    maxima = ttnn.from_torch(values.view(1, 1, 160, -1, 32).amax(-1), device=mesh)
+    control, trial = [
+        ttnn.zeros((1, 1, 160, 640), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for _ in range(2)
+    ]
+
+    def inputs(start, end):
+        record = ttnn.from_torch(
+            torch.tensor([1, start, end]).reshape(1, 1, 1, 3),
+            dtype=ttnn.uint32,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        rows = torch.arange(start, start + 5120).reshape(1, -1)
+        rows[rows >= end // 64 * 64] = 2**32 - 1
+        return record, ttnn.from_torch(rows, dtype=ttnn.uint32, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
+
+    meta, positions = [ttnn.to_device(x, mesh) for x in inputs(0, 5120)]
+
+    def run():
+        select_pairs(meta, scores, positions, control, 2)
+        select_pairs(meta, scores, positions, trial, 2, block_max=maxima, two_level_cutover=65537)
+
+    for _ in range(2):
+        run()
+    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        run()
+    finally:
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    try:
+        for start, end in ((0, 5120), (131072, 136192), (260096, 265119), (0, 31)):
+            record, rows = inputs(start, end)
+            ttnn.copy_host_to_device_tensor(record, meta)
+            ttnn.copy_host_to_device_tensor(rows, positions)
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            got = read_shards(trial).reshape(5120, 640)
+            assert torch.equal(got, read_shards(control).reshape_as(got))
+            if start:
+                for row in (0, 1, 2, 3, 159):
+                    visible = (start + row + 1) // 2
+                    x = values[0, 0, row, :visible].float()
+                    x[x.abs() < torch.finfo(torch.bfloat16).tiny] = 0
+                    expected = x.argsort(descending=True, stable=True)[:512].sort().values
+                    assert torch.equal(got[row, 128:], 2 * DEPTH + expected)
+            padding = got[end // 64 * 64 - start :]
+            assert (padding[:, 0] == DEPTH + start % DEPTH).all()
+            assert (padding[:, 1:] == 2**32 - 1).all()
+    finally:
+        ttnn.release_trace(mesh, trace)

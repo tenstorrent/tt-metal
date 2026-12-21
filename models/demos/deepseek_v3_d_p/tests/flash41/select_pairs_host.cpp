@@ -18,7 +18,7 @@ int main() {
     std::array<uint32_t, 512> got{};
     std::array<uint32_t, 1024> ranked{}, scratch{};
     constexpr uint32_t base = 10496;
-    for (uint32_t n : {0u, 1u, 511u, 512u, 513u, 768u, 2560u, 30720u, 524800u}) {
+    for (uint32_t n : {0u, 1u, 511u, 512u, 513u, 768u, 2560u, 30720u, 65537u, 524800u}) {
         std::vector<uint16_t> scores(n);
         for (int trial = 0; trial < 32; ++trial) {
             for (auto& value : scores) {
@@ -45,6 +45,24 @@ int main() {
                 const auto x = as_float(i + base), y = as_float(j + base);
                 return x != y ? x > y : i > j;
             };
+            // Model the two-level reduction for long rows. Keep only the 2048
+            // blocks with the largest live maxima, preferring late blocks on
+            // ties. The final partial block may have as few as one key.
+            if (n > 2048 * 32) {
+                std::vector<uint32_t> blocks;
+                for (uint32_t i = 0; i < n; i += 32) {
+                    const auto end = order.begin() + std::min(n, i + 32);
+                    blocks.push_back(*std::min_element(order.begin() + i, end, by_rank));
+                }
+                std::partial_sort(blocks.begin(), blocks.begin() + 2048, blocks.end(), by_rank);
+                order.clear();
+                for (size_t j = 0; j < 2048; ++j) {
+                    const uint32_t start = blocks[j] / 32 * 32;
+                    for (uint32_t i = start; i < std::min(n, start + 32); ++i) {
+                        order.push_back(i);
+                    }
+                }
+            }
             const auto size = std::min(order.size(), ranked.size());
             std::partial_sort(order.begin(), order.begin() + size, order.end(), by_rank);
             std::copy_n(order.begin(), size, ranked.begin());
@@ -101,5 +119,5 @@ int main() {
         }
     }
     std::cout << "Window and pair merge passed across two slots and 60 ranges\n";
-    std::cout << "288 prefix and tie cases passed\n";
+    std::cout << "320 prefix and tie cases passed\n";
 }
