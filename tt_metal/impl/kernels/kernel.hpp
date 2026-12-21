@@ -67,6 +67,7 @@ struct EthernetConfig {
     // Set the compiler and linker optimization level
     KernelBuildOptLevel opt_level = KernelBuildOptLevel::Os;
     NOC_MODE noc_mode = NOC_MODE::DM_DEDICATED_NOC;
+    std::vector<std::filesystem::path> compiler_include_paths;
 };
 
 KernelHandle CreateKernel(
@@ -740,7 +741,9 @@ public:
             config.compile_args,
             config.defines,
             config.named_compile_args),
-        config_(config) {}
+        config_(config) {
+        this->set_compiler_include_paths(config_.compiler_include_paths);
+    }
 
     ~EthernetKernel() override = default;
 

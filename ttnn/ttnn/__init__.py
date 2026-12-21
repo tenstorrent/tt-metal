@@ -190,6 +190,7 @@ from ttnn._ttnn import cluster
 
 from ttnn._ttnn.global_semaphore import (
     experimental_create_global_semaphore_at_address,
+    experimental_create_idle_ethernet_global_semaphore,
     create_global_semaphore,
     get_global_semaphore_address,
     reset_global_semaphore_value,
@@ -323,6 +324,7 @@ from ttnn.types import (
     WriterConfigDescriptor,
     DataMovementConfigDescriptor,
     ComputeConfigDescriptor,
+    EthernetConfigDescriptor,
     KernelDescriptor,
     RuntimeArgs,
     RuntimeArgsColProxy,

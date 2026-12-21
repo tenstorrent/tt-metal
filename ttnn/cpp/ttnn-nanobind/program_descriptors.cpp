@@ -630,6 +630,25 @@ void py_module_types(nb::module_& mod) {
         .def_rw("noc", &tt::tt_metal::DataMovementConfigDescriptor::noc, "Network-on-chip to use")
         .def_rw("noc_mode", &tt::tt_metal::DataMovementConfigDescriptor::noc_mode, "NOC mode for data movement");
 
+    nb::class_<tt::tt_metal::EthernetConfigDescriptor>(mod, "EthernetConfigDescriptor", R"pbdoc(
+        Configuration descriptor for a kernel on an idle Ethernet core.
+
+        The kernel's core ranges are logical Ethernet cores. Idle Ethernet kernels run under slow dispatch only.
+    )pbdoc")
+        .def(
+            nb::init<tt::tt_metal::DataMovementProcessor, tt::tt_metal::NOC>(),
+            nb::arg("processor") = tt::tt_metal::DataMovementProcessor::RISCV_0,
+            nb::arg("noc") = tt::tt_metal::NOC::NOC_0,
+            R"pbdoc(
+                Constructor for EthernetConfigDescriptor.
+
+                Args:
+                    processor: Ethernet RISC to run on (default: RISCV_0)
+                    noc: Network-on-chip the kernel issues on (default: NOC_0)
+            )pbdoc")
+        .def_rw("processor", &tt::tt_metal::EthernetConfigDescriptor::processor, "Ethernet RISC to run on")
+        .def_rw("noc", &tt::tt_metal::EthernetConfigDescriptor::noc, "Network-on-chip the kernel issues on");
+
     export_enum<tt::tt_metal::UnpackToDestMode>(mod, "UnpackToDestMode");
 
     // nanobind bind_vector docs:

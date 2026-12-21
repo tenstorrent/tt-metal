@@ -44,18 +44,36 @@ std::optional<uint32_t> ProgramDescriptor::find_available_semaphore_id(
 
 namespace {
 
-// Helper function to collect all core ranges from kernels in a descriptor
+// Core type a kernel's core ranges index.
+CoreType kernel_core_type(const KernelDescriptor& kernel) {
+    return std::visit(
+        ttsl::overloaded{
+            [](const ReaderConfigDescriptor&) { return CoreType::WORKER; },
+            [](const WriterConfigDescriptor&) { return CoreType::WORKER; },
+            [](const DataMovementConfigDescriptor&) { return CoreType::WORKER; },
+            [](const ComputeConfigDescriptor&) { return CoreType::WORKER; },
+            [](const EthernetConfigDescriptor&) { return CoreType::ETH; },
+        },
+        kernel.config);
+}
+
+// Helper function to collect a core type's kernel core ranges
 // Returns a vector of CoreRange instead of CoreRangeSet to avoid overlap validation
 // (different kernels like reader/writer/compute can legitimately run on the same cores)
-std::vector<CoreRange> collect_all_kernel_core_ranges(const ProgramDescriptor& desc) {
+std::vector<CoreRange> collect_all_kernel_core_ranges(const ProgramDescriptor& desc, CoreType core_type) {
     std::vector<CoreRange> all_ranges;
     size_t total_ranges = 0;
     for (const auto& kernel : desc.kernels) {
-        total_ranges += kernel.core_ranges.ranges().size();
+        if (kernel_core_type(kernel) == core_type) {
+            total_ranges += kernel.core_ranges.ranges().size();
+        }
     }
     all_ranges.reserve(total_ranges);
 
     for (const auto& kernel : desc.kernels) {
+        if (kernel_core_type(kernel) != core_type) {
+            continue;
+        }
         for (const auto& range : kernel.core_ranges.ranges()) {
             all_ranges.push_back(range);
         }
@@ -88,17 +106,19 @@ ProgramDescriptor merge_program_descriptors(const std::vector<ProgramDescriptor>
 
     // Check all pairs of descriptors for overlapping core ranges
     // (different kernels within a single descriptor can share cores, but
-    // kernels from different descriptors should not overlap)
-    for (size_t i = 0; i < descriptors.size(); ++i) {
-        auto ranges_i = collect_all_kernel_core_ranges(descriptors[i]);
-        for (size_t j = i + 1; j < descriptors.size(); ++j) {
-            auto ranges_j = collect_all_kernel_core_ranges(descriptors[j]);
-            TT_FATAL(
-                !ranges_overlap_between_descriptors(ranges_i, ranges_j),
-                "Cannot merge ProgramDescriptors with overlapping kernel core ranges between descriptor {} and {}. "
-                "Ensure that each descriptor operates on a distinct set of cores.",
-                i,
-                j);
+    // kernels from different descriptors should not overlap), per core type.
+    for (const CoreType core_type : {CoreType::WORKER, CoreType::ETH}) {
+        for (size_t i = 0; i < descriptors.size(); ++i) {
+            auto ranges_i = collect_all_kernel_core_ranges(descriptors[i], core_type);
+            for (size_t j = i + 1; j < descriptors.size(); ++j) {
+                auto ranges_j = collect_all_kernel_core_ranges(descriptors[j], core_type);
+                TT_FATAL(
+                    !ranges_overlap_between_descriptors(ranges_i, ranges_j),
+                    "Cannot merge ProgramDescriptors with overlapping kernel core ranges between descriptor {} and {}. "
+                    "Ensure that each descriptor operates on a distinct set of cores.",
+                    i,
+                    j);
+            }
         }
     }
 

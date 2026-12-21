@@ -9,6 +9,7 @@
 #include <internal/l1_ecc_halt.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
+#include "impl/buffers/idle_eth_l1_arena.hpp"
 #include <tt-metalium/experimental/sockets/named_shm.hpp>
 #include "tt_metal/distributed/hd_socket_connector_state.hpp"
 #include <tt-metalium/experimental/sockets/hd_socket_descriptor.hpp>
@@ -157,6 +158,13 @@ H2DSocketImpl::PinnedBufferInfo H2DSocketImpl::init_host_data_buffer(
 void H2DSocketImpl::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_device) {
     validate_host_socket_allocation(*mesh_device, recv_core_);
     uint32_t config_buffer_size = sizeof(receiver_socket_md);
+    if (recv_core_type_ == RecvCoreType::IdleEth) {
+        if (rank_owns_endpoint_) {
+            idle_eth_config_ = allocate_idle_eth_socket_l1(*mesh_device, recv_core_, config_buffer_size);
+            config_buffer_address_ = static_cast<uint32_t>(idle_eth_config_->addr());
+        }
+        return;
+    }
     auto num_cores = 1;
     auto shard_params = ShardSpecBuffer(
         CoreRangeSet(recv_core_.core_coord),
@@ -190,6 +198,7 @@ void H2DSocketImpl::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_d
 
     config_buffer_ =
         MeshBuffer::create(config_mesh_buffer_specs, config_buffer_specs, mesh_device.get(), preallocated_addr);
+    config_buffer_address_ = config_buffer_->address();
 }
 
 void H2DSocketImpl::init_data_buffer(const std::shared_ptr<MeshDevice>& mesh_device, uint32_t pcie_alignment) {
@@ -197,6 +206,15 @@ void H2DSocketImpl::init_data_buffer(const std::shared_ptr<MeshDevice>& mesh_dev
         // DEVICE_PULL: data FIFO lives in pinned host memory; no device-side L1
         // allocation needed.
         write_ptr_ = 0;
+        return;
+    }
+
+    if (recv_core_type_ == RecvCoreType::IdleEth) {
+        if (rank_owns_endpoint_) {
+            idle_eth_data_ = allocate_idle_eth_socket_l1(*mesh_device, recv_core_, fifo_size_ + pcie_alignment);
+            aligned_data_buf_start_ = tt::align(idle_eth_data_->addr(), pcie_alignment);
+            write_ptr_ = 0;
+        }
         return;
     }
 
@@ -308,7 +326,8 @@ void H2DSocketImpl::write_socket_metadata(
         // service cores.
         auto* device = internal::get_device(*mesh_device, recv_core_.device_coord);
         std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(&md), sizeof(md));
-        tt::tt_metal::detail::WriteToDeviceL1(device, recv_core_.core_coord, config_buffer_address_, bytes);
+        tt::tt_metal::detail::WriteToDeviceL1(
+            device, recv_core_.core_coord, config_buffer_address_, bytes, recv_core_.core_type);
     } else {
         distributed::WriteShard(
             mesh_device->mesh_command_queue(0), config_buffer_, config_data, recv_core_.device_coord, true);
@@ -326,11 +345,17 @@ void H2DSocketImpl::init_receiver_tlb(const std::shared_ptr<MeshDevice>& mesh_de
     // SWEmuleChip backs that with real memory-backed I/O; MockChip never invokes pcie_writer at
     // runtime (only socket construction / JIT), so the installed writer is harmless there.
 
-    // Receiver core type is recorded explicitly at construction (the DRAM-recv
-    // ctor sets Dram, every other path is Tensix). Used to resolve the virtual
+    // Receiver core type is recorded explicitly at construction. Used to resolve the virtual
     // coordinate — logical coords overlap across core types, so this can't be
     // inferred from coordinates here.
-    const CoreType recv_umd_core_type = (recv_core_type_ == RecvCoreType::Dram) ? CoreType::DRAM : CoreType::TENSIX;
+    const CoreType recv_umd_core_type = [&] {
+        switch (recv_core_type_) {
+            case RecvCoreType::Tensix: return CoreType::TENSIX;
+            case RecvCoreType::Dram: return CoreType::DRAM;
+            case RecvCoreType::IdleEth: return CoreType::ETH;
+        }
+        TT_THROW("Unknown H2D receiver core type");
+    }();
 
     uint32_t recv_device_id;
     CoreCoord recv_virtual_core;
@@ -403,7 +428,8 @@ H2DSocketImpl::H2DSocketImpl(
     h2d_mode_(h2d_mode),
     mesh_device_(mesh_device.get()),
     transfer_stats_(&mesh_device->impl().metal_context().host_transfer_stats()),
-    rank_owns_endpoint_(rank_owns_host_socket_endpoint(mesh_device.get(), recv_core)) {
+    rank_owns_endpoint_(rank_owns_host_socket_endpoint(mesh_device.get(), recv_core)),
+    recv_core_type_(recv_core.core_type == CoreType::ETH ? RecvCoreType::IdleEth : RecvCoreType::Tensix) {
     const uint32_t pcie_alignment = pcie_alignment_;
     TT_FATAL(fifo_size_ % pcie_alignment == 0, "FIFO size must be PCIE-aligned.");
     TT_FATAL(buffer_type_ == BufferType::L1, "H2D sockets currently only support data buffers in SRAM.");
@@ -411,7 +437,6 @@ H2DSocketImpl::H2DSocketImpl(
     // Preserve collective L1 allocation order on all co-owners before owner-local PCIe setup.
     init_config_buffer(mesh_device);
     init_data_buffer(mesh_device, pcie_alignment);
-    config_buffer_address_ = config_buffer_->address();
     if (!rank_owns_endpoint_) {
         return;
     }
@@ -1059,7 +1084,8 @@ std::unique_ptr<H2DSocketImpl> H2DSocketImpl::connect_from_descriptor(const HDSo
         desc.mesh_coord.empty()
             ? MeshCoordinate(0, 0)
             : MeshCoordinate(ttsl::SmallVector<uint32_t>(desc.mesh_coord.begin(), desc.mesh_coord.end()));
-    socket->recv_core_ = MeshCoreCoord(device_coord, CoreCoord(desc.core_x, desc.core_y));
+    socket->recv_core_ = MeshCoreCoord(device_coord, CoreCoord(desc.core_x, desc.core_y), desc.core_type);
+    socket->recv_core_type_ = desc.core_type == CoreType::ETH ? RecvCoreType::IdleEth : RecvCoreType::Tensix;
     socket->h2d_mode_ = static_cast<H2DMode>(desc.h2d_mode);
     socket->aligned_data_buf_start_ = desc.aligned_data_buf_start;
     socket->shm_ = std::make_unique<NamedShm>(NamedShm::open(desc.shm_name, desc.shm_size));

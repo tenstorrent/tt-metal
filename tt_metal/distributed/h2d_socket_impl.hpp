@@ -124,8 +124,9 @@ private:
     // overlap across core types (DRAM logical (x,y) is a different physical
     // core than Tensix logical (x,y)), and keying off the DRAM-L1 NOC offset
     // conflates "needs an L1 offset" with "is a DRAM core". The DRAM-recv ctor
-    // sets Dram; every other path (owner worker ctor, connect()) is Tensix.
-    enum class RecvCoreType { Tensix, Dram };
+    // sets Dram; every other path (owner worker ctor, connect()) is Tensix,
+    // or IdleEth for an ETH recv_core.
+    enum class RecvCoreType { Tensix, Dram, IdleEth };
 
     struct PinnedBufferInfo {
         uint32_t pcie_xy_enc = 0;
@@ -170,6 +171,9 @@ private:
     // Set only when recv_core_ is a claimed service core; the dtor releases them to the per-core allocator.
     std::optional<DeviceAddr> svc_config_l1_addr_;
     std::optional<DeviceAddr> svc_data_l1_addr_;
+    // Idle Ethernet receiver's config and FIFO L1.
+    std::shared_ptr<IdleEthL1Allocation> idle_eth_config_;
+    std::shared_ptr<IdleEthL1Allocation> idle_eth_data_;
     MeshCoreCoord recv_core_;
     BufferType buffer_type_ = BufferType::L1;
     uint32_t fifo_size_ = 0;

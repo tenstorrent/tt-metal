@@ -26,18 +26,22 @@ void py_module_types(nb::module_& mod) {
 
     nb::class_<tt::tt_metal::distributed::MeshCoreCoord>(mod, "MeshCoreCoord")
         .def(
-            nb::init<tt::tt_metal::distributed::MeshCoordinate, tt::tt_metal::CoreCoord>(),
+            nb::init<tt::tt_metal::distributed::MeshCoordinate, tt::tt_metal::CoreCoord, tt::CoreType>(),
             nb::arg("device_coord"),
             nb::arg("core_coord"),
+            nb::arg("core_type") = nb::cast(tt::CoreType::WORKER),
             R"doc(
                 Initialize a MeshCoreCoord with device and core coordinates.
 
                 Args:
                     device_coord (MeshCoordinate): The device coordinate of the core
-                    core_coord (CoreCoord): The core coordinate of the core
+                    core_coord (CoreCoord): The logical core coordinate of the core
+                    core_type (CoreType): ``CoreType.WORKER`` for a Tensix core, ``CoreType.ETH`` for an idle
+                        Ethernet core (slow dispatch only)
                 )doc")
         .def_rw("device_coord", &tt::tt_metal::distributed::MeshCoreCoord::device_coord, "Device coordinate")
         .def_rw("core_coord", &tt::tt_metal::distributed::MeshCoreCoord::core_coord, "Core coordinate")
+        .def_rw("core_type", &tt::tt_metal::distributed::MeshCoreCoord::core_type, "Core type")
         .def(
             "__eq__",
             [](const tt::tt_metal::distributed::MeshCoreCoord& a, const tt::tt_metal::distributed::MeshCoreCoord& b) {
@@ -51,7 +55,11 @@ void py_module_types(nb::module_& mod) {
         .def("__repr__", [](const tt::tt_metal::distributed::MeshCoreCoord& mcc) {
             std::stringstream ss;
             ss << "MeshCoreCoord(device=" << mcc.device_coord << ", core=(" << mcc.core_coord.x << ","
-               << mcc.core_coord.y << "))";
+               << mcc.core_coord.y << ")";
+            if (mcc.core_type == tt::CoreType::ETH) {
+                ss << ", core_type=ETH";
+            }
+            ss << ")";
             return ss.str();
         });
     nb::class_<tt::tt_metal::distributed::SocketConnection>(mod, "SocketConnection")

@@ -78,8 +78,8 @@ PCIeCoreWriter::PCIeCoreWriter(uint32_t device_id, uint32_t virtual_core_x, uint
     // Init eagerly so topology-discovery cost is paid here rather than lazily during the first send.
     cluster_(get_or_create_cluster()),
     device_id_(physical_to_local_logical_id(device_id)),
-    virtual_core_x_(virtual_core_x),
-    virtual_core_y_(virtual_core_y) {}
+    core_(cluster_->get_soc_descriptor(static_cast<int>(device_id_))
+              .get_coord_at({virtual_core_x, virtual_core_y}, CoordSystem::TRANSLATED)) {}
 
 PCIeCoreWriter::~PCIeCoreWriter() = default;
 PCIeCoreWriter::PCIeCoreWriter(PCIeCoreWriter&&) noexcept = default;
@@ -88,9 +88,7 @@ PCIeCoreWriter& PCIeCoreWriter::operator=(PCIeCoreWriter&&) noexcept = default;
 std::function<void(void*, uint32_t, uint64_t)> PCIeCoreWriter::get_pcie_writer() const {
     auto* cluster = cluster_.get();
     auto chip_id = static_cast<int>(device_id_);
-    auto vx = virtual_core_x_;
-    auto vy = virtual_core_y_;
-    tt::umd::CoreCoord core(vx, vy, CoreType::TENSIX, CoordSystem::TRANSLATED);
+    auto core = core_;
     return [cluster, chip_id, core](void* data, uint32_t num_bytes, uint64_t device_addr) {
         cluster->write_to_device(data, num_bytes, chip_id, core, device_addr);
     };
@@ -100,8 +98,7 @@ std::function<void(void*, uint32_t, uint64_t)> PCIeCoreWriter::get_posted_pcie_w
     const auto chip_id = static_cast<int>(device_id_);
     // The owner's receiver window (CoreWriter), anchored at the start of the core's L1.
     if (window_ == nullptr && cluster_->get_soc_descriptor(chip_id).arch == tt::ARCH::BLACKHOLE) {
-        tt::umd::CoreCoord core(virtual_core_x_, virtual_core_y_, CoreType::TENSIX, CoordSystem::TRANSLATED);
-        window_ = create_posted_window(*cluster_, chip_id, core, /*addr=*/0, window_end);
+        window_ = create_posted_window(*cluster_, chip_id, core_, /*addr=*/0, window_end);
     }
     if (window_ == nullptr) {
         return get_pcie_writer();

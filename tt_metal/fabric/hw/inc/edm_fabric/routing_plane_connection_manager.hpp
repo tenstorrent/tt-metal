@@ -56,6 +56,13 @@ public:
 
     RoutingPlaneConnectionManager() : num_active_(0) {}
 
+    // Core whose L1 holds the connection table.
+#if defined(COMPILE_FOR_IDLE_ERISC)
+    static constexpr ProgrammableCoreType my_core_type = ProgrammableCoreType::IDLE_ETH;
+#else
+    static constexpr ProgrammableCoreType my_core_type = ProgrammableCoreType::TENSIX;
+#endif
+
     template <
         BuildFromArgsMode build_mode = BuildFromArgsMode::BUILD_ONLY,
         uint8_t WORKER_HANDSHAKE_NOC = get_fabric_worker_noc(),
@@ -68,7 +75,7 @@ public:
             auto& conn = mgr.slots_[i];
             conn.tag = static_cast<uint8_t>(get_arg_val<uint32_t>(arg_idx++));
             conn.sender = tt::tt_fabric::WorkerToFabricEdmSender::
-                build_from_args<ProgrammableCoreType::TENSIX, sem_args_are_l1_addresses>(arg_idx);
+                build_from_args<my_core_type, sem_args_are_l1_addresses, /*from_connection_table=*/true>(arg_idx);
             start_open<build_mode, WORKER_HANDSHAKE_NOC>(conn.sender);
         }
         mgr.num_active_ = num_connections_to_build;
@@ -107,8 +114,9 @@ public:
 #else
             conn.tag = get_router_direction(get_arg_val<uint32_t>(target_word));
             std::size_t arg_idx = target_word;
-            conn.sender =
-                tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
+            conn.sender = tt::tt_fabric::WorkerToFabricEdmSender::
+                build_from_args<my_core_type, /*sem_args_are_l1_addresses=*/false, /*from_connection_table=*/true>(
+                    arg_idx);
             start_open<build_mode, WORKER_HANDSHAKE_NOC>(conn.sender);
 #if defined(FABRIC_2D)
             conn.dst_dev_id = static_cast<uint16_t>(get_arg_val<uint32_t>(target_word + 3));

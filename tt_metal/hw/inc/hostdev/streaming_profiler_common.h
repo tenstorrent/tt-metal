@@ -83,9 +83,9 @@ enum SpscControlBuffer {
     SPSC_STALL_COUNT_MAX = 8,
     // An active eth core that runs a link sync port writes the port's stamp records to a ring in L1, separate from the
     // core's profiler rings. That ring's tail is word 31, in the same 64 B block (words 16 to 31) as the profiler
-    // rings' tails, so that the eth relay's one read of that block gets all of them.
+    // rings' tails, so that the relay's one read of that block gets all of them.
     SPSC_LINK_SYNC_TAIL = 31,
-    SPSC_LINK_SYNC_HEAD = SPSC_STALL_COUNT_0 + SPSC_STALL_COUNT_MAX,  // how far the eth relay has read that ring
+    SPSC_LINK_SYNC_HEAD = SPSC_STALL_COUNT_0 + SPSC_STALL_COUNT_MAX,  // how far the relay has read that ring
     // The host starts and stops the port by writing a LinkSyncCtl here, and the port writes kResidentDoneWord to the
     // done word once it has stopped.
     SPSC_LINK_SYNC_CTL,
@@ -124,7 +124,7 @@ struct ResidentCtrl {
     std::uint32_t heartbeat;
     std::uint32_t go;
     // Only the wall-clock and check cores use these. tail and head are the cursors of the ring of clock sync records
-    // that the core fills and the eth relay drains, and dropped counts the records the core dropped on a full ring.
+    // that the core fills and a relay drains, and dropped counts the records the core dropped on a full ring.
     struct {
         std::uint32_t tail;
         std::uint32_t head;
@@ -135,7 +135,6 @@ struct ResidentCtrl {
 // Each core a DRISC relay drains has a record of this many bytes in the relay's L1 scratch. It is a power of two so the
 // relay indexes records with a shift.
 constexpr std::uint32_t kRelayCoreRecordBytes = 128;
-constexpr std::uint32_t kEthRelayMaxDrained = 16;  // eth cores the eth relay drains besides the wall-clock core
 
 // STICKY_META (SPSC/drainer backend, legacy / synthetic bench path only): an 8B context packet whose high
 // word carries (core_x, core_y, risc) + this type and whose low word is a 32-bit host-side ID. The host

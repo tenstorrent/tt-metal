@@ -9,10 +9,11 @@
 #include <memory>
 #include <mutex>
 
+#include <tt-umd/types/core_coordinates.hpp>
+
 namespace tt::umd {
 class Cluster;
 class IoWindow;
-struct CoreCoord;
 }  // namespace tt::umd
 
 namespace tt::tt_metal::distributed {
@@ -65,8 +66,8 @@ private:
     // Shared so the cluster outlives window_, even past static destruction.
     std::shared_ptr<tt::umd::Cluster> cluster_;
     uint32_t device_id_ = 0;
-    uint32_t virtual_core_x_ = 0;
-    uint32_t virtual_core_y_ = 0;
+    // Tensix or Ethernet, typed from the chip.
+    tt::umd::CoreCoord core_;
     std::unique_ptr<tt::umd::IoWindow> window_;
 };
 

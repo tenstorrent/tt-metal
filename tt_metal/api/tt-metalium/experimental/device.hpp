@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 
 namespace tt::tt_metal {
@@ -61,5 +62,20 @@ CoreAtNocHops get_closest_worker_to_eth_core(const IDevice& device, const CoreCo
 // chip's SoC descriptor, which the cluster holds only for local devices. Throws otherwise.
 // This API is experimental and may evolve into a stable Device API in the future
 CoreCoord worker_core_from_logical_core(
+    distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& mesh_coord, const CoreCoord& logical_core);
+
+// App-usable idle Ethernet cores, sorted (y, x).
+// This API is experimental and may evolve into a stable Device API in the future
+std::vector<CoreCoord> get_available_idle_ethernet_cores(
+    distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& mesh_coord);
+
+// Largest free idle Ethernet L1 range.
+// This API is experimental and may evolve into a stable Device API in the future
+uint32_t get_idle_ethernet_core_free_l1_size(
+    distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& mesh_coord, const CoreCoord& logical_core);
+
+// Virtual NoC coordinate of a logical Ethernet core.
+// This API is experimental and may evolve into a stable Device API in the future
+CoreCoord ethernet_core_from_logical_core(
     distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& mesh_coord, const CoreCoord& logical_core);
 }  // namespace tt::tt_metal::experimental::Device

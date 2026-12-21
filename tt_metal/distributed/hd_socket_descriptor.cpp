@@ -5,6 +5,7 @@
 #include <tt-metalium/experimental/sockets/hd_socket_descriptor.hpp>
 #include <tt-metalium/experimental/sockets/named_shm.hpp>
 #include "hd_socket_descriptor_generated.h"
+#include "tt_metal/distributed/mesh_socket_serialization.hpp"
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/execution/distributed.hpp>
@@ -43,7 +44,8 @@ void HDSocketDescriptor::populate_from_owner(
     // does not would disagree on what a given logical id refers to. The physical
     // device number is identical in every process on the host, so the connector can
     // translate it back to its own local logical id (see PCIeCoreWriter).
-    uint32_t logical_device_id = static_cast<uint32_t>(internal::get_device(*mesh_device, core.device_coord)->id());
+    IDevice* device = internal::get_device(*mesh_device, core.device_coord);
+    uint32_t logical_device_id = static_cast<uint32_t>(device->id());
     auto physical_device_num = tt::umd::PCIDevice::get_pci_device_id(static_cast<int>(logical_device_id));
     TT_FATAL(
         physical_device_num.has_value(),
@@ -52,8 +54,9 @@ void HDSocketDescriptor::populate_from_owner(
     device_id = static_cast<uint32_t>(physical_device_num.value());
     core_x = core.core_coord.x;
     core_y = core.core_coord.y;
+    core_type = core.core_type;
     mesh_coord.assign(core.device_coord.coords().begin(), core.device_coord.coords().end());
-    auto vc = mesh_device->worker_core_from_logical_core(core.core_coord);
+    auto vc = device->virtual_core_from_logical_core(core.core_coord, core.core_type);
     virtual_core_x = vc.x;
     virtual_core_y = vc.y;
     pcie_alignment = mesh_device->impl().metal_env().get_hal().get_alignment(HalMemType::HOST);
@@ -85,7 +88,8 @@ void HDSocketDescriptor::write_to_file(const std::string& path) const {
         pcie_alignment,
         bytes_acked_device_offset,
         connector_state_offset,
-        fb_mesh_coord);
+        fb_mesh_coord,
+        to_socket_core_type(core_type));
     builder.Finish(fb_desc);
 
     std::string tmp_path = path + ".tmp";
@@ -131,6 +135,7 @@ HDSocketDescriptor HDSocketDescriptor::read_from_file(const std::string& path) {
     desc.device_id = fb->device_id();
     desc.core_x = fb->core_x();
     desc.core_y = fb->core_y();
+    desc.core_type = from_socket_core_type(fb->core_type());
     desc.virtual_core_x = fb->virtual_core_x();
     desc.virtual_core_y = fb->virtual_core_y();
     desc.pcie_alignment = fb->pcie_alignment();

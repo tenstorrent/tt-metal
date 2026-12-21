@@ -7,6 +7,10 @@
 // the mutually exclusive TT_METAL_DEVICE_PROFILER); add TT_METAL_STREAMING_PROFILER_TRACY=1 to check against a
 // connected tracy-capture. Grid and iterations via argv.
 //
+// --eth N also runs N iterations of 10 zones on both RISCs of an idle Ethernet core that the workload claims L1 on,
+// the first one experimental::Device::get_available_idle_ethernet_cores lists. The profiler drains it like any other
+// eth core, and the subscriber counts its zones apart. It needs slow dispatch (TT_METAL_SLOW_DISPATCH_MODE=1).
+//
 // --bench K prices one marker kind on the device instead: K = 0 spin only, 1 empty DeviceZoneScopedN,
 // 2 DeviceRecordEvent, 3 DeviceTimestampedData, 4 / 5 DeviceZoneScopedNIf with an opaque runtime true / false.
 // Each RISC times bursts against its wall clock and the host prints cycles per marker; the K = 0 run with the
@@ -21,7 +25,10 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -29,9 +36,12 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/streaming_profiler.hpp>
+#include <tt-metalium/experimental/idle_ethernet_global_semaphore.hpp>
 #include <internal/mesh_device.hpp>
 
 using namespace tt;
@@ -45,6 +55,7 @@ int main(int argc, char** argv) {
     uint32_t emit_markers = 0;  // --markers 1: emit the point-marker trio (Flag/Data/Iter) per iteration
     bool bench = false;         // --bench K: the marker-cost microbench, K the marker kind
     uint32_t bench_kind = 0, bench_delay = 0;
+    uint32_t eth_iters = 0;                    // --eth N: also N iterations on idle eth
     constexpr uint32_t kBenchAddr = 0x170000;  // L1 scratch the bench kernels leave {cycles, markers} per RISC in
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string a = argv[i];
@@ -65,13 +76,17 @@ int main(int argc, char** argv) {
             bench_kind = v;
         } else if (a == "--benchdelay") {
             bench_delay = v;
+        } else if (a == "--eth") {
+            eth_iters = v;
         }
     }
 
     // A counting callback, so the capture is decoded and totalled even with no sink armed.
     struct Totals {
-        std::atomic<uint64_t> zones{0}, points{0}, stalls{0};
+        std::atomic<uint64_t> zones{0}, points{0}, stalls{0}, dropped_bytes{0}, eth_zones{0};
     } totals;
+    // The --eth core, logical x << 16 | y.
+    std::atomic<uint32_t> eth_core{~0u};
     using experimental::streaming_profiler::Batch;
     using experimental::streaming_profiler::Event;
     using experimental::streaming_profiler::Processor;
@@ -81,11 +96,19 @@ int main(int argc, char** argv) {
         [&](const Batch<Zone, TimestampedData, Event>& batch) {
             // Counts only the Tensix grid's zones, which are the workload's. Whether an eth core's last firmware zone
             // ships depends on teardown timing.
-            totals.zones += std::ranges::count_if(batch.records<Zone>(), [](const Zone& zone) {
-                return zone.core().processor != Processor::ERISC0 && zone.core().processor != Processor::ERISC1;
+            const auto is_eth = [](const Zone& zone) {
+                return zone.core().processor == Processor::ERISC0 || zone.core().processor == Processor::ERISC1;
+            };
+            totals.zones +=
+                std::ranges::count_if(batch.records<Zone>(), [&](const Zone& zone) { return !is_eth(zone); });
+            const uint32_t workload_eth_core = eth_core.load();
+            totals.eth_zones += std::ranges::count_if(batch.records<Zone>(), [&](const Zone& zone) {
+                const CoreCoord logical = zone.core().logical;
+                return is_eth(zone) && (logical.x << 16 | logical.y) == workload_eth_core;
             });
             totals.points += batch.records<Event>().size() + batch.records<TimestampedData>().size();
             totals.stalls += batch.stall_count();
+            totals.dropped_bytes += batch.dropped_bytes();
         },
         "zones-example");
 
@@ -105,7 +128,40 @@ int main(int argc, char** argv) {
         mesh_device = distributed::MeshDevice::create_unit_mesh(
             device_id, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, /*num_command_queues=*/1);
     }
-    Program program = CreateProgram(*mesh_device);
+    const std::string kdir = "tt_metal/programming_examples/profiler/test_streaming_profiler_zones/kernels/";
+
+    // --eth: claim the core's L1 like a socket.
+    std::optional<GlobalSemaphore> eth_claim;
+    ProgramDescriptor eth_kernels;
+    if (eth_iters != 0) {
+        const distributed::MeshCoordinate device0 =
+            distributed::MeshCoordinate::zero_coordinate(mesh_device->shape().dims());
+        const std::vector<CoreCoord> available =
+            experimental::Device::get_available_idle_ethernet_cores(*mesh_device, device0);
+        if (mesh_device->num_devices() != 1 || available.empty()) {
+            printf("[streaming profiler zones] --eth needs one device with an available idle Ethernet core\n");
+            return 1;
+        }
+        const CoreCoord core = available.front();
+        eth_core = core.x << 16 | core.y;
+        eth_claim = experimental::CreateIdleEthernetGlobalSemaphore(
+            *mesh_device, distributed::MeshCoordinateRange(device0), CoreRangeSet(core), 0);
+        for (const auto& [processor, noc, tag] :
+             {std::tuple{DataMovementProcessor::RISCV_0, NOC::NOC_0, "\"E0\""},
+              std::tuple{DataMovementProcessor::RISCV_1, NOC::NOC_1, "\"E1\""}}) {
+            eth_kernels.kernels.push_back(KernelDescriptor{
+                .kernel_source = kdir + "zones_eth.cpp",
+                .core_ranges = CoreRangeSet(core),
+                .defines = {{"N_ITERS", std::to_string(eth_iters) + "u"}, {"ZTAG", tag}},
+                .config = EthernetConfigDescriptor{.processor = processor, .noc = noc}});
+        }
+        printf(
+            "[streaming profiler zones] --eth: idle Ethernet core %s of %zu available, 2 RISCs x 10 zones x %u iters\n",
+            core.str().c_str(),
+            available.size(),
+            eth_iters);
+    }
+    Program program = eth_iters != 0 ? Program(*mesh_device, eth_kernels) : CreateProgram(*mesh_device);
 
     // --gx 0 / --gy 0, or an over-large value, means the full grid; a CoreRange past the grid would throw.
     CoreCoord grid = mesh_device->compute_with_storage_grid_size();
@@ -130,7 +186,6 @@ int main(int argc, char** argv) {
         {"BENCH_KIND", std::to_string(bench_kind)},
         {"BENCH_DELAY", std::to_string(bench_delay)},
         {"BENCH_ADDR", std::to_string(kBenchAddr) + "u"}};
-    const std::string kdir = "tt_metal/programming_examples/profiler/test_streaming_profiler_zones/kernels/";
 
     CreateKernel(
         program,
@@ -204,12 +259,16 @@ int main(int argc, char** argv) {
             }
         }
     }
+    eth_claim.reset();
     mesh_device->close();
     callback.reset();
     printf(
-        "[streaming profiler zones] subscriber saw %llu zones, %llu points, %llu stalls\n",
+        "[streaming profiler zones] subscriber saw %llu zones, %llu points, %llu stalls, %llu dropped bytes, %llu eth "
+        "zones\n",
         (unsigned long long)totals.zones.load(),
         (unsigned long long)totals.points.load(),
-        (unsigned long long)totals.stalls.load());
+        (unsigned long long)totals.stalls.load(),
+        (unsigned long long)totals.dropped_bytes.load(),
+        (unsigned long long)totals.eth_zones.load());
     return 0;
 }

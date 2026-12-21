@@ -29,24 +29,31 @@ namespace tt::tt_fabric {
 class ControlPlane;
 }
 
+namespace tt::tt_metal {
+class IdleEthL1Allocation;
+}
+
 namespace tt::tt_metal::distributed {
 
 // Multi-Dimensional coordinate struct used to access individual cores in a MeshDevice.
 struct MeshCoreCoord {
     MeshCoordinate device_coord = MeshCoordinate(0);
     CoreCoord core_coord = CoreCoord(0, 0);
+    // ETH: an idle Ethernet core (slow dispatch).
+    CoreType core_type = CoreType::WORKER;
 
     // User-provided constructor to make this non-aggregate (prevents ambiguity with Reflectable concept)
     MeshCoreCoord() = default;
-    MeshCoreCoord(const MeshCoordinate& device_coord, const CoreCoord& core_coord) :
-        device_coord(device_coord), core_coord(core_coord) {}
+    MeshCoreCoord(
+        const MeshCoordinate& device_coord, const CoreCoord& core_coord, CoreType core_type = CoreType::WORKER) :
+        device_coord(device_coord), core_coord(core_coord), core_type(core_type) {}
 
     bool operator==(const MeshCoreCoord& other) const {
-        return device_coord == other.device_coord && core_coord == other.core_coord;
+        return device_coord == other.device_coord && core_coord == other.core_coord && core_type == other.core_type;
     }
 
-    static constexpr auto attribute_names = std::forward_as_tuple("device_coord", "core_coord");
-    auto attribute_values() const { return std::forward_as_tuple(device_coord, core_coord); }
+    static constexpr auto attribute_names = std::forward_as_tuple("device_coord", "core_coord", "core_type");
+    auto attribute_values() const { return std::forward_as_tuple(device_coord, core_coord, core_type); }
 };
 
 // Specifies how sender cores on a Virtual Mesh connect to receiver cores on the same or another Virtual Mesh.
@@ -191,6 +198,8 @@ public:
     // The L1 address of the config buffer, as handed to device kernels and to the peer descriptor. A per-core config
     // buffer is on its endpoint's device only, so only the rank that drives that device has one.
     DeviceAddr get_config_buffer_address() const;
+    // L1 address of a receiver's FIFO.
+    DeviceAddr get_data_buffer_address() const;
     // Offset of the first downstream's bytes_acked word in a sender core's config buffer.
     static uint32_t sender_bytes_acked_offset(uint32_t l1_alignment);
     // Access the underlying configuration of the instantiated socket (connectivity of senders/receivers and the socket
@@ -206,21 +215,17 @@ public:
 
     std::vector<MeshCoreCoord> get_active_cores() const;
 
-    MeshDevice* get_mesh_device() const { return config_buffer_->device(); }
+    MeshDevice* get_mesh_device() const;
     static constexpr auto attribute_names =
         std::forward_as_tuple("config", "socket_endpoint_type", "fabric_node_id_map");
     auto attribute_values() const { return std::forward_as_tuple(config_, socket_endpoint_type_, fabric_node_id_map_); }
 
 private:
+    // One endpoint of a socket pair.
     MeshSocket(
-        std::shared_ptr<MeshBuffer> data_buffer,
-        std::shared_ptr<MeshBuffer> config_buffer,
-        const SocketConfig& config,
-        SocketEndpoint socket_endpoint_type) :
-        data_buffer_(std::move(data_buffer)),
-        config_buffer_(std::move(config_buffer)),
-        config_(config),
-        socket_endpoint_type_(socket_endpoint_type) {}
+        const std::shared_ptr<MeshDevice>& device, const SocketConfig& config, SocketEndpoint socket_endpoint_type);
+    // Allocates the config buffer and receiver FIFO.
+    void allocate_buffers(const std::shared_ptr<MeshDevice>& device);
     void process_host_ranks(const tt::tt_fabric::ControlPlane& control_plane);
     void process_mesh_ids(const tt::tt_fabric::ControlPlane& control_plane);
     static SocketConfig populate_mesh_ids(
@@ -231,6 +236,10 @@ private:
 
     std::shared_ptr<MeshBuffer> data_buffer_;
     std::shared_ptr<MeshBuffer> config_buffer_;
+    // Idle Ethernet L1, in place of MeshBuffers.
+    std::shared_ptr<IdleEthL1Allocation> idle_eth_data_;
+    std::shared_ptr<IdleEthL1Allocation> idle_eth_config_;
+    std::weak_ptr<MeshDevice> mesh_device_;
     SocketConfig config_;
     SocketEndpoint socket_endpoint_type_;
     bool rank_scoped_socket_ = false;

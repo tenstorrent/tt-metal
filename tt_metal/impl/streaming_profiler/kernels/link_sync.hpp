@@ -145,7 +145,7 @@ struct PortBase {
     void start() {
         l1 = reinterpret_cast<volatile kernel_profiler::LinkSyncL1*>(
             get_named_compile_time_arg_val("LINK_SYNC_L1_ADDR"));
-        // When the eth relay launches, it starts reading this port's ring at the tail it finds in this word.
+        // When the relay launches, it starts reading this port's ring at the tail it finds in this word.
         control_vector()[kernel_profiler::SPSC_LINK_SYNC_TAIL] = ring_tail;
         eth_ptp::restart_ptp_timer();
         rule.install(kStampMatch);
@@ -225,7 +225,7 @@ protected:
         control_vector()[kernel_profiler::SPSC_LINK_SYNC_TAIL] = ++ring_tail;
     }
     // Records the round's egress and ingress sums. A round with no stamps is not recorded, and neither is a round the
-    // ring has no room for, because a port never waits for the eth relay to make room.
+    // ring has no room for, because a port never waits for the relay to make room.
     __attribute__((noinline)) void close_round(
         kernel_profiler::SyncRole egress_role, kernel_profiler::SyncRole ingress_role) {
         if (egress.count != 0 &&

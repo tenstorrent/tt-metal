@@ -103,6 +103,11 @@ struct DataMovementConfigDescriptor {
     NOC noc = NOC::RISCV_0_default;
     NOC_MODE noc_mode = NOC_MODE::DM_DEDICATED_NOC;
 };
+// Idle Ethernet core kernel; slow dispatch only.
+struct EthernetConfigDescriptor {
+    DataMovementProcessor processor = DataMovementProcessor::RISCV_0;
+    NOC noc = NOC::NOC_0;
+};
 struct ComputeConfigDescriptor {
     using UnpackToDestModes = std::vector<UnpackToDestMode>;
 
@@ -145,8 +150,12 @@ struct KernelDescriptor {
     using CommonRuntimeArgs = CoreRuntimeArgs;
     using BufferBindings = ttsl::SmallVector<BufferBinding, 4>;
     using CommonBufferBindings = ttsl::SmallVector<CommonBufferBinding, 2>;
-    using ConfigDescriptor = std::
-        variant<ReaderConfigDescriptor, WriterConfigDescriptor, DataMovementConfigDescriptor, ComputeConfigDescriptor>;
+    using ConfigDescriptor = std::variant<
+        ReaderConfigDescriptor,
+        WriterConfigDescriptor,
+        DataMovementConfigDescriptor,
+        ComputeConfigDescriptor,
+        EthernetConfigDescriptor>;
     enum class SourceType { FILE_PATH, SOURCE_CODE };
 
     std::string kernel_source;

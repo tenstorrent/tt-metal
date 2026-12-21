@@ -7,9 +7,16 @@ table CoreCoord {
     y: uint32;
 }
 
+// Old peers without the field read Worker.
+enum SocketCoreType : uint8 {
+    Worker = 0,
+    Eth    = 1,
+}
+
 table MeshCoreCoord {
     device_coord: MeshCoordinate;
     core_coord: CoreCoord;
+    core_type: SocketCoreType;
 }
 
 table SocketConnection {

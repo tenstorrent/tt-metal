@@ -95,7 +95,7 @@ private:
     };
 
     void ingest_thread(std::vector<Stream*> streams);
-    // Feeds the clock solver the clock sync records that the eth relays send on their sync sockets, plus a burst of
+    // Feeds the clock solver the clock sync records that the relays send on their sync sockets, plus a burst of
     // host reads of the root chip's refclk every kRefclkBurstPeriod. Once stopped, drains the sync streams and finishes
     // the clock map.
     void sync_thread(const std::stop_token& stop);

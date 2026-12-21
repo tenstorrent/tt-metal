@@ -85,17 +85,9 @@ using MeshBufferTestSuite = GenericMeshDeviceFixture;
 using MeshBufferViewTest = MeshDevice1x1Fixture;
 
 // Runs only under slow dispatch, which the other mesh device suites skip on hardware.
-class SlowDispatchMeshBufferTest : public MeshDeviceFixtureBase {
+class SlowDispatchMeshBufferTest : public SlowDispatchMeshDeviceFixture {
 protected:
-    SlowDispatchMeshBufferTest() :
-        MeshDeviceFixtureBase(Config{.mesh_shape = MeshShape{1, 1}, .allow_slow_dispatch = true}) {}
-
-    void SetUp() override {
-        if (getenv("TT_METAL_SLOW_DISPATCH_MODE") == nullptr) {
-            GTEST_SKIP() << "Covers the slow dispatch write path";
-        }
-        MeshDeviceFixtureBase::SetUp();
-    }
+    SlowDispatchMeshBufferTest() : SlowDispatchMeshDeviceFixture(Config{.mesh_shape = MeshShape{1, 1}}) {}
 };
 
 class MeshBufferViewBoundsTest : public MeshDeviceFixtureBase {
